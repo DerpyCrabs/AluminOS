@@ -1,3 +1,6 @@
+> Historical checkpoint results below. The current incremental build process and
+> November 1 measurements are documented in [build-pipeline](../tests/build-pipeline/README.md).
+
 # Harness implementation verification — 2026-10-26
 
 All compilation, unit tests and QEMU execution ran on spark-2. Local work was

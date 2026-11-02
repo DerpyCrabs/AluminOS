@@ -44,6 +44,20 @@ pub enum PostCase {
     ExecuteData,
     RetiredAlias,
 }
+/// Each finite post-activation probe can consume its authority only once.
+/// Architecture owners still verify roots and exception-state restoration per call.
+#[derive(Default)]
+pub struct ProbeSet(u8);
+impl ProbeSet {
+    pub const fn new() -> Self { Self(0) }
+    pub fn claim(&mut self, case: PostCase) -> Result<(), ProbeError> {
+        let bit = 1 << case as u8;
+        if self.0 & bit != 0 { return Err(ProbeError::RepeatedFault); }
+        self.0 |= bit;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RejectStage {
     Build,
@@ -248,5 +262,19 @@ mod tests {
             out,
             "AluminOS: MEMORY-PROBE v=1 case=execute-data arch=x86_64 phase=post event=fault vector=14 pc=0x0000000000001000 address=0x0000000000002000 status=0x0000000000000011 expected-pc=0x0000000000003000 expected-address=0x0000000000004000 expected-status=0x0000000000000011 status-mask=0x000000000000007f fault-count=2 restored=0\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod probe_set_tests {
+    use super::*;
+    #[test]
+    fn distinct_cases_once_and_duplicates_rejected() {
+        let mut probes = ProbeSet::new();
+        for case in [PostCase::WriteText, PostCase::WriteRodata, PostCase::ExecuteData, PostCase::RetiredAlias] {
+            assert_eq!(probes.claim(case), Ok(()));
+            assert_eq!(probes.claim(case), Err(ProbeError::RepeatedFault));
+        }
+        assert_eq!(probes.claim(PostCase::WriteText), Err(ProbeError::RepeatedFault));
     }
 }

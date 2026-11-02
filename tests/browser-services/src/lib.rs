@@ -45,7 +45,7 @@ mod tests {
         };
         let image = unsafe { copy_image(&f) }.unwrap();
         pixels[0] = 255;
-        assert_eq!(image.bytes(), &[1, 2, 3, 4, 0, 0, 0, 0]);
+        assert_eq!(image.bytes(), &[3, 2, 1, 4, 0, 0, 0, 0]);
         assert!(unsafe { copy_image(&f) }.is_err());
         f.stride = 7;
         assert!(unsafe { copy_image(&f) }.is_err());
@@ -63,9 +63,9 @@ mod tests {
         unsafe {
             let image=copy_image(&f).unwrap();
             assert_eq!((image.width(),image.height()),(4042,2309));
-            assert_eq!(&image.bytes()[..4],&[1,2,3,255]);
+            assert_eq!(&image.bytes()[..4],&[3,2,1,255]);
             pixels[0]=99;
-            assert_eq!(&image.bytes()[..4],&[1,2,3,255]);
+            assert_eq!(&image.bytes()[..4],&[3,2,1,255]);
             drop(image);
             f.width=8192;f.height=2049;f.stride=32768;
             let image=copy_image(&f).expect("a real buffer above64MiB is valid, not a fixture limit");

@@ -26,6 +26,9 @@ version = 1
 "services/tls/src/public_roots.rs" = 0
 "kernel/src/browser_route.rs" = 0
 "xtask/src/qmp.rs" = 1
+"xtask/src/serial_events.rs" = 0
+"xtask/src/timing.rs" = 0
+"xtask/src/vm_inputs.rs" = 0
 "xtask/src/host_clock.rs" = 1
 "kernel/memory/src/lib.rs" = 1
 "kernel/memory/src/frames.rs" = 0
@@ -75,6 +78,7 @@ version = 1
 "tests/heap/tests.rs" = 14 # Genuine retained backing for fragmented fit-query/growth regression.
 "tests/heap/freestanding.rs" = 0
 "ui/scene/src/lib.rs" = 0
+"ui/desktop/tests/shell_frame.rs" = 0
 "ui/scene/tests/scene.rs" = 0
 "kernel/src/component_runtime.rs" = 2
 "kernel/src/worker_panic.rs" = 0
@@ -100,7 +104,7 @@ version = 1
 # Paired IRQ/timer source review; shared policy correction separately reviewed.
 "arch/aarch64/interrupt.rs" = 36 # Additional requester admission requires retained IORT/ITS proof.
 "arch/aarch64/time.rs" = 6
-"arch/x86_64/interrupt.rs" = 39
+"arch/x86_64/interrupt.rs" = 39 # xAPIC/x2APIC and admitted RDTSCP CPU identity.
 "arch/x86_64/time.rs" = 6
 "tests/architecture/src/interrupt_tests.rs" = 0
 # B1 resolved and approved by audits/2026-10-26-interrupt-source-r2.md.
@@ -214,8 +218,11 @@ version = 1
 "kernel/scheduler/src/model_context.rs" = 2
 "kernel/scheduler/src/tests.rs" = 19
 "arch/x86_64/context.rs" = 15
+"arch/x86_64/preemption.rs" = 6 # Tail admission plus ABI-preserving finite register qualification.
+"arch/aarch64/preemption.rs" = 6 # Tail admission plus ABI-preserving finite register qualification.
 "arch/aarch64/context.rs" = 11
 "kernel/src/thread_runtime.rs" = 3
+"kernel/src/thread_preemption.rs" = 2 # Permanent home publication and audited architecture-tail installation.
 "kernel/src/thread_smoke.rs" = 9
 "tests/architecture/src/context_tests.rs" = 0
 "ui/desktop/tests/content.rs" = 0
@@ -314,7 +321,7 @@ version = 1
 "personality/browser-services/src/lib.rs" = 34
 "kernel/src/browser_services.rs" = 12 # Existing callbacks plus authentic local task adoption/rejection reclaim.
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
-"kernel/src/browser_owner.rs" = 38
+"kernel/src/browser_owner.rs" = 38 # Authenticated compositor/raster exports; synchronous borrowed pixel copy and owned surface leases.
 "kernel/src/browser_diagnostics.rs" = 0
 "tests/browser-services/src/lib.rs" = 23 # Owned large-resize snapshot and live owned-ABI request buffer fixtures; no production unsafe increase.
 "personality/libc/runtime/src/vm.rs" = 7
@@ -449,7 +456,7 @@ version = 1
 "xtask/src/smp.rs" = 0
 
 "arch/aarch64/smp_retirement.rs" = 1 # ADR0116: closed all-CPU live/retired probe
-"arch/aarch64/smp.rs" = 51 # ADR0115: owned primary dispatcher stack entry
+"arch/aarch64/smp.rs" = 52 # Native scheduler slice on the AP-owned timer under its Host mask.
 
 # ADR0116: actual numeric ownership concurrency, safe host-only test.
 "kernel/memory/tests/concurrent_frames.rs" = 0
@@ -552,7 +559,7 @@ version = 1
 "arch/x86_64/smp_topology.rs" = 0
 "arch/x86_64/shootdown.rs" = 0
 
-"arch/x86_64/smp.rs" = 54 # ADR0115 Limine entry, owned local IRQ/IST, APIC and deadline gate.
+"arch/x86_64/smp.rs" = 55 # Native scheduler slice programs the AP-owned compare under its Host mask.
 
 "kernel/src/shared_mappings.rs" = 12 # ADR0116 common owner, exclusive transaction and host models.
 
@@ -585,7 +592,7 @@ version = 1
 "apps/derp/src/associations.rs" = 0
 "kernel/src/browser_audio.rs" = 14 # ADR0129: 12 PCM sites + 2 test-only scalar control sites.
 
-"kernel/src/shell_native.rs" = 30
+"kernel/src/shell_native.rs" = 30 # Owner-only shell and local decoration configure FFI.
 
 "ui/desktop/src/proof.rs" = 0
 "kernel/src/derp_native.rs" = 16 # ADR0130 concrete owner adapter / deterministic retirement harness.
@@ -728,19 +735,9 @@ version = 1
 
 "toolchains/cxx/arm-browser/parser-abort/fixtures/native.rs" = 2 # Test-only owner/mask adapter and its exported initializer.
 "kernel/src/ux_trace.rs" = 0 # Bounded atomic observations, no unsafe memory access.
-
-"arch/aarch64/preemption.rs" = 6
-
-"arch/x86_64/preemption.rs" = 6
-
-"kernel/src/thread_preemption.rs" = 2
-
 "kernel/src/shell_frames.rs" = 0
 
-"ui/desktop/tests/shell_frame.rs" = 0
-
 "ui/desktop/src/presentation.rs" = 0
-
 "ui/desktop/tests/presentation.rs" = 0
 
 # Retained context surfaces and their publication/lifetime regression tests.

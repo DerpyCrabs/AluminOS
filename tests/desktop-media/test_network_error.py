@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -43,10 +42,9 @@ class NetworkError(unittest.TestCase):
         manifest+=''.join(name+'={path='+json.dumps(spec['path'])+'}\n'for name,spec in deps.items())
         manifest+='rustls={version="=0.23.46",default-features=false,features=["custom-provider"]}\n'
         (out/'Cargo.toml').write_text(manifest)
-        cargo=os.environ.get('CARGO')or shutil.which('cargo')or str(Path.home()/'.cargo/bin/cargo')
-        argv=[cargo,'+nightly-2026-10-26','test','--offline','--manifest-path',str(out/'Cargo.toml'),'-j','2','--','--test-threads=1']
+        argv=['rustup','run','nightly-2026-10-26','cargo','test','--offline','--manifest-path',str(out/'Cargo.toml'),'-j','2','--','--test-threads=1']
         (out/'command.json').write_text(json.dumps(argv)+'\n')
-        env=dict(os.environ,CARGO_TARGET_DIR=str(out/'target'))
+        env=dict(os.environ,CARGO_TARGET_DIR=str(ROOT/'target/host-fixtures'))
         pins={str(p):hashlib.sha256(p.read_bytes()).hexdigest()for p in [source,header,native,fixture,Path(__file__),ROOT/'services/http/src/client.rs',ROOT/'services/network/src/lib.rs',ROOT/'services/tls/src/lib.rs']}
         with(out/'run.log').open('xb')as log:result=subprocess.run(argv,cwd=out,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=180)
         (out/'result.json').write_text(json.dumps(dict(exit=result.returncode,files=pins,abi=values),sort_keys=True,indent=2)+'\n')

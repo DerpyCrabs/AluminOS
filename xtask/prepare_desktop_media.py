@@ -6,6 +6,8 @@ archives are handled independently by the unchanged candidate freezer.
 """
 import argparse,hashlib,importlib.util,json,shlex,sys
 from pathlib import Path
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"toolchains/cxx"))
+import input_cache
 sys.dont_write_bytecode=True
 COMMANDS_SHA='8c379556e3fe4ddc9bb50d994d832a377e8eeaec0a9bad6320f4b85a62c038a9'
 COMPILER_SHA='4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1'
@@ -22,7 +24,7 @@ def prepare(commands,assets,output,target='aarch64'):
     if not assets.is_absolute() or assets.is_symlink() or not (assets/'index.html').is_file():raise ValueError('explicit built shell assets required')
     if not any(part in ('target','artifacts') for part in output.resolve().parts):raise ValueError('ignored output required')
     rows=[]
-    for suffix in ('/AluminOSBrowser/NativeView.cpp','/LibWeb/HTML/RenderingThread.cpp','/LibWeb/HTML/Navigable.cpp','/LibJS/Parser.cpp','/LibGC/Heap.cpp','/LibGC/CellAllocator.cpp','/LibWeb/HighResolutionTime/Performance.cpp'):
+    for suffix in ('/AluminOSBrowser/NativeView.cpp','/LibWeb/HTML/RenderingThread.cpp','/LibWeb/HTML/Navigable.cpp','/LibJS/Parser.cpp','/LibGC/Heap.cpp','/LibGC/CellAllocator.cpp','/LibWeb/HighResolutionTime/Performance.cpp','/LibHTTP/Cache/MemoryCache.cpp','/LibWeb/Fetch/Fetching/Fetching.cpp'):
         selected=[e for e in json.loads(data) if e['file'].endswith(suffix)]
         if len(selected)!=1:raise ValueError('unique native compile row required: '+suffix)
         rows.extend(selected)
@@ -34,18 +36,19 @@ def prepare(commands,assets,output,target='aarch64'):
     if [flag for flag in flags if flag.startswith('--target=')]!=[f'--target={target}-unknown-aluminos'] or hashlib.sha256(compiler.read_bytes()).hexdigest()!=COMPILER_SHA:raise ValueError('pinned target compiler required')
     libraries=work/'host/usr/lib/aarch64-linux-gnu'
     if not libraries.is_dir():raise ValueError('explicit copied compiler libraries required')
-    output.mkdir()
+    input_cache.prepare(output)
     entries=[]
     for row in rows:
         remapped=[arg.replace(original,str(work)) for arg in shlex.split(row['command'])]
         if remapped[0]!=str(compiler) or [flag for flag in remapped if flag.startswith('--target=')]!=[f'--target={target}-unknown-aluminos']:
             raise ValueError('compile row compiler/target mismatch')
         entries.append({'directory':row['directory'].replace(original,str(work)),'file':row['file'].replace(original,str(work)),'command':shlex.join(remapped)})
-    (output/'compile_commands.json').write_text(json.dumps(entries,indent=2)+'\n')
+    input_cache.write(output/'compile_commands.json', json.dumps(entries,indent=2)+'\n')
     spec=importlib.util.spec_from_file_location('desktop_snapshot',Path(__file__).with_name('snapshot.py'));snapshot=importlib.util.module_from_spec(spec);spec.loader.exec_module(snapshot)
-    snapshot.snapshot(assets,output/'assets',output/'assets-manifest.json')
+    input_cache.tree(assets,output/'assets')
+    snapshot.record(output/'assets',output/'assets-manifest.json')
     metadata={'architecture':target,'upstream_compile_commands_sha256':expected,'compiler_sha256':COMPILER_SHA,'compiler_libraries':str(libraries),'path_remap':{'from':original,'to':str(work)},'source_commands':str(commands),'source_assets':str(assets)}
-    (output/'inputs.json').write_text(json.dumps(metadata,indent=2)+'\n')
+    input_cache.write(output/'inputs.json', json.dumps(metadata,indent=2)+'\n')
 if __name__=='__main__':
     parser=argparse.ArgumentParser();parser.add_argument('commands');parser.add_argument('assets');parser.add_argument('output')
     parser.add_argument('--target',choices=('aarch64','x86_64'),default='aarch64');args=parser.parse_args()

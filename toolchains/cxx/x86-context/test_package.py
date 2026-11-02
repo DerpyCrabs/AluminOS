@@ -17,7 +17,7 @@ ArchiveOccurrences = shared.ArchiveOccurrences
 
 
 class X86Context(unittest.TestCase):
-    def test_freeze_manifest_evidence_and_no_overwrite(self):
+    def test_freeze_manifest_evidence_and_reuses_unchanged_files(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary); candidate = root/'candidate'; candidate.mkdir()
             (candidate/'evidence').mkdir(); (candidate/'evidence/proof.json').write_text('proof')
@@ -32,7 +32,9 @@ class X86Context(unittest.TestCase):
                 self.assertEqual((out/'x86-context-evidence/proof.json').read_text(), 'proof')
                 self.assertFalse(json.loads((out/'provenance.json').read_text())['accepted'])
                 self.assertEqual((out/'code.a').stat().st_mode & 0o222, 0)
-                with self.assertRaises(ValueError): package.freeze(candidate, 'pin', out)
+                before = {p.relative_to(out): p.stat().st_mtime_ns for p in out.rglob('*') if p.is_file()}
+                package.freeze(candidate, 'pin', out)
+                self.assertEqual(before, {p.relative_to(out): p.stat().st_mtime_ns for p in out.rglob('*') if p.is_file()})
                 with self.assertRaises(ValueError): package.freeze(candidate, 'pin', candidate/'nested')
             for path in out.rglob('*'):
                 if path.is_dir(): path.chmod(0o755)

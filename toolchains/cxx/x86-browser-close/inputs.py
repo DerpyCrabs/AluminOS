@@ -2,6 +2,10 @@
 import argparse, hashlib, json, shutil
 from pathlib import Path
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import input_cache
+
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -31,18 +35,18 @@ def freeze(candidate, expected, output):
         path = candidate / name
         if Path(name).is_absolute() or '..' in Path(name).parts or path.is_symlink() or sha(path) != expected_hash:
             raise ValueError('native build evidence changed')
-    if output.exists() or output.resolve().is_relative_to(candidate):
+    if output.resolve().is_relative_to(candidate):
         raise ValueError('fresh external frozen output required')
-    output.mkdir(parents=True)
+    input_cache.prepare(output)
     for row in value['inputs']:
-        shutil.copyfile(candidate / row['name'], output / row['name'])
+        input_cache.copy(candidate / row['name'], output / row['name'])
         if sha(output / row['name']) != row['sha256']:
             raise ValueError('copied native input changed')
-    (output / 'inputs-manifest.json').write_text(json.dumps(value['inputs'], indent=2) + '\n')
-    (output / 'link-inputs.txt').write_text(''.join(row['name'] + '\n' for row in value['inputs'] if row['kind'] != 'resources'))
-    shutil.copyfile(descriptor, output / 'browser-close-descriptor.json')
-    shutil.copytree(candidate / 'evidence', output / 'browser-close-evidence')
-    (output / 'provenance.json').write_text(json.dumps({'architecture': 'x86_64', 'candidate_sha256': expected, 'accepted': False}, indent=2) + '\n')
+    input_cache.write(output / 'inputs-manifest.json', json.dumps(value['inputs'], indent=2) + '\n')
+    input_cache.write(output / 'link-inputs.txt', ''.join(row['name'] + '\n' for row in value['inputs'] if row['kind'] != 'resources'))
+    input_cache.copy(descriptor, output / 'browser-close-descriptor.json')
+    input_cache.tree(candidate / 'evidence', output / 'browser-close-evidence')
+    input_cache.write(output / 'provenance.json', json.dumps({'architecture': 'x86_64', 'candidate_sha256': expected, 'accepted': False}, indent=2) + '\n')
     for path in output.rglob('*'):
         path.chmod(0o555 if path.is_dir() else 0o444)
     output.chmod(0o555)

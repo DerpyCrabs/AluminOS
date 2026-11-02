@@ -58,6 +58,8 @@ impl IdleArmStamp {
 
 #[cfg(not(test))]
 pub use hardware::{Binding, Error, InterruptState, PortRange, Runtime};
+#[cfg(not(test))]
+pub(crate) use hardware::with_local_interrupts_masked;
 #[cfg(all(not(test), feature="native-primary-idle"))]
 pub(crate) use hardware::{PrimaryIdleMask,PrimaryIdlePermit};
 #[cfg(not(test))]
@@ -508,6 +510,14 @@ mod hardware {
         super::super::irq_local::current().and_then(|local| local.depth())
             .expect("admitted Host mask CPU")
     }
+    /// Short allocation-free critical section, valid before Runtime admission.
+    /// Prevents a local preempted lock holder from blocking its own successor.
+    /// No scheduling, callbacks or escaping protected borrows inside `operation`.
+    pub(crate) fn with_local_interrupts_masked<R>(operation: impl FnOnce() -> R) -> R {
+        let _mask = LocalMask::new();
+        operation()
+    }
+
     struct LocalMask {
         saved: u64,
     }

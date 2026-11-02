@@ -2,6 +2,10 @@
 """Package/freeze the separately pinned x86 CPU presentation candidate."""
 import argparse, hashlib, importlib.util, json, os, shutil, subprocess, sys
 from pathlib import Path
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import input_cache
 sys.dont_write_bytecode = True
 from prepare import COMPILER, SOURCE, transform, validate_target
 from package import archive_members, ARCHIVE, MEMBER
@@ -53,18 +57,19 @@ def package(parent, compiled, output):
     print(sha(output/'descriptor.json'))
 
 def freeze(candidate, expected, output):
+    def cache_json(path, value): input_cache.write(path, json.dumps(value, indent=2)+'\n')
     assert sha(candidate/'descriptor.json')==expected
     descriptor=json.loads((candidate/'descriptor.json').read_text())
     assert descriptor['schema']==1 and descriptor['architecture']=='x86_64' and descriptor['accepted'] is False
     assert descriptor['compiler_sha256']==COMPILER and descriptor['source_sha256']==SOURCE
     base=base_identity();assert descriptor['base']==base
     rows=descriptor['inputs'];validate_rows(base,rows);authenticate(candidate,rows)
-    assert not output.exists();output.mkdir(parents=True)
+    input_cache.prepare(output)
     for row in rows:
-        shutil.copyfile(candidate/row['name'],output/row['name']);assert sha(output/row['name'])==row['sha256']
-    write(output/'inputs-manifest.json',rows)
-    (output/'link-inputs.txt').write_text(''.join(r['name']+'\n' for r in rows if r['kind']!='resources'))
-    write(output/'provenance.json',dict(schema=1,architecture='x86_64',candidate_sha256=expected,accepted=False))
+        input_cache.copy(candidate/row['name'],output/row['name']);assert sha(output/row['name'])==row['sha256']
+    cache_json(output/'inputs-manifest.json',rows)
+    input_cache.write(output/'link-inputs.txt', ''.join(r['name']+'\n' for r in rows if r['kind']!='resources'))
+    cache_json(output/'provenance.json',dict(schema=1,architecture='x86_64',candidate_sha256=expected,accepted=False))
     for path in output.iterdir():path.chmod(0o444)
     output.chmod(0o555)
 

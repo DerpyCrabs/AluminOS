@@ -5,6 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+import input_cache
 import re
 import shutil
 import socket
@@ -116,32 +120,27 @@ def freeze(output, selection):
     require(manifest_identity == [(row['name'], row['sha256']) for row in archives], 'archive evidence identity mismatch')
     require(archive_manifest.get('allocator_bridge_sha256') == bridge['sha256'], 'bridge evidence identity mismatch')
     output = Path(output)
-    require(not output.is_symlink() and not (output.exists() and (not output.is_dir() or any(output.iterdir()))), 'output must be new or empty')
     resolved_output = output.resolve()
     require(not resolved_output.is_relative_to(store), 'output must be outside the trial store')
-    output.mkdir(parents=True, exist_ok=True)
+    input_cache.prepare(output)
     manifest = []
     # Copy only validated bytes with exclusive creation, then hash the copy.
     for row in records:
         name = row['name']; destination = output / name
-        with (bundle / name).open('rb') as source, destination.open('xb') as target:
-            shutil.copyfileobj(source, target)
-        require(digest(destination) == row['sha256'], 'copied payload changed: ' + name)
+        input_cache.copy(bundle / name, destination, row['sha256'])
         manifest.append(dict(name=name, kind=row['kind'], sha256=row['sha256'], bytes=destination.stat().st_size, source=str(bundle / name), recorded_source=str(bundle / name)))
-    evidence_output = output / 'candidate-evidence'; evidence_output.mkdir()
+    evidence_output = output / 'candidate-evidence'; evidence_output.mkdir(exist_ok=True)
     for row in evidence + [dict(name='descriptor.json', sha256=expected)]:
         destination = evidence_output / row['name']
-        with (bundle / row['name']).open('rb') as source, destination.open('xb') as target:
-            shutil.copyfileobj(source, target)
-        require(digest(destination) == row['sha256'], 'copied evidence changed: ' + row['name'])
+        input_cache.copy(bundle / row['name'], destination, row['sha256'])
     link_names = [row['name'] for row in manifest if row['kind'] != 'resources']
     require(len(link_names) == 77 and len(set(link_names)) == 77, 'unexpected link count')
-    (output / 'link-inputs.txt').write_text(''.join(name + '\n' for name in link_names))
-    (output / 'arm-isa.txt').write_text(arm_isa + '\n')
-    (output / 'inputs-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    input_cache.write(output / 'link-inputs.txt', ''.join(name + '\n' for name in link_names))
+    input_cache.write(output / 'arm-isa.txt', arm_isa + '\n')
+    input_cache.write(output / 'inputs-manifest.json', json.dumps(manifest, indent=2) + '\n')
     provenance = dict(schema=1, architecture='aarch64', selection='candidate', accepted=False, id=candidate, normal_ram=normal, compiler_sha256=COMPILER_SHA256, descriptor_sha256=expected, archive_count=76, link_count=77, evidence_sha256={row['name']: row['sha256'] for row in evidence}, audit=dict(complete=audit['complete'], uncovered=audit['uncovered']), accepted_resource_sha256=activation['resources']['sha256'])
     provenance['arm_isa'] = arm_isa
-    (output / 'provenance.json').write_text(json.dumps(provenance, indent=2) + '\n')
+    input_cache.write(output / 'provenance.json', json.dumps(provenance, indent=2) + '\n')
     for path in output.rglob('*'):
         if path.is_file():
             path.chmod(0o444)

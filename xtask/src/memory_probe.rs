@@ -10,6 +10,7 @@ pub enum MemoryCase {
     RetiredAlias,
 }
 impl MemoryCase {
+    pub const POST: [Self; 4] = [Self::WriteText, Self::WriteRodata, Self::ExecuteData, Self::RetiredAlias];
     pub const fn id(self) -> &'static str {
         match self {
             Self::Capacity => "capacity",
@@ -76,6 +77,7 @@ pub enum ImageCase {
     MemoryCompare,
     OwnerLedger,
     Memory(MemoryCase),
+    MemoryPost,
 }
 impl ImageCase {
     pub const ALL: [Self; 16] = [
@@ -96,8 +98,16 @@ impl ImageCase {
         Self::Network,
         Self::Cxx,
     ];
+    pub fn suite() -> Vec<Self> {
+        Self::ALL.into_iter().filter_map(|case| match case {
+            Self::Memory(MemoryCase::WriteText) => Some(Self::MemoryPost),
+            Self::Memory(MemoryCase::WriteRodata | MemoryCase::ExecuteData | MemoryCase::RetiredAlias) => None,
+            other => Some(other),
+        }).collect()
+    }
     pub const fn id(self) -> &'static str {
         match self {
+            Self::MemoryPost => "memory-post",
             Self::Smp => "smp",
             Self::SmpTopology => "smp-topology",
             Self::SmpRuntime => "smp-runtime",
@@ -149,6 +159,7 @@ impl ImageCase {
     }
     pub const fn feature(self) -> Option<&'static str> {
         match self {
+            Self::MemoryPost => Some("test-memory-post"),
             Self::Smp => Some("test-smp"),
             Self::SmpTopology => Some("test-smp-topology"),
             Self::SmpRuntime => Some("test-smp-runtime"),
@@ -233,6 +244,20 @@ impl ImageCase {
             Self::Memory(MemoryCase::Capacity | MemoryCase::MalformedTable)
         )
     }
+}
+
+pub fn classify_memory_post(arch: Arch, serial: &str) -> Result<(), String> {
+    let records: Vec<_> = serial.lines().filter(|line| line.contains("MEMORY-PROBE")).collect();
+    if records.len() != 12 { return Err("post-memory suite requires four complete probes".into()); }
+    for (index, case) in MemoryCase::POST.into_iter().enumerate() {
+        let prefix = format!("AluminOS: MEMORY-PROBE v=1 case={} ", case.id());
+        if !records[index*3..index*3+3].iter().all(|line| line.starts_with(&prefix)) {
+            return Err("post-memory probe order or identity changed".into());
+        }
+        let isolated = serial.split_inclusive('\n').filter(|line| !line.contains("MEMORY-PROBE") || line.starts_with(&prefix)).collect::<String>();
+        classify_memory_probe(arch, case, &isolated)?;
+    }
+    Ok(())
 }
 
 // This parser verifies serial evidence only. The caller must also require the
@@ -484,6 +509,7 @@ fn verify_fault(arch: Arch, case: MemoryCase, evidence: &str) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
+    use super::classify_memory_post;
     use crate::{classify_memory_probe, Arch, ImageCase, MemoryCase, Verdict};
 
     fn prefix(arch: Arch, case: MemoryCase) -> String {
@@ -644,6 +670,36 @@ mod tests {
         format!(
             "AluminOS: BOOT-STATE end support=unvalidated\nAluminOS: ABI stack aligned=true\nAluminOS: OWNED-MEMORY roots={roots} tables=4 leaves=10 page-size=4096\nAluminOS: ACPI reread checksum=ok\n{p} event=begin\n{p} event=fault vector={vector} pc=0xffff800000001000 address=0xffff800000002000 status={status:#018x} expected-pc=0xffff800000001000 expected-address=0xffff800000002000 expected-status={status:#018x} status-mask={mask:#018x} fault-count=1 restored=1\n{p} event=pass\nAluminOS: TEST PASS\n"
         )
+    }
+    #[test]
+    fn grouped_post_cases_require_every_fault_in_order_and_restore() {
+        for arch in [Arch::Aarch64, Arch::X86_64] {
+            let mut serial = post(arch, MemoryCase::WriteText).lines()
+                .filter(|line| !line.contains("MEMORY-PROBE") && !line.contains("TEST PASS"))
+                .map(|line| format!("{line}\n")).collect::<String>();
+            for case in MemoryCase::POST {
+                serial.extend(post(arch, case).lines().filter(|line| line.contains("MEMORY-PROBE")).map(|line| format!("{line}\n")));
+            }
+            serial.push_str("AluminOS: TEST PASS\n");
+            classify_memory_post(arch, &serial).unwrap();
+            for changed in [serial.replace("restored=1", "restored=0"),
+                serial.replace("fault-count=1", "fault-count=2"), serial.replace("case=write-rodata", "case=write-text"),
+                serial.replace("AluminOS: TEST PASS\n", ""),
+                serial.lines().filter(|line| !line.contains("case=retired-alias")).map(|line|format!("{line}\n")).collect(),
+                format!("{serial}AluminOS: MEMORY-PROBE unknown\n")] {
+                assert!(classify_memory_post(arch, &changed).is_err());
+            }
+        }
+    }
+    #[test]
+    fn normal_suite_preserves_all_case_coverage_with_fewer_boots() {
+        let expected: std::collections::BTreeSet<_> = ImageCase::ALL.iter().map(|case|case.id()).collect();
+        let suite = ImageCase::suite();
+        assert_eq!(suite.len(), 13);
+        let actual: std::collections::BTreeSet<_> = suite.into_iter().flat_map(|case|
+            if case == ImageCase::MemoryPost { MemoryCase::POST.iter().map(|case|case.id()).collect::<Vec<_>>() }
+            else { vec![case.id()] }).collect();
+        assert_eq!(actual, expected);
     }
     #[test]
     fn valid_post_cases_both_architectures() {

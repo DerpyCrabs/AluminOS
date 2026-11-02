@@ -4,6 +4,10 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[0]))
+import input_cache
 import shutil
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -126,8 +130,6 @@ def apply_compatibility(records, entry_root, layer, root):
 
 
 def freeze_files(output, records, provenance):
-    if output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
-        raise ValueError('output must be new or empty')
     names = set()
     # Validate the whole set before copying. Copy hashes also catch input changes.
     for record in records:
@@ -138,19 +140,16 @@ def freeze_files(output, records, provenance):
         source = Path(record['source'])
         if not source.is_file() or digest(source) != record['sha256']:
             raise ValueError(f'input SHA256 mismatch or missing file: {source}')
-    output.mkdir(parents=True, exist_ok=True)
+    input_cache.prepare(output)
     manifest = []
     for record in records:
         destination = output / record['name']
-        with Path(record['source']).open('rb') as source, destination.open('xb') as target:
-            shutil.copyfileobj(source, target)
-        if digest(destination) != record['sha256']:
-            raise ValueError(f'copied input changed: {destination}')
+        input_cache.copy(Path(record['source']), destination, record['sha256'])
         manifest.append(dict(record, bytes=destination.stat().st_size))
         destination.chmod(0o444)
-    (output / 'link-inputs.txt').write_text(''.join(r['name'] + '\n' for r in records if r['kind'] != 'resources'))
-    (output / 'inputs-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    (output / 'provenance.json').write_text(json.dumps(dict(schema=1, architecture='x86_64',
+    input_cache.write(output / 'link-inputs.txt', ''.join(r['name'] + '\n' for r in records if r['kind'] != 'resources'))
+    input_cache.write(output / 'inputs-manifest.json', json.dumps(manifest, indent=2) + '\n')
+    input_cache.write(output / 'provenance.json', json.dumps(dict(schema=1, architecture='x86_64',
                                                          evidence_sha256=provenance), indent=2) + '\n')
     for path in output.iterdir():
         path.chmod(0o444)

@@ -21,7 +21,7 @@ from metrics import Sampler
 
 ROOT=HERE.parents[1]
 # Helper pins are independent of the authenticated guest image.
-FLOW_SHA='95feaf5ffe0d70e9e4e800800c56e37229206e235f6e14c06b13275e2333893b'
+FLOW_SHA='71ec13412c64626114a000156de2afa273f5d25f93785ef0f5fa7cdbb8a0ee56'
 ORACLE_SHA='13ee951e2532a8e6db62936179d22abfbace5f4753f9bd9c0dbf1bc8f747b052'
 DISPLAY_SHA='8a3d51534f2b5100ac09951b0f19f1e9f5715c5a66d952be0fbdbec045b3d813'
 
@@ -82,7 +82,7 @@ def run(args):
     require_port(18444,reuse_address=True)
     output.mkdir(parents=True,exist_ok=False)
     executed=output/'executed';executed.mkdir()
-    helpers=[HERE/name for name in ('run_x86.py','x86.py','provision_x86.py','flow.py','oracle.py','metrics.py','display.py','trace_reader.py','frame_layout.py','guest_timing.py','userflow.py','window_progress.py')]
+    helpers=[HERE/name for name in ('run_x86.py','x86.py','provision_x86.py','flow.py','oracle.py','metrics.py','display.py','trace_reader.py','frame_layout.py','guest_timing.py','userflow.py','window_progress.py','menus.py','http_cache.py')]
     helpers += [ROOT/'xtask/https_fixture.py',ROOT/'tests/desktop-media/audio_oracle.py',ROOT/'apps/derp/image_oracle.py',ROOT/'apps/derp/prepare_media.py']
     for helper in helpers:shutil.copyfile(helper,executed/helper.name)
     x86.record(executed/'manifest.json',{helper.name:x86._provision.sha(helper) for helper in helpers})

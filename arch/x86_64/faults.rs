@@ -186,7 +186,7 @@ mod hardware {
         cs: u16,
         _cpu: PhantomData<*mut ()>,
         #[cfg(feature = "test-memory")]
-        probe_used: bool,
+        probe_used: crate::memory_probe::ProbeSet,
     }
     struct Machine {
         gdtr: Descriptor,
@@ -240,8 +240,7 @@ mod hardware {
             use crate::memory_probe::ProbeError;
             use super::super::memory_probe;
             self.verify_current().map_err(|_| ProbeError::Setup)?;
-            if self.probe_used { return Err(ProbeError::RepeatedFault); }
-            self.probe_used = true;
+            self.probe_used.claim(case)?;
             let mut temporary = [Gate::ZERO; 256];
             // SAFETY: private permanent IDT, initialized by this Installed token;
             // sole CPU, no writable aliases. Copy preserves fatal IST gates.
@@ -318,7 +317,7 @@ mod hardware {
         let token=Installed {apic:core::arch::x86_64::__cpuid(1).ebx>>24,
             gdtr:Descriptor{base:storage+core::mem::offset_of!(Resources,gdt)as u64,limit:511},
             idtr:Descriptor{base:mapping_vectors(cpu)?.0,limit:4095},cs:code as u16,_cpu:PhantomData,
-            #[cfg(feature="test-memory")] probe_used:false};
+            #[cfg(feature="test-memory")] probe_used:crate::memory_probe::ProbeSet::new()};
         token.verify_current()
     }
     /// Reserve NMI exclusively for lock-free shootdown on the closed SMP board.
@@ -466,7 +465,7 @@ mod hardware {
             cs: before.cs,
             _cpu: PhantomData,
             #[cfg(feature = "test-memory")]
-            probe_used: false,
+            probe_used: crate::memory_probe::ProbeSet::new(),
         };
         installed.verify_current()?;
         owned.code.store(before.cs.into(),Ordering::Release);

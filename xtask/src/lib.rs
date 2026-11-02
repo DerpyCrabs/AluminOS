@@ -17,6 +17,9 @@ pub mod memory_compare;
 pub mod owner_ledger;
 pub use memory_probe::{classify_memory_probe, ImageCase, MemoryCase};
 pub mod qmp;
+pub mod timing;
+pub mod vm_inputs;
+pub mod serial_events;
 pub mod input;
 pub mod text;
 #[derive(Debug, Default)]
@@ -169,6 +172,8 @@ pub fn qemu_args(arch: Arch, fat: &Path, code: &Path, vars: &Path) -> Vec<String
             "none",
             "-nic",
             "none",
+            "-boot",
+            "menu=on,splash-time=0",
             "-no-reboot",
         ]
         .iter()
@@ -362,6 +367,7 @@ mod tests {
             }
             assert!(pair("-serial", "stdio"));
             assert!(pair("-nic", "none"));
+            assert!(pair("-boot", "menu=on,splash-time=0"));
             assert!(
                 !args
                     .iter()

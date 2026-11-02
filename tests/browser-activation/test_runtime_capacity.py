@@ -91,7 +91,7 @@ queue.request_quit();queue.dispatch_one();assert!(queue.retired_after_quit());
             + json.dumps(str(ROOT / 'services/executor')) + '}\n')
         for name, features in [('single', []), ('smp', ['test-browser-smp'])]:
             command = ['rustup', 'run', 'nightly-2026-10-26', 'cargo', 'run', '--offline',
-                       '--manifest-path', str(manifest), '--target-dir', str(output / 'consumer')]
+                       '--manifest-path', str(manifest), '--target-dir', str(ROOT / 'target/host-fixtures')]
             if features:
                 command += ['--features', ','.join(features)]
             execute(command, name + '-run')

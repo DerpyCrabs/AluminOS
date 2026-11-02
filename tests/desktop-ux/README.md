@@ -279,12 +279,222 @@ hooks; `frontend-working` validates the edited frontend tree. Earlier
 baseline01, userflow01/02 and trace01/02/03 are retained. The SIGTERM-ended perf
 capture in trace02 is partial exploratory evidence only.
 
-### Coherent frame publication and heap ownership
+### Desktop latency optimization, 2026-11-01
 
-Frame transactions and per-heap allocator ownership are implemented. Independent
-compositor execution and native management of retained decorations remain unfinished.
-The ordinary-browser `window-progress` case remains failing: 600 ms JS/layout
-work prevents peer callbacks and frames (mind `browser-progress-red01`).
+The matched x86 KVM userflow on mind found substantial overhead at native
+boundaries, rather than a slow backend (its headers generally took 1–3 ms).
+The normal process now uses:
+
+- An installed CPU-local TSC_AUX identity instead of CPUID on each foreign entry.
+  RDTSCP is admitted at installation; unsupported CPUs retain CPUID. AP admission
+  clears the bootstrap token. IRQ, poison and owner checks remain in force.
+- Memory-decode admission retained by the exclusive PCI function claim. Hardware
+  command readback remains at enable/transfer; BAR operations check the live
+  claim, borrow, mapping and extent without another config-space MMIO read.
+- The existing exact TickScale conversion and read-only counter capability on
+  ordinary x86, avoiding a mutable Host transaction for every clock read.
+- One rendering clock for native ShellView windows, including reentrant close
+  and reopen, rather than one global rendering request timer per window.
+- A single binding-name index during LibJS module export validation. The normal
+  authenticated build replaces Parser.o; its regression executes the production
+  loop and rejects the old quadratic traversal while checking error order,
+  aliases, repeated declarations and separate modules.
+
+Three-round measurements (guest input to the first correlated framebuffer
+publication, milliseconds; each captured frame also passes the visual oracle):
+
+| Action | Baseline `trace05` median | `optimized-final01` median | Candidate range |
+| --- | ---: | ---: | ---: |
+| Open Library | 3089 | 1185 | 1177–1261 |
+| Open image | 4173 | 1457 | 1420–1511 |
+| Enter Source | 139 | 167 | 165–167 |
+| Enter CopyTarget | 134 | 159 | 151–162 |
+| Return Home | 92 | 94 | 87–142 |
+
+Opening windows improved substantially; directory transitions did **not** get
+faster. These are small samples, not p95 estimates or physical display latency.
+The final run has no perf sampler and passes all 18 actions. The render-pulse
+regression also checks reentrant removal and idempotent retirement.
+
+Discarded trials remain archived: lazy frontend routes (`lazy01`, `lazy02`)
+slowed window startup; module var-name deduplication (`module01`) gave no clear
+flow improvement; RDPID (`rdpid01`) and TCP Nagle/ACK changes (`network01`,
+`pulse01`) gave no durable additional benefit. No alternative runtime modes or
+frontend changes from those trials remain. The TCP patch is retained only in
+ignored `artifacts/desktop-flow/tcp-low-latency.patch`.
+
+Raw images, first-frame screenshots, trace snapshots/events, request logs and
+reports remain at `mind:~/Projects/AluminOS-build/target/desktop-flow/`.
+Local summaries and build/test transcripts are under ignored
+`artifacts/desktop-flow/`; failed builds and runs are retained too.
+`identity01/userflow-replay-input-boundary.json` is an explicit offline replay:
+the initial reducer wrongly rejected a previous frame between checkpoint and
+input. The fixed reducer excludes events preceding input and cannot accept an
+operation that started before it; the original failed report remains unchanged.
+
+Reproduce with the normal authenticated remote build and the frozen image:
+
+```sh
+scripts/remote.sh build --target x86_64 --case browser-desktop-media
+# On mind, using the already authenticated image and immutable backend fixture:
+python3 -B tests/desktop-ux/run_x86.py \
+  --image target/desktop-flow/image-optimized-final01 \
+  --fixture target/desktop-flow/fixture02 \
+  --output target/desktop-flow/recheck-optimized \
+  --bundle /home/crab/Projects/AluminOS-mind/target/qemu-bundle --stages userflow
+```
+
+Keep the explicit candidate/compiler/assets environment from the image's build
+receipt; this command does not select a different browser archive implicitly.
+The x86 SMP runtime validator passes on Spark2; the changed shell/parser also
+compile with the pinned ARM SDK. ARM userflow latency has not been measured here.
+
+Validation: 218 platform tests passed (one unrelated ignored), 26 foreign-context
+checks passed, 211 desktop-UX checks passed (five environment-specific skips),
+and the pinned SDK module-validation test passed separately, including its
+quadratic mutant. TickScale matches the wide-integer oracle on boundary cases,
+1,000,000 random pairs and the mind counter frequency (3,686,400,000 Hz).
+
+The shared rendering clock is **not** a slow-window isolation guarantee. It only
+coalesces rendering opportunities; it does not wait for all windows. The measured
+x86 path still copies/presents synchronously on the browser owner, and the
+scheduler is cooperative. Native surfaces already have explicit write/finish/
+reader ownership, but no asynchronous GPU acquire/release timeline is provided
+by this change. Independent presentation needs a latest-ready frame per window,
+nonblocking compositor selection at the output deadline and buffer release after
+its final reader. CPU fairness additionally requires independently schedulable
+engine work; fences alone cannot make a long JS/layout/raster task yield.
+The `window-progress` workload below now reproduces execution starvation.
+Input-to-scanout isolation remains a separate acceptance requirement.
+
+### Independent windows: failing execution regression
+
+`window-progress` opens two ordinary Library windows and moves the active one
+beside its peer so both are visible. A fixture-only script provides continuous
+`requestAnimationFrame` observations and finite 600 ms F8 (JS) / F9 (forced
+style/layout) workloads. Execution observations use distinct trace kinds 15–17;
+they cannot advance the model revision or satisfy a directory/image oracle.
+No production frontend, live desktop or VM is modified. This is a test workload
+in the existing runner, not another OS execution mode.
+
+The oracle requires the peer to be alive before and after the workload, make
+progress during it, and have no interval longer than 100 ms without progress.
+Missing/duplicated/lost records fail admission. Screenshot intervals do not enter
+the measurement. These are execution timestamps, **not scanout latency**.
+
+Baseline on mind, `target/desktop-flow/window-progress-baseline04`: JS blocks the
+peer for 599.960 ms; forced layout blocks it for 600.212 ms. Neither interval has
+a single peer callback. Both regressions fail against the current architecture;
+there is no expected-failure switch or weakened threshold. The two-window
+rendered result was inspected. The first three diagnostic runs are retained,
+including a rejected marker scheme, an occluded-title failure and the initial
+overlapping-window measurement.
+
+Reproduce on mind after building/freezing the ordinary instrumented image:
+
+```sh
+python3 -B tests/desktop-ux/window_progress.py \
+  target/desktop-flow/fixture02 target/desktop-flow/fixture-window-progress03
+python3 -B tests/desktop-ux/run_x86.py \
+  --image target/desktop-flow/image-window-progress01 \
+  --fixture target/desktop-flow/fixture-window-progress03 \
+  --output target/desktop-flow/window-progress-new \
+  --bundle /home/crab/Projects/AluminOS-mind/target/qemu-bundle \
+  --stages window-progress
+```
+
+Use fresh output paths; reuse an already prepared fixture without preparing it
+again. The current expected command exit is nonzero. Inspect
+`vm/flow/window-progress.json`, `result.json`, `trace/events.jsonl`,
+`trace/reads.jsonl` and the retained `trace/ring-*.bin` before rerunning.
+Local summaries/images are under ignored `artifacts/window-progress/`; complete
+raw VM evidence and frozen images remain on mind/Spark2 under `target/`.
+
+Ten focused harness checks pass; the desktop-UX suite before the last two
+fixture-admission checks ran 219 tests (214 passed, five environment skips).
+Two browser-surface tests pass, including a new held-writer/retained-front case:
+another window completes 32 write/publish/read cycles, and a cropped retained
+reader still prevents premature reuse of the first window's buffer.
+
+### Architecture contract and implementation prerequisites
+
+**Status: scheduler preemption and retained frame transactions implemented;
+independent engines and compositor scheduling remain unfinished.** The chosen target remains one process
+and one shared address space. No window gets a process, page-table sandbox or
+copied message transport.
+
+System applications (including Derp and Media Server) may share one engine and
+event loop. Browser tabs must have independent execution contexts; the compositor
+must remain independent of all script/layout execution. `window-progress` now
+opens two ordinary browser pages without native application bindings. Standard
+`performance.mark` entries identify work and peer callbacks; acceptance also
+requires correlated peer frames to reach scanout during the work interval.
+Callbacks alone cannot pass it. On mind, `browser-progress-red01` reproduces
+approximately 600 ms of both JS and layout work with zero peer callbacks and
+zero peer frames. This remains a failing acceptance test, not a completed fix.
+
+Each independent browser context needs an engine execution context:
+its own scheduler task/stack, VM, GC heap, event queue, timers and retirement
+state. Related DOM windows that synchronously access each other must remain in
+the same engine context. Native services, executable code, immutable resources
+and pixel allocations remain shared. Cross-context commands carry identities,
+owned native values and immutable buffer references, never foreign JS/GC roots.
+Shared cookies/storage/feed state belongs to synchronized native services;
+mutating the existing C++ profile objects concurrently is not admissible.
+
+The pinned SDK has concrete single-engine dependencies that must move together:
+
+- `LibWeb/Bindings/MainThreadVM.cpp`: process-global `s_main_thread_vm`.
+- `LibGC/Heap.cpp`: upstream process-global `s_the`; the normal build now uses
+  a thread-local current heap and explicitly owned allocator lifetimes.
+- `AluminOSBrowser/CoreLoop.cpp`: one installed loop/manager; every callback and
+  timer is sent to the fixed browser owner.
+- `Embedding.cpp`: global roots, pending keys and retirement bookkeeping.
+- `browser_owner.rs`: fixed task assertions and owner-only `RefCell<State>`,
+  including desktop/display state. A producer cannot simply call it from a worker.
+
+Changing only those globals to TLS is insufficient: audit interned strings,
+resource caches, plugin registration, stack-root scanning and callback teardown.
+GC roots must be collected only by their owning heap, including when another
+engine task is paused. Keep owner assertions; replace the fixed singleton owner
+with an authenticated engine identity rather than relaxing the checks.
+
+The compositor needs its own execution context and ownership of desktop/display
+state. Rendering threads publish immutable completed buffers directly to it;
+presentation must not return through an engine's JS event queue. Each window has
+a bounded latest-ready slot plus the frame currently being read. At an output
+deadline, select ready frames independently and retain the previous frame for
+late windows. Superseded unpublished frames are released without composition.
+Reconfiguration/close increments a generation: late submissions from a retired
+generation cannot resurrect a window or replace new backing stores.
+
+For the current CPU renderer, finishing the exclusive write lease and publishing
+an immutable `Image` provides readiness through release/acquire synchronization.
+Actual last-reader retirement provides buffer release; a paint callback ACK does
+not. Preserve the tested `SurfacePool` exclusion rather than adding fake GPU
+fences. Route x86 and ARM through this same ownership contract. GPU timeline
+fences belong at a future GPU producer boundary, not in the CPU test harness.
+
+Separate tasks alone do not solve the failing tests. Interrupt-return tails now
+preserve asynchronous integer and baseline FP/SIMD state on each task's stack,
+then reschedule through the fixed-home scheduler. IRQ handlers never call Rust
+scheduling code. Native `smp-runtime` checks on both x86 and ARM passed with a
+non-yielding assembly task and a same-CPU peer that deliberately overwrites
+caller-saved integer/vector registers (also x87 on x86). Complete raw runs:
+
+- Spark2 `target/xtask/logs/run-1793558955265161819-3808/` (x86).
+- Spark2 `target/xtask/logs/run-1793559000833841198-12694/` (ARM).
+- Mind `target/desktop-flow/preemption-userflow01/` (18 existing userflow actions).
+- Local ignored `artifacts/window-execution/` retains command transcripts.
+
+This does not qualify concurrent Ladybird engines. Upstream
+`GC_DEFINE_ALLOCATOR` owns process-global mutable block lists per cell type.
+The normal build now treats those allocators as descriptors and routes allocations
+to per-heap mutable allocators, unlinked and destroyed after final collection.
+Shared `AK::RefCounted`/interned-string state still needs an audit and coherent
+recompilation. A successful single-engine userflow is not evidence of
+cross-engine GC or reference-count safety. Bounded non-preemptible sections,
+including heap/Host locks, remain part of that audit.
 
 The desktop now publishes shell raster, window geometry, input regions and
 semantic controls as one retained frame transaction. The actual display-list
@@ -336,6 +546,17 @@ The existing complete x86 userflow passes with this allocator change in mind
 `target/desktop-flow/engine-heap03/`. Current-phase command transcripts, including
 failed test builds/runs, are retained locally in `artifacts/engine-contexts/`.
 
+Reserving one CPU per window would fail when there
+are more windows than CPUs and is not the selected design. The compositor must
+never wait for application work or invoke JS while holding its state.
+
+Completion requires the same failing JS/layout cases to pass on one vCPU and
+with more active windows than vCPUs, plus a stalled-raster case, peer input-to-
+scanout timings, close/resize with late publications, bounded frame retention,
+and independent GC under allocation pressure. The existing userflow must also
+remain correct. Neither native buffer ownership tests nor compilation alone
+prove these guarantees.
+
 ### Independent native compositor
 
 Window placement, stacking, clipping and retained scene ownership now live in
@@ -372,3 +593,63 @@ local decoration clients, shared appearance and stable editor identities.
 
 Final ARM native shell compilation passed (`surfaces-arm09`); ARM VM behavior
 was not requalified by this x86 run. Bootstrap source-policy checks passed.
+
+### Userflow optimization qualification (2026-11-02)
+
+The normal shell build now compiles Skia's fixed-size raster copies as compiler
+intrinsics, keeps captured pixels in BGRA, copies only visible rows without a
+redundant clear, and enables the engine's partitioned HTTP memory cache. Cache
+replacement removes the previous matching representation (reload previously
+left a stale first match). Each partition retains at most 16 MiB of body data,
+128 completed entries and 64 pending entries; the cache indexes 16 partitions.
+In-flight owners can outlive partition eviction. These are normal build changes,
+not an optional performance mode. SDK source pins and exact build flags are
+recorded in shell provenance for both architectures.
+
+Matched x86 runs on mind, three action samples (six root-navigation samples),
+using guest input-to-scanout timestamps:
+
+| Action | Before median | After median |
+| --- | ---: | ---: |
+| Open another Library | 1208 ms | 554 ms |
+| Open image | 1393 ms | 694 ms |
+| Enter Source | 205 ms | 123 ms |
+| Enter CopyTarget | 197 ms | 115 ms |
+| Return to root | 83 ms | 69 ms |
+
+Raw baseline and final data: mind's build checkout,
+`target/desktop-flow/flow-opt-baseline01/` and `flow-opt-timing01/`.
+The combined `flow-opt-heap01/` run also passed output reflow, context menus,
+compositor progress during blocking work, and eight real-fetch cache checks.
+The cache negative control `flow-opt-cache-control01/` fails when default fetch
+returns stale A after reload stored B. `http_cache.prepare` creates its fixture;
+`--stages http-cache` executes it through the ordinary browser and backend.
+`test_http_cache.py` separately checks body/count eviction, including empty bodies.
+
+A stress run (`flow-opt-final01/`) exposed an allocator lock stall: all 505
+profile samples were in the deallocation lock's wait loop. An unmasked Vec
+retirement could be preempted while holding that lock. Metadata locking now
+owns its local interrupt mask and releases the lock before restoring interrupts.
+`tests/heap/preemption.py` tests immediate rescheduling, nesting and unwind order;
+its unmasked negative control fails. Failure capture now retains guest registers,
+stack and scanout before teardown, through the session's existing QMP connection.
+
+Reproduce on mind with an authenticated normal image and prepared fixture:
+
+```sh
+python3 -B tests/desktop-ux/run_x86.py \
+  --image target/desktop-flow/image-flow-opt-heap02 \
+  --fixture target/desktop-flow/fixture-cache01 \
+  --output target/desktop-flow/NEW-RUN \
+  --bundle /home/crab/Projects/AluminOS-mind/target/qemu-bundle \
+  --stages userflow
+```
+
+The Python suite, scene/browser-services tests, allocator tests, SDK raster
+bit-equivalence tests, normal x86 build and source policy checks passed. Native
+ARM shell compilation passed; ARM VM timings are not qualified here. Existing
+geometry/fresh-content and PNG-rotation stages also failed against unchanged
+`menus08` in `flow-opt-controls01/`; they are not counted as passes. Opening the
+image in userflow passes. Command transcripts and inspected image captures are
+in local ignored `artifacts/engine-contexts/`; failed and ineffective experiments
+remain there and in the corresponding remote run directories.

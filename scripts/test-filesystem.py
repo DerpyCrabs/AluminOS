@@ -3,9 +3,13 @@
 import sys
 from pathlib import Path
 
-for argument in sys.argv[1:]:
-    text = Path(argument).read_text(errors='replace')
+def verify(text):
     marker = 'AluminOS: RAM-FS create/write/read/truncate/remove=ok'
     assert text.splitlines().count(marker) == 1, 'missing or duplicate filesystem interaction'
     assert text.index('AluminOS: ACPI reread checksum=ok') < text.index(marker) < text.index('AluminOS: TEST ')
-    print(f'{argument}: heap-backed RAM filesystem interaction verified')
+
+
+if __name__ == "__main__":
+    for argument in sys.argv[1:]:
+        verify(Path(argument).read_text(errors="replace"))
+        print(f"{argument}: filesystem evidence verified")

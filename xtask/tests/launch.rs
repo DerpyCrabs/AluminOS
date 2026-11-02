@@ -1,6 +1,26 @@
 use std::path::Path;
 use xtask::{Arch, ImageCase};
 #[test]
+fn automated_boot_requires_zero_firmware_wait() {
+    let path = Path::new("/owned");
+    for arch in [Arch::Aarch64, Arch::X86_64] {
+        let args = xtask::qemu_args(arch, path, path, path);
+        xtask::launch::validate_base(arch, &args).unwrap();
+        let index = args.iter().position(|v| v == "-boot").unwrap();
+        for value in ["menu=off", "menu=on", "menu=on,splash-time=5000"] {
+            let mut changed = args.clone();
+            changed[index + 1] = value.into();
+            assert!(xtask::launch::validate_base(arch, &changed).is_err());
+        }
+        let mut missing = args.clone();
+        missing.drain(index..index + 2);
+        assert!(xtask::launch::validate_base(arch, &missing).is_err());
+        let mut duplicate = args;
+        duplicate.extend(["-boot".into(), "menu=on,splash-time=0".into()]);
+        assert!(xtask::launch::validate_base(arch, &duplicate).is_err());
+    }
+}
+#[test]
 fn x86_browser_gpu_has_explicit_large_q35_profile() {
     let p=Path::new("/owned");let case=ImageCase::BrowserGpu;
     let args=xtask::qemu_args_for_case(Arch::X86_64,p,p,p,case);

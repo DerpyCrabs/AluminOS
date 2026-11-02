@@ -28,3 +28,21 @@
   interaction and inspect its rendered result.
 - Repeat passing checks only after relevant changes or new evidence. Diagnose
   runs that substantially exceed their normal duration.
+
+## Build and VM diagnostics
+
+- Use the normal `scripts/remote.sh` process; it reuses runner build outputs.
+- Before repeating a VM run for diagnosis, read
+  `target/remote-evidence/<runner>/latest.json` and the linked `summary.md` or
+  `summary.json`. Reports include final validation outcomes, timings, serial/QMP
+  evidence, errors and retained remote build paths. Earlier reports remain in
+  their invocation directories.
+- `outcome.json` records completion of all host validators. `TEST PASS` and an
+  intermediate `result.txt` alone are insufficient; expected negative tests can
+  legitimately complete with a guest `TEST FAIL`. Diagnostic acceptance notes
+  still apply even when harness execution succeeds.
+- Use `serial-events.jsonl` for host-observed boot chronology and
+  `failure-state.json` for timeout/QMP failures. Raw logs are authoritative;
+  report excerpts can be truncated. Inspect retained images/logs or rerun a
+  validator on saved evidence before booting again. Rebuild/retest when relevant
+  inputs change; a previous successful report is not evidence for a new image.

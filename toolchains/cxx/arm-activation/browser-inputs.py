@@ -4,6 +4,10 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import input_cache
 import shutil
 
 HERE = Path(__file__).resolve().parent
@@ -44,8 +48,6 @@ def inputs(archive_root=ARCHIVES, bridge=BRIDGE, resources=RESOURCES):
 def freeze(output, archive_root=ARCHIVES, bridge=BRIDGE, resources=RESOURCES):
     output = Path(output)
     records, provenance = inputs(Path(archive_root), Path(bridge), Path(resources))
-    if output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
-        raise ValueError('output must be new or empty')
     names = set()
     for record in records:
         name = record['name']
@@ -57,22 +59,19 @@ def freeze(output, archive_root=ARCHIVES, bridge=BRIDGE, resources=RESOURCES):
             raise ValueError(f'input SHA256 mismatch or missing file: {source}')
         if 'bytes' in record and source.stat().st_size != record['bytes']:
             raise ValueError(f'input size mismatch: {source}')
-    output.mkdir(parents=True, exist_ok=True)
+    input_cache.prepare(output)
     manifest = []
     for record in records:
         destination = output / record['name']
-        with Path(record['source']).open('rb') as source, destination.open('xb') as target:
-            shutil.copyfileobj(source, target)
-        if digest(destination) != record['sha256']:
-            raise ValueError(f'copied input changed: {destination}')
+        input_cache.copy(Path(record['source']), destination, record['sha256'])
         destination.chmod(0o444)
         manifest.append(dict(record, bytes=destination.stat().st_size))
     link_names = [r['name'] for r in records if r['kind'] != 'resources']
     if len(link_names) != 77 or len(set(link_names)) != 77:
         raise ValueError('wrong link input count')
-    (output / 'link-inputs.txt').write_text(''.join(name + '\n' for name in link_names))
-    (output / 'inputs-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    (output / 'provenance.json').write_text(json.dumps(dict(schema=1, architecture='aarch64', archive_count=76, link_count=77, evidence_sha256=provenance), indent=2) + '\n')
+    input_cache.write(output / 'link-inputs.txt', ''.join(name + '\n' for name in link_names))
+    input_cache.write(output / 'inputs-manifest.json', json.dumps(manifest, indent=2) + '\n')
+    input_cache.write(output / 'provenance.json', json.dumps(dict(schema=1, architecture='aarch64', archive_count=76, link_count=77, evidence_sha256=provenance), indent=2) + '\n')
     for path in output.iterdir():
         path.chmod(0o444)
     output.chmod(0o555)

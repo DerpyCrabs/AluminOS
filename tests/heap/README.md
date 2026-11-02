@@ -72,3 +72,24 @@ pre-existing heap-growth edits. Fontdue iterates a hash set of glyph indices;
 separate processes need not have identical allocation-order hashes. The benchmark
 hash is diagnostic, not an equivalence assertion; the deterministic first-fit
 oracle checks exact offset and bitmap equivalence after every operation.
+
+## Preemption exclusion regression
+
+The allocator masks local interrupts before taking its metadata lock, then
+unlocks before restoring the previous mask. Callers need no separate mask for
+implicit allocation/destruction. IRQ/fault handlers still must not allocate.
+
+`preemption.py` substitutes only privileged interrupt masking with a host model
+and injects a pending allocator user at restoration. It checks masked lock entry,
+nested state preservation, unlock-before-reschedule and unwind cleanup. Run on
+an assigned remote host; generated files belong under ignored `target/`:
+
+```sh
+python3 tests/heap/preemption.py target/heap-preemption
+rustc --edition 2024 --test target/heap-preemption/tests.rs -o target/heap-preemption/tests
+target/heap-preemption/tests
+```
+
+Generating a separate fixture with `--unmasked` must fail on enabled-interrupt
+lock entry. This deterministic negative control complements the real desktop
+stress run; it does not emulate hardware IRQ delivery.

@@ -4,8 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-def check(arch,path,browser=False,smp_browser=False):
-    text=Path(path).read_text(errors='replace')
+def verify(arch, text, browser=False, smp_browser=False):
     proof=re.findall(r'AluminOS: OWNED-MEMORY roots=(\d+) tables=(\d+) leaves=(\d+) page-size=4096',text)
     assert len(proof)==1, 'missing or duplicate owned-memory proof'
     roots,tables,leaves=map(int,proof[0])
@@ -21,7 +20,12 @@ def check(arch,path,browser=False,smp_browser=False):
         assert 'AluminOS: TEST FAIL' not in text, 'guest failure'
     assert text.index('AluminOS: OWNED-MEMORY ')<text.index('AluminOS: ACPI reread checksum=ok')<text.index(boundary)
     assert 'AluminOS: MEMORY ERROR' not in text
-    print(f'{path}: post-switch mapping and ACPI evidence verified ({arch})')
+
+def check(arch, path, browser=False, smp_browser=False):
+    text = Path(path).read_text(errors="replace")
+    verify(arch, text, browser, smp_browser)
+    print(f"{path}: memory-takeover evidence verified ({arch})")
+
 
 if __name__=='__main__':
     smp_browser = '--smp-browser' in sys.argv

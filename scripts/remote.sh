@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fresh dedicated tree per invocation; this wrapper uses the configured build runners.
+# Incremental source sync and Cargo builds in one persistent tree per runner.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 action=${1:-test}
@@ -35,9 +35,11 @@ if [[ -n "$runner_override" ]]; then
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
-case "$image_case" in ""|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
-case "$image_case:$target" in primary-idle:aarch64|audio:aarch64|browser-audio:aarch64|browser-scanout:aarch64|browser-gpu:aarch64|browser-gpu-smp:aarch64|browser-desktop-media:aarch64|browser-desktop-media:x86_64|block:aarch64|block-ro:aarch64|block-short-used:aarch64|block-bad-used-id:aarch64|block-timeout:aarch64) ;;
-    primary-idle:*|audio:*|browser-audio:*|browser-scanout:*|browser-gpu:*|browser-gpu-smp:*|browser-desktop-media:*|block:*|block-ro:*|block-short-used:*|block-bad-used-id:*|block-timeout:*) echo 'GPU/audio/block profiles require explicit aarch64' >&2; exit 2 ;;
+case "$image_case" in ""|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+case "$image_case:$target" in
+    primary-idle:aarch64|browser-scanout:aarch64|browser-gpu-smp:aarch64) ;;
+    primary-idle:*|browser-scanout:*|browser-gpu-smp:*) echo 'Selected profile requires aarch64' >&2; exit 2 ;;
+    audio:all|browser-audio:all|browser-gpu:all|browser-desktop-media:all|block:all|block-ro:all|block-short-used:all|block-bad-used-id:all|block-timeout:all) echo 'Selected profile requires one explicit architecture' >&2; exit 2 ;;
 esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid timeout' >&2; exit 2; }
 if [[ -n "$qemu_pinning" && ! "$qemu_pinning" =~ ^[0-9]+(,[0-9]+)*:[0-9]+$ ]]; then echo "Invalid pinning" >&2; exit 2; fi
@@ -66,6 +68,8 @@ if [[ "$x86_smp_negative" != 0 && !( "$x86_smp_negative" == 1 && "$target" == x8
 fi
 run_one() {
     local arch=$1 runner remote status=0 evidence jobs=4
+    local ssh_options=(-o BatchMode=yes -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$HOME/.ssh/aluminos-%C")
+    export RSYNC_RSH="ssh -o BatchMode=yes -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=$HOME/.ssh/aluminos-%C"
     case "$arch" in
         aarch64) runner=spark-3 ;;
         x86_64)
@@ -75,14 +79,19 @@ run_one() {
     esac
     if [[ -n "$runner_override" ]]; then runner=$runner_override; fi
     if [[ "$runner" == spark-1 ]]; then jobs=2; fi
-    remote=$(ssh -o BatchMode=yes "$runner" 'mkdir -p "$HOME/Projects/AluminOS-runs"; mktemp -d "$HOME/Projects/AluminOS-runs/run.XXXXXXXX"') || return $?
-    [[ "$remote" =~ ^/home/crab/Projects/AluminOS-runs/run\.[a-zA-Z0-9]+$ ]] || { echo 'Unexpected remote directory' >&2; return 1; }
+    mkdir -p "$root/target/remote-locks" || return $?
+    local lock_fd
+    exec {lock_fd}>"$root/target/remote-locks/$runner.lock"
+    flock "$lock_fd" || return $?
+    remote=$(ssh "${ssh_options[@]}" "$runner" 'mkdir -p "$HOME/Projects/AluminOS-build"; realpath "$HOME/Projects/AluminOS-build"') || return $?
+    [[ "$remote" == /home/crab/Projects/AluminOS-build ]] || { echo 'Unexpected remote directory' >&2; return 1; }
     echo "Runner: $runner; checkout: $remote"
-    rsync -a --exclude=/.git --exclude=target/ --exclude=/artifacts/ --exclude=/.cache/ --exclude=/.venv --exclude=/__pycache__ --exclude='*.pyc' --exclude=/tests/virtio-gpu/evidence "$root/" "$runner:$remote/" || return $?
+    rsync -a --delete --stats --exclude=/.git --exclude=target/ --exclude=/artifacts/ --exclude=/.cache/ --exclude=/.venv --exclude=/__pycache__ --exclude='*.pyc' --exclude=/tests/virtio-gpu/evidence "$root/" "$runner:$remote/" || return $?
     if [[ -n "${ALUMINOS_NETWORK_CODE:-}" ]]; then
         rsync -a --protect-args -- "$ALUMINOS_NETWORK_CODE" "$runner:$remote/network-firmware.fd" || return $?
     fi
-    evidence="$root/target/remote-evidence/$runner/$(basename "$remote")"
+    mkdir -p "$root/target/remote-evidence/$runner" || return $?
+    evidence=$(mktemp -d "$root/target/remote-evidence/$runner/run.XXXXXXXX")
     mkdir -p "$evidence" || return $?
     # SSH joins command arguments into a remote shell string. Quote every slot,
     # including empty optional fields, so pinning cannot shift into candidate.
@@ -96,7 +105,7 @@ run_one() {
             remote_command+=$argument
         fi
     done
-    ssh -o BatchMode=yes "$runner" "$remote_command" <<'REMOTE' 2>&1 | tee "$evidence/session.log" || status=$?
+    ssh "${ssh_options[@]}" "$runner" "$remote_command" <<'REMOTE' 2>&1 | tee "$evidence/session.log" || status=$?
 set -euo pipefail
 cd "$1"
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -108,22 +117,27 @@ if [[ -n "${6:-}" ]]; then export ALUMINOS_ARM_BROWSER_CANDIDATE="$6"; else unse
 if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/network-firmware.fd"; fi
 # Installation is intentionally explicit, not performed by the harness.
 cargo_command=(cargo +nightly-2026-10-26)
+export RUST_BACKTRACE=1
 if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) ]]; then
     [[ "$(uname -m)" == x86_64 && "$(hostname)" == lunarempire ]] || { echo 'x86 execution requires mind' >&2; exit 2; }
-    toolchain="$HOME/Projects/AluminOS-mind/target/rust-nightly-2026-10-26"
-    [[ -x "$toolchain/bin/cargo" && -x "$toolchain/bin/rustc" ]] || { echo 'Mind private toolchain is missing' >&2; exit 2; }
-    export PATH="$toolchain/bin:$PATH" RUSTC="$toolchain/bin/rustc" RUSTDOC="$toolchain/bin/rustdoc"
     export CARGO_HOME="$HOME/Projects/AluminOS-mind/target/cargo-home"
     unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH
-    cargo_command=("$toolchain/bin/cargo")
 fi
 "${cargo_command[@]}" --version
 case_args=()
 if [[ -n "${5:-}" ]]; then case_args=(--case "$5"); fi
 "${cargo_command[@]}" xtask "$2" --target "$3" --timeout "$4" "${case_args[@]}"
 REMOTE
-    rsync -a --exclude=VARS.fd --exclude=build/ --exclude=source/ "$runner:$remote/target/xtask/logs/" "$evidence/logs/" 2>/dev/null || true
-    echo "Evidence: $evidence (remote tree retained: $remote)"
+    # Fetch only this invocation's results, never the accumulated run history.
+    local invocation
+    while IFS= read -r invocation; do
+        [[ "$invocation" =~ ^run-[0-9]+-[0-9]+$ ]] || continue
+        mkdir -p "$evidence/logs/$invocation"
+        rsync -a --exclude=VARS.fd --exclude=CODE.fd --exclude=build/ --exclude=source --exclude=browser-inputs/ --exclude=cxx-inputs/ --exclude=desktop-media-inputs/ --exclude=browser-kernel.elf --exclude=cxx-kernel.elf --exclude=network-firmware.fd --exclude=audio-platform.o --exclude='qemu-system-*' --exclude=qemu-roms/ "$runner:$remote/target/xtask/logs/$invocation/" "$evidence/logs/$invocation/" || status=1
+    done < <(sed -n "s|^Invocation: $remote/target/xtask/logs/||p" "$evidence/session.log")
+    python3 "$root/xtask/report.py" "$evidence" --runner "$runner" --remote "$remote" --exit-code "$status" || status=1
+    echo "Evidence: $evidence (build tree: $remote)"
+    exec {lock_fd}>&-
     return "$status"
 }
 status=0

@@ -11,15 +11,16 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{self, Read, Write},
-    os::{fd::AsRawFd, unix::net::{UnixListener, UnixStream}},
+    os::{fd::AsRawFd, unix::net::UnixListener},
     path::Path,
     process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-// Wake on a QMP response, but retain the outer loop's deadline/serial checks.
+// QMP readiness wakes negotiation and replies immediately. The bounded wait
+// retains deadlines and checks of serial output, which is a regular file.
 // POLLHUP/ERR also wake the pump, which owns transport lifecycle validation.
-fn wait_for_qmp(stream: &UnixStream) -> io::Result<()> {
+fn wait_for_qmp(stream: &impl AsRawFd) -> io::Result<()> {
     let mut fd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     // SAFETY: one initialized, writable pollfd; the borrowed stream keeps its
     // descriptor alive throughout this synchronous call. No pointer is retained.
@@ -469,6 +470,8 @@ fn run_inner(
     let pinning=std::env::var("ALUMINOS_QEMU_PINNING").ok().map(|spec|parse_pinning(&spec)).transpose()?;
     let input_latency = std::env::var("ALUMINOS_INPUT_LATENCY").ok().as_deref() == Some("1");
     let observe_cpu=cpu_observation(std::env::var("ALUMINOS_QEMU_CPU_OBSERVE").ok().as_deref(),input_latency)?;
+    let mut serial_events = crate::serial_events::SerialEvents::new(
+        &log_path.with_file_name("serial.log"), &log_path.with_file_name("serial-events.jsonl"))?;
     let mut child = cmd.spawn()?;
     let started = Instant::now();
     let control = log_path.with_file_name(if desktop_media_diagnostic {"desktop-media-input.jsonl"}else{"google-input.jsonl"});
@@ -513,6 +516,7 @@ fn run_inner(
     let mut google_acknowledged = false;
     let result = (|| {
         loop {
+            serial_events.pump()?;
             let mut page_capture_end = None;
             if stream.is_none() {
                 match listener.accept() {
@@ -574,6 +578,7 @@ fn run_inner(
                 ));
             }
             if started.elapsed() >= timeout {
+                retain_failure_state(log_path, child.id(), &protocol, started, "timeout");
                 child.kill()?;
                 let status = child.wait()?;
                 return Ok((
@@ -1110,26 +1115,55 @@ fn run_inner(
                     }
                 }
             }
-            if page_load && page_navigation_action.is_some() && protocol.pending.is_some() {
-                if let Some(connection) = &stream { wait_for_qmp(connection)?; }
+            if let Some(connection) = &stream {
+                wait_for_qmp(connection)?;
             } else {
-                // Preserve pre-navigation physical-input pacing and all other modes.
-                std::thread::sleep(Duration::from_millis(10));
+                wait_for_qmp(&listener)?;
             }
         }
     })();
-    if result.is_err() {
+    if let Err(error) = &result {
+        retain_failure_state(log_path, child.id(), &protocol, started, &error.to_string());
         let _ = child.kill();
         let _ = child.wait();
     }
+    let serial_result = serial_events.finish();
+    if result.is_ok() { serial_result?; }
     result
+}
+
+fn retain_failure_state(path: &Path, pid: u32, protocol: &Protocol, started: Instant, reason: &str) {
+    let mut process = serde_json::Map::new();
+    for name in ["status", "stat", "wchan", "schedstat"] {
+        process.insert(name.into(), match fs::read_to_string(format!("/proc/{pid}/{name}")) {
+            Ok(value) => json!({"text":value}), Err(error) => json!({"unavailable":error.to_string()}),
+        });
+    }
+    let state = json!({"version":1,"pid":pid,"reason":reason,"elapsed_seconds":started.elapsed().as_secs_f64(),
+        "qmp_stage":protocol.stage,"pending_command":protocol.pending,"process":process});
+    if let Err(error) = fs::write(path.with_file_name("failure-state.json"), state.to_string()) {
+        eprintln!("cannot retain QEMU failure state: {error}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
     #[test]
-    fn page_observer_wait_handles_idle_response_and_peer_close() {
+    fn event_wait_accepts_pending_connections() {
+        let directory = std::env::temp_dir().join(format!("aluminos-wait-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("qmp");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let _client = UnixStream::connect(&path).unwrap();
+        wait_for_qmp(&listener).unwrap();
+        let _accepted = listener.accept().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn event_wait_handles_idle_response_and_peer_close() {
         let (mut reader, mut writer) = UnixStream::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
         let started = Instant::now();
@@ -1369,6 +1403,10 @@ mod tests {
         bystander.kill().unwrap();
         bystander.wait().unwrap();
         assert!(result.unwrap().0.timed_out);
+        let diagnostic: Value = serde_json::from_slice(&fs::read(dir.join("failure-state.json")).unwrap()).unwrap();
+        assert_eq!(diagnostic["reason"], "timeout");
+        assert!(diagnostic["pid"].as_u64().unwrap() > 0);
+        assert!(diagnostic["process"]["status"]["text"].as_str().unwrap().contains("Pid:"));
         assert!(unaffected);
         assert!(start.elapsed() < Duration::from_secs(3));
         fs::remove_dir_all(dir).unwrap();

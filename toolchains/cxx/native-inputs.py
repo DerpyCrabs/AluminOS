@@ -4,6 +4,10 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[0]))
+import input_cache
 import shutil
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,24 +52,19 @@ def inputs(entry_root, bridge):
 
 
 def freeze(output, entry_root=ENTRY, bridge=BRIDGE):
-    if output.is_symlink() or (output.exists() and (not output.is_dir() or any(output.iterdir()))):
-        raise ValueError('output must be a new or empty directory')
     records, provenance = inputs(entry_root, bridge)
-    output.mkdir(parents=True, exist_ok=True)
+    input_cache.prepare(output)
     for record in records:
         source = Path(record['source'])
         if not source.is_file() or digest(source) != record['sha256']:
             raise ValueError(f'input SHA256 mismatch or missing file: {source}')
         destination = output / record['name']
-        with source.open('rb') as src, destination.open('xb') as dst:
-            shutil.copyfileobj(src, dst)
-        if digest(destination) != record['sha256']:
-            raise ValueError(f'copied input SHA256 mismatch: {destination}')
+        input_cache.copy(Path(record['source']), destination, record['sha256'])
         record['bytes'] = destination.stat().st_size
         destination.chmod(0o444)
-    (output / 'link-inputs.txt').write_text(''.join(r['name'] + '\n' for r in records))
-    (output / 'inputs-manifest.json').write_text(json.dumps(records, indent=2) + '\n')
-    (output / 'provenance.json').write_text(json.dumps({'schema': 1, 'architecture': 'x86_64', 'evidence_sha256': provenance}, indent=2) + '\n')
+    input_cache.write(output / 'link-inputs.txt', ''.join(r['name'] + '\n' for r in records))
+    input_cache.write(output / 'inputs-manifest.json', json.dumps(records, indent=2) + '\n')
+    input_cache.write(output / 'provenance.json', json.dumps({'schema': 1, 'architecture': 'x86_64', 'evidence_sha256': provenance}, indent=2) + '\n')
     for path in output.iterdir():
         path.chmod(0o444)
     output.chmod(0o555)

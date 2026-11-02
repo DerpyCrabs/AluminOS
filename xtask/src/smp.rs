@@ -452,6 +452,7 @@ pub fn validate_runtime(serial: &str, cpus: usize) -> Result<(), String> {
     validate_topology(serial, cpus)?;
     let mut expected = Vec::new();
     for cpu in 0..cpus {
+        expected.push(format!("AluminOS: SMP-RUNTIME PREEMPT id={cpu} no-yield=true integer=true fp=true"));
         expected.push(format!("AluminOS: SMP-RUNTIME CPU id={cpu} tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256"));
     }
     expected.push(format!("AluminOS: SMP-RUNTIME PASS cpus={cpus} tasks={} transfers={} turns={} fixed=true waits=complete stacks=owned backing=restored", cpus*2, cpus*2, cpus*256));
@@ -470,7 +471,10 @@ mod runtime_tests {
             for cpu in 0..cpus {serial+=&format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\n");}
             serial+=&format!("AluminOS: SMP PASS cpus={cpus}\n");
             assert!(validate_runtime(&serial,cpus).is_err());
-            for cpu in 0..cpus {serial+=&format!("AluminOS: SMP-RUNTIME CPU id={cpu} tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256\n");}
+            for cpu in 0..cpus {
+                serial+=&format!("AluminOS: SMP-RUNTIME PREEMPT id={cpu} no-yield=true integer=true fp=true\n");
+                serial+=&format!("AluminOS: SMP-RUNTIME CPU id={cpu} tasks=2 rounds=256 joins=2 maps=256 protects=512 unmaps=256\n");
+            }
             serial+=&format!("AluminOS: SMP-RUNTIME PASS cpus={cpus} tasks={} transfers={} turns={} fixed=true waits=complete stacks=owned backing=restored\n",cpus*2,cpus*2,cpus*256);
             assert!(validate_runtime(&serial,cpus).is_ok());
             assert!(validate_runtime_retirement(&serial,cpus).is_err());
@@ -481,7 +485,7 @@ mod runtime_tests {
             for (old,new) in [("primed=32","primed=31"),("unmap-faults=32","unmap-faults=31"),("reuse=after-all-faults","reuse=early")] {
                 assert!(validate_runtime_retirement(&retired.replace(old,new),cpus).is_err());
             }
-            for (old,new) in [("joins=2","joins=1"),("rounds=256","rounds=255"),("unmaps=256","unmaps=255"),("fixed=true","fixed=false"),("backing=restored","backing=leaked")] {
+            for (old,new) in [("joins=2","joins=1"),("rounds=256","rounds=255"),("unmaps=256","unmaps=255"),("fixed=true","fixed=false"),("backing=restored","backing=leaked"),("no-yield=true","no-yield=false"),("integer=true","integer=false"),("fp=true","fp=false")] {
                 assert!(validate_runtime(&serial.replace(old,new),cpus).is_err());
             }
         }

@@ -202,7 +202,7 @@ impl State {
         let info=state.display.info();
         if state.output.as_ref().is_some_and(|f| (f.width(),f.height())!=(info.width(),info.height())) {
             state.desktop.resize_output(info.width(),info.height()).map_err(|_|())?;
-            state.output=Some(Frame::new(info.width(),info.height(),info.width() as usize*4).map_err(|_|())?);
+            state.output=Some(Frame::new_with_format(info.width(),info.height(),info.width() as usize*4,aluminos_scene::PixelFormat::Bgra8Premultiplied).map_err(|_|())?);
         }
         if state.display.cursor_plane() {
             let mut cursor = Frame::new(64,64,256).map_err(|_| ())?;
@@ -255,7 +255,7 @@ impl State {
         let stride=(info.width() as usize).checked_mul(4).ok_or(())?;
         let bytes=stride.checked_mul(info.height() as usize).filter(|bytes|*bytes<=isize::MAX as usize).ok_or(())?;
         ensure_heap(bytes)?;
-        let output=Frame::new(info.width(),info.height(),stride).map_err(|_|())?;
+        let output=Frame::new_with_format(info.width(),info.height(),stride,aluminos_scene::PixelFormat::Bgra8Premultiplied).map_err(|_|())?;
         let viewports=if self.shell_view.is_some() {
             self.window_registry.reflow_output(&mut self.desktop,info.width(),info.height()).map_err(|_|())?
         } else {
@@ -437,8 +437,9 @@ impl State {
             let from=y as usize*overlay.frame.stride()+x as usize*4;
             let to=dy as usize*output.stride()+dx as usize*4;
             let src=&overlay.frame.bytes()[from..from+4];
+            let channels=if output.format()==overlay.frame.format() {[0,1,2]}else{[2,1,0]};
             let dst=&mut output.bytes_mut()[to..to+4];
-            for c in 0..3 {dst[c]=(u32::from(src[c])+255-u32::from(src[3])) as u8;}dst[3]=255;
+            for c in 0..3 {dst[c]=(u32::from(src[channels[c]])+255-u32::from(src[3])) as u8;}dst[3]=255;
         }}
     }
     pub unsafe fn start(

@@ -192,6 +192,25 @@ class Session:
     def call(self, name, arguments=None):
         return self.qmp.call(name, arguments)
 
+    def diagnostic_state(self, name):
+        """Preserve guest execution state before an owned failed VM is retired."""
+        output = self.run / 'failure-state.json'
+        if output.exists(): return
+        state = {'action': name, 'monotonic_ns': time.monotonic_ns()}
+        stopped = False
+        try:
+            self.call('stop'); stopped = True
+            for label, command in (('registers', 'info registers'), ('stack', 'x /192gx $rsp')):
+                state[label] = self.call('human-monitor-command', {'command-line': command})
+            self.capture('failure-scanout')
+        except Exception as error:
+            state['error'] = f'{type(error).__name__}: {error}'
+        finally:
+            if stopped:
+                try: self.call('cont')
+                except Exception as error: state['resume_error'] = str(error)
+            record(output, state)
+
     def serial(self):
         return (self.run / 'serial.log').read_text(errors='replace')
 

@@ -1,5 +1,6 @@
 //! Bootstrap heap with permanently owned, explicitly published growth regions.
-//! Metadata uses acquire/release exclusion; no IRQ/fault/reentrant allocation.
+//! Metadata uses acquire/release exclusion with local preemption masked.
+//! No IRQ/fault/reentrant allocation or scheduling while holding metadata.
 //! Parallel consumers require the shared-root startup contract in ADR0116.
 extern crate alloc;
 use self::alloc::vec::Vec;
@@ -196,6 +197,15 @@ impl BootstrapHeap {
     }
 
     fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        // The allocator owns exclusion, including implicit Vec/Arc destruction.
+        // Mask before acquiring and restore only after releasing the lock.
+        #[cfg(not(test))]
+        { crate::arch::runtime::with_local_interrupts_masked(|| self.with_locked_state(f)) }
+        #[cfg(test)]
+        { self.with_locked_state(f) }
+    }
+
+    fn with_locked_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         while self
             .locked
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)

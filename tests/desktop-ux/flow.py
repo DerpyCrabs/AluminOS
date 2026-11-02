@@ -35,6 +35,7 @@ import trace_reader
 import guest_timing
 import window_progress
 import menus
+import http_cache
 
 def load(name,path):
     spec=importlib.util.spec_from_file_location(name,path);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
@@ -284,6 +285,7 @@ class Flow:
             record['trace_sequence_after']=self.trace.collect(force=True) if hasattr(self,'trace') else None
             self.write_action(record);return record
         except Exception as error:
+            if hasattr(self.s, 'diagnostic_state'): self.s.diagnostic_state(name)
             try:
                 record['trace_sequence_after']=self.trace.collect(force=True) if hasattr(self,'trace') else None
             except Exception as trace_error:
@@ -770,8 +772,8 @@ class Flow:
 
 
 def stage_subset(stages):
-    known=('initial','launcher','browse','geometry','output','png','text','audio','clipboard','browser','google','userflow','window-progress','compositor-progress','menus','cleanup')
-    if stages is None:return tuple(name for name in known if name not in ('userflow','window-progress','compositor-progress','menus'))
+    known=('initial','launcher','browse','geometry','output','png','text','audio','clipboard','browser','google','userflow','window-progress','compositor-progress','menus','http-cache','cleanup')
+    if stages is None:return tuple(name for name in known if name not in ('userflow','window-progress','compositor-progress','menus','http-cache'))
     requested=stages.split(',') if isinstance(stages,str) else list(stages)
     if any(name not in known for name in requested):raise ValueError('unknown workload stage')
     selected=set(requested)|{'initial','cleanup'}
@@ -785,7 +787,7 @@ def run(session,library,origin,output,stages=None):
           ('png','png-open-rotate-original-reopen',flow.png),('text','text-display-edit-attempt',flow.text),
           ('audio','audio-open-output-attempt',flow.audio),('clipboard','clipboard-copy-move',flow.clipboard),
           ('browser','ordinary-https-browser',flow.browser),('google','external-google-independent',flow.google),('userflow','application-directory-image',flow.userflow),
-          ('window-progress','independent-window-progress',lambda:window_progress.run(flow)),('compositor-progress','independent-compositor-progress',lambda:window_progress.run_compositor(flow)),('menus','context-menu-surfaces',lambda:menus.run(flow)),('cleanup','cleanup',flow.cleanup)]
+          ('window-progress','independent-window-progress',lambda:window_progress.run(flow)),('compositor-progress','independent-compositor-progress',lambda:window_progress.run_compositor(flow)),('menus','context-menu-surfaces',lambda:menus.run(flow)),('http-cache','http-cache-correctness',lambda:http_cache.run(flow)),('cleanup','cleanup',flow.cleanup)]
     selected=stage_subset(stages)
     (flow.out/'workload-plan.json').write_text(json.dumps({'selected':selected,'skipped':[alias for alias,_,_ in plan if alias not in selected]},indent=2)+'\n')
     for alias,name,method in plan:

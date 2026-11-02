@@ -253,6 +253,26 @@ impl Frame {
             validated_pixels: true, // newly zeroed pixels are premultiplied
         })
     }
+    /// Copy visible pixel rows into packed owned storage, without first clearing
+    /// that storage or copying producer padding. Pixel validation happens on freeze.
+    pub fn copy_rows(width: u32, height: u32, stride: usize, format: PixelFormat, source: &[u8]) -> Result<Self> {
+        let row = (width as usize).checked_mul(4).ok_or(Error::InvalidFrame)?;
+        let source_len = stride.checked_mul(height as usize).ok_or(Error::InvalidFrame)?;
+        let len = row.checked_mul(height as usize).ok_or(Error::InvalidFrame)?;
+        if width == 0 || height == 0 || stride < row || source_len > source.len() || len > isize::MAX as usize {
+            return Err(Error::InvalidFrame);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).map_err(|_| Error::NoSpace)?;
+        if stride == row {
+            bytes.extend_from_slice(&source[..len]);
+        } else {
+            for source in source[..source_len].chunks_exact(stride) {
+                bytes.extend_from_slice(&source[..row]);
+            }
+        }
+        Ok(Self { width, height, stride: row, bytes, format, validated_pixels: false })
+    }
     /// Consume this frame into immutable retained storage without copying pixels.
     /// Every visible RGB channel must be <= alpha (including zero RGB at zero
     /// alpha). Invalid pixels are rejected, never normalized. Padding is opaque
@@ -622,6 +642,26 @@ mod composition_oracle;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_rows_preserve_format_strip_padding_and_validate_pixels() {
+        for format in [PixelFormat::Rgba8Premultiplied, PixelFormat::Bgra8Premultiplied] {
+            let mut source = [3,2,1,4, 255,255,255,0, 7,6,5,8, 255,255,255,0];
+            let image = Frame::copy_rows(1,2,8,format,&source).unwrap().freeze().unwrap();
+            assert_eq!(image.format(),format);
+            assert_eq!(image.stride(),4);
+            assert_eq!(image.bytes(),&[3,2,1,4,7,6,5,8]);
+            source[0]=255;
+            assert_eq!(image.bytes()[0],3);
+            assert_eq!(Frame::copy_rows(1,2,8,format,&source).unwrap().freeze(),Err(Error::InvalidPremultipliedPixel));
+            assert!(Frame::copy_rows(2,2,7,format,&source).is_err());
+            assert!(Frame::copy_rows(1,3,8,format,&source).is_err());
+            assert!(Frame::copy_rows(1,2,usize::MAX,format,&source).is_err());
+            assert!(Frame::copy_rows(0,2,8,format,&source).is_err());
+            let packed = Frame::copy_rows(1,2,4,format,image.bytes()).unwrap().freeze().unwrap();
+            assert_eq!(packed.bytes(),image.bytes());
+        }
+    }
 
     #[test]
     fn pixel_validation_proof_is_revoked_by_mutation_and_restored_by_composition() {

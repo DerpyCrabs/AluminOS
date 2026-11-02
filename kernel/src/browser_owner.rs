@@ -1033,6 +1033,11 @@ pub unsafe extern "C" fn aluminos_compositor_v1_pixels(capture:u64,revision:u64,
     let owner=SERVICES.get();owner.check();
     let _mask=owner.irq_mask();
     let capture=owner.shell_frames.lock().get(capture).unwrap_or_else(||owner.die());
+    // Backing stores include resize slack. Only the captured viewport can be
+    // published, so never transfer or retain the off-window allocation padding.
+    let (visible_width,visible_height)=capture.viewport;
+    if visible_width==0 || visible_height==0 || visible_width>width || visible_height>height {return;}
+    let (width,height)=(visible_width,visible_height);
     let frame=Frame{view_id:capture.view,pixels,width,height,stride,format:1,alpha_type:1,owner:core::ptr::null_mut(),release:None};
     let bytes=(width as usize).checked_mul(height as usize).and_then(|n|n.checked_mul(4)).unwrap_or_else(||owner.die());
     owner.ensure_heap(bytes).unwrap_or_else(|_|owner.die());

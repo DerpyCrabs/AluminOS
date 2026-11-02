@@ -9,8 +9,8 @@ import sys
 from pathlib import Path
 
 
-def check(arch, path, browser=False):
-    serial = Path(path).read_text(errors='replace')
+def verify(arch, text, browser=False):
+    serial = text
     begin = f'AluminOS: BOOT-STATE v1 arch={arch} phase=before-console'
     end = 'AluminOS: BOOT-STATE end support=unvalidated'
     assert serial.count(begin) == 1, 'missing or duplicate boot diagnostics marker'
@@ -37,7 +37,12 @@ def check(arch, path, browser=False):
         assert serial.count(boundary) == 1 and boundary + '\n' in serial, 'missing or duplicate browser startup'
         assert 'AluminOS: TEST FAIL' not in serial, 'guest failure'
     assert serial.index(end) < serial.index(boundary), 'diagnostics must precede verdict'
-    print(f'{path}: boot-state evidence present ({arch}); support remains unvalidated')
+
+
+def check(arch, path, browser=False):
+    text = Path(path).read_text(errors="replace")
+    verify(arch, text, browser)
+    print(f"{path}: boot-state evidence verified ({arch})")
 
 
 if __name__ == '__main__':

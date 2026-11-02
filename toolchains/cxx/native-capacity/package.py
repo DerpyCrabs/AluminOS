@@ -5,6 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import input_cache
 import shutil
 import subprocess
 import sys
@@ -167,16 +171,17 @@ def verify(candidate,expected):
     return value
 
 def freeze(candidate,expected,output):
+    def cache_json(path, value): input_cache.write(path, json.dumps(value, indent=2)+'\n')
     value=verify(candidate,expected)
-    assert not output.exists() and not output.is_relative_to(candidate)
-    output.mkdir(parents=True)
+    assert not output.is_relative_to(candidate)
+    input_cache.prepare(output)
     for row in value['inputs']:
-        shutil.copyfile(candidate/row['name'],output/row['name']);assert sha(output/row['name'])==row['sha256']
-    write(output/'inputs-manifest.json',value['inputs'])
-    (output/'link-inputs.txt').write_text(''.join(r['name']+'\n' for r in value['inputs'] if r['kind']!='resources'))
-    shutil.copytree(candidate/'evidence',output/'native-capacity-evidence')
-    shutil.copyfile(candidate/'descriptor.json',output/'native-capacity-descriptor.json')
-    write(output/'provenance.json',dict(schema=1,architecture='x86_64',candidate_sha256=expected,accepted=False,
+        input_cache.copy(candidate/row['name'],output/row['name']);assert sha(output/row['name'])==row['sha256']
+    cache_json(output/'inputs-manifest.json',value['inputs'])
+    input_cache.write(output/'link-inputs.txt', ''.join(r['name']+'\n' for r in value['inputs'] if r['kind']!='resources'))
+    input_cache.tree(candidate/'evidence',output/'native-capacity-evidence')
+    input_cache.copy(candidate/'descriptor.json',output/'native-capacity-descriptor.json')
+    cache_json(output/'provenance.json',dict(schema=1,architecture='x86_64',candidate_sha256=expected,accepted=False,
         parent_descriptor=PARENT_ID,parent_descriptor_sha256=PARENT))
     readonly(output)
 

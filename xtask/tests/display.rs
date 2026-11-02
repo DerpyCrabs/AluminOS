@@ -113,6 +113,16 @@ fn display_qmp_retries_scanout_then_quits_and_reaps() {
             assert!(outcome.is_err());
             continue;
         }
+        if mode == "guest-shutdown" {
+            if let Err(error) = &outcome {
+                // The negative peer exits without consuming an in-flight
+                // screendump. Unix sockets may reset instead of reaching EOF.
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+                let log = fs::read_to_string(dir.join("qmp.jsonl")).unwrap();
+                assert!(log.contains("guest-shutdown"));
+                continue;
+            }
+        }
         let (completion, lifecycle, evidence) = outcome.unwrap();
         let verdict = classify_display(
             completion.status.code(),

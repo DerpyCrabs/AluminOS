@@ -74,7 +74,7 @@ mod hardware {
             activation_calls: 0, injection_count } })
     }
     pub fn run_after_activation(active: &mut super::super::memory::Active, case: PostCase) -> Result<FaultEvidence, ProbeError> {
-        if case_id(case) != crate::SELECTED_MEMORY_CASE { return Err(ProbeError::WrongPhase); }
+        if !crate::SELECTED_MEMORY_CASES.contains(&case_id(case)) { return Err(ProbeError::WrongPhase); }
         active.check_probe()?;
         let before = controls();
         let raw = active.probe(case)?;

@@ -53,4 +53,8 @@ from user_timing import compile_observer
 records["user_timing"]=compile_observer(args.compile_commands,output,arch,environment)
 from module_validation import compile_module
 records['module_validation']=compile_module(args.compile_commands,output,arch,environment)
+from raster_pipeline import compile_raster
+records['raster_pipeline']=compile_raster(args.compile_commands,output,arch,environment)
+from http_cache_build import compile_cache
+records['http_cache']=compile_cache(args.compile_commands,output,arch,environment)
 (output/'provenance.json').write_text(json.dumps(records,indent=2)+'\n')

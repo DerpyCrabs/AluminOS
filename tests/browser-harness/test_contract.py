@@ -19,8 +19,8 @@ class Contract(unittest.TestCase):
             ssh = binary / 'ssh'
             ssh.write_text('''#!/usr/bin/env python3
 import json, os, sys
-if 'mktemp' in sys.argv[-1]:
-    print('/home/crab/Projects/AluminOS-runs/run.INPUTFORWARD' + str(os.getppid()))
+if 'realpath' in sys.argv[-1]:
+    print('/home/crab/Projects/AluminOS-build')
 else:
     with open(os.environ['FORWARD_CALL'], 'w') as stream:
         json.dump({'args': sys.argv[1:], 'body': sys.stdin.read()}, stream)
@@ -44,7 +44,7 @@ else:
 
     def test_build_environment_and_provision_order(self):
         source = (ROOT / 'xtask/src/main.rs').read_text()
-        self.assertIn('cmd.env("ALUMINOS_BROWSER_INPUTS", invocation.join("browser-inputs"))', source)
+        self.assertIn('cmd.env("ALUMINOS_BROWSER_INPUTS", inputs.join("browser-inputs"))', source)
         for freezer in ('toolchains/cxx/browser-inputs.py', 'toolchains/cxx/arm-activation/browser-inputs.py'):
             self.assertIn(f'"{freezer}"', source)
         self.assertLess(source.index('arg(source.join(freezer))'), source.index('let fat = build(&source'))

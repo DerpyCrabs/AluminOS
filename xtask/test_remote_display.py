@@ -18,6 +18,8 @@ class RemoteCaseTests(unittest.TestCase):
             (root/'scripts').mkdir(parents=True)
             binary.mkdir()
             shutil.copyfile(Path(__file__).parents[1]/'scripts/remote.sh', root/'scripts/remote.sh')
+            (root/'xtask').mkdir()
+            shutil.copyfile(Path(__file__).with_name('report.py'), root/'xtask/report.py')
             kept = ['Cargo.lock', 'firmware/acpi/artifacts/required.bin',
                     'tests/fixtures/artifacts/input', 'tests/fixtures/.cache/input']
             excluded = ['artifacts/reference/cache', '.cache/compiler/cache',
@@ -29,7 +31,7 @@ class RemoteCaseTests(unittest.TestCase):
             # Source deployment must not carry an ignored reference-tree link.
             (root/'artifacts/reference/link').symlink_to(base/'outside-reference')
             ssh = binary/'ssh'
-            ssh.write_text('#!/bin/sh\ncat >/dev/null\nprintf "%s\\n" /home/crab/Projects/AluminOS-runs/run.Fixture123\n')
+            ssh.write_text('#!/bin/sh\ncat >/dev/null\nprintf "%s\\n" /home/crab/Projects/AluminOS-build\n')
             ssh.chmod(0o755)
             rsync = binary/'rsync'
             rsync.write_text('''#!/usr/bin/env python3
@@ -74,6 +76,8 @@ if sys.argv[-2] == os.environ['FIXTURE_PROJECT'] + '/':
             (root/'scripts').mkdir()
             script = root/'scripts/remote.sh'
             shutil.copyfile(Path(__file__).parents[1]/'scripts/remote.sh', script)
+            (root/'xtask').mkdir()
+            shutil.copyfile(Path(__file__).with_name('report.py'), root/'xtask/report.py')
             binary = root/'bin'
             binary.mkdir()
             ssh = binary/'ssh'
@@ -81,7 +85,7 @@ if sys.argv[-2] == os.environ['FIXTURE_PROJECT'] + '/':
 import json, os, sys, shlex
 from pathlib import Path
 if not any(arg == 'bash' or arg.startswith('bash -s ') for arg in sys.argv):
-    print('/home/crab/Projects/AluminOS-runs/run.Fixture123')
+    print('/home/crab/Projects/AluminOS-build')
 else:
     with open(os.environ['FIXTURE_LOG'], 'a') as out:
         args=sys.argv[1:]
@@ -196,11 +200,15 @@ Path(os.environ['PROFILE_LOG']).write_text(json.dumps({key:os.environ.get(key) f
                 result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case',case],env=env,capture_output=True)
                 self.assertEqual(result.returncode,0,result.stderr)
                 self.assertEqual(forwarded()[3],case)
-                before = log.read_text()
                 for target in ['x86_64','all']:
-                    result = subprocess.run(['bash',str(script),'run','--target',target,'--case',case],env=env,capture_output=True)
-                    self.assertEqual(result.returncode,2)
-                    self.assertEqual(log.read_text(),before)
+                    before = log.read_text()
+                    result = subprocess.run(['bash',str(script),'build','--target',target,'--case',case],env=env,capture_output=True)
+                    admitted = target == 'x86_64' and case not in ['browser-scanout','browser-gpu-smp']
+                    self.assertEqual(result.returncode,0 if admitted else 2,result.stderr)
+                    if admitted:
+                        self.assertEqual(forwarded(), ['build',target,'120',case,'','','0'])
+                    else:
+                        self.assertEqual(log.read_text(),before)
             before = log.read_text()
             for flags in [('--target','all','--runner','spark-1'),('--target','x86_64','--runner','spark-3'),
                           ('--target','aarch64','--runner','other-host')]:

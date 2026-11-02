@@ -3,8 +3,7 @@
 import re
 import sys
 from pathlib import Path
-for name in sys.argv[1:]:
-    text = Path(name).read_text(errors='replace')
+def verify(text):
     lines = [line for line in text.splitlines() if line.startswith('AluminOS: ACPI namespace')]
     assert len(lines) == 1, 'missing or duplicate ACPI namespace evidence'
     match = re.fullmatch(r'AluminOS: ACPI namespace roots=(\d+) memory-windows=(\d+) bus-windows=(\d+) pci-reads=(\d+)', lines[0])
@@ -12,7 +11,6 @@ for name in sys.argv[1:]:
     roots, memory, buses, reads = map(int, match.groups())
     assert 0 < roots <= 16 and memory >= roots and buses >= roots and reads == roots
     assert text.index('AluminOS: RUNTIME frequency=') < text.index(lines[0]) < text.index('AluminOS: TEST PASS')
-    print(f'{name}: namespace resources and real ECAM reads verified')
 
     inventory = [line for line in text.splitlines() if line.startswith('AluminOS: PCI inventory')]
     assert len(inventory) == 1, 'missing or duplicate PCI inventory'
@@ -21,7 +19,6 @@ for name in sys.argv[1:]:
     scan_roots, scan_buses, functions, config_reads = map(int, match.groups())
     assert scan_roots == roots and scan_buses >= roots and 0 < functions <= 128 and config_reads > functions
     assert text.index(lines[0]) < text.index(inventory[0]) < text.index('AluminOS: TEST PASS')
-    print(f'{name}: complete native PCI inventory verified')
 
     if 'AluminOS: DISPLAY ready' in text:
         input_lines = [line for line in text.splitlines() if line.startswith('AluminOS: PCI input')]
@@ -46,3 +43,9 @@ for name in sys.argv[1:]:
                             else 'AluminOS: DEVICES claimed=2 reset=2 dma-buffers=2 reclaimed=2')
         assert device_lines == [expected_devices], 'missing genuine device/DMA evidence'
         assert text.index(dma_lines[0]) < text.index(device_lines[0]) < text.index('AluminOS: DISPLAY ready')
+
+
+if __name__ == "__main__":
+    for argument in sys.argv[1:]:
+        verify(Path(argument).read_text(errors="replace"))
+        print(f"{argument}: acpi-runtime evidence verified")

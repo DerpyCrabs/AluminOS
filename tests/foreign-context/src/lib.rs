@@ -104,3 +104,17 @@ fn independent_cpu_shared_services_ignore_cpu0_device_busy_but_observe_poison() 
     drop(device);
     assert!(!admission.foreground_available());
 }
+
+#[test]
+fn rdtscp_identity_requires_installed_exact_cpu_and_foreground() {
+    for cpu in 0..255 {
+        let aux = 0xa110_0000 | cpu as u32;
+        assert!(interrupt::foreground_aux_matches(cpu, aux, 0));
+        assert!(!interrupt::foreground_aux_matches(cpu, aux ^ 1, 0));
+        assert!(!interrupt::foreground_aux_matches(cpu, 0, 0));
+        assert!(!interrupt::foreground_aux_matches(cpu, aux, 1));
+        assert!(!interrupt::foreground_aux_matches(cpu, aux, usize::MAX));
+    }
+    assert!(!interrupt::foreground_aux_matches(usize::MAX, 0xa110_0000, 0));
+    assert!(!interrupt::foreground_aux_matches(255, 0xa110_00ff, 0));
+}

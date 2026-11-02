@@ -34,12 +34,21 @@ TCG is ~12× slower than KVM in guest time on this hardware. An x86 Linux kernel
 
 ## Use
 
-Current development/verification is ARM-only. Explicit ARM runner selection is
-available through `./scripts/remote.sh run --target aarch64 --runner spark-1
---case display`; spark-2 and spark-3 are also admitted. It preserves the fresh
-per-invocation tree, uses two build jobs on spark-1 and four elsewhere, and does
-not alter services or install dependencies. GPU/scanout/audio cases likewise
-require explicit ARM. Existing image-specific pins and admission checks apply.
+Builds use one persistent `~/Projects/AluminOS-build` directory on each runner.
+`./scripts/remote.sh run --target aarch64 --case pass` syncs changes, reuses
+Cargo/native compiler outputs, and verifies a fresh KVM guest. Use
+`build --target x86_64 --case block` for the Spark2 cross-build and the existing
+`tests/x86-platform/kvm_block.py` pack/run commands for the native mind KVM check.
+`host-test --target x86_64` runs the native host suites on mind with the same pinned
+Rust toolchain. The main xtask guest launcher still requires a Spark; the old
+`remote.sh test --target all` example is not a qualified native mind VM pipeline.
+
+ARM `--runner spark-1`, `spark-2`, or `spark-3` selects the host. Spark1 uses two
+build jobs and the other Sparks use four. ccache is installed on all three and
+is used by shell/derp C++ builds. No services are restarted. The wrapper sync
+removes deleted source files but protects build caches; evidence retrieval fetches
+only the current run and excludes unchanged compiler/emulator inputs.
+See [measurements and regression commands](../tests/build-pipeline/README.md).
 
 The wrapper forwards explicit ALUMINOS_ARM_TRIAL_STORE, shell compile commands/
 assets, derp origin/root, audio QEMU/slirp/platform/codec/memory and diagnostic
@@ -55,8 +64,8 @@ Historical x86 browser demo: `./scripts/remote.sh demo` from the desktop, or
 and 290 seconds, running the same complete verification as the explicit browser
 case. ARM/all and weaker case overrides are rejected. Source snapshots, pinned
 browser inputs and original requested arguments are retained per invocation.
-The broader runner examples below are historical and do not override the current
-ARM-only execution instruction. The integrated ARM desktop demo remains under
+The broader runner examples below are historical; use the current build/KVM
+commands above. The integrated ARM desktop demo remains under
 qualification; the historical default has not been relabeled as that demo.
 
 - Agents on a Spark build with `cargo` for both targets and run `cargo xtask test` locally: x86 images under TCG, aarch64 images under KVM.

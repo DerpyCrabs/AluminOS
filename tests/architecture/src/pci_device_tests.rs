@@ -211,7 +211,7 @@ fn pci_device_claim_blocks_ecam_bar_and_unknown_extents_on_failure() {
         lease: core::num::NonZeroUsize::new(1).unwrap(),
         bars: [None; 6],
         quarantine_windows: [None; 16],
-        healthy: true, runtime_transferred: false,
+        healthy: true, runtime_transferred: false, memory_enabled: false,
         borrowed_bars: 0,
     };
     claim.bars[0] = Some(DeviceBar {
@@ -353,7 +353,7 @@ fn pci_device_live_a_revoked_when_b_decode_cleanup_is_unverified() {
         let mut a=FunctionClaim {
             config:Span::new(0x100000,4096).unwrap(),
             lease:core::num::NonZeroUsize::new(1).unwrap(),
-            bars:[None;6], quarantine_windows:[None;16],healthy:true,runtime_transferred:false,borrowed_bars:0,
+            bars:[None;6], quarantine_windows:[None;16],healthy:true,runtime_transferred:false, memory_enabled:false,borrowed_bars:0,
         };
         a.bars[0]=Some(DeviceBar{physical:Span::new(0x80000000,4096).unwrap(),lease:None});
         // A already holds its live BAR before B enters failed-claim cleanup.
@@ -401,7 +401,7 @@ fn transferred_claim_keeps_bar_reservations_and_alias_exclusion() {
         lease: core::num::NonZeroUsize::new(1).unwrap(),
         bars: [Some(DeviceBar { physical: extent, lease: None }), None, None, None, None, None],
         quarantine_windows: [None; 16], healthy: true,
-        runtime_transferred: false, borrowed_bars: 0,
+        runtime_transferred: false, memory_enabled: false, borrowed_bars: 0,
     };
     assert_eq!(claim.borrow_bar(0), Ok(4096));
     claim.runtime_transferred = true;
@@ -410,4 +410,28 @@ fn transferred_claim_keeps_bar_reservations_and_alias_exclusion() {
     assert_eq!(claim.borrow_bar(0), Err(HostError::Denied));
     assert!(claim.conflicts(extent));
     assert!(claim.conflicts(claim.config));
+}
+
+#[test]
+fn bar_access_requires_verified_decode_and_live_exclusive_claim() {
+    use host_policy::{DeviceBar, FunctionClaim, Span};
+    let span = Span::new(0x10000, 4096).unwrap();
+    let mut claim = FunctionClaim {
+        config: span, lease: core::num::NonZeroUsize::new(1).unwrap(),
+        bars: [Some(DeviceBar { physical: span, lease: core::num::NonZeroUsize::new(2) }), None, None, None, None, None],
+        quarantine_windows: [None; 16], healthy: true, runtime_transferred: false,
+        memory_enabled: false, borrowed_bars: 1,
+    };
+    assert!(claim.accessible_bar(0).is_err());
+    claim.memory_enabled = true;
+    assert!(claim.accessible_bar(0).is_ok());
+    for index in [1, 5, 6, 255] { assert!(claim.accessible_bar(index).is_err()); }
+    claim.borrowed_bars = 0;
+    assert!(claim.accessible_bar(0).is_err());
+    claim.borrowed_bars = 1;
+    claim.runtime_transferred = true;
+    assert!(claim.accessible_bar(0).is_err());
+    claim.runtime_transferred = false;
+    claim.healthy = false;
+    assert!(claim.accessible_bar(0).is_err());
 }

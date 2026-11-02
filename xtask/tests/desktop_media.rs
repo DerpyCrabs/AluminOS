@@ -111,7 +111,7 @@ fn reserve_commit_selection_is_exact_and_preserves_original_default() {
         "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(RESERVE_COMMIT_CANDIDATE.into()),
         _=>None,
     }).unwrap_err();
-    assert_eq!(wrong_isa,"desktop media requires the separate exact x86 CPU presentation candidate");
+    assert_eq!(wrong_isa,"desktop media requires an exact x86 desktop candidate");
 }
 
 #[test]
@@ -168,7 +168,7 @@ fn desktop_media_audio_and_candidate_selection_never_cross_architectures() {
         "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some("unreviewed@not-a-pin".into()),
         _=>None,
     }).unwrap_err();
-    assert_eq!(unavailable,"desktop media requires the separate exact x86 CPU presentation candidate");
+    assert_eq!(unavailable,"desktop media requires an exact x86 desktop candidate");
     let inputs=|key:&str|match key {
         "ALUMINOS_AUDIO_PLATFORM"=>Some(x86.clone()),
         "ALUMINOS_DERP_ORIGIN"=>Some(desktop_media::ORIGIN.into()),

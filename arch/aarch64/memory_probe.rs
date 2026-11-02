@@ -98,8 +98,8 @@ mod hardware {
             page(data, data + 4, ReadWrite), page(rust, rust + 1, ReadExecute)]
     }
     pub fn run_after_activation(active: &mut memory::Active, case: PostCase) -> Result<FaultEvidence, ProbeError> {
-        if case_id(case) != crate::SELECTED_MEMORY_CASE { return Err(ProbeError::WrongPhase); }
-        let before = active.begin_probe()?;
+        if !crate::SELECTED_MEMORY_CASES.contains(&case_id(case)) { return Err(ProbeError::WrongPhase); }
+        let before = active.begin_probe(case)?;
         let (index, pc, address) = match case {
             PostCase::WriteText => (0, core::ptr::addr_of!(__aluminos_probe_write_text) as u64,
                 core::ptr::addr_of!(__aluminos_probe_text) as u64),

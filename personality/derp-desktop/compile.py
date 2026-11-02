@@ -41,7 +41,8 @@ for name in ('Bindings','RustHost','AppProfile')+ (('GuestEntry',) if a.embeddin
     command=flags[:]
     if include:command.insert(1,'-I'+str(include))
     command[command.index('-o')+1]=str(output/(name+'.o'));command[command.index('-c')+1]=str(copy/(name+'.cpp'))
+    command=['ccache', *command]
     (output/(name+'-command.json')).write_text(json.dumps(command,indent=2)+'\n')
-    environment=dict(os.environ,LD_LIBRARY_PATH=str(libraries),PYTHONDONTWRITEBYTECODE='1')
+    environment=dict(os.environ,LD_LIBRARY_PATH=str(libraries),PYTHONDONTWRITEBYTECODE='1',CCACHE_COMPILERCHECK='content')
     for key in ('CPATH','C_INCLUDE_PATH','CPLUS_INCLUDE_PATH','LIBRARY_PATH'):environment.pop(key,None)
     subprocess.run(command,cwd=working_directory,env=environment,check=True)

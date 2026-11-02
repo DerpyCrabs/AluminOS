@@ -1,30 +1,37 @@
-use aluminos_platform::Error;
-/// Read-only stable counter capability, admitted by the per-CPU SMP owner.
+use aluminos_platform::{Error, TickScale};
+/// Read-only stable counter capability, admitted by the timer or per-CPU owner.
 #[derive(Clone, Copy)]
 pub struct CounterReader {
-    hz: u64,
+    scale: TickScale,
 }
 impl CounterReader {
     #[cfg(feature = "test-smp")]
     pub(crate) fn for_current() -> Result<Self, Error> {
         super::smp::counter_frequency()
-            .map(|hz| Self { hz })
+            .map(TickScale::new).transpose()?.map(|scale| Self { scale })
             .ok_or(Error::Unsupported)
     }
     pub fn frequency(&self) -> u64 {
-        self.hz
+        self.scale.frequency()
     }
     pub fn now_ticks(&self) -> Result<u64, Error> {
         #[cfg(feature = "test-smp")]
-        if super::smp::counter_frequency() == Some(self.hz)
+        if super::smp::counter_frequency() == Some(self.scale.frequency())
             || (!super::smp::mappings_active() && super::smp::current_cpu_index() == Some(0))
         {
             return Ok(super::smp::counter_ticks());
         }
-        Err(Error::Unsupported)
+        #[cfg(feature = "test-smp")]
+        return Err(Error::Unsupported);
+        #[cfg(all(not(feature = "test-smp"), target_arch = "x86_64"))]
+        { Ok(hardware::read_counter()) }
+        // Host predicate tests also compile this module on ARM. They cannot
+        // acquire or read an x86 counter capability there.
+        #[cfg(all(not(feature = "test-smp"), not(target_arch = "x86_64")))]
+        { Err(Error::Unsupported) }
     }
     pub fn now_ns(&self) -> Result<u64, Error> {
-        aluminos_platform::ticks_to_ns(self.now_ticks()?, self.hz)
+        self.scale.ticks_to_ns(self.now_ticks()?)
     }
 }
 pub fn cpuid_frequency(denominator: u32, numerator: u32, crystal: u32) -> Result<u64, Error> {
@@ -55,15 +62,23 @@ pub fn kvm_cpuid_frequency(signature: [u32; 3], highest: u32, khz: u32) -> Resul
 mod hardware {
     use super::super::interrupt::{read_msr, write_msr};
     use super::{cpuid_frequency, kvm_cpuid_frequency};
-    use aluminos_platform::{Error, Timer, ns_to_ticks, ticks_to_ns};
+    use aluminos_platform::{Error, Timer, TickScale};
     use core::{
         arch::{asm, x86_64::__cpuid},
         marker::PhantomData,
         sync::atomic::{AtomicBool, Ordering},
     };
+    pub(super) fn read_counter() -> u64 {
+        let lo: u32;
+        let hi: u32;
+        unsafe {
+            asm!("lfence","rdtsc","lfence",out("eax") lo,out("edx") hi,options(nostack,preserves_flags));
+        }
+        ((hi as u64) << 32) | lo as u64
+    }
     static CLAIMED: AtomicBool = AtomicBool::new(false);
     pub struct DeadlineTimer {
-        hz: u64,
+        scale: TickScale,
         _cpu: PhantomData<*mut ()>,
     }
     impl DeadlineTimer {
@@ -98,35 +113,27 @@ mod hardware {
                 write_msr(0x6e0, 0);
             }
             Ok(Self {
-                hz,
+                scale: TickScale::new(hz)?,
                 _cpu: PhantomData,
             })
         }
-        #[cfg(feature = "test-smp-host")]
         pub(crate) fn counter_reader(&self) -> super::CounterReader {
-            super::CounterReader { hz: self.hz }
+            super::CounterReader { scale: self.scale }
         }
         pub fn frequency(&self) -> u64 {
-            self.hz
+            self.scale.frequency()
         }
-        pub fn now_ticks(&self) -> u64 {
-            let lo: u32;
-            let hi: u32;
-            unsafe {
-                asm!("lfence","rdtsc","lfence",out("eax") lo,out("edx") hi,options(nostack,preserves_flags));
-            }
-            ((hi as u64) << 32) | lo as u64
-        }
+        pub fn now_ticks(&self) -> u64 { read_counter() }
         pub fn armed_ticks(&self) -> u64 {
             unsafe { read_msr(0x6e0) }
         }
     }
     impl Timer for DeadlineTimer {
         fn now_ns(&self) -> Result<u64, Error> {
-            ticks_to_ns(self.now_ticks(), self.hz)
+            self.scale.ticks_to_ns(self.now_ticks())
         }
         fn arm_deadline(&mut self, ns: u64) -> Result<(), Error> {
-            let ticks = ns_to_ticks(ns, self.hz)?.max(1);
+            let ticks = self.scale.ns_to_ticks(ns)?.max(1);
             unsafe {
                 asm!("mfence", options(nostack, preserves_flags));
                 write_msr(0x6e0, ticks);

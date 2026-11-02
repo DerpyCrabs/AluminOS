@@ -20,6 +20,22 @@ class AdapterBoundaryTests(unittest.TestCase):
     def setUpClass(cls):
         x86.require_mind_lane()
 
+    def test_failure_snapshot_resumes_guest_and_preserves_first_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            session = x86.Session.__new__(x86.Session)
+            session.run = Path(directory)
+            session.call = Mock(return_value='register/stack data')
+            session.capture = Mock(side_effect=RuntimeError('capture failed'))
+            session.diagnostic_state('image-open')
+            saved = json.loads((session.run / 'failure-state.json').read_text())
+            self.assertEqual(saved['action'], 'image-open')
+            self.assertEqual(saved['stack'], 'register/stack data')
+            self.assertIn('capture failed', saved['error'])
+            self.assertEqual(session.call.call_args.args, ('cont',))
+            session.call.reset_mock()
+            session.diagnostic_state('later failure')
+            session.call.assert_not_called()
+
     def test_dead_guest_does_not_interrupt_socket_cleanup(self):
         qmp=x86.Qmp.__new__(x86.Qmp)
         qmp.stream=Mock();qmp.stream.close.side_effect=BrokenPipeError()

@@ -38,7 +38,7 @@ fn main() {
             + 'aluminos-network={path=' + json.dumps(str(ROOT / 'services/network')) + '}\n')
         for name, features in [('fixture', []), ('local', ['--features', 'test-browser-local-desktop'])]:
             command = ['rustup','run','nightly-2026-10-26','cargo','run','--offline','-j2',
-                '--manifest-path',str(manifest),'--target-dir',str(output / 'consumer')] + features
+                '--manifest-path',str(manifest),'--target-dir',str(ROOT / 'target/host-fixtures')] + features
             (directory / (name+'-command.json')).write_text(json.dumps(command,indent=2)+'\n')
             result = subprocess.run(command,cwd=ROOT,env=dict(os.environ,CARGO_BUILD_JOBS='2'),capture_output=True,text=True,timeout=60)
             (directory / (name+'.log')).write_text(result.stdout+result.stderr)

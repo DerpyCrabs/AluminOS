@@ -84,7 +84,7 @@ pub struct Active {
     #[cfg(feature = "test-memory")]
     probe_state: State,
     #[cfg(feature = "test-memory")]
-    probe_used: bool,
+    probe_used: crate::memory_probe::ProbeSet,
 }
 impl Active {
     /// Numeric metadata promotion only; call after the authentic heap is ready.
@@ -321,12 +321,9 @@ impl State {
 }
 #[cfg(feature = "test-memory")]
 impl Active {
-    pub(super) fn begin_probe(&mut self) -> Result<State, crate::memory_probe::ProbeError> {
+    pub(super) fn begin_probe(&mut self, case: crate::memory_probe::PostCase) -> Result<State, crate::memory_probe::ProbeError> {
         use crate::memory_probe::ProbeError;
-        if self.probe_used {
-            return Err(ProbeError::RepeatedFault);
-        }
-        self.probe_used = true;
+        self.probe_used.claim(case)?;
         let state = capture();
         if !state.same_controls(self.probe_state) || state.daif != 0x3c0 || format(state).is_err() {
             return Err(ProbeError::StateChanged);
@@ -773,7 +770,7 @@ unsafe fn takeover_inner(
         #[cfg(feature = "test-memory")]
         probe_state: after,
         #[cfg(feature = "test-memory")]
-        probe_used: false,
+        probe_used: crate::memory_probe::ProbeSet::new(),
     })
 }
 

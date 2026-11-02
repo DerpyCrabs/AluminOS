@@ -30,12 +30,14 @@ fn main() {
     let network = env::var_os("CARGO_FEATURE_TEST_NETWORK").is_some();
     let threads = env::var_os("CARGO_FEATURE_TEST_THREADS").is_some();
     let display = env::var_os("CARGO_FEATURE_TEST_DISPLAY").is_some();
+    let post_group = env::var_os("CARGO_FEATURE_TEST_MEMORY_POST").is_some();
     let probe_enabled = env::var_os("CARGO_FEATURE_TEST_MEMORY").is_some();
     let deliberate_failure = env::var_os("CARGO_FEATURE_TEST_FAIL").is_some();
     assert!(
-        (selected.is_empty() && !probe_enabled)
-            || (selected.len() == 1 && probe_enabled && !deliberate_failure),
-        "memory test images require exactly one case, test-memory, and no test-fail"
+        (selected.is_empty() && !probe_enabled && !post_group)
+            || (!post_group && selected.len() == 1 && probe_enabled && !deliberate_failure)
+            || (post_group && selected.is_empty() && probe_enabled && !deliberate_failure),
+        "memory images require one focused case or the post-activation suite, and no test-fail"
     );
     assert!(
         !component_fatal || (!probe_enabled && !deliberate_failure),
@@ -45,9 +47,11 @@ fn main() {
         !display || (!probe_enabled && !deliberate_failure && !component_fatal),
         "display image excludes all failure and memory probe images"
     );
-    let selection = selected.first().map_or_else(String::new, |(_, variant)| {
-        format!("const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::{variant};\n")
-    });
+    let selection = if post_group {
+        "const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::WriteText;\nconst SELECTED_MEMORY_CASES: &[memory_probe::Case] = &[memory_probe::Case::WriteText, memory_probe::Case::WriteRodata, memory_probe::Case::ExecuteData, memory_probe::Case::RetiredAlias];\n".into()
+    } else { selected.first().map_or_else(String::new, |(_, variant)| {
+        format!("const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::{variant};\nconst SELECTED_MEMORY_CASES: &[memory_probe::Case] = &[SELECTED_MEMORY_CASE];\n")
+    }) };
     let target = env::var("TARGET").unwrap();
     if env::var_os("CARGO_FEATURE_NATIVE_PRIMARY_IDLE").is_some() {
         assert!(target=="aarch64-unknown-none" && env::var_os("CARGO_FEATURE_TEST_SMP").is_none(),
@@ -158,7 +162,7 @@ fn main() {
             let html=output.join("shell.html");
             assert!(std::process::Command::new("python3").arg(sources.join("bundle.py")).arg(assets).arg(&html).status().expect("shell bundle").success());
             println!("cargo:rustc-env=ALUMINOS_SHELL_HTML={}",html.display());
-            for name in ["ShellView","Bindings","Embedding","NativeBridge","RenderingThread","Navigable","Parser","Heap","CellAllocator","Performance"] {println!("cargo:rustc-link-arg={}",output.join(format!("{name}.o")).display());}
+            for name in ["ShellView","Bindings","Embedding","NativeBridge","RenderingThread","Navigable","Parser","SkOpts","MemoryCache","Fetching","Heap","CellAllocator","Performance"] {println!("cargo:rustc-link-arg={}",output.join(format!("{name}.o")).display());}
             // Route only the existing AluminOS host notifications for UI-owned
             // clients. Ordinary NativeView dispatch forwards to each real symbol.
             for symbol in ["_ZN15AluminOSBrowser26notify_native_focus_changeERN3Web3DOM8DocumentE","_ZN15AluminOSBrowser28notify_native_control_changeERN3Web4HTML32FormAssociatedTextControlElementE"] {

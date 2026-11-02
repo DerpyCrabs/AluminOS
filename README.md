@@ -46,7 +46,7 @@ From this checkout, with the documented SSH aliases:
 ./scripts/ci-matrix.sh
 ```
 
-The scripts use dedicated runner directories, retain evidence and retrieve logs
+The scripts use persistent runner directories and Cargo/ccache caches, retain evidence and retrieve logs
 under `target/remote-evidence`. The wrapper defaults to Spark2/3; an explicit
 `--target aarch64 --runner spark-1` (or spark-2/spark-3) selects an authorized ARM
 runner. Spark1 builds use two jobs. Required shell/audio/compiler/backend inputs

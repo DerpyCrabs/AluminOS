@@ -58,3 +58,8 @@ fn main() {
     drop(font);
     println!("after_drop={}", HEAP.used_bytes());
 }
+
+// This host-only allocator benchmark has no hardware interrupts or scheduler.
+mod arch { pub mod runtime {
+    pub fn with_local_interrupts_masked<R>(operation: impl FnOnce() -> R) -> R { operation() }
+}}

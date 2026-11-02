@@ -927,30 +927,34 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
     #[cfg(feature = "test-memory")]
     {
         use memory_probe::{Case, PostCase};
-        let case = match SELECTED_MEMORY_CASE {
-            Case::WriteText => PostCase::WriteText,
-            Case::WriteRodata => PostCase::WriteRodata,
-            Case::ExecuteData => PostCase::ExecuteData,
-            Case::RetiredAlias => PostCase::RetiredAlias,
-            _ => unreachable!(),
-        };
         let mut active = active;
-        memory_probe::begin(&mut console, BOOT_ARCH_NAME, SELECTED_MEMORY_CASE)
-            .expect("serial failed");
-        let passed = match arch::memory_probe::run_after_activation(&mut active, case) {
-            Ok(evidence) => {
-                memory_probe::fault(&mut console, BOOT_ARCH_NAME, &evidence.record())
-                    .expect("serial failed");
-                memory_probe::passed(&mut console, BOOT_ARCH_NAME, SELECTED_MEMORY_CASE)
-                    .expect("serial failed");
-                abi_stack_aligned
-            }
-            Err(error) => {
-                memory_probe::failed(&mut console, BOOT_ARCH_NAME, SELECTED_MEMORY_CASE, error)
-                    .expect("serial failed");
-                false
-            }
-        };
+        let mut passed = abi_stack_aligned;
+        for &selected in SELECTED_MEMORY_CASES {
+            let case = match selected {
+                Case::WriteText => PostCase::WriteText,
+                Case::WriteRodata => PostCase::WriteRodata,
+                Case::ExecuteData => PostCase::ExecuteData,
+                Case::RetiredAlias => PostCase::RetiredAlias,
+                _ => unreachable!(),
+            };
+            memory_probe::begin(&mut console, BOOT_ARCH_NAME, selected)
+                .expect("serial failed");
+            passed &= match arch::memory_probe::run_after_activation(&mut active, case) {
+                Ok(evidence) => {
+                    memory_probe::fault(&mut console, BOOT_ARCH_NAME, &evidence.record())
+                        .expect("serial failed");
+                    memory_probe::passed(&mut console, BOOT_ARCH_NAME, selected)
+                        .expect("serial failed");
+                    abi_stack_aligned
+                }
+                Err(error) => {
+                    memory_probe::failed(&mut console, BOOT_ARCH_NAME, selected, error)
+                        .expect("serial failed");
+                    false
+                }
+            };
+            if !passed { break; }
+        }
         writeln!(
             console,
             "AluminOS: TEST {}",

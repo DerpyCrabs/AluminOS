@@ -69,12 +69,11 @@ fn production_legacy_poll(host:&LegacyPollHost,scheduler:&Scheduler<'_,TestHost>
 '''
         with (crate/'src/tests.rs').open('a') as stream: stream.write(appended)
         (work/'production-branch.rs').write_text(body)
-        cargo = os.environ.get('CARGO') or shutil.which('cargo') or str(Path.home()/'.cargo/bin/cargo')
-        command = [cargo,'+nightly-2026-10-26','test','--offline','--manifest-path',str(crate/'Cargo.toml'),
+        command = ['rustup','run','nightly-2026-10-26','cargo','test','--offline','--manifest-path',str(crate/'Cargo.toml'),
                    '--target','aarch64-unknown-linux-gnu','--features','test-browser-idle-counters',
                    '-j','2','legacy_poll','--','--test-threads=1']
         (work/'command.json').write_text(json.dumps(command)+'\n')
-        env = dict(os.environ, CARGO_TARGET_DIR=str(work/'target'))
+        env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT/'target/host-fixtures'))
         with (work/'run.log').open('wb') as log:
             completed = subprocess.run(command,cwd=work,env=env,stdout=log,stderr=subprocess.STDOUT,timeout=120)
         (work/'source.json').write_text(json.dumps(dict(browser_guest_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),

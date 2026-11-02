@@ -136,14 +136,14 @@ fn validate_base_configuration(arch:Arch,args:&[String],memory:&str,cpus:&str)->
     while i<args.len() {
         let key=args[i].as_str();
         if key=="-no-reboot" { values.entry(key).or_default().push(""); i+=1; continue; }
-        if !["-machine","-accel","-cpu","-device","-m","-smp","-display","-serial","-monitor","-nic","-drive","-vga"].contains(&key) {return Err("unreviewed launch option");}
+        if !["-machine","-accel","-cpu","-device","-m","-smp","-display","-serial","-monitor","-nic","-drive","-vga","-boot"].contains(&key) {return Err("unreviewed launch option");}
         let value=args.get(i+1).ok_or("missing option value")?;
         values.entry(key).or_default().push(value); i+=2;
     }
     let mut exact=|key:&str,expected:&str|->Result<(), &'static str> {
         if values.remove(key).as_deref()!=Some(&[expected]) {return Err("changed launch contract");} Ok(())
     };
-    for (key,value) in [("-m",memory),("-smp",cpus),("-display","none"),("-serial","stdio"),("-monitor","none"),("-nic","none"),("-no-reboot","")] {exact(key,value)?;}
+    for (key,value) in [("-m",memory),("-smp",cpus),("-display","none"),("-serial","stdio"),("-monitor","none"),("-nic","none"),("-boot","menu=on,splash-time=0"),("-no-reboot","")] {exact(key,value)?;}
     match arch {
         Arch::Aarch64=> {exact("-machine","virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off")?;exact("-accel","kvm")?;exact("-cpu","host")?;},
         Arch::X86_64=> {exact("-machine","pc-q35-8.2,acpi=on")?;exact("-accel","tcg")?;exact("-cpu","Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,enforce")?;},

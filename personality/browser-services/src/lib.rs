@@ -251,15 +251,8 @@ pub unsafe fn copy_image(f: &Frame) -> Result<aluminos_scene::Image, Error> {
             },
         )?
     };
-    let mut out = aluminos_scene::Frame::new(f.width, f.height, row).map_err(|_| Error::FrameAllocation)?;
-    for (source, dest) in src
-        .chunks_exact(f.stride)
-        .zip(out.bytes_mut().chunks_exact_mut(row))
-    {
-        for (s, d) in source[..row].chunks_exact(4).zip(dest.chunks_exact_mut(4)) {
-            d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
-        }
-    }
+    let out = aluminos_scene::Frame::copy_rows(f.width, f.height, f.stride,
+        aluminos_scene::PixelFormat::Bgra8Premultiplied, src).map_err(|_| Error::FrameAllocation)?;
     out.freeze().map_err(|_| Error::InvalidPixels)
 }
 /// Implementations validate owner/context; start copies before return and never

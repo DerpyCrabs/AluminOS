@@ -721,9 +721,18 @@ pub(crate) struct FunctionClaim {
     pub(crate) quarantine_windows: [Option<Span>; 16],
     pub(crate) healthy: bool,
     pub(crate) runtime_transferred: bool,
+    pub(crate) memory_enabled: bool,
     pub(crate) borrowed_bars: u8,
 }
 impl FunctionClaim {
+    pub(crate) fn accessible_bar(&self, index: u8) -> Result<DeviceBar> {
+        if !self.healthy || self.runtime_transferred || !self.memory_enabled
+            || index >= 6 || self.borrowed_bars & (1 << index) == 0 {
+            return Err(HostError::Denied);
+        }
+        self.bars[index as usize].ok_or(HostError::Invalid)
+    }
+
     pub(crate) fn borrow_bar(&mut self, index: u8) -> Result<u64> {
         if !self.healthy || self.runtime_transferred {
             return Err(HostError::Denied);
@@ -1953,6 +1962,7 @@ mod native {
                     quarantine_windows,
                     healthy: false,
                     runtime_transferred: false,
+                    memory_enabled: false,
                     borrowed_bars: 0,
                 })?;
                 // This genuine token owns an unsized, unhealthy function. No
@@ -2101,6 +2111,9 @@ mod native {
                         Err(HostError::Mapping)
                     }
                 });
+                // This exclusive claim is the only writer of PCI Command.
+                // Publish decode only after the hardware readback succeeds.
+                s.devices.get_mut(id)?.memory_enabled = result.is_ok();
                 if result.is_err() {
                     s.devices.get_mut(id)?.healthy = false;
                     crate::pci_device::quarantine_decode(&mut c, command, &mut s.poisoned);
@@ -2160,20 +2173,8 @@ mod native {
         ) -> Result<u64> {
             let id = token.0;
             self.with(|s| {
-                use crate::pci_device::Configuration;
-                let mut config = s.device_config(id)?;
-                if config.read(4, true)? & 2 == 0 {
-                    return Err(HostError::Denied);
-                }
                 let d = s.devices.get(id)?;
-                if index >= 6 || d.borrowed_bars & (1 << index) == 0 {
-                    return Err(HostError::Denied);
-                }
-                let b = d
-                    .bars
-                    .get(index as usize)
-                    .and_then(|b| *b)
-                    .ok_or(HostError::Invalid)?;
+                let b = d.accessible_bar(index)?;
                 let offset = usize::try_from(offset).map_err(|_| HostError::Invalid)?;
                 crate::pci_device::bounds(b.physical.bytes(), offset, width(w))?;
                 let l = s.leases.get(b.lease.ok_or(HostError::Denied)?)?;

@@ -30,6 +30,8 @@ pub(crate) fn port_address(base: u16, bytes: usize, offset: usize, width: IoWidt
 #[cfg(not(test))]
 pub use hardware::{Binding, Error, InterruptState, PortRange, Runtime};
 #[cfg(not(test))]
+pub(crate) use hardware::with_local_interrupts_masked;
+#[cfg(not(test))]
 pub(crate) use hardware::{disable_host_interrupts, restore_host_interrupts, host_mask_depth, MappingContext,mapping_ticks};
 #[cfg(not(test))]
 mod hardware {
@@ -228,8 +230,8 @@ mod hardware {
             self.prepared.clock.now_ns().map_err(Error::Clock)
         }
         pub fn counter_reader(&self) -> Option<super::super::time::CounterReader> {
-            #[cfg(feature="test-smp-host")] {Some(self.prepared.clock.counter_reader())}
-            #[cfg(not(feature="test-smp-host"))] {None}
+            #[cfg(any(not(feature="test-smp"),feature="test-smp-host"))] {Some(self.prepared.clock.counter_reader())}
+            #[cfg(all(feature="test-smp",not(feature="test-smp-host")))] {None}
         }
         pub fn now_ticks(&self) -> u64 {
             self.prepared.clock.now_ticks()
@@ -411,6 +413,14 @@ mod hardware {
         }
         HOST_MASKS.lock().depth()
     }
+    /// Short allocation-free critical section, valid before Runtime admission.
+    /// Prevents a local preempted lock holder from blocking its own successor.
+    /// No scheduling, callbacks or escaping protected borrows inside `operation`.
+    pub(crate) fn with_local_interrupts_masked<R>(operation: impl FnOnce() -> R) -> R {
+        let _mask = LocalMask::new();
+        operation()
+    }
+
     struct LocalMask {
         saved: u64,
     }

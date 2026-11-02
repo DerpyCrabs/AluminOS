@@ -13,6 +13,7 @@
 #include <LibGfx/Palette.h>
 #include <LibURL/Parser.h>
 #include <LibWeb/DOM/Document.h>
+#include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/DOM/Event.h>
 #include <LibWeb/HTML/Window.h>
 #include <LibWeb/HTML/FormAssociatedElement.h>
@@ -114,6 +115,7 @@ u32 initialize_client(u64 id,u32 width,u32 height,AluminOSShell::ShellView::Inst
         return 5;
     }
     auto palette=Gfx::Palette(Gfx::PaletteImpl::create_with_anonymous_buffer(theme.release_value()));
+    Web::Fetch::Fetching::set_http_memory_cache_enabled(true);
     auto& vm=Web::Bindings::main_thread_vm();
     last_view=id;
     auto view=GC::make_root(vm.heap().allocate<AluminOSShell::ShellView>(id,move(palette),
