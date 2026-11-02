@@ -5,7 +5,7 @@ use aluminos_memory::{VirtAddr,VirtRange};
 use crate::{acpi_host::{BootstrapHost,Config,Span}, acpi_resources::{fixed_resources,Space},
     arch::{memory::Active,runtime::Runtime}, boot_memory::Image,heap::BootstrapHeap};
 #[derive(Debug)]
-pub enum Error { Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error), Device(crate::device_smoke::Error), Input(aluminos_virtio::Error), Nvidia(HostError, crate::pci_device::ClaimStage) }
+pub enum Error { Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error), Device(crate::device_smoke::Error), Input(aluminos_virtio::Error), #[cfg(feature="test-nvidia")] Nvidia(crate::nvidia_probe::Error, crate::pci_device::ClaimStage) }
 pub struct Evidence {#[cfg(feature="test-nvidia")] pub nvidia:Option<crate::nvidia_probe::Evidence>,#[cfg(feature="test-block")] pub block:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-audio")] pub audio:Option<aluminos_virtio::sound::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-gpu")] pub gpu:Option<aluminos_virtio::gpu::RetainedDisplay<crate::virtio_device::Backend>>,#[cfg(feature="test-network")] pub network:Option<crate::net_device::NativeNet>,pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary,pub input_functions:usize,pub dma_nodes:u32,pub dma_definitions:u32,pub dma_coherent:usize,pub devices:usize, #[cfg(feature="test-input")] pub inputs:Option<[crate::input_device::NativeInput;2]>}
 fn span(start:u64,bytes:u64)->Result<Span,Error> {Span::new(start,bytes).map_err(Error::Native)}
 /// # Safety
@@ -110,7 +110,7 @@ pub unsafe fn start(
             let proof=launch.nvidia_handoff().ok_or(Error::Native(HostError::Denied))?;
             let root=roots.iter().find(|r|r.segment()==0 && r.base_bus()==0).ok_or(Error::MissingDevice)?;
             let mut stage=crate::pci_device::ClaimStage::Inventory;
-            evidence.nvidia=Some(crate::nvidia_probe::initialize(host,root,&inventory,&proof,&mut stage)
+            evidence.nvidia=Some(crate::nvidia_probe::initialize(host,root,&inventory,&proof,launch,interpreter,frames,&mut stage)
                 .map_err(|e|Error::Nvidia(e,stage))?);
         }
         if inventory.functions().is_empty() {return Err(Error::MissingDevice);}

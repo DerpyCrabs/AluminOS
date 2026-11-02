@@ -1,4 +1,4 @@
-//! Board-local QEMU direct coherent PCI contract. No actual-hardware fallback.
+//! Separate board-local contracts for emulated PCI and pinned VFIO A2000.
 //! Specification and launch trust boundary: ADR0031.
 #[cfg(not(test))]
 pub use native::Platform;
@@ -20,6 +20,7 @@ mod native {
     /// discharge the unsafe boot contract below; board selection is not evidence.
     pub struct Platform<'a> {
         tables: DmaTables<'a>,
+        vfio_a2000: bool,
     }
     impl<'a> Platform<'a> {
         /// # Safety
@@ -34,7 +35,7 @@ mod native {
         /// Keep the launch/memory path immutable for all domains, including leaks.
         /// Authentic interpreter must belong to that boot, with retained tables.
         pub unsafe fn from_boot_contract(interpreter: &'a Interpreter<'_>) -> Result<Self, Error> {
-            // The physical-GPU probe authorizes reset and bounded MMIO only.
+            // Physical-GPU admission requires its separate VFIO proof.
             // It must never mint the emulated-device DMA authority below.
             if cfg!(feature = "test-nvidia") { return Err(Error::Platform); }
             // DmaTables is public numeric evidence, so never accept one from caller.
@@ -53,7 +54,20 @@ mod native {
             ) {
                 return Err(Error::Platform);
             }
-            Ok(Self { tables })
+            Ok(Self { tables, vfio_a2000: false })
+        }
+        /// The sealed launch proof binds QEMU's direct guest-physical DMA path
+        /// to the isolated A2000 group under the host IOMMU. No guest remapper,
+        /// migration, RAM hotplug or firmware reconfiguration is admitted.
+        #[cfg(feature="test-nvidia")]
+        pub(crate) fn from_vfio_contract(interpreter:&'a Interpreter<'_>,
+            _: &crate::boot_launch::VerifiedNvidiaDma) -> Result<Self,Error> {
+            let tables=interpreter.dma_tables().map_err(|_|Error::Firmware)?;
+            let ivrs=interpreter.has_table(b"IVRS").map_err(|_|Error::Firmware)?;
+            if !super::supported_inventory(tables.iort.is_some(),tables.dmar.is_some(),tables.viot.is_some(),ivrs) {
+                return Err(Error::Platform);
+            }
+            Ok(Self {tables,vfio_a2000:true})
         }
         pub(crate) fn validate_device(
             &self,
@@ -61,14 +75,18 @@ mod native {
         ) -> Result<(), Error> {
             let address = device.address();
             let root = device.root();
-            // Direct-attached primary-root functions only. Unknown bridges and
-            // firmware translations cannot be reconciled with this board contract.
+            // Emulated endpoints are root-attached. The VFIO proof admits only
+            // the A2000 behind its exclusively claimed dedicated bridge.
             if address.segment != 0
-                || address.bus != 0
+                || address.bus != if self.vfio_a2000 { 1 } else { 0 }
                 || root.segment() != 0
                 || root.base_bus() != 0
                 || root.namespace_dma().windows().any(|w| w.translation != 0)
             {
+                return Err(Error::Platform);
+            }
+            if self.vfio_a2000 && (address.device()!=0 || address.function()!=0
+                || device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Device)?!=0x253110de) {
                 return Err(Error::Platform);
             }
             Ok(())
@@ -83,7 +101,7 @@ mod native {
             &self.tables
         }
         pub(crate) fn aperture(&self) -> (u64, u64) {
-            (0, 1u64 << 40)
+            (0, if self.vfio_a2000 {1u64<<30} else {1u64<<40})
         }
         pub(crate) fn default_coherence(&self) -> Option<bool> {
             Some(true)

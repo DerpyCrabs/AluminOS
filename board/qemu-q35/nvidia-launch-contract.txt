@@ -7,7 +7,10 @@ cpu=host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce
 pci=one-root-port-a2000-and-audio
 passthrough=10de:2531,10de:228e
 native-device-access=flr-memory-only
-native-dma=forbidden
+native-dma=vfio-iommu-direct-coherent-v1
+host-iommu=translated-isolated-group
+host-unsafe-interrupts=forbidden
+dma-test=falcon-sysmem-roundtrip
 hotplug=forbidden
 configuration=immutable
 ovmf-code-sha256=2febd26c0b4cf95a636a941afa37d64a552723443ed9ac72f763f6840da98cb4

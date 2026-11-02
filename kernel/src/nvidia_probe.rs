@@ -1,7 +1,17 @@
 //! Isolated A2000 bring-up through native ownership, reset and bounded MMIO.
 //! Inventory descriptors alone confer no device authority.
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 use aluminos_pci::Function;
+
+#[derive(Debug)]
+pub enum Error {
+    Host(aluminos_acpi::host::HostError),
+    FalconConfig {source:aluminos_acpi::host::HostError,fbif:u32,ctl:u32,hwcfg2:u32},
+    Data { address:u64, word:usize, expected:u32, observed:u32 },
+}
+impl From<aluminos_acpi::host::HostError> for Error {
+    fn from(e:aluminos_acpi::host::HostError)->Self {Self::Host(e)}
+}
 
 #[derive(Debug)]
 pub struct Inventory {
@@ -46,48 +56,117 @@ pub struct Evidence {
 pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     root: &aluminos_acpi::pci::PciRoot, inventory: &crate::pci_guest::Inventory<'static>,
     proof: &crate::boot_launch::VerifiedNvidiaHandoff,
-    stage: &mut crate::pci_device::ClaimStage) -> aluminos_acpi::host::Result<Evidence> {
+    launch: &crate::boot_launch::Verified,
+    interpreter: &aluminos_acpi::pci::Interpreter<'_>, frames:&crate::frame_owner::Frames,
+    stage: &mut crate::pci_device::ClaimStage) -> Result<Evidence,Error> {
     use aluminos_acpi::host::{HostError, Width};
     let description = discover(inventory.functions()).map_err(|_|HostError::Denied)?;
     let device = crate::pci_device::claim_nvidia(host, root, inventory, proof, stage)?;
     let mut bar = device.bar(0)?;
-    if bar.len() != 4096 { return Err(HostError::Denied); }
+    if bar.len() != 4096 { return Err(HostError::Denied.into()); }
     device.enable_memory()?;
     // NVIDIA MIT-licensed hardware manual, manuals/ampere/ga100/dev_boot.ref.txt:
     // PMC_BOOT_0 at offset zero: architecture[28:24], implementation[23:20].
     let boot0 = bar.read32(0)?;
     if boot0 != bar.read32(0)? || (boot0 >> 20) & 0x1ff != 0x176 {
-        return Err(HostError::Denied);
+        return Err(HostError::Denied.into());
     }
     // Exercise denied accesses in the actual native Host, not only a mock.
     if bar.read32(4096) != Err(HostError::Invalid)
         || !matches!(device.bar(1), Err(HostError::Denied))
         || !matches!(device.bar(5), Err(HostError::Invalid)) {
-        return Err(HostError::Denied);
+        return Err(HostError::Denied.into());
     }
     let register_bytes=bar.len();
     if !matches!(device.bar_window(0,0x1000,4096),Err(HostError::Denied)) {
-        return Err(HostError::Denied);
+        return Err(HostError::Denied.into());
     }
     drop(bar);
     // Exercise relocation to the PBUS and GSP pages needed by bring-up. These
     // reads have no boot/reset side effects; no firmware has been started yet.
     let mut bus=device.bar_window(0,0x1000,4096)?;
     let _window=bus.read32(0x700)?;
-    if bus.read32(4096)!=Err(HostError::Invalid) {return Err(HostError::Denied);}
+    if bus.read32(4096)!=Err(HostError::Invalid) {return Err(HostError::Denied.into());}
     drop(bus);
     let mut gsp=device.bar_window(0,0x110000,4096)?;
     let _mailbox=gsp.read32(0x40)?;
     drop(gsp);
     if !matches!(device.bar_window(0,0x1000000,4096),Err(HostError::Invalid)) {
-        return Err(HostError::Denied);
+        return Err(HostError::Denied.into());
     }
     if !matches!(device.bar_window(0,0,0x1000000),Err(HostError::Unsupported)) {
-        return Err(HostError::Denied);
+        return Err(HostError::Denied.into());
     }
     let mut pmc=device.bar_window(0,0,4096)?;
-    if pmc.read32(0)?!=boot0 {return Err(HostError::Denied);}
+    if pmc.read32(0)?!=boot0 {return Err(HostError::Denied.into());}
+    *stage=crate::pci_device::ClaimStage::DmaAdmission;
+    if launch.platform(interpreter).is_ok() {return Err(HostError::Denied.into());}
+    let dma_proof=launch.nvidia_dma().ok_or(HostError::Denied)?;
+    let platform=crate::board::dma::Platform::from_vfio_contract(interpreter,&dma_proof).map_err(|_|HostError::Denied)?;
+    let domain=crate::dma::Domain::admit(&device,platform).map_err(|_|HostError::Denied)?;
+    let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    for (i,word) in cpu.as_bytes_mut().chunks_exact_mut(4).enumerate() {
+        word.copy_from_slice(&pattern(i as u32).to_le_bytes());
+    }
+    let buffer=cpu.publish();
+    let dma_address=buffer.address().get();
+    domain.enable_bus_master().map_err(|_|HostError::Denied)?;
+    drop(pmc);
+    let mut falcon=Falcon {bar:device.bar_window(0,0x840000,4096)?,host};
+    crate::nvidia_falcon::reset(&mut falcon)?;
+    drop(falcon);
+    let mut riscv=Falcon {bar:device.bar_window(0,0x841000,4096)?,host};
+    if riscv.bar.read32(0x668)?&0x10!=0 {
+        riscv.bar.write32(0x668,0)?;
+        crate::nvidia_falcon::wait(&mut riscv,0x668,0x11,1)?;
+    }
+    drop(riscv);
+    let mut falcon=Falcon {bar:device.bar_window(0,0x840000,4096)?,host};
+    if let Err(source)=crate::nvidia_falcon::configure(&mut falcon) {
+        return Err(Error::FalconConfig {source,fbif:falcon.bar.read32(0x600)?,ctl:falcon.bar.read32(0x624)?,hwcfg2:falcon.bar.read32(0xf4)?});
+    }
+    *stage=crate::pci_device::ClaimStage::DmaRead;
+    crate::nvidia_falcon::transfer(&mut falcon,buffer.address().get(),false)?;
+    for i in 0..64 {
+        falcon.bar.write32(0x1c0,(i*4) as u32)?;
+        let observed=falcon.bar.read32(0x1c4)?;let expected=pattern(i as u32);
+        if observed!=expected {return Err(Error::Data {address:buffer.address().get(),word:i,expected,observed});}
+    }
+    *stage=crate::pci_device::ClaimStage::DmaWrite;
+    for i in 0..64 {
+        falcon.bar.write32(0x1c0,(i*4) as u32)?;
+        falcon.bar.write32(0x1c4,!pattern(i as u32))?;
+    }
+    crate::nvidia_falcon::transfer(&mut falcon,buffer.address().get(),true)?;
+    drop(falcon);
+    *stage=crate::pci_device::ClaimStage::DmaReset;
+    device.nvidia_reset()?;
+    // SAFETY: this exact exclusively claimed requester just completed FLR and
+    // DMA-off validation. No address is resubmitted after reset. On any earlier
+    // error DeviceBuffer permanently quarantines the allocation instead.
+    let cpu=unsafe {buffer.reclaim_quiesced()};
+    *stage=crate::pci_device::ClaimStage::DmaVerify;
+    for (i,word) in cpu.as_bytes().chunks_exact(4).enumerate() {
+        let observed=u32::from_le_bytes(word.try_into().unwrap());
+        let expected=if i<64 {!pattern(i as u32)} else {pattern(i as u32)};
+        if observed!=expected {return Err(Error::Data {address:dma_address,word:i,expected,observed});}
+    }
+    drop(cpu);
+    device.enable_memory()?;
+    let mut pmc=device.bar_window(0,0,4096)?;
+    if pmc.read32(0)?!=boot0 {return Err(HostError::Denied.into());}
     let command = device.config_read(4, Width::U16)?;
-    if command & 7 != 2 { return Err(HostError::Denied); }
+    if command & 7 != 2 { return Err(HostError::Denied.into()); }
     Ok(Evidence { inventory: description, boot0, register_bytes, command })
 }
+
+#[cfg(not(test))]
+struct Falcon<'a> {bar:crate::pci_device::Bar<'a>,host:&'a crate::acpi_host::BootstrapHost}
+#[cfg(not(test))]
+impl crate::nvidia_falcon::Registers for Falcon<'_> {
+    fn read(&mut self,o:usize)->aluminos_acpi::host::Result<u32>{self.bar.read32(o)}
+    fn write(&mut self,o:usize,v:u32)->aluminos_acpi::host::Result<()>{self.bar.write32(o,v)}
+    fn now_ns(&self)->u64 {aluminos_acpi::host::Host::now_ns(self.host)}
+}
+pub(crate) fn pattern(index:u32)->u32 {index.wrapping_mul(0x9e3779b9)^0xa2005a5a}

@@ -95,3 +95,6 @@ mod block_fault_tests;
 #[cfg(test)]
 #[path = "../../../kernel/src/ux_trace.rs"]
 mod ux_trace;
+
+#[cfg(test)]
+mod nvidia_falcon_tests;

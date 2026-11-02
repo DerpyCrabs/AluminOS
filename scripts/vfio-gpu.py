@@ -159,8 +159,30 @@ def pci_ids(value):
     return found
 
 
+def validate_dma_environment(state):
+    if (state['group_type'] not in ('DMA', 'DMA-FQ') or state['unsafe_interrupts'] != 'N'
+            or state['noiommu'] != 'disabled' or not state['iommu']):
+        raise RuntimeError(f'Unadmitted VFIO DMA environment: {state}')
+
+
+def dma_environment():
+    import gzip
+    group = (PCI/GPU/'iommu_group').resolve(strict=True)
+    unsafe = Path('/sys/module/vfio/parameters/enable_unsafe_noiommu_mode')
+    if unsafe.exists():
+        noiommu = 'disabled' if unsafe.read_text().strip() == 'N' else 'enabled'
+    else:
+        config = gzip.decompress(Path('/proc/config.gz').read_bytes()).decode()
+        noiommu = 'disabled' if '# CONFIG_VFIO_NOIOMMU is not set' in config.splitlines() else 'unknown'
+    state = {'group_type': (group/'type').read_text().strip(),
+             'unsafe_interrupts': Path('/sys/module/vfio_iommu_type1/parameters/allow_unsafe_interrupts').read_text().strip(),
+             'noiommu': noiommu, 'iommu': str((PCI/GPU/'iommu').resolve(strict=True))}
+    validate_dma_environment(state)
+    return state
+
+
 def validate_native_esp(esp, root):
-    """The probe contract grants no DMA authority, even for emulated devices."""
+    """Only the isolated A2000 may receive the dedicated VFIO DMA contract."""
     contract = (root/'board/qemu-q35/nvidia-launch-contract.txt').read_bytes()
     if (esp/'launch-contract').read_bytes() != contract:
         raise RuntimeError('Native probe requires the exact NVIDIA launch contract')
@@ -187,7 +209,7 @@ def validate_native_esp(esp, root):
 def validate_native_result(code, serial):
     lines = serial.splitlines()
     required = ['AluminOS: LAUNCH contract=verified',
-                'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=not-admitted',
+                'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified',
                 'AluminOS: TEST PASS']
     if code != 33 or any(lines.count(line) != 1 for line in required) or 'AluminOS: TEST FAIL' in lines:
         raise RuntimeError(f'Native A2000 probe failed (exit {code}); inspect serial.log')
@@ -209,6 +231,7 @@ def vm(directory, seconds, esp=None, native_probe=False):
             '-qmp', f'unix:{qmp_path},server=on,wait=off',
             '-serial', f'file:{directory}/serial.log', '-monitor', 'none']
     if native_probe:
+        (directory/'dma-host.json').write_text(json.dumps(dma_environment(), indent=2))
         args[args.index('-smp') + 1] = '1'
         args[args.index('-cpu') + 1] = 'host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce'
         args += ['-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-no-reboot']
@@ -281,10 +304,12 @@ def vm(directory, seconds, esp=None, native_probe=False):
 
 
 def run_cycle(directory, seconds, esp=None, native_probe=False):
-    outcome = {'success': False, 'kind': 'nvidia-native-mmio' if native_probe else 'vfio-assignment-only'}
+    outcome = {'success': False, 'kind': 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
         vm(directory, seconds, esp, native_probe)
         require_reserved(preflight())
+        if native_probe:
+            dma_environment()
         outcome['success'] = True
     except Exception as error:
         outcome['error'] = str(error)
@@ -293,7 +318,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: native PCI inventory, FLR and GA106 BAR0 identification. See outcome.json for pass/fail; DMA, GSP and VRAM are not tested.\n' if native_probe else
+            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write with CPU validation after FLR. See outcome.json for pass/fail; IRQ, GSP, VRAM and copy engine are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 
 
@@ -319,9 +344,9 @@ def main():
     out.mkdir(parents=True)
     print(f'Invocation: {out}', flush=True)
     (out/'requested-command.json').write_text(json.dumps({'action': 'vfio-setup' if opts.reserve else 'vfio',
-        'kind': 'native-mmio' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds,
+        'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds,
         'esp': str(opts.esp) if opts.esp else None}))
-    result = {'kind': 'nvidia-native-mmio' if opts.native_probe else 'vfio-assignment-only',
+    result = {'kind': 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
               'gpu_rendering_tested': False, 'cycles': 0, 'passed': False}
     def interrupted(signum, frame):
         raise RuntimeError(f'interrupted by signal {signum}')

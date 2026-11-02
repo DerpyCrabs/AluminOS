@@ -12,9 +12,17 @@ spec.loader.exec_module(v)
 
 
 class AssignmentTests(unittest.TestCase):
+    def test_dma_environment_requires_translated_group_and_safe_interrupts(self):
+        good = {'group_type': 'DMA', 'unsafe_interrupts': 'N', 'noiommu': 'disabled', 'iommu': '/sys/devices/virtual/iommu/dmar1'}
+        v.validate_dma_environment(good)
+        for key, value in [('group_type', 'identity'), ('group_type', 'blocked'),
+                           ('unsafe_interrupts', 'Y'), ('noiommu', 'enabled'), ('noiommu', 'unknown'), ('iommu', '')]:
+            with self.subTest(key=key, value=value), self.assertRaises(RuntimeError):
+                v.validate_dma_environment(dict(good, **{key: value}))
+
     def test_native_result_requires_guest_inventory_and_normal_exit(self):
         lines = ['AluminOS: LAUNCH contract=verified',
-                 'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=not-admitted',
+                 'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified',
                  'AluminOS: TEST PASS']
         serial = '\n'.join(lines)
         v.validate_native_result(33, serial)

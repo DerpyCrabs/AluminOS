@@ -10,7 +10,7 @@ use aluminos_acpi::{
 pub enum ClaimStage {
     Inventory, Header, RootConfig, ParentBridge, ConfigExclusivity, ConfigMap, Identity, FunctionReset,
     DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, BlockReset, SoundReset, NetworkReset, GpuReset, BusMasterClear, BarSizing, BarTranslation,
-    BarExclusions, BarMap,
+    BarExclusions, BarMap, DmaAdmission, DmaRead, DmaWrite, DmaReset, DmaVerify,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -453,6 +453,8 @@ mod native {
             if !domain.belongs_to(self) { return Err(HostError::Denied); }
             self.host.device_enable_bus_master(&self.id)
         }
+        #[cfg(feature="test-nvidia")]
+        pub(crate) fn nvidia_reset(&self)->Result<()> {self.host.device_nvidia_reset(&self.id)}
         pub fn dma_preflight(&self) -> Result<()> {
             self.host.device_dma_preflight(&self.id)
         }

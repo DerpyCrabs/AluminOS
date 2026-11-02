@@ -1377,8 +1377,10 @@ fn run() -> Result<()> {
     let host_result = if action == "host-test" && selected_case == Some(ImageCase::Nvidia) {
         checked(Command::new("python3").args(["-B", "scripts/test-vfio-gpu.py"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "xtask", "nvidia"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "dma_owner_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "acpi_host_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "pci_device_tests"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_falcon_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_probe_tests"]).current_dir(&root))
     } else if action=="test" && selected_case==Some(ImageCase::Browser) {
         browser_host_checks(&root)
@@ -1533,7 +1535,7 @@ mod evidence_tests {
         }
         assert!(!ImageCase::suite().contains(&ImageCase::Nvidia));
         let contract = xtask::launch::contract_for_case(Arch::X86_64, ImageCase::Nvidia);
-        assert!(contract.windows(b"native-dma=forbidden".len()).any(|s| s == b"native-dma=forbidden"));
+        assert!(contract.windows(b"native-dma=vfio-iommu-direct-coherent-v1".len()).any(|s| s == b"native-dma=vfio-iommu-direct-coherent-v1"));
         assert_ne!(contract, xtask::launch::contract_for_case(Arch::X86_64, ImageCase::Pass));
         assert!(limine_config(Arch::X86_64, ImageCase::Nvidia).contains("aluminos-launch-v2"));
     }

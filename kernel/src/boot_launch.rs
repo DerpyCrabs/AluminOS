@@ -53,6 +53,12 @@ impl Verified {
             .any(|line| line == b"native-device-access=flr-memory-only")
             .then_some(VerifiedNvidiaHandoff(()))
     }
+    #[cfg(feature="test-nvidia")]
+    pub fn nvidia_dma(&self)->Option<VerifiedNvidiaDma> {
+        crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n')
+            .any(|line|line==b"native-dma=vfio-iommu-direct-coherent-v1")
+            .then_some(VerifiedNvidiaDma(()))
+    }
     #[cfg(feature="test-block")]
     pub fn block_handoff(&self)->Option<VerifiedBlockHandoff> {
         let lines=crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n').collect::<alloc::vec::Vec<_>>();
@@ -111,3 +117,6 @@ pub struct VerifiedSoundHandoff(());
 
 #[cfg(feature="test-block")]
 pub struct VerifiedBlockHandoff(());
+
+#[cfg(feature="test-nvidia")]
+pub struct VerifiedNvidiaDma(());

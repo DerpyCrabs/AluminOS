@@ -2118,6 +2118,19 @@ mod native {
                 result.map(FunctionToken)
             })
         }
+        #[cfg(feature="test-nvidia")]
+        pub(crate) fn device_nvidia_reset(&self,token:&FunctionToken)->Result<()> {
+            self.with(|s| {
+                use crate::pci_device::Configuration;
+                let mut c=s.device_config(token.0)?;
+                if c.read(0,false)?!=0x253110de {return Err(HostError::Denied);}
+                let result=crate::pci_device::function_reset(&mut c,||s.runtime.now_ns().map_err(runtime_error))
+                    .and_then(|_|dma_off(&mut c));
+                s.devices.get_mut(token.0)?.memory_enabled=false;
+                if result.is_err() {s.devices.get_mut(token.0)?.healthy=false;s.poisoned=true;}
+                result
+            })
+        }
         pub(crate) fn device_dma_preflight(&self, token: &FunctionToken) -> Result<()> {
             let id = token.0;
             self.with(|s| dma_off(&mut s.device_config(id)?))
@@ -2142,8 +2155,8 @@ mod native {
                 let mut c = s.device_config(id)?;
                 dma_off(&mut c)?;
                 let d = s.devices.get(id)?;
-                if d.bars.iter().flatten().any(|b| b.lease.is_none())
-                    || d.borrowed_bars == 0 { return Err(HostError::Denied); }
+                if d.borrowed_bars == 0 || d.bars.iter().enumerate().any(|(i,b)|
+                    d.borrowed_bars & (1<<i)!=0 && b.is_none_or(|b|b.lease.is_none())) { return Err(HostError::Denied); }
                 let command = c.read(4, true)?;
                 let result = crate::pci_device::admit_bus_master(&mut c);
                 if result.is_err() {
