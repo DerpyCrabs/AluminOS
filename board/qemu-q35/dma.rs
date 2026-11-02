@@ -27,17 +27,19 @@ mod native {
         /// Caller validated the trusted bootloader-delivered harness module against
         /// this exact board/QEMU executable+version and complete immutable launch
         /// allowlist. It proves QEMU's direct coherent emulated PCI address space:
-        /// no IOMMU/remapper (even unreported), passthrough/vfio/vhost/user devices,
-        /// hotplug, bridges, firmware reconfiguration or external DMA backends.
-        /// All DMA endpoints are the reviewed built-in virtio devices attached to
-        /// the primary root. The module is launch provenance, not a hardware
-        /// attestation. Missing/mismatched provenance MUST NOT call this function.
+        /// no guest IOMMU/remapper (even unreported), hotplug, firmware
+        /// reconfiguration or external DMA backends for admitted endpoints.
+        /// Ordinary profiles also exclude passthrough and bridges entirely.
+        /// All endpoints admitted by this authority are reviewed root-attached
+        /// virtio devices. The explicit browser-NVIDIA profile may additionally
+        /// contain an isolated VFIO GPU, admitted only by its separate proof. The module is launch provenance,
+        /// not a hardware attestation. Missing/mismatched provenance MUST NOT call this function.
         /// Keep the launch/memory path immutable for all domains, including leaks.
         /// Authentic interpreter must belong to that boot, with retained tables.
         pub unsafe fn from_boot_contract(interpreter: &'a Interpreter<'_>) -> Result<Self, Error> {
             // Physical-GPU admission requires its separate VFIO proof.
             // It must never mint the emulated-device DMA authority below.
-            if cfg!(feature = "test-nvidia") { return Err(Error::Platform); }
+            if cfg!(feature = "test-nvidia") && !cfg!(feature="test-browser-nvidia") { return Err(Error::Platform); }
             // DmaTables is public numeric evidence, so never accept one from caller.
             let tables = interpreter.dma_tables().map_err(|_| Error::Firmware)?;
             // IVRS is not covered by evaluate(); reject even if DMAR/VIOT absent.
@@ -54,6 +56,8 @@ mod native {
             ) {
                 return Err(Error::Platform);
             }
+            if cfg!(feature="test-browser-nvidia") && !crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n')
+                .any(|line|line==b"emulated-dma=direct-coherent-root-virtio-v1") {return Err(Error::Platform);}
             Ok(Self { tables, vfio_a2000: false })
         }
         /// The sealed launch proof binds QEMU's direct guest-physical DMA path
@@ -85,6 +89,10 @@ mod native {
             {
                 return Err(Error::Platform);
             }
+            if !self.vfio_a2000 && cfg!(feature="test-browser-nvidia") {
+                let id=device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Platform)?;
+                if !super::ui_emulated_endpoint(address.bus,id) {return Err(Error::Platform);}
+            }
             if self.vfio_a2000 && (address.device()!=0 || address.function()!=0
                 || device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Device)?!=0x253110de) {
                 return Err(Error::Platform);
@@ -101,7 +109,7 @@ mod native {
             &self.tables
         }
         pub(crate) fn aperture(&self) -> (u64, u64) {
-            (0, if self.vfio_a2000 {1u64<<30} else {1u64<<40})
+            (0, if self.vfio_a2000 && !cfg!(feature="test-browser-nvidia") {1u64<<30} else {1u64<<40})
         }
         pub(crate) fn default_coherence(&self) -> Option<bool> {
             Some(true)
@@ -115,4 +123,10 @@ mod native {
             Ok(())
         }
     }
+}
+
+/// Closed root-endpoint allowlist for the combined NVIDIA UI launch. A VFIO
+/// proof never grants this authority, and this list never admits the GPU.
+pub(crate) fn ui_emulated_endpoint(bus:u8,id:u32)->bool {
+    bus==0 && id&0xffff==0x1af4 && matches!(id>>16,0x1041|0x1052)
 }

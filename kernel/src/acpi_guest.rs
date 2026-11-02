@@ -163,7 +163,7 @@ pub unsafe fn start(
             }
             if evidence.network.is_none() {return Err(Error::MissingDevice);}
         }
-        #[cfg(feature="test-gpu")]
+        #[cfg(all(feature="test-gpu",not(feature="test-browser-nvidia")))]
         {
             let proof = launch.gpu_handoff().ok_or(Error::Native(HostError::Denied))?;
             for (index, function) in inventory.functions().iter().enumerate() {

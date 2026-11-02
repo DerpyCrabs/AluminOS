@@ -697,7 +697,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             namespace.roots, namespace.memory_windows, namespace.bus_windows, namespace.pci_reads).expect("serial failed");
         writeln!(console, "AluminOS: PCI inventory roots={} buses={} functions={} reads={}",
             namespace.inventory.roots, namespace.inventory.buses, namespace.inventory.functions, namespace.inventory.reads).expect("serial failed");
-        #[cfg(feature="test-nvidia-retained")]
+        #[cfg(all(feature="test-nvidia-retained",not(feature="test-browser-nvidia")))]
         {
             use aluminos_display::Display;
             let mut output=namespace.nvidia_display.take().expect("retained NVIDIA display");
@@ -901,7 +901,9 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     (entry.length % 4096 == 0).then_some(entry.length / 4096)
                         .and_then(|pages| total.checked_add(pages))
                 }).expect("classified physical page count");
-                #[cfg(feature="test-gpu")]
+                #[cfg(feature="test-browser-nvidia")]
+                let display: alloc::boxed::Box<dyn aluminos_display::Display> = alloc::boxed::Box::new(namespace.nvidia_display.take().expect("NVIDIA browser display"));
+                #[cfg(all(feature="test-gpu",not(feature="test-browser-nvidia")))]
                 let display: alloc::boxed::Box<dyn aluminos_display::Display> = alloc::boxed::Box::new(namespace.gpu.take().expect("browser display"));
                 #[cfg(not(feature="test-gpu"))]
                 let display: alloc::boxed::Box<dyn aluminos_display::Display> = alloc::boxed::Box::new(acpi_host::HostDisplay::new(host).expect("browser display"));

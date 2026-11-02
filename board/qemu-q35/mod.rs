@@ -38,60 +38,80 @@ pub fn exit(passed: bool, _: Psci) -> ! {
 #[cfg(not(feature="test-browser-gpu"))]
 #[cfg(not(feature="test-block"))]
 #[cfg(not(feature="test-audio"))]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("launch-contract.txt");
 
 #[cfg(feature = "test-nvidia")]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("nvidia-launch-contract.txt");
 
 #[cfg(all(feature = "test-network",not(feature="test-smp")))]
 #[cfg(not(feature="test-browser-gpu"))]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("network-launch-contract.txt");
 #[cfg(feature = "test-network")]
 pub mod network;
 
 #[cfg(all(feature="test-gpu",not(feature="test-browser-gpu")))]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("gpu-launch-contract.txt");
 
 #[cfg(all(feature="test-browser-gpu",not(feature="test-browser-audio"),not(feature="native-x86-kvm-wall-clock")))]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-launch-contract.txt");
 
 #[cfg(all(feature="test-smp",not(feature="test-network")))]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-launch-contract.txt");
 
 /// Finite focused native-runtime gate budget; TCG is protocol evidence only.
 pub(crate) const SMP_RUNTIME_TEST_BUDGET_NS:u64=1_800_000_000_000;
 
 #[cfg(all(feature="test-network",feature="test-smp",not(feature="test-browser-gpu")))]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("smp-network-launch-contract.txt");
 
 #[cfg(all(feature="test-block",not(feature="test-block-ro")))]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-launch-contract.txt");
 
 #[cfg(all(feature="test-block-ro",not(feature="test-block-fault")))]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-ro-launch-contract.txt");
 
 #[cfg(feature="test-block-short-used")]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-short-used-launch-contract.txt");
 
 #[cfg(feature="test-block-bad-used-id")]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-bad-used-id-launch-contract.txt");
 
 #[cfg(feature="test-block-timeout")]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-timeout-launch-contract.txt");
 
 #[cfg(all(feature="test-audio",not(feature="test-browser-audio")))]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("audio-launch-contract.txt");
 
 #[cfg(all(feature="test-browser-audio",not(feature="test-browser-audio-large")))]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-audio-launch-contract.txt");
 
 #[cfg(all(feature="test-browser-audio-large",not(feature="test-browser-desktop-media")))]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-audio-large-launch-contract.txt");
 
 #[cfg(feature="test-browser-desktop-media")]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT:&[u8]=if cfg!(feature="test-browser-local-desktop") {
     include_bytes!("local-desktop-launch-contract.txt")
 } else {include_bytes!("browser-desktop-media-launch-contract.txt")};
 
 #[cfg(feature="native-x86-kvm-wall-clock")]
+#[cfg(not(feature="test-browser-nvidia"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-kvm-clock-launch-contract.txt");
+
+#[cfg(feature="test-browser-nvidia")]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-nvidia-launch-contract.txt");

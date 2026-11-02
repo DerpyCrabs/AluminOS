@@ -268,6 +268,7 @@ pub fn network_contract_for(arch: Arch) -> &'static [u8] {
 /// Contract selection must be paired with validate_network_for_case. The old
 /// network_contract_for API deliberately retains its fixed 512MiB v3 bytes.
 pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if case==ImageCase::BrowserNvidia {assert_eq!(arch,Arch::X86_64);return include_bytes!("../../board/qemu-q35/browser-nvidia-launch-contract.txt");}
     if case==ImageCase::BrowserDesktopMedia {return match arch {
         Arch::Aarch64=>include_bytes!("../../board/qemu-virt/browser-desktop-media-launch-contract.txt"),
         Arch::X86_64=>include_bytes!("../../board/qemu-q35/browser-desktop-media-launch-contract.txt"),

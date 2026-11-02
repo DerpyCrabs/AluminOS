@@ -38,10 +38,11 @@ if [[ -n "$runner_override" ]]; then
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
-case "$image_case" in ""|nvidia|nvidia-retained|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
-if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained ) && ( "$target" != x86_64 || ( "$action" != build && "$action" != run && "$action" != host-test ) ) ]]; then
+case "$image_case" in ""|nvidia|nvidia-retained|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia ) && ( "$target" != x86_64 || ( "$action" != build && "$action" != run && "$action" != host-test ) ) ]]; then
     echo 'nvidia requires explicit x86_64 build, run or host-test' >&2; exit 2
 fi
+if [[ "$image_case" == browser-nvidia && "$action" == run ]]; then echo "browser-nvidia harness integration is not ready" >&2; exit 2; fi
 case "$image_case:$target" in
     primary-idle:aarch64|browser-scanout:aarch64|browser-gpu-smp:aarch64) ;;
     primary-idle:*|browser-scanout:*|browser-gpu-smp:*) echo 'Selected profile requires aarch64' >&2; exit 2 ;;

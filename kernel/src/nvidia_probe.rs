@@ -178,7 +178,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let mut pmc=device.bar_window(0,0,4096)?;
     if pmc.read32(0)?!=boot0 {return Err(HostError::Denied.into());}
     *stage=crate::pci_device::ClaimStage::DmaAdmission;
-    if launch.platform(interpreter).is_ok() {return Err(HostError::Denied.into());}
+    if !cfg!(feature="test-browser-nvidia") && launch.platform(interpreter).is_ok() {return Err(HostError::Denied.into());}
     let dma_proof=launch.nvidia_dma().ok_or(HostError::Denied)?;
     let platform=crate::board::dma::Platform::from_vfio_contract(interpreter,&dma_proof).map_err(|_|HostError::Denied)?;
     let domain=crate::dma::Domain::admit(&device,platform).map_err(|_|HostError::Denied)?;
