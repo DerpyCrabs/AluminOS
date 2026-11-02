@@ -16,7 +16,13 @@ use core::{
 // blocks compress the hardware tree; 2048 therefore capped coverage at 4 GiB.
 // 8192 retains that verifier contract with 16 GiB total coverage headroom.
 // Established images retain their original finite table arena.
-pub const TABLE_PAGES: usize = if cfg!(any(feature = "test-browser-google", feature = "test-browser-smp")) { 8192 } else { 512 };
+pub const TABLE_PAGES: usize = if cfg!(any(feature = "test-browser-google", feature = "test-browser-smp")) {
+    8192
+} else if cfg!(feature = "test-nvidia") {
+    // The 1 GiB physical-device guest also retains image/firmware aliases.
+    // 512 tables bound the verifier to exactly 1 GiB, before those aliases.
+    1024
+} else { 512 };
 #[repr(C, align(4096))]
 struct Pages<const P: usize>(UnsafeCell<[[u64; 512]; P]>);
 struct Storage<const P: usize> {

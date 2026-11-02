@@ -91,10 +91,11 @@ fn host_runner_allowed(host: &str, action: &str, target: &str) -> bool {
         && matches!(action, "host-test" | "arch-check"))
 }
 
-fn enforce_runner(action: &str, target: &str) -> Result<()> {
+fn enforce_runner(action: &str, target: &str, case: Option<ImageCase>) -> Result<()> {
     let hostname = String::from_utf8(Command::new("hostname").output()?.stdout)?;
     let host = hostname.trim();
-    if !host_runner_allowed(host, action, target) {
+    if !host_runner_allowed(host, action, target)
+        && !(host == "lunarempire" && action == "build" && target == "x86_64" && case == Some(ImageCase::Nvidia)) {
         return Err(
             format!("unsupported runner {host}; build/test require an authorized Spark").into(),
         );
@@ -1264,7 +1265,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::Nvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -1278,6 +1279,9 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             }
             _ => return Err(format!("unknown argument {arg}").into()),
         }
+    }
+    if selected_case == Some(ImageCase::Nvidia) && (target != "x86_64" || !matches!(action.as_str(), "build" | "host-test")) {
+        return Err("nvidia requires x86 build; execute through scripts/remote.sh run --case nvidia".into());
     }
     if selected_case.is_some_and(ImageCase::is_block) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("block requires one explicit target".into());}
     if matches!(selected_case,Some(ImageCase::Audio|ImageCase::BrowserAudio)) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("audio requires one explicit target".into());}
@@ -1362,7 +1366,7 @@ fn run() -> Result<()> {
     if selected_case.is_some_and(ImageCase::is_browser) && target == "all" {
         return Err("browser requires one explicit target".into());
     }
-    enforce_runner(&action, &target)?;
+    enforce_runner(&action, &target, selected_case)?;
     let root = root();
     fs::create_dir_all(root.join("target/xtask"))?;
     let build_lock = fs::File::create(root.join("target/xtask/build.lock"))?;
@@ -1370,7 +1374,12 @@ fn run() -> Result<()> {
     if action == "arch-check" {
         return architecture_check(&root);
     }
-    let host_result = if action=="test" && selected_case==Some(ImageCase::Browser) {
+    let host_result = if action == "host-test" && selected_case == Some(ImageCase::Nvidia) {
+        checked(Command::new("python3").args(["-B", "scripts/test-vfio-gpu.py"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "xtask", "nvidia"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "pci_device_tests"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_probe_tests"]).current_dir(&root))
+    } else if action=="test" && selected_case==Some(ImageCase::Browser) {
         browser_host_checks(&root)
     } else if action=="test" && selected_case==Some(ImageCase::Text) && target=="x86_64" {
         text_host_checks(&root)
@@ -1513,6 +1522,20 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+    #[test]
+    fn nvidia_is_explicit_and_uses_only_its_own_contract() {
+        for action in ["build", "host-test"] {
+            assert!(parse_options([action,"--target","x86_64","--case","nvidia"].map(str::to_owned).into_iter()).is_ok());
+        }
+        for (action, target) in [("build","all"), ("build","aarch64"), ("run","x86_64"), ("test","x86_64")] {
+            assert!(parse_options([action,"--target",target,"--case","nvidia"].map(str::to_owned).into_iter()).is_err());
+        }
+        assert!(!ImageCase::suite().contains(&ImageCase::Nvidia));
+        let contract = xtask::launch::contract_for_case(Arch::X86_64, ImageCase::Nvidia);
+        assert!(contract.windows(b"native-dma=forbidden".len()).any(|s| s == b"native-dma=forbidden"));
+        assert_ne!(contract, xtask::launch::contract_for_case(Arch::X86_64, ImageCase::Pass));
+        assert!(limine_config(Arch::X86_64, ImageCase::Nvidia).contains("aluminos-launch-v2"));
+    }
     #[test]
     fn block_requires_one_explicit_target_on_both_boards() {
         for case in ["block","block-ro","block-short-used","block-bad-used-id","block-timeout"] {

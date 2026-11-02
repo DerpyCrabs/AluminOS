@@ -100,6 +100,8 @@ mod pci_device;
 mod dma;
 #[cfg(not(feature = "test-memory"))]
 mod boot_launch;
+#[cfg(feature = "test-nvidia")]
+mod nvidia_probe;
 #[cfg(feature = "test-browser")]
 mod browser_resources;
 #[cfg(feature = "test-browser")]
@@ -678,6 +680,17 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             namespace.roots, namespace.memory_windows, namespace.bus_windows, namespace.pci_reads).expect("serial failed");
         writeln!(console, "AluminOS: PCI inventory roots={} buses={} functions={} reads={}",
             namespace.inventory.roots, namespace.inventory.buses, namespace.inventory.functions, namespace.inventory.reads).expect("serial failed");
+        #[cfg(feature = "test-nvidia")]
+        {
+            let nvidia = namespace.nvidia.as_ref().expect("A2000 native inventory");
+            for function in [&nvidia.inventory.gpu, &nvidia.inventory.audio] {
+                writeln!(console, "AluminOS: NVIDIA PCI bus={} device={} function={} id={:04x}:{:04x} command={:04x} bars={:08x?}",
+                    function.address.bus, function.address.device(), function.address.function(),
+                    function.vendor_id, function.device_id, function.command, function.bars).expect("serial failed");
+            }
+            writeln!(console, "AluminOS: NVIDIA boot0={:08x} register-window-bytes={} command={:04x}", nvidia.boot0, nvidia.register_bytes, nvidia.command).expect("serial failed");
+            writeln!(console, "AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 native-dma=not-admitted").expect("serial failed");
+        }
         writeln!(console, "AluminOS: DMA namespace roots={} nodes={} definitions={} coherent={}",
             namespace.roots, namespace.dma_nodes, namespace.dma_definitions, namespace.dma_coherent).expect("serial failed");
         #[cfg(feature="test-smp-foreign")]

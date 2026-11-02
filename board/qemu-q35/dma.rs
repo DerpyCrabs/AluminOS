@@ -34,6 +34,9 @@ mod native {
         /// Keep the launch/memory path immutable for all domains, including leaks.
         /// Authentic interpreter must belong to that boot, with retained tables.
         pub unsafe fn from_boot_contract(interpreter: &'a Interpreter<'_>) -> Result<Self, Error> {
+            // The physical-GPU probe authorizes reset and bounded MMIO only.
+            // It must never mint the emulated-device DMA authority below.
+            if cfg!(feature = "test-nvidia") { return Err(Error::Platform); }
             // DmaTables is public numeric evidence, so never accept one from caller.
             let tables = interpreter.dma_tables().map_err(|_| Error::Firmware)?;
             // IVRS is not covered by evaluate(); reject even if DMAR/VIOT absent.

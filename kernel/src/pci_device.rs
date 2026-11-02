@@ -8,7 +8,7 @@ use aluminos_acpi::{
 /// Last claim operation attempted; diagnostics confer no device authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimStage {
-    Inventory, Header, RootConfig, ConfigExclusivity, ConfigMap, Identity,
+    Inventory, Header, RootConfig, ParentBridge, ConfigExclusivity, ConfigMap, Identity, FunctionReset,
     DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, BlockReset, SoundReset, NetworkReset, GpuReset, BusMasterClear, BarSizing, BarTranslation,
     BarExclusions, BarMap,
 }
@@ -129,6 +129,14 @@ pub(crate) fn quarantine_decode(c: &mut impl Configuration, command: u32, poison
 /// Error cleanup never re-enables decode. No BAR restoration if disabling cannot
 /// be verified: touching addresses with live decode would compound the failure.
 pub(crate) fn size_bars(c: &mut impl Configuration) -> Result<[Option<SizedBar>; 6]> {
+    size_bars_inner(c, false)
+}
+/// Memory-only physical drivers retain exclusive configuration ownership and
+/// permanently leave I/O decoding disabled. I/O BARs are never probed or mapped.
+pub(crate) fn size_memory_bars(c: &mut impl Configuration) -> Result<[Option<SizedBar>; 6]> {
+    size_bars_inner(c, true)
+}
+fn size_bars_inner(c: &mut impl Configuration, memory_only: bool) -> Result<[Option<SizedBar>; 6]> {
     let command = c.read(4, true)?;
     if command & 4 != 0 {
         return Err(HostError::Denied);
@@ -142,11 +150,18 @@ pub(crate) fn size_bars(c: &mut impl Configuration) -> Result<[Option<SizedBar>;
         let _ = checked_write(c, 4, true, disabled);
         return Err(e);
     }
+    let mut io_slots = [false; 6];
+    let mut slot = 0;
+    while slot < 6 {
+        io_slots[slot] = saved[slot] & 1 != 0;
+        slot += if !io_slots[slot] && saved[slot] & 6 == 4 { 2 } else { 1 };
+    }
     let probe = (|| {
         let mut result = [None; 6];
         let mut i = 0;
         while i < 6 {
             let low = saved[i];
+            if memory_only && low & 1 != 0 { i += 1; continue; }
             if low & 1 != 0 || low & 6 == 2 || low & 6 == 6 {
                 return Err(HostError::Unsupported);
             }
@@ -195,16 +210,95 @@ pub(crate) fn size_bars(c: &mut impl Configuration) -> Result<[Option<SizedBar>;
     if probe.is_err() {
         // Continue all cleanup attempts, including a half-written 64-bit pair.
         for (i, v) in saved.iter().enumerate() {
+            if memory_only && io_slots[i] { continue; }
             let _ = checked_write(c, 16 + i * 4, false, *v);
         }
         let _ = checked_write(c, 4, true, disabled);
         return probe;
     }
-    if let Err(e) = checked_write(c, 4, true, command) {
+    if let Err(e) = checked_write(c, 4, true, if memory_only { command & !1 } else { command }) {
         let _ = checked_write(c, 4, true, disabled);
         return Err(e);
     }
     probe
+}
+
+/// PCIe Base Specification 2.1, section 6.6.2. Native implementation, not a
+/// Linux reset helper port. Requires an exclusively owned function and clock.
+/// Success proves function reset, not readiness of GPU firmware or engines.
+pub(crate) fn function_reset(c: &mut impl Configuration, mut now_ns: impl FnMut() -> Result<u64>) -> Result<()> {
+    if c.read(6, true)? & 0x10 == 0 { return Err(HostError::Unsupported); }
+    let mut next = usize::from(c.read8(0x34)?);
+    let mut seen = [false; 256];
+    let mut pcie = None;
+    while next != 0 {
+        if !(0x40..=0xfc).contains(&next) || next % 4 != 0 || seen[next] { return Err(HostError::Invalid); }
+        seen[next] = true;
+        let header = c.read(next, false)?;
+        if header & 255 == 0x10 {
+            // Endpoint PCIe capability, with the complete Device Control/Status.
+            if next > 0xf4 || (header >> 20) & 15 > 1 || pcie.replace(next).is_some() {
+                return Err(HostError::Unsupported);
+            }
+        }
+        next = ((header >> 8) & 255) as usize;
+    }
+    let cap = pcie.ok_or(HostError::Unsupported)?;
+    if c.read(cap + 4, false)? & (1 << 28) == 0 { return Err(HostError::Unsupported); }
+    let identity = c.read(0, false)?;
+    let control = c.read(cap + 8, true)?;
+    if identity & 0xffff == 0xffff || control & 0x8000 != 0 { return Err(HostError::Denied); }
+    // Containment first: clearing BME alone is deliberately NOT completion.
+    let command = c.read(4, true)?;
+    checked_write(c, 4, true, command & !7)?;
+    let start = now_ns()?;
+    let mut previous = start;
+    let mut drained = false;
+    for _ in 0..20_000_000 {
+        if c.read(cap + 10, true)? & 0x20 == 0 { drained = true; break; }
+        let now = now_ns()?;
+        if now < previous { return Err(HostError::Internal); }
+        previous = now;
+        if now - start >= 100_000_000 { break; }
+        core::hint::spin_loop();
+    }
+    if !drained { return Err(HostError::Timeout); }
+    c.write(cap + 8, true, control | 0x8000)?;
+    // No configuration reads during the mandatory 100 ms FLR interval.
+    let start = now_ns()?;
+    previous = start;
+    let mut elapsed = false;
+    for _ in 0..20_000_000 {
+        let now = now_ns()?;
+        if now < previous { return Err(HostError::Internal); }
+        previous = now;
+        if now - start >= 100_000_000 { elapsed = true; break; }
+        core::hint::spin_loop();
+    }
+    if !elapsed { return Err(HostError::Timeout); }
+    if c.read(0, false)? != identity || c.read(4, true)? & 7 != 0
+        || c.read(cap + 8, true)? & 0x8000 != 0 || c.read(cap + 10, true)? & 0x20 != 0 {
+        return Err(HostError::Denied);
+    }
+    Ok(())
+}
+
+/// The parent is exclusively configuration-owned before these windows are read.
+pub(crate) fn bridge_covers(c: &mut impl Configuration, bar: SizedBar, prefetch: bool) -> Result<()> {
+    if c.read(4, true)? & 2 == 0 { return Err(HostError::Denied); }
+    let field = c.read(if prefetch { 0x24 } else { 0x20 }, false)?;
+    let mut base = u64::from(field & 0xfff0) << 16;
+    let mut limit = u64::from(field & 0xfff0_0000) | 0xfffff;
+    if prefetch {
+        if field & 15 != (field >> 16) & 15 || field & 15 > 1 { return Err(HostError::Invalid); }
+        if field & 15 == 1 {
+            base |= u64::from(c.read(0x28, false)?) << 32;
+            limit |= u64::from(c.read(0x2c, false)?) << 32;
+        }
+    } else if field & 0x000f_000f != 0 { return Err(HostError::Invalid); }
+    let end = bar.bus.checked_add(bar.bytes).filter(|_| bar.bytes != 0).ok_or(HostError::Invalid)?;
+    if base > limit || bar.bus < base || end - 1 > limit { return Err(HostError::Denied); }
+    Ok(())
 }
 pub(crate) fn translate(bar: SizedBar, windows: impl Iterator<Item = Window>) -> Result<u64> {
     let mut found = None;
@@ -266,6 +360,8 @@ pub(crate) fn admit_bus_master(c: &mut impl Configuration) -> Result<()> {
 pub use native::{Bar, Device, claim, claim_diagnosed};
 #[cfg(not(test))]
 pub(crate) use native::claim_handoff;
+#[cfg(all(not(test),feature="test-nvidia"))]
+pub(crate) use native::claim_nvidia;
 #[cfg(not(test))]
 mod native {
     use super::*;
@@ -288,6 +384,16 @@ mod native {
         index: usize,
     ) -> Result<Device<'h>> {
         claim_diagnosed(host, root, inventory, index, &mut ClaimStage::Inventory)
+    }
+    #[cfg(feature="test-nvidia")]
+    pub fn claim_nvidia<'h>(host: &'h BootstrapHost, root: &PciRoot, inventory: &Inventory<'h>,
+        proof: &crate::boot_launch::VerifiedNvidiaHandoff, stage: &mut ClaimStage) -> Result<Device<'h>> {
+        if !inventory.belongs_to(host) { return Err(HostError::Denied); }
+        let n = crate::nvidia_probe::discover(inventory.functions()).map_err(|_|HostError::Denied)?;
+        let parent = inventory.functions().iter().find(|f| f.address.bus == 0 && f.address.device() == 2
+            && f.address.function() == 0 && f.address.segment == 0).ok_or(HostError::Denied)?;
+        let id = host.claim_nvidia_function(root, &n.gpu, parent, proof, stage)?;
+        Ok(Device { host, id, root: *root, address: n.gpu.address, _cpu: PhantomData })
     }
     /// Same claim transaction, with its last attempted stage on error.
     pub fn claim_diagnosed<'h>(
@@ -354,7 +460,7 @@ mod native {
             self.host.device_config_read(&self.id, offset, width)
         }
 
-        /// Enable memory decode only, after every BAR is validated and mapped.
+        /// Enable memory decode only, after every BAR is validated and reserved.
         /// This cannot enable bus mastering or grant DMA/interrupt authority.
         pub fn enable_memory(&self) -> Result<()> {
             self.host.device_enable_memory(&self.id)
@@ -454,4 +560,29 @@ mod native {
             self.access(o, MemoryWidth::U64, Some(v)).map(|_| ())
         }
     }
+}
+
+/// Walk the bounded extended list by links, not by address order. Real devices
+/// may link backwards; visited offsets distinguish that from a malformed cycle.
+pub(crate) fn translation_off(c: &mut impl Configuration) -> Result<()> {
+    let mut offset=0x100;
+    let mut seen=[false;1024];
+    for _ in 0..960 {
+        if !(0x100..=0xffc).contains(&offset) || offset % 4 != 0 || seen[offset/4] {
+            return Err(HostError::Invalid);
+        }
+        seen[offset/4]=true;
+        let h=c.read(offset,false)?;
+        if h==0 || h==u32::MAX {return Ok(());}
+        let enabled=match h & 0xffff {
+            0x0f=>c.read(offset+4,false)? & (1<<31)!=0,
+            0x13=>c.read(offset+4,false)? & 1!=0,
+            0x1b=>c.read(offset+4,false)? & (1<<16)!=0,
+            _=>false,
+        };
+        if enabled {return Err(HostError::Denied);}
+        offset=(h>>20) as usize;
+        if offset==0 {return Ok(());}
+    }
+    Err(HostError::Unsupported)
 }

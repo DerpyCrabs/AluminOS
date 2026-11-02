@@ -436,7 +436,12 @@ unsafe fn takeover_inner(
         .retain_manifest(&manifest)
         .map_err(|_| "retained coverage storage")?;
     let tables = build::<_, _, TABLE_PAGES, MAP_CAPACITY>(store, format, manifest)
-        .map_err(|_| "x86 table build failed")?
+        .map_err(|error| match error {
+            aluminos_memory::tables::TableError::Capacity => "x86 table build capacity",
+            aluminos_memory::tables::TableError::Descriptor => "x86 table build descriptor",
+            aluminos_memory::tables::TableError::Geometry => "x86 table build geometry",
+            _ => "x86 table build failed",
+        })?
         .verify()
         .map_err(|_| "x86 inactive table verification failed")?;
     let root = tables

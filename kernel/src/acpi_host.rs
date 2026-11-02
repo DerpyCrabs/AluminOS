@@ -1688,34 +1688,7 @@ mod native {
         translation_off(c)
     }
     fn translation_off(c: &mut NativeConfig) -> Result<()> {
-        use crate::pci_device::Configuration;
-        // Strict finite PCIe extended list. Reject malformed/backward links and
-        // enabled ATS, PRI or PASID; no interpretation of absent capabilities.
-        let mut offset = 0x100;
-        for _ in 0..64 {
-            let h = c.read(offset, false)?;
-            if h == 0 || h == u32::MAX {
-                return Ok(());
-            }
-            let enabled = match h & 0xffff {
-                0x0f => c.read(offset + 4, false)? & (1 << 31) != 0,
-                0x13 => c.read(offset + 4, false)? & 1 != 0,
-                0x1b => c.read(offset + 4, false)? & (1 << 16) != 0,
-                _ => false,
-            };
-            if enabled {
-                return Err(HostError::Denied);
-            }
-            let next = (h >> 20) as usize;
-            if next == 0 {
-                return Ok(());
-            }
-            if next <= offset || next % 4 != 0 || next > 4092 {
-                return Err(HostError::Invalid);
-            }
-            offset = next;
-        }
-        Err(HostError::Unsupported)
+        crate::pci_device::translation_off(c)
     }
     impl State {
         fn claimed(&self, span: Span) -> bool {
@@ -1870,13 +1843,34 @@ mod native {
             handoff: Option<crate::input_handoff::FirmwareHandoff<'_>>,
             stage: &mut crate::pci_device::ClaimStage,
         ) -> Result<FunctionToken> {
+            self.claim_function_inner(root, f, handoff, None, stage)
+        }
+        #[cfg(feature="test-nvidia")]
+        pub(crate) fn claim_nvidia_function(&self, root: &aluminos_acpi::pci::PciRoot,
+            f: &aluminos_pci::Function, parent: &aluminos_pci::Function,
+            _proof: &crate::boot_launch::VerifiedNvidiaHandoff,
+            stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
+            if f.vendor_id != 0x10de || f.device_id != 0x2531 || f.address.segment != 0
+                || f.address.bus != 1 || f.address.device() != 0 || f.address.function() != 0
+                || root.segment() != 0 || root.base_bus() != 0
+                || parent.address.segment != 0 || parent.address.bus != 0
+                || parent.address.device() != 2 || parent.address.function() != 0
+                || parent.header_type != 1 || parent.class != 6 || parent.subclass != 4
+                || parent.bridge.is_none_or(|b| b.primary != 0 || b.secondary != 1 || b.subordinate != 1) {
+                return Err(HostError::Denied);
+            }
+            self.claim_function_inner(root, f, None, Some(parent), stage)
+        }
+        fn claim_function_inner(&self, root: &aluminos_acpi::pci::PciRoot,
+            f: &aluminos_pci::Function, handoff: Option<crate::input_handoff::FirmwareHandoff<'_>>,
+            parent: Option<&aluminos_pci::Function>, stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
             self.with(|s| {
                 use crate::pci_device::{ClaimStage, Configuration, size_bars, translate};
                 *stage = ClaimStage::Header;
                 if s.irq_depth != 0
                     || f.header_type != 0
                     || f.bridge.is_some()
-                    || f.address.bus != root.base_bus()
+                    || (parent.is_none() && f.address.bus != root.base_bus())
                     || f.bar_count != 6
                 {
                     return Err(HostError::Unsupported);
@@ -1884,6 +1878,30 @@ mod native {
                 // Authenticate the proof's exact inventory kind before mapping or
                 // accessing PCI_CFG. Live identity is independently rechecked below.
                 if let Some(proof) = handoff { proof.authenticate(f)?; }
+                let mut parent_config = if let Some(parent) = parent {
+                    *stage = ClaimStage::ParentBridge;
+                    let address = PciAddress::new(parent.address.segment, parent.address.bus,
+                        parent.address.device(), parent.address.function())?;
+                    let physical = root.configuration_address(&s.mcfg[..s.mcfg_len], address, 0, Width::U32)
+                        .map_err(|_|HostError::Denied)?;
+                    let span = Span::new(physical, 4096)?;
+                    if s.claimed(span) || s.leases.iter().any(|(_,l)| l.physical.overlaps(span)) {
+                        return Err(HostError::Denied);
+                    }
+                    s.devices.available()?;
+                    let lease = s.map(&self.active, physical, 4096)?;
+                    let mut c = NativeConfig(s.leases.get(lease)?.pointer);
+                    if c.read(0, false)? != (u32::from(parent.vendor_id) | (u32::from(parent.device_id) << 16))
+                        || c.read(4, true)? != u32::from(parent.command)
+                        || c.read(0x18, false)? & 0x00ff_ffff != 0x0001_0100
+                        || c.read(0x0c, false)? >> 16 & 0x7f != 1 { return Err(HostError::Denied); }
+                    // Retain configuration ownership so AML and future native
+                    // claimants cannot reroute this endpoint after validation.
+                    s.devices.insert(FunctionClaim { config: span, lease, bars: [None;6],
+                        quarantine_windows:[None;16], healthy:true, runtime_transferred:false,
+                        memory_enabled:false, borrowed_bars:0 })?;
+                    Some(c)
+                } else { None };
                 *stage = ClaimStage::RootConfig;
                 let a = PciAddress::new(
                     f.address.segment,
@@ -1933,7 +1951,7 @@ mod native {
                     } else {
                         ClaimStage::DmaOff
                     };
-                    if handoff.is_some() { translation_off(&mut c) } else { dma_off(&mut c) }
+                    if handoff.is_some() || parent.is_some() { translation_off(&mut c) } else { dma_off(&mut c) }
                 })();
                 if let Err(e) = identity {
                     s.leases.remove(lease)?;
@@ -1969,8 +1987,18 @@ mod native {
                 // public Device or BAR handle exists until the entire transaction
                 // succeeds; Host admission prevents AML/interleaved config access.
                 let token = FunctionToken(id);
-                let mut reset_proved = handoff.is_none();
+                let mut reset_proved = handoff.is_none() && parent.is_none();
                 let result = (|| {
+                    if parent.is_some() {
+                        *stage = ClaimStage::FunctionReset;
+                        crate::pci_device::function_reset(&mut c, || s.runtime.now_ns().map_err(runtime_error))?;
+                        reset_proved = true;
+                        dma_off(&mut c)?;
+                        // FLR retains BAR assignment; never restore stale guesses.
+                        for (i, bar) in f.bars.iter().enumerate() {
+                            if c.read(16 + 4*i, false)? != *bar { return Err(HostError::Denied); }
+                        }
+                    }
                     if let Some(proof) = handoff {
                         *stage = proof.stage();
                         let receipt = crate::input_handoff::reset_claim(&mut c, f, &token, proof)?;
@@ -1987,11 +2015,14 @@ mod native {
                         dma_off(&mut c)?;
                     }
                     *stage = ClaimStage::BarSizing;
-                    let bars = size_bars(&mut c)?;
+                    let bars = if parent.is_some() { crate::pci_device::size_memory_bars(&mut c)? } else { size_bars(&mut c)? };
                     if handoff.is_some() { crate::input_handoff::validate_sized(f, &bars)?; }
                     let mut windows = [None; 6];
                     for (i, bar) in bars.iter().enumerate() {
                         let Some(bar) = bar else { continue };
+                        if let Some(parent) = parent_config.as_mut() {
+                            crate::pci_device::bridge_covers(parent, *bar, f.bars[i] & 8 != 0)?;
+                        }
                         *stage = ClaimStage::BarTranslation;
                         let cpu = translate(*bar, root.windows())?;
                         let physical = Span::new(cpu, bar.bytes)?;
@@ -2033,13 +2064,18 @@ mod native {
                         windows[i] = Some(allowed);
                     }
                     for (i, window) in windows.into_iter().enumerate() {
+                        // Reserve every BAR above, but map only registers for
+                        // physical bring-up. VRAM apertures need no CPU alias.
+                        // The initial PMC page fits the bounded mapping journal;
+                        // the complete BAR remains reserved against other owners.
+                        if parent.is_some() && i != 0 { continue; }
                         if let Some(window) = window {
                             let b = s.devices.get(id)?.bars[i].unwrap();
                             *stage = ClaimStage::BarMap;
                             let lease = s.map_with_window(
                                 &self.active,
                                 b.physical.start,
-                                usize::try_from(b.physical.bytes())
+                                usize::try_from(if parent.is_some() { 4096 } else { b.physical.bytes() })
                                     .map_err(|_| HostError::Invalid)?,
                                 Some(window),
                             )?;
@@ -2054,8 +2090,8 @@ mod native {
                     if reset_proved {
                         crate::pci_device::quarantine_decode(&mut c, f.command as u32, &mut s.poisoned);
                     } else {
-                        // No BME clear before a proved reset. A failed boot premise
-                        // or reset cannot return to any existing Host handle (B1).
+                        // A failed reset cannot establish quiescence, even if BME
+                        // was cleared. No existing Host handle may resume.
                         s.poisoned = true;
                     }
                 }
@@ -2151,7 +2187,10 @@ mod native {
             let id = token.0;
             self.with(|s| {
                 s.device_config(id)?;
-                s.devices.get_mut(id)?.borrow_bar(index)
+                let bar = s.devices.get(id)?.bars.get(index as usize).copied().flatten().ok_or(HostError::Invalid)?;
+                let mapped = s.leases.get(bar.lease.ok_or(HostError::Denied)?)?.physical.bytes();
+                let resource = s.devices.get_mut(id)?.borrow_bar(index)?;
+                Ok(resource.min(mapped))
             })
         }
         pub(crate) fn device_release_bar(&self, token: &FunctionToken, index: u8) {
@@ -2178,6 +2217,8 @@ mod native {
                 let offset = usize::try_from(offset).map_err(|_| HostError::Invalid)?;
                 crate::pci_device::bounds(b.physical.bytes(), offset, width(w))?;
                 let l = s.leases.get(b.lease.ok_or(HostError::Denied)?)?;
+                let access = Span::new(b.physical.start.checked_add(offset as u64).ok_or(HostError::Invalid)?, width(w) as u64)?;
+                if !l.physical.contains(access) { return Err(HostError::Denied); }
                 let p = l.pointer.checked_add(offset).ok_or(HostError::Invalid)?;
                 if p % width(w) != 0 {
                     return Err(HostError::Invalid);

@@ -1,0 +1,18 @@
+AluminOS trusted launch v2
+board=qemu-q35-nvidia
+qemu-sha256=c43e631d642ba63a5af8f02a555fc679c30d38bdda8d4cd08897c3ca1dfa233a
+memory=1024MiB
+cpus=1
+cpu=host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce
+pci=one-root-port-a2000-and-audio
+passthrough=10de:2531,10de:228e
+native-device-access=flr-memory-only
+native-dma=forbidden
+hotplug=forbidden
+configuration=immutable
+ovmf-code-sha256=2febd26c0b4cf95a636a941afa37d64a552723443ed9ac72f763f6840da98cb4
+ovmf-pristine-vars-sha256=5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e
+limine-efi-sha256=8a7214bfd8b9a044b780f1e71b2752dc12ecc25c06b9cf39ac6a0a341c802282
+boot-vars=fresh-pinned-template
+gpu-option-rom=disabled
+boot-intervention=forbidden

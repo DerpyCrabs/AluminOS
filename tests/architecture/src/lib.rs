@@ -83,6 +83,9 @@ use arm as arch;
 mod irq_tokens_tests;
 
 #[cfg(test)]
+mod nvidia_probe_tests;
+
+#[cfg(test)]
 #[path="../../../kernel/src/shared_mappings.rs"]
 mod shared_mappings;
 

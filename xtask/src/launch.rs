@@ -94,6 +94,10 @@ pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> R
     } else { validate_base(arch, args) }
 }
 pub fn contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if case == ImageCase::Nvidia {
+        assert_eq!(arch, Arch::X86_64);
+        return include_bytes!("../../board/qemu-q35/nvidia-launch-contract.txt");
+    }
     if case==ImageCase::BlockShortUsed{return match arch {
         Arch::Aarch64=>include_bytes!("../../board/qemu-virt/block-short-used-launch-contract.txt"),
         Arch::X86_64=>include_bytes!("../../board/qemu-q35/block-short-used-launch-contract.txt"),

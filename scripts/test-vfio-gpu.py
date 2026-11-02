@@ -12,6 +12,35 @@ spec.loader.exec_module(v)
 
 
 class AssignmentTests(unittest.TestCase):
+    def test_native_result_requires_guest_inventory_and_normal_exit(self):
+        lines = ['AluminOS: LAUNCH contract=verified',
+                 'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 native-dma=not-admitted',
+                 'AluminOS: TEST PASS']
+        serial = '\n'.join(lines)
+        v.validate_native_result(33, serial)
+        for code, text in [(0, serial), (35, serial), (None, serial),
+                           (33, '\n'.join(lines[1:])), (33, '\n'.join(lines[::2])),
+                           (33, serial+'\nAluminOS: TEST FAIL'),
+                           (33, serial+'\nAluminOS: TEST PASS')]:
+            with self.subTest(code=code, text=text), self.assertRaises(RuntimeError):
+                v.validate_native_result(code, text)
+
+    def test_native_probe_rejects_other_boot_contract_before_artifact_access(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            esp = Path(tmp)
+            (esp/'launch-contract').write_text('AluminOS trusted launch v2\npassthrough=none\n')
+            with self.assertRaisesRegex(RuntimeError, 'exact NVIDIA launch contract'):
+                v.validate_native_esp(esp, Path(__file__).resolve().parents[1])
+
+    def test_native_probe_rejects_extra_boot_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            esp = Path(tmp)
+            root = Path(__file__).resolve().parents[1]
+            (esp/'launch-contract').write_bytes((root/'board/qemu-q35/nvidia-launch-contract.txt').read_bytes())
+            (esp/'limine.conf').write_text('module_path: boot():/unreviewed\n')
+            with self.assertRaisesRegex(RuntimeError, 'boot configuration'):
+                v.validate_native_esp(esp, root)
+
     def test_group_rejects_unrelated_endpoint(self):
         members = {v.GPU: '0x030000', v.AUDIO: '0x040300', '0000:03:01.0': '0x060400'}
         v.validate_members(members)

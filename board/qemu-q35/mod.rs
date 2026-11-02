@@ -32,12 +32,16 @@ pub fn exit(passed: bool, _: Psci) -> ! {
 }
 
 #[cfg(not(feature = "test-smp"))]
+#[cfg(not(feature = "test-nvidia"))]
 #[cfg(not(feature = "test-network"))]
 #[cfg(not(feature="test-gpu"))]
 #[cfg(not(feature="test-browser-gpu"))]
 #[cfg(not(feature="test-block"))]
 #[cfg(not(feature="test-audio"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("launch-contract.txt");
+
+#[cfg(feature = "test-nvidia")]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("nvidia-launch-contract.txt");
 
 #[cfg(all(feature = "test-network",not(feature="test-smp")))]
 #[cfg(not(feature="test-browser-gpu"))]

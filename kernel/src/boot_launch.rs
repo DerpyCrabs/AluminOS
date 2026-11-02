@@ -47,6 +47,12 @@ pub fn capture() -> Option<Verified> {
     })
 }
 impl Verified {
+    #[cfg(feature="test-nvidia")]
+    pub fn nvidia_handoff(&self) -> Option<VerifiedNvidiaHandoff> {
+        crate::board::LAUNCH_CONTRACT.split(|&b| b == b'\n')
+            .any(|line| line == b"native-device-access=flr-memory-only")
+            .then_some(VerifiedNvidiaHandoff(()))
+    }
     #[cfg(feature="test-block")]
     pub fn block_handoff(&self)->Option<VerifiedBlockHandoff> {
         let lines=crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n').collect::<alloc::vec::Vec<_>>();
@@ -89,6 +95,9 @@ impl Verified {
 /// Exact reviewed firmware input-handoff premise. No constructor is exposed;
 /// minting follows early exact v2 launch validation and its reviewed premise.
 pub struct VerifiedInputHandoff(());
+
+#[cfg(feature="test-nvidia")]
+pub struct VerifiedNvidiaHandoff(());
 
 /// Minted only by the separate network image after exact v3/v4/v5/v6 module validation,
 /// including copied trust/time/nonce inputs. The v2 path cannot construct it.

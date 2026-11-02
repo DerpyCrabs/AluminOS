@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import time
+import hashlib
 
 GPU = '0000:04:00.0'
 AUDIO = '0000:04:00.1'
@@ -129,8 +130,11 @@ class QMP:
         self.log.write(line.decode()); self.log.flush()
         return json.loads(line)
 
-    def call(self, command):
-        self.file.write((json.dumps({'execute': command})+'\n').encode())
+    def call(self, command, arguments=None):
+        request = {'execute': command}
+        if arguments is not None:
+            request['arguments'] = arguments
+        self.file.write((json.dumps(request)+'\n').encode())
         while True:
             reply = self.read()
             if 'error' in reply:
@@ -155,7 +159,41 @@ def pci_ids(value):
     return found
 
 
-def vm(directory, seconds, esp=None):
+def validate_native_esp(esp, root):
+    """The probe contract grants no DMA authority, even for emulated devices."""
+    contract = (root/'board/qemu-q35/nvidia-launch-contract.txt').read_bytes()
+    if (esp/'launch-contract').read_bytes() != contract:
+        raise RuntimeError('Native probe requires the exact NVIDIA launch contract')
+    expected = ('timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n'
+                '    module_path: boot():/launch-contract\n    module_string: aluminos-launch-v2\n')
+    if (esp/'limine.conf').read_text() != expected:
+        raise RuntimeError('Unexpected native probe boot configuration')
+    pins = dict(line.split('=', 1) for line in contract.decode().splitlines() if '=' in line)
+    paths = {'qemu-sha256': Path('/usr/bin/qemu-system-x86_64'),
+             'ovmf-code-sha256': Path('/usr/share/edk2/x64/OVMF_CODE.4m.fd'),
+             'ovmf-pristine-vars-sha256': Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd'),
+             'limine-efi-sha256': esp/'EFI/BOOT/BOOTX64.EFI'}
+    for key, path in paths.items():
+        if hashlib.sha256(path.read_bytes()).hexdigest() != pins[key]:
+            raise RuntimeError(f'Native probe artifact changed: {key}')
+    files = sorted(p.relative_to(esp).as_posix() for p in esp.rglob('*') if p.is_file())
+    if files != ['EFI/BOOT/BOOTX64.EFI', 'kernel', 'launch-contract', 'limine.conf']:
+        raise RuntimeError('Unexpected native probe ESP contents')
+    if any(p.is_symlink() for p in esp.rglob('*')):
+        raise RuntimeError('Native probe ESP contains symlinks')
+    return {name: hashlib.sha256((esp/name).read_bytes()).hexdigest() for name in files}
+
+
+def validate_native_result(code, serial):
+    lines = serial.splitlines()
+    required = ['AluminOS: LAUNCH contract=verified',
+                'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 native-dma=not-admitted',
+                'AluminOS: TEST PASS']
+    if code != 33 or any(lines.count(line) != 1 for line in required) or 'AluminOS: TEST FAIL' in lines:
+        raise RuntimeError(f'Native A2000 probe failed (exit {code}); inspect serial.log')
+
+
+def vm(directory, seconds, esp=None, native_probe=False):
     import shutil
     directory.mkdir()
     shutil.copyfile('/usr/share/edk2/x64/OVMF_VARS.4m.fd', directory/'VARS.fd')
@@ -170,6 +208,21 @@ def vm(directory, seconds, esp=None):
             '-device', f'vfio-pci,host={AUDIO},bus=gpuport,addr=0x0.1',
             '-qmp', f'unix:{qmp_path},server=on,wait=off',
             '-serial', f'file:{directory}/serial.log', '-monitor', 'none']
+    if native_probe:
+        args[args.index('-smp') + 1] = '1'
+        args[args.index('-cpu') + 1] = 'host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce'
+        args += ['-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-no-reboot']
+        frozen = directory/'esp'
+        shutil.copytree(esp, frozen)
+        manifest = validate_native_esp(frozen, Path(__file__).resolve().parents[1])
+        (directory/'image-manifest.json').write_text(json.dumps(manifest, indent=2))
+        esp = frozen
+        run('python3', str(Path(__file__).resolve().parents[1]/'board/qemu-q35/spcr.py'), str(directory))
+        serial_index = args.index('-serial')
+        del args[serial_index:serial_index+2]
+        uart_args = (directory/'uart.args').read_text().splitlines()
+        uart_args[uart_args.index('stdio,id=uart')] = f'file,id=uart,path={directory}/serial.log'
+        args += uart_args
     if esp is not None:
         args += ['-drive', f'if=none,id=esp,format=raw,readonly=on,file=fat:ro:{esp}',
                  '-device', 'virtio-blk-pci,drive=esp']
@@ -186,6 +239,21 @@ def vm(directory, seconds, esp=None):
             qmp = QMP(qmp_path, log)
             qmp.call('cont')
             deadline = time.monotonic()+seconds
+            if native_probe:
+                while proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.1)
+                if proc.poll() is None:
+                    failure = {}
+                    for command, arguments in [('query-status', None), ('query-cpus-fast', None),
+                                               ('human-monitor-command', {'command-line': 'info registers'})]:
+                        try:
+                            failure[command] = qmp.call(command, arguments)
+                        except Exception as error:
+                            failure[command] = {'error': str(error)}
+                    (directory/'failure-state.json').write_text(json.dumps(failure, indent=2))
+                    raise RuntimeError('Native A2000 probe timed out')
+                validate_native_result(proc.returncode, (directory/'serial.log').read_text())
+                return
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     raise RuntimeError('QEMU exited prematurely')
@@ -212,10 +280,10 @@ def vm(directory, seconds, esp=None):
             qmp_path.unlink(missing_ok=True)
 
 
-def run_cycle(directory, seconds, esp=None):
-    outcome = {'success': False, 'kind': 'vfio-assignment-only'}
+def run_cycle(directory, seconds, esp=None, native_probe=False):
+    outcome = {'success': False, 'kind': 'nvidia-native-mmio' if native_probe else 'vfio-assignment-only'}
     try:
-        vm(directory, seconds, esp)
+        vm(directory, seconds, esp, native_probe)
         require_reserved(preflight())
         outcome['success'] = True
     except Exception as error:
@@ -225,6 +293,7 @@ def run_cycle(directory, seconds, esp=None):
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
+            'Acceptance scope: native PCI inventory, FLR and GA106 BAR0 identification. See outcome.json for pass/fail; DMA, GSP and VRAM are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 
 
@@ -233,7 +302,10 @@ def main():
     p.add_argument('--seconds', type=int, default=15)
     p.add_argument('--esp', type=Path, help='existing x86 AluminOS FAT directory; omitted = firmware diagnostic')
     p.add_argument('--reserve', action='store_true', help='persistently reserve A2000 on this host')
+    p.add_argument('--native-probe', action='store_true', help='validate an explicit AluminOS NVIDIA test image')
     opts = p.parse_args()
+    if opts.native_probe and (opts.esp is None or opts.reserve):
+        p.error('native-probe requires ESP and cannot reserve the host device')
     if opts.esp is not None:
         opts.esp = opts.esp.resolve(strict=True)
         if ',' in str(opts.esp) or not (opts.esp/'EFI/BOOT/BOOTX64.EFI').is_file():
@@ -247,9 +319,10 @@ def main():
     out.mkdir(parents=True)
     print(f'Invocation: {out}', flush=True)
     (out/'requested-command.json').write_text(json.dumps({'action': 'vfio-setup' if opts.reserve else 'vfio',
-        'kind': 'assignment-only', 'seconds_per_cycle': opts.seconds,
+        'kind': 'native-mmio' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds,
         'esp': str(opts.esp) if opts.esp else None}))
-    result = {'kind': 'vfio-assignment-only', 'gpu_rendering_tested': False, 'cycles': 0, 'passed': False}
+    result = {'kind': 'nvidia-native-mmio' if opts.native_probe else 'vfio-assignment-only',
+              'gpu_rendering_tested': False, 'cycles': 0, 'passed': False}
     def interrupted(signum, frame):
         raise RuntimeError(f'interrupted by signal {signum}')
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -268,7 +341,7 @@ def main():
             def checks():
                 for i in range(2):
                     directory = out/f'cycle-{i+1}'
-                    run_cycle(directory, opts.seconds, opts.esp)
+                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe)
                     result['cycles'] += 1
             checks()
             result['passed'] = True

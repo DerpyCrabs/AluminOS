@@ -435,3 +435,111 @@ fn bar_access_requires_verified_decode_and_live_exclusive_claim() {
     claim.healthy = false;
     assert!(claim.accessible_bar(0).is_err());
 }
+
+struct FlrConfig {
+    inner: MsixConfig,
+    clock: std::rc::Rc<std::cell::Cell<u64>>,
+    reset_at: Option<u64>,
+    stuck: bool,
+}
+impl FlrConfig {
+    fn new() -> Self {
+        let mut c=MsixConfig::new();
+        c.put(0,0x253110de); c.put(4,7); c.put(6,0x10);
+        c.put(0x40,0x00020010); c.put(0x44,1<<28); c.put(0x48,0);
+        Self {inner:c,clock:Default::default(),reset_at:None,stuck:false}
+    }
+}
+impl Configuration for FlrConfig {
+    fn read8(&mut self,o:usize)->Result<u8>{self.inner.read8(o)}
+    fn read(&mut self,o:usize,short:bool)->Result<u32>{
+        if let Some(t)=self.reset_at { assert!(self.clock.get()-t>=100_000_000,"configuration read before FLR delay"); }
+        self.inner.read(o,short)
+    }
+    fn write(&mut self,o:usize,short:bool,v:u32)->Result<()>{
+        if o==0x48 && v&0x8000!=0 {
+            assert_eq!(self.inner.read(4,true)?&7,0);
+            self.reset_at=Some(self.clock.get());
+            self.inner.write(o,short,if self.stuck {v} else {v & !0x8000})
+        } else { self.inner.write(o,short,v) }
+    }
+}
+#[test]
+fn nvidia_flr_waits_without_configuration_access_and_contains_decode() {
+    let mut c=FlrConfig::new(); let clock=c.clock.clone();
+    function_reset(&mut c,|| { let t=clock.get()+10_000_000;clock.set(t);Ok(t) }).unwrap();
+    assert_eq!(c.inner.writes,[(4,0),(0x48,0)]);
+    assert!(c.reset_at.is_some());
+}
+#[test]
+fn nvidia_flr_rejects_unsupported_pending_and_broken_completion() {
+    for case in 0..7 {
+        let mut c=FlrConfig::new();
+        match case {
+            0=>c.inner.put(0x44,0),
+            1=>c.inner.bytes[0x41]=0x40,
+            2=>c.inner.put(0x4a,0x20),
+            3=>c.inner.ignore_write=true,
+            4=>c.stuck=true,
+            5=>c.inner.put(0x4a,0x20),
+            6=>c.inner.put(0x40,0x00420010),
+            _=>unreachable!(),
+        }
+        let clock=c.clock.clone();
+        let result=function_reset(&mut c,||{let t=clock.get()+10_000_000;clock.set(t);Ok(if case==5 {100_000_000-t} else {t})});
+        assert!(result.is_err(),"case {case}");
+        if case!=4 {assert!(c.reset_at.is_none(),"case {case}");}
+    }
+}
+#[test]
+fn nvidia_memory_sizing_preserves_io_assignment_without_enabling_it() {
+    let mut c=Config::new(); c.bars[5]=0x6001;
+    assert!(size_bars(&mut c).is_err());
+    let mut c=Config::new(); c.bars[5]=0x6001;
+    let bars=size_memory_bars(&mut c).unwrap();
+    assert!(bars[5].is_none()); assert_eq!(c.bars[5],0x6001);
+    assert_eq!(c.command,2); assert!(c.writes.iter().all(|(o,_)|*o!=0x24));
+    let mut c=Config::new();c.bars[5]=0x6001;c.fail=Some(3);
+    assert!(size_memory_bars(&mut c).is_err());
+    assert_eq!(c.command & 7,0);assert_eq!(c.bars[5],0x6001);
+    assert!(c.writes.iter().all(|(o,_)|*o!=0x24));
+}
+#[test]
+fn nvidia_bridge_windows_check_full_64bit_extent_and_decode() {
+    let mut c=MsixConfig::new(); c.put(0x20,0x81f08100);
+    bridge_covers(&mut c,SizedBar{bus:0x81000000,bytes:0x1000000},false).unwrap();
+    assert!(bridge_covers(&mut c,SizedBar{bus:0x81000000,bytes:0x1000001},false).is_err());
+    c.put(0x24,0x11f10001);c.put(0x28,0x380);c.put(0x2c,0x380);
+    bridge_covers(&mut c,SizedBar{bus:0x38000000000,bytes:0x12000000},true).unwrap();
+    assert!(bridge_covers(&mut c,SizedBar{bus:0x38000000000,bytes:0x12000001},true).is_err());
+    c.put(4,0);assert!(bridge_covers(&mut c,SizedBar{bus:0x81000000,bytes:4096},false).is_err());
+}
+
+#[test]
+fn nvidia_flr_accepts_legacy_endpoint() {
+    let mut c=FlrConfig::new(); c.inner.put(0x40,0x00120010);let clock=c.clock.clone();
+    function_reset(&mut c,||{let t=clock.get()+100_000_000;clock.set(t);Ok(t)}).unwrap();
+}
+struct ExtendedConfig([u32;1024]);
+impl Configuration for ExtendedConfig {
+    fn read(&mut self,o:usize,short:bool)->Result<u32>{
+        assert!(!short); if o%4!=0{return Err(HostError::Invalid);}
+        self.0.get(o/4).copied().ok_or(HostError::Invalid)
+    }
+    fn write(&mut self,_:usize,_:bool,_:u32)->Result<()> {panic!("read-only preflight")}
+}
+#[test]
+fn nvidia_extended_list_accepts_backwards_links_rejects_cycles_and_translation() {
+    let mut c=ExtendedConfig([0;1024]);
+    c.0[0x100/4]=0x25800001;c.0[0x258/4]=0x1280001e;c.0[0x128/4]=0x00010004;
+    translation_off(&mut c).unwrap();
+    c.0[0x128/4]=0x10010004;assert!(translation_off(&mut c).is_err());
+    for (id,enabled) in [(0xf,1<<31),(0x13,1),(0x1b,1<<16)] {
+        c.0[0x128/4]=0x00010000|id;c.0[0x12c/4]=enabled;
+        assert_eq!(translation_off(&mut c),Err(HostError::Denied));
+        c.0[0x12c/4]=0;translation_off(&mut c).unwrap();
+    }
+    for link in [0x80,0x102,0x100] {
+        c.0[0x100/4]=(link<<20)|1;assert!(translation_off(&mut c).is_err());
+    }
+}
