@@ -38,6 +38,7 @@ class AssignmentTests(unittest.TestCase):
                 'AluminOS: NVIDIA GSP init-status=0 static-bytes=896 hs-executions=1 suspend=verified unload=verified',
                  'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified firmware=booter-upload-verified vbios=fwsec-located fwsec=frts-verified gsp=init-unload-verified',
                  'AluminOS: NVIDIA CE bytes=65536 ram-vram-ram=verified fence=a2000001 input=unchanged guard=verified pramin=copy-verified',
+                'AluminOS: NVIDIA MSI source=gpu-leaf-trigger delivered=2 masked=verified ack-rearm=verified disabled=verified',
                  'AluminOS: TEST PASS']
         lines.insert(1, 'AluminOS: NVIDIA RM objects=9 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset=0x172da0000 vram-bytes=131072')
         lines.insert(2, 'AluminOS: NVIDIA channel=alloc-free-verified class=c56f ce=c7b5 engine=copy2 schedule=enable-submit-disable token=0x10001 method-bytes=20480')
@@ -51,6 +52,12 @@ class AssignmentTests(unittest.TestCase):
                            (33, serial.replace('class=c56f ce=c7b5', 'class=c56f ce=c6b5')),
                            (33, serial.replace('enable-submit-disable', 'not-scheduled')),
                            (33, serial.replace('fence=a2000001', 'fence=0')),
+                           (33, serial.replace('delivered=2', 'delivered=0')),
+                           (33, serial.replace('masked=verified', 'masked=not-tested')),
+                           (33, serial.replace('ack-rearm=verified', 'ack-rearm=not-tested')),
+                           (33, serial.replace('disabled=verified', 'disabled=not-tested')),
+                           (33, serial+'\n'+'AluminOS: NVIDIA MSI source=gpu-leaf-trigger delivered=2 masked=verified ack-rearm=verified disabled=verified'),
+                           (33, '\n'.join(line for line in lines if not line.startswith('AluminOS: NVIDIA MSI '))),
                            (33, serial.replace('input=unchanged', 'input=corrupted')),
                            (33, serial.replace('guard=verified', 'guard=corrupted')),
                            (33, serial.replace('pramin=copy-verified', 'pramin=not-tested')),

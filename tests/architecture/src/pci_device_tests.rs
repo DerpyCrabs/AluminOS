@@ -25,8 +25,9 @@ impl Configuration for MsixConfig {
         Ok(u32::from_le_bytes(value))
     }
     fn write(&mut self, offset: usize, short: bool, value: u32) -> Result<()> {
-        assert!(short); self.writes.push((offset, value));
-        if !self.ignore_write { self.bytes[offset..offset+2].copy_from_slice(&(value as u16).to_le_bytes()); }
+        self.writes.push((offset, value));
+        let n=if short {2}else{4};
+        if !self.ignore_write { self.bytes[offset..offset+n].copy_from_slice(&value.to_le_bytes()[..n]); }
         Ok(())
     }
 }
@@ -542,4 +543,43 @@ fn nvidia_extended_list_accepts_backwards_links_rejects_cycles_and_translation()
     for link in [0x80,0x102,0x100] {
         c.0[0x100/4]=(link<<20)|1;assert!(translation_off(&mut c).is_err());
     }
+}
+
+#[test]
+fn msi_single_vector_programs_address_before_enable_and_disables() {
+    for control in [0,0x80,0x100,0x180] {
+        let mut c=MsixConfig::new();c.bytes[0x40]=5;c.put(0x42,control);
+        let layout=prepare_msi(&mut c).unwrap();assert!(c.writes.is_empty());
+        activate_msi(&mut c,&layout,0xfee01000,0xa0).unwrap();
+        assert_eq!(c.writes[0],(0x44,0xfee01000));
+        assert_eq!(c.writes.last(),Some(&(0x42,control|1)));
+        assert!(activate_msi(&mut c,&layout,0xfee01000,0xa0).is_err());
+        disable_msi(&mut c,&layout).unwrap();
+        assert_eq!(c.read(0x42,true).unwrap(),control);
+    }
+}
+#[test]
+fn msi_rejects_malformed_or_active_capabilities_without_writes() {
+    for case in 0..8 {
+        let mut c=MsixConfig::new();c.bytes[0x40]=5;c.put(0x42,0x80);
+        match case {
+            0=>c.put(0x42,0x81),
+            1=>c.put(0x42,0x90),
+            2=>c.bytes[0x41]=0x40,
+            3=>{c.bytes[0x41]=0x60;c.bytes[0x60]=5;},
+            4=>{c.bytes[0x41]=0x60;c.bytes[0x60]=0x11;c.put(0x62,0x8000);},
+            5=>{c.bytes[0x34]=0xf4;c.bytes[0xf4]=5;c.put(0xf6,0x80);},
+            6=>{c.bytes[0x41]=0x48;c.bytes[0x48]=1;},
+            7=>c.put(4,2),
+            _=>unreachable!(),
+        }
+        assert!(prepare_msi(&mut c).is_err(),"case {case}");assert!(c.writes.is_empty());
+    }
+}
+#[test]
+fn msi_readback_failure_never_reaches_enable() {
+    let mut c=MsixConfig::new();c.bytes[0x40]=5;c.put(0x42,0x80);
+    let layout=prepare_msi(&mut c).unwrap();c.ignore_write=true;
+    assert!(activate_msi(&mut c,&layout,0xfee00000,0xa0).is_err());
+    assert_eq!(c.writes,[(0x44,0xfee00000)]);
 }

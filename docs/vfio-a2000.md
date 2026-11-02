@@ -111,7 +111,7 @@ response (896 bytes on this A2000), authenticated `EXEC_HS_BINARY`, normal
 suspend, FWSEC-SB, Booter Unload, WPR2 removal, and post-FLR GFW completion.
 The native implementation has no Linux/DRM interface. Register and wire facts
 come from NVIDIA's MIT source; firmware binaries retain their separate license.
-IRQ delivery and GPU workload error recovery remain unverified; the later
+CE completion IRQ delivery and GPU workload error recovery remain unverified; the later
 copy milestone below verifies GPU mappings and fences.
 
 Firmware is pinned to **615.78.08**, including the matching separate `ucodes`
@@ -213,7 +213,7 @@ the inverse pattern left by the earlier CPU test. This establishes actual GPU
 translation and copy execution, not just acceptance of a page-directory pointer.
 The wait is bounded; unexpected timeout retains all DMA backing and records
 fence and USERD positions. Orderly channel teardown, GSP unload and final FLR
-still precede reclamation. IRQ delivery and recovery after an injected workload
+still precede reclamation. CE completion IRQ delivery and recovery after an injected workload
 fault remain required before claiming stage 3.
 
 Hardware evidence: `target/remote-evidence/mind/run.jR63HG6d/` (both complete
@@ -223,3 +223,24 @@ The earlier wrong-doorbell timeout is retained at
 `host-test --case nvidia` now runs the CE tests explicitly, including an
 independent command decoder that checks transfer ordering, virtual addresses,
 flush and final semaphore release, plus GPFIFO bounds tests.
+
+
+## Native MSI delivery
+
+The exclusive PCI owner now programs a single MSI message only after validating
+its capability chain, inactive MSI/MSI-X state and the authenticated direct DMA
+domain. The platform permanently reserves the CPU vector; config writes require
+readback and MSI is enabled last. The route remains tied to its original claim.
+
+The A2000 test uses the GPU CPU-tree leaf trigger at BAR0 `0xB81640`, checks that
+masking prevents delivery, then verifies two real interrupt entries separated by
+W1C acknowledgement and rearming. It disables PCI MSI before restoring the GPU
+masks. This proves the GPU→VFIO→LAPIC path, not CE completion notification.
+The host validator requires this evidence separately from copy/fence results.
+
+Hardware evidence: `target/remote-evidence/mind/run.2bjcJHSt/` (two complete
+host outcomes). The stricter MSI validator was replayed on both retained serial
+logs; hashes/results are in `target/a2000-research/msi-revalidation.json`.
+Host regression evidence: `target/remote-evidence/mind/run.Kpt3nvTD/`.
+The failed first register-window attempt remains in
+`target/remote-evidence/mind/run.ObIqnEU6/`.

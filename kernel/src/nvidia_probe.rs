@@ -23,6 +23,7 @@ pub enum Error {
     GspCounter {head:u32,tail:u32,hardware_tail:u32},
     RmReply {function:u32,header:[u32;24]},
     Channel {method_bytes:usize,status:u32},
+    Irq {expected:u64,count:u64,leaf:u32,top:u32},
     CopyTimeout {fence:u32,userd:[u32;4]},
     RmTimeout {tx:u32,rx:u32,registers:[u32;8]},
     FinalReset {source:aluminos_acpi::host::HostError},
@@ -557,6 +558,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
             verify_copy_vram(&device,memory_extent.0)?;
         }
     }
+    verify_msi(&device,host,&domain)?;
     for (parent,object) in [(channel,copy),(group,channel),(group,context),(device_handle,group)] {
         let request=crate::nvidia_gsp_init::rm_free(sequence,client,parent,object).map_err(Error::GspInit)?;
         let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
@@ -1005,5 +1007,53 @@ fn verify_copy_vram(device:&crate::pci_device::Device<'_>,address:u64)->Result<(
     })();
     let mut bus=device.bar_window(0,0x1000,4096)?;bus.write32(0x700,saved)?;
     if bus.read32(0x700)?!=saved {return Err(HostError::Mapping.into());}
+    result
+}
+
+/// Exercise the GPU's CPU interrupt tree and the real PCI/VFIO/LAPIC path.
+/// NVIDIA MIT dev_vm.h specifies the leaf trigger and W1C acknowledgement.
+/// This deliberately does not claim a CE completion interrupt.
+#[cfg(all(not(test),target_arch="x86_64"))]
+fn verify_msi(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
+    domain:&crate::dma::Domain<'_, '_>)->Result<(),Error> {
+    use aluminos_acpi::host::{Host,HostError};
+    let mut regs=device.bar_window(0,0xb81000,4096)?;
+    let top=regs.read32(0x608)?;let leaf=regs.read32(0x200)?;
+    regs.write32(0x610,u32::MAX)?;
+    regs.write32(0x400,1)?;regs.write32(0,1)?;
+    let route=device.enable_msi(domain)?;
+    let initial=route.binding.count();
+    let result=(|| {
+        regs.write32(0x640,0)?;
+        if regs.read32(0)?&1==0 {return Err(HostError::Mapping.into());}
+        let start=host.now_ns();
+        for _ in 0..1_000_000 {
+            if host.now_ns().checked_sub(start).ok_or(HostError::Internal)?>=100_000 {break;}
+            core::hint::spin_loop();
+        }
+        if host.now_ns().checked_sub(start).ok_or(HostError::Internal)?<100_000 {return Err(HostError::Internal.into());}
+        if route.binding.count()!=initial {return Err(HostError::Denied.into());}
+        for expected in [1,2] {
+            regs.write32(0x200,1)?;regs.write32(0x608,1)?;
+            if expected==2 {regs.write32(0x640,0)?;}
+            let start=host.now_ns();
+            for _ in 0..1_000_000 {
+                if route.binding.count().checked_sub(initial).ok_or(HostError::Internal)?>=expected {break;}
+                if host.now_ns().checked_sub(start).ok_or(HostError::Internal)?>=100_000_000 {break;}
+                core::hint::spin_loop();
+            }
+            regs.write32(0x610,1)?;
+            let count=route.binding.count().checked_sub(initial).ok_or(HostError::Internal)?;
+            if count!=expected {return Err(Error::Irq {expected,count,leaf:regs.read32(0)?,top:regs.read32(0x600)?});}
+            regs.write32(0,1)?;
+            if regs.read32(0)?&1!=0 {return Err(HostError::Mapping.into());}
+        }
+        Ok(())
+    })();
+    // Stop the source before disabling PCI MSI, even after a failed assertion.
+    regs.write32(0x610,u32::MAX)?;regs.write32(0x400,1)?;regs.write32(0,1)?;
+    device.disable_msi(route)?;
+    if leaf&1!=0 {regs.write32(0x200,1)?;}
+    regs.write32(0x608,top)?;
     result
 }

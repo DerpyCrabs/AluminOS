@@ -208,6 +208,11 @@ mod hardware {
         pub fn reserved_mmio(&self) -> &[irq_boot::Range] {
             &self.prepared.reserved_mmio
         }
+        #[cfg(feature="test-nvidia")]
+        pub(crate) fn allocate_primary_msi(&mut self)->Result<(aluminos_platform::Binding,aluminos_platform::MsiMessage),Error>{
+            let _mask=LocalMask::new();self.check()?;
+            self.prepared.controller.allocate_msi().map_err(Error::Interrupt)
+        }
         #[cfg(feature="test-smp-host")]
         pub(crate) fn allocate_service_msi(&mut self,apic:u32)->Result<(aluminos_platform::Binding,aluminos_platform::MsiMessage),Error>{
             let _mask=LocalMask::new();self.check()?;

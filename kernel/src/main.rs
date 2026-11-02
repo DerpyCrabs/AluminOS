@@ -708,6 +708,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             writeln!(console, "AluminOS: NVIDIA FWSEC frts={:#x} wpr2={:08x}:{:08x} fb-mb={}", nvidia.frts.0,nvidia.frts.1,nvidia.frts.2,nvidia.frts.3).expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA RM objects=9 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset={:#x} vram-bytes={}",nvidia.vram.0,nvidia.vram.1).expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA channel=alloc-free-verified class=c56f ce=c7b5 engine=copy2 schedule=enable-submit-disable token={:#x} method-bytes={}",nvidia.channel.0,nvidia.channel.1).expect("serial failed");
+            writeln!(console, "AluminOS: NVIDIA MSI source=gpu-leaf-trigger delivered=2 masked=verified ack-rearm=verified disabled=verified").expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA CE bytes=65536 ram-vram-ram=verified fence=a2000001 input=unchanged guard=verified pramin=copy-verified").expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA GSP init-status=0 static-bytes={} hs-executions={} suspend=verified unload=verified", nvidia.gsp.0,nvidia.gsp.1).expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified firmware=booter-upload-verified vbios=fwsec-located fwsec=frts-verified gsp=init-unload-verified").expect("serial failed");

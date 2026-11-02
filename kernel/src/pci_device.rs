@@ -109,6 +109,68 @@ pub(crate) fn activate_msix(c: &mut impl Configuration, layout: &MsixLayout) -> 
     }
     checked_write(c, layout.capability + 2, true, (layout.control | 0x8000) & !0x4000)
 }
+/// Single-message MSI configuration, validated before any register mutation.
+/// This value is only a layout; the exclusive Device remains the authority.
+#[derive(Debug)]
+pub(crate) struct MsiLayout { capability: usize, control: u32 }
+pub(crate) fn prepare_msi(c: &mut impl Configuration) -> Result<MsiLayout> {
+    if c.read(4,true)? & 0x407 != 0x406 || c.read(6,true)? & 0x10 == 0 {
+        return Err(HostError::Denied);
+    }
+    let mut next=c.read8(0x34)? as usize;
+    let mut seen=[false;256]; let mut selected=None;
+    while next!=0 {
+        if !(0x40..=0xfc).contains(&next) || next%4!=0 || seen[next] {return Err(HostError::Invalid);}
+        seen[next]=true;
+        let kind=c.read8(next)?;
+        if kind==0x11 && c.read(next+2,true)?&0x8000!=0 {return Err(HostError::Denied);}
+        if kind==5 {
+            if selected.replace(next).is_some() {return Err(HostError::Invalid);}
+        }
+        next=c.read8(next+1)? as usize;
+    }
+    let capability=selected.ok_or(HostError::Unsupported)?;
+    let control=c.read(capability+2,true)?;
+    // Enabled MSI or multiple-message mode must not be silently redirected.
+    if control&0x71!=0 {return Err(HostError::Denied);}
+    let size=if control&0x100!=0 {if control&0x80!=0 {24}else{20}}
+        else if control&0x80!=0 {14}else{10};
+    if capability+size>256 || seen[capability+1..capability+size].iter().any(|v|*v) {
+        return Err(HostError::Invalid);
+    }
+    Ok(MsiLayout {capability,control})
+}
+pub(crate) fn activate_msi(c:&mut impl Configuration,l:&MsiLayout,address:u64,data:u32)->Result<()> {
+    let wide=l.control&0x80!=0;
+    if address&3!=0 || (!wide && address>>32!=0) || data>u16::MAX as u32 {
+        return Err(HostError::Invalid);
+    }
+    if c.read8(l.capability)?!=5 || c.read(l.capability+2,true)?!=l.control {
+        return Err(HostError::Denied);
+    }
+    checked_write(c,l.capability+4,false,address as u32)?;
+    if wide {checked_write(c,l.capability+8,false,(address>>32) as u32)?;}
+    checked_write(c,l.capability+if wide {12}else{8},true,data)?;
+    if l.control&0x100!=0 {
+        // Only vector zero is enabled; preserve masks for unowned vectors.
+        let offset=l.capability+if wide {16}else{12};
+        let mask=c.read(offset,false)?;
+        checked_write(c,offset,false,mask&!1)?;
+    }
+    checked_write(c,l.capability+2,true,l.control|1)
+}
+pub(crate) fn disable_msi(c:&mut impl Configuration,l:&MsiLayout)->Result<()> {
+    if c.read8(l.capability)?!=5 || c.read(l.capability+2,true)?!=l.control|1 {
+        return Err(HostError::Denied);
+    }
+    checked_write(c,l.capability+2,true,l.control)
+}
+#[cfg(all(not(test),feature="test-nvidia",target_arch="x86_64"))]
+pub(crate) struct MsiRoute {
+    pub(crate) source:usize,
+    pub(crate) layout:MsiLayout,
+    pub(crate) binding:aluminos_platform::Binding,
+}
 /// Only a caller holding a device reset receipt may invoke this resource step.
 /// A command readback is containment, not a substitute for device reset.
 pub(crate) fn clear_bus_master(c: &mut impl Configuration) -> Result<()> {
@@ -440,6 +502,18 @@ mod native {
         pub(crate) fn prepare_msix(&self) -> Result<MsixLayout> { self.host.device_prepare_msix(&self.id) }
         #[cfg(feature="test-smp-host")]
         pub(crate) fn activate_msix(&self, layout: &MsixLayout) -> Result<()> { self.host.device_activate_msix(&self.id, layout) }
+        #[cfg(all(feature="test-nvidia",target_arch="x86_64"))]
+        pub(crate) fn enable_msi(&self,domain:&crate::dma::Domain<'_, '_>)->Result<MsiRoute> {
+            if !domain.belongs_to(self) || !matches!(domain.evidence().topology,
+                aluminos_acpi::dma::Topology::NoRemappingTableReported) || self.address.segment!=0 {
+                return Err(HostError::Denied);
+            }
+            self.host.device_enable_msi(&self.id)
+        }
+        #[cfg(all(feature="test-nvidia",target_arch="x86_64"))]
+        pub(crate) fn disable_msi(&self,route:MsiRoute)->Result<()> {
+            self.host.device_disable_msi(&self.id,&route)
+        }
         pub fn root(&self) -> &PciRoot {
             &self.root
         }

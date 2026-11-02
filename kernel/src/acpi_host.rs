@@ -2190,6 +2190,32 @@ mod native {
                 result
             })
         }
+        #[cfg(all(feature="test-nvidia",target_arch="x86_64"))]
+        pub(crate) fn device_enable_msi(&self,token:&FunctionToken)->Result<crate::pci_device::MsiRoute> {
+            if crate::arch::runtime::current_cpu_index()!=Some(0) {return Err(HostError::Denied);}
+            self.with(|s| {
+                if s.irq_depth!=0 || s.work_depth!=0 {return Err(HostError::Denied);}
+                let mut config=s.device_config(token.0)?;
+                let layout=crate::pci_device::prepare_msi(&mut config)?;
+                let (binding,message)=s.runtime.allocate_primary_msi().map_err(runtime_error)?;
+                // The controller permanently retains this vector even on failure.
+                if let Err(error)=crate::pci_device::activate_msi(&mut config,&layout,message.address,message.data) {
+                    s.devices.get_mut(token.0)?.healthy=false;
+                    return Err(error);
+                }
+                Ok(crate::pci_device::MsiRoute {source:token.0.get(),layout,binding})
+            })
+        }
+        #[cfg(all(feature="test-nvidia",target_arch="x86_64"))]
+        pub(crate) fn device_disable_msi(&self,token:&FunctionToken,route:&crate::pci_device::MsiRoute)->Result<()> {
+            if route.source!=token.0.get() || crate::arch::runtime::current_cpu_index()!=Some(0) {return Err(HostError::Denied);}
+            self.with(|s| {
+                let mut config=s.device_config(token.0)?;
+                let result=crate::pci_device::disable_msi(&mut config,&route.layout);
+                if result.is_err() {s.devices.get_mut(token.0)?.healthy=false;}
+                result
+            })
+        }
         #[cfg(feature="test-smp-host")]
         pub(crate) fn device_prepare_msix(&self, token: &FunctionToken) -> Result<crate::pci_device::MsixLayout> {
             if crate::arch::runtime::current_cpu_index() != Some(0)
