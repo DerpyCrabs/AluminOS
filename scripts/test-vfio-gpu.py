@@ -162,6 +162,21 @@ class AssignmentTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 v.validate_display_rasters(base+extra)
 
+    def test_scanout_surface_matches_raster_and_owned_extent(self):
+        raster = 'AluminOS: NVIDIA raster id=0x800 head=1 mode=257x129 clock=10000000 refresh-millihz=60000 assembly=readback-verified active=false'
+        window = 'AluminOS: NVIDIA window id=0x800 window=3 size=257x129 pitch=1088 bytes=143360 format=argb8888 memory=owned-coherent-ram assembly=readback-verified active=false'
+        self.assertEqual(v.validate_display_windows([raster, window]), 1)
+        self.assertEqual(v.validate_display_windows([]), 0)
+        for bad in [window.replace('pitch=1088', 'pitch=1028'), window.replace('bytes=143360', 'bytes=139264'),
+                    window.replace('window=3', 'window=32'), window.replace('id=0x800', 'id=0x400'),
+                    window.replace('size=257x129', 'size=256x129')]:
+            with self.subTest(window=bad), self.assertRaises(RuntimeError):
+                v.validate_display_windows([raster, bad])
+        with self.assertRaises(RuntimeError):
+            v.validate_display_windows([raster, window, window])
+        with self.assertRaises(RuntimeError):
+            v.validate_display_windows([raster])
+
     def test_native_probe_rejects_other_boot_contract_before_artifact_access(self):
         with tempfile.TemporaryDirectory() as tmp:
             esp = Path(tmp)

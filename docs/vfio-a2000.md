@@ -407,3 +407,25 @@ suite: `target/remote-evidence/mind/run.DJzCADdv/`. The rejected larger BAR mapp
 is retained in `run.Td2hSIGN`; readback now uses the existing page-sized BAR-window
 pattern. No head is activated yet; these are prepared assembly values, not proof
 of a visible mode or a complete scanout configuration.
+
+## Owned C67E surface and window preparation
+
+The native path now checks C67E class support and reads the hardware head/window
+availability masks. It selects available window IDs rather than assuming a window
+for a connector. Each selected EDID mode gets a contiguous driver-owned coherent
+RAM surface, 64-byte-aligned ARGB8888 pitch and page-rounded allocation. A bordered
+four-color image is generated from the surface dimensions; row/allocation padding
+is zeroed. The surface enters the owned display instance table with the selected
+window's hardware channel ID.
+
+Each C67E channel has its own imported pushbuffer and context. It fetches surface,
+format, pitch, descriptor and non-tearing presentation methods; all seven assembly
+values are read back before channel/context/import teardown. The backing surfaces,
+pushbuffers and instance table remain owned until GSP unload and FLR. Window/head
+ownership, interlocked activation and visible scanout remain unfinished.
+
+Complete two-cycle hardware evidence: `target/remote-evidence/mind/run.tKNX6GSz/`.
+Host regression suite: `target/remote-evidence/mind/run.yTIsARde/`. Surface tests
+use a 257×129 image with row and allocation padding, independent of the monitor.
+`run.fvuhIWjo` retains the first guest success rejected by the obsolete fixed RM
+object count; validation now requires the base count plus three objects per window.

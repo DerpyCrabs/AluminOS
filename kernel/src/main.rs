@@ -714,6 +714,9 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             }
             writeln!(console, "AluminOS: NVIDIA display-engine class=c670 core-class=c67d heads={} common-caps={:#x} engine-caps={:#x} alloc-free=verified",nvidia.display_engine.0,nvidia.display_engine.1,nvidia.display_engine.2).expect("serial failed");
             writeln!(console,"AluminOS: NVIDIA display-core class=c67d memory=owned-coherent-ram bytes=4096 commands=100 get=100 updates=2 notifier=finished guards=unchanged alloc-free=verified").expect("serial failed");
+            for (display,window,surface) in &nvidia.windows {
+                writeln!(console,"AluminOS: NVIDIA window id={:#x} window={} size={}x{} pitch={} bytes={} format=argb8888 memory=owned-coherent-ram assembly=readback-verified active=false",display,window,surface.width,surface.height,surface.pitch,surface.bytes).expect("serial failed");
+            }
             for (display,head,raster) in &nvidia.rasters {
                 writeln!(console,"AluminOS: NVIDIA raster id={:#x} head={} mode={}x{} clock={} refresh-millihz={} assembly=readback-verified active=false",display,head,raster.timing.width,raster.timing.height,raster.timing.pixel_clock_hz,raster.timing.refresh_millihz().unwrap_or(0)).expect("serial failed");
             }
@@ -724,7 +727,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 writeln!(console, "AluminOS: NVIDIA output id={:#x} signal={:?} resource={}:{} protocol={} dcb={} clock-limit={} dongle-flags={:#x} dongle-clock={}",output.display,output.signal,output.resource_type,output.resource_index,output.protocol,output.dcb_index,output.pixel_clock_limit_hz,output.dongle_flags,output.dongle_clock_hz).expect("serial failed");
             }
             writeln!(console, "AluminOS: NVIDIA displays supported={:#x} connected={:#x}",nvidia.displays.0,nvidia.displays.1).expect("serial failed");
-            writeln!(console, "AluminOS: NVIDIA RM objects=18 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset={:#x} vram-bytes={}",nvidia.vram.0,nvidia.vram.1).expect("serial failed");
+            writeln!(console, "AluminOS: NVIDIA RM objects={} alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset={:#x} vram-bytes={}",18+nvidia.windows.len()*3,nvidia.vram.0,nvidia.vram.1).expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA channel=alloc-free-verified class=c56f ce=c7b5 engine=copy2 schedule=enable-submit-disable token={:#x} method-bytes={}",nvidia.channel.0,nvidia.channel.1).expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA MSI source=gpu-leaf-trigger delivered=2 masked=verified ack-rearm=verified disabled=verified").expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA recovery fault=unmapped-input va=0x300000 mmu-events=1 fence-timeout=verified polls={} elapsed-ns={} buffers=unchanged vram=unchanged channel=recreated retry=copy-fence-irq-verified",nvidia.fault_wait.0,nvidia.fault_wait.1).expect("serial failed");

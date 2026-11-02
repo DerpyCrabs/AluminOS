@@ -263,3 +263,27 @@ fn nvidia_display_mode_policy_uses_advertised_preference_and_link_limit() {
     edid.detailed.push(low);edid.digital=false;assert!(display::Raster::select(&edid,&caps).is_err());
     edid.digital=true;caps.signal=Signal::DisplayPort;assert!(display::Raster::select(&edid,&caps).is_err());
 }
+#[test]
+fn nvidia_display_surface_has_aligned_pitch_and_bounded_pixels() {
+    let s=display::Surface::new(257,129).unwrap();
+    assert_eq!((s.pitch,s.bytes),(1088,143360));
+    let mut bytes=vec![0xa5;s.bytes];s.paint(&mut bytes).unwrap();
+    let pixel=|x:usize,y:usize|u32::from_le_bytes(bytes[y*s.pitch as usize+x*4..y*s.pitch as usize+x*4+4].try_into().unwrap());
+    for (x,y) in [(0,64),(256,64),(128,0),(128,128)] {assert_eq!(pixel(x,y),0xffffffff);}
+    assert_eq!(pixel(1,1),0xffd84040);assert_eq!(pixel(255,1),0xff40c060);
+    assert_eq!(pixel(1,127),0xff4070d8);assert_eq!(pixel(255,127),0xffe0c040);
+    for row in bytes[..s.pitch as usize*129].chunks_exact(s.pitch as usize) {assert!(row[257*4..].iter().all(|b|*b==0));}
+    assert!(bytes[s.pitch as usize*129..].iter().all(|b|*b==0));
+    assert!(s.paint(&mut bytes[..100]).is_err());
+    let methods=s.methods(0xc2000003).unwrap();
+    assert_eq!(methods,[(0x224,257|(129<<16)),(0x228,0),(0x230,17),(0x22c,0xcf),(0x240,0xc2000003),(0x260,0),(0x308,0)]);
+    for (w,h) in [(0,1),(1,0),(8193,1),(1,u32::MAX)] {assert!(display::Surface::new(w,h).is_err());}
+    assert!(s.methods(0).is_err());
+    for window in [0,7,31] {
+        let p=display::window_channel(3,window).unwrap();assert_eq!(u32::from_le_bytes(p[..4].try_into().unwrap()),window);
+        let p=display::window_pushbuffer(0x12345000,window).unwrap();
+        assert_eq!(u32::from_le_bytes(p[28..32].try_into().unwrap()),0xc67e);
+        assert_eq!(u32::from_le_bytes(p[32..36].try_into().unwrap()),window);
+    }
+    assert!(display::window_channel(3,32).is_err());assert!(display::window_pushbuffer(4096,32).is_err());
+}

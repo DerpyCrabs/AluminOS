@@ -326,6 +326,34 @@ def validate_display_rasters(lines):
         raise RuntimeError('Missing raster for connected output')
 
 
+def validate_display_windows(lines):
+    rasters = {}
+    for line in lines:
+        if line.startswith('AluminOS: NVIDIA raster '):
+            fields = dict(part.split('=', 1) for part in line.split()[3:])
+            rasters[int(fields['id'], 16)] = tuple(int(n) for n in fields['mode'].split('x'))
+    seen, used = set(), set()
+    for line in lines:
+        if not line.startswith('AluminOS: NVIDIA window '):
+            continue
+        m = re.fullmatch(r'AluminOS: NVIDIA window id=(0x[0-9a-f]+) window=([0-9]+) '
+                         r'size=([0-9]+)x([0-9]+) pitch=([0-9]+) bytes=([0-9]+) '
+                         r'format=argb8888 memory=owned-coherent-ram assembly=readback-verified active=false', line)
+        if m is None:
+            raise RuntimeError('Invalid scanout window evidence')
+        display = int(m[1], 16)
+        window, width, height, pitch, size = (int(m[i]) for i in range(2, 7))
+        if display not in rasters or display in seen or window in used or window >= 32:
+            raise RuntimeError('Invalid or duplicate scanout window')
+        if (width, height) != rasters[display] or pitch != (width * 4 + 63) & ~63 or size != (pitch * height + 4095) & ~4095:
+            raise RuntimeError('Scanout surface does not match the selected mode')
+        seen.add(display)
+        used.add(window)
+    if seen != set(rasters):
+        raise RuntimeError('Missing scanout window')
+    return len(seen)
+
+
 def validate_native_result(code, serial):
     lines = serial.splitlines()
     required = ['AluminOS: LAUNCH contract=verified',
@@ -354,12 +382,15 @@ def validate_native_result(code, serial):
     validate_display_inventory(lines)
     validate_display_engine(lines)
     validate_display_rasters(lines)
-    memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=18 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified '
+    window_count = validate_display_windows(lines)
+    memory = [re.fullmatch(r'AluminOS: NVIDIA RM objects=([0-9]+) alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified '
                           r'pramin=64k-two-patterns vram-offset=(0x[0-9a-f]+) vram-bytes=([0-9]+)', line)
               for line in lines if line.startswith('AluminOS: NVIDIA RM ')]
     if len(memory) != 1 or memory[0] is None:
         raise RuntimeError('Missing native RM/VRAM lifecycle evidence')
-    offset, size = int(memory[0][1], 16), int(memory[0][2])
+    if int(memory[0][1]) != 18 + 3 * window_count:
+        raise RuntimeError("Incomplete RM display window lifecycle")
+    offset, size = int(memory[0][2], 16), int(memory[0][3])
     if offset == 0 or offset & 65535 or size < 131072:
         raise RuntimeError('Invalid native VRAM allocation extent')
     channels = [re.fullmatch(r'AluminOS: NVIDIA channel=alloc-free-verified class=c56f ce=c7b5 engine=copy2 '
@@ -474,7 +505,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, eighteen RM objects allocated/freed, C67D consumption of an owned coherent RAM pushbuffer and two UPDATE completions through an owned instance table and guarded notifier RAM, dynamic display discovery and raw EDID checksum/timing decoding, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
+            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, base and per-window RM objects allocated/freed, C67D consumption of an owned coherent RAM pushbuffer and two UPDATE completions through an owned instance table and guarded notifier RAM, dynamic display discovery and raw EDID checksum/timing decoding, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 
 

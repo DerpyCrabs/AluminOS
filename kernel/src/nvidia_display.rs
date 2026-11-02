@@ -210,3 +210,39 @@ impl Raster {
             (0x22d0+base,0),(0x2364+base,0)])
     }
 }
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Surface {pub width:u32,pub height:u32,pub pitch:u32,pub bytes:usize}
+impl Surface {
+    pub fn new(width:u32,height:u32)->Result<Self,Error> {
+        if width==0 || height==0 || width>8192 || height>8192 {return Err(Error::Resources);}
+        let pitch=(width*4+63)&!63;
+        if pitch/64>8191 {return Err(Error::Resources);}
+        let bytes=((u64::from(pitch)*u64::from(height)+4095)&!4095) as usize;
+        Ok(Self {width,height,pitch,bytes})
+    }
+    pub fn paint(self,out:&mut [u8])->Result<(),Error> {
+        if out.len()!=self.bytes {return Err(Error::Length);}
+        out.fill(0);
+        for y in 0..self.height {for x in 0..self.width {
+            let color:u32=if x==0 || y==0 || x+1==self.width || y+1==self.height {0xffffffff}
+                else {match (x>=self.width/2,y>=self.height/2) {(false,false)=>0xffd84040,(true,false)=>0xff40c060,(false,true)=>0xff4070d8,(true,true)=>0xffe0c040}};
+            let at=(y*self.pitch+x*4) as usize;out[at..at+4].copy_from_slice(&color.to_le_bytes());
+        }}
+        Ok(())
+    }
+    pub fn methods(self,context:u32)->Result<[(u32,u32);7],Error> {
+        if context==0 {return Err(Error::Identity);}
+        Ok([(0x224,self.width|(self.height<<16)),(0x228,0),(0x230,self.pitch/64),
+            (0x22c,0xcf),(0x240,context),(0x260,0),(0x308,0)])
+    }
+}
+pub fn window_channel(context:u32,window:u32)->Result<[u8;40],Error> {
+    if window>=32 {return Err(Error::Resources);}
+    let mut p=core_channel(context)?;p[..4].copy_from_slice(&window.to_le_bytes());Ok(p)
+}
+pub fn window_pushbuffer(address:u64,window:u32)->Result<[u8;56],Error> {
+    if window>=32 {return Err(Error::Resources);}
+    let mut p=core_pushbuffer(address)?;p[28..32].copy_from_slice(&0xc67eu32.to_le_bytes());
+    p[32..36].copy_from_slice(&window.to_le_bytes());Ok(p)
+}
