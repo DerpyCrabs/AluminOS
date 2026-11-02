@@ -209,7 +209,7 @@ def validate_native_esp(esp, root):
 def validate_native_result(code, serial):
     lines = serial.splitlines()
     required = ['AluminOS: LAUNCH contract=verified',
-                'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified',
+                'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified firmware=booter-upload-verified',
                 'AluminOS: TEST PASS']
     if code != 33 or any(lines.count(line) != 1 for line in required) or 'AluminOS: TEST FAIL' in lines:
         raise RuntimeError(f'Native A2000 probe failed (exit {code}); inspect serial.log')
@@ -318,7 +318,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write with CPU validation after FLR. See outcome.json for pass/fail; IRQ, GSP, VRAM and copy engine are not tested.\n' if native_probe else
+            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback. See outcome.json for pass/fail; firmware execution, IRQ, GSP, VRAM and copy engine are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 
 

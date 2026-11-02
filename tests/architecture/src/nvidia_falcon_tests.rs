@@ -71,3 +71,15 @@ fn falcon_wait_rejects_regressing_clock_and_stalled_clock_is_bounded() {
     assert_eq!(falcon::wait(&mut r,0x118,2,2),Err(HostError::Timeout));
     assert_eq!(r.samples.get(),100001);
 }
+
+#[test]
+fn falcon_secure_upload_keeps_virtual_code_offset_separate_from_local_offset() {
+    let mut r=Registers::new();
+    falcon::transfer_block(&mut r,0x120000,0x500,0x400,falcon::Transfer::SecureInstruction).unwrap();
+    assert_eq!(r.writes,[(0x110,0x1200),(0x128,0),(0x114,0x400),(0x11c,0x500),(0x118,0x614)]);
+    for (base,host,local) in [(0x120000,1,0),(0x120000,0,1),((1u64<<40)-256,256,0),(0x120000,0,0x1000000)] {
+        let mut r=Registers::new();
+        assert_eq!(falcon::transfer_block(&mut r,base,host,local,falcon::Transfer::ReadData),Err(HostError::Invalid));
+        assert!(r.writes.is_empty());
+    }
+}

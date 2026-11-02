@@ -62,17 +62,25 @@ pub(crate) fn configure(r:&mut impl Registers)->Result<()> {
     if r.read(0x600)?!=value || r.read(0x624)?&0x80==0 {return Err(HostError::Mapping);}
     Ok(())
 }
-/// One 256-byte DMEM transfer, serialized through completion. The caller owns
-/// the halted core and must supply a live admitted DMA buffer of this extent.
-pub(crate) fn transfer(r:&mut impl Registers,address:u64,to_host:bool)->Result<()> {
-    if address==0 || address&255!=0 || address.checked_add(256).is_none_or(|end|end>(1u64<<40)) {
+#[derive(Clone,Copy)]
+pub(crate) enum Transfer { ReadData, WriteData, SecureInstruction }
+/// One 256-byte transfer, serialized through completion. The caller owns the
+/// halted core and a live admitted DMA buffer covering base + host_offset.
+pub(crate) fn transfer_block(r:&mut impl Registers,address:u64,host_offset:u32,local_offset:u32,kind:Transfer)->Result<()> {
+    let end=address.checked_add(u64::from(host_offset)).and_then(|v|v.checked_add(256));
+    if address==0 || address&255!=0 || host_offset&255!=0 || local_offset&255!=0
+        || local_offset>0x00ffff00 || end.is_none_or(|end|end>(1u64<<40)) {
         return Err(HostError::Invalid);
     }
     wait(r,0x118,3,2)?;
     r.write(0x110,(address>>8) as u32)?;
     r.write(0x128,(address>>40) as u32)?;
-    r.write(0x114,0)?;
-    r.write(0x11c,0)?;
-    r.write(0x118,0x600|if to_host {0x20} else {0})?;
+    r.write(0x114,local_offset)?;
+    r.write(0x11c,host_offset)?;
+    let command=match kind {Transfer::ReadData=>0x600,Transfer::WriteData=>0x620,Transfer::SecureInstruction=>0x614};
+    r.write(0x118,command)?;
     wait(r,0x118,3,2)
+}
+pub(crate) fn transfer(r:&mut impl Registers,address:u64,to_host:bool)->Result<()> {
+    transfer_block(r,address,0,0,if to_host {Transfer::WriteData} else {Transfer::ReadData})
 }

@@ -1,5 +1,6 @@
 use std::{env, fs, path::PathBuf};
 fn main() {
+    nvidia_firmware();
     derp_assets();
     derp_library();
     let cxx = env::var_os("CARGO_FEATURE_TEST_CXX").is_some();
@@ -278,4 +279,22 @@ fn derp_library(){
         assert!(command.arg(&output).status().expect("native library authentication").success(),"native library bundle rejected");
     }
     println!("cargo:rustc-env=ALUMINOS_DERP_LIBRARY_TABLE={}",output.display());
+}
+
+fn nvidia_firmware() {
+    if env::var_os("CARGO_FEATURE_TEST_NVIDIA").is_none() {return;}
+    let input="/usr/lib/firmware/nvidia/ga106/gsp/booter_load-535.113.01.bin.zst";
+    println!("cargo:rerun-if-changed={input}");
+    let bytes=std::process::Command::new("zstd").args(["-dc",input]).output().expect("NVIDIA firmware decompressor");
+    assert!(bytes.status.success(),"NVIDIA 535.113.01 GA106 booter is required");
+    let output=PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("nvidia-booter-load.bin");
+    fs::write(&output,bytes.stdout).expect("retain NVIDIA firmware input");
+    let hash=std::process::Command::new("sha256sum").arg(&output).output().expect("NVIDIA firmware hash");
+    assert!(hash.status.success());
+    assert_eq!(String::from_utf8(hash.stdout).unwrap().split_whitespace().next(),
+        Some("3ab46bf4c70d72e8fc89d98e6bdc9b83a61954a586629d26b8b5653a620237e0"),"NVIDIA firmware pin changed");
+    // Retain the binary's separate redistribution license with the build input.
+    let license="/usr/share/licenses/linux-firmware-nvidia/LICENCE.nvidia";
+    println!("cargo:rerun-if-changed={license}");
+    fs::copy(license,output.with_file_name("LICENCE.nvidia")).expect("NVIDIA firmware license");
 }

@@ -98,3 +98,6 @@ mod ux_trace;
 
 #[cfg(test)]
 mod nvidia_falcon_tests;
+
+#[cfg(test)]
+mod nvidia_firmware_tests;

@@ -19,3 +19,5 @@ limine-efi-sha256=8a7214bfd8b9a044b780f1e71b2752dc12ecc25c06b9cf39ac6a0a341c8022
 boot-vars=fresh-pinned-template
 gpu-option-rom=disabled
 boot-intervention=forbidden
+firmware-booter-load-version=535.113.01
+firmware-booter-load-sha256=3ab46bf4c70d72e8fc89d98e6bdc9b83a61954a586629d26b8b5653a620237e0

@@ -6,6 +6,8 @@ use aluminos_pci::Function;
 #[derive(Debug)]
 pub enum Error {
     Host(aluminos_acpi::host::HostError),
+    #[cfg(not(test))]
+    Firmware(crate::nvidia_firmware::Error),
     FalconConfig {source:aluminos_acpi::host::HostError,fbif:u32,ctl:u32,hwcfg2:u32},
     Data { address:u64, word:usize, expected:u32, observed:u32 },
 }
@@ -113,19 +115,7 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     let dma_address=buffer.address().get();
     domain.enable_bus_master().map_err(|_|HostError::Denied)?;
     drop(pmc);
-    let mut falcon=Falcon {bar:device.bar_window(0,0x840000,4096)?,host};
-    crate::nvidia_falcon::reset(&mut falcon)?;
-    drop(falcon);
-    let mut riscv=Falcon {bar:device.bar_window(0,0x841000,4096)?,host};
-    if riscv.bar.read32(0x668)?&0x10!=0 {
-        riscv.bar.write32(0x668,0)?;
-        crate::nvidia_falcon::wait(&mut riscv,0x668,0x11,1)?;
-    }
-    drop(riscv);
-    let mut falcon=Falcon {bar:device.bar_window(0,0x840000,4096)?,host};
-    if let Err(source)=crate::nvidia_falcon::configure(&mut falcon) {
-        return Err(Error::FalconConfig {source,fbif:falcon.bar.read32(0x600)?,ctl:falcon.bar.read32(0x624)?,hwcfg2:falcon.bar.read32(0xf4)?});
-    }
+    let mut falcon=prepare_falcon(&device,host)?;
     *stage=crate::pci_device::ClaimStage::DmaRead;
     crate::nvidia_falcon::transfer(&mut falcon,buffer.address().get(),false)?;
     for i in 0..64 {
@@ -154,6 +144,46 @@ pub fn initialize(host: &'static crate::acpi_host::BootstrapHost,
     }
     drop(cpu);
     device.enable_memory()?;
+    *stage=crate::pci_device::ClaimStage::FirmwarePrepare;
+    let firmware=crate::nvidia_firmware::embedded().map_err(Error::Firmware)?;
+    let mut fuses=device.bar_window(0,0x824000,4096)?;
+    let fuse_bits=fuses.read32(0x140+4*(firmware.ucode_id as usize-1))?;
+    drop(fuses);
+    let pages=frames.allocate((firmware.image.len() as u64).div_ceil(4096),1).map_err(|_|HostError::NoMemory)?;
+    let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
+    firmware.prepare(cpu.as_bytes_mut(),fuse_bits).map_err(Error::Firmware)?;
+    let patched=firmware.signature(fuse_bits).map_err(Error::Firmware)?;
+    let image=cpu.publish();
+    let control=device.bar_window(0,0,4096)?;
+    domain.enable_bus_master().map_err(|_|HostError::Denied)?;
+    drop(control);
+    let mut falcon=prepare_falcon(&device,host)?;
+    *stage=crate::pci_device::ClaimStage::FirmwareUpload;
+    for offset in (0..firmware.code_bytes).step_by(256) {
+        crate::nvidia_falcon::transfer_block(&mut falcon,image.address().get(),
+            (firmware.code_offset+offset) as u32,offset as u32,crate::nvidia_falcon::Transfer::SecureInstruction)?;
+    }
+    for offset in (0..firmware.data_bytes).step_by(256) {
+        crate::nvidia_falcon::transfer_block(&mut falcon,image.address().get(),
+            (firmware.data_offset+offset) as u32,offset as u32,crate::nvidia_falcon::Transfer::ReadData)?;
+    }
+    *stage=crate::pci_device::ClaimStage::FirmwareVerify;
+    for offset in (0..firmware.data_bytes).step_by(4) {
+        falcon.bar.write32(0x1c0,offset as u32)?;
+        let observed=falcon.bar.read32(0x1c4)?;
+        let source=firmware.data_offset+offset;
+        let bytes=if (firmware.signature_offset..firmware.signature_offset+384).contains(&source) {
+            &patched[source-firmware.signature_offset..source-firmware.signature_offset+4]
+        } else {&firmware.image[source..source+4]};
+        let expected=u32::from_le_bytes(bytes.try_into().unwrap());
+        if observed!=expected {return Err(Error::Data {address:image.address().get(),word:offset/4,expected,observed});}
+    }
+    drop(falcon);
+    device.nvidia_reset()?;
+    // SAFETY: exact requester FLR completed; firmware CPU was never started,
+    // and all DMA completed before reset. No stored address is resubmitted.
+    drop(unsafe {image.reclaim_quiesced()});
+    device.enable_memory()?;
     let mut pmc=device.bar_window(0,0,4096)?;
     if pmc.read32(0)?!=boot0 {return Err(HostError::Denied.into());}
     let command = device.config_read(4, Width::U16)?;
@@ -170,3 +200,24 @@ impl crate::nvidia_falcon::Registers for Falcon<'_> {
     fn now_ns(&self)->u64 {aluminos_acpi::host::Host::now_ns(self.host)}
 }
 pub(crate) fn pattern(index:u32)->u32 {index.wrapping_mul(0x9e3779b9)^0xa2005a5a}
+
+#[cfg(not(test))]
+fn prepare_falcon<'a>(device:&'a crate::pci_device::Device<'_>,host:&'a crate::acpi_host::BootstrapHost)->Result<Falcon<'a>,Error> {
+    use aluminos_acpi::host::HostError;
+    let mut falcon=Falcon {bar:device.bar_window(0,0x840000,4096)?,host};
+    crate::nvidia_falcon::reset(&mut falcon)?;
+    drop(falcon);
+    let mut riscv=Falcon {bar:device.bar_window(0,0x841000,4096)?,host};
+    let bcr=riscv.bar.read32(0x668)?;
+    if bcr==u32::MAX || bcr&0xffff0000==0xbadf0000 {return Err(HostError::Denied.into());}
+    if bcr&0x10!=0 {
+        riscv.bar.write32(0x668,0)?;
+        crate::nvidia_falcon::wait(&mut riscv,0x668,0x11,1)?;
+    }
+    drop(riscv);
+    let mut falcon=Falcon {bar:device.bar_window(0,0x840000,4096)?,host};
+    if let Err(source)=crate::nvidia_falcon::configure(&mut falcon) {
+        return Err(Error::FalconConfig {source,fbif:falcon.bar.read32(0x600)?,ctl:falcon.bar.read32(0x624)?,hwcfg2:falcon.bar.read32(0xf4)?});
+    }
+    Ok(falcon)
+}
