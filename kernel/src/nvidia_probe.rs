@@ -5,6 +5,9 @@ use aluminos_pci::Function;
 #[cfg(not(test))]
 #[path="nvidia_retained_shutdown.rs"]
 mod retained_shutdown;
+#[cfg(not(test))]
+#[path="nvidia_gr_context.rs"]
+mod gr_context;
 
 #[derive(Debug)]
 pub enum Error {
@@ -1091,7 +1094,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let root=cpu.address().get();
     crate::nvidia_gpu_vm::build(cpu.as_bytes_mut(),root,&mappings).map_err(|_|HostError::Invalid)?;
     let vm_tables=cpu.publish();
-    let mut gr_backing=alloc::vec::Vec::new();
+    let mut gr_contexts=alloc::vec::Vec::new();
     bind_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
         client,device_handle,vaspace_handle,root)?;
     let mut work_token=0;let mut copy_irq=0;let mut fault_events=0;let mut fault_wait=(0,0);let mut gr_completions=0;
@@ -1121,41 +1124,12 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
             // resources and is not the firmware allocation interface.
             let info=queue_control(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
                 client,subdevice_handle,0x20800a33,&[0;1664])?;
-            let mut context_mappings=mappings.to_vec();
-            let mut promote=[0u8;560];
-            promote[..4].copy_from_slice(&1u32.to_le_bytes());
-            promote[4..8].copy_from_slice(&client.to_le_bytes());
-            promote[12..16].copy_from_slice(&client.to_le_bytes());
-            promote[16..20].copy_from_slice(&channel.to_le_bytes());
-            let mut va=1u64<<32;let mut count=0usize;
-            // SDK FIFO property IDs -> PROMOTE_CTX buffer IDs. No optional
-            // preemption buffers: these native channels use WFI preemption.
-            for (property,id,initialize) in [(0,0,true),(16,2,true),(17,3,false),(18,4,false),
-                (19,5,false),(20,6,false),(23,9,false),(24,10,true)] {
-                let Some(requirement)=crate::nvidia_gr::requirement(&info,0,property).map_err(|_|HostError::Invalid)?
-                    else {continue;};
-                let bytes=requirement.allocation;let alignment=requirement.alignment;
-                let pages=frames.allocate(bytes/4096,alignment/4096).map_err(|_|HostError::NoMemory)?;
-                let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
-                cpu.as_bytes_mut().fill(0);let physical=cpu.address().get();
-                gr_backing.push(cpu.publish());
-                va=va.checked_add(alignment-1).ok_or(HostError::Invalid)?&!(alignment-1);
-                let end=va.checked_add(bytes).filter(|&end|end<=1<<38).ok_or(HostError::Invalid)?;
-                context_mappings.push(crate::nvidia_gpu_vm::Mapping {va,physical,bytes,
-                    aperture:crate::nvidia_gpu_vm::Aperture::CoherentRam});
-                let entry=crate::nvidia_gr::promote_entry(id,physical,va,requirement,initialize).map_err(|_|HostError::Invalid)?;
-                promote[48+count*32..80+count*32].copy_from_slice(&entry);
-                va=end;count+=1;
-            }
-            if count==0 {return Err(HostError::Invalid.into());}
-            promote[40..44].copy_from_slice(&(count as u32).to_le_bytes());
-            context_mappings.sort_by_key(|mapping|mapping.va);
-            let bytes=crate::nvidia_gpu_vm::table_bytes(&context_mappings).map_err(|_|HostError::Invalid)?;
-            let pages=frames.allocate((bytes/4096) as u64,1).map_err(|_|HostError::NoMemory)?;
-            let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
-            let context_root=cpu.address().get();
-            crate::nvidia_gpu_vm::build(cpu.as_bytes_mut(),context_root,&context_mappings).map_err(|_|HostError::Invalid)?;
-            gr_backing.push(cpu.publish());
+            let context=gr_context::Context::prepare(domain,frames,&info,0,&mappings,1<<32,1<<38)?;
+            let context_root=context.root();
+            let promote=context.promotion(client,channel)?;
+            // Keep the whole owner even after the channel is freed: firmware
+            // references are revoked only by the existing final unload/FLR.
+            gr_contexts.push(context);
             unset_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
                 client,device_handle,vaspace_handle)?;
             bind_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
@@ -1363,7 +1337,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
         drop(args_image.reclaim_quiesced());drop(load_image.reclaim_quiesced());
         drop(ucodes_image.reclaim_quiesced());drop(queues.reclaim_quiesced());
         drop(vm_tables.reclaim_quiesced());
-        for tables in gr_backing {drop(tables.reclaim_quiesced());}
+        for context in gr_contexts {context.reclaim_quiesced();}
         drop(channel_buffer.reclaim_quiesced());drop(method_buffer.reclaim_quiesced());
         drop(transfer_buffer.reclaim_quiesced());drop(display_commands.push.reclaim_quiesced());drop(display_notifier.reclaim_quiesced());drop(display_instance.reclaim_quiesced());
         drop(monitor.reclaim_quiesced());drop(rm_image.reclaim_quiesced());

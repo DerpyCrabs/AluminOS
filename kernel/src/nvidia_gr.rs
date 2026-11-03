@@ -86,3 +86,31 @@ pub fn compute_completion(class_engine:u32,address:u64,value:u32)->Result<[u32;1
     Ok([words[0],words[1],header(0x110,1)|(1<<13),0,
         words[2],words[3],words[4],words[5],words[6],words[7]])
 }
+
+/// A context allocation inside a caller-reserved GPU VA arena. The native
+/// owner supplies physical memory later; this plan conveys no DMA authority.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ContextRegion {
+    pub id:u16,pub initialize:bool,pub va:u64,pub requirement:Requirement,
+}
+/// WFI-preempted GR contexts need these firmware-described buffers. Validate
+/// the complete layout before allocating or publishing any physical backing.
+pub fn context_layout(info:&[u8],engine:usize,base:u64,limit:u64)
+    ->Result<[Option<ContextRegion>;8],Error> {
+    if base==0 || base&4095!=0 || limit&4095!=0 || base>=limit || limit>1<<40 {
+        return Err(Error::Address);
+    }
+    let mut result=[None;8];let mut va=base;let mut count=0;
+    // SDK FIFO property IDs -> PROMOTE_CTX buffer IDs. Optional preemption
+    // buffers are absent because these channels use WFI preemption.
+    for (slot,(property,id,initialize)) in [(0,0,true),(16,2,true),(17,3,false),
+        (18,4,false),(19,5,false),(20,6,false),(23,9,false),(24,10,true)].into_iter().enumerate() {
+        let Some(r)=requirement(info,engine,property)? else {continue;};
+        va=va.checked_add(r.alignment-1).ok_or(Error::Address)?&!(r.alignment-1);
+        let end=va.checked_add(r.allocation).filter(|&end|end<=limit).ok_or(Error::Address)?;
+        result[slot]=Some(ContextRegion {id,initialize,va,requirement:r});
+        va=end;count+=1;
+    }
+    if count==0 {return Err(Error::Address);}
+    Ok(result)
+}

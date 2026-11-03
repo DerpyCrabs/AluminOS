@@ -106,3 +106,30 @@ fn nvidia_compute_completion_orders_shader_idle_before_flushed_release() {
     assert!(gr::compute_completion(0xc797,4,1).is_err());
     assert!(gr::compute_completion(0xc7c0,1<<40,1).is_err());
 }
+
+#[test]
+fn nvidia_gr_context_layout_reserves_aligned_nonoverlapping_firmware_storage() {
+    let mut info=[0u8;1664];
+    for (property,size,alignment) in [(0,8193u32,4096u32),(16,4096,65536),(24,8192,4096)] {
+        let offset=(3*26+property)*8;
+        info[offset..offset+4].copy_from_slice(&size.to_le_bytes());
+        info[offset+4..offset+8].copy_from_slice(&alignment.to_le_bytes());
+    }
+    let regions=gr::context_layout(&info,3,0x10001000,0x10020000).unwrap();
+    let regions:Vec<_>=regions.into_iter().flatten().collect();
+    assert_eq!(regions.iter().map(|r|(r.id,r.initialize,r.va,r.requirement.allocation)).collect::<Vec<_>>(),
+        [(0,true,0x10001000,12288),(2,true,0x10010000,4096),(10,true,0x10011000,8192)]);
+    assert!(gr::context_layout(&info,0,0x10001000,0x10020000).is_err());
+    assert!(gr::context_layout(&info,8,0x10001000,0x10020000).is_err());
+    assert!(gr::context_layout(&info[..1663],3,0x10001000,0x10020000).is_err());
+    // Last page exactly fits; one page less must fail the entire plan.
+    assert!(gr::context_layout(&info,3,0x10001000,0x10013000).is_ok());
+    assert!(gr::context_layout(&info,3,0x10001000,0x10012000).is_err());
+    for (base,limit) in [(0,4096),(4097,8192),(4096,8193),(8192,4096),
+        (4096,(1<<40)+4096),((1<<40)-4096,1<<40),(u64::MAX-4095,u64::MAX)] {
+        assert!(gr::context_layout(&info,3,base,limit).is_err());
+    }
+    // A malformed later requirement cannot yield a partial allocation plan.
+    info[(3*26+24)*8+4..(3*26+24)*8+8].copy_from_slice(&3u32.to_le_bytes());
+    assert!(gr::context_layout(&info,3,0x10001000,0x10020000).is_err());
+}
