@@ -79,3 +79,36 @@ fn publication_identity_survives_motion_but_not_replacement_or_view_change() {
     replacement.bytes_mut().copy_from_slice(image.bytes());
     assert!(!image.same_publication(&replacement.freeze().unwrap()));
 }
+
+#[test]
+fn cached_publication_does_not_pin_producer_pixels_or_match_republication() {
+    let original = image();
+    let publication = original.publication();
+    assert!(publication.matches(&original));
+    assert!(publication.image().unwrap().same_publication(&original));
+    let mut frame = original.try_into_frame().expect("cache metadata must not retain readers");
+    assert!(publication.image().is_none());
+    frame.bytes_mut()[0] = 42;
+    let next = frame.freeze().unwrap();
+    assert!(!publication.matches(&next));
+    assert!(publication.image().is_none());
+    let next_publication = next.publication();
+    drop(next);
+    assert!(next_publication.image().is_none());
+}
+
+#[test]
+fn cached_region_recovers_exact_view_only_while_pixels_remain_owned() {
+    let original = image();
+    let view = original.region(2, 3, 4, 2).unwrap();
+    let publication = view.publication();
+    drop(view);
+    let recovered = publication.image().unwrap();
+    assert!(publication.matches(&recovered));
+    assert!(recovered.same_publication(&original.region(2, 3, 4, 2).unwrap()));
+    assert!(!publication.matches(&original));
+    drop(recovered);
+    let frame = original.try_into_frame().unwrap();
+    assert!(publication.image().is_none());
+    drop(frame);
+}

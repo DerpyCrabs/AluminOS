@@ -7,7 +7,7 @@ pub mod surface;
 pub mod composition;
 pub use surface::{SurfaceError, SurfaceId, SurfacePool};
 
-use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
+use alloc::{collections::BTreeMap, sync::{Arc, Weak}, vec::Vec};
 
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -353,7 +353,31 @@ pub struct Image {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ImageRegion { offset: usize, width: u32, height: u32, length: usize }
 
+/// A publication identity for a GPU texture cache. Keeps only allocation
+/// metadata alive, not pixel storage or an exclusive writer's read lease.
+/// A new publication after thawing never matches, even at the same address.
+#[derive(Clone, Debug)]
+pub struct ImagePublication {
+    frame: Weak<Frame>,
+    opaque: bool,
+    region: Option<ImageRegion>,
+}
+
+impl ImagePublication {
+    pub fn matches(&self, image: &Image) -> bool {
+        self.frame.ptr_eq(&Arc::downgrade(&image.frame)) && self.region == image.region
+    }
+    /// Recover the old pixels only if another reader still owns them. This
+    /// permits exact damage comparison without keeping a producer buffer busy.
+    pub fn image(&self) -> Option<Image> {
+        self.frame.upgrade().map(|frame| Image { frame, opaque: self.opaque, region: self.region })
+    }
+}
+
 impl Image {
+    pub fn publication(&self) -> ImagePublication {
+        ImagePublication { frame: Arc::downgrade(&self.frame), opaque: self.opaque, region: self.region }
+    }
     /// Same immutable publication and view, without reading pixel storage.
     /// Retaining either Image keeps the identity alive; thawing requires all
     /// readers to retire, so a later mutable publication cannot match it.

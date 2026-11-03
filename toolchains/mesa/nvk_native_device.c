@@ -1,9 +1,77 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native.h"
+#include "nvk_native_texture.h"
 #include "nvk_device.h"
 #include "nvk_entrypoints.h"
 #include <stdio.h>
 #include <string.h>
+
+static bool texture_qualification(VkDevice device, VkQueue queue,
+   const VkPhysicalDeviceMemoryProperties *heaps, VkCommandPool pool, VkBuffer readback, void *mapped)
+{
+   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   struct aluminos_nvk_texture texture = {0};
+   uint32_t pixels[16 * 16];
+   for (unsigned i = 0; i < 256; i++) pixels[i] = 0xff301020u + i;
+   if (aluminos_nvk_texture_create(device, heaps, 16, 16, VK_FORMAT_R8G8B8A8_UNORM, &texture) != VK_SUCCESS)
+      return false;
+   bool ok = false;
+   VkFence fence = VK_NULL_HANDLE;
+   VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+   if (vk->CreateFence(device, &fence_info, NULL, &fence) != VK_SUCCESS) goto finish;
+   uint64_t total = 0;
+   for (unsigned step = 0; step < 3; step++) {
+      VkCommandBuffer cmd;
+      VkCommandBufferAllocateInfo allocation = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+      if (vk->AllocateCommandBuffers(device, &allocation, &cmd) != VK_SUCCESS) goto finish;
+      VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+      if (vk->BeginCommandBuffer(cmd, &begin) != VK_SUCCESS) goto finish;
+      struct aluminos_nvk_texture_rect rect = step ?
+         (struct aluminos_nvk_texture_rect){3, 5, 4, 2} : (struct aluminos_nvk_texture_rect){0, 0, 16, 16};
+      if (step == 1) for (unsigned y = 5; y < 7; y++)
+         for (unsigned x = 3; x < 7; x++) pixels[y * 16 + x] = 0xff123456;
+      uint64_t copied = 0;
+      if (aluminos_nvk_texture_upload(device, cmd, &texture, pixels, sizeof(pixels), 64,
+          &rect, step == 2 ? 0 : 1, &copied) != VK_SUCCESS || copied != (step == 0 ? 1024 : step == 1 ? 32 : 0))
+         goto finish;
+      total += copied;
+      VkImageMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_SHADER_READ_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = texture.image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1} };
+      vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &barrier);
+      VkBufferImageCopy copy = { .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .imageExtent = {16, 16, 1} };
+      vk->CmdCopyImageToBuffer(cmd, texture.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+      barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                             0, 0, NULL, 0, NULL, 1, &barrier);
+      VkMemoryBarrier host = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+      vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &host, 0, NULL, 0, NULL);
+      if (vk->EndCommandBuffer(cmd) != VK_SUCCESS || vk->ResetFences(device, 1, &fence) != VK_SUCCESS) goto finish;
+      VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd };
+      if (vk->QueueSubmit(queue, 1, &submit, fence) != VK_SUCCESS ||
+          vk->WaitForFences(device, 1, &fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) goto finish;
+      if (memcmp(mapped, pixels, sizeof(pixels))) goto finish;
+      vk->FreeCommandBuffers(device, pool, 1, &cmd);
+   }
+   fprintf(stderr, "AluminOS: MESA texture retained=1 updates=3 upload-bytes=%llu pixels=verified\n",
+           (unsigned long long)total);
+   ok = true;
+finish:
+   if (fence) vk->DestroyFence(device, fence, NULL);
+   aluminos_nvk_texture_destroy(device, &texture);
+   return ok;
+}
 
 bool aluminos_nvk_device_qualification(VkPhysicalDevice physical,
                                       const VkPhysicalDeviceMemoryProperties *heaps,
@@ -94,6 +162,7 @@ bool aluminos_nvk_device_qualification(VkPhysicalDevice physical,
          ok = false; break;
       }
    }
+   if (ok) ok = texture_qualification(device, queue, heaps, pool, buffers[1], mapped);
    if (ok) ok = aluminos_nvk_render_qualification(device, queue, heaps, generation);
 finish:
    /* The native queue is synchronous: QueueSubmit returns after completion or

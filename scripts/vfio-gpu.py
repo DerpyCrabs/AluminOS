@@ -597,6 +597,13 @@ def validate_mesa_result(code, serial):
     for i in range(2):
         if not lines.index(frontend[i]) < lines.index(renders[i]) < lines.index(devices[i]):
             raise RuntimeError('Vulkan render/device lifetime order mismatch')
+    texture = 'AluminOS: MESA texture retained=1 updates=3 upload-bytes=1056 pixels=verified'
+    textures = [index for index, line in enumerate(lines) if line.startswith('AluminOS: MESA texture ')]
+    if len(textures) != 2 or any(lines[index] != texture for index in textures):
+        raise RuntimeError('Missing retained Vulkan texture damage verification')
+    for i, index in enumerate(textures):
+        if not lines.index(frontend[i]) < index < lines.index(renders[i]):
+            raise RuntimeError('Vulkan texture/device lifetime order mismatch')
     presentations = [line for line in lines if line.startswith('AluminOS: MESA Vulkan present ')]
     if len(presentations) != 2:
         raise RuntimeError('Missing Vulkan scanout presentations')
