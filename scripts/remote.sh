@@ -35,6 +35,7 @@ case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;;
 if [[ -n "$runner_override" ]]; then
     if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == mind ]]; then :
+    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$image_case" == cxx && "${ALUMINOS_MESA_BUILD:-}" == 1 && "$action" == run ]]; then :
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
@@ -86,7 +87,8 @@ run_one() {
         aarch64) runner=spark-3 ;;
         x86_64)
             # The authenticated cross-compiler SDK is ARM-hosted. Only a
-            # build may use it; x86 tests and guests execute on mind.
+            # build may use it by default; the explicit Mesa CXX compiler
+            # qualification can use the existing Spark TCG profile (no GPU).
             if [[ "$action" == build ]]; then runner=spark-2; else runner=mind; fi ;;
     esac
     if [[ -n "$runner_override" ]]; then runner=$runner_override; fi
@@ -138,7 +140,7 @@ if [[ "$2" == vfio || "$2" == vfio-setup ]]; then
 fi
 cargo_command=(cargo +nightly-2026-10-26)
 export RUST_BACKTRACE=1
-if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) ]]; then
+if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) && !( "$2" == run && "${5:-}" == cxx && "${ALUMINOS_MESA_BUILD:-}" == 1 && "$(hostname)" == spark-a862 ) ]]; then
     [[ "$(uname -m)" == x86_64 && "$(hostname)" == lunarempire ]] || { echo 'x86 execution requires mind' >&2; exit 2; }
     export CARGO_HOME="$HOME/Projects/AluminOS-mind/target/cargo-home"
     unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH

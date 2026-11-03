@@ -8,7 +8,7 @@ path = "lib.rs"
 proc-macro = true
 [dependencies]
 compiler_proc = { package = "aluminos-mesa-native-compiler-proc", path = "../compiler-proc" }
-syn = { version = "=2.0.87", features = ["full", "visit-mut"] }
-quote = "=1.0.35"
-proc-macro2 = "=1.0.86"
-unicode-ident = "=1.0.12"
+syn = { version = "=2.0.119", features = ["full", "visit-mut"] }
+quote = "=1.0.47"
+proc-macro2 = "=1.0.107"
+unicode-ident = "=1.0.27"

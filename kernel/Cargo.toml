@@ -70,6 +70,7 @@ test-input = ["test-display"]
 test-threads = ["test-display", "dep:aluminos-scheduler"]
 test-text = ["test-input", "dep:aluminos-font"]
 test-network = ["test-display", "dep:aluminos-network", "dep:aluminos-tls"]
+test-mesa = ["test-cxx", "dep:aluminos-mesa-native-nak", "dep:aluminos-mesa-native-bindings"]
 test-cxx = ["test-network", "dep:aluminos-native-services", "dep:aluminos-scheduler", "dep:aluminos-libc-native-runtime"]
 test-mapping-benchmark = ["test-browser-google"]
 test-memory-compare = ["test-mapping-benchmark"]
@@ -136,3 +137,6 @@ aluminos-executor = { path = "../services/executor", optional = true }
 
 aluminos-derp = { path = "../apps/derp", optional = true }
 aluminos-derp-desktop = { path = "../personality/derp-desktop", optional = true }
+
+aluminos-mesa-native-nak = { path = "../toolchains/mesa/native/nak", optional = true }
+aluminos-mesa-native-bindings = { path = "../toolchains/mesa/native/bindings", optional = true }

@@ -150,10 +150,10 @@ fn limine(root: &Path, arch: Arch) -> Result<PathBuf> {
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
     match env::var("ALUMINOS_MESA_BUILD").ok().as_deref() {
         None | Some("0") => {},
-        Some("1") if arch == Arch::X86_64 && case == ImageCase::Nvidia => {
+        Some("1") if arch == Arch::X86_64 && matches!(case, ImageCase::Nvidia | ImageCase::Cxx) => {
             checked(Command::new("python3").args(["-B", "toolchains/mesa/build_target.py", "--work", "target/mesa"]).current_dir(root))?;
         },
-        _ => return Err("Mesa target build requires explicit x86_64 nvidia build and selector 0 or 1".into()),
+        _ => return Err("Mesa target build requires explicit x86_64 nvidia or cxx build and selector 0 or 1".into()),
     }
     let variant = case.id();
     let output = invocation.join("build").join(arch.name()).join(variant);
@@ -248,6 +248,10 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         cmd.args(["--features","test-x86-smp-memory-negative"]);
     }
     if case == ImageCase::Cxx {
+        if env::var("ALUMINOS_MESA_BUILD").as_deref() == Ok("1") {
+            cmd.args(["--features", "test-mesa"])
+                .env("ALUMINOS_MESA_WORK", root.join("target/mesa"));
+        }
         cmd.env("ALUMINOS_CXX_INPUTS", inputs.join("cxx-inputs"));
     }
     if case.is_browser() {
@@ -815,8 +819,10 @@ fn boot(
     }
     drop(https_fixture);
     if case == ImageCase::Cxx {
-        let result = Command::new("python3").arg(root.join("scripts/test-cxx.py"))
-            .arg(logs.join("serial.log")).output()?;
+        let mut parser = Command::new("python3");
+        parser.arg(root.join("scripts/test-cxx.py")).arg(logs.join("serial.log"));
+        if env::var("ALUMINOS_MESA_BUILD").as_deref() == Ok("1") { parser.arg("--mesa"); }
+        let result = parser.output()?;
         fs::write(logs.join("cxx-parser.stdout"), &result.stdout)?;
         fs::write(logs.join("cxx-parser.stderr"), &result.stderr)?;
         if !result.status.success() { verdict = Err("invalid native CXX evidence; see cxx-parser.stderr".into()); }

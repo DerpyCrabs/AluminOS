@@ -149,6 +149,8 @@ dependencies = [
  "aluminos-libc-native-runtime",
  "aluminos-libc-thread-runtime",
  "aluminos-memory",
+ "aluminos-mesa-native-bindings",
+ "aluminos-mesa-native-nak",
  "aluminos-native-services",
  "aluminos-net",
  "aluminos-network",
@@ -183,6 +185,76 @@ name = "aluminos-memory"
 version = "0.1.0"
 dependencies = [
  "spin 0.12.3",
+]
+
+[[package]]
+name = "aluminos-mesa-native-bindings"
+version = "0.0.0"
+dependencies = [
+ "aluminos-mesa-native-compiler",
+]
+
+[[package]]
+name = "aluminos-mesa-native-bitview"
+version = "0.0.0"
+
+[[package]]
+name = "aluminos-mesa-native-compiler"
+version = "0.0.0"
+dependencies = [
+ "hashbrown",
+]
+
+[[package]]
+name = "aluminos-mesa-native-compiler-proc"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "unicode-ident",
+]
+
+[[package]]
+name = "aluminos-mesa-native-hash"
+version = "0.0.0"
+dependencies = [
+ "hashbrown",
+ "rustc-hash",
+]
+
+[[package]]
+name = "aluminos-mesa-native-headers"
+version = "0.0.0"
+
+[[package]]
+name = "aluminos-mesa-native-ir-proc"
+version = "0.0.0"
+dependencies = [
+ "aluminos-mesa-native-compiler-proc",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "unicode-ident",
+]
+
+[[package]]
+name = "aluminos-mesa-native-latencies"
+version = "0.0.0"
+
+[[package]]
+name = "aluminos-mesa-native-nak"
+version = "0.0.0"
+dependencies = [
+ "aluminos-mesa-native-bindings",
+ "aluminos-mesa-native-bitview",
+ "aluminos-mesa-native-compiler",
+ "aluminos-mesa-native-hash",
+ "aluminos-mesa-native-headers",
+ "aluminos-mesa-native-ir-proc",
+ "aluminos-mesa-native-latencies",
+ "hashbrown",
+ "paste",
 ]
 
 [[package]]
@@ -800,6 +872,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "paste"
+version = "1.0.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de3145af08024dea9fa9914f381a17b8fc6034dfb00f3a84013f7ff43f29ed4c"
+
+[[package]]
 name = "pem"
 version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -965,6 +1043,12 @@ dependencies = [
  "subtle",
  "zeroize",
 ]
+
+[[package]]
+name = "rustc-hash"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357703d41365b4b27c590e3ed91eabb1b663f07c4c084095e60cbed4362dff0d"
 
 [[package]]
 name = "rustc_version"

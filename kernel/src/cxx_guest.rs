@@ -79,7 +79,7 @@ fn fatal() -> ! {
     match services() { Some(s) => board::exit(false, s.psci), None => arch::halt() }
 }
 extern "C" fn early_fatal() -> ! { fatal() }
-fn output(bytes: &[u8]) {
+pub(crate) fn output(bytes: &[u8]) {
     if !context_ok() { fatal(); }
     let mut failed = false;
     if !with_console(|c| {
@@ -251,6 +251,8 @@ pub unsafe fn run(
                 || unsafe { aluminos_libc_publish_initial_tls_v1(tcb as *mut c_void, canary) } != 0 { fatal(); }
             stage("constructors");
             require(unsafe { runtime.initialize(preinit, init) });
+            #[cfg(feature="test-mesa")]
+            crate::mesa_guest::run(scheduler);
             stage("entry");
             let result = unsafe { aluminos_native_entry_v1() };
             stage("fini");

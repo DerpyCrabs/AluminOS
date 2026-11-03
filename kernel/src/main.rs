@@ -7,6 +7,8 @@ compile_error!("component recovery requires -Cpanic=unwind and rebuilt core/allo
 
 extern crate alloc;
 use core::fmt::Write;
+#[cfg(feature="test-mesa")]
+mod mesa_guest;
 mod boot_memory;
 #[cfg(feature="test-block")]
 mod block_guest;
