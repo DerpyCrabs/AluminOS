@@ -1119,3 +1119,32 @@ Stable 60 FPS remains unmet; this establishes interrupt integration, not a
 claimed overall speedup. Reproduce with the same flags and `compositor-irq-fat`;
 raw data is in
 `target/remote-evidence/mind/run.O44mG14u/logs/run-1793682339813364798-214134/`.
+
+Retained window updates now request `WRITE_AWAKEN`, preserving interval-one,
+non-tearing presentation. The shared MSI route enables the firmware-reported CE
+notification and display stall vectors. Display acknowledgement clears only the
+owned window's AWAKEN bit, then its interrupt-tree leaf; notifier state and a
+new timestamp still gate front-buffer reuse. IRQs remain wake hints, with the
+4 ms fallback retained. Other display causes and orderly teardown need further
+service work. Tests cover vector validation, exact notifier-mode encoding,
+register ordering, foreign-window preservation and acknowledgement failure.
+
+A2000 reports display vector 154 in the UVM-shared subtree, with DEFAULT empty.
+The decoder therefore validates display membership in the returned subtree map
+instead of assuming a category or hardcoding the vector. Failed bring-up runs
+`mind/run.1PuuRc6x`, `mind/run.mtxYXPWi` and `mind/run.OmyTJ2Ah` are retained;
+the last contains the precise table diagnostic. Early browser logging was not
+available, so table rejection now carries bounded structured error context.
+
+Build `spark-2/run.vndvnmgh`, host tests `mind/run.HYR5R3Wh`, and both 180-second
+hardware cycles `mind/run.HE2EsiJF` passed. Both traces are complete (zero missing
+or dropped events), with CE delivery and owned display AWAKEN observed. The
+shared MSI count does not independently attribute each delivery to display.
+The user supplied a physical photo of Ladybird and confirmed animated window
+movement on at least one monitor during this run; both screens had previously
+been confirmed. Active presentations were 1005/946 over 30 seconds; interval
+p99 was 38.719/39.446 ms, GPU delta p99 33.333 ms, and input poll-to-observed
+scanout p99 60.923/59.172 ms. Stable 60 FPS remains unmet; no overall speedup
+is claimed. Reproduce with the same animation/drag/pinning flags and
+`display-awaken-shared-fat`. Raw evidence:
+`target/remote-evidence/mind/run.HE2EsiJF/logs/run-1793683801976632855-218826/`.

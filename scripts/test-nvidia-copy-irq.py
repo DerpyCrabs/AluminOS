@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 root=Path(__file__).resolve().parents[1]
 s=(root/'kernel/src/nvidia_probe.rs').read_text()
-a=s.index('struct RetainedCopyIrq {')
+a=s.index('struct RetainedOutputIrq {')
 code=s[a:s.index('#[cfg(not(test))]\nstruct RetainedCopy {',a)].replace('#[cfg(not(test))]','')
 fixture=r'''
 #![allow(dead_code)]
@@ -20,13 +20,13 @@ mod pci_device {
  pub struct Binding;impl Binding{pub fn count(&self)->u64{1}}
  pub struct MsiRoute{pub binding:Binding}
  pub struct Device<'a>(pub std::marker::PhantomData<&'a ()>);
- pub struct Regs;
+ pub struct Regs(usize);
  impl Regs {
-  pub fn read32(&self,a:usize)->Result<u32,super::Error>{Ok(a as u32)}
-  pub fn write32(&mut self,a:usize,v:u32)->Result<(),super::Error>{super::note(a,v);Ok(())}
+  pub fn read32(&self,a:usize)->Result<u32,super::Error>{Ok(if self.0==0x611000 {0b1010} else {a as u32})}
+  pub fn write32(&mut self,a:usize,v:u32)->Result<(),super::Error>{super::note(if self.0==0x611000 {self.0+a} else {a},v);Ok(())}
  }
  impl Device<'_>{
-  pub fn bar_window(&self,bar:usize,offset:usize,bytes:usize)->Result<Regs,super::Error>{assert_eq!((bar,offset,bytes),(0,0xb81000,4096));Ok(Regs)}
+  pub fn bar_window(&self,bar:usize,offset:usize,bytes:usize)->Result<Regs,super::Error>{assert_eq!((bar,bytes),(0,4096));assert!([0xb81000,0x611000].contains(&offset));Ok(Regs(offset))}
   pub fn enable_msi(&self,_:&super::dma::Domain<'_,'_>)->Result<MsiRoute,super::Error>{super::note(0xbeef,1);Ok(MsiRoute{binding:Binding})}
  }
 }
@@ -35,17 +35,29 @@ fn main(){
  let d=pci_device::Device(PhantomData);let domain=dma::Domain(PhantomData);
  for vector in [0,31,32,63,64,127,128,255] {
   WRITES.with(|w|w.borrow_mut().clear());
-  let bank=vector as usize/32;let pair=bank&!1;let bit=1u32<<(vector%32);
-  let mut irq=RetainedCopyIrq::prepare(&d,&domain,vector).unwrap();
+  let bank=vector as usize/32;let bit=1u32<<(vector%32);
+  let display_vector=(vector+65)%256;let db=display_vector as usize/32;let dbit=1<<(display_vector%32);
+  let mut irq=RetainedOutputIrq::prepare(&d,&domain,vector,display_vector).unwrap();
   assert_eq!(irq.vector,vector);assert_eq!(irq._saved_top,0x608);
-  assert_eq!(irq._saved_leaf,[(0x200+pair*4) as u32,(0x204+pair*4) as u32]);
-  WRITES.with(|w|assert_eq!(*w.borrow(),[(0x610,u32::MAX),(0x400+pair*4,u32::MAX),
-   (0x404+pair*4,u32::MAX),(bank*4,bit),(0x200+bank*4,bit),(0xbeef,1),(0x608,1<<(vector/64))]));
+  assert_eq!(irq._saved_leaf,std::array::from_fn(|i|(0x200+i*4) as u32));
+  let mut expected=vec![(0x610,u32::MAX)];
+  for i in 0..8 {expected.push((0x400+i*4,u32::MAX));}
+  expected.extend([(bank*4,bit),(0x200+bank*4,bit),(db*4,dbit),(0x200+db*4,dbit),
+   (0xbeef,1),(0x608,(1<<(vector/64))|(1<<(display_vector/64)))]);
+  WRITES.with(|w|assert_eq!(*w.borrow(),expected));
   WRITES.with(|w|w.borrow_mut().clear());irq.acknowledge(&d).unwrap();
   assert!(irq.logged);WRITES.with(|w|assert_eq!(*w.borrow(),[(bank*4,bit)]));
+  WRITES.with(|w|w.borrow_mut().clear());irq.acknowledge_display(&d,0).unwrap();
+  assert!(!irq.display_logged);WRITES.with(|w|assert!(w.borrow().is_empty()));
+  irq.acknowledge_display(&d,3).unwrap();assert!(irq.display_logged);
+  WRITES.with(|w|assert_eq!(*w.borrow(),[(0x611858,8),(db*4,dbit)]));
+  WRITES.with(|w|w.borrow_mut().clear());assert!(irq.acknowledge_display(&d,32).is_err());
+  WRITES.with(|w|assert!(w.borrow().is_empty()));
  }
- WRITES.with(|w|w.borrow_mut().clear());assert!(RetainedCopyIrq::prepare(&d,&domain,256).is_err());
- WRITES.with(|w|assert!(w.borrow().is_empty()));
+ for (ce,display) in [(256,0),(0,256),(7,7)] {
+  WRITES.with(|w|w.borrow_mut().clear());assert!(RetainedOutputIrq::prepare(&d,&domain,ce,display).is_err());
+  WRITES.with(|w|assert!(w.borrow().is_empty()));
+ }
 }
 '''
 parent=root/'target/nvidia-copy-irq-tests';parent.mkdir(parents=True,exist_ok=True)

@@ -26,14 +26,16 @@ mod nvidia_display {#[derive(Debug)] pub enum Error {Resources}
 impl From<aluminos_acpi::host::HostError> for Error {fn from(_:aluminos_acpi::host::HostError)->Self{Self::Host}}
 struct Host(Cell<u64>);
 impl aluminos_acpi::host::Host for Host {fn now_ns(&self)->u64{self.0.get()}}
-struct Commands {host:Host}
-struct Copy {complete:bool,fail:bool}
+struct Commands {host:Host,device:()}
+struct Irq {acks:u32,fail:bool}
+impl Irq {fn acknowledge_display(&mut self,_:(),window:u32)->Result<(),Error>{assert_eq!(window,3);if self.fail {return Err(Error::Host)}self.acks+=1;Ok(())}}
+struct Copy {complete:bool,fail:bool,irq:Irq}
 impl Copy {fn poll_upload(&mut self)->Result<bool,Error>{if self.fail {Err(Error::Host)}else{Ok(self.complete)}}}
 struct Notifier {words:[u32;4],reads:Cell<u32>}
 fn read_display_notifier(n:&Notifier,offset:usize)->Result<u32,Error>{n.reads.set(n.reads.get()+1);Ok(n.words[(offset-1024)/4])}
 '''+pending+r'''
 struct ScanoutDisplay {
- pending:Option<PendingScanout>,failed:bool,copy:Option<Box<Copy>>,commands:Commands,
+ window:u32,pending:Option<PendingScanout>,failed:bool,copy:Option<Box<Copy>>,commands:Commands,
  notifier:&'static mut Notifier,stamp:u64,current:usize,serial:u64,observed:RefCell<Vec<(u64,u64)>>,submits:u32,
 }
 impl ScanoutDisplay {
@@ -46,11 +48,11 @@ impl ScanoutDisplay {
 '''+poll+r'''
 }
 fn fresh()->ScanoutDisplay {ScanoutDisplay {
- pending:Some(PendingScanout::Copy{next:1}),failed:false,copy:Some(Box::new(Copy{complete:false,fail:false})),
- commands:Commands{host:Host(Cell::new(10))},notifier:Box::leak(Box::new(Notifier{words:[0;4],reads:Cell::new(0)})),
+ window:3,pending:Some(PendingScanout::Copy{next:1}),failed:false,copy:Some(Box::new(Copy{complete:false,fail:false,irq:Irq{acks:0,fail:false}})),
+ commands:Commands{host:Host(Cell::new(10)),device:()},notifier:Box::leak(Box::new(Notifier{words:[0;4],reads:Cell::new(0)})),
  stamp:1<<32,current:0,serial:7,observed:RefCell::new(vec![]),submits:0,
 }}
-fn unchanged(d:&ScanoutDisplay){assert_eq!((d.current,d.serial,d.stamp),(0,7,1<<32));assert!(d.observed.borrow().is_empty());}
+fn unchanged(d:&ScanoutDisplay){assert_eq!(d.copy.as_ref().unwrap().irq.acks,0);assert_eq!((d.current,d.serial,d.stamp),(0,7,1<<32));assert!(d.observed.borrow().is_empty());}
 fn main(){
  let mut d=fresh();assert!(!d.poll_commit().unwrap());unchanged(&d);
  assert_eq!(d.submits,0);assert_eq!(d.notifier.reads.get(),0);
@@ -61,15 +63,17 @@ fn main(){
  assert!(!d.poll_commit().unwrap());unchanged(&d); // BEGUN without a published stamp is not completion.
  d.notifier.words[3]=1;assert!(d.poll_commit().unwrap());
  assert_eq!((d.current,d.serial,d.stamp),(1,8,(1<<32)+5));
+ assert_eq!(d.copy.as_ref().unwrap().irq.acks,1);
  assert_eq!(*d.observed.borrow(),[(29,(1<<32)+5)]);assert!(d.pending.is_none());
  assert!(d.poll_commit().is_err());assert_eq!(d.observed.borrow().len(),1);
- for fault in 0..4 {
+ for fault in 0..5 {
   let mut d=fresh();d.copy.as_mut().unwrap().complete=true;assert!(!d.poll_commit().unwrap());
   match fault {
    0=>d.notifier.words=[2<<30,0,5,1], // FINISHED is invalid for this window.
    1=>d.notifier.words=[1<<30,0,0,1], // A stale timestamp cannot advance the front.
    2=>d.commands.host.0.set(110),
-   _=>d.commands.host.0.set(9),
+   3=>d.commands.host.0.set(9),
+   _=>{d.notifier.words=[1<<30,0,5,1];d.copy.as_mut().unwrap().irq.fail=true;},
   }
   assert!(d.poll_commit().is_err());assert!(d.failed);unchanged(&d);
   assert!(d.poll_commit().is_err());

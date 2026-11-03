@@ -33,6 +33,7 @@ pub enum Error {
     DisplayEdid {display:u32,source:aluminos_display::edid::Error},
     FaultRecovery {events:u32},
     CopyIrq {count:u64,leaf:[u32;8],top:u32},
+    DisplayIrqTable {count:u32,entry:[u32;4],categories:[u64;7]},
     Irq {expected:u64,count:u64,leaf:u32,top:u32},
     CopyTimeout {fence:u32,userd:[u32;4],polls:u32,elapsed_ns:u64},
     RmTimeout {tx:u32,rx:u32,registers:[u32;8]},
@@ -1908,7 +1909,8 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
             unsafe {self.notifier.write_u16(at,0)}.map_err(|_|HostError::Denied)?;
         }
         self.notifier.before_doorbell();
-        self.commands.submit(&crate::nvidia_display::present_window(self.surface,self.contexts[next],
+        let present=if self.copy.is_some() {crate::nvidia_display::present_window_awaken} else {crate::nvidia_display::present_window};
+        self.commands.submit(&present(self.surface,self.contexts[next],
             self.notify_context,offset,self.window).map_err(Error::DisplayCaps)?)?;
         self.observe(28,0);
         self.pending=Some(PendingScanout::Flip {next,offset,begun:false,
@@ -1945,6 +1947,7 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
                 }
                 let stamp=u64::from(read_display_notifier(self.notifier,offset as usize+8)?)|(u64::from(high)<<32);
                 if stamp<=self.stamp {return Err(HostError::Invalid.into());}
+                if let Some(copy)=self.copy.as_deref_mut() {copy.irq.acknowledge_display(self.commands.device,self.window)?;}
                 self.observe(29,stamp);
                 self.stamp=stamp;self.current=next;self.serial+=1;self.failed=false;
                 Ok(true)
@@ -2014,30 +2017,51 @@ struct RetainedOutput {
     current:usize,serial:u64,stamp:u64,failed:bool,pending:Option<PendingScanout>,staging:alloc::vec::Vec<u8>,
     _handles:(u32,u32,u32),
 }
-/// One in-flight CE transfer. All published backing remains owned on error.
-/// Completion plus an empty GPFIFO permits reuse, never just elapsed time.
+/// Shared MSI route for owned copy and display completion sources.
+/// Hardware completion remains independently validated before reuse.
 #[cfg(not(test))]
-struct RetainedCopyIrq {
-    route:crate::pci_device::MsiRoute,vector:u32,logged:bool,
-    _saved_top:u32,_saved_leaf:[u32;2],
+struct RetainedOutputIrq {
+    route:crate::pci_device::MsiRoute,vector:u32,display_vector:u32,logged:bool,display_logged:bool,
+    _saved_top:u32,_saved_leaf:[u32;8],
 }
 #[cfg(not(test))]
-impl RetainedCopyIrq {
-    fn prepare(device:&crate::pci_device::Device<'_>,domain:&crate::dma::Domain<'_, '_>,vector:u32)->Result<Self,Error> {
+impl RetainedOutputIrq {
+    fn prepare(device:&crate::pci_device::Device<'_>,domain:&crate::dma::Domain<'_, '_>,vector:u32,display_vector:u32)->Result<Self,Error> {
         use aluminos_acpi::host::HostError;
-        if vector>=256 {return Err(HostError::Invalid.into());}
-        let bank=vector as usize/32;let pair=bank&!1;let bit=1u32<<(vector%32);
+        if vector>=256 || display_vector>=256 || vector==display_vector {return Err(HostError::Invalid.into());}
         let mut regs=device.bar_window(0,0xb81000,4096)?;
         let top=regs.read32(0x608)?;
-        let saved=[regs.read32(0x200+pair*4)?,regs.read32(0x204+pair*4)?];
+        let mut saved=[0;8];for (i,value) in saved.iter_mut().enumerate() {*value=regs.read32(0x200+i*4)?;}
         // This retained bootstrap owns the device interrupt tree. Other GPU
         // engines remain masked until their own service owners are installed.
         regs.write32(0x610,u32::MAX)?;
-        for i in pair..pair+2 {regs.write32(0x400+i*4,u32::MAX)?;}
-        regs.write32(bank*4,bit)?;regs.write32(0x200+bank*4,bit)?;
+        for i in 0..8 {regs.write32(0x400+i*4,u32::MAX)?;}
+        for source in [vector,display_vector] {
+            let bank=source as usize/32;let bit=1u32<<(source%32);
+            regs.write32(bank*4,bit)?;regs.write32(0x200+bank*4,bit)?;
+        }
         let route=device.enable_msi(domain)?;
-        regs.write32(0x608,1u32<<(vector/64))?;
-        Ok(Self {route,vector,logged:false,_saved_top:top,_saved_leaf:saved})
+        regs.write32(0x608,(1u32<<(vector/64))|(1u32<<(display_vector/64)))?;
+        Ok(Self {route,vector,display_vector,logged:false,display_logged:false,_saved_top:top,_saved_leaf:saved})
+    }
+    fn acknowledge_display(&mut self,device:&crate::pci_device::Device<'_>,window:u32)->Result<(),Error> {
+        use aluminos_acpi::host::HostError;
+        if window>=32 {return Err(HostError::Invalid.into());}
+        let bit=1u32<<window;
+        let mut display=device.bar_window(0,0x611000,4096)?;
+        let pending=display.read32(0x858)?;
+        if pending&bit==0 {return Ok(());}
+        display.write32(0x858,bit)?;
+        let _=display.read32(0x858)?;drop(display);
+        let bank=self.display_vector as usize/32;let bit=1u32<<(self.display_vector%32);
+        let mut regs=device.bar_window(0,0xb81000,4096)?;
+        regs.write32(bank*4,bit)?;let _=regs.read32(bank*4)?;
+        if !self.display_logged {
+            #[cfg(feature="test-browser")]
+            crate::browser_guest::native_failure(format_args!("scanout-irq-pending vector={} window={window} count={}",self.display_vector,self.route.binding.count()));
+            self.display_logged=true;
+        }
+        Ok(())
     }
     fn acknowledge(&mut self,device:&crate::pci_device::Device<'_>)->Result<(),Error> {
         let bank=self.vector as usize/32;let bit=1u32<<(self.vector%32);
@@ -2060,7 +2084,7 @@ struct RetainedCopy {
     device:&'static crate::pci_device::Device<'static>,
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer, data:Option<RetainedBuffer>, readback:Option<RetainedBuffer>,
-    _methods:RetainedBuffer,_tables:RetainedBuffer,irq:RetainedCopyIrq,
+    _methods:RetainedBuffer,_tables:RetainedBuffer,irq:RetainedOutputIrq,
     instance:u64,token:u32,class_engine:u32,put:u32,serial:u32,failed:bool,verified:u32,total_ns:u64,max_ns:u64,timings:[u64;4],pending:Option<PendingCopy>,
     surface:crate::nvidia_display::Surface,extents:[(u64,u64);2],
 }
@@ -2132,7 +2156,18 @@ impl RetainedCopy {
         call!(wire::rm_control(*sequence,client,group,0xa06c0101,&[1,0,0]));
         let reply=call!(wire::rm_control(*sequence,client,subdevice,0x20800a5c,&[0;2112]));
         let vector=wire::notification_vector(&reply[96..2208],17).map_err(Error::GspInit)?;
-        let irq=RetainedCopyIrq::prepare(device,domain,vector)?;
+        let display_vector=wire::display_interrupt_vector(&reply[96..2208]).map_err(|_| {
+            let p=&reply[96..2208];let count=u32::from_le_bytes(p[..4].try_into().unwrap());
+            let mut entry=[u32::MAX;4];
+            for bytes in p[4..2052].chunks_exact(16).take((count as usize).min(128)) {
+                if u16::from_le_bytes(bytes[..2].try_into().unwrap())==2 {
+                    entry=core::array::from_fn(|i|u32::from_le_bytes(bytes[i*4..i*4+4].try_into().unwrap()));
+                }
+            }
+            let categories=core::array::from_fn(|i|u64::from_le_bytes(p[2056+i*8..2064+i*8].try_into().unwrap()));
+            Error::DisplayIrqTable {count,entry,categories}
+        })?;
+        let irq=RetainedOutputIrq::prepare(device,domain,vector,display_vector)?;
         Ok(Self {device,host,commands,data:Some(data),readback:Some(readback),_methods:methods,_tables:tables,irq,
             instance,token,class_engine,put:0,serial:0,failed:false,verified:0,total_ns:0,max_ns:0,timings:[0;4],pending:None,surface,extents})
     }

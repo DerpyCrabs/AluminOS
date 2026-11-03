@@ -437,6 +437,14 @@ pub fn class_supported(parameters:&[u8],class:u32)->Result<bool> {
 /// R615 INTERNAL_INTR_GET_KERNEL_TABLE: 128 padded 16-byte entries followed
 /// by seven aligned subtree masks. Match the engine uniquely before routing.
 pub fn notification_vector(parameters:&[u8],engine:u16)->Result<u32> {
+    kernel_interrupt_vector(parameters,engine,12,Some(2))
+}
+/// Display uses its stall vector. Firmware may place it in a shared subtree,
+/// so validate membership in the returned map rather than assume a category.
+pub fn display_interrupt_vector(parameters:&[u8])->Result<u32> {
+    kernel_interrupt_vector(parameters,2,8,None)
+}
+fn kernel_interrupt_vector(parameters:&[u8],engine:u16,field:usize,category:Option<usize>)->Result<u32> {
     if parameters.len()!=2112 {return Err(Error::Bounds);}
     let count=read32(parameters,0) as usize;
     if count>128 {return Err(Error::Bounds);}
@@ -444,14 +452,20 @@ pub fn notification_vector(parameters:&[u8],engine:u16)->Result<u32> {
     for i in 0..count {
         let offset=4+i*16;
         if u16::from_le_bytes(parameters[offset..offset+2].try_into().unwrap())==engine {
-            if found.replace(read32(parameters,offset+12)).is_some() {return Err(Error::Bounds);}
+            if found.replace(read32(parameters,offset+field)).is_some() {return Err(Error::Bounds);}
         }
     }
     let vector=found.ok_or(Error::Bounds)?;
     // GA106 exposes eight 32-bit leaf registers, two leaves per subtree.
     if vector>=256 {return Err(Error::Bounds);}
-    let category=u64::from_le_bytes(parameters[2072..2080].try_into().unwrap());
-    if category&!15!=0 || category&(1u64<<(vector/64))==0 {return Err(Error::Bounds);}
+    let mut allowed=0u64;
+    for i in 0..7 {
+        let at=2056+i*8;
+        let mask=u64::from_le_bytes(parameters[at..at+8].try_into().unwrap());
+        if mask&!15!=0 {return Err(Error::Bounds);}
+        if category.is_none_or(|selected|selected==i) {allowed|=mask;}
+    }
+    if allowed&(1u64<<(vector/64))==0 {return Err(Error::Bounds);}
     Ok(vector)
 }
 

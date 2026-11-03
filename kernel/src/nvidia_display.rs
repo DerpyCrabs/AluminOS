@@ -425,6 +425,14 @@ pub fn present_window(surface:Surface,context:u32,notifier:u32,offset:u32,window
     Ok(words)
 }
 
+/// Same non-tearing window update, requesting a channel-awaken interrupt.
+/// The caller must own and service the display interrupt source before use.
+pub fn present_window_awaken(surface:Surface,context:u32,notifier:u32,offset:u32,window:u32)->Result<[u32;25],Error> {
+    let mut words=present_window(surface,context,notifier,offset,window)?;
+    words[18]|=1; // NVC57E SET_NOTIFIER_CONTROL.MODE = WRITE_AWAKEN.
+    Ok(words)
+}
+
 impl Surface {
     fn stage_word(self,out:&mut [u8],at:usize,rgba:u32) {
         let row=self.width as usize*4;

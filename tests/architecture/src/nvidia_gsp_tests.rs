@@ -500,3 +500,22 @@ fn nvidia_gsp_slot_transfer_rejects_bad_length_before_payload_access() {
     assert_eq!(init::write_packet(&packet,|_,_|Err(7)),Err(init::TransferError::Access(7)));
     assert_eq!(init::read_packet(|_|Err(9)),Err(init::TransferError::Access(9)));
 }
+
+#[test]
+fn nvidia_display_vector_accepts_firmware_shared_stall_subtree() {
+    let mut b=[0u8;2112];w(&mut b,0,2);
+    w(&mut b,4,2);w(&mut b,12,154);w(&mut b,16,7);
+    w(&mut b,20,17);w(&mut b,32,7);q(&mut b,2064,8);q(&mut b,2072,1);q(&mut b,2096,2);q(&mut b,2104,4);
+    assert_eq!(init::display_interrupt_vector(&b),Ok(154));
+    assert_eq!(init::notification_vector(&b,17),Ok(7));
+    for case in 0..7 {
+        let mut bad=b;
+        match case {
+            0=>w(&mut bad,0,129),1=>w(&mut bad,20,2),2=>w(&mut bad,4,3),
+            3=>w(&mut bad,12,256),4=>w(&mut bad,12,u32::MAX),
+            5=>q(&mut bad,2104,0),6=>q(&mut bad,2104,20),_=>unreachable!(),
+        }
+        assert!(init::display_interrupt_vector(&bad).is_err(),"case {case}");
+    }
+    assert!(init::display_interrupt_vector(&b[..2111]).is_err());
+}
