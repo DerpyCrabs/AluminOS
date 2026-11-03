@@ -602,7 +602,7 @@ fn render_topology_uses_enabled_masks_and_rejects_malformed_replies() {
 #[test]
 fn render_identity_selects_advertised_engine_classes_and_preserves_pci_location() {
     let mut classes=[0u8;804];
-    let supported=[0x40,0x90f1,0xc597,0xc797,0xc7c0,0xc56f,0xc6b5,0x902d,0xa140,0x100c797];
+    let supported=[0x40,0x90f1,0xc597,0xc797,0xc7c0,0xc56f,0xc6b5,0x902d,0xa140,0xc640,0xff97,0xffc0,0xff6f,0xffb5,0xff2d,0x100c797];
     w(&mut classes,0,supported.len() as u32);
     for (i,value) in supported.into_iter().enumerate() {w(&mut classes,4+i*4,value);}
     let id=init::render_identity(0x176000a1,0x253110de,0xa1,[0x1234,7,3,2],&classes).unwrap();

@@ -167,7 +167,7 @@ static VkResult create_context(struct nvkmd_dev *dev, struct vk_object_base *log
 {
    *out = NULL;
    if (device(dev)->lost) return VK_ERROR_DEVICE_LOST;
-   if (engines != NVKMD_ENGINE_3D) return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (!engines || (engines & ~(NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE))) return VK_ERROR_FEATURE_NOT_PRESENT;
    struct nvkmd_ctx *ctx = calloc(1, sizeof(*ctx));
    if (!ctx) return VK_ERROR_OUT_OF_HOST_MEMORY;
    ctx->ops = &context_ops; ctx->dev = dev;
@@ -244,7 +244,7 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
    }
    if (!aluminos_nvk_sync_qualification()) { dev->ops->destroy(dev); return false; }
    struct nvkmd_ctx *ctx = NULL;
-   if (nvkmd_dev_create_ctx(dev, NULL, NVKMD_ENGINE_3D, &ctx) != VK_SUCCESS) {
+   if (nvkmd_dev_create_ctx(dev, NULL, NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE, &ctx) != VK_SUCCESS) {
       dev->ops->destroy(dev); return false;
    }
    bool ok = true;
@@ -289,17 +289,23 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
       words[6] = (uint32_t)(m->va->addr + 128);
       words[7] = 0x12340000 + i;
       words[8] = (1u << 28) | (15u << 12) | (1u << 4);
-      execs[0].addr += 16; execs[0].size_B = 20;
+      words[9] = 0x20012000; /* bind compute on NVK subchannel 1 */
+      words[10] = info->identity.classes[4];
+      words[11] = 0x20052056; /* C7C0 SEMAPHORE_A..D + EXECUTE */
+      words[12] = 0x56780000 + i; words[13] = 0;
+      words[14] = (uint32_t)(m->va->addr + 132); words[15] = (m->va->addr + 132) >> 32;
+      words[16] = 1u << 3; /* one-word release with system flush */
+      execs[0].addr += 16; execs[0].size_B = 52;
       execs[508].addr += 4; execs[508].incomplete = true;
       execs[509].addr += 8; execs[509].no_prefetch = true;
       execs[200].addr = 0; /* Reject before any partial execution or leaked ref. */
       ok &= nvkmd_ctx_exec(ctx, NULL, 510, execs) == VK_ERROR_UNKNOWN;
-      ok &= m->refcnt == 1 && words[32] == 0;
+      ok &= m->refcnt == 1 && words[32] == 0 && words[33] == 0;
       execs[200].addr = m->va->addr;
       execs[509].incomplete = true;
       ok &= nvkmd_ctx_exec(ctx, NULL, 510, execs) == VK_ERROR_UNKNOWN;
       execs[509].incomplete = false;
-      ok &= words[32] == 0 && m->refcnt == 1;
+      ok &= words[32] == 0 && words[33] == 0 && m->refcnt == 1;
       ok &= vk_sync_wait(NULL, done, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT;
       ok &= nvkmd_ctx_wait(ctx, NULL, 1, NULL) == VK_ERROR_UNKNOWN;
       ok &= nvkmd_ctx_signal(ctx, NULL, 1, NULL) == VK_ERROR_UNKNOWN;
@@ -313,9 +319,9 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
       struct vk_sync_wait dependency = { .sync = done, .stage_mask = ~(VkPipelineStageFlags2)0 };
       ok &= nvkmd_ctx_wait(ctx, NULL, 1, &dependency) == VK_SUCCESS;
       ok &= m->refcnt == 1;
-      ok &= words[0] == 0x80000040 && words[32] == 0x12340000 + i;
-      for (uint64_t j = 9; j < m->size_B / 4; j++)
-         if (j != 32) ok &= words[j] == 0;
+      ok &= words[0] == 0x80000040 && words[32] == 0x12340000 + i && words[33] == 0x56780000 + i;
+      for (uint64_t j = 17; j < m->size_B / 4; j++)
+         if (j != 32 && j != 33) ok &= words[j] == 0;
       nvkmd_mem_unmap(m, NVKMD_MEM_MAP_CLIENT);
       nvkmd_mem_unmap(m, 0); nvkmd_mem_unmap(m, 0);
       nvkmd_mem_ref(m); nvkmd_mem_unref(m);

@@ -10,6 +10,7 @@ const GROUP:u32=0xc300a06c;
 const CONTEXT:u32=0xc3009067;
 const CHANNEL:u32=0xc300c56f;
 const OBJECT:u32=0xc300c797;
+const COMPUTE:u32=0xc300c7c0;
 
 impl RetainedDisplay {
     fn render_request(&mut self,request:[u8;4096])->Result<[u8;4096],Error> {
@@ -90,6 +91,12 @@ impl RetainedDisplay {
         self.render_control(subdevice,0x2080012b,&channel.promotion(client,CHANNEL)?)?;
         let mut params=[0u8;16];params[..4].copy_from_slice(&2u32.to_le_bytes());params[8..12].copy_from_slice(&16u32.to_le_bytes());
         alloc!(CHANNEL,OBJECT,0xc797,&params);
+        if render_info.identity.classes[4]!=crate::nvidia_gr::Class::Compute.id() {return Err(HostError::Invalid.into());}
+        alloc!(CHANNEL,COMPUTE,render_info.identity.classes[4],&params);
+        let mut compute_query=[0;16];compute_query[..4].copy_from_slice(&COMPUTE.to_le_bytes());
+        let compute=self.render_control(CHANNEL,0x906f0101,&compute_query)?;
+        if u32::from_le_bytes(compute[8..12].try_into().unwrap())!=render_info.identity.classes[4] {return Err(HostError::Invalid.into());}
+        channel.activate_compute(u32::from_le_bytes(compute[4..8].try_into().unwrap()))?;
         let token=self.render_control(CHANNEL,0xc36f0108,&[0;4])?;
         params.fill(0);params[..4].copy_from_slice(&OBJECT.to_le_bytes());
         let object=self.render_control(CHANNEL,0x906f0101,&params)?;
@@ -171,7 +178,7 @@ impl RetainedDisplay {
     pub(super) fn close_render(&mut self)->Result<(),Error> {
         if self.render.is_none() {return Ok(());}
         self.render_control(GROUP,0xa06c0101,&[0,0,0])?;
-        for (parent,object) in [(CHANNEL,OBJECT),(GROUP,CHANNEL),(GROUP,CONTEXT),(self._rm_state.0,GROUP)] {
+        for (parent,object) in [(CHANNEL,COMPUTE),(CHANNEL,OBJECT),(GROUP,CHANNEL),(GROUP,CONTEXT),(self._rm_state.0,GROUP)] {
             self.render_request(wire::rm_free(self.control.sequence,self.control.client,parent,object).map_err(Error::GspInit)?)?;
         }
         unset_external_root(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,

@@ -601,20 +601,28 @@ pub struct RenderIdentity {
     pub classes:[u32;6],
 }
 /// PCI fields come from the admitted function; chipset comes from its retained
-/// PMC_BOOT_0 sample. Select only hardware engine class families (>= 0x8000),
-/// excluding RM memory/management classes which share the same low byte.
+/// PMC_BOOT_0 sample. Admit only hardware classes declared by the pinned
+/// NVIDIA command headers: RM management classes can share their low byte.
 pub fn render_identity(boot0:u32,pci_id:u32,revision:u32,address:[u32;4],classes:&[u8])->Result<RenderIdentity> {
     if pci_id&65535!=0x10de || pci_id>>16==0 || pci_id>>16==65535 || revision>255
         || address[0]>65535 || address[1]>255 || address[2]>31 || address[3]>7 {return Err(Error::Packet);}
     if classes.len()!=804 || read32(classes,0)>200 {return Err(Error::Bounds);}
     let chipset=(boot0>>20)&0x1ff;
     if chipset==0 || chipset==0x1ff {return Err(Error::Packet);}
+    // Class IDs are hardware ABI constants from Mesa 26.2.6 NVIDIA headers.
+    let hardware:[&[u32];6]=[
+        &[0x85b5,0x90b5,0xa0b5,0xb0b5,0xc0b5,0xc1b5,0xc3b5,0xc5b5,0xc6b5,0xc7b5,0xc8b5,0xc9b5,0xcab5],
+        &[0x902d],
+        &[0x9097,0x9197,0x9297,0xa097,0xa197,0xa297,0xb097,0xb197,0xc097,0xc197,0xc397,0xc597,0xc697,0xc797,0xc997,0xcb97,0xcd97,0xce97],
+        &[0xa040,0xa140],
+        &[0x85c0,0x90c0,0x91c0,0xa0c0,0xa1c0,0xb0c0,0xb1c0,0xc0c0,0xc1c0,0xc3c0,0xc5c0,0xc6c0,0xc7c0,0xc9c0,0xcbc0,0xcdc0,0xcec0],
+        &[0x826f,0x866f,0x906f,0xa06f,0xa16f,0xa26f,0xb06f,0xc06f,0xc36f,0xc46f,0xc56f,0xc76f,0xc86f,0xc96f,0xca6f],
+    ];
     let mut selected=[0;6];
     for i in 0..read32(classes,0) as usize {
         let class=read32(classes,4+i*4);
-        if !(0x8000..=0xffff).contains(&class) {continue;}
-        for (slot,kind) in [0xb5,0x2d,0x97,0x40,0xc0,0x6f].iter().enumerate() {
-            if class&255==*kind {selected[slot]=selected[slot].max(class);}
+        for (slot,known) in hardware.iter().enumerate() {
+            if known.contains(&class) {selected[slot]=selected[slot].max(class);}
         }
     }
     if selected[2]==0 || selected[5]==0 {return Err(Error::Packet);}
