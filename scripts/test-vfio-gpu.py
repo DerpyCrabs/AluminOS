@@ -238,7 +238,7 @@ class AssignmentTests(unittest.TestCase):
                  'AluminOS: TEST PASS']
         lines.insert(1, 'AluminOS: NVIDIA RM objects=19 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset=0x172da0000 vram-bytes=131072')
         lines.insert(2, 'AluminOS: NVIDIA channel=alloc-free-verified class=c56f ce=c7b5 engine=copy2 schedule=enable-submit-disable token=0x10001 method-bytes=20480')
-        lines.append('AluminOS: NVIDIA GR graphics=c797 compute=c7c0 completions=2 fence=system-visible guards=unchanged alloc-free=verified')
+        lines.append('AluminOS: NVIDIA GR graphics=c797 compute=c7c0 completions=2 fence=system-visible guards=unchanged alloc-free=verified submissions=1028 ring-wrap=verified admission=exclusive')
         lines.append('AluminOS: NVIDIA CE IRQ source=gsp-table vector=7 delivered=1 acknowledged=verified')
         lines.append('AluminOS: NVIDIA recovery fault=unmapped-input va=0x300000 mmu-events=1 fence-timeout=verified polls=10000000 elapsed-ns=1000 buffers=unchanged vram=unchanged channel=recreated retry=copy-fence-irq-verified')
         lines.append('AluminOS: NVIDIA displays supported=0xff00 connected=0x0')
@@ -251,6 +251,9 @@ class AssignmentTests(unittest.TestCase):
                            (33, '\n'.join(lines[1:])), (33, '\n'.join(lines[::2])),
                            (33, serial.replace('init-status=0', 'init-status=64')),
                            (33, serial.replace('completions=2', 'completions=1')),
+                           (33, serial.replace('submissions=1028', 'submissions=2')),
+                           (33, serial.replace('ring-wrap=verified', 'ring-wrap=untested')),
+                           (33, serial.replace('admission=exclusive', 'admission=unchecked')),
                            (33, serial.replace('fence=system-visible', 'fence=not-tested')),
                            (33, '\n'.join(line for line in lines if not line.startswith('AluminOS: NVIDIA GR '))),
                            (33, serial.replace('commands=100 get=100', 'commands=100 get=0')),

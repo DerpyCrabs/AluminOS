@@ -1,0 +1,113 @@
+//! Retained command/context storage and asynchronous GR queue progress.
+//! RM channel creation/destruction remains under the firmware queue owner.
+#![deny(unsafe_op_in_unsafe_fn)]
+use super::{Error,RetainedBuffer,gr_context};
+use aluminos_acpi::host::{Host,HostError};
+use crate::{nvidia_ce as ce,nvidia_gr as gr,nvidia_gpu_vm as vm};
+
+pub(super) struct Channel {
+    device:&'static crate::pci_device::Device<'static>,
+    host:&'static crate::acpi_host::BootstrapHost,
+    commands:RetainedBuffer,methods:RetainedBuffer,context:gr_context::Context,
+    instance:u64,class:gr::Class,class_engine:u32,token:Option<u32>,
+    put:u32,serial:u32,pending:Option<Pending>,failed:bool,
+}
+struct Pending {next:u32,serial:u32,fenced:bool,completion:ce::ValueCompletion}
+impl Channel {
+    const FENCE:u64=0x222000;
+    pub(super) fn prepare(device:&'static crate::pci_device::Device<'static>,
+        host:&'static crate::acpi_host::BootstrapHost,domain:&'static crate::dma::Domain<'static,'static>,
+        frames:&'static crate::frame_owner::Frames,info:&[u8],method_bytes:usize,
+        instance:u64,class:gr::Class)->Result<Self,Error> {
+        if method_bytes==0 || method_bytes>1<<20 || instance==0 || instance&65535!=0
+            || instance.checked_add(8192).is_none_or(|end|end>1<<37) {return Err(HostError::Invalid.into());}
+        let allocate=|bytes:usize|->Result<RetainedBuffer,Error> {
+            let pages=frames.allocate(bytes.div_ceil(4096) as u64,1).map_err(|_|HostError::NoMemory)?;
+            let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+            cpu.as_bytes_mut().fill(0);Ok(cpu.publish())
+        };
+        let commands=allocate(3*4096)?;let methods=allocate(method_bytes)?;
+        let mappings=[
+            vm::Mapping {va:ce::FIFO,physical:commands.address().get()+4096,bytes:4096,aperture:vm::Aperture::CoherentRam},
+            vm::Mapping {va:ce::PUSH,physical:commands.address().get(),bytes:4096,aperture:vm::Aperture::CoherentRam},
+            vm::Mapping {va:Self::FENCE,physical:commands.address().get()+8192,bytes:4096,aperture:vm::Aperture::CoherentRam},
+        ];
+        let context=gr_context::Context::prepare(domain,frames,info,0,&mappings,1<<32,1<<38)?;
+        Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,token:None,
+            put:0,serial:0,pending:None,failed:false})
+    }
+    pub(super) fn root(&self)->u64 {self.context.root()}
+    pub(super) fn methods(&self)->u64 {self.methods.address().get()}
+    pub(super) fn promotion(&self,client:u32,channel:u32)->Result<[u8;560],Error> {self.context.promotion(client,channel)}
+    /// Called once after the firmware owner creates and enables this channel.
+    pub(super) fn activate(&mut self,class_engine:u32,token:u32)->Result<(),Error> {
+        if self.token.is_some() || self.failed {return Err(HostError::Invalid.into());}
+        gr::release(self.class,class_engine,Self::FENCE,1).map_err(|_|HostError::Invalid)?;
+        self.class_engine=class_engine;self.token=Some(token);Ok(())
+    }
+    fn userd(&self,offset:usize,write:Option<u32>)->Result<u32,Error> {
+        let mut bus=self.device.bar_window(0,0x1000,4096)?;let saved=bus.read32(0x700)?;
+        bus.write32(0x700,(saved&0xfc000000)|((self.instance>>16) as u32))?;drop(bus);
+        let result=(|| {
+            let mut bar=self.device.bar_window(0,0x701000,4096)?;
+            if let Some(value)=write {bar.write32(offset,value)?;}
+            Ok(bar.read32(offset)?)
+        })();
+        let mut bus=self.device.bar_window(0,0x1000,4096)?;bus.write32(0x700,saved)?;
+        result
+    }
+    /// An ordered completion submission. Compute waits for shader idle first.
+    /// No caller spins here; storage remains immutable until poll completes.
+    pub(super) fn begin_completion(&mut self)->Result<(),Error> {
+        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        let token=self.token.ok_or(HostError::Invalid)?;
+        let serial=self.serial.checked_add(1).ok_or(HostError::Invalid)?;
+        let compute;let graphics;
+        let words=match self.class {
+            gr::Class::Compute=>{compute=gr::compute_completion(self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;&compute[..]},
+            gr::Class::Graphics=>{graphics=gr::release(self.class,self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;graphics.words()},
+        };
+        let entry=ce::entry(ce::PUSH,words.len()).map_err(|_|HostError::Invalid)?;
+        self.failed=true;
+        if self.userd(0x88,None)?!=self.put {return Err(HostError::Denied.into());}
+        for (base,values) in [(0,words),(4096+self.put as usize*8,&entry[..])] {
+            for (i,&word) in values.iter().enumerate() {
+                // SAFETY: first submission, or previous fence AND FIFO drain.
+                // No new descriptor has been published while writing this slot.
+                unsafe {self.commands.write_u16(base+i*4,word as u16).map_err(|_|HostError::Denied)?;
+                    self.commands.write_u16(base+i*4+2,(word>>16) as u16).map_err(|_|HostError::Denied)?;}
+            }
+        }
+        self.commands.before_doorbell();let next=(self.put+1)%512;
+        if self.userd(0x8c,Some(next))?!=next {return Err(HostError::Mapping.into());}
+        let mut doorbell=self.device.bar_window(0,0xbb0000,4096)?;doorbell.write32(0x90,token)?;drop(doorbell);
+        self.pending=Some(Pending {next,serial,fenced:false,
+            completion:ce::ValueCompletion::new(serial,self.host.now_ns(),2_000_000_000,10_000_000)});
+        self.failed=false;Ok(())
+    }
+    pub(super) fn poll(&mut self)->Result<bool,Error> {
+        if self.failed {return Err(HostError::Denied.into());}
+        let Some(mut pending)=self.pending.take() else {return Err(HostError::Invalid.into());};
+        self.failed=true;
+        if !pending.fenced {
+            let value=super::read_display_notifier(&self.commands,8192)?;
+            let now=self.host.now_ns();
+            if !pending.completion.poll(value,now).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:false,value,source})? {
+                self.pending=Some(pending);self.failed=false;return Ok(false);
+            }
+            pending.fenced=true;
+            pending.completion=ce::ValueCompletion::new(pending.next,now,2_000_000_000,10_000_000);
+        }
+        let get=self.userd(0x88,None)?;
+        if !pending.completion.poll(get,self.host.now_ns()).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:true,value:get,source})? {
+            self.pending=Some(pending);self.failed=false;return Ok(false);
+        }
+        self.put=pending.next;self.serial=pending.serial;self.failed=false;Ok(true)
+    }
+    pub(super) fn completed(&self)->u32 {self.serial}
+    /// Caller has revoked every RM/firmware/channel reference by final reset.
+    pub(super) unsafe fn reclaim_quiesced(self) {
+        // SAFETY: caller proves quiescence for all allocations of this channel.
+        unsafe {self.context.reclaim_quiesced();drop(self.commands.reclaim_quiesced());drop(self.methods.reclaim_quiesced());}
+    }
+}

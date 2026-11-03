@@ -8,6 +8,9 @@ mod retained_shutdown;
 #[cfg(not(test))]
 #[path="nvidia_gr_context.rs"]
 mod gr_context;
+#[cfg(not(test))]
+#[path="nvidia_gr_channel.rs"]
+mod gr_channel;
 
 #[derive(Debug)]
 pub enum Error {
@@ -44,7 +47,8 @@ pub enum Error {
     DisplayIrqTable {count:u32,entry:[u32;4],categories:[u64;7]},
     Irq {expected:u64,count:u64,leaf:u32,top:u32},
     CopyTimeout {fence:u32,userd:[u32;4],polls:u32,elapsed_ns:u64},
-    GrTimeout {class:u32,class_engine:u32,fence:u32,userd:[u32;4],event:[u32;32]},
+    #[cfg(not(test))]
+    GrQueue {class:u32,serial:u32,draining:bool,value:u32,source:crate::nvidia_ce::PollError},
     RmTimeout {tx:u32,rx:u32,registers:[u32;8]},
     FinalReset {source:aluminos_acpi::host::HostError},
     PostResetWpr {low:u32,high:u32},
@@ -100,6 +104,7 @@ pub struct Evidence {
     pub channel: (u32,usize),
     pub copy_irq:u32,
     pub gr_completions:u32,
+    pub gr_submissions:u32,
     pub fault_wait:(u32,u64),
     pub displays:(u32,u32),
     pub display_engine:(u32,u8,u8),
@@ -1094,10 +1099,10 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let root=cpu.address().get();
     crate::nvidia_gpu_vm::build(cpu.as_bytes_mut(),root,&mappings).map_err(|_|HostError::Invalid)?;
     let vm_tables=cpu.publish();
-    let mut gr_contexts=alloc::vec::Vec::new();
+    let mut gr_channels=alloc::vec::Vec::new();
     bind_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
         client,device_handle,vaspace_handle,root)?;
-    let mut work_token=0;let mut copy_irq=0;let mut fault_events=0;let mut fault_wait=(0,0);let mut gr_completions=0;
+    let mut work_token=0;let mut copy_irq=0;let mut fault_events=0;let mut fault_wait=(0,0);let mut gr_completions=0;let mut gr_submissions=0;
     for (fault,gr) in [(true,None),(false,None),
         (false,Some(crate::nvidia_gr::Class::Graphics)),(false,Some(crate::nvidia_gr::Class::Compute))] {
         let engine=if gr.is_some() {crate::nvidia_gsp_init::ChannelEngine::Graphics}
@@ -1117,19 +1122,20 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
             }
         }
         let group=0xc100a06cu32;let context=0xc1009067;let channel=0xc100c56fu32;
-        let mut gr_promote=None;
+        let mut gr_promote=None;let mut gr_channel=None;
         if gr.is_some() {
             // Physical RM describes required storage; AluminOS owns it. The
             // public GET_CTX_BUFFER_INFO command targets host KernelChannel
             // resources and is not the firmware allocation interface.
             let info=queue_control(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
                 client,subdevice_handle,0x20800a33,&[0;1664])?;
-            let context=gr_context::Context::prepare(domain,frames,&info,0,&mappings,1<<32,1<<38)?;
+            let context=gr_channel::Channel::prepare(device,host,domain,frames,&info,method_bytes,
+                memory_extent.0+65536,gr.unwrap())?;
             let context_root=context.root();
             let promote=context.promotion(client,channel)?;
             // Keep the whole owner even after the channel is freed: firmware
             // references are revoked only by the existing final unload/FLR.
-            gr_contexts.push(context);
+            gr_channel=Some(context);
             unset_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
                 client,device_handle,vaspace_handle)?;
             bind_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
@@ -1151,7 +1157,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
         let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
         check_rm_reply(&reply,&request)?;sequence+=1;
         let request=crate::nvidia_gsp_init::rm_engine_channel(sequence,client,group,channel,context,engine,
-            memory_extent.0+65536,memory_extent.0+65536+4096,method_buffer.address().get(),method_bytes).map_err(Error::GspInit)?;
+            memory_extent.0+65536,memory_extent.0+65536+4096,gr_channel.as_ref().map_or(method_buffer.address().get(),|c|c.methods()),method_bytes).map_err(Error::GspInit)?;
         let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
         let result=crate::nvidia_gsp_init::rm_object_response(&reply,&request).map_err(Error::GspInit)?;
         if result.status!=0 {return Err(Error::Channel {method_bytes,status:result.status});}
@@ -1194,21 +1200,17 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
         check_rm_reply(&reply,&request)?;sequence+=1;
         // MC_ENGINE_IDX_CE2 is 17, distinct from RM's COPY2 engine type (11).
         copy_irq=crate::nvidia_gsp_init::notification_vector(&reply[96..2208],17).map_err(Error::GspInit)?;
-        let ce_push;let gr_push;
-        let push=if let Some(class)=gr {
-            gr_push=crate::nvidia_gr::release(class,class_engine,0x222000,crate::nvidia_ce::FENCE_VALUE)
-                .map_err(|_|HostError::Invalid)?;gr_push.words()
-        } else {
-            ce_push=if fault {crate::nvidia_ce::unmapped_read(class_engine)}
-                else {crate::nvidia_ce::round_trip(class_engine)}.map_err(|_|HostError::Invalid)?;&ce_push[..]
-        };
-        let entry=crate::nvidia_ce::entry(crate::nvidia_ce::PUSH,push.len()).map_err(|_|HostError::Invalid)?;
-        for (offset,words) in [(0,&push[..]),(4096,&entry[..])] {
-            for (i,word) in words.iter().enumerate() {
-                // SAFETY: GPPut is still zero; no descriptor or push data is published.
-                unsafe {
-                    channel_buffer.write_u16(offset+i*4,*word as u16).map_err(|_|HostError::Denied)?;
-                    channel_buffer.write_u16(offset+i*4+2,(*word>>16) as u16).map_err(|_|HostError::Denied)?;
+        if gr.is_none() {
+            let push=if fault {crate::nvidia_ce::unmapped_read(class_engine)}
+                else {crate::nvidia_ce::round_trip(class_engine)}.map_err(|_|HostError::Invalid)?;
+            let entry=crate::nvidia_ce::entry(crate::nvidia_ce::PUSH,push.len()).map_err(|_|HostError::Invalid)?;
+            for (offset,words) in [(0,&push[..]),(4096,&entry[..])] {
+                for (i,word) in words.iter().enumerate() {
+                    // SAFETY: GPPut is still zero; no descriptor is published.
+                    unsafe {
+                        channel_buffer.write_u16(offset+i*4,*word as u16).map_err(|_|HostError::Denied)?;
+                        channel_buffer.write_u16(offset+i*4+2,(*word>>16) as u16).map_err(|_|HostError::Denied)?;
+                    }
                 }
             }
         }
@@ -1220,19 +1222,21 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
             if enabled==1 {
                 channel_buffer.before_doorbell();
                 let result=if gr.is_some() {
-                    submit_copy(&device,host,memory_extent.0+65536,token,&transfer_buffer)
+                    (|| {
+                        let channel=gr_channel.as_mut().ok_or(HostError::Invalid)?;
+                        channel.activate(class_engine,token)?;
+                        // Cross the 512-entry GPFIFO wrap without recreating the
+                        // channel. Admission rejects reuse while a batch is live.
+                        for _ in 0..514 {
+                            channel.begin_completion()?;
+                            if channel.begin_completion().is_ok() {return Err(HostError::Invalid.into());}
+                            while !channel.poll()? {core::hint::spin_loop();}
+                        }
+                        if channel.completed()!=514 || channel.poll().is_ok() {return Err(HostError::Invalid.into());}
+                        gr_submissions+=channel.completed();
+                        verify_copy_data(&transfer_buffer)
+                    })()
                 } else {copy_with_irq(&device,host,&domain,memory_extent.0+65536,token,&transfer_buffer,copy_irq)};
-                if gr.is_some() {
-                    if let Err(Error::CopyTimeout {fence,userd,..})=&result {
-                        let mut core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
-                        let packet=queue_try_receive(&mut core,&mut queues,&mut tail)?;
-                        let mut event=[0;32];
-                        if let Some(packet)=packet {for (i,v) in event.iter_mut().enumerate() {
-                            *v=u32::from_le_bytes(packet[i*4..i*4+4].try_into().unwrap());
-                        }}
-                        return Err(Error::GrTimeout {class:object_class,class_engine,fence:*fence,userd:*userd,event});
-                    }
-                }
                 if fault {
                     match result {
                         Err(Error::CopyTimeout {fence:0,polls,elapsed_ns,..})=>{fault_wait=(polls,elapsed_ns);},
@@ -1257,7 +1261,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
             bind_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
                 client,device_handle,vaspace_handle,root)?;
         }
-        if gr.is_some() {gr_completions+=1;}
+        if let Some(channel)=gr_channel {gr_completions+=1;gr_channels.push(channel);}
         if fault {
             if fault_events!=1 {return Err(Error::FaultRecovery {events:fault_events});}
             verify_fault_data(&transfer_buffer)?;
@@ -1337,7 +1341,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
         drop(args_image.reclaim_quiesced());drop(load_image.reclaim_quiesced());
         drop(ucodes_image.reclaim_quiesced());drop(queues.reclaim_quiesced());
         drop(vm_tables.reclaim_quiesced());
-        for context in gr_contexts {context.reclaim_quiesced();}
+        for channel in gr_channels {channel.reclaim_quiesced();}
         drop(channel_buffer.reclaim_quiesced());drop(method_buffer.reclaim_quiesced());
         drop(transfer_buffer.reclaim_quiesced());drop(display_commands.push.reclaim_quiesced());drop(display_notifier.reclaim_quiesced());drop(display_instance.reclaim_quiesced());
         drop(monitor.reclaim_quiesced());drop(rm_image.reclaim_quiesced());
@@ -1364,7 +1368,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Started::Probe(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, gr_completions, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows, mode_check, presentations }))
+    Ok(Started::Probe(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, gr_completions,gr_submissions, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows, mode_check, presentations }))
 }
 
 #[cfg(not(test))]
@@ -1722,18 +1726,7 @@ fn submit_copy(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::Boo
     let (fence,polls,elapsed_ns)=match crate::nvidia_ce::wait_fence(
         ||read_word(131072),||host.now_ns(),5_000_000_000,10_000_000) {
         Ok(())=>{
-            for i in 0..16384 {
-                let expected=pattern(i as u32);let observed=read_word(65536+i*4)?;
-                if observed!=expected {return Err(Error::Data {address:crate::nvidia_ce::OUTPUT,word:i,expected,observed});}
-            }
-            for i in 0..16384 {
-                let expected=pattern(i as u32);let observed=read_word(i*4)?;
-                if observed!=expected {return Err(Error::Data {address:crate::nvidia_ce::INPUT,word:i,expected,observed});}
-            }
-            for i in 1..1024 {
-                let observed=read_word(131072+i*4)?;
-                if observed!=0 {return Err(Error::Data {address:crate::nvidia_ce::FENCE,word:i,expected:0,observed});}
-            }
+            verify_copy_data(data)?;
             return Ok(());
         },
         Err(crate::nvidia_ce::CompletionError::Read(error))=>return Err(error),
@@ -1747,6 +1740,31 @@ fn submit_copy(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::Boo
     drop(aperture);
     let mut bus=device.bar_window(0,0x1000,4096)?;bus.write32(0x700,saved)?;
     Err(Error::CopyTimeout {fence,userd,polls,elapsed_ns})
+}
+
+
+#[cfg(not(test))]
+fn verify_copy_data(data:&crate::dma::DeviceBuffer<'_, '_, '_, '_>)->Result<(),Error> {
+    use aluminos_acpi::host::HostError;
+    let read_word=|offset|->Result<u32,Error> {
+        // SAFETY: caller has completed the transfer; buffers remain retained.
+        let lo=unsafe {data.read_u16(offset)}.map_err(|_|HostError::Denied)?;
+        let hi=unsafe {data.read_u16(offset+2)}.map_err(|_|HostError::Denied)?;
+        Ok(u32::from(lo)|(u32::from(hi)<<16))
+    };
+            for i in 0..16384 {
+                let expected=pattern(i as u32);let observed=read_word(65536+i*4)?;
+                if observed!=expected {return Err(Error::Data {address:crate::nvidia_ce::OUTPUT,word:i,expected,observed});}
+            }
+            for i in 0..16384 {
+                let expected=pattern(i as u32);let observed=read_word(i*4)?;
+                if observed!=expected {return Err(Error::Data {address:crate::nvidia_ce::INPUT,word:i,expected,observed});}
+            }
+            for i in 1..1024 {
+                let observed=read_word(131072+i*4)?;
+                if observed!=0 {return Err(Error::Data {address:crate::nvidia_ce::FENCE,word:i,expected:0,observed});}
+            }
+    Ok(())
 }
 
 #[cfg(not(test))]
