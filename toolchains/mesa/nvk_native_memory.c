@@ -400,6 +400,66 @@ static bool alias_copy(struct nvkmd_ctx *ctx, struct nvkmd_mem *commands,
    struct nvkmd_ctx_exec exec = { .addr = command_address, .size_B = 44 };
    return nvkmd_ctx_exec(ctx, NULL, 1, &exec) == VK_SUCCESS && words[128] == expected;
 }
+/* Exercise the common Mesa failure path with a deterministic map failure.
+ * Keep the object in the fixture until inspection, so an incorrect direct
+ * free reports a failed invariant rather than a use-after-free in the test. */
+struct map_failure_fixture {
+   struct nvkmd_dev dev;
+   struct nvkmd_mem mem;
+   struct nvkmd_va va;
+   bool fail_map, freed_unlinked;
+   unsigned frees;
+   uint32_t storage;
+};
+static VkResult fixture_map(struct nvkmd_mem *mem, struct vk_object_base *log,
+                            enum nvkmd_mem_map_flags flags, void *fixed, void **out)
+{
+   struct map_failure_fixture *f = (void *)mem->dev;
+   if (f->fail_map) return VK_ERROR_MEMORY_MAP_FAILED;
+   *out = &f->storage; return VK_SUCCESS;
+}
+static void fixture_unmap(struct nvkmd_mem *mem, enum nvkmd_mem_map_flags flags, void *map) {}
+static void fixture_free(struct nvkmd_mem *mem)
+{
+   struct map_failure_fixture *f = (void *)mem->dev;
+   f->frees++;
+   f->freed_unlinked = list_is_empty(&f->dev.mems) && mem->refcnt == 0 && mem->map_cnt == 0 && !mem->map;
+   simple_mtx_destroy(&mem->map_mutex);
+}
+static VkResult fixture_allocate(struct nvkmd_dev *dev, struct vk_object_base *log,
+                                 uint64_t size, uint64_t alignment, enum nvkmd_mem_flags flags,
+                                 struct nvkmd_mem **out)
+{
+   static const struct nvkmd_mem_ops ops = { .map = fixture_map, .unmap = fixture_unmap, .free = fixture_free };
+   struct map_failure_fixture *f = (void *)dev;
+   nvkmd_mem_init(dev, &f->mem, &ops, flags, size, 4096);
+   f->va = (struct nvkmd_va) { .addr = 0x10000, .size_B = size };
+   f->mem.va = &f->va; *out = &f->mem; return VK_SUCCESS;
+}
+static bool qualify_map_failure(void)
+{
+   static const struct nvkmd_dev_ops ops = { .alloc_mem = fixture_allocate };
+   struct map_failure_fixture f = { .dev.ops = &ops, .fail_map = true };
+   list_inithead(&f.dev.mems); simple_mtx_init(&f.dev.mems_mutex, mtx_plain);
+   struct nvkmd_mem *out = NULL;
+   VkResult result = nvkmd_dev_alloc_mapped_mem(&f.dev, NULL, 4096, 4096, NVKMD_MEM_GART, NVKMD_MEM_MAP_RDWR, &out);
+   bool ok = result == VK_ERROR_MEMORY_MAP_FAILED && !out && f.frees == 1 && f.freed_unlinked;
+   /* Do not traverse a dangling list if the regression is present. */
+   if (ok) {
+      struct nvkmd_mem *found = nvkmd_dev_lookup_mem_by_va(&f.dev, 0x10000, NULL);
+      ok = found == NULL;
+      if (found) nvkmd_mem_unref(found);
+      f.fail_map = false;
+      result = nvkmd_dev_alloc_mapped_mem(&f.dev, NULL, 4096, 4096, NVKMD_MEM_GART, NVKMD_MEM_MAP_RDWR, &out);
+      ok &= result == VK_SUCCESS && out == &f.mem && out->map == &f.storage && out->map_cnt == 1;
+      if (result == VK_SUCCESS) {
+         nvkmd_mem_unmap(out, 0); nvkmd_mem_unref(out);
+      }
+      ok &= f.frees == 2 && f.freed_unlinked;
+   }
+   simple_mtx_destroy(&f.dev.mems_mutex); return ok;
+}
+
 static bool qualify_addresses(struct nvkmd_dev *dev, struct nvkmd_ctx *ctx)
 {
    struct nvkmd_mem *a = NULL, *b = NULL, *commands = NULL;
@@ -454,6 +514,7 @@ finish:
 
 bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_memory_ops *ops, const struct aluminos_nvk_render_info *info)
 {
+   if (!qualify_map_failure()) return false;
    struct nvkmd_dev *dev = aluminos_nvk_memory_device(owner, ops, info);
    if (!dev) return false;
    if (dev->pdev->dev_info.sm != info->sm || dev->pdev->dev_info.tpc_count != info->tpc_count ||

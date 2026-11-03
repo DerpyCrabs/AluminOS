@@ -42,6 +42,10 @@ def adapt(name, text):
         text = text[:start] + text[end:]
         text = replace_once(text, '         if (result == VK_SUCCESS)\n            mem->map = map;',
                             '         if (result == VK_SUCCESS)\n            mem->map = map;\n         else\n            mem->map_cnt--;')
+        # alloc_mem has already published the object in dev->mems. Unwind
+        # through the common reference path so lookup cannot retain freed data.
+        text = replace_once(text, '      mem->ops->free(mem);\n      return result;',
+                            '      nvkmd_mem_unref(mem);\n      return result;')
     elif name in ('nvk_physical_device.c', 'nvk_physical_device.h'):
         text = replace_once(text, 'nvk_create_drm_physical_device(', 'nvk_create_native_physical_device(')
         text = replace_once(text, 'struct _drmDevice *drm_device,', 'struct nvkmd_pdev *nvkmd,')
