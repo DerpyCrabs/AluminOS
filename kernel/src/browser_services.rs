@@ -42,7 +42,7 @@ pub struct Inputs {
     pub desktop: Desktop,
     pub window: WindowId,
     pub view_id: u64,
-    pub output: Frame,
+    #[cfg(not(feature="test-browser-mesa"))] pub output: Frame,
     pub display: Box<dyn aluminos_display::Display>,
     #[cfg(feature="test-browser-mesa")] pub gpu:Option<Box<crate::nvidia_probe::RetainedDisplay>>,
     pub callbacks: Callbacks,
@@ -136,7 +136,7 @@ struct PendingOutput {
 struct Overlay {
     view:u64,viewport:aluminos_scene::Rect,
     x:i32,y:i32,size:u16,text:String,session:aluminos_browser_interaction::Session,
-    width:u32,frame:Frame,
+    width:u32,frame:aluminos_scene::Image,
 }
 impl State {
     #[cfg(feature="test-browser-shell")]
@@ -184,6 +184,11 @@ impl State {
     pub(crate) fn probe_http_retirement(&self) -> (usize, usize, bool, bool) {
         self.http.probe_retirement()
     }
+    #[cfg(feature="test-browser-mesa")]
+    pub(crate) fn initial_viewport(&self)->Result<(u32,u32),()> {
+        let bounds=self.desktop.bounds(self.window).ok_or(())?;
+        Ok((bounds.width,bounds.height.checked_sub(36).filter(|height|*height!=0).ok_or(())?))
+    }
     pub fn new(i: Inputs) -> Result<Self,()> {
         let logical_output=i.display.info();
         let mut state=Self {
@@ -218,7 +223,9 @@ impl State {
             scanout_source: None,
             chrome_only: false,
             chrome_epoch: 1,
-            output: Some(i.output),pending_output:None,
+            #[cfg(not(feature="test-browser-mesa"))] output:Some(i.output),
+            #[cfg(feature="test-browser-mesa")] output:None,
+            pending_output:None,
             #[cfg(feature="test-browser-mesa")] gpu_dirty:true,
             #[cfg(feature="test-browser-mesa")] gpu_frame:0,
             #[cfg(feature="test-browser-mesa")] gpu_verification_requested:false,
@@ -403,8 +410,15 @@ impl State {
         if let Some(rect)=line.metrics.underline_rect(0..text.len()) {
             for x in 0..rect.width.min(line.frame.width()) {let offset=rect.y as usize*line.frame.stride()+x as usize*4;line.frame.bytes_mut()[offset..offset+4].copy_from_slice(&[40,80,180,255]);}
         }
+        // Preserve the existing opaque white preedit backing, but publish it
+        // once as a retained image instead of patching the CPU output each frame.
+        for pixel in line.frame.bytes_mut().chunks_exact_mut(4) {
+            let inverse=255-pixel[3];
+            for c in 0..3 {pixel[c]=pixel[c].saturating_add(inverse);}pixel[3]=255;
+        }
+        let frame=line.frame.freeze().map_err(|_|())?;
         self.invalidate_preedit();
-        self.preedit=Some(Overlay {view:s.view_id,viewport:bounds,x:s.x,y:s.y,size,text:String::from(text),session:s.session,width,frame:line.frame});
+        self.preedit=Some(Overlay {view:s.view_id,viewport:bounds,x:s.x,y:s.y,size,text:String::from(text),session:s.session,width,frame});
         self.render();Ok(true)
     }
     fn invalidate_preedit(&mut self) {
@@ -418,7 +432,17 @@ impl State {
                 y:(i64::from(w.y)+top) as i32,width:(right-left) as u32,height:(bottom-top) as u32});
         }
     }
+    fn refresh_preedit_scene(&mut self)->Result<(),()> {
+        let Some(overlay)=&self.preedit else {return self.desktop.set_transient_image(None).map_err(|_|());};
+        let Some((viewport,owner))=self.preedit_viewport(overlay.view) else {return self.desktop.set_transient_image(None).map_err(|_|());};
+        let regions=if let Some(owner)=owner {self.desktop.visible_body_regions(owner).map_err(|_|())?}
+            else if self.shell_view==Some(overlay.view) {self.desktop.shell_interactive_regions().to_vec()}
+            else {alloc::vec![viewport]};
+        let image=overlay.frame.region(0,0,overlay.width.min(overlay.frame.width()),overlay.frame.height()).map_err(|_|())?;
+        self.desktop.set_transient_image(Some((&image,aluminos_scene::Point{x:overlay.x,y:overlay.y},viewport,&regions))).map_err(|_|())
+    }
     pub fn render(&mut self) {
+        self.refresh_preedit_scene().expect("retained preedit geometry");
         #[cfg(feature="test-browser-mesa")]
         {self.gpu_dirty=true;return;}
         self.finish_output().expect("complete previous composition before rendering");
@@ -433,7 +457,6 @@ impl State {
         self.scanout = None;
         if !self.output_valid {self.desktop.invalidate_all();}
         self.invalidate_preedit();
-        let overlay_geometry=self.preedit.as_ref().and_then(|o|self.preedit_viewport(o.view));
         let output=self.output.as_mut().expect("owned composition output");
         let damage=self.desktop.render_pending(output).expect("owned output geometry");
         self.output_damage.extend(damage.into_iter().map(|r|aluminos_display::DamageRect{
@@ -460,26 +483,6 @@ impl State {
                 }
             }
         }
-        let Some(overlay)=&self.preedit else{return;};
-        let Some((window,owner))=overlay_geometry else{return;};
-        let visible=owner.and_then(|id|self.desktop.visible_body_regions(id).ok());
-        // Clip transient text to this view's actual visible body, or registered
-        // shell controls. Retained browser/shell images remain unchanged.
-        for y in 0..overlay.frame.height() {for x in 0..overlay.width.min(overlay.frame.width()) {
-            let vx=i64::from(overlay.x)+i64::from(x);let vy=i64::from(overlay.y)+i64::from(y);
-            if vx<0 || vy<0 || vx>=i64::from(window.width) || vy>=i64::from(window.height){continue;}
-            let dx=i64::from(window.x)+vx;let dy=i64::from(window.y)+vy;
-            if dx<0||dy<0||dx>=i64::from(output.width())||dy>=i64::from(output.height()){continue;}
-            if let Some(regions)=&visible {
-                if !regions.iter().any(|r|dx>=i64::from(r.x)&&dy>=i64::from(r.y)&&dx<i64::from(r.x)+i64::from(r.width)&&dy<i64::from(r.y)+i64::from(r.height)) {continue;}
-            } else if self.shell_view==Some(overlay.view) && !self.desktop.shell_interactive_hit(aluminos_scene::Point{x:dx as i32,y:dy as i32}) {continue;}
-            let from=y as usize*overlay.frame.stride()+x as usize*4;
-            let to=dy as usize*output.stride()+dx as usize*4;
-            let src=&overlay.frame.bytes()[from..from+4];
-            let channels=if output.format()==overlay.frame.format() {[0,1,2]}else{[2,1,0]};
-            let dst=&mut output.bytes_mut()[to..to+4];
-            for c in 0..3 {dst[c]=(u32::from(src[channels[c]])+255-u32::from(src[3])) as u8;}dst[3]=255;
-        }}
     }
     pub unsafe fn start(
         &mut self,
@@ -932,8 +935,7 @@ impl State {
     #[cfg(feature="test-browser-mesa")]
     pub(crate) fn capture_gpu_frame(&mut self,host:&crate::acpi_host::BootstrapHost)->Result<Option<(aluminos_scene::composition::Composition,Option<Frame>,u64)>,()> {
         if !self.gpu_dirty || self.gpu_pending.is_some() || self.output_suspended {return Ok(None);}
-        // Transient preedit must become a scene leaf before it can use this path.
-        if self.preedit.is_some() {return Err(());}
+        self.refresh_preedit_scene()?;
         let verify=self.shell_presented_frame!=0 && !self.gpu_verification_requested;
         self.gpu_frame=self.gpu_frame.checked_add(1).ok_or(())?;
         // State is already masked: publish the start before doing any work,

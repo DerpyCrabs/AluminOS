@@ -570,3 +570,6 @@ mod surface_tests {
         assert!(q.is_empty(),"native movement must not depend on dispatching JS");
     }
 }
+
+#[cfg(test)]
+mod preedit_scene;

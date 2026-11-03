@@ -1582,6 +1582,16 @@ regression cycles, including resource restoration and device shutdown.
 This is an intermediate browser integration, not goal completion: 30-second
 window movement averaged approximately 53 and 44 observed presentations/s in
 the two runs. Controlled compositor-only pacing, long-run memory behavior,
-browser GPU teardown, preedit overlays and removal of the unused legacy CPU
-output allocation still need work. Browser-content rasterization remains CPU;
+and browser GPU teardown still need work. Browser-content rasterization remains CPU;
 GPU Skia, WebGL/WebGPU and video are outside this compositor milestone.
+
+The GPU browser profile no longer allocates the legacy full-screen CPU output;
+its initial window and browser viewport follow the selected display extent.
+Preedit is a retained, clipped Desktop image shared by CPU and Vulkan rendering,
+including occlusion, publication reuse and removal. Host regression tests cover
+the actual browser publication method and the full Desktop suite
+(`mind/run.3kwmdMlN`). Both browser cycles passed in `mind/run.u4o1ejKB`.
+Both native Mesa cycles passed in `mind/run.R8eler3j`: the translucent transient
+layer matched scanout pixels, moving it uploaded zero bytes, and clearing it
+released its texture. Full session teardown restored VRAM. These tests do not
+establish physical IME interaction or sustained 60 fps.

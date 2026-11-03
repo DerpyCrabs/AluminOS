@@ -666,12 +666,15 @@ def validate_mesa_result(code, serial):
         desktop_extent = (width, height)
         if (i in (1, 3, 4) and uploaded != 0) or (i == 2 and not 0 < uploaded <= 4096) or (i == 0 and not uploaded):
             raise RuntimeError('Desktop movement or update uploaded unexpected pixels')
-        if (i == 4 and textures != 0) or (i < 4 and textures != 2):
+        if textures != (3 if i < 2 else 2 if i < 4 else 0):
             raise RuntimeError('Desktop texture lifetime mismatch')
         if not lines.index(resources[1]) < lines.index(line) < lines.index(marker):
             raise RuntimeError('Desktop presentation lifecycle mismatch')
         previous_stamp = stamp
         uploaded_total += uploaded
+    transient = 'AluminOS: MESA desktop-transient frames=2 clipped=verified motion=zero-upload clear=reclaimed'
+    if lines.count(transient) != 1 or not lines.index(desktop[-1]) < lines.index(transient) < lines.index(marker):
+        raise RuntimeError('Missing transient image GPU verification')
     handoff = 'AluminOS: MESA desktop-handoff frames=5 producer=independent inputs=released-before-retirement'
     if lines.count(handoff) != 1 or not lines.index(desktop[-1]) < lines.index(handoff) < lines.index(marker):
         raise RuntimeError('Missing independent Desktop composition handoff')

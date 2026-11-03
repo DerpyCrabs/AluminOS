@@ -8,4 +8,7 @@ fn main() {
     let start=source.find("    pub fn route_input(").unwrap();
     let end=start+source[start..].find("    pub fn clear_preedit(").unwrap();
     fs::write(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("route_input.rs"),format!("impl State {{\n{}\n}}",&source[start..end])).unwrap();
+    let start=source.find("    fn refresh_preedit_scene(").unwrap();
+    let end=start+source[start..].find("    pub fn render(").unwrap();
+    fs::write(PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("preedit_scene.rs"),format!("impl State {{\n{}\n}}",&source[start..end])).unwrap();
 }

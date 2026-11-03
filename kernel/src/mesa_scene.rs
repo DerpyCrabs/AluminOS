@@ -146,6 +146,9 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     for (i,p) in content.bytes_mut().chunks_exact_mut(4).enumerate() {
         p.copy_from_slice(&[(i%100) as u8,20,40,128]);
     }
+    let mut transient=Frame::new(16,8,64).unwrap();
+    for p in transient.bytes_mut().chunks_exact_mut(4) {p.copy_from_slice(&[80,20,40,128]);}
+    let transient=transient.freeze().unwrap();
     let image=content.freeze().unwrap();
     desktop.set_content(a,image.clone()).unwrap();
     desktop.set_content(b,image).unwrap();
@@ -154,6 +157,10 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     let mut last_stamp=0;let mut total=0;
     for step in 0..5 {
         if step==1 {desktop.set_bounds(a,Rect{x:(w-ww) as i32,y:0,..first}).unwrap();}
+        if step<2 {
+            let viewport=desktop.bounds(a).unwrap();
+            desktop.set_transient_image(Some((&transient,aluminos_scene::Point{x:-4,y:36},viewport,&[viewport,viewport]))).unwrap();
+        } else {desktop.set_transient_image(None).unwrap();}
         if step==2 {
             let mut replacement=Frame::new(ww,wh,ww as usize*4).unwrap();
             for (i,p) in replacement.bytes_mut().chunks_exact_mut(4).enumerate() {p.copy_from_slice(&[(i%100) as u8,20,40,128]);}
@@ -184,13 +191,14 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         assert!(result.stamp>last_stamp);last_stamp=result.stamp;total+=result.uploaded;
         if step==1 || step==3 || step==4 {assert_eq!(result.uploaded,0,"geometry must not upload content");}
         if step==2 {assert!(result.uploaded>0 && result.uploaded<=32*32*4,"one dirty tile");}
-        if step==4 {assert_eq!(result.textures,0,"closed windows retire GPU images");}
+        assert_eq!(result.textures,if step<2 {3}else if step<4 {2}else{0},"transient and closed windows retire GPU images");
         check(unsafe {aluminos_nvk_scene_readback(renderer.native.as_ptr(),observed.as_mut_ptr(),observed.len(),w as usize*4)}).expect("presented desktop readback");
         for (i,(&actual,&want)) in observed.iter().zip(expected.bytes()).enumerate() {
             if actual.abs_diff(want)>1 {panic!("desktop step={step} byte={i} actual={actual} expected={want}");}
         }
         crate::cxx_guest::output(alloc::format!("AluminOS: MESA desktop frame={step} extent={w}x{h} upload-bytes={} textures={} draws={} pixels=verified stamp={}\n",result.uploaded,result.textures,result.draws,result.stamp).as_bytes());
     }
+    crate::cxx_guest::output(b"AluminOS: MESA desktop-transient frames=2 clipped=verified motion=zero-upload clear=reclaimed\n");
     crate::cxx_guest::output(b"AluminOS: MESA desktop-handoff frames=5 producer=independent inputs=released-before-retirement\n");
     crate::cxx_guest::output(b"AluminOS: MESA desktop-queue frames=5 submit=deferred commands=retained retirement=fence-poll\n");
     assert_eq!(renderer.poll().unwrap_err(),-13,"scene completion consumed once");

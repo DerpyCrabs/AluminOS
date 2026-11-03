@@ -72,6 +72,7 @@ pub struct Desktop {
     scene: Scene,
     background: NodeId,
     shell_overlay: NodeId,
+    transient_overlay: NodeId,
     shell_image: Option<Image>,
     shell_regions: Vec<Rect>,
     shell_regions_dirty: bool,
@@ -121,11 +122,13 @@ impl Desktop {
             ),
         )?;
         let shell_overlay=scene.insert(None,Node::group())?;
+        let transient_overlay=scene.insert(None,Node::group())?;
         let cursor = scene.insert(None, Node::group())?;
         Ok(Self {
             scene,
             background,
             shell_overlay,
+            transient_overlay,
             shell_image:None,
             shell_regions:Vec::new(),shell_regions_dirty:false,
             shell_interactive:Vec::new(),
@@ -296,10 +299,17 @@ impl Desktop {
         let mut regions=alloc::vec![body];
         for upper in windows.iter().skip_while(|w|w.id!=id).skip(1) {regions=subtract_regions(regions,upper.bounds).ok()?;}
         for overlay in interactive {regions=subtract_regions(regions,*overlay).ok()?;}
-        proof::attest(image,frame,body,regions)
+        proof::attest(image,frame,body,self.exclude_transient(regions)?)
     }
     pub fn overlay_proof(&self,frame:&Frame)->Option<proof::BodyProof> {
-        proof::attest(self.shell_image.as_ref()?,frame,Rect{x:0,y:0,width:self.width,height:self.height},self.presented.as_ref().map_or_else(||self.shell_interactive.clone(),|p|p.interactive.clone()))
+        let regions=self.presented.as_ref().map_or_else(||self.shell_interactive.clone(),|p|p.interactive.clone());
+        proof::attest(self.shell_image.as_ref()?,frame,Rect{x:0,y:0,width:self.width,height:self.height},self.exclude_transient(regions)?)
+    }
+    fn exclude_transient(&self,mut regions:Vec<Rect>)->Option<Vec<Rect>> {
+        if let Content::Images(images)=&self.scene.get(self.transient_overlay).ok()?.content {
+            for (p,image) in images {regions=subtract_regions(regions,Rect{x:p.x,y:p.y,width:image.width(),height:image.height()}).ok()?;}
+        }
+        Some(regions)
     }
     /// Retain UI pixels without modifying browser frames. LibWeb's outer
     /// canvas may be opaque: exclude visible body rectangles using zero-copy
@@ -428,6 +438,44 @@ impl Desktop {
         let damage=self.prepare_damage(self.shell_interactive.iter().chain(&regions).copied())?;
         self.commit_shell_regions(prepared)?;
         self.shell_interactive=regions;
+        if let Some(damage)=damage {self.damage=damage;}
+        Ok(())
+    }
+    /// The regions belonging to the currently displayed shell publication.
+    pub fn shell_interactive_regions(&self)->&[Rect] {self.active_shell_regions()}
+    /// Retain one transient image above windows and below the software cursor.
+    /// Position is local to viewport; visible regions are output coordinates.
+    /// Overlapping clips are unioned so translucent pixels blend exactly once.
+    /// All views share the original image allocation; moving text copies no pixels.
+    pub fn set_transient_image(&mut self,content:Option<(&Image,Point,Rect,&[Rect])>)->Result<(),Error> {
+        let mut images=Vec::new();
+        if let Some((image,position,viewport,visible))=content {
+            let x=i64::from(viewport.x)+i64::from(position.x);let y=i64::from(viewport.y)+i64::from(position.y);
+            let mut covered:Vec<Rect>=Vec::new();
+            for clip in visible {
+                let left=x.max(i64::from(viewport.x)).max(i64::from(clip.x)).max(0);
+                let top=y.max(i64::from(viewport.y)).max(i64::from(clip.y)).max(0);
+                let right=(x+i64::from(image.width())).min(i64::from(viewport.x)+i64::from(viewport.width))
+                    .min(i64::from(clip.x)+i64::from(clip.width)).min(i64::from(self.width));
+                let bottom=(y+i64::from(image.height())).min(i64::from(viewport.y)+i64::from(viewport.height))
+                    .min(i64::from(clip.y)+i64::from(clip.height)).min(i64::from(self.height));
+                if left>=right || top>=bottom {continue;}
+                let mut pieces=Vec::new();pieces.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
+                pieces.push(Rect{x:left as i32,y:top as i32,width:(right-left) as u32,height:(bottom-top) as u32});
+                for prior in &covered {pieces=subtract_regions(pieces,*prior)?;}
+                images.try_reserve(pieces.len()).map_err(|_|Error::NoSpace)?;
+                covered.try_reserve(pieces.len()).map_err(|_|Error::NoSpace)?;
+                for r in pieces {
+                    images.push((Point{x:r.x,y:r.y},image.region((i64::from(r.x)-x) as u32,(i64::from(r.y)-y) as u32,r.width,r.height)?));
+                    covered.push(r);
+                }
+            }
+        }
+        let previous=match &self.scene.get(self.transient_overlay)?.content {Content::Images(images)=>images.as_slice(),_=>&[]};
+        if previous.len()==images.len() && previous.iter().zip(&images).all(|((a,i),(b,j))|a==b && i.same_publication(j)) {return Ok(());}
+        let damage=self.prepare_damage(previous.iter().chain(&images).map(|(p,i)|Rect{x:p.x,y:p.y,width:i.width(),height:i.height()}))?;
+        let mut node=Node::group();node.content=Content::Images(images);
+        self.scene.update(self.transient_overlay,node)?;
         if let Some(damage)=damage {self.damage=damage;}
         Ok(())
     }
@@ -784,6 +832,7 @@ impl Desktop {
             if let Some(damage)=self.prepare_damage(core::iter::once(rect))? {self.damage=damage;}
             self.deferred_cursor_damage=None;
         }
+        self.scene.raise(self.transient_overlay)?;self.scene.raise(self.cursor)?;
         let result = compose(&self.scene, &self.damage)?;
         Ok((result, core::mem::take(&mut self.damage)))
     }

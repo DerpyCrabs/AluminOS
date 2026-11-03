@@ -280,3 +280,45 @@ fn composition_capture_consumes_damage_and_keeps_independent_geometry() {
     assert_eq!(second_rect.x-first_rect.x,190);
     assert_eq!(first_rect.y,second_rect.y);
 }
+
+#[test]
+fn transient_image_is_clipped_retained_and_removed_by_both_compositors() {
+    use aluminos_scene::composition::Source;
+    let mut d=Desktop::new(160,120).unwrap();
+    let w=d.add_window(Rect{x:10,y:10,width:100,height:100},Color::rgba(0,0,0,255)).unwrap();
+    d.set_content(w,image(100,64,[20,40,60,255])).unwrap();
+    let glyph=image(20,10,[80,0,0,128]);
+    let viewport=Rect{x:10,y:46,width:100,height:64};
+    let clips=[Rect{x:10,y:46,width:15,height:10},Rect{x:15,y:46,width:15,height:10}];
+    d.set_transient_image(Some((&glyph,Point{x:-5,y:0},viewport,&clips))).unwrap();
+    let mut out=Frame::new(160,120,640).unwrap();d.render_pending(&mut out).unwrap();
+    assert_eq!(pixel(&out,10,46),[90,20,30,255]);
+    assert_eq!(pixel(&out,20,46),[90,20,30,255],"overlapping clips must not double blend");
+    assert_eq!(pixel(&out,25,46),[20,40,60,255],"image and viewport clipping");
+    let proof=d.body_proof(w,&out).unwrap();assert_eq!(proof.source,proof.output,"body proof excludes transient pixels");
+    let (first,_)=d.capture_composition().unwrap();
+    let retained:Vec<_>=first.draws().filter_map(|draw|match draw.source {Source::Image{image,..} if image.width()==15=>Some(image.clone()),_=>None}).collect();
+    assert!(!retained.is_empty());
+    d.set_transient_image(Some((&glyph,Point{x:-5,y:0},viewport,&clips))).unwrap();
+    let (second,damage)=d.capture_composition().unwrap();assert!(damage.is_empty(),"unchanged publication has no damage");
+    assert!(second.draws().any(|draw|matches!(draw.source,Source::Image{image,..} if retained.iter().any(|old|old.same_publication(image)))));
+    d.set_transient_image(None).unwrap();let damage=d.render_pending(&mut out).unwrap();assert!(!damage.is_empty());
+    assert_eq!(pixel(&out,10,46),[20,40,60,255]);
+    // The already captured packet remains usable after the producer clears it.
+    assert!(first.draws().any(|draw|matches!(draw.source,Source::Image{image,..} if image.width()==15)));
+}
+
+#[test]
+fn transient_overlay_move_and_extreme_positions_preserve_pixels_and_damage() {
+    let mut d=Desktop::new(100,100).unwrap();let glyph=image(8,8,[240,240,240,255]);
+    let viewport=Rect{x:5,y:5,width:60,height:60};let clips=[viewport];
+    let mut out=Frame::new(100,100,400).unwrap();
+    d.set_transient_image(Some((&glyph,Point{x:0,y:0},viewport,&clips))).unwrap();d.render_pending(&mut out).unwrap();
+    assert_eq!(pixel(&out,5,5),[240,240,240,255]);
+    d.set_transient_image(Some((&glyph,Point{x:20,y:10},viewport,&clips))).unwrap();d.render_pending(&mut out).unwrap();
+    assert_eq!(pixel(&out,5,5),[24,28,38,255]);assert_eq!(pixel(&out,25,15),[240,240,240,255]);
+    for x in [i32::MIN,i32::MAX] {
+        d.set_transient_image(Some((&glyph,Point{x,y:0},viewport,&clips))).unwrap();d.render_pending(&mut out).unwrap();
+        assert_eq!(pixel(&out,25,15),[24,28,38,255]);
+    }
+}

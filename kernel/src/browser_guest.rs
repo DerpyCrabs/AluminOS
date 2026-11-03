@@ -559,11 +559,16 @@ fn setup(boot: Boot) -> Started {
         require(crate::thread_affinity::Placement::new(crate::browser_smp::homes().cpu_count(),
             current_scheduler().target().cpu().unwrap_or(0)).ok_or("HTTP placement")).worker(1),
         require(services().unwrap().clock.read(host.now_ns()).ok_or("HTTP clock")).0));
-    let mut desktop = require(aluminos_desktop::Desktop::new(1024,768));
+    #[cfg(feature="test-browser-mesa")]
+    let (desktop_width,desktop_height)=(display.info().width(),display.info().height());
+    #[cfg(not(feature="test-browser-mesa"))]
+    let (desktop_width,desktop_height)=(1024,768);
+    let mut desktop = require(aluminos_desktop::Desktop::new(desktop_width,desktop_height));
     let window = require(desktop.add_window(if cfg!(feature="test-browser-scanout") { aluminos_scene::Rect {x:0,y:0,width:1024,height:768} }
-        else { aluminos_scene::Rect {x:32,y:32,width:960,height:704} },
+        else { aluminos_scene::Rect {x:32,y:32,width:desktop_width.saturating_sub(64),height:desktop_height.saturating_sub(64)} },
         aluminos_scene::Color::rgba(240,240,240,255)));
     require(desktop.set_resizable(window,!cfg!(feature="test-browser-scanout")));
+    #[cfg(not(feature="test-browser-mesa"))]
     let output = require(aluminos_scene::Frame::new_with_format(1024,768,4096,aluminos_scene::PixelFormat::Bgra8Premultiplied));
     let owner: &'static BrowserOwner = Box::leak(Box::new(unsafe {BrowserOwner::new(host,frames,
         scheduler_access(),initial().id,crate::browser_owner::Hooks {context:context_ok,fatal:owner_fatal}, inputs,
@@ -574,7 +579,7 @@ fn setup(boot: Boot) -> Started {
             route:aluminos_http::client::Route {server_name:"aluminos.test".into(),authority:b"aluminos.test".to_vec(),endpoint},
             roots,time:&TLS_CLOCK,entropy:&TLS_RUNTIME,
             limits:crate::browser_services::limits(),
-            desktop,window,view_id:1,output,display,
+            desktop,window,view_id:1,#[cfg(not(feature="test-browser-mesa"))] output,display,
             #[cfg(feature="test-browser-mesa")] gpu:Some(gpu),
             #[cfg(feature="test-smp-browser-owner")] callbacks:crate::browser_http_probe::callbacks(),
             #[cfg(not(feature="test-smp-browser-owner"))] callbacks:crate::browser_services::Callbacks {
@@ -674,6 +679,9 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
     stage("entry");
     crate::copy_profile::enable();
     let url = INITIAL_URL.as_bytes();
+    #[cfg(feature="test-browser-mesa")]
+    let (width,height)=require(started.owner.state(|state|state.initial_viewport()));
+    #[cfg(not(feature="test-browser-mesa"))]
     let (width,height) = if cfg!(feature="test-browser-scanout") { (1024,732) } else { (960,668) };
     let result = unsafe {aluminos_browser_entry_v1_start(url.as_ptr(),url.len(),width,height,1)};
     foreground_console(|c| {writeln!(c,"AluminOS: BROWSER entry-result={result} startup=ready").ok();});
