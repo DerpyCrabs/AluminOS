@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 ROOT=Path(__file__).resolve().parents[1]
 source=(ROOT/'kernel/src/browser_owner.rs').read_text()
-start=source.index('    fn composite_ready(&self)')
+start=source.index('    fn composite_frame(&self,')
 method=source[start:source.index('    pub fn irq_mask(',start)]
 services=(ROOT/'kernel/src/browser_services.rs').read_text()
 start=services.index('    pub fn present_image(')
@@ -20,7 +20,8 @@ fn note(kind:u64,view:u64) {EVENTS.with(|e|e.borrow_mut().push((kind,view)));}
 mod ux_trace {pub fn record(_:u64,kind:u64,view:u64,_:u64,_:u64){super::note(kind,view);}}
 mod browser_guest {pub fn native_failure(_:std::fmt::Arguments) {}}
 struct Capture {view:u64}
-struct Ready {capture:Rc<Capture>,image:u64,revision:u64}
+mod shell_frames {pub struct Ready {pub capture:super::Rc<super::Capture>,pub image:u64,pub revision:u64}}
+use shell_frames::Ready;
 struct Frames {ready:Vec<Ready>}
 impl Frames {
  fn take_ready(&mut self)->Vec<Ready>{std::mem::take(&mut self.ready)}
@@ -49,12 +50,14 @@ impl Owner {
  fn die(&self)->!{panic!("publication failure")}
 '''+method+r'''
 }
-fn run(entries:&[(u64,u64,u64)],fail:bool)->Vec<(u64,u64)> {
+fn run(entries:&[(u64,u64,u64)],input:Option<bool>,fail:bool)->Vec<(u64,u64)> {
  EVENTS.with(|e|e.borrow_mut().clear());
  let owner=Owner{shell_frames:Lock(RefCell::new(Frames{ready:entries.iter().map(|&(view,image,revision)|Ready{capture:Rc::new(Capture{view}),image,revision}).collect()})),state:RefCell::new(State{fail}),surfaces:(),host:&Host};
- let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||owner.composite_ready()));
+ let mut frames=owner.shell_frames.lock().take_ready();
+ let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||owner.state(|s|
+  owner.composite_frame(s,&mut frames,|_|{if input.is_some(){note(5,0);}input.map(|redraw|(123,redraw))}))));
  assert_eq!(result.is_err(),fail);
- if !fail {assert_eq!(result.unwrap(),entries.iter().any(|&(view,image,_)|view!=99 && image!=0));}
+ if !fail {assert_eq!(result.unwrap(),input.is_some() || entries.iter().any(|&(view,image,_)|view!=99 && image!=0));}
  EVENTS.with(|e|std::mem::take(&mut *e.borrow_mut()))
 }
 fn main(){
@@ -64,24 +67,45 @@ fn main(){
  EVENTS.with(|e|assert_eq!(*e.borrow(),vec![(1,1),(1,1),(4,0)]));
  // Latest independent surfaces share one physical commit; acknowledgement is
  // emitted only after it, in the same established reverse-drain order.
- assert_eq!(run(&[(1,1,10),(2,1,0),(3,1,20)],false),vec![(1,3),(1,2),(1,1),(4,0),(2,0),(3,0),(14,3),(9,2),(14,1)]);
- assert!(run(&[],false).is_empty());
- assert_eq!(run(&[(99,1,1),(2,0,2)],false),vec![(1,2)]);
- assert_eq!(run(&[(1,1,1),(2,0,2)],false),vec![(1,2),(1,1),(4,0),(2,0),(3,0),(14,1)]);
- assert_eq!(run(&[(1,1,1),(2,1,2)],true),vec![(1,2),(1,1),(4,0),(2,0)]);
+ assert_eq!(run(&[(1,1,10),(2,1,0),(3,1,20)],None,false),vec![(1,3),(1,2),(1,1),(4,0),(2,0),(3,0),(14,3),(9,2),(14,1)]);
+ assert!(run(&[],None,false).is_empty());
+ assert_eq!(run(&[(99,1,1),(2,0,2)],None,false),vec![(1,2)]);
+ assert_eq!(run(&[(1,1,1),(2,0,2)],None,false),vec![(1,2),(1,1),(4,0),(2,0),(3,0),(14,1)]);
+ assert_eq!(run(&[(1,1,1),(2,1,2)],None,true),vec![(1,2),(1,1),(4,0),(2,0)]);
+ // Input and ready producer images must share exactly one render and one
+ // presentation, with both classes of acknowledgements after that commit.
+ assert_eq!(run(&[(1,1,10),(2,1,0)],Some(true),false),vec![(1,2),(1,1),(5,0),(4,0),(41,0),(2,0),(3,0),(9,2),(14,1),(42,0)]);
+ assert_eq!(run(&[],Some(true),false),vec![(5,0),(4,0),(41,0),(2,0),(3,0),(42,0)]);
+ assert_eq!(run(&[],Some(false),false),vec![(5,0),(42,0)]);
+ assert_eq!(run(&[(1,1,10)],Some(false),false),vec![(1,1),(5,0),(4,0),(2,0),(3,0),(14,1),(42,0)]);
+ assert_eq!(run(&[(1,1,10)],Some(true),true),vec![(1,1),(5,0),(4,0),(41,0),(2,0)]);
+
 }
 '''
 parent=ROOT/'target/compositor-batch-tests';parent.mkdir(parents=True,exist_ok=True)
 out=Path(tempfile.mkdtemp(dir=parent,prefix='run-'))
 src=out/'batch.rs';src.write_text(fixture)
-subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'batch')],check=True)
+subprocess.run(['rustc','--edition=2024','--cfg','feature="test-browser-shell"',str(src),'-o',str(out/'batch')],check=True)
 subprocess.run([str(out/'batch')],check=True,cwd=out)
+# The same production transaction also serves the non-shell input profile.
+legacy=fixture[:fixture.index('fn main(){')].replace('owner.composite_frame(s,&mut frames,','owner.composite_frame(s,')
+legacy+=r'''
+fn main(){
+ assert!(run(&[],None,false).is_empty());
+ assert_eq!(run(&[],Some(false),false),vec![(5,0),(42,0)]);
+ assert_eq!(run(&[],Some(true),false),vec![(5,0),(4,0),(41,0),(2,0),(42,0)]);
+ assert_eq!(run(&[],Some(true),true),vec![(5,0),(4,0),(41,0),(2,0)]);
+}
+'''
+src=out/'legacy.rs';src.write_text(legacy)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'legacy')],check=True)
+subprocess.run([str(out/'legacy')],check=True,cwd=out)
+
 
 start=source.index('pub extern "C" fn aluminos_compositor_v1_tick()')
 tick=source[start:source.index('/// # Safety',start)]
 tick_fixture=r'''
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
-static PUBLISHED:AtomicBool=AtomicBool::new(false);
 static INPUT:AtomicBool=AtomicBool::new(false);
 static POLLS:AtomicU64=AtomicU64::new(0);
 struct Id(u64);impl Id{fn get(self)->u64{self.0}}
@@ -90,7 +114,6 @@ struct Owner{compositor:AtomicU64,wake:Wake}
 impl Owner{
  fn check(&self){}
  fn die(&self)->!{panic!("owner mismatch")}
- fn composite_ready(&self)->bool{PUBLISHED.load(Ordering::Relaxed)}
  fn poll_input(&self)->bool{POLLS.fetch_add(1,Ordering::Relaxed);INPUT.load(Ordering::Relaxed)}
 }
 static OWNER:Owner=Owner{compositor:AtomicU64::new(9),wake:Wake};
@@ -98,13 +121,13 @@ struct Services;impl Services{fn get(&self)->&'static Owner{&OWNER}}
 static SERVICES:Services=Services;
 '''+tick+r'''
 fn main(){
- for (published,input,progress) in [(false,false,0),(true,false,1),(false,true,1),(true,true,1)]{
-  PUBLISHED.store(published,Ordering::Relaxed);INPUT.store(input,Ordering::Relaxed);POLLS.store(0,Ordering::Relaxed);
+ for (input,progress) in [(false,0),(true,1)]{
+  INPUT.store(input,Ordering::Relaxed);POLLS.store(0,Ordering::Relaxed);
   assert_eq!(aluminos_compositor_v1_tick(),progress);
   assert_eq!(POLLS.load(Ordering::Relaxed),1,"publication must not skip input polling");
  }
 }
 '''
 src=out/'tick.rs';src.write_text(tick_fixture)
-subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'tick')],check=True)
+subprocess.run(['rustc','--edition=2024','--cfg','feature="test-browser-shell"',str(src),'-o',str(out/'tick')],check=True)
 subprocess.run([str(out/'tick')],check=True,cwd=out)

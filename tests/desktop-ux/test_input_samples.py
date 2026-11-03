@@ -24,4 +24,24 @@ class InputSamples(unittest.TestCase):
         rows=self.rows();rows.insert(5,dict(rows[4]))
         for i,r in enumerate(rows):r['sequence']=i+1
         with self.assertRaises(ValueError):summarize(rows)
+    def test_producer_only_frame_is_not_attributed_to_unchanged_input(self):
+        rows=[r for r in self.rows() if r['kind']!='input-rendered']
+        rows[1]['detail']=0;rows[-1]['detail']=0
+        ack=dict(sequence=0,kind='content-presented',guest_ns=155,operation=99,detail=0,view=1)
+        rows.insert(-1,ack)
+        for i,r in enumerate(rows):r['sequence']=i+1
+        result=summarize(rows)
+        self.assertFalse(result['frames']);self.assertFalse(result['incomplete'])
+        self.assertEqual(result['producer_only_presentations'],1)
+        self.assertEqual(result['unpresented'],1)
+        for mutation in ('missing-ack','early-ack','mismatched-frame','redraw-disagreement'):
+            bad=[dict(r) for r in rows]
+            if mutation=='missing-ack':bad[-2]['kind']='task-running'
+            elif mutation=='early-ack':bad[-2]['guest_ns']=140
+            elif mutation=='mismatched-frame':bad[2]['operation']=8
+            else:bad[1]['detail']=1
+            try:
+                invalid=summarize(bad)
+            except ValueError:continue
+            self.assertTrue(invalid['incomplete']);self.assertFalse(invalid['frames'])
 if __name__=='__main__':unittest.main()

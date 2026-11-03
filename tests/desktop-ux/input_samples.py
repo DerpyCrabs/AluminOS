@@ -3,7 +3,7 @@ from scanout_samples import distribution
 
 
 def summarize(events):
-    pending={};frames=[];incomplete=[];unpresented=0
+    pending={};frames=[];incomplete=[];unpresented=0;producer_only=0
     for index,row in enumerate(events):
         kind=row['kind']
         if kind=='input':
@@ -27,11 +27,22 @@ def summarize(events):
                 incomplete.append({'input_ns':key,'reason':'missing or unordered input phases'});continue
             presentations=[r for r in rows if r['kind']=='scanout-begun']
             if not presentations:unpresented+=1;continue
-            if len(presentations)!=1 or not row['detail']:raise ValueError('ambiguous input presentation')
-            shown=presentations[0];routed=phases['input-routed'];rendered=phases['input-rendered']
+            if len(presentations)!=1:raise ValueError('ambiguous input presentation')
+            shown=presentations[0];routed=phases['input-routed']
+            if routed['detail']!=row['detail']:raise ValueError('inconsistent input redraw')
             stages=[r for r in rows if r['kind']=='scanout-stage-start']
             if len(stages)!=1:raise ValueError('ambiguous input staging')
             staged=stages[0]
+            if staged['operation']!=shown['operation']:raise ValueError('mixed input presentation frames')
+            if not row['detail']:
+                # A producer may share the tick with input that changed no
+                # pixels. Require its completed acknowledgement, then exclude
+                # this frame from input latency rather than inventing a sample.
+                publications=[r for r in rows if r['kind'] in ('presented','content-presented') and r['view']!=0]
+                if not publications or not routed['guest_ns']<=staged['guest_ns']<=shown['guest_ns']<=min(r['guest_ns'] for r in publications)<=row['guest_ns']:
+                    raise ValueError('unattributed non-input presentation')
+                producer_only+=1;unpresented+=1;continue
+            rendered=phases['input-rendered']
             if not routed['guest_ns']<=rendered['guest_ns']<=staged['guest_ns']<=shown['guest_ns']<=row['guest_ns']:
                 raise ValueError('input presentation order')
             frames.append(dict(input_sequence=rows[0]['sequence'],frame=shown['operation'],
@@ -44,4 +55,4 @@ def summarize(events):
     return dict(scope='Synchronous seat input poll to observed scanout; excludes deferred DOM handling, host/device arrival and physical panel latency.',
                 distributions={k:distribution([r[k] for r in frames]) for k in
                                ['route_ns','render_ns','prepare_ns','publish_ns','poll_to_observed_scanout_ns','service_ns']},
-                frames=frames,unpresented=unpresented,incomplete=incomplete)
+                frames=frames,unpresented=unpresented,producer_only_presentations=producer_only,incomplete=incomplete)

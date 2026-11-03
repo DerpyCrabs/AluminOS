@@ -239,37 +239,39 @@ impl BrowserOwner {
         if self.compositor.load(Ordering::Acquire)==self.wake.current_id().unwrap_or_else(|_|self.die()).get() {return;}
         self.assert_owner();
     }
-    #[cfg(feature="test-browser-shell")]
-    fn composite_ready(&self)->bool {
-        self.assert_state_context();
-        let mut frames={let _mask=self.irq_mask();self.shell_frames.lock().take_ready()};
-        let published=self.state(|s| {
-            // Each ready slot owns its latest view publication. Apply the whole
-            // snapshot before scanout, so independent producers do not consume
-            // one refresh wait each or expose intermediate desktop states.
-            let mut published=Vec::with_capacity(frames.len());
-            while let Some(ready)=frames.pop() {
-                let view=ready.capture.view;
-                let revision=ready.revision;
-                if !s.accepts_view(view) {continue;}
-                if !s.adopt_image(view,ready.image,Some(ready.capture)).unwrap_or_else(|_|{crate::browser_guest::native_failure(format_args!("compositor-publication view={view}"));self.die()}) {continue;}
-                published.push((view,revision));
+    /// Adopt producer pixels and route the same tick's input before one render.
+    /// The caller owns State and the input queue; acknowledgements follow the
+    /// shared presentation, never the intermediate producer-only desktop.
+    fn composite_frame(&self,s:&mut State,
+        #[cfg(feature="test-browser-shell")] frames:&mut Vec<shell_frames::Ready>,
+        input:impl FnOnce(&mut State)->Option<(u64,bool)>)->bool {
+        #[cfg(feature="test-browser-shell")]
+        let mut published=Vec::with_capacity(frames.len());
+        #[cfg(not(feature="test-browser-shell"))]
+        let published:Vec<(u64,u64)>=Vec::new();
+        #[cfg(feature="test-browser-shell")]
+        while let Some(ready)=frames.pop() {
+            let view=ready.capture.view;
+            let revision=ready.revision;
+            if !s.accepts_view(view) {continue;}
+            if !s.adopt_image(view,ready.image,Some(ready.capture)).unwrap_or_else(|_|{crate::browser_guest::native_failure(format_args!("compositor-publication view={view}"));self.die()}) {continue;}
+            published.push((view,revision));
+        }
+        let input=input(s);
+        let redraw=input.is_some_and(|(_,redraw)|redraw);
+        let progressed=!published.is_empty() || input.is_some();
+        if !published.is_empty() || redraw {
+            s.render();
+            if let Some((start,true))=input {crate::ux_trace::record(self.host.now_ns(),41,0,start,0);}
+            s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());
+            #[cfg(feature="test-browser-shell")]
+            s.observe_shell_scanout(self.host.now_ns());
+            for (view,revision) in published {
+                crate::ux_trace::record(self.host.now_ns(),if revision==0 {9}else{14},view,revision,0);
             }
-            let progressed=!published.is_empty();
-            if progressed {
-                s.render();
-                s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());
-                s.observe_shell_scanout(self.host.now_ns());
-                for (view,revision) in published {
-                    crate::ux_trace::record(self.host.now_ns(),if revision==0 {9}else{14},view,revision,0);
-                }
-            }
-            progressed
-        });
-        {let _mask=self.irq_mask();drop(frames);}
-        let retired=self.state(|s| {let _mask=self.irq_mask();self.shell_frames.lock().retire(|view|s.accepts_view(view))});
-        let _mask=self.irq_mask();drop(retired);
-        published
+        }
+        if let Some((start,redraw))=input {crate::ux_trace::record(self.host.now_ns(),42,0,start,u64::from(redraw));}
+        progressed
     }
     pub fn irq_mask(&self) -> IrqMask<'_> {
         self.check();
@@ -345,7 +347,9 @@ impl BrowserOwner {
     }
     fn poll_input(&self)->bool {
         self.assert_state_context();
-        let mut consumed=false;
+        let progressed;
+        #[cfg(feature="test-browser-shell")]
+        let mut frames={let _mask=self.irq_mask();self.shell_frames.lock().take_ready()};
         let schedule = {
             let _mask=self.irq_mask();
             let mut input=self.inputs.lock();
@@ -369,10 +373,9 @@ impl BrowserOwner {
                     batches.device_boundary();
                     device.poll(256,&mut batches).unwrap_or_else(|_|self.die());
                 }
-                if !batches.0.is_empty() {
-                    consumed=true;
+                let input_start=if !batches.0.is_empty() {
                     let input_start=self.host.now_ns();
-                    crate::ux_trace::record(input_start,1,0,0,batches.0.iter().map(|b|b.len() as u64).sum());
+                    crate::ux_trace::record(input_start,1,0,0,batches.0.iter().map(|b|b.len()).sum::<usize>() as u64);
                     #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
                     if !suspended && batches.0.iter().any(|events|!events.is_empty()) {self.host.note_primary_idle_activity();}
                     #[cfg(feature="test-browser-google")]
@@ -385,30 +388,35 @@ impl BrowserOwner {
                             crate::browser_guest::native_failure(format_args!("physical-input ns={stamp} events={events:?}"));
                         }
                     }
-                    let NativeSeat {routing,pending,..}=&mut *input;
-                    self.state(|s| {
-                        let mut redraw = false;
+                    Some(input_start)
+                } else {None};
+                let NativeSeat {routing,pending,..}=&mut *input;
+                progressed=self.state(|s|self.composite_frame(s,
+                    #[cfg(feature="test-browser-shell")] &mut frames,
+                    |s| {
+                        let input_start=input_start?;
+                        let mut redraw=false;
                         if suspended {
                             if crate::browser_diagnostics::verbose_diagnostics() {
-                                let reports:usize=batches.0.iter().map(|events|events.len()).sum();
+                                let reports:usize=batches.0.iter().map(|b|b.len()).sum();
                                 crate::browser_guest::native_failure(format_args!("output-suspended-drain reports={reports}"));
                             }
                         } else {
                             for events in &batches.0 {redraw |= s.route_input(routing,events,pending).unwrap_or_else(|_|self.die());}
                         }
                         crate::ux_trace::record(self.host.now_ns(),40,0,input_start,u64::from(redraw));
-                        if redraw {
-                            s.render();
-                            crate::ux_trace::record(self.host.now_ns(),41,0,input_start,0);
-                            s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());
-                        }
-                        crate::ux_trace::record(self.host.now_ns(),42,0,input_start,u64::from(redraw));
-                    });
-                }
+                        Some((input_start,redraw))
+                    }));
             }
             let has_work=!input.pending.is_empty();
             input.delivery.reserve(has_work).then(||input.delivery.retry_delay_ms())
         };
+        #[cfg(feature="test-browser-shell")]
+        {
+            let _mask=self.irq_mask();drop(frames);
+            let retired=self.state(|s|self.shell_frames.lock().retire(|view|s.accepts_view(view)));
+            drop(retired);
+        }
         if let Some(delay)=schedule {
             let task=BrowserTask {
                 capture:core::ptr::from_ref(self.immortal()).cast_mut().cast(),
@@ -424,7 +432,7 @@ impl BrowserOwner {
                 else {self.runtime.get().enqueue_after(delay,task);}
             }
         }
-        consumed
+        progressed
     }
     extern "C" fn deliver_input(capture:*mut core::ffi::c_void) {
         // SAFETY: only poll_input supplies this immortal BrowserOwner pointer;
@@ -1053,8 +1061,7 @@ pub extern "C" fn aluminos_compositor_v1_enter() {
 pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
     let owner=SERVICES.get();owner.check();
     if owner.compositor.load(Ordering::Acquire)!=owner.wake.current_id().unwrap_or_else(|_|owner.die()).get() {owner.die();}
-    let published=owner.composite_ready();
-    u32::from(owner.poll_input() || published)
+    u32::from(owner.poll_input())
 }
 /// # Safety
 /// The raster worker lends a completed BGRA premultiplied CPU surface, with

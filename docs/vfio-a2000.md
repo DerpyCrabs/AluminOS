@@ -1013,3 +1013,31 @@ The source image shows the real shell and controlled HTTPS document; its small
 red viewport marker is part of the fixture. Both captures completed on the
 first pause; the retry path is covered by executable host tests. Raw data is in
 `target/remote-evidence/mind/run.SDpb4A0d/logs/run-1793678335628365909-200812/`.
+
+The compositor now adopts ready producer images and routes native input before
+one render/presentation per tick. Producer and input acknowledgements follow
+that shared completion. Executable tests cover combined, producer-only,
+input-only, rejected-image and failed-presentation transactions in shell and
+non-shell profiles. Input analytics exclude producer-only frames from input
+latency and require their completed publication acknowledgement; inconsistent
+redraw flags, frame identities and acknowledgement order remain failures.
+
+Build: `spark-2/run.I4CJ3MUZ`; final host suite: `mind/run.1c8iSnid`.
+The first attempt, `mind/run.73Kiar0a` / `run-1793679164355944038-202781`,
+lost its SSH wrapper and left a partial local report. Recovered remote outcome
+failed the old input validator on a producer-only presentation. Raw recovery
+is retained in `target/a2000-research/unified-frame-recovered/`; replay with
+the corrected validator does not turn that original attempt into a passing run.
+
+The complete repeat `mind/run.Dmg3FEp6` passed both 180 s cycles with 30 s
+of page animation and window motion. Traces are complete, captures show the
+shell and owned HTTPS document, and stop acknowledgements completed. Active
+presentations were 1432/1623, with p99 33.333 ms in both. Browser publications
+were 214/109; p99 intervals were 349.995/3450.112 ms and maxima
+516.646/3683.183 ms. The second cycle's long browser stalls remain unresolved;
+this change establishes shared transactions, not a measured speedup or stable
+60 FPS. GPU completion still blocks the UI state owner. Physical output on
+both screens was confirmed again by the user; the secondary remains static.
+Reproduce with the same animation/drag/pinning command above and the
+`unified-frame-fat` ESP. Raw results are under
+`target/remote-evidence/mind/run.Dmg3FEp6/logs/run-1793679489482453843-203885/`.
