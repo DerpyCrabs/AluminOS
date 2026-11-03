@@ -250,3 +250,33 @@ fn composition_backend_failure_preserves_damage_without_cpu_frame() {
         Ok(())
     }).unwrap();
 }
+
+#[test]
+fn composition_capture_consumes_damage_and_keeps_independent_geometry() {
+    use aluminos_scene::composition::Source;
+    let mut desktop=Desktop::new(400,240).unwrap();
+    let old=Rect{x:10,y:40,width:100,height:100};
+    let window=desktop.add_window(old,Color::rgba(0,0,0,255)).unwrap();
+    let pixels=image(100,64,[10,20,30,255]);
+    desktop.set_content(window,pixels.clone()).unwrap();
+    let (first,damage)=desktop.capture_composition().unwrap();
+    assert!(!damage.is_empty());
+    desktop.compose_pending::<_,aluminos_scene::Error>(|_,damage| {
+        assert!(damage.is_empty()); Ok(())
+    }).unwrap();
+    desktop.set_bounds(window,Rect{x:200,..old}).unwrap();
+    let (second,damage)=desktop.capture_composition().unwrap();
+    assert!(!damage.is_empty());
+    drop(desktop);
+    let location=|packet:&aluminos_scene::composition::Composition| {
+        packet.draws().find_map(|draw| match draw.source {
+            Source::Image{image,..} if image.same_publication(&pixels)=>Some((draw.id,draw.destination)),
+            _=>None,
+        }).unwrap()
+    };
+    let (first_id,first_rect)=location(&first);
+    let (second_id,second_rect)=location(&second);
+    assert_eq!(first_id,second_id);
+    assert_eq!(second_rect.x-first_rect.x,190);
+    assert_eq!(first_rect.y,second_rect.y);
+}

@@ -765,6 +765,13 @@ impl Desktop {
         self.compose_pending(|scene, damage| CpuRenderer.render_damage(scene, frame, damage))
             .map(|(_, damage)| damage)
     }
+    /// Capture immutable drawing inputs for execution outside the desktop
+    /// owner's lock. The receiver must submit this packet or restore its damage
+    /// on cancellation; capture itself does not acknowledge display completion.
+    pub fn capture_composition(&mut self) -> Result<(aluminos_scene::composition::Composition, Vec<Rect>), Error> {
+        let (width, height) = (self.width, self.height);
+        self.compose_pending(|scene, _| scene.capture_composition(width, height))
+    }
     /// Prepare the retained scene for a backend without allocating or painting
     /// a CPU output frame. Damage is consumed only if the backend accepts it;
     /// on failure it remains pending for retry. The backend owns any resources

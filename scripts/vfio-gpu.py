@@ -662,6 +662,9 @@ def validate_mesa_result(code, serial):
             raise RuntimeError('Desktop presentation lifecycle mismatch')
         previous_stamp = stamp
         uploaded_total += uploaded
+    handoff = 'AluminOS: MESA desktop-handoff frames=5 producer=independent inputs=released-before-retirement'
+    if lines.count(handoff) != 1 or not lines.index(desktop[-1]) < lines.index(handoff) < lines.index(marker):
+        raise RuntimeError('Missing independent Desktop composition handoff')
     queue = 'AluminOS: MESA desktop-queue frames=5 submit=deferred commands=retained retirement=fence-poll'
     if lines.count(queue) != 1 or not lines.index(desktop[-1]) < lines.index(queue) < lines.index(marker):
         raise RuntimeError('Missing asynchronous Desktop command retention proof')

@@ -1,6 +1,7 @@
 //! Borrowed, clipped draw primitives for retained hardware composition.
 //! Traversal never rasterizes, copies or compares image pixels.
-use crate::{Bounds, Color, Content, Image, NodeId, Scene};
+use crate::{Bounds, Color, Content, Error, Image, NodeId, PixelFormat, Result, Scene};
+use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DrawRect {
@@ -34,11 +35,88 @@ pub struct Draw<'a> {
     pub source: Source<'a>,
 }
 
+/// Resource shape, including leaves currently outside the output. This does
+/// not retain CPU pixels; a backend can keep an offscreen GPU texture cached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub width: u32,
+    pub height: u32,
+    pub format: PixelFormat,
+}
+enum OwnedSource {
+    Solid(Color),
+    Image { image: Image, x: u32, y: u32 },
+}
+struct OwnedDraw { id: DrawId, destination: DrawRect, source: OwnedSource }
+
+/// Immutable handoff from the scene owner to a compositor. Capturing it copies
+/// geometry and retains only visible image publications, never pixel storage.
+/// Submit outside the scene owner's lock, then drop it once uploads have copied
+/// their inputs. GPU completion must retain the backend's own GPU resources.
+/// Like DrawId, this packet is scoped to its originating scene/backend pair.
+pub struct Composition {
+    width: u32,
+    height: u32,
+    images: Vec<(DrawId, ImageInfo)>,
+    draws: Vec<OwnedDraw>,
+}
+impl Composition {
+    pub fn extent(&self) -> (u32, u32) { (self.width, self.height) }
+    pub fn image_info(&self, id: DrawId) -> Option<ImageInfo> {
+        self.images.binary_search_by_key(&id, |(id, _)| *id).ok().map(|i| self.images[i].1)
+    }
+    pub fn draws(&self) -> impl ExactSizeIterator<Item = Draw<'_>> {
+        self.draws.iter().map(|draw| {
+            let source = match &draw.source {
+                OwnedSource::Solid(color) => Source::Solid(*color),
+                OwnedSource::Image { image, x, y } => Source::Image { image, x: *x, y: *y },
+            };
+            Draw { id: draw.id, destination: draw.destination, source }
+        })
+    }
+    pub fn visit_draws<'a>(&'a self, visit: impl FnMut(Draw<'a>)) {
+        self.draws().for_each(visit);
+    }
+}
+
 impl Scene {
+    /// Capture a bounded-output frame without borrowing this scene afterwards.
+    /// Allocation failure leaves the scene and all producer publications intact.
+    pub fn capture_composition(&self, width: u32, height: u32) -> Result<Composition> {
+        if width == 0 || height == 0 { return Err(Error::InvalidFrame); }
+        let mut frame = Composition { width, height, images: Vec::new(), draws: Vec::new() };
+        // BTreeMap node order plus increasing slots keeps this table sorted.
+        for (&node, entry) in &self.nodes {
+            let mut image = |slot, image: &Image| -> Result<()> {
+                frame.images.try_reserve(1).map_err(|_| Error::NoSpace)?;
+                frame.images.push((DrawId { node, slot }, ImageInfo {
+                    width: image.width(), height: image.height(), format: image.format(),
+                }));
+                Ok(())
+            };
+            match &entry.node.content {
+                Content::Image(value) => image(0, value)?,
+                Content::Images(values) => for (slot, (_, value)) in values.iter().enumerate() { image(slot, value)?; },
+                _ => {},
+            }
+        }
+        let mut failed = false;
+        self.visit_draws(width, height, |draw| {
+            if failed { return; }
+            if frame.draws.try_reserve(1).is_err() { failed = true; return; }
+            let source = match draw.source {
+                Source::Solid(color) => OwnedSource::Solid(color),
+                Source::Image { image, x, y } => OwnedSource::Image { image: image.clone(), x, y },
+            };
+            frame.draws.push(OwnedDraw { id: draw.id, destination: draw.destination, source });
+        });
+        if failed { Err(Error::NoSpace) } else { Ok(frame) }
+    }
+
     /// Emit visible primitives in source-over order. Parent clips and output
     /// bounds are already applied. The backend clears the output before drawing.
-    /// Image references remain borrowed; clone a publication to retain it past
-    /// this call (e.g. until an upload fence completes).
+    /// Image references remain borrowed; clone an Image or capture a Composition
+    /// to retain pixel storage beyond this call. ImagePublication is weak metadata.
     pub fn visit_draws<'a>(&'a self, width: u32, height: u32,
         mut visit: impl FnMut(Draw<'a>)) {
         self.visit_content(Bounds::rect(0, 0, width, height), |node, content, clip, x, y| {

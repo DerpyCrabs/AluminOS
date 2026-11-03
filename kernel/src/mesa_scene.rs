@@ -2,8 +2,8 @@
 //! span these calls: Mesa can allocate, compile shaders and take scheduler locks.
 use super::*;
 use alloc::{collections::BTreeMap, vec::Vec};
-use aluminos_scene::{Content, ImagePublication, PixelFormat, Scene};
-use aluminos_scene::composition::{DrawId, Source};
+use aluminos_scene::{ImagePublication, PixelFormat};
+use aluminos_scene::composition::{Composition, DrawId, Source};
 use core::{marker::PhantomData, ptr::NonNull};
 
 #[repr(C)]
@@ -41,9 +41,10 @@ impl<'a> SceneRenderer<'a> {
     pub(crate) fn extent(&self)->(u32,u32) {(self.width,self.height)}
     /// Submit one GPU frame. Poll retires execution, publishes its flip, then
     /// observes scanout retirement; no per-operation CPU completion wait.
-    pub(crate) fn submit(&mut self,scene:&Scene)->Result<(),i32> {
+    pub(crate) fn submit(&mut self,scene:&Composition)->Result<(),i32> {
         if self.failed {return Err(-4);}
         if self.pending.is_some() {return Err(-13);}
+        if scene.extent() != self.extent() {return Err(-13);}
         match self.present_inner(scene) {
             Ok(result)=>{self.pending=Some(result);Ok(())},
             Err(error)=>{self.failed=true;Err(error)},
@@ -61,34 +62,27 @@ impl<'a> SceneRenderer<'a> {
     }
     // Qualification convenience only. Production executor must yield between
     // bounded observations instead of holding browser state across retirement.
-    pub(crate) fn present(&mut self,scene:&Scene)->Result<Presented,i32> {
+    pub(crate) fn present(&mut self,scene:&Composition)->Result<Presented,i32> {
         self.submit(scene)?;
         loop {if let Some(result)=self.poll()? {return Ok(result);} core::hint::spin_loop();}
     }
-    fn present_inner(&mut self,scene:&Scene)->Result<Presented,i32> {
+    fn present_inner(&mut self,scene:&Composition)->Result<Presented,i32> {
         // Keep offscreen publications cached. A window moving out and back in
         // still owns its texture; only removed/replaced leaves retire resources.
         let mut retired=Vec::new();
         for (&id,t) in &self.textures {
-            let image=scene.get(id.node).ok().and_then(|n|match &n.content {
-                Content::Image(image) if id.slot==0=>Some(image),
-                Content::Images(images)=>images.get(id.slot).map(|(_,image)|image),_=>None,
-            });
-            if image.is_none_or(|i|i.width()!=t.width || i.height()!=t.height || i.format()!=t.format) {retired.push(id);}
+            let image=scene.image_info(id);
+            if image.is_none_or(|i|i.width!=t.width || i.height!=t.height || i.format!=t.format) {retired.push(id);}
         }
         for id in retired {
             let t=self.textures.get(&id).expect("retained texture");
             check(unsafe {aluminos_nvk_scene_release(self.native.as_ptr(),t.native.as_ptr())})?;
             self.textures.remove(&id);
         }
-        let mut source=Vec::new();
-        let mut capacity_ok=true;
-        scene.visit_draws(self.width,self.height,|draw| {
-            if source.try_reserve(1).is_err() {capacity_ok=false;} else {source.push(draw);}
-        });
-        if !capacity_ok || source.len()>u32::MAX as usize {return Err(-1);}
+        let source=scene.draws();
+        if source.len()>u32::MAX as usize {return Err(-1);}
         self.draws.clear();self.draws.try_reserve(source.len()).map_err(|_|-1)?;
-        for draw in &source {
+        for draw in scene.draws() {
             if let Source::Image {image,..}=draw.source {
                 if !self.textures.contains_key(&draw.id) {
                     let mut texture=core::ptr::null_mut();
@@ -167,18 +161,25 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         }
         if step==3 {desktop.set_bounds(b,Rect{width:ww.saturating_sub(8).max(64),height:wh.saturating_sub(8).max(64),..second}).unwrap();}
         if step==4 {desktop.remove_window(a).unwrap();desktop.remove_window(b).unwrap();}
-        let (result,_) = desktop.compose_pending::<_,aluminos_scene::Error>(|scene,_| {
+        let (scene,_) = desktop.compose_pending::<_,aluminos_scene::Error>(|scene,_| {
             CpuRenderer.render_damage(scene,&mut expected,&[Rect{x:0,y:0,width:w,height:h}])?;
-            renderer.submit(scene).map_err(|_|aluminos_scene::Error::InvalidFrame)?;
+            scene.capture_composition(w,h)
+        }).expect("owned desktop composition");
+        if step==1 {desktop.set_bounds(a,first).unwrap();}
+        // No Desktop borrow survives the handoff into Mesa. The immutable
+        // packet retains upload inputs only until submit has copied them.
+        let result = {
+            renderer.submit(&scene).expect("native desktop GPU submission");
             let mut serial=0;let mut refs=0;
             check(unsafe {aluminos_nvk_scene_pending_submission(renderer.native.as_ptr(),&mut serial,&mut refs)}).expect("submitted GPU ownership");
             assert!(serial!=0 && refs!=0,"QueueSubmit must retain commands before GPU retirement");
-            assert_eq!(renderer.submit(scene).unwrap_err(),-13,"pending scene must not resubmit");
+            assert_eq!(renderer.submit(&scene).unwrap_err(),-13,"pending scene must not resubmit");
+            drop(scene); // GPU execution may still be pending; CPU inputs are no longer borrowed.
             loop {
-                if let Some(result)=renderer.poll().map_err(|_|aluminos_scene::Error::InvalidFrame)? {break Ok(result);}
+                if let Some(result)=renderer.poll().expect("native desktop GPU retirement") {break result;}
                 core::hint::spin_loop();
             }
-        }).expect("native desktop GPU frame");
+        };
         assert!(result.stamp>last_stamp);last_stamp=result.stamp;total+=result.uploaded;
         if step==1 || step==3 || step==4 {assert_eq!(result.uploaded,0,"geometry must not upload content");}
         if step==2 {assert!(result.uploaded>0 && result.uploaded<=32*32*4,"one dirty tile");}
@@ -189,6 +190,7 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         }
         crate::cxx_guest::output(alloc::format!("AluminOS: MESA desktop frame={step} extent={w}x{h} upload-bytes={} textures={} draws={} pixels=verified stamp={}\n",result.uploaded,result.textures,result.draws,result.stamp).as_bytes());
     }
+    crate::cxx_guest::output(b"AluminOS: MESA desktop-handoff frames=5 producer=independent inputs=released-before-retirement\n");
     crate::cxx_guest::output(b"AluminOS: MESA desktop-queue frames=5 submit=deferred commands=retained retirement=fence-poll\n");
     assert_eq!(renderer.poll().unwrap_err(),-13,"scene completion consumed once");
     drop(renderer);

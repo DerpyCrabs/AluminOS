@@ -29,7 +29,9 @@ fn clipped_draw_stream_matches_cpu_pixels_and_order() {
         let mut reference = Frame::new(17, 15, 68).unwrap();
         CpuRenderer.render(&scene, &mut reference);
         let mut pixels = vec![0u8; 17 * 15 * 4];
-        scene.visit_draws(17, 15, |draw| {
+        let packet = scene.capture_composition(17, 15).unwrap();
+        drop(scene);
+        packet.visit_draws(|draw| {
             let r = draw.destination;
             assert!(r.x + r.width <= 17 && r.y + r.height <= 15);
             for y in 0..r.height { for x in 0..r.width {
@@ -111,4 +113,56 @@ fn cached_region_recovers_exact_view_only_while_pixels_remain_owned() {
     let frame = original.try_into_frame().unwrap();
     assert!(publication.image().is_none());
     drop(frame);
+}
+
+#[test]
+fn captured_draws_survive_producer_mutation_without_copying_pixels() {
+    use aluminos_scene::composition::DrawId;
+    let original = image();
+    let address = original.bytes().as_ptr() as usize;
+    let publication = original.publication();
+    let mut scene = Scene::new();
+    let id = scene.insert(None, Node { position: Point { x: -2, y: 3 }, clip: None,
+        content: Content::Image(original) }).unwrap();
+    let packet = scene.capture_composition(20, 20).unwrap();
+    scene.remove(id).unwrap();
+    // Send the independent input to another owner, after the producer closed
+    // its node. Pixel storage must be exactly the same retained allocation.
+    std::thread::spawn(move || {
+        assert_eq!(packet.extent(), (20, 20));
+        let info = packet.image_info(DrawId { node: id, slot: 0 }).unwrap();
+        assert_eq!((info.width, info.height), (9, 7));
+        let mut draws = 0;
+        packet.visit_draws(|draw| {
+            assert_eq!((draw.destination.x, draw.destination.y), (0, 3));
+            let Source::Image { image, x, y } = draw.source else { panic!("image draw"); };
+            assert_eq!((x, y), (2, 0));
+            assert_eq!(image.bytes().as_ptr() as usize, address);
+            draws += 1;
+        });
+        assert_eq!(draws, 1);
+    }).join().unwrap();
+    assert!(publication.image().is_none(), "packet drop releases producer readers");
+    assert!(scene.capture_composition(20, 20).unwrap().image_info(DrawId { node: id, slot: 0 }).is_none());
+}
+
+#[test]
+fn hidden_image_shapes_preserve_cache_identity_without_pinning_pixels() {
+    use aluminos_scene::composition::DrawId;
+    let original = image();
+    let publication = original.publication();
+    let mut scene = Scene::new();
+    let id = scene.insert(None, Node { position: Point { x: 50, y: 0 }, clip: None,
+        content: Content::Images(vec![
+            (Point { x: 0, y: 0 }, original.clone()),
+            (Point { x: 1, y: 0 }, original.region(1, 1, 2, 3).unwrap()),
+        ]) }).unwrap();
+    drop(original);
+    let packet = scene.capture_composition(20, 20).unwrap();
+    drop(scene);
+    assert!(publication.image().is_none(), "offscreen metadata must not retain pixels");
+    assert_eq!(packet.image_info(DrawId { node: id, slot: 0 }).unwrap().width, 9);
+    assert_eq!(packet.image_info(DrawId { node: id, slot: 1 }).unwrap().height, 3);
+    assert!(packet.image_info(DrawId { node: id, slot: 2 }).is_none());
+    packet.visit_draws(|_| panic!("offscreen draw"));
 }
