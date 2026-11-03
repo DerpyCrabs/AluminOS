@@ -645,6 +645,29 @@ pub fn render_identity(boot0:u32,pci_id:u32,revision:u32,address:[u32;4],classes
 pub struct RenderInfo {
     pub name:[u8;64],pub sm:u32,pub tpc_count:u32,pub mp_per_tpc:u32,
     pub max_warps_per_mp:u32,pub gpc_count:u32,pub identity:RenderIdentity,
+    pub memory:RenderMemory,pub native_heap:u64,
+}
+/// FB_GET_INFO_V2 values converted from KiB. Free space is a query snapshot,
+/// never a promise that a later allocation will succeed.
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct RenderMemory {pub physical:u64,pub heap:u64,pub free:u64,pub mappable:u64}
+const RENDER_MEMORY_INDICES:[u32;4]=[7,9,0x16,0x0a];
+pub fn render_memory_request()->[u8;1028] {
+    let mut out=[0;1028];put32(&mut out,0,4);
+    for (i,index) in RENDER_MEMORY_INDICES.iter().enumerate() {put32(&mut out,4+i*8,*index);}
+    out
+}
+pub fn render_memory(reply:&[u8])->Result<RenderMemory> {
+    if reply.len()!=1028 {return Err(Error::Bounds);}
+    if read32(reply,0)!=4 {return Err(Error::Packet);}
+    let mut v=[0u64;4];
+    for (i,index) in RENDER_MEMORY_INDICES.iter().enumerate() {
+        if read32(reply,4+i*8)!=*index {return Err(Error::Packet);}
+        v[i]=u64::from(read32(reply,8+i*8))*1024;
+    }
+    if v[0]==0 || v[1]==0 || v[1]>v[0] || v[2]>v[1] || v[3]>v[0] {return Err(Error::Packet);}
+    Ok(RenderMemory {physical:v[0],heap:v[1],free:v[2],mappable:v[3]})
 }
 const RENDER_INFO_INDICES:[u32;3]=[0x0c,0x20,0x0d];
 pub fn render_info_request()->[u8;528] {
@@ -687,7 +710,7 @@ pub fn render_info(name:&[u8],info:&[u8],gpc_mask:u32,tpc_masks:&[u32;32])->Resu
     let end=bytes.iter().position(|v|*v==0).ok_or(Error::Packet)?;
     if end==0 || !bytes[..end].iter().all(|v|(32..127).contains(v)) {return Err(Error::Packet);}
     let mut name=[0;64];name[..end].copy_from_slice(&bytes[..end]);
-    Ok(RenderInfo {name,sm:major*10+minor,tpc_count,mp_per_tpc:values[1],max_warps_per_mp:values[2],gpc_count,identity:RenderIdentity::default()})
+    Ok(RenderInfo {name,sm:major*10+minor,tpc_count,mp_per_tpc:values[1],max_warps_per_mp:values[2],gpc_count,identity:RenderIdentity::default(),memory:RenderMemory::default(),native_heap:0})
 }
 
 /// R615 GPU_GET_ENGINE_PARTNERLIST for the GR0 runqueue of our channel class.

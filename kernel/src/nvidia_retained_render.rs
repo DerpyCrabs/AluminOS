@@ -3,7 +3,7 @@ use super::*;
 use aluminos_acpi::host::HostError;
 use crate::nvidia_gsp_init as wire;
 
-pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,vram:alloc::vec::Vec<u32>,next_vram:u32}
+pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32}
 const VA:u32=0xc30090f1;
 const MEMORY:u32=0xc3000040;
 const GROUP:u32=0xc300a06c;
@@ -52,7 +52,10 @@ impl RetainedDisplay {
             let reply=self.render_control(subdevice,0x2080122b,&params)?;
             *mask=wire::render_tpc_mask(gpc as u32,&reply).map_err(Error::GspInit)?;
         }
+        let heap=crate::nvidia_gpu_vram::Arena::new(self._vram.take_remaining()).map_err(|_|HostError::NoMemory)?;
         let mut render_info=wire::render_info(&name,&topology,gpc_mask,&tpc_masks).map_err(Error::GspInit)?;
+        render_info.memory=self.render_memory_info()?;
+        render_info.native_heap=heap.capacity().0;
         let classes=self.render_control(device,0x800292,&[0;804])?;
         let address=self.copy.device.address();
         render_info.identity=wire::render_identity(self.shutdown.boot0,
@@ -113,11 +116,22 @@ impl RetainedDisplay {
         if u32::from_le_bytes(object[8..12].try_into().unwrap())!=0xc797 {return Err(HostError::Invalid.into());}
         channel.activate(u32::from_le_bytes(object[4..8].try_into().unwrap()),u32::from_le_bytes(token[..4].try_into().unwrap()))?;
         self.render_control(GROUP,0xa06c0101,&[1,0,0])?;
-        Ok(Render {channel,live:true,info:render_info,vram:alloc::vec::Vec::new(),next_vram:0xc7000000})
+        Ok(Render {channel,live:true,info:render_info,vram:alloc::vec::Vec::new(),heap,next_vram:0xc7000000})
     }
     pub fn render_info(&self)->Result<wire::RenderInfo,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         Ok(self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.info)
+    }
+    pub fn render_vram_capacity(&self)->Result<(u64,u64),Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        Ok(self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.heap.capacity())
+    }
+    pub fn render_memory_info(&mut self)->Result<wire::RenderMemory,Error> {
+        let reply=self.render_control(self.control.subdevice,0x20801303,&wire::render_memory_request())?;
+        let result=wire::render_memory(&reply).map_err(Error::GspInit);
+        #[cfg(feature="test-mesa")]
+        if result.is_err() {crate::cxx_guest::output(alloc::format!("AluminOS: MESA invalid FB info: {:02x?}\n",&reply[..reply.len().min(36)]).as_bytes());}
+        result
     }
     pub fn render_allocate_view(&mut self,bytes:u64,alignment:u64,kind:u8,fixed:Option<u64>)->Result<(u64,u64),Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
@@ -139,23 +153,19 @@ impl RetainedDisplay {
     }
     pub fn render_allocate_vram(&mut self,bytes:u64,alignment:u64)->Result<(u64,u64),Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
-        let params=wire::vram_request(bytes,alignment).map_err(Error::GspInit)?;
         let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
         render.vram.try_reserve(1).map_err(|_|HostError::NoMemory)?;
-        // Client-wide handle namespace: c2..c6 are retained display objects,
-        // c3 also contains the fixed render channel handles. c7 is VRAM only.
         let handle=render.next_vram;
         if handle>=0xc8000000 {return Err(HostError::NoMemory.into());}
+        let lease=render.heap.allocate(bytes,alignment).map_err(|_|HostError::NoMemory)?;
+        let physical=lease.address();let allocation_bytes=lease.bytes();
         render.next_vram+=1;
-        // Retain handle authority before issuing RM allocation: even a malformed
-        // reply must never leave live physical memory available for unsafe reuse.
-        render.vram.push(handle);
-        let reply=self.render_request(wire::rm_alloc(self.control.sequence,self.control.client,self._rm_state.0,handle,0x40,&params).map_err(Error::GspInit)?)?;
+        // c7 is reserved for render memory registrations. Retain physical
+        // ownership before RPC, including uncertain or failed replies.
+        render.vram.push((handle,lease));
+        self.render_request(wire::rm_scanout_memory(self.control.sequence,self.control.client,self._rm_state.0,
+            handle,physical,allocation_bytes).map_err(Error::GspInit)?)?;
         self.control.failed=true;
-        let payload=wire::rm_response(&reply,103,self.control.sequence-1).map_err(Error::GspInit)?.payload;
-        if payload.len()!=160 {return Err(HostError::Invalid.into());}
-        let (physical,size)=wire::vram_extent(&payload[32..],self.shutdown.non_wpr,bytes).map_err(Error::GspInit)?;
-        if size<bytes || physical%alignment!=0 {return Err(HostError::Invalid.into());}
         // SAFETY: this owner retains the RM handle through every mapping and
         // quarantines it until reset if attach/invalidate fails.
         let result=unsafe {self.render.as_mut().unwrap().channel.attach_vram(physical,bytes,alignment,handle)}?;
@@ -171,7 +181,10 @@ impl RetainedDisplay {
         if let Some(handle)=self.render.as_ref().filter(|r|r.live).and_then(|r|r.channel.vram_handle(id)) {
             unsafe {self.render.as_mut().unwrap().channel.detach_vram(id)?;}
             self.render_request(wire::rm_free(self.control.sequence,self.control.client,self._rm_state.0,handle).map_err(Error::GspInit)?)?;
-            self.render.as_mut().unwrap().vram.retain(|h|*h!=handle);return Ok(());
+            let render=self.render.as_mut().unwrap();
+            let index=render.vram.iter().position(|(h,_)|*h==handle).ok_or(HostError::Invalid)?;
+            let (_,lease)=render.vram.swap_remove(index);
+            render.heap.release(&lease).map_err(|_|HostError::Invalid)?;return Ok(());
         }
         // SAFETY: pass the caller's lifetime guarantee to the retained channel.
         unsafe {self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.free_memory(id)}
@@ -266,10 +279,11 @@ impl RetainedDisplay {
     }
     #[cfg(feature="test-nvidia-retained")]
     pub fn qualify_render_vram(&mut self)->Result<(),Error> {
+        let before=self.render.as_ref().ok_or(HostError::Invalid)?.heap.capacity();
         let commands=self.render_allocate_memory(3*65536,65536)?;
         let (ram,cpu,_)=self.render_memory_map(commands)?;
         for cycle in 0..3u32 {
-            let (memory,va)=self.render_allocate_vram(65536,65536)?;
+            let (memory,va)=self.render_allocate_vram(if cycle==1 {64<<20}else{65536},65536)?;
             if self.render_memory_map(memory).is_ok() {return Err(HostError::Invalid.into());}
             let (view,alias)=self.render_allocate_view(65536,65536,0,None)?;
             unsafe {self.render_bind_view(view,0,65536,Some((memory,0)))?;}
@@ -304,6 +318,14 @@ impl RetainedDisplay {
         // Also exercise shutdown with a live mapped allocation: RM backing is
         // released only after channel destruction and external-root removal.
         self.render_allocate_vram(65536,65536)?;
+        let after=self.render.as_ref().ok_or(HostError::Invalid)?.heap.capacity();
+        // Only the final live allocation remains. Query accounting must reflect
+        // its existence; do not advertise physical capacity as allocatable heap.
+        if before.0!=after.0 || before.1.checked_sub(after.1)!=Some(65536) {
+            #[cfg(feature="test-mesa")]
+            crate::cxx_guest::output(alloc::format!("AluminOS: MESA VRAM accounting before={before:?} after={after:?}\n").as_bytes());
+            return Err(HostError::Invalid.into());
+        }
         Ok(())
     }
     #[cfg(feature="test-nvidia-retained")]
@@ -333,9 +355,11 @@ impl RetainedDisplay {
         }
         unset_external_root(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,
             &mut self.control.sequence,self.control.client,self._rm_state.0,VA)?;
-        while let Some(&handle)=self.render.as_ref().unwrap().vram.last() {
+        while let Some(handle)=self.render.as_ref().unwrap().vram.last().map(|(h,_)|*h) {
             self.render_request(wire::rm_free(self.control.sequence,self.control.client,self._rm_state.0,handle).map_err(Error::GspInit)?)?;
-            self.render.as_mut().unwrap().vram.pop();
+            let render=self.render.as_mut().unwrap();
+            let (_,lease)=render.vram.pop().unwrap();
+            render.heap.release(&lease).map_err(|_|HostError::Invalid)?;
         }
         for object in [MEMORY,VA] {self.render_request(wire::rm_free(self.control.sequence,self.control.client,self._rm_state.0,object).map_err(Error::GspInit)?)?;}
         self.render.as_mut().unwrap().live=false;Ok(())

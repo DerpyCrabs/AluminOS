@@ -352,6 +352,8 @@ struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_
        !info->mp_per_tpc || info->mp_per_tpc > UINT8_MAX || !info->max_warps_per_mp || info->max_warps_per_mp > UINT8_MAX ||
        !info->gpc_count || info->gpc_count > UINT8_MAX || !memchr(info->name, 0, sizeof(info->name))) return NULL;
    const struct aluminos_nvk_identity *id = &info->identity;
+   if (!info->memory.physical || !info->memory.heap || info->memory.heap > info->memory.physical ||
+       info->memory.free > info->memory.heap || info->memory.mappable > info->memory.physical || !info->native_heap || info->native_heap > info->memory.physical) return NULL;
    if (!id->chipset || id->chipset >= 0x1ff || !id->device_id || id->device_id >= UINT16_MAX ||
        id->revision > UINT8_MAX || id->domain > UINT16_MAX || id->bus > UINT8_MAX || id->device > 31 || id->function > 7)
       return NULL;
@@ -365,6 +367,7 @@ struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_
    d->base.va_start = 0x200000; d->base.va_end = UINT64_C(1) << 49;
    d->physical.bind_align_B = 4096;
    d->physical.dev_info.type = NV_DEVICE_TYPE_DIS;
+   d->physical.dev_info.vram_size_B = info->native_heap;
    d->physical.dev_info.chipset = id->chipset;
    d->physical.dev_info.device_id = id->device_id;
    d->physical.dev_info.pci.domain = id->domain;
@@ -565,6 +568,9 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
    if (!qualify_map_failure()) return false;
    struct nvkmd_dev *dev = aluminos_nvk_memory_device(owner, ops, info);
    if (!dev) return false;
+   if (dev->pdev->dev_info.vram_size_B != info->native_heap || dev->pdev->dev_info.bar_size_B != 0) {
+      dev->ops->destroy(dev); return false;
+   }
    if (dev->pdev->dev_info.sm != info->sm || dev->pdev->dev_info.tpc_count != info->tpc_count ||
        dev->pdev->dev_info.mp_per_tpc != info->mp_per_tpc || dev->pdev->dev_info.max_warps_per_mp != info->max_warps_per_mp ||
        dev->pdev->dev_info.gpc_count != info->gpc_count || memcmp(dev->pdev->dev_info.device_name, info->name, 64)) {

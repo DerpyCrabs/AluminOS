@@ -123,6 +123,8 @@ mod nvidia_gpu_vm;
 #[cfg(feature = "test-nvidia")]
 mod nvidia_gpu_va;
 #[cfg(feature = "test-nvidia")]
+mod nvidia_gpu_vram;
+#[cfg(feature = "test-nvidia")]
 mod nvidia_gpu_bindings;
 mod nvidia_ce;
 mod nvidia_gr;

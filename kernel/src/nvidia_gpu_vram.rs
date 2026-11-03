@@ -1,0 +1,44 @@
+//! Physical VRAM delegated by firmware, excluding already-owned scanout ranges.
+//! Leases are returned only after GPU unmap/invalidation and RM unregistration.
+#![forbid(unsafe_code)]
+extern crate alloc;
+use alloc::vec::Vec;
+use crate::nvidia_gpu_va::{Space,Lease,Error};
+pub struct Arena {regions:Vec<(core::ops::Range<u64>,Space)>,total:u64,free:u64}
+impl Arena {
+    pub fn new(ranges:[(u64,u64);16])->Result<Self,Error> {
+        let mut regions=Vec::new();let mut total=0u64;
+        for (start,end) in ranges {
+            if start==end {continue;}
+            if start>end || (start|end)&65535!=0 || end>1<<37 {return Err(Error::Invalid);}
+            // Physical zero is not representable by the native render PTE API.
+            let range=start.max(65536)..end;
+            if range.start==range.end {continue;}
+            if regions.iter().any(|(old,_):&(core::ops::Range<u64>,Space)|range.start<old.end && old.start<range.end) {return Err(Error::Overlap);}
+            regions.try_reserve(1).map_err(|_|Error::Exhausted)?;
+            total=total.checked_add(range.end-range.start).ok_or(Error::Invalid)?;
+            let space=Space::new(range.clone(),core::iter::empty())?;
+            regions.push((range,space));
+        }
+        if total==0 {return Err(Error::Exhausted);}
+        Ok(Self {regions,total,free:total})
+    }
+    pub fn capacity(&self)->(u64,u64) {(self.total,self.free)}
+    pub fn allocate(&mut self,bytes:u64,alignment:u64)->Result<Lease,Error> {
+        if bytes==0 || bytes&4095!=0 || alignment<4096 || !alignment.is_power_of_two() {return Err(Error::Invalid);}
+        let bytes=bytes.checked_add(65535).ok_or(Error::Invalid)?&!65535;
+        for (range,space) in &mut self.regions {
+            match space.allocate(bytes,alignment.max(65536),range.clone(),None) {
+                Ok(lease)=>{self.free-=bytes;return Ok(lease);},
+                Err(Error::Exhausted)=>{},Err(e)=>return Err(e),
+            }
+        }
+        Err(Error::Exhausted)
+    }
+    pub fn release(&mut self,lease:&Lease)->Result<(),Error> {
+        for (range,space) in &mut self.regions {
+            if range.contains(&lease.address()) {space.release(lease)?;self.free+=lease.bytes();return Ok(());}
+        }
+        Err(Error::Foreign)
+    }
+}

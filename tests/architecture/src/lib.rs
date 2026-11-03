@@ -121,3 +121,7 @@ mod nvidia_display_tests;
 
 #[cfg(test)]
 mod nvidia_compute_image_tests;
+
+#[path="../../../kernel/src/nvidia_gpu_va.rs"]
+mod nvidia_gpu_va;
+mod nvidia_gpu_vram_tests;

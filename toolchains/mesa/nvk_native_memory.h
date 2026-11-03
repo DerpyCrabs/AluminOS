@@ -13,6 +13,8 @@ struct aluminos_nvk_render_info {
    uint8_t name[64];
    uint32_t sm, tpc_count, mp_per_tpc, max_warps_per_mp, gpc_count;
    struct aluminos_nvk_identity identity;
+   struct { uint64_t physical, heap, free, mappable; } memory;
+   uint64_t native_heap;
 };
 /* Synchronous borrowed owner. Callbacks must not unwind across C. CPU mappings
  * stay valid until free; command and host accesses obey Vulkan synchronization. */

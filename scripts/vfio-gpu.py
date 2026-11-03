@@ -559,6 +559,12 @@ def validate_mesa_result(code, serial):
     identity = [line for line in lines if re.fullmatch(r'AluminOS: MESA identity=pci-gsp chipset=[0-9a-f]+ device=[0-9a-f]+ pci=[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] classes=[0-9a-f]+(?:,[0-9a-f]+){5}', line)]
     if len(identity) != 1:
         raise RuntimeError('Missing native PCI/GSP identity')
+    memory = re.findall(r'^AluminOS: MESA memory=fb-info-v2 physical=([0-9]+) heap=([0-9]+) free=([0-9]+) mappable=([0-9]+) native-heap=([0-9]+) native-free=([0-9]+) cpu-vram=false$', serial, re.M)
+    if len(memory) != 1:
+        raise RuntimeError('Missing native VRAM heap query')
+    physical, heap, free, mappable, native_heap, native_free = map(int, memory[0])
+    if not (0 < heap <= physical and 0 <= free <= heap and 0 <= mappable <= physical and 0 < native_heap <= physical and 0 <= native_free <= native_heap) or any(x % 1024 for x in (physical, heap, free, mappable, native_heap, native_free)):
+        raise RuntimeError('Invalid native VRAM heap sizes')
     marker = 'AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=verified exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=false'
     compiler = [line for line in lines if line == 'AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false']
     entry = [line for line in lines if re.fullmatch(r'AluminOS: CXX entry=0 constructors=[1-9][0-9]* tls=[1-9][0-9]* thread=[1-9][0-9]* returned=true', line)]

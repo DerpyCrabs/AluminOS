@@ -39,7 +39,7 @@ unsafe extern "C" fn allocate_vram(owner:*mut c_void,bytes:u64,alignment:u64,out
         Ok((id,va))=>{unsafe {out.write(Memory {id,va,size:bytes,cpu:core::ptr::null_mut()});}0},
         // RM/page-table failure may have retained a partially created object.
         // Keep admission stopped rather than treating it as a retryable OOM.
-        Err(_)=>-4,
+        Err(e)=>if gpu.render_vram_capacity().is_ok() {status(e)}else{-4},
     }
 }
 unsafe extern "C" fn execute(owner:*mut c_void,execs:*const Execute,count:u32)->i32 {
@@ -80,6 +80,10 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA topology=gsp sm={} tpc={} mp-per-tpc={} warps={} gpc={}\n",
         info.sm,info.tpc_count,info.mp_per_tpc,info.max_warps_per_mp,info.gpc_count).as_bytes());
     let id=&info.identity;
+    let memory=gpu.render_memory_info().expect("native VRAM heap query");
+    let (native_heap,native_free)=gpu.render_vram_capacity().expect("native VRAM arena");
+    crate::cxx_guest::output(alloc::format!("AluminOS: MESA memory=fb-info-v2 physical={} heap={} free={} mappable={} native-heap={} native-free={} cpu-vram=false\n",
+        memory.physical,memory.heap,memory.free,memory.mappable,native_heap,native_free).as_bytes());
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA identity=pci-gsp chipset={:x} device={:x} pci={:04x}:{:02x}:{:02x}.{} classes={:x},{:x},{:x},{:x},{:x},{:x}\n",
         id.chipset,id.device_id,id.domain,id.bus,id.device,id.function,id.classes[0],id.classes[1],id.classes[2],id.classes[3],id.classes[4],id.classes[5]).as_bytes());
     // SAFETY: both borrows remain live; C destroys all nvkmd objects before it

@@ -328,6 +328,22 @@ fn nvidia_vram_request_checks_size_alignment_and_local_ownership_flags() {
 }
 
 #[test]
+fn nvidia_render_memory_validates_indices_units_and_heap_accounting() {
+    let mut p=init::render_memory_request();
+    for (i,value) in [6*1024*1024,5*1024*1024,4*1024*1024,256*1024].into_iter().enumerate() {w(&mut p,8+i*8,value);}
+    let parsed=init::render_memory(&p).unwrap();
+    assert_eq!((parsed.physical,parsed.heap,parsed.free,parsed.mappable),(6<<30,5<<30,4<<30,256<<20));
+    for len in [0,4,1027] {assert!(init::render_memory(&p[..len]).is_err());}
+    for (offset,value) in [(0,3),(4,8),(8,0),(16,0),(16,7*1024*1024),(24,6*1024*1024),(32,7*1024*1024)] {
+        let mut bad=p;w(&mut bad,offset,value);assert!(init::render_memory(&bad).is_err());
+    }
+    w(&mut p,24,0);w(&mut p,32,0);
+    assert_eq!(init::render_memory(&p).unwrap().free,0);
+    w(&mut p,8,u32::MAX);w(&mut p,16,u32::MAX);
+    assert_eq!(init::render_memory(&p).unwrap().heap,u64::from(u32::MAX)*1024);
+}
+
+#[test]
 fn nvidia_vram_requires_contiguous_local_bounded_owned_extent() {
     let mut p=[0;128];w(&mut p,24,2<<27);q(&mut p,64,65536);q(&mut p,80,0x172da0000);
     let limit=0x175d00000;

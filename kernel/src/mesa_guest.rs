@@ -59,7 +59,10 @@ unsafe extern "C" {
 pub(crate) fn run(scheduler: &'static NativeScheduler,
     #[cfg(feature="test-mesa-nvidia")] mut gpu:crate::nvidia_probe::RetainedDisplay) {
     #[cfg(feature="test-mesa-nvidia")]
-    gpu.create_render_queue().expect("Mesa retained GR create");
+    if let Err(error)=gpu.create_render_queue() {
+        crate::cxx_guest::output(alloc::format!("AluminOS: MESA GPU initialization failed: {error:?}\n").as_bytes());
+        panic!("Mesa retained GR create");
+    }
     let (id, bottom, top) = scheduler.current_task_stack().expect("compiler task stack");
     BOTTOM.store(bottom, Ordering::Release);
     TOP.store(top, Ordering::Release);

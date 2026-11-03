@@ -175,9 +175,12 @@ class AssignmentTests(unittest.TestCase):
         entry='AluminOS: CXX entry=0 constructors=3 tls=256 thread=1 returned=true'
         topology='AluminOS: MESA topology=gsp sm=86 tpc=13 mp-per-tpc=2 warps=48 gpc=3'
         identity='AluminOS: MESA identity=pci-gsp chipset=176 device=2531 pci=0000:01:00.0 classes=c6b5,902d,c797,a140,c7c0,c56f'
-        good='\n'.join([topology,identity,gpu,compiler,entry,'AluminOS: TEST PASS'])
+        memory='AluminOS: MESA memory=fb-info-v2 physical=6442450944 heap=5368709120 free=4294967296 mappable=6442450944 native-heap=4294967296 native-free=4294901760 cpu-vram=false'
+        good='\n'.join([topology,memory,identity,gpu,compiler,entry,'AluminOS: TEST PASS'])
         v.validate_mesa_result(33,good)
-        for text in [good.replace(identity,''),good+'\n'+identity,good.replace(topology,''),good+'\n'+topology,good.replace('tpc=13','tpc=0'),
+        for text in [good.replace(memory,''),good+'\n'+memory,good.replace('heap=5368709120','heap=0'),
+                     good.replace('free=4294967296','free=6442450944'),good.replace('mappable=6442450944','mappable=1'),good.replace('native-free=4294901760','native-free=5000000000'),
+                     good.replace('cpu-vram=false','cpu-vram=true'),good.replace(identity,''),good+'\n'+identity,good.replace(topology,''),good+'\n'+topology,good.replace('tpc=13','tpc=0'),
                      good.replace(gpu,''),good+'\n'+gpu,good.replace(compiler,''),good.replace('gr=514','gr=1'),
                      good.replace('tls=active','tls=absent'),good.replace(entry,''),good.replace('constructors=3','constructors=0'),
                      good+'\nAluminOS: TEST FAIL','\n'.join([compiler,gpu,entry,'AluminOS: TEST PASS'])]:

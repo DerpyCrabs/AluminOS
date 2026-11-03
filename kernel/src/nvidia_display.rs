@@ -359,6 +359,9 @@ pub fn presentation_progress(word:u32)->Result<u32,Error> {
 #[derive(Debug)]
 pub struct VramPool {ranges:[(u64,u64);16]}
 impl VramPool {
+    /// Transfer the unallocated tails to the render allocator. Existing display
+    /// extents stay reserved; this bootstrap arena cannot allocate them again.
+    pub fn take_remaining(&mut self)->[(u64,u64);16] {core::mem::take(&mut self.ranges)}
     pub fn from_regions(bytes:&[u8],firmware_boundary:u64)->Result<Self,Error> {
         if bytes.len()!=904 {return Err(Error::Length);}
         let count=word(bytes,0) as usize;
