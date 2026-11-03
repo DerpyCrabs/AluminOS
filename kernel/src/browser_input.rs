@@ -519,8 +519,21 @@ pub fn drain_commands(
     Ok(())
 }
 #[derive(Default)]
-pub struct Batches(pub Vec<Vec<Event>>);
-impl InputSink for Batches {fn batch(&mut self,events:&[Event]) {self.0.push(events.to_vec());}}
+pub struct Batches(pub Vec<Vec<Event>>,bool);
+impl Batches {
+    pub fn device_boundary(&mut self) {self.1=false;}
+}
+impl InputSink for Batches {
+    fn batch(&mut self,events:&[Event]) {
+        // Consecutive absolute-only reports describe one pending seat motion.
+        // Keep axis order; Seat already applies the final coordinates before
+        // dispatch. Never combine across transitions or physical devices.
+        let motion=!events.is_empty() && events.iter().all(|e|matches!(e,Event::Absolute{..}));
+        if motion && self.1 {self.0.last_mut().expect("pending motion").extend_from_slice(events);}
+        else {self.0.push(events.to_vec());}
+        self.1=motion;
+    }
+}
 
 #[cfg(not(test))]
 mod native {
@@ -618,6 +631,27 @@ pub use native::{dispatch,navigate,overlay,Snapshot};
 #[cfg(test)]
 mod switch_admission_tests {
     use super::*;
+    #[test]
+    fn motion_reports_merge_only_between_transition_and_device_boundaries() {
+        use aluminos_input::Axis;
+        let x=Event::Absolute{axis:Axis::X,position:100};
+        let y=Event::Absolute{axis:Axis::Y,position:200};
+        let next=Event::Absolute{axis:Axis::X,position:300};
+        for barrier in [Event::Button{button:Button::Primary,pressed:true},
+            Event::Button{button:Button::Primary,pressed:false},
+            Event::Key{key:Key::LeftAlt,state:KeyState::Pressed},
+            Event::Scroll{axis:Axis::Y,steps:1},Event::Resynchronize] {
+            let mut batches=Batches::default();
+            batches.batch(&[x,y]);batches.batch(&[next]);batches.batch(&[barrier]);
+            batches.batch(&[y]);batches.batch(&[x]);batches.device_boundary();batches.batch(&[next]);
+            assert_eq!(batches.0,alloc::vec![alloc::vec![x,y,next],alloc::vec![barrier],alloc::vec![y,x],alloc::vec![next]]);
+        }
+        let mut batches=Batches::default();
+        batches.batch(&[x,Event::Button{button:Button::Primary,pressed:true}]);
+        batches.batch(&[y]);
+        assert_eq!(batches.0.len(),2);
+    }
+
     #[test]
     fn refused_snapshot_outcome_preserves_delivered_alt_and_pending_commands() {
         let mut desktop=Desktop::new(640,480).unwrap();let mut registry=Registry::new(1);

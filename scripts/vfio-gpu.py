@@ -684,7 +684,8 @@ def vm(directory, seconds, esp=None, native_probe=False):
                         except RuntimeError: pass
                         else:
                             from scanout_drag import Drag
-                            drag=Drag(trace.layouts.current,time.monotonic_ns())
+                            drag=Drag(trace.layouts.current,time.monotonic_ns(),
+                                      duration_ns=30_000_000_000,rate=120,cycle_ns=1_000_000_000)
                             qmp.call('input-send-event',{'events':drag.begin()})
                     if drag is not None:
                         now=time.monotonic_ns();packet=drag.step(now)

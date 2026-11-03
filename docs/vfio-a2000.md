@@ -728,3 +728,36 @@ is retained. Reproduce with the authenticated ESP and `scripts/remote.sh run
 source captures and outcomes remain under `target/remote-evidence/`.
 The user additionally confirmed physical output on both monitors; this does
 not by itself validate UI correctness, dual-output animation or refresh rate.
+
+Pending absolute-only reports from one physical device now form one routing
+batch. Axis order is retained; the seat applies the last pending coordinates.
+Buttons, keys, scrolling, resynchronization, mixed reports and device boundaries
+prevent merging. This avoids repeatedly preparing window geometry and shell
+regions for positions that cannot be presented between reports. Regression
+coverage checks transition boundaries and compares the final rendered pixels,
+drag endpoint and released capture against sequential routing. The browser
+NVIDIA host suite now includes the browser-input tests.
+
+The hardware interaction workload now moves the real window for 30 seconds,
+with 120 input samples/s and a one-second motion cycle. These are workload
+parameters, not a requested display mode. Receipts retain late/missed host
+periods. Motion inspection rejects missing trace sequences inside its measured
+interval and records the exact presentation sequence bounds; record contention
+and whole-run loss remain separately reported in `scanout-timing.json`.
+The baseline `mind/run.3nVc1PcZ` passed both cycles with complete traces,
+1568/1494 active presentations and 33.33 ms p95/p99 intervals. Host pacing
+missed 3/14 periods; these runs are retained, not treated as ideal input timing.
+
+The merged-motion build `spark-2/run.CLhIoK09` passed both 180-second cycles
+in `mind/run.WfQASNKf`; host checks passed in `mind/run.h2X2w06m`.
+Each cycle contains about 29.98 seconds of measured window motion, with
+1767/1784 presentations. Both p95 intervals are 16.67 ms; p99 is 33.33/16.67 ms,
+and both maxima remain 33.33 ms. Both whole-run traces are complete with no
+dropped records. Host pacing missed 15/6 periods, retained in the receipts.
+Saved revalidation uses the final sequence-bound inspector. The source-frame
+capture still shows the shell/browser and existing logo overlap; it is not a
+physical screenshot or a claim of correct page rendering. Stable 60 FPS,
+per-input latency, longer stress and orderly firmware shutdown remain open.
+Reproduce with the authenticated ESP and `scripts/remote.sh run --target
+x86_64 --case browser-nvidia --timeout 180`; all raw data and revalidation
+remain under ignored `target/remote-evidence/`.

@@ -16,6 +16,28 @@ mod tests {
         Event::Absolute{axis:Axis::X,position:((u32::from(x)*65535+511)/1023)as u16},
         Event::Absolute{axis:Axis::Y,position:((u32::from(y)*65535+383)/767)as u16}]}
     #[test]
+    fn pending_motion_preserves_drag_endpoint_release_and_final_pixels() {
+        use aluminos_input::InputSink;
+        let reports=alloc::vec![point(52,42).to_vec(),
+            alloc::vec![Event::Button{button:Button::Primary,pressed:true}],
+            point(60,42).to_vec(),point(70,42).to_vec(),
+            alloc::vec![Event::Button{button:Button::Primary,pressed:false}],
+            point(90,42).to_vec()];
+        let run=|reports:&[alloc::vec::Vec<Event>]| {
+            let (mut d,w)=desktop();let mut seat=Seat::new();let mut q=VecDeque::new();
+            for report in reports {seat.batch(&mut d,w,report,&mut q).unwrap();}
+            assert_eq!(d.bounds(w).unwrap().x,50);
+            assert_eq!(d.pointer_capture(),None);
+            assert_eq!(d.pointer().unwrap().x,90);
+            let mut frame=aluminos_scene::Frame::new(1024,768,4096).unwrap();
+            d.render(&mut frame);frame
+        };
+        let mut pending=Batches::default();
+        for report in &reports {pending.batch(report);}
+        assert_eq!(pending.0.len(),reports.len()-1);
+        assert_eq!(run(&reports),run(&pending.0));
+    }
+    #[test]
     fn launch_chord_releases_follow_current_view_after_new_focus() {
         for reopen in [true,false] {
             let (mut desktop,old)=desktop();let mut seat=Seat::new();let mut commands=VecDeque::new();

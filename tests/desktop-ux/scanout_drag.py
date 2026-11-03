@@ -10,7 +10,10 @@ def point_events(x,y,extent):
 
 
 class Drag:
-    def __init__(self,layout,start_ns,duration_ns=6_000_000_000,rate=60):
+    def __init__(self,layout,start_ns,duration_ns=6_000_000_000,rate=60,cycle_ns=2_000_000_000):
+        if not (isinstance(rate,int) and 0<rate<=1000 and duration_ns>0 and cycle_ns>0):
+            raise ValueError('invalid drag cadence')
+        self.rate=rate;self.cycle_ns=cycle_ns
         if layout is None or layout['focused'] not in layout['windows']:
             raise ValueError('presented focused window required')
         self.view=layout['focused'];self.bounds=layout['windows'][self.view]
@@ -33,15 +36,16 @@ class Drag:
         late=max(0,now-self.next_ns);self.max_late_ns=max(self.max_late_ns,late)
         self.late+=late//self.period_ns
         self.next_ns=self.next_ns+self.period_ns if late<self.period_ns else now+self.period_ns
-        # Four linear legs per two-second cycle, starting and ending at origin.
-        phase=((now-self.start_ns)%2_000_000_000)/500_000_000
+        # Four linear legs per cycle, starting and ending at origin.
+        phase=4*((now-self.start_ns)%self.cycle_ns)/self.cycle_ns
         delta=phase if phase<1 else 2-phase if phase<3 else phase-4
         self.sent+=1
         return point_events(self.point[0]+round(self.amplitude*delta),self.point[1],self.extent)
     def summary(self):
         return dict(view=self.view,bounds=self.bounds,extent=self.extent,start_host_ns=self.start_ns,
                     end_host_ns=self.end_ns,events=self.sent,host_missed_periods=self.late,
-                    max_host_late_ns=self.max_late_ns,finished=self.finished)
+                    max_host_late_ns=self.max_late_ns,finished=self.finished,
+                    rate_hz=self.rate,cycle_ns=self.cycle_ns,duration_ns=self.end_ns-self.start_ns)
 
 
 def inspect(events,drag):
@@ -63,9 +67,14 @@ def inspect(events,drag):
     if not observed or abs(observed[-1][0][0]-initial[0])>1:
         raise ValueError('drag did not return to its initial position')
     first=moved[0][1]['guest_ns'];last=observed[-1][1]['guest_ns']
-    shown=[r for r in events if r['kind']=='scanout-begun' and first<=r['guest_ns']<=last]
+    active=[r for r in events if first<=r['guest_ns']<=last]
+    if any(b['sequence']!=a['sequence']+1 for a,b in zip(active,active[1:])):
+        raise ValueError('incomplete trace during window motion')
+    shown=[r for r in active if r['kind']=='scanout-begun']
     return {'presented_geometry_changes':len(moved),'active_presentations':len(shown),
             'active_guest_ns':last-first,'final_bounds':observed[-1][0],
+            'active_sequences_complete':True,
+            'first_presentation_sequence':shown[0]['sequence'],'last_presentation_sequence':shown[-1]['sequence'],
             'observed_interval_ns':distribution([b['guest_ns']-a['guest_ns'] for a,b in zip(shown,shown[1:])]),
             'gpu_delta_ticks':distribution([b['detail']-a['detail'] for a,b in zip(shown,shown[1:])]),
             'scope':'Real presented window movement; no per-input latency or refresh acceptance yet.'}

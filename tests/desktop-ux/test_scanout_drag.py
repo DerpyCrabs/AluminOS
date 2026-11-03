@@ -21,9 +21,32 @@ class DragTests(unittest.TestCase):
                     rows.append(dict(sequence=len(rows)+1,guest_ns=(i+1)*100,kind=kind,view=view,operation=operation,detail=detail))
             return rows
         summary=Drag(self.layout(),0).summary()
-        self.assertEqual(inspect(events([32,40,20,32]),summary)['presented_geometry_changes'],2)
+        result=inspect(events([32,40,20,32]),summary)
+        self.assertEqual(result['presented_geometry_changes'],2)
+        self.assertTrue(result['active_sequences_complete'])
+        self.assertEqual((result['first_presentation_sequence'],result['last_presentation_sequence']),(6,16))
+        incomplete=events([32,40,20,32])
+        for row in incomplete[10:]:row['sequence']+=1
+        with self.assertRaisesRegex(ValueError,'incomplete trace'):
+            inspect(incomplete,summary)
         for xs in ([32,32,32],[32,40,20]):
             with self.assertRaises(ValueError):inspect(events(xs),summary)
+
+    def test_sustained_fast_input_has_distinct_positions_and_exact_release(self):
+        d=Drag(self.layout(),0,duration_ns=30_000_000_000,rate=120,cycle_ns=1_000_000_000)
+        positions=[]
+        for n in range(3600):
+            packet=d.step(round(n*1_000_000_000/120))
+            self.assertIsNotNone(packet)
+            positions.append(packet[0]['data']['value'])
+        self.assertTrue(all(a!=b for a,b in zip(positions,positions[1:])))
+        self.assertEqual(d.summary()['events'],3600)
+        self.assertEqual(d.summary()['host_missed_periods'],0)
+        release=d.step(d.end_ns)
+        self.assertEqual(release[:2],d.begin()[:2])
+        self.assertFalse(release[-1]['data']['down'])
+        for kwargs in [dict(rate=0),dict(rate=1001),dict(cycle_ns=0),dict(duration_ns=0)]:
+            with self.assertRaises(ValueError):Drag(self.layout(),0,**kwargs)
 
     def test_small_polling_delay_does_not_accumulate_cadence_drift(self):
         d=Drag(self.layout(),0);d.step(0);d.step(d.period_ns+2_000_000)

@@ -352,7 +352,10 @@ impl BrowserOwner {
             // here loses key/release reports during a burst.
             {
                 let mut batches=crate::browser_input::Batches::default();
-                for device in &mut input.devices {device.poll(256,&mut batches).unwrap_or_else(|_|self.die());}
+                for device in &mut input.devices {
+                    batches.device_boundary();
+                    device.poll(256,&mut batches).unwrap_or_else(|_|self.die());
+                }
                 if !batches.0.is_empty() {
                     consumed=true;
                     crate::ux_trace::record(self.host.now_ns(),1,0,0,batches.0.iter().map(|b|b.len() as u64).sum());
