@@ -54,14 +54,20 @@ impl Context {
     /// Caller has drained every channel using this VM and retains both old and
     /// new backing. No submissions may resume before successful TLB invalidation.
     pub(super) unsafe fn update_page(&mut self,va:u64,old:Option<u64>,new:Option<u64>)->Result<(),Error> {
+        // SAFETY: the caller supplies the same idle/backing guarantee.
+        unsafe {self.update_leaf(va,old.map(vm::Page::coherent),new.map(vm::Page::coherent))}
+    }
+    /// Same idle-VM and retained-backing contract as update_page, for image or
+    /// VRAM leaves. Kind/aperture changes require the same TLB invalidation.
+    pub(super) unsafe fn update_leaf(&mut self,va:u64,old:Option<vm::Page>,new:Option<vm::Page>)->Result<(),Error> {
         if self.reserved.iter().any(|r|va>=r.va && va<r.va+r.bytes) {return Err(HostError::Denied.into());}
         // Validate physical extents before publishing even an empty directory.
-        vm::page_transition(old.map_or(Ok(0),|p|vm::page_entry(p,vm::Aperture::CoherentRam)).map_err(|_|HostError::Invalid)?,old,new).map_err(|_|HostError::Invalid)?;
+        vm::leaf_transition(old.map_or(Ok(0),vm::Page::entry).map_err(|_|HostError::Invalid)?,old,new).map_err(|_|HostError::Invalid)?;
         let root=self.root();
         let mut idle=IdleTables(self);
         let address=vm::grow_leaf(&mut idle,root,va,old.is_none() && new.is_some()).map_err(|_|HostError::Invalid)?;
         use vm::Tables;
-        let value=vm::page_transition(idle.read(address).map_err(|_|HostError::Invalid)?,old,new).map_err(|_|HostError::Denied)?;
+        let value=vm::leaf_transition(idle.read(address).map_err(|_|HostError::Invalid)?,old,new).map_err(|_|HostError::Denied)?;
         idle.write(address,value).map_err(|_|HostError::Denied)?;
         Ok(())
     }

@@ -223,3 +223,44 @@ fn gpu_vm_grows_discontiguous_owned_directories_and_reuses_paths() {
     m.write(root+8,(0x80000000>>4)|12).unwrap();
     assert!(vm::grow_leaf(&mut m,root,1<<47,false).is_err()); // foreign page
 }
+
+#[test]
+fn image_leaf_kind_does_not_alias_physical_address_or_aperture() {
+    for (aperture,limit,flags) in [(Aperture::Vram,1u64<<37,1),(Aperture::CoherentRam,1u64<<40,13)] {
+        for physical in [4096,limit-4096] {
+            for kind in 0..=6 {
+                let page=vm::Page {physical,aperture,kind};
+                let entry=page.entry().unwrap();
+                assert_eq!((entry>>36)&255,u64::from(kind));
+                assert_eq!((entry&0x0000_000f_ffff_ff00)<<4,physical);
+                assert_eq!(entry&255,flags);
+                assert_eq!(entry>>44,0);
+                assert_eq!(vm::leaf_transition(0,None,Some(page)),Ok(entry));
+                assert_eq!(vm::leaf_transition(entry,Some(page),None),Ok(0));
+                let wrong_kind=vm::Page {kind:(kind+1)%7,..page};
+                assert_eq!(vm::leaf_transition(entry,Some(wrong_kind),None),Err(vm::Error::Overlap));
+                let wrong_aperture=vm::Page {aperture:match aperture {Aperture::Vram=>Aperture::CoherentRam,Aperture::CoherentRam=>Aperture::Vram},..page};
+                assert!(vm::leaf_transition(entry,Some(wrong_aperture),None).is_err());
+            }
+        }
+        for kind in 7..=255 {
+            let page=vm::Page {physical:4096,aperture,kind};
+            assert_eq!(vm::leaf_transition(0,None,Some(page)),Err(vm::Error::Address));
+        }
+    }
+}
+
+#[test]
+fn image_leaf_rebind_requires_exact_old_kind_and_retains_legacy_pitch_encoding() {
+    let pitch=vm::Page::coherent(0x12345000);
+    let tiled=vm::Page {kind:6,..pitch};
+    assert_eq!(pitch.entry(),vm::page_entry(pitch.physical,Aperture::CoherentRam));
+    let entry=vm::leaf_transition(pitch.entry().unwrap(),Some(pitch),Some(tiled)).unwrap();
+    assert_eq!(entry,tiled.entry().unwrap());
+    assert_eq!(vm::page_transition(entry,Some(pitch.physical),None),Err(vm::Error::Overlap));
+    assert_eq!(vm::leaf_transition(entry,Some(tiled),Some(pitch)),pitch.entry());
+    assert_eq!(vm::leaf_transition(0,None,None),Err(vm::Error::Address));
+    for physical in [0,1,(1<<40),u64::MAX] {
+        assert!(vm::Page::coherent(physical).entry().is_err());
+    }
+}

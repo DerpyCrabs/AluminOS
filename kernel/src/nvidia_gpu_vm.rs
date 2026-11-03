@@ -130,10 +130,33 @@ pub fn leaf_offset(root:u64,bytes:usize,va:u64,mut read:impl FnMut(usize)->Resul
     Ok(table+((va>>12)&511) as usize*8)
 }
 
+/// A leaf description, not a capability: the VM owner must retain its backing.
+/// Kind values follow NVIDIA MIT TU102 dev_mmu.h (PTE bits 36..43).
+/// Compressed kinds require additional ownership/metadata and are not admitted.
+#[derive(Clone,Copy,Debug)]
+pub struct Page {pub physical:u64,pub aperture:Aperture,pub kind:u8}
+impl Page {
+    pub fn coherent(physical:u64)->Self {Self {physical,aperture:Aperture::CoherentRam,kind:0}}
+    pub fn entry(self)->Result<u64,Error> {
+        let (limit,flags)=match self.aperture {Aperture::Vram=>(1<<37,1),Aperture::CoherentRam=>(1<<40,13)};
+        if self.physical==0 || self.physical&4095!=0 || self.physical>=limit || self.kind>6 {
+            return Err(Error::Address);
+        }
+        Ok((self.physical>>4)|flags|(u64::from(self.kind)<<36))
+    }
+}
 pub fn page_entry(physical:u64,aperture:Aperture)->Result<u64,Error> {
-    let (limit,flags)=match aperture {Aperture::Vram=>(1<<37,1),Aperture::CoherentRam=>(1<<40,13)};
-    if physical==0 || physical&4095!=0 || physical>=limit {return Err(Error::Address);}
-    Ok((physical>>4)|flags)
+    Page {physical,aperture,kind:0}.entry()
+}
+
+/// Compare the complete old mapping, including aperture and image kind. An
+/// equal physical address alone does not authorize replacing a different leaf.
+pub fn leaf_transition(observed:u64,old:Option<Page>,new:Option<Page>)->Result<u64,Error> {
+    if old.is_none() && new.is_none() {return Err(Error::Address);}
+    let expected=old.map_or(Ok(0),Page::entry)?;
+    let value=new.map_or(Ok(0),Page::entry)?;
+    if observed!=expected {return Err(Error::Overlap);}
+    Ok(value)
 }
 
 /// TU102/GA10x PF MMU port: coherent sysmem PDB, all VA for this PDB only,
@@ -147,11 +170,7 @@ pub fn invalidate_pdb(root:u64)->Result<[u32;3],Error> {
 /// Validate an idle coherent-RAM leaf transition before any store. None is an
 /// absent PTE, not physical address zero. Numeric addresses convey no ownership.
 pub fn page_transition(observed:u64,old:Option<u64>,new:Option<u64>)->Result<u64,Error> {
-    if old.is_none() && new.is_none() {return Err(Error::Address);}
-    let expected=old.map_or(Ok(0),|p|page_entry(p,Aperture::CoherentRam))?;
-    let value=new.map_or(Ok(0),|p|page_entry(p,Aperture::CoherentRam))?;
-    if observed!=expected {return Err(Error::Overlap);}
-    Ok(value)
+    leaf_transition(observed,old.map(Page::coherent),new.map(Page::coherent))
 }
 
 /// Storage remains owned until VM quiescence. allocate returns a new zeroed
