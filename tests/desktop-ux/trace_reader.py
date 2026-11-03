@@ -52,7 +52,9 @@ class Collector:
 
     def collect(self,force=False,defer=False):
         now=time.monotonic_ns()
-        if not force and now-self.last_ns<1_000_000_000:return
+        # Startup task wake bursts exceeded the 4096-record ring within one
+        # second. Capture every 250 ms; retain deferred decoding during input.
+        if not force and now-self.last_ns<250_000_000:return
         # One VM owns this collector. During interaction use the authenticated
         # descriptor; the final immediate collection revalidates serial identity.
         if not defer or self.descriptor is None:

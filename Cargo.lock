@@ -86,6 +86,7 @@ name = "aluminos-display"
 version = "0.1.0"
 dependencies = [
  "aluminos-memory",
+ "aluminos-platform",
  "aluminos-scene",
 ]
 

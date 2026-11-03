@@ -2017,11 +2017,50 @@ struct RetainedOutput {
 /// One in-flight CE transfer. All published backing remains owned on error.
 /// Completion plus an empty GPFIFO permits reuse, never just elapsed time.
 #[cfg(not(test))]
+struct RetainedCopyIrq {
+    route:crate::pci_device::MsiRoute,vector:u32,logged:bool,
+    _saved_top:u32,_saved_leaf:[u32;2],
+}
+#[cfg(not(test))]
+impl RetainedCopyIrq {
+    fn prepare(device:&crate::pci_device::Device<'_>,domain:&crate::dma::Domain<'_, '_>,vector:u32)->Result<Self,Error> {
+        use aluminos_acpi::host::HostError;
+        if vector>=256 {return Err(HostError::Invalid.into());}
+        let bank=vector as usize/32;let pair=bank&!1;let bit=1u32<<(vector%32);
+        let mut regs=device.bar_window(0,0xb81000,4096)?;
+        let top=regs.read32(0x608)?;
+        let saved=[regs.read32(0x200+pair*4)?,regs.read32(0x204+pair*4)?];
+        // This retained bootstrap owns the device interrupt tree. Other GPU
+        // engines remain masked until their own service owners are installed.
+        regs.write32(0x610,u32::MAX)?;
+        for i in pair..pair+2 {regs.write32(0x400+i*4,u32::MAX)?;}
+        regs.write32(bank*4,bit)?;regs.write32(0x200+bank*4,bit)?;
+        let route=device.enable_msi(domain)?;
+        regs.write32(0x608,1u32<<(vector/64))?;
+        Ok(Self {route,vector,logged:false,_saved_top:top,_saved_leaf:saved})
+    }
+    fn acknowledge(&mut self,device:&crate::pci_device::Device<'_>)->Result<(),Error> {
+        let bank=self.vector as usize/32;let bit=1u32<<(self.vector%32);
+        let mut regs=device.bar_window(0,0xb81000,4096)?;
+        regs.write32(bank*4,bit)?;
+        // W1C only this CE's pending source. The CPU binding is permanently
+        // retained and the next transfer may issue a fresh progress interrupt.
+        let _=regs.read32(bank*4)?;
+        let count=self.route.binding.count();
+        if !self.logged && count!=0 {
+            #[cfg(feature="test-browser")]
+            crate::browser_guest::native_failure(format_args!("copy-irq-delivered vector={} count={count}",self.vector));
+            self.logged=true;
+        }
+        Ok(())
+    }
+}
+#[cfg(not(test))]
 struct RetainedCopy {
     device:&'static crate::pci_device::Device<'static>,
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer, data:Option<RetainedBuffer>, readback:Option<RetainedBuffer>,
-    _methods:RetainedBuffer,_tables:RetainedBuffer,
+    _methods:RetainedBuffer,_tables:RetainedBuffer,irq:RetainedCopyIrq,
     instance:u64,token:u32,class_engine:u32,put:u32,serial:u32,failed:bool,verified:u32,total_ns:u64,max_ns:u64,timings:[u64;4],pending:Option<PendingCopy>,
     surface:crate::nvidia_display::Surface,extents:[(u64,u64);2],
 }
@@ -2091,7 +2130,10 @@ impl RetainedCopy {
         let class_engine=u32::from_le_bytes(reply[100..104].try_into().unwrap());
         if u32::from_le_bytes(reply[104..108].try_into().unwrap())!=0xc7b5 {return Err(HostError::Invalid.into());}
         call!(wire::rm_control(*sequence,client,group,0xa06c0101,&[1,0,0]));
-        Ok(Self {device,host,commands,data:Some(data),readback:Some(readback),_methods:methods,_tables:tables,
+        let reply=call!(wire::rm_control(*sequence,client,subdevice,0x20800a5c,&[0;2112]));
+        let vector=wire::notification_vector(&reply[96..2208],17).map_err(Error::GspInit)?;
+        let irq=RetainedCopyIrq::prepare(device,domain,vector)?;
+        Ok(Self {device,host,commands,data:Some(data),readback:Some(readback),_methods:methods,_tables:tables,irq,
             instance,token,class_engine,put:0,serial:0,failed:false,verified:0,total_ns:0,max_ns:0,timings:[0;4],pending:None,surface,extents})
     }
     fn userd(&self,offset:usize,write:Option<u32>)->Result<u32,Error> {
@@ -2124,7 +2166,7 @@ impl RetainedCopy {
         let serial=self.serial.checked_add(1).ok_or(HostError::Invalid)?;
         if self.userd(0x88,None)?!=self.put {return Err(HostError::Denied.into());}
         let verify=self.serial==0 || !cfg!(feature="test-browser-nvidia");
-        let fence=ce::Fence {address:Self::FENCE,value:serial,interrupt:false};
+        let fence=ce::Fence {address:Self::FENCE,value:serial,interrupt:true};
         let rect=ce::CopyRect {source:Self::INPUT,destination:Self::DEST[frame],source_pitch:self.surface.pitch,
             destination_pitch:self.surface.pitch,row_bytes:self.surface.pitch,rows:self.surface.height};
         let mut words=[0u32;32];
@@ -2171,6 +2213,7 @@ impl RetainedCopy {
         if !pending.completion.poll(get,drained).map_err(|_|HostError::Internal)? {
             self.pending=Some(pending);self.failed=false;return Ok(false);
         }
+        self.irq.acknowledge(self.device)?;
         let PendingCopy {start,submitted,fenced,next,serial,verify,..}=pending;
         let fenced=fenced.ok_or(HostError::Internal)?;
         if verify {
@@ -2284,6 +2327,11 @@ impl RetainedDisplay {
 }
 #[cfg(not(test))]
 impl aluminos_display::Display for RetainedDisplay {
+    fn wake_source(&self)->Option<(usize,aluminos_platform::IrqSource)> {
+        // enable_msi authenticates the primary destination; the route and all
+        // source registers stay owned by the retained transfer driver.
+        Some((0,self.copy.irq.route.binding.source()))
+    }
     fn info(&self)->aluminos_display::DisplayInfo {
         let s=self.outputs[0].surface;
         aluminos_display::DisplayInfo::packed_rgba(s.width,s.height).expect("validated retained output")

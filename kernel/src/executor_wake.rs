@@ -15,6 +15,10 @@ impl ExecutorWake {
         if schedulers.current()?.current_id()!=owner{return Err(Error::UnknownThread);}
         Ok(Self{schedulers,owner,token:WaitToken::new()?})
     }
+    /// Independent wait identity for the calling task on the same admitted homes.
+    pub fn for_current(&self)->Result<Self,Error> {
+        Self::new(self.schedulers,self.current_id()?)
+    }
     pub fn current_id(&self)->Result<ThreadId,Error>{Ok(self.schedulers.current()?.current_id())}
     pub fn is_owner(&self)->Result<bool,Error>{Ok(self.current_id()?==self.owner)}
     pub fn wait(&self,epoch:&AtomicU64,observed:u64,deadline_ns:Option<u64>)->Result<WaitResult,Error>{

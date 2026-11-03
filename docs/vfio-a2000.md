@@ -1085,3 +1085,37 @@ These results do not meet stable 60 FPS or low input latency. The recovered
 source image shows the shell and controlled HTTPS document, not a physical
 photograph. Completion-triggered wakeup and remaining synchronous paths are
 still necessary performance work; orderly firmware shutdown remains pending.
+
+Compositor waits now use their own scheduler token and an event epoch observed
+before polling. Input and producer publication notify this token; a concurrent
+arrival invalidates the wait predicate. The existing tick ABI returns nonzero
+after handling its own wait, avoiding a second userspace sleep. Display exposes
+an optional read-only interrupt source and destination; routing/acknowledgement
+remain driver-owned. Retained CE submissions request an interrupt, and the
+primary dispatcher forwards counter changes to the compositor. Matching fence
+and empty GPFIFO are still required before acknowledgement and staging reuse.
+No device work executes inside the counter-only interrupt handler. Scanout
+completion and firmware work still need further integration; the 4 ms fallback
+is retained. IRQ delivery is a wake hint, not a completion guarantee.
+
+The event-only run `mind/run.AxJEAB2q` passed cycle 1 but lost 782 trace records
+at startup in cycle 2. Its measured drag interval was complete, but whole-run
+acceptance failed. Raw files remain in that report. Capture cadence is now
+250 ms instead of 1 s, with deferred parsing during interaction. An executable
+8000-record/s ring regression rejects the prior cadence. This observer change
+must be considered when comparing timings; completeness checks were not relaxed.
+Production-method tests also cover register/MSI ordering, vector-bank boundaries,
+source acknowledgement, retained ownership on acknowledgement error, destination
+filtering, and IRQ/publication races against foreground observation and waiting.
+
+Build `spark-2/run.mnUZJx07`, host tests `mind/run.mysxL5DC`, and both hardware
+cycles in `mind/run.O44mG14u` passed. Each reports actual CE IRQ delivery
+(vector 7, initial count 1), complete traces, acknowledged animation stop and a
+completed source capture of the shell and controlled HTTPS page. Active frames
+were 999/927, with observed interval p99 37.712/39.549 ms and GPU delta p99
+33.333 ms. Browser publication p99 was 60.935/51.945 ms, maxima
+231.826/126.910 ms. Input poll-to-observed-scanout p99 was 59.069/61.287 ms.
+Stable 60 FPS remains unmet; this establishes interrupt integration, not a
+claimed overall speedup. Reproduce with the same flags and `compositor-irq-fat`;
+raw data is in
+`target/remote-evidence/mind/run.O44mG14u/logs/run-1793682339813364798-214134/`.

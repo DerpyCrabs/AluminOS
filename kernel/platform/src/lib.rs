@@ -45,6 +45,9 @@ impl Binding {
     pub fn id(&self) -> u32 {
         self.id
     }
+    /// Read-only receipt for the permanently retained interrupt counter.
+    /// This does not grant route programming or device acknowledgement rights.
+    pub fn source(&self) -> IrqSource { IrqSource { id: self.id } }
     pub fn count(&self) -> u64 {
         IRQ_COUNTS[self.id as usize].load(Ordering::Acquire)
     }
@@ -53,6 +56,12 @@ impl Binding {
     pub fn observe(&self) -> IrqObservation {
         IrqObservation { id: self.id, count: self.count() }
     }
+}
+/// Copyable observation source. Routing ownership remains with Binding.
+#[derive(Clone, Copy)]
+pub struct IrqSource { id:u32 }
+impl IrqSource {
+    pub fn observe(self)->IrqObservation {IrqObservation{id:self.id,count:IRQ_COUNTS[self.id as usize].load(Ordering::Acquire)}}
 }
 /// Confers no routing, masking or counter-write authority. The binding contract
 /// retains the route/counter permanently, so an observation cannot dangle.
@@ -106,6 +115,13 @@ mod observation_tests {
         }
         assert!(!observations.add(Binding { id: 16368 }.observe()));
         assert!(observations.is_current());
+    }
+    #[test]
+    fn source_receipt_observes_new_deliveries_without_owning_the_route() {
+        let binding=Binding{id:16382};let source=binding.source();
+        IRQ_COUNTS[16382].store(0,Ordering::Release);let before=source.observe();
+        IRQ_COUNTS[16382].store(1,Ordering::Release);
+        assert!(!before.is_current());assert!(source.observe().is_current());
     }
     #[test]
     fn delivered_irq_invalidates_prior_idle_observation() {

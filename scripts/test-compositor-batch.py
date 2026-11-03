@@ -113,26 +113,51 @@ subprocess.run([str(out/'legacy')],check=True,cwd=out)
 
 start=source.index('pub extern "C" fn aluminos_compositor_v1_tick()')
 tick=source[start:source.index('/// # Safety',start)]
+start=source.index('    pub(crate) fn notify_compositor(')
+notify=source[start:source.index('\n    }',start)+6]
 tick_fixture=r'''
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 static INPUT:AtomicBool=AtomicBool::new(false);
 static POLLS:AtomicU64=AtomicU64::new(0);
+static ARRIVAL:AtomicBool=AtomicBool::new(false);
+static NOTIFIES:AtomicU64=AtomicU64::new(0);
+static WAITS:AtomicU64=AtomicU64::new(0);
+static PARKS:AtomicU64=AtomicU64::new(0);
 struct Id(u64);impl Id{fn get(self)->u64{self.0}}
 struct Wake;impl Wake{fn current_id(&self)->Result<Id,()>{Ok(Id(9))}}
-struct Owner{compositor:AtomicU64,wake:Wake}
+struct Host;impl Host{fn now_ns(&self)->u64{100}}
+struct Wait;impl Wait{
+ fn notify(&self)->Result<usize,()>{NOTIFIES.fetch_add(1,Ordering::Relaxed);Ok(1)}
+ fn get(&self)->Option<&Self>{Some(self)}
+ fn wait(&self,epoch:&AtomicU64,observed:u64,deadline:Option<u64>)->Result<(),()>{
+  assert_eq!(deadline,Some(4_000_100));WAITS.fetch_add(1,Ordering::Relaxed);
+  if epoch.load(Ordering::Acquire)==observed {PARKS.fetch_add(1,Ordering::Relaxed);} Ok(())
+ }
+}
+struct Owner{compositor:AtomicU64,wake:Wake,compositor_epoch:AtomicU64,compositor_wait:Wait,host:Host}
 impl Owner{
  fn check(&self){}
  fn die(&self)->!{panic!("owner mismatch")}
- fn poll_input(&self)->bool{POLLS.fetch_add(1,Ordering::Relaxed);INPUT.load(Ordering::Relaxed)}
+ fn poll_input(&self)->bool{
+  POLLS.fetch_add(1,Ordering::Relaxed);
+  if ARRIVAL.load(Ordering::Relaxed){self.compositor_epoch.fetch_add(1,Ordering::Release);}
+  INPUT.load(Ordering::Relaxed)
+ }
 }
-static OWNER:Owner=Owner{compositor:AtomicU64::new(9),wake:Wake};
+static OWNER:Owner=Owner{compositor:AtomicU64::new(9),wake:Wake,compositor_epoch:AtomicU64::new(0),compositor_wait:Wait,host:Host};
 struct Services;impl Services{fn get(&self)->&'static Owner{&OWNER}}
 static SERVICES:Services=Services;
-'''+tick+r'''
+'''+tick+'\nimpl Owner {\n'+notify+'\n}\n'+r'''
 fn main(){
- for (input,progress) in [(false,0),(true,1)]{
+ let epoch=OWNER.compositor_epoch.load(Ordering::Relaxed);OWNER.notify_compositor();
+ assert_eq!(OWNER.compositor_epoch.load(Ordering::Acquire),epoch+1);
+ assert_eq!(NOTIFIES.load(Ordering::Relaxed),1);
+ for (input,arrival,waits,parks) in [(false,false,1,1),(true,false,0,0),(false,true,1,0)]{
   INPUT.store(input,Ordering::Relaxed);POLLS.store(0,Ordering::Relaxed);
-  assert_eq!(aluminos_compositor_v1_tick(),progress);
+  ARRIVAL.store(arrival,Ordering::Relaxed);WAITS.store(0,Ordering::Relaxed);PARKS.store(0,Ordering::Relaxed);
+  assert_eq!(aluminos_compositor_v1_tick(),1);
+  assert_eq!(WAITS.load(Ordering::Relaxed),waits);
+  assert_eq!(PARKS.load(Ordering::Relaxed),parks,"arrival between poll and wait must not sleep");
   assert_eq!(POLLS.load(Ordering::Relaxed),1,"publication must not skip input polling");
  }
 }

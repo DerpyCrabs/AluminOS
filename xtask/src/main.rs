@@ -1378,9 +1378,11 @@ fn run() -> Result<()> {
         checked(Command::new("cargo").args(["test", "-p", "aluminos-scene"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-desktop", "--test", "shell_frame"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-display"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-vfio-gpu.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-control.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-copy.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-nvidia-copy-irq.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-scanout.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-batch.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-async.py"]).current_dir(&root))?;

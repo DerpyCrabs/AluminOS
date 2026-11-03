@@ -54,6 +54,10 @@ pub struct BrowserOwner {
     shell_frame:AtomicU64,
     #[cfg(feature="test-browser-shell")]
     compositor:AtomicU64,
+    #[cfg(feature="test-browser-shell")]
+    compositor_epoch:AtomicU64,
+    #[cfg(feature="test-browser-shell")]
+    compositor_wait:spin::Once<ExecutorWake>,
 }
 struct NativeSeat {
     devices: [crate::input_device::NativeInput;2],
@@ -160,6 +164,10 @@ impl BrowserOwner {
             shell_frame:AtomicU64::new(0),
             #[cfg(feature="test-browser-shell")]
             compositor:AtomicU64::new(0),
+            #[cfg(feature="test-browser-shell")]
+            compositor_epoch:AtomicU64::new(0),
+            #[cfg(feature="test-browser-shell")]
+            compositor_wait:spin::Once::new(),
             interaction:RefCell::new(aluminos_interaction::Interaction::new()),
             inputs:spin::Mutex::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default(),deferred_batches:Vec::new(),deferred_start:None,#[cfg(feature="test-browser-shell")] editor_snapshot:None}),
         };
@@ -281,7 +289,20 @@ impl BrowserOwner {
     #[cfg(feature="test-browser-smp")]
     pub(crate) fn notify_http(&self) { self.runtime.get().notify_source(); }
     #[cfg(feature="test-browser-smp")]
-    pub(crate) fn notify_input(&self) { self.runtime.get().notify_source(); }
+    pub(crate) fn notify_input(&self) {
+        self.runtime.get().notify_source();
+        #[cfg(feature="test-browser-shell")]
+        self.notify_compositor();
+    }
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn display_wake_source(&self)->Option<(usize,aluminos_platform::IrqSource)> {
+        self.state(|s|s.display.wake_source())
+    }
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn notify_compositor(&self) {
+        self.compositor_epoch.fetch_add(1,Ordering::Release);
+        if let Some(wake)=self.compositor_wait.get() {wake.notify().unwrap_or_else(|_|self.die());}
+    }
     #[cfg(feature="test-browser-smp")]
     /// Outer lifecycle only: call shutdown and stop/join all foreign producers
     /// first. Executor retirement is a snapshot, not an enqueue prohibition.
@@ -1059,13 +1080,27 @@ pub extern "C" fn aluminos_compositor_v1_enter() {
     let id=owner.wake.current_id().unwrap_or_else(|_|owner.die()).get();
     if owner.wake.is_owner().unwrap_or_else(|_|owner.die())
         || owner.compositor.compare_exchange(0,id,Ordering::AcqRel,Ordering::Acquire).is_err() {owner.die();}
+    let _mask=owner.irq_mask();
+    owner.compositor_wait.call_once(||owner.wake.for_current().unwrap_or_else(|_|owner.die()));
 }
 #[cfg(feature="test-browser-shell")]
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
     let owner=SERVICES.get();owner.check();
     if owner.compositor.load(Ordering::Acquire)!=owner.wake.current_id().unwrap_or_else(|_|owner.die()).get() {owner.die();}
-    u32::from(owner.poll_input())
+    // Observe before polling: a producer publishing between the empty poll
+    // and wait registration invalidates the epoch predicate under WaitDomain.
+    let observed=owner.compositor_epoch.load(Ordering::Acquire);
+    if !owner.poll_input() {
+        // GPU completion still requires bounded polling until its IRQ is wired.
+        // Input and producer arrivals can end this fallback wait immediately.
+        let deadline=owner.host.now_ns().checked_add(4_000_000).unwrap_or_else(||owner.die());
+        owner.compositor_wait.get().unwrap_or_else(||owner.die())
+            .wait(&owner.compositor_epoch,observed,Some(deadline)).unwrap_or_else(|_|owner.die());
+    }
+    // Nonzero means this tick already handled progress or idle waiting; the
+    // existing native ABI must not add a second userspace sleep afterwards.
+    1
 }
 /// # Safety
 /// The raster worker lends a completed BGRA premultiplied CPU surface, with
@@ -1090,6 +1125,7 @@ pub unsafe extern "C" fn aluminos_compositor_v1_pixels(capture:u64,revision:u64,
     let image=unsafe {aluminos_browser_services::copy_image(&frame)}.unwrap_or_else(|_|owner.die());
     let displaced=owner.shell_frames.lock().publish(shell_frames::Ready{capture,image,revision});
     drop(displaced);
+    owner.notify_compositor();
 }
 
 #[cfg(feature="test-browser-shell")]
@@ -1111,4 +1147,5 @@ pub extern "C" fn aluminos_compositor_v1_surface(capture:u64,revision:u64,addres
     let image=owner.surfaces("compositor-image",|s|s.image(capture.view,address));
     let displaced=owner.shell_frames.lock().publish(shell_frames::Ready{capture,image,revision});
     drop(displaced);
+    owner.notify_compositor();
 }

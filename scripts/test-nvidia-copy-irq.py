@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Execute retained CE interrupt routing against ordered register/MSI ports."""
+from pathlib import Path
+import subprocess
+import tempfile
+root=Path(__file__).resolve().parents[1]
+s=(root/'kernel/src/nvidia_probe.rs').read_text()
+a=s.index('struct RetainedCopyIrq {')
+code=s[a:s.index('#[cfg(not(test))]\nstruct RetainedCopy {',a)].replace('#[cfg(not(test))]','')
+fixture=r'''
+#![allow(dead_code)]
+use std::{cell::RefCell,marker::PhantomData};
+thread_local!{static WRITES:RefCell<Vec<(usize,u32)>>=RefCell::new(vec![]);}
+fn note(a:usize,v:u32){WRITES.with(|w|w.borrow_mut().push((a,v)));}
+mod aluminos_acpi {pub mod host {#[derive(Debug)] pub enum HostError{Invalid}}}
+#[derive(Debug)] struct Error;
+impl From<aluminos_acpi::host::HostError> for Error{fn from(_:aluminos_acpi::host::HostError)->Self{Self}}
+mod dma {pub struct Domain<'a,'b>(pub std::marker::PhantomData<(&'a (),&'b ())>);}
+mod pci_device {
+ pub struct Binding;impl Binding{pub fn count(&self)->u64{1}}
+ pub struct MsiRoute{pub binding:Binding}
+ pub struct Device<'a>(pub std::marker::PhantomData<&'a ()>);
+ pub struct Regs;
+ impl Regs {
+  pub fn read32(&self,a:usize)->Result<u32,super::Error>{Ok(a as u32)}
+  pub fn write32(&mut self,a:usize,v:u32)->Result<(),super::Error>{super::note(a,v);Ok(())}
+ }
+ impl Device<'_>{
+  pub fn bar_window(&self,bar:usize,offset:usize,bytes:usize)->Result<Regs,super::Error>{assert_eq!((bar,offset,bytes),(0,0xb81000,4096));Ok(Regs)}
+  pub fn enable_msi(&self,_:&super::dma::Domain<'_,'_>)->Result<MsiRoute,super::Error>{super::note(0xbeef,1);Ok(MsiRoute{binding:Binding})}
+ }
+}
+'''+code+r'''
+fn main(){
+ let d=pci_device::Device(PhantomData);let domain=dma::Domain(PhantomData);
+ for vector in [0,31,32,63,64,127,128,255] {
+  WRITES.with(|w|w.borrow_mut().clear());
+  let bank=vector as usize/32;let pair=bank&!1;let bit=1u32<<(vector%32);
+  let mut irq=RetainedCopyIrq::prepare(&d,&domain,vector).unwrap();
+  assert_eq!(irq.vector,vector);assert_eq!(irq._saved_top,0x608);
+  assert_eq!(irq._saved_leaf,[(0x200+pair*4) as u32,(0x204+pair*4) as u32]);
+  WRITES.with(|w|assert_eq!(*w.borrow(),[(0x610,u32::MAX),(0x400+pair*4,u32::MAX),
+   (0x404+pair*4,u32::MAX),(bank*4,bit),(0x200+bank*4,bit),(0xbeef,1),(0x608,1<<(vector/64))]));
+  WRITES.with(|w|w.borrow_mut().clear());irq.acknowledge(&d).unwrap();
+  assert!(irq.logged);WRITES.with(|w|assert_eq!(*w.borrow(),[(bank*4,bit)]));
+ }
+ WRITES.with(|w|w.borrow_mut().clear());assert!(RetainedCopyIrq::prepare(&d,&domain,256).is_err());
+ WRITES.with(|w|assert!(w.borrow().is_empty()));
+}
+'''
+parent=root/'target/nvidia-copy-irq-tests';parent.mkdir(parents=True,exist_ok=True)
+out=Path(tempfile.mkdtemp(prefix='run-',dir=parent));src=out/'irq.rs';src.write_text(fixture)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'irq')],check=True)
+subprocess.run([str(out/'irq')],check=True,cwd=out)
+
+s=(root/'kernel/src/browser_smp.rs').read_text()
+a=s.index('                if let Some((target,source))=input.display {',s.index('    fn before_run'))
+end=a+s[a:].index('{')+1;depth=1
+while depth:
+    depth+=(s[end]=='{')-(s[end]=='}');end+=1
+block=s[a:end]
+fixture=r'''
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
+static EPOCH:AtomicU64=AtomicU64::new(0);
+static RACE:AtomicBool=AtomicBool::new(false);
+static WAKES:AtomicU64=AtomicU64::new(0);
+#[derive(Clone,Copy)]struct Observation(u64);
+impl Observation{fn is_current(&self)->bool{EPOCH.load(Ordering::Acquire)==self.0}}
+#[derive(Clone,Copy)]struct Source;
+impl Source{fn observe(self)->Observation{
+ let observed=EPOCH.load(Ordering::Acquire);
+ if RACE.swap(false,Ordering::Relaxed){EPOCH.fetch_add(1,Ordering::Release);}
+ Observation(observed)
+}}
+struct Owner;impl Owner{fn notify_compositor(&self){WAKES.fetch_add(1,Ordering::Relaxed);}}
+struct Input{display:Option<(usize,Source)>,owner:Owner}
+struct Service{display_seen:Option<Observation>}
+impl Service {fn poll(&mut self,input:&Input,home:usize){
+'''+block+r'''
+}}
+fn main(){
+ let input=Input{display:Some((0,Source)),owner:Owner};let mut s=Service{display_seen:None};
+ s.poll(&input,1);assert_eq!(WAKES.load(Ordering::Relaxed),0);
+ s.poll(&input,0);assert_eq!(WAKES.load(Ordering::Relaxed),1);
+ s.poll(&input,0);assert_eq!(WAKES.load(Ordering::Relaxed),1);
+ EPOCH.fetch_add(1,Ordering::Release);s.poll(&input,0);assert_eq!(WAKES.load(Ordering::Relaxed),2);
+ RACE.store(true,Ordering::Relaxed);s.poll(&input,0);
+ assert!(!s.display_seen.unwrap().is_current());
+ s.poll(&input,0);assert!(s.display_seen.unwrap().is_current());assert_eq!(WAKES.load(Ordering::Relaxed),4);
+}
+'''
+src=out/'wake.rs';src.write_text(fixture)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'wake')],check=True)
+subprocess.run([str(out/'wake')],check=True,cwd=out)

@@ -6,3 +6,4 @@ edition = "2024"
 [dependencies]
 aluminos-memory = { path = "../../kernel/memory" }
 aluminos-scene = { path = "../../ui/scene" }
+aluminos-platform = { path = "../../kernel/platform" }

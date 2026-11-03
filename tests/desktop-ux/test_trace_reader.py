@@ -115,4 +115,22 @@ class DeferredCollection(unittest.TestCase):
         self.assertEqual((collector.output/'ring-0001.bin').read_bytes(),b'corrupt')
         self.assertEqual(collector.sequence,1);self.assertEqual(len(collector.pending),1)
 
+    def test_task_wake_burst_is_captured_before_ring_wrap(self):
+        clock=[0]
+        class BusySession(self.Session):
+            def __init__(self):self.address=4096;self.serial_reads=0
+            def call(self,command,arguments):
+                self.assert_command=command
+                sequence=clock[0]*8000//1_000_000_000
+                data=Ring().image(sequence)
+                for seq in range(max(1,sequence-4095),sequence+1):
+                    struct.pack_into('<7Q',data,48+((seq-1)%4096)*56,seq,seq,38,0,2,1,seq)
+                Path(arguments['filename']).write_bytes(data)
+        collector=trace.Collector(BusySession(),self.directory())
+        with patch.object(trace.time,'monotonic_ns',side_effect=lambda:clock[0]):
+            collector.collect(force=True,defer=True)
+            for tick in range(1,201):
+                clock[0]=tick*10_000_000;collector.collect(defer=True)
+            collector.collect(force=True)
+        self.assertEqual(collector.seen,set(range(1,16001)))
 if __name__=='__main__':unittest.main()

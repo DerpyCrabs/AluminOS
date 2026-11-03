@@ -94,7 +94,7 @@ test-memory-retired-alias = ["test-memory"]
 aluminos-audio = { path = "../drivers/audio" }
 aluminos-block = { path = "../drivers/block" }
 # ADR0116: shared native ownership registries.
-spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }
+spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex", "once"] }
 aluminos-native-services = { path = "../services/native", optional = true }
 aluminos-scheduler = { path = "scheduler", optional = true }
 aluminos-libc-native-runtime = { path = "../personality/libc/runtime", optional = true }

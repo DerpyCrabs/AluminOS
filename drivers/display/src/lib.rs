@@ -201,6 +201,9 @@ pub enum CachePolicy {
 /// Safe presentation boundary. Implementors own writes and completion/flushes.
 /// Geometry and reported policy alone never authorize a hardware access.
 pub trait Display {
+    /// Optional progress interrupt receipt and its destination CPU. It is a
+    /// wake hint, never proof that scanout or buffer reuse has completed.
+    fn wake_source(&self)->Option<(usize,aluminos_platform::IrqSource)> {None}
     /// Poll host output changes. On Some, rebuild the viewport and present full
     /// damage before incremental updates. Some may repeat the last dimensions
     /// after reconnection; it denotes a new output generation. Fixed outputs

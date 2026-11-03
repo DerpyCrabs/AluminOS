@@ -11,16 +11,20 @@ pub(crate) fn hooks() -> Hooks { Hooks { service, log: crate::browser_guest::smp
 struct InputWake {
     owner: &'static crate::browser_owner::BrowserOwner,
     irqs: [crate::arch::smp::ServiceIrq;2],
+    #[cfg(feature="test-browser-shell")]
+    display:Option<(usize,aluminos_platform::IrqSource)>,
 }
 static INPUT: spin::Mutex<Option<InputWake>> = spin::Mutex::new(None);
 pub(crate) fn attach_input(owner: &'static crate::browser_owner::BrowserOwner,
     irqs: [crate::arch::smp::ServiceIrq;2]) {
     assert_eq!(irqs[0].home(),irqs[1].home());
     let home=irqs[0].home();
+    #[cfg(feature="test-browser-shell")]
+    let display=owner.display_wake_source();
     {
         let mut input=INPUT.lock();
         assert!(input.is_none());
-        *input=Some(InputWake {owner,irqs});
+        *input=Some(InputWake {owner,irqs,#[cfg(feature="test-browser-shell")] display});
     }
     notify_home(home);
 }
@@ -36,9 +40,11 @@ struct Services {
     irq_logged: bool,
     input_seen: [Option<aluminos_platform::IrqObservation>;2],
     input_logged: [bool;2],
+    #[cfg(feature="test-browser-shell")]
+    display_seen:Option<aluminos_platform::IrqObservation>,
 }
 pub(crate) fn service(scheduler: &'static Scheduler<'static, ClockIrq<'static>>, frames: &'static Frames) -> Box<dyn HomeService> {
-    Box::new(Services { scheduler, frames, http: None, irq_seen: None, irq_logged: false, input_seen:[None;2], input_logged:[false;2] })
+    Box::new(Services { scheduler, frames, http: None, irq_seen: None, irq_logged: false, input_seen:[None;2], input_logged:[false;2],#[cfg(feature="test-browser-shell")] display_seen:None })
 }
 impl HomeService for Services {
     fn irq_observation(&self) -> Option<aluminos_platform::IrqObservation> {
@@ -48,6 +54,8 @@ impl HomeService for Services {
         let mut result:aluminos_platform::IrqObservations=self.irq_observation().into();
         let home=self.scheduler.target().cpu().expect("browser scheduler home");
         if let Some(input)=INPUT.lock().as_ref() {
+            #[cfg(feature="test-browser-shell")]
+            if let Some((target,source))=input.display {if target==home {assert!(result.add(source.observe()));}}
             for irq in input.irqs.iter().filter(|irq|irq.home()==home) {
                 assert!(result.add(irq.observe()));
             }
@@ -60,6 +68,14 @@ impl HomeService for Services {
         {
             let input=INPUT.lock();
             if let Some(input)=input.as_ref() {
+                #[cfg(feature="test-browser-shell")]
+                if let Some((target,source))=input.display {
+                    if target==home {
+                        let current=source.observe();
+                        if self.display_seen.is_none_or(|old|!old.is_current()) {input.owner.notify_compositor();}
+                        self.display_seen=Some(current);
+                    }
+                }
                 for (index,irq) in input.irqs.iter().enumerate().filter(|(_,irq)|irq.home()==home) {
                     let current=irq.observe();
                     if self.input_seen[index].is_none_or(|old|!old.is_current()) {
