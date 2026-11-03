@@ -151,6 +151,7 @@ dependencies = [
  "aluminos-memory",
  "aluminos-mesa-native-bindings",
  "aluminos-mesa-native-nak",
+ "aluminos-mesa-native-nil",
  "aluminos-native-services",
  "aluminos-net",
  "aluminos-network",
@@ -256,6 +257,20 @@ dependencies = [
  "hashbrown",
  "paste",
 ]
+
+[[package]]
+name = "aluminos-mesa-native-nil"
+version = "0.0.0"
+dependencies = [
+ "aluminos-mesa-native-bitview",
+ "aluminos-mesa-native-headers",
+ "aluminos-mesa-native-nil-bindings",
+ "paste",
+]
+
+[[package]]
+name = "aluminos-mesa-native-nil-bindings"
+version = "0.0.0"
 
 [[package]]
 name = "aluminos-native-services"

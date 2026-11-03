@@ -1442,3 +1442,20 @@ receipt, symbol list and raw build events remain in `target/mesa/target-nak-rust
 The library still requires native allocator/log/unwind integration and linking
 with the remaining C utility closure before guest shader compilation or GPU
 execution can be claimed.
+
+NIL now builds as a native no_std Cargo dependency alongside NAK. Its upstream
+MIT image-layout, descriptor and tiled-copy code uses core, native libm and the
+same guarded unwind boundary. Bindings and format-table objects use the target
+SDK; NVIDIA PTE-kind constants come from Mesa's public hardware-header generator.
+No DRM ioctl or Nouveau winsys dependency is introduced.
+
+`spark-2/run.6QqxXqcR` passed the guest and final host validators for linear
+1919x1079 RGBA layout, tiled mip/array bounds, an odd-sized 67x19 tiled-copy
+round trip with guards, and rejection/recovery of an unsupported linear mipmap
+request without modifying the output. NAK compilation checks also passed.
+Reproduce with `ALUMINOS_MESA_BUILD=1 scripts/remote.sh run --runner spark-2
+--target x86_64 --case cxx --timeout 120` (one shell command). Raw reports are in
+`target/remote-evidence/spark-2/run.6QqxXqcR/`; preparation/build diagnostics,
+including failed attempts, remain in `target/nvk-port/nil-*`.
+This qualifies native CPU image-layout code; Vulkan rendering and GPU image
+presentation through NVK remain unimplemented.

@@ -71,7 +71,7 @@ test-input = ["test-display"]
 test-threads = ["test-display", "dep:aluminos-scheduler"]
 test-text = ["test-input", "dep:aluminos-font"]
 test-network = ["test-display", "dep:aluminos-network", "dep:aluminos-tls"]
-test-mesa = ["test-cxx", "dep:aluminos-mesa-native-nak", "dep:aluminos-mesa-native-bindings"]
+test-mesa = ["test-cxx", "dep:aluminos-mesa-native-nak", "dep:aluminos-mesa-native-bindings", "dep:aluminos-mesa-native-nil"]
 test-cxx = ["test-network", "dep:aluminos-native-services", "dep:aluminos-scheduler", "dep:aluminos-libc-native-runtime"]
 test-mapping-benchmark = ["test-browser-google"]
 test-memory-compare = ["test-mapping-benchmark"]
@@ -141,3 +141,8 @@ aluminos-derp-desktop = { path = "../personality/derp-desktop", optional = true 
 
 aluminos-mesa-native-nak = { path = "../toolchains/mesa/native/nak", optional = true }
 aluminos-mesa-native-bindings = { path = "../toolchains/mesa/native/bindings", optional = true }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies.aluminos-mesa-native-nil]
+path = "../toolchains/mesa/native/nil"
+optional = true
+features = ["qualification"]

@@ -98,8 +98,9 @@ pub(crate) fn run(scheduler: &'static NativeScheduler) {
         assert_eq!(qmd[19], 0x00010001);
         unsafe { bindings::nak_shader_bin_destroy(bin); }
     }
+    aluminos_mesa_native_nil::qualification::run();
     assert_eq!(scheduler.current_id(), id);
     BOTTOM.store(0, Ordering::Release);
     TOP.store(0, Ordering::Release);
-    crate::cxx_guest::output(b"AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 gpu-executed=false\n");
+    crate::cxx_guest::output(b"AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false\n");
 }

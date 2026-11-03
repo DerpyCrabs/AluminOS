@@ -35,6 +35,14 @@ fn main() {
         count += 1;
     }
     assert!(count > 0 && output.join("lib.rs").is_file(), "missing prepared crate root");
+    if env::var("CARGO_PKG_NAME").ok().as_deref() == Some("aluminos-mesa-native-nil") {
+        let directory = work.join("target-nil");
+        let archive = directory.join("libnil_c.a");
+        assert!(archive.is_file(), "missing native NIL archive");
+        println!("cargo:rerun-if-changed={}", archive.display());
+        println!("cargo:rustc-link-search=native={}", directory.display());
+        println!("cargo:rustc-link-lib=static=nil_c");
+    }
     if env::var("CARGO_PKG_NAME").ok().as_deref() == Some("aluminos-mesa-native-nak") {
         // Bundle the target C implementation with the Rust dependency. The
         // final guest supplies libc, allocation and the explicit runtime hooks.

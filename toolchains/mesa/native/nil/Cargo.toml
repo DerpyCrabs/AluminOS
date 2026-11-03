@@ -1,0 +1,15 @@
+[package]
+name = "aluminos-mesa-native-nil"
+version = "0.0.0"
+edition = "2021"
+build = "build.rs"
+[lib]
+path = "lib.rs"
+[dependencies]
+paste = "=1.0.14"
+nil_rs_bindings = { package = "aluminos-mesa-native-nil-bindings", path = "../nil-bindings" }
+bitview = { package = "aluminos-mesa-native-bitview", path = "../bitview" }
+nvidia_headers = { package = "aluminos-mesa-native-headers", path = "../headers" }
+
+[features]
+qualification = []

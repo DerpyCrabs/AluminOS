@@ -17,6 +17,7 @@ from target_bindings import run as build_bindings
 from target_nak_c import run as build_nak_c
 from target_nak_bindings import run as build_nak_bindings
 from target_nak_rust import run as build_nak_rust
+from target_nil import run as build_nil
 
 
 def verify_machines(output, count):
@@ -154,13 +155,18 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
     build_nak_c(work, sdk, env)
     build_nak_bindings(work, env)
     build_nak_rust(work, env)
+    build_nil(work, sdk, env)
     native_result = subprocess.run(['cargo', 'build', '--manifest-path', str(Path(__file__).with_name('native') / 'Cargo.toml'),
-                    '-p', 'aluminos-mesa-native-nak', '--locked', '--release', '--message-format=json-render-diagnostics',
+                    '-p', 'aluminos-mesa-native-nak', '-p', 'aluminos-mesa-native-nil', '--locked', '--release', '--message-format=json-render-diagnostics',
                     '-Zbuild-std=core,alloc', '-Zbuild-std-features=', '-Zjson-target-spec', '--target',
                     str(Path(__file__).resolve().parents[2] / 'arch/x86_64/x86_64-unknown-none.json')],
                    env=dict(env, ALUMINOS_MESA_WORK=str(work), CARGO_TARGET_DIR=str(work / 'native-cargo')), stdout=subprocess.PIPE, text=True)
     native_events = native_result.stdout
     (work / 'native-cargo-events.jsonl').write_text(native_events)
+    for line in native_events.splitlines():
+        event = json.loads(line)
+        if event.get('reason') == 'compiler-message' and event['message']['level'] == 'error':
+            print(event['message'].get('rendered', ''), end='', flush=True)
     native_result.check_returncode()
     artifacts = []
     for line in native_events.splitlines():
@@ -181,7 +187,8 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
             ('src/util/libmesa_util.a', ['ralloc_size', '_mesa_hash_table_create', 'os_time_sleep']),
             ('src/util/libmesa_util_simd.a', ['util_streaming_load_memcpy']),
             ('src/c11/impl/libmesa_util_c11.a', ['c23_timespec_get']),
-            ('../target-nak-c/libnak_c.a', ['nak_preprocess_nir', 'nak_postprocess_nir'])]:
+            ('../target-nak-c/libnak_c.a', ['nak_preprocess_nir', 'nak_postprocess_nir']),
+            ('../target-nil/libnil_c.a', ['util_format_is_srgb__extern'])]:
         archive_path = build / relative
         members = subprocess.check_output([str(llvm / 'llvm-ar'), 't', str(archive_path)], env=env, text=True).splitlines()
         headers = subprocess.check_output([str(llvm / 'llvm-readelf'), '-h', str(archive_path)], env=env, text=True)

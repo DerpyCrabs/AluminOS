@@ -43,7 +43,14 @@ def generate_headers(source, out, env):
             subprocess.run(['python3', str(headers / 'struct_parser.py'), '--in-h', str(header),
                             '--out-rs', str(dest)], env=env, check=True)
             generated.append(dest)
-    # NAK consumes class/QMD/SPH descriptions, not MMU hardware-reference constants.
+    # NIL also consumes the PTE-kind constants from the public hardware headers.
+    for family in meson_strings(meson, 'hwref_gens'):
+        header = headers / 'nvidia/hwref' / family / 'dev_mmu.h'
+        dest = out / ('nvh_hwref_' + Path(family).name + '_mmu.rs')
+        subprocess.run([str(source.parent / 'target-host-tools/bin/bindgen'), str(header),
+                        '--output', str(dest), '--use-core', '--allowlist-var', 'NV_MMU_.*'],
+                       env=dict(env, LIBCLANG_PATH='/usr/lib/llvm-18/lib'), check=True)
+        generated.append(dest)
     subprocess.run(['python3', str(headers / 'lib_rs_gen.py'), '--out-rs', str(out / 'lib.rs'),
                     *map(str, generated)], env=env, check=True)
     for path in generated:

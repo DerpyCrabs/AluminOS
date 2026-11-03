@@ -73,6 +73,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "aluminos-mesa-native-nil"
+version = "0.0.0"
+dependencies = [
+ "aluminos-mesa-native-bitview",
+ "aluminos-mesa-native-headers",
+ "aluminos-mesa-native-nil-bindings",
+ "paste",
+]
+
+[[package]]
+name = "aluminos-mesa-native-nil-bindings"
+version = "0.0.0"
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
