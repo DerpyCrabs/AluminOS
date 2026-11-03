@@ -896,3 +896,79 @@ These measurements retain observer interference. Raw traces remain under
 `target/remote-evidence/mind/<run>/logs/`; correlation and byte-identical offline
 replay are retained under `target/a2000-research/`. A separate deferred-decoding
 hardware check is required before interpreting remaining pacing tails.
+
+Deferred trace collection was validated on the same image in
+`mind/run.C1hWWHb1` (host suite `mind/run.WkAQ0MSE`): both cycles completed
+240 s of real window motion, each with all 28800 host input samples and zero
+missed injection periods. Trace observation and final affinity were complete.
+Active presentation counts were 13834/14329; p99 intervals were 33.332/16.667 ms,
+maxima 33.337/33.333 ms (GPU deltas at most 33.333 ms in both). Thus removing
+observer serialization gaps does not establish stable 60 FPS. Synchronous input
+poll-to-observed-scanout p99 was 25.490/15.986 ms, maxima 30.763/32.518 ms.
+Of 563/70 long input-driven frames, 540/53 began input processing at least 5 ms
+after the preceding presentation; every long frame submitted its display command
+more than 16 ms after that presentation. This points to delayed compositor
+service as the dominant remaining contributor, not a proven exclusive cause.
+Per-frame attribution remains in
+`target/a2000-research/deferred-long-frame-attribution.json`.
+
+Reproduce the sustained scenario with `ALUMINOS_VFIO_DRAG_SECONDS=240` and
+`--timeout 300`, retaining the authenticated ESP and `--pinning 0:1` settings.
+The collector keeps timed raw ring captures during interaction, then decodes them
+after stop. Regression tests cover replay equivalence, identity revalidation,
+corruption, torn records, wrap gaps and dropped-event counters. Both prior long
+baseline traces replayed byte-identically (342983/331452 events).
+
+The first ordinary-page animation run (`mind/run.S2kKN2WE`, invocation
+`run-1793674739199412505-194123`) navigated through keyboard input to the owned
+`/browser-progress` fixture and observed real rAF marks. It is a failed run:
+final source capture correctly rejected frame 5656, which was paused after
+staging but before completed presentation. No relaxed capture acceptance was
+introduced. Offline analysis of the complete 60 s interaction interval found
+7200 host inputs with no missed periods, 3074 scanouts, and only 387 browser
+publications/rAF callbacks. Median publication interval was 116.668 ms, with
+maximum 1.750 s. Window movement is therefore not a proxy for browser animation
+throughput. Raw evidence and `offline-analysis.json` remain in that cycle's
+ignored archive. Continuous animation needs an explicit end-of-workload
+quiescence step before a final source capture.
+
+The compositor tick now reports accepted publications as work, while always
+polling input; a rendered frame no longer falls through to the idle delay just
+because input was absent. The extracted implementation regression covers all
+publication/input combinations. Build: `spark-2/run.HB2DymH8`; host suite:
+`mind/run.tofvPgRh`. Both VM cycles in `mind/run.rabKbDok` passed their validators,
+but the outer command failed with a shell EOF after reporting because its running
+script was edited in place. Retain `browser-progress-run.log` under
+`target/a2000-research/`; do not count that invocation as a clean command success.
+Its 120 s interaction intervals still had 33.33 ms p99; no pacing gain is claimed.
+
+The first keyboard-stop attempt (`mind/run.a64C6R0R`) also failed acceptance:
+F7 was delivered to shell view 3, not page view 1. The page kept animating and
+there was no stop acknowledgement. The corrected workload focuses the window
+interior before sending F7 and requires exactly one page acknowledgement with
+no later animation pulses. The actual fixture JavaScript is executed in a host
+regression to check that a queued callback cannot paint after stopping.
+
+The center-point retry `mind/run.y5dJQw15` exhausted its shorter 120 s limit
+before the drag finished. The 180 s retry `mind/run.ejOrN9QQ` exposed the actual
+ordering issue: serial evidence shows F7 dispatched to surface 3 before the
+page's click was processed. Host submission order across keyboard and tablet
+is not a guest delivery barrier. The workload now waits for the matching page
+pointer-release completion before sending F7; a regression rejects missing
+acknowledgement and verifies that keyboard input is withheld until it arrives.
+All three failed stop attempts are retained; none establishes capture success.
+
+With the delivery barrier, both 180 s cycles passed all validators in
+`mind/run.WHKwWaAw` (invocation `run-1793676133018251718-195605`) on the same
+productive-tick image. Each exercised 30 s of ordinary page animation during
+window motion, acknowledged one stop, and captured a completed source frame.
+The captures show the real shell and owned HTTPS page; they are CPU source
+captures, not photographs. Browser publications were 216/134 over about 29.98 s;
+p99 publication intervals were 533.308/1016.638 ms, maxima 783.333/1133.294 ms.
+Overall presentations were 1514/1607, both with p99 33.333 ms. These results
+explicitly fail the stable-60 goal despite successful correctness validation.
+Reproduce with `ALUMINOS_VFIO_BROWSER_ANIMATION=1`,
+`ALUMINOS_VFIO_DRAG_SECONDS=30`, the authenticated ESP, `--pinning 0:1` and
+`--timeout 180`. Raw traces, source captures and separate browser/scanout timing
+summaries remain in the ignored report archive. Physical output on both monitors
+was separately confirmed by the user; the secondary remains static in this test.

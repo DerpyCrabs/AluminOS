@@ -1,3 +1,7 @@
+import json
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
 import struct
 import unittest
 import trace_reader as trace
@@ -47,5 +51,68 @@ class Ring(unittest.TestCase):
         self.assertEqual(trace.decode(data)['events'],[])
         for changed in (data[:-1],b'bad',b'wrong!!!'+data[8:]):
             with self.assertRaises(ValueError):trace.decode(changed)
+
+class DeferredCollection(unittest.TestCase):
+    class Session:
+        def __init__(self,images):self.images=iter(images);self.serial_reads=0;self.address=4096
+        def serial(self):
+            self.serial_reads+=1
+            return f'AluminOS: UX-TRACE v=1 physical={self.address:#x} bytes={48+4096*56}\n'
+        def call(self,command,arguments):
+            assert command=='pmemsave'
+            Path(arguments['filename']).write_bytes(next(self.images))
+    def directory(self):
+        parent=Path(__file__).resolve().parents[2]/'target/deferred-trace-tests'
+        parent.mkdir(parents=True,exist_ok=True)
+        return Path(tempfile.mkdtemp(dir=parent))
+    def snapshots(self):
+        images=[]
+        for sequence in [1,2,3]:
+            data=Ring().image(sequence)
+            for i in range(sequence):struct.pack_into('<7Q',data,48+i*56,i+1,900+i,9,4,22,0,i+1)
+            images.append(data)
+        return images
+    def test_deferred_replay_matches_immediate_without_decoding_during_input(self):
+        immediate=trace.Collector(self.Session(self.snapshots()),self.directory())
+        for _ in range(3):immediate.collect(force=True)
+        session=self.Session(self.snapshots());deferred=trace.Collector(session,self.directory())
+        deferred.collect(force=True)
+        before=(deferred.output/'events.jsonl').read_bytes()
+        with patch.object(trace,'decode',side_effect=AssertionError('decode during input')):
+            deferred.collect(force=True,defer=True);deferred.collect(force=True,defer=True)
+        self.assertEqual(session.serial_reads,1)
+        self.assertEqual((deferred.output/'events.jsonl').read_bytes(),before)
+        self.assertEqual(len(deferred.pending),2)
+        deferred.flush()
+        self.assertEqual((deferred.output/'events.jsonl').read_bytes(),(immediate.output/'events.jsonl').read_bytes())
+        self.assertEqual(deferred.seen,{1,2,3});self.assertEqual(deferred.sequence,3)
+        deferred.flush();self.assertEqual(len((deferred.output/'reads.jsonl').read_text().splitlines()),3)
+        self.assertEqual(len((deferred.output/'captures.jsonl').read_text().splitlines()),3)
+    def test_final_collection_flushes_and_revalidates_identity(self):
+        session=self.Session(self.snapshots());collector=trace.Collector(session,self.directory())
+        collector.collect(force=True);collector.collect(force=True,defer=True);collector.collect(force=True)
+        self.assertEqual(collector.sequence,3);self.assertFalse(collector.pending);self.assertEqual(session.serial_reads,2)
+        session.address=8192
+        with self.assertRaisesRegex(ValueError,'identity changed'):collector.collect(force=True)
+        with patch.object(session,'serial',return_value=''):
+            with self.assertRaisesRegex(ValueError,'disappeared'):collector.collect(force=True)
+    def test_replay_preserves_wrap_gaps_torn_records_and_drop_counters(self):
+        wrapped=Ring().image(4097)
+        struct.pack_into('<Q',wrapped,40,7)
+        struct.pack_into('<7Q',wrapped,48,4097,5000,9,4,22,0,4097)
+        struct.pack_into('<7Q',wrapped,104,2,1000,9,4,22,0,4098)
+        session=self.Session([self.snapshots()[0],wrapped]);collector=trace.Collector(session,self.directory())
+        collector.collect(force=True);collector.collect(force=True,defer=True);collector.flush()
+        self.assertEqual(collector.seen,{1,4097})
+        self.assertEqual(collector.sequence-len(collector.seen),4095)
+        receipts=[json.loads(line) for line in (collector.output/'reads.jsonl').read_text().splitlines()]
+        self.assertEqual(receipts[-1]['dropped'],7);self.assertEqual(receipts[-1]['torn_offsets'],[104])
+
+    def test_bad_deferred_snapshot_is_retained_and_rejected(self):
+        session=self.Session([self.snapshots()[0],b'corrupt']);collector=trace.Collector(session,self.directory())
+        collector.collect(force=True);collector.collect(force=True,defer=True)
+        with self.assertRaises(ValueError):collector.flush()
+        self.assertEqual((collector.output/'ring-0001.bin').read_bytes(),b'corrupt')
+        self.assertEqual(collector.sequence,1);self.assertEqual(len(collector.pending),1)
 
 if __name__=='__main__':unittest.main()

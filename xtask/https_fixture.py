@@ -213,6 +213,13 @@ destination.addEventListener('focus', () => { document.getElementById('status').
 ''').encode('utf-8')
 
 
+def browser_progress_page(nonce):
+    """Ordinary editable browser content with the existing rAF/JS/layout workload."""
+    page=browser_page(nonce)
+    script=(Path(__file__).resolve().parents[1]/'tests/desktop-ux/fixtures/window-progress.js').read_bytes()
+    return page.replace(b'</html>',b'<script>'+script+b'</script></html>')
+
+
 def shell_input_page(nonce):
     """UI embedding revision hooks: final DOM state alone cannot admit edits."""
     page = browser_page(nonce)
@@ -414,7 +421,7 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             # Keep only its finite controlled pages here; the desktop-client
             # gateway and every other app request retain ordinary proxy routing.
             controlled_shell = shell_input and self.path in (
-                '/shell-input', '/shell-navigation/a', '/shell-navigation/b')
+                '/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/browser-progress')
             if not controlled_shell and self.derp_proxy(): return
             if self.path=='/native-motion.mp4' or (video and self.path=='/native-audio'):
                 if not video:self.send_error(404);return
@@ -509,14 +516,14 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 except (TimeoutError, OSError):
                     pass
                 return
-            if self.path == '/shell-input' and not shell_input:
+            if self.path in ('/shell-input','/browser-progress') and not shell_input:
                 self.send_error(400)
                 return
-            if self.path not in ('/aluminos', '/browser', '/stress', '/input-latency', '/shell-input') or self.headers.get_all('Host') != ['aluminos.test']:
+            if self.path not in ('/aluminos', '/browser', '/stress', '/input-latency', '/shell-input', '/browser-progress') or self.headers.get_all('Host') != ['aluminos.test']:
                 self.send_error(400)
                 return
-            is_browser = self.path in ('/browser', '/input-latency', '/shell-input')
-            payload = shell_input_page(nonce) if self.path == '/shell-input' else latency_page(nonce) if self.path == '/input-latency' else browser_page(nonce) if is_browser else body
+            is_browser = self.path in ('/browser', '/input-latency', '/shell-input', '/browser-progress')
+            payload = browser_progress_page(nonce) if self.path == '/browser-progress' else shell_input_page(nonce) if self.path == '/shell-input' else latency_page(nonce) if self.path == '/input-latency' else browser_page(nonce) if is_browser else body
             print(f'GET {self.path} host=aluminos.test nonce={nonce}', flush=True)
             if worker_gate:
                 # Test-only coordination: the QMP owner releases the response

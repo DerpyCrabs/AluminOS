@@ -54,6 +54,7 @@ fn run(entries:&[(u64,u64,u64)],fail:bool)->Vec<(u64,u64)> {
  let owner=Owner{shell_frames:Lock(RefCell::new(Frames{ready:entries.iter().map(|&(view,image,revision)|Ready{capture:Rc::new(Capture{view}),image,revision}).collect()})),state:RefCell::new(State{fail}),surfaces:(),host:&Host};
  let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||owner.composite_ready()));
  assert_eq!(result.is_err(),fail);
+ if !fail {assert_eq!(result.unwrap(),entries.iter().any(|&(view,image,_)|view!=99 && image!=0));}
  EVENTS.with(|e|std::mem::take(&mut *e.borrow_mut()))
 }
 fn main(){
@@ -75,3 +76,35 @@ out=Path(tempfile.mkdtemp(dir=parent,prefix='run-'))
 src=out/'batch.rs';src.write_text(fixture)
 subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'batch')],check=True)
 subprocess.run([str(out/'batch')],check=True,cwd=out)
+
+start=source.index('pub extern "C" fn aluminos_compositor_v1_tick()')
+tick=source[start:source.index('/// # Safety',start)]
+tick_fixture=r'''
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
+static PUBLISHED:AtomicBool=AtomicBool::new(false);
+static INPUT:AtomicBool=AtomicBool::new(false);
+static POLLS:AtomicU64=AtomicU64::new(0);
+struct Id(u64);impl Id{fn get(self)->u64{self.0}}
+struct Wake;impl Wake{fn current_id(&self)->Result<Id,()>{Ok(Id(9))}}
+struct Owner{compositor:AtomicU64,wake:Wake}
+impl Owner{
+ fn check(&self){}
+ fn die(&self)->!{panic!("owner mismatch")}
+ fn composite_ready(&self)->bool{PUBLISHED.load(Ordering::Relaxed)}
+ fn poll_input(&self)->bool{POLLS.fetch_add(1,Ordering::Relaxed);INPUT.load(Ordering::Relaxed)}
+}
+static OWNER:Owner=Owner{compositor:AtomicU64::new(9),wake:Wake};
+struct Services;impl Services{fn get(&self)->&'static Owner{&OWNER}}
+static SERVICES:Services=Services;
+'''+tick+r'''
+fn main(){
+ for (published,input,progress) in [(false,false,0),(true,false,1),(false,true,1),(true,true,1)]{
+  PUBLISHED.store(published,Ordering::Relaxed);INPUT.store(input,Ordering::Relaxed);POLLS.store(0,Ordering::Relaxed);
+  assert_eq!(aluminos_compositor_v1_tick(),progress);
+  assert_eq!(POLLS.load(Ordering::Relaxed),1,"publication must not skip input polling");
+ }
+}
+'''
+src=out/'tick.rs';src.write_text(tick_fixture)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'tick')],check=True)
+subprocess.run([str(out/'tick')],check=True,cwd=out)

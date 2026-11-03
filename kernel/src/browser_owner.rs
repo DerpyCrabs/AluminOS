@@ -240,10 +240,10 @@ impl BrowserOwner {
         self.assert_owner();
     }
     #[cfg(feature="test-browser-shell")]
-    fn composite_ready(&self) {
+    fn composite_ready(&self)->bool {
         self.assert_state_context();
         let mut frames={let _mask=self.irq_mask();self.shell_frames.lock().take_ready()};
-        self.state(|s| {
+        let published=self.state(|s| {
             // Each ready slot owns its latest view publication. Apply the whole
             // snapshot before scanout, so independent producers do not consume
             // one refresh wait each or expose intermediate desktop states.
@@ -255,7 +255,8 @@ impl BrowserOwner {
                 if !s.adopt_image(view,ready.image,Some(ready.capture)).unwrap_or_else(|_|{crate::browser_guest::native_failure(format_args!("compositor-publication view={view}"));self.die()}) {continue;}
                 published.push((view,revision));
             }
-            if !published.is_empty() {
+            let progressed=!published.is_empty();
+            if progressed {
                 s.render();
                 s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());
                 s.observe_shell_scanout(self.host.now_ns());
@@ -263,10 +264,12 @@ impl BrowserOwner {
                     crate::ux_trace::record(self.host.now_ns(),if revision==0 {9}else{14},view,revision,0);
                 }
             }
+            progressed
         });
         {let _mask=self.irq_mask();drop(frames);}
         let retired=self.state(|s| {let _mask=self.irq_mask();self.shell_frames.lock().retire(|view|s.accepts_view(view))});
         let _mask=self.irq_mask();drop(retired);
+        published
     }
     pub fn irq_mask(&self) -> IrqMask<'_> {
         self.check();
@@ -1050,8 +1053,8 @@ pub extern "C" fn aluminos_compositor_v1_enter() {
 pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
     let owner=SERVICES.get();owner.check();
     if owner.compositor.load(Ordering::Acquire)!=owner.wake.current_id().unwrap_or_else(|_|owner.die()).get() {owner.die();}
-    owner.composite_ready();
-    u32::from(owner.poll_input())
+    let published=owner.composite_ready();
+    u32::from(owner.poll_input() || published)
 }
 /// # Safety
 /// The raster worker lends a completed BGRA premultiplied CPU surface, with

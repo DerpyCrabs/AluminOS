@@ -35,29 +35,46 @@ def decode(data):
 class Collector:
     def __init__(self,session,output):
         self.session=session;self.output=Path(output);self.output.mkdir(parents=True,exist_ok=True)
-        self.events=[];self.seen=set();self.last_ns=0;self.index=0;self.descriptor=None;self.sequence=None;self.layouts=frame_layout.Layouts()
-    def collect(self,force=False):
+        self.events=[];self.seen=set();self.last_ns=0;self.index=0;self.descriptor=None;self.sequence=None;self.layouts=frame_layout.Layouts();self.pending=[]
+    def flush(self):
+        """Decode retained snapshots in capture order outside the input interval."""
+        for receipt in self.pending:
+            snapshot=decode(Path(receipt['path']).read_bytes())
+            parsed={k:v for k,v in snapshot.items() if k!='events'}
+            parsed.update(receipt)
+            with (self.output/'reads.jsonl').open('a') as stream:stream.write(json.dumps(parsed)+'\n')
+            with (self.output/'events.jsonl').open('a') as stream:
+                for row in snapshot['events']:
+                    if row['sequence'] not in self.seen:
+                        stream.write(json.dumps(row)+'\n');self.seen.add(row['sequence']);self.layouts.observe(row)
+            self.events=snapshot['events'];self.sequence=snapshot['sequence']
+        self.pending.clear()
+
+    def collect(self,force=False,defer=False):
         now=time.monotonic_ns()
         if not force and now-self.last_ns<1_000_000_000:return
-        serial=self.session.serial()
-        matches=re.findall(r'^AluminOS: UX-TRACE v=1 physical=(0x[0-9a-f]+) bytes=(\d+)\r?$',serial,re.M)
-        if not matches:return
-        if len(matches)!=1:raise ValueError('ambiguous guest trace descriptor')
-        physical,size=map(lambda x:int(x,0),matches[0]);descriptor=(physical,size)
-        if size!=48+4096*56 or physical<=0:raise ValueError('invalid guest trace extent')
-        if self.descriptor is not None and self.descriptor!=descriptor:raise ValueError('guest trace identity changed')
-        self.descriptor=descriptor
+        # One VM owns this collector. During interaction use the authenticated
+        # descriptor; the final immediate collection revalidates serial identity.
+        if not defer or self.descriptor is None:
+            serial=self.session.serial()
+            matches=re.findall(r'^AluminOS: UX-TRACE v=1 physical=(0x[0-9a-f]+) bytes=(\d+)\r?$',serial,re.M)
+            if not matches:
+                if self.descriptor is not None:raise ValueError('guest trace descriptor disappeared')
+                return
+            if len(matches)!=1:raise ValueError('ambiguous guest trace descriptor')
+            physical,size=map(lambda x:int(x,0),matches[0]);descriptor=(physical,size)
+            if size!=48+4096*56 or physical<=0:raise ValueError('invalid guest trace extent')
+            if self.descriptor is not None and self.descriptor!=descriptor:raise ValueError('guest trace identity changed')
+            self.descriptor=descriptor
+        physical,size=self.descriptor
         path=self.output/f'ring-{self.index:04}.bin';self.index+=1
         start=time.monotonic_ns()
         self.session.call('pmemsave',{'val':physical,'size':size,'filename':str(path.resolve())})
-        end=time.monotonic_ns();snapshot=decode(path.read_bytes())
-        receipt={k:v for k,v in snapshot.items() if k!='events'}
-        receipt.update(host_start_ns=start,host_end_ns=end,physical=physical,path=str(path),read_ms=(end-start)/1e6)
-        with (self.output/'reads.jsonl').open('a') as stream:stream.write(json.dumps(receipt)+'\n')
-        with (self.output/'events.jsonl').open('a') as stream:
-            for row in snapshot['events']:
-                if row['sequence'] not in self.seen:
-                    stream.write(json.dumps(row)+'\n');self.seen.add(row['sequence']);self.layouts.observe(row)
-        self.events=snapshot['events']
-        self.last_ns=end;self.sequence=snapshot['sequence']
+        end=time.monotonic_ns()
+        receipt=dict(host_start_ns=start,host_end_ns=end,physical=physical,path=str(path),read_ms=(end-start)/1e6)
+        # Raw captures and their timing survive even if final decoding rejects
+        # a damaged snapshot. No per-event JSON or layout parsing in defer mode.
+        with (self.output/'captures.jsonl').open('a') as stream:stream.write(json.dumps(receipt)+'\n')
+        self.pending.append(receipt);self.last_ns=end
+        if not defer:self.flush()
         return self.sequence

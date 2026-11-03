@@ -111,7 +111,7 @@ run_one() {
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$browser_candidate" "$qemu_pinning" "$x86_smp_negative" "$jobs"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_VFIO_ESP CLANG LLVM_AR ALUMINOS_LOCAL_DESKTOP ALUMINOS_X86_BROWSER_CANDIDATE ALUMINOS_X86_TRIAL_STORE ALUMINOS_LIMINE_ARCHIVE ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_INPUT ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_DRAG_SECONDS ALUMINOS_VFIO_ESP CLANG LLVM_AR ALUMINOS_LOCAL_DESKTOP ALUMINOS_X86_BROWSER_CANDIDATE ALUMINOS_X86_TRIAL_STORE ALUMINOS_LIMINE_ARCHIVE ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_INPUT ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument
@@ -147,7 +147,12 @@ fi
 case_args=()
 if [[ -n "${5:-}" ]]; then case_args=(--case "$5"); fi
 if [[ "$2" == run && "${5:-}" == browser-nvidia ]]; then
-    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS A2000 browser startup' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --browser
+    browser_args=()
+    case "${ALUMINOS_VFIO_BROWSER_ANIMATION:-0}" in
+        0) ;; 1) browser_args+=(--browser-animation) ;; *) echo 'Invalid VFIO browser animation selector' >&2; exit 2 ;;
+    esac
+    if [[ -n ${ALUMINOS_VFIO_DRAG_SECONDS:-} ]]; then browser_args+=(--drag-seconds "$ALUMINOS_VFIO_DRAG_SECONDS"); fi
+    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS A2000 browser startup' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --browser "${browser_args[@]}"
 fi
 if [[ "$2" == run && ( "${5:-}" == nvidia || "${5:-}" == nvidia-retained ) ]]; then
     mkdir -p target/nvidia

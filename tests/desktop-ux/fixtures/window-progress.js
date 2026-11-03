@@ -3,7 +3,7 @@
 (() => {
   if (globalThis.derpDesktop) throw new Error("Browser workload must not have the application bridge");
   const pulseTag = 0x57505247, workTag = 0x57574f52;
-  let sequence = 0, busy = false;
+  let sequence = 0, busy = false, running = true;
   const mark = (phase, operation, tag) => {
     const name = phase === 15 ? 'aluminos.peer.pulse' :
       `aluminos.work.${operation === 0xe0000001 ? 'js' : 'layout'}.${phase === 16 ? 'start' : 'end'}`;
@@ -14,6 +14,7 @@
   indicator.style.cssText = 'position:fixed;right:8px;bottom:8px;width:24px;height:24px;z-index:2147483647;pointer-events:none';
   document.body.append(indicator);
   function pulse() {
+    if (!running) return;
     const token = 0xf0000000 + ++sequence;
     indicator.style.background = sequence % 2 ? '#00ee88' : '#8844ee';
     mark(15, token, pulseTag);
@@ -21,6 +22,15 @@
   }
   requestAnimationFrame(pulse);
   window.addEventListener('keydown', event => {
+    if (event.key === 'F7') {
+      event.preventDefault();
+      if (running) {
+        running = false;
+        performance.mark('aluminos.peer.stopped');
+        performance.clearMarks('aluminos.peer.stopped');
+      }
+      return;
+    }
     if (busy || !['F8', 'F9'].includes(event.key)) return;
     event.preventDefault();
     busy = true;

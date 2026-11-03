@@ -250,6 +250,12 @@ class Gateway(unittest.TestCase):
                 status, _, body = self.request(gateway, 'GET', '/shell-input')
                 self.assertEqual(status, 200)
                 self.assertEqual(body, fixture.shell_input_page(nonce))
+                status, _, body = self.request(gateway, 'GET', '/browser-progress')
+                self.assertEqual(status, 200)
+                self.assertEqual(body, fixture.browser_progress_page(nonce))
+                self.assertIn(b'requestAnimationFrame(pulse)', body)
+                self.assertIn(b'System clipboard', body)
+                self.assertIn(nonce.encode(), body)
                 for path, visit in (('/shell-navigation/a', 1), ('/shell-navigation/b', 2)):
                     status, headers, body = self.request(gateway, 'GET', path)
                     self.assertEqual(status, 200)
@@ -266,7 +272,7 @@ class Gateway(unittest.TestCase):
 
     def test_desktop_client_does_not_intercept_controlled_fixture_names(self):
         with self.upstream() as upstream, self.gateway(f'http://127.0.0.1:{upstream}') as gateway:
-            for path in ('/shell-input', '/shell-navigation/a', '/shell-navigation/b'):
+            for path in ('/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/browser-progress'):
                 status, _, body = self.request(gateway, 'GET', path)
                 self.assertEqual(status, 200)
                 self.assertEqual(json.loads(body)['path'], path)

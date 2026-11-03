@@ -573,7 +573,7 @@ def pin_owned_qemu(proc,qmp,pinning,directory,record_name='host-affinity.json'):
                    original_record=directory/'host-affinity.json' if record_name!='host-affinity.json' else None)
 
 
-def vm(directory, seconds, esp=None, native_probe=False, pinning=None):
+def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False):
     import shutil
     directory.mkdir()
     shutil.copyfile('/usr/share/edk2/x64/OVMF_VARS.4m.fd', directory/'VARS.fd')
@@ -678,11 +678,13 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None):
                 trace=Collector(TraceSession(),directory/'trace')
                 injected_at = None
                 drag=None
+                animation_navigated=False
+                animation_stop_sent=False
                 drag_receipts=[]
                 while time.monotonic() < deadline:
                     if proc.poll() is not None or fixture.poll() is not None:
                         raise RuntimeError('Browser VM or HTTPS fixture exited prematurely')
-                    trace.collect()
+                    trace.collect(defer=drag is not None)
                     if injected_at is None:
                         serial=(directory/'serial.log').read_text()
                         try:
@@ -700,6 +702,14 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None):
                         try: validate_browser_network((directory/'serial.log').read_text())
                         except RuntimeError: pass
                         else:
+                            if browser_animation:
+                                from browser_animation import navigate, pulses
+                                if not animation_navigated:
+                                    navigate(qmp);animation_navigated=True
+                                    continue
+                                if not pulses(trace.events):
+                                    time.sleep(.01)
+                                    continue
                             from scanout_drag import Drag
                             if pinning is not None:
                                 # Boot may create helpers from the vCPU thread.
@@ -709,13 +719,16 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None):
                                 pin_owned_qemu(proc,qmp,pinning,directory,'host-affinity-workload.json')
                                 qmp.call('cont')
                             drag=Drag(trace.layouts.current,time.monotonic_ns(),
-                                      duration_ns=30_000_000_000,rate=120,cycle_ns=1_000_000_000)
+                                      duration_ns=drag_seconds*1_000_000_000,rate=120,cycle_ns=1_000_000_000)
                             qmp.call('input-send-event',{'events':drag.begin()})
                     if drag is not None:
                         now=time.monotonic_ns();packet=drag.step(now)
                         if packet is not None:
                             qmp.call('input-send-event',{'events':packet})
                             drag_receipts.append({'sent_ns':now,'returned_ns':time.monotonic_ns(),'events':packet})
+                        if browser_animation and drag.finished and not animation_stop_sent:
+                            from browser_animation import stop as stop_animation
+                            stop_animation(qmp,drag.summary(),lambda:(directory/'serial.log').read_text());animation_stop_sent=True
                     time.sleep(.002 if drag is not None and not drag.finished else .2)
                 if drag is None or not drag.finished: raise RuntimeError('Window drag did not complete')
                 (directory/'window-drag.json').write_text(json.dumps({'summary':drag.summary(),'receipts':drag_receipts},indent=2))
@@ -726,6 +739,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None):
                 from scanout_samples import summarize, source_descriptor
                 events=[json.loads(line) for line in (directory/'trace/events.jsonl').read_text().splitlines()]
                 events.sort(key=lambda row:row['sequence'])
+                if browser_animation:
+                    from browser_animation import validate_stopped
+                    validate_stopped(events)
                 descriptor=source_descriptor(events)
                 qmp.call('pmemsave',{'val':descriptor['physical'],'size':descriptor['bytes'],'filename':str((directory/'scanout-source.bin').resolve())})
                 (directory/'scanout-source.json').write_text(json.dumps(descriptor,indent=2))
@@ -747,7 +763,12 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None):
                 validate_browser_network(serial)
                 if injected_at is None: raise RuntimeError('Browser input was not injected')
                 validate_browser_input(serial[injected_at:])
-                (directory/'window-drag-result.json').write_text(json.dumps(inspect_drag(events,drag.summary()),indent=2))
+                interaction=inspect_drag(events,drag.summary())
+                (directory/'window-drag-result.json').write_text(json.dumps(interaction,indent=2))
+                if browser_animation:
+                    from browser_animation import summarize as animation_summary
+                    if not timing['complete_observation']:raise RuntimeError('Incomplete browser animation trace')
+                    (directory/'browser-animation.json').write_text(json.dumps(animation_summary(events,interaction),indent=2))
                 qmp.call('quit')
                 proc.wait(timeout=10)
                 if proc.returncode != 0:
@@ -811,10 +832,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None):
             qmp_path.unlink(missing_ok=True)
 
 
-def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None):
+def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False):
     outcome = {'success': False, 'kind': 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
-        vm(directory, seconds, esp, native_probe, pinning)
+        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation)
         require_reserved(preflight())
         if native_probe:
             dma_environment()
@@ -835,6 +856,8 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--seconds', type=int, default=15)
+    p.add_argument('--browser-animation', action='store_true', help='navigate to owned rAF workload and require browser publication during interaction')
+    p.add_argument('--drag-seconds', type=int, help='continuous browser window interaction within each cycle')
     p.add_argument('--pinning', help='explicit vCPU CPU list:emulator CPU, applied before cont')
     p.add_argument('--esp', type=Path, help='existing x86 AluminOS FAT directory; omitted = firmware diagnostic')
     p.add_argument('--reserve', action='store_true', help='persistently reserve A2000 on this host')
@@ -842,6 +865,10 @@ def main():
     p.add_argument('--native-retained', action='store_true', help='validate retained NVIDIA display ownership')
     p.add_argument('--browser', action='store_true', help='validate real shell startup on the retained NVIDIA display')
     opts = p.parse_args()
+    if opts.browser_animation and not opts.browser:p.error('browser-animation requires browser mode')
+    if opts.drag_seconds is not None and (not opts.browser or not 1 <= opts.drag_seconds < opts.seconds):
+        p.error('drag-seconds requires browser mode and must be positive and less than seconds')
+    drag_seconds=30 if opts.drag_seconds is None else opts.drag_seconds
     if opts.pinning and (opts.reserve or not re.fullmatch(r'[0-9]+(?:,[0-9]+)*:[0-9]+',opts.pinning)):
         p.error('pinning requires a VM and vCPU-list:emulator syntax')
     if opts.browser:
@@ -866,7 +893,7 @@ def main():
     print(f'Invocation: {out}', flush=True)
     (out/'requested-command.json').write_text(json.dumps({'action': 'vfio-setup' if opts.reserve else 'vfio',
         'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds,
-        'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning}))
+        'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_animation':opts.browser_animation}))
     result = {'kind': 'nvidia-browser-startup' if opts.browser else 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
               'gpu_rendering_tested': False, 'cycles': 0, 'passed': False}
     def interrupted(signum, frame):
@@ -887,7 +914,7 @@ def main():
             def checks():
                 for i in range(2):
                     directory = out/f'cycle-{i+1}'
-                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning)
+                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation)
                     result['cycles'] += 1
             checks()
             result['passed'] = True
