@@ -1459,3 +1459,27 @@ Reproduce with `ALUMINOS_MESA_BUILD=1 scripts/remote.sh run --runner spark-2
 including failed attempts, remain in `target/nvk-port/nil-*`.
 This qualifies native CPU image-layout code; Vulkan rendering and GPU image
 presentation through NVK remain unimplemented.
+
+The native SDK build now also produces NVK's Vulkan frontend, MME helpers,
+embedded query/indirect shaders and Mesa Vulkan runtime libraries. Upstream
+entrypoint, class and shader generators are reused; host SPIR-V is validated
+before its generated NIR bindings are compiled for AluminOS. The frontend
+accepts an already-owned native `nvkmd_pdev`; instance enumeration and build
+identity are explicit native hooks, not DRM discovery or ELF-loader lookup.
+CUDA module import, external-fd sharing and surface extensions without a native
+implementation are not advertised. DRM syncobj payload copying is not installed.
+Image-format metadata uses fixed-width C types without importing ioctl headers.
+
+`spark-2/run.xU6mu1gd` verified 115 x86_64 NVK objects and required instance,
+device, draw, dispatch and native physical-device entry points. The undefined
+symbol gate rejects DRM/Nouveau winsys dependencies. The same run passed the
+existing guest NAK/NIL regressions and all final host validators. NVK itself
+is not linked into that guest yet: native memory/queue operations, Vulkan GPU
+render/readback and GPU-image presentation remain outstanding.
+Reproduce with the `ALUMINOS_MESA_BUILD=1` CXX run command above. Archive receipts
+and unresolved-symbol evidence are in `target/nvk-port/nvk-frontend-archives.json`
+and `target/nvk-port/nvk-frontend-undefined-symbols.txt`; complete runs, including
+failed attempts, remain under `target/remote-evidence/spark-2/` and
+`target/nvk-port/nvk-*`. Spark host-generator dependencies include LLVM/Clang 18,
+SPIRV-Tools development files, LLVM-SPIRV 18, libclc 18 and Ninja; Python tools
+are pinned by `toolchains/mesa/host-requirements.txt`.

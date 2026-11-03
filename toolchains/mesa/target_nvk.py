@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Build NVK's Vulkan frontend against the native SDK, without Nouveau winsys."""
+import ast
+import json
+from pathlib import Path
+import shlex
+import subprocess
+
+from target_bindings import target_command, meson_strings
+from target_nak_c import write_changed, ninja_path
+
+
+def replace_once(text, old, new):
+    if text.count(old) != 1:
+        raise ValueError('pinned NVK source changed: ' + old[:80])
+    return text.replace(old, new)
+
+
+def native_fourcc(text):
+    # This MIT header describes image metadata. It needs fixed-width integers,
+    # not the ioctl declarations brought in by drm.h on Linux/BSD.
+    text = replace_once(text, '#include "drm.h"', '#include <stdint.h>')
+    return text.replace('__u32', 'uint32_t').replace('__u64', 'uint64_t')
+
+
+def file_list(text, name):
+    body = text.split(name + ' = files(\n', 1)[1].split('\n)', 1)[0]
+    names = ast.literal_eval('(' + body + ')')
+    if not isinstance(names, tuple) or not all(isinstance(n, str) and
+            not Path(n).is_absolute() and '..' not in Path(n).parts for n in names):
+        raise ValueError('unexpected Mesa source list')
+    return list(names)
+
+
+def adapt(name, text):
+    if 'SPDX-License-Identifier: MIT' not in text:
+        raise ValueError('expected MIT NVK source: ' + name)
+    if name == 'nvkmd/nvkmd.c':
+        text = replace_once(text, '#include "nouveau/nvkmd_nouveau.h"\n', '')
+        start = text.index('VkResult\nnvkmd_try_create_pdev_for_drm(')
+        end = text.index('VkResult MUST_CHECK\nnvkmd_dev_alloc_mem(', start)
+        text = text[:start] + text[end:]
+    elif name in ('nvk_physical_device.c', 'nvk_physical_device.h'):
+        text = replace_once(text, 'nvk_create_drm_physical_device(', 'nvk_create_native_physical_device(')
+        text = replace_once(text, 'struct _drmDevice *drm_device,', 'struct nvkmd_pdev *nvkmd,')
+        if name.endswith('.c'):
+            for include in ('nvkmd/nouveau/nvkmd_nouveau.h', 'vk_drm_syncobj.h'):
+                text = replace_once(text, '#include "' + include + '"\n', '')
+            text = replace_once(text, '#include <sys/sysmacros.h>\n', '')
+            start = text.index('   struct nvkmd_pdev *nvkmd;\n', text.index('nvk_create_native_physical_device('))
+            end = text.index("   /* We don't support anything pre-Kepler */", start)
+            text = text[:start] + text[end:]
+            start = text.index('   if (nvkmd->drm.render_dev) {')
+            end = text.index('   result = vk_physical_device_init(', start)
+            text = text[:start] + text[end:]
+            # No descriptor-based external sharing or CUDA module import is
+            # implemented by the native backend. Never advertise those paths.
+            marker = '   struct vk_features supported_features;'
+            disabled = ('KHR_external_fence_fd', 'KHR_external_memory_fd', 'KHR_external_semaphore_fd',
+                        'EXT_external_memory_dma_buf', 'EXT_image_drm_format_modifier',
+                        'EXT_physical_device_drm', 'NVX_binary_import', 'NVX_image_view_handle')
+            text = replace_once(text, marker, ''.join('   supported_extensions.' + n + ' = false;\n'
+                                                     for n in disabled) + '\n' + marker)
+    elif name == 'nvk_device.c':
+        text = replace_once(text, '#include "vk_drm_syncobj.h"\n', '')
+        text = replace_once(text, '      vk_device_set_drm_fd(&dev->vk, nvkmd_dev_get_drm_fd(dev->nvkmd));\n', '')
+        text = replace_once(text, '      dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;\n', '')
+    elif name == 'nvk_instance.c':
+        text = replace_once(text, '.EXT_headless_surface = true,', '.EXT_headless_surface = false,')
+        text = replace_once(text, '#include "nvk_instance.h"', '#include "nvk_instance.h"\n#include "nvk_native.h"')
+        text = replace_once(text, '   instance->vk.physical_devices.try_create_for_drm =\n      nvk_create_drm_physical_device;',
+                            '   instance->vk.physical_devices.enumerate = aluminos_nvk_enumerate;')
+        start = text.index('   const struct build_id_note *note =')
+        end = text.index('   *pInstance =', start)
+        text = text[:start] + '''   if (!aluminos_nvk_build_id(instance->driver_build_sha,
+                              sizeof(instance->driver_build_sha))) {
+      result = vk_error(instance, VK_ERROR_INITIALIZATION_FAILED);
+      goto fail_init;
+   }
+
+''' + text[end:]
+    return text
+
+
+def verify_no_kernel_winsys(symbols):
+    for line in symbols.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] in ('U', 'w') and parts[0].startswith(
+                ('drm', 'nouveau_ws_', 'vk_drm_', 'nvkmd_nouveau_')):
+            raise ValueError('kernel winsys dependency in native NVK: ' + parts[0])
+
+
+def nvk_command(entry, output, source):
+    # The runtime entry supplies the SDK ABI/include definitions. Its extra
+    # MSVC portability checks are not part of upstream NVK's compile flags.
+    msvc_only = {'-Werror=pointer-arith', '-Werror=vla',
+                 '-Werror=gnu-empty-initializer', '-Wgnu-pointer-arith'}
+    return [arg for arg in target_command(entry, output, source) if arg not in msvc_only]
+
+
+def run(work, sdk, env):
+    source = work / 'target-source'
+    upstream = source / 'src/nouveau/vulkan'
+    out = work / 'target-nvk'
+    out.mkdir(exist_ok=True)
+    files = file_list((upstream / 'meson.build').read_text(), 'nvk_files')
+    # NVX CUDA-module loading is optional; core Vulkan uses NAK, not libelf.
+    files = [n for n in files if not n.startswith('nvkmd/nouveau/') and n != 'nvk_cubin.c']
+    for name in files:
+        dest = out / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        write_changed(dest, adapt(name, (upstream / name).read_text()).encode())
+    write_changed(out / 'nil.h', b'#include "drm-uapi/drm_fourcc.h"\n' +
+                  (work / 'target-nak-c/nil.h').read_bytes())
+    write_changed(out / 'nvk_native.h', Path(__file__).with_name('nvk_native.h').read_bytes())
+    headers = source / 'src/nouveau/headers'
+    previous = {}
+    push_sources = []
+    classes = meson_strings((headers / 'meson.build').read_text(), 'nv_classes')
+    for cls in classes:
+        original = headers / ('nvidia/classes/' + cls + '.h')
+        prev = ['--prev-in-h', str(previous[cls[-2:]])] if cls[-2:] in previous else []
+        generated = out / ('nv_push_' + cls)
+        subprocess.run(['python3', str(headers / 'class_parser.py'), '--in-h', str(original), *prev,
+                        '--out-h', str(generated) + '.h', '--out-c', str(generated) + '.c'], env=env, check=True)
+        push_sources.append(Path(str(generated) + '.c'))
+        previous[cls[-2:]] = original
+    subprocess.run(['python3', str(headers / 'nv_push_class_dump_h.py'), '--classes', ' '.join(classes),
+                    '--out-h', str(out / 'nv_push_class_dump.h')], env=env, check=True)
+    xml = source / 'src/vulkan/registry/vk.xml'
+    subprocess.run(['python3', str(source / 'src/vulkan/util/vk_entrypoints_gen.py'), '--xml', str(xml),
+                    '--proto', '--weak', '--out-h', str(out / 'nvk_entrypoints.h'),
+                    '--out-c', str(out / 'nvk_entrypoints.c'), '--prefix', 'nvk', '--beta', 'false'], env=env, check=True)
+    subprocess.run(['python3', str(upstream / 'nvk_drirc_gen.py'), '--import-path', str(source / 'src/util'),
+                    '--drirc-src', str(out / 'nvk_drirc.c'), '--drirc-hdr', str(out / 'nvk_drirc.h'),
+                    '--validate', str(upstream / '00-nvk-defaults.conf')], env=env, check=True)
+    host = work / 'host-build/src/compiler'
+    cl = [upstream / n for n in file_list((upstream / 'meson.build').read_text(), 'nvkcl_files')]
+    includes = [out, upstream, headers, headers / 'nvidia/classes', source / 'src']
+    subprocess.run([str(host / 'clc/mesa_clc'), '-o', str(out / 'nvkcl.spv'), *map(str, cl), '--',
+                    *['-I' + str(p) for p in includes], '-I' + str(source / 'src/compiler/libcl'), '-cl-std=cl2.0', '-D__OPENCL_VERSION__=200',
+                    '-DHAVE___BUILTIN_FFS', '-DHAVE___BUILTIN_CLZ', '-DNDEBUG',
+                    '-fmacro-prefix-map=' + str(source) + '/='], env=env, check=True)
+    subprocess.run(['spirv-val', str(out / 'nvkcl.spv')], check=True)
+    subprocess.run([str(host / 'spirv/vtn_bindgen2'), str(out / 'nvkcl.spv'),
+                    str(out / 'nvkcl.cpp'), str(out / 'nvkcl.h')], env=env, check=True)
+    entries = json.loads((work / 'target-build/compile_commands.json').read_text())
+    entry = next(e for e in entries if e['file'].endswith('/vk_device.c'))
+    cpp_entry = next(e for e in entries if e['file'].endswith('/u_qsort.cpp'))
+    includes += [source / 'src/compiler', source / 'src/compiler/nir',
+                 work / 'target-build/src/compiler/nir', work / 'target-build/src/compiler', work / 'target-nak-c', source / 'src/nouveau/compiler', source / 'src/nouveau/mme',
+                 source / 'src/nouveau', source / 'src/vulkan/wsi', work / 'target-build/src/vulkan/wsi']
+    sources = [out / n for n in files if n.endswith('.c')]
+    sources += [out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
+    mme = source / 'src/nouveau/mme'
+    sources += [mme / n for n in file_list((mme / 'meson.build').read_text(), 'libnouveau_mme_files') if n.endswith('.c')]
+    ninja = ['rule cc', '  command = $command', '  depfile = $out.d', '  deps = gcc',
+             'rule archive', '  command = ' + shlex.quote(str(sdk / 'host/usr/lib/llvm-19/bin/llvm-ar')) + ' rcs $out $in']
+    objects = []
+    for path in sources:
+        obj = out / (path.stem + '.o')
+        command = nvk_command(cpp_entry if path.suffix == '.cpp' else entry, obj, path)
+        command += ['-I' + str(p) for p in includes] + ['-MD', '-MF', str(obj) + '.d', '-MT', str(obj)]
+        ninja += ['build ' + ninja_path(obj) + ': cc ' + ninja_path(path),
+                  '  command = ' + shlex.join(command).replace('$', '$$')]
+        objects.append(obj)
+    archive = out / 'libnvk.a'
+    ninja += ['build ' + ninja_path(archive) + ': archive ' + ' '.join(ninja_path(p) for p in objects)]
+    write_changed(out / 'build.ninja', ('\n'.join(ninja) + '\n').encode())
+    subprocess.run(['ninja', '-f', str(out / 'build.ninja'), '-j4', '-k', '0', str(archive)],
+                   cwd=entry['directory'], env=env, check=True)
+    undefined = subprocess.check_output([str(sdk / 'host/usr/lib/llvm-19/bin/llvm-nm'),
+                                         '--undefined-only', '--format=posix', str(archive)], env=env, text=True)
+    (out / 'undefined-symbols.txt').write_text(undefined)
+    verify_no_kernel_winsys(undefined)

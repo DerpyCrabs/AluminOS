@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build Mesa's C compiler libraries against the native AluminOS SDK."""
+"""Build native Mesa compiler, image-layout and Vulkan frontend libraries."""
 import argparse
 import hashlib
 import tarfile
@@ -18,6 +18,8 @@ from target_nak_c import run as build_nak_c
 from target_nak_bindings import run as build_nak_bindings
 from target_nak_rust import run as build_nak_rust
 from target_nil import run as build_nil
+from build_host import run as build_host
+from target_nvk import run as build_nvk, native_fourcc
 
 
 def verify_machines(output, count):
@@ -51,6 +53,7 @@ def run(work, sdk):
     if not source.exists(): prepare(archive, source, pin)
     if json.loads((source / 'aluminos-source.json').read_text()) != pin:
         raise ValueError('target source pin mismatch')
+    build_host(work)
     # Native compiler libraries are statically linked; they do not use a DSO loader.
     with archive.open('rb') as stream:
         if hashlib.file_digest(stream, 'sha256').hexdigest() != pin['sha256']:
@@ -58,9 +61,20 @@ def run(work, sdk):
         stream.seek(0)
         with tarfile.open(fileobj=stream, mode='r:*') as tar:
             meson = tar.extractfile('mesa-' + pin['version'] + '/meson.build').read().decode()
+            image_sources = {n: tar.extractfile('mesa-' + pin['version'] + '/src/vulkan/runtime/' + n).read().decode()
+                             for n in ('vk_image.c', 'vk_image.h')}
+            fourcc = tar.extractfile('mesa-' + pin['version'] + '/include/drm-uapi/drm_fourcc.h').read().decode()
             log = tar.extractfile('mesa-' + pin['version'] + '/src/util/log.c').read().decode()
             native_sources = {name: tar.extractfile('mesa-' + pin['version'] + '/src/util/' + name).read().decode()
                               for name in ('os_time.c', 'os_misc.c')}
+    for name, text in image_sources.items():
+        text = text.replace('#if DETECT_OS_LINUX || DETECT_OS_BSD',
+                            '#if DETECT_OS_LINUX || DETECT_OS_BSD || defined(__aluminos__)')
+        path = source / 'src/vulkan/runtime' / name
+        if path.read_text() != text: path.write_text(text)
+    fourcc_path = source / 'include/drm-uapi/drm_fourcc.h'
+    if fourcc_path.read_text() != native_fourcc(fourcc):
+        fourcc_path.write_text(native_fourcc(fourcc))
     native_time = Path(__file__).with_name('native_time.h').read_bytes()
     native_time_path = source / 'src/util/aluminos_native_time.h'
     if not native_time_path.exists() or native_time_path.read_bytes() != native_time:
@@ -84,6 +98,8 @@ def run(work, sdk):
     old = "# check for dl support\ndep_dl = null_dep\nif host_machine.system() != 'windows'"
     if meson.count(old) != 1: raise ValueError('Mesa dl configuration changed')
     meson = meson.replace(old, "# check for dl support\ndep_dl = null_dep\nif not ['windows', 'aluminos'].contains(host_machine.system())")
+    meson = meson.replace('with_any_vk = _vulkan_drivers.length() != 0',
+                          "with_any_vk = _vulkan_drivers.length() != 0 or host_machine.system() == 'aluminos'")
     meson = meson.replace('with_gfx_compute = [\n', "with_gfx_compute = [\n  host_machine.system() == 'aluminos',\n")
     if (source / 'meson.build').read_text() != meson:
         (source / 'meson.build').write_text(meson)
@@ -150,9 +166,13 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
                         '-Dmesa-clc=auto', '-Dllvm=disabled', '-Dshader-cache=disabled'], env=env, check=True)
     subprocess.run(['ninja', '-C', str(build), '-j4', 'src/compiler/nir/libnir.a',
                     'src/compiler/libcompiler.a', 'src/util/libmesa_util.a',
-                    'src/util/libmesa_util_simd.a', 'src/c11/impl/libmesa_util_c11.a'], env=env, check=True)
+                    'src/util/libmesa_util_simd.a', 'src/c11/impl/libmesa_util_c11.a',
+                    'src/vulkan/util/libvulkan_util.a', 'src/vulkan/runtime/libvulkan_lite_runtime.a',
+                    'src/vulkan/runtime/libvulkan_runtime.a', 'src/vulkan/runtime/libvulkan_instance.a',
+                    'src/vulkan/wsi/libvulkan_wsi.a', 'src/git_sha1.h'], env=env, check=True)
     build_bindings(work, sdk, env)
     build_nak_c(work, sdk, env)
+    build_nvk(work, sdk, env)
     build_nak_bindings(work, env)
     build_nak_rust(work, env)
     build_nil(work, sdk, env)
@@ -188,7 +208,12 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
             ('src/util/libmesa_util_simd.a', ['util_streaming_load_memcpy']),
             ('src/c11/impl/libmesa_util_c11.a', ['c23_timespec_get']),
             ('../target-nak-c/libnak_c.a', ['nak_preprocess_nir', 'nak_postprocess_nir']),
-            ('../target-nil/libnil_c.a', ['util_format_is_srgb__extern'])]:
+            ('../target-nil/libnil_c.a', ['util_format_is_srgb__extern']),
+            ('../target-nvk/libnvk.a', ['nvk_CreateInstance', 'nvk_CreateDevice', 'nvk_CmdDraw',
+                                       'nvk_CmdDispatchBase', 'nvk_create_native_physical_device']),
+            ('src/vulkan/runtime/libvulkan_instance.a', ['vk_instance_init']),
+            ('src/vulkan/runtime/libvulkan_lite_runtime.a', ['vk_device_init']),
+            ('src/vulkan/runtime/libvulkan_runtime.a', ['vk_pipeline_cache_object_unref'])]:
         archive_path = build / relative
         members = subprocess.check_output([str(llvm / 'llvm-ar'), 't', str(archive_path)], env=env, text=True).splitlines()
         headers = subprocess.check_output([str(llvm / 'llvm-readelf'), '-h', str(archive_path)], env=env, text=True)
@@ -201,10 +226,10 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
         report[relative] = {'elf_x86_64_objects': len(members), 'required_symbols': required,
                             'sha256': hashlib.sha256(archive_path.read_bytes()).hexdigest()}
     (work / 'target-compiler-result.json').write_text(json.dumps({
-        'scope': 'native C compiler libraries only; no guest execution or Vulkan',
+        'scope': 'native compiler and Vulkan frontend archives; NVK is not linked or GPU-executed',
         'sdk': str(sdk), 'libraries': report,
     }, indent=2) + '\n')
-    print('Native C compiler archives: all members x86_64, full NIR implementation verified.', flush=True)
+    print('Native Mesa archives: x86_64 objects and compiler/Vulkan implementation symbols verified.', flush=True)
 
 
 

@@ -1,0 +1,45 @@
+import unittest
+from target_nvk import adapt, file_list, replace_once, native_fourcc, nvk_command, verify_no_kernel_winsys
+
+
+class NativeNvkSources(unittest.TestCase):
+    def test_strict_pinned_edits(self):
+        self.assertEqual(replace_once('abc', 'b', 'd'), 'adc')
+        for text in ('ac', 'abbc'):
+            with self.assertRaises(ValueError): replace_once(text, 'b', 'd')
+
+    def test_source_lists_reject_escape_and_expressions(self):
+        self.assertEqual(file_list("sources = files(\n 'a.c', 'sub/b.c',\n)", 'sources'), ['a.c', 'sub/b.c'])
+        for item in ("'../a.c'", "'/a.c'", 'variable'):
+            with self.assertRaises((ValueError, SyntaxError)):
+                file_list('sources = files(\n ' + item + ',\n)', 'sources')
+
+    def test_native_factory_consumes_owned_device(self):
+        text = ('// SPDX-License-Identifier: MIT\nVkResult nvk_create_drm_physical_device('
+                'struct vk_instance *vk_instance, struct _drmDevice *drm_device, '
+                'struct vk_physical_device **pdev_out);')
+        result = adapt('nvk_physical_device.h', text)
+        self.assertIn('nvk_create_native_physical_device', result)
+        self.assertIn('struct nvkmd_pdev *nvkmd', result)
+        self.assertNotIn('_drmDevice', result)
+
+    def test_metadata_does_not_import_kernel_abi(self):
+        result = native_fourcc('#include "drm.h"\nstatic __u64 modifier(__u32 x) { return x; }')
+        self.assertEqual(result, '#include <stdint.h>\nstatic uint64_t modifier(uint32_t x) { return x; }')
+        with self.assertRaises(ValueError): native_fourcc('#include "other.h"')
+
+    def test_driver_uses_sdk_abi_without_runtime_only_msvc_checks(self):
+        entry = {'arguments': ['clang', '--target=x86_64-unknown-aluminos', '--sysroot=/sdk',
+                              '-Werror=pointer-arith', '-Werror=vla', '-Wgnu-pointer-arith',
+                              '-Werror=format', '-o', 'old.o', '-c', 'old.c']}
+        self.assertEqual(nvk_command(entry, 'new.o', 'new.c'),
+                         ['clang', '--target=x86_64-unknown-aluminos', '--sysroot=/sdk',
+                          '-Werror=format', '-o', 'new.o', '-c', 'new.c'])
+
+    def test_kernel_winsys_symbols_are_not_admitted(self):
+        verify_no_kernel_winsys('nil_drm_format_mods_for_format U\naluminos_nvk_enumerate U\n')
+        for name in ('drmCommandWriteRead', 'nouveau_ws_context_new', 'vk_drm_syncobj_copy_payloads', 'nvkmd_nouveau_try_create_pdev'):
+            with self.assertRaises(ValueError): verify_no_kernel_winsys(name + ' U\n')
+
+    def test_non_mit_source_is_rejected(self):
+        with self.assertRaises(ValueError): adapt('nvk_device.c', '/* SPDX-License-Identifier: GPL-2.0 */')
