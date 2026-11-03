@@ -699,3 +699,32 @@ window motion. `mind/run.c6aKEt7f` retains the explicit motion-validation failur
 and source capture. The corrected baseline `mind/run.4uC5CLGb` proved movement
 before the staging optimization. Do not treat cursor-driven presentations or
 successful input dispatch alone as proof that a window moved.
+
+The compositor now drains pending input immediately after a productive poll;
+empty polls retain the existing interrupted-sleep handling and 4 ms idle delay.
+Native preemption still bounds service. Task-switch tracing in the NVIDIA test
+profile exposed a redundant handoff after presentation: a deferred preemption
+already ran the browser owner, then the unconditional sleep gave it another
+5 ms quantum before input was polled. Explicitly yielding after productive
+polls did not fix that behavior (`mind/run.84nV24uJ`); the baseline scheduler
+observations remain in `mind/run.MyxqB9Fd`.
+
+Build `spark-2/run.QbtAVDZe` and host checks `mind/run.ETEdyMfo` verify the
+change, including an executable test of the production C++ compositor loop
+and rejection of an always-sleep mutant. Two 120-second browser cycles in
+`mind/run.8mo0Wjzl` passed window movement and return-to-origin validation.
+Each sent 360 motion samples over six seconds without missed host periods;
+the movement intervals contained 331 and 326 presentations, respectively.
+Both had 16.67 ms median and 33.33 ms p95/p99/maximum observed intervals.
+The first trace is complete; the second lost 143 sequences and one measured
+frame, so its whole-run timing distribution is incomplete. These results do
+not establish sustained 60 FPS or per-input latency. Source-frame inspection
+still shows the existing Google logo/search-field overlap.
+
+The preceding 70-second attempt (`mind/run.QVCsa3Di`) timed out before the
+initial external response finished and never started the drag; its evidence
+is retained. Reproduce with the authenticated ESP and `scripts/remote.sh run
+--target x86_64 --case browser-nvidia --timeout 120`. Raw trace rings, receipts,
+source captures and outcomes remain under `target/remote-evidence/`.
+The user additionally confirmed physical output on both monitors; this does
+not by itself validate UI correctness, dual-output animation or refresh rate.

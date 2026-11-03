@@ -49,11 +49,14 @@ pub fn revision()->u64 {MODEL_REVISION.load(Ordering::Acquire)}
 pub fn enter_frame(revision:u64)->u64 {FRAME_REVISION.swap(revision,Ordering::Relaxed)}
 pub fn frame_revision()->u64 {FRAME_REVISION.load(Ordering::Relaxed)}
 static WRITER:AtomicBool=AtomicBool::new(false);
+static SCANOUT_STARTED:AtomicBool=AtomicBool::new(false);
+pub fn scanout_started()->bool {SCANOUT_STARTED.load(Ordering::Relaxed)}
 pub fn record(ns:u64,kind:u64,view:u64,operation:u64,detail:u64) {
     if WRITER.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_err() {
         BUFFER.dropped.fetch_add(1,Ordering::Relaxed);return;
     }
     BUFFER.append(ns,kind,view,operation,detail);
+    if kind==29 {SCANOUT_STARTED.store(true,Ordering::Relaxed);}
     if kind==10 || kind==22 {MODEL_REVISION.store(BUFFER.sequence.load(Ordering::Relaxed),Ordering::Release); }
     WRITER.store(false,Ordering::Release);
 }

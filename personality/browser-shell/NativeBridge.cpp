@@ -400,12 +400,16 @@ void install(JS::Realm& realm,JS::Object& global,u64 view)
 }
 }
 extern "C" void aluminos_compositor_v1_enter();
-extern "C" void aluminos_compositor_v1_tick();
+extern "C" uint32_t aluminos_compositor_v1_tick();
 static void* compositor_main(void*)
 {
     aluminos_compositor_v1_enter();
     for (;;) {
-        aluminos_compositor_v1_tick();
+        // Presentation may have waited through arrivals and already crossed a
+        // native preemption boundary. Drain that input without a second idle
+        // delay/yield; ordinary scheduler preemption still bounds CPU service.
+        if (aluminos_compositor_v1_tick())
+            continue;
         timespec delay { 0, 4'000'000 };
         while (nanosleep(&delay, &delay) != 0) { }
     }

@@ -330,8 +330,9 @@ impl BrowserOwner {
         let interaction=Box::leak(Box::new(aluminos_browser_interaction::Runtime::new(self)));
         INTERACTION.install(interaction)
     }
-    fn poll_input(&self) {
+    fn poll_input(&self)->bool {
         self.assert_state_context();
+        let mut consumed=false;
         let schedule = {
             let _mask=self.irq_mask();
             let mut input=self.inputs.lock();
@@ -353,6 +354,7 @@ impl BrowserOwner {
                 let mut batches=crate::browser_input::Batches::default();
                 for device in &mut input.devices {device.poll(256,&mut batches).unwrap_or_else(|_|self.die());}
                 if !batches.0.is_empty() {
+                    consumed=true;
                     crate::ux_trace::record(self.host.now_ns(),1,0,0,batches.0.iter().map(|b|b.len() as u64).sum());
                     #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
                     if !suspended && batches.0.iter().any(|events|!events.is_empty()) {self.host.note_primary_idle_activity();}
@@ -402,6 +404,7 @@ impl BrowserOwner {
                 else {self.runtime.get().enqueue_after(delay,task);}
             }
         }
+        consumed
     }
     extern "C" fn deliver_input(capture:*mut core::ffi::c_void) {
         // SAFETY: only poll_input supplies this immortal BrowserOwner pointer;
@@ -1027,11 +1030,11 @@ pub extern "C" fn aluminos_compositor_v1_enter() {
 }
 #[cfg(feature="test-browser-shell")]
 #[unsafe(no_mangle)]
-pub extern "C" fn aluminos_compositor_v1_tick() {
+pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
     let owner=SERVICES.get();owner.check();
     if owner.compositor.load(Ordering::Acquire)!=owner.wake.current_id().unwrap_or_else(|_|owner.die()).get() {owner.die();}
     owner.composite_ready();
-    owner.poll_input();
+    u32::from(owner.poll_input())
 }
 /// # Safety
 /// The raster worker lends a completed BGRA premultiplied CPU surface, with

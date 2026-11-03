@@ -42,6 +42,11 @@ pub(crate) fn register(scheduler:&'static Local) {
 
 pub(crate) fn task_running(host:&BootstrapHost,running:bool) {
     if current().is_none() {return;}
+    #[cfg(feature="test-browser-nvidia")]
+    if crate::ux_trace::scanout_started() {
+        let task=current().expect("retained scheduler").current_id().get();
+        crate::ux_trace::record(host.now_ns(),38,0,task,u64::from(running));
+    }
     let deadline=running.then(||host.now_ns().checked_add(SLICE_NS).expect("scheduler deadline"));
     host.scheduler_deadline(deadline).expect("scheduler timer ownership");
 }
