@@ -57,7 +57,9 @@ def run(work, sdk, env):
                    env=env, check=True)
     write_changed(out / 'nak_nir_algebraic.c', (out / 'nak_nir_algebraic.c.tmp').read_bytes())
     sources = [compiler / name for name in source_files((compiler / 'meson.build').read_text())]
-    sources += [out / 'nak_nir_algebraic.c']
+    from compiler_layout import generate
+    write_changed(out / 'compiler_layout.c', generate(source).encode())
+    sources += [out / 'compiler_layout.c', out / 'nak_nir_algebraic.c', Path(__file__).with_name('fixtures') / 'compute_store.c']
     entries = json.loads((build / 'compile_commands.json').read_text())
     entry = next(item for item in entries if item['file'].endswith('/nir.c'))
     objects = []

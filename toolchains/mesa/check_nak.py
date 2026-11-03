@@ -93,6 +93,7 @@ def prepare_nak(source, out):
 
 
 def run(work):
+    here = Path(__file__).resolve().parent
     source = work / 'host-source/src/nouveau/compiler/nak'
     build = work / 'nak-host-build'
     out = work / 'nak-no-std-host'
@@ -177,10 +178,24 @@ def run(work):
               '-Ldependency=' + str(out), '-Ldependency=' + str(work / 'rust-core/host')]
     for name, path in dependencies.items(): common += ['--extern', name + '=' + path]
     subprocess.run([*common, '--crate-type=rlib', '-o', str(out / 'libnak_rs.rlib')], cwd=build, check=True)
-    links = [arg for arg in original if arg.startswith(('-Clink-arg=', '-L'))]
+    import json
+    from target_bindings import target_command
+    entries = json.loads((build / 'compile_commands.json').read_text())
+    entry = next(item for item in entries if item['file'].endswith('/nak_nir.c'))
+    from compiler_layout import generate
+    layout = out / 'compiler_layout.c'
+    layout.write_text(generate(work / 'host-source'))
+    subprocess.run(target_command(entry, out / 'compiler_layout.o', layout),
+                   cwd=entry['directory'], check=True)
+    fixture = out / 'compute_store.o'
+    subprocess.run(target_command(entry, fixture, here / 'fixtures/compute_store.c'),
+                   cwd=entry['directory'], check=True)
+    subprocess.run(['ninja', '-C', str(build), 'src/compiler/nir/libnir.a', 'src/nouveau/compiler/libnak.a'], check=True)
+    links = ['-Clink-arg=src/compiler/nir/libnir.a', '-Clink-arg=src/nouveau/compiler/libnak.a']
+    links += [arg for arg in original if arg.startswith(('-Clink-arg=', '-L'))]
     test = out / 'nak-tests'
     subprocess.run([*common, '--test', *links, '-Clink-arg=' + str(work / 'compiler-no-std-host/errno.o'),
-                    '-o', str(test)], cwd=build, check=True)
+                    '-Clink-arg=' + str(fixture), '-Clink-arg=' + str(out / 'compiler_layout.o'), '-o', str(test)], cwd=build, check=True)
     subprocess.run([str(test)], check=True)
 
 

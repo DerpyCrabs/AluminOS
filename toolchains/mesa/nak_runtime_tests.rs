@@ -41,3 +41,30 @@ fn loop_weight_matches_host_float_behavior() {
         assert_eq!(crate::runtime::loop_weight(depth), 10_f32.powf((depth + 1.0).log2()) as u64);
     }
 }
+
+#[test]
+fn compute_store_compiles_nonempty_native_code_deterministically() {
+    unsafe extern "C" {
+        fn aluminos_mesa_compile_store(device: *const nak_bindings::nv_device_info,
+            address: u64, value: u32) -> *mut nak_bindings::nak_shader_bin;
+    }
+    let mut device = nak_bindings::nv_device_info::default();
+    device.sm = 86;
+    device.max_warps_per_mp = 48;
+    let mut first = alloc::vec::Vec::new();
+    for (i, value) in [0x12345678, 0x87654321, 0x12345678].into_iter().enumerate() {
+        let binary = unsafe { aluminos_mesa_compile_store(&device, 0x200000, value) };
+        assert!(!binary.is_null(), "NIR -> NAK compilation failed");
+        let bin = unsafe { &*binary };
+        assert!(!bin.code.is_null());
+        assert!(bin.code_size > 0 && bin.code_size % 16 == 0);
+        let code = unsafe { core::slice::from_raw_parts(bin.code.cast::<u8>(), bin.code_size as usize) }.to_vec();
+        if i == 0 { first = code; }
+        else if i == 1 { assert_ne!(first, code); }
+        else { assert_eq!(first, code); }
+        crate::api::nak_shader_bin_destroy(binary);
+    }
+    assert!(unsafe { aluminos_mesa_compile_store(&device, 3, 1) }.is_null());
+    device.sm = 74;
+    assert!(unsafe { aluminos_mesa_compile_store(&device, 0x200000, 1) }.is_null());
+}
