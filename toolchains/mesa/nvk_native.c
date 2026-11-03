@@ -122,6 +122,7 @@ bool aluminos_nvk_frontend_qualification(void *owner,
          fprintf(stderr, "AluminOS: MESA Vulkan physical generation=%u device=%x heaps=%u types=%u shared=%u valid=%u\n",
                 generation, props.deviceID, heaps.memoryHeapCount, heaps.memoryTypeCount,
                 props.limits.maxComputeSharedMemorySize, ok);
+         if (ok) ok = aluminos_nvk_device_qualification(physical, &heaps, generation);
       }
       nvk_DestroyInstance(instance, NULL);
       if (!ok) return false;

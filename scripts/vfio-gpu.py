@@ -571,6 +571,13 @@ def validate_mesa_result(code, serial):
     expected = [f'AluminOS: MESA Vulkan physical generation={i} device={device} heaps=2 types=2 shared=49152 valid=1' for i in range(2)]
     if frontend != expected or marker not in lines or not (lines.index(identity[0]) < lines.index(frontend[0]) < lines.index(frontend[1]) < lines.index(marker)):
         raise RuntimeError('Incomplete native Vulkan physical-device lifecycle')
+    sync = 'AluminOS: MESA sync=timeline64 monotonic=verified wake=verified lost-wait=bounded binary=preserved'
+    devices = [line for line in lines if line.startswith('AluminOS: MESA Vulkan device ')]
+    expected_devices = [f'AluminOS: MESA Vulkan device generation={i} fill-copy-bytes=65536 verified=1 destroyed=true' for i in range(2)]
+    if lines.count(sync) != 1 or devices != expected_devices or not lines.index(identity[0]) < lines.index(sync) < lines.index(frontend[0]):
+        raise RuntimeError('Missing native timeline or Vulkan device execution')
+    if not lines.index(frontend[0]) < lines.index(devices[0]) < lines.index(frontend[1]) < lines.index(devices[1]) < lines.index(marker):
+        raise RuntimeError('Vulkan logical-device lifecycle order mismatch')
     compiler = [line for line in lines if line == 'AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false']
     entry = [line for line in lines if re.fullmatch(r'AluminOS: CXX entry=0 constructors=[1-9][0-9]* tls=[1-9][0-9]* thread=[1-9][0-9]* returned=true', line)]
     if code != 33 or lines.count(marker) != 1 or len(compiler) != 1 or len(entry) != 1 or lines.count('AluminOS: TEST PASS') != 1 or 'AluminOS: TEST FAIL' in lines:

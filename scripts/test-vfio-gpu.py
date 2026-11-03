@@ -177,9 +177,11 @@ class AssignmentTests(unittest.TestCase):
         identity='AluminOS: MESA identity=pci-gsp chipset=176 device=2531 pci=0000:01:00.0 classes=c6b5,902d,c797,a140,c7c0,c56f'
         memory='AluminOS: MESA memory=fb-info-v2 physical=6442450944 heap=5368709120 free=4294967296 mappable=6442450944 native-heap=4294967296 native-free=4294901760 cpu-vram=false'
         frontend=[f'AluminOS: MESA Vulkan physical generation={i} device=2531 heaps=2 types=2 shared=49152 valid=1' for i in range(2)]
-        good='\n'.join([topology,memory,identity,*frontend,gpu,compiler,entry,'AluminOS: TEST PASS'])
+        sync='AluminOS: MESA sync=timeline64 monotonic=verified wake=verified lost-wait=bounded binary=preserved'
+        devices=[f'AluminOS: MESA Vulkan device generation={i} fill-copy-bytes=65536 verified=1 destroyed=true' for i in range(2)]
+        good='\n'.join([topology,memory,identity,sync,frontend[0],devices[0],frontend[1],devices[1],gpu,compiler,entry,'AluminOS: TEST PASS'])
         v.validate_mesa_result(33,good)
-        for text in [good.replace(frontend[0],''),good+'\n'+frontend[1],good.replace('valid=1','valid=0'),good.replace('heaps=2','heaps=1'),good.replace('shared=49152','shared=0'),good.replace('generation=1','generation=0'),good.replace(memory,''),good+'\n'+memory,good.replace('heap=5368709120','heap=0'),
+        for text in [good.replace(sync,''),good+'\n'+sync,good.replace(devices[0],''),good+'\n'+devices[1],good.replace('verified=1','verified=0'),good.replace('fill-copy-bytes=65536','fill-copy-bytes=4'),good.replace('destroyed=true','destroyed=false'),good.replace(frontend[0],''),good+'\n'+frontend[1],good.replace('valid=1','valid=0'),good.replace('heaps=2','heaps=1'),good.replace('shared=49152','shared=0'),good.replace('generation=1','generation=0'),good.replace(memory,''),good+'\n'+memory,good.replace('heap=5368709120','heap=0'),
                      good.replace('free=4294967296','free=6442450944'),good.replace('mappable=6442450944','mappable=1'),good.replace('native-free=4294901760','native-free=5000000000'),
                      good.replace('cpu-vram=false','cpu-vram=true'),good.replace(identity,''),good+'\n'+identity,good.replace(topology,''),good+'\n'+topology,good.replace('tpc=13','tpc=0'),
                      good.replace(gpu,''),good+'\n'+gpu,good.replace(compiler,''),good.replace('gr=514','gr=1'),

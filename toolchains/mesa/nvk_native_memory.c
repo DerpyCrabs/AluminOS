@@ -2,6 +2,8 @@
 #include "nvk_native_memory.h"
 #include "nvk_native_sync.h"
 #include "nvkmd/nvkmd.h"
+#include "util/os_time.h"
+#include "vk_object.h"
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -207,10 +209,14 @@ static VkResult context_wait(struct nvkmd_ctx *ctx, struct vk_object_base *log,
    if (device(ctx->dev)->lost) return VK_ERROR_DEVICE_LOST;
    if (count && !waits) return VK_ERROR_UNKNOWN;
    for (uint32_t i = 0; i < count; i++)
-      if (!waits[i].sync || waits[i].sync->type != &aluminos_nvk_sync_type || waits[i].wait_value)
+      if (!waits[i].sync || waits[i].sync->type != &aluminos_nvk_sync_type ||
+          (!(waits[i].sync->flags & VK_SYNC_IS_TIMELINE) && waits[i].wait_value))
          return VK_ERROR_FEATURE_NOT_PRESENT;
+   uint64_t deadline = os_time_get_nano() + UINT64_C(2000000000);
    for (uint32_t i = 0; i < count; i++) {
-      VkResult result = vk_sync_wait(NULL, waits[i].sync, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      VkResult result = aluminos_nvk_sync_type.wait(log ? log->device : NULL,
+         waits[i].sync, waits[i].wait_value, VK_SYNC_WAIT_COMPLETE, deadline);
+      if (result == VK_TIMEOUT) { device(ctx->dev)->lost = true; return VK_ERROR_DEVICE_LOST; }
       if (result != VK_SUCCESS) return result;
    }
    return VK_SUCCESS;
@@ -221,11 +227,12 @@ static VkResult context_signal(struct nvkmd_ctx *ctx, struct vk_object_base *log
    if (device(ctx->dev)->lost) return VK_ERROR_DEVICE_LOST;
    if (count && !signals) return VK_ERROR_UNKNOWN;
    for (uint32_t i = 0; i < count; i++)
-      if (!signals[i].sync || signals[i].sync->type != &aluminos_nvk_sync_type || signals[i].signal_value)
+      if (!signals[i].sync || signals[i].sync->type != &aluminos_nvk_sync_type ||
+          (!(signals[i].sync->flags & VK_SYNC_IS_TIMELINE) && signals[i].signal_value))
          return VK_ERROR_FEATURE_NOT_PRESENT;
    /* Synchronous exec already observed both hardware fence and FIFO drain. */
    for (uint32_t i = 0; i < count; i++) {
-      VkResult result = vk_sync_signal(NULL, signals[i].sync, 0);
+      VkResult result = vk_sync_signal(log ? log->device : NULL, signals[i].sync, signals[i].signal_value);
       if (result != VK_SUCCESS) return result;
    }
    return VK_SUCCESS;
