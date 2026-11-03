@@ -1,0 +1,37 @@
+; SPDX-License-Identifier: MIT
+; Diagnostic triangle, no vertex buffers or platform dependencies.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %index %position
+OpDecorate %index BuiltIn VertexIndex
+OpDecorate %position BuiltIn Position
+%void = OpTypeVoid
+%function = OpTypeFunction %void
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%vec4 = OpTypeVector %float 4
+%three = OpConstant %int 3
+%array = OpTypeArray %vec4 %three
+%ptr_input_int = OpTypePointer Input %int
+%ptr_output_vec4 = OpTypePointer Output %vec4
+%ptr_function_array = OpTypePointer Function %array
+%ptr_function_vec4 = OpTypePointer Function %vec4
+%zero = OpConstant %float 0
+%one = OpConstant %float 1
+%low = OpConstant %float -0.75
+%high = OpConstant %float 0.75
+%a = OpConstantComposite %vec4 %low %low %zero %one
+%b = OpConstantComposite %vec4 %high %low %zero %one
+%c = OpConstantComposite %vec4 %zero %high %zero %one
+%vertices = OpConstantComposite %array %a %b %c
+%index = OpVariable %ptr_input_int Input
+%position = OpVariable %ptr_output_vec4 Output
+%main = OpFunction %void None %function
+%entry = OpLabel
+%table = OpVariable %ptr_function_array Function %vertices
+%i = OpLoad %int %index
+%address = OpAccessChain %ptr_function_vec4 %table %i
+%point = OpLoad %vec4 %address
+OpStore %position %point
+OpReturn
+OpFunctionEnd

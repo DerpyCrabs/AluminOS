@@ -565,7 +565,7 @@ def validate_mesa_result(code, serial):
     physical, heap, free, mappable, native_heap, native_free = map(int, memory[0])
     if not (0 < heap <= physical and 0 <= free <= heap and 0 <= mappable <= physical and 0 < native_heap <= physical and 0 <= native_free <= native_heap) or any(x % 1024 for x in (physical, heap, free, mappable, native_heap, native_free)):
         raise RuntimeError('Invalid native VRAM heap sizes')
-    marker = 'AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=false'
+    marker = 'AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=offscreen'
     frontend = [line for line in lines if line.startswith('AluminOS: MESA Vulkan physical ')]
     device = re.search(r' device=([0-9a-f]+) ', identity[0]).group(1)
     expected = [f'AluminOS: MESA Vulkan physical generation={i} device={device} heaps=2 types=2 shared=49152 valid=1' for i in range(2)]
@@ -578,6 +578,18 @@ def validate_mesa_result(code, serial):
         raise RuntimeError('Missing native timeline or Vulkan device execution')
     if not lines.index(frontend[0]) < lines.index(devices[0]) < lines.index(frontend[1]) < lines.index(devices[1]) < lines.index(marker):
         raise RuntimeError('Vulkan logical-device lifecycle order mismatch')
+    renders = [line for line in lines if line.startswith('AluminOS: MESA Vulkan render ')]
+    expected_renders = [f'AluminOS: MESA Vulkan render generation={i} extent={64 + 32*i}x64 pixels={(64 + 32*i)*64} verified=1' for i in range(2)]
+    if renders != expected_renders:
+        raise RuntimeError('Incomplete Vulkan graphics pixel verification')
+    for i in range(2):
+        if not lines.index(frontend[i]) < lines.index(renders[i]) < lines.index(devices[i]):
+            raise RuntimeError('Vulkan render/device lifetime order mismatch')
+    resources = [line for line in lines if line.startswith('AluminOS: MESA Vulkan resources ')]
+    if resources != [f'AluminOS: MESA Vulkan resources generation={i} vram-restored=1' for i in range(2)]:
+        raise RuntimeError('Vulkan resources did not restore the native VRAM budget')
+    if not lines.index(devices[0]) < lines.index(resources[0]) < lines.index(frontend[1]) < lines.index(devices[1]) < lines.index(resources[1]) < lines.index(marker):
+        raise RuntimeError('Vulkan VRAM restoration order mismatch')
     compiler = [line for line in lines if line == 'AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false']
     entry = [line for line in lines if re.fullmatch(r'AluminOS: CXX entry=0 constructors=[1-9][0-9]* tls=[1-9][0-9]* thread=[1-9][0-9]* returned=true', line)]
     if code != 33 or lines.count(marker) != 1 or len(compiler) != 1 or len(entry) != 1 or lines.count('AluminOS: TEST PASS') != 1 or 'AluminOS: TEST FAIL' in lines:
@@ -912,6 +924,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
             dma_environment()
         outcome['success'] = True
         outcome['nak_compute_verified'] = native_probe == 'compute'
+        outcome['gpu_rendering_verified'] = native_probe == 'mesa'
     except Exception as error:
         outcome['error'] = str(error)
         raise
@@ -919,7 +932,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: native libc/TLS Mesa compiler task with retained GPU owner, independent GR queue completion and orderly shutdown. Vulkan rendering is not tested.\n' if native_probe == 'mesa' else
+            'Acceptance scope: native NVK Vulkan instance/device lifecycle, timeline64 sync, GPU buffer fill/copy, two optimal-tiled image extents and vertex/fragment pipelines with full pixel readback comparison, and orderly shutdown. See outcome.json for actual success. Vulkan image presentation and browser integration are not tested.\n' if native_probe == 'mesa' else
             'Acceptance scope: base native DMA/GR lifecycle plus host-compiled NAK exit-only and two store shaders, QMD 3 launch, guarded result verification and final teardown. See outcome.json for actual success; Vulkan rendering and guest-side compilation are not tested by this profile.\n' if native_probe == 'compute' else
             'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions, FPS/input latency and orderly firmware shutdown remain unverified.\n' if native_probe == 'browser' else
             'Acceptance scope: retained Display after prepare returns, independent C797 VASpace/queue with 1026 interleaved completions, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps. Also checks orderly firmware unload, requester reset and DMA backing reclamation; see outcome.json for pass/fail. UI, input and FPS are not tested.\n' if native_probe == 'retained' else
@@ -999,6 +1012,7 @@ def main():
                     run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation)
                     result['cycles'] += 1
             checks()
+            result['gpu_rendering_tested'] = opts.native_mesa
             result['passed'] = True
         except Exception as e:
             result['error'] = str(e)

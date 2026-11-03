@@ -122,7 +122,17 @@ bool aluminos_nvk_frontend_qualification(void *owner,
          fprintf(stderr, "AluminOS: MESA Vulkan physical generation=%u device=%x heaps=%u types=%u shared=%u valid=%u\n",
                 generation, props.deviceID, heaps.memoryHeapCount, heaps.memoryTypeCount,
                 props.limits.maxComputeSharedMemorySize, ok);
-         if (ok) ok = aluminos_nvk_device_qualification(physical, &heaps, generation);
+         if (ok) {
+            uint64_t total_before, free_before, total_after, free_after;
+            ok = ops->memory_budget(owner, &total_before, &free_before) == VK_SUCCESS;
+            if (ok) {
+               ok = aluminos_nvk_device_qualification(physical, &heaps, generation);
+               bool restored = ops->memory_budget(owner, &total_after, &free_after) == VK_SUCCESS &&
+                               total_before == total_after && free_before == free_after;
+               fprintf(stderr, "AluminOS: MESA Vulkan resources generation=%u vram-restored=%u\n", generation, restored);
+               ok &= restored;
+            }
+         }
       }
       nvk_DestroyInstance(instance, NULL);
       if (!ok) return false;

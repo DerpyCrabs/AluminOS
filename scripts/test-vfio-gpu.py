@@ -170,7 +170,7 @@ class AssignmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'artifact changed'): v.validate_native_esp(esp,root,True)
 
     def test_mesa_runtime_requires_gpu_owner_compiler_tls_and_orderly_completion(self):
-        gpu='AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=false'
+        gpu='AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=offscreen'
         compiler='AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false'
         entry='AluminOS: CXX entry=0 constructors=3 tls=256 thread=1 returned=true'
         topology='AluminOS: MESA topology=gsp sm=86 tpc=13 mp-per-tpc=2 warps=48 gpc=3'
@@ -179,9 +179,11 @@ class AssignmentTests(unittest.TestCase):
         frontend=[f'AluminOS: MESA Vulkan physical generation={i} device=2531 heaps=2 types=2 shared=49152 valid=1' for i in range(2)]
         sync='AluminOS: MESA sync=timeline64 monotonic=verified wake=verified lost-wait=bounded binary=preserved'
         devices=[f'AluminOS: MESA Vulkan device generation={i} fill-copy-bytes=65536 verified=1 destroyed=true' for i in range(2)]
-        good='\n'.join([topology,memory,identity,sync,frontend[0],devices[0],frontend[1],devices[1],gpu,compiler,entry,'AluminOS: TEST PASS'])
+        renders=[f'AluminOS: MESA Vulkan render generation={i} extent={64 + 32*i}x64 pixels={(64 + 32*i)*64} verified=1' for i in range(2)]
+        resources=[f'AluminOS: MESA Vulkan resources generation={i} vram-restored=1' for i in range(2)]
+        good='\n'.join([topology,memory,identity,sync,frontend[0],renders[0],devices[0],resources[0],frontend[1],renders[1],devices[1],resources[1],gpu,compiler,entry,'AluminOS: TEST PASS'])
         v.validate_mesa_result(33,good)
-        for text in [good.replace(sync,''),good+'\n'+sync,good.replace(devices[0],''),good+'\n'+devices[1],good.replace('verified=1','verified=0'),good.replace('fill-copy-bytes=65536','fill-copy-bytes=4'),good.replace('destroyed=true','destroyed=false'),good.replace(frontend[0],''),good+'\n'+frontend[1],good.replace('valid=1','valid=0'),good.replace('heaps=2','heaps=1'),good.replace('shared=49152','shared=0'),good.replace('generation=1','generation=0'),good.replace(memory,''),good+'\n'+memory,good.replace('heap=5368709120','heap=0'),
+        for text in [good.replace(resources[0],''),good+'\n'+resources[1],good.replace('vram-restored=1','vram-restored=0'),good.replace(renders[0],''),good+'\n'+renders[1],good.replace('pixels=4096','pixels=1'),good.replace('extent=96x64','extent=64x64'),good.replace(sync,''),good+'\n'+sync,good.replace(devices[0],''),good+'\n'+devices[1],good.replace('verified=1','verified=0'),good.replace('fill-copy-bytes=65536','fill-copy-bytes=4'),good.replace('destroyed=true','destroyed=false'),good.replace(frontend[0],''),good+'\n'+frontend[1],good.replace('valid=1','valid=0'),good.replace('heaps=2','heaps=1'),good.replace('shared=49152','shared=0'),good.replace('generation=1','generation=0'),good.replace(memory,''),good+'\n'+memory,good.replace('heap=5368709120','heap=0'),
                      good.replace('free=4294967296','free=6442450944'),good.replace('mappable=6442450944','mappable=1'),good.replace('native-free=4294901760','native-free=5000000000'),
                      good.replace('cpu-vram=false','cpu-vram=true'),good.replace(identity,''),good+'\n'+identity,good.replace(topology,''),good+'\n'+topology,good.replace('tpc=13','tpc=0'),
                      good.replace(gpu,''),good+'\n'+gpu,good.replace(compiler,''),good.replace('gr=514','gr=1'),

@@ -94,6 +94,7 @@ bool aluminos_nvk_device_qualification(VkPhysicalDevice physical,
          ok = false; break;
       }
    }
+   if (ok) ok = aluminos_nvk_render_qualification(device, queue, heaps, generation);
 finish:
    /* The native queue is synchronous: QueueSubmit returns after completion or
     * failure. The owner quarantines published backing when quiescence could
