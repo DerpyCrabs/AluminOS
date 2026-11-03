@@ -1411,7 +1411,8 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "toolchains/mesa/check_rust.py", "--work", "target/mesa"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/mesa/build_host.py", "--work", "target/mesa"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/mesa/build_nak.py", "--work", "target/mesa"]).current_dir(&root))?;
-        checked(Command::new("python3").args(["-B", "toolchains/mesa/check_compiler.py", "--work", "target/mesa"]).current_dir(&root))
+        checked(Command::new("python3").args(["-B", "toolchains/mesa/check_compiler.py", "--work", "target/mesa"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "toolchains/mesa/check_nak.py", "--work", "target/mesa"]).current_dir(&root))
     } else if action=="test" && selected_case==Some(ImageCase::Browser) {
         browser_host_checks(&root)
     } else if action=="test" && selected_case==Some(ImageCase::Text) && target=="x86_64" {

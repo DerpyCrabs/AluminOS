@@ -1358,3 +1358,23 @@ existing suite. Reproduction is the same NVIDIA host-test command; generated
 files stay in `target/mesa/compiler-no-std-host/`. This uses the host C ABI:
 AluminOS SDK bindings and C libraries, the rest of NAK and target execution
 remain unverified.
+
+NAK's production Rust modules for SM75+ now compile as a `no_std` host rlib,
+including register allocation, scheduling and instruction encoding. Generated
+proc-macro expressions use core, hashbrown supplies collections around the
+unchanged rustc-hash algorithm, and NVIDIA/latency bindings compile without
+std. Legacy SM20/32/50 modules are outside the native GSP backend's scope;
+`nak_compiler_create` explicitly rejects devices below SM75. In particular,
+this avoids importing the SM30 latency file that lacks a per-file license notice.
+Upstream source and notices remain intact in the pinned source extraction.
+
+Native debug flags are configured explicitly and freeze on first use. Diagnostic
+output and the unwind boundary are required platform hooks, not silent stubs;
+only the test binary links host implementations. The graph diagnostic accepts
+a caller-owned fmt sink instead of writing a fixed /tmp path. The target still
+needs its own C ABI/libraries, logger and qualified unwind integration before
+these objects can be linked into AluminOS. `mind/run.C4nwT16E` passed the normal
+host suite, nine upstream NAK tests and four adapter tests (frozen flags,
+panic cleanup/recovery, SM86 admission/legacy rejection and math equivalence).
+Reproduce with the NVIDIA host-test command; generated artifacts are under
+`target/mesa/nak-no-std-host/`. This is not shader execution or Vulkan rendering.
