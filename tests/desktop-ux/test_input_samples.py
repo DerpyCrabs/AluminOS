@@ -44,4 +44,28 @@ class InputSamples(unittest.TestCase):
                 invalid=summarize(bad)
             except ValueError:continue
             self.assertTrue(invalid['incomplete']);self.assertFalse(invalid['frames'])
+    def test_previous_frame_completion_is_not_new_input_latency(self):
+        rows=self.rows()
+        rows.insert(1,dict(sequence=0,kind='scanout-begun',guest_ns=105,operation=6,detail=99,view=0))
+        for i,r in enumerate(rows):r['sequence']=i+1
+        result=summarize(rows)
+        self.assertFalse(result['incomplete'])
+        self.assertEqual(len(result['frames']),1)
+        self.assertEqual(result['frames'][0]['frame'],7)
+        self.assertEqual(result['frames'][0]['route_ns'],10)
+        self.assertEqual(result['frames'][0]['poll_to_observed_scanout_ns'],50)
+        # A stale completion after routing is still ambiguous and rejected.
+        rows[1],rows[2]=rows[2],rows[1]
+        rows[1]['guest_ns']=104
+        for i,r in enumerate(rows):r['sequence']=i+1
+        with self.assertRaises(ValueError):summarize(rows)
+    def test_earlier_publication_does_not_contaminate_producer_only_frame(self):
+        rows=[r for r in self.rows() if r['kind']!='input-rendered']
+        rows[1]['detail']=0;rows[-1]['detail']=0
+        rows.insert(1,dict(sequence=0,kind='content-presented',guest_ns=105,operation=98,detail=0,view=1))
+        rows.insert(-1,dict(sequence=0,kind='content-presented',guest_ns=155,operation=99,detail=0,view=1))
+        for i,r in enumerate(rows):r['sequence']=i+1
+        result=summarize(rows)
+        self.assertFalse(result['incomplete']);self.assertFalse(result['frames'])
+        self.assertEqual(result['producer_only_presentations'],1)
 if __name__=='__main__':unittest.main()

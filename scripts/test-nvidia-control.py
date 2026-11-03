@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 ROOT=Path(__file__).resolve().parents[1]
 source=(ROOT/'kernel/src/nvidia_probe.rs').read_text()
-control=source[source.index('struct RetainedControl {'):source.index('/// Owns live scanout')].replace('#[cfg(not(test))]','')
+control=source[source.index('struct RetainedControl {'):source.index('struct PendingPresentation {')].replace('#[cfg(not(test))]','')
 demand=(ROOT/'kernel/src/nvidia_display.rs').read_text().split('#[derive(Default)]\npub struct PerformanceDemand',1)[1]
 fixture=r'''
 #![allow(dead_code)]

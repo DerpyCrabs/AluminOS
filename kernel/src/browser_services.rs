@@ -94,6 +94,7 @@ pub(crate) struct State {
     chrome_only: bool,
     chrome_epoch: u64,
     output: Option<Frame>,
+    pending_output: Option<PendingOutput>,
     output_valid: bool,
     logical_output:aluminos_display::DisplayInfo,
     output_suspended:bool,
@@ -104,6 +105,27 @@ pub(crate) struct State {
     pub chrome_dirty: bool,
     pub handoff: Option<ChromeHandoff>,
     font: Option<aluminos_font::Font>,
+}
+pub(crate) struct FrameSignals {
+    pub publications:Vec<(u64,u64)>,
+    pub input:Option<(u64,bool)>,
+}
+impl FrameSignals {
+    fn complete(self,ns:u64) {
+        for (view,revision) in self.publications {
+            crate::ux_trace::record(ns,if revision==0 {9}else{14},view,revision,0);
+        }
+        if let Some((start,redraw))=self.input {crate::ux_trace::record(ns,42,0,start,u64::from(redraw));}
+    }
+}
+#[cfg(feature="test-browser-shell")]
+struct OutputLayout {
+    windows:Vec<(u64,aluminos_scene::Rect)>,popups:Vec<(u64,aluminos_scene::Rect)>,
+    controls:Vec<(u64,aluminos_scene::Rect)>,focused:u64,extent:(u32,u32),
+}
+struct PendingOutput {
+    image:aluminos_scene::Image,rectangles:usize,signals:FrameSignals,host:&'static crate::acpi_host::BootstrapHost,
+    #[cfg(feature="test-browser-shell")] layout:OutputLayout,
 }
 struct Overlay {
     view:u64,viewport:aluminos_scene::Rect,
@@ -190,7 +212,7 @@ impl State {
             scanout_source: None,
             chrome_only: false,
             chrome_epoch: 1,
-            output: Some(i.output),
+            output: Some(i.output),pending_output:None,
             output_valid: false,logical_output,output_suspended:false,
             output_damage: Vec::new(),
             display: i.display,
@@ -242,6 +264,7 @@ impl State {
     /// Consume hardware output changes on the engine owner before input routing.
     /// Foreign viewport negotiation is queued by the caller after this borrow.
     pub fn poll_output(&mut self,ensure_heap:impl FnOnce(usize)->Result<(),()>)->Result<Option<Vec<crate::browser_input::Command>>,()> {
+        if self.pending_output.is_some() {return Ok(None);}
         let Some(info)=self.display.poll_mode_change().map_err(|_|())? else {return Ok(None);};
         if self.shell_view.is_some() && aluminos_desktop::shell::validate_output(info.width(),info.height()).is_err() {
             crate::browser_guest::native_failure(format_args!("output-suspended physical={}x{} logical={}x{}",info.width(),info.height(),self.logical_output.width(),self.logical_output.height()));
@@ -385,6 +408,7 @@ impl State {
         }
     }
     pub fn render(&mut self) {
+        self.finish_output().expect("complete previous composition before rendering");
         if self.output_suspended {return;}
         self.chrome_epoch=self.chrome_epoch.checked_add(1).expect("chrome generation exhausted");
         if self.scanout.is_some() && self.preedit.is_none()
@@ -744,6 +768,7 @@ impl State {
         -> Result<Option<(u64, u64, usize)>, ()> {
         if !self.accepts_view(view) { return Err(()); }
         if self.shell_view.is_some() || view!=self.view_id {return Ok(None);}
+        self.finish_output()?;
         let Some(body) = self.desktop.direct_body(self.window).filter(|_| self.preedit.is_none()) else { return Ok(None); };
         let original = registry.image(view, address).map_err(|_| ())?;
         if original.width() < body.width || original.height() < body.height { return Ok(None); }
@@ -803,6 +828,7 @@ impl State {
     }
     pub fn present_output<W: Copy + Eq>(&mut self, registry: &crate::native_surfaces::Registry<W>,
         host: &crate::acpi_host::BootstrapHost) -> Result<(), ()> {
+        self.finish_output()?;
         if self.output_suspended {return Ok(());}
         if self.chrome_only {
             let (address,_)=self.scanout_source.ok_or(())?;
@@ -827,45 +853,89 @@ impl State {
             Ok(())
         }
     }
-    #[cfg(feature="test-browser-shell")]
-    pub(crate) fn observe_shell_scanout(&mut self, ns:u64) {
-        let live=|window|self.window_registry.live().find(|(_,_,w,_,_)|*w==window).map(|(_,v,_,_,_)|v.0);
-        let windows=||self.desktop.input_window_ids().filter_map(|w|Some((live(w)?,self.desktop.input_bounds(w)?)));
-        let focused=self.desktop.input_focused().and_then(live).unwrap_or(0);
-        let output=self.output_info();let extent=(output.width(),output.height());
-        // Pixel-only progress does not change placement. Keeping this identity
-        // stable lets observers join a framebuffer to geometry without stopping
-        // the VM, even while an application animates continuously.
-        if self.shell_observed_frame!=0 && windows().eq(self.shell_observed_windows.iter().copied())
-            && self.desktop.visible_popups().eq(self.shell_observed_popups.iter().copied())
-            && self.desktop.input_controls()==self.shell_observed_controls
-            && focused==self.shell_observed_focus && extent==self.shell_observed_output {return;}
-        let observed:Vec<_>=windows().collect();
-        let count=observed.len();
-        let frame=self.shell_observed_frame.checked_add(1).expect("scanout layout sequence");
-        crate::ux_trace::record(ns,18,2,frame,((self.desktop.visible_popups().count() as u64)<<48)|((self.desktop.input_controls().len() as u64)<<32)|count as u64);
-        crate::ux_trace::record(ns,24,2,(u64::from(extent.0)<<32)|u64::from(extent.1),frame);
-        for window in self.desktop.input_window_ids() {
-            let Some(view)=live(window) else {continue;};
-            let b=self.desktop.input_bounds(window).expect("published window bounds");
-            let position=(u64::from(b.x as u32)<<32)|u64::from(b.y as u32);
-            let extent=(u64::from(b.width)<<32)|u64::from(b.height);
-            crate::ux_trace::record(ns,19,view,position,extent);
+    /// A single bounded device observation; no State borrow survives the tick.
+    pub(crate) fn poll_pending_output(&mut self)->Result<bool,()> {
+        if self.pending_output.is_none() {return Ok(true);}
+        match self.display.poll_present().map_err(|_|())? {
+            aluminos_display::PresentProgress::Pending=>Ok(false),
+            aluminos_display::PresentProgress::Complete(result)=>{self.complete_output(result)?;Ok(true)},
         }
-        for (view,b) in self.desktop.visible_popups() {
+    }
+    fn complete_output(&mut self,result:aluminos_display::Presentation)->Result<(),()> {
+        let pending=self.pending_output.take().ok_or(())?;
+        self.output=Some(pending.image.try_into_frame().map_err(|_|())?);
+        if crate::browser_diagnostics::verbose_diagnostics() {
+            crate::browser_guest::native_failure(format_args!("surface-composition damage-rectangles={} scanout-copy-bytes={}",pending.rectangles,result.copied_bytes));
+        }
+        let ns=pending.host.now_ns();
+        #[cfg(feature="test-browser-shell")]
+        self.observe_output_layout(ns,pending.layout);
+        pending.signals.complete(ns);
+        Ok(())
+    }
+    // Legacy mutations can still render immediately. They must finish the
+    // frozen image first; the compositor's ordinary tick uses bounded polling.
+    fn finish_output(&mut self)->Result<(),()> {
+        while !self.poll_pending_output()? {core::hint::spin_loop();}
+        Ok(())
+    }
+    pub(crate) fn queue_output<W:Copy+Eq>(&mut self,registry:&crate::native_surfaces::Registry<W>,
+        host:&'static crate::acpi_host::BootstrapHost,signals:FrameSignals)->Result<(),()> {
+        if self.pending_output.is_some() {return Err(());}
+        if self.chrome_only || self.output_suspended || self.output_damage.is_empty() {
+            self.present_output(registry,host)?;
+            #[cfg(feature="test-browser-shell")]
+            self.observe_shell_scanout(host.now_ns());
+            signals.complete(host.now_ns());return Ok(());
+        }
+        let image=self.output.take().ok_or(())?.freeze().map_err(|_|())?;
+        #[cfg(feature="test-browser-shell")]
+        let layout=self.output_layout();
+        let progress=self.display.begin_present(image.clone(),&self.output_damage).map_err(|_|())?;
+        let rectangles=self.output_damage.len();
+        self.output_damage.clear();
+        self.pending_output=Some(PendingOutput {image,rectangles,signals,host,#[cfg(feature="test-browser-shell")] layout});
+        if let aluminos_display::PresentProgress::Complete(result)=progress {self.complete_output(result)?;}
+        Ok(())
+    }
+    #[cfg(feature="test-browser-shell")]
+    fn output_layout(&self)->OutputLayout {
+        let live=|window|self.window_registry.live().find(|(_,_,w,_,_)|*w==window).map(|(_,v,_,_,_)|v.0);
+        OutputLayout {
+            windows:self.desktop.input_window_ids().filter_map(|w|Some((live(w)?,self.desktop.input_bounds(w)?))).collect(),
+            popups:self.desktop.visible_popups().collect(),controls:self.desktop.input_controls().to_vec(),
+            focused:self.desktop.input_focused().and_then(live).unwrap_or(0),
+            extent:(self.output_info().width(),self.output_info().height()),
+        }
+    }
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn observe_shell_scanout(&mut self,ns:u64) {
+        self.observe_output_layout(ns,self.output_layout());
+    }
+    #[cfg(feature="test-browser-shell")]
+    fn observe_output_layout(&mut self,ns:u64,layout:OutputLayout) {
+        let OutputLayout {windows,popups,controls,focused,extent}=layout;
+        if self.shell_observed_frame!=0 && windows==self.shell_observed_windows
+            && popups==self.shell_observed_popups && controls==self.shell_observed_controls
+            && focused==self.shell_observed_focus && extent==self.shell_observed_output {return;}
+        let frame=self.shell_observed_frame.checked_add(1).expect("scanout layout sequence");
+        crate::ux_trace::record(ns,18,2,frame,((popups.len() as u64)<<48)|((controls.len() as u64)<<32)|windows.len() as u64);
+        crate::ux_trace::record(ns,24,2,(u64::from(extent.0)<<32)|u64::from(extent.1),frame);
+        for &(view,b) in &windows {
+            crate::ux_trace::record(ns,19,view,(u64::from(b.x as u32)<<32)|u64::from(b.y as u32),
+                (u64::from(b.width)<<32)|u64::from(b.height));
+        }
+        for &(view,b) in &popups {
             crate::ux_trace::record(ns,23,view,(u64::from(b.x as u32)<<32)|u64::from(b.y as u32),
                 (u64::from(b.width)<<32)|u64::from(b.height));
         }
-        for &(target,b) in self.desktop.input_controls() {
+        for &(target,b) in &controls {
             crate::ux_trace::record(ns,21,target,(u64::from(b.x as u32)<<32)|u64::from(b.y as u32),
                 (u64::from(b.width)<<32)|u64::from(b.height));
         }
-        let focused=self.desktop.input_focused().and_then(live).unwrap_or(0);
         crate::ux_trace::record(ns,20,2,frame,focused);
-        self.shell_observed_frame=frame;
-        self.shell_observed_windows=observed;
-        self.shell_observed_popups=self.desktop.visible_popups().collect();
-        self.shell_observed_controls=self.desktop.input_controls().to_vec();
+        self.shell_observed_frame=frame;self.shell_observed_windows=windows;
+        self.shell_observed_popups=popups;self.shell_observed_controls=controls;
         self.shell_observed_focus=focused;self.shell_observed_output=extent;
     }
     pub fn present_image(&mut self, view: u64, image: aluminos_scene::Image,

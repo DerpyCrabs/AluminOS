@@ -19,6 +19,9 @@ thread_local! {static EVENTS:RefCell<Vec<(u64,u64)>>=RefCell::new(vec![]);}
 fn note(kind:u64,view:u64) {EVENTS.with(|e|e.borrow_mut().push((kind,view)));}
 mod ux_trace {pub fn record(_:u64,kind:u64,view:u64,_:u64,_:u64){super::note(kind,view);}}
 mod browser_guest {pub fn native_failure(_:std::fmt::Arguments) {}}
+mod browser_services {
+ pub struct FrameSignals {pub publications:Vec<(u64,u64)>,pub input:Option<(u64,bool)>}
+}
 struct Capture {view:u64}
 mod shell_frames {pub struct Ready {pub capture:super::Rc<super::Capture>,pub image:u64,pub revision:u64}}
 use shell_frames::Ready;
@@ -40,6 +43,12 @@ impl State {
  fn render(&mut self){note(4,0);}
  fn present_output(&mut self,_:&(),_:&Host)->Result<(),()>{note(2,0);if self.fail{Err(())}else{Ok(())}}
  fn observe_shell_scanout(&mut self,_:u64){note(3,0);}
+ fn queue_output(&mut self,r:&(),h:&Host,signals:browser_services::FrameSignals)->Result<(),()> {
+  self.present_output(r,h)?;
+  #[cfg(feature="test-browser-shell")] self.observe_shell_scanout(0);
+  for (view,revision) in signals.publications {note(if revision==0 {9}else{14},view);}
+  if signals.input.is_some(){note(42,0);} Ok(())
+ }
 '''+wrapper+r'''
 }
 struct Owner {shell_frames:Lock<Frames>,state:RefCell<State>,surfaces:(),host:&'static Host}

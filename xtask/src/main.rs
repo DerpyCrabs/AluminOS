@@ -1383,6 +1383,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-copy.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-scanout.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-batch.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-compositor-async.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "xtask/test_qemu_affinity.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "-m", "unittest", "test_trace_reader", "test_scanout_samples", "test_scanout_capture", "test_scanout_drag", "test_compositor_input", "test_input_samples", "test_browser_animation"]).current_dir(root.join("tests/desktop-ux")))?;
         if selected_case==Some(ImageCase::BrowserNvidia) {

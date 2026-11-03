@@ -1041,3 +1041,47 @@ both screens was confirmed again by the user; the secondary remains static.
 Reproduce with the same animation/drag/pinning command above and the
 `unified-frame-fat` ESP. Raw results are under
 `target/remote-evidence/mind/run.Dmg3FEp6/logs/run-1793679489482453843-203885/`.
+
+The compositor now submits through Display begin/poll and releases State/IRQ
+ownership between polls. PendingOutput retains the frozen composition image,
+its layout snapshot and publication/input acknowledgements. Only completion
+returns the image to the renderer and emits those acknowledgements. Physical
+input is drained into an ordered queue while a frame is pending; latency starts
+at its first poll and includes deferred routing. A previous frame's completion
+is excluded from the new transaction's presentation. No extra image copy was
+introduced. Legacy immediate rendering and direct scanout drain pending output;
+firmware control and display-command consumption can still block. The compositor
+still sleeps up to 4 ms between idle ticks, so this is not yet IRQ-driven output.
+
+Production-method regressions cover delayed/immediate/error completion, retained
+image ownership, captured rather than live layout, exactly-once acknowledgements,
+legacy direct-output exclusion, ordered pending input, and overlapping trace
+transactions. The host suite also checks the original synchronous adapters.
+Build: `spark-2/run.SAvkKmQR`; final host suite: `mind/run.CIDRaJpc`.
+The initial run `mind/run.iXFBHZDU` lacked the completion diagnostic required by
+startup admission; the diagnostic is now emitted after completion and tested.
+The intermediate `mind/run.YrzzFZXb` passed cycle 1 but failed cycle 2 after the
+initial Google request reported DnsTimeout. Missing workload-affinity evidence
+masked this cause in its final error. Its complete remote data was recovered to
+`target/a2000-research/async-compositor-recovered/`; the original SSH-255 report
+is preserved. This failed repeat does not establish two-cycle stability.
+
+Final invocation `run-1793681045065400136-210452` passed both 180 s cycles
+on the final image, including complete traces, stopped animation and completed
+source captures. The local SSH wrapper again returned 255 (`mind/run.ImYqlY1P`),
+while the independently checked remote harness continued and produced two
+successful cycle outcomes and an aggregate `passed: true`. No VM was restarted
+on connection loss. Full terminal evidence is retained in
+`target/a2000-research/async-compositor-complete-recovered/`; the original partial
+report is unchanged. Reproduce with the preceding animation/drag/pinning flags
+and the `async-compositor-complete-fat` ESP.
+
+Active presentations were 958/1018; observed interval p99 was 39.792/39.624 ms.
+GPU timestamp deltas had p99 33.333 ms and maxima 50.000 ms. Browser publications
+were 947/997, with p99 intervals 45.178/48.646 ms and maxima 69.716/232.527 ms.
+Input poll-to-observed-scanout p99 was 61.086/61.566 ms, now including queued
+routing but still excluding host/device arrival and deferred DOM handling.
+These results do not meet stable 60 FPS or low input latency. The recovered
+source image shows the shell and controlled HTTPS document, not a physical
+photograph. Completion-triggered wakeup and remaining synchronous paths are
+still necessary performance work; orderly firmware shutdown remains pending.

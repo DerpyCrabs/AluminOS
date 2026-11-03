@@ -60,6 +60,8 @@ struct NativeSeat {
     routing: crate::browser_input::Seat,
     pending: VecDeque<crate::browser_input::Command>,
     delivery: crate::browser_input::Delivery,
+    deferred_batches:Vec<Vec<aluminos_input::Event>>,
+    deferred_start:Option<u64>,
     #[cfg(feature="test-browser-shell")] editor_snapshot:Option<(u64,u64,u64,u32,u32,u32,u32)>,
 }
 // SAFETY: constructor authenticates fixed foreground homes. The interaction
@@ -159,7 +161,7 @@ impl BrowserOwner {
             #[cfg(feature="test-browser-shell")]
             compositor:AtomicU64::new(0),
             interaction:RefCell::new(aluminos_interaction::Interaction::new()),
-            inputs:spin::Mutex::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default(),#[cfg(feature="test-browser-shell")] editor_snapshot:None}),
+            inputs:spin::Mutex::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default(),deferred_batches:Vec::new(),deferred_start:None,#[cfg(feature="test-browser-shell")] editor_snapshot:None}),
         };
         drop(mask);
         result
@@ -263,14 +265,10 @@ impl BrowserOwner {
         if !published.is_empty() || redraw {
             s.render();
             if let Some((start,true))=input {crate::ux_trace::record(self.host.now_ns(),41,0,start,0);}
-            s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());
-            #[cfg(feature="test-browser-shell")]
-            s.observe_shell_scanout(self.host.now_ns());
-            for (view,revision) in published {
-                crate::ux_trace::record(self.host.now_ns(),if revision==0 {9}else{14},view,revision,0);
-            }
+            s.queue_output(&self.surfaces,self.host,crate::browser_services::FrameSignals {publications:published,input}).unwrap_or_else(|_|self.die());
+        } else if let Some((start,redraw))=input {
+            crate::ux_trace::record(self.host.now_ns(),42,0,start,u64::from(redraw));
         }
-        if let Some((start,redraw))=input {crate::ux_trace::record(self.host.now_ns(),42,0,start,u64::from(redraw));}
         progressed
     }
     pub fn irq_mask(&self) -> IrqMask<'_> {
@@ -348,8 +346,9 @@ impl BrowserOwner {
     fn poll_input(&self)->bool {
         self.assert_state_context();
         let progressed;
+        let ready=self.state(|s|s.poll_pending_output().unwrap_or_else(|_|self.die()));
         #[cfg(feature="test-browser-shell")]
-        let mut frames={let _mask=self.irq_mask();self.shell_frames.lock().take_ready()};
+        let mut frames=if ready {let _mask=self.irq_mask();self.shell_frames.lock().take_ready()} else {Vec::new()};
         let schedule = {
             let _mask=self.irq_mask();
             let mut input=self.inputs.lock();
@@ -373,9 +372,12 @@ impl BrowserOwner {
                     batches.device_boundary();
                     device.poll(256,&mut batches).unwrap_or_else(|_|self.die());
                 }
-                let input_start=if !batches.0.is_empty() {
+                if !batches.0.is_empty() {
                     let input_start=self.host.now_ns();
-                    crate::ux_trace::record(input_start,1,0,0,batches.0.iter().map(|b|b.len()).sum::<usize>() as u64);
+                    if input.deferred_start.is_none() {
+                        crate::ux_trace::record(input_start,1,0,0,batches.0.iter().map(|b|b.len()).sum::<usize>() as u64);
+                        input.deferred_start=Some(input_start);
+                    }
                     #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
                     if !suspended && batches.0.iter().any(|events|!events.is_empty()) {self.host.note_primary_idle_activity();}
                     #[cfg(feature="test-browser-google")]
@@ -388,10 +390,12 @@ impl BrowserOwner {
                             crate::browser_guest::native_failure(format_args!("physical-input ns={stamp} events={events:?}"));
                         }
                     }
-                    Some(input_start)
-                } else {None};
+                }
+                input.deferred_batches.append(&mut batches.0);
+                let input_start=if ready {input.deferred_start.take()} else {None};
+                if ready {batches.0=core::mem::take(&mut input.deferred_batches);}
                 let NativeSeat {routing,pending,..}=&mut *input;
-                progressed=self.state(|s|self.composite_frame(s,
+                progressed=ready && self.state(|s|self.composite_frame(s,
                     #[cfg(feature="test-browser-shell")] &mut frames,
                     |s| {
                         let input_start=input_start?;
