@@ -4,12 +4,17 @@ use crate::nvidia_probe::{Error,RetainedDisplay};
 #[repr(C)]
 struct Memory {id:u64,va:u64,size:u64,cpu:*mut u8}
 #[repr(C)]
+struct Address {id:u64,address:u64}
+#[repr(C)]
 struct Execute {address:u64,bytes:u32,incomplete:u8,no_prefetch:u8}
 #[repr(C)]
 struct Operations {
     allocate:unsafe extern "C" fn(*mut c_void,u64,u64,*mut Memory)->i32,
     free:unsafe extern "C" fn(*mut c_void,u64)->i32,
     execute:unsafe extern "C" fn(*mut c_void,*const Execute,u32)->i32,
+    allocate_va:unsafe extern "C" fn(*mut c_void,u64,u64,u8,u64,*mut Address)->i32,
+    bind_va:unsafe extern "C" fn(*mut c_void,u64,u64,u64,u64,u64)->i32,
+    free_va:unsafe extern "C" fn(*mut c_void,u64)->i32,
 }
 fn status(error:Error)->i32 {
     match error {Error::Host(aluminos_acpi::host::HostError::NoMemory)=>-2,_=>-4}
@@ -41,11 +46,26 @@ unsafe extern "C" fn execute(owner:*mut c_void,execs:*const Execute,count:u32)->
     // SAFETY: trusted Mesa retains immutable command allocations until return.
     match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_submit_commands(&pushes)} {Ok(_)=>0,Err(e)=>status(e)}
 }
+unsafe extern "C" fn allocate_va(owner:*mut c_void,bytes:u64,alignment:u64,kind:u8,fixed:u64,out:*mut Address)->i32 {
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    match gpu.render_allocate_view(bytes,alignment,kind,if fixed==0 {None}else{Some(fixed)}) {
+        Ok((id,address))=>{unsafe {out.write(Address {id,address});}0},Err(e)=>status(e)
+    }
+}
+unsafe extern "C" fn bind_va(owner:*mut c_void,id:u64,offset:u64,bytes:u64,memory:u64,memory_offset:u64)->i32 {
+    // SAFETY: C retains old/new backing and excludes users until callback returns.
+    let binding=if memory==0 {None}else{Some((memory,memory_offset))};
+    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_bind_view(id,offset,bytes,binding)} {Ok(())=>0,Err(e)=>status(e)}
+}
+unsafe extern "C" fn free_va(owner:*mut c_void,id:u64)->i32 {
+    // SAFETY: C unbound the complete view and revoked future submissions.
+    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_free_view(id)} {Ok(())=>0,Err(e)=>status(e)}
+}
 unsafe extern "C" {
     fn aluminos_nvk_memory_qualification(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo)->bool;
 }
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
-    let ops=Operations {allocate,free,execute};
+    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va};
     let info=gpu.render_info().expect("native GPU topology");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA topology=gsp sm={} tpc={} mp-per-tpc={} warps={} gpc={}\n",
         info.sm,info.tpc_count,info.mp_per_tpc,info.max_warps_per_mp,info.gpc_count).as_bytes());

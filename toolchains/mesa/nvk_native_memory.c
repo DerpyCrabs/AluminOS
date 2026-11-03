@@ -12,12 +12,25 @@ struct native_device {
    struct aluminos_nvk_memory_ops callbacks;
    bool lost;
    uint32_t contexts;
+   struct list_head views;
 };
 struct native_memory {
    struct nvkmd_mem base;
    struct nvkmd_va address;
    struct aluminos_nvk_memory allocation;
 };
+struct native_binding {
+   uint64_t offset, size, memory_offset;
+   struct nvkmd_mem *mem;
+};
+struct native_va {
+   struct nvkmd_va base;
+   struct list_head link;
+   uint64_t id;
+   struct native_binding *bindings;
+   size_t count;
+};
+static const struct nvkmd_va_ops address_ops;
 static struct native_device *device(struct nvkmd_dev *d) { return (struct native_device *)d; }
 static struct native_memory *memory(struct nvkmd_mem *m) { return (struct native_memory *)m; }
 static void free_memory(struct nvkmd_mem *m)
@@ -85,6 +98,95 @@ static VkResult allocate_memory(struct nvkmd_dev *dev, struct vk_object_base *lo
    *out = &m->base;
    return VK_SUCCESS;
 }
+static bool valid_bind(struct nvkmd_dev *dev, struct nvkmd_va *va, uint64_t offset,
+                       struct nvkmd_mem *mem, uint64_t at, uint64_t size)
+{
+   if (!va || va->dev != dev || va->ops != &address_ops || !size ||
+       (offset | size | at) & 4095 || offset > va->size_B || size > va->size_B - offset)
+      return false;
+   return !mem || (mem->dev == dev && mem->ops == &memory_ops && at <= mem->size_B && size <= mem->size_B - at);
+}
+static void drop_bindings(struct native_binding *bindings, size_t count)
+{
+   for (size_t i = 0; i < count; i++) nvkmd_mem_unref(bindings[i].mem);
+   free(bindings);
+}
+static int binding_order(const void *a, const void *b)
+{
+   uint64_t x = ((const struct native_binding *)a)->offset, y = ((const struct native_binding *)b)->offset;
+   return (x > y) - (x < y);
+}
+static VkResult replace_binding(struct nvkmd_va *va, uint64_t offset,
+                                struct nvkmd_mem *mem, uint64_t at, uint64_t size)
+{
+   struct native_device *d = device(va->dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (!valid_bind(va->dev, va, offset, mem, at, size)) return VK_ERROR_UNKNOWN;
+   struct native_va *v = (struct native_va *)va;
+   if (v->count > SIZE_MAX / sizeof(struct native_binding) - 2) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   struct native_binding *next = calloc(v->count + 2, sizeof(*next));
+   if (!next) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   size_t count = 0; uint64_t end = offset + size;
+   for (size_t i = 0; i < v->count; i++) {
+      struct native_binding b = v->bindings[i];
+      uint64_t limit = b.offset + b.size;
+      if (limit <= offset || b.offset >= end) { next[count++] = b; continue; }
+      if (b.offset < offset) { next[count] = b; next[count++].size = offset - b.offset; }
+      if (limit > end) {
+         next[count++] = (struct native_binding) { end, limit - end, b.memory_offset + end - b.offset, b.mem };
+      }
+   }
+   if (mem) next[count++] = (struct native_binding) { offset, size, at, mem };
+   qsort(next, count, sizeof(*next), binding_order);
+   for (size_t i = 0; i < count; i++) nvkmd_mem_ref(next[i].mem);
+   VkResult result = d->callbacks.bind_va(d->owner, v->id, offset, size, mem ? memory(mem)->allocation.id : 0, at);
+   if (result != VK_SUCCESS) {
+      drop_bindings(next, count);
+      /* A failed native page-table update may be partial; its owner retains
+       * backing and stops admission until teardown/reset. */
+      d->lost = true; return VK_ERROR_DEVICE_LOST;
+   }
+   /* The callback drained the VM and invalidated its PDB before old refs drop. */
+   drop_bindings(v->bindings, v->count); v->bindings = next; v->count = count;
+   return VK_SUCCESS;
+}
+static VkResult bind_address(struct nvkmd_va *va, struct vk_object_base *log, uint64_t offset,
+                             struct nvkmd_mem *mem, uint64_t at, uint64_t size)
+{ return mem ? replace_binding(va, offset, mem, at, size) : VK_ERROR_UNKNOWN; }
+static VkResult unbind_address(struct nvkmd_va *va, struct vk_object_base *log, uint64_t offset, uint64_t size)
+{ return replace_binding(va, offset, NULL, 0, size); }
+static void free_address(struct nvkmd_va *va)
+{
+   struct native_va *v = (struct native_va *)va; struct native_device *d = device(va->dev);
+   if (d->callbacks.bind_va(d->owner, v->id, 0, va->size_B, 0, 0) != VK_SUCCESS) d->lost = true;
+   if (d->callbacks.free_va(d->owner, v->id) != VK_SUCCESS) d->lost = true;
+   /* On failure the poisoned native owner quarantines backing through reset. */
+   list_del(&v->link); drop_bindings(v->bindings, v->count); free(v);
+}
+static const struct nvkmd_va_ops address_ops = { .free = free_address, .bind_mem = bind_address, .unbind = unbind_address };
+static VkResult allocate_address(struct nvkmd_dev *dev, struct vk_object_base *log, enum nvkmd_va_flags flags,
+                                 uint8_t kind, uint64_t size, uint64_t alignment, uint64_t fixed, struct nvkmd_va **out)
+{
+   *out = NULL; struct native_device *d = device(dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (flags & ~(NVKMD_VA_GART | NVKMD_VA_ALLOC_FIXED) || kind > 6) return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (!size || size > UINT64_MAX - 4095 || (alignment && (alignment & (alignment - 1)))) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   size = (size + 4095) & ~UINT64_C(4095); if (alignment < 4096) alignment = 4096;
+   if ((flags & NVKMD_VA_ALLOC_FIXED) && (fixed < dev->va_start || fixed % alignment || fixed >= dev->va_end || size > dev->va_end - fixed))
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   struct native_va *v = calloc(1, sizeof(*v)); if (!v) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   struct aluminos_nvk_va allocation = {0};
+   VkResult result = d->callbacks.allocate_va(d->owner, size, alignment, kind, flags & NVKMD_VA_ALLOC_FIXED ? fixed : 0, &allocation);
+   if (result != VK_SUCCESS) { free(v); return result; }
+   if (!allocation.id || allocation.address < dev->va_start || allocation.address % alignment || allocation.address >= dev->va_end ||
+       size > dev->va_end - allocation.address || ((flags & NVKMD_VA_ALLOC_FIXED) && allocation.address != fixed)) {
+      d->callbacks.free_va(d->owner, allocation.id); free(v); d->lost = true; return VK_ERROR_DEVICE_LOST;
+   }
+   v->id = allocation.id;
+   v->base = (struct nvkmd_va) { .ops = &address_ops, .dev = dev, .flags = flags, .pte_kind = kind, .addr = allocation.address, .size_B = size };
+   list_addtail(&v->link, &d->views); *out = &v->base; return VK_SUCCESS;
+}
+
 /* The first native queue is synchronous: exec returns after the GR fence and
  * FIFO drain. No pending CPU batch is hidden behind flush/sync. */
 static VkResult context_sync(struct nvkmd_ctx *ctx, struct vk_object_base *log)
@@ -120,7 +222,48 @@ static VkResult context_signal(struct nvkmd_ctx *ctx, struct vk_object_base *log
 }
 static VkResult context_bind(struct nvkmd_ctx *ctx, struct vk_object_base *log,
                              uint32_t count, const struct nvkmd_ctx_bind *binds)
-{ return count ? VK_ERROR_FEATURE_NOT_PRESENT : context_sync(ctx, log); }
+{
+   struct native_device *d = device(ctx->dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (count && !binds) return VK_ERROR_UNKNOWN;
+   for (uint32_t i = 0; i < count; i++) {
+      const struct nvkmd_ctx_bind *b = &binds[i];
+      if ((b->op != NVKMD_BIND_OP_BIND && b->op != NVKMD_BIND_OP_UNBIND) ||
+          (b->op == NVKMD_BIND_OP_BIND && !b->mem) ||
+          !valid_bind(ctx->dev, b->va, b->va_offset_B, b->op == NVKMD_BIND_OP_BIND ? b->mem : NULL,
+                      b->op == NVKMD_BIND_OP_BIND ? b->mem_offset_B : 0, b->range_B)) return VK_ERROR_UNKNOWN;
+   }
+   for (uint32_t i = 0; i < count; i++) {
+      const struct nvkmd_ctx_bind *b = &binds[i];
+      VkResult result = replace_binding(b->va, b->va_offset_B, b->op == NVKMD_BIND_OP_BIND ? b->mem : NULL,
+                                        b->op == NVKMD_BIND_OP_BIND ? b->mem_offset_B : 0, b->range_B);
+      if (result != VK_SUCCESS) {
+         /* Do not permit execution after an incompletely applied bind batch. */
+         if (i) { d->lost = true; return VK_ERROR_DEVICE_LOST; }
+         return result;
+      }
+   }
+   return VK_SUCCESS;
+}
+struct native_references {
+   struct nvkmd_mem **items, *local[510];
+   size_t count, capacity;
+};
+/* Takes one owned reference, including when allocation fails. Most submissions
+ * stay on the stack; a command crossing many aliases grows only this metadata. */
+static bool add_reference(struct native_references *refs, struct nvkmd_mem *mem)
+{
+   if (refs->count == refs->capacity) {
+      if (refs->capacity > SIZE_MAX / sizeof(*refs->items) / 2) { nvkmd_mem_unref(mem); return false; }
+      size_t capacity = refs->capacity * 2;
+      struct nvkmd_mem **items = malloc(capacity * sizeof(*items));
+      if (!items) { nvkmd_mem_unref(mem); return false; }
+      memcpy(items, refs->items, refs->count * sizeof(*items));
+      if (refs->items != refs->local) free(refs->items);
+      refs->items = items; refs->capacity = capacity;
+   }
+   refs->items[refs->count++] = mem; return true;
+}
 static VkResult context_exec(struct nvkmd_ctx *ctx, struct vk_object_base *log,
                              uint32_t count, const struct nvkmd_ctx_exec *execs)
 {
@@ -129,8 +272,8 @@ static VkResult context_exec(struct nvkmd_ctx *ctx, struct vk_object_base *log,
    if (!count) return VK_SUCCESS;
    if (!execs || count > 510 || execs[count - 1].incomplete) return VK_ERROR_UNKNOWN;
    struct aluminos_nvk_exec pushes[510];
-   struct nvkmd_mem *references[510];
-   uint32_t acquired = 0;
+   struct native_references references = { .count = 0, .capacity = 510 };
+   references.items = references.local;
    VkResult result = VK_ERROR_UNKNOWN;
    /* Check the whole batch before calling the hardware owner. References stay
     * live across submission and are released only after completion or failure. */
@@ -141,16 +284,36 @@ static VkResult context_exec(struct nvkmd_ctx *ctx, struct vk_object_base *log,
          goto finish;
       uint64_t offset;
       struct nvkmd_mem *m = nvkmd_dev_lookup_mem_by_va(ctx->dev, e->addr, &offset);
-      if (!m) goto finish;
-      references[acquired++] = m;
-      if (e->size_B > m->size_B - offset) goto finish;
+      if (m) {
+         if (!add_reference(&references, m)) { result = VK_ERROR_OUT_OF_HOST_MEMORY; goto finish; }
+         if (e->size_B > m->size_B - offset) goto finish;
+      } else {
+         bool covered = false;
+         list_for_each_entry(struct native_va, v, &d->views, link) {
+            if (v->base.pte_kind || e->addr < v->base.addr || e->addr - v->base.addr >= v->base.size_B) continue;
+            uint64_t cursor = e->addr - v->base.addr;
+            if (e->size_B > v->base.size_B - cursor) break;
+            uint64_t end = cursor + e->size_B;
+            for (size_t j = 0; j < v->count; j++) {
+               const struct native_binding *b = &v->bindings[j];
+               if (b->offset + b->size <= cursor) continue;
+               if (b->offset > cursor) break;
+               if (!add_reference(&references, nvkmd_mem_ref(b->mem))) { result = VK_ERROR_OUT_OF_HOST_MEMORY; goto finish; }
+               cursor = end < b->offset + b->size ? end : b->offset + b->size;
+               if (cursor == end) { covered = true; break; }
+            }
+            break;
+         }
+         if (!covered) goto finish;
+      }
       pushes[i] = (struct aluminos_nvk_exec) { .address = e->addr, .bytes = e->size_B,
                                               .incomplete = e->incomplete, .no_prefetch = e->no_prefetch };
    }
    result = d->callbacks.execute(d->owner, pushes, count);
    if (result == VK_ERROR_DEVICE_LOST) d->lost = true;
 finish:
-   for (uint32_t i = 0; i < acquired; i++) nvkmd_mem_unref(references[i]);
+   for (size_t i = 0; i < references.count; i++) nvkmd_mem_unref(references.items[i]);
+   if (references.items != references.local) free(references.items);
    return result;
 }
 static void context_destroy(struct nvkmd_ctx *ctx)
@@ -167,7 +330,7 @@ static VkResult create_context(struct nvkmd_dev *dev, struct vk_object_base *log
 {
    *out = NULL;
    if (device(dev)->lost) return VK_ERROR_DEVICE_LOST;
-   if (!engines || (engines & ~(NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE | NVKMD_ENGINE_COPY))) return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (!engines || (engines & ~(NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE | NVKMD_ENGINE_COPY | NVKMD_ENGINE_BIND))) return VK_ERROR_FEATURE_NOT_PRESENT;
    struct nvkmd_ctx *ctx = calloc(1, sizeof(*ctx));
    if (!ctx) return VK_ERROR_OUT_OF_HOST_MEMORY;
    ctx->ops = &context_ops; ctx->dev = dev;
@@ -175,10 +338,10 @@ static VkResult create_context(struct nvkmd_dev *dev, struct vk_object_base *log
 }
 static void destroy_device(struct nvkmd_dev *dev)
 {
-   assert(list_is_empty(&dev->mems) && device(dev)->contexts == 0);
+   assert(list_is_empty(&dev->mems) && list_is_empty(&device(dev)->views) && device(dev)->contexts == 0);
    simple_mtx_destroy(&dev->mems_mutex); free(device(dev));
 }
-static const struct nvkmd_dev_ops device_ops = { .destroy = destroy_device, .alloc_mem = allocate_memory, .create_ctx = create_context };
+static const struct nvkmd_dev_ops device_ops = { .destroy = destroy_device, .alloc_mem = allocate_memory, .alloc_va = allocate_address, .create_ctx = create_context };
 struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_nvk_memory_ops *ops, const struct aluminos_nvk_render_info *info)
 {
    if (!info || !info->sm || info->sm > UINT8_MAX || !info->tpc_count || info->tpc_count > UINT16_MAX ||
@@ -190,7 +353,7 @@ struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_
       return NULL;
    for (unsigned i = 0; i < 6; i++)
       if (id->classes[i] > UINT16_MAX) return NULL;
-   if (!owner || !ops || !ops->allocate || !ops->free || !ops->execute) return NULL;
+   if (!owner || !ops || !ops->allocate || !ops->free || !ops->execute || !ops->allocate_va || !ops->bind_va || !ops->free_va) return NULL;
    struct native_device *d = calloc(1, sizeof(*d));
    if (!d) return NULL;
    d->owner = owner; d->callbacks = *ops;
@@ -220,8 +383,73 @@ struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_
    memcpy(d->physical.dev_info.device_name, info->name, sizeof(info->name));
    static const struct vk_sync_type *const sync_types[] = { &aluminos_nvk_sync_type, NULL };
    d->physical.sync_types = sync_types;
-   list_inithead(&d->base.mems); simple_mtx_init(&d->base.mems_mutex, mtx_plain);
+   list_inithead(&d->views); list_inithead(&d->base.mems); simple_mtx_init(&d->base.mems_mutex, mtx_plain);
    return &d->base;
+}
+
+static bool alias_copy(struct nvkmd_ctx *ctx, struct nvkmd_mem *commands,
+                       uint64_t command_address, uint64_t source, uint32_t expected)
+{
+   volatile uint32_t *words = commands->map;
+   uint64_t destination = commands->va->addr + 512;
+   words[0] = 0x20088100; words[1] = source >> 32; words[2] = source;
+   words[3] = destination >> 32; words[4] = destination;
+   words[5] = 4; words[6] = 4; words[7] = 4; words[8] = 1;
+   words[9] = 0x200180c0; words[10] = 0x386;
+   words[128] = 0xa5a5a5a5;
+   struct nvkmd_ctx_exec exec = { .addr = command_address, .size_B = 44 };
+   return nvkmd_ctx_exec(ctx, NULL, 1, &exec) == VK_SUCCESS && words[128] == expected;
+}
+static bool qualify_addresses(struct nvkmd_dev *dev, struct nvkmd_ctx *ctx)
+{
+   struct nvkmd_mem *a = NULL, *b = NULL, *commands = NULL;
+   struct nvkmd_va *va = NULL; struct nvkmd_ctx *bind = NULL; bool ok = false;
+   enum nvkmd_mem_flags flags = NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP | NVKMD_MEM_COHERENT;
+   if (nvkmd_dev_alloc_mapped_mem(dev, NULL, 8192, 4096, flags, NVKMD_MEM_MAP_RDWR, &a) != VK_SUCCESS ||
+       nvkmd_dev_alloc_mapped_mem(dev, NULL, 4096, 4096, flags, NVKMD_MEM_MAP_RDWR, &b) != VK_SUCCESS ||
+       nvkmd_dev_alloc_mapped_mem(dev, NULL, 4096, 4096, flags, NVKMD_MEM_MAP_RDWR, &commands) != VK_SUCCESS ||
+       nvkmd_dev_alloc_va(dev, NULL, NVKMD_VA_GART, 0, 12288, 65536, 0, &va) != VK_SUCCESS ||
+       nvkmd_dev_create_ctx(dev, NULL, NVKMD_ENGINE_BIND, &bind) != VK_SUCCESS) goto finish;
+   ((volatile uint32_t *)a->map)[0] = 0x11112222;
+   ((volatile uint32_t *)a->map)[1024] = 0x33334444;
+   ((volatile uint32_t *)b->map)[0] = 0x55556666;
+   if (nvkmd_va_bind_mem(va, NULL, 0, a, 0, 8192) != VK_SUCCESS ||
+       nvkmd_va_bind_mem(va, NULL, 8192, commands, 0, 4096) != VK_SUCCESS) goto finish;
+   struct nvkmd_ctx_bind changes[2] = {
+      { .op = NVKMD_BIND_OP_BIND, .va = va, .va_offset_B = 4096, .mem = b, .range_B = 4096 },
+      { .op = NVKMD_BIND_OP_BIND, .va = va, .va_offset_B = 12288, .mem = b, .range_B = 4096 },
+   };
+   if (nvkmd_ctx_bind(bind, NULL, 2, changes) != VK_ERROR_UNKNOWN || a->refcnt != 2 || b->refcnt != 1 ||
+       !alias_copy(ctx, commands, va->addr + 8192, va->addr + 4096, 0x33334444)) goto finish;
+   if (nvkmd_ctx_bind(bind, NULL, 1, changes) != VK_SUCCESS || b->refcnt != 2 ||
+       !alias_copy(ctx, commands, va->addr + 8192, va->addr, 0x11112222) ||
+       !alias_copy(ctx, commands, va->addr + 8192, va->addr + 4096, 0x55556666)) goto finish;
+   changes[0].op = NVKMD_BIND_OP_UNBIND; changes[0].mem = NULL;
+   if (nvkmd_ctx_bind(bind, NULL, 1, changes) != VK_SUCCESS || b->refcnt != 1) goto finish;
+   struct nvkmd_ctx_exec hole = { .addr = va->addr + 4096, .size_B = 4 };
+   if (nvkmd_ctx_exec(ctx, NULL, 1, &hole) != VK_ERROR_UNKNOWN ||
+       nvkmd_va_bind_mem(va, NULL, 4096, a, 4096, 4096) != VK_SUCCESS ||
+       !alias_copy(ctx, commands, va->addr + 8192, va->addr + 4096, 0x33334444)) goto finish;
+   nvkmd_mem_unmap(b, 0); nvkmd_mem_unref(b); b = NULL;
+   uint64_t address = va->addr;
+   nvkmd_va_free(va); va = NULL;
+   if (a->refcnt != 1 || commands->refcnt != 1 ||
+       nvkmd_dev_alloc_va(dev, NULL, NVKMD_VA_GART | NVKMD_VA_ALLOC_FIXED, 0, 12288, 65536, address, &va) != VK_SUCCESS ||
+       va->addr != address || nvkmd_va_bind_mem(va, NULL, 0, a, 4096, 4096) != VK_SUCCESS ||
+       nvkmd_va_bind_mem(va, NULL, 8192, commands, 0, 4096) != VK_SUCCESS) goto finish;
+   /* Drop the caller's memory reference: the VA must retain live GPU backing. */
+   nvkmd_mem_unmap(a, 0); nvkmd_mem_unref(a); a = NULL;
+   if (!alias_copy(ctx, commands, va->addr + 8192, va->addr, 0x33334444)) goto finish;
+   nvkmd_mem_unmap(commands, 0); nvkmd_mem_unref(commands); commands = NULL;
+   nvkmd_va_free(va); va = NULL;
+   ok = !device(dev)->lost && list_is_empty(&dev->mems) && list_is_empty(&device(dev)->views);
+finish:
+   if (va) nvkmd_va_free(va);
+   if (a) { nvkmd_mem_unmap(a, 0); nvkmd_mem_unref(a); }
+   if (b) { nvkmd_mem_unmap(b, 0); nvkmd_mem_unref(b); }
+   if (commands) { nvkmd_mem_unmap(commands, 0); nvkmd_mem_unref(commands); }
+   if (bind) nvkmd_ctx_destroy(bind);
+   return ok;
 }
 
 bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_memory_ops *ops, const struct aluminos_nvk_render_info *info)
@@ -338,6 +566,7 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
       ok &= m->refcnt == 1;
       nvkmd_mem_unref(m);
    }
+   ok &= qualify_addresses(dev, ctx);
    ok &= !device(dev)->lost && list_is_empty(&dev->mems);
    vk_sync_finish(NULL, done); free(done);
    nvkmd_ctx_destroy(ctx);

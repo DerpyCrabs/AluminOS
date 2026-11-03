@@ -170,7 +170,7 @@ class AssignmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'artifact changed'): v.validate_native_esp(esp,root,True)
 
     def test_mesa_runtime_requires_gpu_owner_compiler_tls_and_orderly_completion(self):
-        gpu='AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=verified exec=batch-split-wrap-readback engines=gr-compute-copy va=alias-rebind-reuse sync=binary-timeout-wake-reset shutdown=verified vulkan=false'
+        gpu='AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=verified exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse sync=binary-timeout-wake-reset shutdown=verified vulkan=false'
         compiler='AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false'
         entry='AluminOS: CXX entry=0 constructors=3 tls=256 thread=1 returned=true'
         topology='AluminOS: MESA topology=gsp sm=86 tpc=13 mp-per-tpc=2 warps=48 gpc=3'
