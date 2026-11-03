@@ -565,7 +565,7 @@ def validate_mesa_result(code, serial):
     physical, heap, free, mappable, native_heap, native_free = map(int, memory[0])
     if not (0 < heap <= physical and 0 <= free <= heap and 0 <= mappable <= physical and 0 < native_heap <= physical and 0 <= native_free <= native_heap) or any(x % 1024 for x in (physical, heap, free, mappable, native_heap, native_free)):
         raise RuntimeError('Invalid native VRAM heap sizes')
-    marker = 'AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=offscreen'
+    marker = 'AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=scanout'
     frontend = [line for line in lines if line.startswith('AluminOS: MESA Vulkan physical ')]
     device = re.search(r' device=([0-9a-f]+) ', identity[0]).group(1)
     expected = [f'AluminOS: MESA Vulkan physical generation={i} device={device} heaps=2 types=2 shared=49152 valid=1' for i in range(2)]
@@ -588,6 +588,20 @@ def validate_mesa_result(code, serial):
     for i in range(2):
         if not lines.index(frontend[i]) < lines.index(renders[i]) < lines.index(devices[i]):
             raise RuntimeError('Vulkan render/device lifetime order mismatch')
+    presentations = [line for line in lines if line.startswith('AluminOS: MESA Vulkan present ')]
+    if len(presentations) != 2:
+        raise RuntimeError('Missing Vulkan scanout presentations')
+    previous_stamp = 0
+    for generation, line in enumerate(presentations):
+        match = re.fullmatch(r'AluminOS: MESA Vulkan present generation=(\d+) extent=(\d+)x(\d+) pitch=(\d+) pixels=(\d+) stamp=(\d+) cpu-copy=0 verified=1', line)
+        if not match:
+            raise RuntimeError('Invalid Vulkan scanout verification')
+        gen, width, height, pitch, pixels, stamp = map(int, match.groups())
+        if gen != generation or not (0 < width <= 8192 and 0 < height <= 8192) or pitch < width * 4 or pitch % 64 or pixels != width * height or stamp <= previous_stamp:
+            raise RuntimeError('Invalid Vulkan scanout extent or retirement timestamp')
+        if not lines.index(renders[generation]) < lines.index(line) < lines.index(devices[generation]):
+            raise RuntimeError('Vulkan scanout/device lifetime order mismatch')
+        previous_stamp = stamp
     resources = [line for line in lines if line.startswith('AluminOS: MESA Vulkan resources ')]
     if resources != [f'AluminOS: MESA Vulkan resources generation={i} vram-restored=1' for i in range(2)]:
         raise RuntimeError('Vulkan resources did not restore the native VRAM budget')
@@ -868,6 +882,11 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             failure[command] = qmp.call(command, arguments)
                         except Exception as error:
                             failure[command] = {'error': str(error)}
+                    for register in ['rsp', 'rbp']:
+                        try:
+                            failure['stack-' + register] = qmp.call('human-monitor-command', {'command-line': 'x/32gx $' + register})
+                        except Exception as error:
+                            failure['stack-' + register] = {'error': str(error)}
                     (directory/'failure-state.json').write_text(json.dumps(failure, indent=2))
                     raise RuntimeError('Native A2000 probe timed out')
                 serial = (directory/'serial.log').read_text()
@@ -928,6 +947,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         outcome['success'] = True
         outcome['nak_compute_verified'] = native_probe == 'compute'
         outcome['gpu_rendering_verified'] = native_probe == 'mesa'
+        outcome['gpu_presentation_verified'] = native_probe == 'mesa'
     except Exception as error:
         outcome['error'] = str(error)
         raise
@@ -935,7 +955,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: native NVK Vulkan instance/device lifecycle, timeline64 sync, GPU buffer fill/copy, two optimal-tiled image extents and vertex/fragment pipelines with full pixel readback comparison, and orderly shutdown. See outcome.json for actual success. Vulkan image presentation and browser integration are not tested.\n' if native_probe == 'mesa' else
+            'Acceptance scope: native NVK Vulkan instance/device lifecycle, timeline64 sync, GPU buffer fill/copy, two optimal-tiled image extents and vertex/fragment pipelines with full pixel readback comparison, native display import and two Vulkan frames at the selected monitor mode with hardware retirement timestamps and full scanout pixel verification after presentation, and orderly shutdown. See outcome.json for actual success. Browser integration is not tested.\n' if native_probe == 'mesa' else
             'Acceptance scope: base native DMA/GR lifecycle plus host-compiled NAK exit-only and two store shaders, QMD 3 launch, guarded result verification and final teardown. See outcome.json for actual success; Vulkan rendering and guest-side compilation are not tested by this profile.\n' if native_probe == 'compute' else
             'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions, FPS/input latency and orderly firmware shutdown remain unverified.\n' if native_probe == 'browser' else
             'Acceptance scope: retained Display after prepare returns, independent C797 VASpace/queue with 1026 interleaved completions, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps. Also checks orderly firmware unload, requester reset and DMA backing reclamation; see outcome.json for pass/fail. UI, input and FPS are not tested.\n' if native_probe == 'retained' else

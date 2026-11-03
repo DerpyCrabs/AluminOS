@@ -23,6 +23,10 @@ struct aluminos_nvk_memory {
    uint64_t id, va, size;
    void *cpu;
 };
+struct aluminos_nvk_scanout_info {
+   uint32_t width, height, pitch, format;
+   uint64_t size;
+};
 struct aluminos_nvk_va { uint64_t id, address; };
 struct aluminos_nvk_exec {
    uint64_t address;
@@ -39,7 +43,14 @@ struct aluminos_nvk_memory_ops {
    VkResult (*allocate_vram)(void *, uint64_t, uint64_t, struct aluminos_nvk_memory *);
    VkResult (*sysmem_budget)(void *, uint64_t *, uint64_t *);
    VkResult (*memory_budget)(void *, uint64_t *, uint64_t *);
+   VkResult (*scanout_info)(void *, struct aluminos_nvk_scanout_info *);
+   VkResult (*acquire_scanout)(void *, struct aluminos_nvk_memory *);
+   VkResult (*present_scanout)(void *, uint64_t, uint64_t *);
 };
+struct nvkmd_mem;
+VkResult aluminos_nvk_scanout_info(struct nvkmd_dev *, struct aluminos_nvk_scanout_info *);
+VkResult aluminos_nvk_acquire_scanout(struct nvkmd_dev *, struct nvkmd_mem **);
+VkResult aluminos_nvk_present_scanout(struct nvkmd_mem *, uint64_t *);
 /* Memory portion of nvkmd only; this does not create a Vulkan physical device. */
 struct nvkmd_dev *aluminos_nvk_memory_device(void *, const struct aluminos_nvk_memory_ops *, const struct aluminos_nvk_render_info *);
 /* Physical description outlives every logical device. The borrowed native

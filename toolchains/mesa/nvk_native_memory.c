@@ -26,6 +26,7 @@ struct native_memory {
    struct nvkmd_mem base;
    struct nvkmd_va address;
    struct aluminos_nvk_memory allocation;
+   bool scanout;
 };
 struct native_binding {
    uint64_t offset, size, memory_offset;
@@ -109,6 +110,50 @@ static VkResult allocate_memory(struct nvkmd_dev *dev, struct vk_object_base *lo
    m->base.va = &m->address;
    *out = &m->base;
    return VK_SUCCESS;
+}
+VkResult aluminos_nvk_scanout_info(struct nvkmd_dev *dev, struct aluminos_nvk_scanout_info *out)
+{
+   struct native_device *d = device(dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (!d->callbacks.scanout_info) return VK_ERROR_FEATURE_NOT_PRESENT;
+   return d->callbacks.scanout_info(d->owner, out);
+}
+VkResult aluminos_nvk_acquire_scanout(struct nvkmd_dev *dev, struct nvkmd_mem **out)
+{
+   struct native_device *d = device(dev);
+   *out = NULL;
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (!d->callbacks.acquire_scanout) return VK_ERROR_FEATURE_NOT_PRESENT;
+   struct native_memory *m = calloc(1, sizeof(*m));
+   if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   VkResult result = d->callbacks.acquire_scanout(d->owner, &m->allocation);
+   if (result != VK_SUCCESS) { free(m); return result; }
+   if (!m->allocation.id || !m->allocation.va || !m->allocation.size || m->allocation.cpu ||
+       ((m->allocation.va | m->allocation.size) & 4095)) {
+      d->callbacks.free(d->owner, m->allocation.id);
+      free(m); d->lost = true; return VK_ERROR_DEVICE_LOST;
+   }
+   nvkmd_mem_init(dev, &m->base, &memory_ops, NVKMD_MEM_VRAM, m->allocation.size, 4096);
+   m->address = (struct nvkmd_va) { .dev = dev, .addr = m->allocation.va, .size_B = m->allocation.size };
+   m->base.va = &m->address;
+   m->scanout = true;
+   // Unlike ops->alloc_mem, this native import bypasses nvkmd_dev_alloc_mem.
+   // Publish it in the same device registry used by VA lookup and final unref.
+   simple_mtx_lock(&dev->mems_mutex);
+   list_addtail(&m->base.link, &dev->mems);
+   simple_mtx_unlock(&dev->mems_mutex);
+   *out = &m->base;
+   return VK_SUCCESS;
+}
+VkResult aluminos_nvk_present_scanout(struct nvkmd_mem *mem, uint64_t *stamp)
+{
+   struct native_device *d = device(mem->dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (mem->ops != &memory_ops || !memory(mem)->scanout || !d->callbacks.present_scanout)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result = d->callbacks.present_scanout(d->owner, memory(mem)->allocation.id, stamp);
+   if (result == VK_ERROR_DEVICE_LOST) d->lost = true;
+   return result;
 }
 static bool valid_bind(struct nvkmd_dev *dev, struct nvkmd_va *va, uint64_t offset,
                        struct nvkmd_mem *mem, uint64_t at, uint64_t size)
@@ -769,6 +814,21 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
    }
    ok &= qualify_addresses(dev, ctx);
    ok &= qualify_vram(dev, ctx);
+   for (unsigned i = 0; i < 2 && ok; i++) {
+      struct nvkmd_mem *scanout = NULL;
+      if (aluminos_nvk_acquire_scanout(dev, &scanout) != VK_SUCCESS) { ok = false; break; }
+      uint64_t va = scanout->va->addr, offset = UINT64_MAX;
+      struct nvkmd_mem *found = nvkmd_dev_lookup_mem_by_va(dev, va + 128, &offset);
+      ok &= found == scanout && offset == 128 && scanout->refcnt == 2;
+      if (found) nvkmd_mem_unref(found);
+      void *map = NULL;
+      ok &= nvkmd_mem_map(scanout, NULL, NVKMD_MEM_MAP_RD, NULL, &map) == VK_ERROR_MEMORY_MAP_FAILED;
+      ok &= scanout->map_cnt == 0 && scanout->refcnt == 1;
+      nvkmd_mem_unref(scanout);
+      found = nvkmd_dev_lookup_mem_by_va(dev, va, &offset);
+      ok &= found == NULL && list_is_empty(&dev->mems);
+      if (found) nvkmd_mem_unref(found);
+   }
    ok &= !device(dev)->lost && list_is_empty(&dev->mems);
    vk_sync_finish(NULL, done); free(done);
    nvkmd_ctx_destroy(ctx);

@@ -120,14 +120,22 @@ impl View {
  fn poll_commit(&mut self)->Result<bool,()>{self.polls+=1;if self.fail {Err(())}else{Ok(self.polls>=self.ready)}}
 }
 '''+owned+r'''
-struct RetainedDisplay {presentation:Option<PendingPresentation>,copy:Copy,control:Control,view:View}
+struct RetainedDisplay {render_lease:bool,presentation:Option<PendingPresentation>,copy:Copy,control:Control,view:View}
 impl RetainedDisplay {
+ fn render_scanout_acquired(&self)->bool{self.render_lease}
  fn primary<T>(&mut self,run:impl FnOnce(&mut View)->T)->T{run(&mut self.view)}
 '''+methods+r'''
 }
-fn fresh()->RetainedDisplay{RetainedDisplay {presentation:None,copy:Copy{device:(),host:()},
+fn fresh()->RetainedDisplay{RetainedDisplay {render_lease:false,presentation:None,copy:Copy{device:(),host:()},
  control:Control::default(),view:View{polls:0,ready:3,fail:false,begin_fail:false,begins:0}}}
 fn main(){
+ let mut d=fresh();d.render_lease=true;
+ assert_eq!(d.begin_present(image(),&[()]),Err(Error::Device));
+ assert_eq!(d.begin_present(image(),&[]),Err(Error::Device));
+ assert_eq!(d.present_image(image(),&[()]),Err(Error::Device));
+ assert_eq!((d.view.begins,d.control.active,d.control.finishes),(0,0,0));
+ assert!(d.presentation.is_none());
+ d.render_lease=false;assert_eq!(d.present_image(image(),&[()]),Ok(Presentation{copied_bytes:4096}));
  let mut d=fresh();assert_eq!(d.poll_present(),Err(Error::Device));
  assert_eq!(d.begin_present(image(),&[()]),Ok(PresentProgress::Pending));
  assert_eq!(d.view.polls,0);assert_eq!(d.control.finishes,0);

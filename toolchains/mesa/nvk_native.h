@@ -3,6 +3,18 @@
 #define ALUMINOS_NVK_NATIVE_H
 #include "vk_instance.h"
 #include "nvk_native_memory.h"
+/* Native display import. Caller completes GPU writes before present, excludes
+ * subsequent writes until release/reacquire, and completes reads before release.
+ * Presentation completion retires the previous display surface. */
+struct aluminos_nvk_scanout {
+   struct aluminos_nvk_scanout_info info;
+   VkBuffer buffer;
+   VkDeviceMemory memory;
+};
+VkResult aluminos_nvk_present_info(VkDevice, struct aluminos_nvk_scanout_info *);
+VkResult aluminos_nvk_present_acquire(VkDevice, struct aluminos_nvk_scanout *);
+VkResult aluminos_nvk_present(VkDevice, const struct aluminos_nvk_scanout *, uint64_t *);
+void aluminos_nvk_present_release(VkDevice, struct aluminos_nvk_scanout *);
 /* Supplied by the native GPU owner. No implicit device enumeration or fallback. */
 VkResult aluminos_nvk_enumerate(struct vk_instance *instance);
 uint64_t aluminos_nvk_sysmem(struct vk_instance *, bool available);

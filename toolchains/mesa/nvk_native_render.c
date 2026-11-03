@@ -20,13 +20,18 @@ static VkResult allocate_for(struct vk_device_dispatch_table *vk, VkDevice devic
    return VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
-bool aluminos_nvk_render_qualification(VkDevice device, VkQueue queue,
+static bool render_qualification(VkDevice device, VkQueue queue,
                                       const VkPhysicalDeviceMemoryProperties *heaps,
-                                      unsigned generation)
+                                      unsigned generation, bool display)
 {
    struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
-   const uint32_t width = 64 + 32 * generation, height = 64;
-   const uint64_t bytes = (uint64_t)width * height * 4;
+   struct aluminos_nvk_scanout target = {0};
+   struct aluminos_nvk_scanout_info mode = {0};
+   if (display && aluminos_nvk_present_info(device, &mode) != VK_SUCCESS) return false;
+   const uint32_t width = display ? mode.width : 64 + 32 * generation, height = display ? mode.height : 64;
+   const uint32_t pitch = display ? mode.pitch : width * 4;
+   const uint64_t bytes = display ? mode.size : (uint64_t)pitch * height;
+   uint64_t stamp = 0;
    VkImage image = VK_NULL_HANDLE;
    VkImageView view = VK_NULL_HANDLE;
    VkDeviceMemory image_memory = VK_NULL_HANDLE, host_memory = VK_NULL_HANDLE;
@@ -48,12 +53,18 @@ bool aluminos_nvk_render_qualification(VkDevice device, VkQueue queue,
    NEED(CreateFramebuffer); NEED(DestroyFramebuffer); NEED(CreateShaderModule); NEED(DestroyShaderModule);
    NEED(CreatePipelineLayout); NEED(DestroyPipelineLayout); NEED(CreateGraphicsPipelines); NEED(DestroyPipeline);
    NEED(CmdBeginRenderPass); NEED(CmdEndRenderPass); NEED(CmdBindPipeline); NEED(CmdPushConstants); NEED(CmdDraw);
-   NEED(CmdCopyImageToBuffer);
+   NEED(CmdCopyImageToBuffer); NEED(ResetCommandBuffer); NEED(ResetFences); NEED(CmdCopyBuffer);
 #undef NEED
 #define CHECK(call) do { result = (call); if (result != VK_SUCCESS) { fprintf(stderr, "NVK render " #call " failed: %d\n", result); goto finish; } } while (0)
-   fprintf(stderr, "NVK render: resources %ux%u\n", width, height);
+   if (display) {
+      CHECK(aluminos_nvk_present_acquire(device, &target));
+      if (memcmp(&target.info, &mode, sizeof(mode)) != 0) goto finish;
+      void *forbidden = NULL;
+      if (vk->MapMemory(device, target.memory, 0, bytes, 0, &forbidden) != VK_ERROR_MEMORY_MAP_FAILED) goto finish;
+   }
+   fprintf(stderr, "NVK render: resources %ux%u display=%u\n", width, height, display);
    VkImageCreateInfo image_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-      .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .imageType = VK_IMAGE_TYPE_2D, .format = display ? mode.format : VK_FORMAT_R8G8B8A8_UNORM,
       .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
       .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -132,7 +143,8 @@ bool aluminos_nvk_render_qualification(VkDevice device, VkQueue queue,
       .pColorBlendState = &blend, .layout = layout, .renderPass = pass };
    fprintf(stderr, "NVK render: graphics pipeline\n");
    CHECK(vk->CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &pipeline));
-   VkCommandPoolCreateInfo pool_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = 0 };
+   VkCommandPoolCreateInfo pool_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = 0 };
    CHECK(vk->CreateCommandPool(device, &pool_info, NULL, &pool));
    VkCommandBufferAllocateInfo command_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
       .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
@@ -149,11 +161,12 @@ bool aluminos_nvk_render_qualification(VkDevice device, VkQueue queue,
    vk->CmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rgba), rgba);
    vk->CmdDraw(cmd, 3, 1, 0, 0);
    vk->CmdEndRenderPass(cmd);
-   VkBufferImageCopy region = { .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {width, height, 1} };
-   vk->CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
+   VkBufferImageCopy region = { .bufferRowLength = pitch / 4, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {width, height, 1} };
+   vk->CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, display ? target.buffer : readback, 1, &region);
    VkMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
-   vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+      .dstAccessMask = display ? VK_ACCESS_MEMORY_READ_BIT : VK_ACCESS_HOST_READ_BIT };
+   vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, display ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
    CHECK(vk->EndCommandBuffer(cmd));
    VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
    CHECK(vk->CreateFence(device, &fence_info, NULL, &fence));
@@ -161,16 +174,43 @@ bool aluminos_nvk_render_qualification(VkDevice device, VkQueue queue,
    fprintf(stderr, "NVK render: submit\n");
    CHECK(vk->QueueSubmit(queue, 1, &submit, fence));
    CHECK(vk->WaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(2000000000)));
+   fprintf(stderr, "NVK render: GPU completed display=%u\n", display);
+   if (display) {
+      // Normal presentation ends here: optimal image -> display-owned VRAM,
+      // completion -> UPDATE. No host access to pixel data is involved.
+      CHECK(aluminos_nvk_present(device, &target, &stamp));
+      fprintf(stderr, "NVK render: presented stamp=%llu\n", (unsigned long long)stamp);
+      if (!stamp) goto finish;
+      // Independent diagnostic readback AFTER the hardware presentation. Read
+      // the actual scanout buffer, not the original render image.
+      fprintf(stderr, "NVK render: reset for readback\n");
+      CHECK(vk->ResetCommandBuffer(cmd, 0));
+      CHECK(vk->ResetFences(device, 1, &fence));
+      CHECK(vk->BeginCommandBuffer(cmd, &begin));
+      barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+      vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+         0, 1, &barrier, 0, NULL, 0, NULL);
+      VkBufferCopy copy = { .size = bytes };
+      vk->CmdCopyBuffer(cmd, target.buffer, readback, 1, &copy);
+      barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+      vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+         0, 1, &barrier, 0, NULL, 0, NULL);
+      CHECK(vk->EndCommandBuffer(cmd));
+      fprintf(stderr, "NVK render: readback submit\n");
+      CHECK(vk->QueueSubmit(queue, 1, &submit, fence));
+      CHECK(vk->WaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(2000000000)));
+   }
    ok = true;
    for (uint32_t y = 0; y < height && ok; y++) for (uint32_t x = 0; x < width; x++) {
-      /* Pixel centers in doubled coordinates, exact half-space coverage. The
-       * chosen extents put no sample exactly on the slanted triangle edges. */
-      int64_t px = 2 * x + 1, py = 2 * y + 1;
-      int64_t ax = width / 4, bx = 7 * width / 4, cx = width, ay = height / 4, cy = 7 * height / 4;
-      bool inside = py > ay && (cx - bx) * (py - ay) - (cy - ay) * (px - bx) > 0 &&
-                    (ax - cx) * (py - cy) - (ay - cy) * (px - cx) > 0;
-      const uint8_t expected[4] = { inside && generation == 0 ? 255 : 0, inside && generation != 0 ? 255 : 0, 0, 255 };
-      const volatile uint8_t *pixel = (volatile uint8_t *)mapped + ((uint64_t)y * width + x) * 4;
+      // Exact eighth-pixel coordinates, including non-multiple-of-eight
+      // monitor extents. Top and left edges are inclusive; right is exclusive.
+      int64_t px = 8 * x + 4, py = 8 * y + 4;
+      int64_t ax = width, bx = 7 * width, cx = 4 * width, ay = height, cy = 7 * height;
+      bool inside = py >= ay && (cx - bx) * (py - ay) - (cy - ay) * (px - bx) > 0 &&
+                    (ax - cx) * (py - cy) - (ay - cy) * (px - cx) >= 0;
+      uint8_t expected[4] = { inside && generation == 0 ? 255 : 0, inside && generation != 0 ? 255 : 0, 0, 255 };
+      if (display) { uint8_t r = expected[0]; expected[0] = expected[2]; expected[2] = r; }
+      const volatile uint8_t *pixel = (volatile uint8_t *)mapped + (uint64_t)y * pitch + x * 4;
       for (unsigned c = 0; c < 4; c++) if (pixel[c] != expected[c]) {
          fprintf(stderr, "NVK render mismatch x=%u y=%u channel=%u expected=%u observed=%u\n", x, y, c, expected[c], pixel[c]);
          ok = false; break;
@@ -191,7 +231,18 @@ finish:
    if (mapped) vk->UnmapMemory(device, host_memory);
    if (readback) vk->DestroyBuffer(device, readback, NULL);
    if (host_memory) vk->FreeMemory(device, host_memory, NULL);
-   fprintf(stderr, "AluminOS: MESA Vulkan render generation=%u extent=%ux%u pixels=%u verified=%u\n", generation, width, height, width * height, ok);
+   aluminos_nvk_present_release(device, &target);
+   if (display)
+      fprintf(stderr, "AluminOS: MESA Vulkan present generation=%u extent=%ux%u pitch=%u pixels=%u stamp=%llu cpu-copy=0 verified=%u\n",
+              generation, width, height, pitch, width * height, (unsigned long long)stamp, ok);
+   else fprintf(stderr, "AluminOS: MESA Vulkan render generation=%u extent=%ux%u pixels=%u verified=%u\n", generation, width, height, width * height, ok);
    return ok;
 #undef CHECK
+}
+
+bool aluminos_nvk_render_qualification(VkDevice device, VkQueue queue,
+                                      const VkPhysicalDeviceMemoryProperties *heaps, unsigned generation)
+{
+   return render_qualification(device, queue, heaps, generation, false) &&
+          render_qualification(device, queue, heaps, generation, true);
 }

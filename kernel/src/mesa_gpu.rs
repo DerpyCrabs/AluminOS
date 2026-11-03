@@ -4,6 +4,8 @@ use crate::nvidia_probe::{Error,RetainedDisplay};
 #[repr(C)]
 struct Memory {id:u64,va:u64,size:u64,cpu:*mut u8}
 #[repr(C)]
+struct ScanoutInfo {width:u32,height:u32,pitch:u32,format:u32,size:u64}
+#[repr(C)]
 struct Address {id:u64,address:u64}
 #[repr(C)]
 struct Execute {address:u64,bytes:u32,incomplete:u8,no_prefetch:u8}
@@ -18,6 +20,9 @@ struct Operations {
     allocate_vram:unsafe extern "C" fn(*mut c_void,u64,u64,*mut Memory)->i32,
     sysmem_budget:unsafe extern "C" fn(*mut c_void,*mut u64,*mut u64)->i32,
     memory_budget:unsafe extern "C" fn(*mut c_void,*mut u64,*mut u64)->i32,
+    scanout_info:unsafe extern "C" fn(*mut c_void,*mut ScanoutInfo)->i32,
+    acquire_scanout:unsafe extern "C" fn(*mut c_void,*mut Memory)->i32,
+    present_scanout:unsafe extern "C" fn(*mut c_void,u64,*mut u64)->i32,
 }
 fn status(error:Error)->i32 {
     match error {Error::Host(aluminos_acpi::host::HostError::NoMemory)=>-2,_=>-4}
@@ -52,6 +57,28 @@ unsafe extern "C" fn sysmem_budget(owner:*mut c_void,total:*mut u64,available:*m
 unsafe extern "C" fn memory_budget(owner:*mut c_void,total:*mut u64,available:*mut u64)->i32 {
     match unsafe {(&*owner.cast::<RetainedDisplay>()).render_vram_capacity()} {
         Ok((size,free))=>{unsafe {total.write(size);available.write(free);}0},Err(e)=>status(e),
+    }
+}
+unsafe extern "C" fn scanout_info(owner:*mut c_void,out:*mut ScanoutInfo)->i32 {
+    match unsafe {(&*owner.cast::<RetainedDisplay>()).render_scanout_surface()} {
+        Ok(s)=>{unsafe {out.write(ScanoutInfo {width:s.width,height:s.height,pitch:s.pitch,
+            // C67E A8R8G8B8 (0xcf): BGRA bytes, Vulkan B8G8R8A8_UNORM.
+            format:44,size:s.bytes as u64});}0},Err(e)=>status(e),
+    }
+}
+unsafe extern "C" fn acquire_scanout(owner:*mut c_void,out:*mut Memory)->i32 {
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let surface=match gpu.render_scanout_surface() {Ok(s)=>s,Err(e)=>return status(e)};
+    match gpu.render_acquire_scanout() {
+        Ok((id,va))=>{unsafe {out.write(Memory {id,va,size:surface.bytes as u64,cpu:core::ptr::null_mut()});}0},
+        Err(e)=>status(e),
+    }
+}
+unsafe extern "C" fn present_scanout(owner:*mut c_void,id:u64,stamp:*mut u64)->i32 {
+    // SAFETY: native presentation retains the allocation and the Vulkan caller
+    // has completed rendering and excludes further writes until reacquisition.
+    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_present_scanout(id)} {
+        Ok(value)=>{unsafe {stamp.write(value);}0},Err(e)=>status(e),
     }
 }
 unsafe extern "C" fn execute(owner:*mut c_void,execs:*const Execute,count:u32)->i32 {
@@ -121,7 +148,7 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         stamp=next;
     }
     crate::cxx_guest::output(b"AluminOS: MESA scanout-import=exclusive alias-retained cancel-recreate=verified flip-retire=verified cpu-map=false\n");
-    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget};
+    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout};
     let info=gpu.render_info().expect("native GPU topology");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA topology=gsp sm={} tpc={} mp-per-tpc={} warps={} gpc={}\n",
         info.sm,info.tpc_count,info.mp_per_tpc,info.max_warps_per_mp,info.gpc_count).as_bytes());
