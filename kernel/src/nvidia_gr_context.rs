@@ -58,6 +58,38 @@ impl Context {
     pub(super) fn allocate_va(&mut self,bytes:u64,alignment:u64,bounds:core::ops::Range<u64>,fixed:Option<u64>)->Result<crate::nvidia_gpu_va::Lease,Error> {
         self.addresses.allocate(bytes,alignment,bounds,fixed).map_err(|_|HostError::NoMemory.into())
     }
+    /// Caller drains this VM, retains backing, and keeps it stopped on any
+    /// failure or until the following TLB invalidation has completed.
+    pub(super) unsafe fn set_ram_binding(&mut self,lease:&crate::nvidia_gpu_va::Lease,
+        offset:u64,buffer:&RetainedBuffer,memory_offset:u64,bytes:u64,kind:u8,bind:bool)->Result<(),Error> {
+        let range=self.addresses.subrange(lease,offset,bytes).map_err(|_|HostError::Denied)?;
+        if memory_offset&4095!=0 || memory_offset.checked_add(bytes).is_none_or(|end|end>buffer.len() as u64) {
+            return Err(HostError::Invalid.into());
+        }
+        let physical=buffer.address().get().checked_add(memory_offset).ok_or(HostError::Invalid)?;
+        let page=vm::Page {physical,aperture:vm::Aperture::CoherentRam,kind};
+        page.entry().map_err(|_|HostError::Invalid)?;
+        vm::Page {physical:physical.checked_add(bytes-4096).ok_or(HostError::Invalid)?,..page}.entry().map_err(|_|HostError::Invalid)?;
+        for va in (range.start..range.end).step_by(4096) {
+            let page=vm::Page {physical:physical+va-range.start,..page};
+            // SAFETY: caller supplies the common idle and retained-buffer proof.
+            unsafe {self.update_leaf(va,if bind {None}else{Some(page)},if bind {Some(page)}else{None})?;}
+        }
+        Ok(())
+    }
+    /// Caller has completed invalidation after every unmap. Verify no valid
+    /// leaf remains before permitting address reuse, including partial binds.
+    pub(super) unsafe fn release_va(&mut self,lease:&crate::nvidia_gpu_va::Lease)->Result<(),Error> {
+        let range=self.addresses.subrange(lease,0,lease.bytes()).map_err(|_|HostError::Denied)?;
+        let root=self.root();let mut idle=IdleTables(self);
+        use vm::Tables;
+        for va in (range.start..range.end).step_by(4096) {
+            if let Some(at)=vm::lookup_leaf(&mut idle,root,va).map_err(|_|HostError::Invalid)? {
+                if idle.read(at).map_err(|_|HostError::Invalid)?!=0 {return Err(HostError::Denied.into());}
+            }
+        }
+        self.addresses.release(lease).map_err(|_|HostError::Denied.into())
+    }
     pub(super) fn root(&self)->u64 {self.tables[0].address().get()}
     /// Caller has drained every channel using this VM and retains both old and
     /// new backing. No submissions may resume before successful TLB invalidation.

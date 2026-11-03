@@ -269,10 +269,11 @@ class AssignmentTests(unittest.TestCase):
         lines.append('AluminOS: NVIDIA display-engine class=c670 core-class=c67d heads=4 common-caps=0x2f engine-caps=0x24 alloc-free=verified')
         serial = '\n'.join(lines)
         v.validate_native_result(33, serial)
-        nak='AluminOS: NVIDIA NAK sm=86 qmd=3 nop=1 stores=2 code-va-bits=39 push=resident split=true ring-wrap=true rebind=allocate-unmap-map grow=verified results=verified guards=unchanged compiler=host gpu-executed=true'
+        nak='AluminOS: NVIDIA NAK sm=86 qmd=3 nop=1 stores=2 code-va-bits=39 push=resident split=true ring-wrap=true rebind=allocate-unmap-map grow=verified va-recycle=verified results=verified guards=unchanged compiler=host gpu-executed=true'
         v.validate_native_result(33, serial+'\n'+nak, require_nak=True)
         for text in [serial, serial+'\n'+nak+'\n'+nak,
                      serial+'\n'+nak.replace('stores=2','stores=1'),
+                     serial+'\n'+nak.replace(' va-recycle=verified',''),
                      serial+'\n'+nak.replace('gpu-executed=true','gpu-executed=false'),
                      serial+'\n'+nak.replace('guards=unchanged','guards=corrupted')]:
             with self.assertRaises(RuntimeError): v.validate_native_result(33,text,require_nak=True)

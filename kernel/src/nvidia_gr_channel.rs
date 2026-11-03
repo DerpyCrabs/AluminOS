@@ -104,16 +104,51 @@ impl Channel {
         // No GPU submission is admitted while the VA is absent. Requiring a
         // zero old PTE also checks that unmap actually removed the old mapping.
         unsafe {self.context.update_page(va,None,Some(new))?;}
-        let physical=self.compute.as_ref().ok_or(HostError::Invalid)?.push_physical();
         // Request the engine's 40-bit command range above the original tree.
         // The allocator excludes all initial mappings and GR/window arenas.
         let alias=self.context.allocate_va(4096,4096,(1<<39)..(1<<40),None)?;
         let new_va=alias.address();
         self.probe_alias=Some(alias);
+        // Reject out-of-resource offsets and unsupported image kinds before
+        // touching any PTE; the following valid bind proves no partial mapping.
+        for (offset,memory_offset,kind) in [(4096,0,0),(0,4096,0),(0,0,7)] {
+            // SAFETY: the same stopped VM retains the command buffer.
+            if unsafe {self.context.set_ram_binding(self.probe_alias.as_ref().unwrap(),offset,
+                self.compute.as_ref().ok_or(HostError::Invalid)?.push_buffer(),memory_offset,4096,kind,true)}.is_ok() {
+                return Err(HostError::Invalid.into());
+            }
+        }
         // SAFETY: the same stopped VM owner retains the immutable command page.
-        unsafe {self.context.update_page(new_va,None,Some(physical))?;}
+        unsafe {self.context.set_ram_binding(self.probe_alias.as_ref().unwrap(),0,
+            self.compute.as_ref().ok_or(HostError::Invalid)?.push_buffer(),0,4096,0,true)?;}
         self.invalidate_vm()?;
         self.compute.as_mut().ok_or(HostError::Invalid)?.commit_replacement(new_va);
+        self.failed=false;Ok(())
+    }
+    #[cfg(feature="test-nvidia-compute")]
+    pub(super) fn recycle_probe_alias(&mut self)->Result<(),Error> {
+        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        self.failed=true;
+        let lease=self.probe_alias.as_ref().ok_or(HostError::Invalid)?;
+        let address=lease.address();
+        // SAFETY: queue drained; the command allocation remains owned throughout.
+        unsafe {
+            // A mapped VA must never become available to another resource.
+            if self.context.release_va(lease).is_ok() {return Err(HostError::Invalid.into());}
+            self.context.set_ram_binding(lease,0,self.compute.as_ref().ok_or(HostError::Invalid)?.push_buffer(),0,4096,0,false)?;
+        }
+        self.invalidate_vm()?;
+        // SAFETY: all leaves are absent and the physical-root invalidate finished.
+        unsafe {self.context.release_va(self.probe_alias.as_ref().unwrap())?;}
+        let lease=self.context.allocate_va(4096,4096,(1<<39)..(1<<40),Some(address))?;
+        self.probe_alias=Some(lease);
+        // SAFETY: still idle, and this owner retains the same command buffer.
+        unsafe {self.context.set_ram_binding(self.probe_alias.as_ref().unwrap(),0,
+            self.compute.as_ref().ok_or(HostError::Invalid)?.push_buffer(),0,4096,0,true)?;}
+        self.invalidate_vm()?;
+        // SAFETY: the queue is still stopped; clear prior outputs so another
+        // execution must write fresh shader results after VA reuse.
+        unsafe {self.compute.as_mut().ok_or(HostError::Invalid)?.reset_result()?;}
         self.failed=false;Ok(())
     }
     fn invalidate_vm(&self)->Result<(),Error> {

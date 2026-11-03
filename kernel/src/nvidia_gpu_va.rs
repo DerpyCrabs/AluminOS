@@ -58,6 +58,14 @@ impl Space {
         self.regions.insert(index,Region {id,start:address,end:limit});
         Ok(Lease {id,address,bytes})
     }
+    /// Validate a live lease before deriving a GPU address from a subrange.
+    pub fn subrange(&self,lease:&Lease,offset:u64,bytes:u64)->Result<Range<u64>,Error> {
+        if !self.regions.iter().any(|r|r.id==lease.id) {return Err(Error::Foreign);}
+        if bytes==0 || (offset|bytes)&4095!=0 || offset.checked_add(bytes).is_none_or(|end|end>lease.bytes) {
+            return Err(Error::Invalid);
+        }
+        Ok(lease.address+offset..lease.address+offset+bytes)
+    }
     /// This releases address reservation only, not physical storage. The caller
     /// must revoke all GPU translations before making the range reusable.
     pub fn release(&mut self,lease:&Lease)->Result<(),Error> {

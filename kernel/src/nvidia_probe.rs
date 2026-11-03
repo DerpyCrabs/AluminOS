@@ -1271,6 +1271,13 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                                 while !channel.poll()? {core::hint::spin_loop();}
                                 channel.verify_probe(i+1)?;
                             }
+                            channel.recycle_probe_alias()?;
+                            channel.verify_probe(0)?;
+                            for i in 0..compute_image::COUNT {
+                                channel.begin_probe(i)?;
+                                while !channel.poll()? {core::hint::spin_loop();}
+                                channel.verify_probe(i+1)?;
+                            }
                         }
                         verify_copy_data(&transfer_buffer)
                     })()

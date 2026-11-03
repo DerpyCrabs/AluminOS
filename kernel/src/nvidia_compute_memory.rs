@@ -78,7 +78,15 @@ impl ComputeMemory {
         self.spare=Some(cpu.publish());
         Ok((image::RESULT,self.result.address().get(),address))
     }
-    pub(super) fn push_physical(&self)->u64 {self.push.address().get()}
+    /// Caller has drained all shaders and FIFO reads before CPU reuse.
+    pub(super) unsafe fn reset_result(&mut self)->Result<(),Error> {
+        for offset in (0..self.result.len()).step_by(2) {
+            // SAFETY: caller guarantees no concurrent GPU access.
+            unsafe {self.result.write_u16(offset,0xa5a5)}.map_err(|_|HostError::Denied)?;
+        }
+        self.result.before_doorbell();Ok(())
+    }
+    pub(super) fn push_buffer(&self)->&RetainedBuffer {&self.push}
     pub(super) fn commit_replacement(&mut self,push_va:u64) {
         self.push_va=push_va;
         core::mem::swap(&mut self.result,self.spare.as_mut().expect("prepared replacement"));self.rebound=true;

@@ -185,13 +185,21 @@ pub trait Tables {
 /// queue stopped: already published empty directories remain owned, not freed.
 /// This deliberately does not reclaim directories when a leaf is unmapped.
 pub fn grow_leaf(tables:&mut impl Tables,root:u64,va:u64,create:bool)->Result<u64,Error> {
+    walk_leaf(tables,root,va,create)?.ok_or(Error::Address)
+}
+/// An absent directory is an unmapped address, distinct from malformed or
+/// foreign table storage. This read-only walk never allocates directories.
+pub fn lookup_leaf(tables:&mut impl Tables,root:u64,va:u64)->Result<Option<u64>,Error> {
+    walk_leaf(tables,root,va,false)
+}
+fn walk_leaf(tables:&mut impl Tables,root:u64,va:u64,create:bool)->Result<Option<u64>,Error> {
     if root==0 || root&4095!=0 || root>=1<<40 || va<VA_BASE || va>=VA_LIMIT || va&4095!=0 {return Err(Error::Address);}
     let mut table=root;let mut visited=[0u64;5];visited[0]=root;
     for (level,(shift,mask,stride,half)) in [(47,3,8,0),(38,511,8,0),(29,511,8,0),(21,255,16,8)].into_iter().enumerate() {
         let at=table+((va>>shift)&mask)*stride+half;
         let entry=tables.read(at)?;
         let child=if entry==0 {
-            if !create {return Err(Error::Address);}
+            if !create {return Ok(None);}
             let child=tables.allocate()?;
             if child==0 || child&4095!=0 || child>=1<<40 || visited[..=level].contains(&child) {return Err(Error::Address);}
             // Allocation is fully initialized before making it GPU-reachable.
@@ -205,5 +213,5 @@ pub fn grow_leaf(tables:&mut impl Tables,root:u64,va:u64,create:bool)->Result<u6
     }
     let leaf=table+((va>>12)&511)*8;
     tables.read(leaf)?; // ownership of the final table is checked too
-    Ok(leaf)
+    Ok(Some(leaf))
 }

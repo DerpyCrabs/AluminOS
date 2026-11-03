@@ -64,3 +64,20 @@ fn va_fragmented_first_fit_matches_page_occupancy() {
         }
     }
 }
+#[test]
+fn va_subranges_require_current_owner_and_checked_page_extents() {
+    let mut s=Space::new(BASE..BASE+16384,[]).unwrap();
+    let mut other=Space::new(BASE..BASE+16384,[]).unwrap();
+    let lease=s.allocate(8192,4096,BASE..BASE+16384,None).unwrap();
+    let foreign=other.allocate(8192,4096,BASE..BASE+16384,None).unwrap();
+    assert_eq!(s.subrange(&lease,4096,4096),Ok(BASE+4096..BASE+8192));
+    assert_eq!(s.subrange(&foreign,0,4096),Err(Error::Foreign));
+    for (offset,bytes) in [(0,0),(1,4096),(0,1),(4096,8192),(8192,4096),(u64::MAX-4095,4096),(0,u64::MAX-4095)] {
+        assert_eq!(s.subrange(&lease,offset,bytes),Err(Error::Invalid));
+    }
+    s.release(&lease).unwrap();
+    let replacement=s.allocate(8192,4096,BASE..BASE+16384,None).unwrap();
+    assert_eq!(lease.address(),replacement.address());
+    assert_eq!(s.subrange(&lease,0,4096),Err(Error::Foreign));
+    assert!(s.subrange(&replacement,0,8192).is_ok());
+}
