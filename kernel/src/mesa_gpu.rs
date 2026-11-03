@@ -4,10 +4,12 @@ use crate::nvidia_probe::{Error,RetainedDisplay};
 #[repr(C)]
 struct Memory {id:u64,va:u64,size:u64,cpu:*mut u8}
 #[repr(C)]
+struct Execute {address:u64,bytes:u32,incomplete:u8,no_prefetch:u8}
+#[repr(C)]
 struct Operations {
     allocate:unsafe extern "C" fn(*mut c_void,u64,u64,*mut Memory)->i32,
     free:unsafe extern "C" fn(*mut c_void,u64)->i32,
-    submit:unsafe extern "C" fn(*mut c_void,u64,u64,u64)->i32,
+    execute:unsafe extern "C" fn(*mut c_void,*const Execute,u32)->i32,
 }
 fn status(error:Error)->i32 {
     match error {Error::Host(aluminos_acpi::host::HostError::NoMemory)=>-2,_=>-4}
@@ -25,16 +27,25 @@ unsafe extern "C" fn free(owner:*mut c_void,id:u64)->i32 {
     // SAFETY: nvkmd revoked all host/command references before its final unref.
     match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_free_memory(id)} {Ok(())=>0,Err(e)=>status(e)}
 }
-unsafe extern "C" fn submit(owner:*mut c_void,id:u64,offset:u64,bytes:u64)->i32 {
-    let (Ok(offset),Ok(bytes))=(usize::try_from(offset),usize::try_from(bytes)) else {return -4;};
-    // SAFETY: trusted Mesa command allocation remains immutable until return.
-    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_submit_memory(id,offset,bytes)} {Ok(_)=>0,Err(e)=>status(e)}
+unsafe extern "C" fn execute(owner:*mut c_void,execs:*const Execute,count:u32)->i32 {
+    if count==0 || count>510 || execs.is_null() {return -13;}
+    // SAFETY: C retains exactly count initialized descriptors for this callback.
+    let execs=unsafe {core::slice::from_raw_parts(execs,count as usize)};
+    let mut pushes=alloc::vec::Vec::new();
+    if pushes.try_reserve_exact(execs.len()).is_err() {return -1;}
+    for exec in execs {
+        if exec.incomplete>1 || exec.no_prefetch>1 {return -13;}
+        pushes.push(crate::nvidia_gr::Push {address:exec.address,bytes:exec.bytes,
+            incomplete:exec.incomplete!=0,no_prefetch:exec.no_prefetch!=0});
+    }
+    // SAFETY: trusted Mesa retains immutable command allocations until return.
+    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_submit_commands(&pushes)} {Ok(_)=>0,Err(e)=>status(e)}
 }
 unsafe extern "C" {
     fn aluminos_nvk_memory_qualification(owner:*mut c_void,ops:*const Operations)->bool;
 }
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
-    let ops=Operations {allocate,free,submit};
+    let ops=Operations {allocate,free,execute};
     // SAFETY: both borrows remain live; C destroys all nvkmd objects before it
     // returns, and callbacks cannot unwind through the non-unwind C boundary.
     assert!(unsafe {aluminos_nvk_memory_qualification((gpu as *mut RetainedDisplay).cast(),&ops)},"native nvkmd memory");

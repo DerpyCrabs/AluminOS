@@ -11,10 +11,15 @@ struct aluminos_nvk_memory {
    uint64_t id, va, size;
    void *cpu;
 };
+struct aluminos_nvk_exec {
+   uint64_t address;
+   uint32_t bytes;
+   uint8_t incomplete, no_prefetch;
+};
 struct aluminos_nvk_memory_ops {
    VkResult (*allocate)(void *, uint64_t, uint64_t, struct aluminos_nvk_memory *);
    VkResult (*free)(void *, uint64_t);
-   VkResult (*submit)(void *, uint64_t, uint64_t, uint64_t);
+   VkResult (*execute)(void *, const struct aluminos_nvk_exec *, uint32_t);
 };
 /* Memory portion of nvkmd only; this does not create a Vulkan physical device. */
 struct nvkmd_dev *aluminos_nvk_memory_device(void *, const struct aluminos_nvk_memory_ops *);

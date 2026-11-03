@@ -110,6 +110,15 @@ impl RetainedDisplay {
         while !render.channel.poll()? {core::hint::spin_loop();}
         Ok(render.channel.completed())
     }
+    /// Trusted resident command ranges. All backing remains owned by this VM;
+    /// the caller must not mutate command bytes until completion returns.
+    pub unsafe fn render_submit_commands(&mut self,pushes:&[crate::nvidia_gr::Push])->Result<u32,Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        render.channel.begin_owned_stream(pushes)?;
+        while !render.channel.poll()? {core::hint::spin_loop();}
+        Ok(render.channel.completed())
+    }
     #[cfg(feature="test-nvidia-retained")]
     pub fn qualify_render_memory(&mut self)->Result<(),Error> {
         for bytes in [4096,12288,69632].into_iter().cycle().take(12) {

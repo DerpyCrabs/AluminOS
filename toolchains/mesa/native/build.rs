@@ -51,6 +51,8 @@ fn main() {
             ("target-build/src/compiler", "compiler"),
             ("target-build/src/util", "mesa_util"),
             ("target-build/src/util", "mesa_util_simd"),
+            ("target-build/src/util", "mesa_util_clflush"),
+            ("target-build/src/util", "mesa_util_clflushopt"),
             ("target-build/src/c11/impl", "mesa_util_c11"),
             ("target-nak-c", "nak_c"),
             ("target-nvk", "nvk"),

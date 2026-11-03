@@ -9,6 +9,7 @@ struct native_device {
    void *owner;
    struct aluminos_nvk_memory_ops callbacks;
    bool lost;
+   uint32_t contexts;
 };
 struct native_memory {
    struct nvkmd_mem base;
@@ -82,15 +83,80 @@ static VkResult allocate_memory(struct nvkmd_dev *dev, struct vk_object_base *lo
    *out = &m->base;
    return VK_SUCCESS;
 }
+/* The first native queue is synchronous: exec returns after the GR fence and
+ * FIFO drain. No pending CPU batch is hidden behind flush/sync. */
+static VkResult context_sync(struct nvkmd_ctx *ctx, struct vk_object_base *log)
+{ return device(ctx->dev)->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS; }
+static VkResult context_wait(struct nvkmd_ctx *ctx, struct vk_object_base *log,
+                             uint32_t count, const struct vk_sync_wait *waits)
+{ return count ? VK_ERROR_FEATURE_NOT_PRESENT : context_sync(ctx, log); }
+static VkResult context_signal(struct nvkmd_ctx *ctx, struct vk_object_base *log,
+                               uint32_t count, const struct vk_sync_signal *signals)
+{ return count ? VK_ERROR_FEATURE_NOT_PRESENT : context_sync(ctx, log); }
+static VkResult context_bind(struct nvkmd_ctx *ctx, struct vk_object_base *log,
+                             uint32_t count, const struct nvkmd_ctx_bind *binds)
+{ return count ? VK_ERROR_FEATURE_NOT_PRESENT : context_sync(ctx, log); }
+static VkResult context_exec(struct nvkmd_ctx *ctx, struct vk_object_base *log,
+                             uint32_t count, const struct nvkmd_ctx_exec *execs)
+{
+   struct native_device *d = device(ctx->dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (!count) return VK_SUCCESS;
+   if (!execs || count > 510 || execs[count - 1].incomplete) return VK_ERROR_UNKNOWN;
+   struct aluminos_nvk_exec pushes[510];
+   struct nvkmd_mem *references[510];
+   uint32_t acquired = 0;
+   VkResult result = VK_ERROR_UNKNOWN;
+   /* Check the whole batch before calling the hardware owner. References stay
+    * live across submission and are released only after completion or failure. */
+   for (uint32_t i = 0; i < count; i++) {
+      const struct nvkmd_ctx_exec *e = &execs[i];
+      if (!e->size_B || (e->addr | e->size_B) & 3 ||
+          e->addr >= (UINT64_C(1) << 40) || e->size_B > (UINT64_C(1) << 40) - e->addr)
+         goto finish;
+      uint64_t offset;
+      struct nvkmd_mem *m = nvkmd_dev_lookup_mem_by_va(ctx->dev, e->addr, &offset);
+      if (!m) goto finish;
+      references[acquired++] = m;
+      if (e->size_B > m->size_B - offset) goto finish;
+      pushes[i] = (struct aluminos_nvk_exec) { .address = e->addr, .bytes = e->size_B,
+                                              .incomplete = e->incomplete, .no_prefetch = e->no_prefetch };
+   }
+   result = d->callbacks.execute(d->owner, pushes, count);
+   if (result == VK_ERROR_DEVICE_LOST) d->lost = true;
+finish:
+   for (uint32_t i = 0; i < acquired; i++) nvkmd_mem_unref(references[i]);
+   return result;
+}
+static void context_destroy(struct nvkmd_ctx *ctx)
+{
+   assert(device(ctx->dev)->contexts > 0);
+   device(ctx->dev)->contexts--; free(ctx);
+}
+static const struct nvkmd_ctx_ops context_ops = {
+   .destroy = context_destroy, .wait = context_wait, .exec = context_exec,
+   .bind = context_bind, .signal = context_signal, .flush = context_sync, .sync = context_sync,
+};
+static VkResult create_context(struct nvkmd_dev *dev, struct vk_object_base *log,
+                              enum nvkmd_engines engines, struct nvkmd_ctx **out)
+{
+   *out = NULL;
+   if (device(dev)->lost) return VK_ERROR_DEVICE_LOST;
+   if (engines != NVKMD_ENGINE_3D) return VK_ERROR_FEATURE_NOT_PRESENT;
+   struct nvkmd_ctx *ctx = calloc(1, sizeof(*ctx));
+   if (!ctx) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   ctx->ops = &context_ops; ctx->dev = dev;
+   device(dev)->contexts++; *out = ctx; return VK_SUCCESS;
+}
 static void destroy_device(struct nvkmd_dev *dev)
 {
-   assert(list_is_empty(&dev->mems));
+   assert(list_is_empty(&dev->mems) && device(dev)->contexts == 0);
    simple_mtx_destroy(&dev->mems_mutex); free(device(dev));
 }
-static const struct nvkmd_dev_ops device_ops = { .destroy = destroy_device, .alloc_mem = allocate_memory };
+static const struct nvkmd_dev_ops device_ops = { .destroy = destroy_device, .alloc_mem = allocate_memory, .create_ctx = create_context };
 struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_nvk_memory_ops *ops)
 {
-   if (!owner || !ops || !ops->allocate || !ops->free || !ops->submit) return NULL;
+   if (!owner || !ops || !ops->allocate || !ops->free || !ops->execute) return NULL;
    struct native_device *d = calloc(1, sizeof(*d));
    if (!d) return NULL;
    d->owner = owner; d->callbacks = *ops;
@@ -105,10 +171,14 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
 {
    struct nvkmd_dev *dev = aluminos_nvk_memory_device(owner, ops);
    if (!dev) return false;
+   struct nvkmd_ctx *ctx = NULL;
+   if (nvkmd_dev_create_ctx(dev, NULL, NVKMD_ENGINE_3D, &ctx) != VK_SUCCESS) {
+      dev->ops->destroy(dev); return false;
+   }
    bool ok = true;
    struct nvkmd_mem *unmappable = NULL;
    if (nvkmd_dev_alloc_mem(dev, NULL, 4096, 4096, NVKMD_MEM_GART, &unmappable) != VK_SUCCESS) {
-      dev->ops->destroy(dev); return false;
+      nvkmd_ctx_destroy(ctx); dev->ops->destroy(dev); return false;
    }
    void *failed = NULL;
    ok &= nvkmd_mem_map(unmappable, NULL, NVKMD_MEM_MAP_RD, NULL, &failed) == VK_ERROR_MEMORY_MAP_FAILED;
@@ -128,11 +198,42 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
       ok &= again == m->map && m->map_cnt == 2;
       ok &= nvkmd_mem_map(m, NULL, NVKMD_MEM_MAP_CLIENT | NVKMD_MEM_MAP_RDWR, NULL, &client) == VK_SUCCESS;
       ok &= client == m->map;
-      uint32_t *words = m->map;
+      volatile uint32_t *words = m->map;
       for (uint64_t j = 0; j < m->size_B / 4; j++) ok &= words[j] == 0;
       words[0] = 0x80000040; /* C797 NO_OPERATION, actual GPU fetch. */
-      ok &= ops->submit(owner, memory(m)->allocation.id, 0, 4) == VK_SUCCESS;
-      ok &= words[0] == 0x80000040;
+      struct nvkmd_ctx_exec execs[510];
+      for (unsigned j = 0; j < 510; j++)
+         execs[j] = (struct nvkmd_ctx_exec) { .addr = m->va->addr, .size_B = 4 };
+      words[1] = 0x20010040; words[2] = 0; /* non-immediate NOP header/data */
+      /* An early GPU store makes partial acceptance of an invalid batch
+       * observable, and requires a fresh GPU write for each valid batch. */
+      words[4] = 0x200406c0; /* C797 REPORT_SEMAPHORE, four words */
+      words[5] = (m->va->addr + 128) >> 32;
+      words[6] = (uint32_t)(m->va->addr + 128);
+      words[7] = 0x12340000 + i;
+      words[8] = (1u << 28) | (15u << 12) | (1u << 4);
+      execs[0].addr += 16; execs[0].size_B = 20;
+      execs[508].addr += 4; execs[508].incomplete = true;
+      execs[509].addr += 8; execs[509].no_prefetch = true;
+      execs[200].addr = 0; /* Reject before any partial execution or leaked ref. */
+      ok &= nvkmd_ctx_exec(ctx, NULL, 510, execs) == VK_ERROR_UNKNOWN;
+      ok &= m->refcnt == 1 && words[32] == 0;
+      execs[200].addr = m->va->addr;
+      execs[509].incomplete = true;
+      ok &= nvkmd_ctx_exec(ctx, NULL, 510, execs) == VK_ERROR_UNKNOWN;
+      execs[509].incomplete = false;
+      ok &= words[32] == 0 && m->refcnt == 1;
+      ok &= nvkmd_ctx_wait(ctx, NULL, 1, NULL) == VK_ERROR_FEATURE_NOT_PRESENT;
+      ok &= nvkmd_ctx_signal(ctx, NULL, 1, NULL) == VK_ERROR_FEATURE_NOT_PRESENT;
+      ok &= nvkmd_ctx_wait(ctx, NULL, 0, NULL) == VK_SUCCESS;
+      ok &= nvkmd_ctx_exec(ctx, NULL, (i == 0 || i == 11) ? 510 : 1, execs) == VK_SUCCESS;
+      ok &= nvkmd_ctx_flush(ctx, NULL) == VK_SUCCESS;
+      ok &= nvkmd_ctx_sync(ctx, NULL) == VK_SUCCESS;
+      ok &= nvkmd_ctx_signal(ctx, NULL, 0, NULL) == VK_SUCCESS;
+      ok &= m->refcnt == 1;
+      ok &= words[0] == 0x80000040 && words[32] == 0x12340000 + i;
+      for (uint64_t j = 9; j < m->size_B / 4; j++)
+         if (j != 32) ok &= words[j] == 0;
       nvkmd_mem_unmap(m, NVKMD_MEM_MAP_CLIENT);
       nvkmd_mem_unmap(m, 0); nvkmd_mem_unmap(m, 0);
       nvkmd_mem_ref(m); nvkmd_mem_unref(m);
@@ -140,6 +241,7 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
       nvkmd_mem_unref(m);
    }
    ok &= !device(dev)->lost && list_is_empty(&dev->mems);
+   nvkmd_ctx_destroy(ctx);
    dev->ops->destroy(dev);
    return ok;
 }

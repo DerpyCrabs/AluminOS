@@ -197,6 +197,18 @@ impl Channel {
         crate::nvidia_falcon::wait(&mut port,0xb0,1<<31,0)?;
         Ok(())
     }
+    /// Validate every resident command range before publishing any descriptor.
+    pub(super) fn begin_owned_stream(&mut self,pushes:&[gr::Push])->Result<(),Error> {
+        if pushes.is_empty() || pushes.len()>510 {return Err(HostError::Invalid.into());}
+        for push in pushes {
+            if push.bytes==0 || (push.address|u64::from(push.bytes))&3!=0 ||
+                !self.memory.iter().any(|m|push.address.checked_sub(m.lease.address())
+                    .and_then(|offset|offset.checked_add(u64::from(push.bytes)))
+                    .is_some_and(|end|end<=m.lease.bytes())) {return Err(HostError::Invalid.into());}
+        }
+        // begin publishes all prior host writes with the descriptor barrier.
+        self.begin_stream(pushes)
+    }
     pub(super) fn begin_memory(&mut self,id:u64,offset:usize,bytes:usize)->Result<(),Error> {
         let memory=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         if bytes==0 || (offset|bytes)&3!=0 || offset.checked_add(bytes).is_none_or(|end|end>memory.buffer.len()) {

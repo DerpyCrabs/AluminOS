@@ -166,7 +166,8 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
                         '-Dmesa-clc=auto', '-Dllvm=disabled', '-Dshader-cache=disabled'], env=env, check=True)
     subprocess.run(['ninja', '-C', str(build), '-j4', 'src/compiler/nir/libnir.a',
                     'src/compiler/libcompiler.a', 'src/util/libmesa_util.a',
-                    'src/util/libmesa_util_simd.a', 'src/c11/impl/libmesa_util_c11.a',
+                    'src/util/libmesa_util_simd.a', 'src/util/libmesa_util_clflush.a',
+                    'src/util/libmesa_util_clflushopt.a', 'src/c11/impl/libmesa_util_c11.a',
                     'src/vulkan/util/libvulkan_util.a', 'src/vulkan/runtime/libvulkan_lite_runtime.a',
                     'src/vulkan/runtime/libvulkan_runtime.a', 'src/vulkan/runtime/libvulkan_instance.a',
                     'src/vulkan/wsi/libvulkan_wsi.a', 'src/git_sha1.h'], env=env, check=True)
