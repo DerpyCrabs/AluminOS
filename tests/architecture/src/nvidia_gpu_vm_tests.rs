@@ -139,3 +139,37 @@ fn gpu_vm_reservations_exclude_mappings_without_allocating_hole_tables() {
     assert!(vm::table_bytes_reserved(&[map],&[high,next]).is_ok());
     assert_eq!(vm::table_bytes_reserved(&[map],&[next,high]),Err(vm::Error::Overlap));
 }
+
+#[test]
+fn gpu_vm_existing_leaf_rebind_keeps_other_pages_and_rejects_foreign_tables() {
+    let root=0x10000000;
+    let maps=[Mapping {va:0x400000,physical:0x20000000,bytes:8192,aperture:Aperture::CoherentRam},
+        Mapping {va:1<<38,physical:0x30000000,bytes:4096,aperture:Aperture::CoherentRam}];
+    let mut out=vec![0;vm::table_bytes(&maps).unwrap()];
+    vm::build(&mut out,root,&maps).unwrap();
+    for va in [0x400000,0x401000,1<<38] {
+        let offset=vm::leaf_offset(root,out.len(),va,|at|Ok(read(&out,at))).unwrap();
+        assert_eq!(read(&out,offset),vm::page_entry(if va<1<<38 {0x20000000+va-0x400000}else{0x30000000},Aperture::CoherentRam).unwrap());
+    }
+    let offset=vm::leaf_offset(root,out.len(),0x400000,|at|Ok(read(&out,at))).unwrap();
+    let before=out.clone();
+    let entry=vm::page_entry(0x40000000,Aperture::CoherentRam).unwrap();
+    out[offset..offset+8].copy_from_slice(&entry.to_le_bytes());
+    assert_eq!(&out[..offset],&before[..offset]);assert_eq!(&out[offset+8..],&before[offset+8..]);
+    for va in [0,0x400001,1<<49,1<<47] {
+        assert!(vm::leaf_offset(root,out.len(),va,|at|Ok(read(&out,at))).is_err());
+    }
+    for bad in [0,(root>>4)|12,((root-4096)>>4)|12,((root+out.len() as u64)>>4)|12,1<<40,13] {
+        out[..8].copy_from_slice(&bad.to_le_bytes());
+        assert!(vm::leaf_offset(root,out.len(),0x400000,|at|Ok(read(&out,at))).is_err());
+    }
+    for physical in [0,1,1<<40] {assert!(vm::page_entry(physical,Aperture::CoherentRam).is_err());}
+    assert!(vm::page_entry(1<<37,Aperture::Vram).is_err());
+}
+
+#[test]
+fn gpu_vm_invalidation_targets_owned_pdb_with_global_ack_and_sysmembar() {
+    assert_eq!(vm::invalidate_pdb(0x1234567000),Ok([0x12345672,0,0x800000c1]));
+    assert_eq!(vm::invalidate_pdb((1<<40)-4096),Ok([0xfffffff2,0,0x800000c1]));
+    for bad in [0,1,4097,1<<40,u64::MAX] {assert!(vm::invalidate_pdb(bad).is_err());}
+}

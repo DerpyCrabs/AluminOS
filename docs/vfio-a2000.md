@@ -1496,3 +1496,18 @@ no-prefetch encoding and guarded shader-result checks. Reproduce with
 Raw evidence is under `target/remote-evidence/mind/run.hB1tzR0L/`.
 This verifies resident compute submission, not Vulkan rendering or a complete
 NVK resource backend; the current probe still owns fixed mappings until reset.
+
+The compute owner now also replaces an existing result-page mapping after its
+queue drains, retaining both allocations through reset. It verifies the old
+PTE, publishes the replacement and targets the external physical PDB through
+the PF MMU invalidation port with system membar/global acknowledgement and a
+bounded wait. Failure poisons the queue. The firmware VASpace invalidate call
+was insufficient for this externally owned root: failed runs
+`mind/run.zVRA9Fu1` and `mind/run.mUUMwQIf` retained stale result translations.
+`mind/run.X7EkwGow` passed both complete hardware cycles after physical-PDB
+invalidation, reusing the NAK QMDs and checking the new page plus unchanged old
+page and guards. Resident diagnostic dispatches invalidate the scheduler cache
+as NVK does at command-buffer begin. Use the same NAK probe command above;
+raw evidence remains under the corresponding `target/remote-evidence/mind/`
+directories. This establishes idle page replacement, not a dynamic allocator,
+live directory growth, concurrent rebind, or early reclamation of old backing.

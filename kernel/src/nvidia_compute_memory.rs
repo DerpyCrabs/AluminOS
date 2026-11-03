@@ -2,7 +2,7 @@
 use super::{Error,RetainedBuffer,compute_image as image};
 use aluminos_acpi::host::HostError;
 use crate::nvidia_gpu_vm as vm;
-pub(super) struct ComputeMemory {code:RetainedBuffer,qmd:RetainedBuffer,result:RetainedBuffer,push:RetainedBuffer}
+pub(super) struct ComputeMemory {code:RetainedBuffer,qmd:RetainedBuffer,result:RetainedBuffer,push:RetainedBuffer,spare:RetainedBuffer,rebound:bool}
 const IMAGE:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/compute-image.bin"));
 impl ComputeMemory {
     pub(super) fn prepare(domain:&'static crate::dma::Domain<'static,'static>,frames:&'static crate::frame_owner::Frames)->Result<Self,Error> {
@@ -20,18 +20,21 @@ impl ComputeMemory {
         }
         let qmd=allocate(4096,&|out|out.copy_from_slice(&qmd_image))?;
         let result=allocate(4096,&|out|out.fill(0xa5))?;
+        let spare=allocate(4096,&|out|out.fill(0xa5))?;
         let mut push_image=[0u8;4096];
         // An immediate NO_OPERATION and three immutable dispatch packets.
         push_image[..4].copy_from_slice(&0x80002040u32.to_le_bytes());
         for i in 0..image::COUNT {
             let words=crate::nvidia_gr::compute_dispatch(0xc7c0,image::QMD+i as u64*256,256)
                 .map_err(|_|HostError::Invalid)?;
-            for (j,word) in words[2..].iter().enumerate() {
+            // Like NVK command-buffer begin, invalidate the scheduler's QMD
+            // cache before dispatch. QMDs may be reused after VA rebinding.
+            for (j,word) in core::iter::once(&0x800020a6u32).chain(words[2..].iter()).enumerate() {
                 let offset=16+i*16+j*4;push_image[offset..offset+4].copy_from_slice(&word.to_le_bytes());
             }
         }
         let push=allocate(4096,&|out|out.copy_from_slice(&push_image))?;
-        Ok(Self {code,qmd,result,push})
+        Ok(Self {code,qmd,result,push,spare,rebound:false})
     }
     pub(super) fn mappings(&self)->[vm::Mapping;4] {
         [(image::QMD,&self.qmd),(image::RESULT,&self.result),(image::CODE,&self.code),(0x500000,&self.push)]
@@ -45,23 +48,36 @@ impl ComputeMemory {
         // an incomplete method split between two different GPFIFO entries.
         if index==0 {pushes.resize(508,Push {address:0x500000,bytes:4,incomplete:false,no_prefetch:false});}
         let address=0x500010+index as u64*16;
-        pushes.push(Push {address,bytes:4,incomplete:true,no_prefetch:false});
-        pushes.push(Push {address:address+4,bytes:8,incomplete:false,no_prefetch:true});
+        pushes.push(Push {address,bytes:8,incomplete:true,no_prefetch:false});
+        pushes.push(Push {address:address+8,bytes:8,incomplete:false,no_prefetch:true});
         Ok(pushes)
     }
     /// Caller has observed shader completion plus FIFO drain (or not submitted).
     pub(super) fn verify(&self,completed:usize)->Result<(),Error> {
+        self.verify_buffer(&self.result,completed)?;
+        if self.rebound {self.verify_buffer(&self.spare,image::COUNT)?;}
+        Ok(())
+    }
+    fn verify_buffer(&self,buffer:&RetainedBuffer,completed:usize)->Result<(),Error> {
         if completed>image::COUNT {return Err(HostError::Invalid.into());}
         for i in 0..1024 {
-            let observed=super::read_display_notifier(&self.result,i*4)?;
+            let observed=super::read_display_notifier(buffer,i*4)?;
             let expected=if i<2 && completed>=i+2 {image::VALUES[i]}
                 else if (2..2+completed).contains(&i) {(i-1) as u32}else{0xa5a5a5a5};
             if observed!=expected {return Err(Error::Data {address:image::RESULT,word:i,expected,observed});}
         }
         Ok(())
     }
+    pub(super) fn replacement(&self)->Result<(u64,u64,u64),Error> {
+        if self.rebound {return Err(HostError::Invalid.into());}
+        self.verify(image::COUNT)?;self.verify_buffer(&self.spare,0)?;
+        Ok((image::RESULT,self.result.address().get(),self.spare.address().get()))
+    }
+    pub(super) fn commit_replacement(&mut self) {
+        core::mem::swap(&mut self.result,&mut self.spare);self.rebound=true;
+    }
     pub(super) unsafe fn reclaim_quiesced(self) {
         // SAFETY: caller has revoked the common context by final requester FLR.
-        unsafe {drop(self.code.reclaim_quiesced());drop(self.qmd.reclaim_quiesced());drop(self.result.reclaim_quiesced());drop(self.push.reclaim_quiesced());}
+        unsafe {drop(self.code.reclaim_quiesced());drop(self.qmd.reclaim_quiesced());drop(self.result.reclaim_quiesced());drop(self.push.reclaim_quiesced());drop(self.spare.reclaim_quiesced());}
     }
 }

@@ -84,6 +84,25 @@ impl Channel {
         if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
         self.compute.as_ref().ok_or(HostError::Invalid)?.verify(completed)
     }
+    #[cfg(feature="test-nvidia-compute")]
+    pub(super) fn rebind_probe(&mut self)->Result<(),Error> {
+        if self.failed || self.pending.is_some() || self.serial==0 {return Err(HostError::Denied.into());}
+        let (va,old,new)=self.compute.as_ref().ok_or(HostError::Invalid)?.replacement()?;
+        self.failed=true;
+        // SAFETY: this owner has one drained channel, retains both allocations,
+        // and remains poisoned if invalidation fails. Teardown still uses FLR.
+        unsafe {self.context.replace_page(va,old,new)?;}
+        // The RM VASpace invalidate walks RM-owned tables and does not cover
+        // our external root. Target its physical PDB through the PF MMU port.
+        let [pdb,upper,command]=vm::invalidate_pdb(self.root()).map_err(|_|HostError::Invalid)?;
+        let mut port=super::Falcon {bar:self.device.bar_window(0,0xb83000,4096)?,host:self.host};
+        crate::nvidia_falcon::wait(&mut port,0xb0,1<<31,0)?;
+        port.bar.write32(0xa0,pdb)?;port.bar.write32(0xa4,upper)?;
+        port.bar.write32(0xb0,command)?;
+        crate::nvidia_falcon::wait(&mut port,0xb0,1<<31,0)?;
+        self.compute.as_mut().ok_or(HostError::Invalid)?.commit_replacement();
+        self.failed=false;Ok(())
+    }
     /// Caller provides commands backed by allocations retained by this owner.
     /// Initialization is completed before accepting external command streams.
     fn begin_stream(&mut self,pushes:&[gr::Push])->Result<(),Error> {

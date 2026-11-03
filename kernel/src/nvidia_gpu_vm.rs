@@ -109,3 +109,37 @@ pub fn build_reserved(out:&mut [u8],root:u64,mappings:&[Mapping],reserved:&[Rese
     }
     Ok(())
 }
+
+/// Locate a 4 KiB PTE in an existing owned tree. This does not allocate missing
+/// directories or confer authority to change a mapping. The caller must stop
+/// users of the address space and invalidate translations after publication.
+pub fn leaf_offset(root:u64,bytes:usize,va:u64,mut read:impl FnMut(usize)->Result<u64,Error>)->Result<usize,Error> {
+    if root==0 || root&4095!=0 || bytes<4096 || bytes&4095!=0
+        || root.checked_add(bytes as u64).is_none_or(|end|end>1<<40)
+        || va<VA_BASE || va>=VA_LIMIT || va&4095!=0 {return Err(Error::Address);}
+    let mut table=0usize;
+    for (shift,mask,stride,half) in [(47,3,8,0),(38,511,8,0),(29,511,8,0),(21,255,16,8)] {
+        let entry=read(table+((va>>shift)&mask) as usize*stride+half)?;
+        // Only the coherent, volatile, small-page tree emitted by this owner.
+        if entry&255!=12 || entry>>36!=0 {return Err(Error::Address);}
+        let physical=(entry&!255)<<4;
+        if physical<=root+table as u64 {return Err(Error::Address);}
+        table=usize::try_from(physical.checked_sub(root).ok_or(Error::Address)?).map_err(|_|Error::Bounds)?;
+        if table&4095!=0 || table.checked_add(4096).is_none_or(|end|end>bytes) {return Err(Error::Bounds);}
+    }
+    Ok(table+((va>>12)&511) as usize*8)
+}
+
+pub fn page_entry(physical:u64,aperture:Aperture)->Result<u64,Error> {
+    let (limit,flags)=match aperture {Aperture::Vram=>(1<<37,1),Aperture::CoherentRam=>(1<<40,13)};
+    if physical==0 || physical&4095!=0 || physical>=limit {return Err(Error::Address);}
+    Ok((physical>>4)|flags)
+}
+
+/// TU102/GA10x PF MMU port: coherent sysmem PDB, all VA for this PDB only,
+/// system membar and global acknowledgement before the trigger clears.
+/// Hardware fields: NVIDIA MIT published/turing/tu102/dev_vm.h.
+pub fn invalidate_pdb(root:u64)->Result<[u32;3],Error> {
+    if root==0 || root&4095!=0 || root>=1<<40 {return Err(Error::Address);}
+    Ok([((root>>8) as u32)|2,0,(1<<31)|(1<<7)|(1<<6)|1])
+}

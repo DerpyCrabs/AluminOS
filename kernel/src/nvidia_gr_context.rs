@@ -44,6 +44,27 @@ impl Context {
         Ok(Self {buffers,tables:cpu.publish(),entries})
     }
     pub(super) fn root(&self)->u64 {self.tables.address().get()}
+    /// Caller has drained every channel using this VM and retains both old and
+    /// new backing. No submissions may resume before successful TLB invalidation.
+    pub(super) unsafe fn replace_page(&mut self,va:u64,old:u64,new:u64)->Result<(),Error> {
+        let expected=vm::page_entry(old,vm::Aperture::CoherentRam).map_err(|_|HostError::Invalid)?;
+        let value=vm::page_entry(new,vm::Aperture::CoherentRam).map_err(|_|HostError::Invalid)?;
+        let read=|offset:usize|->Result<u64,vm::Error> {
+            let mut value=0;
+            for i in 0..4 {
+                // SAFETY: CPU owns the immutable directory and idle leaf entries.
+                value|=u64::from(unsafe {self.tables.read_u16(offset+i*2)}.map_err(|_|vm::Error::Bounds)?)<<(i*16);
+            }
+            Ok(value)
+        };
+        let offset=vm::leaf_offset(self.root(),self.tables.len(),va,read).map_err(|_|HostError::Invalid)?;
+        if read(offset).map_err(|_|HostError::Invalid)?!=expected {return Err(HostError::Denied.into());}
+        for i in 0..4 {
+            // SAFETY: caller excludes GPU access until the new entry is visible.
+            unsafe {self.tables.write_u16(offset+i*2,(value>>(i*16)) as u16)}.map_err(|_|HostError::Denied)?;
+        }
+        self.tables.before_doorbell();Ok(())
+    }
     pub(super) fn promotion(&self,client:u32,channel:u32)->Result<[u8;560],Error> {
         if client==0 || channel==0 {return Err(HostError::Invalid.into());}
         let mut out=[0u8;560];
