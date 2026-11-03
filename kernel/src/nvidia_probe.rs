@@ -2,6 +2,9 @@
 //! Inventory descriptors alone confer no device authority.
 #![deny(unsafe_op_in_unsafe_fn)]
 use aluminos_pci::Function;
+#[cfg(not(test))]
+#[path="nvidia_retained_shutdown.rs"]
+mod retained_shutdown;
 
 #[derive(Debug)]
 pub enum Error {
@@ -927,7 +930,17 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                 let mut backing=alloc::vec![image,flush_page,gsp_image,loader_image,signature_image,
                     metadata_image,args_image,load_image,ucodes_image,monitor,rm_image,display_instance];
                 backing.extend(logs);
-                return Ok(Started::Display(RetainedDisplay {copy,outputs:retained_outputs,presentation:None,
+                let shutdown=retained_shutdown::Metadata {
+                    domain,frames,boot0,descriptor:fwsec.descriptor.to_vec(),image:fwsec.image.to_vec(),
+                    core_handles:[core_channel,push_context,push_memory],memory:memory_handle,
+                    routes:rasters.iter().map(|(id,head,_)| {
+                        let sor=routes.iter().find(|r|r.0==*id).ok_or(HostError::Invalid)?.1;
+                        let protocol=outputs.iter().find(|o|o.display==*id).ok_or(HostError::Invalid)?.protocol;
+                        let hdmi=monitors.iter().find(|m|m.0==*id).ok_or(HostError::Invalid)?.2.hdmi;
+                        Ok((*id,*head,sor,protocol,hdmi))
+                    }).collect::<Result<alloc::vec::Vec<_>,Error>>()?,
+                };
+                return Ok(Started::Display(RetainedDisplay {shutdown,copy,outputs:retained_outputs,presentation:None,
                     notifier:display_notifier,notify_context,_core:display_commands,
                     control:RetainedControl {queues,client,subdevice:subdevice_handle,sequence,tx:tx_head,rx:tail,demand:Default::default(),pending:None,failed:false},
                     _backing:backing,_rm_state:(device_handle,engine_handle,display_handle,vaspace_handle),
@@ -2095,6 +2108,7 @@ struct RetainedCopy {
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer, data:Option<RetainedBuffer>, readback:Option<RetainedBuffer>,
     _methods:RetainedBuffer,_tables:RetainedBuffer,irq:RetainedOutputIrq,
+    rm_handles:[u32;4],
     instance:u64,token:u32,class_engine:u32,put:u32,serial:u32,failed:bool,verified:u32,total_ns:u64,max_ns:u64,timings:[u64;4],pending:Option<PendingCopy>,
     surface:crate::nvidia_display::Surface,extents:[(u64,u64);2],
 }
@@ -2178,7 +2192,7 @@ impl RetainedCopy {
             Error::DisplayIrqTable {count,entry,categories}
         })?;
         let irq=RetainedOutputIrq::prepare(device,domain,vector,display_vector)?;
-        Ok(Self {device,host,commands,data:Some(data),readback:Some(readback),_methods:methods,_tables:tables,irq,
+        Ok(Self {device,host,commands,data:Some(data),readback:Some(readback),_methods:methods,_tables:tables,irq,rm_handles:[group,context,channel,copy],
             instance,token,class_engine,put:0,serial:0,failed:false,verified:0,total_ns:0,max_ns:0,timings:[0;4],pending:None,surface,extents})
     }
     fn userd(&self,offset:usize,write:Option<u32>)->Result<u32,Error> {
@@ -2358,10 +2372,11 @@ enum PendingPresentation {
     Failed,
 }
 /// Owns live scanout and all GSP-visible backing after preparation returns.
-/// Dropping published DMA buffers quarantines them; explicit orderly shutdown
-/// and asynchronous firmware-event handling are still required before release.
+/// Dropping published DMA buffers quarantines them. Consuming shutdown drains
+/// presentation and revokes hardware access before reclaiming DMA backing.
 #[cfg(not(test))]
 pub struct RetainedDisplay {
+    shutdown:retained_shutdown::Metadata,
     presentation:Option<PendingPresentation>,
     copy:RetainedCopy,outputs:alloc::vec::Vec<RetainedOutput>,notifier:RetainedBuffer,notify_context:u32,
     _core:DisplayCommands<'static,'static,'static,'static>,

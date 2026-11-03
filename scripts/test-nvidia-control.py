@@ -7,9 +7,12 @@ ROOT=Path(__file__).resolve().parents[1]
 source=(ROOT/'kernel/src/nvidia_probe.rs').read_text()
 control=source[source.index('struct RetainedControl {'):source.index('enum PendingPresentation {')].replace('#[cfg(not(test))]','')
 demand=(ROOT/'kernel/src/nvidia_display.rs').read_text().split('#[derive(Default)]\npub struct PerformanceDemand',1)[1]
+shutdown=(ROOT/'kernel/src/nvidia_retained_shutdown.rs').read_text()
+shutdown=shutdown[shutdown.index('impl RetainedControl {'):shutdown.index('impl RetainedDisplay {')]
 fixture=r'''
 #![allow(dead_code)]
 use std::cell::{Cell,RefCell};
+use aluminos_acpi::host::HostError;
 mod aluminos_acpi {pub mod host {
     #[derive(Debug)] pub enum HostError {Denied,Invalid,Internal}
     pub trait Host {fn now_ns(&self)->u64;}
@@ -40,14 +43,33 @@ fn queue_try_receive(_: &mut Falcon<'_>,_:&mut (),rx:&mut u32)->Result<Option<[u
     if DELAY.with(|d|{let n=d.get();d.set(n.saturating_sub(1));n>0}) {return Ok(None);}
     *rx+=1;Ok(Some([0;4096]))
 }
+fn queue_exchange(device:&pci_device::Device<'_>,host:&acpi_host::BootstrapHost,queues:&mut (),tx:&mut u32,rx:&mut u32,request:&[u8;4096])->Result<[u8;4096],Error> {
+    queue_submit(device,host,queues,tx,*rx,request)?;
+    queue_try_receive(&mut Falcon{bar:(),host},queues,rx)?.ok_or(Error::Host)
+}
 fn check_rm_reply(_: &[u8],_: &[u8;4096])->Result<(),Error> {
     if FAIL.with(|f|f.get())==3 {Err(Error::Host)} else {Ok(())}
 }
-'''+control+r'''
+'''+control+shutdown+r'''
 fn fresh()->RetainedControl {RetainedControl {queues:(),client:1,subdevice:2,sequence:1,tx:0,rx:0,demand:Default::default(),pending:None,failed:false}}
 fn take()->Vec<&'static str> {EVENTS.with(|e|std::mem::take(&mut *e.borrow_mut()))}
 fn main() {
     let device=pci_device::Device(&());let host=acpi_host::BootstrapHost(Cell::new(10));
+    // Teardown is serialized with renewal and permanently poisons on errors.
+    for failure in 0..4 {
+        let mut c=fresh();FAIL.with(|f|f.set(failure));
+        let result=c.teardown_request(&device,&host,[0;4096]);
+        if failure==0 {assert!(result.is_ok());assert_eq!(c.sequence,2);assert!(!c.failed);}
+        else {
+            assert!(result.is_err());assert_eq!(c.sequence,1);assert!(c.failed);take();
+            FAIL.with(|f|f.set(0));assert!(c.teardown_request(&device,&host,[0;4096]).is_err());assert!(take().is_empty());
+        }
+        take();
+    }
+    let mut busy=fresh();assert!(!busy.begin_active(&device,&host).unwrap());take();
+    assert!(busy.teardown_request(&device,&host,[0;4096]).is_err());assert!(take().is_empty());assert!(busy.pending.is_some());
+    let mut exhausted=fresh();exhausted.sequence=u32::MAX;
+    assert!(exhausted.teardown_request(&device,&host,[0;4096]).is_err());assert!(exhausted.failed);take();
     let mut cold=fresh();assert!(!cold.begin_active(&device,&host).unwrap());assert_eq!(take(),["submit"]);
     DELAY.with(|d|d.set(1));assert!(!cold.poll_finish(&device,&host).unwrap());assert_eq!(take(),["receive"]);
     assert!(cold.pending.is_some());assert!(cold.poll_finish(&device,&host).unwrap());take();

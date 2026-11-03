@@ -558,6 +558,16 @@ def validate_retained_result(code, serial):
     total, maximum = map(int, uploads[0].groups())
     if not 0 < maximum <= total <= maximum*1026:
         raise RuntimeError('Invalid retained CE transfer timings')
+    stops = [re.fullmatch(r'AluminOS: NVIDIA shutdown pending-source=released reclaimed-buffers=([0-9]+) reclaimed-bytes=([0-9]+) firmware=unloaded reset=verified dma=disabled', line)
+             for line in lines if line.startswith('AluminOS: NVIDIA shutdown ')]
+    if len(stops) != 1 or stops[0] is None:
+        raise RuntimeError('Missing retained display shutdown evidence')
+    count, size = map(int, stops[0].groups())
+    if count <= 0 or size < count*4096 or size % 4096:
+        raise RuntimeError('Invalid retained display reclaimed backing')
+    if not lines.index(uploads[0][0]) < lines.index(stops[0][0]) < lines.index('AluminOS: TEST PASS'):
+        raise RuntimeError('Retained shutdown must follow uploads and precede success')
+
 
 
 def pin_owned_qemu(proc,qmp,pinning,directory,record_name='host-affinity.json'):
@@ -855,7 +865,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
             'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions, FPS/input latency and orderly firmware shutdown remain unverified.\n' if native_probe == 'browser' else
-            'Acceptance scope: retained Display after prepare returns, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps. Firmware shutdown, UI, input and FPS are not tested.\n' if native_probe == 'retained' else
+            'Acceptance scope: retained Display after prepare returns, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps. Also checks orderly firmware unload, requester reset and DMA backing reclamation; see outcome.json for pass/fail. UI, input and FPS are not tested.\n' if native_probe == 'retained' else
             'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, base and per-window RM objects allocated/freed, C67D consumption of an owned coherent RAM pushbuffer and two UPDATE completions through an owned instance table and guarded notifier RAM, dynamic display discovery and raw EDID checksum/timing decoding, IMP-validated RGB modes, two host-owned VRAM scanout buffers registered with GSP, readback-verified uploads, ordered non-tearing frame and blanking notifiers, physical-output disable and RM alias teardown, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 

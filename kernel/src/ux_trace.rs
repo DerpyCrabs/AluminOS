@@ -1,5 +1,6 @@
 //! Bounded, allocation-free observations. External readers validate both sequence
-//! words; contention drops an event rather than delaying the engine or an IRQ.
+//! words. A short local mask prevents preemption of the writer; cross-CPU
+//! contention still drops an event instead of spinning in an IRQ.
 #![forbid(unsafe_code)]
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 // Retain startup scheduling bursts between 250 ms external snapshots.
@@ -53,6 +54,15 @@ static WRITER:AtomicBool=AtomicBool::new(false);
 static SCANOUT_STARTED:AtomicBool=AtomicBool::new(false);
 pub fn scanout_started()->bool {SCANOUT_STARTED.load(Ordering::Relaxed)}
 pub fn record(ns:u64,kind:u64,view:u64,operation:u64,detail:u64) {
+    // No allocation, clock read, scheduling or callbacks in this section.
+    // Otherwise a local IRQ/task switch can run another writer while the
+    // interrupted writer owns WRITER, losing observations on a single CPU.
+    #[cfg(not(test))]
+    crate::arch::runtime::with_local_interrupts_masked(||record_inner(ns,kind,view,operation,detail));
+    #[cfg(test)]
+    record_inner(ns,kind,view,operation,detail);
+}
+fn record_inner(ns:u64,kind:u64,view:u64,operation:u64,detail:u64) {
     if WRITER.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_err() {
         BUFFER.dropped.fetch_add(1,Ordering::Relaxed);return;
     }

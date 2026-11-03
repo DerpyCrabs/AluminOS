@@ -1215,3 +1215,59 @@ poll-to-observed-scanout p99 was 61.229/61.651 ms. This verifies asynchronous
 admission and correctness, not a whole-interface speedup. Reproduce with the
 same animation/drag/pinning flags and `firmware-admission-trace-fat`; raw files:
 `target/remote-evidence/mind/run.rICSJiZU/logs/run-1793686627935543843-225815/`.
+
+Retained display teardown now consumes its owner. It drains a pending frame and
+firmware renewal, blanks every discovered window, disables the routed outputs,
+frees RM objects, unbinds the external page-table root and masks MSI. Firmware
+suspend, RestoreBoot, unload, requester FLR, fresh GFW completion and removal of
+the old sysmem-flush pointer must all succeed before any DMA backing is reclaimed.
+Errors retain published allocations in quarantine and report the failing phase.
+This is a driver lifecycle operation; the running shell still owns its display
+until VM termination and does not yet expose a system-shutdown action.
+
+The retained hardware case now requires this teardown after 1026 verified
+uploads/readbacks, with one additional presentation still pending at entry.
+It also requires release of that pending source before success. Production-method
+regressions cover serialized teardown requests, failure poisoning, sequence
+exhaustion, delayed timestamp publication and rejection of stale/unreadable
+notifiers. The host validator rejects missing, duplicate, misordered or invalid
+shutdown receipts.
+
+The initial teardown runs `mind/run.rn9XZEjA`, `mind/run.SBILUWwn` and
+`mind/run.8F8iicte` are retained as failures. A boolean completion value was
+incorrectly passed to the aligned progress-wait helper; the timestamp regression
+now executes the actual helper call and catches this error. The first two-cycle
+idle teardown success is `mind/run.JJCch89P`. No failed outcome was rewritten.
+
+Pending-frame teardown passed both hardware cycles in `mind/run.SA2AZEu9`;
+each released the source and reclaimed 32 DMA buffers / 106602496 bytes after
+verified unload, reset and DMA disable. Raw evidence:
+`target/remote-evidence/mind/run.SA2AZEu9/logs/run-1793688305504005460-227338/`.
+Reproduce with `scripts/remote.sh run --target x86_64 --case nvidia-retained
+--pinning 0:1 --timeout 180`. Final host tests passed in `mind/run.b5LlLL7G`;
+the browser image built in `spark-2/run.d2AWTOFX`.
+
+UI verification `mind/run.6Ku3yrPr` passed cycle 1 but rejected cycle 2 for four
+writer-contention drops (no missing captured sequence numbers). Its failed
+outcome remains intact. On one vCPU, local IRQ/task preemption can interrupt the
+trace writer while it owns WRITER. The recorder now uses the existing short,
+allocation-free local interrupt guard through publication and writer release;
+other-CPU contention still drops rather than spins. A production-recorder test
+models deferred interrupt delivery and requires two ordered complete records,
+correct revision publication and no drops. This is an observer change, so its
+timing impact must be considered when comparing runs. No completeness gate was
+relaxed.
+
+Final observer-aware verification: browser build `spark-2/run.Mpgk86IP`, host
+tests `mind/run.DdtFc5AC`, and both 180-second UI cycles `mind/run.3zy4eUSq`
+passed. Both full traces have zero missing/dropped records. The completed
+CPU-source capture was inspected and shows the shell and controlled HTTPS page;
+it is not a physical-panel photograph. Active presentations were 987/934 in
+approximately 30 seconds (31–33 unique UI updates/s), with observed interval
+p99 38.540/40.506 ms and input poll-to-observed-scanout p99 60.428/60.995 ms.
+This does not establish 60 FPS or a whole-interface speedup. Raw evidence:
+`target/remote-evidence/mind/run.3zy4eUSq/logs/run-1793689096496654686-230958/`.
+Reproduce using the existing browser animation/30-second drag/pinning command
+with `retained-shutdown-observer-fat`. CPU composition, one CPU staging copy
+and a CE upload remain; Mesa/GPU composition and QEMU/Ladybird optimization
+are outside the user's current scope.

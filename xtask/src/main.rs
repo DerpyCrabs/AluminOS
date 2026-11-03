@@ -1381,6 +1381,8 @@ fn run() -> Result<()> {
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-vfio-gpu.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-control.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-nvidia-shutdown.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-ux-trace-preemption.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-copy.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-copy-irq.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-scanout.py"]).current_dir(&root))?;

@@ -716,9 +716,20 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             writeln!(console,"AluminOS: NVIDIA retained mode={}x{} frames=1026 source-release=verified lifetime=after-prepare",info.width(),info.height()).expect("serial");
             let (uploads,verified,total_ns,max_ns)=output.copy_evidence();
             writeln!(console,"AluminOS: NVIDIA uploads engine=ce frames={uploads} readbacks={verified} staging=owned-dma cpu-copies=1 total-ns={total_ns} max-ns={max_ns}").expect("serial");
+            // Exercise consuming teardown with an actual frame still pending.
+            let image=frame.freeze().expect("shutdown source");
+            let damage=[aluminos_display::DamageRect {x:0,y:0,width:info.width(),height:info.height()}];
+            assert!(matches!(output.begin_present(image.clone(),&damage),Ok(aluminos_display::PresentProgress::Pending)));
+            let stopped=match output.shutdown() {
+                Ok(stopped)=>stopped,
+                Err(error)=>{
+                    writeln!(console,"AluminOS: NVIDIA shutdown failed phase={:?} source={:?}",error.phase,error.source).ok();
+                    writeln!(console,"AluminOS: TEST FAIL").ok();console.drain().ok();board::exit(false,summary.psci);
+                }
+            };
+            image.try_into_frame().expect("shutdown releases pending source");
+            writeln!(console,"AluminOS: NVIDIA shutdown pending-source=released reclaimed-buffers={} reclaimed-bytes={} firmware=unloaded reset=verified dma=disabled",stopped.reclaimed_buffers,stopped.reclaimed_bytes).expect("serial");
             writeln!(console,"AluminOS: TEST PASS").expect("serial");console.drain().ok();
-            // Keep all DMA owners live until the harness ends the VM. This
-            // regression does not claim normal firmware shutdown coverage.
             board::exit(true,summary.psci);
         }
         #[cfg(all(feature = "test-nvidia",not(feature="test-nvidia-retained")))]

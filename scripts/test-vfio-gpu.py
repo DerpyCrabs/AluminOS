@@ -164,7 +164,8 @@ class AssignmentTests(unittest.TestCase):
     def test_retained_requires_post_prepare_presentations_and_source_release(self):
         line='AluminOS: NVIDIA retained mode=1920x1280 frames=1026 source-release=verified lifetime=after-prepare'
         upload='AluminOS: NVIDIA uploads engine=ce frames=1026 readbacks=1026 staging=owned-dma cpu-copies=1 total-ns=10000 max-ns=100'
-        good=line+'\n'+upload+'\nAluminOS: TEST PASS\n'
+        stop='AluminOS: NVIDIA shutdown pending-source=released reclaimed-buffers=24 reclaimed-bytes=98304 firmware=unloaded reset=verified dma=disabled'
+        good=line+'\n'+upload+'\n'+stop+'\nAluminOS: TEST PASS\n'
         v.validate_retained_result(33,good)
         for code,text in [(35,good),(33,'AluminOS: TEST PASS'),(33,good+line),
                           (33,good+'AluminOS: TEST FAIL'),
@@ -174,7 +175,13 @@ class AssignmentTests(unittest.TestCase):
                           (33,good.replace(upload,'')),(33,good+'\n'+upload),
                           (33,good.replace('readbacks=1026','readbacks=1')),
                           (33,good.replace('max-ns=100','max-ns=0')),
-                          (33,good.replace('total-ns=10000','total-ns=99'))]:
+                          (33,good.replace('total-ns=10000','total-ns=99')),
+                          (33,good.replace(stop,'')),(33,good+'\n'+stop),
+                          (33,good.replace('reclaimed-buffers=24','reclaimed-buffers=0')),
+                          (33,good.replace('reclaimed-bytes=98304','reclaimed-bytes=1')),
+                          (33,good.replace('dma=disabled','dma=enabled')),
+                          (33,good.replace('pending-source=released','pending-source=retained')),
+                          (33,good.replace(stop+'\nAluminOS: TEST PASS','AluminOS: TEST PASS\n'+stop))]:
             with self.subTest(code=code,text=text),self.assertRaises(RuntimeError):
                 v.validate_retained_result(code,text)
 
