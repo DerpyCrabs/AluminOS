@@ -117,7 +117,7 @@ pub(crate) fn run(scheduler: &'static NativeScheduler,
         crate::mesa_gpu::qualify(&mut gpu);
         let stopped=gpu.shutdown().expect("Mesa GPU shutdown");
         assert!(stopped.reclaimed_buffers>0 && stopped.reclaimed_bytes>0);
-        crate::cxx_guest::output(b"AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=verified exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=false\n");
+        crate::cxx_guest::output(b"AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=false\n");
     }
     assert_eq!(scheduler.current_id(), id);
     BOTTOM.store(0, Ordering::Release);

@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include "vulkan/vulkan_core.h"
 struct nvkmd_dev;
+struct nvkmd_pdev;
 struct aluminos_nvk_identity {
    uint32_t chipset, device_id, revision, domain, bus, device, function;
    uint32_t classes[6];
@@ -36,8 +37,12 @@ struct aluminos_nvk_memory_ops {
    VkResult (*bind_va)(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
    VkResult (*free_va)(void *, uint64_t);
    VkResult (*allocate_vram)(void *, uint64_t, uint64_t, struct aluminos_nvk_memory *);
+   VkResult (*memory_budget)(void *, uint64_t *, uint64_t *);
 };
 /* Memory portion of nvkmd only; this does not create a Vulkan physical device. */
 struct nvkmd_dev *aluminos_nvk_memory_device(void *, const struct aluminos_nvk_memory_ops *, const struct aluminos_nvk_render_info *);
+/* Physical description outlives every logical device. The borrowed native
+ * owner must remain alive until this physical device is destroyed. */
+struct nvkmd_pdev *aluminos_nvk_physical_device(void *, const struct aluminos_nvk_memory_ops *, const struct aluminos_nvk_render_info *);
 bool aluminos_nvk_memory_qualification(void *, const struct aluminos_nvk_memory_ops *, const struct aluminos_nvk_render_info *);
 #endif

@@ -5,9 +5,15 @@
 #include <stdlib.h>
 #include <stdio.h>
 
+struct native_physical {
+   struct nvkmd_pdev base;
+   void *owner;
+   struct aluminos_nvk_memory_ops callbacks;
+   bool active, lost;
+};
 struct native_device {
    struct nvkmd_dev base;
-   struct nvkmd_pdev physical;
+   bool owns_physical;
    void *owner;
    struct aluminos_nvk_memory_ops callbacks;
    bool lost;
@@ -343,10 +349,42 @@ static VkResult create_context(struct nvkmd_dev *dev, struct vk_object_base *log
 static void destroy_device(struct nvkmd_dev *dev)
 {
    assert(list_is_empty(&dev->mems) && list_is_empty(&device(dev)->views) && device(dev)->contexts == 0);
+   struct native_physical *p = (struct native_physical *)dev->pdev;
+   p->lost |= device(dev)->lost;
+   p->active = false;
+   if (device(dev)->owns_physical) free(p);
    simple_mtx_destroy(&dev->mems_mutex); free(device(dev));
 }
 static const struct nvkmd_dev_ops device_ops = { .destroy = destroy_device, .alloc_mem = allocate_memory, .alloc_va = allocate_address, .create_ctx = create_context };
-struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_nvk_memory_ops *ops, const struct aluminos_nvk_render_info *info)
+static VkResult create_device(struct nvkmd_pdev *pdev, struct vk_object_base *log, struct nvkmd_dev **out)
+{
+   *out = NULL; struct native_physical *p = (struct native_physical *)pdev;
+   if (p->lost) return VK_ERROR_DEVICE_LOST;
+   /* The borrowed owner currently provides one VM/queue, exclusively. */
+   if (p->active) return VK_ERROR_INITIALIZATION_FAILED;
+   struct native_device *d = calloc(1, sizeof(*d));
+   if (!d) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   d->base.ops = &device_ops; d->base.pdev = pdev;
+   d->base.va_start = 0x200000; d->base.va_end = UINT64_C(1) << 49;
+   d->owner = p->owner; d->callbacks = p->callbacks;
+   list_inithead(&d->views); list_inithead(&d->base.mems); simple_mtx_init(&d->base.mems_mutex, mtx_plain);
+   p->active = true; *out = &d->base; return VK_SUCCESS;
+}
+static void destroy_physical(struct nvkmd_pdev *pdev)
+{
+   struct native_physical *p = (struct native_physical *)pdev;
+   assert(!p->active); free(p);
+}
+static uint64_t get_vram_used(struct nvkmd_pdev *pdev)
+{
+   struct native_physical *p = (struct native_physical *)pdev;
+   uint64_t total = 0, available = 0;
+   if (p->lost || p->callbacks.memory_budget(p->owner, &total, &available) != VK_SUCCESS ||
+       total != pdev->dev_info.vram_size_B || available > total) return pdev->dev_info.vram_size_B;
+   return total - available;
+}
+static const struct nvkmd_pdev_ops physical_ops = { .destroy = destroy_physical, .create_dev = create_device, .get_vram_used = get_vram_used };
+struct nvkmd_pdev *aluminos_nvk_physical_device(void *owner, const struct aluminos_nvk_memory_ops *ops, const struct aluminos_nvk_render_info *info)
 {
    if (!info || !info->sm || info->sm > UINT8_MAX || !info->tpc_count || info->tpc_count > UINT16_MAX ||
        !info->mp_per_tpc || info->mp_per_tpc > UINT8_MAX || !info->max_warps_per_mp || info->max_warps_per_mp > UINT8_MAX ||
@@ -359,39 +397,46 @@ struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_
       return NULL;
    for (unsigned i = 0; i < 6; i++)
       if (id->classes[i] > UINT16_MAX) return NULL;
-   if (!owner || !ops || !ops->allocate || !ops->free || !ops->execute || !ops->allocate_va || !ops->bind_va || !ops->free_va || !ops->allocate_vram) return NULL;
-   struct native_device *d = calloc(1, sizeof(*d));
-   if (!d) return NULL;
-   d->owner = owner; d->callbacks = *ops;
-   d->base.ops = &device_ops; d->base.pdev = &d->physical;
-   d->base.va_start = 0x200000; d->base.va_end = UINT64_C(1) << 49;
-   d->physical.bind_align_B = 4096;
-   d->physical.dev_info.type = NV_DEVICE_TYPE_DIS;
-   d->physical.dev_info.vram_size_B = info->native_heap;
-   d->physical.dev_info.chipset = id->chipset;
-   d->physical.dev_info.device_id = id->device_id;
-   d->physical.dev_info.pci.domain = id->domain;
-   d->physical.dev_info.pci.bus = id->bus;
-   d->physical.dev_info.pci.dev = id->device;
-   d->physical.dev_info.pci.func = id->function;
-   d->physical.dev_info.pci.revision_id = id->revision;
-   snprintf(d->physical.dev_info.chipset_name, sizeof(d->physical.dev_info.chipset_name), "NV%03X", id->chipset);
-   d->physical.dev_info.cls_copy = id->classes[0];
-   d->physical.dev_info.cls_eng2d = id->classes[1];
-   d->physical.dev_info.cls_eng3d = id->classes[2];
-   d->physical.dev_info.cls_m2mf = id->classes[3];
-   d->physical.dev_info.cls_compute = id->classes[4];
-   d->physical.dev_info.cls_gpfifo = id->classes[5];
-   d->physical.dev_info.sm = info->sm;
-   d->physical.dev_info.tpc_count = info->tpc_count;
-   d->physical.dev_info.mp_per_tpc = info->mp_per_tpc;
-   d->physical.dev_info.max_warps_per_mp = info->max_warps_per_mp;
-   d->physical.dev_info.gpc_count = info->gpc_count;
-   memcpy(d->physical.dev_info.device_name, info->name, sizeof(info->name));
+   if (!owner || !ops || !ops->allocate || !ops->free || !ops->execute || !ops->allocate_va || !ops->bind_va || !ops->free_va || !ops->allocate_vram || !ops->memory_budget) return NULL;
+   struct native_physical *p = calloc(1, sizeof(*p));
+   if (!p) return NULL;
+   p->owner = owner; p->callbacks = *ops; p->base.ops = &physical_ops;
+   p->base.kmd_info.has_get_vram_used = true;
+   p->base.bind_align_B = 4096;
+   p->base.dev_info.type = NV_DEVICE_TYPE_DIS;
+   p->base.dev_info.vram_size_B = info->native_heap;
+   p->base.dev_info.chipset = id->chipset;
+   p->base.dev_info.device_id = id->device_id;
+   p->base.dev_info.pci.domain = id->domain;
+   p->base.dev_info.pci.bus = id->bus;
+   p->base.dev_info.pci.dev = id->device;
+   p->base.dev_info.pci.func = id->function;
+   p->base.dev_info.pci.revision_id = id->revision;
+   snprintf(p->base.dev_info.chipset_name, sizeof(p->base.dev_info.chipset_name), "NV%03X", id->chipset);
+   p->base.dev_info.cls_copy = id->classes[0];
+   p->base.dev_info.cls_eng2d = id->classes[1];
+   p->base.dev_info.cls_eng3d = id->classes[2];
+   p->base.dev_info.cls_m2mf = id->classes[3];
+   p->base.dev_info.cls_compute = id->classes[4];
+   p->base.dev_info.cls_gpfifo = id->classes[5];
+   p->base.dev_info.sm = info->sm;
+   p->base.dev_info.tpc_count = info->tpc_count;
+   p->base.dev_info.mp_per_tpc = info->mp_per_tpc;
+   p->base.dev_info.max_warps_per_mp = info->max_warps_per_mp;
+   p->base.dev_info.gpc_count = info->gpc_count;
+   memcpy(p->base.dev_info.device_name, info->name, sizeof(info->name));
    static const struct vk_sync_type *const sync_types[] = { &aluminos_nvk_sync_type, NULL };
-   d->physical.sync_types = sync_types;
-   list_inithead(&d->views); list_inithead(&d->base.mems); simple_mtx_init(&d->base.mems_mutex, mtx_plain);
-   return &d->base;
+   p->base.sync_types = sync_types;
+   return &p->base;
+}
+
+struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_nvk_memory_ops *ops, const struct aluminos_nvk_render_info *info)
+{
+   struct nvkmd_pdev *p = aluminos_nvk_physical_device(owner, ops, info);
+   if (!p) return NULL;
+   struct nvkmd_dev *d = NULL;
+   if (create_device(p, NULL, &d) != VK_SUCCESS) { destroy_physical(p); return NULL; }
+   device(d)->owns_physical = true; return d;
 }
 
 static bool submit_copy(struct nvkmd_ctx *ctx, struct nvkmd_mem *commands,
@@ -563,9 +608,32 @@ finish:
    return ok;
 }
 
+static bool qualify_physical(void *owner, const struct aluminos_nvk_memory_ops *ops, const struct aluminos_nvk_render_info *info)
+{
+   struct nvkmd_pdev *p = aluminos_nvk_physical_device(owner, ops, info);
+   if (!p) return false;
+   bool ok = p->kmd_info.has_get_vram_used && p->dev_info.vram_size_B == info->native_heap;
+   uint64_t baseline = nvkmd_pdev_get_vram_used(p);
+   for (unsigned generation = 0; generation < 2 && ok; generation++) {
+      struct nvkmd_dev *d = NULL, *duplicate = NULL;
+      if (nvkmd_pdev_create_dev(p, NULL, &d) != VK_SUCCESS) { ok = false; break; }
+      ok &= d->pdev == p && nvkmd_pdev_create_dev(p, NULL, &duplicate) == VK_ERROR_INITIALIZATION_FAILED && duplicate == NULL;
+      struct nvkmd_mem *m = NULL;
+      if (nvkmd_dev_alloc_mem(d, NULL, 65536, 65536, NVKMD_MEM_VRAM, &m) != VK_SUCCESS) ok = false;
+      else {
+         ok &= nvkmd_pdev_get_vram_used(p) == baseline + 65536;
+         nvkmd_mem_unref(m);
+         ok &= nvkmd_pdev_get_vram_used(p) == baseline;
+      }
+      nvkmd_dev_destroy(d);
+      ok &= p->dev_info.vram_size_B == info->native_heap;
+   }
+   nvkmd_pdev_destroy(p); return ok;
+}
+
 bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_memory_ops *ops, const struct aluminos_nvk_render_info *info)
 {
-   if (!qualify_map_failure()) return false;
+   if (!qualify_map_failure() || !qualify_physical(owner, ops, info)) return false;
    struct nvkmd_dev *dev = aluminos_nvk_memory_device(owner, ops, info);
    if (!dev) return false;
    if (dev->pdev->dev_info.vram_size_B != info->native_heap || dev->pdev->dev_info.bar_size_B != 0) {
