@@ -17,6 +17,20 @@ class TargetArchives(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify_symbols('nir_shader_create T 0 10\n', ['nir_opt_algebraic'])
 
+class NativeTime(unittest.TestCase):
+    def test_sleep_preserves_remaining_time_and_stops_on_permanent_error(self):
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        root = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as directory:
+            binary = str(Path(directory) / 'native-time')
+            subprocess.run(['cc', '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-Wall', '-Wextra',
+                            '-Werror', '-I' + str(root), str(root / 'fixtures/native_time.c'),
+                            '-o', binary], check=True)
+            subprocess.run([binary], check=True, timeout=5)
+
+
 class TargetBindings(unittest.TestCase):
     def test_only_literal_upstream_binding_options(self):
         from target_bindings import meson_strings

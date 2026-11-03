@@ -51,6 +51,29 @@ def run(work, sdk):
         stream.seek(0)
         with tarfile.open(fileobj=stream, mode='r:*') as tar:
             meson = tar.extractfile('mesa-' + pin['version'] + '/meson.build').read().decode()
+            log = tar.extractfile('mesa-' + pin['version'] + '/src/util/log.c').read().decode()
+            native_sources = {name: tar.extractfile('mesa-' + pin['version'] + '/src/util/' + name).read().decode()
+                              for name in ('os_time.c', 'os_misc.c')}
+    native_time = Path(__file__).with_name('native_time.h').read_bytes()
+    native_time_path = source / 'src/util/aluminos_native_time.h'
+    if not native_time_path.exists() or native_time_path.read_bytes() != native_time:
+        native_time_path.write_bytes(native_time)
+    for name, text in native_sources.items():
+        if name == 'os_time.c':
+            text = text.replace('#if DETECT_OS_POSIX_LITE', '#if DETECT_OS_POSIX_LITE || defined(__aluminos__)')
+            text = text.replace('#include "os_time.h"', '#include "os_time.h"\n#ifdef __aluminos__\n#include "aluminos_native_time.h"\n#endif')
+            text = text.replace('#elif DETECT_OS_POSIX\n   usleep(usecs);', '#elif defined(__aluminos__)\n   aluminos_mesa_sleep_us(usecs);\n#elif DETECT_OS_POSIX\n   usleep(usecs);')
+        else:
+            text = text.replace('#elif DETECT_OS_FUCHSIA\n#include <unistd.h>', '#elif defined(__aluminos__)\n#include <unistd.h>\n#elif DETECT_OS_FUCHSIA\n#include <unistd.h>')
+        path = source / 'src/util' / name
+        if path.read_text() != text: path.write_text(text)
+    # Process-name declarations are portable; only syslog requires POSIX.
+    # The file logger also uses this declaration on non-POSIX platforms.
+    old_log = '#if DETECT_OS_POSIX\n#include <syslog.h>\n#include "util/u_process.h"\n#endif'
+    if log.count(old_log) != 1: raise ValueError('Mesa logger includes changed')
+    log = log.replace(old_log, '#include "util/u_process.h"\n#if DETECT_OS_POSIX\n#include <syslog.h>\n#endif')
+    if (source / 'src/util/log.c').read_text() != log:
+        (source / 'src/util/log.c').write_text(log)
     old = "# check for dl support\ndep_dl = null_dep\nif host_machine.system() != 'windows'"
     if meson.count(old) != 1: raise ValueError('Mesa dl configuration changed')
     meson = meson.replace(old, "# check for dl support\ndep_dl = null_dep\nif not ['windows', 'aluminos'].contains(host_machine.system())")
@@ -84,7 +107,7 @@ def run(work, sdk):
                                       str(sysroot / 'usr/lib/libc.a')], env=env, text=True)
     defined = {parts[0] for line in symbols.splitlines()
                if len(parts := line.split()) >= 3 and parts[1] in ('T', 'W')}
-    functions = sorted(defined & {'clock_gettime', 'posix_memalign', 'aligned_alloc'})
+    functions = sorted(defined & {'clock_gettime', 'posix_memalign', 'aligned_alloc', 'sysconf'})
     properties = '\n'.join('has_function_' + name + ' = true' for name in functions)
     (work / 'target-libc-functions.json').write_text(json.dumps(functions, indent=2) + '\n')
     cross = work / 'x86_64-aluminos.ini'
@@ -119,7 +142,8 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
                         '-Dgles2=disabled', '-Dgbm=disabled', '-Dbuild-tests=false',
                         '-Dmesa-clc=auto', '-Dllvm=disabled', '-Dshader-cache=disabled'], env=env, check=True)
     subprocess.run(['ninja', '-C', str(build), '-j4', 'src/compiler/nir/libnir.a',
-                    'src/compiler/libcompiler.a'], env=env, check=True)
+                    'src/compiler/libcompiler.a', 'src/util/libmesa_util.a',
+                    'src/util/libmesa_util_simd.a', 'src/c11/impl/libmesa_util_c11.a'], env=env, check=True)
     build_bindings(work, sdk, env)
     build_nak_c(work, sdk, env)
     build_nak_bindings(work, env)
@@ -128,6 +152,9 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
     for relative, required in [
             ('src/compiler/nir/libnir.a', ['nir_shader_create', 'nir_opt_dce', 'nir_opt_algebraic']),
             ('src/compiler/libcompiler.a', ['glsl_type_singleton_init_or_ref']),
+            ('src/util/libmesa_util.a', ['ralloc_size', '_mesa_hash_table_create', 'os_time_sleep']),
+            ('src/util/libmesa_util_simd.a', ['util_streaming_load_memcpy']),
+            ('src/c11/impl/libmesa_util_c11.a', ['c23_timespec_get']),
             ('../target-nak-c/libnak_c.a', ['nak_preprocess_nir', 'nak_postprocess_nir'])]:
         archive_path = build / relative
         members = subprocess.check_output([str(llvm / 'llvm-ar'), 't', str(archive_path)], env=env, text=True).splitlines()
