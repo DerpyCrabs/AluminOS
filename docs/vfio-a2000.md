@@ -1324,3 +1324,17 @@ lower_bounded, smallvec, vec_pair) now compile for `x86_64-unknown-none` without
 regression passed, as did four preparation/adaptation tests and the existing
 NVIDIA host suite. This is compiler-library portability only: full NAK/NIR,
 its runtime services, the native nvkmd backend and Vulkan rendering remain.
+
+The core/alloc build now also covers CFG, dataflow, enum_as_u8 and NAK's
+union_find (11 modules, 47 passing tests). HashMap uses the already repository-
+pinned hashbrown 0.15.5 with no default features; callers retain their explicit
+BuildHasher. Both upstream library licenses remain beside its extracted source.
+Host-only test randomness stays outside the guest build.
+
+The same remote host-check now builds `mesa_clc` and `vtn_bindgen2` incrementally
+under `target/mesa/host-build/`. An original OpenCL library fixture must compile
+to SPIR-V, pass `spirv-val`, generate its named NIR binding, and compile that
+binding as C++ with Mesa's own build flags. This chain and the full host suite
+passed in `mind/run.txy9RthC`; outputs remain in the runner's ignored
+`target/mesa/host-generator-test/`. These are host build tools and a native
+compiler-utilities rlib, not a target NAK library or an installed Vulkan ICD.

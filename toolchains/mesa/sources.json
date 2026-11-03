@@ -3,5 +3,11 @@
     "version": "26.2.6",
     "url": "https://archive.mesa3d.org/mesa-26.2.6.tar.xz",
     "sha256": "b9436b3e1a8be76fbd4823dc884f90596ab7c6ac5e1867a305e66ffccfb31a92"
+  },
+  "hashbrown": {
+    "version": "0.15.5",
+    "url": "https://static.crates.io/crates/hashbrown/hashbrown-0.15.5.crate",
+    "sha256": "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1",
+    "license": "MIT OR Apache-2.0"
   }
 }
