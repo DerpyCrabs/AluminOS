@@ -32,6 +32,11 @@ struct aluminos_nvk_scene {
 };
 #define VK(s) (&nvk_device_from_handle((s)->device)->vk.dispatch_table)
 
+VkResult aluminos_nvk_scene_budget(struct aluminos_nvk_scene *s, uint64_t *total, uint64_t *available)
+{
+   return aluminos_nvk_owner_callbacks()->sysmem_budget(s->owner, total, available);
+}
+
 void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
 {
    if (!s) return;

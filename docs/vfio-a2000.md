@@ -1595,3 +1595,26 @@ Both native Mesa cycles passed in `mind/run.R8eler3j`: the translucent transient
 layer matched scanout pixels, moving it uploaded zero bytes, and clearing it
 released its texture. Full session teardown restored VRAM. These tests do not
 establish physical IME interaction or sustained 60 fps.
+
+Controlled immutable-window qualification now recreates four Vulkan compositor
+sessions and measures 300 frames per session, with serial output and readback
+outside each measured series. `mind/run.EwzOQUF5` passed both complete hardware
+cycles: 2400 frames at the selected 1920×1280 mode, approximately 60.002 observed
+presentations/s, maximum interval 16.682 ms, and no intervals over 16.9 ms.
+Moving windows uploaded zero bytes; final scanout pixels matched the CPU oracle.
+Closing windows reclaimed textures, and every session restored VRAM, live GPU
+allocations and the entire process physical-memory pool to their baselines.
+These are busy-polling capacity measurements, not production CPU-efficiency or
+Ladybird frame-rate claims. Per-cycle `compositor-motion.json` retains phase
+statistics; serial logs retain all samples.
+
+This test exposed the x86 libc frg reactivation defect fixed by the normal input
+derivative described in `toolchains/cxx/README.md`. Earlier failures, including
+`mind/run.dfzuYRmc` and `mind/run.Jm5yLg7B`, remain archived: repeated sessions
+grew the process pool despite releasing all GPU payload allocations. With the
+fix, both real browser GPU cycles also passed in `mind/run.H03MjjG5`, including
+startup scanout verification, input and repeated window movement. Reproduce
+with the normal Mesa-enabled build and matching FAT image using the commands
+above; raw artifacts remain under ignored `target/remote-evidence/` and
+`target/nvk-port/`. Long-run browser lifetime, graceful browser GPU shutdown and
+human confirmation of the GPU interface remain outstanding.

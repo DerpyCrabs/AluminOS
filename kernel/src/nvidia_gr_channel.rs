@@ -21,6 +21,11 @@ struct View {lease:crate::nvidia_gpu_va::Lease,kind:u8,bindings:crate::nvidia_gp
 struct Pending {next:u32,serial:u32,fenced:bool,completion:ce::ValueCompletion}
 impl Channel {
     pub(super) fn memory_budget(&self)->(u64,u64) { self.context.memory_budget() }
+    #[cfg(feature="test-mesa-nvidia")]
+    pub(super) fn residency(&self)->(usize,usize,usize,u64,u64) {
+        (self.memory.len(),self.vram.len(),self.views.len(),self.context.storage().1,
+            self.memory.iter().map(|m|m.buffer.len() as u64).sum())
+    }
     const FENCE:u64=0x222000;
     pub(super) fn prepare(device:&'static crate::pci_device::Device<'static>,
         host:&'static crate::acpi_host::BootstrapHost,domain:&'static crate::dma::Domain<'static,'static>,

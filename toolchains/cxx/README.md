@@ -1,5 +1,17 @@
 # Native C/C++ toolchain and sysroot entry
 
+Normal x86 native/browser input freezing now derives libc and its allocator
+bridge with the existing capacity-aware frg reactivation fix from
+`arm-browser/derivative13/recipe/reactivation.patch`. A 32768-byte bucket has
+only seven objects, so the former fixed threshold of eight prevented reuse.
+`frg_reactivation.py` discovers actual header consumers through compiler
+dependencies, reproduces each original object's non-debug bytes before
+rebuilding it, and preserves all other archive members. The SDK stays immutable.
+The owner/remote/mixed regression cases run against both original and corrected
+headers. Build commands are unchanged; generated objects, controls, dependencies
+and hash manifests live under ignored `target/cxx-frg-reactivation/` on the runner.
+The qualified x86 closure rebuilt 50 libc consumers and the allocator bridge.
+
 **Current milestone:** 22 genuine upstream Ladybird archives, including LibJS,
 LibUnicode, LibGfx, LibHTTP, LibMedia and full LibCore, compile for both native targets. CPU Skia/fonts,
 SDL and 15 LibWeb syntax/canvas/binding objects also compile. WebGL is explicitly

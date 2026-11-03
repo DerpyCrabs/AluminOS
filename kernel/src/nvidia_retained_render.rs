@@ -138,6 +138,11 @@ impl RetainedDisplay {
         if self.control.failed {return Err(HostError::Denied.into());}
         Ok(self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.memory_budget())
     }
+    #[cfg(feature="test-mesa-nvidia")]
+    pub fn render_residency(&self)->Result<(usize,usize,usize,u64,u64),Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        Ok(self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.residency())
+    }
     pub fn render_vram_capacity(&self)->Result<(u64,u64),Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         Ok(self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.heap.capacity())

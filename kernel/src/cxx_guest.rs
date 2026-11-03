@@ -116,6 +116,14 @@ pub(crate) fn output(bytes: &[u8]) {
 fn stage(name: &str) {
     if !with_console(|c| { writeln!(c, "AluminOS: native-startup stage={name}").ok(); }) { fatal(); }
 }
+#[cfg(feature="test-mesa-nvidia")]
+pub(crate) fn qualification_now_ns()->u64 {
+    let s=services().expect("native clock service");
+    let _mask=Mask::new(s.host);
+    s.host.now_ns()
+}
+#[cfg(feature="test-mesa-nvidia")]
+pub(crate) fn qualification_failure()->! {fatal()}
 fn entropy(out: &mut [u8]) -> native::Result<()> {
     if !context_ok() { return Err(native::Error::Denied); }
     arch::entropy::fill(out).map_err(|_| native::Error::Io)

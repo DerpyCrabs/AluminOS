@@ -29,4 +29,6 @@ VkResult aluminos_nvk_scene_present(struct aluminos_nvk_scene *,
 VkResult aluminos_nvk_scene_pending_submission(struct aluminos_nvk_scene *, uint64_t *, uint64_t *);
 /* Qualification only, after presentation: actual scanout bytes, same format. */
 VkResult aluminos_nvk_scene_readback(struct aluminos_nvk_scene *, void *, size_t, size_t);
+/* Diagnostic process-wide physical pool, queried through the exclusive owner. */
+VkResult aluminos_nvk_scene_budget(struct aluminos_nvk_scene *, uint64_t *, uint64_t *);
 #endif

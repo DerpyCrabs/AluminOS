@@ -158,6 +158,9 @@ def freeze_files(output, records, provenance):
 
 def freeze(output, entry_root=ENTRY, bridge=BRIDGE):
     records, provenance = inputs(entry_root, bridge)
+    from frg_reactivation import apply
+    records, proof = apply(records, entry_root)
+    provenance['frg_reactivation'] = digest(proof)
     freeze_files(output, records, provenance)
 
 

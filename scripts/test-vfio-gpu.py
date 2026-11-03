@@ -11,7 +11,32 @@ v = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(v)
 
 
+def motion_fixture():
+    rows = []
+    for i in range(1200):
+        r, f = divmod(i, 300); start = 1_000_000_000 + i*16_666_667
+        rows.append(f'AluminOS: MESA motion round={r} frame={f} start={start} captured={start+1000} submitted={start+100_000} retired={start+16_000_000} stamp={i+100} polls=10')
+    rows.extend(f'AluminOS: MESA motion-memory round={r} free=4096 baseline-free=8192 context-bytes=8192 baseline-context=4096 memory=0 vram=0 views=0 baseline-memory=0 baseline-vram=0 baseline-views=0 payload-bytes=0 baseline-payload=0' for r in range(4))
+    rows.append('AluminOS: MESA motion-done rounds=4 frames=300 extent=1920x1080 upload-bytes=0 final-pixels=verified close=reclaimed vram-restored=1 sysmem=payload-reclaimed pool=plateau polling=busy')
+    return '\n'.join(rows)
+
 class AssignmentTests(unittest.TestCase):
+    def test_controlled_motion_preserves_slow_and_incomplete_results(self):
+        serial = motion_fixture(); result = v.summarize_mesa_motion(serial)
+        self.assertAlmostEqual(result['observed_presentations_per_second'],60,places=4)
+        self.assertEqual(result['intervals_over_16_9_ms'],0)
+        self.assertEqual(v.summarize_mesa_motion(serial.replace('free=4096','free=0'))['process_pool_growth_bytes'],8192)
+        existing = serial.replace(' memory=0',' memory=1').replace(' baseline-memory=0',' baseline-memory=1')
+        self.assertEqual(v.summarize_mesa_motion(existing)['frames'],1200)
+        self.assertEqual(len(result['round_rates']),4)
+        self.assertTrue(all(abs(rate-60)<0.0001 for rate in result['round_rates']))
+        slow = serial
+        for field in ('start','captured','submitted','retired'):
+            slow = v.re.sub(field+r'=(\d+)',lambda m:field+'='+str(int(m[1])*2),slow)
+        self.assertAlmostEqual(v.summarize_mesa_motion(slow)['observed_presentations_per_second'],30,places=4)
+        for bad in ['\n'.join(serial.splitlines()[1:]),serial+'\n'+serial.splitlines()[0],serial.replace('frame=1 ','frame=0 '),serial.replace('polls=10','polls=0'),serial.replace(' memory=0',' memory=1'),serial.replace(' payload-bytes=0',' payload-bytes=4096'),serial.replace('round=3 free=4096','round=3 free=0'),serial.replace('round=3 free=4096 baseline-free=8192 context-bytes=8192','round=3 free=0 baseline-free=8192 context-bytes=12288'),serial.replace('upload-bytes=0','upload-bytes=4'),serial.replace('submitted=1000100000','submitted=999999999')]:
+            with self.subTest(bad=bad[:100]),self.assertRaises(RuntimeError):v.summarize_mesa_motion(bad)
+
     def test_explicit_drag_duration_rejects_invalid_or_unrelated_runs(self):
         for args in [ ['--drag-seconds','0','--browser'], ['--drag-seconds','16','--seconds','15','--browser'],
                      ['--browser-animation'], ['--drag-seconds','10'], ['--drag-seconds','-1','--browser'] ]:
@@ -216,7 +241,7 @@ class AssignmentTests(unittest.TestCase):
         queue='AluminOS: MESA desktop-queue frames=5 submit=deferred commands=retained retirement=fence-poll'
         desktop_done='AluminOS: MESA desktop frames=5 upload-bytes=8192 motion=zero-upload resize=zero-upload close=reclaimed scanout=verified vram-restored=1'
 
-        good='\n'.join([scanout,split,topology,memory,identity,owner,execution,loss,deferred,sync,metadata,frontend[0],composite,texture,renders[0],presents[0],devices[0],resources[0],frontend[1],composite,texture,renders[1],presents[1],devices[1],resources[1],*desktop,transient,handoff,queue,desktop_done,gpu,compiler,entry,'AluminOS: TEST PASS'])
+        good='\n'.join([scanout,split,topology,memory,identity,owner,execution,loss,deferred,sync,metadata,frontend[0],composite,texture,renders[0],presents[0],devices[0],resources[0],frontend[1],composite,texture,renders[1],presents[1],devices[1],resources[1],*desktop,transient,handoff,queue,desktop_done,motion_fixture(),gpu,compiler,entry,'AluminOS: TEST PASS'])
         v.validate_mesa_result(33,good)
         for text in [good.replace(transient,''),good+'\n'+transient,good.replace('textures=3','textures=2'),good.replace(handoff,''),good+'\n'+handoff,good.replace('producer=independent','producer=borrowed'),good.replace(queue,''),good+'\n'+queue,good.replace('commands=retained','commands=released'),good.replace(deferred,''),good+'\n'+deferred,good.replace('binary-move=retained','binary-move=lost'),good.replace(execution,''),good+'\n'+execution,good.replace('receipts=stable','receipts=reused'),good.replace(split,''),good+'\n'+split,good.replace('pending-release=denied','pending-release=allowed'),good.replace(desktop[0],''),good.replace(desktop_done,''),good.replace('textures=0','textures=2'),good.replace('motion=zero-upload','motion=uploaded'),good.replace('stamp=7','stamp=6'),good.replace(composite,''),good+'\n'+composite,good.replace('alpha=verified','alpha=failed'),good.replace('pixels=2304','pixels=768'),good.replace(texture,''),good+'\n'+texture,good.replace('upload-bytes=1056','upload-bytes=3072'),good.replace(metadata,''),good+'\n'+metadata,good.replace('alias-copies=36','alias-copies=0'),good.replace('dependency=verified','dependency=failed'),good.replace(owner,''),good+'\n'+owner,good.replace('gpu-submissions=24','gpu-submissions=0'),good.replace(loss,''),good+'\n'+loss,good.replace('terminal=verified','terminal=failed'),good.replace(presents[0],''),good+'\n'+presents[1],good.replace('stamp=2','stamp=1'),good.replace('pitch=7680','pitch=7681'),good.replace('pixels=2073600','pixels=1'),good.replace('cpu-copy=0','cpu-copy=1'),good.replace(scanout,''),good+'\n'+scanout,good.replace('flip-retire=verified','flip-retire=failed'),good.replace(resources[0],''),good+'\n'+resources[1],good.replace('vram-restored=1','vram-restored=0'),good.replace(renders[0],''),good+'\n'+renders[1],good.replace('pixels=4096','pixels=1'),good.replace('extent=96x64','extent=64x64'),good.replace(sync,''),good+'\n'+sync,good.replace(devices[0],''),good+'\n'+devices[1],good.replace('verified=1','verified=0'),good.replace('fill-copy-bytes=65536','fill-copy-bytes=4'),good.replace('destroyed=true','destroyed=false'),good.replace(frontend[0],''),good+'\n'+frontend[1],good.replace('valid=1','valid=0'),good.replace('heaps=2','heaps=1'),good.replace('shared=49152','shared=0'),good.replace('generation=1','generation=0'),good.replace(memory,''),good+'\n'+memory,good.replace('heap=5368709120','heap=0'),
                      good.replace('free=4294967296','free=6442450944'),good.replace('mappable=6442450944','mappable=1'),good.replace('native-free=4294901760','native-free=5000000000'),

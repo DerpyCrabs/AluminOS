@@ -561,6 +561,60 @@ def validate_native_result(code, serial, require_nak=False):
         raise RuntimeError('Invalid channel method buffer extent')
 
 
+def summarize_mesa_motion(serial):
+    records = []
+    for line in serial.splitlines():
+        if not line.startswith('AluminOS: MESA motion '):
+            continue
+        m = re.fullmatch(r'AluminOS: MESA motion round=(\d+) frame=(\d+) start=(\d+) captured=(\d+) submitted=(\d+) retired=(\d+) stamp=(\d+) polls=(\d+)', line)
+        if not m:
+            raise RuntimeError('Malformed compositor motion sample')
+        records.append(tuple(map(int, m.groups())))
+    done = re.findall(r'^AluminOS: MESA motion-done rounds=4 frames=300 extent=(\d+)x(\d+) upload-bytes=0 final-pixels=verified close=reclaimed vram-restored=1 sysmem=payload-reclaimed pool=plateau polling=busy$', serial, re.M)
+    if len(done) != 1 or len(records) != 1200 or not all(0 < int(n) <= 8192 for n in done[0]):
+        raise RuntimeError('Incomplete compositor motion qualification')
+    memory = re.findall(r'^AluminOS: MESA motion-memory round=(\d+) free=(\d+) baseline-free=(\d+) context-bytes=(\d+) baseline-context=(\d+) memory=(\d+) vram=(\d+) views=(\d+) baseline-memory=(\d+) baseline-vram=(\d+) baseline-views=(\d+) payload-bytes=(\d+) baseline-payload=(\d+)$', serial, re.M)
+    if len(memory) != 4:
+        raise RuntimeError('Missing compositor lifecycle memory accounting')
+    memory = [tuple(map(int,row)) for row in memory]
+    for i, row in enumerate(memory):
+        round_, free, baseline, context, initial, allocations, vram, views, initial_allocations, initial_vram, initial_views, payload, initial_payload = row
+        if round_ != i or (allocations,vram,views,payload) != (initial_allocations,initial_vram,initial_views,initial_payload) or free > baseline or context < initial:
+            raise RuntimeError('Unaccounted compositor memory')
+        if row[1:] != memory[0][1:]:
+            raise RuntimeError('Repeated compositor lifecycle memory did not plateau')
+    phases = {name: [] for name in ('capture_ns', 'encode_ns', 'retirement_observation_ns', 'interval_ns', 'gpu_delta_ticks', 'polls')}
+    previous = None
+    round_intervals = [[] for _ in range(4)]
+    for index, r in enumerate(records):
+        round_, frame, start, captured, submitted, retired, stamp, polls = r
+        if (round_, frame) != divmod(index, 300) or not 0 < start <= captured <= submitted < retired or not polls or not stamp:
+            raise RuntimeError('Invalid compositor motion chronology')
+        if previous:
+            if start < previous[5] or stamp <= previous[6]:
+                raise RuntimeError('Compositor motion clock regressed')
+            if frame:
+                phases['interval_ns'].append(retired - previous[5])
+                round_intervals[round_].append(retired - previous[5])
+                phases['gpu_delta_ticks'].append(stamp - previous[6])
+        for key, value in [('capture_ns', captured-start), ('encode_ns', submitted-captured),
+                           ('retirement_observation_ns', retired-submitted), ('polls', polls)]:
+            phases[key].append(value)
+        previous = r
+    def stats(values):
+        ordered = sorted(values)
+        return dict(min=ordered[0], median=ordered[len(ordered)//2], p95=ordered[(len(ordered)-1)*95//100], max=ordered[-1])
+    intervals = phases['interval_ns']
+    return dict(scope='Controlled immutable-window capacity; busy polling, not production CPU efficiency. GPU stamps are raw ticks.',
+                frames=len(records), extent=list(map(int, done[0])), rounds=4,
+                retained_context_growth_bytes=memory[0][3]-memory[0][4],
+                process_pool_growth_bytes=memory[0][2]-memory[0][1],
+                observed_presentations_per_second=len(intervals)*1e9/sum(intervals),
+                intervals_over_16_9_ms=sum(n > 16_900_000 for n in intervals),
+                round_rates=[len(values)*1e9/sum(values) for values in round_intervals],
+                measurements={key:stats(values) for key, values in phases.items()})
+
+
 def validate_mesa_result(code, serial):
     lines = serial.splitlines()
     topology = [line for line in lines if re.fullmatch(r'AluminOS: MESA topology=gsp sm=[1-9][0-9]* tpc=[1-9][0-9]* mp-per-tpc=[1-9][0-9]* warps=[1-9][0-9]* gpc=[1-9][0-9]*', line)]
@@ -684,12 +738,20 @@ def validate_mesa_result(code, serial):
     desktop_done = f'AluminOS: MESA desktop frames=5 upload-bytes={uploaded_total} motion=zero-upload resize=zero-upload close=reclaimed scanout=verified vram-restored=1'
     if lines.count(desktop_done) != 1 or not lines.index(desktop[-1]) < lines.index(desktop_done) < lines.index(marker):
         raise RuntimeError('Missing Desktop resource restoration')
+    motion = summarize_mesa_motion(serial)
+    if tuple(motion['extent']) != desktop_extent:
+        raise RuntimeError('Compositor motion output differs from qualified Desktop')
+    motion_lines = [line for line in lines if line.startswith('AluminOS: MESA motion ')]
+    motion_done = [line for line in lines if line.startswith('AluminOS: MESA motion-done ')]
+    if len(motion_done) != 1 or not lines.index(desktop_done) < lines.index(motion_lines[0]) < lines.index(motion_lines[-1]) < lines.index(motion_done[0]) < lines.index(marker):
+        raise RuntimeError('Compositor motion lifecycle mismatch')
     compiler = [line for line in lines if line == 'AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false']
     entry = [line for line in lines if re.fullmatch(r'AluminOS: CXX entry=0 constructors=[1-9][0-9]* tls=[1-9][0-9]* thread=[1-9][0-9]* returned=true', line)]
     if code != 33 or lines.count(marker) != 1 or len(compiler) != 1 or len(entry) != 1 or lines.count('AluminOS: TEST PASS') != 1 or 'AluminOS: TEST FAIL' in lines:
         raise RuntimeError('Incomplete native Mesa/GPU runtime qualification')
     if not lines.index(topology[0]) < lines.index(identity[0]) < lines.index(marker) < lines.index(compiler[0]) < lines.index(entry[0]) < lines.index('AluminOS: TEST PASS'):
         raise RuntimeError('Native Mesa/GPU qualification order mismatch')
+    return motion
 
 
 def validate_retained_result(code, serial):
@@ -981,7 +1043,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     (directory/'failure-state.json').write_text(json.dumps(failure, indent=2))
                     raise RuntimeError('Native A2000 probe timed out')
                 serial = (directory/'serial.log').read_text()
-                if mesa: validate_mesa_result(proc.returncode, serial)
+                if mesa:
+                    motion = validate_mesa_result(proc.returncode, serial)
+                    (directory/'compositor-motion.json').write_text(json.dumps(motion, indent=2))
                 elif native_probe == 'retained': validate_retained_result(proc.returncode, serial)
                 else: validate_native_result(proc.returncode, serial, require_nak=native_probe == 'compute')
                 return
@@ -1053,7 +1117,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: native NVK Vulkan instance/device lifecycle, timeline64 sync, GPU buffer fill/copy, two optimal-tiled image extents and vertex/fragment pipelines with full pixel readback comparison, native display import and two Vulkan frames at the selected monitor mode with hardware retirement timestamps and full scanout pixel verification after presentation, and orderly shutdown. See outcome.json for actual success. Browser integration is not tested.\n' if native_probe == 'mesa' else
+            'Acceptance scope: native NVK Vulkan instance/device lifecycle, timeline64 sync, GPU buffer fill/copy, two optimal-tiled image extents and vertex/fragment pipelines with full pixel readback comparison, native display import and two Vulkan frames at the selected monitor mode with hardware retirement timestamps and full scanout pixel verification after presentation, four recreated compositor sessions with 1200 immutable-window motion frames, zero motion uploads, final pixel comparisons, released payload allocations and a measured process-pool plateau, and orderly shutdown. compositor-motion.json reports capacity under busy polling, not a 60-fps acceptance or production CPU-efficiency claim. See outcome.json for actual success. Browser integration is not tested.\n' if native_probe == 'mesa' else
             'Acceptance scope: base native DMA/GR lifecycle plus host-compiled NAK exit-only and two store shaders, QMD 3 launch, guarded result verification and final teardown. See outcome.json for actual success; Vulkan rendering and guest-side compilation are not tested by this profile.\n' if native_probe == 'compute' else
             'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions, FPS/input latency and orderly firmware shutdown remain unverified.\n' if native_probe == 'browser' else
             'Acceptance scope: retained Display after prepare returns, independent C797 VASpace/queue with 1026 interleaved completions, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps. Also checks orderly firmware unload, requester reset and DMA backing reclamation; see outcome.json for pass/fail. UI, input and FPS are not tested.\n' if native_probe == 'retained' else

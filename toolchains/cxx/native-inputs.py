@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Freeze the recorded native x86 archives; never rebuild or merge them."""
+"""Freeze recorded native x86 archives plus the verified frg allocator derivative."""
 import argparse
 import hashlib
 import json
@@ -53,6 +53,9 @@ def inputs(entry_root, bridge):
 
 def freeze(output, entry_root=ENTRY, bridge=BRIDGE):
     records, provenance = inputs(entry_root, bridge)
+    from frg_reactivation import apply
+    records, proof = apply(records, entry_root)
+    provenance['frg_reactivation'] = digest(proof)
     input_cache.prepare(output)
     for record in records:
         source = Path(record['source'])

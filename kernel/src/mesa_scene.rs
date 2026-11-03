@@ -129,6 +129,12 @@ impl Drop for SceneRenderer<'_> {
 
 #[cfg(feature="test-mesa-nvidia")]
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
+    qualify_frames(gpu);
+    benchmark::run(gpu);
+}
+
+#[cfg(feature="test-mesa-nvidia")]
+fn qualify_frames(gpu:&mut RetainedDisplay) {
     use aluminos_scene::{Color,CpuRenderer,Frame,Rect};
     unsafe extern "C" {
         fn aluminos_nvk_scene_pending_submission(scene:*mut c_void,serial:*mut u64,refs:*mut u64)->i32;
@@ -206,6 +212,10 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     assert_eq!(gpu.render_vram_capacity().unwrap(),budget,"desktop VRAM restoration");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA desktop frames=5 upload-bytes={total} motion=zero-upload resize=zero-upload close=reclaimed scanout=verified vram-restored=1\n").as_bytes());
 }
+
+#[cfg(feature="test-mesa-nvidia")]
+#[path="mesa_scene_benchmark.rs"]
+mod benchmark;
 
 /// Stable native owner plus its exclusive C session. The box allocation stays
 /// fixed when this Rust wrapper moves; session destruction precedes GPU release.
