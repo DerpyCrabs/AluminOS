@@ -1378,3 +1378,19 @@ host suite, nine upstream NAK tests and four adapter tests (frozen flags,
 panic cleanup/recovery, SM86 admission/legacy rejection and math equivalence).
 Reproduce with the NVIDIA host-test command; generated artifacts are under
 `target/mesa/nak-no-std-host/`. This is not shader execution or Vulkan rendering.
+
+Native C compiler cross-build is available through
+`ALUMINOS_MESA_BUILD=1 scripts/remote.sh build --target x86_64 --case nvidia`.
+It uses the existing Spark 2 AluminOS C SDK and target sysroot, with the real
+`aluminos` system identity and KMS/DRM disabled. The static compiler build skips
+DSO-loader discovery and enables full NIR independently of a Linux winsys.
+Only target-libc-defined clock/allocation functions override freestanding
+link probes. Host libraries are excluded from pkg-config lookup.
+
+`spark-2/run.Puuh61dr` verified 235 x86_64 ELF members in libnir.a and three in
+libcompiler.a, plus required implementation symbols; negative tests reject
+mixed/missing architectures and undefined-only symbols. The normal diagnostic
+image build/layout checks also passed. The libraries are not linked into that
+image yet, so this establishes compilation, not guest compiler execution.
+Raw headers/symbols and the machine-readable receipt remain under the runner's
+`target/mesa/`; target C libraries remain in `target/mesa/target-build/`.

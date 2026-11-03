@@ -148,6 +148,13 @@ fn limine(root: &Path, arch: Arch) -> Result<PathBuf> {
     Ok(efi)
 }
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
+    match env::var("ALUMINOS_MESA_BUILD").ok().as_deref() {
+        None | Some("0") => {},
+        Some("1") if arch == Arch::X86_64 && case == ImageCase::Nvidia => {
+            checked(Command::new("python3").args(["-B", "toolchains/mesa/build_target.py", "--work", "target/mesa"]).current_dir(root))?;
+        },
+        _ => return Err("Mesa target build requires explicit x86_64 nvidia build and selector 0 or 1".into()),
+    }
     let variant = case.id();
     let output = invocation.join("build").join(arch.name()).join(variant);
     let fat = output.join("fat");

@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Build Mesa's C compiler libraries against the native AluminOS SDK."""
+import argparse
+import hashlib
+import tarfile
+import json
+import os
+from pathlib import Path
+import socket
+import re
+import sys
+import subprocess
+
+from check_rust import cached_archive
+from prepare import prepare
+
+
+def verify_machines(output, count):
+    machines = re.findall(r'^\s*Machine:\s*(.+)$', output, re.MULTILINE)
+    if count < 1 or len(machines) != count or any(machine != 'Advanced Micro Devices X86-64' for machine in machines):
+        raise ValueError('target archive contains missing or non-x86_64 ELF members')
+
+
+def verify_symbols(output, required):
+    defined = {parts[0] for line in output.splitlines()
+               if len(parts := line.split()) >= 3 and parts[1] in ('T', 'W')}
+    if missing := set(required) - defined:
+        raise ValueError('target compiler implementation absent: ' + ', '.join(sorted(missing)))
+
+
+def run(work, sdk):
+    if socket.gethostname().split('.')[0] != 'spark-a862':
+        raise ValueError('the current native C SDK is hosted on Spark 2')
+    subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s',
+                    str(Path(__file__).resolve().parent), '-p', 'test_target.py'], check=True)
+    work.mkdir(parents=True, exist_ok=True)
+    pin = json.loads(Path(__file__).with_name('sources.json').read_text())['mesa']
+    archive = cached_archive(work, 'mesa', pin)
+    source = work / 'target-source'
+    if not source.exists(): prepare(archive, source, pin)
+    if json.loads((source / 'aluminos-source.json').read_text()) != pin:
+        raise ValueError('target source pin mismatch')
+    # Native compiler libraries are statically linked; they do not use a DSO loader.
+    with archive.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != pin['sha256']:
+            raise ValueError('cached Mesa archive hash mismatch')
+        stream.seek(0)
+        with tarfile.open(fileobj=stream, mode='r:*') as tar:
+            meson = tar.extractfile('mesa-' + pin['version'] + '/meson.build').read().decode()
+    old = "# check for dl support\ndep_dl = null_dep\nif host_machine.system() != 'windows'"
+    if meson.count(old) != 1: raise ValueError('Mesa dl configuration changed')
+    meson = meson.replace(old, "# check for dl support\ndep_dl = null_dep\nif not ['windows', 'aluminos'].contains(host_machine.system())")
+    meson = meson.replace('with_gfx_compute = [\n', "with_gfx_compute = [\n  host_machine.system() == 'aluminos',\n")
+    if (source / 'meson.build').read_text() != meson:
+        (source / 'meson.build').write_text(meson)
+    llvm = sdk / 'host/usr/lib/llvm-19/bin'
+    sysroot = sdk / 'sysroots/x86_64'
+    env = {k: v for k, v in os.environ.items() if k not in (
+        'CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'CFLAGS',
+        'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS', 'CMAKE_PREFIX_PATH')}
+    env.update(ALUMINOS_LLVM=str(llvm),
+               PATH=':'.join(str(path) for path in (sdk / 'host-browser/bin', sdk / 'link-driver',
+                                                 sdk / 'host/python/bin', llvm)) + ':' + os.environ['PATH'],
+               LD_LIBRARY_PATH=str(sdk / 'host/usr/lib/aarch64-linux-gnu'),
+               PYTHONPATH=str(sdk / 'host/python'),
+               PKG_CONFIG_SYSROOT_DIR=str(sysroot), PKG_CONFIG_PATH='',
+               PKG_CONFIG_LIBDIR=str(sysroot / 'usr/lib/pkgconfig') + ':' + str(sysroot / 'usr/share/pkgconfig'))
+    resource = subprocess.check_output([str(llvm / 'clang'), '-print-resource-dir'], env=env, text=True).strip()
+    flags = ['--target=x86_64-unknown-aluminos', '--sysroot=' + str(sysroot),
+             '-ffreestanding', '-fno-stack-protector', '-fno-pic', '-fno-pie',
+             '-ftls-model=local-exec', '-D__aluminos__=1', '-D_GNU_SOURCE=1',
+             '-nostdinc', '-isystem', str(sysroot / 'usr/include'), '-isystem', resource + '/include',
+             '-mno-red-zone', '-mcmodel=kernel', '-march=x86-64']
+    c = [str(llvm / 'clang'), *flags]
+    cpp = [str(llvm / 'clang++'), '-nostdinc++', '-isystem', str(sysroot / 'usr/include/c++/v1'),
+           *flags, '-fno-exceptions']
+    # The freestanding link probes cannot supply the kernel's runtime adapters.
+    # As in the browser SDK build, admit only functions defined in target libc.
+    symbols = subprocess.check_output([str(llvm / 'llvm-nm'), '--defined-only', '--format=posix',
+                                      str(sysroot / 'usr/lib/libc.a')], env=env, text=True)
+    defined = {parts[0] for line in symbols.splitlines()
+               if len(parts := line.split()) >= 3 and parts[1] in ('T', 'W')}
+    functions = sorted(defined & {'clock_gettime', 'posix_memalign', 'aligned_alloc'})
+    properties = '\n'.join('has_function_' + name + ' = true' for name in functions)
+    (work / 'target-libc-functions.json').write_text(json.dumps(functions, indent=2) + '\n')
+    cross = work / 'x86_64-aluminos.ini'
+    cross_text = f'''[binaries]
+c = {c!r}
+cpp = {cpp!r}
+ar = '{llvm}/llvm-ar'
+strip = '{llvm}/llvm-strip'
+pkg-config = '/usr/bin/pkg-config'
+[host_machine]
+system = 'aluminos'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+[properties]
+needs_exe_wrapper = true
+{properties}
+[built-in options]
+default_library = 'static'
+b_staticpic = false
+c_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
+cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
+'''
+    if not cross.exists() or cross.read_text() != cross_text:
+        cross.write_text(cross_text)
+    build = work / 'target-build'
+    if not (build / 'build.ninja').exists():
+        subprocess.run(['python3', '-m', 'mesonbuild.mesonmain', 'setup', str(build), str(source),
+                        '--cross-file', str(cross), '--wrap-mode=nodownload', '--buildtype=release',
+                        '-Dgallium-drivers=', '-Dvulkan-drivers=', '-Dplatforms=',
+                        '-Dglx=disabled', '-Degl=disabled', '-Dopengl=false', '-Dgles1=disabled',
+                        '-Dgles2=disabled', '-Dgbm=disabled', '-Dbuild-tests=false',
+                        '-Dmesa-clc=auto', '-Dllvm=disabled', '-Dshader-cache=disabled'], env=env, check=True)
+    subprocess.run(['ninja', '-C', str(build), '-j4', 'src/compiler/nir/libnir.a',
+                    'src/compiler/libcompiler.a'], env=env, check=True)
+    report = {}
+    for relative, required in [
+            ('src/compiler/nir/libnir.a', ['nir_shader_create', 'nir_opt_dce', 'nir_opt_algebraic']),
+            ('src/compiler/libcompiler.a', ['glsl_type_singleton_init_or_ref'])]:
+        archive_path = build / relative
+        members = subprocess.check_output([str(llvm / 'llvm-ar'), 't', str(archive_path)], env=env, text=True).splitlines()
+        headers = subprocess.check_output([str(llvm / 'llvm-readelf'), '-h', str(archive_path)], env=env, text=True)
+        verify_machines(headers, len(members))
+        symbols = subprocess.check_output([str(llvm / 'llvm-nm'), '--defined-only', '--format=posix',
+                                          str(archive_path)], env=env, text=True)
+        verify_symbols(symbols, required)
+        (work / (archive_path.stem + '-headers.txt')).write_text(headers)
+        (work / (archive_path.stem + '-symbols.txt')).write_text(symbols)
+        report[relative] = {'elf_x86_64_objects': len(members), 'required_symbols': required,
+                            'sha256': hashlib.sha256(archive_path.read_bytes()).hexdigest()}
+    (work / 'target-compiler-result.json').write_text(json.dumps({
+        'scope': 'native C compiler libraries only; no guest execution or Vulkan',
+        'sdk': str(sdk), 'libraries': report,
+    }, indent=2) + '\n')
+    print('Native C compiler archives: all members x86_64, full NIR implementation verified.', flush=True)
+
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--work', type=Path, required=True)
+    parser.add_argument('--sdk', type=Path, default=Path.home() / 'Projects/AluminOS-cxx-entry')
+    args = parser.parse_args()
+    run(args.work.resolve(), args.sdk.resolve())
