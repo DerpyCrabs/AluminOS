@@ -22,9 +22,14 @@ struct native_device {
    struct aluminos_nvk_memory_ops callbacks;
    atomic_bool lost;
    atomic_uint contexts;
-   mtx_t address_mutex;
+   mtx_t address_mutex, queue_mutex;
+   bool asynchronous;
+   uint64_t pending_serial, completed_serial, last_serial;
+   struct nvkmd_mem **pending_refs;
+   size_t pending_count;
    struct list_head views;
 };
+struct native_context {struct nvkmd_ctx base; uint64_t last_serial;};
 struct native_memory {
    struct nvkmd_mem base;
    struct nvkmd_va address;
@@ -51,11 +56,80 @@ static struct native_memory *memory(struct nvkmd_mem *m) { return (struct native
  * the producer of its dependency. Device destruction requires joined users. */
 static void lock_views(struct native_device *d) { if (mtx_lock(&d->address_mutex) != thrd_success) abort(); }
 static void unlock_views(struct native_device *d) { if (mtx_unlock(&d->address_mutex) != thrd_success) abort(); }
+struct retired_refs {struct nvkmd_mem **items; size_t count;};
+static void release_refs(struct retired_refs refs)
+{
+   for (size_t i = 0; i < refs.count; i++) nvkmd_mem_unref(refs.items[i]);
+   free(refs.items);
+}
+static void lock_queue(struct native_device *d) {if (mtx_lock(&d->queue_mutex) != thrd_success) abort();}
+static void unlock_queue(struct native_device *d) {if (mtx_unlock(&d->queue_mutex) != thrd_success) abort();}
+static VkResult poll_queue_locked(struct native_device *d, struct retired_refs *retired)
+{
+   if (!d->pending_serial) return d->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+   VkResult result = d->lost ? VK_ERROR_DEVICE_LOST : d->callbacks.execute_poll(d->owner, d->pending_serial);
+   if (result == VK_NOT_READY) return result;
+   if (result == VK_SUCCESS) d->completed_serial = d->pending_serial;
+   else {d->lost = true; result = VK_ERROR_DEVICE_LOST;}
+   *retired = (struct retired_refs){d->pending_refs, d->pending_count};
+   d->pending_refs = NULL; d->pending_count = 0; d->pending_serial = 0;
+   return result;
+}
+/* Success returns with the queue lock held. No lock spans ref destruction,
+ * whose final callback may itself enter the idle queue. */
+static VkResult enter_idle(struct native_device *d)
+{
+   for (;;) {
+      lock_queue(d);
+      struct retired_refs retired = {0};
+      VkResult result = poll_queue_locked(d, &retired);
+      if (result == VK_SUCCESS && !retired.items) return VK_SUCCESS;
+      unlock_queue(d);
+      release_refs(retired);
+      if (result != VK_SUCCESS && result != VK_NOT_READY) return result;
+      if (result == VK_NOT_READY) thrd_yield();
+   }
+}
+static VkResult poll_submission(void *owner, uint64_t serial)
+{
+   struct native_device *d = owner;
+   struct retired_refs retired = {0};
+   lock_queue(d);
+   VkResult result;
+   if (d->lost) result = VK_ERROR_DEVICE_LOST;
+   else if (serial && serial <= d->completed_serial) result = VK_SUCCESS;
+   else if (serial != d->pending_serial) result = VK_ERROR_UNKNOWN;
+   else result = poll_queue_locked(d, &retired);
+   unlock_queue(d);
+   release_refs(retired);
+   return result;
+}
+VkResult aluminos_nvk_enable_async(struct nvkmd_dev *dev)
+{
+   struct native_device *d = device(dev);
+   if (!d->callbacks.execute_begin || !d->callbacks.execute_poll) return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result = enter_idle(d);
+   if (result != VK_SUCCESS) return result;
+   d->asynchronous = true;
+   unlock_queue(d);
+   return VK_SUCCESS;
+}
+VkResult aluminos_nvk_pending_submission(struct nvkmd_dev *dev, uint64_t *serial, uint64_t *references)
+{
+   struct native_device *d = device(dev);
+   lock_queue(d);
+   *serial = d->pending_serial; *references = d->pending_count;
+   VkResult result = d->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+   unlock_queue(d);
+   return result;
+}
 static void free_memory(struct nvkmd_mem *m)
 {
    struct native_device *d = device(m->dev);
-   if (d->callbacks.free(d->owner, memory(m)->allocation.id) != VK_SUCCESS)
-      d->lost = true; /* GPU owner retains/quarantines backing on failure. */
+   if (enter_idle(d) == VK_SUCCESS) {
+      if (d->callbacks.free(d->owner, memory(m)->allocation.id) != VK_SUCCESS) d->lost = true;
+      unlock_queue(d);
+   } /* Failed GPU backing remains quarantined by its native owner. */
    simple_mtx_destroy(&m->map_mutex);
    free(memory(m));
 }
@@ -83,7 +157,7 @@ static const struct nvkmd_mem_ops memory_ops = {
    .free = free_memory, .map = map_memory, .unmap = unmap_memory,
    .overmap = overmap_memory, .export_dma_buf = export_memory, .log_handle = log_handle,
 };
-static VkResult allocate_memory(struct nvkmd_dev *dev, struct vk_object_base *log,
+static VkResult allocate_memory_idle(struct nvkmd_dev *dev, struct vk_object_base *log,
                                uint64_t size, uint64_t alignment, enum nvkmd_mem_flags flags,
                                struct nvkmd_mem **out)
 {
@@ -120,6 +194,15 @@ static VkResult allocate_memory(struct nvkmd_dev *dev, struct vk_object_base *lo
    *out = &m->base;
    return VK_SUCCESS;
 }
+static VkResult allocate_memory(struct nvkmd_dev *dev, struct vk_object_base *log,
+   uint64_t size, uint64_t alignment, enum nvkmd_mem_flags flags, struct nvkmd_mem **out)
+{
+   VkResult result = enter_idle(device(dev));
+   if (result != VK_SUCCESS) { *out = NULL; return result; }
+   result = allocate_memory_idle(dev, log, size, alignment, flags, out);
+   unlock_queue(device(dev));
+   return result;
+}
 VkResult aluminos_nvk_scanout_info(struct nvkmd_dev *dev, struct aluminos_nvk_scanout_info *out)
 {
    struct native_device *d = device(dev);
@@ -135,7 +218,10 @@ VkResult aluminos_nvk_acquire_scanout(struct nvkmd_dev *dev, struct nvkmd_mem **
    if (!d->callbacks.acquire_scanout) return VK_ERROR_FEATURE_NOT_PRESENT;
    struct native_memory *m = calloc(1, sizeof(*m));
    if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
-   VkResult result = d->callbacks.acquire_scanout(d->owner, &m->allocation);
+   VkResult result = enter_idle(d);
+   if (result != VK_SUCCESS) {free(m); return result;}
+   result = d->callbacks.acquire_scanout(d->owner, &m->allocation);
+   unlock_queue(d);
    if (result != VK_SUCCESS) { free(m); return result; }
    if (!m->allocation.id || !m->allocation.va || !m->allocation.size || m->allocation.cpu ||
        ((m->allocation.va | m->allocation.size) & 4095)) {
@@ -225,7 +311,11 @@ static VkResult replace_binding_locked(struct nvkmd_va *va, uint64_t offset,
    if (mem) next[count++] = (struct native_binding) { offset, size, at, mem };
    qsort(next, count, sizeof(*next), binding_order);
    for (size_t i = 0; i < count; i++) nvkmd_mem_ref(next[i].mem);
-   VkResult result = d->callbacks.bind_va(d->owner, v->id, offset, size, mem ? memory(mem)->allocation.id : 0, at);
+   VkResult result = enter_idle(d);
+   if (result == VK_SUCCESS) {
+      result = d->callbacks.bind_va(d->owner, v->id, offset, size, mem ? memory(mem)->allocation.id : 0, at);
+      unlock_queue(d);
+   }
    if (result != VK_SUCCESS) {
       drop_bindings(next, count);
       /* A failed native page-table update may be partial; its owner retains
@@ -253,8 +343,11 @@ static VkResult unbind_address(struct nvkmd_va *va, struct vk_object_base *log, 
 static void free_address_locked(struct nvkmd_va *va)
 {
    struct native_va *v = (struct native_va *)va; struct native_device *d = device(va->dev);
-   if (d->callbacks.bind_va(d->owner, v->id, 0, va->size_B, 0, 0) != VK_SUCCESS) d->lost = true;
-   if (d->callbacks.free_va(d->owner, v->id) != VK_SUCCESS) d->lost = true;
+   if (enter_idle(d) == VK_SUCCESS) {
+      if (d->callbacks.bind_va(d->owner, v->id, 0, va->size_B, 0, 0) != VK_SUCCESS) d->lost = true;
+      if (d->callbacks.free_va(d->owner, v->id) != VK_SUCCESS) d->lost = true;
+      unlock_queue(d);
+   }
    /* On failure the poisoned native owner quarantines backing through reset. */
    list_del(&v->link); drop_bindings(v->bindings, v->count); free(v);
 }
@@ -293,15 +386,24 @@ static VkResult allocate_address(struct nvkmd_dev *dev, struct vk_object_base *l
 {
    struct native_device *locked = device(dev);
    lock_views(locked);
-   VkResult result = allocate_address_locked(dev, log, flags, kind, size, alignment, fixed, out);
+   VkResult result = enter_idle(locked);
+   if (result == VK_SUCCESS) {
+      result = allocate_address_locked(dev, log, flags, kind, size, alignment, fixed, out);
+      unlock_queue(locked);
+   } else *out = NULL;
    unlock_views(locked);
    return result;
 }
 
-/* The first native queue is synchronous: exec returns after the GR fence and
- * FIFO drain. No pending CPU batch is hidden behind flush/sync. */
-static VkResult context_sync(struct nvkmd_ctx *ctx, struct vk_object_base *log)
+/* Flush publishes no hidden CPU batch; sync explicitly retires GPU work. */
+static VkResult context_flush(struct nvkmd_ctx *ctx, struct vk_object_base *log)
 { return device(ctx->dev)->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS; }
+static VkResult context_sync(struct nvkmd_ctx *ctx, struct vk_object_base *log)
+{
+   VkResult result = enter_idle(device(ctx->dev));
+   if (result == VK_SUCCESS) unlock_queue(device(ctx->dev));
+   return result;
+}
 static VkResult context_wait(struct nvkmd_ctx *ctx, struct vk_object_base *log,
                              uint32_t count, const struct vk_sync_wait *waits)
 {
@@ -329,10 +431,14 @@ static VkResult context_signal(struct nvkmd_ctx *ctx, struct vk_object_base *log
       if (!signals[i].sync || signals[i].sync->type != &aluminos_nvk_sync_type ||
           (!(signals[i].sync->flags & VK_SYNC_IS_TIMELINE) && signals[i].signal_value))
          return VK_ERROR_FEATURE_NOT_PRESENT;
-   /* Synchronous exec already observed both hardware fence and FIFO drain. */
+   struct native_device *d = device(ctx->dev);
+   lock_queue(d);
+   uint64_t serial = d->asynchronous ? ((struct native_context *)ctx)->last_serial : 0;
+   unlock_queue(d);
    for (uint32_t i = 0; i < count; i++) {
-      VkResult result = vk_sync_signal(log ? log->device : NULL, signals[i].sync, signals[i].signal_value);
-      // Submission already completed and earlier signals may be visible. A
+      VkResult result = serial ? aluminos_nvk_sync_defer(signals[i].sync, signals[i].signal_value, d, poll_submission, serial) :
+         vk_sync_signal(log ? log->device : NULL, signals[i].sync, signals[i].signal_value);
+      // Submission is already published and earlier signals may be visible. A
       // failed completion publication cannot be retried as a fresh batch.
       if (result != VK_SUCCESS) { device(ctx->dev)->lost = true; return VK_ERROR_DEVICE_LOST; }
    }
@@ -373,7 +479,7 @@ static VkResult context_bind(struct nvkmd_ctx *ctx, struct vk_object_base *log,
    return result;
 }
 struct native_references {
-   struct nvkmd_mem **items, *local[510];
+   struct nvkmd_mem **items, *local[510], *rejected;
    size_t count, capacity;
 };
 /* Takes one owned reference, including when allocation fails. Most submissions
@@ -381,10 +487,10 @@ struct native_references {
 static bool add_reference(struct native_references *refs, struct nvkmd_mem *mem)
 {
    if (refs->count == refs->capacity) {
-      if (refs->capacity > SIZE_MAX / sizeof(*refs->items) / 2) { nvkmd_mem_unref(mem); return false; }
+      if (refs->capacity > SIZE_MAX / sizeof(*refs->items) / 2) { refs->rejected = mem; return false; }
       size_t capacity = refs->capacity * 2;
       struct nvkmd_mem **items = malloc(capacity * sizeof(*items));
-      if (!items) { nvkmd_mem_unref(mem); return false; }
+      if (!items) { refs->rejected = mem; return false; }
       memcpy(items, refs->items, refs->count * sizeof(*items));
       if (refs->items != refs->local) free(refs->items);
       refs->items = items; refs->capacity = capacity;
@@ -401,7 +507,9 @@ static VkResult context_exec_locked(struct nvkmd_ctx *ctx, struct vk_object_base
    struct aluminos_nvk_exec pushes[510];
    struct native_references references = { .count = 0, .capacity = 510 };
    references.items = references.local;
-   VkResult result = VK_ERROR_UNKNOWN;
+   VkResult result = enter_idle(d);
+   if (result != VK_SUCCESS) return result;
+   result = VK_ERROR_UNKNOWN;
    /* Check the whole batch before calling the hardware owner. References stay
     * live across submission and are released only after completion or failure. */
    for (uint32_t i = 0; i < count; i++) {
@@ -436,9 +544,23 @@ static VkResult context_exec_locked(struct nvkmd_ctx *ctx, struct vk_object_base
       pushes[i] = (struct aluminos_nvk_exec) { .address = e->addr, .bytes = e->size_B,
                                               .incomplete = e->incomplete, .no_prefetch = e->no_prefetch };
    }
-   result = d->callbacks.execute(d->owner, pushes, count);
+   if (d->asynchronous) {
+      struct nvkmd_mem **retained = malloc(references.count * sizeof(*retained));
+      if (!retained) {result = VK_ERROR_OUT_OF_HOST_MEMORY; goto finish;}
+      memcpy(retained, references.items, references.count * sizeof(*retained));
+      uint64_t serial = 0;
+      result = d->callbacks.execute_begin(d->owner, pushes, count, &serial);
+      if (result == VK_SUCCESS && serial && serial > d->last_serial) {
+         d->pending_serial = d->last_serial = serial;
+         ((struct native_context *)ctx)->last_serial = serial;
+         d->pending_refs = retained; d->pending_count = references.count;
+         references.count = 0;
+      } else {free(retained); d->lost = true; result = VK_ERROR_DEVICE_LOST;}
+   } else result = d->callbacks.execute(d->owner, pushes, count);
    if (result == VK_ERROR_DEVICE_LOST) d->lost = true;
 finish:
+   unlock_queue(d);
+   if (references.rejected) nvkmd_mem_unref(references.rejected);
    for (size_t i = 0; i < references.count; i++) nvkmd_mem_unref(references.items[i]);
    if (references.items != references.local) free(references.items);
    return result;
@@ -454,12 +576,13 @@ static VkResult context_exec(struct nvkmd_ctx *ctx, struct vk_object_base *log,
 }
 static void context_destroy(struct nvkmd_ctx *ctx)
 {
+   (void)context_sync(ctx, NULL);
    assert(device(ctx->dev)->contexts > 0);
    device(ctx->dev)->contexts--; free(ctx);
 }
 static const struct nvkmd_ctx_ops context_ops = {
    .destroy = context_destroy, .wait = context_wait, .exec = context_exec,
-   .bind = context_bind, .signal = context_signal, .flush = context_sync, .sync = context_sync,
+   .bind = context_bind, .signal = context_signal, .flush = context_flush, .sync = context_sync,
 };
 static VkResult create_context(struct nvkmd_dev *dev, struct vk_object_base *log,
                               enum nvkmd_engines engines, struct nvkmd_ctx **out)
@@ -467,18 +590,20 @@ static VkResult create_context(struct nvkmd_dev *dev, struct vk_object_base *log
    *out = NULL;
    if (device(dev)->lost) return VK_ERROR_DEVICE_LOST;
    if (!engines || (engines & ~(NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE | NVKMD_ENGINE_COPY | NVKMD_ENGINE_BIND))) return VK_ERROR_FEATURE_NOT_PRESENT;
-   struct nvkmd_ctx *ctx = calloc(1, sizeof(*ctx));
+   struct nvkmd_ctx *ctx = calloc(1, sizeof(struct native_context));
    if (!ctx) return VK_ERROR_OUT_OF_HOST_MEMORY;
    ctx->ops = &context_ops; ctx->dev = dev;
    device(dev)->contexts++; *out = ctx; return VK_SUCCESS;
 }
 static void destroy_device(struct nvkmd_dev *dev)
 {
+   if (enter_idle(device(dev)) == VK_SUCCESS) unlock_queue(device(dev));
    assert(list_is_empty(&dev->mems) && list_is_empty(&device(dev)->views) && device(dev)->contexts == 0);
    struct native_physical *p = (struct native_physical *)dev->pdev;
    if (device(dev)->lost) p->lost = true;
    p->active = false;
    if (device(dev)->owns_physical) free(p);
+   mtx_destroy(&device(dev)->queue_mutex);
    mtx_destroy(&device(dev)->address_mutex);
    simple_mtx_destroy(&dev->mems_mutex); free(device(dev));
 }
@@ -496,6 +621,9 @@ static VkResult create_device(struct nvkmd_pdev *pdev, struct vk_object_base *lo
    atomic_init(&d->lost, false); atomic_init(&d->contexts, 0);
    if (mtx_init(&d->address_mutex, mtx_plain) != thrd_success) {
       free(d); p->active = false; return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
+   if (mtx_init(&d->queue_mutex, mtx_plain) != thrd_success) {
+      mtx_destroy(&d->address_mutex); free(d); p->active = false; return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
    d->base.ops = &device_ops; d->base.pdev = pdev;
    d->base.va_start = 0x200000; d->base.va_end = UINT64_C(1) << 49;

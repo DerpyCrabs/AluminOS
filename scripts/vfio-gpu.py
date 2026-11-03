@@ -662,6 +662,9 @@ def validate_mesa_result(code, serial):
             raise RuntimeError('Desktop presentation lifecycle mismatch')
         previous_stamp = stamp
         uploaded_total += uploaded
+    queue = 'AluminOS: MESA desktop-queue frames=5 submit=deferred commands=retained retirement=fence-poll'
+    if lines.count(queue) != 1 or not lines.index(desktop[-1]) < lines.index(queue) < lines.index(marker):
+        raise RuntimeError('Missing asynchronous Desktop command retention proof')
     desktop_done = f'AluminOS: MESA desktop frames=5 upload-bytes={uploaded_total} motion=zero-upload resize=zero-upload close=reclaimed scanout=verified vram-restored=1'
     if lines.count(desktop_done) != 1 or not lines.index(desktop[-1]) < lines.index(desktop_done) < lines.index(marker):
         raise RuntimeError('Missing Desktop resource restoration')

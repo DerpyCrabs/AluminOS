@@ -60,6 +60,9 @@ VkResult aluminos_nvk_present_scanout(struct nvkmd_mem *, uint64_t *);
 VkResult aluminos_nvk_begin_scanout(struct nvkmd_mem *);
 VkResult aluminos_nvk_poll_scanout(struct nvkmd_mem *, uint64_t *);
 /* Memory portion of nvkmd only; this does not create a Vulkan physical device. */
+VkResult aluminos_nvk_enable_async(struct nvkmd_dev *);
+/* Observation only; never polls or retires hardware. For lifetime qualification. */
+VkResult aluminos_nvk_pending_submission(struct nvkmd_dev *, uint64_t *, uint64_t *);
 struct nvkmd_dev *aluminos_nvk_memory_device(void *, const struct aluminos_nvk_memory_ops *, const struct aluminos_nvk_render_info *);
 /* Physical description outlives every logical device. The borrowed native
  * owner must remain alive until this physical device is destroyed. */

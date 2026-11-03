@@ -27,7 +27,7 @@ struct aluminos_nvk_scene {
    VkFence fence;
    struct aluminos_nvk_draw *draws;
    uint32_t draw_capacity;
-   bool recording, pending, failed;
+   bool recording, pending, rendering, failed;
 };
 #define VK(s) (&nvk_device_from_handle((s)->device)->vk.dispatch_table)
 
@@ -39,8 +39,8 @@ void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
       while (aluminos_nvk_scene_poll(s, &stamp) == VK_NOT_READY) { }
    }
    if (s->device) {
-      /* Submit is synchronous today; failed native execution quarantines its
-       * published backing. Unsubmitted command storage has no GPU readers. */
+      /* Pending execution was retired above; failed native execution quarantines
+       * its backing. Unsubmitted command storage has no GPU readers. */
       if (s->pool) VK(s)->DestroyCommandPool(s->device, s->pool, NULL);
       if (s->fence) VK(s)->DestroyFence(s->device, s->fence, NULL);
       aluminos_nvk_present_release(s->device, &s->scanout);
@@ -101,6 +101,7 @@ VkResult aluminos_nvk_scene_create(void *borrowed, const struct aluminos_nvk_mem
    CHECK(VK(s)->AllocateCommandBuffers(s->device, &commands, &s->cmd));
    VkFenceCreateInfo fence = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
    CHECK(VK(s)->CreateFence(s->device, &fence, NULL, &s->fence));
+   CHECK(aluminos_nvk_enable_async(nvk_device_from_handle(s->device)->nvkmd));
    *out = s;
    return VK_SUCCESS;
 fail:
@@ -225,9 +226,7 @@ VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene *s,
    CHECK(VK(s)->ResetFences(s->device, 1, &s->fence));
    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &s->cmd };
    CHECK(VK(s)->QueueSubmit(s->queue, 1, &submit, s->fence));
-   CHECK(VK(s)->WaitForFences(s->device, 1, &s->fence, VK_TRUE, 2000000000ull));
-   CHECK(aluminos_nvk_present_begin(s->device, &s->scanout));
-   s->recording = false; s->pending = true;
+   s->recording = false; s->pending = true; s->rendering = true;
    return VK_SUCCESS;
 fail:
    s->failed = true;
@@ -238,6 +237,13 @@ fail:
 VkResult aluminos_nvk_scene_poll(struct aluminos_nvk_scene *s, uint64_t *stamp)
 {
    if (s->failed || !s->pending) return VK_ERROR_DEVICE_LOST;
+   if (s->rendering) {
+      VkResult result = VK(s)->GetFenceStatus(s->device, s->fence);
+      if (result == VK_NOT_READY) return result;
+      if (result == VK_SUCCESS) result = aluminos_nvk_present_begin(s->device, &s->scanout);
+      if (result != VK_SUCCESS) {s->failed = true; return result;}
+      s->rendering = false;
+   }
    VkResult result = aluminos_nvk_present_poll(s->device, &s->scanout, stamp);
    if (result == VK_SUCCESS) s->pending = false;
    else if (result != VK_NOT_READY) s->failed = true;
@@ -250,6 +256,12 @@ VkResult aluminos_nvk_scene_present(struct aluminos_nvk_scene *s,
    if (result != VK_SUCCESS) return result;
    do { result = aluminos_nvk_scene_poll(s, stamp); } while (result == VK_NOT_READY);
    return result;
+}
+
+VkResult aluminos_nvk_scene_pending_submission(struct aluminos_nvk_scene *s, uint64_t *serial, uint64_t *refs)
+{
+   if (!s->rendering || !s->pending || s->failed) return VK_ERROR_UNKNOWN;
+   return aluminos_nvk_pending_submission(nvk_device_from_handle(s->device)->nvkmd, serial, refs);
 }
 
 /* Diagnostic only: read the presented display-owned allocation. Production

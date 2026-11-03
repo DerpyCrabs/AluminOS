@@ -143,6 +143,12 @@ static VkResult wait_event(struct vk_device *dev, struct vk_sync *sync, uint64_t
    struct native_sync *s = event(sync);
    while (true) {
       if (dev && vk_device_is_lost_no_report(dev)) return VK_ERROR_DEVICE_LOST;
+      if (flags & VK_SYNC_WAIT_PENDING) {
+         if (mtx_lock(&s->mutex) != thrd_success) return VK_ERROR_UNKNOWN;
+         bool pending = s->value >= target || (s->completion && s->completion->value >= target);
+         mtx_unlock(&s->mutex);
+         if (pending) return VK_SUCCESS;
+      }
       VkResult result = progress(s);
       if (result != VK_SUCCESS && result != VK_NOT_READY) return result;
       if (mtx_lock(&s->mutex) != thrd_success) return VK_ERROR_UNKNOWN;

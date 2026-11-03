@@ -39,8 +39,8 @@ impl<'a> SceneRenderer<'a> {
             textures:BTreeMap::new(),draws:Vec::new(),failed:false,pending:None,_owner:PhantomData})
     }
     pub(crate) fn extent(&self)->(u32,u32) {(self.width,self.height)}
-    /// Prepare one frame and publish its flip. Native Vulkan execution remains
-    /// synchronous for now; waiting for scanout retirement is outside this call.
+    /// Submit one GPU frame. Poll retires execution, publishes its flip, then
+    /// observes scanout retirement; no per-operation CPU completion wait.
     pub(crate) fn submit(&mut self,scene:&Scene)->Result<(),i32> {
         if self.failed {return Err(-4);}
         if self.pending.is_some() {return Err(-13);}
@@ -135,7 +135,9 @@ impl Drop for SceneRenderer<'_> {
 
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     use aluminos_scene::{Color,CpuRenderer,Frame,Rect};
-    unsafe extern "C" {fn aluminos_nvk_scene_readback(scene:*mut c_void,out:*mut u8,bytes:usize,stride:usize)->i32;}
+    unsafe extern "C" {
+        fn aluminos_nvk_scene_pending_submission(scene:*mut c_void,serial:*mut u64,refs:*mut u64)->i32;
+        fn aluminos_nvk_scene_readback(scene:*mut c_void,out:*mut u8,bytes:usize,stride:usize)->i32;}
     let budget=gpu.render_vram_capacity().expect("desktop budget");
     let mut renderer=SceneRenderer::new(gpu).expect("desktop Vulkan owner");
     let (w,h)=renderer.extent();
@@ -168,6 +170,9 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         let (result,_) = desktop.compose_pending::<_,aluminos_scene::Error>(|scene,_| {
             CpuRenderer.render_damage(scene,&mut expected,&[Rect{x:0,y:0,width:w,height:h}])?;
             renderer.submit(scene).map_err(|_|aluminos_scene::Error::InvalidFrame)?;
+            let mut serial=0;let mut refs=0;
+            check(unsafe {aluminos_nvk_scene_pending_submission(renderer.native.as_ptr(),&mut serial,&mut refs)}).expect("submitted GPU ownership");
+            assert!(serial!=0 && refs!=0,"QueueSubmit must retain commands before GPU retirement");
             assert_eq!(renderer.submit(scene).unwrap_err(),-13,"pending scene must not resubmit");
             loop {
                 if let Some(result)=renderer.poll().map_err(|_|aluminos_scene::Error::InvalidFrame)? {break Ok(result);}
@@ -184,6 +189,7 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         }
         crate::cxx_guest::output(alloc::format!("AluminOS: MESA desktop frame={step} extent={w}x{h} upload-bytes={} textures={} draws={} pixels=verified stamp={}\n",result.uploaded,result.textures,result.draws,result.stamp).as_bytes());
     }
+    crate::cxx_guest::output(b"AluminOS: MESA desktop-queue frames=5 submit=deferred commands=retained retirement=fence-poll\n");
     assert_eq!(renderer.poll().unwrap_err(),-13,"scene completion consumed once");
     drop(renderer);
     assert_eq!(gpu.render_vram_capacity().unwrap(),budget,"desktop VRAM restoration");
