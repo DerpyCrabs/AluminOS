@@ -13,6 +13,7 @@ import subprocess
 
 from check_rust import cached_archive
 from prepare import prepare
+from target_bindings import run as build_bindings
 
 
 def verify_machines(output, count):
@@ -135,6 +136,7 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
         'scope': 'native C compiler libraries only; no guest execution or Vulkan',
         'sdk': str(sdk), 'libraries': report,
     }, indent=2) + '\n')
+    build_bindings(work, sdk, env)
     print('Native C compiler archives: all members x86_64, full NIR implementation verified.', flush=True)
 
 

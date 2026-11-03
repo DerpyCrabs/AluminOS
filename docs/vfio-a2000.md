@@ -1394,3 +1394,18 @@ image build/layout checks also passed. The libraries are not linked into that
 image yet, so this establishes compilation, not guest compiler execution.
 Raw headers/symbols and the machine-readable receipt remain under the runner's
 `target/mesa/`; target C libraries remain in `target/mesa/target-build/`.
+
+The native cross-build now generates NIR Rust bindings from the actual AluminOS
+SDK headers and NIR compile definitions, including bindgen's layout assertions.
+It compiles the full no_std Rust compiler wrapper with the kernel's native
+x86_64 JSON target (SysV floating-point ABI), and builds a C helper archive
+containing generated inline wrappers, stream helpers and the errno adapter.
+Bindgen excludes the ELF visibility flag during parsing, as upstream does,
+so external function declarations are retained; ABI flags remain unchanged.
+
+`spark-2/run.mLkrzT0Q` passed target compilation and five preparation/validation
+regressions. All three C helper objects were independently checked as x86_64.
+Artifacts and the binding receipt live in `target/mesa/target-compiler-rust/`;
+Cargo output lives in `target/mesa/target-rust/`. These replace the host C ABI
+for the compiler wrapper, but are not yet linked/executed in a guest. Target
+NAK dependencies, C lowering passes, Vulkan backend and GPU execution remain.
