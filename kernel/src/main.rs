@@ -720,6 +720,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 frame=image.try_into_frame().expect("completed source released");
                 assert_eq!(output.render_completion().expect("retained GR completion"),index+1);
             }
+            output.qualify_render_memory().expect("retained GR memory resources");
+            writeln!(console,"AluminOS: NVIDIA retained-memory allocations=12 cpu-map=direct commands=resident free-reuse=verified stale=denied").expect("serial");
             writeln!(console,"AluminOS: NVIDIA retained mode={}x{} frames=1026 source-release=verified lifetime=after-prepare",info.width(),info.height()).expect("serial");
             writeln!(console,"AluminOS: NVIDIA retained-gr class=c797 vm=independent submissions=1026 ce-scanout=coexisting").expect("serial");
             let (uploads,verified,total_ns,max_ns)=output.copy_evidence();

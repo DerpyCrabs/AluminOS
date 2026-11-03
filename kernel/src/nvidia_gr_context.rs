@@ -5,6 +5,11 @@ use super::{Error,RetainedBuffer};
 use aluminos_acpi::host::HostError;
 use crate::{nvidia_gr as gr,nvidia_gpu_vm as vm};
 
+pub(super) struct Memory {
+    pub lease:crate::nvidia_gpu_va::Lease,
+    pub buffer:RetainedBuffer,
+    pub cpu:usize,
+}
 pub(super) struct Context {
     buffers:alloc::vec::Vec<RetainedBuffer>,
     tables:alloc::vec::Vec<RetainedBuffer>,
@@ -54,6 +59,17 @@ impl Context {
     }
     pub(super) fn storage(&self)->(usize,u64) {
         (self.tables.len()+self.buffers.len(),self.tables.iter().chain(self.buffers.iter()).map(|b|b.len() as u64).sum())
+    }
+    pub(super) fn allocate_memory(&mut self,bytes:u64,alignment:u64)->Result<Memory,Error> {
+        if bytes==0 || bytes&4095!=0 || alignment<4096 || !alignment.is_power_of_two() {
+            return Err(HostError::Invalid.into());
+        }
+        let pages=self.frames.allocate(bytes/4096,alignment/4096).map_err(|_|HostError::NoMemory)?;
+        let mut cpu=self.domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+        cpu.as_bytes_mut().fill(0);
+        let pointer=cpu.as_bytes_mut().as_mut_ptr() as usize;
+        let lease=self.allocate_va(bytes,alignment,vm::VA_BASE..vm::VA_LIMIT,None)?;
+        Ok(Memory {lease,buffer:cpu.publish(),cpu:pointer})
     }
     pub(super) fn allocate_va(&mut self,bytes:u64,alignment:u64,bounds:core::ops::Range<u64>,fixed:Option<u64>)->Result<crate::nvidia_gpu_va::Lease,Error> {
         self.addresses.allocate(bytes,alignment,bounds,fixed).map_err(|_|HostError::NoMemory.into())

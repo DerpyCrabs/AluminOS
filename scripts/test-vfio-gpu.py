@@ -170,7 +170,7 @@ class AssignmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'artifact changed'): v.validate_native_esp(esp,root,True)
 
     def test_mesa_runtime_requires_gpu_owner_compiler_tls_and_orderly_completion(self):
-        gpu='AluminOS: MESA-GPU owner=retained tls=active gr=514 shutdown=verified vulkan=false'
+        gpu='AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 shutdown=verified vulkan=false'
         compiler='AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false'
         entry='AluminOS: CXX entry=0 constructors=3 tls=256 thread=1 returned=true'
         good='\n'.join([gpu,compiler,entry,'AluminOS: TEST PASS'])
@@ -186,12 +186,14 @@ class AssignmentTests(unittest.TestCase):
         upload='AluminOS: NVIDIA uploads engine=ce frames=1026 readbacks=1026 staging=owned-dma cpu-copies=1 total-ns=10000 max-ns=100'
         stop='AluminOS: NVIDIA shutdown pending-source=released reclaimed-buffers=24 reclaimed-bytes=98304 firmware=unloaded reset=verified dma=disabled'
         gr='AluminOS: NVIDIA retained-gr class=c797 vm=independent submissions=1026 ce-scanout=coexisting'
-        good=line+'\n'+gr+'\n'+upload+'\n'+stop+'\nAluminOS: TEST PASS\n'
+        memory='AluminOS: NVIDIA retained-memory allocations=12 cpu-map=direct commands=resident free-reuse=verified stale=denied'
+        good=memory+'\n'+line+'\n'+gr+'\n'+upload+'\n'+stop+'\nAluminOS: TEST PASS\n'
         v.validate_retained_result(33,good)
         for code,text in [(35,good),(33,'AluminOS: TEST PASS'),(33,good+line),
                           (33,good+'AluminOS: TEST FAIL'),(33,good.replace(gr,'')),(33,good+'\n'+gr),
                           (33,good.replace(gr+'\n','').replace(stop,gr+'\n'+stop)),
                           (33,good.replace('frames=1026','frames=2')),
+                          (33,good.replace(memory,'')),(33,good+'\n'+memory),
                           (33,good.replace('1920x1280','0x1280')),
                           (33,good.replace('verified lifetime','pending lifetime')),
                           (33,good.replace(upload,'')),(33,good+'\n'+upload),

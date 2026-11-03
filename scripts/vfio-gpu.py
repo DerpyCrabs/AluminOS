@@ -553,7 +553,7 @@ def validate_native_result(code, serial, require_nak=False):
 
 def validate_mesa_result(code, serial):
     lines = serial.splitlines()
-    marker = 'AluminOS: MESA-GPU owner=retained tls=active gr=514 shutdown=verified vulkan=false'
+    marker = 'AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 shutdown=verified vulkan=false'
     compiler = [line for line in lines if line == 'AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false']
     entry = [line for line in lines if re.fullmatch(r'AluminOS: CXX entry=0 constructors=[1-9][0-9]* tls=[1-9][0-9]* thread=[1-9][0-9]* returned=true', line)]
     if code != 33 or lines.count(marker) != 1 or len(compiler) != 1 or len(entry) != 1 or lines.count('AluminOS: TEST PASS') != 1 or 'AluminOS: TEST FAIL' in lines:
@@ -565,6 +565,9 @@ def validate_mesa_result(code, serial):
 def validate_retained_result(code, serial):
     lines = serial.splitlines()
     gr = 'AluminOS: NVIDIA retained-gr class=c797 vm=independent submissions=1026 ce-scanout=coexisting'
+    memory = 'AluminOS: NVIDIA retained-memory allocations=12 cpu-map=direct commands=resident free-reuse=verified stale=denied'
+    if lines.count(memory) != 1:
+        raise RuntimeError('Missing retained memory resource evidence')
     if lines.count(gr) != 1:
         raise RuntimeError('Missing independent retained GR queue evidence')
     records = [re.fullmatch(r'AluminOS: NVIDIA retained mode=([0-9]+)x([0-9]+) frames=1026 source-release=verified lifetime=after-prepare', line)
@@ -587,7 +590,7 @@ def validate_retained_result(code, serial):
     count, size = map(int, stops[0].groups())
     if count <= 0 or size < count*4096 or size % 4096:
         raise RuntimeError('Invalid retained display reclaimed backing')
-    if not lines.index(records[0][0]) < lines.index(gr) < lines.index(uploads[0][0]) < lines.index(stops[0][0]) < lines.index('AluminOS: TEST PASS'):
+    if not lines.index(memory) < lines.index(records[0][0]) < lines.index(gr) < lines.index(uploads[0][0]) < lines.index(stops[0][0]) < lines.index('AluminOS: TEST PASS'):
         raise RuntimeError('Retained shutdown must follow uploads and precede success')
 
 

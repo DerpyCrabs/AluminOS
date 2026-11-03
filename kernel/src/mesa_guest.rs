@@ -105,9 +105,10 @@ pub(crate) fn run(scheduler: &'static NativeScheduler,
     #[cfg(feature="test-mesa-nvidia")]
     {
         for serial in 1..=514 {assert_eq!(gpu.render_completion().expect("Mesa GR completion"),serial);}
+        gpu.qualify_render_memory().expect("Mesa native memory resources");
         let stopped=gpu.shutdown().expect("Mesa GPU shutdown");
         assert!(stopped.reclaimed_buffers>0 && stopped.reclaimed_bytes>0);
-        crate::cxx_guest::output(b"AluminOS: MESA-GPU owner=retained tls=active gr=514 shutdown=verified vulkan=false\n");
+        crate::cxx_guest::output(b"AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 shutdown=verified vulkan=false\n");
     }
     assert_eq!(scheduler.current_id(), id);
     BOTTOM.store(0, Ordering::Release);

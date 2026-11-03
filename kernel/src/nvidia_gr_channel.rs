@@ -10,6 +10,7 @@ pub(super) struct Channel {
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer,methods:RetainedBuffer,context:gr_context::Context,
     entries:alloc::vec::Vec<[u32;2]>,
+    memory:alloc::vec::Vec<gr_context::Memory>,
     #[cfg(feature="test-nvidia-compute")] probe_alias:Option<crate::nvidia_gpu_va::Lease>,
     instance:u64,class:gr::Class,class_engine:u32,token:Option<u32>,
     #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
@@ -49,7 +50,7 @@ impl Channel {
             vm::Reservation {va:windows.local,bytes:gr::ComputeWindows::BYTES}];
         let context=gr_context::Context::prepare(domain,frames,info,0,&mappings,&reserved,1<<32,1<<38)?;
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,token:None,
-            entries:alloc::vec![[0;2];511],
+            entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),
             #[cfg(feature="test-nvidia-compute")] probe_alias:None,
             put:0,serial:0,pending:None,failed:false,windows,
             #[cfg(feature="test-nvidia-compute")] compute})
@@ -57,7 +58,41 @@ impl Channel {
     pub(super) fn graphics_storage(&self)->(usize,u64) {
         assert_eq!(self.class,gr::Class::Graphics);
         let (count,bytes)=self.context.storage();
-        (count+2,bytes+self.commands.len() as u64+self.methods.len() as u64)
+        (count+2+self.memory.len(),bytes+self.commands.len() as u64+self.methods.len() as u64+self.memory.iter().map(|m|m.buffer.len() as u64).sum::<u64>())
+    }
+    pub(super) fn allocate_memory(&mut self,bytes:u64,alignment:u64)->Result<u64,Error> {
+        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        self.memory.try_reserve(1).map_err(|_|HostError::NoMemory)?;
+        let memory=self.context.allocate_memory(bytes,alignment)?;
+        let id=memory.lease.identity();self.memory.push(memory);
+        self.failed=true;
+        let memory=self.memory.last().unwrap();
+        // SAFETY: this channel is drained and retains the backing even on error.
+        unsafe {self.context.set_ram_binding(&memory.lease,0,&memory.buffer,0,bytes,0,true)?;}
+        self.invalidate_vm()?;self.failed=false;Ok(id)
+    }
+    /// CPU pointer is stable until free_memory or channel teardown. Its user
+    /// must synchronize host access against GPU commands, like Vulkan mappings.
+    pub(super) fn memory_map(&self,id:u64)->Result<(u64,*mut u8,usize),Error> {
+        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        let memory=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
+        Ok((memory.lease.address(),memory.cpu as *mut u8,memory.buffer.len()))
+    }
+    /// Caller has released all command references that could be submitted later.
+    pub(super) unsafe fn free_memory(&mut self,id:u64)->Result<(),Error> {
+        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        let index=self.memory.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
+        self.failed=true;
+        let memory=&self.memory[index];
+        // SAFETY: drained queue and backing retained through unmap/invalidation.
+        unsafe {self.context.set_ram_binding(&memory.lease,0,&memory.buffer,0,memory.lease.bytes(),0,false)?;}
+        self.invalidate_vm()?;
+        // SAFETY: no translations or in-flight references remain.
+        unsafe {self.context.release_va(&self.memory[index].lease)?;}
+        let memory=self.memory.swap_remove(index);
+        // SAFETY: the caller also excludes future resubmission of stale commands.
+        unsafe {drop(memory.buffer.reclaim_quiesced());}
+        self.failed=false;Ok(())
     }
     pub(super) fn root(&self)->u64 {self.context.root()}
     pub(super) fn methods(&self)->u64 {self.methods.address().get()}
@@ -162,6 +197,15 @@ impl Channel {
         crate::nvidia_falcon::wait(&mut port,0xb0,1<<31,0)?;
         Ok(())
     }
+    pub(super) fn begin_memory(&mut self,id:u64,offset:usize,bytes:usize)->Result<(),Error> {
+        let memory=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
+        if bytes==0 || (offset|bytes)&3!=0 || offset.checked_add(bytes).is_none_or(|end|end>memory.buffer.len()) {
+            return Err(HostError::Invalid.into());
+        }
+        let bytes=u32::try_from(bytes).map_err(|_|HostError::Invalid)?;
+        let push=gr::Push {address:memory.lease.address()+offset as u64,bytes,incomplete:false,no_prefetch:false};
+        memory.buffer.before_doorbell();self.begin_stream(&[push])
+    }
     /// Caller provides commands backed by allocations retained by this owner.
     /// Initialization is completed before accepting external command streams.
     fn begin_stream(&mut self,pushes:&[gr::Push])->Result<(),Error> {
@@ -180,7 +224,7 @@ impl Channel {
                     None,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;
                 compute.words()
             },
-            gr::Class::Graphics=>{if !pushes.is_empty() {return Err(HostError::Invalid.into());}graphics=gr::release(self.class,self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;graphics.words()},
+            gr::Class::Graphics=>{graphics=gr::release(self.class,self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;graphics.words()},
         };
         let completion=gr::Push {address:ce::PUSH,bytes:(words.len()*4) as u32,incomplete:false,no_prefetch:false};
         // Reuse descriptor scratch storage; submission never allocates it.
@@ -230,6 +274,8 @@ impl Channel {
         // SAFETY: caller proves quiescence for all allocations of this channel.
         #[cfg(feature="test-nvidia-compute")]
         if let Some(compute)=self.compute {unsafe {compute.reclaim_quiesced();}}
+        // SAFETY: the same verified requester quiescence covers all resources.
+        for memory in self.memory {unsafe {drop(memory.buffer.reclaim_quiesced());}}
         unsafe {self.context.reclaim_quiesced();drop(self.commands.reclaim_quiesced());drop(self.methods.reclaim_quiesced());}
     }
 }

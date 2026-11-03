@@ -80,12 +80,62 @@ impl RetainedDisplay {
         self.render_control(GROUP,0xa06c0101,&[1,0,0])?;
         Ok(Render {channel,live:true})
     }
+    pub fn render_allocate_memory(&mut self,bytes:u64,alignment:u64)->Result<u64,Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.allocate_memory(bytes,alignment)
+    }
+    pub fn render_memory_map(&self,id:u64)->Result<(u64,*mut u8,usize),Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.memory_map(id)
+    }
+    /// Caller revokes future command and CPU references before freeing memory.
+    pub unsafe fn render_free_memory(&mut self,id:u64)->Result<(),Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        // SAFETY: pass the caller's lifetime guarantee to the retained channel.
+        unsafe {self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.free_memory(id)}
+    }
     pub fn render_completion(&mut self)->Result<u32,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
         render.channel.begin_completion()?;
         while !render.channel.poll()? {core::hint::spin_loop();}
         Ok(render.channel.completed())
+    }
+    /// Trusted compiler command stream in an owned allocation. Host writes must
+    /// finish before entry and cannot resume until this completion returns.
+    pub unsafe fn render_submit_memory(&mut self,id:u64,offset:usize,bytes:usize)->Result<u32,Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        render.channel.begin_memory(id,offset,bytes)?;
+        while !render.channel.poll()? {core::hint::spin_loop();}
+        Ok(render.channel.completed())
+    }
+    #[cfg(feature="test-nvidia-retained")]
+    pub fn qualify_render_memory(&mut self)->Result<(),Error> {
+        for bytes in [4096,12288,69632].into_iter().cycle().take(12) {
+            let id=self.render_allocate_memory(bytes,65536)?;
+            let (va,cpu,len)=self.render_memory_map(id)?;
+            if va&65535!=0 || len as u64!=bytes {return Err(HostError::Invalid.into());}
+            for offset in 0..len {
+                // SAFETY: new coherent allocation, no command refers to it yet.
+                if unsafe {cpu.add(offset).read_volatile()}!=0 {return Err(HostError::Invalid.into());}
+            }
+            // SAFETY: host owns the bytes until publication. A graphics NOP is
+            // fetched through the resource VA, followed by the channel fence.
+            unsafe {cpu.cast::<u32>().write_volatile(0x80000040);}
+            // Negative bounds/handle checks must leave admission usable.
+            for (handle,offset,length) in [(0,0,4),(id,len,4),(id,0,0),(id,1,4)] {
+                if unsafe {self.render_submit_memory(handle,offset,length)}.is_ok() {return Err(HostError::Invalid.into());}
+            }
+            unsafe {self.render_submit_memory(id,0,4)?;}
+            if unsafe {cpu.cast::<u32>().read_volatile()}!=0x80000040 {return Err(HostError::Invalid.into());}
+            // SAFETY: only the completed descriptor referenced this allocation;
+            // no host pointer will be used again after freeing it.
+            unsafe {self.render_free_memory(id)?;}
+            if self.render_memory_map(id).is_ok() || unsafe {self.render_free_memory(id)}.is_ok() {return Err(HostError::Invalid.into());}
+        }
+        // Leave one live allocation: verified requester teardown must reclaim it.
+        self.render_allocate_memory(8192,4096)?;Ok(())
     }
     pub(super) fn close_render(&mut self)->Result<(),Error> {
         if self.render.is_none() {return Ok(());}

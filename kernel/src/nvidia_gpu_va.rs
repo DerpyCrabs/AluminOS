@@ -10,6 +10,7 @@ pub enum Error {Invalid,Overlap,Exhausted,Foreign}
 #[derive(Debug)]
 pub struct Lease {id:u64,address:u64,bytes:u64}
 impl Lease {
+    pub fn identity(&self)->u64 {self.id}
     pub fn address(&self)->u64 {self.address}
     pub fn bytes(&self)->u64 {self.bytes}
 }
