@@ -443,9 +443,31 @@ impl Surface {
         if Self::new(self.width,self.height)!=Ok(self) || out.len()!=self.bytes {
             return Err(aluminos_display::Error::InvalidGeometry);
         }
-        let info=aluminos_display::DisplayInfo::packed_rgba(self.width,self.height)?;
-        let all=[aluminos_display::DamageRect {x:0,y:0,width:self.width,height:self.height}];
-        aluminos_display::present_image_words(info,image,&all,|at,word|self.stage_word(out,at,word))
+        if image.width()<self.width || image.height()<self.height {
+            return Err(aluminos_display::Error::InvalidFrame);
+        }
+        // Immutable Image already validates source pixels/stride. Convert rows
+        // directly: the generic packed-word callback needlessly converted RGB
+        // twice and divided every destination pixel offset by the row length.
+        let row=self.width as usize*4;
+        for (y,destination) in out[..self.pitch as usize*self.height as usize].chunks_exact_mut(self.pitch as usize).enumerate() {
+            let source=&image.bytes()[y*image.stride()..y*image.stride()+row];
+            match image.format() {
+                aluminos_scene::PixelFormat::Rgba8Premultiplied=>{
+                    for (dst,src) in destination[..row].chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+                        dst.copy_from_slice(&[src[2],src[1],src[0],0]);
+                    }
+                }
+                aluminos_scene::PixelFormat::Bgra8Premultiplied=>{
+                    for (dst,src) in destination[..row].chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+                        dst.copy_from_slice(&[src[0],src[1],src[2],0]);
+                    }
+                }
+            }
+        }
+        let copied_bytes=row as u64*u64::from(self.height);
+        aluminos_display::record_copy(copied_bytes);
+        Ok(aluminos_display::Presentation {copied_bytes})
     }
 }
 

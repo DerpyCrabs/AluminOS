@@ -660,6 +660,8 @@ def vm(directory, seconds, esp=None, native_probe=False):
                     def call(self,command,arguments): return qmp.call(command,arguments)
                 trace=Collector(TraceSession(),directory/'trace')
                 injected_at = None
+                drag=None
+                drag_receipts=[]
                 while time.monotonic() < deadline:
                     if proc.poll() is not None or fixture.poll() is not None:
                         raise RuntimeError('Browser VM or HTTPS fixture exited prematurely')
@@ -677,12 +679,31 @@ def vm(directory, seconds, esp=None, native_probe=False):
                             qmp.call('input-send-event',{'events':events[:2]})
                             qmp.call('input-send-event',{'events':events[2:3]})
                             qmp.call('input-send-event',{'events':events[3:]})
-                    time.sleep(.2)
+                    if drag is None and injected_at is not None and trace.layouts.current is not None:
+                        try: validate_browser_network((directory/'serial.log').read_text())
+                        except RuntimeError: pass
+                        else:
+                            from scanout_drag import Drag
+                            drag=Drag(trace.layouts.current,time.monotonic_ns())
+                            qmp.call('input-send-event',{'events':drag.begin()})
+                    if drag is not None:
+                        now=time.monotonic_ns();packet=drag.step(now)
+                        if packet is not None:
+                            qmp.call('input-send-event',{'events':packet})
+                            drag_receipts.append({'sent_ns':now,'returned_ns':time.monotonic_ns(),'events':packet})
+                    time.sleep(.002 if drag is not None and not drag.finished else .2)
+                if drag is None or not drag.finished: raise RuntimeError('Window drag did not complete')
+                (directory/'window-drag.json').write_text(json.dumps({'summary':drag.summary(),'receipts':drag_receipts},indent=2))
                 serial=(directory/'serial.log').read_text()
+                qmp.call('stop')
                 trace.collect(force=True)
-                from scanout_samples import summarize
+                from scanout_samples import summarize, source_descriptor
                 events=[json.loads(line) for line in (directory/'trace/events.jsonl').read_text().splitlines()]
                 events.sort(key=lambda row:row['sequence'])
+                descriptor=source_descriptor(events)
+                qmp.call('pmemsave',{'val':descriptor['physical'],'size':descriptor['bytes'],'filename':str((directory/'scanout-source.bin').resolve())})
+                (directory/'scanout-source.json').write_text(json.dumps(descriptor,indent=2))
+                from scanout_drag import inspect as inspect_drag
                 timing=summarize(events)
                 reads=[json.loads(line) for line in (directory/'trace/reads.jsonl').read_text().splitlines()]
                 timing['observer_dropped']=max(read['dropped'] for read in reads)
@@ -698,6 +719,7 @@ def vm(directory, seconds, esp=None, native_probe=False):
                 validate_browser_network(serial)
                 if injected_at is None: raise RuntimeError('Browser input was not injected')
                 validate_browser_input(serial[injected_at:])
+                (directory/'window-drag-result.json').write_text(json.dumps(inspect_drag(events,drag.summary()),indent=2))
                 qmp.call('quit')
                 proc.wait(timeout=10)
                 if proc.returncode != 0:
@@ -776,7 +798,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI. Visual appearance, application interactions, FPS/input latency and orderly firmware shutdown remain unverified.\n' if native_probe == 'browser' else
+            'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions, FPS/input latency and orderly firmware shutdown remain unverified.\n' if native_probe == 'browser' else
             'Acceptance scope: retained Display after prepare returns, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps. Firmware shutdown, UI, input and FPS are not tested.\n' if native_probe == 'retained' else
             'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, base and per-window RM objects allocated/freed, C67D consumption of an owned coherent RAM pushbuffer and two UPDATE completions through an owned instance table and guarded notifier RAM, dynamic display discovery and raw EDID checksum/timing decoding, IMP-validated RGB modes, two host-owned VRAM scanout buffers registered with GSP, readback-verified uploads, ordered non-tearing frame and blanking notifiers, physical-output disable and RM alias teardown, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')

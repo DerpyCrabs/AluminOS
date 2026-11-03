@@ -1852,6 +1852,16 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
         #[cfg(not(feature="test-browser"))]
         let _=(kind,detail);
     }
+    fn describe_source(&self) {
+        if self.serial!=0 {return;}
+        if let Some(copy)=self.copy.as_deref() {
+            if let Some(data)=copy.data.as_ref() {
+                self.observe(35,data.address().get());
+                self.observe(36,(u64::from(self.surface.width)<<32)|u64::from(self.surface.height));
+                self.observe(37,(u64::from(self.surface.pitch)<<32)|self.surface.bytes as u64);
+            }
+        }
+    }
     fn commit(&mut self)->Result<(),Error> {
         use aluminos_acpi::host::{Host,HostError};
         if self.failed {return Err(HostError::Denied.into());}
@@ -1900,6 +1910,7 @@ impl aluminos_display::Display for ScanoutDisplay<'_,'_,'_,'_,'_> {
         if let Some(copy)=self.copy.as_deref_mut() {let surface=self.surface;copy.stage(|bytes|surface.stage_frame(bytes,frame))?;}
         else {self.surface.stage_frame(&mut self.staging,frame)?;}
         self.observe(26,0);
+        self.describe_source();
         self.commit().map_err(|_|aluminos_display::Error::Device)
     }
     fn present_image(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
@@ -1917,6 +1928,7 @@ impl aluminos_display::Display for ScanoutDisplay<'_,'_,'_,'_,'_> {
             let surface=self.surface;copy.stage(|bytes|surface.stage_image(bytes,&image))?
         } else {self.surface.stage_image(&mut self.staging,&image)?};
         self.observe(26,0);
+        self.describe_source();
         self.commit().map_err(|_|aluminos_display::Error::Device)?;
         if self.copy.is_none() {result.copied_bytes+=self.surface.bytes as u64;}
         Ok(result)

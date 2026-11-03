@@ -54,3 +54,25 @@ def summarize(events):
     return {'scope':'Observed CPU path and raw GPU timestamps; does not establish continuous load, refresh rate or input latency.',
             'outputs':outputs,'frames':frames,'incomplete':incomplete,
             'performance_lease_ns':distribution([r['detail'] for r in events if r['kind']=='performance-lease'])}
+
+
+def source_descriptor(events):
+    names=('scanout-source-address','scanout-source-extent','scanout-source-storage')
+    records={name:[r for r in events if r['kind']==name] for name in names}
+    if any(len(rows)!=1 for rows in records.values()):raise ValueError('ambiguous scanout source')
+    a,e,s=(records[name][0] for name in names)
+    if len({r['view'] for r in (a,e,s)})!=1:raise ValueError('mixed source windows')
+    width,height=e['detail']>>32,e['detail']&0xffffffff
+    pitch,size=s['detail']>>32,s['detail']&0xffffffff
+    physical=a['detail']
+    if not (0<width<=8192 and 0<height<=8192 and width*4<=pitch<=8192*4
+            and pitch*height<=size<=((pitch*height+4095)&~4095) and 0<physical and physical%4096==0 and physical+size<=1<<40):
+        raise ValueError('invalid scanout source extent')
+    phases=[]
+    for name in ('scanout-stage-start','scanout-stage-end','scanout-begun'):
+        rows=[r for r in events if r['kind']==name and r['view']==a['view']]
+        if not rows:raise ValueError('missing source publication')
+        phases.append(rows[-1])
+    if len({r['operation'] for r in phases})!=1 or [r['guest_ns'] for r in phases]!=sorted(r['guest_ns'] for r in phases):raise ValueError('source was being updated at capture')
+    return dict(physical=physical,width=width,height=height,pitch=pitch,bytes=size,frame=phases[-1]['operation'],
+                scope='CPU staging source of a completed presentation; not physical monitor capture')

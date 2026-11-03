@@ -1,5 +1,5 @@
 import unittest
-from scanout_samples import PHASES,summarize,distribution
+from scanout_samples import PHASES,summarize,distribution,source_descriptor
 
 class Samples(unittest.TestCase):
     def frame(self,number=1,start=100,stamp=999):
@@ -19,6 +19,17 @@ class Samples(unittest.TestCase):
         self.assertEqual(result['outputs']['0']['missing_frames'],1)
         self.assertIsNone(result['outputs']['0']['observed_interval_ns'])
         self.assertEqual(len(summarize(self.frame()+self.frame())['incomplete']),1)
+    def test_source_capture_requires_complete_latest_frame_and_valid_extent(self):
+        rows=self.frame()
+        rows += [dict(kind=kind,view=0,operation=1,guest_ns=125,detail=value) for kind,value in
+                 [('scanout-source-address',0x100000),('scanout-source-extent',(1920<<32)|1080),
+                  ('scanout-source-storage',(7680<<32)|8294400)]]
+        self.assertEqual(source_descriptor(rows)['width'],1920)
+        with self.assertRaises(ValueError):source_descriptor(rows+self.frame(2,200,1999)[:1])
+        with self.assertRaises(ValueError):source_descriptor(rows+rows[-1:])
+        rows[-3]['detail']=1
+        with self.assertRaises(ValueError):source_descriptor(rows)
+
     def test_copy_and_firmware_costs_are_separate_from_clock_timestamps(self):
         rows=self.frame()+[dict(kind='copy-fence-ns',view=0,operation=1,guest_ns=140,detail=17),
                            dict(kind='performance-lease',view=0,operation=0,guest_ns=99,detail=20)]

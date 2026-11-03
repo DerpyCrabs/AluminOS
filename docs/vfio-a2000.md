@@ -673,3 +673,29 @@ per cycle, including two FIFO wraps and repeated performance renewals. Maximum
 transfer/readback/compare time was 9.17 ms; this excludes staging, performance
 requests and presentation waits. Reproduce with `scripts/remote.sh run
 --target x86_64 --case nvidia-retained --timeout 300`.
+
+Immutable-image staging now converts pitched rows directly, avoiding the
+per-pixel packed-word round trip and destination division. Both pixel formats,
+nontrivial source stride/cropping, untouched padding and rejection before writes
+are covered by host regressions (`mind/run.KFG8n1hb`). The browser harness now
+drags a real window using its published geometry, requires repeated presented
+position changes and return to origin, and retains input pacing receipts.
+It also captures owned CPU staging bytes after pausing a completed presentation;
+this is a source-frame observation, not a physical-monitor screenshot.
+
+The two cycles in `mind/run.RpWUMFD0` (build `spark-2/run.NAMsSs00`) each sent
+360 motion samples over six seconds without missed host periods. Staging p50
+was about 0.71 ms; 230 and 279 presentations covered the movement intervals.
+Both runs still contained 33.33 ms frame intervals, so sustained 60 FPS remains
+unaccepted. Trace observations were complete. Source captures were inspected:
+the actual shell, browser page and returned window are visible; the Google
+logo overlaps its search field in the source image, so webpage rendering
+correctness is not asserted. Raw source bytes, descriptors, trace rings, frame
+measurements and input receipts remain in the ignored run archives.
+
+The earlier quarter-width drag hit the browser address field, not the move
+region. `mind/run.0av7VxEu` passes startup only; saved revalidation rejects its
+window motion. `mind/run.c6aKEt7f` retains the explicit motion-validation failure
+and source capture. The corrected baseline `mind/run.4uC5CLGb` proved movement
+before the staging optimization. Do not treat cursor-driven presentations or
+successful input dispatch alone as proof that a window moved.

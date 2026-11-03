@@ -488,3 +488,31 @@ fn nvidia_display_performance_lease_is_bounded_and_only_acknowledged_requests_de
     assert_eq!(demand.due(4_000_000_000),Err(display::Error::Clock));
     assert_eq!(demand.acknowledged(u64::MAX),Err(display::Error::Clock));
 }
+
+#[test]
+fn nvidia_display_image_staging_handles_cropped_stride_and_rejects_small_source_before_writing() {
+    use aluminos_scene::{Frame,PixelFormat};
+    let surface=display::Surface::new(3,2).unwrap();
+    for format in [PixelFormat::Rgba8Premultiplied,PixelFormat::Bgra8Premultiplied] {
+        let mut source=Frame::new_with_format(5,4,32,format).unwrap();
+        for y in 0..4 {for x in 0..5 {
+            let rgb=[x as u8+1,y as u8+10,40];
+            let pixel=if format==PixelFormat::Rgba8Premultiplied {[rgb[0],rgb[1],rgb[2],128]}else{[rgb[2],rgb[1],rgb[0],128]};
+            source.bytes_mut()[y*32+x*4..y*32+x*4+4].copy_from_slice(&pixel);
+        }}
+        let image=source.freeze().unwrap().region(1,1,3,2).unwrap();
+        let mut out=vec![0xa5;surface.bytes];
+        assert_eq!(surface.stage_image(&mut out,&image).unwrap().copied_bytes,24);
+        for y in 0..2 {for x in 0..3 {
+            let at=y*surface.pitch as usize+x*4;
+            assert_eq!(&out[at..at+4],&[40,y as u8+11,x as u8+2,0]);
+        }}
+        for (i,byte) in out.iter().enumerate() {
+            if i>=surface.pitch as usize*2 || i%surface.pitch as usize>=12 {assert_eq!(*byte,0xa5);}
+        }
+        let before=out.clone();
+        let small=image.region(0,0,2,2).unwrap();
+        assert!(surface.stage_image(&mut out,&small).is_err());
+        assert_eq!(out,before);
+    }
+}

@@ -1,0 +1,39 @@
+import unittest
+from scanout_drag import Drag,point_events,inspect
+
+class DragTests(unittest.TestCase):
+    def layout(self):return dict(focused=9,windows={9:(32,72,1856,1152)},output=(1920,1280))
+    def test_uses_actual_geometry_and_releases_at_origin(self):
+        d=Drag(self.layout(),100)
+        self.assertEqual(d.point,(52,90));self.assertEqual(d.view,9);self.assertEqual(d.begin()[-1]['data']['down'],True)
+        for offset in [0,500_000_000,1_500_000_000,2_000_000_000]:
+            events=d.step(100+offset)
+            self.assertTrue(all(0<=e['data']['value']<=32767 for e in events))
+        self.assertEqual(d.step(d.end_ns)[:2],d.begin()[:2])
+        self.assertTrue(d.finished);self.assertIsNone(d.step(d.end_ns+1))
+    def test_motion_acceptance_requires_changed_presented_geometry_and_return(self):
+        def events(xs):
+            rows=[]
+            for i,x in enumerate(xs):
+                for kind,view,operation,detail in [('scanout-begun',0,i+1,(i+1)*1000),
+                    ('layout-begin',2,i+1,1),('layout-output',2,(1920<<32)|1280,i+1),
+                    ('layout-window',9,(x<<32)|72,(1856<<32)|1152),('layout-end',2,i+1,9)]:
+                    rows.append(dict(sequence=len(rows)+1,guest_ns=(i+1)*100,kind=kind,view=view,operation=operation,detail=detail))
+            return rows
+        summary=Drag(self.layout(),0).summary()
+        self.assertEqual(inspect(events([32,40,20,32]),summary)['presented_geometry_changes'],2)
+        for xs in ([32,32,32],[32,40,20]):
+            with self.assertRaises(ValueError):inspect(events(xs),summary)
+
+    def test_small_polling_delay_does_not_accumulate_cadence_drift(self):
+        d=Drag(self.layout(),0);d.step(0);d.step(d.period_ns+2_000_000)
+        self.assertEqual(d.next_ns,2*d.period_ns)
+
+    def test_no_catchup_bursts_and_bad_layout_rejected(self):
+        d=Drag(self.layout(),0);d.step(100_000_000)
+        self.assertGreater(d.late,0);self.assertIsNone(d.step(100_000_001))
+        for bad in [None,dict(focused=2,windows={},output=(1,1)),dict(focused=9,windows={9:(0,0,1920,1280)},output=(1920,1280))]:
+            with self.assertRaises(ValueError):Drag(bad,0)
+        with self.assertRaises(ValueError):point_events(1920,0,(1920,1280))
+
+if __name__=='__main__':unittest.main()
