@@ -1127,8 +1127,17 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
             // Physical RM describes required storage; AluminOS owns it. The
             // public GET_CTX_BUFFER_INFO command targets host KernelChannel
             // resources and is not the firmware allocation interface.
-            let info=queue_control(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
+            let mut info=queue_control(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
                 client,subdevice_handle,0x20800a33,&[0;1664])?;
+            let pdb=queue_control(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
+                client,subdevice_handle,0x20800a47,&[0;8])?;
+            let mut gr_request=[0u8;528];gr_request[..4].copy_from_slice(&1u32.to_le_bytes());
+            gr_request[4..8].copy_from_slice(&0x2cu32.to_le_bytes());
+            let gr_info=queue_control(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
+                client,subdevice_handle,0x20801228,&gr_request)?;
+            if gr_info[..8]!=gr_request[..8] {return Err(HostError::Invalid.into());}
+            let subcontexts=u32::from_le_bytes(gr_info[8..12].try_into().unwrap());
+            crate::nvidia_gr::include_subcontext_headers(&mut info,&pdb,subcontexts,0).map_err(|_|HostError::Invalid)?;
             let context=gr_channel::Channel::prepare(device,host,domain,frames,&info,method_bytes,
                 memory_extent.0+65536,gr.unwrap())?;
             let context_root=context.root();

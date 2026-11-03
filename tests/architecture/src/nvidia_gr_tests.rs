@@ -155,3 +155,24 @@ fn nvidia_compute_initialization_programs_reserved_49bit_windows_and_ampere_cach
     }
     assert!(gr::compute_initialize(0xc7c0,gr::ComputeWindows {shared:(1<<49)-(1<<32),local:1<<32}).is_ok());
 }
+
+#[test]
+fn nvidia_gr_main_context_includes_queried_subcontext_headers_without_overlap() {
+    let mut raw=[0u8;1664];raw[..4].copy_from_slice(&8193u32.to_le_bytes());raw[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    raw[16*8..16*8+4].copy_from_slice(&4096u32.to_le_bytes());raw[16*8+4..16*8+8].copy_from_slice(&4096u32.to_le_bytes());
+    let mut pdb=[0;8];pdb[0]=1;
+    for count in [1u32,16,64,128] {
+        let mut info=raw;
+        gr::include_subcontext_headers(&mut info,&pdb,count,0).unwrap();
+        let regions=gr::context_layout(&info,0,1<<32,1<<38).unwrap();
+        let main=regions[0].unwrap();let patch=regions[1].unwrap();
+        assert_eq!(main.requirement.size,12288+u64::from(count)*4096);
+        assert_eq!(patch.va,main.va+main.requirement.allocation);
+    }
+    for count in [0u32,u32::MAX] {
+        let mut info=raw;assert!(gr::include_subcontext_headers(&mut info,&pdb,count,0).is_err());assert_eq!(info,raw);
+    }
+    let mut info=raw;gr::include_subcontext_headers(&mut info,&[0;8],0,0).unwrap();assert_eq!(info,raw);
+    assert!(gr::include_subcontext_headers(&mut info,&pdb,64,8).is_err());
+    pdb[0]=2;assert!(gr::include_subcontext_headers(&mut info,&pdb,64,0).is_err());assert_eq!(info,raw);
+}

@@ -146,3 +146,20 @@ pub fn compute_initialize(class_engine:u32,windows:ComputeWindows)->Result<[u32;
         header(0x1424,1)|(1<<13),0,
         header(0x244,1)|(1<<13),0])
 }
+
+/// Expand the raw main-image requirement by firmware-described per-VEID
+/// headers. STATIC_GR_GET_CONTEXT_BUFFERS_INFO excludes these trailing pages.
+/// NVIDIA R615 kgraphicsGetMainCtxBufferSize specifies one 4 KiB page each.
+/// Validate before changing the caller's private planning copy.
+pub fn include_subcontext_headers(info:&mut [u8],pdb:&[u8],count:u32,engine:usize)->Result<(),Error> {
+    if info.len()!=1664 || pdb.len()!=8 || engine>=8 || pdb[engine]>1 {
+        return Err(Error::Address);
+    }
+    if pdb[engine]==0 {return Ok(());}
+    if count==0 {return Err(Error::Address);}
+    let main=requirement(info,engine,0)?.ok_or(Error::Address)?;
+    let size=main.allocation.checked_add(u64::from(count)*4096).filter(|&n|n<=128<<20).ok_or(Error::Address)?;
+    let offset=engine*26*8;
+    info[offset..offset+4].copy_from_slice(&(size as u32).to_le_bytes());
+    Ok(())
+}
