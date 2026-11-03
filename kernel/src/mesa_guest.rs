@@ -115,6 +115,7 @@ pub(crate) fn run(scheduler: &'static NativeScheduler,
             panic!("Mesa native VRAM roundtrip");
         }
         crate::mesa_gpu::qualify(&mut gpu);
+        crate::mesa_gpu::qualify_desktop(&mut gpu);
         let stopped=gpu.shutdown().expect("Mesa GPU shutdown");
         assert!(stopped.reclaimed_buffers>0 && stopped.reclaimed_bytes>0);
         crate::cxx_guest::output(b"AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=scanout\n");

@@ -1,0 +1,165 @@
+//! Retained Desktop scene -> native Vulkan session. No browser State lock may
+//! span these calls: Mesa can allocate, compile shaders and take scheduler locks.
+use super::*;
+use alloc::{collections::BTreeMap, vec::Vec};
+use aluminos_scene::{Content, ImagePublication, PixelFormat, Scene};
+use aluminos_scene::composition::{DrawId, Source};
+use core::{marker::PhantomData, ptr::NonNull};
+
+#[repr(C)]
+struct Draw {surface:*mut c_void,x:u32,y:u32,width:u32,height:u32,source_x:u32,source_y:u32,color:[f32;4]}
+unsafe extern "C" {
+    fn aluminos_nvk_scene_create(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo,out:*mut *mut c_void)->i32;
+    fn aluminos_nvk_scene_destroy(scene:*mut c_void);
+    fn aluminos_nvk_scene_begin(scene:*mut c_void)->i32;
+    fn aluminos_nvk_scene_surface(scene:*mut c_void,width:u32,height:u32,format:u32,out:*mut *mut c_void)->i32;
+    fn aluminos_nvk_scene_release(scene:*mut c_void,surface:*mut c_void)->i32;
+    fn aluminos_nvk_scene_upload(scene:*mut c_void,surface:*mut c_void,pixels:*const u8,bytes:usize,stride:usize,copied:*mut u64)->i32;
+    fn aluminos_nvk_scene_present(scene:*mut c_void,draws:*const Draw,count:u32,stamp:*mut u64)->i32;
+}
+fn check(status:i32)->Result<(),i32> {if status==0 {Ok(())}else{Err(status)}}
+struct Texture {native:NonNull<c_void>,width:u32,height:u32,format:PixelFormat,publication:Option<ImagePublication>}
+pub(crate) struct SceneRenderer<'a> {
+    native:NonNull<c_void>,width:u32,height:u32,textures:BTreeMap<DrawId,Texture>,draws:Vec<Draw>,failed:bool,
+    _owner:PhantomData<&'a mut RetainedDisplay>,
+}
+#[derive(Debug)]
+pub(crate) struct Presented {pub stamp:u64,pub uploaded:u64,pub textures:usize,pub draws:usize}
+impl<'a> SceneRenderer<'a> {
+    pub(crate) fn new(gpu:&'a mut RetainedDisplay)->Result<Self,i32> {
+        let mode=gpu.render_scanout_surface().map_err(status)?;
+        let info=gpu.render_info().map_err(status)?;
+        let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout};
+        let mut native=core::ptr::null_mut();
+        // SAFETY: C copies ops/info and exclusively borrows gpu until Drop. The
+        // lifetime prevents any Rust access or movement of that owner meanwhile.
+        check(unsafe {aluminos_nvk_scene_create((gpu as *mut RetainedDisplay).cast(),&ops,&info,&mut native)})?;
+        Ok(Self {native:NonNull::new(native).ok_or(-3)?,width:mode.width,height:mode.height,
+            textures:BTreeMap::new(),draws:Vec::new(),failed:false,_owner:PhantomData})
+    }
+    pub(crate) fn extent(&self)->(u32,u32) {(self.width,self.height)}
+    pub(crate) fn present(&mut self,scene:&Scene)->Result<Presented,i32> {
+        if self.failed {return Err(-4);}
+        let result=self.present_inner(scene);
+        if result.is_err() {self.failed=true;}
+        result
+    }
+    fn present_inner(&mut self,scene:&Scene)->Result<Presented,i32> {
+        // Keep offscreen publications cached. A window moving out and back in
+        // still owns its texture; only removed/replaced leaves retire resources.
+        let mut retired=Vec::new();
+        for (&id,t) in &self.textures {
+            let image=scene.get(id.node).ok().and_then(|n|match &n.content {
+                Content::Image(image) if id.slot==0=>Some(image),
+                Content::Images(images)=>images.get(id.slot).map(|(_,image)|image),_=>None,
+            });
+            if image.is_none_or(|i|i.width()!=t.width || i.height()!=t.height || i.format()!=t.format) {retired.push(id);}
+        }
+        for id in retired {
+            let t=self.textures.get(&id).expect("retained texture");
+            check(unsafe {aluminos_nvk_scene_release(self.native.as_ptr(),t.native.as_ptr())})?;
+            self.textures.remove(&id);
+        }
+        let mut source=Vec::new();
+        let mut capacity_ok=true;
+        scene.visit_draws(self.width,self.height,|draw| {
+            if source.try_reserve(1).is_err() {capacity_ok=false;} else {source.push(draw);}
+        });
+        if !capacity_ok || source.len()>u32::MAX as usize {return Err(-1);}
+        self.draws.clear();self.draws.try_reserve(source.len()).map_err(|_|-1)?;
+        for draw in &source {
+            if let Source::Image {image,..}=draw.source {
+                if !self.textures.contains_key(&draw.id) {
+                    let mut texture=core::ptr::null_mut();
+                    let format=match image.format() {PixelFormat::Rgba8Premultiplied=>37,PixelFormat::Bgra8Premultiplied=>44};
+                    check(unsafe {aluminos_nvk_scene_surface(self.native.as_ptr(),image.width(),image.height(),format,&mut texture)})?;
+                    self.textures.insert(draw.id,Texture {native:NonNull::new(texture).ok_or(-3)?,width:image.width(),height:image.height(),format:image.format(),publication:None});
+                }
+            }
+        }
+        check(unsafe {aluminos_nvk_scene_begin(self.native.as_ptr())})?;
+        let mut uploaded=0;
+        for draw in source {
+            let r=draw.destination;
+            let mut native=Draw {surface:core::ptr::null_mut(),x:r.x,y:r.y,width:r.width,height:r.height,source_x:0,source_y:0,color:[0.;4]};
+            match draw.source {
+                Source::Solid(color)=>{
+                    // Match CpuRenderer's integer premultiplication before
+                    // converting channels to Vulkan UNORM blend inputs.
+                    let a=u32::from(color.a);
+                    native.color=[((u32::from(color.r)*a+127)/255) as f32/255.,((u32::from(color.g)*a+127)/255) as f32/255.,
+                        ((u32::from(color.b)*a+127)/255) as f32/255.,color.a as f32/255.];
+                },
+                Source::Image {image,x,y}=>{
+                    let t=self.textures.get_mut(&draw.id).expect("prepared texture");
+                    if !t.publication.as_ref().is_some_and(|p|p.matches(image)) {
+                        let mut copied=0;
+                        // C copies only dirty tiles into persistent staging.
+                        // Pixels are borrowed for this call, never across submit.
+                        check(unsafe {aluminos_nvk_scene_upload(self.native.as_ptr(),t.native.as_ptr(),image.bytes().as_ptr(),image.bytes().len(),image.stride(),&mut copied)})?;
+                        uploaded+=copied;t.publication=Some(image.publication());
+                    }
+                    native.surface=t.native.as_ptr();native.source_x=x;native.source_y=y;
+                },
+            }
+            self.draws.push(native);
+        }
+        let mut stamp=0;
+        check(unsafe {aluminos_nvk_scene_present(self.native.as_ptr(),self.draws.as_ptr(),self.draws.len() as u32,&mut stamp)})?;
+        Ok(Presented {stamp,uploaded,textures:self.textures.len(),draws:self.draws.len()})
+    }
+}
+impl Drop for SceneRenderer<'_> {
+    fn drop(&mut self) {unsafe {aluminos_nvk_scene_destroy(self.native.as_ptr())};}
+}
+
+pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
+    use aluminos_scene::{Color,CpuRenderer,Frame,Rect};
+    unsafe extern "C" {fn aluminos_nvk_scene_readback(scene:*mut c_void,out:*mut u8,bytes:usize,stride:usize)->i32;}
+    let budget=gpu.render_vram_capacity().expect("desktop budget");
+    let mut renderer=SceneRenderer::new(gpu).expect("desktop Vulkan owner");
+    let (w,h)=renderer.extent();
+    let mut desktop=aluminos_desktop::Desktop::new(w,h).expect("native desktop");
+    let ww=(w/3).max(64).min(w);let wh=(h/3).max(64).min(h);
+    let first=Rect{x:0,y:0,width:ww,height:wh};
+    let second=Rect{x:(w-ww) as i32/2,y:(h-wh) as i32/2,width:ww,height:wh};
+    let a=desktop.add_window(first,Color::rgba(100,40,20,255)).unwrap();
+    let b=desktop.add_window(second,Color::rgba(20,40,100,128)).unwrap();
+    let mut content=Frame::new(ww,wh,ww as usize*4).unwrap();
+    for (i,p) in content.bytes_mut().chunks_exact_mut(4).enumerate() {
+        p.copy_from_slice(&[(i%100) as u8,20,40,128]);
+    }
+    let image=content.freeze().unwrap();
+    desktop.set_content(a,image.clone()).unwrap();
+    desktop.set_content(b,image).unwrap();
+    let mut expected=Frame::new_with_format(w,h,w as usize*4,PixelFormat::Bgra8Premultiplied).unwrap();
+    let mut observed=alloc::vec![0u8;w as usize*h as usize*4];
+    let mut last_stamp=0;let mut total=0;
+    for step in 0..5 {
+        if step==1 {desktop.set_bounds(a,Rect{x:(w-ww) as i32,y:0,..first}).unwrap();}
+        if step==2 {
+            let mut replacement=Frame::new(ww,wh,ww as usize*4).unwrap();
+            for (i,p) in replacement.bytes_mut().chunks_exact_mut(4).enumerate() {p.copy_from_slice(&[(i%100) as u8,20,40,128]);}
+            replacement.bytes_mut()[0..4].copy_from_slice(&[1,2,3,128]);
+            desktop.set_content(a,replacement.freeze().unwrap()).unwrap();
+        }
+        if step==3 {desktop.set_bounds(b,Rect{width:ww.saturating_sub(8).max(64),height:wh.saturating_sub(8).max(64),..second}).unwrap();}
+        if step==4 {desktop.remove_window(a).unwrap();desktop.remove_window(b).unwrap();}
+        let (result,_) = desktop.compose_pending::<_,aluminos_scene::Error>(|scene,_| {
+            CpuRenderer.render_damage(scene,&mut expected,&[Rect{x:0,y:0,width:w,height:h}])?;
+            renderer.present(scene).map_err(|_|aluminos_scene::Error::InvalidFrame)
+        }).expect("native desktop GPU frame");
+        assert!(result.stamp>last_stamp);last_stamp=result.stamp;total+=result.uploaded;
+        if step==1 || step==3 || step==4 {assert_eq!(result.uploaded,0,"geometry must not upload content");}
+        if step==2 {assert!(result.uploaded>0 && result.uploaded<=32*32*4,"one dirty tile");}
+        if step==4 {assert_eq!(result.textures,0,"closed windows retire GPU images");}
+        check(unsafe {aluminos_nvk_scene_readback(renderer.native.as_ptr(),observed.as_mut_ptr(),observed.len(),w as usize*4)}).expect("presented desktop readback");
+        for (i,(&actual,&want)) in observed.iter().zip(expected.bytes()).enumerate() {
+            if actual.abs_diff(want)>1 {panic!("desktop step={step} byte={i} actual={actual} expected={want}");}
+        }
+        crate::cxx_guest::output(alloc::format!("AluminOS: MESA desktop frame={step} extent={w}x{h} upload-bytes={} textures={} draws={} pixels=verified stamp={}\n",result.uploaded,result.textures,result.draws,result.stamp).as_bytes());
+    }
+    drop(renderer);
+    assert_eq!(gpu.render_vram_capacity().unwrap(),budget,"desktop VRAM restoration");
+    crate::cxx_guest::output(alloc::format!("AluminOS: MESA desktop frames=5 upload-bytes={total} motion=zero-upload resize=zero-upload close=reclaimed scanout=verified vram-restored=1\n").as_bytes());
+}

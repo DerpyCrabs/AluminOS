@@ -630,6 +630,32 @@ def validate_mesa_result(code, serial):
         raise RuntimeError('Vulkan resources did not restore the native VRAM budget')
     if not lines.index(devices[0]) < lines.index(resources[0]) < lines.index(frontend[1]) < lines.index(devices[1]) < lines.index(resources[1]) < lines.index(marker):
         raise RuntimeError('Vulkan VRAM restoration order mismatch')
+    desktop = [line for line in lines if line.startswith('AluminOS: MESA desktop frame=')]
+    if len(desktop) != 5:
+        raise RuntimeError('Missing real Desktop Vulkan presentations')
+    uploaded_total = 0
+    desktop_extent = None
+    for i, line in enumerate(desktop):
+        match = re.fullmatch(r'AluminOS: MESA desktop frame=(\d+) extent=(\d+)x(\d+) upload-bytes=(\d+) textures=(\d+) draws=(\d+) pixels=verified stamp=(\d+)', line)
+        if not match:
+            raise RuntimeError('Invalid Desktop scanout verification')
+        frame, width, height, uploaded, textures, draws, stamp = map(int, match.groups())
+        if frame != i or not 0 < width <= 8192 or not 0 < height <= 8192 or not draws or stamp <= previous_stamp:
+            raise RuntimeError('Invalid Desktop frame geometry or retirement')
+        if desktop_extent is not None and desktop_extent != (width, height):
+            raise RuntimeError('Desktop qualification changed output unexpectedly')
+        desktop_extent = (width, height)
+        if (i in (1, 3, 4) and uploaded != 0) or (i == 2 and not 0 < uploaded <= 4096) or (i == 0 and not uploaded):
+            raise RuntimeError('Desktop movement or update uploaded unexpected pixels')
+        if (i == 4 and textures != 0) or (i < 4 and textures != 2):
+            raise RuntimeError('Desktop texture lifetime mismatch')
+        if not lines.index(resources[1]) < lines.index(line) < lines.index(marker):
+            raise RuntimeError('Desktop presentation lifecycle mismatch')
+        previous_stamp = stamp
+        uploaded_total += uploaded
+    desktop_done = f'AluminOS: MESA desktop frames=5 upload-bytes={uploaded_total} motion=zero-upload resize=zero-upload close=reclaimed scanout=verified vram-restored=1'
+    if lines.count(desktop_done) != 1 or not lines.index(desktop[-1]) < lines.index(desktop_done) < lines.index(marker):
+        raise RuntimeError('Missing Desktop resource restoration')
     compiler = [line for line in lines if line == 'AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false']
     entry = [line for line in lines if re.fullmatch(r'AluminOS: CXX entry=0 constructors=[1-9][0-9]* tls=[1-9][0-9]* thread=[1-9][0-9]* returned=true', line)]
     if code != 33 or lines.count(marker) != 1 or len(compiler) != 1 or len(entry) != 1 or lines.count('AluminOS: TEST PASS') != 1 or 'AluminOS: TEST FAIL' in lines:

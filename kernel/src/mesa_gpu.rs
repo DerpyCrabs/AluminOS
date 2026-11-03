@@ -162,3 +162,8 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     // returns, and callbacks cannot unwind through the non-unwind C boundary.
     assert!(unsafe {aluminos_nvk_owned_qualification((gpu as *mut RetainedDisplay).cast(),&ops,&info)},"serialized native Vulkan owner");
 }
+
+#[path="mesa_scene.rs"]
+mod scene;
+pub(crate) use scene::SceneRenderer;
+pub(crate) use scene::qualify as qualify_desktop;
