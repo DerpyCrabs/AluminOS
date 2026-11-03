@@ -2294,10 +2294,16 @@ struct PendingPerformance {request:[u8;4096],started:u64,previous:u64,polls:u32,
 #[cfg(not(test))]
 impl RetainedControl {
     fn active(&mut self,device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost)->Result<(),Error> {
+        if !self.begin_active(device,host)? {self.finish(device,host)?;}
+        Ok(())
+    }
+    /// Submit demand without waiting. False means upload admission must await
+    /// poll_finish; a live lease permits renewal and upload to overlap.
+    fn begin_active(&mut self,device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost)->Result<bool,Error> {
         use aluminos_acpi::host::{Host,HostError};
         if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
         let now=host.now_ns();
-        if !self.demand.due(now).map_err(Error::DisplayCaps)? {return Ok(());}
+        if !self.demand.due(now).map_err(Error::DisplayCaps)? {return Ok(true);}
         let overlap=self.demand.can_overlap(now);
         self.failed=true;
         let request=crate::nvidia_gsp_init::rm_control(self.sequence,self.client,self.subdevice,
@@ -2305,10 +2311,7 @@ impl RetainedControl {
         self.pending=Some(PendingPerformance{request,started:now,previous:now,polls:0,poll_ns:0});
         queue_submit(device,host,&mut self.queues,&mut self.tx,self.rx,&self.pending.as_ref().unwrap().request)?;
         self.failed=false;
-        // Cold/expired demand must be acknowledged before uploading. Renewal
-        // of a still-live lease may execute while the owned frame progresses.
-        if !overlap {self.finish(device,host)?;}
-        Ok(())
+        Ok(overlap)
     }
     fn finish(&mut self,device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost)->Result<(),Error> {
         while !self.poll_finish(device,host)? {core::hint::spin_loop();}
@@ -2349,9 +2352,10 @@ impl RetainedControl {
 }
 
 #[cfg(not(test))]
-struct PendingPresentation {
-    result:aluminos_display::Presentation,
-    scanout_done:bool,
+enum PendingPresentation {
+    Admission {image:aluminos_scene::Image,damage:alloc::vec::Vec<aluminos_display::DamageRect>},
+    Scanout {result:aluminos_display::Presentation,done:bool},
+    Failed,
 }
 /// Owns live scanout and all GSP-visible backing after preparation returns.
 /// Dropping published DMA buffers quarantines them; explicit orderly shutdown
@@ -2416,26 +2420,46 @@ impl aluminos_display::Display for RetainedDisplay {
     }
     fn begin_present(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
         ->Result<aluminos_display::PresentProgress,aluminos_display::Error> {
-        if self.presentation.is_some() {return Err(aluminos_display::Error::Device);}
-        if !damage.is_empty() {self.control.active(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)?;}
+        use aluminos_display::{Error,PresentProgress};
+        if self.presentation.is_some() {return Err(Error::Device);}
+        if damage.is_empty() {
+            return self.primary(|view|view.begin_image(image,damage)).map(PresentProgress::Complete);
+        }
+        // Poison before any external submission; every error remains terminal.
+        self.presentation=Some(PendingPresentation::Failed);
+        if !self.control.begin_active(self.copy.device,self.copy.host).map_err(|_|Error::Device)? {
+            self.presentation=Some(PendingPresentation::Admission {image,damage:damage.to_vec()});
+            return Ok(PresentProgress::Pending);
+        }
         let result=self.primary(|view|view.begin_image(image,damage))?;
-        if damage.is_empty() {return Ok(aluminos_display::PresentProgress::Complete(result));}
-        self.presentation=Some(PendingPresentation {result,scanout_done:false});
-        Ok(aluminos_display::PresentProgress::Pending)
+        self.presentation=Some(PendingPresentation::Scanout {result,done:false});
+        Ok(PresentProgress::Pending)
     }
     fn poll_present(&mut self)->Result<aluminos_display::PresentProgress,aluminos_display::Error> {
         use aluminos_display::{Error,PresentProgress};
-        let pending=self.presentation.as_ref().ok_or(Error::Device)?;
-        if !pending.scanout_done {
-            if !self.primary(|view|view.poll_commit()).map_err(|_|Error::Device)? {return Ok(PresentProgress::Pending);}
-            self.presentation.as_mut().ok_or(Error::Device)?.scanout_done=true;
+        match self.presentation.as_ref().ok_or(Error::Device)? {
+            PendingPresentation::Failed=>return Err(Error::Device),
+            PendingPresentation::Admission {..}=>{
+                if !self.control.poll_finish(self.copy.device,self.copy.host).map_err(|_|Error::Device)? {
+                    return Ok(PresentProgress::Pending);
+                }
+                let Some(PendingPresentation::Admission {image,damage})=self.presentation.replace(PendingPresentation::Failed) else {return Err(Error::Device);};
+                let result=self.primary(|view|view.begin_image(image,&damage))?;
+                self.presentation=Some(PendingPresentation::Scanout {result,done:false});
+                return Ok(PresentProgress::Pending);
+            },
+            PendingPresentation::Scanout {done:false,..}=>{
+                if !self.primary(|view|view.poll_commit()).map_err(|_|Error::Device)? {return Ok(PresentProgress::Pending);}
+                let Some(PendingPresentation::Scanout {done,..})=self.presentation.as_mut() else {return Err(Error::Device);};
+                *done=true;
+            },
+            PendingPresentation::Scanout {done:true,..}=>{},
         }
         // Retain the completed flip while a firmware renewal is outstanding.
-        // Each call observes at most one response; errors quarantine ownership.
         if !self.control.poll_finish(self.copy.device,self.copy.host).map_err(|_|Error::Device)? {
             return Ok(PresentProgress::Pending);
         }
-        let pending=self.presentation.take().ok_or(Error::Device)?;
-        Ok(PresentProgress::Complete(pending.result))
+        let Some(PendingPresentation::Scanout {result,..})=self.presentation.take() else {return Err(Error::Device);};
+        Ok(PresentProgress::Complete(result))
     }
 }

@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 ROOT=Path(__file__).resolve().parents[1]
 source=(ROOT/'kernel/src/nvidia_probe.rs').read_text()
-control=source[source.index('struct RetainedControl {'):source.index('struct PendingPresentation {')].replace('#[cfg(not(test))]','')
+control=source[source.index('struct RetainedControl {'):source.index('enum PendingPresentation {')].replace('#[cfg(not(test))]','')
 demand=(ROOT/'kernel/src/nvidia_display.rs').read_text().split('#[derive(Default)]\npub struct PerformanceDemand',1)[1]
 fixture=r'''
 #![allow(dead_code)]
@@ -48,6 +48,9 @@ fn fresh()->RetainedControl {RetainedControl {queues:(),client:1,subdevice:2,seq
 fn take()->Vec<&'static str> {EVENTS.with(|e|std::mem::take(&mut *e.borrow_mut()))}
 fn main() {
     let device=pci_device::Device(&());let host=acpi_host::BootstrapHost(Cell::new(10));
+    let mut cold=fresh();assert!(!cold.begin_active(&device,&host).unwrap());assert_eq!(take(),["submit"]);
+    DELAY.with(|d|d.set(1));assert!(!cold.poll_finish(&device,&host).unwrap());assert_eq!(take(),["receive"]);
+    assert!(cold.pending.is_some());assert!(cold.poll_finish(&device,&host).unwrap());take();
     let mut c=fresh();c.active(&device,&host).unwrap();
     assert_eq!(take(),["submit","receive"]);assert!(c.pending.is_none());assert_eq!(c.sequence,2);
     host.0.set(1_000_000_010);c.active(&device,&host).unwrap();

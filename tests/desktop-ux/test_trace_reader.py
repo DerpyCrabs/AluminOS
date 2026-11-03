@@ -7,8 +7,8 @@ import unittest
 import trace_reader as trace
 
 class Ring(unittest.TestCase):
-    def image(self,sequence=1):
-        data=bytearray(48+4096*56);struct.pack_into('<6Q',data,0,trace.MAGIC,1,4096,56,sequence,0)
+    def image(self,sequence=1,capacity=4096):
+        data=bytearray(48+capacity*56);struct.pack_into('<6Q',data,0,trace.MAGIC,1,capacity,56,sequence,0)
         return data
     def test_completed_partial_and_concurrent_append(self):
         data=self.image()
@@ -116,21 +116,25 @@ class DeferredCollection(unittest.TestCase):
         self.assertEqual(collector.sequence,1);self.assertEqual(len(collector.pending),1)
 
     def test_task_wake_burst_is_captured_before_ring_wrap(self):
-        clock=[0]
-        class BusySession(self.Session):
-            def __init__(self):self.address=4096;self.serial_reads=0
-            def call(self,command,arguments):
-                self.assert_command=command
-                sequence=clock[0]*8000//1_000_000_000
-                data=Ring().image(sequence)
-                for seq in range(max(1,sequence-4095),sequence+1):
-                    struct.pack_into('<7Q',data,48+((seq-1)%4096)*56,seq,seq,38,0,2,1,seq)
-                Path(arguments['filename']).write_bytes(data)
-        collector=trace.Collector(BusySession(),self.directory())
-        with patch.object(trace.time,'monotonic_ns',side_effect=lambda:clock[0]):
-            collector.collect(force=True,defer=True)
-            for tick in range(1,201):
-                clock[0]=tick*10_000_000;collector.collect(defer=True)
-            collector.collect(force=True)
-        self.assertEqual(collector.seen,set(range(1,16001)))
+        for capacity,rate in [(4096,8000),(16384,24000)]:
+            with self.subTest(capacity=capacity,rate=rate):
+                clock=[0]
+                class BusySession(self.Session):
+                    def __init__(self):self.address=4096;self.serial_reads=0
+                    def serial(self):
+                        return f'AluminOS: UX-TRACE v=1 physical={self.address:#x} bytes={48+capacity*56}\n'
+                    def call(self,command,arguments):
+                        self.assert_command=command
+                        sequence=clock[0]*rate//1_000_000_000
+                        data=Ring().image(sequence,capacity)
+                        for seq in range(max(1,sequence-capacity+1),sequence+1):
+                            struct.pack_into('<7Q',data,48+((seq-1)%capacity)*56,seq,seq,38,0,2,1,seq)
+                        Path(arguments['filename']).write_bytes(data)
+                collector=trace.Collector(BusySession(),self.directory())
+                with patch.object(trace.time,'monotonic_ns',side_effect=lambda:clock[0]):
+                    collector.collect(force=True,defer=True)
+                    for tick in range(1,201):
+                        clock[0]=tick*10_000_000;collector.collect(defer=True)
+                    collector.collect(force=True)
+                self.assertEqual(collector.seen,set(range(1,rate*2+1)))
 if __name__=='__main__':unittest.main()

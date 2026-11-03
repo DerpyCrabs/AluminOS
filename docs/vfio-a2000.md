@@ -1184,3 +1184,34 @@ and input poll-to-observed-scanout p99 60.519/60.993 ms. No overall speedup
 is claimed. Reproduce with the same animation/drag/pinning flags and
 `firmware-poll-fat`; full evidence is under
 `target/remote-evidence/mind/run.kEby3cTk/logs/run-1793685636314535513-222625/`.
+
+Cold/expired performance demand now has an explicit asynchronous admission
+state. `begin_present` submits the demand and retains the immutable Image plus
+damage descriptors, returning Pending without upload or firmware waiting.
+`poll_present` observes the reply and starts the upload once; the ordinary
+live-lease path still overlaps renewal with the existing presentation. A failed
+submission leaves a terminal owner, and a failed admission retains the source
+without admitting another frame. Synchronous adapters remain available to
+explicitly synchronous callers. Production-method tests cover delayed admission,
+source retention on error, exactly-once upload, and repeated-submission rejection.
+There is still only one outstanding presentation, with no added pixel copy or
+prepared-successor queue.
+
+Admission run `mind/run.6Tbjsojf` failed whole-trace acceptance: a startup burst
+published 5148 records between snapshots 257 ms apart, overrunning the 4096-slot
+ring by 1052. The later drag interval was complete, but does not rescue the full
+run. Its raw artifacts remain retained. The observer ring now has 16384 slots;
+250 ms capture cadence is unchanged, archived 4096-slot captures remain readable,
+and a 24000-event/s executable regression exercises wrap and complete capture.
+Gap, torn-record and contention checks remain enforced. The larger snapshot
+size is an observer change and must be considered in performance comparisons.
+
+Admission verification: build `spark-2/run.71DsiuMt`, host tests
+`mind/run.CaAQ8Rm3`, and both 180-second cycles `mind/run.rICSJiZU` passed.
+Both traces are complete, with zero dropped or missing records. The completed
+CPU-source image shows the shell and controlled HTTPS page. Active presentations
+were 972/940; observed interval p99 was 39.373/39.573 ms and input
+poll-to-observed-scanout p99 was 61.229/61.651 ms. This verifies asynchronous
+admission and correctness, not a whole-interface speedup. Reproduce with the
+same animation/drag/pinning flags and `firmware-admission-trace-fat`; raw files:
+`target/remote-evidence/mind/run.rICSJiZU/logs/run-1793686627935543843-225815/`.

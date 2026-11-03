@@ -7,6 +7,7 @@ import time
 import frame_layout
 
 MAGIC=0x3152435458554c41
+CAPACITIES=(4096,16384) # Keep archived captures readable.
 KINDS={1:'input',2:'key-adopted',3:'key-completed',4:'view-create',5:'bridge-ready',
        6:'request-start',7:'request-finish',8:'paint-ready',9:'presented',10:'content-ready',11:'operation-start',12:'operation-error',13:'operation-cancel',14:'content-presented',
        15:'animation-pulse',16:'work-start',17:'work-end',18:'layout-begin',19:'layout-window',20:'layout-end',21:'layout-control',22:'user-mark',23:'layout-popup',24:'layout-output',25:'scanout-stage-start',26:'scanout-stage-end',27:'scanout-copy-end',28:'scanout-submitted',29:'scanout-begun',30:'copy-queue-ns',31:'copy-fence-ns',32:'copy-drain-ns',33:'copy-verify-ns',34:'performance-lease',35:'scanout-source-address',36:'scanout-source-extent',37:'scanout-source-storage',38:'task-running',39:'performance-wait',40:'input-routed',41:'input-rendered',42:'input-finished'}
@@ -15,7 +16,7 @@ KINDS={1:'input',2:'key-adopted',3:'key-completed',4:'view-create',5:'bridge-rea
 def decode(data):
     if len(data)<48:raise ValueError('short trace header')
     magic,version,capacity,size,sequence,dropped=struct.unpack_from('<6Q',data)
-    if magic!=MAGIC or version!=1 or capacity!=4096 or size!=56 or len(data)!=48+capacity*size:
+    if magic!=MAGIC or version!=1 or capacity not in CAPACITIES or size!=56 or len(data)!=48+capacity*size:
         raise ValueError('unsupported trace layout')
     rows=[];torn=[]
     for offset in range(48,len(data),size):
@@ -52,8 +53,8 @@ class Collector:
 
     def collect(self,force=False,defer=False):
         now=time.monotonic_ns()
-        # Startup task wake bursts exceeded the 4096-record ring within one
-        # second. Capture every 250 ms; retain deferred decoding during input.
+        # Keep the established 250 ms capture cadence; the guest ring covers
+        # startup bursts. Decode outside interaction to avoid host-side stalls.
         if not force and now-self.last_ns<250_000_000:return
         # One VM owns this collector. During interaction use the authenticated
         # descriptor; the final immediate collection revalidates serial identity.
@@ -65,7 +66,7 @@ class Collector:
                 return
             if len(matches)!=1:raise ValueError('ambiguous guest trace descriptor')
             physical,size=map(lambda x:int(x,0),matches[0]);descriptor=(physical,size)
-            if size!=48+4096*56 or physical<=0:raise ValueError('invalid guest trace extent')
+            if size not in (48+c*56 for c in CAPACITIES) or physical<=0:raise ValueError('invalid guest trace extent')
             if self.descriptor is not None and self.descriptor!=descriptor:raise ValueError('guest trace identity changed')
             self.descriptor=descriptor
         physical,size=self.descriptor

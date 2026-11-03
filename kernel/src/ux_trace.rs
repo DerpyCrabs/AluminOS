@@ -2,7 +2,8 @@
 //! words; contention drops an event rather than delaying the engine or an IRQ.
 #![forbid(unsafe_code)]
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-pub const CAPACITY: usize = 4096;
+// Retain startup scheduling bursts between 250 ms external snapshots.
+pub const CAPACITY: usize = 16384;
 pub const MAGIC: u64 = 0x3152435458554c41; // ALUXTCR1, little endian
 #[repr(C)]
 pub struct Record {
@@ -70,7 +71,8 @@ mod tests {
     #[test]
     #[ignore = "release-mode observer overhead measurement on a runner"]
     fn observation_cost() {
-        let buffer=Buffer::new();
+        static TEST_BUFFER:Buffer=Buffer::new();
+        let buffer=&TEST_BUFFER;
         let start=std::time::Instant::now();
         for n in 0..100_000 {buffer.append(core::hint::black_box(n),3,4,n,5);}
         let elapsed=start.elapsed();
@@ -81,7 +83,8 @@ mod tests {
     fn stable_layout_and_wrap_have_no_stale_committed_records() {
         assert_eq!(core::mem::size_of::<Record>(),56);
         assert_eq!(core::mem::offset_of!(Buffer,records),48);
-        let buffer=Buffer::new();
+        static TEST_BUFFER:Buffer=Buffer::new();
+        let buffer=&TEST_BUFFER;
         for n in 1..=(CAPACITY as u64+2) {buffer.append(n*10,3,4,n,5);}
         assert_eq!(buffer.sequence.load(Ordering::Relaxed),CAPACITY as u64+2);
         for index in 0..2 {
