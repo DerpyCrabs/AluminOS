@@ -48,6 +48,10 @@ struct aluminos_nvk_memory_ops {
    VkResult (*present_scanout)(void *, uint64_t, uint64_t *);
    VkResult (*begin_scanout)(void *, uint64_t);
    VkResult (*poll_scanout)(void *, uint64_t, uint64_t *);
+   /* Commands/resources retained through successful poll; VK_NOT_READY does
+    * not authorize reuse. Receipts are monotonic, never recycled by the owner. */
+   VkResult (*execute_begin)(void *, const struct aluminos_nvk_exec *, uint32_t, uint64_t *);
+   VkResult (*execute_poll)(void *, uint64_t);
 };
 struct nvkmd_mem;
 VkResult aluminos_nvk_scanout_info(struct nvkmd_dev *, struct aluminos_nvk_scanout_info *);

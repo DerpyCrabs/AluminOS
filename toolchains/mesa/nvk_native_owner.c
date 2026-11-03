@@ -38,6 +38,8 @@ SERIAL(acquire_scanout, (void *owner, struct aluminos_nvk_memory *out), (o->borr
 SERIAL(present_scanout, (void *owner, uint64_t id, uint64_t *stamp), (o->borrowed,id,stamp))
 SERIAL(begin_scanout, (void *owner, uint64_t id), (o->borrowed,id))
 SERIAL(poll_scanout, (void *owner, uint64_t id, uint64_t *stamp), (o->borrowed,id,stamp))
+SERIAL(execute_begin, (void *owner, const struct aluminos_nvk_exec *exec, uint32_t count, uint64_t *serial), (o->borrowed,exec,count,serial))
+SERIAL(execute_poll, (void *owner, uint64_t serial), (o->borrowed,serial))
 #undef SERIAL
 static const struct aluminos_nvk_memory_ops serialized = {
    .allocate=serial_allocate, .free=serial_free, .execute=serial_execute,
@@ -46,6 +48,7 @@ static const struct aluminos_nvk_memory_ops serialized = {
    .memory_budget=serial_memory_budget, .scanout_info=serial_scanout_info,
    .acquire_scanout=serial_acquire_scanout, .present_scanout=serial_present_scanout,
    .begin_scanout=serial_begin_scanout, .poll_scanout=serial_poll_scanout,
+   .execute_begin=serial_execute_begin, .execute_poll=serial_execute_poll,
 };
 
 struct aluminos_nvk_owner *aluminos_nvk_owner_create(void *borrowed, const struct aluminos_nvk_memory_ops *ops)
@@ -91,6 +94,39 @@ static int exercise_owner(void *ptr)
    return 0;
 }
 
+static bool qualify_async_execution(struct aluminos_nvk_owner *owner)
+{
+   struct aluminos_nvk_memory memory = {0};
+   struct aluminos_nvk_va alias = {0};
+   if (serialized.allocate(owner, 4096, 4096, &memory) != VK_SUCCESS) return false;
+   bool ok = serialized.allocate_va(owner, 4096, 4096, 0, 0, &alias) == VK_SUCCESS;
+   uint64_t previous = 0;
+   for (unsigned i = 0; i < 4 && ok; i++) {
+      *(uint32_t *)memory.cpu = 0x80000040;
+      struct aluminos_nvk_exec exec = {.address=memory.va,.bytes=4};
+      uint64_t receipt = 0;
+      ok = serialized.execute_begin(owner, &exec, 1, &receipt) == VK_SUCCESS && receipt > previous;
+      if (!ok) break;
+      // Even a physically fast completion must be observed before mutation.
+      ok &= serialized.free(owner, memory.id) != VK_SUCCESS;
+      ok &= serialized.bind_va(owner, alias.id, 0, 4096, memory.id, 0) != VK_SUCCESS;
+      uint64_t denied = 0;
+      ok &= serialized.execute_begin(owner, &exec, 1, &denied) != VK_SUCCESS;
+      ok &= serialized.execute_poll(owner, receipt + 1) != VK_SUCCESS;
+      VkResult result;
+      do { result = serialized.execute_poll(owner, receipt); if (result == VK_NOT_READY) thrd_yield(); } while (result == VK_NOT_READY);
+      ok &= result == VK_SUCCESS;
+      ok &= serialized.execute_poll(owner, receipt) == VK_SUCCESS;
+      if (previous) ok &= serialized.execute_poll(owner, previous) == VK_SUCCESS;
+      ok &= *(volatile uint32_t *)memory.cpu == 0x80000040;
+      previous = receipt;
+   }
+   if (alias.id) ok &= serialized.free_va(owner, alias.id) == VK_SUCCESS;
+   ok &= serialized.free(owner, memory.id) == VK_SUCCESS;
+   if (ok) fprintf(stderr, "AluminOS: MESA execute=split submissions=4 pending-free=denied pending-bind=denied receipts=stable\n");
+   return ok;
+}
+
 bool aluminos_nvk_owned_qualification(void *borrowed, const struct aluminos_nvk_memory_ops *ops,
                                       const struct aluminos_nvk_render_info *info)
 {
@@ -118,6 +154,7 @@ bool aluminos_nvk_owned_qualification(void *borrowed, const struct aluminos_nvk_
       ok &= result == 0 && workers[i].completed == 8;
    }
    if (ok) fprintf(stderr, "AluminOS: MESA owner-concurrency workers=3 allocations=24 gpu-submissions=24 verified=1\n");
+   if (ok) ok = qualify_async_execution(owner);
    if (ok) ok = aluminos_nvk_memory_qualification(owner, &serialized, info);
    if (ok) ok = aluminos_nvk_frontend_qualification(owner, &serialized, info);
    aluminos_nvk_owner_destroy(owner);

@@ -25,6 +25,8 @@ struct Operations {
     present_scanout:unsafe extern "C" fn(*mut c_void,u64,*mut u64)->i32,
     begin_scanout:unsafe extern "C" fn(*mut c_void,u64)->i32,
     poll_scanout:unsafe extern "C" fn(*mut c_void,u64,*mut u64)->i32,
+    execute_begin:unsafe extern "C" fn(*mut c_void,*const Execute,u32,*mut u64)->i32,
+    execute_poll:unsafe extern "C" fn(*mut c_void,u64)->i32,
 }
 fn status(error:Error)->i32 {
     match error {Error::Host(aluminos_acpi::host::HostError::NoMemory)=>-2,_=>-4}
@@ -93,8 +95,15 @@ unsafe extern "C" fn poll_scanout(owner:*mut c_void,id:u64,stamp:*mut u64)->i32 
     }
 }
 unsafe extern "C" fn execute(owner:*mut c_void,execs:*const Execute,count:u32)->i32 {
-    if count==0 || count>510 || execs.is_null() {return -13;}
-    // SAFETY: C retains exactly count initialized descriptors for this callback.
+    let mut serial=0;
+    let result=unsafe {execute_begin(owner,execs,count,&mut serial)};
+    if result!=0 {return result;}
+    loop {let result=unsafe {execute_poll(owner,serial)};if result!=1 {return result;}core::hint::spin_loop();}
+}
+unsafe extern "C" fn execute_begin(owner:*mut c_void,execs:*const Execute,count:u32,serial:*mut u64)->i32 {
+    if count==0 || count>510 || execs.is_null() || serial.is_null() {return -13;}
+    // SAFETY: descriptors are borrowed only for this call. Their GPU-addressed
+    // command storage stays immutable/retained until execute_poll completes.
     let execs=unsafe {core::slice::from_raw_parts(execs,count as usize)};
     let mut pushes=alloc::vec::Vec::new();
     if pushes.try_reserve_exact(execs.len()).is_err() {return -1;}
@@ -103,8 +112,15 @@ unsafe extern "C" fn execute(owner:*mut c_void,execs:*const Execute,count:u32)->
         pushes.push(crate::nvidia_gr::Push {address:exec.address,bytes:exec.bytes,
             incomplete:exec.incomplete!=0,no_prefetch:exec.no_prefetch!=0});
     }
-    // SAFETY: trusted Mesa retains immutable command allocations until return.
-    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_submit_commands(&pushes)} {Ok(_)=>0,Err(e)=>status(e)}
+    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_begin_commands(&pushes)} {
+        Ok(value)=>{unsafe {serial.write(u64::from(value))};0},Err(e)=>status(e),
+    }
+}
+unsafe extern "C" fn execute_poll(owner:*mut c_void,serial:u64)->i32 {
+    let Ok(serial)=u32::try_from(serial) else{return -13;};
+    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_poll_commands(serial)} {
+        Ok(true)=>0,Ok(false)=>1,Err(e)=>status(e),
+    }
 }
 unsafe extern "C" fn allocate_va(owner:*mut c_void,bytes:u64,alignment:u64,kind:u8,fixed:u64,out:*mut Address)->i32 {
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
@@ -167,7 +183,7 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     }
     crate::cxx_guest::output(b"AluminOS: MESA scanout-import=exclusive alias-retained cancel-recreate=verified flip-retire=verified cpu-map=false\n");
     crate::cxx_guest::output(b"AluminOS: MESA scanout-submit=split pending-release=denied completion=once redundant-gr-fence=0\n");
-    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout};
+    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll};
     let info=gpu.render_info().expect("native GPU topology");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA topology=gsp sm={} tpc={} mp-per-tpc={} warps={} gpc={}\n",
         info.sm,info.tpc_count,info.mp_per_tpc,info.max_warps_per_mp,info.gpc_count).as_bytes());

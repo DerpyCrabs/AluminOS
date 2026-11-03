@@ -295,11 +295,26 @@ impl RetainedDisplay {
     /// Trusted resident command ranges. All backing remains owned by this VM;
     /// the caller must not mutate command bytes until completion returns.
     pub unsafe fn render_submit_commands(&mut self,pushes:&[crate::nvidia_gr::Push])->Result<u32,Error> {
+        // SAFETY: retain the caller's immutable commands until completion.
+        let serial=unsafe {self.render_begin_commands(pushes)?};
+        while !self.render_poll_commands(serial)? {core::hint::spin_loop();}
+        Ok(serial)
+    }
+    /// Submit one retained command batch without waiting for engine fences or
+    /// FIFO drain. Until poll returns true the caller must retain all referenced
+    /// resources and exclude CPU/GPU writes to its command bytes. On error after
+    /// publication, backing remains quarantined until device reset.
+    pub unsafe fn render_begin_commands(&mut self,pushes:&[crate::nvidia_gr::Push])->Result<u32,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
         render.channel.begin_owned_stream(pushes)?;
-        while !render.channel.poll()? {core::hint::spin_loop();}
-        Ok(render.channel.completed())
+        render.channel.pending_serial().ok_or(HostError::Invalid.into())
+    }
+    /// One observation of all participating engine fences plus FIFO drain.
+    /// Already completed receipts can be queried by several dependent fences.
+    pub fn render_poll_commands(&mut self,serial:u32)->Result<bool,Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.poll_serial(serial)
     }
     #[cfg(feature="test-nvidia-retained")]
     pub fn qualify_render_memory(&mut self)->Result<(),Error> {

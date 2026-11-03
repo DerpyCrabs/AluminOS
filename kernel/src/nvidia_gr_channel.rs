@@ -388,6 +388,16 @@ impl Channel {
         }
         self.put=pending.next;self.serial=pending.serial;self.failed=false;Ok(true)
     }
+    pub(super) fn pending_serial(&self)->Option<u32> {self.pending.as_ref().map(|p|p.serial)}
+    /// Stable completion receipt. A completed serial remains observable; a
+    /// future/unissued serial never causes a poll of another submission.
+    pub(super) fn poll_serial(&mut self,serial:u32)->Result<bool,Error> {
+        if self.failed {return Err(HostError::Denied.into());}
+        if serial==0 {return Err(HostError::Invalid.into());}
+        if serial<=self.serial {return Ok(true);}
+        if self.pending_serial()!=Some(serial) {return Err(HostError::Invalid.into());}
+        self.poll()
+    }
     pub(super) fn completed(&self)->u32 {self.serial}
     /// Caller has revoked every RM/firmware/channel reference by final reset.
     pub(super) unsafe fn reclaim_quiesced(self) {
