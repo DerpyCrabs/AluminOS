@@ -12,6 +12,7 @@ pub(super) struct Context {
     frames:&'static crate::frame_owner::Frames,
     reserved:alloc::vec::Vec<vm::Reservation>,
     entries:alloc::vec::Vec<[u8;32]>,
+    addresses:crate::nvidia_gpu_va::Space,
 }
 impl Context {
     /// The caller reserves [base,limit) for this context. Existing mappings
@@ -24,6 +25,10 @@ impl Context {
         if mappings.iter().any(|m|m.va<limit && m.va+m.bytes>base) {
             return Err(HostError::Invalid.into());
         }
+        let addresses=crate::nvidia_gpu_va::Space::new(vm::VA_BASE..vm::VA_LIMIT,
+            mappings.iter().map(|m|m.va..m.va+m.bytes)
+                .chain(reserved.iter().map(|r|r.va..r.va+r.bytes)).chain(core::iter::once(base..limit)))
+            .map_err(|_|HostError::Invalid)?;
         let mut buffers=alloc::vec::Vec::new();let mut entries=alloc::vec::Vec::new();
         let mut mappings=mappings.to_vec();
         for region in layout.into_iter().flatten() {
@@ -45,10 +50,13 @@ impl Context {
         let root=cpu.address().get();
         vm::build_reserved(cpu.as_bytes_mut(),root,&mappings,reserved).map_err(|_|HostError::Invalid)?;
         let mut reserved=reserved.to_vec();reserved.push(vm::Reservation {va:base,bytes:limit-base});
-        Ok(Self {buffers,tables:alloc::vec![cpu.publish()],entries,domain,frames,reserved})
+        Ok(Self {buffers,tables:alloc::vec![cpu.publish()],entries,domain,frames,reserved,addresses})
     }
     pub(super) fn storage(&self)->(usize,u64) {
         (self.tables.len()+self.buffers.len(),self.tables.iter().chain(self.buffers.iter()).map(|b|b.len() as u64).sum())
+    }
+    pub(super) fn allocate_va(&mut self,bytes:u64,alignment:u64,bounds:core::ops::Range<u64>,fixed:Option<u64>)->Result<crate::nvidia_gpu_va::Lease,Error> {
+        self.addresses.allocate(bytes,alignment,bounds,fixed).map_err(|_|HostError::NoMemory.into())
     }
     pub(super) fn root(&self)->u64 {self.tables[0].address().get()}
     /// Caller has drained every channel using this VM and retains both old and

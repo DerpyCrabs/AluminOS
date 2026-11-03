@@ -10,6 +10,7 @@ pub(super) struct Channel {
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer,methods:RetainedBuffer,context:gr_context::Context,
     entries:alloc::vec::Vec<[u32;2]>,
+    #[cfg(feature="test-nvidia-compute")] probe_alias:Option<crate::nvidia_gpu_va::Lease>,
     instance:u64,class:gr::Class,class_engine:u32,token:Option<u32>,
     #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
     put:u32,serial:u32,pending:Option<Pending>,failed:bool,windows:gr::ComputeWindows,
@@ -48,7 +49,9 @@ impl Channel {
             vm::Reservation {va:windows.local,bytes:gr::ComputeWindows::BYTES}];
         let context=gr_context::Context::prepare(domain,frames,info,0,&mappings,&reserved,1<<32,1<<38)?;
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,token:None,
-            entries:alloc::vec![[0;2];511],put:0,serial:0,pending:None,failed:false,windows,
+            entries:alloc::vec![[0;2];511],
+            #[cfg(feature="test-nvidia-compute")] probe_alias:None,
+            put:0,serial:0,pending:None,failed:false,windows,
             #[cfg(feature="test-nvidia-compute")] compute})
     }
     pub(super) fn graphics_storage(&self)->(usize,u64) {
@@ -101,11 +104,16 @@ impl Channel {
         // No GPU submission is admitted while the VA is absent. Requiring a
         // zero old PTE also checks that unmap actually removed the old mapping.
         unsafe {self.context.update_page(va,None,Some(new))?;}
-        let (new_va,physical)=self.compute.as_ref().ok_or(HostError::Invalid)?.growth_mapping();
+        let physical=self.compute.as_ref().ok_or(HostError::Invalid)?.push_physical();
+        // Request the engine's 40-bit command range above the original tree.
+        // The allocator excludes all initial mappings and GR/window arenas.
+        let alias=self.context.allocate_va(4096,4096,(1<<39)..(1<<40),None)?;
+        let new_va=alias.address();
+        self.probe_alias=Some(alias);
         // SAFETY: the same stopped VM owner retains the immutable command page.
         unsafe {self.context.update_page(new_va,None,Some(physical))?;}
         self.invalidate_vm()?;
-        self.compute.as_mut().ok_or(HostError::Invalid)?.commit_replacement();
+        self.compute.as_mut().ok_or(HostError::Invalid)?.commit_replacement(new_va);
         self.failed=false;Ok(())
     }
     fn invalidate_vm(&self)->Result<(),Error> {

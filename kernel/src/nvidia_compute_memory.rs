@@ -78,9 +78,9 @@ impl ComputeMemory {
         self.spare=Some(cpu.publish());
         Ok((image::RESULT,self.result.address().get(),address))
     }
-    pub(super) fn growth_mapping(&self)->(u64,u64) {((1<<39)+0x600000,self.push.address().get())}
-    pub(super) fn commit_replacement(&mut self) {
-        self.push_va=self.growth_mapping().0;
+    pub(super) fn push_physical(&self)->u64 {self.push.address().get()}
+    pub(super) fn commit_replacement(&mut self,push_va:u64) {
+        self.push_va=push_va;
         core::mem::swap(&mut self.result,self.spare.as_mut().expect("prepared replacement"));self.rebound=true;
     }
     pub(super) unsafe fn reclaim_quiesced(self) {

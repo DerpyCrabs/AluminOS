@@ -118,6 +118,8 @@ mod nvidia_gsp;
 mod nvidia_gsp_init;
 #[cfg(feature = "test-nvidia")]
 mod nvidia_gpu_vm;
+#[cfg(feature = "test-nvidia")]
+mod nvidia_gpu_va;
 mod nvidia_ce;
 mod nvidia_gr;
 #[cfg(feature="test-nvidia")]
