@@ -467,3 +467,29 @@ pub fn mmu_fault_queued(packet:&[u8])->Result<bool> {
         || packet[40..64].iter().any(|b|*b!=0) {return Err(Error::Packet);}
     Ok(true)
 }
+
+/// Copy only the bounded single-slot packet, rounded to the queue's u16 access
+/// width. The producer/consumer indices still advance by one complete slot.
+#[derive(Debug,PartialEq,Eq)]
+pub enum TransferError<E> { Wire(Error), Access(E) }
+fn packet_words(header:&[u8])->Result<usize> {
+    let length=read32(header,4) as usize;
+    if !(56..=PAGE).contains(&length) {return Err(Error::Bounds);}
+    Ok(length.div_ceil(2))
+}
+pub fn write_packet<E>(packet:&[u8;PAGE],mut write:impl FnMut(usize,u16)->core::result::Result<(),E>)
+    ->core::result::Result<(),TransferError<E>> {
+    let words=packet_words(packet).map_err(TransferError::Wire)?;
+    for (i,word) in packet[..words*2].chunks_exact(2).enumerate() {
+        write(i*2,u16::from_le_bytes(word.try_into().unwrap())).map_err(TransferError::Access)?;
+    }
+    Ok(())
+}
+pub fn read_packet<E>(mut read:impl FnMut(usize)->core::result::Result<u16,E>)
+    ->core::result::Result<[u8;PAGE],TransferError<E>> {
+    let mut packet=[0;PAGE];
+    for i in 0..4 {packet[i*2..i*2+2].copy_from_slice(&read(i*2).map_err(TransferError::Access)?.to_le_bytes());}
+    let words=packet_words(&packet).map_err(TransferError::Wire)?;
+    for i in 4..words {packet[i*2..i*2+2].copy_from_slice(&read(i*2).map_err(TransferError::Access)?.to_le_bytes());}
+    Ok(packet)
+}

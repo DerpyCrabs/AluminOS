@@ -761,3 +761,28 @@ per-input latency, longer stress and orderly firmware shutdown remain open.
 Reproduce with the authenticated ESP and `scripts/remote.sh run --target
 x86_64 --case browser-nvidia --timeout 180`; all raw data and revalidation
 remain under ignored `target/remote-evidence/`.
+
+GSP queue exchanges now transfer the declared single-slot packet length,
+rounded to the existing 16-bit DMA access width. A short performance request
+is 104 bytes. Queue indices still advance by a full slot and publication
+barriers remain in place. Responses read the header first, reject lengths
+outside 56..4096 before accessing the payload, and leave the local unused tail
+zeroed. Wire identity/status validation still precedes accepting an RPC.
+Regressions cover short/odd/full lengths, stale tails on slot reuse, invalid
+lengths and access failure. This reduces redundant copying; it does not remove
+the synchronous firmware wait or establish a frame-rate improvement.
+
+Build `spark-2/run.m7OWi5o3` and host checks `mind/run.2o25zLaJ` passed.
+Both 180-second UI cycles passed in `mind/run.0IyGJwb3` with complete traces
+and 1738/1736 active presentations in about 29.98 seconds. Both retain
+16.67 ms p95 and 33.33 ms p99/maximum intervals; no FPS improvement is claimed.
+Firmware-request medians were 2.86/5.48 ms, with maxima around 10 ms, so
+waiting on firmware still needs attention. Host input pacing missed 13/14
+periods. Source capture was inspected and retains the existing page-rendering
+limitation. Reproduce with the authenticated ESP and the same browser command
+above; raw observations remain in the ignored run archive.
+The native retained regression also passed both cycles in `mind/run.dFhGuXxn`:
+1026 CE transfers with 1026 verified readbacks per cycle, including FIFO wraps.
+Reproduce with `scripts/remote.sh run --target x86_64 --case nvidia-retained
+--timeout 300`. This validates the changed queue transport through native
+initialization and retained use, not asynchronous RPC or orderly shutdown.

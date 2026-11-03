@@ -463,3 +463,40 @@ fn display_vram_registration_preserves_host_ownership() {
     let mut reply=request;w(&mut reply,40,0);w(&mut reply,4,56);w(&mut reply,16,32);w(&mut reply,32,32);
     assert_eq!(init::rm_object_response(&reply,&request).unwrap().status,0);
 }
+
+#[test]
+fn nvidia_gsp_slot_transfer_obeys_length_and_does_not_consume_stale_tail() {
+    let short=init::rm_control(7,1,2,0x20800a9a,&[2,0,0,0,2,0,0,0]).unwrap();
+    for length in [56,57,104,4095,4096] {
+        let mut source=short;w(&mut source,4,length);
+        let mut slot=[0xa5;4096];let mut writes=0;
+        init::write_packet(&source,|at,word| {slot[at..at+2].copy_from_slice(&word.to_le_bytes());writes+=1;Ok::<_,()>(())}).unwrap();
+        let bytes=(length as usize).div_ceil(2)*2;
+        assert_eq!(writes,bytes/2);
+        assert_eq!(&slot[..bytes],&source[..bytes]);
+        assert!(slot[bytes..].iter().all(|b|*b==0xa5));
+        let mut reads=0;
+        let received=init::read_packet(|at| {reads+=1;assert!(at<bytes);Ok::<_,()>(u16::from_le_bytes(slot[at..at+2].try_into().unwrap()))}).unwrap();
+        assert_eq!(reads,bytes/2);assert_eq!(&received[..bytes],&source[..bytes]);
+        assert!(received[bytes..].iter().all(|b|*b==0));
+    }
+    // Reusing a slot previously occupied by a full page must not expose its
+    // stale payload as part of a shorter validated RPC reply.
+    let mut reply=short;w(&mut reply,40,0);w(&mut reply,44,0);
+    let received=init::read_packet(|at|Ok::<_,()>(u16::from_le_bytes(reply[at..at+2].try_into().unwrap()))).unwrap();
+    assert!(init::rm_object_response(&received,&short).is_ok());
+}
+
+#[test]
+fn nvidia_gsp_slot_transfer_rejects_bad_length_before_payload_access() {
+    for length in [0,55,4097,u32::MAX] {
+        let mut packet=[0;4096];w(&mut packet,4,length);
+        assert_eq!(init::write_packet(&packet,|_,_|->Result<(),()>{panic!("invalid packet published")}),Err(init::TransferError::Wire(init::Error::Bounds)));
+        let mut reads=0;
+        assert_eq!(init::read_packet(|at| {reads+=1;assert!(at<8);Ok::<_,()>(u16::from_le_bytes(packet[at..at+2].try_into().unwrap()))}),Err(init::TransferError::Wire(init::Error::Bounds)));
+        assert_eq!(reads,4);
+    }
+    let packet=init::rm_control(7,1,2,0x20800a9a,&[0;8]).unwrap();
+    assert_eq!(init::write_packet(&packet,|_,_|Err(7)),Err(init::TransferError::Access(7)));
+    assert_eq!(init::read_packet(|_|Err(9)),Err(init::TransferError::Access(9)));
+}

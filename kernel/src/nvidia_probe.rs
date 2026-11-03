@@ -1425,25 +1425,23 @@ fn queue_exchange_events(device:&crate::pci_device::Device<'_>,host:&crate::acpi
         return Err(HostError::Denied.into());
     }
     let offset=wire::COMMAND+4096+(*tx%wire::SLOTS) as usize*4096;
-    for (i,word) in request.chunks_exact(2).enumerate() {
-        // SAFETY: the validated producer/consumer distance grants this slot
-        // exclusively to the sole host producer until CMDQ_HEAD publication.
-        unsafe {queues.write_u16(offset+i*2,u16::from_le_bytes(word.try_into().unwrap()))}
-            .map_err(|_|HostError::Denied)?;
-    }
+    // SAFETY: the occupied-distance check grants this command slot to the
+    // sole producer until HEAD publication; the encoded length bounds payload.
+    wire::write_packet(request,|at,word|unsafe {queues.write_u16(offset+at,word)})
+        .map_err(|e|match e {wire::TransferError::Wire(e)=>Error::GspInit(e),
+            wire::TransferError::Access(_)=>HostError::Denied.into()})?;
     queues.before_doorbell();core.bar.write32(0xc84,*rx)?;
     *tx=tx.wrapping_add(1);core.bar.write32(0xc00,*tx)?;
     let start=aluminos_acpi::host::Host::now_ns(host);let mut previous=start;
     for _ in 0..10_000_000 {
         let head=core.bar.read32(0xc80)?;
         if wire::occupied(head,*rx).map_err(Error::GspInit)?!=0 {
-            let mut reply=[0;4096];let offset=wire::STATUS+4096+(*rx%wire::SLOTS) as usize*4096;
-            for (i,word) in reply.chunks_exact_mut(2).enumerate() {
-                // SAFETY: published occupied slot remains immutable until TAIL advances.
-                word.copy_from_slice(&unsafe {queues.read_u16(offset+i*2)}.map_err(|_|HostError::Denied)?.to_le_bytes());
-            }
-            let length=u32::from_le_bytes(reply[4..8].try_into().unwrap());
-            if !(56..=4096).contains(&length) {return Err(Error::GspInit(wire::Error::Bounds));}
+            let offset=wire::STATUS+4096+(*rx%wire::SLOTS) as usize*4096;
+            // SAFETY: a published occupied slot is immutable until TAIL
+            // advances. Read and bound its length before the remaining payload.
+            let reply=wire::read_packet(|at|unsafe {queues.read_u16(offset+at)})
+                .map_err(|e|match e {wire::TransferError::Wire(e)=>Error::GspInit(e),
+                    wire::TransferError::Access(_)=>HostError::Denied.into()})?;
             *rx=rx.wrapping_add(1);queues.before_doorbell();core.bar.write32(0xc84,*rx)?;
             if wire::mmu_fault_queued(&reply).map_err(Error::GspInit)? {
                 let events=faults.as_deref_mut().ok_or(HostError::Denied)?;
