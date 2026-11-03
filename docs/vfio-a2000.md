@@ -1338,3 +1338,11 @@ binding as C++ with Mesa's own build flags. This chain and the full host suite
 passed in `mind/run.txy9RthC`; outputs remain in the runner's ignored
 `target/mesa/host-generator-test/`. These are host build tools and a native
 compiler-utilities rlib, not a target NAK library or an installed Vulkan ICD.
+
+The host check also builds the full upstream NAK Rust test executable and its
+NIR/NVIDIA bindings in `target/mesa/nak-host-build/`, with pinned bindgen/cbindgen
+and upstream-hash-verified Rust wraps. `mind/run.wYn8yIqS` passed all nine default
+NAK tests; upstream hardware/nvdisasm tests remain excluded (53 filtered out).
+Reproduce with `scripts/remote.sh host-test --target x86_64 --case nvidia`.
+The Linux winsys dependencies here belong only to the host reference build;
+this does not establish a target NAK build or hardware Vulkan rendering.
