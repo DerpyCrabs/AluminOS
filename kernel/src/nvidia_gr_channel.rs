@@ -10,12 +10,13 @@ pub(super) struct Channel {
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer,methods:RetainedBuffer,context:gr_context::Context,
     entries:alloc::vec::Vec<[u32;2]>,
-    memory:alloc::vec::Vec<gr_context::Memory>,
+    memory:alloc::vec::Vec<gr_context::Memory>,views:alloc::vec::Vec<View>,
     #[cfg(feature="test-nvidia-compute")] probe_alias:Option<crate::nvidia_gpu_va::Lease>,
     instance:u64,class:gr::Class,class_engine:u32,compute_engine:Option<u32>,copy_engine:Option<u32>,token:Option<u32>,
     #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
     put:u32,serial:u32,pending:Option<Pending>,failed:bool,windows:gr::ComputeWindows,
 }
+struct View {lease:crate::nvidia_gpu_va::Lease,kind:u8,bindings:crate::nvidia_gpu_bindings::Bindings}
 struct Pending {next:u32,serial:u32,fenced:bool,completion:ce::ValueCompletion}
 impl Channel {
     const FENCE:u64=0x222000;
@@ -50,7 +51,7 @@ impl Channel {
             vm::Reservation {va:windows.local,bytes:gr::ComputeWindows::BYTES}];
         let context=gr_context::Context::prepare(domain,frames,info,0,&mappings,&reserved,1<<32,1<<38)?;
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,compute_engine:None,copy_engine:None,token:None,
-            entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),
+            entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),views:alloc::vec::Vec::new(),
             #[cfg(feature="test-nvidia-compute")] probe_alias:None,
             put:0,serial:0,pending:None,failed:false,windows,
             #[cfg(feature="test-nvidia-compute")] compute})
@@ -78,9 +79,52 @@ impl Channel {
         let memory=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         Ok((memory.lease.address(),memory.cpu as *mut u8,memory.buffer.len()))
     }
+    pub(super) fn allocate_view(&mut self,bytes:u64,alignment:u64,kind:u8,fixed:Option<u64>)->Result<(u64,u64),Error> {
+        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if kind>6 {return Err(HostError::Invalid.into());}
+        let bindings=crate::nvidia_gpu_bindings::Bindings::new(bytes).map_err(|_|HostError::Invalid)?;
+        self.views.try_reserve(1).map_err(|_|HostError::NoMemory)?;
+        let lease=self.context.allocate_va(bytes,alignment,vm::VA_BASE..vm::VA_LIMIT,fixed)?;
+        let result=(lease.identity(),lease.address());self.views.push(View {lease,kind,bindings});Ok(result)
+    }
+    /// The caller excludes all concurrent/future users of the affected range.
+    /// Existing submissions have drained; both old/new backing stays owned.
+    pub(super) unsafe fn bind_view(&mut self,id:u64,offset:u64,bytes:u64,memory:Option<(u64,u64)>)->Result<(),Error> {
+        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        let index=self.views.iter().position(|v|v.lease.identity()==id).ok_or(HostError::Invalid)?;
+        let new=if let Some((id,at))=memory {
+            let m=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
+            Some((id,at,m.buffer.len() as u64))
+        }else{None};
+        let plan=self.views[index].bindings.replace(offset,bytes,new).map_err(|e|match e {
+            crate::nvidia_gpu_bindings::Error::Invalid=>HostError::Invalid,crate::nvidia_gpu_bindings::Error::NoMemory=>HostError::NoMemory})?;
+        self.failed=true;
+        let view=&self.views[index];
+        for old in &plan.removed {
+            let m=self.memory.iter().find(|m|m.lease.identity()==old.memory).ok_or(HostError::Invalid)?;
+            // SAFETY: idle VM, live ledger/backing retained through invalidation.
+            unsafe {self.context.set_ram_binding(&view.lease,old.offset,&m.buffer,old.memory_offset,old.bytes,view.kind,false)?;}
+        }
+        if let Some((id,at,_))=new {
+            let m=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
+            unsafe {self.context.set_ram_binding(&view.lease,offset,&m.buffer,at,bytes,view.kind,true)?;}
+        }
+        self.invalidate_vm()?;
+        self.views[index].bindings.commit(plan);self.failed=false;Ok(())
+    }
+    pub(super) unsafe fn free_view(&mut self,id:u64)->Result<(),Error> {
+        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        let index=self.views.iter().position(|v|v.lease.identity()==id).ok_or(HostError::Invalid)?;
+        if !self.views[index].bindings.entries().is_empty() {return Err(HostError::Denied.into());}
+        self.failed=true;
+        // SAFETY: no binding remains and every prior unmap was invalidated.
+        unsafe {self.context.release_va(&self.views[index].lease)?;}
+        self.views.swap_remove(index);self.failed=false;Ok(())
+    }
     /// Caller has released all command references that could be submitted later.
     pub(super) unsafe fn free_memory(&mut self,id:u64)->Result<(),Error> {
         if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
         let index=self.memory.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         self.failed=true;
         let memory=&self.memory[index];
@@ -214,7 +258,9 @@ impl Channel {
             if push.bytes==0 || (push.address|u64::from(push.bytes))&3!=0 ||
                 !self.memory.iter().any(|m|push.address.checked_sub(m.lease.address())
                     .and_then(|offset|offset.checked_add(u64::from(push.bytes)))
-                    .is_some_and(|end|end<=m.lease.bytes())) {return Err(HostError::Invalid.into());}
+                    .is_some_and(|end|end<=m.lease.bytes())) &&
+                !self.views.iter().any(|v|v.kind==0 && push.address.checked_sub(v.lease.address())
+                    .is_some_and(|offset|v.bindings.covers(offset,u64::from(push.bytes)))) {return Err(HostError::Invalid.into());}
         }
         // begin publishes all prior host writes with the descriptor barrier.
         self.begin_stream(pushes)

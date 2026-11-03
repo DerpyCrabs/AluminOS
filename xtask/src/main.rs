@@ -1433,6 +1433,7 @@ fn run() -> Result<()> {
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_gsp_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_gpu_vm_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_gpu_va_tests"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_gpu_bindings_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_ce_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_gr_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_compute_image_tests"]).current_dir(&root))?;

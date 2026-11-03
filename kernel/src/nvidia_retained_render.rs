@@ -119,6 +119,20 @@ impl RetainedDisplay {
         if self.control.failed {return Err(HostError::Denied.into());}
         Ok(self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.info)
     }
+    pub fn render_allocate_view(&mut self,bytes:u64,alignment:u64,kind:u8,fixed:Option<u64>)->Result<(u64,u64),Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.allocate_view(bytes,alignment,kind,fixed)
+    }
+    /// Caller revokes concurrent/future references to the affected VA range.
+    pub unsafe fn render_bind_view(&mut self,id:u64,offset:u64,bytes:u64,memory:Option<(u64,u64)>)->Result<(),Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        unsafe {self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.bind_view(id,offset,bytes,memory)}
+    }
+    /// Caller revokes all references; any remaining binding prevents release.
+    pub unsafe fn render_free_view(&mut self,id:u64)->Result<(),Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        unsafe {self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.free_view(id)}
+    }
     pub fn render_allocate_memory(&mut self,bytes:u64,alignment:u64)->Result<u64,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.allocate_memory(bytes,alignment)
@@ -184,6 +198,61 @@ impl RetainedDisplay {
         }
         // Leave one live allocation: verified requester teardown must reclaim it.
         self.render_allocate_memory(8192,4096)?;Ok(())
+    }
+    #[cfg(feature="test-nvidia-retained")]
+    pub fn qualify_render_views(&mut self)->Result<(),Error> {
+        let a=self.render_allocate_memory(8192,4096)?;let b=self.render_allocate_memory(4096,4096)?;
+        let commands=self.render_allocate_memory(4096,4096)?;
+        let (_,ap,_) = self.render_memory_map(a)?;let (_,bp,_) = self.render_memory_map(b)?;
+        // SAFETY: no command references these fresh coherent allocations yet.
+        unsafe {ap.cast::<u32>().write_volatile(0x11112222);ap.add(4096).cast::<u32>().write_volatile(0x33334444);bp.cast::<u32>().write_volatile(0x55556666);}
+        let (id,address)=self.render_allocate_view(12288,65536,0,None)?;
+        unsafe {
+            self.render_bind_view(id,0,8192,Some((a,0)))?;
+            self.render_bind_view(id,4096,4096,Some((b,0)))?;
+            self.render_bind_view(id,8192,4096,Some((commands,0)))?;
+            for memory in [a,b,commands] {if self.render_free_memory(memory).is_ok() {return Err(HostError::Invalid.into());}}
+            if self.render_free_view(id).is_ok() || self.render_bind_view(id,4096,4096,Some((b,4096))).is_ok() {return Err(HostError::Invalid.into());}
+        }
+        self.verify_view_copy(commands,address+8192,address,0x11112222)?;
+        self.verify_view_copy(commands,address+8192,address+4096,0x55556666)?;
+        unsafe {self.render_bind_view(id,4096,4096,Some((a,4096)))?;self.render_free_memory(b)?;}
+        self.verify_view_copy(commands,address+8192,address+4096,0x33334444)?;
+        unsafe {self.render_bind_view(id,0,12288,None)?;self.render_free_view(id)?;}
+        let (reused,again)=self.render_allocate_view(12288,65536,0,Some(address))?;
+        if reused==id || again!=address {return Err(HostError::Invalid.into());}
+        unsafe {
+            if self.render_bind_view(id,0,4096,Some((a,0))).is_ok() || self.render_free_view(id).is_ok() {return Err(HostError::Invalid.into());}
+            self.render_bind_view(reused,0,4096,Some((a,4096)))?;
+            self.render_bind_view(reused,8192,4096,Some((commands,0)))?;
+            let hole=crate::nvidia_gr::Push {address:again+4096,bytes:4,incomplete:false,no_prefetch:false};
+            if self.render_submit_commands(&[hole]).is_ok() {return Err(HostError::Invalid.into());}
+        }
+        self.verify_view_copy(commands,again+8192,again,0x33334444)?;
+        unsafe {
+            self.render_bind_view(reused,0,12288,None)?;self.render_free_view(reused)?;
+            self.render_free_memory(a)?;self.render_free_memory(commands)?;
+        }
+        Ok(())
+    }
+    #[cfg(feature="test-nvidia-retained")]
+    fn verify_view_copy(&mut self,commands:u64,command_address:u64,source:u64,expected:u32)->Result<(),Error> {
+        let (va,cpu,_)=self.render_memory_map(commands)?;
+        let words=crate::nvidia_ce::copy_rect(0xc7b5,crate::nvidia_ce::CopyRect {source,destination:va+512,
+            source_pitch:4,destination_pitch:4,row_bytes:4,rows:1},None).map_err(|_|HostError::Invalid)?;
+        // Copy is already bound on subchannel 4 by the native queue. Retain
+        // that queried engine ID; only upload geometry and launch methods.
+        for (i,&word) in words[2..].iter().enumerate() {
+            let word=if [0,9,13].contains(&i) {word|(4<<13)}else{word};
+            unsafe {cpu.cast::<u32>().add(i).write_volatile(word);}
+        }
+        unsafe {cpu.add(512).cast::<u32>().write_volatile(0xa5a5a5a5);}
+        let push=crate::nvidia_gr::Push {address:command_address,bytes:60,incomplete:false,no_prefetch:false};
+        // SAFETY: both command alias and source binding retain their backing;
+        // no CPU writes resume until all three engines and FIFO have drained.
+        unsafe {self.render_submit_commands(&[push])?;}
+        if unsafe {cpu.add(512).cast::<u32>().read_volatile()}!=expected {return Err(HostError::Invalid.into());}
+        Ok(())
     }
     pub(super) fn close_render(&mut self)->Result<(),Error> {
         if self.render.is_none() {return Ok(());}
