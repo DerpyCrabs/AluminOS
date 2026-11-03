@@ -163,6 +163,13 @@ pub extern "C" fn aluminos_deadline_phase_v1(active:u32) {
     if active==2 {native_failure(format_args!("DEADLINE-TRACE READY"));return;}
     crate::deadline_trace::phase(active==1,services().unwrap_or_else(||fatal()).host.now_ns());
 }
+#[cfg(feature="test-browser-mesa")]
+pub(crate) fn mesa_output(bytes:&[u8]) {output(bytes)}
+#[cfg(feature="test-browser-mesa")]
+pub(crate) fn mesa_compiler_enter() {
+    let (_,bottom,top)=current_scheduler().current_task_stack().unwrap_or_else(||fatal());
+    crate::mesa_runtime::install_stack(bottom,top);
+}
 fn output(bytes: &[u8]) {
     if !context_ok() { fatal(); }
     let mut failed = false;
@@ -457,6 +464,7 @@ struct Boot {
     device: NativeNet, inputs:[crate::input_device::NativeInput;2], route: aluminos_network::Config, endpoint: aluminos_network::Endpoint,
     physical_pages:u64,
     display: Box<dyn aluminos_display::Display>,
+    #[cfg(feature="test-browser-mesa")] gpu:Box<crate::nvidia_probe::RetainedDisplay>,
     #[cfg(feature="test-browser-audio")] audio:aluminos_virtio::sound::Driver<crate::virtio_device::Backend>,
     #[cfg(feature="test-browser-smp")] running:arch::smp::Running,
 }
@@ -473,7 +481,7 @@ struct Started {
 // All allocations, temporary vectors and device moves finish here, under mask,
 // before any foreign callback or abandonable execution starts.
 fn setup(boot: Boot) -> Started {
-    let Boot {host,frames,prepared,resources,roots,mut device,mut inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running} = boot;
+    let Boot {host,frames,prepared,resources,roots,mut device,mut inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-mesa")] gpu,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running} = boot;
     let _mask = Mask::new(host);
     if !current_stack_admitted() {
         native_failure(format_args!("startup-stack rejected bounds={:?} sp={:#x}", mapping_stack(), context::stack_pointer()));
@@ -567,6 +575,7 @@ fn setup(boot: Boot) -> Started {
             roots,time:&TLS_CLOCK,entropy:&TLS_RUNTIME,
             limits:crate::browser_services::limits(),
             desktop,window,view_id:1,output,display,
+            #[cfg(feature="test-browser-mesa")] gpu:Some(gpu),
             #[cfg(feature="test-smp-browser-owner")] callbacks:crate::browser_http_probe::callbacks(),
             #[cfg(not(feature="test-smp-browser-owner"))] callbacks:crate::browser_services::Callbacks {
                 headers:aluminos_browser_v1_response_headers,chunk:aluminos_browser_v1_response_chunk,
@@ -742,6 +751,7 @@ pub unsafe fn run(
     config:&boot_https::Config,resources:&browser_resources::Verified,device:NativeNet,inputs:[crate::input_device::NativeInput;2],
     route:aluminos_network::Config,endpoint:aluminos_network::Endpoint,physical_pages:u64,
     console:board::Console,psci:Psci, display: Box<dyn aluminos_display::Display>,
+    #[cfg(feature="test-browser-mesa")] gpu:Box<crate::nvidia_probe::RetainedDisplay>,
     #[cfg(feature="test-browser-audio")] audio:aluminos_virtio::sound::Driver<crate::virtio_device::Backend>,
     #[cfg(feature="test-browser-smp")] smp_prepared:arch::smp::Prepared,
 ) -> ! {
@@ -815,7 +825,7 @@ pub unsafe fn run(
         stack,tls}));
     if INITIAL.compare_exchange(ptr::null_mut(),initial,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
     let boot = Boot {host,frames,prepared,resources:resources.bytes(),roots:alloc::vec![config.root_der().to_vec()],
-        device,inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running};
+        device,inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-mesa")] gpu,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running};
     let task = unsafe {Task::foreign(Entry {boot:Some(boot)},enter)};
     // Retain initial handle; terminal Exit never joins/drops its task or owners.
     let mut handle = require(scheduler.spawn_prepared(identity,Box::new(RetainedStack(stack)),Box::new(RetainedTls(tls)),task));

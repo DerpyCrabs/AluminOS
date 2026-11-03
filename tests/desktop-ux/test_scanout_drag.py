@@ -23,6 +23,16 @@ class DragTests(unittest.TestCase):
         summary=Drag(self.layout(),0).summary()
         result=inspect(events([32,40,20,32]),summary)
         self.assertEqual(result['presented_geometry_changes'],2)
+        gpu_events=events([32,40,20,32])
+        for row in gpu_events:
+            if row['kind']=='scanout-begun':row['kind']='gpu-presented'
+        self.assertEqual(inspect(gpu_events,summary),result)
+        mixed=[]
+        for row in gpu_events:
+            if row['kind']=='gpu-presented':mixed.append(dict(row,kind='scanout-begun'))
+            mixed.append(dict(row))
+        for i,row in enumerate(mixed):row['sequence']=i+1
+        self.assertEqual(inspect(mixed,summary)['active_presentations'],result['active_presentations'])
         self.assertTrue(result['active_sequences_complete'])
         self.assertEqual((result['first_presentation_sequence'],result['last_presentation_sequence']),(6,16))
         incomplete=events([32,40,20,32])

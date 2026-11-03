@@ -67,7 +67,7 @@ fn record_inner(ns:u64,kind:u64,view:u64,operation:u64,detail:u64) {
         BUFFER.dropped.fetch_add(1,Ordering::Relaxed);return;
     }
     BUFFER.append(ns,kind,view,operation,detail);
-    if kind==29 {SCANOUT_STARTED.store(true,Ordering::Relaxed);}
+    if kind==29 || kind==46 {SCANOUT_STARTED.store(true,Ordering::Relaxed);}
     if kind==10 || kind==22 {MODEL_REVISION.store(BUFFER.sequence.load(Ordering::Relaxed),Ordering::Release); }
     WRITER.store(false,Ordering::Release);
 }

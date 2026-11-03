@@ -98,6 +98,25 @@ class AssignmentTests(unittest.TestCase):
             with self.subTest(serial=bad), self.assertRaises(RuntimeError):
                 v.validate_browser_startup(bad)
 
+    def test_gpu_cycle_summary_uses_verified_outcomes_not_profile_name(self):
+        good=dict(success=True,gpu_rendering_verified=True,gpu_presentation_verified=True)
+        self.assertTrue(v.gpu_cycles_verified([good,good]))
+        for rows in [[],[good],[good,dict(good,success=False)],[good,dict(good,gpu_presentation_verified=False)],
+                     [dict(success=True),dict(success=True)]]:
+            self.assertFalse(v.gpu_cycles_verified(rows))
+
+    def test_gpu_browser_requires_actual_shell_scanout_verification(self):
+        prefix='AluminOS: LAUNCH contract=verified\nAluminOS: BROWSER entry-result=0 startup=ready\nAluminOS: browser-native shell-start status=0\n'
+        backend='AluminOS: browser-native gpu-compositor backend=nvk owner=dedicated native-locks=none'
+        proof='AluminOS: browser-native gpu-scanout shell=2 pixels=2457600 verified=1'
+        present='AluminOS: browser-native gpu-composition stamp=1234 upload-bytes=0 textures=3 draws=7 cpu-compose=0'
+        good=prefix+'\n'.join([backend,proof,present])
+        v.validate_browser_startup(good)
+        for bad in [good.replace(proof,''),good+'\n'+proof,good.replace('verified=1','verified=0'),
+                    good.replace('pixels=2457600','pixels=0'),good.replace('draws=7','draws=0'),
+                    good.replace(present,''),prefix+'\n'.join([backend,present,proof]),good+'\n'+backend]:
+            with self.subTest(serial=bad),self.assertRaises(RuntimeError):v.validate_browser_startup(bad)
+
     def test_browser_launch_adds_only_root_network_and_input(self):
         base=['/usr/bin/qemu-system-x86_64','-m','1024','-nic','none','-drive',
               'if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd',

@@ -4,6 +4,7 @@
 #include "nvk_device.h"
 #include "nvk_entrypoints.h"
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 struct aluminos_nvk_surface {
@@ -68,7 +69,7 @@ VkResult aluminos_nvk_scene_create(void *borrowed, const struct aluminos_nvk_mem
    VkResult result = VK_ERROR_OUT_OF_HOST_MEMORY;
    s->owner = aluminos_nvk_owner_create(borrowed, ops);
    if (!s->owner) goto fail;
-#define CHECK(call) do { result = (call); if (result != VK_SUCCESS) goto fail; } while (0)
+#define CHECK(call) do { result = (call); if (result != VK_SUCCESS) { fprintf(stderr, "NVK scene " #call " failed: %d\n", result); goto fail; } } while (0)
    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
       .pApplicationName = "AluminOS desktop", .apiVersion = VK_API_VERSION_1_1 };
    VkInstanceCreateInfo instance = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
@@ -194,7 +195,7 @@ VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene *s,
 {
    if (!s->recording || s->failed || (count && !draws)) return VK_ERROR_DEVICE_LOST;
    VkResult result;
-#define CHECK(call) do { result = (call); if (result != VK_SUCCESS) goto fail; } while (0)
+#define CHECK(call) do { result = (call); if (result != VK_SUCCESS) { fprintf(stderr, "NVK scene " #call " failed: %d\n", result); goto fail; } } while (0)
    if (count > s->draw_capacity) {
       if ((size_t)count > SIZE_MAX / sizeof(*s->draws)) { result = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
       void *grown = realloc(s->draws, count * sizeof(*s->draws));

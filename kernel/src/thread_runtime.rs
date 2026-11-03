@@ -41,8 +41,8 @@ unsafe impl Host for ClockIrq<'_> {
         self.host.now_ns()
     }
     fn task_running(&self,running:bool) {
-        #[cfg(feature="test-mesa")]
-        if crate::mesa_guest::panicking() { crate::component_runtime::fatal("mesa-unwind-schedule"); }
+        #[cfg(feature="native-mesa")]
+        if crate::mesa_runtime::panicking() { crate::component_runtime::fatal("mesa-unwind-schedule"); }
         self.check_home();
         preemption::task_running(self.host,running);
     }

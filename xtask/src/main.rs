@@ -150,7 +150,7 @@ fn limine(root: &Path, arch: Arch) -> Result<PathBuf> {
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
     match env::var("ALUMINOS_MESA_BUILD").ok().as_deref() {
         None | Some("0") => {},
-        Some("1") if arch == Arch::X86_64 && matches!(case, ImageCase::Nvidia | ImageCase::Cxx | ImageCase::MesaNvidia) => {
+        Some("1") if arch == Arch::X86_64 && matches!(case, ImageCase::Nvidia | ImageCase::Cxx | ImageCase::MesaNvidia | ImageCase::BrowserNvidia) => {
             checked(Command::new("python3").args(["-B", "toolchains/mesa/build_target.py", "--work", "target/mesa"]).current_dir(root))?;
         },
         _ => return Err("Mesa target build requires explicit x86_64 nvidia or cxx build and selector 0 or 1".into()),
@@ -272,6 +272,9 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         }
         cmd.env("ALUMINOS_CXX_INPUTS", inputs.join("cxx-inputs"));
     }
+    if case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1") {
+        cmd.args(["--features","test-browser-mesa"]).env("ALUMINOS_MESA_WORK",root.join("target/mesa"));
+    }
     if case.is_browser() {
         cmd.env("ALUMINOS_BROWSER_INPUTS", inputs.join("browser-inputs"));
     }
@@ -296,7 +299,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
             .arg(root.join("scripts/test-kernel-layout.py"))
             .arg(&kernel),
     )?;
-    if case == ImageCase::MesaNvidia {
+    if case == ImageCase::MesaNvidia || (case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1")) {
         checked(Command::new("python3").arg(root.join("toolchains/mesa/check_dispatch.py")).arg(&kernel))?;
     }
     if matches!(case,ImageCase::Cxx|ImageCase::MesaNvidia) {
@@ -1426,7 +1429,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-batch.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-async.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "xtask/test_qemu_affinity.py"]).current_dir(&root))?;
-        checked(Command::new("python3").args(["-B", "-m", "unittest", "test_trace_reader", "test_scanout_samples", "test_scanout_capture", "test_scanout_drag", "test_compositor_input", "test_input_samples", "test_browser_animation"]).current_dir(root.join("tests/desktop-ux")))?;
+        checked(Command::new("python3").args(["-B", "-m", "unittest", "test_trace_reader", "test_scanout_samples", "test_gpu_samples", "test_scanout_capture", "test_scanout_drag", "test_compositor_input", "test_input_samples", "test_browser_animation"]).current_dir(root.join("tests/desktop-ux")))?;
         if selected_case==Some(ImageCase::BrowserNvidia) {
             checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-input/Cargo.toml", "--target-dir"])
                 .arg(root.join("target/browser-input")).current_dir(&root))?;

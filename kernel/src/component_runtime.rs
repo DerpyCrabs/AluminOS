@@ -37,8 +37,8 @@ impl Drop for Scope {
 }
 
 pub fn panic(info: &core::panic::PanicInfo<'_>) -> ! {
-    #[cfg(feature="test-mesa")]
-    crate::mesa_guest::panic_if_active();
+    #[cfg(feature="native-mesa")]
+    crate::mesa_runtime::panic_if_active();
     #[cfg(feature="test-smp-host")]
     crate::native_operation::panic_if_active();
     if PANICKING.swap(true, Ordering::SeqCst) {

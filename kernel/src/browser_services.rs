@@ -44,6 +44,7 @@ pub struct Inputs {
     pub view_id: u64,
     pub output: Frame,
     pub display: Box<dyn aluminos_display::Display>,
+    #[cfg(feature="test-browser-mesa")] pub gpu:Option<Box<crate::nvidia_probe::RetainedDisplay>>,
     pub callbacks: Callbacks,
 }
 pub(crate) enum ChromeHandoff { Close, Navigate(String), Forward(crate::browser_input::Command) }
@@ -95,6 +96,11 @@ pub(crate) struct State {
     chrome_epoch: u64,
     output: Option<Frame>,
     pending_output: Option<PendingOutput>,
+    #[cfg(feature="test-browser-mesa")] gpu_dirty:bool,
+    #[cfg(feature="test-browser-mesa")] gpu_frame:u64,
+    #[cfg(feature="test-browser-mesa")] gpu_verification_requested:bool,
+    #[cfg(feature="test-browser-mesa")] gpu_pending:Option<(OutputLayout,FrameSignals)>,
+    #[cfg(feature="test-browser-mesa")] gpu_signals:FrameSignals,
     output_valid: bool,
     logical_output:aluminos_display::DisplayInfo,
     output_suspended:bool,
@@ -213,6 +219,11 @@ impl State {
             chrome_only: false,
             chrome_epoch: 1,
             output: Some(i.output),pending_output:None,
+            #[cfg(feature="test-browser-mesa")] gpu_dirty:true,
+            #[cfg(feature="test-browser-mesa")] gpu_frame:0,
+            #[cfg(feature="test-browser-mesa")] gpu_verification_requested:false,
+            #[cfg(feature="test-browser-mesa")] gpu_pending:None,
+            #[cfg(feature="test-browser-mesa")] gpu_signals:FrameSignals {publications:Vec::new(),input:None},
             output_valid: false,logical_output,output_suspended:false,
             output_damage: Vec::new(),
             display: i.display,
@@ -408,6 +419,8 @@ impl State {
         }
     }
     pub fn render(&mut self) {
+        #[cfg(feature="test-browser-mesa")]
+        {self.gpu_dirty=true;return;}
         self.finish_output().expect("complete previous composition before rendering");
         if self.output_suspended {return;}
         self.chrome_epoch=self.chrome_epoch.checked_add(1).expect("chrome generation exhausted");
@@ -766,6 +779,7 @@ impl State {
     pub fn present_surface<W: Copy + Eq>(&mut self, view: u64, address: usize,
         registry: &crate::native_surfaces::Registry<W>, host: &crate::acpi_host::BootstrapHost, chrome_only: bool)
         -> Result<Option<(u64, u64, usize)>, ()> {
+        if cfg!(feature="test-browser-mesa") {return Ok(None);}
         if !self.accepts_view(view) { return Err(()); }
         if self.shell_view.is_some() || view!=self.view_id {return Ok(None);}
         self.finish_output()?;
@@ -828,6 +842,8 @@ impl State {
     }
     pub fn present_output<W: Copy + Eq>(&mut self, registry: &crate::native_surfaces::Registry<W>,
         host: &crate::acpi_host::BootstrapHost) -> Result<(), ()> {
+        #[cfg(feature="test-browser-mesa")]
+        {self.gpu_dirty=true;return Ok(());}
         self.finish_output()?;
         if self.output_suspended {return Ok(());}
         if self.chrome_only {
@@ -855,6 +871,8 @@ impl State {
     }
     /// A single bounded device observation; no State borrow survives the tick.
     pub(crate) fn poll_pending_output(&mut self)->Result<bool,()> {
+        #[cfg(feature="test-browser-mesa")]
+        {return Ok(self.gpu_pending.is_none());}
         if self.pending_output.is_none() {return Ok(true);}
         match self.display.poll_present().map_err(|_|())? {
             aluminos_display::PresentProgress::Pending=>Ok(false),
@@ -876,11 +894,20 @@ impl State {
     // Legacy mutations can still render immediately. They must finish the
     // frozen image first; the compositor's ordinary tick uses bounded polling.
     fn finish_output(&mut self)->Result<(),()> {
+        if cfg!(feature="test-browser-mesa") {return Ok(());}
         while !self.poll_pending_output()? {core::hint::spin_loop();}
         Ok(())
     }
     pub(crate) fn queue_output<W:Copy+Eq>(&mut self,registry:&crate::native_surfaces::Registry<W>,
         host:&'static crate::acpi_host::BootstrapHost,signals:FrameSignals)->Result<(),()> {
+        #[cfg(feature="test-browser-mesa")]
+        {
+            self.gpu_signals.publications.extend(signals.publications);
+            if let Some((start,redraw))=signals.input {
+                self.gpu_signals.input=Some(self.gpu_signals.input.map_or((start,redraw),|(old,r)|(old.min(start),r||redraw)));
+            }
+            self.gpu_dirty=true;return Ok(());
+        }
         if self.pending_output.is_some() {return Err(());}
         if self.chrome_only || self.output_suspended || self.output_damage.is_empty() {
             self.present_output(registry,host)?;
@@ -897,6 +924,41 @@ impl State {
         self.pending_output=Some(PendingOutput {image,rectangles,signals,host,#[cfg(feature="test-browser-shell")] layout});
         if let aluminos_display::PresentProgress::Complete(result)=progress {self.complete_output(result)?;}
         Ok(())
+    }
+    #[cfg(feature="test-browser-mesa")]
+    pub(crate) fn gpu_publication(&mut self,view:u64,revision:u64) {
+        self.gpu_signals.publications.push((view,revision));self.gpu_dirty=true;
+    }
+    #[cfg(feature="test-browser-mesa")]
+    pub(crate) fn capture_gpu_frame(&mut self,host:&crate::acpi_host::BootstrapHost)->Result<Option<(aluminos_scene::composition::Composition,Option<Frame>,u64)>,()> {
+        if !self.gpu_dirty || self.gpu_pending.is_some() || self.output_suspended {return Ok(None);}
+        // Transient preedit must become a scene leaf before it can use this path.
+        if self.preedit.is_some() {return Err(());}
+        let verify=self.shell_presented_frame!=0 && !self.gpu_verification_requested;
+        self.gpu_frame=self.gpu_frame.checked_add(1).ok_or(())?;
+        // State is already masked: publish the start before doing any work,
+        // never retroactively insert an old timestamp into the shared trace.
+        crate::ux_trace::record(host.now_ns(),43,0,self.gpu_frame,u64::from(verify));
+        let mut expected=if verify {
+            let info=self.output_info();
+            Some(Frame::new_with_format(info.width(),info.height(),info.width() as usize*4,aluminos_scene::PixelFormat::Bgra8Premultiplied).map_err(|_|())?)
+        } else {None};
+        let info=self.output_info();
+        let (frame,_damage)=self.desktop.compose_pending::<_,aluminos_scene::Error>(|scene,_| {
+            if let Some(expected)=&mut expected {
+                aluminos_scene::CpuRenderer.render_damage(scene,expected,&[aluminos_scene::Rect{x:0,y:0,width:info.width(),height:info.height()}])?;
+            }
+            scene.capture_composition(info.width(),info.height())
+        }).map_err(|_|())?;
+        self.gpu_verification_requested|=expected.is_some();
+        let signals=core::mem::replace(&mut self.gpu_signals,FrameSignals {publications:Vec::new(),input:None});
+        self.gpu_pending=Some((self.output_layout(),signals));self.gpu_dirty=false;
+        Ok(Some((frame,expected,self.gpu_frame)))
+    }
+    #[cfg(feature="test-browser-mesa")]
+    pub(crate) fn complete_gpu_frame(&mut self,ns:u64)->Result<(),()> {
+        let (layout,signals)=self.gpu_pending.take().ok_or(())?;
+        self.observe_output_layout(ns,layout);signals.complete(ns);Ok(())
     }
     #[cfg(feature="test-browser-shell")]
     fn output_layout(&self)->OutputLayout {

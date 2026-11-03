@@ -11,6 +11,16 @@ class InputSamples(unittest.TestCase):
         r=summarize(self.rows());self.assertFalse(r['incomplete'])
         self.assertEqual(r['frames'][0],dict(input_sequence=1,frame=7,route_ns=10,render_ns=20,
                                           prepare_ns=5,publish_ns=20,poll_to_observed_scanout_ns=50,service_ns=60))
+    def test_gpu_input_matches_gpu_capture_not_low_level_flip_duplicate(self):
+        rows=self.rows()
+        rows[3]['kind']='gpu-capture-start';rows[4]['kind']='gpu-presented'
+        rows.insert(4,dict(rows[4],kind='scanout-begun'))
+        for i,r in enumerate(rows):r['sequence']=i+1
+        result=summarize(rows)
+        self.assertFalse(result['incomplete']);self.assertEqual(len(result['frames']),1)
+        self.assertEqual(result['frames'][0]['prepare_ns'],5)
+        rows[3]['operation']=8
+        with self.assertRaises(ValueError):summarize(rows)
     def test_no_redraw_is_not_a_zero_latency_presentation(self):
         rows=self.rows();rows=[rows[0],rows[1],rows[-1]]
         for i,r in enumerate(rows):r['sequence']=i+1;r['detail']=0

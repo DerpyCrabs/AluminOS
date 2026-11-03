@@ -240,6 +240,10 @@ def browser_arguments(args):
     return args
 
 
+def gpu_composition_complete(line):
+    return re.fullmatch(r'AluminOS: browser-native gpu-composition stamp=[1-9][0-9]* upload-bytes=[0-9]+ textures=[0-9]+ draws=[1-9][0-9]* cpu-compose=0',line) is not None
+
+
 def validate_browser_startup(serial):
     """Startup evidence only: this does not establish FPS, input or visual correctness."""
     lines = serial.splitlines()
@@ -248,6 +252,12 @@ def validate_browser_startup(serial):
     if any(lines.count(line) != 1 for line in required) or any(
             marker in serial for marker in ['TEST FAIL', 'BROWSER fatal', 'BROWSER terminal', 'panic', 'BROWSER pump-result=']):
         raise RuntimeError('Missing or failed NVIDIA browser startup')
+    gpu='AluminOS: browser-native gpu-compositor backend=nvk owner=dedicated native-locks=none'
+    if gpu in lines:
+        proofs=[i for i,line in enumerate(lines) if re.fullmatch(r'AluminOS: browser-native gpu-scanout shell=2 pixels=[1-9][0-9]* verified=1',line)]
+        if lines.count(gpu)!=1 or len(proofs)!=1 or not lines.index(gpu)<proofs[0] or not any(gpu_composition_complete(line) for line in lines[proofs[0]+1:]):
+            raise RuntimeError('Missing shell GPU scanout verification and completed presentation')
+        return
     proofs = [i for i,line in enumerate(lines) if re.fullmatch(
         r'AluminOS: browser-native shell-overlay view=2 source=([0-9a-f]{16}) output=\1 samples=[1-9][0-9]* nonuniform=true regions=.+', line)]
     if not proofs or not any(re.fullmatch(
@@ -271,7 +281,7 @@ def validate_browser_input(serial):
     pointer=any(re.search(r'command=(?:View|Surface)?Pointer \{ .*kind: 2,',line) for _,line in completed)
     pressed=next((i for i,line in completed if 'key: LeftShift, state: Pressed,' in line),None)
     released=next((i for i,line in completed if 'key: LeftShift, state: Released,' in line),None)
-    presented=any(re.fullmatch(r'AluminOS: browser-native surface-composition damage-rectangles=[1-9][0-9]* scanout-copy-bytes=[1-9][0-9]*',line) for i,line in enumerate(lines) if released is not None and i>released)
+    presented=any(gpu_composition_complete(line) or re.fullmatch(r'AluminOS: browser-native surface-composition damage-rectangles=[1-9][0-9]* scanout-copy-bytes=[1-9][0-9]*',line) for i,line in enumerate(lines) if released is not None and i>released)
     if not pointer or pressed is None or released is None or pressed>=released or not presented:
         raise RuntimeError('Missing completed tablet/key input and subsequent UI presentation')
 
@@ -896,11 +906,25 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 def record_capture(receipt):
                     with (directory/'source-capture-attempts.jsonl').open('a') as stream:
                         stream.write(json.dumps(receipt)+'\n')
-                events,descriptor=completed_source(qmp,collect_capture,record_capture)
+                serial=(directory/'serial.log').read_text()
+                gpu='AluminOS: browser-native gpu-compositor backend=nvk owner=dedicated native-locks=none' in serial.splitlines()
+                if gpu:
+                    from gpu_samples import snapshot_descriptor,verify_snapshot,capture_arguments,summarize
+                    qmp.call('stop')
+                    events=collect_capture()
+                    descriptor=snapshot_descriptor(serial,events)
+                    snapshot=directory/'gpu-startup-scanout.bin'
+                    # This immutable readback is retained in kernel virtual
+                    # memory; it need not occupy contiguous physical pages.
+                    qmp.call('memsave',capture_arguments(descriptor,str(snapshot.resolve())))
+                    verify_snapshot(snapshot.read_bytes(),descriptor)
+                    (directory/'gpu-startup-scanout.json').write_text(json.dumps(descriptor,indent=2))
+                else:
+                    events,descriptor=completed_source(qmp,collect_capture,record_capture)
+                    qmp.call('pmemsave',{'val':descriptor['physical'],'size':descriptor['bytes'],'filename':str((directory/'scanout-source.bin').resolve())})
+                    (directory/'scanout-source.json').write_text(json.dumps(descriptor,indent=2))
                 if pinning is not None: verify_affinity(proc.pid,directory/'host-affinity-workload.json')
                 serial=(directory/'serial.log').read_text()
-                qmp.call('pmemsave',{'val':descriptor['physical'],'size':descriptor['bytes'],'filename':str((directory/'scanout-source.bin').resolve())})
-                (directory/'scanout-source.json').write_text(json.dumps(descriptor,indent=2))
                 if drag is None or not drag.finished:
                     raise RuntimeError('Browser animation never produced a pulse' if browser_animation and drag is None else 'Window drag did not complete')
                 if browser_animation:
@@ -1001,6 +1025,11 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             qmp_path.unlink(missing_ok=True)
 
 
+def gpu_cycles_verified(outcomes):
+    return len(outcomes)==2 and all(o.get('success') is True and o.get('gpu_rendering_verified') is True
+                                   and o.get('gpu_presentation_verified') is True for o in outcomes)
+
+
 def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False):
     outcome = {'success': False, 'kind': 'nvidia-mesa-runtime' if native_probe == 'mesa' else 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
@@ -1010,8 +1039,10 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
             dma_environment()
         outcome['success'] = True
         outcome['nak_compute_verified'] = native_probe == 'compute'
-        outcome['gpu_rendering_verified'] = native_probe == 'mesa'
-        outcome['gpu_presentation_verified'] = native_probe == 'mesa'
+        gpu_browser=native_probe=='browser' and (directory/'gpu-startup-scanout.json').is_file()
+        outcome['gpu_rendering_verified'] = native_probe == 'mesa' or gpu_browser
+        outcome['gpu_presentation_verified'] = native_probe == 'mesa' or gpu_browser
+        if gpu_browser:outcome['gpu_browser_compositing_verified']=True
     except Exception as error:
         outcome['error'] = str(error)
         raise
@@ -1099,7 +1130,7 @@ def main():
                     run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation)
                     result['cycles'] += 1
             checks()
-            result['gpu_rendering_tested'] = opts.native_mesa
+            result['gpu_rendering_tested'] = gpu_cycles_verified([json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(2)])
             result['passed'] = True
         except Exception as e:
             result['error'] = str(e)

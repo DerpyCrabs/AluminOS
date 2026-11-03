@@ -1,6 +1,6 @@
 //! GR ownership alongside retained scanout, with an independent external VM.
 use super::*;
-use aluminos_acpi::host::HostError;
+use aluminos_acpi::host::{Host,HostError};
 use crate::nvidia_gsp_init as wire;
 
 pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scanout:Option<ScanoutLease>}
@@ -29,6 +29,17 @@ impl RetainedDisplay {
         let result=queue_control(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,
             &mut self.control.sequence,self.control.client,object,command,params)?;
         self.control.failed=false;Ok(result)
+    }
+    /// Native device callbacks may allocate or touch bootstrap Host State but
+    /// never call foreign code or schedule. Keep only this callback indivisible
+    /// against another task on the device's admitted CPU; Mesa runs outside it.
+    pub(crate) fn render_mask(&self)->impl Drop+use<> {
+        struct Mask {host:&'static crate::acpi_host::BootstrapHost,saved:Option<aluminos_acpi::host::InterruptState>}
+        impl Drop for Mask {
+            fn drop(&mut self) {if let Some(saved)=self.saved.take() {self.host.restore_interrupts(saved);}}
+        }
+        let host=self.copy.host;
+        Mask {host,saved:Some(host.disable_interrupts())}
     }
     pub fn create_render_queue(&mut self)->Result<(),Error> {
         if self.render.is_some() || self.presentation.is_some() {return Err(HostError::Denied.into());}
@@ -276,12 +287,16 @@ impl RetainedDisplay {
         // SAFETY: pass the caller's lifetime guarantee to the retained channel.
         unsafe {self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.free_memory(id)}
     }
-    pub fn render_completion(&mut self)->Result<u32,Error> {
+    pub fn render_begin_completion(&mut self)->Result<u32,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
         render.channel.begin_completion()?;
-        while !render.channel.poll()? {core::hint::spin_loop();}
-        Ok(render.channel.completed())
+        render.channel.pending_serial().ok_or(HostError::Invalid.into())
+    }
+    pub fn render_completion(&mut self)->Result<u32,Error> {
+        let serial=self.render_begin_completion()?;
+        while !self.render_poll_commands(serial)? {core::hint::spin_loop();}
+        Ok(serial)
     }
     /// Trusted compiler command stream in an owned allocation. Host writes must
     /// finish before entry and cannot resume until this completion returns.

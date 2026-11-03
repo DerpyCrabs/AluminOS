@@ -51,10 +51,11 @@ class Drag:
 def inspect(events,drag):
     from frame_layout import Layouts
     from scanout_samples import distribution
+    shown_kind='gpu-presented' if any(r['kind']=='gpu-presented' for r in events) else 'scanout-begun'
     layouts=Layouts();observed=[];last_sequence=0;present=None
     initial=tuple(drag['bounds']);view=drag['view']
     for row in events:
-        if row['kind']=='scanout-begun':present=row
+        if row['kind']==shown_kind:present=row
         layouts.observe(row);layout=layouts.current
         if layout is None or layout['sequence']==last_sequence:continue
         last_sequence=layout['sequence']
@@ -70,7 +71,7 @@ def inspect(events,drag):
     active=[r for r in events if first<=r['guest_ns']<=last]
     if any(b['sequence']!=a['sequence']+1 for a,b in zip(active,active[1:])):
         raise ValueError('incomplete trace during window motion')
-    shown=[r for r in active if r['kind']=='scanout-begun']
+    shown=[r for r in active if r['kind']==shown_kind]
     return {'presented_geometry_changes':len(moved),'active_presentations':len(shown),
             'active_guest_ns':last-first,'final_bounds':observed[-1][0],
             'active_sequences_complete':True,

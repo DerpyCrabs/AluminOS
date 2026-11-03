@@ -7,10 +7,14 @@ compile_error!("component recovery requires -Cpanic=unwind and rebuilt core/allo
 
 extern crate alloc;
 use core::fmt::Write;
+#[cfg(feature="native-mesa")]
+mod mesa_runtime;
 #[cfg(feature="test-mesa")]
 mod mesa_guest;
-#[cfg(feature="test-mesa-nvidia")]
+#[cfg(any(feature="test-mesa-nvidia",feature="test-browser-mesa"))]
 mod mesa_gpu;
+#[cfg(feature="test-browser-mesa")]
+mod browser_gpu;
 mod boot_memory;
 #[cfg(feature="test-block")]
 mod block_guest;
@@ -941,7 +945,11 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                         .and_then(|pages| total.checked_add(pages))
                 }).expect("classified physical page count");
                 #[cfg(feature="test-browser-nvidia")]
-                let display: alloc::boxed::Box<dyn aluminos_display::Display> = alloc::boxed::Box::new(namespace.nvidia_display.take().expect("NVIDIA browser display"));
+                let gpu=alloc::boxed::Box::new(namespace.nvidia_display.take().expect("NVIDIA browser display"));
+                #[cfg(feature="test-browser-mesa")]
+                let display:alloc::boxed::Box<dyn aluminos_display::Display>=alloc::boxed::Box::new(browser_gpu::Geometry(aluminos_display::Display::info(&*gpu)));
+                #[cfg(all(feature="test-browser-nvidia",not(feature="test-browser-mesa")))]
+                let display:alloc::boxed::Box<dyn aluminos_display::Display>=gpu;
                 #[cfg(all(feature="test-gpu",not(feature="test-browser-nvidia")))]
                 let display: alloc::boxed::Box<dyn aluminos_display::Display> = alloc::boxed::Box::new(namespace.gpu.take().expect("browser display"));
                 #[cfg(not(feature="test-gpu"))]
@@ -955,6 +963,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     namespace.inputs.take().expect("browser native inputs"),
                     board::network::route(u64::from_le_bytes(seed)), board::network::endpoint(),
                     physical_pages, console, summary.psci, display,
+                    #[cfg(feature="test-browser-mesa")] gpu,
                     #[cfg(feature="test-browser-audio")] namespace.audio.take().expect("browser sound"),
                     #[cfg(feature="test-browser-smp")] smp_prepared) }
             }

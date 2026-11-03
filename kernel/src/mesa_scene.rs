@@ -127,6 +127,7 @@ impl Drop for SceneRenderer<'_> {
     fn drop(&mut self) {unsafe {aluminos_nvk_scene_destroy(self.native.as_ptr())};}
 }
 
+#[cfg(feature="test-mesa-nvidia")]
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     use aluminos_scene::{Color,CpuRenderer,Frame,Rect};
     unsafe extern "C" {
@@ -196,4 +197,41 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     drop(renderer);
     assert_eq!(gpu.render_vram_capacity().unwrap(),budget,"desktop VRAM restoration");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA desktop frames=5 upload-bytes={total} motion=zero-upload resize=zero-upload close=reclaimed scanout=verified vram-restored=1\n").as_bytes());
+}
+
+/// Stable native owner plus its exclusive C session. The box allocation stays
+/// fixed when this Rust wrapper moves; session destruction precedes GPU release.
+#[cfg(feature="test-browser-mesa")]
+pub(crate) struct OwnedRenderer {
+    renderer:core::mem::ManuallyDrop<SceneRenderer<'static>>,
+    gpu:alloc::boxed::Box<RetainedDisplay>,
+}
+#[cfg(feature="test-browser-mesa")]
+impl OwnedRenderer {
+    pub(crate) fn new(mut gpu:alloc::boxed::Box<RetainedDisplay>)->Result<Self,i32> {
+        initialize(&mut gpu)?;
+        let ptr=&mut *gpu as *mut RetainedDisplay;
+        // SAFETY: private box stays allocated and inaccessible for the entire
+        // session. Drop explicitly ends its borrow before dropping the box.
+        let renderer=SceneRenderer::new(unsafe {&mut *ptr})?;
+        Ok(Self {renderer:core::mem::ManuallyDrop::new(renderer),gpu})
+    }
+    pub(crate) fn submit(&mut self,scene:&Composition)->Result<(),i32> {self.renderer.submit(scene)}
+    pub(crate) fn poll(&mut self)->Result<Option<Presented>,i32> {self.renderer.poll()}
+    /// Diagnostic only: compare the actual presented buffer once during browser
+    /// qualification. Ordinary frames never allocate or read back CPU output.
+    pub(crate) fn verify_scanout(&mut self,expected:&aluminos_scene::Frame)->Result<Vec<u8>,i32> {
+        unsafe extern "C" {fn aluminos_nvk_scene_readback(scene:*mut c_void,out:*mut u8,bytes:usize,stride:usize)->i32;}
+        let mut observed=alloc::vec![0u8;expected.bytes().len()];
+        check(unsafe {aluminos_nvk_scene_readback(self.renderer.native.as_ptr(),observed.as_mut_ptr(),observed.len(),expected.stride())})?;
+        if observed.iter().zip(expected.bytes()).any(|(&a,&b)|a.abs_diff(b)>1) {return Err(-13);}
+        Ok(observed)
+    }
+}
+#[cfg(feature="test-browser-mesa")]
+impl Drop for OwnedRenderer {
+    fn drop(&mut self) {
+        // SAFETY: exactly once, before the retained native owner is released.
+        unsafe {core::mem::ManuallyDrop::drop(&mut self.renderer)};
+    }
 }

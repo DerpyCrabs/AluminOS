@@ -28,12 +28,33 @@ struct Operations {
     execute_begin:unsafe extern "C" fn(*mut c_void,*const Execute,u32,*mut u64)->i32,
     execute_poll:unsafe extern "C" fn(*mut c_void,u64)->i32,
 }
+#[track_caller]
 fn status(error:Error)->i32 {
+    let at=core::panic::Location::caller();
+    let message=alloc::format!("AluminOS: MESA native-error at={}:{} error={:?}\n",at.file(),at.line(),error);
+    #[cfg(feature="test-browser")] crate::browser_guest::mesa_output(message.as_bytes());
+    #[cfg(not(feature="test-browser"))] crate::cxx_guest::output(message.as_bytes());
     match error {Error::Host(aluminos_acpi::host::HostError::NoMemory)=>-2,_=>-4}
+}
+/// Initialize engine bindings and retire their first fence before accepting
+/// external NVK command streams. This is startup only; each native observation
+/// is masked individually, so the wait never monopolizes the browser CPU.
+pub(crate) fn initialize(gpu:&mut RetainedDisplay)->Result<(),i32> {
+    let serial={
+        let _mask=gpu.render_mask();
+        gpu.create_render_queue().map_err(status)?;
+        gpu.render_begin_completion().map_err(status)?
+    };
+    loop {
+        let complete={let _mask=gpu.render_mask();gpu.render_poll_commands(serial).map_err(status)?};
+        if complete {return Ok(());}
+        core::hint::spin_loop();
+    }
 }
 unsafe extern "C" fn allocate(owner:*mut c_void,bytes:u64,alignment:u64,out:*mut Memory)->i32 {
     // SAFETY: C borrows the owner and out synchronously for this callback only.
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
     let id=match gpu.render_allocate_memory(bytes,alignment) {Ok(id)=>id,Err(e)=>return status(e)};
     let (va,cpu,size)=match gpu.render_memory_map(id) {
         Ok(map)=>map,Err(e)=>{let _=unsafe {gpu.render_free_memory(id)};return status(e);}
@@ -42,10 +63,13 @@ unsafe extern "C" fn allocate(owner:*mut c_void,bytes:u64,alignment:u64,out:*mut
 }
 unsafe extern "C" fn free(owner:*mut c_void,id:u64)->i32 {
     // SAFETY: nvkmd revoked all host/command references before its final unref.
-    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_free_memory(id)} {Ok(())=>0,Err(e)=>status(e)}
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match unsafe {gpu.render_free_memory(id)} {Ok(())=>0,Err(e)=>status(e)}
 }
 unsafe extern "C" fn allocate_vram(owner:*mut c_void,bytes:u64,alignment:u64,out:*mut Memory)->i32 {
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
     match gpu.render_allocate_vram(bytes,alignment) {
         Ok((id,va))=>{unsafe {out.write(Memory {id,va,size:bytes,cpu:core::ptr::null_mut()});}0},
         // RM/page-table failure may have retained a partially created object.
@@ -54,17 +78,23 @@ unsafe extern "C" fn allocate_vram(owner:*mut c_void,bytes:u64,alignment:u64,out
     }
 }
 unsafe extern "C" fn sysmem_budget(owner:*mut c_void,total:*mut u64,available:*mut u64)->i32 {
-    match unsafe {(&*owner.cast::<RetainedDisplay>()).render_sysmem_capacity()} {
+    let gpu=unsafe {&*owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match unsafe {gpu.render_sysmem_capacity()} {
         Ok((size,free))=>{unsafe {total.write(size);available.write(free);}0},Err(e)=>status(e),
     }
 }
 unsafe extern "C" fn memory_budget(owner:*mut c_void,total:*mut u64,available:*mut u64)->i32 {
-    match unsafe {(&*owner.cast::<RetainedDisplay>()).render_vram_capacity()} {
+    let gpu=unsafe {&*owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match unsafe {gpu.render_vram_capacity()} {
         Ok((size,free))=>{unsafe {total.write(size);available.write(free);}0},Err(e)=>status(e),
     }
 }
 unsafe extern "C" fn scanout_info(owner:*mut c_void,out:*mut ScanoutInfo)->i32 {
-    match unsafe {(&*owner.cast::<RetainedDisplay>()).render_scanout_surface()} {
+    let gpu=unsafe {&*owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match unsafe {gpu.render_scanout_surface()} {
         Ok(s)=>{unsafe {out.write(ScanoutInfo {width:s.width,height:s.height,pitch:s.pitch,
             // C67E A8R8G8B8 (0xcf): BGRA bytes, Vulkan B8G8R8A8_UNORM.
             format:44,size:s.bytes as u64});}0},Err(e)=>status(e),
@@ -72,6 +102,7 @@ unsafe extern "C" fn scanout_info(owner:*mut c_void,out:*mut ScanoutInfo)->i32 {
 }
 unsafe extern "C" fn acquire_scanout(owner:*mut c_void,out:*mut Memory)->i32 {
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
     let surface=match gpu.render_scanout_surface() {Ok(s)=>s,Err(e)=>return status(e)};
     match gpu.render_acquire_scanout() {
         Ok((id,va))=>{unsafe {out.write(Memory {id,va,size:surface.bytes as u64,cpu:core::ptr::null_mut()});}0},
@@ -81,16 +112,22 @@ unsafe extern "C" fn acquire_scanout(owner:*mut c_void,out:*mut Memory)->i32 {
 unsafe extern "C" fn present_scanout(owner:*mut c_void,id:u64,stamp:*mut u64)->i32 {
     // SAFETY: native presentation retains the allocation and the Vulkan caller
     // has completed rendering and excludes further writes until reacquisition.
-    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_present_scanout(id)} {
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match unsafe {gpu.render_present_scanout(id)} {
         Ok(value)=>{unsafe {stamp.write(value);}0},Err(e)=>status(e),
     }
 }
 unsafe extern "C" fn begin_scanout(owner:*mut c_void,id:u64)->i32 {
     // SAFETY: Vulkan caller completed producer writes and retains exclusive use.
-    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_begin_scanout(id)} {Ok(())=>0,Err(e)=>status(e)}
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match unsafe {gpu.render_begin_scanout(id)} {Ok(())=>0,Err(e)=>status(e)}
 }
 unsafe extern "C" fn poll_scanout(owner:*mut c_void,id:u64,stamp:*mut u64)->i32 {
-    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_poll_scanout(id)} {
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match unsafe {gpu.render_poll_scanout(id)} {
         Ok(Some(value))=>{unsafe {stamp.write(value);}0},Ok(None)=>1,Err(e)=>status(e),
     }
 }
@@ -112,18 +149,23 @@ unsafe extern "C" fn execute_begin(owner:*mut c_void,execs:*const Execute,count:
         pushes.push(crate::nvidia_gr::Push {address:exec.address,bytes:exec.bytes,
             incomplete:exec.incomplete!=0,no_prefetch:exec.no_prefetch!=0});
     }
-    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_begin_commands(&pushes)} {
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match unsafe {gpu.render_begin_commands(&pushes)} {
         Ok(value)=>{unsafe {serial.write(u64::from(value))};0},Err(e)=>status(e),
     }
 }
 unsafe extern "C" fn execute_poll(owner:*mut c_void,serial:u64)->i32 {
     let Ok(serial)=u32::try_from(serial) else{return -13;};
-    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_poll_commands(serial)} {
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match unsafe {gpu.render_poll_commands(serial)} {
         Ok(true)=>0,Ok(false)=>1,Err(e)=>status(e),
     }
 }
 unsafe extern "C" fn allocate_va(owner:*mut c_void,bytes:u64,alignment:u64,kind:u8,fixed:u64,out:*mut Address)->i32 {
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
     match gpu.render_allocate_view(bytes,alignment,kind,if fixed==0 {None}else{Some(fixed)}) {
         Ok((id,address))=>{unsafe {out.write(Address {id,address});}0},Err(e)=>status(e)
     }
@@ -131,15 +173,20 @@ unsafe extern "C" fn allocate_va(owner:*mut c_void,bytes:u64,alignment:u64,kind:
 unsafe extern "C" fn bind_va(owner:*mut c_void,id:u64,offset:u64,bytes:u64,memory:u64,memory_offset:u64)->i32 {
     // SAFETY: C retains old/new backing and excludes users until callback returns.
     let binding=if memory==0 {None}else{Some((memory,memory_offset))};
-    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_bind_view(id,offset,bytes,binding)} {Ok(())=>0,Err(e)=>status(e)}
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match unsafe {gpu.render_bind_view(id,offset,bytes,binding)} {Ok(())=>0,Err(e)=>status(e)}
 }
 unsafe extern "C" fn free_va(owner:*mut c_void,id:u64)->i32 {
     // SAFETY: C unbound the complete view and revoked future submissions.
-    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_free_view(id)} {Ok(())=>0,Err(e)=>status(e)}
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match unsafe {gpu.render_free_view(id)} {Ok(())=>0,Err(e)=>status(e)}
 }
 unsafe extern "C" {
     fn aluminos_nvk_owned_qualification(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo)->bool;
 }
+#[cfg(feature="test-mesa-nvidia")]
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     // A display import owns a render mapping, not the physical scanout range.
     // Exercise cancellation, alias retention and stale handles before Vulkan.
@@ -202,4 +249,7 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
 #[path="mesa_scene.rs"]
 mod scene;
 pub(crate) use scene::SceneRenderer;
+#[cfg(feature="test-mesa-nvidia")]
 pub(crate) use scene::qualify as qualify_desktop;
+#[cfg(feature="test-browser-mesa")]
+pub(crate) use scene::OwnedRenderer;

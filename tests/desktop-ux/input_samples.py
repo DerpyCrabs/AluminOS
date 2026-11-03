@@ -3,6 +3,9 @@ from scanout_samples import distribution
 
 
 def summarize(events):
+    gpu=any(r['kind']=='gpu-presented' for r in events)
+    shown_kind='gpu-presented' if gpu else 'scanout-begun'
+    stage_kind='gpu-capture-start' if gpu else 'scanout-stage-start'
     pending={};frames=[];incomplete=[];unpresented=0;producer_only=0
     for index,row in enumerate(events):
         kind=row['kind']
@@ -30,12 +33,12 @@ def summarize(events):
             # to it; the earlier completion still contributes to route latency.
             routed=phases['input-routed']
             presentation_rows=[r for r in rows if r['sequence']>routed['sequence']]
-            presentations=[r for r in presentation_rows if r['kind']=='scanout-begun']
+            presentations=[r for r in presentation_rows if r['kind']==shown_kind]
             if not presentations:unpresented+=1;continue
             if len(presentations)!=1:raise ValueError('ambiguous input presentation')
             shown=presentations[0];routed=phases['input-routed']
             if routed['detail']!=row['detail']:raise ValueError('inconsistent input redraw')
-            stages=[r for r in presentation_rows if r['kind']=='scanout-stage-start']
+            stages=[r for r in presentation_rows if r['kind']==stage_kind]
             if len(stages)!=1:raise ValueError('ambiguous input staging')
             staged=stages[0]
             if staged['operation']!=shown['operation']:raise ValueError('mixed input presentation frames')

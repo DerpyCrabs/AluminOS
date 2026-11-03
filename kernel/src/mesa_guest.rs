@@ -4,50 +4,11 @@
 #[cfg(any(not(target_arch="x86_64"), feature="test-smp", feature="test-browser"))]
 compile_error!("Mesa compiler qualification requires the single-CPU x86 CXX image");
 
-extern crate aluminos_mesa_native_nak;
 use aluminos_mesa_native_bindings as bindings;
 use alloc::boxed::Box;
-use core::{ffi::c_void, sync::atomic::{AtomicBool, AtomicUsize, Ordering}};
-use crate::{arch, personality_backend::NativeScheduler};
-
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-static PANICKING: AtomicBool = AtomicBool::new(false);
-static BOTTOM: AtomicUsize = AtomicUsize::new(0);
-static TOP: AtomicUsize = AtomicUsize::new(0);
-
-pub(crate) fn panicking() -> bool { PANICKING.load(Ordering::Acquire) }
-pub(crate) fn panic_if_active() {
-    if !ACTIVE.load(Ordering::Acquire) { return; }
-    let sp = aluminos_scheduler::context::stack_pointer();
-    if !arch::interrupt::is_foreground_context() || sp < BOTTOM.load(Ordering::Relaxed) || sp >= TOP.load(Ordering::Relaxed)
-        || arch::runtime::host_mask_depth() != 0 || PANICKING.swap(true, Ordering::AcqRel) {
-        crate::component_runtime::fatal("mesa-recursive-masked-or-wrong-stack");
-    }
-    let _ = unwinding::panic::begin_panic(Box::new("NAK compilation panic"));
-    crate::component_runtime::fatal("mesa-unwind-returned");
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn aluminos_mesa_log(bytes: *const u8, length: usize) {
-    // Trusted compiler passes a live formatting buffer for this synchronous call.
-    crate::cxx_guest::output(unsafe { core::slice::from_raw_parts(bytes, length) });
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn aluminos_mesa_compile_guard(
-    callback: unsafe extern "C-unwind" fn(*mut c_void), context: *mut c_void,
-) -> bool {
-    if !arch::interrupt::is_foreground_context() || arch::runtime::host_mask_depth() != 0
-        || BOTTOM.load(Ordering::Acquire) == 0 || ACTIVE.swap(true, Ordering::AcqRel) {
-        crate::component_runtime::fatal("mesa-unqualified-or-nested-compile");
-    }
-    let result = unwinding::panic::catch_unwind(|| unsafe { callback(context) });
-    let success = result.is_ok();
-    drop(result);
-    PANICKING.store(false, Ordering::Release);
-    ACTIVE.store(false, Ordering::Release);
-    success
-}
+use core::{ffi::c_void, sync::atomic::{AtomicUsize, Ordering}};
+use crate::mesa_runtime::aluminos_mesa_compile_guard;
+use crate::personality_backend::NativeScheduler;
 
 unsafe extern "C" {
     fn aluminos_mesa_compile_store(device: *const bindings::nv_device_info, address: u64, value: u32)
@@ -59,13 +20,12 @@ unsafe extern "C" {
 pub(crate) fn run(scheduler: &'static NativeScheduler,
     #[cfg(feature="test-mesa-nvidia")] mut gpu:crate::nvidia_probe::RetainedDisplay) {
     #[cfg(feature="test-mesa-nvidia")]
-    if let Err(error)=gpu.create_render_queue() {
+    if let Err(error)=crate::mesa_gpu::initialize(&mut gpu) {
         crate::cxx_guest::output(alloc::format!("AluminOS: MESA GPU initialization failed: {error:?}\n").as_bytes());
         panic!("Mesa retained GR create");
     }
     let (id, bottom, top) = scheduler.current_task_stack().expect("compiler task stack");
-    BOTTOM.store(bottom, Ordering::Release);
-    TOP.store(top, Ordering::Release);
+    crate::mesa_runtime::install_stack(bottom,top);
     // Exercise the actual guest unwinder and a normal call after the failure.
     static DROPS: AtomicUsize = AtomicUsize::new(0);
     struct DropProbe;
@@ -107,7 +67,7 @@ pub(crate) fn run(scheduler: &'static NativeScheduler,
     aluminos_mesa_native_nil::qualification::run();
     #[cfg(feature="test-mesa-nvidia")]
     {
-        for serial in 1..=514 {assert_eq!(gpu.render_completion().expect("Mesa GR completion"),serial);}
+        for serial in 2..=514 {assert_eq!(gpu.render_completion().expect("Mesa GR completion"),serial);}
         gpu.qualify_render_memory().expect("Mesa native memory resources");
         gpu.qualify_render_views().expect("Mesa GPU VA aliases");
         if let Err(error)=gpu.qualify_render_vram() {
@@ -121,7 +81,6 @@ pub(crate) fn run(scheduler: &'static NativeScheduler,
         crate::cxx_guest::output(b"AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=scanout\n");
     }
     assert_eq!(scheduler.current_id(), id);
-    BOTTOM.store(0, Ordering::Release);
-    TOP.store(0, Ordering::Release);
+    crate::mesa_runtime::clear_stack();
     crate::cxx_guest::output(b"AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false\n");
 }

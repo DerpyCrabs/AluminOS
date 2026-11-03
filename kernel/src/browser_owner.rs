@@ -42,6 +42,7 @@ pub struct BrowserOwner {
     wake: ExecutorWake,
     hooks: Hooks,
     state: spin::Mutex<State>,
+    #[cfg(feature="test-browser-mesa")] gpu:core::cell::UnsafeCell<crate::browser_gpu::Backend>,
     surfaces: crate::native_surfaces::Registry<ThreadId>,
     callbacks: Callbacks,
     interaction: RefCell<aluminos_interaction::Interaction>,
@@ -121,7 +122,7 @@ impl BrowserOwner {
         owner: ThreadId,
         hooks: Hooks,
         devices: [crate::input_device::NativeInput;2],
-        inputs: Inputs,
+        mut inputs: Inputs,
     ) -> Self {
         let scheduler=scheduler.into();
         if !(hooks.context)() || scheduler.current().map(|s|s.current_id()) != Ok(owner) {
@@ -147,6 +148,8 @@ impl BrowserOwner {
         let callbacks = inputs.callbacks;
         let runtime = Activation::new(hooks.fatal);
         let identity = aluminos_browser_services::Activation::new(hooks.fatal);
+        #[cfg(feature="test-browser-mesa")]
+        let gpu=crate::browser_gpu::Backend::new(inputs.gpu.take().unwrap_or_else(||(hooks.fatal)()),host);
         let state=State::new(inputs).unwrap_or_else(|_|(hooks.fatal)());
         let result = Self {
             host,
@@ -154,6 +157,7 @@ impl BrowserOwner {
             wake,
             hooks,
             state: spin::Mutex::new(state),
+            #[cfg(feature="test-browser-mesa")] gpu:core::cell::UnsafeCell::new(gpu),
             surfaces: crate::native_surfaces::Registry::new(),
             callbacks,
             runtime,
@@ -364,8 +368,22 @@ impl BrowserOwner {
         let interaction=Box::leak(Box::new(aluminos_browser_interaction::Runtime::new(self)));
         INTERACTION.install(interaction)
     }
+    #[cfg(feature="test-browser-mesa")]
+    fn with_gpu<T>(&self,run:impl FnOnce(&mut crate::browser_gpu::Backend)->T)->T {
+        self.check();
+        if crate::arch::runtime::host_mask_depth()!=0 || self.compositor.load(Ordering::Acquire)!=self.wake.current_id().unwrap_or_else(|_|self.die()).get() {self.die();}
+        // SAFETY: only this dedicated task can enter; no callback reenters the
+        // browser owner, and no State/seat/IRQ lock is held across Mesa calls.
+        run(unsafe {&mut *self.gpu.get()})
+    }
     fn poll_input(&self)->bool {
         self.assert_state_context();
+        #[cfg(feature="test-browser-mesa")]
+        if let Some((stamp,uploaded,textures,draws,verified,log))=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|_|self.die()) {
+            self.state(|s|s.complete_gpu_frame(self.host.now_ns()).unwrap_or_else(|_|self.die()));
+            if verified!=0 {crate::browser_guest::native_failure(format_args!("gpu-scanout shell=2 pixels={verified} verified=1"));}
+            if log {crate::browser_guest::native_failure(format_args!("gpu-composition stamp={stamp} upload-bytes={uploaded} textures={textures} draws={draws} cpu-compose=0"));}
+        }
         let progressed;
         let ready=self.state(|s|s.poll_pending_output().unwrap_or_else(|_|self.die()));
         #[cfg(feature="test-browser-shell")]
@@ -441,6 +459,11 @@ impl BrowserOwner {
             let _mask=self.irq_mask();drop(frames);
             let retired=self.state(|s|self.shell_frames.lock().retire(|view|s.accepts_view(view)));
             drop(retired);
+        }
+        #[cfg(feature="test-browser-mesa")]
+        if let Some((frame,expected,serial))=self.state(|s|s.capture_gpu_frame(self.host).unwrap_or_else(|_|self.die())) {
+            self.with_gpu(|gpu|gpu.submit(&frame,expected,serial)).unwrap_or_else(|_|self.die());
+            drop(frame);
         }
         if let Some(delay)=schedule {
             let task=BrowserTask {
@@ -1029,6 +1052,11 @@ pub extern "C" fn aluminos_ux_trace_v1_record(kind:u64,view:u64,operation:u64,de
 // Frame watermarks are carried by the compositor callback, never sampled from
 // the current model at presentation time (which could already be newer).
 fn trace_presented(ns:u64,view:u64) {
+    #[cfg(feature="test-browser-mesa")]
+    {
+        SERVICES.get().state(|s|s.gpu_publication(view,crate::ux_trace::frame_revision()));
+        SERVICES.get().notify_compositor();return;
+    }
     #[cfg(feature="test-browser-shell")]
     SERVICES.get().state(|s|s.observe_shell_scanout(ns));
     let revision=crate::ux_trace::frame_revision();
@@ -1082,6 +1110,13 @@ pub extern "C" fn aluminos_compositor_v1_enter() {
         || owner.compositor.compare_exchange(0,id,Ordering::AcqRel,Ordering::Acquire).is_err() {owner.die();}
     let _mask=owner.irq_mask();
     owner.compositor_wait.call_once(||owner.wake.for_current().unwrap_or_else(|_|owner.die()));
+    drop(_mask);
+    #[cfg(feature="test-browser-mesa")]
+    {
+        crate::browser_guest::mesa_compiler_enter();
+        owner.with_gpu(|gpu|gpu.start()).unwrap_or_else(|error|{crate::browser_guest::native_failure(format_args!("gpu-compositor-create error={error}"));owner.die()});
+        crate::browser_guest::native_failure(format_args!("gpu-compositor backend=nvk owner=dedicated native-locks=none"));
+    }
 }
 #[cfg(feature="test-browser-shell")]
 #[unsafe(no_mangle)]

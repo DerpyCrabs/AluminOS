@@ -1,0 +1,43 @@
+import unittest
+from gpu_samples import summarize,snapshot_descriptor,verify_snapshot,capture_arguments
+
+class GPUObservations(unittest.TestCase):
+    def frame(self,frame=1,ns=100,stamp=900,upload=4096):
+        return [dict(sequence=i+1,guest_ns=ns+offset,kind=kind,view=0,operation=frame,detail=detail)
+                for i,(kind,offset,detail) in enumerate([
+                    ('gpu-capture-start',0,int(frame==1)),('gpu-encode-start',5,0),('gpu-submitted',20,0),
+                    ('gpu-upload-bytes',50,upload),('gpu-textures',50,3),('gpu-draws',50,7),('gpu-presented',50,stamp)])]
+    def descriptor(self,**changes):
+        values=dict(frame=1,address='0xffff800000100000',width=1,height=1,pitch=4,size=4,hash='4d25767f9dce13f5');values.update(changes)
+        return ('AluminOS: browser-native gpu-capture frame={frame} virtual={address} width={width} height={height} pitch={pitch} bytes={size} hash={hash}').format(**values)+'\nAluminOS: browser-native gpu-scanout shell=2 pixels=1 verified=1'
+    def test_gpu_costs_and_raw_display_clock_are_separate(self):
+        r=summarize(self.frame()+self.frame(2,200,1900,0));f=r['frames'][0]
+        self.assertEqual((f['capture_ns'],f['encode_upload_ns'],f['retirement_observation_ns']),(5,15,30))
+        self.assertEqual(r['outputs']['0']['observed_interval_ns']['max'],100)
+        self.assertEqual(r['outputs']['0']['gpu_delta_ticks']['max'],1000)
+        self.assertEqual(r['outputs']['0']['zero_upload_frames'],1)
+        self.assertEqual(r['outputs']['0']['uploaded_bytes'],4096)
+    def test_partial_and_missing_frames_remain_visible(self):
+        r=summarize(self.frame()+self.frame(2,200,1900)[:-1]+self.frame(3,300,2900))
+        self.assertEqual(len(r['incomplete']),1);self.assertEqual(len(r['frames']),2)
+        self.assertEqual(r['outputs']['0']['missing_frames'],1)
+        self.assertIsNone(r['outputs']['0']['observed_interval_ns'])
+        for rows in [self.frame()*2,self.frame()+self.frame(2,200,800)]:
+            with self.assertRaises(ValueError):summarize(rows)
+        rows=self.frame();rows[-1]['guest_ns']=1
+        with self.assertRaises(ValueError):summarize(rows)
+    def test_snapshot_is_authenticated_completed_startup_readback(self):
+        d=snapshot_descriptor(self.descriptor(),self.frame());verify_snapshot(bytes(4),d)
+        self.assertEqual(d['virtual'],0xffff800000100000)
+        args=capture_arguments(d,'readback.bin')
+        self.assertLess(args['val'],0);self.assertEqual(args['val']&0xffffffffffffffff,d['virtual'])
+        self.assertEqual(args['cpu-index'],0)
+        self.assertIn('not current screen',d['scope'])
+        for serial in [self.descriptor()+'\n'+self.descriptor(),self.descriptor(frame=2),self.descriptor(pitch=3),
+                       self.descriptor(size=8),self.descriptor(width=0),self.descriptor(address='0x100000'),self.descriptor().replace('pixels=1','pixels=2')]:
+            with self.assertRaises(ValueError):snapshot_descriptor(serial,self.frame())
+        with self.assertRaises(ValueError):snapshot_descriptor(self.descriptor(),self.frame()[:-1])
+        with self.assertRaises(ValueError):verify_snapshot(bytes(3),d)
+        with self.assertRaises(ValueError):verify_snapshot(b'bad!',d)
+
+if __name__=='__main__':unittest.main()

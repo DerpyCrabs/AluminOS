@@ -1553,3 +1553,35 @@ transfer the reported immutable FAT directory to Mind, then run
 `ALUMINOS_VFIO_ESP=<Mind FAT path> scripts/remote.sh run --target x86_64 --case mesa-nvidia --timeout 240`.
 This connects live GPU ownership with the native Mesa runtime; NVK memory/queue/
 sync operations and Vulkan rendering are still pending, with no software fallback.
+
+
+### Native Vulkan browser compositor (current qualification)
+
+With `ALUMINOS_MESA_BUILD=1`, `browser-nvidia` now uses the retained NVK
+compositor on its dedicated native task. Scene packets leave the browser State
+lock before Vulkan calls; GPU fences and display retirement gate reuse and
+publication acknowledgements. The shared startup path initializes GR before
+accepting NVK commands. Native Host callbacks use short local masks, not an IRQ
+mask spanning Mesa execution. Ordinary frames do not read back scanout.
+
+Build with the normal browser shell compile-command/assets inputs plus
+`ALUMINOS_MESA_BUILD=1 scripts/remote.sh build --target x86_64 --case browser-nvidia`.
+Transfer the reported FAT directory to Mind and run
+`ALUMINOS_VFIO_ESP=<Mind FAT path> scripts/remote.sh run --target x86_64 --case browser-nvidia --timeout 90`.
+Without `ALUMINOS_MESA_BUILD`, the existing CPU profile is preserved.
+
+`mind/run.rpM7MzuB` passed both complete browser cycles: startup, network, input,
+GPU scanout pixel comparison and repeated window movement with return to origin.
+The trace has separate capture, encode/upload and observed-retirement phases.
+The immutable `gpu-startup-scanout.bin` is a diagnostic BGRA readback, checked by
+hash after QMP capture; it is neither the latest frame nor a monitor photograph.
+All raw data, including earlier failures, remains under `target/remote-evidence/`
+and `target/nvk-port/`. `mind/run.mGAIOEPd` separately passed both native Mesa
+regression cycles, including resource restoration and device shutdown.
+
+This is an intermediate browser integration, not goal completion: 30-second
+window movement averaged approximately 53 and 44 observed presentations/s in
+the two runs. Controlled compositor-only pacing, long-run memory behavior,
+browser GPU teardown, preedit overlays and removal of the unused legacy CPU
+output allocation still need work. Browser-content rasterization remains CPU;
+GPU Skia, WebGL/WebGPU and video are outside this compositor milestone.

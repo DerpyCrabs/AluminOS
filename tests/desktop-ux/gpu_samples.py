@@ -1,0 +1,72 @@
+"""Native GPU compositor observations and its immutable startup readback."""
+import re
+from scanout_samples import distribution
+
+PHASES=('gpu-capture-start','gpu-encode-start','gpu-submitted','gpu-presented')
+COUNTS=('gpu-upload-bytes','gpu-textures','gpu-draws')
+
+
+def summarize(events):
+    groups={}
+    for row in events:
+        if row['kind'] in PHASES+COUNTS:
+            groups.setdefault((row['view'],row['operation']),[]).append(row)
+    frames=[];incomplete=[]
+    for (output,frame),rows in sorted(groups.items()):
+        if output!=0 or frame<=0:raise ValueError('invalid GPU frame identity')
+        kinds=[r['kind'] for r in rows]
+        if len(kinds)!=len(set(kinds)):raise ValueError('duplicate GPU frame observation')
+        phases=[r for r in rows if r['kind'] in PHASES]
+        if [r['kind'] for r in phases]!=list(PHASES) or not all(k in kinds for k in COUNTS):
+            incomplete.append(dict(output=output,frame=frame,phases=kinds));continue
+        ns=[r['guest_ns'] for r in phases]
+        if ns!=sorted(ns):raise ValueError('GPU compositor CPU clock regressed')
+        counts={r['kind']:r['detail'] for r in rows if r['kind'] in COUNTS}
+        if counts['gpu-draws']<=0 or any(v<0 for v in counts.values()):raise ValueError('invalid GPU draw counters')
+        if phases[-1]['detail']<=0:raise ValueError('invalid GPU presentation stamp')
+        frames.append(dict(output=output,frame=frame,capture_ns=ns[1]-ns[0],encode_upload_ns=ns[2]-ns[1],
+            retirement_observation_ns=ns[3]-ns[2],total_ns=ns[3]-ns[0],observed_begun_ns=ns[3],
+            gpu_stamp=phases[-1]['detail'],upload_bytes=counts['gpu-upload-bytes'],textures=counts['gpu-textures'],
+            draws=counts['gpu-draws'],diagnostic_readback=bool(phases[0]['detail'])))
+    intervals=[];gpu_deltas=[];missing=0
+    for a,b in zip(frames,frames[1:]):
+        if b['gpu_stamp']<=a['gpu_stamp'] or b['observed_begun_ns']<a['observed_begun_ns']:
+            raise ValueError('GPU presentation clock regressed')
+        if b['frame']!=a['frame']+1:missing+=b['frame']-a['frame']-1;continue
+        intervals.append(b['observed_begun_ns']-a['observed_begun_ns']);gpu_deltas.append(b['gpu_stamp']-a['gpu_stamp'])
+    output={k:distribution([f[k] for f in frames]) for k in ('capture_ns','encode_upload_ns','retirement_observation_ns','total_ns','upload_bytes')}
+    output.update(observed_interval_ns=distribution(intervals),gpu_delta_ticks=distribution(gpu_deltas),missing_frames=missing,
+                  uploaded_bytes=sum(f['upload_bytes'] for f in frames),zero_upload_frames=sum(f['upload_bytes']==0 for f in frames))
+    return dict(scope='GPU composition: CPU capture/encoding and observed retirement including scheduling and display wait; not GPU execution time or a 60 fps acceptance.',
+                backend='nvk',outputs={'0':output},frames=frames,incomplete=incomplete)
+
+
+def snapshot_descriptor(serial,events):
+    prefix='AluminOS: browser-native gpu-capture '
+    records=[line for line in serial.splitlines() if line.startswith(prefix)]
+    if len(records)!=1:raise ValueError('ambiguous GPU startup snapshot')
+    m=re.fullmatch(re.escape(prefix)+r'frame=([1-9][0-9]*) virtual=(0x[0-9a-f]+) width=([0-9]+) height=([0-9]+) pitch=([0-9]+) bytes=([0-9]+) hash=([0-9a-f]{16})',records[0])
+    if not m:raise ValueError('invalid GPU startup snapshot')
+    frame=int(m[1]);address=int(m[2],16);width,height,pitch,size=map(int,m.group(3,4,5,6))
+    if not (0<width<=8192 and 0<height<=8192 and pitch==width*4 and size==pitch*height
+            and 0xffff800000000000<=address<2**64-size):raise ValueError('invalid GPU startup snapshot extent')
+    proofs=[line for line in serial.splitlines() if line.startswith('AluminOS: browser-native gpu-scanout ')]
+    if proofs!=[f'AluminOS: browser-native gpu-scanout shell=2 pixels={width*height} verified=1']:
+        raise ValueError('snapshot lacks full pixel comparison')
+    completed=[f for f in summarize(events)['frames'] if f['frame']==frame and f['diagnostic_readback']]
+    if len(completed)!=1:raise ValueError('snapshot lacks completed GPU frame')
+    return dict(virtual=address,width=width,height=height,pitch=pitch,bytes=size,frame=frame,fnv1a64=m[7],format='BGRA8',
+                scope='Immutable diagnostic readback of a completed startup GPU scanout, compared in guest against CPU scene oracle; not current screen or physical monitor capture')
+
+
+def verify_snapshot(data,descriptor):
+    if len(data)!=descriptor['bytes']:raise ValueError('short GPU snapshot')
+    h=0xcbf29ce484222325
+    for b in data:h=((h^b)*0x100000001b3)&0xffffffffffffffff
+    if f'{h:016x}'!=descriptor['fnv1a64']:raise ValueError('GPU snapshot hash mismatch')
+
+
+def capture_arguments(descriptor,filename):
+    # QMP memsave accepts a signed int64; preserve the high-half x86 address
+    # bits when the target debug memory reader converts it back to an address.
+    return dict(val=descriptor['virtual']-(1<<64),size=descriptor['bytes'],filename=filename,**{'cpu-index':0})
