@@ -916,7 +916,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                     let staging=alloc::vec::Vec::new();
                     retained_outputs.push(RetainedOutput {commands,surface,extents,
                         contexts:[0xc2000000+window,0xc2000000+window+256],window,
-                        current:0,serial:0,stamp:presentations[i][0],failed:false,staging,
+                        current:0,serial:0,stamp:presentations[i][0],failed:false,pending:None,staging,
                         _handles:(channel,context,memory)});
                 }
                 let copy=RetainedCopy::prepare(device,host,domain,frames,&mut queues,&mut tx_head,&mut tail,&mut sequence,
@@ -953,7 +953,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                         let mut output=ScanoutDisplay {
                             commands,notifier:&mut display_notifier,surface,extents,
                             contexts:[0xc2000000+*window,0xc2000000+*window+256],
-                            notify_context,window:*window,current:1,serial:0,stamp:previous,failed:false,copy:None,
+                            notify_context,window:*window,current:1,serial:0,stamp:previous,failed:false,pending:None,copy:None,
                             staging:alloc::vec![0;surface.bytes],
                         };
                         let mut frame=aluminos_scene::Frame::new_with_format(surface.width,surface.height,
@@ -1852,8 +1852,14 @@ struct ScanoutDisplay<'a,'b,'d,'h,'p> {
     serial:u64,
     stamp:u64,
     failed:bool,
+    pending:Option<PendingScanout>,
     staging:alloc::vec::Vec<u8>,
     copy:Option<&'a mut RetainedCopy>,
+}
+#[cfg(not(test))]
+enum PendingScanout {
+    Copy {next:usize},
+    Flip {next:usize,offset:u32,begun:bool,completion:crate::nvidia_ce::ValueCompletion},
 }
 #[cfg(not(test))]
 impl ScanoutDisplay<'_,'_,'_,'_,'_> {
@@ -1876,15 +1882,23 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
             }
         }
     }
-    fn commit(&mut self)->Result<(),Error> {
-        use aluminos_acpi::host::{Host,HostError};
-        if self.failed {return Err(HostError::Denied.into());}
-        // A failed upload/flip can leave ownership uncertain. Never overwrite
-        // another surface until recovery has established a fresh session.
+    fn begin_commit(&mut self)->Result<(),Error> {
+        use aluminos_acpi::host::HostError;
+        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
         self.failed=true;
         let next=self.current^1;
-        if let Some(copy)=self.copy.as_deref_mut() {copy.upload(self.extents[next])?;}
-        else {upload_scanout_vram(self.commands.device,self.extents[next],&self.staging)?;aluminos_display::record_copy(self.surface.bytes as u64);}
+        if let Some(copy)=self.copy.as_deref_mut() {
+            copy.begin_upload(self.extents[next])?;
+            self.pending=Some(PendingScanout::Copy {next});
+            self.failed=false;Ok(())
+        } else {
+            upload_scanout_vram(self.commands.device,self.extents[next],&self.staging)?;
+            aluminos_display::record_copy(self.surface.bytes as u64);
+            self.submit_flip(next)
+        }
+    }
+    fn submit_flip(&mut self,next:usize)->Result<(),Error> {
+        use aluminos_acpi::host::{Host,HostError};
         if let Some(copy)=self.copy.as_deref() {
             for (i,ns) in copy.timings.iter().enumerate() {self.observe(30+i as u64,*ns);}
         }
@@ -1897,42 +1911,52 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
         self.commands.submit(&crate::nvidia_display::present_window(self.surface,self.contexts[next],
             self.notify_context,offset,self.window).map_err(Error::DisplayCaps)?)?;
         self.observe(28,0);
-        crate::nvidia_display::drain(||crate::nvidia_display::presentation_progress(
-            read_display_notifier(self.notifier,offset as usize)?).map_err(|_|HostError::Invalid),
-            ||self.commands.host.now_ns(),4,2_000_000_000,20_000_000)
-            .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;
-        crate::nvidia_display::drain(||Ok::<u32,HostError>(if read_display_notifier(self.notifier,offset as usize+12)?!=0 {4} else {0}),
-            ||self.commands.host.now_ns(),4,1_000_000_000,10_000_000)
-            .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;
-        let stamp=u64::from(read_display_notifier(self.notifier,offset as usize+8)?)
-            |(u64::from(read_display_notifier(self.notifier,offset as usize+12)?)<<32);
-        if stamp<=self.stamp {return Err(HostError::Invalid.into());}
-        self.observe(29,stamp);
-        self.stamp=stamp;self.current=next;self.serial+=1;self.failed=false;
-        Ok(())
+        self.pending=Some(PendingScanout::Flip {next,offset,begun:false,
+            completion:crate::nvidia_ce::ValueCompletion::new(4,self.commands.host.now_ns(),2_000_000_000,20_000_000)});
+        self.failed=false;Ok(())
     }
-}
-#[cfg(not(test))]
-impl aluminos_display::Display for ScanoutDisplay<'_,'_,'_,'_,'_> {
-    fn info(&self)->aluminos_display::DisplayInfo {
-        aluminos_display::DisplayInfo::packed_rgba(self.surface.width,self.surface.height).expect("validated surface")
+    /// Advance one bounded observation; no device-completion spin loop here.
+    /// Pending owns both the inactive VRAM surface and any CE staging reads.
+    fn poll_commit(&mut self)->Result<bool,Error> {
+        use aluminos_acpi::host::{Host,HostError};
+        if self.failed {return Err(HostError::Denied.into());}
+        let pending=self.pending.take().ok_or(HostError::Invalid)?;
+        self.failed=true;
+        match pending {
+            PendingScanout::Copy {next}=>{
+                if self.copy.as_deref_mut().ok_or(HostError::Invalid)?.poll_upload()? {
+                    self.submit_flip(next)?;
+                } else {self.pending=Some(PendingScanout::Copy {next});self.failed=false;}
+                Ok(false)
+            },
+            PendingScanout::Flip {next,offset,mut begun,mut completion}=>{
+                if !begun {
+                    let value=crate::nvidia_display::presentation_progress(
+                        read_display_notifier(self.notifier,offset as usize)?).map_err(Error::DisplayCaps)?;
+                    if !completion.poll(value,self.commands.host.now_ns()).map_err(|_|HostError::Internal)? {
+                        self.pending=Some(PendingScanout::Flip {next,offset,begun,completion});self.failed=false;return Ok(false);
+                    }
+                    begun=true;
+                    completion=crate::nvidia_ce::ValueCompletion::new(1,self.commands.host.now_ns(),1_000_000_000,10_000_000);
+                }
+                let high=read_display_notifier(self.notifier,offset as usize+12)?;
+                if !completion.poll(u32::from(high!=0),self.commands.host.now_ns()).map_err(|_|HostError::Internal)? {
+                    self.pending=Some(PendingScanout::Flip {next,offset,begun,completion});self.failed=false;return Ok(false);
+                }
+                let stamp=u64::from(read_display_notifier(self.notifier,offset as usize+8)?)|(u64::from(high)<<32);
+                if stamp<=self.stamp {return Err(HostError::Invalid.into());}
+                self.observe(29,stamp);
+                self.stamp=stamp;self.current=next;self.serial+=1;self.failed=false;
+                Ok(true)
+            },
+        }
     }
-    fn cache_policy(&self)->aluminos_display::CachePolicy {aluminos_display::CachePolicy::WriteBack}
-    fn present(&mut self,frame:&aluminos_scene::Frame)->Result<(),aluminos_display::Error> {
-        #[cfg(feature="test-browser")]
-        self.observe(25,crate::ux_trace::frame_revision());
-        if let Some(copy)=self.copy.as_deref_mut() {let surface=self.surface;copy.stage(|bytes|surface.stage_frame(bytes,frame))?;}
-        else {self.surface.stage_frame(&mut self.staging,frame)?;}
-        self.observe(26,0);
-        self.describe_source();
-        self.commit().map_err(|_|aluminos_display::Error::Device)
-    }
-    fn present_image(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
+    fn begin_image(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
         ->Result<aluminos_display::Presentation,aluminos_display::Error> {
-        let info=self.info();
+        let info=aluminos_display::Display::info(self);
         if image.width()<info.width() || image.height()<info.height()
             || damage.iter().any(|r|!r.valid(info.width(),info.height())) {return Err(aluminos_display::Error::InvalidFrame);}
-        if self.failed {return Err(aluminos_display::Error::Device);}
+        if self.failed || self.pending.is_some() {return Err(aluminos_display::Error::Device);}
         if damage.is_empty() {return Ok(aluminos_display::Presentation {copied_bytes:0});}
         // Full inactive surface for now. The retained path stages directly in
         // owned DMA memory; the finite probe preserves its PRAMIN oracle.
@@ -1943,8 +1967,39 @@ impl aluminos_display::Display for ScanoutDisplay<'_,'_,'_,'_,'_> {
         } else {self.surface.stage_image(&mut self.staging,&image)?};
         self.observe(26,0);
         self.describe_source();
-        self.commit().map_err(|_|aluminos_display::Error::Device)?;
+        self.begin_commit().map_err(|_|aluminos_display::Error::Device)?;
         if self.copy.is_none() {result.copied_bytes+=self.surface.bytes as u64;}
+        Ok(result)
+    }
+    fn commit(&mut self)->Result<(),Error> {
+        self.begin_commit()?;
+        while !self.poll_commit()? {core::hint::spin_loop();}
+        Ok(())
+    }
+
+}
+#[cfg(not(test))]
+impl aluminos_display::Display for ScanoutDisplay<'_,'_,'_,'_,'_> {
+    fn info(&self)->aluminos_display::DisplayInfo {
+        aluminos_display::DisplayInfo::packed_rgba(self.surface.width,self.surface.height).expect("validated surface")
+    }
+    fn cache_policy(&self)->aluminos_display::CachePolicy {aluminos_display::CachePolicy::WriteBack}
+    fn present(&mut self,frame:&aluminos_scene::Frame)->Result<(),aluminos_display::Error> {
+        if self.failed || self.pending.is_some() {return Err(aluminos_display::Error::Device);}
+        #[cfg(feature="test-browser")]
+        self.observe(25,crate::ux_trace::frame_revision());
+        if let Some(copy)=self.copy.as_deref_mut() {let surface=self.surface;copy.stage(|bytes|surface.stage_frame(bytes,frame))?;}
+        else {self.surface.stage_frame(&mut self.staging,frame)?;}
+        self.observe(26,0);
+        self.describe_source();
+        self.commit().map_err(|_|aluminos_display::Error::Device)
+    }
+    fn present_image(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
+        ->Result<aluminos_display::Presentation,aluminos_display::Error> {
+        let result=self.begin_image(image,damage)?;
+        if !damage.is_empty() {
+            while !self.poll_commit().map_err(|_|aluminos_display::Error::Device)? {core::hint::spin_loop();}
+        }
         Ok(result)
     }
 }
@@ -1956,7 +2011,7 @@ struct RetainedOutput {
     commands:DisplayCommands<'static,'static,'static,'static>,
     surface:crate::nvidia_display::Surface,
     extents:[(u64,u64);2],contexts:[u32;2],window:u32,
-    current:usize,serial:u64,stamp:u64,failed:bool,staging:alloc::vec::Vec<u8>,
+    current:usize,serial:u64,stamp:u64,failed:bool,pending:Option<PendingScanout>,staging:alloc::vec::Vec<u8>,
     _handles:(u32,u32,u32),
 }
 /// One in-flight CE transfer. All published backing remains owned on error.
@@ -1967,8 +2022,13 @@ struct RetainedCopy {
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer, data:Option<RetainedBuffer>, readback:Option<RetainedBuffer>,
     _methods:RetainedBuffer,_tables:RetainedBuffer,
-    instance:u64,token:u32,class_engine:u32,put:u32,serial:u32,failed:bool,verified:u32,total_ns:u64,max_ns:u64,timings:[u64;4],
+    instance:u64,token:u32,class_engine:u32,put:u32,serial:u32,failed:bool,verified:u32,total_ns:u64,max_ns:u64,timings:[u64;4],pending:Option<PendingCopy>,
     surface:crate::nvidia_display::Surface,extents:[(u64,u64);2],
+}
+#[cfg(not(test))]
+struct PendingCopy {
+    start:u64,submitted:u64,fenced:Option<u64>,next:u32,serial:u32,verify:bool,
+    completion:crate::nvidia_ce::ValueCompletion,
 }
 #[cfg(not(test))]
 impl RetainedCopy {
@@ -2032,7 +2092,7 @@ impl RetainedCopy {
         if u32::from_le_bytes(reply[104..108].try_into().unwrap())!=0xc7b5 {return Err(HostError::Invalid.into());}
         call!(wire::rm_control(*sequence,client,group,0xa06c0101,&[1,0,0]));
         Ok(Self {device,host,commands,data:Some(data),readback:Some(readback),_methods:methods,_tables:tables,
-            instance,token,class_engine,put:0,serial:0,failed:false,verified:0,total_ns:0,max_ns:0,timings:[0;4],surface,extents})
+            instance,token,class_engine,put:0,serial:0,failed:false,verified:0,total_ns:0,max_ns:0,timings:[0;4],pending:None,surface,extents})
     }
     fn userd(&self,offset:usize,write:Option<u32>)->Result<u32,Error> {
         let mut bus=self.device.bar_window(0,0x1000,4096)?;let saved=bus.read32(0x700)?;
@@ -2046,7 +2106,7 @@ impl RetainedCopy {
         result
     }
     fn stage<T>(&mut self,fill:impl FnOnce(&mut [u8])->Result<T,aluminos_display::Error>)->Result<T,aluminos_display::Error> {
-        if self.failed {return Err(aluminos_display::Error::Device);}
+        if self.failed || self.pending.is_some() {return Err(aluminos_display::Error::Device);}
         // SAFETY: initial empty channel or previous fence + empty GPFIFO.
         // Staging publishes no commands; this allocation cannot be read again
         // until upload rings the doorbell after this CPU borrow has ended.
@@ -2054,11 +2114,11 @@ impl RetainedCopy {
         let result=fill(&mut cpu.as_bytes_mut()[..self.surface.bytes]);
         self.data=Some(cpu.publish());result
     }
-    fn upload(&mut self,extent:(u64,u64))->Result<(),Error> {
+    fn begin_upload(&mut self,extent:(u64,u64))->Result<(),Error> {
         use aluminos_acpi::host::{Host,HostError};
         use crate::nvidia_ce as ce;
         let start=self.host.now_ns();
-        if self.failed {return Err(HostError::Invalid.into());}
+        if self.failed || self.pending.is_some() {return Err(HostError::Invalid.into());}
         let frame=self.extents.iter().position(|&e|e==extent).ok_or(HostError::Invalid)?;
         self.failed=true;
         let serial=self.serial.checked_add(1).ok_or(HostError::Invalid)?;
@@ -2086,12 +2146,33 @@ impl RetainedCopy {
         if self.userd(0x8c,Some(next))?!=next {return Err(HostError::Mapping.into());}
         let mut doorbell=self.device.bar_window(0,0xbb0000,4096)?;doorbell.write32(0x90,self.token)?;drop(doorbell);
         let submitted=self.host.now_ns();
-        ce::wait_value(||read_display_notifier(&self.commands,8192),||self.host.now_ns(),serial,2_000_000_000,10_000_000)
-            .map_err(|_|HostError::Internal)?;
-        let fenced=self.host.now_ns();
-        ce::wait_value(||self.userd(0x88,None),||self.host.now_ns(),next,2_000_000_000,10_000_000)
-            .map_err(|_|HostError::Internal)?;
+        self.pending=Some(PendingCopy {start,submitted,fenced:None,next,serial,verify,
+            completion:ce::ValueCompletion::new(serial,submitted,2_000_000_000,10_000_000)});
+        self.failed=false;Ok(())
+    }
+    fn poll_upload(&mut self)->Result<bool,Error> {
+        use aluminos_acpi::host::{Host,HostError};
+        if self.failed {return Err(HostError::Denied.into());}
+        let Some(mut pending)=self.pending.take() else {return Err(HostError::Invalid.into());};
+        // Every error poisons the channel. Its backing remains retained, and
+        // neither a new submission nor a CPU staging borrow can reuse it.
+        self.failed=true;
+        if pending.fenced.is_none() {
+            let value=read_display_notifier(&self.commands,8192)?;
+            let now=self.host.now_ns();
+            if !pending.completion.poll(value,now).map_err(|_|HostError::Internal)? {
+                self.pending=Some(pending);self.failed=false;return Ok(false);
+            }
+            pending.fenced=Some(now);
+            pending.completion=crate::nvidia_ce::ValueCompletion::new(pending.next,now,2_000_000_000,10_000_000);
+        }
+        let get=self.userd(0x88,None)?;
         let drained=self.host.now_ns();
+        if !pending.completion.poll(get,drained).map_err(|_|HostError::Internal)? {
+            self.pending=Some(pending);self.failed=false;return Ok(false);
+        }
+        let PendingCopy {start,submitted,fenced,next,serial,verify,..}=pending;
+        let fenced=fenced.ok_or(HostError::Internal)?;
         if verify {
             // SAFETY: matching completion follows VRAM->RAM and system flush;
             // no further operation can access readback until next submission.
@@ -2108,8 +2189,10 @@ impl RetainedCopy {
         let elapsed=end.checked_sub(start).ok_or(HostError::Internal)?;
         self.timings=[submitted-start,fenced-submitted,drained-fenced,end-drained];
         self.total_ns+=elapsed;self.max_ns=self.max_ns.max(elapsed);
-        self.put=next;self.serial=serial;self.failed=false;Ok(())
+        self.put=next;self.serial=serial;self.failed=false;Ok(true)
     }
+
+
 }
 
 /// Retained firmware queue ownership also covers bounded performance requests.
@@ -2185,11 +2268,11 @@ impl RetainedDisplay {
         let mut view=ScanoutDisplay {commands:&mut output.commands,notifier:&mut self.notifier,
             surface:output.surface,extents:output.extents,contexts:output.contexts,
             notify_context:self.notify_context,window:output.window,current:output.current,
-            serial:output.serial,stamp:output.stamp,failed:output.failed,copy:Some(&mut self.copy),staging:core::mem::take(&mut output.staging)};
+            serial:output.serial,stamp:output.stamp,failed:output.failed,pending:output.pending.take(),copy:Some(&mut self.copy),staging:core::mem::take(&mut output.staging)};
         output.failed=true;
         let result=run(&mut view);
         output.current=view.current;output.serial=view.serial;output.stamp=view.stamp;
-        output.failed=view.failed;output.staging=view.staging;
+        output.failed=view.failed;output.pending=view.pending;output.staging=view.staging;
         result
     }
 }
@@ -2208,7 +2291,15 @@ impl aluminos_display::Display for RetainedDisplay {
     fn present_image(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
         ->Result<aluminos_display::Presentation,aluminos_display::Error> {
         if !damage.is_empty() {self.control.active(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)?;}
-        let result=self.primary(|view|aluminos_display::Display::present_image(view,image,damage))?;
+        let result=self.primary(|view|view.begin_image(image,damage))?;
+        if !damage.is_empty() {
+            // The pending transfer lives in the retained output, not in a
+            // borrowed view or stack-only wait. The synchronous API continues
+            // to return only after completion; scheduler integration comes next.
+            while !self.primary(|view|view.poll_commit()).map_err(|_|aluminos_display::Error::Device)? {
+                core::hint::spin_loop();
+            }
+        }
         self.control.finish(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)?;
         Ok(result)
     }

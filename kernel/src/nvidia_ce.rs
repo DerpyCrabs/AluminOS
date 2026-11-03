@@ -103,3 +103,29 @@ pub fn wait_value<E>(mut read:impl FnMut()->Result<u32,E>,mut now:impl FnMut()->
     }
     Err(CompletionError::Timeout {fence,polls:max_polls,elapsed_ns})
 }
+
+/// A bounded equality observation that can survive a scheduler return. One
+/// poll reads no hardware itself and never spins. A terminal result is sticky.
+#[derive(Debug)]
+pub struct ValueCompletion {
+    expected:u32, start:u64, previous:u64, timeout:u64, remaining:u32,
+    terminal:bool,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PollError {Clock,Timeout,Terminal}
+impl ValueCompletion {
+    pub fn new(expected:u32,now:u64,timeout:u64,budget:u32)->Self {
+        Self {expected,start:now,previous:now,timeout,remaining:budget,terminal:false}
+    }
+    pub fn poll(&mut self,value:u32,now:u64)->Result<bool,PollError> {
+        if self.terminal {return Err(PollError::Terminal);}
+        self.terminal=true;
+        if now<self.previous {return Err(PollError::Clock);}
+        self.previous=now;
+        if self.remaining==0 {return Err(PollError::Timeout);}
+        self.remaining-=1;
+        if value==self.expected {return Ok(true);}
+        if now-self.start>=self.timeout || self.remaining==0 {return Err(PollError::Timeout);}
+        self.terminal=false;Ok(false)
+    }
+}

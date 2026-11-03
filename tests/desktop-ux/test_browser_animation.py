@@ -71,6 +71,21 @@ assert.equal(marks.filter(x=>x==='aluminos.peer.stopped').length,1);
                 a.stop(Qmp(),interaction,lambda:'')
         self.assertEqual(len(calls),2)
 
+    def test_navigation_keeps_a_bounded_observation_ring_complete(self):
+        from collections import deque
+        ring=deque(maxlen=4);observed=[];sequence=0
+        class Qmp:
+            def call(self,name,packet):
+                nonlocal sequence
+                sequence+=1;ring.append(sequence)
+        def collect():
+            observed.extend(ring);ring.clear()
+        with patch.object(a.time,'sleep'):
+            a.navigate(Qmp(),collect)
+        collect()
+        self.assertGreater(sequence,ring.maxlen)
+        self.assertEqual(observed,list(range(1,sequence+1)))
+
     def rows(self):
         return [dict(sequence=i+1,guest_ns=i*100,kind='user-mark' if i%2==0 else 'content-presented',view=1,operation=a.PULSE if i%2==0 else i,detail=0) for i in range(40)]
     def test_execution_and_publication_are_both_required_across_interval(self):

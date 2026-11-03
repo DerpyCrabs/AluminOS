@@ -19,9 +19,10 @@ def navigation_packets():
     return packets
 
 
-def navigate(qmp):
+def navigate(qmp,collect=lambda:None):
     for packet in navigation_packets():
         qmp.call('input-send-event',{'events':packet})
+        collect()
         time.sleep(.02)
 
 
@@ -33,7 +34,7 @@ def stop_packets(interaction):
             [{'type':'key','data':{'down':down,'key':{'type':'qcode','data':'f7'}}} for down in (True,False)]]
 
 
-def stop(qmp,interaction,serial):
+def stop(qmp,interaction,serial,collect=lambda:None):
     # Separate virtio devices do not provide a global host event order. Wait
     # for the ordinary page click to finish before sending the keyboard event.
     offset=len(serial())
@@ -47,6 +48,7 @@ def stop(qmp,interaction,serial):
              r', button: 1, buttons: 0,.*?result=Ok\(Completed\)')
     deadline=time.monotonic()+10
     while not re.search(pattern,serial()[offset:]):
+        collect()
         if time.monotonic()>=deadline:raise ValueError('page focus click was not acknowledged')
         time.sleep(.02)
     qmp.call('input-send-event',{'events':packets[-1]})

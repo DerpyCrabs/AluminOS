@@ -141,3 +141,30 @@ fn nvidia_ce_rect_rejects_overlap_truncation_and_invalid_extents() {
     }
     assert!(ce::copy_rect(0xc6b5,valid,None).is_err());
 }
+
+#[test]
+fn nvidia_ce_completion_can_suspend_without_restarting_its_deadline() {
+    use ce::{ValueCompletion,PollError};
+    let mut wait=ValueCompletion::new(8,10,100,4);
+    assert_eq!(wait.poll(7,11),Ok(false));
+    assert_eq!(wait.poll(0,80),Ok(false));
+    assert_eq!(wait.poll(8,109),Ok(true));
+    assert_eq!(wait.poll(8,110),Err(PollError::Terminal));
+    let mut wait=ValueCompletion::new(8,10,100,4);
+    assert_eq!(wait.poll(0,60),Ok(false));
+    assert_eq!(wait.poll(0,110),Err(PollError::Timeout));
+    assert_eq!(wait.poll(8,111),Err(PollError::Terminal));
+    let mut wait=ValueCompletion::new(8,10,100,3);
+    assert_eq!(wait.poll(0,10),Ok(false));
+    assert_eq!(wait.poll(0,10),Ok(false));
+    assert_eq!(wait.poll(0,10),Err(PollError::Timeout));
+    let mut wait=ValueCompletion::new(8,10,100,3);
+    assert_eq!(wait.poll(0,20),Ok(false));
+    assert_eq!(wait.poll(8,19),Err(PollError::Clock));
+    assert_eq!(wait.poll(8,21),Err(PollError::Terminal));
+    assert_eq!(ValueCompletion::new(0,0,1,0).poll(0,0),Err(PollError::Timeout));
+    // Ring positions can wrap to zero: equality, never numerical ordering.
+    let mut wait=ValueCompletion::new(0,0,100,3);
+    assert_eq!(wait.poll(511,1),Ok(false));
+    assert_eq!(wait.poll(0,2),Ok(true));
+}

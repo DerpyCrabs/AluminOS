@@ -972,3 +972,44 @@ Reproduce with `ALUMINOS_VFIO_BROWSER_ANIMATION=1`,
 `--timeout 180`. Raw traces, source captures and separate browser/scanout timing
 summaries remain in the ignored report archive. Physical output on both monitors
 was separately confirmed by the user; the secondary remains static in this test.
+
+CE upload and window presentation now retain their in-flight state across
+bounded completion polls. Staging cannot be borrowed until both the matching CE
+fence and empty GPFIFO have been observed. The front surface/serial advance only
+after BEGUN and a newer published timestamp; errors poison the affected owner
+and retain DMA backing. The synchronous Display adapter drives these polls, so
+UI waits are not yet released. Display-command consumption and firmware-control
+waits also remain synchronous. This is an ownership boundary for the next
+scheduler integration, not a claimed FPS improvement or completed async API.
+
+Build: `spark-2/run.25mmXCKu`; host tests: `mind/run.VtYjx5yJ`. Executable tests
+exercise the actual staging/upload and scanout-poll methods with delayed fence,
+GET and notifier observations, failure retention, stale timestamps, clock
+regression and bounded waits. The initial hardware attempt `mind/run.1c9Gs7Ii`
+failed its final source capture during a periodic UI update after the animation
+had acknowledged stop. Its retained offline interval analysis has 213 browser
+publications and 33.333 ms p99 overall intervals; the run is still failed.
+`mind/run.rIH8ITNG` failed before interaction: the server served the owned page,
+but no workload rAF mark appeared. Its cause remains unproven. Capture now
+retains bounded pause/resume attempts and accepts only a completed source;
+malformed source evidence is never retried as an in-flight frame. A source
+snapshot is also retained before reporting a workload failure when possible.
+
+`mind/run.uoIt6KyU` obtained a completed source and a complete measured motion
+interval, but failed full-trace acceptance: 708 sequences were lost during
+ordinary URL typing before interaction. Trace collection now continues between
+navigation input packets and during page-focus acknowledgement waits. A bounded
+ring regression checks that navigation cannot silently discard observations.
+No trace-completeness requirement was weakened. The failed capture, navigation
+and observation runs remain available in their original report directories.
+
+The final repeat `mind/run.SDpb4A0d` passed both 180 s cycles on that image;
+final host suite `mind/run.ZsxjGn08` passed. Both 30 s interaction intervals
+contain 3600 host samples without missed periods, complete traces, acknowledged
+animation stop and completed source captures. Active presentations were
+1513/1502, p99 33.333 ms in both. Browser publications were 216/226, with p99
+433.323/366.670 ms and maxima 717.265/649.974 ms. Stable 60 FPS remains unmet.
+The source image shows the real shell and controlled HTTPS document; its small
+red viewport marker is part of the fixture. Both captures completed on the
+first pause; the retry path is covered by executable host tests. Raw data is in
+`target/remote-evidence/mind/run.SDpb4A0d/logs/run-1793678335628365909-200812/`.

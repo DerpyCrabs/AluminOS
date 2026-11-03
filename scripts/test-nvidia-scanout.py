@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Execute the production scanout poll across independently delayed completions."""
+from pathlib import Path
+import subprocess
+import tempfile
+root=Path(__file__).resolve().parents[1]
+source=(root/'kernel/src/nvidia_probe.rs').read_text()
+pending=source[source.index('enum PendingScanout {'):source.index('#[cfg(not(test))]\nimpl ScanoutDisplay')]
+start=source.index('    fn poll_commit(')
+poll=source[start:source.index('    fn begin_image(',start)]
+display=(root/'kernel/src/nvidia_display.rs').read_text()
+a=display.index('pub fn presentation_progress(')
+progress=display[a:display.index('\n}',a)+2]
+fixture=r'''
+#![allow(dead_code)]
+use std::cell::{Cell,RefCell};
+mod aluminos_acpi {pub mod host {
+ #[derive(Debug)] pub enum HostError {Denied,Invalid,Internal}
+ pub trait Host {fn now_ns(&self)->u64;}
+}}
+#[path="'''+str(root/'kernel/src/nvidia_ce.rs')+r'''"] mod nvidia_ce;
+mod nvidia_display {#[derive(Debug)] pub enum Error {Resources}
+'''+progress+r'''
+}
+#[derive(Debug)] enum Error {Host,DisplayCaps(nvidia_display::Error)}
+impl From<aluminos_acpi::host::HostError> for Error {fn from(_:aluminos_acpi::host::HostError)->Self{Self::Host}}
+struct Host(Cell<u64>);
+impl aluminos_acpi::host::Host for Host {fn now_ns(&self)->u64{self.0.get()}}
+struct Commands {host:Host}
+struct Copy {complete:bool,fail:bool}
+impl Copy {fn poll_upload(&mut self)->Result<bool,Error>{if self.fail {Err(Error::Host)}else{Ok(self.complete)}}}
+struct Notifier {words:[u32;4],reads:Cell<u32>}
+fn read_display_notifier(n:&Notifier,offset:usize)->Result<u32,Error>{n.reads.set(n.reads.get()+1);Ok(n.words[(offset-1024)/4])}
+'''+pending+r'''
+struct ScanoutDisplay {
+ pending:Option<PendingScanout>,failed:bool,copy:Option<Box<Copy>>,commands:Commands,
+ notifier:&'static mut Notifier,stamp:u64,current:usize,serial:u64,observed:RefCell<Vec<(u64,u64)>>,submits:u32,
+}
+impl ScanoutDisplay {
+ fn observe(&self,kind:u64,value:u64){self.observed.borrow_mut().push((kind,value));}
+ fn submit_flip(&mut self,next:usize)->Result<(),Error>{
+  self.submits+=1;self.failed=false;
+  self.pending=Some(PendingScanout::Flip{next,offset:1024,begun:false,
+   completion:nvidia_ce::ValueCompletion::new(4,self.commands.host.0.get(),100,4)});Ok(())
+ }
+'''+poll+r'''
+}
+fn fresh()->ScanoutDisplay {ScanoutDisplay {
+ pending:Some(PendingScanout::Copy{next:1}),failed:false,copy:Some(Box::new(Copy{complete:false,fail:false})),
+ commands:Commands{host:Host(Cell::new(10))},notifier:Box::leak(Box::new(Notifier{words:[0;4],reads:Cell::new(0)})),
+ stamp:1<<32,current:0,serial:7,observed:RefCell::new(vec![]),submits:0,
+}}
+fn unchanged(d:&ScanoutDisplay){assert_eq!((d.current,d.serial,d.stamp),(0,7,1<<32));assert!(d.observed.borrow().is_empty());}
+fn main(){
+ let mut d=fresh();assert!(!d.poll_commit().unwrap());unchanged(&d);
+ assert_eq!(d.submits,0);assert_eq!(d.notifier.reads.get(),0);
+ d.copy.as_mut().unwrap().complete=true;
+ assert!(!d.poll_commit().unwrap());assert_eq!(d.submits,1);unchanged(&d);
+ assert!(!d.poll_commit().unwrap());assert_eq!(d.notifier.reads.get(),1);unchanged(&d);
+ d.notifier.words[0]=1<<30;d.notifier.words[2]=5;
+ assert!(!d.poll_commit().unwrap());unchanged(&d); // BEGUN without a published stamp is not completion.
+ d.notifier.words[3]=1;assert!(d.poll_commit().unwrap());
+ assert_eq!((d.current,d.serial,d.stamp),(1,8,(1<<32)+5));
+ assert_eq!(*d.observed.borrow(),[(29,(1<<32)+5)]);assert!(d.pending.is_none());
+ assert!(d.poll_commit().is_err());assert_eq!(d.observed.borrow().len(),1);
+ for fault in 0..4 {
+  let mut d=fresh();d.copy.as_mut().unwrap().complete=true;assert!(!d.poll_commit().unwrap());
+  match fault {
+   0=>d.notifier.words=[2<<30,0,5,1], // FINISHED is invalid for this window.
+   1=>d.notifier.words=[1<<30,0,0,1], // A stale timestamp cannot advance the front.
+   2=>d.commands.host.0.set(110),
+   _=>d.commands.host.0.set(9),
+  }
+  assert!(d.poll_commit().is_err());assert!(d.failed);unchanged(&d);
+  assert!(d.poll_commit().is_err());
+ }
+ let mut d=fresh();d.copy.as_mut().unwrap().fail=true;
+ assert!(d.poll_commit().is_err());assert!(d.failed);assert_eq!(d.submits,0);unchanged(&d);
+}
+'''
+parent=root/'target/nvidia-scanout-tests';parent.mkdir(parents=True,exist_ok=True)
+out=Path(tempfile.mkdtemp(prefix='run-',dir=parent))
+src=out/'scanout.rs';src.write_text(fixture)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'scanout')],check=True)
+subprocess.run([str(out/'scanout')],check=True,cwd=out)

@@ -705,7 +705,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             if browser_animation:
                                 from browser_animation import navigate, pulses
                                 if not animation_navigated:
-                                    navigate(qmp);animation_navigated=True
+                                    navigate(qmp,trace.collect);animation_navigated=True
                                     continue
                                 if not pulses(trace.events):
                                     time.sleep(.01)
@@ -728,23 +728,30 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             drag_receipts.append({'sent_ns':now,'returned_ns':time.monotonic_ns(),'events':packet})
                         if browser_animation and drag.finished and not animation_stop_sent:
                             from browser_animation import stop as stop_animation
-                            stop_animation(qmp,drag.summary(),lambda:(directory/'serial.log').read_text());animation_stop_sent=True
+                            stop_animation(qmp,drag.summary(),lambda:(directory/'serial.log').read_text(),lambda:trace.collect(defer=True));animation_stop_sent=True
                     time.sleep(.002 if drag is not None and not drag.finished else .2)
-                if drag is None or not drag.finished: raise RuntimeError('Window drag did not complete')
-                (directory/'window-drag.json').write_text(json.dumps({'summary':drag.summary(),'receipts':drag_receipts},indent=2))
-                serial=(directory/'serial.log').read_text()
-                qmp.call('stop')
+                if drag is not None:
+                    (directory/'window-drag.json').write_text(json.dumps({'summary':drag.summary(),'receipts':drag_receipts},indent=2))
+                from scanout_samples import summarize
+                from scanout_capture import completed_source
+                def collect_capture():
+                    trace.collect(force=True)
+                    events=[json.loads(line) for line in (directory/'trace/events.jsonl').read_text().splitlines()]
+                    events.sort(key=lambda row:row['sequence'])
+                    return events
+                def record_capture(receipt):
+                    with (directory/'source-capture-attempts.jsonl').open('a') as stream:
+                        stream.write(json.dumps(receipt)+'\n')
+                events,descriptor=completed_source(qmp,collect_capture,record_capture)
                 if pinning is not None: verify_affinity(proc.pid,directory/'host-affinity-workload.json')
-                trace.collect(force=True)
-                from scanout_samples import summarize, source_descriptor
-                events=[json.loads(line) for line in (directory/'trace/events.jsonl').read_text().splitlines()]
-                events.sort(key=lambda row:row['sequence'])
+                serial=(directory/'serial.log').read_text()
+                qmp.call('pmemsave',{'val':descriptor['physical'],'size':descriptor['bytes'],'filename':str((directory/'scanout-source.bin').resolve())})
+                (directory/'scanout-source.json').write_text(json.dumps(descriptor,indent=2))
+                if drag is None or not drag.finished:
+                    raise RuntimeError('Browser animation never produced a pulse' if browser_animation and drag is None else 'Window drag did not complete')
                 if browser_animation:
                     from browser_animation import validate_stopped
                     validate_stopped(events)
-                descriptor=source_descriptor(events)
-                qmp.call('pmemsave',{'val':descriptor['physical'],'size':descriptor['bytes'],'filename':str((directory/'scanout-source.bin').resolve())})
-                (directory/'scanout-source.json').write_text(json.dumps(descriptor,indent=2))
                 from scanout_drag import inspect as inspect_drag
                 timing=summarize(events)
                 reads=[json.loads(line) for line in (directory/'trace/reads.jsonl').read_text().splitlines()]
