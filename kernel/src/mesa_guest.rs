@@ -107,10 +107,14 @@ pub(crate) fn run(scheduler: &'static NativeScheduler,
         for serial in 1..=514 {assert_eq!(gpu.render_completion().expect("Mesa GR completion"),serial);}
         gpu.qualify_render_memory().expect("Mesa native memory resources");
         gpu.qualify_render_views().expect("Mesa GPU VA aliases");
+        if let Err(error)=gpu.qualify_render_vram() {
+            crate::cxx_guest::output(alloc::format!("AluminOS: MESA VRAM qualification failed: {error:?}\n").as_bytes());
+            panic!("Mesa native VRAM roundtrip");
+        }
         crate::mesa_gpu::qualify(&mut gpu);
         let stopped=gpu.shutdown().expect("Mesa GPU shutdown");
         assert!(stopped.reclaimed_buffers>0 && stopped.reclaimed_bytes>0);
-        crate::cxx_guest::output(b"AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=verified exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse sync=binary-timeout-wake-reset shutdown=verified vulkan=false\n");
+        crate::cxx_guest::output(b"AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=verified exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=roundtrip-alias-release sync=binary-timeout-wake-reset shutdown=verified vulkan=false\n");
     }
     assert_eq!(scheduler.current_id(), id);
     BOTTOM.store(0, Ordering::Release);

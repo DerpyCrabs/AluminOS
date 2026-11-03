@@ -78,12 +78,20 @@ impl Context {
     /// failure or until the following TLB invalidation has completed.
     pub(super) unsafe fn set_ram_binding(&mut self,lease:&crate::nvidia_gpu_va::Lease,
         offset:u64,buffer:&RetainedBuffer,memory_offset:u64,bytes:u64,kind:u8,bind:bool)->Result<(),Error> {
-        let range=self.addresses.subrange(lease,offset,bytes).map_err(|_|HostError::Denied)?;
         if memory_offset&4095!=0 || memory_offset.checked_add(bytes).is_none_or(|end|end>buffer.len() as u64) {
             return Err(HostError::Invalid.into());
         }
         let physical=buffer.address().get().checked_add(memory_offset).ok_or(HostError::Invalid)?;
         let page=vm::Page {physical,aperture:vm::Aperture::CoherentRam,kind};
+        // SAFETY: retained RAM extent checked above; caller holds the idle VM.
+        unsafe {self.set_physical_binding(lease,offset,bytes,page,bind)}
+    }
+    /// Caller owns every physical page (RAM or RM VRAM), drains this VM and
+    /// retains that ownership through unmap and the following invalidation.
+    pub(super) unsafe fn set_physical_binding(&mut self,lease:&crate::nvidia_gpu_va::Lease,
+        offset:u64,bytes:u64,page:vm::Page,bind:bool)->Result<(),Error> {
+        let range=self.addresses.subrange(lease,offset,bytes).map_err(|_|HostError::Denied)?;
+        let physical=page.physical;
         page.entry().map_err(|_|HostError::Invalid)?;
         vm::Page {physical:physical.checked_add(bytes-4096).ok_or(HostError::Invalid)?,..page}.entry().map_err(|_|HostError::Invalid)?;
         for va in (range.start..range.end).step_by(4096) {

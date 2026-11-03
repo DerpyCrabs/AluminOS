@@ -429,8 +429,19 @@ pub fn rm_engine_channel(sequence:u32,client:u32,group:u32,channel:u32,context:u
     rm_alloc(sequence,client,group,channel,0xc56f,&p)
 }
 
-/// Validate a contiguous, local allocation returned by RM. Numeric metadata
-/// alone is not ownership: callers must retain the corresponding RM handle.
+/// Request contiguous, GPU-cacheable local memory with forced alignment.
+pub fn vram_request(bytes:u64,alignment:u64)->Result<[u8;128]> {
+    if bytes==0 || bytes&4095!=0 || alignment<4096 || !alignment.is_power_of_two() || bytes>1<<40 || alignment>1<<40 {
+        return Err(Error::Address);
+    }
+    let mut out=[0;128];put32(&mut out,0,0x414c554d);
+    put32(&mut out,8,0x100); // NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE
+    put32(&mut out,24,0x10000000); // contiguous VIDMEM
+    put32(&mut out,28,4); // GPU cacheable
+    out[64..72].copy_from_slice(&bytes.to_le_bytes());
+    out[72..80].copy_from_slice(&alignment.to_le_bytes());Ok(out)
+}
+/// Validate a local extent; callers must retain its corresponding RM handle.
 pub fn vram_extent(parameters: &[u8], limit: u64, requested: u64) -> Result<(u64,u64)> {
     if parameters.len()!=128 {return Err(Error::Bounds);}
     let attr=read32(parameters,24);

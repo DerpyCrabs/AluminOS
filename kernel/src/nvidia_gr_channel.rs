@@ -10,12 +10,13 @@ pub(super) struct Channel {
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer,methods:RetainedBuffer,context:gr_context::Context,
     entries:alloc::vec::Vec<[u32;2]>,
-    memory:alloc::vec::Vec<gr_context::Memory>,views:alloc::vec::Vec<View>,
+    memory:alloc::vec::Vec<gr_context::Memory>,vram:alloc::vec::Vec<Vram>,views:alloc::vec::Vec<View>,
     #[cfg(feature="test-nvidia-compute")] probe_alias:Option<crate::nvidia_gpu_va::Lease>,
     instance:u64,class:gr::Class,class_engine:u32,compute_engine:Option<u32>,copy_engine:Option<u32>,token:Option<u32>,
     #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
     put:u32,serial:u32,pending:Option<Pending>,failed:bool,windows:gr::ComputeWindows,
 }
+struct Vram {lease:crate::nvidia_gpu_va::Lease,physical:u64,handle:u32}
 struct View {lease:crate::nvidia_gpu_va::Lease,kind:u8,bindings:crate::nvidia_gpu_bindings::Bindings}
 struct Pending {next:u32,serial:u32,fenced:bool,completion:ce::ValueCompletion}
 impl Channel {
@@ -51,7 +52,7 @@ impl Channel {
             vm::Reservation {va:windows.local,bytes:gr::ComputeWindows::BYTES}];
         let context=gr_context::Context::prepare(domain,frames,info,0,&mappings,&reserved,1<<32,1<<38)?;
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,compute_engine:None,copy_engine:None,token:None,
-            entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),views:alloc::vec::Vec::new(),
+            entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),vram:alloc::vec::Vec::new(),views:alloc::vec::Vec::new(),
             #[cfg(feature="test-nvidia-compute")] probe_alias:None,
             put:0,serial:0,pending:None,failed:false,windows,
             #[cfg(feature="test-nvidia-compute")] compute})
@@ -79,6 +80,38 @@ impl Channel {
         let memory=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         Ok((memory.lease.address(),memory.cpu as *mut u8,memory.buffer.len()))
     }
+    /// RM owner retains handle even if page-table construction fails.
+    pub(super) unsafe fn attach_vram(&mut self,physical:u64,bytes:u64,alignment:u64,handle:u32)->Result<(u64,u64),Error> {
+        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if handle==0 || bytes==0 || bytes&4095!=0 || physical&4095!=0 {return Err(HostError::Invalid.into());}
+        self.vram.try_reserve(1).map_err(|_|HostError::NoMemory)?;
+        let lease=self.context.allocate_va(bytes,alignment,vm::VA_BASE..vm::VA_LIMIT,None)?;
+        let result=(lease.identity(),lease.address());self.vram.push(Vram {lease,physical,handle});
+        self.failed=true;
+        let m=self.vram.last().unwrap();
+        unsafe {self.context.set_physical_binding(&m.lease,0,bytes,vm::Page {physical,aperture:vm::Aperture::Vram,kind:0},true)?;}
+        self.invalidate_vm()?;self.failed=false;Ok(result)
+    }
+    pub(super) fn vram_handle(&self,id:u64)->Option<u32> {
+        self.vram.iter().find(|m|m.lease.identity()==id).map(|m|m.handle)
+    }
+    /// RM must free physical backing only after this succeeds.
+    pub(super) unsafe fn detach_vram(&mut self,id:u64)->Result<(),Error> {
+        if self.failed || self.pending.is_some() || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
+        let index=self.vram.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
+        self.failed=true;let m=&self.vram[index];
+        unsafe {self.context.set_physical_binding(&m.lease,0,m.lease.bytes(),vm::Page {physical:m.physical,aperture:vm::Aperture::Vram,kind:0},false)?;}
+        self.invalidate_vm()?;
+        unsafe {self.context.release_va(&self.vram[index].lease)?;}
+        self.vram.swap_remove(index);self.failed=false;Ok(())
+    }
+    fn backing(&self,id:u64)->Result<(u64,u64,vm::Aperture),Error> {
+        if let Some(m)=self.memory.iter().find(|m|m.lease.identity()==id) {
+            return Ok((m.buffer.address().get(),m.lease.bytes(),vm::Aperture::CoherentRam));
+        }
+        let m=self.vram.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
+        Ok((m.physical,m.lease.bytes(),vm::Aperture::Vram))
+    }
     pub(super) fn allocate_view(&mut self,bytes:u64,alignment:u64,kind:u8,fixed:Option<u64>)->Result<(u64,u64),Error> {
         if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
         if kind>6 {return Err(HostError::Invalid.into());}
@@ -93,21 +126,20 @@ impl Channel {
         if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
         let index=self.views.iter().position(|v|v.lease.identity()==id).ok_or(HostError::Invalid)?;
         let new=if let Some((id,at))=memory {
-            let m=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
-            Some((id,at,m.buffer.len() as u64))
+            Some((id,at,self.backing(id)?.1))
         }else{None};
         let plan=self.views[index].bindings.replace(offset,bytes,new).map_err(|e|match e {
             crate::nvidia_gpu_bindings::Error::Invalid=>HostError::Invalid,crate::nvidia_gpu_bindings::Error::NoMemory=>HostError::NoMemory})?;
         self.failed=true;
         let view=&self.views[index];
         for old in &plan.removed {
-            let m=self.memory.iter().find(|m|m.lease.identity()==old.memory).ok_or(HostError::Invalid)?;
+            let (physical,_,aperture)=self.backing(old.memory)?;
             // SAFETY: idle VM, live ledger/backing retained through invalidation.
-            unsafe {self.context.set_ram_binding(&view.lease,old.offset,&m.buffer,old.memory_offset,old.bytes,view.kind,false)?;}
+            unsafe {self.context.set_physical_binding(&view.lease,old.offset,old.bytes,vm::Page {physical:physical+old.memory_offset,aperture,kind:view.kind},false)?;}
         }
         if let Some((id,at,_))=new {
-            let m=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
-            unsafe {self.context.set_ram_binding(&view.lease,offset,&m.buffer,at,bytes,view.kind,true)?;}
+            let (physical,_,aperture)=self.backing(id)?;
+            unsafe {self.context.set_physical_binding(&view.lease,offset,bytes,vm::Page {physical:physical+at,aperture,kind:view.kind},true)?;}
         }
         self.invalidate_vm()?;
         self.views[index].bindings.commit(plan);self.failed=false;Ok(())

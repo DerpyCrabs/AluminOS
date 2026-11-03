@@ -313,6 +313,21 @@ fn nvidia_rm_reply_requires_object_identity_and_preserves_remote_errors() {
 }
 
 #[test]
+fn nvidia_vram_request_checks_size_alignment_and_local_ownership_flags() {
+    for (bytes,alignment) in [(4096,4096),(65536,65536),(3*65536,1<<20)] {
+        let p=init::vram_request(bytes,alignment).unwrap();
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()),0x100);
+        assert_eq!(u32::from_le_bytes(p[24..28].try_into().unwrap()),2<<27);
+        assert_eq!(u64::from_le_bytes(p[64..72].try_into().unwrap()),bytes);
+        assert_eq!(u64::from_le_bytes(p[72..80].try_into().unwrap()),alignment);
+        assert!(p[80..].iter().all(|b|*b==0));
+    }
+    for (bytes,alignment) in [(0,4096),(4095,4096),(4096,0),(4096,2048),(4096,12288),(1<<41,4096),(4096,1<<41)] {
+        assert!(init::vram_request(bytes,alignment).is_err());
+    }
+}
+
+#[test]
 fn nvidia_vram_requires_contiguous_local_bounded_owned_extent() {
     let mut p=[0;128];w(&mut p,24,2<<27);q(&mut p,64,65536);q(&mut p,80,0x172da0000);
     let limit=0x175d00000;
