@@ -165,10 +165,12 @@ class AssignmentTests(unittest.TestCase):
         line='AluminOS: NVIDIA retained mode=1920x1280 frames=1026 source-release=verified lifetime=after-prepare'
         upload='AluminOS: NVIDIA uploads engine=ce frames=1026 readbacks=1026 staging=owned-dma cpu-copies=1 total-ns=10000 max-ns=100'
         stop='AluminOS: NVIDIA shutdown pending-source=released reclaimed-buffers=24 reclaimed-bytes=98304 firmware=unloaded reset=verified dma=disabled'
-        good=line+'\n'+upload+'\n'+stop+'\nAluminOS: TEST PASS\n'
+        gr='AluminOS: NVIDIA retained-gr class=c797 vm=independent submissions=1026 ce-scanout=coexisting'
+        good=line+'\n'+gr+'\n'+upload+'\n'+stop+'\nAluminOS: TEST PASS\n'
         v.validate_retained_result(33,good)
         for code,text in [(35,good),(33,'AluminOS: TEST PASS'),(33,good+line),
-                          (33,good+'AluminOS: TEST FAIL'),
+                          (33,good+'AluminOS: TEST FAIL'),(33,good.replace(gr,'')),(33,good+'\n'+gr),
+                          (33,good.replace(gr+'\n','').replace(stop,gr+'\n'+stop)),
                           (33,good.replace('frames=1026','frames=2')),
                           (33,good.replace('1920x1280','0x1280')),
                           (33,good.replace('verified lifetime','pending lifetime')),

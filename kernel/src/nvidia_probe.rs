@@ -6,6 +6,9 @@ use aluminos_pci::Function;
 #[path="nvidia_retained_shutdown.rs"]
 mod retained_shutdown;
 #[cfg(not(test))]
+#[path="nvidia_retained_render.rs"]
+mod retained_render;
+#[cfg(not(test))]
 #[path="nvidia_gr_context.rs"]
 mod gr_context;
 #[cfg(not(test))]
@@ -949,7 +952,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                     metadata_image,args_image,load_image,ucodes_image,monitor,rm_image,display_instance];
                 backing.extend(logs);
                 let shutdown=retained_shutdown::Metadata {
-                    domain,frames,boot0,descriptor:fwsec.descriptor.to_vec(),image:fwsec.image.to_vec(),
+                    domain,frames,boot0,non_wpr:layout.non_wpr,descriptor:fwsec.descriptor.to_vec(),image:fwsec.image.to_vec(),
                     core_handles:[core_channel,push_context,push_memory],memory:memory_handle,
                     routes:rasters.iter().map(|(id,head,_)| {
                         let sor=routes.iter().find(|r|r.0==*id).ok_or(HostError::Invalid)?.1;
@@ -958,7 +961,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                         Ok((*id,*head,sor,protocol,hdmi))
                     }).collect::<Result<alloc::vec::Vec<_>,Error>>()?,
                 };
-                return Ok(Started::Display(RetainedDisplay {shutdown,copy,outputs:retained_outputs,presentation:None,
+                return Ok(Started::Display(RetainedDisplay {shutdown,render:None,copy,outputs:retained_outputs,presentation:None,
                     notifier:display_notifier,notify_context,_core:display_commands,
                     control:RetainedControl {queues,client,subdevice:subdevice_handle,sequence,tx:tx_head,rx:tail,demand:Default::default(),pending:None,failed:false},
                     _backing:backing,_rm_state:(device_handle,engine_handle,display_handle,vaspace_handle),
@@ -2538,6 +2541,7 @@ enum PendingPresentation {
 /// presentation and revokes hardware access before reclaiming DMA backing.
 #[cfg(not(test))]
 pub struct RetainedDisplay {
+    render:Option<retained_render::Render>,
     shutdown:retained_shutdown::Metadata,
     presentation:Option<PendingPresentation>,
     copy:RetainedCopy,outputs:alloc::vec::Vec<RetainedOutput>,notifier:RetainedBuffer,notify_context:u32,

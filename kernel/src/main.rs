@@ -704,6 +704,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         {
             use aluminos_display::Display;
             let mut output=namespace.nvidia_display.take().expect("retained NVIDIA display");
+            output.create_render_queue().expect("retained GR create");
             let info=output.info();
             let mut frame=aluminos_scene::Frame::new(info.width(),info.height(),info.pitch()).expect("retained frame");
             for pixel in frame.bytes_mut().chunks_exact_mut(4) {pixel.copy_from_slice(&[32,40,48,255]);}
@@ -715,8 +716,10 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 let damage=[aluminos_display::DamageRect {x:0,y:0,width:info.width(),height:info.height()}];
                 output.present_image(image.clone(),&damage).expect("retained presentation");
                 frame=image.try_into_frame().expect("completed source released");
+                assert_eq!(output.render_completion().expect("retained GR completion"),index+1);
             }
             writeln!(console,"AluminOS: NVIDIA retained mode={}x{} frames=1026 source-release=verified lifetime=after-prepare",info.width(),info.height()).expect("serial");
+            writeln!(console,"AluminOS: NVIDIA retained-gr class=c797 vm=independent submissions=1026 ce-scanout=coexisting").expect("serial");
             let (uploads,verified,total_ns,max_ns)=output.copy_evidence();
             writeln!(console,"AluminOS: NVIDIA uploads engine=ce frames={uploads} readbacks={verified} staging=owned-dma cpu-copies=1 total-ns={total_ns} max-ns={max_ns}").expect("serial");
             // Exercise consuming teardown with an actual frame still pending.

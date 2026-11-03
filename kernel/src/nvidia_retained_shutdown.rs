@@ -7,6 +7,7 @@ use crate::nvidia_gsp_init as wire;
 pub(super) struct Metadata {
     pub domain:&'static crate::dma::Domain<'static,'static>,
     pub frames:&'static crate::frame_owner::Frames,
+    pub non_wpr:u64,
     pub boot0:u32,pub descriptor:alloc::vec::Vec<u8>,pub image:alloc::vec::Vec<u8>,
     pub core_handles:[u32;3],pub memory:u32,
     pub routes:alloc::vec::Vec<(u32,u32,u32,u32,bool)>,
@@ -111,6 +112,7 @@ impl RetainedDisplay {
         *phase=Phase::Blank;
         self.blank_outputs()?;
         *phase=Phase::Objects;
+        self.close_render()?;
         for i in 0..self.shutdown.routes.len() {
             let (id,_,_,_,hdmi)=self.shutdown.routes[i];
             if hdmi {
@@ -186,7 +188,13 @@ impl RetainedDisplay {
             self.copy.commands,self.copy._methods,self.copy._tables]);
         buffers.extend(self.copy.data);buffers.extend(self.copy.readback);
         buffers.extend(self.outputs.into_iter().map(|output|output.commands.push));
-        let evidence=Evidence {reclaimed_buffers:buffers.len(),reclaimed_bytes:buffers.iter().map(|b|b.len() as u64).sum()};
+        let mut gr_storage=(0,0);
+        if let Some(render)=self.render {
+            gr_storage=render.channel.graphics_storage();
+            // SAFETY: the same verified FLR revoked this independent GR VM.
+            unsafe {render.channel.reclaim_quiesced();}
+        }
+        let evidence=Evidence {reclaimed_buffers:buffers.len()+gr_storage.0,reclaimed_bytes:buffers.iter().map(|b|b.len() as u64).sum::<u64>()+gr_storage.1};
         for buffer in buffers {
             // SAFETY: exact requester unload + FLR completed, DMA is disabled,
             // new GFW boot completed, and the old flush pointer was removed.

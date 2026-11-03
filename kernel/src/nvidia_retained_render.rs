@@ -1,0 +1,101 @@
+//! GR ownership alongside retained scanout, with an independent external VM.
+use super::*;
+use aluminos_acpi::host::HostError;
+use crate::nvidia_gsp_init as wire;
+
+pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool}
+const VA:u32=0xc30090f1;
+const MEMORY:u32=0xc3000040;
+const GROUP:u32=0xc300a06c;
+const CONTEXT:u32=0xc3009067;
+const CHANNEL:u32=0xc300c56f;
+const OBJECT:u32=0xc300c797;
+
+impl RetainedDisplay {
+    fn render_request(&mut self,request:[u8;4096])->Result<[u8;4096],Error> {
+        if self.control.failed || self.control.pending.is_some() {return Err(HostError::Denied.into());}
+        self.control.failed=true;
+        let reply=queue_exchange(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,&request)?;
+        check_rm_reply(&reply,&request)?;
+        self.control.sequence=self.control.sequence.checked_add(1).ok_or(HostError::Invalid)?;
+        self.control.failed=false;Ok(reply)
+    }
+    fn render_control(&mut self,object:u32,command:u32,params:&[u8])->Result<alloc::vec::Vec<u8>,Error> {
+        if self.control.failed || self.control.pending.is_some() {return Err(HostError::Denied.into());}
+        self.control.failed=true;
+        let result=queue_control(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,
+            &mut self.control.sequence,self.control.client,object,command,params)?;
+        self.control.failed=false;Ok(result)
+    }
+    pub fn create_render_queue(&mut self)->Result<(),Error> {
+        if self.render.is_some() || self.presentation.is_some() {return Err(HostError::Denied.into());}
+        self.control.finish(self.copy.device,self.copy.host)?;
+        let result=self.prepare_render();
+        if result.is_err() {self.control.failed=true;}
+        self.render=Some(result?);Ok(())
+    }
+    fn prepare_render(&mut self)->Result<Render,Error> {
+        let client=self.control.client;let device=self._rm_state.0;let subdevice=self.control.subdevice;
+        macro_rules! alloc {($parent:expr,$handle:expr,$class:expr,$params:expr)=> {
+            self.render_request(wire::rm_alloc(self.control.sequence,client,$parent,$handle,$class,$params).map_err(Error::GspInit)?)?
+        };}
+        let classes=self.render_control(device,0x800292,&[0;804])?;
+        if !wire::class_supported(&classes,0xc797).map_err(Error::GspInit)? {return Err(HostError::Invalid.into());}
+        let mut va=[0u8;56];va[4..8].copy_from_slice(&8u32.to_le_bytes());
+        va[8..16].copy_from_slice(&crate::nvidia_gpu_vm::VA_LIMIT.to_le_bytes());va[32..36].copy_from_slice(&65536u32.to_le_bytes());
+        alloc!(device,VA,0x90f1,&va);
+        let mut memory=[0u8;128];memory[..4].copy_from_slice(&0x414c554du32.to_le_bytes());
+        memory[8..12].copy_from_slice(&0x100u32.to_le_bytes());memory[24..28].copy_from_slice(&0x10000000u32.to_le_bytes());
+        memory[28..32].copy_from_slice(&4u32.to_le_bytes());memory[64..72].copy_from_slice(&65536u64.to_le_bytes());memory[72..80].copy_from_slice(&65536u64.to_le_bytes());
+        let reply=alloc!(device,MEMORY,0x40,&memory);
+        let payload=wire::rm_response(&reply,103,self.control.sequence-1).map_err(Error::GspInit)?.payload;
+        if payload.len()!=160 {return Err(HostError::Invalid.into());}
+        let (instance,_)=wire::vram_extent(&payload[32..],self.shutdown.non_wpr,65536).map_err(Error::GspInit)?;
+        clear_instance_backing(self.copy.device,instance)?;
+        let methods=self.render_control(subdevice,0x20802a08,&[0;4])?;
+        let method_bytes=u32::from_le_bytes(methods[..4].try_into().unwrap()) as usize;
+        let mut info=self.render_control(subdevice,0x20800a33,&[0;1664])?;
+        let pdb=self.render_control(subdevice,0x20800a47,&[0;8])?;
+        let mut query=[0u8;528];query[..4].copy_from_slice(&1u32.to_le_bytes());query[4..8].copy_from_slice(&0x2cu32.to_le_bytes());
+        let count=self.render_control(subdevice,0x20801228,&query)?;
+        if count[..8]!=query[..8] {return Err(HostError::Invalid.into());}
+        crate::nvidia_gr::include_subcontext_headers(&mut info,&pdb,u32::from_le_bytes(count[8..12].try_into().unwrap()),0).map_err(|_|HostError::Invalid)?;
+        let mut channel=gr_channel::Channel::prepare(self.copy.device,self.copy.host,self.shutdown.domain,self.shutdown.frames,
+            &info,method_bytes,instance,crate::nvidia_gr::Class::Graphics)?;
+        bind_external_root(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,
+            &mut self.control.sequence,client,device,VA,channel.root())?;
+        let mut params=[0u8;28];params[8..12].copy_from_slice(&VA.to_le_bytes());params[12..16].copy_from_slice(&wire::ChannelEngine::Graphics.rm_type().to_le_bytes());
+        alloc!(device,GROUP,0xa06c,&params);
+        let mut params=[0u8;12];params[..4].copy_from_slice(&VA.to_le_bytes());alloc!(GROUP,CONTEXT,0x9067,&params);
+        self.render_request(wire::rm_engine_channel(self.control.sequence,client,GROUP,CHANNEL,CONTEXT,wire::ChannelEngine::Graphics,
+            instance,instance+4096,channel.methods(),method_bytes).map_err(Error::GspInit)?)?;
+        self.render_control(subdevice,0x2080012b,&channel.promotion(client,CHANNEL)?)?;
+        let mut params=[0u8;16];params[..4].copy_from_slice(&2u32.to_le_bytes());params[8..12].copy_from_slice(&16u32.to_le_bytes());
+        alloc!(CHANNEL,OBJECT,0xc797,&params);
+        let token=self.render_control(CHANNEL,0xc36f0108,&[0;4])?;
+        params.fill(0);params[..4].copy_from_slice(&OBJECT.to_le_bytes());
+        let object=self.render_control(CHANNEL,0x906f0101,&params)?;
+        if u32::from_le_bytes(object[8..12].try_into().unwrap())!=0xc797 {return Err(HostError::Invalid.into());}
+        channel.activate(u32::from_le_bytes(object[4..8].try_into().unwrap()),u32::from_le_bytes(token[..4].try_into().unwrap()))?;
+        self.render_control(GROUP,0xa06c0101,&[1,0,0])?;
+        Ok(Render {channel,live:true})
+    }
+    pub fn render_completion(&mut self)->Result<u32,Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        render.channel.begin_completion()?;
+        while !render.channel.poll()? {core::hint::spin_loop();}
+        Ok(render.channel.completed())
+    }
+    pub(super) fn close_render(&mut self)->Result<(),Error> {
+        if self.render.is_none() {return Ok(());}
+        self.render_control(GROUP,0xa06c0101,&[0,0,0])?;
+        for (parent,object) in [(CHANNEL,OBJECT),(GROUP,CHANNEL),(GROUP,CONTEXT),(self._rm_state.0,GROUP)] {
+            self.render_request(wire::rm_free(self.control.sequence,self.control.client,parent,object).map_err(Error::GspInit)?)?;
+        }
+        unset_external_root(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,
+            &mut self.control.sequence,self.control.client,self._rm_state.0,VA)?;
+        for object in [MEMORY,VA] {self.render_request(wire::rm_free(self.control.sequence,self.control.client,self._rm_state.0,object).map_err(Error::GspInit)?)?;}
+        self.render.as_mut().unwrap().live=false;Ok(())
+    }
+}

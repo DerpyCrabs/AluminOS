@@ -51,6 +51,11 @@ impl Channel {
             entries:alloc::vec![[0;2];511],put:0,serial:0,pending:None,failed:false,windows,
             #[cfg(feature="test-nvidia-compute")] compute})
     }
+    pub(super) fn graphics_storage(&self)->(usize,u64) {
+        assert_eq!(self.class,gr::Class::Graphics);
+        let (count,bytes)=self.context.storage();
+        (count+2,bytes+self.commands.len() as u64+self.methods.len() as u64)
+    }
     pub(super) fn root(&self)->u64 {self.context.root()}
     pub(super) fn methods(&self)->u64 {self.methods.address().get()}
     pub(super) fn promotion(&self,client:u32,channel:u32)->Result<[u8;560],Error> {self.context.promotion(client,channel)}

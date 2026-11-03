@@ -47,6 +47,9 @@ impl Context {
         let mut reserved=reserved.to_vec();reserved.push(vm::Reservation {va:base,bytes:limit-base});
         Ok(Self {buffers,tables:alloc::vec![cpu.publish()],entries,domain,frames,reserved})
     }
+    pub(super) fn storage(&self)->(usize,u64) {
+        (self.tables.len()+self.buffers.len(),self.tables.iter().chain(self.buffers.iter()).map(|b|b.len() as u64).sum())
+    }
     pub(super) fn root(&self)->u64 {self.tables[0].address().get()}
     /// Caller has drained every channel using this VM and retains both old and
     /// new backing. No submissions may resume before successful TLB invalidation.

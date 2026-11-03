@@ -1529,3 +1529,13 @@ Host tests cover discontiguous pages, path reuse, allocation failure with retain
 partial growth, cycles and foreign tables. This removes the prebuilt-directory
 restriction; concurrent updates, directory reclamation and the NVK API bridge
 remain outstanding. The same NAK probe command reproduces this qualification.
+
+`mind/run.NxqglI9Q` qualifies a retained C797 queue beside the existing retained
+display/CE owner. It allocates a separate VASpace, external root, instance VRAM
+and GR context, preserving CE's address space. Both cycles interleave 1026 GR
+semaphore completions with 1026 CE uploads/readbacks and scanout presentations,
+then free GR objects and reclaim its DMA backing only after the common FLR.
+Reproduce with `scripts/remote.sh run --target x86_64 --case nvidia-retained --timeout 180`.
+The GPU service can now retain both queue types after initialization; transferring
+it into the libc/TLS task and connecting NVK remain outstanding. GR semaphore
+completion is not shader execution or Vulkan rendering.
