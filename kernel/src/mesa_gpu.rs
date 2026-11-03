@@ -49,6 +49,9 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     let info=gpu.render_info().expect("native GPU topology");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA topology=gsp sm={} tpc={} mp-per-tpc={} warps={} gpc={}\n",
         info.sm,info.tpc_count,info.mp_per_tpc,info.max_warps_per_mp,info.gpc_count).as_bytes());
+    let id=&info.identity;
+    crate::cxx_guest::output(alloc::format!("AluminOS: MESA identity=pci-gsp chipset={:x} device={:x} pci={:04x}:{:02x}:{:02x}.{} classes={:x},{:x},{:x},{:x},{:x},{:x}\n",
+        id.chipset,id.device_id,id.domain,id.bus,id.device,id.function,id.classes[0],id.classes[1],id.classes[2],id.classes[3],id.classes[4],id.classes[5]).as_bytes());
     // SAFETY: both borrows remain live; C destroys all nvkmd objects before it
     // returns, and callbacks cannot unwind through the non-unwind C boundary.
     assert!(unsafe {aluminos_nvk_memory_qualification((gpu as *mut RetainedDisplay).cast(),&ops,&info)},"native nvkmd memory");

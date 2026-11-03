@@ -50,8 +50,14 @@ impl RetainedDisplay {
             let reply=self.render_control(subdevice,0x2080122b,&params)?;
             *mask=wire::render_tpc_mask(gpc as u32,&reply).map_err(Error::GspInit)?;
         }
-        let render_info=wire::render_info(&name,&topology,gpc_mask,&tpc_masks).map_err(Error::GspInit)?;
+        let mut render_info=wire::render_info(&name,&topology,gpc_mask,&tpc_masks).map_err(Error::GspInit)?;
         let classes=self.render_control(device,0x800292,&[0;804])?;
+        let address=self.copy.device.address();
+        render_info.identity=wire::render_identity(self.shutdown.boot0,
+            self.copy.device.config_read(0,aluminos_acpi::host::Width::U32)?,
+            self.copy.device.config_read(8,aluminos_acpi::host::Width::U32)?&255,
+            [u32::from(address.segment),u32::from(address.bus),u32::from(address.device()),u32::from(address.function())],
+            &classes).map_err(Error::GspInit)?;
         if !wire::class_supported(&classes,0xc797).map_err(Error::GspInit)? {return Err(HostError::Invalid.into());}
         let mut va=[0u8;56];va[4..8].copy_from_slice(&8u32.to_le_bytes());
         va[8..16].copy_from_slice(&crate::nvidia_gpu_vm::VA_LIMIT.to_le_bytes());va[32..36].copy_from_slice(&65536u32.to_le_bytes());

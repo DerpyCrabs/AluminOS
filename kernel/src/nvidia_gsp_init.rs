@@ -591,13 +591,41 @@ impl ControlReply {
     }
 }
 
-/// Native shader topology, queried from R615 GR_GET_INFO_V2 and enabled
-/// GPC/TPC masks. Layout is shared with the Mesa bridge, not an RM or DRM ABI.
+/// Hardware identity shared with the Mesa bridge, not an RM or DRM ABI.
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct RenderIdentity {
+    pub chipset:u32,pub device_id:u32,pub revision:u32,
+    pub domain:u32,pub bus:u32,pub device:u32,pub function:u32,
+    /// Copy, 2D, 3D, inline/memory-to-memory, compute and GPFIFO classes.
+    pub classes:[u32;6],
+}
+/// PCI fields come from the admitted function; chipset comes from its retained
+/// PMC_BOOT_0 sample. Select only hardware engine class families (>= 0x8000),
+/// excluding RM memory/management classes which share the same low byte.
+pub fn render_identity(boot0:u32,pci_id:u32,revision:u32,address:[u32;4],classes:&[u8])->Result<RenderIdentity> {
+    if pci_id&65535!=0x10de || pci_id>>16==0 || pci_id>>16==65535 || revision>255
+        || address[0]>65535 || address[1]>255 || address[2]>31 || address[3]>7 {return Err(Error::Packet);}
+    if classes.len()!=804 || read32(classes,0)>200 {return Err(Error::Bounds);}
+    let chipset=(boot0>>20)&0x1ff;
+    if chipset==0 || chipset==0x1ff {return Err(Error::Packet);}
+    let mut selected=[0;6];
+    for i in 0..read32(classes,0) as usize {
+        let class=read32(classes,4+i*4);
+        if !(0x8000..=0xffff).contains(&class) {continue;}
+        for (slot,kind) in [0xb5,0x2d,0x97,0x40,0xc0,0x6f].iter().enumerate() {
+            if class&255==*kind {selected[slot]=selected[slot].max(class);}
+        }
+    }
+    if selected[2]==0 || selected[5]==0 {return Err(Error::Packet);}
+    Ok(RenderIdentity {chipset,device_id:pci_id>>16,revision,domain:address[0],bus:address[1],device:address[2],function:address[3],classes:selected})
+}
+/// Native shader topology from GR_GET_INFO_V2 and enabled GPC/TPC masks.
 #[repr(C)]
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct RenderInfo {
     pub name:[u8;64],pub sm:u32,pub tpc_count:u32,pub mp_per_tpc:u32,
-    pub max_warps_per_mp:u32,pub gpc_count:u32,
+    pub max_warps_per_mp:u32,pub gpc_count:u32,pub identity:RenderIdentity,
 }
 const RENDER_INFO_INDICES:[u32;3]=[0x0c,0x20,0x0d];
 pub fn render_info_request()->[u8;528] {
@@ -640,5 +668,5 @@ pub fn render_info(name:&[u8],info:&[u8],gpc_mask:u32,tpc_masks:&[u32;32])->Resu
     let end=bytes.iter().position(|v|*v==0).ok_or(Error::Packet)?;
     if end==0 || !bytes[..end].iter().all(|v|(32..127).contains(v)) {return Err(Error::Packet);}
     let mut name=[0;64];name[..end].copy_from_slice(&bytes[..end]);
-    Ok(RenderInfo {name,sm:major*10+minor,tpc_count,mp_per_tpc:values[1],max_warps_per_mp:values[2],gpc_count})
+    Ok(RenderInfo {name,sm:major*10+minor,tpc_count,mp_per_tpc:values[1],max_warps_per_mp:values[2],gpc_count,identity:RenderIdentity::default()})
 }

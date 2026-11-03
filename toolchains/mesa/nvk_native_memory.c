@@ -3,6 +3,7 @@
 #include "nvk_native_sync.h"
 #include "nvkmd/nvkmd.h"
 #include <stdlib.h>
+#include <stdio.h>
 
 struct native_device {
    struct nvkmd_dev base;
@@ -183,6 +184,12 @@ struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_
    if (!info || !info->sm || info->sm > UINT8_MAX || !info->tpc_count || info->tpc_count > UINT16_MAX ||
        !info->mp_per_tpc || info->mp_per_tpc > UINT8_MAX || !info->max_warps_per_mp || info->max_warps_per_mp > UINT8_MAX ||
        !info->gpc_count || info->gpc_count > UINT8_MAX || !memchr(info->name, 0, sizeof(info->name))) return NULL;
+   const struct aluminos_nvk_identity *id = &info->identity;
+   if (!id->chipset || id->chipset >= 0x1ff || !id->device_id || id->device_id >= UINT16_MAX ||
+       id->revision > UINT8_MAX || id->domain > UINT16_MAX || id->bus > UINT8_MAX || id->device > 31 || id->function > 7)
+      return NULL;
+   for (unsigned i = 0; i < 6; i++)
+      if (id->classes[i] > UINT16_MAX) return NULL;
    if (!owner || !ops || !ops->allocate || !ops->free || !ops->execute) return NULL;
    struct native_device *d = calloc(1, sizeof(*d));
    if (!d) return NULL;
@@ -190,6 +197,21 @@ struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_
    d->base.ops = &device_ops; d->base.pdev = &d->physical;
    d->base.va_start = 0x200000; d->base.va_end = UINT64_C(1) << 49;
    d->physical.bind_align_B = 4096;
+   d->physical.dev_info.type = NV_DEVICE_TYPE_DIS;
+   d->physical.dev_info.chipset = id->chipset;
+   d->physical.dev_info.device_id = id->device_id;
+   d->physical.dev_info.pci.domain = id->domain;
+   d->physical.dev_info.pci.bus = id->bus;
+   d->physical.dev_info.pci.dev = id->device;
+   d->physical.dev_info.pci.func = id->function;
+   d->physical.dev_info.pci.revision_id = id->revision;
+   snprintf(d->physical.dev_info.chipset_name, sizeof(d->physical.dev_info.chipset_name), "NV%03X", id->chipset);
+   d->physical.dev_info.cls_copy = id->classes[0];
+   d->physical.dev_info.cls_eng2d = id->classes[1];
+   d->physical.dev_info.cls_eng3d = id->classes[2];
+   d->physical.dev_info.cls_m2mf = id->classes[3];
+   d->physical.dev_info.cls_compute = id->classes[4];
+   d->physical.dev_info.cls_gpfifo = id->classes[5];
    d->physical.dev_info.sm = info->sm;
    d->physical.dev_info.tpc_count = info->tpc_count;
    d->physical.dev_info.mp_per_tpc = info->mp_per_tpc;
@@ -209,6 +231,15 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
    if (dev->pdev->dev_info.sm != info->sm || dev->pdev->dev_info.tpc_count != info->tpc_count ||
        dev->pdev->dev_info.mp_per_tpc != info->mp_per_tpc || dev->pdev->dev_info.max_warps_per_mp != info->max_warps_per_mp ||
        dev->pdev->dev_info.gpc_count != info->gpc_count || memcmp(dev->pdev->dev_info.device_name, info->name, 64)) {
+      dev->ops->destroy(dev); return false;
+   }
+   uint8_t uuid[16];
+   nv_device_uuid(&dev->pdev->dev_info, uuid, sizeof(uuid), true);
+   const struct aluminos_nvk_identity *id = &info->identity;
+   if (dev->pdev->dev_info.type != NV_DEVICE_TYPE_DIS || uuid[0] != (id->chipset & 255) || uuid[1] != (id->chipset >> 8) ||
+       uuid[2] != 0xde || uuid[3] != 0x10 || uuid[4] != (id->device_id & 255) || uuid[5] != (id->device_id >> 8) ||
+       uuid[6] != (id->domain & 255) || uuid[7] != (id->domain >> 8) || uuid[8] != id->bus || uuid[9] != id->device || uuid[10] != id->function ||
+       dev->pdev->dev_info.cls_eng3d != id->classes[2] || dev->pdev->dev_info.cls_compute != id->classes[4]) {
       dev->ops->destroy(dev); return false;
    }
    if (!aluminos_nvk_sync_qualification()) { dev->ops->destroy(dev); return false; }

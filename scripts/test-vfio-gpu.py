@@ -174,9 +174,10 @@ class AssignmentTests(unittest.TestCase):
         compiler='AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false'
         entry='AluminOS: CXX entry=0 constructors=3 tls=256 thread=1 returned=true'
         topology='AluminOS: MESA topology=gsp sm=86 tpc=13 mp-per-tpc=2 warps=48 gpc=3'
-        good='\n'.join([topology,gpu,compiler,entry,'AluminOS: TEST PASS'])
+        identity='AluminOS: MESA identity=pci-gsp chipset=176 device=2531 pci=0000:01:00.0 classes=c6b5,902d,c797,a140,c7c0,c56f'
+        good='\n'.join([topology,identity,gpu,compiler,entry,'AluminOS: TEST PASS'])
         v.validate_mesa_result(33,good)
-        for text in [good.replace(topology,''),good+'\n'+topology,good.replace('tpc=13','tpc=0'),
+        for text in [good.replace(identity,''),good+'\n'+identity,good.replace(topology,''),good+'\n'+topology,good.replace('tpc=13','tpc=0'),
                      good.replace(gpu,''),good+'\n'+gpu,good.replace(compiler,''),good.replace('gr=514','gr=1'),
                      good.replace('tls=active','tls=absent'),good.replace(entry,''),good.replace('constructors=3','constructors=0'),
                      good+'\nAluminOS: TEST FAIL','\n'.join([compiler,gpu,entry,'AluminOS: TEST PASS'])]:

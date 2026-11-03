@@ -5,9 +5,14 @@
 #include <stdint.h>
 #include "vulkan/vulkan_core.h"
 struct nvkmd_dev;
+struct aluminos_nvk_identity {
+   uint32_t chipset, device_id, revision, domain, bus, device, function;
+   uint32_t classes[6];
+};
 struct aluminos_nvk_render_info {
    uint8_t name[64];
    uint32_t sm, tpc_count, mp_per_tpc, max_warps_per_mp, gpc_count;
+   struct aluminos_nvk_identity identity;
 };
 /* Synchronous borrowed owner. Callbacks must not unwind across C. CPU mappings
  * stay valid until free; command and host accesses obey Vulkan synchronization. */

@@ -598,3 +598,26 @@ fn render_topology_uses_enabled_masks_and_rejects_malformed_replies() {
     bad=name;bad[4]=0;assert!(init::render_info(&bad,&info,gpcs,&masks).is_err());
     bad=name;bad[5]=255;assert!(init::render_info(&bad,&info,gpcs,&masks).is_err());
 }
+
+#[test]
+fn render_identity_selects_advertised_engine_classes_and_preserves_pci_location() {
+    let mut classes=[0u8;804];
+    let supported=[0x40,0x90f1,0xc597,0xc797,0xc7c0,0xc56f,0xc6b5,0x902d,0xa140,0x100c797];
+    w(&mut classes,0,supported.len() as u32);
+    for (i,value) in supported.into_iter().enumerate() {w(&mut classes,4+i*4,value);}
+    let id=init::render_identity(0x176000a1,0x253110de,0xa1,[0x1234,7,3,2],&classes).unwrap();
+    assert_eq!((id.chipset,id.device_id,id.revision,id.domain,id.bus,id.device,id.function),(0x176,0x2531,0xa1,0x1234,7,3,2));
+    assert_eq!(id.classes,[0xc6b5,0x902d,0xc797,0xa140,0xc7c0,0xc56f]);
+    let mut reverse=classes;
+    for (i,value) in supported.into_iter().rev().enumerate() {w(&mut reverse,4+i*4,value);}
+    assert_eq!(init::render_identity(0x176000a1,0x253110de,0xa1,[0x1234,7,3,2],&reverse).unwrap(),id);
+    for (boot,pci,rev,address) in [(0,0x253110de,1,[0,1,0,0]),(0x1ff00000,0x253110de,1,[0,1,0,0]),
+        (0x176000a1,0x25311234,1,[0,1,0,0]),(0x176000a1,0x253110de,256,[0,1,0,0]),
+        (0x176000a1,0x253110de,1,[0,256,0,0]),(0x176000a1,0x253110de,1,[0,1,32,0]),
+        (0x176000a1,0x253110de,1,[0,1,0,8])] {
+        assert!(init::render_identity(boot,pci,rev,address,&classes).is_err());
+    }
+    w(&mut classes,0,201);assert!(init::render_identity(0x176000a1,0x253110de,1,[0,1,0,0],&classes).is_err());
+    w(&mut classes,0,1);assert!(init::render_identity(0x176000a1,0x253110de,1,[0,1,0,0],&classes).is_err());
+    assert!(init::render_identity(0x176000a1,0x253110de,1,[0,1,0,0],&classes[..800]).is_err());
+}
