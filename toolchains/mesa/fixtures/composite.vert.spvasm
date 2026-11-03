@@ -1,0 +1,53 @@
+; SPDX-License-Identifier: MIT
+; Exact pixel rectangle supplied in normalized device coordinates.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %index %position
+OpDecorate %index BuiltIn VertexIndex
+OpDecorate %position BuiltIn Position
+OpDecorate %constants Block
+OpMemberDecorate %constants 0 Offset 0
+%void = OpTypeVoid
+%function = OpTypeFunction %void
+%int = OpTypeInt 32 1
+%float = OpTypeFloat 32
+%vec2 = OpTypeVector %float 2
+%vec4 = OpTypeVector %float 4
+%izero = OpConstant %int 0
+%six = OpConstant %int 6
+%zero = OpConstant %float 0
+%one = OpConstant %float 1
+%a = OpConstantComposite %vec2 %zero %zero
+%b = OpConstantComposite %vec2 %one %zero
+%c = OpConstantComposite %vec2 %zero %one
+%d = OpConstantComposite %vec2 %one %one
+%array = OpTypeArray %vec2 %six
+%vertices = OpConstantComposite %array %a %b %c %c %b %d
+%constants = OpTypeStruct %vec4
+%ptr_push_constants = OpTypePointer PushConstant %constants
+%ptr_push_vec4 = OpTypePointer PushConstant %vec4
+%ptr_input_int = OpTypePointer Input %int
+%ptr_output_vec4 = OpTypePointer Output %vec4
+%ptr_function_array = OpTypePointer Function %array
+%ptr_function_vec2 = OpTypePointer Function %vec2
+%push = OpVariable %ptr_push_constants PushConstant
+%index = OpVariable %ptr_input_int Input
+%position = OpVariable %ptr_output_vec4 Output
+%main = OpFunction %void None %function
+%entry = OpLabel
+%table = OpVariable %ptr_function_array Function %vertices
+%i = OpLoad %int %index
+%address = OpAccessChain %ptr_function_vec2 %table %i
+%unit = OpLoad %vec2 %address
+%p = OpAccessChain %ptr_push_vec4 %push %izero
+%rect = OpLoad %vec4 %p
+%origin = OpVectorShuffle %vec2 %rect %rect 0 1
+%extent = OpVectorShuffle %vec2 %rect %rect 2 3
+%scaled = OpFMul %vec2 %unit %extent
+%xy = OpFAdd %vec2 %origin %scaled
+%x = OpCompositeExtract %float %xy 0
+%y = OpCompositeExtract %float %xy 1
+%point = OpCompositeConstruct %vec4 %x %y %zero %one
+OpStore %position %point
+OpReturn
+OpFunctionEnd

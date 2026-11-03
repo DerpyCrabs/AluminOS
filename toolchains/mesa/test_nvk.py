@@ -19,6 +19,12 @@ class NativeNvkSources(unittest.TestCase):
             (a / 'backend.c').write_text('changed')
             self.assertNotEqual(original, native_build_id(a))
             (a / 'backend.c').write_text('original')
+            (a / 'fixtures').mkdir()
+            (a / 'fixtures' / 'composite.vert.spvasm').write_text('OpCapability Shader')
+            shader_id = native_build_id(a)
+            self.assertNotEqual(original, shader_id)
+            (a / 'fixtures' / 'composite.vert.spvasm').write_text('changed shader')
+            self.assertNotEqual(shader_id, native_build_id(a))
             (a / 'sources.json').write_text('{"sha": "updated"}')
             self.assertNotEqual(original, native_build_id(a))
 

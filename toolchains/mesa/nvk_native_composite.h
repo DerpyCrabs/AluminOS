@@ -1,0 +1,34 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef ALUMINOS_NVK_NATIVE_COMPOSITE_H
+#define ALUMINOS_NVK_NATIVE_COMPOSITE_H
+#include "nvk_native_texture.h"
+struct aluminos_nvk_compositor {
+   VkImage image;
+   VkImageView view;
+   VkDeviceMemory image_memory;
+   VkRenderPass pass;
+   VkFramebuffer framebuffer;
+   VkShaderModule shaders[3];
+   VkPipelineLayout layout;
+   VkPipeline pipelines[2];
+   VkDescriptorSetLayout set_layout;
+   VkDescriptorPool descriptors;
+   uint32_t width, height;
+};
+struct aluminos_nvk_draw {
+   uint32_t x, y, width, height;
+   uint32_t source_x, source_y, source_width, source_height;
+   VkDescriptorSet texture; /* null means solid premultiplied RGBA */
+   float color[4];
+};
+/* Resources must be retired before replacement/destruction. Commands only:
+ * the owner schedules queue submission, dependencies, presentation and fences. */
+VkResult aluminos_nvk_compositor_create(VkDevice, const VkPhysicalDeviceMemoryProperties *,
+   uint32_t, uint32_t, VkFormat, uint32_t, struct aluminos_nvk_compositor *);
+void aluminos_nvk_compositor_destroy(VkDevice, struct aluminos_nvk_compositor *);
+VkResult aluminos_nvk_compositor_bind(VkDevice, struct aluminos_nvk_compositor *,
+   const struct aluminos_nvk_texture *, VkDescriptorSet *);
+VkResult aluminos_nvk_compositor_unbind(VkDevice, struct aluminos_nvk_compositor *, VkDescriptorSet);
+VkResult aluminos_nvk_compositor_record(VkDevice, VkCommandBuffer,
+   const struct aluminos_nvk_compositor *, const struct aluminos_nvk_draw *, uint32_t);
+#endif

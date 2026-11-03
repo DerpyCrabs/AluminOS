@@ -1,24 +1,88 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native.h"
 #include "nvk_native_texture.h"
+#include "nvk_native_composite.h"
 #include "nvk_device.h"
 #include "nvk_entrypoints.h"
 #include <stdio.h>
 #include <string.h>
+
+static bool composite_qualification(VkDevice device, VkQueue queue, VkCommandPool pool, VkFence fence,
+   struct aluminos_nvk_compositor *compositor, VkDescriptorSet set, const uint32_t *pixels,
+   VkBuffer readback, void *mapped, unsigned step)
+{
+   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   VkCommandBuffer cmd = VK_NULL_HANDLE;
+   VkCommandBufferAllocateInfo allocate = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+   if (vk->AllocateCommandBuffers(device, &allocate, &cmd) != VK_SUCCESS) return false;
+   VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+   bool ok = false;
+   struct aluminos_nvk_draw draws[] = {
+      {.width = 32, .height = 24, .color = {20.0f/255, 40.0f/255, 60.0f/255, 1}},
+      {.x = 2 + step, .y = 3, .width = 12, .height = 10, .source_x = 2, .source_y = 1,
+       .source_width = 16, .source_height = 16, .texture = set},
+      {.x = 8, .y = 7, .width = 8, .height = 8, .source_x = 5, .source_y = 4,
+       .source_width = 16, .source_height = 16, .texture = set},
+      {.x = 0, .y = 12, .width = 9, .height = 8, .color = {16.0f/255, 32.0f/255, 8.0f/255, 64.0f/255}},
+   };
+   if (vk->BeginCommandBuffer(cmd, &begin) != VK_SUCCESS ||
+       aluminos_nvk_compositor_record(device, cmd, compositor, draws, 4) != VK_SUCCESS) goto finish;
+   VkBufferImageCopy copy = { .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+      .imageExtent = {32, 24, 1} };
+   vk->CmdCopyImageToBuffer(cmd, compositor->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+   VkMemoryBarrier host = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+   vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                          0, 1, &host, 0, NULL, 0, NULL);
+   if (vk->EndCommandBuffer(cmd) != VK_SUCCESS || vk->ResetFences(device, 1, &fence) != VK_SUCCESS) goto finish;
+   VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd };
+   if (vk->QueueSubmit(queue, 1, &submit, fence) != VK_SUCCESS ||
+       vk->WaitForFences(device, 1, &fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) goto finish;
+   for (unsigned y = 0; y < 24; y++) for (unsigned x = 0; x < 32; x++) {
+      uint8_t expected[4] = {0};
+      for (unsigned i = 0; i < 4; i++) {
+         const struct aluminos_nvk_draw *d = &draws[i];
+         if (x < d->x || y < d->y || x >= d->x + d->width || y >= d->y + d->height) continue;
+         uint8_t source[4];
+         if (d->texture) memcpy(source, &pixels[(d->source_y + y - d->y) * 16 + d->source_x + x - d->x], 4);
+         else for (unsigned k = 0; k < 4; k++) source[k] = (uint8_t)(d->color[k] * 255 + 0.5f);
+         for (unsigned k = 0; k < 4; k++) expected[k] = source[k] + (expected[k] * (255 - source[3]) + 127) / 255;
+      }
+      for (unsigned k = 0; k < 4; k++) {
+         int actual = ((uint8_t *)mapped)[(y * 32 + x) * 4 + k];
+         int delta = actual - expected[k];
+         if (delta < -1 || delta > 1) {
+            fprintf(stderr, "NVK composite mismatch step=%u xy=%u,%u channel=%u expected=%u actual=%d\n",
+                    step, x, y, k, expected[k], actual);
+            goto finish;
+         }
+      }
+   }
+   ok = true;
+finish:
+   vk->FreeCommandBuffers(device, pool, 1, &cmd);
+   return ok;
+}
 
 static bool texture_qualification(VkDevice device, VkQueue queue,
    const VkPhysicalDeviceMemoryProperties *heaps, VkCommandPool pool, VkBuffer readback, void *mapped)
 {
    struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
    struct aluminos_nvk_texture texture = {0};
+   struct aluminos_nvk_compositor compositor = {0};
+   VkDescriptorSet texture_set = VK_NULL_HANDLE;
    uint32_t pixels[16 * 16];
-   for (unsigned i = 0; i < 256; i++) pixels[i] = 0xff301020u + i;
+   for (unsigned i = 0; i < 256; i++) pixels[i] = 0x80302000u + i % 16;
    if (aluminos_nvk_texture_create(device, heaps, 16, 16, VK_FORMAT_R8G8B8A8_UNORM, &texture) != VK_SUCCESS)
       return false;
    bool ok = false;
    VkFence fence = VK_NULL_HANDLE;
    VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
    if (vk->CreateFence(device, &fence_info, NULL, &fence) != VK_SUCCESS) goto finish;
+   if (aluminos_nvk_compositor_create(device, heaps, 32, 24, VK_FORMAT_R8G8B8A8_UNORM, 1, &compositor) != VK_SUCCESS ||
+       aluminos_nvk_compositor_bind(device, &compositor, &texture, &texture_set) != VK_SUCCESS) goto finish;
    uint64_t total = 0;
    for (unsigned step = 0; step < 3; step++) {
       VkCommandBuffer cmd;
@@ -31,7 +95,7 @@ static bool texture_qualification(VkDevice device, VkQueue queue,
       struct aluminos_nvk_texture_rect rect = step ?
          (struct aluminos_nvk_texture_rect){3, 5, 4, 2} : (struct aluminos_nvk_texture_rect){0, 0, 16, 16};
       if (step == 1) for (unsigned y = 5; y < 7; y++)
-         for (unsigned x = 3; x < 7; x++) pixels[y * 16 + x] = 0xff123456;
+         for (unsigned x = 3; x < 7; x++) pixels[y * 16 + x] = 0x80402010;
       uint64_t copied = 0;
       if (aluminos_nvk_texture_upload(device, cmd, &texture, pixels, sizeof(pixels), 64,
           &rect, step == 2 ? 0 : 1, &copied) != VK_SUCCESS || copied != (step == 0 ? 1024 : step == 1 ? 32 : 0))
@@ -63,12 +127,16 @@ static bool texture_qualification(VkDevice device, VkQueue queue,
           vk->WaitForFences(device, 1, &fence, VK_TRUE, 2000000000ull) != VK_SUCCESS) goto finish;
       if (memcmp(mapped, pixels, sizeof(pixels))) goto finish;
       vk->FreeCommandBuffers(device, pool, 1, &cmd);
+      if (!composite_qualification(device, queue, pool, fence, &compositor, texture_set, pixels, readback, mapped, step)) goto finish;
    }
+   fprintf(stderr, "AluminOS: MESA composite frames=3 draws=12 alpha=verified motion=verified pixels=2304 upload-bytes=1056\n");
    fprintf(stderr, "AluminOS: MESA texture retained=1 updates=3 upload-bytes=%llu pixels=verified\n",
            (unsigned long long)total);
    ok = true;
 finish:
    if (fence) vk->DestroyFence(device, fence, NULL);
+   if (texture_set && aluminos_nvk_compositor_unbind(device, &compositor, texture_set) != VK_SUCCESS) ok = false;
+   aluminos_nvk_compositor_destroy(device, &compositor);
    aluminos_nvk_texture_destroy(device, &texture);
    return ok;
 }

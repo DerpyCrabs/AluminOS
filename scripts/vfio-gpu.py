@@ -597,6 +597,13 @@ def validate_mesa_result(code, serial):
     for i in range(2):
         if not lines.index(frontend[i]) < lines.index(renders[i]) < lines.index(devices[i]):
             raise RuntimeError('Vulkan render/device lifetime order mismatch')
+    composite = 'AluminOS: MESA composite frames=3 draws=12 alpha=verified motion=verified pixels=2304 upload-bytes=1056'
+    composites = [index for index, line in enumerate(lines) if line.startswith('AluminOS: MESA composite ')]
+    if len(composites) != 2 or any(lines[index] != composite for index in composites):
+        raise RuntimeError('Missing Vulkan composition verification')
+    for i, index in enumerate(composites):
+        if not lines.index(frontend[i]) < index < lines.index(renders[i]):
+            raise RuntimeError('Vulkan compositor/device lifetime order mismatch')
     texture = 'AluminOS: MESA texture retained=1 updates=3 upload-bytes=1056 pixels=verified'
     textures = [index for index, line in enumerate(lines) if line.startswith('AluminOS: MESA texture ')]
     if len(textures) != 2 or any(lines[index] != texture for index in textures):

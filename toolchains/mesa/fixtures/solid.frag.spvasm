@@ -1,0 +1,27 @@
+; SPDX-License-Identifier: MIT
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %output
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %output Location 0
+OpDecorate %constants Block
+OpMemberDecorate %constants 0 Offset 32
+%void = OpTypeVoid
+%function = OpTypeFunction %void
+%int = OpTypeInt 32 1
+%zero = OpConstant %int 0
+%float = OpTypeFloat 32
+%vec4 = OpTypeVector %float 4
+%constants = OpTypeStruct %vec4
+%ptr_push_constants = OpTypePointer PushConstant %constants
+%ptr_push_vec4 = OpTypePointer PushConstant %vec4
+%ptr_output_vec4 = OpTypePointer Output %vec4
+%push = OpVariable %ptr_push_constants PushConstant
+%output = OpVariable %ptr_output_vec4 Output
+%main = OpFunction %void None %function
+%entry = OpLabel
+%address = OpAccessChain %ptr_push_vec4 %push %zero
+%color = OpLoad %vec4 %address
+OpStore %output %color
+OpReturn
+OpFunctionEnd

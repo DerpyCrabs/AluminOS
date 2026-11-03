@@ -1,0 +1,46 @@
+; SPDX-License-Identifier: MIT
+; Fetch without filtering: the desktop supplies clipped one-to-one coordinates.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %output %position
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %output Location 0
+OpDecorate %position BuiltIn FragCoord
+OpDecorate %texture DescriptorSet 0
+OpDecorate %texture Binding 0
+OpDecorate %constants Block
+OpMemberDecorate %constants 0 Offset 16
+%void = OpTypeVoid
+%function = OpTypeFunction %void
+%int = OpTypeInt 32 1
+%ivec2 = OpTypeVector %int 2
+%ivec4 = OpTypeVector %int 4
+%zero = OpConstant %int 0
+%float = OpTypeFloat 32
+%vec2 = OpTypeVector %float 2
+%vec4 = OpTypeVector %float 4
+%image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%ptr_image = OpTypePointer UniformConstant %image
+%constants = OpTypeStruct %ivec4
+%ptr_push_constants = OpTypePointer PushConstant %constants
+%ptr_push_ivec4 = OpTypePointer PushConstant %ivec4
+%ptr_output_vec4 = OpTypePointer Output %vec4
+%ptr_input_vec4 = OpTypePointer Input %vec4
+%push = OpVariable %ptr_push_constants PushConstant
+%texture = OpVariable %ptr_image UniformConstant
+%output = OpVariable %ptr_output_vec4 Output
+%position = OpVariable %ptr_input_vec4 Input
+%main = OpFunction %void None %function
+%entry = OpLabel
+%p = OpLoad %vec4 %position
+%xy = OpVectorShuffle %vec2 %p %p 0 1
+%pixel = OpConvertFToS %ivec2 %xy
+%address = OpAccessChain %ptr_push_ivec4 %push %zero
+%offset4 = OpLoad %ivec4 %address
+%offset = OpVectorShuffle %ivec2 %offset4 %offset4 0 1
+%coordinate = OpIAdd %ivec2 %pixel %offset
+%img = OpLoad %image %texture
+%color = OpImageFetch %vec4 %img %coordinate Lod %zero
+OpStore %output %color
+OpReturn
+OpFunctionEnd

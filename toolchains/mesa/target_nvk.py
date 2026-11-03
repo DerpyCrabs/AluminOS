@@ -21,9 +21,9 @@ def replace_once(text, old, new):
 def native_build_id(root):
     # Include pinned dependencies and all native adapters, in stable path order.
     digest = hashlib.sha256()
-    paths = list(root.iterdir()) + list((root / "native").rglob("*.rs"))
+    paths = list(root.iterdir()) + list((root / "native").rglob("*.rs")) + list((root / "fixtures").glob("*.spvasm"))
     for path in sorted(paths):
-        if path.is_file() and path.suffix in ('.c', '.h', '.py', '.rs', '.json'):
+        if path.is_file() and path.suffix in ('.c', '.h', '.py', '.rs', '.json', '.spvasm'):
             data = path.read_bytes()
             digest.update(path.relative_to(root).as_posix().encode() + b'\0')
             digest.update(len(data).to_bytes(8, 'little'))
@@ -180,14 +180,14 @@ def run(work, sdk, env):
     write_changed(out / 'nvk_native_build_id.h',
                   ('static const uint8_t native_build_id[] = {' + ','.join(map(str, build_id)) + '};\n').encode())
     shader_header = '#include <stdint.h>\n'
-    for stage in ('vert', 'frag'):
-        shader = Path(__file__).with_name('fixtures') / ('triangle.' + stage + '.spvasm')
-        spirv = out / ('triangle.' + stage + '.spv')
+    for name in ('triangle.vert', 'triangle.frag', 'composite.vert', 'composite.frag', 'solid.frag'):
+        shader = Path(__file__).with_name('fixtures') / (name + '.spvasm')
+        spirv = out / (name + '.spv')
         subprocess.run(['spirv-as', '--target-env', 'spv1.3', str(shader), '-o', str(spirv)], env=env, check=True)
         subprocess.run(['spirv-val', '--target-env', 'vulkan1.1', str(spirv)], env=env, check=True)
         data = spirv.read_bytes()
         words = struct.unpack('<' + 'I' * (len(data) // 4), data)
-        shader_header += 'static const uint32_t triangle_' + stage + '[] = {' + ','.join(map(str, words)) + '};\n'
+        shader_header += 'static const uint32_t ' + name.replace('.', '_') + '[] = {' + ','.join(map(str, words)) + '};\n'
     write_changed(out / 'nvk_native_triangle.h', shader_header.encode())
     headers = source / 'src/nouveau/headers'
     previous = {}
@@ -227,7 +227,7 @@ def run(work, sdk, env):
                  work / 'target-build/src/compiler/nir', work / 'target-build/src/compiler', work / 'target-nak-c', source / 'src/nouveau/compiler', source / 'src/nouveau/mme',
                  source / 'src/nouveau', source / 'src/vulkan/wsi', work / 'target-build/src/vulkan/wsi']
     sources = [out / n for n in files if n.endswith('.c')]
-    sources += [Path(__file__).with_name('nvk_native_texture.c'), Path(__file__).with_name('nvk_native_owner.c'), Path(__file__).with_name('nvk_native_present.c'), Path(__file__).with_name('nvk_native_render.c'), Path(__file__).with_name('nvk_native_device.c'), Path(__file__).with_name('nvk_native.c'), Path(__file__).with_name('nvk_native_sync.c'), Path(__file__).with_name('nvk_native_memory.c'), out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
+    sources += [Path(__file__).with_name('nvk_native_composite.c'), Path(__file__).with_name('nvk_native_texture.c'), Path(__file__).with_name('nvk_native_owner.c'), Path(__file__).with_name('nvk_native_present.c'), Path(__file__).with_name('nvk_native_render.c'), Path(__file__).with_name('nvk_native_device.c'), Path(__file__).with_name('nvk_native.c'), Path(__file__).with_name('nvk_native_sync.c'), Path(__file__).with_name('nvk_native_memory.c'), out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
     mme = source / 'src/nouveau/mme'
     sources += [mme / n for n in file_list((mme / 'meson.build').read_text(), 'libnouveau_mme_files') if n.endswith('.c')]
     ninja = ['rule cc', '  command = $command', '  depfile = $out.d', '  deps = gcc',
