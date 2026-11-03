@@ -14,6 +14,8 @@ import subprocess
 from check_rust import cached_archive
 from prepare import prepare
 from target_bindings import run as build_bindings
+from target_nak_c import run as build_nak_c
+from target_nak_bindings import run as build_nak_bindings
 
 
 def verify_machines(output, count):
@@ -117,10 +119,14 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
                         '-Dmesa-clc=auto', '-Dllvm=disabled', '-Dshader-cache=disabled'], env=env, check=True)
     subprocess.run(['ninja', '-C', str(build), '-j4', 'src/compiler/nir/libnir.a',
                     'src/compiler/libcompiler.a'], env=env, check=True)
+    build_bindings(work, sdk, env)
+    build_nak_c(work, sdk, env)
+    build_nak_bindings(work, env)
     report = {}
     for relative, required in [
             ('src/compiler/nir/libnir.a', ['nir_shader_create', 'nir_opt_dce', 'nir_opt_algebraic']),
-            ('src/compiler/libcompiler.a', ['glsl_type_singleton_init_or_ref'])]:
+            ('src/compiler/libcompiler.a', ['glsl_type_singleton_init_or_ref']),
+            ('../target-nak-c/libnak_c.a', ['nak_preprocess_nir', 'nak_postprocess_nir'])]:
         archive_path = build / relative
         members = subprocess.check_output([str(llvm / 'llvm-ar'), 't', str(archive_path)], env=env, text=True).splitlines()
         headers = subprocess.check_output([str(llvm / 'llvm-readelf'), '-h', str(archive_path)], env=env, text=True)
@@ -136,7 +142,6 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
         'scope': 'native C compiler libraries only; no guest execution or Vulkan',
         'sdk': str(sdk), 'libraries': report,
     }, indent=2) + '\n')
-    build_bindings(work, sdk, env)
     print('Native C compiler archives: all members x86_64, full NIR implementation verified.', flush=True)
 
 

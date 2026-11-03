@@ -1409,3 +1409,20 @@ Artifacts and the binding receipt live in `target/mesa/target-compiler-rust/`;
 Cargo output lives in `target/mesa/target-rust/`. These replace the host C ABI
 for the compiler wrapper, but are not yet linked/executed in a guest. Target
 NAK dependencies, C lowering passes, Vulkan backend and GPU execution remain.
+
+The native build also compiles all 14 upstream NAK C lowering sources and the
+algebraic generator output into `target/mesa/target-nak-c/libnak_c.a`. Sources
+come from upstream's explicit Meson list; Ninja dependency files retain
+incremental rebuilds. Its 15 x86_64 objects and preprocessing/postprocessing
+entry points are checked by the same archive validator.
+
+NIL's generated C declaration header omits the unnecessary drm_fourcc include:
+its modifier declarations already use fixed-width integers and emitted numeric
+constants. No ioctl compatibility header is introduced. Native NAK Rust bindings
+are generated directly from nak_private.h with the AluminOS C flags, sharing
+NIR types with the target compiler crate; Linux hardware-test/winsys declarations
+are excluded. The bindings crate builds with the native JSON target.
+`spark-2/run.lRN7Nv27` verified this combined target build; eight preparation
+regressions passed. The subsequent incremental-build-log isolation check is
+recorded in `target/nvk-port/mesa-target-nak-final.log`. Rust NAK's remaining
+target dependencies and runtime hooks still need integration before guest use.

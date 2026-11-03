@@ -45,5 +45,25 @@ class TargetBindings(unittest.TestCase):
                           '-D__aluminos__=1', '-DNDEBUG'])
 
 
+class TargetNakSources(unittest.TestCase):
+    def test_uses_c_sources_only_and_rejects_paths(self):
+        from target_nak_c import source_files
+        self.assertEqual(source_files("libnak_c_files = files(\n 'nak.h', 'nak_nir.c',\n)"), ['nak_nir.c'])
+        with self.assertRaises(ValueError):
+            source_files("libnak_c_files = files(\n '../outside.c',\n)")
+
+    def test_ninja_path_escaping(self):
+        from target_nak_c import ninja_path
+        self.assertEqual(ninja_path('/a b/c$d:e'), '/a$ b/c$$d$:e')
+
+    def test_nil_config_omits_only_unneeded_drm_include(self):
+        from target_nak_c import native_nil_config
+        original = 'includes = ["nv_device_info.h", "util/format/u_format.h", "drm-uapi/drm_fourcc.h"]\n'
+        self.assertEqual(native_nil_config(original),
+                         'includes = ["nv_device_info.h", "util/format/u_format.h"]\n')
+        with self.assertRaises(ValueError):
+            native_nil_config('includes = []\n')
+
+
 if __name__ == '__main__':
     unittest.main()
