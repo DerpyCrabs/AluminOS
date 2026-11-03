@@ -7,7 +7,10 @@ use crate::{nvidia_gr as gr,nvidia_gpu_vm as vm};
 
 pub(super) struct Context {
     buffers:alloc::vec::Vec<RetainedBuffer>,
-    tables:RetainedBuffer,
+    tables:alloc::vec::Vec<RetainedBuffer>,
+    domain:&'static crate::dma::Domain<'static,'static>,
+    frames:&'static crate::frame_owner::Frames,
+    reserved:alloc::vec::Vec<vm::Reservation>,
     entries:alloc::vec::Vec<[u8;32]>,
 }
 impl Context {
@@ -41,27 +44,23 @@ impl Context {
             .map_err(|_|HostError::Denied)?;
         let root=cpu.address().get();
         vm::build_reserved(cpu.as_bytes_mut(),root,&mappings,reserved).map_err(|_|HostError::Invalid)?;
-        Ok(Self {buffers,tables:cpu.publish(),entries})
+        let mut reserved=reserved.to_vec();reserved.push(vm::Reservation {va:base,bytes:limit-base});
+        Ok(Self {buffers,tables:alloc::vec![cpu.publish()],entries,domain,frames,reserved})
     }
-    pub(super) fn root(&self)->u64 {self.tables.address().get()}
+    pub(super) fn root(&self)->u64 {self.tables[0].address().get()}
     /// Caller has drained every channel using this VM and retains both old and
     /// new backing. No submissions may resume before successful TLB invalidation.
     pub(super) unsafe fn update_page(&mut self,va:u64,old:Option<u64>,new:Option<u64>)->Result<(),Error> {
-        let read=|offset:usize|->Result<u64,vm::Error> {
-            let mut value=0;
-            for i in 0..4 {
-                // SAFETY: CPU owns the immutable directory and idle leaf entries.
-                value|=u64::from(unsafe {self.tables.read_u16(offset+i*2)}.map_err(|_|vm::Error::Bounds)?)<<(i*16);
-            }
-            Ok(value)
-        };
-        let offset=vm::leaf_offset(self.root(),self.tables.len(),va,read).map_err(|_|HostError::Invalid)?;
-        let value=vm::page_transition(read(offset).map_err(|_|HostError::Invalid)?,old,new).map_err(|_|HostError::Denied)?;
-        for i in 0..4 {
-            // SAFETY: caller excludes GPU access until the new entry is visible.
-            unsafe {self.tables.write_u16(offset+i*2,(value>>(i*16)) as u16)}.map_err(|_|HostError::Denied)?;
-        }
-        self.tables.before_doorbell();Ok(())
+        if self.reserved.iter().any(|r|va>=r.va && va<r.va+r.bytes) {return Err(HostError::Denied.into());}
+        // Validate physical extents before publishing even an empty directory.
+        vm::page_transition(old.map_or(Ok(0),|p|vm::page_entry(p,vm::Aperture::CoherentRam)).map_err(|_|HostError::Invalid)?,old,new).map_err(|_|HostError::Invalid)?;
+        let root=self.root();
+        let mut idle=IdleTables(self);
+        let address=vm::grow_leaf(&mut idle,root,va,old.is_none() && new.is_some()).map_err(|_|HostError::Invalid)?;
+        use vm::Tables;
+        let value=vm::page_transition(idle.read(address).map_err(|_|HostError::Invalid)?,old,new).map_err(|_|HostError::Denied)?;
+        idle.write(address,value).map_err(|_|HostError::Denied)?;
+        Ok(())
     }
     pub(super) fn promotion(&self,client:u32,channel:u32)->Result<[u8;560],Error> {
         if client==0 || channel==0 {return Err(HostError::Invalid.into());}
@@ -79,8 +78,45 @@ impl Context {
     pub(super) unsafe fn reclaim_quiesced(self) {
         // SAFETY: caller supplies the common quiescence proof for this owner.
         unsafe {
-            drop(self.tables.reclaim_quiesced());
+            for table in self.tables {drop(table.reclaim_quiesced());}
             for buffer in self.buffers {drop(buffer.reclaim_quiesced());}
         }
+    }
+}
+
+// Constructed only while update_page's caller holds the idle-VM guarantee.
+struct IdleTables<'a>(&'a mut Context);
+impl IdleTables<'_> {
+    fn locate(&self,address:u64)->Result<(usize,usize),vm::Error> {
+        if address&7!=0 {return Err(vm::Error::Address);}
+        self.0.tables.iter().enumerate().find_map(|(i,b)| {
+            address.checked_sub(b.address().get()).and_then(|offset| {
+                if offset<=b.len() as u64-8 {Some((i,offset as usize))}else{None}
+            })
+        }).ok_or(vm::Error::Bounds)
+    }
+}
+impl vm::Tables for IdleTables<'_> {
+    fn read(&self,address:u64)->Result<u64,vm::Error> {
+        let (i,offset)=self.locate(address)?;let mut value=0;
+        for word in 0..4 {
+            // SAFETY: table storage is CPU-owned while the VM is idle.
+            value|=u64::from(unsafe {self.0.tables[i].read_u16(offset+word*2)}.map_err(|_|vm::Error::Bounds)?)<<(word*16);
+        }
+        Ok(value)
+    }
+    fn write(&mut self,address:u64,value:u64)->Result<(),vm::Error> {
+        let (i,offset)=self.locate(address)?;
+        for word in 0..4 {
+            // SAFETY: no queue is admitted until the final TLB invalidate.
+            unsafe {self.0.tables[i].write_u16(offset+word*2,(value>>(word*16)) as u16)}.map_err(|_|vm::Error::Bounds)?;
+        }
+        self.0.tables[i].before_doorbell();Ok(())
+    }
+    fn allocate(&mut self)->Result<u64,vm::Error> {
+        let pages=self.0.frames.allocate(1,1).map_err(|_|vm::Error::Bounds)?;
+        let mut cpu=self.0.domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|vm::Error::Bounds)?;
+        cpu.as_bytes_mut().fill(0);let address=cpu.address().get();
+        self.0.tables.push(cpu.publish());Ok(address)
     }
 }

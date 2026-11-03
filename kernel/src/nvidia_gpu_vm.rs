@@ -153,3 +153,38 @@ pub fn page_transition(observed:u64,old:Option<u64>,new:Option<u64>)->Result<u64
     if observed!=expected {return Err(Error::Overlap);}
     Ok(value)
 }
+
+/// Storage remains owned until VM quiescence. allocate returns a new zeroed
+/// directory; read/write reject physical addresses outside owned table pages.
+pub trait Tables {
+    fn read(&self,address:u64)->Result<u64,Error>;
+    fn write(&mut self,address:u64,value:u64)->Result<(),Error>;
+    fn allocate(&mut self)->Result<u64,Error>;
+}
+
+/// Grow a small-page path in an idle VM. On failure, the caller must keep the
+/// queue stopped: already published empty directories remain owned, not freed.
+/// This deliberately does not reclaim directories when a leaf is unmapped.
+pub fn grow_leaf(tables:&mut impl Tables,root:u64,va:u64,create:bool)->Result<u64,Error> {
+    if root==0 || root&4095!=0 || root>=1<<40 || va<VA_BASE || va>=VA_LIMIT || va&4095!=0 {return Err(Error::Address);}
+    let mut table=root;let mut visited=[0u64;5];visited[0]=root;
+    for (level,(shift,mask,stride,half)) in [(47,3,8,0),(38,511,8,0),(29,511,8,0),(21,255,16,8)].into_iter().enumerate() {
+        let at=table+((va>>shift)&mask)*stride+half;
+        let entry=tables.read(at)?;
+        let child=if entry==0 {
+            if !create {return Err(Error::Address);}
+            let child=tables.allocate()?;
+            if child==0 || child&4095!=0 || child>=1<<40 || visited[..=level].contains(&child) {return Err(Error::Address);}
+            // Allocation is fully initialized before making it GPU-reachable.
+            tables.write(at,(child>>4)|12)?;child
+        }else {
+            if entry&255!=12 || entry>>36!=0 {return Err(Error::Address);}
+            (entry&!255)<<4
+        };
+        if visited[..=level].contains(&child) {return Err(Error::Overlap);}
+        visited[level+1]=child;table=child;
+    }
+    let leaf=table+((va>>12)&511)*8;
+    tables.read(leaf)?; // ownership of the final table is checked too
+    Ok(leaf)
+}

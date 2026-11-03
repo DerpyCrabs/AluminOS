@@ -189,3 +189,37 @@ fn gpu_vm_map_unmap_requires_expected_leaf_and_rejects_duplicate_mapping() {
         assert!(vm::page_transition(present,Some(bad),None).is_err());
     }
 }
+
+#[test]
+fn gpu_vm_grows_discontiguous_owned_directories_and_reuses_paths() {
+    struct Model {pages:std::collections::BTreeMap<u64,[u64;512]>,next:u64,remaining:usize}
+    impl vm::Tables for Model {
+        fn read(&self,a:u64)->Result<u64,vm::Error> {self.pages.get(&(a&!4095)).map(|p|p[((a&4095)/8) as usize]).ok_or(vm::Error::Bounds)}
+        fn write(&mut self,a:u64,v:u64)->Result<(),vm::Error> {self.pages.get_mut(&(a&!4095)).ok_or(vm::Error::Bounds)?[((a&4095)/8) as usize]=v;Ok(())}
+        fn allocate(&mut self)->Result<u64,vm::Error> {
+            if self.remaining==0 {return Err(vm::Error::Bounds);}
+            self.remaining-=1;self.next-=0x3000;self.pages.insert(self.next,[0;512]);Ok(self.next)
+        }
+    }
+    use vm::Tables;
+    let root=0x1000000;let mut m=Model {pages:[(root,[0;512])].into(),next:root,remaining:16};
+    let va=(1<<39)+0x600000;
+    let at=vm::grow_leaf(&mut m,root,va,true).unwrap();assert_eq!(m.pages.len(),5);
+    m.write(at,vm::page_entry(0x20000000,Aperture::CoherentRam).unwrap()).unwrap();
+    assert_eq!(vm::grow_leaf(&mut m,root,va,false),Ok(at));
+    assert_eq!(vm::grow_leaf(&mut m,root,va+4096,true),Ok(at+8));assert_eq!(m.pages.len(),5);
+    assert_eq!(m.read(at+8),Ok(0));
+    assert!(vm::grow_leaf(&mut m,root,va+(1<<21),false).is_err());
+    vm::grow_leaf(&mut m,root,va+(1<<21),true).unwrap();assert_eq!(m.pages.len(),6);
+    m.remaining=0;assert!(vm::grow_leaf(&mut m,root,1<<47,true).is_err());
+    assert_eq!(m.read(root+8),Ok(0)); // no parent published on allocation failure
+    let before=m.pages.len();m.remaining=2;
+    assert!(vm::grow_leaf(&mut m,root,1<<47,true).is_err());
+    assert_eq!(m.pages.len(),before+2); // partial path remains owned
+    m.remaining=2;vm::grow_leaf(&mut m,root,1<<47,true).unwrap();
+    assert_eq!(m.pages.len(),before+4); // resume without leaking duplicate tables
+    m.write(root+8,(root>>4)|12).unwrap();
+    assert!(vm::grow_leaf(&mut m,root,1<<47,false).is_err()); // cycle
+    m.write(root+8,(0x80000000>>4)|12).unwrap();
+    assert!(vm::grow_leaf(&mut m,root,1<<47,false).is_err()); // foreign page
+}

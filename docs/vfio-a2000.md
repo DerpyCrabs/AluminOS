@@ -1519,3 +1519,13 @@ transitions reject an unexpected old mapping and duplicate map/unmap operations.
 The diagnostic no longer preallocates its replacement page. It still uses existing
 leaf directories and retains both allocations until reset; directory growth and
 early reclamation remain outstanding. Reproduction uses the same NAK command.
+
+`mind/run.VmBMkY5h` additionally passed both hardware cycles fetching resident
+commands through a newly mapped VA in a previously absent directory branch.
+The VM owner now grows zeroed, independently allocated table pages while idle,
+retains them through reset and checks every walked physical address against its
+owned table storage. Context/shared/local reservations remain excluded.
+Host tests cover discontiguous pages, path reuse, allocation failure with retained
+partial growth, cycles and foreign tables. This removes the prebuilt-directory
+restriction; concurrent updates, directory reclamation and the NVK API bridge
+remain outstanding. The same NAK probe command reproduces this qualification.

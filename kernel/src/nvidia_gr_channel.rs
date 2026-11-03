@@ -96,6 +96,9 @@ impl Channel {
         // No GPU submission is admitted while the VA is absent. Requiring a
         // zero old PTE also checks that unmap actually removed the old mapping.
         unsafe {self.context.update_page(va,None,Some(new))?;}
+        let (new_va,physical)=self.compute.as_ref().ok_or(HostError::Invalid)?.growth_mapping();
+        // SAFETY: the same stopped VM owner retains the immutable command page.
+        unsafe {self.context.update_page(new_va,None,Some(physical))?;}
         self.invalidate_vm()?;
         self.compute.as_mut().ok_or(HostError::Invalid)?.commit_replacement();
         self.failed=false;Ok(())

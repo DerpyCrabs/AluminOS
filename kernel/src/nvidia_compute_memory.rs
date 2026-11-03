@@ -2,7 +2,7 @@
 use super::{Error,RetainedBuffer,compute_image as image};
 use aluminos_acpi::host::HostError;
 use crate::nvidia_gpu_vm as vm;
-pub(super) struct ComputeMemory {code:RetainedBuffer,qmd:RetainedBuffer,result:RetainedBuffer,push:RetainedBuffer,spare:Option<RetainedBuffer>,rebound:bool,domain:&'static crate::dma::Domain<'static,'static>,frames:&'static crate::frame_owner::Frames}
+pub(super) struct ComputeMemory {code:RetainedBuffer,qmd:RetainedBuffer,result:RetainedBuffer,push:RetainedBuffer,spare:Option<RetainedBuffer>,rebound:bool,push_va:u64,domain:&'static crate::dma::Domain<'static,'static>,frames:&'static crate::frame_owner::Frames}
 const IMAGE:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/compute-image.bin"));
 impl ComputeMemory {
     pub(super) fn prepare(domain:&'static crate::dma::Domain<'static,'static>,frames:&'static crate::frame_owner::Frames)->Result<Self,Error> {
@@ -33,7 +33,7 @@ impl ComputeMemory {
             }
         }
         let push=allocate(4096,&|out|out.copy_from_slice(&push_image))?;
-        Ok(Self {code,qmd,result,push,spare:None,rebound:false,domain,frames})
+        Ok(Self {code,qmd,result,push,spare:None,rebound:false,push_va:0x500000,domain,frames})
     }
     pub(super) fn mappings(&self)->[vm::Mapping;4] {
         [(image::QMD,&self.qmd),(image::RESULT,&self.result),(image::CODE,&self.code),(0x500000,&self.push)]
@@ -45,8 +45,8 @@ impl ComputeMemory {
         let mut pushes=alloc::vec::Vec::new();
         // Fill all usable ring slots on the first dispatch, crossing wrap with
         // an incomplete method split between two different GPFIFO entries.
-        if index==0 {pushes.resize(508,Push {address:0x500000,bytes:4,incomplete:false,no_prefetch:false});}
-        let address=0x500010+index as u64*16;
+        if index==0 {pushes.resize(508,Push {address:self.push_va,bytes:4,incomplete:false,no_prefetch:false});}
+        let address=self.push_va+16+index as u64*16;
         pushes.push(Push {address,bytes:8,incomplete:true,no_prefetch:false});
         pushes.push(Push {address:address+8,bytes:8,incomplete:false,no_prefetch:true});
         Ok(pushes)
@@ -78,7 +78,9 @@ impl ComputeMemory {
         self.spare=Some(cpu.publish());
         Ok((image::RESULT,self.result.address().get(),address))
     }
+    pub(super) fn growth_mapping(&self)->(u64,u64) {((1<<39)+0x600000,self.push.address().get())}
     pub(super) fn commit_replacement(&mut self) {
+        self.push_va=self.growth_mapping().0;
         core::mem::swap(&mut self.result,self.spare.as_mut().expect("prepared replacement"));self.rebound=true;
     }
     pub(super) unsafe fn reclaim_quiesced(self) {
