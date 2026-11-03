@@ -143,3 +143,13 @@ pub fn invalidate_pdb(root:u64)->Result<[u32;3],Error> {
     if root==0 || root&4095!=0 || root>=1<<40 {return Err(Error::Address);}
     Ok([((root>>8) as u32)|2,0,(1<<31)|(1<<7)|(1<<6)|1])
 }
+
+/// Validate an idle coherent-RAM leaf transition before any store. None is an
+/// absent PTE, not physical address zero. Numeric addresses convey no ownership.
+pub fn page_transition(observed:u64,old:Option<u64>,new:Option<u64>)->Result<u64,Error> {
+    if old.is_none() && new.is_none() {return Err(Error::Address);}
+    let expected=old.map_or(Ok(0),|p|page_entry(p,Aperture::CoherentRam))?;
+    let value=new.map_or(Ok(0),|p|page_entry(p,Aperture::CoherentRam))?;
+    if observed!=expected {return Err(Error::Overlap);}
+    Ok(value)
+}

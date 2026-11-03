@@ -46,9 +46,7 @@ impl Context {
     pub(super) fn root(&self)->u64 {self.tables.address().get()}
     /// Caller has drained every channel using this VM and retains both old and
     /// new backing. No submissions may resume before successful TLB invalidation.
-    pub(super) unsafe fn replace_page(&mut self,va:u64,old:u64,new:u64)->Result<(),Error> {
-        let expected=vm::page_entry(old,vm::Aperture::CoherentRam).map_err(|_|HostError::Invalid)?;
-        let value=vm::page_entry(new,vm::Aperture::CoherentRam).map_err(|_|HostError::Invalid)?;
+    pub(super) unsafe fn update_page(&mut self,va:u64,old:Option<u64>,new:Option<u64>)->Result<(),Error> {
         let read=|offset:usize|->Result<u64,vm::Error> {
             let mut value=0;
             for i in 0..4 {
@@ -58,7 +56,7 @@ impl Context {
             Ok(value)
         };
         let offset=vm::leaf_offset(self.root(),self.tables.len(),va,read).map_err(|_|HostError::Invalid)?;
-        if read(offset).map_err(|_|HostError::Invalid)?!=expected {return Err(HostError::Denied.into());}
+        let value=vm::page_transition(read(offset).map_err(|_|HostError::Invalid)?,old,new).map_err(|_|HostError::Denied)?;
         for i in 0..4 {
             // SAFETY: caller excludes GPU access until the new entry is visible.
             unsafe {self.tables.write_u16(offset+i*2,(value>>(i*16)) as u16)}.map_err(|_|HostError::Denied)?;

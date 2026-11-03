@@ -173,3 +173,19 @@ fn gpu_vm_invalidation_targets_owned_pdb_with_global_ack_and_sysmembar() {
     assert_eq!(vm::invalidate_pdb((1<<40)-4096),Ok([0xfffffff2,0,0x800000c1]));
     for bad in [0,1,4097,1<<40,u64::MAX] {assert!(vm::invalidate_pdb(bad).is_err());}
 }
+
+#[test]
+fn gpu_vm_map_unmap_requires_expected_leaf_and_rejects_duplicate_mapping() {
+    let old=0x20000000;let new=0x30000000;
+    let present=vm::page_entry(old,Aperture::CoherentRam).unwrap();
+    assert_eq!(vm::page_transition(present,Some(old),None),Ok(0));
+    assert_eq!(vm::page_transition(0,None,Some(new)),vm::page_entry(new,Aperture::CoherentRam));
+    assert!(vm::page_transition(present,None,Some(new)).is_err());
+    assert!(vm::page_transition(0,Some(old),None).is_err());
+    assert!(vm::page_transition(present,Some(new),None).is_err());
+    assert!(vm::page_transition(0,None,None).is_err());
+    for bad in [0,1,1<<40] {
+        assert!(vm::page_transition(0,None,Some(bad)).is_err());
+        assert!(vm::page_transition(present,Some(bad),None).is_err());
+    }
+}

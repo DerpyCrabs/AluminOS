@@ -495,7 +495,7 @@ def validate_display_windows(lines):
 
 def validate_native_result(code, serial, require_nak=False):
     lines = serial.splitlines()
-    nak = 'AluminOS: NVIDIA NAK sm=86 qmd=3 nop=1 stores=2 code-va-bits=39 push=resident split=true ring-wrap=true rebind=verified results=verified guards=unchanged compiler=host gpu-executed=true'
+    nak = 'AluminOS: NVIDIA NAK sm=86 qmd=3 nop=1 stores=2 code-va-bits=39 push=resident split=true ring-wrap=true rebind=allocate-unmap-map results=verified guards=unchanged compiler=host gpu-executed=true'
     nak_lines = [line for line in lines if line.startswith('AluminOS: NVIDIA NAK ')]
     required = ['AluminOS: NVIDIA GR graphics=c797 compute=c7c0 completions=2 fence=system-visible guards=unchanged alloc-free=verified submissions=1028 ring-wrap=verified admission=exclusive',
                 'AluminOS: LAUNCH contract=verified',

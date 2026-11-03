@@ -2,7 +2,7 @@
 use super::{Error,RetainedBuffer,compute_image as image};
 use aluminos_acpi::host::HostError;
 use crate::nvidia_gpu_vm as vm;
-pub(super) struct ComputeMemory {code:RetainedBuffer,qmd:RetainedBuffer,result:RetainedBuffer,push:RetainedBuffer,spare:RetainedBuffer,rebound:bool}
+pub(super) struct ComputeMemory {code:RetainedBuffer,qmd:RetainedBuffer,result:RetainedBuffer,push:RetainedBuffer,spare:Option<RetainedBuffer>,rebound:bool,domain:&'static crate::dma::Domain<'static,'static>,frames:&'static crate::frame_owner::Frames}
 const IMAGE:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/compute-image.bin"));
 impl ComputeMemory {
     pub(super) fn prepare(domain:&'static crate::dma::Domain<'static,'static>,frames:&'static crate::frame_owner::Frames)->Result<Self,Error> {
@@ -20,7 +20,6 @@ impl ComputeMemory {
         }
         let qmd=allocate(4096,&|out|out.copy_from_slice(&qmd_image))?;
         let result=allocate(4096,&|out|out.fill(0xa5))?;
-        let spare=allocate(4096,&|out|out.fill(0xa5))?;
         let mut push_image=[0u8;4096];
         // An immediate NO_OPERATION and three immutable dispatch packets.
         push_image[..4].copy_from_slice(&0x80002040u32.to_le_bytes());
@@ -34,7 +33,7 @@ impl ComputeMemory {
             }
         }
         let push=allocate(4096,&|out|out.copy_from_slice(&push_image))?;
-        Ok(Self {code,qmd,result,push,spare,rebound:false})
+        Ok(Self {code,qmd,result,push,spare:None,rebound:false,domain,frames})
     }
     pub(super) fn mappings(&self)->[vm::Mapping;4] {
         [(image::QMD,&self.qmd),(image::RESULT,&self.result),(image::CODE,&self.code),(0x500000,&self.push)]
@@ -55,7 +54,7 @@ impl ComputeMemory {
     /// Caller has observed shader completion plus FIFO drain (or not submitted).
     pub(super) fn verify(&self,completed:usize)->Result<(),Error> {
         self.verify_buffer(&self.result,completed)?;
-        if self.rebound {self.verify_buffer(&self.spare,image::COUNT)?;}
+        if self.rebound {self.verify_buffer(self.spare.as_ref().ok_or(HostError::Invalid)?,image::COUNT)?;}
         Ok(())
     }
     fn verify_buffer(&self,buffer:&RetainedBuffer,completed:usize)->Result<(),Error> {
@@ -68,16 +67,22 @@ impl ComputeMemory {
         }
         Ok(())
     }
-    pub(super) fn replacement(&self)->Result<(u64,u64,u64),Error> {
+    pub(super) fn replacement(&mut self)->Result<(u64,u64,u64),Error> {
         if self.rebound {return Err(HostError::Invalid.into());}
-        self.verify(image::COUNT)?;self.verify_buffer(&self.spare,0)?;
-        Ok((image::RESULT,self.result.address().get(),self.spare.address().get()))
+        self.verify(image::COUNT)?;
+        if self.spare.is_some() {return Err(HostError::Invalid.into());}
+        // Allocate only after the original queue has executed and drained.
+        let pages=self.frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
+        let mut cpu=self.domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+        cpu.as_bytes_mut().fill(0xa5);let address=cpu.address().get();
+        self.spare=Some(cpu.publish());
+        Ok((image::RESULT,self.result.address().get(),address))
     }
     pub(super) fn commit_replacement(&mut self) {
-        core::mem::swap(&mut self.result,&mut self.spare);self.rebound=true;
+        core::mem::swap(&mut self.result,self.spare.as_mut().expect("prepared replacement"));self.rebound=true;
     }
     pub(super) unsafe fn reclaim_quiesced(self) {
         // SAFETY: caller has revoked the common context by final requester FLR.
-        unsafe {drop(self.code.reclaim_quiesced());drop(self.qmd.reclaim_quiesced());drop(self.result.reclaim_quiesced());drop(self.push.reclaim_quiesced());drop(self.spare.reclaim_quiesced());}
+        unsafe {drop(self.code.reclaim_quiesced());drop(self.qmd.reclaim_quiesced());drop(self.result.reclaim_quiesced());drop(self.push.reclaim_quiesced());if let Some(spare)=self.spare {drop(spare.reclaim_quiesced());}}
     }
 }

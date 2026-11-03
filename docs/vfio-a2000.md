@@ -1511,3 +1511,11 @@ as NVK does at command-buffer begin. Use the same NAK probe command above;
 raw evidence remains under the corresponding `target/remote-evidence/mind/`
 directories. This establishes idle page replacement, not a dynamic allocator,
 live directory growth, concurrent rebind, or early reclamation of old backing.
+
+`mind/run.nAGvT3XS` extends that qualification to allocation after queue execution,
+explicit unmap/invalidate, then map/invalidate at the same VA. Both final hardware
+cycles passed, including untouched old backing and guarded new results. Leaf
+transitions reject an unexpected old mapping and duplicate map/unmap operations.
+The diagnostic no longer preallocates its replacement page. It still uses existing
+leaf directories and retains both allocations until reset; directory growth and
+early reclamation remain outstanding. Reproduction uses the same NAK command.

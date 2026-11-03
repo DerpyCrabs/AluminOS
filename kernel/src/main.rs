@@ -775,7 +775,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             #[cfg(feature="test-nvidia-compute")]
             {
                 assert_eq!(nvidia.compute_stores,2);
-                writeln!(console,"AluminOS: NVIDIA NAK sm=86 qmd=3 nop=1 stores=2 code-va-bits=39 push=resident split=true ring-wrap=true rebind=verified results=verified guards=unchanged compiler=host gpu-executed=true").expect("serial failed");
+                writeln!(console,"AluminOS: NVIDIA NAK sm=86 qmd=3 nop=1 stores=2 code-va-bits=39 push=resident split=true ring-wrap=true rebind=allocate-unmap-map results=verified guards=unchanged compiler=host gpu-executed=true").expect("serial failed");
             }
             assert_eq!(nvidia.gr_completions,2);assert_eq!(nvidia.gr_submissions,1028);
             writeln!(console, "AluminOS: NVIDIA GR graphics=c797 compute=c7c0 completions=2 fence=system-visible guards=unchanged alloc-free=verified submissions=1028 ring-wrap=verified admission=exclusive").expect("serial failed");
