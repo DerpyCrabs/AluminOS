@@ -1,5 +1,5 @@
-//! Original GR completion packets from NVIDIA MIT R615 class definitions.
-//! These exercise native submission, not shader compilation or rendering.
+//! Original GR packet encoders from NVIDIA MIT R615 class definitions.
+//! Memory ownership, channel initialization and completion waits belong to the caller.
 #![forbid(unsafe_code)]
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -61,4 +61,28 @@ pub fn promote_entry(id:u16,physical:u64,virtual_address:u64,requirement:Require
     out[24..28].copy_from_slice(&5u32.to_le_bytes());
     out[28..30].copy_from_slice(&id.to_le_bytes());out[30]=u8::from(initialize);
     Ok(out)
+}
+
+/// Launch a resident QMD 3.0 on an initialized Ampere compute channel. QMD
+/// storage is 256-byte aligned and must remain immutable/owned until completion.
+/// This packet does not wait: several launches may precede one batch completion.
+pub fn compute_dispatch(class_engine:u32,qmd:u64,bytes:usize)->Result<[u32;6],Error> {
+    if class_engine&0xffff!=Class::Compute.id() || class_engine>>16>=31 {return Err(Error::Class);}
+    // SEND_PCAS_A carries a 32-bit address shifted by eight, independently of
+    // the 49-bit program/data addresses stored inside the QMD.
+    if bytes!=256 || qmd==0 || qmd&255!=0 || qmd.checked_add(256).is_none_or(|end|end>1<<40) {
+        return Err(Error::Address);
+    }
+    Ok([header(0,1)|(1<<13),class_engine,
+        header(0x2b4,1)|(1<<13),(qmd>>8) as u32,
+        header(0x2c0,1)|(1<<13),3]) // INVALIDATE_COPY_SCHEDULE
+}
+
+/// End a compute batch: wait for prior shader work, then release a system-visible
+/// fence. A front-end semaphore alone is insufficient proof of shader completion.
+pub fn compute_completion(class_engine:u32,address:u64,value:u32)->Result<[u32;10],Error> {
+    let release=release(Class::Compute,class_engine,address,value)?;
+    let words=release.words();
+    Ok([words[0],words[1],header(0x110,1)|(1<<13),0,
+        words[2],words[3],words[4],words[5],words[6],words[7]])
 }

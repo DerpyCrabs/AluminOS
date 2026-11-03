@@ -63,3 +63,46 @@ fn nvidia_gr_context_requirements_bound_allocations_and_encode_owned_ram() {
         assert!(gr::requirement(&info,2,16).is_err());
     }
 }
+
+#[test]
+fn nvidia_compute_dispatch_preserves_qmd_address_and_batches_without_waits() {
+    for address in [256, 0x1234567800, (1u64<<40)-256] {
+        let packet=gr::compute_dispatch(0xc7c0,address,256).unwrap();
+        let mut methods=Vec::new();
+        for pair in packet.chunks_exact(2) {
+            assert_eq!(pair[0]>>29,1);
+            assert_eq!((pair[0]>>13)&7,1);
+            assert_eq!((pair[0]>>16)&0x1fff,1);
+            methods.push(((pair[0]&0xfff)*4,pair[1]));
+        }
+        assert_eq!(methods,[(0,0xc7c0),(0x2b4,(address>>8) as u32),(0x2c0,3)]);
+        assert!(!methods.iter().any(|(method,_)|*method==0x110));
+    }
+    for address in [0,1,255,257,1<<40,u64::MAX] {
+        assert!(gr::compute_dispatch(0xc7c0,address,256).is_err());
+    }
+    for bytes in [0,255,257,384,usize::MAX] {
+        assert!(gr::compute_dispatch(0xc7c0,256,bytes).is_err());
+    }
+    for class in [0,0xc797,0xc7b5,(31<<16)|0xc7c0] {
+        assert!(gr::compute_dispatch(class,256,256).is_err());
+    }
+}
+
+#[test]
+fn nvidia_compute_completion_orders_shader_idle_before_flushed_release() {
+    let words=gr::compute_completion(0xc7c0,0xabcdef00,0x12345678).unwrap();
+    let mut methods=Vec::new();
+    let mut offset=0;
+    while offset<words.len() {
+        let h=words[offset];offset+=1;
+        assert_eq!(h>>29,1);assert_eq!((h>>13)&7,1);
+        for i in 0..((h>>16)&0x1fff) {
+            methods.push((((h&0xfff)+i)*4,words[offset]));offset+=1;
+        }
+    }
+    assert_eq!(methods,[(0,0xc7c0),(0x110,0),(0x158,0x12345678),
+        (0x15c,0),(0x160,0xabcdef00),(0x164,0),(0x168,8)]);
+    assert!(gr::compute_completion(0xc797,4,1).is_err());
+    assert!(gr::compute_completion(0xc7c0,1<<40,1).is_err());
+}

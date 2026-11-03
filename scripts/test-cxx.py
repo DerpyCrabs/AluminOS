@@ -6,7 +6,7 @@ import sys
 
 READY = 'AluminOS: DISPLAY ready width=1024 height=768'
 PASS = 'AluminOS: TEST PASS'
-MESA = 'AluminOS: MESA compiler=nak sm=86 store-variants=3 deterministic=true unwind-drops=1 gpu-executed=false'
+MESA = 'AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 gpu-executed=false'
 VM = 'AluminOS: OWNED-VM mapped=2 protected=ro-rw unmapped=2 reclaimed=2 reused=2'
 PATTERN = re.compile(r'AluminOS: CXX entry=0 constructors=([1-9][0-9]{0,19}) tls=([1-9][0-9]{0,19}) thread=([1-9][0-9]{0,19}) returned=true')
 
@@ -42,7 +42,7 @@ def fixtures():
     mesa_valid = valid.replace(record, MESA + '\n' + record)
     verify(mesa_valid, mesa=True)
     for text in [valid, mesa_valid + MESA + '\n', mesa_valid.replace('unwind-drops=1', 'unwind-drops=0'),
-                 mesa_valid.replace('gpu-executed=false', 'gpu-executed=true'), valid + MESA + '\n']:
+                 mesa_valid.replace('gpu-executed=false', 'gpu-executed=true'), mesa_valid.replace('qmd-version=3', 'qmd-version=0'), valid + MESA + '\n']:
         try: verify(text, mesa=True)
         except AssertionError: pass
         else: raise AssertionError('invalid Mesa compiler evidence admitted')
@@ -59,7 +59,7 @@ def fixtures():
             pass
         else:
             raise AssertionError('invalid CXX evidence admitted')
-    print(f'CXX evidence: three positive and {len(bad) + 5} negative fixtures passed')
+    print(f'CXX evidence: three positive and {len(bad) + 6} negative fixtures passed')
 
 
 if __name__ == '__main__':

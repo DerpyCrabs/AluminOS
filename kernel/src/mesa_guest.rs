@@ -52,6 +52,8 @@ unsafe extern "C" fn aluminos_mesa_compile_guard(
 unsafe extern "C" {
     fn aluminos_mesa_compile_store(device: *const bindings::nv_device_info, address: u64, value: u32)
         -> *mut bindings::nak_shader_bin;
+    fn aluminos_mesa_store_qmd(device: *const bindings::nv_device_info,
+        binary: *const bindings::nak_shader_bin, program: u64, output: *mut c_void, size: usize) -> bool;
 }
 
 pub(crate) fn run(scheduler: &'static NativeScheduler) {
@@ -74,6 +76,9 @@ pub(crate) fn run(scheduler: &'static NativeScheduler) {
     // Offline compiler target for the A2000 probe. This does not discover a GPU.
     device.sm = 86;
     device.max_warps_per_mp = 48;
+    device.cls_compute = 0xc7c0;
+    device.sm_smem_size_count = 6;
+    device.sm_smem_sizes_kB[..6].copy_from_slice(&[0, 8, 16, 32, 64, 100]);
     let mut first = alloc::vec::Vec::new();
     for (i, value) in [0x12345678, 0x87654321, 0x12345678].into_iter().enumerate() {
         let bin = unsafe { aluminos_mesa_compile_store(&device, 0x200000, value) };
@@ -84,10 +89,17 @@ pub(crate) fn run(scheduler: &'static NativeScheduler) {
         if i == 0 { first = code; }
         else if i == 1 { assert_ne!(first, code); }
         else { assert_eq!(first, code); }
+        let program = (1u64 << 48) + 0x800;
+        let mut qmd = [0u32; 64];
+        assert!(unsafe { aluminos_mesa_store_qmd(&device, bin, program, qmd.as_mut_ptr().cast(), 256) });
+        assert_eq!((qmd[18] >> 4) & 15, 3);
+        assert_eq!(u64::from(qmd[48]) | (u64::from(qmd[49] & 0x1ffff) << 32), program);
+        assert_eq!(qmd[12], 1);
+        assert_eq!(qmd[19], 0x00010001);
         unsafe { bindings::nak_shader_bin_destroy(bin); }
     }
     assert_eq!(scheduler.current_id(), id);
     BOTTOM.store(0, Ordering::Release);
     TOP.store(0, Ordering::Release);
-    crate::cxx_guest::output(b"AluminOS: MESA compiler=nak sm=86 store-variants=3 deterministic=true unwind-drops=1 gpu-executed=false\n");
+    crate::cxx_guest::output(b"AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 gpu-executed=false\n");
 }

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "compute_store.h"
 #include "nak.h"
+#include "nv_device_info.h"
 #include "nir_builder.h"
 #include "util/ralloc.h"
 
@@ -27,4 +28,35 @@ aluminos_mesa_compile_store(const struct nv_device_info *device,
    glsl_type_singleton_decref();
    nak_compiler_destroy(compiler);
    return bin;
+}
+
+bool
+aluminos_mesa_store_qmd(const struct nv_device_info *device,
+                       const struct nak_shader_bin *binary, uint64_t program,
+                       void *output, size_t size)
+{
+   if (!device || !binary || !output || ((uintptr_t)output & 3) || size != 256 ||
+       device->sm != 86 || device->cls_compute != 0xc7c0 ||
+       !program || (program & 127) || program >= (UINT64_C(1) << 49) ||
+       !binary->code_size || (binary->code_size & 15) ||
+       binary->code_size > (UINT64_C(1) << 49) - program ||
+       binary->info.stage != MESA_SHADER_COMPUTE || binary->info.sm != device->sm ||
+       !binary->info.num_gprs || !binary->info.max_warps_per_sm ||
+       binary->info.max_warps_per_sm > device->max_warps_per_mp ||
+       binary->info.slm_size || binary->info.crs_size || binary->info.cs.smem_size ||
+       binary->info.cs.local_size[0] != 1 || binary->info.cs.local_size[1] != 1 ||
+       binary->info.cs.local_size[2] != 1 || !device->sm_smem_size_count ||
+       device->sm_smem_size_count > sizeof(device->sm_smem_sizes_kB) / sizeof(uint16_t))
+      return false;
+   for (unsigned i = 0; i < device->sm_smem_size_count; i++) {
+      unsigned capacity = device->sm_smem_sizes_kB[i];
+      if ((capacity & 3) || capacity > 100 ||
+          (i && capacity <= device->sm_smem_sizes_kB[i - 1]))
+         return false;
+   }
+   if (!device->sm_smem_sizes_kB[device->sm_smem_size_count - 1])
+      return false;
+   struct nak_qmd_info qmd = { .addr = program, .global_size = { 1, 1, 1 } };
+   nak_fill_qmd(device, &binary->info, &qmd, output, size);
+   return true;
 }
