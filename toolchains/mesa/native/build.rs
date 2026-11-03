@@ -56,6 +56,8 @@ fn main() {
             ("target-build/src/c11/impl", "mesa_util_c11"),
             ("target-nak-c", "nak_c"),
             ("target-nvk", "nvk"),
+            ("target-build/src/vulkan/runtime", "vulkan_lite_runtime"),
+            ("target-build/src/vulkan/util", "vulkan_util"),
             ("target-compiler-rust", "compiler_rust_helpers"),
         ] {
             let directory = work.join(directory);

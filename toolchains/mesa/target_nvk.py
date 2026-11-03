@@ -154,7 +154,7 @@ def run(work, sdk, env):
                  work / 'target-build/src/compiler/nir', work / 'target-build/src/compiler', work / 'target-nak-c', source / 'src/nouveau/compiler', source / 'src/nouveau/mme',
                  source / 'src/nouveau', source / 'src/vulkan/wsi', work / 'target-build/src/vulkan/wsi']
     sources = [out / n for n in files if n.endswith('.c')]
-    sources += [Path(__file__).with_name('nvk_native_memory.c'), out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
+    sources += [Path(__file__).with_name('nvk_native_sync.c'), Path(__file__).with_name('nvk_native_memory.c'), out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
     mme = source / 'src/nouveau/mme'
     sources += [mme / n for n in file_list((mme / 'meson.build').read_text(), 'libnouveau_mme_files') if n.endswith('.c')]
     ninja = ['rule cc', '  command = $command', '  depfile = $out.d', '  deps = gcc',

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native_memory.h"
+#include "nvk_native_sync.h"
 #include "nvkmd/nvkmd.h"
 #include <stdlib.h>
 
@@ -89,10 +90,33 @@ static VkResult context_sync(struct nvkmd_ctx *ctx, struct vk_object_base *log)
 { return device(ctx->dev)->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS; }
 static VkResult context_wait(struct nvkmd_ctx *ctx, struct vk_object_base *log,
                              uint32_t count, const struct vk_sync_wait *waits)
-{ return count ? VK_ERROR_FEATURE_NOT_PRESENT : context_sync(ctx, log); }
+{
+   if (device(ctx->dev)->lost) return VK_ERROR_DEVICE_LOST;
+   if (count && !waits) return VK_ERROR_UNKNOWN;
+   for (uint32_t i = 0; i < count; i++)
+      if (!waits[i].sync || waits[i].sync->type != &aluminos_nvk_sync_type || waits[i].wait_value)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+   for (uint32_t i = 0; i < count; i++) {
+      VkResult result = vk_sync_wait(NULL, waits[i].sync, 0, VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      if (result != VK_SUCCESS) return result;
+   }
+   return VK_SUCCESS;
+}
 static VkResult context_signal(struct nvkmd_ctx *ctx, struct vk_object_base *log,
                                uint32_t count, const struct vk_sync_signal *signals)
-{ return count ? VK_ERROR_FEATURE_NOT_PRESENT : context_sync(ctx, log); }
+{
+   if (device(ctx->dev)->lost) return VK_ERROR_DEVICE_LOST;
+   if (count && !signals) return VK_ERROR_UNKNOWN;
+   for (uint32_t i = 0; i < count; i++)
+      if (!signals[i].sync || signals[i].sync->type != &aluminos_nvk_sync_type || signals[i].signal_value)
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+   /* Synchronous exec already observed both hardware fence and FIFO drain. */
+   for (uint32_t i = 0; i < count; i++) {
+      VkResult result = vk_sync_signal(NULL, signals[i].sync, 0);
+      if (result != VK_SUCCESS) return result;
+   }
+   return VK_SUCCESS;
+}
 static VkResult context_bind(struct nvkmd_ctx *ctx, struct vk_object_base *log,
                              uint32_t count, const struct nvkmd_ctx_bind *binds)
 { return count ? VK_ERROR_FEATURE_NOT_PRESENT : context_sync(ctx, log); }
@@ -163,6 +187,8 @@ struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_
    d->base.ops = &device_ops; d->base.pdev = &d->physical;
    d->base.va_start = 0x200000; d->base.va_end = UINT64_C(1) << 49;
    d->physical.bind_align_B = 4096;
+   static const struct vk_sync_type *const sync_types[] = { &aluminos_nvk_sync_type, NULL };
+   d->physical.sync_types = sync_types;
    list_inithead(&d->base.mems); simple_mtx_init(&d->base.mems_mutex, mtx_plain);
    return &d->base;
 }
@@ -171,6 +197,7 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
 {
    struct nvkmd_dev *dev = aluminos_nvk_memory_device(owner, ops);
    if (!dev) return false;
+   if (!aluminos_nvk_sync_qualification()) { dev->ops->destroy(dev); return false; }
    struct nvkmd_ctx *ctx = NULL;
    if (nvkmd_dev_create_ctx(dev, NULL, NVKMD_ENGINE_3D, &ctx) != VK_SUCCESS) {
       dev->ops->destroy(dev); return false;
@@ -187,7 +214,12 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
    struct nvkmd_mem *unsupported = NULL;
    ok &= nvkmd_dev_alloc_mem(dev, NULL, 4096, 4096, NVKMD_MEM_VRAM, &unsupported) == VK_ERROR_FEATURE_NOT_PRESENT;
    ok &= unsupported == NULL;
+   struct vk_sync *done = calloc(1, aluminos_nvk_sync_type.size);
+   if (!done || vk_sync_init(NULL, done, &aluminos_nvk_sync_type, 0, 0) != VK_SUCCESS) {
+      free(done); nvkmd_ctx_destroy(ctx); dev->ops->destroy(dev); return false;
+   }
    for (unsigned i = 0; i < 12 && ok; i++) {
+      ok &= vk_sync_reset(NULL, done) == VK_SUCCESS;
       struct nvkmd_mem *m = NULL;
       uint64_t requested = 4093 + i * 4096;
       if (nvkmd_dev_alloc_mapped_mem(dev, NULL, requested, 65536, NVKMD_MEM_GART,
@@ -223,13 +255,18 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
       ok &= nvkmd_ctx_exec(ctx, NULL, 510, execs) == VK_ERROR_UNKNOWN;
       execs[509].incomplete = false;
       ok &= words[32] == 0 && m->refcnt == 1;
-      ok &= nvkmd_ctx_wait(ctx, NULL, 1, NULL) == VK_ERROR_FEATURE_NOT_PRESENT;
-      ok &= nvkmd_ctx_signal(ctx, NULL, 1, NULL) == VK_ERROR_FEATURE_NOT_PRESENT;
+      ok &= vk_sync_wait(NULL, done, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT;
+      ok &= nvkmd_ctx_wait(ctx, NULL, 1, NULL) == VK_ERROR_UNKNOWN;
+      ok &= nvkmd_ctx_signal(ctx, NULL, 1, NULL) == VK_ERROR_UNKNOWN;
       ok &= nvkmd_ctx_wait(ctx, NULL, 0, NULL) == VK_SUCCESS;
       ok &= nvkmd_ctx_exec(ctx, NULL, (i == 0 || i == 11) ? 510 : 1, execs) == VK_SUCCESS;
       ok &= nvkmd_ctx_flush(ctx, NULL) == VK_SUCCESS;
       ok &= nvkmd_ctx_sync(ctx, NULL) == VK_SUCCESS;
-      ok &= nvkmd_ctx_signal(ctx, NULL, 0, NULL) == VK_SUCCESS;
+      struct vk_sync_signal completion = { .sync = done, .stage_mask = ~(VkPipelineStageFlags2)0 };
+      ok &= nvkmd_ctx_signal(ctx, NULL, 1, &completion) == VK_SUCCESS;
+      ok &= vk_sync_wait(NULL, done, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS;
+      struct vk_sync_wait dependency = { .sync = done, .stage_mask = ~(VkPipelineStageFlags2)0 };
+      ok &= nvkmd_ctx_wait(ctx, NULL, 1, &dependency) == VK_SUCCESS;
       ok &= m->refcnt == 1;
       ok &= words[0] == 0x80000040 && words[32] == 0x12340000 + i;
       for (uint64_t j = 9; j < m->size_B / 4; j++)
@@ -241,6 +278,7 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
       nvkmd_mem_unref(m);
    }
    ok &= !device(dev)->lost && list_is_empty(&dev->mems);
+   vk_sync_finish(NULL, done); free(done);
    nvkmd_ctx_destroy(ctx);
    dev->ops->destroy(dev);
    return ok;

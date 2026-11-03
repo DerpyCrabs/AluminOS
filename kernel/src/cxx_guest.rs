@@ -13,6 +13,30 @@ use core::{cell::UnsafeCell, ffi::{c_char, c_void}, fmt::Write, pin::Pin, ptr,
 type Runtime = activation::Runtime<Backend, 64, 256, 32>;
 aluminos_libc_native_runtime::export_runtime!(RUNTIME, Backend, 64, 256, 32, early_fatal);
 
+#[cfg(feature="test-mesa")]
+mod child_threads {
+    use super::*;
+    use aluminos_libc_thread_runtime::{NativeServices,StackInfo};
+    aluminos_libc_thread_runtime::export_threads!(THREADS,crate::personality_threads::Backend,early_fatal);
+    unsafe fn register(tcb:*mut c_void,task:native::TaskId)->native::Result<()> {unsafe {RUNTIME.get().register_tcb(tcb,task)}}
+    unsafe fn unregister(tcb:*mut c_void)->native::Result<()> {unsafe {RUNTIME.get().unregister_tcb(tcb)}}
+    fn mapping_stack()->Option<StackInfo> {THREADS.get().current_stack().ok()}
+    fn terminate(_:i32)->! {fatal()}
+    // A poisoned Host cannot be consulted by the terminal thread-owner hook.
+    fn thread_fatal()->! {arch::halt()}
+    pub(super) unsafe fn install(host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler,
+        backend:&'static Backend,prepared:&'static arch::cxx_image::Prepared,id:aluminos_scheduler::ThreadId,
+        stack:&'static arch::memory::owned::OwnedMapping,tls:&'static arch::personality_tls::Owner<'static>) {
+        let children=Box::leak(Box::new(require(unsafe {crate::personality_threads::Backend::new(
+            host,frames,scheduler,backend,prepared.tls,prepared.initialized(),&aluminos_libc_tcb_layout_v1,&[],
+            crate::personality_threads::Hooks {is_current_context:context_ok,entropy,register_tcb:register,
+                unregister_tcb:unregister,mapping_stack,terminate_component:terminate,fatal:thread_fatal})})));
+        require(unsafe {children.register_initial(id,stack,tls)});
+        require(THREADS.install(children));
+    }
+    pub(super) fn reap() {require(THREADS.get().reap());}
+}
+
 unsafe extern "C" {
     static __tls_start: u8;
     static __tls_file_end: u8;
@@ -192,7 +216,7 @@ pub unsafe fn run(
     let (preinit, init, fini) = unsafe {
         (require(prepared.preinit()), require(prepared.init()), require(prepared.fini()))
     };
-    let scheduler = require(unsafe { Scheduler::new(ClockIrq::new(host), 1) });
+    let scheduler = require(unsafe { Scheduler::new(ClockIrq::new(host), if cfg!(feature="test-mesa") {64}else{1}) });
     // SAFETY: extracting the Box moves no Scheduler allocation. It is leaked
     // immediately and cannot subsequently move or be freed.
     let scheduler: &'static NativeScheduler = Box::leak(unsafe { Pin::into_inner_unchecked(scheduler) });
@@ -238,6 +262,9 @@ pub unsafe fn run(
             block_size: 4096, read_mode: 0o400, write_mode: 0o200, execute_mode: 0o100, diagnostic_device: 2 },
     }, streams) })));
     require(RUNTIME.install(runtime));
+    #[cfg(feature="test-mesa")]
+    // SAFETY: same retained image/stack/TLS and native services as the initial task.
+    unsafe {child_threads::install(host,frames,scheduler,backend,prepared,identity.id(),stack,tls);}
     let constructors = preinit.len() + init.len();
     let tls_bytes = prepared.tls.memory_size;
     // SAFETY: read current dispatcher hardware context before the first switch.
@@ -255,6 +282,8 @@ pub unsafe fn run(
             #[cfg(feature="test-mesa")]
             crate::mesa_guest::run(scheduler,
                 #[cfg(feature="test-mesa-nvidia")] gpu);
+            #[cfg(feature="test-mesa")]
+            child_threads::reap();
             stage("entry");
             let result = unsafe { aluminos_native_entry_v1() };
             stage("fini");
@@ -267,8 +296,29 @@ pub unsafe fn run(
     require(unsafe { runtime.register_tcb(tcb as *mut c_void, assigned) });
     drop(setup);
     stage("dispatch");
-    if require(scheduler.run(64)) != (RunResult::Idle { next_deadline: None }) { fatal(); }
-    if require(scheduler.try_join(&mut handle)) != Some(Exit(0)) { fatal(); }
+    #[cfg(not(feature="test-mesa"))]
+    {
+        if require(scheduler.run(64)) != (RunResult::Idle { next_deadline: None }) { fatal(); }
+        if require(scheduler.try_join(&mut handle)) != Some(Exit(0)) { fatal(); }
+    }
+    #[cfg(feature="test-mesa")]
+    {
+        // Qualification dispatcher: service native timer/futex wakeups while
+        // libc condition waits park their tasks. Bound the entire test lifetime.
+        let deadline=host.now_ns().saturating_add(120_000_000_000);
+        loop {
+            let result=require(scheduler.run(64));
+            if let Some(exit)=require(scheduler.try_join(&mut handle)) {
+                if exit!=Exit(0) {fatal();} break;
+            }
+            if host.now_ns()>=deadline {fatal();}
+            require(host.dispatch());
+            if let RunResult::Idle {next_deadline}=result {
+                if next_deadline.is_none() {fatal();}
+                if matches!(require(scheduler.idle_readiness()),aluminos_scheduler::IdleReadiness::Quiescent {..}) {host.stall_us(50);}
+            }
+        }
+    }
     if unsafe { context::thread_pointer() } != original_tp || unsafe { context::Controls::read() } != original_fp { fatal(); }
     // SAFETY: joined, no foreign frame or task can access the TCB/name. Backing
     // remains retained because this is the initial resident image, not unloading.
