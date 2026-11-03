@@ -56,7 +56,10 @@ unsafe extern "C" {
         binary: *const bindings::nak_shader_bin, program: u64, output: *mut c_void, size: usize) -> bool;
 }
 
-pub(crate) fn run(scheduler: &'static NativeScheduler) {
+pub(crate) fn run(scheduler: &'static NativeScheduler,
+    #[cfg(feature="test-mesa-nvidia")] mut gpu:crate::nvidia_probe::RetainedDisplay) {
+    #[cfg(feature="test-mesa-nvidia")]
+    gpu.create_render_queue().expect("Mesa retained GR create");
     let (id, bottom, top) = scheduler.current_task_stack().expect("compiler task stack");
     BOTTOM.store(bottom, Ordering::Release);
     TOP.store(top, Ordering::Release);
@@ -99,6 +102,13 @@ pub(crate) fn run(scheduler: &'static NativeScheduler) {
         unsafe { bindings::nak_shader_bin_destroy(bin); }
     }
     aluminos_mesa_native_nil::qualification::run();
+    #[cfg(feature="test-mesa-nvidia")]
+    {
+        for serial in 1..=514 {assert_eq!(gpu.render_completion().expect("Mesa GR completion"),serial);}
+        let stopped=gpu.shutdown().expect("Mesa GPU shutdown");
+        assert!(stopped.reclaimed_buffers>0 && stopped.reclaimed_bytes>0);
+        crate::cxx_guest::output(b"AluminOS: MESA-GPU owner=retained tls=active gr=514 shutdown=verified vulkan=false\n");
+    }
     assert_eq!(scheduler.current_id(), id);
     BOTTOM.store(0, Ordering::Release);
     TOP.store(0, Ordering::Release);

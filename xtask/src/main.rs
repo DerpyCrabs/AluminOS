@@ -45,7 +45,7 @@ fn native_float_target(arch:Arch,case:ImageCase,negative:bool)->Result<bool> {
     if negative && (arch != Arch::X86_64 || case != ImageCase::Cxx) {
         return Err("softfloat negative control requires the explicit x86 Cxx smoke".into());
     }
-    Ok(!negative && arch == Arch::X86_64 && (case == ImageCase::Cxx || case.is_browser()))
+    Ok(!negative && arch == Arch::X86_64 && (matches!(case,ImageCase::Cxx|ImageCase::MesaNvidia) || case.is_browser()))
 }
 fn audio_platform_build_env(cmd:&mut Command,invocation:&Path,negative:bool) {
     cmd.env_remove("ALUMINOS_AUDIO_PLATFORM_OBJECT");
@@ -95,7 +95,7 @@ fn enforce_runner(action: &str, target: &str, case: Option<ImageCase>) -> Result
     let hostname = String::from_utf8(Command::new("hostname").output()?.stdout)?;
     let host = hostname.trim();
     if !host_runner_allowed(host, action, target)
-        && !(host == "lunarempire" && action == "build" && target == "x86_64" && matches!(case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::BrowserNvidia))) {
+        && !(host == "lunarempire" && action == "build" && target == "x86_64" && matches!(case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::BrowserNvidia))) {
         return Err(
             format!("unsupported runner {host}; build/test require an authorized Spark").into(),
         );
@@ -150,11 +150,12 @@ fn limine(root: &Path, arch: Arch) -> Result<PathBuf> {
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
     match env::var("ALUMINOS_MESA_BUILD").ok().as_deref() {
         None | Some("0") => {},
-        Some("1") if arch == Arch::X86_64 && matches!(case, ImageCase::Nvidia | ImageCase::Cxx) => {
+        Some("1") if arch == Arch::X86_64 && matches!(case, ImageCase::Nvidia | ImageCase::Cxx | ImageCase::MesaNvidia) => {
             checked(Command::new("python3").args(["-B", "toolchains/mesa/build_target.py", "--work", "target/mesa"]).current_dir(root))?;
         },
         _ => return Err("Mesa target build requires explicit x86_64 nvidia or cxx build and selector 0 or 1".into()),
     }
+    if case==ImageCase::MesaNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()!=Ok("1") {return Err("mesa-nvidia requires ALUMINOS_MESA_BUILD=1".into());}
     let nak_probe=match env::var("ALUMINOS_NAK_PROBE").ok().as_deref() {
         None | Some("0")=>false,
         Some("1") if arch==Arch::X86_64 && case==ImageCase::Nvidia=>true,
@@ -264,7 +265,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         cmd.args(["--features","test-nvidia-compute"])
             .env("ALUMINOS_NAK_IMAGE",output.join("compute-image.bin"));
     }
-    if case == ImageCase::Cxx {
+    if matches!(case,ImageCase::Cxx|ImageCase::MesaNvidia) {
         if env::var("ALUMINOS_MESA_BUILD").as_deref() == Ok("1") {
             cmd.args(["--features", "test-mesa"])
                 .env("ALUMINOS_MESA_WORK", root.join("target/mesa"));
@@ -295,7 +296,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
             .arg(root.join("scripts/test-kernel-layout.py"))
             .arg(&kernel),
     )?;
-    if case == ImageCase::Cxx {
+    if matches!(case,ImageCase::Cxx|ImageCase::MesaNvidia) {
         let retained = invocation.join("cxx-kernel.elf");
         fs::copy(&kernel, &retained)?;
         let mut permissions = fs::metadata(&retained)?.permissions();
@@ -835,7 +836,7 @@ fn boot(
         }
     }
     drop(https_fixture);
-    if case == ImageCase::Cxx {
+    if matches!(case,ImageCase::Cxx|ImageCase::MesaNvidia) {
         let mut parser = Command::new("python3");
         parser.arg(root.join("scripts/test-cxx.py")).arg(logs.join("serial.log"));
         if env::var("ALUMINOS_MESA_BUILD").as_deref() == Ok("1") { parser.arg("--mesa"); }
@@ -1295,7 +1296,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::MesaNvidia,ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -1310,7 +1311,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
-    if matches!(selected_case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::BrowserNvidia)) && (target != "x86_64" || !matches!(action.as_str(), "build" | "host-test")) {
+    if matches!(selected_case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::BrowserNvidia)) && (target != "x86_64" || !matches!(action.as_str(), "build" | "host-test")) {
         return Err("nvidia requires x86 build; execute through scripts/remote.sh run --case nvidia".into());
     }
     if selected_case.is_some_and(ImageCase::is_block) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("block requires one explicit target".into());}
@@ -1390,7 +1391,7 @@ fn run() -> Result<()> {
         "all" => vec![Arch::Aarch64, Arch::X86_64],
         _ => return Err("invalid target".into()),
     };
-    if selected_case == Some(ImageCase::Cxx) && target != "x86_64" {
+    if matches!(selected_case,Some(ImageCase::Cxx|ImageCase::MesaNvidia)) && target != "x86_64" {
         return Err("cxx requires explicit --target x86_64".into());
     }
     if selected_case.is_some_and(ImageCase::is_browser) && target == "all" {
@@ -1404,7 +1405,7 @@ fn run() -> Result<()> {
     if action == "arch-check" {
         return architecture_check(&root);
     }
-    let host_result = if action == "host-test" && matches!(selected_case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::BrowserNvidia)) {
+    let host_result = if action == "host-test" && matches!(selected_case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::BrowserNvidia)) {
         checked(Command::new("cargo").args(["test", "-p", "aluminos-scene"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-desktop", "--test", "shell_frame"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-display"]).current_dir(&root))?;
@@ -1504,7 +1505,7 @@ fn run() -> Result<()> {
         permissions.set_readonly(true);
         fs::set_permissions(&frozen, permissions)?;
     }
-    if arches.contains(&Arch::X86_64) && (selected_case == Some(ImageCase::Cxx) || (selected_case.is_none() && action == "test")) {
+    if arches.contains(&Arch::X86_64) && (matches!(selected_case,Some(ImageCase::Cxx|ImageCase::MesaNvidia)) || (selected_case.is_none() && action == "test")) {
         checked(Command::new("python3").arg(source.join("toolchains/cxx/native-inputs.py"))
             .arg(inputs.join("cxx-inputs")))?;
     }
@@ -1632,6 +1633,24 @@ mod evidence_tests {
         let config=limine_config(Arch::X86_64,case);
         assert!(config.contains("aluminos-launch-v3"));
         assert!(config.contains("aluminos-browser-resources"));
+    }
+    #[test]
+    fn mesa_nvidia_requires_explicit_hardware_profile_without_browser_resources() {
+        let case=ImageCase::MesaNvidia;
+        for action in ["build","host-test"] {
+            assert!(parse_options([action,"--target","x86_64","--case","mesa-nvidia"].map(str::to_owned).into_iter()).is_ok());
+        }
+        for (action,target) in [("build","all"),("build","aarch64"),("run","x86_64"),("test","x86_64")] {
+            assert!(parse_options([action,"--target",target,"--case","mesa-nvidia"].map(str::to_owned).into_iter()).is_err());
+        }
+        assert!(!ImageCase::suite().contains(&case));
+        assert!(!case.is_browser() && !case.uses_gpu());
+        assert!(case.uses_network() && case.uses_display());
+        assert!(native_float_target(Arch::X86_64,case,false).unwrap());
+        let config=limine_config(Arch::X86_64,case);
+        assert!(config.contains("aluminos-launch-v3") && config.contains("aluminos-https-root-v1"));
+        assert!(!config.contains("browser-resources"));
+        assert_eq!(xtask::launch::network_contract_for_case(Arch::X86_64,case),include_bytes!("../../board/qemu-q35/browser-nvidia-launch-contract.txt"));
     }
     #[test]
     fn block_requires_one_explicit_target_on_both_boards() {

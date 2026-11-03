@@ -11,12 +11,12 @@ use core::{
 
 // Finite bootstrap configuration: default 512 MiB RAM plus image aliases.
 // Exact builder preflight rejects configurations that exceed this arena.
-// Public SMP desktops and Google/Speedometer admit 8 GiB RAM plus aliases. The generic verifier
+// Public SMP desktops, Google/Speedometer and Mesa/VFIO admit 8 GiB RAM plus aliases. The generic verifier
 // intentionally bounds covered 4 KiB pages by TABLE_PAGES*512 even when static
 // blocks compress the hardware tree; 2048 therefore capped coverage at 4 GiB.
 // 8192 retains that verifier contract with 16 GiB total coverage headroom.
 // Established images retain their original finite table arena.
-pub const TABLE_PAGES: usize = if cfg!(any(feature = "test-browser-google", feature = "test-browser-smp")) {
+pub const TABLE_PAGES: usize = if cfg!(any(feature = "test-browser-google", feature = "test-browser-smp", feature = "test-mesa-nvidia")) {
     8192
 } else if cfg!(feature = "test-nvidia") {
     // The 1 GiB physical-device guest also retains image/firmware aliases.

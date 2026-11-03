@@ -190,28 +190,31 @@ def dma_environment():
     return state
 
 
-def validate_native_esp(esp, root, browser=False):
+def validate_native_esp(esp, root, browser=False, mesa=False):
     """Only the isolated A2000 may receive the dedicated VFIO DMA contract."""
-    contract = (root/'board/qemu-q35'/('browser-nvidia-launch-contract.txt' if browser else 'nvidia-launch-contract.txt')).read_bytes()
+    network = browser or mesa
+    contract = (root/'board/qemu-q35'/('browser-nvidia-launch-contract.txt' if network else 'nvidia-launch-contract.txt')).read_bytes()
     if (esp/'launch-contract').read_bytes() != contract:
         raise RuntimeError('Native probe requires the exact NVIDIA launch contract')
     expected = ('timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n'
-                f'    module_path: boot():/launch-contract\n    module_string: aluminos-launch-v{3 if browser else 2}\n')
+                f'    module_path: boot():/launch-contract\n    module_string: aluminos-launch-v{3 if network else 2}\n')
     files_expected = ['EFI/BOOT/BOOTX64.EFI', 'kernel', 'launch-contract', 'limine.conf']
-    if browser:
-        for name, marker in [('boot-time','aluminos-time-v1'), ('https-root.der','aluminos-https-root-v1'),
-                             ('https-nonce','aluminos-https-nonce-v1'), ('browser-resources.tar','aluminos-browser-resources-v1')]:
+    if network:
+        modules = [('boot-time','aluminos-time-v1'), ('https-root.der','aluminos-https-root-v1'),
+                             ('https-nonce','aluminos-https-nonce-v1')]
+        if browser: modules.append(('browser-resources.tar','aluminos-browser-resources-v1'))
+        for name, marker in modules:
             expected += f'    module_path: boot():/{name}\n    module_string: {marker}\n'
             files_expected.append(name)
         expected += '    resolution: 1024x768x32\n'
     if (esp/'limine.conf').read_text() != expected:
         raise RuntimeError('Unexpected native probe boot configuration')
     pins = dict(line.split('=', 1) for line in contract.decode().splitlines() if '=' in line)
-    paths = {'qemu-sha256': BROWSER_QEMU if browser else Path('/usr/bin/qemu-system-x86_64'),
-             'ovmf-code-sha256': BROWSER_CODE if browser else Path('/usr/share/edk2/x64/OVMF_CODE.4m.fd'),
+    paths = {'qemu-sha256': BROWSER_QEMU if network else Path('/usr/bin/qemu-system-x86_64'),
+             'ovmf-code-sha256': BROWSER_CODE if network else Path('/usr/share/edk2/x64/OVMF_CODE.4m.fd'),
              'ovmf-pristine-vars-sha256': Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd'),
              'limine-efi-sha256': esp/'EFI/BOOT/BOOTX64.EFI'}
-    if browser: paths['libslirp-sha256'] = BROWSER_SLIRP
+    if network: paths['libslirp-sha256'] = BROWSER_SLIRP
     for key, path in paths.items():
         if hashlib.sha256(path.read_bytes()).hexdigest() != pins[key]:
             raise RuntimeError(f'Native probe artifact changed: {key}')
@@ -548,6 +551,17 @@ def validate_native_result(code, serial, require_nak=False):
         raise RuntimeError('Invalid channel method buffer extent')
 
 
+def validate_mesa_result(code, serial):
+    lines = serial.splitlines()
+    marker = 'AluminOS: MESA-GPU owner=retained tls=active gr=514 shutdown=verified vulkan=false'
+    compiler = [line for line in lines if line == 'AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false']
+    entry = [line for line in lines if re.fullmatch(r'AluminOS: CXX entry=0 constructors=[1-9][0-9]* tls=[1-9][0-9]* thread=[1-9][0-9]* returned=true', line)]
+    if code != 33 or lines.count(marker) != 1 or len(compiler) != 1 or len(entry) != 1 or lines.count('AluminOS: TEST PASS') != 1 or 'AluminOS: TEST FAIL' in lines:
+        raise RuntimeError('Incomplete native Mesa/GPU runtime qualification')
+    if not lines.index(marker) < lines.index(compiler[0]) < lines.index(entry[0]) < lines.index('AluminOS: TEST PASS'):
+        raise RuntimeError('Native Mesa/GPU qualification order mismatch')
+
+
 def validate_retained_result(code, serial):
     lines = serial.splitlines()
     gr = 'AluminOS: NVIDIA retained-gr class=c797 vm=independent submissions=1026 ce-scanout=coexisting'
@@ -607,6 +621,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             '-qmp', f'unix:{qmp_path},server=on,wait=off',
             '-serial', f'file:{directory}/serial.log', '-monitor', 'none']
     browser = native_probe == 'browser'
+    mesa = native_probe == 'mesa'
+    network = browser or mesa
     if native_probe:
         (directory/'dma-host.json').write_text(json.dumps(dma_environment(), indent=2))
         args[args.index('-smp') + 1] = '1'
@@ -614,7 +630,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         args += ['-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-no-reboot']
         frozen = directory/'esp'
         shutil.copytree(esp, frozen)
-        manifest = validate_native_esp(frozen, Path(__file__).resolve().parents[1], browser)
+        manifest = validate_native_esp(frozen, Path(__file__).resolve().parents[1], browser, mesa)
         (directory/'image-manifest.json').write_text(json.dumps(manifest, indent=2))
         esp = frozen
         run('python3', str(Path(__file__).resolve().parents[1]/'board/qemu-q35/spcr.py'), str(directory))
@@ -624,7 +640,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         uart_args[uart_args.index('stdio,id=uart')] = f'file,id=uart,path={directory}/serial.log'
         args += uart_args
     fixture = None
-    if browser:
+    if network:
         args = browser_arguments(args)
         root = Path(__file__).resolve().parents[1]
         pins = dict(line.split('=',1) for line in (esp/'launch-contract').read_text().splitlines() if '=' in line)
@@ -648,7 +664,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             shutil.copyfile(fixture_path/name, esp/name)
         (esp/'boot-time').write_bytes(int(time.time()).to_bytes(8, 'little'))
         # Record the actual immutable boot inputs, including this invocation's TLS roots.
-        manifest = validate_native_esp(esp, Path(__file__).resolve().parents[1], True)
+        manifest = validate_native_esp(esp, Path(__file__).resolve().parents[1], browser, mesa)
         (directory/'image-manifest.json').write_text(json.dumps(manifest, indent=2))
     if esp is not None:
         args += ['-drive', f'if=none,id=esp,format=raw,readonly=on,file=fat:ro:{esp}',
@@ -658,10 +674,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     with (directory/'qemu.stderr.log').open('w') as err, (directory/'qmp.jsonl').open('w') as log:
         proc = None
         try:
-            if browser:
+            if network:
                 fixture_log = (fixture_path/'server.stderr.log').open('w')
                 try:
-                    fixture = subprocess.Popen(['python3',str(fixture_script),'serve_browser',str(fixture_path)], stdout=fixture_log,stderr=fixture_log)
+                    fixture = subprocess.Popen(['python3',str(fixture_script),'serve_browser' if browser else 'serve',str(fixture_path)], stdout=fixture_log,stderr=fixture_log)
                 finally:
                     fixture_log.close()
                 deadline = time.monotonic()+5
@@ -671,7 +687,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     time.sleep(.05)
             environment = dict(os.environ)
             for name in ['LD_PRELOAD','LD_AUDIT','LD_LIBRARY_PATH']: environment.pop(name,None)
-            if browser: environment['LD_LIBRARY_PATH']=str(directory/'lib')
+            if network: environment['LD_LIBRARY_PATH']=str(directory/'lib')
             proc = subprocess.Popen(args, stdout=err, stderr=err,env=environment)
             deadline = time.monotonic()+15
             while not qmp_path.exists():
@@ -679,7 +695,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     raise RuntimeError(f'QEMU did not open QMP; see {directory}')
                 time.sleep(.1)
             qmp = QMP(qmp_path, log)
-            if browser:
+            if network:
                 mappings=Path(f'/proc/{proc.pid}/maps').read_text()
                 (directory/'qemu-maps.txt').write_text(mappings)
                 if not any(line.endswith(str(directory/'lib/libslirp.so.0')) for line in mappings.splitlines()):
@@ -813,7 +829,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     (directory/'failure-state.json').write_text(json.dumps(failure, indent=2))
                     raise RuntimeError('Native A2000 probe timed out')
                 serial = (directory/'serial.log').read_text()
-                if native_probe == 'retained': validate_retained_result(proc.returncode, serial)
+                if mesa: validate_mesa_result(proc.returncode, serial)
+                elif native_probe == 'retained': validate_retained_result(proc.returncode, serial)
                 else: validate_native_result(proc.returncode, serial, require_nak=native_probe == 'compute')
                 return
             while time.monotonic() < deadline:
@@ -860,7 +877,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
 
 
 def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False):
-    outcome = {'success': False, 'kind': 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
+    outcome = {'success': False, 'kind': 'nvidia-mesa-runtime' if native_probe == 'mesa' else 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
         vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation)
         require_reserved(preflight())
@@ -875,6 +892,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
+            'Acceptance scope: native libc/TLS Mesa compiler task with retained GPU owner, independent GR queue completion and orderly shutdown. Vulkan rendering is not tested.\n' if native_probe == 'mesa' else
             'Acceptance scope: base native DMA/GR lifecycle plus host-compiled NAK exit-only and two store shaders, QMD 3 launch, guarded result verification and final teardown. See outcome.json for actual success; Vulkan rendering and guest-side compilation are not tested by this profile.\n' if native_probe == 'compute' else
             'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions, FPS/input latency and orderly firmware shutdown remain unverified.\n' if native_probe == 'browser' else
             'Acceptance scope: retained Display after prepare returns, independent C797 VASpace/queue with 1026 interleaved completions, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps. Also checks orderly firmware unload, requester reset and DMA backing reclamation; see outcome.json for pass/fail. UI, input and FPS are not tested.\n' if native_probe == 'retained' else
@@ -892,6 +910,7 @@ def main():
     p.add_argument('--reserve', action='store_true', help='persistently reserve A2000 on this host')
     p.add_argument('--native-probe', action='store_true', help='validate an explicit AluminOS NVIDIA test image')
     p.add_argument('--native-compute', action='store_true', help='require NAK shader execution and guarded results')
+    p.add_argument('--native-mesa', action='store_true', help='validate native Mesa task with retained GPU ownership')
     p.add_argument('--native-retained', action='store_true', help='validate retained NVIDIA display ownership')
     p.add_argument('--browser', action='store_true', help='validate real shell startup on the retained NVIDIA display')
     opts = p.parse_args()
@@ -910,6 +929,9 @@ def main():
     if opts.native_compute:
         if opts.native_probe: p.error('choose one native mode')
         opts.native_probe = 'compute'
+    if opts.native_mesa:
+        if opts.native_probe: p.error('choose one native mode')
+        opts.native_probe = 'mesa'
     if opts.native_probe and (opts.esp is None or opts.reserve):
         p.error('native-probe requires ESP and cannot reserve the host device')
     if opts.esp is not None:
@@ -927,7 +949,7 @@ def main():
     (out/'requested-command.json').write_text(json.dumps({'action': 'vfio-setup' if opts.reserve else 'vfio',
         'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds,
         'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_animation':opts.browser_animation}))
-    result = {'kind': 'nvidia-browser-startup' if opts.browser else 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
+    result = {'kind': 'nvidia-mesa-runtime' if opts.native_mesa else 'nvidia-browser-startup' if opts.browser else 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
               'gpu_rendering_tested': False, 'nak_compute_requested': opts.native_probe == 'compute', 'cycles': 0, 'passed': False}
     def interrupted(signum, frame):
         raise RuntimeError(f'interrupted by signal {signum}')

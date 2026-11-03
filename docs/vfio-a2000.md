@@ -1539,3 +1539,17 @@ Reproduce with `scripts/remote.sh run --target x86_64 --case nvidia-retained --t
 The GPU service can now retain both queue types after initialization; transferring
 it into the libc/TLS task and connecting NVK remain outstanding. GR semaphore
 completion is not shader execution or Vulkan rendering.
+
+The `mesa-nvidia` image now moves that retained owner into the single native
+libc/TLS task. `mind/run.XxnL3YCZ` passed two complete cycles: GR creation inside
+the task, native NAK/NIL qualification, 514 GR completions, consuming GPU shutdown
+and successful CXX entry/return. It shares the pinned VFIO/network machine
+contract with `browser-nvidia`, without the browser archive or browser runtime.
+Its 8 GiB bootstrap table capacity and separate emulated/VFIO DMA admission are
+explicitly configured; earlier failures remain in `mind/run.tj3VD21d` and
+`mind/run.nIq5Swlr`. The final image was built in `spark-2/run.sffJ0kN4`.
+Build with `ALUMINOS_MESA_BUILD=1 scripts/remote.sh build --target x86_64 --case mesa-nvidia`,
+transfer the reported immutable FAT directory to Mind, then run
+`ALUMINOS_VFIO_ESP=<Mind FAT path> scripts/remote.sh run --target x86_64 --case mesa-nvidia --timeout 240`.
+This connects live GPU ownership with the native Mesa runtime; NVK memory/queue/
+sync operations and Vulkan rendering are still pending, with no software fallback.

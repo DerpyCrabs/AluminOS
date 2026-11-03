@@ -700,7 +700,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             namespace.roots, namespace.memory_windows, namespace.bus_windows, namespace.pci_reads).expect("serial failed");
         writeln!(console, "AluminOS: PCI inventory roots={} buses={} functions={} reads={}",
             namespace.inventory.roots, namespace.inventory.buses, namespace.inventory.functions, namespace.inventory.reads).expect("serial failed");
-        #[cfg(all(feature="test-nvidia-retained",not(feature="test-browser-nvidia")))]
+        #[cfg(all(feature="test-nvidia-retained",not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia"))))]
         {
             use aluminos_display::Display;
             let mut output=namespace.nvidia_display.take().expect("retained NVIDIA display");
@@ -953,7 +953,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 // This transfers the sole console and runs after authenticated
                 // HTTPS, outside Host callbacks/catch scopes and all masks.
                 cxx_guest::run(host, frames, cxx_image,
-                    launch.as_ref().expect("launch proof").https(), console, summary.psci);
+                    launch.as_ref().expect("launch proof").https(), console, summary.psci,
+                    #[cfg(feature="test-mesa-nvidia")] namespace.nvidia_display.take().expect("Mesa GPU owner"));
             }
             #[cfg(all(feature="test-gpu",not(feature="test-browser")))]
             {

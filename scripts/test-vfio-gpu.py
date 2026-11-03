@@ -158,8 +158,28 @@ class AssignmentTests(unittest.TestCase):
                 (esp/'kernel').unlink(); (esp/'kernel').symlink_to(esp/'https-root.der')
                 with self.assertRaisesRegex(RuntimeError,'symlinks'): v.validate_native_esp(esp,root,True)
                 (esp/'kernel').unlink(); (esp/'kernel').write_bytes(b'kernel')
+                # Mesa uses the same pinned VFIO/network machine, with no browser archive.
+                (esp/'browser-resources.tar').unlink()
+                mesa_config=config.replace('    module_path: boot():/browser-resources.tar\n    module_string: aluminos-browser-resources-v1\n','')+'    resolution: 1024x768x32\n'
+                (esp/'limine.conf').write_text(mesa_config)
+                self.assertEqual(len(v.validate_native_esp(esp,root,mesa=True)),7)
+                with self.assertRaisesRegex(RuntimeError,'boot configuration'):v.validate_native_esp(esp,root,True)
+                (esp/'browser-resources.tar').write_bytes(b'fixture')
+                (esp/'limine.conf').write_text(config+'    resolution: 1024x768x32\n')
                 (esp/'EFI/BOOT/BOOTX64.EFI').write_bytes(b'changed')
                 with self.assertRaisesRegex(RuntimeError,'artifact changed'): v.validate_native_esp(esp,root,True)
+
+    def test_mesa_runtime_requires_gpu_owner_compiler_tls_and_orderly_completion(self):
+        gpu='AluminOS: MESA-GPU owner=retained tls=active gr=514 shutdown=verified vulkan=false'
+        compiler='AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false'
+        entry='AluminOS: CXX entry=0 constructors=3 tls=256 thread=1 returned=true'
+        good='\n'.join([gpu,compiler,entry,'AluminOS: TEST PASS'])
+        v.validate_mesa_result(33,good)
+        for text in [good.replace(gpu,''),good+'\n'+gpu,good.replace(compiler,''),good.replace('gr=514','gr=1'),
+                     good.replace('tls=active','tls=absent'),good.replace(entry,''),good.replace('constructors=3','constructors=0'),
+                     good+'\nAluminOS: TEST FAIL','\n'.join([compiler,gpu,entry,'AluminOS: TEST PASS'])]:
+            with self.subTest(text=text),self.assertRaises(RuntimeError):v.validate_mesa_result(33,text)
+        with self.assertRaises(RuntimeError):v.validate_mesa_result(35,good)
 
     def test_retained_requires_post_prepare_presentations_and_source_release(self):
         line='AluminOS: NVIDIA retained mode=1920x1280 frames=1026 source-release=verified lifetime=after-prepare'

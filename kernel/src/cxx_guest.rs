@@ -175,6 +175,7 @@ pub unsafe fn run(
     host: &'static BootstrapHost, frames: &'static Frames,
     prepared: arch::cxx_image::Prepared, config: &boot_https::Config,
     console: board::Console, psci: aluminos_acpi::Psci,
+    #[cfg(feature="test-mesa-nvidia")] gpu:crate::nvidia_probe::RetainedDisplay,
 ) -> ! {
     let setup = Mask::new(host);
     let s = Box::leak(Box::new(Services { host, clock: require(board::network::Clock::new(require(config.unix_seconds(0)),host.now_ns()).ok_or(native::Error::TimedOut)), psci,
@@ -252,7 +253,8 @@ pub unsafe fn run(
             stage("constructors");
             require(unsafe { runtime.initialize(preinit, init) });
             #[cfg(feature="test-mesa")]
-            crate::mesa_guest::run(scheduler);
+            crate::mesa_guest::run(scheduler,
+                #[cfg(feature="test-mesa-nvidia")] gpu);
             stage("entry");
             let result = unsafe { aluminos_native_entry_v1() };
             stage("fini");
@@ -278,5 +280,7 @@ pub unsafe fn run(
         writeln!(c, "AluminOS: TEST PASS").ok();
         c.drain().ok();
     }) { fatal(); }
+    #[cfg(feature="test-mesa-nvidia")]
+    board::exit(true,psci);
     arch::halt()
 }
