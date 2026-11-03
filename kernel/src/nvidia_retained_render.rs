@@ -11,6 +11,7 @@ const CONTEXT:u32=0xc3009067;
 const CHANNEL:u32=0xc300c56f;
 const OBJECT:u32=0xc300c797;
 const COMPUTE:u32=0xc300c7c0;
+const COPY:u32=0xc300c7b5;
 
 impl RetainedDisplay {
     fn render_request(&mut self,request:[u8;4096])->Result<[u8;4096],Error> {
@@ -60,6 +61,8 @@ impl RetainedDisplay {
             [u32::from(address.segment),u32::from(address.bus),u32::from(address.device()),u32::from(address.function())],
             &classes).map_err(Error::GspInit)?;
         if !wire::class_supported(&classes,0xc797).map_err(Error::GspInit)? {return Err(HostError::Invalid.into());}
+        let partners=self.render_control(subdevice,0x20800147,&wire::gr_copy_partner_request(0xc56f))?;
+        let copy_partner=wire::gr_copy_partner(0xc56f,&partners).map_err(Error::GspInit)?.ok_or(HostError::Unsupported)?;
         let mut va=[0u8;56];va[4..8].copy_from_slice(&8u32.to_le_bytes());
         va[8..16].copy_from_slice(&crate::nvidia_gpu_vm::VA_LIMIT.to_le_bytes());va[32..36].copy_from_slice(&65536u32.to_le_bytes());
         alloc!(device,VA,0x90f1,&va);
@@ -97,6 +100,13 @@ impl RetainedDisplay {
         let compute=self.render_control(CHANNEL,0x906f0101,&compute_query)?;
         if u32::from_le_bytes(compute[8..12].try_into().unwrap())!=render_info.identity.classes[4] {return Err(HostError::Invalid.into());}
         channel.activate_compute(u32::from_le_bytes(compute[4..8].try_into().unwrap()))?;
+        if render_info.identity.classes[0]!=0xc7b5 {return Err(HostError::Unsupported.into());}
+        let mut copy_params=[0;8];copy_params[..4].copy_from_slice(&1u32.to_le_bytes());copy_params[4..].copy_from_slice(&copy_partner.to_le_bytes());
+        alloc!(CHANNEL,COPY,render_info.identity.classes[0],&copy_params);
+        let mut copy_query=[0;16];copy_query[..4].copy_from_slice(&COPY.to_le_bytes());
+        let copy=self.render_control(CHANNEL,0x906f0101,&copy_query)?;
+        if u32::from_le_bytes(copy[8..12].try_into().unwrap())!=render_info.identity.classes[0] {return Err(HostError::Invalid.into());}
+        channel.activate_copy(u32::from_le_bytes(copy[4..8].try_into().unwrap()))?;
         let token=self.render_control(CHANNEL,0xc36f0108,&[0;4])?;
         params.fill(0);params[..4].copy_from_slice(&OBJECT.to_le_bytes());
         let object=self.render_control(CHANNEL,0x906f0101,&params)?;
@@ -178,7 +188,7 @@ impl RetainedDisplay {
     pub(super) fn close_render(&mut self)->Result<(),Error> {
         if self.render.is_none() {return Ok(());}
         self.render_control(GROUP,0xa06c0101,&[0,0,0])?;
-        for (parent,object) in [(CHANNEL,COMPUTE),(CHANNEL,OBJECT),(GROUP,CHANNEL),(GROUP,CONTEXT),(self._rm_state.0,GROUP)] {
+        for (parent,object) in [(CHANNEL,COPY),(CHANNEL,COMPUTE),(CHANNEL,OBJECT),(GROUP,CHANNEL),(GROUP,CONTEXT),(self._rm_state.0,GROUP)] {
             self.render_request(wire::rm_free(self.control.sequence,self.control.client,parent,object).map_err(Error::GspInit)?)?;
         }
         unset_external_root(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,

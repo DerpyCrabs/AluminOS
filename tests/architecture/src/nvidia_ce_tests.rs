@@ -179,3 +179,16 @@ fn nvidia_ce_data_addresses_are_wider_than_command_pointers() {
     assert!(ce::entry(rect.source,1).is_err());
     assert!(ce::copy_rect(0xc7b5,ce::CopyRect {source:1<<49,..rect},None).is_err());
 }
+
+#[test]
+fn copy_release_uses_nvk_subchannel_and_flushes_without_an_extra_transfer() {
+    let words=ce::release(0x1c7b5,4,(1<<48)+4096,0xabcdef12).unwrap();
+    assert_eq!(words,[0x20018000,0x1c7b5,0x20038090,1<<16,4096,0xabcdef12,0x200180c0,12]);
+    // The final launch releases one word, SYS-flushes earlier copies, and
+    // explicitly selects DATA_TRANSFER_TYPE_NONE instead of copying stale geometry.
+    assert_eq!(words[7]&3,0);assert_eq!(words[7]&4,4);assert_eq!((words[7]>>3)&3,1);
+    for (class,sub,address) in [(0xc797,4,4096),(0x1fc7b5,4,4096),(0xc7b5,8,4096),
+        (0xc7b5,4,0),(0xc7b5,4,4097),(0xc7b5,4,1<<49)] {
+        assert!(ce::release(class,sub,address,1).is_err());
+    }
+}

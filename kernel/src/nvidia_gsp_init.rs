@@ -678,3 +678,25 @@ pub fn render_info(name:&[u8],info:&[u8],gpc_mask:u32,tpc_masks:&[u32;32])->Resu
     let mut name=[0;64];name[..end].copy_from_slice(&bytes[..end]);
     Ok(RenderInfo {name,sm:major*10+minor,tpc_count,mp_per_tpc:values[1],max_warps_per_mp:values[2],gpc_count,identity:RenderIdentity::default()})
 }
+
+/// R615 GPU_GET_ENGINE_PARTNERLIST for the GR0 runqueue of our channel class.
+/// The returned copy engine ordinal is allocation authority only after the
+/// firmware exchange authenticates this response; no fixed CE instance is used.
+pub fn gr_copy_partner_request(channel_class:u32)->[u8;144] {
+    let mut out=[0;144];put32(&mut out,0,1);put32(&mut out,4,channel_class);out
+}
+pub fn gr_copy_partner(channel_class:u32,reply:&[u8])->Result<Option<u32>> {
+    if reply.len()!=144 {return Err(Error::Bounds);}
+    if read32(reply,0)!=1 || read32(reply,4)!=channel_class || read32(reply,8)!=0 {return Err(Error::Packet);}
+    let count=read32(reply,12) as usize;
+    if count>32 {return Err(Error::Bounds);}
+    let mut selected=None;
+    for i in 0..count {
+        let engine=read32(reply,16+i*4);
+        // COPY0..9 and COPY10..19 are noncontiguous in cl2080_notification.h.
+        if (9..=18).contains(&engine) || (0x34..=0x3d).contains(&engine) {
+            selected=Some(selected.map_or(engine,|old:u32|old.min(engine)));
+        }
+    }
+    Ok(selected)
+}

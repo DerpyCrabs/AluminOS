@@ -55,6 +55,16 @@ pub fn copy_rect(class_engine:u32,rect:CopyRect,fence:Option<Fence>)->Result<[u3
         header(0x300,1),0x386|release])
 }
 
+/// Release all earlier copies on a selected subchannel without performing an
+/// extra data transfer. SYS flush makes the one-word fence visible to the CPU.
+pub fn release(class_engine:u32,subchannel:u32,address:u64,value:u32)->Result<[u32;8],Error> {
+    if class_engine&65535!=0xc7b5 || class_engine>>16>=31 || subchannel>7 {return Err(Error::Class);}
+    if address==0 || address&3!=0 || address.checked_add(4).is_none_or(|end|end>1<<49) {return Err(Error::Address);}
+    let sub=subchannel<<13;
+    Ok([header(0,1)|sub,class_engine,header(0x240,3)|sub,(address>>32) as u32,address as u32,value,
+        header(0x300,1)|sub,4|8])
+}
+
 /// Exercise the same rectangle encoder used for UI uploads, including multi-line
 /// mode. Only the last copy releases the completion semaphore and IRQ.
 pub fn round_trip(class_engine:u32)->Result<[u32;32],Error> {

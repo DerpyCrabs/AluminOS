@@ -621,3 +621,18 @@ fn render_identity_selects_advertised_engine_classes_and_preserves_pci_location(
     w(&mut classes,0,1);assert!(init::render_identity(0x176000a1,0x253110de,1,[0,1,0,0],&classes).is_err());
     assert!(init::render_identity(0x176000a1,0x253110de,1,[0,1,0,0],&classes[..800]).is_err());
 }
+
+#[test]
+fn gr_copy_partner_uses_authenticated_channel_and_sparse_engine_ordinals() {
+    let request=init::gr_copy_partner_request(0xc56f);
+    assert_eq!(&request[..12], &[1,0,0,0,0x6f,0xc5,0,0,0,0,0,0]);
+    assert_eq!(init::gr_copy_partner(0xc56f,&request).unwrap(),None);
+    let mut reply=request;w(&mut reply,12,5);
+    for (i,engine) in [0x35,1,19,0x33,10].into_iter().enumerate() {w(&mut reply,16+i*4,engine);}
+    assert_eq!(init::gr_copy_partner(0xc56f,&reply).unwrap(),Some(10));
+    w(&mut reply,32,0x34);assert_eq!(init::gr_copy_partner(0xc56f,&reply).unwrap(),Some(0x34));
+    for (offset,value) in [(0,11),(4,0xc36f),(8,1),(12,33)] {
+        let mut bad=reply;w(&mut bad,offset,value);assert!(init::gr_copy_partner(0xc56f,&bad).is_err());
+    }
+    assert!(init::gr_copy_partner(0xc56f,&reply[..140]).is_err());
+}

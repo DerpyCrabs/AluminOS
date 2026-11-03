@@ -12,7 +12,7 @@ pub(super) struct Channel {
     entries:alloc::vec::Vec<[u32;2]>,
     memory:alloc::vec::Vec<gr_context::Memory>,
     #[cfg(feature="test-nvidia-compute")] probe_alias:Option<crate::nvidia_gpu_va::Lease>,
-    instance:u64,class:gr::Class,class_engine:u32,compute_engine:Option<u32>,token:Option<u32>,
+    instance:u64,class:gr::Class,class_engine:u32,compute_engine:Option<u32>,copy_engine:Option<u32>,token:Option<u32>,
     #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
     put:u32,serial:u32,pending:Option<Pending>,failed:bool,windows:gr::ComputeWindows,
 }
@@ -49,7 +49,7 @@ impl Channel {
         let reserved=[vm::Reservation {va:windows.shared,bytes:gr::ComputeWindows::BYTES},
             vm::Reservation {va:windows.local,bytes:gr::ComputeWindows::BYTES}];
         let context=gr_context::Context::prepare(domain,frames,info,0,&mappings,&reserved,1<<32,1<<38)?;
-        Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,compute_engine:None,token:None,
+        Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,compute_engine:None,copy_engine:None,token:None,
             entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),
             #[cfg(feature="test-nvidia-compute")] probe_alias:None,
             put:0,serial:0,pending:None,failed:false,windows,
@@ -102,6 +102,11 @@ impl Channel {
         if self.class!=gr::Class::Graphics || self.serial!=0 || self.token.is_some() || self.compute_engine.is_some()
             || class_engine!=gr::Class::Compute.id() {return Err(HostError::Invalid.into());}
         self.compute_engine=Some(class_engine);Ok(())
+    }
+    pub(super) fn activate_copy(&mut self,class_engine:u32)->Result<(),Error> {
+        if self.class!=gr::Class::Graphics || self.serial!=0 || self.token.is_some() || self.copy_engine.is_some() {return Err(HostError::Invalid.into());}
+        ce::release(class_engine,4,Self::FENCE+8,1).map_err(|_|HostError::Invalid)?;
+        self.copy_engine=Some(class_engine);Ok(())
     }
     pub(super) fn activate(&mut self,class_engine:u32,token:u32)->Result<(),Error> {
         if self.token.is_some() || self.failed {return Err(HostError::Invalid.into());}
@@ -235,7 +240,7 @@ impl Channel {
         let token=self.token.ok_or(HostError::Invalid)?;
         let serial=self.serial.checked_add(1).ok_or(HostError::Invalid)?;
         let compute;let graphics;
-        let mut combined=[0u32;15];
+        let mut combined=[0u32;23];
         let words=match self.class {
             gr::Class::Compute=>{
                 compute=gr::compute_batch(self.class_engine,if self.serial==0 {Some(self.windows)}else{None},
@@ -244,10 +249,15 @@ impl Channel {
             },
             gr::Class::Graphics=>{
                 graphics=gr::release(self.class,self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;
+                let mut length=0;
+                if let Some(engine)=self.copy_engine {
+                    combined[..8].copy_from_slice(&ce::release(engine,4,Self::FENCE+8,serial).map_err(|_|HostError::Invalid)?);length=8;
+                }
                 if let Some(engine)=self.compute_engine {
                     let release=gr::release(gr::Class::Compute,engine,Self::FENCE+4,serial).map_err(|_|HostError::Invalid)?;
-                    combined[..8].copy_from_slice(release.words());combined[8..].copy_from_slice(graphics.words());&combined[..]
-                }else{graphics.words()}
+                    combined[length..length+8].copy_from_slice(release.words());length+=8;
+                }
+                combined[length..length+7].copy_from_slice(graphics.words());length+=7;&combined[..length]
             },
         };
         let completion=gr::Push {address:ce::PUSH,bytes:(words.len()*4) as u32,incomplete:false,no_prefetch:false};
@@ -282,6 +292,7 @@ impl Channel {
             // GR and compute can complete independently. A drained FIFO or a
             // graphics release alone does not release compute-owned buffers.
             if self.compute_engine.is_some() && super::read_display_notifier(&self.commands,8196)?!=pending.serial {value=0;}
+            if self.copy_engine.is_some() && super::read_display_notifier(&self.commands,8200)?!=pending.serial {value=0;}
             let now=self.host.now_ns();
             if !pending.completion.poll(value,now).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:false,value,source})? {
                 self.pending=Some(pending);self.failed=false;return Ok(false);

@@ -167,7 +167,7 @@ static VkResult create_context(struct nvkmd_dev *dev, struct vk_object_base *log
 {
    *out = NULL;
    if (device(dev)->lost) return VK_ERROR_DEVICE_LOST;
-   if (!engines || (engines & ~(NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE))) return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (!engines || (engines & ~(NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE | NVKMD_ENGINE_COPY))) return VK_ERROR_FEATURE_NOT_PRESENT;
    struct nvkmd_ctx *ctx = calloc(1, sizeof(*ctx));
    if (!ctx) return VK_ERROR_OUT_OF_HOST_MEMORY;
    ctx->ops = &context_ops; ctx->dev = dev;
@@ -244,7 +244,7 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
    }
    if (!aluminos_nvk_sync_qualification()) { dev->ops->destroy(dev); return false; }
    struct nvkmd_ctx *ctx = NULL;
-   if (nvkmd_dev_create_ctx(dev, NULL, NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE, &ctx) != VK_SUCCESS) {
+   if (nvkmd_dev_create_ctx(dev, NULL, NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE | NVKMD_ENGINE_COPY, &ctx) != VK_SUCCESS) {
       dev->ops->destroy(dev); return false;
    }
    bool ok = true;
@@ -295,7 +295,15 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
       words[12] = 0x56780000 + i; words[13] = 0;
       words[14] = (uint32_t)(m->va->addr + 132); words[15] = (m->va->addr + 132) >> 32;
       words[16] = 1u << 3; /* one-word release with system flush */
-      execs[0].addr += 16; execs[0].size_B = 52;
+      /* Copy uses NVK subchannel 4, bound by the native channel before any
+       * client submission. Its RM engine ID need not be zero. */
+      for (unsigned j = 0; j < 16; j++) words[128 + j] = 0x9abc0000 + i * 16 + j;
+      words[17] = 0x20088100; /* OFFSET_IN..LINE_COUNT */
+      words[18] = (m->va->addr + 512) >> 32; words[19] = (uint32_t)(m->va->addr + 512);
+      words[20] = (m->va->addr + 768) >> 32; words[21] = (uint32_t)(m->va->addr + 768);
+      words[22] = 64; words[23] = 64; words[24] = 64; words[25] = 1;
+      words[26] = 0x200180c0; words[27] = 0x386; /* pitched, non-pipelined SYS flush */
+      execs[0].addr += 16; execs[0].size_B = 96;
       execs[508].addr += 4; execs[508].incomplete = true;
       execs[509].addr += 8; execs[509].no_prefetch = true;
       execs[200].addr = 0; /* Reject before any partial execution or leaked ref. */
@@ -320,8 +328,10 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
       ok &= nvkmd_ctx_wait(ctx, NULL, 1, &dependency) == VK_SUCCESS;
       ok &= m->refcnt == 1;
       ok &= words[0] == 0x80000040 && words[32] == 0x12340000 + i && words[33] == 0x56780000 + i;
-      for (uint64_t j = 17; j < m->size_B / 4; j++)
-         if (j != 32 && j != 33) ok &= words[j] == 0;
+      for (unsigned j = 0; j < 16; j++)
+         ok &= words[128 + j] == 0x9abc0000 + i * 16 + j && words[192 + j] == words[128 + j];
+      for (uint64_t j = 28; j < m->size_B / 4; j++)
+         if (j != 32 && j != 33 && !(j >= 128 && j < 144) && !(j >= 192 && j < 208)) ok &= words[j] == 0;
       nvkmd_mem_unmap(m, NVKMD_MEM_MAP_CLIENT);
       nvkmd_mem_unmap(m, 0); nvkmd_mem_unmap(m, 0);
       nvkmd_mem_ref(m); nvkmd_mem_unref(m);
