@@ -3,7 +3,8 @@ use super::*;
 use aluminos_acpi::host::HostError;
 use crate::nvidia_gsp_init as wire;
 
-pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32}
+pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scanout:Option<ScanoutLease>}
+struct ScanoutLease {id:u64,slot:usize,presented:bool}
 const VA:u32=0xc30090f1;
 const MEMORY:u32=0xc3000040;
 const GROUP:u32=0xc300a06c;
@@ -116,7 +117,7 @@ impl RetainedDisplay {
         if u32::from_le_bytes(object[8..12].try_into().unwrap())!=0xc797 {return Err(HostError::Invalid.into());}
         channel.activate(u32::from_le_bytes(object[4..8].try_into().unwrap()),u32::from_le_bytes(token[..4].try_into().unwrap()))?;
         self.render_control(GROUP,0xa06c0101,&[1,0,0])?;
-        Ok(Render {channel,live:true,info:render_info,vram:alloc::vec::Vec::new(),heap,next_vram:0xc7000000})
+        Ok(Render {channel,live:true,info:render_info,vram:alloc::vec::Vec::new(),heap,next_vram:0xc7000000,scanout:None})
     }
     pub fn render_info(&self)->Result<wire::RenderInfo,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
@@ -175,6 +176,57 @@ impl RetainedDisplay {
         let result=unsafe {self.render.as_mut().unwrap().channel.attach_vram(physical,bytes,alignment,handle)}?;
         self.control.failed=false;Ok(result)
     }
+    pub(super) fn render_scanout_acquired(&self)->bool {
+        self.render.as_ref().is_some_and(|r|r.scanout.is_some())
+    }
+    pub fn render_scanout_surface(&self)->Result<crate::nvidia_display::Surface,Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        Ok(self.outputs.first().ok_or(HostError::Invalid)?.surface)
+    }
+    /// Import only the inactive, display-owned primary surface into the render
+    /// VM. Its physical storage remains owned by the display through release,
+    /// including after it becomes the active scanout. No CPU mapping exists.
+    pub fn render_acquire_scanout(&mut self)->Result<(u64,u64),Error> {
+        if self.control.failed || self.presentation.is_some() || self.render_scanout_acquired() {
+            return Err(HostError::Denied.into());
+        }
+        let output=self.outputs.first().ok_or(HostError::Invalid)?;
+        if output.failed || output.pending.is_some() {return Err(HostError::Denied.into());}
+        let slot=output.current^1;
+        let (physical,bytes)=output.extents[slot];let handle=output.memory_handles[slot];
+        let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        self.control.failed=true;
+        // SAFETY: RetainedDisplay owns the RM registration and physical range;
+        // failed publication quarantines it with the rest of the device.
+        let (id,va)=unsafe {render.channel.attach_vram(physical,bytes,4096,handle)}?;
+        render.scanout=Some(ScanoutLease {id,slot,presented:false});
+        self.control.failed=false;Ok((id,va))
+    }
+    /// Producer must complete all writes and exclude future GPU references to
+    /// the acquired surface before calling. Completion retires the old display
+    /// surface; freeing this render mapping never frees display-owned storage.
+    pub unsafe fn render_present_scanout(&mut self,id:u64)->Result<u64,Error> {
+        if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
+        let lease=self.render.as_ref().filter(|r|r.live).and_then(|r|r.scanout.as_ref()).ok_or(HostError::Invalid)?;
+        if lease.id!=id || lease.presented {return Err(HostError::Invalid.into());}
+        let slot=lease.slot;
+        if self.outputs[0].current==slot || self.outputs[0].pending.is_some() || self.outputs[0].failed {
+            return Err(HostError::Denied.into());
+        }
+        self.render_completion()?;
+        self.control.active(self.copy.device,self.copy.host)?;
+        // Poison before publication, so an uncertain UPDATE cannot be retried.
+        self.render.as_mut().unwrap().scanout.as_mut().unwrap().presented=true;
+        let result=self.primary(|view| {
+            view.submit_flip(slot)?;
+            while !view.poll_commit()? {core::hint::spin_loop();}
+            Ok(view.stamp)
+        });
+        match result {
+            Ok(stamp)=>{self.control.finish(self.copy.device,self.copy.host)?;Ok(stamp)},
+            Err(error)=>{self.control.failed=true;Err(error)},
+        }
+    }
     pub fn render_memory_map(&self,id:u64)->Result<(u64,*mut u8,usize),Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.memory_map(id)
@@ -182,6 +234,12 @@ impl RetainedDisplay {
     /// Caller revokes future command and CPU references before freeing memory.
     pub unsafe fn render_free_memory(&mut self,id:u64)->Result<(),Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
+        if self.render.as_ref().and_then(|r|r.scanout.as_ref()).is_some_and(|s|s.id==id) {
+            // Revoke only the render mapping. The display keeps physical storage
+            // even when this surface is currently being scanned out.
+            unsafe {self.render.as_mut().unwrap().channel.detach_vram(id)?;}
+            self.render.as_mut().unwrap().scanout=None;return Ok(());
+        }
         if let Some(handle)=self.render.as_ref().filter(|r|r.live).and_then(|r|r.channel.vram_handle(id)) {
             unsafe {self.render.as_mut().unwrap().channel.detach_vram(id)?;}
             self.render_request(wire::rm_free(self.control.sequence,self.control.client,self._rm_state.0,handle).map_err(Error::GspInit)?)?;

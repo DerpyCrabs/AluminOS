@@ -941,7 +941,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                     }
                     let staging=alloc::vec::Vec::new();
                     retained_outputs.push(RetainedOutput {commands,surface,extents,
-                        contexts:[0xc2000000+window,0xc2000000+window+256],window,
+                        contexts:[0xc2000000+window,0xc2000000+window+256],memory_handles:[0xc6000000+window,0xc6000000+window+256],window,
                         current:0,serial:0,stamp:presentations[i][0],failed:false,pending:None,staging,
                         _handles:(channel,context,memory)});
                 }
@@ -2208,7 +2208,7 @@ type RetainedBuffer=crate::dma::DeviceBuffer<'static,'static,'static,'static>;
 struct RetainedOutput {
     commands:DisplayCommands<'static,'static,'static,'static>,
     surface:crate::nvidia_display::Surface,
-    extents:[(u64,u64);2],contexts:[u32;2],window:u32,
+    extents:[(u64,u64);2],contexts:[u32;2],memory_handles:[u32;2],window:u32,
     current:usize,serial:u64,stamp:u64,failed:bool,pending:Option<PendingScanout>,staging:alloc::vec::Vec<u8>,
     _handles:(u32,u32,u32),
 }
@@ -2590,7 +2590,7 @@ impl aluminos_display::Display for RetainedDisplay {
     }
     fn cache_policy(&self)->aluminos_display::CachePolicy {aluminos_display::CachePolicy::WriteBack}
     fn present(&mut self,frame:&aluminos_scene::Frame)->Result<(),aluminos_display::Error> {
-        if self.presentation.is_some() {return Err(aluminos_display::Error::Device);}
+        if self.presentation.is_some() || self.render_scanout_acquired() {return Err(aluminos_display::Error::Device);}
         self.control.active(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)?;
         self.primary(|view|aluminos_display::Display::present(view,frame))?;
         self.control.finish(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)
@@ -2609,7 +2609,7 @@ impl aluminos_display::Display for RetainedDisplay {
     fn begin_present(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
         ->Result<aluminos_display::PresentProgress,aluminos_display::Error> {
         use aluminos_display::{Error,PresentProgress};
-        if self.presentation.is_some() {return Err(Error::Device);}
+        if self.presentation.is_some() || self.render_scanout_acquired() {return Err(Error::Device);}
         if damage.is_empty() {
             return self.primary(|view|view.begin_image(image,damage)).map(PresentProgress::Complete);
         }

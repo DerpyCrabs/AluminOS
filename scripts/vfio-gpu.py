@@ -571,6 +571,9 @@ def validate_mesa_result(code, serial):
     expected = [f'AluminOS: MESA Vulkan physical generation={i} device={device} heaps=2 types=2 shared=49152 valid=1' for i in range(2)]
     if frontend != expected or marker not in lines or not (lines.index(identity[0]) < lines.index(frontend[0]) < lines.index(frontend[1]) < lines.index(marker)):
         raise RuntimeError('Incomplete native Vulkan physical-device lifecycle')
+    scanout = 'AluminOS: MESA scanout-import=exclusive alias-retained cancel-recreate=verified flip-retire=verified cpu-map=false'
+    if lines.count(scanout) != 1 or lines.index(scanout) > lines.index(identity[0]):
+        raise RuntimeError('Missing native scanout import and retirement verification')
     sync = 'AluminOS: MESA sync=timeline64 monotonic=verified wake=verified lost-wait=bounded binary=preserved'
     devices = [line for line in lines if line.startswith('AluminOS: MESA Vulkan device ')]
     expected_devices = [f'AluminOS: MESA Vulkan device generation={i} fill-copy-bytes=65536 verified=1 destroyed=true' for i in range(2)]

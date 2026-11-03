@@ -88,6 +88,39 @@ unsafe extern "C" {
     fn aluminos_nvk_memory_qualification(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo)->bool;
 }
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
+    // A display import owns a render mapping, not the physical scanout range.
+    // Exercise cancellation, alias retention and stale handles before Vulkan.
+    let surface=gpu.render_scanout_surface().expect("native scanout mode");
+    let budget=gpu.render_vram_capacity().expect("scanout budget baseline");
+    let mut previous=0;
+    for _ in 0..2 {
+        let (id,va)=gpu.render_acquire_scanout().expect("inactive scanout import");
+        assert!(id!=previous && va!=0);
+        assert!(gpu.render_acquire_scanout().is_err(),"exclusive scanout producer");
+        assert!(gpu.render_memory_map(id).is_err(),"scanout has no CPU mapping");
+        let (alias,_)=gpu.render_allocate_view(surface.bytes as u64,4096,0,None).expect("scanout alias");
+        unsafe {gpu.render_bind_view(alias,0,surface.bytes as u64,Some((id,0)))}.expect("bind scanout alias");
+        assert!(unsafe {gpu.render_free_memory(id)}.is_err(),"alias retains scanout mapping");
+        unsafe {gpu.render_bind_view(alias,0,surface.bytes as u64,None)}.expect("unbind scanout alias");
+        unsafe {gpu.render_free_view(alias)}.expect("release scanout alias");
+        unsafe {gpu.render_free_memory(id)}.expect("cancel scanout import");
+        assert!(unsafe {gpu.render_free_memory(id)}.is_err(),"stale scanout import");
+        assert_eq!(gpu.render_vram_capacity().unwrap(),budget,"display storage is outside render heap");
+        previous=id;
+    }
+    let mut stamp=0;
+    for _ in 0..2 {
+        let (id,_)=gpu.render_acquire_scanout().expect("scanout reacquire for flip");
+        // Initialization already cleared both display-owned surfaces. No render
+        // producer has written this import; the native completion drains GR.
+        let next=unsafe {gpu.render_present_scanout(id)}.expect("GPU scanout flip completion");
+        assert!(next>stamp,"hardware presentation timestamp advances");
+        assert!(unsafe {gpu.render_present_scanout(id)}.is_err(),"import presents only once");
+        unsafe {gpu.render_free_memory(id)}.expect("release active scanout mapping");
+        assert_eq!(gpu.render_vram_capacity().unwrap(),budget);
+        stamp=next;
+    }
+    crate::cxx_guest::output(b"AluminOS: MESA scanout-import=exclusive alias-retained cancel-recreate=verified flip-retire=verified cpu-map=false\n");
     let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget};
     let info=gpu.render_info().expect("native GPU topology");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA topology=gsp sm={} tpc={} mp-per-tpc={} warps={} gpc={}\n",
