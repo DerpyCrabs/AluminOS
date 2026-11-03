@@ -4,6 +4,7 @@
 #include "nvkmd/nvkmd.h"
 #include "util/os_time.h"
 #include "vk_object.h"
+#include "vk_device.h"
 #include <stdlib.h>
 #include <stdio.h>
 
@@ -261,7 +262,7 @@ static VkResult context_wait(struct nvkmd_ctx *ctx, struct vk_object_base *log,
    for (uint32_t i = 0; i < count; i++) {
       VkResult result = aluminos_nvk_sync_type.wait(log ? log->device : NULL,
          waits[i].sync, waits[i].wait_value, VK_SYNC_WAIT_COMPLETE, deadline);
-      if (result == VK_TIMEOUT) { device(ctx->dev)->lost = true; return VK_ERROR_DEVICE_LOST; }
+      if (result == VK_TIMEOUT || result == VK_ERROR_DEVICE_LOST) { device(ctx->dev)->lost = true; return VK_ERROR_DEVICE_LOST; }
       if (result != VK_SUCCESS) return result;
    }
    return VK_SUCCESS;
@@ -278,7 +279,9 @@ static VkResult context_signal(struct nvkmd_ctx *ctx, struct vk_object_base *log
    /* Synchronous exec already observed both hardware fence and FIFO drain. */
    for (uint32_t i = 0; i < count; i++) {
       VkResult result = vk_sync_signal(log ? log->device : NULL, signals[i].sync, signals[i].signal_value);
-      if (result != VK_SUCCESS) return result;
+      // Submission already completed and earlier signals may be visible. A
+      // failed completion publication cannot be retried as a fresh batch.
+      if (result != VK_SUCCESS) { device(ctx->dev)->lost = true; return VK_ERROR_DEVICE_LOST; }
    }
    return VK_SUCCESS;
 }
@@ -690,9 +693,63 @@ static bool qualify_physical(void *owner, const struct aluminos_nvk_memory_ops *
    nvkmd_pdev_destroy(p); return ok;
 }
 
+/* Exercise terminal synchronization failures on separate native devices. No
+ * malformed GPU commands or physical faults are injected into the real owner. */
+static bool qualify_context_loss(void *owner, const struct aluminos_nvk_memory_ops *ops,
+                                 const struct aluminos_nvk_render_info *info)
+{
+   for (unsigned mode = 0; mode < 3; mode++) {
+      struct nvkmd_dev *dev = aluminos_nvk_memory_device(owner, ops, info);
+      if (!dev) return false;
+      struct nvkmd_ctx *ctx = NULL;
+      struct vk_sync *a = calloc(1, aluminos_nvk_sync_type.size), *b = calloc(1, aluminos_nvk_sync_type.size);
+      struct vk_device *lost = calloc(1, sizeof(*lost));
+      bool initialized_a = false, initialized_b = false, ok = false;
+      if (!a || !b || !lost || create_context(dev, NULL, NVKMD_ENGINE_3D, &ctx) != VK_SUCCESS) goto finish;
+      if (vk_sync_init(NULL, a, &aluminos_nvk_sync_type, VK_SYNC_IS_TIMELINE, 7) != VK_SUCCESS) goto finish;
+      initialized_a = true;
+      if (vk_sync_init(NULL, b, &aluminos_nvk_sync_type, VK_SYNC_IS_TIMELINE, 7) != VK_SUCCESS) goto finish;
+      initialized_b = true;
+      if (mode == 0) {
+         struct vk_sync_signal signals[2] = {{.sync=a,.signal_value=8}, {.sync=b,.signal_value=6}};
+         ok = context_signal(ctx, NULL, 2, signals) == VK_ERROR_DEVICE_LOST;
+         uint64_t value = 0;
+         ok &= vk_sync_get_value(NULL, a, &value) == VK_SUCCESS && value == 8;
+         ok &= vk_sync_get_value(NULL, b, &value) == VK_SUCCESS && value == 7;
+      } else {
+         struct vk_object_base log = {.device=lost};
+         if (mode == 1) p_atomic_inc(&lost->_lost.lost);
+         struct vk_sync_wait wait = {.sync=a,.wait_value=8,.stage_mask=~(VkPipelineStageFlags2)0};
+         uint64_t start = os_time_get_nano();
+         ok = context_wait(ctx, &log, 1, &wait) == VK_ERROR_DEVICE_LOST;
+         uint64_t elapsed = (uint64_t)os_time_get_nano() - start;
+         ok &= elapsed < UINT64_C(4000000000);
+         if (mode == 2) ok &= elapsed >= UINT64_C(2000000000);
+      }
+      // Even empty subsequent operations must fail; a timeout must not turn
+      // into success merely because a later batch has no waits or pushes.
+      ok &= context_exec(ctx, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST;
+      ok &= context_wait(ctx, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST;
+      ok &= context_signal(ctx, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST;
+      ok &= context_bind(ctx, NULL, 0, NULL) == VK_ERROR_DEVICE_LOST;
+      ok &= context_sync(ctx, NULL) == VK_ERROR_DEVICE_LOST;
+      struct nvkmd_mem *memory = NULL;
+      ok &= allocate_memory(dev, NULL, 4096, 4096, NVKMD_MEM_GART, &memory) == VK_ERROR_DEVICE_LOST && !memory;
+finish:
+      if (initialized_b) vk_sync_finish(NULL, b);
+      if (initialized_a) vk_sync_finish(NULL, a);
+      free(b); free(a); free(lost);
+      if (ctx) nvkmd_ctx_destroy(ctx);
+      dev->ops->destroy(dev);
+      if (!ok) return false;
+   }
+   fprintf(stderr, "AluminOS: MESA context-loss=wait-device-lost,wait-timeout,partial-signal terminal=verified\n");
+   return true;
+}
+
 bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_memory_ops *ops, const struct aluminos_nvk_render_info *info)
 {
-   if (!qualify_map_failure() || !qualify_physical(owner, ops, info)) return false;
+   if (!qualify_map_failure() || !qualify_physical(owner, ops, info) || !qualify_context_loss(owner, ops, info)) return false;
    struct nvkmd_dev *dev = aluminos_nvk_memory_device(owner, ops, info);
    if (!dev) return false;
    if (dev->pdev->dev_info.vram_size_B != info->native_heap || dev->pdev->dev_info.bar_size_B != 0) {

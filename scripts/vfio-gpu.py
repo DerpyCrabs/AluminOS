@@ -574,6 +574,9 @@ def validate_mesa_result(code, serial):
     scanout = 'AluminOS: MESA scanout-import=exclusive alias-retained cancel-recreate=verified flip-retire=verified cpu-map=false'
     if lines.count(scanout) != 1 or lines.index(scanout) > lines.index(identity[0]):
         raise RuntimeError('Missing native scanout import and retirement verification')
+    loss = 'AluminOS: MESA context-loss=wait-device-lost,wait-timeout,partial-signal terminal=verified'
+    if lines.count(loss) != 1 or not lines.index(identity[0]) < lines.index(loss) < lines.index(frontend[0]):
+        raise RuntimeError('Missing terminal native context-loss verification')
     sync = 'AluminOS: MESA sync=timeline64 monotonic=verified wake=verified lost-wait=bounded binary=preserved'
     devices = [line for line in lines if line.startswith('AluminOS: MESA Vulkan device ')]
     expected_devices = [f'AluminOS: MESA Vulkan device generation={i} fill-copy-bytes=65536 verified=1 destroyed=true' for i in range(2)]
