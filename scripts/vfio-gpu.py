@@ -581,6 +581,9 @@ def validate_mesa_result(code, serial):
     if lines.count(loss) != 1 or not lines.index(identity[0]) < lines.index(loss) < lines.index(frontend[0]):
         raise RuntimeError('Missing terminal native context-loss verification')
     sync = 'AluminOS: MESA sync=timeline64 monotonic=verified wake=verified lost-wait=bounded binary=preserved'
+    metadata = 'AluminOS: MESA metadata-concurrency workers=3 alias-copies=36 dependency=verified reclaimed=1'
+    if lines.count(metadata) != 1 or sync not in lines or not lines.index(sync) < lines.index(metadata) < lines.index(frontend[0]):
+        raise RuntimeError('Missing concurrent nvkmd metadata and dependency verification')
     devices = [line for line in lines if line.startswith('AluminOS: MESA Vulkan device ')]
     expected_devices = [f'AluminOS: MESA Vulkan device generation={i} fill-copy-bytes=65536 verified=1 destroyed=true' for i in range(2)]
     if lines.count(sync) != 1 or devices != expected_devices or not lines.index(identity[0]) < lines.index(sync) < lines.index(frontend[0]):
