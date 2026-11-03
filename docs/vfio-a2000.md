@@ -1346,3 +1346,15 @@ NAK tests; upstream hardware/nvdisasm tests remain excluded (53 filtered out).
 Reproduce with `scripts/remote.sh host-test --target x86_64 --case nvidia`.
 The Linux winsys dependencies here belong only to the host reference build;
 this does not establish a target NAK build or hardware Vulkan rendering.
+
+The complete Rust `compiler` crate (including NIR wrappers, float16, memstream
+and instruction printing) now has a `no_std` host build. A narrow native error
+adapter captures errno through the selected C runtime; it does not assume a
+Rust std implementation or a platform-specific TLS accessor. Bindings are
+regenerated with `bindgen --use-core`, retaining layout assertions.
+`mind/run.Xh8KETLW` passed 43 upstream compiler tests plus three native stream
+regressions (errno, invalid seek, growth/seek/reset/lossy UTF-8), alongside the
+existing suite. Reproduction is the same NVIDIA host-test command; generated
+files stay in `target/mesa/compiler-no-std-host/`. This uses the host C ABI:
+AluminOS SDK bindings and C libraries, the rest of NAK and target execution
+remain unverified.
