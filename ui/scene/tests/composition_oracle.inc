@@ -3,7 +3,7 @@ extern crate std;
 struct OracleRenderer;
 impl Renderer for OracleRenderer {
     fn render(&mut self, scene: &Scene, frame: &mut Frame) {
-        frame.bytes.fill(0);
+        frame.bytes_mut().fill(0);
         frame.format = PixelFormat::Rgba8Premultiplied;
         let screen = Bounds::rect(0, 0, frame.width, frame.height);
         let mut pending = Vec::new();
@@ -217,6 +217,7 @@ fn differential_pixels_clips_formats_strides_and_allocation() {
                 expected.bytes_mut().fill(91);
                 let allocation = actual.bytes().as_ptr();
                 CpuRenderer.render(&scene, &mut actual);
+                assert!(!actual.known_opaque || actual.validate_opacity()==Ok(true));
                 OracleRenderer.render(&scene, &mut expected);
                 assert_eq!(actual, expected, "seed={seed} mode={mode} {w}x{h}");
                 assert_eq!(actual.bytes().as_ptr(), allocation);
@@ -290,6 +291,7 @@ fn every_solid_alpha_matches_original_rounding() {
         let mut actual = Frame::new(7, 3, 33).unwrap();
         let mut expected = Frame::new(7, 3, 33).unwrap();
         CpuRenderer.render(&scene, &mut actual);
+        assert!(!actual.known_opaque || actual.validate_opacity()==Ok(true));
         OracleRenderer.render(&scene, &mut expected);
         assert_eq!(actual, expected, "alpha={alpha}");
         assert!(actual.validated_pixels);
@@ -320,6 +322,7 @@ fn opacity_ignores_padding_and_is_recomputed_after_recovery() {
         let mut actual = Frame::new(9, 7, 40).unwrap();
         let mut expected = Frame::new(9, 7, 40).unwrap();
         CpuRenderer.render(&scene, &mut actual);
+        assert!(!actual.known_opaque || actual.validate_opacity()==Ok(true));
         OracleRenderer.render(&scene, &mut expected);
         assert_eq!(actual, expected);
     }

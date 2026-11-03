@@ -13,6 +13,9 @@ import hashlib
 import re
 import sys
 
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'xtask'))
+from qemu_affinity import apply as apply_affinity, verify as verify_affinity
+
 GPU = '0000:04:00.0'
 AUDIO = '0000:04:00.1'
 PCI = Path('/sys/bus/pci/devices')
@@ -557,7 +560,20 @@ def validate_retained_result(code, serial):
         raise RuntimeError('Invalid retained CE transfer timings')
 
 
-def vm(directory, seconds, esp=None, native_probe=False):
+def pin_owned_qemu(proc,qmp,pinning,directory,record_name='host-affinity.json'):
+    if not re.fullmatch(r'[0-9]+(?:,[0-9]+)*:[0-9]+',pinning):
+        raise ValueError('invalid vCPU:emulator placement')
+    cpus,io=pinning.split(':');cpus=[int(cpu) for cpu in cpus.split(',')];io=int(io)
+    status=qmp.call('query-status')
+    if status.get('running') is not False or status.get('status') not in ('prelaunch','paused'):
+        raise RuntimeError('affinity requires stopped QEMU before cont')
+    request=dict(parent_pid=os.getpid(),cpus=cpus,io=io,executable='qemu-system-x86_64',
+                 qmp={'return':qmp.call('query-cpus-fast')})
+    apply_affinity(proc.pid,request,directory/record_name,
+                   original_record=directory/'host-affinity.json' if record_name!='host-affinity.json' else None)
+
+
+def vm(directory, seconds, esp=None, native_probe=False, pinning=None):
     import shutil
     directory.mkdir()
     shutil.copyfile('/usr/share/edk2/x64/OVMF_VARS.4m.fd', directory/'VARS.fd')
@@ -650,6 +666,7 @@ def vm(directory, seconds, esp=None, native_probe=False):
                 (directory/'qemu-maps.txt').write_text(mappings)
                 if not any(line.endswith(str(directory/'lib/libslirp.so.0')) for line in mappings.splitlines()):
                     raise RuntimeError('QEMU did not load the authenticated libslirp snapshot')
+            if pinning is not None: pin_owned_qemu(proc,qmp,pinning,directory)
             qmp.call('cont')
             deadline = time.monotonic()+seconds
             if browser:
@@ -684,6 +701,13 @@ def vm(directory, seconds, esp=None, native_probe=False):
                         except RuntimeError: pass
                         else:
                             from scanout_drag import Drag
+                            if pinning is not None:
+                                # Boot may create helpers from the vCPU thread.
+                                # Admit their placement while stopped, before
+                                # starting the measured interaction interval.
+                                qmp.call('stop')
+                                pin_owned_qemu(proc,qmp,pinning,directory,'host-affinity-workload.json')
+                                qmp.call('cont')
                             drag=Drag(trace.layouts.current,time.monotonic_ns(),
                                       duration_ns=30_000_000_000,rate=120,cycle_ns=1_000_000_000)
                             qmp.call('input-send-event',{'events':drag.begin()})
@@ -697,6 +721,7 @@ def vm(directory, seconds, esp=None, native_probe=False):
                 (directory/'window-drag.json').write_text(json.dumps({'summary':drag.summary(),'receipts':drag_receipts},indent=2))
                 serial=(directory/'serial.log').read_text()
                 qmp.call('stop')
+                if pinning is not None: verify_affinity(proc.pid,directory/'host-affinity-workload.json')
                 trace.collect(force=True)
                 from scanout_samples import summarize, source_descriptor
                 events=[json.loads(line) for line in (directory/'trace/events.jsonl').read_text().splitlines()]
@@ -711,6 +736,8 @@ def vm(directory, seconds, esp=None, native_probe=False):
                 timing['missing_sequences']=max((row['sequence'] for row in events),default=0)-len({row['sequence'] for row in events})
                 timing['complete_observation']=not (timing['observer_dropped'] or timing['missing_sequences'] or timing['incomplete'])
                 (directory/'scanout-timing.json').write_text(json.dumps(timing,indent=2))
+                from input_samples import summarize as input_summary
+                (directory/'input-latency.json').write_text(json.dumps(input_summary(events),indent=2))
                 if not timing['frames']: raise RuntimeError('No completed scanout timing observations')
                 inventory=qmp.call('query-pci')
                 (directory/'pci-inventory.json').write_text(json.dumps(inventory,indent=2))
@@ -784,10 +811,10 @@ def vm(directory, seconds, esp=None, native_probe=False):
             qmp_path.unlink(missing_ok=True)
 
 
-def run_cycle(directory, seconds, esp=None, native_probe=False):
+def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None):
     outcome = {'success': False, 'kind': 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
-        vm(directory, seconds, esp, native_probe)
+        vm(directory, seconds, esp, native_probe, pinning)
         require_reserved(preflight())
         if native_probe:
             dma_environment()
@@ -808,12 +835,15 @@ def run_cycle(directory, seconds, esp=None, native_probe=False):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--seconds', type=int, default=15)
+    p.add_argument('--pinning', help='explicit vCPU CPU list:emulator CPU, applied before cont')
     p.add_argument('--esp', type=Path, help='existing x86 AluminOS FAT directory; omitted = firmware diagnostic')
     p.add_argument('--reserve', action='store_true', help='persistently reserve A2000 on this host')
     p.add_argument('--native-probe', action='store_true', help='validate an explicit AluminOS NVIDIA test image')
     p.add_argument('--native-retained', action='store_true', help='validate retained NVIDIA display ownership')
     p.add_argument('--browser', action='store_true', help='validate real shell startup on the retained NVIDIA display')
     opts = p.parse_args()
+    if opts.pinning and (opts.reserve or not re.fullmatch(r'[0-9]+(?:,[0-9]+)*:[0-9]+',opts.pinning)):
+        p.error('pinning requires a VM and vCPU-list:emulator syntax')
     if opts.browser:
         if opts.native_probe or opts.native_retained: p.error('choose one native mode')
         opts.native_probe = 'browser'
@@ -836,7 +866,7 @@ def main():
     print(f'Invocation: {out}', flush=True)
     (out/'requested-command.json').write_text(json.dumps({'action': 'vfio-setup' if opts.reserve else 'vfio',
         'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds,
-        'esp': str(opts.esp) if opts.esp else None}))
+        'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning}))
     result = {'kind': 'nvidia-browser-startup' if opts.browser else 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
               'gpu_rendering_tested': False, 'cycles': 0, 'passed': False}
     def interrupted(signum, frame):
@@ -857,7 +887,7 @@ def main():
             def checks():
                 for i in range(2):
                     directory = out/f'cycle-{i+1}'
-                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe)
+                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning)
                     result['cycles'] += 1
             checks()
             result['passed'] = True

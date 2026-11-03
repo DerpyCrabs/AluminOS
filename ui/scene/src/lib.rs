@@ -211,6 +211,7 @@ pub struct Frame {
     bytes: Vec<u8>,
     format: PixelFormat,
     validated_pixels: bool,
+    known_opaque: bool,
 }
 impl PartialEq for Frame {
     fn eq(&self, other: &Self) -> bool {
@@ -251,6 +252,7 @@ impl Frame {
             bytes,
             format,
             validated_pixels: true, // newly zeroed pixels are premultiplied
+            known_opaque: false,
         })
     }
     /// Copy visible pixel rows into packed owned storage, without first clearing
@@ -271,7 +273,7 @@ impl Frame {
                 bytes.extend_from_slice(&source[..row]);
             }
         }
-        Ok(Self { width, height, stride: row, bytes, format, validated_pixels: false })
+        Ok(Self { width, height, stride: row, bytes, format, validated_pixels: false, known_opaque: false })
     }
     /// Consume this frame into immutable retained storage without copying pixels.
     /// Every visible RGB channel must be <= alpha (including zero RGB at zero
@@ -279,13 +281,14 @@ impl Frame {
     /// and is not validated or rendered. Allocation of the Arc header follows
     /// the allocator's normal allocation-failure policy.
     pub fn freeze(self) -> Result<Image> {
-        let opaque = self.validate_opacity()?;
+        let opaque = self.known_opaque || self.validate_opacity()?;
         Ok(self.freeze_validated(opaque))
     }
-    // Only after validate_opacity, with no intervening pixel mutation. Kept
-    // private so callers cannot assert opacity for unvalidated storage.
+    // Only after validation or exclusive renderer proof, without intervening
+    // pixel mutation. Callers cannot assert opacity for unvalidated storage.
     fn freeze_validated(mut self, opaque: bool) -> Image {
         self.validated_pixels = true;
+        self.known_opaque = opaque;
         Image { frame: Arc::new(self), opaque, region: None }
     }
     /// Validate visible pixels unless their exclusive construction already
@@ -330,6 +333,7 @@ impl Frame {
     /// Backends must preserve premultiplied channel invariants in visible pixels.
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         self.validated_pixels = false;
+        self.known_opaque = false;
         &mut self.bytes
     }
 }
@@ -415,7 +419,7 @@ pub trait Renderer {
 
 pub struct CpuRenderer;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Bounds {
     left: i64,
     top: i64,
@@ -445,10 +449,11 @@ impl Bounds {
 impl Renderer for CpuRenderer {
     fn render(&mut self, scene: &Scene, frame: &mut Frame) {
         frame.validated_pixels = false;
+        frame.known_opaque = false;
         frame.bytes.fill(0);
         frame.format = PixelFormat::Rgba8Premultiplied;
         let screen = Bounds::rect(0, 0, frame.width, frame.height);
-        self.paint_region(scene, frame, screen);
+        frame.known_opaque = self.paint_region(scene, frame, screen);
         frame.validated_pixels = true;
     }
 }
@@ -471,6 +476,8 @@ impl CpuRenderer {
 
     fn paint_damage(&mut self, scene: &Scene, frame: &mut Frame, damage: &[Rect], clear: bool) {
         let validated = frame.validated_pixels;
+        let mut opaque = frame.known_opaque;
+        frame.known_opaque = false; // a partial/unwound repaint cannot retain the old proof
         let screen = Bounds::rect(0, 0, frame.width, frame.height);
         for area in damage_regions(screen, damage) {
             if clear {
@@ -479,13 +486,18 @@ impl CpuRenderer {
                     frame.bytes[row + area.left as usize * 4..row + area.right as usize * 4].fill(0);
                 }
             }
-            self.paint_region(scene, frame, area);
+            let covered = self.paint_region(scene, frame, area);
+            // Source-over preserves an opaque destination. A cleared region
+            // needs fresh coverage; untouched pixels keep their prior proof.
+            opaque &= !clear || covered;
         }
         // Untouched pixels have only their prior proof, unlike full render.
         frame.validated_pixels = validated;
+        frame.known_opaque = opaque;
     }
 
-    fn paint_region(&mut self, scene: &Scene, frame: &mut Frame, screen: Bounds) {
+    fn paint_region(&mut self, scene: &Scene, frame: &mut Frame, screen: Bounds) -> bool {
+        let mut opaque = false;
         let mut pending = Vec::new();
         for id in scene.roots.iter().rev() {
             pending.push((*id, 0i64, 0i64, screen));
@@ -515,6 +527,9 @@ impl CpuRenderer {
             {
                 let area = clip.intersect(Bounds::rect(x, y, *width, *height));
                 if area.left < area.right && area.top < area.bottom && color.a != 0 {
+                    // One opaque solid covering this whole clipped region is
+                    // sufficient; all subsequent source-over preserves opacity.
+                    opaque |= color.a == 255 && area == screen;
                     let alpha = u32::from(color.a);
                     let mut source = [
                         ((u32::from(color.r) * alpha + 127) / 255) as u8,
@@ -550,6 +565,7 @@ impl CpuRenderer {
                 pending.push((*child, x, y, clip));
             }
         }
+        opaque
     }
 }
 
@@ -660,6 +676,60 @@ mod tests {
             assert!(Frame::copy_rows(0,2,8,format,&source).is_err());
             let packed = Frame::copy_rows(1,2,4,format,image.bytes()).unwrap().freeze().unwrap();
             assert_eq!(packed.bytes(),image.bytes());
+        }
+    }
+
+    #[test]
+    fn opacity_proof_tracks_coverage_damage_and_exclusive_mutation() {
+        let mut scene=Scene::new();
+        let background=scene.insert(None,Node {position:Point{x:-1,y:0},
+            content:Content::Solid{width:9,height:4,color:Color::rgba(20,30,40,255)},..Node::group()}).unwrap();
+        scene.insert(None,Node {position:Point{x:1,y:1},
+            content:Content::Solid{width:2,height:2,color:Color::rgba(90,20,10,128)},..Node::group()}).unwrap();
+        for format in [PixelFormat::Rgba8Premultiplied,PixelFormat::Bgra8Premultiplied] {
+            let mut frame=Frame::new_with_format(8,4,40,format).unwrap();
+            if format==PixelFormat::Rgba8Premultiplied {CpuRenderer.render(&scene,&mut frame);}
+            else {
+                CpuRenderer.render_damage(&scene,&mut frame,&[Rect{x:0,y:0,width:8,height:4}]).unwrap();
+                frame=frame.freeze().unwrap().try_into_frame().unwrap();
+            }
+            assert_eq!(frame.format(),format);
+            assert!(frame.known_opaque);assert_eq!(frame.validate_opacity(),Ok(true));
+            let pixels=frame.bytes().to_vec();
+            let image=frame.freeze().unwrap();assert!(image.is_opaque());assert_eq!(image.bytes(),pixels);
+            let mut frame=image.try_into_frame().unwrap();
+            let damage=Rect{x:2,y:1,width:2,height:2};
+            CpuRenderer.render_damage(&scene,&mut frame,&[damage]).unwrap();
+            assert!(frame.known_opaque);assert_eq!(frame.validate_opacity(),Ok(true));
+            CpuRenderer.composite_damage(&Scene::new(),&mut frame,&[damage]).unwrap();
+            assert!(frame.known_opaque);
+            CpuRenderer.render_damage(&Scene::new(),&mut frame,&[damage]).unwrap();
+            assert!(!frame.known_opaque);assert_eq!(frame.validate_opacity(),Ok(false));
+            assert!(!frame.freeze().unwrap().is_opaque());
+        }
+        let mut frame=Frame::new(8,4,40).unwrap();
+        let mut clipped=scene.get(background).unwrap().clone();clipped.clip=Some(Rect{x:1,y:0,width:7,height:4});
+        scene.update(background,clipped).unwrap();CpuRenderer.render(&scene,&mut frame);
+        assert!(!frame.known_opaque);assert!(!frame.freeze().unwrap().is_opaque());
+        let mut frame=Frame::new(1,1,4).unwrap();frame.bytes_mut().copy_from_slice(&[7,8,9,255]);
+        let mut frame=frame.freeze().unwrap().try_into_frame().unwrap();assert!(frame.known_opaque);
+        frame.bytes_mut()[3]=0;assert!(!frame.known_opaque);
+        assert_eq!(frame.freeze(),Err(Error::InvalidPremultipliedPixel));
+    }
+
+    #[test]
+    fn interrupted_repaint_never_leaves_a_stale_opacity_proof() {
+        extern crate std;
+        let mut invalid=Scene::new();invalid.roots.push(NodeId(u64::MAX));
+        for full in [false,true] {
+            let mut frame=Frame::new(2,2,8).unwrap();frame.bytes_mut().fill(255);
+            let mut frame=frame.freeze().unwrap().try_into_frame().unwrap();assert!(frame.known_opaque);
+            let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if full {CpuRenderer.render(&invalid,&mut frame);}
+                else {CpuRenderer.render_damage(&invalid,&mut frame,&[Rect{x:0,y:0,width:1,height:1}]).unwrap();}
+            }));
+            assert!(result.is_err());assert!(!frame.known_opaque);
+            assert!(!frame.freeze().unwrap().is_opaque());
         }
     }
 

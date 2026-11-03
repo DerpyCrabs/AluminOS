@@ -127,12 +127,14 @@ if [[ "${8:-0}" == 1 ]]; then export ALUMINOS_X86_SMP_NEGATIVE=1; else unset ALU
 if [[ -n "${7:-}" ]]; then export ALUMINOS_QEMU_PINNING="$7"; else unset ALUMINOS_QEMU_PINNING; fi
 if [[ -n "${6:-}" ]]; then export ALUMINOS_ARM_BROWSER_CANDIDATE="$6"; else unset ALUMINOS_ARM_BROWSER_CANDIDATE; fi
 if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/network-firmware.fd"; fi
+vfio_pinning=()
+if [[ -n "${7:-}" ]]; then vfio_pinning=(--pinning "$7"); fi
 # Installation is intentionally explicit, not performed by the harness.
 if [[ "$2" == vfio || "$2" == vfio-setup ]]; then
     vfio_args=()
     if [[ "$2" == vfio-setup ]]; then vfio_args+=(--reserve); fi
     if [[ -n ${ALUMINOS_VFIO_ESP:-} ]]; then vfio_args+=(--esp "$ALUMINOS_VFIO_ESP"); fi
-    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS VFIO diagnostic' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_args[@]}"
+    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS VFIO diagnostic' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" "${vfio_args[@]}"
 fi
 cargo_command=(cargo +nightly-2026-10-26)
 export RUST_BACKTRACE=1
@@ -145,7 +147,7 @@ fi
 case_args=()
 if [[ -n "${5:-}" ]]; then case_args=(--case "$5"); fi
 if [[ "$2" == run && "${5:-}" == browser-nvidia ]]; then
-    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS A2000 browser startup' python3 scripts/vfio-gpu.py --seconds "$4" --esp "$ALUMINOS_VFIO_ESP" --browser
+    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS A2000 browser startup' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --browser
 fi
 if [[ "$2" == run && ( "${5:-}" == nvidia || "${5:-}" == nvidia-retained ) ]]; then
     mkdir -p target/nvidia
@@ -155,7 +157,7 @@ if [[ "$2" == run && ( "${5:-}" == nvidia || "${5:-}" == nvidia-retained ) ]]; t
     [[ -d "$esp" ]] || { echo 'Missing unique built NVIDIA ESP'; exit 1; }
     native_mode=--native-probe
     if [[ "$5" == nvidia-retained ]]; then native_mode=--native-retained; fi
-    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS A2000 native probe' python3 scripts/vfio-gpu.py --seconds "$4" --esp "$esp" "$native_mode"
+    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS A2000 native probe' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$esp" "$native_mode"
 fi
 "${cargo_command[@]}" xtask "$2" --target "$3" --timeout "$4" "${case_args[@]}"
 REMOTE

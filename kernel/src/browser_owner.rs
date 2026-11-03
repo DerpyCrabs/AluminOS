@@ -358,7 +358,8 @@ impl BrowserOwner {
                 }
                 if !batches.0.is_empty() {
                     consumed=true;
-                    crate::ux_trace::record(self.host.now_ns(),1,0,0,batches.0.iter().map(|b|b.len() as u64).sum());
+                    let input_start=self.host.now_ns();
+                    crate::ux_trace::record(input_start,1,0,0,batches.0.iter().map(|b|b.len() as u64).sum());
                     #[cfg(all(feature="native-primary-idle",feature="native-primary-idle-activity"))]
                     if !suspended && batches.0.iter().any(|events|!events.is_empty()) {self.host.note_primary_idle_activity();}
                     #[cfg(feature="test-browser-google")]
@@ -382,10 +383,13 @@ impl BrowserOwner {
                         } else {
                             for events in &batches.0 {redraw |= s.route_input(routing,events,pending).unwrap_or_else(|_|self.die());}
                         }
+                        crate::ux_trace::record(self.host.now_ns(),40,0,input_start,u64::from(redraw));
                         if redraw {
                             s.render();
+                            crate::ux_trace::record(self.host.now_ns(),41,0,input_start,0);
                             s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());
                         }
+                        crate::ux_trace::record(self.host.now_ns(),42,0,input_start,u64::from(redraw));
                     });
                 }
             }

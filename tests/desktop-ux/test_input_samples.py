@@ -1,0 +1,27 @@
+import unittest
+from input_samples import summarize
+
+class InputSamples(unittest.TestCase):
+    def rows(self):
+        return [dict(sequence=i+1,kind=k,guest_ns=t,operation=op,detail=d,view=0)
+                for i,(k,t,op,d) in enumerate([
+                    ('input',100,0,4),('input-routed',110,100,1),('input-rendered',130,100,0),
+                    ('scanout-stage-start',135,7,0),('scanout-begun',150,7,999999999),('input-finished',160,100,1)])]
+    def test_correlates_real_transaction_without_mixing_gpu_clock(self):
+        r=summarize(self.rows());self.assertFalse(r['incomplete'])
+        self.assertEqual(r['frames'][0],dict(input_sequence=1,frame=7,route_ns=10,render_ns=20,
+                                          prepare_ns=5,publish_ns=20,poll_to_observed_scanout_ns=50,service_ns=60))
+    def test_no_redraw_is_not_a_zero_latency_presentation(self):
+        rows=self.rows();rows=[rows[0],rows[1],rows[-1]]
+        for i,r in enumerate(rows):r['sequence']=i+1;r['detail']=0
+        result=summarize(rows);self.assertEqual(result['unpresented'],1);self.assertFalse(result['frames'])
+    def test_missing_records_never_produce_accepted_samples(self):
+        for rows in [self.rows()[:-1],self.rows()[1:],self.rows()[:2]+self.rows()[3:]]:
+            result=summarize(rows);self.assertTrue(result['incomplete']);self.assertFalse(result['frames'])
+        rows=self.rows();rows[2]['guest_ns']=99
+        self.assertTrue(summarize(rows)['incomplete'])
+    def test_multiple_presentations_rejected(self):
+        rows=self.rows();rows.insert(5,dict(rows[4]))
+        for i,r in enumerate(rows):r['sequence']=i+1
+        with self.assertRaises(ValueError):summarize(rows)
+if __name__=='__main__':unittest.main()

@@ -816,10 +816,59 @@ the known page-rendering issue. Classification and raw observations remain
 in the run archive. Both native retained cycles passed in `mind/run.s44G18iv`,
 with 1026 verified CE readbacks each. Reproduction commands are unchanged.
 
-The VFIO harness currently leaves CPU placement unrestricted. A read-only
+The preceding VFIO measurements left CPU placement unrestricted. A read-only
 host inventory found heterogeneous maximum CPU frequencies (5.1/4.4/2.5 GHz)
 and the powersave governor. Raw inventory is retained under
 `target/a2000-research/mind-cpu-{topology,governor}-overlap.*`. This does not
 identify the actual core/frequency of past samples; cross-run FPS differences
 cannot be attributed solely to driver changes. Controlled owned-QEMU thread
 placement and recorded affinity are needed for subsequent comparisons.
+
+VFIO runs accept the existing `scripts/remote.sh --pinning vCPU-list:emulator`
+option. Placement uses QMP thread identities from a stopped, owned QEMU and
+records the executable, process start time, original masks, CPU topology and
+applied masks. Browser measurement admits helpers created during boot while
+stopped immediately before the drag, using the original owned-process record;
+final masks must still match. No host-wide governor or affinity is changed.
+The initial attempt `mind/run.Xiw0NvC6` correctly rejected a late helper which
+inherited the vCPU core. `mind/run.hFrDUF7I` retains a failed readmission against
+the already restricted main-thread mask; readmission now verifies and uses the
+original record. These failures are not accepted performance samples.
+
+Owned composition frames can retain a proof of opacity after an opaque solid
+covers the rendered region. Source-over preserves that proof; cleared damage
+requires fresh coverage, and mutable byte access revokes it. Freeze can then
+avoid a full pixel scan without trusting arbitrary incoming pixels. Pixel
+oracle, clipping, damage, both channel formats and mutation tests cover this.
+The input trace also brackets synchronous seat routing, composition and return
+from presentation. `input-latency.json` correlates the transaction to its actual
+scanout and reports guest poll-to-observed-scanout latency. It excludes deferred
+DOM handling, input arrival before guest polling and physical panel response.
+
+Controlled opacity-proof validation: build `spark-2/run.3Qv2sJEA`, host suite
+`mind/run.6tCwBWWb`, hardware `mind/run.gwwiI6dV` (two 180 s cycles, each
+with 30 s of real window dragging, `--pinning 0:1`). Both outcomes, final
+thread placement and full trace observation passed. Active presentation counts
+were 1788/1791; p99 intervals were 16.668/16.667 ms, but maxima remained
+33.333 ms. Host injection missed 1/0 periods. Input poll-to-observed-scanout
+p99 was 15.914/15.918 ms, maximum 32.521/32.472 ms; these are synchronous
+seat measurements, not end-to-end DOM or panel latency. Median preparation
+between composition and staging was below 1 us. The staging copy and CE
+transfer remain, with median durations about 0.73 and 4.44 ms respectively.
+
+The unchanged baseline image on the same placement (`mind/run.AQtmhC1M`)
+produced 1789/1483 active presentations and also had 33.333 ms maxima; its
+cycle variance prevents attributing a precise FPS gain to opacity caching.
+Stable 60 FPS, continuous application animation, simultaneous interactive
+outputs and orderly firmware shutdown remain open. The captured staging
+image contains the real shell/browser; the existing Google logo/search-field
+overlap remains visible. User observation confirms physical image on both
+screens, not a measured refresh rate or independent UI on both outputs.
+
+Raw artifacts are in `target/remote-evidence/mind/<run>/logs/`; the final
+hardware invocation is `run-1793671108014340778-186196`. The earlier candidate
+`mind/run.wUO00nc8` was deliberately stopped after finding a stale-opacity-proof
+risk on interrupted repaint. The final implementation revokes proof before
+mutation and includes an unwind regression test; the stopped run is retained
+and is not an accepted performance sample. Reproduce with the browser build
+and run commands above, adding `--pinning 0:1 --timeout 180` to the run.

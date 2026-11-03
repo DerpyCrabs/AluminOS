@@ -12,6 +12,29 @@ spec.loader.exec_module(v)
 
 
 class AssignmentTests(unittest.TestCase):
+    def test_affinity_uses_stopped_owned_qmp_identities(self):
+        from types import SimpleNamespace
+        class Qmp:
+            def __init__(self,running=False):self.calls=[];self.running=running
+            def call(self,name):
+                self.calls.append(name)
+                return {'running':self.running,'status':'running' if self.running else 'prelaunch'} if name=='query-status' else [{'cpu-index':0,'thread-id':77}]
+        qmp=Qmp()
+        with patch.object(v,'apply_affinity') as apply:
+            v.pin_owned_qemu(SimpleNamespace(pid=55),qmp,'0:1',Path('/tmp/run'))
+            self.assertEqual(qmp.calls,['query-status','query-cpus-fast'])
+            args=apply.call_args.args
+            self.assertEqual(args[0],55);self.assertEqual(args[1]['parent_pid'],v.os.getpid())
+            self.assertEqual(args[1]['executable'],'qemu-system-x86_64')
+            self.assertEqual(args[1]['qmp']['return'][0]['thread-id'],77)
+            self.assertEqual(args[1]['cpus'],[0]);self.assertEqual(args[1]['io'],1)
+            v.pin_owned_qemu(SimpleNamespace(pid=55),Qmp(),'0:1',Path('/tmp/run'),'host-affinity-workload.json')
+            self.assertEqual(apply.call_args.args[2],Path('/tmp/run/host-affinity-workload.json'))
+            apply.reset_mock()
+            with self.assertRaises(RuntimeError):v.pin_owned_qemu(SimpleNamespace(pid=55),Qmp(True),'0:1',Path('/tmp/run'))
+            with self.assertRaises(ValueError):v.pin_owned_qemu(SimpleNamespace(pid=55),Qmp(),'invalid',Path('/tmp/run'))
+            apply.assert_not_called()
+
     def test_browser_network_requires_initial_response_headers_body_and_success(self):
         prefix='AluminOS: browser-response id=1 '
         good='\n'.join(prefix+v for v in ['headers=200 fields=12','bytes=100','bytes=200','finish=0'])
