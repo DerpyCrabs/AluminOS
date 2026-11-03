@@ -568,3 +568,33 @@ fn nvidia_control_continuations_round_trip_boundaries_and_reject_bad_records() {
     assert!(init::control_records(init::CONTROL_MAX_PARAMETERS+1).is_err());
     assert!(init::ControlReply::new(u32::MAX,1,2,3,0).is_err());
 }
+
+#[test]
+fn render_topology_uses_enabled_masks_and_rejects_malformed_replies() {
+    let mut name=[0u8;68];name[4..13].copy_from_slice(b"Test GPU\0");
+    let mut info=init::render_info_request();
+    for (i,value) in [0x806,2,48].iter().enumerate() {w(&mut info,8+i*8,*value);}
+    let mut gpc=[0u8;24];w(&mut gpc,16,0b10101);
+    let gpcs=init::render_gpc_mask(&gpc).unwrap();
+    let mut masks=[0;32];
+    for (id,mask) in [(0,0b110111),(2,0b1111),(4,0b11011)] {
+        let mut reply=[0;24];w(&mut reply,16,id);w(&mut reply,20,mask);
+        masks[id as usize]=init::render_tpc_mask(id,&reply).unwrap();
+        assert!(init::render_tpc_mask(id+1,&reply).is_err());
+    }
+    let parsed=init::render_info(&name,&info,gpcs,&masks).unwrap();
+    assert_eq!((parsed.sm,parsed.tpc_count,parsed.mp_per_tpc,parsed.max_warps_per_mp,parsed.gpc_count),(86,13,2,48,3));
+    w(&mut info,8,0x809);assert_eq!(init::render_info(&name,&info,gpcs,&masks).unwrap().sm,89);
+    for (offset,value) in [(0,4),(4,7),(8,0x850),(8,0x10000),(16,0),(16,256),(24,256)] {
+        let mut bad=info;w(&mut bad,offset,value);assert!(init::render_info(&name,&bad,gpcs,&masks).is_err());
+    }
+    for len in [0,4,527] {assert!(init::render_info(&name,&info[..len],gpcs,&masks).is_err());}
+    for wrong in [0,gpcs|2,gpcs&!1] {assert!(init::render_info(&name,&info,wrong,&masks).is_err());}
+    let mut bad=gpc;w(&mut bad,16,0);assert!(init::render_gpc_mask(&bad).is_err());
+    bad=gpc;w(&mut bad,0,1);assert!(init::render_gpc_mask(&bad).is_err());
+    assert!(init::render_gpc_mask(&gpc[..20]).is_err());
+    assert!(init::render_tpc_mask(0,&[0;24]).is_err());
+    let mut bad=name;bad[4..].fill(b'x');assert!(init::render_info(&bad,&info,gpcs,&masks).is_err());
+    bad=name;bad[4]=0;assert!(init::render_info(&bad,&info,gpcs,&masks).is_err());
+    bad=name;bad[5]=255;assert!(init::render_info(&bad,&info,gpcs,&masks).is_err());
+}

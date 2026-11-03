@@ -3,7 +3,7 @@ use super::*;
 use aluminos_acpi::host::HostError;
 use crate::nvidia_gsp_init as wire;
 
-pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool}
+pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo}
 const VA:u32=0xc30090f1;
 const MEMORY:u32=0xc3000040;
 const GROUP:u32=0xc300a06c;
@@ -39,6 +39,18 @@ impl RetainedDisplay {
         macro_rules! alloc {($parent:expr,$handle:expr,$class:expr,$params:expr)=> {
             self.render_request(wire::rm_alloc(self.control.sequence,client,$parent,$handle,$class,$params).map_err(Error::GspInit)?)?
         };}
+        let name=self.render_control(subdevice,0x20800110,&[0;68])?;
+        let topology=self.render_control(subdevice,0x20801228,&wire::render_info_request())?;
+        let gpcs=self.render_control(subdevice,0x2080122a,&[0;24])?;
+        let gpc_mask=wire::render_gpc_mask(&gpcs).map_err(Error::GspInit)?;
+        let mut tpc_masks=[0u32;32];
+        for (gpc,mask) in tpc_masks.iter_mut().enumerate() {
+            if gpc_mask&(1<<gpc)==0 {continue;}
+            let mut params=[0;24];params[16..20].copy_from_slice(&(gpc as u32).to_le_bytes());
+            let reply=self.render_control(subdevice,0x2080122b,&params)?;
+            *mask=wire::render_tpc_mask(gpc as u32,&reply).map_err(Error::GspInit)?;
+        }
+        let render_info=wire::render_info(&name,&topology,gpc_mask,&tpc_masks).map_err(Error::GspInit)?;
         let classes=self.render_control(device,0x800292,&[0;804])?;
         if !wire::class_supported(&classes,0xc797).map_err(Error::GspInit)? {return Err(HostError::Invalid.into());}
         let mut va=[0u8;56];va[4..8].copy_from_slice(&8u32.to_le_bytes());
@@ -78,7 +90,11 @@ impl RetainedDisplay {
         if u32::from_le_bytes(object[8..12].try_into().unwrap())!=0xc797 {return Err(HostError::Invalid.into());}
         channel.activate(u32::from_le_bytes(object[4..8].try_into().unwrap()),u32::from_le_bytes(token[..4].try_into().unwrap()))?;
         self.render_control(GROUP,0xa06c0101,&[1,0,0])?;
-        Ok(Render {channel,live:true})
+        Ok(Render {channel,live:true,info:render_info})
+    }
+    pub fn render_info(&self)->Result<wire::RenderInfo,Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        Ok(self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.info)
     }
     pub fn render_allocate_memory(&mut self,bytes:u64,alignment:u64)->Result<u64,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}

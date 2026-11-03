@@ -5,6 +5,10 @@
 #include <stdint.h>
 #include "vulkan/vulkan_core.h"
 struct nvkmd_dev;
+struct aluminos_nvk_render_info {
+   uint8_t name[64];
+   uint32_t sm, tpc_count, mp_per_tpc, max_warps_per_mp, gpc_count;
+};
 /* Synchronous borrowed owner. Callbacks must not unwind across C. CPU mappings
  * stay valid until free; command and host accesses obey Vulkan synchronization. */
 struct aluminos_nvk_memory {
@@ -22,6 +26,6 @@ struct aluminos_nvk_memory_ops {
    VkResult (*execute)(void *, const struct aluminos_nvk_exec *, uint32_t);
 };
 /* Memory portion of nvkmd only; this does not create a Vulkan physical device. */
-struct nvkmd_dev *aluminos_nvk_memory_device(void *, const struct aluminos_nvk_memory_ops *);
-bool aluminos_nvk_memory_qualification(void *, const struct aluminos_nvk_memory_ops *);
+struct nvkmd_dev *aluminos_nvk_memory_device(void *, const struct aluminos_nvk_memory_ops *, const struct aluminos_nvk_render_info *);
+bool aluminos_nvk_memory_qualification(void *, const struct aluminos_nvk_memory_ops *, const struct aluminos_nvk_render_info *);
 #endif

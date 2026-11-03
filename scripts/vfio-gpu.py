@@ -553,12 +553,15 @@ def validate_native_result(code, serial, require_nak=False):
 
 def validate_mesa_result(code, serial):
     lines = serial.splitlines()
+    topology = [line for line in lines if re.fullmatch(r'AluminOS: MESA topology=gsp sm=[1-9][0-9]* tpc=[1-9][0-9]* mp-per-tpc=[1-9][0-9]* warps=[1-9][0-9]* gpc=[1-9][0-9]*', line)]
+    if len(topology) != 1:
+        raise RuntimeError('Missing native GSP topology')
     marker = 'AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=verified exec=batch-split-wrap-readback sync=binary-timeout-wake-reset shutdown=verified vulkan=false'
     compiler = [line for line in lines if line == 'AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false']
     entry = [line for line in lines if re.fullmatch(r'AluminOS: CXX entry=0 constructors=[1-9][0-9]* tls=[1-9][0-9]* thread=[1-9][0-9]* returned=true', line)]
     if code != 33 or lines.count(marker) != 1 or len(compiler) != 1 or len(entry) != 1 or lines.count('AluminOS: TEST PASS') != 1 or 'AluminOS: TEST FAIL' in lines:
         raise RuntimeError('Incomplete native Mesa/GPU runtime qualification')
-    if not lines.index(marker) < lines.index(compiler[0]) < lines.index(entry[0]) < lines.index('AluminOS: TEST PASS'):
+    if not lines.index(topology[0]) < lines.index(marker) < lines.index(compiler[0]) < lines.index(entry[0]) < lines.index('AluminOS: TEST PASS'):
         raise RuntimeError('Native Mesa/GPU qualification order mismatch')
 
 

@@ -173,9 +173,11 @@ class AssignmentTests(unittest.TestCase):
         gpu='AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=verified exec=batch-split-wrap-readback sync=binary-timeout-wake-reset shutdown=verified vulkan=false'
         compiler='AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false'
         entry='AluminOS: CXX entry=0 constructors=3 tls=256 thread=1 returned=true'
-        good='\n'.join([gpu,compiler,entry,'AluminOS: TEST PASS'])
+        topology='AluminOS: MESA topology=gsp sm=86 tpc=13 mp-per-tpc=2 warps=48 gpc=3'
+        good='\n'.join([topology,gpu,compiler,entry,'AluminOS: TEST PASS'])
         v.validate_mesa_result(33,good)
-        for text in [good.replace(gpu,''),good+'\n'+gpu,good.replace(compiler,''),good.replace('gr=514','gr=1'),
+        for text in [good.replace(topology,''),good+'\n'+topology,good.replace('tpc=13','tpc=0'),
+                     good.replace(gpu,''),good+'\n'+gpu,good.replace(compiler,''),good.replace('gr=514','gr=1'),
                      good.replace('tls=active','tls=absent'),good.replace(entry,''),good.replace('constructors=3','constructors=0'),
                      good+'\nAluminOS: TEST FAIL','\n'.join([compiler,gpu,entry,'AluminOS: TEST PASS'])]:
             with self.subTest(text=text),self.assertRaises(RuntimeError):v.validate_mesa_result(33,text)

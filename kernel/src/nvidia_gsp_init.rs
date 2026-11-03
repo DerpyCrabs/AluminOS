@@ -590,3 +590,55 @@ impl ControlReply {
         else {self.terminal=false;Ok(ControlProgress::More)}
     }
 }
+
+/// Native shader topology, queried from R615 GR_GET_INFO_V2 and enabled
+/// GPC/TPC masks. Layout is shared with the Mesa bridge, not an RM or DRM ABI.
+#[repr(C)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct RenderInfo {
+    pub name:[u8;64],pub sm:u32,pub tpc_count:u32,pub mp_per_tpc:u32,
+    pub max_warps_per_mp:u32,pub gpc_count:u32,
+}
+const RENDER_INFO_INDICES:[u32;3]=[0x0c,0x20,0x0d];
+pub fn render_info_request()->[u8;528] {
+    let mut out=[0;528];put32(&mut out,0,RENDER_INFO_INDICES.len() as u32);
+    for (i,index) in RENDER_INFO_INDICES.iter().enumerate() {put32(&mut out,4+i*8,*index);}
+    out
+}
+pub fn render_gpc_mask(reply:&[u8])->Result<u32> {
+    if reply.len()!=24 {return Err(Error::Bounds);}
+    if reply[..16].iter().any(|b|*b!=0) || read32(reply,16)==0 {return Err(Error::Packet);}
+    Ok(read32(reply,16))
+}
+pub fn render_tpc_mask(gpc:u32,reply:&[u8])->Result<u32> {
+    if reply.len()!=24 {return Err(Error::Bounds);}
+    if reply[..16].iter().any(|b|*b!=0) || read32(reply,16)!=gpc || read32(reply,20)==0 {return Err(Error::Packet);}
+    Ok(read32(reply,20))
+}
+pub fn render_info(name:&[u8],info:&[u8],gpc_mask:u32,tpc_masks:&[u32;32])->Result<RenderInfo> {
+    if name.len()!=68 || info.len()!=528 {return Err(Error::Bounds);}
+    if read32(name,0)!=0 || read32(info,0)!=3 {return Err(Error::Packet);}
+    let mut values=[0u32;3];
+    for (i,index) in RENDER_INFO_INDICES.iter().enumerate() {
+        if read32(info,4+i*8)!=*index {return Err(Error::Packet);}
+        values[i]=read32(info,8+i*8);
+    }
+    // Modern RM SM versions encode major in bits 15:8 and minor in 7:0.
+    // Reject older encodings rather than silently identifying a wrong ISA.
+    let major=values[0]>>8;let minor=values[0]&255;
+    if !(5..=25).contains(&major) || minor>9 || major*10+minor>255
+        || values[1]==0 || values[1]>u8::MAX as u32
+        || values[2]==0 || values[2]>u8::MAX as u32 {return Err(Error::Packet);}
+    let gpc_count=gpc_mask.count_ones();
+    if gpc_count==0 {return Err(Error::Packet);}
+    let mut tpc_count=0;
+    for (gpc,mask) in tpc_masks.iter().enumerate() {
+        if (gpc_mask&(1<<gpc)!=0)!=(*mask!=0) {return Err(Error::Packet);}
+        tpc_count+=mask.count_ones();
+    }
+    let bytes=&name[4..];
+    let end=bytes.iter().position(|v|*v==0).ok_or(Error::Packet)?;
+    if end==0 || !bytes[..end].iter().all(|v|(32..127).contains(v)) {return Err(Error::Packet);}
+    let mut name=[0;64];name[..end].copy_from_slice(&bytes[..end]);
+    Ok(RenderInfo {name,sm:major*10+minor,tpc_count,mp_per_tpc:values[1],max_warps_per_mp:values[2],gpc_count})
+}

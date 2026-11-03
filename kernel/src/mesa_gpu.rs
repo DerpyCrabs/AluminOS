@@ -42,11 +42,14 @@ unsafe extern "C" fn execute(owner:*mut c_void,execs:*const Execute,count:u32)->
     match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_submit_commands(&pushes)} {Ok(_)=>0,Err(e)=>status(e)}
 }
 unsafe extern "C" {
-    fn aluminos_nvk_memory_qualification(owner:*mut c_void,ops:*const Operations)->bool;
+    fn aluminos_nvk_memory_qualification(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo)->bool;
 }
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     let ops=Operations {allocate,free,execute};
+    let info=gpu.render_info().expect("native GPU topology");
+    crate::cxx_guest::output(alloc::format!("AluminOS: MESA topology=gsp sm={} tpc={} mp-per-tpc={} warps={} gpc={}\n",
+        info.sm,info.tpc_count,info.mp_per_tpc,info.max_warps_per_mp,info.gpc_count).as_bytes());
     // SAFETY: both borrows remain live; C destroys all nvkmd objects before it
     // returns, and callbacks cannot unwind through the non-unwind C boundary.
-    assert!(unsafe {aluminos_nvk_memory_qualification((gpu as *mut RetainedDisplay).cast(),&ops)},"native nvkmd memory");
+    assert!(unsafe {aluminos_nvk_memory_qualification((gpu as *mut RetainedDisplay).cast(),&ops,&info)},"native nvkmd memory");
 }

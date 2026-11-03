@@ -178,8 +178,11 @@ static void destroy_device(struct nvkmd_dev *dev)
    simple_mtx_destroy(&dev->mems_mutex); free(device(dev));
 }
 static const struct nvkmd_dev_ops device_ops = { .destroy = destroy_device, .alloc_mem = allocate_memory, .create_ctx = create_context };
-struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_nvk_memory_ops *ops)
+struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_nvk_memory_ops *ops, const struct aluminos_nvk_render_info *info)
 {
+   if (!info || !info->sm || info->sm > UINT8_MAX || !info->tpc_count || info->tpc_count > UINT16_MAX ||
+       !info->mp_per_tpc || info->mp_per_tpc > UINT8_MAX || !info->max_warps_per_mp || info->max_warps_per_mp > UINT8_MAX ||
+       !info->gpc_count || info->gpc_count > UINT8_MAX || !memchr(info->name, 0, sizeof(info->name))) return NULL;
    if (!owner || !ops || !ops->allocate || !ops->free || !ops->execute) return NULL;
    struct native_device *d = calloc(1, sizeof(*d));
    if (!d) return NULL;
@@ -187,16 +190,27 @@ struct nvkmd_dev *aluminos_nvk_memory_device(void *owner, const struct aluminos_
    d->base.ops = &device_ops; d->base.pdev = &d->physical;
    d->base.va_start = 0x200000; d->base.va_end = UINT64_C(1) << 49;
    d->physical.bind_align_B = 4096;
+   d->physical.dev_info.sm = info->sm;
+   d->physical.dev_info.tpc_count = info->tpc_count;
+   d->physical.dev_info.mp_per_tpc = info->mp_per_tpc;
+   d->physical.dev_info.max_warps_per_mp = info->max_warps_per_mp;
+   d->physical.dev_info.gpc_count = info->gpc_count;
+   memcpy(d->physical.dev_info.device_name, info->name, sizeof(info->name));
    static const struct vk_sync_type *const sync_types[] = { &aluminos_nvk_sync_type, NULL };
    d->physical.sync_types = sync_types;
    list_inithead(&d->base.mems); simple_mtx_init(&d->base.mems_mutex, mtx_plain);
    return &d->base;
 }
 
-bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_memory_ops *ops)
+bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_memory_ops *ops, const struct aluminos_nvk_render_info *info)
 {
-   struct nvkmd_dev *dev = aluminos_nvk_memory_device(owner, ops);
+   struct nvkmd_dev *dev = aluminos_nvk_memory_device(owner, ops, info);
    if (!dev) return false;
+   if (dev->pdev->dev_info.sm != info->sm || dev->pdev->dev_info.tpc_count != info->tpc_count ||
+       dev->pdev->dev_info.mp_per_tpc != info->mp_per_tpc || dev->pdev->dev_info.max_warps_per_mp != info->max_warps_per_mp ||
+       dev->pdev->dev_info.gpc_count != info->gpc_count || memcmp(dev->pdev->dev_info.device_name, info->name, 64)) {
+      dev->ops->destroy(dev); return false;
+   }
    if (!aluminos_nvk_sync_qualification()) { dev->ops->destroy(dev); return false; }
    struct nvkmd_ctx *ctx = NULL;
    if (nvkmd_dev_create_ctx(dev, NULL, NVKMD_ENGINE_3D, &ctx) != VK_SUCCESS) {
