@@ -105,10 +105,10 @@ mod aluminos_display {
 }
 use aluminos_display::{Error,PresentProgress,Presentation};
 struct Copy {device:(),host:()}
-#[derive(Default)] struct Control {active:usize,finishes:usize,fail:bool}
+#[derive(Default)] struct Control {active:usize,finishes:usize,fail:bool,delay:usize}
 impl Control {
  fn active(&mut self,_:(),_:())->Result<(),()>{self.active+=1;Ok(())}
- fn finish(&mut self,_:(),_:())->Result<(),()>{self.finishes+=1;if self.fail {Err(())}else{Ok(())}}
+ fn poll_finish(&mut self,_:(),_:())->Result<bool,()>{self.finishes+=1;if self.fail {Err(())}else{Ok(self.finishes>self.delay)}}
 }
 struct View {polls:usize,ready:usize,fail:bool,begins:usize}
 impl View {
@@ -140,6 +140,9 @@ fn main(){
  assert_eq!(d.view.polls,3);assert_eq!(d.control.finishes,1);
  let mut d=fresh();assert_eq!(d.begin_present((),&[]),Ok(PresentProgress::Complete(Presentation{copied_bytes:0})));
  assert_eq!((d.view.polls,d.control.active,d.control.finishes),(0,0,0));
+ let mut d=fresh();d.view.ready=1;d.control.delay=2;d.begin_present((),&[()]).unwrap();
+ for _ in 0..2 {assert_eq!(d.poll_present(),Ok(PresentProgress::Pending));assert!(d.presentation.as_ref().unwrap().scanout_done);assert_eq!(d.view.polls,1);assert_eq!(d.begin_present((),&[()]),Err(Error::Device));}
+ assert_eq!(d.poll_present(),Ok(PresentProgress::Complete(Presentation{copied_bytes:4096})));assert_eq!(d.view.polls,1);
  for firmware in [false,true] {
   let mut d=fresh();d.view.ready=1;d.view.fail=!firmware;d.control.fail=firmware;
   assert_eq!(d.begin_present((),&[()]),Ok(PresentProgress::Pending));

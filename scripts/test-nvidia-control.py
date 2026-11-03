@@ -11,10 +11,11 @@ fixture=r'''
 #![allow(dead_code)]
 use std::cell::{Cell,RefCell};
 mod aluminos_acpi {pub mod host {
-    #[derive(Debug)] pub enum HostError {Denied,Invalid}
+    #[derive(Debug)] pub enum HostError {Denied,Invalid,Internal}
     pub trait Host {fn now_ns(&self)->u64;}
 }}
-mod pci_device {pub struct Device<'a>(pub &'a ());}
+mod pci_device {pub struct Device<'a>(pub &'a ());impl Device<'_>{pub fn bar_window(&self,_:usize,_:usize,_:usize)->Result<(),super::Error>{Ok(())}}}
+struct Falcon<'a>{bar:(),host:&'a acpi_host::BootstrapHost}
 mod acpi_host {
     pub struct BootstrapHost(pub std::cell::Cell<u64>);
     impl super::aluminos_acpi::host::Host for BootstrapHost {fn now_ns(&self)->u64 {self.0.get()}}
@@ -25,18 +26,19 @@ mod nvidia_display {
 '''+demand+r'''
 }
 #[path="'''+str(ROOT/'kernel/src/nvidia_gsp_init.rs')+r'''"] mod nvidia_gsp_init;
-#[derive(Debug)] enum Error {Host,DisplayCaps(nvidia_display::Error),GspInit(nvidia_gsp_init::Error)}
+#[derive(Debug)] enum Error {PerformanceTimeout{tx:u32,rx:u32,elapsed_ns:u64,polls:u32},Host,DisplayCaps(nvidia_display::Error),GspInit(nvidia_gsp_init::Error)}
 impl From<aluminos_acpi::host::HostError> for Error {fn from(_:aluminos_acpi::host::HostError)->Self {Self::Host}}
 type RetainedBuffer=();
-thread_local! {static EVENTS:RefCell<Vec<&'static str>>=RefCell::new(vec![]);static FAIL:Cell<u8>=Cell::new(0);}
+thread_local! {static EVENTS:RefCell<Vec<&'static str>>=RefCell::new(vec![]);static FAIL:Cell<u8>=Cell::new(0);static DELAY:Cell<u32>=Cell::new(0);}
 fn queue_submit(_: &pci_device::Device<'_>,_: &acpi_host::BootstrapHost,_:&mut (),tx:&mut u32,_:u32,_:&[u8;4096])->Result<(),Error> {
     EVENTS.with(|e|e.borrow_mut().push("submit"));*tx+=1;
     if FAIL.with(|f|f.get())==1 {Err(Error::Host)} else {Ok(())}
 }
-fn queue_receive(_: &pci_device::Device<'_>,host:&acpi_host::BootstrapHost,_:&mut (),_:u32,rx:&mut u32,start:u64,_:Option<&mut u32>)->Result<[u8;4096],Error> {
-    assert!(host.0.get()>=start);EVENTS.with(|e|e.borrow_mut().push("receive"));
+fn queue_try_receive(_: &mut Falcon<'_>,_:&mut (),rx:&mut u32)->Result<Option<[u8;4096]>,Error> {
+    EVENTS.with(|e|e.borrow_mut().push("receive"));
     if FAIL.with(|f|f.get())==2 {return Err(Error::Host);}
-    *rx+=1;Ok([0;4096])
+    if DELAY.with(|d|{let n=d.get();d.set(n.saturating_sub(1));n>0}) {return Ok(None);}
+    *rx+=1;Ok(Some([0;4096]))
 }
 fn check_rm_reply(_: &[u8],_: &[u8;4096])->Result<(),Error> {
     if FAIL.with(|f|f.get())==3 {Err(Error::Host)} else {Ok(())}
@@ -55,6 +57,23 @@ fn main() {
     assert_eq!(take(),["receive"]);assert_eq!(c.sequence,3);assert!(!c.failed);
     host.0.set(3_000_000_010);c.active(&device,&host).unwrap();
     assert_eq!(take(),["submit","receive"]); // exact expiry requires acknowledgement
+    // Delayed renewal yields once without losing ownership or sequence.
+    let mut delayed=fresh();host.0.set(10);delayed.active(&device,&host).unwrap();take();
+    host.0.set(1_000_000_010);delayed.active(&device,&host).unwrap();take();DELAY.with(|d|d.set(2));
+    for _ in 0..2 {
+        assert!(!delayed.poll_finish(&device,&host).unwrap());assert_eq!(take(),["receive"]);
+        assert_eq!(delayed.sequence,2);assert!(!delayed.failed);assert!(delayed.pending.is_some());
+        assert!(delayed.active(&device,&host).is_err());assert!(take().is_empty());
+    }
+    assert!(delayed.poll_finish(&device,&host).unwrap());assert_eq!(take(),["receive"]);assert_eq!(delayed.sequence,3);
+    assert!(delayed.poll_finish(&device,&host).unwrap());assert!(take().is_empty());
+    for fault in 0..3 {
+        let mut c=fresh();host.0.set(10);c.active(&device,&host).unwrap();take();
+        host.0.set(1_000_000_010);c.active(&device,&host).unwrap();take();
+        match fault {0=>host.0.set(1_000_000_009),1=>host.0.set(6_000_000_010),_=>c.pending.as_mut().unwrap().polls=10_000_000}
+        assert!(c.poll_finish(&device,&host).is_err());assert!(c.failed);assert!(c.pending.is_some());
+        assert_eq!(c.sequence,2);assert!(take().is_empty());
+    }
     for failure in [1,2,3] {
         let mut c=fresh();host.0.set(10);FAIL.with(|f|f.set(0));c.active(&device,&host).unwrap();take();
         host.0.set(1_000_000_010);FAIL.with(|f|f.set(failure));

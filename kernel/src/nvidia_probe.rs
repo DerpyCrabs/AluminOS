@@ -33,6 +33,7 @@ pub enum Error {
     DisplayEdid {display:u32,source:aluminos_display::edid::Error},
     FaultRecovery {events:u32},
     CopyIrq {count:u64,leaf:[u32;8],top:u32},
+    PerformanceTimeout {tx:u32,rx:u32,elapsed_ns:u64,polls:u32},
     DisplayIrqTable {count:u32,entry:[u32;4],categories:[u64;7]},
     Irq {expected:u64,count:u64,leaf:u32,top:u32},
     CopyTimeout {fence:u32,userd:[u32;4],polls:u32,elapsed_ns:u64},
@@ -1443,6 +1444,23 @@ fn queue_submit(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::Bo
     Ok(())
 }
 #[cfg(not(test))]
+fn queue_try_receive(core:&mut Falcon<'_>,queues:&mut crate::dma::DeviceBuffer<'_, '_, '_, '_>,
+    rx:&mut u32)->Result<Option<[u8;4096]>,Error> {
+    use aluminos_acpi::host::HostError;
+    use crate::nvidia_gsp_init as wire;
+    let head=core.bar.read32(0xc80)?;
+    if wire::occupied(head,*rx).map_err(Error::GspInit)?==0 {return Ok(None);}
+    let offset=wire::STATUS+4096+(*rx%wire::SLOTS) as usize*4096;
+    // SAFETY: a published occupied slot is immutable until TAIL
+    // advances. Read and bound its length before the remaining payload.
+    let reply=wire::read_packet(|at|unsafe {queues.read_u16(offset+at)})
+        .map_err(|e|match e {wire::TransferError::Wire(e)=>Error::GspInit(e),
+            wire::TransferError::Access(_)=>HostError::Denied.into()})?;
+    *rx=rx.wrapping_add(1);queues.before_doorbell();core.bar.write32(0xc84,*rx)?;
+    Ok(Some(reply))
+}
+
+#[cfg(not(test))]
 fn queue_receive(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
     queues:&mut crate::dma::DeviceBuffer<'_, '_, '_, '_>,tx:u32,rx:&mut u32,
     start:u64,mut faults:Option<&mut u32>)->Result<[u8;4096],Error> {
@@ -1454,15 +1472,7 @@ fn queue_receive(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::B
         let now=aluminos_acpi::host::Host::now_ns(host);
         if now<previous {return Err(HostError::Internal.into());}previous=now;
         if now-start>=5_000_000_000 {break;}
-        let head=core.bar.read32(0xc80)?;
-        if wire::occupied(head,*rx).map_err(Error::GspInit)?!=0 {
-            let offset=wire::STATUS+4096+(*rx%wire::SLOTS) as usize*4096;
-            // SAFETY: a published occupied slot is immutable until TAIL
-            // advances. Read and bound its length before the remaining payload.
-            let reply=wire::read_packet(|at|unsafe {queues.read_u16(offset+at)})
-                .map_err(|e|match e {wire::TransferError::Wire(e)=>Error::GspInit(e),
-                    wire::TransferError::Access(_)=>HostError::Denied.into()})?;
-            *rx=rx.wrapping_add(1);queues.before_doorbell();core.bar.write32(0xc84,*rx)?;
+        if let Some(reply)=queue_try_receive(&mut core,queues,rx)? {
             if wire::mmu_fault_queued(&reply).map_err(Error::GspInit)? {
                 let events=faults.as_deref_mut().ok_or(HostError::Denied)?;
                 if *events!=0 {return Err(HostError::Invalid.into());}
@@ -2280,7 +2290,7 @@ struct RetainedControl {
     demand:crate::nvidia_display::PerformanceDemand,pending:Option<PendingPerformance>,failed:bool,
 }
 #[cfg(not(test))]
-struct PendingPerformance {request:[u8;4096],started:u64}
+struct PendingPerformance {request:[u8;4096],started:u64,previous:u64,polls:u32,poll_ns:u64}
 #[cfg(not(test))]
 impl RetainedControl {
     fn active(&mut self,device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost)->Result<(),Error> {
@@ -2292,7 +2302,7 @@ impl RetainedControl {
         self.failed=true;
         let request=crate::nvidia_gsp_init::rm_control(self.sequence,self.client,self.subdevice,
             crate::nvidia_display::PerformanceDemand::COMMAND,&crate::nvidia_display::PerformanceDemand::REQUEST).map_err(Error::GspInit)?;
-        self.pending=Some(PendingPerformance{request,started:now});
+        self.pending=Some(PendingPerformance{request,started:now,previous:now,polls:0,poll_ns:0});
         queue_submit(device,host,&mut self.queues,&mut self.tx,self.rx,&self.pending.as_ref().unwrap().request)?;
         self.failed=false;
         // Cold/expired demand must be acknowledged before uploading. Renewal
@@ -2301,25 +2311,40 @@ impl RetainedControl {
         Ok(())
     }
     fn finish(&mut self,device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost)->Result<(),Error> {
+        while !self.poll_finish(device,host)? {core::hint::spin_loop();}
+        Ok(())
+    }
+    /// One response-slot observation per call. A scheduler return never
+    /// releases queue ownership or admits another firmware request.
+    fn poll_finish(&mut self,device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost)->Result<bool,Error> {
         use aluminos_acpi::host::{Host,HostError};
         if self.failed {return Err(HostError::Denied.into());}
-        let Some(pending)=self.pending.as_ref() else {return Ok(());};
+        let Some(pending)=self.pending.as_mut() else {return Ok(true);};
         self.failed=true;
-        let wait_start=host.now_ns();
-        let reply=queue_receive(device,host,&mut self.queues,self.tx,&mut self.rx,pending.started,None)?;
+        let now=host.now_ns();
+        if now<pending.previous {return Err(HostError::Internal.into());}
+        pending.previous=now;
+        if now-pending.started>=5_000_000_000 || pending.polls>=10_000_000 {
+            return Err(Error::PerformanceTimeout {tx:self.tx,rx:self.rx,elapsed_ns:now-pending.started,polls:pending.polls});
+        }
+        pending.polls+=1;
+        let mut core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
+        let reply=queue_try_receive(&mut core,&mut self.queues,&mut self.rx)?;
+        let end=host.now_ns();
+        if end<now {return Err(HostError::Internal.into());}
+        pending.previous=end;
+        pending.poll_ns=pending.poll_ns.checked_add(end-now).ok_or(HostError::Invalid)?;
+        let Some(reply)=reply else {self.failed=false;return Ok(false);};
         check_rm_reply(&reply,&pending.request)?;
         let sequence=self.sequence.checked_add(1).ok_or(HostError::Invalid)?;
         self.demand.acknowledged(pending.started).map_err(Error::DisplayCaps)?;
         #[cfg(feature="test-browser")]
         {
-            let now=host.now_ns();
-            crate::ux_trace::record(now,34,0,0,now-pending.started);
-            crate::ux_trace::record(now,39,0,0,now-wait_start);
+            crate::ux_trace::record(end,34,0,0,end-pending.started);
+            crate::ux_trace::record(end,39,0,0,pending.poll_ns);
         }
-        #[cfg(not(feature="test-browser"))]
-        let _=wait_start;
         self.sequence=sequence;self.pending=None;self.failed=false;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -2405,9 +2430,11 @@ impl aluminos_display::Display for RetainedDisplay {
             if !self.primary(|view|view.poll_commit()).map_err(|_|Error::Device)? {return Ok(PresentProgress::Pending);}
             self.presentation.as_mut().ok_or(Error::Device)?.scanout_done=true;
         }
-        // Firmware renewal still uses a synchronous receive. Keep ownership
-        // through it, including errors; a failed owner must not admit new DMA.
-        self.control.finish(self.copy.device,self.copy.host).map_err(|_|Error::Device)?;
+        // Retain the completed flip while a firmware renewal is outstanding.
+        // Each call observes at most one response; errors quarantine ownership.
+        if !self.control.poll_finish(self.copy.device,self.copy.host).map_err(|_|Error::Device)? {
+            return Ok(PresentProgress::Pending);
+        }
         let pending=self.presentation.take().ok_or(Error::Device)?;
         Ok(PresentProgress::Complete(pending.result))
     }

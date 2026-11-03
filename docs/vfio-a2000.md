@@ -1148,3 +1148,39 @@ scanout p99 60.923/59.172 ms. Stable 60 FPS remains unmet; no overall speedup
 is claimed. Reproduce with the same animation/drag/pinning flags and
 `display-awaken-shared-fat`. Raw evidence:
 `target/remote-evidence/mind/run.HE2EsiJF/logs/run-1793683801976632855-218826/`.
+
+Current scope clarification: improve the native display architecture and measure
+its behavior; do not port Mesa or optimize QEMU/Ladybird in this stage. Stable
+60 FPS remains a measured target, not a required outcome at any architectural
+cost. Actual UI output, bounded ownership, unnecessary copies/waits and safe
+teardown remain the relevant requirements.
+
+A one-frame CPU-preparation experiment was rejected after measuring increased
+input age (poll-to-observed-scanout p99 87.178 ms). Its raw run is
+`mind/run.7anwVe7D`; the original validator rejected overlapping presentations.
+A saved offline correlator instead binds the unique staging operation to its
+matching completion and retains gap checks. Its results and the entire reverted
+patch are under `target/a2000-research/compositor-prepare-replay/` and
+`target/a2000-research/compositor-prepare-experiment.patch`. The run is still
+recorded as failed; replay is not represented as full harness acceptance.
+The retained working design does not add this prepared-frame queue.
+
+Performance-demand renewal at frame completion now observes at most one GSP
+response slot per poll and yields when empty. The completed scanout remains
+owned until the matching firmware response passes validation. Clock regression,
+a five-second deadline, a finite observation budget and transport/reply errors
+poison the owner without admitting another request or frame. Bootstrap's
+synchronous receive shares the same slot-reading operation. Cold/expired demand
+still has a synchronous adapter and needs a separate admission phase. The
+`performance-wait` measurement now sums CPU time inside response polls rather
+than including scheduler time between polls; lease elapsed time remains separate.
+
+Renewal polling verification: build `spark-2/run.gnviNMYx`, host tests
+`mind/run.Rex8X9TA`, and both 180-second hardware cycles `mind/run.kEby3cTk`
+passed. Traces have zero missing/dropped records; the completed source capture
+shows the shell and controlled HTTPS page (CPU source, not a panel photo).
+Active presentations were 998/931, observed interval p99 38.087/39.581 ms,
+and input poll-to-observed-scanout p99 60.519/60.993 ms. No overall speedup
+is claimed. Reproduce with the same animation/drag/pinning flags and
+`firmware-poll-fat`; full evidence is under
+`target/remote-evidence/mind/run.kEby3cTk/logs/run-1793685636314535513-222625/`.
