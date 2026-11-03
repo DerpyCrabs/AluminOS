@@ -872,3 +872,27 @@ risk on interrupted repaint. The final implementation revokes proof before
 mutation and includes an unwind regression test; the stopped run is retained
 and is not an accepted performance sample. Reproduce with the browser build
 and run commands above, adding `--pinning 0:1 --timeout 180` to the run.
+
+The compositor now adopts all ready view images, accumulates their scene damage,
+and performs one composition and scanout for that snapshot. Single-publication
+callers retain their previous render behavior. Acknowledgements follow successful
+presentation; rejected/stale images do not trigger it. Executable production-method
+tests cover ordering and failure, and desktop pixel tests compare batched updates
+against sequential and full composition.
+
+Build `spark-2/run.uUsxGnCx`, host suite `mind/run.FKkKXys0`, and hardware
+`mind/run.7i6loh3R` validated two 300 s cycles with 240 s window interaction each.
+Both outcomes and final affinity passed, with complete traces. Each cycle contains
+a shared scanout acknowledgement for views 3 and 2. Captured output still shows the
+real shell/browser and the existing Google logo/search overlap. Active presentation
+counts were 14167/13684; p99 was 33.333 ms, maxima 66.665/49.999 ms. This establishes
+batch correctness, not stable 60 FPS or a measured throughput gain.
+
+The matching long baseline `mind/run.6Jcakv20` had 14171/13344 presentations and
+49.999 ms maxima. Host injection missed 404/307 periods in the baseline and 413/341
+in the batched run. All 179/164 baseline injection gaps over two input periods
+contained a trace read; decoding/event serialization shares the injection loop.
+These measurements retain observer interference. Raw traces remain under
+`target/remote-evidence/mind/<run>/logs/`; correlation and byte-identical offline
+replay are retained under `target/a2000-research/`. A separate deferred-decoding
+hardware check is required before interpreting remaining pacing tails.

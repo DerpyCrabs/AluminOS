@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Execute the production compositor drain against publication/presentation ports."""
+from pathlib import Path
+import subprocess
+import tempfile
+ROOT=Path(__file__).resolve().parents[1]
+source=(ROOT/'kernel/src/browser_owner.rs').read_text()
+start=source.index('    fn composite_ready(&self)')
+method=source[start:source.index('    pub fn irq_mask(',start)]
+services=(ROOT/'kernel/src/browser_services.rs').read_text()
+start=services.index('    pub fn present_image(')
+wrapper=services[start:services.index('    /// Validate and retain a producer image',start)]
+wrapper=wrapper.replace('#[cfg(feature="test-browser-shell")] ','').replace('aluminos_scene::Image','u64').replace('alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>','Rc<Capture>')
+fixture=r'''
+#![allow(dead_code)]
+use std::cell::RefCell;
+use std::rc::Rc;
+thread_local! {static EVENTS:RefCell<Vec<(u64,u64)>>=RefCell::new(vec![]);}
+fn note(kind:u64,view:u64) {EVENTS.with(|e|e.borrow_mut().push((kind,view)));}
+mod ux_trace {pub fn record(_:u64,kind:u64,view:u64,_:u64,_:u64){super::note(kind,view);}}
+mod browser_guest {pub fn native_failure(_:std::fmt::Arguments) {}}
+struct Capture {view:u64}
+struct Ready {capture:Rc<Capture>,image:u64,revision:u64}
+struct Frames {ready:Vec<Ready>}
+impl Frames {
+ fn take_ready(&mut self)->Vec<Ready>{std::mem::take(&mut self.ready)}
+ fn retire(&mut self,_:impl Fn(u64)->bool)->Vec<Ready>{vec![]}
+}
+struct Lock<T>(RefCell<T>);
+impl<T> Lock<T>{fn lock(&self)->std::cell::RefMut<'_,T>{self.0.borrow_mut()}}
+struct Host;
+impl Host {fn now_ns(&self)->u64{0}}
+struct State {fail:bool}
+impl State {
+ fn accepts_view(&self,view:u64)->bool{view!=99}
+ fn adopt_image(&mut self,view:u64,image:u64,capture:Option<Rc<Capture>>)->Result<bool,()> {
+  assert_eq!(capture.unwrap().view,view);note(1,view);Ok(image!=0)
+ }
+ fn render(&mut self){note(4,0);}
+ fn present_output(&mut self,_:&(),_:&Host)->Result<(),()>{note(2,0);if self.fail{Err(())}else{Ok(())}}
+ fn observe_shell_scanout(&mut self,_:u64){note(3,0);}
+'''+wrapper+r'''
+}
+struct Owner {shell_frames:Lock<Frames>,state:RefCell<State>,surfaces:(),host:&'static Host}
+impl Owner {
+ fn assert_state_context(&self){}
+ fn irq_mask(&self){}
+ fn state<T>(&self,f:impl FnOnce(&mut State)->T)->T{f(&mut self.state.borrow_mut())}
+ fn die(&self)->!{panic!("publication failure")}
+'''+method+r'''
+}
+fn run(entries:&[(u64,u64,u64)],fail:bool)->Vec<(u64,u64)> {
+ EVENTS.with(|e|e.borrow_mut().clear());
+ let owner=Owner{shell_frames:Lock(RefCell::new(Frames{ready:entries.iter().map(|&(view,image,revision)|Ready{capture:Rc::new(Capture{view}),image,revision}).collect()})),state:RefCell::new(State{fail}),surfaces:(),host:&Host};
+ let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||owner.composite_ready()));
+ assert_eq!(result.is_err(),fail);
+ EVENTS.with(|e|std::mem::take(&mut *e.borrow_mut()))
+}
+fn main(){
+ let mut state=State{fail:false};
+ assert!(!state.present_image(1,0,Some(Rc::new(Capture{view:1}))).unwrap());
+ assert!(state.present_image(1,1,Some(Rc::new(Capture{view:1}))).unwrap());
+ EVENTS.with(|e|assert_eq!(*e.borrow(),vec![(1,1),(1,1),(4,0)]));
+ // Latest independent surfaces share one physical commit; acknowledgement is
+ // emitted only after it, in the same established reverse-drain order.
+ assert_eq!(run(&[(1,1,10),(2,1,0),(3,1,20)],false),vec![(1,3),(1,2),(1,1),(4,0),(2,0),(3,0),(14,3),(9,2),(14,1)]);
+ assert!(run(&[],false).is_empty());
+ assert_eq!(run(&[(99,1,1),(2,0,2)],false),vec![(1,2)]);
+ assert_eq!(run(&[(1,1,1),(2,0,2)],false),vec![(1,2),(1,1),(4,0),(2,0),(3,0),(14,1)]);
+ assert_eq!(run(&[(1,1,1),(2,1,2)],true),vec![(1,2),(1,1),(4,0),(2,0)]);
+}
+'''
+parent=ROOT/'target/compositor-batch-tests';parent.mkdir(parents=True,exist_ok=True)
+out=Path(tempfile.mkdtemp(dir=parent,prefix='run-'))
+src=out/'batch.rs';src.write_text(fixture)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'batch')],check=True)
+subprocess.run([str(out/'batch')],check=True,cwd=out)

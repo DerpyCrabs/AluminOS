@@ -870,6 +870,14 @@ impl State {
     }
     pub fn present_image(&mut self, view: u64, image: aluminos_scene::Image,
         #[cfg(feature="test-browser-shell")] submission:Option<alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>>) -> Result<bool, ()> {
+        let published=self.adopt_image(view,image,#[cfg(feature="test-browser-shell")] submission)?;
+        if published {self.render();}
+        Ok(published)
+    }
+    /// Validate and retain a producer image, accumulating scene damage. The
+    /// compositor may adopt several independent views before one render/scanout.
+    pub fn adopt_image(&mut self, view: u64, image: aluminos_scene::Image,
+        #[cfg(feature="test-browser-shell")] submission:Option<alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>>) -> Result<bool, ()> {
         if !self.accepts_view(view) { return Err(()); }
         #[cfg(feature="test-browser-shell")]
         let image=if let Some(capture)=&submission {
@@ -882,14 +890,13 @@ impl State {
         if self.desktop.popup_bounds(view).is_some() {
             let Some(capture)=submission else{return Ok(false);};
             let published=self.desktop.publish_popup(view,capture.configure,image).map_err(|_|())?;
-            if published {self.render();}return Ok(published);
+            return Ok(published);
         }
         #[cfg(feature="test-browser-shell")]
         if let Some(&window)=self.decoration_views.get(&view) {
             let Some(capture)=submission else{return Ok(false);};
             if capture.configure!=self.applied_configure(view) {return Ok(false);}
             let published=self.desktop.set_decoration(window,view,capture.configure,image,capture.regions.clone()).map_err(|error|{crate::browser_guest::native_failure(format_args!("decoration-publication view={view} configure={} viewport={:?} error={error:?}",capture.configure,capture.viewport));})?;
-            if published {self.render();}
             return Ok(published);
         }
         #[cfg(feature="test-browser-shell")]
@@ -901,7 +908,7 @@ impl State {
             let Some((id,frame))=&capture.layout else{return Ok(false);};
             if *id<self.shell_presented_frame || frame.output_size()!=(info.width(),info.height()) {return Ok(false);}
             self.desktop.publish_shell_frame((**frame).clone(),image).map_err(|_|())?;
-            self.shell_presented_frame=*id;self.render();
+            self.shell_presented_frame=*id;
             return Ok(true);
         }
         #[cfg(feature="test-browser-shell")]
@@ -930,7 +937,6 @@ impl State {
         self.desktop.set_configured_content(self.window_for_view(view).ok_or(())?,image,configure).map_err(|_| ())?;
         self.scanout = None;
         self.native_content = true;
-        self.render();
         Ok(true)
     }
     pub unsafe fn present(&mut self, f: &aluminos_browser_services::Frame,

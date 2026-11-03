@@ -243,17 +243,27 @@ impl BrowserOwner {
     fn composite_ready(&self) {
         self.assert_state_context();
         let mut frames={let _mask=self.irq_mask();self.shell_frames.lock().take_ready()};
-        while let Some(ready)=frames.pop() {
-            let view=ready.capture.view;
-            let revision=ready.revision;
-            let published=self.state(|s| {
-                if !s.accepts_view(view) {return false;}
-                if !s.present_image(view,ready.image,Some(ready.capture)).unwrap_or_else(|_|{crate::browser_guest::native_failure(format_args!("compositor-publication view={view}"));self.die()}) {return false;}
+        self.state(|s| {
+            // Each ready slot owns its latest view publication. Apply the whole
+            // snapshot before scanout, so independent producers do not consume
+            // one refresh wait each or expose intermediate desktop states.
+            let mut published=Vec::with_capacity(frames.len());
+            while let Some(ready)=frames.pop() {
+                let view=ready.capture.view;
+                let revision=ready.revision;
+                if !s.accepts_view(view) {continue;}
+                if !s.adopt_image(view,ready.image,Some(ready.capture)).unwrap_or_else(|_|{crate::browser_guest::native_failure(format_args!("compositor-publication view={view}"));self.die()}) {continue;}
+                published.push((view,revision));
+            }
+            if !published.is_empty() {
+                s.render();
                 s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());
-                s.observe_shell_scanout(self.host.now_ns());true
-            });
-            if published {crate::ux_trace::record(self.host.now_ns(),if revision==0 {9}else{14},view,revision,0);}
-        }
+                s.observe_shell_scanout(self.host.now_ns());
+                for (view,revision) in published {
+                    crate::ux_trace::record(self.host.now_ns(),if revision==0 {9}else{14},view,revision,0);
+                }
+            }
+        });
         {let _mask=self.irq_mask();drop(frames);}
         let retired=self.state(|s| {let _mask=self.irq_mask();self.shell_frames.lock().retire(|view|s.accepts_view(view))});
         let _mask=self.irq_mask();drop(retired);

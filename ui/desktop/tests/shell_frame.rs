@@ -195,3 +195,34 @@ fn pending_ui_regions_cannot_leak_through_native_window_movement() {
     assert_eq!(pixel(&output,85,105),[1,2,3,255]);
     assert_eq!(pixel(&output,165,105),[70,80,90,255]);
 }
+
+#[test]
+fn independent_view_publications_share_one_damage_flush_without_losing_pixels() {
+    fn compose(flush_each:bool)->Frame {
+        let mut desktop=Desktop::new(240,180).unwrap();
+        let window=desktop.add_window(Rect{x:20,y:40,width:120,height:110},Color::rgba(0,0,0,255)).unwrap();
+        desktop.set_content(window,image(120,74,[10,20,30,255])).unwrap();
+        desktop.set_shell_interactive_regions(vec![Rect{x:0,y:0,width:240,height:30}]).unwrap();
+        let shell=desktop.capture_shell_frame().unwrap();
+        desktop.publish_shell_frame(shell,image(240,180,[40,50,60,255])).unwrap();
+        let mut output=Frame::new(240,180,960).unwrap();
+        desktop.render_pending(&mut output).unwrap();
+        for step in 0..3 {
+            match step {
+                0=>{let shell=desktop.capture_shell_frame().unwrap();desktop.publish_shell_frame(shell,image(240,180,[70,80,90,255])).unwrap();},
+                1=>{desktop.set_decoration(window,7,4,image(120,110,[100,110,120,255]),vec![(100,Rect{x:0,y:0,width:120,height:36})]).unwrap();},
+                _=>desktop.set_content(window,image(120,74,[130,140,150,255])).unwrap(),
+            }
+            if flush_each {desktop.render_pending(&mut output).unwrap();}
+        }
+        desktop.render_pending(&mut output).unwrap();
+        let mut oracle=Frame::new(240,180,960).unwrap();desktop.render(&mut oracle);
+        assert_eq!(output,oracle);
+        assert_eq!(pixel(&output,10,10),[70,80,90,255]);
+        assert_eq!(pixel(&output,30,50),[100,110,120,255]);
+        assert_eq!(pixel(&output,30,90),[130,140,150,255]);
+        assert!(desktop.render_pending(&mut output).unwrap().is_empty());
+        output
+    }
+    assert_eq!(compose(false),compose(true));
+}
