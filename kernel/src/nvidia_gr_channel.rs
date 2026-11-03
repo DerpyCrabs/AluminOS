@@ -10,6 +10,7 @@ pub(super) struct Channel {
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer,methods:RetainedBuffer,context:gr_context::Context,
     instance:u64,class:gr::Class,class_engine:u32,token:Option<u32>,
+    #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
     put:u32,serial:u32,pending:Option<Pending>,failed:bool,windows:gr::ComputeWindows,
 }
 struct Pending {next:u32,serial:u32,fenced:bool,completion:ce::ValueCompletion}
@@ -27,11 +28,17 @@ impl Channel {
             cpu.as_bytes_mut().fill(0);Ok(cpu.publish())
         };
         let commands=allocate(3*4096)?;let methods=allocate(method_bytes)?;
-        let mappings=[
+        let mut mappings=alloc::vec![
             vm::Mapping {va:ce::FIFO,physical:commands.address().get()+4096,bytes:4096,aperture:vm::Aperture::CoherentRam},
             vm::Mapping {va:ce::PUSH,physical:commands.address().get(),bytes:4096,aperture:vm::Aperture::CoherentRam},
             vm::Mapping {va:Self::FENCE,physical:commands.address().get()+8192,bytes:4096,aperture:vm::Aperture::CoherentRam},
         ];
+        #[cfg(feature="test-nvidia-compute")]
+        let compute=if class==gr::Class::Compute {
+            let memory=super::compute_memory::ComputeMemory::prepare(domain,frames)?;
+            mappings.extend_from_slice(&memory.mappings());Some(memory)
+        }else{None};
+        mappings.sort_by_key(|m|m.va);
         // A separate high VA arena, disjoint from context/code/data mappings.
         // These are unmapped reservations; no physical 8 GiB is allocated.
         let windows=gr::ComputeWindows {shared:1<<44,local:(1<<44)+gr::ComputeWindows::BYTES};
@@ -40,7 +47,8 @@ impl Channel {
             vm::Reservation {va:windows.local,bytes:gr::ComputeWindows::BYTES}];
         let context=gr_context::Context::prepare(domain,frames,info,0,&mappings,&reserved,1<<32,1<<38)?;
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,token:None,
-            put:0,serial:0,pending:None,failed:false,windows})
+            put:0,serial:0,pending:None,failed:false,windows,
+            #[cfg(feature="test-nvidia-compute")] compute})
     }
     pub(super) fn root(&self)->u64 {self.context.root()}
     pub(super) fn methods(&self)->u64 {self.methods.address().get()}
@@ -64,19 +72,29 @@ impl Channel {
     }
     /// An ordered completion submission. Compute waits for shader idle first.
     /// No caller spins here; storage remains immutable until poll completes.
-    pub(super) fn begin_completion(&mut self)->Result<(),Error> {
+    pub(super) fn begin_completion(&mut self)->Result<(),Error> {self.begin(None)}
+    #[cfg(feature="test-nvidia-compute")]
+    pub(super) fn begin_probe(&mut self,index:usize)->Result<(),Error> {
+        let qmd=self.compute.as_ref().ok_or(HostError::Invalid)?.qmd(index)?;
+        self.begin(Some(qmd))
+    }
+    #[cfg(feature="test-nvidia-compute")]
+    pub(super) fn verify_probe(&self,completed:usize)->Result<(),Error> {
+        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        self.compute.as_ref().ok_or(HostError::Invalid)?.verify(completed)
+    }
+    fn begin(&mut self,qmd:Option<u64>)->Result<(),Error> {
         if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
         let token=self.token.ok_or(HostError::Invalid)?;
         let serial=self.serial.checked_add(1).ok_or(HostError::Invalid)?;
-        let mut compute=[0u32;24];let graphics;
+        let compute;let graphics;
         let words=match self.class {
             gr::Class::Compute=>{
-                let init=if self.serial==0 {14}else{0};
-                if init!=0 {compute[..14].copy_from_slice(&gr::compute_initialize(self.class_engine,self.windows).map_err(|_|HostError::Invalid)?);}
-                compute[init..init+10].copy_from_slice(&gr::compute_completion(self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?);
-                &compute[..init+10]
+                compute=gr::compute_batch(self.class_engine,if self.serial==0 {Some(self.windows)}else{None},
+                    qmd,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;
+                compute.words()
             },
-            gr::Class::Graphics=>{graphics=gr::release(self.class,self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;graphics.words()},
+            gr::Class::Graphics=>{if qmd.is_some() {return Err(HostError::Invalid.into());}graphics=gr::release(self.class,self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;graphics.words()},
         };
         let entry=ce::entry(ce::PUSH,words.len()).map_err(|_|HostError::Invalid)?;
         self.failed=true;
@@ -119,6 +137,8 @@ impl Channel {
     /// Caller has revoked every RM/firmware/channel reference by final reset.
     pub(super) unsafe fn reclaim_quiesced(self) {
         // SAFETY: caller proves quiescence for all allocations of this channel.
+        #[cfg(feature="test-nvidia-compute")]
+        if let Some(compute)=self.compute {unsafe {compute.reclaim_quiesced();}}
         unsafe {self.context.reclaim_quiesced();drop(self.commands.reclaim_quiesced());drop(self.methods.reclaim_quiesced());}
     }
 }

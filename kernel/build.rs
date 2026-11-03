@@ -1,6 +1,13 @@
 use std::{env, fs, path::PathBuf};
 fn main() {
     nvidia_firmware();
+    println!("cargo:rerun-if-env-changed=ALUMINOS_NAK_IMAGE");
+    if env::var_os("CARGO_FEATURE_TEST_NVIDIA_COMPUTE").is_some() {
+        let path=PathBuf::from(env::var_os("ALUMINOS_NAK_IMAGE").expect("NAK compiler artifact required"));
+        assert!(path.is_absolute());
+        println!("cargo:rerun-if-changed={}",path.display());
+        fs::copy(&path,PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("compute-image.bin")).expect("copy NAK artifact");
+    }
     derp_assets();
     derp_library();
     let cxx = env::var_os("CARGO_FEATURE_TEST_CXX").is_some();

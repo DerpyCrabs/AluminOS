@@ -69,12 +69,14 @@ fn nvidia_compute_dispatch_preserves_qmd_address_and_batches_without_waits() {
     for address in [256, 0x1234567800, (1u64<<40)-256] {
         let packet=gr::compute_dispatch(0xc7c0,address,256).unwrap();
         let mut methods=Vec::new();
-        for pair in packet.chunks_exact(2) {
+        for pair in packet[..4].chunks_exact(2) {
             assert_eq!(pair[0]>>29,1);
             assert_eq!((pair[0]>>13)&7,1);
             assert_eq!((pair[0]>>16)&0x1fff,1);
             methods.push(((pair[0]&0xfff)*4,pair[1]));
         }
+        assert_eq!(packet[4],0x800320b0);
+        methods.push(((packet[4]&0xfff)*4,(packet[4]>>16)&0x1fff));
         assert_eq!(methods,[(0,0xc7c0),(0x2b4,(address>>8) as u32),(0x2c0,3)]);
         assert!(!methods.iter().any(|(method,_)|*method==0x110));
     }
@@ -154,6 +156,45 @@ fn nvidia_compute_initialization_programs_reserved_49bit_windows_and_ampere_cach
         assert!(gr::compute_initialize(0xc7c0,gr::ComputeWindows {local:bad,shared:windows.local}).is_err());
     }
     assert!(gr::compute_initialize(0xc7c0,gr::ComputeWindows {shared:(1<<49)-(1<<32),local:1<<32}).is_ok());
+}
+
+#[test]
+fn nvidia_compute_batches_bind_once_and_keep_dispatch_before_idle_and_release() {
+    let windows=gr::ComputeWindows {shared:1<<44,local:(1<<44)+(1<<32)};
+    for initial in [true,false] {
+        let packet=gr::compute_batch(0xc7c0,initial.then_some(windows),Some(0x300000),0x222000,515).unwrap();
+        let words=packet.words();let mut methods=Vec::new();let mut offset=0;
+        while offset<words.len() {
+            let h=words[offset];offset+=1;
+            assert_eq!((h>>13)&7,1);
+            if h>>29==4 {methods.push(((h&0xfff)*4,(h>>16)&0x1fff));continue;}
+            assert_eq!(h>>29,1);
+            for i in 0..((h>>16)&0x1fff) {methods.push((((h&0xfff)+i)*4,words[offset]));offset+=1;}
+        }
+        assert_eq!(methods.iter().filter(|(m,_)|*m==0).count(),usize::from(initial));
+        assert_eq!(&methods[methods.len()-8..],&[(0x2b4,0x3000),(0x2c0,3),(0x110,0),
+            (0x158,515),(0x15c,0),(0x160,0x222000),(0x164,0),(0x168,8)]);
+    }
+    assert!(gr::compute_batch(0xc797,None,None,4,1).is_err());
+    assert!(gr::compute_batch(0xc7c0,None,Some(1),4,1).is_err());
+}
+
+#[test]
+fn nvidia_qmd_release_preserves_compiler_fields_and_orders_system_visibility() {
+    let mut qmd=[0u8;256];qmd[72..76].copy_from_slice(&0x10030u32.to_le_bytes());
+    qmd[44..48].copy_from_slice(&0x04000000u32.to_le_bytes());
+    let before=qmd;
+    gr::qmd3_release(&mut qmd,(1<<40)-4,7).unwrap();
+    let word=|i:usize|u32::from_le_bytes(qmd[i*4..i*4+4].try_into().unwrap());
+    assert_eq!(word(11),0x04010000);assert_eq!(word(24),0xfffffffc);
+    assert_eq!(word(25),0x408800ff);assert_eq!(word(26),7);assert_eq!(word(27),0);
+    for i in 0..64 {if ![11,24,25,26,27].contains(&i) {assert_eq!(&qmd[i*4..i*4+4],&before[i*4..i*4+4]);}}
+    let attached=qmd;assert!(gr::qmd3_release(&mut qmd,4,1).is_err());assert_eq!(qmd,attached);
+    for address in [0,1,1<<40,u64::MAX] {
+        let mut bad=before;assert!(gr::qmd3_release(&mut bad,address,1).is_err());assert_eq!(bad,before);
+    }
+    let mut bad=before;assert!(gr::qmd3_release(&mut bad[..255],4,1).is_err());assert_eq!(bad,before);
+    bad[72]=0x22;let saved=bad;assert!(gr::qmd3_release(&mut bad,4,1).is_err());assert_eq!(bad,saved);
 }
 
 #[test]

@@ -66,7 +66,7 @@ pub fn promote_entry(id:u16,physical:u64,virtual_address:u64,requirement:Require
 /// Launch a resident QMD 3.0 on an initialized Ampere compute channel. QMD
 /// storage is 256-byte aligned and must remain immutable/owned until completion.
 /// This packet does not wait: several launches may precede one batch completion.
-pub fn compute_dispatch(class_engine:u32,qmd:u64,bytes:usize)->Result<[u32;6],Error> {
+pub fn compute_dispatch(class_engine:u32,qmd:u64,bytes:usize)->Result<[u32;5],Error> {
     if class_engine&0xffff!=Class::Compute.id() || class_engine>>16>=31 {return Err(Error::Class);}
     // SEND_PCAS_A carries a 32-bit address shifted by eight, independently of
     // the 49-bit program/data addresses stored inside the QMD.
@@ -75,7 +75,7 @@ pub fn compute_dispatch(class_engine:u32,qmd:u64,bytes:usize)->Result<[u32;6],Er
     }
     Ok([header(0,1)|(1<<13),class_engine,
         header(0x2b4,1)|(1<<13),(qmd>>8) as u32,
-        header(0x2c0,1)|(1<<13),3]) // INVALIDATE_COPY_SCHEDULE
+        (4<<29)|(3<<16)|(1<<13)|(0x2c0>>2)]) // immediate INVALIDATE_COPY_SCHEDULE
 }
 
 /// End a compute batch: wait for prior shader work, then release a system-visible
@@ -145,6 +145,44 @@ pub fn compute_initialize(class_engine:u32,windows:ComputeWindows)->Result<[u32;
         header(0x298,1)|(1<<13),0,
         header(0x1424,1)|(1<<13),0,
         header(0x244,1)|(1<<13),0])
+}
+
+/// Queue state is initialized once. Rebinding the compute object between a
+/// dispatch and its completion is unnecessary; subsequent batches preserve it.
+pub struct ComputePacket {words:[u32;30],len:usize}
+impl ComputePacket {pub fn words(&self)->&[u32] {&self.words[..self.len]}}
+pub fn compute_batch(class_engine:u32,initialize:Option<ComputeWindows>,qmd:Option<u64>,
+    fence:u64,value:u32)->Result<ComputePacket,Error> {
+    let mut packet=ComputePacket {words:[0;30],len:0};
+    if let Some(windows)=initialize {
+        let init=compute_initialize(class_engine,windows)?;
+        packet.words[..14].copy_from_slice(&init);packet.len=14;
+    }
+    if let Some(address)=qmd {
+        let dispatch=compute_dispatch(class_engine,address,256)?;
+        packet.words[packet.len..packet.len+3].copy_from_slice(&dispatch[2..]);packet.len+=3;
+    }
+    let completion=compute_completion(class_engine,fence,value)?;
+    packet.words[packet.len..packet.len+8].copy_from_slice(&completion[2..]);packet.len+=8;
+    Ok(packet)
+}
+
+/// Attach an independently observable, system-visible grid completion to a
+/// NAK QMD 3.0 before publication. Hardware facts: NVIDIA MIT clc6c0qmd.h.
+/// This does not replace FIFO ownership/drain or authorize arbitrary memory.
+pub fn qmd3_release(qmd:&mut [u8],address:u64,value:u32)->Result<(),Error> {
+    if qmd.len()!=256 || address==0 || address&3!=0 || address.checked_add(4).is_none_or(|end|end>1<<40) {
+        return Err(Error::Address);
+    }
+    let read=|word:usize|u32::from_le_bytes(qmd[word*4..word*4+4].try_into().unwrap());
+    if read(18)&255!=0x30 || (24..28).any(|word|read(word)!=0) {return Err(Error::Address);}
+    let cwd=(read(11)&!(3<<16))|(1<<16); // CWD L1_SYSMEMBAR
+    for (word,data) in [(11,cwd),(24,address as u32),
+        (25,((address>>32) as u32)|(1<<19)|(1<<23)|(1<<30)), // FE_SYSMEMBAR, enable, one word
+        (26,value),(27,0)] {
+        qmd[word*4..word*4+4].copy_from_slice(&data.to_le_bytes());
+    }
+    Ok(())
 }
 
 /// Expand the raw main-image requirement by firmware-described per-VEID

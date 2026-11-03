@@ -92,7 +92,7 @@ def prepare_nak(source, out):
         shutil.copyfile(here / (original + '.rs'), out / (dest + '.rs'))
 
 
-def run(work):
+def run(work, export_store=False):
     here = Path(__file__).resolve().parent
     source = work / 'host-source/src/nouveau/compiler/nak'
     build = work / 'nak-host-build'
@@ -197,9 +197,21 @@ def run(work):
     subprocess.run([*common, '--test', *links, '-Clink-arg=' + str(work / 'compiler-no-std-host/errno.o'),
                     '-Clink-arg=' + str(fixture), '-Clink-arg=' + str(out / 'compiler_layout.o'), '-o', str(test)], cwd=build, check=True)
     subprocess.run([str(test)], check=True)
+    if export_store:
+        exporter = out / 'export-store'
+        export_command = [*common, '-Ldependency=' + str(work / 'compiler-no-std-host')]
+        export_command[export_command.index('--crate-name=nak_rs')] = '--crate-name=nak_export'
+        export_command[export_command.index(str(out / 'lib.rs'))] = str(here / 'export_store.rs')
+        subprocess.run([*export_command, '--extern', 'nak_rs=' + str(out / 'libnak_rs.rlib'),
+                        *links, '-Clink-arg=' + str(work / 'compiler-no-std-host/errno.o'),
+                        '-Clink-arg=' + str(fixture), '-Clink-arg=' + str(out / 'compiler_layout.o'),
+                        '-o', str(exporter)], cwd=build, check=True)
+        subprocess.run([str(exporter), str(out / 'compute-image.bin')], check=True)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work', type=Path, required=True)
-    run(parser.parse_args().work.resolve())
+    parser.add_argument('--export-store', action='store_true')
+    args = parser.parse_args()
+    run(args.work.resolve(), args.export_store)

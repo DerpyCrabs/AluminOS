@@ -772,6 +772,11 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             writeln!(console, "AluminOS: NVIDIA channel=alloc-free-verified class=c56f ce=c7b5 engine=copy2 schedule=enable-submit-disable token={:#x} method-bytes={}",nvidia.channel.0,nvidia.channel.1).expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA MSI source=gpu-leaf-trigger delivered=2 masked=verified ack-rearm=verified disabled=verified").expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA recovery fault=unmapped-input va=0x300000 mmu-events=1 fence-timeout=verified polls={} elapsed-ns={} buffers=unchanged vram=unchanged channel=recreated retry=copy-fence-irq-verified",nvidia.fault_wait.0,nvidia.fault_wait.1).expect("serial failed");
+            #[cfg(feature="test-nvidia-compute")]
+            {
+                assert_eq!(nvidia.compute_stores,2);
+                writeln!(console,"AluminOS: NVIDIA NAK sm=86 qmd=3 nop=1 stores=2 code-va-bits=39 results=verified guards=unchanged compiler=host gpu-executed=true").expect("serial failed");
+            }
             assert_eq!(nvidia.gr_completions,2);assert_eq!(nvidia.gr_submissions,1028);
             writeln!(console, "AluminOS: NVIDIA GR graphics=c797 compute=c7c0 completions=2 fence=system-visible guards=unchanged alloc-free=verified submissions=1028 ring-wrap=verified admission=exclusive").expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA CE IRQ source=gsp-table vector={} delivered=1 acknowledged=verified",nvidia.copy_irq).expect("serial failed");

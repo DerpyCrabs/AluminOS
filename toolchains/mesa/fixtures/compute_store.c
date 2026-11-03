@@ -5,11 +5,10 @@
 #include "nir_builder.h"
 #include "util/ralloc.h"
 
-struct nak_shader_bin *
-aluminos_mesa_compile_store(const struct nv_device_info *device,
-                           uint64_t address, uint32_t value)
+static struct nak_shader_bin *
+compile(const struct nv_device_info *device, uint64_t address, uint32_t value, bool store)
 {
-   if (!device || !address || (address & 3))
+   if (!device || (store && (!address || (address & 3))))
       return NULL;
    struct nak_compiler *compiler = nak_compiler_create(device);
    if (!compiler)
@@ -20,7 +19,7 @@ aluminos_mesa_compile_store(const struct nv_device_info *device,
    b.shader->info.workgroup_size[0] = 1;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
-   nir_store_global(&b, nir_imm_int(&b, value), nir_imm_int64(&b, address),
+   if (store) nir_store_global(&b, nir_imm_int(&b, value), nir_imm_int64(&b, address),
                     .align_mul = 4, .access = ACCESS_NON_READABLE);
    nak_preprocess_nir(b.shader, compiler);
    struct nak_shader_bin *bin = nak_compile_shader(b.shader, false, compiler, 0, NULL, false);
@@ -28,6 +27,18 @@ aluminos_mesa_compile_store(const struct nv_device_info *device,
    glsl_type_singleton_decref();
    nak_compiler_destroy(compiler);
    return bin;
+}
+
+struct nak_shader_bin *
+aluminos_mesa_compile_store(const struct nv_device_info *device, uint64_t address, uint32_t value)
+{
+   return compile(device, address, value, true);
+}
+
+struct nak_shader_bin *
+aluminos_mesa_compile_noop(const struct nv_device_info *device)
+{
+   return compile(device, 0, 0, false);
 }
 
 bool

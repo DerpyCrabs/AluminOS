@@ -155,10 +155,23 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         },
         _ => return Err("Mesa target build requires explicit x86_64 nvidia or cxx build and selector 0 or 1".into()),
     }
+    let nak_probe=match env::var("ALUMINOS_NAK_PROBE").ok().as_deref() {
+        None | Some("0")=>false,
+        Some("1") if arch==Arch::X86_64 && case==ImageCase::Nvidia=>true,
+        _=>return Err("NAK hardware probe requires explicit x86_64 nvidia image and selector 0 or 1".into()),
+    };
+    if nak_probe {
+        checked(Command::new("python3").args(["-B","toolchains/mesa/check_nak.py","--work","target/mesa","--export-store"]).current_dir(root))?;
+    }
     let variant = case.id();
     let output = invocation.join("build").join(arch.name()).join(variant);
     let fat = output.join("fat");
     fs::create_dir_all(fat.join("EFI/BOOT"))?;
+    if nak_probe {
+        fs::copy(root.join("target/mesa/nak-no-std-host/compute-image.bin"),output.join("compute-image.bin"))?;
+        checked(Command::new("sha256sum").arg(output.join("compute-image.bin")))?;
+    }
+
     let efi = limine(root, arch)?;
     let mut cmd = Command::new("rustup");
     // C/C++ uses the SysV SSE floating-point ABI. The upstream bare-metal
@@ -246,6 +259,10 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     if std::env::var("ALUMINOS_X86_SMP_NEGATIVE").ok().as_deref()==Some("1") {
         if arch!=Arch::X86_64 || case!=ImageCase::SmpMemory {return Err("negative shootdown requires explicit x86 smp-memory image".into());}
         cmd.args(["--features","test-x86-smp-memory-negative"]);
+    }
+    if nak_probe {
+        cmd.args(["--features","test-nvidia-compute"])
+            .env("ALUMINOS_NAK_IMAGE",output.join("compute-image.bin"));
     }
     if case == ImageCase::Cxx {
         if env::var("ALUMINOS_MESA_BUILD").as_deref() == Ok("1") {
@@ -1416,6 +1433,7 @@ fn run() -> Result<()> {
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_gpu_vm_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_ce_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_gr_tests"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_compute_image_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_display_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_fwsec_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_vbios_tests"]).current_dir(&root))?;

@@ -493,8 +493,10 @@ def validate_display_windows(lines):
     return len(seen)
 
 
-def validate_native_result(code, serial):
+def validate_native_result(code, serial, require_nak=False):
     lines = serial.splitlines()
+    nak = 'AluminOS: NVIDIA NAK sm=86 qmd=3 nop=1 stores=2 code-va-bits=39 results=verified guards=unchanged compiler=host gpu-executed=true'
+    nak_lines = [line for line in lines if line.startswith('AluminOS: NVIDIA NAK ')]
     required = ['AluminOS: NVIDIA GR graphics=c797 compute=c7c0 completions=2 fence=system-visible guards=unchanged alloc-free=verified submissions=1028 ring-wrap=verified admission=exclusive',
                 'AluminOS: LAUNCH contract=verified',
                 'AluminOS: NVIDIA GSP init-status=0 static-bytes=896 hs-executions=1 suspend=verified unload=verified',
@@ -505,6 +507,8 @@ def validate_native_result(code, serial):
                 'AluminOS: TEST PASS']
     if code != 33 or any(lines.count(line) != 1 for line in required) or 'AluminOS: TEST FAIL' in lines:
         raise RuntimeError(f'Native A2000 probe failed (exit {code}); inspect serial.log')
+    if (require_nak and nak_lines != [nak]) or (not require_nak and nak_lines):
+        raise RuntimeError('Missing, unexpected or invalid NAK hardware execution evidence')
     interrupts = [re.fullmatch(r'AluminOS: NVIDIA CE IRQ source=gsp-table vector=([0-9]+) '
                                r'delivered=1 acknowledged=verified', line)
                   for line in lines if line.startswith('AluminOS: NVIDIA CE IRQ ')]
@@ -805,7 +809,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             failure[command] = {'error': str(error)}
                     (directory/'failure-state.json').write_text(json.dumps(failure, indent=2))
                     raise RuntimeError('Native A2000 probe timed out')
-                (validate_retained_result if native_probe == 'retained' else validate_native_result)(proc.returncode, (directory/'serial.log').read_text())
+                serial = (directory/'serial.log').read_text()
+                if native_probe == 'retained': validate_retained_result(proc.returncode, serial)
+                else: validate_native_result(proc.returncode, serial, require_nak=native_probe == 'compute')
                 return
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
@@ -858,6 +864,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         if native_probe:
             dma_environment()
         outcome['success'] = True
+        outcome['nak_compute_verified'] = native_probe == 'compute'
     except Exception as error:
         outcome['error'] = str(error)
         raise
@@ -865,6 +872,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
+            'Acceptance scope: base native DMA/GR lifecycle plus host-compiled NAK exit-only and two store shaders, QMD 3 launch, guarded result verification and final teardown. See outcome.json for actual success; Vulkan rendering and guest-side compilation are not tested by this profile.\n' if native_probe == 'compute' else
             'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions, FPS/input latency and orderly firmware shutdown remain unverified.\n' if native_probe == 'browser' else
             'Acceptance scope: retained Display after prepare returns, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps. Also checks orderly firmware unload, requester reset and DMA backing reclamation; see outcome.json for pass/fail. UI, input and FPS are not tested.\n' if native_probe == 'retained' else
             'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, base and per-window RM objects allocated/freed, C67D consumption of an owned coherent RAM pushbuffer and two UPDATE completions through an owned instance table and guarded notifier RAM, dynamic display discovery and raw EDID checksum/timing decoding, IMP-validated RGB modes, two host-owned VRAM scanout buffers registered with GSP, readback-verified uploads, ordered non-tearing frame and blanking notifiers, physical-output disable and RM alias teardown, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation; C797 graphics and C7C0 compute semaphore execution with owned context buffers, explicit TLB invalidation, unchanged guards and channel teardown. Shaders and Vulkan rendering are not tested. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
@@ -880,6 +888,7 @@ def main():
     p.add_argument('--esp', type=Path, help='existing x86 AluminOS FAT directory; omitted = firmware diagnostic')
     p.add_argument('--reserve', action='store_true', help='persistently reserve A2000 on this host')
     p.add_argument('--native-probe', action='store_true', help='validate an explicit AluminOS NVIDIA test image')
+    p.add_argument('--native-compute', action='store_true', help='require NAK shader execution and guarded results')
     p.add_argument('--native-retained', action='store_true', help='validate retained NVIDIA display ownership')
     p.add_argument('--browser', action='store_true', help='validate real shell startup on the retained NVIDIA display')
     opts = p.parse_args()
@@ -895,6 +904,9 @@ def main():
     if opts.native_retained:
         if opts.native_probe: p.error('choose one native mode')
         opts.native_probe = 'retained'
+    if opts.native_compute:
+        if opts.native_probe: p.error('choose one native mode')
+        opts.native_probe = 'compute'
     if opts.native_probe and (opts.esp is None or opts.reserve):
         p.error('native-probe requires ESP and cannot reserve the host device')
     if opts.esp is not None:
@@ -913,7 +925,7 @@ def main():
         'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds,
         'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_animation':opts.browser_animation}))
     result = {'kind': 'nvidia-browser-startup' if opts.browser else 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
-              'gpu_rendering_tested': False, 'cycles': 0, 'passed': False}
+              'gpu_rendering_tested': False, 'nak_compute_requested': opts.native_probe == 'compute', 'cycles': 0, 'passed': False}
     def interrupted(signum, frame):
         raise RuntimeError(f'interrupted by signal {signum}')
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):

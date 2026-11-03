@@ -11,6 +11,12 @@ mod gr_context;
 #[cfg(not(test))]
 #[path="nvidia_gr_channel.rs"]
 mod gr_channel;
+#[cfg(all(not(test),feature="test-nvidia-compute"))]
+#[path="nvidia_compute_image.rs"]
+mod compute_image;
+#[cfg(all(not(test),feature="test-nvidia-compute"))]
+#[path="nvidia_compute_memory.rs"]
+mod compute_memory;
 
 #[derive(Debug)]
 pub enum Error {
@@ -105,6 +111,7 @@ pub struct Evidence {
     pub copy_irq:u32,
     pub gr_completions:u32,
     pub gr_submissions:u32,
+    #[cfg(feature="test-nvidia-compute")] pub compute_stores:u32,
     pub fault_wait:(u32,u64),
     pub displays:(u32,u32),
     pub display_engine:(u32,u8,u8),
@@ -1103,6 +1110,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     bind_external_root(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
         client,device_handle,vaspace_handle,root)?;
     let mut work_token=0;let mut copy_irq=0;let mut fault_events=0;let mut fault_wait=(0,0);let mut gr_completions=0;let mut gr_submissions=0;
+    #[cfg(feature="test-nvidia-compute")] let mut compute_stores=0;
     for (fault,gr) in [(true,None),(false,None),
         (false,Some(crate::nvidia_gr::Class::Graphics)),(false,Some(crate::nvidia_gr::Class::Compute))] {
         let engine=if gr.is_some() {crate::nvidia_gsp_init::ChannelEngine::Graphics}
@@ -1177,6 +1185,12 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
         if !crate::nvidia_gsp_init::class_supported(&reply[96..900],object_class).map_err(Error::GspInit)? {
             return Err(HostError::Invalid.into());
         }
+        // Supply owned context backing before creating the engine object:
+        // first GR object allocation may trigger golden-context initialization.
+        if let Some(promote)=gr_promote {
+            queue_control(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
+                client,subdevice_handle,0x2080012b,&promote)?;
+        }
         let copy=0xc1000000|object_class;
         let mut params=[0u8;16];
         let params=if gr.is_some() {
@@ -1189,10 +1203,6 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
         let request=crate::nvidia_gsp_init::rm_alloc(sequence,client,channel,copy,object_class,params).map_err(Error::GspInit)?;
         let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
         check_rm_reply(&reply,&request)?;sequence+=1;
-        if let Some(promote)=gr_promote {
-            queue_control(&device,host,&mut queues,&mut tx_head,&mut tail,&mut sequence,
-                client,subdevice_handle,0x2080012b,&promote)?;
-        }
         let request=crate::nvidia_gsp_init::rm_control(sequence,client,channel,0xc36f0108,&[0;4]).map_err(Error::GspInit)?;
         let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
         check_rm_reply(&reply,&request)?;sequence+=1;
@@ -1243,6 +1253,15 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                         }
                         if channel.completed()!=514 || channel.poll().is_ok() {return Err(HostError::Invalid.into());}
                         gr_submissions+=channel.completed();
+                        #[cfg(feature="test-nvidia-compute")]
+                        if gr==Some(crate::nvidia_gr::Class::Compute) {
+                            channel.verify_probe(0)?;
+                            for i in 0..compute_image::COUNT {
+                                channel.begin_probe(i)?;
+                                while !channel.poll()? {core::hint::spin_loop();}
+                                channel.verify_probe(i+1)?;if i>0 {compute_stores+=1;}
+                            }
+                        }
                         verify_copy_data(&transfer_buffer)
                     })()
                 } else {copy_with_irq(&device,host,&domain,memory_extent.0+65536,token,&transfer_buffer,copy_irq)};
@@ -1377,7 +1396,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Started::Probe(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, gr_completions,gr_submissions, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows, mode_check, presentations }))
+    Ok(Started::Probe(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, gr_completions,gr_submissions, #[cfg(feature="test-nvidia-compute")] compute_stores, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows, mode_check, presentations }))
 }
 
 #[cfg(not(test))]

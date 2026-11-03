@@ -10,6 +10,7 @@ test = false
 bench = false
 
 [features]
+test-nvidia-compute = ["test-nvidia"]
 test-nvidia = []
 test-nvidia-retained = ["test-nvidia"]
 test-browser-nvidia = ["test-nvidia-retained", "test-browser-shell"]
