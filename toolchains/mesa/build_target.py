@@ -32,11 +32,17 @@ def verify_symbols(output, required):
         raise ValueError('target compiler implementation absent: ' + ', '.join(sorted(missing)))
 
 
+def verify_native_bundle(members):
+    required = {'libnir.a.p/nir.c.o', 'libmesa_util.a.p/os_time.c.o', 'nak_nir.o', 'bindings.o'}
+    if required - set(members):
+        raise ValueError('native Cargo NAK artifact lacks bundled compiler C objects')
+
+
 def run(work, sdk):
     if socket.gethostname().split('.')[0] != 'spark-a862':
         raise ValueError('the current native C SDK is hosted on Spark 2')
     subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s',
-                    str(Path(__file__).resolve().parent), '-p', 'test_target.py'], check=True)
+                    str(Path(__file__).resolve().parent), '-p', 'test_*.py'], check=True)
     work.mkdir(parents=True, exist_ok=True)
     pin = json.loads(Path(__file__).with_name('sources.json').read_text())['mesa']
     archive = cached_archive(work, 'mesa', pin)
@@ -148,6 +154,26 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
     build_nak_c(work, sdk, env)
     build_nak_bindings(work, env)
     build_nak_rust(work, env)
+    native_result = subprocess.run(['cargo', 'build', '--manifest-path', str(Path(__file__).with_name('native') / 'Cargo.toml'),
+                    '-p', 'aluminos-mesa-native-nak', '--locked', '--release', '--message-format=json-render-diagnostics',
+                    '-Zbuild-std=core,alloc', '-Zbuild-std-features=', '-Zjson-target-spec', '--target',
+                    str(Path(__file__).resolve().parents[2] / 'arch/x86_64/x86_64-unknown-none.json')],
+                   env=dict(env, ALUMINOS_MESA_WORK=str(work), CARGO_TARGET_DIR=str(work / 'native-cargo')), stdout=subprocess.PIPE, text=True)
+    native_events = native_result.stdout
+    (work / 'native-cargo-events.jsonl').write_text(native_events)
+    native_result.check_returncode()
+    artifacts = []
+    for line in native_events.splitlines():
+        event = json.loads(line)
+        if event.get('reason') == 'compiler-artifact' and event['target']['name'] == 'aluminos_mesa_native_nak':
+            artifacts.extend(Path(path) for path in event['filenames'] if path.endswith('.rlib'))
+    if len(artifacts) != 1: raise ValueError('expected one native Cargo NAK artifact')
+    members = subprocess.check_output([str(llvm / 'llvm-ar'), 't', str(artifacts[0])], env=env, text=True).splitlines()
+    verify_native_bundle(members)
+    (work / 'native-cargo-receipt.json').write_text(json.dumps({
+        'artifact': str(artifacts[0]), 'sha256': hashlib.sha256(artifacts[0].read_bytes()).hexdigest(),
+        'members': len(members), 'scope': 'Cargo dependency with bundled native C libraries; no guest execution',
+    }, indent=2) + '\n')
     report = {}
     for relative, required in [
             ('src/compiler/nir/libnir.a', ['nir_shader_create', 'nir_opt_dce', 'nir_opt_algebraic']),

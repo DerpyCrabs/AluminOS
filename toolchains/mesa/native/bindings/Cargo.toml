@@ -1,0 +1,9 @@
+[package]
+name = "aluminos-mesa-native-bindings"
+version = "0.0.0"
+edition = "2021"
+build = "build.rs"
+[lib]
+path = "lib.rs"
+[dependencies]
+compiler = { package = "aluminos-mesa-native-compiler", path = "../compiler" }

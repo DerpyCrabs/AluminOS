@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT
+use std::{env, fs, path::PathBuf};
+fn main() {
+    println!("cargo:rerun-if-env-changed=ALUMINOS_MESA_WORK");
+    let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    println!("cargo:rerun-if-changed={}", manifest.join("../build.rs").display());
+    let source_file = manifest.join("source.txt");
+    println!("cargo:rerun-if-changed={}", source_file.display());
+    let source = fs::read_to_string(source_file).unwrap();
+    let work = PathBuf::from(env::var_os("ALUMINOS_MESA_WORK")
+        .expect("prepare the pinned native Mesa sources with build_target.py first"));
+    assert!(work.is_absolute(), "ALUMINOS_MESA_WORK must be absolute");
+    let source = work.join(source.trim());
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // Never let a removed upstream module survive in Cargo's reused OUT_DIR.
+    for entry in fs::read_dir(&output).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|p| p.to_str()) == Some("rs") {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let mut count = 0;
+    for entry in fs::read_dir(&source).expect("prepared Mesa source directory") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|p| p.to_str()) != Some("rs") { continue; }
+        println!("cargo:rerun-if-changed={}", path.display());
+        let mut text = fs::read_to_string(&path).unwrap();
+        if path.file_name().unwrap() == "lib.rs" {
+            // The tracked root supplies these crate attributes. Modules keep
+            // their original attributes and copyright/license comments.
+            text = text.lines().filter(|line| !line.starts_with("#![no_std]")
+                && !line.starts_with("#![allow(")).collect::<Vec<_>>().join("\n");
+        }
+        fs::write(output.join(path.file_name().unwrap()), text).unwrap();
+        count += 1;
+    }
+    assert!(count > 0 && output.join("lib.rs").is_file(), "missing prepared crate root");
+    if env::var("CARGO_PKG_NAME").ok().as_deref() == Some("aluminos-mesa-native-nak") {
+        // Bundle the target C implementation with the Rust dependency. The
+        // final guest supplies libc, allocation and the explicit runtime hooks.
+        for (directory, library) in [
+            ("target-build/src/compiler/nir", "nir"),
+            ("target-build/src/compiler", "compiler"),
+            ("target-build/src/util", "mesa_util"),
+            ("target-build/src/util", "mesa_util_simd"),
+            ("target-build/src/c11/impl", "mesa_util_c11"),
+            ("target-nak-c", "nak_c"),
+            ("target-compiler-rust", "compiler_rust_helpers"),
+        ] {
+            let directory = work.join(directory);
+            let archive = directory.join(format!("lib{library}.a"));
+            assert!(archive.is_file(), "missing native compiler archive: {}", archive.display());
+            println!("cargo:rerun-if-changed={}", archive.display());
+            println!("cargo:rustc-link-search=native={}", directory.display());
+            println!("cargo:rustc-link-lib=static={library}");
+        }
+    }
+}
