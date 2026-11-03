@@ -14,6 +14,9 @@ struct aluminos_nvk_scanout {
 VkResult aluminos_nvk_present_info(VkDevice, struct aluminos_nvk_scanout_info *);
 VkResult aluminos_nvk_present_acquire(VkDevice, struct aluminos_nvk_scanout *);
 VkResult aluminos_nvk_present(VkDevice, const struct aluminos_nvk_scanout *, uint64_t *);
+VkResult aluminos_nvk_present_begin(VkDevice, const struct aluminos_nvk_scanout *);
+/* VK_NOT_READY retains all ownership. VK_SUCCESS retires the old front buffer. */
+VkResult aluminos_nvk_present_poll(VkDevice, const struct aluminos_nvk_scanout *, uint64_t *);
 void aluminos_nvk_present_release(VkDevice, struct aluminos_nvk_scanout *);
 /* One exclusive borrow of the Rust owner. All instances/physical devices using
  * this borrow share these callbacks. Destroy only after all callers and Vulkan

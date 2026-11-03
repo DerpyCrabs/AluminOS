@@ -71,6 +71,21 @@ VkResult aluminos_nvk_present(VkDevice device, const struct aluminos_nvk_scanout
    return aluminos_nvk_present_scanout(memory->mem, stamp);
 }
 
+VkResult aluminos_nvk_present_begin(VkDevice device, const struct aluminos_nvk_scanout *surface)
+{
+   if (!surface->memory || !surface->buffer) return VK_ERROR_UNKNOWN;
+   struct nvk_device_memory *memory = nvk_device_memory_from_handle(surface->memory);
+   if (memory->vk.base.device != &nvk_device_from_handle(device)->vk) return VK_ERROR_UNKNOWN;
+   return aluminos_nvk_begin_scanout(memory->mem);
+}
+VkResult aluminos_nvk_present_poll(VkDevice device, const struct aluminos_nvk_scanout *surface, uint64_t *stamp)
+{
+   if (!surface->memory || !surface->buffer || !stamp) return VK_ERROR_UNKNOWN;
+   struct nvk_device_memory *memory = nvk_device_memory_from_handle(surface->memory);
+   if (memory->vk.base.device != &nvk_device_from_handle(device)->vk) return VK_ERROR_UNKNOWN;
+   return aluminos_nvk_poll_scanout(memory->mem, stamp);
+}
+
 void aluminos_nvk_present_release(VkDevice device, struct aluminos_nvk_scanout *surface)
 {
    struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;

@@ -36,6 +36,8 @@ SERIAL(memory_budget, (void *owner, uint64_t *total, uint64_t *free), (o->borrow
 SERIAL(scanout_info, (void *owner, struct aluminos_nvk_scanout_info *out), (o->borrowed,out))
 SERIAL(acquire_scanout, (void *owner, struct aluminos_nvk_memory *out), (o->borrowed,out))
 SERIAL(present_scanout, (void *owner, uint64_t id, uint64_t *stamp), (o->borrowed,id,stamp))
+SERIAL(begin_scanout, (void *owner, uint64_t id), (o->borrowed,id))
+SERIAL(poll_scanout, (void *owner, uint64_t id, uint64_t *stamp), (o->borrowed,id,stamp))
 #undef SERIAL
 static const struct aluminos_nvk_memory_ops serialized = {
    .allocate=serial_allocate, .free=serial_free, .execute=serial_execute,
@@ -43,6 +45,7 @@ static const struct aluminos_nvk_memory_ops serialized = {
    .allocate_vram=serial_allocate_vram, .sysmem_budget=serial_sysmem_budget,
    .memory_budget=serial_memory_budget, .scanout_info=serial_scanout_info,
    .acquire_scanout=serial_acquire_scanout, .present_scanout=serial_present_scanout,
+   .begin_scanout=serial_begin_scanout, .poll_scanout=serial_poll_scanout,
 };
 
 struct aluminos_nvk_owner *aluminos_nvk_owner_create(void *borrowed, const struct aluminos_nvk_memory_ops *ops)

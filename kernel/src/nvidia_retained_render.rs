@@ -4,7 +4,7 @@ use aluminos_acpi::host::HostError;
 use crate::nvidia_gsp_init as wire;
 
 pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scanout:Option<ScanoutLease>}
-struct ScanoutLease {id:u64,slot:usize,presented:bool}
+struct ScanoutLease {id:u64,slot:usize,presented:bool,pending:bool}
 const VA:u32=0xc30090f1;
 const MEMORY:u32=0xc3000040;
 const GROUP:u32=0xc300a06c;
@@ -199,13 +199,26 @@ impl RetainedDisplay {
         // SAFETY: RetainedDisplay owns the RM registration and physical range;
         // failed publication quarantines it with the rest of the device.
         let (id,va)=unsafe {render.channel.attach_vram(physical,bytes,4096,handle)}?;
-        render.scanout=Some(ScanoutLease {id,slot,presented:false});
+        render.scanout=Some(ScanoutLease {id,slot,presented:false,pending:false});
         self.control.failed=false;Ok((id,va))
     }
     /// Producer must complete all writes and exclude future GPU references to
     /// the acquired surface before calling. Completion retires the old display
     /// surface; freeing this render mapping never frees display-owned storage.
     pub unsafe fn render_present_scanout(&mut self,id:u64)->Result<u64,Error> {
+        // SAFETY: forward the completed producer and exclusion guarantee.
+        unsafe {self.render_begin_scanout(id)?;}
+        loop {
+            if let Some(stamp)=self.render_poll_scanout(id)? {return Ok(stamp);}
+            core::hint::spin_loop();
+        }
+    }
+    /// Publish UPDATE after the caller's render completion. No extra GR NOP
+    /// or wait for vertical blank: retirement is observed by poll_scanout.
+    /// # Safety
+    /// All producer writes are complete; no future references may write this
+    /// scanout until a later acquisition retires its display ownership.
+    pub unsafe fn render_begin_scanout(&mut self,id:u64)->Result<(),Error> {
         if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
         let lease=self.render.as_ref().filter(|r|r.live).and_then(|r|r.scanout.as_ref()).ok_or(HostError::Invalid)?;
         if lease.id!=id || lease.presented {return Err(HostError::Invalid.into());}
@@ -213,17 +226,28 @@ impl RetainedDisplay {
         if self.outputs[0].current==slot || self.outputs[0].pending.is_some() || self.outputs[0].failed {
             return Err(HostError::Denied.into());
         }
-        self.render_completion()?;
         self.control.active(self.copy.device,self.copy.host)?;
-        // Poison before publication, so an uncertain UPDATE cannot be retried.
-        self.render.as_mut().unwrap().scanout.as_mut().unwrap().presented=true;
-        let result=self.primary(|view| {
-            view.submit_flip(slot)?;
-            while !view.poll_commit()? {core::hint::spin_loop();}
-            Ok(view.stamp)
-        });
+        // Mark before publication; failed UPDATE cannot be retried or released.
+        let lease=self.render.as_mut().unwrap().scanout.as_mut().unwrap();
+        lease.presented=true;lease.pending=true;
+        let result=self.primary(|view|view.submit_flip(slot));
+        if result.is_err() {self.control.failed=true;}
+        result
+    }
+    /// One bounded hardware observation. None retains the lease and its GSP
+    /// control interval. Only a completed notifier permits release/reacquisition.
+    pub fn render_poll_scanout(&mut self,id:u64)->Result<Option<u64>,Error> {
+        if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
+        let lease=self.render.as_ref().filter(|r|r.live).and_then(|r|r.scanout.as_ref()).ok_or(HostError::Invalid)?;
+        if lease.id!=id || !lease.pending {return Err(HostError::Invalid.into());}
+        let result=self.primary(|view|Ok(view.poll_commit()?.then_some(view.stamp)));
         match result {
-            Ok(stamp)=>{self.control.finish(self.copy.device,self.copy.host)?;Ok(stamp)},
+            Ok(Some(stamp))=>{
+                self.control.finish(self.copy.device,self.copy.host)?;
+                self.render.as_mut().unwrap().scanout.as_mut().unwrap().pending=false;
+                Ok(Some(stamp))
+            },
+            Ok(None)=>Ok(None),
             Err(error)=>{self.control.failed=true;Err(error)},
         }
     }
@@ -235,6 +259,7 @@ impl RetainedDisplay {
     pub unsafe fn render_free_memory(&mut self,id:u64)->Result<(),Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         if self.render.as_ref().and_then(|r|r.scanout.as_ref()).is_some_and(|s|s.id==id) {
+            if self.render.as_ref().unwrap().scanout.as_ref().unwrap().pending {return Err(HostError::Denied.into());}
             // Revoke only the render mapping. The display keeps physical storage
             // even when this surface is currently being scanned out.
             unsafe {self.render.as_mut().unwrap().channel.detach_vram(id)?;}

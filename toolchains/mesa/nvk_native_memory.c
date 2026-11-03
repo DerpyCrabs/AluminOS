@@ -164,6 +164,26 @@ VkResult aluminos_nvk_present_scanout(struct nvkmd_mem *mem, uint64_t *stamp)
    if (result == VK_ERROR_DEVICE_LOST) d->lost = true;
    return result;
 }
+VkResult aluminos_nvk_begin_scanout(struct nvkmd_mem *mem)
+{
+   struct native_device *d = device(mem->dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (mem->ops != &memory_ops || !memory(mem)->scanout || !d->callbacks.begin_scanout)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result = d->callbacks.begin_scanout(d->owner, memory(mem)->allocation.id);
+   if (result == VK_ERROR_DEVICE_LOST) d->lost = true;
+   return result;
+}
+VkResult aluminos_nvk_poll_scanout(struct nvkmd_mem *mem, uint64_t *stamp)
+{
+   struct native_device *d = device(mem->dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (mem->ops != &memory_ops || !memory(mem)->scanout || !d->callbacks.poll_scanout)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result = d->callbacks.poll_scanout(d->owner, memory(mem)->allocation.id, stamp);
+   if (result == VK_ERROR_DEVICE_LOST) d->lost = true;
+   return result;
+}
 static bool valid_bind(struct nvkmd_dev *dev, struct nvkmd_va *va, uint64_t offset,
                        struct nvkmd_mem *mem, uint64_t at, uint64_t size)
 {

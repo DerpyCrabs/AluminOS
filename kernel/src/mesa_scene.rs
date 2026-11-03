@@ -15,12 +15,13 @@ unsafe extern "C" {
     fn aluminos_nvk_scene_surface(scene:*mut c_void,width:u32,height:u32,format:u32,out:*mut *mut c_void)->i32;
     fn aluminos_nvk_scene_release(scene:*mut c_void,surface:*mut c_void)->i32;
     fn aluminos_nvk_scene_upload(scene:*mut c_void,surface:*mut c_void,pixels:*const u8,bytes:usize,stride:usize,copied:*mut u64)->i32;
-    fn aluminos_nvk_scene_present(scene:*mut c_void,draws:*const Draw,count:u32,stamp:*mut u64)->i32;
+    fn aluminos_nvk_scene_submit(scene:*mut c_void,draws:*const Draw,count:u32)->i32;
+    fn aluminos_nvk_scene_poll(scene:*mut c_void,stamp:*mut u64)->i32;
 }
 fn check(status:i32)->Result<(),i32> {if status==0 {Ok(())}else{Err(status)}}
 struct Texture {native:NonNull<c_void>,width:u32,height:u32,format:PixelFormat,publication:Option<ImagePublication>}
 pub(crate) struct SceneRenderer<'a> {
-    native:NonNull<c_void>,width:u32,height:u32,textures:BTreeMap<DrawId,Texture>,draws:Vec<Draw>,failed:bool,
+    native:NonNull<c_void>,width:u32,height:u32,textures:BTreeMap<DrawId,Texture>,draws:Vec<Draw>,failed:bool,pending:Option<Presented>,
     _owner:PhantomData<&'a mut RetainedDisplay>,
 }
 #[derive(Debug)]
@@ -29,20 +30,40 @@ impl<'a> SceneRenderer<'a> {
     pub(crate) fn new(gpu:&'a mut RetainedDisplay)->Result<Self,i32> {
         let mode=gpu.render_scanout_surface().map_err(status)?;
         let info=gpu.render_info().map_err(status)?;
-        let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout};
+        let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout};
         let mut native=core::ptr::null_mut();
         // SAFETY: C copies ops/info and exclusively borrows gpu until Drop. The
         // lifetime prevents any Rust access or movement of that owner meanwhile.
         check(unsafe {aluminos_nvk_scene_create((gpu as *mut RetainedDisplay).cast(),&ops,&info,&mut native)})?;
         Ok(Self {native:NonNull::new(native).ok_or(-3)?,width:mode.width,height:mode.height,
-            textures:BTreeMap::new(),draws:Vec::new(),failed:false,_owner:PhantomData})
+            textures:BTreeMap::new(),draws:Vec::new(),failed:false,pending:None,_owner:PhantomData})
     }
     pub(crate) fn extent(&self)->(u32,u32) {(self.width,self.height)}
-    pub(crate) fn present(&mut self,scene:&Scene)->Result<Presented,i32> {
+    /// Prepare one frame and publish its flip. Native Vulkan execution remains
+    /// synchronous for now; waiting for scanout retirement is outside this call.
+    pub(crate) fn submit(&mut self,scene:&Scene)->Result<(),i32> {
         if self.failed {return Err(-4);}
-        let result=self.present_inner(scene);
-        if result.is_err() {self.failed=true;}
-        result
+        if self.pending.is_some() {return Err(-13);}
+        match self.present_inner(scene) {
+            Ok(result)=>{self.pending=Some(result);Ok(())},
+            Err(error)=>{self.failed=true;Err(error)},
+        }
+    }
+    pub(crate) fn poll(&mut self)->Result<Option<Presented>,i32> {
+        if self.failed {return Err(-4);}
+        if self.pending.is_none() {return Err(-13);}
+        let mut stamp=0;
+        match unsafe {aluminos_nvk_scene_poll(self.native.as_ptr(),&mut stamp)} {
+            0=>{let mut result=self.pending.take().unwrap();result.stamp=stamp;Ok(Some(result))},
+            1=>Ok(None),
+            error=>{self.failed=true;Err(error)},
+        }
+    }
+    // Qualification convenience only. Production executor must yield between
+    // bounded observations instead of holding browser state across retirement.
+    pub(crate) fn present(&mut self,scene:&Scene)->Result<Presented,i32> {
+        self.submit(scene)?;
+        loop {if let Some(result)=self.poll()? {return Ok(result);} core::hint::spin_loop();}
     }
     fn present_inner(&mut self,scene:&Scene)->Result<Presented,i32> {
         // Keep offscreen publications cached. A window moving out and back in
@@ -104,9 +125,8 @@ impl<'a> SceneRenderer<'a> {
             }
             self.draws.push(native);
         }
-        let mut stamp=0;
-        check(unsafe {aluminos_nvk_scene_present(self.native.as_ptr(),self.draws.as_ptr(),self.draws.len() as u32,&mut stamp)})?;
-        Ok(Presented {stamp,uploaded,textures:self.textures.len(),draws:self.draws.len()})
+        check(unsafe {aluminos_nvk_scene_submit(self.native.as_ptr(),self.draws.as_ptr(),self.draws.len() as u32)})?;
+        Ok(Presented {stamp:0,uploaded,textures:self.textures.len(),draws:self.draws.len()})
     }
 }
 impl Drop for SceneRenderer<'_> {
@@ -147,7 +167,12 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         if step==4 {desktop.remove_window(a).unwrap();desktop.remove_window(b).unwrap();}
         let (result,_) = desktop.compose_pending::<_,aluminos_scene::Error>(|scene,_| {
             CpuRenderer.render_damage(scene,&mut expected,&[Rect{x:0,y:0,width:w,height:h}])?;
-            renderer.present(scene).map_err(|_|aluminos_scene::Error::InvalidFrame)
+            renderer.submit(scene).map_err(|_|aluminos_scene::Error::InvalidFrame)?;
+            assert_eq!(renderer.submit(scene).unwrap_err(),-13,"pending scene must not resubmit");
+            loop {
+                if let Some(result)=renderer.poll().map_err(|_|aluminos_scene::Error::InvalidFrame)? {break Ok(result);}
+                core::hint::spin_loop();
+            }
         }).expect("native desktop GPU frame");
         assert!(result.stamp>last_stamp);last_stamp=result.stamp;total+=result.uploaded;
         if step==1 || step==3 || step==4 {assert_eq!(result.uploaded,0,"geometry must not upload content");}
@@ -159,6 +184,7 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         }
         crate::cxx_guest::output(alloc::format!("AluminOS: MESA desktop frame={step} extent={w}x{h} upload-bytes={} textures={} draws={} pixels=verified stamp={}\n",result.uploaded,result.textures,result.draws,result.stamp).as_bytes());
     }
+    assert_eq!(renderer.poll().unwrap_err(),-13,"scene completion consumed once");
     drop(renderer);
     assert_eq!(gpu.render_vram_capacity().unwrap(),budget,"desktop VRAM restoration");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA desktop frames=5 upload-bytes={total} motion=zero-upload resize=zero-upload close=reclaimed scanout=verified vram-restored=1\n").as_bytes());

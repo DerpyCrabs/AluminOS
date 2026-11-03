@@ -46,11 +46,15 @@ struct aluminos_nvk_memory_ops {
    VkResult (*scanout_info)(void *, struct aluminos_nvk_scanout_info *);
    VkResult (*acquire_scanout)(void *, struct aluminos_nvk_memory *);
    VkResult (*present_scanout)(void *, uint64_t, uint64_t *);
+   VkResult (*begin_scanout)(void *, uint64_t);
+   VkResult (*poll_scanout)(void *, uint64_t, uint64_t *);
 };
 struct nvkmd_mem;
 VkResult aluminos_nvk_scanout_info(struct nvkmd_dev *, struct aluminos_nvk_scanout_info *);
 VkResult aluminos_nvk_acquire_scanout(struct nvkmd_dev *, struct nvkmd_mem **);
 VkResult aluminos_nvk_present_scanout(struct nvkmd_mem *, uint64_t *);
+VkResult aluminos_nvk_begin_scanout(struct nvkmd_mem *);
+VkResult aluminos_nvk_poll_scanout(struct nvkmd_mem *, uint64_t *);
 /* Memory portion of nvkmd only; this does not create a Vulkan physical device. */
 struct nvkmd_dev *aluminos_nvk_memory_device(void *, const struct aluminos_nvk_memory_ops *, const struct aluminos_nvk_render_info *);
 /* Physical description outlives every logical device. The borrowed native

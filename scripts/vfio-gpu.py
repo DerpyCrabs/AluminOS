@@ -574,6 +574,9 @@ def validate_mesa_result(code, serial):
     scanout = 'AluminOS: MESA scanout-import=exclusive alias-retained cancel-recreate=verified flip-retire=verified cpu-map=false'
     if lines.count(scanout) != 1 or lines.index(scanout) > lines.index(identity[0]):
         raise RuntimeError('Missing native scanout import and retirement verification')
+    split = 'AluminOS: MESA scanout-submit=split pending-release=denied completion=once redundant-gr-fence=0'
+    if lines.count(split) != 1 or not lines.index(scanout) < lines.index(split) < lines.index(identity[0]):
+        raise RuntimeError('Missing split scanout ownership verification')
     owner = 'AluminOS: MESA owner-concurrency workers=3 allocations=24 gpu-submissions=24 verified=1'
     if lines.count(owner) != 1 or not lines.index(identity[0]) < lines.index(owner) < lines.index(frontend[0]):
         raise RuntimeError('Missing concurrent native owner verification')

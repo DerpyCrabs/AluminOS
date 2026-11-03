@@ -23,6 +23,8 @@ struct Operations {
     scanout_info:unsafe extern "C" fn(*mut c_void,*mut ScanoutInfo)->i32,
     acquire_scanout:unsafe extern "C" fn(*mut c_void,*mut Memory)->i32,
     present_scanout:unsafe extern "C" fn(*mut c_void,u64,*mut u64)->i32,
+    begin_scanout:unsafe extern "C" fn(*mut c_void,u64)->i32,
+    poll_scanout:unsafe extern "C" fn(*mut c_void,u64,*mut u64)->i32,
 }
 fn status(error:Error)->i32 {
     match error {Error::Host(aluminos_acpi::host::HostError::NoMemory)=>-2,_=>-4}
@@ -79,6 +81,15 @@ unsafe extern "C" fn present_scanout(owner:*mut c_void,id:u64,stamp:*mut u64)->i
     // has completed rendering and excludes further writes until reacquisition.
     match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_present_scanout(id)} {
         Ok(value)=>{unsafe {stamp.write(value);}0},Err(e)=>status(e),
+    }
+}
+unsafe extern "C" fn begin_scanout(owner:*mut c_void,id:u64)->i32 {
+    // SAFETY: Vulkan caller completed producer writes and retains exclusive use.
+    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_begin_scanout(id)} {Ok(())=>0,Err(e)=>status(e)}
+}
+unsafe extern "C" fn poll_scanout(owner:*mut c_void,id:u64,stamp:*mut u64)->i32 {
+    match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_poll_scanout(id)} {
+        Ok(Some(value))=>{unsafe {stamp.write(value);}0},Ok(None)=>1,Err(e)=>status(e),
     }
 }
 unsafe extern "C" fn execute(owner:*mut c_void,execs:*const Execute,count:u32)->i32 {
@@ -139,7 +150,15 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         let (id,_)=gpu.render_acquire_scanout().expect("scanout reacquire for flip");
         // Initialization already cleared both display-owned surfaces. No render
         // producer has written this import; the native completion drains GR.
-        let next=unsafe {gpu.render_present_scanout(id)}.expect("GPU scanout flip completion");
+        assert!(gpu.render_poll_scanout(id).is_err(),"poll before submission");
+        unsafe {gpu.render_begin_scanout(id)}.expect("GPU scanout publication");
+        assert!(unsafe {gpu.render_free_memory(id)}.is_err(),"pending flip retains import");
+        assert!(unsafe {gpu.render_begin_scanout(id)}.is_err(),"cannot resubmit UPDATE");
+        let next=loop {
+            if let Some(stamp)=gpu.render_poll_scanout(id).expect("GPU scanout observation") {break stamp;}
+            core::hint::spin_loop();
+        };
+        assert!(gpu.render_poll_scanout(id).is_err(),"completion consumed once");
         assert!(next>stamp,"hardware presentation timestamp advances");
         assert!(unsafe {gpu.render_present_scanout(id)}.is_err(),"import presents only once");
         unsafe {gpu.render_free_memory(id)}.expect("release active scanout mapping");
@@ -147,7 +166,8 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         stamp=next;
     }
     crate::cxx_guest::output(b"AluminOS: MESA scanout-import=exclusive alias-retained cancel-recreate=verified flip-retire=verified cpu-map=false\n");
-    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout};
+    crate::cxx_guest::output(b"AluminOS: MESA scanout-submit=split pending-release=denied completion=once redundant-gr-fence=0\n");
+    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout};
     let info=gpu.render_info().expect("native GPU topology");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA topology=gsp sm={} tpc={} mp-per-tpc={} warps={} gpc={}\n",
         info.sm,info.tpc_count,info.mp_per_tpc,info.max_warps_per_mp,info.gpc_count).as_bytes());
