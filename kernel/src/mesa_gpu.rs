@@ -111,8 +111,7 @@ unsafe extern "C" fn free_va(owner:*mut c_void,id:u64)->i32 {
     match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_free_view(id)} {Ok(())=>0,Err(e)=>status(e)}
 }
 unsafe extern "C" {
-    fn aluminos_nvk_frontend_qualification(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo)->bool;
-    fn aluminos_nvk_memory_qualification(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo)->bool;
+    fn aluminos_nvk_owned_qualification(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo)->bool;
 }
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     // A display import owns a render mapping, not the physical scanout range.
@@ -161,6 +160,5 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         id.chipset,id.device_id,id.domain,id.bus,id.device,id.function,id.classes[0],id.classes[1],id.classes[2],id.classes[3],id.classes[4],id.classes[5]).as_bytes());
     // SAFETY: both borrows remain live; C destroys all nvkmd objects before it
     // returns, and callbacks cannot unwind through the non-unwind C boundary.
-    assert!(unsafe {aluminos_nvk_memory_qualification((gpu as *mut RetainedDisplay).cast(),&ops,&info)},"native nvkmd memory");
-    assert!(unsafe {aluminos_nvk_frontend_qualification((gpu as *mut RetainedDisplay).cast(),&ops,&info)},"native Vulkan frontend");
+    assert!(unsafe {aluminos_nvk_owned_qualification((gpu as *mut RetainedDisplay).cast(),&ops,&info)},"serialized native Vulkan owner");
 }

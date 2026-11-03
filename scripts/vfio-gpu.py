@@ -574,6 +574,9 @@ def validate_mesa_result(code, serial):
     scanout = 'AluminOS: MESA scanout-import=exclusive alias-retained cancel-recreate=verified flip-retire=verified cpu-map=false'
     if lines.count(scanout) != 1 or lines.index(scanout) > lines.index(identity[0]):
         raise RuntimeError('Missing native scanout import and retirement verification')
+    owner = 'AluminOS: MESA owner-concurrency workers=3 allocations=24 gpu-submissions=24 verified=1'
+    if lines.count(owner) != 1 or not lines.index(identity[0]) < lines.index(owner) < lines.index(frontend[0]):
+        raise RuntimeError('Missing concurrent native owner verification')
     loss = 'AluminOS: MESA context-loss=wait-device-lost,wait-timeout,partial-signal terminal=verified'
     if lines.count(loss) != 1 or not lines.index(identity[0]) < lines.index(loss) < lines.index(frontend[0]):
         raise RuntimeError('Missing terminal native context-loss verification')

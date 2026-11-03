@@ -15,6 +15,14 @@ VkResult aluminos_nvk_present_info(VkDevice, struct aluminos_nvk_scanout_info *)
 VkResult aluminos_nvk_present_acquire(VkDevice, struct aluminos_nvk_scanout *);
 VkResult aluminos_nvk_present(VkDevice, const struct aluminos_nvk_scanout *, uint64_t *);
 void aluminos_nvk_present_release(VkDevice, struct aluminos_nvk_scanout *);
+/* One exclusive borrow of the Rust owner. All instances/physical devices using
+ * this borrow share these callbacks. Destroy only after all callers and Vulkan
+ * objects have finished; the original owner cannot be used during the borrow. */
+struct aluminos_nvk_owner;
+struct aluminos_nvk_owner *aluminos_nvk_owner_create(void *, const struct aluminos_nvk_memory_ops *);
+const struct aluminos_nvk_memory_ops *aluminos_nvk_owner_callbacks(void);
+void aluminos_nvk_owner_destroy(struct aluminos_nvk_owner *);
+bool aluminos_nvk_owned_qualification(void *, const struct aluminos_nvk_memory_ops *, const struct aluminos_nvk_render_info *);
 /* Supplied by the native GPU owner. No implicit device enumeration or fallback. */
 VkResult aluminos_nvk_enumerate(struct vk_instance *instance);
 uint64_t aluminos_nvk_sysmem(struct vk_instance *, bool available);
