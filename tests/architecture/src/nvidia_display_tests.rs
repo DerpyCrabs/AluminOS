@@ -479,9 +479,12 @@ fn nvidia_display_performance_lease_is_bounded_and_only_acknowledged_requests_de
     assert_eq!(Demand::COMMAND,0x20800a9a);
     assert_eq!(Demand::REQUEST,[2,0,0,0,2,0,0,0]);
     let mut demand=Demand::default();
+    assert!(!demand.can_overlap(10));
     assert!(demand.due(10).unwrap());
     assert!(demand.due(20).unwrap()); // failed/unacknowledged request is not cached
     demand.acknowledged(20).unwrap();
+    assert!(demand.can_overlap(2_000_000_019));
+    assert!(!demand.can_overlap(2_000_000_020));
     assert!(!demand.due(1_000_000_019).unwrap());
     assert!(demand.due(1_000_000_020).unwrap());
     assert!(demand.due(5_000_000_000).unwrap()); // expired during idle

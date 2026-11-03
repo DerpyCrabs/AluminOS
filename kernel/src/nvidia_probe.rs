@@ -927,7 +927,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                 backing.extend(logs);
                 return Ok(Started::Display(RetainedDisplay {copy,outputs:retained_outputs,
                     notifier:display_notifier,notify_context,_core:display_commands,
-                    control:RetainedControl {queues,client,subdevice:subdevice_handle,sequence,tx:tx_head,rx:tail,demand:Default::default(),failed:false},
+                    control:RetainedControl {queues,client,subdevice:subdevice_handle,sequence,tx:tx_head,rx:tail,demand:Default::default(),pending:None,failed:false},
                     _backing:backing,_rm_state:(device_handle,engine_handle,display_handle,vaspace_handle),
                     _vram:scanout_pool,_aliases:scanout_vram,_rasters:rasters,_routes:routes}));
             }
@@ -1416,7 +1416,14 @@ fn queue_exchange(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::
 #[cfg(not(test))]
 fn queue_exchange_events(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
     queues:&mut crate::dma::DeviceBuffer<'_, '_, '_, '_>,tx:&mut u32,rx:&mut u32,
-    request:&[u8;4096],mut faults:Option<&mut u32>)->Result<[u8;4096],Error> {
+    request:&[u8;4096],faults:Option<&mut u32>)->Result<[u8;4096],Error> {
+    queue_submit(device,host,queues,tx,*rx,request)?;
+    queue_receive(device,host,queues,*tx,rx,aluminos_acpi::host::Host::now_ns(host),faults)
+}
+#[cfg(not(test))]
+fn queue_submit(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
+    queues:&mut crate::dma::DeviceBuffer<'_, '_, '_, '_>,tx:&mut u32,rx:u32,
+    request:&[u8;4096])->Result<(),Error> {
     use aluminos_acpi::host::HostError;
     use crate::nvidia_gsp_init as wire;
     let mut core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
@@ -1430,10 +1437,22 @@ fn queue_exchange_events(device:&crate::pci_device::Device<'_>,host:&crate::acpi
     wire::write_packet(request,|at,word|unsafe {queues.write_u16(offset+at,word)})
         .map_err(|e|match e {wire::TransferError::Wire(e)=>Error::GspInit(e),
             wire::TransferError::Access(_)=>HostError::Denied.into()})?;
-    queues.before_doorbell();core.bar.write32(0xc84,*rx)?;
+    queues.before_doorbell();core.bar.write32(0xc84,rx)?;
     *tx=tx.wrapping_add(1);core.bar.write32(0xc00,*tx)?;
-    let start=aluminos_acpi::host::Host::now_ns(host);let mut previous=start;
+    Ok(())
+}
+#[cfg(not(test))]
+fn queue_receive(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
+    queues:&mut crate::dma::DeviceBuffer<'_, '_, '_, '_>,tx:u32,rx:&mut u32,
+    start:u64,mut faults:Option<&mut u32>)->Result<[u8;4096],Error> {
+    use aluminos_acpi::host::HostError;
+    use crate::nvidia_gsp_init as wire;
+    let mut core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
+    let mut previous=start;
     for _ in 0..10_000_000 {
+        let now=aluminos_acpi::host::Host::now_ns(host);
+        if now<previous {return Err(HostError::Internal.into());}previous=now;
+        if now-start>=5_000_000_000 {break;}
         let head=core.bar.read32(0xc80)?;
         if wire::occupied(head,*rx).map_err(Error::GspInit)?!=0 {
             let offset=wire::STATUS+4096+(*rx%wire::SLOTS) as usize*4096;
@@ -1449,16 +1468,13 @@ fn queue_exchange_events(device:&crate::pci_device::Device<'_>,host:&crate::acpi
                 *events+=1;
             } else {return Ok(reply);}
         }
-        let now=aluminos_acpi::host::Host::now_ns(host);
-        if now<previous {return Err(HostError::Internal.into());}previous=now;
-        if now-start>=5_000_000_000 {break;}
         core::hint::spin_loop();
     }
     let mut registers=[0;8];
     for (value,offset) in registers.iter_mut().zip([0xc00,0xc04,0xc80,0xc84,0x40,0x44,0x100,0x80]) {
         *value=core.bar.read32(offset)?;
     }
-    Err(Error::RmTimeout {tx:*tx,rx:*rx,registers})
+    Err(Error::RmTimeout {tx,rx:*rx,registers})
 }
 
 #[cfg(not(test))]
@@ -2100,25 +2116,48 @@ impl RetainedCopy {
 #[cfg(not(test))]
 struct RetainedControl {
     queues:RetainedBuffer,client:u32,subdevice:u32,sequence:u32,tx:u32,rx:u32,
-    demand:crate::nvidia_display::PerformanceDemand,failed:bool,
+    demand:crate::nvidia_display::PerformanceDemand,pending:Option<PendingPerformance>,failed:bool,
 }
+#[cfg(not(test))]
+struct PendingPerformance {request:[u8;4096],started:u64}
 #[cfg(not(test))]
 impl RetainedControl {
     fn active(&mut self,device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost)->Result<(),Error> {
         use aluminos_acpi::host::{Host,HostError};
-        if self.failed {return Err(HostError::Denied.into());}
+        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
         let now=host.now_ns();
         if !self.demand.due(now).map_err(Error::DisplayCaps)? {return Ok(());}
+        let overlap=self.demand.can_overlap(now);
         self.failed=true;
         let request=crate::nvidia_gsp_init::rm_control(self.sequence,self.client,self.subdevice,
             crate::nvidia_display::PerformanceDemand::COMMAND,&crate::nvidia_display::PerformanceDemand::REQUEST).map_err(Error::GspInit)?;
-        let reply=queue_exchange(device,host,&mut self.queues,&mut self.tx,&mut self.rx,&request)?;
-        check_rm_reply(&reply,&request)?;
-        self.sequence=self.sequence.checked_add(1).ok_or(HostError::Invalid)?;
-        self.demand.acknowledged(now).map_err(Error::DisplayCaps)?;
+        self.pending=Some(PendingPerformance{request,started:now});
+        queue_submit(device,host,&mut self.queues,&mut self.tx,self.rx,&self.pending.as_ref().unwrap().request)?;
         self.failed=false;
+        // Cold/expired demand must be acknowledged before uploading. Renewal
+        // of a still-live lease may execute while the owned frame progresses.
+        if !overlap {self.finish(device,host)?;}
+        Ok(())
+    }
+    fn finish(&mut self,device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost)->Result<(),Error> {
+        use aluminos_acpi::host::{Host,HostError};
+        if self.failed {return Err(HostError::Denied.into());}
+        let Some(pending)=self.pending.as_ref() else {return Ok(());};
+        self.failed=true;
+        let wait_start=host.now_ns();
+        let reply=queue_receive(device,host,&mut self.queues,self.tx,&mut self.rx,pending.started,None)?;
+        check_rm_reply(&reply,&pending.request)?;
+        let sequence=self.sequence.checked_add(1).ok_or(HostError::Invalid)?;
+        self.demand.acknowledged(pending.started).map_err(Error::DisplayCaps)?;
         #[cfg(feature="test-browser")]
-        crate::ux_trace::record(host.now_ns(),34,0,0,host.now_ns()-now);
+        {
+            let now=host.now_ns();
+            crate::ux_trace::record(now,34,0,0,now-pending.started);
+            crate::ux_trace::record(now,39,0,0,now-wait_start);
+        }
+        #[cfg(not(feature="test-browser"))]
+        let _=wait_start;
+        self.sequence=sequence;self.pending=None;self.failed=false;
         Ok(())
     }
 }
@@ -2163,11 +2202,14 @@ impl aluminos_display::Display for RetainedDisplay {
     fn cache_policy(&self)->aluminos_display::CachePolicy {aluminos_display::CachePolicy::WriteBack}
     fn present(&mut self,frame:&aluminos_scene::Frame)->Result<(),aluminos_display::Error> {
         self.control.active(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)?;
-        self.primary(|view|aluminos_display::Display::present(view,frame))
+        self.primary(|view|aluminos_display::Display::present(view,frame))?;
+        self.control.finish(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)
     }
     fn present_image(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
         ->Result<aluminos_display::Presentation,aluminos_display::Error> {
         if !damage.is_empty() {self.control.active(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)?;}
-        self.primary(|view|aluminos_display::Display::present_image(view,image,damage))
+        let result=self.primary(|view|aluminos_display::Display::present_image(view,image,damage))?;
+        self.control.finish(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)?;
+        Ok(result)
     }
 }

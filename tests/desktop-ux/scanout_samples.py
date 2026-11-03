@@ -53,7 +53,8 @@ def summarize(events):
                                     gpu_delta_ticks=distribution(gpu_deltas),missing_frames=missing)
     return {'scope':'Observed CPU path and raw GPU timestamps; does not establish continuous load, refresh rate or input latency.',
             'outputs':outputs,'frames':frames,'incomplete':incomplete,
-            'performance_lease_ns':distribution([r['detail'] for r in events if r['kind']=='performance-lease'])}
+            'performance_lease_ns':distribution([r['detail'] for r in events if r['kind']=='performance-lease']),
+            'performance_wait_ns':distribution([r['detail'] for r in events if r['kind']=='performance-wait'])}
 
 
 def source_descriptor(events):

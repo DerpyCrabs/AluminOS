@@ -786,3 +786,40 @@ The native retained regression also passed both cycles in `mind/run.dFhGuXxn`:
 Reproduce with `scripts/remote.sh run --target x86_64 --case nvidia-retained
 --timeout 300`. This validates the changed queue transport through native
 initialization and retained use, not asynchronous RPC or orderly shutdown.
+
+Performance renewal now separates command publication from reply collection.
+An already acknowledged, unexpired lease permits staging/upload/presentation
+while GSP processes the renewal; the reply is validated before returning the
+presentation call. Cold or expired demand still waits before uploading.
+The retained controller owns the pending request and queue, rejects another
+request until completion, advances the sequence/lease only after a valid
+acknowledgement, and retains backing with a poisoned controller on RPC error.
+Queue receive keeps a deadline measured from the original request start.
+
+Trace kind 34 now measures request lifetime through observed acknowledgement,
+which can include useful frame work; kind 39 separately measures the blocking
+reply collection. These quantities must not be confused. Executable tests
+compile the production control methods against injected queue operations,
+covering cold/expired acknowledgement, overlapping renewal, duplicate-request
+rejection, and unrecoverable send/receive/reply failures. The firmware lease
+remains two seconds, with no renewal during idle.
+
+Build `spark-2/run.fMIfwztJ` and host checks `mind/run.TdDj91N7` passed.
+The two UI cycles in `mind/run.RvRmOsDy` have complete traces and 31 requests
+per cycle with a staged frame inside the request lifetime. Their blocking
+reply-collection medians were 5.62/5.73 us; maxima were 9.51/973.78 us.
+Cold/non-overlapped requests still reached 10.57 ms. The measured movement
+intervals contained 1689/1514 presentations; p95/p99/max remained 33.33 ms,
+so this is not evidence of improved FPS or achievement of the goal. Host
+input pacing missed 9/16 periods. Source capture was inspected and retains
+the known page-rendering issue. Classification and raw observations remain
+in the run archive. Both native retained cycles passed in `mind/run.s44G18iv`,
+with 1026 verified CE readbacks each. Reproduction commands are unchanged.
+
+The VFIO harness currently leaves CPU placement unrestricted. A read-only
+host inventory found heterogeneous maximum CPU frequencies (5.1/4.4/2.5 GHz)
+and the powersave governor. Raw inventory is retained under
+`target/a2000-research/mind-cpu-{topology,governor}-overlap.*`. This does not
+identify the actual core/frequency of past samples; cross-run FPS differences
+cannot be attributed solely to driver changes. Controlled owned-QEMU thread
+placement and recorded affinity are needed for subsequent comparisons.

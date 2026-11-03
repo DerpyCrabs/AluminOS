@@ -474,7 +474,7 @@ impl Surface {
 /// Active presentation requests a bounded firmware performance lease. No clock
 /// values or thermal/power limits are programmed. R615 MIT ctrl2080internal.h.
 #[derive(Default)]
-pub struct PerformanceDemand {renew_at:Option<u64>,last:Option<u64>}
+pub struct PerformanceDemand {renew_at:Option<u64>,expires_at:Option<u64>,last:Option<u64>}
 impl PerformanceDemand {
     pub const COMMAND:u32=0x20800a9a;
     pub const REQUEST:[u8;8]=[2,0,0,0,2,0,0,0]; // BOOST_TO_MAX, two seconds
@@ -483,10 +483,15 @@ impl PerformanceDemand {
         self.last=Some(now);
         Ok(self.renew_at.is_none_or(|at|now>=at))
     }
+    pub fn can_overlap(&self,now:u64)->bool {
+        self.expires_at.is_some_and(|expires|now<expires)
+    }
     /// Call only after successful firmware acknowledgement. Renew halfway
     /// through the lease; no presentation means no renewal and natural expiry.
     pub fn acknowledged(&mut self,requested_at:u64)->Result<(),Error> {
-        self.renew_at=Some(requested_at.checked_add(1_000_000_000).ok_or(Error::Clock)?);
+        let expires=requested_at.checked_add(2_000_000_000).ok_or(Error::Clock)?;
+        self.renew_at=Some(requested_at+1_000_000_000);
+        self.expires_at=Some(expires);
         Ok(())
     }
 }

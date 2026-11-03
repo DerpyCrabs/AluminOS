@@ -32,11 +32,13 @@ class Samples(unittest.TestCase):
 
     def test_copy_and_firmware_costs_are_separate_from_clock_timestamps(self):
         rows=self.frame()+[dict(kind='copy-fence-ns',view=0,operation=1,guest_ns=140,detail=17),
+                           dict(kind='performance-wait',view=0,operation=0,guest_ns=99,detail=3),
                            dict(kind='performance-lease',view=0,operation=0,guest_ns=99,detail=20)]
         result=summarize(rows)
         self.assertEqual(result['outputs']['0']['copy_phases_ns']['copy-fence-ns']['max'],17)
         self.assertEqual(result['performance_lease_ns']['max'],20)
-        with self.assertRaises(ValueError):summarize(rows+[rows[-2]])
+        self.assertEqual(result['performance_wait_ns']['max'],3)
+        with self.assertRaises(ValueError):summarize(rows+[rows[-3]])
 
     def test_clock_regression_rejected_and_percentiles_keep_outliers(self):
         with self.assertRaises(ValueError):summarize(self.frame()+self.frame(2,200,998))

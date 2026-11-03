@@ -33,6 +33,14 @@ class Ring(unittest.TestCase):
         self.assertEqual([r['kind'] for r in rows],['copy-queue-ns','copy-fence-ns','copy-drain-ns','copy-verify-ns','performance-lease'])
         self.assertEqual([r['detail'] for r in rows],list(range(900,905)))
 
+    def test_firmware_wait_is_distinct_from_overlapped_request_lifetime(self):
+        data=self.image(2)
+        for i,(kind,duration) in enumerate([(34,16000000),(39,12000)]):
+            struct.pack_into('<7Q',data,48+i*56,i+1,900,kind,0,0,duration,i+1)
+        rows=trace.decode(data)['events']
+        self.assertEqual([(r['kind'],r['detail']) for r in rows],
+                         [('performance-lease',16000000),('performance-wait',12000)])
+
     def test_wrap_never_accepts_old_slot_or_wrong_abi(self):
         data=self.image(4097)
         struct.pack_into('<7Q',data,48,1,900,9,4,22,0,1)
