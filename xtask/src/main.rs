@@ -1407,7 +1407,8 @@ fn run() -> Result<()> {
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_fwsec_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_vbios_tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_firmware_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_probe_tests"]).current_dir(&root))
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_probe_tests"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "toolchains/mesa/check_rust.py", "--work", "target/mesa"]).current_dir(&root))
     } else if action=="test" && selected_case==Some(ImageCase::Browser) {
         browser_host_checks(&root)
     } else if action=="test" && selected_case==Some(ImageCase::Text) && target=="x86_64" {

@@ -1311,3 +1311,16 @@ and `outcome.json`, using the native reproduction command above. Raw data:
 Failed experiments remain in `target/nvk-port/` and their linked remote reports.
 This verifies engine submission and context ownership, not shader dispatch,
 Vulkan rendering, resource sharing, or GPU image presentation through NVK.
+
+Mesa's initial Rust portability layer is built by the normal NVIDIA host-check
+path (`scripts/remote.sh host-test --target x86_64 --case nvidia`). The source
+archive is SHA256-pinned in `toolchains/mesa/sources.json`; generated copies,
+upstream notices, per-file source hashes and the target rlib stay in the runner's
+ignored `target/mesa/rust-core/`. Adaptation is limited to explicit core/alloc
+imports; unhandled `std` services are rejected instead of silently stubbed.
+Seven upstream modules (bitview, bitset, as_slice, depth_first_search,
+lower_bounded, smallvec, vec_pair) now compile for `x86_64-unknown-none` without
+`std`. In `mind/run.0aMfvGLE`, 23 upstream tests plus a cross-word GPU bitfield
+regression passed, as did four preparation/adaptation tests and the existing
+NVIDIA host suite. This is compiler-library portability only: full NAK/NIR,
+its runtime services, the native nvkmd backend and Vulkan rendering remain.
