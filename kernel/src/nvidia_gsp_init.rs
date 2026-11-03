@@ -390,11 +390,26 @@ pub fn rm_control(sequence:u32,client:u32,object:u32,command:u32,params:&[u8])->
     rm_request(76,sequence,&payload[..40+params.len()])
 }
 
+/// RM engine selection, independent of the method class bound to a subchannel.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ChannelEngine { Graphics, Copy2 }
+impl ChannelEngine {
+    pub const fn rm_type(self)->u32 {match self {Self::Graphics=>1,Self::Copy2=>11}}
+}
+
 /// R615 public channel allocation parameters (376 bytes, eight subdevices).
 /// One idle COPY2 channel, with owned VRAM instance/USERD and coherent RAM
 /// GPFIFO and method-save backing. RAMFC aliases the instance's first 512 B.
 pub fn rm_channel(sequence:u32,client:u32,group:u32,channel:u32,context:u32,
     instance:u64,userd:u64,methods:u64,method_bytes:usize)->Result<[u8;PAGE]> {
+    rm_engine_channel(sequence,client,group,channel,context,ChannelEngine::Copy2,
+        instance,userd,methods,method_bytes)
+}
+
+/// Graphics and compute share the GR engine; their objects select the method
+/// class. Backing must stay owned until RM has freed the channel.
+pub fn rm_engine_channel(sequence:u32,client:u32,group:u32,channel:u32,context:u32,
+    engine:ChannelEngine,instance:u64,userd:u64,methods:u64,method_bytes:usize)->Result<[u8;PAGE]> {
     address(instance,PAGE)?;address(userd,PAGE)?;address(methods,method_bytes)?;
     if instance+PAGE as u64>1<<37 || userd+PAGE as u64>1<<37
         || instance==userd || method_bytes>1<<20 {
@@ -404,7 +419,7 @@ pub fn rm_channel(sequence:u32,client:u32,group:u32,channel:u32,context:u32,
     put64(&mut p,8,0x220000); // GPU VA of our 512-entry ring
     put32(&mut p,16,512);
     put32(&mut p,20,(1<<21)|(1<<8)|(1<<5)|(1<<7)); // owned ChID 1, kernel channel, deny physical CE
-    put32(&mut p,24,context);put32(&mut p,136,11);put32(&mut p,144,1);
+    put32(&mut p,24,context);put32(&mut p,136,engine.rm_type());put32(&mut p,144,1);
     put32(&mut p,252,0x16); // kernel-owned channel; both notifier types explicitly NONE
     for (offset,base,size,space,cache) in [(152,instance,4096,2,1),(200,instance,512,2,1),
         (176,userd,512,2,1),(224,methods,method_bytes as u64,1,0)] {
@@ -506,4 +521,72 @@ pub fn read_packet<E>(mut read:impl FnMut(usize)->core::result::Result<u16,E>)
     let words=packet_words(&packet).map_err(TransferError::Wire)?;
     for i in 4..words {packet[i*2..i*2+2].copy_from_slice(&read(i*2).map_err(TransferError::Access)?.to_le_bytes());}
     Ok(packet)
+}
+
+/// Bounded multi-record control RPC. Each record is independently framed;
+/// continuation function 71 carries only the following payload bytes. This is
+/// firmware transport, not a public AluminOS interface.
+pub const CONTROL_MAX_PARAMETERS:usize=16384;
+const RPC_PAYLOAD:usize=PAGE-56;
+pub fn control_records(parameter_bytes:usize)->Result<usize> {
+    if parameter_bytes>CONTROL_MAX_PARAMETERS {return Err(Error::Bounds);}
+    Ok((40+parameter_bytes).div_ceil(RPC_PAYLOAD))
+}
+pub fn control_record(sequence:u32,client:u32,object:u32,command:u32,
+    parameters:&[u8],index:usize)->Result<[u8;PAGE]> {
+    let count=control_records(parameters.len())?;
+    if index>=count || sequence==0 || sequence.checked_add(count as u32).is_none() {
+        return Err(Error::Sequence);
+    }
+    let offset=index*RPC_PAYLOAD;
+    let bytes=(40+parameters.len()-offset).min(RPC_PAYLOAD);
+    let mut payload=[0;RPC_PAYLOAD];
+    if index==0 {
+        for (at,value) in [(0,client),(4,object),(8,command),(16,parameters.len() as u32)] {
+            put32(&mut payload,at,value);
+        }
+        payload[40..bytes].copy_from_slice(&parameters[..bytes-40]);
+    } else {payload[..bytes].copy_from_slice(&parameters[offset-40..offset-40+bytes]);}
+    let mut record=rm_request(if index==0 {76}else{71},sequence+index as u32,&payload[..bytes])?;
+    if index!=0 {put32(&mut record,40,0);put32(&mut record,44,0);}
+    Ok(record)
+}
+
+/// Assemble only the exact response to one outstanding control. An invalid
+/// record poisons the exchange; partial output is never a successful result.
+pub struct ControlReply {
+    sequence:u32,identity:[u32;3],parameters:usize,index:usize,received:usize,terminal:bool,
+}
+#[derive(Debug,PartialEq,Eq)]
+pub enum ControlProgress {More,Complete,Rejected(u32)}
+impl ControlReply {
+    pub fn new(sequence:u32,client:u32,object:u32,command:u32,parameters:usize)->Result<Self> {
+        let count=control_records(parameters)?;
+        if sequence==0 || sequence.checked_add(count as u32).is_none() {return Err(Error::Sequence);}
+        Ok(Self {sequence,identity:[client,object,command],parameters,index:0,received:0,terminal:false})
+    }
+    pub fn accept(&mut self,packet:&[u8],output:&mut [u8])->Result<ControlProgress> {
+        if self.terminal {return Err(Error::Sequence);}
+        self.terminal=true;
+        if output.len()!=self.parameters {return Err(Error::Bounds);}
+        let response=rm_response(packet,if self.index==0 {76}else{71},self.sequence+self.index as u32)?;
+        if response.status!=0 {return Ok(ControlProgress::Rejected(response.status));}
+        let mut payload=response.payload;
+        if self.index==0 {
+            if payload.len()<40 {return Err(Error::Bounds);}
+            for (i,value) in self.identity.iter().enumerate() {
+                if read32(payload,i*4)!=*value {return Err(Error::Packet);}
+            }
+            if read32(payload,16) as usize!=self.parameters {return Err(Error::Bounds);}
+            let status=read32(payload,12);
+            if status!=0 {return Ok(ControlProgress::Rejected(status));}
+            payload=&payload[40..];
+        }
+        let expected=(self.parameters-self.received).min(if self.index==0 {RPC_PAYLOAD-40}else{RPC_PAYLOAD});
+        if payload.len()!=expected {return Err(Error::Bounds);}
+        output[self.received..self.received+expected].copy_from_slice(payload);
+        self.received+=expected;self.index+=1;
+        if self.received==self.parameters {Ok(ControlProgress::Complete)}
+        else {self.terminal=false;Ok(ControlProgress::More)}
+    }
 }

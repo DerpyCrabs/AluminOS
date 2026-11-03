@@ -519,3 +519,52 @@ fn nvidia_display_vector_accepts_firmware_shared_stall_subtree() {
     }
     assert!(init::display_interrupt_vector(&b[..2111]).is_err());
 }
+
+#[test]
+fn nvidia_graphics_channel_selects_gr_without_changing_owned_backing() {
+    let copy=init::rm_channel(19,1,2,3,4,0x10000,0x30000,0x40000,8192).unwrap();
+    let mut graphics=init::rm_engine_channel(19,1,2,3,4,init::ChannelEngine::Graphics,
+        0x10000,0x30000,0x40000,8192).unwrap();
+    assert_eq!(u32::from_le_bytes(graphics[224..228].try_into().unwrap()),1);
+    graphics[224..228].copy_from_slice(&11u32.to_le_bytes());
+    assert_eq!(graphics,copy);
+}
+
+#[test]
+fn nvidia_control_continuations_round_trip_boundaries_and_reject_bad_records() {
+    for size in [0,1,4000,4001,5136,init::CONTROL_MAX_PARAMETERS] {
+        let params:Vec<u8>=(0..size).map(|i|(i*37) as u8).collect();
+        let count=init::control_records(size).unwrap();
+        let mut output=vec![0;size];
+        let mut reply=init::ControlReply::new(70,1,2,0x20801219,size).unwrap();
+        for i in 0..count {
+            let mut record=init::control_record(70,1,2,0x20801219,&params,i).unwrap();
+            if count==1 {assert_eq!(record,init::rm_control(70,1,2,0x20801219,&params).unwrap());}
+            assert_eq!(u32::from_le_bytes(record[36..40].try_into().unwrap()),if i==0 {76}else{71});
+            w(&mut record,40,0);
+            assert_eq!(reply.accept(&record,&mut output).unwrap(),
+                if i+1==count {init::ControlProgress::Complete}else{init::ControlProgress::More});
+        }
+        assert_eq!(output,params);
+        assert!(reply.accept(&[0;4096],&mut output).is_err());
+        assert!(init::control_record(70,1,2,3,&params,count).is_err());
+    }
+    let params=vec![0xab;5136];
+    let mut first=init::control_record(70,1,2,3,&params,0).unwrap();w(&mut first,40,0);
+    let second=init::control_record(70,1,2,3,&params,1).unwrap();
+    for offset in [0,4,12,16,24,28,32,36,48,52] {
+        let mut output=vec![0;params.len()];
+        let mut reply=init::ControlReply::new(70,1,2,3,params.len()).unwrap();
+        assert_eq!(reply.accept(&first,&mut output).unwrap(),init::ControlProgress::More);
+        let before=output.clone();let mut bad=second;bad[offset]^=1;
+        assert!(reply.accept(&bad,&mut output).is_err(),"offset {offset}");
+        assert_eq!(output,before);
+        assert!(reply.accept(&second,&mut output).is_err(),"invalid exchange must stay terminal");
+    }
+    let mut reply=init::ControlReply::new(70,1,2,3,params.len()).unwrap();
+    let mut output=vec![0;params.len()];w(&mut first,68,0x22);
+    assert_eq!(reply.accept(&first,&mut output).unwrap(),init::ControlProgress::Rejected(0x22));
+    assert_eq!(output,vec![0;params.len()]);
+    assert!(init::control_records(init::CONTROL_MAX_PARAMETERS+1).is_err());
+    assert!(init::ControlReply::new(u32::MAX,1,2,3,0).is_err());
+}

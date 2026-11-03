@@ -1,0 +1,64 @@
+//! Original GR completion packets from NVIDIA MIT R615 class definitions.
+//! These exercise native submission, not shader compilation or rendering.
+#![forbid(unsafe_code)]
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Class { Graphics, Compute }
+impl Class {
+    pub const fn id(self)->u32 {match self {Self::Graphics=>0xc797,Self::Compute=>0xc7c0}}
+}
+#[derive(Debug,PartialEq,Eq)]
+pub enum Error {Class,Address}
+fn header(method:u32,count:u32)->u32 {(1<<29)|(count<<16)|(method>>2)}
+
+pub struct Packet {words:[u32;8],len:usize}
+impl Packet {pub fn words(&self)->&[u32] {&self.words[..self.len]}}
+/// Bind a queried object and release a single, system-visible 32-bit semaphore.
+/// Use NVK's engine subchannels: graphics 0, compute 1.
+/// GR semaphore addresses have only eight upper bits (unlike CE's seventeen).
+pub fn release(class:Class,class_engine:u32,address:u64,value:u32)->Result<Packet,Error> {
+    if class_engine&0xffff!=class.id() || class_engine>>16>=31 {return Err(Error::Class);}
+    if address==0 || address&3!=0 || address.checked_add(4).is_none_or(|end|end>1<<40) {
+        return Err(Error::Address);
+    }
+    Ok(Packet {len:match class {Class::Graphics=>7,Class::Compute=>8},words:match class {
+        Class::Graphics=>[header(0,1),class_engine,header(0x1b00,4),
+            (address>>32) as u32,address as u32,value,
+            (1<<28)|(15<<12)|(1<<4),0], // one word, preceding writes, system flush
+        Class::Compute=>[header(0,1)|(1<<13),class_engine,header(0x158,5)|(1<<13),
+            value,0,address as u32,(address>>32) as u32,1<<3], // release, one word, system flush
+    }})
+}
+
+/// R615 STATIC_GR_GET_CONTEXT_BUFFERS_INFO: 8 engines, 26 size/alignment pairs.
+/// Selected engine must match the channel's RM engine, independently of class.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Requirement {pub size:u64,pub alignment:u64,pub allocation:u64}
+pub fn requirement(info:&[u8],engine:usize,property:usize)->Result<Option<Requirement>,Error> {
+    if info.len()!=1664 || engine>=8 || property>=26 {return Err(Error::Address);}
+    let offset=(engine*26+property)*8;
+    let size=u32::from_le_bytes(info[offset..offset+4].try_into().unwrap()) as u64;
+    if size==0 {return Ok(None);}
+    let alignment=u32::from_le_bytes(info[offset+4..offset+8].try_into().unwrap()) as u64;
+    if !alignment.is_power_of_two() || alignment>1<<32 || size>128<<20 {return Err(Error::Address);}
+    Ok(Some(Requirement {size,alignment:alignment.max(4096),allocation:(size+4095)&!4095}))
+}
+
+/// Describe owned coherent RAM, with GPU caching disabled. Ownership must be
+/// retained separately; an encoded numeric address alone is not a capability.
+pub fn promote_entry(id:u16,physical:u64,virtual_address:u64,requirement:Requirement,
+    initialize:bool)->Result<[u8;32],Error> {
+    let r=requirement;
+    if id>12 || r.size==0 || r.allocation!=r.size.checked_add(4095).ok_or(Error::Address)?&!4095
+        || !r.alignment.is_power_of_two() || r.alignment<4096
+        || physical==0 || virtual_address==0 || (physical|virtual_address)&(r.alignment-1)!=0
+        || physical.checked_add(r.allocation).is_none_or(|end|end>1<<40)
+        || virtual_address.checked_add(r.allocation).is_none_or(|end|end>1<<40) {return Err(Error::Address);}
+    let mut out=[0u8;32];
+    out[..8].copy_from_slice(&physical.to_le_bytes());
+    out[8..16].copy_from_slice(&virtual_address.to_le_bytes());
+    out[16..24].copy_from_slice(&r.size.to_le_bytes());
+    out[24..28].copy_from_slice(&5u32.to_le_bytes());
+    out[28..30].copy_from_slice(&id.to_le_bytes());out[30]=u8::from(initialize);
+    Ok(out)
+}

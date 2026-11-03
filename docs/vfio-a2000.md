@@ -1293,3 +1293,21 @@ passed in `mind/run.IKsZtSu0`, including copy/readback, fault recovery and unloa
 Reproduce: `scripts/remote.sh run --target x86_64 --case nvidia --timeout 120`.
 Raw evidence: `target/remote-evidence/mind/run.IKsZtSu0/logs/run-1793691969725194032-232847/`.
 This is GPU backend progress, not yet NVK execution or Vulkan rendering.
+
+
+Native GR submission now allocates coherent context storage from firmware-reported
+sizes/alignment, maps it into the owned VA space, and initializes/promotes it via
+GSP. Root replacement occurs with no live channels and explicitly invalidates
+translations. Both C797 graphics (subchannel 0) and C7C0 compute (subchannel 1)
+release a system-visible semaphore; data/guard checks and teardown are required.
+Context storage and page tables remain owned until final firmware unload/FLR.
+The bounded control transport also supports continuation records, covered by
+malformed/sequence/length tests; its multi-record success path is not yet hardware
+validated (the context-size query used here is a single record).
+
+Both full hardware cycles passed in `mind/run.dcHnIoHb`, including host validators
+and `outcome.json`, using the native reproduction command above. Raw data:
+`target/remote-evidence/mind/run.dcHnIoHb/logs/run-1793694515721388541-238980/`.
+Failed experiments remain in `target/nvk-port/` and their linked remote reports.
+This verifies engine submission and context ownership, not shader dispatch,
+Vulkan rendering, resource sharing, or GPU image presentation through NVK.
