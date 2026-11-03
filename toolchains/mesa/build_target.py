@@ -16,6 +16,7 @@ from prepare import prepare
 from target_bindings import run as build_bindings
 from target_nak_c import run as build_nak_c
 from target_nak_bindings import run as build_nak_bindings
+from target_nak_rust import run as build_nak_rust
 
 
 def verify_machines(output, count):
@@ -122,6 +123,7 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
     build_bindings(work, sdk, env)
     build_nak_c(work, sdk, env)
     build_nak_bindings(work, env)
+    build_nak_rust(work, env)
     report = {}
     for relative, required in [
             ('src/compiler/nir/libnir.a', ['nir_shader_create', 'nir_opt_dce', 'nir_opt_algebraic']),

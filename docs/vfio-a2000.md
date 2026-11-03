@@ -1426,3 +1426,19 @@ are excluded. The bindings crate builds with the native JSON target.
 regressions passed. The subsequent incremental-build-log isolation check is
 recorded in `target/nvk-port/mesa-target-nak-final.log`. Rust NAK's remaining
 target dependencies and runtime hooks still need integration before guest use.
+
+The full SM75+ Rust NAK compiler now cross-compiles with the native AluminOS
+JSON target and native NIR/NAK bindings. Class/QMD/SPH descriptions and latency
+tables come from the pinned upstream generators. Proc macros build for the ARM
+build host; production hash collections and compiler modules use core/alloc.
+The shared source adaptation still passes all 13 host NAK/runtime tests in
+`mind/run.Wbn8AVbR`.
+
+`spark-2/run.8n9KTUDW` passed the target build and verified exported
+`nak_compiler_create`, `nak_compile_shader` and `nak_fill_qmd` definitions.
+Cargo's machine-readable artifact messages determine the actual rlib path;
+no assumption is made about Cargo's artifact directory layout. The artifact
+receipt, symbol list and raw build events remain in `target/mesa/target-nak-rust/`.
+The library still requires native allocator/log/unwind integration and linking
+with the remaining C utility closure before guest shader compilation or GPU
+execution can be claimed.

@@ -65,10 +65,7 @@ pub extern "C" fn aluminos_nak_configure_debug(flags: u32) -> bool { DEBUG.confi
     return source + '\n'
 
 
-def run(work):
-    source = work / 'host-source/src/nouveau/compiler/nak'
-    build = work / 'nak-host-build'
-    out = work / 'nak-no-std-host'
+def prepare_nak(source, out):
     out.mkdir(exist_ok=True)
     here = Path(__file__).resolve().parent
     prelude = '#[allow(unused_imports)] use alloc::{boxed::Box, string::{String, ToString}, vec::Vec};\n'
@@ -93,6 +90,14 @@ def run(work):
     for dest, original in [('runtime', 'nak_runtime'), ('runtime_host', 'nak_runtime_host'),
                            ('runtime_tests', 'nak_runtime_tests')]:
         shutil.copyfile(here / (original + '.rs'), out / (dest + '.rs'))
+
+
+def run(work):
+    source = work / 'host-source/src/nouveau/compiler/nak'
+    build = work / 'nak-host-build'
+    out = work / 'nak-no-std-host'
+    out.mkdir(exist_ok=True)
+    prepare_nak(source, out)
     commands = subprocess.check_output(['ninja', '-C', str(build), '-t', 'commands',
                                         'src/nouveau/compiler/nak'], text=True)
     # Proc macros run on the host, but their emitted expressions must use core.
