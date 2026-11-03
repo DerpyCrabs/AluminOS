@@ -53,6 +53,7 @@ fn main() {
             ("target-build/src/util", "mesa_util_simd"),
             ("target-build/src/c11/impl", "mesa_util_c11"),
             ("target-nak-c", "nak_c"),
+            ("target-nvk", "nvk"),
             ("target-compiler-rust", "compiler_rust_helpers"),
         ] {
             let directory = work.join(directory);

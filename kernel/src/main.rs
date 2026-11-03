@@ -9,6 +9,8 @@ extern crate alloc;
 use core::fmt::Write;
 #[cfg(feature="test-mesa")]
 mod mesa_guest;
+#[cfg(feature="test-mesa-nvidia")]
+mod mesa_gpu;
 mod boot_memory;
 #[cfg(feature="test-block")]
 mod block_guest;

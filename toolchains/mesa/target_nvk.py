@@ -40,6 +40,8 @@ def adapt(name, text):
         start = text.index('VkResult\nnvkmd_try_create_pdev_for_drm(')
         end = text.index('VkResult MUST_CHECK\nnvkmd_dev_alloc_mem(', start)
         text = text[:start] + text[end:]
+        text = replace_once(text, '         if (result == VK_SUCCESS)\n            mem->map = map;',
+                            '         if (result == VK_SUCCESS)\n            mem->map = map;\n         else\n            mem->map_cnt--;')
     elif name in ('nvk_physical_device.c', 'nvk_physical_device.h'):
         text = replace_once(text, 'nvk_create_drm_physical_device(', 'nvk_create_native_physical_device(')
         text = replace_once(text, 'struct _drmDevice *drm_device,', 'struct nvkmd_pdev *nvkmd,')
@@ -112,6 +114,7 @@ def run(work, sdk, env):
         write_changed(dest, adapt(name, (upstream / name).read_text()).encode())
     write_changed(out / 'nil.h', b'#include "drm-uapi/drm_fourcc.h"\n' +
                   (work / 'target-nak-c/nil.h').read_bytes())
+    write_changed(out / 'nvk_native_memory.h', Path(__file__).with_name('nvk_native_memory.h').read_bytes())
     write_changed(out / 'nvk_native.h', Path(__file__).with_name('nvk_native.h').read_bytes())
     headers = source / 'src/nouveau/headers'
     previous = {}
@@ -151,7 +154,7 @@ def run(work, sdk, env):
                  work / 'target-build/src/compiler/nir', work / 'target-build/src/compiler', work / 'target-nak-c', source / 'src/nouveau/compiler', source / 'src/nouveau/mme',
                  source / 'src/nouveau', source / 'src/vulkan/wsi', work / 'target-build/src/vulkan/wsi']
     sources = [out / n for n in files if n.endswith('.c')]
-    sources += [out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
+    sources += [Path(__file__).with_name('nvk_native_memory.c'), out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
     mme = source / 'src/nouveau/mme'
     sources += [mme / n for n in file_list((mme / 'meson.build').read_text(), 'libnouveau_mme_files') if n.endswith('.c')]
     ninja = ['rule cc', '  command = $command', '  depfile = $out.d', '  deps = gcc',

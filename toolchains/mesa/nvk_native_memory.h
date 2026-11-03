@@ -1,0 +1,22 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef ALUMINOS_NVK_NATIVE_MEMORY_H
+#define ALUMINOS_NVK_NATIVE_MEMORY_H
+#include <stdbool.h>
+#include <stdint.h>
+#include "vulkan/vulkan_core.h"
+struct nvkmd_dev;
+/* Synchronous borrowed owner. Callbacks must not unwind across C. CPU mappings
+ * stay valid until free; command and host accesses obey Vulkan synchronization. */
+struct aluminos_nvk_memory {
+   uint64_t id, va, size;
+   void *cpu;
+};
+struct aluminos_nvk_memory_ops {
+   VkResult (*allocate)(void *, uint64_t, uint64_t, struct aluminos_nvk_memory *);
+   VkResult (*free)(void *, uint64_t);
+   VkResult (*submit)(void *, uint64_t, uint64_t, uint64_t);
+};
+/* Memory portion of nvkmd only; this does not create a Vulkan physical device. */
+struct nvkmd_dev *aluminos_nvk_memory_device(void *, const struct aluminos_nvk_memory_ops *);
+bool aluminos_nvk_memory_qualification(void *, const struct aluminos_nvk_memory_ops *);
+#endif
