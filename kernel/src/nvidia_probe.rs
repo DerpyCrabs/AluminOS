@@ -927,7 +927,8 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                 backing.extend(logs);
                 return Ok(Started::Display(RetainedDisplay {copy,outputs:retained_outputs,
                     notifier:display_notifier,notify_context,_core:display_commands,
-                    _queues:queues,_backing:backing,_rm_state:(client,device_handle,engine_handle,display_handle,vaspace_handle,sequence,tx_head,tail),
+                    control:RetainedControl {queues,client,subdevice:subdevice_handle,sequence,tx:tx_head,rx:tail,demand:Default::default(),failed:false},
+                    _backing:backing,_rm_state:(device_handle,engine_handle,display_handle,vaspace_handle),
                     _vram:scanout_pool,_aliases:scanout_vram,_rasters:rasters,_routes:routes}));
             }
             if !windows.is_empty() && (phase==2 || phase==3) {
@@ -1842,6 +1843,15 @@ struct ScanoutDisplay<'a,'b,'d,'h,'p> {
 }
 #[cfg(not(test))]
 impl ScanoutDisplay<'_,'_,'_,'_,'_> {
+    fn observe(&self,kind:u64,detail:u64) {
+        #[cfg(feature="test-browser")]
+        {
+            use aluminos_acpi::host::Host;
+            crate::ux_trace::record(self.commands.host.now_ns(),kind,u64::from(self.window),self.serial+1,detail);
+        }
+        #[cfg(not(feature="test-browser"))]
+        let _=(kind,detail);
+    }
     fn commit(&mut self)->Result<(),Error> {
         use aluminos_acpi::host::{Host,HostError};
         if self.failed {return Err(HostError::Denied.into());}
@@ -1851,6 +1861,10 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
         let next=self.current^1;
         if let Some(copy)=self.copy.as_deref_mut() {copy.upload(self.extents[next])?;}
         else {upload_scanout_vram(self.commands.device,self.extents[next],&self.staging)?;aluminos_display::record_copy(self.surface.bytes as u64);}
+        if let Some(copy)=self.copy.as_deref() {
+            for (i,ns) in copy.timings.iter().enumerate() {self.observe(30+i as u64,*ns);}
+        }
+        self.observe(27,self.surface.bytes as u64);
         let offset=1024+self.window*32+(self.serial%2) as u32*16;
         for at in (offset as usize..offset as usize+16).step_by(2) {
             unsafe {self.notifier.write_u16(at,0)}.map_err(|_|HostError::Denied)?;
@@ -1858,6 +1872,7 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
         self.notifier.before_doorbell();
         self.commands.submit(&crate::nvidia_display::present_window(self.surface,self.contexts[next],
             self.notify_context,offset,self.window).map_err(Error::DisplayCaps)?)?;
+        self.observe(28,0);
         crate::nvidia_display::drain(||crate::nvidia_display::presentation_progress(
             read_display_notifier(self.notifier,offset as usize)?).map_err(|_|HostError::Invalid),
             ||self.commands.host.now_ns(),4,2_000_000_000,20_000_000)
@@ -1868,6 +1883,7 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
         let stamp=u64::from(read_display_notifier(self.notifier,offset as usize+8)?)
             |(u64::from(read_display_notifier(self.notifier,offset as usize+12)?)<<32);
         if stamp<=self.stamp {return Err(HostError::Invalid.into());}
+        self.observe(29,stamp);
         self.stamp=stamp;self.current=next;self.serial+=1;self.failed=false;
         Ok(())
     }
@@ -1879,8 +1895,11 @@ impl aluminos_display::Display for ScanoutDisplay<'_,'_,'_,'_,'_> {
     }
     fn cache_policy(&self)->aluminos_display::CachePolicy {aluminos_display::CachePolicy::WriteBack}
     fn present(&mut self,frame:&aluminos_scene::Frame)->Result<(),aluminos_display::Error> {
+        #[cfg(feature="test-browser")]
+        self.observe(25,crate::ux_trace::frame_revision());
         if let Some(copy)=self.copy.as_deref_mut() {let surface=self.surface;copy.stage(|bytes|surface.stage_frame(bytes,frame))?;}
         else {self.surface.stage_frame(&mut self.staging,frame)?;}
+        self.observe(26,0);
         self.commit().map_err(|_|aluminos_display::Error::Device)
     }
     fn present_image(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
@@ -1892,9 +1911,12 @@ impl aluminos_display::Display for ScanoutDisplay<'_,'_,'_,'_,'_> {
         if damage.is_empty() {return Ok(aluminos_display::Presentation {copied_bytes:0});}
         // Full inactive surface for now. The retained path stages directly in
         // owned DMA memory; the finite probe preserves its PRAMIN oracle.
+        #[cfg(feature="test-browser")]
+        self.observe(25,crate::ux_trace::frame_revision());
         let mut result=if let Some(copy)=self.copy.as_deref_mut() {
             let surface=self.surface;copy.stage(|bytes|surface.stage_image(bytes,&image))?
         } else {self.surface.stage_image(&mut self.staging,&image)?};
+        self.observe(26,0);
         self.commit().map_err(|_|aluminos_display::Error::Device)?;
         if self.copy.is_none() {result.copied_bytes+=self.surface.bytes as u64;}
         Ok(result)
@@ -1919,7 +1941,7 @@ struct RetainedCopy {
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer, data:Option<RetainedBuffer>, readback:Option<RetainedBuffer>,
     _methods:RetainedBuffer,_tables:RetainedBuffer,
-    instance:u64,token:u32,class_engine:u32,put:u32,serial:u32,failed:bool,verified:u32,total_ns:u64,max_ns:u64,
+    instance:u64,token:u32,class_engine:u32,put:u32,serial:u32,failed:bool,verified:u32,total_ns:u64,max_ns:u64,timings:[u64;4],
     surface:crate::nvidia_display::Surface,extents:[(u64,u64);2],
 }
 #[cfg(not(test))]
@@ -1984,7 +2006,7 @@ impl RetainedCopy {
         if u32::from_le_bytes(reply[104..108].try_into().unwrap())!=0xc7b5 {return Err(HostError::Invalid.into());}
         call!(wire::rm_control(*sequence,client,group,0xa06c0101,&[1,0,0]));
         Ok(Self {device,host,commands,data:Some(data),readback:Some(readback),_methods:methods,_tables:tables,
-            instance,token,class_engine,put:0,serial:0,failed:false,verified:0,total_ns:0,max_ns:0,surface,extents})
+            instance,token,class_engine,put:0,serial:0,failed:false,verified:0,total_ns:0,max_ns:0,timings:[0;4],surface,extents})
     }
     fn userd(&self,offset:usize,write:Option<u32>)->Result<u32,Error> {
         let mut bus=self.device.bar_window(0,0x1000,4096)?;let saved=bus.read32(0x700)?;
@@ -2037,10 +2059,13 @@ impl RetainedCopy {
         self.commands.before_doorbell();let next=(self.put+1)%512;
         if self.userd(0x8c,Some(next))?!=next {return Err(HostError::Mapping.into());}
         let mut doorbell=self.device.bar_window(0,0xbb0000,4096)?;doorbell.write32(0x90,self.token)?;drop(doorbell);
+        let submitted=self.host.now_ns();
         ce::wait_value(||read_display_notifier(&self.commands,8192),||self.host.now_ns(),serial,2_000_000_000,10_000_000)
             .map_err(|_|HostError::Internal)?;
+        let fenced=self.host.now_ns();
         ce::wait_value(||self.userd(0x88,None),||self.host.now_ns(),next,2_000_000_000,10_000_000)
             .map_err(|_|HostError::Internal)?;
+        let drained=self.host.now_ns();
         if verify {
             // SAFETY: matching completion follows VRAM->RAM and system flush;
             // no further operation can access readback until next submission.
@@ -2053,9 +2078,38 @@ impl RetainedCopy {
             if !valid {return Err(HostError::Invalid.into());}
             self.verified+=1;
         }
-        let elapsed=self.host.now_ns().checked_sub(start).ok_or(HostError::Internal)?;
+        let end=self.host.now_ns();
+        let elapsed=end.checked_sub(start).ok_or(HostError::Internal)?;
+        self.timings=[submitted-start,fenced-submitted,drained-fenced,end-drained];
         self.total_ns+=elapsed;self.max_ns=self.max_ns.max(elapsed);
         self.put=next;self.serial=serial;self.failed=false;Ok(())
+    }
+}
+
+/// Retained firmware queue ownership also covers bounded performance requests.
+#[cfg(not(test))]
+struct RetainedControl {
+    queues:RetainedBuffer,client:u32,subdevice:u32,sequence:u32,tx:u32,rx:u32,
+    demand:crate::nvidia_display::PerformanceDemand,failed:bool,
+}
+#[cfg(not(test))]
+impl RetainedControl {
+    fn active(&mut self,device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost)->Result<(),Error> {
+        use aluminos_acpi::host::{Host,HostError};
+        if self.failed {return Err(HostError::Denied.into());}
+        let now=host.now_ns();
+        if !self.demand.due(now).map_err(Error::DisplayCaps)? {return Ok(());}
+        self.failed=true;
+        let request=crate::nvidia_gsp_init::rm_control(self.sequence,self.client,self.subdevice,
+            crate::nvidia_display::PerformanceDemand::COMMAND,&crate::nvidia_display::PerformanceDemand::REQUEST).map_err(Error::GspInit)?;
+        let reply=queue_exchange(device,host,&mut self.queues,&mut self.tx,&mut self.rx,&request)?;
+        check_rm_reply(&reply,&request)?;
+        self.sequence=self.sequence.checked_add(1).ok_or(HostError::Invalid)?;
+        self.demand.acknowledged(now).map_err(Error::DisplayCaps)?;
+        self.failed=false;
+        #[cfg(feature="test-browser")]
+        crate::ux_trace::record(host.now_ns(),34,0,0,host.now_ns()-now);
+        Ok(())
     }
 }
 
@@ -2066,8 +2120,8 @@ impl RetainedCopy {
 pub struct RetainedDisplay {
     copy:RetainedCopy,outputs:alloc::vec::Vec<RetainedOutput>,notifier:RetainedBuffer,notify_context:u32,
     _core:DisplayCommands<'static,'static,'static,'static>,
-    _queues:RetainedBuffer,_backing:alloc::vec::Vec<RetainedBuffer>,
-    _rm_state:(u32,u32,u32,u32,u32,u32,u32,u32),
+    control:RetainedControl,_backing:alloc::vec::Vec<RetainedBuffer>,
+    _rm_state:(u32,u32,u32,u32),
     _vram:crate::nvidia_display::VramPool,_aliases:alloc::vec::Vec<u32>,
     _rasters:alloc::vec::Vec<(u32,u32,crate::nvidia_display::Raster)>,
     _routes:alloc::vec::Vec<(u32,u32)>,
@@ -2098,10 +2152,12 @@ impl aluminos_display::Display for RetainedDisplay {
     }
     fn cache_policy(&self)->aluminos_display::CachePolicy {aluminos_display::CachePolicy::WriteBack}
     fn present(&mut self,frame:&aluminos_scene::Frame)->Result<(),aluminos_display::Error> {
+        self.control.active(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)?;
         self.primary(|view|aluminos_display::Display::present(view,frame))
     }
     fn present_image(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
         ->Result<aluminos_display::Presentation,aluminos_display::Error> {
+        if !damage.is_empty() {self.control.active(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)?;}
         self.primary(|view|aluminos_display::Display::present_image(view,image,damage))
     }
 }

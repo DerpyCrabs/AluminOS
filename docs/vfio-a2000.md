@@ -641,3 +641,35 @@ x86_64 --case browser-nvidia --timeout 90`. This accepts startup, response
 completion and basic input delivery; application interaction, visual UI
 correctness, sustained frame/latency distributions and orderly shutdown are
 still outstanding.
+
+Active presentation now owns a renewable firmware performance request through
+its retained GSP queue. The R615 MIT `PERF_BOOST_SET_2X` request lasts two
+seconds and is renewed after one second only when presenting; idle periods
+stop renewal. Firmware selects clocks and continues enforcing its limits.
+Failed RPCs poison this control owner rather than reusing uncertain queue
+state. This is not a hardcoded GPU clock or an infinite boost.
+
+The bounded UX trace now records staging, upload, submission and observed
+presentation completion, keeping the GPU notifier timestamp in its own clock
+domain. Upload measurements separately retain queue, fence, drain and
+verification costs. The browser harness saves raw ring snapshots/events and
+`scanout-timing.json`; missing sequences, dropped observations and incomplete
+frames are explicit. Firmware-request latency is reported separately from the
+frame path and must be included when evaluating end-to-end latency.
+
+Two 70-second browser cycles passed in `mind/run.a65qqUaC` with build
+`spark-2/run.f5jck8wU`. Each contains 12 complete measured frames without lost
+observations. Ordinary CE fence waits were about 4.42 ms; the preceding
+unboosted measurements (`mind/run.rz1g39wJ`) were about 18.23 ms, with queue
+service only tens of microseconds. Renewal/wakeup RPCs reached 10.5 ms, so
+these startup samples do not prove sustained 60 FPS or acceptable input
+latency. Host checks including bounded demand/clock regression tests passed
+in `mind/run.9sDrFUwy`; trace decoder and timing regressions also run through
+the NVIDIA host-test entry point. Raw baseline and optimized runs remain in
+ignored `target/remote-evidence/`; no unfavorable samples are excluded.
+The retained hardware regression also passed both cycles in
+`mind/run.q9zOEyn3`: 1026 full-frame CE transfers and verified VRAM readbacks
+per cycle, including two FIFO wraps and repeated performance renewals. Maximum
+transfer/readback/compare time was 9.17 ms; this excludes staging, performance
+requests and presentation waits. Reproduce with `scripts/remote.sh run
+--target x86_64 --case nvidia-retained --timeout 300`.

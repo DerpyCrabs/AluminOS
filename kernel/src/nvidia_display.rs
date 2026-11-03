@@ -448,3 +448,23 @@ impl Surface {
         aluminos_display::present_image_words(info,image,&all,|at,word|self.stage_word(out,at,word))
     }
 }
+
+/// Active presentation requests a bounded firmware performance lease. No clock
+/// values or thermal/power limits are programmed. R615 MIT ctrl2080internal.h.
+#[derive(Default)]
+pub struct PerformanceDemand {renew_at:Option<u64>,last:Option<u64>}
+impl PerformanceDemand {
+    pub const COMMAND:u32=0x20800a9a;
+    pub const REQUEST:[u8;8]=[2,0,0,0,2,0,0,0]; // BOOST_TO_MAX, two seconds
+    pub fn due(&mut self,now:u64)->Result<bool,Error> {
+        if self.last.is_some_and(|last|now<last) {return Err(Error::Clock);}
+        self.last=Some(now);
+        Ok(self.renew_at.is_none_or(|at|now>=at))
+    }
+    /// Call only after successful firmware acknowledgement. Renew halfway
+    /// through the lease; no presentation means no renewal and natural expiry.
+    pub fn acknowledged(&mut self,requested_at:u64)->Result<(),Error> {
+        self.renew_at=Some(requested_at.checked_add(1_000_000_000).ok_or(Error::Clock)?);
+        Ok(())
+    }
+}

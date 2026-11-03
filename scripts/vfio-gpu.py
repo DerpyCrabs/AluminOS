@@ -11,6 +11,7 @@ import subprocess
 import time
 import hashlib
 import re
+import sys
 
 GPU = '0000:04:00.0'
 AUDIO = '0000:04:00.1'
@@ -652,10 +653,17 @@ def vm(directory, seconds, esp=None, native_probe=False):
             qmp.call('cont')
             deadline = time.monotonic()+seconds
             if browser:
+                sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests/desktop-ux'))
+                from trace_reader import Collector
+                class TraceSession:
+                    def serial(self): return (directory/'serial.log').read_text()
+                    def call(self,command,arguments): return qmp.call(command,arguments)
+                trace=Collector(TraceSession(),directory/'trace')
                 injected_at = None
                 while time.monotonic() < deadline:
                     if proc.poll() is not None or fixture.poll() is not None:
                         raise RuntimeError('Browser VM or HTTPS fixture exited prematurely')
+                    trace.collect()
                     if injected_at is None:
                         serial=(directory/'serial.log').read_text()
                         try:
@@ -671,6 +679,17 @@ def vm(directory, seconds, esp=None, native_probe=False):
                             qmp.call('input-send-event',{'events':events[3:]})
                     time.sleep(.2)
                 serial=(directory/'serial.log').read_text()
+                trace.collect(force=True)
+                from scanout_samples import summarize
+                events=[json.loads(line) for line in (directory/'trace/events.jsonl').read_text().splitlines()]
+                events.sort(key=lambda row:row['sequence'])
+                timing=summarize(events)
+                reads=[json.loads(line) for line in (directory/'trace/reads.jsonl').read_text().splitlines()]
+                timing['observer_dropped']=max(read['dropped'] for read in reads)
+                timing['missing_sequences']=max((row['sequence'] for row in events),default=0)-len({row['sequence'] for row in events})
+                timing['complete_observation']=not (timing['observer_dropped'] or timing['missing_sequences'] or timing['incomplete'])
+                (directory/'scanout-timing.json').write_text(json.dumps(timing,indent=2))
+                if not timing['frames']: raise RuntimeError('No completed scanout timing observations')
                 inventory=qmp.call('query-pci')
                 (directory/'pci-inventory.json').write_text(json.dumps(inventory,indent=2))
                 peer=classify_peer_dma((directory/'qemu.stderr.log').read_text(),inventory)
