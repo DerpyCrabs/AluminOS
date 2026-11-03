@@ -217,3 +217,35 @@ fn nvidia_gr_main_context_includes_queried_subcontext_headers_without_overlap() 
     assert!(gr::include_subcontext_headers(&mut info,&pdb,64,8).is_err());
     pdb[0]=2;assert!(gr::include_subcontext_headers(&mut info,&pdb,64,0).is_err());assert_eq!(info,raw);
 }
+
+#[test]
+fn nvidia_gr_resident_batches_keep_boundaries_flags_and_ring_wrap() {
+    let p=gr::Push {address:(1<<39)+0x1000,bytes:4,incomplete:false,no_prefetch:false};
+    let q=gr::Push {address:p.address+4,bytes:8,incomplete:false,no_prefetch:true};
+    let mut pushes=vec![p;508];pushes.push(gr::Push {incomplete:true,..p});pushes.push(q);
+    let mut entries=vec![[0;2];511];
+    assert_eq!(gr::fifo_batch(&pushes,p,2,&mut entries),Ok(1));
+    assert_eq!(entries[0],[0x1000,0x80|1<<10]);
+    assert_eq!(entries[509],[0x1004,0x80|2<<10|1<<31]);
+    assert_eq!(entries[510],entries[0]);
+    // Reuse the same queue scratch for a shorter submission. Only its active
+    // prefix is encoded; stale descriptors beyond that prefix are not emitted.
+    let unused=entries[1..].to_vec();
+    assert_eq!(gr::fifo_batch(&[],q,1,&mut entries[..1]),Ok(2));
+    assert_eq!(entries[0],[0x1004,0x80|2<<10|1<<31]);
+    assert_eq!(&entries[1..],unused.as_slice());
+    for bad in [gr::Push {bytes:0,..p},gr::Push {bytes:3,..p},
+                gr::Push {bytes:1<<23,..p},gr::Push {address:1<<40,..p},
+                gr::Push {address:(1<<40)-4,bytes:8,..p}] {
+        assert!(bad.entry().is_err());
+        let mut out=[[0xdeadbeef;2];2];
+        assert!(gr::fifo_batch(&[bad],p,0,&mut out).is_err());
+        assert_eq!(out,[[0xdeadbeef;2];2]);
+    }
+    for (pushes,put) in [(vec![gr::Push {incomplete:true,..p}],0),(vec![p;511],0),(vec![p],512)] {
+        let mut out=vec![[0xdeadbeef;2];pushes.len()+1];let before=out.clone();
+        assert!(gr::fifo_batch(&pushes,p,put,&mut out).is_err());assert_eq!(out,before);
+    }
+    assert!(gr::Push {address:(1<<40)-4,bytes:4,..p}.entry().is_ok());
+    assert!(gr::Push {bytes:(1<<23)-4,..p}.entry().is_ok());
+}

@@ -201,3 +201,33 @@ pub fn include_subcontext_headers(info:&mut [u8],pdb:&[u8],count:u32,engine:usiz
     info[offset..offset+4].copy_from_slice(&(size as u32).to_le_bytes());
     Ok(())
 }
+
+/// A range in an already-owned, GPU-visible command allocation. The queue owner
+/// must retain the backing and its mapping until completion AND FIFO drain.
+#[derive(Clone,Copy,Debug)]
+pub struct Push {pub address:u64,pub bytes:u32,pub incomplete:bool,pub no_prefetch:bool}
+impl Push {
+    pub fn entry(self)->Result<[u32;2],Error> {
+        if self.bytes==0 || self.bytes&3!=0 || self.bytes/4 >= 1<<21
+            || self.address==0 || self.address&3!=0
+            || self.address.checked_add(u64::from(self.bytes)).is_none_or(|end|end>1<<40) {
+            return Err(Error::Address);
+        }
+        // NVIDIA GP_ENTRY length is in dwords; SYNC_WAIT prevents prefetch.
+        Ok([self.address as u32, (self.address>>32) as u32
+            | ((self.bytes/4)<<10) | (u32::from(self.no_prefetch)<<31)])
+    }
+}
+/// Encode one atomic publication into an empty 512-entry ring. One slot stays
+/// unused to distinguish full from empty. An incomplete method cannot straddle
+/// submissions, and validation never partially overwrites the output.
+pub fn fifo_batch(pushes:&[Push],completion:Push,put:u32,out:&mut [[u32;2]])->Result<u32,Error> {
+    if put>=512 || pushes.len()>510 || out.len()!=pushes.len()+1
+        || pushes.last().is_some_and(|p|p.incomplete) || completion.incomplete {return Err(Error::Address);}
+    for push in pushes {push.entry()?;}
+    completion.entry()?;
+    for (entry,push) in out.iter_mut().zip(pushes.iter().chain(core::iter::once(&completion))) {
+        *entry=push.entry()?;
+    }
+    Ok((put+out.len() as u32)%512)
+}

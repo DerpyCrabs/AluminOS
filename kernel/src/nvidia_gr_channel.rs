@@ -9,6 +9,7 @@ pub(super) struct Channel {
     device:&'static crate::pci_device::Device<'static>,
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer,methods:RetainedBuffer,context:gr_context::Context,
+    entries:alloc::vec::Vec<[u32;2]>,
     instance:u64,class:gr::Class,class_engine:u32,token:Option<u32>,
     #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
     put:u32,serial:u32,pending:Option<Pending>,failed:bool,windows:gr::ComputeWindows,
@@ -47,7 +48,7 @@ impl Channel {
             vm::Reservation {va:windows.local,bytes:gr::ComputeWindows::BYTES}];
         let context=gr_context::Context::prepare(domain,frames,info,0,&mappings,&reserved,1<<32,1<<38)?;
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,token:None,
-            put:0,serial:0,pending:None,failed:false,windows,
+            entries:alloc::vec![[0;2];511],put:0,serial:0,pending:None,failed:false,windows,
             #[cfg(feature="test-nvidia-compute")] compute})
     }
     pub(super) fn root(&self)->u64 {self.context.root()}
@@ -72,34 +73,46 @@ impl Channel {
     }
     /// An ordered completion submission. Compute waits for shader idle first.
     /// No caller spins here; storage remains immutable until poll completes.
-    pub(super) fn begin_completion(&mut self)->Result<(),Error> {self.begin(None)}
+    pub(super) fn begin_completion(&mut self)->Result<(),Error> {self.begin(&[])}
     #[cfg(feature="test-nvidia-compute")]
     pub(super) fn begin_probe(&mut self,index:usize)->Result<(),Error> {
-        let qmd=self.compute.as_ref().ok_or(HostError::Invalid)?.qmd(index)?;
-        self.begin(Some(qmd))
+        let pushes=self.compute.as_ref().ok_or(HostError::Invalid)?.pushes(index)?;
+        self.begin_stream(&pushes)
     }
     #[cfg(feature="test-nvidia-compute")]
     pub(super) fn verify_probe(&self,completed:usize)->Result<(),Error> {
         if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
         self.compute.as_ref().ok_or(HostError::Invalid)?.verify(completed)
     }
-    fn begin(&mut self,qmd:Option<u64>)->Result<(),Error> {
+    /// Caller provides commands backed by allocations retained by this owner.
+    /// Initialization is completed before accepting external command streams.
+    fn begin_stream(&mut self,pushes:&[gr::Push])->Result<(),Error> {
+        if self.serial==0 {return Err(HostError::Invalid.into());}
+        self.begin(pushes)
+    }
+    fn begin(&mut self,pushes:&[gr::Push])->Result<(),Error> {
         if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if pushes.len()>510 {return Err(HostError::Invalid.into());}
         let token=self.token.ok_or(HostError::Invalid)?;
         let serial=self.serial.checked_add(1).ok_or(HostError::Invalid)?;
         let compute;let graphics;
         let words=match self.class {
             gr::Class::Compute=>{
                 compute=gr::compute_batch(self.class_engine,if self.serial==0 {Some(self.windows)}else{None},
-                    qmd,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;
+                    None,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;
                 compute.words()
             },
-            gr::Class::Graphics=>{if qmd.is_some() {return Err(HostError::Invalid.into());}graphics=gr::release(self.class,self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;graphics.words()},
+            gr::Class::Graphics=>{if !pushes.is_empty() {return Err(HostError::Invalid.into());}graphics=gr::release(self.class,self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;graphics.words()},
         };
-        let entry=ce::entry(ce::PUSH,words.len()).map_err(|_|HostError::Invalid)?;
+        let completion=gr::Push {address:ce::PUSH,bytes:(words.len()*4) as u32,incomplete:false,no_prefetch:false};
+        // Reuse descriptor scratch storage; submission never allocates it.
+        let count=pushes.len()+1;
+        let next=gr::fifo_batch(pushes,completion,self.put,&mut self.entries[..count]).map_err(|_|HostError::Invalid)?;
         self.failed=true;
         if self.userd(0x88,None)?!=self.put {return Err(HostError::Denied.into());}
-        for (base,values) in [(0,words),(4096+self.put as usize*8,&entry[..])] {
+        let slices=core::iter::once((0,words)).chain(self.entries[..count].iter().enumerate().map(|(i,entry)|
+            (4096+((self.put as usize+i)%512)*8,&entry[..])));
+        for (base,values) in slices {
             for (i,&word) in values.iter().enumerate() {
                 // SAFETY: first submission, or previous fence AND FIFO drain.
                 // No new descriptor has been published while writing this slot.
@@ -107,7 +120,7 @@ impl Channel {
                     self.commands.write_u16(base+i*4+2,(word>>16) as u16).map_err(|_|HostError::Denied)?;}
             }
         }
-        self.commands.before_doorbell();let next=(self.put+1)%512;
+        self.commands.before_doorbell();
         if self.userd(0x8c,Some(next))?!=next {return Err(HostError::Mapping.into());}
         let mut doorbell=self.device.bar_window(0,0xbb0000,4096)?;doorbell.write32(0x90,token)?;drop(doorbell);
         self.pending=Some(Pending {next,serial,fenced:false,

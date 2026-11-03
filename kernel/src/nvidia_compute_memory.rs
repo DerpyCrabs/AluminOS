@@ -2,7 +2,7 @@
 use super::{Error,RetainedBuffer,compute_image as image};
 use aluminos_acpi::host::HostError;
 use crate::nvidia_gpu_vm as vm;
-pub(super) struct ComputeMemory {code:RetainedBuffer,qmd:RetainedBuffer,result:RetainedBuffer}
+pub(super) struct ComputeMemory {code:RetainedBuffer,qmd:RetainedBuffer,result:RetainedBuffer,push:RetainedBuffer}
 const IMAGE:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/compute-image.bin"));
 impl ComputeMemory {
     pub(super) fn prepare(domain:&'static crate::dma::Domain<'static,'static>,frames:&'static crate::frame_owner::Frames)->Result<Self,Error> {
@@ -20,14 +20,34 @@ impl ComputeMemory {
         }
         let qmd=allocate(4096,&|out|out.copy_from_slice(&qmd_image))?;
         let result=allocate(4096,&|out|out.fill(0xa5))?;
-        Ok(Self {code,qmd,result})
+        let mut push_image=[0u8;4096];
+        // An immediate NO_OPERATION and three immutable dispatch packets.
+        push_image[..4].copy_from_slice(&0x80002040u32.to_le_bytes());
+        for i in 0..image::COUNT {
+            let words=crate::nvidia_gr::compute_dispatch(0xc7c0,image::QMD+i as u64*256,256)
+                .map_err(|_|HostError::Invalid)?;
+            for (j,word) in words[2..].iter().enumerate() {
+                let offset=16+i*16+j*4;push_image[offset..offset+4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        let push=allocate(4096,&|out|out.copy_from_slice(&push_image))?;
+        Ok(Self {code,qmd,result,push})
     }
-    pub(super) fn mappings(&self)->[vm::Mapping;3] {
-        [(image::QMD,&self.qmd),(image::RESULT,&self.result),(image::CODE,&self.code)]
+    pub(super) fn mappings(&self)->[vm::Mapping;4] {
+        [(image::QMD,&self.qmd),(image::RESULT,&self.result),(image::CODE,&self.code),(0x500000,&self.push)]
             .map(|(va,buffer)|vm::Mapping {va,physical:buffer.address().get(),bytes:buffer.len() as u64,aperture:vm::Aperture::CoherentRam})
     }
-    pub(super) fn qmd(&self,index:usize)->Result<u64,Error> {
-        if index>=image::COUNT {return Err(HostError::Invalid.into());}Ok(image::QMD+index as u64*256)
+    pub(super) fn pushes(&self,index:usize)->Result<alloc::vec::Vec<crate::nvidia_gr::Push>,Error> {
+        use crate::nvidia_gr::Push;
+        if index>=image::COUNT {return Err(HostError::Invalid.into());}
+        let mut pushes=alloc::vec::Vec::new();
+        // Fill all usable ring slots on the first dispatch, crossing wrap with
+        // an incomplete method split between two different GPFIFO entries.
+        if index==0 {pushes.resize(508,Push {address:0x500000,bytes:4,incomplete:false,no_prefetch:false});}
+        let address=0x500010+index as u64*16;
+        pushes.push(Push {address,bytes:4,incomplete:true,no_prefetch:false});
+        pushes.push(Push {address:address+4,bytes:8,incomplete:false,no_prefetch:true});
+        Ok(pushes)
     }
     /// Caller has observed shader completion plus FIFO drain (or not submitted).
     pub(super) fn verify(&self,completed:usize)->Result<(),Error> {
@@ -42,6 +62,6 @@ impl ComputeMemory {
     }
     pub(super) unsafe fn reclaim_quiesced(self) {
         // SAFETY: caller has revoked the common context by final requester FLR.
-        unsafe {drop(self.code.reclaim_quiesced());drop(self.qmd.reclaim_quiesced());drop(self.result.reclaim_quiesced());}
+        unsafe {drop(self.code.reclaim_quiesced());drop(self.qmd.reclaim_quiesced());drop(self.result.reclaim_quiesced());drop(self.push.reclaim_quiesced());}
     }
 }

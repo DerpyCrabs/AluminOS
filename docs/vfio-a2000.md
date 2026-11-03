@@ -1483,3 +1483,16 @@ failed attempts, remain under `target/remote-evidence/spark-2/` and
 `target/nvk-port/nvk-*`. Spark host-generator dependencies include LLVM/Clang 18,
 SPIRV-Tools development files, LLVM-SPIRV 18, libclc 18 and Ninja; Python tools
 are pinned by `toolchains/mesa/host-requirements.txt`.
+
+The native GR queue now submits resident command ranges through GPFIFO lists,
+without copying their command payload into the completion page. Descriptor
+scratch is allocated once per channel. Validation precedes publication; the
+owner retains backing through shader completion and FIFO drain. A split method
+must remain in the same publication, and one ring slot remains empty.
+`mind/run.hB1tzR0L` passed both hardware cycles with immutable NAK dispatch
+packets, a 511-entry publication crossing ring wrap, split-method continuation,
+no-prefetch encoding and guarded shader-result checks. Reproduce with
+`ALUMINOS_NAK_PROBE=1 scripts/remote.sh run --target x86_64 --case nvidia --timeout 120`.
+Raw evidence is under `target/remote-evidence/mind/run.hB1tzR0L/`.
+This verifies resident compute submission, not Vulkan rendering or a complete
+NVK resource backend; the current probe still owns fixed mappings until reset.
