@@ -925,7 +925,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                 let mut backing=alloc::vec![image,flush_page,gsp_image,loader_image,signature_image,
                     metadata_image,args_image,load_image,ucodes_image,monitor,rm_image,display_instance];
                 backing.extend(logs);
-                return Ok(Started::Display(RetainedDisplay {copy,outputs:retained_outputs,
+                return Ok(Started::Display(RetainedDisplay {copy,outputs:retained_outputs,presentation:None,
                     notifier:display_notifier,notify_context,_core:display_commands,
                     control:RetainedControl {queues,client,subdevice:subdevice_handle,sequence,tx:tx_head,rx:tail,demand:Default::default(),pending:None,failed:false},
                     _backing:backing,_rm_state:(device_handle,engine_handle,display_handle,vaspace_handle),
@@ -2245,11 +2245,17 @@ impl RetainedControl {
     }
 }
 
+#[cfg(not(test))]
+struct PendingPresentation {
+    result:aluminos_display::Presentation,
+    scanout_done:bool,
+}
 /// Owns live scanout and all GSP-visible backing after preparation returns.
 /// Dropping published DMA buffers quarantines them; explicit orderly shutdown
 /// and asynchronous firmware-event handling are still required before release.
 #[cfg(not(test))]
 pub struct RetainedDisplay {
+    presentation:Option<PendingPresentation>,
     copy:RetainedCopy,outputs:alloc::vec::Vec<RetainedOutput>,notifier:RetainedBuffer,notify_context:u32,
     _core:DisplayCommands<'static,'static,'static,'static>,
     control:RetainedControl,_backing:alloc::vec::Vec<RetainedBuffer>,
@@ -2284,23 +2290,42 @@ impl aluminos_display::Display for RetainedDisplay {
     }
     fn cache_policy(&self)->aluminos_display::CachePolicy {aluminos_display::CachePolicy::WriteBack}
     fn present(&mut self,frame:&aluminos_scene::Frame)->Result<(),aluminos_display::Error> {
+        if self.presentation.is_some() {return Err(aluminos_display::Error::Device);}
         self.control.active(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)?;
         self.primary(|view|aluminos_display::Display::present(view,frame))?;
         self.control.finish(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)
     }
     fn present_image(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
         ->Result<aluminos_display::Presentation,aluminos_display::Error> {
-        if !damage.is_empty() {self.control.active(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)?;}
-        let result=self.primary(|view|view.begin_image(image,damage))?;
-        if !damage.is_empty() {
-            // The pending transfer lives in the retained output, not in a
-            // borrowed view or stack-only wait. The synchronous API continues
-            // to return only after completion; scheduler integration comes next.
-            while !self.primary(|view|view.poll_commit()).map_err(|_|aluminos_display::Error::Device)? {
-                core::hint::spin_loop();
+        use aluminos_display::PresentProgress;
+        let mut progress=self.begin_present(image,damage)?;
+        loop {
+            match progress {
+                PresentProgress::Complete(result)=>return Ok(result),
+                PresentProgress::Pending=>{core::hint::spin_loop();progress=self.poll_present()?;},
             }
         }
-        self.control.finish(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)?;
-        Ok(result)
+    }
+    fn begin_present(&mut self,image:aluminos_scene::Image,damage:&[aluminos_display::DamageRect])
+        ->Result<aluminos_display::PresentProgress,aluminos_display::Error> {
+        if self.presentation.is_some() {return Err(aluminos_display::Error::Device);}
+        if !damage.is_empty() {self.control.active(self.copy.device,self.copy.host).map_err(|_|aluminos_display::Error::Device)?;}
+        let result=self.primary(|view|view.begin_image(image,damage))?;
+        if damage.is_empty() {return Ok(aluminos_display::PresentProgress::Complete(result));}
+        self.presentation=Some(PendingPresentation {result,scanout_done:false});
+        Ok(aluminos_display::PresentProgress::Pending)
+    }
+    fn poll_present(&mut self)->Result<aluminos_display::PresentProgress,aluminos_display::Error> {
+        use aluminos_display::{Error,PresentProgress};
+        let pending=self.presentation.as_ref().ok_or(Error::Device)?;
+        if !pending.scanout_done {
+            if !self.primary(|view|view.poll_commit()).map_err(|_|Error::Device)? {return Ok(PresentProgress::Pending);}
+            self.presentation.as_mut().ok_or(Error::Device)?.scanout_done=true;
+        }
+        // Firmware renewal still uses a synchronous receive. Keep ownership
+        // through it, including errors; a failed owner must not admit new DMA.
+        self.control.finish(self.copy.device,self.copy.host).map_err(|_|Error::Device)?;
+        let pending=self.presentation.take().ok_or(Error::Device)?;
+        Ok(PresentProgress::Complete(pending.result))
     }
 }

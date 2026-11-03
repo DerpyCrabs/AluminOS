@@ -250,3 +250,29 @@ fn vertically_adjacent_damage_runs_merge_without_covering_clean_tiles() {
     assert_eq!(image_damage(Some(&previous),&next.freeze().unwrap()),[
         DamageRect{x:0,y:0,width:32,height:64},DamageRect{x:32,y:64,width:32,height:32}]);
 }
+
+#[test]
+fn synchronous_display_completes_submission_without_pending_poll() {
+    use aluminos_display::{CachePolicy, DamageRect, Display, DisplayInfo, Presentation, PresentProgress};
+    struct Immediate { calls: usize, fail: bool }
+    impl Display for Immediate {
+        fn info(&self)->DisplayInfo { DisplayInfo::packed_rgba(2,2).unwrap() }
+        fn cache_policy(&self)->CachePolicy { CachePolicy::WriteBack }
+        fn present(&mut self,_:&Frame)->Result<(),Error> { unreachable!() }
+        fn present_image(&mut self,image:aluminos_scene::Image,damage:&[DamageRect])->Result<Presentation,Error> {
+            assert_eq!((image.width(),image.height()),(2,2));
+            assert_eq!(damage,&[DamageRect{x:0,y:0,width:2,height:2}]);
+            self.calls+=1;
+            if self.fail {Err(Error::Device)} else {Ok(Presentation{copied_bytes:16})}
+        }
+    }
+    let mut display=Immediate{calls:0,fail:false};
+    let image=Frame::new(2,2,8).unwrap().freeze().unwrap();
+    let damage=[DamageRect{x:0,y:0,width:2,height:2}];
+    assert_eq!(display.begin_present(image.clone(),&damage),Ok(PresentProgress::Complete(Presentation{copied_bytes:16})));
+    assert_eq!(display.poll_present(),Err(Error::Device));
+    assert_eq!(display.calls,1);
+    display.fail=true;
+    assert_eq!(display.begin_present(image,&damage),Err(Error::Device));
+    assert_eq!(display.calls,2);
+}

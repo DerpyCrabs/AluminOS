@@ -222,12 +222,27 @@ pub trait Display {
     /// Row padding and cropped Images are accepted. Adapters report any pixel
     /// copies required by their device layout in Presentation::copied_bytes.
     fn present_image(&mut self, image: Image, damage: &[DamageRect]) -> Result<Presentation, Error>;
+    /// Submit one owned image. Pending transfers retain all device-visible
+    /// backing until completion or quarantine on error. Callers must not submit
+    /// another frame or change output generation while a transfer is pending.
+    /// Synchronous adapters complete here; this API does not promise that
+    /// submission or firmware-control work is nonblocking on every adapter.
+    fn begin_present(&mut self, image: Image, damage: &[DamageRect]) -> Result<PresentProgress, Error> {
+        self.present_image(image, damage).map(PresentProgress::Complete)
+    }
+    /// Observe a previously submitted transfer. Complete is returned once;
+    /// polling without a pending transfer is an error. Device errors do not
+    /// authorize releasing backing that hardware may still access.
+    fn poll_present(&mut self) -> Result<PresentProgress, Error> { Err(Error::Device) }
+
 }
 pub use Display as DisplayOutput;
 
 pub use aluminos_scene::{DamageRect, image_damage};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Presentation { pub copied_bytes: u64 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentProgress { Pending, Complete(Presentation) }
 static COPY_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub fn debug_copy_bytes() -> u64 { COPY_BYTES.load(core::sync::atomic::Ordering::Relaxed) }
 pub fn record_copy(bytes: u64) { COPY_BYTES.fetch_add(bytes, core::sync::atomic::Ordering::Relaxed); }

@@ -83,3 +83,69 @@ out=Path(tempfile.mkdtemp(prefix='run-',dir=parent))
 src=out/'scanout.rs';src.write_text(fixture)
 subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'scanout')],check=True)
 subprocess.run([str(out/'scanout')],check=True,cwd=out)
+
+# Exercise the production public transfer boundary, including its synchronous
+# adapter, with independently delayed device completion and firmware failure.
+a=source.index('    fn present_image(',source.index('impl aluminos_display::Display for RetainedDisplay'))
+methods=source[a:source.rfind('\n}')]
+a=source.index('struct PendingPresentation {')
+owned=source[a:source.index('#[cfg(not(test))]',a)]
+boundary=r'''
+#![allow(dead_code)]
+mod aluminos_scene {pub type Image=();}
+mod aluminos_display {
+ pub type DamageRect=();
+ #[derive(Debug,PartialEq,Eq)] pub enum Error {Device}
+ #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub struct Presentation {pub copied_bytes:u64}
+ #[derive(Debug,PartialEq,Eq)] pub enum PresentProgress {Pending,Complete(Presentation)}
+}
+use aluminos_display::{Error,PresentProgress,Presentation};
+struct Copy {device:(),host:()}
+#[derive(Default)] struct Control {active:usize,finishes:usize,fail:bool}
+impl Control {
+ fn active(&mut self,_:(),_:())->Result<(),()>{self.active+=1;Ok(())}
+ fn finish(&mut self,_:(),_:())->Result<(),()>{self.finishes+=1;if self.fail {Err(())}else{Ok(())}}
+}
+struct View {polls:usize,ready:usize,fail:bool,begins:usize}
+impl View {
+ fn begin_image(&mut self,_:(),damage:&[()])->Result<Presentation,Error>{
+  self.begins+=1;Ok(Presentation{copied_bytes:if damage.is_empty(){0}else{4096}})
+ }
+ fn poll_commit(&mut self)->Result<bool,()>{self.polls+=1;if self.fail {Err(())}else{Ok(self.polls>=self.ready)}}
+}
+'''+owned+r'''
+struct RetainedDisplay {presentation:Option<PendingPresentation>,copy:Copy,control:Control,view:View}
+impl RetainedDisplay {
+ fn primary<T>(&mut self,run:impl FnOnce(&mut View)->T)->T{run(&mut self.view)}
+'''+methods+r'''
+}
+fn fresh()->RetainedDisplay{RetainedDisplay {presentation:None,copy:Copy{device:(),host:()},
+ control:Control::default(),view:View{polls:0,ready:3,fail:false,begins:0}}}
+fn main(){
+ let mut d=fresh();assert_eq!(d.poll_present(),Err(Error::Device));
+ assert_eq!(d.begin_present((),&[()]),Ok(PresentProgress::Pending));
+ assert_eq!(d.view.polls,0);assert_eq!(d.control.finishes,0);
+ assert_eq!(d.begin_present((),&[()]),Err(Error::Device));
+ assert_eq!(d.present_image((),&[]),Err(Error::Device));
+ assert_eq!(d.view.begins,1);assert_eq!(d.control.active,1);
+ for _ in 0..2 {assert_eq!(d.poll_present(),Ok(PresentProgress::Pending));assert_eq!(d.control.finishes,0);}
+ assert_eq!(d.poll_present(),Ok(PresentProgress::Complete(Presentation{copied_bytes:4096})));
+ assert_eq!(d.control.finishes,1);assert!(d.presentation.is_none());
+ assert_eq!(d.poll_present(),Err(Error::Device));assert_eq!(d.control.finishes,1);
+ let mut d=fresh();assert_eq!(d.present_image((),&[()]),Ok(Presentation{copied_bytes:4096}));
+ assert_eq!(d.view.polls,3);assert_eq!(d.control.finishes,1);
+ let mut d=fresh();assert_eq!(d.begin_present((),&[]),Ok(PresentProgress::Complete(Presentation{copied_bytes:0})));
+ assert_eq!((d.view.polls,d.control.active,d.control.finishes),(0,0,0));
+ for firmware in [false,true] {
+  let mut d=fresh();d.view.ready=1;d.view.fail=!firmware;d.control.fail=firmware;
+  assert_eq!(d.begin_present((),&[()]),Ok(PresentProgress::Pending));
+  assert_eq!(d.poll_present(),Err(Error::Device));assert!(d.presentation.is_some());
+  assert_eq!(d.begin_present((),&[()]),Err(Error::Device));
+  assert_eq!(d.poll_present(),Err(Error::Device));
+  if firmware {assert_eq!(d.view.polls,1);} // Never poll a consumed flip twice.
+ }
+}
+'''
+src=out/'boundary.rs';src.write_text(boundary)
+subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'boundary')],check=True)
+subprocess.run([str(out/'boundary')],check=True,cwd=out)
