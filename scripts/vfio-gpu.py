@@ -580,13 +580,16 @@ def validate_mesa_result(code, serial):
     owner = 'AluminOS: MESA owner-concurrency workers=3 allocations=24 gpu-submissions=24 verified=1'
     if lines.count(owner) != 1 or not lines.index(identity[0]) < lines.index(owner) < lines.index(frontend[0]):
         raise RuntimeError('Missing concurrent native owner verification')
-    execution = 'AluminOS: MESA execute=split submissions=4 pending-free=denied pending-bind=denied receipts=stable'
+    execution = 'AluminOS: MESA execute=split submissions=4 pending-free=denied pending-bind=denied receipts=stable fence=deferred'
     if lines.count(execution) != 1 or not lines.index(owner) < lines.index(execution) < lines.index(frontend[0]):
         raise RuntimeError('Missing asynchronous execution ownership verification')
     loss = 'AluminOS: MESA context-loss=wait-device-lost,wait-timeout,partial-signal terminal=verified'
     if lines.count(loss) != 1 or not lines.index(identity[0]) < lines.index(loss) < lines.index(frontend[0]):
         raise RuntimeError('Missing terminal native context-loss verification')
     sync = 'AluminOS: MESA sync=timeline64 monotonic=verified wake=verified lost-wait=bounded binary=preserved'
+    deferred = 'AluminOS: MESA sync-deferred pending=separate binary-move=retained timeline64=verified poll-lock=free lost=propagated'
+    if lines.count(deferred) != 1 or sync not in lines or not lines.index(identity[0]) < lines.index(deferred) < lines.index(sync):
+        raise RuntimeError('Missing deferred Vulkan sync lifetime verification')
     metadata = 'AluminOS: MESA metadata-concurrency workers=3 alias-copies=36 dependency=verified reclaimed=1'
     if lines.count(metadata) != 1 or sync not in lines or not lines.index(sync) < lines.index(metadata) < lines.index(frontend[0]):
         raise RuntimeError('Missing concurrent nvkmd metadata and dependency verification')

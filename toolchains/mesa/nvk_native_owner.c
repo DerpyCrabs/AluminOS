@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native.h"
+#include "nvk_native_sync.h"
 #include "c11/threads.h"
 #include <stdio.h>
 #include <string.h>
@@ -100,6 +101,9 @@ static bool qualify_async_execution(struct aluminos_nvk_owner *owner)
    struct aluminos_nvk_va alias = {0};
    if (serialized.allocate(owner, 4096, 4096, &memory) != VK_SUCCESS) return false;
    bool ok = serialized.allocate_va(owner, 4096, 4096, 0, 0, &alias) == VK_SUCCESS;
+   struct vk_sync *fence = calloc(1, aluminos_nvk_sync_type.size);
+   if (!fence) ok = false;
+   else if (vk_sync_init(NULL, fence, &aluminos_nvk_sync_type, 0, 0) != VK_SUCCESS) {free(fence); fence=NULL; ok=false;}
    uint64_t previous = 0;
    for (unsigned i = 0; i < 4 && ok; i++) {
       *(uint32_t *)memory.cpu = 0x80000040;
@@ -113,17 +117,22 @@ static bool qualify_async_execution(struct aluminos_nvk_owner *owner)
       uint64_t denied = 0;
       ok &= serialized.execute_begin(owner, &exec, 1, &denied) != VK_SUCCESS;
       ok &= serialized.execute_poll(owner, receipt + 1) != VK_SUCCESS;
-      VkResult result;
-      do { result = serialized.execute_poll(owner, receipt); if (result == VK_NOT_READY) thrd_yield(); } while (result == VK_NOT_READY);
+      VkResult result = aluminos_nvk_sync_defer(fence, 0, owner, serialized.execute_poll, receipt);
       ok &= result == VK_SUCCESS;
+      if (result == VK_SUCCESS)
+         result = vk_sync_wait(NULL, fence, 0, VK_SYNC_WAIT_COMPLETE, os_time_get_nano() + UINT64_C(2000000000));
+      else do { result = serialized.execute_poll(owner, receipt); if (result == VK_NOT_READY) thrd_yield(); } while (result == VK_NOT_READY);
+      ok &= result == VK_SUCCESS;
+      ok &= vk_sync_reset(NULL, fence) == VK_SUCCESS;
       ok &= serialized.execute_poll(owner, receipt) == VK_SUCCESS;
       if (previous) ok &= serialized.execute_poll(owner, previous) == VK_SUCCESS;
       ok &= *(volatile uint32_t *)memory.cpu == 0x80000040;
       previous = receipt;
    }
+   if (fence) {vk_sync_finish(NULL, fence); free(fence);}
    if (alias.id) ok &= serialized.free_va(owner, alias.id) == VK_SUCCESS;
    ok &= serialized.free(owner, memory.id) == VK_SUCCESS;
-   if (ok) fprintf(stderr, "AluminOS: MESA execute=split submissions=4 pending-free=denied pending-bind=denied receipts=stable\n");
+   if (ok) fprintf(stderr, "AluminOS: MESA execute=split submissions=4 pending-free=denied pending-bind=denied receipts=stable fence=deferred\n");
    return ok;
 }
 
