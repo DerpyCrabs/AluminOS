@@ -6,7 +6,9 @@ pub const BYTES: usize = 65536;
 pub const VRAM: u64 = 0x200000;
 pub const FIFO: u64 = 0x220000;
 pub const PUSH: u64 = 0x221000;
-pub const INPUT: u64 = 0x5f8000;
+// Native probe exercises nonzero indices at every directory level, and
+// crosses a 2 MiB leaf boundary. Command pointers remain in the low arena.
+pub const INPUT: u64 = (1<<47)+(1<<38)+(1<<29)+0x5f8000;
 pub const OUTPUT: u64 = INPUT + BYTES as u64;
 pub const FENCE: u64 = OUTPUT + BYTES as u64;
 pub const FENCE_VALUE: u32 = 0xa2000001;
@@ -34,13 +36,13 @@ pub fn copy_rect(class_engine:u32,rect:CopyRect,fence:Option<Fence>)->Result<[u3
     }
     let extent=|base:u64,pitch:u32| {
         let bytes=u64::from(rect.rows-1)*u64::from(pitch)+u64::from(rect.row_bytes);
-        base.checked_add(bytes).filter(|&end|base!=0 && end<=1<<40).ok_or(Error::Address)
+        base.checked_add(bytes).filter(|&end|base!=0 && end<=1<<49).ok_or(Error::Address)
     };
     let source_end=extent(rect.source,rect.source_pitch)?;
     let destination_end=extent(rect.destination,rect.destination_pitch)?;
     if rect.source<destination_end && rect.destination<source_end {return Err(Error::Address);}
     let (address,value,release)=if let Some(f)=fence {
-        if f.address==0 || f.address&3!=0 || f.address.checked_add(4).is_none_or(|end|end>1<<40)
+        if f.address==0 || f.address&3!=0 || f.address.checked_add(4).is_none_or(|end|end>1<<49)
             || (f.address<source_end && rect.source<f.address+4)
             || (f.address<destination_end && rect.destination<f.address+4) {return Err(Error::Address);}
         (f.address,f.value,8|if f.interrupt {64} else {0})
@@ -64,7 +66,8 @@ pub fn round_trip(class_engine:u32)->Result<[u32;32],Error> {
     let mut words=[0;32];words[..17].copy_from_slice(&first);words[17..].copy_from_slice(&second[2..]);Ok(words)
 }
 
-/// GPFIFO points into our 40-bit DMA VA contract; length is in dwords.
+/// GPFIFO command pointers have a 40-bit field, independently of the 49-bit
+/// GPU data addresses carried by CE methods. Length is in dwords.
 pub fn entry(address:u64,words:usize)->Result<[u32;2],Error> {
     if words==0 || words>1024 {return Err(Error::Length);}
     if address==0 || address&3!=0 || address.checked_add((words*4) as u64).is_none_or(|end|end>1<<40) {
@@ -78,7 +81,7 @@ pub fn entry(address:u64,words:usize)->Result<[u32;2],Error> {
 pub const FAULT_INPUT:u64=0x300000;
 pub fn unmapped_read(class_engine:u32)->Result<[u32;32],Error> {
     let mut words=round_trip(class_engine)?;
-    words[4]=FAULT_INPUT as u32;
+    words[3]=(FAULT_INPUT>>32) as u32;words[4]=FAULT_INPUT as u32;
     Ok(words)
 }
 #[derive(Debug,PartialEq,Eq)]

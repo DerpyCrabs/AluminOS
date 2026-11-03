@@ -22,15 +22,16 @@ fn nvidia_ce_round_trip_uses_virtual_addresses_and_releases_fence_last() {
                 assert_eq!(regs[0x41c/4],256);
                 assert_eq!((regs[0x410/4],regs[0x414/4]),(256,256));
                 assert_ne!(mode&512,0);
-                assert_eq!((regs[0x400/4],regs[0x408/4]),(0,0));
-                launches.push((regs[0x404/4],regs[0x40c/4],(mode>>3)&3,(mode>>5)&3));
+                let source=(u64::from(regs[0x400/4])<<32)|u64::from(regs[0x404/4]);
+                let destination=(u64::from(regs[0x408/4])<<32)|u64::from(regs[0x40c/4]);
+                launches.push((source,destination,(mode>>3)&3,(mode>>5)&3));
             }
         }
         cursor+=count;
     }
-    assert_eq!(launches,[(ce::INPUT as u32,0x200000,0,0),(0x200000,ce::OUTPUT as u32,1,2)]);
+    assert_eq!(launches,[(ce::INPUT,0x200000,0,0),(0x200000,ce::OUTPUT,1,2)]);
     assert_eq!(regs[0],0x1c7b5);
-    assert_eq!((regs[0x240/4],regs[0x244/4],regs[0x248/4]),(0,ce::FENCE as u32,ce::FENCE_VALUE));
+    assert_eq!((regs[0x240/4],regs[0x244/4],regs[0x248/4]),((ce::FENCE>>32) as u32,ce::FENCE as u32,ce::FENCE_VALUE));
     assert_eq!(words[words.len()-2]&0xfff,0x300/4);
     assert!(ce::round_trip(0xc6b5).is_err());assert!(ce::round_trip(0x1fc7b5).is_err());
 }
@@ -132,11 +133,11 @@ fn nvidia_ce_rect_rejects_overlap_truncation_and_invalid_extents() {
     assert!(ce::copy_rect(0xc7b5,valid,None).is_ok());
     for invalid in [ce::CopyRect {rows:0,..valid},ce::CopyRect {row_bytes:0,..valid},
         ce::CopyRect {source_pitch:16,..valid},ce::CopyRect {destination_pitch:16,..valid},
-        ce::CopyRect {source:0,..valid},ce::CopyRect {source:(1<<40)-32,..valid},
+        ce::CopyRect {source:0,..valid},ce::CopyRect {source:(1<<49)-32,..valid},
         ce::CopyRect {destination:u64::MAX-16,..valid},ce::CopyRect {destination:valid.source+1,..valid}] {
         assert!(ce::copy_rect(0xc7b5,invalid,None).is_err());
     }
-    for address in [0,3,valid.source,valid.destination+48,1<<40] {
+    for address in [0,3,valid.source,valid.destination+48,1<<49] {
         assert!(ce::copy_rect(0xc7b5,valid,Some(ce::Fence {address,value:1,interrupt:false})).is_err());
     }
     assert!(ce::copy_rect(0xc6b5,valid,None).is_err());
@@ -167,4 +168,14 @@ fn nvidia_ce_completion_can_suspend_without_restarting_its_deadline() {
     let mut wait=ValueCompletion::new(0,0,100,3);
     assert_eq!(wait.poll(511,1),Ok(false));
     assert_eq!(wait.poll(0,2),Ok(true));
+}
+
+#[test]
+fn nvidia_ce_data_addresses_are_wider_than_command_pointers() {
+    let rect=ce::CopyRect {source:(1<<49)-4096,destination:1<<47,source_pitch:4096,destination_pitch:4096,row_bytes:4096,rows:1};
+    let words=ce::copy_rect(0xc7b5,rect,Some(ce::Fence {address:(1<<49)-4100,value:3,interrupt:false})).unwrap();
+    assert_eq!(words[3],0x1ffff);assert_eq!(words[5],0x8000);
+    assert_eq!(words[12],0x1ffff);
+    assert!(ce::entry(rect.source,1).is_err());
+    assert!(ce::copy_rect(0xc7b5,ce::CopyRect {source:1<<49,..rect},None).is_err());
 }

@@ -71,3 +71,41 @@ fn gpu_vm_maps_full_frames_across_leaf_tables_without_mapping_holes() {
     assert!(bad.iter().all(|&b|b==0xcc));
     assert_eq!(vm::table_bytes(&[maps[1],maps[0]]),Err(vm::Error::Overlap));
 }
+
+#[test]
+fn gpu_vm_high_arenas_cross_every_directory_boundary_without_aliasing() {
+    let mut maps=vec![Mapping {va:vm::VA_BASE,physical:0x100000,bytes:4096,aperture:Aperture::Vram}];
+    for (i,shift) in [21,29,32,38,47,49].into_iter().enumerate() {
+        let boundary=1u64<<shift;
+        if shift==21 {continue;} // low reserved region ends at this boundary
+        maps.push(Mapping {va:boundary-4096,physical:0x200000+i as u64*65536,
+            bytes:if shift==49 {4096} else {8192},aperture:Aperture::CoherentRam});
+    }
+    let root=0x40000000;
+    let mut out=vec![0xcc;vm::table_bytes(&maps).unwrap()];
+    assert!(out.len()<64*4096,"VA gaps must not allocate page tables");
+    vm::build(&mut out,root,&maps).unwrap();
+    let translate=|va:u64| {
+        let mut table=root;
+        for (shift,mask,stride,half) in [(47,3,8,0),(38,511,8,0),(29,511,8,0),(21,255,16,8)] {
+            let entry=read(&out,(table-root) as usize+((va>>shift)&mask) as usize*stride+half);
+            if entry==0 {return None;}
+            assert_eq!(entry&15,12);table=(entry&!255)<<4;
+            assert!(table>=root && table<root+out.len() as u64);
+        }
+        let pte=read(&out,(table-root) as usize+((va>>12)&511) as usize*8);
+        if pte==0 {None} else {Some(((pte&!255)<<4,pte&15))}
+    };
+    for m in &maps {
+        for offset in (0..m.bytes).step_by(4096) {
+            assert_eq!(translate(m.va+offset),Some((m.physical+offset,match m.aperture {Aperture::Vram=>1,Aperture::CoherentRam=>13})));
+        }
+        assert_eq!(translate(m.va-4096),None);
+        if m.va+m.bytes<vm::VA_LIMIT {assert_eq!(translate(m.va+m.bytes),None);}
+    }
+    assert_eq!(translate(1<<40),None);
+    let original=out.clone();
+    for bad in [Mapping {va:vm::VA_LIMIT,..maps[0]},Mapping {va:vm::VA_LIMIT-4096,bytes:8192,..maps[0]}] {
+        assert_eq!(vm::build(&mut out,root,&[bad]),Err(vm::Error::Address));assert_eq!(out,original);
+    }
+}

@@ -1271,3 +1271,25 @@ Reproduce using the existing browser animation/30-second drag/pinning command
 with `retained-shutdown-observer-fat`. CPU composition, one CPU staging copy
 and a CE upload remain; Mesa/GPU composition and QEMU/Ladybird optimization
 are outside the user's current scope.
+
+The next goal is native Mesa NVK/Vulkan, before desktop GPU composition or
+Ladybird integration. Mesa 26.2.6 is the initial source candidate (official archive
+SHA256 `b9436b3e1a8be76fbd4823dc884f90596ab7c6ac5e1867a305e66ffccfb31a92`).
+Its `nvkmd` boundary separates memory, VA, execution and sync operations; native
+AluminOS implementations must replace platform operations rather than emulate
+Nouveau DRM. NVK's contiguous memory arenas reserve up to 4 GiB of VA.
+The user clarified that permissive BSD/Apache library dependencies are allowed;
+retain source attribution, license texts and required notices. GPL code may be
+consulted as reference but is not to be copied/ported into this implementation.
+
+The GPU page-table builder now covers 49-bit VA with allocation-free planning
+of populated prefixes; empty arena gaps allocate no tables. Physical DMA remains
+bounded independently. CE data/semaphore methods use their 49-bit address fields,
+while GPFIFO command pointers retain their 40-bit limit. The native round-trip
+probe now places RAM data above bit 47 with nonzero upper directory indices;
+it still crosses a leaf boundary and preserves the unmapped-input recovery test.
+Host checks passed in `mind/run.bDUvJRra`, and both complete hardware cycles
+passed in `mind/run.IKsZtSu0`, including copy/readback, fault recovery and unload.
+Reproduce: `scripts/remote.sh run --target x86_64 --case nvidia --timeout 120`.
+Raw evidence: `target/remote-evidence/mind/run.IKsZtSu0/logs/run-1793691969725194032-232847/`.
+This is GPU backend progress, not yet NVK execution or Vulkan rendering.

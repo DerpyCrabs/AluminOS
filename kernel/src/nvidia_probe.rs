@@ -493,7 +493,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let memory_handle=0xc1000040;
     let mut device_params=[0u8;56];device_params[48..52].copy_from_slice(&2u32.to_le_bytes());
     let mut va_params=[0u8;56];va_params[4..8].copy_from_slice(&8u32.to_le_bytes());
-    va_params[8..16].copy_from_slice(&(1u64<<32).to_le_bytes());
+    va_params[8..16].copy_from_slice(&crate::nvidia_gpu_vm::VA_LIMIT.to_le_bytes());
     va_params[32..36].copy_from_slice(&65536u32.to_le_bytes());
     let mut memory_params=[0u8;128];
     memory_params[..4].copy_from_slice(&0x414c554du32.to_le_bytes());

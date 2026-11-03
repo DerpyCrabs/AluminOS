@@ -5,7 +5,8 @@
 
 pub const TABLE_BYTES: usize = 5 * 4096;
 pub const VA_BASE: u64 = 0x200000;
-pub const VA_BYTES: u64 = (1<<29)-VA_BASE;
+pub const VA_LIMIT: u64 = 1<<49;
+pub const VA_BYTES: u64 = VA_LIMIT-VA_BASE;
 #[derive(Debug,PartialEq,Eq)]
 pub enum Error { Bounds, Address, Overlap }
 #[derive(Clone,Copy,Debug)]
@@ -14,49 +15,71 @@ pub enum Aperture { Vram, CoherentRam }
 pub struct Mapping {pub va:u64,pub physical:u64,pub bytes:u64,pub aperture:Aperture}
 
 fn put(out:&mut [u8],offset:usize,value:u64) {out[offset..offset+8].copy_from_slice(&value.to_le_bytes());}
-/// Plan only populated 2 MiB leaf-table regions within one 512 MiB PD0.
-/// Mappings must be ordered by VA; validation is linear even for fragmented RAM.
-fn layout(mappings:&[Mapping])->Result<[bool;256],Error> {
+/// Count only populated prefixes at each directory level. The input is ordered,
+/// so adjacent mappings can share tables without a heap allocation or a scan
+/// over unpopulated virtual space. Physical DMA aperture limits are independent
+/// of the GPU's 49-bit virtual address space.
+fn layout(mappings:&[Mapping])->Result<[usize;4],Error> {
     if mappings.is_empty() {return Err(Error::Bounds);}
-    let mut present=[false;256];let mut previous_end=VA_BASE;
+    let mut counts=[0usize;4];let mut last=[None;4];let mut previous_end=VA_BASE;
     for m in mappings {
         let physical_limit=match m.aperture {Aperture::Vram=>1<<37,Aperture::CoherentRam=>1<<40};
         if m.va<VA_BASE || m.physical==0 || m.bytes==0 || (m.va|m.physical|m.bytes)&4095!=0
-            || m.va.checked_add(m.bytes).is_none_or(|end|end>VA_BASE+VA_BYTES)
+            || m.va.checked_add(m.bytes).is_none_or(|end|end>VA_LIMIT)
             || m.physical.checked_add(m.bytes).is_none_or(|end|end>physical_limit) {return Err(Error::Address);}
         if m.va<previous_end {return Err(Error::Overlap);}
         previous_end=m.va+m.bytes;
-        for index in (m.va>>21)..=((previous_end-1)>>21) {present[index as usize]=true;}
+        for (level,shift) in [47,38,29,21].into_iter().enumerate() {
+            let first=m.va>>shift;let end=(previous_end-1)>>shift;
+            let first=last[level].map_or(first,|old:u64|first.max(old+1));
+            if first<=end {
+                let added=usize::try_from(end-first+1).map_err(|_|Error::Bounds)?;
+                counts[level]=counts[level].checked_add(added).ok_or(Error::Bounds)?;
+            }
+            last[level]=Some(end);
+        }
     }
-    Ok(present)
+    Ok(counts)
 }
-pub fn table_bytes(mappings:&[Mapping])->Result<usize,Error> {
-    Ok((4+layout(mappings)?.iter().filter(|&&p|p).count())*4096)
+fn bytes(counts:[usize;4])->Result<usize,Error> {
+    counts.into_iter().try_fold(1usize,|sum,n|sum.checked_add(n).ok_or(Error::Bounds))?
+        .checked_mul(4096).ok_or(Error::Bounds)
 }
-/// Four directory pages plus one page per populated 2 MiB region. All leaves
-/// outside the explicit mappings stay invalid, including holes between regions.
-/// Caller owns the entire table allocation through channel quiescence.
+pub fn table_bytes(mappings:&[Mapping])->Result<usize,Error> {bytes(layout(mappings)?)}
+/// Build a private, unpublished five-level tree. Every absent mapping remains
+/// invalid, including gaps in high VA arenas. Caller retains the whole table
+/// allocation through channel quiescence; this is not a live rebind operation.
+/// Validation completes before touching output. Storage is grouped by level,
+/// preserving the old single-PD0 layout for existing low-address callers.
 pub fn build(out:&mut [u8],root:u64,mappings:&[Mapping])->Result<(),Error> {
-    let present=layout(mappings)?;
-    let bytes=(4+present.iter().filter(|&&p|p).count())*4096;
-    if out.len()!=bytes {return Err(Error::Bounds);}
-    if root==0 || root&4095!=0 || root.checked_add(bytes as u64).is_none_or(|end|end>1<<40) {
+    let counts=layout(mappings)?;let size=bytes(counts)?;
+    if out.len()!=size {return Err(Error::Bounds);}
+    if root==0 || root&4095!=0 || root.checked_add(size as u64).is_none_or(|end|end>1<<40) {
         return Err(Error::Address);
     }
     out.fill(0);
-    // PDE aperture 2 = coherent sysmem; volatile prevents stale cached tables.
-    for i in 0..3 {put(out,i*4096,((root+(i as u64+1)*4096)>>4)|0xc);}
-    let mut tables=[0usize;256];let mut next=4;
-    for (index,&used) in present.iter().enumerate() {if used {
-        tables[index]=next;
-        put(out,3*4096+index*16+8,((root+next as u64*4096)>>4)|0xc);next+=1;
-    }}
+    let mut next=[1,1+counts[0],1+counts[0]+counts[1],1+counts[0]+counts[1]+counts[2]];
+    let mut last=[u64::MAX;4];let mut tables=[0usize;4];
     for m in mappings {
-        for page in 0..m.bytes/4096 {
-            let va=m.va+page*4096;
-            let flags=match m.aperture {Aperture::Vram=>1,Aperture::CoherentRam=>0xd};
-            put(out,tables[(va>>21) as usize]*4096+((va>>12)&511) as usize*8,
-                ((m.physical+page*4096)>>4)|flags);
+        let end=m.va+m.bytes;let mut va=m.va;
+        while va<end {
+            for (level,(shift,mask,stride,half)) in [(47,3,8,0),(38,511,8,0),(29,511,8,0),(21,255,16,8)].into_iter().enumerate() {
+                let key=va>>shift;
+                if last[level]==key {continue;}
+                let parent=if level==0 {0} else {tables[level-1]};
+                let child=next[level];next[level]+=1;
+                // Coherent sysmem PDE, volatile: no stale cached table backing.
+                put(out,parent*4096+((va>>shift)&mask) as usize*stride+half,
+                    ((root+child as u64*4096)>>4)|0xc);
+                tables[level]=child;last[level]=key;
+            }
+            let leaf_end=end.min((va|(1<<21)-1)+1);
+            while va<leaf_end {
+                let flags=match m.aperture {Aperture::Vram=>1,Aperture::CoherentRam=>0xd};
+                put(out,tables[3]*4096+((va>>12)&511) as usize*8,
+                    ((m.physical+va-m.va)>>4)|flags);
+                va+=4096;
+            }
         }
     }
     Ok(())
