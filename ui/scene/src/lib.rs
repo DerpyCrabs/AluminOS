@@ -4,6 +4,7 @@
 extern crate alloc;
 
 pub mod surface;
+pub mod composition;
 pub use surface::{SurfaceError, SurfaceId, SurfacePool};
 
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
@@ -353,6 +354,12 @@ pub struct Image {
 struct ImageRegion { offset: usize, width: u32, height: u32, length: usize }
 
 impl Image {
+    /// Same immutable publication and view, without reading pixel storage.
+    /// Retaining either Image keeps the identity alive; thawing requires all
+    /// readers to retire, so a later mutable publication cannot match it.
+    pub fn same_publication(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.frame, &other.frame) && self.region == other.region
+    }
     pub fn is_opaque(&self) -> bool { self.opaque }
     /// Recover the same pixel allocation only when no other Image retains it.
     pub fn try_into_frame(self) -> core::result::Result<Frame, Self> {
@@ -498,32 +505,12 @@ impl CpuRenderer {
 
     fn paint_region(&mut self, scene: &Scene, frame: &mut Frame, screen: Bounds) -> bool {
         let mut opaque = false;
-        let mut pending = Vec::new();
-        for id in scene.roots.iter().rev() {
-            pending.push((*id, 0i64, 0i64, screen));
-        }
-        while let Some((id, parent_x, parent_y, inherited_clip)) = pending.pop() {
-            let entry = &scene.nodes[&id];
-            let node = &entry.node;
-            let x = parent_x.saturating_add(i64::from(node.position.x));
-            let y = parent_y.saturating_add(i64::from(node.position.y));
-            let clip = match node.clip {
-                Some(r) => inherited_clip.intersect(Bounds::rect(
-                    x.saturating_add(i64::from(r.x)),
-                    y.saturating_add(i64::from(r.y)),
-                    r.width,
-                    r.height,
-                )),
-                None => inherited_clip,
-            };
-            if clip.left >= clip.right || clip.top >= clip.bottom {
-                continue;
-            }
+        scene.visit_content(screen, |_, content, clip, x, y| {
             if let Content::Solid {
                 width,
                 height,
                 color,
-            } = &node.content
+            } = content
             {
                 let area = clip.intersect(Bounds::rect(x, y, *width, *height));
                 if area.left < area.right && area.top < area.bottom && color.a != 0 {
@@ -555,17 +542,46 @@ impl CpuRenderer {
                     }
                 }
             }
-            if let Content::Image(image) = &node.content {paint_image_content(image,frame,clip,x,y);}
-            if let Content::Images(images) = &node.content {
+            if let Content::Image(image) = content {paint_image_content(image,frame,clip,x,y);}
+            if let Content::Images(images) = content {
                 for (position,image) in images {
                     paint_image_content(image,frame,clip,x.saturating_add(i64::from(position.x)),y.saturating_add(i64::from(position.y)));
                 }
             }
+        });
+        opaque
+    }
+}
+
+impl Scene {
+    fn visit_content<'a>(&'a self, screen: Bounds,
+        mut visit: impl FnMut(NodeId, &'a Content, Bounds, i64, i64)) {
+        let mut pending = Vec::new();
+        for id in self.roots.iter().rev() {
+            pending.push((*id, 0i64, 0i64, screen));
+        }
+        while let Some((id, parent_x, parent_y, inherited_clip)) = pending.pop() {
+            let entry = &self.nodes[&id];
+            let node = &entry.node;
+            let x = parent_x.saturating_add(i64::from(node.position.x));
+            let y = parent_y.saturating_add(i64::from(node.position.y));
+            let clip = match node.clip {
+                Some(r) => inherited_clip.intersect(Bounds::rect(
+                    x.saturating_add(i64::from(r.x)),
+                    y.saturating_add(i64::from(r.y)),
+                    r.width,
+                    r.height,
+                )),
+                None => inherited_clip,
+            };
+            if clip.left >= clip.right || clip.top >= clip.bottom {
+                continue;
+            }
+            visit(id, &node.content, clip, x, y);
             for child in entry.children.iter().rev() {
                 pending.push((*child, x, y, clip));
             }
         }
-        opaque
     }
 }
 

@@ -226,3 +226,27 @@ fn independent_view_publications_share_one_damage_flush_without_losing_pixels() 
     }
     assert_eq!(compose(false),compose(true));
 }
+
+#[test]
+fn composition_backend_failure_preserves_damage_without_cpu_frame() {
+    let mut desktop = aluminos_desktop::Desktop::new(100, 80).unwrap();
+    let mut submitted = Vec::new();
+    let failed = desktop.compose_pending::<(), aluminos_scene::Error>(|scene, damage| {
+        submitted = damage.to_vec();
+        let mut draws = 0;
+        scene.visit_draws(100, 80, |_| draws += 1);
+        assert!(draws > 0);
+        Err(aluminos_scene::Error::NoSpace)
+    });
+    assert_eq!(failed, Err(aluminos_scene::Error::NoSpace));
+    assert!(!submitted.is_empty());
+    let (_, accepted) = desktop.compose_pending::<(), aluminos_scene::Error>(|_, damage| {
+        assert_eq!(damage, submitted);
+        Ok(())
+    }).unwrap();
+    assert_eq!(accepted, submitted);
+    desktop.compose_pending::<(), aluminos_scene::Error>(|_, damage| {
+        assert!(damage.is_empty());
+        Ok(())
+    }).unwrap();
+}

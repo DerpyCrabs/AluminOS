@@ -762,14 +762,23 @@ impl Desktop {
     /// Render the union exactly once; the output must retain the previous pixels.
     pub fn render_pending(&mut self, frame: &mut Frame) -> Result<Vec<Rect>,Error> {
         if frame.width()!=self.width || frame.height()!=self.height {return Err(Error::InvalidFrame);}
+        self.compose_pending(|scene, damage| CpuRenderer.render_damage(scene, frame, damage))
+            .map(|(_, damage)| damage)
+    }
+    /// Prepare the retained scene for a backend without allocating or painting
+    /// a CPU output frame. Damage is consumed only if the backend accepts it;
+    /// on failure it remains pending for retry. The backend owns any resources
+    /// retained beyond the callback and must make its own submission atomic.
+    pub fn compose_pending<T, E: From<Error>>(&mut self,
+        compose: impl FnOnce(&Scene, &[Rect]) -> Result<T, E>) -> Result<(T, Vec<Rect>), E> {
         self.sync_popups()?;
         if self.shell_regions_dirty {self.refresh_shell_regions(false)?;}
         if let Some(rect)=self.deferred_cursor_damage {
             if let Some(damage)=self.prepare_damage(core::iter::once(rect))? {self.damage=damage;}
             self.deferred_cursor_damage=None;
         }
-        CpuRenderer.render_damage(&self.scene,frame,&self.damage)?;
-        Ok(core::mem::take(&mut self.damage))
+        let result = compose(&self.scene, &self.damage)?;
+        Ok((result, core::mem::take(&mut self.damage)))
     }
     fn cursor_bounds(&self)->Option<Rect> {
         let node=self.scene.get(self.cursor).ok()?;
