@@ -398,6 +398,9 @@ struct nvkmd_pdev *aluminos_nvk_physical_device(void *owner, const struct alumin
    for (unsigned i = 0; i < 6; i++)
       if (id->classes[i] > UINT16_MAX) return NULL;
    if (!owner || !ops || !ops->allocate || !ops->free || !ops->execute || !ops->allocate_va || !ops->bind_va || !ops->free_va || !ops->allocate_vram || !ops->memory_budget) return NULL;
+   /* SM86's hardware carveout encodings; do not invent capabilities for
+    * architectures whose native execution path has not been implemented. */
+   if (info->sm != 86) return NULL;
    struct native_physical *p = calloc(1, sizeof(*p));
    if (!p) return NULL;
    p->owner = owner; p->callbacks = *ops; p->base.ops = &physical_ops;
@@ -420,6 +423,10 @@ struct nvkmd_pdev *aluminos_nvk_physical_device(void *owner, const struct alumin
    p->base.dev_info.cls_compute = id->classes[4];
    p->base.dev_info.cls_gpfifo = id->classes[5];
    p->base.dev_info.sm = info->sm;
+   const uint16_t shared_kib[] = { 0, 8, 16, 32, 64, 100 };
+   p->base.dev_info.sm_smem_size_count = ARRAY_SIZE(shared_kib);
+   memcpy(p->base.dev_info.sm_smem_sizes_kB, shared_kib, sizeof(shared_kib));
+   p->base.dev_info.max_smem_per_wg_kB = 100;
    p->base.dev_info.tpc_count = info->tpc_count;
    p->base.dev_info.mp_per_tpc = info->mp_per_tpc;
    p->base.dev_info.max_warps_per_mp = info->max_warps_per_mp;

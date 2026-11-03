@@ -566,6 +566,11 @@ def validate_mesa_result(code, serial):
     if not (0 < heap <= physical and 0 <= free <= heap and 0 <= mappable <= physical and 0 < native_heap <= physical and 0 <= native_free <= native_heap) or any(x % 1024 for x in (physical, heap, free, mappable, native_heap, native_free)):
         raise RuntimeError('Invalid native VRAM heap sizes')
     marker = 'AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=false'
+    frontend = [line for line in lines if line.startswith('AluminOS: MESA Vulkan physical ')]
+    device = re.search(r' device=([0-9a-f]+) ', identity[0]).group(1)
+    expected = [f'AluminOS: MESA Vulkan physical generation={i} device={device} heaps=2 types=2 shared=49152 valid=1' for i in range(2)]
+    if frontend != expected or marker not in lines or not (lines.index(identity[0]) < lines.index(frontend[0]) < lines.index(frontend[1]) < lines.index(marker)):
+        raise RuntimeError('Incomplete native Vulkan physical-device lifecycle')
     compiler = [line for line in lines if line == 'AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false']
     entry = [line for line in lines if re.fullmatch(r'AluminOS: CXX entry=0 constructors=[1-9][0-9]* tls=[1-9][0-9]* thread=[1-9][0-9]* returned=true', line)]
     if code != 33 or lines.count(marker) != 1 or len(compiler) != 1 or len(entry) != 1 or lines.count('AluminOS: TEST PASS') != 1 or 'AluminOS: TEST FAIL' in lines:

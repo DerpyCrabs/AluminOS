@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build NVK's Vulkan frontend against the native SDK, without Nouveau winsys."""
 import ast
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -14,6 +15,19 @@ def replace_once(text, old, new):
     if text.count(old) != 1:
         raise ValueError('pinned NVK source changed: ' + old[:80])
     return text.replace(old, new)
+
+
+def native_build_id(root):
+    # Include pinned dependencies and all native adapters, in stable path order.
+    digest = hashlib.sha256()
+    paths = list(root.iterdir()) + list((root / "native").rglob("*.rs"))
+    for path in sorted(paths):
+        if path.is_file() and path.suffix in ('.c', '.h', '.py', '.rs', '.json'):
+            data = path.read_bytes()
+            digest.update(path.relative_to(root).as_posix().encode() + b'\0')
+            digest.update(len(data).to_bytes(8, 'little'))
+            digest.update(data)
+    return digest.digest()
 
 
 def native_fourcc(text):
@@ -50,9 +64,11 @@ def adapt(name, text):
         text = replace_once(text, 'nvk_create_drm_physical_device(', 'nvk_create_native_physical_device(')
         text = replace_once(text, 'struct _drmDevice *drm_device,', 'struct nvkmd_pdev *nvkmd,')
         if name.endswith('.c'):
+            text = replace_once(text, '#include "nvk_instance.h"', '#include "nvk_instance.h"\n#include "nvk_native.h"')
             for include in ('nvkmd/nouveau/nvkmd_nouveau.h', 'vk_drm_syncobj.h'):
                 text = replace_once(text, '#include "' + include + '"\n', '')
             text = replace_once(text, '#include <sys/sysmacros.h>\n', '')
+            text = replace_once(text, '   vk_physical_device_dispatch_table_from_entrypoints(\n      &dispatch_table, &wsi_physical_device_entrypoints, false);\n', '')
             start = text.index('   struct nvkmd_pdev *nvkmd;\n', text.index('nvk_create_native_physical_device('))
             end = text.index("   /* We don't support anything pre-Kepler */", start)
             text = text[:start] + text[end:]
@@ -64,18 +80,57 @@ def adapt(name, text):
             marker = '   struct vk_features supported_features;'
             disabled = ('KHR_external_fence_fd', 'KHR_external_memory_fd', 'KHR_external_semaphore_fd',
                         'EXT_external_memory_dma_buf', 'EXT_image_drm_format_modifier',
-                        'EXT_physical_device_drm', 'NVX_binary_import', 'NVX_image_view_handle')
+                        'EXT_physical_device_drm', 'NVX_binary_import', 'NVX_image_view_handle',
+                        'KHR_timeline_semaphore', 'KHR_calibrated_timestamps', 'EXT_calibrated_timestamps')
             text = replace_once(text, marker, ''.join('   supported_extensions.' + n + ' = false;\n'
                                                      for n in disabled) + '\n' + marker)
+            text = replace_once(text, '      if (pdev->info.cls_eng3d >= MAXWELL_A) {',
+                                '      if (pdev->info.bar_size_B > 0 && pdev->info.cls_eng3d >= MAXWELL_A) {')
+            for feature in ('sparseBinding', 'sparseResidency2Samples', 'sparseResidency4Samples',
+                            'sparseResidency8Samples', 'sparseResidencyAliased', 'sparseResidencyBuffer',
+                            'sparseResidencyImage2D', 'sparseResidencyImage3D'):
+                text = replace_once(text, '.' + feature + ' = info->cls_eng3d >= MAXWELL_B,',
+                                    '.' + feature + ' = false,')
+            for feature in ('sparseImageFloat32Atomics', 'sparseImageFloat32AtomicAdd', 'timelineSemaphore',
+                            'bufferDeviceAddressCaptureReplay', 'bufferDeviceAddressCaptureReplayEXT'):
+                text = replace_once(text, '.' + feature + ' = true,', '.' + feature + ' = false,')
+            text = replace_once(text, '.sparseImageInt64Atomics = info->cls_eng3d >= MAXWELL_A,',
+                                '.sparseImageInt64Atomics = false,')
+            text = replace_once(text, '.apiVersion = nvk_get_vk_version(info),',
+                                '.apiVersion = VK_API_VERSION_1_1,')
+            text = text.replace('VK_QUEUE_SPARSE_BINDING_BIT', '0')
+            text = replace_once(text, 'os_get_gpu_heap_size(instance->drirc.misc.heap_memory_percent,\n                           &instance->drirc.misc.heap_memory_percent)',
+                                'aluminos_nvk_sysmem(&instance->vk, false)')
+            start = text.index('   uint64_t sysmem_size_B = 0;', text.index('nvk_get_sysmem_heap_available('))
+            end = text.index('\n}', start)
+            text = text[:start] + '   return aluminos_nvk_sysmem(pdev->vk.instance, true);' + text[end:]
+    elif name == 'nvk_image.c':
+        text = replace_once(text, '      return wsi_common_create_swapchain_image(&pdev->wsi_device,\n                                               pCreateInfo,\n                                               pImage);',
+                            '      return VK_ERROR_FEATURE_NOT_PRESENT;')
+    elif name == 'nvk_shader.c':
+        # The exact pinned constants are already emitted by compiler_layout.py
+        # for standalone NAK. Keep one definition when the frontend is linked.
+        start = text.index('const struct nak_constant_offset_info nak_const_offsets_base = {')
+        end = text.index('\nstatic void\nshared_var_info', start)
+        text = text[:start] + text[end:]
+    elif name == 'nvk_instance.h':
+        text = replace_once(text, '   struct vk_instance vk;',
+                            '   struct vk_instance vk;\n   void *native_context;')
     elif name == 'nvk_device.c':
+        text = replace_once(text, '   add_entrypoints(&b, &wsi_device_entrypoints, NVK_DISPATCH_TABLE_COUNT);\n', '')
         text = replace_once(text, '#include "vk_drm_syncobj.h"\n', '')
         text = replace_once(text, '      vk_device_set_drm_fd(&dev->vk, nvkmd_dev_get_drm_fd(dev->nvkmd));\n', '')
         text = replace_once(text, '      dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;\n', '')
     elif name == 'nvk_instance.c':
+        text = replace_once(text, '   vk_instance_dispatch_table_from_entrypoints(&dispatch_table,\n                                               &wsi_instance_entrypoints,\n                                               false);\n', '')
         text = replace_once(text, '.EXT_headless_surface = true,', '.EXT_headless_surface = false,')
         text = replace_once(text, '#include "nvk_instance.h"', '#include "nvk_instance.h"\n#include "nvk_native.h"')
         text = replace_once(text, '   instance->vk.physical_devices.try_create_for_drm =\n      nvk_create_drm_physical_device;',
                             '   instance->vk.physical_devices.enumerate = aluminos_nvk_enumerate;')
+        text = replace_once(text, '   nvk_init_debug_flags(instance);',
+                            '   instance->native_context = NULL;\n   nvk_init_debug_flags(instance);')
+        text = replace_once(text, '   vk_free(&instance->vk.alloc, instance);',
+                            '   aluminos_nvk_finish(instance->native_context);\n   vk_free(&instance->vk.alloc, instance);')
         start = text.index('   const struct build_id_note *note =')
         end = text.index('   *pInstance =', start)
         text = text[:start] + '''   if (!aluminos_nvk_build_id(instance->driver_build_sha,
@@ -120,6 +175,9 @@ def run(work, sdk, env):
                   (work / 'target-nak-c/nil.h').read_bytes())
     write_changed(out / 'nvk_native_memory.h', Path(__file__).with_name('nvk_native_memory.h').read_bytes())
     write_changed(out / 'nvk_native.h', Path(__file__).with_name('nvk_native.h').read_bytes())
+    build_id = native_build_id(Path(__file__).parent)
+    write_changed(out / 'nvk_native_build_id.h',
+                  ('static const uint8_t native_build_id[] = {' + ','.join(map(str, build_id)) + '};\n').encode())
     headers = source / 'src/nouveau/headers'
     previous = {}
     push_sources = []
@@ -158,7 +216,7 @@ def run(work, sdk, env):
                  work / 'target-build/src/compiler/nir', work / 'target-build/src/compiler', work / 'target-nak-c', source / 'src/nouveau/compiler', source / 'src/nouveau/mme',
                  source / 'src/nouveau', source / 'src/vulkan/wsi', work / 'target-build/src/vulkan/wsi']
     sources = [out / n for n in files if n.endswith('.c')]
-    sources += [Path(__file__).with_name('nvk_native_sync.c'), Path(__file__).with_name('nvk_native_memory.c'), out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
+    sources += [Path(__file__).with_name('nvk_native.c'), Path(__file__).with_name('nvk_native_sync.c'), Path(__file__).with_name('nvk_native_memory.c'), out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
     mme = source / 'src/nouveau/mme'
     sources += [mme / n for n in file_list((mme / 'meson.build').read_text(), 'libnouveau_mme_files') if n.endswith('.c')]
     ninja = ['rule cc', '  command = $command', '  depfile = $out.d', '  deps = gcc',

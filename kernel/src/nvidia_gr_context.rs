@@ -20,6 +20,7 @@ pub(super) struct Context {
     addresses:crate::nvidia_gpu_va::Space,
 }
 impl Context {
+    pub(super) fn memory_budget(&self)->(u64,u64) { self.frames.memory_budget() }
     /// The caller reserves [base,limit) for this context. Existing mappings
     /// must not occupy the arena, including alignment gaps and unused tail.
     pub(super) fn prepare(domain:&'static crate::dma::Domain<'static,'static>,

@@ -57,15 +57,26 @@ fn main() {
             ("target-nak-c", "nak_c"),
             ("target-nvk", "nvk"),
             ("target-build/src/vulkan/runtime", "vulkan_lite_runtime"),
+            ("target-build/src/vulkan/runtime", "vulkan_instance"),
+            ("target-build/src/vulkan/runtime", "vulkan_runtime"),
+            ("target-build/src/compiler/spirv", "vtn"),
+            ("target-build/src/util", "xmlconfig"),
+            ("target-build/src/util/blake3", "blake3"),
             ("target-build/src/vulkan/util", "vulkan_util"),
             ("target-compiler-rust", "compiler_rust_helpers"),
         ] {
-            let directory = work.join(directory);
+            let whole = ["nvk", "vulkan_lite_runtime", "vulkan_runtime", "vulkan_instance", "vulkan_util"].contains(&library);
+            let directory = work.join(if whole { "target-dispatch" } else { directory });
             let archive = directory.join(format!("lib{library}.a"));
             assert!(archive.is_file(), "missing native compiler archive: {}", archive.display());
             println!("cargo:rerun-if-changed={}", archive.display());
             println!("cargo:rustc-link-search=native={}", directory.display());
-            println!("cargo:rustc-link-lib=static={library}");
+            // Mesa's generated dispatch tables use weak entrypoint references.
+            // They do not extract implementations from a lazy static archive.
+            let modifier = if whole {
+                "static:+whole-archive"
+            } else { "static" };
+            println!("cargo:rustc-link-lib={modifier}={library}");
         }
     }
 }

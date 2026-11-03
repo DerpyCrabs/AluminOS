@@ -180,6 +180,7 @@ mod owned {
         hhdm: u64,
     }
     impl Frames {
+        pub fn memory_budget(&self) -> (u64,u64) { self.pool.memory_budget() }
         /// Numeric extent count/free pages/largest free extent; no exposed lease.
         pub fn availability(&self) -> (usize,u64,u64) {self.pool.availability()}
         /// Exact-size backing for a virtual view. Prefer large-leaf alignment

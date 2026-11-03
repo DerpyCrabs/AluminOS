@@ -122,6 +122,10 @@ impl RetainedDisplay {
         if self.control.failed {return Err(HostError::Denied.into());}
         Ok(self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.info)
     }
+    pub fn render_sysmem_capacity(&self)->Result<(u64,u64),Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        Ok(self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.memory_budget())
+    }
     pub fn render_vram_capacity(&self)->Result<(u64,u64),Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         Ok(self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.heap.capacity())

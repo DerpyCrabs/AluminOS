@@ -1,8 +1,31 @@
 import unittest
-from target_nvk import adapt, file_list, replace_once, native_fourcc, nvk_command, verify_no_kernel_winsys
+import tempfile
+from pathlib import Path
+from target_nvk import adapt, file_list, replace_once, native_fourcc, nvk_command, verify_no_kernel_winsys, native_build_id
 
 
 class NativeNvkSources(unittest.TestCase):
+    def test_build_identity_tracks_sources_not_locations_or_run_output(self):
+        with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
+            a, b = Path(first), Path(second)
+            for root in (a, b):
+                (root / 'sources.json').write_text('{"sha": "pinned"}')
+                (root / 'backend.c').write_text('original')
+            original = native_build_id(a)
+            self.assertEqual(len(original), 32)
+            self.assertEqual(original, native_build_id(b))
+            (a / 'run.log').write_text('diagnostic')
+            self.assertEqual(original, native_build_id(a))
+            (a / 'backend.c').write_text('changed')
+            self.assertNotEqual(original, native_build_id(a))
+            (a / 'backend.c').write_text('original')
+            (a / 'sources.json').write_text('{"sha": "updated"}')
+            self.assertNotEqual(original, native_build_id(a))
+
+    def test_instance_owns_native_context(self):
+        result = adapt('nvk_instance.h', '// SPDX-License-Identifier: MIT\nstruct x {\n   struct vk_instance vk;\n};')
+        self.assertIn('void *native_context;', result)
+
     def test_strict_pinned_edits(self):
         self.assertEqual(replace_once('abc', 'b', 'd'), 'adc')
         for text in ('ac', 'abbc'):

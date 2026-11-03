@@ -14,7 +14,7 @@ import subprocess
 from check_rust import cached_archive
 from prepare import prepare
 from target_bindings import run as build_bindings
-from target_nak_c import run as build_nak_c
+from target_nak_c import run as build_nak_c, write_changed
 from target_nak_bindings import run as build_nak_bindings
 from target_nak_rust import run as build_nak_rust
 from target_nil import run as build_nil
@@ -164,7 +164,10 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
                         '-Dglx=disabled', '-Degl=disabled', '-Dopengl=false', '-Dgles1=disabled',
                         '-Dgles2=disabled', '-Dgbm=disabled', '-Dbuild-tests=false',
                         '-Dmesa-clc=auto', '-Dllvm=disabled', '-Dshader-cache=disabled'], env=env, check=True)
+    subprocess.run(['python3', '-m', 'mesonbuild.mesonmain', 'configure', str(build),
+                    '-Dxmlconfig=disabled'], env=env, check=True)
     subprocess.run(['ninja', '-C', str(build), '-j4', 'src/compiler/nir/libnir.a',
+                    'src/compiler/spirv/libvtn.a', 'src/util/libxmlconfig.a', 'src/util/blake3/libblake3.a',
                     'src/compiler/libcompiler.a', 'src/util/libmesa_util.a',
                     'src/util/libmesa_util_simd.a', 'src/util/libmesa_util_clflush.a',
                     'src/util/libmesa_util_clflushopt.a', 'src/c11/impl/libmesa_util_c11.a',
@@ -174,6 +177,29 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
     build_bindings(work, sdk, env)
     build_nak_c(work, sdk, env)
     build_nvk(work, sdk, env)
+    # Rust bundles whole-archive inputs as nested archives. Meson's thin
+    # archives contain relative object paths, which break after relocation.
+    # Materialize ordinary archives before passing them to Cargo.
+    dispatch = work / 'target-dispatch'
+    dispatch.mkdir(exist_ok=True)
+    for relative in ('target-nvk/libnvk.a',
+                     'target-build/src/vulkan/runtime/libvulkan_lite_runtime.a',
+                     'target-build/src/vulkan/runtime/libvulkan_instance.a',
+                     'target-build/src/vulkan/runtime/libvulkan_runtime.a',
+                     'target-build/src/vulkan/util/libvulkan_util.a'):
+        original = work / relative
+        destination = dispatch / original.name
+        temporary = destination.with_suffix('.tmp.a')
+        if any(c in str(original) + str(temporary) for c in '\n\r'):
+            raise ValueError('invalid archive path')
+        subprocess.run([str(llvm / 'llvm-ar'), '-M'],
+                       input=f'CREATE {temporary}\nADDLIB {original}\nSAVE\nEND\n',
+                       text=True, env=env, check=True)
+        data = temporary.read_bytes()
+        if not data.startswith(b'!<arch>\n'):
+            raise ValueError('dispatch archive must own its object bytes')
+        write_changed(destination, data)
+        temporary.unlink()
     build_nak_bindings(work, env)
     build_nak_rust(work, env)
     build_nil(work, sdk, env)

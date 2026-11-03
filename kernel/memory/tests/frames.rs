@@ -152,3 +152,18 @@ fn memory_backed_boot_islands_and_retained_leases_stay_excluded() {
     drop(leases);
     assert_eq!(pool.availability(),(699,698,1));
 }
+
+#[test]
+fn budget_excludes_reservations_and_tracks_owned_leases() {
+    let pool = NumericFramePool::<16>::new(&[range(1, 15), range(32, 8)], &[range(4, 3)]).unwrap();
+    assert_eq!(pool.memory_budget(), (20 * PAGE_SIZE, 20 * PAGE_SIZE));
+    let a = pool.allocate(4, 4).unwrap();
+    let b = pool.allocate(2, 1).unwrap();
+    assert_eq!(pool.memory_budget(), (20 * PAGE_SIZE, 14 * PAGE_SIZE));
+    assert_eq!(pool.allocate(100, 1).err(), Some(FrameError::OutOfMemory));
+    assert_eq!(pool.memory_budget(), (20 * PAGE_SIZE, 14 * PAGE_SIZE));
+    drop(a);
+    assert_eq!(pool.memory_budget(), (20 * PAGE_SIZE, 18 * PAGE_SIZE));
+    drop(b);
+    assert_eq!(pool.memory_budget(), (20 * PAGE_SIZE, 20 * PAGE_SIZE));
+}

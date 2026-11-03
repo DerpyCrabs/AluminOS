@@ -16,6 +16,7 @@ struct Operations {
     bind_va:unsafe extern "C" fn(*mut c_void,u64,u64,u64,u64,u64)->i32,
     free_va:unsafe extern "C" fn(*mut c_void,u64)->i32,
     allocate_vram:unsafe extern "C" fn(*mut c_void,u64,u64,*mut Memory)->i32,
+    sysmem_budget:unsafe extern "C" fn(*mut c_void,*mut u64,*mut u64)->i32,
     memory_budget:unsafe extern "C" fn(*mut c_void,*mut u64,*mut u64)->i32,
 }
 fn status(error:Error)->i32 {
@@ -41,6 +42,11 @@ unsafe extern "C" fn allocate_vram(owner:*mut c_void,bytes:u64,alignment:u64,out
         // RM/page-table failure may have retained a partially created object.
         // Keep admission stopped rather than treating it as a retryable OOM.
         Err(e)=>if gpu.render_vram_capacity().is_ok() {status(e)}else{-4},
+    }
+}
+unsafe extern "C" fn sysmem_budget(owner:*mut c_void,total:*mut u64,available:*mut u64)->i32 {
+    match unsafe {(&*owner.cast::<RetainedDisplay>()).render_sysmem_capacity()} {
+        Ok((size,free))=>{unsafe {total.write(size);available.write(free);}0},Err(e)=>status(e),
     }
 }
 unsafe extern "C" fn memory_budget(owner:*mut c_void,total:*mut u64,available:*mut u64)->i32 {
@@ -78,10 +84,11 @@ unsafe extern "C" fn free_va(owner:*mut c_void,id:u64)->i32 {
     match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_free_view(id)} {Ok(())=>0,Err(e)=>status(e)}
 }
 unsafe extern "C" {
+    fn aluminos_nvk_frontend_qualification(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo)->bool;
     fn aluminos_nvk_memory_qualification(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo)->bool;
 }
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
-    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,memory_budget};
+    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget};
     let info=gpu.render_info().expect("native GPU topology");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA topology=gsp sm={} tpc={} mp-per-tpc={} warps={} gpc={}\n",
         info.sm,info.tpc_count,info.mp_per_tpc,info.max_warps_per_mp,info.gpc_count).as_bytes());
@@ -95,4 +102,5 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     // SAFETY: both borrows remain live; C destroys all nvkmd objects before it
     // returns, and callbacks cannot unwind through the non-unwind C boundary.
     assert!(unsafe {aluminos_nvk_memory_qualification((gpu as *mut RetainedDisplay).cast(),&ops,&info)},"native nvkmd memory");
+    assert!(unsafe {aluminos_nvk_frontend_qualification((gpu as *mut RetainedDisplay).cast(),&ops,&info)},"native Vulkan frontend");
 }

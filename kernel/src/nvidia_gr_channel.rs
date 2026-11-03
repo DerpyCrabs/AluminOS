@@ -20,6 +20,7 @@ struct Vram {lease:crate::nvidia_gpu_va::Lease,physical:u64,handle:u32}
 struct View {lease:crate::nvidia_gpu_va::Lease,kind:u8,bindings:crate::nvidia_gpu_bindings::Bindings}
 struct Pending {next:u32,serial:u32,fenced:bool,completion:ce::ValueCompletion}
 impl Channel {
+    pub(super) fn memory_budget(&self)->(u64,u64) { self.context.memory_budget() }
     const FENCE:u64=0x222000;
     pub(super) fn prepare(device:&'static crate::pci_device::Device<'static>,
         host:&'static crate::acpi_host::BootstrapHost,domain:&'static crate::dma::Domain<'static,'static>,

@@ -389,6 +389,22 @@ impl<const N: usize> NumericFramePool<N> {
         })
     }
 
+    /// Managed and currently free bytes, excluding permanent reservations.
+    /// This is a snapshot, not a promise that a contiguous allocation will fit.
+    pub fn memory_budget(&self) -> (u64, u64) {
+        let state = self.state.lock();
+        let (mut total, mut free) = (0, 0);
+        let mut i = state.head;
+        while i != NONE {
+            let entry = state.node(i);
+            let bytes = entry.end - entry.start;
+            total += bytes;
+            if entry.free { free += bytes; }
+            i = entry.next;
+        }
+        (total, free)
+    }
+
     /// Numeric diagnostics only; no allocation or memory-access authority.
     pub fn availability(&self) -> (usize, u64, u64) {
         let state = self.state.lock();

@@ -296,6 +296,9 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
             .arg(root.join("scripts/test-kernel-layout.py"))
             .arg(&kernel),
     )?;
+    if case == ImageCase::MesaNvidia {
+        checked(Command::new("python3").arg(root.join("toolchains/mesa/check_dispatch.py")).arg(&kernel))?;
+    }
     if matches!(case,ImageCase::Cxx|ImageCase::MesaNvidia) {
         let retained = invocation.join("cxx-kernel.elf");
         fs::copy(&kernel, &retained)?;
@@ -1406,6 +1409,9 @@ fn run() -> Result<()> {
         return architecture_check(&root);
     }
     let host_result = if action == "host-test" && matches!(selected_case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::BrowserNvidia)) {
+        if selected_case == Some(ImageCase::MesaNvidia) {
+            checked(Command::new("cargo").args(["test", "-p", "aluminos-memory", "--test", "frames"]).current_dir(&root))?;
+        }
         checked(Command::new("cargo").args(["test", "-p", "aluminos-scene"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-desktop", "--test", "shell_frame"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-display"]).current_dir(&root))?;
