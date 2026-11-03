@@ -559,7 +559,7 @@ def validate_mesa_result(code, serial):
     identity = [line for line in lines if re.fullmatch(r'AluminOS: MESA identity=pci-gsp chipset=[0-9a-f]+ device=[0-9a-f]+ pci=[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] classes=[0-9a-f]+(?:,[0-9a-f]+){5}', line)]
     if len(identity) != 1:
         raise RuntimeError('Missing native PCI/GSP identity')
-    marker = 'AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=verified exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=roundtrip-alias-release sync=binary-timeout-wake-reset shutdown=verified vulkan=false'
+    marker = 'AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=verified exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=false'
     compiler = [line for line in lines if line == 'AluminOS: MESA compiler=nak sm=86 store-variants=3 qmd-version=3 program-address-bits=49 deterministic=true unwind-drops=1 nil=linear-tiled-mips-copy-recovery gpu-executed=false']
     entry = [line for line in lines if re.fullmatch(r'AluminOS: CXX entry=0 constructors=[1-9][0-9]* tls=[1-9][0-9]* thread=[1-9][0-9]* returned=true', line)]
     if code != 33 or lines.count(marker) != 1 or len(compiler) != 1 or len(entry) != 1 or lines.count('AluminOS: TEST PASS') != 1 or 'AluminOS: TEST FAIL' in lines:

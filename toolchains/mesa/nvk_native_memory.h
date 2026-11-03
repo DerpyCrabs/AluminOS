@@ -33,6 +33,7 @@ struct aluminos_nvk_memory_ops {
    VkResult (*allocate_va)(void *, uint64_t, uint64_t, uint8_t, uint64_t, struct aluminos_nvk_va *);
    VkResult (*bind_va)(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
    VkResult (*free_va)(void *, uint64_t);
+   VkResult (*allocate_vram)(void *, uint64_t, uint64_t, struct aluminos_nvk_memory *);
 };
 /* Memory portion of nvkmd only; this does not create a Vulkan physical device. */
 struct nvkmd_dev *aluminos_nvk_memory_device(void *, const struct aluminos_nvk_memory_ops *, const struct aluminos_nvk_render_info *);

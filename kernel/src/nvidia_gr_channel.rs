@@ -291,6 +291,9 @@ impl Channel {
                 !self.memory.iter().any(|m|push.address.checked_sub(m.lease.address())
                     .and_then(|offset|offset.checked_add(u64::from(push.bytes)))
                     .is_some_and(|end|end<=m.lease.bytes())) &&
+                !self.vram.iter().any(|m|push.address.checked_sub(m.lease.address())
+                    .and_then(|offset|offset.checked_add(u64::from(push.bytes)))
+                    .is_some_and(|end|end<=m.lease.bytes())) &&
                 !self.views.iter().any(|v|v.kind==0 && push.address.checked_sub(v.lease.address())
                     .is_some_and(|offset|v.bindings.covers(offset,u64::from(push.bytes)))) {return Err(HostError::Invalid.into());}
         }

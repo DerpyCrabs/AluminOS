@@ -15,6 +15,7 @@ struct Operations {
     allocate_va:unsafe extern "C" fn(*mut c_void,u64,u64,u8,u64,*mut Address)->i32,
     bind_va:unsafe extern "C" fn(*mut c_void,u64,u64,u64,u64,u64)->i32,
     free_va:unsafe extern "C" fn(*mut c_void,u64)->i32,
+    allocate_vram:unsafe extern "C" fn(*mut c_void,u64,u64,*mut Memory)->i32,
 }
 fn status(error:Error)->i32 {
     match error {Error::Host(aluminos_acpi::host::HostError::NoMemory)=>-2,_=>-4}
@@ -31,6 +32,15 @@ unsafe extern "C" fn allocate(owner:*mut c_void,bytes:u64,alignment:u64,out:*mut
 unsafe extern "C" fn free(owner:*mut c_void,id:u64)->i32 {
     // SAFETY: nvkmd revoked all host/command references before its final unref.
     match unsafe {(&mut *owner.cast::<RetainedDisplay>()).render_free_memory(id)} {Ok(())=>0,Err(e)=>status(e)}
+}
+unsafe extern "C" fn allocate_vram(owner:*mut c_void,bytes:u64,alignment:u64,out:*mut Memory)->i32 {
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    match gpu.render_allocate_vram(bytes,alignment) {
+        Ok((id,va))=>{unsafe {out.write(Memory {id,va,size:bytes,cpu:core::ptr::null_mut()});}0},
+        // RM/page-table failure may have retained a partially created object.
+        // Keep admission stopped rather than treating it as a retryable OOM.
+        Err(_)=>-4,
+    }
 }
 unsafe extern "C" fn execute(owner:*mut c_void,execs:*const Execute,count:u32)->i32 {
     if count==0 || count>510 || execs.is_null() {return -13;}
@@ -65,7 +75,7 @@ unsafe extern "C" {
     fn aluminos_nvk_memory_qualification(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo)->bool;
 }
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
-    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va};
+    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram};
     let info=gpu.render_info().expect("native GPU topology");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA topology=gsp sm={} tpc={} mp-per-tpc={} warps={} gpc={}\n",
         info.sm,info.tpc_count,info.mp_per_tpc,info.max_warps_per_mp,info.gpc_count).as_bytes());
