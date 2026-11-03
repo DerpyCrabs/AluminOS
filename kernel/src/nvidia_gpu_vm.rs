@@ -14,6 +14,26 @@ pub enum Aperture { Vram, CoherentRam }
 #[derive(Clone,Copy,Debug)]
 pub struct Mapping {pub va:u64,pub physical:u64,pub bytes:u64,pub aperture:Aperture}
 
+/// An unmapped VA interval that may not be used for ordinary allocations.
+/// Reservations consume address space only, never physical/table storage.
+#[derive(Clone,Copy,Debug)]
+pub struct Reservation {pub va:u64,pub bytes:u64}
+fn reserved_layout(mappings:&[Mapping],reserved:&[Reservation])->Result<[usize;4],Error> {
+    let counts=layout(mappings)?;let mut previous=VA_BASE;let mut mapping=0;
+    for r in reserved {
+        let end=r.va.checked_add(r.bytes).ok_or(Error::Address)?;
+        if r.va<VA_BASE || r.bytes==0 || (r.va|r.bytes)&4095!=0 || end>VA_LIMIT {return Err(Error::Address);}
+        if r.va<previous {return Err(Error::Overlap);}
+        previous=end;
+        while mapping<mappings.len() && mappings[mapping].va+mappings[mapping].bytes<=r.va {mapping+=1;}
+        if mapping<mappings.len() && mappings[mapping].va<end {return Err(Error::Overlap);}
+    }
+    Ok(counts)
+}
+pub fn table_bytes_reserved(mappings:&[Mapping],reserved:&[Reservation])->Result<usize,Error> {
+    bytes(reserved_layout(mappings,reserved)?)
+}
+
 fn put(out:&mut [u8],offset:usize,value:u64) {out[offset..offset+8].copy_from_slice(&value.to_le_bytes());}
 /// Count only populated prefixes at each directory level. The input is ordered,
 /// so adjacent mappings can share tables without a heap allocation or a scan
@@ -52,7 +72,12 @@ pub fn table_bytes(mappings:&[Mapping])->Result<usize,Error> {bytes(layout(mappi
 /// Validation completes before touching output. Storage is grouped by level,
 /// preserving the old single-PD0 layout for existing low-address callers.
 pub fn build(out:&mut [u8],root:u64,mappings:&[Mapping])->Result<(),Error> {
-    let counts=layout(mappings)?;let size=bytes(counts)?;
+    build_reserved(out,root,mappings,&[])
+}
+/// Validate all unmapped reservations before publishing any table bytes.
+/// Callers retain the same reservations when rebuilding this address space.
+pub fn build_reserved(out:&mut [u8],root:u64,mappings:&[Mapping],reserved:&[Reservation])->Result<(),Error> {
+    let counts=reserved_layout(mappings,reserved)?;let size=bytes(counts)?;
     if out.len()!=size {return Err(Error::Bounds);}
     if root==0 || root&4095!=0 || root.checked_add(size as u64).is_none_or(|end|end>1<<40) {
         return Err(Error::Address);

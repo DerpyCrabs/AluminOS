@@ -109,3 +109,33 @@ fn gpu_vm_high_arenas_cross_every_directory_boundary_without_aliasing() {
         assert_eq!(vm::build(&mut out,root,&[bad]),Err(vm::Error::Address));assert_eq!(out,original);
     }
 }
+
+#[test]
+fn gpu_vm_reservations_exclude_mappings_without_allocating_hole_tables() {
+    let map=Mapping {va:vm::VA_BASE,physical:0x100000,bytes:4096,aperture:Aperture::CoherentRam};
+    let high=vm::Reservation {va:1<<44,bytes:1<<32};
+    let size=vm::table_bytes_reserved(&[map],&[high]).unwrap();
+    assert_eq!(size,vm::table_bytes(&[map]).unwrap());
+    let mut ordinary=vec![0;size];let mut reserved=vec![0xcc;size];
+    vm::build(&mut ordinary,0x20000000,&[map]).unwrap();
+    vm::build_reserved(&mut reserved,0x20000000,&[map],&[high]).unwrap();
+    assert_eq!(ordinary,reserved);
+    for va in [high.va,high.va+4096,high.va+high.bytes-4096] {
+        let bad=[map,Mapping {va,..map}];let mut out=vec![0xcc;size];
+        assert_eq!(vm::table_bytes_reserved(&bad,&[high]),Err(vm::Error::Overlap));
+        assert_eq!(vm::build_reserved(&mut out,0x20000000,&bad,&[high]),Err(vm::Error::Overlap));
+        assert!(out.iter().all(|&b|b==0xcc));
+    }
+    for va in [high.va-4096,high.va+high.bytes] {
+        assert!(vm::table_bytes_reserved(&[map,Mapping {va,..map}],&[high]).is_ok());
+    }
+    for bad in [vm::Reservation {va:0,..high},vm::Reservation {va:high.va+1,..high},
+        vm::Reservation {bytes:0,..high},vm::Reservation {bytes:4097,..high},
+        vm::Reservation {va:vm::VA_LIMIT-4096,bytes:8192},vm::Reservation {va:u64::MAX-4095,bytes:8192}] {
+        assert!(vm::table_bytes_reserved(&[map],&[bad]).is_err());
+    }
+    assert_eq!(vm::table_bytes_reserved(&[map],&[high,high]),Err(vm::Error::Overlap));
+    let next=vm::Reservation {va:high.va+high.bytes,..high};
+    assert!(vm::table_bytes_reserved(&[map],&[high,next]).is_ok());
+    assert_eq!(vm::table_bytes_reserved(&[map],&[next,high]),Err(vm::Error::Overlap));
+}

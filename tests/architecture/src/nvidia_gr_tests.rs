@@ -133,3 +133,25 @@ fn nvidia_gr_context_layout_reserves_aligned_nonoverlapping_firmware_storage() {
     info[(3*26+24)*8+4..(3*26+24)*8+8].copy_from_slice(&3u32.to_le_bytes());
     assert!(gr::context_layout(&info,3,0x10001000,0x10020000).is_err());
 }
+
+#[test]
+fn nvidia_compute_initialization_programs_reserved_49bit_windows_and_ampere_caches() {
+    let windows=gr::ComputeWindows {shared:1<<44,local:(1<<44)+(1<<32)};
+    let words=gr::compute_initialize(0xc7c0,windows).unwrap();
+    let mut methods=Vec::new();let mut offset=0;
+    while offset<words.len() {
+        let h=words[offset];offset+=1;
+        assert_eq!(h>>29,1);assert_eq!((h>>13)&7,1);
+        for i in 0..((h>>16)&0x1fff) {
+            methods.push((((h&0xfff)+i)*4,words[offset]));offset+=1;
+        }
+    }
+    assert_eq!(methods,[(0,0xc7c0),(0x2a0,4096),(0x2a4,0),
+        (0x7b0,4097),(0x7b4,0),(0x298,0),(0x1424,0),(0x244,0)]);
+    assert!(gr::compute_initialize(0xc797,windows).is_err());
+    for bad in [0,1,(1<<44)+4096,1<<49,u64::MAX,windows.local] {
+        assert!(gr::compute_initialize(0xc7c0,gr::ComputeWindows {shared:bad,..windows}).is_err());
+        assert!(gr::compute_initialize(0xc7c0,gr::ComputeWindows {local:bad,shared:windows.local}).is_err());
+    }
+    assert!(gr::compute_initialize(0xc7c0,gr::ComputeWindows {shared:(1<<49)-(1<<32),local:1<<32}).is_ok());
+}

@@ -15,9 +15,9 @@ impl Context {
     /// must not occupy the arena, including alignment gaps and unused tail.
     pub(super) fn prepare(domain:&'static crate::dma::Domain<'static,'static>,
         frames:&'static crate::frame_owner::Frames,info:&[u8],engine:usize,
-        mappings:&[vm::Mapping],base:u64,limit:u64)->Result<Self,Error> {
+        mappings:&[vm::Mapping],reserved:&[vm::Reservation],base:u64,limit:u64)->Result<Self,Error> {
         let layout=gr::context_layout(info,engine,base,limit).map_err(|_|HostError::Invalid)?;
-        vm::table_bytes(mappings).map_err(|_|HostError::Invalid)?;
+        vm::table_bytes_reserved(mappings,reserved).map_err(|_|HostError::Invalid)?;
         if mappings.iter().any(|m|m.va<limit && m.va+m.bytes>base) {
             return Err(HostError::Invalid.into());
         }
@@ -35,12 +35,12 @@ impl Context {
             buffers.push(cpu.publish());
         }
         mappings.sort_by_key(|m|m.va);
-        let bytes=vm::table_bytes(&mappings).map_err(|_|HostError::Invalid)?;
+        let bytes=vm::table_bytes_reserved(&mappings,reserved).map_err(|_|HostError::Invalid)?;
         let pages=frames.allocate((bytes/4096) as u64,1).map_err(|_|HostError::NoMemory)?;
         let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1)
             .map_err(|_|HostError::Denied)?;
         let root=cpu.address().get();
-        vm::build(cpu.as_bytes_mut(),root,&mappings).map_err(|_|HostError::Invalid)?;
+        vm::build_reserved(cpu.as_bytes_mut(),root,&mappings,reserved).map_err(|_|HostError::Invalid)?;
         Ok(Self {buffers,tables:cpu.publish(),entries})
     }
     pub(super) fn root(&self)->u64 {self.tables.address().get()}

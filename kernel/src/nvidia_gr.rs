@@ -114,3 +114,35 @@ pub fn context_layout(info:&[u8],engine:usize,base:u64,limit:u64)
     if count==0 {return Err(Error::Address);}
     Ok(result)
 }
+
+/// Generic-pointer windows use only virtual address space. Reserve a whole
+/// 32-bit offset range for each, conservatively larger than Ampere's shared
+/// storage. This is a native allocation policy, not a physical memory size.
+#[derive(Clone,Copy,Debug)]
+pub struct ComputeWindows {pub shared:u64,pub local:u64}
+impl ComputeWindows {
+    pub const BYTES:u64=1<<32;
+    pub fn validate(self)->Result<(),Error> {
+        for base in [self.shared,self.local] {
+            if base==0 || base&(Self::BYTES-1)!=0 || base.checked_add(Self::BYTES).is_none_or(|end|end>1<<49) {
+                return Err(Error::Address);
+            }
+        }
+        if self.shared==self.local {return Err(Error::Address);}
+        Ok(())
+    }
+}
+/// Initialize C7C0 windows and invalidate its dispatch/descriptor caches.
+/// The caller must reserve both ranges before accepting any GPU mappings.
+/// Register offsets are from the C7C0 class, including sampler cache 0x1424
+/// (older compute classes use a different offset).
+pub fn compute_initialize(class_engine:u32,windows:ComputeWindows)->Result<[u32;14],Error> {
+    if class_engine&0xffff!=Class::Compute.id() || class_engine>>16>=31 {return Err(Error::Class);}
+    windows.validate()?;
+    Ok([header(0,1)|(1<<13),class_engine,
+        header(0x2a0,2)|(1<<13),(windows.shared>>32) as u32,windows.shared as u32,
+        header(0x7b0,2)|(1<<13),(windows.local>>32) as u32,windows.local as u32,
+        header(0x298,1)|(1<<13),0,
+        header(0x1424,1)|(1<<13),0,
+        header(0x244,1)|(1<<13),0])
+}

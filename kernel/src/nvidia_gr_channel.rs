@@ -10,7 +10,7 @@ pub(super) struct Channel {
     host:&'static crate::acpi_host::BootstrapHost,
     commands:RetainedBuffer,methods:RetainedBuffer,context:gr_context::Context,
     instance:u64,class:gr::Class,class_engine:u32,token:Option<u32>,
-    put:u32,serial:u32,pending:Option<Pending>,failed:bool,
+    put:u32,serial:u32,pending:Option<Pending>,failed:bool,windows:gr::ComputeWindows,
 }
 struct Pending {next:u32,serial:u32,fenced:bool,completion:ce::ValueCompletion}
 impl Channel {
@@ -32,9 +32,15 @@ impl Channel {
             vm::Mapping {va:ce::PUSH,physical:commands.address().get(),bytes:4096,aperture:vm::Aperture::CoherentRam},
             vm::Mapping {va:Self::FENCE,physical:commands.address().get()+8192,bytes:4096,aperture:vm::Aperture::CoherentRam},
         ];
-        let context=gr_context::Context::prepare(domain,frames,info,0,&mappings,1<<32,1<<38)?;
+        // A separate high VA arena, disjoint from context/code/data mappings.
+        // These are unmapped reservations; no physical 8 GiB is allocated.
+        let windows=gr::ComputeWindows {shared:1<<44,local:(1<<44)+gr::ComputeWindows::BYTES};
+        windows.validate().map_err(|_|HostError::Invalid)?;
+        let reserved=[vm::Reservation {va:windows.shared,bytes:gr::ComputeWindows::BYTES},
+            vm::Reservation {va:windows.local,bytes:gr::ComputeWindows::BYTES}];
+        let context=gr_context::Context::prepare(domain,frames,info,0,&mappings,&reserved,1<<32,1<<38)?;
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,token:None,
-            put:0,serial:0,pending:None,failed:false})
+            put:0,serial:0,pending:None,failed:false,windows})
     }
     pub(super) fn root(&self)->u64 {self.context.root()}
     pub(super) fn methods(&self)->u64 {self.methods.address().get()}
@@ -62,9 +68,14 @@ impl Channel {
         if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
         let token=self.token.ok_or(HostError::Invalid)?;
         let serial=self.serial.checked_add(1).ok_or(HostError::Invalid)?;
-        let compute;let graphics;
+        let mut compute=[0u32;24];let graphics;
         let words=match self.class {
-            gr::Class::Compute=>{compute=gr::compute_completion(self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;&compute[..]},
+            gr::Class::Compute=>{
+                let init=if self.serial==0 {14}else{0};
+                if init!=0 {compute[..14].copy_from_slice(&gr::compute_initialize(self.class_engine,self.windows).map_err(|_|HostError::Invalid)?);}
+                compute[init..init+10].copy_from_slice(&gr::compute_completion(self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?);
+                &compute[..init+10]
+            },
             gr::Class::Graphics=>{graphics=gr::release(self.class,self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;graphics.words()},
         };
         let entry=ce::entry(ce::PUSH,words.len()).map_err(|_|HostError::Invalid)?;
