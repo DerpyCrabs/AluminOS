@@ -131,7 +131,8 @@ pub fn leaf_offset(root:u64,bytes:usize,va:u64,mut read:impl FnMut(usize)->Resul
 }
 
 /// A leaf description, not a capability: the VM owner must retain its backing.
-/// Kind values follow NVIDIA MIT TU102 dev_mmu.h (PTE bits 36..43).
+/// Kind values follow NVIDIA MIT TU102 dev_mmu.h. This owner emits
+/// NV_MMU_VER2_PTE: KIND is bits 56..63, not the legacy PTE field at 36..43.
 /// Compressed kinds require additional ownership/metadata and are not admitted.
 #[derive(Clone,Copy,Debug)]
 pub struct Page {pub physical:u64,pub aperture:Aperture,pub kind:u8}
@@ -142,7 +143,7 @@ impl Page {
         if self.physical==0 || self.physical&4095!=0 || self.physical>=limit || self.kind>6 {
             return Err(Error::Address);
         }
-        Ok((self.physical>>4)|flags|(u64::from(self.kind)<<36))
+        Ok((self.physical>>4)|flags|(u64::from(self.kind)<<56))
     }
 }
 pub fn page_entry(physical:u64,aperture:Aperture)->Result<u64,Error> {

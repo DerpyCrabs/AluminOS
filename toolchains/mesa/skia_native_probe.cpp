@@ -5,7 +5,10 @@
 #include "NativeGpuSurfacePool.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkPaint.h"
+#include "include/core/SkPathBuilder.h"
 #include "include/core/SkSurface.h"
+#include "include/gpu/ganesh/SkSurfaceGanesh.h"
+#include "include/private/chromium/GrSurfaceCharacterization.h"
 #include <LibGfx/Bitmap.h>
 #include <core/SkPixmap.h>
 #include <cstdio>
@@ -41,12 +44,47 @@ extern "C" int aluminos_skia_qualify(aluminos_nvk_scene* scene,void* receiver_ow
         if(backend->publication_count()!=0)return 18;
     }
     {
+        // Qualification-only readback separates multisample A8 allocation,
+        // clear and resolve from the stencil/path operations of a Skia atlas.
+        auto check_msaa = [&]() -> int {
+            auto info = SkImageInfo::MakeA8(64,64);
+            auto target = SkSurfaces::RenderTarget(backend->sk_context(), skgpu::Budgeted::kNo,
+                info, 4, kTopLeft_GrSurfaceOrigin, nullptr);
+            if (!target) return 26;
+            target->getCanvas()->clear(SK_ColorWHITE);
+            GrSurfaceCharacterization characterization;
+            if (!target->characterize(&characterization) || characterization.sampleCount() != 4) return 27;
+            uint8_t observed[64*64] {};
+            if (!target->readPixels(info,observed,64,0,0)) return 28;
+            for (auto pixel : observed) if (pixel != 255) return 29;
+            return 0;
+        };
+        fprintf(stderr,"AluminOS: SKIA msaa-a8-clear begin samples=4\n");
+        backend->lock();
+        auto result = check_msaa();
+        backend->unlock();
+        if (result) {
+            fprintf(stderr,"AluminOS: SKIA msaa-a8-clear failed code=%d\n",result);
+            return result;
+        }
+        fprintf(stderr,"AluminOS: SKIA msaa-a8-clear pixels=4096 samples=4 verified=1 readback=qualification\n");
+    }
+    {
         NativeGpuSurfacePool pool(*backend);
         auto surface=pool.acquire({80,64});
         if(!surface)return 19;
         surface->sk_surface().getCanvas()->clear(SK_ColorBLUE);
         SkPaint paint;paint.setColor(SK_ColorRED);
-        surface->sk_surface().getCanvas()->drawRect(SkRect::MakeXYWH(8,8,32,24),paint);
+        // Two complementary curved contours fill exactly the original red
+        // rectangle. Their shared cubic has reversed control points, testing
+        // winding/stencil and curve tessellation without a fuzzy pixel oracle.
+        SkPathBuilder contours;
+        contours.moveTo(8,8).lineTo(24,8)
+            .cubicTo(16,16,32,24,24,32).lineTo(8,32).close();
+        contours.moveTo(24,8).lineTo(40,8).lineTo(40,32).lineTo(24,32)
+            .cubicTo(32,24,16,16,24,8).close();
+        paint.setAntiAlias(true);
+        surface->sk_surface().getCanvas()->drawPath(contours.detach(),paint);
         backend->flush_and_submit(&surface->sk_surface());
         auto publication=backend->publish(*surface);
         if(!publication.has_value())return 4;

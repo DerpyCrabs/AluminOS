@@ -235,10 +235,10 @@ fn image_leaf_kind_does_not_alias_physical_address_or_aperture() {
             for kind in 0..=6 {
                 let page=vm::Page {physical,aperture,kind};
                 let entry=page.entry().unwrap();
-                assert_eq!((entry>>36)&255,u64::from(kind));
+                assert_eq!(entry>>56,u64::from(kind));
                 assert_eq!((entry&0x0000_000f_ffff_ff00)<<4,physical);
                 assert_eq!(entry&255,flags);
-                assert_eq!(entry>>44,0);
+                assert_eq!(entry&0x00ff_fff0_0000_0000,0);
                 assert_eq!(vm::leaf_transition(0,None,Some(page)),Ok(entry));
                 assert_eq!(vm::leaf_transition(entry,Some(page),None),Ok(0));
                 let wrong_kind=vm::Page {kind:(kind+1)%7,..page};
@@ -267,4 +267,15 @@ fn image_leaf_rebind_requires_exact_old_kind_and_retains_legacy_pitch_encoding()
     for physical in [0,1,(1<<40),u64::MAX] {
         assert!(vm::Page::coherent(physical).entry().is_err());
     }
+}
+
+#[test]
+fn image_leaf_matches_nvidia_ver2_wire_fields() {
+    // MIT NVIDIA TU102 dev_mmu.h: VER2_VALID=0, APERTURE=2:1,
+    // VOL=3, ADDRESS_SYS=53:8 (physical>>12), KIND=63:56.
+    // Literal wire vectors catch confusing legacy PTE_KIND=43:36 with v2.
+    assert_eq!(vm::Page {physical:0x12345000,aperture:Aperture::Vram,kind:2}.entry(),
+        Ok(0x0200_0000_0123_4501));
+    assert_eq!(vm::Page {physical:0x12345000,aperture:Aperture::CoherentRam,kind:6}.entry(),
+        Ok(0x0600_0000_0123_450d));
 }
