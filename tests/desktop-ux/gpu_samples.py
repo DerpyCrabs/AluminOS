@@ -135,9 +135,23 @@ def validate_outputs(serial,timing):
             if x<a+w and a<x+width and y<b+h and b<y+height:raise ValueError('overlapping GPU outputs')
         outputs[index]=dict(rectangle=[x,y,width,height])
     if not outputs or sorted(outputs)!=list(range(len(outputs))):raise ValueError('missing GPU output inventory')
+    modes={};heads=set();displays=set()
+    for line in serial.splitlines():
+        if not line.startswith('AluminOS: browser-native gpu-output-mode '):continue
+        m=re.fullmatch(r'AluminOS: browser-native gpu-output-mode index=([0-9]+) display=(0x[0-9a-f]+) head=([0-9]+) width=([0-9]+) height=([0-9]+) refresh-millihz=([0-9]+) pixel-clock-hz=([0-9]+) htotal=([0-9]+) vtotal=([0-9]+)',line)
+        if not m:raise ValueError('invalid GPU output mode')
+        index=int(m[1]);display=int(m[2],16);head,width,height,refresh,clock,htotal,vtotal=map(int,m.groups()[2:])
+        if index not in outputs or index in modes or head in heads or display in displays or not 0<=head<8 or display<=0 or display&(display-1):
+            raise ValueError('invalid GPU mode identity')
+        if [width,height]!=outputs[index]['rectangle'][2:] or htotal<=width or vtotal<=height or clock<=0 or refresh<=0 or clock*1000//(htotal*vtotal)!=refresh:
+            raise ValueError('GPU mode disagrees with output geometry or timing')
+        modes[index]=dict(display=display,head=head,refresh_millihz=refresh,pixel_clock_hz=clock,htotal=htotal,vtotal=vtotal)
+        heads.add(head);displays.add(display)
+    if set(modes)!=set(outputs):raise ValueError('missing GPU output mode')
     if set(timing['outputs'])!={str(i) for i in outputs}:raise ValueError('GPU output did not present')
     for index,output in outputs.items():
         frames=[f for f in timing['frames'] if f['output']==index]
         if len(frames)<2:raise ValueError('GPU output lacks repeated presentation')
         output['completed_frames']=len(frames)
-    return dict(outputs=outputs,scope='Configured desktop rectangles and independently retired GPU frames; not physical monitor or refresh-rate verification')
+        output['programmed_mode']=modes[index]
+    return dict(outputs=outputs,scope='Configured desktop rectangles, programmed raster timings and independently retired GPU frames; not physical monitor or measured refresh-rate verification')

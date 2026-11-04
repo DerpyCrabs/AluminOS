@@ -204,6 +204,12 @@ impl RetainedDisplay {
         if self.control.failed {return Err(HostError::Denied.into());}
         Ok(self.outputs.get(index).ok_or(HostError::Invalid)?.surface)
     }
+    /// Mode retained from the acknowledged display configuration, not UI FPS.
+    pub fn render_output_mode(&self,index:usize)->Result<(u32,u32,aluminos_display::edid::Timing),Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        let (display,head,raster)=self._rasters.get(index).ok_or(HostError::Invalid)?;
+        Ok((*display,*head,raster.timing))
+    }
     /// Import only the inactive, display-owned primary surface into the render
     /// VM. Its physical storage remains owned by the display through release,
     /// including after it becomes the active scanout. No CPU mapping exists.

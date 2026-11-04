@@ -927,8 +927,33 @@ def pin_owned_qemu(proc,qmp,pinning,directory,record_name='host-affinity.json'):
                    original_record=directory/'host-affinity.json' if record_name!='host-affinity.json' else None)
 
 
-def observation_motion(layout):
-    from scanout_drag import Drag
+def observation_motion(layout,outputs=None):
+    from scanout_drag import Drag,point_events
+    if outputs is not None and len(outputs)>1:
+        view=layout['focused'];x,y,w,h=layout['windows'][view];extent=layout['output']
+        positions=[]
+        for ox,oy,ow,oh in outputs:
+            if w>ow or h>oh-40:continue
+            px=ox+min(32,(ow-w)//2);py=oy+40+min(32,(oh-40-h)//2)
+            positions.append((px,py,min(16,ox+ow-w-px)))
+        if len(positions)>1:
+            started=None
+            def across():
+                nonlocal started
+                now=time.monotonic_ns()
+                if started is None:
+                    started=now
+                    return point_events(x+20,y+18,extent)+[{'type':'btn','data':{'button':'left','down':True}}]
+                elapsed=(now-started)/1_000_000_000
+                index=int(elapsed//10)%len(positions);phase=elapsed%10
+                px,py,amplitude=positions[index]
+                if phase<8:
+                    wave=phase%2;px+=amplitude*(wave if wave<=1 else 2-wave)
+                else:
+                    nx,ny,_=positions[(index+1)%len(positions)];mix=(phase-8)/2
+                    px+=(nx-px)*mix;py+=(ny-py)*mix
+                return point_events(round(px)+20,round(py)+18,extent)
+            return across
     drag=None
     def tick():
         nonlocal drag
@@ -1204,7 +1229,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 timing=summarize(events)
                 if gpu:
                     from gpu_samples import validate_outputs
-                    (directory/'gpu-outputs.json').write_text(json.dumps(validate_outputs(serial,timing),indent=2))
+                    observed_outputs=validate_outputs(serial,timing)
+                    (directory/'gpu-outputs.json').write_text(json.dumps(observed_outputs,indent=2))
                 reads=[json.loads(line) for line in (directory/'trace/reads.jsonl').read_text().splitlines()]
                 timing['observer_dropped']=max(read['dropped'] for read in reads)
                 timing['missing_sequences']=max((row['sequence'] for row in events),default=0)-len({row['sequence'] for row in events})
@@ -1237,7 +1263,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     from browser_animation import summarize as animation_summary
                     if not timing['complete_observation']:raise RuntimeError('Incomplete browser animation trace')
                     (directory/'browser-animation.json').write_text(json.dumps(animation_summary(events,interaction),indent=2))
-                if browser_observe:hold_browser_observation(directory,proc,fixture,qmp,observation_motion(trace.layouts.current))
+                if browser_observe:hold_browser_observation(directory,proc,fixture,qmp,observation_motion(trace.layouts.current,[o["rectangle"] for o in observed_outputs["outputs"].values()] if gpu else None))
                 qmp.call('quit')
                 proc.wait(timeout=10)
                 if proc.returncode != 0:

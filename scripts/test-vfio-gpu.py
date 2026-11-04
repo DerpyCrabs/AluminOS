@@ -111,6 +111,20 @@ class AssignmentTests(unittest.TestCase):
         self.assertFalse(end[-1]['data']['down'])
         self.assertEqual(begin,again)
 
+    def test_observation_moves_on_both_monitors_using_layout_coordinates(self):
+        import sys
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests/desktop-ux'))
+        from scanout_drag import point_events
+        layout={'focused':1,'windows':{1:(32,72,1856,1152)},'output':(4480,1600)}
+        motion=v.observation_motion(layout,[(0,0,1920,1280),(1920,0,2560,1600)])
+        with patch.object(v.time,'monotonic_ns',side_effect=[0,1_000_000_000,10_000_000_000,11_000_000_000,20_000_000_000]):
+            begin=motion();first=motion();second=motion();second_moved=motion();returned=motion()
+        self.assertTrue(begin[-1]['data']['down'])
+        self.assertEqual(first,point_events(68,90,(4480,1600)))
+        self.assertEqual(second,point_events(1972,90,(4480,1600)))
+        self.assertNotEqual(second,second_moved)
+        self.assertEqual(returned,begin[:2])
+
     def test_observation_requires_explicit_release_and_live_processes(self):
         from types import SimpleNamespace
         parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests'

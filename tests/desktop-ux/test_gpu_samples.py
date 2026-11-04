@@ -42,12 +42,16 @@ class GPUObservations(unittest.TestCase):
 
     def test_every_configured_monitor_must_present_independently(self):
         serial='AluminOS: browser-native gpu-output index=0 x=0 y=0 width=1920 height=1280\nAluminOS: browser-native gpu-output index=1 x=1920 y=0 width=2560 height=1600'
+        serial+='\nAluminOS: browser-native gpu-output-mode index=0 display=0x200 head=0 width=1920 height=1280 refresh-millihz=60000 pixel-clock-hz=156000000 htotal=2000 vtotal=1300\nAluminOS: browser-native gpu-output-mode index=1 display=0x400 head=1 width=2560 height=1600 refresh-millihz=119998 pixel-clock-hz=536920000 htotal=2720 vtotal=1645'
         rows=self.frame()+self.frame(2,200,1900)
         secondary=[dict(r,view=1) for r in rows]
         timing=summarize(rows+secondary)
         proof=validate_outputs(serial,timing)
         self.assertEqual(proof['outputs'][1]['rectangle'],[1920,0,2560,1600])
         self.assertEqual(proof['outputs'][1]['completed_frames'],2)
+        self.assertEqual(proof['outputs'][1]['programmed_mode']['refresh_millihz'],119998)
+        for bad in [serial.replace('119998','120000'),serial.replace('head=1','head=0'),serial.replace('htotal=2720','htotal=2560'),serial.split('\nAluminOS: browser-native gpu-output-mode')[0]]:
+            with self.assertRaises(ValueError):validate_outputs(bad,timing)
         for bad in ['',serial+'\n'+serial,serial.replace('x=1920','x=1919'),serial.replace('index=1','index=2')]:
             with self.assertRaises(ValueError):validate_outputs(bad,timing)
         for bad in [summarize(rows),summarize(rows+secondary[:7])]:

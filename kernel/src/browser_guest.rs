@@ -574,6 +574,9 @@ fn setup(boot: Boot) -> Started {
     #[cfg(feature="test-browser-mesa")]
     for (index,rect) in desktop.output_layout().outputs().iter().enumerate() {
         native_failure(format_args!("gpu-output index={index} x={} y={} width={} height={}",rect.x,rect.y,rect.width,rect.height));
+        let (display,head,mode)=require(gpu.render_output_mode(index));
+        native_failure(format_args!("gpu-output-mode index={index} display={display:#x} head={head} width={} height={} refresh-millihz={} pixel-clock-hz={} htotal={} vtotal={}",
+            mode.width,mode.height,require(mode.refresh_millihz().ok_or("display refresh")),mode.pixel_clock_hz,mode.htotal,mode.vtotal));
     }
     #[cfg(feature="test-browser-mesa")]
     let (initial_width,initial_height)={let mode=require(gpu.render_scanout_surface());(mode.width,mode.height)};
