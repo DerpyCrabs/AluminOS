@@ -11,6 +11,7 @@ pub(super) struct Metadata {
     pub boot0:u32,pub descriptor:alloc::vec::Vec<u8>,pub image:alloc::vec::Vec<u8>,
     pub core_handles:[u32;3],pub memory:u32,
     pub routes:alloc::vec::Vec<(u32,u32,u32,u32,bool)>,
+    pub dp_links:alloc::vec::Vec<(u32,crate::nvidia_display::DpLink)>,
 }
 #[derive(Debug)]
 pub struct Evidence {pub reclaimed_buffers:usize,pub reclaimed_bytes:u64}
@@ -22,23 +23,28 @@ pub struct Failure {pub phase:Phase,pub source:Error}
 
 impl RetainedControl {
     fn teardown_request(&mut self,device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
-        request:[u8;4096])->Result<(),Error> {
+        request:[u8;4096])->Result<[u8;4096],Error> {
         if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
         self.failed=true;
         let reply=queue_exchange(device,host,&mut self.queues,&mut self.tx,&mut self.rx,&request)?;
         check_rm_reply(&reply,&request)?;
         self.sequence=self.sequence.checked_add(1).ok_or(HostError::Invalid)?;
-        self.failed=false;Ok(())
+        self.failed=false;Ok(reply)
     }
 }
 impl RetainedDisplay {
     fn release_rm(&mut self,parent:u32,object:u32)->Result<(),Error> {
         let request=wire::rm_free(self.control.sequence,self.control.client,parent,object).map_err(Error::GspInit)?;
-        self.control.teardown_request(self.copy.device,self.copy.host,request)
+        self.control.teardown_request(self.copy.device,self.copy.host,request).map(|_|())
     }
     fn teardown_control(&mut self,object:u32,command:u32,parameters:&[u8])->Result<(),Error> {
         let request=wire::rm_control(self.control.sequence,self.control.client,object,command,parameters).map_err(Error::GspInit)?;
-        self.control.teardown_request(self.copy.device,self.copy.host,request)
+        let reply=self.control.teardown_request(self.copy.device,self.copy.host,request)?;
+        if command==0x731343 {
+            let status=u32::from_le_bytes(reply[112..116].try_into().unwrap());
+            if !crate::nvidia_display::DpLink::training_status(status) {return Err(Error::Control {command,status});}
+        }
+        Ok(())
     }
     fn wait_core(&self,slot:u32)->Result<(),Error> {
         let device=self.copy.device;let host=self.copy.host;
@@ -119,6 +125,10 @@ impl RetainedDisplay {
                 let params=crate::nvidia_display::hdmi_enable(id,false).map_err(Error::DisplayCaps)?;
                 self.teardown_control(self._rm_state.2,0x730273,&params)?;
             }
+        }
+        for i in 0..self.shutdown.dp_links.len() {
+            let (id,link)=self.shutdown.dp_links[i];
+            self.teardown_control(self._rm_state.2,0x731343,&link.training(id,false).map_err(Error::DisplayCaps)?)?;
         }
         let [group,context,channel,copy]=self.copy.rm_handles;
         self.teardown_control(group,0xa06c0101,&[0,0,0])?;

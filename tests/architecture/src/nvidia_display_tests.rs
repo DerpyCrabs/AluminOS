@@ -346,11 +346,11 @@ fn nvidia_display_primary_path_preserves_rgb_and_has_matching_usage_bounds() {
 }
 #[test]
 fn nvidia_display_interlocked_commit_routes_only_selected_resources() {
-    for (sor,head,protocol) in [(0,0,1),(3,7,2),(2,3,5)] {
+    for (sor,head,protocol) in [(0,0,1),(3,7,2),(2,3,5),(1,2,8),(2,1,9)] {
         assert_eq!(display::routed_output(sor,head,protocol,true).unwrap(),(0x300+sor*32,(1<<head)|(protocol<<8)));
         assert_eq!(display::routed_output(sor,head,protocol,false).unwrap(),(0x300+sor*32,0));
     }
-    for (sor,head,protocol) in [(4,0,1),(0,8,1),(0,0,8)] {assert!(display::routed_output(sor,head,protocol,true).is_err());}
+    for (sor,head,protocol) in [(4,0,1),(0,8,1),(0,0,7)] {assert!(display::routed_output(sor,head,protocol,true).is_err());}
     assert_eq!(display::window_update(0x80000008),[0x40370,1,0x40374,0x80000008,0x40200,1]);
     let words=display::interlocked_update(7,64,0x80000008).unwrap();
     assert_eq!((words[2],words[4],words[8]),(7,0x1040,0x80000008));
@@ -521,4 +521,115 @@ fn nvidia_display_image_staging_handles_cropped_stride_and_rejects_small_source_
         assert!(surface.stage_image(&mut out,&small).is_err());
         assert_eq!(out,before);
     }
+}
+
+#[test]
+fn nvidia_display_aux_validates_wire_lengths_identity_and_status() {
+    use display::{AuxRead,AuxReply};
+    assert_eq!(AuxRead::new(3,0,16),Err(Error::Identity));
+    for (address,length) in [(0,0),(0,17),(0xfffff,2),(u32::MAX,1)] {
+        assert_eq!(AuxRead::new(1,address,length),Err(Error::Length));
+    }
+    let read=AuxRead::new(0x400,0x202,6).unwrap();
+    let mut p=read.parameters();
+    assert_eq!(u32::from_le_bytes(p[36..40].try_into().unwrap()),5);
+    p[20..26].copy_from_slice(&[0x77,0x77,1,0,0,0]);word(&mut p,36,6);
+    assert_eq!(read.reply(&p),Ok(AuxReply::Data(&[0x77,0x77,1,0,0,0])));
+    word(&mut p,36,2);assert_eq!(read.reply(&p),Ok(AuxReply::Data(&[0x77,0x77])));
+    word(&mut p,36,0);assert_eq!(read.reply(&p),Err(Error::Length));
+    word(&mut p,36,7);assert_eq!(read.reply(&p),Err(Error::Length));
+    word(&mut p,40,2);word(&mut p,44,4);
+    assert_eq!(read.reply(&p),Ok(AuxReply::Defer {retry_ms:4}));
+    word(&mut p,40,1);assert_eq!(read.reply(&p),Ok(AuxReply::Nack));
+    word(&mut p,40,3);assert_eq!(read.reply(&p),Ok(AuxReply::Timeout));
+    word(&mut p,40,4);assert_eq!(read.reply(&p),Err(Error::Signal));
+    word(&mut p,4,0x200);assert_eq!(read.reply(&p),Err(Error::Identity));
+    assert_eq!(read.reply(&p[..47]),Err(Error::Length));
+    let edge=AuxRead::new(1,0xfffff,1).unwrap();
+    assert_eq!(u32::from_le_bytes(edge.parameters()[36..40].try_into().unwrap()),0);
+}
+
+#[test]
+fn nvidia_display_dp_link_obeys_source_sink_and_all_active_lane_status() {
+    use display::DpLink;
+    let mut caps=[0u8;16];caps[0]=0x14;caps[1]=20;caps[2]=0xc4;
+    let link=DpLink::receiver(&caps,30).unwrap();
+    assert_eq!(link.payload_bits_per_second(),17_280_000_000);
+    assert_eq!(DpLink::receiver(&caps,10).unwrap().rate,10);
+    assert_eq!(link.trained(&[0x77,0x77,1,0,0,0]),Ok(true));
+    for lane in 0..4 {
+        let mut status=[0x77,0x77,1,0,0,0];status[lane/2]&=!(1<<((lane%2)*4));
+        assert_eq!(link.trained(&status),Ok(false));
+    }
+    assert_eq!(link.trained(&[0x77,0x77,0,0,0,0]),Ok(false));
+    assert_eq!(link.trained(&[0;5]),Err(Error::Length));
+    let p=link.training(0x400,true).unwrap();
+    assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()),0x83);
+    assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()),0x1404);
+    assert_eq!(link.training(3,true),Err(Error::Identity));
+    assert_eq!(&link.training(0x400,false).unwrap()[12..16],&0x1400u32.to_le_bytes());
+    caps[2]=3;assert_eq!(DpLink::receiver(&caps,20),Err(Error::Signal));
+    caps[2]=2;let two=DpLink::receiver(&caps,20).unwrap();
+    assert_eq!(two.trained(&[0x77,0,1,0,0,0]),Ok(true));
+    caps[1]=0;assert_eq!(DpLink::receiver(&caps,20),Err(Error::Signal));
+}
+
+#[test]
+fn nvidia_display_requested_mode_is_advertised_and_dp_transport_bounded() {
+    use display::{DpLink,Raster};
+    use aluminos_display::edid::Edid;
+    let (d,c,r,a)=records();let mut caps=OutputCaps::decode(0x800,&d,&c,&r,Some(&a)).unwrap();
+    caps.signal=Signal::DisplayPort;caps.protocol=8;caps.pixel_clock_limit_hz=600_000_000;
+    let low=full_hd();let high=aluminos_display::edid::Timing {pixel_clock_hz:296_995_000,..low};
+    let edid=Edid {digital:true,hdmi:false,preferred:Some(low),detailed:vec![low,high],cta:vec![]};
+    let link=DpLink {rate:20,lanes:4,enhanced:true};
+    let mode=Raster::requested(&edid,&caps,Some(link),1920,1080,120_000).unwrap();
+    assert_eq!(mode.timing,high);
+    assert!(Raster::requested(&edid,&caps,None,1920,1080,120_000).is_err());
+    assert!(Raster::requested(&edid,&caps,Some(link),2560,1600,120_000).is_err());
+    assert!(Raster::requested(&edid,&caps,Some(link),1920,1080,144_000).is_err());
+    let slow=DpLink {rate:6,lanes:1,enhanced:false};
+    assert!(Raster::requested(&edid,&caps,Some(slow),1920,1080,120_000).is_err());
+    assert_eq!(display::dp::Stream::calculate(slow,mode,true),Err(Error::Clock));
+    let stream=display::dp::Stream::calculate(link,mode,true).unwrap();
+    assert!(stream.min_hblank<280);
+    assert!((22..=39).contains(&stream.watermark));
+    let params=stream.parameters(2,1,9).unwrap();
+    let u32at=|at|u32::from_le_bytes(params[at..at+4].try_into().unwrap());
+    assert_eq!((u32at(4),u32at(8),u32at(12)),(2,1,1));
+    assert_eq!((params[16],params[17],params[68]),(1,0,1));
+    assert_eq!((u32at(72),u32at(76)),(64,stream.watermark));
+    assert!(stream.parameters(8,1,9).is_err());
+    assert!(stream.parameters(0,4,9).is_err());
+    assert!(stream.parameters(0,0,1).is_err());
+    let short=aluminos_display::edid::Timing {htotal:1930,hsync_start:1921,hsync_end:1922,..low};
+    assert_eq!(display::dp::Stream::calculate(link,Raster::checked(short,u32::MAX).unwrap(),true),Err(Error::Resources));
+}
+
+#[test]
+fn nvidia_display_mode_requests_are_per_output_and_unambiguous() {
+    use display::mode_requests;
+    let modes=mode_requests("400:2560x1600@120000,0x200:1920x1280@60000").unwrap();
+    assert_eq!(modes.len(),2);assert_eq!((modes[0].display,modes[0].refresh),(1024,120000));
+    assert!(mode_requests("").unwrap().is_empty());
+    for input in ["0:1x1@60000","3:1x1@60000","400:0x1@60000","400:9000x1@60000","400:1x1@0","400:1x1@60,400:1x1@120","400:1x1@60,","400:2560x1600","garbage"] {assert!(mode_requests(input).is_err(),"{input}");}
+}
+#[test]
+fn nvidia_display_sst_matches_mit_reference_for_120hz_edid_timing() {
+    // Independently executed upstream isModePossibleSST: TU64, watermark22,
+    // hblank131, vblank2506 (four HBR2 lanes, enhanced framing, RGB8).
+    let t=aluminos_display::edid::Timing {pixel_clock_hz:536_920_000,width:2560,height:1600,
+        htotal:2720,vtotal:1645,hsync_start:2608,hsync_end:2640,vsync_start:1604,vsync_end:1609,
+        hsync_positive:true,vsync_positive:false};
+    let r=display::Raster::checked(t,u32::MAX).unwrap();
+    let s=display::dp::Stream::calculate(display::DpLink {rate:20,lanes:4,enhanced:true},r,true).unwrap();
+    assert_eq!((s.watermark,s.min_hblank,s.hblank_symbols,s.vblank_symbols),(22,21,131,2506));
+}
+
+#[test]
+fn nvidia_display_dp_status_distinguishes_lane_counts_from_errors() {
+    use display::DpLink;
+    for status in [0,0x1100,0x2200,0x4400,0x8800] {assert!(DpLink::training_status(status));}
+    for bit in [0,1,2,4,5,6,7,29,30,31] {assert!(!DpLink::training_status(0x4400|(1<<bit)));}
+    for status in [0x3300,0x5500,0x10000] {assert!(!DpLink::training_status(status));}
 }

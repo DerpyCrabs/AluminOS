@@ -775,6 +775,9 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 let stamps=nvidia.presentations[i];
                 writeln!(console,"AluminOS: NVIDIA scanout id={:#x} window={} buffers=2 upload=verified timestamps={},{},{} presentation=non-tearing notifier=begun disabled=verified",display,window,stamps[0],stamps[1],stamps[2]).expect("serial failed");
             }
+            for (display,elapsed,intervals) in &nvidia.cadence {
+                writeln!(console,"AluminOS: NVIDIA cadence id={:#x} host-ns={} periods-ns={:?}",display,elapsed,intervals).expect("serial failed");
+            }
             for (display,head,raster) in &nvidia.rasters {
                 writeln!(console,"AluminOS: NVIDIA raster id={:#x} head={} mode={}x{} clock={} refresh-millihz={} pipeline=rgb-direct assembly=readback-verified active=false",display,head,raster.timing.width,raster.timing.height,raster.timing.pixel_clock_hz,raster.timing.refresh_millihz().unwrap_or(0)).expect("serial failed");
             }

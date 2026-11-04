@@ -47,6 +47,7 @@ pub enum Error {
     #[cfg(not(test))]
     DisplayModeCheck {source:crate::nvidia_display::Error,output:[u32;36]},
     DisplayCommit {phase:u32,step:u32,observed:u32,expected:u32},
+    DisplayLink {display:u32,training:[u32;7],status:[u8;6]},
     DisplayRing {bar:u64,put:usize,get:u32,wrap:bool},
     IndependentFlip {window:u32,iteration:u32,put:usize,get:u32,state:u32,status:u32},
     DisplayEdid {display:u32,source:aluminos_display::edid::Error},
@@ -120,6 +121,7 @@ pub struct Evidence {
     pub display_engine:(u32,u8,u8),
     pub routes:alloc::vec::Vec<(u32,u32)>,
     pub presentations:alloc::vec::Vec<[u64;3]>,
+    pub cadence:alloc::vec::Vec<(u32,u64,[u64;48])>,
     pub mode_check:crate::nvidia_display::ModePerformance,
     pub windows:alloc::vec::Vec<(u32,u32,crate::nvidia_display::Surface)>,
     pub rasters:alloc::vec::Vec<(u32,u32,crate::nvidia_display::Raster)>,
@@ -650,6 +652,33 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
         }
         excluded|=1<<sor;routes.push((output.display,sor));
     }
+    let mode_requests=crate::nvidia_display::mode_requests(option_env!("ALUMINOS_DISPLAY_MODES").unwrap_or("")).map_err(Error::DisplayCaps)?;
+    if mode_requests.iter().any(|r|!outputs.iter().any(|o|o.display==r.display)) {return Err(HostError::Invalid.into());}
+    let mut dp_links=alloc::vec::Vec::new();
+    {
+        let mut rpc=|command:u32,params:&[u8]|->Result<[u8;4096],Error> {
+            let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,command,params).map_err(Error::GspInit)?;
+            let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+            check_rm_reply(&reply,&request)?;sequence+=1;Ok(reply)
+        };
+        if outputs.iter().any(|o|o.signal==crate::nvidia_display::Signal::DisplayPort) {rpc(0x731365,&[0;4])?;}
+        for output in &outputs {
+            if output.signal!=crate::nvidia_display::Signal::DisplayPort {continue;}
+            let sor=routes.iter().find(|r|r.0==output.display).ok_or(HostError::Invalid)?.1;
+            let mut caps=[0u8;64];caps[4..8].copy_from_slice(&sor.to_le_bytes());
+            let reply=rpc(0x731369,&caps)?;
+            let source=match u32::from_le_bytes(reply[104..108].try_into().unwrap()) {1=>6,2=>10,3=>20,4=>30,_=>return Err(HostError::Unsupported.into())};
+            let increased=reply[118]!=0;
+            let mut receiver=[0u8;16];
+            for address in [0u32,0x2200] {
+                if address!=0 && receiver[14]&128==0 {break;}
+                receiver=dp_aux_read(host,output.display,address,&mut rpc)?;
+            }
+            let link=crate::nvidia_display::DpLink::receiver(&receiver,source).map_err(Error::DisplayCaps)?;
+            dp_links.push((output.display,link,increased));
+        }
+    }
+
     let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
     cpu.as_bytes_mut().fill(0);
@@ -725,7 +754,16 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let mut rasters=alloc::vec::Vec::new();
     for output in &outputs {
         let edid=&monitors.iter().find(|m|m.0==output.display).ok_or(HostError::Invalid)?.2;
-        let raster=crate::nvidia_display::Raster::select(edid,output).map_err(Error::DisplayCaps)?;
+        let dp=dp_links.iter().find(|l|l.0==output.display);
+        let explicit=mode_requests.iter().find(|r|r.display==output.display);
+        let raster=if let Some(request)=explicit {
+            crate::nvidia_display::Raster::requested(edid,output,dp.map(|l|l.1),request.width,request.height,request.refresh)
+        } else if let Some((_,link,_))=dp {
+            let preferred=edid.preferred.ok_or(HostError::Unsupported)?;
+            crate::nvidia_display::Raster::requested(edid,output,Some(*link),preferred.width,preferred.height,preferred.refresh_millihz().ok_or(HostError::Invalid)?)
+        } else {crate::nvidia_display::Raster::select(edid,output)}.map_err(Error::DisplayCaps)?;
+        if let Some((_,link,increased))=dp {crate::nvidia_display::dp::Stream::calculate(*link,raster,*increased).map_err(Error::DisplayCaps)?;}
+
         let head=(0..8).find(|h|head_mask&(1<<h)!=0 && used_heads&(1<<h)==0).ok_or(HostError::Unsupported)?;
         used_heads|=1<<head;
         for (method,value) in raster.methods(head).map_err(Error::DisplayCaps)?.into_iter()
@@ -743,7 +781,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
         let mut assembly=device.bar_window(0,0x680000+u64::from(page),4096)?;
         for (method,value) in raster.methods(head).map_err(Error::DisplayCaps)?.into_iter()
             .chain(raster.primary_head(head,output.display).map_err(Error::DisplayCaps)?) {
-            if assembly.read32((method-page) as usize)?!=value {return Err(HostError::Invalid.into());}
+            let observed=assembly.read32((method-page) as usize)?;if observed!=value {return Err(Error::DisplayCommit {phase:u32::MAX,step:method,observed,expected:value});}
         }
         drop(assembly);rasters.push((output.display,head,raster));
         let window=(0..32).find(|w|window_mask&(1<<w)!=0 && used_windows&(1<<w)==0).ok_or(HostError::Unsupported)?;
@@ -852,8 +890,28 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     // then enable the heads, present two frames, blank their windows, and
     // only after blanking completes disable the physical outputs.
     let mut presentations=alloc::vec![[0u64;3];windows.len()];
+    let mut cadence=alloc::vec::Vec::new();
     for phase in 0..6u32 {
         if phase==1 {
+            for (id,link,increased) in &dp_links {
+                let (_,head,raster)=rasters.iter().find(|r|r.0==*id).ok_or(HostError::Invalid)?;
+                let sor=routes.iter().find(|r|r.0==*id).ok_or(HostError::Invalid)?.1;
+                let output=outputs.iter().find(|o|o.display==*id).ok_or(HostError::Invalid)?;
+                let mut rpc=|command:u32,params:&[u8]|->Result<[u8;4096],Error> {
+                    let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,command,params).map_err(Error::GspInit)?;
+                    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;
+                    check_rm_reply(&reply,&request)?;sequence+=1;Ok(reply)
+                };
+                let params=link.training(*id,true).map_err(Error::DisplayCaps)?;
+                let reply=rpc(0x731343,&params)?;
+                let status=dp_aux_read::<6>(host,*id,0x202,&mut rpc)?;
+                if !crate::nvidia_display::DpLink::training_status(u32::from_le_bytes(reply[112..116].try_into().unwrap())) || reply[108..112]!=params[12..16] || !link.trained(&status).map_err(Error::DisplayCaps)? {
+                    let mut training=[0u32;7];for (v,b) in training.iter_mut().zip(reply[96..124].chunks_exact(4)) {*v=u32::from_le_bytes(b.try_into().unwrap());}
+                    return Err(Error::DisplayLink {display:*id,training,status});
+                }
+                let stream=crate::nvidia_display::dp::Stream::calculate(*link,*raster,*increased).map_err(Error::DisplayCaps)?;
+                rpc(0x731362,&stream.parameters(*head,sor,output.protocol).map_err(Error::DisplayCaps)?)?;
+            }
             for (id,_,edid) in &monitors {if edid.hdmi {
                 let params=crate::nvidia_display::hdmi_enable(*id,true).map_err(Error::DisplayCaps)?;
                 let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x730273,&params).map_err(Error::GspInit)?;
@@ -954,6 +1012,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                 let shutdown=retained_shutdown::Metadata {
                     domain,frames,boot0,non_wpr:layout.non_wpr,descriptor:fwsec.descriptor.to_vec(),image:fwsec.image.to_vec(),
                     core_handles:[core_channel,push_context,push_memory],memory:memory_handle,
+                    dp_links:dp_links.iter().map(|(id,link,_)|(*id,*link)).collect(),
                     routes:rasters.iter().map(|(id,head,_)| {
                         let sor=routes.iter().find(|r|r.0==*id).ok_or(HostError::Invalid)?.1;
                         let protocol=outputs.iter().find(|o|o.display==*id).ok_or(HostError::Invalid)?.protocol;
@@ -1012,6 +1071,8 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                         image.try_into_frame().map_err(|_|HostError::Invalid)?;
                         previous=output.stamp;
                     }
+                    let mut intervals=[0u64;48];
+                    let sampling_start=aluminos_acpi::host::Host::now_ns(host);
                     for iteration in 0..48 {
                         // The Display frontend above completed slot zero.
                         let offset=1024+*window*32+((iteration+1)%2)*16;
@@ -1038,11 +1099,19 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                         let stamp=u64::from(read_display_notifier(&display_notifier,offset as usize+8)?)
                             |(u64::from(read_display_notifier(&display_notifier,offset as usize+12)?)<<32);
                         if stamp<=previous {return Err(HostError::Invalid.into());}
-                        previous=stamp;
+                        intervals[iteration as usize]=stamp-previous;previous=stamp;
                     }
+                    let display=windows.iter().find(|w|w.1==*window).ok_or(HostError::Invalid)?.0;
+                    cadence.push((display,aluminos_acpi::host::Host::now_ns(host)-sampling_start,intervals));
                 }
             }
         }
+    }
+    for (id,link,_) in &dp_links {
+        let params=link.training(*id,false).map_err(Error::DisplayCaps)?;
+        let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x731343,&params).map_err(Error::GspInit)?;
+        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
+        if !crate::nvidia_display::DpLink::training_status(u32::from_le_bytes(reply[112..116].try_into().unwrap())) {return Err(Error::Control {command:0x731343,status:u32::from_le_bytes(reply[112..116].try_into().unwrap())});}
     }
     for (id,_,edid) in &monitors {if edid.hdmi {
         let params=crate::nvidia_display::hdmi_enable(*id,false).map_err(Error::DisplayCaps)?;
@@ -1413,7 +1482,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Started::Probe(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, gr_completions,gr_submissions, #[cfg(feature="test-nvidia-compute")] compute_stores, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows, mode_check, presentations }))
+    Ok(Started::Probe(Evidence { inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, gr_completions,gr_submissions, #[cfg(feature="test-nvidia-compute")] compute_stores, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows, mode_check, presentations, cadence }))
 }
 
 #[cfg(not(test))]
@@ -1657,6 +1726,30 @@ fn queue_receive(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::B
         *value=core.bar.read32(offset)?;
     }
     Err(Error::RmTimeout {tx,rx:*rx,registers})
+}
+
+#[cfg(not(test))]
+fn dp_aux_read<const N:usize>(host:&crate::acpi_host::BootstrapHost,display:u32,address:u32,rpc:&mut impl FnMut(u32,&[u8])->Result<[u8;4096],Error>)->Result<[u8;N],Error> {
+    use crate::nvidia_display::{AuxRead,AuxReply};
+    if N==0 || N>16 {return Err(aluminos_acpi::host::HostError::Invalid.into());}
+    let mut data=[0u8;N];let mut used=0;
+    // Partial ACKs advance the address; DEFER retries the outstanding suffix.
+    // Bound attempts even if a receiver never becomes ready.
+    for _ in 0..32 {
+        let read=AuxRead::new(display,address.checked_add(used as u32).ok_or(aluminos_acpi::host::HostError::Invalid)?,(N-used) as u32).map_err(Error::DisplayCaps)?;
+        let reply=rpc(0x731341,&read.parameters())?;
+        match read.reply(&reply[96..144]).map_err(Error::DisplayCaps)? {
+            AuxReply::Data(bytes)=>{data[used..used+bytes.len()].copy_from_slice(bytes);used+=bytes.len();if used==N {return Ok(data);}},
+            AuxReply::Defer {retry_ms}=>{
+                let wait=u64::from(retry_ms.max(1)).checked_mul(1_000_000).filter(|v|*v<=100_000_000).ok_or(aluminos_acpi::host::HostError::Timeout)?;
+                let start=aluminos_acpi::host::Host::now_ns(host);
+                crate::nvidia_display::drain(||Ok::<u32,aluminos_acpi::host::HostError>(if aluminos_acpi::host::Host::now_ns(host).saturating_sub(start)>=wait {4} else {0}),
+                    ||aluminos_acpi::host::Host::now_ns(host),4,wait+1_000_000,10_000_000).map_err(|_|aluminos_acpi::host::HostError::Timeout)?;
+            },
+            _=>return Err(aluminos_acpi::host::HostError::Invalid.into()),
+        }
+    }
+    Err(aluminos_acpi::host::HostError::Timeout.into())
 }
 
 #[cfg(not(test))]

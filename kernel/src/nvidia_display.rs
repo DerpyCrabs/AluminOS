@@ -1,6 +1,9 @@
 //! Numeric display capabilities from NVIDIA's MIT R615 ctrl0073 wire structs.
 //! These records grant no register, connector, routing or memory ownership.
 #![forbid(unsafe_code)]
+extern crate alloc;
+#[path="nvidia_dp.rs"]
+pub mod dp;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Error {Length,Identity,Signal,Clock,Resources}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -48,6 +51,102 @@ impl OutputCaps {
             protocol:word(resource,16),dcb_index:word(resource,36),pixel_clock_limit_hz:limit,
             dongle_flags,dongle_clock_hz})
     }
+}
+
+/// Native AUX read transaction (R615 NV0073_CTRL_CMD_DP_AUXCH_CTRL).
+/// A request length is zero-based on the wire; a response length is not.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct AuxRead {display:u32,address:u32,length:u32}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum AuxReply<'a> {Data(&'a [u8]),Defer {retry_ms:u32},Nack,Timeout}
+impl AuxRead {
+    pub fn new(display:u32,address:u32,length:u32)->Result<Self,Error> {
+        if display.count_ones()!=1 {return Err(Error::Identity);}
+        if !(1..=16).contains(&length) || address.checked_add(length).filter(|end|*end<=0x100000).is_none() {
+            return Err(Error::Length);
+        }
+        Ok(Self {display,address,length})
+    }
+    pub fn parameters(self)->[u8;48] {
+        let mut p=[0u8;48];
+        for (offset,value) in [(4,self.display),(12,9),(16,self.address),(36,self.length-1)] {
+            p[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+        }
+        p
+    }
+    pub fn reply(self,p:&[u8])->Result<AuxReply<'_>,Error> {
+        identity(p,48,self.display)?;
+        if p[8]!=0 || word(p,12)!=9 || word(p,16)!=self.address {return Err(Error::Identity);}
+        match word(p,40) {
+            0=>{
+                let n=word(p,36);
+                if n==0 || n>self.length {return Err(Error::Length);}
+                Ok(AuxReply::Data(&p[20..20+n as usize]))
+            },
+            1=>Ok(AuxReply::Nack),
+            2=>Ok(AuxReply::Defer {retry_ms:word(p,44)}),
+            3=>Ok(AuxReply::Timeout),
+            _=>Err(Error::Signal),
+        }
+    }
+}
+
+/// A legacy 8b/10b SST link, constrained by receiver and source capabilities.
+/// Decoding capabilities does not mean the link has been trained.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct DpLink {pub rate:u8,pub lanes:u8,pub enhanced:bool}
+impl DpLink {
+    pub fn receiver(dpcd:&[u8],source_rate:u8)->Result<Self,Error> {
+        if dpcd.len()!=16 {return Err(Error::Length);}
+        if !(0x10..=0x14).contains(&dpcd[0]) || ![6,10,20,30].contains(&dpcd[1])
+            || ![6,10,20,30].contains(&source_rate) || ![1,2,4].contains(&(dpcd[2]&31)) {return Err(Error::Signal);}
+        Ok(Self {rate:dpcd[1].min(source_rate),lanes:dpcd[2]&31,enhanced:dpcd[2]&128!=0})
+    }
+    /// DP_CTRL's err word also contains informational CR/EQ lane counts.
+    /// Only those defined count fields may be nonzero on successful training.
+    pub fn training_status(status:u32)->bool {
+        status&!0xff00==0 && [0,1,2,4,8].contains(&((status>>8)&15))
+            && [0,1,2,4,8].contains(&((status>>12)&15))
+    }
+    pub fn payload_bits_per_second(self)->u64 {u64::from(self.rate)*216_000_000*u64::from(self.lanes)}
+    /// Normal single-stream link training; no fake/skip/check-disable flags.
+    pub fn training(self,display:u32,enabled:bool)->Result<[u8;28],Error> {
+        if display.count_ones()!=1 {return Err(Error::Identity);}
+        if ![6,10,20,30].contains(&self.rate) || ![1,2,4].contains(&self.lanes) {return Err(Error::Signal);}
+        let mut p=[0;28];
+        let cmd=3|if self.enhanced {128} else {0};
+        // Zero lanes powers down the link; bandwidth must remain a legal code.
+        let data=(u32::from(self.rate)<<8)|if enabled {u32::from(self.lanes)} else {0};
+        for (at,value) in [(4,display),(8,cmd),(12,data)] {p[at..at+4].copy_from_slice(&value.to_le_bytes());}
+        Ok(p)
+    }
+    /// Independent DPCD lane status and inter-lane alignment readback.
+    pub fn trained(self,status:&[u8])->Result<bool,Error> {
+        if status.len()!=6 {return Err(Error::Length);}
+        if ![1,2,4].contains(&self.lanes) {return Err(Error::Signal);}
+        Ok(status[2]&1!=0 && (0..self.lanes as usize).all(|lane|(status[lane/2]>>((lane%2)*4))&7==7))
+    }
+}
+
+/// Explicit per-output boot mode policy; IDs are discovered connector masks.
+/// Format: hexadecimal-mask:widthxheight@refresh-millihz, separated by commas.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ModeRequest {pub display:u32,pub width:u32,pub height:u32,pub refresh:u32}
+pub fn mode_requests(text:&str)->Result<alloc::vec::Vec<ModeRequest>,Error> {
+    if text.len()>1024 {return Err(Error::Length);}
+    let mut result=alloc::vec::Vec::new();
+    if text.is_empty() {return Ok(result);}
+    for item in text.split(',') {
+        let (id,mode)=item.split_once(':').ok_or(Error::Resources)?;
+        let display=u32::from_str_radix(id.strip_prefix("0x").unwrap_or(id),16).map_err(|_|Error::Identity)?;
+        let (size,hz)=mode.split_once('@').ok_or(Error::Resources)?;
+        let (width,height)=size.split_once('x').ok_or(Error::Resources)?;
+        let request=ModeRequest {display,width:width.parse().map_err(|_|Error::Resources)?,height:height.parse().map_err(|_|Error::Resources)?,refresh:hz.parse().map_err(|_|Error::Resources)?};
+        if display.count_ones()!=1 || result.iter().any(|r:&ModeRequest|r.display==display) {return Err(Error::Identity);}
+        if request.width==0 || request.height==0 || request.width>8192 || request.height>8192 || request.refresh==0 {return Err(Error::Resources);}
+        result.push(request);
+    }
+    Ok(result)
 }
 
 /// Physical heads from SYSTEM_GET_NUM_HEADS, with CLIENT filtering disabled.
@@ -212,6 +311,24 @@ impl Raster {
             .max_by_key(|r|(u64::from(r.timing.width)*u64::from(r.timing.height),r.timing.refresh_millihz().unwrap_or(0)))
             .ok_or(Error::Resources)
     }
+    /// Select only an advertised mode matching a user's explicit request.
+    /// 0.5 Hz tolerance accommodates nominal 60/120 Hz EDID clock rounding.
+    /// DP bandwidth is a preliminary bound; training and transport IMP are
+    /// required separately before committing a DisplayPort mode.
+    pub fn requested(edid:&aluminos_display::edid::Edid,caps:&OutputCaps,link:Option<DpLink>,
+        width:u32,height:u32,refresh_millihz:u32)->Result<Self,Error> {
+        if !edid.digital || caps.resource_type!=2 || width==0 || height==0 || refresh_millihz==0 {return Err(Error::Resources);}
+        match (caps.signal,link) {
+            (Signal::Tmds,None) if [1,2,5].contains(&caps.protocol)=>{},
+            (Signal::DisplayPort,Some(l)) if [8,9].contains(&caps.protocol)=>{l.training(caps.display,true)?;},
+            _=>return Err(Error::Signal),
+        }
+        edid.detailed.iter().chain(&edid.cta).filter(|t|t.width==width && t.height==height)
+            .filter_map(|t|Self::checked(*t,caps.pixel_clock_limit_hz).ok())
+            .filter(|r|link.is_none_or(|l|u64::from(r.timing.pixel_clock_hz)*24<l.payload_bits_per_second()))
+            .filter_map(|r|r.timing.refresh_millihz().map(|hz|(hz.abs_diff(refresh_millihz),r)))
+            .filter(|(delta,_)|*delta<=500).min_by_key(|(delta,_)|*delta).map(|(_,r)|r).ok_or(Error::Resources)
+    }
     /// Methods for the selected head, excluding activation, routing and UPDATE.
     pub fn methods(self,head:u32)->Result<[(u32,u32);10],Error> {
         if head>=8 {return Err(Error::Resources);}
@@ -335,7 +452,7 @@ impl Surface {
 }
 
 pub fn routed_output(sor:u32,head:u32,protocol:u32,enabled:bool)->Result<(u32,u32),Error> {
-    if sor>=4 || head>=8 || ![1,2,5].contains(&protocol) {return Err(Error::Resources);}
+    if sor>=4 || head>=8 || ![1,2,5,8,9].contains(&protocol) {return Err(Error::Resources);}
     Ok((0x300+sor*32,if enabled {(1<<head)|(protocol<<8)} else {0}))
 }
 pub fn window_update(windows:u32)->[u32;6] {[(1<<18)|0x370,1,(1<<18)|0x374,windows,(1<<18)|0x200,1]}

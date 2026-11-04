@@ -481,6 +481,44 @@ def validate_display_rasters(lines):
         raise RuntimeError('Missing raster for connected output')
 
 
+def validate_display_cadence(lines):
+    records = [line for line in lines if line.startswith('AluminOS: NVIDIA cadence ')]
+    dp = any(line.startswith('AluminOS: NVIDIA output ') and 'signal=DisplayPort ' in line for line in lines)
+    if not records and not dp:
+        return {}  # Older TMDS evidence predates cadence sampling.
+    modes = {}
+    for line in lines:
+        if line.startswith('AluminOS: NVIDIA raster '):
+            match = re.search(r'id=(0x[0-9a-f]+).* refresh-millihz=([0-9]+) ', line)
+            if match is None or int(match[1],16) in modes or int(match[2]) == 0:
+                raise RuntimeError('Invalid cadence mode identity')
+            modes[int(match[1],16)] = int(match[2])
+    result = {}
+    for line in records:
+        match = re.fullmatch(r'AluminOS: NVIDIA cadence id=(0x[0-9a-f]+) host-ns=([0-9]+) periods-ns=(\[.*\])',line)
+        if match is None:
+            raise RuntimeError('Malformed display cadence')
+        display, elapsed = int(match[1],16), int(match[2])
+        if display not in modes or display in result:
+            raise RuntimeError('Duplicate or unknown cadence output')
+        try:
+            samples = json.loads(match[3])
+        except ValueError as error:
+            raise RuntimeError('Malformed cadence samples') from error
+        if len(samples)!=48 or any(type(value) is not int or value<=0 for value in samples):
+            raise RuntimeError('Invalid display cadence samples')
+        expected = 1_000_000_000_000 / modes[display]
+        if any(abs(value-expected)>expected*.02 for value in samples):
+            raise RuntimeError('Display retirement cadence differs from selected refresh')
+        if abs(elapsed-sum(samples))>expected:
+            raise RuntimeError('Display timestamp units disagree with host clock')
+        result[display] = {'samples':len(samples),'refresh_millihz':modes[display],
+                           'min_period_ns':min(samples),'max_period_ns':max(samples),'host_ns':elapsed}
+    if set(result)!=set(modes) or not result:
+        raise RuntimeError('Missing per-output display cadence')
+    return result
+
+
 def validate_display_mode_check(lines, count):
     records = [re.fullmatch(r'AluminOS: NVIDIA mode-check heads=([0-9]+) windows=([0-9]+) '
                            r'possible=verified min-vpstate=([0-9]+) min-pstate=([0-9]+)', line)
@@ -577,6 +615,7 @@ def validate_native_result(code, serial, require_nak=False):
     validate_display_inventory(lines)
     validate_display_engine(lines)
     validate_display_rasters(lines)
+    validate_display_cadence(lines)
     window_count = validate_display_windows(lines)
     validate_display_mode_check(lines, window_count)
     validate_display_presentations(lines)

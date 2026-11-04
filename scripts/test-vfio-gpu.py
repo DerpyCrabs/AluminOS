@@ -21,6 +21,17 @@ def motion_fixture():
     return '\n'.join(rows)
 
 class AssignmentTests(unittest.TestCase):
+    def test_display_cadence_distinguishes_independent_refresh_rates(self):
+        lines=['AluminOS: NVIDIA output id=0x400 signal=DisplayPort resource=2:0',
+               'AluminOS: NVIDIA raster id=0x200 head=0 refresh-millihz=60000 end',
+               'AluminOS: NVIDIA raster id=0x400 head=1 refresh-millihz=119998 end']
+        hdmi='AluminOS: NVIDIA cadence id=0x200 host-ns=800000016 periods-ns='+json.dumps([16666667]*48)
+        dp='AluminOS: NVIDIA cadence id=0x400 host-ns=400006608 periods-ns='+json.dumps([8333471]*48)
+        self.assertEqual(set(v.validate_display_cadence(lines+[hdmi,dp])),{512,1024})
+        for records in [[hdmi],[dp],[hdmi,dp,dp],[hdmi,dp.replace('8333471','16666667')],
+                        [hdmi,dp.replace('400006608','0')],[hdmi,dp.replace('8333471','true')]]:
+            with self.assertRaises(RuntimeError):v.validate_display_cadence(lines+records)
+
     def test_failure_stacks_use_numeric_register_addresses(self):
         qmp = Mock()
         qmp.call.return_value = 'saved stack words'
