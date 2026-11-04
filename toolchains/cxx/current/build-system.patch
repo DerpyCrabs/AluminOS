@@ -1,0 +1,27 @@
+--- a/AK/CMakeLists.txt
++++ b/AK/CMakeLists.txt
+@@ -85,7 +85,9 @@
+ if (NOT BUILD_SHARED_LIBS)
+     set(MIMALLOC_VISIBILITY PUBLIC)
+ endif()
+-target_link_libraries(AK ${MIMALLOC_VISIBILITY} mimalloc)
++if (NOT CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
++    target_link_libraries(AK ${MIMALLOC_VISIBILITY} mimalloc)
++endif()
+ 
+ # FIXME: Make this generic for all imported shared library dependencies and apply globally
+ if (BUILD_SHARED_LIBS AND NOT CMAKE_SKIP_INSTALL_RULES AND NOT "${VCPKG_INSTALLED_DIR}" STREQUAL "")
+--- a/Libraries/LibCore/CMakeLists.txt
++++ b/Libraries/LibCore/CMakeLists.txt
+@@ -113,7 +113,10 @@
+ endif()
+ 
+ ladybird_lib(LibCore core EXPLICIT_SYMBOL_EXPORT)
+-target_link_libraries(LibCore PRIVATE Threads::Threads LibUnicode LibTextCodec mimalloc)
++target_link_libraries(LibCore PRIVATE Threads::Threads LibUnicode LibTextCodec)
++if (NOT CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
++    target_link_libraries(LibCore PRIVATE mimalloc)
++endif()
+ 
+ # Development builds are in no stage of development, and leave it out of their product name.
+ if (NOT LADYBIRD_VERSION STREQUAL "")

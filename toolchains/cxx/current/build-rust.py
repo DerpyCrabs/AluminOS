@@ -66,12 +66,36 @@ def build(args):
         CFLAGS_x86_64_aluminos=flags, CXXFLAGS_x86_64_aluminos=flags + f" -nostdinc++ -isystem {sdk}/sysroots/x86_64/usr/include/c++/v1",
         AR_x86_64_aluminos=str(llvm / "llvm-ar"), LD_LIBRARY_PATH=str(sdk / "host/usr/lib/aarch64-linux-gnu"))
     command = [str(Path.home() / ".cargo/bin/cargo"), "build", "--locked", "--release", "--lib", "-p", args.package,
-        "--no-default-features", "-Zbuild-std=std,panic_abort", "-Zbuild-std-features=", "-Zjson-target-spec", "--target", str(spec)]
+        "--no-default-features", "--message-format=json-render-diagnostics", "-Zbuild-std=std,panic_abort", "-Zbuild-std-features=", "-Zjson-target-spec", "--target", str(spec)]
     if args.features: command += ["--features", args.features]
     log = directory / f"{args.package}-{time.time_ns()}.log"
     with log.open("w") as output:
         result = subprocess.run(command, cwd=source, env=env, stdout=output, stderr=subprocess.STDOUT)
-    print(json.dumps({"exit_code": result.returncode, "log": str(log), "target": str(directory / "target"), "runtime_fingerprint": digest.hexdigest()}), flush=True)
+    receipt = {"exit_code": result.returncode, "log": str(log), "target": str(directory / "target"), "runtime_fingerprint": digest.hexdigest(), "artifacts": {}, "build_scripts": {}}
+    if result.returncode == 0:
+        metadata = json.loads(subprocess.check_output([command[0], "metadata", "--no-deps", "--format-version=1"], cwd=source, env=env))
+        names = {package["id"]: package["name"] for package in metadata["packages"]}
+        for line in log.read_text().splitlines():
+            if not line.startswith("{"): continue
+            event = json.loads(line)
+            if event.get("reason") == "compiler-artifact":
+                receipt["artifacts"][event["target"]["name"]] = event["filenames"]
+            elif event.get("reason") == "build-script-executed" and event["package_id"] in names:
+                receipt["build_scripts"][names[event["package_id"]]] = event["out_dir"]
+    if result.returncode == 0 and args.ffi_header:
+        if not args.ffi_output: raise ValueError("FFI headers require --ffi-output")
+        generated = Path(receipt["build_scripts"][args.package])
+        for name in args.ffi_header:
+            relative = Path(name)
+            if relative.is_absolute() or ".." in relative.parts: raise ValueError("Invalid FFI header path")
+            destination = args.ffi_output.resolve() / relative
+            data = (generated / relative).read_bytes()
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if not destination.exists() or destination.read_bytes() != data: destination.write_bytes(data)
+    receipt_path = args.receipt.resolve() if args.receipt else log.with_suffix(".json")
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps({"exit_code": result.returncode, "log": str(log), "receipt": str(receipt_path)}), flush=True)
     return result.returncode
 
 if __name__ == "__main__":
@@ -79,4 +103,7 @@ if __name__ == "__main__":
     for name in ("source", "sdk", "work"): parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--package", required=True)
     parser.add_argument("--features", default="")
+    parser.add_argument("--receipt", type=Path)
+    parser.add_argument("--ffi-output", type=Path)
+    parser.add_argument("--ffi-header", action="append", default=[])
     raise SystemExit(build(parser.parse_args()))

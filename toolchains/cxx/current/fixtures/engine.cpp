@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT
+#include <AK/ScopeGuard.h>
+#include <LibGC/Root.h>
+#include <LibJS/Runtime/Realm.h>
+#include <LibJS/Runtime/VM.h>
+#include <LibJS/Script.h>
+#include <stdint.h>
+
+extern "C" uint32_t aluminos_native_entry_v1()
+{
+    auto vm = JS::VM::create();
+    auto initialized = JS::Realm::initialize_host_defined_realm(*vm, nullptr, nullptr);
+    if (initialized.is_error()) return 1;
+    auto context = initialized.release_value();
+    ScopeGuard pop_context = [&] { vm->pop_execution_context(); };
+    auto parsed = JS::Script::parse(u"(() => { const b = new ArrayBuffer(8192, {maxByteLength: 16384}); new Uint8Array(b)[0] = 73; b.resize(4096); b.resize(8192); if (new Uint8Array(b)[0] !== 73 || new Uint8Array(b)[4096] !== 0) return -1; if (new Intl.NumberFormat('en-US').format(12345.5) !== '12,345.5') return -2; return [1,2,3].map(x => x * 7).reduce((a,b) => a+b, 0); })()"sv,
+        *context->realm, "native-current-js"sv);
+    if (parsed.is_error()) return 2;
+    GC::Root script { parsed.release_value() };
+    auto result = vm->run(*script);
+    if (result.is_error()) return 3;
+    auto value = result.release_value();
+    return value.is_number() && value.as_double() == 42 ? 0 : 4;
+}

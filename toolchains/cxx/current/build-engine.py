@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Configure/build the current native engine; never execute target code on Spark."""
+import argparse
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import time
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    for name in ("sources", "sdk", "work", "rust-work"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--target", default="AluminOSCurrentJSProbe")
+    parser.add_argument("--jobs", type=int, choices=range(1,9), default=4)
+    args = parser.parse_args()
+    if socket.gethostname().split(".")[0] != "spark-a862":
+        raise SystemExit("Build on Spark 2")
+    recipe = Path(__file__).resolve().parent
+    sources, sdk, work, rust_work = (p.resolve() for p in (args.sources, args.sdk, args.work, args.rust_work))
+    work.mkdir(parents=True, exist_ok=True)
+    llvm = sdk / "host/usr/lib/llvm-19/bin"
+    sysroot = sdk / "sysroots/x86_64"
+    env = dict(os.environ, ALUMINOS_ARCH="x86_64", ALUMINOS_SYSROOT=str(sysroot), ALUMINOS_LLVM=str(llvm),
+        PYTHONPATH=str(sdk / "host/python"), LD_LIBRARY_PATH=str(sdk / "host/usr/lib/aarch64-linux-gnu"),
+        PKG_CONFIG_SYSROOT_DIR=str(sysroot), PKG_CONFIG_LIBDIR=str(sysroot / "usr/lib/pkgconfig"), PKG_CONFIG_PATH="")
+    for key in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS"):
+        env.pop(key, None)
+    cmake = str(sdk / "host/python/bin/cmake")
+    commands = [[cmake, "-G", "Ninja", "-S", str(recipe), "-B", str(work),
+        "-DCMAKE_TOOLCHAIN_FILE=" + str(recipe.parent / "cmake/aluminos.cmake"), "-DCMAKE_BUILD_TYPE=Release",
+        "-DLADYBIRD_SOURCE_DIR=" + str(sources / "ladybird"), "-DALUMINOS_CURRENT_SDK=" + str(sdk),
+        "-DALUMINOS_CURRENT_DEPS=" + str(sources), "-DALUMINOS_RUST_WORK=" + str(rust_work),
+        "-DCMAKE_PREFIX_PATH=" + str(sysroot / "usr")],
+        [cmake, "--build", str(work), "--target", args.target, "--parallel", str(args.jobs)]]
+    stamp = str(time.time_ns())
+    receipt = {"commands": commands, "target": args.target, "source": str(sources / "ladybird"), "steps": []}
+    result = 0
+    for index, command in enumerate(commands):
+        log = work / (stamp + "-" + str(index) + ".log")
+        with log.open("w") as output:
+            result = subprocess.run(command, env=env, stdout=output, stderr=subprocess.STDOUT).returncode
+        receipt["steps"].append({"exit_code": result, "log": str(log)})
+        if result: break
+    receipt["exit_code"] = result
+    output = work / (stamp + ".json")
+    output.write_text(json.dumps(receipt, indent=2) + "\n")
+    print(json.dumps({"exit_code": result, "receipt": str(output)}), flush=True)
+    raise SystemExit(result)
