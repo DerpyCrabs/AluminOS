@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <AK/ByteBuffer.h>
 #include <AK/ScopeGuard.h>
+#include <LibCore/AnonymousBuffer.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/ImageFormats/PNGWriter.h>
 #include <LibURL/Parser.h>
@@ -9,6 +10,18 @@
 
 uint32_t current_graphics_probe()
 {
+    auto empty = Core::AnonymousBuffer::create_with_size(0);
+    if (empty.is_error() || !empty.value().is_valid() || empty.value().data<void>() != nullptr) return 18;
+    if (empty.value().snapshot().is_error()) return 19;
+    auto storage = Core::AnonymousBuffer::create_with_size(65);
+    if (storage.is_error() || storage.value().validate_backing_size().is_error()) return 20;
+    for (auto byte : storage.value().bytes()) if (byte) return 21;
+    storage.value().data<u8>()[17] = 42;
+    auto snapshot = storage.value().snapshot(16, 2);
+    if (snapshot.is_error() || snapshot.value().bytes()[0] || snapshot.value().bytes()[1] != 42) return 22;
+    storage.value().data<u8>()[17] = 9;
+    if (snapshot.value().bytes()[1] != 42 || !storage.value().snapshot(64, 2).is_error()) return 23;
+    if (!Core::AnonymousBuffer::create_with_size(static_cast<size_t>(-1)).is_error()) return 24;
     auto url = URL::Parser::basic_parse("https://bücher.example:443/a/../b?q=1"sv);
     if (!url.has_value() || url->serialized_host() != "xn--bcher-kva.example"sv || url->serialize_path() != "/b"sv)
         return 10;

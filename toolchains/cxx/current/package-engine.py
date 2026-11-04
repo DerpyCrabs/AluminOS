@@ -61,6 +61,9 @@ def main():
         archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in ('libpsl.a','libpng16.a','libjpeg.a','libz.a',
             'libharfbuzz.a','libwoff2dec.a','libwoff2common.a','libbrotlidec.a','libbrotlicommon.a',
             'libfontconfig.a','libfreetype.a','libexpat.a')]
+    if (build/'Libraries/LibWeb/liblagom-web.a').exists():
+        archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in
+            ('libxml2.a','libsqlite3.a','libssl.a','libavcodec.a','libavutil.a','libswresample.a')]
     archives += [libc, old['allocator-bridge.o']]
     data={'schema':1,'kind':'aluminos-current-js-x86_64','inputs':[dict(name=p.name,source=str(p),sha256=sha(p)) for p in archives], 'allocator_proof':str(proof)}
     manifest=output/'manifest.json'; manifest.write_text(json.dumps(data,indent=2)+'\n')

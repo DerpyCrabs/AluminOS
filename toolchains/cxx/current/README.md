@@ -92,3 +92,18 @@ and continued execution after a trap. It does **not** exercise a LibWeb page,
 the new compositor integration, display FPS or hardware video decoding.
 Four helper tests passed on Spark; retained output:
 `target/ladybird-upgrade/helper-tests.log`.
+
+`--graphics --web --page` additionally exercises a real Page/LocalTraversable,
+HTML parsing through DOMParser, DOM mutation/selectors, CSS declarations and
+event dispatch. Its font provider loads pinned upstream SerenitySans bytes;
+the font and its license remain in the prepared upstream source archive.
+Native anonymous buffers own fixed, zero-initialized extents and make independent
+bounded snapshots. Web shutdown finalizes documents while their agent/event loop
+is alive, then destroys the VM and joins the GC worker.
+
+This qualification passed final host validation in
+`target/remote-evidence/spark-2/run.ClE9dyCG/` (invocation
+`run-1793831724749523235-2808780`). It also runs the JS/graphics/Wasm checks above.
+It does not yet prove page layout, browser UI, GPU rendering, FPS or video decode.
+The overlapping-patch regression passed on Spark; output is retained at
+`target/ladybird-upgrade/patch-tree-tests-current.log` on the desktop.

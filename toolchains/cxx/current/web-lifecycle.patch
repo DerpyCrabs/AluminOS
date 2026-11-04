@@ -1,0 +1,49 @@
+--- a/Libraries/LibWeb/Bindings/MainThreadVM.h
++++ b/Libraries/LibWeb/Bindings/MainThreadVM.h
+@@ -44,6 +44,10 @@
+ 
+ WEB_API void initialize_main_thread_vm(HTML::AgentType);
+ WEB_API JS::VM& main_thread_vm();
++#ifdef AK_OS_ALUMINOS
++// Owner-thread shutdown, after clients and their roots have been retired.
++WEB_API void shutdown_main_thread_vm();
++#endif
+ 
+ WEB_API NonnullOwnPtr<JS::ExecutionContext> create_a_new_javascript_realm(JS::VM&, HTML::CrossOriginIsolationMode agent_cluster_cross_origin_isolation_mode, Function<GC::Ref<JS::Object>(JS::Realm&)> create_global_object, Function<GC::Ref<JS::Object>(JS::Realm&)> create_global_this_value);
+ 
+--- a/Libraries/LibWeb/Bindings/MainThreadVM.cpp
++++ b/Libraries/LibWeb/Bindings/MainThreadVM.cpp
+@@ -152,7 +152,9 @@
+ 
+     // NOTE: We intentionally leak the main thread JavaScript VM.
+     //       This avoids doing an exhaustive garbage collection on process exit.
++#ifndef AK_OS_ALUMINOS
+     main_thread_vm_ptr()->ref();
++#endif
+ 
+     // 8.1.6.1 HostEnsureCanAddPrivateElement(O), https://html.spec.whatwg.org/multipage/webappapis.html#the-hostensurecanaddprivateelement-implementation
+     main_thread_vm_ptr()->host_ensure_can_add_private_element = [](JS::Object const& object) -> JS::ThrowCompletionOr<void> {
+@@ -727,6 +729,23 @@
+         return default_host_grow_shared_array_buffer(buffer, new_byte_length);
+     };
+ }
++
++#ifdef AK_OS_ALUMINOS
++void shutdown_main_thread_vm()
++{
++    auto& vm = main_thread_vm();
++    VERIFY(vm.execution_context_stack().is_empty());
++    auto& loop = HTML::main_thread_event_loop();
++    VERIFY(!loop.has_rendering_update_in_flight());
++    VERIFY(!loop.has_frame_in_flight());
++    // Document finalizers unregister from the agent's event loop. JS::VM's
++    // destructor drops that agent before destroying its heap, so finish all
++    // Web cells while both the agent and the main-thread lookup are alive.
++    vm.heap().collect_garbage(GC::Heap::CollectionType::CollectEverything);
++    main_thread_vm_ptr() = nullptr;
++    main_thread_similar_origin_window_agent_ptr() = nullptr;
++}
++#endif
+ 
+ JS::VM& main_thread_vm()
+ {

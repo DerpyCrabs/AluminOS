@@ -14,6 +14,7 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--graphics", action="store_true")
     parser.add_argument("--web", action="store_true")
+    parser.add_argument("--page", action="store_true")
     parser.add_argument("--target", default="AluminOSCurrentJSProbe")
     parser.add_argument("--jobs", type=int, choices=range(1,9), default=4)
     args = parser.parse_args()
@@ -36,6 +37,7 @@ if __name__ == "__main__":
         "-DALUMINOS_CURRENT_DEPS=" + str(sources), "-DALUMINOS_RUST_WORK=" + str(rust_work),
         "-DALUMINOS_CURRENT_GRAPHICS=" + ("ON" if args.graphics else "OFF"),
         "-DALUMINOS_CURRENT_WEB=" + ("ON" if args.web else "OFF"),
+        "-DALUMINOS_CURRENT_PAGE=" + ("ON" if args.page else "OFF"),
         "-DCMAKE_PREFIX_PATH=" + str(sysroot / "usr")],
         [cmake, "--build", str(work), "--target", args.target, "--parallel", str(args.jobs)]]
     runtime_command = ["python3", str(recipe / "build-rust.py"), "--source", str(sources / "ladybird"),

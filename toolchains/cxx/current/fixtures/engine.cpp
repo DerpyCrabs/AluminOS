@@ -16,15 +16,21 @@ uint32_t current_graphics_probe();
 #ifdef ALUMINOS_CURRENT_WEB
 extern "C" uint32_t aluminos_current_wasm_probe();
 #endif
+#ifdef ALUMINOS_CURRENT_PAGE
+uint32_t current_page_probe();
+#endif
 
 extern "C" uint32_t aluminos_native_entry_v1()
 {
     install_probe_event_loop();
+    {
     Core::EventLoop loop;
     bool timer_fired = false;
     auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(5), [&] { timer_fired = true; loop.quit(0); });
     timer->start();
     if (loop.exec() != 0 || !timer_fired) return 5;
+    }
+    Core::EventLoop loop;
     ScopeGuard stop_worker = [] { GC::BlockAllocator::shutdown_background_worker(); };
 #ifdef ALUMINOS_CURRENT_GRAPHICS
     if (auto error = current_graphics_probe()) return error;
@@ -32,6 +38,7 @@ extern "C" uint32_t aluminos_native_entry_v1()
 #ifdef ALUMINOS_CURRENT_WEB
     if (auto error = aluminos_current_wasm_probe()) return error;
 #endif
+    auto run_js = []() -> uint32_t {
     auto vm = JS::VM::create();
     auto initialized = JS::Realm::initialize_host_defined_realm(*vm, nullptr, nullptr);
     if (initialized.is_error()) return 1;
@@ -45,4 +52,11 @@ extern "C" uint32_t aluminos_native_entry_v1()
     if (result.is_error()) return 3;
     auto value = result.release_value();
     return value.is_number() && value.as_double() == 42 ? 0 : 4;
+    };
+    if (auto error = run_js()) return error;
+#ifdef ALUMINOS_CURRENT_PAGE
+    return current_page_probe();
+#else
+    return 0;
+#endif
 }

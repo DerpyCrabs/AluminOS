@@ -1,0 +1,121 @@
+--- a/Libraries/LibCore/AnonymousBuffer.cpp
++++ b/Libraries/LibCore/AnonymousBuffer.cpp
+@@ -5,6 +5,11 @@
+  */
+ 
+ #include <AK/Try.h>
++#ifdef AK_OS_ALUMINOS
++#    include <AK/NumericLimits.h>
++#    include <stdlib.h>
++#    include <string.h>
++#endif
+ #include <LibCore/AnonymousBuffer.h>
+ #include <LibCore/System.h>
+ #include <fcntl.h>
+@@ -20,8 +25,12 @@
+ 
+ ErrorOr<AnonymousBuffer> AnonymousBuffer::create_with_size(size_t size)
+ {
++#ifdef AK_OS_ALUMINOS
++    return AnonymousBuffer(TRY(AnonymousBufferImpl::create(size)));
++#else
+     auto fd = TRY(Core::System::anon_create(size, O_CLOEXEC, Core::System::AllowSealing::Yes));
+     return create_from_anon_fd(fd, size);
++#endif
+ }
+ 
+ ErrorOr<AnonymousBuffer> AnonymousBuffer::create_from_anon_fd(int fd, size_t size)
+@@ -43,6 +52,12 @@
+     if (offset > this->size() || size > this->size() - offset)
+         return Error::from_string_literal("Anonymous buffer snapshot range is out of bounds");
+ 
++#ifdef AK_OS_ALUMINOS
++    // Native buffers have immutable extents and shared ownership, without a mutable fd.
++    auto copy = TRY(create_with_size(size));
++    if (size) bytes().slice(offset, size).copy_to({ copy.data<u8>(), size });
++    return copy;
++#else
+     bool is_size_sealed = false;
+ 
+ #if defined(F_ADD_SEALS) && defined(F_GET_SEALS) && defined(F_SEAL_GROW) && defined(F_SEAL_SHRINK) && defined(F_SEAL_SEAL)
+@@ -100,6 +115,7 @@
+ #endif
+ 
+     return copy;
++#endif
+ }
+ 
+ ErrorOr<void> AnonymousBuffer::validate_backing_size() const
+@@ -114,10 +130,14 @@
+         TRY(Core::System::fcntl(fd(), F_ADD_SEALS, F_SEAL_SHRINK));
+ #endif
+ 
++#ifdef AK_OS_ALUMINOS
++    return {}; // The owning allocation fixes the extent for this reference's lifetime.
++#else
+     auto file_status = TRY(Core::System::fstat(fd()));
+     if (file_status.st_size < 0 || static_cast<u64>(file_status.st_size) < size())
+         return Error::from_string_literal("Anonymous buffer is smaller than its claimed size");
+     return {};
++#endif
+ }
+ 
+ void AnonymousBuffer::populate_for_reading() const
+@@ -138,8 +158,34 @@
+ #endif
+ }
+ 
++#ifdef AK_OS_ALUMINOS
++ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> AnonymousBufferImpl::create(size_t size)
++{
++    auto alignment = static_cast<size_t>(PAGE_SIZE);
++    if (!alignment || (alignment & (alignment - 1)) || alignment < sizeof(void*))
++        return Error::from_errno(EINVAL);
++    if (size > (NumericLimits<ptrdiff_t>::max() & ~(alignment - 1)))
++        return Error::from_errno(EOVERFLOW);
++    void* data = nullptr;
++    if (size) {
++        auto allocation_size = round_up_to_power_of_two(size, alignment);
++        data = aligned_alloc(alignment, allocation_size);
++        if (!data) return Error::from_errno(ENOMEM);
++        memset(data, 0, allocation_size);
++    }
++    auto impl = AK::adopt_nonnull_ref_or_enomem(new (nothrow) AnonymousBufferImpl(-1, size, data));
++    if (impl.is_error()) free(data);
++    return impl;
++}
++#endif
++
+ ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> AnonymousBufferImpl::create(int fd, size_t size)
+ {
++#ifdef AK_OS_ALUMINOS
++    // No native descriptor ownership is acquired on rejection.
++    (void)fd; (void)size;
++    return Error::from_errno(ENOTSUP);
++#else
+     void* data = nullptr;
+     // POSIX mmap rejects a zero length with EINVAL, so leave m_data null for zero-size buffers.
+     if (size > 0) {
+@@ -157,10 +203,14 @@
+             munmap(data, round_up_to_power_of_two(size, PAGE_SIZE));
+     }
+     return impl_or_error;
++#endif
+ }
+ 
+ AnonymousBufferImpl::~AnonymousBufferImpl()
+ {
++#ifdef AK_OS_ALUMINOS
++    free(m_data);
++#else
+     if (m_fd != -1) {
+         auto rc = close(m_fd);
+         VERIFY(rc == 0);
+@@ -169,6 +219,7 @@
+         auto rc = munmap(m_data, round_up_to_power_of_two(m_size, PAGE_SIZE));
+         VERIFY(rc == 0);
+     }
++#endif
+ }
+ 
+ AnonymousBufferImpl::AnonymousBufferImpl(int fd, size_t size, void* data)
