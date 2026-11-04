@@ -1279,6 +1279,13 @@ pub unsafe extern "C" fn aluminos_gpu_v1_context(out:*mut core::ffi::c_void)->u3
 }
 #[cfg(feature="test-browser-skia")]
 #[unsafe(no_mangle)]
+pub extern "C" fn aluminos_gpu_v1_paint_begin(view:u64,frame:u64) {
+    let owner=SERVICES.get();
+    let task=owner.wake.current_id().unwrap_or_else(|_|owner.die()).get();
+    owner.with_gpu(|gpu|gpu.begin_paint_observation(view,frame,task)).unwrap_or_else(|_|owner.die());
+}
+#[cfg(feature="test-browser-skia")]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn aluminos_gpu_v1_publish(id:u64,revision:u64,image:*const crate::mesa_gpu::PublishedGpuImage)->u32 {
     let owner=SERVICES.get();
     let capture={let _mask=owner.irq_mask();owner.shell_frames.lock().get(id).unwrap_or_else(||owner.die())};

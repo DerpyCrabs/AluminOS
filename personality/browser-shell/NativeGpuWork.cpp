@@ -13,6 +13,7 @@ u32 aluminos_gpu_v1_context(aluminos_skia_context*);
 u32 aluminos_gpu_v1_can_record();
 u32 aluminos_gpu_v1_live(u64);
 void aluminos_gpu_v1_notify();
+void aluminos_gpu_v1_paint_begin(u64 view, u64 frame);
 // Takes publication ownership on success, even if the window closed meanwhile.
 // The native task polls producer readiness before import or cancellation.
 u32 aluminos_gpu_v1_publish(u64 capture, u64 revision, aluminos_nvk_published_image const*);
@@ -144,6 +145,7 @@ extern "C" bool aluminos_gpu_renderer_pump()
         for (size_t i=0; i<32; ++i) if(kinds[i]) fprintf(stderr, "%zu:%zu,", i, kinds[i]);
         fprintf(stderr, "\n");
     }
+    aluminos_gpu_v1_paint_begin(coordinates.view, recordings);
     {
         Web::Painting::DisplayListPlayerSkia player(backend);
         player.execute(*work->list, move(work->scroll), *surface);

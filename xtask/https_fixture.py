@@ -220,6 +220,27 @@ def browser_progress_page(nonce):
     return page.replace(b'</html>',b'<script>'+script+b'</script></html>')
 
 
+def browser_scroll_page(nonce):
+    """Real wheel scrolling; viewport-relative bands work at any output mode."""
+    return ('''<!doctype html><meta charset="utf-8"><title>GPU scroll qualification</title>
+<style>html,body{margin:0}section{height:100vh;box-sizing:border-box;padding:96px 32px;color:white;font:32px sans-serif}
+#top{background:#b02020}#middle{background:#209040}#bottom{background:#2040b0}
+header{position:fixed;top:0;left:0;right:0;padding:16px;background:white;color:black;font:20px sans-serif}</style>
+<header>Ladybird GPU scroll — wheel down / up / down. Nonce: '''+nonce+'''</header>
+<section id="top">TOP — red</section><section id="middle">MIDDLE — green</section><section id="bottom">BOTTOM — blue</section>
+<script>
+let stage=0;
+function mark(name){performance.mark('aluminos.scroll.'+name);performance.clearMarks('aluminos.scroll.'+name);}
+requestAnimationFrame(()=>mark('ready'));
+addEventListener('scroll',()=>{
+ const bottom=document.documentElement.scrollHeight-innerHeight;
+ if(stage===0 && bottom>0 && scrollY>=bottom-1){stage=1;mark('down');}
+ else if(stage===1 && scrollY===0){stage=2;mark('up');}
+ else if(stage===2 && scrollY>=bottom-1){stage=3;mark('final');}
+});
+</script>''').encode('utf-8')
+
+
 def shell_input_page(nonce):
     """UI embedding revision hooks: final DOM state alone cannot admit edits."""
     page = browser_page(nonce)
@@ -421,7 +442,7 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             # Keep only its finite controlled pages here; the desktop-client
             # gateway and every other app request retain ordinary proxy routing.
             controlled_shell = shell_input and self.path in (
-                '/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/shell-navigation/pending', '/browser-progress')
+                '/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/shell-navigation/pending', '/browser-progress', '/browser-scroll')
             if not controlled_shell and self.derp_proxy(): return
             if self.path=='/native-motion.mp4' or (video and self.path=='/native-audio'):
                 if not video:self.send_error(404);return
@@ -529,14 +550,14 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 except (TimeoutError, OSError):
                     pass
                 return
-            if self.path in ('/shell-input','/browser-progress') and not shell_input:
+            if self.path in ('/shell-input','/browser-progress', '/browser-scroll') and not shell_input:
                 self.send_error(400)
                 return
-            if self.path not in ('/aluminos', '/browser', '/stress', '/input-latency', '/shell-input', '/browser-progress') or self.headers.get_all('Host') != ['aluminos.test']:
+            if self.path not in ('/aluminos', '/browser', '/stress', '/input-latency', '/shell-input', '/browser-progress', '/browser-scroll') or self.headers.get_all('Host') != ['aluminos.test']:
                 self.send_error(400)
                 return
-            is_browser = self.path in ('/browser', '/input-latency', '/shell-input', '/browser-progress')
-            payload = browser_progress_page(nonce) if self.path == '/browser-progress' else shell_input_page(nonce) if self.path == '/shell-input' else latency_page(nonce) if self.path == '/input-latency' else browser_page(nonce) if is_browser else body
+            is_browser = self.path in ('/browser', '/input-latency', '/shell-input', '/browser-progress', '/browser-scroll')
+            payload = browser_scroll_page(nonce) if self.path == '/browser-scroll' else browser_progress_page(nonce) if self.path == '/browser-progress' else shell_input_page(nonce) if self.path == '/shell-input' else latency_page(nonce) if self.path == '/input-latency' else browser_page(nonce) if is_browser else body
             print(f'GET {self.path} host=aluminos.test nonce={nonce}', flush=True)
             if worker_gate:
                 # Test-only coordination: the QMP owner releases the response

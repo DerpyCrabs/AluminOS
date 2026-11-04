@@ -9,18 +9,18 @@ PULSE=name_hash('aluminos.peer.pulse')
 STOPPED=name_hash('aluminos.peer.stopped')
 
 
-def navigation_packets():
+def navigation_packets(url=URL):
     def key(name,down):return {'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}
     def chord(*names):return [key(n,True) for n in names]+[key(n,False) for n in reversed(names)]
     packets=[chord('ctrl','l')]
-    for char in URL:
+    for char in url:
         packets.append(chord('shift','semicolon') if char==':' else chord({'.':'dot','/':'slash','-':'minus'}.get(char,char)))
     packets.append(chord('ret'))
     return packets
 
 
-def navigate(qmp,collect=lambda:None):
-    for packet in navigation_packets():
+def navigate(qmp,collect=lambda:None,url=URL):
+    for packet in navigation_packets(url):
         qmp.call('input-send-event',{'events':packet})
         collect()
         time.sleep(.02)

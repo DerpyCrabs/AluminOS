@@ -32,6 +32,7 @@ struct Painting {
     image:crate::mesa_gpu::PublishedGpuImage,
     capture:alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>,
     revision:u64,
+    polls:u64,
 }
 #[cfg(feature="test-browser-skia")]
 impl Backend {
@@ -44,21 +45,33 @@ impl Backend {
         Ok(true)
     }
     pub(crate) fn can_compose(&self)->bool {self.painting.is_none()}
+    fn observe_paint(&self,kind:u64,view:u64,frame:u64,detail:u64) {
+        let saved=self.host.disable_interrupts();
+        crate::ux_trace::record(self.host.now_ns(),kind,view,frame,detail);
+        self.host.restore_interrupts(saved);
+    }
+    pub(crate) fn begin_paint_observation(&self,view:u64,frame:u64,task:u64)->Result<(),i32> {
+        if self.pending || self.painting.is_some() || view==0 || frame!=self.painted.checked_add(1).ok_or(-13)? {return Err(-13);}
+        self.observe_paint(50,view,frame,task);Ok(())
+    }
     /// The dedicated GPU task accepts exactly one producer submission. Its
     /// ownership survives window closure until readiness is observed.
     pub(crate) fn accept_painting(&mut self,image:crate::mesa_gpu::PublishedGpuImage,
         capture:alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>,revision:u64)->Result<(),i32> {
         if self.pending || self.painting.is_some() {return Err(-13);}
-        self.painting=Some(Painting{image,capture,revision});Ok(())
+        self.observe_paint(51,capture.view,self.painted.checked_add(1).ok_or(-13)?,0);
+        self.painting=Some(Painting{image,capture,revision,polls:0});Ok(())
     }
     pub(crate) fn poll_painting(&mut self)->Result<Option<(aluminos_scene::GpuImage,alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>,u64)>,i32> {
-        let Some(painting)=&self.painting else{return Ok(None);};
+        let Some(painting)=&mut self.painting else{return Ok(None);};
+        painting.polls=painting.polls.checked_add(1).ok_or(-13)?;
         // Import makes one bounded producer readiness observation; NOT_READY
         // retains ownership and yields to input/completion polling.
         match unsafe {self.renderer.as_mut().ok_or(-13)?.import_gpu_image(&painting.image)} {
             Ok(image)=>{
                 let painting=self.painting.take().unwrap();
                 self.painted=self.painted.checked_add(1).ok_or(-13)?;
+                self.observe_paint(52,painting.capture.view,self.painted,painting.polls);
                 if self.painted==1 || self.painted%64==0 {
                     crate::browser_guest::native_failure(format_args!("gpu-painting backend=ganesh-vulkan frame={} view={} extent={}x{} publication=imported readback=0 upload=0",
                         self.painted,painting.capture.view,image.width(),image.height()));
@@ -76,7 +89,9 @@ impl Backend {
         let Some(painting)=&self.painting else{return Ok(true);};
         match unsafe {(painting.image.poll_ready)(painting.image.owner)} {
             1=>Ok(false),
-            0=>{let painting=self.painting.take().unwrap();unsafe {(painting.image.release)(painting.image.owner)};Ok(true)},
+            0=>{let painting=self.painting.take().unwrap();
+                self.observe_paint(53,painting.capture.view,self.painted.checked_add(1).ok_or(-13)?,painting.polls);
+                unsafe {(painting.image.release)(painting.image.owner)};Ok(true)},
             error=>Err(error),
         }
     }
