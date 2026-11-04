@@ -89,6 +89,13 @@ impl Scene {
     /// Capture a bounded-output frame without borrowing this scene afterwards.
     /// Allocation failure leaves the scene and all producer publications intact.
     pub fn capture_composition(&self, width: u32, height: u32) -> Result<Composition> {
+        self.capture_viewport(crate::Rect {x:0,y:0,width,height})
+    }
+    /// Capture one monitor in desktop coordinates. Draw destinations become
+    /// local to this viewport; immutable image storage and leaf identities stay
+    /// shared across outputs. No combined-desktop pixel buffer is allocated.
+    pub fn capture_viewport(&self, viewport: crate::Rect) -> Result<Composition> {
+        let crate::Rect {width,height,..}=viewport;
         if width == 0 || height == 0 { return Err(Error::InvalidFrame); }
         let mut frame = Composition { width, height, images: Vec::new(), draws: Vec::new() };
         // BTreeMap node order plus increasing slots keeps this table sorted.
@@ -113,7 +120,7 @@ impl Scene {
             }
         }
         let mut failed = false;
-        self.visit_draws(width, height, |draw| {
+        self.visit_viewport(viewport, |draw| {
             if failed { return; }
             if frame.draws.try_reserve(1).is_err() { failed = true; return; }
             let source = match draw.source {
@@ -131,8 +138,13 @@ impl Scene {
     /// Image references remain borrowed; clone an Image or capture a Composition
     /// to retain pixel storage beyond this call. ImagePublication is weak metadata.
     pub fn visit_draws<'a>(&'a self, width: u32, height: u32,
+        visit: impl FnMut(Draw<'a>)) {
+        self.visit_viewport(crate::Rect {x:0,y:0,width,height},visit);
+    }
+    pub fn visit_viewport<'a>(&'a self, viewport: crate::Rect,
         mut visit: impl FnMut(Draw<'a>)) {
-        self.visit_content(Bounds::rect(0, 0, width, height), |node, content, clip, x, y| {
+        let origin_x=i64::from(viewport.x);let origin_y=i64::from(viewport.y);
+        self.visit_content(Bounds::rect(origin_x, origin_y, viewport.width, viewport.height), |node, content, clip, x, y| {
             let mut emit = |slot, width, height, x, y, source: Source<'a>| {
                 let area = clip.intersect(Bounds::rect(x, y, width, height));
                 if area.left >= area.right || area.top >= area.bottom { return; }
@@ -146,7 +158,7 @@ impl Scene {
                     source => source,
                 };
                 visit(Draw { id: DrawId { node, slot }, destination: DrawRect {
-                    x: area.left as u32, y: area.top as u32,
+                    x: (area.left-origin_x) as u32, y: (area.top-origin_y) as u32,
                     width: (area.right - area.left) as u32,
                     height: (area.bottom - area.top) as u32,
                 }, source });

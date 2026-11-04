@@ -167,3 +167,26 @@ fn hidden_image_shapes_preserve_cache_identity_without_pinning_pixels() {
     assert!(packet.image_info(DrawId { node: id, slot: 2 }).is_none());
     packet.visit_draws(|_| panic!("offscreen draw"));
 }
+
+#[test]
+fn monitor_viewports_share_images_and_clip_straddling_windows() {
+    let image=image();let mut scene=Scene::new();
+    let node=scene.insert(None,Node {position:Point{x:-4,y:3},clip:None,content:Content::Image(image.clone())}).unwrap();
+    let left=scene.capture_viewport(Rect{x:-8,y:0,width:8,height:12}).unwrap();
+    let right=scene.capture_viewport(Rect{x:0,y:2,width:10,height:8}).unwrap();
+    let l=left.draws().next().unwrap();let r=right.draws().next().unwrap();
+    assert_eq!(l.id,r.id);assert_eq!(l.id.node,node);
+    assert_eq!((l.destination.x,l.destination.y,l.destination.width,l.destination.height),(4,3,4,7));
+    assert_eq!((r.destination.x,r.destination.y,r.destination.width,r.destination.height),(0,1,5,7));
+    match (l.source,r.source) {
+        (Source::Image{image:a,x:ax,y:ay},Source::Image{image:b,x:bx,y:by})=>{
+            assert_eq!((ax,ay,bx,by),(0,0,4,0));
+            assert_eq!(a.bytes().as_ptr(),image.bytes().as_ptr());
+            assert_eq!(b.bytes().as_ptr(),image.bytes().as_ptr());
+        },_=>panic!("expected shared image"),
+    }
+    let offscreen=scene.capture_viewport(Rect{x:100,y:0,width:10,height:10}).unwrap();
+    assert_eq!(offscreen.draws().len(),0);
+    assert_eq!(offscreen.image_info(l.id),left.image_info(l.id));
+    assert!(scene.capture_viewport(Rect{x:0,y:0,width:0,height:10}).is_err());
+}
