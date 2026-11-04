@@ -10,6 +10,7 @@
 #include <gpu/vk/VulkanBackendContext.h>
 #include <gpu/vk/VulkanMutableTextureState.h>
 #include <memory>
+#include <stdio.h>
 
 struct NativeSkiaBackend::Publication {
     NonnullRefPtr<NativeSkiaBackend> backend;
@@ -51,7 +52,17 @@ NativeSkiaBackend::NativeSkiaBackend(sk_sp<AluminOSSkiaAllocator> allocator, sk_
     , m_context(std::move(context))
 {
 }
-NativeSkiaBackend::~NativeSkiaBackend() = default;
+NativeSkiaBackend::~NativeSkiaBackend()
+{
+    // The last publication/surface releases this backend during scene teardown,
+    // while its borrowed VkDevice is still alive. Check in release builds too.
+    VERIFY(m_publications == 0);
+    VERIFY(m_context->unique());
+    m_context.reset();
+    auto [allocated, used] = m_allocator->totalAllocatedAndUsedMemory();
+    VERIFY(allocated == 0 && used == 0);
+    fprintf(stderr, "AluminOS: SKIA released publications=0 allocator-live=0 context=destroyed\n");
+}
 GrDirectContext* NativeSkiaBackend::sk_context() const { return m_context.get(); }
 Gfx::MetalContext& NativeSkiaBackend::metal_context() { VERIFY_NOT_REACHED(); }
 Gfx::VulkanContext const& NativeSkiaBackend::vulkan_context() { VERIFY_NOT_REACHED(); }

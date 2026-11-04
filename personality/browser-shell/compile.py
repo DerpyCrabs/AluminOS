@@ -13,9 +13,11 @@ from compile_inputs import load,authenticate,sha,stage_headers
 parser=argparse.ArgumentParser()
 parser.add_argument('compile_commands',type=Path)
 parser.add_argument('output',type=Path)
+parser.add_argument('--gpu-surfaces',action='store_true')
 parser.add_argument('--input-probe',action='store_true')
 parser.add_argument('--target',choices=('aarch64','x86_64'))
 args=parser.parse_args()
+if args.gpu_surfaces and args.target != "x86_64": raise SystemExit("GPU surfaces require x86_64")
 entry,flags,arch=load(args.compile_commands,args.target)
 compiler,libraries=authenticate(flags)
 source=Path(__file__).resolve().parent
@@ -32,6 +34,7 @@ records={'headers':headers,'target':arch,'compiler':sha(compiler),'compile_comma
 for header in source.glob('*.h'):records['sources'][header.name]=sha(header)
 for name in ('ShellView','Bindings','Embedding','NativeBridge'):
     command=flags[:]
+    if args.gpu_surfaces: command.insert(1,"-DALUMINOS_GPU_SURFACES=1")
     if include:command.insert(1,'-I'+str(include))
     if args.input_probe:command.insert(command.index('-c'),'-DALUMINOS_SHELL_INPUT_PROBE')
     command[command.index('-o')+1]=str(output/(name+'.o'))
@@ -42,9 +45,12 @@ for name in ('ShellView','Bindings','Embedding','NativeBridge'):
     print(shlex.join(command),flush=True)
     subprocess.run(command,cwd=entry['directory'],env=environment,check=True)
 from render_trace import compile_renderer
-records['renderer']=compile_renderer(args.compile_commands,output,arch,environment)
+records['renderer']=compile_renderer(args.compile_commands,output,arch,environment,args.gpu_surfaces)
+if args.gpu_surfaces:
+    from gpu_backing import compile_backing
+    records['gpu_backing']=compile_backing(args.compile_commands,output,environment)
 from frame_recording import compile_recording
-records['frame_recording']=compile_recording(args.compile_commands,output,arch,environment)
+records['frame_recording']=compile_recording(args.compile_commands,output,arch,environment,args.gpu_surfaces)
 from heap_context import compile_allocators
 records["heap_allocators"]=compile_allocators(args.compile_commands,output,arch,environment)
 from gc_roots import compile_collector

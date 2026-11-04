@@ -165,6 +165,10 @@ fn main() {
             let mut shell_compiler=std::process::Command::new("python3");
             shell_compiler.arg(sources.join("compile.py")).arg(commands).arg(&output).arg("--target").arg(shell_arch);
             if env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL_INPUT").is_some() {shell_compiler.arg("--input-probe");}
+            if env::var_os("CARGO_FEATURE_TEST_BROWSER_SKIA").is_some() {
+                shell_compiler.arg("--gpu-surfaces");
+                println!("cargo:rustc-link-arg={}",output.join("BackingStoreManager.o").display());
+            }
             assert!(shell_compiler.status().expect("shell compile").success());
             let html=output.join("shell.html");
             assert!(std::process::Command::new("python3").arg(sources.join("bundle.py")).arg(assets).arg(&html).status().expect("shell bundle").success());
@@ -191,9 +195,10 @@ fn main() {
             println!("cargo:rerun-if-changed={}",app_sources.display());
         }
         println!("cargo:rustc-link-arg=--start-group");
-        if env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() {
+        if env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() || env::var_os("CARGO_FEATURE_TEST_BROWSER_SKIA").is_some() {
             let work=PathBuf::from(env::var_os("ALUMINOS_MESA_WORK").expect("Skia native work"));
-            for name in ["ladybird/skia_native_probe.o","ladybird/PaintingSurface.o","ladybird/NativeSkiaBackend.o","libskia.a"] {
+            let entry=if env::var_os("CARGO_FEATURE_TEST_BROWSER_SKIA").is_some() {"ladybird/NativeGpuWork.o"} else {"ladybird/skia_native_probe.o"};
+            for name in [entry,"ladybird/PaintingSurface.o","ladybird/NativeSkiaBackend.o","libskia.a"] {
                 let path=work.join("skia-vulkan").join(name);
                 assert!(path.is_file());
                 println!("cargo:rustc-link-arg={}",path.display());
@@ -213,6 +218,7 @@ fn main() {
             println!("cargo:rerun-if-changed={}",list.display());
         }
         for name in &names[..archive_count] {
+            if env::var_os("CARGO_FEATURE_TEST_BROWSER_SKIA").is_some() && *name=="libskia-raster-fonts.a" {continue;}
             println!("cargo:rustc-link-arg={}", inputs.join(name).display());
         }
         println!("cargo:rustc-link-arg=--end-group");

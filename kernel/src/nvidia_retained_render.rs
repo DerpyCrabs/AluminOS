@@ -334,7 +334,24 @@ impl RetainedDisplay {
     /// Already completed receipts can be queried by several dependent fences.
     pub fn render_poll_commands(&mut self,serial:u32)->Result<bool,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
-        self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.poll_serial(serial)
+        let result=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.poll_serial(serial);
+        #[cfg(feature="test-browser-skia")]
+        if result.is_err() {
+            // The channel is already quarantined. Observe any queued firmware
+            // fault event once; never resume work after consuming this evidence.
+            let mut core=super::Falcon {bar:self.copy.device.bar_window(0,0x110000,4096)?,host:self.copy.host};
+            let reply=super::queue_try_receive(&mut core,&mut self.control.queues,&mut self.control.rx);
+            match reply {
+                Ok(Some(packet))=>{
+                    let mut words=[0u32;24];
+                    for (word,bytes) in words.iter_mut().zip(packet.chunks_exact(4)) {*word=u32::from_le_bytes(bytes.try_into().unwrap());}
+                    crate::browser_guest::native_failure(format_args!("gpu-fault firmware={words:x?}"));
+                },
+                Ok(None)=>crate::browser_guest::native_failure(format_args!("gpu-fault firmware=empty")),
+                Err(error)=>crate::browser_guest::native_failure(format_args!("gpu-fault firmware-error={error:?}")),
+            }
+        }
+        result
     }
     #[cfg(feature="test-nvidia-retained")]
     pub fn qualify_render_memory(&mut self)->Result<(),Error> {

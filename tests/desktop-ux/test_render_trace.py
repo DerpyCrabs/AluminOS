@@ -65,6 +65,7 @@ void aluminos_compositor_v1_surface(u64 capture,u64 revision,uintptr_t address) 
 #include "FrameCapture.h"
 static std::map<u64,unsigned> readers;
 static u64 next_id=0,active=0;
+extern "C" u32 aluminos_gpu_v1_enabled(u64 view) { return view==19; }
 extern "C" u64 aluminos_shell_frame_v1_capture(u64 view,u32 width,u32 height) {
     assert((view==19 && width==120 && height==64) || (view==23 && width==80 && height==96));
     auto id=++next_id;readers[id]=1;return id;
@@ -90,6 +91,7 @@ int main() {
         auto moved=std::move(queued);
         assert(!queued.id() && readers[first.id()]==2);
         assert(moved.coordinates().view==19 && moved.coordinates().width==120);
+        assert(first.gpu_enabled() && moved.gpu_enabled() && !second.gpu_enabled());
         {
             NativeFrameScope outer(first);
             { NativeFrameScope inner(second);assert(active==second.id()); }
@@ -99,6 +101,7 @@ int main() {
         moved=second; // Cancellation/replacement releases the old queued frame.
         assert(readers[first.id()]==1 && readers[second.id()]==2);
         assert(moved.coordinates().view==23 && moved.coordinates().height==96);
+        assert(!moved.gpu_enabled());
         second=second; // Self-assignment must preserve exactly one reader.
         assert(readers[second.id()]==2);
     }
@@ -108,7 +111,7 @@ int main() {
 '''
         (output/'main.cpp').write_text(source)
         with (output/'build.log').open('w') as log:
-            subprocess.run([os.environ.get('CXX','c++'),'-std=c++20','-Wall','-Wextra','-Werror',
+            subprocess.run([os.environ.get('CXX','c++'),'-std=c++20','-DALUMINOS_GPU_SURFACES=1','-Wall','-Wextra','-Werror',
                             '-I'+str(output),'-I'+str(ROOT/'personality/browser-shell'),
                             str(output/'main.cpp'),'-o',str(output/'test')],stdout=log,stderr=subprocess.STDOUT,check=True)
         with (output/'run.log').open('w') as log:

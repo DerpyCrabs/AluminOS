@@ -25,6 +25,23 @@ BROWSER_SLIRP = BROWSER_CODE.parents[1]/'lib/libslirp.so.0'
 BROWSER_ROMS = BROWSER_CODE.parents[1]/'roms'
 
 
+def capture_failure_stacks(qmp, failure):
+    # HMP does not expose $rsp/$rbp on every QEMU build. Use the numeric
+    # addresses from the same CPU's register snapshot, as the desktop runner does.
+    registers = failure.get('human-monitor-command')
+    if not isinstance(registers, str):
+        return
+    for register in ('rsp', 'rbp'):
+        match = re.search(r'\b' + register.upper() + r'=([0-9a-fA-F]+)\b', registers)
+        if not match:
+            continue
+        try:
+            failure['stack-' + register] = qmp.call('human-monitor-command',
+                {'command-line': 'x /192gx 0x' + match[1], 'cpu-index': 0})
+        except Exception as error:
+            failure['stack-' + register] = {'error': str(error)}
+
+
 def run(*args, **kw):
     return subprocess.run(args, check=True, timeout=40, **kw)
 
@@ -257,6 +274,11 @@ def validate_browser_gpu_stop(serial):
     stop=lines.index(stopped[0])
     if not lines.index(enabled)<lines.index(requested)<stop<lines.index(completed) or any(gpu_composition_complete(line) for line in lines[stop+1:]):
         raise RuntimeError('GPU compositor shutdown order mismatch')
+    skia='AluminOS: SKIA browser-backend started'
+    released='AluminOS: SKIA released publications=0 allocator-live=0 context=destroyed'
+    if skia in lines:
+        if lines.count(skia)!=1 or lines.count(released)!=1 or not lines.index(skia)<lines.index(requested)<lines.index(released)<stop:
+            raise RuntimeError('Incomplete Skia resource reclamation before device shutdown')
     return True
 
 
@@ -1067,6 +1089,13 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     qmp.call('memsave',capture_arguments(descriptor,str(snapshot.resolve())))
                     verify_snapshot(snapshot.read_bytes(),descriptor)
                     (directory/'gpu-startup-scanout.json').write_text(json.dumps(descriptor,indent=2))
+                    if 'AluminOS: browser-native gpu-final-capture ' in serial:
+                        from gpu_samples import final_snapshot_descriptor
+                        final=final_snapshot_descriptor(serial,events)
+                        snapshot=directory/'gpu-final-scanout.bin'
+                        qmp.call('memsave',capture_arguments(final,str(snapshot.resolve())))
+                        verify_snapshot(snapshot.read_bytes(),final)
+                        (directory/'gpu-final-scanout.json').write_text(json.dumps(final,indent=2))
                 else:
                     events,descriptor=completed_source(qmp,collect_capture,record_capture)
                     qmp.call('pmemsave',{'val':descriptor['physical'],'size':descriptor['bytes'],'filename':str((directory/'scanout-source.bin').resolve())})
@@ -1121,11 +1150,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             failure[command] = qmp.call(command, arguments)
                         except Exception as error:
                             failure[command] = {'error': str(error)}
-                    for register in ['rsp', 'rbp']:
-                        try:
-                            failure['stack-' + register] = qmp.call('human-monitor-command', {'command-line': 'x/32gx $' + register})
-                        except Exception as error:
-                            failure['stack-' + register] = {'error': str(error)}
+                    capture_failure_stacks(qmp, failure)
                     (directory/'failure-state.json').write_text(json.dumps(failure, indent=2))
                     raise RuntimeError('Native A2000 probe timed out')
                 serial = (directory/'serial.log').read_text()

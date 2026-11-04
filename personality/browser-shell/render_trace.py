@@ -21,7 +21,7 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def patch(text):
+def patch(text, gpu=False):
     def replace(old, new):
         nonlocal text
         if text.count(old) != 1: raise ValueError('unique renderer trace anchor required: ' + old)
@@ -85,10 +85,27 @@ namespace Web::HTML {''')
                         m_presentation_callback(viewport_rect, rendered_bitmap_id);
                         (void)aluminos_ux_trace_v1_enter_frame(previous);
                     });''')
+    if gpu:
+        replace('#include "FrameCapture.h"', '#include "FrameCapture.h"\n#include "NativeGpuWork.h"')
+        replace('                if (m_cached_display_list && m_backing_stores.is_valid()) {', """                if (m_cached_display_list && m_native_frame.gpu_enabled()) {
+                    if (!native_gpu_submit(m_native_frame, m_model_revision, *m_cached_display_list,
+                            Painting::ScrollStateSnapshotByDisplayList(m_cached_scroll_state_snapshot))) {
+                        {
+                            Threading::MutexLocker const locker { m_mutex };
+                            if (!m_needs_present)
+                                m_pending_viewport_rect = viewport_rect;
+                            m_needs_present = true;
+                        }
+                        timespec delay { 0, 1'000'000 };
+                        nanosleep(&delay, nullptr);
+                    }
+                    continue;
+                }
+                if (m_cached_display_list && m_backing_stores.is_valid()) {""")
     return text
 
 
-def compile_renderer(database, output, arch, environment):
+def compile_renderer(database, output, arch, environment, gpu=False):
     rows = [r for r in json.loads(Path(database).read_text())
             if r['file'].endswith('/LibWeb/HTML/RenderingThread.cpp')]
     if len(rows) != 1: raise ValueError('one renderer compile command required')
@@ -107,7 +124,8 @@ def compile_renderer(database, output, arch, environment):
         helper = importlib.util.module_from_spec(spec); spec.loader.exec_module(helper)
         text = helper.renderer(source.read_text())
     generated = Path(output)/'RenderingThread.cpp'
-    generated.write_text(patch(text))
+    generated.write_text(patch(text,gpu))
+    if gpu: flags.insert(1,'-DALUMINOS_GPU_SURFACES=1')
     obj = Path(output)/'RenderingThread.o'
     flags[flags.index('-c')+1] = str(generated)
     flags[flags.index('-o')+1] = str(obj)

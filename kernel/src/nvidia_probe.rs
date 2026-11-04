@@ -57,7 +57,7 @@ pub enum Error {
     Irq {expected:u64,count:u64,leaf:u32,top:u32},
     CopyTimeout {fence:u32,userd:[u32;4],polls:u32,elapsed_ns:u64},
     #[cfg(not(test))]
-    GrQueue {class:u32,serial:u32,draining:bool,value:u32,source:crate::nvidia_ce::PollError},
+    GrQueue {class:u32,serial:u32,draining:bool,value:u32,fences:[u32;3],get:u32,next:u32,source:crate::nvidia_ce::PollError},
     RmTimeout {tx:u32,rx:u32,registers:[u32;8]},
     FinalReset {source:aluminos_acpi::host::HostError},
     PostResetWpr {low:u32,high:u32},

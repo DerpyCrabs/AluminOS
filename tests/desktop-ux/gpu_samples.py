@@ -41,22 +41,42 @@ def summarize(events):
                 backend='nvk',outputs={'0':output},frames=frames,incomplete=incomplete)
 
 
-def snapshot_descriptor(serial,events):
-    prefix='AluminOS: browser-native gpu-capture '
+def _snapshot_fields(serial,prefix,label):
     records=[line for line in serial.splitlines() if line.startswith(prefix)]
-    if len(records)!=1:raise ValueError('ambiguous GPU startup snapshot')
+    if len(records)!=1:raise ValueError(f'ambiguous GPU {label} snapshot')
     m=re.fullmatch(re.escape(prefix)+r'frame=([1-9][0-9]*) virtual=(0x[0-9a-f]+) width=([0-9]+) height=([0-9]+) pitch=([0-9]+) bytes=([0-9]+) hash=([0-9a-f]{16})',records[0])
-    if not m:raise ValueError('invalid GPU startup snapshot')
+    if not m:raise ValueError(f'invalid GPU {label} snapshot')
     frame=int(m[1]);address=int(m[2],16);width,height,pitch,size=map(int,m.group(3,4,5,6))
     if not (0<width<=8192 and 0<height<=8192 and pitch==width*4 and size==pitch*height
-            and 0xffff800000000000<=address<2**64-size):raise ValueError('invalid GPU startup snapshot extent')
+            and 0xffff800000000000<=address<2**64-size):raise ValueError(f'invalid GPU {label} snapshot extent')
+    return dict(virtual=address,width=width,height=height,pitch=pitch,bytes=size,frame=frame,fnv1a64=m[7],format='BGRA8')
+
+
+def snapshot_descriptor(serial,events):
+    d=_snapshot_fields(serial,'AluminOS: browser-native gpu-capture ','startup')
     proofs=[line for line in serial.splitlines() if line.startswith('AluminOS: browser-native gpu-scanout ')]
-    if proofs!=[f'AluminOS: browser-native gpu-scanout shell=2 pixels={width*height} verified=1']:
+    if proofs!=[f"AluminOS: browser-native gpu-scanout shell=2 pixels={d['width']*d['height']} verified=1"]:
         raise ValueError('snapshot lacks full pixel comparison')
-    completed=[f for f in summarize(events)['frames'] if f['frame']==frame and f['diagnostic_readback']]
+    completed=[f for f in summarize(events)['frames'] if f['frame']==d['frame'] and f['diagnostic_readback']]
     if len(completed)!=1:raise ValueError('snapshot lacks completed GPU frame')
-    return dict(virtual=address,width=width,height=height,pitch=pitch,bytes=size,frame=frame,fnv1a64=m[7],format='BGRA8',
-                scope='Immutable diagnostic readback of a completed startup GPU scanout, compared in guest against CPU scene oracle; not current screen or physical monitor capture')
+    d['scope']='Immutable diagnostic readback of a completed startup GPU scanout, compared in guest against CPU scene oracle; not current screen or physical monitor capture'
+    return d
+
+
+def final_snapshot_descriptor(serial,events):
+    prefix='AluminOS: browser-native gpu-final-capture '
+    d=_snapshot_fields(serial,prefix,'final')
+    lines=serial.splitlines()
+    capture=next(i for i,line in enumerate(lines) if line.startswith(prefix))
+    stopped=[i for i,line in enumerate(lines) if re.fullmatch(r'AluminOS: browser-native gpu-compositor stopped buffers=[0-9]+ bytes=[0-9]+ pending=0',line)]
+    verified=[i for i,line in enumerate(lines) if line=='AluminOS: browser-native gpu-stop-qualification completed owner=alive']
+    if len(stopped)!=1 or len(verified)!=1 or not capture<stopped[0]<verified[0]:
+        raise ValueError('final snapshot lacks completed shutdown ordering')
+    summary=summarize(events)
+    if summary['incomplete'] or not summary['frames'] or d['frame']!=max(f['frame'] for f in summary['frames']):
+        raise ValueError('final snapshot is not the last completed GPU frame')
+    d['scope']='Immutable diagnostic readback of the last completed GPU scanout before shutdown; pixel content requires inspection, not physical monitor verification'
+    return d
 
 
 def verify_snapshot(data,descriptor):

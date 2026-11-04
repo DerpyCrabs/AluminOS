@@ -369,12 +369,24 @@ impl OwnedRenderer {
         drop(self.renderer.take());
         self.gpu.take().expect("native compositor owner")
     }
-    /// Diagnostic only: compare the actual presented buffer once during browser
-    /// qualification. Ordinary frames never allocate or read back CPU output.
-    pub(crate) fn verify_scanout(&mut self,expected:&aluminos_scene::Frame)->Result<Vec<u8>,i32> {
+    /// Diagnostic only: capture the retired scanout for browser qualification.
+    /// Ordinary frames never allocate or read back CPU output.
+    pub(crate) fn capture_scanout(&mut self)->Result<(u32,u32,Vec<u8>),i32> {
         unsafe extern "C" {fn aluminos_nvk_scene_readback(scene:*mut c_void,out:*mut u8,bytes:usize,stride:usize)->i32;}
-        let mut observed=alloc::vec![0u8;expected.bytes().len()];
-        check(unsafe {aluminos_nvk_scene_readback(self.renderer.as_ref().ok_or(-13)?.native.as_ptr(),observed.as_mut_ptr(),observed.len(),expected.stride())})?;
+        let renderer=self.renderer.as_ref().ok_or(-13)?;
+        if renderer.pending.is_some() || renderer.failed {return Err(-13);}
+        let (width,height)=(renderer.width,renderer.height);
+        let stride=(width as usize).checked_mul(4).ok_or(-13)?;
+        let mut observed=alloc::vec![0u8;stride.checked_mul(height as usize).ok_or(-13)?];
+        // SAFETY: the completed scene remains owned throughout this synchronous
+        // diagnostic readback; the output covers its exact BGRA8 extent.
+        check(unsafe {aluminos_nvk_scene_readback(renderer.native.as_ptr(),observed.as_mut_ptr(),observed.len(),stride)})?;
+        Ok((width,height,observed))
+    }
+    pub(crate) fn verify_scanout(&mut self,expected:&aluminos_scene::Frame)->Result<Vec<u8>,i32> {
+        let (width,height,observed)=self.capture_scanout()?;
+        if width!=expected.width() || height!=expected.height() || observed.len()!=expected.bytes().len()
+            || expected.stride()!=width as usize*4 {return Err(-13);}
         if observed.iter().zip(expected.bytes()).any(|(&a,&b)|a.abs_diff(b)>1) {return Err(-13);}
         Ok(observed)
     }

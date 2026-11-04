@@ -1010,6 +1010,44 @@ impl State {
     }
     /// Validate and retain a producer image, accumulating scene damage. The
     /// compositor may adopt several independent views before one render/scanout.
+    #[cfg(feature="test-browser-shell")]
+    fn apply_content_configure(&mut self,view:u64,capture:&crate::browser_owner::shell_frames::Capture)->Result<bool,()> {
+        if capture.view!=view {return Err(());}
+        if self.shell_view.is_some() {
+            if let Some(configure)=self.configures.get_mut(&view) {
+                if capture.configure!=configure.generation {return Ok(false);}
+                if capture.viewport!=(configure.bounds.width,configure.bounds.height-36) {return Ok(false);}
+                if configure.pending {
+                    let app=self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(view)).ok_or(())?;
+                    if configure.reflow {
+                        self.window_registry.complete_reflow(&mut self.desktop,app,configure.bounds).map_err(|_|())?;
+                    } else {
+                        self.window_registry.set_bounds(&mut self.desktop,app,configure.bounds).map_err(|_|())?;
+                    }
+                    configure.pending=false;
+                    self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;
+                }
+            }
+        }
+        Ok(true)
+    }
+    #[cfg(feature="test-browser-skia")]
+    pub(crate) fn gpu_content_enabled(&self,view:u64)->bool {
+        self.accepts_view(view) && self.window_for_view(view).is_some()
+    }
+    #[cfg(feature="test-browser-skia")]
+    pub(crate) fn adopt_gpu_image(&mut self,image:aluminos_scene::GpuImage,
+        capture:&crate::browser_owner::shell_frames::Capture,revision:u64)->Result<bool,()> {
+        let view=capture.view;
+        if !self.gpu_content_enabled(view) {return Ok(false);}
+        if capture.viewport!=(image.width(),image.height()) {return Ok(false);}
+        if !self.apply_content_configure(view,capture)? {return Ok(false);}
+        let configure=self.applied_configure(view);
+        self.desktop.set_configured_gpu_content(self.window_for_view(view).ok_or(())?,image,configure,None).map_err(|_|())?;
+        self.scanout=None;self.native_content=true;
+        self.gpu_publication(view,revision);
+        Ok(true)
+    }
     pub fn adopt_image(&mut self, view: u64, image: aluminos_scene::Image,
         #[cfg(feature="test-browser-shell")] submission:Option<alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>>) -> Result<bool, ()> {
         if !self.accepts_view(view) { return Err(()); }
@@ -1048,21 +1086,7 @@ impl State {
         #[cfg(feature="test-browser-shell")]
         if self.shell_view.is_some() {
             let Some(capture)=submission else{return Ok(false);};
-            if capture.view!=view {return Err(());}
-            if let Some(configure)=self.configures.get_mut(&view) {
-                if capture.configure!=configure.generation {return Ok(false);}
-                if capture.viewport!=(configure.bounds.width,configure.bounds.height-36) {return Ok(false);}
-                if configure.pending {
-                    let app=self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(view)).ok_or(())?;
-                    if configure.reflow {
-                        self.window_registry.complete_reflow(&mut self.desktop,app,configure.bounds).map_err(|_|())?;
-                    } else {
-                        self.window_registry.set_bounds(&mut self.desktop,app,configure.bounds).map_err(|_|())?;
-                    }
-                    configure.pending=false;
-                    self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;
-                }
-            }
+            if !self.apply_content_configure(view,&capture)? {return Ok(false);}
         }
         #[cfg(feature="test-browser-shell")]
         let configure=self.applied_configure(view);

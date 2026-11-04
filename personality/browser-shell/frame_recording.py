@@ -17,10 +17,11 @@ def patch(text):
     return '#include "FrameCapture.h"\n'+text.replace(CALL,'''    auto native_viewport = page().css_to_device_rect(viewport_rect()).to_type<int>();
     NativeRecordingScope recording_scope(page().client().id(), native_viewport.width(), native_viewport.height());
 '''+CALL)
-def compile_recording(database,output,arch,environment):
+def compile_recording(database,output,arch,environment,gpu=False):
     rows=[r for r in json.loads(Path(database).read_text()) if r['file'].endswith('/LibWeb/HTML/Navigable.cpp')]
     if len(rows)!=1:raise ValueError('one Navigable compile command required')
     row=rows[0];flags=shlex.split(row['command']);target(flags,arch);authenticate(flags)
+    if gpu: flags.insert(1,'-DALUMINOS_GPU_SURFACES=1')
     source=Path(row['file'])
     if sha(source)!=SOURCE:raise ValueError('Navigable SDK source changed')
     generated=Path(output)/'Navigable.cpp';generated.write_text(patch(source.read_text()))

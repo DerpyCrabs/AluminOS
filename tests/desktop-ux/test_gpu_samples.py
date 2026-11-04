@@ -1,5 +1,5 @@
 import unittest
-from gpu_samples import summarize,snapshot_descriptor,verify_snapshot,capture_arguments
+from gpu_samples import summarize,snapshot_descriptor,final_snapshot_descriptor,verify_snapshot,capture_arguments
 
 class GPUObservations(unittest.TestCase):
     def frame(self,frame=1,ns=100,stamp=900,upload=4096):
@@ -39,5 +39,19 @@ class GPUObservations(unittest.TestCase):
         with self.assertRaises(ValueError):snapshot_descriptor(self.descriptor(),self.frame()[:-1])
         with self.assertRaises(ValueError):verify_snapshot(bytes(3),d)
         with self.assertRaises(ValueError):verify_snapshot(b'bad!',d)
+
+    def test_final_snapshot_requires_last_retirement_and_ordered_shutdown(self):
+        capture=self.descriptor(frame=2).splitlines()[0].replace('gpu-capture ','gpu-final-capture ')
+        stopped='AluminOS: browser-native gpu-compositor stopped buffers=12 bytes=65536 pending=0'
+        verified='AluminOS: browser-native gpu-stop-qualification completed owner=alive'
+        serial='\n'.join([capture,stopped,verified])
+        events=self.frame()+self.frame(2,200,1900)
+        d=final_snapshot_descriptor(serial,events);verify_snapshot(bytes(4),d)
+        self.assertEqual(d['frame'],2)
+        self.assertIn('requires inspection',d['scope'])
+        for bad in [capture,serial+'\n'+capture,'\n'.join([stopped,capture,verified]),serial.replace('pending=0','pending=1')]:
+            with self.assertRaises(ValueError):final_snapshot_descriptor(bad,events)
+        for bad in [events[:-1],events+self.frame(3,300,2900)]:
+            with self.assertRaises(ValueError):final_snapshot_descriptor(serial,bad)
 
 if __name__=='__main__':unittest.main()

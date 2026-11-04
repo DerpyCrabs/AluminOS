@@ -147,7 +147,16 @@ fn limine(root: &Path, arch: Arch) -> Result<PathBuf> {
     verify(&efi, pin(name))?;
     Ok(efi)
 }
+fn browser_fixture(arch: Arch, case: ImageCase, value: Option<&str>) -> Result<bool> {
+    match value {
+        None | Some("0") => Ok(false),
+        Some("1") if arch==Arch::X86_64 && case==ImageCase::BrowserNvidia => Ok(true),
+        _ => Err("ALUMINOS_BROWSER_FIXTURE=1 requires the x86 browser-nvidia profile".into()),
+    }
+}
+
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
+    let fixture=browser_fixture(arch,case,env::var("ALUMINOS_BROWSER_FIXTURE").ok().as_deref())?;
     match env::var("ALUMINOS_MESA_BUILD").ok().as_deref() {
         None | Some("0") => {},
         Some("1") if arch == Arch::X86_64 && matches!(case, ImageCase::Nvidia | ImageCase::Cxx | ImageCase::MesaNvidia | ImageCase::BrowserNvidia) => {
@@ -289,7 +298,9 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     }
     if case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1") {
         cmd.args(["--features",if mesa_stop {"test-browser-mesa-stop"} else {"test-browser-mesa"}]).env("ALUMINOS_MESA_WORK",root.join("target/mesa"));
+        if env::var("ALUMINOS_SKIA_BUILD").as_deref()==Ok("1") {cmd.args(["--features","test-browser-skia"]);}
     }
+    if fixture {cmd.args(["--features","test-browser-fixture"]);}
     if case.is_browser() {
         cmd.env("ALUMINOS_BROWSER_INPUTS", inputs.join("browser-inputs"));
     }
@@ -1643,6 +1654,18 @@ mod evidence_tests {
             xtask::launch::contract_for_case(Arch::X86_64,ImageCase::Nvidia));
         assert!(limine_config(Arch::X86_64,ImageCase::NvidiaRetained).contains("aluminos-launch-v2"));
     }
+    #[test]
+    fn browser_fixture_is_explicit_and_scoped_to_native_browser() {
+        assert!(!browser_fixture(Arch::X86_64,ImageCase::BrowserNvidia,None).unwrap());
+        assert!(!browser_fixture(Arch::X86_64,ImageCase::BrowserNvidia,Some("0")).unwrap());
+        assert!(browser_fixture(Arch::X86_64,ImageCase::BrowserNvidia,Some("1")).unwrap());
+        for value in ["", "2", "https://example.com/"] {
+            assert!(browser_fixture(Arch::X86_64,ImageCase::BrowserNvidia,Some(value)).is_err());
+        }
+        assert!(browser_fixture(Arch::Aarch64,ImageCase::BrowserNvidia,Some("1")).is_err());
+        assert!(browser_fixture(Arch::X86_64,ImageCase::MesaNvidia,Some("1")).is_err());
+    }
+
     #[test]
     fn nvidia_browser_uses_native_display_and_a_separate_network_contract() {
         for action in ["build", "host-test"] {

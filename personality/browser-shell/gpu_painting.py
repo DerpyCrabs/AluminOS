@@ -35,7 +35,7 @@ def compile_adapter(database, output, environment):
                  '-I'+str(root/'toolchains/mesa'),'-I'+str(Path(database).resolve().parents[2]/'native-source/skia/include/third_party/vulkan'),
                  '-I'+str(Path(__file__).resolve().parent)]
     records={}
-    for name,path in [('PaintingSurface',generated),('NativeSkiaBackend',Path(__file__).with_name('NativeSkiaBackend.cpp')),('skia_native_probe',root/'toolchains/mesa/skia_native_probe.cpp')]:
+    for name,path in [('PaintingSurface',generated),('NativeSkiaBackend',Path(__file__).with_name('NativeSkiaBackend.cpp')),('skia_native_probe',root/'toolchains/mesa/skia_native_probe.cpp'),('NativeGpuWork',Path(__file__).with_name('NativeGpuWork.cpp'))]:
         command=flags[:];command[command.index('-c')+1]=str(path)
         obj=output/(name+'.o');command[command.index('-o')+1]=str(obj)
         subprocess.run(['ccache',*command],cwd=row['directory'],env=environment,check=True)

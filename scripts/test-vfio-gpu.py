@@ -4,7 +4,7 @@ import unittest
 import subprocess
 import json
 import tempfile
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 spec = importlib.util.spec_from_file_location('vfio', Path(__file__).with_name('vfio-gpu.py'))
 v = importlib.util.module_from_spec(spec)
@@ -21,6 +21,21 @@ def motion_fixture():
     return '\n'.join(rows)
 
 class AssignmentTests(unittest.TestCase):
+    def test_failure_stacks_use_numeric_register_addresses(self):
+        qmp = Mock()
+        qmp.call.return_value = 'saved stack words'
+        state = {'human-monitor-command': 'RSP=00000400000f6730 RBP=000000000000002d'}
+        v.capture_failure_stacks(qmp, state)
+        self.assertEqual(state['stack-rsp'], 'saved stack words')
+        self.assertEqual(qmp.call.call_args_list[0].args,
+            ('human-monitor-command', {'command-line': 'x /192gx 0x00000400000f6730', 'cpu-index': 0}))
+        qmp.reset_mock()
+        v.capture_failure_stacks(qmp, {'human-monitor-command': {'error': 'unavailable'}})
+        qmp.call.assert_not_called()
+        qmp.call.side_effect = RuntimeError('unmapped address')
+        v.capture_failure_stacks(qmp, state)
+        self.assertEqual(state['stack-rbp'], {'error': 'unmapped address'})
+
     def test_skia_requires_unique_render_and_reclamation_receipt(self):
         good='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
         self.assertTrue(v.validate_skia_result(good))
@@ -231,6 +246,21 @@ class AssignmentTests(unittest.TestCase):
                     '\n'.join(reversed(markers)),good.replace('bytes=4096','bytes=0'),
                     good+'\nAluminOS: browser-native gpu-composition stamp=1234 upload-bytes=0 textures=3 draws=7 cpu-compose=0']:
             with self.assertRaises(RuntimeError):v.validate_browser_gpu_stop(bad)
+
+    def test_skia_release_precedes_native_device_shutdown(self):
+        start='AluminOS: SKIA browser-backend started'
+        release='AluminOS: SKIA released publications=0 allocator-live=0 context=destroyed'
+        markers=['AluminOS: browser-native gpu-stop-qualification enabled',start,
+                 'AluminOS: browser-native gpu-stop-qualification requested',release,
+                 'AluminOS: browser-native gpu-compositor stopped buffers=8 bytes=4096 pending=0',
+                 'AluminOS: browser-native gpu-stop-qualification completed owner=alive']
+        good='\n'.join(markers)
+        self.assertTrue(v.validate_browser_gpu_stop(good))
+        for bad in [good.replace(release,''),good+'\n'+release,good+'\n'+start,
+                    good.replace('allocator-live=0','allocator-live=4096'),
+                    '\n'.join([markers[0],start,release,markers[2],*markers[4:]]),
+                    '\n'.join([*markers[:3],markers[4],release,markers[5]])]:
+            with self.subTest(serial=bad),self.assertRaises(RuntimeError):v.validate_browser_gpu_stop(bad)
 
     def test_browser_launch_adds_only_root_network_and_input(self):
         base=['/usr/bin/qemu-system-x86_64','-m','1024','-nic','none','-drive',

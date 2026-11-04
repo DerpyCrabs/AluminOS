@@ -15,6 +15,10 @@ use core::{
     cell::RefCell,
     sync::atomic::{AtomicU64, Ordering},
 };
+#[cfg(feature="test-browser-mesa-stop")]
+#[path="browser_gpu_stop.rs"]
+mod gpu_stop_qualification;
+
 pub type NativeScheduler = Scheduler<'static, ClockIrq<'static>>;
 pub const QUEUE_CAPACITY: usize = 1024;
 pub type OwnerRuntime = Runtime<BrowserOwner, QUEUE_CAPACITY>;
@@ -376,9 +380,17 @@ impl BrowserOwner {
     fn with_gpu<T>(&self,run:impl FnOnce(&mut crate::browser_gpu::Backend)->T)->T {
         self.check();
         if crate::arch::runtime::host_mask_depth()!=0 || self.compositor.load(Ordering::Acquire)!=self.wake.current_id().unwrap_or_else(|_|self.die()).get() {self.die();}
-        // SAFETY: only this dedicated task can enter; no callback reenters the
-        // browser owner, and no State/seat/IRQ lock is held across Mesa calls.
+        // SAFETY: only this dedicated task can enter; no callback reenters GPU
+        // access, and no State/seat/IRQ lock is held across Mesa calls. Capture
+        // destruction may enter the independent metadata registry.
         run(unsafe {&mut *self.gpu.get()})
+    }
+    #[cfg(feature="test-browser-mesa-stop")]
+    pub(crate) fn schedule_compositor_stop_qualification(&self) {
+        self.assert_owner();
+        gpu_stop_qualification::schedule(self.runtime.get(), self.immortal(),
+            60_000_000_000, 10_000_000_000);
+        crate::browser_guest::native_failure(format_args!("gpu-stop-qualification enabled"));
     }
     #[cfg(feature="test-browser-mesa")]
     pub(crate) fn request_compositor_stop(&self) {
@@ -399,6 +411,8 @@ impl BrowserOwner {
         // State carries the matching publication/input acknowledgement. Do not
         // claim stopped while its submitted layout still awaits retirement.
         if !self.state(|s|s.poll_pending_output().unwrap_or_else(|_|self.die())) {return false;}
+        #[cfg(feature="test-browser-skia")]
+        if !self.with_gpu(|gpu|gpu.drain_painting()).unwrap_or_else(|_|self.die()) {return false;}
         let (buffers,bytes)=self.with_gpu(|gpu|gpu.shutdown()).unwrap_or_else(|_|self.die());
         crate::browser_guest::native_failure(format_args!("gpu-compositor stopped buffers={buffers} bytes={bytes} pending=0"));
         crate::mesa_runtime::clear_stack();
@@ -412,6 +426,17 @@ impl BrowserOwner {
             self.state(|s|s.complete_gpu_frame(self.host.now_ns()).unwrap_or_else(|_|self.die()));
             if verified!=0 {crate::browser_guest::native_failure(format_args!("gpu-scanout shell=2 pixels={verified} verified=1"));}
             if log {crate::browser_guest::native_failure(format_args!("gpu-composition stamp={stamp} upload-bytes={uploaded} textures={textures} draws={draws} cpu-compose=0"));}
+        }
+        // Admit page work after retiring the previous composition and before
+        // input can submit the next one. Otherwise continuous window motion
+        // keeps pending=true at every producer poll and starves page raster.
+        #[cfg(feature="test-browser-skia")]
+        {unsafe extern "C" {fn aluminos_gpu_renderer_pump()->bool;} unsafe {aluminos_gpu_renderer_pump();}}
+        #[cfg(feature="test-browser-skia")]
+        if let Some((image,capture,revision))=self.with_gpu(|gpu|gpu.poll_painting()).unwrap_or_else(|error| {
+            crate::browser_guest::native_failure(format_args!("gpu-painting import error={error}"));self.die()
+        }) {
+            self.state(|s|s.adopt_gpu_image(image,&capture,revision)).unwrap_or_else(|_|self.die());
         }
         let progressed;
         let ready=self.state(|s|s.poll_pending_output().unwrap_or_else(|_|self.die()));
@@ -490,7 +515,10 @@ impl BrowserOwner {
             drop(retired);
         }
         #[cfg(feature="test-browser-mesa")]
-        if let Some((frame,expected,serial))=self.state(|s|s.capture_gpu_frame(self.host).unwrap_or_else(|_|self.die())) {
+        if {
+            #[cfg(feature="test-browser-skia")] {self.with_gpu(|gpu|gpu.can_compose())}
+            #[cfg(not(feature="test-browser-skia"))] {true}
+        } && let Some((frame,expected,serial))=self.state(|s|s.capture_gpu_frame(self.host).unwrap_or_else(|_|self.die())) {
             self.with_gpu(|gpu|gpu.submit(&frame,expected,serial)).unwrap_or_else(|_|self.die());
             drop(frame);
         }
@@ -1146,6 +1174,8 @@ pub extern "C" fn aluminos_compositor_v1_enter() {
     {
         crate::browser_guest::mesa_compiler_enter();
         owner.with_gpu(|gpu|gpu.start()).unwrap_or_else(|error|{crate::browser_guest::native_failure(format_args!("gpu-compositor-create error={error}"));owner.die()});
+        #[cfg(feature="test-browser-skia")]
+        {unsafe extern "C" {fn aluminos_gpu_renderer_start();} unsafe {aluminos_gpu_renderer_start();}}
         crate::browser_guest::native_failure(format_args!("gpu-compositor backend=nvk owner=dedicated native-locks=none"));
     }
 }
@@ -1222,4 +1252,56 @@ pub extern "C" fn aluminos_compositor_v1_surface(capture:u64,revision:u64,addres
     let displaced=owner.shell_frames.lock().publish(shell_frames::Ready{capture,image,revision});
     drop(displaced);
     owner.notify_compositor();
+}
+
+#[cfg(feature="test-browser-skia")]
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_gpu_v1_enabled(view:u64)->u32 {
+    let owner=SERVICES.get();owner.state(|s|u32::from(s.gpu_content_enabled(view)))
+}
+#[cfg(feature="test-browser-skia")]
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_gpu_v1_live(view:u64)->u32 {aluminos_gpu_v1_enabled(view)}
+#[cfg(feature="test-browser-skia")]
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_gpu_v1_notify() {SERVICES.get().notify_compositor();}
+#[cfg(feature="test-browser-skia")]
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_gpu_v1_can_record()->u32 {
+    let owner=SERVICES.get();
+    u32::from(owner.compositor_stop.load(Ordering::Acquire)==0 && owner.with_gpu(|gpu|gpu.can_record()).unwrap_or_else(|_|owner.die()))
+}
+#[cfg(feature="test-browser-skia")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aluminos_gpu_v1_context(out:*mut core::ffi::c_void)->u32 {
+    let owner=SERVICES.get();
+    u32::from(owner.with_gpu(|gpu|unsafe {gpu.skia_context(out)}).is_ok())
+}
+#[cfg(feature="test-browser-skia")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aluminos_gpu_v1_publish(id:u64,revision:u64,image:*const crate::mesa_gpu::PublishedGpuImage)->u32 {
+    let owner=SERVICES.get();
+    let capture={let _mask=owner.irq_mask();owner.shell_frames.lock().get(id).unwrap_or_else(||owner.die())};
+    // The C++ producer lends the descriptor and transfers its one owner reference
+    // on success. Only this authenticated GPU task may consume the callbacks.
+    let image=unsafe {image.read()};
+    owner.with_gpu(|gpu|gpu.accept_painting(image,capture,revision)).unwrap_or_else(|_|owner.die());
+    1
+}
+
+#[cfg(feature="test-browser-mesa-stop")]
+impl gpu_stop_qualification::Owner for BrowserOwner {
+    fn request_stop(&self) {
+        self.assert_owner();
+        crate::browser_guest::native_failure(format_args!("gpu-stop-qualification requested"));
+        self.request_compositor_stop();
+    }
+    fn verify_stop(&self) {
+        self.assert_owner();
+        if !self.compositor_stopped() {
+            crate::browser_guest::native_failure(format_args!("gpu-stop-qualification drain-timeout"));
+            self.die();
+        }
+        crate::browser_guest::native_failure(format_args!("gpu-stop-qualification completed owner=alive"));
+    }
 }

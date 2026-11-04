@@ -253,3 +253,6 @@ pub(crate) use scene::SceneRenderer;
 pub(crate) use scene::qualify as qualify_desktop;
 #[cfg(feature="test-browser-mesa")]
 pub(crate) use scene::OwnedRenderer;
+
+#[cfg(feature="test-browser-skia")]
+pub(crate) use scene::PublishedGpuImage;

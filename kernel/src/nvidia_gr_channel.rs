@@ -375,20 +375,21 @@ impl Channel {
         let Some(mut pending)=self.pending.take() else {return Err(HostError::Invalid.into());};
         self.failed=true;
         if !pending.fenced {
-            let mut value=super::read_display_notifier(&self.commands,8192)?;
+            let fences=[super::read_display_notifier(&self.commands,8192)?,super::read_display_notifier(&self.commands,8196)?,super::read_display_notifier(&self.commands,8200)?];
+            let mut value=fences[0];
             // GR and compute can complete independently. A drained FIFO or a
             // graphics release alone does not release compute-owned buffers.
-            if self.compute_engine.is_some() && super::read_display_notifier(&self.commands,8196)?!=pending.serial {value=0;}
-            if self.copy_engine.is_some() && super::read_display_notifier(&self.commands,8200)?!=pending.serial {value=0;}
+            if self.compute_engine.is_some() && fences[1]!=pending.serial {value=0;}
+            if self.copy_engine.is_some() && fences[2]!=pending.serial {value=0;}
             let now=self.host.now_ns();
-            if !pending.completion.poll(value,now).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:false,value,source})? {
+            if !pending.completion.poll(value,now).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:false,value,fences,get:self.userd(0x88,None).unwrap_or(u32::MAX),next:pending.next,source})? {
                 self.pending=Some(pending);self.failed=false;return Ok(false);
             }
             pending.fenced=true;
             pending.completion=ce::ValueCompletion::new(pending.next,now,2_000_000_000,10_000_000);
         }
         let get=self.userd(0x88,None)?;
-        if !pending.completion.poll(get,self.host.now_ns()).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:true,value:get,source})? {
+        if !pending.completion.poll(get,self.host.now_ns()).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:true,value:get,fences:[pending.serial;3],get,next:pending.next,source})? {
             self.pending=Some(pending);self.failed=false;return Ok(false);
         }
         self.put=pending.next;self.serial=pending.serial;self.failed=false;Ok(true)
