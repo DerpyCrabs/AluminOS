@@ -418,7 +418,9 @@ mod hardware {
         if super::super::smp::mappings_active() {
             return super::super::irq_local::current().and_then(|local|local.depth()).unwrap_or(usize::MAX);
         }
-        HOST_MASKS.lock().depth()
+        // This observation can run with IF set. A preemption while holding the
+        // token lock would deadlock the successor trying to mask interrupts.
+        with_local_interrupts_masked(|| HOST_MASKS.lock().depth())
     }
     /// Short allocation-free critical section, valid before Runtime admission.
     /// Prevents a local preempted lock holder from blocking its own successor.

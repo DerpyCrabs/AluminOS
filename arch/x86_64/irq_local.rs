@@ -87,7 +87,8 @@ impl Local {
     }
     pub(crate) fn depth(&self) -> Result<usize, Error> {
         self.check()?;
-        Ok(self.stack.lock().depth())
+        // Reading depth is also a critical section: callers may be unmasked.
+        Ok(super::runtime::with_local_interrupts_masked(|| self.stack.lock().depth()))
     }
 }
 const fn locals() -> [Local; super::CPU_CAPACITY] {
