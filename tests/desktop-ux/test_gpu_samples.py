@@ -1,5 +1,5 @@
 import unittest
-from gpu_samples import summarize,snapshot_descriptor,final_snapshot_descriptor,verify_snapshot,capture_arguments
+from gpu_samples import summarize,snapshot_descriptor,final_snapshot_descriptor,verify_snapshot,capture_arguments,validate_outputs
 
 class GPUObservations(unittest.TestCase):
     def frame(self,frame=1,ns=100,stamp=900,upload=4096):
@@ -31,6 +31,28 @@ class GPUObservations(unittest.TestCase):
         rows[3]['detail']=-1
         with self.assertRaises(ValueError):summarize(rows)
 
+    def test_outputs_keep_independent_clocks_and_frame_sequences(self):
+        primary=self.frame()+self.frame(2,200,1900,0)
+        secondary=[dict(row,view=1) for row in self.frame(1,10,5)+self.frame(2,60,505,0)]
+        result=summarize(primary+secondary)
+        self.assertEqual(result['outputs']['0']['observed_interval_ns']['max'],100)
+        self.assertEqual(result['outputs']['1']['observed_interval_ns']['max'],50)
+        self.assertEqual(result['outputs']['1']['missing_frames'],0)
+        self.assertEqual([f['output'] for f in result['frames']],[0,0,1,1])
+
+    def test_every_configured_monitor_must_present_independently(self):
+        serial='AluminOS: browser-native gpu-output index=0 x=0 y=0 width=1920 height=1280\nAluminOS: browser-native gpu-output index=1 x=1920 y=0 width=2560 height=1600'
+        rows=self.frame()+self.frame(2,200,1900)
+        secondary=[dict(r,view=1) for r in rows]
+        timing=summarize(rows+secondary)
+        proof=validate_outputs(serial,timing)
+        self.assertEqual(proof['outputs'][1]['rectangle'],[1920,0,2560,1600])
+        self.assertEqual(proof['outputs'][1]['completed_frames'],2)
+        for bad in ['',serial+'\n'+serial,serial.replace('x=1920','x=1919'),serial.replace('index=1','index=2')]:
+            with self.assertRaises(ValueError):validate_outputs(bad,timing)
+        for bad in [summarize(rows),summarize(rows+secondary[:7])]:
+            with self.assertRaises(ValueError):validate_outputs(serial,bad)
+
     def test_partial_and_missing_frames_remain_visible(self):
         r=summarize(self.frame()+self.frame(2,200,1900)[:-1]+self.frame(3,300,2900))
         self.assertEqual(len(r['incomplete']),1);self.assertEqual(len(r['frames']),2)
@@ -47,6 +69,8 @@ class GPUObservations(unittest.TestCase):
         self.assertLess(args['val'],0);self.assertEqual(args['val']&0xffffffffffffffff,d['virtual'])
         self.assertEqual(args['cpu-index'],0)
         self.assertIn('not current screen',d['scope'])
+        secondary=[dict(row,view=1) for row in self.frame()]
+        self.assertEqual(snapshot_descriptor(self.descriptor(),self.frame()+secondary),d)
         for serial in [self.descriptor()+'\n'+self.descriptor(),self.descriptor(frame=2),self.descriptor(pitch=3),
                        self.descriptor(size=8),self.descriptor(width=0),self.descriptor(address='0x100000'),self.descriptor().replace('pixels=1','pixels=2')]:
             with self.assertRaises(ValueError):snapshot_descriptor(serial,self.frame())
@@ -62,6 +86,8 @@ class GPUObservations(unittest.TestCase):
         events=self.frame()+self.frame(2,200,1900)
         d=final_snapshot_descriptor(serial,events);verify_snapshot(bytes(4),d)
         self.assertEqual(d['frame'],2)
+        secondary=[dict(row,view=1) for row in self.frame()+self.frame(2,200,1900)+self.frame(3,300,2900)]
+        self.assertEqual(final_snapshot_descriptor(serial,events+secondary),d)
         self.assertIn('requires inspection',d['scope'])
         for bad in [capture,serial+'\n'+capture,'\n'.join([stopped,capture,verified]),serial.replace('pending=0','pending=1')]:
             with self.assertRaises(ValueError):final_snapshot_descriptor(bad,events)

@@ -30,6 +30,7 @@ class DragTests(unittest.TestCase):
         mixed=[]
         for row in gpu_events:
             if row['kind']=='gpu-presented':mixed.append(dict(row,kind='scanout-begun'))
+            if row['kind']=='gpu-presented':mixed.append(dict(row,view=1,detail=row['detail']//2))
             mixed.append(dict(row))
         for i,row in enumerate(mixed):row['sequence']=i+1
         self.assertEqual(inspect(mixed,summary)['active_presentations'],result['active_presentations'])

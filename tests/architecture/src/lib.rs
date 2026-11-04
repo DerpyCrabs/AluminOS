@@ -114,14 +114,20 @@ mod nvidia_gsp_tests;
 mod nvidia_gpu_vm_tests;
 #[cfg(test)]
 mod nvidia_gpu_va_tests;
+#[cfg(test)]
 mod nvidia_gpu_bindings_tests;
+#[cfg(test)]
 mod nvidia_ce_tests;
+#[cfg(test)]
 mod nvidia_gr_tests;
+#[cfg(test)]
 mod nvidia_display_tests;
 
 #[cfg(test)]
 mod nvidia_compute_image_tests;
 
+#[cfg(test)]
 #[path="../../../kernel/src/nvidia_gpu_va.rs"]
 mod nvidia_gpu_va;
+#[cfg(test)]
 mod nvidia_gpu_vram_tests;

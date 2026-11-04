@@ -5,6 +5,15 @@ use aluminos_display::{CachePolicy,DamageRect,Display,DisplayInfo,Error,Presenta
 use aluminos_scene::{Frame,Image,composition::Composition};
 use crate::{mesa_gpu::OwnedRenderer,nvidia_probe::RetainedDisplay};
 
+pub(crate) fn output_layout(gpu:&RetainedDisplay)->Result<aluminos_desktop::outputs::Layout,i32> {
+    let mut outputs=Vec::new();let mut x=0i32;
+    for index in 0..gpu.render_output_count() {
+        let mode=gpu.render_output_surface(index).map_err(|_|-4)?;
+        outputs.push(aluminos_scene::Rect{x,y:0,width:mode.width,height:mode.height});
+        x=x.checked_add(i32::try_from(mode.width).map_err(|_|-13)?).ok_or(-13)?;
+    }
+    aluminos_desktop::outputs::Layout::new(&outputs).map_err(|_|-13)
+}
 pub(crate) struct Geometry(pub DisplayInfo);
 impl Display for Geometry {
     fn info(&self)->DisplayInfo {self.0}
@@ -15,8 +24,8 @@ impl Display for Geometry {
 pub(crate) struct Backend {
     device:Option<Box<RetainedDisplay>>,
     renderer:Option<OwnedRenderer>,
-    pending:bool,expected:Option<Frame>,
-    host:&'static crate::acpi_host::BootstrapHost,frame:u64,last_log:u64,
+    pending:Vec<bool>,expected:Vec<Option<Frame>>,serials:Vec<u64>,next_poll:usize,current_output:usize,
+    host:&'static crate::acpi_host::BootstrapHost,frame:u64,last_log:Vec<u64>,
     // Qualification snapshot stays immutable until host capture; normal frames
     // never allocate/read back an output image.
     snapshot:Option<Vec<u8>>,
@@ -40,25 +49,24 @@ impl Backend {
         unsafe {self.renderer.as_mut().ok_or(-13)?.skia_context(out)}
     }
     pub(crate) fn can_record(&mut self)->Result<bool,i32> {
-        if self.pending || self.painting.is_some() || self.snapshot.is_none() {return Ok(false);}
+        if self.painting.is_some() || self.snapshot.is_none() || !self.renderer.as_mut().ok_or(-13)?.render_ready()? {return Ok(false);}
         self.renderer.as_mut().ok_or(-13)?.collect_gpu_images()?;
         Ok(true)
     }
-    pub(crate) fn can_compose(&self)->bool {self.painting.is_none()}
     fn observe_paint(&self,kind:u64,view:u64,frame:u64,detail:u64) {
         let saved=self.host.disable_interrupts();
         crate::ux_trace::record(self.host.now_ns(),kind,view,frame,detail);
         self.host.restore_interrupts(saved);
     }
     pub(crate) fn begin_paint_observation(&self,view:u64,frame:u64,task:u64)->Result<(),i32> {
-        if self.pending || self.painting.is_some() || view==0 || frame!=self.painted.checked_add(1).ok_or(-13)? {return Err(-13);}
+        if self.painting.is_some() || view==0 || frame!=self.painted.checked_add(1).ok_or(-13)? {return Err(-13);}
         self.observe_paint(50,view,frame,task);Ok(())
     }
     /// The dedicated GPU task accepts exactly one producer submission. Its
     /// ownership survives window closure until readiness is observed.
     pub(crate) fn accept_painting(&mut self,image:crate::mesa_gpu::PublishedGpuImage,
         capture:alloc::sync::Arc<crate::browser_owner::shell_frames::Capture>,revision:u64)->Result<(),i32> {
-        if self.pending || self.painting.is_some() {return Err(-13);}
+        if self.painting.is_some() {return Err(-13);}
         self.observe_paint(51,capture.view,self.painted.checked_add(1).ok_or(-13)?,0);
         self.painting=Some(Painting{image,capture,revision,polls:0});Ok(())
     }
@@ -97,22 +105,29 @@ impl Backend {
     }
 }
 impl Backend {
-    pub(crate) fn new(device:Box<RetainedDisplay>,host:&'static crate::acpi_host::BootstrapHost)->Self {Self {device:Some(device),renderer:None,pending:false,expected:None,host,frame:0,last_log:0,snapshot:None,#[cfg(feature="test-browser-mesa-stop")] final_snapshot:None,#[cfg(feature="test-browser-skia")] painting:None,#[cfg(feature="test-browser-skia")] painted:0}}
+    pub(crate) fn can_compose(&mut self)->Result<bool,i32> {
+        #[cfg(feature="test-browser-skia")] if self.painting.is_some() {return Ok(false);}
+        self.renderer.as_mut().ok_or(-13)?.render_ready()
+    }
+    pub(crate) fn new(device:Box<RetainedDisplay>,host:&'static crate::acpi_host::BootstrapHost)->Self {let count=device.render_output_count();Self {device:Some(device),renderer:None,pending:alloc::vec![false;count],expected:(0..count).map(|_|None).collect(),serials:alloc::vec![0;count],next_poll:0,current_output:0,host,frame:0,last_log:alloc::vec![0;count],snapshot:None,#[cfg(feature="test-browser-mesa-stop")] final_snapshot:None,#[cfg(feature="test-browser-skia")] painting:None,#[cfg(feature="test-browser-skia")] painted:0}}
     pub(crate) fn start(&mut self)->Result<(),i32> {
         if self.renderer.is_some() {return Err(-13);}
         self.renderer=Some(OwnedRenderer::new(self.device.take().ok_or(-13)?)?);Ok(())
     }
-    pub(crate) fn poll(&mut self)->Result<Option<(u64,u64,usize,usize,usize,bool)>,i32> {
-        if !self.pending {return Ok(None);}
-        let result=self.renderer.as_mut().ok_or(-13)?.poll()?;
+    pub(crate) fn poll(&mut self)->Result<Option<(usize,u64,u64,usize,usize,usize,bool)>,i32> {
+        let count=self.pending.len();
+        let Some(index)=(0..count).map(|n|(self.next_poll+n)%count).find(|&i|self.pending[i]) else{return Ok(None);};
+        self.next_poll=(index+1)%count;
+        if self.expected[index].is_some() && !self.renderer.as_mut().ok_or(-13)?.render_ready()? {return Ok(None);}
+        let result=self.renderer.as_mut().ok_or(-13)?.poll_output(index)?;
         let Some(r)=result else{return Ok(None);};
-        self.pending=false;
+        self.pending[index]=false;self.frame=self.serials[index];self.current_output=index;
         if let Some((render,copy))=self.renderer.as_ref().ok_or(-13)?.gpu_times()? {
             self.observe(&[(54,render),(55,copy)]);
         }
         let ns=self.observe(&[(47,r.uploaded),(48,r.textures as u64),(49,r.draws as u64),(46,r.stamp)]);
         let mut verified=0;
-        if let Some(expected)=self.expected.take() {
+        if let Some(expected)=self.expected[index].take() {
             let pixels=self.renderer.as_mut().ok_or(-13)?.verify_scanout(&expected)?;
             let hash=pixels.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
             crate::browser_guest::native_failure(format_args!("gpu-capture frame={} virtual={:#x} width={} height={} pitch={} bytes={} hash={hash:016x}",
@@ -122,14 +137,14 @@ impl Backend {
         }
         // Detailed frame measurements use the fixed ring, not serial I/O in
         // the hot path. Preserve startup and sparse liveness observations.
-        let log=verified!=0 || ns.saturating_sub(self.last_log)>=1_000_000_000;
-        if log {self.last_log=ns;}
-        Ok(Some((r.stamp,r.uploaded,r.textures,r.draws,verified,log)))
+        let log=verified!=0 || ns.saturating_sub(self.last_log[index])>=1_000_000_000;
+        if log {self.last_log[index]=ns;}
+        Ok(Some((index,r.stamp,r.uploaded,r.textures,r.draws,verified,log)))
     }
     /// No submitted frame may be abandoned. The compositor polls and accounts
     /// for its retirement before entering this consuming native shutdown.
     pub(crate) fn shutdown(&mut self)->Result<(usize,u64),i32> {
-        if self.pending {return Err(-13);}
+        if self.pending.iter().any(|p|*p) {return Err(-13);}
         #[cfg(feature="test-browser-skia")]
         if self.painting.is_some() {return Err(-13);}
         #[cfg(feature="test-browser-mesa-stop")]
@@ -138,7 +153,7 @@ impl Backend {
             let (width,height,pixels)=self.renderer.as_mut().ok_or(-13)?.capture_scanout()?;
             let hash=pixels.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
             crate::browser_guest::native_failure(format_args!("gpu-final-capture frame={} virtual={:#x} width={width} height={height} pitch={} bytes={} hash={hash:016x}",
-                self.frame,pixels.as_ptr() as usize,width as usize*4,pixels.len()));
+                self.serials[0],pixels.as_ptr() as usize,width as usize*4,pixels.len()));
             // Host inspection follows shutdown. This immutable CPU diagnostic
             // owns no GPU resources and never runs in the ordinary frame path.
             self.final_snapshot=Some(pixels);
@@ -152,7 +167,7 @@ impl Backend {
         }
         let device=if let Some(renderer)=self.renderer.take() {renderer.into_device()}
             else {self.device.take().ok_or(-13)?};
-        self.expected=None;
+        for expected in &mut self.expected {*expected=None;}
         // The host captures this immutable CPU-only qualification snapshot
         // after shutdown. It owns no GPU resource and must remain readable.
         let _mask=device.render_mask();
@@ -162,16 +177,15 @@ impl Backend {
     fn observe(&self,records:&[(u64,u64)])->u64 {
         let saved=self.host.disable_interrupts();
         let ns=self.host.now_ns();
-        for &(kind,detail) in records {crate::ux_trace::record(ns,kind,0,self.frame,detail);}
+        for &(kind,detail) in records {crate::ux_trace::record(ns,kind,self.current_output as u64,self.frame,detail);}
         self.host.restore_interrupts(saved);ns
     }
-    pub(crate) fn submit(&mut self,scene:&Composition,expected:Option<Frame>,serial:u64)->Result<(),i32> {
-        if self.pending {return Err(-13);}
-        if serial!=self.frame.checked_add(1).ok_or(-13)? {return Err(-13);}
-        self.frame=serial;
+    pub(crate) fn submit(&mut self,index:usize,scene:&Composition,expected:Option<Frame>,serial:u64)->Result<(),i32> {
+        if self.pending.get(index)!=Some(&false) || serial<=self.serials[index] {return Err(-13);}
+        self.frame=serial;self.current_output=index;self.serials[index]=serial;
         self.observe(&[(44,0)]);
-        self.renderer.as_mut().ok_or(-13)?.submit(scene)?;
+        self.renderer.as_mut().ok_or(-13)?.submit_output(index,scene)?;
         self.observe(&[(45,0)]);
-        self.pending=true;self.expected=expected;Ok(())
+        self.pending[index]=true;self.expected[index]=expected;Ok(())
     }
 }

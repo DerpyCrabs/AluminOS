@@ -97,9 +97,11 @@ pub(crate) struct State {
     output: Option<Frame>,
     pending_output: Option<PendingOutput>,
     #[cfg(feature="test-browser-mesa")] gpu_dirty:bool,
-    #[cfg(feature="test-browser-mesa")] gpu_frame:u64,
+    #[cfg(feature="test-browser-mesa")] gpu_frame:Vec<u64>,
     #[cfg(feature="test-browser-mesa")] gpu_verification_requested:bool,
-    #[cfg(feature="test-browser-mesa")] gpu_pending:Option<(OutputLayout,FrameSignals)>,
+    #[cfg(feature="test-browser-mesa")] gpu_pending:Vec<Option<(OutputLayout,FrameSignals)>>,
+    #[cfg(feature="test-browser-mesa")] gpu_needed:Vec<bool>,
+    #[cfg(feature="test-browser-mesa")] gpu_next:usize,
     #[cfg(feature="test-browser-mesa")] gpu_signals:FrameSignals,
     output_valid: bool,
     logical_output:aluminos_display::DisplayInfo,
@@ -191,6 +193,7 @@ impl State {
     }
     pub fn new(i: Inputs) -> Result<Self,()> {
         let logical_output=i.display.info();
+        #[cfg(feature="test-browser-mesa")] let output_count=i.desktop.output_layout().outputs().len();
         let mut state=Self {
             #[cfg(not(feature="test-browser-smp"))] manager: Manager::new(i.network),
             #[cfg(not(feature="test-browser-smp"))] device: i.device,
@@ -227,9 +230,11 @@ impl State {
             #[cfg(feature="test-browser-mesa")] output:None,
             pending_output:None,
             #[cfg(feature="test-browser-mesa")] gpu_dirty:true,
-            #[cfg(feature="test-browser-mesa")] gpu_frame:0,
+            #[cfg(feature="test-browser-mesa")] gpu_frame:alloc::vec![0;output_count],
             #[cfg(feature="test-browser-mesa")] gpu_verification_requested:false,
-            #[cfg(feature="test-browser-mesa")] gpu_pending:None,
+            #[cfg(feature="test-browser-mesa")] gpu_pending:(0..output_count).map(|_|None).collect(),
+            #[cfg(feature="test-browser-mesa")] gpu_needed:alloc::vec![true;output_count],
+            #[cfg(feature="test-browser-mesa")] gpu_next:0,
             #[cfg(feature="test-browser-mesa")] gpu_signals:FrameSignals {publications:Vec::new(),input:None},
             output_valid: false,logical_output,output_suspended:false,
             output_damage: Vec::new(),
@@ -875,7 +880,7 @@ impl State {
     /// A single bounded device observation; no State borrow survives the tick.
     pub(crate) fn poll_pending_output(&mut self)->Result<bool,()> {
         #[cfg(feature="test-browser-mesa")]
-        {return Ok(self.gpu_pending.is_none());}
+        {return Ok(self.gpu_pending.iter().all(Option::is_none));}
         if self.pending_output.is_none() {return Ok(true);}
         match self.display.poll_present().map_err(|_|())? {
             aluminos_display::PresentProgress::Pending=>Ok(false),
@@ -933,34 +938,39 @@ impl State {
         self.gpu_signals.publications.push((view,revision));self.gpu_dirty=true;
     }
     #[cfg(feature="test-browser-mesa")]
-    pub(crate) fn capture_gpu_frame(&mut self,host:&crate::acpi_host::BootstrapHost)->Result<Option<(aluminos_scene::composition::Composition,Option<Frame>,u64)>,()> {
-        if !self.gpu_dirty || self.gpu_pending.is_some() || self.output_suspended {return Ok(None);}
+    pub(crate) fn capture_gpu_frame(&mut self,host:&crate::acpi_host::BootstrapHost)->Result<Option<(usize,aluminos_scene::composition::Composition,Option<Frame>,u64)>,()> {
+        if self.output_suspended {return Ok(None);}
+        if self.gpu_dirty {self.gpu_needed.fill(true);self.gpu_dirty=false;}
+        let count=self.gpu_pending.len();
+        let Some(index)=(0..count).map(|n|(self.gpu_next+n)%count).find(|&i|self.gpu_needed[i]&&self.gpu_pending[i].is_none()) else{return Ok(None);};
+        let viewport=self.desktop.output_layout().outputs()[index];
         self.refresh_preedit_scene()?;
-        let verify=self.shell_presented_frame!=0 && !self.gpu_verification_requested;
-        self.gpu_frame=self.gpu_frame.checked_add(1).ok_or(())?;
+        let verify=index==0 && self.shell_presented_frame!=0 && !self.gpu_verification_requested;
+        self.gpu_frame[index]=self.gpu_frame[index].checked_add(1).ok_or(())?;
         // State is already masked: publish the start before doing any work,
         // never retroactively insert an old timestamp into the shared trace.
-        crate::ux_trace::record(host.now_ns(),43,0,self.gpu_frame,u64::from(verify));
+        crate::ux_trace::record(host.now_ns(),43,index as u64,self.gpu_frame[index],u64::from(verify));
         let mut expected=if verify {
-            let info=self.output_info();
-            Some(Frame::new_with_format(info.width(),info.height(),info.width() as usize*4,aluminos_scene::PixelFormat::Bgra8Premultiplied).map_err(|_|())?)
+            Some(Frame::new_with_format(viewport.width,viewport.height,viewport.width as usize*4,aluminos_scene::PixelFormat::Bgra8Premultiplied).map_err(|_|())?)
         } else {None};
-        let info=self.output_info();
         let (frame,_damage)=self.desktop.compose_pending::<_,aluminos_scene::Error>(|scene,_| {
             if let Some(expected)=&mut expected {
-                aluminos_scene::CpuRenderer.render_damage(scene,expected,&[aluminos_scene::Rect{x:0,y:0,width:info.width(),height:info.height()}])?;
+                aluminos_scene::CpuRenderer.render_damage(scene,expected,&[aluminos_scene::Rect{x:0,y:0,width:viewport.width,height:viewport.height}])?;
             }
-            scene.capture_composition(info.width(),info.height())
+            scene.capture_viewport(viewport)
         }).map_err(|_|())?;
         self.gpu_verification_requested|=expected.is_some();
-        let signals=core::mem::replace(&mut self.gpu_signals,FrameSignals {publications:Vec::new(),input:None});
-        self.gpu_pending=Some((self.output_layout(),signals));self.gpu_dirty=false;
-        Ok(Some((frame,expected,self.gpu_frame)))
+        // Existing publication/input tracing describes the primary output.
+        // Each physical output has its own GPU submission/retirement records.
+        let signals=if index==0 {core::mem::replace(&mut self.gpu_signals,FrameSignals {publications:Vec::new(),input:None})}
+            else {FrameSignals{publications:Vec::new(),input:None}};
+        self.gpu_pending[index]=Some((self.output_layout(),signals));self.gpu_needed[index]=false;self.gpu_next=(index+1)%count;
+        Ok(Some((index,frame,expected,self.gpu_frame[index])))
     }
     #[cfg(feature="test-browser-mesa")]
-    pub(crate) fn complete_gpu_frame(&mut self,ns:u64)->Result<(),()> {
-        let (layout,signals)=self.gpu_pending.take().ok_or(())?;
-        self.observe_output_layout(ns,layout);signals.complete(ns);Ok(())
+    pub(crate) fn complete_gpu_frame(&mut self,index:usize,ns:u64)->Result<(),()> {
+        let (layout,signals)=self.gpu_pending.get_mut(index).ok_or(())?.take().ok_or(())?;
+        if index==0 {self.observe_output_layout(ns,layout);signals.complete(ns);}Ok(())
     }
     #[cfg(feature="test-browser-shell")]
     fn output_layout(&self)->OutputLayout {

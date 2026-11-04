@@ -9,8 +9,11 @@ control=source[source.index('struct RetainedControl {'):source.index('enum Pendi
 demand=(ROOT/'kernel/src/nvidia_display.rs').read_text().split('#[derive(Default)]\npub struct PerformanceDemand',1)[1]
 shutdown=(ROOT/'kernel/src/nvidia_retained_shutdown.rs').read_text()
 shutdown=shutdown[shutdown.index('impl RetainedControl {'):shutdown.index('impl RetainedDisplay {')]
+render=(ROOT/'kernel/src/nvidia_retained_render.rs').read_text()
+render=render[render.index('    fn render_control('):render.index('    /// Native device callbacks')]
 fixture=r'''
 #![allow(dead_code)]
+extern crate alloc;
 use std::cell::{Cell,RefCell};
 use aluminos_acpi::host::HostError;
 mod aluminos_acpi {pub mod host {
@@ -51,10 +54,32 @@ fn check_rm_reply(_: &[u8],_: &[u8;4096])->Result<(),Error> {
     if FAIL.with(|f|f.get())==3 {Err(Error::Host)} else {Ok(())}
 }
 '''+control+shutdown+r'''
+struct CopyPort<'a>{device:&'a pci_device::Device<'a>,host:&'a acpi_host::BootstrapHost}
+struct RetainedDisplay<'a>{control:RetainedControl,copy:CopyPort<'a>}
+fn queue_control(_: &pci_device::Device<'_>,_: &acpi_host::BootstrapHost,_:&mut (),_:&mut u32,_:&mut u32,
+    sequence:&mut u32,_:u32,_:u32,_:u32,_:&[u8])->Result<Vec<u8>,Error> {
+    EVENTS.with(|e|e.borrow_mut().push("control"));let result=sequence.to_le_bytes().to_vec();*sequence+=1;Ok(result)
+}
+impl RetainedDisplay<'_>{
+'''+render+r'''
+}
+
 fn fresh()->RetainedControl {RetainedControl {queues:(),client:1,subdevice:2,sequence:1,tx:0,rx:0,demand:Default::default(),pending:None,failed:false}}
 fn take()->Vec<&'static str> {EVENTS.with(|e|std::mem::take(&mut *e.borrow_mut()))}
 fn main() {
     let device=pci_device::Device(&());let host=acpi_host::BootstrapHost(Cell::new(10));
+    // A live display renewal owns the queue, but a synchronous render RPC
+    // retires it and uses the next sequence without waiting for scanout.
+    let mut gpu=RetainedDisplay{control:fresh(),copy:CopyPort{device:&device,host:&host}};
+    gpu.control.active(&device,&host).unwrap();take();host.0.set(1_000_000_010);
+    gpu.control.active(&device,&host).unwrap();take();DELAY.with(|d|d.set(2));
+    assert_eq!(gpu.render_control(2,3,&[]).unwrap(),3u32.to_le_bytes());
+    assert_eq!(take(),["receive","receive","receive","control"]);
+    assert_eq!(gpu.control.sequence,4);assert!(gpu.control.pending.is_none());
+    host.0.set(2_000_000_010);gpu.control.active(&device,&host).unwrap();take();FAIL.with(|f|f.set(2));
+    assert!(gpu.render_control(2,3,&[]).is_err());assert_eq!(take(),["receive"]);
+    FAIL.with(|f|f.set(0));assert!(gpu.render_control(2,3,&[]).is_err());assert!(take().is_empty());
+    host.0.set(10);
     // Teardown is serialized with renewal and permanently poisons on errors.
     for failure in 0..4 {
         let mut c=fresh();FAIL.with(|f|f.set(failure));

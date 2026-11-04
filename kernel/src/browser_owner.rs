@@ -343,7 +343,7 @@ impl BrowserOwner {
     /// Ensure capacity for one contiguous raster allocation before entering the registry.
     /// This is explicit desktop resource growth, never an allocator hook.
     pub(crate) fn ensure_heap(&self, bytes: usize) -> Result<(),()> {
-        if !cfg!(feature="test-browser-desktop-media") {return Ok(());}
+        if !cfg!(any(feature="test-browser-desktop-media",feature="test-browser-nvidia")) {return Ok(());}
         self.check();
         let layout=core::alloc::Layout::from_size_align(bytes,1).map_err(|_|())?;
         let _mask=self.irq_mask();
@@ -405,8 +405,8 @@ impl BrowserOwner {
     #[cfg(feature="test-browser-mesa")]
     fn retire_compositor(&self)->bool {
         if self.compositor_stop.load(Ordering::Acquire)==2 {return true;}
-        if let Some(_)=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|_|self.die()) {
-            self.state(|s|s.complete_gpu_frame(self.host.now_ns()).unwrap_or_else(|_|self.die()));
+        if let Some((index,..))=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|_|self.die()) {
+            self.state(|s|s.complete_gpu_frame(index,self.host.now_ns()).unwrap_or_else(|_|self.die()));
         }
         // State carries the matching publication/input acknowledgement. Do not
         // claim stopped while its submitted layout still awaits retirement.
@@ -422,10 +422,13 @@ impl BrowserOwner {
     fn poll_input(&self)->bool {
         self.assert_state_context();
         #[cfg(feature="test-browser-mesa")]
-        if let Some((stamp,uploaded,textures,draws,verified,log))=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|_|self.die()) {
-            self.state(|s|s.complete_gpu_frame(self.host.now_ns()).unwrap_or_else(|_|self.die()));
+        if let Some((index,stamp,uploaded,textures,draws,verified,log))=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|_|self.die()) {
+            self.state(|s|s.complete_gpu_frame(index,self.host.now_ns()).unwrap_or_else(|_|self.die()));
             if verified!=0 {crate::browser_guest::native_failure(format_args!("gpu-scanout shell=2 pixels={verified} verified=1"));}
-            if log {crate::browser_guest::native_failure(format_args!("gpu-composition stamp={stamp} upload-bytes={uploaded} textures={textures} draws={draws} cpu-compose=0"));}
+            if log {
+                if index==0 {crate::browser_guest::native_failure(format_args!("gpu-composition stamp={stamp} upload-bytes={uploaded} textures={textures} draws={draws} cpu-compose=0"));}
+                else {crate::browser_guest::native_failure(format_args!("gpu-output-composition output={index} stamp={stamp} upload-bytes={uploaded} textures={textures} draws={draws} cpu-compose=0"));}
+            }
         }
         // Admit page work after retiring the previous composition and before
         // input can submit the next one. Otherwise continuous window motion
@@ -515,11 +518,9 @@ impl BrowserOwner {
             drop(retired);
         }
         #[cfg(feature="test-browser-mesa")]
-        if {
-            #[cfg(feature="test-browser-skia")] {self.with_gpu(|gpu|gpu.can_compose())}
-            #[cfg(not(feature="test-browser-skia"))] {true}
-        } && let Some((frame,expected,serial))=self.state(|s|s.capture_gpu_frame(self.host).unwrap_or_else(|_|self.die())) {
-            self.with_gpu(|gpu|gpu.submit(&frame,expected,serial)).unwrap_or_else(|_|self.die());
+        if self.with_gpu(|gpu|gpu.can_compose()).unwrap_or_else(|_|self.die())
+            && let Some((index,frame,expected,serial))=self.state(|s|s.capture_gpu_frame(self.host).unwrap_or_else(|_|self.die())) {
+            self.with_gpu(|gpu|gpu.submit(index,&frame,expected,serial)).unwrap_or_else(|_|self.die());
             drop(frame);
         }
         if let Some(delay)=schedule {
@@ -1226,7 +1227,10 @@ pub unsafe extern "C" fn aluminos_compositor_v1_pixels(capture:u64,revision:u64,
     owner.ensure_heap(bytes).unwrap_or_else(|_|owner.die());
     // SAFETY: the trusted raster worker owns the completed surface throughout
     // this call; copy_image checks shape, address arithmetic and pixel format.
-    let image=unsafe {aluminos_browser_services::copy_image(&frame)}.unwrap_or_else(|_|owner.die());
+    let image=unsafe {aluminos_browser_services::copy_image(&frame)}.unwrap_or_else(|error| {
+        crate::browser_guest::native_failure(format_args!("frame-rejected view={} size={width}x{height} stride={stride} error={error:?} heap-used={} heap-capacity={}",capture.view,crate::HEAP.used_bytes(),crate::HEAP.capacity_bytes()));
+        owner.die()
+    });
     let displaced=owner.shell_frames.lock().publish(shell_frames::Ready{capture,image,revision});
     drop(displaced);
     owner.notify_compositor();

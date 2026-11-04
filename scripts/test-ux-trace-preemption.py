@@ -38,3 +38,46 @@ out=Path(tempfile.mkdtemp(dir=parent,prefix='run-'))
 (out/'trace.rs').write_text(fixture)
 subprocess.run(['rustc','--edition=2024',str(out/'trace.rs'),'-o',str(out/'trace')],check=True)
 subprocess.run([str(out/'trace')],check=True)
+
+# Exercise the real console guard with a pending local successor. Its serial
+# critical section must finish before that successor can acquire the same lock.
+source=(root/'kernel/src/browser_guest.rs').read_text()
+a=source.index('fn with_console(');console=source[a:source.index('\nfn fatal()',a)]
+fixture=r'''
+#![allow(dead_code)]
+use std::{cell::UnsafeCell,sync::atomic::{AtomicBool,AtomicUsize,Ordering}};
+static MASKED:AtomicBool=AtomicBool::new(false);
+static CALLS:AtomicUsize=AtomicUsize::new(0);
+struct Services{console_busy:AtomicBool,console:UnsafeCell<board::Console>}
+unsafe impl Sync for Services{}
+static SERVICES:Services=Services{console_busy:AtomicBool::new(false),console:UnsafeCell::new(board::Console{writes:0})};
+fn services()->Option<&'static Services>{Some(&SERVICES)}
+mod board {pub struct Console{pub writes:usize}}
+mod arch {pub mod runtime {
+ pub fn with_local_interrupts_masked<R>(operation:impl FnOnce()->R)->R {
+  let was=crate::MASKED.swap(true,crate::Ordering::SeqCst);
+  let result=operation();crate::MASKED.store(was,crate::Ordering::SeqCst);
+  if !was && crate::CALLS.fetch_add(1,crate::Ordering::SeqCst)==0 {
+   assert!(!crate::SERVICES.console_busy.load(crate::Ordering::Acquire));
+   assert!(crate::with_console((|c:&mut crate::board::Console|{assert_eq!(c.writes,1);c.writes+=1;}) as fn(&mut crate::board::Console)));
+  }
+  result
+ }
+}}
+'''+console+r'''
+fn main(){
+ assert!(with_console(|c|{
+  assert!(MASKED.load(Ordering::SeqCst));c.writes=1;
+  assert!(!with_console(|_|panic!("recursive console admitted")));
+  assert!(MASKED.load(Ordering::SeqCst));
+ }));
+ assert!(!MASKED.load(Ordering::SeqCst));
+ assert_eq!(unsafe{(*SERVICES.console.get()).writes},2);
+ SERVICES.console_busy.store(true,Ordering::Release);
+ assert!(!with_console(|_|panic!("peer console admitted")));
+ assert!(!MASKED.load(Ordering::SeqCst));
+}
+'''
+(out/'console.rs').write_text(fixture)
+subprocess.run(['rustc','--edition=2024',str(out/'console.rs'),'-o',str(out/'console')],check=True)
+subprocess.run([str(out/'console')],check=True)

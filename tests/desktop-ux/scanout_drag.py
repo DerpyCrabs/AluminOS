@@ -55,7 +55,7 @@ def inspect(events,drag):
     layouts=Layouts();observed=[];last_sequence=0;present=None
     initial=tuple(drag['bounds']);view=drag['view']
     for row in events:
-        if row['kind']==shown_kind:present=row
+        if row['kind']==shown_kind and row['view']==0:present=row
         layouts.observe(row);layout=layouts.current
         if layout is None or layout['sequence']==last_sequence:continue
         last_sequence=layout['sequence']
@@ -71,7 +71,7 @@ def inspect(events,drag):
     active=[r for r in events if first<=r['guest_ns']<=last]
     if any(b['sequence']!=a['sequence']+1 for a,b in zip(active,active[1:])):
         raise ValueError('incomplete trace during window motion')
-    shown=[r for r in active if r['kind']==shown_kind]
+    shown=[r for r in active if r['kind']==shown_kind and r['view']==0]
     return {'presented_geometry_changes':len(moved),'active_presentations':len(shown),
             'active_guest_ns':last-first,'final_bounds':observed[-1][0],
             'active_sequences_complete':True,

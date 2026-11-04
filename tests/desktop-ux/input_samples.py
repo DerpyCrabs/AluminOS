@@ -33,12 +33,12 @@ def summarize(events):
             # to it; the earlier completion still contributes to route latency.
             routed=phases['input-routed']
             presentation_rows=[r for r in rows if r['sequence']>routed['sequence']]
-            presentations=[r for r in presentation_rows if r['kind']==shown_kind]
+            presentations=[r for r in presentation_rows if r['kind']==shown_kind and (not gpu or r['view']==0)]
             if not presentations:unpresented+=1;continue
             if len(presentations)!=1:raise ValueError('ambiguous input presentation')
             shown=presentations[0];routed=phases['input-routed']
             if routed['detail']!=row['detail']:raise ValueError('inconsistent input redraw')
-            stages=[r for r in presentation_rows if r['kind']==stage_kind]
+            stages=[r for r in presentation_rows if r['kind']==stage_kind and (not gpu or r['view']==0)]
             if len(stages)!=1:raise ValueError('ambiguous input staging')
             staged=stages[0]
             if staged['operation']!=shown['operation']:raise ValueError('mixed input presentation frames')
@@ -60,7 +60,7 @@ def summarize(events):
                                poll_to_observed_scanout_ns=shown['guest_ns']-key,
                                service_ns=row['guest_ns']-key))
     incomplete.extend({'input_ns':key,'reason':'unfinished input transaction'} for key in pending)
-    return dict(scope='Seat input poll to observed scanout, including queued routing; excludes deferred DOM handling, host/device arrival and physical panel latency.',
+    return dict(scope='Primary-output seat input poll to observed scanout, including queued routing; excludes deferred DOM handling, host/device arrival and physical panel latency.',
                 distributions={k:distribution([r[k] for r in frames]) for k in
                                ['route_ns','render_ns','prepare_ns','publish_ns','poll_to_observed_scanout_ns','service_ns']},
                 frames=frames,unpresented=unpresented,producer_only_presentations=producer_only,incomplete=incomplete)

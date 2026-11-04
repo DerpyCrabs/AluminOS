@@ -959,7 +959,10 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 #[cfg(feature="test-browser-nvidia")]
                 let gpu=alloc::boxed::Box::new(namespace.nvidia_display.take().expect("NVIDIA browser display"));
                 #[cfg(feature="test-browser-mesa")]
-                let display:alloc::boxed::Box<dyn aluminos_display::Display>=alloc::boxed::Box::new(browser_gpu::Geometry(aluminos_display::Display::info(&*gpu)));
+                let display:alloc::boxed::Box<dyn aluminos_display::Display>={
+                    let (width,height)=browser_gpu::output_layout(&gpu).expect("native output layout").extent();
+                    alloc::boxed::Box::new(browser_gpu::Geometry(aluminos_display::DisplayInfo::packed_rgba(width,height).expect("desktop geometry")))
+                };
                 #[cfg(all(feature="test-browser-nvidia",not(feature="test-browser-mesa")))]
                 let display:alloc::boxed::Box<dyn aluminos_display::Display>=gpu;
                 #[cfg(all(feature="test-gpu",not(feature="test-browser-nvidia")))]

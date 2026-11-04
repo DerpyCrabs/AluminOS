@@ -15,6 +15,8 @@ class InputSamples(unittest.TestCase):
         rows=self.rows()
         rows[3]['kind']='gpu-capture-start';rows[4]['kind']='gpu-presented'
         rows.insert(4,dict(rows[4],kind='scanout-begun'))
+        rows.insert(4,dict(rows[4],kind='gpu-capture-start',view=1))
+        rows.insert(5,dict(rows[5],kind='gpu-presented',view=1))
         for i,r in enumerate(rows):r['sequence']=i+1
         result=summarize(rows)
         self.assertFalse(result['incomplete']);self.assertEqual(len(result['frames']),1)

@@ -17,9 +17,9 @@ fn note(s:&'static str){EVENTS.with(|e|e.borrow_mut().push(s));}
 fn events()->Vec<&'static str>{EVENTS.with(|e|std::mem::take(&mut *e.borrow_mut()))}
 struct Gpu{pending:bool,ready:bool,failed:bool,stopped:bool}
 impl Gpu {
- fn poll(&mut self)->Result<Option<()>,()>{
+ fn poll(&mut self)->Result<Option<(usize,)>,()>{
   note("poll");if self.failed{return Err(());}
-  if self.pending && self.ready {self.pending=false;Ok(Some(()))}else{Ok(None)}
+  if self.pending && self.ready {self.pending=false;Ok(Some((0,)))}else{Ok(None)}
  }
  fn shutdown(&mut self)->Result<(usize,u64),()>{
   assert!(!self.pending && !self.stopped);self.stopped=true;note("shutdown");Ok((8,4096))
@@ -27,7 +27,7 @@ impl Gpu {
 }
 struct State{pending:bool}
 impl State{
- fn complete_gpu_frame(&mut self,_:u64)->Result<(),()>{assert!(self.pending);self.pending=false;note("ack");Ok(())}
+ fn complete_gpu_frame(&mut self,_:usize,_:u64)->Result<(),()>{assert!(self.pending);self.pending=false;note("ack");Ok(())}
  fn poll_pending_output(&mut self)->Result<bool,()>{Ok(!self.pending)}
 }
 struct Host;impl Host{fn now_ns(&self)->u64{100}}
@@ -101,16 +101,17 @@ impl RetainedDisplay{
 struct OwnedRenderer{renderer:Option<Session>,gpu:Option<Box<RetainedDisplay>>}
 impl OwnedRenderer{
 '''+into+'}\n'+drop+r'''
-struct Backend{pending:bool,renderer:Option<OwnedRenderer>,device:Option<Box<RetainedDisplay>>,expected:Option<()>,snapshot:Option<()>}
+struct Backend{pending:Vec<bool>,renderer:Option<OwnedRenderer>,device:Option<Box<RetainedDisplay>>,expected:Vec<Option<()>>,snapshot:Option<()>}
 impl Backend{
 '''+shutdown+r'''
 }
-fn backend(pending:bool)->Backend{Backend{pending,renderer:Some(OwnedRenderer{renderer:Some(Session),gpu:Some(Box::new(RetainedDisplay))}),device:None,expected:None,snapshot:Some(())}}
+fn backend(pending:bool)->Backend{Backend{pending:vec![pending,false],renderer:Some(OwnedRenderer{renderer:Some(Session),gpu:Some(Box::new(RetainedDisplay))}),device:None,expected:vec![None,None],snapshot:Some(())}}
 fn main(){
  let mut b=backend(true);assert_eq!(b.shutdown(),Err(-13));assert!(events().is_empty());
- b.pending=false;assert_eq!(b.shutdown(),Ok((3,4096)));assert_eq!(events(),["session","shutdown","device"]);assert!(b.snapshot.is_some());
+ b.pending=vec![false,true];assert_eq!(b.shutdown(),Err(-13));assert!(events().is_empty());
+ b.pending.fill(false);assert_eq!(b.shutdown(),Ok((3,4096)));assert_eq!(events(),["session","shutdown","device"]);assert!(b.snapshot.is_some());
  assert_eq!(b.shutdown(),Err(-13));drop(b);assert!(events().is_empty());
- let mut b=Backend{pending:false,renderer:None,device:Some(Box::new(RetainedDisplay)),expected:None,snapshot:None};
+ let mut b=Backend{pending:vec![false,false],renderer:None,device:Some(Box::new(RetainedDisplay)),expected:vec![None,None],snapshot:None};
  assert!(b.shutdown().is_ok());assert_eq!(events(),["shutdown","device"]);
  let b=backend(false);drop(b);assert_eq!(events(),["session","device"]);
 }
@@ -119,3 +120,45 @@ src=out/'ownership.rs';src.write_text(fixture)
 subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'ownership')],check=True)
 subprocess.run([str(out/'ownership')],check=True)
 print('Compositor ownership: session-before-device, pending rejection and exactly-once release passed')
+
+# The NVIDIA desktop needs demand growth for a larger multi-monitor shell too.
+s=(root/'kernel/src/browser_owner.rs').read_text();a=s.index('    pub(crate) fn ensure_heap(')
+ensure=s[a:s.index('    /// Runtime must have',a)]
+fixture=r'''
+#![allow(dead_code)]
+use std::sync::atomic::{AtomicUsize,AtomicBool,Ordering};
+static AVAILABLE:AtomicUsize=AtomicUsize::new(0);
+static GROWTH:AtomicUsize=AtomicUsize::new(0);
+static FAIL:AtomicBool=AtomicBool::new(false);
+struct Heap;static HEAP:Heap=Heap;
+impl Heap {
+ fn can_allocate(&self,l:core::alloc::Layout)->bool {AVAILABLE.load(Ordering::Relaxed)>=l.size()}
+ fn used_bytes(&self)->usize {0}
+ fn capacity_bytes(&self)->usize {AVAILABLE.load(Ordering::Relaxed)}
+}
+struct Frames;impl Frames {fn availability(&self)->(usize,usize,usize){(0,100,100)}}
+mod heap_growth {pub unsafe fn grow(_: &super::Heap,_:&super::Frames,bytes:usize)->Result<(),()> {
+ super::GROWTH.fetch_add(1,super::Ordering::Relaxed);
+ if super::FAIL.load(super::Ordering::Relaxed){return Err(());}
+ super::AVAILABLE.store(bytes,super::Ordering::Relaxed);Ok(())
+}}
+mod browser_guest {pub fn native_failure(_:std::fmt::Arguments){}}
+struct Owner {frames:&'static Frames}
+impl Owner {fn check(&self){} fn irq_mask(&self){}
+'''+ensure+r'''
+}
+fn main(){
+ let o=Owner{frames:&Frames};
+ o.ensure_heap(28_672_000).unwrap();assert_eq!(GROWTH.load(Ordering::Relaxed),1);
+ o.ensure_heap(28_672_000).unwrap();assert_eq!(GROWTH.load(Ordering::Relaxed),1);
+ FAIL.store(true,Ordering::Relaxed);assert!(o.ensure_heap(40_000_000).is_err());
+ assert_eq!(GROWTH.load(Ordering::Relaxed),2);
+ assert!(o.ensure_heap(usize::MAX).is_err());assert_eq!(GROWTH.load(Ordering::Relaxed),2);
+}
+'''
+src=out/'heap.rs';src.write_text(fixture)
+for feature in ['test-browser-nvidia','test-browser-desktop-media']:
+    binary=out/feature
+    subprocess.run(['rustc','--edition=2024','--cfg',f'feature="{feature}"',str(src),'-o',str(binary)],check=True)
+    subprocess.run([str(binary)],check=True)
+print('Desktop raster demand growth: NVIDIA and desktop-media admission verified')

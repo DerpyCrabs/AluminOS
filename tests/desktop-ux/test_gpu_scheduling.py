@@ -17,15 +17,15 @@ use std::sync::Mutex;
 struct Model {pending:bool,ready:bool,painting:bool,painted:u64,adopted:u64,retired:u64}
 static GPU:Mutex<Model>=Mutex::new(Model{pending:true,ready:false,painting:false,painted:0,adopted:0,retired:0});
 impl Model {
- fn poll(&mut self)->Result<Option<(u64,u64,u64,u64,u64,bool)>,i32> {
+ fn poll(&mut self)->Result<Option<(usize,u64,u64,u64,u64,u64,bool)>,i32> {
   if !self.pending || !self.ready{return Ok(None)}
-  self.pending=false;self.retired+=1;Ok(Some((1,0,0,1,0,false)))
+  self.pending=false;self.retired+=1;Ok(Some((0,1,0,0,1,0,false)))
  }
  fn poll_painting(&mut self)->Result<Option<(u64,u64,u64)>,i32> {
   if !self.painting{return Ok(None)}
   self.painting=false;self.painted+=1;Ok(Some((self.painted,1,0)))
  }
- fn complete_gpu_frame(&mut self,_:u64)->Result<(),i32>{Ok(())}
+ fn complete_gpu_frame(&mut self,_:usize,_:u64)->Result<(),i32>{Ok(())}
  fn adopt_gpu_image(&mut self,image:u64,_:&u64,_:u64)->Result<(),i32>{assert_eq!(image,self.adopted+1);self.adopted=image;Ok(())}
 }
 #[no_mangle]
@@ -63,7 +63,7 @@ fn main() {
         out=Path(tempfile.mkdtemp(prefix='run-',dir=parent))
         (out/'main.rs').write_text(fixture.replace(' PREFIX',prefix))
         with (out/'build.log').open('w') as log:
-            subprocess.run(['/home/crab/.cargo/bin/rustc','--edition=2021','--cfg','feature="test-browser-mesa"','--cfg','feature="test-browser-skia"',str(out/'main.rs'),'-o',str(out/'test')],stdout=log,stderr=subprocess.STDOUT,check=True)
+            subprocess.run(['rustc','--edition=2021','--cfg','feature="test-browser-mesa"','--cfg','feature="test-browser-skia"',str(out/'main.rs'),'-o',str(out/'test')],stdout=log,stderr=subprocess.STDOUT,check=True)
         subprocess.run([str(out/'test')],check=True)
 
 if __name__=='__main__':unittest.main()

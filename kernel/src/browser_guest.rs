@@ -81,6 +81,8 @@ fn context_ok() -> bool {
         && services().is_some_and(|s| s.host.foreground_available())
 }
 fn with_console(f: impl FnOnce(&mut board::Console)) -> bool {
+    // A local successor must never spin behind a preempted serial writer.
+    arch::runtime::with_local_interrupts_masked(|| {
     let Some(s) = services() else { return false; };
     if s.console_busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         #[cfg(feature="test-worker-panic")]
@@ -95,6 +97,7 @@ fn with_console(f: impl FnOnce(&mut board::Console)) -> bool {
     f(unsafe { &mut *s.console.get() });
     s.console_busy.store(false, Ordering::Release);
     true
+    })
 }
 fn fatal() -> ! {
     with_console(|c| {
@@ -566,8 +569,18 @@ fn setup(boot: Boot) -> Started {
     #[cfg(not(feature="test-browser-mesa"))]
     let (desktop_width,desktop_height)=(1024,768);
     let mut desktop = require(aluminos_desktop::Desktop::new(desktop_width,desktop_height));
+    #[cfg(feature="test-browser-mesa")]
+    require(desktop.configure_outputs(require(crate::browser_gpu::output_layout(&gpu)).outputs()));
+    #[cfg(feature="test-browser-mesa")]
+    for (index,rect) in desktop.output_layout().outputs().iter().enumerate() {
+        native_failure(format_args!("gpu-output index={index} x={} y={} width={} height={}",rect.x,rect.y,rect.width,rect.height));
+    }
+    #[cfg(feature="test-browser-mesa")]
+    let (initial_width,initial_height)={let mode=require(gpu.render_scanout_surface());(mode.width,mode.height)};
+    #[cfg(not(feature="test-browser-mesa"))]
+    let (initial_width,initial_height)=(desktop_width,desktop_height);
     let window = require(desktop.add_window(if cfg!(feature="test-browser-scanout") { aluminos_scene::Rect {x:0,y:0,width:1024,height:768} }
-        else { aluminos_scene::Rect {x:32,y:32,width:desktop_width.saturating_sub(64),height:desktop_height.saturating_sub(64)} },
+        else { aluminos_scene::Rect {x:32,y:32,width:initial_width.saturating_sub(64),height:initial_height.saturating_sub(64)} },
         aluminos_scene::Color::rgba(240,240,240,255)));
     require(desktop.set_resizable(window,!cfg!(feature="test-browser-scanout")));
     #[cfg(not(feature="test-browser-mesa"))]

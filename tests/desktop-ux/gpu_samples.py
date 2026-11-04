@@ -8,6 +8,24 @@ COUNTS=('gpu-upload-bytes','gpu-textures','gpu-draws')
 
 
 def summarize(events):
+    grouped={}
+    for row in events:
+        if row['kind'] not in PHASES+COUNTS+TIMES:continue
+        output=row['view']
+        if not isinstance(output,int) or not 0<=output<2**32:raise ValueError('invalid GPU output identity')
+        grouped.setdefault(output,[]).append(dict(row,view=0))
+    if not grouped:return _summarize_one([])
+    result=None
+    for output,rows in sorted(grouped.items()):
+        one=_summarize_one(rows)
+        if result is None:result=dict(one,outputs={},frames=[],incomplete=[])
+        result['outputs'][str(output)]=one['outputs']['0']
+        result['frames'].extend(dict(frame,output=output) for frame in one['frames'])
+        result['incomplete'].extend(dict(frame,output=output) for frame in one['incomplete'])
+    return result
+
+
+def _summarize_one(events):
     groups={}
     for row in events:
         if row['kind'] in PHASES+COUNTS+TIMES:
@@ -66,7 +84,7 @@ def snapshot_descriptor(serial,events):
     proofs=[line for line in serial.splitlines() if line.startswith('AluminOS: browser-native gpu-scanout ')]
     if proofs!=[f"AluminOS: browser-native gpu-scanout shell=2 pixels={d['width']*d['height']} verified=1"]:
         raise ValueError('snapshot lacks full pixel comparison')
-    completed=[f for f in summarize(events)['frames'] if f['frame']==d['frame'] and f['diagnostic_readback']]
+    completed=[f for f in summarize(events)['frames'] if f['output']==0 and f['frame']==d['frame'] and f['diagnostic_readback']]
     if len(completed)!=1:raise ValueError('snapshot lacks completed GPU frame')
     d['scope']='Immutable diagnostic readback of a completed startup GPU scanout, compared in guest against CPU scene oracle; not current screen or physical monitor capture'
     return d
@@ -82,7 +100,7 @@ def final_snapshot_descriptor(serial,events):
     if len(stopped)!=1 or len(verified)!=1 or not capture<stopped[0]<verified[0]:
         raise ValueError('final snapshot lacks completed shutdown ordering')
     summary=summarize(events)
-    if summary['incomplete'] or not summary['frames'] or d['frame']!=max(f['frame'] for f in summary['frames']):
+    if summary['incomplete'] or not summary['frames'] or d['frame']!=max((f['frame'] for f in summary['frames'] if f['output']==0),default=0):
         raise ValueError('final snapshot is not the last completed GPU frame')
     d['scope']='Immutable diagnostic readback of the last completed GPU scanout before shutdown; pixel content requires inspection, not physical monitor verification'
     return d
@@ -99,3 +117,27 @@ def capture_arguments(descriptor,filename):
     # QMP memsave accepts a signed int64; preserve the high-half x86 address
     # bits when the target debug memory reader converts it back to an address.
     return dict(val=descriptor['virtual']-(1<<64),size=descriptor['bytes'],filename=filename,**{'cpu-index':0})
+
+
+def validate_outputs(serial,timing):
+    """Every configured output must retire its own sequence of GPU frames."""
+    outputs={}
+    prefix='AluminOS: browser-native gpu-output '
+    for line in serial.splitlines():
+        if not line.startswith(prefix):continue
+        m=re.fullmatch(re.escape(prefix)+r'index=([0-9]+) x=([0-9]+) y=([0-9]+) width=([0-9]+) height=([0-9]+)',line)
+        if not m:raise ValueError('invalid GPU output geometry')
+        index,x,y,width,height=map(int,m.groups())
+        if index in outputs or min(width,height)<=0 or max(x+width,y+height)>2**31-1:
+            raise ValueError('invalid or duplicate GPU output')
+        for other in outputs.values():
+            a,b,w,h=other['rectangle']
+            if x<a+w and a<x+width and y<b+h and b<y+height:raise ValueError('overlapping GPU outputs')
+        outputs[index]=dict(rectangle=[x,y,width,height])
+    if not outputs or sorted(outputs)!=list(range(len(outputs))):raise ValueError('missing GPU output inventory')
+    if set(timing['outputs'])!={str(i) for i in outputs}:raise ValueError('GPU output did not present')
+    for index,output in outputs.items():
+        frames=[f for f in timing['frames'] if f['output']==index]
+        if len(frames)<2:raise ValueError('GPU output lacks repeated presentation')
+        output['completed_frames']=len(frames)
+    return dict(outputs=outputs,scope='Configured desktop rectangles and independently retired GPU frames; not physical monitor or refresh-rate verification')

@@ -24,7 +24,7 @@ impl RetainedDisplay {
         self.control.failed=false;Ok(reply)
     }
     fn render_control(&mut self,object:u32,command:u32,params:&[u8])->Result<alloc::vec::Vec<u8>,Error> {
-        if self.control.failed || self.control.pending.is_some() {return Err(HostError::Denied.into());}
+        self.control.finish(self.copy.device,self.copy.host)?;
         self.control.failed=true;
         let result=queue_control(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,
             &mut self.control.sequence,self.control.client,object,command,params)?;
@@ -173,7 +173,10 @@ impl RetainedDisplay {
         self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.allocate_memory(bytes,alignment)
     }
     pub fn render_allocate_vram(&mut self,bytes:u64,alignment:u64)->Result<(u64,u64),Error> {
-        if self.control.failed {return Err(HostError::Denied.into());}
+        // Synchronous RM allocation shares the queue with asynchronous display
+        // demand. Retire that response before taking a sequence or heap lease.
+        // This does not wait for another output to finish scanning out.
+        self.control.finish(self.copy.device,self.copy.host)?;
         let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
         render.vram.try_reserve(1).map_err(|_|HostError::NoMemory)?;
         let handle=render.next_vram;
@@ -289,6 +292,7 @@ impl RetainedDisplay {
             self.render.as_mut().unwrap().scanout.remove(index);return Ok(());
         }
         if let Some(handle)=self.render.as_ref().filter(|r|r.live).and_then(|r|r.channel.vram_handle(id)) {
+            self.control.finish(self.copy.device,self.copy.host)?;
             unsafe {self.render.as_mut().unwrap().channel.detach_vram(id)?;}
             self.render_request(wire::rm_free(self.control.sequence,self.control.client,self._rm_state.0,handle).map_err(Error::GspInit)?)?;
             let render=self.render.as_mut().unwrap();

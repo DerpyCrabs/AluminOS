@@ -407,6 +407,10 @@ impl OwnedRenderer {
         Ok(Self {renderer:Some(renderer),gpu:Some(gpu)})
     }
     pub(crate) fn submit(&mut self,scene:&Composition)->Result<(),i32> {self.renderer.as_mut().ok_or(-13)?.submit(scene)}
+    pub(crate) fn submit_output(&mut self,index:usize,scene:&Composition)->Result<(),i32> {self.renderer.as_mut().ok_or(-13)?.submit_output(index,scene)}
+    pub(crate) fn poll_output(&mut self,index:usize)->Result<Option<Presented>,i32> {self.renderer.as_mut().ok_or(-13)?.poll_output(index)}
+    pub(crate) fn render_ready(&mut self)->Result<bool,i32> {self.renderer.as_mut().ok_or(-13)?.render_ready()}
+
     pub(crate) fn poll(&mut self)->Result<Option<Presented>,i32> {self.renderer.as_mut().ok_or(-13)?.poll()}
     pub(crate) fn collect_gpu_images(&mut self)->Result<usize,i32> {
         self.renderer.as_mut().ok_or(-13)?.collect_gpu_images()
@@ -439,15 +443,15 @@ impl OwnedRenderer {
     /// Diagnostic only: capture the retired scanout for browser qualification.
     /// Ordinary frames never allocate or read back CPU output.
     pub(crate) fn capture_scanout(&mut self)->Result<(u32,u32,Vec<u8>),i32> {
-        unsafe extern "C" {fn aluminos_nvk_scene_readback(scene:*mut c_void,out:*mut u8,bytes:usize,stride:usize)->i32;}
+        unsafe extern "C" {fn aluminos_nvk_scene_readback_output(scene:*mut c_void,index:u32,out:*mut u8,bytes:usize,stride:usize)->i32;}
         let renderer=self.renderer.as_ref().ok_or(-13)?;
-        if renderer.pending.iter().any(Option::is_some) || renderer.failed {return Err(-13);}
+        if renderer.pending[0].is_some() || renderer.failed {return Err(-13);}
         let (width,height)=(renderer.width,renderer.height);
         let stride=(width as usize).checked_mul(4).ok_or(-13)?;
         let mut observed=alloc::vec![0u8;stride.checked_mul(height as usize).ok_or(-13)?];
         // SAFETY: the completed scene remains owned throughout this synchronous
         // diagnostic readback; the output covers its exact BGRA8 extent.
-        check(unsafe {aluminos_nvk_scene_readback(renderer.native.as_ptr(),observed.as_mut_ptr(),observed.len(),stride)})?;
+        check(unsafe {aluminos_nvk_scene_readback_output(renderer.native.as_ptr(),0,observed.as_mut_ptr(),observed.len(),stride)})?;
         Ok((width,height,observed))
     }
     pub(crate) fn verify_scanout(&mut self,expected:&aluminos_scene::Frame)->Result<Vec<u8>,i32> {

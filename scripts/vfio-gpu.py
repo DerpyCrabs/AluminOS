@@ -1202,6 +1202,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     validate_stopped(events)
                 from scanout_drag import inspect as inspect_drag
                 timing=summarize(events)
+                if gpu:
+                    from gpu_samples import validate_outputs
+                    (directory/'gpu-outputs.json').write_text(json.dumps(validate_outputs(serial,timing),indent=2))
                 reads=[json.loads(line) for line in (directory/'trace/reads.jsonl').read_text().splitlines()]
                 timing['observer_dropped']=max(read['dropped'] for read in reads)
                 timing['missing_sequences']=max((row['sequence'] for row in events),default=0)-len({row['sequence'] for row in events})
