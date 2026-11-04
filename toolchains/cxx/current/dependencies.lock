@@ -4,3 +4,5 @@ ec707f17e5083999efbdaf8a9a08d35e71e955b35dbf4b8307d14a7d31e9697f simdutf.tar.gz 
 db3ee51752d716118e3ff1109c7920a32dfc29bd414112e8d18ff6280e608c1c llvm-libc.tar.gz https://codeload.github.com/llvm/llvm-project/tar.gz/e54169423e7ee5d8b41c2f1b6f7a59000c901ee0
 3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0 icu.tar.gz https://github.com/unicode-org/icu/releases/download/release-78.3/icu4c-78.3-sources.tgz
 1dcc9ceae8b128f3c0b3f654decd0e1e891afc6ff81098f227ef260449dae208 libpsl.tar.gz https://github.com/rockdaboot/libpsl/releases/download/0.21.5/libpsl-0.21.5.tar.gz
+fa80b86e5c2d91c3088b67a128d4070f2520dac6bb823f0538f4870ec9e50942 opengl-registry.tar.gz https://codeload.github.com/KhronosGroup/OpenGL-Registry/tar.gz/6af574a14089ccfee87efe230ebcdd8742859813
+6e5eb863035ad893062a592d7a405c321b2dbc4a821c6f5c607a29adbfd86163 egl-registry.tar.gz https://codeload.github.com/KhronosGroup/EGL-Registry/tar.gz/e964211ff5f7c2bcada786954a16d5b813379395

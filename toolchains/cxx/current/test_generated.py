@@ -9,6 +9,21 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 
 
 class GeneratedInputs(unittest.TestCase):
+    def test_archive_keeps_timestamp_until_content_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, destination = (Path(directory)/name for name in ('cargo.a', 'published.a'))
+            source.write_bytes(b'first archive')
+            m.publish_archive(source, destination)
+            before = destination.stat()
+            m.publish_archive(source, destination)
+            self.assertEqual((before.st_ino, before.st_mtime_ns),
+                (destination.stat().st_ino, destination.stat().st_mtime_ns))
+            with destination.open('rb') as reader:
+                source.write_bytes(b'other archive')
+                m.publish_archive(source, destination)
+                self.assertEqual(reader.read(), b'first archive')
+            self.assertEqual(destination.read_bytes(), b'other archive')
+
     def test_parallel_builds_keep_running_wrapper_inode(self):
         with tempfile.TemporaryDirectory() as directory:
             p = Path(directory)/'rustc'

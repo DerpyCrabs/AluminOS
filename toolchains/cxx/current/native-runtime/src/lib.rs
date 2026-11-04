@@ -9,3 +9,9 @@ pub use libunicode_rust as unicode;
 pub use libgfx_rust as gfx;
 #[cfg(feature = "graphics")]
 pub use liburl_rust as url;
+#[cfg(feature = "web")]
+pub use libweb_bindings_rust as web;
+#[cfg(feature = "web")]
+pub use libweb_content_blocker_rust as content_blocker;
+#[cfg(feature = "web")]
+mod wasm_probe;

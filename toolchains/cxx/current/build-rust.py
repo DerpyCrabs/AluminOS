@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build current Ladybird Rust crates with the isolated AluminOS standard library."""
 import argparse
+import filecmp
 import hashlib
 import json
 import os
@@ -14,6 +15,18 @@ import time
 import tempfile
 
 TOOLCHAIN = "nightly-2026-10-26"
+
+def publish_archive(source, destination):
+    if destination.is_file() and filecmp.cmp(source, destination, shallow=False):
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        shutil.copyfile(source, temporary)
+        temporary.replace(destination)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 def write_generated(path, text, mode=0o644):
     data = text.encode()
@@ -87,7 +100,7 @@ def build(args):
         result = subprocess.run(command, cwd=source, env=env, stdout=output, stderr=subprocess.STDOUT)
     receipt = {"exit_code": result.returncode, "log": str(log), "target": str(directory / "target"), "runtime_fingerprint": digest.hexdigest(), "artifacts": {}, "build_scripts": {}}
     if result.returncode == 0:
-        metadata = json.loads(subprocess.check_output([command[0], "metadata", "--no-deps", "--format-version=1"], cwd=source, env=env))
+        metadata = json.loads(subprocess.check_output([command[0], "metadata", "--locked", "--no-deps", "--format-version=1"], cwd=source, env=env))
         names = {package["id"]: package["name"] for package in metadata["packages"]}
         for line in log.read_text().splitlines():
             if not line.startswith("{"): continue
@@ -107,6 +120,11 @@ def build(args):
             destination.parent.mkdir(parents=True, exist_ok=True)
             if not destination.exists() or destination.read_bytes() != data: destination.write_bytes(data)
     receipt_path = args.receipt.resolve() if args.receipt else log.with_suffix(".json")
+    if result.returncode == 0 and args.archive_output:
+        archives = [Path(p) for p in receipt['artifacts'][args.package] if p.endswith('.a')]
+        if len(archives) != 1:
+            raise ValueError('Expected one static archive for ' + args.package)
+        publish_archive(archives[0], args.archive_output)
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps({"exit_code": result.returncode, "log": str(log), "receipt": str(receipt_path)}), flush=True)
@@ -120,4 +138,5 @@ if __name__ == "__main__":
     parser.add_argument("--receipt", type=Path)
     parser.add_argument("--ffi-output", type=Path)
     parser.add_argument("--ffi-header", action="append", default=[])
+    parser.add_argument("--archive-output", type=Path)
     raise SystemExit(build(parser.parse_args()))

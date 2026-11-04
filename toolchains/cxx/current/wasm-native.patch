@@ -1,0 +1,64 @@
+--- a/Libraries/LibWasm/Module/src/validator.rs
++++ b/Libraries/LibWasm/Module/src/validator.rs
+@@ -722,7 +722,7 @@
+         // The plain handlers only decode `align offset` with a one-byte alignment, for memory 0 as a memory32 (see
+         // rule 1 in quickening.rs). Every other encoding, even of the same access, becomes a checked access.
+         let is_plain =
+-            memory_bytes.is_none() && alignment_end - alignment_start == 1 && address_type == AddressType::I32;
++            !cfg!(target_os = "aluminos") && memory_bytes.is_none() && alignment_end - alignment_start == 1 && address_type == AddressType::I32;
+         if !is_plain {
+             if is_core_access {
+                 self.rewrites.push(crate::quickening::checked_access(
+--- a/Libraries/LibWasm/Engine/src/runtime/interpreter.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/interpreter.rs
+@@ -86,7 +86,8 @@
+ /// Whether the CPU has the JIT's baseline features. On x86-64, optional AVX, BMI and LZCNT instructions are selected
+ /// at runtime; SSE4.2 and POPCNT suffice for both tiers. AArch64 uses the interpreter's features.
+ pub fn cpu_supports_jit() -> bool {
+-    missing_jit_cpu_features().is_empty()
++    // Native executable mappings and fault redirection are not implemented yet.
++    !cfg!(target_os = "aluminos") && missing_jit_cpu_features().is_empty()
+ }
+ 
+ #[cfg(target_arch = "x86_64")]
+@@ -373,6 +374,7 @@
+ }
+ 
+ pub fn install_fault_handler() {
+-    #[cfg(wasm_interpreter)]
++    // AluminOS validates every scalar/SIMD access into the checked instruction forms.
++    #[cfg(all(wasm_interpreter, not(target_os = "aluminos")))]
+     fault::install();
+ }
+--- a/Libraries/LibWasm/Engine/src/runtime/memory.rs
++++ b/Libraries/LibWasm/Engine/src/runtime/memory.rs
+@@ -54,6 +54,29 @@
+ 
+ // The reservation is only accessed through the memory that owns it.
+ unsafe impl Send for MemoryInstance {}
++
++#[cfg(target_os = "aluminos")]
++mod platform {
++    use std::ffi::c_void;
++    unsafe extern "C" {
++        fn aluminos_libc_v1_AnonReserve(size: usize, alignment: usize, pointer: *mut *mut c_void) -> i32;
++        fn aluminos_libc_v1_AnonCommit(pointer: *mut c_void, size: usize) -> i32;
++        fn aluminos_libc_v1_AnonRelease(pointer: *mut c_void, size: usize) -> i32;
++    }
++    pub unsafe fn reserve(size: usize) -> *mut u8 {
++        let mut pointer = std::ptr::null_mut();
++        if unsafe { aluminos_libc_v1_AnonReserve(size, 4096, &raw mut pointer) } != 0 {
++            return std::ptr::null_mut();
++        }
++        pointer.cast()
++    }
++    pub unsafe fn commit(address: *mut u8, size: usize) -> bool {
++        unsafe { aluminos_libc_v1_AnonCommit(address.cast(), size) == 0 }
++    }
++    pub unsafe fn release(address: *mut u8, size: usize) {
++        assert_eq!(unsafe { aluminos_libc_v1_AnonRelease(address.cast(), size) }, 0);
++    }
++}
+ 
+ #[cfg(unix)]
+ mod platform {

@@ -9,10 +9,10 @@
      "Libraries/LibCompress/Rust",
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -25,6 +25,18 @@
-  "serde_json",
-  "thiserror 1.0.69",
-  "url",
+@@ -129,6 +129,21 @@
+ dependencies = [
+  "libc",
+  "pkg-config",
 +]
 +
 +[[package]]
@@ -25,6 +25,9 @@
 + "libtextcodec_rust",
 + "libunicode_rust",
 + "liburl_rust",
++ "libwasm_engine",
++ "libweb_bindings_rust",
++ "libweb_content_blocker_rust",
  ]
  
  [[package]]

@@ -15,12 +15,13 @@ def prepare(work):
         raise RuntimeError('Prepare and build on Spark 2')
     recipe = Path(__file__).resolve().parent
     work.mkdir(parents=True, exist_ok=True)
-    for lock in ('source.lock', 'dependencies.lock'):
+    for lock in ('source.lock', 'dependencies.lock', 'data.lock'):
         for line in (recipe / lock).read_text().splitlines():
             if not line or line.startswith('#'):
                 continue
             digest, filename, url = line.split()
             archive = work / filename
+            archive.parent.mkdir(parents=True, exist_ok=True)
             if not archive.exists():
                 partial = archive.with_suffix(archive.suffix + '.partial')
                 subprocess.run(['curl', '-fL', '--retry', '2', '--connect-timeout', '15',
@@ -29,6 +30,8 @@ def prepare(work):
             with archive.open('rb') as stream:
                 if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
                     raise ValueError('Source hash mismatch: ' + filename)
+            if lock == 'data.lock':
+                continue
             destination = work / filename.removesuffix('.tar.gz')
             marker = destination / '.aluminos-source-sha256'
             if destination.exists():
@@ -50,7 +53,7 @@ def prepare(work):
                 shutil.move(str(root), destination)
     tree = work / 'ladybird'
     shutil.copytree(recipe / 'native-runtime', tree / 'Libraries/AluminOSNativeRuntime', dirs_exist_ok=True)
-    for name in ('native-runtime.patch', 'platform.patch', 'rust-engine.patch', 'gc-memory.patch', 'gc-lifecycle.patch', 'build-system.patch'):
+    for name in ('native-runtime.patch', 'platform.patch', 'rust-engine.patch', 'gc-memory.patch', 'gc-lifecycle.patch', 'build-system.patch', 'web-build.patch', 'web-platform.patch', 'wasm-native.patch'):
         patch = recipe / name
         command = ['patch', '--batch', '--force', '--fuzz=0', '-p1', '-i', str(patch)]
         if subprocess.run(command + ['--dry-run', '--reverse'], cwd=tree, capture_output=True).returncode:

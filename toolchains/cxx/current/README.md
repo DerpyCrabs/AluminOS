@@ -69,3 +69,26 @@ Graphics qualification passed with final host validation in
 `run-1793828697631296019-2210841`): IDNA URL normalization, registrable domain
 lookup, PNG encoding with independent libpng pixel comparison, and the JS/GC
 lifecycle checks above. This is a library qualification, not the browser UI.
+
+`--graphics --web` builds the current LibWeb, LibWebCommon, LibCompositing and
+their generated C++/Rust bindings. Use a separate `build-web` directory and the
+default `AluminOSCurrentJSProbe` target to include native Wasm qualification.
+The bindings Cargo build waits for the genuine WebIDL generator; dependency
+headers are published from Cargo's successful build-script receipts. Native
+packaging keeps Rust in one archive rather than merging duplicate Rust objects
+into each C++ library. `data.lock` pins HSTS data and GL extension headers with
+their licenses. Khronos headers are pinned in `dependencies.lock`.
+
+On AluminOS, Wasm validation selects upstream's explicitly bounds-checked
+scalar and SIMD instructions. Memory uses native reserve/commit/release. Wasm
+JIT remains disabled until executable-memory and fault-redirection contracts
+are implemented; no Unix signal handler is emulated.
+
+Full library build: Spark's `target/ladybird-upgrade/build-web/1793830126083223089.json`.
+Native runtime qualification: `target/remote-evidence/spark-2/run.RQjjTTui/`,
+invocation `run-1793830173816659058-2510932`, with successful final host outcome.
+It covers JS/GC, URL/PNG and actual scalar/SIMD Wasm execution, boundary traps,
+and continued execution after a trap. It does **not** exercise a LibWeb page,
+the new compositor integration, display FPS or hardware video decoding.
+Four helper tests passed on Spark; retained output:
+`target/ladybird-upgrade/helper-tests.log`.

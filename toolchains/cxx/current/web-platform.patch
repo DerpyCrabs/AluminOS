@@ -1,0 +1,13 @@
+--- a/Libraries/LibWebCommon/Loader/UserAgent.h
++++ b/Libraries/LibWebCommon/Loader/UserAgent.h
+@@ -32,7 +32,9 @@
+ #    error Unknown architecture
+ #endif
+ 
+-#if defined(AK_OS_SERENITY)
++#if defined(AK_OS_ALUMINOS)
++#    define OS_STRING "AluminOS"
++#elif defined(AK_OS_SERENITY)
+ #    define OS_STRING "SerenityOS"
+ #elif defined(AK_OS_ANDROID)
+ #    define OS_STRING "Android 10"

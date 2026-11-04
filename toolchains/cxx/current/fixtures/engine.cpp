@@ -13,6 +13,9 @@
 #ifdef ALUMINOS_CURRENT_GRAPHICS
 uint32_t current_graphics_probe();
 #endif
+#ifdef ALUMINOS_CURRENT_WEB
+extern "C" uint32_t aluminos_current_wasm_probe();
+#endif
 
 extern "C" uint32_t aluminos_native_entry_v1()
 {
@@ -25,6 +28,9 @@ extern "C" uint32_t aluminos_native_entry_v1()
     ScopeGuard stop_worker = [] { GC::BlockAllocator::shutdown_background_worker(); };
 #ifdef ALUMINOS_CURRENT_GRAPHICS
     if (auto error = current_graphics_probe()) return error;
+#endif
+#ifdef ALUMINOS_CURRENT_WEB
+    if (auto error = aluminos_current_wasm_probe()) return error;
 #endif
     auto vm = JS::VM::create();
     auto initialized = JS::Realm::initialize_host_defined_realm(*vm, nullptr, nullptr);

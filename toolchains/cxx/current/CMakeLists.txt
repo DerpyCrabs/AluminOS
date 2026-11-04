@@ -20,7 +20,8 @@ set(ENABLE_INSTALL_HEADERS OFF)
 set(LADYBIRD_VERSION "")
 set(LADYBIRD_BROWSER_VERSION "0.1.0")
 set(ENABLE_JS_JIT OFF)
-set(LIBJS_FOLDED_INTO_LIBWEB OFF)
+option(ALUMINOS_CURRENT_WEB "Build current native web engine" OFF)
+set(LIBJS_FOLDED_INTO_LIBWEB ${ALUMINOS_CURRENT_WEB})
 list(PREPEND CMAKE_MODULE_PATH "${LADYBIRD_SOURCE_DIR}/Meta/CMake")
 include(GNUInstallDirs)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -54,6 +55,7 @@ function(add_cxx_compile_options)
 endfunction()
 include("${CMAKE_CURRENT_SOURCE_DIR}/rust.cmake")
 include_directories("${LADYBIRD_SOURCE_DIR}" "${LADYBIRD_SOURCE_DIR}/Libraries"
+    "${LADYBIRD_SOURCE_DIR}/Services" "${CMAKE_BINARY_DIR}/Services"
     "${CMAKE_BINARY_DIR}" "${CMAKE_BINARY_DIR}/Libraries"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/libc/include")
 add_compile_options(-ffunction-sections -fdata-sections)
@@ -63,7 +65,12 @@ foreach(lib LibUnicode LibTextCodec LibCore LibThreading LibGC LibCrypto LibSynt
 endforeach()
 
 add_library(AluminOSCurrentJSProbe STATIC fixtures/engine.cpp fixtures/EventLoop.cpp)
-target_link_libraries(AluminOSCurrentJSProbe PRIVATE LibJS)
+if(ALUMINOS_CURRENT_WEB)
+    target_link_libraries(AluminOSCurrentJSProbe PRIVATE LibWeb)
+    target_compile_definitions(AluminOSCurrentJSProbe PRIVATE ALUMINOS_CURRENT_WEB=1)
+else()
+    target_link_libraries(AluminOSCurrentJSProbe PRIVATE LibJS)
+endif()
 
 option(ALUMINOS_CURRENT_GRAPHICS "Build current native graphics dependencies" OFF)
 if(ALUMINOS_CURRENT_GRAPHICS)
@@ -85,4 +92,25 @@ if(ALUMINOS_CURRENT_GRAPHICS)
     target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/graphics.cpp)
     target_compile_definitions(AluminOSCurrentJSProbe PRIVATE ALUMINOS_CURRENT_GRAPHICS=1)
     target_link_libraries(AluminOSCurrentJSProbe PRIVATE LibGfx LibURL PNG::PNG)
+endif()
+
+if(ALUMINOS_CURRENT_WEB)
+    if(NOT ALUMINOS_CURRENT_GRAPHICS)
+        message(FATAL_ERROR "Web requires graphics")
+    endif()
+    set(HSTS_PRELOAD_PATH "${ALUMINOS_CURRENT_DEPS}/HSTSPreload" CACHE PATH "Pinned native preload data" FORCE)
+    # GL vocabulary only; the native compositor supplies the graphics backend.
+    include_directories(SYSTEM "${ALUMINOS_CURRENT_DEPS}/opengl-registry/api"
+        "${ALUMINOS_CURRENT_DEPS}/egl-registry/api")
+    find_package(LibXml2 REQUIRED)
+    find_package(SQLite3 REQUIRED)
+    pkg_check_modules(LIBSWRESAMPLE REQUIRED IMPORTED_TARGET libswresample)
+    foreach(lib LibDatabase LibDNS LibTLS LibHTTP LibRequests LibXML LibWebSocket
+        LibImageDecoderClient LibWebRTCClient LibMedia LibMediaClient LibWebCommon LibCompositing LibWeb)
+        add_subdirectory("${LADYBIRD_SOURCE_DIR}/Libraries/${lib}" "Libraries/${lib}")
+    endforeach()
+    target_include_directories(LibCompositing SYSTEM PUBLIC "${ALUMINOS_CURRENT_DEPS}/angle-headers")
+    sync_rust_crate_ffi_headers(CRATE_NAME libweb_html_tokenizer PRODUCED_BY libweb_bindings_rust
+        FFI_OUTPUT_DIR "${CMAKE_BINARY_DIR}/Libraries/LibWeb" FFI_HEADERS HTMLTokenizerRustFFI.h)
+    add_dependencies(LibWeb libweb_html_tokenizer-ffi-headers)
 endif()

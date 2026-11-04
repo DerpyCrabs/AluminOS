@@ -1,0 +1,33 @@
+--- a/Libraries/LibWeb/CMakeLists.txt
++++ b/Libraries/LibWeb/CMakeLists.txt
+@@ -1229,7 +1229,7 @@
+     target_link_options(LibWeb INTERFACE LINKER:--allow-multiple-definition)
+ endif()
+ 
+-if(NOT BUILD_SHARED_LIBS)
++if(NOT BUILD_SHARED_LIBS AND NOT CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
+     add_custom_command(TARGET LibWeb POST_BUILD
+         COMMAND ${CMAKE_AR} -x $<TARGET_FILE:libweb_bindings_rust>
+         COMMAND ${CMAKE_AR} -x $<TARGET_FILE:libweb_content_blocker_rust>
+--- a/Libraries/LibCompositing/CMakeLists.txt
++++ b/Libraries/LibCompositing/CMakeLists.txt
+@@ -97,7 +97,7 @@
+     target_link_options(LibCompositing PRIVATE LINKER:--exclude-libs=liblibcompositing_rust.a)
+ endif()
+ 
+-if(NOT BUILD_SHARED_LIBS)
++if(NOT BUILD_SHARED_LIBS AND NOT CMAKE_SYSTEM_NAME STREQUAL "AluminOS")
+     add_custom_command(TARGET LibCompositing POST_BUILD
+         COMMAND ${CMAKE_AR} -x $<TARGET_FILE:libcompositing_rust>
+         COMMAND ${CMAKE_AR} -qS $<TARGET_FILE:LibCompositing> *.o
+--- a/Libraries/LibWeb/ContentBlocker/Rust/Cargo.toml
++++ b/Libraries/LibWeb/ContentBlocker/Rust/Cargo.toml
+@@ -4,7 +4,7 @@
+ edition = "2024"
+ 
+ [lib]
+-crate-type = ["staticlib"]
++crate-type = ["staticlib", "rlib"]
+ 
+ # After changing dependencies, regenerate the Flatpak sources:
+ #   python3 Meta/CMake/flatpak/generate-cargo-sources.py
