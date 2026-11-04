@@ -15,6 +15,8 @@ struct aluminos_skia_context {
     VkQueue queue;
     PFN_vkGetInstanceProcAddr instance_proc;
     PFN_vkGetDeviceProcAddr device_proc;
+    uint32_t width,height;
+    VkFormat format;
 };
 VkResult aluminos_nvk_scene_skia_context(struct aluminos_nvk_scene*,struct aluminos_skia_context*);
 int aluminos_skia_qualify(struct aluminos_nvk_scene*);

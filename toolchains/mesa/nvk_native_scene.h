@@ -4,11 +4,7 @@
 #include "nvk_native.h"
 struct aluminos_nvk_scene;
 struct aluminos_nvk_surface;
-struct aluminos_nvk_scene_draw {
-   struct aluminos_nvk_surface *surface;
-   uint32_t x, y, width, height, source_x, source_y;
-   float color[4];
-};
+#include "nvk_native_scene_image.h"
 /* Exclusive owner borrow until destroy; call from a schedulable thread without
  * holding the browser State lock or an interrupt mask. One recording at a time.
  * The session submits a whole frame once, never once per window. Referenced

@@ -1755,11 +1755,45 @@ This resolved the context-creation failure retained in `mind/run.vh13f7Ib`.
 
 `spark-2/run.X5kqQkd3` produced the qualified image, copied to
 `mind:/home/crab/Projects/AluminOS-build/target/nvidia/skia-X5kqQkd3-fat/`.
-Run with that directory as `ALUMINOS_VFIO_ESP` and
-`ALUMINOS_SKIA_BUILD=1 scripts/remote.sh run --target x86_64 --case mesa-nvidia --timeout 180`.
+This is historical probe evidence; the current validator requires the image-sharing
+qualification below, so rebuild rather than running that older image.
 Both cycles in `mind/run.NJpaoC9Y` set `skia_vulkan_verified=true`: Ganesh/Vulkan
 rendered an 80×64 background and rectangle, all 5120 pixels matched, and the
 adapter's live allocated bytes returned to zero after context teardown.
 The subsequent Mesa rendering, controlled-motion and shutdown validators also
 passed. Readback is an explicit test oracle here; this does not yet qualify
 GPU window sharing, Ladybird page rendering, fonts or browser performance.
+
+
+The native compositor now imports a same-device, top-left, single-sample GPU
+image without allocating texture upload storage. A bounded readiness callback
+admits only completed producer work; success alone transfers the owner reference.
+The compositor owns its view/descriptor and releases the producer exactly once
+when the surface retires. Import errors retain caller ownership. Host regressions
+execute production import, release and upload code with Vulkan dispatch mocks,
+covering pending/error readiness, view/descriptor failures, in-flight release
+rejection, forbidden CPU upload and teardown after an unbind failure.
+
+The Skia qualification transitions its surface to shader-read layout and submits
+without `GrSyncCpu::kYes`. One imported image is reused at two positions, with no
+Skia readPixels or intermediate CPU upload. Only final scanout readback is used
+as a diagnostic oracle: 24576 pixel comparisons include the vacated region.
+Skia's default bottom-left origin caused the preserved failure
+`mind/run.Ttx9WMb4`; explicitly creating top-left surfaces fixes it without a copy.
+
+Build `spark-2/run.Ao6qvlH9` and both host-validated cycles of
+`mind/run.TcLykxZF` pass the new import/pixel/owner-reclamation checks, followed by
+the existing native compositor and shutdown checks. Raw evidence is under
+`target/remote-evidence/{spark-2,mind}/` and build transcripts under
+`target/skia-vulkan-research/`. Reproduce using the current build:
+
+```sh
+ALUMINOS_SKIA_BUILD=1 ALUMINOS_MESA_BUILD=1 scripts/remote.sh build --target x86_64 --case mesa-nvidia
+# Transfer the reported FAT directory to Mind, then:
+ALUMINOS_SKIA_BUILD=1 ALUMINOS_VFIO_ESP=/home/crab/Projects/AluminOS-build/target/nvidia/skia-import-Ao6qvlH9-fat scripts/remote.sh run --target x86_64 --case mesa-nvidia --timeout 180
+```
+
+This qualifies GPU image sharing, not Ladybird page integration or frame rate.
+The probe polls readiness with a deadline; production import itself performs
+only one observation. The native queue's existing serialization and the dedicated
+Skia allocator remain work for the browser integration and performance stages.

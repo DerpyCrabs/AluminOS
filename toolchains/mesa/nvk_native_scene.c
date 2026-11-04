@@ -13,6 +13,8 @@ struct aluminos_nvk_surface {
    struct aluminos_nvk_texture texture;
    struct aluminos_nvk_texture_rect *damage;
    VkDescriptorSet set;
+   void *external_owner;
+   void (*external_release)(void *);
    bool uploaded; /* once per recording: staging cannot be overwritten twice */
 };
 struct aluminos_nvk_scene {
@@ -38,6 +40,15 @@ VkResult aluminos_nvk_scene_budget(struct aluminos_nvk_scene *s, uint64_t *total
    return aluminos_nvk_owner_callbacks()->sysmem_budget(s->owner, total, available);
 }
 
+static void destroy_surface(struct aluminos_nvk_scene *s, struct aluminos_nvk_surface *p)
+{
+   if (p->external_release) {
+      VK(s)->DestroyImageView(s->device,p->texture.view,NULL);
+      p->external_release(p->external_owner);
+   } else aluminos_nvk_texture_destroy(s->device,&p->texture);
+   free(p->damage);free(p);
+}
+
 void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
 {
    if (!s) return;
@@ -55,8 +66,7 @@ void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
          struct aluminos_nvk_surface *surface = s->surfaces;
          s->surfaces = surface->next;
          aluminos_nvk_compositor_unbind(s->device, &s->compositor, surface->set);
-         aluminos_nvk_texture_destroy(s->device, &surface->texture);
-         free(surface->damage); free(surface);
+         destroy_surface(s,surface);
       }
       aluminos_nvk_compositor_destroy(s->device, &s->compositor);
       nvk_DestroyDevice(s->device, NULL);
@@ -151,6 +161,35 @@ VkResult aluminos_nvk_scene_surface(struct aluminos_nvk_scene *s, uint32_t width
    return VK_SUCCESS;
 }
 
+VkResult aluminos_nvk_scene_import(struct aluminos_nvk_scene *s,
+   const struct aluminos_nvk_published_image *image, struct aluminos_nvk_surface **out)
+{
+   if (!out) return VK_ERROR_UNKNOWN;
+   *out=NULL;
+   if (!s || s->failed || s->recording || s->pending) return VK_ERROR_UNKNOWN;
+   if (!image || !image->image || !image->owner || !image->poll_ready || !image->release ||
+       !image->width || !image->height || image->width>8192 || image->height>8192 ||
+       (image->format!=VK_FORMAT_R8G8B8A8_UNORM && image->format!=VK_FORMAT_B8G8R8A8_UNORM)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   VkResult result=image->poll_ready(image->owner);
+   if (result!=VK_SUCCESS) return result;
+   struct aluminos_nvk_surface *p=calloc(1,sizeof(*p));
+   if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   p->texture.image=image->image;p->texture.width=image->width;p->texture.height=image->height;
+   p->texture.layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   VkImageViewCreateInfo view={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image=image->image,.viewType=VK_IMAGE_VIEW_TYPE_2D,.format=image->format,
+      .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+   result=VK(s)->CreateImageView(s->device,&view,NULL,&p->texture.view);
+   if (result==VK_SUCCESS) result=aluminos_nvk_compositor_bind(s->device,&s->compositor,&p->texture,&p->set);
+   if (result!=VK_SUCCESS) {
+      if (p->texture.view) VK(s)->DestroyImageView(s->device,p->texture.view,NULL);
+      free(p);return result;
+   }
+   p->external_owner=image->owner;p->external_release=image->release;
+   p->next=s->surfaces;s->surfaces=p;*out=p;
+   return VK_SUCCESS;
+}
+
 static bool owned(struct aluminos_nvk_scene *s, struct aluminos_nvk_surface *p)
 {
    for (struct aluminos_nvk_surface *q = s->surfaces; q; q = q->next) if (p == q) return true;
@@ -168,7 +207,7 @@ VkResult aluminos_nvk_scene_release(struct aluminos_nvk_scene *s, struct alumino
    VkResult result = aluminos_nvk_compositor_unbind(s->device, &s->compositor, p->set);
    if (result != VK_SUCCESS) { s->failed = true; return result; }
    *link = p->next;
-   aluminos_nvk_texture_destroy(s->device, &p->texture); free(p->damage); free(p);
+   destroy_surface(s,p);
    return VK_SUCCESS;
 }
 
@@ -176,7 +215,7 @@ VkResult aluminos_nvk_scene_upload(struct aluminos_nvk_scene *s, struct aluminos
    const void *pixels, size_t bytes, size_t stride, uint64_t *copied)
 {
    *copied = 0;
-   if (!s->recording || s->failed || !owned(s, p) || p->uploaded) return VK_ERROR_UNKNOWN;
+   if (!s->recording || s->failed || !owned(s, p) || p->uploaded || p->external_release) return VK_ERROR_UNKNOWN;
    uint32_t w = p->texture.width, h = p->texture.height, count = 0;
    if (!pixels || stride < (size_t)w * 4 || stride > SIZE_MAX / h || bytes < (h - 1) * stride + (size_t)w * 4)
       return VK_ERROR_UNKNOWN;
@@ -337,5 +376,9 @@ VkResult aluminos_nvk_scene_skia_context(struct aluminos_nvk_scene *s, struct al
    if(result!=VK_SUCCESS || count!=1) return VK_ERROR_INITIALIZATION_FAILED;
    *out=(struct aluminos_skia_context){s->instance,physical,s->device,s->queue,aluminos_nvk_instance_proc,
       (PFN_vkGetDeviceProcAddr)nvk_GetInstanceProcAddr(s->instance,"vkGetDeviceProcAddr")};
+   out->width=s->compositor.width;out->height=s->compositor.height;
+   struct aluminos_nvk_scanout_info mode;
+   if (aluminos_nvk_present_info(s->device,&mode)!=VK_SUCCESS) return VK_ERROR_INITIALIZATION_FAILED;
+   out->format=mode.format;
    return out->device_proc ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }
