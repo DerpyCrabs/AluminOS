@@ -1,0 +1,163 @@
+--- a/Libraries/LibGC/BlockAllocator.cpp
++++ b/Libraries/LibGC/BlockAllocator.cpp
+@@ -32,6 +32,10 @@
+ #    include <unistd.h>
+ #endif
+ 
++#if defined(AK_OS_ALUMINOS)
++#    include <aluminos/runtime-v1.h>
++#endif
++
+ extern "C" {
+ GC_API FlatPtr js_heap_region_base = 0;
+ }
+@@ -59,6 +63,11 @@
+     HeapRegion()
+     {
+         static_assert(sizeof(FlatPtr) >= sizeof(u64));
++#if defined(AK_OS_ALUMINOS)
++        void* reservation = nullptr;
++        VERIFY(aluminos_libc_v1_AnonReserve(size, size, &reservation) == 0);
++        auto aligned_start = reinterpret_cast<FlatPtr>(reservation);
++#else
+         Checked<size_t> reservation_size = size;
+         reservation_size += size;
+         VERIFY(!reservation_size.has_overflow());
+@@ -82,6 +91,7 @@
+         (void)tail_size;
+ #endif
+ 
++#endif
+         m_base = reinterpret_cast<u8*>(aligned_start);
+         VERIFY(reinterpret_cast<FlatPtr>(m_base) % size == 0);
+         publish_base(reinterpret_cast<FlatPtr>(m_base));
+@@ -169,7 +179,11 @@
+         VERIFY(m_next_chunk_offset >= FIRST_CHUNK_OFFSET);
+         VERIFY(m_next_chunk_offset <= LAST_CHUNK_OFFSET);
+         auto* chunk = m_base + m_next_chunk_offset;
++#if !defined(AK_OS_ALUMINOS)
+         MUST(Core::System::commit_memory(chunk, CHUNK_SIZE, Core::System::MemoryTag::GarbageCollector));
++#endif
++        // AluminOS commits individual blocks when handed to the allocator;
++        // unused slots consume VA only and need no speculative physical pages.
+         m_next_chunk_offset += CHUNK_SIZE;
+         return chunk;
+     }
+@@ -189,7 +203,9 @@
+ 
+ static void madvise_block_for_decommit(void* block)
+ {
+-#if defined(AK_OS_WINDOWS)
++#if defined(AK_OS_ALUMINOS)
++    VERIFY(aluminos_libc_v1_AnonDecommit(block, HeapBlock::BLOCK_SIZE) == 0);
++#elif defined(AK_OS_WINDOWS)
+     // NB: DiscardVirtualMemory() validates its range with VirtualQuery(), which makes the kernel check every page in
+     //     the run of identical pages that starts at the block. All chunks are committed back to back in one
+     //     reservation, so that run is the whole committed heap. MEM_RESET drops the contents without that walk, and
+@@ -486,7 +502,10 @@
+ 
+     ASAN_UNPOISON_MEMORY_REGION(block, HeapBlock::BLOCK_SIZE);
+     LSAN_REGISTER_ROOT_REGION(block, HeapBlock::BLOCK_SIZE);
+-#if defined(MADV_FREE_REUSE) && defined(MADV_FREE_REUSABLE)
++#if defined(AK_OS_ALUMINOS)
++    if (needs_madvise_reuse)
++        VERIFY(aluminos_libc_v1_AnonCommit(block, HeapBlock::BLOCK_SIZE) == 0);
++#elif defined(MADV_FREE_REUSE) && defined(MADV_FREE_REUSABLE)
+     if (needs_madvise_reuse) {
+         if (madvise(block, HeapBlock::BLOCK_SIZE, MADV_FREE_REUSE) < 0) {
+             perror("madvise(MADV_FREE_REUSE)");
+--- a/Libraries/LibCore/System.cpp
++++ b/Libraries/LibCore/System.cpp
+@@ -1,3 +1,7 @@
++#if defined(__aluminos__)
++#    include <aluminos/runtime-v1.h>
++#    include <aluminos/native.h>
++#endif
+ /*
+  * Copyright (c) 2021-2022, Andreas Kling <andreas@ladybird.org>
+  * Copyright (c) 2021-2022, Kenneth Myhra <kennethmyhra@serenityos.org>
+@@ -162,7 +166,13 @@
+ 
+ ErrorOr<void*> reserve_address_space(size_t size, MemoryTag tag)
+ {
+-#ifdef AK_OS_MACOS
++#if defined(AK_OS_ALUMINOS)
++    (void)tag;
++    void* address = nullptr;
++    if (auto error = aluminos_libc_v1_AnonReserve(size, 4096, &address))
++        return Error::from_errno(error);
++    return address;
++#elif defined(AK_OS_MACOS)
+     // On macOS, reserving address space that may later become accessible costs time in proportion to its size, while
+     // a reservation that can never become accessible costs nothing. Committing memory maps over the reservation, which
+     // replaces its protections, so the reservation itself never needs to become accessible.
+@@ -195,10 +205,18 @@
+ 
+ ErrorOr<void> commit_memory(void* address, size_t size, MemoryTag tag)
+ {
++#if defined(AK_OS_ALUMINOS)
++    (void)tag;
++    if (size == 0) return {};
++    if (auto error = aluminos_libc_v1_AnonCommit(address, size))
++        return Error::from_errno(error);
++    return {};
++#else
+     auto* ptr = ::mmap(address, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, mmap_anonymous_fd(tag), 0);
+     if (ptr == MAP_FAILED)
+         return Error::from_syscall("mmap"sv, errno);
+     return {};
++#endif
+ }
+ 
+ ErrorOr<void> protect_memory_readonly(void* address, size_t size)
+@@ -212,6 +230,13 @@
+ 
+ ErrorOr<void> decommit_memory(void* address, size_t size, MemoryTag tag)
+ {
++#if defined(AK_OS_ALUMINOS)
++    (void)tag;
++    if (size == 0) return {};
++    if (auto error = aluminos_libc_v1_AnonDecommit(address, size))
++        return Error::from_errno(error);
++    return {};
++#else
+     if (size == 0)
+         return {};
+ 
+@@ -224,6 +249,7 @@
+         return Error::from_syscall("mmap"sv, errno);
+     VERIFY(ptr == address);
+     return {};
++#endif
+ }
+ 
+ ErrorOr<void> map_shared_memory_fixed(void* address, size_t size, int fd)
+@@ -237,9 +263,16 @@
+ 
+ ErrorOr<void> release_address_space(void* address, size_t size)
+ {
++#if defined(AK_OS_ALUMINOS)
++    if (size == 0) return {};
++    if (auto error = aluminos_libc_v1_AnonRelease(address, size))
++        return Error::from_errno(error);
++    return {};
++#else
+     if (::munmap(address, size) < 0)
+         return Error::from_syscall("munmap"sv, errno);
+     return {};
++#endif
+ }
+ 
+ ErrorOr<int> anon_create([[maybe_unused]] size_t size, [[maybe_unused]] int options, [[maybe_unused]] AllowSealing allow_sealing)
+@@ -880,7 +913,10 @@
+ ErrorOr<ByteString> current_executable_path()
+ {
+     char path[4096] = {};
+-#if defined(AK_OS_LINUX) || defined(AK_OS_ANDROID)
++#if defined(AK_OS_ALUMINOS)
++    if (int error = aluminos_libc_executable_path(path, sizeof(path)); error != 0)
++        return Error::from_errno(error);
++#elif defined(AK_OS_LINUX) || defined(AK_OS_ANDROID)
+     auto ret = ::readlink("/proc/self/exe", path, sizeof(path) - 1);
+     // Ignore error if it wasn't a symlink
+     if (ret == -1 && errno != EINVAL)

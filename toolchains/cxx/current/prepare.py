@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Prepare the current Ladybird port separately from the accepted browser SDK."""
+import argparse
+import hashlib
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tarfile
+import tempfile
+
+
+def prepare(work):
+    if socket.gethostname().split('.')[0] != 'spark-a862':
+        raise RuntimeError('Prepare and build on Spark 2')
+    recipe = Path(__file__).resolve().parent
+    work.mkdir(parents=True, exist_ok=True)
+    for lock in ('source.lock', 'dependencies.lock'):
+        for line in (recipe / lock).read_text().splitlines():
+            if not line or line.startswith('#'):
+                continue
+            digest, filename, url = line.split()
+            archive = work / filename
+            if not archive.exists():
+                partial = archive.with_suffix(archive.suffix + '.partial')
+                subprocess.run(['curl', '-fL', '--retry', '2', '--connect-timeout', '15',
+                                '--max-time', '300', url, '-o', str(partial)], check=True)
+                partial.rename(archive)
+            with archive.open('rb') as stream:
+                if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+                    raise ValueError('Source hash mismatch: ' + filename)
+            destination = work / filename.removesuffix('.tar.gz')
+            marker = destination / '.aluminos-source-sha256'
+            if destination.exists():
+                if not marker.exists() or marker.read_text().strip() != digest:
+                    raise ValueError('Untracked or different source tree: ' + str(destination))
+                continue
+            with tempfile.TemporaryDirectory(dir=work) as tmp:
+                root = Path(tmp)
+                with tarfile.open(archive) as tar:
+                    prefix = tar.getmembers()[0].name.split('/')[0] + '/'
+                    if filename == 'llvm-libc.tar.gz':
+                        prefix += 'libc/'
+                    for member in tar.getmembers():
+                        if member.name.startswith(prefix):
+                            member.name = member.name[len(prefix):]
+                            if member.name:
+                                tar.extract(member, root, filter='data')
+                (root / '.aluminos-source-sha256').write_text(digest + '\n')
+                shutil.move(str(root), destination)
+    tree = work / 'ladybird'
+    for name in ('platform.patch', 'rust-engine.patch', 'gc-memory.patch'):
+        patch = recipe / name
+        command = ['patch', '--batch', '--force', '--fuzz=0', '-p1', '-i', str(patch)]
+        if subprocess.run(command + ['--dry-run', '--reverse'], cwd=tree, capture_output=True).returncode:
+            subprocess.run(command + ['--dry-run', '--forward'], cwd=tree, check=True)
+            subprocess.run(command + ['--forward'], cwd=tree, check=True)
+    return tree
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--work', required=True, type=Path)
+    print(prepare(parser.parse_args().work))

@@ -1,11 +1,14 @@
 #include <aluminos/native.h>
 #include <aluminos/runtime-v1.h>
 #include <mlibc/all-sysdeps.hpp>
+#include <mlibc/allocator.hpp>
 #include <mlibc/tcb.hpp>
 #include <mlibc/thread.hpp>
 #include <fcntl.h>
 #include <errno.h>
 #include <stdarg.h>
+#include <pthread.h>
+#include <sys/stat.h>
 
 static_assert(static_cast<int>(mlibc::fsfd_target::none) == 0);
 static_assert(static_cast<int>(mlibc::fsfd_target::path) == 1);
@@ -119,4 +122,31 @@ extern "C" void aluminos_libc_thread_enter_v1(void *entry, void *argument, void 
     __atomic_fetch_or(&tcb->cancelBits, tcbCancelEnableBit, __ATOMIC_RELAXED);
     tcb->invokeThreadFunc(entry, argument);
     mlibc::thread_exit(tcb->returnValue);
+}
+
+extern "C" size_t aluminos_libc_allocation_size(void const* pointer) {
+    return pointer ? getAllocator().get_size(const_cast<void*>(pointer)) : 0;
+}
+
+extern "C" int aluminos_libc_thread_create(size_t stack, void *(*entry)(void *), void *argument, void **output) {
+    if (!entry || !output) return EINVAL;
+    pthread_attr_t attributes;
+    int status = pthread_attr_init(&attributes);
+    if (status) return status;
+    if (stack < PTHREAD_STACK_MIN) stack = PTHREAD_STACK_MIN;
+    status = pthread_attr_setstacksize(&attributes, stack);
+    pthread_t thread;
+    if (!status) status = pthread_create(&thread, &attributes, entry, argument);
+    pthread_attr_destroy(&attributes);
+    if (!status) *output = thread;
+    return status;
+}
+
+extern "C" int aluminos_libc_file_size(int descriptor, uint64_t *output) {
+    if (!output) return EINVAL;
+    struct stat status;
+    if (fstat(descriptor, &status) != 0) return errno;
+    if (status.st_size < 0) return EOVERFLOW;
+    *output = static_cast<uint64_t>(status.st_size);
+    return 0;
 }

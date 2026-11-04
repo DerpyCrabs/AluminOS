@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Build current Ladybird Rust crates with the isolated AluminOS standard library."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import time
+
+TOOLCHAIN = "nightly-2026-10-26"
+
+def build(args):
+    if socket.gethostname().split(".")[0] != "spark-a862":
+        raise RuntimeError("Build on Spark 2")
+    recipe = Path(__file__).resolve().parent
+    root = recipe.parents[2]
+    source, sdk, work = (p.resolve() for p in (args.source, args.sdk, args.work))
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", args.package):
+        raise ValueError("Invalid crate name")
+    expected = (recipe / "source.lock").read_text().split()[0]
+    if (source / ".aluminos-source-sha256").read_text().strip() != expected:
+        raise ValueError("Use the source tree from current/prepare.py")
+    rustup = Path.home() / ".cargo/bin/rustup"
+    rustc = Path(subprocess.check_output([rustup, "which", "--toolchain", TOOLCHAIN, "rustc"], text=True).strip())
+    original = rustc.parent.parent
+    digest = hashlib.sha256()
+    for path in sorted((recipe / "rust-platform").glob("*")):
+        if path.is_file():
+            digest.update(path.name.encode()); digest.update(path.read_bytes())
+    target = json.loads((root / "arch/x86_64/x86_64-unknown-none.json").read_text())
+    target.update(os="aluminos", **{"has-thread-local": True})
+    target_bytes = (json.dumps(target, sort_keys=True, indent=2) + "\n").encode()
+    digest.update(target_bytes)
+    digest.update(subprocess.check_output([rustc, "-vV"]))
+    directory = work / digest.hexdigest()[:20]
+    directory.mkdir(parents=True, exist_ok=True)
+    sysroot = directory / "sysroot"
+    if not (sysroot / ".ready").exists():
+        staging = directory / ("sysroot-" + str(os.getpid()))
+        lib = staging / "lib"; lib.mkdir(parents=True)
+        for entry in (original / "lib").iterdir():
+            if entry.name != "rustlib": (lib / entry.name).symlink_to(entry)
+        rustlib = lib / "rustlib"; rustlib.mkdir()
+        for entry in (original / "lib/rustlib").iterdir():
+            if entry.name != "src": (rustlib / entry.name).symlink_to(entry)
+        library = rustlib / "src/rust/library"
+        shutil.copytree(original / "lib/rustlib/src/rust/library", library)
+        subprocess.run(["python3", recipe / "rust-platform/apply.py", library], check=True)
+        (staging / ".ready").write_text(digest.hexdigest() + "\n")
+        staging.rename(sysroot)
+    wrapper = directory / "rustc"
+    wrapper.write_text("#!/bin/sh\nexec " + shlex.quote(str(rustc)) + " --sysroot " + shlex.quote(str(sysroot)) + ' "$@"\n')
+    wrapper.chmod(0o755)
+    spec = directory / "x86_64-aluminos.json"; spec.write_bytes(target_bytes)
+    llvm = sdk / "host/usr/lib/llvm-19/bin"
+    flags = f"--target=x86_64-unknown-aluminos --sysroot={sdk}/sysroots/x86_64 -D__aluminos__=1 -mno-red-zone -mcmodel=kernel -fno-pic -fno-pie -ftls-model=local-exec"
+    env = dict(os.environ, LADYBIRD_LINKS_AK="1", RUSTUP_TOOLCHAIN=TOOLCHAIN,
+        CARGO_TARGET_X86_64_ALUMINOS_RUSTFLAGS='--cfg getrandom_backend="custom"',
+        RUSTC=str(wrapper), CARGO_TARGET_DIR=str(directory / "target"),
+        CC_x86_64_aluminos=str(llvm / "clang"), CXX_x86_64_aluminos=str(llvm / "clang++"),
+        CFLAGS_x86_64_aluminos=flags, CXXFLAGS_x86_64_aluminos=flags + f" -nostdinc++ -isystem {sdk}/sysroots/x86_64/usr/include/c++/v1",
+        AR_x86_64_aluminos=str(llvm / "llvm-ar"), LD_LIBRARY_PATH=str(sdk / "host/usr/lib/aarch64-linux-gnu"))
+    command = [str(Path.home() / ".cargo/bin/cargo"), "build", "--locked", "--release", "--lib", "-p", args.package,
+        "--no-default-features", "-Zbuild-std=std,panic_abort", "-Zbuild-std-features=", "-Zjson-target-spec", "--target", str(spec)]
+    if args.features: command += ["--features", args.features]
+    log = directory / f"{args.package}-{time.time_ns()}.log"
+    with log.open("w") as output:
+        result = subprocess.run(command, cwd=source, env=env, stdout=output, stderr=subprocess.STDOUT)
+    print(json.dumps({"exit_code": result.returncode, "log": str(log), "target": str(directory / "target"), "runtime_fingerprint": digest.hexdigest()}), flush=True)
+    return result.returncode
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    for name in ("source", "sdk", "work"): parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--package", required=True)
+    parser.add_argument("--features", default="")
+    raise SystemExit(build(parser.parse_args()))

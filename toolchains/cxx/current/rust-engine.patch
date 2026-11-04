@@ -1,0 +1,173 @@
+--- a/Libraries/LibJS/Rust/src/lib.rs
++++ b/Libraries/LibJS/Rust/src/lib.rs
+@@ -108,7 +108,7 @@
+ pub mod console;
+ #[cfg(not(test))]
+ pub mod console_log_level;
+-#[cfg(not(test))]
++#[cfg(all(not(test), not(target_os = "aluminos")))]
+ pub mod contrib;
+ #[cfg(not(test))]
+ pub mod debugger;
+@@ -170,7 +170,7 @@
+ pub mod unicode;
+ #[cfg(not(test))]
+ pub mod utf16;
+-#[cfg(not(test))]
++#[cfg(all(not(test), not(target_os = "aluminos")))]
+ pub mod utilities;
+ 
+ #[cfg(test)]
+@@ -186,3 +186,6 @@
+ mod layout_static_assertions {
+     include!(concat!(env!("OUT_DIR"), "/layout_static_assertions.rs"));
+ }
++
++#[cfg(target_os = "aluminos")]
++mod aluminos;
+--- /dev/null
++++ b/Libraries/LibJS/Rust/src/aluminos.rs
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: MIT
++unsafe extern "C" {
++    fn aluminos_libc_v1_GetEntropy(buffer: *mut u8, length: usize) -> i32;
++}
++#[unsafe(no_mangle)]
++unsafe fn __getrandom_v03_custom(mut destination: *mut u8, mut length: usize) -> Result<(), getrandom::Error> {
++    while length != 0 {
++        let count=length.min(256);
++        let status=unsafe { aluminos_libc_v1_GetEntropy(destination, count) };
++        if status != 0 { return Err(getrandom::Error::new_custom(status.try_into().unwrap_or(u16::MAX))); }
++        destination=unsafe { destination.add(count) };
++        length-=count;
++    }
++    Ok(())
++}
+--- a/Libraries/LibJS/Rust/src/gc/shared_memory.rs
++++ b/Libraries/LibJS/Rust/src/gc/shared_memory.rs
+@@ -55,6 +55,8 @@
+ }
+ 
+ pub fn raw_descriptor(shared_memory: BorrowedSharedMemory<'_>) -> c_int {
++    #[cfg(target_os = "aluminos")]
++    { shared_memory.0 }
+     #[cfg(unix)]
+     {
+         std::os::fd::AsRawFd::as_raw_fd(&shared_memory)
+@@ -66,6 +68,8 @@
+ }
+ 
+ pub fn into_raw_descriptor(shared_memory: OwnedSharedMemory) -> c_int {
++    #[cfg(target_os = "aluminos")]
++    { core::mem::ManuallyDrop::new(shared_memory).0 }
+     #[cfg(unix)]
+     {
+         std::os::fd::IntoRawFd::into_raw_fd(shared_memory)
+@@ -80,6 +84,8 @@
+ ///
+ /// `descriptor` must be open, and owned by nothing else.
+ pub unsafe fn owned_from_raw_descriptor(descriptor: c_int) -> OwnedSharedMemory {
++    #[cfg(target_os = "aluminos")]
++    { OwnedSharedMemory(descriptor) }
+     #[cfg(unix)]
+     {
+         // SAFETY: As the caller guarantees.
+@@ -96,6 +102,8 @@
+ ///
+ /// `descriptor` must stay open for `'descriptor`.
+ pub unsafe fn borrowed_from_raw_descriptor<'descriptor>(descriptor: c_int) -> BorrowedSharedMemory<'descriptor> {
++    #[cfg(target_os = "aluminos")]
++    { BorrowedSharedMemory(descriptor, core::marker::PhantomData) }
+     #[cfg(unix)]
+     {
+         // SAFETY: As the caller guarantees.
+@@ -141,3 +149,39 @@
+         unsafe { capi::gc_shared_memory_view_outside_cage_destroy(self.view.as_ptr()) };
+     }
+ }
++
++#[cfg(target_os = "aluminos")]
++pub struct OwnedSharedMemory(c_int);
++#[cfg(target_os = "aluminos")]
++#[derive(Clone, Copy)]
++pub struct BorrowedSharedMemory<'a>(c_int, core::marker::PhantomData<&'a OwnedSharedMemory>);
++#[cfg(target_os = "aluminos")]
++impl AsSharedMemory for OwnedSharedMemory {
++    fn as_shared_memory(&self) -> BorrowedSharedMemory<'_> { BorrowedSharedMemory(self.0, core::marker::PhantomData) }
++}
++#[cfg(target_os = "aluminos")]
++impl AsSharedMemory for BorrowedSharedMemory<'_> {
++    fn as_shared_memory(&self) -> BorrowedSharedMemory<'_> { *self }
++}
++#[cfg(target_os = "aluminos")]
++impl Drop for OwnedSharedMemory {
++    fn drop(&mut self) {
++        unsafe extern "C" { fn close(fd:c_int)->c_int; }
++        // Like OwnedFd, release once; retrying close could release a reused handle.
++        unsafe { close(self.0); }
++    }
++}
++
++#[cfg(target_os = "aluminos")]
++impl BorrowedSharedMemory<'_> {
++    pub fn try_clone_to_owned(&self) -> std::io::Result<OwnedSharedMemory> {
++        unsafe extern "C" { fn dup(fd:c_int)->c_int; }
++        let descriptor=unsafe { dup(self.0) };
++        if descriptor<0 { Err(std::io::Error::last_os_error()) } else { Ok(OwnedSharedMemory(descriptor)) }
++    }
++    pub fn has_at_least(&self, size:usize) -> bool {
++        unsafe extern "C" { fn aluminos_libc_file_size(fd:c_int, output:*mut u64)->c_int; }
++        let mut length=0;
++        unsafe { aluminos_libc_file_size(self.0,&mut length)==0 && length>=size as u64 }
++    }
++}
+--- a/Libraries/LibJS/Rust/src/runtime/array_buffer.rs
++++ b/Libraries/LibJS/Rust/src/runtime/array_buffer.rs
+@@ -332,6 +332,7 @@
+ /// Whether the shared memory object has at least `size` bytes, as accessing a mapping beyond the end of its object
+ /// raises SIGBUS. A Windows section is not a file, so it has no size to ask for, but MapViewOfFile() refuses a view
+ /// that extends past its end.
++#[cfg(not(target_os = "aluminos"))]
+ fn shared_memory_object_has_at_least(shared_memory: &std::fs::File, size: usize) -> bool {
+     #[cfg(unix)]
+     {
+@@ -360,6 +361,7 @@
+ 
+     /// The first `size` bytes of a shared memory object that another agent made and `object_id` names. The store keeps
+     /// a duplicate of the descriptor. Fails if `size` is 0 or the object is smaller than that.
++    #[cfg(not(target_os = "aluminos"))]
+     pub fn adopt(shared_memory: BorrowedSharedMemory<'_>, size: usize, object_id: u64) -> Result<Self, OutOfMemory> {
+         let shared_memory = std::fs::File::from(shared_memory.try_clone_to_owned().map_err(|_| OutOfMemory)?);
+         if !shared_memory_object_has_at_least(&shared_memory, size) {
+@@ -371,6 +373,14 @@
+             object_id,
+             mapping,
+         })
++    }
++
++    #[cfg(target_os = "aluminos")]
++    pub fn adopt(shared_memory: BorrowedSharedMemory<'_>, size:usize, object_id:u64) -> Result<Self,OutOfMemory> {
++        let shared_memory=shared_memory.try_clone_to_owned().map_err(|_|OutOfMemory)?;
++        if size==0 || !shared_memory.as_shared_memory().has_at_least(size) { return Err(OutOfMemory); }
++        let mapping=SharedMemoryMapping::map(shared_memory.as_shared_memory(),size)?;
++        Ok(Self { shared_memory,object_id,mapping })
+     }
+ 
+     pub fn shared_memory(&self) -> BorrowedSharedMemory<'_> {
+--- a/Libraries/LibJS/Rust/src/standard_output.rs
++++ b/Libraries/LibJS/Rust/src/standard_output.rs
+@@ -103,6 +103,14 @@
+ }
+ 
+ impl Write for UnbufferedWriter {
++    #[cfg(target_os = "aluminos")]
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        unsafe extern "C" { fn write(fd:i32, buffer:*const u8, length:usize)->isize; }
++        let fd=match self.stream { StandardStream::Output=>1, StandardStream::Error=>2 };
++        let result=unsafe { write(fd,bytes.as_ptr(),bytes.len()) };
++        usize::try_from(result).map_err(|_| io::Error::last_os_error())
++    }
++
+     #[cfg(unix)]
+     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+         let file_descriptor = match self.stream {

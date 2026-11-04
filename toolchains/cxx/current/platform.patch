@@ -1,0 +1,166 @@
+--- a/AK/Platform.h
++++ b/AK/Platform.h
+@@ -77,6 +77,10 @@
+ #    define AK_LIBC_GLIBC_PREREQ(maj, min) __GLIBC_PREREQ((maj), (min))
+ #else
+ #    define AK_LIBC_GLIBC_PREREQ(maj, min) 0
++#endif
++
++#if defined(__aluminos__)
++#    define AK_OS_ALUMINOS
+ #endif
+ 
+ #if defined(__serenity__)
+--- a/AK/ThreadID.cpp
++++ b/AK/ThreadID.cpp
+@@ -20,7 +20,9 @@
+ 
+ static u64 query_current_thread_id()
+ {
+-#if defined(AK_OS_LINUX)
++#if defined(AK_OS_ALUMINOS)
++    return reinterpret_cast<FlatPtr>(pthread_self());
++#elif defined(AK_OS_LINUX)
+     return static_cast<u64>(gettid());
+ #elif defined(AK_OS_WINDOWS)
+     return GetCurrentThreadId();
+--- a/AK/StackInfo.cpp
++++ b/AK/StackInfo.cpp
+@@ -10,7 +10,9 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
+-#ifdef AK_OS_SERENITY
++#if defined(AK_OS_ALUMINOS)
++#    include <aluminos/native.h>
++#elif defined(AK_OS_SERENITY)
+ #    include <serenity.h>
+ #elif defined(AK_OS_LINUX) || defined(AK_LIBC_GLIBC) || defined(AK_OS_MACOS) || defined(AK_OS_IOS) || defined(AK_OS_NETBSD) || defined(AK_OS_SOLARIS) || defined(AK_OS_HAIKU)
+ #    include <pthread.h>
+@@ -41,7 +43,11 @@
+         return;
+     }
+ 
+-#ifdef AK_OS_SERENITY
++#if defined(AK_OS_ALUMINOS)
++    void* base = nullptr;
++    VERIFY(aluminos_libc_stack_bounds(&base, &m_size) == 0);
++    m_base = reinterpret_cast<FlatPtr>(base);
++#elif defined(AK_OS_SERENITY)
+     if (get_stack_bounds(&m_base, &m_size) < 0) {
+         perror("get_stack_bounds");
+         VERIFY_NOT_REACHED();
+--- a/AK/Random.cpp
++++ b/AK/Random.cpp
+@@ -10,7 +10,9 @@
+ #include <AK/Random.h>
+ #include <AK/String.h>
+ 
+-#if defined(AK_OS_LINUX)
++#if defined(AK_OS_ALUMINOS)
++#    include <unistd.h>
++#elif defined(AK_OS_LINUX)
+ #    include <sys/random.h>
+ #endif
+ 
+@@ -22,7 +24,16 @@
+ {
+     // We shouldn't use OpenSSL's RAND_bytes function here, because we want to avoid adding dependencies to AK.
+     // Therefore, we will use the best platform-specific CSPRNG.
+-#if defined(AK_OS_SERENITY) || defined(AK_OS_ANDROID) || defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU) || AK_LIBC_GLIBC_PREREQ(2, 36)
++#if defined(AK_OS_ALUMINOS)
++    auto* out = static_cast<unsigned char*>(buf);
++    while (size > 0) {
++        auto chunk = min(size, size_t { 256 });
++        if (getentropy(out, chunk) != 0)
++            return Error::from_errno(errno);
++        out += chunk;
++        size -= chunk;
++    }
++#elif defined(AK_OS_SERENITY) || defined(AK_OS_ANDROID) || defined(AK_OS_BSD_GENERIC) || defined(AK_OS_HAIKU) || AK_LIBC_GLIBC_PREREQ(2, 36)
+     // This target also covers MacOS and iOS and they both seem to support arc4random_buf
+     arc4random_buf(buf, size);
+ #elif defined(AK_OS_LINUX)
+--- a/AK/kmalloc.cpp
++++ b/AK/kmalloc.cpp
+@@ -8,12 +8,12 @@
+ #include <AK/Platform.h>
+ #include <AK/kmalloc.h>
+ 
+-#if __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__) || defined(HAS_THREAD_SANITIZER)
++#if defined(AK_OS_ALUMINOS) || __has_feature(address_sanitizer) || defined(__SANITIZE_ADDRESS__) || defined(HAS_THREAD_SANITIZER)
+ // LeakSanitizer does not reliably trace references stored in mimalloc-managed
+ // AK containers, and ThreadSanitizer cannot see memory being freed on one thread
+ // and reused on another inside mimalloc, so sanitizer builds fall back to the
+ // system allocator.
+-#    define AK_USE_SYSTEM_ALLOCATOR_INSTRUMENTED 1
++#    define AK_USE_SYSTEM_ALLOCATOR 1
+ #else
+ #    include <mimalloc.h>
+ #    ifdef AK_OS_MACOS
+@@ -21,9 +21,11 @@
+ #    endif
+ #endif
+ 
+-#ifdef AK_USE_SYSTEM_ALLOCATOR_INSTRUMENTED
++#ifdef AK_USE_SYSTEM_ALLOCATOR
+ 
+-#    ifdef AK_OS_MACOS
++#    if defined(AK_OS_ALUMINOS)
++#        include <aluminos/native.h>
++#    elif defined(AK_OS_MACOS)
+ #        include <malloc/malloc.h>
+ #    else
+ #        include <malloc.h>
+@@ -69,7 +71,9 @@
+ 
+ size_t ak_kmalloc_usable_size(void const* ptr)
+ {
+-#    ifdef AK_OS_MACOS
++#    if defined(AK_OS_ALUMINOS)
++    return aluminos_libc_allocation_size(ptr);
++#    elif defined(AK_OS_MACOS)
+     return malloc_size(ptr);
+ #    else
+     return malloc_usable_size(const_cast<void*>(ptr));
+--- a/Libraries/LibCore/StatsLog.cpp
++++ b/Libraries/LibCore/StatsLog.cpp
+@@ -14,7 +14,7 @@
+ #include <LibCore/System.h>
+ #include <LibCore/Timer.h>
+ 
+-#if !__has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__) && !defined(HAS_THREAD_SANITIZER)
++#if !defined(AK_OS_ALUMINOS) && !__has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__) && !defined(HAS_THREAD_SANITIZER)
+ #    include <mimalloc.h>
+ #endif
+ 
+@@ -88,7 +88,7 @@
+ void StatsLog::sample()
+ {
+     JsonObject values;
+-#if !__has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__) && !defined(HAS_THREAD_SANITIZER)
++#if !defined(AK_OS_ALUMINOS) && !__has_feature(address_sanitizer) && !defined(__SANITIZE_ADDRESS__) && !defined(HAS_THREAD_SANITIZER)
+     size_t current_rss = 0, peak_rss = 0, current_commit = 0, peak_commit = 0;
+     mi_process_info(nullptr, nullptr, nullptr, &current_rss, &peak_rss, &current_commit, &peak_commit, nullptr);
+     values.set("mimalloc.current_rss_bytes"sv, current_rss);
+--- a/Libraries/LibCore/AnonymousBuffer.cpp
++++ b/Libraries/LibCore/AnonymousBuffer.cpp
+@@ -124,6 +124,10 @@
+ {
+     if (!is_valid() || size() == 0)
+         return;
++#if defined(AK_OS_ALUMINOS)
++    // The native mapping eagerly supplies resident backing; no fault-in hint is needed.
++    return;
++#else
+     auto* data = const_cast<void*>(m_impl->data());
+ #if defined(AK_OS_LINUX) && defined(MADV_POPULATE_READ)
+     // Kernels before 5.14 refuse this advice.
+@@ -131,6 +135,7 @@
+ #else
+     (void)madvise(data, size(), MADV_WILLNEED);
+ #endif
++#endif
+ }
+ 
+ ErrorOr<NonnullRefPtr<AnonymousBufferImpl>> AnonymousBufferImpl::create(int fd, size_t size)
