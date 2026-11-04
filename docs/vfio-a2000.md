@@ -1790,7 +1790,7 @@ the existing native compositor and shutdown checks. Raw evidence is under
 ```sh
 ALUMINOS_SKIA_BUILD=1 ALUMINOS_MESA_BUILD=1 scripts/remote.sh build --target x86_64 --case mesa-nvidia
 # Transfer the reported FAT directory to Mind, then:
-ALUMINOS_SKIA_BUILD=1 ALUMINOS_VFIO_ESP=/home/crab/Projects/AluminOS-build/target/nvidia/skia-scene-7AztsLy7-fat scripts/remote.sh run --target x86_64 --case mesa-nvidia --timeout 180
+ALUMINOS_SKIA_BUILD=1 ALUMINOS_VFIO_ESP=/home/crab/Projects/AluminOS-build/target/nvidia/skia-painting-gCur3ciq-fat scripts/remote.sh run --target x86_64 --case mesa-nvidia --timeout 180
 ```
 
 This qualifies GPU image sharing, not Ladybird page integration or frame rate.
@@ -1815,4 +1815,20 @@ probe uses the real Rust retained scene for two positions and closure, checks
 36864 final-scanout pixels, zero CPU uploads and final allocator reclamation.
 It also rejects a foreign renderer publication without poisoning the live session.
 The current receipt requires `scene=retained`; earlier probe images no longer
-satisfy it. Ladybird `PaintingSurface`/render-thread integration remains pending.
+satisfy it. Ladybird render-thread integration remains pending.
+
+
+The opt-in build now compiles an isolated `PaintingSurface` with Ganesh and
+explicit top-left origin, plus `NativeSkiaBackend` using the borrowed native
+device and allocator. It does not enable Ladybird's Linux `USE_VULKAN` path or
+replace the CPU SDK. The adapter publishes a retained Gfx surface with asynchronous
+completion and rejects CPU/foreign-context surfaces. Its recording flush leaves
+submission to the publication boundary. Queue access is confined to the GPU task;
+render-thread dispatch is not connected yet.
+
+Build `spark-2/run.gCur3ciq`, hardware report `mind/run.AD30pXtT`: both complete
+cycles passed the existing scene/pixel/reclamation test using actual
+`Gfx::PaintingSurface` construction. The same executable verifies CPU raster
+surface access and GPU-publication rejection. The receipt now additionally
+requires `producer=painting-surface`. These are surface-level checks, not yet
+Ladybird display-list/page rendering, fonts, scrolling or browser performance.

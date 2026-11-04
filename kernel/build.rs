@@ -193,7 +193,7 @@ fn main() {
         println!("cargo:rustc-link-arg=--start-group");
         if env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() {
             let work=PathBuf::from(env::var_os("ALUMINOS_MESA_WORK").expect("Skia native work"));
-            for name in ["skia_native_probe.o","libskia.a"] {
+            for name in ["ladybird/skia_native_probe.o","ladybird/PaintingSurface.o","ladybird/NativeSkiaBackend.o","libskia.a"] {
                 let path=work.join("skia-vulkan").join(name);
                 assert!(path.is_file());
                 println!("cargo:rustc-link-arg={}",path.display());
@@ -201,6 +201,17 @@ fn main() {
             }
         }
 
+        if env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() {
+            let work=PathBuf::from(env::var_os("ALUMINOS_MESA_WORK").unwrap()).join("skia-vulkan/ladybird");
+            let list=work.join("libraries.txt");
+            for name in fs::read_to_string(&list).expect("Gfx GPU probe dependencies").lines() {
+                assert!(!name.contains('/') && name.starts_with("liblagom-") && name.ends_with(".a"));
+                let path=work.join(name);
+                println!("cargo:rustc-link-arg={}",path.display());
+                println!("cargo:rerun-if-changed={}",path.display());
+            }
+            println!("cargo:rerun-if-changed={}",list.display());
+        }
         for name in &names[..archive_count] {
             println!("cargo:rustc-link-arg={}", inputs.join(name).display());
         }

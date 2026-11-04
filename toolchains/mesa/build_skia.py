@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 from build_target import verify_machines
 
 
@@ -58,11 +59,9 @@ def run(work, sdk):
         '-I'+str(source),'-I'+str(source/'include/third_party/vulkan'),'-I'+str(here),
         str(here/'fixtures/skia/allocator.cpp'),'-o',str(host_test)],check=True)
     subprocess.run([str(host_test)],check=True)
-    # Compile against the exact pinned Skia headers and native C++ driver.
-    subprocess.run([args['cxx'],'-std=c++20','-O2','-DSK_GANESH','-DSK_VULKAN','-DSK_RELEASE',
-        '-DSK_USE_INTERNAL_VULKAN_HEADERS','-I'+str(source),
-        '-I'+str(source/'include/third_party/vulkan'),'-I'+str(here),
-        '-c',str(here/'skia_native_probe.cpp'),'-o',str(build/'skia_native_probe.o')],env=env,check=True)
+    sys.path.insert(0,str(here.parents[1]/'personality/browser-shell'))
+    from gpu_painting import compile_adapter
+    compile_adapter(sdk/'build/x86_64-browser/compile_commands.json',build/'ladybird',env)
     archive = build/'libskia.a'
     tools = sdk/'host/usr/lib/llvm-19/bin'
     def output(command):
