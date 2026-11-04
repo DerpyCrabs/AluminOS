@@ -9,7 +9,7 @@ The current C++/Rust JS engine executes in an x86 AluminOS guest: native timers,
 JavaScript array operations, ICU formatting and resizable ArrayBuffer
 preservation/zeroing and a drained/joined GC worker are exercised by `fixtures/engine.cpp`. Its native event
 loop is a single-owner qualification embedding, not the browser frontend.
-Full current LibWeb/Ladybird, performance at 720p120 and browser hardware video
+The current Ladybird browser frontend, performance at 720p120 and hardware video
 decode remain unfinished; a successful engine probe establishes none of these.
 
 Build on Spark 2 with the isolated SDK (native mlibc/libc++, host tools and
@@ -127,3 +127,13 @@ native ABI/compiler profile with the new SDK, preserves the source license, and
 checks x86 archive members and the actual Ganesh Vulkan implementation. Spark's
 `target/ladybird-upgrade/build-skia/1793832752287034824.json` records a successful
 build. Browser integration and GPU execution of this new archive remain pending.
+
+Passing `--skia-build target/ladybird-upgrade/build-skia` to `build-engine.py`
+with `--graphics --web --page` additionally builds the current compositor's
+actual display-list player. The native fixture rasterizes the HTML document,
+checks its background and text pixels, and emits a PNG for visual inspection.
+Full host validation passed in `target/remote-evidence/spark-2/run.KMMKjEkq/`
+(invocation `run-1793833035487816098-3061848`). The retained PNG is
+`target/ladybird-upgrade/current-page.png` locally and `current-page.png` beside
+that invocation's remote serial log. Its rendered text and rectangle were
+inspected. This is CPU raster qualification with Skia 148, not GPU execution.

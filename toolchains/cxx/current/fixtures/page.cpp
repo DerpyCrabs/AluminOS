@@ -20,6 +20,11 @@
 #include <stdio.h>
 #include <page-font.h>
 
+#ifdef ALUMINOS_CURRENT_RENDER
+uint32_t current_render_probe(Compositing::DisplayList const&, Compositing::AccumulatedVisualContextTree const&,
+    Compositing::DisplayListResourceStorage const&, Compositing::ScrollStateSnapshot const&);
+#endif
+
 namespace {
 class FontProvider final : public Gfx::SystemFontProvider {
 public:
@@ -44,7 +49,13 @@ class PageClient final : public Web::PageClient {
     GC_DECLARE_ALLOCATOR(PageClient);
 public:
     PageClient() : m_palette(Gfx::PaletteImpl::create_with_anonymous_buffer(
-        MUST(Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme))))) { }
+        MUST(Core::AnonymousBuffer::create_with_size(sizeof(Gfx::SystemTheme)))))
+    {
+        m_palette.set_color(Gfx::ColorRole::Window, Gfx::Color::White);
+        m_palette.set_color(Gfx::ColorRole::WindowText, Gfx::Color::Black);
+        m_palette.set_color(Gfx::ColorRole::Base, Gfx::Color::White);
+        m_palette.set_color(Gfx::ColorRole::BaseText, Gfx::Color::Black);
+    }
     Web::PageId id() const override { return Web::PageId { 1 }; }
     Web::Page& page() override { return *m_page; }
     Web::Page const& page() const override { return *m_page; }
@@ -133,6 +144,10 @@ uint32_t current_page_probe()
         auto list = document.record_display_list(read, config, resources, Web::Painting::PaintCommandCacheMode::ReadWrite);
         if (!list || !list->tape_size()) return 53;
         fprintf(stderr, "current-page: display list recorded bytes=%zu\n", list->tape_size());
+#ifdef ALUMINOS_CURRENT_RENDER
+        auto tree = document.paint_state().visual_context_tree_without_update(read, document);
+        if (auto error = current_render_probe(*list, tree, resources, document.scroll_state_snapshot())) return error;
+#endif
     }
     return 0;
 }

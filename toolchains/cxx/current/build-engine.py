@@ -15,6 +15,7 @@ if __name__ == "__main__":
     parser.add_argument("--graphics", action="store_true")
     parser.add_argument("--web", action="store_true")
     parser.add_argument("--page", action="store_true")
+    parser.add_argument("--skia-build", type=Path)
     parser.add_argument("--target", default="AluminOSCurrentJSProbe")
     parser.add_argument("--jobs", type=int, choices=range(1,9), default=4)
     args = parser.parse_args()
@@ -48,6 +49,10 @@ if __name__ == "__main__":
     elif args.graphics:
         runtime_command += ["--features", "graphics"]
     commands.append(runtime_command)
+    if args.skia_build:
+        commands[0].append("-DALUMINOS_CURRENT_SKIA_BUILD=" + str(args.skia_build.resolve()))
+    else:
+        commands[0].append("-DALUMINOS_CURRENT_SKIA_BUILD=")
     stamp = str(time.time_ns())
     receipt = {"commands": commands, "target": args.target, "source": str(sources / "ladybird"), "steps": []}
     result = 0
