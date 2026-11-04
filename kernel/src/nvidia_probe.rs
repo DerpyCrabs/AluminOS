@@ -757,7 +757,8 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
         let dp=dp_links.iter().find(|l|l.0==output.display);
         let explicit=mode_requests.iter().find(|r|r.display==output.display);
         let raster=if let Some(request)=explicit {
-            crate::nvidia_display::Raster::requested(edid,output,dp.map(|l|l.1),request.width,request.height,request.refresh)
+            if let Some(vic)=request.cta {crate::nvidia_display::Raster::explicit_cta(edid,output,dp.map(|l|l.1),vic)}
+            else {crate::nvidia_display::Raster::requested(edid,output,dp.map(|l|l.1),request.width,request.height,request.refresh)}
         } else if let Some((_,link,_))=dp {
             let preferred=edid.preferred.ok_or(HostError::Unsupported)?;
             crate::nvidia_display::Raster::requested(edid,output,Some(*link),preferred.width,preferred.height,preferred.refresh_millihz().ok_or(HostError::Invalid)?)

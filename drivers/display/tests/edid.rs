@@ -91,3 +91,13 @@ fn cta_modes_are_advertised_bounded_and_separate_from_detailed_timings() {
     let mut bad=b;bad[132]=0x48;checksum(&mut bad[128..]);assert_eq!(Edid::parse(&bad).unwrap_err(),Error::Extension);
     b[132]=0x67;checksum(&mut b[128..]);assert!(Edid::parse(&b).unwrap().cta.is_empty());
 }
+
+#[test]
+fn cta_720p120_is_available_only_when_advertised() {
+    let mut b=[0;256];b[..128].copy_from_slice(&base());b[126]=1;checksum(&mut b[..128]);
+    b[128]=2;b[129]=3;b[130]=7;b[132]=0x42;b[133]=47;b[134]=47|128;checksum(&mut b[128..]);
+    let e=Edid::parse(&b).unwrap();assert_eq!(e.cta.len(),1);let m=e.cta[0];
+    assert_eq!((m.width,m.height,m.htotal,m.vtotal,m.pixel_clock_hz,m.refresh_millihz()),(1280,720,1650,750,148_500_000,Some(120_000)));
+    assert_eq!((m.hsync_start,m.hsync_end,m.vsync_start,m.vsync_end),(1390,1430,725,730));
+    b[133]=4;b[134]=4;checksum(&mut b[128..]);assert!(Edid::parse(&b).unwrap().cta.iter().all(|m|m.refresh_millihz()!=Some(120_000)));
+}

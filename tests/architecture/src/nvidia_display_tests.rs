@@ -633,3 +633,16 @@ fn nvidia_display_dp_status_distinguishes_lane_counts_from_errors() {
     for bit in [0,1,2,4,5,6,7,29,30,31] {assert!(!DpLink::training_status(0x4400|(1<<bit)));}
     for status in [0x3300,0x5500,0x10000] {assert!(!DpLink::training_status(status));}
 }
+
+#[test]
+fn explicit_cta_override_preserves_transport_limits_and_auto_policy() {
+    let (d,c,r,a)=records();let mut caps=OutputCaps::decode(0x800,&d,&c,&r,Some(&a)).unwrap();
+    let low=full_hd();let edid=aluminos_display::edid::Edid {digital:true,hdmi:true,preferred:Some(low),detailed:vec![low],cta:vec![]};
+    let request=display::mode_requests("800:cta47").unwrap()[0];
+    assert_eq!((request.width,request.height,request.refresh,request.cta),(1280,720,120000,Some(47)));
+    assert!(display::Raster::requested(&edid,&caps,None,1280,720,120000).is_err());
+    assert_eq!(display::Raster::select(&edid,&caps).unwrap().timing,low);
+    assert_eq!(display::Raster::explicit_cta(&edid,&caps,None,47).unwrap().timing.refresh_millihz(),Some(120000));
+    caps.pixel_clock_limit_hz=148_499_999;assert!(display::Raster::explicit_cta(&edid,&caps,None,47).is_err());
+    for text in ["800:cta0","800:cta175","800:cta5","800:cta47,800:cta4"] {assert!(display::mode_requests(text).is_err());}
+}

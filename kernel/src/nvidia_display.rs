@@ -130,8 +130,9 @@ impl DpLink {
 
 /// Explicit per-output boot mode policy; IDs are discovered connector masks.
 /// Format: hexadecimal-mask:widthxheight@refresh-millihz, separated by commas.
+/// Explicit standard override: hexadecimal-mask:ctaVIC; never an automatic fallback.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub struct ModeRequest {pub display:u32,pub width:u32,pub height:u32,pub refresh:u32}
+pub struct ModeRequest {pub display:u32,pub width:u32,pub height:u32,pub refresh:u32,pub cta:Option<u8>}
 pub fn mode_requests(text:&str)->Result<alloc::vec::Vec<ModeRequest>,Error> {
     if text.len()>1024 {return Err(Error::Length);}
     let mut result=alloc::vec::Vec::new();
@@ -139,9 +140,16 @@ pub fn mode_requests(text:&str)->Result<alloc::vec::Vec<ModeRequest>,Error> {
     for item in text.split(',') {
         let (id,mode)=item.split_once(':').ok_or(Error::Resources)?;
         let display=u32::from_str_radix(id.strip_prefix("0x").unwrap_or(id),16).map_err(|_|Error::Identity)?;
-        let (size,hz)=mode.split_once('@').ok_or(Error::Resources)?;
-        let (width,height)=size.split_once('x').ok_or(Error::Resources)?;
-        let request=ModeRequest {display,width:width.parse().map_err(|_|Error::Resources)?,height:height.parse().map_err(|_|Error::Resources)?,refresh:hz.parse().map_err(|_|Error::Resources)?};
+        let request=if let Some(code)=mode.strip_prefix("cta") {
+            let vic:u8=code.parse().map_err(|_|Error::Resources)?;
+            if vic==0 || vic>127 {return Err(Error::Resources);}
+            let t=aluminos_display::edid::cta_timing(vic).ok_or(Error::Resources)?;
+            ModeRequest {display,width:t.width,height:t.height,refresh:t.refresh_millihz().ok_or(Error::Resources)?,cta:Some(vic)}
+        } else {
+            let (size,hz)=mode.split_once('@').ok_or(Error::Resources)?;
+            let (width,height)=size.split_once('x').ok_or(Error::Resources)?;
+            ModeRequest {display,width:width.parse().map_err(|_|Error::Resources)?,height:height.parse().map_err(|_|Error::Resources)?,refresh:hz.parse().map_err(|_|Error::Resources)?,cta:None}
+        };
         if display.count_ones()!=1 || result.iter().any(|r:&ModeRequest|r.display==display) {return Err(Error::Identity);}
         if request.width==0 || request.height==0 || request.width>8192 || request.height>8192 || request.refresh==0 {return Err(Error::Resources);}
         result.push(request);
@@ -328,6 +336,20 @@ impl Raster {
             .filter(|r|link.is_none_or(|l|u64::from(r.timing.pixel_clock_hz)*24<l.payload_bits_per_second()))
             .filter_map(|r|r.timing.refresh_millihz().map(|hz|(hz.abs_diff(refresh_millihz),r)))
             .filter(|(delta,_)|*delta<=500).min_by_key(|(delta,_)|*delta).map(|(_,r)|r).ok_or(Error::Resources)
+    }
+    /// Explicit operator-selected CTA timing, even if absent from EDID.
+    /// This never participates in automatic selection; transport limits and IMP still apply.
+    pub fn explicit_cta(edid:&aluminos_display::edid::Edid,caps:&OutputCaps,link:Option<DpLink>,vic:u8)->Result<Self,Error> {
+        if !edid.digital || caps.resource_type!=2 || vic==0 || vic>127 {return Err(Error::Resources);}
+        match (caps.signal,link) {
+            (Signal::Tmds,None) if [1,2,5].contains(&caps.protocol)=>{},
+            (Signal::DisplayPort,Some(l)) if [8,9].contains(&caps.protocol)=>{l.training(caps.display,true)?;},
+            _=>return Err(Error::Signal),
+        }
+        let timing=aluminos_display::edid::cta_timing(vic).ok_or(Error::Resources)?;
+        let raster=Self::checked(timing,caps.pixel_clock_limit_hz)?;
+        if link.is_some_and(|l|u64::from(timing.pixel_clock_hz)*24>=l.payload_bits_per_second()) {return Err(Error::Clock);}
+        Ok(raster)
     }
     /// Methods for the selected head, excluding activation, routing and UPDATE.
     pub fn methods(self,head:u32)->Result<[(u32,u32);10],Error> {
