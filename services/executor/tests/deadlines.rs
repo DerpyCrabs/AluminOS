@@ -49,6 +49,14 @@ fn exact_absolute_and_relative_deadlines() {
         assert_eq!(WAIT.load(Ordering::Relaxed),due);
         assert_eq!(FIRED.load(Ordering::Relaxed),due);
     }
+    for delta in [1, 50_001, 8_333_333] {
+        let due=CLOCK.now_ns()+delta;
+        // SAFETY: same permanent owner and stateless capture.
+        unsafe { runtime.enqueue_after_ns(delta,task()); }
+        runtime.dispatch_one();
+        assert_eq!(WAIT.load(Ordering::Relaxed),due);
+        assert_eq!(FIRED.load(Ordering::Relaxed),due,"relative deadline must not round");
+    }
     let due=CLOCK.now_ns()+1_000_000;
     // SAFETY: same permanent owner and stateless capture.
     unsafe { runtime.enqueue_after(1,task()); }
@@ -58,6 +66,6 @@ fn exact_absolute_and_relative_deadlines() {
     let cancelled=unsafe {runtime.enqueue_at_ns(due+50_000,task())};
     runtime.cancel_task(cancelled); runtime.dispatch_one();
     assert_eq!(FIRED.load(Ordering::Relaxed),due);
-    assert_eq!(DESTROYED.load(Ordering::Relaxed),6);
-    assert_eq!(OBSERVED.load(Ordering::Relaxed),5,"cancelled timer is never observed as dispatched");
+    assert_eq!(DESTROYED.load(Ordering::Relaxed),9);
+    assert_eq!(OBSERVED.load(Ordering::Relaxed),8,"cancelled timer is never observed as dispatched");
 }

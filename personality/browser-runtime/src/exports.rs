@@ -1,4 +1,4 @@
-/// Instantiate once, in a dedicated parent module; emits the six queue symbols and the owner quit query.
+/// Instantiate once, in a dedicated parent module; exports the owned queue ABI.
 #[macro_export]
 macro_rules! export_browser_runtime {
     ($slot:ident, $backend:ty, $capacity:expr, $fatal:path) => {
@@ -19,6 +19,13 @@ macro_rules! export_browser_runtime {
             task: $crate::BrowserTask,
         ) -> u64 {
             unsafe { $slot.get().enqueue_after(ms, task) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_browser_v1_enqueue_after_ns(
+            ns: u64,
+            task: $crate::BrowserTask,
+        ) -> u64 {
+            unsafe { $slot.get().enqueue_after_ns(ns, task) }
         }
         #[unsafe(no_mangle)]
         pub extern "C" fn aluminos_browser_v1_cancel_task(token: u64) {

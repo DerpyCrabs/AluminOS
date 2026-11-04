@@ -216,6 +216,13 @@ impl<B: NativeServices, const N: usize> Runtime<B, N> {
     pub unsafe fn enqueue_after(&'static self, ms: u64, task: Task) -> u64 {
         self.assert_owner_thread();
         let delay = ms.checked_mul(1_000_000).unwrap_or_else(|| self.backend.fatal());
+        unsafe { self.enqueue_after_ns(delay, task) }
+    }
+    /// # Safety
+    /// Same capture ownership requirements as enqueue; owner only. Retains the
+    /// exact relative interval without rounding to the millisecond ABI.
+    pub unsafe fn enqueue_after_ns(&'static self, delay: u64, task: Task) -> u64 {
+        self.assert_owner_thread();
         let due = self.backend.now_ns().checked_add(delay).unwrap_or_else(|| self.backend.fatal());
         self.adopt(task, due, false, true).unwrap_or_else(|_| self.backend.fatal())
     }

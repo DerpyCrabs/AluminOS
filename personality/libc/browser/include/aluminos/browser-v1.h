@@ -21,6 +21,8 @@ void aluminos_browser_v1_assert_owner_thread(void);
 /* Delayed tasks obey the same ownership rule. Nonzero token; cancel consumes it
  * and destroys without running. All scheduling/cancellation is owner-thread-only. */
 uint64_t aluminos_browser_v1_enqueue_after(uint64_t milliseconds, AluminosBrowserTask);
+/* Exact relative interval, including sub-millisecond deadlines; same ownership. */
+uint64_t aluminos_browser_v1_enqueue_after_ns(uint64_t nanoseconds, AluminosBrowserTask);
 void aluminos_browser_v1_cancel_task(uint64_t);
 /* Nested owner pump; returns normally on irreversible component quit. When no
  * callback/destructor is active, drains queued captures without running them.

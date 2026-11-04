@@ -302,6 +302,11 @@ fn fatal_contract() {
                     r.enqueue_after(u64::MAX, task(b, r, l, 0, false, 0, false));
                 }
             }
+            "ns-overflow" => {
+                // Ensure addition overflows even when a fresh clock starts at zero.
+                while b.now_ns() == 0 { thread::yield_now(); }
+                unsafe { r.enqueue_after_ns(u64::MAX, task(b, r, l, 0, false, 0, false)); }
+            }
             "activation" => {
                 let a = Activation::new(|| std::process::exit(73));
                 a.install(r);
@@ -317,6 +322,7 @@ fn fatal_contract() {
         "full",
         "inflight",
         "overflow",
+        "ns-overflow",
         "activation",
     ] {
         let status = std::process::Command::new(std::env::current_exe().unwrap())

@@ -44,7 +44,7 @@ def authenticate(flags):
 X86_HEADERS={
  'personality/libc/browser/NativeView.h':('AluminOSBrowser/NativeView.h','c6affe9560248cbbeffc49eecf35caa6f9acad580cf806b389acb99c5d017836'),
  'personality/libc/browser/include/aluminos/interaction-v1.h':('aluminos/interaction-v1.h','36e0f8b4e91be6bded5aa35e05ae083e30a10dd654d8164de34f5b242232c83c'),
- 'personality/libc/browser/include/aluminos/browser-v1.h':('aluminos/browser-v1.h','77a0b4c2cba322614aea89d69daaa2720397b4a4e84a5e8da72b392fe32725a3'),
+ 'personality/libc/browser/include/aluminos/browser-v1.h':('aluminos/browser-v1.h','d47999c9abdb955175820b6e45cd2b5e10806f6d21101757a68178314666e8f9'),
 }
 
 def stage_headers(root,output,arch):
