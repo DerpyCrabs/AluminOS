@@ -155,6 +155,13 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         },
         _ => return Err("Mesa target build requires explicit x86_64 nvidia or cxx build and selector 0 or 1".into()),
     }
+    match env::var("ALUMINOS_SKIA_BUILD").ok().as_deref() {
+        None | Some("0") => {},
+        Some("1") if arch==Arch::X86_64 && matches!(case,ImageCase::MesaNvidia|ImageCase::BrowserNvidia) && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1") => {
+            checked(Command::new("python3").args(["-B","toolchains/mesa/build_skia.py","--work","target/mesa"]).current_dir(root))?;
+        },
+        _ => return Err("Skia build requires x86 Mesa/browser-nvidia and ALUMINOS_MESA_BUILD=1".into()),
+    }
     let mesa_stop=match env::var("ALUMINOS_MESA_STOP").ok().as_deref() {
         None | Some("0")=>false,
         Some("1") if arch==Arch::X86_64 && case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1")=>true,

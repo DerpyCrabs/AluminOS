@@ -1724,3 +1724,17 @@ allocation, matching the current display interface; there is no final CPU copy.
 One outstanding frame serializes reuse of staging, commands and scanout leases.
 The controlled 60 fps result includes this GPU copy, but its busy polling does
 not establish the CPU efficiency or cadence of the ordinary browser executor.
+
+
+### Skia Vulkan build prerequisite
+
+`ALUMINOS_SKIA_BUILD=1 ALUMINOS_MESA_BUILD=1 scripts/remote.sh build --target x86_64 --case mesa-nvidia`
+builds a separate Ganesh/Vulkan archive under the runner's ignored
+`target/mesa/skia-vulkan/`. It derives compiler/ABI/font settings from the working
+x86 CPU SDK without installing over that SDK. Profile tests reject another OS,
+architecture, shared builds and implicit tool paths. The builder verifies every
+archive member's x86_64 machine and the defined `GrDirectContexts::MakeVulkan`
+implementation. The manifest records the archive, profile and license hashes.
+Skia's optional bundled VMA is disabled; integration must supply the explicit
+`VulkanMemoryAllocator` interface. This is a build prerequisite only: the archive
+is not yet linked into the guest, and its manifest declares runtime unverified.
