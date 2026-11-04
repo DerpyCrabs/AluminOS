@@ -107,3 +107,23 @@ This qualification passed final host validation in
 It does not yet prove page layout, browser UI, GPU rendering, FPS or video decode.
 The overlapping-patch regression passed on Spark; output is retained at
 `target/ladybird-upgrade/patch-tree-tests-current.log` on the desktop.
+
+The page probe now also checks exact layout geometry and records a display list.
+Render/Paint workers retain their upstream 64 MiB stacks. Native shutdown drains
+owned cleanup jobs, including jobs handed between stages, then joins the workers.
+The x86 CXX profile therefore has an explicit 1 GiB launch contract and a matching
+1024-table bootstrap/validation budget; other profiles keep their existing limits.
+
+Run `run.ZlWw5LiW` returned CXX entry 0 after recording 344 bytes and completing
+shutdown. Its original host outcome remains failed because the memory validator
+still used the old 512-table limit. Revalidation of the preserved serial succeeded
+on Spark in `target/ladybird-upgrade/page13-revalidation/`; the local transcript is
+`target/ladybird-upgrade/page13-revalidation.log`. All 23 launch tests and both
+memory-validator tests passed. This still does not establish rendered pixels.
+
+`build-skia.py --sources ... --sdk ... --baseline-sdk ... --work ...` builds the
+Skia 148 revision pinned by this Ladybird's upstream port. It reuses the reviewed
+native ABI/compiler profile with the new SDK, preserves the source license, and
+checks x86 archive members and the actual Ganesh Vulkan implementation. Spark's
+`target/ladybird-upgrade/build-skia/1793832752287034824.json` records a successful
+build. Browser integration and GPU execution of this new archive remain pending.

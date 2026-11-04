@@ -1,6 +1,22 @@
 use std::path::Path;
 use xtask::{Arch, ImageCase};
 #[test]
+fn current_native_web_runtime_has_an_explicit_memory_budget() {
+    let p = Path::new("/owned");
+    let args = xtask::qemu_args_for_case(Arch::X86_64, p, p, p, ImageCase::Cxx);
+    xtask::launch::validate_network_for_case(Arch::X86_64, ImageCase::Cxx, &args).unwrap();
+    let memory = args.iter().position(|v| v == "-m").unwrap();
+    assert_eq!(args[memory + 1], "1024M");
+    let contract = std::str::from_utf8(xtask::launch::network_contract_for_case(Arch::X86_64, ImageCase::Cxx)).unwrap();
+    assert!(contract.lines().any(|line| line == "memory=1024MiB"));
+    for value in ["512M", "2048M"] {
+        let mut changed = args.clone();
+        changed[memory + 1] = value.into();
+        assert!(xtask::launch::validate_network_for_case(Arch::X86_64, ImageCase::Cxx, &changed).is_err());
+    }
+    assert!(xtask::launch::validate_network_for_case(Arch::X86_64, ImageCase::Browser, &args).is_err());
+}
+#[test]
 fn automated_boot_requires_zero_firmware_wait() {
     let path = Path::new("/owned");
     for arch in [Arch::Aarch64, Arch::X86_64] {

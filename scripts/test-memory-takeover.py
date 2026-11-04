@@ -4,7 +4,7 @@ import re
 import sys
 from pathlib import Path
 
-def verify(arch, text, browser=False, smp_browser=False):
+def verify(arch, text, browser=False, smp_browser=False, native_cxx=False):
     proof=re.findall(r'AluminOS: OWNED-MEMORY roots=(\d+) tables=(\d+) leaves=(\d+) page-size=4096',text)
     assert len(proof)==1, 'missing or duplicate owned-memory proof'
     roots,tables,leaves=map(int,proof[0])
@@ -12,7 +12,9 @@ def verify(arch, text, browser=False, smp_browser=False):
     if smp_browser:
         assert browser and arch=='x86_64'
         assert 'AluminOS: SMP-HOST STARTED cpus=4 ' in text
-    assert roots<tables<=(8192 if smp_browser else 512) and leaves>0
+    if native_cxx:
+        assert arch == 'x86_64' and not browser and not smp_browser
+    assert roots<tables<=(8192 if smp_browser else 1024 if native_cxx else 512) and leaves>0
     assert text.count('AluminOS: ACPI reread checksum=ok')==1
     boundary = 'AluminOS: BROWSER entry-result=0 startup=ready' if browser else 'AluminOS: TEST '
     if browser:

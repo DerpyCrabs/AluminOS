@@ -3,12 +3,18 @@
 #include <LibGC/Root.h>
 #include <LibGC/CellAllocator.h>
 #include <LibCore/AnonymousBuffer.h>
+#include <LibCompositing/DisplayList/DisplayList.h>
+#include <LibCompositing/DisplayList/DisplayListResourceStorage.h>
 #include <LibGfx/Font/Font.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibJS/Script.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/HTML/LocalTraversableNavigable.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/HTML/PaintConfig.h>
+#include <LibWeb/InvalidateDisplayList.h>
+#include <LibWeb/Layout/RenderDocument.h>
+#include <LibWeb/Painting/DocumentPaintState.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <stdio.h>
@@ -86,8 +92,10 @@ uint32_t current_page_probe()
     auto client = GC::make_root(vm.heap().allocate<PageClient>());
     auto page = GC::make_root(Web::Page::create(*client));
     client->m_page = page.ptr();
+    page->set_window_size({128, 64});
     auto traversable = GC::make_root(Web::HTML::LocalTraversableNavigable::create_a_new_top_level_traversable(*page, nullptr, {}));
     page->set_top_level_traversable(*traversable);
+    traversable->set_viewport_size({128, 64}, Web::InvalidateDisplayList::PaintCommandsAndHitTestList);
     ScopeGuard close = [&] { traversable->destroy_top_level_traversable(); };
     GC::Root realm { traversable->active_document()->window()->principal_realm() };
     fprintf(stderr, "current-page: document ready\n");
@@ -98,6 +106,7 @@ uint32_t current_page_probe()
         u"globalThis.node = doc.createElement('span'); node.textContent = 'third'; doc.getElementById('root').appendChild(node); 42"sv,
         u"node.style.setProperty('color', 'rgb(12, 34, 56)'); node.style.color === 'rgb(12, 34, 56)' && doc.querySelector('main > span').textContent === 'third' ? 42 : 2"sv,
         u"globalThis.received = 0; node.addEventListener('native-check', () => ++received); node.dispatchEvent(new Event('native-check')); received === 1 ? 42 : 3"sv,
+        uR"JS(document.body.innerHTML = '<div id="box" style="position:absolute;left:10px;top:12px;width:80px;height:24px;background:rgb(12,34,56);font:12px SerenitySans">Native text</div>'; let r = document.getElementById('box').getBoundingClientRect(); r.x === 10 && r.y === 12 && r.width === 80 && r.height === 24 ? 42 : 4)JS"sv,
     };
     unsigned stage = 0;
     for (auto source : stages) {
@@ -112,5 +121,18 @@ uint32_t current_page_probe()
         if (!value.is_number() || value.as_double() != 42) return 52;
     }
     fprintf(stderr, "current-page: DOM checks passed\n");
+    auto& document = *traversable->active_document();
+    document.update_layout(Web::DOM::UpdateLayoutReason::Debugging);
+    Compositing::DisplayListResourceStorage resources;
+    {
+        Web::Layout::ForcedReadScope read { document };
+        Web::HTML::PaintConfig config {
+            .paint_overlay = false,
+            .canvas_fill_rect = Gfx::IntRect {0, 0, 128, 64},
+        };
+        auto list = document.record_display_list(read, config, resources, Web::Painting::PaintCommandCacheMode::ReadWrite);
+        if (!list || !list->tape_size()) return 53;
+        fprintf(stderr, "current-page: display list recorded bytes=%zu\n", list->tape_size());
+    }
     return 0;
 }

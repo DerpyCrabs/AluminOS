@@ -20,7 +20,8 @@ def verify(arch, case, serial, browser=False, takeover=True, smp_browser=False):
     serial = Path(serial)
     text = serial.read_text(errors='replace')
     checks = [('boot-state', lambda m: m.verify(arch, text, browser))]
-    if takeover: checks.append(('memory-takeover', lambda m: m.verify(arch, text, browser, smp_browser)))
+    if takeover: checks.append(('memory-takeover', lambda m: m.verify(arch, text, browser, smp_browser,
+        native_cxx=arch == 'x86_64' and case == 'cxx')))
     if case in ('pass', 'fail', 'component-fatal', 'display', 'input', 'threads', 'text'):
         checks += [('filesystem', lambda m: m.verify(text)), ('component', lambda m: m.verify(text, case == 'component-fatal'))]
     if case in ('pass', 'fail', 'display', 'input', 'threads', 'text'):

@@ -18,8 +18,8 @@ use core::{
 // Established images retain their original finite table arena.
 pub const TABLE_PAGES: usize = if cfg!(any(feature = "test-browser-google", feature = "test-browser-smp", feature = "test-mesa-nvidia")) {
     8192
-} else if cfg!(feature = "test-nvidia") {
-    // The 1 GiB physical-device guest also retains image/firmware aliases.
+} else if cfg!(feature = "test-nvidia") || cfg!(all(target_arch="x86_64", feature="test-cxx", not(feature="test-browser"), not(feature="test-mesa"))) {
+    // The 1 GiB device and complete C++ engine guests retain image/firmware aliases.
     // 512 tables bound the verifier to exactly 1 GiB, before those aliases.
     1024
 } else { 512 };

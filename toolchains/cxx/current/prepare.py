@@ -55,7 +55,9 @@ def prepare(work):
     tree = work / 'ladybird'
     shutil.copytree(recipe / 'native-runtime', tree / 'Libraries/AluminOSNativeRuntime', dirs_exist_ok=True)
     patches = ('native-runtime.patch', 'platform.patch', 'rust-engine.patch', 'gc-memory.patch', 'gc-lifecycle.patch', 'build-system.patch', 'web-build.patch', 'web-platform.patch', 'wasm-native.patch', 'web-lifecycle.patch', 'anonymous-buffer.patch')
+    patches += ('web-stage-lifecycle.patch',)
     apply_patches(work / 'ladybird.tar.gz', tree, [recipe / name for name in patches])
+    apply_patches(work / 'skia.tar.gz', work / 'skia', [recipe / 'skia-platform.patch'])
     icu_patch = recipe.parents[2] / "personality/libc/patches/icu-aluminos.patch"
     command = ['patch', '--batch', '--force', '--fuzz=0', '-p1', '-i', str(icu_patch)]
     if subprocess.run(command + ['--dry-run', '--reverse'], cwd=work/'icu', capture_output=True).returncode:

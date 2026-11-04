@@ -23,12 +23,13 @@
  
      // 8.1.6.1 HostEnsureCanAddPrivateElement(O), https://html.spec.whatwg.org/multipage/webappapis.html#the-hostensurecanaddprivateelement-implementation
      main_thread_vm_ptr()->host_ensure_can_add_private_element = [](JS::Object const& object) -> JS::ThrowCompletionOr<void> {
-@@ -727,6 +729,23 @@
+@@ -727,6 +729,25 @@
          return default_host_grow_shared_array_buffer(buffer, new_byte_length);
      };
  }
 +
 +#ifdef AK_OS_ALUMINOS
++extern "C" size_t aluminos_web_stage_threads_shutdown();
 +void shutdown_main_thread_vm()
 +{
 +    auto& vm = main_thread_vm();
@@ -40,6 +41,7 @@
 +    // destructor drops that agent before destroying its heap, so finish all
 +    // Web cells while both the agent and the main-thread lookup are alive.
 +    vm.heap().collect_garbage(GC::Heap::CollectionType::CollectEverything);
++    aluminos_web_stage_threads_shutdown();
 +    main_thread_vm_ptr() = nullptr;
 +    main_thread_similar_origin_window_agent_ptr() = nullptr;
 +}

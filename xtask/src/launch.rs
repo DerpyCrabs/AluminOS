@@ -201,7 +201,8 @@ pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -
 }
 fn validate_network_framebuffer(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if !case.uses_network() { return Err("non-network image case"); }
-    let memory = if case==ImageCase::BrowserAudio {audio_browser_memory()?} else if case.uses_large_browser_profile() {
+    let memory = if arch == Arch::X86_64 && case == ImageCase::Cxx { "1024M" }
+    else if case==ImageCase::BrowserAudio {audio_browser_memory()?} else if case.uses_large_browser_profile() {
         if arch != Arch::Aarch64 && !matches!(case,ImageCase::BrowserGpu|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia) { return Err("unsupported large browser profile on x86"); }
         "8192M"
     } else { "512M" };
@@ -268,6 +269,9 @@ pub fn network_contract_for(arch: Arch) -> &'static [u8] {
 /// Contract selection must be paired with validate_network_for_case. The old
 /// network_contract_for API deliberately retains its fixed 512MiB v3 bytes.
 pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if arch == Arch::X86_64 && case == ImageCase::Cxx {
+        return include_bytes!("../../board/qemu-q35/cxx-launch-contract.txt");
+    }
     if matches!(case,ImageCase::BrowserNvidia|ImageCase::MesaNvidia) {assert_eq!(arch,Arch::X86_64);return include_bytes!("../../board/qemu-q35/browser-nvidia-launch-contract.txt");}
     if case==ImageCase::BrowserDesktopMedia {return match arch {
         Arch::Aarch64=>include_bytes!("../../board/qemu-virt/browser-desktop-media-launch-contract.txt"),

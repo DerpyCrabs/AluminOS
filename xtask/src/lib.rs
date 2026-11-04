@@ -422,6 +422,11 @@ pub fn qemu_args_for_case(
     if case==ImageCase::BrowserAudio {
         let memory=args.iter().position(|a|a=="-m").unwrap();args[memory+1]=launch::audio_browser_memory().expect("audio memory").into();
     }
+    // The complete current Web engine includes large native stage-thread stacks.
+    if arch == Arch::X86_64 && case == ImageCase::Cxx {
+        let memory = args.iter().position(|a| a == "-m").unwrap();
+        args[memory + 1] = "1024M".into();
+    }
     if case.uses_display() {
         if case.uses_gpu() {
             args.extend(["-device", launch::GPU_DEVICE].map(str::to_owned));

@@ -8,6 +8,15 @@ takeover = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(takeover)
 
 class MemoryTakeover(unittest.TestCase):
+    def test_native_cxx_budget_does_not_weaken_other_profiles(self):
+        def text(tables):
+            return (f'AluminOS: OWNED-MEMORY roots=1 tables={tables} leaves=300000 page-size=4096\n'
+                    'AluminOS: ACPI reread checksum=ok\nAluminOS: TEST PASS\n')
+        takeover.verify('x86_64', text(700), native_cxx=True)
+        with self.assertRaises(AssertionError): takeover.verify('x86_64', text(700))
+        with self.assertRaises(AssertionError): takeover.verify('x86_64', text(1025), native_cxx=True)
+        with self.assertRaises(AssertionError): takeover.verify('aarch64', text(700), native_cxx=True)
+        with self.assertRaises(AssertionError): takeover.verify('x86_64', text(700), browser=True, native_cxx=True)
     def check_log(self, tables, smp=False, cpus=4):
         text = (f'AluminOS: OWNED-MEMORY roots=1 tables={tables} leaves=2097152 page-size=4096\n'
                 'AluminOS: ACPI reread checksum=ok\n'
