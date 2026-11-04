@@ -470,7 +470,7 @@ fn classify_image(
         else { xtask::memory_probe::classify_memory_post(arch, serial)?; }
     }
     if case==ImageCase::SmpDeadlines {xtask::smp::validate_deadlines(serial,xtask::launch::topology_cpus()?)?;}
-    else if case==ImageCase::SmpRuntime {xtask::smp::validate_runtime_retirement(serial,if arch==Arch::X86_64{4}else{xtask::launch::topology_cpus()?})?;}
+    else if case==ImageCase::SmpRuntime {xtask::smp::validate_runtime_retirement(serial,if arch==Arch::X86_64{4}else{xtask::launch::topology_cpus()?})?; if arch==Arch::X86_64 {xtask::smp::validate_x86_reservation(serial)?;}}
     else if case==ImageCase::SmpTopology {xtask::smp::validate_topology(serial,xtask::launch::topology_cpus()?)?;}
     else if case.is_smp() && case!=ImageCase::BrowserSmp { if arch==Arch::X86_64 {xtask::smp::validate_x86_tlb(serial)?;}else{xtask::smp::validate(serial)?;} }
     if case == ImageCase::SmpMemory { if arch==Arch::X86_64 {xtask::smp::validate_x86_memory(serial)?;}else{xtask::smp::validate_memory(serial)?;} }

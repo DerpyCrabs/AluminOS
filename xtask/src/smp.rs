@@ -853,3 +853,22 @@ mod preserved_smp_tests{
         for row in s.lines(){assert!(validate_x86_browser(&s.replace(&format!("{row}\n"),"")).is_err(),"{row}");}
     }
 }
+
+/// Require reservation geometry and retirement evidence in the native x86 run.
+pub fn validate_x86_reservation(serial: &str) -> Result<(), String> {
+    let expected = "AluminOS: SMP-RESERVATION PASS rounds=16 bytes=34359738368 alignment=34359738368 committed=8192 guards=vacant retired=all-cpus";
+    let actual: Vec<_> = serial.lines().filter(|s| s.starts_with("AluminOS: SMP-RESERVATION ")).collect();
+    if actual != [expected] { return Err("missing or inconsistent x86 reservation evidence".into()); }
+    Ok(())
+}
+#[cfg(test)]
+mod reservation_tests {
+    #[test]
+    fn rejects_absent_duplicate_or_partial_reservation_evidence() {
+        let valid = "AluminOS: SMP-RESERVATION PASS rounds=16 bytes=34359738368 alignment=34359738368 committed=8192 guards=vacant retired=all-cpus";
+        assert!(super::validate_x86_reservation(valid).is_ok());
+        for bad in [String::new(), format!("{valid}\n{valid}"), valid.replace("rounds=16", "rounds=15"), valid.replace("all-cpus", "owner")] {
+            assert!(super::validate_x86_reservation(&bad).is_err());
+        }
+    }
+}

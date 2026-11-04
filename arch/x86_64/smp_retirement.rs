@@ -1,7 +1,7 @@
 //! Focused real-Host retirement protocol over the discovered immutable CPU set.
 //! Only this module publishes probe addresses; no numeric-address API escapes.
 use super::{
-    memory::owned::{Access, Layout},
+    memory::owned::{Access, Layout, OwnedMapping, OwnedReservation},
     smp::probe::{self as smp_probe, Access as Observed},
 };
 use crate::{acpi_host::BootstrapHost, frame_owner::Frames};
@@ -11,6 +11,11 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 const ROUNDS: u64 = 32;
+const RESERVATION_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+const COMMIT_OFFSET: u64 = 4 * 1024 * 1024 * 1024;
+enum LiveView { Mapping(OwnedMapping), Reservation(OwnedReservation) }
+enum RetiredView { Mapping(crate::frame_owner::Pages<'static>), Reservation(super::memory::owned::RetiredReservation) }
+
 static STARTED: AtomicBool = AtomicBool::new(false);
 static PHASE: AtomicU64 = AtomicU64::new(0);
 static ADDRESS: AtomicU64 = AtomicU64::new(0);
@@ -100,21 +105,31 @@ pub(crate) fn exercise(
             let _mask = mask(host);
             let mut pages = frames.allocate(2, 1).map_err(|_| "retirement frames")?;
             pages.as_bytes_mut()[0] = 0x71 ^ (round as u8);
-            let mut mapping = host
-                .map_owned(pages, Layout::Guarded)
-                .map_err(|_| "retirement map")?;
-            host.protect_owned(&mut mapping, Access::ReadOnly)
-                .map_err(|_| "retirement RO")?;
-            mapping
+            if round % 2 == 0 {
+                let mut mapping = host.map_owned(pages, Layout::Guarded).map_err(|_| "retirement map")?;
+                host.protect_owned(&mut mapping, Access::ReadOnly).map_err(|_| "retirement RO")?;
+                LiveView::Mapping(mapping)
+            } else {
+                let mut reservation = host.reserve_owned(RESERVATION_BYTES, RESERVATION_BYTES).map_err(|_| "32GiB reservation")?;
+                if reservation.address() % RESERVATION_BYTES != 0 || !reservation.can_commit(COMMIT_OFFSET,8192)
+                    || reservation.contains_committed(COMMIT_OFFSET,8192) { return Err("reservation geometry"); }
+                host.commit_owned(&mut reservation, COMMIT_OFFSET, pages).map_err(|_| "reservation commit")?;
+                if !reservation.contains_committed(COMMIT_OFFSET,8192) || reservation.can_commit(COMMIT_OFFSET,4096)
+                    || reservation.contains_committed(0,4096) { return Err("reservation coverage"); }
+                LiveView::Reservation(reservation)
+            }
         };
-        let address = mapping.address();
+        let address = match &mapping { LiveView::Mapping(m)=>m.address(), LiveView::Reservation(r)=>r.address()+COMMIT_OFFSET };
         if let Err(error) = phase(host, cpus, address, round * 2 + 1) {
             core::mem::forget(mapping);
             return Err(error);
         }
         let pages = {
             let _mask = mask(host);
-            host.unmap_owned(mapping).map_err(|_| "retirement unmap")?
+            match mapping {
+                LiveView::Mapping(m)=>RetiredView::Mapping(host.unmap_owned(m).map_err(|_| "retirement unmap")?),
+                LiveView::Reservation(r)=>RetiredView::Reservation(host.retire_reserved(r).map_err(|_| "reservation retire")?),
+            }
         };
         if let Err(error) = phase(host, cpus, address, round * 2 + 2) {
             core::mem::forget(pages);
@@ -122,8 +137,9 @@ pub(crate) fn exercise(
         }
         // Every primed CPU has observed translation failure. Only now may the
         // backing be freed or the next iteration reuse this virtual address.
-        drop(pages);
+        match pages { RetiredView::Mapping(p)=>drop(p), RetiredView::Reservation(r)=>r.release() }
     }
+    writeln!(out,"AluminOS: SMP-RESERVATION PASS rounds=16 bytes=34359738368 alignment=34359738368 committed=8192 guards=vacant retired=all-cpus").map_err(|_|"console")?;
     PHASE.store(0, Ordering::Release);
     for cpu in 0..cpus {
         if PRIMED[cpu].load(Ordering::Acquire) != ROUNDS

@@ -13,14 +13,29 @@ pub(crate) struct HostMappings {
 // boundary for every call; no primary Runtime or CPU-local token is lent to APs.
 unsafe impl Sync for HostMappings {}
 impl HostMappings {
-    pub(crate) fn reserve(&self, _: u64, _: u64) -> Result<OwnedReservation, Error> {
-        Err(Error::OwnedMemory("reservation unsupported".into()))
+    pub(crate) fn reserve(&self, bytes: u64, alignment: u64) -> Result<OwnedReservation, Error> {
+        self.transaction(|active| active.reserve_owned_inner(bytes, alignment)
+            .map_err(|error| Error::OwnedMemory(error.into())))?
+            .map_err(|error| Error::OwnedMemory(error.into()))
     }
-    pub(crate) fn commit(&self, owner: &mut OwnedReservation, _: u64, _: Pages<'static>) -> Result<(), Error> {
-        match *owner {}
+    pub(crate) fn commit(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
+        // Metadata allocation precedes the table lock: allocation may map pages.
+        owner.prepare_commit(offset, pages.range().page_count() * 4096)
+            .map_err(|error| Error::OwnedMemory(error.into()))?;
+        self.transaction(|active| {
+            // SAFETY: authenticated local boundary and exclusive table owner;
+            // the reservation retains initialized backing before publication.
+            unsafe { active.commit_owned_inner(owner, offset, pages) }
+                .map_err(|error| Error::OwnedMemory(error.into()))
+        })
     }
     pub(crate) fn retire(&self, owner: OwnedReservation) -> Result<RetiredReservation, Error> {
-        match owner {}
+        self.transaction(|active| {
+            // SAFETY: consumed affine reservation; the caller ended foreign
+            // accesses. Backing stays retained until all-home invalidation.
+            unsafe { active.retire_reserved_inner(owner) }
+                .map_err(|error| Error::OwnedMemory(error.into()))
+        })
     }
     /// # Safety
     /// Permanent exclusive owner, no surviving borrower. All CPUs must join the
