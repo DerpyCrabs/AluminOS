@@ -27,6 +27,9 @@ struct Operations {
     poll_scanout:unsafe extern "C" fn(*mut c_void,u64,*mut u64)->i32,
     execute_begin:unsafe extern "C" fn(*mut c_void,*const Execute,u32,*mut u64)->i32,
     execute_poll:unsafe extern "C" fn(*mut c_void,u64)->i32,
+    output_count:unsafe extern "C" fn(*mut c_void,*mut u32)->i32,
+    output_info:unsafe extern "C" fn(*mut c_void,u32,*mut ScanoutInfo)->i32,
+    acquire_output:unsafe extern "C" fn(*mut c_void,u32,*mut Memory)->i32,
 }
 #[track_caller]
 fn status(error:Error)->i32 {
@@ -92,19 +95,28 @@ unsafe extern "C" fn memory_budget(owner:*mut c_void,total:*mut u64,available:*m
     }
 }
 unsafe extern "C" fn scanout_info(owner:*mut c_void,out:*mut ScanoutInfo)->i32 {
+    unsafe {output_info(owner,0,out)}
+}
+unsafe extern "C" fn output_count(owner:*mut c_void,out:*mut u32)->i32 {
     let gpu=unsafe {&*owner.cast::<RetainedDisplay>()};
     let _mask=gpu.render_mask();
-    match unsafe {gpu.render_scanout_surface()} {
+    unsafe {out.write(gpu.render_output_count() as u32);}0
+}
+unsafe extern "C" fn output_info(owner:*mut c_void,index:u32,out:*mut ScanoutInfo)->i32 {
+    let gpu=unsafe {&*owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match gpu.render_output_surface(index as usize) {
         Ok(s)=>{unsafe {out.write(ScanoutInfo {width:s.width,height:s.height,pitch:s.pitch,
             // C67E A8R8G8B8 (0xcf): BGRA bytes, Vulkan B8G8R8A8_UNORM.
             format:44,size:s.bytes as u64});}0},Err(e)=>status(e),
     }
 }
-unsafe extern "C" fn acquire_scanout(owner:*mut c_void,out:*mut Memory)->i32 {
+unsafe extern "C" fn acquire_scanout(owner:*mut c_void,out:*mut Memory)->i32 {unsafe {acquire_output(owner,0,out)}}
+unsafe extern "C" fn acquire_output(owner:*mut c_void,index:u32,out:*mut Memory)->i32 {
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
     let _mask=gpu.render_mask();
-    let surface=match gpu.render_scanout_surface() {Ok(s)=>s,Err(e)=>return status(e)};
-    match gpu.render_acquire_scanout() {
+    let surface=match gpu.render_output_surface(index as usize) {Ok(s)=>s,Err(e)=>return status(e)};
+    match gpu.render_acquire_output(index as usize) {
         Ok((id,va))=>{unsafe {out.write(Memory {id,va,size:surface.bytes as u64,cpu:core::ptr::null_mut()});}0},
         Err(e)=>status(e),
     }
@@ -230,7 +242,7 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     }
     crate::cxx_guest::output(b"AluminOS: MESA scanout-import=exclusive alias-retained cancel-recreate=verified flip-retire=verified cpu-map=false\n");
     crate::cxx_guest::output(b"AluminOS: MESA scanout-submit=split pending-release=denied completion=once redundant-gr-fence=0\n");
-    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll};
+    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output};
     let info=gpu.render_info().expect("native GPU topology");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA topology=gsp sm={} tpc={} mp-per-tpc={} warps={} gpc={}\n",
         info.sm,info.tpc_count,info.mp_per_tpc,info.max_warps_per_mp,info.gpc_count).as_bytes());

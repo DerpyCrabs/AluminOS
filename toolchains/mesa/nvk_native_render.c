@@ -22,12 +22,12 @@ static VkResult allocate_for(struct vk_device_dispatch_table *vk, VkDevice devic
 
 static bool render_qualification(VkDevice device, VkQueue queue,
                                       const VkPhysicalDeviceMemoryProperties *heaps,
-                                      unsigned generation, bool display)
+                                      unsigned generation, bool display, uint32_t output)
 {
    struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
    struct aluminos_nvk_scanout target = {0};
    struct aluminos_nvk_scanout_info mode = {0};
-   if (display && aluminos_nvk_present_info(device, &mode) != VK_SUCCESS) return false;
+   if (display && aluminos_nvk_present_output_info(device, output, &mode) != VK_SUCCESS) return false;
    const uint32_t width = display ? mode.width : 64 + 32 * generation, height = display ? mode.height : 64;
    const uint32_t pitch = display ? mode.pitch : width * 4;
    const uint64_t bytes = display ? mode.size : (uint64_t)pitch * height;
@@ -57,7 +57,7 @@ static bool render_qualification(VkDevice device, VkQueue queue,
 #undef NEED
 #define CHECK(call) do { result = (call); if (result != VK_SUCCESS) { fprintf(stderr, "NVK render " #call " failed: %d\n", result); goto finish; } } while (0)
    if (display) {
-      CHECK(aluminos_nvk_present_acquire(device, &target));
+      CHECK(aluminos_nvk_present_output_acquire(device, output, &target));
       if (memcmp(&target.info, &mode, sizeof(mode)) != 0) goto finish;
       void *forbidden = NULL;
       if (vk->MapMemory(device, target.memory, 0, bytes, 0, &forbidden) != VK_ERROR_MEMORY_MAP_FAILED) goto finish;
@@ -232,7 +232,10 @@ finish:
    if (readback) vk->DestroyBuffer(device, readback, NULL);
    if (host_memory) vk->FreeMemory(device, host_memory, NULL);
    aluminos_nvk_present_release(device, &target);
-   if (display)
+   if (display && output)
+      fprintf(stderr, "AluminOS: MESA Vulkan output=%u generation=%u extent=%ux%u pitch=%u pixels=%u stamp=%llu cpu-copy=0 verified=%u\n",
+              output, generation, width, height, pitch, width * height, (unsigned long long)stamp, ok);
+   else if (display)
       fprintf(stderr, "AluminOS: MESA Vulkan present generation=%u extent=%ux%u pitch=%u pixels=%u stamp=%llu cpu-copy=0 verified=%u\n",
               generation, width, height, pitch, width * height, (unsigned long long)stamp, ok);
    else fprintf(stderr, "AluminOS: MESA Vulkan render generation=%u extent=%ux%u pixels=%u verified=%u\n", generation, width, height, width * height, ok);
@@ -243,6 +246,11 @@ finish:
 bool aluminos_nvk_render_qualification(VkDevice device, VkQueue queue,
                                       const VkPhysicalDeviceMemoryProperties *heaps, unsigned generation)
 {
-   return render_qualification(device, queue, heaps, generation, false) &&
-          render_qualification(device, queue, heaps, generation, true);
+   uint32_t count = 0;
+   if (aluminos_nvk_output_count(nvk_device_from_handle(device)->nvkmd, &count) != VK_SUCCESS || !count || count > 4) return false;
+   if (!render_qualification(device, queue, heaps, generation, false, 0)) return false;
+   for (uint32_t output = 0; output < count; output++)
+      if (!render_qualification(device, queue, heaps, generation, true, output)) return false;
+   fprintf(stderr, "AluminOS: MESA Vulkan outputs=%u generation=%u readback=each-scanout verified=1\n", count, generation);
+   return true;
 }

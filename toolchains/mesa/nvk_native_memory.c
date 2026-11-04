@@ -203,24 +203,41 @@ static VkResult allocate_memory(struct nvkmd_dev *dev, struct vk_object_base *lo
    unlock_queue(device(dev));
    return result;
 }
-VkResult aluminos_nvk_scanout_info(struct nvkmd_dev *dev, struct aluminos_nvk_scanout_info *out)
+VkResult aluminos_nvk_output_count(struct nvkmd_dev *dev, uint32_t *out)
 {
    struct native_device *d = device(dev);
    if (d->lost) return VK_ERROR_DEVICE_LOST;
-   if (!d->callbacks.scanout_info) return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (!d->callbacks.output_count) return VK_ERROR_FEATURE_NOT_PRESENT;
+   return d->callbacks.output_count(d->owner, out);
+}
+VkResult aluminos_nvk_output_info(struct nvkmd_dev *dev, uint32_t index, struct aluminos_nvk_scanout_info *out)
+{
+   struct native_device *d = device(dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (d->callbacks.output_info) return d->callbacks.output_info(d->owner, index, out);
+   if (index || !d->callbacks.scanout_info) return VK_ERROR_FEATURE_NOT_PRESENT;
    return d->callbacks.scanout_info(d->owner, out);
 }
+VkResult aluminos_nvk_scanout_info(struct nvkmd_dev *dev, struct aluminos_nvk_scanout_info *out)
+{
+   return aluminos_nvk_output_info(dev, 0, out);
+}
 VkResult aluminos_nvk_acquire_scanout(struct nvkmd_dev *dev, struct nvkmd_mem **out)
+{
+   return aluminos_nvk_acquire_output(dev, 0, out);
+}
+VkResult aluminos_nvk_acquire_output(struct nvkmd_dev *dev, uint32_t index, struct nvkmd_mem **out)
 {
    struct native_device *d = device(dev);
    *out = NULL;
    if (d->lost) return VK_ERROR_DEVICE_LOST;
-   if (!d->callbacks.acquire_scanout) return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (!d->callbacks.acquire_output && (index || !d->callbacks.acquire_scanout)) return VK_ERROR_FEATURE_NOT_PRESENT;
    struct native_memory *m = calloc(1, sizeof(*m));
    if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
    VkResult result = enter_idle(d);
    if (result != VK_SUCCESS) {free(m); return result;}
-   result = d->callbacks.acquire_scanout(d->owner, &m->allocation);
+   result = d->callbacks.acquire_output ? d->callbacks.acquire_output(d->owner, index, &m->allocation)
+                                        : d->callbacks.acquire_scanout(d->owner, &m->allocation);
    unlock_queue(d);
    if (result != VK_SUCCESS) { free(m); return result; }
    if (!m->allocation.id || !m->allocation.va || !m->allocation.size || m->allocation.cpu ||

@@ -41,6 +41,9 @@ SERIAL(begin_scanout, (void *owner, uint64_t id), (o->borrowed,id))
 SERIAL(poll_scanout, (void *owner, uint64_t id, uint64_t *stamp), (o->borrowed,id,stamp))
 SERIAL(execute_begin, (void *owner, const struct aluminos_nvk_exec *exec, uint32_t count, uint64_t *serial), (o->borrowed,exec,count,serial))
 SERIAL(execute_poll, (void *owner, uint64_t serial), (o->borrowed,serial))
+SERIAL(output_count, (void *owner, uint32_t *out), (o->borrowed,out))
+SERIAL(output_info, (void *owner, uint32_t index, struct aluminos_nvk_scanout_info *out), (o->borrowed,index,out))
+SERIAL(acquire_output, (void *owner, uint32_t index, struct aluminos_nvk_memory *out), (o->borrowed,index,out))
 #undef SERIAL
 static const struct aluminos_nvk_memory_ops serialized = {
    .allocate=serial_allocate, .free=serial_free, .execute=serial_execute,
@@ -50,6 +53,7 @@ static const struct aluminos_nvk_memory_ops serialized = {
    .acquire_scanout=serial_acquire_scanout, .present_scanout=serial_present_scanout,
    .begin_scanout=serial_begin_scanout, .poll_scanout=serial_poll_scanout,
    .execute_begin=serial_execute_begin, .execute_poll=serial_execute_poll,
+   .output_count=serial_output_count, .output_info=serial_output_info, .acquire_output=serial_acquire_output,
 };
 
 struct aluminos_nvk_owner *aluminos_nvk_owner_create(void *borrowed, const struct aluminos_nvk_memory_ops *ops)

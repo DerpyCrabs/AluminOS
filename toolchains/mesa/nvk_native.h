@@ -11,6 +11,8 @@ struct aluminos_nvk_scanout {
    VkBuffer buffer;
    VkDeviceMemory memory;
 };
+VkResult aluminos_nvk_present_output_info(VkDevice, uint32_t, struct aluminos_nvk_scanout_info *);
+VkResult aluminos_nvk_present_output_acquire(VkDevice, uint32_t, struct aluminos_nvk_scanout *);
 VkResult aluminos_nvk_present_info(VkDevice, struct aluminos_nvk_scanout_info *);
 VkResult aluminos_nvk_present_acquire(VkDevice, struct aluminos_nvk_scanout *);
 VkResult aluminos_nvk_present(VkDevice, const struct aluminos_nvk_scanout *, uint64_t *);

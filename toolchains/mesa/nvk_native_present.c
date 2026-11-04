@@ -7,7 +7,11 @@
 
 VkResult aluminos_nvk_present_info(VkDevice device, struct aluminos_nvk_scanout_info *out)
 {
-   VkResult result = aluminos_nvk_scanout_info(nvk_device_from_handle(device)->nvkmd, out);
+   return aluminos_nvk_present_output_info(device, 0, out);
+}
+VkResult aluminos_nvk_present_output_info(VkDevice device, uint32_t index, struct aluminos_nvk_scanout_info *out)
+{
+   VkResult result = aluminos_nvk_output_info(nvk_device_from_handle(device)->nvkmd, index, out);
    if (result != VK_SUCCESS) return result;
    if (!out->width || !out->height || out->width > 8192 || out->height > 8192 ||
        out->format != VK_FORMAT_B8G8R8A8_UNORM || out->pitch < out->width * 4 ||
@@ -21,11 +25,15 @@ VkResult aluminos_nvk_present_info(VkDevice device, struct aluminos_nvk_scanout_
  * FreeMemory follows the regular NVK reference-counted teardown path. */
 VkResult aluminos_nvk_present_acquire(VkDevice device, struct aluminos_nvk_scanout *out)
 {
+   return aluminos_nvk_present_output_acquire(device, 0, out);
+}
+VkResult aluminos_nvk_present_output_acquire(VkDevice device, uint32_t index, struct aluminos_nvk_scanout *out)
+{
    *out = (struct aluminos_nvk_scanout) {0};
    struct nvk_device *dev = nvk_device_from_handle(device);
    struct nvk_physical_device *pdev = nvk_device_physical_mut(dev);
    struct vk_device_dispatch_table *vk = &dev->vk.dispatch_table;
-   VkResult result = aluminos_nvk_present_info(device, &out->info);
+   VkResult result = aluminos_nvk_present_output_info(device, index, &out->info);
    if (result != VK_SUCCESS) return result;
    VkBufferCreateInfo buffer = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = out->info.size, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -42,7 +50,7 @@ VkResult aluminos_nvk_present_acquire(VkDevice device, struct aluminos_nvk_scano
    }
    if (type == pdev->mem_type_count) { result = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
    struct nvkmd_mem *backing = NULL;
-   result = aluminos_nvk_acquire_scanout(dev->nvkmd, &backing);
+   result = aluminos_nvk_acquire_output(dev->nvkmd, index, &backing);
    if (result != VK_SUCCESS) goto fail;
    if (backing->size_B != out->info.size || backing->size_B < requirements.size ||
        backing->va->addr % requirements.alignment) {

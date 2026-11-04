@@ -364,6 +364,7 @@ class AssignmentTests(unittest.TestCase):
         devices=[f'AluminOS: MESA Vulkan device generation={i} fill-copy-bytes=65536 verified=1 destroyed=true' for i in range(2)]
         renders=[f'AluminOS: MESA Vulkan render generation={i} extent={64 + 32*i}x64 pixels={(64 + 32*i)*64} verified=1' for i in range(2)]
         presents=[f'AluminOS: MESA Vulkan present generation={i} extent=1920x1080 pitch=7680 pixels=2073600 stamp={i+1} cpu-copy=0 verified=1' for i in range(2)]
+        presents=[line+f'\nAluminOS: MESA Vulkan outputs=1 generation={i} readback=each-scanout verified=1' for i,line in enumerate(presents)]
         resources=[f'AluminOS: MESA Vulkan resources generation={i} vram-restored=1' for i in range(2)]
         scanout='AluminOS: MESA scanout-import=exclusive alias-retained cancel-recreate=verified flip-retire=verified cpu-map=false'
         split='AluminOS: MESA scanout-submit=split pending-release=denied completion=once redundant-gr-fence=0'
@@ -385,6 +386,14 @@ class AssignmentTests(unittest.TestCase):
                      good+'\nAluminOS: TEST FAIL','\n'.join([compiler,gpu,entry,'AluminOS: TEST PASS'])]:
             with self.subTest(text=text),self.assertRaises(RuntimeError):v.validate_mesa_result(33,text)
         with self.assertRaises(RuntimeError):v.validate_mesa_result(35,good)
+
+    def test_vulkan_outputs_require_every_output_and_generation(self):
+        total=lambda g:f'AluminOS: MESA Vulkan outputs=2 generation={g} readback=each-scanout verified=1'
+        output=lambda g:f'AluminOS: MESA Vulkan output=1 generation={g} extent=2560x1600 pitch=10240 pixels=4096000 stamp={100+g} cpu-copy=0 verified=1'
+        good='\n'.join([output(0),total(0),output(1),total(1)])
+        v.validate_vulkan_outputs(good)
+        for bad in [good.replace(output(0),''),good+'\n'+output(0),good.replace('stamp=101','stamp=100'),good.replace('pitch=10240','pitch=10241'),good.replace('pixels=4096000','pixels=1'),good.replace('outputs=2 generation=1','outputs=1 generation=1'),good.replace('output=1','output=2'),good.replace('verified=1','verified=0')]:
+            with self.subTest(bad=bad),self.assertRaises(RuntimeError):v.validate_vulkan_outputs(bad)
 
     def test_retained_requires_post_prepare_presentations_and_source_release(self):
         line='AluminOS: NVIDIA retained mode=1920x1280 frames=1026 source-release=verified lifetime=after-prepare'

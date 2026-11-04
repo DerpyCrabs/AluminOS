@@ -768,6 +768,7 @@ def validate_mesa_result(code, serial):
     for i, index in enumerate(textures):
         if not lines.index(frontend[i]) < index < lines.index(renders[i]):
             raise RuntimeError('Vulkan texture/device lifetime order mismatch')
+    validate_vulkan_outputs(serial)
     presentations = [line for line in lines if line.startswith('AluminOS: MESA Vulkan present ')]
     if len(presentations) != 2:
         raise RuntimeError('Missing Vulkan scanout presentations')
@@ -836,6 +837,34 @@ def validate_mesa_result(code, serial):
     if not lines.index(topology[0]) < lines.index(identity[0]) < lines.index(marker) < lines.index(compiler[0]) < lines.index(entry[0]) < lines.index('AluminOS: TEST PASS'):
         raise RuntimeError('Native Mesa/GPU qualification order mismatch')
     return motion
+
+
+def validate_vulkan_outputs(serial):
+    lines = serial.splitlines()
+    totals = [line for line in lines if line.startswith('AluminOS: MESA Vulkan outputs=')]
+    if len(totals) != 2:
+        raise RuntimeError('Missing Vulkan output enumeration')
+    count = None
+    for generation, line in enumerate(totals):
+        match = re.fullmatch(r'AluminOS: MESA Vulkan outputs=([1-4]) generation=([01]) readback=each-scanout verified=1', line)
+        if not match or int(match[2]) != generation or (count is not None and int(match[1]) != count):
+            raise RuntimeError('Invalid Vulkan output enumeration')
+        count = int(match[1])
+    outputs = [line for line in lines if line.startswith('AluminOS: MESA Vulkan output=')]
+    if len(outputs) != 2 * (count - 1):
+        raise RuntimeError('Missing Vulkan output readback')
+    seen = set()
+    stamps = {}
+    for line in outputs:
+        match = re.fullmatch(r'AluminOS: MESA Vulkan output=(\d+) generation=([01]) extent=(\d+)x(\d+) pitch=(\d+) pixels=(\d+) stamp=(\d+) cpu-copy=0 verified=1', line)
+        if not match:
+            raise RuntimeError('Invalid Vulkan output readback')
+        output, generation, width, height, pitch, pixels, stamp = map(int, match.groups())
+        if not 0 < output < count or (output,generation) in seen or not 0 < width <= 8192 or not 0 < height <= 8192 or pitch < width*4 or pitch % 64 or pixels != width*height or stamp <= stamps.get(output,0):
+            raise RuntimeError('Invalid Vulkan output geometry or retirement')
+        if not lines.index(line) < lines.index(totals[generation]) or (generation and lines.index(line) < lines.index(totals[0])):
+            raise RuntimeError('Vulkan output generation order mismatch')
+        seen.add((output,generation));stamps[output]=stamp
 
 
 def validate_retained_result(code, serial):
