@@ -125,6 +125,25 @@ class AssignmentTests(unittest.TestCase):
         self.assertNotEqual(second,second_moved)
         self.assertEqual(returned,begin[:2])
 
+    def test_observation_resizes_to_small_monitor_before_moving(self):
+        from types import SimpleNamespace
+        layout={'sequence':10,'focused':1,'windows':{1:(32,72,1856,1152)},'output':(3200,1280)}
+        trace=SimpleNamespace(layouts=SimpleNamespace(current=layout));calls=[]
+        def collect(force=False):
+            trace.layouts.current=dict(layout,sequence=11,windows={1:(32,72,1216,624)})
+        trace.collect=collect
+        qmp=SimpleNamespace(call=lambda command,args:calls.append((command,args)))
+        parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests';parent.mkdir(parents=True,exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent) as temp,patch.object(v.time,'sleep'):
+            motion=v.prepare_observation_motion(qmp,trace,[(0,0,1920,1280),(1920,0,1280,720)],Path(temp))
+            saved=json.loads((Path(temp)/'observation-resize.json').read_text())
+            self.assertEqual(saved['target'],[32,72,1216,624]);self.assertEqual(len(calls),4)
+            self.assertFalse(calls[-1][1]['events'][0]['data']['down'])
+            with patch.object(v.time,'monotonic_ns',side_effect=[0,10_000_000_000]):
+                motion();second=motion()
+            from scanout_drag import point_events
+            self.assertEqual(second,point_events(1972,86,(3200,1280)))
+
     def test_observation_requires_explicit_release_and_live_processes(self):
         from types import SimpleNamespace
         parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests'
@@ -246,6 +265,9 @@ class AssignmentTests(unittest.TestCase):
     def test_gpu_cycle_summary_uses_verified_outcomes_not_profile_name(self):
         good=dict(success=True,gpu_rendering_verified=True,gpu_presentation_verified=True)
         self.assertTrue(v.gpu_cycles_verified([good,good]))
+        self.assertTrue(v.gpu_cycles_verified([good],expected=1))
+        self.assertFalse(v.gpu_cycles_verified([],expected=1))
+        self.assertFalse(v.gpu_cycles_verified([good,good],expected=1))
         for rows in [[],[good],[good,dict(good,success=False)],[good,dict(good,gpu_presentation_verified=False)],
                      [dict(success=True),dict(success=True)]]:
             self.assertFalse(v.gpu_cycles_verified(rows))

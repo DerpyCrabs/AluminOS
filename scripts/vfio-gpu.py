@@ -964,7 +964,33 @@ def observation_motion(layout,outputs=None):
     return tick
 
 
-def hold_browser_observation(directory, proc, fixture, qmp, motion=None):
+def prepare_observation_motion(qmp,trace,outputs,directory):
+    from scanout_drag import point_events
+    layout=trace.layouts.current
+    if outputs is not None and len(outputs)>1:
+        view=layout['focused'];x,y,w,h=layout['windows'][view]
+        width=min(w,min(o[2]-64 for o in outputs));height=min(h,min(o[3]-96 for o in outputs))
+        if width<320 or height<240:raise ValueError('monitor too small for window observation')
+        if (width,height)!=(w,h):
+            target=(x,y,width,height)
+            events=[point_events(x+w-6,y+h-6,layout['output']),
+                    [{'type':'btn','data':{'button':'left','down':True}}],
+                    point_events(x+width-6,y+height-6,layout['output']),
+                    [{'type':'btn','data':{'button':'left','down':False}}]]
+            (directory/'observation-resize.json').write_text(json.dumps(dict(view=view,before=[x,y,w,h],target=target,inputs=events),indent=2))
+            for packet in events:
+                qmp.call('input-send-event',{'events':packet});time.sleep(.1)
+            deadline=time.monotonic()+10
+            while True:
+                trace.collect(force=True);updated=trace.layouts.current
+                if updated['sequence']>layout['sequence'] and tuple(updated['windows'].get(view,()))==target:
+                    layout=updated;break
+                if time.monotonic()>=deadline:raise RuntimeError('observation resize was not presented')
+                time.sleep(.05)
+    return observation_motion(layout,outputs)
+
+
+def hold_browser_observation(directory, proc, fixture, qmp, motion=None, prepare=None):
     """Keep a qualified VM alive until its operator explicitly releases it.
 
     A release records only the end of observation, never visual acceptance.
@@ -980,6 +1006,7 @@ def hold_browser_observation(directory, proc, fixture, qmp, motion=None):
     qmp.call('cont')
     if not qmp.call('query-status').get('running'):
         raise RuntimeError('Browser VM is not running before observation')
+    if prepare is not None:motion=prepare()
     ready.write_text(json.dumps({'qemu_pid':proc.pid, 'release_path':str(release),
                                 'physical_visual_verified':False},indent=2))
     print(f'Browser observation ready: {ready}; waiting for {release}',flush=True)
@@ -1163,6 +1190,12 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         if browser_animation and drag.finished and not animation_stop_sent:
                             from browser_animation import stop as stop_animation
                             stop_animation(qmp,drag.summary(),lambda:(directory/'serial.log').read_text(),lambda:trace.collect(defer=True));animation_stop_sent=True
+                    if browser_observe and not browser_animation and not browser_windows and drag is not None and drag.finished:
+                        trace.collect(force=True)
+                        from scanout_drag import inspect as inspect_drag
+                        try:inspect_drag(trace.events,drag.summary())
+                        except ValueError:pass
+                        else:break
                     if browser_scroll and drag is not None and drag.finished and scroll_result is None:
                         trace.collect(force=True)
                         layout=trace.layouts.current
@@ -1263,7 +1296,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     from browser_animation import summarize as animation_summary
                     if not timing['complete_observation']:raise RuntimeError('Incomplete browser animation trace')
                     (directory/'browser-animation.json').write_text(json.dumps(animation_summary(events,interaction),indent=2))
-                if browser_observe:hold_browser_observation(directory,proc,fixture,qmp,observation_motion(trace.layouts.current,[o["rectangle"] for o in observed_outputs["outputs"].values()] if gpu else None))
+                if browser_observe:
+                    outputs=[o["rectangle"] for o in observed_outputs["outputs"].values()] if gpu else None
+                    hold_browser_observation(directory,proc,fixture,qmp,prepare=lambda:prepare_observation_motion(qmp,trace,outputs,directory))
                 qmp.call('quit')
                 proc.wait(timeout=10)
                 if proc.returncode != 0:
@@ -1334,8 +1369,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             qmp_path.unlink(missing_ok=True)
 
 
-def gpu_cycles_verified(outcomes):
-    return len(outcomes)==2 and all(o.get('success') is True and o.get('gpu_rendering_verified') is True
+def gpu_cycles_verified(outcomes,expected=2):
+    return expected in (1,2) and len(outcomes)==expected and all(o.get('success') is True and o.get('gpu_rendering_verified') is True
                                    and o.get('gpu_presentation_verified') is True for o in outcomes)
 
 
@@ -1398,7 +1433,7 @@ def main():
     if opts.browser_scroll and (not opts.browser or opts.browser_animation or opts.browser_windows or opts.browser_observe):p.error('browser-scroll requires exclusive browser qualification mode')
     if opts.drag_seconds is not None and (not opts.browser or not 1 <= opts.drag_seconds < opts.seconds):
         p.error('drag-seconds requires browser mode and must be positive and less than seconds')
-    drag_seconds=30 if opts.drag_seconds is None else opts.drag_seconds
+    drag_seconds=(6 if opts.browser_observe else 30) if opts.drag_seconds is None else opts.drag_seconds
     if opts.pinning and (opts.reserve or not re.fullmatch(r'[0-9]+(?:,[0-9]+)*:[0-9]+',opts.pinning)):
         p.error('pinning requires a VM and vCPU-list:emulator syntax')
     if opts.browser:
@@ -1447,13 +1482,14 @@ def main():
                 result['passed'] = True
                 return
             require_reserved(state)
+            cycles=1 if opts.browser_observe else 2
             def checks():
-                for i in range(2):
+                for i in range(cycles):
                     directory = out/f'cycle-{i+1}'
                     run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows, opts.browser_observe and i==0, require_skia=opts.require_skia, browser_scroll=opts.browser_scroll)
                     result['cycles'] += 1
             checks()
-            result['gpu_rendering_tested'] = gpu_cycles_verified([json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(2)])
+            result['gpu_rendering_tested'] = gpu_cycles_verified([json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(cycles)],expected=cycles)
             result['passed'] = True
         except Exception as e:
             result['error'] = str(e)
