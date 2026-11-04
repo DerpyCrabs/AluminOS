@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { WorkspaceLayout, tileBounds, usableBounds } from '../src/workspace.ts'
+import { WorkspaceLayout, tileBounds, usableBounds, outputFor } from '../src/workspace.ts'
 import type { Rect, ShellState, WindowRecord } from '../src/model.ts'
 const output = { width: 1024, height: 768 }
 const one: WindowRecord = { id: '9007199254740993', viewId: '5', title: 'One', url: '', bounds: { x: 80, y: 80, width: 400, height: 300 }, role: 'application', closing: false }
@@ -60,4 +60,32 @@ test('integer tile edges cover the usable output for odd counts, rejecting impos
   }
   assert.throws(() => tileBounds(windows, { width: 1, height: 77 }), /too small/)
   assert.deepEqual(tileBounds([], output), [])
+})
+
+const monitors = [{ x: 0, y: 0, width: 1920, height: 1280 }, { x: 1920, y: 0, width: 2560, height: 1600 }]
+test('maximize selects the actual monitor and restore stays within that monitor', () => {
+  const secondary = { ...two, bounds: { x: 2200, y: 80, width: 800, height: 600 } }
+  const desktop = { ...state([one, secondary]), output: { width: 4480, height: 1600 }, outputs: monitors }
+  assert.equal(outputFor(secondary.bounds, desktop), monitors[1])
+  assert.equal(outputFor({ x: 1600, y: 50, width: 640, height: 600 }, desktop), monitors[0])
+  assert.equal(outputFor({ x: 200, y: 1400, width: 100, height: 100 }, desktop), monitors[0])
+  const layout = new WorkspaceLayout(), calls: Rect[] = []
+  layout.maximize(secondary, outputFor(secondary.bounds, desktop), r => calls.push(r))
+  assert.deepEqual(calls[0], { x: 1920, y: 40, width: 2560, height: 1560 })
+  const maximized = { ...secondary, bounds: calls[0] }
+  assert.equal(layout.isMaximized(maximized, outputFor(maximized.bounds, desktop)), true)
+  layout.maximize(maximized, outputFor(maximized.bounds, desktop), r => calls.push(r))
+  assert.deepEqual(calls[1], secondary.bounds)
+})
+test('tile groups windows by monitor and preserves their independent restore positions', () => {
+  const secondary = { ...two, bounds: { x: 2200, y: 80, width: 800, height: 600 } }
+  const desktop = { ...state([one, secondary]), output: { width: 4480, height: 1600 }, outputs: monitors }
+  const layout = new WorkspaceLayout(), calls: [string, Rect][] = []
+  layout.tile(desktop, (id, r) => calls.push([id, r]))
+  assert.deepEqual(calls, [[one.id, usableBounds(monitors[0])], [two.id, usableBounds(monitors[1])]])
+  calls.length = 0
+  layout.restore(desktop, (id, r) => calls.push([id, r]))
+  assert.deepEqual(calls, [[one.id, one.bounds], [two.id, secondary.bounds]])
+  const offset = { x: 1920, y: 200, width: 2560, height: 1400 }
+  assert.deepEqual(tileBounds([secondary], offset), [{ x: 1920, y: 240, width: 2560, height: 1360 }])
 })

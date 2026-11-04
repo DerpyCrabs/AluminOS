@@ -28,3 +28,20 @@ fn desktop_pointer_never_enters_missing_monitor_pixels() {
     desktop.configure_outputs(&[Rect{x:0,y:0,width:4480,height:1600}]).unwrap();
     assert_eq!(desktop.pointer(),None);
 }
+
+#[test]
+fn windows_choose_visible_monitor_and_new_windows_follow_focus() {
+    use aluminos_desktop::shell::{active_output,fit_on_output};
+    let mut desktop=Desktop::new(4480,1600).unwrap();desktop.configure_outputs(&monitors()).unwrap();
+    let layout=desktop.output_layout();
+    assert_eq!(layout.for_rect(Rect{x:1800,y:50,width:800,height:600}),1);
+    assert_eq!(layout.for_rect(Rect{x:1600,y:50,width:640,height:600}),0);
+    assert_eq!(layout.for_rect(Rect{x:200,y:1400,width:100,height:100}),0);
+    assert_eq!(active_output(&desktop),monitors()[0]);
+    let window=desktop.add_window(Rect{x:2100,y:80,width:800,height:600},aluminos_scene::Color::rgba(0,0,0,255)).unwrap();
+    desktop.focus_window(window).unwrap();assert_eq!(active_output(&desktop),monitors()[1]);
+    let fitted=fit_on_output(Rect{x:1900,y:0,width:9000,height:9000},active_output(&desktop)).unwrap();
+    assert_eq!(fitted,Rect{x:1920,y:40,width:2560,height:1560});
+    let offset=fit_on_output(Rect{x:4100,y:1500,width:800,height:600},Rect{x:1920,y:200,width:2560,height:1400}).unwrap();
+    assert_eq!(offset,Rect{x:3680,y:1000,width:800,height:600});
+}

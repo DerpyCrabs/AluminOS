@@ -17,6 +17,19 @@ pub const PANEL_HEIGHT:u32=40;
 pub fn fit_window(desktop:&Desktop,bounds:Rect)->Result<Rect,Error> {
     fit_to_output(bounds,desktop.width,desktop.height)
 }
+/// New windows follow the focused window's monitor, then the pointer, then
+/// the primary output. Existing windows may still span monitor boundaries.
+pub fn active_output(desktop:&Desktop)->Rect {
+    let layout=desktop.output_layout();
+    let index=desktop.focused().and_then(|id|desktop.bounds(id)).map(|r|layout.for_rect(r))
+        .or_else(||desktop.pointer().map(|p|layout.nearest(p).0)).unwrap_or(0);
+    layout.outputs()[index]
+}
+pub fn fit_on_output(bounds:Rect,output:Rect)->Result<Rect,Error> {
+    let local=Rect{x:bounds.x.saturating_sub(output.x),y:bounds.y.saturating_sub(output.y),..bounds};
+    let fitted=fit_to_output(local,output.width,output.height)?;
+    Ok(Rect{x:fitted.x.checked_add(output.x).ok_or(Error::InvalidFrame)?,y:fitted.y.checked_add(output.y).ok_or(Error::InvalidFrame)?,..fitted})
+}
 /// Shell geometry requires its panel, complete title and positive body.
 /// Hardware may advertise smaller modes; its consumer must suspend those.
 pub fn validate_output(width:u32,height:u32)->Result<(),Error> {

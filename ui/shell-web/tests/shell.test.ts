@@ -225,6 +225,17 @@ test('compiled shell routes controls through native identities and refreshes on 
     assert.deepEqual(calls.filter(call => call[0] === 'setBounds'), [
       ['setBounds', initialWindows[0].id, 80, 80, 400, 300], ['setBounds', initialWindows[1].id, 600, 80, 400, 300],
     ])
+    const singleMonitorState = state
+    state = { ...state, revision: 'two-monitors', output: { width: 4480, height: 1600 },
+      outputs: [{ x: 0, y: 0, width: 1920, height: 1280 }, { x: 1920, y: 0, width: 2560, height: 1600 }],
+      windows: [{ ...initialWindows[0], bounds: { x: 2100, y: 80, width: 800, height: 600 } }, initialWindows[1]] }
+    await surface(initialWindows[0].id)
+    calls.length = 0
+    ;(document.querySelector('.maximize') as any).click()
+    assert.deepEqual(calls.pop(), ['setBounds', initialWindows[0].id, 1920, 40, 2560, 1560], 'compiled chrome maximizes on its physical monitor')
+    state = { ...singleMonitorState, revision: 'single-monitor-again' }
+    await surface(null)
+    calls.length = 0
     ;(document.querySelector('.launcher-toggle') as any).click()
     await settle()
     const themeAddress = document.getElementById('address')

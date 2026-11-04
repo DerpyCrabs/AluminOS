@@ -12,6 +12,15 @@ def resize_target(bounds):
     return (x,y,w-96,h-64)
 
 
+def transfer_target(bounds,outputs):
+    x,y,w,h=bounds
+    for ox,oy,ow,oh in outputs:
+        if ox<=x+w//2<ox+ow and oy<=y+h//2<oy+oh:continue
+        if w<=ow and h<=oh-40:
+            return (ox+min(32,(ow-w)//2),oy+40+min(32,(oh-40-h)//2),w,h)
+    raise ValueError('no other monitor fits transfer qualification window')
+
+
 def key_packet(*names):
     def key(n,down):return {'type':'key','data':{'down':down,'key':{'type':'qcode','data':n}}}
     return [key(n,True) for n in names]+[key(n,False) for n in reversed(names)]
@@ -49,10 +58,24 @@ def run(qmp,trace,serial,directory,url="https://aluminos.test/shell-navigation/p
         send(point_events(*end,layout['output']));time.sleep(.1)
         send([{'type':'btn','data':{'button':'left','down':False}}])
         return wait(name,lambda l:tuple(l['windows'].get(view,()))==tuple(target) and l['sequence']>layout['sequence'])
+    def move(view,layout,target,name):
+        x,y,w,h=layout['windows'][view];tx,ty,tw,th=target
+        if (w,h)!=(tw,th):raise ValueError('move must preserve window size')
+        send(point_events(x+20,y+18,layout['output']));time.sleep(.05)
+        send([{'type':'btn','data':{'button':'left','down':True}}]);time.sleep(.05)
+        send(point_events(tx+20,ty+18,layout['output']));time.sleep(.1)
+        send([{'type':'btn','data':{'button':'left','down':False}}])
+        return wait(name,lambda l:tuple(l['windows'].get(view,()))==tuple(target) and l['sequence']>layout['sequence'])
     initial=wait('initial',lambda l:l['focused'] in l['windows'])
     original=dict(initial['windows']);primary=initial['focused'];bounds=original[primary]
     smaller=resize(primary,initial,resize_target(bounds),'primary-resized')
     restored=resize(primary,smaller,bounds,'primary-restored')
+    outputs=[tuple(map(int,m)) for m in re.findall(r'^AluminOS: browser-native gpu-output index=[0-9]+ x=([0-9]+) y=([0-9]+) width=([0-9]+) height=([0-9]+)\r?$',serial(),re.M)]
+    transferred=None
+    if len(outputs)>1:
+        transferred=transfer_target(bounds,outputs)
+        restored=move(primary,restored,transferred,'primary-other-monitor')
+        restored=move(primary,restored,bounds,'primary-original-monitor')
     control(restored,3)
     launcher=wait('launcher',lambda l:1 in l['controls'] and l['sequence']>restored['sequence'])
     control(launcher,1);send(key_packet('ctrl','a'));time.sleep(.1)
@@ -76,7 +99,7 @@ def run(qmp,trace,serial,directory,url="https://aluminos.test/shell-navigation/p
     if url.endswith('/shell-navigation/pending') and not re.search(rf'Shell retirement cancel view={browser_view} requests=[1-9][0-9]* controllers=',serial()[offset:]):
         raise ValueError('pending navigation was not live at close')
     if tuple(closed['windows'][primary])!=tuple(bounds):raise ValueError('primary geometry changed after secondary close')
-    result=dict(verified=True,primary=primary,secondary=secondary,browser_view=browser_view,
+    result=dict(verified=True,primary=primary,secondary=secondary,browser_view=browser_view,monitor_transfer=transferred is not None,
                 first_sequence=initial['sequence'],last_sequence=closed['sequence'],
                 scope='Presented resize/restore, overlapping secondary browser and acknowledged close through native input. Physical pixels require separate observation.')
     (directory/'window-lifecycle-result.json').write_text(json.dumps(result,indent=2));return result

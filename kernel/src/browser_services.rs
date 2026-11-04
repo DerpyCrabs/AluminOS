@@ -269,9 +269,9 @@ impl State {
             self.desktop.set_content(self.window,image).map_err(|_|())?;
         }
         self.scanout=None;self.scanout_source=None;self.shell_view=Some(view);
-        let info=self.output_info();
-        let b=aluminos_desktop::shell::fit_window(&self.desktop,
-            aluminos_scene::Rect{x:32,y:72,width:info.width().saturating_sub(64),height:info.height().saturating_sub(128)}).map_err(|_|())?;
+        let output=aluminos_desktop::shell::active_output(&self.desktop);
+        let b=aluminos_desktop::shell::fit_on_output(
+            aluminos_scene::Rect{x:output.x.saturating_add(32),y:output.y.saturating_add(72),width:output.width.saturating_sub(64),height:output.height.saturating_sub(128)},output).map_err(|_|())?;
         self.desktop.set_bounds(self.window,b).map_err(|_|())?;self.desktop.focus_window(self.window).map_err(|_|())?;
         self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;
         Ok(crate::browser_input::Command::Resize{width:b.width,height:b.height-36})

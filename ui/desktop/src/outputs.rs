@@ -20,6 +20,17 @@ impl Layout {
     }
     pub fn outputs(&self)->&[Rect] {&self.outputs}
     pub fn extent(&self)->(u32,u32) {(self.width,self.height)}
+    /// Prefer the largest visible portion, with stable ordering at a boundary.
+    pub fn for_rect(&self,bounds:Rect)->usize {
+        let area=|r:&Rect| {
+            let width=(i64::from(r.x)+i64::from(r.width)).min(i64::from(bounds.x)+i64::from(bounds.width))-i64::from(r.x.max(bounds.x));
+            let height=(i64::from(r.y)+i64::from(r.height)).min(i64::from(bounds.y)+i64::from(bounds.height))-i64::from(r.y.max(bounds.y));
+            width.max(0) as u64*height.max(0) as u64
+        };
+        let mut selected=0;let mut best=0;
+        for (index,r) in self.outputs.iter().enumerate() {let overlap=area(r);if overlap>best {selected=index;best=overlap;}}
+        if best!=0 {selected}else {self.nearest(Point{x:bounds.x,y:bounds.y}).0}
+    }
     /// Nearest actual display pixel. Stable output order breaks equidistant ties.
     /// This prevents pointer capture and clicks from falling into layout holes.
     pub fn nearest(&self,point:Point)->(usize,Point) {

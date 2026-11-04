@@ -4,7 +4,7 @@ import { domMount, list, makeMount, modelOwner, view } from 'effectweb'
 import { taskWindows, decorationChrome, type Rect, type ShellBridge, type ShellState, type WindowRecord } from './model'
 import './style.css'
 import './themes.css'
-import { WorkspaceLayout } from './workspace'
+import { WorkspaceLayout, outputFor } from './workspace'
 import { DEFAULT_THEME, readTheme, writeTheme, resolveTheme, type Theme } from './theme'
 import { Icon } from './Icon'
 import { canLaunchApplication, canSelectInOs, connectionError, connectionStatus, serverName, type ConnectionBridge, type ConnectionSnapshot } from './connection'
@@ -93,7 +93,7 @@ function maximize(id: string) {
   perform(() => {
     const state = bridge().snapshot(), item = state.windows.find(w => w.id === id)
     if (!item || item.closing) return
-    layout.maximize(item, state.output, r => bounds(id, r)); refresh()
+    layout.maximize(item, outputFor(item.bounds, state), r => bounds(id, r)); refresh()
   })
 }
 function workspace(restore: boolean) {
@@ -212,7 +212,7 @@ const App = view<Model>(model => {
             <button type="button" class="reload" aria-label={`Reload ${piece.item.title || 'browser'}`} onClick={() => perform(() => accepted(bridge().reload(piece.item.id)))}><Icon name="reload" /></button>
           </form>
         </div> : <span class="window-title">{piece.item.title || 'Application'}</span>}
-        <button class="maximize" aria-label={`${layout.isMaximized(piece.item, state.output) ? 'Restore' : 'Maximize'} ${piece.item.title || 'window'}`} disabled={piece.item.closing} onPointerDown={(e: PointerEvent) => e.stopPropagation()} onClick={() => maximize(piece.item.id)}><Icon name={layout.isMaximized(piece.item, state.output) ? 'restore' : 'maximize'} /></button>
+        <button class="maximize" aria-label={`${layout.isMaximized(piece.item, outputFor(piece.item.bounds, state)) ? 'Restore' : 'Maximize'} ${piece.item.title || 'window'}`} disabled={piece.item.closing} onPointerDown={(e: PointerEvent) => e.stopPropagation()} onClick={() => maximize(piece.item.id)}><Icon name={layout.isMaximized(piece.item, outputFor(piece.item.bounds, state)) ? 'restore' : 'maximize'} /></button>
         <button class="close" aria-label={`Close ${piece.item.title || 'window'}`} disabled={piece.item.closing} onPointerDown={(e: PointerEvent) => e.stopPropagation()} onClick={() => perform(() => { accepted(bridge().close(piece.item.id)); refresh() })}>{piece.item.closing ? '...' : <Icon name="close" />}</button>
       </div> : <div class="resize-handle" role="separator" aria-label={`Resize ${piece.item.title || 'window'}`} />}
     </div>)}

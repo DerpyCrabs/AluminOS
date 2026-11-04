@@ -27,7 +27,9 @@
 #include <AluminOSBrowser/OwnedTask.h>
 #include <LibWeb/HTML/TraversableNavigable.h>
 extern "C" {
-struct ShellSnapshot {u64 revision,focused;u32 output_width,output_height,count;};
+struct ShellSnapshot {u64 revision,focused;u32 output_width,output_height,count,output_count;};
+struct ShellOutput {i32 x,y;u32 width,height;};
+ShellOutput aluminos_shell_output_v1(u32 index);
 struct ShellWindow {u64 id,view;i32 x,y;u32 width,height,application,closing;};
 ShellWindow aluminos_shell_window_v1(u32 index);
 ShellWindow aluminos_shell_new_browser_v1();
@@ -79,6 +81,7 @@ u64 metadata_revision=1;
 String previous_signature;
 void refresh_metadata(ShellSnapshot const& data) {
     StringBuilder signature;signature.appendff("{}:{}:{}:{}:{};",data.revision,data.focused,data.output_width,data.output_height,data.count);
+    for (u32 i=0;i<data.output_count;++i) {auto o=aluminos_shell_output_v1(i);signature.appendff("output:{}:{}:{}:{};",o.x,o.y,o.width,o.height);}
     signature.appendff("connection:{};",AluminOSDerp::connection_revision());
 #ifdef ALUMINOS_SHELL_INPUT_PROBE
     StringBuilder documents;
@@ -122,6 +125,14 @@ JS::ThrowCompletionOr<Value> snapshot(u64 surface_view,JS::VM& vm)
     put(*result,"layoutRevision"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,decoration.has_value()?aluminos_shell_decoration_revision_v1(surface_view):data.revision));
     auto output=JS::Object::create(realm,nullptr);
     put(*output,"width"sv,Value(data.output_width));put(*output,"height"sv,Value(data.output_height));put(*result,"output"sv,output);
+    auto outputs=TRY(JS::Array::create(realm,data.output_count));
+    for (u32 i=0;i<data.output_count;++i) {
+        auto native=aluminos_shell_output_v1(i);auto item=JS::Object::create(realm,nullptr);
+        put(*item,"x"sv,Value(native.x));put(*item,"y"sv,Value(native.y));
+        put(*item,"width"sv,Value(native.width));put(*item,"height"sv,Value(native.height));
+        TRY(outputs->create_data_property_or_throw(i,item));
+    }
+    put(*result,"outputs"sv,outputs);
     put(*result,"focused"sv,data.focused?Value(JS::PrimitiveString::create_from_unsigned_integer(vm,data.focused)):JS::js_null());
     auto windows=TRY(JS::Array::create(realm,records.size()));
     for (size_t i=0;i<records.size();++i) {

@@ -8,6 +8,7 @@ export interface ShellState {
   readonly surfaceWindowId?: string | null
   readonly theme?: import('./theme').Theme
   readonly revision: string; readonly layoutRevision: string; readonly output: { readonly width: number; readonly height: number }
+  readonly outputs?: readonly Rect[]
   readonly focused: string | null; readonly windows: readonly WindowRecord[]
 }
 export interface ShellBridge {

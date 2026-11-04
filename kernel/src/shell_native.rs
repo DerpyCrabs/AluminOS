@@ -1,7 +1,7 @@
 //! Owner-only shell bridge. Scalars cross ordinary native calls, never a protocol.
 use crate::browser_owner::shell_owner;
 #[repr(C)]
-pub struct Snapshot {pub revision:u64,pub focused:u64,pub output_width:u32,pub output_height:u32,pub count:u32}
+pub struct Snapshot {pub revision:u64,pub focused:u64,pub output_width:u32,pub output_height:u32,pub count:u32,pub output_count:u32}
 #[repr(C)]
 #[derive(Default)]
 pub struct Window {pub id:u64,pub view:u64,pub x:i32,pub y:i32,pub width:u32,pub height:u32,pub application:u32,pub closing:u32}
@@ -10,7 +10,15 @@ pub extern "C" fn aluminos_shell_snapshot_v1()->Snapshot {
  let owner=shell_owner();owner.assert_owner();
  owner.state(|s|{let o=s.output_info();
  let focused=s.window_registry.live().find(|(_,_,w,_,_)|Some(*w)==s.desktop.focused()).map_or(0,|(a,_,_,_,_)|a.0);
- Snapshot{revision:s.shell_revision,focused,output_width:o.width(),output_height:o.height(),count:s.window_registry.live().count() as u32}})
+ Snapshot{revision:s.shell_revision,focused,output_width:o.width(),output_height:o.height(),count:s.window_registry.live().count() as u32,output_count:s.desktop.output_layout().outputs().len() as u32}})
+}
+#[repr(C)]
+#[derive(Default)]
+pub struct Output {pub x:i32,pub y:i32,pub width:u32,pub height:u32}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_output_v1(index:u32)->Output {
+ let owner=shell_owner();owner.assert_owner();
+ owner.state(|s|s.desktop.output_layout().outputs().get(index as usize).map_or_else(Output::default,|r|Output{x:r.x,y:r.y,width:r.width,height:r.height}))
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_window_v1(index:u32)->Window {
@@ -188,8 +196,8 @@ pub fn dispatch(owner:&crate::browser_owner::BrowserOwner,command:crate::browser
 pub extern "C" fn aluminos_shell_new_browser_v1()->Window {
  let owner=shell_owner();owner.assert_owner();
  owner.state(|s|{
-  let o=s.output_info();let width=o.width().saturating_sub(96).min(800);let height=o.height().saturating_sub(120).min(560);
-  let Ok(bounds)=aluminos_desktop::shell::fit_window(&s.desktop,aluminos_scene::Rect{x:48,y:72,width,height}) else{return Window::default();};
+  let o=aluminos_desktop::shell::active_output(&s.desktop);let width=o.width.saturating_sub(96).min(800);let height=o.height.saturating_sub(120).min(560);
+  let Ok(bounds)=aluminos_desktop::shell::fit_on_output(aluminos_scene::Rect{x:o.x.saturating_add(48),y:o.y.saturating_add(72),width,height},o) else{return Window::default();};
   let Ok(id)=s.window_registry.create(&mut s.desktop,aluminos_desktop::shell::WindowRole::Browser,bounds,aluminos_scene::Color::rgba(255,255,255,255)) else{return Window::default();};
   let window=s.window_registry.window(id).expect("new window");s.desktop.set_resizable(window,true).expect("new window resize");
   let view=s.window_registry.view(id).expect("new view");s.shell_revision=s.shell_revision.checked_add(1).expect("shell revision");
