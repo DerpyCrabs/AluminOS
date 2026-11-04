@@ -11,8 +11,8 @@ struct aluminos_nvk_scene_draw {
 };
 /* Exclusive owner borrow until destroy; call from a schedulable thread without
  * holding the browser State lock or an interrupt mask. One recording at a time.
- * Current native nvkmd submission is synchronous; this session submits the whole
- * frame once, never once per window. Future asynchronous retirement belongs here. */
+ * The session submits a whole frame once, never once per window. Referenced
+ * resources remain owned until scene_poll observes render and display retirement. */
 VkResult aluminos_nvk_scene_create(void *, const struct aluminos_nvk_memory_ops *,
    const struct aluminos_nvk_render_info *, struct aluminos_nvk_scene **);
 void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *);

@@ -149,7 +149,11 @@ fi
 case_args=()
 if [[ -n "${5:-}" ]]; then case_args=(--case "$5"); fi
 if [[ "$2" == run && "${5:-}" == mesa-nvidia ]]; then
-    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS native Mesa GPU owner' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --native-mesa
+    skia_args=()
+    case "${ALUMINOS_SKIA_BUILD:-0}" in
+        0) ;; 1) skia_args+=(--require-skia);; *) echo 'Invalid Skia selector' >&2; exit 2;;
+    esac
+    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS native Mesa GPU owner' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --native-mesa "${skia_args[@]}"
 fi
 if [[ "$2" == run && "${5:-}" == browser-nvidia ]]; then
     browser_args=()

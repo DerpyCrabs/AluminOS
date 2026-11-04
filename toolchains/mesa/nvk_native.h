@@ -36,5 +36,6 @@ VkResult aluminos_nvk_create_instance(void *owner, const struct aluminos_nvk_mem
 bool aluminos_nvk_render_qualification(VkDevice, VkQueue, const VkPhysicalDeviceMemoryProperties *, unsigned);
 bool aluminos_nvk_device_qualification(VkPhysicalDevice, const VkPhysicalDeviceMemoryProperties *, unsigned);
 bool aluminos_nvk_frontend_qualification(void *, const struct aluminos_nvk_memory_ops *, const struct aluminos_nvk_render_info *);
+PFN_vkVoidFunction aluminos_nvk_instance_proc(VkInstance, const char *);
 bool aluminos_nvk_build_id(uint8_t *output, size_t size);
 #endif

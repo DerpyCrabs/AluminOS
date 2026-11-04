@@ -1736,5 +1736,30 @@ architecture, shared builds and implicit tool paths. The builder verifies every
 archive member's x86_64 machine and the defined `GrDirectContexts::MakeVulkan`
 implementation. The manifest records the archive, profile and license hashes.
 Skia's optional bundled VMA is disabled; integration must supply the explicit
-`VulkanMemoryAllocator` interface. This is a build prerequisite only: the archive
-is not yet linked into the guest, and its manifest declares runtime unverified.
+`VulkanMemoryAllocator` interface. The archive manifest records build verification only; hardware acceptance is
+recorded separately by the opt-in native Skia probe below.
+
+
+With the same selector, the `mesa-nvidia` image now links a Skia qualification
+probe and wraps the existing native Vulkan device/queue. Its explicit memory
+adapter uses dedicated allocations with accounting, coherent host mappings and
+no hidden submit/wait operations. This is the measured baseline for integration,
+not yet a pooled production allocator. Executable host tests cover memory-type
+selection, map reference counts, persistent mappings, OOM/map-failure cleanup,
+protected/noncoherent rejection and empty memory-type sets.
+
+The native instance-proc adapter implements enumeration of an empty layer registry;
+there is no Linux Vulkan loader/layer installation. All driver entrypoints still
+come from NVK. A regression executes the actual enumeration and dispatch code.
+This resolved the context-creation failure retained in `mind/run.vh13f7Ib`.
+
+`spark-2/run.X5kqQkd3` produced the qualified image, copied to
+`mind:/home/crab/Projects/AluminOS-build/target/nvidia/skia-X5kqQkd3-fat/`.
+Run with that directory as `ALUMINOS_VFIO_ESP` and
+`ALUMINOS_SKIA_BUILD=1 scripts/remote.sh run --target x86_64 --case mesa-nvidia --timeout 180`.
+Both cycles in `mind/run.NJpaoC9Y` set `skia_vulkan_verified=true`: Ganesh/Vulkan
+rendered an 80×64 background and rectangle, all 5120 pixels matched, and the
+adapter's live allocated bytes returned to zero after context teardown.
+The subsequent Mesa rendering, controlled-motion and shutdown validators also
+passed. Readback is an explicit test oracle here; this does not yet qualify
+GPU window sharing, Ladybird page rendering, fonts or browser performance.

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native_scene.h"
+#include "skia_native_context.h"
 #include "nvk_native_composite.h"
 #include "nvk_device.h"
 #include "nvk_entrypoints.h"
@@ -324,4 +325,17 @@ finish:
    if (memory) VK(s)->FreeMemory(s->device, memory, NULL);
    return result;
 #undef CHECK
+}
+
+VkResult aluminos_nvk_scene_skia_context(struct aluminos_nvk_scene *s, struct aluminos_skia_context *out)
+{
+   if (!s || !out || s->recording || s->pending || s->failed) return VK_ERROR_UNKNOWN;
+   PFN_vkEnumeratePhysicalDevices enumerate = (void *)nvk_GetInstanceProcAddr(s->instance, "vkEnumeratePhysicalDevices");
+   uint32_t count=1;
+   VkPhysicalDevice physical;
+   VkResult result=enumerate(s->instance,&count,&physical);
+   if(result!=VK_SUCCESS || count!=1) return VK_ERROR_INITIALIZATION_FAILED;
+   *out=(struct aluminos_skia_context){s->instance,physical,s->device,s->queue,aluminos_nvk_instance_proc,
+      (PFN_vkGetDeviceProcAddr)nvk_GetInstanceProcAddr(s->instance,"vkGetDeviceProcAddr")};
+   return out->device_proc ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }

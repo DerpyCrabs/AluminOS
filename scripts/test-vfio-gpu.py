@@ -21,6 +21,12 @@ def motion_fixture():
     return '\n'.join(rows)
 
 class AssignmentTests(unittest.TestCase):
+    def test_skia_requires_unique_render_and_reclamation_receipt(self):
+        good='AluminOS: SKIA backend=ganesh-vulkan pixels=5120 verified=1 allocator-live=0 readback=diagnostic'
+        self.assertTrue(v.validate_skia_result(good))
+        for bad in ['',good+'\n'+good,good.replace('verified=1','verified=0'),good.replace('allocator-live=0','allocator-live=1')]:
+            with self.assertRaises(RuntimeError):v.validate_skia_result(bad)
+
     def test_controlled_motion_preserves_slow_and_incomplete_results(self):
         serial = motion_fixture(); result = v.summarize_mesa_motion(serial)
         self.assertAlmostEqual(result['observed_presentations_per_second'],60,places=4)
@@ -39,7 +45,7 @@ class AssignmentTests(unittest.TestCase):
 
     def test_explicit_drag_duration_rejects_invalid_or_unrelated_runs(self):
         for args in [ ['--drag-seconds','0','--browser'], ['--drag-seconds','16','--seconds','15','--browser'],
-                     ['--browser-animation'], ['--browser-observe'], ['--browser-windows'], ['--browser-windows','--browser','--seconds','90'], ['--drag-seconds','10'], ['--drag-seconds','-1','--browser'] ]:
+                     ['--require-skia'], ['--browser-animation'], ['--browser-observe'], ['--browser-windows'], ['--browser-windows','--browser','--seconds','90'], ['--drag-seconds','10'], ['--drag-seconds','-1','--browser'] ]:
             with patch('sys.argv',['vfio-gpu.py']+args),patch.object(v,'preflight') as preflight:
                 with self.assertRaises(SystemExit) as error:v.main()
                 self.assertEqual(error.exception.code,2);preflight.assert_not_called()
@@ -50,6 +56,19 @@ class AssignmentTests(unittest.TestCase):
         with patch.object(v,'vm') as vm,patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
             v.run_cycle(out,300,None,'browser','0:1',240)
             vm.assert_called_once_with(out,300,None,'browser','0:1',240,False,False,False)
+
+    def test_skia_gate_controls_cycle_outcome(self):
+        parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests';parent.mkdir(parents=True,exist_ok=True)
+        marker='AluminOS: SKIA backend=ganesh-vulkan pixels=5120 verified=1 allocator-live=0 readback=diagnostic'
+        for text,accepted in [('',False),(marker,True)]:
+            out=Path(tempfile.mkdtemp(dir=parent));(out/'serial.log').write_text(text)
+            with patch.object(v,'vm'),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
+                if accepted:v.run_cycle(out,180,native_probe='mesa',require_skia=True)
+                else:
+                    with self.assertRaises(RuntimeError):v.run_cycle(out,180,native_probe='mesa',require_skia=True)
+            result=json.loads((out/'outcome.json').read_text())
+            self.assertEqual(result['success'],accepted)
+            self.assertEqual(result.get('skia_vulkan_verified',False),accepted)
 
     def test_observation_motion_repeats_and_returns_to_origin(self):
         import sys

@@ -52,6 +52,17 @@ def run(work, sdk):
     env['PATH'] = str(sdk/'host/python/bin') + ':' + env.get('PATH', '')
     subprocess.run([str(sdk/'host-browser/bin/gn'), 'gen', str(build)], cwd=source, env=env, check=True)
     subprocess.run([str(sdk/'host/python/bin/ninja'), '-C', str(build), '-j', '4', 'skia'], env=env, check=True)
+    here=Path(__file__).resolve().parent
+    host_test=build/'allocator-host-test'
+    subprocess.run(['c++','-std=c++20','-DSK_RELEASE','-DSK_USE_INTERNAL_VULKAN_HEADERS',
+        '-I'+str(source),'-I'+str(source/'include/third_party/vulkan'),'-I'+str(here),
+        str(here/'fixtures/skia/allocator.cpp'),'-o',str(host_test)],check=True)
+    subprocess.run([str(host_test)],check=True)
+    # Compile against the exact pinned Skia headers and native C++ driver.
+    subprocess.run([args['cxx'],'-std=c++20','-O2','-DSK_GANESH','-DSK_VULKAN','-DSK_RELEASE',
+        '-DSK_USE_INTERNAL_VULKAN_HEADERS','-I'+str(source),
+        '-I'+str(source/'include/third_party/vulkan'),'-I'+str(here),
+        '-c',str(here/'skia_native_probe.cpp'),'-o',str(build/'skia_native_probe.o')],env=env,check=True)
     archive = build/'libskia.a'
     tools = sdk/'host/usr/lib/llvm-19/bin'
     def output(command):

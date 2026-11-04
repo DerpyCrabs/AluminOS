@@ -277,6 +277,9 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         cmd.args(["--features","test-nvidia-compute"])
             .env("ALUMINOS_NAK_IMAGE",output.join("compute-image.bin"));
     }
+    if case==ImageCase::MesaNvidia && env::var("ALUMINOS_SKIA_BUILD").as_deref()==Ok("1") {
+        cmd.args(["--features","test-skia-nvidia"]);
+    }
     if matches!(case,ImageCase::Cxx|ImageCase::MesaNvidia) {
         if env::var("ALUMINOS_MESA_BUILD").as_deref() == Ok("1") {
             cmd.args(["--features", "test-mesa"])

@@ -191,6 +191,16 @@ fn main() {
             println!("cargo:rerun-if-changed={}",app_sources.display());
         }
         println!("cargo:rustc-link-arg=--start-group");
+        if env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() {
+            let work=PathBuf::from(env::var_os("ALUMINOS_MESA_WORK").expect("Skia native work"));
+            for name in ["skia_native_probe.o","libskia.a"] {
+                let path=work.join("skia-vulkan").join(name);
+                assert!(path.is_file());
+                println!("cargo:rustc-link-arg={}",path.display());
+                println!("cargo:rerun-if-changed={}",path.display());
+            }
+        }
+
         for name in &names[..archive_count] {
             println!("cargo:rustc-link-arg={}", inputs.join(name).display());
         }

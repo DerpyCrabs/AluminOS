@@ -129,6 +129,13 @@ impl Drop for SceneRenderer<'_> {
 
 #[cfg(feature="test-mesa-nvidia")]
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
+    #[cfg(feature="test-skia-nvidia")]
+    {
+        unsafe extern "C" {fn aluminos_skia_qualify(scene:*mut c_void)->i32;}
+        let renderer=SceneRenderer::new(gpu).expect("Skia native Vulkan session");
+        assert_eq!(unsafe {aluminos_skia_qualify(renderer.native.as_ptr())},0,"Skia Vulkan rendering");
+        drop(renderer);
+    }
     qualify_frames(gpu);
     benchmark::run(gpu);
 }

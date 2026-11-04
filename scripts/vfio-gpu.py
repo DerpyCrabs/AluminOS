@@ -631,6 +631,13 @@ def summarize_mesa_motion(serial):
                 measurements={key:stats(values) for key, values in phases.items()})
 
 
+def validate_skia_result(serial):
+    marker='AluminOS: SKIA backend=ganesh-vulkan pixels=5120 verified=1 allocator-live=0 readback=diagnostic'
+    if serial.splitlines().count(marker)!=1:
+        raise RuntimeError('Missing unique Skia Vulkan pixels and memory qualification')
+    return True
+
+
 def validate_mesa_result(code, serial):
     lines = serial.splitlines()
     topology = [line for line in lines if re.fullmatch(r'AluminOS: MESA topology=gsp sm=[1-9][0-9]* tpc=[1-9][0-9]* mp-per-tpc=[1-9][0-9]* warps=[1-9][0-9]* gpc=[1-9][0-9]*', line)]
@@ -1176,10 +1183,12 @@ def gpu_cycles_verified(outcomes):
                                    and o.get('gpu_presentation_verified') is True for o in outcomes)
 
 
-def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False):
+def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, require_skia=False):
     outcome = {'success': False, 'kind': 'nvidia-mesa-runtime' if native_probe == 'mesa' else 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
         vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe)
+        if require_skia:
+            outcome['skia_vulkan_verified']=validate_skia_result((directory/'serial.log').read_text())
         require_reserved(preflight())
         if native_probe:
             dma_environment()
@@ -1219,10 +1228,12 @@ def main():
     p.add_argument('--reserve', action='store_true', help='persistently reserve A2000 on this host')
     p.add_argument('--native-probe', action='store_true', help='validate an explicit AluminOS NVIDIA test image')
     p.add_argument('--native-compute', action='store_true', help='require NAK shader execution and guarded results')
+    p.add_argument('--require-skia', action='store_true', help='require Skia Ganesh/Vulkan pixel oracle and allocator reclamation')
     p.add_argument('--native-mesa', action='store_true', help='validate native Mesa task with retained GPU ownership')
     p.add_argument('--native-retained', action='store_true', help='validate retained NVIDIA display ownership')
     p.add_argument('--browser', action='store_true', help='validate real shell startup on the retained NVIDIA display')
     opts = p.parse_args()
+    if opts.require_skia and not opts.native_mesa:p.error('require-skia requires native-mesa')
     if opts.browser_observe and not opts.browser:p.error('browser-observe requires browser mode')
     if opts.browser_windows and (not opts.browser or opts.browser_animation or opts.seconds<150):p.error('browser-windows requires browser mode, at least 150 seconds and no animation workload')
     if opts.browser_animation and not opts.browser:p.error('browser-animation requires browser mode')
@@ -1259,7 +1270,7 @@ def main():
     print(f'Invocation: {out}', flush=True)
     (out/'requested-command.json').write_text(json.dumps({'action': 'vfio-setup' if opts.reserve else 'vfio',
         'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds,
-        'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_animation':opts.browser_animation, 'browser_windows':opts.browser_windows, 'browser_observe':opts.browser_observe}))
+        'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_animation':opts.browser_animation, 'browser_windows':opts.browser_windows, 'browser_observe':opts.browser_observe, 'require_skia':opts.require_skia}))
     result = {'kind': 'nvidia-mesa-runtime' if opts.native_mesa else 'nvidia-browser-startup' if opts.browser else 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
               'gpu_rendering_tested': False, 'nak_compute_requested': opts.native_probe == 'compute', 'cycles': 0, 'passed': False}
     def interrupted(signum, frame):
@@ -1280,7 +1291,7 @@ def main():
             def checks():
                 for i in range(2):
                     directory = out/f'cycle-{i+1}'
-                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows, opts.browser_observe and i==0)
+                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows, opts.browser_observe and i==0, require_skia=opts.require_skia)
                     result['cycles'] += 1
             checks()
             result['gpu_rendering_tested'] = gpu_cycles_verified([json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(2)])

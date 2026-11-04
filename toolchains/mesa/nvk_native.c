@@ -139,3 +139,18 @@ bool aluminos_nvk_frontend_qualification(void *owner,
    }
    return true;
 }
+
+/* The native runtime has no Vulkan loader/layer registry. Report that fact
+ * through the standard enumeration contract; delegate actual driver functions. */
+static VkResult VKAPI_CALL native_instance_layers(uint32_t *count, VkLayerProperties *properties)
+{
+   (void)properties;
+   *count=0;
+   return VK_SUCCESS;
+}
+PFN_vkVoidFunction aluminos_nvk_instance_proc(VkInstance instance, const char *name)
+{
+   if (name && strcmp(name,"vkEnumerateInstanceLayerProperties")==0)
+      return (PFN_vkVoidFunction)native_instance_layers;
+   return nvk_GetInstanceProcAddr(instance,name);
+}
