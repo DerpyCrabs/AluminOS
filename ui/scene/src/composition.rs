@@ -1,6 +1,6 @@
 //! Borrowed, clipped draw primitives for retained hardware composition.
 //! Traversal never rasterizes, copies or compares image pixels.
-use crate::{Bounds, Color, Content, Error, Image, NodeId, PixelFormat, Result, Scene};
+use crate::{Bounds, Color, Content, Error, Image, GpuImage, NodeId, PixelFormat, Result, Scene};
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,6 +17,7 @@ pub enum Source<'a> {
     Solid(Color),
     /// Pixel coordinates within this immutable view, without scaling.
     Image { image: &'a Image, x: u32, y: u32 },
+    GpuImage { image: &'a GpuImage, x: u32, y: u32 },
 }
 
 /// Logical leaf identity scoped to this Scene. Content replacement keeps the
@@ -42,10 +43,14 @@ pub struct ImageInfo {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
+    pub storage: ImageStorage,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageStorage { Cpu, Gpu }
 enum OwnedSource {
     Solid(Color),
     Image { image: Image, x: u32, y: u32 },
+    GpuImage { image: GpuImage, x: u32, y: u32 },
 }
 struct OwnedDraw { id: DrawId, destination: DrawRect, source: OwnedSource }
 
@@ -68,6 +73,7 @@ impl Composition {
     pub fn draws(&self) -> impl ExactSizeIterator<Item = Draw<'_>> {
         self.draws.iter().map(|draw| {
             let source = match &draw.source {
+                OwnedSource::GpuImage { image, x, y } => Source::GpuImage { image, x: *x, y: *y },
                 OwnedSource::Solid(color) => Source::Solid(*color),
                 OwnedSource::Image { image, x, y } => Source::Image { image, x: *x, y: *y },
             };
@@ -90,11 +96,17 @@ impl Scene {
             let mut image = |slot, image: &Image| -> Result<()> {
                 frame.images.try_reserve(1).map_err(|_| Error::NoSpace)?;
                 frame.images.push((DrawId { node, slot }, ImageInfo {
-                    width: image.width(), height: image.height(), format: image.format(),
+                    width: image.width(), height: image.height(), format: image.format(), storage: ImageStorage::Cpu,
                 }));
                 Ok(())
             };
             match &entry.node.content {
+                Content::GpuImage(value) => {
+                    frame.images.try_reserve(1).map_err(|_| Error::NoSpace)?;
+                    frame.images.push((DrawId { node, slot:0 }, ImageInfo {
+                        width:value.width(),height:value.height(),format:value.format(),storage:ImageStorage::Gpu,
+                    }));
+                },
                 Content::Image(value) => image(0, value)?,
                 Content::Images(values) => for (slot, (_, value)) in values.iter().enumerate() { image(slot, value)?; },
                 _ => {},
@@ -105,6 +117,7 @@ impl Scene {
             if failed { return; }
             if frame.draws.try_reserve(1).is_err() { failed = true; return; }
             let source = match draw.source {
+                Source::GpuImage { image, x, y } => OwnedSource::GpuImage { image:image.clone(), x, y },
                 Source::Solid(color) => OwnedSource::Solid(color),
                 Source::Image { image, x, y } => OwnedSource::Image { image: image.clone(), x, y },
             };
@@ -127,6 +140,9 @@ impl Scene {
                     Source::Image { image, .. } => Source::Image {
                         image, x: (area.left - x) as u32, y: (area.top - y) as u32,
                     },
+                    Source::GpuImage { image, .. } => Source::GpuImage {
+                        image, x: (area.left - x) as u32, y: (area.top - y) as u32,
+                    },
                     source => source,
                 };
                 visit(Draw { id: DrawId { node, slot }, destination: DrawRect {
@@ -140,6 +156,8 @@ impl Scene {
                 Content::Solid { width, height, color } => {
                     if color.a != 0 { emit(0, *width, *height, x, y, Source::Solid(*color)); }
                 },
+                Content::GpuImage(image) => emit(0,image.width(),image.height(),x,y,
+                    Source::GpuImage { image,x:0,y:0 }),
                 Content::Image(image) => emit(0, image.width(), image.height(), x, y,
                     Source::Image { image, x: 0, y: 0 }),
                 Content::Images(images) => for (slot, (position, image)) in images.iter().enumerate() {

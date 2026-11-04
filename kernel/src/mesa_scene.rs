@@ -2,13 +2,22 @@
 //! span these calls: Mesa can allocate, compile shaders and take scheduler locks.
 use super::*;
 use alloc::{collections::BTreeMap, vec::Vec};
-use aluminos_scene::{ImagePublication, PixelFormat};
-use aluminos_scene::composition::{Composition, DrawId, Source};
+use aluminos_scene::{GpuImage, GpuImageDomain, GpuImageRetirement, ImagePublication, PixelFormat};
+use aluminos_scene::composition::{Composition, DrawId, ImageStorage, Source};
 use core::{marker::PhantomData, ptr::NonNull};
 
 #[repr(C)]
 struct Draw {surface:*mut c_void,x:u32,y:u32,width:u32,height:u32,source_x:u32,source_y:u32,color:[f32;4]}
+/// Producer-owned Vulkan image, same device/queue as this renderer. The
+/// callback contract is nvk_native_scene_image.h; imported on the GPU task only.
+#[repr(C)]
+pub(crate) struct PublishedGpuImage {
+    pub image:u64,pub format:u32,pub width:u32,pub height:u32,pub owner:*mut c_void,
+    pub poll_ready:unsafe extern "C" fn(*mut c_void)->i32,
+    pub release:unsafe extern "C" fn(*mut c_void),
+}
 unsafe extern "C" {
+    fn aluminos_nvk_scene_import(scene:*mut c_void,image:*const PublishedGpuImage,out:*mut *mut c_void)->i32;
     fn aluminos_nvk_scene_create(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo,out:*mut *mut c_void)->i32;
     fn aluminos_nvk_scene_destroy(scene:*mut c_void);
     fn aluminos_nvk_scene_begin(scene:*mut c_void)->i32;
@@ -20,8 +29,10 @@ unsafe extern "C" {
 }
 fn check(status:i32)->Result<(),i32> {if status==0 {Ok(())}else{Err(status)}}
 struct Texture {native:NonNull<c_void>,width:u32,height:u32,format:PixelFormat,publication:Option<ImagePublication>}
+struct ImportedImage { native:NonNull<c_void>, retirement:GpuImageRetirement }
 pub(crate) struct SceneRenderer<'a> {
     native:NonNull<c_void>,width:u32,height:u32,textures:BTreeMap<DrawId,Texture>,draws:Vec<Draw>,failed:bool,pending:Option<Presented>,
+    gpu_domain:GpuImageDomain,gpu_images:BTreeMap<u64,ImportedImage>,
     _owner:PhantomData<&'a mut RetainedDisplay>,
 }
 #[derive(Debug)]
@@ -36,7 +47,21 @@ impl<'a> SceneRenderer<'a> {
         // lifetime prevents any Rust access or movement of that owner meanwhile.
         check(unsafe {aluminos_nvk_scene_create((gpu as *mut RetainedDisplay).cast(),&ops,&info,&mut native)})?;
         Ok(Self {native:NonNull::new(native).ok_or(-3)?,width:mode.width,height:mode.height,
-            textures:BTreeMap::new(),draws:Vec::new(),failed:false,pending:None,_owner:PhantomData})
+            textures:BTreeMap::new(),draws:Vec::new(),failed:false,pending:None,gpu_domain:GpuImageDomain::default(),gpu_images:BTreeMap::new(),_owner:PhantomData})
+    }
+    /// Caller retains producer ownership on every error, including NOT_READY.
+    /// On success the C session owns it until all scene leases and GPU work retire.
+    /// SAFETY: image/callbacks obey the same-device lifetime contract above.
+    pub(crate) unsafe fn import_gpu_image(&mut self,image:&PublishedGpuImage)->Result<GpuImage,i32> {
+        if self.failed || self.pending.is_some() {return Err(-13);}
+        let format=match image.format {37=>PixelFormat::Rgba8Premultiplied,44=>PixelFormat::Bgra8Premultiplied,_=>return Err(-11)};
+        // Allocate publication metadata before transferring producer ownership.
+        let (publication,retirement)=self.gpu_domain.publish(image.width,image.height,format).map_err(|_|-1)?;
+        let mut native=core::ptr::null_mut();
+        check(unsafe {aluminos_nvk_scene_import(self.native.as_ptr(),image,&mut native)})?;
+        // A successful import always returns a non-null surface by its ABI.
+        self.gpu_images.insert(publication.serial(),ImportedImage {native:NonNull::new(native).expect("imported GPU image"),retirement});
+        Ok(publication)
     }
     pub(crate) fn extent(&self)->(u32,u32) {(self.width,self.height)}
     /// Submit one GPU frame. Poll retires execution, publishes its flip, then
@@ -45,6 +70,13 @@ impl<'a> SceneRenderer<'a> {
         if self.failed {return Err(-4);}
         if self.pending.is_some() {return Err(-13);}
         if scene.extent() != self.extent() {return Err(-13);}
+        // Reject foreign/stale publications before recording or retiring any
+        // resources; caller admission mistakes do not poison the device session.
+        for draw in scene.draws() {
+            if let Source::GpuImage {image,..}=draw.source {
+                if !self.gpu_domain.owns(image) || !self.gpu_images.contains_key(&image.serial()) {return Err(-13);}
+            }
+        }
         match self.present_inner(scene) {
             Ok(result)=>{self.pending=Some(result);Ok(())},
             Err(error)=>{self.failed=true;Err(error)},
@@ -69,10 +101,18 @@ impl<'a> SceneRenderer<'a> {
     fn present_inner(&mut self,scene:&Composition)->Result<Presented,i32> {
         // Keep offscreen publications cached. A window moving out and back in
         // still owns its texture; only removed/replaced leaves retire resources.
+        // No submitted frame remains here. Weak leases cannot run foreign
+        // destructors under UI locks; all resource release happens on this task.
+        let gpu_retired:Vec<_>=self.gpu_images.iter().filter_map(|(&id,image)|image.retirement.retired().then_some(id)).collect();
+        for id in gpu_retired {
+            let image=&self.gpu_images[&id];
+            check(unsafe {aluminos_nvk_scene_release(self.native.as_ptr(),image.native.as_ptr())})?;
+            self.gpu_images.remove(&id);
+        }
         let mut retired=Vec::new();
         for (&id,t) in &self.textures {
             let image=scene.image_info(id);
-            if image.is_none_or(|i|i.width!=t.width || i.height!=t.height || i.format!=t.format) {retired.push(id);}
+            if image.is_none_or(|i|i.storage!=ImageStorage::Cpu || i.width!=t.width || i.height!=t.height || i.format!=t.format) {retired.push(id);}
         }
         for id in retired {
             let t=self.textures.get(&id).expect("retained texture");
@@ -98,6 +138,11 @@ impl<'a> SceneRenderer<'a> {
             let r=draw.destination;
             let mut native=Draw {surface:core::ptr::null_mut(),x:r.x,y:r.y,width:r.width,height:r.height,source_x:0,source_y:0,color:[0.;4]};
             match draw.source {
+                Source::GpuImage {image,x,y}=>{
+                    if !self.gpu_domain.owns(image) {return Err(-13);}
+                    let retained=self.gpu_images.get(&image.serial()).ok_or(-13)?;
+                    native.surface=retained.native.as_ptr();native.source_x=x;native.source_y=y;
+                },
                 Source::Solid(color)=>{
                     // Match CpuRenderer's integer premultiplication before
                     // converting channels to Vulkan UNORM blend inputs.
@@ -120,7 +165,7 @@ impl<'a> SceneRenderer<'a> {
             self.draws.push(native);
         }
         check(unsafe {aluminos_nvk_scene_submit(self.native.as_ptr(),self.draws.as_ptr(),self.draws.len() as u32)})?;
-        Ok(Presented {stamp:0,uploaded,textures:self.textures.len(),draws:self.draws.len()})
+        Ok(Presented {stamp:0,uploaded,textures:self.textures.len()+self.gpu_images.len(),draws:self.draws.len()})
     }
 }
 impl Drop for SceneRenderer<'_> {
@@ -131,13 +176,59 @@ impl Drop for SceneRenderer<'_> {
 pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     #[cfg(feature="test-skia-nvidia")]
     {
-        unsafe extern "C" {fn aluminos_skia_qualify(scene:*mut c_void)->i32;}
-        let renderer=SceneRenderer::new(gpu).expect("Skia native Vulkan session");
-        assert_eq!(unsafe {aluminos_skia_qualify(renderer.native.as_ptr())},0,"Skia Vulkan rendering");
+        unsafe extern "C" {fn aluminos_skia_qualify(scene:*mut c_void,owner:*mut c_void,
+            receive:unsafe extern "C" fn(*mut c_void,*const PublishedGpuImage,u32)->i32)->i32;}
+        let mut renderer=SceneRenderer::new(gpu).expect("Skia native Vulkan session");
+        assert_eq!(unsafe {aluminos_skia_qualify(renderer.native.as_ptr(),(&mut renderer as *mut SceneRenderer<'_>).cast(),qualify_gpu_publication)},0,"Skia retained GPU rendering");
         drop(renderer);
     }
     qualify_frames(gpu);
     benchmark::run(gpu);
+}
+
+#[cfg(feature="test-skia-nvidia")]
+unsafe extern "C" fn qualify_gpu_publication(owner:*mut c_void,source:*const PublishedGpuImage,format:u32)->i32 {
+    use aluminos_scene::{Content,Node,Point,Scene};
+    // SAFETY: synchronous qualification callback; the caller lends this exact
+    // renderer and transfers the producer image reference for this invocation.
+    let renderer=unsafe {&mut *owner.cast::<SceneRenderer<'_>>()};
+    let source=unsafe {&*source};
+    let image=match unsafe {renderer.import_gpu_image(source)} {
+        Ok(image)=>image,
+        Err(error)=>{unsafe {(source.release)(source.owner)};return error;},
+    };
+    let mut scene=Scene::new();
+    let id=scene.insert(None,Node {content:Content::GpuImage(image),..Node::group()}).unwrap();
+    let (width,height)=renderer.extent();assert!(width>=128&&height>=96);
+    assert!(format==37||format==44);
+    let mut foreign_domain=GpuImageDomain::default();
+    let (foreign,_)=foreign_domain.publish(80,64,PixelFormat::Rgba8Premultiplied).unwrap();
+    let mut foreign_scene=Scene::new();
+    foreign_scene.insert(None,Node{content:Content::GpuImage(foreign),..Node::group()}).unwrap();
+    assert_eq!(renderer.submit(&foreign_scene.capture_composition(width,height).unwrap()),Err(-13));
+    assert!(!renderer.failed && renderer.pending.is_none(),"foreign publication must not poison the renderer");
+    let mut pixels=alloc::vec![0u32;width as usize*height as usize];
+    unsafe extern "C" {fn aluminos_nvk_scene_readback(scene:*mut c_void,out:*mut u8,bytes:usize,stride:usize)->i32;}
+    for frame in 0..3 {
+        let left=if frame==1 {40}else{0};
+        if frame==1 {let mut node=scene.get(id).unwrap().clone();node.position=Point{x:40,y:0};scene.update(id,node).unwrap();}
+        if frame==2 {scene.remove(id).unwrap();}
+        let packet=scene.capture_composition(width,height).unwrap();
+        renderer.submit(&packet).expect("retained Skia image submission");
+        drop(packet); // The backend keeps GPU resources through retirement.
+        assert_eq!(renderer.gpu_images.len(),if frame<2 {1}else{0});
+        let result=loop {if let Some(result)=renderer.poll().expect("Skia scene retirement") {break result;}core::hint::spin_loop();};
+        assert_eq!(result.uploaded,0,"GPU publications must not upload CPU pixels");
+        check(unsafe {aluminos_nvk_scene_readback(renderer.native.as_ptr(),pixels.as_mut_ptr().cast(),pixels.len()*4,width as usize*4)}).expect("Skia final scanout oracle");
+        for y in 0..96 {for x in 0..128 {
+            let expected=if frame<2 && x>=left && x<left+80 && y<64 {
+                let red=x>=left+8&&x<left+40&&y>=8&&y<32;
+                if red!=(format==44) {0xff0000ff}else{0xffff0000}
+            }else{0};
+            assert_eq!(pixels[y*width as usize+x],expected,"Skia retained frame={frame} x={x} y={y}");
+        }}
+    }
+    0
 }
 
 #[cfg(feature="test-mesa-nvidia")]

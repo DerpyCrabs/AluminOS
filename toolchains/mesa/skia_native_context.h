@@ -19,7 +19,11 @@ struct aluminos_skia_context {
     VkFormat format;
 };
 VkResult aluminos_nvk_scene_skia_context(struct aluminos_nvk_scene*,struct aluminos_skia_context*);
-int aluminos_skia_qualify(struct aluminos_nvk_scene*);
+struct aluminos_nvk_published_image;
+/* Test receiver takes ownership unconditionally and returns zero only after
+ * verifying composition and releasing the image on the renderer task. */
+typedef int (*aluminos_skia_receiver)(void*,const struct aluminos_nvk_published_image*,VkFormat);
+int aluminos_skia_qualify(struct aluminos_nvk_scene*,void*,aluminos_skia_receiver);
 #ifdef __cplusplus
 }
 #endif

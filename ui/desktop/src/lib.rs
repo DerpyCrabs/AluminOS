@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use aluminos_input::{Axis, Button, Event, InputSink};
 pub use aluminos_scene::Error;
 use aluminos_scene::{
-    Color, Content, CpuRenderer, Frame, Image, Node, NodeId, Point, Rect, Renderer, Scene,
+    Color, Content, CpuRenderer, Frame, Image, GpuImage, Node, NodeId, Point, Rect, Renderer, Scene,
 };
 pub const CURSOR_WIDTH:u32=16;
 pub const CURSOR_HEIGHT:u32=24;
@@ -550,6 +550,28 @@ impl Desktop {
         if let Some(damage)=damage {self.damage=damage;}
         Ok(())
     }
+    /// Publish an immutable GPU body without mapping or comparing its pixels.
+    /// Damage is in content coordinates; None means the whole body. A shape or
+    /// storage change always invalidates the body, including newly exposed pixels.
+    pub fn set_configured_gpu_content(&mut self,id:WindowId,image:GpuImage,configure:u64,damage:Option<&[Rect]>)->Result<(),Error> {
+        let window=self.windows.iter().find(|w|w.id==id).ok_or(Error::InvalidNode)?;
+        let mut node=self.scene.get(window.content)?.clone();
+        let bounds=window.bounds;
+        let same_extent=matches!(&node.content,Content::GpuImage(old) if old.width()==image.width() && old.height()==image.height() && old.format()==image.format());
+        let prepared=if !same_extent || damage.is_none() {
+            self.prepare_damage(core::iter::once(Rect{y:bounds.y+36,height:bounds.height-36,..bounds}))?
+        } else {
+            self.prepare_damage(damage.unwrap().iter().filter_map(|&r| {
+                let r=clip_damage(image.width().min(bounds.width),image.height().min(bounds.height-36),r)?;
+                Some(Rect{x:bounds.x+r.x,y:bounds.y+36+r.y,..r})
+            }))?
+        };
+        node.content=Content::GpuImage(image);
+        self.scene.update(window.content,node)?;
+        self.windows.iter_mut().find(|w|w.id==id).expect("GPU content window").configure=configure;
+        if let Some(damage)=prepared {self.damage=damage;}
+        Ok(())
+    }
     /// Select an independent display cursor plane without changing input routing.
     pub fn set_cursor_plane(&mut self, enabled: bool) -> Result<(), Error> {
         self.scene.get(self.cursor)?;
@@ -611,6 +633,7 @@ impl Desktop {
     pub fn content_snapshot_bytes(&self, id: WindowId) -> Result<usize, Error> {
         let window=self.windows.iter().find(|w|w.id==id).ok_or(Error::InvalidNode)?;
         match &self.scene.get(window.content)?.content {
+            Content::GpuImage(_)=>Err(Error::GpuImageRequiresBackend),
             Content::Image(image)=>image.stride().checked_mul(image.height() as usize).ok_or(Error::InvalidFrame),
             _=>Ok(0),
         }
@@ -965,6 +988,7 @@ impl InputSink for Desktop {
 
 // A single proposed geometry change, not another retained window registry.
 fn snapshot_node(node:&Node)->Result<Node,Error> {
+    if matches!(node.content,Content::GpuImage(_)) {return Err(Error::GpuImageRequiresBackend);}
     let mut node=node.clone();
     if let Content::Image(image)=&node.content {
         let mut snapshot=Frame::new_with_format(image.width(),image.height(),image.stride(),image.format())?;

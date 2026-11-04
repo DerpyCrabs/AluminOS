@@ -1782,7 +1782,7 @@ Skia's default bottom-left origin caused the preserved failure
 `mind/run.Ttx9WMb4`; explicitly creating top-left surfaces fixes it without a copy.
 
 Build `spark-2/run.Ao6qvlH9` and both host-validated cycles of
-`mind/run.TcLykxZF` pass the new import/pixel/owner-reclamation checks, followed by
+`mind/run.TcLykxZF` passed the initial import/pixel/owner-reclamation checks, followed by
 the existing native compositor and shutdown checks. Raw evidence is under
 `target/remote-evidence/{spark-2,mind}/` and build transcripts under
 `target/skia-vulkan-research/`. Reproduce using the current build:
@@ -1790,10 +1790,29 @@ the existing native compositor and shutdown checks. Raw evidence is under
 ```sh
 ALUMINOS_SKIA_BUILD=1 ALUMINOS_MESA_BUILD=1 scripts/remote.sh build --target x86_64 --case mesa-nvidia
 # Transfer the reported FAT directory to Mind, then:
-ALUMINOS_SKIA_BUILD=1 ALUMINOS_VFIO_ESP=/home/crab/Projects/AluminOS-build/target/nvidia/skia-import-Ao6qvlH9-fat scripts/remote.sh run --target x86_64 --case mesa-nvidia --timeout 180
+ALUMINOS_SKIA_BUILD=1 ALUMINOS_VFIO_ESP=/home/crab/Projects/AluminOS-build/target/nvidia/skia-scene-7AztsLy7-fat scripts/remote.sh run --target x86_64 --case mesa-nvidia --timeout 180
 ```
 
 This qualifies GPU image sharing, not Ladybird page integration or frame rate.
 The probe polls readiness with a deadline; production import itself performs
 only one observation. The native queue's existing serialization and the dedicated
 Skia allocator remain work for the browser integration and performance stages.
+
+
+GPU publications now pass through `aluminos-scene::Content::GpuImage` and the
+production Rust scene renderer. The scene holds only extent, format and a lease;
+it contains neither CPU pixels nor Vulkan handles/callbacks. Renderer namespaces
+prevent cross-device/stale identity aliasing. Weak retirement probes let the GPU
+task release imported resources only after scene readers and submitted work end.
+Desktop GPU content accepts producer damage, invalidates changed extents and
+keeps CPU snapshots explicit errors. CPU chrome outside GPU damage remains usable.
+
+Host report `mind/run.Kl3zRNTg` covers namespace/republication identity, clipping,
+resize/replacement, close with an outstanding composition, damage and CPU-path
+rejection before mutation. Build `spark-2/run.7AztsLy7`, hardware report
+`mind/run.cZsRFH1M`: both complete host-validated cycles passed. The current Skia
+probe uses the real Rust retained scene for two positions and closure, checks
+36864 final-scanout pixels, zero CPU uploads and final allocator reclamation.
+It also rejects a foreign renderer publication without poisoning the live session.
+The current receipt requires `scene=retained`; earlier probe images no longer
+satisfy it. Ladybird `PaintingSurface`/render-thread integration remains pending.

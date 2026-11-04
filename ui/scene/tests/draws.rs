@@ -36,6 +36,7 @@ fn clipped_draw_stream_matches_cpu_pixels_and_order() {
             assert!(r.x + r.width <= 17 && r.y + r.height <= 15);
             for y in 0..r.height { for x in 0..r.width {
                 let src = match draw.source {
+                    Source::GpuImage { .. } => panic!("CPU fixture contains GPU image"),
                     Source::Solid(c) => [
                         ((c.r as u32 * c.a as u32 + 127) / 255) as u8,
                         ((c.g as u32 * c.a as u32 + 127) / 255) as u8,

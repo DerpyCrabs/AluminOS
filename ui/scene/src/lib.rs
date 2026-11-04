@@ -5,6 +5,8 @@ extern crate alloc;
 
 pub mod surface;
 pub mod composition;
+pub mod gpu;
+pub use gpu::{GpuImage, GpuImageDomain, GpuImageRetirement};
 pub use surface::{SurfaceError, SurfaceId, SurfacePool};
 
 use alloc::{collections::BTreeMap, sync::{Arc, Weak}, vec::Vec};
@@ -16,6 +18,7 @@ pub enum Error {
     InvalidNode,
     IdExhausted,
     InvalidFrame,
+    GpuImageRequiresBackend,
     InvalidPremultipliedPixel,
     NoSpace,
 }
@@ -62,6 +65,8 @@ pub enum Content {
     Group,
     /// Exact-size pixels; position and clips apply without scaling.
     Image(Image),
+    /// Immutable backend-owned image; no CPU pixel storage.
+    GpuImage(GpuImage),
     /// Prepared immutable leaf images in local draw order. Owning the vector
     /// lets callers reserve fallibly, then publish with allocation-free update.
     Images(Vec<(Point,Image)>),
@@ -112,6 +117,10 @@ pub struct Scene {
 impl Scene {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn has_gpu_images(&self) -> bool {
+        self.nodes.values().any(|entry| matches!(entry.node.content, Content::GpuImage(_)))
     }
 
     pub fn insert(&mut self, parent: Option<NodeId>, node: Node) -> Result<NodeId> {
@@ -479,6 +488,7 @@ impl Bounds {
 
 impl Renderer for CpuRenderer {
     fn render(&mut self, scene: &Scene, frame: &mut Frame) {
+        assert!(!scene.gpu_intersects(Bounds::rect(0,0,frame.width,frame.height)), "GPU images require a GPU renderer");
         frame.validated_pixels = false;
         frame.known_opaque = false;
         frame.bytes.fill(0);
@@ -493,6 +503,7 @@ impl CpuRenderer {
     /// Replace the clipped damage union, preserving pixel format, other pixels
     /// and row padding. Regions start from transparent black.
     pub fn render_damage(&mut self, scene: &Scene, frame: &mut Frame, damage: &[Rect]) -> Result<()> {
+        self.check_cpu_damage(scene,frame,damage)?;
         self.paint_damage(scene, frame, damage, true);
         Ok(())
     }
@@ -501,7 +512,18 @@ impl CpuRenderer {
     /// clear or copy. Each pixel in the damage union is painted exactly once.
     /// The caller owns restoration of any chrome removed from the base image.
     pub fn composite_damage(&mut self, scene: &Scene, frame: &mut Frame, damage: &[Rect]) -> Result<()> {
+        self.check_cpu_damage(scene,frame,damage)?;
         self.paint_damage(scene, frame, damage, false);
+        Ok(())
+    }
+
+    fn check_cpu_damage(&self,scene:&Scene,frame:&Frame,damage:&[Rect])->Result<()> {
+        if scene.has_gpu_images() {
+            let screen=Bounds::rect(0,0,frame.width,frame.height);
+            if damage.iter().any(|r|scene.gpu_intersects(screen.intersect(Bounds::rect(i64::from(r.x),i64::from(r.y),r.width,r.height)))) {
+                return Err(Error::GpuImageRequiresBackend);
+            }
+        }
         Ok(())
     }
 
@@ -578,6 +600,18 @@ impl CpuRenderer {
 }
 
 impl Scene {
+    fn gpu_intersects(&self,screen:Bounds)->bool {
+        if !self.has_gpu_images() {return false;}
+        let mut found=false;
+        self.visit_content(screen,|_,content,clip,x,y| {
+            if let Content::GpuImage(image)=content {
+                let area=clip.intersect(Bounds::rect(x,y,image.width(),image.height()));
+                found |= area.left<area.right && area.top<area.bottom;
+            }
+        });
+        found
+    }
+
     fn visit_content<'a>(&'a self, screen: Bounds,
         mut visit: impl FnMut(NodeId, &'a Content, Bounds, i64, i64)) {
         let mut pending = Vec::new();

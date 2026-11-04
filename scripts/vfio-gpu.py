@@ -632,7 +632,7 @@ def summarize_mesa_motion(serial):
 
 
 def validate_skia_result(serial):
-    marker='AluminOS: SKIA backend=ganesh-vulkan pixels=24576 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=2 uploads=0 releases=1'
+    marker='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=1 scene=retained'
     if serial.splitlines().count(marker)!=1:
         raise RuntimeError('Missing unique Skia Vulkan pixels and memory qualification')
     return True
