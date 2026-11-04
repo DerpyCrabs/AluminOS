@@ -232,6 +232,10 @@ pub unsafe trait NativeServices {
     /// Existing committed bytes remain stable, including across scoped pins.
     /// Publication failure quarantines; no possibly mapped backing is released.
     fn commit_address_space(&self, _owner: &mut Self::Reservation, _offset: usize, _pages: Self::Pages) -> Result<()> { Err(Error::Unsupported) }
+    /// Revoke a fully committed page range while retaining its reserved VA.
+    /// Caller excludes accesses and pins. Return backing only after every CPU
+    /// invalidates it. Failure quarantines the reservation at the caller.
+    fn decommit_address_space(&self, _owner: &mut Self::Reservation, _offset: usize, _bytes: usize) -> Result<()> { Err(Error::Unsupported) }
     /// Caller quiesces all accesses/pins. Return backing only after full revoke.
     fn release_address_space(&self, _owner: Self::Reservation) -> Result<()> { Err(Error::Unsupported) }
     type Mapping: MappingLease;

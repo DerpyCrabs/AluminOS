@@ -167,3 +167,38 @@ fn budget_excludes_reservations_and_tracks_owned_leases() {
     drop(b);
     assert_eq!(pool.memory_budget(), (20 * PAGE_SIZE, 20 * PAGE_SIZE));
 }
+
+#[test]
+fn split_leases_reclaim_only_the_released_subrange() {
+    for order in [[0,1,2],[2,1,0],[1,0,2],[1,2,0]] {
+        let pool=NumericFramePool::<8>::new(&[range(1,16)],&[]).unwrap();
+        let mut prefix=pool.allocate(16,1).unwrap();
+        let mut middle=prefix.split_off(4).unwrap();
+        let suffix=middle.split_off(6).unwrap();
+        assert_eq!(prefix.range(),range(1,4));
+        assert_eq!(middle.range(),range(5,6));
+        assert_eq!(suffix.range(),range(11,6));
+        assert_eq!(pool.availability().1,0);
+        let mut parts=[Some(prefix),Some(middle),Some(suffix)];
+        let mut free=0;
+        for index in order {
+            let part=parts[index].take().unwrap();
+            let expected=part.range();free+=expected.page_count();drop(part);
+            assert_eq!(pool.availability().1,free);
+            let temporary=pool.allocate(expected.page_count(),1).unwrap();
+            for live in parts.iter().flatten() { assert!(!temporary.range().overlaps(live.range())); }
+            drop(temporary);
+        }
+        assert_eq!(pool.availability(),(1,16,16));
+    }
+}
+#[test]
+fn failed_split_preserves_the_original_lease() {
+    let pool=NumericFramePool::<1>::new(&[range(0,8)],&[]).unwrap();
+    let mut owner=pool.allocate(8,1).unwrap();
+    for at in [0,8,u64::MAX] { assert_eq!(owner.split_off(at).err(),Some(FrameError::InvalidRequest)); }
+    assert_eq!(owner.split_off(4).err(),Some(FrameError::Capacity));
+    assert_eq!(owner.range(),range(0,8));
+    assert_eq!(pool.availability().1,0);
+    drop(owner);assert_eq!(pool.availability(),(1,8,8));
+}

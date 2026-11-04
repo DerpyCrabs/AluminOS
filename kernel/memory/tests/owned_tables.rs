@@ -339,3 +339,33 @@ fn promoted<F:TableEncoder+Copy>(f:F) {
     let plan=owner.prepare_extension::<8>(request(4096)).unwrap();publish(plan,|writes|apply(&mut store,writes)).unwrap();
     assert_eq!(owner.audit().unwrap().leaf_pages,8194);
 }
+
+#[test]
+fn partial_retirement_preserves_neighbors_and_translation_identity() {
+    partial_retirement(arm()); partial_retirement(x86());
+}
+fn partial_retirement<F: TableEncoder + Copy>(f:F) {
+        let whole=mapping(0x400000,0x800000,8,Permissions::ReadWrite);
+        let (mut owner,mut store)=fixture(f,64,whole);
+        let middle=mapping(0x402000,0x802000,3,Permissions::ReadWrite);
+        let before=store.pages.borrow().clone();
+        let wrong=mapping(0x402000,0x902000,3,Permissions::ReadWrite);
+        assert!(owner.isolate_owned_intention(wrong).is_err());
+        assert!(owner.isolate_owned_intention(mapping(0x402000,0x802000,3,Permissions::ReadOnly)).is_err());
+        owner.isolate_owned_intention(middle).unwrap();
+        assert_eq!(*store.pages.borrow(),before);
+        assert!(owner.covers(whole));
+        assert_eq!(owner.audit().unwrap().leaf_pages,8);
+        publish(owner.prepare_change::<16>(middle,None).unwrap(),|w|apply(&mut store,w)).unwrap();
+        assert!(owner.covers(mapping(0x400000,0x800000,2,Permissions::ReadWrite)));
+        assert!(owner.covers(mapping(0x405000,0x805000,3,Permissions::ReadWrite)));
+        assert!(!owner.covers(middle));
+        assert_eq!(owner.audit().unwrap().leaf_pages,5);
+        publish(owner.prepare_extension::<16>(middle).unwrap(),|w|apply(&mut store,w)).unwrap();
+        // Recombine across all three recorded extents without PTE mutation.
+        let before=store.pages.borrow().clone();
+        owner.isolate_owned_intention(whole).unwrap();
+        assert_eq!(*store.pages.borrow(),before);
+        publish(owner.prepare_change::<16>(whole,None).unwrap(),|w|apply(&mut store,w)).unwrap();
+        assert_eq!(owner.audit().unwrap().leaf_pages,0);
+}

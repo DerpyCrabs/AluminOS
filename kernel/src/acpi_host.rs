@@ -1143,7 +1143,7 @@ mod native {
             self.with(|s| self.active.present(frame))
         }
         /// Native whole-allocation virtual view; all POSIX policy stays outside Host.
-        #[cfg(any(feature="test-cxx",all(target_arch="x86_64",feature="test-smp-runtime")))]
+        #[cfg(any(feature="test-cxx",feature="test-smp-runtime"))]
         pub fn reserve_owned(&self, bytes: u64, alignment: u64) -> Result<crate::arch::memory::owned::OwnedReservation> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
@@ -1151,14 +1151,21 @@ mod native {
             // table failures already poison the independently owned service.
             self.active.reserve(bytes, alignment).map_err(|_| HostError::Denied)
         }
-        #[cfg(any(feature="test-cxx",all(target_arch="x86_64",feature="test-smp-runtime")))]
+        #[cfg(any(feature="test-cxx",feature="test-smp-runtime"))]
         pub fn commit_owned(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
             offset: u64, pages: crate::frame_owner::Pages<'static>) -> Result<()> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
             if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
             self.active.commit(owner, offset, pages).map_err(|_| { self.admission.poison(); HostError::Denied })
         }
-        #[cfg(any(feature="test-cxx",all(target_arch="x86_64",feature="test-smp-runtime")))]
+        #[cfg(any(feature="test-cxx",feature="test-smp-runtime"))]
+        pub fn decommit_owned(&self, owner: &mut crate::arch::memory::owned::OwnedReservation,
+            offset: u64, bytes: u64) -> Result<crate::arch::memory::owned::RetiredReservation> {
+            let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;
+            if !self.admission.shared_mapping_allowed(cpu) { return Err(HostError::Denied); }
+            self.active.decommit(owner, offset, bytes).map_err(|_| HostError::Denied)
+        }
+        #[cfg(any(feature="test-cxx",feature="test-smp-runtime"))]
         pub fn retire_reserved(&self, owner: crate::arch::memory::owned::OwnedReservation)
             -> Result<crate::arch::memory::owned::RetiredReservation> {
             let cpu = crate::arch::runtime::current_cpu_index().ok_or(HostError::Denied)?;

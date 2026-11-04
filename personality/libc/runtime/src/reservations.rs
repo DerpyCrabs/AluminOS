@@ -44,6 +44,16 @@ impl<R: ReservationLease, const N: usize> Reservations<R,N> {
         let e = self.entries.get_mut(slot).and_then(Option::as_mut).ok_or(Error::Io)?;
         e.pins = e.pins.checked_sub(1).ok_or(Error::Io)?; Ok(())
     }
+    fn decommit_entry(&mut self, address: usize, bytes: usize) -> Result<(usize, &mut Entry<R>)> {
+        let end=address.checked_add(bytes).ok_or(Error::Invalid)?;
+        let slot=self.index.overlap(address,end).ok_or(Error::Invalid)?;
+        let e=self.entries[slot].as_mut().ok_or(Error::Io)?;
+        let offset=address.checked_sub(e.owner.base().as_ptr() as usize).ok_or(Error::Invalid)?;
+        if !e.healthy { return Err(Error::Io); }
+        if e.preparing || e.pins != 0 { return Err(Error::Busy); }
+        if !e.owner.committed(offset,bytes) { return Err(Error::Invalid); }
+        Ok((offset,e))
+    }
     fn remove(&mut self, address: usize, bytes: usize) -> Result<R> {
         let slot = self.index.exact(address).ok_or(Error::Invalid)?;
         let e = self.entries[slot].as_ref().ok_or(Error::Io)?;
@@ -112,6 +122,24 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         })())
     }
     /// # Safety
+    /// The caller ended every access to this committed page range. The address
+    /// remains reserved; subsequent commitment provides fresh-zero backing.
+    pub unsafe fn anon_decommit(&self, pointer: *mut c_void, bytes: usize) -> i32 {
+        self.check(); code((|| {
+            extent(bytes)?;
+            let address=pointer as usize;
+            if address==0 || address%4096!=0 { return Err(Error::Invalid); }
+            self.memory(|s| {
+                let (offset,e)=s.reservations.decommit_entry(address,bytes)?;
+                e.healthy=false;
+                self.backend.decommit_address_space(&mut e.owner,offset,bytes)?;
+                if !e.owner.vacant(offset,bytes) { self.backend.fatal(); }
+                e.healthy=true;
+                Ok(())
+            })
+        })())
+    }
+    /// # Safety
     /// Exact reservation; every foreign access has ended, including suspended
     /// threads, retained pointers and allocator headers. Pins reject retirement.
     pub unsafe fn anon_release(&self, pointer: *mut c_void, bytes: usize) -> i32 {
@@ -124,5 +152,35 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
                 self.backend.release_address_space(owner)
             })
         })())
+    }
+}
+
+#[cfg(test)]
+mod decommit_tests {
+    use super::*;
+    use core::ptr::NonNull;
+    struct Reservation;
+    // Numeric fixture; no memory is accessed or native mapping minted.
+    unsafe impl ReservationLease for Reservation {
+        fn base(&self)->NonNull<u8> { NonNull::new(0x1000 as *mut u8).unwrap() }
+        fn bytes(&self)->usize { 0x8000 }
+        fn committed(&self,offset:usize,bytes:usize)->bool { bytes!=0 && offset>=0x1000 && offset.checked_add(bytes).is_some_and(|end|end<=0x4000) }
+        fn vacant(&self,offset:usize,bytes:usize)->bool { bytes!=0 && offset.checked_add(bytes).is_some_and(|end|end<=0x8000 && (end<=0x1000 || offset>=0x4000)) }
+    }
+    #[test]
+    fn decommit_rejects_pins_preparation_holes_and_poison() {
+        let mut ledger=Reservations::<Reservation,2>::new();
+        ledger.insert(ManuallyDrop::new(Reservation)).unwrap();
+        assert!(ledger.decommit_entry(0x2000,4096).is_ok());
+        for (address,bytes) in [(0x1000,4096),(0x4000,8192),(0x9000,4096),(usize::MAX,4096)] {
+            assert!(ledger.decommit_entry(address,bytes).is_err());
+        }
+        let slot=ledger.pin(0x3000,4).unwrap().unwrap();
+        assert!(matches!(ledger.decommit_entry(0x2000,4096),Err(Error::Busy)));
+        ledger.unpin(slot).unwrap();
+        ledger.entries[slot].as_mut().unwrap().preparing=true;
+        assert!(matches!(ledger.decommit_entry(0x2000,4096),Err(Error::Busy)));
+        let entry=ledger.entries[slot].as_mut().unwrap();entry.preparing=false;entry.healthy=false;
+        assert!(matches!(ledger.decommit_entry(0x2000,4096),Err(Error::Io)));
     }
 }

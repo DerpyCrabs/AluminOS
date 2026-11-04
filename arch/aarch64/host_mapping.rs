@@ -10,6 +10,9 @@ impl HostMappings {
     pub(crate) fn commit(&self, owner: &mut OwnedReservation, offset: u64, pages: Pages<'static>) -> Result<(), Error> {
         self.0.admit_current().map_err(Error::OwnedMemory)?.commit(owner, offset, pages).map_err(Error::OwnedMemory)
     }
+    pub(crate) fn decommit(&self, _: &mut OwnedReservation, _: u64, _: u64) -> Result<RetiredReservation, Error> {
+        Err(Error::OwnedMemory("partial decommit unsupported on this backend"))
+    }
     pub(crate) fn retire(&self, owner: OwnedReservation) -> Result<RetiredReservation, Error> {
         self.0.admit_current().map_err(Error::OwnedMemory)?.retire(owner).map_err(Error::OwnedMemory)
     }

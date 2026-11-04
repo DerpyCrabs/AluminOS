@@ -15,6 +15,10 @@ macro_rules! export_runtime {
             unsafe { $slot.get().anon_commit(pointer, size) }
         }
         #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_libc_v1_AnonDecommit(pointer: *mut core::ffi::c_void, size: usize) -> i32 {
+            unsafe { $slot.get().anon_decommit(pointer, size) }
+        }
+        #[unsafe(no_mangle)]
         pub unsafe extern "C" fn aluminos_libc_v1_AnonRelease(pointer: *mut core::ffi::c_void, size: usize) -> i32 {
             unsafe { $slot.get().anon_release(pointer, size) }
         }

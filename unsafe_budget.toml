@@ -288,7 +288,7 @@ version = 1
 "tests/foreign-context/src/lib.rs" = 0
 "personality/libc/runtime/src/abi.rs" = 0
 "personality/libc/runtime/src/activation.rs" = 16
-"personality/libc/runtime/src/reservations.rs" = 4
+"personality/libc/runtime/src/reservations.rs" = 6 # Decommit boundary and numeric test-only reservation fixture.
 "personality/libc/runtime/src/boundary.rs" = 45
 "personality/libc/runtime/src/descriptors.rs" = 0
 "personality/libc/runtime/src/exports.rs" = 229
@@ -482,7 +482,7 @@ version = 1
 
 # ADR0116: one production table owner with CPU-local architecture facades.
 "arch/aarch64/host_mapping.rs" = 4
-"arch/x86_64/host_mapping.rs" = 9
+"arch/x86_64/host_mapping.rs" = 12 # Affine reservation commit, retirement and partial decommit.
 
 # ADR0116: real foreign buffers from the shared Host heap bridge.
 "arch/aarch64/smp_heap.rs" = 3
@@ -570,7 +570,7 @@ version = 1
 "arch/x86_64/smp_scheduler.rs" = 10 # ADR0115 fixed Homes, context/TLS owners and STI-HLT idle.
 
 "arch/x86_64/smp_host.rs" = 15 # ADR0115 retained Host join, private stacks, masked context/idle.
-"arch/x86_64/smp_retirement.rs" = 1 # ADR0116 actual shared-Host retired-VA oracle.
+"arch/x86_64/smp_retirement.rs" = 3 # All-CPU retirement, live neighbor and zeroed recommit probes.
 
 "arch/x86_64/irq_service.rs" = 0 # ADR0116 sealed PCI source and real LAPIC MSI route adapter.
 "arch/aarch64/irq_service.rs" = 0 # Neutral service entry retaining original ITS setup.
@@ -747,3 +747,5 @@ version = 1
 # IRQ-masked metadata access and deterministic timer model contain no unsafe code.
 "kernel/src/local_lock.rs" = 0
 "tests/desktop-ux/fixtures/deadline/driver.rs" = 0
+
+"arch/x86_64/reserved_mapping.rs" = 6 # Authenticated commit/decommit/retire transactions only.

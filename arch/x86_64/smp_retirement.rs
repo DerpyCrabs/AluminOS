@@ -14,7 +14,7 @@ const ROUNDS: u64 = 32;
 const RESERVATION_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const COMMIT_OFFSET: u64 = 4 * 1024 * 1024 * 1024;
 enum LiveView { Mapping(OwnedMapping), Reservation(OwnedReservation) }
-enum RetiredView { Mapping(crate::frame_owner::Pages<'static>), Reservation(super::memory::owned::RetiredReservation) }
+enum RetiredView { Mapping(crate::frame_owner::Pages<'static>), Reservation(OwnedReservation, super::memory::owned::RetiredReservation) }
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 static PHASE: AtomicU64 = AtomicU64::new(0);
@@ -104,7 +104,7 @@ pub(crate) fn exercise(
         let mapping = {
             let _mask = mask(host);
             let mut pages = frames.allocate(2, 1).map_err(|_| "retirement frames")?;
-            pages.as_bytes_mut()[0] = 0x71 ^ (round as u8);
+            pages.as_bytes_mut().fill(0x71 ^ (round as u8));
             if round % 2 == 0 {
                 let mut mapping = host.map_owned(pages, Layout::Guarded).map_err(|_| "retirement map")?;
                 host.protect_owned(&mut mapping, Access::ReadOnly).map_err(|_| "retirement RO")?;
@@ -128,7 +128,17 @@ pub(crate) fn exercise(
             let _mask = mask(host);
             match mapping {
                 LiveView::Mapping(m)=>RetiredView::Mapping(host.unmap_owned(m).map_err(|_| "retirement unmap")?),
-                LiveView::Reservation(r)=>RetiredView::Reservation(host.retire_reserved(r).map_err(|_| "reservation retire")?),
+                LiveView::Reservation(mut r)=>{
+                    let retired=host.decommit_owned(&mut r,COMMIT_OFFSET,4096).map_err(|_| "reservation partial decommit")?;
+                    if !r.can_commit(COMMIT_OFFSET,4096) || r.contains_committed(COMMIT_OFFSET,8192)
+                        || !r.contains_committed(COMMIT_OFFSET+4096,4096) { return Err("partial decommit coverage"); }
+                    // SAFETY: the authentic reservation still retains this page;
+                    // no reference is made into the decommitted subrange.
+                    if unsafe { smp_probe::access(r.address()+COMMIT_OFFSET+4096,false) } != Ok(Observed::Value(0x71 ^ round as u8)) {
+                        return Err("partial decommit damaged neighbor");
+                    }
+                    RetiredView::Reservation(r,retired)
+                },
             }
         };
         if let Err(error) = phase(host, cpus, address, round * 2 + 2) {
@@ -137,9 +147,19 @@ pub(crate) fn exercise(
         }
         // Every primed CPU has observed translation failure. Only now may the
         // backing be freed or the next iteration reuse this virtual address.
-        match pages { RetiredView::Mapping(p)=>drop(p), RetiredView::Reservation(r)=>r.release() }
+        match pages { RetiredView::Mapping(p)=>drop(p), RetiredView::Reservation(mut r,retired)=>{
+            retired.release();
+            let _mask=mask(host);
+            let replacement=frames.allocate_view(1).map_err(|_| "recommit pages")?;
+            host.commit_owned(&mut r,COMMIT_OFFSET,replacement).map_err(|_| "recommit")?;
+            // SAFETY: authentic newly committed zeroed backing is retained.
+            if unsafe { smp_probe::access(r.address()+COMMIT_OFFSET,false) } != Ok(Observed::Value(0))
+                || !r.contains_committed(COMMIT_OFFSET,8192) { return Err("recommit zero or adjacent coverage"); }
+            host.retire_reserved(r).map_err(|_| "reservation final retire")?.release();
+        } }
     }
     writeln!(out,"AluminOS: SMP-RESERVATION PASS rounds=16 bytes=34359738368 alignment=34359738368 committed=8192 guards=vacant retired=all-cpus").map_err(|_|"console")?;
+    writeln!(out,"AluminOS: SMP-DECOMMIT PASS rounds=16 partial=4096 neighbor=preserved faults=all-cpus recommit=zero").map_err(|_|"console")?;
     PHASE.store(0, Ordering::Release);
     for cpu in 0..cpus {
         if PRIMED[cpu].load(Ordering::Acquire) != ROUNDS

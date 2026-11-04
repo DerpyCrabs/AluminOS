@@ -220,11 +220,22 @@ mod owned {
         lease: FrameLease<'a, 0>,
         backing: Backing,
     }
-    impl Pages<'_> {
+    impl<'a> Pages<'a> {
         /// Numeric projection of this authentic lease; no byte borrow or new ownership.
         pub fn address(&self) -> usize { self.backing.address }
         pub fn range(&self) -> PhysRange {
             self.lease.range()
+        }
+        /// Split exclusive initialized backing without releasing either part.
+        pub fn split_off(&mut self, prefix_pages: u64) -> Result<Pages<'a>, Error> {
+            let lease = self.lease.split_off(prefix_pages)?;
+            let prefix_bytes = prefix_pages as usize * PAGE_SIZE as usize;
+            let backing = Backing {
+                address: self.backing.address + prefix_bytes,
+                length: self.backing.length - prefix_bytes,
+            };
+            self.backing.length = prefix_bytes;
+            Ok(Pages { lease, backing })
         }
         pub fn as_bytes(&self) -> &[u8] {
             // SAFETY: acquisition/zeroing established the backing allocation;

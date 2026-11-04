@@ -160,6 +160,46 @@ impl<const N: usize> Manifest<N> {
         }
         true
     }
+    /// Repartition already validated, identical coverage without changing any
+    /// translation, permission or alias. Used before partial owned retirement.
+    pub(crate) fn isolate_owned(&mut self, requested: Mapping) -> Result<(), ManifestError> {
+        if requested.kind != MemoryKind::Normal || requested.permissions.executable() || !self.covers(requested) {
+            return Err(ManifestError::VirtualOverlap);
+        }
+        if self.iter().any(|m| *m == requested) { return Ok(()); }
+        let start=requested.virtual_range.start().get();
+        let end=requested.virtual_range.end().get();
+        let mut parts=[None;3]; parts[0]=Some(requested);
+        let mut removed=0;
+        for m in self.iter().filter(|m|m.virtual_range.overlaps(requested.virtual_range)) {
+            removed+=1;
+            for (slot,a,b) in [(1,m.virtual_range.start().get(),start),(2,end,m.virtual_range.end().get())] {
+                if a < b {
+                    let pa=m.physical_range.start().get()+(a-m.virtual_range.start().get());
+                    parts[slot]=Some(Mapping::new(
+                        VirtRange::new(crate::VirtAddr::new(a),b-a).map_err(|_|ManifestError::LengthMismatch)?,
+                        PhysRange::new(crate::PhysAddr::new(pa),b-a).map_err(|_|ManifestError::LengthMismatch)?,m.permissions,m.kind)?);
+                }
+            }
+        }
+        let needed=self.len-removed+parts.iter().flatten().count();
+        if needed>self.entries.len() {
+            let Entries::Memory(entries)=&mut self.entries else {return Err(ManifestError::Capacity);};
+            entries.try_reserve(needed-entries.len()).map_err(|_|ManifestError::Capacity)?;
+            entries.resize(needed,None);
+        }
+        let mut kept=0;
+        for i in 0..self.len {
+            let entry=self.entries[i];
+            if !entry.is_some_and(|m|m.virtual_range.overlaps(requested.virtual_range)) {
+                self.entries[kept]=entry;kept+=1;
+            }
+        }
+        for part in parts.into_iter().flatten() {self.entries[kept]=Some(part);kept+=1;}
+        for i in kept..self.len {self.entries[i]=None;}
+        self.len=kept;
+        Ok(())
+    }
     /// Internal exact removal preserves every surviving entry and alias rule.
     /// This numeric operation cannot split/change a mapping or mutate tables.
     pub(crate) fn remove_exact(&mut self, mapping: Mapping) -> bool {

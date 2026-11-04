@@ -29,6 +29,14 @@ impl HostMappings {
                 .map_err(|error| Error::OwnedMemory(error.into()))
         })
     }
+    pub(crate) fn decommit(&self, owner: &mut OwnedReservation, offset: u64, bytes: u64) -> Result<RetiredReservation, Error> {
+        let retired = owner.prepare_decommit(offset, bytes).map_err(|error| Error::OwnedMemory(error.into()))?;
+        self.transaction(|active| {
+            // SAFETY: authenticated boundary; caller ended all range accesses.
+            unsafe { active.decommit_owned_inner(owner, offset, bytes, retired) }
+                .map_err(|error| Error::OwnedMemory(error.into()))
+        })
+    }
     pub(crate) fn retire(&self, owner: OwnedReservation) -> Result<RetiredReservation, Error> {
         self.transaction(|active| {
             // SAFETY: consumed affine reservation; the caller ended foreign

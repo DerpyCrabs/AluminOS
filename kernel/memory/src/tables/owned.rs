@@ -109,6 +109,13 @@ impl<S: TableStore, E: TableEncoder, const P: usize, const N: usize> OwnedTables
     pub fn prepare_extension<const W:usize>(&mut self, requested:Mapping) -> Result<OwnedPlan<'_,S,E,P,N,W>,TableError> {
         self.prepare::<W>(None,Some(requested),requested)
     }
+    /// Metadata-only subdivision; the retained hardware mapping is unchanged.
+    /// Coverage must match physical identity and attributes exactly. A later
+    /// change still validates the leaf journal and may reject a huge-page cut.
+    pub fn isolate_owned_intention(&mut self, mapping: Mapping) -> Result<(), TableError> {
+        self.ready()?;
+        self.verified.tables.manifest.isolate_owned(mapping).map_err(TableError::Manifest)
+    }
     pub fn prepare_change<const W:usize>(&mut self, original:Mapping, permissions:Option<Permissions>) -> Result<OwnedPlan<'_,S,E,P,N,W>,TableError> {
         if original.permissions().executable() || permissions.is_some_and(|p|p.executable()) || original.kind()!=MemoryKind::Normal || !self.verified.tables.manifest.iter().any(|m|*m==original) { return Err(TableError::Mismatch); }
         let replacement=permissions.map(|p|Mapping::new(original.virtual_range(),original.physical_range(),p,original.kind())).transpose().map_err(TableError::Manifest)?;

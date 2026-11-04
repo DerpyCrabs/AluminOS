@@ -671,6 +671,11 @@ mod production {
             self.host.commit_owned(&mut owner.0, offset as u64, backing).unwrap_or_else(|_| backend_failure!(self.hooks.fatal));
             Ok(())
         }
+        fn decommit_address_space(&self, owner: &mut NativeReservation, offset: usize, bytes: usize) -> Result<()> {
+            self.vm_admitted()?; let _mask=IrqMask::new(self.host);
+            self.host.decommit_owned(&mut owner.0,offset as u64,bytes as u64).map_err(|_|Error::Io)?.release();
+            Ok(())
+        }
         fn release_address_space(&self, owner: NativeReservation) -> Result<()> {
             self.vm_admitted()?; let _mask = IrqMask::new(self.host);
             self.host.retire_reserved(owner.0).unwrap_or_else(|_| backend_failure!(self.hooks.fatal)).release();

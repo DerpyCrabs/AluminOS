@@ -512,10 +512,38 @@ pub struct FrameLease<'a, const N: usize> {
     range: PhysRange,
     index: Index,
 }
-impl<const N: usize> FrameLease<'_, N> {
+impl<'a, const N: usize> FrameLease<'a, N> {
     /// A copy of the numeric range; it grants no mapping or write capability.
     pub const fn range(&self) -> PhysRange {
         self.range
+    }
+
+    /// Split exclusive ownership without freeing either extent. On failure this
+    /// lease is unchanged. A mapping owner must revoke aliases before dropping
+    /// either returned part; splitting alone changes only numeric bookkeeping.
+    pub fn split_off(&mut self, prefix_pages: u64) -> Result<FrameLease<'a, N>, FrameError> {
+        if prefix_pages == 0 || prefix_pages >= self.range.page_count() {
+            return Err(FrameError::InvalidRequest);
+        }
+        let start = self.range.start().get();
+        let bytes = prefix_pages.checked_mul(PAGE_SIZE).ok_or(FrameError::Overflow)?;
+        let boundary = start.checked_add(bytes).ok_or(FrameError::Overflow)?;
+        let prefix = PhysRange::new(PhysAddr::new(start), bytes).map_err(|_| FrameError::Overflow)?;
+        let suffix = PhysRange::new(PhysAddr::new(boundary), self.range.end().get() - boundary)
+            .map_err(|_| FrameError::Overflow)?;
+        let mut state = self.pool.state.lock();
+        state.prepare_slots(1)?;
+        let old = state.node(self.index);
+        let index = state.take_slot();
+        state.entries[index as usize] = Extent {
+            start: boundary, end: old.end, prev: self.index, next: old.next, ..Extent::EMPTY
+        };
+        if old.next == NONE { state.tail = index; }
+        else { state.entries[old.next as usize].prev = index; }
+        state.entries[self.index as usize].end = boundary;
+        state.entries[self.index as usize].next = index;
+        self.range = prefix;
+        Ok(FrameLease { pool: self.pool, range: suffix, index })
     }
 
     /// Permanently retain this allocation in its pool, with no release API.

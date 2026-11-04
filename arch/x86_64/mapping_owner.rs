@@ -202,6 +202,7 @@ impl Active {
         let before = mapping_capture(self.mapping_snapshot)?;
         self.check_mapping_state(&before)?;
         let tables = self._tables.as_mut().ok_or("x86 mapping owner poisoned")?;
+        tables.isolate_owned_intention(original).map_err(|_| "owned subrange identity mismatch")?;
         let allocated = tables.report().table_pages;
         let plan = tables.prepare_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access)
             .map_err(|_|"x86 incremental owned change preflight rejected")?;
