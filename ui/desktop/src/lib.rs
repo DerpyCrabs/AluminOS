@@ -633,17 +633,22 @@ impl Desktop {
     pub fn content_snapshot_bytes(&self, id: WindowId) -> Result<usize, Error> {
         let window=self.windows.iter().find(|w|w.id==id).ok_or(Error::InvalidNode)?;
         match &self.scene.get(window.content)?.content {
-            Content::GpuImage(_)=>Err(Error::GpuImageRequiresBackend),
+            Content::GpuImage(_)=>Ok(0),
             Content::Image(image)=>image.stride().checked_mul(image.height() as usize).ok_or(Error::InvalidFrame),
             _=>Ok(0),
         }
     }
     /// Preserve the displayed pixels while retiring an application's backing
     /// allocation. This is an ownership transition, not a presentation: geometry,
-    /// format and scene contents stay identical, with independently owned bytes.
+    /// format and scene contents stay identical. CPU content gets independently
+    /// owned bytes; immutable GPU publications already retain their allocation.
     pub fn snapshot_content(&mut self, id: WindowId) -> Result<(), Error> {
         let window = self.windows.iter().find(|w| w.id == id).ok_or(Error::InvalidNode)?;
-        let node=snapshot_node(self.scene.get(window.content)?)?;
+        let current=self.scene.get(window.content)?;
+        // A published GPU image cannot be reused by its producer while this
+        // scene holds a lease. No pixel copy or scene damage is needed.
+        if matches!(current.content,Content::GpuImage(_)) {return Ok(());}
+        let node=snapshot_node(current)?;
         self.scene.update(window.content,node)?;
         Ok(())
     }
@@ -988,7 +993,6 @@ impl InputSink for Desktop {
 
 // A single proposed geometry change, not another retained window registry.
 fn snapshot_node(node:&Node)->Result<Node,Error> {
-    if matches!(node.content,Content::GpuImage(_)) {return Err(Error::GpuImageRequiresBackend);}
     let mut node=node.clone();
     if let Content::Image(image)=&node.content {
         let mut snapshot=Frame::new_with_format(image.width(),image.height(),image.stride(),image.format())?;

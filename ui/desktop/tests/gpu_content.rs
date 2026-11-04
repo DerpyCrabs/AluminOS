@@ -12,8 +12,12 @@ fn gpu_window_damage_motion_replacement_and_close_preserve_leases() {
     desktop.set_configured_gpu_content(window,image.clone(),1,None).unwrap();
     let (first,_)=desktop.compose_pending::<_,Error>(|s,_|s.capture_composition(400,240)).unwrap();
     assert!(first.draws().any(|d|matches!(d.source,Source::GpuImage{image:held,..} if held==&image)));
-    assert_eq!(desktop.content_snapshot_bytes(window),Err(Error::GpuImageRequiresBackend));
-    assert_eq!(desktop.snapshot_content(window),Err(Error::GpuImageRequiresBackend));
+    assert_eq!(desktop.content_snapshot_bytes(window),Ok(0));
+    desktop.snapshot_content(window).unwrap();
+    let (preserved,damage)=desktop.compose_pending::<_,Error>(|s,_|s.capture_composition(400,240)).unwrap();
+    assert!(damage.is_empty(),"retaining immutable GPU content must not repaint");
+    assert!(preserved.draws().any(|d|matches!(d.source,Source::GpuImage{image:held,..} if held==&image)));
+    drop(preserved);
     let (replacement,replacement_retired)=domain.publish(100,64,PixelFormat::Rgba8Premultiplied).unwrap();
     desktop.set_configured_gpu_content(window,replacement.clone(),2,Some(&[Rect{x:-5,y:3,width:9,height:2}])).unwrap();
     let (_,damage)=desktop.compose_pending::<_,Error>(|_,_|Ok(())).unwrap();
