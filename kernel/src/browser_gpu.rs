@@ -48,6 +48,19 @@ impl Backend {
         if log {self.last_log=ns;}
         Ok(Some((r.stamp,r.uploaded,r.textures,r.draws,verified,log)))
     }
+    /// No submitted frame may be abandoned. The compositor polls and accounts
+    /// for its retirement before entering this consuming native shutdown.
+    pub(crate) fn shutdown(&mut self)->Result<(usize,u64),i32> {
+        if self.pending {return Err(-13);}
+        let device=if let Some(renderer)=self.renderer.take() {renderer.into_device()}
+            else {self.device.take().ok_or(-13)?};
+        self.expected=None;
+        // The host captures this immutable CPU-only qualification snapshot
+        // after shutdown. It owns no GPU resource and must remain readable.
+        let _mask=device.render_mask();
+        let result=(*device).shutdown().map_err(|_|-4)?;
+        Ok((result.reclaimed_buffers,result.reclaimed_bytes))
+    }
     fn observe(&self,records:&[(u64,u64)])->u64 {
         let saved=self.host.disable_interrupts();
         let ns=self.host.now_ns();

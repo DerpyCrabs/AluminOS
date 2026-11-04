@@ -244,6 +244,22 @@ def gpu_composition_complete(line):
     return re.fullmatch(r'AluminOS: browser-native gpu-composition stamp=[1-9][0-9]* upload-bytes=[0-9]+ textures=[0-9]+ draws=[1-9][0-9]* cpu-compose=0',line) is not None
 
 
+def validate_browser_gpu_stop(serial):
+    lines=serial.splitlines()
+    enabled='AluminOS: browser-native gpu-stop-qualification enabled'
+    requested='AluminOS: browser-native gpu-stop-qualification requested'
+    completed='AluminOS: browser-native gpu-stop-qualification completed owner=alive'
+    related=[line for line in lines if 'gpu-stop-qualification' in line or 'gpu-compositor stopped' in line]
+    if not related:return False
+    stopped=[line for line in lines if re.fullmatch(r'AluminOS: browser-native gpu-compositor stopped buffers=[1-9][0-9]* bytes=[1-9][0-9]* pending=0',line)]
+    if len(related)!=4 or len(stopped)!=1 or any(lines.count(m)!=1 for m in (enabled,requested,completed)):
+        raise RuntimeError('Incomplete GPU compositor shutdown')
+    stop=lines.index(stopped[0])
+    if not lines.index(enabled)<lines.index(requested)<stop<lines.index(completed) or any(gpu_composition_complete(line) for line in lines[stop+1:]):
+        raise RuntimeError('GPU compositor shutdown order mismatch')
+    return True
+
+
 def validate_browser_startup(serial):
     """Startup evidence only: this does not establish FPS, input or visual correctness."""
     lines = serial.splitlines()
@@ -1010,6 +1026,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 peer=classify_peer_dma((directory/'qemu.stderr.log').read_text(),inventory)
                 (directory/'dma-map-limitations.json').write_text(json.dumps(peer,indent=2))
                 validate_browser_startup(serial)
+                validate_browser_gpu_stop(serial)
                 validate_browser_network(serial)
                 if injected_at is None: raise RuntimeError('Browser input was not injected')
                 validate_browser_input(serial[injected_at:])
@@ -1109,7 +1126,9 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         gpu_browser=native_probe=='browser' and (directory/'gpu-startup-scanout.json').is_file()
         outcome['gpu_rendering_verified'] = native_probe == 'mesa' or gpu_browser
         outcome['gpu_presentation_verified'] = native_probe == 'mesa' or gpu_browser
-        if gpu_browser:outcome['gpu_browser_compositing_verified']=True
+        if gpu_browser:
+            outcome['gpu_browser_compositing_verified']=True
+            outcome['gpu_browser_shutdown_verified']=validate_browser_gpu_stop((directory/'serial.log').read_text())
     except Exception as error:
         outcome['error'] = str(error)
         raise
@@ -1119,7 +1138,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         (directory/'diagnostic-outcome.txt').write_text(
             'Acceptance scope: native NVK Vulkan instance/device lifecycle, timeline64 sync, GPU buffer fill/copy, two optimal-tiled image extents and vertex/fragment pipelines with full pixel readback comparison, native display import and two Vulkan frames at the selected monitor mode with hardware retirement timestamps and full scanout pixel verification after presentation, four recreated compositor sessions with 1200 immutable-window motion frames, zero motion uploads, final pixel comparisons, released payload allocations and a measured process-pool plateau, and orderly shutdown. compositor-motion.json reports capacity under busy polling, not a 60-fps acceptance or production CPU-efficiency claim. See outcome.json for actual success. Browser integration is not tested.\n' if native_probe == 'mesa' else
             'Acceptance scope: base native DMA/GR lifecycle plus host-compiled NAK exit-only and two store shaders, QMD 3 launch, guarded result verification and final teardown. See outcome.json for actual success; Vulkan rendering and guest-side compilation are not tested by this profile.\n' if native_probe == 'compute' else
-            'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions, FPS/input latency and orderly firmware shutdown remain unverified.\n' if native_probe == 'browser' else
+            'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions and FPS/input latency remain unverified. GPU shutdown is verified only when outcome.json explicitly sets gpu_browser_shutdown_verified=true.\n' if native_probe == 'browser' else
             'Acceptance scope: retained Display after prepare returns, independent C797 VASpace/queue with 1026 interleaved completions, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps. Also checks orderly firmware unload, requester reset and DMA backing reclamation; see outcome.json for pass/fail. UI, input and FPS are not tested.\n' if native_probe == 'retained' else
             'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, base and per-window RM objects allocated/freed, C67D consumption of an owned coherent RAM pushbuffer and two UPDATE completions through an owned instance table and guarded notifier RAM, dynamic display discovery and raw EDID checksum/timing decoding, IMP-validated RGB modes, two host-owned VRAM scanout buffers registered with GSP, readback-verified uploads, ordered non-tearing frame and blanking notifiers, physical-output disable and RM alias teardown, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation; C797 graphics and C7C0 compute semaphore execution with owned context buffers, explicit TLB invalidation, unchanged guards and channel teardown. Shaders and Vulkan rendering are not tested. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')

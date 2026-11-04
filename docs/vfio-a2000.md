@@ -1618,3 +1618,41 @@ with the normal Mesa-enabled build and matching FAT image using the commands
 above; raw artifacts remain under ignored `target/remote-evidence/` and
 `target/nvk-port/`. Long-run browser lifetime, graceful browser GPU shutdown and
 human confirmation of the GPU interface remain outstanding.
+
+The longer real-browser run `mind/run.EttkaLAU` passed both remote host-validated
+300-second cycles, each with 240 seconds of window movement and return to origin.
+The complete traces contain 11346 and 10866 active presentations (approximately
+47.3 and 45.3/s); these are not sustained 60-fps browser results. GPU composition
+and scanout verification passed in both cycles. The local wrapper exited with a
+shell parse error after downloading the successful remote reports: its source
+was edited while it was running. The original log and explanation are preserved
+in `target/nvk-port/browser-frg-long-300-run.log` and
+`target/nvk-port/browser-frg-long-wrapper-note.txt`; do not treat that wrapper
+exit as success. This run establishes longer browser operation, not continuous
+browser memory accounting or orderly firmware shutdown.
+
+Browser compositor shutdown is now an explicit request/acknowledgement path.
+The compositor stops admitting frames, retires and acknowledges its submitted
+frame, destroys the Vulkan session, performs native firmware shutdown and clears
+the compiler stack scope before its pthread returns. Failures retain the existing
+quarantine behavior; an acknowledgement cannot precede reclamation. Host tests
+execute the production stop methods and ownership transfer, including pending
+frames, repeated requests, device failure and exactly-once release.
+
+Build with `ALUMINOS_MESA_BUILD=1 ALUMINOS_MESA_STOP=1` and the browser build
+inputs above to enable the separate lifecycle qualification. It requests stop
+60 seconds after entering the browser pump, requires acknowledgement within ten
+seconds, and leaves the engine alive. Use the matching FAT with
+`scripts/remote.sh run --target x86_64 --case browser-nvidia --timeout 120`.
+Both full cycles passed in `mind/run.YWOoPLA8`; each reported 77 reclaimed DMA
+buffers / 112316416 bytes, no pending frame, and a live engine acknowledgement.
+Both outcomes explicitly set `gpu_browser_shutdown_verified=true`; the report's
+older generic acceptance text does not describe this newly qualified path.
+The immutable CPU diagnostic snapshot remains readable for the host's final
+capture and owns no GPU resources. This does not claim whole-browser teardown.
+
+The normal build omits `ALUMINOS_MESA_STOP` (or sets it to `0`) and never stops
+itself. Its prepared image is `spark-2/run.Evh9dSij`, copied to
+`mind:/home/crab/Projects/AluminOS-build/target/nvidia/browser-ready-Evh9dSij-fat/`
+for the next physical UI check. No human observation of this GPU build has yet
+been recorded.

@@ -155,6 +155,11 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         },
         _ => return Err("Mesa target build requires explicit x86_64 nvidia or cxx build and selector 0 or 1".into()),
     }
+    let mesa_stop=match env::var("ALUMINOS_MESA_STOP").ok().as_deref() {
+        None | Some("0")=>false,
+        Some("1") if arch==Arch::X86_64 && case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1")=>true,
+        _=>return Err("ALUMINOS_MESA_STOP=1 requires the x86 browser-nvidia Mesa build".into()),
+    };
     if case==ImageCase::MesaNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()!=Ok("1") {return Err("mesa-nvidia requires ALUMINOS_MESA_BUILD=1".into());}
     let nak_probe=match env::var("ALUMINOS_NAK_PROBE").ok().as_deref() {
         None | Some("0")=>false,
@@ -273,7 +278,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         cmd.env("ALUMINOS_CXX_INPUTS", inputs.join("cxx-inputs"));
     }
     if case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1") {
-        cmd.args(["--features","test-browser-mesa"]).env("ALUMINOS_MESA_WORK",root.join("target/mesa"));
+        cmd.args(["--features",if mesa_stop {"test-browser-mesa-stop"} else {"test-browser-mesa"}]).env("ALUMINOS_MESA_WORK",root.join("target/mesa"));
     }
     if case.is_browser() {
         cmd.env("ALUMINOS_BROWSER_INPUTS", inputs.join("browser-inputs"));
@@ -1427,6 +1432,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-copy-irq.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-scanout.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-batch.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-compositor-stop.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-async.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "xtask/test_qemu_affinity.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "-m", "unittest", "test_trace_reader", "test_scanout_samples", "test_gpu_samples", "test_scanout_capture", "test_scanout_drag", "test_compositor_input", "test_input_samples", "test_browser_animation"]).current_dir(root.join("tests/desktop-ux")))?;

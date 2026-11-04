@@ -408,7 +408,9 @@ static void* compositor_main(void*)
         // Presentation may have waited through arrivals and already crossed a
         // native preemption boundary. Drain that input without a second idle
         // delay/yield; ordinary scheduler preemption still bounds CPU service.
-        if (aluminos_compositor_v1_tick())
+        auto progress=aluminos_compositor_v1_tick();
+        if (progress==2) return nullptr; // native owner confirmed GPU teardown
+        if (progress)
             continue;
         timespec delay { 0, 4'000'000 };
         while (nanosleep(&delay, &delay) != 0) { }

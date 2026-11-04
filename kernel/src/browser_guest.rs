@@ -690,6 +690,13 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
     crate::shell_native::start();
     stage("pump");
     let mut next_copy_profile = 0u64;
+    // Explicit lifecycle qualification only; ordinary desktop builds never
+    // stop themselves. Keep the engine alive to observe compositor retirement.
+    #[cfg(feature="test-browser-mesa-stop")]
+    native_failure(format_args!("gpu-stop-qualification enabled"));
+    #[cfg(feature="test-browser-mesa-stop")]
+    let (stop_at,mut stop_requested,mut stop_verified)=(services().unwrap_or_else(||fatal()).host.now_ns()+60_000_000_000,false,false);
+
     #[cfg(all(feature="test-browser-google",aluminos_entry_observer))]
     let (observation, mut next_observation, mut observed_done) = {
         let _mask=Mask::new(services().unwrap_or_else(||fatal()).host);
@@ -713,6 +720,17 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
         if result != 0 {
             with_console(|c| {writeln!(c,"AluminOS: BROWSER pump-result={result}").ok();});
             terminate_component(result as i32);
+        }
+        #[cfg(feature="test-browser-mesa-stop")]
+        if before>=stop_at && !stop_verified {
+            if !stop_requested {
+                native_failure(format_args!("gpu-stop-qualification requested"));
+                started.owner.request_compositor_stop();stop_requested=true;
+            }
+            if started.owner.compositor_stopped() {
+                stop_verified=true;
+                native_failure(format_args!("gpu-stop-qualification completed owner=alive"));
+            } else if before.saturating_sub(stop_at)>10_000_000_000 {fatal();}
         }
         started.owner.refresh_input_overlay();
         #[cfg(all(feature="test-browser-google",aluminos_entry_observer))]

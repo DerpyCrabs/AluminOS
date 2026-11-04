@@ -142,6 +142,19 @@ class AssignmentTests(unittest.TestCase):
                     good.replace(present,''),prefix+'\n'.join([backend,present,proof]),good+'\n'+backend]:
             with self.subTest(serial=bad),self.assertRaises(RuntimeError):v.validate_browser_startup(bad)
 
+    def test_gpu_browser_stop_requires_complete_ordered_reclamation(self):
+        markers=['AluminOS: browser-native gpu-stop-qualification enabled',
+                 'AluminOS: browser-native gpu-stop-qualification requested',
+                 'AluminOS: browser-native gpu-compositor stopped buffers=8 bytes=4096 pending=0',
+                 'AluminOS: browser-native gpu-stop-qualification completed owner=alive']
+        good='\n'.join(markers)
+        self.assertFalse(v.validate_browser_gpu_stop(''))
+        self.assertTrue(v.validate_browser_gpu_stop(good))
+        for bad in [*(good.replace(m,'') for m in markers),good+'\n'+markers[2],
+                    '\n'.join(reversed(markers)),good.replace('bytes=4096','bytes=0'),
+                    good+'\nAluminOS: browser-native gpu-composition stamp=1234 upload-bytes=0 textures=3 draws=7 cpu-compose=0']:
+            with self.assertRaises(RuntimeError):v.validate_browser_gpu_stop(bad)
+
     def test_browser_launch_adds_only_root_network_and_input(self):
         base=['/usr/bin/qemu-system-x86_64','-m','1024','-nic','none','-drive',
               'if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd',

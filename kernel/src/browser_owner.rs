@@ -43,6 +43,9 @@ pub struct BrowserOwner {
     hooks: Hooks,
     state: spin::Mutex<State>,
     #[cfg(feature="test-browser-mesa")] gpu:core::cell::UnsafeCell<crate::browser_gpu::Backend>,
+    // 0 running, 1 stop requested, 2 resources reclaimed. Only the compositor
+    // writes completion, after retiring the last submitted frame.
+    #[cfg(feature="test-browser-mesa")] compositor_stop:AtomicU64,
     surfaces: crate::native_surfaces::Registry<ThreadId>,
     callbacks: Callbacks,
     interaction: RefCell<aluminos_interaction::Interaction>,
@@ -158,6 +161,7 @@ impl BrowserOwner {
             hooks,
             state: spin::Mutex::new(state),
             #[cfg(feature="test-browser-mesa")] gpu:core::cell::UnsafeCell::new(gpu),
+            #[cfg(feature="test-browser-mesa")] compositor_stop:AtomicU64::new(0),
             surfaces: crate::native_surfaces::Registry::new(),
             callbacks,
             runtime,
@@ -375,6 +379,31 @@ impl BrowserOwner {
         // SAFETY: only this dedicated task can enter; no callback reenters the
         // browser owner, and no State/seat/IRQ lock is held across Mesa calls.
         run(unsafe {&mut *self.gpu.get()})
+    }
+    #[cfg(feature="test-browser-mesa")]
+    pub(crate) fn request_compositor_stop(&self) {
+        self.assert_owner();
+        let _=self.compositor_stop.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire);
+        self.notify_compositor();
+    }
+    #[cfg(feature="test-browser-mesa")]
+    pub(crate) fn compositor_stopped(&self)->bool {
+        self.assert_owner();self.compositor_stop.load(Ordering::Acquire)==2
+    }
+    #[cfg(feature="test-browser-mesa")]
+    fn retire_compositor(&self)->bool {
+        if self.compositor_stop.load(Ordering::Acquire)==2 {return true;}
+        if let Some(_)=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|_|self.die()) {
+            self.state(|s|s.complete_gpu_frame(self.host.now_ns()).unwrap_or_else(|_|self.die()));
+        }
+        // State carries the matching publication/input acknowledgement. Do not
+        // claim stopped while its submitted layout still awaits retirement.
+        if !self.state(|s|s.poll_pending_output().unwrap_or_else(|_|self.die())) {return false;}
+        let (buffers,bytes)=self.with_gpu(|gpu|gpu.shutdown()).unwrap_or_else(|_|self.die());
+        crate::browser_guest::native_failure(format_args!("gpu-compositor stopped buffers={buffers} bytes={bytes} pending=0"));
+        crate::mesa_runtime::clear_stack();
+        self.compositor_stop.store(2,Ordering::Release);
+        true
     }
     fn poll_input(&self)->bool {
         self.assert_state_context();
@@ -711,6 +740,8 @@ impl BrowserOwner {
     /// Stop producers before quit; cancellation events become queued owner tasks.
     /// Pump/drain captures before releasing C++ dependencies (owner is immortal).
     pub fn shutdown(&self) {
+        #[cfg(feature="test-browser-mesa")]
+        self.request_compositor_stop();
         #[cfg(feature="test-browser-smp")]
         crate::browser_smp::detach_input();
         let tasks = self.state(|s| s.shutdown(self.immortal()));
@@ -1126,6 +1157,14 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
     // Observe before polling: a producer publishing between the empty poll
     // and wait registration invalidates the epoch predicate under WaitDomain.
     let observed=owner.compositor_epoch.load(Ordering::Acquire);
+    #[cfg(feature="test-browser-mesa")]
+    if owner.compositor_stop.load(Ordering::Acquire)!=0 {
+        if owner.retire_compositor() {return 2;}
+        let deadline=owner.host.now_ns().checked_add(4_000_000).unwrap_or_else(||owner.die());
+        owner.compositor_wait.get().unwrap_or_else(||owner.die())
+            .wait(&owner.compositor_epoch,observed,Some(deadline)).unwrap_or_else(|_|owner.die());
+        return 1;
+    }
     if !owner.poll_input() {
         // GPU completion still requires bounded polling until its IRQ is wired.
         // Input and producer arrivals can end this fallback wait immediately.
