@@ -26,21 +26,25 @@ public:
     static NativeFrameCapture capture() {
         NativeFrameCapture result;
         auto coordinates=native_recording_coordinates;
+        result.m_coordinates = coordinates;
         result.m_id = aluminos_shell_frame_v1_capture(coordinates.view,coordinates.width,coordinates.height);
         return result;
     }
-    NativeFrameCapture(NativeFrameCapture const& other) : m_id(other.m_id) {
+    NativeFrameCapture(NativeFrameCapture const& other) : m_id(other.m_id), m_coordinates(other.m_coordinates) {
         aluminos_shell_frame_v1_retain(m_id);
     }
-    NativeFrameCapture(NativeFrameCapture&& other) : m_id(other.m_id) { other.m_id = 0; }
+    NativeFrameCapture(NativeFrameCapture&& other) : m_id(other.m_id), m_coordinates(other.m_coordinates) { other.m_id = 0; }
     NativeFrameCapture& operator=(NativeFrameCapture other) {
         auto previous = m_id; m_id = other.m_id; other.m_id = previous;
+        auto coordinates = m_coordinates; m_coordinates = other.m_coordinates; other.m_coordinates = coordinates;
         return *this;
     }
     ~NativeFrameCapture() { aluminos_shell_frame_v1_release(m_id); }
     u64 id() const { return m_id; }
+    NativeRecordingCoordinates coordinates() const { return m_coordinates; }
 private:
     u64 m_id { 0 };
+    NativeRecordingCoordinates m_coordinates {};
 };
 class NativeFrameScope {
 public:

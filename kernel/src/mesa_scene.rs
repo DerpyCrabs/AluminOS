@@ -63,6 +63,24 @@ impl<'a> SceneRenderer<'a> {
         self.gpu_images.insert(publication.serial(),ImportedImage {native:NonNull::new(native).expect("imported GPU image"),retirement});
         Ok(publication)
     }
+    /// Release dead scene leases even when no new frame is submitted. A producer
+    /// with a bounded pool must be able to reclaim a slot before drawing again.
+    /// All foreign destructors remain confined to the GPU task, after retirement.
+    pub(crate) fn collect_gpu_images(&mut self)->Result<usize,i32> {
+        if self.failed || self.pending.is_some() {return Err(-13);}
+        // Keep offscreen publications cached. A window moving out and back in
+        // still owns its texture; only removed/replaced leaves retire resources.
+        // No submitted frame remains here. Weak leases cannot run foreign
+        // destructors under UI locks; all resource release happens on this task.
+        let gpu_retired:Vec<_>=self.gpu_images.iter().filter_map(|(&id,image)|image.retirement.retired().then_some(id)).collect();
+        let gpu_retired_count=gpu_retired.len();
+        for id in gpu_retired {
+            let image=&self.gpu_images[&id];
+            check(unsafe {aluminos_nvk_scene_release(self.native.as_ptr(),image.native.as_ptr())})?;
+            self.gpu_images.remove(&id);
+        }
+        Ok(gpu_retired_count)
+    }
     pub(crate) fn extent(&self)->(u32,u32) {(self.width,self.height)}
     /// Submit one GPU frame. Poll retires execution, publishes its flip, then
     /// observes scanout retirement; no per-operation CPU completion wait.
@@ -99,16 +117,7 @@ impl<'a> SceneRenderer<'a> {
         loop {if let Some(result)=self.poll()? {return Ok(result);} core::hint::spin_loop();}
     }
     fn present_inner(&mut self,scene:&Composition)->Result<Presented,i32> {
-        // Keep offscreen publications cached. A window moving out and back in
-        // still owns its texture; only removed/replaced leaves retire resources.
-        // No submitted frame remains here. Weak leases cannot run foreign
-        // destructors under UI locks; all resource release happens on this task.
-        let gpu_retired:Vec<_>=self.gpu_images.iter().filter_map(|(&id,image)|image.retirement.retired().then_some(id)).collect();
-        for id in gpu_retired {
-            let image=&self.gpu_images[&id];
-            check(unsafe {aluminos_nvk_scene_release(self.native.as_ptr(),image.native.as_ptr())})?;
-            self.gpu_images.remove(&id);
-        }
+        self.collect_gpu_images()?;
         let mut retired=Vec::new();
         for (&id,t) in &self.textures {
             let image=scene.image_info(id);
@@ -212,13 +221,19 @@ unsafe extern "C" fn qualify_gpu_publication(owner:*mut c_void,source:*const Pub
     for frame in 0..3 {
         let left=if frame==1 {40}else{0};
         if frame==1 {let mut node=scene.get(id).unwrap().clone();node.position=Point{x:40,y:0};scene.update(id,node).unwrap();}
-        if frame==2 {scene.remove(id).unwrap();}
+        if frame==2 {
+            scene.remove(id).unwrap();
+            assert_eq!(renderer.collect_gpu_images().unwrap(),1,"reclaim producer slot without another submission");
+            assert_eq!(renderer.collect_gpu_images().unwrap(),0,"publication released exactly once");
+        }
         let packet=scene.capture_composition(width,height).unwrap();
         renderer.submit(&packet).expect("retained Skia image submission");
         drop(packet); // The backend keeps GPU resources through retirement.
+        assert_eq!(renderer.collect_gpu_images(),Err(-13),"never release during an in-flight frame");
         assert_eq!(renderer.gpu_images.len(),if frame<2 {1}else{0});
         let result=loop {if let Some(result)=renderer.poll().expect("Skia scene retirement") {break result;}core::hint::spin_loop();};
         assert_eq!(result.uploaded,0,"GPU publications must not upload CPU pixels");
+        assert_eq!(renderer.collect_gpu_images().unwrap(),0,"live scene publication stays reusable");
         check(unsafe {aluminos_nvk_scene_readback(renderer.native.as_ptr(),pixels.as_mut_ptr().cast(),pixels.len()*4,width as usize*4)}).expect("Skia final scanout oracle");
         for y in 0..96 {for x in 0..128 {
             let expected=if frame<2 && x>=left && x<left+80 && y<64 {
@@ -334,6 +349,20 @@ impl OwnedRenderer {
     }
     pub(crate) fn submit(&mut self,scene:&Composition)->Result<(),i32> {self.renderer.as_mut().ok_or(-13)?.submit(scene)}
     pub(crate) fn poll(&mut self)->Result<Option<Presented>,i32> {self.renderer.as_mut().ok_or(-13)?.poll()}
+    pub(crate) fn collect_gpu_images(&mut self)->Result<usize,i32> {
+        self.renderer.as_mut().ok_or(-13)?.collect_gpu_images()
+    }
+    /// SAFETY: the caller supplies writable storage for aluminos_skia_context;
+    /// all uses of its borrowed handles end before this renderer is destroyed.
+    pub(crate) unsafe fn skia_context(&mut self,out:*mut c_void)->Result<(),i32> {
+        unsafe extern "C" {fn aluminos_nvk_scene_skia_context(scene:*mut c_void,out:*mut c_void)->i32;}
+        check(unsafe {aluminos_nvk_scene_skia_context(self.renderer.as_ref().ok_or(-13)?.native.as_ptr(),out)})
+    }
+    /// SAFETY: caller transfers producer ownership only on success, following
+    /// PublishedGpuImage's device, readiness and callback lifetime contract.
+    pub(crate) unsafe fn import_gpu_image(&mut self,image:&PublishedGpuImage)->Result<GpuImage,i32> {
+        unsafe {self.renderer.as_mut().ok_or(-13)?.import_gpu_image(image)}
+    }
     /// Caller has retired the last frame. End the C borrow before returning
     /// exclusive ownership for native firmware shutdown.
     pub(crate) fn into_device(mut self)->alloc::boxed::Box<RetainedDisplay> {

@@ -66,7 +66,7 @@ void aluminos_compositor_v1_surface(u64 capture,u64 revision,uintptr_t address) 
 static std::map<u64,unsigned> readers;
 static u64 next_id=0,active=0;
 extern "C" u64 aluminos_shell_frame_v1_capture(u64 view,u32 width,u32 height) {
-    assert(view==19 && width==120 && height==64);
+    assert((view==19 && width==120 && height==64) || (view==23 && width==80 && height==96));
     auto id=++next_id;readers[id]=1;return id;
 }
 extern "C" void aluminos_shell_frame_v1_retain(u64 id) {
@@ -82,10 +82,14 @@ int main() {
     {
         NativeRecordingScope recording(19,120,64);
         auto first=NativeFrameCapture::capture();
-        auto second=NativeFrameCapture::capture();
+        NativeFrameCapture second;
+        { NativeRecordingScope resized(23,80,96); second=NativeFrameCapture::capture(); }
+        assert(first.coordinates().view==19 && first.coordinates().width==120 && first.coordinates().height==64);
+        assert(second.coordinates().view==23 && second.coordinates().width==80 && second.coordinates().height==96);
         auto queued=first;
         auto moved=std::move(queued);
         assert(!queued.id() && readers[first.id()]==2);
+        assert(moved.coordinates().view==19 && moved.coordinates().width==120);
         {
             NativeFrameScope outer(first);
             { NativeFrameScope inner(second);assert(active==second.id()); }
@@ -94,6 +98,7 @@ int main() {
         assert(!active);
         moved=second; // Cancellation/replacement releases the old queued frame.
         assert(readers[first.id()]==1 && readers[second.id()]==2);
+        assert(moved.coordinates().view==23 && moved.coordinates().height==96);
         second=second; // Self-assignment must preserve exactly one reader.
         assert(readers[second.id()]==2);
     }
