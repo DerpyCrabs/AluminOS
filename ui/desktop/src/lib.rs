@@ -6,6 +6,7 @@ pub mod shell;
 pub mod switching;
 pub mod proof;
 pub mod presentation;
+pub mod outputs;
 mod popup;
 pub use popup::PopupParent;
 use alloc::vec::Vec;
@@ -85,6 +86,7 @@ pub struct Desktop {
     deferred_cursor_damage:Option<Rect>,
     width: u32,
     height: u32,
+    outputs:outputs::Layout,
     axes: [Option<i32>; 2],
     focused: Option<WindowId>,
     capture: Option<Capture>,
@@ -108,6 +110,7 @@ impl Desktop {
         if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
             return Err(Error::InvalidFrame);
         }
+        let outputs=outputs::Layout::new(&[Rect{x:0,y:0,width,height}])?;
         let mut scene = Scene::new();
         let background = scene.insert(
             None,
@@ -140,6 +143,7 @@ impl Desktop {
             deferred_cursor_damage:None,
             width,
             height,
+            outputs,
             axes: [None, None],
             focused: None,
             capture: None,
@@ -148,12 +152,26 @@ impl Desktop {
             presented: None,
         })
     }
+    pub fn output_layout(&self)->&outputs::Layout {&self.outputs}
+    /// Install actual output rectangles before capturing per-monitor frames.
+    /// Layout changes reset absolute-axis synchronization and drag capture.
+    pub fn configure_outputs(&mut self,rectangles:&[Rect])->Result<Vec<(WindowId,Rect)>,Error> {
+        let layout=outputs::Layout::new(rectangles)?;
+        if layout==self.outputs {return Ok(Vec::new());}
+        let (width,height)=layout.extent();
+        let mut damage=Vec::new();damage.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
+        damage.push(Rect{x:0,y:0,width,height});
+        let changed=if (width,height)==(self.width,self.height) {self.reset_pointer()?;Vec::new()}
+            else {self.resize_output(width,height)?};
+        self.outputs=layout;self.damage=damage;Ok(changed)
+    }
     /// Reflow retained windows after a display mode change. Surface identities
     /// survive; callers negotiate returned body extents with their producers.
     /// Capture is cancelled and the pointer waits for fresh absolute reports.
     pub fn resize_output(&mut self, width:u32, height:u32) -> Result<Vec<(WindowId,Rect)>,Error> {
         if width==0 || height<36 || width>i32::MAX as u32 || height>i32::MAX as u32 {return Err(Error::InvalidFrame);}
         if (width,height)==(self.width,self.height) {return Ok(Vec::new());}
+        let outputs=outputs::Layout::new(&[Rect{x:0,y:0,width,height}])?;
         let projection=GeometryProjection{bounds:None,output:Some((width,height))};
         let count=self.windows.iter().filter(|w|projected_bounds(w,projection)!=w.bounds).count();
         let mut changed=Vec::new();changed.try_reserve_exact(count).map_err(|_|Error::NoSpace)?;
@@ -170,7 +188,7 @@ impl Desktop {
         for node in [self.background,self.cursor,self.shell_overlay] {self.scene.get(node)?;}
         self.scene.update(self.background,solid(Rect{x:0,y:0,width,height},Color::rgba(24,28,38,255)))?;
         for edit in edits {self.commit_window_bounds(edit)?;}
-        self.width=width;self.height=height;self.commit_pointer_reset()?;self.deferred_cursor_damage=None;
+        self.width=width;self.height=height;self.outputs=outputs;self.commit_pointer_reset()?;self.deferred_cursor_damage=None;
         self.commit_shell_regions(prepared)?;self.damage=damage;self.sync_popups()?;Ok(changed)
     }
     /// End native drag/capture without changing retained windows or output.
@@ -754,10 +772,9 @@ impl Desktop {
     /// System capture owner; consumers must not forward this gesture as app input.
     pub fn pointer_capture(&self) -> Option<WindowId> { self.capture.map(Capture::id) }
     pub fn pointer(&self) -> Option<Point> {
-        Some(Point {
-            x: self.axes[0]?,
-            y: self.axes[1]?,
-        })
+        // Preserve raw absolute axes: the next report may update only one.
+        // Projection into actual monitor pixels must not overwrite the other.
+        Some(self.outputs.nearest(Point {x:self.axes[0]?,y:self.axes[1]?}).1)
     }
     pub fn position(&self, id: WindowId) -> Option<Point> {
         self.windows.iter().find(|w| w.id == id).map(|w| Point {
