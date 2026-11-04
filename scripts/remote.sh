@@ -32,6 +32,7 @@ if [[ ( "$action" == vfio || "$action" == vfio-setup ) && ( "$target" != x86_64 
     echo 'vfio requires --target x86_64, no --case, and --timeout <= 300 (seconds per cycle)' >&2; exit 2
 fi
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
+case "${ALUMINOS_MESA_BUILD:-0}" in 0|1) ;; *) echo 'ALUMINOS_MESA_BUILD must be 0 or 1' >&2; exit 2 ;; esac
 if [[ -n "$runner_override" ]]; then
     if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == mind ]]; then :

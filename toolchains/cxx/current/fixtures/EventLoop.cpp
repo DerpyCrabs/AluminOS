@@ -141,5 +141,9 @@ void Loop::wake() { m_manager.wake(); }
 void install_probe_event_loop()
 {
     static Manager manager;
-    Core::EventLoopManager::install(manager);
+    static bool installed = false;
+    if (!installed) {
+        Core::EventLoopManager::install(manager);
+        installed = true;
+    }
 }

@@ -155,6 +155,11 @@ fn browser_fixture(arch: Arch, case: ImageCase, value: Option<&str>) -> Result<b
     }
 }
 
+fn current_engine_profile(action: &str, target: &str, case: Option<ImageCase>) -> bool {
+    target == "x86_64" && matches!(case, Some(ImageCase::Cxx | ImageCase::MesaNvidia))
+        && matches!(action, "build" | "run" | "test")
+}
+
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
     let fixture=browser_fixture(arch,case,env::var("ALUMINOS_BROWSER_FIXTURE").ok().as_deref())?;
     match env::var("ALUMINOS_MESA_BUILD").ok().as_deref() {
@@ -167,7 +172,11 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     match env::var("ALUMINOS_SKIA_BUILD").ok().as_deref() {
         None | Some("0") => {},
         Some("1") if arch==Arch::X86_64 && matches!(case,ImageCase::MesaNvidia|ImageCase::BrowserNvidia) && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1") => {
-            checked(Command::new("python3").args(["-B","toolchains/mesa/build_skia.py","--work","target/mesa"]).current_dir(root))?;
+            // An explicit current-engine manifest freezes its own Skia and GPU
+            // adapter. Never mix that ABI with the accepted browser's archives.
+            if env::var_os("ALUMINOS_CURRENT_ENGINE").is_none() {
+                checked(Command::new("python3").args(["-B","toolchains/mesa/build_skia.py","--work","target/mesa"]).current_dir(root))?;
+            }
         },
         _ => return Err("Skia build requires x86 Mesa/browser-nvidia and ALUMINOS_MESA_BUILD=1".into()),
     }
@@ -1386,9 +1395,8 @@ fn run() -> Result<()> {
     let _local_desktop=local_desktop_build(&action,&target,selected_case,env::var("ALUMINOS_LOCAL_DESKTOP").ok().as_deref())?;
     xtask::x86_wall_clock::select(&action,if target=="x86_64"{Arch::X86_64}else{Arch::Aarch64},selected_case,env::var("ALUMINOS_X86_WALL_CLOCK").ok().as_deref(),env::var("ALUMINOS_SHELL").as_deref()==Ok("1"),env::var("ALUMINOS_SHELL_INPUT").as_deref()==Ok("1"),env::var_os("ALUMINOS_LOCAL_DESKTOP").is_some())?;
     let current_engine = env::var("ALUMINOS_CURRENT_ENGINE").ok();
-    if current_engine.is_some() && !(target == "x86_64" && selected_case == Some(ImageCase::Cxx)
-        && matches!(action.as_str(), "build" | "run" | "test")) {
-        return Err("current engine requires explicit x86 cxx build/run/test".into());
+    if current_engine.is_some() && !current_engine_profile(&action, &target, selected_case) {
+        return Err("current engine requires explicit x86 cxx/mesa-nvidia build/run/test".into());
     }
     let x86_inputs = xtask::x86_inputs::Selection::select(
         target == "x86_64" && selected_case.is_some_and(ImageCase::is_browser)
@@ -1644,6 +1652,19 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+    #[test]
+    fn current_engine_is_scoped_to_native_qualification() {
+        for action in ["build", "run", "test"] {
+            for case in [ImageCase::Cxx, ImageCase::MesaNvidia] {
+                assert!(current_engine_profile(action, "x86_64", Some(case)));
+                assert!(!current_engine_profile(action, "aarch64", Some(case)));
+            }
+            for case in [None, Some(ImageCase::BrowserNvidia), Some(ImageCase::Nvidia)] {
+                assert!(!current_engine_profile(action, "x86_64", case));
+            }
+        }
+        assert!(!current_engine_profile("host-test", "x86_64", Some(ImageCase::Cxx)));
+    }
     #[test]
     fn nvidia_is_explicit_and_uses_only_its_own_contract() {
         for action in ["build", "host-test"] {

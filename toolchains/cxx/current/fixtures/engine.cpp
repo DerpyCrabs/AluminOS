@@ -2,6 +2,7 @@
 #include "EventLoop.h"
 #include <LibCore/EventLoop.h>
 #include <LibCore/Timer.h>
+#include <LibCore/ThreadEventQueue.h>
 #include <AK/ScopeGuard.h>
 #include <LibGC/Root.h>
 #include <LibGC/BlockAllocator.h>
@@ -17,7 +18,11 @@ uint32_t current_graphics_probe();
 extern "C" uint32_t aluminos_current_wasm_probe();
 #endif
 #ifdef ALUMINOS_CURRENT_PAGE
-uint32_t current_page_probe();
+class NativeSkiaBackend;
+uint32_t current_page_probe(NativeSkiaBackend* = nullptr);
+#endif
+#ifdef ALUMINOS_CURRENT_GPU_PAGE
+bool current_gpu_page_verified();
 #endif
 
 extern "C" uint32_t aluminos_native_entry_v1()
@@ -25,6 +30,20 @@ extern "C" uint32_t aluminos_native_entry_v1()
     install_probe_event_loop();
     {
     Core::EventLoop loop;
+    auto& queue = Core::ThreadEventQueue::current();
+#ifdef ALUMINOS_CURRENT_GPU_PAGE
+    if (queue.has_pending_events()) return 61;
+#endif
+    bool cancelled_called = false;
+    unsigned released = 0;
+    struct Capture {
+        AK_ALLOC_WITH_KMALLOC;
+        unsigned& released;
+        ~Capture() { ++released; }
+    };
+    queue.deferred_invoke([capture = make<Capture>(released), &cancelled_called] { cancelled_called = true; });
+    queue.discard_pending_events();
+    if (cancelled_called || released != 1 || queue.has_pending_events()) return 62;
     bool timer_fired = false;
     auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(5), [&] { timer_fired = true; loop.quit(0); });
     timer->start();
@@ -54,7 +73,11 @@ extern "C" uint32_t aluminos_native_entry_v1()
     return value.is_number() && value.as_double() == 42 ? 0 : 4;
     };
     if (auto error = run_js()) return error;
-#ifdef ALUMINOS_CURRENT_PAGE
+#ifdef ALUMINOS_CURRENT_GPU_PAGE
+    // The page ran while the native scene's VkDevice was alive. A CPU-only
+    // invocation of this package must fail instead of silently skipping it.
+    return current_gpu_page_verified() ? 0 : 56;
+#elif defined(ALUMINOS_CURRENT_PAGE)
     return current_page_probe();
 #else
     return 0;

@@ -16,9 +16,12 @@ if __name__ == "__main__":
     parser.add_argument("--web", action="store_true")
     parser.add_argument("--page", action="store_true")
     parser.add_argument("--skia-build", type=Path)
+    parser.add_argument("--gpu-page", action="store_true")
     parser.add_argument("--target", default="AluminOSCurrentJSProbe")
     parser.add_argument("--jobs", type=int, choices=range(1,9), default=4)
     args = parser.parse_args()
+    if args.gpu_page and not (args.skia_build and args.page and args.web and args.graphics):
+        parser.error("--gpu-page requires --graphics --web --page --skia-build")
     if socket.gethostname().split(".")[0] != "spark-a862":
         raise SystemExit("Build on Spark 2")
     recipe = Path(__file__).resolve().parent
@@ -39,6 +42,7 @@ if __name__ == "__main__":
         "-DALUMINOS_CURRENT_GRAPHICS=" + ("ON" if args.graphics else "OFF"),
         "-DALUMINOS_CURRENT_WEB=" + ("ON" if args.web else "OFF"),
         "-DALUMINOS_CURRENT_PAGE=" + ("ON" if args.page else "OFF"),
+        "-DALUMINOS_CURRENT_GPU_PAGE=" + ("ON" if args.gpu_page else "OFF"),
         "-DCMAKE_PREFIX_PATH=" + str(sysroot / "usr")],
         [cmake, "--build", str(work), "--target", args.target, "--parallel", str(args.jobs)]]
     runtime_command = ["python3", str(recipe / "build-rust.py"), "--source", str(sources / "ladybird"),

@@ -694,9 +694,17 @@ def summarize_mesa_motion(serial):
 
 def validate_skia_result(serial):
     marker='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
-    if serial.splitlines().count(marker)!=1:
+    accepted = {marker, marker.replace('ganesh-vulkan ', 'ganesh-vulkan version=148 ', 1)}
+    if sum(line in accepted for line in serial.splitlines())!=1:
         raise RuntimeError('Missing unique Skia Vulkan pixels and memory qualification')
     return True
+
+
+def native_guest_failure(serial):
+    for line in serial.splitlines():
+        if line.startswith('VERIFICATION FAILED:') or line == 'AluminOS: TEST FAIL':
+            return line
+    return None
 
 
 def validate_mesa_result(code, serial):
@@ -1305,10 +1313,14 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     raise RuntimeError(f'Browser QEMU exit {proc.returncode}')
                 return
             if native_probe:
+                terminal_failure = None
                 while proc.poll() is None and time.monotonic() < deadline:
+                    terminal_failure = native_guest_failure((directory/'serial.log').read_text(errors='replace'))
+                    if terminal_failure:
+                        break
                     time.sleep(.1)
                 if proc.poll() is None:
-                    failure = {}
+                    failure = {'terminal_guest_failure': terminal_failure} if terminal_failure else {}
                     for command, arguments in [('query-status', None), ('query-cpus-fast', None),
                                                ('human-monitor-command', {'command-line': 'info registers'})]:
                         try:
@@ -1317,7 +1329,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             failure[command] = {'error': str(error)}
                     capture_failure_stacks(qmp, failure)
                     (directory/'failure-state.json').write_text(json.dumps(failure, indent=2))
-                    raise RuntimeError('Native A2000 probe timed out')
+                    raise RuntimeError('Native guest stopped: '+terminal_failure if terminal_failure else 'Native A2000 probe timed out')
                 serial = (directory/'serial.log').read_text()
                 if mesa:
                     motion = validate_mesa_result(proc.returncode, serial)

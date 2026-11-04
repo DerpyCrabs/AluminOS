@@ -50,8 +50,20 @@ class AssignmentTests(unittest.TestCase):
     def test_skia_requires_unique_render_and_reclamation_receipt(self):
         good='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
         self.assertTrue(v.validate_skia_result(good))
+        current = good.replace('ganesh-vulkan ', 'ganesh-vulkan version=148 ', 1)
+        self.assertTrue(v.validate_skia_result(current))
+        for bad in [current+'\n'+good, current.replace('uploads=0','uploads=1'),
+                    current.replace('version=148','version=unknown')]:
+            with self.assertRaises(RuntimeError):v.validate_skia_result(bad)
         for bad in ['',good+'\n'+good,good.replace('verified=1','verified=0'),good.replace('allocator-live=0','allocator-live=1'),good.replace('uploads=0','uploads=1'),good.replace('releases=2','releases=0'),good.replace('frames=3','frames=1'),good.replace('readback=final-scanout','readback=diagnostic')]:
             with self.assertRaises(RuntimeError):v.validate_skia_result(bad)
+
+    def test_native_terminal_assertion_does_not_wait_for_timeout(self):
+        self.assertEqual(v.native_guest_failure('boot\nVERIFICATION FAILED: wrapper at Function.h:145\r\n'),
+                         'VERIFICATION FAILED: wrapper at Function.h:145')
+        self.assertEqual(v.native_guest_failure('AluminOS: TEST FAIL\n'), 'AluminOS: TEST FAIL')
+        self.assertIsNone(v.native_guest_failure('AluminOS: COMPONENT cycle=1 caught=1\nAluminOS: TEST PASS\n'))
+
 
     def test_controlled_motion_preserves_slow_and_incomplete_results(self):
         serial = motion_fixture(); result = v.summarize_mesa_motion(serial)

@@ -1,0 +1,68 @@
+--- a/Libraries/LibCore/ThreadEventQueue.h
++++ b/Libraries/LibCore/ThreadEventQueue.h
+@@ -35,6 +35,11 @@
+ 
+     // Process all queued events. Returns the number of events that were processed.
+     size_t process();
++#ifdef AK_OS_ALUMINOS
++    // Terminal owner teardown only, after producers stop. Release deferred
++    // callbacks while their VM and other captured resources are still alive.
++    void discard_pending_events();
++#endif
+ 
+     // Posts an event to the event queue.
+     void post_event(EventReceiver*, Core::Event::Type);
+--- a/Libraries/LibCore/ThreadEventQueue.cpp
++++ b/Libraries/LibCore/ThreadEventQueue.cpp
+@@ -148,6 +148,23 @@
+     return events.size();
+ }
+ 
++#ifdef AK_OS_ALUMINOS
++void ThreadEventQueue::discard_pending_events()
++{
++    // Destructors may post cleanup events. Destroy outside the queue lock and
++    // keep draining until every captured owner has been released.
++    for (;;) {
++        decltype(m_private->queued_events) events;
++        {
++            MutexLocker locker(m_private->mutex);
++            events = move(m_private->queued_events);
++        }
++        if (events.is_empty())
++            return;
++    }
++}
++#endif
++
+ bool ThreadEventQueue::has_pending_events() const
+ {
+     MutexLocker locker(m_private->mutex);
+--- a/Libraries/LibWeb/Bindings/MainThreadVM.cpp
++++ b/Libraries/LibWeb/Bindings/MainThreadVM.cpp
+@@ -31,6 +31,9 @@
+ #include <LibWeb/Bindings/HostDefined.h>
+ #include <LibWeb/Bindings/Intrinsics.h>
+ #include <LibWeb/Bindings/MainThreadVM.h>
++#ifdef AK_OS_ALUMINOS
++#    include <LibCore/ThreadEventQueue.h>
++#endif
+ #include <LibWeb/Bindings/MutationRecord.h>
+ #include <LibWeb/Bindings/PlatformObject.h>
+ #include <LibWeb/Bindings/PrincipalHostDefined.h>
+@@ -739,11 +742,15 @@
+     auto& loop = HTML::main_thread_event_loop();
+     VERIFY(!loop.has_rendering_update_in_flight());
+     VERIFY(!loop.has_frame_in_flight());
++    // Platform deferred invocations retain GC::Roots. Cancel them before the
++    // terminal exhaustive collection invalidates their cells and VM pointers.
++    Core::ThreadEventQueue::current().discard_pending_events();
+     // Document finalizers unregister from the agent's event loop. JS::VM's
+     // destructor drops that agent before destroying its heap, so finish all
+     // Web cells while both the agent and the main-thread lookup are alive.
+     vm.heap().collect_garbage(GC::Heap::CollectionType::CollectEverything);
+     aluminos_web_stage_threads_shutdown();
++    Core::ThreadEventQueue::current().discard_pending_events();
+     main_thread_vm_ptr() = nullptr;
+     main_thread_similar_origin_window_agent_ptr() = nullptr;
+ }

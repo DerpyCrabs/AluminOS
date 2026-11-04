@@ -53,7 +53,7 @@ def main():
     if len(skia) > 1: raise ValueError('Ambiguous Skia configuration')
     if skia and skia[0]:
         if not Path(skia[0]).is_absolute(): raise ValueError('Skia build must be absolute')
-        archives += [build/'libAluminOSCurrentCompositor.a', Path(skia[0])/'libskia.a']
+        archives += [build/'libAluminOSCurrentGPU.a', build/'libAluminOSCurrentCompositor.a', Path(skia[0])/'libskia.a']
     archives += sorted(build.glob('Libraries/*/liblagom-*.a'))
     archives += [build/'deps/simdutf/src/libsimdutf.a',build/'deps/zmij/libzmij.a']
     receipt=build/'native-runtime.json'

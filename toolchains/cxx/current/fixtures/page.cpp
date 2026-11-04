@@ -20,9 +20,10 @@
 #include <stdio.h>
 #include <page-font.h>
 
+class NativeSkiaBackend;
 #ifdef ALUMINOS_CURRENT_RENDER
 uint32_t current_render_probe(Compositing::DisplayList const&, Compositing::AccumulatedVisualContextTree const&,
-    Compositing::DisplayListResourceStorage const&, Compositing::ScrollStateSnapshot const&);
+    Compositing::DisplayListResourceStorage const&, Compositing::ScrollStateSnapshot const&, NativeSkiaBackend*);
 #endif
 
 namespace {
@@ -86,7 +87,7 @@ private:
 GC_DEFINE_ALLOCATOR(PageClient);
 }
 
-uint32_t current_page_probe()
+uint32_t current_page_probe([[maybe_unused]] NativeSkiaBackend* backend)
 {
     Web::Platform::EventLoopPlugin plugin;
     Web::Platform::EventLoopPlugin::install(plugin);
@@ -146,7 +147,7 @@ uint32_t current_page_probe()
         fprintf(stderr, "current-page: display list recorded bytes=%zu\n", list->tape_size());
 #ifdef ALUMINOS_CURRENT_RENDER
         auto tree = document.paint_state().visual_context_tree_without_update(read, document);
-        if (auto error = current_render_probe(*list, tree, resources, document.scroll_state_snapshot())) return error;
+        if (auto error = current_render_probe(*list, tree, resources, document.scroll_state_snapshot(), backend)) return error;
 #endif
     }
     return 0;

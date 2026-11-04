@@ -126,7 +126,8 @@ Skia 148 revision pinned by this Ladybird's upstream port. It reuses the reviewe
 native ABI/compiler profile with the new SDK, preserves the source license, and
 checks x86 archive members and the actual Ganesh Vulkan implementation. Spark's
 `target/ladybird-upgrade/build-skia/1793832752287034824.json` records a successful
-build. Browser integration and GPU execution of this new archive remain pending.
+build. The native GPU qualification below additionally executes this archive.
+Full browser frontend migration remains pending.
 
 Passing `--skia-build target/ladybird-upgrade/build-skia` to `build-engine.py`
 with `--graphics --web --page` additionally builds the current compositor's
@@ -137,3 +138,28 @@ Full host validation passed in `target/remote-evidence/spark-2/run.KMMKjEkq/`
 `target/ladybird-upgrade/current-page.png` locally and `current-page.png` beside
 that invocation's remote serial log. Its rendered text and rectangle were
 inspected. This is CPU raster qualification with Skia 148, not GPU execution.
+
+
+`--gpu-page` with the same engine build options moves the page pixel oracle
+inside the native Vulkan scene lifetime. Package the resulting closure, then use
+`ALUMINOS_CURRENT_ENGINE=<manifest>@<sha256> ALUMINOS_MESA_BUILD=1
+ALUMINOS_SKIA_BUILD=1 scripts/remote.sh build --target x86_64 --case mesa-nvidia`.
+Run its authenticated FAT on Mind with `ALUMINOS_SKIA_BUILD=1` and the normal
+`mesa-nvidia` runner. A CPU-only invocation of this package fails explicitly.
+
+Both complete host cycles passed in `target/remote-evidence/mind/run.KMeTJdL8/`
+(invocation `run-1793834922376273364-146921`). This covers actual current LibWeb
+HTML/layout/display-list generation, Skia 148 GPU text/background pixels,
+asynchronous GPU image publication, bounded surface reuse/resize, retained
+composition with zero CPU pixel uploads, and full VM/GPU teardown. The GPU pixel
+oracle produced 352 foreground text pixels. `target/ladybird-upgrade/current-gpu-page.png`
+was inspected; Mind retains the same PNG under its build tree's corresponding
+`target/ladybird-upgrade/` directory. Readback is confined to the qualification.
+This does not establish full browser interactions, 120 FPS or video decoding.
+
+Terminal VM shutdown cancels owner-thread deferred callbacks before exhaustive
+GC, then joins stage workers and discards final cleanup callbacks. Deferred
+platform callbacks retain GC roots and cannot outlive that VM. The finite probe
+verifies capture reclamation and a working subsequent event loop. The native
+GPU backend is task-confined; image publication submits without a CPU wait and
+retains the surface until consumer retirement.

@@ -202,7 +202,12 @@ fn main() {
             println!("cargo:rerun-if-changed={}",app_sources.display());
         }
         println!("cargo:rustc-link-arg=--start-group");
-        if env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() || env::var_os("CARGO_FEATURE_TEST_BROWSER_SKIA").is_some() {
+        if current_count.exists() && env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() {
+            for required in ["libAluminOSCurrentGPU.a", "libAluminOSCurrentCompositor.a", "libskia.a"] {
+                assert!(names.contains(&required), "current GPU qualification requires {required}");
+            }
+        }
+        if !current_count.exists() && (env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() || env::var_os("CARGO_FEATURE_TEST_BROWSER_SKIA").is_some()) {
             let work=PathBuf::from(env::var_os("ALUMINOS_MESA_WORK").expect("Skia native work"));
             let entry=if env::var_os("CARGO_FEATURE_TEST_BROWSER_SKIA").is_some() {"ladybird/NativeGpuWork.o"} else {"ladybird/skia_native_probe.o"};
             for name in [entry,"ladybird/PaintingSurface.o","ladybird/NativeSkiaBackend.o","libskia.a"] {
@@ -213,7 +218,7 @@ fn main() {
             }
         }
 
-        if env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() {
+        if !current_count.exists() && env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() {
             let work=PathBuf::from(env::var_os("ALUMINOS_MESA_WORK").unwrap()).join("skia-vulkan/ladybird");
             let list=work.join("libraries.txt");
             for name in fs::read_to_string(&list).expect("Gfx GPU probe dependencies").lines() {

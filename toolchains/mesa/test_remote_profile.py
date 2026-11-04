@@ -9,10 +9,13 @@ class RemoteCompilerProfile(unittest.TestCase):
         script = Path(__file__).resolve().parents[2] / 'scripts/remote.sh'
         for case, mode, action, runner in [
             ('nvidia', '1', 'run', 'spark-2'), ('browser-nvidia', '1', 'run', 'spark-2'),
-            ('cxx', '0', 'run', 'spark-2'), ('cxx', 'prepared', 'run', 'spark-2'),
+            ('mesa-nvidia', '1', 'run', 'spark-2'), ('', '0', 'run', 'spark-2'),
+            ('cxx', 'prepared', 'run', 'spark-2'),
             ('cxx', '1', 'test', 'spark-2'), ('cxx', '1', 'run', 'spark-1')]:
-            result = subprocess.run(['bash', str(script), action, '--target', 'x86_64',
-                                     '--case', case, '--runner', runner],
+            command = ['bash', str(script), action, '--target', 'x86_64', '--runner', runner]
+            if case:
+                command += ['--case', case]
+            result = subprocess.run(command,
                                     env=dict(os.environ, ALUMINOS_MESA_BUILD=mode),
                                     capture_output=True, timeout=5)
             self.assertEqual(result.returncode, 2, result.stderr)
