@@ -10,6 +10,10 @@
 #include <LibJS/Script.h>
 #include <stdint.h>
 
+#ifdef ALUMINOS_CURRENT_GRAPHICS
+uint32_t current_graphics_probe();
+#endif
+
 extern "C" uint32_t aluminos_native_entry_v1()
 {
     install_probe_event_loop();
@@ -19,6 +23,9 @@ extern "C" uint32_t aluminos_native_entry_v1()
     timer->start();
     if (loop.exec() != 0 || !timer_fired) return 5;
     ScopeGuard stop_worker = [] { GC::BlockAllocator::shutdown_background_worker(); };
+#ifdef ALUMINOS_CURRENT_GRAPHICS
+    if (auto error = current_graphics_probe()) return error;
+#endif
     auto vm = JS::VM::create();
     auto initialized = JS::Realm::initialize_host_defined_realm(*vm, nullptr, nullptr);
     if (initialized.is_error()) return 1;

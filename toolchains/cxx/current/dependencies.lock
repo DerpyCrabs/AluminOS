@@ -3,3 +3,4 @@ ec707f17e5083999efbdaf8a9a08d35e71e955b35dbf4b8307d14a7d31e9697f simdutf.tar.gz 
 13e11c9309fab358d5b6f656050e4f3efa1d20ecf15958ae9055382d07b0268f zmij.tar.gz https://codeload.github.com/vitaut/zmij/tar.gz/v1.2
 db3ee51752d716118e3ff1109c7920a32dfc29bd414112e8d18ff6280e608c1c llvm-libc.tar.gz https://codeload.github.com/llvm/llvm-project/tar.gz/e54169423e7ee5d8b41c2f1b6f7a59000c901ee0
 3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0 icu.tar.gz https://github.com/unicode-org/icu/releases/download/release-78.3/icu4c-78.3-sources.tgz
+1dcc9ceae8b128f3c0b3f654decd0e1e891afc6ff81098f227ef260449dae208 libpsl.tar.gz https://github.com/rockdaboot/libpsl/releases/download/0.21.5/libpsl-0.21.5.tar.gz

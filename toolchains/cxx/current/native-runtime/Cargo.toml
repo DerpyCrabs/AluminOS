@@ -1,0 +1,21 @@
+[package]
+name = "aluminos_native_runtime"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["staticlib"]
+
+[features]
+default = []
+graphics = ["dep:libgfx_rust", "dep:liburl_rust"]
+jit = ["libjs_rust/jit"]
+
+[dependencies]
+libjs_rust = { path = "../LibJS/Rust", default-features = false, features = ["allocator"] }
+libregex_rust = { path = "../LibRegex/Rust", default-features = false, features = ["allocator"] }
+libtextcodec_rust = { path = "../LibTextCodec/Rust", default-features = false, features = ["allocator"] }
+libunicode_rust = { path = "../LibUnicode/Rust", default-features = false, features = ["allocator", "idna"] }
+libgfx_rust = { path = "../LibGfx/Rust", default-features = false, features = ["allocator"], optional = true }
+liburl_rust = { path = "../LibURL/Rust", default-features = false, features = ["allocator"], optional = true }

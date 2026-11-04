@@ -50,18 +50,17 @@ def main():
     archives = [build/'libAluminOSCurrentJSProbe.a', build/'AK/liblagom-ak.a']
     archives += sorted(build.glob('Libraries/*/liblagom-*.a'))
     archives += [build/'deps/simdutf/src/libsimdutf.a',build/'deps/zmij/libzmij.a']
-    for crate in ('LibJS','LibUnicode','LibTextCodec'):
-        candidates = list((build/'Libraries'/crate).rglob('*.json'))
-        found = []
-        for receipt in candidates:
-            data=json.loads(receipt.read_text())
-            # Build receipts record the exact cargo-selected archive.
-            if data.get('exit_code') == 0:
-                key=crate.lower()+'_rust'
-                found.extend(Path(p) for p in data.get('artifacts',{}).get(key,[]) if p.endswith('.a'))
-        if len(set(found)) != 1:raise ValueError('missing or ambiguous Rust receipt for '+crate+': '+str(candidates))
-        archives.append(found[0])
+    receipt=build/'native-runtime.json'
+    data=json.loads(receipt.read_text())
+    if data.get('exit_code') != 0:raise ValueError('native Rust closure build failed')
+    outputs=[Path(p) for p in data['artifacts']['aluminos_native_runtime'] if p.endswith('.a')]
+    if len(outputs)!=1:raise ValueError('missing or ambiguous native Rust closure')
+    archives.extend(outputs)
     archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in ('libicui18n.a','libicuuc.a','libicudata.a','libcrypto.a','libtommath.a','libc++.a','libc++abi.a')]
+    if (build/'Libraries/LibGfx/liblagom-gfx.a').exists():
+        archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in ('libpsl.a','libpng16.a','libjpeg.a','libz.a',
+            'libharfbuzz.a','libwoff2dec.a','libwoff2common.a','libbrotlidec.a','libbrotlicommon.a',
+            'libfontconfig.a','libfreetype.a','libexpat.a')]
     archives += [libc, old['allocator-bridge.o']]
     data={'schema':1,'kind':'aluminos-current-js-x86_64','inputs':[dict(name=p.name,source=str(p),sha256=sha(p)) for p in archives], 'allocator_proof':str(proof)}
     manifest=output/'manifest.json'; manifest.write_text(json.dumps(data,indent=2)+'\n')

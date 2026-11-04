@@ -12,6 +12,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     for name in ("sources", "sdk", "work", "rust-work"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--graphics", action="store_true")
     parser.add_argument("--target", default="AluminOSCurrentJSProbe")
     parser.add_argument("--jobs", type=int, choices=range(1,9), default=4)
     args = parser.parse_args()
@@ -32,8 +33,13 @@ if __name__ == "__main__":
         "-DCMAKE_TOOLCHAIN_FILE=" + str(recipe.parent / "cmake/aluminos.cmake"), "-DCMAKE_BUILD_TYPE=Release",
         "-DLADYBIRD_SOURCE_DIR=" + str(sources / "ladybird"), "-DALUMINOS_CURRENT_SDK=" + str(sdk),
         "-DALUMINOS_CURRENT_DEPS=" + str(sources), "-DALUMINOS_RUST_WORK=" + str(rust_work),
+        "-DALUMINOS_CURRENT_GRAPHICS=" + ("ON" if args.graphics else "OFF"),
         "-DCMAKE_PREFIX_PATH=" + str(sysroot / "usr")],
         [cmake, "--build", str(work), "--target", args.target, "--parallel", str(args.jobs)]]
+    runtime_command = ["python3", str(recipe / "build-rust.py"), "--source", str(sources / "ladybird"),
+        "--sdk", str(sdk), "--work", str(rust_work), "--package", "aluminos_native_runtime", "--receipt", str(work / "native-runtime.json")]
+    if args.graphics: runtime_command += ["--features", "graphics"]
+    commands.append(runtime_command)
     stamp = str(time.time_ns())
     receipt = {"commands": commands, "target": args.target, "source": str(sources / "ladybird"), "steps": []}
     result = 0

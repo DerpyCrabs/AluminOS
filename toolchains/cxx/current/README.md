@@ -54,3 +54,18 @@ under the ignored `target/ladybird-upgrade/` on Spark 2; VM reports are under
 Verified current-engine run: `target/remote-evidence/spark-2/run.4gmNKvvA/`
 (invocation `run-1793827591314489568-2002289`). The final host outcome passed.
 Legacy C++ runtime regression also passed: `run.qw9pwPYS`.
+
+For the graphics/URL qualification, first build `libpsl` with `build-psl.py`
+(`--source prepared-current/libpsl --sdk current-sdk --work build-psl`, using
+the full upgrade paths), then pass `--graphics` to `build-engine.py` in a
+separate build directory. The native runtime archive resolves the upstream
+Rust crates in one Cargo feature graph, avoiding duplicate C ABI definitions
+from independently built static libraries. Packaging uses this single archive.
+libpsl's MIT notice and the public-suffix data source/license are installed in
+the isolated SDK's `usr/share/licenses/libpsl/`.
+
+Graphics qualification passed with final host validation in
+`target/remote-evidence/spark-2/run.n6DS0yXg/` (invocation
+`run-1793828697631296019-2210841`): IDNA URL normalization, registrable domain
+lookup, PNG encoding with independent libpng pixel comparison, and the JS/GC
+lifecycle checks above. This is a library qualification, not the browser UI.
