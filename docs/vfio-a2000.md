@@ -1656,3 +1656,36 @@ itself. Its prepared image is `spark-2/run.Evh9dSij`, copied to
 `mind:/home/crab/Projects/AluminOS-build/target/nvidia/browser-ready-Evh9dSij-fat/`
 for the next physical UI check. No human observation of this GPU build has yet
 been recorded.
+
+
+### Browser window lifecycle qualification
+
+The shell refresh now runs from the existing owner render pulse as well as the
+outer native pump. A nested Ladybird event loop can otherwise keep processing
+input while the shell snapshot remains stale; reentrant refresh is suppressed,
+and garbage collection remains at the outer safe boundary. Closing a page
+invalidates its navigation identities before completing cancelled native
+requests, so their continuations cannot replace a document during retirement.
+Executable regressions cover refresh retry/reentry/revision deduplication and
+the navigation race, including a variant without the cancellation fix.
+
+`ALUMINOS_VFIO_BROWSER_WINDOWS=1` with the normal browser run exercises primary
+resize/restore, an overlapping secondary browser, its resize, and acknowledged
+close while an owned TLS response remains incomplete. Layout evidence comes
+from completed presentations; a missing retirement acknowledgement fails the
+run. The controlled pending-response fixture and input workflow have regression
+tests. The URL keyboard mapping includes the QMP `minus` keycode.
+
+Both 180-second cycles passed all host validators in `mind/run.sHgWsXja`, using
+`spark-2/run.jt9fqRgt` and
+`mind:/home/crab/Projects/AluminOS-build/target/nvidia/browser-live-jt9fqRgt-fat/`.
+Reproduce with that FAT in `ALUMINOS_VFIO_ESP`,
+`ALUMINOS_VFIO_BROWSER_WINDOWS=1 scripts/remote.sh run --target x86_64 --case browser-nvidia --timeout 180`.
+Reports, serial traces, lifecycle receipts and outcomes are retained under
+`target/remote-evidence/mind/run.sHgWsXja/`; failed diagnostic runs remain under
+`target/nvk-port/recovered-layout-run/` and `target/nvk-port/recovered-live-shell-run/`.
+During the 30-second input-driven movement phases, cycles presented 1303 and
+1135 frames (about 43.5 and 37.9 frames/s); this is not a 60 fps browser claim.
+The separate controlled compositor throughput result above does not establish
+physical visual correctness. Human observation of this GPU build remains
+outstanding; the automated run ended before observation was requested.

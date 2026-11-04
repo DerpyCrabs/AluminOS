@@ -60,6 +60,7 @@ class Lifecycle(unittest.TestCase):
         cls.uncaptured_binary=cls.compile('uncaptured',cls.async_close)
         cls.top_only_binary=cls.compile('top-only',cls.captured_close)
         cls.counterfactual_binary=cls.compile('production',cls.close)
+        cls.navigation_race_binary=cls.compile('navigation-race',cls.close.replace('for (auto const& navigable:navigables) navigable->set_ongoing_navigation({});',''))
 
     @classmethod
     def compile(cls,name,close):
@@ -79,6 +80,10 @@ class Lifecycle(unittest.TestCase):
         self.assertIn('browsing_contexts=move(browsing_contexts)',self.close)
         self.assertIn('browsing_contexts.clear();',self.close)
         self.assertNotIn('auto browsing_context=traversable',self.close)
+
+    def test_cancel_navigation_before_transport_completion(self):
+        self.case(self.navigation_race_binary,'navigation',45)
+        self.case(self.counterfactual_binary,'navigation')
 
     def test_no_child_retirement_and_distinct_fault_stages(self):
         for binary in (self.original_binary,self.counterfactual_binary):

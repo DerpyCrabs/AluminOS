@@ -421,7 +421,7 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             # Keep only its finite controlled pages here; the desktop-client
             # gateway and every other app request retain ordinary proxy routing.
             controlled_shell = shell_input and self.path in (
-                '/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/browser-progress')
+                '/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/shell-navigation/pending', '/browser-progress')
             if not controlled_shell and self.derp_proxy(): return
             if self.path=='/native-motion.mp4' or (video and self.path=='/native-audio'):
                 if not video:self.send_error(404);return
@@ -443,6 +443,19 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 self.send_header('Connection','close');self.end_headers()
                 self.wfile.write(payload[start:end+1]);self.close_connection=True
                 print(f'NATIVE VIDEO {"MEDIA" if media else "PAGE"} path={self.path} response={code} bytes={end-start+1} nonce={nonce}',flush=True)
+                return
+            if self.path == '/shell-navigation/pending':
+                if not shell_input:self.send_error(404);return
+                if self.headers.get_all('Host') != ['aluminos.test']:self.send_error(400);return
+                payload=b'<!doctype html><title>Pending navigation</title><p>Close this window while loading.</p>'
+                self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8')
+                self.send_header('Content-Length',str(len(payload)+1));self.send_header('Cache-Control','no-store')
+                self.send_header('Connection','close');self.end_headers();self.wfile.write(payload);self.wfile.flush()
+                print(f'NAVIGATION PENDING nonce={nonce}',flush=True)
+                self.close_connection=True;self.connection.settimeout(60)
+                try:
+                    if self.rfile.read(1)==b'':print(f'NAVIGATION CANCELLED nonce={nonce}',flush=True)
+                except (TimeoutError,OSError):pass
                 return
             if self.path.startswith('/shell-navigation/'):
                 if not shell_input or self.path not in ('/shell-navigation/a','/shell-navigation/b'):

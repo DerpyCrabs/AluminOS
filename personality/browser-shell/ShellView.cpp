@@ -35,8 +35,10 @@ public:
             for (auto id : views) {
                 if (m_views.contains_slow(id)) poll_input_key(id);
             }
-            if (!m_views.is_empty())
+            if (!m_views.is_empty()) {
+                refresh_desktop();
                 Web::HTML::main_thread_event_loop().queue_task_to_update_the_rendering();
+            }
         });
         m_timer->start();
     }
@@ -161,9 +163,11 @@ void ShellView::close()
         // Copy controllers first; stop_fetch may remove queued document tasks.
         Vector<GC::Root<Web::Fetch::Infrastructure::FetchController>> controllers;
         Vector<GC::Root<Web::HTML::BrowsingContext>> browsing_contexts;
+        Vector<GC::Root<Web::HTML::Navigable>> navigables;
         for (auto const& navigable:Web::HTML::all_navigables()) {
             auto document=navigable->active_document();
             if (!document || &document->page()!=m_page.ptr()) continue;
+            navigables.append(GC::make_root(navigable));
             if (auto context=navigable->active_browsing_context()) {
                 bool seen=false;
                 for (auto const& existing:browsing_contexts) {
@@ -178,6 +182,10 @@ void ShellView::close()
         // Complete only this PageClient's owned native requests through the
         // existing bridge. ResourceLoader's completion removes its active entry;
         // stop_fetch alone clears callbacks before that normal cleanup can run.
+        // Cancel navigation identities before completing transport requests.
+        // Their continuations must not replace the active document while its
+        // queued destruction still depends on that document being active.
+        for (auto const& navigable:navigables) navigable->set_ongoing_navigation({});
         auto requests=m_network_requests.values();
         dbgln("Shell retirement cancel view={} requests={} controllers={}",m_id,requests.size(),controllers.size());
         for (auto id:requests) {

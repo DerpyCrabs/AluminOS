@@ -51,7 +51,21 @@ class NavigationFixture(unittest.TestCase):
                         if not enabled:
                             self.assertEqual(get('/shell-navigation/a')[0],404)
                             self.assertEqual(get('/shell-navigation/b')[0],404)
+                            self.assertEqual(get('/shell-navigation/pending')[0],404)
                             continue
+                        with socket.create_connection(('127.0.0.1',port),timeout=3) as raw:
+                            with context.wrap_socket(raw,server_hostname='aluminos.test') as tls:
+                                tls.sendall(b'GET /shell-navigation/pending HTTP/1.1\r\nHost: aluminos.test\r\nConnection: close\r\n\r\n')
+                                response=http.client.HTTPResponse(tls);response.begin()
+                                self.assertEqual(response.status,200)
+                                size=int(response.getheader('Content-Length'))
+                                self.assertIn(b'Pending navigation',response.read(size-1))
+                                tls.settimeout(.05)
+                                with self.assertRaises(TimeoutError):response.read(1)
+                                response.close()
+                        until=time.monotonic()+3
+                        while 'NAVIGATION CANCELLED' not in (directory/'requests.log').read_text():
+                            self.assertLess(time.monotonic(),until);time.sleep(.01)
                         bodies=[];colors=[]
                         for page,visit in [('a',1),('a',2),('b',3)]:
                             status,headers,body=get('/shell-navigation/'+page)

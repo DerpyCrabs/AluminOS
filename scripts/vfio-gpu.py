@@ -816,7 +816,7 @@ def pin_owned_qemu(proc,qmp,pinning,directory,record_name='host-affinity.json'):
                    original_record=directory/'host-affinity.json' if record_name!='host-affinity.json' else None)
 
 
-def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False):
+def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False):
     import shutil
     directory.mkdir()
     shutil.copyfile('/usr/share/edk2/x64/OVMF_VARS.4m.fd', directory/'VARS.fd')
@@ -926,6 +926,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 animation_navigated=False
                 animation_stop_sent=False
                 drag_receipts=[]
+                window_result=None;drag_cutoff=None
                 while time.monotonic() < deadline:
                     if proc.poll() is not None or fixture.poll() is not None:
                         raise RuntimeError('Browser VM or HTTPS fixture exited prematurely')
@@ -974,6 +975,13 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         if browser_animation and drag.finished and not animation_stop_sent:
                             from browser_animation import stop as stop_animation
                             stop_animation(qmp,drag.summary(),lambda:(directory/'serial.log').read_text(),lambda:trace.collect(defer=True));animation_stop_sent=True
+                    if browser_windows and drag is not None and drag.finished and window_result is None:
+                        trace.collect(force=True)
+                        layout=trace.layouts.current
+                        if layout is not None and tuple(layout['windows'].get(drag.view,()))==tuple(drag.bounds):
+                            drag_cutoff=layout['sequence']
+                            from window_lifecycle import run as window_lifecycle
+                            window_result=window_lifecycle(qmp,trace,lambda:(directory/'serial.log').read_text(),directory)
                     time.sleep(.002 if drag is not None and not drag.finished else .2)
                 if drag is not None:
                     (directory/'window-drag.json').write_text(json.dumps({'summary':drag.summary(),'receipts':drag_receipts},indent=2))
@@ -1030,7 +1038,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 validate_browser_network(serial)
                 if injected_at is None: raise RuntimeError('Browser input was not injected')
                 validate_browser_input(serial[injected_at:])
-                interaction=inspect_drag(events,drag.summary())
+                if browser_windows and window_result is None:raise RuntimeError("Browser window lifecycle did not complete")
+                interaction=inspect_drag([r for r in events if drag_cutoff is None or r["sequence"]<=drag_cutoff],drag.summary())
                 (directory/'window-drag-result.json').write_text(json.dumps(interaction,indent=2))
                 if browser_animation:
                     from browser_animation import summarize as animation_summary
@@ -1114,10 +1123,10 @@ def gpu_cycles_verified(outcomes):
                                    and o.get('gpu_presentation_verified') is True for o in outcomes)
 
 
-def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False):
+def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False):
     outcome = {'success': False, 'kind': 'nvidia-mesa-runtime' if native_probe == 'mesa' else 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
-        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation)
+        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows)
         require_reserved(preflight())
         if native_probe:
             dma_environment()
@@ -1128,6 +1137,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         outcome['gpu_presentation_verified'] = native_probe == 'mesa' or gpu_browser
         if gpu_browser:
             outcome['gpu_browser_compositing_verified']=True
+            outcome['gpu_browser_windows_verified']=browser_windows and (directory/'window-lifecycle-result.json').is_file()
             outcome['gpu_browser_shutdown_verified']=validate_browser_gpu_stop((directory/'serial.log').read_text())
     except Exception as error:
         outcome['error'] = str(error)
@@ -1147,6 +1157,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--seconds', type=int, default=15)
+    p.add_argument('--browser-windows', action='store_true', help='resize, open an overlapping browser and close it through native chrome')
     p.add_argument('--browser-animation', action='store_true', help='navigate to owned rAF workload and require browser publication during interaction')
     p.add_argument('--drag-seconds', type=int, help='continuous browser window interaction within each cycle')
     p.add_argument('--pinning', help='explicit vCPU CPU list:emulator CPU, applied before cont')
@@ -1158,6 +1169,7 @@ def main():
     p.add_argument('--native-retained', action='store_true', help='validate retained NVIDIA display ownership')
     p.add_argument('--browser', action='store_true', help='validate real shell startup on the retained NVIDIA display')
     opts = p.parse_args()
+    if opts.browser_windows and (not opts.browser or opts.browser_animation or opts.seconds<150):p.error('browser-windows requires browser mode, at least 150 seconds and no animation workload')
     if opts.browser_animation and not opts.browser:p.error('browser-animation requires browser mode')
     if opts.drag_seconds is not None and (not opts.browser or not 1 <= opts.drag_seconds < opts.seconds):
         p.error('drag-seconds requires browser mode and must be positive and less than seconds')
@@ -1192,7 +1204,7 @@ def main():
     print(f'Invocation: {out}', flush=True)
     (out/'requested-command.json').write_text(json.dumps({'action': 'vfio-setup' if opts.reserve else 'vfio',
         'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds,
-        'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_animation':opts.browser_animation}))
+        'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_animation':opts.browser_animation, 'browser_windows':opts.browser_windows}))
     result = {'kind': 'nvidia-mesa-runtime' if opts.native_mesa else 'nvidia-browser-startup' if opts.browser else 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
               'gpu_rendering_tested': False, 'nak_compute_requested': opts.native_probe == 'compute', 'cycles': 0, 'passed': False}
     def interrupted(signum, frame):
@@ -1213,7 +1225,7 @@ def main():
             def checks():
                 for i in range(2):
                     directory = out/f'cycle-{i+1}'
-                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation)
+                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows)
                     result['cycles'] += 1
             checks()
             result['gpu_rendering_tested'] = gpu_cycles_verified([json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(2)])

@@ -38,6 +38,8 @@ namespace Web::HTML {
 struct Loop { int frames=0; void queue_task_to_update_the_rendering(){++frames;} };
 Loop& main_thread_event_loop(){static Loop loop;return loop;}
 }
+static int refreshes=0;
+void refresh_desktop(){++refreshes;}
 std::function<void(u64)> input;
 void poll_input_key(u64 id){input(id);}
 #include "pulse.inc"
@@ -49,17 +51,21 @@ int main() {
     Core::Timer::tick();
     assert((seen==std::vector<u64>{1,2,3}));
     assert(Web::HTML::main_thread_event_loop().frames==1);
+    assert(refreshes==1);
     seen.clear();
     input=[&](u64 id){seen.push_back(id);if(id==1){pulse.remove(2);pulse.add(4);}};
     Core::Timer::tick();
     assert((seen==std::vector<u64>{1,3}));
     assert(Web::HTML::main_thread_event_loop().frames==2);
+    assert(refreshes==2);
     pulse.remove(1);pulse.remove(3);pulse.remove(4);pulse.remove(4);
     Core::Timer::tick();
     assert(Web::HTML::main_thread_event_loop().frames==2);
+    assert(refreshes==2);
     pulse.add(5); seen.clear();
     input=[&](u64 id){seen.push_back(id);pulse.remove(id);};
     Core::Timer::tick();
     assert((seen==std::vector<u64>{5}));
     assert(Web::HTML::main_thread_event_loop().frames==2);
+    assert(refreshes==2);
 }

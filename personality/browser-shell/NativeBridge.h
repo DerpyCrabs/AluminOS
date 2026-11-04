@@ -6,6 +6,7 @@ void aluminos_shell_v1_tick(uint64_t view);
 }
 
 namespace AluminOSShell {
+void refresh_desktop();
 void install_menu_bindings(JS::Realm&,JS::Object&,u64);
 void context_menu(u64,Web::CSSPixelPoint,String url={});
 }

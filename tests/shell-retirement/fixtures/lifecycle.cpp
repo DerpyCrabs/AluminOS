@@ -53,7 +53,9 @@ namespace JS{using Cell=::Cell;}
 struct Timer{bool running=true;void stop(){running=false;}void start(){running=true;}};
 struct Heap {int collections=0;bool enabled=true;template<class T,class...A>GC::Ptr<T>allocate(A&&...args){return new T(std::forward<A>(args)...);}void collect_garbage();};
 static Heap heap_instance;
-struct VM{Heap& heap(){return heap_instance;}};static VM vm_instance;
+namespace AluminOSShell{void collect_at_safepoint(Heap& heap){heap.collect_garbage();}}
+struct RenderPulse{void remove(u64){}};static RenderPulse s_render_pulse;
+struct VM{Heap& heap(){return heap_instance;}Vector<int> execution_context_stack(){return {};}};static VM vm_instance;
 namespace Web::Bindings{VM& main_thread_vm(){return vm_instance;}}
 namespace Web::HTML {
 using TaskID=u64;
@@ -81,7 +83,8 @@ public:using Base=Cell;GC::Ptr<Page>m_page;GC::Ptr<WindowProxy>m_window_proxy;GC
 struct DocumentState{GC::Ptr<DOM::Document>doc;void set_document(GC::Ptr<DOM::Document> d){if(!d)events.push_back("document-cleared");doc=d;}};
 struct HistoryEntry{DocumentState state;GC::Ptr<DOM::Document>document(){return state.doc;}DocumentState*document_state(){return &state;}};
 class Navigable {
-public:GC::Ptr<DOM::Document>container;GC::Ptr<TraversableNavigable>top;GC::Ptr<HistoryEntry>m_active_session_history_entry;bool alive=true;
+public:GC::Ptr<DOM::Document>container;GC::Ptr<TraversableNavigable>top;GC::Ptr<HistoryEntry>m_active_session_history_entry;bool alive=true;bool ongoing_navigation=true;
+ void set_ongoing_navigation(std::nullptr_t){ongoing_navigation=false;}
  GC::Ptr<DOM::Document>active_document()const;GC::Ptr<BrowsingContext>active_browsing_context();GC::Ptr<HistoryEntry>active_session_history_entry(){return m_active_session_history_entry;}
  static GC::Ptr<Navigable>navigable_with_active_document(GC::Ref<DOM::Document>);
  GC::Ptr<TraversableNavigable>traversable_navigable(){return top;}GC::Ptr<DOM::Document>container_document(){return container;}
@@ -162,7 +165,8 @@ static Vector<GC::Root<ShellView>>views,retired_views;static Ids pending_keys,re
 static int native_finishes=0,native_cancels=0,active_callback_holds=0;static bool accept_barrier=true;static std::deque<std::function<void()>>owner_queue;
 void aluminos_browser_v1_assert_owner_thread(){}constexpr int ALUMINOS_BROWSER_NETWORK_CANCELLED=6;
 void aluminos_browser_v1_request_cancel(u64){++native_cancels;}
-void aluminos_browser_v1_response_finish(u64 id,int error){assert(error==6);++native_finishes;for(auto view:views)view->m_network_requests.remove(id);}
+static std::function<void()>on_native_finish;
+void aluminos_browser_v1_response_finish(u64 id,int error){if(on_native_finish)on_native_finish();assert(error==6);++native_finishes;for(auto view:views)view->m_network_requests.remove(id);}
 using AluminosBrowserTask=std::function<void()>;
 namespace AluminOSBrowser{template<class F>AluminosBrowserTask owned_task(F f){return f;}}
 u32 aluminos_shell_schedule_retirement_v1(AluminosBrowserTask task){if(!accept_barrier){events.push_back("barrier-rejected");return 0;}owner_queue.push_back(move(task));return 1;}
@@ -199,11 +203,19 @@ struct Scenario {
    descendant.window.m_timers.append({new Timer});Web::HTML::queue_global_task(Web::HTML::Task::Source::TimerTask,descendant.window,GC::create_function(heap_instance,[]{events.push_back("child-task-ran");}));}
  }
 };
-int main(int argc,char**argv){assert(argc==2);std::string mode=argv[1];bool context=mode.starts_with("context");bool nested=mode=="descendant"||mode=="descendant-order"||mode.starts_with("context-nested");std::optional<Scenario>keeper;if(context){keeper.emplace(true,2);controlled_group_roots.append(&keeper->group);}Scenario s(nested,1,keeper?&keeper->group:nullptr);std::optional<Scenario>foreign;if(mode=="foreign")foreign.emplace(true,2);
+int main(int argc,char**argv){assert(argc==2);std::string mode=argv[1];bool context=mode.starts_with("context");bool nested=mode=="navigation"||mode=="descendant"||mode=="descendant-order"||mode.starts_with("context-nested");std::optional<Scenario>keeper;if(context){keeper.emplace(true,2);controlled_group_roots.append(&keeper->group);}Scenario s(nested,1,keeper?&keeper->group:nullptr);std::optional<Scenario>foreign;if(mode=="foreign")foreign.emplace(true,2);
  if(mode=="no-document"){s.topctx.remove();s.topentry.state.doc=nullptr;s.parent.m_browsing_context=nullptr;}
  if(mode=="inactive"){Web::HTML::all_navigables().remove(s.top);s.parent.nav=nullptr;}
  if((mode=="context-reentry"||mode=="context-nested-reentry"))on_traversable_closed=[&]{assert(s.parent.has_been_destroyed());s.view.close();if(s.topctx.group())s.topctx.remove();if(nested&&s.childctx.group())s.childctx.remove();};
- assert(aluminos_shell_v1_close(1)==0);assert(!s.view.m_open&&!s.view.m_page);assert(native_cancels==1&&native_finishes==1);assert(s.controller.m_state==((mode=="no-document"||mode=="inactive")?Web::Fetch::Infrastructure::FetchController::State::Running:Web::Fetch::Infrastructure::FetchController::State::Stopped));
+ bool navigation_raced=false;
+ if(mode=="navigation")on_native_finish=[&]{
+  // A cancelled transport can immediately run a navigation continuation.
+  // It must see every owned identity cancelled before document teardown.
+  navigation_raced=s.top.ongoing_navigation||s.child.ongoing_navigation;
+ };
+ assert(aluminos_shell_v1_close(1)==0);
+ if(mode=="navigation"&&navigation_raced)return 45;
+assert(!s.view.m_open&&!s.view.m_page);assert(native_cancels==1&&native_finishes==1);assert(s.controller.m_state==((mode=="no-document"||mode=="inactive")?Web::Fetch::Infrastructure::FetchController::State::Running:Web::Fetch::Infrastructure::FetchController::State::Stopped));
  if(mode=="descendant-order"){
   // Destroying the top-level first makes the async child destruction task unrunnable.
   s.top.destroy_top_level_traversable();drain_html();collect();assert(!stopped_views.contains(1));return !s.descendant.has_been_destroyed()?0:2;
@@ -233,6 +245,6 @@ int main(int argc,char**argv){assert(argc==2);std::string mode=argv[1];bool cont
  if(mode=="collector"){assert(heap_instance.collections==1&&owner_queue.empty()&&!s.view.rendering_retired());heap_instance.enabled=true;collect();}
  if(mode=="barrier"){assert(s.view.rendering_retired()&&owner_queue.empty()&&!retirement_barriers.contains(1)&&!stopped_views.contains(1));accept_barrier=true;collect();}
  assert(s.view.rendering_retired()&&retirement_barriers.contains(1)&&!stopped_views.contains(1));drain_owner();assert(stopped_views.contains(1)&&retired_views.empty());
- if(foreign){assert(foreign->view.m_open&&foreign->view.m_page&&!foreign->descendant.has_been_destroyed()&&foreign->descendant.window.m_timers.size()==1&&foreign->view.m_network_requests.size()==1);}
+ if(foreign){assert(foreign->top.ongoing_navigation&&foreign->child.ongoing_navigation);assert(foreign->view.m_open&&foreign->view.m_page&&!foreign->descendant.has_been_destroyed()&&foreign->descendant.window.m_timers.size()==1&&foreign->view.m_network_requests.size()==1);}
  std::cout<<"PASS "<<mode<<" native-cancel="<<native_cancels<<" native-finish="<<native_finishes<<" collections="<<heap_instance.collections<<"\n";
 }

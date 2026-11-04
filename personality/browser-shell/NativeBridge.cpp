@@ -19,6 +19,7 @@
 #include <LibWeb/HTML/HTMLElement.h>
 #include <LibWeb/Layout/Node.h>
 #include <AK/Debug.h>
+#include <AK/ScopeGuard.h>
 #include <AK/StringBuilder.h>
 #include <AK/HashTable.h>
 #include <LibURL/Parser.h>
@@ -47,6 +48,8 @@ u32 aluminos_shell_regions_v1(u64,u64,ShellRegion const*,size_t);
 }
 namespace {
 u64 last_revision=0;
+u64 desktop_view=0;
+bool refreshing_desktop=false;
 HashMap<u64,u64> decoration_windows;
 HashMap<u64,String> decoration_signatures;
 String theme_palette="default"_string;
@@ -422,6 +425,7 @@ extern "C" uint32_t aluminos_shell_v1_start_desktop(uint64_t view,uint8_t const*
     desktop_html={html,length};
     auto status=aluminos_shell_v1_create(view,data.output_width,data.output_height,html,length,install);
     if (status) return status;
+    desktop_view=view;
     pthread_t compositor;
     VERIFY(pthread_create(&compositor,nullptr,compositor_main,nullptr)==0);
     VERIFY(pthread_detach(compositor)==0);
@@ -472,6 +476,9 @@ static bool sync_decoration_surfaces(ShellSnapshot const& snapshot)
 }
 extern "C" void aluminos_shell_v1_tick(uint64_t view)
 {
+    if (refreshing_desktop) return;
+    refreshing_desktop=true;
+    ScopeGuard finish_refresh=[] {refreshing_desktop=false;};
     poll_menus();
     poll_browser_stops();
     AluminOSShell::report_notification_counts();
@@ -488,6 +495,12 @@ extern "C" void aluminos_shell_v1_tick(uint64_t view)
 }
 
 namespace AluminOSShell {
+void refresh_desktop() {
+    // The engine can dispatch a nested event loop without returning to the
+    // outer native pump. Keep UI snapshots current in that same owner loop;
+    // conservative GC/retirement remains at the outer safe boundary.
+    if (desktop_view) aluminos_shell_v1_tick(desktop_view);
+}
 void install_menu_bindings(JS::Realm& realm,JS::Object& global,u64 view) {
     Method const methods[]={{"open"sv,3,menu_open},{"snapshot"sv,0,menu_snapshot},{"ready"sv,0,menu_ready},{"choose"sv,2,menu_choose},{"dismiss"sv,0,menu_dismiss}};
     install_bindings(realm,global,view,"aluminosMenu"sv,methods);
