@@ -392,9 +392,14 @@ class AssignmentTests(unittest.TestCase):
         stop='AluminOS: NVIDIA shutdown pending-source=released reclaimed-buffers=24 reclaimed-bytes=98304 firmware=unloaded reset=verified dma=disabled'
         gr='AluminOS: NVIDIA retained-gr class=c797 vm=independent submissions=1026 ce-scanout=coexisting'
         memory='AluminOS: NVIDIA retained-memory allocations=12 cpu-map=direct commands=resident free-reuse=verified stale=denied'
-        good=memory+'\n'+line+'\n'+gr+'\n'+upload+'\n'+stop+'\nAluminOS: TEST PASS\n'
+        outputs='AluminOS: NVIDIA retained-outputs count=2 rounds=12 overlap=12 duplicate=denied pending-free=denied stale=denied reacquire=independent'
+        good=outputs+'\n'+memory+'\n'+line+'\n'+gr+'\n'+upload+'\n'+stop+'\nAluminOS: TEST PASS\n'
         v.validate_retained_result(33,good)
-        for code,text in [(35,good),(33,'AluminOS: TEST PASS'),(33,good+line),
+        v.validate_retained_result(33,good.replace('count=2 rounds=12 overlap=12','count=1 rounds=12 overlap=0'))
+        for code,text in [(33,good.replace(outputs,'')),(33,good+'\n'+outputs),
+                          (33,good.replace('overlap=12','overlap=0')),(33,good.replace('count=2','count=0')),
+                          (33,good.replace('pending-free=denied','pending-free=allowed')),
+                          (35,good),(33,'AluminOS: TEST PASS'),(33,good+line),
                           (33,good+'AluminOS: TEST FAIL'),(33,good.replace(gr,'')),(33,good+'\n'+gr),
                           (33,good.replace(gr+'\n','').replace(stop,gr+'\n'+stop)),
                           (33,good.replace('frames=1026','frames=2')),

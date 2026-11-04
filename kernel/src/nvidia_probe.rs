@@ -2580,9 +2580,14 @@ impl RetainedControl {
     /// poll_finish; a live lease permits renewal and upload to overlap.
     fn begin_active(&mut self,device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost)->Result<bool,Error> {
         use aluminos_acpi::host::{Host,HostError};
-        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if self.failed {return Err(HostError::Denied.into());}
         let now=host.now_ns();
-        if !self.demand.due(now).map_err(Error::DisplayCaps)? {return Ok(true);}
+        let due=self.demand.due(now).map_err(Error::DisplayCaps)?;
+        // A device-wide renewal serves every output. Reuse the in-flight
+        // request while the acknowledged lease is live; after expiry callers
+        // must observe that same request before publishing another flip.
+        if self.pending.is_some() {return Ok(self.demand.can_overlap(now));}
+        if !due {return Ok(true);}
         let overlap=self.demand.can_overlap(now);
         self.failed=true;
         let request=crate::nvidia_gsp_init::rm_control(self.sequence,self.client,self.subdevice,
@@ -2657,8 +2662,10 @@ impl RetainedDisplay {
     pub fn copy_evidence(&self)->(u32,u32,u64,u64) {
         (self.copy.serial,self.copy.verified,self.copy.total_ns,self.copy.max_ns)
     }
-    fn primary<T>(&mut self,run:impl FnOnce(&mut ScanoutDisplay<'_,'static,'static,'static,'static>)->T)->T {
-        let output=&mut self.outputs[0];
+    fn primary<T>(&mut self,run:impl FnOnce(&mut ScanoutDisplay<'_,'static,'static,'static,'static>)->T)->T {self.with_output(0,run)}
+    // Internal callers obtain index from a validated output or its owned lease.
+    fn with_output<T>(&mut self,index:usize,run:impl FnOnce(&mut ScanoutDisplay<'_,'static,'static,'static,'static>)->T)->T {
+        let output=&mut self.outputs[index];
         let mut view=ScanoutDisplay {commands:&mut output.commands,notifier:&mut self.notifier,
             surface:output.surface,extents:output.extents,contexts:output.contexts,
             notify_context:self.notify_context,window:output.window,current:output.current,

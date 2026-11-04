@@ -3,8 +3,8 @@ use super::*;
 use aluminos_acpi::host::{Host,HostError};
 use crate::nvidia_gsp_init as wire;
 
-pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scanout:Option<ScanoutLease>}
-struct ScanoutLease {id:u64,slot:usize,presented:bool,pending:bool}
+pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scanout:alloc::vec::Vec<ScanoutLease>}
+struct ScanoutLease {id:u64,output:usize,slot:usize,presented:bool,pending:bool}
 const VA:u32=0xc30090f1;
 const MEMORY:u32=0xc3000040;
 const GROUP:u32=0xc300a06c;
@@ -128,7 +128,7 @@ impl RetainedDisplay {
         if u32::from_le_bytes(object[8..12].try_into().unwrap())!=0xc797 {return Err(HostError::Invalid.into());}
         channel.activate(u32::from_le_bytes(object[4..8].try_into().unwrap()),u32::from_le_bytes(token[..4].try_into().unwrap()))?;
         self.render_control(GROUP,0xa06c0101,&[1,0,0])?;
-        Ok(Render {channel,live:true,info:render_info,vram:alloc::vec::Vec::new(),heap,next_vram:0xc7000000,scanout:None})
+        Ok(Render {channel,live:true,info:render_info,vram:alloc::vec::Vec::new(),heap,next_vram:0xc7000000,scanout:alloc::vec::Vec::new()})
     }
     pub fn render_info(&self)->Result<wire::RenderInfo,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
@@ -193,29 +193,35 @@ impl RetainedDisplay {
         self.control.failed=false;Ok(result)
     }
     pub(super) fn render_scanout_acquired(&self)->bool {
-        self.render.as_ref().is_some_and(|r|r.scanout.is_some())
+        self.render.as_ref().is_some_and(|r|!r.scanout.is_empty())
     }
-    pub fn render_scanout_surface(&self)->Result<crate::nvidia_display::Surface,Error> {
+    pub fn render_output_count(&self)->usize {self.outputs.len()}
+    pub fn render_scanout_surface(&self)->Result<crate::nvidia_display::Surface,Error> {self.render_output_surface(0)}
+    pub fn render_output_surface(&self,index:usize)->Result<crate::nvidia_display::Surface,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
-        Ok(self.outputs.first().ok_or(HostError::Invalid)?.surface)
+        Ok(self.outputs.get(index).ok_or(HostError::Invalid)?.surface)
     }
     /// Import only the inactive, display-owned primary surface into the render
     /// VM. Its physical storage remains owned by the display through release,
     /// including after it becomes the active scanout. No CPU mapping exists.
-    pub fn render_acquire_scanout(&mut self)->Result<(u64,u64),Error> {
-        if self.control.failed || self.presentation.is_some() || self.render_scanout_acquired() {
+    pub fn render_acquire_scanout(&mut self)->Result<(u64,u64),Error> {self.render_acquire_output(0)}
+    /// Acquire one output independently of leases and pending flips on others.
+    pub fn render_acquire_output(&mut self,index:usize)->Result<(u64,u64),Error> {
+        if self.control.failed || self.presentation.is_some()
+            || self.render.as_ref().is_some_and(|r|r.scanout.iter().any(|s|s.output==index)) {
             return Err(HostError::Denied.into());
         }
-        let output=self.outputs.first().ok_or(HostError::Invalid)?;
+        let output=self.outputs.get(index).ok_or(HostError::Invalid)?;
         if output.failed || output.pending.is_some() {return Err(HostError::Denied.into());}
         let slot=output.current^1;
         let (physical,bytes)=output.extents[slot];let handle=output.memory_handles[slot];
         let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        render.scanout.try_reserve(1).map_err(|_|HostError::NoMemory)?;
         self.control.failed=true;
         // SAFETY: RetainedDisplay owns the RM registration and physical range;
         // failed publication quarantines it with the rest of the device.
         let (id,va)=unsafe {render.channel.attach_vram(physical,bytes,4096,handle)}?;
-        render.scanout=Some(ScanoutLease {id,slot,presented:false,pending:false});
+        render.scanout.push(ScanoutLease {id,output:index,slot,presented:false,pending:false});
         self.control.failed=false;Ok((id,va))
     }
     /// Producer must complete all writes and exclude future GPU references to
@@ -236,17 +242,17 @@ impl RetainedDisplay {
     /// scanout until a later acquisition retires its display ownership.
     pub unsafe fn render_begin_scanout(&mut self,id:u64)->Result<(),Error> {
         if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
-        let lease=self.render.as_ref().filter(|r|r.live).and_then(|r|r.scanout.as_ref()).ok_or(HostError::Invalid)?;
+        let lease=self.render.as_ref().filter(|r|r.live).and_then(|r|r.scanout.iter().find(|s|s.id==id)).ok_or(HostError::Invalid)?;
         if lease.id!=id || lease.presented {return Err(HostError::Invalid.into());}
-        let slot=lease.slot;
-        if self.outputs[0].current==slot || self.outputs[0].pending.is_some() || self.outputs[0].failed {
+        let slot=lease.slot;let index=lease.output;
+        if self.outputs[index].current==slot || self.outputs[index].pending.is_some() || self.outputs[index].failed {
             return Err(HostError::Denied.into());
         }
         self.control.active(self.copy.device,self.copy.host)?;
         // Mark before publication; failed UPDATE cannot be retried or released.
-        let lease=self.render.as_mut().unwrap().scanout.as_mut().unwrap();
+        let lease=self.render.as_mut().unwrap().scanout.iter_mut().find(|s|s.id==id).unwrap();
         lease.presented=true;lease.pending=true;
-        let result=self.primary(|view|view.submit_flip(slot));
+        let result=self.with_output(index,|view|view.submit_flip(slot));
         if result.is_err() {self.control.failed=true;}
         result
     }
@@ -254,13 +260,14 @@ impl RetainedDisplay {
     /// control interval. Only a completed notifier permits release/reacquisition.
     pub fn render_poll_scanout(&mut self,id:u64)->Result<Option<u64>,Error> {
         if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
-        let lease=self.render.as_ref().filter(|r|r.live).and_then(|r|r.scanout.as_ref()).ok_or(HostError::Invalid)?;
+        let lease=self.render.as_ref().filter(|r|r.live).and_then(|r|r.scanout.iter().find(|s|s.id==id)).ok_or(HostError::Invalid)?;
         if lease.id!=id || !lease.pending {return Err(HostError::Invalid.into());}
-        let result=self.primary(|view|Ok(view.poll_commit()?.then_some(view.stamp)));
+        let index=lease.output;
+        let result=self.with_output(index,|view|Ok(view.poll_commit()?.then_some(view.stamp)));
         match result {
             Ok(Some(stamp))=>{
                 self.control.finish(self.copy.device,self.copy.host)?;
-                self.render.as_mut().unwrap().scanout.as_mut().unwrap().pending=false;
+                self.render.as_mut().unwrap().scanout.iter_mut().find(|s|s.id==id).unwrap().pending=false;
                 Ok(Some(stamp))
             },
             Ok(None)=>Ok(None),
@@ -274,12 +281,12 @@ impl RetainedDisplay {
     /// Caller revokes future command and CPU references before freeing memory.
     pub unsafe fn render_free_memory(&mut self,id:u64)->Result<(),Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
-        if self.render.as_ref().and_then(|r|r.scanout.as_ref()).is_some_and(|s|s.id==id) {
-            if self.render.as_ref().unwrap().scanout.as_ref().unwrap().pending {return Err(HostError::Denied.into());}
+        if let Some(index)=self.render.as_ref().and_then(|r|r.scanout.iter().position(|s|s.id==id)) {
+            if self.render.as_ref().unwrap().scanout[index].pending {return Err(HostError::Denied.into());}
             // Revoke only the render mapping. The display keeps physical storage
             // even when this surface is currently being scanned out.
             unsafe {self.render.as_mut().unwrap().channel.detach_vram(id)?;}
-            self.render.as_mut().unwrap().scanout=None;return Ok(());
+            self.render.as_mut().unwrap().scanout.remove(index);return Ok(());
         }
         if let Some(handle)=self.render.as_ref().filter(|r|r.live).and_then(|r|r.channel.vram_handle(id)) {
             unsafe {self.render.as_mut().unwrap().channel.detach_vram(id)?;}
@@ -352,6 +359,57 @@ impl RetainedDisplay {
             }
         }
         result
+    }
+    #[cfg(feature="test-nvidia-retained")]
+    pub fn qualify_render_outputs(&mut self)->Result<(usize,u32),Error> {
+        let count=self.render_output_count();
+        if count==0 || self.render_output_surface(count).is_ok() || self.render_acquire_output(count).is_ok() {return Err(HostError::Invalid.into());}
+        let fast=(0..count).max_by_key(|i|self._rasters[*i].2.timing.refresh_millihz()).ok_or(HostError::Invalid)?;
+        let mut stamps=alloc::vec![0u64;count];let mut overlaps=0;
+        for _ in 0..12 {
+            let mut leases=alloc::vec::Vec::new();
+            for index in 0..count {
+                let (id,_)=self.render_acquire_output(index)?;
+                if self.render_acquire_output(index).is_ok() {return Err(HostError::Invalid.into());}
+                leases.push(id);
+            }
+            for &id in &leases {
+                // No producer references these initialized display buffers.
+                unsafe {self.render_begin_scanout(id)?;}
+                // Hardware may finish, but ownership requires observation.
+                if unsafe {self.render_free_memory(id)}.is_ok() {return Err(HostError::Invalid.into());}
+            }
+            let start=self.copy.host.now_ns();
+            loop {
+                if let Some(stamp)=self.render_poll_scanout(leases[fast])? {
+                    if stamp<=stamps[fast] {return Err(HostError::Invalid.into());}
+                    stamps[fast]=stamp;break;
+                }
+                if self.copy.host.now_ns().saturating_sub(start)>2_000_000_000 {return Err(HostError::Timeout.into());}
+                core::hint::spin_loop();
+            }
+            let old=leases[fast];
+            // Other output leases remain pending and have not been polled.
+            unsafe {self.render_free_memory(old)?;}
+            if unsafe {self.render_free_memory(old)}.is_ok() {return Err(HostError::Invalid.into());}
+            leases[fast]=self.render_acquire_output(fast)?.0;
+            unsafe {self.render_begin_scanout(leases[fast])?;}
+            if count>1 {overlaps+=1;}
+            let mut done=alloc::vec![false;count];let start=self.copy.host.now_ns();
+            while done.iter().any(|v|!*v) {
+                for (index,&id) in leases.iter().enumerate() {
+                    if done[index] {continue;}
+                    if let Some(stamp)=self.render_poll_scanout(id)? {
+                        if stamp<=stamps[index] {return Err(HostError::Invalid.into());}
+                        stamps[index]=stamp;done[index]=true;
+                    }
+                }
+                if self.copy.host.now_ns().saturating_sub(start)>2_000_000_000 {return Err(HostError::Timeout.into());}
+            }
+            for id in leases {unsafe {self.render_free_memory(id)?;}}
+            if self.render_scanout_acquired() {return Err(HostError::Invalid.into());}
+        }
+        Ok((count,overlaps))
     }
     #[cfg(feature="test-nvidia-retained")]
     pub fn qualify_render_memory(&mut self)->Result<(),Error> {

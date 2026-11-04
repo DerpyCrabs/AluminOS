@@ -71,13 +71,14 @@ fn main() {
     let mut exhausted=fresh();exhausted.sequence=u32::MAX;
     assert!(exhausted.teardown_request(&device,&host,[0;4096]).is_err());assert!(exhausted.failed);take();
     let mut cold=fresh();assert!(!cold.begin_active(&device,&host).unwrap());assert_eq!(take(),["submit"]);
+    assert!(!cold.begin_active(&device,&host).unwrap());assert!(take().is_empty());
     DELAY.with(|d|d.set(1));assert!(!cold.poll_finish(&device,&host).unwrap());assert_eq!(take(),["receive"]);
     assert!(cold.pending.is_some());assert!(cold.poll_finish(&device,&host).unwrap());take();
     let mut c=fresh();c.active(&device,&host).unwrap();
     assert_eq!(take(),["submit","receive"]);assert!(c.pending.is_none());assert_eq!(c.sequence,2);
     host.0.set(1_000_000_010);c.active(&device,&host).unwrap();
     assert_eq!(take(),["submit"]);assert!(c.pending.is_some());assert_eq!(c.sequence,2);
-    assert!(c.active(&device,&host).is_err());assert!(take().is_empty());
+    assert!(c.begin_active(&device,&host).unwrap());assert!(take().is_empty());
     host.0.set(1_016_000_010);c.finish(&device,&host).unwrap();
     assert_eq!(take(),["receive"]);assert_eq!(c.sequence,3);assert!(!c.failed);
     host.0.set(3_000_000_010);c.active(&device,&host).unwrap();
@@ -88,10 +89,15 @@ fn main() {
     for _ in 0..2 {
         assert!(!delayed.poll_finish(&device,&host).unwrap());assert_eq!(take(),["receive"]);
         assert_eq!(delayed.sequence,2);assert!(!delayed.failed);assert!(delayed.pending.is_some());
-        assert!(delayed.active(&device,&host).is_err());assert!(take().is_empty());
+        assert!(delayed.begin_active(&device,&host).unwrap());assert!(take().is_empty());
     }
     assert!(delayed.poll_finish(&device,&host).unwrap());assert_eq!(take(),["receive"]);assert_eq!(delayed.sequence,3);
     assert!(delayed.poll_finish(&device,&host).unwrap());assert!(take().is_empty());
+    // A second output cannot extend an expired lease merely by sharing renewal.
+    let mut expired=fresh();host.0.set(10);expired.active(&device,&host).unwrap();take();
+    host.0.set(1_000_000_010);assert!(expired.begin_active(&device,&host).unwrap());take();
+    host.0.set(2_000_000_010);assert!(!expired.begin_active(&device,&host).unwrap());assert!(take().is_empty());
+    assert!(expired.poll_finish(&device,&host).unwrap());assert_eq!(take(),["receive"]);
     for fault in 0..3 {
         let mut c=fresh();host.0.set(10);c.active(&device,&host).unwrap();take();
         host.0.set(1_000_000_010);c.active(&device,&host).unwrap();take();

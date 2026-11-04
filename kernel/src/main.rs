@@ -730,6 +730,15 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 frame=image.try_into_frame().expect("completed source released");
                 assert_eq!(output.render_completion().expect("retained GR completion"),index+1);
             }
+            let (outputs,overlaps)=match output.qualify_render_outputs() {
+                Ok(value)=>value,
+                Err(error)=>{
+                    writeln!(console,"AluminOS: NVIDIA retained-outputs failure={error:?}").ok();
+                    writeln!(console,"AluminOS: TEST FAIL").ok();console.drain().ok();
+                    board::exit(false,summary.psci);
+                }
+            };
+            writeln!(console,"AluminOS: NVIDIA retained-outputs count={outputs} rounds=12 overlap={overlaps} duplicate=denied pending-free=denied stale=denied reacquire=independent").expect("serial");
             output.qualify_render_memory().expect("retained GR memory resources");
             writeln!(console,"AluminOS: NVIDIA retained-memory allocations=12 cpu-map=direct commands=resident free-reuse=verified stale=denied").expect("serial");
             writeln!(console,"AluminOS: NVIDIA retained mode={}x{} frames=1026 source-release=verified lifetime=after-prepare",info.width(),info.height()).expect("serial");
