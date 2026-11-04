@@ -816,7 +816,59 @@ def pin_owned_qemu(proc,qmp,pinning,directory,record_name='host-affinity.json'):
                    original_record=directory/'host-affinity.json' if record_name!='host-affinity.json' else None)
 
 
-def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False):
+def observation_motion(layout):
+    from scanout_drag import Drag
+    drag=None
+    def tick():
+        nonlocal drag
+        if drag is None or drag.finished:
+            drag=Drag(layout,time.monotonic_ns(),duration_ns=8_000_000_000,rate=60)
+            return drag.begin()
+        return drag.step(time.monotonic_ns())
+    return tick
+
+
+def hold_browser_observation(directory, proc, fixture, qmp, motion=None):
+    """Keep a qualified VM alive until its operator explicitly releases it.
+
+    A release records only the end of observation, never visual acceptance.
+    The unique run directory prevents a previous release ending a new session.
+    """
+    release = directory/'observation-release'
+    ready = directory/'observation-ready.json'
+    if release.exists():
+        raise RuntimeError('Observation release exists before readiness')
+    if proc.poll() is not None or fixture.poll() is not None:
+        raise RuntimeError('Browser VM or HTTPS fixture exited before observation')
+    # The immutable diagnostic capture pauses the VM before validation.
+    qmp.call('cont')
+    if not qmp.call('query-status').get('running'):
+        raise RuntimeError('Browser VM is not running before observation')
+    ready.write_text(json.dumps({'qemu_pid':proc.pid, 'release_path':str(release),
+                                'physical_visual_verified':False},indent=2))
+    print(f'Browser observation ready: {ready}; waiting for {release}',flush=True)
+    next_status=0
+    try:
+        while not release.exists():
+            if proc.poll() is not None or fixture.poll() is not None:
+                raise RuntimeError('Browser VM or HTTPS fixture exited during observation')
+            if time.monotonic()>=next_status:
+                status=qmp.call('query-status')
+                if not status.get('running'):
+                    raise RuntimeError(f'Browser VM stopped during observation: {status}')
+                next_status=time.monotonic()+1
+            if motion is not None:
+                events=motion()
+                if events:qmp.call('input-send-event',{'events':events})
+            time.sleep(.01 if motion is not None else 1)
+    finally:
+        if motion is not None and proc.poll() is None:
+            qmp.call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':False}}]})
+    (directory/'observation-ended.json').write_text(json.dumps({'released':True,
+        'physical_visual_verified':False},indent=2))
+
+
+def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False):
     import shutil
     directory.mkdir()
     shutil.copyfile('/usr/share/edk2/x64/OVMF_VARS.4m.fd', directory/'VARS.fd')
@@ -1045,6 +1097,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     from browser_animation import summarize as animation_summary
                     if not timing['complete_observation']:raise RuntimeError('Incomplete browser animation trace')
                     (directory/'browser-animation.json').write_text(json.dumps(animation_summary(events,interaction),indent=2))
+                if browser_observe:hold_browser_observation(directory,proc,fixture,qmp,observation_motion(trace.layouts.current))
                 qmp.call('quit')
                 proc.wait(timeout=10)
                 if proc.returncode != 0:
@@ -1123,10 +1176,10 @@ def gpu_cycles_verified(outcomes):
                                    and o.get('gpu_presentation_verified') is True for o in outcomes)
 
 
-def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False):
+def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False):
     outcome = {'success': False, 'kind': 'nvidia-mesa-runtime' if native_probe == 'mesa' else 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
-        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows)
+        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe)
         require_reserved(preflight())
         if native_probe:
             dma_environment()
@@ -1157,6 +1210,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--seconds', type=int, default=15)
+    p.add_argument('--browser-observe', action='store_true', help='hold the first qualified browser cycle until its observation-release file is created')
     p.add_argument('--browser-windows', action='store_true', help='resize, open an overlapping browser and close it through native chrome')
     p.add_argument('--browser-animation', action='store_true', help='navigate to owned rAF workload and require browser publication during interaction')
     p.add_argument('--drag-seconds', type=int, help='continuous browser window interaction within each cycle')
@@ -1169,6 +1223,7 @@ def main():
     p.add_argument('--native-retained', action='store_true', help='validate retained NVIDIA display ownership')
     p.add_argument('--browser', action='store_true', help='validate real shell startup on the retained NVIDIA display')
     opts = p.parse_args()
+    if opts.browser_observe and not opts.browser:p.error('browser-observe requires browser mode')
     if opts.browser_windows and (not opts.browser or opts.browser_animation or opts.seconds<150):p.error('browser-windows requires browser mode, at least 150 seconds and no animation workload')
     if opts.browser_animation and not opts.browser:p.error('browser-animation requires browser mode')
     if opts.drag_seconds is not None and (not opts.browser or not 1 <= opts.drag_seconds < opts.seconds):
@@ -1204,7 +1259,7 @@ def main():
     print(f'Invocation: {out}', flush=True)
     (out/'requested-command.json').write_text(json.dumps({'action': 'vfio-setup' if opts.reserve else 'vfio',
         'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds,
-        'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_animation':opts.browser_animation, 'browser_windows':opts.browser_windows}))
+        'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_animation':opts.browser_animation, 'browser_windows':opts.browser_windows, 'browser_observe':opts.browser_observe}))
     result = {'kind': 'nvidia-mesa-runtime' if opts.native_mesa else 'nvidia-browser-startup' if opts.browser else 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
               'gpu_rendering_tested': False, 'nak_compute_requested': opts.native_probe == 'compute', 'cycles': 0, 'passed': False}
     def interrupted(signum, frame):
@@ -1225,7 +1280,7 @@ def main():
             def checks():
                 for i in range(2):
                     directory = out/f'cycle-{i+1}'
-                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows)
+                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows, opts.browser_observe and i==0)
                     result['cycles'] += 1
             checks()
             result['gpu_rendering_tested'] = gpu_cycles_verified([json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(2)])

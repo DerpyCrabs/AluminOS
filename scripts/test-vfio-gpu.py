@@ -39,7 +39,7 @@ class AssignmentTests(unittest.TestCase):
 
     def test_explicit_drag_duration_rejects_invalid_or_unrelated_runs(self):
         for args in [ ['--drag-seconds','0','--browser'], ['--drag-seconds','16','--seconds','15','--browser'],
-                     ['--browser-animation'], ['--browser-windows'], ['--browser-windows','--browser','--seconds','90'], ['--drag-seconds','10'], ['--drag-seconds','-1','--browser'] ]:
+                     ['--browser-animation'], ['--browser-observe'], ['--browser-windows'], ['--browser-windows','--browser','--seconds','90'], ['--drag-seconds','10'], ['--drag-seconds','-1','--browser'] ]:
             with patch('sys.argv',['vfio-gpu.py']+args),patch.object(v,'preflight') as preflight:
                 with self.assertRaises(SystemExit) as error:v.main()
                 self.assertEqual(error.exception.code,2);preflight.assert_not_called()
@@ -49,7 +49,65 @@ class AssignmentTests(unittest.TestCase):
         out=Path(tempfile.mkdtemp(dir=parent))
         with patch.object(v,'vm') as vm,patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
             v.run_cycle(out,300,None,'browser','0:1',240)
-            vm.assert_called_once_with(out,300,None,'browser','0:1',240,False,False)
+            vm.assert_called_once_with(out,300,None,'browser','0:1',240,False,False,False)
+
+    def test_observation_motion_repeats_and_returns_to_origin(self):
+        import sys
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests/desktop-ux'))
+        layout={'focused':1,'windows':{1:(32,72,1856,1152)},'output':(1920,1280)}
+        motion=v.observation_motion(layout)
+        with patch.object(v.time,'monotonic_ns',side_effect=[0,500_000_000,8_000_000_000,8_100_000_000]):
+            begin=motion();moved=motion();end=motion();again=motion()
+        self.assertNotEqual(begin[0],moved[0])
+        self.assertEqual(begin[:2],end[:2])
+        self.assertFalse(end[-1]['data']['down'])
+        self.assertEqual(begin,again)
+
+    def test_observation_requires_explicit_release_and_live_processes(self):
+        from types import SimpleNamespace
+        parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests'
+        parent.mkdir(parents=True,exist_ok=True)
+        def directory():return Path(tempfile.mkdtemp(dir=parent))
+        live=SimpleNamespace(pid=123,poll=lambda:None)
+        dead=SimpleNamespace(pid=123,poll=lambda:1)
+        qmp=SimpleNamespace(call=lambda command:{'running':True})
+        out=directory();ticks=[]
+        def tick(_):
+            self.assertTrue((out/'observation-ready.json').exists())
+            self.assertFalse((out/'observation-ended.json').exists())
+            ticks.append(1)
+            if len(ticks)==3:(out/'observation-release').touch()
+        with patch.object(v.time,'sleep',side_effect=tick):
+            v.hold_browser_observation(out,live,live,qmp)
+        self.assertEqual(len(ticks),3)
+        out=directory();calls=[]
+        def moving_call(command,args=None):
+            calls.append((command,args))
+            if command=='input-send-event':(out/'observation-release').touch()
+            return {'running':True}
+        with patch.object(v.time,'sleep'):
+            v.hold_browser_observation(out,live,live,SimpleNamespace(call=moving_call),lambda:[{'type':'abs'}])
+        self.assertEqual(calls[0][0],'cont')
+        self.assertEqual(calls[-1][1]['events'][0]['data'],{'button':'left','down':False})
+        self.assertFalse(json.loads((out/'observation-ended.json').read_text())['physical_visual_verified'])
+        out=directory();(out/'observation-release').touch()
+        with self.assertRaisesRegex(RuntimeError,'before readiness'):v.hold_browser_observation(out,live,live,qmp)
+        for proc,fixture in [(dead,live),(live,dead)]:
+            out=directory()
+            with self.assertRaisesRegex(RuntimeError,'exited before'):v.hold_browser_observation(out,proc,fixture,qmp)
+            self.assertFalse((out/'observation-ready.json').exists())
+        out=directory();polls=iter([None,None,1])
+        dying=SimpleNamespace(pid=123,poll=lambda:next(polls))
+        with patch.object(v.time,'sleep'),self.assertRaisesRegex(RuntimeError,'exited during'):
+            v.hold_browser_observation(out,dying,live,qmp)
+        self.assertFalse((out/'observation-ended.json').exists())
+        out=directory();stopped=SimpleNamespace(call=lambda command:{'running':False})
+        with self.assertRaisesRegex(RuntimeError,'not running'):v.hold_browser_observation(out,live,live,stopped)
+        self.assertFalse((out/'observation-ready.json').exists())
+        out=directory();states=iter([{'running':True},{'running':False}])
+        stopping=SimpleNamespace(call=lambda command:next(states) if command=='query-status' else {})
+        with self.assertRaisesRegex(RuntimeError,'stopped during'):v.hold_browser_observation(out,live,live,stopping)
+        self.assertFalse((out/'observation-ended.json').exists())
 
     def test_affinity_uses_stopped_owned_qmp_identities(self):
         from types import SimpleNamespace

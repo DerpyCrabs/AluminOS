@@ -1689,3 +1689,38 @@ During the 30-second input-driven movement phases, cycles presented 1303 and
 The separate controlled compositor throughput result above does not establish
 physical visual correctness. Human observation of this GPU build remains
 outstanding; the automated run ended before observation was requested.
+
+
+For an attended physical check, add `ALUMINOS_VFIO_BROWSER_OBSERVE=1` to the
+command above. After the first cycle's automated checks, the harness writes
+`cycle-1/observation-ready.json` and keeps QEMU and the network fixture running.
+It resumes the VM after diagnostic capture and repeats an eight-second window
+drag until released, returning to the initial geometry each cycle. It checks
+process liveness and QMP running state (the latter once per second). The operator
+ends observation by creating the exact `observation-release` path printed in
+that readiness record, only after receiving the observer's response. The
+second cycle then runs normally. Observation has no automatic time limit;
+SIGINT/SIGTERM still enters the normal cleanup path. Releasing it does not
+assert physical visual acceptance: record the actual human report separately.
+
+
+Final attended run `mind/run.NX6Aacwh` passed both complete host-validated
+cycles. The observer confirmed an image on the 1920×1080 monitor and, during
+the held repeating-motion phase, confirmed that the window moves. The report
+retains that scoped human statement in `cycle-1/physical-observation.json`.
+This establishes physical output and movement for the GPU build; it does not
+establish a second GPU output. The current native render lease selects the
+primary output only. The failed first observation attempt `mind/run.X7mOWQz0`
+remains archived; the observation path now resumes QEMU after its diagnostic
+capture before announcing readiness.
+
+The rendering path retains native Vulkan images, views and descriptors separately
+from CPU uploads, with command references and producer completion governing
+reuse. These ownership boundaries are the basis for subsequent Skia image
+sharing; an external Skia image-import API is not implemented here. CPU-painted
+publications still require changed-row copies into reusable coherent staging.
+The composed tiled image is copied on GPU into the display-owned linear scanout
+allocation, matching the current display interface; there is no final CPU copy.
+One outstanding frame serializes reuse of staging, commands and scanout leases.
+The controlled 60 fps result includes this GPU copy, but its busy polling does
+not establish the CPU efficiency or cadence of the ordinary browser executor.
