@@ -1790,7 +1790,7 @@ the existing native compositor and shutdown checks. Raw evidence is under
 ```sh
 ALUMINOS_SKIA_BUILD=1 ALUMINOS_MESA_BUILD=1 scripts/remote.sh build --target x86_64 --case mesa-nvidia
 # Transfer the reported FAT directory to Mind, then:
-ALUMINOS_SKIA_BUILD=1 ALUMINOS_VFIO_ESP=/home/crab/Projects/AluminOS-build/target/nvidia/skia-painting-gCur3ciq-fat scripts/remote.sh run --target x86_64 --case mesa-nvidia --timeout 180
+ALUMINOS_SKIA_BUILD=1 ALUMINOS_VFIO_ESP=/home/crab/Projects/AluminOS-build/target/nvidia/skia-pool-4A3AYxMJ-fat scripts/remote.sh run --target x86_64 --case mesa-nvidia --timeout 180
 ```
 
 This qualifies GPU image sharing, not Ladybird page integration or frame rate.
@@ -1832,3 +1832,13 @@ cycles passed the existing scene/pixel/reclamation test using actual
 surface access and GPU-publication rejection. The receipt now additionally
 requires `producer=painting-surface`. These are surface-level checks, not yet
 Ladybird display-list/page rendering, fonts, scrolling or browser performance.
+
+
+`NativeGpuSurfacePool` bounds current-size storage to two lazily allocated
+surfaces per window. A surface is writable again only when the pool is its sole
+Gfx owner; imported publications retain it through GPU retirement. Resize drops
+pool references without revoking old publications. Build `spark-2/run.4A3AYxMJ`
+and both complete cycles of `mind/run.V2e7kmaB` verify full-slot backpressure,
+same-size reuse, resize with two retained old surfaces, unchanged old-image
+pixels and final reclamation. The probe also exercises the deferred recording
+flush before publication. This does not yet connect rendering-thread dispatch.

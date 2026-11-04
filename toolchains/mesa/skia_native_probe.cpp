@@ -2,6 +2,7 @@
 #include "skia_native_context.h"
 #include "nvk_native_scene_image.h"
 #include "NativeSkiaBackend.h"
+#include "NativeGpuSurfacePool.h"
 #include "include/core/SkCanvas.h"
 #include "include/core/SkPaint.h"
 #include "include/core/SkSurface.h"
@@ -39,23 +40,45 @@ extern "C" int aluminos_skia_qualify(aluminos_nvk_scene* scene,void* receiver_ow
         if(!cpu->sk_surface().peekPixels(&pixels) || *pixels.addr32(1,1)!=0xff00ff00 || backend->publish(cpu).has_value())return 17;
         if(backend->publication_count()!=0)return 18;
     }
-    RefPtr<Gfx::PaintingSurface> surface=Gfx::PaintingSurface::create_with_size(backend,Gfx::IntSize{80,64},Gfx::BitmapFormat::RGBA8888,Gfx::AlphaType::Premultiplied);
-    surface->sk_surface().getCanvas()->clear(SK_ColorBLUE);
-    SkPaint paint;paint.setColor(SK_ColorRED);
-    surface->sk_surface().getCanvas()->drawRect(SkRect::MakeXYWH(8,8,32,24),paint);
-    auto publication=backend->publish(*surface);
-    if(!publication.has_value())return 4;
-    auto image=publication.value();
-    auto result=bounded_poll([&]{return image.poll_ready(image.owner);});
-    if(result!=VK_SUCCESS){image.release(image.owner);return 7;}
-    // The scene receiver consumes ownership and checks actual GPU composition.
-    int verified=receive(receiver_owner,&image,native.format);
-    if(verified!=0)return verified;
-    // Release Gfx wrappers before the context, while the Vulkan device is alive.
-    if(backend->publication_count()!=0)return 15;
-    surface.clear();
+    {
+        NativeGpuSurfacePool pool(*backend);
+        auto surface=pool.acquire({80,64});
+        if(!surface)return 19;
+        surface->sk_surface().getCanvas()->clear(SK_ColorBLUE);
+        SkPaint paint;paint.setColor(SK_ColorRED);
+        surface->sk_surface().getCanvas()->drawRect(SkRect::MakeXYWH(8,8,32,24),paint);
+        backend->flush_and_submit(&surface->sk_surface());
+        auto publication=backend->publish(*surface);
+        if(!publication.has_value())return 4;
+        auto image=publication.value();
+        surface.clear();
+        auto second=pool.acquire({80,64});
+        if(!second){image.release(image.owner);return 20;}
+        second->sk_surface().getCanvas()->clear(SK_ColorGREEN);
+        auto held=backend->publish(*second);
+        if(!held.has_value()){image.release(image.owner);return 21;}
+        second.clear();
+        if(pool.acquire({80,64})){image.release(image.owner);held->release(held->owner);return 22;}
+        // Replacing the pool does not revoke either published old-size image.
+        auto resized=pool.acquire({96,72});
+        if(!resized){image.release(image.owner);held->release(held->owner);return 23;}
+        auto identity=resized.ptr();resized.clear();
+        auto reused=pool.acquire({96,72});
+        if(reused.ptr()!=identity){image.release(image.owner);held->release(held->owner);return 24;}
+        reused.clear();
+        auto result=bounded_poll([&]{return image.poll_ready(image.owner);});
+        if(result!=VK_SUCCESS){image.release(image.owner);held->release(held->owner);return 7;}
+        // The original 80x64 image must still match after the pool resize.
+        int verified=receive(receiver_owner,&image,native.format);
+        result=bounded_poll([&]{return held->poll_ready(held->owner);});
+        held->release(held->owner);
+        if(verified!=0)return verified;
+        if(result!=VK_SUCCESS)return 25;
+        if(backend->publication_count()!=0)return 15;
+        pool.clear();
+    }
     backend.clear();
     if(allocator->totalAllocatedAndUsedMemory().first)return 16;
-    fprintf(stderr,"AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=1 scene=retained producer=painting-surface\n");
+    fprintf(stderr,"AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize\n");
     return 0;
 }

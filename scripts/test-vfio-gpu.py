@@ -22,9 +22,9 @@ def motion_fixture():
 
 class AssignmentTests(unittest.TestCase):
     def test_skia_requires_unique_render_and_reclamation_receipt(self):
-        good='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=1 scene=retained producer=painting-surface'
+        good='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
         self.assertTrue(v.validate_skia_result(good))
-        for bad in ['',good+'\n'+good,good.replace('verified=1','verified=0'),good.replace('allocator-live=0','allocator-live=1'),good.replace('uploads=0','uploads=1'),good.replace('releases=1','releases=0'),good.replace('frames=3','frames=1'),good.replace('readback=final-scanout','readback=diagnostic')]:
+        for bad in ['',good+'\n'+good,good.replace('verified=1','verified=0'),good.replace('allocator-live=0','allocator-live=1'),good.replace('uploads=0','uploads=1'),good.replace('releases=2','releases=0'),good.replace('frames=3','frames=1'),good.replace('readback=final-scanout','readback=diagnostic')]:
             with self.assertRaises(RuntimeError):v.validate_skia_result(bad)
 
     def test_controlled_motion_preserves_slow_and_incomplete_results(self):
@@ -59,7 +59,7 @@ class AssignmentTests(unittest.TestCase):
 
     def test_skia_gate_controls_cycle_outcome(self):
         parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests';parent.mkdir(parents=True,exist_ok=True)
-        marker='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=1 scene=retained producer=painting-surface'
+        marker='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
         for text,accepted in [('',False),(marker,True)]:
             out=Path(tempfile.mkdtemp(dir=parent));(out/'serial.log').write_text(text)
             with patch.object(v,'vm'),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
