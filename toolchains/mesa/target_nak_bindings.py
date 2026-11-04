@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 
 from target_bindings import binding_c_args, meson_strings, target_command
+from generated import generate_files, write_changed
 
 
 def run(work, env):
@@ -21,7 +22,7 @@ def run(work, env):
     options = []
     for name in meson_strings(compiler_meson, '_compiler_binding_types'):
         options += ['--blocklist-type', name]
-    subprocess.run([str(bindgen), str(source / 'src/nouveau/compiler/nak_private.h'),
+    generate_files([str(bindgen), str(source / 'src/nouveau/compiler/nak_private.h'),
                     '--output', str(out / 'lib.rs'), '--use-core', '--wrap-unsafe-ops',
                     '--raw-line', '#![no_std]',
                     '--raw-line', '#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals, unused_unsafe, improper_ctypes)]',
@@ -30,14 +31,14 @@ def run(work, env):
                     '--allowlist-function', 'nak_.*', '--blocklist-type', 'glsl_.*',
                     '--blocklist-type', 'pipe_format.*', '--no-prepend-enum-name',
                     '--with-derive-default', '--rust-target', 'nightly', '--rust-edition', '2021',
-                    *options, '--', *arguments], cwd=entry['directory'],
-                   env=dict(env, LIBCLANG_PATH='/usr/lib/llvm-18/lib'), check=True)
+                    *options, '--', *arguments], [out / 'lib.rs'], cwd=entry['directory'],
+                   env=dict(env, LIBCLANG_PATH='/usr/lib/llvm-18/lib'))
     # The native binding header contains only compiler/device-layout declarations.
     text = (out / 'lib.rs').read_text()
     if 'nouveau_ws_' in text or 'pub fn drm' in text or 'DRM_IOCTL' in text:
         raise ValueError('Linux winsys leaked into native compiler bindings')
     compiler = work / 'target-compiler-rust'
-    (out / 'Cargo.toml').write_text(f'''[workspace]
+    write_changed(out / 'Cargo.toml', f'''[workspace]
 [package]
 name = "aluminos-nak-bindings"
 version = "0.0.0"
@@ -50,7 +51,7 @@ compiler = {{ package = "aluminos-mesa-compiler", path = {str(compiler)!r} }}
 [profile.release]
 opt-level = 3
 panic = "unwind"
-''')
+'''.encode())
     target = Path(__file__).resolve().parents[2] / 'arch/x86_64/x86_64-unknown-none.json'
     subprocess.run(['cargo', 'build', '--manifest-path', str(out / 'Cargo.toml'), '--release',
                     '-Zbuild-std=core,alloc', '-Zbuild-std-features=', '-Zjson-target-spec',

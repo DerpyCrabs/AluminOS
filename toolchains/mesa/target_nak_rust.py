@@ -4,13 +4,14 @@ import json
 import hashlib
 from pathlib import Path
 import subprocess
+import tempfile
 
 from check_nak import adapt_nak, prepare_nak
 from target_bindings import meson_strings
 from target_nak_c import write_changed
 
 
-def manifest(path, name, dependencies='', proc_macro=False):
+def manifest(path, name, dependencies='', proc_macro=False, suffix=''):
     path.mkdir(exist_ok=True)
     write_changed(path / 'Cargo.toml', (f'''[package]
 name = "{name}"
@@ -18,10 +19,21 @@ version = "0.0.0"
 edition = "2021"
 [lib]
 path = "lib.rs"
-''' + ('proc-macro = true\n' if proc_macro else '') + '[dependencies]\n' + dependencies).encode())
+''' + ('proc-macro = true\n' if proc_macro else '') + '[dependencies]\n' + dependencies + suffix).encode())
 
 
 def generate_headers(source, out, env):
+    out.mkdir(exist_ok=True)
+    # Upstream generators overwrite outputs even when their bytes are unchanged.
+    # Publish only the complete result, preserving Cargo's dependency mtimes.
+    with tempfile.TemporaryDirectory(dir=out.parent) as temporary:
+        generated = Path(temporary) / 'headers'
+        _generate_headers(source, generated, env)
+        for path in generated.iterdir():
+            write_changed(out / path.name, path.read_bytes())
+
+
+def _generate_headers(source, out, env):
     headers = source / 'src/nouveau/headers'
     out.mkdir(exist_ok=True)
     meson = (headers / 'meson.build').read_text()
@@ -67,27 +79,30 @@ def run(work, env):
     manifest(header_dir, 'nvidia_headers')
     bitview = out / 'bitview'
     manifest(bitview, 'bitview')
-    (bitview / 'lib.rs').write_text('#![no_std]\n' + adapt_nak(
-        (source / 'src/nouveau/rust/bitview/lib.rs').read_text(), 'bitview'))
+    write_changed(bitview / 'lib.rs', ('#![no_std]\n' + adapt_nak(
+        (source / 'src/nouveau/rust/bitview/lib.rs').read_text(), 'bitview')).encode())
     latency = out / 'nak_latencies'
     manifest(latency, 'nak_latencies')
     lat_src = source / 'src/nouveau/compiler/latencies'
     util = source / 'src/nouveau/headers'
     # Upstream's SM100 latency table is used by its SM120 scheduling model.
     csvs = meson_strings((lat_src / 'meson.build').read_text(), '_nak_lat_sm100_files')
-    subprocess.run(['python3', str(lat_src / 'lat_rs_gen.py'), *[str(lat_src / 'sm100' / item) for item in csvs],
-                    '-p', str(util), '--out-rs', str(latency / 'sm100.rs'), '--sm', 'sm100'], env=env, check=True)
-    subprocess.run(['python3', str(lat_src / 'lib_rs_gen.py'), '-p', str(util),
-                    '--out-rs', str(latency / 'lib.rs'), 'sm100'], env=env, check=True)
-    (latency / 'lib.rs').write_text('#![no_std]\n' + (latency / 'lib.rs').read_text())
+    with tempfile.TemporaryDirectory(dir=out) as temporary:
+        generated = Path(temporary)
+        subprocess.run(['python3', str(lat_src / 'lat_rs_gen.py'), *[str(lat_src / 'sm100' / item) for item in csvs],
+                        '-p', str(util), '--out-rs', str(generated / 'sm100.rs'), '--sm', 'sm100'], env=env, check=True)
+        subprocess.run(['python3', str(lat_src / 'lib_rs_gen.py'), '-p', str(util),
+                        '--out-rs', str(generated / 'lib.rs'), 'sm100'], env=env, check=True)
+        write_changed(latency / 'sm100.rs', (generated / 'sm100.rs').read_bytes())
+        write_changed(latency / 'lib.rs', b'#![no_std]\n' + (generated / 'lib.rs').read_bytes())
     hashes = out / 'rustc_hash'
     hashbrown = work / 'hashbrown-0.15.5'
     manifest(hashes, 'aluminos-rustc-hash', f'''hashbrown = {{ path = {str(hashbrown)!r}, default-features = false }}
 rustc_hash_core = {{ package = "rustc-hash", version = "=2.1.1", default-features = false }}
 ''')
-    (hashes / 'lib.rs').write_text('#![no_std]\npub use rustc_hash_core::*;\n'
+    write_changed(hashes / 'lib.rs', ('#![no_std]\npub use rustc_hash_core::*;\n'
         'pub type FxHashMap<K,V> = hashbrown::HashMap<K,V,FxBuildHasher>;\n'
-        'pub type FxHashSet<K> = hashbrown::HashSet<K,FxBuildHasher>;\n')
+        'pub type FxHashSet<K> = hashbrown::HashSet<K,FxBuildHasher>;\n').encode())
     proc_deps = '''syn = { version = "=2.0.87", features = ["full", "visit-mut"] }
 quote = "=1.0.35"
 proc-macro2 = "=1.0.86"
@@ -97,10 +112,10 @@ unicode-ident = "=1.0.12"
     manifest(compiler_proc, 'compiler_proc', proc_deps)
     for path in (source / 'src/compiler/rust/proc').glob('*.rs'):
         if 'SPDX-License-Identifier: MIT' not in path.read_text(): raise ValueError('compiler proc license')
-        (compiler_proc / path.name).write_text(path.read_text().replace('std::mem::', 'core::mem::'))
+        write_changed(compiler_proc / path.name, path.read_text().replace('std::mem::', 'core::mem::').encode())
     ir_proc = out / 'nak_ir_proc'
     manifest(ir_proc, 'nak_ir_proc', proc_deps + f'compiler_proc = {{ path = {str(compiler_proc)!r} }}\n', proc_macro=True)
-    (ir_proc / 'lib.rs').write_text((source / 'src/nouveau/compiler/nak/ir_proc.rs').read_text())
+    write_changed(ir_proc / 'lib.rs', (source / 'src/nouveau/compiler/nak/ir_proc.rs').read_bytes())
     deps = f'''paste = "=1.0.14"
 compiler = {{ package = "aluminos-mesa-compiler", path = {str(work / 'target-compiler-rust')!r} }}
 nak_bindings = {{ package = "aluminos-nak-bindings", path = {str(work / 'target-nak-bindings')!r} }}
@@ -109,9 +124,7 @@ rustc_hash = {{ package = "aluminos-rustc-hash", path = "rustc_hash" }}
 '''
     for name in ('bitview', 'nvidia_headers', 'nak_latencies', 'nak_ir_proc'):
         deps += f'{name} = {{ path = "{name}" }}\n'
-    manifest(out, 'aluminos-nak', deps)
-    with (out / 'Cargo.toml').open('a') as stream:
-        stream.write('\n[workspace]\n[profile.release]\nopt-level = 3\npanic = "unwind"\n')
+    manifest(out, 'aluminos-nak', deps, suffix='\n[workspace]\n[profile.release]\nopt-level = 3\npanic = "unwind"\n')
     target = Path(__file__).resolve().parents[2] / 'arch/x86_64/x86_64-unknown-none.json'
     command = ['cargo', 'build', '--manifest-path', str(out / 'Cargo.toml'), '--release',
                '--message-format=json-render-diagnostics', '-Zbuild-std=core,alloc',

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from target_bindings import binding_c_args, target_command
 from target_nak_c import write_changed
+from generated import generate_files
 
 
 def adapt_nil(text):
@@ -34,9 +35,9 @@ def run(work, sdk, env):
         write_changed(out / path.name, text.encode())
     write_changed(out / 'runtime.rs', Path(__file__).with_name('nak_runtime.rs').read_bytes() +
                   b'\nunsafe extern "C" { pub fn roundf(x: f32) -> f32; }\n')
-    subprocess.run(['python3', str(nil / 'nil_format_table_gen.py'), '--csv', str(nil / 'nil_formats.csv'),
+    generate_files(['python3', str(nil / 'nil_format_table_gen.py'), '--csv', str(nil / 'nil_formats.csv'),
                     '--out-h', str(out / 'nil_format_table.h'), '--out-c', str(out / 'nil_format_table.c')],
-                   env=env, check=True)
+                   [out / 'nil_format_table.h', out / 'nil_format_table.c'], env=env)
     entries = json.loads((work / 'target-build/compile_commands.json').read_text())
     entry = next(item for item in entries if item['file'].endswith('/nir.c'))
     includes = ['-I' + str(out), '-I' + str(source / 'src/nouveau/headers'),
@@ -51,21 +52,22 @@ def run(work, sdk, env):
     for name in ('nil_format_support_flags', 'nv_device_info', 'nv_device_type', 'nv_zcull_device_info',
                  'pipe_format', 'pipe_swizzle'):
         options += ['--allowlist-type', name]
-    subprocess.run([str(work / 'target-host-tools/bin/bindgen'), str(nil / 'nil_bindings.h'),
+    generate_files([str(work / 'target-host-tools/bin/bindgen'), str(nil / 'nil_bindings.h'),
                     '--output', str(bindings / 'lib.rs'), '--use-core', '--wrap-unsafe-ops',
                     '--raw-line', '#![no_std]', '--allowlist-var', 'nil_format_table',
                     '--no-prepend-enum-name', '--with-derive-default', '--rust-target', 'nightly',
                     '--rust-edition', '2021', '--experimental', '--wrap-static-fns',
                     '--wrap-static-fns-path', str(out / 'bindings.c'), *options, '--', *args],
-                   cwd=entry['directory'], env=dict(env, LIBCLANG_PATH='/usr/lib/llvm-18/lib'), check=True)
+                   [bindings / 'lib.rs', out / 'bindings.c'],
+                   cwd=entry['directory'], env=dict(env, LIBCLANG_PATH='/usr/lib/llvm-18/lib'))
     text = (bindings / 'lib.rs').read_text()
     if 'DRM_IOCTL' in text or 'pub fn drm' in text or 'nouveau_ws_' in text:
         raise ValueError('kernel winsys leaked into NIL bindings')
     objects = []
     for name in ('nil_format_table', 'bindings'):
         obj = out / (name + '.o')
-        subprocess.run(target_command(entry, obj, out / (name + '.c')) + includes +
-                       ['-Wno-missing-prototypes'], cwd=entry['directory'], env=env, check=True)
+        generate_files(target_command(entry, obj, out / (name + '.c')) + includes +
+                       ['-Wno-missing-prototypes'], [obj], cwd=entry['directory'], env=env)
         objects.append(str(obj))
-    subprocess.run([str(sdk / 'host/usr/lib/llvm-19/bin/llvm-ar'), 'rcs', str(out / 'libnil_c.a'),
-                    *objects], env=env, check=True)
+    generate_files([str(sdk / 'host/usr/lib/llvm-19/bin/llvm-ar'), 'rcs', str(out / 'libnil_c.a'),
+                    *objects], [out / 'libnil_c.a'], env=env)

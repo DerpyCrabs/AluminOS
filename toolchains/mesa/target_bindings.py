@@ -11,6 +11,7 @@ import tarfile
 
 from check_compiler import adapt_compiler
 from check_rust import cached_archive
+from generated import generate_files, write_changed
 
 
 def meson_strings(text, name):
@@ -78,24 +79,24 @@ def run(work, sdk, env):
                '--experimental', '--wrap-static-fns', '--wrap-static-fns-path', str(out / 'bindings.c'),
                *options, '--', *c_args]
     binding_env = dict(env, LIBCLANG_PATH='/usr/lib/llvm-18/lib')
-    subprocess.run(command, cwd=entry['directory'], env=binding_env, check=True)
-    subprocess.run([*c_command, '-Wno-missing-prototypes'], cwd=entry['directory'], env=env, check=True)
-    subprocess.run(target_command(entry, out / 'errno.o', here / 'native_errno.c'),
-                   cwd=entry['directory'], env=env, check=True)
-    subprocess.run(target_command(entry, out / 'rust_helpers.o', source / 'src/compiler/rust/rust_helpers.c'),
-                   cwd=entry['directory'], env=env, check=True)
+    generate_files(command, [out / 'bindings.rs', out / 'bindings.c'], cwd=entry['directory'], env=binding_env)
+    generate_files([*c_command, '-Wno-missing-prototypes'], [out / 'bindings.o'], cwd=entry['directory'], env=env)
+    generate_files(target_command(entry, out / 'errno.o', here / 'native_errno.c'), [out / 'errno.o'],
+                   cwd=entry['directory'], env=env)
+    generate_files(target_command(entry, out / 'rust_helpers.o', source / 'src/compiler/rust/rust_helpers.c'), [out / 'rust_helpers.o'],
+                   cwd=entry['directory'], env=env)
     helpers = out / 'libcompiler_rust_helpers.a'
-    subprocess.run([str(sdk / 'host/usr/lib/llvm-19/bin/llvm-ar'), 'rcs', str(helpers),
-                    str(out / 'bindings.o'), str(out / 'errno.o'), str(out / 'rust_helpers.o')], env=env, check=True)
+    generate_files([str(sdk / 'host/usr/lib/llvm-19/bin/llvm-ar'), 'rcs', str(helpers),
+                    str(out / 'bindings.o'), str(out / 'errno.o'), str(out / 'rust_helpers.o')], [helpers], env=env)
     modules = [line.removeprefix('pub mod ').removesuffix(';')
                for line in (source / 'src/compiler/rust/lib.rs').read_text().splitlines()
                if line.startswith('pub mod ') and line != 'pub mod bindings;']
     for module in modules:
         original = source / ('src/compiler/rust/' + module + '.rs')
-        (out / (module + '.rs')).write_text(adapt_compiler(original.read_text()))
-    shutil.copyfile(here / 'native_io.rs', out / 'io.rs')
-    (out / 'lib.rs').write_text('#![no_std]\n#[macro_use] extern crate alloc;\npub mod bindings;\npub mod io;\n'
-        + '\n'.join('pub mod ' + module + ';' for module in modules) + '\n')
+        write_changed(out / (module + '.rs'), adapt_compiler(original.read_text()).encode())
+    write_changed(out / 'io.rs', (here / 'native_io.rs').read_bytes())
+    write_changed(out / 'lib.rs', ('#![no_std]\n#[macro_use] extern crate alloc;\npub mod bindings;\npub mod io;\n'
+        + '\n'.join('pub mod ' + module + ';' for module in modules) + '\n').encode())
     pins = json.loads((here / 'sources.json').read_text())
     pin = pins['hashbrown']
     archive = cached_archive(work, 'hashbrown', pin)
@@ -105,7 +106,7 @@ def run(work, sdk, env):
         stream.seek(0)
         with tarfile.open(fileobj=stream, mode='r:*') as tar: tar.extractall(work, filter='data')
     dependency = work / ('hashbrown-' + pin['version'])
-    (out / 'Cargo.toml').write_text(f'''[workspace]
+    write_changed(out / 'Cargo.toml', f'''[workspace]
 [package]
 name = "aluminos-mesa-compiler"
 version = "0.0.0"
@@ -118,7 +119,7 @@ hashbrown = {{ path = {str(dependency)!r}, default-features = false }}
 [profile.release]
 opt-level = 3
 panic = "unwind"
-''')
+'''.encode())
     target = here.parents[1] / 'arch/x86_64/x86_64-unknown-none.json'
     rust_env = dict(env, CARGO_TARGET_DIR=str(work / 'target-rust'))
     subprocess.run(['cargo', 'build', '--manifest-path', str(out / 'Cargo.toml'), '--release',

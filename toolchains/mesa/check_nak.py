@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import subprocess
+from generated import write_changed
 
 
 def adapt_nak(source, name):
@@ -86,10 +87,10 @@ def prepare_nak(source, out):
             index = max((i + 1 for i, line in enumerate(lines) if line.startswith('#![')), default=0)
             lines.insert(index, prelude)
             adapted = ''.join(lines)
-        (out / path.name).write_text(adapted)
+        write_changed(out / path.name, adapted.encode())
     for dest, original in [('runtime', 'nak_runtime'), ('runtime_host', 'nak_runtime_host'),
                            ('runtime_tests', 'nak_runtime_tests')]:
-        shutil.copyfile(here / (original + '.rs'), out / (dest + '.rs'))
+        write_changed(out / (dest + '.rs'), (here / (original + '.rs')).read_bytes())
 
 
 def run(work, export_store=False):

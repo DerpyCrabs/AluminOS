@@ -7,6 +7,7 @@ import shlex
 import subprocess
 
 from target_bindings import target_command
+from generated import write_changed
 
 
 def source_files(text):
@@ -19,11 +20,6 @@ def source_files(text):
 
 def ninja_path(path):
     return str(path).replace('$', '$$').replace(' ', '$ ').replace(':', '$:')
-
-
-def write_changed(path, content):
-    if not path.exists() or path.read_bytes() != content:
-        path.write_bytes(content)
 
 
 def native_nil_config(text):
