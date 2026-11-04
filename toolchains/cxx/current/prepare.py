@@ -49,7 +49,7 @@ def prepare(work):
                 (root / '.aluminos-source-sha256').write_text(digest + '\n')
                 shutil.move(str(root), destination)
     tree = work / 'ladybird'
-    for name in ('platform.patch', 'rust-engine.patch', 'gc-memory.patch', 'build-system.patch'):
+    for name in ('platform.patch', 'rust-engine.patch', 'gc-memory.patch', 'gc-lifecycle.patch', 'build-system.patch'):
         patch = recipe / name
         command = ['patch', '--batch', '--force', '--fuzz=0', '-p1', '-i', str(patch)]
         if subprocess.run(command + ['--dry-run', '--reverse'], cwd=tree, capture_output=True).returncode:

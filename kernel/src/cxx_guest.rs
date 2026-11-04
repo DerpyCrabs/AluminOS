@@ -10,17 +10,41 @@ use aluminos_scheduler::{context, Exit, RunResult, Scheduler, Stack, Task, Tls};
 use core::{cell::UnsafeCell, ffi::{c_char, c_void}, fmt::Write, pin::Pin, ptr,
     sync::atomic::{AtomicBool, AtomicPtr, Ordering}};
 
+static ACTIVE_BACKEND: AtomicPtr<Backend> = AtomicPtr::new(ptr::null_mut());
+
 type Runtime = activation::Runtime<Backend, 64, 256, 32>;
 aluminos_libc_native_runtime::export_runtime!(RUNTIME, Backend, 64, 256, 32, early_fatal);
 
-#[cfg(feature="test-mesa")]
+#[cfg(feature="test-cxx-threads")]
 mod child_threads {
     use super::*;
     use aluminos_libc_thread_runtime::{NativeServices,StackInfo};
     aluminos_libc_thread_runtime::export_threads!(THREADS,crate::personality_threads::Backend,early_fatal);
     unsafe fn register(tcb:*mut c_void,task:native::TaskId)->native::Result<()> {unsafe {RUNTIME.get().register_tcb(tcb,task)}}
     unsafe fn unregister(tcb:*mut c_void)->native::Result<()> {unsafe {RUNTIME.get().unregister_tcb(tcb)}}
-    fn mapping_stack()->Option<StackInfo> {THREADS.get().current_stack().ok()}
+    static INITIAL: AtomicPtr<Initial> = AtomicPtr::new(ptr::null_mut());
+    struct Initial { scheduler: &'static NativeScheduler, id: aluminos_scheduler::ThreadId,
+        stack: &'static arch::memory::owned::OwnedMapping, tls: &'static arch::personality_tls::Owner<'static> }
+    pub(super) fn retain_initial(scheduler: &'static NativeScheduler,id:aluminos_scheduler::ThreadId,
+        stack: &'static arch::memory::owned::OwnedMapping,tls: &'static arch::personality_tls::Owner<'static>) {
+        let initial=Box::leak(Box::new(Initial {scheduler,id,stack,tls}));
+        if INITIAL.compare_exchange(ptr::null_mut(),initial,Ordering::Release,Ordering::Relaxed).is_err(){fatal();}
+    }
+    fn mapping_stack()->Option<StackInfo> {
+        if !context_ok(){return None;}
+        // SAFETY: sole permanent publication before dispatch; no mutable access.
+        let initial=unsafe {INITIAL.load(Ordering::Acquire).as_ref()}?;
+        if initial.scheduler.current_id()==initial.id && unsafe {context::thread_pointer()}==initial.tls.thread_pointer() {
+            return Some(StackInfo {base:initial.stack.address() as usize,size:initial.stack.bytes() as usize});
+        }
+        THREADS.get().current_stack().ok()
+    }
+    pub(super) fn stack_admitted()->bool {
+        let bounds=mapping_stack(); let sp=context::stack_pointer();
+        let admitted=crate::personality_threads::admits_current_mapping_stack(bounds,sp);
+        if !admitted {with_console(|c| {writeln!(c,"AluminOS: native-stack denied bounds={bounds:?} sp={sp:#x}").ok();});}
+        admitted
+    }
     fn terminate(_:i32)->! {fatal()}
     // A poisoned Host cannot be consulted by the terminal thread-owner hook.
     fn thread_fatal()->! {arch::halt()}
@@ -224,14 +248,14 @@ pub unsafe fn run(
     let (preinit, init, fini) = unsafe {
         (require(prepared.preinit()), require(prepared.init()), require(prepared.fini()))
     };
-    let scheduler = require(unsafe { Scheduler::new(ClockIrq::new(host), if cfg!(feature="test-mesa") {64}else{1}) });
+    let scheduler = require(unsafe { Scheduler::new(ClockIrq::new(host), if cfg!(feature="test-cxx-threads") {64}else{1}) });
     // SAFETY: extracting the Box moves no Scheduler allocation. It is leaked
     // immediately and cannot subsequently move or be freed.
     let scheduler: &'static NativeScheduler = Box::leak(unsafe { Pin::into_inner_unchecked(scheduler) });
     let identity = require(scheduler.prepare_thread());
     let tid = require(i32::try_from(identity.id().get()));
-    let stack = Box::leak(Box::new(require(host.map_owned(
-        require(frames.allocate(256, 1)), arch::memory::owned::Layout::Guarded))));
+    let stack: &'static arch::memory::owned::OwnedMapping = Box::leak(Box::new(require(host.map_owned(
+        require(frames.allocate(if cfg!(feature="test-cxx-threads") {1024}else{256}, 1)), arch::memory::owned::Layout::Guarded))));
     let (bottom, top) = RetainedStack(stack).bounds();
     let mut canary_bytes = [0u8; 8];
     require(entropy(&mut canary_bytes));
@@ -246,33 +270,9 @@ pub unsafe fn run(
     ) })));
     let pointer = tls.thread_pointer();
     let tcb = tls.tcb_pointer();
-    let permissions = Permissions { read: true, write: true, execute: true };
-    // SAFETY: the boot supervisor assigns its sole C++ component identity 1.
-    // All callbacks below are permanent native calls, never C++ or scheduling.
-    let backend: &'static Backend = Box::leak(Box::new(require(unsafe { Backend::new(host, frames, scheduler,
-        require(AssignedComponentId::new(1)), PermissionPolicy { root: permissions,
-            maximum_created: permissions, allow_create: true }, 1024 * 1024,
-        Hooks { is_current_context: context_ok, entropy, wall, output, diagnostic: output, fatal },
-    ) })));
-    let argument = Box::leak(Box::new(*b"aluminos-cxx\0"));
-    let argv = Box::leak(Box::new([argument.as_mut_ptr().cast::<c_char>(), ptr::null_mut()]));
-    let envp = Box::leak(Box::new([ptr::null_mut::<c_char>()]));
-    let streams = [Some((require(backend.empty_input()), Access::Read)),
-        Some((require(backend.diagnostic_sink()), Access::Write)),
-        Some((require(backend.diagnostic_sink()), Access::Write))];
-    // SAFETY: immutable configuration and writable argv/env storage are retained
-    // forever; exact mlibc allocator bridge and verified callbacks are linked.
-    let runtime: &'static Runtime = Box::leak(Box::new(require(unsafe { Runtime::new(backend, Config {
-        startup: Startup { argc: 1, argv: argv.as_mut_ptr(), envc: 0, envp: envp.as_mut_ptr() },
-        cwd: b"/", fini, allocator: Allocator {
-            allocate: aluminos_personality_path_allocate, free: aluminos_personality_path_free },
-        stat: StatPolicy { storage: 0, device: 1, principal: Principal { uid: 0, gid: 0 },
-            block_size: 4096, read_mode: 0o400, write_mode: 0o200, execute_mode: 0o100, diagnostic_device: 2 },
-    }, streams) })));
-    require(RUNTIME.install(runtime));
-    #[cfg(feature="test-mesa")]
-    // SAFETY: same retained image/stack/TLS and native services as the initial task.
-    unsafe {child_threads::install(host,frames,scheduler,backend,prepared,identity.id(),stack,tls);}
+    let initial_id=identity.id();
+    #[cfg(feature="test-cxx-threads")]
+    child_threads::retain_initial(scheduler,initial_id,stack,tls);
     let constructors = preinit.len() + init.len();
     let tls_bytes = prepared.tls.memory_size;
     // SAFETY: read current dispatcher hardware context before the first switch.
@@ -285,31 +285,61 @@ pub unsafe fn run(
             // C++ frame is entered until the pinned publication helper succeeds.
             if unsafe { context::thread_pointer() } != pointer
                 || unsafe { aluminos_libc_publish_initial_tls_v1(tcb as *mut c_void, canary) } != 0 { fatal(); }
+            let permissions = Permissions { read: true, write: true, execute: true };
+            // SAFETY: the boot supervisor assigns its sole C++ component identity 1.
+            // All callbacks below are permanent native calls, never C++ or scheduling.
+            let mut backend = require(unsafe { Backend::new(host, frames, scheduler,
+                require(AssignedComponentId::new(1)), PermissionPolicy { root: permissions,
+                    maximum_created: permissions, allow_create: true }, 1024 * 1024,
+                Hooks { is_current_context: context_ok, entropy, wall, output, diagnostic: output, fatal },
+            ) });
+            #[cfg(feature="test-cxx-threads")]
+            require(unsafe { backend.configure_vm(crate::personality_backend::VmAdmission {
+                current_stack: child_threads::stack_admitted, anonymous: true }) });
+            let backend: &'static Backend = Box::leak(Box::new(backend));
+            let argument = Box::leak(Box::new(*b"aluminos-cxx\0"));
+            let argv = Box::leak(Box::new([argument.as_mut_ptr().cast::<c_char>(), ptr::null_mut()]));
+            let envp = Box::leak(Box::new([ptr::null_mut::<c_char>()]));
+            let streams = [Some((require(backend.empty_input()), Access::Read)),
+                Some((require(backend.diagnostic_sink()), Access::Write)),
+                Some((require(backend.diagnostic_sink()), Access::Write))];
+            // SAFETY: immutable configuration and writable argv/env storage are retained
+            // forever; exact mlibc allocator bridge and verified callbacks are linked.
+            let runtime: &'static Runtime = Box::leak(Box::new(require(unsafe { Runtime::new(backend, Config {
+                startup: Startup { argc: 1, argv: argv.as_mut_ptr(), envc: 0, envp: envp.as_mut_ptr() },
+                cwd: b"/", fini, allocator: Allocator {
+                    allocate: aluminos_personality_path_allocate, free: aluminos_personality_path_free },
+                stat: StatPolicy { storage: 0, device: 1, principal: Principal { uid: 0, gid: 0 },
+                    block_size: 4096, read_mode: 0o400, write_mode: 0o200, execute_mode: 0o100, diagnostic_device: 2 },
+            }, streams) })));
+            require(RUNTIME.install(runtime));
+            #[cfg(feature="test-cxx-threads")]
+            // SAFETY: same retained image/stack/TLS and native services as the initial task.
+            unsafe {child_threads::install(host,frames,scheduler,backend,prepared,initial_id,stack,tls);}
+            let assigned = require(unsafe { backend.register_task(initial_id, b"native-cxx", false) });
+            require(unsafe { runtime.register_tcb(tcb as *mut c_void, assigned) });
+            ACTIVE_BACKEND.store(backend as *const Backend as *mut Backend, Ordering::Release);
             stage("constructors");
             require(unsafe { runtime.initialize(preinit, init) });
             #[cfg(feature="test-mesa")]
             crate::mesa_guest::run(scheduler,
                 #[cfg(feature="test-mesa-nvidia")] gpu);
-            #[cfg(feature="test-mesa")]
-            child_threads::reap();
             stage("entry");
             let result = unsafe { aluminos_native_entry_v1() };
+            #[cfg(feature="test-cxx-threads")]
+            child_threads::reap();
             stage("fini");
             unsafe { aluminos_libc_v1_Fini(); }
             Exit(result as usize)
         })));
-    // SAFETY: successful scheduler publication established the actual identity;
-    // task is not yet dispatched and is a returning Rust closure, not foreign.
-    let assigned = require(unsafe { backend.register_task(handle.id(), b"native-cxx", false) });
-    require(unsafe { runtime.register_tcb(tcb as *mut c_void, assigned) });
     drop(setup);
     stage("dispatch");
-    #[cfg(not(feature="test-mesa"))]
+    #[cfg(not(feature="test-cxx-threads"))]
     {
         if require(scheduler.run(64)) != (RunResult::Idle { next_deadline: None }) { fatal(); }
         if require(scheduler.try_join(&mut handle)) != Some(Exit(0)) { fatal(); }
     }
-    #[cfg(feature="test-mesa")]
+    #[cfg(feature="test-cxx-threads")]
     {
         // Qualification dispatcher: service native timer/futex wakeups while
         // libc condition waits park their tasks. Bound the entire test lifetime.
@@ -330,7 +360,9 @@ pub unsafe fn run(
     if unsafe { context::thread_pointer() } != original_tp || unsafe { context::Controls::read() } != original_fp { fatal(); }
     // SAFETY: joined, no foreign frame or task can access the TCB/name. Backing
     // remains retained because this is the initial resident image, not unloading.
-    require(unsafe { runtime.unregister_tcb(tcb as *mut c_void) });
+    require(unsafe { RUNTIME.get().unregister_tcb(tcb as *mut c_void) });
+    // SAFETY: permanent backend was published by the joined initial task.
+    let backend=unsafe {ACTIVE_BACKEND.load(Ordering::Acquire).as_ref()}.unwrap_or_else(||fatal());
     require(unsafe { backend.unregister_joined_task(handle.id()) });
     if !with_console(|c| {
         writeln!(c, "AluminOS: CXX entry=0 constructors={constructors} tls={tls_bytes} thread={tid} returned=true").ok();

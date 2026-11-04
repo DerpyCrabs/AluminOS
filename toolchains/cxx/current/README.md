@@ -1,0 +1,56 @@
+# Current Ladybird migration
+
+`source.lock` pins upstream `51ef0d743ceca25863847f8cea208c1c6f7031ce`,
+selected at the start of the November 2026 upgrade. `dependencies.lock` pins
+source archives, including ICU 78.3. This is distinct from the January 2026
+browser baseline still used by the existing browser packaging recipes.
+
+The current C++/Rust JS engine executes in an x86 AluminOS guest: native timers,
+JavaScript array operations, ICU formatting and resizable ArrayBuffer
+preservation/zeroing and a drained/joined GC worker are exercised by `fixtures/engine.cpp`. Its native event
+loop is a single-owner qualification embedding, not the browser frontend.
+Full current LibWeb/Ladybird, performance at 720p120 and browser hardware video
+decode remain unfinished; a successful engine probe establishes none of these.
+
+Build on Spark 2 with the isolated SDK (native mlibc/libc++, host tools and
+ICU 78.3); do not replace the accepted browser SDK. Paths below are runner-local:
+
+```sh
+python3 toolchains/cxx/current/prepare.py --work target/ladybird-upgrade/prepared-current
+python3 toolchains/cxx/current/build-engine.py \
+  --sources target/ladybird-upgrade/prepared-current \
+  --sdk target/ladybird-upgrade/current-sdk \
+  --work target/ladybird-upgrade/build-engine \
+  --rust-work target/ladybird-upgrade/rust-recipe --jobs 4
+python3 toolchains/cxx/current/package-engine.py \
+  --build target/ladybird-upgrade/build-engine \
+  --sdk target/ladybird-upgrade/current-sdk \
+  --entry /home/crab/Projects/AluminOS-cxx-entry \
+  --bridge /home/crab/Projects/AluminOS-libc-runtime-0058/evidence/allocator-bridge.o \
+  --output target/ladybird-upgrade/package-UNIQUE
+```
+
+The packager prints `absolute-manifest-path@sha256`. Pass that literal result
+through `ALUMINOS_CURRENT_ENGINE` to the normal runner:
+
+```sh
+ALUMINOS_CURRENT_ENGINE='MANIFEST@SHA256' scripts/remote.sh run \
+  --runner spark-2 --target x86_64 --case cxx --timeout 45
+```
+
+The freezer verifies the selected manifest and every archive before copying;
+legacy bundles retain their existing pins and fixed schema. Rust uses native
+local-exec TLS and a separately built native standard library. VA cages reserve
+addresses only; committed pages and partial decommit use the OS owned mapping
+and retirement interfaces. No host process, Linux syscall layer or fake JS
+result is used. Guest success must be corroborated by the runner's final
+`outcome.json` and validators.
+
+Build receipts, compiler logs, failed runs and packaged manifests are retained
+under the ignored `target/ladybird-upgrade/` on Spark 2; VM reports are under
+`target/remote-evidence/spark-2/`. `test_freeze.py` tests tamper rejection;
+`test_generated.py` checks parallel build inputs against in-flight readers.
+
+Verified current-engine run: `target/remote-evidence/spark-2/run.4gmNKvvA/`
+(invocation `run-1793827591314489568-2002289`). The final host outcome passed.
+Legacy C++ runtime regression also passed: `run.qw9pwPYS`.

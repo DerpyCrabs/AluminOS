@@ -95,7 +95,14 @@ fn main() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
             Err(error) => panic!("read frozen ARM ISA requirement: {error}"),
         }
-        let archive_count = if browser { 76 } else { 12 };
+        let current_count = inputs.join("current-engine-count.txt");
+        println!("cargo:rerun-if-changed={}", current_count.display());
+        let archive_count = if current_count.exists() {
+            assert!(!browser && target == "x86_64-unknown-none", "current engine requires x86 C++ probe");
+            let count: usize = fs::read_to_string(&current_count).expect("current engine count").trim().parse().expect("numeric archive count");
+            assert!((1..128).contains(&count), "current engine archive count bound");
+            count
+        } else if browser { 76 } else { 12 };
         let list = inputs.join("link-inputs.txt");
         let names = fs::read_to_string(&list).expect("native input list");
         let names: Vec<_> = names.lines().collect();

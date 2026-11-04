@@ -150,7 +150,7 @@ fn owned_window_admits_large_frames_and_rejects_only_invalid_geometry() {
     }
     let maximum=owned_bounds::MAX_PAGES*PAGE_SIZE;
     assert_eq!(maximum,owned_bounds::WINDOW_END-owned_bounds::WINDOW_START);
-    assert_eq!(maximum,1<<40);
+    assert_eq!(maximum,16<<40);
     assert_eq!((owned_bounds::WINDOW_START|owned_bounds::WINDOW_END)%PAGE_SIZE,0);
     for bytes in [maximum-PAGE_SIZE+1,maximum-1,maximum] {
         assert!(owned_bounds::allocation(pages(bytes),false).is_some());
@@ -168,3 +168,18 @@ fn owned_window_admits_large_frames_and_rejects_only_invalid_geometry() {
 
 // Compile the production arena with this fixture's real x86 journal policy.
 mod arch { pub(crate) use crate::x86 as paging; }
+
+#[path = "../../../arch/x86_64/owned_ranges.rs"] mod owned_ranges;
+#[test]
+fn independent_multi_terabyte_cages_fit_with_alignment_guards_and_reuse() {
+    const GIB:u64=1<<30;
+    let mut arena=owned_ranges::Arena::<8>::new(owned_bounds::WINDOW_START,owned_bounds::WINDOW_END);
+    let small=arena.reserve(4096).unwrap();
+    let heap=arena.reserve_aligned(32*GIB,32*GIB).unwrap();
+    let primitive=arena.reserve_aligned(4096*GIB+32*GIB,4096).unwrap();
+    assert_eq!(heap.start()%(32*GIB),0);
+    assert!(small.end()<=heap.start() && heap.end()<=primitive.start());
+    assert!(primitive.end()<owned_bounds::WINDOW_END && owned_bounds::WINDOW_END<(1<<47));
+    arena.release(primitive).unwrap();
+    assert_eq!(arena.reserve_aligned(4096*GIB+32*GIB,4096).unwrap(),primitive);
+}

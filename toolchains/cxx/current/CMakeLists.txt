@@ -56,10 +56,11 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/rust.cmake")
 include_directories("${LADYBIRD_SOURCE_DIR}" "${LADYBIRD_SOURCE_DIR}/Libraries"
     "${CMAKE_BINARY_DIR}" "${CMAKE_BINARY_DIR}/Libraries"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/libc/include")
+add_compile_options(-ffunction-sections -fdata-sections)
 add_subdirectory("${LADYBIRD_SOURCE_DIR}/AK" AK)
 foreach(lib LibUnicode LibTextCodec LibCore LibThreading LibGC LibCrypto LibSyntax LibJS)
     add_subdirectory("${LADYBIRD_SOURCE_DIR}/Libraries/${lib}" "Libraries/${lib}")
 endforeach()
 
-add_library(AluminOSCurrentJSProbe STATIC fixtures/engine.cpp)
+add_library(AluminOSCurrentJSProbe STATIC fixtures/engine.cpp fixtures/EventLoop.cpp)
 target_link_libraries(AluminOSCurrentJSProbe PRIVATE LibJS)

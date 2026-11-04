@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Freeze an explicitly selected current-engine closure by its manifest digest."""
+import hashlib
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import input_cache
+
+
+def sha(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def validate(manifest, expected):
+    if len(expected) != 64 or sha(manifest) != expected:
+        raise ValueError('current engine manifest digest mismatch')
+    data = json.loads(manifest.read_text())
+    if data.get('schema') != 1 or data.get('kind') != 'aluminos-current-js-x86_64':
+        raise ValueError('unsupported current engine manifest')
+    records = data['inputs']
+    if not 2 <= len(records) <= 128:
+        raise ValueError('current engine input count')
+    names = [r['name'] for r in records]
+    if len(set(names)) != len(names) or names[-1] != 'allocator-bridge.o':
+        raise ValueError('current engine duplicate names or missing bridge')
+    for i, r in enumerate(records):
+        name = r['name']
+        if not name or '/' in name or '\\' in name or name in ('.', '..') or (i < len(records)-1 and not name.endswith('.a')):
+            raise ValueError('invalid current engine input name')
+        source = Path(r['source'])
+        if not source.is_absolute() or not source.is_file() or sha(source) != r['sha256']:
+            raise ValueError('current engine input digest mismatch: '+str(source))
+    return data
+
+
+def freeze(manifest, expected, output):
+    data = validate(manifest, expected)
+    input_cache.prepare(output)
+    for r in data['inputs']:
+        destination = output/r['name']
+        input_cache.copy(Path(r['source']), destination, r['sha256'])
+        destination.chmod(0o444)
+    input_cache.write(output/'link-inputs.txt', ''.join(r['name']+'\n' for r in data['inputs']))
+    input_cache.write(output/'current-engine-count.txt', str(len(data['inputs'])-1)+'\n')
+    input_cache.write(output/'inputs-manifest.json', json.dumps(data, indent=2)+'\n')
+    input_cache.write(output/'provenance.json', json.dumps({'manifest':str(manifest),'sha256':expected})+'\n')
+    for p in output.iterdir():
+        p.chmod(0o444)
+    output.chmod(0o555)
+
+
+if __name__ == '__main__':
+    import argparse
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('manifest', type=Path)
+    p.add_argument('digest')
+    p.add_argument('output', type=Path)
+    a = p.parse_args()
+    freeze(a.manifest, a.digest, a.output)

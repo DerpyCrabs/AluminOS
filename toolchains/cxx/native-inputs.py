@@ -57,6 +57,8 @@ def freeze(output, entry_root=ENTRY, bridge=BRIDGE):
     records, proof = apply(records, entry_root)
     provenance['frg_reactivation'] = digest(proof)
     input_cache.prepare(output)
+    # Switching back from a current-engine probe restores the historical schema.
+    (output / "current-engine-count.txt").unlink(missing_ok=True)
     for record in records:
         source = Path(record['source'])
         if not source.is_file() or digest(source) != record['sha256']:

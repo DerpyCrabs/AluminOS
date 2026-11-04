@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
+#include "EventLoop.h"
+#include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <AK/ScopeGuard.h>
 #include <LibGC/Root.h>
+#include <LibGC/BlockAllocator.h>
 #include <LibJS/Runtime/Realm.h>
 #include <LibJS/Runtime/VM.h>
 #include <LibJS/Script.h>
@@ -8,6 +12,13 @@
 
 extern "C" uint32_t aluminos_native_entry_v1()
 {
+    install_probe_event_loop();
+    Core::EventLoop loop;
+    bool timer_fired = false;
+    auto timer = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(5), [&] { timer_fired = true; loop.quit(0); });
+    timer->start();
+    if (loop.exec() != 0 || !timer_fired) return 5;
+    ScopeGuard stop_worker = [] { GC::BlockAllocator::shutdown_background_worker(); };
     auto vm = JS::VM::create();
     auto initialized = JS::Realm::initialize_host_defined_realm(*vm, nullptr, nullptr);
     if (initialized.is_error()) return 1;

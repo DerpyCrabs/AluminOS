@@ -11,8 +11,23 @@ import shutil
 import socket
 import subprocess
 import time
+import tempfile
 
 TOOLCHAIN = "nightly-2026-10-26"
+
+def write_generated(path, text, mode=0o644):
+    data = text.encode()
+    if path.is_file() and path.read_bytes() == data and path.stat().st_mode & 0o777 == mode:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        stream.write(data)
+    try:
+        temporary.chmod(mode)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
 
 def build(args):
     if socket.gethostname().split(".")[0] != "spark-a862":
@@ -54,13 +69,12 @@ def build(args):
         (staging / ".ready").write_text(digest.hexdigest() + "\n")
         staging.rename(sysroot)
     wrapper = directory / "rustc"
-    wrapper.write_text("#!/bin/sh\nexec " + shlex.quote(str(rustc)) + " --sysroot " + shlex.quote(str(sysroot)) + ' "$@"\n')
-    wrapper.chmod(0o755)
-    spec = directory / "x86_64-aluminos.json"; spec.write_bytes(target_bytes)
+    write_generated(wrapper, "#!/bin/sh\nexec " + shlex.quote(str(rustc)) + " --sysroot " + shlex.quote(str(sysroot)) + ' "$@"\n', 0o755)
+    spec = directory / "x86_64-aluminos.json"; write_generated(spec, target_bytes.decode())
     llvm = sdk / "host/usr/lib/llvm-19/bin"
     flags = f"--target=x86_64-unknown-aluminos --sysroot={sdk}/sysroots/x86_64 -D__aluminos__=1 -mno-red-zone -mcmodel=kernel -fno-pic -fno-pie -ftls-model=local-exec"
     env = dict(os.environ, LADYBIRD_LINKS_AK="1", RUSTUP_TOOLCHAIN=TOOLCHAIN,
-        CARGO_TARGET_X86_64_ALUMINOS_RUSTFLAGS='--cfg getrandom_backend="custom"',
+        CARGO_TARGET_X86_64_ALUMINOS_RUSTFLAGS='--cfg getrandom_backend="custom" -Ztls-model=local-exec -Crelocation-model=static',
         RUSTC=str(wrapper), CARGO_TARGET_DIR=str(directory / "target"),
         CC_x86_64_aluminos=str(llvm / "clang"), CXX_x86_64_aluminos=str(llvm / "clang++"),
         CFLAGS_x86_64_aluminos=flags, CXXFLAGS_x86_64_aluminos=flags + f" -nostdinc++ -isystem {sdk}/sysroots/x86_64/usr/include/c++/v1",

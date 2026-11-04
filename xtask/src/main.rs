@@ -294,6 +294,9 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
             cmd.args(["--features", "test-mesa"])
                 .env("ALUMINOS_MESA_WORK", root.join("target/mesa"));
         }
+        if env::var_os("ALUMINOS_CURRENT_ENGINE").is_some() {
+            cmd.args(["--features", "test-cxx-threads"]);
+        }
         cmd.env("ALUMINOS_CXX_INPUTS", inputs.join("cxx-inputs"));
     }
     if case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1") {
@@ -1382,6 +1385,11 @@ fn run() -> Result<()> {
     let (action, target, timeout, selected_case) = parse_options(requested.iter().cloned())?;
     let _local_desktop=local_desktop_build(&action,&target,selected_case,env::var("ALUMINOS_LOCAL_DESKTOP").ok().as_deref())?;
     xtask::x86_wall_clock::select(&action,if target=="x86_64"{Arch::X86_64}else{Arch::Aarch64},selected_case,env::var("ALUMINOS_X86_WALL_CLOCK").ok().as_deref(),env::var("ALUMINOS_SHELL").as_deref()==Ok("1"),env::var("ALUMINOS_SHELL_INPUT").as_deref()==Ok("1"),env::var_os("ALUMINOS_LOCAL_DESKTOP").is_some())?;
+    let current_engine = env::var("ALUMINOS_CURRENT_ENGINE").ok();
+    if current_engine.is_some() && !(target == "x86_64" && selected_case == Some(ImageCase::Cxx)
+        && matches!(action.as_str(), "build" | "run" | "test")) {
+        return Err("current engine requires explicit x86 cxx build/run/test".into());
+    }
     let x86_inputs = xtask::x86_inputs::Selection::select(
         target == "x86_64" && selected_case.is_some_and(ImageCase::is_browser)
             && matches!(action.as_str(), "build" | "run" | "test"),
@@ -1547,8 +1555,15 @@ fn run() -> Result<()> {
         fs::set_permissions(&frozen, permissions)?;
     }
     if arches.contains(&Arch::X86_64) && (matches!(selected_case,Some(ImageCase::Cxx|ImageCase::MesaNvidia)) || (selected_case.is_none() && action == "test")) {
-        checked(Command::new("python3").arg(source.join("toolchains/cxx/native-inputs.py"))
-            .arg(inputs.join("cxx-inputs")))?;
+        if let Some(selection) = &current_engine {
+            let (manifest, digest) = selection.rsplit_once('@').ok_or("current engine requires manifest@sha256")?;
+            if !Path::new(manifest).is_absolute() {return Err("current engine manifest must be absolute".into());}
+            checked(Command::new("python3").arg(source.join("toolchains/cxx/current/freeze.py"))
+                .arg(manifest).arg(digest).arg(inputs.join("cxx-inputs")))?;
+        } else {
+            checked(Command::new("python3").arg(source.join("toolchains/cxx/native-inputs.py"))
+                .arg(inputs.join("cxx-inputs")))?;
+        }
     }
     if selected_case.is_some_and(ImageCase::is_browser) {
         if let Some((selection,store)) = &x86_candidate {

@@ -36,7 +36,7 @@ if [[ -n "$runner_override" ]]; then
     if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == mind ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$image_case" == smp-runtime && "$action" == run ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$image_case" == cxx && "${ALUMINOS_MESA_BUILD:-}" == 1 && "$action" == run ]]; then :
+    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$image_case" == cxx && "$action" == run ]]; then :
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
@@ -114,7 +114,7 @@ run_one() {
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$browser_candidate" "$qemu_pinning" "$x86_smp_negative" "$jobs"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_DISPLAY_MODES ALUMINOS_BROWSER_FIXTURE ALUMINOS_SKIA_BUILD ALUMINOS_NAK_PROBE ALUMINOS_MESA_BUILD ALUMINOS_MESA_STOP ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS ALUMINOS_VFIO_ESP CLANG LLVM_AR ALUMINOS_LOCAL_DESKTOP ALUMINOS_X86_BROWSER_CANDIDATE ALUMINOS_X86_TRIAL_STORE ALUMINOS_LIMINE_ARCHIVE ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_INPUT ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_CURRENT_ENGINE ALUMINOS_DISPLAY_MODES ALUMINOS_BROWSER_FIXTURE ALUMINOS_SKIA_BUILD ALUMINOS_NAK_PROBE ALUMINOS_MESA_BUILD ALUMINOS_MESA_STOP ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS ALUMINOS_VFIO_ESP CLANG LLVM_AR ALUMINOS_LOCAL_DESKTOP ALUMINOS_X86_BROWSER_CANDIDATE ALUMINOS_X86_TRIAL_STORE ALUMINOS_LIMINE_ARCHIVE ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_INPUT ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument
@@ -141,7 +141,7 @@ if [[ "$2" == vfio || "$2" == vfio-setup ]]; then
 fi
 cargo_command=(cargo +nightly-2026-10-26)
 export RUST_BACKTRACE=1
-if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) && !( "$2" == run && "${5:-}" == smp-runtime && "$(hostname)" == spark-a862 ) && !( "$2" == run && "${5:-}" == cxx && "${ALUMINOS_MESA_BUILD:-}" == 1 && "$(hostname)" == spark-a862 ) ]]; then
+if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) && !( "$2" == run && "${5:-}" == smp-runtime && "$(hostname)" == spark-a862 ) && !( "$2" == run && "${5:-}" == cxx && "$(hostname)" == spark-a862 ) ]]; then
     [[ "$(uname -m)" == x86_64 && "$(hostname)" == lunarempire ]] || { echo 'x86 execution requires mind' >&2; exit 2; }
     export CARGO_HOME="$HOME/Projects/AluminOS-mind/target/cargo-home"
     unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH

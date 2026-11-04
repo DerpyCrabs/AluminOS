@@ -26,8 +26,8 @@ the missing ABI, not evidence that this mlibc already supports AluminOS.
 No libc implementation or target libc++ configuration is supplied in this entry.
 
 Ladybird evaluation source is
-`197c851802f23cf956800d8dfe5083e18a424490`. Read the corrected
-[port plan](../docs/ladybird-port-plan.md), porting-layer/design documents,
+`197c851802f23cf956800d8dfe5083e18a424490`. This is the historical evaluation pin. See the
+[current migration](../toolchains/cxx/current/README.md), porting-layer/design documents,
 runner policy and ADR 0009. Follow the upstream two-stage host-tools/cross-build
 example in `Meta/Lagom/BuildFuzzers.sh` and `Meta/Lagom/CMakeLists.txt`.
 Do not fetch/build the full vcpkg/browser closure before the ABI exists. The

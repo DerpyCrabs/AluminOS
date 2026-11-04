@@ -156,9 +156,9 @@ mod browser_route;
 mod browser_http_admission;
 #[cfg(any(feature = "test-browser", feature = "test-smp-memory"))]
 mod native_surfaces;
-#[cfg(any(feature = "test-browser",feature="test-mesa"))]
+#[cfg(any(feature = "test-browser",feature="test-cxx-threads"))]
 mod personality_threads;
-#[cfg(any(feature="test-browser",feature="test-mesa"))]
+#[cfg(any(feature="test-browser",feature="test-cxx-threads"))]
 mod thread_affinity;
 mod local_lock;
 #[cfg(feature="test-browser-smp")]
