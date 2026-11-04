@@ -31,7 +31,7 @@ static bool composite_qualification(VkDevice device, VkQueue queue, VkCommandPoo
        aluminos_nvk_compositor_record(device, cmd, compositor, draws, 4) != VK_SUCCESS) goto finish;
    VkBufferImageCopy copy = { .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
       .imageExtent = {32, 24, 1} };
-   vk->CmdCopyImageToBuffer(cmd, compositor->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
+   vk->CmdCopyImageToBuffer(cmd, compositor->target.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
    VkMemoryBarrier host = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
    vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,

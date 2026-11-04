@@ -20,18 +20,19 @@ unsafe extern "C" {
     fn aluminos_nvk_scene_import(scene:*mut c_void,image:*const PublishedGpuImage,out:*mut *mut c_void)->i32;
     fn aluminos_nvk_scene_create(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo,out:*mut *mut c_void)->i32;
     fn aluminos_nvk_scene_destroy(scene:*mut c_void);
-    fn aluminos_nvk_scene_begin(scene:*mut c_void)->i32;
+    fn aluminos_nvk_scene_begin_output(scene:*mut c_void,index:u32)->i32;
+    fn aluminos_nvk_scene_render_ready(scene:*mut c_void)->i32;
     fn aluminos_nvk_scene_surface(scene:*mut c_void,width:u32,height:u32,format:u32,out:*mut *mut c_void)->i32;
     fn aluminos_nvk_scene_release(scene:*mut c_void,surface:*mut c_void)->i32;
     fn aluminos_nvk_scene_upload(scene:*mut c_void,surface:*mut c_void,pixels:*const u8,bytes:usize,stride:usize,copied:*mut u64)->i32;
     fn aluminos_nvk_scene_submit(scene:*mut c_void,draws:*const Draw,count:u32)->i32;
-    fn aluminos_nvk_scene_poll(scene:*mut c_void,stamp:*mut u64)->i32;
+    fn aluminos_nvk_scene_poll_output(scene:*mut c_void,index:u32,stamp:*mut u64)->i32;
 }
 fn check(status:i32)->Result<(),i32> {if status==0 {Ok(())}else{Err(status)}}
 struct Texture {native:NonNull<c_void>,width:u32,height:u32,format:PixelFormat,publication:Option<ImagePublication>}
 struct ImportedImage { native:NonNull<c_void>, retirement:GpuImageRetirement }
 pub(crate) struct SceneRenderer<'a> {
-    native:NonNull<c_void>,width:u32,height:u32,textures:BTreeMap<DrawId,Texture>,draws:Vec<Draw>,failed:bool,pending:Option<Presented>,
+    native:NonNull<c_void>,width:u32,height:u32,textures:BTreeMap<DrawId,Texture>,draws:Vec<Draw>,failed:bool,pending:Vec<Option<Presented>>,extents:Vec<(u32,u32)>,
     gpu_domain:GpuImageDomain,gpu_images:BTreeMap<u64,ImportedImage>,
     _owner:PhantomData<&'a mut RetainedDisplay>,
 }
@@ -40,6 +41,11 @@ pub(crate) struct Presented {pub stamp:u64,pub uploaded:u64,pub textures:usize,p
 impl<'a> SceneRenderer<'a> {
     pub(crate) fn new(gpu:&'a mut RetainedDisplay)->Result<Self,i32> {
         let mode=gpu.render_scanout_surface().map_err(status)?;
+        let mut extents=Vec::new();let mut pending=Vec::new();
+        for index in 0..gpu.render_output_count() {
+            let mode=gpu.render_output_surface(index).map_err(status)?;
+            extents.push((mode.width,mode.height));pending.push(None);
+        }
         let info=gpu.render_info().map_err(status)?;
         let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output};
         let mut native=core::ptr::null_mut();
@@ -47,13 +53,13 @@ impl<'a> SceneRenderer<'a> {
         // lifetime prevents any Rust access or movement of that owner meanwhile.
         check(unsafe {aluminos_nvk_scene_create((gpu as *mut RetainedDisplay).cast(),&ops,&info,&mut native)})?;
         Ok(Self {native:NonNull::new(native).ok_or(-3)?,width:mode.width,height:mode.height,
-            textures:BTreeMap::new(),draws:Vec::new(),failed:false,pending:None,gpu_domain:GpuImageDomain::default(),gpu_images:BTreeMap::new(),_owner:PhantomData})
+            textures:BTreeMap::new(),draws:Vec::new(),failed:false,pending,extents,gpu_domain:GpuImageDomain::default(),gpu_images:BTreeMap::new(),_owner:PhantomData})
     }
     /// Caller retains producer ownership on every error, including NOT_READY.
     /// On success the C session owns it until all scene leases and GPU work retire.
     /// SAFETY: image/callbacks obey the same-device lifetime contract above.
     pub(crate) unsafe fn import_gpu_image(&mut self,image:&PublishedGpuImage)->Result<GpuImage,i32> {
-        if self.failed || self.pending.is_some() {return Err(-13);}
+        if self.failed || !self.render_ready()? {return Err(-13);}
         let format=match image.format {37=>PixelFormat::Rgba8Premultiplied,44=>PixelFormat::Bgra8Premultiplied,_=>return Err(-11)};
         // Allocate publication metadata before transferring producer ownership.
         let (publication,retirement)=self.gpu_domain.publish(image.width,image.height,format).map_err(|_|-1)?;
@@ -67,7 +73,7 @@ impl<'a> SceneRenderer<'a> {
     /// with a bounded pool must be able to reclaim a slot before drawing again.
     /// All foreign destructors remain confined to the GPU task, after retirement.
     pub(crate) fn collect_gpu_images(&mut self)->Result<usize,i32> {
-        if self.failed || self.pending.is_some() {return Err(-13);}
+        if self.failed || !self.render_ready()? {return Err(-13);}
         // Keep offscreen publications cached. A window moving out and back in
         // still owns its texture; only removed/replaced leaves retire resources.
         // No submitted frame remains here. Weak leases cannot run foreign
@@ -82,32 +88,38 @@ impl<'a> SceneRenderer<'a> {
         Ok(gpu_retired_count)
     }
     pub(crate) fn extent(&self)->(u32,u32) {(self.width,self.height)}
-    /// Submit one GPU frame. Poll retires execution, publishes its flip, then
-    /// observes scanout retirement; no per-operation CPU completion wait.
-    pub(crate) fn submit(&mut self,scene:&Composition)->Result<(),i32> {
+    pub(crate) fn output_extents(&self)->&[(u32,u32)] {&self.extents}
+    pub(crate) fn render_ready(&mut self)->Result<bool,i32> {
         if self.failed {return Err(-4);}
-        if self.pending.is_some() {return Err(-13);}
-        if scene.extent() != self.extent() {return Err(-13);}
-        // Reject foreign/stale publications before recording or retiring any
-        // resources; caller admission mistakes do not poison the device session.
+        match unsafe {aluminos_nvk_scene_render_ready(self.native.as_ptr())} {
+            0=>Ok(true),1=>Ok(false),error=>{self.failed=true;Err(error)},
+        }
+    }
+    pub(crate) fn submit(&mut self,scene:&Composition)->Result<(),i32> {self.submit_output(0,scene)}
+    /// One output frame; GPU readers retire before another frame can record,
+    /// but display retirement remains independent for every output.
+    pub(crate) fn submit_output(&mut self,index:usize,scene:&Composition)->Result<(),i32> {
+        if self.failed {return Err(-4);}
+        if self.extents.get(index)!=Some(&scene.extent()) || self.pending[index].is_some() {return Err(-13);}
+        if !self.render_ready()? {return Err(1);}
         for draw in scene.draws() {
             if let Source::GpuImage {image,..}=draw.source {
                 if !self.gpu_domain.owns(image) || !self.gpu_images.contains_key(&image.serial()) {return Err(-13);}
             }
         }
-        match self.present_inner(scene) {
-            Ok(result)=>{self.pending=Some(result);Ok(())},
+        match self.present_inner(index,scene) {
+            Ok(result)=>{self.pending[index]=Some(result);Ok(())},
             Err(error)=>{self.failed=true;Err(error)},
         }
     }
-    pub(crate) fn poll(&mut self)->Result<Option<Presented>,i32> {
+    pub(crate) fn poll(&mut self)->Result<Option<Presented>,i32> {self.poll_output(0)}
+    pub(crate) fn poll_output(&mut self,index:usize)->Result<Option<Presented>,i32> {
         if self.failed {return Err(-4);}
-        if self.pending.is_none() {return Err(-13);}
+        if self.pending.get(index).is_none_or(|p|p.is_none()) {return Err(-13);}
         let mut stamp=0;
-        match unsafe {aluminos_nvk_scene_poll(self.native.as_ptr(),&mut stamp)} {
-            0=>{let mut result=self.pending.take().unwrap();result.stamp=stamp;Ok(Some(result))},
-            1=>Ok(None),
-            error=>{self.failed=true;Err(error)},
+        match unsafe {aluminos_nvk_scene_poll_output(self.native.as_ptr(),index as u32,&mut stamp)} {
+            0=>{let mut result=self.pending[index].take().unwrap();result.stamp=stamp;Ok(Some(result))},
+            1=>Ok(None),error=>{self.failed=true;Err(error)},
         }
     }
     // Qualification convenience only. Production executor must yield between
@@ -116,7 +128,7 @@ impl<'a> SceneRenderer<'a> {
         self.submit(scene)?;
         loop {if let Some(result)=self.poll()? {return Ok(result);} core::hint::spin_loop();}
     }
-    fn present_inner(&mut self,scene:&Composition)->Result<Presented,i32> {
+    fn present_inner(&mut self,index:usize,scene:&Composition)->Result<Presented,i32> {
         self.collect_gpu_images()?;
         let mut retired=Vec::new();
         for (&id,t) in &self.textures {
@@ -141,7 +153,7 @@ impl<'a> SceneRenderer<'a> {
                 }
             }
         }
-        check(unsafe {aluminos_nvk_scene_begin(self.native.as_ptr())})?;
+        check(unsafe {aluminos_nvk_scene_begin_output(self.native.as_ptr(),index as u32)})?;
         let mut uploaded=0;
         for draw in source {
             let r=draw.destination;
@@ -191,8 +203,55 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         assert_eq!(unsafe {aluminos_skia_qualify(renderer.native.as_ptr(),(&mut renderer as *mut SceneRenderer<'_>).cast(),qualify_gpu_publication)},0,"Skia retained GPU rendering");
         drop(renderer);
     }
+    qualify_outputs(gpu);
     qualify_frames(gpu);
     benchmark::run(gpu);
+}
+
+#[cfg(feature="test-mesa-nvidia")]
+fn qualify_outputs(gpu:&mut RetainedDisplay) {
+    use aluminos_scene::{Color,Content,Frame,Node,Point,Rect,Scene};
+    unsafe extern "C" {fn aluminos_nvk_scene_readback_output(scene:*mut c_void,index:u32,out:*mut u8,bytes:usize,stride:usize)->i32;}
+    let mut renderer=SceneRenderer::new(gpu).expect("multi-output compositor");
+    let extents=renderer.output_extents().to_vec();let count=extents.len();
+    let mut x=0;let mut viewports=Vec::new();
+    for &(width,height) in &extents {viewports.push(Rect{x,y:0,width,height});x+=width as i32;}
+    let mut scene=Scene::new();
+    scene.insert(None,Node{content:Content::Solid{width:x as u32,height:extents.iter().map(|m|m.1).max().unwrap(),color:Color::rgba(16,32,48,255)},..Node::group()}).unwrap();
+    let mut image=Frame::new(32,32,128).unwrap();
+    for pixel in image.bytes_mut().chunks_exact_mut(4) {pixel.copy_from_slice(&[200,80,40,255]);}
+    let image_x=extents[0].0 as i32-16;
+    scene.insert(None,Node{position:Point{x:image_x,y:20},content:Content::Image(image.freeze().unwrap()),clip:None}).unwrap();
+    let packets:Vec<_>=viewports.iter().map(|r|scene.capture_viewport(*r).unwrap()).collect();
+    let mut uploaded=0;let mut overlaps=0;
+    for _ in 0..12 {
+        for (index,packet) in packets.iter().enumerate() {
+            while !renderer.render_ready().unwrap() {core::hint::spin_loop();}
+            renderer.submit_output(index,packet).expect("independent output submit");
+        }
+        let last=count-1;
+        loop {if let Some(result)=renderer.poll_output(last).unwrap() {uploaded+=result.uploaded;break;}}
+        if count>1 {
+            assert!(renderer.pending[..last].iter().all(Option::is_some));
+            renderer.submit_output(last,&packets[last]).expect("reacquire before peer retirement");
+            loop {if let Some(result)=renderer.poll_output(last).unwrap() {uploaded+=result.uploaded;break;}}
+            overlaps+=1;
+        }
+        for index in 0..last {loop {if let Some(result)=renderer.poll_output(index).unwrap() {uploaded+=result.uploaded;break;}}}
+    }
+    assert_eq!(uploaded,4096,"one shared texture upload across outputs");
+    for (index,viewport) in viewports.iter().enumerate() {
+        let (w,h)=extents[index];let mut pixels=alloc::vec![0u8;w as usize*h as usize*4];
+        check(unsafe {aluminos_nvk_scene_readback_output(renderer.native.as_ptr(),index as u32,pixels.as_mut_ptr(),pixels.len(),w as usize*4)}).expect("per-output composed pixels");
+        for y in 0..h {for x in 0..w {
+            let global=i64::from(viewport.x)+i64::from(x);
+            let expected=if global>=i64::from(image_x)&&global<i64::from(image_x)+32&&(20..52).contains(&y) {[40,80,200,255]}else{[48,32,16,255]};
+            let at=(y as usize*w as usize+x as usize)*4;
+            assert_eq!(&pixels[at..at+4],&expected,"output={index} x={x} y={y}");
+        }}
+    }
+    drop(renderer);
+    crate::cxx_guest::output(alloc::format!("AluminOS: MESA desktop-outputs count={count} rounds=12 overlap={overlaps} upload-bytes={uploaded} textures=shared pixels=verified\n").as_bytes());
 }
 
 #[cfg(feature="test-skia-nvidia")]
@@ -215,7 +274,7 @@ unsafe extern "C" fn qualify_gpu_publication(owner:*mut c_void,source:*const Pub
     let mut foreign_scene=Scene::new();
     foreign_scene.insert(None,Node{content:Content::GpuImage(foreign),..Node::group()}).unwrap();
     assert_eq!(renderer.submit(&foreign_scene.capture_composition(width,height).unwrap()),Err(-13));
-    assert!(!renderer.failed && renderer.pending.is_none(),"foreign publication must not poison the renderer");
+    assert!(!renderer.failed && renderer.pending.iter().all(Option::is_none),"foreign publication must not poison the renderer");
     let mut pixels=alloc::vec![0u32;width as usize*height as usize];
     unsafe extern "C" {fn aluminos_nvk_scene_readback(scene:*mut c_void,out:*mut u8,bytes:usize,stride:usize)->i32;}
     for frame in 0..3 {
@@ -382,7 +441,7 @@ impl OwnedRenderer {
     pub(crate) fn capture_scanout(&mut self)->Result<(u32,u32,Vec<u8>),i32> {
         unsafe extern "C" {fn aluminos_nvk_scene_readback(scene:*mut c_void,out:*mut u8,bytes:usize,stride:usize)->i32;}
         let renderer=self.renderer.as_ref().ok_or(-13)?;
-        if renderer.pending.is_some() || renderer.failed {return Err(-13);}
+        if renderer.pending.iter().any(Option::is_some) || renderer.failed {return Err(-13);}
         let (width,height)=(renderer.width,renderer.height);
         let stride=(width as usize).checked_mul(4).ok_or(-13)?;
         let mut observed=alloc::vec![0u8;stride.checked_mul(height as usize).ok_or(-13)?];

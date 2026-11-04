@@ -769,6 +769,13 @@ def validate_mesa_result(code, serial):
         if not lines.index(frontend[i]) < index < lines.index(renders[i]):
             raise RuntimeError('Vulkan texture/device lifetime order mismatch')
     validate_vulkan_outputs(serial)
+    multi = [line for line in lines if line.startswith('AluminOS: MESA desktop-outputs ')]
+    if len(multi)!=1:
+        raise RuntimeError('Missing multi-output compositor verification')
+    match=re.fullmatch(r'AluminOS: MESA desktop-outputs count=([1-4]) rounds=12 overlap=(0|12) upload-bytes=4096 textures=shared pixels=verified',multi[0])
+    if not match or int(match[2])!=(12 if int(match[1])>1 else 0) or f'AluminOS: MESA Vulkan outputs={match[1]} generation=0 readback=each-scanout verified=1' not in lines:
+        raise RuntimeError('Invalid multi-output compositor verification')
+
     presentations = [line for line in lines if line.startswith('AluminOS: MESA Vulkan present ')]
     if len(presentations) != 2:
         raise RuntimeError('Missing Vulkan scanout presentations')

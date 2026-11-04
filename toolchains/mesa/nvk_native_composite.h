@@ -2,18 +2,22 @@
 #ifndef ALUMINOS_NVK_NATIVE_COMPOSITE_H
 #define ALUMINOS_NVK_NATIVE_COMPOSITE_H
 #include "nvk_native_texture.h"
-struct aluminos_nvk_compositor {
+struct aluminos_nvk_target {
    VkImage image;
    VkImageView view;
    VkDeviceMemory image_memory;
-   VkRenderPass pass;
    VkFramebuffer framebuffer;
+   uint32_t width, height;
+};
+struct aluminos_nvk_compositor {
+   struct aluminos_nvk_target target;
+   VkRenderPass pass;
+   VkFormat format;
    VkShaderModule shaders[3];
    VkPipelineLayout layout;
    VkPipeline pipelines[2];
    VkDescriptorSetLayout set_layout;
    VkDescriptorPool descriptors;
-   uint32_t width, height;
 };
 struct aluminos_nvk_draw {
    uint32_t x, y, width, height;
@@ -31,4 +35,9 @@ VkResult aluminos_nvk_compositor_bind(VkDevice, struct aluminos_nvk_compositor *
 VkResult aluminos_nvk_compositor_unbind(VkDevice, struct aluminos_nvk_compositor *, VkDescriptorSet);
 VkResult aluminos_nvk_compositor_record(VkDevice, VkCommandBuffer,
    const struct aluminos_nvk_compositor *, const struct aluminos_nvk_draw *, uint32_t);
+VkResult aluminos_nvk_target_create(VkDevice, const VkPhysicalDeviceMemoryProperties *,
+   const struct aluminos_nvk_compositor *, uint32_t, uint32_t, struct aluminos_nvk_target *);
+void aluminos_nvk_target_destroy(VkDevice, struct aluminos_nvk_target *);
+VkResult aluminos_nvk_compositor_record_target(VkDevice, VkCommandBuffer,
+   const struct aluminos_nvk_compositor *, const struct aluminos_nvk_target *, const struct aluminos_nvk_draw *, uint32_t);
 #endif

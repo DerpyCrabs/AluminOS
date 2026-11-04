@@ -7,7 +7,7 @@ ROOT=Path(__file__).resolve().parents[2]
 class Timestamps(unittest.TestCase):
     def test_production_timestamp_conversion_and_poll(self):
         source=(ROOT/'toolchains/mesa/nvk_native_scene.c').read_text()
-        production=source[source.index('VkResult aluminos_nvk_scene_poll('):source.index('VkResult aluminos_nvk_scene_present(')]
+        production=source[source.index('VkResult aluminos_nvk_scene_render_ready('):source.index('VkResult aluminos_nvk_scene_present(')]
         fixture=(ROOT/'toolchains/mesa/fixtures/scene/timestamps.c').read_text().replace('/* PRODUCTION */',production)
         parent=ROOT/'target/gpu-timestamp-tests';parent.mkdir(exist_ok=True,parents=True)
         out=Path(tempfile.mkdtemp(dir=parent));(out/'test.c').write_text(fixture)

@@ -9,6 +9,12 @@
 #include <stdio.h>
 #include <string.h>
 
+struct scene_output {
+   struct aluminos_nvk_target target;
+   struct aluminos_nvk_scanout scanout;
+   bool pending, timing_valid;
+   uint64_t gpu_render_ns, gpu_copy_ns;
+};
 struct aluminos_nvk_surface {
    struct aluminos_nvk_surface *next;
    struct aluminos_nvk_texture texture;
@@ -26,7 +32,8 @@ struct aluminos_nvk_scene {
    VkPhysicalDeviceMemoryProperties heaps;
    struct aluminos_nvk_compositor compositor;
    struct aluminos_nvk_surface *surfaces;
-   struct aluminos_nvk_scanout scanout;
+   struct scene_output *outputs;
+   uint32_t output_count, current_output, completed_output;
    VkCommandPool pool;
    VkCommandBuffer cmd;
    VkFence fence;
@@ -39,6 +46,10 @@ struct aluminos_nvk_scene {
    uint32_t draw_capacity;
    bool recording, pending, rendering, failed;
 };
+static struct aluminos_nvk_target *target(struct aluminos_nvk_scene *s)
+{
+   return s->current_output ? &s->outputs[s->current_output].target : &s->compositor.target;
+}
 #define VK(s) (&nvk_device_from_handle((s)->device)->vk.dispatch_table)
 
 VkResult aluminos_nvk_scene_budget(struct aluminos_nvk_scene *s, uint64_t *total, uint64_t *available)
@@ -58,9 +69,9 @@ static void destroy_surface(struct aluminos_nvk_scene *s, struct aluminos_nvk_su
 void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
 {
    if (!s) return;
-   if (s->pending && !s->failed) {
+   if (!s->failed) for (uint32_t i=0;i<s->output_count;i++) if (s->outputs[i].pending) {
       uint64_t stamp;
-      while (aluminos_nvk_scene_poll(s, &stamp) == VK_NOT_READY) { }
+      while (aluminos_nvk_scene_poll_output(s, i, &stamp) == VK_NOT_READY) { }
    }
    if (s->device) {
       /* Pending execution was retired above; failed native execution quarantines
@@ -68,7 +79,10 @@ void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
       if (s->pool) VK(s)->DestroyCommandPool(s->device, s->pool, NULL);
       if (s->fence) VK(s)->DestroyFence(s->device, s->fence, NULL);
       if (s->timestamps) VK(s)->DestroyQueryPool(s->device, s->timestamps, NULL);
-      aluminos_nvk_present_release(s->device, &s->scanout);
+      for (uint32_t i=0;i<s->output_count;i++) {
+         aluminos_nvk_present_release(s->device,&s->outputs[i].scanout);
+         if (i) aluminos_nvk_target_destroy(s->device,&s->outputs[i].target);
+      }
       while (s->surfaces) {
          struct aluminos_nvk_surface *surface = s->surfaces;
          s->surfaces = surface->next;
@@ -80,7 +94,7 @@ void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
    }
    if (s->instance) nvk_DestroyInstance(s->instance, NULL);
    if (s->owner) aluminos_nvk_owner_destroy(s->owner);
-   free(s->draws); free(s);
+   free(s->outputs); free(s->draws); free(s);
 }
 
 VkResult aluminos_nvk_scene_create(void *borrowed, const struct aluminos_nvk_memory_ops *ops,
@@ -128,6 +142,18 @@ VkResult aluminos_nvk_scene_create(void *borrowed, const struct aluminos_nvk_mem
    /* Descriptor allocation limit is a resource admission policy, not a window
     * or monitor identity. Exhaustion is reported and never silently drops UI. */
    CHECK(aluminos_nvk_compositor_create(s->device, &s->heaps, mode.width, mode.height, mode.format, 4096, &s->compositor));
+   uint32_t outputs=0;
+   CHECK(aluminos_nvk_output_count(nvk_device_from_handle(s->device)->nvkmd,&outputs));
+   if (!outputs || outputs>4) {result=VK_ERROR_INITIALIZATION_FAILED;goto fail;}
+   s->outputs=calloc(outputs,sizeof(*s->outputs));
+   if (!s->outputs) {result=VK_ERROR_OUT_OF_HOST_MEMORY;goto fail;}
+   s->output_count=outputs;
+   for (uint32_t i=1;i<outputs;i++) {
+      struct aluminos_nvk_scanout_info other;
+      CHECK(aluminos_nvk_present_output_info(s->device,i,&other));
+      if (other.format!=mode.format) {result=VK_ERROR_FORMAT_NOT_SUPPORTED;goto fail;}
+      CHECK(aluminos_nvk_target_create(s->device,&s->heaps,&s->compositor,other.width,other.height,&s->outputs[i].target));
+   }
    VkCommandPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
       .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = 0 };
    CHECK(VK(s)->CreateCommandPool(s->device, &pool, NULL, &s->pool));
@@ -153,10 +179,18 @@ fail:
 
 VkResult aluminos_nvk_scene_begin(struct aluminos_nvk_scene *s)
 {
-   if (s->failed || s->recording || s->pending) return VK_ERROR_DEVICE_LOST;
-   aluminos_nvk_present_release(s->device, &s->scanout);
+   return aluminos_nvk_scene_begin_output(s,0);
+}
+VkResult aluminos_nvk_scene_begin_output(struct aluminos_nvk_scene *s, uint32_t index)
+{
+   if (s->failed || s->recording || index>=s->output_count) return VK_ERROR_UNKNOWN;
+   VkResult ready=aluminos_nvk_scene_render_ready(s);
+   if (ready!=VK_SUCCESS) return ready;
+   if (s->outputs[index].pending) return VK_NOT_READY;
+   s->current_output=index;
+   aluminos_nvk_present_release(s->device, &s->outputs[s->current_output].scanout);
    VkResult result = VK(s)->ResetCommandBuffer(s->cmd, 0);
-   if (result == VK_SUCCESS) result = aluminos_nvk_present_acquire(s->device, &s->scanout);
+   if (result == VK_SUCCESS) result = aluminos_nvk_present_output_acquire(s->device, s->current_output, &s->outputs[s->current_output].scanout);
    VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
    if (result == VK_SUCCESS) result = VK(s)->BeginCommandBuffer(s->cmd, &begin);
@@ -289,12 +323,12 @@ VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene *s,
          .texture = d->surface ? d->surface->set : VK_NULL_HANDLE };
       memcpy(s->draws[i].color, d->color, sizeof(d->color));
    }
-   CHECK(aluminos_nvk_compositor_record(s->device, s->cmd, &s->compositor, s->draws, count));
+   CHECK(aluminos_nvk_compositor_record_target(s->device, s->cmd, &s->compositor, target(s), s->draws, count));
    if (s->timestamps) VK(s)->CmdWriteTimestamp(s->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->timestamps, 1);
-   VkBufferImageCopy copy = { .bufferRowLength = s->scanout.info.pitch / 4,
+   VkBufferImageCopy copy = { .bufferRowLength = s->outputs[s->current_output].scanout.info.pitch / 4,
       .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-      .imageExtent = {s->compositor.width, s->compositor.height, 1} };
-   VK(s)->CmdCopyImageToBuffer(s->cmd, s->compositor.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->scanout.buffer, 1, &copy);
+      .imageExtent = {target(s)->width, target(s)->height, 1} };
+   VK(s)->CmdCopyImageToBuffer(s->cmd, target(s)->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->outputs[s->current_output].scanout.buffer, 1, &copy);
    VkMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT };
    VK(s)->CmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -304,7 +338,7 @@ VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene *s,
    CHECK(VK(s)->ResetFences(s->device, 1, &s->fence));
    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &s->cmd };
    CHECK(VK(s)->QueueSubmit(s->queue, 1, &submit, s->fence));
-   s->recording = false; s->pending = true; s->rendering = true;
+   s->recording = false; s->pending = true; s->rendering = true; s->outputs[s->current_output].pending=true;
    return VK_SUCCESS;
 fail:
    s->failed = true;
@@ -312,9 +346,10 @@ fail:
 #undef CHECK
 }
 
-VkResult aluminos_nvk_scene_poll(struct aluminos_nvk_scene *s, uint64_t *stamp)
+VkResult aluminos_nvk_scene_render_ready(struct aluminos_nvk_scene *s)
 {
-   if (s->failed || !s->pending) return VK_ERROR_DEVICE_LOST;
+   if (s->failed) return VK_ERROR_DEVICE_LOST;
+   if (s->recording) return VK_NOT_READY;
    if (s->rendering) {
       VkResult result = VK(s)->GetFenceStatus(s->device, s->fence);
       if (result == VK_NOT_READY) return result;
@@ -332,20 +367,37 @@ VkResult aluminos_nvk_scene_poll(struct aluminos_nvk_scene *s, uint64_t *stamp)
             else s->timing_valid = true;
          }
       }
-      if (result == VK_SUCCESS) result = aluminos_nvk_present_begin(s->device, &s->scanout);
+      if (result == VK_SUCCESS) result = aluminos_nvk_present_begin(s->device, &s->outputs[s->current_output].scanout);
       if (result != VK_SUCCESS) {s->failed = true; return result;}
-      s->rendering = false;
+      s->outputs[s->current_output].timing_valid=s->timing_valid;
+      s->outputs[s->current_output].gpu_render_ns=s->gpu_render_ns;
+      s->outputs[s->current_output].gpu_copy_ns=s->gpu_copy_ns;
+      s->rendering = false;s->pending=false;
    }
-   VkResult result = aluminos_nvk_present_poll(s->device, &s->scanout, stamp);
-   if (result == VK_SUCCESS) s->pending = false;
+   return VK_SUCCESS;
+}
+VkResult aluminos_nvk_scene_poll(struct aluminos_nvk_scene *s, uint64_t *stamp)
+{
+   return aluminos_nvk_scene_poll_output(s,0,stamp);
+}
+VkResult aluminos_nvk_scene_poll_output(struct aluminos_nvk_scene *s, uint32_t index, uint64_t *stamp)
+{
+   if (s->failed || index>=s->output_count || !s->outputs[index].pending) return VK_ERROR_UNKNOWN;
+   if (s->rendering && s->current_output==index) {
+      VkResult result=aluminos_nvk_scene_render_ready(s);
+      if (result!=VK_SUCCESS) return result;
+   }
+   VkResult result = aluminos_nvk_present_poll(s->device, &s->outputs[index].scanout, stamp);
+   if (result == VK_SUCCESS) {s->outputs[index].pending=false;s->completed_output=index;}
    else if (result != VK_NOT_READY) s->failed = true;
    return result;
 }
 VkResult aluminos_nvk_scene_gpu_times(struct aluminos_nvk_scene *s, uint64_t *render, uint64_t *copy)
 {
    if (!s || !render || !copy || s->failed) return VK_ERROR_UNKNOWN;
-   if (!s->timing_valid || s->pending || s->recording) return VK_NOT_READY;
-   *render = s->gpu_render_ns; *copy = s->gpu_copy_ns;
+   const struct scene_output *output=&s->outputs[s->completed_output];
+   if (!output->timing_valid || output->pending || s->recording) return VK_NOT_READY;
+   *render = output->gpu_render_ns; *copy = output->gpu_copy_ns;
    return VK_SUCCESS;
 }
 
@@ -368,15 +420,15 @@ VkResult aluminos_nvk_scene_pending_submission(struct aluminos_nvk_scene *s, uin
  * composition never maps or reads back final pixels. */
 VkResult aluminos_nvk_scene_readback(struct aluminos_nvk_scene *s, void *out, size_t bytes, size_t stride)
 {
-   if (s->recording || s->pending || s->failed || !s->scanout.buffer || !out || stride < s->compositor.width * 4 ||
-       stride > SIZE_MAX / s->compositor.height || bytes < stride * s->compositor.height) return VK_ERROR_UNKNOWN;
+   if (s->recording || s->pending || s->outputs[s->current_output].pending || s->failed || !s->outputs[s->current_output].scanout.buffer || !out || stride < target(s)->width * 4 ||
+       stride > SIZE_MAX / target(s)->height || bytes < stride * target(s)->height) return VK_ERROR_UNKNOWN;
    VkBuffer buffer = VK_NULL_HANDLE;
    VkDeviceMemory memory = VK_NULL_HANDLE;
    void *mapped = NULL;
    VkResult result;
 #define CHECK(call) do { result = (call); if (result != VK_SUCCESS) goto finish; } while (0)
    VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-      .size = s->scanout.info.size, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+      .size = s->outputs[s->current_output].scanout.info.size, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
    CHECK(VK(s)->CreateBuffer(s->device, &info, NULL, &buffer));
    VkMemoryRequirements requirements;
    VK(s)->GetBufferMemoryRequirements(s->device, buffer, &requirements);
@@ -400,7 +452,7 @@ VkResult aluminos_nvk_scene_readback(struct aluminos_nvk_scene *s, void *out, si
    VK(s)->CmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
       0, 1, &barrier, 0, NULL, 0, NULL);
    VkBufferCopy copy = {.size = info.size};
-   VK(s)->CmdCopyBuffer(s->cmd, s->scanout.buffer, buffer, 1, &copy);
+   VK(s)->CmdCopyBuffer(s->cmd, s->outputs[s->current_output].scanout.buffer, buffer, 1, &copy);
    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
    VK(s)->CmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
       0, 1, &barrier, 0, NULL, 0, NULL);
@@ -409,8 +461,8 @@ VkResult aluminos_nvk_scene_readback(struct aluminos_nvk_scene *s, void *out, si
    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &s->cmd };
    CHECK(VK(s)->QueueSubmit(s->queue, 1, &submit, s->fence));
    CHECK(VK(s)->WaitForFences(s->device, 1, &s->fence, VK_TRUE, 2000000000ull));
-   for (uint32_t y = 0; y < s->compositor.height; y++)
-      memcpy((char *)out + y * stride, (char *)mapped + y * s->scanout.info.pitch, s->compositor.width * 4);
+   for (uint32_t y = 0; y < target(s)->height; y++)
+      memcpy((char *)out + y * stride, (char *)mapped + y * s->outputs[s->current_output].scanout.info.pitch, target(s)->width * 4);
 finish:
    if (result != VK_SUCCESS) s->failed = true;
    if (mapped) VK(s)->UnmapMemory(s->device, memory);
@@ -418,6 +470,14 @@ finish:
    if (memory) VK(s)->FreeMemory(s->device, memory, NULL);
    return result;
 #undef CHECK
+}
+
+VkResult aluminos_nvk_scene_readback_output(struct aluminos_nvk_scene *s, uint32_t index, void *out, size_t bytes, size_t stride)
+{
+   if (index>=s->output_count || s->rendering || s->recording) return VK_ERROR_UNKNOWN;
+   uint32_t previous=s->current_output;s->current_output=index;
+   VkResult result=aluminos_nvk_scene_readback(s,out,bytes,stride);
+   s->current_output=previous;return result;
 }
 
 VkResult aluminos_nvk_scene_skia_context(struct aluminos_nvk_scene *s, struct aluminos_skia_context *out)
@@ -430,7 +490,7 @@ VkResult aluminos_nvk_scene_skia_context(struct aluminos_nvk_scene *s, struct al
    if(result!=VK_SUCCESS || count!=1) return VK_ERROR_INITIALIZATION_FAILED;
    *out=(struct aluminos_skia_context){s->instance,physical,s->device,s->queue,aluminos_nvk_instance_proc,
       (PFN_vkGetDeviceProcAddr)nvk_GetInstanceProcAddr(s->instance,"vkGetDeviceProcAddr")};
-   out->width=s->compositor.width;out->height=s->compositor.height;
+   out->width=target(s)->width;out->height=target(s)->height;
    struct aluminos_nvk_scanout_info mode;
    if (aluminos_nvk_present_info(s->device,&mode)!=VK_SUCCESS) return VK_ERROR_INITIALIZATION_FAILED;
    out->format=mode.format;

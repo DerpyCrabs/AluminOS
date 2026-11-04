@@ -19,6 +19,47 @@ static VkResult allocate_for(struct vk_device_dispatch_table *vk, VkDevice devic
 }
 
 
+void aluminos_nvk_target_destroy(VkDevice device, struct aluminos_nvk_target *t)
+{
+   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   if (t->framebuffer) vk->DestroyFramebuffer(device,t->framebuffer,NULL);
+   if (t->view) vk->DestroyImageView(device,t->view,NULL);
+   if (t->image) vk->DestroyImage(device,t->image,NULL);
+   if (t->image_memory) vk->FreeMemory(device,t->image_memory,NULL);
+   memset(t,0,sizeof(*t));
+}
+VkResult aluminos_nvk_target_create(VkDevice device, const VkPhysicalDeviceMemoryProperties *heaps,
+   const struct aluminos_nvk_compositor *c, uint32_t width, uint32_t height, struct aluminos_nvk_target *out)
+{
+   if (!width || !height || width > 8192 || height > 8192 || !c->pass) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
+   struct aluminos_nvk_target t = {.width=width,.height=height};
+   VkFormat format=c->format;VkResult result;
+#define CHECK(call) do { result = (call); if (result != VK_SUCCESS) goto fail; } while (0)
+   VkImageCreateInfo image_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D, .format = format,
+      .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
+   CHECK(vk->CreateImage(device, &image_info, NULL, &t.image));
+   VkMemoryRequirements requirements;
+   vk->GetImageMemoryRequirements(device, t.image, &requirements);
+   CHECK(allocate_for(vk, device, heaps, &requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &t.image_memory));
+   CHECK(vk->BindImageMemory(device, t.image, t.image_memory, 0));
+   VkImageViewCreateInfo view_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = t.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = image_info.format,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+   CHECK(vk->CreateImageView(device, &view_info, NULL, &t.view));
+   VkFramebufferCreateInfo framebuffer_info = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+      .renderPass = c->pass, .attachmentCount = 1, .pAttachments = &t.view, .width = width, .height = height, .layers = 1 };
+   CHECK(vk->CreateFramebuffer(device, &framebuffer_info, NULL, &t.framebuffer));
+   *out=t;return VK_SUCCESS;
+fail:
+   aluminos_nvk_target_destroy(device,&t);return result;
+#undef CHECK
+}
+
 void aluminos_nvk_compositor_destroy(VkDevice device, struct aluminos_nvk_compositor *c)
 {
    struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
@@ -27,11 +68,8 @@ void aluminos_nvk_compositor_destroy(VkDevice device, struct aluminos_nvk_compos
    if (c->layout) vk->DestroyPipelineLayout(device, c->layout, NULL);
    if (c->set_layout) vk->DestroyDescriptorSetLayout(device, c->set_layout, NULL);
    for (unsigned i = 0; i < 3; i++) if (c->shaders[i]) vk->DestroyShaderModule(device, c->shaders[i], NULL);
-   if (c->framebuffer) vk->DestroyFramebuffer(device, c->framebuffer, NULL);
+   aluminos_nvk_target_destroy(device, &c->target);
    if (c->pass) vk->DestroyRenderPass(device, c->pass, NULL);
-   if (c->view) vk->DestroyImageView(device, c->view, NULL);
-   if (c->image) vk->DestroyImage(device, c->image, NULL);
-   if (c->image_memory) vk->FreeMemory(device, c->image_memory, NULL);
    memset(c, 0, sizeof(*c));
 }
 
@@ -41,7 +79,7 @@ VkResult aluminos_nvk_compositor_create(VkDevice device, const VkPhysicalDeviceM
    if (!width || !height || width > 8192 || height > 8192 || !textures ||
        (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_B8G8R8A8_UNORM)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
    struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
-   struct aluminos_nvk_compositor c = { .width = width, .height = height };
+   struct aluminos_nvk_compositor c = { .format = format };
    VkResult result;
 #define CHECK(call) do { result = (call); if (result != VK_SUCCESS) goto fail; } while (0)
    VkDescriptorSetLayoutBinding binding = { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
@@ -53,22 +91,7 @@ VkResult aluminos_nvk_compositor_create(VkDevice device, const VkPhysicalDeviceM
    VkDescriptorPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
       .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, .maxSets = textures, .poolSizeCount = 1, .pPoolSizes = &size };
    CHECK(vk->CreateDescriptorPool(device, &pool, NULL, &c.descriptors));
-   VkImageCreateInfo image_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-      .imageType = VK_IMAGE_TYPE_2D, .format = format,
-      .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
-      .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-      .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
-   CHECK(vk->CreateImage(device, &image_info, NULL, &c.image));
-   VkMemoryRequirements requirements;
-   vk->GetImageMemoryRequirements(device, c.image, &requirements);
-   CHECK(allocate_for(vk, device, heaps, &requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &c.image_memory));
-   CHECK(vk->BindImageMemory(device, c.image, c.image_memory, 0));
-   VkImageViewCreateInfo view_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-      .image = c.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = image_info.format,
-      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
-   CHECK(vk->CreateImageView(device, &view_info, NULL, &c.view));
-   VkAttachmentDescription attachment = { .format = image_info.format, .samples = VK_SAMPLE_COUNT_1_BIT,
+   VkAttachmentDescription attachment = { .format = format, .samples = VK_SAMPLE_COUNT_1_BIT,
       .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
       .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
       .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL };
@@ -87,9 +110,7 @@ VkResult aluminos_nvk_compositor_create(VkDevice device, const VkPhysicalDeviceM
       .attachmentCount = 1, .pAttachments = &attachment, .subpassCount = 1, .pSubpasses = &subpass,
       .dependencyCount = 2, .pDependencies = dependencies };
    CHECK(vk->CreateRenderPass(device, &pass_info, NULL, &c.pass));
-   VkFramebufferCreateInfo framebuffer_info = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-      .renderPass = c.pass, .attachmentCount = 1, .pAttachments = &c.view, .width = width, .height = height, .layers = 1 };
-   CHECK(vk->CreateFramebuffer(device, &framebuffer_info, NULL, &c.framebuffer));
+   CHECK(aluminos_nvk_target_create(device, heaps, &c, width, height, &c.target));
    VkShaderModuleCreateInfo shader = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = sizeof(composite_vert), .pCode = composite_vert };
    CHECK(vk->CreateShaderModule(device, &shader, NULL, &c.shaders[0]));
@@ -124,10 +145,13 @@ VkResult aluminos_nvk_compositor_create(VkDevice device, const VkPhysicalDeviceM
       VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT };
    VkPipelineColorBlendStateCreateInfo blend = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
       .attachmentCount = 1, .pAttachments = &blend_attachment };
+   const VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+   VkPipelineDynamicStateCreateInfo dynamic = {.sType=VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount=2,.pDynamicStates=states};
    VkGraphicsPipelineCreateInfo pipeline_info = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .stageCount = 2, .pStages = stages, .pVertexInputState = &vertices, .pInputAssemblyState = &assembly,
       .pViewportState = &viewport_info, .pRasterizationState = &raster, .pMultisampleState = &samples,
-      .pColorBlendState = &blend, .layout = c.layout, .renderPass = c.pass };
+      .pColorBlendState = &blend, .pDynamicState=&dynamic, .layout = c.layout, .renderPass = c.pass };
    CHECK(vk->CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &c.pipelines[0]));
    stages[1].module = c.shaders[2];
    CHECK(vk->CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &c.pipelines[1]));
@@ -164,11 +188,17 @@ VkResult aluminos_nvk_compositor_unbind(VkDevice device, struct aluminos_nvk_com
 VkResult aluminos_nvk_compositor_record(VkDevice device, VkCommandBuffer cmd,
    const struct aluminos_nvk_compositor *c, const struct aluminos_nvk_draw *draws, uint32_t count)
 {
+   return aluminos_nvk_compositor_record_target(device,cmd,c,&c->target,draws,count);
+}
+VkResult aluminos_nvk_compositor_record_target(VkDevice device, VkCommandBuffer cmd,
+   const struct aluminos_nvk_compositor *c, const struct aluminos_nvk_target *t,
+   const struct aluminos_nvk_draw *draws, uint32_t count)
+{
    if (count && !draws) return VK_ERROR_UNKNOWN;
    for (uint32_t i = 0; i < count; i++) {
       const struct aluminos_nvk_draw *d = &draws[i];
-      if (!d->width || !d->height || d->x >= c->width || d->y >= c->height ||
-          d->width > c->width - d->x || d->height > c->height - d->y) return VK_ERROR_UNKNOWN;
+      if (!d->width || !d->height || d->x >= t->width || d->y >= t->height ||
+          d->width > t->width - d->x || d->height > t->height - d->y) return VK_ERROR_UNKNOWN;
       if (d->texture) {
          if (d->source_width > 8192 || d->source_height > 8192 || d->source_x >= d->source_width || d->source_y >= d->source_height ||
              d->width > d->source_width - d->source_x || d->height > d->source_height - d->source_y)
@@ -181,14 +211,17 @@ VkResult aluminos_nvk_compositor_record(VkDevice device, VkCommandBuffer cmd,
    struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
    VkClearValue clear = { .color = { .float32 = {0, 0, 0, 0} } };
    VkRenderPassBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-      .renderPass = c->pass, .framebuffer = c->framebuffer, .renderArea = { .extent = {c->width, c->height} },
+      .renderPass = c->pass, .framebuffer = t->framebuffer, .renderArea = { .extent = {t->width, t->height} },
       .clearValueCount = 1, .pClearValues = &clear };
    vk->CmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+   VkViewport viewport={.width=t->width,.height=t->height,.minDepth=0,.maxDepth=1};
+   VkRect2D scissor={.extent={t->width,t->height}};
+   vk->CmdSetViewport(cmd,0,1,&viewport);vk->CmdSetScissor(cmd,0,1,&scissor);
    for (uint32_t i = 0; i < count; i++) {
       const struct aluminos_nvk_draw *d = &draws[i];
       struct { float rect[4]; int32_t offset[4]; float color[4]; } push = {
-         .rect = {2.0f * d->x / c->width - 1, 2.0f * d->y / c->height - 1,
-                  2.0f * d->width / c->width, 2.0f * d->height / c->height},
+         .rect = {2.0f * d->x / t->width - 1, 2.0f * d->y / t->height - 1,
+                  2.0f * d->width / t->width, 2.0f * d->height / t->height},
          .offset = {(int32_t)d->source_x - (int32_t)d->x, (int32_t)d->source_y - (int32_t)d->y, 0, 0} };
       memcpy(push.color, d->color, sizeof(push.color));
       vk->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pipelines[d->texture ? 0 : 1]);

@@ -9,8 +9,10 @@ typedef int VkResult;
 #define VK_ERROR_DEVICE_LOST -4
 #define VK_ERROR_UNKNOWN -13
 #define VK_QUERY_RESULT_64_BIT 1
+struct scene_output {int scanout;bool pending,timing_valid;uint64_t gpu_render_ns,gpu_copy_ns;};
 struct aluminos_nvk_scene {
-   int device,fence,timestamps,scanout;
+   int device,fence,timestamps;
+   struct scene_output outputs[2];uint32_t output_count,current_output,completed_output;
    uint32_t timestamp_bits;float timestamp_period;
    uint64_t gpu_render_ns,gpu_copy_ns;
    bool failed,pending,rendering,recording,timing_valid;
@@ -27,6 +29,7 @@ static struct {int (*GetFenceStatus)(int,int);int (*GetQueryPoolResults)(int,int
 #define VK(s) (&vk)
 static int aluminos_nvk_present_begin(int d,int *scanout){assert(d==1&&*scanout==4);begins++;return VK_SUCCESS;}
 static int aluminos_nvk_present_poll(int d,int *scanout,uint64_t *stamp){assert(d==1&&*scanout==4);presents++;*stamp=99;return present_result;}
+VkResult aluminos_nvk_scene_poll_output(struct aluminos_nvk_scene *,uint32_t,uint64_t *);
 /* PRODUCTION */
 int main(void) {
    uint64_t ns=99;
@@ -37,23 +40,34 @@ int main(void) {
    assert(!aluminos_nvk_timestamp_ns(0,1,64,NAN,&ns));
    assert(!aluminos_nvk_timestamp_ns(0,1,64,INFINITY,&ns));
    assert(!aluminos_nvk_timestamp_ns(0,UINT64_MAX,64,2,&ns));
-   struct aluminos_nvk_scene s={.device=1,.fence=2,.timestamps=3,.scanout=4,.timestamp_bits=8,.timestamp_period=2,.pending=true,.rendering=true};
+   struct aluminos_nvk_scene s={.device=1,.fence=2,.timestamps=3,.outputs={{.scanout=4,.pending=true},{.scanout=4}},.output_count=2,.timestamp_bits=8,.timestamp_period=2,.pending=true,.rendering=true};
    uint64_t stamp=0,a=0,b=0;
    fence_result=VK_NOT_READY;
    assert(aluminos_nvk_scene_poll(&s,&stamp)==VK_NOT_READY&&!reads&&!begins);
    fence_result=VK_SUCCESS;query_result=VK_NOT_READY;
    assert(aluminos_nvk_scene_poll(&s,&stamp)==VK_NOT_READY&&reads==1&&!begins&&s.rendering);
    query_result=VK_SUCCESS;present_result=VK_NOT_READY;
-   assert(aluminos_nvk_scene_poll(&s,&stamp)==VK_NOT_READY&&reads==2&&begins==1&&!s.rendering&&s.pending);
+   assert(aluminos_nvk_scene_poll(&s,&stamp)==VK_NOT_READY&&reads==2&&begins==1&&!s.rendering&&!s.pending&&s.outputs[0].pending);
    assert(aluminos_nvk_scene_gpu_times(&s,&a,&b)==VK_NOT_READY);
    present_result=VK_SUCCESS;
    assert(aluminos_nvk_scene_poll(&s,&stamp)==VK_SUCCESS&&reads==2&&begins==1&&presents==2&&!s.pending);
    assert(aluminos_nvk_scene_gpu_times(&s,&a,&b)==VK_SUCCESS&&a==32&&b==20);
    s.recording=true;assert(aluminos_nvk_scene_gpu_times(&s,&a,&b)==VK_NOT_READY);s.recording=false;
-   s.pending=true;s.rendering=true;s.timing_valid=false;s.timestamps=0;
+   s.outputs[0].pending=true;s.pending=true;s.rendering=true;s.timing_valid=false;s.timestamps=0;
    assert(aluminos_nvk_scene_poll(&s,&stamp)==VK_SUCCESS&&reads==2);
    assert(aluminos_nvk_scene_gpu_times(&s,&a,&b)==VK_NOT_READY);
-   s.pending=true;s.rendering=true;s.timestamps=3;query_result=VK_ERROR_DEVICE_LOST;
+   // Finishing an older output must not poll or overwrite another output's
+   // current render fence. Its timestamp remains scoped to that output.
+   s.outputs[0].pending=true;s.outputs[0].timing_valid=true;s.outputs[0].gpu_render_ns=7;
+   s.outputs[1].pending=true;s.current_output=1;s.pending=true;s.rendering=true;
+   fence_result=VK_NOT_READY;unsigned before_reads=reads,before_begins=begins;
+   assert(aluminos_nvk_scene_poll_output(&s,0,&stamp)==VK_SUCCESS);
+   assert(s.rendering&&s.pending&&s.outputs[1].pending&&reads==before_reads&&begins==before_begins);
+   assert(aluminos_nvk_scene_gpu_times(&s,&a,&b)==VK_SUCCESS&&a==7);
+   assert(aluminos_nvk_scene_poll_output(&s,1,&stamp)==VK_NOT_READY);
+   assert(aluminos_nvk_scene_poll_output(&s,2,&stamp)==VK_ERROR_UNKNOWN);
+   s.current_output=0;fence_result=VK_SUCCESS;
+   s.outputs[0].pending=true;s.pending=true;s.rendering=true;s.timestamps=3;query_result=VK_ERROR_DEVICE_LOST;
    assert(aluminos_nvk_scene_poll(&s,&stamp)==VK_ERROR_DEVICE_LOST&&s.failed);
    assert(aluminos_nvk_scene_gpu_times(&s,&a,&b)==VK_ERROR_UNKNOWN);
 }
