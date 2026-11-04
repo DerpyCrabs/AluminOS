@@ -23,6 +23,9 @@ VkResult aluminos_nvk_scene_poll(struct aluminos_nvk_scene *, uint64_t *);
 VkResult aluminos_nvk_scene_present(struct aluminos_nvk_scene *,
    const struct aluminos_nvk_scene_draw *, uint32_t, uint64_t *);
 VkResult aluminos_nvk_scene_pending_submission(struct aluminos_nvk_scene *, uint64_t *, uint64_t *);
+/* Hardware command timestamps; no query read or wait in this accessor.
+ * VK_NOT_READY means no completed sample (including unsupported timestamps). */
+VkResult aluminos_nvk_scene_gpu_times(struct aluminos_nvk_scene *, uint64_t *, uint64_t *);
 /* Qualification only, after presentation: actual scanout bytes, same format. */
 VkResult aluminos_nvk_scene_readback(struct aluminos_nvk_scene *, void *, size_t, size_t);
 /* Diagnostic process-wide physical pool, queried through the exclusive owner. */

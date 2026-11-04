@@ -107,6 +107,9 @@ impl Backend {
         let result=self.renderer.as_mut().ok_or(-13)?.poll()?;
         let Some(r)=result else{return Ok(None);};
         self.pending=false;
+        if let Some((render,copy))=self.renderer.as_ref().ok_or(-13)?.gpu_times()? {
+            self.observe(&[(54,render),(55,copy)]);
+        }
         let ns=self.observe(&[(47,r.uploaded),(48,r.textures as u64),(49,r.draws as u64),(46,r.stamp)]);
         let mut verified=0;
         if let Some(expected)=self.expected.take() {

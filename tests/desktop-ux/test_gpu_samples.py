@@ -17,6 +17,20 @@ class GPUObservations(unittest.TestCase):
         self.assertEqual(r['outputs']['0']['gpu_delta_ticks']['max'],1000)
         self.assertEqual(r['outputs']['0']['zero_upload_frames'],1)
         self.assertEqual(r['outputs']['0']['uploaded_bytes'],4096)
+    def test_optional_gpu_timestamps_are_paired_and_distinct_from_display_wait(self):
+        rows=self.frame()
+        def timing(kind,value):return dict(sequence=8,guest_ns=149,kind=kind,view=0,operation=1,detail=value)
+        rows[3:3]=[timing('gpu-render-ns',4),timing('gpu-scanout-copy-ns',2)]
+        result=summarize(rows);frame=result['frames'][0]
+        self.assertEqual((frame['gpu_render_ns'],frame['gpu_scanout_copy_ns'],frame['retirement_observation_ns']),(4,2,30))
+        self.assertEqual(result['outputs']['0']['hardware_timestamp_frames'],1)
+        self.assertEqual(summarize(self.frame())['outputs']['0']['hardware_timestamp_frames'],0)
+        self.assertIsNone(summarize(self.frame())['outputs']['0']['gpu_render_ns'])
+        for bad in [self.frame()+[timing('gpu-render-ns',4)],rows+[timing('gpu-render-ns',4)]]:
+            with self.assertRaises(ValueError):summarize(bad)
+        rows[3]['detail']=-1
+        with self.assertRaises(ValueError):summarize(rows)
+
     def test_partial_and_missing_frames_remain_visible(self):
         r=summarize(self.frame()+self.frame(2,200,1900)[:-1]+self.frame(3,300,2900))
         self.assertEqual(len(r['incomplete']),1);self.assertEqual(len(r['frames']),2)

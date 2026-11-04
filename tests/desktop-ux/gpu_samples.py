@@ -3,13 +3,14 @@ import re
 from scanout_samples import distribution
 
 PHASES=('gpu-capture-start','gpu-encode-start','gpu-submitted','gpu-presented')
+TIMES=('gpu-render-ns','gpu-scanout-copy-ns')
 COUNTS=('gpu-upload-bytes','gpu-textures','gpu-draws')
 
 
 def summarize(events):
     groups={}
     for row in events:
-        if row['kind'] in PHASES+COUNTS:
+        if row['kind'] in PHASES+COUNTS+TIMES:
             groups.setdefault((row['view'],row['operation']),[]).append(row)
     frames=[];incomplete=[]
     for (output,frame),rows in sorted(groups.items()):
@@ -28,6 +29,11 @@ def summarize(events):
             retirement_observation_ns=ns[3]-ns[2],total_ns=ns[3]-ns[0],observed_begun_ns=ns[3],
             gpu_stamp=phases[-1]['detail'],upload_bytes=counts['gpu-upload-bytes'],textures=counts['gpu-textures'],
             draws=counts['gpu-draws'],diagnostic_readback=bool(phases[0]['detail'])))
+        times={r['kind']:r['detail'] for r in rows if r['kind'] in TIMES}
+        if times:
+            if set(times)!=set(TIMES) or any(v<0 for v in times.values()):
+                raise ValueError('incomplete or invalid GPU hardware timestamps')
+            frames[-1].update(gpu_render_ns=times[TIMES[0]],gpu_scanout_copy_ns=times[TIMES[1]])
     intervals=[];gpu_deltas=[];missing=0
     for a,b in zip(frames,frames[1:]):
         if b['gpu_stamp']<=a['gpu_stamp'] or b['observed_begun_ns']<a['observed_begun_ns']:
@@ -35,9 +41,12 @@ def summarize(events):
         if b['frame']!=a['frame']+1:missing+=b['frame']-a['frame']-1;continue
         intervals.append(b['observed_begun_ns']-a['observed_begun_ns']);gpu_deltas.append(b['gpu_stamp']-a['gpu_stamp'])
     output={k:distribution([f[k] for f in frames]) for k in ('capture_ns','encode_upload_ns','retirement_observation_ns','total_ns','upload_bytes')}
+    for key in ('gpu_render_ns','gpu_scanout_copy_ns'):
+        output[key]=distribution([f[key] for f in frames if key in f])
+    output['hardware_timestamp_frames']=sum('gpu_render_ns' in f for f in frames)
     output.update(observed_interval_ns=distribution(intervals),gpu_delta_ticks=distribution(gpu_deltas),missing_frames=missing,
                   uploaded_bytes=sum(f['upload_bytes'] for f in frames),zero_upload_frames=sum(f['upload_bytes']==0 for f in frames))
-    return dict(scope='GPU composition: CPU capture/encoding and observed retirement including scheduling and display wait; not GPU execution time or a 60 fps acceptance.',
+    return dict(scope='GPU composition: CPU capture/encoding and observed retirement including scheduling and display wait; Hardware timestamp fields, when present, measure instrumented compositor upload/render and scanout copy commands, excluding Skia production, CPU scheduling and display wait. Not a 60 fps acceptance.',
                 backend='nvk',outputs={'0':output},frames=frames,incomplete=incomplete)
 
 

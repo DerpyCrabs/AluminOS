@@ -363,6 +363,14 @@ impl OwnedRenderer {
     pub(crate) unsafe fn import_gpu_image(&mut self,image:&PublishedGpuImage)->Result<GpuImage,i32> {
         unsafe {self.renderer.as_mut().ok_or(-13)?.import_gpu_image(image)}
     }
+    pub(crate) fn gpu_times(&self)->Result<Option<(u64,u64)>,i32> {
+        unsafe extern "C" {fn aluminos_nvk_scene_gpu_times(scene:*mut c_void,render:*mut u64,copy:*mut u64)->i32;}
+        let renderer=self.renderer.as_ref().ok_or(-13)?;
+        let (mut render,mut copy)=(0,0);
+        match unsafe {aluminos_nvk_scene_gpu_times(renderer.native.as_ptr(),&mut render,&mut copy)} {
+            0=>Ok(Some((render,copy))),1=>Ok(None),error=>Err(error),
+        }
+    }
     /// Caller has retired the last frame. End the C borrow before returning
     /// exclusive ownership for native firmware shutdown.
     pub(crate) fn into_device(mut self)->alloc::boxed::Box<RetainedDisplay> {

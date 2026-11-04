@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native_scene.h"
 #include "skia_native_context.h"
+#include "nvk_native_timestamps.h"
 #include "nvk_native_composite.h"
 #include "nvk_device.h"
 #include "nvk_entrypoints.h"
@@ -29,6 +30,11 @@ struct aluminos_nvk_scene {
    VkCommandPool pool;
    VkCommandBuffer cmd;
    VkFence fence;
+   VkQueryPool timestamps;
+   uint32_t timestamp_bits;
+   float timestamp_period;
+   uint64_t gpu_render_ns, gpu_copy_ns;
+   bool timing_valid;
    struct aluminos_nvk_draw *draws;
    uint32_t draw_capacity;
    bool recording, pending, rendering, failed;
@@ -61,6 +67,7 @@ void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
        * its backing. Unsubmitted command storage has no GPU readers. */
       if (s->pool) VK(s)->DestroyCommandPool(s->device, s->pool, NULL);
       if (s->fence) VK(s)->DestroyFence(s->device, s->fence, NULL);
+      if (s->timestamps) VK(s)->DestroyQueryPool(s->device, s->timestamps, NULL);
       aluminos_nvk_present_release(s->device, &s->scanout);
       while (s->surfaces) {
          struct aluminos_nvk_surface *surface = s->surfaces;
@@ -98,6 +105,17 @@ VkResult aluminos_nvk_scene_create(void *borrowed, const struct aluminos_nvk_mem
    CHECK(enumerate(s->instance, &count, &physical));
    if (count != 1) { result = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
    memory(physical, &s->heaps);
+   PFN_vkGetPhysicalDeviceProperties properties = (void *)nvk_GetInstanceProcAddr(s->instance, "vkGetPhysicalDeviceProperties");
+   PFN_vkGetPhysicalDeviceQueueFamilyProperties families = (void *)nvk_GetInstanceProcAddr(s->instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+   if (!properties || !families) { result = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
+   VkPhysicalDeviceProperties props;
+   VkQueueFamilyProperties family;
+   properties(physical, &props);
+   count = 1; families(physical, &count, &family);
+   if (!count || family.timestampValidBits > 64) { result = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
+   s->timestamp_bits = family.timestampValidBits;
+   s->timestamp_period = props.limits.timestampPeriod;
+
    float priority = 1;
    VkDeviceQueueCreateInfo queue = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
       .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &priority };
@@ -118,6 +136,12 @@ VkResult aluminos_nvk_scene_create(void *borrowed, const struct aluminos_nvk_mem
    CHECK(VK(s)->AllocateCommandBuffers(s->device, &commands, &s->cmd));
    VkFenceCreateInfo fence = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
    CHECK(VK(s)->CreateFence(s->device, &fence, NULL, &s->fence));
+   if (s->timestamp_bits && s->timestamp_period > 0) {
+      VkQueryPoolCreateInfo queries = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+         .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 3 };
+      CHECK(VK(s)->CreateQueryPool(s->device, &queries, NULL, &s->timestamps));
+   }
+
    CHECK(aluminos_nvk_enable_async(nvk_device_from_handle(s->device)->nvkmd));
    *out = s;
    return VK_SUCCESS;
@@ -137,6 +161,12 @@ VkResult aluminos_nvk_scene_begin(struct aluminos_nvk_scene *s)
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
    if (result == VK_SUCCESS) result = VK(s)->BeginCommandBuffer(s->cmd, &begin);
    if (result != VK_SUCCESS) { s->failed = true; return result; }
+
+   s->timing_valid = false;
+   if (s->timestamps) {
+      VK(s)->CmdResetQueryPool(s->cmd, s->timestamps, 0, 3);
+      VK(s)->CmdWriteTimestamp(s->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s->timestamps, 0);
+   }
    for (struct aluminos_nvk_surface *p = s->surfaces; p; p = p->next) p->uploaded = false;
    s->recording = true;
    return VK_SUCCESS;
@@ -260,6 +290,7 @@ VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene *s,
       memcpy(s->draws[i].color, d->color, sizeof(d->color));
    }
    CHECK(aluminos_nvk_compositor_record(s->device, s->cmd, &s->compositor, s->draws, count));
+   if (s->timestamps) VK(s)->CmdWriteTimestamp(s->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->timestamps, 1);
    VkBufferImageCopy copy = { .bufferRowLength = s->scanout.info.pitch / 4,
       .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
       .imageExtent = {s->compositor.width, s->compositor.height, 1} };
@@ -268,6 +299,7 @@ VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene *s,
       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT };
    VK(s)->CmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
       0, 1, &barrier, 0, NULL, 0, NULL);
+   if (s->timestamps) VK(s)->CmdWriteTimestamp(s->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->timestamps, 2);
    CHECK(VK(s)->EndCommandBuffer(s->cmd));
    CHECK(VK(s)->ResetFences(s->device, 1, &s->fence));
    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &s->cmd };
@@ -286,6 +318,20 @@ VkResult aluminos_nvk_scene_poll(struct aluminos_nvk_scene *s, uint64_t *stamp)
    if (s->rendering) {
       VkResult result = VK(s)->GetFenceStatus(s->device, s->fence);
       if (result == VK_NOT_READY) return result;
+
+      if (result == VK_SUCCESS && s->timestamps) {
+         uint64_t ticks[3];
+         /* Fence completion already covers these queries. Never add WAIT_BIT. */
+         result = VK(s)->GetQueryPoolResults(s->device, s->timestamps, 0, 3,
+            sizeof(ticks), ticks, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+         if (result == VK_NOT_READY) return result;
+         if (result == VK_SUCCESS) {
+            if (!aluminos_nvk_timestamp_ns(ticks[0], ticks[1], s->timestamp_bits, s->timestamp_period, &s->gpu_render_ns) ||
+                !aluminos_nvk_timestamp_ns(ticks[1], ticks[2], s->timestamp_bits, s->timestamp_period, &s->gpu_copy_ns))
+               result = VK_ERROR_UNKNOWN;
+            else s->timing_valid = true;
+         }
+      }
       if (result == VK_SUCCESS) result = aluminos_nvk_present_begin(s->device, &s->scanout);
       if (result != VK_SUCCESS) {s->failed = true; return result;}
       s->rendering = false;
@@ -295,6 +341,14 @@ VkResult aluminos_nvk_scene_poll(struct aluminos_nvk_scene *s, uint64_t *stamp)
    else if (result != VK_NOT_READY) s->failed = true;
    return result;
 }
+VkResult aluminos_nvk_scene_gpu_times(struct aluminos_nvk_scene *s, uint64_t *render, uint64_t *copy)
+{
+   if (!s || !render || !copy || s->failed) return VK_ERROR_UNKNOWN;
+   if (!s->timing_valid || s->pending || s->recording) return VK_NOT_READY;
+   *render = s->gpu_render_ns; *copy = s->gpu_copy_ns;
+   return VK_SUCCESS;
+}
+
 VkResult aluminos_nvk_scene_present(struct aluminos_nvk_scene *s,
    const struct aluminos_nvk_scene_draw *draws, uint32_t count, uint64_t *stamp)
 {
