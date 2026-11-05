@@ -2,24 +2,25 @@
 #include "NativeBrowserViews.h"
 namespace AluminOS {
 NativeBrowserViews::~NativeBrowserViews() { clear(); }
-ErrorOr<NativeBrowserView*> NativeBrowserViews::create(u64 id, Web::DevicePixelSize size)
+ErrorOr<NativeBrowserView*> NativeBrowserViews::create(u64 id, Web::DevicePixelSize size, bool displayed)
 {
     VERIFY(m_owner.is_current_thread());
     if (!id || id <= m_last_id || size.is_empty()) return Error::from_errno(EINVAL);
     // Consume the identity before construction can start any component work.
     m_last_id = id;
-    auto view = make<NativeBrowserView>(id,size);
+    auto view = make<NativeBrowserView>(id,size,displayed);
     auto& result = *view;
     m_views.set(id, move(view));
     return &result;
 }
-ErrorOr<NativeBrowserView*> NativeBrowserViews::open_url(u64 id, Web::DevicePixelSize size, URL::URL const& url, RefPtr<NativeFrameCapture> capture)
+ErrorOr<NativeBrowserView*> NativeBrowserViews::open_url(u64 id, Web::DevicePixelSize size, URL::URL const& url, RefPtr<NativeFrameCapture> capture, bool displayed)
 {
     VERIFY(m_owner.is_current_thread());
     if (url.scheme() != "https"sv || url.serialized_host().is_empty()) return Error::from_errno(EINVAL);
+    if (capture && !displayed) return Error::from_errno(EINVAL);
     if (capture && (capture->view != id || size != Web::DevicePixelSize(capture->width,capture->height)))
         return Error::from_errno(EINVAL);
-    auto* view = TRY(create(id,size));
+    auto* view = TRY(create(id,size,displayed));
     if (capture) MUST(view->configure_frame(capture.release_nonnull()));
     // Start the real navigation directly. An intermediate srcdoc navigation
     // would race it and could incorrectly acquire trusted shell bindings.

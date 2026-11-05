@@ -31,7 +31,8 @@ private:
 class NativeBrowserView final : public WebView::ViewImplementation {
 public:
     AK_ALLOC_WITH_KMALLOC;
-    NativeBrowserView(u64 native_id, Web::DevicePixelSize);
+    NativeBrowserView(u64 native_id, Web::DevicePixelSize, bool displayed = true);
+    bool displayed() const { return m_displayed; }
     ~NativeBrowserView() override;
     void resize(Web::DevicePixelSize);
     void retire(NonnullRefPtr<NativeRetirement>);
@@ -50,6 +51,7 @@ private:
     Optional<Web::HTML::CrossProcessId> m_web_ui_document;
     Optional<Web::HTML::CrossProcessId> m_native_bindings_document;
     u64 const m_native_id;
+    bool const m_displayed;
     bool m_retirement_requested { false };
     Web::DevicePixelSize m_size;
     Optional<ScreenRects> screen_rects() const override { return m_screens; }

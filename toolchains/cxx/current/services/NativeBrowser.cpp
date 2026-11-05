@@ -48,7 +48,7 @@ ErrorOr<NonnullRefPtr<WebView::WebContentPage>> NativeBrowser::open_page_for_new
     auto& traversable = WebView::CanonicalTraversable::create_a_new_top_level_traversable(root, {}, history, document);
     auto id = allocate_page_id();
     auto& page = m_shared_client->open_page_for_new_top_level_traversable(id, traversable);
-    m_shared_client->async_create_native_top_level_page(id, root, move(history), document, Web::HTML::VisibilityState::Visible);
+    m_shared_client->async_create_native_top_level_page(id, root, move(history), document, Web::HTML::VisibilityState::Hidden);
     page.async_set_browsing_context_group(traversable.active_browsing_context().group()->id());
     return page;
 }
@@ -67,11 +67,11 @@ void NativeBrowser::create_platform_options(WebView::BrowserOptions& browser,
     requests.maximum_site_request_servers = 0;
     web.site_isolation_mode = WebView::SiteIsolationMode::Disabled;
 }
-NativeBrowserView::NativeBrowserView(u64 native_id, Web::DevicePixelSize size)
-    : m_native_id(native_id), m_size(size)
+NativeBrowserView::NativeBrowserView(u64 native_id, Web::DevicePixelSize size, bool displayed)
+    : m_native_id(native_id), m_displayed(displayed), m_size(size)
 {
     VERIFY(native_id && !size.is_empty());
-    initialize_tab(Web::HTML::VisibilityState::Visible);
+    initialize_tab(displayed ? Web::HTML::VisibilityState::Visible : Web::HTML::VisibilityState::Hidden);
     handle_resize();
 }
 AluminOSShell::ViewMetadata NativeBrowserView::metadata() const
@@ -91,6 +91,7 @@ void NativeBrowserView::resize(Web::DevicePixelSize size)
 }
 ErrorOr<void> NativeBrowserView::configure_frame(NonnullRefPtr<NativeFrameCapture> capture)
 {
+    if (!m_displayed) return Error::from_errno(EACCES);
     if (capture->view != m_native_id) return Error::from_errno(EINVAL);
     if (capture->width > INT_MAX || capture->height > INT_MAX) return Error::from_errno(EINVAL);
     m_size = { capture->width, capture->height };

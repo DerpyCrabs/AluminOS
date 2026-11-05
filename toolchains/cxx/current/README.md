@@ -22,7 +22,9 @@ hardware video decoding are not verified or complete.
 - Trusted HTTPS bindings require an explicit one-use grant for the exact URL.
   Frontend and WebContent both validate it; redirects do not inherit authority.
   Ordinary pages receive no bindings. The entry supports these grants, while
-  custom profiles and hidden runtime requests remain explicitly unsupported.
+  custom profiles remain explicitly unsupported until storage/network routing
+  is implemented. Hidden runtimes use upstream Hidden visibility, do not capture
+  output frames, and reject display configuration and physical input.
 - Closing a window sends WebContent discard followed by a retirement barrier on
   its compositor connection. `NativeRetirement` reports success only after that
   ordered stream reaches the compositor and wakes its owner. It does not wait
@@ -124,6 +126,10 @@ Reports below are under `target/remote-evidence/<runner>/`; retained remote buil
 paths and raw logs are linked from each report. Earlier chronology remains in
 Git and retained artifacts, rather than being a second implementation plan.
 
+- `spark-2/run.4Mbke3sO`: host outcome succeeds. A hidden HTTPS runtime executes
+  JavaScript/timers, observes Hidden visibility, rejects output frame capture,
+  and retires while another window remains alive. This is component validation;
+  the complete application runtime still requires its profile and bootstrap.
 - `spark-2/run.ZZw7FwjE`: host outcome succeeds. A real HTTPS page invokes its
   granted native binding; another path and replay are rejected, including a
   forged request sent directly to WebContent. Desktop entry compilation passes;

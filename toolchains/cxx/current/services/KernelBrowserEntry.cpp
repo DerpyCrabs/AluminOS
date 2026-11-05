@@ -148,6 +148,7 @@ struct Root {
     u64 last_view { 0 };
     HashMap<u64, Web::DevicePixelSize> sizes;
     HashTable<u64> pending_configures;
+    HashTable<u64> hidden_views;
     HashMap<u64, NonnullRefPtr<NativeRetirement>> retirements;
 #ifdef ALUMINOS_CURRENT_DESKTOP
     pthread_t gpu_thread {};
@@ -395,7 +396,7 @@ extern "C" uint32_t aluminos_browser_entry_v1_navigate(uint8_t const* bytes,size
 extern "C" u32 aluminos_shell_v1_resize(u64 id,u32 width,u32 height)
 {
     aluminos_browser_v1_assert_owner_thread();
-    if (!root || root->closed || !root->sizes.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
+    if (!root || root->closed || !root->sizes.contains(id) || root->hidden_views.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
     if(!dimensions(width,height))return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
 #ifdef ALUMINOS_CURRENT_DESKTOP
     auto status = post_view(id,[capture = capture_frame(id,width,height)](auto& view) {
@@ -417,7 +418,7 @@ extern "C" u32 aluminos_browser_entry_v1_resize(u32 width,u32 height)
 extern "C" void aluminos_shell_v1_configure_ready(u64 id)
 {
     aluminos_browser_v1_assert_owner_thread();
-    if (root && !root->closed && root->sizes.contains(id)) root->pending_configures.set(id);
+    if (root && !root->closed && root->sizes.contains(id) && !root->hidden_views.contains(id)) root->pending_configures.set(id);
 }
 extern "C" uint32_t aluminos_browser_entry_v1_close()
 {
@@ -441,6 +442,7 @@ extern "C" uint32_t aluminos_browser_entry_v1_close()
 extern "C" u32 aluminos_shell_v1_key(u64 id,u32 down,u32 key,u32 modifiers,u32 scalar,u32 repeat)
 {
     aluminos_browser_v1_assert_owner_thread();
+    if (root && root->hidden_views.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
     auto event = native_key_event(down,key,modifiers,scalar,repeat);
     if (event.is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
     auto status = post_view(id,[event = event.release_value()](auto& view) mutable { view.enqueue_input_event(move(event)); });
@@ -449,6 +451,7 @@ extern "C" u32 aluminos_shell_v1_key(u64 id,u32 down,u32 key,u32 modifiers,u32 s
 extern "C" u32 aluminos_shell_v1_pointer(u64 id,u32 kind,i32 x,i32 y,u32 button,u32 buttons,u32 modifiers,i32 dx,i32 dy)
 {
     aluminos_browser_v1_assert_owner_thread();
+    if (root && root->hidden_views.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
     auto event = native_pointer_event(kind,x,y,button,buttons,modifiers,dx,dy);
     if (event.is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
     auto status = post_view(id,[event = event.release_value()](auto& view) mutable { view.enqueue_input_event(move(event)); });
@@ -470,6 +473,8 @@ extern "C" u32 aluminos_browser_entry_v1_pointer(u32 kind,i32 x,i32 y,u32 button
 }
 extern "C" u32 aluminos_shell_v1_interaction_focus(u64 id,u32 active)
 {
+    aluminos_browser_v1_assert_owner_thread();
+    if (root && root->hidden_views.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
     if(active>1)return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
     auto status = post_view(id,[active](auto& view) {view.set_has_system_focus(bool(active));});
     return status == ALUMINOS_BROWSER_ENTRY_QUEUE_FULL ? ALUMINOS_INTERACTION_BUSY : status;
@@ -579,6 +584,7 @@ extern "C" u32 aluminos_shell_v1_close(u64 id)
         root->shell_installers.remove(id);
         root->sizes.remove(id);
         root->pending_configures.remove(id);
+        root->hidden_views.remove(id);
     }
     return status;
 }
@@ -607,18 +613,18 @@ extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(u64 id,u32 
     if (!id || id <= root->last_view || !dimensions(width,height)) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
     auto url = parse_url(bytes,length);
     if (url.is_error() || url.value().serialized_host().is_empty()) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
-    // Application-owned profile routing and hidden runtime documents still
-    // require their own service contracts; never substitute browser storage.
-    if (profile || !displayed) return {ALUMINOS_BROWSER_ENTRY_ENGINE,0};
+    // Custom application profiles still need explicit storage/network routing.
+    // Never substitute the ordinary browser session for one.
+    if (profile) return {ALUMINOS_BROWSER_ENTRY_ENGINE,0};
     RefPtr<NativeDocumentBindings> bindings;
     if (installer) bindings = MUST(NativeDocumentBindings::create_for_url(id,install_shell_document,url.value()));
     auto authorized_url = url.value();
     RefPtr<NativeFrameCapture> capture;
 #ifdef ALUMINOS_CURRENT_DESKTOP
-    capture = capture_frame(id,width,height);
+    if (displayed) capture = capture_frame(id,width,height);
 #endif
-    auto status = post_views([shared = root->shared,id,width,height,url = url.release_value(),capture = move(capture),bindings = move(bindings)](auto& views) mutable {
-        auto created = views.open_url(id,{width,height},url,move(capture));
+    auto status = post_views([shared = root->shared,id,width,height,displayed,url = url.release_value(),capture = move(capture),bindings = move(bindings)](auto& views) mutable {
+        auto created = views.open_url(id,{width,height},url,move(capture),displayed);
         if (created.is_error()) { shared->stopping.store(true); return; }
         auto* view = created.value();
         observe_metadata(shared,*view,id);
@@ -631,6 +637,7 @@ extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(u64 id,u32 
     });
     if (status) return {status,0};
     if (installer) root->shell_installers.set(id,{installer,move(authorized_url)});
+    if (!displayed) root->hidden_views.set(id);
     root->last_view = id;
     root->sizes.set(id,{width,height});
     return {0,1};

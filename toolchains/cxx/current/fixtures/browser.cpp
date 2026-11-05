@@ -121,6 +121,7 @@ public:
     }
     void present(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect, i32 id, double) override
     {
+        VERIFY(content.size() != Gfx::IntSize(1,1)); // Hidden runtime has no presentation.
         auto surface = m_surfaces.find(context)->value.get(id).value();
         auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, surface->size()));
         surface->read_into_bitmap(*bitmap);
@@ -209,6 +210,8 @@ public:
         if (url == "https://example.invalid/native-frontend"sv) html = page_html;
         else if (url == "https://example.invalid/second-native"sv)
             html = "<!doctype html><title>second-native-tab</title><style>html{background:lime}</style>"sv;
+        else if (url == "https://example.invalid/hidden-runtime"sv)
+            html = "<!doctype html><script>setTimeout(() => document.title = document.hidden && document.visibilityState === 'hidden' ? 'hidden-runtime-live' : 'runtime-visible', 0)</script>"sv;
         else return Error::from_errno(ENOENT);
         m_observed.requests.fetch_add(1);
         return make<Operation>(move(callbacks),html);
@@ -548,6 +551,21 @@ uint32_t current_browser_probe()
             while (!stale_denied && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             ui->shutdown();
+            {
+                auto hidden_url = URL::Parser::basic_parse("https://example.invalid/hidden-runtime"sv).value();
+                auto& runtime = *MUST(views.open_url(44,{1,1},hidden_url,{},false));
+                VERIFY(!runtime.displayed());
+                VERIFY(runtime.traversable().system_visibility_state() == Web::HTML::VisibilityState::Hidden);
+                VERIFY(runtime.configure_frame(AluminOS::NativeFrameCapture::adopt(777,44,1,1,1,[](u64 id) { VERIFY(id == 777); })).error().code() == EACCES);
+                bool runtime_live = false;
+                runtime.on_title_change = [&](Utf16String const& value) { runtime_live = value == "hidden-runtime-live"sv; };
+                while (!runtime_live && !timeout) Core::EventLoop::current().pump();
+                VERIFY(!timeout && observed.requests.load() == 3);
+                auto retired = AluminOS::NativeRetirement::create(44);
+                VERIFY(views.close(44,retired));
+                while (!retired->outcome().has_value() && !timeout) Core::EventLoop::current().pump();
+                VERIFY(!timeout && retired->outcome().value() == 0 && survivor.page().is_open());
+            }
             RefPtr<WebView::WebContentPage> survivor_page = survivor.page();
             views.clear();
             VERIFY(!survivor_page->is_open());

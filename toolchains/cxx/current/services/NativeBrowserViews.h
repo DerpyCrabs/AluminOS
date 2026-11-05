@@ -11,8 +11,8 @@ namespace AluminOS {
 class NativeBrowserViews {
 public:
     ~NativeBrowserViews();
-    ErrorOr<NativeBrowserView*> create(u64, Web::DevicePixelSize);
-    ErrorOr<NativeBrowserView*> open_url(u64, Web::DevicePixelSize, URL::URL const&, RefPtr<NativeFrameCapture> = {});
+    ErrorOr<NativeBrowserView*> create(u64, Web::DevicePixelSize, bool displayed = true);
+    ErrorOr<NativeBrowserView*> open_url(u64, Web::DevicePixelSize, URL::URL const&, RefPtr<NativeFrameCapture> = {}, bool displayed = true);
     NativeBrowserView* find(u64);
     bool close(u64, RefPtr<NativeRetirement> = {});
     void clear();
