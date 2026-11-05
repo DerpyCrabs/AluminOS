@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: MIT
+endpoint NativeActionsServer {
+    invoke(u64 request_id, u64 capability, String name, JsonValue arguments) =|
+}

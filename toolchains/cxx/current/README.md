@@ -45,8 +45,15 @@ loaded, trusted embedded document. It rejects ordinary network pages and duplica
 grants, checks document identity at both endpoints, and drops messages/replies
 once navigation starts or that document retires. The executable frontend fixture
 checks a JavaScript request/response and removal of the exposed object after
-navigation. Its handler still runs on the UI owner; actual OS actions and the
-shell's existing API have not yet been connected through this channel.
+navigation. `NativeActions` forwards commands from that handler to an embedding-owned loop
+and routes completion back to the UI. It limits outstanding requests to 32 and
+bounds JSON depth, text and node counts without serializing payloads again.
+Capability identities come from the trusted embedding, with rights checked by
+the executor. Closing the channel retires local callbacks and joins the service.
+The fixture checks ordering, queue exhaustion, denied capabilities, oversized
+nesting and the complete JavaScript → UI → embedding → UI → JavaScript path.
+Its executor is scripted; actual desktop window operations and the existing
+shell API have not yet been connected.
 
 Multiple hosted components can share the network/GPU loop. Each service captures
 its own exit handler during initialization; stopping RequestServer does not stop
@@ -129,8 +136,8 @@ this new ABI is still unverified. The underlying TCP/TLS pause/resume tests are 
 
 Latest complete evidence:
 
-- CPU services/frontend: `target/remote-evidence/spark-2/run.3YQUhaiR/`, invocation
-  `run-1793862913974356599-303857`: upstream Application/ViewImplementation
+- CPU services/frontend: `target/remote-evidence/spark-2/run.IvlwNoUK/`, invocation
+  `run-1793863597035282200-428149`: upstream Application/ViewImplementation
   initialization, ordinary-mode HTTPS URL navigation through a scripted source
   with a response larger than the retained lease window, title, composed pixels before
   and after resize, three independent tabs sharing WebContent, continued rendering

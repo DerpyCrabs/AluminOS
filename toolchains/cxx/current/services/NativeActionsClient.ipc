@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: MIT
+endpoint NativeActionsClient {
+    completed(u64 request_id, i32 status, JsonValue result) =|
+}

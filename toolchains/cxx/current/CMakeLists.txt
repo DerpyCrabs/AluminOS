@@ -218,6 +218,12 @@ if(ALUMINOS_CURRENT_BROWSER)
         # No OpenGL backend is installed. Context creation reports unavailable;
         # Canvas2D and Vulkan page compositing remain enabled.
         target_compile_definitions(AluminOSCurrentCompositor PUBLIC ALUMINOS_COMPOSITOR_NO_WEBGL=1)
+        foreach(endpoint NativeActionsClient NativeActionsServer)
+            compile_ipc("${CMAKE_CURRENT_SOURCE_DIR}/services/${endpoint}.ipc" "${CMAKE_CURRENT_BINARY_DIR}/${endpoint}Endpoint.h")
+            target_sources(AluminOSCurrentCompositor PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/${endpoint}Endpoint.cpp")
+            add_dependencies(AluminOSCurrentCompositor generate_${endpoint}Endpoint.h)
+        endforeach()
+        target_sources(AluminOSCurrentCompositor PRIVATE services/NativeActions.cpp)
         target_sources(AluminOSCurrentCompositor PRIVATE services/NativeBrowser.cpp services/NativeWebUI.cpp services/CompositorService.cpp services/BrowserServices.cpp services/ImageDecoderService.cpp
             "${LADYBIRD_SOURCE_DIR}/Services/ImageDecoder/ConnectionFromClient.cpp")
         target_link_libraries(AluminOSCurrentCompositor PUBLIC AluminOSNativeEventLoop LibWebView AluminOSCurrentWebContent AluminOSCurrentImageDecoders LibThreading)

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "../services/NativeBrowser.h"
 #include "../services/NativeWebUI.h"
+#include "../services/NativeActions.h"
 #include <AK/JsonObject.h>
+#include <AK/JsonArray.h>
 #include "../services/BrowserServices.h"
 #include "../services/NativeHttpBackend.h"
 #include "FontProvider.h"
@@ -122,6 +124,9 @@ public:
 uint32_t current_browser_probe()
 {
     Observed observed;
+    auto os_loop = Core::EventLoop::current_weak();
+    auto os_owner = AK::ThreadID::current();
+    AK::Atomic<unsigned> os_calls { 0 };
     RefPtr<Core::WeakEventLoopReference> network_loop;
     Backend* backend = nullptr;
     AK::Atomic<bool> network_ready { false };
@@ -144,6 +149,41 @@ uint32_t current_browser_probe()
         [&](u64) -> NonnullOwnPtr<AluminOS::NativePresentation> { return make<Presentation>(observed); }, backend, network_loop));
     ScopeGuard reset = [] { WebView::Process::set_native_factory({}); };
     auto frontend = MUST(AluminOS::NativeComponent::start([&]() -> AluminOS::NativeComponent::InitResult {
+        auto ui_owner = AK::ThreadID::current();
+        auto actions = MUST(AluminOS::NativeActions::create(os_loop, [&](u64 capability, StringView name, JsonValue data) -> ErrorOr<JsonValue> {
+            VERIFY(os_owner.is_current_thread());
+            os_calls.fetch_add(1);
+            if (capability != 7) return Error::from_errno(EACCES);
+            if (name == "queue"sv) return data;
+            if (name != "probe"sv) return Error::from_errno(ENOTSUP);
+            VERIFY(data.is_object() && data.as_object().get_i32("value"sv) == 7);
+            JsonObject reply; reply.set("value"sv, 8);
+            return JsonValue(move(reply));
+        }));
+        {
+            unsigned completed = 0;
+            for (unsigned i = 0; i < 32; ++i) {
+                MUST(actions->invoke(7, "queue"_string, i, [&, i](int status, JsonValue value) {
+                    VERIFY(ui_owner.is_current_thread() && !status && value.as_integer<u32>() == i);
+                    VERIFY(completed++ == i);
+                }));
+            }
+            VERIFY(actions->invoke(7, "queue"_string, {}, [](auto, auto) { VERIFY_NOT_REACHED(); }).error().code() == EBUSY);
+            bool timeout = false;
+            auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(2), [&] { timeout = true; });
+            deadline->start();
+            while (completed != 32 && !timeout) Core::EventLoop::current().pump();
+            VERIFY(!timeout);
+            bool denied = false;
+            MUST(actions->invoke(99, "probe"_string, {}, [&](int status, auto) { VERIFY(status == EACCES); denied = true; }));
+            while (!denied && !timeout) Core::EventLoop::current().pump();
+            VERIFY(!timeout);
+            VERIFY(actions->invoke(0, "queue"_string, {}, [](auto, auto) { VERIFY_NOT_REACHED(); }).is_error());
+            JsonValue deep;
+            for (unsigned i = 0; i < 20; ++i) { JsonArray array; array.append(move(deep)); deep = move(array); }
+            VERIFY(actions->invoke(7, "queue"_string, move(deep), [](auto, auto) { VERIFY_NOT_REACHED(); }).is_error());
+            deadline->stop();
+        }
         char name[] = "Ladybird", profile[] = "--profile-path=/native-profile/frontend", no_blocker[] = "--disable-content-blocker";
         char* argv[] = { name, profile, no_blocker };
         StringView args[] = { { name, sizeof(name) - 1 }, { profile, sizeof(profile) - 1 }, { no_blocker, sizeof(no_blocker) - 1 } };
@@ -195,8 +235,11 @@ uint32_t current_browser_probe()
             auto ui = MUST(AluminOS::NativeWebUI::attach(survivor, [&](auto& channel, auto name, auto data) {
                 VERIFY(name == "probe"sv && data.is_object() && data.as_object().get_i32("value"sv) == 7);
                 VERIFY(++bridge_calls == 1);
-                JsonObject reply; reply.set("value"sv, 8);
-                VERIFY(channel.send("reply"_string, move(reply)));
+                auto weak = channel.template make_weak_ptr<AluminOS::NativeWebUI>();
+                MUST(actions->invoke(7, move(name), move(data), [weak, ui_owner](int status, JsonValue reply) {
+                    VERIFY(ui_owner.is_current_thread() && !status);
+                    if (auto channel = weak.strong_ref()) VERIFY(channel->send("reply"_string, move(reply)));
+                }));
             }));
             VERIFY(AluminOS::NativeWebUI::attach(survivor, [](auto&, auto, auto) { VERIFY_NOT_REACHED(); }).is_error());
             while (!bridge_title && !timeout) Core::EventLoop::current().pump();
@@ -214,6 +257,10 @@ uint32_t current_browser_probe()
             ui->shutdown();
             poll->stop(); deadline->stop();
         }
+        VERIFY(os_calls.load() == 34);
+        MUST(actions->invoke(7, "queue"_string, {}, [](auto, auto) { VERIFY_NOT_REACHED(); }));
+        actions->shutdown(); // Queued local callbacks are cancelled, never called by teardown.
+        VERIFY(actions->invoke(7, "queue"_string, {}, [](auto, auto) { VERIFY_NOT_REACHED(); }).error().code() == EPIPE);
         app.clear();
         class Frontend final : public AluminOS::ComponentService { public: void shutdown() override { } };
         Core::deferred_invoke([] { AluminOS::NativeComponent::request_exit(0); });
@@ -227,6 +274,6 @@ uint32_t current_browser_probe()
     deadline->stop();
     network->request_stop();
     VERIFY(MUST(network->join(AK::Duration::from_seconds(2))) == 0);
-    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate independent-tabs=3 close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified shutdown=joined\n");
+    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate independent-tabs=3 close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified shutdown=joined\n");
     return 0;
 }
