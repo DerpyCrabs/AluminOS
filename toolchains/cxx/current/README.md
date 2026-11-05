@@ -101,6 +101,20 @@ LibWebView from a UI worker onto the embedding owner. Full host validation passe
 for invocation `run-1793846688692927067-1447131`. This still qualifies service
 integration, not deployed frontend navigation or frame rate.
 
+The ImageDecoder service uses current upstream PNG/JPEG/GIF/WebP/AVIF codecs and
+an owned worker pool. Disconnect cancels pending jobs and joins the pool before
+the owner loop dies. Separate services have separate connection registries. Wuffs
+0.3.5 is pinned and retains its license. JPEG XL is not enabled: its new Rust
+decoder requires the panic-unwind contract absent from this native runtime.
+
+`target/remote-evidence/spark-2/run.8SNfQZKz/` verifies PNG pixels through synchronous
+and asynchronous IPC, malformed input rejection, concurrent service independence,
+and retirement with queued work, twice. Invocation
+`run-1793847389040043074-1582983` passed full host validation. This also regresses
+TCB registration exhaustion: native worker creation now reaps completed scheduler
+handles before admitting another TCB; merely joining pthreads had left those
+registrations until component exit. The preceding failing runs remain archived.
+
 ## Build and qualify
 
 Build only on Spark 2. Use the isolated native mlibc/libc++ SDK under

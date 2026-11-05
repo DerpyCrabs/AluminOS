@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "BrowserServices.h"
 #include "WebContentService.h"
+#include "ImageDecoderService.h"
 #include <AK/Atomic.h>
 #include <AK/AtomicRefCounted.h>
 #include <LibCore/EventLoop.h>
@@ -41,6 +42,11 @@ WebView::Process::NativeFactory browser_service_factory(Gfx::SystemFontProvider&
     return [&fonts, gpu_owner = move(gpu_owner), state](
         WebView::ProcessType type, Core::ProcessSpawnOptions const& options, IPC::TransportHandle handle)
         -> ErrorOr<NonnullOwnPtr<NativeComponent>> {
+        if (type == WebView::ProcessType::ImageDecoder) {
+            return NativeComponent::start([handle = move(handle)]() mutable {
+                return create_image_decoder_service(move(handle));
+            }, 8 * MiB);
+        }
         if (type == WebView::ProcessType::Compositor) {
             return NativeComponent::start_on_loop(gpu_owner, [handle = move(handle), state]() mutable -> NativeComponent::InitResult {
                 return create_compositor_service(move(handle), TRY(state->create_backend()));

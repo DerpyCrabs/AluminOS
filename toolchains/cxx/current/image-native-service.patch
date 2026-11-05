@@ -1,0 +1,177 @@
+--- a/Libraries/LibThreading/ThreadPool.h
++++ b/Libraries/LibThreading/ThreadPool.h
+@@ -21,17 +21,19 @@
+     AK_ALLOC_WITH_KMALLOC;
+ 
+     static ThreadPool& the();
++    ThreadPool();
++    ~ThreadPool();
+ 
+     void submit(Function<void()>);
+ 
+ private:
+-    ThreadPool();
+ 
+     intptr_t worker_thread_func();
+ 
+     Mutex m_mutex;
+     ConditionVariable m_condition { m_mutex };
+     Queue<Function<void()>> m_work_queue;
++    bool m_stopping { false };
+     Vector<NonnullRefPtr<Thread>> m_threads;
+ };
+ 
+--- a/Libraries/LibThreading/ThreadPool.cpp
++++ b/Libraries/LibThreading/ThreadPool.cpp
+@@ -33,6 +33,16 @@
+     }
+ }
+ 
++ThreadPool::~ThreadPool()
++{
++    {
++        MutexLocker locker(m_mutex);
++        m_stopping = true;
++        m_condition.broadcast();
++    }
++    for (auto& thread : m_threads) VERIFY(!thread->join().is_error());
++}
++
+ intptr_t ThreadPool::worker_thread_func()
+ {
+     bool collected_since_last_work = false;
+@@ -44,6 +54,7 @@
+             MutexLocker locker(m_mutex);
+ 
+             while (m_work_queue.is_empty()) {
++                if (m_stopping) return 0;
+                 if (collected_since_last_work) {
+                     m_condition.wait();
+                 } else if (!m_condition.wait_for(THREAD_IDLE_MEMORY_COLLECTION_DELAY) && m_work_queue.is_empty()) {
+@@ -70,6 +81,7 @@
+ void ThreadPool::submit(Function<void()> work)
+ {
+     MutexLocker locker(m_mutex);
++    VERIFY(!m_stopping);
+     m_work_queue.enqueue(move(work));
+     m_condition.signal();
+ }
+--- a/Services/ImageDecoder/ConnectionFromClient.h
++++ b/Services/ImageDecoder/ConnectionFromClient.h
+@@ -18,6 +18,9 @@
+ #include <LibGfx/ColorSpace.h>
+ #include <LibGfx/ImageFormats/ImageDecoder.h>
+ #include <LibIPC/ConnectionFromClient.h>
++#ifdef AK_OS_ALUMINOS
++#    include <LibThreading/ThreadPool.h>
++#endif
+ 
+ namespace ImageDecoder {
+ 
+@@ -29,6 +32,10 @@
+     ~ConnectionFromClient() override = default;
+ 
+     virtual void die() override;
++#ifdef AK_OS_ALUMINOS
++    Function<void()> on_native_disconnect;
++    void stop_native_jobs();
++#endif
+ 
+     struct DecodeResult {
+         bool is_animated = false;
+@@ -73,6 +80,10 @@
+     NonnullRefPtr<PendingJob> start_decode_image_job(i64 request_id, Core::AnonymousBuffer, Optional<Gfx::IntSize> ideal_size, Optional<ByteString> mime_type);
+     NonnullRefPtr<PendingJob> start_frame_decode_job(i64 session_id, NonnullRefPtr<AnimationSession>, u32 start_frame_index, u32 end_index);
+ 
++#ifdef AK_OS_ALUMINOS
++    OwnPtr<Threading::ThreadPool> m_native_pool;
++    bool m_native_stopped { false };
++#endif
+     i64 m_next_session_id { 1 };
+     HashMap<i64, NonnullRefPtr<PendingJob>> m_pending_jobs;
+     HashMap<i64, NonnullRefPtr<AnimationSession>> m_animation_sessions;
+--- a/Services/ImageDecoder/ConnectionFromClient.cpp
++++ b/Services/ImageDecoder/ConnectionFromClient.cpp
+@@ -19,17 +19,38 @@
+ 
+ namespace ImageDecoder {
+ 
+-static HashMap<int, RefPtr<ConnectionFromClient>> s_connections;
+-static IDAllocator s_client_ids;
++#ifdef AK_OS_ALUMINOS
++#    define IMAGE_SERVICE_LOCAL thread_local
++#else
++#    define IMAGE_SERVICE_LOCAL
++#endif
++static IMAGE_SERVICE_LOCAL HashMap<int, RefPtr<ConnectionFromClient>> s_connections;
++static IMAGE_SERVICE_LOCAL IDAllocator s_client_ids;
+ 
+ ConnectionFromClient::ConnectionFromClient(NonnullOwnPtr<IPC::Transport> transport)
+     : IPC::ConnectionFromClient<ImageDecoderClientEndpoint, ImageDecoderServerEndpoint>(*this, move(transport), s_client_ids.allocate())
+ {
+     s_connections.set(client_id(), *this);
+-}
+-
++#ifdef AK_OS_ALUMINOS
++    m_native_pool = make<Threading::ThreadPool>();
++#endif
++}
++
++#ifdef AK_OS_ALUMINOS
+ void ConnectionFromClient::die()
+ {
++    auto keep_alive = NonnullRefPtr(*this);
++    stop_native_jobs();
++    if (on_native_disconnect) on_native_disconnect();
++}
++void ConnectionFromClient::stop_native_jobs()
++{
++    if (m_native_stopped) return;
++    m_native_stopped = true;
++#else
++void ConnectionFromClient::die()
++{
++#endif
+     for (auto& [_, job] : m_pending_jobs)
+         job->cancel();
+     m_pending_jobs.clear();
+@@ -43,9 +64,15 @@
+     s_connections.remove(client_id);
+     s_client_ids.deallocate(client_id);
+ 
++#ifdef AK_OS_ALUMINOS
++    // Join before destroying the owner loop: jobs may still enqueue completions
++    // on it. Their callbacks see the cleared pending maps and release safely.
++    m_native_pool = nullptr;
++#else
+     if (s_connections.is_empty()) {
+         Core::Process::terminate_immediately(0);
+     }
++#endif
+ }
+ 
+ static void decode_image_to_bitmaps_and_durations_with_decoder(Gfx::ImageDecoder const& decoder, Optional<Gfx::IntSize> ideal_size, Vector<RefPtr<Gfx::Bitmap>>& bitmaps, Vector<u32>& durations)
+@@ -144,7 +171,11 @@
+ {
+     auto job = make_ref_counted<PendingJob>();
+     auto& main_thread_event_loop = Core::EventLoop::current();
++#ifdef AK_OS_ALUMINOS
++    m_native_pool->submit(
++#else
+     Threading::ThreadPool::the().submit(
++#endif
+         [strong_this = NonnullRefPtr(*this), job, &main_thread_event_loop, request_id, encoded_buffer = move(encoded_buffer), ideal_size = move(ideal_size), mime_type = move(mime_type)]() mutable {
+             auto result = decode_image_to_details(move(encoded_buffer), ideal_size, mime_type);
+ 
+@@ -261,7 +292,11 @@
+ {
+     auto job = make_ref_counted<PendingJob>();
+     auto& main_thread_event_loop = Core::EventLoop::current();
++#ifdef AK_OS_ALUMINOS
++    m_native_pool->submit(
++#else
+     Threading::ThreadPool::the().submit(
++#endif
+         [strong_this = NonnullRefPtr(*this), job, session = move(session), &main_thread_event_loop, session_id, start_frame_index, end_index]() mutable {
+             auto result = [&]() -> ErrorOr<FrameDecodeResult> {
+                 if (job->is_canceled())

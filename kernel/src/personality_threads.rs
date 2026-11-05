@@ -279,6 +279,11 @@ unsafe impl NativeServices for Backend {
         self.check();admit_mapping(self.hooks.mapping_stack).map_err(|error|{
             self.tcb_diagnostic("admission",false,format_args!("error={error:?}"));error
         })?;
+        // A component can create and join many workers before returning to its
+        // supervisor. Retire completed native handles before admitting another
+        // TCB; pthread_join alone does not remove the scheduler registration.
+        // No registry lease or allocation mask is held across this reap.
+        self.reap()?;
         let _mask=Mask::new(self.host);
         let mut reservation=self.records.reserve().ok_or_else(||{
             self.tcb_diagnostic("record-capacity",false,format_args!("error=Exhausted"));Error::Exhausted

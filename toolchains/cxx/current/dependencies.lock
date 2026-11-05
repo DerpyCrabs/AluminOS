@@ -7,3 +7,4 @@ db3ee51752d716118e3ff1109c7920a32dfc29bd414112e8d18ff6280e608c1c llvm-libc.tar.g
 fa80b86e5c2d91c3088b67a128d4070f2520dac6bb823f0538f4870ec9e50942 opengl-registry.tar.gz https://codeload.github.com/KhronosGroup/OpenGL-Registry/tar.gz/6af574a14089ccfee87efe230ebcdd8742859813
 6e5eb863035ad893062a592d7a405c321b2dbc4a821c6f5c607a29adbfd86163 egl-registry.tar.gz https://codeload.github.com/KhronosGroup/EGL-Registry/tar.gz/e964211ff5f7c2bcada786954a16d5b813379395
 7b5158952ebc4e2ce8de19f036b7613e266705003469579d9e98070ead62fc3b skia.tar.gz https://codeload.github.com/google/skia/tar.gz/e7c90ecca9444fe09598f1630ab7cee2c0ee027a
+bbf18c23f17f335ded7274e9fcfcf9b625226f1e6b3b2943992cf63033bbcda4 wuffs.tar.gz https://codeload.github.com/google/wuffs-mirror-release-c/tar.gz/v0.3.5

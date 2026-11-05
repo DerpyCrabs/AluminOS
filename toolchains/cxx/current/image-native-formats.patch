@@ -1,0 +1,27 @@
+--- a/Libraries/LibGfx/ImageFormats/ImageDecoder.cpp
++++ b/Libraries/LibGfx/ImageFormats/ImageDecoder.cpp
+@@ -28,7 +28,9 @@
+         { GIFImageDecoderPlugin::sniff, GIFImageDecoderPlugin::create },
+         { ICOImageDecoderPlugin::sniff, ICOImageDecoderPlugin::create },
+         { JPEGImageDecoderPlugin::sniff, JPEGImageDecoderPlugin::create },
++#ifndef ALUMINOS_NO_JPEGXL
+         { JPEGXLImageDecoderPlugin::sniff, JPEGXLImageDecoderPlugin::create },
++#endif
+         { PNGImageDecoderPlugin::sniff, PNGImageDecoderPlugin::create },
+         { WebPImageDecoderPlugin::sniff, WebPImageDecoderPlugin::create },
+         { AVIFImageDecoderPlugin::sniff, AVIFImageDecoderPlugin::create }
+--- a/Libraries/LibGfx/ImageFormats/GIFLoader.cpp
++++ b/Libraries/LibGfx/ImageFormats/GIFLoader.cpp
+@@ -24,7 +24,11 @@
+ #define WUFFS_CONFIG__MODULE__GIF
+ #define WUFFS_CONFIG__MODULE__LZW
+ 
+-#include <wuffs/wuffs-v0.3.c>
++#ifdef AK_OS_ALUMINOS
++#    include <wuffs-v0.3.c>
++#else
++#    include <wuffs/wuffs-v0.3.c>
++#endif
+ 
+ template<>
+ constexpr bool AllocatedWithSystemAllocator<wuffs_gif__decoder> = true;

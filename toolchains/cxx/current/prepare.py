@@ -55,7 +55,7 @@ def prepare(work):
     tree = work / 'ladybird'
     shutil.copytree(recipe / 'native-runtime', tree / 'Libraries/AluminOSNativeRuntime', dirs_exist_ok=True)
     patches = ('native-runtime.patch', 'platform.patch', 'rust-engine.patch', 'gc-memory.patch', 'gc-lifecycle.patch', 'build-system.patch', 'web-build.patch', 'web-platform.patch', 'wasm-native.patch', 'web-lifecycle.patch', 'anonymous-buffer.patch')
-    patches += ('web-stage-lifecycle.patch', 'web-stage-restart.patch', 'compositor-native.patch', 'web-event-shutdown.patch', 'compositor-native-surfaces.patch', 'ipc-native.patch', 'webview-native-components.patch', 'webview-native-launch.patch', 'web-loader-shutdown.patch', 'webcontent-native-service.patch', 'native-font-catalog.patch', 'compositor-native-service.patch', 'compositor-webgl-capability.patch')
+    patches += ('web-stage-lifecycle.patch', 'web-stage-restart.patch', 'compositor-native.patch', 'web-event-shutdown.patch', 'compositor-native-surfaces.patch', 'ipc-native.patch', 'webview-native-components.patch', 'webview-native-launch.patch', 'web-loader-shutdown.patch', 'webcontent-native-service.patch', 'native-font-catalog.patch', 'compositor-native-service.patch', 'compositor-webgl-capability.patch', 'image-native-service.patch', 'image-native-formats.patch')
     apply_patches(work / 'ladybird.tar.gz', tree, [recipe / name for name in patches])
     shutil.copytree(recipe / 'ipc', tree / 'Libraries/LibIPC', dirs_exist_ok=True)
     for header in (recipe / 'runtime').glob('*.h'):

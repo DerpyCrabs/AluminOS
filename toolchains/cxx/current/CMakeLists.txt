@@ -177,6 +177,7 @@ if(ALUMINOS_CURRENT_BROWSER)
     if(NOT ALUMINOS_CURRENT_WEB)
         message(FATAL_ERROR "Native browser requires --web")
     endif()
+    include("${CMAKE_CURRENT_SOURCE_DIR}/image-decoders.cmake")
     find_package(SDL3 REQUIRED CONFIG)
     foreach(lib LibSandbox LibDevTools LibWebView)
         add_subdirectory("${LADYBIRD_SOURCE_DIR}/Libraries/${lib}" "Libraries/${lib}")
@@ -205,7 +206,7 @@ if(ALUMINOS_CURRENT_BROWSER)
         target_sources(AluminOSCurrentGPU PRIVATE gpu/qualify-backing.cpp)
         target_compile_definitions(AluminOSCurrentGPU PRIVATE ALUMINOS_CURRENT_BROWSER=1)
         foreach(probe AluminOSCurrentJSProbe AluminOSCurrentServiceProbe)
-            target_sources(${probe} PRIVATE fixtures/compositor.cpp)
+            target_sources(${probe} PRIVATE fixtures/compositor.cpp fixtures/images.cpp)
             target_compile_definitions(${probe} PRIVATE ALUMINOS_CURRENT_COMPOSITOR_SERVICE=1)
             target_link_libraries(${probe} PRIVATE AluminOSCurrentCompositor)
             target_include_directories(${probe} SYSTEM PRIVATE "${ALUMINOS_CURRENT_DEPS}/skia" "${ALUMINOS_CURRENT_DEPS}/skia/include")
@@ -213,8 +214,9 @@ if(ALUMINOS_CURRENT_BROWSER)
         # No OpenGL backend is installed. Context creation reports unavailable;
         # Canvas2D and Vulkan page compositing remain enabled.
         target_compile_definitions(AluminOSCurrentCompositor PUBLIC ALUMINOS_COMPOSITOR_NO_WEBGL=1)
-        target_sources(AluminOSCurrentCompositor PRIVATE services/CompositorService.cpp services/BrowserServices.cpp)
-        target_link_libraries(AluminOSCurrentCompositor PUBLIC AluminOSNativeEventLoop LibWebView AluminOSCurrentWebContent)
+        target_sources(AluminOSCurrentCompositor PRIVATE services/CompositorService.cpp services/BrowserServices.cpp services/ImageDecoderService.cpp
+            "${LADYBIRD_SOURCE_DIR}/Services/ImageDecoder/ConnectionFromClient.cpp")
+        target_link_libraries(AluminOSCurrentCompositor PUBLIC AluminOSNativeEventLoop LibWebView AluminOSCurrentWebContent AluminOSCurrentImageDecoders LibThreading)
         foreach(unit ConnectionFromClient ConnectionFromWebContent ConnectionFromPresentation RenderClockConnection AsyncScrollUpdateOutbox BackingStoreManager BitmapExport Canvas2DCommandPlayer
                 CanvasHost CaretBlinkTimer CompositorState ContextPresenter ContextScene ContextState
                 ElasticOverscrollController FramePacer KeyboardScrollController PausedDebuggerOverlay

@@ -28,6 +28,7 @@ uint32_t current_webcontent_probe(bool dedicated);
 uint32_t current_fonts_probe();
 #ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
 uint32_t current_compositor_probe();
+uint32_t current_images_probe();
 #endif
 #endif
 #ifdef ALUMINOS_CURRENT_PAGE
@@ -82,6 +83,7 @@ extern "C" uint32_t aluminos_native_entry_v1()
 #endif
 #ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
     if (auto error = current_compositor_probe()) return error;
+    if (auto error = current_images_probe()) return error;
 #endif
     auto run_js = []() -> uint32_t {
     auto vm = JS::VM::create();

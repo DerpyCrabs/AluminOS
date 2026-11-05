@@ -58,7 +58,8 @@ def main():
         archives += [build/'libAluminOSCurrentCompositor.a', Path(skia[0])/'libskia.a']
         if a.probe == 'full': archives.append(build/'libAluminOSCurrentGPU.a')
     if 'ALUMINOS_CURRENT_BROWSER:UNINITIALIZED=ON' in (build/'CMakeCache.txt').read_text() or 'ALUMINOS_CURRENT_BROWSER:BOOL=ON' in (build/'CMakeCache.txt').read_text():
-        archives.append(build/'libAluminOSCurrentWebContent.a')
+        archives += [build/'libAluminOSCurrentWebContent.a',build/'libAluminOSCurrentImageDecoders.a']
+        archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in ('libavif.a','libdav1d.a','libwebp.a','libwebpdecoder.a','libwebpdemux.a','libwebpmux.a','libsharpyuv.a')]
     archives += sorted(build.glob('Libraries/*/liblagom-*.a'))
     archives += [build/'deps/simdutf/src/libsimdutf.a',build/'deps/zmij/libzmij.a']
     receipt=build/'native-runtime.json'
