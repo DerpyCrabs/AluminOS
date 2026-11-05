@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <AK/Function.h>
+#include <LibGfx/Rect.h>
+#include <AluminOSNativeRuntime/NativeFrameCapture.h>
 #include <AK/ThreadID.h>
 #include <AK/NonnullOwnPtr.h>
 #include <AK/NonnullRefPtr.h>
@@ -25,6 +27,7 @@ public:
     // Terminal teardown only: stop consumers before returning. No per-frame wait
     // is required; normal completion calls release_buffer() asynchronously.
     virtual void shutdown() = 0;
+    virtual void present_with_capture(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale, RefPtr<NativeFrameCapture>) { present(context, content, damage, bitmap, scale); }
 
     void release_buffer(Web::CompositorContextId context, i32 bitmap_id)
     {

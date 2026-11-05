@@ -6,6 +6,8 @@
 #include <LibIPC/Transport.h>
 #include <stdio.h>
 
+namespace { unsigned capture_releases[2]; void release_capture(u64 id) { VERIFY(id == 1 || id == 2); ++capture_releases[id-1]; } }
+
 uint32_t current_native_display_list_probe()
 {
     using List = Compositing::DisplayList;
@@ -14,6 +16,8 @@ uint32_t current_native_display_list_probe()
     List::Properties properties { .id = 17, .compatible_visual_context_tree_structural_epoch = 4,
         .surface_clear_color = Gfx::Color::Red, .root_group_color = Gfx::Color::Blue };
     RefPtr<List> source = MUST(List::create_from_shared_buffer(properties, {}, 0, 0));
+    capture_releases[0] = capture_releases[1] = 0;
+    source->set_native_frame_capture(AluminOS::NativeFrameCapture::adopt(1, 7, 11, 1280, 720, release_capture));
     auto storage = source->rust_handle();
     IPC::MessageBuffer message;
     IPC::Encoder encoder(message);
@@ -23,6 +27,7 @@ uint32_t current_native_display_list_probe()
     // frame must keep the exact snapshot; the shared tape itself is immutable.
     source->set_surface_clear_color(Gfx::Color::Green);
     source->set_root_group_color(Gfx::Color::White);
+    source->set_native_frame_capture(AluminOS::NativeFrameCapture::adopt(2, 7, 12, 640, 480, release_capture));
     source = nullptr;
     RefPtr<List> received;
     receiver->read_as_many_messages_as_possible_without_blocking([&](auto&& incoming) {
@@ -34,10 +39,16 @@ uint32_t current_native_display_list_probe()
     if (!received || received->rust_handle() != storage || received->id() != 17
         || received->compatible_visual_context_tree_structural_epoch() != 4
         || received->surface_clear_color() != Gfx::Color::Red || received->root_group_color() != Gfx::Color::Blue) return 176;
+    auto capture = received->native_frame_capture();
+    if (!capture || capture->id != 1 || capture->view != 7 || capture->revision != 11
+        || capture->width != 1280 || capture->height != 720 || capture_releases[0]) return 181;
+    capture = nullptr;
     // Relaying snapshots must flatten ownership to the original storage owner.
     for (unsigned i = 0; i < 512; ++i) received = received->native_snapshot();
     if (received->rust_handle() != storage || received->tape_size() || received->run_count()) return 177;
+    if (received->native_frame_capture()->id != 1) return 182;
     received = nullptr;
+    if (capture_releases[0] != 1 || capture_releases[1] != 1) return 183;
     for (unsigned failure = 0; failure < 3; ++failure) {
         IPC::MessageBuffer bad;
         IPC::Encoder bad_encoder(bad);

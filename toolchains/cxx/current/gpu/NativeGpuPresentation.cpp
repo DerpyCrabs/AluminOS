@@ -68,6 +68,10 @@ void NativeGpuPresentation::unbind(Web::CompositorContextId context)
 }
 void NativeGpuPresentation::present(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale)
 {
+    present_with_capture(context, content, damage, bitmap, scale, {});
+}
+void NativeGpuPresentation::present_with_capture(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale, RefPtr<NativeFrameCapture> capture)
+{
     m_backend->assert_owner();
     VERIFY(!m_stopped);
     auto buffers = m_surfaces.find(context);
@@ -84,7 +88,7 @@ void NativeGpuPresentation::present(Web::CompositorContextId context, Gfx::IntRe
     image->owner = lease;
     image->poll_ready = Lease::poll;
     image->release = Lease::release;
-    if (!m_admit({context, content, damage, bitmap, scale, *image}))
+    if (!m_admit({context, content, damage, bitmap, scale, *image, move(capture)}))
         image->release(image->owner);
 }
 void NativeGpuPresentation::released(Web::CompositorContextId context, i32 bitmap)

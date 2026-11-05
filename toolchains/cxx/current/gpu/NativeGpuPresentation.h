@@ -21,6 +21,7 @@ public:
         i32 bitmap;
         double scale;
         aluminos_nvk_published_image image;
+        RefPtr<NativeFrameCapture> capture;
     };
     NativeGpuPresentation(NonnullRefPtr<NativeSkiaBackend>, Function<bool(Frame const&)> admit, Function<void(Web::CompositorContextId)> unbind, Function<void()> stop);
     ~NativeGpuPresentation() override;
@@ -29,6 +30,7 @@ public:
     void unbind(Web::CompositorContextId) override;
     void present(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double) override;
     void shutdown() override;
+    void present_with_capture(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double, RefPtr<NativeFrameCapture>) override;
 private:
     struct Lease;
     void released(Web::CompositorContextId, i32);

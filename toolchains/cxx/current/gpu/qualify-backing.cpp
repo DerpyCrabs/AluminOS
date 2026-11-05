@@ -10,6 +10,8 @@
 #include <stdio.h>
 
 namespace {
+unsigned capture_releases;
+void release_capture(u64 id) { VERIFY(id >= 1 && id <= 8); ++capture_releases; }
 u64 now_ns()
 {
     timespec t {};
@@ -45,7 +47,8 @@ void presentation_probe(NativeSkiaBackend& backend)
     Web::CompositorContextId context { 1 };
     Vector<Frame> readers;
     bool reject = false;
-    unsigned released = 0, stopped = 0, unbound = 0;
+    unsigned released = 0, stopped = 0, unbound = 0, captures = 0;
+    capture_releases = 0;
     auto finish = [](Frame frame) {
         auto deadline = now_ns() + 2000000000;
         for (;;) {
@@ -58,6 +61,8 @@ void presentation_probe(NativeSkiaBackend& backend)
     };
     AluminOS::NativeGpuPresentation presentation(backend, [&](Frame const& frame) {
         VERIFY(frame.context == context && frame.scale == 1.0);
+        VERIFY(frame.capture && frame.capture->id == captures && frame.capture->view == 7
+            && frame.capture->width == 32 && frame.capture->height == 16);
         VERIFY(frame.content == Gfx::IntRect(0, 0, 32, 16));
         VERIFY(frame.damage == Gfx::IntRect(1, 2, 3, 4));
         if (reject) return false;
@@ -84,14 +89,15 @@ void presentation_probe(NativeSkiaBackend& backend)
         VERIFY(target.has_value());
         target->surface.canvas().clear(SK_ColorBLUE);
         stores.complete_rendering(target->bitmap_id, true);
-        presentation.present(context, {0, 0, 32, 16}, {1, 2, 3, 4}, target->bitmap_id, 1.0);
+        auto capture = AluminOS::NativeFrameCapture::adopt(++captures, 7, captures, 32, 16, release_capture);
+        presentation.present_with_capture(context, {0, 0, 32, 16}, {1, 2, 3, 4}, target->bitmap_id, 1.0, move(capture));
     };
     allocate({32, 16});
     submit(); submit();
     VERIFY(readers.size() == 2 && !released && !stores.has_available_buffer());
-    VERIFY(backend.publication_count() == 2);
+    VERIFY(backend.publication_count() == 2 && capture_releases == 0);
     finish(readers.take(0));
-    VERIFY(released == 1 && stores.has_available_buffer());
+    VERIFY(released == 1 && capture_releases == 1 && stores.has_available_buffer());
     submit();
     VERIFY(!stores.has_available_buffer() && readers.size() == 2);
     // Reallocation cannot free images still read by the consumer. Old releases
@@ -114,7 +120,7 @@ void presentation_probe(NativeSkiaBackend& backend)
     finish(readers.take(0));
     VERIFY(!stores.has_available_buffer() && backend.publication_count() == 2);
     presentation.shutdown(); presentation.shutdown();
-    VERIFY(stopped == 1 && readers.is_empty() && backend.publication_count() == 0 && released == 8);
+    VERIFY(stopped == 1 && readers.is_empty() && backend.publication_count() == 0 && released == 8 && captures == 8 && capture_releases == 8);
     fprintf(stderr, "current-gpu-presentation: cpu-copy=none lease-retirement=verified blocked-reuse=verified resize-retention=verified rejection=verified unbind-rebind=verified shutdown=verified\n");
 }
 }

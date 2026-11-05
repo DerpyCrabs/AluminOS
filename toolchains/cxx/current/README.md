@@ -341,3 +341,13 @@ browser gate. Bitmap lifetime/extent regressions and the service suite passed in
 `run.uznSy9AP`. Neither run deploys the new engine to A2000. The entry currently
 uses CPU presentation; the OS editor protocol, desktop shell and GPU integration
 remain unfinished.
+
+Native frame captures now travel with immutable display-list snapshots through
+prepared frames, asynchronous GPU completion and native presentation. A capture
+owns one release callback and retains view/revision/viewport metadata independently
+of later producer changes. CPU regression `spark-2/run.2BQHwrSN` checks snapshot
+replacement, relaying and balanced release. GPU regression `mind/run.P39OcaGM`
+passed both cycles, including capture retention across resize, rejection, unbind
+and shutdown (eight publications/eight releases). These checks qualify the
+transport and consumer; the new frontend still needs to obtain real OS captures
+and seal them with its page recordings before A2000 desktop deployment.
