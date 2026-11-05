@@ -86,4 +86,19 @@ NativeBrowserView::~NativeBrowserView()
     // Discard its renderer state explicitly while the IPC endpoint is live.
     if (page().is_open()) page().async_discard_embedded_page();
 }
+ErrorOr<void> NativeBrowserView::configure_display(ScreenRects screens, Optional<u64> display, double frames_per_second)
+{
+    if (screens.rects.is_empty() || screens.rects.size() != screens.available_rects.size()
+        || screens.main_screen_index >= screens.rects.size()
+        || !__builtin_isfinite(frames_per_second) || frames_per_second <= 0)
+        return Error::from_errno(EINVAL);
+    for (size_t i = 0; i < screens.rects.size(); ++i) {
+        if (screens.rects[i].is_empty() || !screens.rects[i].contains(screens.available_rects[i]))
+            return Error::from_errno(EINVAL);
+    }
+    m_screens = move(screens);
+    update_screen_rects();
+    set_display_metadata(display, frames_per_second);
+    return {};
+}
 }

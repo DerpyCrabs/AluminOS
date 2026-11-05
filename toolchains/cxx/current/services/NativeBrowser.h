@@ -30,6 +30,9 @@ public:
     explicit NativeBrowserView(Web::DevicePixelSize);
     ~NativeBrowserView() override;
     void resize(Web::DevicePixelSize);
+    // The desktop supplies the current topology and selected output's rate.
+    // Validate the complete update before publishing any part to the renderer.
+    ErrorOr<void> configure_display(ScreenRects, Optional<u64> display, double frames_per_second);
     Web::DevicePixelSize viewport_size() const override { return m_size; }
     Gfx::IntPoint to_content_position(Gfx::IntPoint point) const override { return point; }
     Gfx::IntPoint to_widget_position(Gfx::IntPoint point) const override { return point; }
@@ -37,5 +40,7 @@ private:
     friend class NativeWebUI;
     Optional<Web::HTML::CrossProcessId> m_web_ui_document;
     Web::DevicePixelSize m_size;
+    Optional<ScreenRects> screen_rects() const override { return m_screens; }
+    Optional<ScreenRects> m_screens;
 };
 }

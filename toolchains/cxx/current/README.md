@@ -59,6 +59,16 @@ origins and page/document identities. Mixing private and ordinary tabs in that
 one client is explicitly rejected. Unsupported helper/options fail explicitly. This trusted
 component transport does not provide process isolation.
 
+`NativeBrowserView::configure_display` accepts desktop-provided screen and work
+area rectangles, selected output identity and a finite positive refresh rate.
+It validates the whole update before changing frontend state, then forwards the
+topology to WebContent and the rate to WebContent/compositor through upstream
+APIs. `run.SMVUAfst` on Spark qualifies a page moving between 720p/120 and
+1080p/60 configurations through JavaScript `screen` dimensions and work areas,
+and rejects malformed topology/rate updates without replacing accepted settings.
+This tests metadata delivery, not hardware refresh or measured frame production;
+the real desktop still needs to supply these values to the replacement frontend.
+
 Display-list IPC snapshots frame properties at send time and retains immutable
 Rust command storage through a typed native attachment. WebContent no longer
 copies the tape into a shared buffer for each compositor update. The receiver

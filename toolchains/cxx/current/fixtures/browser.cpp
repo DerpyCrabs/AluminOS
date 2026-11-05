@@ -201,8 +201,12 @@ uint32_t current_browser_probe()
         {
             OwnPtr<AluminOS::NativeBrowserView> primary = make<AluminOS::NativeBrowserView>(Web::DevicePixelSize { 128, 80 });
             auto& view = *primary;
-            bool title = false, timeout = false;
-            view.on_title_change = [&](Utf16String const& value) { title = value == "native-frontend"sv; };
+            bool title = false, timeout = false, screen120 = false, screen60 = false;
+            view.on_title_change = [&](Utf16String const& value) {
+                title = value == "native-frontend"sv;
+                screen120 = value == "native-screen-120"sv;
+                screen60 = value == "native-screen-60"sv;
+            };
             view.load(URL::Parser::basic_parse("https://example.invalid/native-frontend"sv).value());
             auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [&] { timeout = true; });
             auto poll = Core::Timer::create_repeating(AK::Duration::from_milliseconds(5), [] { });
@@ -210,6 +214,29 @@ uint32_t current_browser_probe()
             while ((!title || !observed.frame.load()) && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             VERIFY(observed.requests.load() == 1);
+            WebView::ViewImplementation::ScreenRects screens {
+                .rects = { { 0, 0, 1920, 1080 }, { 1920, 0, 1280, 720 } },
+                .available_rects = { { 0, 40, 1920, 1040 }, { 1920, 40, 1280, 680 } },
+                .main_screen_index = 1,
+            };
+            view.set_window_position({ 1920, 0 });
+            view.set_window_size({ 128, 80 });
+            MUST(view.configure_display(screens, 29, 120.0));
+            VERIFY(view.display_id() == 29 && view.maximum_frames_per_second() == 120.0);
+            auto malformed = screens;
+            malformed.available_rects.take_last();
+            VERIFY(view.configure_display(move(malformed), 99, 60).is_error());
+            VERIFY(view.configure_display(screens, 99, 0).is_error());
+            VERIFY(view.display_id() == 29 && view.maximum_frames_per_second() == 120.0);
+            view.run_javascript("document.title = screen.width === 1280 && screen.height === 720 && screen.availHeight === 680 ? 'native-screen-120' : 'screen-wrong'"_string);
+            while (!screen120 && !timeout) Core::EventLoop::current().pump();
+            VERIFY(!timeout);
+            screens.main_screen_index = 0;
+            view.set_window_position({ 0, 0 });
+            MUST(view.configure_display(move(screens), 11, 60.0));
+            view.run_javascript("document.title = screen.width === 1920 && screen.height === 1080 && screen.availHeight === 1040 ? 'native-screen-60' : 'screen-wrong'"_string);
+            while (!screen60 && !timeout) Core::EventLoop::current().pump();
+            VERIFY(!timeout && view.display_id() == 11 && view.maximum_frames_per_second() == 60.0);
             VERIFY(AluminOS::NativeWebUI::attach(view, [](auto&, auto, auto) { VERIFY_NOT_REACHED(); }).is_error());
             {
                 AluminOS::NativeBrowserView second({ 96, 64 });
