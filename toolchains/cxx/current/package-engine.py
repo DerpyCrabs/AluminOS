@@ -47,7 +47,41 @@ def main():
     obj = output/'sysdeps_aluminos_glue.cpp.o'
     run('glue', [llvm/'clang++','-I'+str(ROOT/'personality/libc/include'),'-I'+str(proof.parent/'include'),*options,
         '-c',ROOT/'personality/libc/sysdeps/aluminos/glue.cpp','-o',obj],entry/'build/x86_64-libc')
-    run('archive', [llvm/'llvm-ar','rDs',libc,obj])
+    # Stable allocator owners survive TCB reclamation and are reused by later
+    # threads. Keep the frozen SDK immutable and replace only these two members.
+    allocator_source = entry/'native-source/mlibc/options/internal/generic/allocator.cpp'
+    allocator_text = allocator_source.read_text()
+    start = allocator_text.index('struct MemoryPoolPackage {')
+    end = allocator_text.index('constinit mlibc::lazy_eternal<MemoryAllocator>', start)
+    derived_allocator = output/'allocator.cpp'
+    derived_allocator.write_text(allocator_text[:start] + (HERE/'allocator-pools.inc').read_text() + '\n' + allocator_text[end:])
+    derived_sysdeps = output/'sysdeps.cpp'
+    sysdeps_text = (ROOT/'personality/libc/sysdeps/aluminos/sysdeps.cpp').read_text()
+    sysdeps_text = 'extern "C" void aluminos_retire_allocator_pool();\n' + sysdeps_text
+    sysdeps_text = sysdeps_text.replace('    aluminos_libc_v1_ThreadExit();',
+        '    aluminos_retire_allocator_pool();\n    aluminos_libc_v1_ThreadExit();')
+    derived_sysdeps.write_text(sysdeps_text)
+    replacement_objects = [obj]
+    for name, source in [('options_internal_generic_allocator.cpp.o', derived_allocator),
+                         ('sysdeps_aluminos_sysdeps.cpp.o', derived_sysdeps)]:
+        command_file = ROOT/'personality/libc/native-entry/evidence/sections-x86_64/04'/('compile-'+name+'.command.json')
+        if command_file.exists():
+            command = json.loads(command_file.read_text())['argv']
+        else:
+            rows = json.loads((entry/'build/x86_64-libc/compile_commands.json').read_text())
+            import shlex
+            command = shlex.split(next(row['command'] for row in rows if row['output'] == 'libc.a.p/'+name))
+        compile_options = flags([part.replace('/home/crab/Projects/AluminOS-cxx-entry', str(entry)) for part in command])
+        compiled = output/name
+        run('native-'+name, [llvm/'clang++', '-I'+str(HERE/'services'), '-I'+str(proof.parent/'include'),
+            '-I'+str(ROOT/'personality/libc/include'), *compile_options, '-c', source, '-o', compiled], entry/'build/x86_64-libc')
+        replacement_objects.append(compiled)
+    run('archive', [llvm/'llvm-ar','rDs',libc,*replacement_objects])
+    (output/'allocator-pools-inputs.json').write_text(json.dumps({
+        str(path): sha(path) for path in (Path(__file__), HERE/'allocator-pools.inc',
+            HERE/'services/AllocatorPools.h', derived_allocator, derived_sysdeps,
+            allocator_source, ROOT/'personality/libc/sysdeps/aluminos/sysdeps.cpp')
+    }, indent=2)+'\n')
     probe_archive = 'libAluminOSCurrentJSProbe.a' if a.probe == 'full' else 'libAluminOSCurrentServiceProbe.a'
     archives = [build/probe_archive, build/'libAluminOSNativeEventLoop.a', build/'AK/liblagom-ak.a']
     skia = [line.split('=', 1)[1] for line in (build/'CMakeCache.txt').read_text().splitlines()
