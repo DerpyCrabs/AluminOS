@@ -10,10 +10,9 @@
 #include <gpu/ganesh/SkSurfaceGanesh.h>
 #include <stdio.h>
 
-int current_native_video_sampling_probe(NativeSkiaBackend& backend, aluminos_skia_context const& native)
-{
-    struct State { NativeSkiaBackend& backend; VkDevice device; } state {backend,native.device};
-    auto sample = [](void* opaque, aluminos_nvk_video_image const* image) -> bool {
+namespace {
+struct State { NativeSkiaBackend& backend; VkDevice device; char const* decoder; };
+bool sample(void* opaque, aluminos_nvk_video_image const* image) {
         auto& state = *static_cast<State*>(opaque);
         struct Lease final : AluminOS::NativeVideoSurface {
             Lease(AluminOS::NativeVulkanVideoImage image, unsigned& released)
@@ -54,8 +53,19 @@ int current_native_video_sampling_probe(NativeSkiaBackend& backend, aluminos_ski
         state.backend.sk_context()->freeGpuResources();
         state.backend.sk_context()->checkAsyncWorkCompletion();
         if(released!=1) {fprintf(stderr,"SKIA NV12 retained leases=%u\n",1-released);return false;}
-        if(ok) fprintf(stderr,"AluminOS: SKIA video decode=nvdec sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released\n");
+        if(ok) fprintf(stderr,"AluminOS: SKIA video decode=%s sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released\n",state.decoder);
         return ok;
-    };
+}
+}
+
+bool current_native_sample_video_image(NativeSkiaBackend& backend,VkDevice device,aluminos_nvk_video_image const& image,char const* decoder)
+{
+    State state {backend,device,decoder};
+    return sample(&state,&image);
+}
+
+int current_native_video_sampling_probe(NativeSkiaBackend& backend, aluminos_skia_context const& native)
+{
+    State state {backend,native.device,"nvdec"};
     return aluminos_nvk_video_sampling_qualification(&native,sample,&state)?0:236;
 }

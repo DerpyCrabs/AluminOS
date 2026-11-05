@@ -87,9 +87,11 @@ class AssignmentTests(unittest.TestCase):
 
     def test_video_sampling_requires_pixels_lease_and_finished_skia(self):
         marker='AluminOS: SKIA video decode=nvdec sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
+        hardware=marker
+        marker += '\n'+marker.replace('decode=nvdec ', 'decode=ffmpeg-nvdec ')
         finished='AluminOS: SKIA backend=ganesh-vulkan'
         self.assertTrue(v.validate_skia_video_result(marker+'\n'+finished))
-        for bad in (finished,marker,marker+'\n'+marker+'\n'+finished,
+        for bad in (hardware+'\n'+finished,marker.splitlines()[1]+'\n'+finished,finished,marker,marker+'\n'+marker+'\n'+finished,
                     finished+'\n'+marker,marker.replace('upload=0','upload=1')+'\n'+finished,
                     marker.replace('lease=released','lease=pending')+'\n'+finished):
             with self.assertRaises(RuntimeError): v.validate_skia_video_result(bad)
@@ -168,6 +170,7 @@ class AssignmentTests(unittest.TestCase):
         parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests';parent.mkdir(parents=True,exist_ok=True)
         marker='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
         video='AluminOS: SKIA video decode=nvdec sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
+        video += '\n'+video.replace('decode=nvdec ', 'decode=ffmpeg-nvdec ')
         for text,accepted in [('',False),(marker,False),(video+'\n'+marker,True)]:
             out=Path(tempfile.mkdtemp(dir=parent));(out/'serial.log').write_text(text)
             with patch.object(v,'vm'),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):

@@ -708,13 +708,14 @@ def summarize_mesa_motion(serial):
 
 
 def validate_skia_video_result(serial):
-    marker='AluminOS: SKIA video decode=nvdec sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
     lines=serial.splitlines()
-    if lines.count(marker)!=1:
-        raise RuntimeError('Missing unique NVDEC to Skia pixel and lease qualification')
     completed=[i for i,line in enumerate(lines) if line.startswith('AluminOS: SKIA backend=')]
-    if len(completed)!=1 or lines.index(marker)>completed[0]:
-        raise RuntimeError('Video sampling did not precede complete Skia qualification')
+    for decoder in ('nvdec','ffmpeg-nvdec'):
+        marker=f'AluminOS: SKIA video decode={decoder} sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
+        if lines.count(marker)!=1:
+            raise RuntimeError(f'Missing unique {decoder} to Skia pixel and lease qualification')
+        if len(completed)!=1 or lines.index(marker)>completed[0]:
+            raise RuntimeError('Video sampling did not precede complete Skia qualification')
     return True
 
 

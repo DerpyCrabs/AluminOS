@@ -29,6 +29,8 @@ struct aluminos_nvk_scene {
    VkInstance instance;
    VkDevice device;
    VkQueue queue;
+   VkQueue video_queue;
+   uint32_t video_queue_family;
    VkPhysicalDeviceMemoryProperties heaps;
    struct aluminos_nvk_compositor compositor;
    struct aluminos_nvk_surface *surfaces;
@@ -108,7 +110,7 @@ VkResult aluminos_nvk_scene_create(void *borrowed, const struct aluminos_nvk_mem
    if (!s->owner) goto fail;
 #define CHECK(call) do { result = (call); if (result != VK_SUCCESS) { fprintf(stderr, "NVK scene " #call " failed: %d\n", result); goto fail; } } while (0)
    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-      .pApplicationName = "AluminOS desktop", .apiVersion = VK_API_VERSION_1_1 };
+      .pApplicationName = "AluminOS desktop", .apiVersion = VK_API_VERSION_1_3 };
    VkInstanceCreateInfo instance = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
    CHECK(aluminos_nvk_create_instance(s->owner, aluminos_nvk_owner_callbacks(), info, &instance, NULL, &s->instance));
    PFN_vkEnumeratePhysicalDevices enumerate = (void *)nvk_GetInstanceProcAddr(s->instance, "vkEnumeratePhysicalDevices");
@@ -152,6 +154,8 @@ VkResult aluminos_nvk_scene_create(void *borrowed, const struct aluminos_nvk_mem
       .enabledExtensionCount=video_family==UINT32_MAX?0:5,.ppEnabledExtensionNames=video_extensions };
    CHECK(nvk_CreateDevice(physical, &device, NULL, &s->device));
    VK(s)->GetDeviceQueue(s->device, 0, 0, &s->queue);
+   s->video_queue_family=video_family;
+   if(video_family!=UINT32_MAX)VK(s)->GetDeviceQueue(s->device,video_family,0,&s->video_queue);
    struct aluminos_nvk_scanout_info mode;
    CHECK(aluminos_nvk_present_info(s->device, &mode));
    /* Descriptor allocation limit is a resource admission policy, not a window
@@ -510,5 +514,6 @@ VkResult aluminos_nvk_scene_skia_context(struct aluminos_nvk_scene *s, struct al
    if (aluminos_nvk_present_info(s->device,&mode)!=VK_SUCCESS) return VK_ERROR_INITIALIZATION_FAILED;
    out->format=mode.format;
    out->sampler_ycbcr=VK_TRUE;
+   out->video_queue=s->video_queue;out->video_queue_family=s->video_queue_family;
    return out->device_proc ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }

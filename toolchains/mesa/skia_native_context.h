@@ -18,6 +18,8 @@ struct aluminos_skia_context {
     uint32_t width,height;
     VkFormat format;
     VkBool32 sampler_ycbcr;
+    VkQueue video_queue;
+    uint32_t video_queue_family;
 };
 VkResult aluminos_nvk_scene_skia_context(struct aluminos_nvk_scene*,struct aluminos_skia_context*);
 struct aluminos_nvk_published_image;
