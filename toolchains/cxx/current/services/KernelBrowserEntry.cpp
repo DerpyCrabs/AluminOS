@@ -147,6 +147,7 @@ struct Root {
     u64 last_view { 0 };
     HashMap<u64, Web::DevicePixelSize> sizes;
     HashTable<u64> pending_configures;
+    HashMap<u64, NonnullRefPtr<NativeRetirement>> retirements;
 #ifdef ALUMINOS_CURRENT_DESKTOP
     pthread_t gpu_thread {};
     bool gpu_started { false };
@@ -563,12 +564,14 @@ extern "C" u32 aluminos_shell_v1_close(u64 id)
 {
     aluminos_browser_v1_assert_owner_thread();
     if (!root || root->closed || (!root->sizes.contains(id) || id == root->shared->view_id)) return ALUMINOS_BROWSER_ENTRY_STATE;
-    auto status = post_views([shared = root->shared,id](auto& views) {
-        views.close(id);
+    auto retirement = NativeRetirement::create(id);
+    auto status = post_views([shared = root->shared,id,retirement](auto& views) {
+        if (!views.close(id,retirement)) retirement->complete(ENOENT);
         MutexLocker lock(shared->metadata_mutex);
         shared->metadata.remove(id);
     });
     if (!status) {
+        root->retirements.set(id,move(retirement));
         // Revoke synchronous OS-to-JS calls immediately, including an installer
         // already in flight. UI/page/GPU retirement completes independently.
         root->documents.revoke(id);
@@ -640,4 +643,25 @@ extern "C" u32 aluminos_shell_v1_load_url(u64 id,uint8_t const* bytes,size_t len
         root->shell_installers.remove(id);
     }
     return status == ALUMINOS_BROWSER_ENTRY_QUEUE_FULL ? ALUMINOS_INTERACTION_BUSY : status;
+}
+
+extern "C" u32 aluminos_shell_v1_stopped(u64 id)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root) return 0;
+    auto found = root->retirements.find(id);
+    if (found == root->retirements.end()) return 0;
+    auto outcome = found->value->outcome();
+    if (!outcome.has_value()) return 0;
+    if (outcome.value()) { root->shared->stopping.store(true); return 0; }
+    return 1;
+}
+extern "C" void aluminos_shell_v1_forget_stopped(u64 id)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root) return;
+    auto found = root->retirements.find(id);
+    if (found == root->retirements.end()) return;
+    VERIFY(found->value->outcome().has_value() && found->value->outcome().value() == 0);
+    root->retirements.remove(id);
 }

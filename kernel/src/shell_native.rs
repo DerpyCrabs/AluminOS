@@ -54,8 +54,6 @@ unsafe extern "C" {
  fn aluminos_shell_v1_start_desktop(view:u64,html:*const u8,length:usize)->u32;
  fn aluminos_shell_v1_tick(view:u64);
  fn aluminos_shell_v1_configure_ready(view:u64);
- fn aluminos_shell_v1_collect_retired_at_boundary();
- fn aluminos_shell_v1_retirement_due()->u32;
 }
 pub fn start() {
  let owner=shell_owner();owner.assert_owner();
@@ -85,7 +83,7 @@ fn configure_applied(view:u64,generation:u64) {
 pub fn tick() {
  crate::derp_native::poll();
  // SAFETY: outer owner pump returned; no callback, mask or native borrow spans it.
- unsafe {if aluminos_shell_v1_retirement_due()!=0 {aluminos_shell_v1_collect_retired_at_boundary();}aluminos_shell_v1_tick(2)}
+ unsafe {aluminos_shell_v1_tick(2)}
 }
 
 #[unsafe(no_mangle)]

@@ -98,12 +98,19 @@ ErrorOr<void> NativeBrowserView::configure_frame(NonnullRefPtr<NativeFrameCaptur
     handle_resize();
     return {};
 }
+void NativeBrowserView::retire(NonnullRefPtr<NativeRetirement> retirement)
+{
+    VERIFY(retirement->view() == m_native_id && !m_retirement_requested);
+    m_retirement_requested = true;
+    if (!page().is_open()) { retirement->complete(EPIPE); return; }
+    page().async_discard_native_page(move(retirement));
+}
 NativeBrowserView::~NativeBrowserView()
 {
     // ViewImplementation retires UI bookkeeping. This embedding shares one
     // WebContent across tabs, so process exit cannot retire the removed page.
     // Discard its renderer state explicitly while the IPC endpoint is live.
-    if (page().is_open()) page().async_discard_embedded_page();
+    if (!m_retirement_requested && page().is_open()) page().async_discard_embedded_page();
 }
 ErrorOr<void> NativeBrowserView::configure_display(ScreenRects screens, Optional<u64> display, double frames_per_second)
 {

@@ -32,11 +32,13 @@ NativeBrowserView* NativeBrowserViews::find(u64 id)
     auto entry = m_views.find(id);
     return entry == m_views.end() ? nullptr : entry->value.ptr();
 }
-bool NativeBrowserViews::close(u64 id)
+bool NativeBrowserViews::close(u64 id, RefPtr<NativeRetirement> retirement)
 {
     VERIFY(m_owner.is_current_thread());
+    if (retirement && retirement->view() != id) return false;
     // Remove before destroying: callbacks cannot rediscover a retiring view.
     auto removed = m_views.take(id);
+    if (removed.has_value() && retirement) removed.value()->retire(retirement.release_nonnull());
     return removed.has_value();
 }
 void NativeBrowserViews::clear()

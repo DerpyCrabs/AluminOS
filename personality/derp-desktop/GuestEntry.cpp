@@ -191,7 +191,6 @@ u32 retire_runtime(u64 id)
         if(aluminos_shell_v1_close(id))return 0;
         runtime->value.closed=true;
     }
-    aluminos_shell_v1_collect_retired();
     if(!aluminos_shell_v1_stopped(id))return 0;
     aluminos_shell_v1_forget_stopped(id);runtimes.remove(id);
     dbgln("derp-runtime retired host={}",id);
@@ -221,7 +220,7 @@ extern "C" DerpCreateResult aluminos_derp_v1_create(uint64_t runtime,uint64_t vi
         runtimes.set(runtime,{parsed.value()});
         auto host=aluminos_shell_v1_open_url_result(runtime,1,1,url,length,install_runtime,&profile(),false);
         if(host.status) {
-            if(host.producer_state==2) {auto& failed=runtimes.find(runtime)->value;failed.obsolete=true;failed.closed=true;aluminos_shell_v1_collect_retired();}
+            if(host.producer_state==2) {auto& failed=runtimes.find(runtime)->value;failed.obsolete=true;failed.closed=true;}
             else runtimes.remove(runtime);
             return {host.status,0,0};
         }
@@ -253,10 +252,10 @@ extern "C" uint32_t aluminos_derp_v1_stop(uint64_t view)
     }
     if(producer->value.unmounting) {producer->value.phase=Producer::Draining;return 0;}
     auto status=aluminos_shell_v1_close(view);
-    // An initialization failure is already in the factory's retiring roots.
+    // An initialization failure may already own a pending producer retirement.
     if (status && !(status==2 && producer->value.phase==Producer::Draining)) return status;
     producer->value.phase=Producer::Draining;producer->value.closed=true;
-    aluminos_shell_v1_collect_retired();return 0;
+    return 0;
 }
 extern "C" uint32_t aluminos_derp_v1_quiescent(uint64_t view)
 {
@@ -268,7 +267,6 @@ extern "C" uint32_t aluminos_derp_v1_quiescent(uint64_t view)
         if(aluminos_shell_v1_close(view)) return 0;
         producer->value.closed=true;
     }
-    aluminos_shell_v1_collect_retired();
     return aluminos_shell_v1_stopped(view);
 }
 extern "C" void aluminos_derp_v1_forget(uint64_t view)

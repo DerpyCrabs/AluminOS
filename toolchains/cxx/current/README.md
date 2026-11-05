@@ -6,7 +6,7 @@ Skia 148. This port replaces the January browser; do not add an old-engine
 fallback. Generic native libc/toolchain inputs are reused, not the old browser.
 
 **The current engine has not yet replaced the deployed desktop image.** The
-GPU desktop entry compiles, but shell retirement, application profiles and the
+GPU desktop entry compiles, but full shell integration, application profiles and the
 OS editor/IME protocol remain unfinished. Kernel build checks intentionally
 reject that incomplete desktop integration. Sustained 720p120 and browser
 hardware video decoding are not verified or complete.
@@ -16,6 +16,12 @@ hardware video decoding are not verified or complete.
 - The OS owner hosts WebContent and synchronous DOM/OS bindings. The frontend,
   HTTP proxy and compositor have separate owners. Synchronous WebContent calls
   must not target its own owner; factory validation rejects that with `EDEADLK`.
+- Closing a window sends WebContent discard followed by a retirement barrier on
+  its compositor connection. `NativeRetirement` reports success only after that
+  ordered stream reaches the compositor and wakes its owner. It does not wait
+  for already-transferred image leases. Missing pages and lost connections are
+  errors, not successful retirement. The OS/app callers no longer schedule
+  periodic GC to discover producer shutdown.
 - `NativeComponent` stops and joins services before their borrowed resources
   disappear. The browser entry owns a joinable compositor thread; the shell
   adapter does not start a second detached one. GPU retirement follows service
@@ -111,6 +117,11 @@ Reports below are under `target/remote-evidence/<runner>/`; retained remote buil
 paths and raw logs are linked from each report. Earlier chronology remains in
 Git and retained artifacts, rather than being a second implementation plan.
 
+- `spark-2/run.Zq8EHNNy`: host outcome succeeds. A real page closes through the
+  WebContent/compositor retirement barrier, after presentation-context removal;
+  mismatched native identities and already-removed pages cannot report success.
+  Other windows continue rendering. This is CPU component verification, not a
+  complete A2000 desktop close/shutdown check.
 - `spark-2/run.US3OfcQG`: host outcome succeeds. Actual frontend fixtures cover
   direct HTTPS window navigation, rejection before identity consumption, no
   shell bindings on network pages, independent windows, DOM keyboard/wheel

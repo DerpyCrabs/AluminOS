@@ -4,6 +4,7 @@
 #include "../../../../personality/browser-shell/ViewMetadata.h"
 #include <AluminOSNativeRuntime/NativeFrameCapture.h>
 #include <AluminOSNativeRuntime/NativeDocumentBindings.h>
+#include <AluminOSNativeRuntime/NativeRetirement.h>
 #include <LibWebView/ViewImplementation.h>
 
 namespace AluminOS {
@@ -33,6 +34,7 @@ public:
     NativeBrowserView(u64 native_id, Web::DevicePixelSize);
     ~NativeBrowserView() override;
     void resize(Web::DevicePixelSize);
+    void retire(NonnullRefPtr<NativeRetirement>);
     AluminOSShell::ViewMetadata metadata() const;
     // Trusted embedding HTML only, after load completion. Bound to that document.
     ErrorOr<void> attach_native_bindings(NonnullRefPtr<NativeDocumentBindings>);
@@ -48,6 +50,7 @@ private:
     Optional<Web::HTML::CrossProcessId> m_web_ui_document;
     Optional<Web::HTML::CrossProcessId> m_native_bindings_document;
     u64 const m_native_id;
+    bool m_retirement_requested { false };
     Web::DevicePixelSize m_size;
     Optional<ScreenRects> screen_rects() const override { return m_screens; }
     Optional<ScreenRects> m_screens;

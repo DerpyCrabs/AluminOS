@@ -1,0 +1,86 @@
+--- a/Services/WebContent/WebContentServer.ipc
++++ b/Services/WebContent/WebContentServer.ipc
+@@ -1,3 +1,4 @@
++#include <AluminOSNativeRuntime/NativeRetirementIPC.h>
+ #include <AluminOSNativeRuntime/NativeDocumentBindingsIPC.h>
+ #include <AluminOSNativeRuntime/NativeFrameCaptureIPC.h>
+ #include <LibCore/SharedVersion.h>
+@@ -129,6 +130,7 @@
+     set_hosted_root_viewport(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::DevicePixelSize size, Web::DevicePixelRect viewport_intersection, double device_pixel_ratio) =|
+     run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> navigable_ids, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown) =|
+     discard_embedded_page(Web::PageId page_id) =|
++    discard_native_page(Web::PageId page_id, NonnullRefPtr<AluminOS::NativeRetirement> retirement) =|
+     queue_navigation_api_state_clear_task(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+     continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::HistoryNavigationPopulation population) =|
+     run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, Optional<Web::HTML::NavigationSourceSnapshot> source_snapshot_params) =|
+--- a/Services/WebContent/ConnectionFromClient.h
++++ b/Services/WebContent/ConnectionFromClient.h
+@@ -155,6 +155,7 @@
+     virtual void set_rendering_stats_displayed(Web::PageId, Web::HTML::CrossProcessId, bool) override;
+     virtual void run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> navigable_ids, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown) override;
+     virtual void discard_embedded_page(Web::PageId page_id) override;
++    virtual void discard_native_page(Web::PageId, NonnullRefPtr<AluminOS::NativeRetirement>) override;
+     virtual void queue_navigation_api_state_clear_task(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
+     virtual void run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, Optional<Web::HTML::NavigationSourceSnapshot> source_snapshot_params) override;
+     virtual void clear_ongoing_history_traversal(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id) override;
+--- a/Services/WebContent/ConnectionFromClient.cpp
++++ b/Services/WebContent/ConnectionFromClient.cpp
+@@ -659,6 +659,19 @@
+         page->did_receive_unload_check_result(check_id, result);
+ }
+ 
++void ConnectionFromClient::discard_native_page(Web::PageId page_id, NonnullRefPtr<AluminOS::NativeRetirement> retirement)
++{
++    if (!page(page_id).has_value()) { retirement->complete(ENOENT); return; }
++    discard_embedded_page(page_id);
++    // Context destruction and this barrier share the same ordered connection.
++    // Late frame submissions refer to destroyed contexts and cannot publish.
++    if (!m_compositor_connection || !m_compositor_connection->is_open()) {
++        retirement->complete(EPIPE);
++        return;
++    }
++    m_compositor_connection->async_native_retirement_barrier(move(retirement));
++}
++
+ void ConnectionFromClient::discard_embedded_page(Web::PageId page_id)
+ {
+     auto page = this->page(page_id);
+--- a/Services/Compositor/CompositorWebContentServer.ipc
++++ b/Services/Compositor/CompositorWebContentServer.ipc
+@@ -1,3 +1,4 @@
++#include <AluminOSNativeRuntime/NativeRetirementIPC.h>
+ #include <AluminOSNativeRuntime/NativeFrameBatch.h>
+ #include <AluminOSNativeRuntime/NativeFrameCaptureIPC.h>
+ #include <AK/NonnullRefPtr.h>
+@@ -34,6 +35,7 @@
+     set_parent_context(Web::CompositorContextId context_id, Optional<Web::CompositorContextId> parent_context_id) =|
+     stop_presenting_to_client(Web::CompositorContextId context_id) =|
+     destroy_context(Web::CompositorContextId context_id) =|
++    native_retirement_barrier(NonnullRefPtr<AluminOS::NativeRetirement> retirement) =|
+ 
+     update_display_list(Web::CompositorContextId context_id, NonnullRefPtr<Compositing::DisplayList> display_list, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Compositing::ScrollStateSnapshot scroll_state_snapshot) =|
+     update_display_list_resources(Web::CompositorContextId context_id, Compositing::DisplayListResourceTransaction resource_transaction) =|
+--- a/Services/Compositor/ConnectionFromWebContent.h
++++ b/Services/Compositor/ConnectionFromWebContent.h
+@@ -50,6 +50,7 @@
+     virtual void set_parent_context(Web::CompositorContextId, Optional<Web::CompositorContextId>) override;
+     virtual void stop_presenting_to_client(Web::CompositorContextId) override;
+     virtual void destroy_context(Web::CompositorContextId) override;
++    virtual void native_retirement_barrier(NonnullRefPtr<AluminOS::NativeRetirement>) override;
+     virtual void update_display_list(Web::CompositorContextId, NonnullRefPtr<Compositing::DisplayList>, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction, Compositing::ScrollStateSnapshot) override;
+     virtual void update_visual_context_tree(Web::CompositorContextId, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction) override;
+     virtual void update_scroll_state(Web::CompositorContextId, Compositing::ScrollStateSnapshot, Compositing::KeyboardScrollState) override;
+--- a/Services/Compositor/ConnectionFromWebContent.cpp
++++ b/Services/Compositor/ConnectionFromWebContent.cpp
+@@ -230,6 +230,11 @@
+     if (!context_is_owned_by_this_connection(context_id))
+         return;
+     m_compositor_state->stop_presenting_to_client(context_id);
++}
++
++void ConnectionFromWebContent::native_retirement_barrier(NonnullRefPtr<AluminOS::NativeRetirement> retirement)
++{
++    retirement->complete(0);
+ }
+ 
+ void ConnectionFromWebContent::destroy_context(Web::CompositorContextId context_id)

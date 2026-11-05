@@ -23,6 +23,7 @@
 #include <LibGfx/Bitmap.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/CanonicalTraversable.h>
+#include <LibWebView/WebContentClient.h>
 #include <stdio.h>
 
 namespace {
@@ -396,7 +397,18 @@ uint32_t current_browser_probe()
                 VERIFY(!timeout && observed.requests.load() == 2);
                 VERIFY(second.url().serialize() == "https://example.invalid/second-native"sv);
                 VERIFY(second.attach_native_bindings(wrong_bindings).is_error());
-                VERIFY(views.close(42));
+                auto retired_page_id = second.page().id();
+                auto retired_before = observed.retired.load();
+                auto retirement = AluminOS::NativeRetirement::create(42);
+                VERIFY(!retirement->outcome().has_value());
+                VERIFY(!views.close(42,AluminOS::NativeRetirement::create(43)) && views.find(42));
+                VERIFY(views.close(42,retirement));
+                while (!retirement->outcome().has_value() && !timeout) Core::EventLoop::current().pump();
+                VERIFY(!timeout && retirement->outcome().value() == 0 && observed.retired.load() > retired_before);
+                auto missing = AluminOS::NativeRetirement::create(42);
+                view.page().client().async_discard_native_page(retired_page_id,missing);
+                while (!missing->outcome().has_value() && !timeout) Core::EventLoop::current().pump();
+                VERIFY(!timeout && missing->outcome().value() == ENOENT);
                 VERIFY(!views.find(42) && views.create(42,{96,64}).is_error());
             }
             // Closing one tab must leave the shared WebContent and first page live.

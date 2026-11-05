@@ -14,7 +14,7 @@ public:
     ErrorOr<NativeBrowserView*> create(u64, Web::DevicePixelSize);
     ErrorOr<NativeBrowserView*> open_url(u64, Web::DevicePixelSize, URL::URL const&, RefPtr<NativeFrameCapture> = {});
     NativeBrowserView* find(u64);
-    bool close(u64);
+    bool close(u64, RefPtr<NativeRetirement> = {});
     void clear();
 private:
     AK::ThreadID m_owner { AK::ThreadID::current() };

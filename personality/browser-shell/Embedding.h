@@ -22,13 +22,14 @@ uint32_t aluminos_shell_v1_pointer(uint64_t view, uint32_t kind, int32_t x, int3
 extern "C" void aluminos_shell_v1_notify(uint64_t view);
 extern "C" uint32_t aluminos_shell_v1_load_url(uint64_t view,const uint8_t* url,size_t length);
 
+// True only after WebContent discard and the compositor retirement barrier.
+// Transferred GPU image leases remain owned by their consumers.
 extern "C" uint32_t aluminos_shell_v1_stopped(uint64_t view);
 
 extern "C" uint32_t aluminos_shell_v1_create_profile(uint64_t view,uint32_t width,uint32_t height,
     const uint8_t* html,size_t length,AluminOSShell::InstallBindings,AluminOSShell::ViewProfile const*);
 extern "C" uint32_t aluminos_shell_v1_open_url(uint64_t view,uint32_t width,uint32_t height,
     const uint8_t* url,size_t length,AluminOSShell::InstallBindings,AluminOSShell::ViewProfile const*);
-extern "C" void aluminos_shell_v1_collect_retired();
 extern "C" void aluminos_shell_v1_forget_stopped(uint64_t view);
 
 // Producer state is about THIS fresh factory attempt. The caller must own a
@@ -41,13 +42,6 @@ extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(uint64_t vi
 // Owner-only call into the live view's active realm. Callback is static and
 // returns its own admission/error status; no native borrow/mask may span it.
 extern "C" uint32_t aluminos_shell_v1_request_close(uint64_t view,uint32_t (*invoke)(uint64_t,JS::VM&));
-
-// Called only after the outer engine pump returns to its Rust owner boundary,
-// outside all JS callbacks, native borrows and allocator masks. collect_retired
-// requests work; stopped remains false until collection/join/FIFO drain finish.
-extern "C" void aluminos_shell_v1_collect_retired_at_boundary();
-
-extern "C" uint32_t aluminos_shell_v1_retirement_due();
 
 extern "C" uint32_t aluminos_shell_v1_interaction_focus(uint64_t view,uint32_t active);
 // 0 adopts one owned key; 12 is pre-admission BUSY and changes nothing.
