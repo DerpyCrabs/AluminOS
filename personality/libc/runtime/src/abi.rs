@@ -41,6 +41,11 @@ pub struct Open {
     pub append: bool,
     pub close_on_exec: bool,
 }
+pub fn creation_permissions(mode: u32) -> Result<Permissions> {
+    // No uid/gid policy exists yet: unsupported grants must not be discarded.
+    if mode & !0o700 != 0 { return Err(Error::Unsupported); }
+    Ok(Permissions { read: mode & 0o400 != 0, write: mode & 0o200 != 0, execute: mode & 0o100 != 0 })
+}
 pub fn open(flags: i32, mode: u32) -> Result<Open> {
     const ALLOWED: i32 = 3 | 0o100 | 0o200 | 0o1000 | 0o2000 | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_LARGEFILE;
     if flags & !ALLOWED != 0 {
@@ -58,10 +63,7 @@ pub fn open(flags: i32, mode: u32) -> Result<Open> {
     if (exclusive && !create) || (truncate && !access.writable()) {
         return Err(Error::Invalid);
     }
-    // This stage has no uid/gid/access-policy mapping. Do not silently discard it.
-    if create && mode & !0o700 != 0 {
-        return Err(Error::Unsupported);
-    }
+    let permissions = creation_permissions(if create { mode } else { 0 })?;
     Ok(Open {
         native: OpenOptions {
             access,
@@ -70,11 +72,7 @@ pub fn open(flags: i32, mode: u32) -> Result<Open> {
             truncate,
             directory: flags & O_DIRECTORY != 0,
             follow_links: flags & O_NOFOLLOW == 0,
-            permissions: Permissions {
-                read: create && mode & 0o400 != 0,
-                write: create && mode & 0o200 != 0,
-                execute: create && mode & 0o100 != 0,
-            },
+            permissions,
         },
         append: flags & 0o2000 != 0,
         close_on_exec: flags & O_CLOEXEC != 0,

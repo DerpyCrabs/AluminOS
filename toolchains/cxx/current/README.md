@@ -115,6 +115,14 @@ TCB registration exhaustion: native worker creation now reaps completed schedule
 handles before admitting another TCB; merely joining pthreads had left those
 registrations until component exit. The preceding failing runs remain archived.
 
+Native profile directory creation now uses filesystem capabilities, including
+relative CWD resolution and parent permissions. Owner-mode and umask translation
+remain explicit; unsupported group/world grants fail. The upstream
+`WebView::Profile::create` creates and reopens its real directory layout in
+`target/remote-evidence/spark-2/run.VDxysrpV/` (invocation
+`run-1793848081270030995-1712104`, full host validation passed). Native filesystem
+and libc host tests also pass; transcript: `target/ladybird-upgrade/profile-host-tests.log`.
+
 ## Build and qualify
 
 Build only on Spark 2. Use the isolated native mlibc/libc++ SDK under

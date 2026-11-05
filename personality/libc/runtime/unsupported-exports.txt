@@ -13,7 +13,6 @@ GetSockopt
 Ioctl
 Link
 Listen
-Mkdir
 MsgRecv
 MsgSend
 Peername

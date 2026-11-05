@@ -504,7 +504,7 @@ macro_rules! export_runtime {
             path: *const core::ffi::c_char,
             mode: u32,
         ) -> i32 {
-            $slot.get().unsupported()
+            unsafe { $slot.get().mkdir(path, mode) }
         }
         #[unsafe(no_mangle)]
         #[allow(unused_variables)]

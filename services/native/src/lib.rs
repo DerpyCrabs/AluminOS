@@ -269,6 +269,11 @@ pub unsafe trait NativeServices {
         if !alignment_pages.is_power_of_two() { return Err(Error::Invalid); }
         if alignment_pages == 1 { self.allocate_pages(count) } else { Err(Error::Unsupported) }
     }
+    /// Create exactly one directory, checking parent traversal/write authority.
+    /// Failure leaves the namespace unchanged; never creates missing ancestors.
+    fn create_directory(&self, _path: &[u8], _permissions: Permissions) -> Result<()> { Err(Error::Unsupported) }
+    /// Resolve against an authentic owned directory capability.
+    fn relative_create_directory(&self, _directory: &Self::OwnedFile, _path: &[u8], _permissions: Permissions) -> Result<()> { Err(Error::Unsupported) }
     fn open(&self, path: &[u8], options: OpenOptions) -> Result<Self::OwnedFile>;
     fn read_at(&self, file: &Self::OwnedFile, offset: u64, output: &mut [u8]) -> Result<usize>;
     /// Append selection and writing must be atomic against all opens of the file.

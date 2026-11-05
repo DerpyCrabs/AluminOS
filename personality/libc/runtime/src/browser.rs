@@ -243,6 +243,22 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             other => code(other),
         }
     }
+    pub unsafe fn mkdir(&self, path: *const c_char, mode: u32) -> i32 {
+        self.check();
+        code((|| {
+            let path = unsafe { string(path, PATH_MAX) }?;
+            if path.is_empty() { return Err(Error::Missing); }
+            self.state(|s| {
+                let permissions = abi::creation_permissions(mode & !s.umask)?;
+                if path[0] == b'/' { self.backend.create_directory(path, permissions) }
+                else if let Some(cwd) = &s.cwd { self.backend.relative_create_directory(cwd, path, permissions) }
+                else {
+                    let mut scratch = [0; PATH_MAX];
+                    self.backend.create_directory(absolute(&s.cwd_path[..s.cwd_len], path, &mut scratch)?, permissions)
+                }
+            })
+        })())
+    }
     pub unsafe fn chdir(&self, path: *const c_char) -> i32 {
         self.check();
         code((|| {

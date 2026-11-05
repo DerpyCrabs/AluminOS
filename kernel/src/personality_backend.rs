@@ -217,6 +217,22 @@ impl FileStore {
         }
         Ok(index)
     }
+    fn create_directory(&mut self, p: &str, permissions: Permissions, now: Timestamp) -> Result<()> {
+        path(p.as_bytes())?; self.traverse(p)?; valid_time(now)?;
+        if self.fs.metadata(p).is_ok() { return Err(Error::AlreadyExists); }
+        if !self.policy.allow_create || !permits(self.policy.maximum_created, permissions) { return Err(Error::Denied); }
+        let parent = p.rsplit_once('/').ok_or(Error::Invalid)?.0;
+        let parent = if parent.is_empty() { "/" } else { parent };
+        let parent_index = self.index(parent)?;
+        if self.objects[parent_index].metadata.kind != FileKind::Directory { return Err(Error::NotDirectory); }
+        let grant = self.objects[parent_index].metadata.permissions;
+        if !grant.write || !grant.execute { return Err(Error::Denied); }
+        self.objects.try_reserve(1).map_err(|_|Error::Exhausted)?;
+        let owned = String::from(p);
+        self.fs.create_dir(p).map_err(fs_error)?;
+        self.objects.push(Object { path: owned, metadata: metadata(self.objects.len() as u64 + 1, FileKind::Directory, permissions, now) });
+        Ok(())
+    }
     fn metadata(&mut self, i: usize) -> Result<Metadata> {
         let object = self.objects.get(i).ok_or(Error::BadHandle)?;
         let mut m = object.metadata;
@@ -810,6 +826,17 @@ mod production {
             }
             #[cfg(not(feature="test-cxx"))]
             {let _=count;Err(Error::Unsupported)}
+        }
+        fn create_directory(&self, bytes: &[u8], permissions: Permissions) -> Result<()> {
+            self.check(); let _mask=IrqMask::new(self.host); let now=self.time()?;
+            self.with_files(|s| {let p=s.resolve("/",bytes)?; s.create_directory(&p,permissions,now)})
+        }
+        fn relative_create_directory(&self, directory:&OwnedFile, bytes:&[u8], permissions:Permissions)->Result<()> {
+            self.check(); let _mask=IrqMask::new(self.host); self.validate(directory)?; let now=self.time()?;
+            match directory.resource {
+                Resource::File(i)=>self.with_files(|s| {let p=s.directory_path(i,bytes)?;s.create_directory(&p,permissions,now)}),
+                _=>Err(Error::NotDirectory),
+            }
         }
         fn open(&self, bytes: &[u8], options: OpenOptions) -> Result<OwnedFile> {
             self.check(); let _mask = IrqMask::new(self.host);

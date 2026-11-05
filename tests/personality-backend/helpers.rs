@@ -211,3 +211,25 @@ fn wait_registry_owners_can_cross_cpu_boundaries() {
     fn transferable<T: Send>() {}
     transferable::<WaitRegistry>();
 }
+
+#[test]
+fn directory_creation_obeys_parent_capability_and_is_atomic_on_failure() {
+    let mut s = store();
+    s.create_directory("/profile", permissions(), now(2)).unwrap();
+    let parent = s.index("/profile").unwrap();
+    assert_eq!(s.metadata(parent).unwrap().kind, FileKind::Directory);
+    let child = s.directory_path(parent, b"cache").unwrap();
+    s.create_directory(&child, permissions(), now(3)).unwrap();
+    let count = s.objects.len();
+    assert_eq!(s.create_directory("/profile", permissions(), now(4)), Err(Error::AlreadyExists));
+    assert_eq!(s.create_directory("/missing/child", permissions(), now(4)), Err(Error::Missing));
+    s.open("/file", options(), now(4)).unwrap();
+    assert_eq!(s.create_directory("/file/child", permissions(), now(5)), Err(Error::NotDirectory));
+    s.objects[parent].metadata.permissions.write = false;
+    assert_eq!(s.create_directory("/profile/denied", permissions(), now(5)), Err(Error::Denied));
+    assert!(s.fs.metadata("/profile/denied").is_err());
+    assert_eq!(s.objects.len(), count + 1);
+    s.policy.maximum_created.execute = false;
+    assert_eq!(s.create_directory("/denied", permissions(), now(5)), Err(Error::Denied));
+    assert!(s.fs.metadata("/denied").is_err());
+}
