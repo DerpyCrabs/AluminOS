@@ -5,6 +5,7 @@
 #include <LibJS/Runtime/Value.h>
 namespace JS { class Object; class Realm; class VM; }
 namespace AluminOSShell {
+using InstallBindings = void (*)(JS::Realm&, JS::Object&, u64 view_id);
 // Function pointers have component lifetime. Arguments are borrowed from VM
 // only during invocation. The callback validates live view identity before work.
 struct Method {

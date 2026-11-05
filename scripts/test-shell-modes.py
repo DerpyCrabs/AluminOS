@@ -190,7 +190,7 @@ def main():
                         wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
                         if options.initial_preference:
                             wait('initial-preference',lambda f,s:f[:2]==tuple(current) and f'Shell viewport view=2 width={current[0]} height={current[1]}' in s)
-                        wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and shell_replay.primary_layout(f,geometry.content(s,f,1)),45)
+                        wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+:\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and shell_replay.primary_layout(f,geometry.content(s,f,1)),45)
                         # Copy the real primary address through the sole clipboard.
                         chord('ctrl','l')
                         def selected(frame,serial):

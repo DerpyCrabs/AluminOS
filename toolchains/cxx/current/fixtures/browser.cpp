@@ -19,6 +19,7 @@
 #include <LibCore/Timer.h>
 #include <LibGfx/Bitmap.h>
 #include <LibURL/Parser.h>
+#include <LibWebView/CanonicalTraversable.h>
 #include <stdio.h>
 
 namespace {
@@ -285,6 +286,31 @@ uint32_t current_browser_probe()
             while ((!title || !observed.frame.load() || !observed.captured.load()) && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             VERIFY(observed.requests.load() == 1);
+            while (!view.metadata().complete && !timeout) Core::EventLoop::current().pump();
+            auto original = view.metadata();
+            VERIFY(!timeout && original.title == "native-frontend"sv && !original.back && !original.forward);
+            VERIFY(original.url == "https://example.invalid/native-frontend"sv);
+            AluminOSShell::ViewMetadata history_observed;
+            auto& history_changed = view.traversable().on_session_history_changed;
+            auto upstream_history_changed = move(history_changed);
+            history_changed = [&view, &history_observed, &upstream_history_changed] {
+                if (upstream_history_changed) upstream_history_changed();
+                history_observed = view.metadata();
+            };
+            // A same-URL history entry changes buttons without changing URL/title.
+            view.run_javascript("history.pushState({}, '', location.href)"_string);
+            while (!view.metadata().back && !timeout) Core::EventLoop::current().pump();
+            auto pushed = view.metadata();
+            VERIFY(!timeout && pushed.document == original.document && !pushed.forward);
+            VERIFY(pushed.url == original.url && history_observed.back);
+            view.traverse_the_history_by_delta(-1);
+            while ((!view.metadata().forward || view.metadata().url != original.url) && !timeout) Core::EventLoop::current().pump();
+            auto returned = view.metadata();
+            VERIFY(!timeout && !returned.back && returned.document == original.document);
+            VERIFY(original.url == "https://example.invalid/native-frontend"sv); // Owned snapshot.
+            // Remove the fixture's borrowed callback before its stack state dies.
+            view.traversable().on_session_history_changed = move(upstream_history_changed);
+
             WebView::ViewImplementation::ScreenRects screens {
                 .rects = { { 0, 0, 1920, 1080 }, { 1920, 0, 1280, 720 } },
                 .available_rects = { { 0, 40, 1920, 1040 }, { 1920, 40, 1280, 680 } },
@@ -398,6 +424,6 @@ uint32_t current_browser_probe()
     while (!network->finished() && !expired) Core::EventLoop::current().pump();
     VERIFY(!expired); deadline->stop(); network_poll->stop();
     VERIFY(MUST(network->join(AK::Duration::from_seconds(2))) == 0);
-    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate http-backend-owner=os web-owner=os compositor-owner=separate independent-tabs=3 context-retirement=verified close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip native-bindings=document-scoped stale-binding=denied os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified frame-capture=sealed-with-viewport capture-release=balanced shutdown=joined\n");
+    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate http-backend-owner=os web-owner=os compositor-owner=separate independent-tabs=3 context-retirement=verified close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip native-bindings=document-scoped stale-binding=denied frontend-history=verified os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified frame-capture=sealed-with-viewport capture-release=balanced shutdown=joined\n");
     return 0;
 }

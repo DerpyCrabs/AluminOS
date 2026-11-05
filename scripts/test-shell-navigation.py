@@ -167,7 +167,7 @@ def main():
                             return match_body(*frame,serial,view=view) and match_overlay(*frame,serial)
                         call('qmp_capabilities'); call('cont')
                         wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
-                        wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
+                        wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+:\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
                         saved_markers={}
                         def current(view):
                             record=nav.current(text(),view)

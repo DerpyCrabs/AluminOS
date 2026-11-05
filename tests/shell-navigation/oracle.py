@@ -3,8 +3,8 @@ import re
 
 
 def current(serial, view):
-    records = re.findall(r'Shell browser document view=(\d+) id=(\d+) complete=(true|false) url=([^\r\n]+)', serial)
-    values = [(int(doc), complete == 'true', url) for identity, doc, complete, url in records if int(identity) == view]
+    records = re.findall(r'Shell browser document view=(\d+) id=(\d+:\d+) complete=(true|false) url=([^\r\n]+)', serial)
+    values = [(tuple(map(int,doc.split(":"))), complete == 'true', url) for identity, doc, complete, url in records if int(identity) == view]
     return values[-1] if values else None
 
 
@@ -13,7 +13,7 @@ def ready(serial, view, url, departed=None):
     if not record:
         return None
     identity, complete, actual = record
-    return identity if identity > 0 and identity != departed and complete and actual == url else None
+    return identity if all(part > 0 for part in identity) and identity != departed and complete and actual == url else None
 
 
 def marker(log, nonce, saved, view, identity, url):

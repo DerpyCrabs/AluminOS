@@ -24,9 +24,9 @@
 #include <AK/HashTable.h>
 #include <LibURL/Parser.h>
 #include "../libc/browser-entry/entry.h"
-#include <AluminOSBrowser/OwnedTask.h>
+#include "../libc/browser/OwnedTask.h"
 #include "../libc/browser/include/aluminos/display-v1.h"
-#include <LibWeb/HTML/TraversableNavigable.h>
+
 extern "C" {
 struct ShellSnapshot {u64 revision,focused;u32 output_width,output_height,count,output_count;};
 struct ShellOutput {i32 x,y;u32 width,height;};
@@ -60,24 +60,10 @@ String theme_mode="dark"_string;
 HashTable<u64> retired_decorations;
 ShellBytes desktop_html {};
 using JS::Value;
+GC::Ref<JS::PrimitiveString> js_string(JS::VM& vm,StringView text) {return JS::PrimitiveString::create(vm,Utf16String::from_utf8(text));}
 void put(JS::Object& object,StringView name,Value value) {object.define_direct_property(Utf16FlyString::from_utf8(name),value,JS::Attribute::Enumerable);}
-struct Metadata {String title;String url;bool back=false,forward=false;u64 document=0;bool complete=false;};
-Metadata metadata(u64 view) {
-    // Copy non-GC metadata before any JS object allocation. Each browser keeps
-    // its actual PageClient ownership; this adapter only reads its metadata.
-    for (auto const& candidate:Web::HTML::all_navigables()) {
-        if (!candidate->is_top_level_traversable() || candidate->has_been_destroyed() || candidate->page().client().id()!=view) continue;
-        auto document=candidate->active_document();if (!document) break;
-        auto& traversable=static_cast<Web::HTML::TraversableNavigable&>(*candidate);
-        Metadata data{document->title().to_utf8(),document->url().serialize()};
-        data.document=static_cast<u64>(static_cast<i64>(document->unique_id()));
-        data.complete=document->ready_state()=="complete"sv;
-        auto current=traversable.current_session_history_step();
-        for (auto step:traversable.get_all_used_history_steps()) {data.back|=step<current;data.forward|=step>current;}
-        return data;
-    }
-    return {};
-}
+using Metadata = AluminOSShell::ViewMetadata;
+Metadata metadata(u64 view) { return AluminOSShell::view_metadata(view); }
 u64 metadata_revision=1;
 String previous_signature;
 void refresh_metadata(ShellSnapshot const& data) {
@@ -118,11 +104,11 @@ JS::ThrowCompletionOr<Value> snapshot(u64 surface_view,JS::VM& vm)
     for (u32 i=0;i<data.count;++i) {auto window=aluminos_shell_window_v1(i);if (window.id && (!decoration.has_value() || decoration.value()==window.id)) records.append({window,metadata(window.view)});}
     auto& realm=*vm.current_realm();auto result=JS::Object::create(realm,nullptr);
     auto configure=decoration.has_value()?aluminos_shell_decoration_revision_v1(surface_view):0;
-    put(*result,"revision"sv,JS::PrimitiveString::create(vm,MUST(String::formatted("{}:{}",metadata_revision,configure))));
+    put(*result,"revision"sv,js_string(vm,MUST(String::formatted("{}:{}",metadata_revision,configure))));
     put(*result,"surfaceWindowId"sv,decoration.has_value()?Value(JS::PrimitiveString::create_from_unsigned_integer(vm,decoration.value())):JS::js_null());
     auto theme=JS::Object::create(realm,nullptr);
-    put(*theme,"palette"sv,JS::PrimitiveString::create(vm,theme_palette));
-    put(*theme,"mode"sv,JS::PrimitiveString::create(vm,theme_mode));put(*result,"theme"sv,theme);
+    put(*theme,"palette"sv,js_string(vm,theme_palette));
+    put(*theme,"mode"sv,js_string(vm,theme_mode));put(*result,"theme"sv,theme);
     put(*result,"layoutRevision"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,decoration.has_value()?aluminos_shell_decoration_revision_v1(surface_view):data.revision));
     auto output=JS::Object::create(realm,nullptr);
     put(*output,"width"sv,Value(data.output_width));put(*output,"height"sv,Value(data.output_height));put(*result,"output"sv,output);
@@ -142,8 +128,8 @@ JS::ThrowCompletionOr<Value> snapshot(u64 surface_view,JS::VM& vm)
         auto const& n=records[i].native;auto const& m=records[i].metadata;auto window=JS::Object::create(realm,nullptr);
         put(*window,"id"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,n.id));
         put(*window,"viewId"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,n.view));
-        put(*window,"title"sv,JS::PrimitiveString::create(vm,m.title));put(*window,"url"sv,JS::PrimitiveString::create(vm,m.url));
-        put(*window,"role"sv,JS::PrimitiveString::create(vm,n.application?"application"sv:"browser"sv));put(*window,"closing"sv,Value(n.closing!=0));
+        put(*window,"title"sv,js_string(vm,m.title));put(*window,"url"sv,js_string(vm,m.url));
+        put(*window,"role"sv,js_string(vm,n.application?"application"sv:"browser"sv));put(*window,"closing"sv,Value(n.closing!=0));
         put(*window,"canGoBack"sv,Value(m.back));put(*window,"canGoForward"sv,Value(m.forward));
         auto bounds=JS::Object::create(realm,nullptr);
         put(*bounds,"x"sv,Value(n.x));put(*bounds,"y"sv,Value(n.y));put(*bounds,"width"sv,Value(n.width));put(*bounds,"height"sv,Value(n.height));
@@ -151,15 +137,15 @@ JS::ThrowCompletionOr<Value> snapshot(u64 surface_view,JS::VM& vm)
     }
     put(*result,"windows"sv,windows);return result;
 }
-JS::ThrowCompletionOr<Value> focus(u64,JS::VM& vm) {auto id=TRY(vm.argument(0).to_string(vm)).to_number<u64>();return Value(id.has_value() && aluminos_shell_focus_v1(id.value()));}
+JS::ThrowCompletionOr<Value> focus(u64,JS::VM& vm) {auto id=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8().to_number<u64>();return Value(id.has_value() && aluminos_shell_focus_v1(id.value()));}
 JS::ThrowCompletionOr<Value> bounds(u64,JS::VM& vm) {
-    auto id=TRY(vm.argument(0).to_string(vm)).to_number<u64>();
+    auto id=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8().to_number<u64>();
     auto x=TRY(vm.argument(1).to_i32(vm));auto y=TRY(vm.argument(2).to_i32(vm));
     auto width=TRY(vm.argument(3).to_u32(vm));auto height=TRY(vm.argument(4).to_u32(vm));
     return Value(id.has_value() && aluminos_shell_bounds_v1(id.value(),x,y,width,height));
 }
 JS::ThrowCompletionOr<Value> regions(u64 view,JS::VM& vm) {
-    auto revision=TRY(vm.argument(0).to_string(vm)).to_number<u64>();
+    auto revision=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8().to_number<u64>();
     if (!revision.has_value()) return Value(false);
     auto array=TRY(vm.argument(1).to_object(vm));
     auto count=TRY(TRY(array->get("length"_utf16_fly_string)).to_length(vm));
@@ -188,7 +174,7 @@ bool browser_url(String const& url) {
     return parsed.has_value() && parsed->scheme()=="https"sv && !parsed->serialized_host().is_empty();
 }
 JS::ThrowCompletionOr<Value> create_browser(u64,JS::VM& vm) {
-    auto url=TRY(vm.argument(0).to_string(vm));
+    auto url=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
     if (!browser_url(url)) return Value(false);
     // The complete UTF-8 launch is owned by a native task; neither VM nor native
     // State/Desktop borrows survive into document construction or callbacks.
@@ -205,7 +191,7 @@ JS::ThrowCompletionOr<Value> create_browser(u64,JS::VM& vm) {
     return Value(aluminos_shell_schedule_retirement_v1(task)!=0);
 }
 JS::ThrowCompletionOr<Value> close_window(u64,JS::VM& vm) {
-    auto id=TRY(vm.argument(0).to_string(vm)).to_number<u64>();if (!id.has_value()) return Value(false);
+    auto id=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8().to_number<u64>();if (!id.has_value()) return Value(false);
     auto window=window_by_id(id.value());if (!window.id || window.view==1 || window.closing) return Value(false);
     if (window.application) {
         auto task=AluminOSBrowser::owned_task([id=window.id,view=window.view] {
@@ -233,17 +219,10 @@ void poll_browser_stops() {
         aluminos_shell_v1_forget_stopped(view);browser_stops.remove(view);
     }
 }
-GC::Ptr<Web::HTML::TraversableNavigable> traversable(u64 view) {
-    for (auto const& candidate:Web::HTML::all_navigables()) {
-        if (candidate->is_top_level_traversable() && !candidate->has_been_destroyed() && candidate->page().client().id()==view)
-            return static_cast<Web::HTML::TraversableNavigable&>(*candidate);
-    }
-    return nullptr;
-}
 JS::ThrowCompletionOr<Value> navigate(u64,JS::VM& vm) {
-    auto id=TRY(vm.argument(0).to_string(vm)).to_number<u64>();if (!id.has_value()) return Value(false);
+    auto id=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8().to_number<u64>();if (!id.has_value()) return Value(false);
     auto window=window_by_id(id.value());if (!window.id || window.application || window.closing) return Value(false);
-    auto url=TRY(vm.argument(1).to_string(vm));if (!browser_url(url)) return Value(false);
+    auto url=TRY(vm.argument(1).to_utf16_string(vm)).to_utf8();if (!browser_url(url)) return Value(false);
     auto task=AluminOSBrowser::owned_task([id=window.id,view=window.view,url=move(url)] {
         auto window=window_by_id(id);if (!window.id || window.view!=view || window.application || window.closing) return;
         auto bytes=url.bytes();
@@ -254,13 +233,13 @@ JS::ThrowCompletionOr<Value> navigate(u64,JS::VM& vm) {
     return Value(aluminos_shell_schedule_retirement_v1(task)!=0);
 }
 JS::ThrowCompletionOr<Value> history(JS::VM& vm,int delta) {
-    auto id=TRY(vm.argument(0).to_string(vm)).to_number<u64>();if (!id.has_value()) return Value(false);
+    auto id=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8().to_number<u64>();if (!id.has_value()) return Value(false);
     auto window=window_by_id(id.value());if (!window.id || window.application || window.closing) return Value(false);
     auto state=metadata(window.view);if ((delta<0 && !state.back)||(delta>0 && !state.forward)) return Value(false);
     auto task=AluminOSBrowser::owned_task([id=window.id,view=window.view,delta] {
         auto window=window_by_id(id);if (!window.id || window.view!=view || window.application || window.closing) return;
-        auto target=traversable(window.view);if (!target) return;
-        if (delta) target->page().traverse_the_history_by_delta(delta);else target->page().reload();
+        auto status=AluminOSShell::navigate_history(window.view,delta);
+        if (status) return;
         dbgln("Shell browser history view={} delta={}",window.view,delta);
     });
     return Value(aluminos_shell_schedule_retirement_v1(task)!=0);
@@ -269,11 +248,11 @@ JS::ThrowCompletionOr<Value> back(u64,JS::VM& vm) {return history(vm,-1);}
 JS::ThrowCompletionOr<Value> forward(u64,JS::VM& vm) {return history(vm,1);}
 JS::ThrowCompletionOr<Value> reload(u64,JS::VM& vm) {return history(vm,0);}
 JS::ThrowCompletionOr<Value> open_application(u64,JS::VM& vm) {
-    auto name=TRY(vm.argument(0).to_string(vm));
+    auto name=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
     return Value(name=="derp"sv && aluminos_shell_open_application_v1(1)!=0);
 }
 JS::ThrowCompletionOr<Value> set_theme(u64,JS::VM& vm) {
-    auto palette=TRY(vm.argument(0).to_string(vm));auto mode=TRY(vm.argument(1).to_string(vm));
+    auto palette=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();auto mode=TRY(vm.argument(1).to_utf16_string(vm)).to_utf8();
     if (palette!="default"sv && palette!="caffeine"sv && palette!="cosmic-night"sv) return Value(false);
     if (mode!="light"sv && mode!="dark"sv && mode!="system"sv) return Value(false);
     if (palette!=theme_palette || mode!=theme_mode) {theme_palette=move(palette);theme_mode=move(mode);++metadata_revision;}
@@ -282,8 +261,8 @@ JS::ThrowCompletionOr<Value> set_theme(u64,JS::VM& vm) {
 // Menu payloads contain owned text and scalar action identities, never objects
 // or callbacks from another realm. Every producer uses the same raster mailbox.
 struct MenuItem {u32 id;String label;bool disabled;Vector<MenuItem> children;};
-struct MenuRecord {u64 parent,token,root;Vector<MenuItem> items;u32 selected=0;bool native=false;String url;u64 document=0;};
-struct MenuNotification {u64 parent,token;u32 selected;u64 document;};
+struct MenuRecord {u64 parent,token,root;Vector<MenuItem> items;u32 selected=0;bool native=false;String url;Web::HTML::CrossProcessId document;};
+struct MenuNotification {u64 parent,token;u32 selected;Web::HTML::CrossProcessId document;};
 Vector<MenuNotification> menu_notifications;
 HashMap<u64,MenuRecord> menus;
 u64 next_menu_token=0;
@@ -314,7 +293,7 @@ JS::ThrowCompletionOr<Vector<MenuItem>> read_menu(JS::VM& vm,JS::Value value,Has
     for (size_t i=0;i<length;++i) {
         auto item=TRY(TRY(array->get(i)).to_object(vm));
         auto id=TRY(TRY(item->get("id"_utf16_fly_string)).to_u32(vm));
-        auto label=TRY(TRY(item->get("label"_utf16_fly_string)).to_string(vm));
+        auto label=TRY(TRY(item->get("label"_utf16_fly_string)).to_utf16_string(vm)).to_utf8();
         auto disabled=TRY(item->get("disabled"_utf16_fly_string)).to_boolean();
         if (!id || ids.contains(id) || label.is_empty() || label.byte_count()>4096) return Vector<MenuItem>{};
         ids.set(id);Vector<MenuItem> children;
@@ -339,11 +318,11 @@ JS::ThrowCompletionOr<Value> menu_snapshot(u64 view,JS::VM& vm) {
     // Copy before allocations can run script/GC; no borrowed registry entry crosses it.
     auto items=entry->value.items;
     auto& realm=*vm.current_realm();auto result=JS::Object::create(realm,nullptr);
-    put(*result,"palette"sv,JS::PrimitiveString::create(vm,theme_palette));put(*result,"mode"sv,JS::PrimitiveString::create(vm,theme_mode));
+    put(*result,"palette"sv,js_string(vm,theme_palette));put(*result,"mode"sv,js_string(vm,theme_mode));
     auto array=TRY(JS::Array::create(realm,items.size()));
     for (size_t i=0;i<items.size();++i) {
         auto const& item=items[i];auto object=JS::Object::create(realm,nullptr);
-        put(*object,"id"sv,Value(item.id));put(*object,"label"sv,JS::PrimitiveString::create(vm,item.label));
+        put(*object,"id"sv,Value(item.id));put(*object,"label"sv,js_string(vm,item.label));
         put(*object,"disabled"sv,Value(item.disabled));put(*object,"submenu"sv,Value(!item.children.is_empty()));
         TRY(array->create_data_property_or_throw(i,object));
     }
@@ -375,8 +354,10 @@ u32 dispatch_menu_notification(u64 parent,JS::VM& vm) {
     put(*detail,"token"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,notice.token));
     put(*detail,"id"sv,Value(notice.selected));
     Web::DOM::CustomEventInit init;init.detail=detail;
-    auto event=Web::DOM::CustomEvent::create(realm,"aluminos-menu"_fly_string,init);
-    static_cast<Web::HTML::Window&>(realm.global_object()).dispatch_event(event);
+    auto event=Web::DOM::CustomEvent::create(realm.global_object(),"aluminos-menu"_fly_string,init);
+    auto* window=Web::Bindings::window_from_global_object(realm.global_object());
+    VERIFY(window);
+    window->dispatch_event(event);
     return 0;
 }
 void poll_menus() {
@@ -390,10 +371,10 @@ void poll_menus() {
         VERIFY(!aluminos_shell_v1_close(view));retired_decorations.set(view);
         if (record.root!=view || metadata(record.parent).document!=record.document) continue;
         if (record.native) {
-            if (auto target=traversable(record.parent);target && record.selected) {
-                if (record.selected==1) target->page().traverse_the_history_by_delta(-1);
-                if (record.selected==2) target->page().traverse_the_history_by_delta(1);
-                if (record.selected==3) target->page().reload();
+            if (record.selected) {
+                if (record.selected==1) AluminOSShell::navigate_history(record.parent,-1);
+                if (record.selected==2) AluminOSShell::navigate_history(record.parent,1);
+                if (record.selected==3) AluminOSShell::navigate_history(record.parent,0);
                 if (record.selected==4 && browser_url(record.url)) {auto bytes=record.url.bytes();aluminos_shell_v1_load_url(record.parent,bytes.data(),bytes.size());}
             }
         } else {menu_notifications.append({record.parent,record.token,record.selected,record.document});}

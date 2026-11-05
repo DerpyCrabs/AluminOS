@@ -4,6 +4,7 @@
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibWebView/CanonicalTraversable.h>
+#include <LibWebView/SessionHistory.h>
 #include <LibWebView/WebContentClient.h>
 #include <LibWebView/CanonicalBrowsingContext.h>
 #include <LibWebView/CanonicalBrowsingContextGroup.h>
@@ -72,6 +73,13 @@ NativeBrowserView::NativeBrowserView(Web::DevicePixelSize size)
     VERIFY(!size.is_empty());
     initialize_tab(Web::HTML::VisibilityState::Visible);
     handle_resize();
+}
+AluminOSShell::ViewMetadata NativeBrowserView::metadata() const
+{
+    auto const& history = traversable().session_history();
+    auto index = traversable().effective_current_session_history_step_index();
+    return { title().to_utf8(), displayed_url().serialize(), index > 0,
+        index + 1 < history.used_step_count(), traversable().active_document().id(), !is_loading() };
 }
 void NativeBrowserView::resize(Web::DevicePixelSize size)
 {

@@ -9,6 +9,8 @@
 #include "../runtime/BrowserEventLoop.h"
 #include "../../../../personality/libc/browser-entry/entry.h"
 #include <AK/Atomic.h>
+#include <AK/Mutex.h>
+#include "../../../../personality/browser-shell/Embedding.h"
 #include <AK/AtomicRefCounted.h>
 #include <AK/ScopeGuard.h>
 #include <LibCore/EventLoop.h>
@@ -17,6 +19,7 @@
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/Font/FontDatabase.h>
 #include <LibURL/Parser.h>
+#include <LibWebView/CanonicalTraversable.h>
 #include <stdio.h>
 #include <limits.h>
 
@@ -28,6 +31,9 @@ struct Shared final : AtomicRefCounted<Shared> {
     // Published before ready; unchanged until after the component joins.
     RefPtr<Core::WeakEventLoopReference> ui_loop;
     NativeBrowserView* view { nullptr }; // UI-owner-only, including shutdown.
+    u64 view_id { 0 }; // Set before starting the frontend; immutable thereafter.
+    Mutex metadata_mutex;
+    AluminOSShell::ViewMetadata metadata;
 };
 class CpuPresentation final : public NativePresentation {
 public:
@@ -71,7 +77,19 @@ public:
     Frontend(NonnullRefPtr<Shared> shared, NonnullOwnPtr<NativeBrowser> app, Web::DevicePixelSize size, URL::URL url)
         : m_shared(move(shared)), m_app(move(app)), m_view(make<NativeBrowserView>(size))
     {
-        m_view->on_title_change = [](auto const& title) { auto text=title.to_utf8();fprintf(stderr,"AluminOS: current-browser title=%.*s\n",static_cast<int>(text.bytes().size()),text.bytes().data()); };
+        m_view->on_title_change = [this](auto const& title) {
+            publish_metadata();
+            auto text=title.to_utf8();fprintf(stderr,"AluminOS: current-browser title=%.*s\n",static_cast<int>(text.bytes().size()),text.bytes().data());
+        };
+        m_view->on_url_change = [this](auto const&) { publish_metadata(); };
+        m_view->on_loading_state_change = [this](bool) { publish_metadata(); };
+        m_view->on_top_level_navigation_commit = [this] { publish_metadata(); };
+        m_view->on_browser_history_traversal_complete = [this] { publish_metadata(); };
+        auto& history_changed = m_view->traversable().on_session_history_changed;
+        history_changed = [this, upstream = move(history_changed)] {
+            if (upstream) upstream();
+            publish_metadata();
+        };
         m_view->set_has_system_focus(true);
         m_view->load(url);
         m_shared->view = m_view.ptr();
@@ -86,6 +104,14 @@ public:
         m_app.clear();
     }
 private:
+    void publish_metadata()
+    {
+        if (m_shared->stopping.load()) return;
+        auto snapshot = m_view->metadata();
+        // Only copy owned values under this lock: no IPC, JS or rendering.
+        MutexLocker lock(m_shared->metadata_mutex);
+        m_shared->metadata = move(snapshot);
+    }
     NonnullRefPtr<Shared> m_shared;
     OwnPtr<NativeBrowser> m_app;
     OwnPtr<NativeBrowserView> m_view;
@@ -143,6 +169,7 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
     if (manager.is_error()) return ALUMINOS_BROWSER_ENTRY_ENGINE;
     Core::EventLoopManager::install(*manager.value());
     root = new Root { manager.release_value(), make<Core::EventLoop>() };
+    root->shared->view_id = view;
     auto fonts = AluminOS::initialize_native_resources();
     if (fonts.is_error()) return ALUMINOS_BROWSER_ENTRY_RESOURCE;
     auto& catalog = Gfx::FontDatabase::the().install_system_font_provider(fonts.release_value());
@@ -238,3 +265,23 @@ extern "C" uint32_t aluminos_browser_entry_v1_interaction_focus(u32 active)
 // adapter to the OS Interaction service. Do not report an empty editor as success.
 extern "C" uint32_t aluminos_browser_entry_v1_interaction_snapshot(AluminosInteractionFrontendState*) {return ALUMINOS_INTERACTION_UNSUPPORTED_EDITOR;}
 extern "C" uint32_t aluminos_browser_entry_v1_interaction_key(AluminosInteractionKeyEvent) {return ALUMINOS_INTERACTION_PASSTHROUGH;}
+
+namespace AluminOSShell {
+ViewMetadata view_metadata(u64 view)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root || root->closed || root->shared->stopping.load() || view != root->shared->view_id) return {};
+    MutexLocker lock(root->shared->metadata_mutex);
+    return root->shared->metadata;
+}
+u32 navigate_history(u64 view, int delta)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root || view != root->shared->view_id) return ALUMINOS_BROWSER_ENTRY_STATE;
+    if (delta < -1 || delta > 1) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    return post([delta](auto& frontend) {
+        if (delta) frontend.traverse_the_history_by_delta(delta);
+        else frontend.reload();
+    });
+}
+}

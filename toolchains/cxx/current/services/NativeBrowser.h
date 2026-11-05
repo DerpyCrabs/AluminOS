@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <LibWebView/Application.h>
+#include "../../../../personality/browser-shell/ViewMetadata.h"
 #include <AluminOSNativeRuntime/NativeFrameCapture.h>
 #include <AluminOSNativeRuntime/NativeDocumentBindings.h>
 #include <LibWebView/ViewImplementation.h>
@@ -32,6 +33,7 @@ public:
     explicit NativeBrowserView(Web::DevicePixelSize);
     ~NativeBrowserView() override;
     void resize(Web::DevicePixelSize);
+    AluminOSShell::ViewMetadata metadata() const;
     // Trusted embedding HTML only, after load completion. Bound to that document.
     ErrorOr<void> attach_native_bindings(NonnullRefPtr<NativeDocumentBindings>);
     ErrorOr<void> configure_frame(NonnullRefPtr<NativeFrameCapture>);

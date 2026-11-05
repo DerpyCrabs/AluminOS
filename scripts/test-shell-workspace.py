@@ -304,7 +304,7 @@ def main():
                             (out/'kvm-preflight.json').write_text(json.dumps({'kvm':kvm,'pci':call('query-pci'),'cpus':call('query-cpus-fast')},indent=2)+'\n')
                         call('cont')
                         wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
-                        wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
+                        wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+:\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
                         if options.server_connected:
                             requests=lambda:server.fixture_requests(out)
                             click(70,20)

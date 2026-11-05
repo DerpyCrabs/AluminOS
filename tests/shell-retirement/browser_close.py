@@ -19,7 +19,7 @@ def ready(frame,serial,requests,view,body,oracle,url=URL):
     if len(re.findall(r'GET /api/events/stream status=200(?=\s|$)',requests))<3:return False
     # This document log exists only in the optional shell-input probe image.
     # Normal images prove identity through launch, HTTP, body and ready pixels.
-    documents=re.findall(r'Shell browser document view='+str(view)+r' id=\d+ complete=(\w+) url=(\S+)',serial)
+    documents=re.findall(r'Shell browser document view='+str(view)+r' id=\d+:\d+ complete=(\w+) url=(\S+)',serial)
     if documents and ('true',url) not in documents:return False
     x,y,w,h=body
     if w<344 or h<160:return False

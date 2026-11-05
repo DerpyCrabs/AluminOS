@@ -15,7 +15,7 @@ def evidence():
     def proof(kind,view,regions):
         value,count=mode.shell.fingerprint(raster[2],width,height,regions)
         return f'shell-{kind} view={view} source={value:016x} output={value:016x} samples={count} nonuniform=true regions={regions!r}\n'
-    before='Shell browser document view=3 id=9 complete=true url=https://aluminos.test/shell-input\n'
+    before='Shell browser document view=3 id=1:9 complete=true url=https://aluminos.test/shell-input\n'
     after='output-mode width=640 height=480 viewport=640x404\nShell viewport view=2 width=640 height=480\nShell viewport view=3 width=640 height=404\nsurface-create view=3 width=720 height=484\n'
     after+=proof('body',3,[(0,76,640,392),(0,468,628,12)])
     after+=proof('overlay',2,[(0,40,640,36),(0,0,640,40)])
@@ -30,7 +30,7 @@ class Modes(unittest.TestCase):
             with self.assertRaises(ValueError):mode.frame(a,bad,f,640,480)
     def test_fresh_overlay_same_document_and_marker_required(self):
         a,b,f=evidence();overlay=b[b.index('shell-overlay'):]
-        for before,after in ((a+overlay,b[:b.index('shell-overlay')]),(a,b+'Shell browser document view=3 id=10 complete=true url=https://aluminos.test/shell-input\n'),(a,b.replace('nonuniform=true','nonuniform=false'))):
+        for before,after in ((a+overlay,b[:b.index('shell-overlay')]),(a,b+'Shell browser document view=3 id=1:10 complete=true url=https://aluminos.test/shell-input\n'),(a,b.replace('nonuniform=true','nonuniform=false'))):
             with self.assertRaises(ValueError):mode.frame(before,after,f,640,480)
         pixels=bytearray(f[2]);pixels[(100*640+600)*3:(100*640+600)*3+3]=b'\xff\xff\xff'
         with self.assertRaises(ValueError):mode.frame(a,b,(640,480,bytes(pixels)),640,480)

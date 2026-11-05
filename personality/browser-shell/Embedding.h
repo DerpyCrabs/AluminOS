@@ -1,12 +1,18 @@
 #pragma once
-#include "ShellView.h"
+#include "Bindings.h"
+#include "Profile.h"
+#include "ViewMetadata.h"
+#include <AK/String.h>
+#include <LibGC/Ptr.h>
+#include <LibWeb/Forward.h>
+#include <aluminos/interaction-v1.h>
 #include <stddef.h>
 #include <stdint.h>
 extern "C" {
 // Engine is initialized exactly once by the unchanged browser startup first.
 // Methods run on owner, outside native borrows; installer has component lifetime.
 uint32_t aluminos_shell_v1_create(uint64_t view, uint32_t width, uint32_t height,
-    const uint8_t* html, size_t length, AluminOSShell::ShellView::InstallBindings);
+    const uint8_t* html, size_t length, AluminOSShell::InstallBindings);
 uint32_t aluminos_shell_v1_close(uint64_t view);
 void aluminos_shell_v1_configure_ready(uint64_t id);
 uint32_t aluminos_shell_v1_resize(uint64_t view, uint32_t width, uint32_t height);
@@ -19,9 +25,9 @@ extern "C" uint32_t aluminos_shell_v1_load_url(uint64_t view,const uint8_t* url,
 extern "C" uint32_t aluminos_shell_v1_stopped(uint64_t view);
 
 extern "C" uint32_t aluminos_shell_v1_create_profile(uint64_t view,uint32_t width,uint32_t height,
-    const uint8_t* html,size_t length,AluminOSShell::ShellView::InstallBindings,AluminOSShell::ViewProfile const*);
+    const uint8_t* html,size_t length,AluminOSShell::InstallBindings,AluminOSShell::ViewProfile const*);
 extern "C" uint32_t aluminos_shell_v1_open_url(uint64_t view,uint32_t width,uint32_t height,
-    const uint8_t* url,size_t length,AluminOSShell::ShellView::InstallBindings,AluminOSShell::ViewProfile const*);
+    const uint8_t* url,size_t length,AluminOSShell::InstallBindings,AluminOSShell::ViewProfile const*);
 extern "C" void aluminos_shell_v1_collect_retired();
 extern "C" void aluminos_shell_v1_forget_stopped(uint64_t view);
 
@@ -30,7 +36,7 @@ extern "C" void aluminos_shell_v1_forget_stopped(uint64_t view);
 // already existing client with that ID. 0=NeverStarted,1=Running,2=Draining.
 struct AluminosShellOpenResult {uint32_t status;uint32_t producer_state;};
 extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(uint64_t view,uint32_t width,uint32_t height,
-    const uint8_t* url,size_t length,AluminOSShell::ShellView::InstallBindings,AluminOSShell::ViewProfile const*, bool displayed = true);
+    const uint8_t* url,size_t length,AluminOSShell::InstallBindings,AluminOSShell::ViewProfile const*, bool displayed = true);
 
 // Owner-only call into the live view's active realm. Callback is static and
 // returns its own admission/error status; no native borrow/mask may span it.
@@ -61,5 +67,11 @@ namespace AluminOSShell { GC::Ptr<Web::DOM::Document> active_document(u64 view);
 // embedded HTML resource, no network fetch. Never exposed to browser script.
 namespace AluminOSShell {
 AluminosShellOpenResult open_document(u64 view, u32 width, u32 height, URL::URL const&, StringView html,
-    ShellView::InstallBindings, ViewProfile const*);
+    InstallBindings, ViewProfile const*);
+}
+
+namespace AluminOSShell {
+ViewMetadata view_metadata(u64 view);
+// Admits a traversal on the frontend owner; zero delta means reload.
+u32 navigate_history(u64 view, int delta);
 }

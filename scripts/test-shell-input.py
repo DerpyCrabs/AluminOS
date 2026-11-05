@@ -167,7 +167,7 @@ def main():
                             return loaded(frame,serial,view) and tuple(data[(490*width+100)*3:(490*width+100)*3+3]) == (199,238,212)
                         call('qmp_capabilities'); call('cont')
                         wait('panel',lambda f,s:'shell-start status=0' in s and match_overlay(*f,s),60)
-                        wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
+                        wait('initial-browser',lambda f,s:loaded(f,s,1) and re.search(r'Shell browser document view=1 id=\d+:\d+ complete=true url=https://aluminos\.test/shell-input(?=\r?\n|$)',s) and pixel(f,950,132,(180,0,0)),45)
                         # Navigate the actual unchanged primary browser through its UI chrome.
                         revision_checks(1,950)
                         for code in 'caf': tap(code)
