@@ -290,9 +290,19 @@ pub unsafe fn run(
             // All callbacks below are permanent native calls, never C++ or scheduling.
             let mut backend = require(unsafe { Backend::new(host, frames, scheduler,
                 require(AssignedComponentId::new(1)), PermissionPolicy { root: permissions,
-                    maximum_created: permissions, allow_create: true }, 1024 * 1024,
+                    maximum_created: permissions, allow_create: true },
+                    if cfg!(aluminos_current_resources) { 8 * 1024 * 1024 } else { 1024 * 1024 },
                 Hooks { is_current_context: context_ok, entropy, wall, output, diagnostic: output, fatal },
             ) });
+            #[cfg(aluminos_current_resources)]
+            {
+                // The authenticated freezer's bytes are owned by the kernel image.
+                let resources = include_bytes!(concat!(env!("OUT_DIR"), "/current-resources.tar"));
+                let entries = require(aluminos_filesystem::archive::parse(resources, resources.len()/512, 8*1024*1024));
+                let files: alloc::vec::Vec<_> = entries.iter().map(|file|
+                    crate::personality_backend::ResourceFile {path:file.path().as_bytes(), data:file.bytes()}).collect();
+                require(backend.install_resources(&files));
+            }
             #[cfg(feature="test-cxx-threads")]
             require(unsafe { backend.configure_vm(crate::personality_backend::VmAdmission {
                 current_stack: child_threads::stack_admitted, anonymous: true }) });

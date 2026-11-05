@@ -50,6 +50,8 @@ def freeze(manifest, expected, output):
     if 'resources' in data:
         resource = data['resources']
         input_cache.copy(Path(resource['source']), output/'browser-resources.tar', resource['sha256'])
+    else:
+        (output/'browser-resources.tar').unlink(missing_ok=True)
     input_cache.write(output/'link-inputs.txt', ''.join(r['name']+'\n' for r in data['inputs']))
     input_cache.write(output/'current-engine-count.txt', str(len(data['inputs'])-1)+'\n')
     input_cache.write(output/'inputs-manifest.json', json.dumps(data, indent=2)+'\n')

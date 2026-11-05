@@ -26,8 +26,15 @@ private:
 };
 
 
+inline Gfx::SystemFontProvider*& installed_resource_fonts()
+{
+    static Gfx::SystemFontProvider* provider = nullptr;
+    return provider;
+}
+
 inline Gfx::SystemFontProvider& fixture_font_provider()
 {
+    if (auto* provider = installed_resource_fonts()) return *provider;
     static auto& fonts = Gfx::FontDatabase::the().install_system_font_provider(make<FixtureFontProvider>());
     return fonts;
 }

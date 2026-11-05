@@ -11,11 +11,22 @@ native USTAR resource bundle from the authenticated current source archive,
 including `WebCompat` rules at their resource URI, pinned Liberation fonts,
 fontconfig configuration and license notices (including Noto Emoji's OFL).
 The package manifest binds its digest and `freeze.py` retains it as
-`browser-resources.tar`. Packaging rejects the kernel's 8 MiB limit; this does
-not yet wire resources into current guest startup. Spark host tests are
+`browser-resources.tar`. Packaging enforces the kernel's 8 MiB limit. Current
+Cxx startup embeds and installs these authenticated bytes before libc startup.
+`initialize_native_resources()` runs before helpers/font access, sets Fontconfig's
+configuration, and creates the shared font catalog. Native Application keeps
+`/res` instead of recomputing a host installation prefix or replacing the shared
+resource provider from its UI thread. Spark host tests are
 `python3 -m unittest test_resources test_freeze` in this directory. The real
 package/freeze check produced 6,737,920 bytes; retained Spark artifacts are
 `target/ladybird-upgrade/{current-resources-host.log,current-resource-package.log,package-resources-1,frozen-resources-1}`.
+
+Guest resource/font and frontend qualification passed in
+`target/remote-evidence/spark-2/run.o5E6ZReu` (host `outcome.json`: success).
+It checks three actual font families, generic sans resolution, parsed site rules
+on initial and UI owners, plus existing page rendering/navigation/lifecycle tests.
+The deployed desktop is still unchanged. The freezer also removes a previous
+resource bundle when the next manifest has none, preventing stale unbound inputs.
 
 ## Verified behavior and ownership
 
@@ -223,6 +234,7 @@ python3 toolchains/cxx/current/package-engine.py \
   --sdk target/ladybird-upgrade/current-sdk \
   --entry /home/crab/Projects/AluminOS-cxx-entry \
   --bridge /home/crab/Projects/AluminOS-libc-runtime-0058/evidence/allocator-bridge.o \
+  --resources target/ladybird-upgrade/prepared-current \
   --output target/ladybird-upgrade/package-UNIQUE
 ```
 

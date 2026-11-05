@@ -1,0 +1,26 @@
+--- a/Libraries/LibWebCommon/WebView/Utilities.cpp
++++ b/Libraries/LibWebCommon/WebView/Utilities.cpp
+@@ -75,6 +75,9 @@
+     s_ladybird_binary_path = move(ladybird_binary_path);
+ 
+     s_ladybird_resource_root = [] {
++#ifdef AK_OS_ALUMINOS
++        return ByteString("/res");
++#else
+         auto home = Core::Environment::get("XDG_CONFIG_HOME"sv)
+                         .value_or_lazy_evaluated_optional([]() { return Core::Environment::get("HOME"sv); });
+         if (home.has_value()) {
+@@ -88,9 +91,13 @@
+ #else
+         return find_prefix(LexicalPath(app_dir)).append("share/Lagom"sv).string();
+ #endif
++#endif
+     }();
+ 
++#ifndef AK_OS_ALUMINOS
++    // Native components share the initial owner's already installed provider.
+     Core::ResourceImplementation::install(make<Core::ResourceImplementationFile>(MUST(String::from_byte_string(s_ladybird_resource_root))));
++#endif
+ }
+ 
+ ErrorOr<Vector<ByteString>> get_paths_for_helper_process(StringView process_name)

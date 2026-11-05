@@ -194,6 +194,10 @@ uint32_t current_browser_probe()
         // The Cxx fixture has no browser runtime configuration/executable. The
         // production entry can use the personality's configured executable path.
         OwnPtr<AluminOS::NativeBrowser> app = MUST(AluminOS::NativeBrowser::create({ 3, argv, { args, 3 } }, Core::EventLoop::current(), ByteString("/bin/Ladybird")));
+        if (installed_resource_fonts()) {
+            VERIFY(!app->reload_site_compatibility_data().is_error());
+            VERIFY(app->site_compatibility_data().as_array().size() == 2);
+        }
         {
             OwnPtr<AluminOS::NativeBrowserView> primary = make<AluminOS::NativeBrowserView>(Web::DevicePixelSize { 128, 80 });
             auto& view = *primary;

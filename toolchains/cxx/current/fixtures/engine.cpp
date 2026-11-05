@@ -29,6 +29,7 @@ uint32_t current_request_service_probe();
 uint32_t current_kernel_http_probe();
 uint32_t current_webcontent_probe(bool dedicated);
 uint32_t current_fonts_probe();
+uint32_t current_resources_probe();
 uint32_t current_filesystem_probe();
 #ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
 uint32_t current_compositor_probe();
@@ -71,6 +72,9 @@ extern "C" uint32_t aluminos_native_entry_v1()
     }
     Core::EventLoop loop;
     ScopeGuard stop_worker = [] { GC::BlockAllocator::shutdown_background_worker(); };
+#ifdef ALUMINOS_CURRENT_SERVICES
+    if (auto error = current_resources_probe()) { fprintf(stderr, "current-resources: failure=%u\n", error); return error; }
+#endif
 #ifdef ALUMINOS_CURRENT_GRAPHICS
     if (auto error = current_graphics_probe()) return error;
 #endif

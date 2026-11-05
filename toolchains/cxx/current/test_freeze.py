@@ -61,5 +61,12 @@ class ClosureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'resources digest'):
             m.validate(self.manifest, expected)
 
+    def test_resource_free_manifest_removes_prior_bundle(self):
+        output = self.root/'frozen'; output.mkdir()
+        (output/'browser-resources.tar').write_bytes(b'old resources')
+        m.freeze(self.manifest, self.write(), output)
+        self.assertFalse((output/'browser-resources.tar').exists())
+        output.chmod(0o755)
+
 
 if __name__ == '__main__':unittest.main()

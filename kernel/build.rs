@@ -75,6 +75,7 @@ fn main() {
         println!("cargo:rustc-cfg=aluminos_entry_observer");
     }
     println!("cargo:rustc-check-cfg=cfg(aluminos_arm_cxx_lse)");
+    println!("cargo:rustc-check-cfg=cfg(aluminos_current_resources)");
     if cxx {
         let input_variable = if browser { "ALUMINOS_BROWSER_INPUTS" } else { "ALUMINOS_CXX_INPUTS" };
         let inputs = PathBuf::from(env::var_os(input_variable)
@@ -97,6 +98,18 @@ fn main() {
         }
         let current_count = inputs.join("current-engine-count.txt");
         println!("cargo:rerun-if-changed={}", current_count.display());
+        let current_resources = inputs.join("browser-resources.tar");
+        if current_count.exists() {
+            println!("cargo:rerun-if-changed={}", current_resources.display());
+            if current_resources.exists() {
+                let size = fs::metadata(&current_resources).expect("current resource metadata").len();
+                assert!(size > 0 && size <= 8 * 1024 * 1024, "current resource archive bound");
+                let retained = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("current-resources.tar");
+                if retained.exists() { fs::remove_file(&retained).expect("replace current resources"); }
+                fs::copy(&current_resources, retained).expect("retain authenticated current resources");
+                println!("cargo:rustc-cfg=aluminos_current_resources");
+            }
+        }
         let archive_count = if current_count.exists() {
             assert!(!browser && target == "x86_64-unknown-none", "current engine requires x86 C++ probe");
             let count: usize = fs::read_to_string(&current_count).expect("current engine count").trim().parse().expect("numeric archive count");

@@ -197,10 +197,13 @@ if(ALUMINOS_CURRENT_BROWSER)
         ALUMINOS_CURRENT_GRAPHICS=1 ALUMINOS_CURRENT_WEB=1 ALUMINOS_CURRENT_SERVICES=1)
     target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/kernel-http.cpp)
     target_sources(AluminOSCurrentServiceProbe PRIVATE fixtures/kernel-http.cpp)
+    foreach(probe AluminOSCurrentJSProbe AluminOSCurrentServiceProbe)
+        target_sources(${probe} PRIVATE fixtures/resources.cpp)
+    endforeach()
     target_link_libraries(AluminOSCurrentServiceProbe PRIVATE
         AluminOSNativeEventLoop AluminOSCurrentWebContent LibWebView LibWeb LibGfx LibURL PNG::PNG)
     add_library(AluminOSCurrentWebContent STATIC services/WebContentService.cpp services/RequestService.cpp
-        services/KernelHttpBackend.cpp services/KernelHttpExports.cpp services/KernelLoopExports.cpp)
+        services/KernelHttpBackend.cpp services/KernelHttpExports.cpp services/KernelLoopExports.cpp services/NativeResources.cpp)
     target_include_directories(AluminOSCurrentWebContent PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/libc/browser/include")
     foreach(unit ConnectionFromClient ConsoleGlobalEnvironmentExtensions DevToolsConsoleClient
             DevToolsDebugger DevToolsIndexedDB PageClient PageHost TestConnection
