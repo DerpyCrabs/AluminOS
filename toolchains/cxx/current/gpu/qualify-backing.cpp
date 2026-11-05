@@ -2,6 +2,7 @@
 #include "NativeSkiaBackend.h"
 #include "NativeGpuPresentation.h"
 #include "NativeGpuFrameQueue.h"
+#include "NativeGpuRenderer.h"
 #include <AK/ScopeGuard.h>
 #include <Compositor/BackingStoreManager.h>
 #include <LibGfx/Bitmap.h>
@@ -161,6 +162,61 @@ void queue_policy_probe()
     for (auto const& reader : readers) VERIFY(reader.releases == 1 && reader.polls == 0);
     fprintf(stderr, "current-gpu-frame-queue: capacity=bounded full-replacement=accepted rejected-owner=retained producer-isolation=verified shutdown=idempotent release-reentry=safe gpu-polls=0\n");
 }
+void renderer_probe(NativeSkiaBackend& backend)
+{
+    using Frame = AluminOS::NativeGpuPresentation::Frame;
+    bool ready = false, live = true;
+    unsigned wakes = 0, releases = 0;
+    Vector<Frame> readers;
+    AluminOS::NativeGpuRenderer renderer(backend, {
+        [&] { return ready; }, [&](u64 view) { VERIFY(view == 91); return live; },
+        [&](Frame const& frame) { readers.append(frame); return true; }, [&] { ++wakes; },
+    });
+    OwnPtr<AluminOS::NativePresentation> presentation = MUST(renderer.create_presentation(81));
+    VERIFY(renderer.create_presentation(81).is_error());
+    Compositor::BackingStoreManager stores;
+    auto allocation = stores.resize_backing_stores_if_needed({32,16}, Compositing::WindowResizingInProgress::No, true);
+    VERIFY(allocation.has_value());
+    auto buffers = stores.allocate_backing_stores(*allocation, RefPtr<Gfx::SkiaBackendContext>(backend), true,
+        Compositor::BackingStoreManager::GpuSharing::NativeSurfaces);
+    VERIFY(buffers.has_value());
+    presentation->allocate(Web::CompositorContextId {91}, move(buffers->bitmap_ids), move(buffers->native_surfaces));
+    presentation->set_release_callback([&](auto, i32 bitmap) { ++releases; stores.release_buffer(bitmap); });
+    auto submit = [&](u64 revision) {
+        auto target = stores.acquire_render_target({{}, {32,16}});
+        VERIFY(target.has_value());
+        target->surface.canvas().clear(SK_ColorBLUE);
+        stores.complete_rendering(target->bitmap_id, true);
+        presentation->present_with_capture(Web::CompositorContextId {91}, {0,0,32,16}, {0,0,32,16}, target->bitmap_id, 1,
+            AluminOS::NativeFrameCapture::adopt(revision,91,revision,32,16,[](u64) {}));
+    };
+    submit(1); submit(2);
+    VERIFY(wakes == 2 && releases == 1 && !renderer.pump() && readers.is_empty());
+    ready = true;
+    VERIFY(renderer.pump() && readers.size() == 1 && readers[0].capture->revision == 2);
+    submit(3);
+    ready = false; live = false;
+    VERIFY(renderer.pump() && releases == 2); // Cancel a closed view while output is blocked.
+    submit(4);
+    VERIFY(releases == 3); // Closed views cannot admit a fresh publication.
+    VERIFY(!renderer.finish()); // A live presenter prevents owner teardown.
+    VERIFY(renderer.create_presentation(82).is_error());
+    presentation->shutdown();
+    presentation.clear();
+    VERIFY(renderer.finish());
+    // The native scene may retain the accepted image past presentation shutdown.
+    auto& image = readers[0].image;
+    auto deadline = now_ns() + 2000000000;
+    for (;;) {
+        auto status = image.poll_ready(image.owner);
+        if (status == VK_SUCCESS) break;
+        VERIFY(status == VK_NOT_READY && now_ns() < deadline);
+        sched_yield();
+    }
+    image.release(image.owner);
+    VERIFY(releases == 3 && backend.publication_count() == 0);
+    fprintf(stderr,"current-gpu-renderer: coalescing=verified backpressure=retained closed-view=cancelled stop=joined leases=independent cpu-readbacks=0\n");
+}
 void queued_presentation_probe(NativeSkiaBackend& backend)
 {
     using Frame = AluminOS::NativeGpuPresentation::Frame;
@@ -250,6 +306,7 @@ void detached_presentation_probe(NativeSkiaBackend& backend)
 }
 int current_native_backing_probe(NativeSkiaBackend& backend)
 {
+    renderer_probe(backend);
     using Manager = Compositor::BackingStoreManager;
     Manager stores;
     RefPtr<Gfx::SkiaBackendContext> context = backend;
