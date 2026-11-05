@@ -38,6 +38,7 @@ if [[ -n "$runner_override" ]]; then
     elif [[ "$target" == x86_64 && "$runner_override" == mind ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$image_case" == smp-runtime && "$action" == run ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$image_case" == cxx && "$action" == run ]]; then :
+    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$image_case" == browser || "$image_case" == browser-google ) && "$action" == run && -n ${ALUMINOS_CURRENT_ENGINE:-} ]]; then :
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
@@ -66,7 +67,7 @@ if [[ "$image_case" == browser-smp && "$target" != x86_64 ]]; then echo 'preserv
 if [[ "$action" == demo && ( "$target" != x86_64 || "$image_case" != browser ) ]]; then
     echo 'demo requires x86_64 and the complete browser image' >&2; exit 2
 fi
-if [[ ( "$image_case" == browser-google || "$image_case" == browser-speedometer || "$image_case" == mapping-benchmark || "$image_case" == memory-compare || "$image_case" == owner-ledger ) && "$target" != aarch64 ]]; then
+if [[ ( "$image_case" == browser-google || "$image_case" == browser-speedometer || "$image_case" == mapping-benchmark || "$image_case" == memory-compare || "$image_case" == owner-ledger ) && "$target" != aarch64 && !( "$image_case" == browser-google && "$target" == x86_64 && -n ${ALUMINOS_CURRENT_ENGINE:-} ) ]]; then
     echo "$image_case requires explicit --target aarch64" >&2; exit 2
 fi
 if [[ ( "$image_case" == smp || "$image_case" == smp-topology || "$image_case" == smp-runtime || "$image_case" == smp-deadlines || "$image_case" == smp-memory || "$image_case" == smp-scheduler || "$image_case" == smp-personality || "$image_case" == smp-host || "$image_case" == smp-foreign || "$image_case" == smp-http-stress || "$image_case" == smp-browser-owner || "$image_case" == smp-browser-shared || "$image_case" == browser-google-smp-single || "$image_case" == browser-google-smp || "$image_case" == browser-speedometer-smp || "$image_case" == browser-speedometer-smp-single ) && "$target" != aarch64 && !( "$target" == x86_64 && ( "$image_case" == smp || "$image_case" == smp-memory || "$image_case" == smp-scheduler || "$image_case" == smp-runtime ) ) ]]; then
@@ -142,7 +143,7 @@ if [[ "$2" == vfio || "$2" == vfio-setup ]]; then
 fi
 cargo_command=(cargo +nightly-2026-10-26)
 export RUST_BACKTRACE=1
-if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) && !( "$2" == run && "${5:-}" == smp-runtime && "$(hostname)" == spark-a862 ) && !( "$2" == run && "${5:-}" == cxx && "$(hostname)" == spark-a862 ) ]]; then
+if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) && !( "$2" == run && "${5:-}" == smp-runtime && "$(hostname)" == spark-a862 ) && !( "$2" == run && "${5:-}" == cxx && "$(hostname)" == spark-a862 ) && !( "$2" == run && ( "${5:-}" == browser || "${5:-}" == browser-google ) && "$(hostname)" == spark-a862 && -n ${ALUMINOS_CURRENT_ENGINE:-} ) ]]; then
     [[ "$(uname -m)" == x86_64 && "$(hostname)" == lunarempire ]] || { echo 'x86 execution requires mind' >&2; exit 2; }
     export CARGO_HOME="$HOME/Projects/AluminOS-mind/target/cargo-home"
     unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH

@@ -7,9 +7,42 @@
 #include <LibURL/Parser.h>
 #include <LibURL/PublicSuffixData.h>
 #include <png.h>
+#include <LibGfx/ShareableBitmap.h>
+#include <LibIPC/Encoder.h>
+#include <LibIPC/Decoder.h>
+
+namespace {
+ErrorOr<Gfx::ShareableBitmap> bitmap_message(Core::AnonymousBuffer buffer, Gfx::IntSize size)
+{
+    IPC::MessageBuffer message;
+    IPC::Encoder encoder(message);
+    TRY(encoder.encode(true));
+    TRY(encoder.encode(buffer));
+    TRY(encoder.encode(size));
+    TRY(encoder.encode(static_cast<u32>(Gfx::BitmapFormat::BGRA8888)));
+    TRY(encoder.encode(static_cast<u32>(Gfx::AlphaType::Premultiplied)));
+    buffer = {}; // The message now owns the only backing reference.
+    auto bytes = message.take_data();
+    auto attachments = message.take_attachments();
+    Queue<IPC::Attachment> queue;
+    for (auto& attachment : attachments) queue.enqueue(move(attachment));
+    FixedMemoryStream stream(bytes.span());
+    IPC::Decoder decoder(stream, queue);
+    return decoder.decode<Gfx::ShareableBitmap>();
+}
+}
 
 uint32_t current_graphics_probe()
 {
+    auto backing = MUST(Core::AnonymousBuffer::create_with_size(16));
+    auto* address = backing.data<void>();
+    backing.data<u32>()[0] = 0xff123456;
+    auto transferred = bitmap_message(move(backing), {2,2});
+    if (transferred.is_error() || transferred.value().bitmap()->anonymous_buffer().data<void>() != address
+        || transferred.value().bitmap()->scanline(0)[0] != 0xff123456) return 25;
+    if (!bitmap_message(MUST(Core::AnonymousBuffer::create_with_size(15)), {2,2}).is_error()) return 26;
+    if (!bitmap_message({}, {2,2}).is_error()) return 27;
+    if (!bitmap_message(MUST(Core::AnonymousBuffer::create_with_size(16)), {0,2}).is_error()) return 28;
     auto empty = Core::AnonymousBuffer::create_with_size(0);
     if (empty.is_error() || !empty.value().is_valid() || empty.value().data<void>() != nullptr) return 18;
     if (empty.value().snapshot().is_error()) return 19;

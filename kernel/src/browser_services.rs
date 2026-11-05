@@ -215,7 +215,8 @@ impl State {
             window_registry:aluminos_desktop::shell::Registry::new(3),
             window: i.window,
             view_id: i.view_id,
-            shell_view:None,shell_revision:1,shell_presented_frame:0,shell_observed_frame:0,shell_observed_windows:Vec::new(),shell_observed_popups:Vec::new(),shell_observed_controls:Vec::new(),shell_observed_focus:0,shell_observed_output:(0,0),
+            shell_view:None,shell_revision:1,shell_presented_frame:0,shell_observed_frame:0,shell_observed_windows:Vec::new(),shell_observed_controls:Vec::new(),shell_observed_focus:0,shell_observed_output:(0,0),
+            #[cfg(feature="test-browser-shell")] shell_observed_popups:Vec::new(),
             #[cfg(feature="test-browser-shell")]
             configures:alloc::collections::BTreeMap::new(),
             #[cfg(feature="test-browser-shell")]

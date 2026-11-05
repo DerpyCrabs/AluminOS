@@ -46,6 +46,6 @@ fn browser_real_resources_are_preserved() {
     let resource = temp.join("fat/browser-resources.tar");
     assert!(fs::metadata(&resource).unwrap().permissions().readonly());
     assert_eq!(fs::read(&resource).unwrap(), fs::read(frozen.join("resources.tar")).unwrap());
-    verify(&resource, &browser_resource_hash().unwrap()).unwrap();
+    verify(&resource, &browser_resource_hash(&temp).unwrap()).unwrap();
     fs::remove_dir_all(temp).unwrap();
 }

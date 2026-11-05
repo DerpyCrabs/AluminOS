@@ -322,3 +322,22 @@ Compiler logs, receipts, package manifests and retained failures belong under
 ignored `target/ladybird-upgrade/` on the runners. `test_freeze.py` covers input
 tampering, `test_generated.py` concurrent generated-input publication and
 `test_patch_tree.py` overlapping source patches. No tests or VMs run on the desktop.
+
+### Real kernel browser entry (CPU integration)
+
+`--probe browser` packages `AluminOSCurrentBrowserEntry`, which drives the current
+WebView frontend through the kernel BrowserOwner event loop and real HTTPS
+backend. Run its authenticated manifest with `scripts/remote.sh run --runner
+spark-2 --target x86_64 --case browser-google --timeout 45` and
+`ALUMINOS_CURRENT_ENGINE=/absolute/manifest.json@sha256`. The x86 Google profile
+has a separate pinned 8 GiB contract; the legacy 512 MiB browser profile exhausted
+resources while creating the current engine's 8 MiB pool-thread stacks.
+
+`target/remote-evidence/spark-2/run.bdCbm7mI` retained a rendered real Google home
+page with text, logo, icons and search box after fixing native ShareableBitmap
+IPC to retain its owning buffer rather than duplicate a nonexistent fd. The
+search-interaction validator remains **unverified**; this is not a passed full
+browser gate. Bitmap lifetime/extent regressions and the service suite passed in
+`run.uznSy9AP`. Neither run deploys the new engine to A2000. The entry currently
+uses CPU presentation; the OS editor protocol, desktop shell and GPU integration
+remain unfinished.

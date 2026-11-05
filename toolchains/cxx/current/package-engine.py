@@ -24,9 +24,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('build', 'sdk', 'entry', 'bridge', 'output'):
         p.add_argument('--'+name, type=Path, required=True)
-    p.add_argument("--probe", choices=("full", "services", "loop"), default="full")
+    p.add_argument("--probe", choices=("full", "services", "loop", "browser"), default="full")
     p.add_argument('--resources', type=Path, help='Prepared current-source directory; package its authenticated resources')
     a = p.parse_args()
+    if a.probe == 'browser' and not a.resources:
+        p.error('browser entry requires authenticated resources')
     build, sdk, entry, bridge, output = (getattr(a, n).resolve() for n in ('build','sdk','entry','bridge','output'))
     output.mkdir(parents=True, exist_ok=False)
     spec = importlib.util.spec_from_file_location('native_inputs', HERE.parent/'native-inputs.py')
@@ -83,7 +85,7 @@ def main():
             HERE/'services/AllocatorPools.h', derived_allocator, derived_sysdeps,
             allocator_source, ROOT/'personality/libc/sysdeps/aluminos/sysdeps.cpp')
     }, indent=2)+'\n')
-    probe_archive = {'full': 'libAluminOSCurrentJSProbe.a', 'services': 'libAluminOSCurrentServiceProbe.a', 'loop': 'libAluminOSCurrentLoopProbe.a'}[a.probe]
+    probe_archive = {'full': 'libAluminOSCurrentJSProbe.a', 'services': 'libAluminOSCurrentServiceProbe.a', 'loop': 'libAluminOSCurrentLoopProbe.a', 'browser':'libAluminOSCurrentBrowserEntry.a'}[a.probe]
     archives = [build/probe_archive, build/'libAluminOSNativeEventLoop.a', build/'AK/liblagom-ak.a']
     skia = [line.split('=', 1)[1] for line in (build/'CMakeCache.txt').read_text().splitlines()
             if line.startswith('ALUMINOS_CURRENT_SKIA_BUILD:')]
@@ -113,6 +115,7 @@ def main():
             ('libxml2.a','libsqlite3.a','libssl.a','libavcodec.a','libavutil.a','libswresample.a')]
     archives += [libc, old['allocator-bridge.o']]
     data={'schema':1,'kind':'aluminos-current-js-x86_64','inputs':[dict(name=p.name,source=str(p),sha256=sha(p)) for p in archives], 'allocator_proof':str(proof)}
+    data['entry'] = 'browser' if a.probe == 'browser' else 'probe'
     if a.resources:
         from resources import build as build_resources
         resource_dir = output/'resources'

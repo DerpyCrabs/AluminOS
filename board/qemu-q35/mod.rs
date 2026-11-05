@@ -49,7 +49,11 @@ pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("nvidia-launch-contract.txt");
 #[cfg(not(feature="test-browser-gpu"))]
 #[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")))]
 #[cfg(not(all(feature="test-cxx",not(feature="test-browser"),not(feature="test-mesa"))))]
+#[cfg(not(feature="test-browser-google"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("network-launch-contract.txt");
+#[cfg(all(feature="test-browser-google",not(feature="test-smp"),not(feature="test-browser-gpu")))]
+#[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")))]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("google-launch-contract.txt");
 #[cfg(all(feature="test-cxx",not(feature="test-browser"),not(feature="test-mesa")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("cxx-launch-contract.txt");
 #[cfg(feature = "test-network")]

@@ -111,7 +111,12 @@ fn main() {
             }
         }
         let archive_count = if current_count.exists() {
-            assert!(!browser && target == "x86_64-unknown-none", "current engine requires x86 C++ probe");
+            assert_eq!(target, "x86_64-unknown-none", "current engine requires x86");
+            let entry=inputs.join("current-engine-entry.txt");
+            println!("cargo:rerun-if-changed={}",entry.display());
+            let entry=fs::read_to_string(entry).expect("current entry kind");
+            assert_eq!(entry,if browser {"browser\n"} else {"probe\n"},"current entry/image mismatch");
+            assert!(!browser || env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_none(),"current shell integration is not ready");
             let count: usize = fs::read_to_string(&current_count).expect("current engine count").trim().parse().expect("numeric archive count");
             assert!((1..128).contains(&count), "current engine archive count bound");
             count

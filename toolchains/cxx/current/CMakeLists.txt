@@ -233,6 +233,8 @@ if(ALUMINOS_CURRENT_BROWSER)
         target_sources(AluminOSCurrentCompositor PRIVATE services/NativeBrowser.cpp services/NativeWebUI.cpp services/CompositorService.cpp services/BrowserServices.cpp services/ImageDecoderService.cpp
             "${LADYBIRD_SOURCE_DIR}/Services/ImageDecoder/ConnectionFromClient.cpp")
         target_link_libraries(AluminOSCurrentCompositor PUBLIC AluminOSNativeEventLoop LibWebView AluminOSCurrentWebContent AluminOSCurrentImageDecoders LibThreading)
+        add_library(AluminOSCurrentBrowserEntry STATIC services/KernelBrowserEntry.cpp)
+        target_link_libraries(AluminOSCurrentBrowserEntry PRIVATE AluminOSCurrentCompositor)
         foreach(unit ConnectionFromClient ConnectionFromWebContent ConnectionFromPresentation RenderClockConnection AsyncScrollUpdateOutbox BackingStoreManager BitmapExport Canvas2DCommandPlayer
                 CanvasHost CaretBlinkTimer CompositorState ContextPresenter ContextScene ContextState
                 ElasticOverscrollController FramePacer KeyboardScrollController PausedDebuggerOverlay

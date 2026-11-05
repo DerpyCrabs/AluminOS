@@ -46,3 +46,24 @@
   report excerpts can be truncated. Inspect retained images/logs or rerun a
   validator on saved evidence before booting again. Rebuild/retest when relevant
   inputs change; a previous successful report is not evidence for a new image.
+
+## Current Ladybird deployment
+
+- Desktop: edit, sync and Git only. Run all builds, executable tests and VMs on
+  Mind or Spark; do not launch local test binaries.
+- Current-engine CPU integration uses the pinned Spark TCG QEMU installation:
+  `ALUMINOS_CURRENT_ENGINE=/absolute/manifest.json@sha256 scripts/remote.sh run
+  --runner spark-2 --target x86_64 --case browser-google --timeout 45`.
+  This selects the real Google page with an explicit 8 GiB launch contract.
+  The legacy `browser` profile has only 512 MiB; do not use it as the full
+  current-engine startup gate. These are CPU integration
+  profiles, not deployment to A2000; never claim that they updated Mind's screen.
+- A2000 uses Mind's separate VFIO launch contract with `--case browser-nvidia`
+  and an authenticated `ALUMINOS_VFIO_ESP`. Do not substitute its native QEMU
+  binary into a Spark TCG profile or bypass executable/ROM pins.
+- Check the engine revision in guest startup evidence, not the newest build
+  directory. A component test, packaged archive or successful link does not
+  establish that the displayed browser uses that engine.
+- Fix recurring launch mistakes in the shared runner with regression coverage;
+  do not accumulate handwritten alternative launch scripts. QEMU preflight
+  must reject missing or mismatched inputs before rebuilding the browser.

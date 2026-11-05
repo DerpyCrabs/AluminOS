@@ -68,5 +68,33 @@ class ClosureTests(unittest.TestCase):
         self.assertFalse((output/'browser-resources.tar').exists())
         output.chmod(0o755)
 
+    def test_browser_entry_binds_both_kernel_and_boot_resource_names(self):
+        self.write()
+        data=json.loads(self.manifest.read_text())
+        data['entry']='browser'
+        data['inputs'][0]['name']='libAluminOSCurrentBrowserEntry.a'
+        self.manifest.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError,'archive and resources'):
+            m.validate(self.manifest,m.sha(self.manifest))
+        resource=self.root/'resources.tar';resource.write_bytes(b'current resources')
+        data['resources']=dict(source=str(resource),sha256=m.sha(resource))
+        self.manifest.write_text(json.dumps(data))
+        output=self.root/'frozen'
+        m.freeze(self.manifest,m.sha(self.manifest),output)
+        self.assertEqual((output/'current-engine-entry.txt').read_text(),'browser\n')
+        for name in ['resources.tar','browser-resources.tar']:
+            self.assertEqual((output/name).read_bytes(),resource.read_bytes())
+        output.chmod(0o755)
+        m.freeze(self.manifest,self.write(),output)
+        self.assertFalse((output/'resources.tar').exists())
+        self.assertEqual((output/'current-engine-entry.txt').read_text(),'probe\n')
+        output.chmod(0o755)
+
+    def test_unknown_entry_is_rejected(self):
+        self.write();data=json.loads(self.manifest.read_text());data['entry']='other'
+        self.manifest.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError,'unsupported current engine entry'):
+            m.validate(self.manifest,m.sha(self.manifest))
+
 
 if __name__ == '__main__':unittest.main()

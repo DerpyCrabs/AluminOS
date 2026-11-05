@@ -1,0 +1,11 @@
+--- a/Libraries/LibThreading/Thread.cpp
++++ b/Libraries/LibThreading/Thread.cpp
+@@ -111,6 +111,8 @@
+ 
+     pthread_attr_destroy(&attr);
+ 
++    if (rc != 0)
++        dbgln("Unable to start thread {} (requested stack {}): {}", m_thread_name, m_stack_size, Error::from_errno(rc));
+     VERIFY(rc == 0);
+ }
+ 

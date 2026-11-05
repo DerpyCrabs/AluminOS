@@ -23,6 +23,11 @@ def validate(manifest, expected):
     if not 2 <= len(records) <= 128:
         raise ValueError('current engine input count')
     names = [r['name'] for r in records]
+    entry = data.get('entry', 'probe')
+    if entry not in ('browser', 'probe'):
+        raise ValueError('unsupported current engine entry')
+    if entry == 'browser' and ('resources' not in data or 'libAluminOSCurrentBrowserEntry.a' not in names):
+        raise ValueError('browser entry requires its archive and resources')
     if len(set(names)) != len(names) or names[-1] != 'allocator-bridge.o':
         raise ValueError('current engine duplicate names or missing bridge')
     for i, r in enumerate(records):
@@ -52,6 +57,11 @@ def freeze(manifest, expected, output):
         input_cache.copy(Path(resource['source']), output/'browser-resources.tar', resource['sha256'])
     else:
         (output/'browser-resources.tar').unlink(missing_ok=True)
+    if data.get('entry') == 'browser':
+        input_cache.copy(Path(data['resources']['source']), output/'resources.tar', data['resources']['sha256'])
+    else:
+        (output/'resources.tar').unlink(missing_ok=True)
+    input_cache.write(output/'current-engine-entry.txt', data.get('entry', 'probe')+'\n')
     input_cache.write(output/'link-inputs.txt', ''.join(r['name']+'\n' for r in data['inputs']))
     input_cache.write(output/'current-engine-count.txt', str(len(data['inputs'])-1)+'\n')
     input_cache.write(output/'inputs-manifest.json', json.dumps(data, indent=2)+'\n')

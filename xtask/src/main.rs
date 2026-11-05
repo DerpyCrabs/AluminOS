@@ -95,12 +95,17 @@ fn enforce_runner(action: &str, target: &str, case: Option<ImageCase>) -> Result
     let hostname = String::from_utf8(Command::new("hostname").output()?.stdout)?;
     let host = hostname.trim();
     if !host_runner_allowed(host, action, target)
+        && !current_browser_runner_allowed(host,action,target,case,env::var_os("ALUMINOS_CURRENT_ENGINE").is_some())
         && !(host == "lunarempire" && action == "build" && target == "x86_64" && matches!(case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::BrowserNvidia))) {
         return Err(
             format!("unsupported runner {host}; build/test require an authorized Spark").into(),
         );
     }
     Ok(())
+}
+fn current_browser_runner_allowed(host:&str,action:&str,target:&str,case:Option<ImageCase>,current:bool)->bool {
+    current && host=="lunarempire" && action=="run" && target=="x86_64"
+        && matches!(case,Some(ImageCase::Browser|ImageCase::BrowserGoogle))
 }
 
 fn limine(root: &Path, arch: Arch) -> Result<PathBuf> {
@@ -156,7 +161,7 @@ fn browser_fixture(arch: Arch, case: ImageCase, value: Option<&str>) -> Result<b
 }
 
 fn current_engine_profile(action: &str, target: &str, case: Option<ImageCase>) -> bool {
-    target == "x86_64" && matches!(case, Some(ImageCase::Cxx | ImageCase::MesaNvidia))
+    target == "x86_64" && matches!(case, Some(ImageCase::Cxx | ImageCase::MesaNvidia | ImageCase::Browser | ImageCase::BrowserGoogle))
         && matches!(action, "build" | "run" | "test")
 }
 
@@ -392,7 +397,13 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     Ok(fat)
 }
 // This hash belongs to the reviewed frozen browser closure, never a caller path.
-fn browser_resource_hash() -> Result<String> {
+fn browser_resource_hash(inputs: &Path) -> Result<String> {
+    let frozen=inputs.join("browser-inputs");
+    if frozen.join("current-engine-count.txt").exists() {
+        let manifest:serde_json::Value=serde_json::from_slice(&fs::read(frozen.join("inputs-manifest.json"))?)?;
+        if manifest["entry"].as_str()!=Some("browser") {return Err("current browser requires browser entry".into());}
+        return Ok(manifest["resources"]["sha256"].as_str().ok_or("missing current resource digest")?.to_owned());
+    }
     let lock: serde_json::Value = serde_json::from_str(include_str!("../../toolchains/cxx/browser-inputs.lock.json"))?;
     Ok(lock["resources"]["sha256"].as_str().ok_or("missing browser resource pin")?.to_owned())
 }
@@ -402,7 +413,7 @@ fn copy_browser_resources(inputs: &Path, fat: &Path) -> Result<()> {
     if !metadata.file_type().is_file() || !metadata.permissions().readonly() {
         return Err("browser resources must be a frozen read-only regular file".into());
     }
-    let hash = browser_resource_hash()?;
+    let hash = browser_resource_hash(inputs)?;
     verify(&source, &hash)?;
     let destination = fat.join("browser-resources.tar");
     fs::copy(&source, &destination)?;
@@ -492,9 +503,34 @@ fn classify_image(
     Ok(actual)
 }
 
+// Shared by preflight and launch: never guess a different executable on failure.
+fn standard_x86_qemu(case: ImageCase, mut lookup: impl FnMut(&str)->Option<PathBuf>) -> Result<(PathBuf,PathBuf,&'static str)> {
+    let (variable, default, pin) = if case.is_smp() {
+        ("QEMU_SMP_ROOT", "qemu-tsc-deadline-smp", "qemu_smp_binary")
+    } else if case.uses_network() {
+        ("QEMU_NETWORK_ROOT", "qemu-tsc-deadline-net-header", "qemu_network_binary")
+    } else {
+        ("QEMU_DEADLINE_ROOT", "qemu-tsc-deadline-invtsc", "qemu_deadline_binary")
+    };
+    let installation = lookup(variable).or_else(|| lookup("HOME").map(|home|home.join(default)))
+        .ok_or("QEMU installation requires an explicit root or HOME")?;
+    Ok((installation.join("build/qemu-system-x86_64"),installation.join("src/qemu-8.2.2/pc-bios"),pin))
+}
+fn current_browser_preflight(root: &Path, case: ImageCase) -> Result<()> {
+    let (binary,roms,binary_pin)=standard_x86_qemu(case,|key|env::var_os(key).map(PathBuf::from))?;
+    let cache=root.join("target/xtask/vm-inputs");
+    xtask::vm_inputs::prepare(&cache,&binary,pin(binary_pin),"qemu-system-x86_64")
+        .map_err(|error|format!("browser QEMU preflight failed before build: {}: {error}; this CPU profile uses the pinned Spark TCG installation; use --runner spark-2, not the Mind VFIO bundle",binary.display()))?;
+    xtask::vm_inputs::prepare_roms(&cache,&roms,pin("qemu_deadline_rom_manifest"))
+        .map_err(|error|format!("browser QEMU ROM preflight failed before build: {}: {error}",roms.display()))?;
+    println!("Browser QEMU preflight: executable and ROM pins verified ({})",binary.display());
+    Ok(())
+}
+
 fn boot(
     root: &Path,
     invocation: &Path,
+    inputs: &Path,
     arch: Arch,
     fat: &Path,
     case: ImageCase,
@@ -609,17 +645,7 @@ fn boot(
             fs::write(logs.join("libslirp.sha256"),verify(&slirp,pin("qemu_arm_network_slirp"))?)?;
             (input,roms,"qemu_x86_audio_binary")
         } else {
-            let (root_variable, default_root, binary_pin) = if case.is_smp() {
-                ("QEMU_SMP_ROOT", "qemu-tsc-deadline-smp", "qemu_smp_binary")
-            } else if case.uses_network() {
-                ("QEMU_NETWORK_ROOT", "qemu-tsc-deadline-net-header", "qemu_network_binary")
-            } else {
-                ("QEMU_DEADLINE_ROOT", "qemu-tsc-deadline-invtsc", "qemu_deadline_binary")
-            };
-            let installation = env::var_os(root_variable).map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").expect("HOME required"))
-                    .join(default_root));
-            (installation.join("build/qemu-system-x86_64"),installation.join("src/qemu-8.2.2/pc-bios"),binary_pin)
+            standard_x86_qemu(case, |key| env::var_os(key).map(PathBuf::from))?
         };
         let binary = xtask::vm_inputs::prepare(&vm_cache, &input, pin(binary_pin), "qemu-system-x86_64")?;
         fs::write(logs.join("qemu-binary.sha256"), format!("{}  {}\n", pin(binary_pin), binary.display()))?;
@@ -720,7 +746,7 @@ fn boot(
         image_files.extend(xtask::network::MODULES.map(|(name, _)| fat.join(name)));
     }
     if case.is_browser() {
-        verify(&fat.join("browser-resources.tar"), &browser_resource_hash()?)?;
+        verify(&fat.join("browser-resources.tar"), &browser_resource_hash(inputs)?)?;
         image_files.push(fat.join("browser-resources.tar"));
     }
     verify_closed_fat(fat, &image_files)?;
@@ -1368,7 +1394,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             return Err("x86 SMP profile has no retained Host adapter".into());
         }
     }
-    if selected_case.is_some_and(ImageCase::uses_large_browser_profile) && target != "aarch64" && !(target=="x86_64" && matches!(selected_case,Some(ImageCase::BrowserNvidia|ImageCase::BrowserGpu|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia))) {
+    if selected_case.is_some_and(ImageCase::uses_large_browser_profile) && target != "aarch64" && !(target=="x86_64" && (matches!(selected_case,Some(ImageCase::BrowserNvidia|ImageCase::BrowserGpu|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia)) || (selected_case==Some(ImageCase::BrowserGoogle) && env::var_os("ALUMINOS_CURRENT_ENGINE").is_some()))) {
         return Err("diagnostic browser requires explicit --target aarch64".into());
     }
     if selected_case==Some(ImageCase::BrowserSmp)&&target!="x86_64"{return Err("preserved SMP browser requires explicit x86_64 profile".into());}
@@ -1396,7 +1422,7 @@ fn run() -> Result<()> {
     xtask::x86_wall_clock::select(&action,if target=="x86_64"{Arch::X86_64}else{Arch::Aarch64},selected_case,env::var("ALUMINOS_X86_WALL_CLOCK").ok().as_deref(),env::var("ALUMINOS_SHELL").as_deref()==Ok("1"),env::var("ALUMINOS_SHELL_INPUT").as_deref()==Ok("1"),env::var_os("ALUMINOS_LOCAL_DESKTOP").is_some())?;
     let current_engine = env::var("ALUMINOS_CURRENT_ENGINE").ok();
     if current_engine.is_some() && !current_engine_profile(&action, &target, selected_case) {
-        return Err("current engine requires explicit x86 cxx/mesa-nvidia build/run/test".into());
+        return Err("current engine requires explicit x86 cxx/mesa-nvidia/browser/browser-google build/run/test".into());
     }
     let x86_inputs = xtask::x86_inputs::Selection::select(
         target == "x86_64" && selected_case.is_some_and(ImageCase::is_browser)
@@ -1536,6 +1562,10 @@ fn run() -> Result<()> {
         invocation.join("host-result.txt"),
         if action=="run" {String::from("Skipped: focused guest run; no host suite claimed\n")}else{format!("{host_result:?}\n")},
     )?;
+    if current_engine.is_some() && matches!(action.as_str(),"run"|"test")
+        && matches!(selected_case,Some(ImageCase::Browser|ImageCase::BrowserGoogle)) {
+        current_browser_preflight(&root,selected_case.unwrap())?;
+    }
     // Native inputs stay at stable paths across run/test/build and image cases.
     let selection = browser_candidate.as_deref()
         .or_else(|| x86_candidate.as_ref().map(|(value, _)| value.as_str())).unwrap_or("original");
@@ -1574,7 +1604,13 @@ fn run() -> Result<()> {
         }
     }
     if selected_case.is_some_and(ImageCase::is_browser) {
-        if let Some((selection,store)) = &x86_candidate {
+        if let Some(selection) = &current_engine {
+            if x86_candidate.is_some() || browser_candidate.is_some() || x86_inputs.is_some() {return Err("conflicting browser closures".into());}
+            let (manifest,digest)=selection.rsplit_once('@').ok_or("current engine requires manifest@sha256")?;
+            if !Path::new(manifest).is_absolute() {return Err("current engine manifest must be absolute".into());}
+            checked(Command::new("python3").arg(source.join("toolchains/cxx/current/freeze.py"))
+                .arg(manifest).arg(digest).arg(inputs.join("browser-inputs")))?;
+        } else if let Some((selection,store)) = &x86_candidate {
             let (id,expected)=selection.split_once('@').ok_or("x86 candidate descriptor required")?;
             checked(Command::new("python3").arg(source.join(xtask::x86_candidate::freezer(selection)?))
                 .arg("freeze").arg(store.join(id)).arg(expected).arg(inputs.join("browser-inputs")))?;
@@ -1641,7 +1677,7 @@ fn run() -> Result<()> {
             let fat = build(&source, &invocation, &inputs, arch, case)?;
             timings.finish(&format!("build-{}-{}", arch.name(), case.id()))?;
             if action == "test" || action == "run" {
-                boot(&source, &invocation, arch, &fat, case, timeout)?;
+                boot(&source, &invocation, &inputs, arch, &fat, case, timeout)?;
                 timings.finish(&format!("boot-check-{}-{}", arch.name(), case.id()))?;
             }
         }
@@ -1653,9 +1689,25 @@ fn run() -> Result<()> {
 mod evidence_tests {
     use super::*;
     #[test]
+    fn browser_preflight_and_launch_share_qemu_selection() {
+        for case in [ImageCase::Browser,ImageCase::BrowserGoogle] {
+            let (binary,roms,pin)=standard_x86_qemu(case,|key|(key=="HOME").then(||PathBuf::from("/runner"))).unwrap();
+            assert_eq!(binary,Path::new("/runner/qemu-tsc-deadline-net-header/build/qemu-system-x86_64"));
+            assert_eq!(roms,Path::new("/runner/qemu-tsc-deadline-net-header/src/qemu-8.2.2/pc-bios"));
+            assert_eq!(pin,"qemu_network_binary");
+            let (binary,_,_)=standard_x86_qemu(case,|key|(key=="QEMU_NETWORK_ROOT").then(||PathBuf::from("/explicit"))).unwrap();
+            assert_eq!(binary,Path::new("/explicit/build/qemu-system-x86_64"));
+            assert!(standard_x86_qemu(case,|_|None).is_err());
+        }
+    }
+    #[test]
     fn current_engine_is_scoped_to_native_qualification() {
+        assert!(current_browser_runner_allowed("lunarempire","run","x86_64",Some(ImageCase::Browser),true));
+        assert!(!current_browser_runner_allowed("lunarempire","run","x86_64",Some(ImageCase::Browser),false));
+        assert!(!current_browser_runner_allowed("desktop","run","x86_64",Some(ImageCase::Browser),true));
+        assert!(!current_browser_runner_allowed("lunarempire","run","x86_64",Some(ImageCase::BrowserNvidia),true));
         for action in ["build", "run", "test"] {
-            for case in [ImageCase::Cxx, ImageCase::MesaNvidia] {
+            for case in [ImageCase::Cxx, ImageCase::MesaNvidia, ImageCase::Browser, ImageCase::BrowserGoogle] {
                 assert!(current_engine_profile(action, "x86_64", Some(case)));
                 assert!(!current_engine_profile(action, "aarch64", Some(case)));
             }

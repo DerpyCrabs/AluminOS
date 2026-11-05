@@ -333,8 +333,14 @@ fn google_arm_has_separate_eight_gib_launch_without_weakening_existing_profiles(
         }
     }
     let x86=xtask::qemu_args_for_case(Arch::X86_64,Path::new("/fat"),Path::new("/code"),Path::new("/vars"),ImageCase::BrowserGoogle);
-    assert!(xtask::launch::validate_network_for_case(Arch::X86_64,ImageCase::BrowserGoogle,&x86).is_err());
-    let index=x86.iter().position(|a|a=="-m").unwrap();assert_eq!(x86[index+1],"512M");
+    assert!(xtask::launch::validate_network_for_case(Arch::X86_64,ImageCase::BrowserGoogle,&x86).is_ok());
+    let index=x86.iter().position(|a|a=="-m").unwrap();assert_eq!(x86[index+1],"8192M");
+    assert_eq!(xtask::launch::network_contract_for_case(Arch::X86_64,ImageCase::BrowserGoogle),include_bytes!("../../board/qemu-q35/google-launch-contract.txt"));
+    for changed in ["512M","1024M","8G","8192M,slots=2"] {
+        let mut bad=x86.clone();bad[index+1]=changed.into();
+        assert!(xtask::launch::validate_network_for_case(Arch::X86_64,ImageCase::BrowserGoogle,&bad).is_err());
+    }
+    assert!(xtask::launch::validate_network_for_case(Arch::X86_64,ImageCase::Browser,&x86).is_err());
 }
 
 #[test]
