@@ -105,11 +105,12 @@ assert.equal(marks.filter(x=>x==='aluminos.peer.stopped').length,1);
     def test_presentation_cadence_uses_selected_output(self):
         rows=[]
         for i in range(20):
-            for kind,view in [('user-mark',4),('content-presented',4),('gpu-presented',1)]:
+            for kind,view in [('user-mark',4),('content-presented',4),('gpu-paint-ready',4),('gpu-presented',1)]:
                 rows.append(dict(sequence=len(rows)+1,guest_ns=i*100,kind=kind,view=view,operation=a.PULSE,detail=0))
         interaction=dict(first_presentation_sequence=1,last_presentation_sequence=len(rows))
         result=a.summarize(rows,interaction,1)
         self.assertEqual(result['output_presentations'],20)
+        self.assertEqual(result['gpu_ready_frames'],20)
         self.assertEqual(result['output_observed_interval_ns']['p50'],100)
         with self.assertRaises(ValueError):a.summarize(rows,interaction,0)
     def test_execution_and_publication_are_both_required_across_interval(self):

@@ -153,12 +153,18 @@ area; equal overlap retains its current output. Layout revisions are coalesced
 and queue rejection retries the latest snapshot. Moving within one output does
 not resend display metadata on every input event.
 
-`mind/run.oq1TIltS` verified two cycles moving the animation page onto HDMI
-1280x720@120. Its engine metadata changed from 60000 to 120000 millihertz;
-median rAF intervals were 8.43/8.34 ms, versus approximately 16.7 ms before the
-change (`mind/run.CVTmlhTN`). Page publication medians remained 16.67/15.09 ms.
-This fixes scheduling metadata, not sustained 120 FPS. Retained traces include
-both output identities; output 0 measurements must not be attributed to output 1.
+GPU progress prevents an unnecessary fallback sleep. Output retirement checks
+all pending outputs once in round-robin order, so a slow output cannot hide a
+ready one. No-ready-work polling remains bounded; the fallback interval is unchanged.
+
+`mind/run.EJjUw9eh` verified two animation/shutdown cycles on HDMI 1280x720@120.
+The engine selected 120000 millihertz. Median rAF intervals were about 8.33 ms,
+GPU page-image readiness 8.48/8.52 ms and output retirement 8.39/8.37 ms.
+Observed output throughput was approximately 115 compositions per second;
+long gaps remained, so sustained 120 FPS is unproven. Publication acknowledgements
+can batch on the primary output and must not be used as second-output cadence.
+The refined analysis of the retained traces is in ignored
+`target/ladybird-upgrade/gpu-progress-revalidated.json`.
 
 Reproduce with a frozen image built using `ALUMINOS_DISPLAY_MODES=800:cta47`
 on the current test setup, then `ALUMINOS_VFIO_BROWSER_ANIMATION=1
@@ -174,11 +180,8 @@ active scanout, pending flips and alias references still prevent early reuse.
 cancel/reacquire, stale identities, alias retention, pixel checks and teardown.
 Diagnostic startup readback must also wait for the other output's render fence:
 one output's display retirement alone does not make the shared command buffer idle.
-`mind/run.Uq0Cwg23` then passed both browser animation/shutdown cycles. Active
-composition encoding medians were approximately 0.05 ms on both outputs, with
-zero CPU texture-upload bytes. Output 1's observed presentation medians remained
-11.55/10.62 ms with missed refresh periods, so sustained 120 FPS is still unproven.
-The preceding startup-readback failure remains archived in `mind/run.m3g7RwsW`.
+The mapping-change baseline is retained in `mind/run.Uq0Cwg23`, and the preceding
+startup-readback failure remains archived in `mind/run.m3g7RwsW`.
 
 ## Browser video qualification
 

@@ -4,6 +4,8 @@ use aluminos_acpi::host::Host;
 use aluminos_display::{CachePolicy,DamageRect,Display,DisplayInfo,Error,Presentation};
 use aluminos_scene::{Frame,Image,composition::Composition};
 use crate::{mesa_gpu::OwnedRenderer,nvidia_probe::RetainedDisplay};
+#[path="gpu_output_poll.rs"]
+mod output_poll;
 
 pub(crate) fn output_layout(gpu:&RetainedDisplay)->Result<aluminos_desktop::outputs::Layout,i32> {
     let mut outputs=Vec::new();let mut x=0i32;
@@ -122,14 +124,18 @@ impl Backend {
     }
     pub(crate) fn poll(&mut self)->Result<Option<(usize,u64,u64,usize,usize,usize,bool)>,i32> {
         let count=self.pending.len();
-        let Some(index)=(0..count).map(|n|(self.next_poll+n)%count).find(|&i|self.pending[i]) else{return Ok(None);};
-        self.next_poll=(index+1)%count;
-        // A diagnostic readback reuses the scene command buffer. Retiring this
-        // output does not imply another output's render has completed.
+        let mut cursor=self.next_poll;
+        let result=output_poll::ready(count,&mut cursor,|index| {
+            if !self.pending[index] {return Ok(None);}
+            // A diagnostic readback reuses the scene command buffer. Retiring this
+            // output does not imply another output's render has completed.
+            let capture=index==0 && self.snapshot.is_none() && self.native_snapshot_after.is_some_and(|serial|self.serials[0]>=serial);
+            if (self.expected[index].is_some() || capture) && !self.renderer.as_mut().ok_or(-13)?.render_ready()? {return Ok(None);}
+            self.renderer.as_mut().ok_or(-13)?.poll_output(index)
+        });
+        self.next_poll=cursor;
+        let Some((index,r))=result? else{return Ok(None);};
         let capture=index==0 && self.snapshot.is_none() && self.native_snapshot_after.is_some_and(|serial|self.serials[0]>=serial);
-        if (self.expected[index].is_some() || capture) && !self.renderer.as_mut().ok_or(-13)?.render_ready()? {return Ok(None);}
-        let result=self.renderer.as_mut().ok_or(-13)?.poll_output(index)?;
-        let Some(r)=result else{return Ok(None);};
         self.pending[index]=false;self.frame=self.serials[index];self.current_output=index;
         if let Some((render,copy))=self.renderer.as_ref().ok_or(-13)?.gpu_times()? {
             self.observe(&[(54,render),(55,copy)]);

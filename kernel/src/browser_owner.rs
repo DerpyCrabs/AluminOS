@@ -448,9 +448,12 @@ impl BrowserOwner {
     fn poll_input(&self)->bool {
         self.assert_state_context();
         #[cfg(feature="test-browser-mesa")]
+        let mut gpu_progress=false;
+        #[cfg(feature="test-browser-mesa")]
         if let Some((index,stamp,uploaded,textures,draws,verified,log))=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|error| {
             crate::browser_guest::native_failure(format_args!("gpu-retirement failed error={error}"));self.die()
         }) {
+            gpu_progress=true;
             self.state(|s|s.complete_gpu_frame(index,self.host.now_ns()).unwrap_or_else(|_|self.die()));
             if verified!=0 {crate::browser_guest::native_failure(format_args!("gpu-scanout shell=2 pixels={verified} verified=1"));}
             if log {
@@ -462,11 +465,12 @@ impl BrowserOwner {
         // input can submit the next one. Otherwise continuous window motion
         // keeps pending=true at every producer poll and starves page raster.
         #[cfg(feature="test-browser-skia")]
-        {unsafe extern "C" {fn aluminos_gpu_renderer_pump()->bool;} unsafe {aluminos_gpu_renderer_pump();}}
+        {unsafe extern "C" {fn aluminos_gpu_renderer_pump()->bool;} gpu_progress|=unsafe {aluminos_gpu_renderer_pump()};}
         #[cfg(feature="test-browser-skia")]
         if let Some((image,capture,revision))=self.with_gpu(|gpu|gpu.poll_painting()).unwrap_or_else(|error| {
             crate::browser_guest::native_failure(format_args!("gpu-painting import error={error}"));self.die()
         }) {
+            gpu_progress=true;
             self.state(|s|s.adopt_gpu_image(image,&capture,revision)).unwrap_or_else(|_|self.die());
         }
         let progressed;
@@ -550,6 +554,7 @@ impl BrowserOwner {
             && let Some((index,frame,expected,serial))=self.state(|s|s.capture_gpu_frame(self.host).unwrap_or_else(|_|self.die())) {
             self.with_gpu(|gpu|gpu.submit(index,&frame,expected,serial)).unwrap_or_else(|_|self.die());
             drop(frame);
+            gpu_progress=true;
         }
         if let Some(delay)=schedule {
             let task=BrowserTask {
@@ -566,6 +571,9 @@ impl BrowserOwner {
                 else {self.runtime.get().enqueue_after(delay,task);}
             }
         }
+        #[cfg(feature="test-browser-mesa")]
+        {return progressed || gpu_progress;}
+        #[cfg(not(feature="test-browser-mesa"))]
         progressed
     }
     extern "C" fn deliver_input(capture:*mut core::ffi::c_void) {
