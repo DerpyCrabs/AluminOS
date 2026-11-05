@@ -17,6 +17,15 @@ def adapt_video(text):
     return ''.join(lines)
 
 
+def adapt_h264(text):
+    # A valid all-intra SPS may have no reference frames. The firmware error
+    # index then stays at zero rather than dividing by an empty reference ring.
+    old = 'self.frame_num % u32::from(sps.max_num_ref_frames)'
+    if text.count(old) != 1:
+        raise ValueError('pinned NVK H264 reference-index expression changed')
+    return text.replace(old, 'self.frame_num.checked_rem(u32::from(sps.max_num_ref_frames)).unwrap_or(0)')
+
+
 def prepare_sources(work):
     source = work / 'target-source/src/nouveau'
     for upstream, destination in [(source / 'vulkan/rust', work / 'target-nvk-rust'),
@@ -27,6 +36,8 @@ def prepare_sources(work):
             output = destination / relative
             output.parent.mkdir(parents=True, exist_ok=True)
             text = adapt_video(path.read_text())
+            if relative.as_posix() == "video/decode/h264.rs":
+                text = adapt_h264(text)
             if relative.as_posix() == 'lib.rs':
                 text = '#![no_std]\n#[macro_use] extern crate alloc;\n' + text
             write_changed(output, text.encode())
