@@ -123,7 +123,7 @@ if(ALUMINOS_CURRENT_WEB)
     sync_rust_crate_ffi_headers(CRATE_NAME libweb_html_tokenizer PRODUCED_BY libweb_bindings_rust
         FFI_OUTPUT_DIR "${CMAKE_BINARY_DIR}/Libraries/LibWeb" FFI_HEADERS HTMLTokenizerRustFFI.h)
     add_dependencies(LibWeb libweb_html_tokenizer-ffi-headers)
-    if(ALUMINOS_CURRENT_PAGE)
+    if(ALUMINOS_CURRENT_PAGE OR ALUMINOS_CURRENT_BROWSER)
         # Use the pinned upstream test font, retaining its license with the sources.
         set(page_font "${LADYBIRD_SOURCE_DIR}/Base/res/fonts/SerenitySans-Regular.ttf")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${page_font}")
@@ -131,6 +131,8 @@ if(ALUMINOS_CURRENT_WEB)
         string(REGEX REPLACE "(..)" "0x\\1," page_font_bytes "${page_font_bytes}")
         file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/page-font.h"
             CONTENT "static unsigned char const page_font_data[] = { @page_font_bytes@ };\n" @ONLY)
+    endif()
+    if(ALUMINOS_CURRENT_PAGE)
         target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/page.cpp)
         target_compile_definitions(AluminOSCurrentJSProbe PRIVATE ALUMINOS_CURRENT_PAGE=1)
     endif()
@@ -180,18 +182,18 @@ if(ALUMINOS_CURRENT_BROWSER)
         add_subdirectory("${LADYBIRD_SOURCE_DIR}/Libraries/${lib}" "Libraries/${lib}")
     endforeach()
     target_link_libraries(LibWebView PRIVATE AluminOSNativeEventLoop)
-    target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/process.cpp)
+    target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/process.cpp fixtures/webcontent.cpp)
     target_compile_definitions(AluminOSCurrentJSProbe PRIVATE ALUMINOS_CURRENT_SERVICES=1)
-    target_link_libraries(AluminOSCurrentJSProbe PRIVATE LibWebView)
+    target_link_libraries(AluminOSCurrentJSProbe PRIVATE LibWebView AluminOSCurrentWebContent)
     # The same service fixtures can run in a short Cxx VM without initializing
     # the GPU or repeating the immutable-scene benchmark.
     add_library(AluminOSCurrentServiceProbe STATIC fixtures/engine.cpp fixtures/EventLoop.cpp
-        fixtures/graphics.cpp fixtures/ipc.cpp fixtures/component.cpp fixtures/process.cpp fixtures/loader.cpp)
+        fixtures/graphics.cpp fixtures/ipc.cpp fixtures/component.cpp fixtures/process.cpp fixtures/loader.cpp fixtures/webcontent.cpp)
     target_compile_definitions(AluminOSCurrentServiceProbe PRIVATE
         ALUMINOS_CURRENT_GRAPHICS=1 ALUMINOS_CURRENT_WEB=1 ALUMINOS_CURRENT_SERVICES=1)
     target_link_libraries(AluminOSCurrentServiceProbe PRIVATE
-        AluminOSNativeEventLoop LibWebView LibWeb LibGfx LibURL PNG::PNG)
-    add_library(AluminOSCurrentWebContent STATIC)
+        AluminOSNativeEventLoop AluminOSCurrentWebContent LibWebView LibWeb LibGfx LibURL PNG::PNG)
+    add_library(AluminOSCurrentWebContent STATIC services/WebContentService.cpp)
     foreach(unit ConnectionFromClient ConsoleGlobalEnvironmentExtensions DevToolsConsoleClient
             DevToolsDebugger DevToolsIndexedDB PageClient PageHost TestConnection
             WebContentCompositorHost WebContentConsoleClient WebDriverBiDi WebDriverConnection WebUIConnection)

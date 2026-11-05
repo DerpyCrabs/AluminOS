@@ -22,6 +22,7 @@ uint32_t current_loader_probe();
 #endif
 #ifdef ALUMINOS_CURRENT_SERVICES
 uint32_t current_process_probe();
+uint32_t current_webcontent_probe();
 #endif
 #ifdef ALUMINOS_CURRENT_PAGE
 class NativeSkiaBackend;
@@ -69,6 +70,8 @@ extern "C" uint32_t aluminos_native_entry_v1()
 #endif
 #ifdef ALUMINOS_CURRENT_SERVICES
     if (auto error = current_process_probe()) return error;
+    for (unsigned lifetime = 0; lifetime < 2; ++lifetime)
+        if (auto error = current_webcontent_probe()) return error;
 #endif
     auto run_js = []() -> uint32_t {
     auto vm = JS::VM::create();

@@ -1,0 +1,72 @@
+--- a/Services/WebContent/ConnectionFromClient.h
++++ b/Services/WebContent/ConnectionFromClient.h
+@@ -50,6 +50,8 @@
+ #include <WebContent/WebContentConsoleClient.h>
+ #include <WebContent/WebContentServerEndpoint.h>
+ 
++namespace Web::Platform { class FontPlugin; }
++
+ namespace WebContent {
+ 
+ class ConnectionFromClient final
+@@ -63,6 +65,9 @@
+     ~ConnectionFromClient() override;
+ 
+     virtual void die() override;
++#ifdef AK_OS_ALUMINOS
++    Function<void()> on_native_disconnect;
++#endif
+ 
+     void request_file(Web::PageId page_id, Web::FileRequest);
+ 
+@@ -89,6 +94,9 @@
+ 
+ private:
+     ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, bool enable_test_mode);
++#ifdef AK_OS_ALUMINOS
++    OwnPtr<Web::Platform::FontPlugin> m_native_font_plugin;
++#endif
+ 
+     Optional<PageClient&> page(Web::PageId index, SourceLocation = SourceLocation::current());
+     Optional<PageClient const&> page(Web::PageId index, SourceLocation = SourceLocation::current()) const;
+--- a/Services/WebContent/ConnectionFromClient.cpp
++++ b/Services/WebContent/ConnectionFromClient.cpp
+@@ -142,13 +142,22 @@
+ 
+ void ConnectionFromClient::die()
+ {
++#ifdef AK_OS_ALUMINOS
++    if (on_native_disconnect) on_native_disconnect();
++#else
+     Core::Process::terminate_immediately(0);
++#endif
+ }
+ 
+ void ConnectionFromClient::set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation)
+ {
+     auto* font_provider = MUST(Compositing::install_font_service(move(handle), move(catalog), catalog_size, generation));
++#ifdef AK_OS_ALUMINOS
++    m_native_font_plugin = make<Web::Platform::FontPlugin>(m_enable_test_mode, font_provider);
++    Web::Platform::FontPlugin::install(*m_native_font_plugin);
++#else
+     Web::Platform::FontPlugin::install(*new Web::Platform::FontPlugin(m_enable_test_mode, font_provider));
++#endif
+ }
+ 
+ void ConnectionFromClient::initialize(Web::PageId initial_page_id, Vector<Web::HTML::RemoteNavigableDescriptor> remote_navigables, Web::HTML::CrossProcessId root_navigable_id, Web::HTML::CrossProcessIdAllocator cross_process_id_allocator, Web::HTML::SessionHistoryEntryDescriptor initial_history_entry, Web::HTML::CrossProcessId initial_document_id, Web::HTML::VisibilityState system_visibility_state)
+--- a/Libraries/LibWeb/Platform/ImageCodecPlugin.cpp
++++ b/Libraries/LibWeb/Platform/ImageCodecPlugin.cpp
+@@ -11,7 +11,12 @@
+ 
+ static ImageCodecPlugin* s_the;
+ 
+-ImageCodecPlugin::~ImageCodecPlugin() = default;
++ImageCodecPlugin::~ImageCodecPlugin()
++{
++#ifdef AK_OS_ALUMINOS
++    if (s_the == this) s_the = nullptr;
++#endif
++}
+ 
+ ImageCodecPlugin& ImageCodecPlugin::the()
+ {

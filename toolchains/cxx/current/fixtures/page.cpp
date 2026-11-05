@@ -18,7 +18,7 @@
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <stdio.h>
-#include <page-font.h>
+#include "FontProvider.h"
 
 class NativeSkiaBackend;
 #ifdef ALUMINOS_CURRENT_RENDER
@@ -27,24 +27,6 @@ uint32_t current_render_probe(Compositing::DisplayList const&, Compositing::Accu
 #endif
 
 namespace {
-class FontProvider final : public Gfx::SystemFontProvider {
-public:
-    AK_ALLOC_WITH_KMALLOC;
-    FontProvider() : m_face(MUST(Gfx::Typeface::try_load_from_temporary_memory({page_font_data, sizeof(page_font_data)}))) { }
-    RefPtr<Gfx::Font> get_font(FlyString const& family, float size, unsigned, unsigned, unsigned,
-        Optional<Gfx::FontVariationSettings> const& variations, Optional<Gfx::ShapeFeatures> const& features) override
-    {
-        if (family != m_face->family()) return nullptr;
-        return m_face->font(size, variations.value_or({}), features.value_or({}));
-    }
-    void for_each_typeface_with_family_name(FlyString const& family, Function<void(Gfx::Typeface const&)> callback) override
-    {
-        if (family == m_face->family()) callback(*m_face);
-    }
-private:
-    NonnullRefPtr<Gfx::Typeface> m_face;
-};
-
 class PageClient final : public Web::PageClient {
     GC_CELL(PageClient, Web::PageClient);
     GC_DECLARE_ALLOCATOR(PageClient);
@@ -91,7 +73,7 @@ uint32_t current_page_probe([[maybe_unused]] NativeSkiaBackend* backend)
 {
     Web::Platform::EventLoopPlugin plugin;
     Web::Platform::EventLoopPlugin::install(plugin);
-    auto& fonts = Gfx::FontDatabase::the().install_system_font_provider(make<FontProvider>());
+    auto& fonts = fixture_font_provider();
     Web::Platform::FontPlugin font_plugin(true, &fonts);
     Web::Platform::FontPlugin::install(font_plugin);
     fprintf(stderr, "current-page: initialize VM\n");

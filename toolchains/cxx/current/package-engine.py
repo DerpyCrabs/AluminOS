@@ -56,6 +56,8 @@ def main():
     if a.probe == "full" and skia and skia[0]:
         if not Path(skia[0]).is_absolute(): raise ValueError('Skia build must be absolute')
         archives += [build/'libAluminOSCurrentGPU.a', build/'libAluminOSCurrentCompositor.a', Path(skia[0])/'libskia.a']
+    if 'ALUMINOS_CURRENT_BROWSER:UNINITIALIZED=ON' in (build/'CMakeCache.txt').read_text() or 'ALUMINOS_CURRENT_BROWSER:BOOL=ON' in (build/'CMakeCache.txt').read_text():
+        archives.append(build/'libAluminOSCurrentWebContent.a')
     archives += sorted(build.glob('Libraries/*/liblagom-*.a'))
     archives += [build/'deps/simdutf/src/libsimdutf.a',build/'deps/zmij/libzmij.a']
     receipt=build/'native-runtime.json'
