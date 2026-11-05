@@ -183,6 +183,17 @@ one output's display retirement alone does not make the shared command buffer id
 The mapping-change baseline is retained in `mind/run.Uq0Cwg23`, and the preceding
 startup-readback failure remains archived in `mind/run.m3g7RwsW`.
 
+GPU input admission no longer waits for every output to be idle simultaneously.
+Submitted scenes retain immutable images; each output still gates reuse of its
+own presentation slot. Coalesced input transactions retain individual completion
+records naming their actual primary-output frame. `mind/run.EWqVFyhw` passed
+two animation/drag cycles and ordered GPU shutdown with no incomplete input
+transactions. Routing p99 was below 1.71 ms in both cycles; this excludes device
+arrival, DOM dispatch and panel latency. The selected-output intervals still
+include missed 120 Hz periods, so this is not sustained-120-FPS acceptance.
+The preceding missing input-frame correlation is retained in `mind/run.VcdIyZNr`;
+the older global-idle input stall is retained in `mind/run.wHvXx6Zk`.
+
 ## Browser video qualification
 
 Build the current browser package with `ALUMINOS_MESA_STOP=1` in addition to the

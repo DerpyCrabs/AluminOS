@@ -10,18 +10,20 @@ is reachable over Wi-Fi; do not change its network configuration for GPU tests.
 
 ## Current scope
 
-The accepted January Ladybird baseline has physical A2000 output, native
-Mesa/NVK rendering, Skia page rendering and retained GPU composition. Window
-movement and readable page content have been physically confirmed. Multiple
-outputs have been exercised, including HDMI 1280×720 at 120 Hz. This is a display
-mode confirmation, not proof that the browser produces 120 distinct frames/s.
+The current Ladybird port runs with Mesa/NVK rendering, Skia page rendering and
+retained GPU composition. Earlier physical checks confirmed readable content,
+window movement and multiple outputs, including HDMI 1280×720 at 120 Hz. Those
+checks establish the display setup, not physical correctness of every later
+image or proof that the browser produces 120 distinct frames/s.
 The attempted USB-C 2560×1600@120 setup lost signal and is not qualified.
 
-The current upstream migration is separate. See
+See
 [the current engine recipe](../toolchains/cxx/current/README.md) for its exact
 pin, executable checks and acceptance scope. Its library tests do not replace
-physical validation of a newly built browser. Browser hardware video decoding
-and the new engine's GPU frontend integration remain unfinished.
+physical validation of a newly built browser. Current-engine browser hardware
+H.264 decoding passed two short silent-clip cycles with pixel validation in
+`target/remote-evidence/mind/run.OzAWtcAV`. Native application integration,
+broader media coverage and sustained 720p120 performance remain unfinished.
 
 The native driver uses R615 firmware interfaces and original encoders based on
 NVIDIA's MIT definitions. Implementation entry points include

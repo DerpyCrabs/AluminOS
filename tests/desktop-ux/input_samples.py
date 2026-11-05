@@ -34,11 +34,19 @@ def summarize(events):
             routed=phases['input-routed']
             presentation_rows=[r for r in rows if r['sequence']>routed['sequence']]
             presentations=[r for r in presentation_rows if r['kind']==shown_kind and (not gpu or r['view']==0)]
+            # GPU input can be routed while an older frame is still in flight.
+            # New acknowledgements name the immutable snapshot that included
+            # this input, including several transactions coalesced in one frame.
+            frame=row['view'] if gpu else 0
+            if frame:
+                presentations=[r for r in presentations if r['operation']==frame]
+                if not presentations:raise ValueError('missing acknowledged input frame')
             if not presentations:unpresented+=1;continue
             if len(presentations)!=1:raise ValueError('ambiguous input presentation')
             shown=presentations[0];routed=phases['input-routed']
             if routed['detail']!=row['detail']:raise ValueError('inconsistent input redraw')
             stages=[r for r in presentation_rows if r['kind']==stage_kind and (not gpu or r['view']==0)]
+            if frame:stages=[r for r in stages if r['operation']==frame]
             if len(stages)!=1:raise ValueError('ambiguous input staging')
             staged=stages[0]
             if staged['operation']!=shown['operation']:raise ValueError('mixed input presentation frames')

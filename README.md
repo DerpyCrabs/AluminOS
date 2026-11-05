@@ -5,9 +5,10 @@ level. Native services use typed function calls and ownership transfer. The
 system owns the retained scene graph, IME, clipboard and window policy. C/C++
 applications are recompiled against a libc personality and native UI backends.
 
-Current work updates Ladybird, integrates its GPU frontend, measures the A2000
-720p120 path and implements hardware video decoding. The deployed desktop still
-uses the January engine; the current engine has separate component qualifications.
+The current Ladybird port runs the GPU desktop on Mind with Mesa/NVK and Skia.
+Current work completes native application integration, optimizes the A2000
+720p120 path and broadens hardware video validation. Sustained 120 frames/s and
+general media compatibility are not yet established.
 See the [active goal](GOAL.md), [roadmap](ROADMAP.md),
 [current engine recipe](toolchains/cxx/current/README.md) and
 [A2000 operating guide](docs/vfio-a2000.md).

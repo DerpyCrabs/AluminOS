@@ -27,6 +27,15 @@ class InputSamples(unittest.TestCase):
         rows=self.rows();rows=[rows[0],rows[1],rows[-1]]
         for i,r in enumerate(rows):r['sequence']=i+1;r['detail']=0
         result=summarize(rows);self.assertEqual(result['unpresented'],1);self.assertFalse(result['frames'])
+    def test_gpu_ack_names_frame_despite_older_retirement_after_routing(self):
+        rows=self.rows();rows[3]['kind']='gpu-capture-start';rows[4]['kind']='gpu-presented'
+        rows[-1]['view']=7
+        rows.insert(3,dict(sequence=0,kind='gpu-presented',guest_ns=132,operation=6,detail=0,view=0))
+        for i,r in enumerate(rows):r['sequence']=i+1
+        result=summarize(rows)
+        self.assertFalse(result['incomplete']);self.assertEqual(result['frames'][0]['frame'],7)
+        rows[-1]['view']=8
+        with self.assertRaisesRegex(ValueError,'missing acknowledged'):summarize(rows)
     def test_missing_records_never_produce_accepted_samples(self):
         for rows in [self.rows()[:-1],self.rows()[1:],self.rows()[:2]+self.rows()[3:]]:
             result=summarize(rows);self.assertTrue(result['incomplete']);self.assertFalse(result['frames'])

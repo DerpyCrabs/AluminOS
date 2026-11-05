@@ -68,7 +68,7 @@ fn fresh()->State {EVENTS.with(|e|e.borrow_mut().clear());LOGS.with(|l|l.borrow_
  chrome_only:false,output_suspended:false,output_damage:vec![()],layout:7,shell_view:None,view_id:1,
 }}
 static HOST:acpi_host::BootstrapHost=acpi_host::BootstrapHost;
-fn signals()->FrameSignals {FrameSignals{publications:vec![(3,10)],input:Some((50,true))}}
+fn signals()->FrameSignals {FrameSignals{publications:vec![(3,10)],inputs:vec![(50,true)]}}
 fn events()->Vec<(u64,u64)>{EVENTS.with(|e|e.borrow().clone())}
 fn main(){
  let mut s=fresh();s.queue_output(&native_surfaces::Registry(()),&HOST,signals()).unwrap();
@@ -94,6 +94,9 @@ fn main(){
  assert_eq!(s.present_surface(1,0,&native_surfaces::Registry(()),&HOST,false),Ok(None));assert!(s.output.is_none());assert_eq!(s.display.polls,0);
  let mut s=fresh();s.output_damage.clear();s.queue_output(&native_surfaces::Registry(()),&HOST,signals()).unwrap();
  assert!(s.pending_output.is_none());assert_eq!(s.display.polls,0);assert_eq!(events(),[(2,0),(18,7),(14,3),(42,0)]);
+ EVENTS.with(|e|e.borrow_mut().clear());
+ FrameSignals {publications:vec![],inputs:vec![(100,true),(101,true)]}.complete_frame(200,77);
+ assert_eq!(events(),[(42,77),(42,77)]);
 }
 '''
 parent=root/'target/compositor-async-tests';parent.mkdir(parents=True,exist_ok=True)
@@ -126,3 +129,29 @@ fn main(){
 src=out/'seat.rs';src.write_text(source)
 subprocess.run(['rustc','--edition=2024',str(src),'-o',str(out/'seat')],check=True)
 subprocess.run([str(out/'seat')],check=True,cwd=out)
+
+# Exercise the GPU branch with overlapping output retirements: logical input
+# remains admissible, without consuming either pending presentation.
+poll=s[s.index('    pub(crate) fn poll_pending_output('):s.index('    fn complete_output(')]
+source=r'''
+#![allow(dead_code,unreachable_code)]
+mod aluminos_display {pub enum PresentProgress {Pending,Complete(())}}
+struct Display;
+impl Display {fn poll_present(&mut self)->Result<aluminos_display::PresentProgress,()> {panic!("CPU display polled")}}
+struct State {gpu_pending:[Option<u64>;2],pending_output:Option<()>,display:Display}
+impl State {
+fn complete_output(&mut self,_:())->Result<(),()> {panic!("GPU snapshot retired by input admission")}
+''' + poll + r'''
+}
+fn main() {
+ let mut s=State {gpu_pending:[Some(1),Some(2)],pending_output:None,display:Display};
+ for slots in [[Some(1),Some(2)],[None,Some(2)],[Some(3),Some(2)],[Some(3),None]] {
+  s.gpu_pending=slots;
+  assert!(s.poll_pending_output().unwrap());
+  assert_eq!(s.gpu_pending,slots);
+ }
+}
+'''
+src=out/'gpu-input.rs';src.write_text(source)
+subprocess.run(['rustc','--edition=2024','--cfg','feature="test-browser-mesa"',str(src),'-o',str(out/'gpu-input')],check=True)
+subprocess.run([str(out/'gpu-input')],check=True,cwd=out)

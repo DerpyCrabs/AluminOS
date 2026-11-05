@@ -6,9 +6,11 @@ A2000 display path toward sustained 120 distinct frames/s on HDMI 1280×720@120;
 and implement hardware video decoding in the browser.
 
 The selected Ladybird revision is `51ef0d743ceca25863847f8cea208c1c6f7031ce`.
-The deployed desktop still uses the January revision
-`197c851802f23cf956800d8dfe5083e18a424490`. Current-engine component checks do not
-establish a completed desktop upgrade. See the [migration recipe and evidence](toolchains/cxx/current/README.md).
+This revision runs the GPU desktop on Mind; native application profiles and
+editor/IME integration remain unfinished. Browser H.264 hardware decoding has
+passed the short silent-clip qualification, while broader media compatibility
+and sustained 120 frames/s remain unproven. See the
+[migration recipe and evidence](toolchains/cxx/current/README.md).
 
 Development constraints:
 

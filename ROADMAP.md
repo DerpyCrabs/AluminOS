@@ -2,16 +2,18 @@
 
 The [active goal](GOAL.md) has three unfinished outcomes:
 
-1. Deploy the selected current Ladybird engine in the native desktop. The engine,
-   services, resource bundle, shared font catalog and GPU primitives have focused
-   guest qualifications. Frontend integration, real network/input wiring and
-   matching frame/layout metadata still need end-to-end verification.
+1. Complete native application integration with the deployed current Ladybird
+   engine. GPU desktop startup, HTTPS pages, input and ordered shutdown have
+   end-to-end checks. Application profile/HTTP routing and editor/IME integration
+   remain unfinished; component checks do not establish these outcomes.
 2. Measure and optimize actual presentation on A2000 at HDMI 1280×720@120.
-   The January baseline has physically confirmed output and window movement;
-   sustained 120 distinct browser frames/s is not established.
-3. Implement hardware video decoding in the browser, including the decoder,
-   native GPU submission, image ownership and presentation path. This is not
-   implemented or qualified yet.
+   HDMI 720p120 mode is physically confirmed. The current engine follows the
+   selected output's refresh rate; sustained 120 distinct browser frames/s is
+   not established.
+3. Broaden browser hardware video qualification. Current MediaServer H.264
+   decoding through NVK and same-device Skia sampling passed two browser cycles
+   with pixel validation (`target/remote-evidence/mind/run.OzAWtcAV`). This covers
+   a four-second silent clip, not arbitrary video, audio or long playback.
 
 Use the [current engine recipe](toolchains/cxx/current/README.md) for exact pins,
 checks, remaining integration work and evidence locations, and the

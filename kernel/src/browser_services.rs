@@ -119,14 +119,15 @@ pub(crate) struct State {
 }
 pub(crate) struct FrameSignals {
     pub publications:Vec<(u64,u64)>,
-    pub input:Option<(u64,bool)>,
+    pub inputs:Vec<(u64,bool)>,
 }
 impl FrameSignals {
-    fn complete(self,ns:u64) {
+    fn complete(self,ns:u64) {self.complete_frame(ns,0);}
+    fn complete_frame(self,ns:u64,frame:u64) {
         for (view,revision) in self.publications {
             crate::ux_trace::record(ns,if revision==0 {9}else{14},view,revision,0);
         }
-        if let Some((start,redraw))=self.input {crate::ux_trace::record(ns,42,0,start,u64::from(redraw));}
+        for (start,redraw) in self.inputs {crate::ux_trace::record(ns,42,frame,start,u64::from(redraw));}
     }
 }
 #[cfg(feature="test-browser-shell")]
@@ -240,7 +241,7 @@ impl State {
             #[cfg(feature="test-browser-mesa")] gpu_pending:(0..output_count).map(|_|None).collect(),
             #[cfg(feature="test-browser-mesa")] gpu_needed:alloc::vec![true;output_count],
             #[cfg(feature="test-browser-mesa")] gpu_next:0,
-            #[cfg(feature="test-browser-mesa")] gpu_signals:FrameSignals {publications:Vec::new(),input:None},
+            #[cfg(feature="test-browser-mesa")] gpu_signals:FrameSignals {publications:Vec::new(),inputs:Vec::new()},
             output_valid: false,logical_output,output_suspended:false,
             output_damage: Vec::new(),
             display: i.display,
@@ -943,7 +944,13 @@ impl State {
     /// A single bounded device observation; no State borrow survives the tick.
     pub(crate) fn poll_pending_output(&mut self)->Result<bool,()> {
         #[cfg(feature="test-browser-mesa")]
-        {return Ok(self.gpu_pending.iter().all(Option::is_none));}
+        {
+            // GPU submissions own immutable scene snapshots. New input and
+            // producer state must not wait for all outputs to become idle at
+            // once: mixed refresh rates can starve that global condition.
+            // capture_gpu_frame still admits only an idle per-output slot.
+            return Ok(true);
+        }
         if self.pending_output.is_none() {return Ok(true);}
         match self.display.poll_present().map_err(|_|())? {
             aluminos_display::PresentProgress::Pending=>Ok(false),
@@ -974,9 +981,7 @@ impl State {
         #[cfg(feature="test-browser-mesa")]
         {
             self.gpu_signals.publications.extend(signals.publications);
-            if let Some((start,redraw))=signals.input {
-                self.gpu_signals.input=Some(self.gpu_signals.input.map_or((start,redraw),|(old,r)|(old.min(start),r||redraw)));
-            }
+            self.gpu_signals.inputs.extend(signals.inputs);
             self.gpu_dirty=true;return Ok(());
         }
         if self.pending_output.is_some() {return Err(());}
@@ -1025,15 +1030,15 @@ impl State {
         self.gpu_verification_requested|=expected.is_some();
         // Existing publication/input tracing describes the primary output.
         // Each physical output has its own GPU submission/retirement records.
-        let signals=if index==0 {core::mem::replace(&mut self.gpu_signals,FrameSignals {publications:Vec::new(),input:None})}
-            else {FrameSignals{publications:Vec::new(),input:None}};
+        let signals=if index==0 {core::mem::replace(&mut self.gpu_signals,FrameSignals {publications:Vec::new(),inputs:Vec::new()})}
+            else {FrameSignals{publications:Vec::new(),inputs:Vec::new()}};
         self.gpu_pending[index]=Some((self.output_layout(),signals));self.gpu_needed[index]=false;self.gpu_next=(index+1)%count;
         Ok(Some((index,frame,expected,self.gpu_frame[index])))
     }
     #[cfg(feature="test-browser-mesa")]
     pub(crate) fn complete_gpu_frame(&mut self,index:usize,ns:u64)->Result<(),()> {
         let (layout,signals)=self.gpu_pending.get_mut(index).ok_or(())?.take().ok_or(())?;
-        if index==0 {self.observe_output_layout(ns,layout);signals.complete(ns);}Ok(())
+        if index==0 {self.observe_output_layout(ns,layout);signals.complete_frame(ns,self.gpu_frame[index]);}Ok(())
     }
     #[cfg(feature="test-browser-shell")]
     fn output_layout(&self)->OutputLayout {

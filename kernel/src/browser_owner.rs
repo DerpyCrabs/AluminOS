@@ -304,7 +304,7 @@ impl BrowserOwner {
         if !published.is_empty() || redraw {
             s.render();
             if let Some((start,true))=input {crate::ux_trace::record(self.host.now_ns(),41,0,start,0);}
-            s.queue_output(&self.surfaces,self.host,crate::browser_services::FrameSignals {publications:published,input}).unwrap_or_else(|_|self.die());
+            s.queue_output(&self.surfaces,self.host,crate::browser_services::FrameSignals {publications:published,inputs:input.into_iter().collect()}).unwrap_or_else(|_|self.die());
         } else if let Some((start,redraw))=input {
             crate::ux_trace::record(self.host.now_ns(),42,0,start,u64::from(redraw));
         }
