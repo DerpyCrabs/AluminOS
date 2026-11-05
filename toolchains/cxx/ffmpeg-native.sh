@@ -10,6 +10,12 @@ if [[ -n "${ALUMINOS_FFMPEG_VULKAN_HEADERS:-}" ]]; then
     }
     target_flags+=" -I$ALUMINOS_FFMPEG_VULKAN_HEADERS"
     video_options=(--enable-vulkan --enable-hwaccel=h264_vulkan)
+    video_patch="$(dirname -- "${BASH_SOURCE[0]}")/ffmpeg-native-vulkan.patch"
+    video_patch=$(realpath "$video_patch")
+    # --force prevents patch from silently changing -R back to forward mode.
+    if ! patch --force --fuzz=0 -d "$src/ffmpeg" -p1 -i "$video_patch" --reverse --dry-run >/dev/null 2>&1; then
+        patch --batch --fuzz=0 -d "$src/ffmpeg" -p1 -i "$video_patch" --forward
+    fi
 fi
 mkdir -p "$work/build/$arch-ffmpeg"
 cd "$work/build/$arch-ffmpeg"

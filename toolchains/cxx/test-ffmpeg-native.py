@@ -16,6 +16,12 @@ class VulkanConfiguration(unittest.TestCase):
             for path in ('source/ffmpeg', 'bin', 'headers/vulkan', 'prefix/lib'):
                 (root / path).mkdir(parents=True)
             (root / 'headers/vulkan/vulkan.h').touch()
+            recipe = root / 'ffmpeg-native.sh'
+            recipe.write_text(RECIPE.read_text())
+            (root / 'ffmpeg-native-vulkan.patch').write_text(
+                '--- a/loader.c\n+++ b/loader.c\n@@ -1 +1 @@\n-dynamic loader\n+owned device\n')
+            loader = root / 'source/ffmpeg/loader.c'
+            loader.write_text('dynamic loader\n')
             configure = root / 'source/ffmpeg/configure'
             configure.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > arguments\n'
                                  + f"echo '#define CONFIG_H264_VULKAN_HWACCEL {int(enabled)}' > config_components.h\n")
@@ -31,10 +37,16 @@ class VulkanConfiguration(unittest.TestCase):
             env.pop('ALUMINOS_FFMPEG_VULKAN_HEADERS', None)
             if requested:
                 env['ALUMINOS_FFMPEG_VULKAN_HEADERS'] = 'relative' if invalid else str(root / 'headers')
-            result = subprocess.run(['bash', '-euo', 'pipefail', '-c',
+            command = ['bash', '-euo', 'pipefail', '-c',
                 'work=$1; src=$1/source; prefix=$1/prefix; arch=x86_64; jobs=1; '
-                'target_flags=; target_cxx_flags=; source "$2"', 'test', str(root), str(RECIPE)],
-                env=env, capture_output=True, text=True)
+                'target_flags=; target_cxx_flags=; source "$2"', 'test', str(root), str(recipe)]
+            result = subprocess.run(command, env=env, capture_output=True, text=True)
+            if requested and not invalid:
+                self.assertEqual(loader.read_text(), 'owned device\n', result.stderr)
+                # A second build must recognize the patch rather than reverse it.
+                repeated = subprocess.run(command, env=env, capture_output=True, text=True)
+                self.assertEqual(repeated.returncode, result.returncode, repeated.stderr)
+                self.assertEqual(loader.read_text(), 'owned device\n')
             arguments = root / 'build/x86_64-ffmpeg/arguments'
             return result.returncode, arguments.read_text() if arguments.exists() else '', (root / 'calls').exists()
 

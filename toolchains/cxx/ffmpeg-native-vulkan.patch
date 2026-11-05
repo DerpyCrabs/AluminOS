@@ -1,0 +1,32 @@
+--- a/libavutil/hwcontext_vulkan.c
++++ b/libavutil/hwcontext_vulkan.c
+@@ -378,6 +378,10 @@
+ 
+ static int load_libvulkan(AVHWDeviceContext *ctx)
+ {
++#ifdef __aluminos__
++    av_log(ctx, AV_LOG_ERROR, "Native Vulkan requires an application-owned device and get_proc_addr callback\n");
++    return AVERROR(ENOSYS);
++#else
+     VulkanDevicePriv *p = ctx->hwctx;
+     AVVulkanDeviceContext *hwctx = &p->p;
+ 
+@@ -408,6 +412,7 @@
+     hwctx->get_proc_addr = (PFN_vkGetInstanceProcAddr)dlsym(p->libvulkan, "vkGetInstanceProcAddr");
+ 
+     return 0;
++#endif
+ }
+ 
+ typedef struct VulkanOptExtension {
+@@ -1378,8 +1383,10 @@
+     if (hwctx->inst)
+         vk->DestroyInstance(hwctx->inst, hwctx->alloc);
+ 
++#ifndef __aluminos__
+     if (p->libvulkan)
+         dlclose(p->libvulkan);
++#endif
+ 
+     RELEASE_PROPS(hwctx->enabled_inst_extensions, hwctx->nb_enabled_inst_extensions);
+     RELEASE_PROPS(hwctx->enabled_dev_extensions, hwctx->nb_enabled_dev_extensions);
