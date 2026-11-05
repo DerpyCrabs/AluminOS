@@ -9,7 +9,9 @@ The current engine boots the GPU desktop on Mind. The January shell implementati
 and additive override build are removed. Pages, shell regions, decorations and
 popups publish GPU images into the scene. Application profile descriptors and
 the OS editor/IME protocol remain unfinished and explicitly unsupported.
-Sustained 720p120 and browser hardware video decoding are not verified or complete.
+Sustained 720p120 remains unverified. Native H.264 video now plays through the
+current MediaServer, NVK decoder and same-device Skia sampling; the qualified
+case is a four-second silent clip, not general media compatibility or audio.
 
 The two-cycle startup/input/window-drag and ordered shutdown check passed in
 `target/remote-evidence/mind/run.biOqXe9j`. The final GPU readback was inspected:
@@ -143,6 +145,27 @@ Do not sync sources during a live build. Transfer changed sources with fresh
 mtimes (`rsync --no-times`) to avoid stale incremental objects. Resources,
 compiler receipts and package hashes belong under ignored `target/`.
 
+## Browser video qualification
+
+Build the current browser package with `ALUMINOS_MESA_STOP=1` in addition to the
+GPU desktop inputs above. Run its frozen ESP with
+`ALUMINOS_VFIO_BROWSER_VIDEO=1 ALUMINOS_VFIO_DRAG_SECONDS=1
+ALUMINOS_VFIO_ESP=/absolute/fat scripts/remote.sh run --target x86_64
+--case browser-nvidia --timeout 120`. The timeout is a ceiling; each cycle exits
+when playback and the image's ordered shutdown qualification complete.
+
+`mind/run.OzAWtcAV` passed both complete host-validated cycles: HTTPS MP4,
+ordinary Play input, all 32 native NVK-decoded H.264 frames, media progress/end,
+completed page presentations, final GPU pixels and decoder/compositor teardown.
+The four-second 320x180 clip has no audio. Final pixels match an independent
+FFmpeg BT.709 decode; raw captures and per-cycle validators remain in that run.
+This is not a 120 FPS, physical-monitor, long-playback or audio acceptance.
+
+User Timing observation is part of the current source patch set. Its scalar
+hook accepts WebContent workers; page IDs are not assumed to equal the original
+window ID after navigation. The obsolete January `user_timing.py` build overlay
+has been removed.
+
 ## Evidence and outstanding work
 
 Reports below are under `target/remote-evidence/<runner>/`; retained remote build
@@ -192,7 +215,8 @@ Git and retained artifacts, rather than being a second implementation plan.
   backend. Search-interaction validation did not pass; this is not a successful
   full browser gate. Image: `target/ladybird-upgrade/google-after-bitmap-fix.png`.
 
-Finish the real shell/profile/retirement/IME integration, remove obsolete engine
-build paths, and verify the new image on A2000. Then measure and optimize the
-complete 720p120 pipeline and implement browser hardware video decoding. Each
-requires its own runtime evidence; component compilation cannot close these gaps.
+Finish the real shell/profile/retirement/IME integration and removal of obsolete
+engine build paths. Measure and optimize the complete 720p120 pipeline, extend
+video qualification beyond the short H.264 clip, and connect the current
+AudioServer to native playback. Each requires its own runtime evidence;
+component compilation cannot close these gaps.
