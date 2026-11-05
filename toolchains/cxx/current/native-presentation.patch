@@ -1,0 +1,155 @@
+--- a/Services/Compositor/ConnectionFromClient.h
++++ b/Services/Compositor/ConnectionFromClient.h
+@@ -5,6 +5,9 @@
+  */
+ 
+ #pragma once
++#ifdef AK_OS_ALUMINOS
++#    include <Compositor/NativePresentation.h>
++#endif
+ 
+ #include <AK/HashMap.h>
+ #include <AK/NonnullRefPtr.h>
+@@ -25,6 +28,7 @@
+     virtual ~ConnectionFromClient() override = default;
+ #ifdef AK_OS_ALUMINOS
+     Function<void()> on_native_disconnect;
++    AluminOS::NativePresentationFactory create_native_presentation;
+     void stop_native_connections();
+ #endif
+ 
+--- a/Services/Compositor/ConnectionFromClient.cpp
++++ b/Services/Compositor/ConnectionFromClient.cpp
+@@ -100,6 +100,10 @@
+         .gpu_presentation_adapter_luid = gpu_presentation_adapter_luid,
+     };
+     auto connection = ConnectionFromPresentation::construct(move(paired_transport.local), m_compositor_state, capabilities);
++#ifdef AK_OS_ALUMINOS
++    if (create_native_presentation)
++        connection->set_native_presentation(create_native_presentation(presentation_id));
++#endif
+     connection->set_on_death([this, presentation_id] {
+         m_presentation_connections.remove(presentation_id);
+     });
+--- a/Services/Compositor/ConnectionFromPresentation.h
++++ b/Services/Compositor/ConnectionFromPresentation.h
+@@ -5,6 +5,9 @@
+  */
+ 
+ #pragma once
++#ifdef AK_OS_ALUMINOS
++#    include <Compositor/NativePresentation.h>
++#endif
+ 
+ #include <AK/Function.h>
+ #include <Compositor/CompositorPresentationClientEndpoint.h>
+@@ -22,6 +25,9 @@
+ 
+ public:
+     virtual ~ConnectionFromPresentation() override;
++#ifdef AK_OS_ALUMINOS
++    void set_native_presentation(NonnullOwnPtr<AluminOS::NativePresentation>);
++#endif
+ 
+     void set_on_death(Function<void()> on_death) { m_on_death = move(on_death); }
+ 
+@@ -49,6 +55,12 @@
+ 
+     NonnullRefPtr<CompositorState> m_compositor_state;
+     Function<void()> m_on_death;
++#ifdef AK_OS_ALUMINOS
++    bool accepts_native_surfaces() const override { return !!m_native_presentation; }
++    void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) override;
++    void close_native_presentation();
++    OwnPtr<AluminOS::NativePresentation> m_native_presentation;
++#endif
+ };
+ 
+ }
+--- a/Services/Compositor/ConnectionFromPresentation.cpp
++++ b/Services/Compositor/ConnectionFromPresentation.cpp
+@@ -77,17 +77,47 @@
+ 
+ ConnectionFromPresentation::~ConnectionFromPresentation()
+ {
++#ifdef AK_OS_ALUMINOS
++    close_native_presentation();
++#endif
+     m_compositor_state->unregister_presentation(*this);
+ }
+ 
+ void ConnectionFromPresentation::die()
+ {
+     auto protector = NonnullRefPtr { *this };
++#ifdef AK_OS_ALUMINOS
++    close_native_presentation();
++#endif
+     m_compositor_state->unregister_presentation(*this);
+     if (auto on_death = move(m_on_death))
+         on_death();
+ }
+ 
++#ifdef AK_OS_ALUMINOS
++void ConnectionFromPresentation::set_native_presentation(NonnullOwnPtr<AluminOS::NativePresentation> presentation)
++{
++    VERIFY(!m_native_presentation);
++    presentation->set_release_callback([this](Web::CompositorContextId context, i32 bitmap) {
++        if (is_bound_to(context)) m_compositor_state->presented_bitmap_ready_to_paint(context, bitmap);
++    });
++    m_native_presentation = move(presentation);
++}
++void ConnectionFromPresentation::close_native_presentation()
++{
++    if (!m_native_presentation) return;
++    // Finish external readers while the compositor and its device still live.
++    m_native_presentation->shutdown();
++    m_native_presentation->set_release_callback({});
++    m_native_presentation = nullptr;
++}
++void ConnectionFromPresentation::did_allocate_native_backing_stores(Web::CompositorContextId context, Vector<i32> ids, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&& surfaces)
++{
++    VERIFY(m_native_presentation);
++    m_native_presentation->allocate(context, move(ids), move(surfaces));
++}
++#endif
++
+ bool ConnectionFromPresentation::is_bound_to(Web::CompositorContextId context_id) const
+ {
+     return m_compositor_state->presentation_for_context(context_id) == this;
+@@ -105,11 +135,23 @@
+ 
+ void ConnectionFromPresentation::did_retire_backing_stores(Web::CompositorContextId context_id, Vector<i32> bitmap_ids)
+ {
++#ifdef AK_OS_ALUMINOS
++    if (m_native_presentation) {
++        m_native_presentation->retire(context_id, move(bitmap_ids));
++        return;
++    }
++#endif
+     async_did_retire_backing_stores(context_id, move(bitmap_ids));
+ }
+ 
+ void ConnectionFromPresentation::did_present_frame(Web::CompositorContextId context_id, Gfx::IntRect content_rect, Gfx::IntRect damage_rect, i32 bitmap_id, double device_pixel_ratio)
+ {
++#ifdef AK_OS_ALUMINOS
++    if (m_native_presentation) {
++        m_native_presentation->present(context_id, content_rect, damage_rect, bitmap_id, device_pixel_ratio);
++        return;
++    }
++#endif
+     async_did_present_frame(context_id, content_rect, damage_rect, bitmap_id, device_pixel_ratio);
+ }
+ 
+@@ -169,6 +211,12 @@
+ 
+ void ConnectionFromPresentation::presented_bitmap_ready_to_paint(Web::CompositorContextId context_id, i32 bitmap_id)
+ {
++#ifdef AK_OS_ALUMINOS
++    if (m_native_presentation) {
++        did_misbehave("Only the native presentation owns its buffer release capability");
++        return;
++    }
++#endif
+     if (!is_bound_to(context_id))
+         return;
+     m_compositor_state->presented_bitmap_ready_to_paint(context_id, bitmap_id);

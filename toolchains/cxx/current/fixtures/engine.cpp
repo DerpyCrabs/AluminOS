@@ -80,8 +80,8 @@ extern "C" uint32_t aluminos_native_entry_v1()
     if (auto error = current_process_probe()) return error;
     if (auto error = current_filesystem_probe()) { fprintf(stderr, "current-filesystem: failure=%u errno=%d\n", error, errno); return error; }
     if (auto error = current_fonts_probe()) { fprintf(stderr, "current-fonts: failure=%u errno=%d\n", error, errno); return error; }
-    for (unsigned lifetime = 0; lifetime < 3; ++lifetime)
-        if (auto error = current_webcontent_probe(lifetime == 1)) return error;
+    for (unsigned lifetime = 0; lifetime < 4; ++lifetime)
+        if (auto error = current_webcontent_probe(lifetime % 2 == 1)) return error;
 #endif
 #ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
     if (auto error = current_compositor_probe()) return error;

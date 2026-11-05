@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <AK/Function.h>
+#include <AK/ThreadID.h>
+#include <AK/NonnullOwnPtr.h>
+#include <AK/NonnullRefPtr.h>
+#include <AK/Vector.h>
+#include <Compositor/PaintingSurface.h>
+#include <LibWebCommon/Page/CompositorContextId.h>
+
+namespace AluminOS {
+// All calls, including release_buffer(), run on the compositor/GPU owner.
+// The presentation retains each published surface until its consumers finish;
+// releasing a buffer permits the compositor to render into it again.
+class NativePresentation {
+public:
+    AK_ALLOC_WITH_KMALLOC;
+    virtual ~NativePresentation() = default;
+    virtual void allocate(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) = 0;
+    virtual void retire(Web::CompositorContextId, Vector<i32>) = 0;
+    virtual void present(Web::CompositorContextId, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap_id, double scale) = 0;
+    // Terminal teardown only: stop consumers before returning. No per-frame wait
+    // is required; normal completion calls release_buffer() asynchronously.
+    virtual void shutdown() = 0;
+
+    void release_buffer(Web::CompositorContextId context, i32 bitmap_id)
+    {
+        VERIFY(m_owner.is_current_thread());
+        if (m_release) m_release(context, bitmap_id);
+    }
+    void set_release_callback(Function<void(Web::CompositorContextId, i32)> callback) { VERIFY(m_owner.is_current_thread()); m_release = move(callback); }
+private:
+    AK::ThreadID m_owner { AK::ThreadID::current() };
+    Function<void(Web::CompositorContextId, i32)> m_release;
+};
+using NativePresentationFactory = Function<NonnullOwnPtr<NativePresentation>(u64 presentation_id)>;
+}

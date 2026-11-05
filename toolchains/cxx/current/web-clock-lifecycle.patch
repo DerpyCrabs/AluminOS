@@ -1,0 +1,85 @@
+--- a/Libraries/LibWeb/Compositor/RenderClock.h
++++ b/Libraries/LibWeb/Compositor/RenderClock.h
+@@ -85,6 +85,12 @@
+ 
+     // The process's render clock, made the first time it is asked for.
+     static RenderClock& the();
++#ifdef AK_OS_ALUMINOS
++    // Stop producers before collecting the Web heap; keep the inert clock alive
++    // while finalizers forget their contexts, then release its native owner.
++    static void stop_native_owner();
++    static void shutdown_native_owner();
++#endif
+ 
+     // Takes up a channel to the Compositor on the clock thread, in place of the previous one and with nothing armed.
+     // Blocks until the channel exists.
+@@ -141,6 +147,9 @@
+     Mutex m_mutex;
+     ConditionVariable m_condition { m_mutex };
+     bool m_started { false };
++#ifdef AK_OS_ALUMINOS
++    bool m_native_stopped { false };
++#endif
+     RefPtr<Core::WeakEventLoopReference> m_event_loop;
+ 
+     // Owned by the clock thread.
+--- a/Libraries/LibWeb/Compositor/RenderClock.cpp
++++ b/Libraries/LibWeb/Compositor/RenderClock.cpp
+@@ -94,11 +94,32 @@
+     return static_cast<PointerAnswer>(Layout::RustFFI::clock_ticks_pointer_rests_on_moving_content(m_ticks));
+ }
+ 
++#ifdef AK_OS_ALUMINOS
++static RenderClock* s_native_clock;
++void RenderClock::stop_native_owner()
++{
++    if (!s_native_clock || s_native_clock->m_native_stopped) return;
++    VERIFY(s_native_clock->invoke_on_clock_thread([] { Core::EventLoop::current().quit(0); }));
++    VERIFY(!s_native_clock->m_thread->join().is_error());
++    s_native_clock->m_native_stopped = true;
++}
++void RenderClock::shutdown_native_owner()
++{
++    stop_native_owner();
++    delete exchange(s_native_clock, nullptr);
++}
++#endif
++
+ RenderClock& RenderClock::the()
+ {
++#ifdef AK_OS_ALUMINOS
++    if (!s_native_clock) s_native_clock = new RenderClock;
++    return *s_native_clock;
++#else
+     // The clock lives as long as the process, which ends with its thread still waiting for ticks.
+     static RenderClock& clock = *new RenderClock;
+     return clock;
++#endif
+ }
+ 
+ RenderClock::RenderClock()
+--- a/Libraries/LibWeb/Bindings/MainThreadVM.cpp
++++ b/Libraries/LibWeb/Bindings/MainThreadVM.cpp
+@@ -34,6 +34,7 @@
+ #ifdef AK_OS_ALUMINOS
+ #    include <LibCore/ThreadEventQueue.h>
+ #    include <LibWeb/Loader/ResourceLoader.h>
++#    include <LibWeb/Compositor/RenderClock.h>
+ #endif
+ #include <LibWeb/Bindings/MutationRecord.h>
+ #include <LibWeb/Bindings/PlatformObject.h>
+@@ -755,12 +756,14 @@
+     // Platform deferred invocations retain GC::Roots. Cancel them before the
+     // terminal exhaustive collection invalidates their cells and VM pointers.
+     Core::ThreadEventQueue::current().discard_pending_events();
++    Compositor::RenderClock::stop_native_owner();
+     aluminos_web_indexed_db_shutdown();
+     aluminos_web_wasm_shutdown();
+     // Document finalizers unregister from the agent's event loop. JS::VM's
+     // destructor drops that agent before destroying its heap, so finish all
+     // Web cells while both the agent and the main-thread lookup are alive.
+     vm.heap().collect_garbage(GC::Heap::CollectionType::CollectEverything);
++    Compositor::RenderClock::shutdown_native_owner();
+     aluminos_web_stage_threads_shutdown();
+     Core::ThreadEventQueue::current().discard_pending_events();
+     main_thread_vm_ptr() = nullptr;

@@ -6,9 +6,10 @@ namespace AluminOS {
 namespace {
 class CompositorService final : public ComponentService {
 public:
-    CompositorService(NonnullOwnPtr<IPC::Transport> transport, RefPtr<Gfx::SkiaBackendContext> backend)
+    CompositorService(NonnullOwnPtr<IPC::Transport> transport, RefPtr<Gfx::SkiaBackendContext> backend, NativePresentationFactory presentation)
         : m_connection(Compositor::ConnectionFromClient::construct(move(transport), move(backend)))
     {
+        m_connection->create_native_presentation = move(presentation);
         m_connection->on_native_disconnect = [] { NativeComponent::request_exit(0); };
     }
     void shutdown() override
@@ -21,8 +22,8 @@ private:
     RefPtr<Compositor::ConnectionFromClient> m_connection;
 };
 }
-NativeComponent::InitResult create_compositor_service(IPC::TransportHandle handle, RefPtr<Gfx::SkiaBackendContext> backend)
+NativeComponent::InitResult create_compositor_service(IPC::TransportHandle handle, RefPtr<Gfx::SkiaBackendContext> backend, NativePresentationFactory presentation)
 {
-    return make<CompositorService>(TRY(handle.create_transport()), move(backend));
+    return make<CompositorService>(TRY(handle.create_transport()), move(backend), move(presentation));
 }
 }

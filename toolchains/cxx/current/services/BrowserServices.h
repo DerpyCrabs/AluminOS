@@ -10,5 +10,6 @@ namespace AluminOS {
 // on the UI or WebContent worker. Unsupported service kinds fail explicitly.
 WebView::Process::NativeFactory browser_service_factory(
     Gfx::SystemFontProvider&, NonnullRefPtr<Core::WeakEventLoopReference> gpu_owner,
-    Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend);
+    Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend,
+    NativePresentationFactory = {});
 }

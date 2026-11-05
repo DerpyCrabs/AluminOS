@@ -11,6 +11,7 @@ namespace AluminOS {
 namespace {
 struct State final : AtomicRefCounted<State> {
     Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend;
+    NativePresentationFactory create_presentation;
     Atomic<bool> web_active { false };
 };
 struct WebLease {
@@ -35,10 +36,11 @@ private:
 }
 WebView::Process::NativeFactory browser_service_factory(Gfx::SystemFontProvider& fonts,
     NonnullRefPtr<Core::WeakEventLoopReference> gpu_owner,
-    Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend)
+    Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend, NativePresentationFactory create_presentation)
 {
     auto state = adopt_ref(*new State);
     state->create_backend = move(create_backend);
+    state->create_presentation = move(create_presentation);
     return [&fonts, gpu_owner = move(gpu_owner), state](
         WebView::ProcessType type, Core::ProcessSpawnOptions const& options, IPC::TransportHandle handle)
         -> ErrorOr<NonnullOwnPtr<NativeComponent>> {
@@ -49,7 +51,10 @@ WebView::Process::NativeFactory browser_service_factory(Gfx::SystemFontProvider&
         }
         if (type == WebView::ProcessType::Compositor) {
             return NativeComponent::start_on_loop(gpu_owner, [handle = move(handle), state]() mutable -> NativeComponent::InitResult {
-                return create_compositor_service(move(handle), TRY(state->create_backend()));
+                NativePresentationFactory presentation;
+                if (state->create_presentation)
+                    presentation = [state](u64 id) { return state->create_presentation(id); };
+                return create_compositor_service(move(handle), TRY(state->create_backend()), move(presentation));
             });
         }
         if (type != WebView::ProcessType::WebContent) return Error::from_errno(ENOTSUP);

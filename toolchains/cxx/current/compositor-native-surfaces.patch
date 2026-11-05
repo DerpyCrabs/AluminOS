@@ -19,19 +19,18 @@
      BackingStoreManager() = default;
 --- a/Services/Compositor/BackingStoreManager.cpp
 +++ b/Services/Compositor/BackingStoreManager.cpp
-@@ -174,6 +174,31 @@
+@@ -174,6 +174,30 @@
      m_backing_store_size = allocation.size;
      m_initial_backing_store_count = buffer_count;
      m_backing_stores.ensure_capacity(buffer_count);
 +
 +    if (should_publish && gpu_sharing == GpuSharing::NativeSurfaces) {
-+        if (!skia_backend_context) { invalidate(); return {}; }
 +        Vector<NonnullRefPtr<Gfx::PaintingSurface>> surfaces;
 +        surfaces.ensure_capacity(buffer_count);
 +        for (auto bitmap_id : allocation.bitmap_ids) {
 +            auto surface = Gfx::PaintingSurface::create_with_size(allocation.size,
 +                Gfx::BitmapFormat::BGRA8888, Gfx::AlphaType::Premultiplied, skia_backend_context);
-+            if (!surface->skia_backend_context()) {
++            if (surface->skia_backend_context() != skia_backend_context.ptr()) {
 +                m_backing_stores.clear();
 +                invalidate();
 +                return {};
