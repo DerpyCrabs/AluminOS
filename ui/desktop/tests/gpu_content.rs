@@ -46,3 +46,24 @@ fn oversized_gpu_backing_is_cropped_to_window_content_without_upload() {
     desktop.remove_window(window).unwrap();drop(backing);drop(content);assert!(!retired.retired());
     drop(frame);assert!(retired.retired());
 }
+
+#[test]
+fn delayed_gpu_shell_and_decoration_preserve_current_window_geometry() {
+    let mut domain=GpuImageDomain::default();
+    let (shell,_)=domain.publish(400,240,PixelFormat::Rgba8Premultiplied).unwrap();
+    let (chrome,retired)=domain.publish(100,100,PixelFormat::Rgba8Premultiplied).unwrap();
+    let mut desktop=Desktop::new(400,240).unwrap();
+    let old=Rect{x:10,y:40,width:100,height:100};let new=Rect{x:200,..old};
+    let window=desktop.add_window(old,Color::rgba(0,0,0,255)).unwrap();
+    let captured=desktop.capture_shell_frame().unwrap();
+    desktop.set_decoration(window,7,4,chrome.clone(),vec![(100,Rect{x:0,y:0,width:100,height:36})]).unwrap();
+    desktop.set_bounds(window,new).unwrap();
+    desktop.publish_gpu_shell_frame(captured,shell.clone()).unwrap();
+    let (packet,_)=desktop.compose_pending::<_,Error>(|s,_|s.capture_composition(400,240)).unwrap();
+    assert_eq!(desktop.input_bounds(window),Some(new));
+    assert_eq!(desktop.decoration_hit(aluminos_scene::Point{x:210,y:50}),Some((window,7,100,aluminos_scene::Point{x:10,y:10})));
+    assert!(packet.draws().any(|d|matches!(d.source,Source::GpuImage{image,..} if image.serial()==chrome.serial())&&d.destination.x==200));
+    assert!(packet.draws().any(|d|matches!(d.source,Source::GpuImage{image,..} if image.serial()==shell.serial())));
+    desktop.remove_window(window).unwrap();drop(chrome);assert!(!retired.retired());
+    drop(packet);assert!(retired.retired());
+}

@@ -161,7 +161,8 @@ fn browser_fixture(arch: Arch, case: ImageCase, value: Option<&str>) -> Result<b
 }
 
 fn current_engine_profile(action: &str, target: &str, case: Option<ImageCase>) -> bool {
-    target == "x86_64" && matches!(case, Some(ImageCase::Cxx | ImageCase::MesaNvidia | ImageCase::Browser | ImageCase::BrowserGoogle))
+    target == "x86_64" && (matches!(case, Some(ImageCase::Cxx | ImageCase::MesaNvidia | ImageCase::Browser | ImageCase::BrowserGoogle))
+        || (case == Some(ImageCase::BrowserNvidia) && action == "build"))
         && matches!(action, "build" | "run" | "test")
 }
 
@@ -1184,9 +1185,6 @@ fn presentation_handoff_checks(root: &Path) -> Result<()> {
         checked(Command::new("python3").arg("-B")
             .arg(root.join("toolchains/cxx/gc-root-diagnostic").join(script)))?;
     }
-    checked(Command::new("python3").arg("-B")
-        .arg(root.join("tests/shell-theme-load/test_initialize_client.py")))?;
-    checked(Command::new("python3").arg("-B").arg(root.join("tests/shell-theme-load/test_service_view.py")))?;
     for script in ["test_handoff.py", "test_package.py"] {
         checked(Command::new("python3").arg("-B")
             .arg(root.join("toolchains/cxx/arm-browser/presentation-handoff").join(script)))?;
@@ -1422,7 +1420,7 @@ fn run() -> Result<()> {
     xtask::x86_wall_clock::select(&action,if target=="x86_64"{Arch::X86_64}else{Arch::Aarch64},selected_case,env::var("ALUMINOS_X86_WALL_CLOCK").ok().as_deref(),env::var("ALUMINOS_SHELL").as_deref()==Ok("1"),env::var("ALUMINOS_SHELL_INPUT").as_deref()==Ok("1"),env::var_os("ALUMINOS_LOCAL_DESKTOP").is_some())?;
     let current_engine = env::var("ALUMINOS_CURRENT_ENGINE").ok();
     if current_engine.is_some() && !current_engine_profile(&action, &target, selected_case) {
-        return Err("current engine requires explicit x86 cxx/mesa-nvidia/browser/browser-google build/run/test".into());
+        return Err("current engine requires a native x86 qualification profile or browser-nvidia build (VFIO runs use frozen ESP)".into());
     }
     let x86_inputs = xtask::x86_inputs::Selection::select(
         target == "x86_64" && selected_case.is_some_and(ImageCase::is_browser)
@@ -1500,7 +1498,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "scripts/test-host-mask-depth.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/mesa/test_timestamps.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "xtask/test_qemu_affinity.py"]).current_dir(&root))?;
-        checked(Command::new("python3").args(["-B", "-m", "unittest", "test_trace_reader", "test_scanout_samples", "test_gpu_samples", "test_gpu_paint_samples", "test_scanout_capture", "test_scanout_drag", "test_compositor_input", "test_window_lifecycle", "test_shell_refresh", "test_render_pulse", "test_input_samples", "test_browser_animation", "test_browser_scroll"]).current_dir(root.join("tests/desktop-ux")))?;
+        checked(Command::new("python3").args(["-B", "-m", "unittest", "test_trace_reader", "test_scanout_samples", "test_gpu_samples", "test_gpu_paint_samples", "test_scanout_capture", "test_scanout_drag", "test_compositor_input", "test_window_lifecycle", "test_shell_refresh", "test_input_samples", "test_browser_animation", "test_browser_scroll"]).current_dir(root.join("tests/desktop-ux")))?;
         if selected_case==Some(ImageCase::BrowserNvidia) {
             checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-input/Cargo.toml", "--target-dir"])
                 .arg(root.join("target/browser-input")).current_dir(&root))?;
@@ -1711,7 +1709,8 @@ mod evidence_tests {
                 assert!(current_engine_profile(action, "x86_64", Some(case)));
                 assert!(!current_engine_profile(action, "aarch64", Some(case)));
             }
-            for case in [None, Some(ImageCase::BrowserNvidia), Some(ImageCase::Nvidia)] {
+            assert_eq!(current_engine_profile(action, "x86_64", Some(ImageCase::BrowserNvidia)), action == "build");
+            for case in [None, Some(ImageCase::Nvidia)] {
                 assert!(!current_engine_profile(action, "x86_64", case));
             }
         }

@@ -1008,7 +1008,7 @@ impl State {
         let Some(index)=(0..count).map(|n|(self.gpu_next+n)%count).find(|&i|self.gpu_needed[i]&&self.gpu_pending[i].is_none()) else{return Ok(None);};
         let viewport=self.desktop.output_layout().outputs()[index];
         self.refresh_preedit_scene()?;
-        let verify=index==0 && self.shell_presented_frame!=0 && !self.gpu_verification_requested;
+        let verify=index==0 && self.shell_presented_frame!=0 && !self.gpu_verification_requested && !cfg!(feature="test-browser-skia");
         self.gpu_frame[index]=self.gpu_frame[index].checked_add(1).ok_or(())?;
         // State is already masked: publish the start before doing any work,
         // never retroactively insert an old timestamp into the shared trace.
@@ -1106,7 +1106,7 @@ impl State {
     }
     #[cfg(feature="test-browser-skia")]
     pub(crate) fn gpu_content_enabled(&self,view:u64)->bool {
-        self.accepts_view(view) && self.window_for_view(view).is_some()
+        self.accepts_view(view) && (self.window_for_view(view).is_some() || self.shell_view==Some(view) || self.decoration_views.contains_key(&view) || self.desktop.popup_bounds(view).is_some())
     }
     #[cfg(feature="test-browser-skia")]
     pub(crate) fn adopt_gpu_image(&mut self,image:aluminos_scene::GpuImage,
@@ -1118,6 +1118,18 @@ impl State {
         let image=match image.region(0,0,capture.viewport.0,capture.viewport.1) {
             Ok(image)=>image,Err(_)=>return Ok(false),
         };
+        if self.desktop.popup_bounds(view).is_some() {return self.desktop.publish_popup(view,capture.configure,image).map_err(|_|());}
+        if let Some(&window)=self.decoration_views.get(&view) {
+            if capture.configure!=self.applied_configure(view) {return Ok(false);}
+            return self.desktop.set_decoration(window,view,capture.configure,image,capture.regions.clone()).map_err(|_|());
+        }
+        if self.shell_view==Some(view) {
+            let Some((id,frame))=&capture.layout else{return Ok(false);};
+            if *id<self.shell_presented_frame {return Ok(false);}
+            self.desktop.publish_gpu_shell_frame((**frame).clone(),image).map_err(|_|())?;
+            self.shell_presented_frame=*id;
+            self.gpu_publication(view,revision);return Ok(true);
+        }
         if !self.apply_content_configure(view,capture)? {return Ok(false);}
         let configure=self.applied_configure(view);
         self.desktop.set_configured_gpu_content(self.window_for_view(view).ok_or(())?,image,configure,None).map_err(|_|())?;

@@ -42,13 +42,14 @@ impl Desktop {
         self.popups.push(Popup{view,parent,anchor,bounds,node,configure,visible:false,ready:false});
         self.scene.raise(self.cursor)?;Ok(())
     }
-    pub fn publish_popup(&mut self,view:u64,configure:u64,image:Image)->Result<bool,Error> {
+    pub fn publish_popup(&mut self,view:u64,configure:u64,image:impl Into<super::Surface>)->Result<bool,Error> {
+        let image=image.into();
         let Some(index)=self.popups.iter().position(|p|p.view==view && p.configure==configure && p.ready) else{return Ok(false);};
         let p=&self.popups[index];
         if (image.width(),image.height())!=(p.bounds.width,p.bounds.height) {return Ok(false);}
         let bounds=p.bounds;let node=p.node;
         self.reserve_damage(bounds)?;
-        self.scene.update(node,Node{position:Point{x:bounds.x,y:bounds.y},clip:None,content:Content::Image(image)})?;
+        self.scene.update(node,Node{position:Point{x:bounds.x,y:bounds.y},clip:None,content:image.content()})?;
         self.popups[index].visible=true;self.raise_popups()?;self.invalidate(bounds);Ok(true)
     }
     pub fn dismiss_popup(&mut self,view:u64)->Result<bool,Error> {

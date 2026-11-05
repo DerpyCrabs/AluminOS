@@ -1,13 +1,11 @@
-# Descendant retirement regression
+# Window retirement
 
-`ShellView::close` uses the public descendant-document cleanup operation before
-destroying a fully-active top-level traversable. Missing/inactive documents retain
-the direct fallback. Request cancellation, renderer join, collection and FIFO
-retirement ordering remain unchanged.
+The current Ladybird port uses ordered WebContent discard and compositor
+retirement barriers. Its real component coverage is in
+`toolchains/cxx/current/fixtures/browser.cpp`; see the current port README for
+build and guest commands. The January ShellView/GC-boundary extraction tests
+were removed with their implementation. Historical run artifacts remain under
+`target/`; they do not qualify the new engine.
 
-Run `python3 -B tests/shell-retirement/test_lifecycle.py` on mind. The fixture
-executes the real close/collector/barrier source with controlled GC, HTTP and
-queue boundaries; it is not actual HTTPS or LibGC execution. Consumed original
-source fixtures provide the failing preimage. Generated sources, binaries and
-logs go under ignored `target/shell-retirement/`. An actual guest close and
-surviving primary input must be verified separately.
+`browser_close.py` and `test_browser_close.py` exercise the host-side close
+interaction and remain independent of the removed embedding.

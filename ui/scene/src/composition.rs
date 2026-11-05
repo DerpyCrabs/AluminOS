@@ -115,6 +115,10 @@ impl Scene {
                         width:value.width(),height:value.height(),format:value.format(),storage:ImageStorage::Gpu,
                     }));
                 },
+                Content::GpuImages(values) => for (slot,(_,value)) in values.iter().enumerate() {
+                    frame.images.try_reserve(1).map_err(|_| Error::NoSpace)?;
+                    frame.images.push((DrawId {node,slot},ImageInfo {width:value.width(),height:value.height(),format:value.format(),storage:ImageStorage::Gpu}));
+                },
                 Content::Image(value) => image(0, value)?,
                 Content::Images(values) => for (slot, (_, value)) in values.iter().enumerate() { image(slot, value)?; },
                 _ => {},
@@ -173,6 +177,9 @@ impl Scene {
                     Source::GpuImage { image,x:0,y:0 }),
                 Content::Image(image) => emit(0, image.width(), image.height(), x, y,
                     Source::Image { image, x: 0, y: 0 }),
+                Content::GpuImages(images) => for (slot,(position,image)) in images.iter().enumerate() {
+                    emit(slot,image.width(),image.height(),x.saturating_add(i64::from(position.x)),y.saturating_add(i64::from(position.y)),Source::GpuImage {image,x:0,y:0});
+                },
                 Content::Images(images) => for (slot, (position, image)) in images.iter().enumerate() {
                     emit(slot, image.width(), image.height(),
                         x.saturating_add(i64::from(position.x)),

@@ -70,6 +70,7 @@ pub enum Content {
     /// Prepared immutable leaf images in local draw order. Owning the vector
     /// lets callers reserve fallibly, then publish with allocation-free update.
     Images(Vec<(Point,Image)>),
+    GpuImages(Vec<(Point,GpuImage)>),
     Solid {
         width: u32,
         height: u32,
@@ -120,7 +121,7 @@ impl Scene {
     }
 
     pub fn has_gpu_images(&self) -> bool {
-        self.nodes.values().any(|entry| matches!(entry.node.content, Content::GpuImage(_)))
+        self.nodes.values().any(|entry| matches!(entry.node.content, Content::GpuImage(_) | Content::GpuImages(_)))
     }
 
     pub fn insert(&mut self, parent: Option<NodeId>, node: Node) -> Result<NodeId> {
@@ -604,6 +605,12 @@ impl Scene {
         if !self.has_gpu_images() {return false;}
         let mut found=false;
         self.visit_content(screen,|_,content,clip,x,y| {
+            if let Content::GpuImages(images)=content {
+                for (p,image) in images {
+                    let area=clip.intersect(Bounds::rect(x+i64::from(p.x),y+i64::from(p.y),image.width(),image.height()));
+                    found |= area.left<area.right && area.top<area.bottom;
+                }
+            }
             if let Content::GpuImage(image)=content {
                 let area=clip.intersect(Bounds::rect(x,y,image.width(),image.height()));
                 found |= area.left<area.right && area.top<area.bottom;

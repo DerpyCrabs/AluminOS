@@ -29,6 +29,7 @@ pub(crate) struct Backend {
     // Qualification snapshot stays immutable until host capture; normal frames
     // never allocate/read back an output image.
     snapshot:Option<Vec<u8>>,
+    native_snapshot_after:Option<u64>,
     #[cfg(feature="test-browser-mesa-stop")]
     final_snapshot:Option<Vec<u8>>,
     #[cfg(feature="test-browser-skia")]
@@ -49,7 +50,9 @@ impl Backend {
         unsafe {self.renderer.as_mut().ok_or(-13)?.skia_context(out)}
     }
     pub(crate) fn can_record(&mut self)->Result<bool,i32> {
-        if self.painting.is_some() || self.snapshot.is_none() || !self.renderer.as_mut().ok_or(-13)?.render_ready()? {return Ok(false);}
+        // GPU producers may supply the first shell frame. Diagnostic CPU
+        // readback is not a prerequisite for accepting a GPU publication.
+        if self.painting.is_some() || !self.renderer.as_mut().ok_or(-13)?.render_ready()? {return Ok(false);}
         self.renderer.as_mut().ok_or(-13)?.collect_gpu_images()?;
         Ok(true)
     }
@@ -80,6 +83,9 @@ impl Backend {
                 let painting=self.painting.take().unwrap();
                 self.painted=self.painted.checked_add(1).ok_or(-13)?;
                 self.observe_paint(52,painting.capture.view,self.painted,painting.polls);
+                if cfg!(aluminos_current_resources) && painting.capture.view==2 && self.snapshot.is_none() && self.native_snapshot_after.is_none() {
+                    self.native_snapshot_after=Some(self.serials[0].checked_add(1).ok_or(-13)?);
+                }
                 if self.painted==1 || self.painted%64==0 {
                     crate::browser_guest::native_failure(format_args!("gpu-painting backend=ganesh-vulkan frame={} view={} extent={}x{} publication=imported readback=0 upload=0",
                         self.painted,painting.capture.view,image.width(),image.height()));
@@ -109,7 +115,7 @@ impl Backend {
         #[cfg(feature="test-browser-skia")] if self.painting.is_some() {return Ok(false);}
         self.renderer.as_mut().ok_or(-13)?.render_ready()
     }
-    pub(crate) fn new(device:Box<RetainedDisplay>,host:&'static crate::acpi_host::BootstrapHost)->Self {let count=device.render_output_count();Self {device:Some(device),renderer:None,pending:alloc::vec![false;count],expected:(0..count).map(|_|None).collect(),serials:alloc::vec![0;count],next_poll:0,current_output:0,host,frame:0,last_log:alloc::vec![0;count],snapshot:None,#[cfg(feature="test-browser-mesa-stop")] final_snapshot:None,#[cfg(feature="test-browser-skia")] painting:None,#[cfg(feature="test-browser-skia")] painted:0}}
+    pub(crate) fn new(device:Box<RetainedDisplay>,host:&'static crate::acpi_host::BootstrapHost)->Self {let count=device.render_output_count();Self {device:Some(device),renderer:None,pending:alloc::vec![false;count],expected:(0..count).map(|_|None).collect(),serials:alloc::vec![0;count],next_poll:0,current_output:0,host,frame:0,last_log:alloc::vec![0;count],snapshot:None,native_snapshot_after:None,#[cfg(feature="test-browser-mesa-stop")] final_snapshot:None,#[cfg(feature="test-browser-skia")] painting:None,#[cfg(feature="test-browser-skia")] painted:0}}
     pub(crate) fn start(&mut self)->Result<(),i32> {
         if self.renderer.is_some() {return Err(-13);}
         self.renderer=Some(OwnedRenderer::new(self.device.take().ok_or(-13)?)?);Ok(())
@@ -134,6 +140,12 @@ impl Backend {
                 self.frame,pixels.as_ptr() as usize,expected.width(),expected.height(),expected.stride(),pixels.len()));
             self.snapshot=Some(pixels);
             verified=expected.width() as usize*expected.height() as usize;
+        }
+        if index==0 && self.snapshot.is_none() && self.native_snapshot_after.is_some_and(|serial|self.serials[0]>=serial) {
+            let (width,height,pixels)=self.renderer.as_mut().ok_or(-13)?.capture_scanout()?;
+            let hash=pixels.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
+            crate::browser_guest::native_failure(format_args!("gpu-native-capture frame={} virtual={:#x} width={width} height={height} pitch={} bytes={} hash={hash:016x}",self.serials[index],pixels.as_ptr() as usize,width as usize*4,pixels.len()));
+            self.snapshot=Some(pixels);
         }
         // Detailed frame measurements use the fixed ring, not serial I/O in
         // the hot path. Preserve startup and sparse liveness observations.

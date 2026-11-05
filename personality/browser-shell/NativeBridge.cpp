@@ -459,7 +459,6 @@ extern "C" void aluminos_shell_v1_tick(uint64_t view)
     ScopeGuard finish_refresh=[] {refreshing_desktop=false;};
     poll_menus();
     poll_browser_stops();
-    AluminOSShell::report_notification_counts();
     auto data=aluminos_shell_snapshot_v1();
     refresh_metadata(data);
     if (last_revision!=metadata_revision) {

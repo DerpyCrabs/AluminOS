@@ -8,20 +8,11 @@ shared Registry through NativeServices and exports an image-owned Runtime via
 calls JS under native borrows. JS close success only queues the stop; the native
 owner task stops/drains the producer before completing registry removal.
 
-ARM verification on spark-3, from this checkout's dedicated deployment:
-
-```sh
-cargo +nightly-2026-10-26 test --manifest-path personality/derp-desktop/Cargo.toml --target-dir target/derp-boundary -j4
-python3 personality/derp-desktop/compile.py artifacts/cxx artifacts/derp/binder-build --shell-header personality/browser-shell/Bindings.h --embedding-headers personality/browser-shell
-```
-
-The copied cache comes from Spark2's read-only `AluminOS-closure15-normal01/work`.
-Only headers/generated includes/sysroot includes and compiler shared libraries
-were copied. Original compile_commands and compiler SHA are checked; the source
-cache remains read-only. Per-object commands and provenance stay under ignored
-output. Installer and factory headers come from this checkout's reviewed shell
-embedding. The kernel build compiles all four app objects beside the four shell
-objects, with separate output paths.
+The C++ binding is built into the current engine's desktop target by
+`toolchains/cxx/current/CMakeLists.txt`. The old additive compiler-cache path is
+removed. Follow `toolchains/cxx/current/README.md` to build the complete desktop.
+Application profile descriptors still need migration; historical application
+launch results below do not establish support in the current engine.
 
 Actual Rust export tests cover wrong-owner/reentry, bad UTF-8 and buffers,
 ready-handshake admission, owned clipboard values, stale/wrong-view tokens,

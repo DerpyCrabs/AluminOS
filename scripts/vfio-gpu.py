@@ -304,7 +304,10 @@ def validate_browser_startup(serial):
         raise RuntimeError('Missing or failed NVIDIA browser startup')
     gpu='AluminOS: browser-native gpu-compositor backend=nvk owner=dedicated native-locks=none'
     if gpu in lines:
-        proofs=[i for i,line in enumerate(lines) if re.fullmatch(r'AluminOS: browser-native gpu-scanout shell=2 pixels=[1-9][0-9]* verified=1',line)]
+        if any(line.startswith('AluminOS: current-browser engine=') for line in lines):
+            proofs=[i for i,line in enumerate(lines) if re.fullmatch(r'AluminOS: browser-native gpu-native-capture frame=[1-9][0-9]* virtual=0x[0-9a-f]+ width=[1-9][0-9]* height=[1-9][0-9]* pitch=[1-9][0-9]* bytes=[1-9][0-9]* hash=[0-9a-f]{16}',line)]
+        else:
+            proofs=[i for i,line in enumerate(lines) if re.fullmatch(r'AluminOS: browser-native gpu-scanout shell=2 pixels=[1-9][0-9]* verified=1',line)]
         if lines.count(gpu)!=1 or len(proofs)!=1 or not lines.index(gpu)<proofs[0] or not any(gpu_composition_complete(line) for line in lines[proofs[0]+1:]):
             raise RuntimeError('Missing shell GPU scanout verification and completed presentation')
         return

@@ -53,6 +53,18 @@ enum Capture {
 impl Capture {
     fn id(self) -> WindowId { match self { Self::Move{id,..} | Self::Resize{id,..} => id } }
 }
+/// Immutable surface lease; GPU chrome is cropped without CPU readback.
+#[derive(Clone)]
+pub enum Surface { Cpu(Image), Gpu(GpuImage) }
+impl From<Image> for Surface { fn from(v:Image)->Self {Self::Cpu(v)} }
+impl From<GpuImage> for Surface { fn from(v:GpuImage)->Self {Self::Gpu(v)} }
+impl Surface {
+    fn width(&self)->u32 {match self {Self::Cpu(v)=>v.width(),Self::Gpu(v)=>v.width()}}
+    fn height(&self)->u32 {match self {Self::Cpu(v)=>v.height(),Self::Gpu(v)=>v.height()}}
+    fn cpu(&self)->Option<&Image> {if let Self::Cpu(v)=self {Some(v)}else{None}}
+    fn region(&self,x:u32,y:u32,w:u32,h:u32)->Result<Self,Error> {Ok(match self {Self::Cpu(v)=>Self::Cpu(v.region(x,y,w,h)?),Self::Gpu(v)=>Self::Gpu(v.region(x,y,w,h)?)})}
+    fn content(self)->Content {match self {Self::Cpu(v)=>Content::Image(v),Self::Gpu(v)=>Content::GpuImage(v)}}
+}
 struct PreparedShellRegions {regions:Vec<Rect>,node:Node}
 #[derive(Clone,Copy,Default)]
 struct GeometryProjection {bounds:Option<(WindowId,Rect)>,output:Option<(u32,u32)>}
@@ -74,7 +86,7 @@ pub struct Desktop {
     background: NodeId,
     shell_overlay: NodeId,
     transient_overlay: NodeId,
-    shell_image: Option<Image>,
+    shell_image: Option<Surface>,
     shell_regions: Vec<Rect>,
     shell_regions_dirty: bool,
     shell_interactive: Vec<Rect>,
@@ -321,7 +333,7 @@ impl Desktop {
     }
     pub fn overlay_proof(&self,frame:&Frame)->Option<proof::BodyProof> {
         let regions=self.presented.as_ref().map_or_else(||self.shell_interactive.clone(),|p|p.interactive.clone());
-        proof::attest(self.shell_image.as_ref()?,frame,Rect{x:0,y:0,width:self.width,height:self.height},self.exclude_transient(regions)?)
+        proof::attest(self.shell_image.as_ref()?.cpu()?,frame,Rect{x:0,y:0,width:self.width,height:self.height},self.exclude_transient(regions)?)
     }
     fn exclude_transient(&self,mut regions:Vec<Rect>)->Option<Vec<Rect>> {
         if let Content::Images(images)=&self.scene.get(self.transient_overlay).ok()?.content {
@@ -335,11 +347,11 @@ impl Desktop {
     pub fn set_shell_content(&mut self,image:Image)->Result<(),Error> {
         if image.width()<self.width || image.height()<self.height {return Err(Error::InvalidFrame);}
         let image=image.region(0,0,self.width,self.height)?;
-        let damage=aluminos_scene::try_image_damage(self.shell_image.as_ref(),&image)?;
-        let prepared=self.prepare_shell_regions(&image,self.active_shell_regions(),true,GeometryProjection::default(),None)?;
+        let damage=aluminos_scene::try_image_damage(self.shell_image.as_ref().and_then(Surface::cpu),&image)?;
+        let prepared=self.prepare_shell_regions(&Surface::Cpu(image.clone()),self.active_shell_regions(),true,GeometryProjection::default(),None)?;
         let damage=self.prepare_damage(damage.iter().map(|r|Rect{x:r.x as i32,y:r.y as i32,width:r.width,height:r.height}))?;
         self.commit_shell_regions(prepared)?;
-        self.shell_image=Some(image);
+        self.shell_image=Some(image.into());
         if let Some(damage)=damage {self.damage=damage;}
         Ok(())
     }
@@ -354,15 +366,23 @@ impl Desktop {
         if (frame.width,frame.height)!=(self.width,self.height)
             || image.width()<frame.width || image.height()<frame.height {return Err(Error::InvalidFrame);}
         let image=image.region(0,0,self.width,self.height)?;
-        let tiles=aluminos_scene::try_image_damage(self.shell_image.as_ref(),&image)?;
-        let prepared=self.prepare_shell_regions(&image,&frame.interactive,true,GeometryProjection::default(),None)?;
+        let tiles=aluminos_scene::try_image_damage(self.shell_image.as_ref().and_then(Surface::cpu),&image)?;
+        let prepared=self.prepare_shell_regions(&Surface::Cpu(image.clone()),&frame.interactive,true,GeometryProjection::default(),None)?;
         let regions_changed=self.active_shell_regions()!=frame.interactive;
         let damage=self.prepare_damage(tiles.iter().map(|r|Rect{x:r.x as i32,y:r.y as i32,width:r.width,height:r.height})
             .chain(self.active_shell_regions().iter().chain(&frame.interactive).copied().filter(|_|regions_changed)))?;
         self.commit_shell_regions(prepared)?;
-        self.shell_image=Some(image);self.presented=Some(frame);
+        self.shell_image=Some(image.into());self.presented=Some(frame);
         if let Some(damage)=damage {self.damage=damage;}
         Ok(())
+    }
+    pub fn publish_gpu_shell_frame(&mut self,frame:ShellFrame,image:GpuImage)->Result<(),Error> {
+        if frame.output_size()!=(self.width,self.height) || image.width()<self.width || image.height()<self.height {return Err(Error::InvalidFrame);}
+        let image=Surface::Gpu(image.region(0,0,self.width,self.height)?);
+        let prepared=self.prepare_shell_regions(&image,&frame.interactive,true,GeometryProjection::default(),None)?;
+        let damage=self.prepare_damage(self.shell_regions.iter().chain(prepared.as_ref().into_iter().flat_map(|p|p.regions.iter())).copied())?;
+        self.commit_shell_regions(prepared)?;self.shell_image=Some(image);self.presented=Some(frame);
+        if let Some(damage)=damage {self.damage=damage;} Ok(())
     }
     fn active_shell_regions(&self)->&[Rect] {
         self.presented.as_ref().map_or(self.shell_interactive.as_slice(),|frame|frame.interactive.as_slice())
@@ -405,10 +425,10 @@ impl Desktop {
         let window=windows.iter().find(|w|w.id==id)?;
         window.decoration_regions.iter().any(|(action,_)|*action==104).then_some(window.decoration_view).flatten()
     }
-    fn prepare_shell_regions(&self,image:&Image,interactive:&[Rect],force:bool,prospective:GeometryProjection,raised:Option<WindowId>)->Result<Option<PreparedShellRegions>,Error> {
+    fn prepare_shell_regions(&self,image:&Surface,interactive:&[Rect],force:bool,prospective:GeometryProjection,raised:Option<WindowId>)->Result<Option<PreparedShellRegions>,Error> {
         self.prepare_shell_regions_in(image,interactive,force,prospective,self.ordered_windows(raised))
     }
-    fn prepare_shell_regions_in<'a>(&'a self,image:&Image,interactive:&[Rect],force:bool,prospective:GeometryProjection,order:impl Iterator<Item=&'a Window>+Clone)->Result<Option<PreparedShellRegions>,Error> {
+    fn prepare_shell_regions_in<'a>(&'a self,image:&Surface,interactive:&[Rect],force:bool,prospective:GeometryProjection,order:impl Iterator<Item=&'a Window>+Clone)->Result<Option<PreparedShellRegions>,Error> {
         let mut regions=Vec::new();regions.try_reserve_exact(1).map_err(|_|Error::NoSpace)?;
         let (width,height)=prospective.output.unwrap_or((self.width,self.height));
         regions.push(Rect{x:0,y:0,width:width.min(image.width()),height:height.min(image.height())});
@@ -419,9 +439,19 @@ impl Desktop {
             for visible in visible {regions=subtract_regions(regions,visible)?;}
         }
         if !force && regions==self.shell_regions {return Ok(None);}
-        let mut images=Vec::new();images.try_reserve_exact(regions.len()).map_err(|_|Error::NoSpace)?;
-        for r in &regions {images.push((Point{x:r.x,y:r.y},image.region(r.x as u32,r.y as u32,r.width,r.height)?));}
-        let mut node=Node::group();node.content=Content::Images(images);
+        let mut node=Node::group();
+        node.content=match image {
+            Surface::Cpu(image)=>{
+                let mut images=Vec::new();images.try_reserve_exact(regions.len()).map_err(|_|Error::NoSpace)?;
+                for r in &regions {images.push((Point{x:r.x,y:r.y},image.region(r.x as u32,r.y as u32,r.width,r.height)?));}
+                Content::Images(images)
+            },
+            Surface::Gpu(image)=>{
+                let mut images=Vec::new();images.try_reserve_exact(regions.len()).map_err(|_|Error::NoSpace)?;
+                for r in &regions {images.push((Point{x:r.x,y:r.y},image.region(r.x as u32,r.y as u32,r.width,r.height)?));}
+                Content::GpuImages(images)
+            },
+        };
         Ok(Some(PreparedShellRegions{regions,node}))
     }
     // No allocation or foreign callbacks after preparation. All cropped leases
@@ -517,7 +547,8 @@ impl Desktop {
     }
     /// A decoration page paints in window-local coordinates. The compositor
     /// owns placement; no screen-coordinate raster or inferred crop is used.
-    pub fn set_decoration(&mut self,id:WindowId,view:u64,configure:u64,image:Image,regions:Vec<(u64,Rect)>)->Result<bool,Error> {
+    pub fn set_decoration(&mut self,id:WindowId,view:u64,configure:u64,image:impl Into<Surface>,regions:Vec<(u64,Rect)>)->Result<bool,Error> {
+        let image=image.into();
         let index=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
         let window=&self.windows[index];
         let b=window.bounds;
@@ -526,11 +557,11 @@ impl Desktop {
             || r.width==0 || r.height==0 || r.x as u64+u64::from(r.width)>u64::from(b.width)
             || r.y as u64+u64::from(r.height)>u64::from(b.height)) {return Err(Error::InvalidFrame);}
         let mut title=self.scene.get(window.title)?.clone();
-        title.content=Content::Image(image.region(0,0,b.width,36)?);
+        title.content=image.region(0,0,b.width,36)?.content();
         let handle=if let Some(handle)=window.resize_handle {
             let mut node=self.scene.get(handle)?.clone();
             node.position=Point{x:b.width as i32-12,y:b.height as i32-12};
-            node.content=Content::Image(image.region(b.width-12,b.height-12,12,12)?);
+            node.content=image.region(b.width-12,b.height-12,12,12)?.content();
             Some((handle,node))
         } else {None};
         let (title_id,editor)=(window.title,window.title_content);

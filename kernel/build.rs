@@ -123,7 +123,6 @@ fn main() {
                 let gpu=env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_some();
                 assert_eq!(presentation,if gpu {"gpu\n"} else {"cpu\n"},"current presentation/image mismatch");
             }
-            assert!(!browser || env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_none(),"current shell integration is not ready");
             let count: usize = fs::read_to_string(&current_count).expect("current engine count").trim().parse().expect("numeric archive count");
             assert!((1..128).contains(&count), "current engine archive count bound");
             count
@@ -177,54 +176,21 @@ fn main() {
             } else {assert!(env::var("ALUMINOS_AUDIO_NEGATIVE").as_deref()==Ok("1"),"missing frozen native audio object");}
         }
         if env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_some() {
-            let shell_arch=match target.as_str() {
-                "aarch64-unknown-none"=>"aarch64", "x86_64-unknown-none"=>"x86_64",
-                _=>panic!("shell requires an admitted ARM or x86 native kernel target"),
-            };
             if env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL_INPUT").is_some() {
                 for flag in ["TEST_BROWSER_AUDIO","TEST_BROWSER_DERP","TEST_INPUT_LATENCY","TEST_PAGE_LOAD","TEST_BROWSER_SMP"] {
                     assert!(env::var_os(format!("CARGO_FEATURE_{flag}")).is_none(),"shell input is a separate finite diagnostic");
                 }
             }
-            let commands=env::var_os("ALUMINOS_SHELL_COMPILE_COMMANDS").expect("explicit read-only native closure commands required");
             let assets=env::var_os("ALUMINOS_SHELL_ASSETS").expect("explicit built EffectWeb assets required");
-            println!("cargo:rerun-if-env-changed=ALUMINOS_SHELL_COMPILE_COMMANDS");
             println!("cargo:rerun-if-env-changed=ALUMINOS_SHELL_ASSETS");
-            println!("cargo:rerun-if-changed={}",PathBuf::from(&commands).display());
             println!("cargo:rerun-if-changed={}",PathBuf::from(&assets).display());
             let output=PathBuf::from(env::var_os("OUT_DIR").unwrap());
             let sources=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../personality/browser-shell");
-            let mut shell_compiler=std::process::Command::new("python3");
-            shell_compiler.arg(sources.join("compile.py")).arg(commands).arg(&output).arg("--target").arg(shell_arch);
-            if env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL_INPUT").is_some() {shell_compiler.arg("--input-probe");}
-            if env::var_os("CARGO_FEATURE_TEST_BROWSER_SKIA").is_some() {
-                shell_compiler.arg("--gpu-surfaces");
-                println!("cargo:rustc-link-arg={}",output.join("BackingStoreManager.o").display());
-            }
-            assert!(shell_compiler.status().expect("shell compile").success());
             let html=output.join("shell.html");
             assert!(std::process::Command::new("python3").arg(sources.join("bundle.py")).arg(assets).arg(&html).status().expect("shell bundle").success());
             println!("cargo:rustc-env=ALUMINOS_SHELL_HTML={}",html.display());
-            for name in ["ShellView","Bindings","Embedding","NativeBridge","RenderingThread","Navigable","Parser","SkOpts","MemoryCache","Fetching","Heap","WeakMap","EventLoop","CSSParser","CSSHelpers","WindowOrWorkerGlobalScope","AudioMixingSink","FontPlugin","FontComputer","CellAllocator","Performance"] {println!("cargo:rustc-link-arg={}",output.join(format!("{name}.o")).display());}
-            // Route only the existing AluminOS host notifications for UI-owned
-            // clients. Ordinary NativeView dispatch forwards to each real symbol.
-            for symbol in ["_ZN15AluminOSBrowser26notify_native_focus_changeERN3Web3DOM8DocumentE","_ZN15AluminOSBrowser28notify_native_control_changeERN3Web4HTML32FormAssociatedTextControlElementE"] {
-                println!("cargo:rustc-link-arg=--wrap={symbol}");
-            }
-            // App language bindings are additive UI objects, kept separate from
-            // the shell's identically named Bindings.o and immutable archives.
-            let app_sources=sources.parent().unwrap().join("derp-desktop");
-            let app_output=output.join("derp");
-            assert!(std::process::Command::new("python3").arg(app_sources.join("compile.py"))
-                .arg(env::var_os("ALUMINOS_SHELL_COMPILE_COMMANDS").unwrap()).arg(&app_output)
-                .arg("--shell-header").arg(sources.join("Bindings.h"))
-                .arg("--embedding-headers").arg(&sources).arg("--target").arg(shell_arch).status().expect("derp compile").success());
-            for name in ["Bindings","RustHost","AppProfile","GuestEntry"] {println!("cargo:rustc-link-arg={}",app_output.join(format!("{name}.o")).display());}
-            println!("cargo:rerun-if-changed={}",sources.display());
-            println!("cargo:rerun-if-changed={}",sources.join("../../toolchains/cxx/x86-presentation/prepare.py").display());
-            println!("cargo:rerun-if-changed={}",sources.join("../../toolchains/cxx/arm-browser/gc-enumeration/prepare.py").display());
-            println!("cargo:rerun-if-changed={}",sources.join("../../toolchains/cxx/arm-browser/presentation-handoff/RenderingThread.cpp").display());
-            println!("cargo:rerun-if-changed={}",app_sources.display());
+            assert!(current_count.exists(), "desktop requires the current Ladybird archive closure");
+
         }
         println!("cargo:rustc-link-arg=--start-group");
         if current_count.exists() && env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() {

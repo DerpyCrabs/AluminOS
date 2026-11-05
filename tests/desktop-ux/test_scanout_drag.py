@@ -23,6 +23,15 @@ class DragTests(unittest.TestCase):
         summary=Drag(self.layout(),0).summary()
         result=inspect(events([32,40,20,32]),summary)
         self.assertEqual(result['presented_geometry_changes'],2)
+        # Startup geometry predates the completed layout used to begin the drag.
+        startup=events([32,32,40,20,32])
+        startup[3]['operation']=0
+        startup[3]['detail']=(1024<<32)|768
+        bounded=dict(summary,layout_sequence=10)
+        self.assertEqual(inspect(startup,bounded)['presented_geometry_changes'],2)
+        startup[13]['detail']=(1024<<32)|768
+        with self.assertRaisesRegex(ValueError,'non-horizontal geometry'):
+            inspect(startup,bounded)
         gpu_events=events([32,40,20,32])
         for row in gpu_events:
             if row['kind']=='scanout-begun':row['kind']='gpu-presented'

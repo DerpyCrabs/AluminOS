@@ -5,11 +5,16 @@ at the start of the November 2026 upgrade. Dependencies include ICU 78.3 and
 Skia 148. This port replaces the January browser; do not add an old-engine
 fallback. Generic native libc/toolchain inputs are reused, not the old browser.
 
-**The current engine has not yet replaced the deployed desktop image.** The
-GPU desktop entry compiles, but full shell integration, application profiles and the
-OS editor/IME protocol remain unfinished. Kernel build checks intentionally
-reject that incomplete desktop integration. Sustained 720p120 and browser
-hardware video decoding are not verified or complete.
+The current engine boots the GPU desktop on Mind. The January shell implementation
+and additive override build are removed. Pages, shell regions, decorations and
+popups publish GPU images into the scene. Application profile descriptors and
+the OS editor/IME protocol remain unfinished and explicitly unsupported.
+Sustained 720p120 and browser hardware video decoding are not verified or complete.
+
+The two-cycle startup/input/window-drag check passed in
+`target/remote-evidence/mind/run.3waXtyBn`. This establishes host validation of
+GPU presentation and input, not visual correctness of the loaded Google page:
+the startup readback captures the shell before page loading completes.
 
 ## Ownership and contracts
 
@@ -32,8 +37,9 @@ hardware video decoding are not verified or complete.
 - Native application storage is frontend-owned. A profile shares its cookie jar
   and localStorage across windows; sessionStorage remains per traversable.
   WebContent mirror keys and storage-event delivery include the profile namespace.
-  Cookie notifications are filtered by their actual jar. These document-storage
-  components do not yet provide profile-specific HTTP cookies or network routing.
+  Cookie notifications are filtered by their actual jar. Profile-specific HTTP
+  routing and production app descriptors are still being migrated to this owned
+  profile model. This is in-process storage separation, not a process sandbox.
 - Closing a window sends WebContent discard followed by a retirement barrier on
   its compositor connection. `NativeRetirement` reports success only after that
   ordered stream reaches the compositor and wakes its owner. It does not wait
@@ -120,8 +126,15 @@ For GPU component qualification, build `AluminOSCurrentJSProbe` and package with
 and `scripts/remote.sh build --target x86_64 --case mesa-nvidia`. Transfer the
 reported frozen FAT to Mind, then run `--case mesa-nvidia` with
 `ALUMINOS_VFIO_ESP` and `ALUMINOS_SKIA_BUILD=1`. Never pass the build-time
-`ALUMINOS_CURRENT_ENGINE` selector to a VFIO run. Full desktop entry compilation
-uses `--desktop --target AluminOSCurrentBrowserEntry`; it is not deployment.
+`ALUMINOS_CURRENT_ENGINE` selector to a VFIO run.
+
+For the full desktop, build `--desktop --target AluminOSCurrentBrowserEntry`,
+package with `--probe browser`, then build `--case browser-nvidia` using the
+manifest, `ALUMINOS_MESA_BUILD=1`, `ALUMINOS_SKIA_BUILD=1` and the built shell
+assets in `ALUMINOS_SHELL_ASSETS`. Transfer that reported FAT to Mind and run
+`--case browser-nvidia --timeout 45` with only `ALUMINOS_VFIO_ESP` selecting the
+image. Set `ALUMINOS_VFIO_DRAG_SECONDS=6` for the short interaction check.
+Verify the guest's engine revision; successful packaging is not deployment.
 
 Package into a new directory after rebuilding the actual requested target;
 configuration alone does not update its archive. Preserve failed attempts.

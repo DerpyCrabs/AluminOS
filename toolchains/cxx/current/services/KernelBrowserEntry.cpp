@@ -488,7 +488,29 @@ extern "C" u32 aluminos_browser_entry_v1_interaction_focus(u32 active)
 }
 // The current upstream frontend's asynchronous editor protocol still needs an
 // adapter to the OS Interaction service. Do not report an empty editor as success.
-extern "C" uint32_t aluminos_browser_entry_v1_interaction_snapshot(AluminosInteractionFrontendState*) {return ALUMINOS_INTERACTION_UNSUPPORTED_EDITOR;}
+extern "C" u32 aluminos_shell_v1_interaction_snapshot(u64 id, AluminosInteractionFrontendState* snapshot)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!snapshot) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    if (!root || !root->sizes.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
+    return ALUMINOS_INTERACTION_UNSUPPORTED_EDITOR;
+}
+extern "C" u32 aluminos_shell_v1_dispatch_key(u64 id,u32 key,u32 modifiers,u32 scalar,u32 repeat,AluminosInteractionKeyEvent event)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    auto system = event.modifiers;
+    auto encoded = ((system>>3)&1)|((system>>1)&2)|((system&1)<<2)|((system>>1)&8);
+    if (event.key<1 || event.key>7 || event.pressed>1 || system>31 || modifiers!=encoded)
+        return ALUMINOS_INTERACTION_INVALID_RESULT;
+    // Upstream owns key dispatch and completion on its asynchronous input queue.
+    // OS editor/IME snapshots remain explicitly unsupported until their adapter lands.
+    return aluminos_shell_v1_key(id,event.pressed,key,modifiers,scalar,repeat);
+}
+extern "C" uint32_t aluminos_browser_entry_v1_interaction_snapshot(AluminosInteractionFrontendState* snapshot)
+{
+    if (!root) return ALUMINOS_BROWSER_ENTRY_STATE;
+    return aluminos_shell_v1_interaction_snapshot(root->shared->view_id,snapshot);
+}
 extern "C" uint32_t aluminos_browser_entry_v1_interaction_key(AluminosInteractionKeyEvent) {return ALUMINOS_INTERACTION_PASSTHROUGH;}
 
 namespace AluminOSShell {

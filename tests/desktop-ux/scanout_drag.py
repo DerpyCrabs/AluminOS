@@ -17,6 +17,7 @@ class Drag:
         if layout is None or layout['focused'] not in layout['windows']:
             raise ValueError('presented focused window required')
         self.view=layout['focused'];self.bounds=layout['windows'][self.view]
+        self.layout_sequence=layout.get('sequence',0)
         self.extent=layout['output'];x,y,w,h=self.bounds
         if min(w,h)<80 or x<0 or y<0 or x+w>self.extent[0] or y+h>self.extent[1]:
             raise ValueError('unsupported presented window geometry')
@@ -42,7 +43,7 @@ class Drag:
         self.sent+=1
         return point_events(self.point[0]+round(self.amplitude*delta),self.point[1],self.extent)
     def summary(self):
-        return dict(view=self.view,bounds=self.bounds,extent=self.extent,start_host_ns=self.start_ns,
+        return dict(view=self.view,bounds=self.bounds,extent=self.extent,layout_sequence=self.layout_sequence,start_host_ns=self.start_ns,
                     end_host_ns=self.end_ns,events=self.sent,host_missed_periods=self.late,
                     max_host_late_ns=self.max_late_ns,finished=self.finished,
                     rate_hz=self.rate,cycle_ns=self.cycle_ns,duration_ns=self.end_ns-self.start_ns)
@@ -59,6 +60,7 @@ def inspect(events,drag):
         layouts.observe(row);layout=layouts.current
         if layout is None or layout['sequence']==last_sequence:continue
         last_sequence=layout['sequence']
+        if last_sequence<drag.get('layout_sequence',0):continue
         if view not in layout['windows']:raise ValueError('dragged window disappeared')
         bounds=tuple(layout['windows'][view])
         if bounds[1:]!=initial[1:]:raise ValueError('drag changed non-horizontal geometry')

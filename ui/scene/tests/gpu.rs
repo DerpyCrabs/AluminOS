@@ -103,3 +103,24 @@ fn gpu_regions_at_u32_boundary_do_not_wrap() {
     assert_eq!(last.region(0,0,1,1).unwrap().origin(),(u32::MAX-1,u32::MAX-1));
     assert_eq!(last.region(1,0,1,1).unwrap_err(),Error::InvalidFrame);
 }
+
+#[test]
+fn gpu_batch_preserves_slots_clips_and_shared_lease() {
+    let (image,retired)=GpuImageDomain::default().publish(16,16,PixelFormat::Rgba8Premultiplied).unwrap();
+    let mut scene=Scene::new();
+    let node=scene.insert(None,Node{content:Content::GpuImages(vec![
+        (Point{x:-4,y:0},image.clone()),(Point{x:24,y:8},image.clone())]),..Node::group()}).unwrap();
+    let packet=scene.capture_composition(32,24).unwrap();
+    let draws:Vec<_>=packet.draws().collect();assert_eq!(draws.len(),2);
+    assert_eq!(draws[0].destination,aluminos_scene::composition::DrawRect{x:0,y:0,width:12,height:16});
+    assert_eq!(draws[1].destination,aluminos_scene::composition::DrawRect{x:24,y:8,width:8,height:16});
+    for slot in 0..2 {
+        assert_eq!(packet.image_info(aluminos_scene::composition::DrawId{node,slot}).unwrap().storage,ImageStorage::Gpu);
+    }
+    let mut frame=Frame::new(32,24,128).unwrap();frame.bytes_mut().fill(99);
+    let before=frame.bytes().to_vec();
+    assert_eq!(CpuRenderer.render_damage(&scene,&mut frame,&[Rect{x:24,y:8,width:1,height:1}]),Err(Error::GpuImageRequiresBackend));
+    assert_eq!(frame.bytes(),before);
+    scene.remove(node).unwrap();drop(image);assert!(!retired.retired());
+    drop(draws);drop(packet);assert!(retired.retired());
+}

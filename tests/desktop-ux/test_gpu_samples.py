@@ -103,4 +103,14 @@ class GPUObservations(unittest.TestCase):
         for bad in [events[:-1],events+self.frame(3,300,2900)]:
             with self.assertRaises(ValueError):final_snapshot_descriptor(serial,bad)
 
+    def test_native_capture_requires_shell_and_completed_gpu_output(self):
+        serial=self.descriptor().splitlines()[0].replace('gpu-capture ','gpu-native-capture ')
+        shell=dict(sequence=0,guest_ns=90,kind='gpu-paint-ready',view=2,operation=1,detail=0)
+        events=[shell]+self.frame()
+        d=snapshot_descriptor(serial,events);verify_snapshot(bytes(4),d)
+        self.assertIn('no CPU scene oracle comparison',d['scope'])
+        for rows in [self.frame(),[dict(shell,view=1)]+self.frame(),events[:-1]]:
+            with self.assertRaises(ValueError):snapshot_descriptor(serial,rows)
+        with self.assertRaises(ValueError):snapshot_descriptor(serial+'\n'+serial,events)
+
 if __name__=='__main__':unittest.main()

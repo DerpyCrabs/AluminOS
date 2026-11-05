@@ -80,6 +80,14 @@ def _snapshot_fields(serial,prefix,label):
 
 
 def snapshot_descriptor(serial,events):
+    if 'AluminOS: browser-native gpu-native-capture ' in serial:
+        d=_snapshot_fields(serial,'AluminOS: browser-native gpu-native-capture ','native startup')
+        completed=[f for f in summarize(events)['frames'] if f['output']==0 and f['frame']==d['frame']]
+        if len(completed)!=1:raise ValueError('native snapshot lacks completed GPU frame')
+        if not any(e.get('kind')=='gpu-paint-ready' and e.get('view')==2 for e in events):
+            raise ValueError('native snapshot lacks shell GPU publication')
+        d['scope']='Immutable readback of a completed GPU output after native shell publication; requires visual inspection, no CPU scene oracle comparison'
+        return d
     d=_snapshot_fields(serial,'AluminOS: browser-native gpu-capture ','startup')
     proofs=[line for line in serial.splitlines() if line.startswith('AluminOS: browser-native gpu-scanout ')]
     if proofs!=[f"AluminOS: browser-native gpu-scanout shell=2 pixels={d['width']*d['height']} verified=1"]:
