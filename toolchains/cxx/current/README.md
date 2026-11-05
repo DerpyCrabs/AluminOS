@@ -71,9 +71,11 @@ The actual upstream WebContent service now creates documents over native IPC,
 runs JavaScript, performs CSS layout and returns DOM inspection. Disconnect
 retires pages, the VM and stage workers without exiting the embedding. Launch
 flags configure the actual upstream plugins; unsupported options return `ENOTSUP`.
-IndexedDB releases its thread-local GC root before heap teardown. The CPU service
+IndexedDB and WebAssembly release their thread-local agents and GC roots before
+heap teardown. The CPU service
 fixture verifies embedding → worker → embedding lifetimes, layout, DOM, internals
-flag isolation and EOF shutdown in `target/remote-evidence/spark-2/run.1XpP4pDb/`
+flag isolation, WASM module/memory growth and EOF shutdown in
+`target/remote-evidence/spark-2/run.OvQrIBKC/`
 (full host outcome successful). Stage identities are reused, but each VM owns
 fresh joined workers; the previous paint sink is released before restart.
 

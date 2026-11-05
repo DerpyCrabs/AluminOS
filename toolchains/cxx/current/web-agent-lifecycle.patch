@@ -30,19 +30,46 @@
  /// The storage of the current thread's agent, created on first use.
 --- a/Libraries/LibWeb/Bindings/MainThreadVM.cpp
 +++ b/Libraries/LibWeb/Bindings/MainThreadVM.cpp
-@@ -742,6 +742,7 @@
+@@ -742,6 +742,8 @@
  
  #ifdef AK_OS_ALUMINOS
  extern "C" size_t aluminos_web_stage_threads_shutdown();
 +extern "C" void aluminos_web_indexed_db_shutdown();
++extern "C" void aluminos_web_wasm_shutdown();
  void shutdown_main_thread_vm()
  {
      auto& vm = main_thread_vm();
-@@ -750,6 +751,7 @@
-     VERIFY(!loop.has_rendering_update_in_flight());
-     VERIFY(!loop.has_frame_in_flight());
-     ResourceLoader::shutdown();
-+    aluminos_web_indexed_db_shutdown();
+@@ -753,6 +755,8 @@
      // Platform deferred invocations retain GC::Roots. Cancel them before the
      // terminal exhaustive collection invalidates their cells and VM pointers.
      Core::ThreadEventQueue::current().discard_pending_events();
++    aluminos_web_indexed_db_shutdown();
++    aluminos_web_wasm_shutdown();
+     // Document finalizers unregister from the agent's event loop. JS::VM's
+     // destructor drops that agent before destroying its heap, so finish all
+     // Web cells while both the agent and the main-thread lookup are alive.
+--- a/Libraries/LibWeb/Bindings/Rust/src/web_assembly/mod.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/web_assembly/mod.rs
+@@ -208,6 +208,22 @@
+     static AGENT: Cell<Option<&'static Agent>> = const { Cell::new(None) };
+ }
+ 
++// Native components can retire their VM without retiring the owning thread.
++// No WebAssembly execution or callback may remain when this is called; the
++// heap is still alive so Store::drop can detach its tracing root safely.
++#[cfg(target_os = "aluminos")]
++#[unsafe(no_mangle)]
++pub extern "C" fn aluminos_web_wasm_shutdown() {
++    if let Some(agent) = AGENT.take() {
++        // SAFETY: Agent::the leaked this allocation; the stopped owner is its
++        // only user. Remove both the JS tag root and the store root before GC.
++        unsafe {
++            gc_root_destroy(agent._js_tag_root.as_ptr());
++            drop(Box::from_raw(std::ptr::from_ref(agent).cast_mut()));
++        }
++    }
++}
++
+ impl Agent {
+     /// The agent of the current thread, which the first use on it creates. Each thread is one agent with one VM and one
+     /// heap, which the agent outlives.

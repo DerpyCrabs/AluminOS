@@ -84,7 +84,7 @@ public:
 #ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
         expect_internals = dedicated;
 #endif
-        send(Messages::WebContentServer::RunJavascript(Web::PageId { 1 }, MUST(String::formatted("document.body.innerHTML = '<main id=proof style=position:absolute;left:10px;top:12px;width:80px;height:24px>owned-webcontent</main>'; let r = document.getElementById('proof').getBoundingClientRect(); document.title = r.x === 10 && r.y === 12 && r.width === 80 && r.height === 24 && typeof internals === '{}' ? 'native-service' : 'bad-layout';", expect_internals ? "object"sv : "undefined"sv))));
+        send(Messages::WebContentServer::RunJavascript(Web::PageId { 1 }, MUST(String::formatted("let wasm = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]))); let memory = new WebAssembly.Memory({{initial:1, maximum:2}}); new Uint8Array(memory.buffer)[0] = 73; let wasmOK = memory.grow(1) === 1 && memory.buffer.byteLength === 131072 && new Uint8Array(memory.buffer)[0] === 73; document.body.innerHTML = '<main id=proof style=position:absolute;left:10px;top:12px;width:80px;height:24px>owned-webcontent</main>'; let r = document.getElementById('proof').getBoundingClientRect(); document.title = wasmOK && r.x === 10 && r.y === 12 && r.width === 80 && r.height === 24 && typeof internals === '{}' ? 'native-service' : 'bad-layout';", expect_internals ? "object"sv : "undefined"sv))));
         send(Messages::WebContentServer::InspectDomTree(Web::PageId { 1 }));
     }
     void shutdown() override
@@ -124,6 +124,6 @@ uint32_t current_webcontent_probe(bool dedicated)
     timeout->stop();
     if (expired || MUST(parent->join(AK::Duration::from_seconds(2))) != 0 || !verified) return 121;
     Core::ThreadEventQueue::current().process();
-    fprintf(stderr, "current-webcontent: upstream-service=verified native-ipc=verified document=created script=executed layout=verified dom=verified options=applied eof=owned-shutdown owner=%s\n", dedicated ? "worker" : "embedding");
+    fprintf(stderr, "current-webcontent: upstream-service=verified native-ipc=verified document=created script=executed layout=verified dom=verified options=applied wasm=verified eof=owned-shutdown owner=%s\n", dedicated ? "worker" : "embedding");
     return 0;
 }
