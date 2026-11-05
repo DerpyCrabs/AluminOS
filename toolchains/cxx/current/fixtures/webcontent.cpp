@@ -33,6 +33,7 @@ struct FrameProbe final : AK::AtomicRefCounted<FrameProbe> {
     RefPtr<Core::WeakEventLoopReference> ui;
     Function<void()> on_frame; // UI owner only, including destruction.
     bool retired { false }; // Compositor owner, read after component join.
+    Gfx::SkiaBackendContext* backend { nullptr }; // Borrowed until all children join.
 };
 class Presentation final : public AluminOS::NativePresentation {
 public:
@@ -41,7 +42,10 @@ public:
     {
         VERIFY(ids.size() == surfaces.size() && ids.size() >= 2);
         m_surfaces.clear();
-        for (size_t i = 0; i < ids.size(); ++i) m_surfaces.set(ids[i], move(surfaces[i]));
+        for (size_t i = 0; i < ids.size(); ++i) {
+            VERIFY(surfaces[i]->skia_backend_context() == m_probe->backend);
+            m_surfaces.set(ids[i], move(surfaces[i]));
+        }
     }
     void retire(Web::CompositorContextId, Vector<i32> ids) override
     {
@@ -215,13 +219,14 @@ private:
     bool m_title { false }, m_dom { false };
 };
 }
-uint32_t current_webcontent_probe(bool dedicated)
+uint32_t current_webcontent_probe(bool dedicated, Gfx::SkiaBackendContext* backend)
 {
     auto& fonts = fixture_font_provider();
 #ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
     auto probe = adopt_ref(*new FrameProbe);
+    probe->backend = backend;
     auto factory = AluminOS::browser_service_factory(fonts, Core::EventLoop::current_weak(),
-        []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return nullptr; },
+        [backend]() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return RefPtr<Gfx::SkiaBackendContext>(backend); },
         [probe](u64) -> NonnullOwnPtr<AluminOS::NativePresentation> { return make<Presentation>(probe); });
 #endif
     bool verified = false, expired = false;
@@ -243,8 +248,10 @@ uint32_t current_webcontent_probe(bool dedicated)
     if (expired || MUST(parent->join(AK::Duration::from_seconds(2))) != 0 || !verified) return 121;
     Core::ThreadEventQueue::current().process();
 #ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
-    if (dedicated) fprintf(stderr, "current-presentation: webcontent-ipc=verified compositor=verified native-surfaces=retained pixels=verified buffer-release=owner-only shutdown=joined\n");
+    if (dedicated) fprintf(stderr, "current-presentation: webcontent-ipc=verified compositor=verified native-surfaces=retained pixels=verified buffer-release=owner-only shutdown=joined backing=%s\n", backend ? "gpu" : "cpu");
 #endif
     fprintf(stderr, "current-webcontent: upstream-service=verified native-ipc=verified document=created script=executed layout=verified dom=verified options=applied wasm=verified eof=owned-shutdown owner=%s\n", dedicated ? "worker" : "embedding");
     return 0;
 }
+
+uint32_t current_webcontent_probe(bool dedicated) { return current_webcontent_probe(dedicated, nullptr); }

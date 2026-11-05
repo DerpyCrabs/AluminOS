@@ -32,6 +32,15 @@ class AssignmentTests(unittest.TestCase):
                         [hdmi,dp.replace('400006608','0')],[hdmi,dp.replace('8333471','true')]]:
             with self.assertRaises(RuntimeError):v.validate_display_cadence(lines+records)
 
+    def test_current_presentation_requires_gpu_and_owner_restart(self):
+        prefix = ('current-presentation: webcontent-ipc=verified compositor=verified '
+                  'native-surfaces=retained pixels=verified buffer-release=owner-only shutdown=joined backing=')
+        good = '\n'.join([prefix+'gpu', prefix+'cpu', prefix+'cpu'])
+        self.assertTrue(v.validate_current_presentation(good))
+        for bad in ('', good.replace(prefix+'gpu', ''), good+'\n'+prefix+'gpu',
+                    good.replace('backing=gpu', 'backing=cpu'), good.replace('pixels=verified', 'pixels=skipped')):
+            with self.assertRaises(RuntimeError): v.validate_current_presentation(bad)
+
     def test_failure_stacks_use_numeric_register_addresses(self):
         qmp = Mock()
         qmp.call.return_value = 'saved stack words'

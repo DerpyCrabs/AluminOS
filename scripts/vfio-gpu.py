@@ -703,6 +703,17 @@ def validate_skia_result(serial):
         backing = 'current-backing: gpu-surfaces=2 shared-cpu-images=0 blocked-reuse=verified resize-retention=verified pixels=verified'
         if serial.splitlines().count(backing) != 1:
             raise RuntimeError('Missing unique native GPU backing lifetime qualification')
+    if any(line.startswith('current-presentation:') for line in serial.splitlines()):
+        validate_current_presentation(serial)
+    return True
+
+
+def validate_current_presentation(serial):
+    prefix = ('current-presentation: webcontent-ipc=verified compositor=verified '
+              'native-surfaces=retained pixels=verified buffer-release=owner-only shutdown=joined backing=')
+    lines = [line for line in serial.splitlines() if line.startswith('current-presentation:')]
+    if sorted(lines) != sorted([prefix+'gpu', prefix+'cpu', prefix+'cpu']):
+        raise RuntimeError('Missing current WebContent GPU presentation or repeated CPU owner lifecycle')
     return True
 
 
