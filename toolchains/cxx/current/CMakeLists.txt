@@ -164,7 +164,7 @@ if(ALUMINOS_CURRENT_SKIA_BUILD)
     target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/render.cpp)
     target_compile_definitions(AluminOSCurrentJSProbe PRIVATE ALUMINOS_CURRENT_RENDER=1)
     target_link_libraries(AluminOSCurrentJSProbe PRIVATE AluminOSCurrentCompositor)
-    add_library(AluminOSCurrentGPU STATIC gpu/NativeSkiaBackend.cpp gpu/NativeVideoCodec.cpp gpu/qualify.cpp gpu/qualify-video.cpp gpu/qualify-ffmpeg.cpp)
+    add_library(AluminOSCurrentGPU STATIC gpu/NativeSkiaBackend.cpp gpu/NativeVideoCodec.cpp gpu/NativeVideoFramePool.cpp gpu/qualify.cpp gpu/qualify-video.cpp gpu/qualify-ffmpeg.cpp)
     target_include_directories(AluminOSCurrentGPU PRIVATE gpu "${CMAKE_CURRENT_SOURCE_DIR}/../../mesa")
     target_include_directories(AluminOSCurrentGPU SYSTEM PRIVATE
         "${ALUMINOS_CURRENT_DEPS}/skia" "${ALUMINOS_CURRENT_DEPS}/skia/include"

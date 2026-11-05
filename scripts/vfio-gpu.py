@@ -716,6 +716,12 @@ def validate_skia_video_result(serial):
             raise RuntimeError(f'Missing unique {decoder} to Skia pixel and lease qualification')
         if len(completed)!=1 or lines.index(marker)>completed[0]:
             raise RuntimeError('Video sampling did not precede complete Skia qualification')
+    snapshots='AluminOS: SKIA video decode=ffmpeg-snapshot sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
+    lifetime='AluminOS: SKIA video snapshots=8 bounded=1 decoder-close=survived reuse=1 cross-thread-release=1 cpu-upload=0 copy-submit-wait=0'
+    if lines.count(snapshots)!=8 or lines.count(lifetime)!=1:
+        raise RuntimeError('Missing bounded native video snapshot lifetime qualification')
+    if max(i for i,line in enumerate(lines) if line==snapshots)>lines.index(lifetime) or lines.index(lifetime)>completed[0]:
+        raise RuntimeError('Video snapshots did not precede complete lifetime qualification')
     return True
 
 

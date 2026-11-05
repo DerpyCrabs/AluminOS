@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "NativeVideoCodec.h"
 #include "NativeSkiaBackend.h"
+#include "NativeVideoFramePool.h"
+#include "../fixtures/EventLoop.h"
+#include <AluminOSNativeRuntime/NativeVulkanVideoImage.h>
+#include <LibCore/ThreadEventQueue.h>
 #include "nvk_native_video.h"
 #include "../fixtures/h264-red-annexb.h"
 #include <AK/ScopeGuard.h>
@@ -14,7 +18,7 @@ int current_native_ffmpeg_video_probe(NativeSkiaBackend& backend,aluminos_skia_c
 {
     auto codec_or_error=AluminOS::NativeVideoCodec::create(native);
     if(codec_or_error.is_error()){fprintf(stderr,"Native FFmpeg create failed\n");return 237;}
-    auto codec=codec_or_error.release_value();
+    OwnPtr<AluminOS::NativeVideoCodec> codec=codec_or_error.release_value();
     int result=codec->send(h264_red_annexb,0);
     if(result<0){fprintf(stderr,"Native FFmpeg send=%d\n",result);return 238;}
     result=codec->end();
@@ -71,5 +75,53 @@ int current_native_ffmpeg_video_probe(NativeSkiaBackend& backend,aluminos_skia_c
     auto properties=reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(native.instance_proc(native.instance,"vkGetPhysicalDeviceFormatProperties"));
     VkFormatProperties format;properties(native.physical,layout.format[0],&format);
     aluminos_nvk_video_image sampled{image.img[0],image.mem[0],image.size[0],layout.format[0],format.optimalTilingFeatures,layout.usage};
-    return current_native_sample_video_image(backend,native.device,sampled,"ffmpeg-nvdec")?0:251;
+    if(!current_native_sample_video_image(backend,native.device,sampled,"ffmpeg-nvdec"))return 251;
+    install_probe_event_loop();
+    Core::EventLoop loop;
+    auto snapshots=adopt_ref(*new AluminOS::NativeVideoFramePool(native,Core::EventLoop::current_weak()));
+    Vector<NonnullRefPtr<AluminOS::NativeVideoSurface>> leases;
+    for(size_t i=0;i<AluminOS::NativeVideoFramePool::capacity;++i) {
+        AVFrame* copy=av_frame_clone(frame);
+        if(!copy)return 256;
+        auto lease=snapshots->snapshot(copy);
+        if(lease.is_error()){av_frame_free(&copy);return 257;}
+        VERIFY(!copy);
+        leases.append(lease.release_value());
+    }
+    AVFrame* excess=av_frame_clone(frame);
+    if(!excess)return 258;
+    auto full=snapshots->snapshot(excess);
+    bool bounded=full.is_error() && full.error().code()==EAGAIN && excess;
+    av_frame_free(&excess);
+    if(!bounded)return 259;
+    // Retained snapshots must outlive decoder teardown, including FFmpeg's
+    // device feature chain, and remain valid when sampled later.
+    av_frame_free(&frame);
+    codec.clear();
+    for(auto const& lease:leases) {
+        auto const& image=*lease->vulkan_image();
+        aluminos_nvk_video_image frozen{image.image,image.memory,image.allocation_size,image.format,image.format_features,image.usage};
+        if(!current_native_sample_video_image(backend,native.device,frozen,"ffmpeg-snapshot"))return 260;
+    }
+    auto first_image=leases.first()->vulkan_image()->image;
+    auto* remote_release=new NonnullRefPtr<AluminOS::NativeVideoSurface>(leases.take_last());
+    pthread_t consumer;
+    int started=pthread_create(&consumer,nullptr,[](void* value)->void* {
+        delete static_cast<NonnullRefPtr<AluminOS::NativeVideoSurface>*>(value);
+        return nullptr;
+    },remote_release);
+    if(started){delete remote_release;return 261;}
+    if(pthread_join(consumer,nullptr))return 262;
+    Core::ThreadEventQueue::current().process();
+    leases.clear();
+    auto reopened=AluminOS::NativeVideoCodec::create(native);
+    if(reopened.is_error())return 263;
+    codec=reopened.release_value();
+    if(codec->send(h264_red_annexb,1)<0 || codec->end()<0)return 264;
+    frame=av_frame_alloc();
+    if(!frame || codec->receive(frame)<0)return 265;
+    auto reused=snapshots->snapshot(frame);
+    if(reused.is_error() || reused.value()->vulkan_image()->image!=first_image)return 266;
+    fprintf(stderr,"AluminOS: SKIA video snapshots=8 bounded=1 decoder-close=survived reuse=1 cross-thread-release=1 cpu-upload=0 copy-submit-wait=0\n");
+    return 0;
 }

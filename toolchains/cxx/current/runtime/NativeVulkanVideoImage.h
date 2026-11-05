@@ -3,7 +3,8 @@
 #include <vulkan/vulkan.h>
 
 namespace AluminOS {
-// Published only after decoding and the shader-read barrier have completed.
+// Published after the shader-read barrier has completed or has been submitted
+// on the compositor's graphics queue before any sampling commands.
 // The NativeVideoSurface lease owns the image and backing. Concurrent sharing
 // between decode/graphics queues avoids transferring queue ownership to Skia.
 struct NativeVulkanVideoImage {

@@ -30,8 +30,5 @@ private:
     pthread_t m_owner;
     AVBufferRef* m_device { nullptr };
     AVCodecContext* m_codec { nullptr };
-    VkPhysicalDeviceTimelineSemaphoreFeatures m_timeline {};
-    VkPhysicalDeviceSynchronization2Features m_sync {};
-    VkPhysicalDeviceSamplerYcbcrConversionFeatures m_ycbcr {};
 };
 }

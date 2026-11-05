@@ -11,6 +11,13 @@ extern "C" {
 }
 
 namespace AluminOS {
+namespace {
+struct DeviceFeatures {
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr {};
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline {};
+    VkPhysicalDeviceSynchronization2Features sync {};
+};
+}
 NativeVideoCodec::NativeVideoCodec() : m_owner(pthread_self()) { }
 void NativeVideoCodec::assert_owner() const { VERIFY(pthread_equal(m_owner,pthread_self())); }
 NativeVideoCodec::~NativeVideoCodec()
@@ -27,20 +34,26 @@ ErrorOr<NonnullOwnPtr<NativeVideoCodec>> NativeVideoCodec::create(aluminos_skia_
     owner->m_device=av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
     if(!owner->m_device)return Error::from_string_literal("FFmpeg Vulkan device allocation failed");
     auto& device=*reinterpret_cast<AVHWDeviceContext*>(owner->m_device->data);
+    // Frames retain AVHWDeviceContext after the decoder is closed. Its pNext
+    // chain must have that same lifetime, rather than pointing into the codec.
+    auto* features=static_cast<DeviceFeatures*>(av_mallocz(sizeof(DeviceFeatures)));
+    if(!features)return Error::from_errno(ENOMEM);
+    device.user_opaque=features;
+    device.free=[](AVHWDeviceContext* context){av_free(context->user_opaque);};
     auto& vk=*static_cast<AVVulkanDeviceContext*>(device.hwctx);
     vk.get_proc_addr=native.instance_proc;
     vk.inst=native.instance;vk.phys_dev=native.physical;vk.act_dev=native.device;
     static char const* extensions[]={VK_KHR_VIDEO_QUEUE_EXTENSION_NAME,VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
         VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME,VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME};
     vk.enabled_dev_extensions=extensions;vk.nb_enabled_dev_extensions=5;
-    owner->m_ycbcr.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
-    owner->m_ycbcr.samplerYcbcrConversion=VK_TRUE;
-    owner->m_timeline.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
-    owner->m_timeline.timelineSemaphore=VK_TRUE;owner->m_timeline.pNext=&owner->m_ycbcr;
-    owner->m_sync.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
-    owner->m_sync.synchronization2=VK_TRUE;owner->m_sync.pNext=&owner->m_timeline;
+    features->ycbcr.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+    features->ycbcr.samplerYcbcrConversion=VK_TRUE;
+    features->timeline.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    features->timeline.timelineSemaphore=VK_TRUE;features->timeline.pNext=&features->ycbcr;
+    features->sync.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+    features->sync.synchronization2=VK_TRUE;features->sync.pNext=&features->timeline;
     vk.device_features.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    vk.device_features.pNext=&owner->m_sync;
+    vk.device_features.pNext=&features->sync;
     vk.nb_qf=2;
     vk.qf[0]={0,1,static_cast<VkQueueFlagBits>(VK_QUEUE_GRAPHICS_BIT|VK_QUEUE_COMPUTE_BIT|VK_QUEUE_TRANSFER_BIT),{}};
     vk.qf[1]={static_cast<int>(native.video_queue_family),1,VK_QUEUE_VIDEO_DECODE_BIT_KHR,VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR};

@@ -85,15 +85,25 @@ class AssignmentTests(unittest.TestCase):
         v.capture_failure_stacks(qmp, state)
         self.assertEqual(state['stack-rbp'], {'error': 'unmapped address'})
 
+    @staticmethod
+    def video_snapshot_markers():
+        sample='AluminOS: SKIA video decode=ffmpeg-snapshot sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
+        lifetime='AluminOS: SKIA video snapshots=8 bounded=1 decoder-close=survived reuse=1 cross-thread-release=1 cpu-upload=0 copy-submit-wait=0'
+        return '\n'.join([sample]*8+[lifetime])
+
     def test_video_sampling_requires_pixels_lease_and_finished_skia(self):
         marker='AluminOS: SKIA video decode=nvdec sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
         hardware=marker
         marker += '\n'+marker.replace('decode=nvdec ', 'decode=ffmpeg-nvdec ')
+        marker += '\n'+self.video_snapshot_markers()
         finished='AluminOS: SKIA backend=ganesh-vulkan'
         self.assertTrue(v.validate_skia_video_result(marker+'\n'+finished))
         for bad in (hardware+'\n'+finished,marker.splitlines()[1]+'\n'+finished,finished,marker,marker+'\n'+marker+'\n'+finished,
                     finished+'\n'+marker,marker.replace('upload=0','upload=1')+'\n'+finished,
-                    marker.replace('lease=released','lease=pending')+'\n'+finished):
+                    marker.replace('lease=released','lease=pending')+'\n'+finished,
+                    marker.replace('reuse=1','reuse=0')+'\n'+finished,
+                    marker.replace('cross-thread-release=1','cross-thread-release=0')+'\n'+finished,
+                    marker.replace('decode=ffmpeg-snapshot','decode=omitted',1)+'\n'+finished):
             with self.assertRaises(RuntimeError): v.validate_skia_video_result(bad)
 
     def test_skia_requires_unique_render_and_reclamation_receipt(self):
@@ -171,6 +181,7 @@ class AssignmentTests(unittest.TestCase):
         marker='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
         video='AluminOS: SKIA video decode=nvdec sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
         video += '\n'+video.replace('decode=nvdec ', 'decode=ffmpeg-nvdec ')
+        video += '\n'+self.video_snapshot_markers()
         for text,accepted in [('',False),(marker,False),(video+'\n'+marker,True)]:
             out=Path(tempfile.mkdtemp(dir=parent));(out/'serial.log').write_text(text)
             with patch.object(v,'vm'),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
