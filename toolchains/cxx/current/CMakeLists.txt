@@ -71,6 +71,7 @@ endforeach()
 
 add_library(AluminOSCurrentJSProbe STATIC fixtures/engine.cpp fixtures/EventLoop.cpp)
 if(ALUMINOS_CURRENT_WEB)
+    target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/ipc.cpp)
     target_link_libraries(AluminOSCurrentJSProbe PRIVATE LibWeb)
     target_compile_definitions(AluminOSCurrentJSProbe PRIVATE ALUMINOS_CURRENT_WEB=1)
 else()
