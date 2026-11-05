@@ -4,6 +4,7 @@
 #include "../services/NativeHttpBackend.h"
 #include "FontProvider.h"
 #include <AK/Atomic.h>
+#include <AK/ThreadID.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/Bitmap.h>
 #include <LibURL/Parser.h>
@@ -80,9 +81,11 @@ private:
 class Backend final : public AluminOS::NativeHttpBackend {
 public:
     explicit Backend(Observed& observed) : m_observed(observed) { }
-    bool supports_protocol(StringView protocol) const override { return protocol == "https"sv; }
+    ~Backend() override { VERIFY(m_owner.is_current_thread()); }
+    bool supports_protocol(StringView protocol) const override { VERIFY(m_owner.is_current_thread()); return protocol == "https"sv; }
     ErrorOr<NonnullOwnPtr<AluminOS::NativeHttpOperation>> start(AluminOS::NativeHttpRequest const& request, AluminOS::NativeHttpCallbacks callbacks) override
     {
+        VERIFY(m_owner.is_current_thread());
         if (request.method != "GET" || request.url.serialize() != "https://example.invalid/native-frontend"sv)
             return Error::from_errno(ENOENT);
         m_observed.requests.fetch_add(1);
@@ -90,15 +93,38 @@ public:
     }
 private:
     Observed& m_observed;
+    AK::ThreadID m_owner { AK::ThreadID::current() };
+};
+class Network final : public AluminOS::ComponentService {
+public:
+    explicit Network(Observed& observed) : backend(observed) { }
+    void shutdown() override { }
+    Backend backend;
 };
 }
 uint32_t current_browser_probe()
 {
     Observed observed;
-    Backend backend(observed);
+    RefPtr<Core::WeakEventLoopReference> network_loop;
+    Backend* backend = nullptr;
+    AK::Atomic<bool> network_ready { false };
+    auto network = MUST(AluminOS::NativeComponent::start([&]() -> AluminOS::NativeComponent::InitResult {
+        auto service = make<Network>(observed);
+        backend = &service->backend;
+        network_loop = Core::EventLoop::current_weak();
+        network_ready.store(true, AK::MemoryOrder::memory_order_release);
+        return service;
+    }, 2 * MiB));
+    bool network_expired = false;
+    auto network_deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(2), [&] { network_expired = true; });
+    auto network_poll = Core::Timer::create_repeating(AK::Duration::from_milliseconds(1), [] { });
+    network_deadline->start(); network_poll->start();
+    while (!network_ready.load(AK::MemoryOrder::memory_order_acquire) && !network_expired) Core::EventLoop::current().pump();
+    VERIFY(!network_expired);
+    network_deadline->stop(); network_poll->stop();
     WebView::Process::set_native_factory(AluminOS::browser_service_factory(fixture_font_provider(), Core::EventLoop::current_weak(),
         []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return nullptr; },
-        [&](u64) -> NonnullOwnPtr<AluminOS::NativePresentation> { return make<Presentation>(observed); }, &backend));
+        [&](u64) -> NonnullOwnPtr<AluminOS::NativePresentation> { return make<Presentation>(observed); }, backend, network_loop));
     ScopeGuard reset = [] { WebView::Process::set_native_factory({}); };
     auto frontend = MUST(AluminOS::NativeComponent::start([&]() -> AluminOS::NativeComponent::InitResult {
         char name[] = "Ladybird", profile[] = "--profile-path=/native-profile/frontend", no_blocker[] = "--disable-content-blocker";
@@ -134,6 +160,8 @@ uint32_t current_browser_probe()
     while (!frontend->finished() && !expired) Core::EventLoop::current().pump();
     VERIFY(!expired && MUST(frontend->join(AK::Duration::from_seconds(2))) == 0);
     deadline->stop();
-    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window title=verified compositor-pixels=verified resized-pixels=verified shutdown=joined\n");
+    network->request_stop();
+    VERIFY(MUST(network->join(AK::Duration::from_seconds(2))) == 0);
+    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate title=verified compositor-pixels=verified resized-pixels=verified shutdown=joined\n");
     return 0;
 }

@@ -13,7 +13,7 @@ namespace {
 struct State final : AtomicRefCounted<State> {
     Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend;
     NativePresentationFactory create_presentation;
-    NativeHttpBackend* http { nullptr }; // Borrowed, lives on the GPU/network owner.
+    NativeHttpBackend* http { nullptr }; // Borrowed, lives on the selected network owner.
     Atomic<bool> web_active { false };
 };
 struct WebLease {
@@ -39,19 +39,20 @@ private:
 WebView::Process::NativeFactory browser_service_factory(Gfx::SystemFontProvider& fonts,
     NonnullRefPtr<Core::WeakEventLoopReference> gpu_owner,
     Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend, NativePresentationFactory create_presentation,
-    NativeHttpBackend* http)
+    NativeHttpBackend* http, RefPtr<Core::WeakEventLoopReference> http_owner)
 {
     auto state = adopt_ref(*new State);
     state->create_backend = move(create_backend);
     state->create_presentation = move(create_presentation);
     state->http = http;
-    return [&fonts, gpu_owner = move(gpu_owner), state](
+    if (!http_owner) http_owner = gpu_owner;
+    return [&fonts, gpu_owner = move(gpu_owner), http_owner = http_owner.release_nonnull(), state](
         WebView::ProcessType type, Core::ProcessSpawnOptions const& options, IPC::TransportHandle handle)
         -> ErrorOr<NonnullOwnPtr<NativeComponent>> {
         if (type == WebView::ProcessType::RequestServer) {
             if (!state->http) return Error::from_errno(ENOTSUP);
             TRY(validate_request_server_options(options.arguments));
-            return NativeComponent::start_on_loop(gpu_owner, [handle = move(handle), state]() mutable {
+            return NativeComponent::start_on_loop(http_owner, [handle = move(handle), state]() mutable {
                 return create_request_control_service(move(handle), *state->http);
             });
         }

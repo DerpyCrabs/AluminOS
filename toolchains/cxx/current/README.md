@@ -34,6 +34,9 @@ executable location; the deployed entry must supply its actual resources and
 font catalog. Profile persistence, live HTTP navigation and the existing OS shell
 are not yet integrated with this frontend.
 
+The factory also accepts separate network and GPU loops, matching the desktop
+owner layout. HTTP callbacks and backend destruction remain on the selected
+network owner; the frontend fixture loads and resizes with separate owners.
 Multiple hosted components can share the network/GPU loop. Each service captures
 its own exit handler during initialization; stopping RequestServer does not stop
 Compositor or the embedding loop. The lifecycle regression runs two concurrent
@@ -115,8 +118,8 @@ this new ABI is still unverified. The underlying TCP/TLS pause/resume tests are 
 
 Latest complete evidence:
 
-- CPU services/frontend: `target/remote-evidence/spark-2/run.mATaN1Vy/`, invocation
-  `run-1793860989937182253-4131637`: upstream Application/ViewImplementation
+- CPU services/frontend: `target/remote-evidence/spark-2/run.k5oaphQR/`, invocation
+  `run-1793861299585358323-4188133`: upstream Application/ViewImplementation
   initialization, ordinary-mode HTTPS URL navigation through a scripted source
   with a response larger than the retained lease window, title, composed pixels before
   and after resize, and joined shutdown; concurrent hosted services with independent
