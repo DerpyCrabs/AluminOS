@@ -27,6 +27,11 @@ bool sample(void* opaque, aluminos_nvk_video_image const* image) {
             {state.device,image->image,image->memory,image->allocation_size,image->format,image->features,image->usage},released))));
         Media::CodingIndependentCodePoints cicp {Media::ColorPrimaries::BT709,Media::TransferCharacteristics::SRGB,
             Media::MatrixCoefficients::BT601,Media::VideoFullRangeFlag::Studio};
+        // Container and bitstream may both omit CICP. That must still import
+        // through the GPU; a CPU fallback cannot read a native surface.
+        auto untagged = Compositor::sk_image_from_video_surface(*surface,{},state.backend);
+        if (!untagged) {fprintf(stderr,"SKIA untagged NV12 import failed\n");return false;}
+        untagged.reset();
         auto sampled = Compositor::sk_image_from_video_surface(*surface,cicp,state.backend);
         surface = nullptr;
         if (!sampled || released) {fprintf(stderr,"SKIA NV12 import failed released=%u\n",released);return false;}

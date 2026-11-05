@@ -1153,6 +1153,15 @@ pub extern "C" fn aluminos_ux_trace_v1_record(kind:u64,view:u64,operation:u64,de
     }
 }
 
+/// User Timing belongs to the WebContent task, not the shell owner. The
+/// recorder only reads the shared monotonic clock and writes bounded scalars;
+/// it never borrows the browser model or invokes a foreign callback.
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_user_timing_v1_record(view:u64,name_hash:u64) {
+    let owner=SERVICES.get();owner.check();
+    crate::ux_trace::record(owner.host.now_ns(),22,view,name_hash,0);
+}
+
 // Frame watermarks are carried by the compositor callback, never sampled from
 // the current model at presentation time (which could already be newer).
 fn trace_presented(ns:u64,view:u64) {

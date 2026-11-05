@@ -39,6 +39,8 @@ sk_sp<SkImage> sk_image_from_video_surface(Media::VideoSurface const& surface,
     case Media::MatrixCoefficients::BT601: model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601; break;
     case Media::MatrixCoefficients::BT2020NonConstantLuminance: model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020; break;
     case Media::MatrixCoefficients::Identity: model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY; break;
+    // Match Ladybird's software and Vulkan paths for untagged video.
+    case Media::MatrixCoefficients::Unspecified:
     case Media::MatrixCoefficients::BT709: break;
     default: return nullptr;
     }
@@ -59,14 +61,14 @@ sk_sp<SkImage> sk_image_from_video_surface(Media::VideoSurface const& surface,
         location(true), location(false), VK_FILTER_NEAREST, VK_FALSE, {}, features
     };
     auto colors = Gfx::ColorSpace::from_cicp(cicp);
-    if (colors.is_error()) return nullptr;
+    auto color_space = colors.is_error() ? Gfx::ColorSpace {} : colors.release_value();
     auto size = surface.size();
     auto texture = GrBackendTextures::MakeVk(size.width(), size.height(), info);
     // The release callback belongs to Skia's resource lifetime, including GPU
     // work submitted after the last CPU reference to the SkImage is dropped.
     auto* retained = new NonnullRefPtr<AluminOS::NativeVideoSurface const>(lease);
     return SkImages::BorrowTextureFrom(backend.sk_context(), texture, kTopLeft_GrSurfaceOrigin,
-        kRGB_888x_SkColorType, kOpaque_SkAlphaType, Gfx::to_skia_color_space(colors.release_value()),
+        kRGB_888x_SkColorType, kOpaque_SkAlphaType, Gfx::to_skia_color_space(color_space),
         [](void* owner) { delete static_cast<NonnullRefPtr<AluminOS::NativeVideoSurface const>*>(owner); }, retained);
 }
 }

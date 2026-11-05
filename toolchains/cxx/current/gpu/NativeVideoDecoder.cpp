@@ -13,6 +13,7 @@
 #include <LibMediaCodecs/VideoFramePool.h>
 #include <LibMediaCodecs/VideoSurface.h>
 #include <errno.h>
+#include <stdio.h>
 
 namespace AluminOS {
 namespace {
@@ -104,6 +105,7 @@ public:
             m_codec = nullptr;
             m_snapshots = nullptr;
         }));
+        fprintf(stderr, "AluminOS: VIDEO native-decoder closed frames=%zu backend=nvk upload=0\n", m_output_frames);
         active_decoders.fetch_sub(1);
     }
     bool initialize(ReadonlyBytes data)
@@ -188,6 +190,7 @@ private:
         if (!storage) return DecoderError::with_description(DecoderErrorCategory::TryAgain, "Native video output budget is full"sv);
         auto output = adopt_ref(*new VideoFrame(m_pending->timestamp, m_pending->duration, m_size, 8, Subsampling::yuv420(), m_cicp, storage.release_nonnull()));
         m_surface = nullptr; m_pending.clear();
+        ++m_output_frames;
         return output;
     }
     Device m_device;
@@ -196,6 +199,7 @@ private:
     RefPtr<VideoSurface> m_surface;
     AVFrame* m_frame { nullptr };
     int m_end_status { 0 };
+    size_t m_output_frames { 0 };
     Media::FFmpeg::VideoFramesAwaitingOutput m_timing;
     Optional<Media::FFmpeg::VideoFramesAwaitingOutput::Frame> m_pending;
     CodingIndependentCodePoints m_cicp;

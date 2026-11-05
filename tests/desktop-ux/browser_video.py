@@ -1,5 +1,6 @@
 """Real H264 playback: ordinary input, media milestones and final scanout pixels."""
 import json
+import re
 import time
 from browser_animation import navigate
 from scanout_drag import point_events
@@ -9,7 +10,7 @@ NAMES=('ready','playing','progress','ended')
 MARKS={name:name_hash('aluminos.video.'+name) for name in (*NAMES,'error')}
 
 def markers(events,name):
-    return [e for e in events if e['kind']=='user-mark' and e['view']==1 and e['operation']==MARKS[name]]
+    return [e for e in events if e['kind']=='user-mark' and e['operation']==MARKS[name]]
 
 def validate(events):
     if markers(events,'error'):raise ValueError('video element reported an error')
@@ -18,11 +19,12 @@ def validate(events):
         rows=markers(events,name)
         if len(rows)!=1:raise ValueError('missing/duplicate video stage: '+name)
         stages.append(rows[0])
+    if len({e['view'] for e in stages})!=1:raise ValueError('video stages belong to different pages')
     if any(b['sequence']<=a['sequence'] for a,b in zip(stages,stages[1:])):
         raise ValueError('video stages out of order')
-    shown=[e for e in events if stages[1]['sequence']<e['sequence']<stages[-1]['sequence'] and e['view']==1 and e['kind'] in ('presented','content-presented')]
+    shown=[e for e in events if stages[1]['sequence']<e['sequence']<stages[-1]['sequence'] and e['view']==stages[0]['view'] and e['kind'] in ('presented','content-presented')]
     if len(shown)<2:raise ValueError('video playback lacks completed page publications')
-    return dict(stages=list(NAMES),marks=[e['sequence'] for e in stages],publications=len(shown),
+    return dict(page_id=stages[0]['view'],stages=list(NAMES),marks=[e['sequence'] for e in stages],publications=len(shown),
         scope='Real HTML video media events and completed page publications; hardware decode and pixels require separate evidence')
 
 def run(qmp,trace,interaction,directory,deadline):
@@ -40,12 +42,18 @@ def run(qmp,trace,interaction,directory,deadline):
             time.sleep(.025)
     try:
         navigate(qmp,collect,url=URL);wait('ready')
+        page_id=markers(trace.events,'ready')[0]['view']
+        layout=trace.layouts.current
+        if layout is None or page_id not in layout['windows']:
+            raise ValueError('video page lacks presented window geometry')
+        interaction=dict(view=page_id,bounds=layout['windows'][page_id],extent=layout['output'])
         x,y,w,h=interaction['bounds']
         if w<344 or h<316:raise ValueError('browser viewport too small for video fixture')
         send(point_events(x+104,y+36+40,interaction['extent']))
         send([{'type':'btn','data':{'button':'left','down':down}} for down in (True,False)])
         wait('ended');send(point_events(0,0,interaction['extent']));collect()
         result=validate(trace.events)
+        result['interaction']=interaction
         (directory/'browser-video-result.json').write_text(json.dumps(result,indent=2))
         return result
     finally:
@@ -55,11 +63,13 @@ def verify_final_pixels(data,descriptor,interaction):
     if descriptor['format']!='BGRA8' or len(data)!=descriptor['bytes']:
         raise ValueError('invalid video scanout bytes')
     x,y,w,h=interaction['bounds'];width,height=descriptor['width'],descriptor['height']
-    if tuple(interaction['extent'])!=(width,height) or w<344 or h<316 or x<0 or y<0 or x+w>width or y+h>height:
+    if interaction['extent'][0]<width or interaction['extent'][1]<height or w<344 or h<316 or x<0 or y<0 or x+w>width or y+h>height:
         raise ValueError('video viewport outside scanout')
     # Frame 31: phase three rotates the original quadrants. Stay away from
     # chroma boundaries and the moving white square (source y=74..105).
-    colors=((224,208,32),(224,32,32),(32,208,32),(32,32,224))
+    # Independent host FFmpeg decode with scale=in_color_matrix=bt709: the
+    # untagged fixture uses Ladybird's BT.709 fallback, not encoder RGB values.
+    colors=((228,199,24),(239,49,29),(18,179,27),(27,42,230))
     points=[]
     for (dx,dy),rgb in zip(((40,30),(240,30),(40,150),(240,150)),colors):
         px=x+24+dx;py=y+36+80+dy;offset=py*descriptor['pitch']+px*4
@@ -68,3 +78,11 @@ def verify_final_pixels(data,descriptor,interaction):
             raise ValueError('final video quadrant mismatch at '+str((px,py))+': '+str(list(actual)))
         points.append(dict(x=px,y=py,bgra=list(actual)))
     return dict(verified=True,points=points,scope='Final H264 frame quadrants in completed GPU scanout; not physical monitor verification')
+
+
+def validate_hardware(serial):
+    frames=[int(count) for count in re.findall(r'^AluminOS: VIDEO native-decoder closed frames=(\d+) backend=nvk upload=0$',serial,re.M)]
+    if not frames or max(frames)<32:
+        raise ValueError('browser lacks a closed native NVK decoder with all 32 video frames')
+    return dict(backend='nvk',closed_decoder_frames=frames,cpu_uploads=0,
+                scope='Native decoder output and teardown; requires separate media-event and final-pixel validation')

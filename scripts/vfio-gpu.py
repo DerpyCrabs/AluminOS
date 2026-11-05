@@ -1343,7 +1343,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         (directory/'gpu-final-scanout.json').write_text(json.dumps(final,indent=2))
                         if browser_video:
                             from browser_video import verify_final_pixels as verify_video_pixels
-                            pixels=verify_video_pixels(snapshot.read_bytes(),final,drag.summary())
+                            pixels=verify_video_pixels(snapshot.read_bytes(),final,video_result['interaction'])
                             (directory/'browser-video-pixels.json').write_text(json.dumps(pixels,indent=2))
                         if browser_scroll:
                             from browser_scroll import verify_final_pixels
@@ -1393,10 +1393,11 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         raise RuntimeError('Scroll qualification requires completed interaction and final GPU readback')
                     validate_scroll(events)
                 if browser_video:
-                    from browser_video import validate as validate_video
+                    from browser_video import validate as validate_video, validate_hardware
                     if video_result is None or not (directory/'browser-video-pixels.json').is_file():
                         raise RuntimeError('Video qualification requires completed playback and final GPU readback')
                     validate_video(events)
+                    (directory/'browser-video-hardware.json').write_text(json.dumps(validate_hardware(serial),indent=2))
                 interaction=inspect_drag([r for r in events if drag_cutoff is None or r["sequence"]<=drag_cutoff],drag.summary())
                 (directory/'window-drag-result.json').write_text(json.dumps(interaction,indent=2))
                 if browser_animation:
@@ -1512,6 +1513,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         outcome['gpu_presentation_verified'] = native_probe == 'mesa' or gpu_browser
         if gpu_browser:
             outcome['gpu_browser_compositing_verified']=True
+            outcome['browser_video_hardware_verified']=browser_video and (directory/'browser-video-hardware.json').is_file()
             outcome['browser_video_pixels_verified']=browser_video and (directory/'browser-video-pixels.json').is_file()
             outcome['gpu_browser_scroll_verified']=browser_scroll and (directory/'browser-scroll-pixels.json').is_file()
             outcome['gpu_browser_windows_verified']=browser_windows and (directory/'window-lifecycle-result.json').is_file()

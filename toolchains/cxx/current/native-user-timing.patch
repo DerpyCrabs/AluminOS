@@ -1,0 +1,36 @@
+--- a/Libraries/LibWeb/HighResolutionTime/Performance.cpp
++++ b/Libraries/LibWeb/HighResolutionTime/Performance.cpp
+@@ -23,6 +23,13 @@
+ #include <LibWeb/PerformanceTimeline/EntryTypes.h>
+ #include <LibWeb/PerformanceTimeline/EventNames.h>
+ 
++#ifdef AK_OS_ALUMINOS
++#    include <LibWeb/Page/Page.h>
++// Optional observation-only host hook. Component probes need no UX recorder;
++// the desktop supplies a bounded scalar sink valid on WebContent workers.
++extern "C" void aluminos_user_timing_v1_record(u64, u64) __attribute__((weak));
++#endif
++
+ namespace Web::HighResolutionTime {
+ 
+ GC_DEFINE_ALLOCATOR(Performance);
+@@ -111,6 +118,19 @@
+ 
+     // 3. Add entry to the performance entry buffer.
+     window_or_worker().add_performance_entry(entry);
++
++#ifdef AK_OS_ALUMINOS
++    if (auto* window = HTML::window_from_global_object(relevant_global_object()); window && aluminos_user_timing_v1_record) {
++        // Worker-global marks have no window/view identity.
++        auto name = mark_name.to_well_formed_utf8();
++        u64 hash = 14695981039346656037ULL;
++        for (auto byte : name.bytes_as_string_view()) {
++            hash ^= static_cast<u8>(byte);
++            hash *= 1099511628211ULL;
++        }
++        aluminos_user_timing_v1_record(window->associated_document().page().client().id().value(), hash);
++    }
++#endif
+ 
+     // 4. Return entry.
+     return entry;
