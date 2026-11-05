@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "KernelGpuRenderer.h"
 #include "../gpu/NativeGpuRenderer.h"
+#include "../gpu/NativeVideoDecoder.h"
 #include "../runtime/CompositorEventLoop.h"
 #include <AK/Atomic.h>
 #include <stdio.h>
@@ -46,6 +47,7 @@ extern "C" void aluminos_gpu_renderer_start()
         [] { aluminos_gpu_v1_notify(); },
     });
     owner = Core::EventLoop::current_weak();
+    AluminOS::install_native_video_device(context);
     ready.store(true, AK::MemoryOrder::memory_order_release);
     fprintf(stderr,"AluminOS: current-browser GPU owner ready\n");
 }
@@ -60,12 +62,15 @@ extern "C" bool aluminos_gpu_renderer_pump()
 extern "C" void aluminos_gpu_renderer_shutdown()
 {
     VERIFY(renderer);
+    // Joined components may have queued their final cross-owner video releases.
+    renderer->dispatch->pump();
     // The frontend must join its hosted services before native device teardown.
     VERIFY(renderer->output->finish());
     ready.store(false, AK::MemoryOrder::memory_order_release);
     renderer->output.clear();
     renderer->dispatch.clear();
     renderer->backend.clear();
+    AluminOS::remove_native_video_device();
     renderer->loop.clear();
     // The immutable owner handle remains until process teardown; take() then
     // reports a closed loop. Readers never race mutation of this RefPtr.

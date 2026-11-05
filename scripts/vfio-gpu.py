@@ -722,6 +722,12 @@ def validate_skia_video_result(serial):
         raise RuntimeError('Missing bounded native video snapshot lifetime qualification')
     if max(i for i,line in enumerate(lines) if line==snapshots)>lines.index(lifetime) or lines.index(lifetime)>completed[0]:
         raise RuntimeError('Video snapshots did not precede complete lifetime qualification')
+    decoder_sample='AluminOS: SKIA video decode=ladybird-decoder sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
+    decoder='AluminOS: VIDEO decoder=Ladybird-native owner=dispatched frames=9 seek=8 backpressure=verified wake=verified close=retained pool=released'
+    if lines.count(decoder_sample)!=8 or lines.count(decoder)!=1:
+        raise RuntimeError('Missing native Ladybird decoder ownership and backpressure qualification')
+    if max(i for i,line in enumerate(lines) if line==decoder_sample)>lines.index(decoder) or lines.index(decoder)>completed[0]:
+        raise RuntimeError('Native decoder samples did not precede complete qualification')
     return True
 
 

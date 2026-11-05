@@ -11,6 +11,7 @@ extern "C" {
 namespace AluminOS {
 namespace {
 Atomic<u64> next_id { 1 };
+Atomic<size_t> pool_count { 0 };
 template<typename T> T device_proc(aluminos_skia_context const& native, char const* name)
 {
     auto function = reinterpret_cast<T>(native.device_proc(native.device, name));
@@ -65,7 +66,8 @@ struct NativeVideoFramePool::Slot {
     }
 };
 NativeVideoFramePool::NativeVideoFramePool(aluminos_skia_context const& native, NonnullRefPtr<Core::WeakEventLoopReference> loop)
-    : m_native(native), m_loop(move(loop)), m_owner(pthread_self()) { }
+    : m_native(native), m_loop(move(loop)), m_owner(pthread_self()) { pool_count.fetch_add(1); }
+size_t NativeVideoFramePool::live_pools() { return pool_count.load(); }
 void NativeVideoFramePool::assert_owner() const { VERIFY(pthread_equal(pthread_self(), m_owner)); }
 void NativeVideoFramePool::retire_copy(Slot& slot)
 {
@@ -79,6 +81,7 @@ NativeVideoFramePool::~NativeVideoFramePool()
     for (auto& slot : m_slots) { VERIFY(!slot->held); retire_copy(*slot); }
     m_slots.clear();
     if (m_commands) VK(DestroyCommandPool)(m_native.device, m_commands, nullptr);
+    pool_count.fetch_sub(1);
 }
 ErrorOr<NonnullOwnPtr<NativeVideoFramePool::Slot>> NativeVideoFramePool::create_slot(Gfx::IntSize size)
 {
@@ -137,6 +140,13 @@ void NativeVideoFramePool::release(size_t index)
     // copy fence is ready; the next acquire or pool teardown retires it.
     if (slot.source && VK(GetFenceStatus)(m_native.device, slot.fence) == VK_SUCCESS)
         av_frame_free(&slot.source);
+    if (m_available) {
+        // A frame discarded before its copy completes must not signal a free
+        // slot prematurely: the decoder would retry once and then sleep forever.
+        // Presented frames have already completed this copy on the same queue.
+        retire_copy(slot);
+        m_available();
+    }
 }
 ErrorOr<NonnullRefPtr<NativeVideoSurface>> NativeVideoFramePool::snapshot(AVFrame*& frame)
 {

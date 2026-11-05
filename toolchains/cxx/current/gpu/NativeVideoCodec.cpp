@@ -96,16 +96,22 @@ ErrorOr<NonnullOwnPtr<NativeVideoCodec>> NativeVideoCodec::create(aluminos_skia_
     if(result<0){fprintf(stderr,"Native FFmpeg codec open=%d\n",result);return Error::from_string_literal("FFmpeg H264 initialization failed");}
     return owner;
 }
-int NativeVideoCodec::send(ReadonlyBytes bytes,int64_t timestamp)
+int NativeVideoCodec::send(ReadonlyBytes bytes,int64_t timestamp,ReadonlyBytes new_configuration)
 {
     assert_owner();
-    if(bytes.is_empty() || bytes.size()>INT_MAX)return AVERROR(EINVAL);
+    if(bytes.is_empty() || bytes.size()>INT_MAX || new_configuration.size()>INT_MAX-AV_INPUT_BUFFER_PADDING_SIZE)return AVERROR(EINVAL);
     AVPacket* packet=av_packet_alloc();if(!packet)return AVERROR(ENOMEM);
     ScopeGuard free=[&]{av_packet_free(&packet);};
     int result=av_new_packet(packet,bytes.size());if(result<0)return result;
     memcpy(packet->data,bytes.data(),bytes.size());packet->pts=timestamp;
+    if(!new_configuration.is_empty()) {
+        auto* side=av_packet_new_side_data(packet,AV_PKT_DATA_NEW_EXTRADATA,new_configuration.size());
+        if(!side)return AVERROR(ENOMEM);
+        memcpy(side,new_configuration.data(),new_configuration.size());
+    }
     return avcodec_send_packet(m_codec,packet);
 }
 int NativeVideoCodec::end(){assert_owner();return avcodec_send_packet(m_codec,nullptr);}
+void NativeVideoCodec::flush(){assert_owner();avcodec_flush_buffers(m_codec);}
 int NativeVideoCodec::receive(AVFrame* frame){assert_owner();return avcodec_receive_frame(m_codec,frame);}
 }

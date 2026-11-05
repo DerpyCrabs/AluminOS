@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "MediaService.h"
+#include "../gpu/NativeVideoDecoder.h"
 #include <LibMedia/DecoderRegistrations.h>
 #include <MediaServer/ConnectionFromClient.h>
 #include <pthread.h>
@@ -11,7 +12,7 @@ namespace {
 pthread_once_t codecs_once = PTHREAD_ONCE_INIT;
 void install_codecs()
 {
-    Media::install_video_decoders({ Media::ffmpeg_video_decoders() });
+    Media::install_video_decoders({ native_video_decoders(), Media::ffmpeg_video_decoders() });
     Media::install_audio_decoders({ Media::audio_decoders() });
 }
 class MediaService final : public ComponentService {

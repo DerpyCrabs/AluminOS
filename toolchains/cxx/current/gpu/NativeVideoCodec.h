@@ -21,8 +21,9 @@ public:
     AK_ALLOC_WITH_KMALLOC;
     static ErrorOr<NonnullOwnPtr<NativeVideoCodec>> create(aluminos_skia_context const&, ReadonlyBytes initialization = {});
     ~NativeVideoCodec();
-    int send(ReadonlyBytes, int64_t timestamp);
+    int send(ReadonlyBytes, int64_t timestamp, ReadonlyBytes new_configuration = {});
     int end();
+    void flush();
     int receive(AVFrame*);
 private:
     NativeVideoCodec();

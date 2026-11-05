@@ -89,7 +89,9 @@ class AssignmentTests(unittest.TestCase):
     def video_snapshot_markers():
         sample='AluminOS: SKIA video decode=ffmpeg-snapshot sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
         lifetime='AluminOS: SKIA video snapshots=8 bounded=1 decoder-close=survived reuse=1 cross-thread-release=1 cpu-upload=0 copy-submit-wait=0'
-        return '\n'.join([sample]*8+[lifetime])
+        decoder_sample=sample.replace('decode=ffmpeg-snapshot ', 'decode=ladybird-decoder ')
+        decoder='AluminOS: VIDEO decoder=Ladybird-native owner=dispatched frames=9 seek=8 backpressure=verified wake=verified close=retained pool=released'
+        return '\n'.join([sample]*8+[lifetime]+[decoder_sample]*8+[decoder])
 
     def test_video_sampling_requires_pixels_lease_and_finished_skia(self):
         marker='AluminOS: SKIA video decode=nvdec sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
@@ -103,7 +105,9 @@ class AssignmentTests(unittest.TestCase):
                     marker.replace('lease=released','lease=pending')+'\n'+finished,
                     marker.replace('reuse=1','reuse=0')+'\n'+finished,
                     marker.replace('cross-thread-release=1','cross-thread-release=0')+'\n'+finished,
-                    marker.replace('decode=ffmpeg-snapshot','decode=omitted',1)+'\n'+finished):
+                    marker.replace('decode=ffmpeg-snapshot','decode=omitted',1)+'\n'+finished,
+                    marker.replace('backpressure=verified','backpressure=missing')+'\n'+finished,
+                    marker.replace('decode=ladybird-decoder','decode=missing',1)+'\n'+finished):
             with self.assertRaises(RuntimeError): v.validate_skia_video_result(bad)
 
     def test_skia_requires_unique_render_and_reclamation_receipt(self):

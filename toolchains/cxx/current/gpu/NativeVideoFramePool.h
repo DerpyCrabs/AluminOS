@@ -3,6 +3,7 @@
 #include "skia_native_context.h"
 #include <AluminOSNativeRuntime/NativeVideoSurface.h>
 #include <AK/AtomicRefCounted.h>
+#include <AK/Function.h>
 #include <AK/OwnPtr.h>
 #include <AK/Vector.h>
 #include <LibCore/EventLoop.h>
@@ -20,6 +21,8 @@ public:
     // On success consumes frame. EAGAIN means all bounded slots are in use.
     ErrorOr<NonnullRefPtr<NativeVideoSurface>> snapshot(AVFrame*&);
     void release(size_t);
+    void set_slot_freed_callback(Function<void()> callback) { assert_owner(); m_available = move(callback); }
+    static size_t live_pools();
 private:
     struct Slot;
     void assert_owner() const;
@@ -30,5 +33,6 @@ private:
     pthread_t m_owner;
     VkCommandPool m_commands { VK_NULL_HANDLE };
     Vector<NonnullOwnPtr<Slot>> m_slots;
+    Function<void()> m_available;
 };
 }
