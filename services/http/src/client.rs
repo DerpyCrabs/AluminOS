@@ -149,6 +149,7 @@ struct Session {
     endpoint: Option<Endpoint>,
     replayable: bool,
     response_started: bool,
+    response_paused: bool,
     retried: bool,
 }
 /// IDs are scoped to this owner and never reused, including after shutdown.
@@ -280,6 +281,7 @@ impl Manager {
             endpoint: Some(route.endpoint),
             replayable,
             response_started: false,
+            response_paused: false,
             retried: false,
         };
         if wait { self.queued.push_back(Queued { session, target: QueuedTarget::Fixed(route.endpoint) }); }
@@ -464,6 +466,7 @@ impl Manager {
             endpoint: None,
             replayable,
             response_started: false,
+            response_paused: false,
             retried: false,
         };
         if wait {
@@ -503,6 +506,21 @@ impl Manager {
             .map_err(|_| Error::Capacity)?;
         self.queued.try_reserve(1).map_err(|_| Error::Capacity)?;
         Ok(deadline)
+    }
+    /// Suspend response/TLS reads while preserving TCP maintenance and queued
+    /// ciphertext writes. The bounded TCP receive window backpressures the peer;
+    /// no decoded body is accumulated by polling a paused session. Existing
+    /// finite deadlines still apply. Returns false after terminal retirement.
+    pub fn set_response_paused(&mut self, id: RequestId, paused: bool) -> bool {
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
+            session.response_paused = paused;
+            return true;
+        }
+        if let Some(queued) = self.queued.iter_mut().find(|q| q.session.id == id) {
+            queued.session.response_paused = paused;
+            return true;
+        }
+        false
     }
     pub fn cancel(&mut self, id: RequestId) -> Option<Event> {
         if let Some(index) = self.sessions.iter().position(|s| s.id == id) {
@@ -722,6 +740,7 @@ impl Session {
         if tcp == TcpState::Connecting || !self.pending.chunks.is_empty() {
             return Ok(Vec::new());
         }
+        if self.response_paused { return Ok(Vec::new()); }
         let bytes = match network.receive(connection).map_err(Error::Network)? {
             Received::Bytes(bytes) => bytes,
             Received::Pending => Vec::new(),

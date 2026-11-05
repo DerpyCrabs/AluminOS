@@ -243,20 +243,40 @@ fn exchange_with_cancel(response: &[u8], request_body: Vec<u8>, wrong_name: bool
 }
 fn exchange_with_tls_corruption(response: &[u8], request_body: Vec<u8>, wrong_name: bool,
     cancel_mid_request: bool, corrupt_close: bool, corrupt_body: bool) -> (Vec<Event>, Vec<u8>, Manager) {
+    exchange_with_response_pause(response, request_body, wrong_name, cancel_mid_request, corrupt_close, corrupt_body, false)
+}
+fn exchange_with_response_pause(response: &[u8], request_body: Vec<u8>, wrong_name: bool,
+    cancel_mid_request: bool, corrupt_close: bool, corrupt_body: bool, pause_response: bool) -> (Vec<Event>, Vec<u8>, Manager) {
     let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
     let (root, mut tls) = fixture(); let mut m = Manager::new_bounded(network);
     let mut req = request(); req.method = b"POST".to_vec(); req.body = request_body.clone();
     req.headers.push(aluminos_http::Header::new(b"X-Owned", b"yes"));
     let mut r = route(); if wrong_name { r.server_name = "wrong.test".into(); r.authority = b"wrong.test".to_vec(); }
     let id = m.start(r, req, vec![root], &CLOCK, &RUNTIME, limits(), 0).unwrap();
-    let mut encrypted_received = 0; let mut received = Vec::new(); let mut pending = VecDeque::new(); let mut sent_response = false; let mut events = Vec::new(); let mut mutated = false;
+    let mut encrypted_received = 0; let mut received = Vec::new(); let mut pending = VecDeque::new(); let mut sent_response = false; let mut events = Vec::new(); let mut mutated = false; let mut response_offset = 0;
+    let mut paused_at = None;
+    let mut resumed = false;
     for t in 0..10_000 {
         // Delay NIC and peer reads after handshake, exercising retained ciphertext
         // across driver and TCP backpressure with a multi-record request body.
         wire.busy = (10..30).contains(&t) || (70..130).contains(&t);
-        events.extend(m.poll(&mut wire, t));
+        if paused_at.is_some_and(|start| t == start + 100) {
+            assert!(m.set_response_paused(id, false)); resumed = true;
+        }
+        let batch = m.poll(&mut wire, t);
+        if paused_at.is_some_and(|start| t > start && t < start + 100) {
+            assert!(batch.iter().all(|e| !matches!(e, Event::Body { .. } | Event::Finish { .. })), "paused response advanced");
+        }
+        if pause_response && paused_at.is_none() && batch.iter().any(|e| matches!(e, Event::Body { .. })) {
+            assert!(!batch.iter().any(|e| matches!(e, Event::Finish { .. })));
+            assert!(m.set_response_paused(id, true)); paused_at = Some(t);
+        }
+        events.extend(batch);
         iface.poll(Instant::from_millis(t as i64), &mut peer, &mut sockets);
         let socket = sockets.get_mut::<tcp::Socket>(handle);
+        if paused_at.is_some_and(|start| t == start + 99) {
+            assert!(socket.send_queue() > 0 || !pending.is_empty(), "paused TCP receiver did not backpressure its peer");
+        }
         if !(40..200).contains(&t) && socket.can_recv() {
             let bytes = socket.recv(|b| (b.len(), b.to_vec())).unwrap();
             encrypted_received += bytes.len();
@@ -275,7 +295,8 @@ fn exchange_with_tls_corruption(response: &[u8], request_body: Vec<u8>, wrong_na
             break;
         }
         if !sent_response && received.windows(4).position(|p| p == b"\r\n\r\n").is_some_and(|i| received.len() == i + 4 + request_body.len()) {
-            tls.writer().write_all(response).unwrap(); tls.send_close_notify(); sent_response = true;
+            response_offset += tls.writer().write(&response[response_offset..]).unwrap();
+            if response_offset == response.len() { tls.send_close_notify(); sent_response = true; }
         }
         if tls.wants_write() {
             let mut bytes = Vec::new(); tls.write_tls(&mut bytes).unwrap();
@@ -293,6 +314,8 @@ fn exchange_with_tls_corruption(response: &[u8], request_body: Vec<u8>, wrong_na
     }
     assert_eq!(events.iter().filter(|e| matches!(e, Event::Finish { id: got, .. } if *got == id)).count(), 1, "events={events:?} received={} pending={} sent_response={} tcp={:?} encrypted_received={} handshake={} rx={} tx={}", received.len(), pending.len(), sent_response, sockets.get::<tcp::Socket>(handle).state(), encrypted_received, tls.is_handshaking(), sockets.get::<tcp::Socket>(handle).recv_queue(), sockets.get::<tcp::Socket>(handle).send_queue());
     assert_eq!(m.active(), 0); assert!(m.cancel(id).is_none()); assert!(m.poll(&mut wire, 10_001).is_empty());
+    if pause_response { assert!(paused_at.is_some() && resumed); }
+    assert!(!m.set_response_paused(id, true));
     (events, received, m)
 }
 #[test]
@@ -486,4 +509,44 @@ fn unbounded_request_keeps_actual_chunked_tls_stream_across_long_idle_and_cancel
     assert_eq!(idle,32,"actual authenticated streaming response stayed open across a long idle");
     assert_eq!(manager.cancel(id),Some(Event::Finish{id,result:Err(aluminos_http::client::Error::Cancelled)}));
     assert!(manager.cancel(id).is_none());assert_eq!(manager.active(),0);
+}
+
+#[test]
+fn real_tls_response_pause_keeps_body_bounded_and_resumes_without_loss() {
+    let body: Vec<_> = (0..96_000).map(|i| (i % 251) as u8).collect();
+    let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+    response.extend_from_slice(&body);
+    let (events, _, _) = exchange_with_response_pause(&response, Vec::new(), false, false, false, false, true);
+    let delivered: Vec<_> = events.iter().filter_map(|event| match event { Event::Body { bytes, .. } => Some(bytes.as_slice()), _ => None }).flatten().copied().collect();
+    assert_eq!(delivered, body);
+    assert!(events.iter().any(|event| matches!(event, Event::Finish { result: Ok(()), .. })));
+}
+
+#[test]
+fn paused_request_can_be_cancelled_before_response() {
+    let (network, ..) = setup(); let (root, _) = fixture(); let mut manager = Manager::new_bounded(network);
+    let id = manager.start(route(), request(), vec![root], &CLOCK, &RUNTIME, limits(), 0).unwrap();
+    assert!(manager.set_response_paused(id, true));
+    assert!(matches!(manager.cancel(id), Some(Event::Finish { .. })));
+    assert!(!manager.set_response_paused(id, false));
+    assert_eq!(manager.active(), 0);
+}
+
+#[test]
+fn paused_request_still_obeys_explicit_deadline_and_queued_cancellation() {
+    let (network, mut wire, ..) = setup(); let (root, _) = fixture(); let mut manager = Manager::new_bounded(network);
+    let mut cap = limits(); cap.timeout_ms = 10;
+    let id = manager.start(route(), request(), vec![root], &CLOCK, &RUNTIME, cap, 0).unwrap();
+    assert!(manager.set_response_paused(id, true));
+    assert_eq!(manager.poll(&mut wire, 10), vec![Event::Finish { id, result: Err(aluminos_http::client::Error::Timeout) }]);
+    assert!(!manager.set_response_paused(id, false));
+
+    let (network, ..) = setup(); let (root, _) = fixture(); let mut manager = Manager::new_bounded(network);
+    let mut ids = Vec::new();
+    for _ in 0..8 { ids.push(manager.start_queued(route(), request(), vec![root.clone()], &CLOCK, &RUNTIME, limits(), 0).unwrap()); }
+    let queued = *ids.last().unwrap();
+    assert!(manager.set_response_paused(queued, true));
+    assert!(matches!(manager.cancel(queued), Some(Event::Finish { id, .. }) if id == queued));
+    assert!(!manager.set_response_paused(queued, false));
+    assert_eq!(manager.shutdown().len(), 7);
 }
