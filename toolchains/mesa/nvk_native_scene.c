@@ -142,13 +142,14 @@ VkResult aluminos_nvk_scene_create(void *borrowed, const struct aluminos_nvk_mem
       { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &priority },
       { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = video_family, .queueCount = 1, .pQueuePriorities = &priority }};
    VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES,.samplerYcbcrConversion=VK_TRUE};
-   VkPhysicalDeviceSynchronization2Features sync={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,.synchronization2=VK_TRUE,.pNext=&ycbcr};
+   VkPhysicalDeviceTimelineSemaphoreFeatures timeline={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,.timelineSemaphore=VK_TRUE,.pNext=&ycbcr};
+   VkPhysicalDeviceSynchronization2Features sync={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,.synchronization2=VK_TRUE,.pNext=&timeline};
    const char *video_extensions[]={VK_KHR_VIDEO_QUEUE_EXTENSION_NAME,VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
-      VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME,VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME};
+      VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME,VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME,VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME};
    VkDeviceCreateInfo device = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext=video_family==UINT32_MAX?(void*)&ycbcr:(void*)&sync,
       .queueCreateInfoCount = video_family==UINT32_MAX?1:2, .pQueueCreateInfos = queues,
-      .enabledExtensionCount=video_family==UINT32_MAX?0:4,.ppEnabledExtensionNames=video_extensions };
+      .enabledExtensionCount=video_family==UINT32_MAX?0:5,.ppEnabledExtensionNames=video_extensions };
    CHECK(nvk_CreateDevice(physical, &device, NULL, &s->device));
    VK(s)->GetDeviceQueue(s->device, 0, 0, &s->queue);
    struct aluminos_nvk_scanout_info mode;

@@ -77,7 +77,7 @@ def adapt(name, text):
             disabled = ('KHR_external_fence_fd', 'KHR_external_memory_fd', 'KHR_external_semaphore_fd',
                         'EXT_external_memory_dma_buf', 'EXT_image_drm_format_modifier',
                         'EXT_physical_device_drm', 'NVX_binary_import', 'NVX_image_view_handle',
-                        'KHR_timeline_semaphore', 'KHR_calibrated_timestamps', 'EXT_calibrated_timestamps')
+                        'KHR_calibrated_timestamps', 'EXT_calibrated_timestamps')
             text = replace_once(text, marker, ''.join('   supported_extensions.' + n + ' = false;\n'
                                                      for n in disabled) + '\n' + marker)
             text = replace_once(text, '      if (pdev->info.cls_eng3d >= MAXWELL_A) {',
@@ -87,7 +87,7 @@ def adapt(name, text):
                             'sparseResidencyImage2D', 'sparseResidencyImage3D'):
                 text = replace_once(text, '.' + feature + ' = info->cls_eng3d >= MAXWELL_B,',
                                     '.' + feature + ' = false,')
-            for feature in ('sparseImageFloat32Atomics', 'sparseImageFloat32AtomicAdd', 'timelineSemaphore',
+            for feature in ('sparseImageFloat32Atomics', 'sparseImageFloat32AtomicAdd',
                             'bufferDeviceAddressCaptureReplay', 'bufferDeviceAddressCaptureReplayEXT'):
                 text = replace_once(text, '.' + feature + ' = true,', '.' + feature + ' = false,')
             text = replace_once(text, '.sparseImageInt64Atomics = info->cls_eng3d >= MAXWELL_A,',
