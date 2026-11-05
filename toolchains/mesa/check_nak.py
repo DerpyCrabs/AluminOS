@@ -31,12 +31,12 @@ def adapt_nak(source, name):
         end = source.index('pub trait GetDebugFlags', start)
         source = source[:start] + source[end:]
         start = source.index('pub static DEBUG:')
-        end = source.index('#[no_mangle]', start)
+        end = source.index('#[unsafe(no_mangle)]', start)
         source = source[:start] + '''pub static DEBUG: crate::runtime::DebugFlags = crate::runtime::DebugFlags::new();
 impl GetDebugFlags for crate::runtime::DebugFlags {
     fn debug_flags(&self) -> u32 { self.get() }
 }
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn aluminos_nak_configure_debug(flags: u32) -> bool { DEBUG.configure(flags) }
 
 ''' + source[end:]
@@ -142,9 +142,12 @@ def run(work, export_store=False):
         subprocess.run(['rustc', '--edition=2021', '--crate-name=' + name, '--crate-type=rlib',
                         str(source_file), '-O', '-o', str(dest), *extra], check=True)
         dependencies[name] = str(dest)
-    path = work / 'host-source/src/nouveau/rust/bitview/lib.rs'
-    (out / 'bitview.rs').write_text('#![no_std]\n' + adapt_nak(path.read_text(), 'bitview'))
-    rust_library('bitview', out / 'bitview.rs')
+    util = out / 'mesa_util'
+    util.mkdir(exist_ok=True)
+    for path in (work / 'host-source/src/util/rust').glob('*.rs'):
+        text = adapt_nak(path.read_text(), 'mesa_util')
+        (util / path.name).write_text(('#![no_std]\n' if path.name == 'lib.rs' else '') + text)
+    rust_library('mesa_util', util / 'lib.rs')
     latencies = build / 'src/nouveau/compiler/latencies'
     lat_out = out / 'latencies'
     lat_out.mkdir(exist_ok=True)

@@ -1,8 +1,9 @@
 {
   "mesa": {
-    "version": "26.2.6",
-    "url": "https://archive.mesa3d.org/mesa-26.2.6.tar.xz",
-    "sha256": "b9436b3e1a8be76fbd4823dc884f90596ab7c6ac5e1867a305e66ffccfb31a92"
+    "version": "27.0.0-devel",
+    "revision": "b492b11ecf5a72aa74f818b45c4930cd334474d8",
+    "url": "https://gitlab.freedesktop.org/mesa/mesa/-/archive/b492b11ecf5a72aa74f818b45c4930cd334474d8/mesa-b492b11ecf5a72aa74f818b45c4930cd334474d8.tar.gz",
+    "sha256": "3a18acc36d914ff447ffb284e73c229668401e46102dd38158096ea18c98b1dd"
   },
   "hashbrown": {
     "version": "0.15.5",

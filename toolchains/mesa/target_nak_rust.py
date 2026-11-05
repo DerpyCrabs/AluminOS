@@ -77,10 +77,12 @@ def run(work, env):
     header_dir = out / 'nvidia_headers'
     generate_headers(source, header_dir, env)
     manifest(header_dir, 'nvidia_headers')
-    bitview = out / 'bitview'
-    manifest(bitview, 'bitview')
-    write_changed(bitview / 'lib.rs', ('#![no_std]\n' + adapt_nak(
-        (source / 'src/nouveau/rust/bitview/lib.rs').read_text(), 'bitview')).encode())
+    util = out / 'mesa_util'
+    manifest(util, 'mesa_util')
+    for path in (source / 'src/util/rust').glob('*.rs'):
+        text = adapt_nak(path.read_text(), 'mesa_util')
+        if path.name == 'lib.rs': text = '#![no_std]\n' + text
+        write_changed(util / path.name, text.encode())
     latency = out / 'nak_latencies'
     manifest(latency, 'nak_latencies')
     lat_src = source / 'src/nouveau/compiler/latencies'
@@ -122,7 +124,7 @@ nak_bindings = {{ package = "aluminos-nak-bindings", path = {str(work / 'target-
 hashbrown = {{ path = {str(hashbrown)!r}, default-features = false }}
 rustc_hash = {{ package = "aluminos-rustc-hash", path = "rustc_hash" }}
 '''
-    for name in ('bitview', 'nvidia_headers', 'nak_latencies', 'nak_ir_proc'):
+    for name in ('mesa_util', 'nvidia_headers', 'nak_latencies', 'nak_ir_proc'):
         deps += f'{name} = {{ path = "{name}" }}\n'
     manifest(out, 'aluminos-nak', deps, suffix='\n[workspace]\n[profile.release]\nopt-level = 3\npanic = "unwind"\n')
     target = Path(__file__).resolve().parents[2] / 'arch/x86_64/x86_64-unknown-none.json'

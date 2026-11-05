@@ -12,12 +12,17 @@ import tarfile
 import tempfile
 
 
+def archive_root(pin: dict) -> str:
+    root = 'mesa-' + pin.get('revision', pin['version'])
+    if '/' in root or '\\' in root or root in ('.', '..'):
+        raise ValueError('invalid source revision/version')
+    return root
+
+
 def prepare(archive: Path, destination: Path, pin: dict) -> None:
     if destination.exists():
         raise ValueError(f'destination already exists: {destination}')
-    root = 'mesa-' + pin['version']
-    if '/' in root or '\\' in root or root in ('.', '..'):
-        raise ValueError('invalid source version')
+    root = archive_root(pin)
     # Keep the verified descriptor open through extraction (no path reopen).
     with archive.open('rb') as stream:
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()

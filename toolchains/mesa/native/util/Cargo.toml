@@ -1,5 +1,5 @@
 [package]
-name = "aluminos-mesa-native-bitview"
+name = "aluminos-mesa-native-util"
 version = "0.0.0"
 edition = "2021"
 build = "build.rs"

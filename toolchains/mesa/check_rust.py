@@ -13,15 +13,16 @@ import subprocess
 import sys
 import tarfile
 import urllib.request
+from prepare import archive_root
 
 MODULES = {
     **{name: f'src/compiler/rust/{name}.rs' for name in (
         'as_slice', 'bitset', 'depth_first_search', 'lower_bounded', 'smallvec', 'vec_pair',
         'cfg', 'dataflow', 'enum_as_u8')},
-    'union_find': 'src/nouveau/compiler/nak/union_find.rs',
-    'bitview': 'src/nouveau/rust/bitview/lib.rs',
+    'union_find': 'src/compiler/rust/union_find.rs',
+    'bitview': 'src/util/rust/bitview.rs',
 }
-CORE = ('cmp', 'fmt', 'hash', 'iter', 'marker', 'mem', 'num', 'ops', 'ptr', 'slice')
+CORE = ('array', 'cmp', 'fmt', 'hash', 'iter', 'marker', 'mem', 'num', 'ops', 'ptr', 'slice')
 
 
 def adapt(source):
@@ -31,6 +32,7 @@ def adapt(source):
     # Production is still checked independently for any remaining std service.
     source, marker, tests = source.partition('#[cfg(test)]\nmod tests')
     source = source.replace('std::collections::HashMap', 'hashbrown::HashMap')
+    source = source.replace('std::collections::{hash_map, HashMap}', 'hashbrown::{hash_map, HashMap}')
     source = source.replace('std::collections::VecDeque', 'alloc::collections::VecDeque')
     source = re.sub(r'\bstd::(' + '|'.join(CORE) + r')\b', r'core::\1', source)
     source = source.replace('std::vec::', 'alloc::vec::')
@@ -45,7 +47,8 @@ def adapt(source):
 
 
 def cached_archive(work, name, pin):
-    archive = work / (name + '-' + pin['version'] + ('.tar.xz' if name == 'mesa' else '.crate'))
+    suffix = '.tar.gz' if pin['url'].endswith('.tar.gz') else ('.tar.xz' if name == 'mesa' else '.crate')
+    archive = work / (name + '-' + pin.get('revision', pin['version']) + suffix)
     if not archive.exists():
         temporary = archive.with_suffix('.download')
         print(f'Fetching pinned source: {pin["url"]}', flush=True)
@@ -83,7 +86,7 @@ def run(work):
             raise ValueError('cached source SHA256 mismatch')
         stream.seek(0)
         with tarfile.open(fileobj=stream, mode='r:*') as tar:
-            prefix = 'mesa-' + pin['version'] + '/'
+            prefix = archive_root(pin) + '/'
             manifest = {}
             for name, relative in MODULES.items():
                 raw = tar.extractfile(prefix + relative).read()

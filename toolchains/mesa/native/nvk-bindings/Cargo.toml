@@ -1,0 +1,8 @@
+[package]
+name = "aluminos-mesa-native-nvk-bindings"
+version = "0.0.0"
+edition = "2021"
+build = "build.rs"
+[lib]
+path = "lib.rs"
+[dependencies]

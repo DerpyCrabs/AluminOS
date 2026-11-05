@@ -196,10 +196,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aluminos-mesa-native-bitview"
-version = "0.0.0"
-
-[[package]]
 name = "aluminos-mesa-native-compiler"
 version = "0.0.0"
 dependencies = [
@@ -248,12 +244,13 @@ name = "aluminos-mesa-native-nak"
 version = "0.0.0"
 dependencies = [
  "aluminos-mesa-native-bindings",
- "aluminos-mesa-native-bitview",
  "aluminos-mesa-native-compiler",
  "aluminos-mesa-native-hash",
  "aluminos-mesa-native-headers",
  "aluminos-mesa-native-ir-proc",
  "aluminos-mesa-native-latencies",
+ "aluminos-mesa-native-nvk",
+ "aluminos-mesa-native-util",
  "hashbrown",
  "paste",
 ]
@@ -262,14 +259,40 @@ dependencies = [
 name = "aluminos-mesa-native-nil"
 version = "0.0.0"
 dependencies = [
- "aluminos-mesa-native-bitview",
  "aluminos-mesa-native-headers",
  "aluminos-mesa-native-nil-bindings",
+ "aluminos-mesa-native-util",
  "paste",
 ]
 
 [[package]]
 name = "aluminos-mesa-native-nil-bindings"
+version = "0.0.0"
+
+[[package]]
+name = "aluminos-mesa-native-nvk"
+version = "0.0.0"
+dependencies = [
+ "aluminos-mesa-native-hash",
+ "aluminos-mesa-native-headers",
+ "aluminos-mesa-native-nvk-bindings",
+ "aluminos-mesa-native-push",
+ "paste",
+]
+
+[[package]]
+name = "aluminos-mesa-native-nvk-bindings"
+version = "0.0.0"
+
+[[package]]
+name = "aluminos-mesa-native-push"
+version = "0.0.0"
+dependencies = [
+ "aluminos-mesa-native-headers",
+]
+
+[[package]]
+name = "aluminos-mesa-native-util"
 version = "0.0.0"
 
 [[package]]

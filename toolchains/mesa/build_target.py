@@ -12,7 +12,7 @@ import sys
 import subprocess
 
 from check_rust import cached_archive
-from prepare import prepare
+from prepare import prepare, archive_root
 from target_bindings import run as build_bindings
 from target_nak_c import run as build_nak_c, write_changed
 from target_nak_bindings import run as build_nak_bindings
@@ -60,12 +60,12 @@ def run(work, sdk):
             raise ValueError('cached Mesa archive hash mismatch')
         stream.seek(0)
         with tarfile.open(fileobj=stream, mode='r:*') as tar:
-            meson = tar.extractfile('mesa-' + pin['version'] + '/meson.build').read().decode()
-            image_sources = {n: tar.extractfile('mesa-' + pin['version'] + '/src/vulkan/runtime/' + n).read().decode()
+            meson = tar.extractfile(archive_root(pin) + '/meson.build').read().decode()
+            image_sources = {n: tar.extractfile(archive_root(pin) + '/src/vulkan/runtime/' + n).read().decode()
                              for n in ('vk_image.c', 'vk_image.h')}
-            fourcc = tar.extractfile('mesa-' + pin['version'] + '/include/drm-uapi/drm_fourcc.h').read().decode()
-            log = tar.extractfile('mesa-' + pin['version'] + '/src/util/log.c').read().decode()
-            native_sources = {name: tar.extractfile('mesa-' + pin['version'] + '/src/util/' + name).read().decode()
+            fourcc = tar.extractfile(archive_root(pin) + '/include/drm-uapi/drm_fourcc.h').read().decode()
+            log = tar.extractfile(archive_root(pin) + '/src/util/log.c').read().decode()
+            native_sources = {name: tar.extractfile(archive_root(pin) + '/src/util/' + name).read().decode()
                               for name in ('os_time.c', 'os_misc.c')}
     for name, text in image_sources.items():
         text = text.replace('#if DETECT_OS_LINUX || DETECT_OS_BSD',
@@ -107,12 +107,11 @@ def run(work, sdk):
     sysroot = sdk / 'sysroots/x86_64'
     env = {k: v for k, v in os.environ.items() if k not in (
         'CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'CFLAGS',
-        'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS', 'CMAKE_PREFIX_PATH')}
+        'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS', 'CMAKE_PREFIX_PATH', 'PYTHONPATH')}
     env.update(ALUMINOS_LLVM=str(llvm),
-               PATH=':'.join(str(path) for path in (sdk / 'host-browser/bin', sdk / 'link-driver',
-                                                 sdk / 'host/python/bin', llvm)) + ':' + os.environ['PATH'],
+               PATH=':'.join(str(path) for path in (work / 'host-python/bin', sdk / 'host-browser/bin',
+                                                 sdk / 'link-driver', llvm)) + ':' + os.environ['PATH'],
                LD_LIBRARY_PATH=str(sdk / 'host/usr/lib/aarch64-linux-gnu'),
-               PYTHONPATH=str(sdk / 'host/python'),
                PKG_CONFIG_SYSROOT_DIR=str(sysroot), PKG_CONFIG_PATH='',
                PKG_CONFIG_LIBDIR=str(sysroot / 'usr/lib/pkgconfig') + ':' + str(sysroot / 'usr/share/pkgconfig'))
     resource = subprocess.check_output([str(llvm / 'clang'), '-print-resource-dir'], env=env, text=True).strip()
@@ -165,7 +164,7 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
                         '-Dgles2=disabled', '-Dgbm=disabled', '-Dbuild-tests=false',
                         '-Dmesa-clc=auto', '-Dllvm=disabled', '-Dshader-cache=disabled'], env=env, check=True)
     subprocess.run(['python3', '-m', 'mesonbuild.mesonmain', 'configure', str(build),
-                    '-Dxmlconfig=disabled'], env=env, check=True)
+                    '-Dxmlconfig=disabled', '-Dvideo-codecs=h264dec'], env=env, check=True)
     subprocess.run(['ninja', '-C', str(build), '-j4', 'src/compiler/nir/libnir.a',
                     'src/compiler/spirv/libvtn.a', 'src/util/libxmlconfig.a', 'src/util/blake3/libblake3.a',
                     'src/compiler/libcompiler.a', 'src/util/libmesa_util.a',

@@ -10,6 +10,7 @@ import subprocess
 
 from target_bindings import target_command, meson_strings
 from target_nak_c import write_changed, ninja_path
+from target_nvk_rust import generate_header, generate_bindings
 
 
 def replace_once(text, old, new):
@@ -57,10 +58,6 @@ def adapt(name, text):
         text = text[:start] + text[end:]
         text = replace_once(text, '         if (result == VK_SUCCESS)\n            mem->map = map;',
                             '         if (result == VK_SUCCESS)\n            mem->map = map;\n         else\n            mem->map_cnt--;')
-        # alloc_mem has already published the object in dev->mems. Unwind
-        # through the common reference path so lookup cannot retain freed data.
-        text = replace_once(text, '      mem->ops->free(mem);\n      return result;',
-                            '      nvkmd_mem_unref(mem);\n      return result;')
     elif name in ('nvk_physical_device.c', 'nvk_physical_device.h'):
         text = replace_once(text, 'nvk_create_drm_physical_device(', 'nvk_create_native_physical_device(')
         text = replace_once(text, 'struct _drmDevice *drm_device,', 'struct nvkmd_pdev *nvkmd,')
@@ -174,6 +171,7 @@ def run(work, sdk, env):
         write_changed(dest, adapt(name, (upstream / name).read_text()).encode())
     write_changed(out / 'nil.h', b'#include "drm-uapi/drm_fourcc.h"\n' +
                   (work / 'target-nak-c/nil.h').read_bytes())
+    generate_header(work)
     write_changed(out / 'nvk_native_memory.h', Path(__file__).with_name('nvk_native_memory.h').read_bytes())
     write_changed(out / 'nvk_native.h', Path(__file__).with_name('nvk_native.h').read_bytes())
     build_id = native_build_id(Path(__file__).parent)
@@ -227,6 +225,8 @@ def run(work, sdk, env):
                  work / 'target-build/src/compiler/nir', work / 'target-build/src/compiler', work / 'target-nak-c', source / 'src/nouveau/compiler', source / 'src/nouveau/mme',
                  source / 'src/nouveau', source / 'src/vulkan/wsi', work / 'target-build/src/vulkan/wsi']
     sources = [out / n for n in files if n.endswith('.c')]
+    sources.append(generate_bindings(work, entry,
+                   nvk_command(entry, out / 'unused.o', out / 'unused.c'), includes, env))
     sources += [Path(__file__).with_name('nvk_native_scene.c'), Path(__file__).with_name('nvk_native_composite.c'), Path(__file__).with_name('nvk_native_texture.c'), Path(__file__).with_name('nvk_native_owner.c'), Path(__file__).with_name('nvk_native_present.c'), Path(__file__).with_name('nvk_native_render.c'), Path(__file__).with_name('nvk_native_device.c'), Path(__file__).with_name('nvk_native.c'), Path(__file__).with_name('nvk_native_sync.c'), Path(__file__).with_name('nvk_native_memory.c'), out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
     mme = source / 'src/nouveau/mme'
     sources += [mme / n for n in file_list((mme / 'meson.build').read_text(), 'libnouveau_mme_files') if n.endswith('.c')]
@@ -236,6 +236,8 @@ def run(work, sdk, env):
     for path in sources:
         obj = out / (path.stem + '.o')
         command = nvk_command(cpp_entry if path.suffix == '.cpp' else entry, obj, path)
+        if path.name == 'nvk_inline_wrappers.c':
+            command += ['-Wno-missing-prototypes']
         command += ['-I' + str(p) for p in includes] + ['-MD', '-MF', str(obj) + '.d', '-MT', str(obj)]
         ninja += ['build ' + ninja_path(obj) + ': cc ' + ninja_path(path),
                   '  command = ' + shlex.join(command).replace('$', '$$')]

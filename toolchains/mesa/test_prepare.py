@@ -5,10 +5,22 @@ import tarfile
 import tempfile
 import unittest
 
-from prepare import prepare
+from prepare import prepare, archive_root
 
 
 class Sources(unittest.TestCase):
+    def test_dev_archive_uses_revision_not_shared_devel_version(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive, pin = self.archive(root)
+            pin.update(version='27.0.0-devel', revision='test')
+            output = root / 'source'
+            prepare(archive, output, pin)
+            self.assertTrue((output / 'meson.build').is_file())
+            self.assertEqual(archive_root(pin), 'mesa-test')
+            with self.assertRaises(ValueError):
+                archive_root(dict(pin, revision='../escape'))
+
     def archive(self, root, extra=None):
         path = root / 'source.tar'
         with tarfile.open(path, 'w') as tar:

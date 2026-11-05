@@ -8,7 +8,7 @@ path = "lib.rs"
 [dependencies]
 paste = "=1.0.14"
 nil_rs_bindings = { package = "aluminos-mesa-native-nil-bindings", path = "../nil-bindings" }
-bitview = { package = "aluminos-mesa-native-bitview", path = "../bitview" }
+mesa_util = { package = "aluminos-mesa-native-util", path = "../util" }
 nvidia_headers = { package = "aluminos-mesa-native-headers", path = "../headers" }
 
 [features]

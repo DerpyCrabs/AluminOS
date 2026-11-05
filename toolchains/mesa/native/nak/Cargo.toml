@@ -11,7 +11,8 @@ hashbrown = { version = "=0.15.5", default-features = false }
 rustc_hash = { package = "aluminos-mesa-native-hash", path = "../hash" }
 compiler = { package = "aluminos-mesa-native-compiler", path = "../compiler" }
 nak_bindings = { package = "aluminos-mesa-native-bindings", path = "../bindings" }
-bitview = { package = "aluminos-mesa-native-bitview", path = "../bitview" }
+mesa_util = { package = "aluminos-mesa-native-util", path = "../util" }
 nvidia_headers = { package = "aluminos-mesa-native-headers", path = "../headers" }
 nak_latencies = { package = "aluminos-mesa-native-latencies", path = "../latencies" }
 nak_ir_proc = { package = "aluminos-mesa-native-ir-proc", path = "../ir-proc" }
+nvk = { package = "aluminos-mesa-native-nvk", path = "../nvk" }

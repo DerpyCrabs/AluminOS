@@ -15,25 +15,13 @@ fn main() {
     // Never let a removed upstream module survive in Cargo's reused OUT_DIR.
     for entry in fs::read_dir(&output).unwrap() {
         let path = entry.unwrap().path();
-        if path.extension().and_then(|p| p.to_str()) == Some("rs") {
+        if path.is_dir() {
+            fs::remove_dir_all(&path).unwrap();
+        } else if path.extension().and_then(|p| p.to_str()) == Some("rs") {
             fs::remove_file(path).unwrap();
         }
     }
-    let mut count = 0;
-    for entry in fs::read_dir(&source).expect("prepared Mesa source directory") {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|p| p.to_str()) != Some("rs") { continue; }
-        println!("cargo:rerun-if-changed={}", path.display());
-        let mut text = fs::read_to_string(&path).unwrap();
-        if path.file_name().unwrap() == "lib.rs" {
-            // The tracked root supplies these crate attributes. Modules keep
-            // their original attributes and copyright/license comments.
-            text = text.lines().filter(|line| !line.starts_with("#![no_std]")
-                && !line.starts_with("#![allow(")).collect::<Vec<_>>().join("\n");
-        }
-        fs::write(output.join(path.file_name().unwrap()), text).unwrap();
-        count += 1;
-    }
+    let count = copy_sources(&source, &output);
     assert!(count > 0 && output.join("lib.rs").is_file(), "missing prepared crate root");
     if env::var("CARGO_PKG_NAME").ok().as_deref() == Some("aluminos-mesa-native-nil") {
         let directory = work.join("target-nil");
@@ -79,4 +67,29 @@ fn main() {
             println!("cargo:rustc-link-lib={modifier}={library}");
         }
     }
+}
+
+fn copy_sources(source: &std::path::Path, output: &std::path::Path) -> usize {
+    let mut count = 0;
+    for entry in fs::read_dir(source).expect("prepared Mesa source directory") {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            let nested = output.join(path.file_name().unwrap());
+            fs::create_dir_all(&nested).unwrap();
+            count += copy_sources(&path, &nested);
+            continue;
+        }
+        if path.extension().and_then(|p| p.to_str()) != Some("rs") { continue; }
+        println!("cargo:rerun-if-changed={}", path.display());
+        let mut text = fs::read_to_string(&path).unwrap();
+        if path.file_name().unwrap() == "lib.rs" {
+            // The tracked root supplies these crate attributes. Modules keep
+            // their original attributes and copyright/license comments.
+            text = text.lines().filter(|line| !line.starts_with("#![no_std]")
+                && !line.starts_with("#![allow(")).collect::<Vec<_>>().join("\n");
+        }
+        fs::write(output.join(path.file_name().unwrap()), text).unwrap();
+        count += 1;
+    }
+    count
 }

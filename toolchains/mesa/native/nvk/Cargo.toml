@@ -1,0 +1,13 @@
+[package]
+name = "aluminos-mesa-native-nvk"
+version = "0.0.0"
+edition = "2021"
+build = "build.rs"
+[lib]
+path = "lib.rs"
+[dependencies]
+nvk_bindings_rs = { package = "aluminos-mesa-native-nvk-bindings", path = "../nvk-bindings" }
+nv_push_rs = { package = "aluminos-mesa-native-push", path = "../push" }
+nvidia_headers = { package = "aluminos-mesa-native-headers", path = "../headers" }
+rustc_hash = { package = "aluminos-mesa-native-hash", path = "../hash" }
+paste = "=1.0.14"

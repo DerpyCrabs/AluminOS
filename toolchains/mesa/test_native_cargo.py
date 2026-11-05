@@ -29,13 +29,17 @@ class NativeCargoSources(unittest.TestCase):
             source.mkdir(parents=True)
             (source / 'lib.rs').write_text('#![no_std]\nmod child;\npub const VALUE: u32 = 42;\n'
                                           'pub fn result() -> u32 { child::value() }\n')
-            (source / 'child.rs').write_text('pub fn value() -> u32 { crate::VALUE }\n')
+            (source / 'child').mkdir()
+            (source / 'child/mod.rs').write_text('pub fn value() -> u32 { crate::VALUE }\n')
             env = dict(os.environ, CARGO_MANIFEST_DIR=str(manifest), OUT_DIR=str(output),
                        ALUMINOS_MESA_WORK=str(work))
+            (output / 'obsolete').mkdir()
+            (output / 'obsolete/mod.rs').write_text('compile_error!("stale tree");')
             (output / 'stale.rs').write_text('compile_error!("stale");')
             prepared = subprocess.run([str(builder)], env=env, check=True, capture_output=True, text=True)
             self.assertIn('cargo:rerun-if-changed=' + str(manifest / '../build.rs'), prepared.stdout)
             self.assertFalse((output / 'stale.rs').exists())
+            self.assertFalse((output / 'obsolete').exists())
             crate = root / 'main.rs'
             crate.write_text('include!(concat!(env!("OUT_DIR"), "/lib.rs"));\n'
                              'fn main() { assert_eq!(result(), 42); }\n')

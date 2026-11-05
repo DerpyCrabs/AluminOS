@@ -8,7 +8,10 @@ REQUIRED = {
     'nvk_GetPhysicalDeviceMemoryProperties2', 'nvk_GetPhysicalDeviceQueueFamilyProperties2',
     'vk_common_GetPhysicalDeviceProperties2', 'vk_common_GetPhysicalDeviceFeatures2',
     'nvk_AllocateMemory', 'nvk_CreateImage', 'nvk_CmdDraw', 'nvk_CmdDispatchBase',
-    'nvk_CmdCopyImageToBuffer2',
+    'vk_common_CmdCopyImageToBuffer2',
+    'nvk_CreateVideoSessionKHR', 'vk_common_CreateVideoSessionParametersKHR',
+    'nvk_GetPhysicalDeviceVideoCapabilitiesKHR', 'nvk_CmdDecodeVideoKHR',
+    'nvk_video_cmd_decode_video_khr',
 }
 
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["compiler", "bindings", "bitview", "headers", "latencies", "compiler-proc", "ir-proc", "nak", "hash", "nil", "nil-bindings"]
+members = ["compiler", "bindings", "util", "headers", "latencies", "compiler-proc", "ir-proc", "nak", "hash", "nil", "nil-bindings", "nvk", "nvk-bindings", "push"]
 [profile.release]
 panic = "unwind"
 opt-level = 2
