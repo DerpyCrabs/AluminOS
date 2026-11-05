@@ -35,9 +35,14 @@ cross-thread ordering, EOF after the last message, cancelled stale notifications
 queue saturation and rejection of forged buffer sizes/wrong attachment kinds.
 This is a trusted in-address-space component transport, not process isolation.
 
-Latest accepted GPU/backing-store/IPC run:
-`target/remote-evidence/mind/run.wLKD8MOA/` (invocation
-`run-1793838340900020098-147501`), both complete host cycles successful.
+Component event loops own their timers and queues per thread. Native monotonic
+condition waits preserve fractional-millisecond deadlines; cross-thread posts
+wake the target owner. The fixture additionally performs 64 roundtrips between
+two live loops, starts a fractional-millisecond timer and joins the worker.
+
+Latest accepted GPU/backing-store/IPC/event-loop run:
+`target/remote-evidence/mind/run.lDyZpkyq/` (invocation
+`run-1793838936411968878-147722`), both complete host cycles successful.
 Current page pixel evidence: `target/ladybird-upgrade/current-gpu-page.png`.
 Earlier successes and failures remain in ignored per-invocation evidence;
 `outcome.json`, not an intermediate guest PASS, establishes host acceptance.

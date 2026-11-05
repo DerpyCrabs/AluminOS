@@ -47,7 +47,7 @@ def main():
     run('glue', [llvm/'clang++','-I'+str(ROOT/'personality/libc/include'),'-I'+str(proof.parent/'include'),*options,
         '-c',ROOT/'personality/libc/sysdeps/aluminos/glue.cpp','-o',obj],entry/'build/x86_64-libc')
     run('archive', [llvm/'llvm-ar','rDs',libc,obj])
-    archives = [build/'libAluminOSCurrentJSProbe.a', build/'AK/liblagom-ak.a']
+    archives = [build/'libAluminOSCurrentJSProbe.a', build/'libAluminOSNativeEventLoop.a', build/'AK/liblagom-ak.a']
     skia = [line.split('=', 1)[1] for line in (build/'CMakeCache.txt').read_text().splitlines()
             if line.startswith('ALUMINOS_CURRENT_SKIA_BUILD:')]
     if len(skia) > 1: raise ValueError('Ambiguous Skia configuration')

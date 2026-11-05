@@ -5,11 +5,80 @@
 #include <LibCore/AnonymousBuffer.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/ThreadEventQueue.h>
+#include <LibCore/Timer.h>
 #include <pthread.h>
 #include <stdio.h>
 
+namespace {
+bool owner_loop_roundtrip()
+{
+    using Transport = IPC::Transport;
+    auto pair = MUST(Transport::create_paired());
+    struct Worker {
+        IPC::TransportHandle handle;
+        bool completed { false };
+    } worker { move(pair.remote_handle) };
+    pthread_t thread;
+    VERIFY(pthread_create(&thread, nullptr, [](void* p) -> void* {
+        auto& worker = *static_cast<Worker*>(p);
+        Core::EventLoop loop;
+        auto transport = MUST(worker.handle.create_transport());
+        u32 expected = 1;
+        auto send = [&](u32 value) {
+            IPC::MessageBuffer message;
+            IPC::Encoder encoder(message);
+            MUST(encoder.encode(value));
+            MUST(message.transfer_message(*transport));
+        };
+        transport->set_up_read_hook([&] {
+            auto eof = transport->read_as_many_messages_as_possible_without_blocking([&](Transport::Message&& message) {
+                FixedMemoryStream stream(message.bytes.bytes());
+                IPC::Decoder decoder(stream, message.attachments);
+                auto number = MUST(decoder.decode<u32>());
+                VERIFY(number == expected++);
+                send(number);
+                if (number == 64) {
+                    worker.completed = true;
+                    transport->close_after_sending_all_pending_messages();
+                    loop.quit(0);
+                }
+            });
+            if (eof == Transport::ShouldShutdown::Yes) loop.quit(0);
+        });
+        auto timer = Core::Timer::create_single_shot(AK::Duration::from_nanoseconds(123456), [&] { send(0); });
+        timer->start();
+        VERIFY(loop.exec() == 0);
+        return nullptr;
+    }, &worker) == 0);
+    u32 expected = 0;
+    bool done = false, timed_out = false;
+    auto timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(2), [&] { timed_out = true; });
+    timeout->start();
+    pair.local->set_up_read_hook([&] {
+        pair.local->read_as_many_messages_as_possible_without_blocking([&](Transport::Message&& message) {
+            FixedMemoryStream stream(message.bytes.bytes());
+            IPC::Decoder decoder(stream, message.attachments);
+            auto number = MUST(decoder.decode<u32>());
+            VERIFY(number == expected++);
+            if (number == 64) { done = true; return; }
+            IPC::MessageBuffer response;
+            IPC::Encoder encoder(response);
+            MUST(encoder.encode(number + 1));
+            MUST(response.transfer_message(*pair.local));
+        });
+    });
+    while (!done && !timed_out) Core::EventLoop::current().pump();
+    timeout->stop();
+    pair.local->close();
+    VERIFY(pthread_join(thread, nullptr) == 0);
+    Core::ThreadEventQueue::current().process();
+    return done && !timed_out && worker.completed && expected == 65;
+}
+}
+
 uint32_t current_ipc_probe()
 {
+    if (!owner_loop_roundtrip()) return 101;
     using Transport = IPC::Transport;
     auto pair = MUST(Transport::create_paired());
     auto remote = MUST(pair.remote_handle.create_transport());
@@ -123,6 +192,6 @@ uint32_t current_ipc_probe()
     if (!decoder.decode<Core::AnonymousBuffer>().is_error()) return 97;
     auto wrong = IPC::Attachment::from_native_buffer(small);
     if (!wrong.take_native_endpoint().is_error()) return 98;
-    fprintf(stderr, "current-ipc: native-queue=verified ordered=256 shared-buffer=zero-copy endpoint-transfer=verified eof-drain=verified stale-hook=cancelled forged-size=rejected\n");
+    fprintf(stderr, "current-ipc: native-queue=verified owner-loops=2 roundtrips=64 ordered=256 shared-buffer=zero-copy endpoint-transfer=verified eof-drain=verified stale-hook=cancelled forged-size=rejected\n");
     return 0;
 }

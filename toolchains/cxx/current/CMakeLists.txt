@@ -79,6 +79,10 @@ else()
 endif()
 
 option(ALUMINOS_CURRENT_GRAPHICS "Build current native graphics dependencies" OFF)
+add_library(AluminOSNativeEventLoop STATIC runtime/NativeEventLoop.cpp)
+target_link_libraries(AluminOSNativeEventLoop PUBLIC LibCore)
+target_link_libraries(AluminOSCurrentJSProbe PRIVATE AluminOSNativeEventLoop)
+
 if(ALUMINOS_CURRENT_GRAPHICS)
     include(code_generators)
     find_package(ZLIB REQUIRED)
