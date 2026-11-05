@@ -32,7 +32,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('build', 'sdk', 'entry', 'bridge', 'output'):
         p.add_argument('--'+name, type=Path, required=True)
-    p.add_argument("--probe", choices=("full", "services", "loop", "browser"), default="full")
+    p.add_argument("--probe", choices=("full", "services", "loop", "video", "browser"), default="full")
     p.add_argument('--resources', type=Path, help='Prepared current-source directory; package its authenticated resources')
     a = p.parse_args()
     if a.probe == 'browser' and not a.resources:
@@ -94,7 +94,7 @@ def main():
             HERE/'services/AllocatorPools.h', derived_allocator, derived_sysdeps,
             allocator_source, ROOT/'personality/libc/sysdeps/aluminos/sysdeps.cpp')
     }, indent=2)+'\n')
-    probe_archive = {'full': 'libAluminOSCurrentJSProbe.a', 'services': 'libAluminOSCurrentServiceProbe.a', 'loop': 'libAluminOSCurrentLoopProbe.a', 'browser':'libAluminOSCurrentBrowserEntry.a'}[a.probe]
+    probe_archive = {'full': 'libAluminOSCurrentJSProbe.a', 'services': 'libAluminOSCurrentServiceProbe.a', 'loop': 'libAluminOSCurrentLoopProbe.a', 'video': 'libAluminOSCurrentVideoProbe.a', 'browser':'libAluminOSCurrentBrowserEntry.a'}[a.probe]
     archives = [build/probe_archive, build/'libAluminOSNativeEventLoop.a', build/'AK/liblagom-ak.a']
     skia = [line.split('=', 1)[1] for line in (build/'CMakeCache.txt').read_text().splitlines()
             if line.startswith('ALUMINOS_CURRENT_SKIA_BUILD:')]

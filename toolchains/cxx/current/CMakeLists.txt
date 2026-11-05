@@ -202,8 +202,10 @@ if(ALUMINOS_CURRENT_BROWSER)
     target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/kernel-http.cpp)
     target_sources(AluminOSCurrentServiceProbe PRIVATE fixtures/kernel-http.cpp)
     foreach(probe AluminOSCurrentJSProbe AluminOSCurrentServiceProbe)
-        target_sources(${probe} PRIVATE fixtures/resources.cpp fixtures/native-display-list.cpp)
+        target_sources(${probe} PRIVATE fixtures/resources.cpp fixtures/native-display-list.cpp fixtures/native-video-surface.cpp)
     endforeach()
+    add_library(AluminOSCurrentVideoProbe STATIC fixtures/video-entry.cpp fixtures/EventLoop.cpp fixtures/native-video-surface.cpp)
+    target_link_libraries(AluminOSCurrentVideoProbe PRIVATE AluminOSNativeEventLoop LibMediaCodecs LibIPC)
     target_link_libraries(AluminOSCurrentServiceProbe PRIVATE
         AluminOSNativeEventLoop AluminOSCurrentWebContent LibWebView LibWeb LibGfx LibURL PNG::PNG)
     add_library(AluminOSCurrentWebContent STATIC services/WebContentService.cpp services/RequestService.cpp

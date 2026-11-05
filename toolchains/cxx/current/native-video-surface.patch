@@ -1,0 +1,92 @@
+--- a/Libraries/LibMediaCodecs/VideoSurface.h
++++ b/Libraries/LibMediaCodecs/VideoSurface.h
+@@ -15,6 +15,10 @@
+ #include <LibIPC/Forward.h>
+ #include <LibMediaCodecs/Color/CodingIndependentCodePoints.h>
+ #include <LibMediaCodecs/Export.h>
++
++#ifdef AK_OS_ALUMINOS
++#    include <AluminOSNativeRuntime/NativeVideoSurface.h>
++#endif
+ 
+ #ifdef AK_OS_MACOS
+ #    include <LibCore/IOSurface.h>
+@@ -60,7 +64,17 @@
+     Gfx::LinuxDmaBufHandle const& dma_buf() const { return m_dma_buf; }
+ #endif
+ 
++#ifdef AK_OS_ALUMINOS
++    static ErrorOr<NonnullRefPtr<VideoSurface>> create_from_native(NonnullRefPtr<AluminOS::NativeVideoSurface>);
++    AluminOS::NativeVideoSurface const& native_surface() const { return *m_native_surface; }
++#endif
++
+ private:
++#ifdef AK_OS_ALUMINOS
++    explicit VideoSurface(NonnullRefPtr<AluminOS::NativeVideoSurface> surface)
++        : m_native_surface(move(surface)), m_id(m_native_surface->id()) { }
++    NonnullRefPtr<AluminOS::NativeVideoSurface> m_native_surface;
++#endif
+ #ifdef AK_OS_MACOS
+     VideoSurface(Core::IOSurfaceHandle io_surface, u64 id)
+         : m_io_surface(move(io_surface))
+--- a/Libraries/LibMediaCodecs/VideoSurface.cpp
++++ b/Libraries/LibMediaCodecs/VideoSurface.cpp
+@@ -8,6 +8,9 @@
+ #include <LibIPC/Decoder.h>
+ #include <LibIPC/Encoder.h>
+ #include <LibMediaCodecs/VideoSurface.h>
++#ifdef AK_OS_ALUMINOS
++#    include <LibIPC/NativeValue.h>
++#endif
+ 
+ #ifdef AK_OS_MACOS
+ #    include <LibGfx/VideoSurfaceImage.h>
+@@ -17,9 +20,18 @@
+ 
+ VideoSurface::~VideoSurface() = default;
+ 
++#ifdef AK_OS_ALUMINOS
++ErrorOr<NonnullRefPtr<VideoSurface>> VideoSurface::create_from_native(NonnullRefPtr<AluminOS::NativeVideoSurface> surface)
++{
++    return adopt_nonnull_ref_or_enomem(new (nothrow) VideoSurface(move(surface)));
++}
++#endif
++
+ Gfx::IntSize VideoSurface::size() const
+ {
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_ALUMINOS)
++    return m_native_surface->size();
++#elif defined(AK_OS_MACOS)
+     return { static_cast<int>(m_io_surface.plane_width(0)), static_cast<int>(m_io_surface.plane_height(0)) };
+ #elif defined(AK_OS_LINUX)
+     return m_dma_buf.size;
+@@ -70,7 +82,11 @@
+ template<>
+ ErrorOr<void> encode([[maybe_unused]] Encoder& encoder, [[maybe_unused]] NonnullRefPtr<Media::VideoSurface> const& surface)
+ {
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_ALUMINOS)
++    TRY(encoder.encode(u8 { 1 }));
++    return encoder.append_attachment(Attachment::from_native_value(
++        NativeValueOf<NonnullRefPtr<Media::VideoSurface>>::create(surface)));
++#elif defined(AK_OS_MACOS)
+     TRY(encoder.append_attachment(Attachment::from_mach_port(surface->create_mach_port(), Core::MachPort::MessageRight::MoveSend)));
+     return {};
+ #elif defined(AK_OS_LINUX)
+@@ -85,7 +101,14 @@
+ template<>
+ ErrorOr<NonnullRefPtr<Media::VideoSurface>> decode([[maybe_unused]] Decoder& decoder)
+ {
+-#if defined(AK_OS_MACOS)
++#if defined(AK_OS_ALUMINOS)
++    if (TRY(decoder.decode<u8>()) != 1)
++        return Error::from_string_literal("Unknown native video surface encoding");
++    if (decoder.attachments().is_empty())
++        return Error::from_string_literal("Missing native video surface attachment");
++    auto value = TRY(decoder.attachments().dequeue().take_native_value());
++    return NativeValueOf<NonnullRefPtr<Media::VideoSurface>>::take(move(value));
++#elif defined(AK_OS_MACOS)
+     auto attachment = TRY(decoder.attachments().try_dequeue());
+     if (attachment.message_right() != Core::MachPort::MessageRight::MoveSend)
+         return Error::from_string_literal("VideoSurface attachment is not a moved send right");
