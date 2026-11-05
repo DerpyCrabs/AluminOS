@@ -1,0 +1,210 @@
+--- a/Services/Compositor/CanvasHost.h
++++ b/Services/Compositor/CanvasHost.h
+@@ -90,15 +90,23 @@
+         NonnullRefPtr<Gfx::PaintingSurface> presented_surface;
+         bool has_uncommitted_commands { false };
+     };
++#ifdef ALUMINOS_COMPOSITOR_NO_WEBGL
++    using Context = Variant<Canvas2DContext>;
++#else
+     using WebGLContext = NonnullOwnPtr<HostWebGLContext>;
+     using Context = Variant<Canvas2DContext, WebGLContext>;
++#endif
+ 
+     Context* context(Compositing::CanvasId);
+     OwnPtr<Canvas2DCommandPlayer> create_2d_command_player(Gfx::IntSize, bool alpha, bool will_read_frequently, Gfx::ColorSpace const&);
++#ifndef ALUMINOS_COMPOSITOR_NO_WEBGL
+     static HostWebGLContext& as_webgl(Context&);
++#endif
+     void present_canvas_2d_context(Compositing::CanvasId, Canvas2DContext&);
+     sk_sp<SkImage> held_video_frame_image(Media::VideoSinkHandle, u64 generation, RefPtr<Gfx::SkiaBackendContext> const& skia_backend_context_of_canvas);
++#ifndef ALUMINOS_COMPOSITOR_NO_WEBGL
+     Vector<HostWebGLContext::UploadSource> resolve_webgl_upload_sources(Vector<Compositing::WebGL::ImageSourceFrame> const&) const;
++#endif
+ 
+     RefPtr<Gfx::SkiaBackendContext> m_skia_backend_context;
+     CanvasSurfaceRegistry& m_canvas_surface_registry;
+--- a/Services/Compositor/CanvasHost.cpp
++++ b/Services/Compositor/CanvasHost.cpp
+@@ -120,12 +120,14 @@
+     return surface;
+ }
+ 
++#ifndef ALUMINOS_COMPOSITOR_NO_WEBGL
+ HostWebGLContext& CanvasHost::as_webgl(Context& context)
+ {
+     auto* webgl_context = context.get_pointer<WebGLContext>();
+     VERIFY(webgl_context);
+     return **webgl_context;
+ }
++#endif
+ 
+ bool CanvasHost::create_2d_context(Compositing::CanvasId canvas_id, Gfx::IntSize size, bool alpha, bool will_read_frequently, Gfx::ColorSpace const& color_space)
+ {
+@@ -147,6 +149,9 @@
+ 
+ CanvasHost::CreateWebGLContextResult CanvasHost::create_webgl_context(Compositing::WebGL::WebGLVersion version, Gfx::IntSize size, bool depth, bool stencil, bool antialias)
+ {
++#ifdef ALUMINOS_COMPOSITOR_NO_WEBGL
++    return {};
++#else
+     auto context = HostWebGLContext::create(m_skia_backend_context, version, { .depth = depth, .stencil = stencil, .antialias = antialias }, size);
+     if (!context)
+         return {};
+@@ -155,6 +160,7 @@
+     auto supported_extensions = context->gl_context().get_supported_opengl_extensions();
+     m_contexts.set(canvas_id, context.release_nonnull());
+     return { .success = true, .canvas_id = canvas_id, .supported_extensions = move(supported_extensions) };
++#endif
+ }
+ 
+ void CanvasHost::destroy_context(Compositing::CanvasId canvas_id)
+@@ -253,6 +259,7 @@
+     m_video_frame_images.remove(handle);
+ }
+ 
++#ifndef ALUMINOS_COMPOSITOR_NO_WEBGL
+ Vector<HostWebGLContext::UploadSource> CanvasHost::resolve_webgl_upload_sources(Vector<Compositing::WebGL::ImageSourceFrame> const& frames) const
+ {
+     Vector<HostWebGLContext::UploadSource> sources;
+@@ -272,23 +279,35 @@
+     }
+     return sources;
+ }
++#endif
+ 
+ void CanvasHost::execute_webgl_commands(Compositing::CanvasId canvas_id, ReadonlyBytes commands, Vector<Compositing::WebGL::ImageSourceFrame> const& frames)
+ {
++#ifdef ALUMINOS_COMPOSITOR_NO_WEBGL
++    VERIFY_NOT_REACHED();
++#else
+     auto* context = this->context(canvas_id);
+     VERIFY(context);
+     MUST(as_webgl(*context).execute_commands(commands, resolve_webgl_upload_sources(frames)));
++#endif
+ }
+ 
+ void CanvasHost::set_webgl_shared_command_buffer(Compositing::CanvasId canvas_id, Compositing::WebGL::WebGLSharedCommandBuffer shared_command_buffer)
+ {
++#ifdef ALUMINOS_COMPOSITOR_NO_WEBGL
++    VERIFY_NOT_REACHED();
++#else
+     auto* context = this->context(canvas_id);
+     VERIFY(context);
+     as_webgl(*context).set_shared_command_buffer(move(shared_command_buffer));
++#endif
+ }
+ 
+ bool CanvasHost::execute_webgl_commands_from_shared_buffer(Compositing::CanvasId canvas_id, u64 offset, u64 size_in_bytes, u64 flush_sequence_number, Vector<Compositing::WebGL::ImageSourceFrame> const& frames)
+ {
++#ifdef ALUMINOS_COMPOSITOR_NO_WEBGL
++    return false;
++#else
+     auto* context = this->context(canvas_id);
+     VERIFY(context);
+     auto& webgl_context = as_webgl(*context);
+@@ -303,44 +322,65 @@
+         return false;
+     webgl_context.store_executed_flush_sequence_number(flush_sequence_number);
+     return true;
++#endif
+ }
+ 
+ ErrorOr<ByteBuffer> CanvasHost::execute_webgl_sync_call(Compositing::CanvasId canvas_id, ByteBuffer request)
+ {
++#ifdef ALUMINOS_COMPOSITOR_NO_WEBGL
++    return Error::from_errno(ENOTSUP);
++#else
+     auto* context = this->context(canvas_id);
+     VERIFY(context);
+     return as_webgl(*context).execute_sync_call(request);
++#endif
+ }
+ 
+ Compositing::WebGL::ReadPixelsResult CanvasHost::webgl_read_pixels_robust_angle(Compositing::CanvasId canvas_id, Compositing::WebGL::GLint x, Compositing::WebGL::GLint y, Compositing::WebGL::GLsizei width, Compositing::WebGL::GLsizei height, Compositing::WebGL::GLenum format, Compositing::WebGL::GLenum type, Compositing::WebGL::GLsizei buf_size, Core::AnonymousBuffer pixels)
+ {
++#ifdef ALUMINOS_COMPOSITOR_NO_WEBGL
++    return {};
++#else
+     auto* context = this->context(canvas_id);
+     VERIFY(context);
+     return as_webgl(*context).read_pixels_robust_angle(x, y, width, height, format, type, buf_size, move(pixels));
++#endif
+ }
+ 
+ bool CanvasHost::webgl_read_buffer_sub_data(Compositing::CanvasId canvas_id, Compositing::WebGL::GLenum target, Compositing::WebGL::GLintptr offset, Compositing::WebGL::GLintptr size, Core::AnonymousBuffer data)
+ {
++#ifdef ALUMINOS_COMPOSITOR_NO_WEBGL
++    return false;
++#else
+     auto* context = this->context(canvas_id);
+     VERIFY(context);
+     return as_webgl(*context).read_buffer_sub_data(target, offset, size, move(data));
++#endif
+ }
+ 
+ void CanvasHost::present_webgl_canvas(Compositing::CanvasId canvas_id, bool preserve_drawing_buffer)
+ {
++#ifdef ALUMINOS_COMPOSITOR_NO_WEBGL
++    VERIFY_NOT_REACHED();
++#else
+     auto* context = this->context(canvas_id);
+     VERIFY(context);
+ 
+     auto surface = MUST(as_webgl(*context).prepare_for_compositing(preserve_drawing_buffer));
+     m_canvas_surface_registry.set_canvas_surface(m_canvas_surface_owner_id, canvas_id, move(surface));
++#endif
+ }
+ 
+ void CanvasHost::clear_webgl_drawing_buffer(Compositing::CanvasId canvas_id)
+ {
++#ifdef ALUMINOS_COMPOSITOR_NO_WEBGL
++    return;
++#else
+     auto* context = this->context(canvas_id);
+     if (!context || !context->has<WebGLContext>())
+         return;
+     as_webgl(*context).clear_drawing_buffer();
++#endif
+ }
+ 
+ Gfx::ShareableBitmap CanvasHost::read_back_surface(Gfx::PaintingSurface& surface, Gfx::IntRect rect, Gfx::AlphaType alpha_type, Gfx::ColorSpace const& color_space)
+@@ -368,6 +408,9 @@
+     if (!context)
+         return nullptr;
+ 
++#ifdef ALUMINOS_COMPOSITOR_NO_WEBGL
++    return context->get<Canvas2DContext>().presented_surface;
++#else
+     return context->visit(
+         [](Canvas2DContext& canvas_context) -> RefPtr<Gfx::PaintingSurface> {
+             return canvas_context.presented_surface;
+@@ -375,6 +418,7 @@
+         [](WebGLContext& webgl_context) -> RefPtr<Gfx::PaintingSurface> {
+             return webgl_context->presented_surface();
+         });
++#endif
+ }
+ 
+ Gfx::ShareableBitmap CanvasHost::read_back_pixels(Compositing::CanvasId canvas_id, Gfx::IntRect rect, Gfx::AlphaType alpha_type, Gfx::ColorSpace const& color_space)
+@@ -383,6 +427,9 @@
+     if (!context)
+         return {};
+ 
++#ifdef ALUMINOS_COMPOSITOR_NO_WEBGL
++    return read_back_surface(context->get<Canvas2DContext>().command_player->surface(), rect, alpha_type, color_space);
++#else
+     return context->visit(
+         [rect, alpha_type, &color_space](Canvas2DContext& canvas_context) {
+             return read_back_surface(canvas_context.command_player->surface(), rect, alpha_type, color_space);
+@@ -393,6 +440,7 @@
+                 return {};
+             return webgl_context->read_back_drawing_buffer(rect);
+         });
+-}
+-
+-}
++#endif
++}
++
++}

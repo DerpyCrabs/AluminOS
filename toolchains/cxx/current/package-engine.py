@@ -53,9 +53,10 @@ def main():
     skia = [line.split('=', 1)[1] for line in (build/'CMakeCache.txt').read_text().splitlines()
             if line.startswith('ALUMINOS_CURRENT_SKIA_BUILD:')]
     if len(skia) > 1: raise ValueError('Ambiguous Skia configuration')
-    if a.probe == "full" and skia and skia[0]:
+    if skia and skia[0]:
         if not Path(skia[0]).is_absolute(): raise ValueError('Skia build must be absolute')
-        archives += [build/'libAluminOSCurrentGPU.a', build/'libAluminOSCurrentCompositor.a', Path(skia[0])/'libskia.a']
+        archives += [build/'libAluminOSCurrentCompositor.a', Path(skia[0])/'libskia.a']
+        if a.probe == 'full': archives.append(build/'libAluminOSCurrentGPU.a')
     if 'ALUMINOS_CURRENT_BROWSER:UNINITIALIZED=ON' in (build/'CMakeCache.txt').read_text() or 'ALUMINOS_CURRENT_BROWSER:BOOL=ON' in (build/'CMakeCache.txt').read_text():
         archives.append(build/'libAluminOSCurrentWebContent.a')
     archives += sorted(build.glob('Libraries/*/liblagom-*.a'))

@@ -10,6 +10,8 @@
 #include <LibJS/Runtime/VM.h>
 #include <LibJS/Script.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <errno.h>
 
 #ifdef ALUMINOS_CURRENT_GRAPHICS
 uint32_t current_graphics_probe();
@@ -23,6 +25,10 @@ uint32_t current_loader_probe();
 #ifdef ALUMINOS_CURRENT_SERVICES
 uint32_t current_process_probe();
 uint32_t current_webcontent_probe();
+uint32_t current_fonts_probe();
+#ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
+uint32_t current_compositor_probe();
+#endif
 #endif
 #ifdef ALUMINOS_CURRENT_PAGE
 class NativeSkiaBackend;
@@ -70,8 +76,12 @@ extern "C" uint32_t aluminos_native_entry_v1()
 #endif
 #ifdef ALUMINOS_CURRENT_SERVICES
     if (auto error = current_process_probe()) return error;
+    if (auto error = current_fonts_probe()) { fprintf(stderr, "current-fonts: failure=%u errno=%d\n", error, errno); return error; }
     for (unsigned lifetime = 0; lifetime < 2; ++lifetime)
         if (auto error = current_webcontent_probe()) return error;
+#endif
+#ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
+    if (auto error = current_compositor_probe()) return error;
 #endif
     auto run_js = []() -> uint32_t {
     auto vm = JS::VM::create();

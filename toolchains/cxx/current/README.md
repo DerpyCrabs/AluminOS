@@ -54,8 +54,8 @@ construction/destruction and rejects a same-owner start that would deadlock.
 The embedding still needs to install the real browser service factories.
 
 Latest accepted GPU/backing-store/IPC/component-lifecycle run:
-`target/remote-evidence/mind/run.2RRrhu0q/` (invocation
-`run-1793841213934864868-148316`), both complete host cycles successful.
+`target/remote-evidence/mind/run.lGiMN5Fw/` (invocation
+`run-1793844095711226922-148637`), both complete host cycles successful.
 Current page pixel evidence: `target/ladybird-upgrade/current-gpu-page.png`.
 Earlier successes and failures remain in ignored per-invocation evidence;
 `outcome.json`, not an intermediate guest PASS, establishes host acceptance.
@@ -66,6 +66,26 @@ can outlive the VM without retaining GC roots. Two consecutive VM lifetimes,
 including a direct RequestClient request, pass in the service fixture:
 `target/remote-evidence/spark-2/run.3Q2ZMJmF/` (invocation
 `run-1793842212109610513-596043`), final host outcome successful; guest phase 13.2 s.
+
+The actual upstream WebContent service now creates documents over native IPC,
+runs JavaScript, performs CSS layout and returns DOM inspection. Disconnect
+retires pages, the VM and stage workers without exiting the embedding. Two
+successive service lifetimes pass in `target/remote-evidence/spark-2/run.vfgqPkCO/`
+and in both GPU cycles above. Stage identities are reused, but each VM owns fresh
+joined workers; the previous paint sink is released before restart.
+
+The upstream compositor service owns its control, WebContent and presentation
+connections and closes them before retiring its state. The short service probe
+creates and binds a context twice, checks EOF on both dependent channels and
+joins both workers. Canvas2D remains available; WebGL context creation explicitly
+reports unavailable until an OpenGL backend is installed (no GL entry-point
+stubs). Native font providers retain a shared catalog and the broker directly,
+without a catalog file or IPC worker. File-backed fonts use owned read-only
+snapshots; the fixture verifies later writes cannot change an existing view.
+These checks, catalog validation and retained font ownership pass in
+`target/remote-evidence/spark-2/run.KJ0SDQwm/` (invocation
+`run-1793845665382267788-1255714`). This qualifies services, not frontend navigation
+or frame rate.
 
 ## Build and qualify
 

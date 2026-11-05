@@ -182,13 +182,13 @@ if(ALUMINOS_CURRENT_BROWSER)
         add_subdirectory("${LADYBIRD_SOURCE_DIR}/Libraries/${lib}" "Libraries/${lib}")
     endforeach()
     target_link_libraries(LibWebView PRIVATE AluminOSNativeEventLoop)
-    target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/process.cpp fixtures/webcontent.cpp)
+    target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/process.cpp fixtures/webcontent.cpp fixtures/fonts.cpp)
     target_compile_definitions(AluminOSCurrentJSProbe PRIVATE ALUMINOS_CURRENT_SERVICES=1)
     target_link_libraries(AluminOSCurrentJSProbe PRIVATE LibWebView AluminOSCurrentWebContent)
     # The same service fixtures can run in a short Cxx VM without initializing
     # the GPU or repeating the immutable-scene benchmark.
     add_library(AluminOSCurrentServiceProbe STATIC fixtures/engine.cpp fixtures/EventLoop.cpp
-        fixtures/graphics.cpp fixtures/ipc.cpp fixtures/component.cpp fixtures/process.cpp fixtures/loader.cpp fixtures/webcontent.cpp)
+        fixtures/graphics.cpp fixtures/ipc.cpp fixtures/component.cpp fixtures/process.cpp fixtures/loader.cpp fixtures/webcontent.cpp fixtures/fonts.cpp)
     target_compile_definitions(AluminOSCurrentServiceProbe PRIVATE
         ALUMINOS_CURRENT_GRAPHICS=1 ALUMINOS_CURRENT_WEB=1 ALUMINOS_CURRENT_SERVICES=1)
     target_link_libraries(AluminOSCurrentServiceProbe PRIVATE
@@ -204,7 +204,18 @@ if(ALUMINOS_CURRENT_BROWSER)
     if(TARGET AluminOSCurrentCompositor)
         target_sources(AluminOSCurrentGPU PRIVATE gpu/qualify-backing.cpp)
         target_compile_definitions(AluminOSCurrentGPU PRIVATE ALUMINOS_CURRENT_BROWSER=1)
-        foreach(unit AsyncScrollUpdateOutbox BackingStoreManager BitmapExport Canvas2DCommandPlayer
+        foreach(probe AluminOSCurrentJSProbe AluminOSCurrentServiceProbe)
+            target_sources(${probe} PRIVATE fixtures/compositor.cpp)
+            target_compile_definitions(${probe} PRIVATE ALUMINOS_CURRENT_COMPOSITOR_SERVICE=1)
+            target_link_libraries(${probe} PRIVATE AluminOSCurrentCompositor)
+            target_include_directories(${probe} SYSTEM PRIVATE "${ALUMINOS_CURRENT_DEPS}/skia" "${ALUMINOS_CURRENT_DEPS}/skia/include")
+        endforeach()
+        # No OpenGL backend is installed. Context creation reports unavailable;
+        # Canvas2D and Vulkan page compositing remain enabled.
+        target_compile_definitions(AluminOSCurrentCompositor PUBLIC ALUMINOS_COMPOSITOR_NO_WEBGL=1)
+        target_sources(AluminOSCurrentCompositor PRIVATE services/CompositorService.cpp)
+        target_link_libraries(AluminOSCurrentCompositor PUBLIC AluminOSNativeEventLoop)
+        foreach(unit ConnectionFromClient ConnectionFromWebContent ConnectionFromPresentation RenderClockConnection AsyncScrollUpdateOutbox BackingStoreManager BitmapExport Canvas2DCommandPlayer
                 CanvasHost CaretBlinkTimer CompositorState ContextPresenter ContextScene ContextState
                 ElasticOverscrollController FramePacer KeyboardScrollController PausedDebuggerOverlay
                 PictureInPictureControls RasterizeDisplayList ScrollFlingController ScrollSnapController

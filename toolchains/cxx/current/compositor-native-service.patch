@@ -1,0 +1,51 @@
+--- a/Services/Compositor/ConnectionFromClient.h
++++ b/Services/Compositor/ConnectionFromClient.h
+@@ -23,6 +23,10 @@
+ 
+ public:
+     virtual ~ConnectionFromClient() override = default;
++#ifdef AK_OS_ALUMINOS
++    Function<void()> on_native_disconnect;
++    void stop_native_connections();
++#endif
+ 
+ private:
+     ConnectionFromClient(NonnullOwnPtr<IPC::Transport>, RefPtr<Gfx::SkiaBackendContext>);
+--- a/Services/Compositor/ConnectionFromClient.cpp
++++ b/Services/Compositor/ConnectionFromClient.cpp
+@@ -28,8 +28,35 @@
+ {
+     for (auto& [id, connection] : m_web_content_connections)
+         connection->notify_compositor_lost();
++#ifdef AK_OS_ALUMINOS
++    if (on_native_disconnect) on_native_disconnect();
++#else
+     Core::Process::terminate_immediately(0);
++#endif
+ }
++
++#ifdef AK_OS_ALUMINOS
++void ConnectionFromClient::stop_native_connections()
++{
++    on_native_disconnect = nullptr;
++    // Stop presentation before WebContent destroys its contexts. Remove callbacks
++    // before closing so no callback mutates the containers being retired.
++    auto presentations = move(m_presentation_connections);
++    for (auto& [id, connection] : presentations) {
++        connection->set_on_death({});
++        connection->shutdown();
++    }
++    presentations.clear();
++    auto clients = move(m_web_content_connections);
++    for (auto& [id, connection] : clients) {
++        connection->set_on_death({});
++        connection->shutdown();
++        s_web_content_connection_ids.deallocate(id);
++    }
++    clients.clear();
++    shutdown();
++}
++#endif
+ 
+ void ConnectionFromClient::set_font_service(IPC::TransportHandle handle, IPC::File catalog, u64 catalog_size, u64 generation)
+ {
