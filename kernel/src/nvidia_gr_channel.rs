@@ -14,7 +14,7 @@ pub(super) struct Channel {
     #[cfg(feature="test-nvidia-compute")] probe_alias:Option<crate::nvidia_gpu_va::Lease>,
     instance:u64,class:gr::Class,class_engine:u32,compute_engine:Option<u32>,copy_engine:Option<u32>,token:Option<u32>,
     #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
-    put:u32,serial:u32,pending:Option<Pending>,failed:bool,windows:gr::ComputeWindows,
+    put:u32,serial:u32,pending:Option<Pending>,external_busy:bool,failed:bool,windows:gr::ComputeWindows,
 }
 struct Vram {lease:crate::nvidia_gpu_va::Lease,physical:u64,handle:u32}
 struct View {lease:crate::nvidia_gpu_va::Lease,kind:u8,bindings:crate::nvidia_gpu_bindings::Bindings}
@@ -60,7 +60,7 @@ impl Channel {
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,compute_engine:None,copy_engine:None,token:None,
             entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),vram:alloc::vec::Vec::new(),views:alloc::vec::Vec::new(),
             #[cfg(feature="test-nvidia-compute")] probe_alias:None,
-            put:0,serial:0,pending:None,failed:false,windows,
+            put:0,serial:0,pending:None,external_busy:false,failed:false,windows,
             #[cfg(feature="test-nvidia-compute")] compute})
     }
     pub(super) fn graphics_storage(&self)->(usize,u64) {
@@ -69,7 +69,7 @@ impl Channel {
         (count+2+self.memory.len(),bytes+self.commands.len() as u64+self.methods.len() as u64+self.memory.iter().map(|m|m.buffer.len() as u64).sum::<u64>())
     }
     pub(super) fn allocate_memory(&mut self,bytes:u64,alignment:u64)->Result<u64,Error> {
-        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
         self.memory.try_reserve(1).map_err(|_|HostError::NoMemory)?;
         let memory=self.context.allocate_memory(bytes,alignment)?;
         let id=memory.lease.identity();self.memory.push(memory);
@@ -82,13 +82,13 @@ impl Channel {
     /// CPU pointer is stable until free_memory or channel teardown. Its user
     /// must synchronize host access against GPU commands, like Vulkan mappings.
     pub(super) fn memory_map(&self,id:u64)->Result<(u64,*mut u8,usize),Error> {
-        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
         let memory=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         Ok((memory.lease.address(),memory.cpu as *mut u8,memory.buffer.len()))
     }
     /// RM owner retains handle even if page-table construction fails.
     pub(super) unsafe fn attach_vram(&mut self,physical:u64,bytes:u64,alignment:u64,handle:u32)->Result<(u64,u64),Error> {
-        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
         if handle==0 || bytes==0 || bytes&4095!=0 || physical&4095!=0 {return Err(HostError::Invalid.into());}
         self.vram.try_reserve(1).map_err(|_|HostError::NoMemory)?;
         let lease=self.context.allocate_va(bytes,alignment,vm::VA_BASE..vm::VA_LIMIT,None)?;
@@ -112,7 +112,7 @@ impl Channel {
     }
     /// RM must free physical backing only after this succeeds.
     pub(super) unsafe fn detach_vram(&mut self,id:u64)->Result<(),Error> {
-        if self.failed || self.pending.is_some() || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
+        if self.failed || self.pending.is_some() || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
         let index=self.vram.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         self.failed=true;let m=&self.vram[index];
         unsafe {self.context.set_physical_binding(&m.lease,0,m.lease.bytes(),vm::Page {physical:m.physical,aperture:vm::Aperture::Vram,kind:0},false)?;}
@@ -128,7 +128,7 @@ impl Channel {
         Ok((m.physical,m.lease.bytes(),vm::Aperture::Vram))
     }
     pub(super) fn allocate_view(&mut self,bytes:u64,alignment:u64,kind:u8,fixed:Option<u64>)->Result<(u64,u64),Error> {
-        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
         if kind>6 {return Err(HostError::Invalid.into());}
         let bindings=crate::nvidia_gpu_bindings::Bindings::new(bytes).map_err(|_|HostError::Invalid)?;
         self.views.try_reserve(1).map_err(|_|HostError::NoMemory)?;
@@ -138,7 +138,7 @@ impl Channel {
     /// The caller excludes all concurrent/future users of the affected range.
     /// Existing submissions have drained; both old/new backing stays owned.
     pub(super) unsafe fn bind_view(&mut self,id:u64,offset:u64,bytes:u64,memory:Option<(u64,u64)>)->Result<(),Error> {
-        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
         let index=self.views.iter().position(|v|v.lease.identity()==id).ok_or(HostError::Invalid)?;
         let new=if let Some((id,at))=memory {
             Some((id,at,self.backing(id)?.1))
@@ -160,7 +160,7 @@ impl Channel {
         self.views[index].bindings.commit(plan);self.failed=false;Ok(())
     }
     pub(super) unsafe fn free_view(&mut self,id:u64)->Result<(),Error> {
-        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
         let index=self.views.iter().position(|v|v.lease.identity()==id).ok_or(HostError::Invalid)?;
         if !self.views[index].bindings.entries().is_empty() {return Err(HostError::Denied.into());}
         self.failed=true;
@@ -170,7 +170,7 @@ impl Channel {
     }
     /// Caller has released all command references that could be submitted later.
     pub(super) unsafe fn free_memory(&mut self,id:u64)->Result<(),Error> {
-        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
         if self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
         let index=self.memory.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         self.failed=true;
@@ -225,12 +225,12 @@ impl Channel {
     }
     #[cfg(feature="test-nvidia-compute")]
     pub(super) fn verify_probe(&self,completed:usize)->Result<(),Error> {
-        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
         self.compute.as_ref().ok_or(HostError::Invalid)?.verify(completed)
     }
     #[cfg(feature="test-nvidia-compute")]
     pub(super) fn rebind_probe(&mut self)->Result<(),Error> {
-        if self.failed || self.pending.is_some() || self.serial==0 {return Err(HostError::Denied.into());}
+        if self.failed || self.pending.is_some() || self.external_busy || self.serial==0 {return Err(HostError::Denied.into());}
         let (va,old,new)=self.compute.as_mut().ok_or(HostError::Invalid)?.replacement()?;
         self.failed=true;
         // SAFETY: this owner has one drained channel, retains both allocations,
@@ -263,7 +263,7 @@ impl Channel {
     }
     #[cfg(feature="test-nvidia-compute")]
     pub(super) fn recycle_probe_alias(&mut self)->Result<(),Error> {
-        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
         self.failed=true;
         let lease=self.probe_alias.as_ref().ok_or(HostError::Invalid)?;
         let address=lease.address();
@@ -300,6 +300,17 @@ impl Channel {
     }
     /// Validate every resident command range before publishing any descriptor.
     pub(super) fn begin_owned_stream(&mut self,pushes:&[gr::Push])->Result<(),Error> {
+        self.validate_owned_stream(pushes)?;
+        self.begin_stream(pushes)
+    }
+    pub(super) fn begin_external_stream(&mut self,pushes:&[gr::Push])->Result<(),Error> {
+        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
+        if !pushes.is_empty() {self.validate_owned_stream(pushes)?;}
+        self.external_busy=true;Ok(())
+    }
+    /// Release only after the external engine fence AND its FIFO drain.
+    pub(super) fn end_external_stream(&mut self) {self.external_busy=false;}
+    fn validate_owned_stream(&self,pushes:&[gr::Push])->Result<(),Error> {
         if pushes.is_empty() || pushes.len()>510 {return Err(HostError::Invalid.into());}
         for push in pushes {
             if push.bytes==0 || (push.address|u64::from(push.bytes))&3!=0 ||
@@ -312,8 +323,7 @@ impl Channel {
                 !self.views.iter().any(|v|v.kind==0 && push.address.checked_sub(v.lease.address())
                     .is_some_and(|offset|v.bindings.covers(offset,u64::from(push.bytes)))) {return Err(HostError::Invalid.into());}
         }
-        // begin publishes all prior host writes with the descriptor barrier.
-        self.begin_stream(pushes)
+        Ok(())
     }
     pub(super) fn begin_memory(&mut self,id:u64,offset:usize,bytes:usize)->Result<(),Error> {
         let memory=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
@@ -331,7 +341,7 @@ impl Channel {
         self.begin(pushes)
     }
     fn begin(&mut self,pushes:&[gr::Push])->Result<(),Error> {
-        if self.failed || self.pending.is_some() {return Err(HostError::Denied.into());}
+        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
         if pushes.len()>510 {return Err(HostError::Invalid.into());}
         let token=self.token.ok_or(HostError::Invalid)?;
         let serial=self.serial.checked_add(1).ok_or(HostError::Invalid)?;

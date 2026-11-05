@@ -10,7 +10,7 @@ const OBJECT:u32=0xc40000b0;
 
 pub(super) struct VideoQueue {
     memory:u64,va:u64,cpu:usize,instance:u64,class_engine:u32,token:u32,
-    pending:Option<ce::ValueCompletion>,fenced:bool,failed:bool,serial:u32,put:u32,
+    pending:Option<ce::ValueCompletion>,fenced:bool,failed:bool,serial:u32,put:u32,next:u32,entries:alloc::vec::Vec<[u32;2]>,
 }
 
 impl RetainedDisplay {
@@ -74,33 +74,65 @@ impl RetainedDisplay {
         let token=u32::from_le_bytes(reply[..4].try_into().unwrap());
         // Publish ownership before enabling the runlist. Every failure retains backing.
         self.render.as_mut().unwrap().video=Some(VideoQueue {memory,va,cpu:cpu as usize,instance,
-            class_engine,token,pending:None,fenced:false,failed:false,serial:0,put:0});
+            class_engine,token,pending:None,fenced:false,failed:false,serial:0,put:0,next:0,entries:alloc::vec![[0;2];511]});
         self.render_control(GROUP,0xa06c0101,&[1,0,0])?;
         Ok(true)
     }
     pub fn video_begin_completion(&mut self)->Result<(),Error> {
-        let render=self.render.as_mut().ok_or(HostError::Invalid)?;
+        // SAFETY: an empty batch references only the retained internal fence.
+        unsafe {self.video_begin_commands(&[])}
+    }
+    /// Trusted resident commands and referenced resources remain immutable and
+    /// owned until completion. Failed publication quarantines the shared VM.
+    pub unsafe fn video_begin_commands(&mut self,pushes:&[crate::nvidia_gr::Push])->Result<(),Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
         let q=render.video.as_mut().ok_or(HostError::Invalid)?;
         if q.failed || q.pending.is_some() {return Err(HostError::Denied.into());}
         let serial=q.serial.checked_add(1).ok_or(HostError::Invalid)?;
         let words=crate::nvidia_video::release(q.class_engine,q.va+8192,serial).map_err(|_|HostError::Invalid)?;
-        let descriptor=ce::entry(q.va,words.len()).map_err(|_|HostError::Invalid)?;
+        let completion=crate::nvidia_gr::Push {address:q.va,bytes:(words.len()*4) as u32,incomplete:false,no_prefetch:false};
+        if pushes.len()>510 {return Err(HostError::Invalid.into());}
+        let count=pushes.len()+1;
+        let next=crate::nvidia_gr::fifo_batch(pushes,completion,q.put,&mut q.entries[..count]).map_err(|_|HostError::Invalid)?;
+        render.channel.begin_external_stream(pushes)?;
         q.failed=true;
         if video_userd(self.copy.device,q.instance,0x88,None)?!=q.put {return Err(HostError::Denied.into());}
         // SAFETY: internal ring allocation is retained by the shared VM, and
         // previous semaphore plus GET completion revoked all GPU reads.
         unsafe {
             for (i,word) in words.iter().enumerate() {(q.cpu as *mut u32).add(i).write_volatile(*word);}
-            for (i,word) in descriptor.iter().enumerate() {
-                ((q.cpu+4096) as *mut u32).add(q.put as usize*2+i).write_volatile(*word);
+            for (i,entry) in q.entries[..count].iter().enumerate() {
+                for (j,word) in entry.iter().enumerate() {
+                    ((q.cpu+4096) as *mut u32).add(((q.put as usize+i)%512)*2+j).write_volatile(*word);
+                }
             }
         }
         render.channel.memory_publish(q.memory)?;
-        let next=(q.put+1)%512;
+        q.next=next;
         video_userd(self.copy.device,q.instance,0x8c,Some(next))?;
         self.copy.device.bar_window(0,0xbb0000,4096)?.write32(0x90,q.token)?;
         q.pending=Some(ce::ValueCompletion::new(serial,self.copy.host.now_ns(),2_000_000_000,10_000_000));
         q.fenced=false;q.failed=false;Ok(())
+    }
+    /// Qualify resident command submission and its shared-VM lifetime guard.
+    pub fn video_verify_owned_stream(&mut self)->Result<(),Error> {
+        let memory=self.render_allocate_memory(4096,4096)?;
+        let (address,cpu,_)=self.render_memory_map(memory)?;
+        let q=self.render.as_ref().and_then(|r|r.video.as_ref()).ok_or(HostError::Invalid)?;
+        let words=crate::nvidia_video::release(q.class_engine,q.va+8192,0).map_err(|_|HostError::Invalid)?;
+        // SAFETY: fresh owned allocation, no GPU reader until publication below.
+        unsafe {core::ptr::copy_nonoverlapping(words.as_ptr(),cpu.cast::<u32>(),words.len());}
+        let push=crate::nvidia_gr::Push {address,bytes:(words.len()*4) as u32,incomplete:false,no_prefetch:false};
+        unsafe {self.video_begin_commands(&[push])?;}
+        // Neither a second writer nor backing release may bypass NVDEC ownership.
+        if self.render_begin_completion().is_ok() || unsafe {self.render_free_memory(memory)}.is_ok() {
+            return Err(HostError::Denied.into());
+        }
+        while !self.video_poll_completion()? {core::hint::spin_loop();}
+        // SAFETY: completion and FIFO drain revoked every reader of this buffer.
+        unsafe {self.render_free_memory(memory)?;}
+        Ok(())
     }
     pub fn video_poll_completion(&mut self)->Result<bool,Error> {
         let result=self.poll_video_queue();
@@ -113,7 +145,7 @@ impl RetainedDisplay {
         if q.failed {return Err(HostError::Denied.into());}
         let mut pending=q.pending.take().ok_or(HostError::Invalid)?;
         q.failed=true;
-        let next=(q.put+1)%512;
+        let next=q.next;
         if !q.fenced {
             // SAFETY: retained coherent fence page; only the GPU writes this word.
             let value=unsafe {((q.cpu+8192) as *const u32).read_volatile()};
@@ -131,7 +163,8 @@ impl RetainedDisplay {
             class:q.class_engine,serial:q.serial+1,draining:true,value:get,get,next,source})? {
             q.pending=Some(pending);q.failed=false;return Ok(false);
         }
-        q.put=next;q.serial+=1;q.failed=false;Ok(true)
+        q.put=next;q.serial+=1;q.failed=false;
+        self.render.as_mut().unwrap().channel.end_external_stream();Ok(true)
     }
     pub(super) fn close_video_queue(&mut self)->Result<(),Error> {
         let Some(q)=self.render.as_ref().and_then(|r|r.video.as_ref()) else {return Ok(());};
