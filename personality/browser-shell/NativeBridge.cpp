@@ -25,6 +25,7 @@
 #include <LibURL/Parser.h>
 #include "../libc/browser-entry/entry.h"
 #include <AluminOSBrowser/OwnedTask.h>
+#include "../libc/browser/include/aluminos/display-v1.h"
 #include <LibWeb/HTML/TraversableNavigable.h>
 extern "C" {
 struct ShellSnapshot {u64 revision,focused;u32 output_width,output_height,count,output_count;};
@@ -127,9 +128,11 @@ JS::ThrowCompletionOr<Value> snapshot(u64 surface_view,JS::VM& vm)
     put(*output,"width"sv,Value(data.output_width));put(*output,"height"sv,Value(data.output_height));put(*result,"output"sv,output);
     auto outputs=TRY(JS::Array::create(realm,data.output_count));
     for (u32 i=0;i<data.output_count;++i) {
-        auto native=aluminos_shell_output_v1(i);auto item=JS::Object::create(realm,nullptr);
+        auto native=aluminos_shell_display_v1(i);auto item=JS::Object::create(realm,nullptr);
         put(*item,"x"sv,Value(native.x));put(*item,"y"sv,Value(native.y));
         put(*item,"width"sv,Value(native.width));put(*item,"height"sv,Value(native.height));
+        put(*item,"displayId"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,native.id));
+        put(*item,"refreshMilliHz"sv,Value(native.refresh_millihz));
         TRY(outputs->create_data_property_or_throw(i,item));
     }
     put(*result,"outputs"sv,outputs);
@@ -433,6 +436,11 @@ static void* compositor_main(void*)
 extern "C" uint32_t aluminos_shell_v1_start_desktop(uint64_t view,uint8_t const* html,size_t length)
 {
     auto data=aluminos_shell_snapshot_v1();
+    for (u32 i=0;i<data.output_count;++i) {
+        auto output=aluminos_shell_display_v1(i);
+        fprintf(stderr,"AluminOS: shell-display index=%u id=%llu x=%d y=%d width=%u height=%u refresh-millihz=%u\n",
+            i,static_cast<unsigned long long>(output.id),output.x,output.y,output.width,output.height,output.refresh_millihz);
+    }
     desktop_html={html,length};
     auto status=aluminos_shell_v1_create(view,data.output_width,data.output_height,html,length,install);
     if (status) return status;

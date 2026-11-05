@@ -282,6 +282,18 @@ def validate_browser_gpu_stop(serial):
     return True
 
 
+def basic_browser_complete(serial, events, summary, injected_at):
+    """A deadline bounds missing evidence; it is not a mandatory dwell time."""
+    from scanout_drag import inspect as inspect_drag
+    try:
+        inspect_drag(events, summary)
+        validate_browser_input(serial[injected_at:])
+        validate_browser_gpu_stop(serial)
+    except (ValueError, RuntimeError):
+        return False
+    return True
+
+
 def validate_browser_startup(serial):
     """Startup evidence only: this does not establish FPS, input or visual correctness."""
     lines = serial.splitlines()
@@ -1237,12 +1249,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         if browser_animation and drag.finished and not animation_stop_sent:
                             from browser_animation import stop as stop_animation
                             stop_animation(qmp,drag.summary(),lambda:(directory/'serial.log').read_text(),lambda:trace.collect(defer=True));animation_stop_sent=True
-                    if browser_observe and not browser_animation and not browser_windows and drag is not None and drag.finished:
+                    if not browser_animation and not browser_windows and not browser_scroll and drag is not None and drag.finished:
                         trace.collect(force=True)
-                        from scanout_drag import inspect as inspect_drag
-                        try:inspect_drag(trace.events,drag.summary())
-                        except ValueError:pass
-                        else:break
+                        if basic_browser_complete((directory/'serial.log').read_text(),trace.events,drag.summary(),injected_at):
+                            break
                     if browser_scroll and drag is not None and drag.finished and scroll_result is None:
                         trace.collect(force=True)
                         layout=trace.layouts.current

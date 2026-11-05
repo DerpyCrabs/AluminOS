@@ -50,6 +50,8 @@ pub struct BrowserOwner {
     hooks: Hooks,
     state: spin::Mutex<State>,
     #[cfg(feature="test-browser-mesa")] gpu:core::cell::UnsafeCell<crate::browser_gpu::Backend>,
+    // Immutable selected modes: frontend reads do not enter the GPU owner.
+    #[cfg(feature="test-browser-mesa")] output_timing:Vec<(u64,u32)>,
     // 0 running, 1 stop requested, 2 resources reclaimed. Only the compositor
     // writes completion, after retiring the last submitted frame.
     #[cfg(feature="test-browser-mesa")] compositor_stop:AtomicU64,
@@ -161,6 +163,15 @@ impl BrowserOwner {
         let runtime = Activation::new(hooks.fatal);
         let identity = aluminos_browser_services::Activation::new(hooks.fatal);
         #[cfg(feature="test-browser-mesa")]
+        let output_timing = {
+            let device=inputs.gpu.as_ref().unwrap_or_else(||(hooks.fatal)());
+            (0..device.render_output_count()).map(|index| {
+                let (display,head,mode)=device.render_output_mode(index).unwrap_or_else(|_|(hooks.fatal)());
+                let rate=mode.refresh_millihz().filter(|rate|*rate!=0).unwrap_or_else(||(hooks.fatal)());
+                ((u64::from(display)<<32)|u64::from(head),rate)
+            }).collect()
+        };
+        #[cfg(feature="test-browser-mesa")]
         let gpu=crate::browser_gpu::Backend::new(inputs.gpu.take().unwrap_or_else(||(hooks.fatal)()),host);
         let state=State::new(inputs).unwrap_or_else(|_|(hooks.fatal)());
         let result = Self {
@@ -170,6 +181,7 @@ impl BrowserOwner {
             hooks,
             state: spin::Mutex::new(state),
             #[cfg(feature="test-browser-mesa")] gpu:core::cell::UnsafeCell::new(gpu),
+            #[cfg(feature="test-browser-mesa")] output_timing,
             #[cfg(feature="test-browser-mesa")] compositor_stop:AtomicU64::new(0),
             surfaces: crate::native_surfaces::Registry::new(),
             callbacks,
@@ -729,6 +741,14 @@ impl BrowserOwner {
     }
     pub fn clear_preedit(&self) {
         self.state(|s| {if s.clear_preedit(){s.present_output(&self.surfaces,self.host).unwrap_or_else(|_|self.die());}})
+    }
+    #[cfg(feature="test-browser-shell")]
+    pub(crate) fn output_timing(&self,index:usize)->Option<(u64,u32)> {
+        self.assert_owner();
+        #[cfg(feature="test-browser-mesa")]
+        { self.output_timing.get(index).copied() }
+        #[cfg(not(feature="test-browser-mesa"))]
+        { let _=index;None }
     }
     pub(crate) fn state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         self.assert_state_context();

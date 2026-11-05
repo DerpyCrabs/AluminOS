@@ -21,6 +21,17 @@ def motion_fixture():
     return '\n'.join(rows)
 
 class AssignmentTests(unittest.TestCase):
+    def test_basic_browser_exits_only_after_motion_input_and_optional_shutdown(self):
+        import sys
+        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests/desktop-ux'))
+        with patch('scanout_drag.inspect') as motion, patch.object(v,'validate_browser_input') as inputs, patch.object(v,'validate_browser_gpu_stop') as shutdown:
+            self.assertTrue(v.basic_browser_complete('boot\ninput',[],{},5))
+            inputs.assert_called_with('input')
+            shutdown.assert_called_with('boot\ninput')
+            for validator,error in [(motion,ValueError('not returned')), (inputs,RuntimeError('missing release')), (shutdown,RuntimeError('not retired'))]:
+                validator.side_effect=error
+                self.assertFalse(v.basic_browser_complete('boot\ninput',[],{},5))
+                validator.side_effect=None
     def test_native_status_only_tolerates_qmp_disconnect_after_process_exit(self):
         proc, qmp = Mock(), Mock()
         qmp.call.return_value = {'running': True}

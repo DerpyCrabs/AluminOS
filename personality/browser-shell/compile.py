@@ -31,6 +31,7 @@ include,headers=stage_headers(source.parents[1],output,arch)
 records={'headers':headers,'target':arch,'compiler':sha(compiler),'compile_commands':sha(args.compile_commands),
          'native_surfaces':'-DALUMINOS_NATIVE_SURFACES=1' in flags,'sources':{},
          'helper':sha(__file__),'input_selection':sha(source/'compile_inputs.py')}
+records['display_abi']=sha(source/'../libc/browser/include/aluminos/display-v1.h')
 for header in source.glob('*.h'):records['sources'][header.name]=sha(header)
 for name in ('ShellView','Bindings','Embedding','NativeBridge'):
     command=flags[:]

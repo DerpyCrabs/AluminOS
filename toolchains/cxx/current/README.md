@@ -68,6 +68,17 @@ APIs. `run.SMVUAfst` on Spark qualifies a page moving between 720p/120 and
 and rejects malformed topology/rate updates without replacing accepted settings.
 This tests metadata delivery, not hardware refresh or measured frame production;
 the real desktop still needs to supply these values to the replacement frontend.
+The OS side now exposes `aluminos_shell_display_v1` (`display-v1.h`): session
+identity, geometry and selected raster refresh in millihertz, with zero rate for
+unknown firmware timing. Immutable timing metadata is captured before handing
+the device to its GPU owner. The existing shell snapshot includes these values.
+Both Mind cycles in `run.p23QClAx` compare this ABI's results with the actual
+programmed modes and repeated presentation (1920×1280/60 and 1920×1080/60).
+That run still uses the January desktop. Seven metadata-validator tests and
+49 harness tests pass on Spark; ordinary drag checks now finish when motion,
+input and any requested shutdown evidence are complete instead of consuming
+the full timeout. The changed early-exit path has host tests, not a new measured
+hardware-duration result yet.
 
 Display-list IPC snapshots frame properties at send time and retains immutable
 Rust command storage through a typed native attachment. WebContent no longer

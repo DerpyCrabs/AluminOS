@@ -43,6 +43,7 @@ class GPUObservations(unittest.TestCase):
     def test_every_configured_monitor_must_present_independently(self):
         serial='AluminOS: browser-native gpu-output index=0 x=0 y=0 width=1920 height=1280\nAluminOS: browser-native gpu-output index=1 x=1920 y=0 width=2560 height=1600'
         serial+='\nAluminOS: browser-native gpu-output-mode index=0 display=0x200 head=0 width=1920 height=1280 refresh-millihz=60000 pixel-clock-hz=156000000 htotal=2000 vtotal=1300\nAluminOS: browser-native gpu-output-mode index=1 display=0x400 head=1 width=2560 height=1600 refresh-millihz=119998 pixel-clock-hz=536920000 htotal=2720 vtotal=1645'
+        serial+='\nAluminOS: shell-display index=0 id=2199023255552 x=0 y=0 width=1920 height=1280 refresh-millihz=60000\nAluminOS: shell-display index=1 id=4398046511105 x=1920 y=0 width=2560 height=1600 refresh-millihz=119998'
         rows=self.frame()+self.frame(2,200,1900)
         secondary=[dict(r,view=1) for r in rows]
         timing=summarize(rows+secondary)
@@ -56,6 +57,10 @@ class GPUObservations(unittest.TestCase):
             with self.assertRaises(ValueError):validate_outputs(bad,timing)
         for bad in [summarize(rows),summarize(rows+secondary[:7])]:
             with self.assertRaises(ValueError):validate_outputs(serial,bad)
+        for bad in [serial.split('\nAluminOS: shell-display')[0],serial.replace('id=4398046511105','id=4398046511104'),
+                    serial.replace('height=1600 refresh-millihz=119998','height=1600 refresh-millihz=60000'),
+                    serial+'\n'+serial.splitlines()[-1]]:
+            with self.assertRaises(ValueError):validate_outputs(bad,timing)
 
     def test_partial_and_missing_frames_remain_visible(self):
         r=summarize(self.frame()+self.frame(2,200,1900)[:-1]+self.frame(3,300,2900))

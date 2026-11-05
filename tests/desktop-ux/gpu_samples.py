@@ -154,4 +154,20 @@ def validate_outputs(serial,timing):
         if len(frames)<2:raise ValueError('GPU output lacks repeated presentation')
         output['completed_frames']=len(frames)
         output['programmed_mode']=modes[index]
-    return dict(outputs=outputs,scope='Configured desktop rectangles, programmed raster timings and independently retired GPU frames; not physical monitor or measured refresh-rate verification')
+    validate_frontend_outputs(serial,outputs)
+    return dict(outputs=outputs,scope='Configured desktop rectangles, native frontend mode metadata, programmed raster timings and independently retired GPU frames; not physical monitor or measured refresh-rate verification')
+
+def validate_frontend_outputs(serial,outputs):
+    observed={}
+    prefix='AluminOS: shell-display '
+    for line in serial.splitlines():
+        if not line.startswith(prefix):continue
+        match=re.fullmatch(re.escape(prefix)+r'index=([0-9]+) id=([0-9]+) x=(-?[0-9]+) y=(-?[0-9]+) width=([0-9]+) height=([0-9]+) refresh-millihz=([0-9]+)',line)
+        if not match:raise ValueError('invalid frontend display metadata')
+        index,identity,x,y,width,height,rate=map(int,match.groups())
+        if index in observed or index not in outputs:raise ValueError('duplicate or unknown frontend output')
+        expected=outputs[index];mode=expected['programmed_mode']
+        if [x,y,width,height]!=expected['rectangle'] or identity!=(mode['display']<<32)|mode['head'] or rate!=mode['refresh_millihz']:
+            raise ValueError('frontend display metadata disagrees with programmed mode')
+        observed[index]=identity
+    if set(observed)!=set(outputs):raise ValueError('missing frontend display metadata')

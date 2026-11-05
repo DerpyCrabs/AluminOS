@@ -20,6 +20,17 @@ pub extern "C" fn aluminos_shell_output_v1(index:u32)->Output {
  let owner=shell_owner();owner.assert_owner();
  owner.state(|s|s.desktop.output_layout().outputs().get(index as usize).map_or_else(Output::default,|r|Output{x:r.x,y:r.y,width:r.width,height:r.height}))
 }
+#[repr(C)]
+#[derive(Default)]
+pub struct DisplayOutput {pub id:u64,pub x:i32,pub y:i32,pub width:u32,pub height:u32,pub refresh_millihz:u32,pub reserved:u32}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_display_v1(index:u32)->DisplayOutput {
+ let owner=shell_owner();owner.assert_owner();
+ let geometry=aluminos_shell_output_v1(index);
+ if geometry.width==0 || geometry.height==0 {return DisplayOutput::default();}
+ let (id,refresh_millihz)=owner.output_timing(index as usize).unwrap_or((0,0));
+ DisplayOutput{id,x:geometry.x,y:geometry.y,width:geometry.width,height:geometry.height,refresh_millihz,reserved:0}
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_window_v1(index:u32)->Window {
  // Creation order is stable across compositor focus/stack changes. A sequence
