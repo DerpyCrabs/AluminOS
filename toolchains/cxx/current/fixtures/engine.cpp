@@ -33,6 +33,7 @@ uint32_t current_filesystem_probe();
 #ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
 uint32_t current_compositor_probe();
 uint32_t current_images_probe();
+uint32_t current_request_control_probe();
 #endif
 #endif
 #ifdef ALUMINOS_CURRENT_PAGE
@@ -84,6 +85,9 @@ extern "C" uint32_t aluminos_native_entry_v1()
     if (auto error = current_request_body_probe()) return error;
     if (auto error = current_request_service_probe()) return error;
     if (auto error = current_kernel_http_probe()) return error;
+#ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
+    if (auto error = current_request_control_probe()) return error;
+#endif
     if (auto error = current_filesystem_probe()) { fprintf(stderr, "current-filesystem: failure=%u errno=%d\n", error, errno); return error; }
     if (auto error = current_fonts_probe()) { fprintf(stderr, "current-fonts: failure=%u errno=%d\n", error, errno); return error; }
     for (unsigned lifetime = 0; lifetime < 4; ++lifetime)

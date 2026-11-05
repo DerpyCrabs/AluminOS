@@ -24,7 +24,8 @@ A second simultaneous WebContent returns `EBUSY` because this address space
 supports one Web VM. Unsupported helper/options fail explicitly. This trusted
 component transport does not provide process isolation.
 
-The browser factory implements WebContent, Compositor and ImageDecoder lifetimes.
+The browser factory implements WebContent, Compositor, ImageDecoder and, when
+given the network-owner backend, RequestServer lifetimes.
 The current ImageDecoder service verifies synchronous/asynchronous PNG pixels,
 malformed input, independent services and shutdown with pending jobs. JPEG XL
 is disabled because its Rust decoder needs panic unwinding. Canvas2D is enabled;
@@ -52,11 +53,21 @@ asynchronous `NativeHttpBackend`. It publishes four immutable shared buffers,
 pauses the source at capacity, and retains at most one extra 64-KiB decoded batch.
 Partial reads do not release credit. Cancellation/disconnection destroys source
 operations; request IDs cannot be reused by late callbacks. Invalid methods and
-headers close the connection. Credentialed requests, transfer leases and
-cache-only misses explicitly fail pending UI cookie/HSTS and transfer integration.
+headers close the connection. The standalone service rejects credentialed
+requests; the browser control service retrieves cookies from the upstream
+RequestControlClient and waits for response-cookie/HSTS storage acknowledgement
+before publishing headers or body. Bound clients must use permitted site keys;
+client IDs remain unique across native service instances. Control disconnection
+cancels every owned source. Transfer leases and cache-only misses still fail.
 The seven service regressions use a scripted source with the real IPC service and
 RequestClient, including active disconnect and a source violating the pause limit.
-This service is not yet installed in the browser factory. `KernelHttpBackend`
+The factory accepts disabled disk caching and the OS resolver; unsupported
+site-specific server, extra certificate, proxy and custom-DNS options fail
+explicitly. A real control/client fixture exercises the factory across UI and
+network owners, storage ordering, credential omission, cancellation during cookie
+lookup and control shutdown with an active source. Its silent-source check uses
+a test-only timer to observe admission; ordinary service delivery adds no polling.
+`KernelHttpBackend`
 implements the v2 ABI adapter and real response exports, with monotonic routing
 identities, borrowed body delivery, copied header ownership and cancellation that
 suppresses late callbacks. Its fixture injects a scripted ABI driver and covers
@@ -80,9 +91,10 @@ this new ABI is still unverified. The underlying TCP/TLS pause/resume tests are 
 
 Latest complete evidence:
 
-- CPU services: `target/remote-evidence/spark-2/run.uwE3nR04/`, invocation
-  `run-1793855890827139301-3176663`: bounded response-body delivery, production
-  request-service and kernel-adapter lifecycles with scripted sources, four
+- CPU services: `target/remote-evidence/spark-2/run.lG8RGtn6/`, invocation
+  `run-1793857440361432317-3464195`: control/client cookie and HSTS exchange,
+  bounded response-body delivery, request-service and kernel-adapter lifecycles
+  with scripted sources, four
   alternating WebContent owners, composed frames and image-decoder lifecycles.
 - A2000: `target/remote-evidence/mind/run.VitzhRWN/`, invocation
   `run-1793852053591670407-149157`: both host cycles passed. Each includes actual

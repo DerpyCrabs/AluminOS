@@ -2,6 +2,7 @@
 #include "BrowserServices.h"
 #include "WebContentService.h"
 #include "ImageDecoderService.h"
+#include "RequestService.h"
 #include <AK/Atomic.h>
 #include <AK/AtomicRefCounted.h>
 #include <LibCore/EventLoop.h>
@@ -12,6 +13,7 @@ namespace {
 struct State final : AtomicRefCounted<State> {
     Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend;
     NativePresentationFactory create_presentation;
+    NativeHttpBackend* http { nullptr }; // Borrowed, lives on the GPU/network owner.
     Atomic<bool> web_active { false };
 };
 struct WebLease {
@@ -36,14 +38,23 @@ private:
 }
 WebView::Process::NativeFactory browser_service_factory(Gfx::SystemFontProvider& fonts,
     NonnullRefPtr<Core::WeakEventLoopReference> gpu_owner,
-    Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend, NativePresentationFactory create_presentation)
+    Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend, NativePresentationFactory create_presentation,
+    NativeHttpBackend* http)
 {
     auto state = adopt_ref(*new State);
     state->create_backend = move(create_backend);
     state->create_presentation = move(create_presentation);
+    state->http = http;
     return [&fonts, gpu_owner = move(gpu_owner), state](
         WebView::ProcessType type, Core::ProcessSpawnOptions const& options, IPC::TransportHandle handle)
         -> ErrorOr<NonnullOwnPtr<NativeComponent>> {
+        if (type == WebView::ProcessType::RequestServer) {
+            if (!state->http) return Error::from_errno(ENOTSUP);
+            TRY(validate_request_server_options(options.arguments));
+            return NativeComponent::start_on_loop(gpu_owner, [handle = move(handle), state]() mutable {
+                return create_request_control_service(move(handle), *state->http);
+            });
+        }
         if (type == WebView::ProcessType::ImageDecoder) {
             return NativeComponent::start([handle = move(handle)]() mutable {
                 return create_image_decoder_service(move(handle));

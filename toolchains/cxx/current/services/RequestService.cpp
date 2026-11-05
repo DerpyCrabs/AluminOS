@@ -1,30 +1,63 @@
 // SPDX-License-Identifier: MIT
 #include "RequestService.h"
 #include <AK/Checked.h>
+#include <AK/Atomic.h>
 #include <AK/HashMap.h>
 #include <LibCore/EventLoop.h>
 #include <LibHTTP/Method.h>
 #include <LibHTTP/Port.h>
+#include <LibHTTP/Cookie/ParsedCookie.h>
+#include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
 #include <LibIPC/ConnectionToServer.h>
 #include <LibRequests/WebSocket.h>
+#include <LibURL/Site.h>
 #include <RequestServer/RequestClientEndpoint.h>
 #include <RequestServer/RequestServerEndpoint.h>
+#include <RequestServer/RequestServerControlEndpoint.h>
+#include <RequestServer/RequestServerControlClientEndpoint.h>
 
 namespace AluminOS {
 namespace {
 constexpr size_t chunk_size = 64 * KiB;
 constexpr unsigned window_size = 4;
 constexpr size_t request_limit = 64;
+AK::Atomic<unsigned> next_client_id { 1 };
 
-class Connection final : public IPC::ConnectionToServer<RequestServerEndpoint, RequestClientEndpoint> {
+class DataConnection final : public IPC::ConnectionToServer<RequestServerEndpoint, RequestClientEndpoint> {
 public:
-    Connection(NonnullOwnPtr<IPC::Transport> transport, NativeHttpBackend& backend, int id)
+    DataConnection(NonnullOwnPtr<IPC::Transport> transport, NativeHttpBackend& backend, int id)
         : IPC::ConnectionToServer<RequestServerEndpoint, RequestClientEndpoint>(*this, move(transport))
         , m_backend(backend), m_id(id) { }
     void stop()
     {
         m_requests.clear(); // Operations cancel before the IPC endpoint disappears.
         shutdown();
+    }
+    Function<void()> on_disconnect;
+    Function<void(u64, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&)> retrieve_cookie;
+    Function<void(u64, URL::URL const&, Optional<HTTP::Cookie::PartitionContext> const&, Vector<HTTP::Cookie::ParsedCookie>, Optional<HTTP::HSTS::ParsedHSTSPolicy>)> store_response;
+    void require_site_binding() { m_bound = true; }
+    void bind(Utf16String top, Optional<Utf16String> frame)
+    {
+        for (auto const& site : m_sites) if (site.top == top && site.frame == frame) return;
+        m_sites.append({ move(top), move(frame) });
+    }
+    void retrieved_cookie(u64 id, u64 token, String cookie)
+    {
+        auto* request = find(id);
+        if (!request || token != id || !request->waiting_cookie) return;
+        if (!HTTP::is_header_value(cookie)) { protocol_error(); return; }
+        request->waiting_cookie = false;
+        if (!cookie.is_empty()) request->pending->headers.append({ "Cookie", cookie.to_byte_string() });
+        begin(id, *request);
+    }
+    void stored_response(u64 id, u64 token)
+    {
+        auto* request = find(id);
+        if (!request || token != id || !request->waiting_store) return;
+        request->waiting_store = false;
+        publish_headers(id, *request);
+        flush(id, *request);
     }
 private:
     struct Request {
@@ -36,6 +69,12 @@ private:
         unsigned outstanding { 0 };
         bool headers { false }, terminal { false }, sent_finish { false }, flush_scheduled { false };
         Optional<Requests::NetworkError> error;
+        Optional<NativeHttpRequest> pending;
+        URL::URL url;
+        Optional<HTTP::Cookie::PartitionContext> partition;
+        bool credentials { false }, waiting_cookie { false }, waiting_store { false };
+        Vector<HTTP::Header> response_headers;
+        u32 status { 0 };
     };
     Request* find(u64 id)
     {
@@ -46,15 +85,17 @@ private:
     {
         dbgln("Native RequestServer: invalid client message");
         stop();
-        NativeComponent::request_exit(0);
+        disconnected();
     }
-    void die() override { m_requests.clear(); NativeComponent::request_exit(0); }
+    void disconnected() { if (on_disconnect) on_disconnect(); else NativeComponent::request_exit(0); }
+    void die() override { m_requests.clear(); disconnected(); }
     Messages::RequestServer::IsSupportedProtocolResponse is_supported_protocol(ByteString protocol) override
     { return { m_backend.supports_protocol(protocol) }; }
     Messages::RequestServer::GetClientIdResponse get_client_id() override { return { m_id }; }
 
     void flush(u64 id, Request& request)
     {
+        if (request.waiting_store || request.waiting_cookie) return;
         if (request.length && request.outstanding < window_size) {
             auto length = exchange(request.length, 0);
             // Relinquish this allocation permanently. A delayed receiver may
@@ -66,14 +107,14 @@ private:
             request.sent_finish = true;
             async_request_finished(id, request.total, {}, request.error);
         }
-        if (!request.terminal)
+        if (!request.terminal && request.operation)
             request.operation->pause(request.outstanding == window_size);
         if (request.sent_finish && !request.outstanding) m_requests.remove(id);
     }
     void schedule_flush(u64 id, Request& request)
     {
         if (exchange(request.flush_scheduled, true)) return;
-        Core::deferred_invoke([weak = make_weak_ptr<Connection>(), id] {
+        Core::deferred_invoke([weak = make_weak_ptr<DataConnection>(), id] {
             if (auto self = weak.strong_ref()) {
                 if (auto* request = self->find(id)) {
                     request->flush_scheduled = false;
@@ -91,7 +132,8 @@ private:
         if (!request->headers && !error.has_value()) request->error = Requests::NetworkError::IncompleteContent;
         // Do not destroy an operation while executing its completion callback.
         // Cancellation is idempotent and stops its producer without deleting it.
-        request->operation->cancel();
+        if (request->operation) request->operation->cancel();
+        request->waiting_cookie = false;
         schedule_flush(id, *request);
     }
     void body(u64 id, ReadonlyBytes bytes)
@@ -101,7 +143,7 @@ private:
         if (!request->headers) { finish(id, Requests::NetworkError::IncompleteContent); return; }
         while (!bytes.is_empty()) {
             if (request->length == chunk_size) {
-                if (request->outstanding == window_size) {
+                if (request->waiting_store || request->outstanding == window_size) {
                     // Backend violated its bounded decoded-batch contract. Never
                     // turn a stalled consumer into an unbounded body allocation.
                     finish(id, Requests::NetworkError::IncompleteContent); return;
@@ -121,7 +163,7 @@ private:
             request->length += count;
             request->total = total.value();
             bytes = bytes.slice(count);
-            if (request->length == chunk_size && request->outstanding < window_size) flush(id, *request);
+            if (!request->waiting_store && request->length == chunk_size && request->outstanding < window_size) flush(id, *request);
         }
         schedule_flush(id, *request);
     }
@@ -143,33 +185,85 @@ private:
         if (!m_backend.supports_protocol(url.scheme()) || (url.port().has_value() && HTTP::is_bad_port(*url.port()))) {
             async_request_finished(id, 0, {}, Requests::NetworkError::MalformedUrl); return;
         }
-        // This anonymous data-plane service does not maintain any shared cache,
-        // cookies or network partition state. Do not pretend a credentialed fetch
-        // or cache-only hit succeeded before its control policy is implemented.
-        if (credentials != HTTP::Cookie::IncludeCredentials::No || lease || m_requests.size() >= request_limit
-            || cache_mode == HTTP::CacheMode::OnlyIfCached) {
+        if (lease || m_requests.size() >= request_limit || cache_mode == HTTP::CacheMode::OnlyIfCached
+            || !may_use(isolation_key, url)) {
             async_request_finished(id, 0, {}, Requests::NetworkError::Unknown); return;
         }
-        auto weak = make_weak_ptr<Connection>();
-        auto operation = m_backend.start({ move(method), move(url), move(headers), move(body), cache_mode, move(isolation_key) }, {
+        auto request = make<Request>();
+        request->url = url;
+        request->credentials = credentials == HTTP::Cookie::IncludeCredentials::Yes;
+        if (isolation_key.has_value()) request->partition = HTTP::Cookie::PartitionContext { isolation_key->top_level_site, isolation_key->has_cross_site_ancestor };
+        request->pending = NativeHttpRequest { move(method), move(url), move(headers), move(body), cache_mode, move(isolation_key) };
+        auto* admitted = request.ptr();
+        m_requests.set(id, move(request));
+        if (notify_miss) async_request_requires_network(id);
+        if (admitted->credentials) {
+            if (!retrieve_cookie) { finish(id, Requests::NetworkError::RequestServerDied); return; }
+            admitted->waiting_cookie = true;
+            retrieve_cookie(id, admitted->url, admitted->partition);
+        } else begin(id, *admitted);
+    }
+    bool may_use(Optional<HTTP::NetworkIsolationKey> const& key, URL::URL const& url) const
+    {
+        if (!m_bound) return true;
+        if (!key.has_value()) return false;
+        bool known_top = false;
+        for (auto const& site : m_sites) {
+            if (site.top != key->top_level_site) continue;
+            known_top = true;
+            if (!key->frame_site.has_value() || site.frame == key->frame_site) return true;
+        }
+        auto destination = URL::Site::serialize_for_partitioning(url.origin());
+        if (!destination.has_value() || key->frame_site != destination) return false;
+        return (key->is_subframe_document && known_top)
+            || (!key->is_subframe_document && key->is_cross_site_main_frame_navigation && key->top_level_site == *destination);
+    }
+    void begin(u64 id, Request& request)
+    {
+        auto weak = make_weak_ptr<DataConnection>();
+        auto operation = m_backend.start(*request.pending, {
             [weak, id](u32 status, Vector<HTTP::Header> response_headers) {
-                if (auto self = weak.strong_ref()) {
-                    auto* request = self->find(id);
-                    if (!request || request->terminal) return;
-                    if (exchange(request->headers, true)) { self->finish(id, Requests::NetworkError::IncompleteContent); return; }
-                    self->async_headers_became_available(id, move(response_headers), status, {}, {}, 0, {}, Requests::CacheState::NotCached, {});
-                }
+                if (auto self = weak.strong_ref()) self->received_headers(id, status, move(response_headers));
             },
             [weak, id](ReadonlyBytes bytes) { if (auto self = weak.strong_ref()) self->body(id, bytes); },
             [weak, id](Optional<Requests::NetworkError> error) { if (auto self = weak.strong_ref()) self->finish(id, error); }
         });
-        if (operation.is_error()) { async_request_finished(id, 0, {}, Requests::NetworkError::Unknown); return; }
-        auto request = make<Request>();
-        request->operation = operation.release_value();
-        auto* admitted = request.ptr();
-        m_requests.set(id, move(request));
-        if (notify_miss) async_request_requires_network(id);
-        admitted->operation->pause(false);
+        request.pending.clear();
+        if (operation.is_error()) { finish(id, Requests::NetworkError::Unknown); return; }
+        request.operation = operation.release_value();
+        request.operation->pause(false);
+    }
+    void publish_headers(u64 id, Request& request)
+    {
+        async_headers_became_available(id, move(request.response_headers), request.status, {}, {}, 0, {}, Requests::CacheState::NotCached, {});
+    }
+    void received_headers(u64 id, u32 status, Vector<HTTP::Header> headers)
+    {
+        auto* request = find(id);
+        if (!request || request->terminal) return;
+        if (exchange(request->headers, true)) { finish(id, Requests::NetworkError::IncompleteContent); return; }
+        request->status = status;
+        Vector<HTTP::Cookie::ParsedCookie> cookies;
+        Optional<HTTP::HSTS::ParsedHSTSPolicy> hsts;
+        bool saw_hsts = false;
+        for (auto const& header : headers) {
+            if (request->credentials && header.name.equals_ignoring_ascii_case("Set-Cookie"sv)) {
+                if (auto text = String::from_utf8(header.value.view()); !text.is_error()) {
+                    if (auto cookie = HTTP::Cookie::parse_cookie(request->url, text.value()); cookie.has_value()) cookies.append(cookie.release_value());
+                }
+            }
+            if (!saw_hsts && request->url.scheme() == "https"sv && request->url.host().has_value()
+                && request->url.host()->is_domain() && header.name.equals_ignoring_ascii_case("Strict-Transport-Security"sv)) {
+                saw_hsts = true;
+                hsts = HTTP::HSTS::parse_header(header.value);
+            }
+        }
+        request->response_headers = move(headers);
+        if (store_response && (!cookies.is_empty() || hsts.has_value())) {
+            request->waiting_store = true;
+            request->operation->pause(true);
+            store_response(id, request->url, request->partition, move(cookies), move(hsts));
+        } else publish_headers(id, *request);
     }
     void native_body_consumed(u64 id) override
     {
@@ -197,19 +291,146 @@ private:
     NativeHttpBackend& m_backend;
     int m_id;
     Optional<u64> m_last_id;
+    struct Site { Utf16String top; Optional<Utf16String> frame; };
+    Vector<Site> m_sites;
+    bool m_bound { false };
     HashMap<u64, NonnullOwnPtr<Request>> m_requests;
+};
+class Control final : public IPC::ConnectionToServer<RequestServerControlEndpoint, RequestServerControlClientEndpoint> {
+public:
+    Control(NonnullOwnPtr<IPC::Transport> transport, NativeHttpBackend& backend)
+        : IPC::ConnectionToServer<RequestServerControlEndpoint, RequestServerControlClientEndpoint>(*this, move(transport)), m_backend(backend) { }
+    void stop()
+    {
+        for (auto& entry : m_clients) {
+            entry.value->on_disconnect = nullptr;
+            entry.value->stop();
+        }
+        m_clients.clear();
+        shutdown();
+    }
+private:
+    void die() override { stop(); NativeComponent::request_exit(0); }
+    void unsupported(StringView operation)
+    {
+        dbgln("Native RequestServer: unsupported control operation {}", operation);
+        die();
+    }
+    struct Client { IPC::TransportHandle handle; int id; };
+    ErrorOr<Client> connect(RequestServer::IsPrivate privacy, RequestServer::SiteBinding binding)
+    {
+        if ((privacy != RequestServer::IsPrivate::No && privacy != RequestServer::IsPrivate::Yes)
+            || (binding != RequestServer::SiteBinding::Bound && binding != RequestServer::SiteBinding::Unrestricted))
+            return Error::from_errno(EINVAL);
+        if (m_clients.size() >= 64) return Error::from_errno(ENOSPC);
+        auto candidate = next_client_id.load();
+        do {
+            if (candidate >= NumericLimits<int>::max()) return Error::from_errno(ENOSPC);
+        } while (!next_client_id.compare_exchange_strong(candidate, candidate + 1));
+        int id = candidate;
+        auto pair = TRY(IPC::Transport::create_paired());
+        auto connection = adopt_ref(*new DataConnection(move(pair.local), m_backend, id));
+        if (binding == RequestServer::SiteBinding::Bound) connection->require_site_binding();
+        auto weak = make_weak_ptr<Control>();
+        connection->on_disconnect = [weak, id] {
+            Core::deferred_invoke([weak, id] {
+                if (auto self = weak.strong_ref()) {
+                    if (self->m_clients.remove(id)) self->async_client_disconnected(id);
+                }
+            });
+        };
+        connection->retrieve_cookie = [weak, id](u64 request, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition) {
+            if (auto self = weak.strong_ref()) self->async_retrieve_http_cookie(id, request, RequestServer::RequestType::Fetch, request, url, partition);
+        };
+        connection->store_response = [weak, id](u64 request, URL::URL const& url, Optional<HTTP::Cookie::PartitionContext> const& partition,
+            Vector<HTTP::Cookie::ParsedCookie> cookies, Optional<HTTP::HSTS::ParsedHSTSPolicy> hsts) {
+            if (auto self = weak.strong_ref()) self->async_store_response_cookies_and_hsts_policy(id, request, request, url, partition, move(cookies), move(hsts));
+        };
+        m_clients.set(id, move(connection));
+        return Client { move(pair.remote_handle), id };
+    }
+    Messages::RequestServerControl::ConnectNewClientResponse connect_new_client(RequestServer::IsPrivate privacy, RequestServer::SiteBinding binding) override
+    {
+        auto result = connect(privacy, binding);
+        if (result.is_error()) return { {}, -1 };
+        return { move(result.value().handle), result.value().id };
+    }
+    Messages::RequestServerControl::ConnectNewClientsResponse connect_new_clients(size_t count, RequestServer::IsPrivate privacy, RequestServer::SiteBinding binding) override
+    {
+        Vector<IPC::TransportHandle> handles;
+        Vector<int> ids;
+        if (count > 64 - m_clients.size()) return { move(handles), move(ids) };
+        for (size_t i = 0; i < count; ++i) {
+            auto result = connect(privacy, binding);
+            if (result.is_error()) {
+                for (auto id : ids) { m_clients.get(id).value()->stop(); m_clients.remove(id); }
+                return { {}, {} };
+            }
+            handles.append(move(result.value().handle));
+            ids.append(result.value().id);
+        }
+        return { move(handles), move(ids) };
+    }
+    void bind_client_to_site(int id, Utf16String top, Optional<Utf16String> frame) override
+    { if (auto client = m_clients.get(id); client.has_value()) client.value()->bind(move(top), move(frame)); }
+    void retrieved_http_cookie(int id, u64 request, RequestServer::RequestType type, u64 token, String cookie) override
+    {
+        if (type != RequestServer::RequestType::Fetch) return;
+        if (auto client = m_clients.get(id); client.has_value()) client.value()->retrieved_cookie(request, token, move(cookie));
+    }
+    void stored_response_cookies_and_hsts_policy(int id, u64 request, u64 token) override
+    { if (auto client = m_clients.get(id); client.has_value()) client.value()->stored_response(request, token); }
+    void set_disk_cache_settings(HTTP::DiskCacheSettings) override { async_disk_cache_size_changed(0); }
+    void set_use_system_dns() override { } // The native backend uses the OS resolver.
+    void set_dns_server(ByteString, u16, bool, bool) override { unsupported("custom DNS"sv); }
+    void set_proxy_configuration(HTTP::ProxyConfiguration proxy) override { if (!proxy.is_empty()) unsupported("proxy"sv); }
+    void set_performance_monitor_enabled(bool enabled) override { if (enabled) unsupported("network monitor"sv); }
+    void estimate_cache_size_accessed_since(u64 id, UnixDateTime) override { async_estimated_cache_size(id, {}); }
+    void remove_cache_entries_accessed_since(u64 id, UnixDateTime) override { async_removed_cache_entries(id); }
+    void retrieve_cache_access_profile(u64 id, AK::Duration) override { async_retrieved_cache_access_profile(id, {}); }
+    void remove_cache_entries_accessed_before(UnixDateTime) override { }
+    NativeHttpBackend& m_backend;
+    HashMap<int, NonnullRefPtr<DataConnection>> m_clients;
+};
+class ControlService final : public ComponentService {
+public:
+    ControlService(NonnullOwnPtr<IPC::Transport> transport, NativeHttpBackend& backend)
+        : m_connection(adopt_ref(*new Control(move(transport), backend))) { }
+    void shutdown() override { m_connection->stop(); m_connection = nullptr; }
+private:
+    RefPtr<Control> m_connection;
 };
 class Service final : public ComponentService {
 public:
     Service(NonnullOwnPtr<IPC::Transport> transport, NativeHttpBackend& backend, int id)
-        : m_connection(adopt_ref(*new Connection(move(transport), backend, id))) { }
+        : m_connection(adopt_ref(*new DataConnection(move(transport), backend, id))) { }
     void shutdown() override { m_connection->stop(); m_connection = nullptr; }
 private:
-    RefPtr<Connection> m_connection;
+    RefPtr<DataConnection> m_connection;
 };
 }
 NativeComponent::InitResult create_request_service(IPC::TransportHandle handle, NativeHttpBackend& backend, int id)
 {
     return make<Service>(TRY(handle.create_transport()), backend, id);
+}
+NativeComponent::InitResult create_request_control_service(IPC::TransportHandle handle, NativeHttpBackend& backend)
+{
+    return make<ControlService>(TRY(handle.create_transport()), backend);
+}
+ErrorOr<void> validate_request_server_options(ReadonlySpan<ByteString> arguments)
+{
+    for (size_t i = 0; i < arguments.size(); ++i) {
+        if (arguments[i] == "--disable-sandbox"sv) continue;
+        if (arguments[i] == "--cache-path"sv) {
+            if (++i == arguments.size()) return Error::from_errno(EINVAL);
+            continue; // No disk cache is opened in the native service.
+        }
+        if (arguments[i] == "--http-disk-cache-mode"sv) {
+            if (++i == arguments.size()) return Error::from_errno(EINVAL);
+            if (arguments[i] == "disabled"sv) continue;
+        }
+        return Error::from_errno(ENOTSUP);
+    }
+    return {};
 }
 }
