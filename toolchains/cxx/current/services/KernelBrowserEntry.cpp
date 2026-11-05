@@ -489,14 +489,14 @@ ViewMetadata view_metadata(u64 view)
 {
     aluminos_browser_v1_assert_owner_thread();
     if (!root || root->closed || root->shared->stopping.load()
-        || (view != root->shared->view_id && !root->shell_installers.contains(view))) return {};
+        || !root->sizes.contains(view)) return {};
     MutexLocker lock(root->shared->metadata_mutex);
     return root->shared->metadata.get(view).value_or(AluminOSShell::ViewMetadata {});
 }
 u32 navigate_history(u64 view, int delta)
 {
     aluminos_browser_v1_assert_owner_thread();
-    if (!root || (view != root->shared->view_id && !root->shell_installers.contains(view))) return ALUMINOS_BROWSER_ENTRY_STATE;
+    if (!root || !root->sizes.contains(view)) return ALUMINOS_BROWSER_ENTRY_STATE;
     if (delta < -1 || delta > 1) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
     return post_view(view,[delta](auto& frontend) {
         if (delta) frontend.traverse_the_history_by_delta(delta);
@@ -562,7 +562,7 @@ GC::Ptr<Web::DOM::Document> active_document(u64 id)
 extern "C" u32 aluminos_shell_v1_close(u64 id)
 {
     aluminos_browser_v1_assert_owner_thread();
-    if (!root || root->closed || !root->shell_installers.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
+    if (!root || root->closed || (!root->sizes.contains(id) || id == root->shared->view_id)) return ALUMINOS_BROWSER_ENTRY_STATE;
     auto status = post_views([shared = root->shared,id](auto& views) {
         views.close(id);
         MutexLocker lock(shared->metadata_mutex);
@@ -592,4 +592,52 @@ extern "C" void aluminos_shell_v1_notify(u64 id)
     });
     // Notifications before binding or after revocation have no recipient.
     if (result.is_error()) VERIFY(result.error().code() == ENOENT);
+}
+
+extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(u64 id,u32 width,u32 height,
+    uint8_t const* bytes,size_t length,AluminOSShell::InstallBindings installer,
+    AluminOSShell::ViewProfile const* profile,bool displayed)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root || root->closed || root->shared->stopping.load()) return {ALUMINOS_BROWSER_ENTRY_STATE,0};
+    if (!id || id <= root->last_view || !dimensions(width,height)) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
+    auto url = parse_url(bytes,length);
+    if (url.is_error() || url.value().serialized_host().is_empty()) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
+    // Application-owned profile routing and hidden runtime documents need their
+    // own upstream service contracts. Never silently grant them browser storage
+    // or install privileged bindings into arbitrary network documents.
+    if (installer || profile || !displayed) return {ALUMINOS_BROWSER_ENTRY_ENGINE,0};
+    RefPtr<NativeFrameCapture> capture;
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    capture = capture_frame(id,width,height);
+#endif
+    auto status = post_views([shared = root->shared,id,width,height,url = url.release_value(),capture = move(capture)](auto& views) mutable {
+        auto created = views.open_url(id,{width,height},url,move(capture));
+        if (created.is_error()) { shared->stopping.store(true); return; }
+        observe_metadata(shared,*created.value(),id);
+    });
+    if (status) return {status,0};
+    root->last_view = id;
+    root->sizes.set(id,{width,height});
+    return {0,1};
+}
+extern "C" u32 aluminos_shell_v1_open_url(u64 id,u32 width,u32 height,
+    uint8_t const* bytes,size_t length,AluminOSShell::InstallBindings installer,AluminOSShell::ViewProfile const* profile)
+{
+    return aluminos_shell_v1_open_url_result(id,width,height,bytes,length,installer,profile,true).status;
+}
+extern "C" u32 aluminos_shell_v1_load_url(u64 id,uint8_t const* bytes,size_t length)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    auto url = parse_url(bytes,length);
+    if (url.is_error() || url.value().serialized_host().is_empty()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    auto status = post_view(id,[url = url.release_value()](auto& view) {
+        view.on_load_finish = nullptr;
+        view.load(url);
+    });
+    if (!status) {
+        root->documents.revoke(id);
+        root->shell_installers.remove(id);
+    }
+    return status == ALUMINOS_BROWSER_ENTRY_QUEUE_FULL ? ALUMINOS_INTERACTION_BUSY : status;
 }

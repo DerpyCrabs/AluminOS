@@ -122,15 +122,15 @@ private:
 };
 class Operation final : public AluminOS::NativeHttpOperation {
 public:
-    explicit Operation(AluminOS::NativeHttpCallbacks callbacks) : m_callbacks(move(callbacks))
+    Operation(AluminOS::NativeHttpCallbacks callbacks, StringView html) : m_callbacks(move(callbacks))
     {
         // Exceed the retained lease window before the meaningful HTML. Normal
         // navigation must release its sniffing lease and keep streaming.
-        m_body = MUST(ByteBuffer::create_uninitialized(512 * KiB + page_html.length() + 7));
+        m_body = MUST(ByteBuffer::create_uninitialized(512 * KiB + html.length() + 7));
         memcpy(m_body.data(), "<!--", 4);
         memset(m_body.data() + 4, ' ', 512 * KiB);
         memcpy(m_body.data() + 4 + 512 * KiB, "-->", 3);
-        memcpy(m_body.data() + 7 + 512 * KiB, page_html.characters_without_null_termination(), page_html.length());
+        memcpy(m_body.data() + 7 + 512 * KiB, html.characters_without_null_termination(), html.length());
         m_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(1), [this] {
             if (m_done) return;
             if (!m_sent) m_callbacks.headers(200, { { "Content-Type", "text/html; charset=utf-8" } });
@@ -167,10 +167,15 @@ public:
     ErrorOr<NonnullOwnPtr<AluminOS::NativeHttpOperation>> start(AluminOS::NativeHttpRequest const& request, AluminOS::NativeHttpCallbacks callbacks) override
     {
         VERIFY(m_owner.is_current_thread());
-        if (request.method != "GET" || request.url.serialize() != "https://example.invalid/native-frontend"sv)
-            return Error::from_errno(ENOENT);
+        if (request.method != "GET") return Error::from_errno(ENOENT);
+        auto url = request.url.serialize();
+        StringView html;
+        if (url == "https://example.invalid/native-frontend"sv) html = page_html;
+        else if (url == "https://example.invalid/second-native"sv)
+            html = "<!doctype html><title>second-native-tab</title><style>html{background:lime}</style>"sv;
+        else return Error::from_errno(ENOENT);
         m_observed.requests.fetch_add(1);
-        return make<Operation>(move(callbacks));
+        return make<Operation>(move(callbacks),html);
     }
 private:
     Observed& m_observed;
@@ -380,14 +385,18 @@ uint32_t current_browser_probe()
             VERIFY(view.attach_native_bindings(bindings).is_error());
             VERIFY(AluminOS::NativeWebUI::attach(view, [](auto&, auto, auto) { VERIFY_NOT_REACHED(); }).is_error());
             {
-                auto& second = *MUST(views.create(42,{96,64}));
+                VERIFY(views.open_url(42,{96,64},URL::Parser::basic_parse("http://example.invalid/second-native"sv).value()).is_error());
+                VERIFY(!views.find(42));
+                auto& second = *MUST(views.open_url(42,{96,64},URL::Parser::basic_parse("https://example.invalid/second-native"sv).value()));
                 VERIFY(second.page().id() != view.page().id());
                 VERIFY(&second.page().client() == &view.page().client());
                 bool second_title = false;
                 second.on_title_change = [&](Utf16String const& value) { second_title = value == "second-native-tab"sv; };
-                second.load_html("<!doctype html><title>second-native-tab</title><style>html{background:lime}</style>"sv);
                 while ((!second_title || !observed.second.load()) && !timeout) Core::EventLoop::current().pump();
-                VERIFY(!timeout && views.close(42));
+                VERIFY(!timeout && observed.requests.load() == 2);
+                VERIFY(second.url().serialize() == "https://example.invalid/second-native"sv);
+                VERIFY(second.attach_native_bindings(wrong_bindings).is_error());
+                VERIFY(views.close(42));
                 VERIFY(!views.find(42) && views.create(42,{96,64}).is_error());
             }
             // Closing one tab must leave the shared WebContent and first page live.

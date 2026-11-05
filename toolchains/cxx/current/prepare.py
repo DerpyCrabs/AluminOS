@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare the current Ladybird port separately from the accepted browser SDK."""
+"""Prepare the pinned Ladybird source and native-port patches."""
 import argparse
 import hashlib
 from pathlib import Path
