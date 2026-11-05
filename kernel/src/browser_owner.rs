@@ -411,6 +411,13 @@ impl BrowserOwner {
             60_000_000_000, 10_000_000_000);
         crate::browser_guest::native_failure(format_args!("gpu-stop-qualification enabled"));
     }
+    #[cfg(feature="test-browser-mesa-stop")]
+    pub(crate) fn dispatch_after_browser_shutdown(&self) {
+        // Keep the native owner alive for the qualification deadline, without
+        // re-entering a closed WebContent/frontend or submitting new UI work.
+        self.assert_owner();
+        self.runtime.get().dispatch_one();
+    }
     #[cfg(feature="test-browser-mesa")]
     pub(crate) fn request_compositor_stop(&self) {
         self.assert_owner();
@@ -1365,7 +1372,12 @@ impl gpu_stop_qualification::Owner for BrowserOwner {
     fn request_stop(&self) {
         self.assert_owner();
         crate::browser_guest::native_failure(format_args!("gpu-stop-qualification requested"));
-        self.request_compositor_stop();
+        // The browser owns the producers. Join them before the consuming GPU
+        // shutdown; stopping the device alone leaves live presentation leases.
+        unsafe extern "C" {fn aluminos_browser_entry_v1_close()->u32;}
+        // SAFETY: this executor callback runs on the authenticated browser owner;
+        // close joins foreign producers without retaining a Rust state borrow.
+        if unsafe {aluminos_browser_entry_v1_close()}!=0 {self.die();}
     }
     fn verify_stop(&self) {
         self.assert_owner();

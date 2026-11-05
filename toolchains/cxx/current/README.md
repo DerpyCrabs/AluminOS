@@ -11,10 +11,11 @@ popups publish GPU images into the scene. Application profile descriptors and
 the OS editor/IME protocol remain unfinished and explicitly unsupported.
 Sustained 720p120 and browser hardware video decoding are not verified or complete.
 
-The two-cycle startup/input/window-drag check passed in
-`target/remote-evidence/mind/run.3waXtyBn`. This establishes host validation of
-GPU presentation and input, not visual correctness of the loaded Google page:
-the startup readback captures the shell before page loading completes.
+The two-cycle startup/input/window-drag and ordered shutdown check passed in
+`target/remote-evidence/mind/run.biOqXe9j`. The final GPU readback was inspected:
+Google and the desktop chrome render without visible corruption. The image is
+retained at `target/ladybird-upgrade/gpu-current-google-final.png`; physical
+monitor verification and performance acceptance remain separate.
 
 ## Ownership and contracts
 

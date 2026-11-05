@@ -721,8 +721,15 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
     loop {
         // Reap off departed child stacks, on the authentic initial owner stack.
         require(THREADS.get().reap());
+        #[cfg(feature="test-browser-mesa-stop")]
+        if started.owner.compositor_stopped() {
+            started.owner.dispatch_after_browser_shutdown();
+            continue;
+        }
         let before = services().unwrap_or_else(||fatal()).host.now_ns();
         let result = unsafe {aluminos_browser_entry_v1_pump(1)};
+        #[cfg(feature="test-browser-mesa-stop")]
+        if started.owner.compositor_stopped() {continue;}
         #[cfg(feature="test-browser-shell")]
         crate::shell_native::tick();
         let elapsed = services().unwrap_or_else(||fatal()).host.now_ns().saturating_sub(before);

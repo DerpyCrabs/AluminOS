@@ -321,7 +321,7 @@ version = 1
 "personality/browser-services/src/lib.rs" = 34
 "kernel/src/browser_services.rs" = 12 # Existing callbacks plus authentic local task adoption/rejection reclaim.
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
-"kernel/src/browser_owner.rs" = 38 # Authenticated compositor/raster exports; synchronous borrowed pixel copy and owned surface leases.
+"kernel/src/browser_owner.rs" = 40 # Authenticated compositor/raster exports and owner-thread browser shutdown before device retirement.
 "kernel/src/browser_diagnostics.rs" = 0
 "tests/browser-services/src/lib.rs" = 23 # Owned large-resize snapshot and live owned-ABI request buffer fixtures; no production unsafe increase.
 "personality/libc/runtime/src/vm.rs" = 7
@@ -719,7 +719,6 @@ version = 1
 "tests/desktop-media/fixtures/legacy-idle-poll.rs" = 1 # Real scheduler construction with the test Host's bounded mask model.
 "tests/desktop-media/fixtures/primary-idle-scheduler.rs" = 2 # Test Host implementation and real scheduler construction.
 "tests/desktop-media/fixtures/primary-idle-host.rs" = 3 # Test-only hardware/callback seams matching the extracted Host methods.
-"tests/shell-retirement/fixtures/pump.rs" = 30 # Actual runtime FFI callbacks and controlled host/collector seams; test-only.
 "tests/desktop-media/fixtures/network-error.rs" = 0
 
 "ui/desktop/tests/support/fault_allocator.rs" = 7 # Shared test-only exact System forwarding and ordinal rejection.
