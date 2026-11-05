@@ -50,7 +50,6 @@ test('compiled shell routes controls through native identities and refreshes on 
     setBounds: (...args) => { calls.push(['setBounds', ...args]); return true },
     close: id => { calls.push(['close', id]); return true },
   }
-  ;(window as any).aluminosShell = bridge
   const settle = () => new Promise(resolve => setTimeout(resolve, 15))
   const surface = async (id: string | null) => {
     state = { ...state, revision: `surface-${id}-${state.revision}`, surfaceWindowId: id }
@@ -69,6 +68,17 @@ test('compiled shell routes controls through native identities and refreshes on 
     document.head.append(style)
     await import(pathToFileURL(new URL(bundle, assets).pathname).href)
     await settle()
+    assert.equal(document.getElementById('root')!.childElementCount, 0, 'loading the document does not require native methods')
+    document.dispatchEvent(new window.Event('aluminos-native-ready'))
+    assert.equal(commits.length, 0, 'an event without a native capability cannot start the shell')
+    ;(window as any).aluminosShell = bridge
+    document.dispatchEvent(new window.Event('aluminos-native-ready'))
+    await settle()
+    const firstCommitCount = commits.length
+    document.dispatchEvent(new window.Event('aluminos-native-ready'))
+    await settle()
+    assert.equal(commits.length, firstCommitCount, 'duplicate readiness cannot mount another shell')
+    assert.equal(document.querySelectorAll('.desktop').length, 1)
     assert.equal(document.querySelector('.titlebar'), null, 'root surface contains no window decorations')
     assertRegions()
     const commitCount = commits.length

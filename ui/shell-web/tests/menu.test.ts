@@ -9,13 +9,18 @@ test('compiled menu paints a local surface, navigates enabled items, and reopens
   for (const name of ['window', 'document', 'HTMLElement', 'Element', 'Node', 'Text', 'Comment', 'Event', 'CustomEvent', 'MutationObserver', 'DocumentFragment'])
     Object.defineProperty(globalThis, name, {value: name === 'window' ? window : name === 'document' ? document : (window as any)[name], configurable: true})
   const calls: number[] = []; let dismissed = 0
-  ;(window as any).aluminosMenu = {
+  const bridge = {
     snapshot: () => ({palette:'default',mode:'dark',items:[{id:1,label:'Unavailable',disabled:true},{id:2,label:'Open'},{id:3,label:'More',submenu:true}]}),
     ready: () => {assert.equal(document.querySelectorAll('[role=menuitem]').length,3);return true},
     choose: (id:number) => {calls.push(id); return true}, dismiss: () => {dismissed++;return true},
   }
   const assets = new URL('../../dist/assets/', import.meta.url), files = await readdir(assets)
   await import(pathToFileURL(new URL(files.find(n => n.endsWith('.js'))!,assets).pathname).href)
+  assert.equal(document.getElementById('root')!.childElementCount, 0)
+  ;(window as any).aluminosMenu = bridge
+  document.dispatchEvent(new window.Event('aluminos-native-ready'))
+  document.dispatchEvent(new window.Event('aluminos-native-ready'))
+  assert.equal(document.querySelectorAll('[role=menu]').length, 1, 'readiness mounts the menu once')
   const menu = document.querySelector('[role=menu]')!
   assert.ok(menu); assert.equal(document.querySelector('.desktop'),null)
   assert.equal(document.activeElement?.textContent,'Open')

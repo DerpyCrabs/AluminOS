@@ -236,7 +236,13 @@ const App = view<Model>(model => {
     </> : null}
   </main>
 })
-if (!mountMenu()) Effect.runFork(Effect.scoped(Effect.gen(function* () {
+// The embedding installs document-scoped native methods after load completion.
+// Let this module finish so waiting for those methods cannot hold up that load.
+function startNativeSurface() {
+  if (!window.aluminosShell && !window.aluminosMenu) return
+  document.removeEventListener('aluminos-native-ready', startNativeSurface)
+  if (mountMenu()) return
+  Effect.runFork(Effect.scoped(Effect.gen(function* () {
   const root = document.getElementById('root')
   if (!root) throw new Error('Missing shell root')
   yield* Effect.addFinalizer(() => owner.close())
@@ -270,5 +276,7 @@ if (!mountMenu()) Effect.runFork(Effect.scoped(Effect.gen(function* () {
   yield* makeMount(root, App, owner.source)
   return yield* Effect.never
 })))
+}
+document.addEventListener('aluminos-native-ready', startNativeSurface)
 
 function systemThemeChanged() { applyTheme(owner.read().theme) }

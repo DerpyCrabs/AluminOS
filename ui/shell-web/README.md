@@ -7,6 +7,10 @@ body rectangles and clips lower chrome against upper native windows. It never
 draws substitute browser content or invents successful native lifecycle changes.
 
 `window.aluminosShell` supplies the typed `ShellBridge` in `src/model.ts`.
+The module installs a listener and finishes loading before the embedding grants
+the document its native methods. The embedding then dispatches
+`aluminos-native-ready` on the document; this mounts the shell or menu exactly
+once. Neither loading nor a premature event calls missing native methods.
 Window/view IDs and revisions are strings to preserve all 64 bits. After native
 changes, the owner dispatches `aluminos-shell-state` outside its Desktop borrow;
 the frontend rereads the immutable snapshot. Calls return whether an action was
