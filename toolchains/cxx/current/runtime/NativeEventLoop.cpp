@@ -74,7 +74,25 @@ public:
         VERIFY(pthread_mutex_lock(&m_mutex) == 0);
         ++m_generation;
         VERIFY(pthread_cond_broadcast(&m_cv) == 0);
+        if (m_external_wake) m_external_wake();
         VERIFY(pthread_mutex_unlock(&m_mutex) == 0);
+    }
+    void set_wake_hook(void (*hook)())
+    {
+        owner();
+        VERIFY(pthread_mutex_lock(&m_mutex) == 0);
+        m_external_wake = hook;
+        // Existing queued work/timers must also wake a newly attached driver.
+        if (hook) hook();
+        VERIFY(pthread_mutex_unlock(&m_mutex) == 0);
+    }
+    Optional<u64> next_deadline()
+    {
+        owner();
+        Optional<u64> deadline;
+        for (auto const& t : m_timers)
+            if (!deadline.has_value() || t.value.due < *deadline) deadline = t.value.due;
+        return deadline;
     }
     u64 generation()
     {
@@ -103,9 +121,7 @@ public:
     void wait(u64 generation)
     {
         owner();
-        Optional<u64> deadline;
-        for (auto const& t : m_timers)
-            if (!deadline.has_value() || t.value.due < *deadline) deadline = t.value.due;
+        auto deadline = next_deadline();
         VERIFY(pthread_mutex_lock(&m_mutex) == 0);
         // A producer arriving during dispatch must prevent sleeping afterwards.
         if (generation == m_generation) {
@@ -123,6 +139,7 @@ private:
     pthread_mutex_t m_mutex;
     pthread_cond_t m_cv;
     u64 m_generation { 0 };
+    void (*m_external_wake)() { nullptr };
     HashMap<intptr_t, Timer> m_timers;
     intptr_t m_next { 1 };
 };
@@ -166,3 +183,5 @@ Core::EventLoopManager& native_thread_loop_manager()
     static Manager manager;
     return manager;
 }
+void native_thread_loop_set_wake_hook(void (*hook)()) { owner_state().set_wake_hook(hook); }
+Optional<u64> native_thread_loop_next_deadline() { return owner_state().next_deadline(); }

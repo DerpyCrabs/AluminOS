@@ -83,7 +83,7 @@ add_library(AluminOSNativeEventLoop STATIC runtime/NativeEventLoop.cpp runtime/N
 target_include_directories(AluminOSNativeEventLoop PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/libc/browser/include")
 target_link_libraries(AluminOSNativeEventLoop PUBLIC LibCore)
 target_link_libraries(AluminOSCurrentJSProbe PRIVATE AluminOSNativeEventLoop)
-add_library(AluminOSCurrentLoopProbe STATIC fixtures/browser-loop.cpp)
+add_library(AluminOSCurrentLoopProbe STATIC fixtures/browser-loop.cpp fixtures/external-loop.cpp)
 target_link_libraries(AluminOSCurrentLoopProbe PRIVATE AluminOSNativeEventLoop LibCore)
 
 if(ALUMINOS_CURRENT_GRAPHICS)

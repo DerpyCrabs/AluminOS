@@ -81,6 +81,17 @@ Core API, with exact-nanosecond timers, coalesced cross-thread wakes and owner-s
 cancellation. Other component threads retain their independent native loops.
 Its standalone queue fixture verifies delivery, waits and shutdown; the kernel
 ABI binding compiles, but live HTTP/input through it is not yet qualified.
+Native component loops also expose an owner-installed wake hook and their next
+absolute monotonic deadline. An external dispatcher can poll Core and combine
+that deadline with its own work, retaining its epoch predicate across poll/wait.
+The hook runs under the wake-state mutex and may only notify that dispatcher;
+detaching waits for prior notifications to finish. This is not yet connected to
+the deployed GPU owner. `AluminOSCurrentLoopProbe` checks a separate dispatcher,
+cross-owner delivery, 125,000 ns timers, cancellation, a forced poll/wait arrival
+and detach. Final host outcome passed in
+`target/remote-evidence/spark-2/run.cjPen0gk`; the failed earlier fixture which
+attempted to reinstall Core's global manager remains in `run.WtYy9MQG`.
+
 `NativeWebUI` explicitly grants the upstream JavaScript/IPC channel to one
 loaded, trusted embedded document. It rejects ordinary network pages and duplicate
 grants, checks document identity at both endpoints, and drops messages/replies

@@ -113,6 +113,7 @@ private:
     RefPtr<Core::Timer> m_timer;
 };
 }
+void current_external_loop_probe();
 extern "C" uint32_t aluminos_native_entry_v1()
 {
     static Driver queue;
@@ -124,6 +125,21 @@ extern "C" uint32_t aluminos_native_entry_v1()
         [](u64 id) { driver->cancel(id); }, [] { driver->dispatch(); }, [] { driver->assert_owner(); return u32(driver->quit); }
     }));
     Core::EventLoopManager::install(*manager);
+    {
+        Core::EventLoop loop;
+        bool timeout = false;
+        auto external = MUST(AluminOS::NativeComponent::start([]() -> AluminOS::NativeComponent::InitResult {
+            current_external_loop_probe();
+            class External final : public AluminOS::ComponentService { public: void shutdown() override { } };
+            Core::deferred_invoke([] { AluminOS::NativeComponent::request_exit(0); });
+            return make<External>();
+        }, 2 * MiB));
+        auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(3), [&] { timeout = true; loop.quit(1); });
+        external->on_exit([&](int status) { loop.quit(status); });
+        deadline->start();
+        VERIFY(loop.exec() == 0 && !timeout && MUST(external->join(AK::Duration::from_seconds(1))) == 0);
+        deadline->stop();
+    }
     {
         Core::EventLoop loop;
         State state {loop};
