@@ -200,3 +200,21 @@ the ELF proves the bound violation and the guest location is consistent with it.
 The 1 MiB derivatives pass on both targets (host-stack.TzByQfCB on Spark3 and
 host-stack.RtrBOyW4 on Spark2; full paths in ADR0032). The split-only derivative
 remains a recorded x86 timeout. No timeout relaxation was used.
+
+## Current native Mesa bootstrap, 2026-11-05
+
+The current-engine Mesa image's linked `kernel_main` frame reserves `0xfe388`
+bytes plus six pushes, leaving under 8 KiB of the 1 MiB Limine stack for callees.
+The failing boot dereferenced a zero entry in Limine's map below that stack;
+QEMU register/stack evidence is retained in
+`target/remote-evidence/mind/run.wGs7tptq/`. The retained pre-fix ELF is in
+Spark2 invocation `run-1793865282382107982-736606`; its prologue is archived in
+`target/ladybird-upgrade/gpu-presentation-bootstrap-frame-before.txt`.
+
+Native Mesa profiles now request 2 MiB, preserving the larger existing browser
+profile allowances. Both complete A2000 cycles pass in
+`target/remote-evidence/mind/run.Ugzk6jOi/`, including the owned memory transition
+and GPU teardown. This is finite-image sizing evidence, not a guard-page trap
+or a bound for future compiler output. Native VFIO runs preserve QEMU shutdown
+state and capture registers promptly instead of losing an early triple fault
+as a later missing GPU marker.

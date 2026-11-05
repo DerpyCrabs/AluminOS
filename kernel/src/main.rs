@@ -253,7 +253,11 @@ static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
 // Bounded bootstrap inspection/extension call graph, see ADR0017.
 static STACK: StackSizeRequest = StackSizeRequest::new(
     if cfg!(all(feature="test-browser-google",not(feature="test-browser-speedometer"))) {8*1024*1024}
-    else if cfg!(feature="test-browser-google") {4*1024*1024} else {1024*1024});
+    else if cfg!(feature="test-browser-google") {4*1024*1024}
+    // Native Mesa's combined bootstrap frame alone is about 1 MiB; callees
+    // need separate headroom before owned fault/guard resources are installed.
+    else if cfg!(feature="native-mesa") {2*1024*1024}
+    else {1024*1024});
 #[used]
 #[unsafe(link_section = ".requests")]
 static PAGING: PagingModeRequest = PagingModeRequest::new(

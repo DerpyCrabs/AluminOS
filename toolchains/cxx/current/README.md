@@ -20,6 +20,14 @@ IPC. The UI and WebContent have separate event-loop owners; compositor and Skia
 stay on the embedding GPU owner. Native presentation retains PaintingSurfaces
 and releases buffers on that owner after consumers finish. Qualification reads
 pixels back; the presentation boundary itself requires no CPU pixel copy.
+`NativeGpuPresentation` publishes the same-device VkImage to an embedding
+consumer and returns each backing buffer only when that consumer retires its
+lease. Resizing retains old images independently of the new backing catalog;
+rejected admission releases ownership immediately. Shutdown drains consumers
+before destroying the backend. Qualification covers real scene import, final
+scanout pixels and consumer retirement, plus delayed leases, rejection and resize.
+Connecting this adapter to desktop context/view identities and exact shell-frame
+metadata, including context removal, remains part of frontend integration.
 A second simultaneous WebContent returns `EBUSY` because this address space
 supports one Web VM. `NativeBrowser` opens additional tabs as independent
 top-level traversables in its existing WebContent, with distinct initial opaque
@@ -163,12 +171,14 @@ Latest complete evidence:
   The new libc filesystem capability exports return `ENOTSUP` without touching
   caller buffers; 26 host tests pass in
   `target/ladybird-upgrade/browser-frontend-abi-tests-2.log`.
-- A2000: `target/remote-evidence/mind/run.VitzhRWN/`, invocation
-  `run-1793852053591670407-149157`: both host cycles passed. Each includes actual
+- A2000: `target/remote-evidence/mind/run.Ugzk6jOi/`, invocation
+  `run-1793865807625516376-150145`: both host cycles passed. Each includes actual
   WebContent → compositor → GPU-surface pixel checks, native backing retention,
-  Skia text/MSAA, NVK and physical Display retirement. This does not qualify the
+  native presentation leases through the scene and final scanout, Skia text/MSAA,
+  NVK and physical Display retirement. This does not qualify the
   deployed frontend or browser FPS. The retained-scene capacity test busy-polls.
-- Host validator tests: `target/ladybird-upgrade/gpu-service-validator-tests.log`.
+- Host validator tests: `target/ladybird-upgrade/gpu-presentation-build-5.log`
+  (47 tests).
   Saved GPU evidence also passes `validate_current_presentation` and
   `validate_skia_result`; no extra VM is required to recheck these logs.
 

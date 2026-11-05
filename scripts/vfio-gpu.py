@@ -696,13 +696,21 @@ def validate_skia_result(serial):
     marker='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
     current = marker.replace('ganesh-vulkan ', 'ganesh-vulkan version=148 ', 1)
     native = current + ' native-backing=retained'
-    accepted = {marker, current, native}
+    leased = native + ' native-presentation=leased'
+    accepted = {marker, current, native, leased}
     if sum(line in accepted for line in serial.splitlines())!=1:
         raise RuntimeError('Missing unique Skia Vulkan pixels and memory qualification')
-    if native in serial.splitlines():
+    if native in serial.splitlines() or leased in serial.splitlines():
         backing = 'current-backing: gpu-surfaces=2 shared-cpu-images=0 blocked-reuse=verified resize-retention=verified pixels=verified'
         if serial.splitlines().count(backing) != 1:
             raise RuntimeError('Missing unique native GPU backing lifetime qualification')
+    if leased in serial.splitlines():
+        receipt = 'current-gpu-presentation: cpu-copy=none lease-retirement=verified blocked-reuse=verified resize-retention=verified rejection=verified shutdown=verified'
+        if serial.splitlines().count(receipt) != 1:
+            raise RuntimeError('Missing unique native GPU consumer lease qualification')
+        imported = 'current-gpu-import: native-presentation=leased consumer=scene final-scanout=verified release=after-consumer'
+        if serial.splitlines().count(imported) != 1:
+            raise RuntimeError('Missing native GPU lease scanout and consumer retirement')
     if any(line.startswith('current-presentation:') for line in serial.splitlines()):
         validate_current_presentation(serial)
     return True
@@ -1078,7 +1086,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         (directory/'dma-host.json').write_text(json.dumps(dma_environment(), indent=2))
         args[args.index('-smp') + 1] = '1'
         args[args.index('-cpu') + 1] = 'host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce'
-        args += ['-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-no-reboot']
+        args += ['-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-no-reboot', '-no-shutdown']
         frozen = directory/'esp'
         shutil.copytree(esp, frozen)
         manifest = validate_native_esp(frozen, Path(__file__).resolve().parents[1], browser, mesa)
@@ -1331,10 +1339,17 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 return
             if native_probe:
                 terminal_failure = None
+                next_status = time.monotonic()
                 while proc.poll() is None and time.monotonic() < deadline:
                     terminal_failure = native_guest_failure((directory/'serial.log').read_text(errors='replace'))
                     if terminal_failure:
                         break
+                    if time.monotonic() >= next_status:
+                        status = qmp.call('query-status')
+                        if not status.get('running'):
+                            terminal_failure = 'QEMU stopped: '+str(status)
+                            break
+                        next_status = time.monotonic()+1
                     time.sleep(.1)
                 if proc.poll() is None:
                     failure = {'terminal_guest_failure': terminal_failure} if terminal_failure else {}

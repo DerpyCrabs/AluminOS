@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "NativeSkiaBackend.h"
+#include "NativeGpuPresentation.h"
 #include <AK/ScopeGuard.h>
 #include <Compositor/BackingStoreManager.h>
 #include <LibGfx/Bitmap.h>
@@ -34,6 +35,79 @@ bool pixels(NativeSkiaBackend& backend, Gfx::PaintingSurface& surface, Gfx::Colo
         for (int x = 0; x < bitmap->width(); ++x)
             if (bitmap->get_pixel(x, y) != expected) return false;
     return true;
+}
+void presentation_probe(NativeSkiaBackend& backend)
+{
+    using Manager = Compositor::BackingStoreManager;
+    using Frame = AluminOS::NativeGpuPresentation::Frame;
+    Manager stores;
+    RefPtr<Gfx::SkiaBackendContext> device = backend;
+    Web::CompositorContextId context { 1 };
+    Vector<Frame> readers;
+    bool reject = false;
+    unsigned released = 0, stopped = 0;
+    auto finish = [](Frame frame) {
+        auto deadline = now_ns() + 2000000000;
+        for (;;) {
+            auto status = frame.image.poll_ready(frame.image.owner);
+            if (status == VK_SUCCESS) break;
+            VERIFY(status == VK_NOT_READY && now_ns() < deadline);
+            sched_yield();
+        }
+        frame.image.release(frame.image.owner);
+    };
+    AluminOS::NativeGpuPresentation presentation(backend, [&](Frame const& frame) {
+        VERIFY(frame.context == context && frame.scale == 1.0);
+        VERIFY(frame.content == Gfx::IntRect(0, 0, 32, 16));
+        VERIFY(frame.damage == Gfx::IntRect(1, 2, 3, 4));
+        if (reject) return false;
+        readers.append(frame);
+        return true;
+    }, [&] {
+        ++stopped;
+        while (!readers.is_empty()) finish(readers.take_last());
+    });
+    presentation.set_release_callback([&](auto id, i32 bitmap) {
+        VERIFY(id == context);
+        ++released;
+        stores.release_buffer(bitmap); // Retired generations deliberately no-op.
+    });
+    auto allocate = [&](Gfx::IntSize size) {
+        auto allocation = stores.resize_backing_stores_if_needed(size, Compositing::WindowResizingInProgress::No, true);
+        VERIFY(allocation.has_value());
+        auto buffers = stores.allocate_backing_stores(*allocation, device, true, Manager::GpuSharing::NativeSurfaces);
+        VERIFY(buffers.has_value() && buffers->shared_images.is_empty());
+        presentation.allocate(context, move(buffers->bitmap_ids), move(buffers->native_surfaces));
+    };
+    auto submit = [&] {
+        auto target = stores.acquire_render_target({{}, {32, 16}});
+        VERIFY(target.has_value());
+        target->surface.canvas().clear(SK_ColorBLUE);
+        stores.complete_rendering(target->bitmap_id, true);
+        presentation.present(context, {0, 0, 32, 16}, {1, 2, 3, 4}, target->bitmap_id, 1.0);
+    };
+    allocate({32, 16});
+    submit(); submit();
+    VERIFY(readers.size() == 2 && !released && !stores.has_available_buffer());
+    VERIFY(backend.publication_count() == 2);
+    finish(readers.take(0));
+    VERIFY(released == 1 && stores.has_available_buffer());
+    submit();
+    VERIFY(!stores.has_available_buffer() && readers.size() == 2);
+    // Reallocation cannot free images still read by the consumer. Old releases
+    // must not release a newly allocated buffer with a different identity.
+    allocate({48, 24});
+    submit(); submit();
+    VERIFY(readers.size() == 4 && backend.publication_count() == 4);
+    finish(readers.take(0)); finish(readers.take(0));
+    VERIFY(!stores.has_available_buffer() && backend.publication_count() == 2);
+    finish(readers.take(0));
+    reject = true;
+    submit();
+    VERIFY(stores.has_available_buffer() && readers.size() == 1 && backend.publication_count() == 1);
+    presentation.shutdown(); presentation.shutdown();
+    VERIFY(stopped == 1 && readers.is_empty() && backend.publication_count() == 0 && released == 6);
+    fprintf(stderr, "current-gpu-presentation: cpu-copy=none lease-retirement=verified blocked-reuse=verified resize-retention=verified rejection=verified shutdown=verified\n");
 }
 }
 int current_native_backing_probe(NativeSkiaBackend& backend)
@@ -76,5 +150,6 @@ int current_native_backing_probe(NativeSkiaBackend& backend)
     stores.complete_rendering(resized->bitmap_id, true);
     if (!stores.release_buffer(resized->bitmap_id) || backend.publication_count()) return 86;
     fprintf(stderr, "current-backing: gpu-surfaces=2 shared-cpu-images=0 blocked-reuse=verified resize-retention=verified pixels=verified\n");
+    presentation_probe(backend);
     return 0;
 }

@@ -210,7 +210,7 @@ if(ALUMINOS_CURRENT_BROWSER)
     target_link_libraries(AluminOSCurrentWebContent PUBLIC LibWeb LibDevTools LibFileSystem
         LibMediaClient LibRequests LibImageDecoderClient OpenSSL::Crypto OpenSSL::SSL)
     if(TARGET AluminOSCurrentCompositor)
-        target_sources(AluminOSCurrentGPU PRIVATE gpu/qualify-backing.cpp)
+        target_sources(AluminOSCurrentGPU PRIVATE gpu/qualify-backing.cpp gpu/NativeGpuPresentation.cpp)
         target_compile_definitions(AluminOSCurrentGPU PRIVATE ALUMINOS_CURRENT_BROWSER=1)
         foreach(probe AluminOSCurrentJSProbe AluminOSCurrentServiceProbe)
             target_sources(${probe} PRIVATE fixtures/compositor.cpp fixtures/images.cpp fixtures/request-control.cpp fixtures/browser.cpp)

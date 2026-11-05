@@ -71,6 +71,14 @@ class AssignmentTests(unittest.TestCase):
         marker='AluminOS: SKIA backend=ganesh-vulkan version=148 pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize native-backing=retained'
         backing='current-backing: gpu-surfaces=2 shared-cpu-images=0 blocked-reuse=verified resize-retention=verified pixels=verified'
         self.assertTrue(v.validate_skia_result(marker+'\n'+backing))
+        leased = marker + ' native-presentation=leased'
+        receipt = 'current-gpu-presentation: cpu-copy=none lease-retirement=verified blocked-reuse=verified resize-retention=verified rejection=verified shutdown=verified'
+        imported = 'current-gpu-import: native-presentation=leased consumer=scene final-scanout=verified release=after-consumer'
+        self.assertTrue(v.validate_skia_result(leased+'\n'+backing+'\n'+receipt+'\n'+imported))
+        for invalid in ['', imported+'\n'+imported, imported.replace('final-scanout=verified', 'final-scanout=failed')]:
+            with self.assertRaises(RuntimeError):v.validate_skia_result(leased+'\n'+backing+'\n'+receipt+'\n'+invalid)
+        for invalid in ['', receipt+'\n'+receipt, receipt.replace('rejection=verified', 'rejection=failed')]:
+            with self.assertRaises(RuntimeError):v.validate_skia_result(leased+'\n'+backing+'\n'+invalid+'\n'+imported)
         for bad in [marker, marker+'\n'+backing+'\n'+backing,
                     marker+'\n'+backing.replace('shared-cpu-images=0','shared-cpu-images=2'),
                     marker+'\n'+backing.replace('resize-retention=verified','resize-retention=failed')]:

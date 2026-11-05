@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <ctime>
 #include <sched.h>
+#include <AK/ScopeGuard.h>
 #ifdef ALUMINOS_CURRENT_GPU_PAGE
 #include "../fixtures/EventLoop.h"
 #include <LibCore/EventLoop.h>
@@ -21,6 +22,7 @@ uint32_t current_page_probe(NativeSkiaBackend*);
 #endif
 
 #ifdef ALUMINOS_CURRENT_BROWSER
+#include "NativeGpuPresentation.h"
 int current_native_backing_probe(NativeSkiaBackend&);
 uint32_t current_webcontent_probe(bool, Gfx::SkiaBackendContext*);
 #endif
@@ -107,7 +109,34 @@ extern "C" int aluminos_skia_qualify(aluminos_nvk_scene* scene,void* receiver_ow
             .cubicTo(32,24,16,16,24,8).close();
         paint.setAntiAlias(true);
         surface->sk_surface().getCanvas()->drawPath(contours.detach(),paint);
-        auto publication=backend->publish(*surface);
+        Optional<aluminos_nvk_published_image> publication;
+#ifdef ALUMINOS_CURRENT_BROWSER
+        // The ordinary native scene receiver now consumes the same lease as
+        // the browser presentation, including final scanout and GPU retirement.
+        unsigned scene_releases = 0;
+        AluminOS::NativeGpuPresentation presentation(*backend,
+            [&](AluminOS::NativeGpuPresentation::Frame const& frame) {
+                publication = frame.image;
+                return true;
+            }, [&] {
+                if (publication.has_value()) {
+                    auto image = publication.release_value();
+                    image.release(image.owner);
+                }
+            });
+        presentation.set_release_callback([&](auto context, i32 bitmap) {
+            VERIFY(context == Web::CompositorContextId { 1 } && bitmap == 1);
+            VERIFY(++scene_releases == 1);
+            publication.clear();
+        });
+        ScopeGuard stop_presentation = [&] { presentation.shutdown(); };
+        Vector<NonnullRefPtr<Gfx::PaintingSurface>> surfaces;
+        surfaces.append(*surface);
+        presentation.allocate(Web::CompositorContextId { 1 }, { 1 }, move(surfaces));
+        presentation.present(Web::CompositorContextId { 1 }, {0, 0, 80, 64}, {0, 0, 80, 64}, 1, 1.0);
+#else
+        publication = backend->publish(*surface);
+#endif
         if(!publication.has_value())return 4;
         auto image=publication.value();
         surface.clear();
@@ -134,12 +163,16 @@ extern "C" int aluminos_skia_qualify(aluminos_nvk_scene* scene,void* receiver_ow
         if(verified!=0)return verified;
         if(result!=VK_SUCCESS)return 25;
         if(backend->publication_count()!=0)return 15;
+#ifdef ALUMINOS_CURRENT_BROWSER
+        if(scene_releases!=1)return 87;
+        fprintf(stderr,"current-gpu-import: native-presentation=leased consumer=scene final-scanout=verified release=after-consumer\n");
+#endif
         pool.clear();
     }
     backend.clear();
     if(allocator->totalAllocatedAndUsedMemory().first)return 16;
 #ifdef ALUMINOS_CURRENT_BROWSER
-    constexpr char const* extra = " native-backing=retained";
+    constexpr char const* extra = " native-backing=retained native-presentation=leased";
 #else
     constexpr char const* extra = "";
 #endif
