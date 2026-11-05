@@ -22,13 +22,18 @@ hardware video decoding are not verified or complete.
 - Trusted HTTPS bindings require an explicit one-use grant for the exact URL.
   Frontend and WebContent both validate it; redirects do not inherit authority.
   Ordinary pages receive no bindings. The entry supports these grants, while
-  custom profiles remain explicitly unsupported until storage/network routing
-  is implemented. Hidden runtimes use upstream Hidden visibility, do not capture
+  custom profiles remain explicitly unsupported until HTTP routing and the
+  application profile descriptor are migrated. Hidden runtimes use upstream Hidden visibility, do not capture
   output frames, and reject display configuration and physical input.
 - Embedded application surfaces use upstream navigation/history with an owned
   HTML resource. The native population extension preserves its granted HTTPS URL
   and origin; standard srcdoc retains its inherited origin. Surface bootstrap
   waits for `aluminos-native-ready` before calling its native attach method.
+- Native application storage is frontend-owned. A profile shares its cookie jar
+  and localStorage across windows; sessionStorage remains per traversable.
+  WebContent mirror keys and storage-event delivery include the profile namespace.
+  Cookie notifications are filtered by their actual jar. These document-storage
+  components do not yet provide profile-specific HTTP cookies or network routing.
 - Closing a window sends WebContent discard followed by a retirement barrier on
   its compositor connection. `NativeRetirement` reports success only after that
   ordered stream reaches the compositor and wakes its owner. It does not wait
@@ -49,8 +54,8 @@ hardware video decoding are not verified or complete.
 - `NativeShellDocuments` keeps weak document references on the Web/OS owner.
   Trusted HTML bindings are installed after load and scoped to the active
   document. Navigation and close revoke OS-to-JS calls. Network windows receive
-  no shell capabilities. Application-owned profiles and hidden runtime documents
-  are currently rejected explicitly, not assigned the ordinary browser profile.
+  no shell capabilities. Application-owned profiles remain rejected by the
+  production entry until their network routing is integrated.
 - Input, metadata and resize use native view identities. Native frame captures
   seal view, viewport, configure/layout identity and revision before recording.
   Configure-ready notifications are retained under admission backpressure.
@@ -130,6 +135,12 @@ Reports below are under `target/remote-evidence/<runner>/`; retained remote buil
 paths and raw logs are linked from each report. Earlier chronology remains in
 Git and retained artifacts, rather than being a second implementation plan.
 
+- `spark-2/run.3VHICIiy`: host outcome succeeds. Simultaneous same-origin windows
+  preserve independent profile data and reject cross-profile storage/cookie events;
+  same-profile windows share localStorage, sessionStorage stays per window, and
+  ordinary windows remain independent. `run.zG3APvOO` also checks profile data
+  after closing/reopening windows. Failed mirror/event regressions remain in
+  `run.hdNGCKmz` and `run.b08WuOsn`. This does not validate HTTP profile isolation.
 - `spark-2/run.yvsQpOLa`: host outcome succeeds. The production surface bootstrap
   loads without an HTTP fetch, preserves its HTTPS URL/origin, and attaches only
   after document bindings are installed. Earlier `run.22HAwuti` retains the

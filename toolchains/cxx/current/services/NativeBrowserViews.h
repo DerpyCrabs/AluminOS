@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "NativeBrowser.h"
+#include <AluminOSNativeRuntime/NativeStorageProfile.h>
 #include <AK/HashMap.h>
 #include <AK/ThreadID.h>
 
@@ -11,9 +12,9 @@ namespace AluminOS {
 class NativeBrowserViews {
 public:
     ~NativeBrowserViews();
-    ErrorOr<NativeBrowserView*> create(u64, Web::DevicePixelSize, bool displayed = true);
+    ErrorOr<NativeBrowserView*> create(u64, Web::DevicePixelSize, bool displayed = true, RefPtr<NativeStorageProfile> = {});
     ErrorOr<NativeBrowserView*> open_url(u64, Web::DevicePixelSize, URL::URL const&, RefPtr<NativeFrameCapture> = {}, bool displayed = true);
-    ErrorOr<NativeBrowserView*> open_document(u64, Web::DevicePixelSize, URL::URL const&, String const&, RefPtr<NativeFrameCapture> = {});
+    ErrorOr<NativeBrowserView*> open_document(u64, Web::DevicePixelSize, URL::URL const&, String const&, RefPtr<NativeFrameCapture> = {}, RefPtr<NativeStorageProfile> = {});
     NativeBrowserView* find(u64);
     bool close(u64, RefPtr<NativeRetirement> = {});
     void clear();

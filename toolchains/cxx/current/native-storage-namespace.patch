@@ -1,0 +1,204 @@
+--- a/Libraries/LibWeb/Page/Page.h
++++ b/Libraries/LibWeb/Page/Page.h
+@@ -707,6 +707,12 @@
+ class WEB_API PageClient : public JS::Cell {
+     GC_CELL(PageClient, JS::Cell);
+ 
++public:
++    // Native profiles share a WebContent VM, but never its storage mirrors.
++    u64 native_storage_namespace() const { return m_native_storage_namespace; }
++    void set_native_storage_namespace(u64 value) { VERIFY(value && !m_native_storage_namespace); m_native_storage_namespace = value; }
++private:
++    u64 m_native_storage_namespace { 0 };
+ public:
+     virtual PageId id() const = 0;
+     virtual Page& page() = 0;
+--- a/Libraries/LibWeb/StorageAPI/StorageAreaMirror.h
++++ b/Libraries/LibWeb/StorageAPI/StorageAreaMirror.h
+@@ -70,7 +70,7 @@
+ 
+     // One mirror per storage key for local storage, and per page and storage key for session storage: a page's
+     // documents all belong to one traversable, and the traversable is what partitions session storage.
+-    static NonnullRefPtr<StorageAreaMirror> obtain(StorageEndpointType, Optional<PageId> session_page, StorageKey const&, Optional<u64> quota);
++    static NonnullRefPtr<StorageAreaMirror> obtain(StorageEndpointType, Optional<PageId> session_page, StorageKey const&, Optional<u64> quota, u64 storage_namespace = 0);
+     ~StorageAreaMirror();
+ 
+     // Loads the map now rather than on first access, so changes other processes make start arriving.
+--- a/Libraries/LibWeb/StorageAPI/StorageAreaMirror.cpp
++++ b/Libraries/LibWeb/StorageAPI/StorageAreaMirror.cpp
+@@ -31,16 +31,16 @@
+     return *registry;
+ }
+ 
+-static String registry_key_for(StorageEndpointType endpoint_type, Optional<PageId> session_page, StorageKey const& storage_key)
++static String registry_key_for(StorageEndpointType endpoint_type, Optional<PageId> session_page, StorageKey const& storage_key, u64 storage_namespace)
+ {
+     if (session_page.has_value())
+-        return MUST(String::formatted("{}/{}/{}", to_underlying(endpoint_type), *session_page, storage_key.to_string()));
+-    return MUST(String::formatted("{}//{}", to_underlying(endpoint_type), storage_key.to_string()));
+-}
+-
+-NonnullRefPtr<StorageAreaMirror> StorageAreaMirror::obtain(StorageEndpointType endpoint_type, Optional<PageId> session_page, StorageKey const& storage_key, Optional<u64> quota)
+-{
+-    auto key = registry_key_for(endpoint_type, session_page, storage_key);
++        return MUST(String::formatted("{}/{}/{}/{}", storage_namespace, to_underlying(endpoint_type), *session_page, storage_key.to_string()));
++    return MUST(String::formatted("{}/{}//{}", storage_namespace, to_underlying(endpoint_type), storage_key.to_string()));
++}
++
++NonnullRefPtr<StorageAreaMirror> StorageAreaMirror::obtain(StorageEndpointType endpoint_type, Optional<PageId> session_page, StorageKey const& storage_key, Optional<u64> quota, u64 storage_namespace)
++{
++    auto key = registry_key_for(endpoint_type, session_page, storage_key, storage_namespace);
+     if (auto existing = registry().by_key.find(key); existing != registry().by_key.end()) {
+         if (auto live = existing->value.strong_ref())
+             return live.release_nonnull();
+--- a/Libraries/LibWeb/StorageAPI/StorageBottle.cpp
++++ b/Libraries/LibWeb/StorageAPI/StorageBottle.cpp
+@@ -100,7 +100,7 @@
+     , m_quota(quota)
+     // Session storage is partitioned by the traversable, and a page's documents all belong to one traversable, so
+     // a session bottle's mirror is found by its page as well as its storage key.
+-    , m_mirror(StorageAreaMirror::obtain(endpoint_type, endpoint_type == StorageEndpointType::SessionStorage ? Optional<PageId> { page->client().id() } : Optional<PageId> {}, key, quota))
++    , m_mirror(StorageAreaMirror::obtain(endpoint_type, endpoint_type == StorageEndpointType::SessionStorage ? Optional<PageId> { page->client().id() } : Optional<PageId> {}, key, quota, page->client().native_storage_namespace()))
+ {
+     // A change another process made calls for the storage events the spec's broadcast fires, on every Storage object
+     // here that shares the map. The mirror is shared, so the first bottle for it hooks this up for all of them.
+--- a/Services/WebContent/WebContentServer.ipc
++++ b/Services/WebContent/WebContentServer.ipc
+@@ -130,6 +130,7 @@
+     set_hosted_root_viewport(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::DevicePixelSize size, Web::DevicePixelRect viewport_intersection, double device_pixel_ratio) =|
+     run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> navigable_ids, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown) =|
+     discard_embedded_page(Web::PageId page_id) =|
++    set_native_storage_profile(Web::PageId page_id, u64 storage_namespace) =|
+     discard_native_page(Web::PageId page_id, NonnullRefPtr<AluminOS::NativeRetirement> retirement) =|
+     queue_navigation_api_state_clear_task(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+     continue_history_navigation_population(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Optional<Web::Bindings::NavigationType> navigation_type, bool ongoing_navigation_is_traversal, Web::HTML::HistoryNavigationPopulation population) =|
+--- a/Services/WebContent/ConnectionFromClient.h
++++ b/Services/WebContent/ConnectionFromClient.h
+@@ -155,6 +155,7 @@
+     virtual void set_rendering_stats_displayed(Web::PageId, Web::HTML::CrossProcessId, bool) override;
+     virtual void run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> navigable_ids, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown) override;
+     virtual void discard_embedded_page(Web::PageId page_id) override;
++    virtual void set_native_storage_profile(Web::PageId, u64) override;
+     virtual void discard_native_page(Web::PageId, NonnullRefPtr<AluminOS::NativeRetirement>) override;
+     virtual void queue_navigation_api_state_clear_task(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
+     virtual void run_changing_navigable_history_job(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Web::HTML::CrossProcessId navigable_id, Web::HTML::SessionHistoryEntryDescriptor target_entry, Web::HTML::UserNavigationInvolvement user_involvement, Optional<Web::Bindings::NavigationType> navigation_type, Optional<Utf16String> finalized_navigation_id, bool ongoing_navigation_is_traversal, Optional<Web::HTML::NavigationSourceSnapshot> source_snapshot_params) override;
+--- a/Services/WebContent/ConnectionFromClient.cpp
++++ b/Services/WebContent/ConnectionFromClient.cpp
+@@ -659,6 +659,12 @@
+         page->did_receive_unload_check_result(check_id, result);
+ }
+ 
++void ConnectionFromClient::set_native_storage_profile(Web::PageId page_id, u64 storage_namespace)
++{
++    if (auto page = this->page(page_id); page.has_value())
++        page->page().client().set_native_storage_namespace(storage_namespace);
++}
++
+ void ConnectionFromClient::discard_native_page(Web::PageId page_id, NonnullRefPtr<AluminOS::NativeRetirement> retirement)
+ {
+     if (!page(page_id).has_value()) { retirement->complete(ENOENT); return; }
+--- a/Libraries/LibWebView/WebContentPage.cpp
++++ b/Libraries/LibWebView/WebContentPage.cpp
+@@ -397,6 +397,7 @@
+     if (m_native_storage_profile || traversable().has_uncommitted_navigation()
+         || !traversable().active_document().is_initial_about_blank()) return Error::from_errno(EINVAL);
+     m_native_storage_profile = move(profile);
++    async_set_native_storage_profile(m_native_storage_profile->id());
+     return {};
+ }
+ CookieJar& WebContentPage::cookie_jar() const
+--- a/Libraries/LibWeb/StorageAPI/StorageAreaMirror.h
++++ b/Libraries/LibWeb/StorageAPI/StorageAreaMirror.h
+@@ -100,11 +100,12 @@
+     StorageKey const& storage_key() const { return m_storage_key; }
+     Optional<PageId> session_page() const { return m_session_page; }
+ 
++    u64 storage_namespace() const { return m_storage_namespace; }
+     u64 quota_used() const { return m_quota_used; }
+     size_t pending_write_count() const { return m_pending_writes.size() - m_first_pending_write; }
+ 
+ private:
+-    StorageAreaMirror(StorageEndpointType, Optional<PageId> session_page, StorageKey, Optional<u64> quota, String registry_key);
++    StorageAreaMirror(StorageEndpointType, Optional<PageId> session_page, StorageKey, Optional<u64> quota, String registry_key, u64 storage_namespace);
+ 
+     // A write this process applied and sent, until the owner acknowledges or refuses it. A null key is a clear; a
+     // null value is a removal.
+@@ -136,6 +137,7 @@
+     StorageKey m_storage_key;
+     Optional<u64> m_quota;
+     String m_registry_key;
++    u64 m_storage_namespace;
+ 
+     OrderedHashMap<Utf16String, Entry> m_entries;
+     u64 m_quota_used { 0 };
+--- a/Libraries/LibWeb/StorageAPI/StorageAreaMirror.cpp
++++ b/Libraries/LibWeb/StorageAPI/StorageAreaMirror.cpp
+@@ -46,17 +46,18 @@
+             return live.release_nonnull();
+     }
+ 
+-    auto mirror = adopt_ref(*new StorageAreaMirror(endpoint_type, session_page, storage_key, quota, key));
++    auto mirror = adopt_ref(*new StorageAreaMirror(endpoint_type, session_page, storage_key, quota, key, storage_namespace));
+     registry().by_key.set(key, mirror->make_weak_ptr());
+     return mirror;
+ }
+ 
+-StorageAreaMirror::StorageAreaMirror(StorageEndpointType endpoint_type, Optional<PageId> session_page, StorageKey storage_key, Optional<u64> quota, String registry_key)
++StorageAreaMirror::StorageAreaMirror(StorageEndpointType endpoint_type, Optional<PageId> session_page, StorageKey storage_key, Optional<u64> quota, String registry_key, u64 storage_namespace)
+     : m_endpoint_type(endpoint_type)
+     , m_session_page(session_page)
+     , m_storage_key(move(storage_key))
+     , m_quota(quota)
+     , m_registry_key(move(registry_key))
++    , m_storage_namespace(storage_namespace)
+ {
+ }
+ 
+--- a/Libraries/LibWeb/StorageAPI/StorageBottle.cpp
++++ b/Libraries/LibWeb/StorageAPI/StorageBottle.cpp
+@@ -109,7 +109,7 @@
+             if (!mirror)
+                 return;
+             auto type = mirror->endpoint_type() == StorageEndpointType::SessionStorage ? HTML::Storage::Type::Session : HTML::Storage::Type::Local;
+-            HTML::Storage::dispatch_storage_events_for_remote_change(type, mirror->storage_key(), mirror->session_page(), key, old_value, new_value, url, nullptr);
++            HTML::Storage::dispatch_storage_events_for_remote_change(type, mirror->storage_key(), mirror->session_page(), key, old_value, new_value, url, nullptr, mirror->storage_namespace());
+         };
+     }
+ }
+--- a/Libraries/LibWeb/HTML/Storage.h
++++ b/Libraries/LibWeb/HTML/Storage.h
+@@ -56,7 +56,7 @@
+     // Fires the storage events a change calls for on every Storage object in this process that shares the changed
+     // map, except excluded_storage: that is the one whose script made the change, when the change was made here.
+     // A change another process made has no such object, and every Storage here gets the event.
+-    static void dispatch_storage_events_for_remote_change(Type, StorageAPI::StorageKey const&, Optional<PageId> session_page, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url, GC::Ptr<Storage> excluded_storage);
++    static void dispatch_storage_events_for_remote_change(Type, StorageAPI::StorageKey const&, Optional<PageId> session_page, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url, GC::Ptr<Storage> excluded_storage, u64 storage_namespace = 0);
+ 
+ private:
+     Storage(Window&, Type, GC::Ref<StorageAPI::StorageBottle>);
+--- a/Libraries/LibWeb/HTML/Storage.cpp
++++ b/Libraries/LibWeb/HTML/Storage.cpp
+@@ -203,10 +203,10 @@
+     Optional<PageId> session_page;
+     if (type() == Type::Session)
+         session_page = m_window->page().client().id();
+-    dispatch_storage_events_for_remote_change(type(), *storage_key, session_page, to_utf16_string(key), to_utf16_string(old_value), to_utf16_string(new_value), url, this);
+-}
+-
+-void Storage::dispatch_storage_events_for_remote_change(Type type, StorageAPI::StorageKey const& storage_key, Optional<PageId> session_page, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url_string, GC::Ptr<Storage> excluded_storage)
++    dispatch_storage_events_for_remote_change(type(), *storage_key, session_page, to_utf16_string(key), to_utf16_string(old_value), to_utf16_string(new_value), url, this, m_window->page().client().native_storage_namespace());
++}
++
++void Storage::dispatch_storage_events_for_remote_change(Type type, StorageAPI::StorageKey const& storage_key, Optional<PageId> session_page, Optional<Utf16String> const& key, Optional<Utf16String> const& old_value, Optional<Utf16String> const& new_value, String const& url_string, GC::Ptr<Storage> excluded_storage, u64 storage_namespace)
+ {
+     auto url = utf16_string_from_url_ascii(url_string);
+ 
+@@ -219,6 +219,8 @@
+     //         See: https://github.com/whatwg/html/issues/10135. To solve this, we instead iterate over all active
+     //         windows, and initialize any storage objects as part of this loop.
+     Window::for_each_active([&](auto& window) {
++        if (window.page().client().native_storage_namespace() != storage_namespace)
++            return IterationDecision::Continue;
+         // * type is storage's type
+         auto storage = obtain_storage_for_window(window, type);
+         if (!storage)

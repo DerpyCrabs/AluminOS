@@ -605,6 +605,44 @@ uint32_t current_browser_probe()
                 while (!retired->outcome().has_value() && !timeout) Core::EventLoop::current().pump();
                 VERIFY(!timeout && retired->outcome().value() == 0);
             }
+            {
+                auto first_profile = AluminOS::NativeStorageProfile::create();
+                auto second_profile = AluminOS::NativeStorageProfile::create();
+                auto check_storage = [&](u64 id, RefPtr<AluminOS::NativeStorageProfile> profile, StringView script, bool retain = false) {
+                    timeout = false; deadline->restart(); // Fresh bound for each independent storage operation.
+                    auto html = MUST(String::formatted("<!doctype html><script>try {{ {} }} catch(e) {{ document.title='storage-error:'+e.message; }}</script>",script));
+                    auto& page = *MUST(views.open_document(id,{96,64},surface_url,html,{},move(profile)));
+                    // Synchronous storage IPC can pump the frontend during
+                    // navigation. Inspect retained title state as well as later
+                    // events, so an already delivered result cannot be lost.
+                    auto completed = [&] { auto title = page.title().to_utf8(); return title.bytes_as_string_view().starts_with("storage-"sv); };
+                    while (!completed() && !timeout)
+                        Core::EventLoop::current().pump();
+                    auto value = page.title().to_utf8();
+                    fprintf(stderr,"native-storage: view=%llu result=%.*s\n",static_cast<unsigned long long>(id),static_cast<int>(value.bytes_as_string_view().length()),value.bytes_as_string_view().characters_without_null_termination());
+                    VERIFY(!timeout && value == "storage-ok"sv);
+                    // Once navigation has begun, storage authority cannot switch.
+                    VERIFY(page.page().set_native_storage_profile(first_profile).is_error());
+                    if (retain) return;
+                    auto retired = AluminOS::NativeRetirement::create(id);
+                    VERIFY(views.close(id,retired));
+                    while (!retired->outcome().has_value() && !timeout) Core::EventLoop::current().pump();
+                    VERIFY(!timeout && retired->outcome().value() == 0);
+                };
+                check_storage(46,first_profile,"addEventListener('storage', e => { if(e.newValue==='two') document.title='storage-leak'; }); cookieStore.addEventListener('change', e => { if(e.changed.some(c=>c.value==='two')) document.title='storage-cookie-leak'; }); localStorage.setItem('profile','one'); document.cookie='profile=one; Path=/'; sessionStorage.setItem('tab','one'); document.title=localStorage.getItem('profile')==='one' && document.cookie.includes('profile=one') ? 'storage-ok' : 'storage-bad:'+JSON.stringify([localStorage.getItem('profile'),document.cookie,sessionStorage.getItem('tab')])"sv,true);
+                check_storage(47,second_profile,"let isolated=localStorage.getItem('profile')===null && !document.cookie.includes('profile=one') && sessionStorage.getItem('tab')===null; localStorage.setItem('profile','two'); document.cookie='profile=two; Path=/'; document.title=isolated ? 'storage-ok' : 'storage-bad:'+JSON.stringify([localStorage.getItem('profile'),document.cookie,sessionStorage.getItem('tab')])"sv);
+                check_storage(48,first_profile,"document.title=localStorage.getItem('profile')==='one' && document.cookie.includes('profile=one') && !document.cookie.includes('profile=two') && sessionStorage.getItem('tab')===null ? 'storage-ok' : 'storage-bad:'+JSON.stringify([localStorage.getItem('profile'),document.cookie,sessionStorage.getItem('tab')])"sv);
+                check_storage(49,{},"document.title=localStorage.getItem('profile')===null && !document.cookie.includes('profile=one') && !document.cookie.includes('profile=two') ? 'storage-ok' : 'storage-bad:'+JSON.stringify([localStorage.getItem('profile'),document.cookie,sessionStorage.getItem('tab')])"sv);
+                // The first profile remains alive while the other writes, and
+                // the second window of that profile must share its mirror.
+                auto retained_title = views.find(46)->title().to_utf8();
+                fprintf(stderr,"native-storage: retained=%.*s\n",static_cast<int>(retained_title.bytes_as_string_view().length()),retained_title.bytes_as_string_view().characters_without_null_termination());
+                VERIFY(retained_title == "storage-ok"sv);
+                auto retired = AluminOS::NativeRetirement::create(46);
+                VERIFY(views.close(46,retired));
+                while (!retired->outcome().has_value() && !timeout) Core::EventLoop::current().pump();
+                VERIFY(!timeout && retired->outcome().value() == 0);
+            }
             RefPtr<WebView::WebContentPage> survivor_page = survivor.page();
             views.clear();
             VERIFY(!survivor_page->is_open());

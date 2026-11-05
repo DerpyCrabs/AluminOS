@@ -12,8 +12,11 @@ use core::{cell::UnsafeCell, ffi::{c_char, c_void}, fmt::Write, pin::Pin, ptr,
 
 static ACTIVE_BACKEND: AtomicPtr<Backend> = AtomicPtr::new(ptr::null_mut());
 
-type Runtime = activation::Runtime<Backend, 64, 256, 32>;
-aluminos_libc_native_runtime::export_runtime!(RUNTIME, Backend, 64, 256, 32, early_fatal);
+// Current-engine component tests create real browser documents. Match the
+// production browser ledger rather than the tiny standalone C++ probe budget.
+const ANONYMOUS_ALLOCATIONS: usize = if cfg!(aluminos_current_resources) {8192} else {256};
+type Runtime = activation::Runtime<Backend, 64, ANONYMOUS_ALLOCATIONS, 32>;
+aluminos_libc_native_runtime::export_runtime!(RUNTIME, Backend, 64, ANONYMOUS_ALLOCATIONS, 32, early_fatal);
 
 #[cfg(feature="test-cxx-threads")]
 mod child_threads {
@@ -225,7 +228,7 @@ fn mapping_smoke(host: &'static BootstrapHost, frames: &'static Frames) {
 /// completed component unwind smoke. Prepared comes from this exact boot ELF.
 /// No outer mask, callback, catch scope, prior C++/TLS initialization or scheduler.
 /// Config is authenticated v3 time input. Transfers the unique console forever.
-/// The initial C++ image remains resident after fini; its 1 MiB guarded virtual
+/// The initial C++ image remains resident after fini; its guarded virtual
 /// stack and TLS are retained, not advertised as a general thread lifecycle.
 pub unsafe fn run(
     host: &'static BootstrapHost, frames: &'static Frames,
@@ -254,8 +257,11 @@ pub unsafe fn run(
     let scheduler: &'static NativeScheduler = Box::leak(unsafe { Pin::into_inner_unchecked(scheduler) });
     let identity = require(scheduler.prepare_thread());
     let tid = require(i32::try_from(identity.id().get()));
+    // Match full current-browser startup: the larger owned libc ledger has a
+    // multi-MiB construction frame, in addition to normal mapping headroom.
+    let owner_stack_pages = if cfg!(aluminos_current_resources) {4096} else if cfg!(feature="test-cxx-threads") {1024} else {256};
     let stack: &'static arch::memory::owned::OwnedMapping = Box::leak(Box::new(require(host.map_owned(
-        require(frames.allocate(if cfg!(feature="test-cxx-threads") {1024}else{256}, 1)), arch::memory::owned::Layout::Guarded))));
+        require(frames.allocate(owner_stack_pages, 1)), arch::memory::owned::Layout::Guarded))));
     let (bottom, top) = RetainedStack(stack).bounds();
     let mut canary_bytes = [0u8; 8];
     require(entropy(&mut canary_bytes));

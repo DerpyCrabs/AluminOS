@@ -3,13 +3,14 @@
 #include <LibWebView/CanonicalTraversable.h>
 namespace AluminOS {
 NativeBrowserViews::~NativeBrowserViews() { clear(); }
-ErrorOr<NativeBrowserView*> NativeBrowserViews::create(u64 id, Web::DevicePixelSize size, bool displayed)
+ErrorOr<NativeBrowserView*> NativeBrowserViews::create(u64 id, Web::DevicePixelSize size, bool displayed, RefPtr<NativeStorageProfile> storage)
 {
     VERIFY(m_owner.is_current_thread());
     if (!id || id <= m_last_id || size.is_empty()) return Error::from_errno(EINVAL);
     // Consume the identity before construction can start any component work.
     m_last_id = id;
     auto view = make<NativeBrowserView>(id,size,displayed);
+    if (storage) TRY(view->page().set_native_storage_profile(storage.release_nonnull()));
     auto& result = *view;
     m_views.set(id, move(view));
     return &result;
@@ -28,14 +29,14 @@ ErrorOr<NativeBrowserView*> NativeBrowserViews::open_url(u64 id, Web::DevicePixe
     view->load(url);
     return view;
 }
-ErrorOr<NativeBrowserView*> NativeBrowserViews::open_document(u64 id, Web::DevicePixelSize size, URL::URL const& url, String const& html, RefPtr<NativeFrameCapture> capture)
+ErrorOr<NativeBrowserView*> NativeBrowserViews::open_document(u64 id, Web::DevicePixelSize size, URL::URL const& url, String const& html, RefPtr<NativeFrameCapture> capture, RefPtr<NativeStorageProfile> storage)
 {
     VERIFY(m_owner.is_current_thread());
     if (url.scheme() != "https"sv || url.serialized_host().is_empty() || html.is_empty() || html.bytes_as_string_view().length() > 8*MiB)
         return Error::from_errno(EINVAL);
     if (capture && (capture->view != id || size != Web::DevicePixelSize(capture->width,capture->height)))
         return Error::from_errno(EINVAL);
-    auto* view = TRY(create(id,size));
+    auto* view = TRY(create(id,size,true,move(storage)));
     if (capture) MUST(view->configure_frame(capture.release_nonnull()));
     // Upstream navigation owns the supplied document resource. This creates a
     // normal document at the granted URL, without an HTTP fetch or srcdoc hop.
