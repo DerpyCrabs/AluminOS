@@ -10,6 +10,7 @@
 #include <LibHTTP/HSTS/ParsedHSTSPolicy.h>
 #include <LibIPC/ConnectionToServer.h>
 #include <LibRequests/WebSocket.h>
+#include <LibRequests/RequestTransferLease.h>
 #include <LibURL/Site.h>
 #include <RequestServer/RequestClientEndpoint.h>
 #include <RequestServer/RequestServerEndpoint.h>
@@ -22,15 +23,27 @@ constexpr size_t chunk_size = 64 * KiB;
 constexpr unsigned window_size = 4;
 constexpr size_t request_limit = 64;
 AK::Atomic<unsigned> next_client_id { 1 };
+class DataConnection;
+using LeaseKey = Requests::RequestTransferLeaseKey;
+struct LeaseOwner { WeakPtr<DataConnection> connection; u64 request; };
+struct Leases final : RefCounted<Leases> {
+    HashMap<LeaseKey, LeaseOwner> entries;
+};
+struct Route final : RefCounted<Route> {
+    Route(WeakPtr<DataConnection> owner, u64 id) : connection(move(owner)), request(id) { }
+    WeakPtr<DataConnection> connection;
+    u64 request;
+};
 
 class DataConnection final : public IPC::ConnectionToServer<RequestServerEndpoint, RequestClientEndpoint> {
 public:
-    DataConnection(NonnullOwnPtr<IPC::Transport> transport, NativeHttpBackend& backend, int id)
+    DataConnection(NonnullOwnPtr<IPC::Transport> transport, NativeHttpBackend& backend, int id,
+        NonnullRefPtr<Leases> leases, RequestServer::IsPrivate privacy = RequestServer::IsPrivate::No)
         : IPC::ConnectionToServer<RequestServerEndpoint, RequestClientEndpoint>(*this, move(transport))
-        , m_backend(backend), m_id(id) { }
+        , m_backend(backend), m_id(id), m_leases(move(leases)), m_privacy(privacy) { }
     void stop()
     {
-        m_requests.clear(); // Operations cancel before the IPC endpoint disappears.
+        cancel_requests(); // Operations cancel before the IPC endpoint disappears.
         shutdown();
     }
     Function<void()> on_disconnect;
@@ -56,6 +69,8 @@ public:
         auto* request = find(id);
         if (!request || token != id || !request->waiting_store) return;
         request->waiting_store = false;
+        request->cookies.clear();
+        request->hsts.clear();
         publish_headers(id, *request);
         flush(id, *request);
     }
@@ -75,7 +90,28 @@ private:
         bool credentials { false }, waiting_cookie { false }, waiting_store { false };
         Vector<HTTP::Header> response_headers;
         u32 status { 0 };
+        RefPtr<Route> route;
+        Optional<LeaseKey> lease;
+        Optional<HTTP::NetworkIsolationKey> isolation_key;
+        struct Chunk { Core::AnonymousBuffer buffer; size_t length; };
+        Vector<Chunk> replay;
+        Vector<HTTP::Cookie::ParsedCookie> cookies;
+        Optional<HTTP::HSTS::ParsedHSTSPolicy> hsts;
     };
+    void cancel_requests()
+    {
+        for (auto const& entry : m_requests)
+            if (entry.value->lease.has_value()) m_leases->entries.remove(*entry.value->lease);
+        m_requests.clear();
+    }
+    bool erase(u64 id)
+    {
+        auto* request = find(id);
+        if (!request) return false;
+        if (request->lease.has_value()) m_leases->entries.remove(*request->lease);
+        return m_requests.remove(id);
+    }
+    static bool lease_full(Request const& request) { return request.lease.has_value() && request.replay.size() == window_size; }
     Request* find(u64 id)
     {
         auto it = m_requests.find(id);
@@ -88,7 +124,7 @@ private:
         disconnected();
     }
     void disconnected() { if (on_disconnect) on_disconnect(); }
-    void die() override { m_requests.clear(); disconnected(); }
+    void die() override { cancel_requests(); disconnected(); }
     Messages::RequestServer::IsSupportedProtocolResponse is_supported_protocol(ByteString protocol) override
     { return { m_backend.supports_protocol(protocol) }; }
     Messages::RequestServer::GetClientIdResponse get_client_id() override { return { m_id }; }
@@ -96,11 +132,15 @@ private:
     void flush(u64 id, Request& request)
     {
         if (request.waiting_store || request.waiting_cookie) return;
-        if (request.length && request.outstanding < window_size) {
+        if (request.length && request.outstanding < window_size && !lease_full(request)) {
             auto length = exchange(request.length, 0);
             // Relinquish this allocation permanently. A delayed receiver may
             // retain it even after credit or cancellation; it is never recycled.
-            async_native_body_chunk(id, exchange(request.staging, {}), length);
+            auto buffer = exchange(request.staging, {});
+            // Retain references, not copies. Even a consumer returning credits
+            // cannot grow a leased replay prefix beyond this four-chunk window.
+            if (request.lease.has_value()) request.replay.append({ buffer, length });
+            async_native_body_chunk(id, move(buffer), length);
             ++request.outstanding;
         }
         if (request.terminal && !request.length && !request.sent_finish) {
@@ -108,8 +148,8 @@ private:
             async_request_finished(id, request.total, {}, request.error);
         }
         if (!request.terminal && request.operation)
-            request.operation->pause(request.outstanding == window_size);
-        if (request.sent_finish && !request.outstanding) m_requests.remove(id);
+            request.operation->pause(request.outstanding == window_size || lease_full(request));
+        if (request.sent_finish && !request.outstanding && !request.lease.has_value()) erase(id);
     }
     void schedule_flush(u64 id, Request& request)
     {
@@ -143,7 +183,7 @@ private:
         if (!request->headers) { finish(id, Requests::NetworkError::IncompleteContent); return; }
         while (!bytes.is_empty()) {
             if (request->length == chunk_size) {
-                if (request->waiting_store || request->outstanding == window_size) {
+                if (request->waiting_store || request->outstanding == window_size || lease_full(*request)) {
                     // Backend violated its bounded decoded-batch contract. Never
                     // turn a stalled consumer into an unbounded body allocation.
                     finish(id, Requests::NetworkError::IncompleteContent); return;
@@ -185,11 +225,17 @@ private:
         if (!m_backend.supports_protocol(url.scheme()) || (url.port().has_value() && HTTP::is_bad_port(*url.port()))) {
             async_request_finished(id, 0, {}, Requests::NetworkError::MalformedUrl); return;
         }
-        if (lease || m_requests.size() >= request_limit || cache_mode == HTTP::CacheMode::OnlyIfCached
+        if ((lease && m_leases->entries.size() >= request_limit) || m_requests.size() >= request_limit || cache_mode == HTTP::CacheMode::OnlyIfCached
             || !may_use(isolation_key, url)) {
             async_request_finished(id, 0, {}, Requests::NetworkError::Unknown); return;
         }
         auto request = make<Request>();
+        request->route = adopt_ref(*new Route(make_weak_ptr<DataConnection>(), id));
+        request->isolation_key = isolation_key;
+        if (lease) {
+            request->lease = LeaseKey { m_id, id };
+            m_leases->entries.set(*request->lease, { make_weak_ptr<DataConnection>(), id });
+        }
         request->url = url;
         request->credentials = credentials == HTTP::Cookie::IncludeCredentials::Yes;
         if (isolation_key.has_value()) request->partition = HTTP::Cookie::PartitionContext { isolation_key->top_level_site, isolation_key->has_cross_site_ancestor };
@@ -220,13 +266,13 @@ private:
     }
     void begin(u64 id, Request& request)
     {
-        auto weak = make_weak_ptr<DataConnection>();
+        auto route = request.route;
         auto operation = m_backend.start(*request.pending, {
-            [weak, id](u32 status, Vector<HTTP::Header> response_headers) {
-                if (auto self = weak.strong_ref()) self->received_headers(id, status, move(response_headers));
+            [route](u32 status, Vector<HTTP::Header> response_headers) {
+                if (auto self = route->connection.strong_ref()) self->received_headers(route->request, status, move(response_headers));
             },
-            [weak, id](ReadonlyBytes bytes) { if (auto self = weak.strong_ref()) self->body(id, bytes); },
-            [weak, id](Optional<Requests::NetworkError> error) { if (auto self = weak.strong_ref()) self->finish(id, error); }
+            [route](ReadonlyBytes bytes) { if (auto self = route->connection.strong_ref()) self->body(route->request, bytes); },
+            [route](Optional<Requests::NetworkError> error) { if (auto self = route->connection.strong_ref()) self->finish(route->request, error); }
         });
         request.pending.clear();
         if (operation.is_error()) { finish(id, Requests::NetworkError::Unknown); return; }
@@ -235,7 +281,8 @@ private:
     }
     void publish_headers(u64 id, Request& request)
     {
-        async_headers_became_available(id, move(request.response_headers), request.status, {}, {}, 0, {}, Requests::CacheState::NotCached, {});
+        auto headers = request.lease.has_value() ? request.response_headers : move(request.response_headers);
+        async_headers_became_available(id, move(headers), request.status, {}, {}, 0, {}, Requests::CacheState::NotCached, {});
     }
     void received_headers(u64 id, u32 status, Vector<HTTP::Header> headers)
     {
@@ -262,7 +309,9 @@ private:
         if (store_response && (!cookies.is_empty() || hsts.has_value())) {
             request->waiting_store = true;
             request->operation->pause(true);
-            store_response(id, request->url, request->partition, move(cookies), move(hsts));
+            request->cookies = move(cookies);
+            request->hsts = move(hsts);
+            store_response(id, request->url, request->partition, request->cookies, request->hsts);
         } else publish_headers(id, *request);
     }
     void native_body_consumed(u64 id) override
@@ -273,9 +322,61 @@ private:
         --request->outstanding;
         flush(id, *request);
     }
-    Messages::RequestServer::StopRequestResponse stop_request(u64 id) override { return { m_requests.remove(id) }; }
-    void adopt_request(int, u64, u64 id, bool) override { async_request_finished(id, 0, {}, Requests::NetworkError::Unknown); }
-    void release_request_transfer_lease(int, u64) override { }
+    Messages::RequestServer::StopRequestResponse stop_request(u64 id) override { return { erase(id) }; }
+    void adopt_request(int source_client, u64 source_request, u64 id, bool preserve) override
+    {
+        if (m_last_id.has_value() && id <= *m_last_id) { protocol_error(); return; }
+        m_last_id = id;
+        LeaseKey key { source_client, source_request };
+        auto lease = m_leases->entries.get(key);
+        auto source = lease.has_value() ? lease->connection.strong_ref() : RefPtr<DataConnection> {};
+        auto* request = source ? source->find(lease->request) : nullptr;
+        if (!request || request->lease != key || source->m_privacy != m_privacy
+            || !may_use(request->isolation_key, request->url)
+            || (source.ptr() != this && m_requests.size() >= request_limit)
+            || (request->waiting_cookie && !retrieve_cookie) || (request->waiting_store && !store_response)) {
+            async_request_finished(id, 0, {}, Requests::NetworkError::Unknown); return;
+        }
+        auto previous_id = lease->request;
+        auto owned = source->m_requests.take(previous_id).release_value();
+        request->route->connection = make_weak_ptr<DataConnection>();
+        request->route->request = id;
+        request->outstanding = 0;
+        request->sent_finish = false;
+        request->flush_scheduled = false;
+        if (preserve) m_leases->entries.set(key, { make_weak_ptr<DataConnection>(), id });
+        else { m_leases->entries.remove(key); request->lease.clear(); }
+        m_requests.set(id, move(owned));
+        source->async_request_transferred(previous_id);
+        if (request->waiting_cookie) {
+            retrieve_cookie(id, request->url, request->partition);
+            return;
+        }
+        if (request->waiting_store) {
+            store_response(id, request->url, request->partition, request->cookies, request->hsts);
+            return;
+        }
+        if (request->headers) publish_headers(id, *request);
+        for (auto const& chunk : request->replay) {
+            async_native_body_chunk(id, chunk.buffer, chunk.length);
+            ++request->outstanding;
+        }
+        if (!preserve) request->replay.clear();
+        flush(id, *request);
+    }
+    void release_request_transfer_lease(int source_client, u64 source_request) override
+    {
+        LeaseKey key { source_client, source_request };
+        auto lease = m_leases->entries.get(key);
+        if (!lease.has_value() || lease->connection.ptr() != this) return;
+        auto id = lease->request;
+        auto* request = find(id);
+        VERIFY(request && request->lease == key);
+        m_leases->entries.remove(key);
+        request->lease.clear();
+        request->replay.clear();
+        flush(id, *request);
+    }
     Messages::RequestServer::ExportRequestResponse export_request(u64) override { return { {} }; }
     void import_request(u64 id, Requests::ExportedRequest, bool) override { async_request_finished(id, 0, {}, Requests::NetworkError::Unknown); }
     void ensure_connection(u64, URL::URL, ::RequestServer::CacheLevel) override { } // Optional hint.
@@ -290,6 +391,8 @@ private:
 
     NativeHttpBackend& m_backend;
     int m_id;
+    NonnullRefPtr<Leases> m_leases;
+    RequestServer::IsPrivate m_privacy;
     Optional<u64> m_last_id;
     struct Site { Utf16String top; Optional<Utf16String> frame; };
     Vector<Site> m_sites;
@@ -329,7 +432,7 @@ private:
         } while (!next_client_id.compare_exchange_strong(candidate, candidate + 1));
         int id = candidate;
         auto pair = TRY(IPC::Transport::create_paired());
-        auto connection = adopt_ref(*new DataConnection(move(pair.local), m_backend, id));
+        auto connection = adopt_ref(*new DataConnection(move(pair.local), m_backend, id, m_leases, privacy));
         if (binding == RequestServer::SiteBinding::Bound) connection->require_site_binding();
         auto weak = make_weak_ptr<Control>();
         connection->on_disconnect = [weak, id] {
@@ -391,6 +494,7 @@ private:
     void remove_cache_entries_accessed_before(UnixDateTime) override { }
     NativeHttpBackend& m_backend;
     HashMap<int, NonnullRefPtr<DataConnection>> m_clients;
+    NonnullRefPtr<Leases> m_leases { adopt_ref(*new Leases) };
     Function<void(int)> m_exit { NativeComponent::exit_handler() };
 };
 class ControlService final : public ComponentService {
@@ -404,7 +508,7 @@ private:
 class Service final : public ComponentService {
 public:
     Service(NonnullOwnPtr<IPC::Transport> transport, NativeHttpBackend& backend, int id)
-        : m_connection(adopt_ref(*new DataConnection(move(transport), backend, id)))
+        : m_connection(adopt_ref(*new DataConnection(move(transport), backend, id, adopt_ref(*new Leases))))
     { m_connection->on_disconnect = [exit = NativeComponent::exit_handler()] { exit(0); }; }
     void shutdown() override { m_connection->stop(); m_connection = nullptr; }
 private:

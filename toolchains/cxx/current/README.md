@@ -73,9 +73,18 @@ requests; the browser control service retrieves cookies from the upstream
 RequestControlClient and waits for response-cookie/HSTS storage acknowledgement
 before publishing headers or body. Bound clients must use permitted site keys;
 client IDs remain unique across native service instances. Control disconnection
-cancels every owned source. Transfer leases and cache-only misses still fail.
-The seven service regressions use a scripted source with the real IPC service and
+cancels every owned source. Cache-only misses fail explicitly.
+Navigation transfer leases retain at most the same four immutable chunks; a new
+client reuses those buffers and the existing backend operation, without refetching
+or copying the prefix. The source pauses until the lease is released, even if a
+reader returns credits. Adoption preserves privacy/site boundaries and survives
+source-client disconnect; stale credits and cancellation cannot reach the new
+owner. Both active and completed responses can transfer, including back to the
+same client. Cross-server export/import remains unsupported.
+The seven ordinary service regressions use a scripted source with the real IPC service and
 RequestClient, including active disconnect and a source violating the pause limit.
+Two lease regressions cover live/finished transfer, partial readers, shared-storage
+identity, rejected adoption/release and resumption after releasing retained data.
 The factory accepts disabled disk caching and the OS resolver; unsupported
 site-specific server, extra certificate, proxy and custom-DNS options fail
 explicitly. A real control/client fixture exercises the factory across UI and
@@ -106,9 +115,10 @@ this new ABI is still unverified. The underlying TCP/TLS pause/resume tests are 
 
 Latest complete evidence:
 
-- CPU services/frontend: `target/remote-evidence/spark-2/run.BSPR267T/`, invocation
-  `run-1793859499686505779-3854102`: upstream Application/ViewImplementation
-  initialization, ordinary-mode HTML navigation, title, composed pixels before
+- CPU services/frontend: `target/remote-evidence/spark-2/run.mATaN1Vy/`, invocation
+  `run-1793860989937182253-4131637`: upstream Application/ViewImplementation
+  initialization, ordinary-mode HTTPS URL navigation through a scripted source
+  with a response larger than the retained lease window, title, composed pixels before
   and after resize, and joined shutdown; concurrent hosted services with independent
   completion; control/client cookie and HSTS exchange,
   bounded response-body delivery, request-service and kernel-adapter lifecycles

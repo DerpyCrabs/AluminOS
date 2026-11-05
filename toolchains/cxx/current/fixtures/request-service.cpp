@@ -5,8 +5,10 @@
 #include <LibCore/Timer.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibRequests/RequestClient.h>
+#include <LibRequests/RequestControlClient.h>
 #include <LibRequests/Request.h>
 #include <LibURL/Parser.h>
+#include <LibURL/Site.h>
 #include <stdio.h>
 
 namespace {
@@ -49,13 +51,14 @@ private:
             for (unsigned i = 0; i < 40 && !m_cancelled; ++i) m_callbacks.body(bytes);
             return;
         }
-        auto count = min(response_size - m_sent, size_t(16 * KiB));
+        auto total = m_observed.mode == 8 ? size_t(17) : response_size;
+        auto count = min(total - m_sent, size_t(16 * KiB));
         u8 bytes[16 * KiB];
         for (size_t i = 0; i < count; ++i) bytes[i] = (m_sent + i) % 251;
         m_sent += count;
         m_observed.produced.store(m_sent);
         m_callbacks.body({ bytes, count });
-        if (m_sent == response_size) {
+        if (m_sent == total) {
             m_timer->stop();
             m_callbacks.finish({});
         }
@@ -148,10 +151,107 @@ void run(unsigned mode)
     Core::ThreadEventQueue::current().process();
     VERIFY(observed.live.load() == 0);
 }
+void run_lease(bool completed)
+{
+    Observed observed { completed ? 8u : 7u };
+    auto pair = MUST(IPC::Transport::create_paired());
+    auto server = MUST(AluminOS::NativeComponent::start([handle = move(pair.remote_handle), &observed]() mutable -> AluminOS::NativeComponent::InitResult {
+        auto owner = make<Service>(observed);
+        owner->service = TRY(AluminOS::create_request_control_service(move(handle), owner->backend));
+        return owner;
+    }, 2 * MiB));
+    auto control = MUST(try_make_ref_counted<Requests::RequestControlClient>(move(pair.local)));
+    namespace C = Messages::RequestServerControl;
+    auto connect = [&](RequestServer::IsPrivate privacy, RequestServer::SiteBinding binding) {
+        auto response = control->send_sync<C::ConnectNewClient>(privacy, binding);
+        return MUST(try_make_ref_counted<Requests::RequestClient>(MUST(response->take_handle().create_transport()), response->client_id()));
+    };
+    auto client = connect(RequestServer::IsPrivate::No, RequestServer::SiteBinding::Unrestricted);
+    auto target = connect(RequestServer::IsPrivate::No, RequestServer::SiteBinding::Bound);
+    auto private_client = connect(RequestServer::IsPrivate::Yes, RequestServer::SiteBinding::Unrestricted);
+    auto source_id = client->request_server_client_id();
+    auto url = URL::Parser::basic_parse("https://example.invalid/stream"sv).value();
+    auto site = URL::Site::serialize_for_partitioning(url.origin()).value();
+    HTTP::NetworkIsolationKey key { site, site };
+    auto first = client->start_request("GET", url, {}, {}, HTTP::CacheMode::NoStore,
+        HTTP::Cookie::IncludeCredentials::No, Requests::RequestClient::TransferLease::Yes, {},
+        Requests::RequestClient::CacheMissNotification::No, 0, key);
+    VERIFY(first);
+    auto original_id = first->id();
+    bool first_finished = false, transferred = false, finished = false, expired = false;
+    size_t before = 0, after = 0;
+    u8 const* first_buffer = nullptr;
+    first->on_teardown = [&](auto reason) { VERIFY(reason == Requests::Request::TeardownReason::Transferred); transferred = true; };
+    first->set_unbuffered_request_callbacks([](auto...) { }, [&](Requests::ResponseData data) {
+        if (!before) first_buffer = data.bytes().data();
+        for (auto byte : data.bytes()) VERIFY(byte == before++ % 251);
+    }, [](auto) { VERIFY_NOT_REACHED(); }, [&](u64 total, auto const&, auto error) {
+        VERIFY(completed && !error.has_value() && total == 17 && before == 17);
+        first_finished = true;
+    });
+    if (!completed) first->resume_body_delivery_up_to(1234);
+    auto watchdog = Core::Timer::create_single_shot(AK::Duration::from_seconds(2), [&] { expired = true; });
+    auto poll = Core::Timer::create_repeating(AK::Duration::from_milliseconds(5), [] { });
+    watchdog->start(); poll->start();
+    while (!(completed ? first_finished : (before == 1234 && observed.paused.load())) && !expired)
+        Core::EventLoop::current().pump();
+    VERIFY(!expired && observed.starts.load() == 1 && observed.live.load() == 1);
+    auto produced = observed.produced.load();
+    VERIFY(produced <= 256 * KiB);
+    for (auto* denied_client : { target.ptr(), private_client.ptr() }) {
+        bool denied = false;
+        auto rejected = denied_client->adopt_request(source_id, original_id, Requests::RequestClient::TransferLease::Yes);
+        rejected->set_unbuffered_request_callbacks([](auto...) { VERIFY_NOT_REACHED(); },
+            [](auto) { VERIFY_NOT_REACHED(); }, [](auto) { VERIFY_NOT_REACHED(); },
+            [&](u64 total, auto const&, auto error) { VERIFY(total == 0 && error.has_value()); denied = true; });
+        while (!denied && !expired) Core::EventLoop::current().pump();
+        VERIFY(!expired && !transferred);
+        rejected->release_transfer_lease(); // A non-owner cannot release the original lease.
+    }
+    (void)control->send_sync<C::BindClientToSite>(target->request_server_client_id(), site, Optional<Utf16String> { site });
+    auto second = (completed ? client : target)->adopt_request(source_id, original_id, Requests::RequestClient::TransferLease::Yes);
+    VERIFY(second);
+    unsigned headers = 0;
+    second->set_unbuffered_request_callbacks([&](auto...) { ++headers; }, [&](Requests::ResponseData data) {
+        VERIFY(headers == 1);
+        if (!after) VERIFY(data.bytes().data() == first_buffer);
+        for (auto byte : data.bytes()) VERIFY(byte == after++ % 251);
+    }, [](auto) { VERIFY_NOT_REACHED(); }, [&](u64 total, auto const&, auto error) {
+        VERIFY(!error.has_value() && total == (completed ? 17 : response_size) && total == after);
+        finished = true;
+    });
+    // A completed request has already retired its teardown callback. Its lease
+    // still transfers, but only an active reader receives Transferred.
+    while ((first->has_transfer_lease() || after != produced) && !expired) Core::EventLoop::current().pump();
+    VERIFY(!expired && before == (completed ? 17 : 1234));
+    VERIFY(transferred == !completed);
+    if (!completed) client->shutdown_for_owner(); // The backend now belongs to the target.
+    // Returned credits alone must not discard the prefix or resume its source.
+    bool held = false;
+    auto hold = Core::Timer::create_single_shot(AK::Duration::from_milliseconds(15), [&] { held = true; });
+    hold->start();
+    while (!held && !expired) Core::EventLoop::current().pump();
+    VERIFY(!expired && observed.produced.load() == produced && observed.starts.load() == 1);
+    if (!completed) VERIFY(!finished && observed.paused.load());
+    second->release_transfer_lease();
+    while ((!finished || observed.live.load() != 0) && !expired) Core::EventLoop::current().pump();
+    VERIFY(!expired && headers == 1 && observed.starts.load() == 1);
+    poll->stop(); watchdog->stop();
+    first = nullptr; second = nullptr;
+    client->shutdown_for_owner();
+    target->shutdown_for_owner();
+    private_client->shutdown_for_owner();
+    control->shutdown();
+    VERIFY(MUST(server->join(AK::Duration::from_seconds(2))) == 0);
+    Core::ThreadEventQueue::current().process();
+}
 }
 uint32_t current_request_service_probe()
 {
     for (unsigned mode = 0; mode < 7; ++mode) run(mode);
+    run_lease(false);
+    run_lease(true);
     fprintf(stderr, "current-request-service: production-ipc=verified source=scripted paused-source=verified partial-credit=verified cancellation=verified anonymous-only=explicit cache-only=reject bounded-overrun=reject forbidden-method=reject active-disconnect=cancelled shutdown=joined\n");
+    fprintf(stderr, "current-request-lease: live-transfer=verified completed-transfer=verified cross-client=verified source-eof=survived private-boundary=enforced site-binding=enforced partial-reader=retired bounded-replay=verified shared-storage=verified release-resumes-source=verified refetch=none\n");
     return 0;
 }

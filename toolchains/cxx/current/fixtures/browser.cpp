@@ -6,10 +6,12 @@
 #include <AK/Atomic.h>
 #include <LibCore/Timer.h>
 #include <LibGfx/Bitmap.h>
+#include <LibURL/Parser.h>
 #include <stdio.h>
 
 namespace {
-struct Observed { AK::Atomic<bool> frame { false }, resized { false }; };
+constexpr auto page_html = "<!doctype html><title>native-frontend</title><style>html{background:blue}body{margin:0}div{position:absolute;left:40px;top:20px;width:40px;height:40px;background:red}</style><div></div>"sv;
+struct Observed { AK::Atomic<bool> frame { false }, resized { false }; AK::Atomic<unsigned> requests { 0 }; };
 class Presentation final : public AluminOS::NativePresentation {
 public:
     explicit Presentation(Observed& observed) : m_observed(observed) { }
@@ -36,17 +38,64 @@ private:
     Observed& m_observed;
     HashMap<i32, NonnullRefPtr<Gfx::PaintingSurface>> m_surfaces;
 };
+class Operation final : public AluminOS::NativeHttpOperation {
+public:
+    explicit Operation(AluminOS::NativeHttpCallbacks callbacks) : m_callbacks(move(callbacks))
+    {
+        // Exceed the retained lease window before the meaningful HTML. Normal
+        // navigation must release its sniffing lease and keep streaming.
+        m_body = MUST(ByteBuffer::create_uninitialized(512 * KiB + page_html.length() + 7));
+        memcpy(m_body.data(), "<!--", 4);
+        memset(m_body.data() + 4, ' ', 512 * KiB);
+        memcpy(m_body.data() + 4 + 512 * KiB, "-->", 3);
+        memcpy(m_body.data() + 7 + 512 * KiB, page_html.characters_without_null_termination(), page_html.length());
+        m_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(1), [this] {
+            if (m_done) return;
+            if (!m_sent) m_callbacks.headers(200, { { "Content-Type", "text/html; charset=utf-8" } });
+            auto count = min(size_t(16 * KiB), m_body.size() - m_sent);
+            auto bytes = m_body.bytes().slice(m_sent, count);
+            m_sent += count;
+            m_callbacks.body(bytes);
+            if (m_sent == m_body.size()) {
+                m_done = true;
+                m_timer->stop();
+                m_callbacks.finish({});
+            }
+        });
+    }
+    ~Operation() override { cancel(); }
+    void pause(bool paused) override
+    {
+        if (paused) m_timer->stop();
+        else if (!m_done) m_timer->start();
+    }
+    void cancel() override { m_done = true; m_timer->stop(); }
+private:
+    AluminOS::NativeHttpCallbacks m_callbacks;
+    RefPtr<Core::Timer> m_timer;
+    ByteBuffer m_body;
+    size_t m_sent { 0 };
+    bool m_done { false };
+};
 class Backend final : public AluminOS::NativeHttpBackend {
 public:
+    explicit Backend(Observed& observed) : m_observed(observed) { }
     bool supports_protocol(StringView protocol) const override { return protocol == "https"sv; }
-    ErrorOr<NonnullOwnPtr<AluminOS::NativeHttpOperation>> start(AluminOS::NativeHttpRequest const&, AluminOS::NativeHttpCallbacks) override
-    { return Error::from_errno(ENOTSUP); }
+    ErrorOr<NonnullOwnPtr<AluminOS::NativeHttpOperation>> start(AluminOS::NativeHttpRequest const& request, AluminOS::NativeHttpCallbacks callbacks) override
+    {
+        if (request.method != "GET" || request.url.serialize() != "https://example.invalid/native-frontend"sv)
+            return Error::from_errno(ENOENT);
+        m_observed.requests.fetch_add(1);
+        return make<Operation>(move(callbacks));
+    }
+private:
+    Observed& m_observed;
 };
 }
 uint32_t current_browser_probe()
 {
     Observed observed;
-    Backend backend;
+    Backend backend(observed);
     WebView::Process::set_native_factory(AluminOS::browser_service_factory(fixture_font_provider(), Core::EventLoop::current_weak(),
         []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return nullptr; },
         [&](u64) -> NonnullOwnPtr<AluminOS::NativePresentation> { return make<Presentation>(observed); }, &backend));
@@ -62,12 +111,13 @@ uint32_t current_browser_probe()
             AluminOS::NativeBrowserView view({ 128, 80 });
             bool title = false, timeout = false;
             view.on_title_change = [&](Utf16String const& value) { title = value == "native-frontend"sv; };
-            view.load_html("<!doctype html><title>native-frontend</title><style>html{background:blue}body{margin:0}div{position:absolute;left:40px;top:20px;width:40px;height:40px;background:red}</style><div></div>"sv);
+            view.load(URL::Parser::basic_parse("https://example.invalid/native-frontend"sv).value());
             auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [&] { timeout = true; });
             auto poll = Core::Timer::create_repeating(AK::Duration::from_milliseconds(5), [] { });
             deadline->start(); poll->start();
             while ((!title || !observed.frame.load()) && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
+            VERIFY(observed.requests.load() == 1);
             view.resize({ 64, 48 });
             while (!observed.resized.load() && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
@@ -84,6 +134,6 @@ uint32_t current_browser_probe()
     while (!frontend->finished() && !expired) Core::EventLoop::current().pump();
     VERIFY(!expired && MUST(frontend->join(AK::Duration::from_seconds(2))) == 0);
     deadline->stop();
-    fprintf(stderr, "current-browser: upstream-application=initialized view=native title=verified compositor-pixels=verified resized-pixels=verified shutdown=joined\n");
+    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window title=verified compositor-pixels=verified resized-pixels=verified shutdown=joined\n");
     return 0;
 }
