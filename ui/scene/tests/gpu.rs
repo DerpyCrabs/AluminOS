@@ -71,3 +71,35 @@ fn cpu_chrome_damage_outside_gpu_body_remains_supported() {
     assert_eq!(CpuRenderer.render_damage(&scene,&mut frame,&[Rect{x:3,y:0,width:2,height:4}]),Err(Error::GpuImageRequiresBackend));
     assert_eq!(frame.bytes(),previous);
 }
+
+#[test]
+fn gpu_regions_share_publication_but_keep_distinct_bounds_and_identity() {
+    let mut domain=GpuImageDomain::default();
+    let (whole,retired)=domain.publish(80,64,PixelFormat::Rgba8Premultiplied).unwrap();
+    let region=whole.region(4,6,52,40).unwrap();
+    let nested=region.region(3,2,25,20).unwrap();
+    assert_eq!(nested.origin(),(7,8));assert_eq!((nested.width(),nested.height()),(25,20));
+    assert!(domain.owns(&nested));assert_eq!(whole.serial(),nested.serial());assert_ne!(whole,region);
+    assert_eq!(nested,whole.region(7,8,25,20).unwrap());
+    assert_eq!(whole,whole.region(0,0,80,64).unwrap());
+    for (x,y,w,h) in [(0,0,0,1),(0,0,1,0),(52,0,1,1),(0,40,1,1),(3,2,50,39),(u32::MAX,0,2,1),(1,1,u32::MAX,1)] {
+        assert_eq!(region.region(x,y,w,h).unwrap_err(),Error::InvalidFrame);
+    }
+    let mut scene=Scene::new();
+    let node=scene.insert(None,Node{position:Point{x:-5,y:-4},content:Content::GpuImage(nested),..Node::group()}).unwrap();
+    let packet=scene.capture_composition(100,100).unwrap();
+    let draw=packet.draws().next().unwrap();
+    assert_eq!((draw.destination.width,draw.destination.height),(20,16));
+    let Source::GpuImage{image,x,y}=draw.source else{panic!("GPU view lost")};
+    assert_eq!((image.origin().0+x,image.origin().1+y),(12,12));
+    scene.remove(node).unwrap();drop(whole);drop(region);assert!(!retired.retired());
+    drop(packet);assert!(retired.retired());
+}
+
+#[test]
+fn gpu_regions_at_u32_boundary_do_not_wrap() {
+    let (image,_)=GpuImageDomain::default().publish(u32::MAX,u32::MAX,PixelFormat::Rgba8Premultiplied).unwrap();
+    let last=image.region(u32::MAX-1,u32::MAX-1,1,1).unwrap();
+    assert_eq!(last.region(0,0,1,1).unwrap().origin(),(u32::MAX-1,u32::MAX-1));
+    assert_eq!(last.region(1,0,1,1).unwrap_err(),Error::InvalidFrame);
+}

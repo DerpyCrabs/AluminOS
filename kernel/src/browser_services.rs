@@ -1113,7 +1113,11 @@ impl State {
         capture:&crate::browser_owner::shell_frames::Capture,revision:u64)->Result<bool,()> {
         let view=capture.view;
         if !self.gpu_content_enabled(view) {return Ok(false);}
-        if capture.viewport!=(image.width(),image.height()) {return Ok(false);}
+        // Current Ladybird may retain oversized backing stores across resize.
+        // Crop metadata only; the GPU publication/retirement lease stays shared.
+        let image=match image.region(0,0,capture.viewport.0,capture.viewport.1) {
+            Ok(image)=>image,Err(_)=>return Ok(false),
+        };
         if !self.apply_content_configure(view,capture)? {return Ok(false);}
         let configure=self.applied_configure(view);
         self.desktop.set_configured_gpu_content(self.window_for_view(view).ok_or(())?,image,configure,None).map_err(|_|())?;

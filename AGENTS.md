@@ -49,6 +49,11 @@
 
 ## Current Ladybird deployment
 
+- The current Ladybird port replaces the January port. Do not maintain a legacy
+  engine variant, restore old-engine builds, or add fallback to old archives.
+  Retain previous run artifacts as evidence; migrate the production entry and
+  remove obsolete build paths as part of the replacement.
+
 - Desktop: edit, sync and Git only. Run all builds, executable tests and VMs on
   Mind or Spark; do not launch local test binaries.
 - Current-engine CPU integration uses the pinned Spark TCG QEMU installation:

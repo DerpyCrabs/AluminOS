@@ -393,4 +393,13 @@ images after queue mutations, permitting lifecycle callbacks to reenter safely.
 `mind/run.F8rU42zU` passed both A2000 cycles, including synthetic capacity/ownership
 checks and real GPU backing-store coalescing, retained backpressure, dispatch
 ordering and retirement. The working desktop still needs this queue wired into
-its current-engine entry and viewport cropping for oversized resize backings.
+its current-engine entry.
+
+GPU scene images now support bounded nested regions sharing the same publication
+and retirement lease. The renderer adds the view origin to logical source
+coordinates, and browser ingestion crops oversized backings to the captured
+viewport without CPU pixels. Scene/desktop host tests (160 passed on Spark) cover
+bounds, overflow, equality, clipping and retention. `mind/run.YeGVnWRF` passed
+both A2000 cycles with final scanout pixel comparisons for the original image,
+a nested offset region clipped by the output, and removal; uploads remain zero.
+This does not establish current-browser shell integration or frame-rate acceptance.

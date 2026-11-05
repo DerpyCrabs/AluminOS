@@ -162,7 +162,8 @@ impl<'a> SceneRenderer<'a> {
                 Source::GpuImage {image,x,y}=>{
                     if !self.gpu_domain.owns(image) {return Err(-13);}
                     let retained=self.gpu_images.get(&image.serial()).ok_or(-13)?;
-                    native.surface=retained.native.as_ptr();native.source_x=x;native.source_y=y;
+                    let (origin_x,origin_y)=image.origin();
+                    native.surface=retained.native.as_ptr();native.source_x=origin_x+x;native.source_y=origin_y+y;
                 },
                 Source::Solid(color)=>{
                     // Match CpuRenderer's integer premultiplication before
@@ -277,9 +278,15 @@ unsafe extern "C" fn qualify_gpu_publication(owner:*mut c_void,source:*const Pub
     assert!(!renderer.failed && renderer.pending.iter().all(Option::is_none),"foreign publication must not poison the renderer");
     let mut pixels=alloc::vec![0u32;width as usize*height as usize];
     unsafe extern "C" {fn aluminos_nvk_scene_readback(scene:*mut c_void,out:*mut u8,bytes:usize,stride:usize)->i32;}
-    for frame in 0..3 {
-        let left=if frame==1 {40}else{0};
-        if frame==1 {let mut node=scene.get(id).unwrap().clone();node.position=Point{x:40,y:0};scene.update(id,node).unwrap();}
+    // Original image, nested offset viewport clipped by the output, then retirement.
+    let views=[(0i32,0i32,80u32,64u32,0u32,0u32),(-5,-4,40,30,7,8),(0,0,0,0,0,0)];
+    for (frame,&(left,top,view_width,view_height,origin_x,origin_y)) in views.iter().enumerate() {
+        if frame==1 {
+            let mut node=scene.get(id).unwrap().clone();
+            let Content::GpuImage(image)=&node.content else {panic!("GPU content");};
+            node.content=Content::GpuImage(image.region(4,6,52,40).unwrap().region(3,2,40,30).unwrap());
+            node.position=Point{x:left,y:top};scene.update(id,node).unwrap();
+        }
         if frame==2 {
             scene.remove(id).unwrap();
             assert_eq!(renderer.collect_gpu_images().unwrap(),1,"reclaim producer slot without another submission");
@@ -295,8 +302,10 @@ unsafe extern "C" fn qualify_gpu_publication(owner:*mut c_void,source:*const Pub
         assert_eq!(renderer.collect_gpu_images().unwrap(),0,"live scene publication stays reusable");
         check(unsafe {aluminos_nvk_scene_readback(renderer.native.as_ptr(),pixels.as_mut_ptr().cast(),pixels.len()*4,width as usize*4)}).expect("Skia final scanout oracle");
         for y in 0..96 {for x in 0..128 {
-            let expected=if frame<2 && x>=left && x<left+80 && y<64 {
-                let red=x>=left+8&&x<left+40&&y>=8&&y<32;
+            let local_x=x as i32-left;let local_y=y as i32-top;
+            let expected=if frame<2 && local_x>=0 && local_x<view_width as i32 && local_y>=0 && local_y<view_height as i32 {
+                let source_x=origin_x+local_x as u32;let source_y=origin_y+local_y as u32;
+                let red=source_x>=8&&source_x<40&&source_y>=8&&source_y<32;
                 if red!=(format==44) {0xff0000ff}else{0xffff0000}
             }else{0};
             assert_eq!(pixels[y*width as usize+x],expected,"Skia retained frame={frame} x={x} y={y}");

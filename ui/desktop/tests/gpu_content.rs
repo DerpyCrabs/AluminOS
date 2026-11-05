@@ -29,3 +29,20 @@ fn gpu_window_damage_motion_replacement_and_close_preserve_leases() {
     desktop.remove_window(window).unwrap();drop(replacement);assert!(!replacement_retired.retired());
     drop(moved);assert!(replacement_retired.retired());
 }
+
+#[test]
+fn oversized_gpu_backing_is_cropped_to_window_content_without_upload() {
+    let (backing,retired)=GpuImageDomain::default().publish(256,128,PixelFormat::Rgba8Premultiplied).unwrap();
+    let content=backing.region(4,6,100,64).unwrap();
+    let mut desktop=Desktop::new(400,240).unwrap();
+    let window=desktop.add_window(Rect{x:10,y:40,width:100,height:100},Color::rgba(0,0,0,255)).unwrap();
+    desktop.set_configured_gpu_content(window,content.clone(),1,None).unwrap();
+    let (frame,_)=desktop.compose_pending::<_,Error>(|s,_|s.capture_composition(400,240)).unwrap();
+    let draw=frame.draws().find(|d|matches!(d.source,Source::GpuImage{..})).unwrap();
+    assert_eq!((draw.destination.width,draw.destination.height),(100,64));
+    let Source::GpuImage{image,x,y}=draw.source else{unreachable!()};
+    assert_eq!((image.origin(),x,y),((4,6),0,0));
+    assert_eq!(desktop.content_snapshot_bytes(window),Ok(0));
+    desktop.remove_window(window).unwrap();drop(backing);drop(content);assert!(!retired.retired());
+    drop(frame);assert!(retired.retired());
+}

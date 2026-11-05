@@ -17,6 +17,7 @@ pub enum Source<'a> {
     Solid(Color),
     /// Pixel coordinates within this immutable view, without scaling.
     Image { image: &'a Image, x: u32, y: u32 },
+    /// Coordinates within the logical view; backend adds GpuImage::origin().
     GpuImage { image: &'a GpuImage, x: u32, y: u32 },
 }
 
