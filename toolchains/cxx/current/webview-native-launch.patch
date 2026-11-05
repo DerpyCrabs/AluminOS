@@ -1,0 +1,43 @@
+--- a/Libraries/LibWebView/HelperProcess.cpp
++++ b/Libraries/LibWebView/HelperProcess.cpp
+@@ -176,6 +176,17 @@
+     auto process_type = WebView::process_type_from_name(server_name);
+     auto const& browser_options = WebView::Application::browser_options();
+ 
++#ifdef AK_OS_ALUMINOS
++    // The embedding supplies owned services, not helper executables. Keep the
++    // same Process/connection registration path without filesystem discovery.
++    if (browser_options.debug_helper_processes.contains_slow(process_type)
++        || browser_options.profile_helper_process == process_type)
++        return Error::from_errno(ENOTSUP);
++    Core::ProcessSpawnOptions options { .name = server_name };
++    options.arguments = arguments;
++    auto process = TRY(spawn(options, WebView::Application::the().should_capture_web_content_output()));
++    return WebView::Application::the().add_child_process(move(process));
++#else
+     auto candidate_server_paths = TRY(get_paths_for_helper_process(server_name));
+ 
+     if (browser_options.profile_helper_process == process_type && browser_options.profile_tool == ProfileTool::Callgrind) {
+@@ -282,6 +293,7 @@
+     }
+ 
+     VERIFY_NOT_REACHED();
++#endif
+ }
+ 
+ template<typename ClientType, typename... ClientArguments>
+@@ -321,8 +333,14 @@
+ template<typename ClientType>
+ static ErrorOr<void> connect_to_font_service(ClientType& client)
+ {
++#ifdef AK_OS_ALUMINOS
++    // The native factory installs the process-owned provider on the service's
++    // owner. A second IPC provider would replace the global font database.
++    (void)client;
++#else
+     auto font_catalog = TRY(Application::font_service().clone_catalog());
+     client.async_set_font_service(TRY(Application::font_service_host().connect()), move(font_catalog.file), font_catalog.size, font_catalog.generation);
++#endif
+     return {};
+ }
+ 

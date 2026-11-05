@@ -213,8 +213,8 @@ if(ALUMINOS_CURRENT_BROWSER)
         # No OpenGL backend is installed. Context creation reports unavailable;
         # Canvas2D and Vulkan page compositing remain enabled.
         target_compile_definitions(AluminOSCurrentCompositor PUBLIC ALUMINOS_COMPOSITOR_NO_WEBGL=1)
-        target_sources(AluminOSCurrentCompositor PRIVATE services/CompositorService.cpp)
-        target_link_libraries(AluminOSCurrentCompositor PUBLIC AluminOSNativeEventLoop)
+        target_sources(AluminOSCurrentCompositor PRIVATE services/CompositorService.cpp services/BrowserServices.cpp)
+        target_link_libraries(AluminOSCurrentCompositor PUBLIC AluminOSNativeEventLoop LibWebView AluminOSCurrentWebContent)
         foreach(unit ConnectionFromClient ConnectionFromWebContent ConnectionFromPresentation RenderClockConnection AsyncScrollUpdateOutbox BackingStoreManager BitmapExport Canvas2DCommandPlayer
                 CanvasHost CaretBlinkTimer CompositorState ContextPresenter ContextScene ContextState
                 ElasticOverscrollController FramePacer KeyboardScrollController PausedDebuggerOverlay

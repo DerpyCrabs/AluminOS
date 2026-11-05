@@ -87,13 +87,19 @@ These checks, catalog validation and retained font ownership pass in
 `run-1793845665382267788-1255714`). This qualifies services, not frontend navigation
 or frame rate.
 
-WebContent also runs on a dedicated native worker with its font/event plugins
-owned by the service. The same HTML/JS/layout fixture passes once on the embedding
-owner and once on a worker, including VM retirement and worker join:
-`target/remote-evidence/spark-2/run.OIhjwZtf/` (invocation
-`run-1793846142540771728-1344401`). Keep WebContent and its compositor on separate
-event-loop owners: upstream Canvas and scrolling operations make synchronous IPC
-requests between them. GPU ownership can stay on the native presentation owner.
+The native browser factory starts WebContent on a dedicated worker and hosts the
+compositor on the embedding GPU owner. UI and WebContent must have different
+owners from the compositor because upstream makes synchronous IPC calls. A second
+WebContent launch returns `EBUSY` while the single native Web VM is alive. Helper
+launch bypasses executable discovery and uses ordinary LibWebView child records;
+unsupported service types return `ENOTSUP`. The font provider and borrowed GPU
+device must outlive their children. Backend creation runs on the GPU owner.
+
+`target/remote-evidence/spark-2/run.Z1tQRcsl/` verifies actual HTML/JS/layout,
+concurrent-WebContent rejection, and two compositor lifetimes launched through
+LibWebView from a UI worker onto the embedding owner. Full host validation passed
+for invocation `run-1793846688692927067-1447131`. This still qualifies service
+integration, not deployed frontend navigation or frame rate.
 
 ## Build and qualify
 

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "FontProvider.h"
 #include "../services/WebContentService.h"
+#ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
+#    include "../services/BrowserServices.h"
+#endif
 #include <LibCore/EventLoop.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibCore/Timer.h>
@@ -14,18 +17,34 @@
 namespace {
 class Frontend final : public AluminOS::ComponentService {
 public:
-    Frontend(NonnullRefPtr<Core::WeakEventLoopReference> web_owner, bool& verified, Gfx::SystemFontProvider& fonts, bool dedicated)
+    Frontend(NonnullRefPtr<Core::WeakEventLoopReference> web_owner, bool& verified, Gfx::SystemFontProvider& fonts, bool dedicated
+#ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
+        , WebView::Process::NativeFactory& factory
+#endif
+        )
         : m_verified(verified)
     {
         auto pair = MUST(IPC::Transport::create_paired());
         m_peer = move(pair.local);
-        auto initialize = [handle = move(pair.remote_handle), &fonts]() mutable {
-            return AluminOS::create_web_content_service(move(handle), fonts, true);
-        };
-        if (dedicated)
-            m_child = MUST(AluminOS::NativeComponent::start(move(initialize), 8 * MiB));
-        else
-            m_child = MUST(AluminOS::NativeComponent::start_on_loop(move(web_owner), move(initialize)));
+        if (dedicated) {
+#ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
+            Core::ProcessSpawnOptions options;
+            Vector<ByteString> arguments { "--test-mode"sv };
+            options.arguments = arguments;
+            m_child = MUST(factory(WebView::ProcessType::WebContent, options, move(pair.remote_handle)));
+            auto duplicate = MUST(IPC::Transport::create_paired());
+            auto rejected = factory(WebView::ProcessType::WebContent, options, move(duplicate.remote_handle));
+            VERIFY(rejected.is_error() && rejected.error().code() == EBUSY);
+#else
+            m_child = MUST(AluminOS::NativeComponent::start([handle = move(pair.remote_handle), &fonts]() mutable {
+                return AluminOS::create_web_content_service(move(handle), fonts, true);
+            }, 8 * MiB));
+#endif
+        } else {
+            m_child = MUST(AluminOS::NativeComponent::start_on_loop(move(web_owner), [handle = move(pair.remote_handle), &fonts]() mutable {
+                return AluminOS::create_web_content_service(move(handle), fonts, true);
+            }));
+        }
         m_child->on_exit([this](int status) {
             VERIFY(status == 0 && m_title && m_dom);
             m_child = nullptr;
@@ -75,9 +94,20 @@ private:
 uint32_t current_webcontent_probe(bool dedicated)
 {
     auto& fonts = fixture_font_provider();
+#ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
+    auto factory = AluminOS::browser_service_factory(fonts, Core::EventLoop::current_weak(), []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return nullptr; });
+#endif
     bool verified = false, expired = false;
-    auto parent = MUST(AluminOS::NativeComponent::start([target = Core::EventLoop::current_weak(), &verified, &fonts, dedicated]() -> AluminOS::NativeComponent::InitResult {
-        return make<Frontend>(target, verified, fonts, dedicated);
+    auto parent = MUST(AluminOS::NativeComponent::start([target = Core::EventLoop::current_weak(), &verified, &fonts, dedicated
+#ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
+        , &factory
+#endif
+        ]() -> AluminOS::NativeComponent::InitResult {
+        return make<Frontend>(target, verified, fonts, dedicated
+#ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
+            , factory
+#endif
+            );
     }, 2 * MiB));
     auto timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [&] { expired = true; });
     timeout->start();

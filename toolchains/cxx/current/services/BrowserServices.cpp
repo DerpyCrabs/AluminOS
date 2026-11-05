@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: MIT
+#include "BrowserServices.h"
+#include "WebContentService.h"
+#include <AK/Atomic.h>
+#include <AK/AtomicRefCounted.h>
+#include <LibCore/EventLoop.h>
+#include <errno.h>
+
+namespace AluminOS {
+namespace {
+struct State final : AtomicRefCounted<State> {
+    Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend;
+    Atomic<bool> web_active { false };
+};
+struct WebLease {
+    AK_ALLOC_WITH_KMALLOC;
+    explicit WebLease(NonnullRefPtr<State> value) : state(move(value)) { }
+    ~WebLease() { state->web_active.store(false, AK::MemoryOrder::memory_order_release); }
+    NonnullRefPtr<State> state;
+};
+class OwnedWebContent final : public ComponentService {
+public:
+    OwnedWebContent(NonnullOwnPtr<WebLease> lease, NonnullOwnPtr<ComponentService> service)
+        : m_lease(move(lease)), m_service(move(service)) { }
+    void shutdown() override
+    {
+        m_service->shutdown();
+        m_service = nullptr;
+    }
+private:
+    NonnullOwnPtr<WebLease> m_lease;
+    OwnPtr<ComponentService> m_service;
+};
+}
+WebView::Process::NativeFactory browser_service_factory(Gfx::SystemFontProvider& fonts,
+    NonnullRefPtr<Core::WeakEventLoopReference> gpu_owner,
+    Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend)
+{
+    auto state = adopt_ref(*new State);
+    state->create_backend = move(create_backend);
+    return [&fonts, gpu_owner = move(gpu_owner), state](
+        WebView::ProcessType type, Core::ProcessSpawnOptions const& options, IPC::TransportHandle handle)
+        -> ErrorOr<NonnullOwnPtr<NativeComponent>> {
+        if (type == WebView::ProcessType::Compositor) {
+            return NativeComponent::start_on_loop(gpu_owner, [handle = move(handle), state]() mutable -> NativeComponent::InitResult {
+                return create_compositor_service(move(handle), TRY(state->create_backend()));
+            });
+        }
+        if (type != WebView::ProcessType::WebContent) return Error::from_errno(ENOTSUP);
+        // There is one main-thread Web VM per native address space. Reject a
+        // second launch instead of racing its global heap and platform plugins.
+        bool expected = false;
+        if (!state->web_active.compare_exchange_strong(expected, true)) return Error::from_errno(EBUSY);
+        bool test_mode = options.arguments.contains_slow("--test-mode"sv);
+        return NativeComponent::start([handle = move(handle), &fonts, lease = make<WebLease>(state), test_mode]() mutable -> NativeComponent::InitResult {
+            auto service = TRY(create_web_content_service(move(handle), fonts, test_mode));
+            return make<OwnedWebContent>(move(lease), move(service));
+        }, 8 * MiB);
+    };
+}
+}
