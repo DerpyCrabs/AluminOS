@@ -39,11 +39,19 @@ threads ever created. The real-frg regression tests 128 thread exits, late frees
 steady allocation count and exclusive simultaneous owners. This is bounded pool
 reuse, not a claim that every free returns memory to the OS.
 
+The native RequestClient receives immutable shared chunks with a four-slot,
+64-KiB-per-slot credit window. Pausing/partial resumption withholds credit;
+completion waits for consumption. Cancellation inside a callback drops retained
+buffers, and excess chunks or a false successful total close the connection.
+The producer must stop writing published chunks. The fixture verifies actual
+cross-owner pointer identity as well as bytes. This transport is not yet connected
+to the real HTTP backend and does not qualify browser network navigation.
+
 Latest complete evidence:
 
-- CPU services: `target/remote-evidence/spark-2/run.t2cgUkGW/`, invocation
-  `run-1793851768893639923-2408753`: four alternating WebContent owners, two
-  composed native frames and image-decoder lifecycle tests.
+- CPU services: `target/remote-evidence/spark-2/run.BW2vAsZQ/`, invocation
+  `run-1793853472359327656-2730211`: bounded response-body delivery, four
+  alternating WebContent owners, composed frames and image-decoder lifecycles.
 - A2000: `target/remote-evidence/mind/run.VitzhRWN/`, invocation
   `run-1793852053591670407-149157`: both host cycles passed. Each includes actual
   WebContent → compositor → GPU-surface pixel checks, native backing retention,

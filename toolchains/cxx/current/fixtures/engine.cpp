@@ -24,6 +24,7 @@ uint32_t current_loader_probe();
 #endif
 #ifdef ALUMINOS_CURRENT_SERVICES
 uint32_t current_process_probe();
+uint32_t current_request_body_probe();
 uint32_t current_webcontent_probe(bool dedicated);
 uint32_t current_fonts_probe();
 uint32_t current_filesystem_probe();
@@ -78,6 +79,7 @@ extern "C" uint32_t aluminos_native_entry_v1()
 #endif
 #ifdef ALUMINOS_CURRENT_SERVICES
     if (auto error = current_process_probe()) return error;
+    if (auto error = current_request_body_probe()) return error;
     if (auto error = current_filesystem_probe()) { fprintf(stderr, "current-filesystem: failure=%u errno=%d\n", error, errno); return error; }
     if (auto error = current_fonts_probe()) { fprintf(stderr, "current-fonts: failure=%u errno=%d\n", error, errno); return error; }
     for (unsigned lifetime = 0; lifetime < 4; ++lifetime)
