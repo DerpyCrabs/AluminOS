@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "../services/NativeBrowser.h"
+#include "../services/NativeWebUI.h"
+#include <AK/JsonObject.h>
 #include "../services/BrowserServices.h"
 #include "../services/NativeHttpBackend.h"
 #include "FontProvider.h"
@@ -160,6 +162,7 @@ uint32_t current_browser_probe()
             while ((!title || !observed.frame.load()) && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             VERIFY(observed.requests.load() == 1);
+            VERIFY(AluminOS::NativeWebUI::attach(view, [](auto&, auto, auto) { VERIFY_NOT_REACHED(); }).is_error());
             {
                 AluminOS::NativeBrowserView second({ 96, 64 });
                 VERIFY(second.page().id() != view.page().id());
@@ -176,11 +179,27 @@ uint32_t current_browser_probe()
             VERIFY(!timeout);
             VERIFY(app->open_page_for_new_tab(WebView::IsPrivate::Yes).is_error());
             observed.second.store(false);
-            bool survivor_title = false;
+            bool survivor_title = false, survivor_loaded = false, bridge_title = false, bridge_absent = false;
+            unsigned bridge_calls = 0;
             AluminOS::NativeBrowserView survivor({ 96, 64 });
-            survivor.on_title_change = [&](Utf16String const& value) { survivor_title = value == "survivor-tab"sv; };
-            survivor.load_html("<!doctype html><title>survivor-tab</title><style>html{background:lime}div{position:fixed;right:0;bottom:0;width:8px;height:8px;background:red}</style><div></div>"sv);
-            while ((!survivor_title || !observed.second.load()) && !timeout) Core::EventLoop::current().pump();
+            survivor.on_load_finish = [&](auto const&) { survivor_loaded = true; };
+            survivor.on_title_change = [&](Utf16String const& value) { survivor_title = value == "survivor-tab"sv; bridge_title = value == "native-bridge-ready"sv; bridge_absent = value == "bridge-absent"sv; };
+            survivor.load_html(R"HTML(<!doctype html><title>survivor-tab</title><style>html{background:lime}div{position:fixed;right:0;bottom:0;width:8px;height:8px;background:red}</style><div></div><script>
+                document.addEventListener('WebUILoaded', () => ladybird.sendMessage('probe', {value:7}));
+                document.addEventListener('WebUIMessage', e => {
+                    if(e.detail.name === 'reply' && e.detail.data.value === 8) document.title = 'native-bridge-ready';
+                });
+                </script>)HTML"sv);
+            while ((!survivor_title || !survivor_loaded || !observed.second.load()) && !timeout) Core::EventLoop::current().pump();
+            VERIFY(!timeout);
+            auto ui = MUST(AluminOS::NativeWebUI::attach(survivor, [&](auto& channel, auto name, auto data) {
+                VERIFY(name == "probe"sv && data.is_object() && data.as_object().get_i32("value"sv) == 7);
+                VERIFY(++bridge_calls == 1);
+                JsonObject reply; reply.set("value"sv, 8);
+                VERIFY(channel.send("reply"_string, move(reply)));
+            }));
+            VERIFY(AluminOS::NativeWebUI::attach(survivor, [](auto&, auto, auto) { VERIFY_NOT_REACHED(); }).is_error());
+            while (!bridge_title && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             RefPtr<WebView::WebContentPage> primary_page = view.page();
             primary.clear();
@@ -188,6 +207,11 @@ uint32_t current_browser_probe()
             survivor.resize({ 80, 56 });
             while (!observed.survivor_resized.load() && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
+            survivor.load_html("<!doctype html><script>document.title = typeof ladybird === 'undefined' ? 'bridge-absent' : 'bridge-leaked'</script>"sv);
+            VERIFY(!ui->is_current() && !ui->send("late"_string, {}));
+            while (!bridge_absent && !timeout) Core::EventLoop::current().pump();
+            VERIFY(!timeout && bridge_calls == 1 && !ui->is_current());
+            ui->shutdown();
             poll->stop(); deadline->stop();
         }
         app.clear();
@@ -203,6 +227,6 @@ uint32_t current_browser_probe()
     deadline->stop();
     network->request_stop();
     VERIFY(MUST(network->join(AK::Duration::from_seconds(2))) == 0);
-    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate independent-tabs=3 close-secondary=survived close-initial=survived private-mix=rejected title=verified compositor-pixels=verified resized-pixels=verified shutdown=joined\n");
+    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate independent-tabs=3 close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified shutdown=joined\n");
     return 0;
 }

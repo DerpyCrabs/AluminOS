@@ -33,6 +33,8 @@ public:
     Gfx::IntPoint to_content_position(Gfx::IntPoint point) const override { return point; }
     Gfx::IntPoint to_widget_position(Gfx::IntPoint point) const override { return point; }
 private:
+    friend class NativeWebUI;
+    Optional<Web::HTML::CrossProcessId> m_web_ui_document;
     Web::DevicePixelSize m_size;
 };
 }

@@ -40,6 +40,14 @@ are not yet integrated with this frontend.
 The factory also accepts separate network and GPU loops, matching the desktop
 owner layout. HTTP callbacks and backend destruction remain on the selected
 network owner; the frontend fixture loads and resizes with separate owners.
+`NativeWebUI` explicitly grants the upstream JavaScript/IPC channel to one
+loaded, trusted embedded document. It rejects ordinary network pages and duplicate
+grants, checks document identity at both endpoints, and drops messages/replies
+once navigation starts or that document retires. The executable frontend fixture
+checks a JavaScript request/response and removal of the exposed object after
+navigation. Its handler still runs on the UI owner; actual OS actions and the
+shell's existing API have not yet been connected through this channel.
+
 Multiple hosted components can share the network/GPU loop. Each service captures
 its own exit handler during initialization; stopping RequestServer does not stop
 Compositor or the embedding loop. The lifecycle regression runs two concurrent
@@ -121,8 +129,8 @@ this new ABI is still unverified. The underlying TCP/TLS pause/resume tests are 
 
 Latest complete evidence:
 
-- CPU services/frontend: `target/remote-evidence/spark-2/run.T2FVrO4k/`, invocation
-  `run-1793862140921393967-159390`: upstream Application/ViewImplementation
+- CPU services/frontend: `target/remote-evidence/spark-2/run.3YQUhaiR/`, invocation
+  `run-1793862913974356599-303857`: upstream Application/ViewImplementation
   initialization, ordinary-mode HTTPS URL navigation through a scripted source
   with a response larger than the retained lease window, title, composed pixels before
   and after resize, three independent tabs sharing WebContent, continued rendering
