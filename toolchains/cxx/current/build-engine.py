@@ -17,6 +17,7 @@ if __name__ == "__main__":
     parser.add_argument("--page", action="store_true")
     parser.add_argument("--skia-build", type=Path)
     parser.add_argument("--gpu-page", action="store_true")
+    parser.add_argument("--browser", action="store_true")
     parser.add_argument("--target", default="AluminOSCurrentJSProbe")
     parser.add_argument("--jobs", type=int, choices=range(1,9), default=4)
     args = parser.parse_args()
@@ -43,6 +44,7 @@ if __name__ == "__main__":
         "-DALUMINOS_CURRENT_WEB=" + ("ON" if args.web else "OFF"),
         "-DALUMINOS_CURRENT_PAGE=" + ("ON" if args.page else "OFF"),
         "-DALUMINOS_CURRENT_GPU_PAGE=" + ("ON" if args.gpu_page else "OFF"),
+        "-DALUMINOS_CURRENT_BROWSER=" + ("ON" if args.browser else "OFF"),
         "-DCMAKE_PREFIX_PATH=" + str(sysroot / "usr")],
         [cmake, "--build", str(work), "--target", args.target, "--parallel", str(args.jobs)]]
     runtime_command = ["python3", str(recipe / "build-rust.py"), "--source", str(sources / "ladybird"),

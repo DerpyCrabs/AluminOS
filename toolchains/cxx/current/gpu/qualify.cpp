@@ -20,6 +20,10 @@
 uint32_t current_page_probe(NativeSkiaBackend*);
 #endif
 
+#ifdef ALUMINOS_CURRENT_BROWSER
+int current_native_backing_probe(NativeSkiaBackend&);
+#endif
+
 namespace {
 uint64_t now_ns() {
     timespec t{};clock_gettime(CLOCK_MONOTONIC,&t);
@@ -41,6 +45,9 @@ extern "C" int aluminos_skia_qualify(aluminos_nvk_scene* scene,void* receiver_ow
     auto backend=NativeSkiaBackend::create(native);
     if(!backend)return 3;
     auto allocator=backend->allocator_for_diagnostics();
+#ifdef ALUMINOS_CURRENT_BROWSER
+    if (auto error = current_native_backing_probe(*backend)) return error;
+#endif
 #ifdef ALUMINOS_CURRENT_GPU_PAGE
     {
         install_probe_event_loop();
@@ -127,6 +134,11 @@ extern "C" int aluminos_skia_qualify(aluminos_nvk_scene* scene,void* receiver_ow
     }
     backend.clear();
     if(allocator->totalAllocatedAndUsedMemory().first)return 16;
-    fprintf(stderr,"AluminOS: SKIA backend=ganesh-vulkan version=148 pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize\n");
+#ifdef ALUMINOS_CURRENT_BROWSER
+    constexpr char const* extra = " native-backing=retained";
+#else
+    constexpr char const* extra = "";
+#endif
+    fprintf(stderr,"AluminOS: SKIA backend=ganesh-vulkan version=148 pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize%s\n", extra);
     return 0;
 }

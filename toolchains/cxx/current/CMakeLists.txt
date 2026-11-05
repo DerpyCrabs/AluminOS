@@ -165,3 +165,20 @@ if(ALUMINOS_CURRENT_SKIA_BUILD)
         endforeach()
     endif()
 endif()
+
+if(ALUMINOS_CURRENT_BROWSER)
+    if(NOT ALUMINOS_CURRENT_WEB)
+        message(FATAL_ERROR "Native browser requires --web")
+    endif()
+    if(TARGET AluminOSCurrentCompositor)
+        target_sources(AluminOSCurrentGPU PRIVATE gpu/qualify-backing.cpp)
+        target_compile_definitions(AluminOSCurrentGPU PRIVATE ALUMINOS_CURRENT_BROWSER=1)
+        foreach(unit AsyncScrollUpdateOutbox BackingStoreManager BitmapExport Canvas2DCommandPlayer
+                CanvasHost CaretBlinkTimer CompositorState ContextPresenter ContextScene ContextState
+                ElasticOverscrollController FramePacer KeyboardScrollController PausedDebuggerOverlay
+                PictureInPictureControls RasterizeDisplayList ScrollFlingController ScrollSnapController
+                VideoFrameHolds VSyncScheduler WheelGestureRouting)
+            target_sources(AluminOSCurrentCompositor PRIVATE "${LADYBIRD_SOURCE_DIR}/Services/Compositor/${unit}.cpp")
+        endforeach()
+    endif()
+endif()

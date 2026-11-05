@@ -694,9 +694,15 @@ def summarize_mesa_motion(serial):
 
 def validate_skia_result(serial):
     marker='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
-    accepted = {marker, marker.replace('ganesh-vulkan ', 'ganesh-vulkan version=148 ', 1)}
+    current = marker.replace('ganesh-vulkan ', 'ganesh-vulkan version=148 ', 1)
+    native = current + ' native-backing=retained'
+    accepted = {marker, current, native}
     if sum(line in accepted for line in serial.splitlines())!=1:
         raise RuntimeError('Missing unique Skia Vulkan pixels and memory qualification')
+    if native in serial.splitlines():
+        backing = 'current-backing: gpu-surfaces=2 shared-cpu-images=0 blocked-reuse=verified resize-retention=verified pixels=verified'
+        if serial.splitlines().count(backing) != 1:
+            raise RuntimeError('Missing unique native GPU backing lifetime qualification')
     return True
 
 

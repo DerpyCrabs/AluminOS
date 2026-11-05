@@ -58,6 +58,15 @@ class AssignmentTests(unittest.TestCase):
         for bad in ['',good+'\n'+good,good.replace('verified=1','verified=0'),good.replace('allocator-live=0','allocator-live=1'),good.replace('uploads=0','uploads=1'),good.replace('releases=2','releases=0'),good.replace('frames=3','frames=1'),good.replace('readback=final-scanout','readback=diagnostic')]:
             with self.assertRaises(RuntimeError):v.validate_skia_result(bad)
 
+    def test_native_backing_requires_pixels_and_retained_resize(self):
+        marker='AluminOS: SKIA backend=ganesh-vulkan version=148 pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize native-backing=retained'
+        backing='current-backing: gpu-surfaces=2 shared-cpu-images=0 blocked-reuse=verified resize-retention=verified pixels=verified'
+        self.assertTrue(v.validate_skia_result(marker+'\n'+backing))
+        for bad in [marker, marker+'\n'+backing+'\n'+backing,
+                    marker+'\n'+backing.replace('shared-cpu-images=0','shared-cpu-images=2'),
+                    marker+'\n'+backing.replace('resize-retention=verified','resize-retention=failed')]:
+            with self.assertRaises(RuntimeError):v.validate_skia_result(bad)
+
     def test_native_terminal_assertion_does_not_wait_for_timeout(self):
         self.assertEqual(v.native_guest_failure('boot\nVERIFICATION FAILED: wrapper at Function.h:145\r\n'),
                          'VERIFICATION FAILED: wrapper at Function.h:145')
