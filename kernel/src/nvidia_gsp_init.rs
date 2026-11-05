@@ -392,9 +392,9 @@ pub fn rm_control(sequence:u32,client:u32,object:u32,command:u32,params:&[u8])->
 
 /// RM engine selection, independent of the method class bound to a subchannel.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum ChannelEngine { Graphics, Copy2 }
+pub enum ChannelEngine { Graphics, Copy2, VideoDecode(u8) }
 impl ChannelEngine {
-    pub const fn rm_type(self)->u32 {match self {Self::Graphics=>1,Self::Copy2=>11}}
+    pub const fn rm_type(self)->u32 {match self {Self::Graphics=>1,Self::Copy2=>11,Self::VideoDecode(index)=>0x13+index as u32}}
 }
 
 /// R615 public channel allocation parameters (376 bytes, eight subdevices).
@@ -410,15 +410,23 @@ pub fn rm_channel(sequence:u32,client:u32,group:u32,channel:u32,context:u32,
 /// class. Backing must stay owned until RM has freed the channel.
 pub fn rm_engine_channel(sequence:u32,client:u32,group:u32,channel:u32,context:u32,
     engine:ChannelEngine,instance:u64,userd:u64,methods:u64,method_bytes:usize)->Result<[u8;PAGE]> {
+    rm_engine_channel_at(sequence,client,group,channel,context,engine,instance,userd,methods,method_bytes,0x220000)
+}
+
+/// Each channel owns a distinct ring inside its shared GPU address space.
+pub fn rm_engine_channel_at(sequence:u32,client:u32,group:u32,channel:u32,context:u32,
+    engine:ChannelEngine,instance:u64,userd:u64,methods:u64,method_bytes:usize,fifo:u64)->Result<[u8;PAGE]> {
     address(instance,PAGE)?;address(userd,PAGE)?;address(methods,method_bytes)?;
+    address(fifo,PAGE)?;
+    if matches!(engine,ChannelEngine::VideoDecode(index) if index>=8) {return Err(Error::Packet);}
     if instance+PAGE as u64>1<<37 || userd+PAGE as u64>1<<37
         || instance==userd || method_bytes>1<<20 {
         return Err(Error::Address);
     }
     let mut p=[0;376];
-    put64(&mut p,8,0x220000); // GPU VA of our 512-entry ring
+    put64(&mut p,8,fifo); // GPU VA of the owned 512-entry ring
     put32(&mut p,16,512);
-    put32(&mut p,20,(1<<21)|(1<<8)|(1<<5)|(1<<7)); // owned ChID 1, kernel channel, deny physical CE
+    put32(&mut p,20,(1<<21)|(1<<8)|(1<<5)|(1<<7)); // USERD index 1, kernel channel, deny physical CE
     put32(&mut p,24,context);put32(&mut p,136,engine.rm_type());put32(&mut p,144,1);
     put32(&mut p,252,0x16); // kernel-owned channel; both notifier types explicitly NONE
     for (offset,base,size,space,cache) in [(152,instance,4096,2,1),(200,instance,512,2,1),
@@ -427,6 +435,12 @@ pub fn rm_engine_channel(sequence:u32,client:u32,group:u32,channel:u32,context:u
         put32(&mut p,offset+16,space);put32(&mut p,offset+20,cache);
     }
     rm_alloc(sequence,client,group,channel,0xc56f,&p)
+}
+
+/// NV_NVDEC_ALLOCATION_PARAMETERS from the pinned NVIDIA MIT RM ABI.
+pub fn video_allocation(instance:u8)->Result<[u8;12]> {
+    if instance>=8 {return Err(Error::Packet);}
+    let mut params=[0;12];put32(&mut params,0,12);put32(&mut params,8,u32::from(instance));Ok(params)
 }
 
 /// Request contiguous, GPU-cacheable local memory with forced alignment.

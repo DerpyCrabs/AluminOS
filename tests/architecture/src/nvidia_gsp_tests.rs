@@ -667,3 +667,18 @@ fn gr_copy_partner_uses_authenticated_channel_and_sparse_engine_ordinals() {
     }
     assert!(init::gr_copy_partner(0xc56f,&reply[..140]).is_err());
 }
+
+#[test]
+fn nvidia_video_channel_owns_a_distinct_ring_in_shared_vm() {
+    let packet=init::rm_engine_channel_at(19,1,2,3,4,init::ChannelEngine::VideoDecode(0),
+        0x10000,0x11000,0x40000,8192,0x12345000).unwrap();
+    let p=&packet[88..464];
+    assert_eq!(get(p,8),0x12345000);
+    assert_eq!(u32::from_le_bytes(p[136..140].try_into().unwrap()),0x13);
+    assert_eq!(init::video_allocation(0).unwrap(),[12,0,0,0,0,0,0,0,0,0,0,0]);
+    assert!(init::video_allocation(8).is_err());
+    for (engine,fifo) in [(init::ChannelEngine::VideoDecode(8),0x12345000),
+        (init::ChannelEngine::VideoDecode(0),0), (init::ChannelEngine::VideoDecode(0),0x12345001)] {
+        assert!(init::rm_engine_channel_at(19,1,2,3,4,engine,0x10000,0x11000,0x40000,8192,fifo).is_err());
+    }
+}

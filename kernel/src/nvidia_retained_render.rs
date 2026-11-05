@@ -3,9 +3,9 @@ use super::*;
 use aluminos_acpi::host::{Host,HostError};
 use crate::nvidia_gsp_init as wire;
 
-pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scanout:alloc::vec::Vec<ScanoutLease>}
+pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,pub(super) video:Option<super::video_channel::VideoQueue>,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scanout:alloc::vec::Vec<ScanoutLease>}
 struct ScanoutLease {id:u64,output:usize,slot:usize,presented:bool,pending:bool}
-const VA:u32=0xc30090f1;
+pub(super) const VA:u32=0xc30090f1;
 const MEMORY:u32=0xc3000040;
 const GROUP:u32=0xc300a06c;
 const CONTEXT:u32=0xc3009067;
@@ -15,7 +15,7 @@ const COMPUTE:u32=0xc300c7c0;
 const COPY:u32=0xc300c7b5;
 
 impl RetainedDisplay {
-    fn render_request(&mut self,request:[u8;4096])->Result<[u8;4096],Error> {
+    pub(super) fn render_request(&mut self,request:[u8;4096])->Result<[u8;4096],Error> {
         if self.control.failed || self.control.pending.is_some() {return Err(HostError::Denied.into());}
         self.control.failed=true;
         let reply=queue_exchange(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,&request)?;
@@ -23,7 +23,7 @@ impl RetainedDisplay {
         self.control.sequence=self.control.sequence.checked_add(1).ok_or(HostError::Invalid)?;
         self.control.failed=false;Ok(reply)
     }
-    fn render_control(&mut self,object:u32,command:u32,params:&[u8])->Result<alloc::vec::Vec<u8>,Error> {
+    pub(super) fn render_control(&mut self,object:u32,command:u32,params:&[u8])->Result<alloc::vec::Vec<u8>,Error> {
         self.control.finish(self.copy.device,self.copy.host)?;
         self.control.failed=true;
         let result=queue_control(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,
@@ -128,7 +128,7 @@ impl RetainedDisplay {
         if u32::from_le_bytes(object[8..12].try_into().unwrap())!=0xc797 {return Err(HostError::Invalid.into());}
         channel.activate(u32::from_le_bytes(object[4..8].try_into().unwrap()),u32::from_le_bytes(token[..4].try_into().unwrap()))?;
         self.render_control(GROUP,0xa06c0101,&[1,0,0])?;
-        Ok(Render {channel,live:true,info:render_info,vram:alloc::vec::Vec::new(),heap,next_vram:0xc7000000,scanout:alloc::vec::Vec::new()})
+        Ok(Render {channel,live:true,info:render_info,video:None,vram:alloc::vec::Vec::new(),heap,next_vram:0xc7000000,scanout:alloc::vec::Vec::new()})
     }
     pub fn render_info(&self)->Result<wire::RenderInfo,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
@@ -353,22 +353,25 @@ impl RetainedDisplay {
         if self.control.failed {return Err(HostError::Denied.into());}
         let result=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.poll_serial(serial);
         #[cfg(feature="test-browser-skia")]
-        if result.is_err() {
-            // The channel is already quarantined. Observe any queued firmware
-            // fault event once; never resume work after consuming this evidence.
-            let mut core=super::Falcon {bar:self.copy.device.bar_window(0,0x110000,4096)?,host:self.copy.host};
-            let reply=super::queue_try_receive(&mut core,&mut self.control.queues,&mut self.control.rx);
-            match reply {
-                Ok(Some(packet))=>{
-                    let mut words=[0u32;24];
-                    for (word,bytes) in words.iter_mut().zip(packet.chunks_exact(4)) {*word=u32::from_le_bytes(bytes.try_into().unwrap());}
-                    crate::browser_guest::native_failure(format_args!("gpu-fault firmware={words:x?}"));
-                },
-                Ok(None)=>crate::browser_guest::native_failure(format_args!("gpu-fault firmware=empty")),
-                Err(error)=>crate::browser_guest::native_failure(format_args!("gpu-fault firmware-error={error:?}")),
-            }
-        }
+        if result.is_err() {self.report_engine_fault()?;}
         result
+    }
+    #[cfg(feature="test-browser-skia")]
+    pub(super) fn report_engine_fault(&mut self)->Result<(),Error> {
+        // The channel is already quarantined. Observe any queued firmware
+        // fault event once; never resume work after consuming this evidence.
+        let mut core=super::Falcon {bar:self.copy.device.bar_window(0,0x110000,4096)?,host:self.copy.host};
+        let reply=super::queue_try_receive(&mut core,&mut self.control.queues,&mut self.control.rx);
+        match reply {
+            Ok(Some(packet))=>{
+                let mut words=[0u32;24];
+                for (word,bytes) in words.iter_mut().zip(packet.chunks_exact(4)) {*word=u32::from_le_bytes(bytes.try_into().unwrap());}
+                crate::browser_guest::native_failure(format_args!("gpu-fault firmware={words:x?}"));
+            },
+            Ok(None)=>crate::browser_guest::native_failure(format_args!("gpu-fault firmware=empty")),
+            Err(error)=>crate::browser_guest::native_failure(format_args!("gpu-fault firmware-error={error:?}")),
+        }
+        Ok(())
     }
     #[cfg(feature="test-nvidia-retained")]
     pub fn qualify_render_outputs(&mut self)->Result<(usize,u32),Error> {
@@ -556,6 +559,7 @@ impl RetainedDisplay {
     }
     pub(super) fn close_render(&mut self)->Result<(),Error> {
         if self.render.is_none() {return Ok(());}
+        self.close_video_queue()?;
         self.render_control(GROUP,0xa06c0101,&[0,0,0])?;
         for (parent,object) in [(CHANNEL,COPY),(CHANNEL,COMPUTE),(CHANNEL,OBJECT),(GROUP,CHANNEL),(GROUP,CONTEXT),(self._rm_state.0,GROUP)] {
             self.render_request(wire::rm_free(self.control.sequence,self.control.client,parent,object).map_err(Error::GspInit)?)?;

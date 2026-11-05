@@ -14,6 +14,9 @@ mod gr_context;
 #[cfg(not(test))]
 #[path="nvidia_gr_channel.rs"]
 mod gr_channel;
+#[cfg(not(test))]
+#[path="nvidia_video_channel.rs"]
+mod video_channel;
 #[cfg(all(not(test),feature="test-nvidia-compute"))]
 #[path="nvidia_compute_image.rs"]
 mod compute_image;
@@ -59,6 +62,8 @@ pub enum Error {
     CopyTimeout {fence:u32,userd:[u32;4],polls:u32,elapsed_ns:u64},
     #[cfg(not(test))]
     GrQueue {class:u32,serial:u32,draining:bool,value:u32,fences:[u32;3],get:u32,next:u32,source:crate::nvidia_ce::PollError},
+    #[cfg(not(test))]
+    VideoQueue {class:u32,serial:u32,draining:bool,value:u32,get:u32,next:u32,source:crate::nvidia_ce::PollError},
     RmTimeout {tx:u32,rx:u32,registers:[u32;8]},
     FinalReset {source:aluminos_acpi::host::HostError},
     PostResetWpr {low:u32,high:u32},

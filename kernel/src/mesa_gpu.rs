@@ -45,14 +45,28 @@ fn status(error:Error)->i32 {
 pub(crate) fn initialize(gpu:&mut RetainedDisplay)->Result<(),i32> {
     let serial={
         let _mask=gpu.render_mask();
-        gpu.create_render_queue().map_err(status)?;
-        gpu.render_begin_completion().map_err(status)?
+        gpu.create_render_queue().map_err(|error|status(error))?;
+        gpu.render_begin_completion().map_err(|error|status(error))?
     };
     loop {
-        let complete={let _mask=gpu.render_mask();gpu.render_poll_commands(serial).map_err(status)?};
-        if complete {return Ok(());}
+        let complete={let _mask=gpu.render_mask();gpu.render_poll_commands(serial).map_err(|error|status(error))?};
+        if complete {break;}
         core::hint::spin_loop();
     }
+    let video={let _mask=gpu.render_mask();gpu.create_video_queue().map_err(|error|status(error))?};
+    if video {
+        for _ in 0..2 {
+            {let _mask=gpu.render_mask();gpu.video_begin_completion().map_err(|error|status(error))?;}
+            loop {
+                let complete={let _mask=gpu.render_mask();gpu.video_poll_completion().map_err(|error|status(error))?};
+                if complete {break;}
+                core::hint::spin_loop();
+            }
+        }
+        #[cfg(feature="test-browser")] crate::browser_guest::mesa_output(b"AluminOS: NVDEC queue=shared-vm completions=2 decode=unverified\n");
+        #[cfg(not(feature="test-browser"))] crate::cxx_guest::output(b"AluminOS: NVDEC queue=shared-vm completions=2 decode=unverified\n");
+    }
+    Ok(())
 }
 unsafe extern "C" fn allocate(owner:*mut c_void,bytes:u64,alignment:u64,out:*mut Memory)->i32 {
     // SAFETY: C borrows the owner and out synchronously for this callback only.

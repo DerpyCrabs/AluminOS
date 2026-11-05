@@ -101,6 +101,15 @@ impl Channel {
     pub(super) fn vram_handle(&self,id:u64)->Option<u32> {
         self.vram.iter().find(|m|m.lease.identity()==id).map(|m|m.handle)
     }
+    pub(super) fn vram_physical(&self,id:u64)->Result<u64,Error> {
+        self.vram.iter().find(|m|m.lease.identity()==id).map(|m|m.physical).ok_or(HostError::Invalid.into())
+    }
+    pub(super) fn memory_physical(&self,id:u64)->Result<u64,Error> {
+        self.memory.iter().find(|m|m.lease.identity()==id).map(|m|m.buffer.address().get()).ok_or(HostError::Invalid.into())
+    }
+    pub(super) fn memory_publish(&self,id:u64)->Result<(),Error> {
+        self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?.buffer.before_doorbell();Ok(())
+    }
     /// RM must free physical backing only after this succeeds.
     pub(super) unsafe fn detach_vram(&mut self,id:u64)->Result<(),Error> {
         if self.failed || self.pending.is_some() || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}

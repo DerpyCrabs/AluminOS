@@ -121,6 +121,8 @@ mod nvidia_ce_tests;
 #[cfg(test)]
 mod nvidia_gr_tests;
 #[cfg(test)]
+mod nvidia_video_tests;
+#[cfg(test)]
 mod nvidia_display_tests;
 
 #[cfg(test)]

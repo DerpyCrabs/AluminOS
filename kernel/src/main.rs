@@ -132,6 +132,7 @@ mod nvidia_gpu_vram;
 mod nvidia_gpu_bindings;
 mod nvidia_ce;
 mod nvidia_gr;
+mod nvidia_video;
 #[cfg(feature="test-nvidia")]
 mod nvidia_display;
 #[cfg(feature = "test-browser")]
