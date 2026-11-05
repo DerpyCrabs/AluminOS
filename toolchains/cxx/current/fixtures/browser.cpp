@@ -165,9 +165,28 @@ uint32_t current_browser_probe()
     while (!network_ready.load(AK::MemoryOrder::memory_order_acquire) && !network_expired) Core::EventLoop::current().pump();
     VERIFY(!network_expired);
     network_deadline->stop(); network_poll->stop();
-    WebView::Process::set_native_factory(AluminOS::browser_service_factory(fixture_font_provider(), Core::EventLoop::current_weak(),
+    RefPtr<Core::WeakEventLoopReference> compositor_loop;
+    AK::Atomic<bool> compositor_ready { false };
+    auto compositor = MUST(AluminOS::NativeComponent::start([&]() -> AluminOS::NativeComponent::InitResult {
+        class Host final : public AluminOS::ComponentService { public: void shutdown() override { } };
+        compositor_loop = Core::EventLoop::current_weak();
+        compositor_ready.store(true, AK::MemoryOrder::memory_order_release);
+        return make<Host>();
+    }, 8 * MiB));
+    network_expired = false;
+    network_deadline->start(); network_poll->start();
+    while (!compositor_ready.load(AK::MemoryOrder::memory_order_acquire) && !network_expired) Core::EventLoop::current().pump();
+    VERIFY(!network_expired);
+    network_deadline->stop(); network_poll->stop();
+    // Synchronous compositor/request IPC cannot target the WebContent owner.
+    for (auto const& conflicting : { compositor_loop, network_loop }) {
+        auto invalid = AluminOS::browser_service_factory(fixture_font_provider(), *compositor_loop,
+            []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return nullptr; }, {}, backend, network_loop, conflicting);
+        VERIFY(invalid(WebView::ProcessType::WebContent, {}, {}).error().code() == EDEADLK);
+    }
+    WebView::Process::set_native_factory(AluminOS::browser_service_factory(fixture_font_provider(), *compositor_loop,
         []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return nullptr; },
-        [&](u64) -> NonnullOwnPtr<AluminOS::NativePresentation> { return make<Presentation>(observed); }, backend, network_loop));
+        [&](u64) -> NonnullOwnPtr<AluminOS::NativePresentation> { return make<Presentation>(observed); }, backend, network_loop, os_loop));
     ScopeGuard reset = [] { WebView::Process::set_native_factory({}); };
     auto frontend = MUST(AluminOS::NativeComponent::start([&]() -> AluminOS::NativeComponent::InitResult {
         auto ui_owner = AK::ThreadID::current();
@@ -327,8 +346,10 @@ uint32_t current_browser_probe()
     VERIFY(!expired && MUST(frontend->join(AK::Duration::from_seconds(2))) == 0);
     deadline->stop();
     VERIFY(frame_capture_releases.load() == 2);
+    compositor->request_stop();
+    VERIFY(MUST(compositor->join(AK::Duration::from_seconds(2))) == 0);
     network->request_stop();
     VERIFY(MUST(network->join(AK::Duration::from_seconds(2))) == 0);
-    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate independent-tabs=3 context-retirement=verified close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified frame-capture=sealed-with-viewport capture-release=balanced shutdown=joined\n");
+    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate web-owner=os compositor-owner=separate independent-tabs=3 context-retirement=verified close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified frame-capture=sealed-with-viewport capture-release=balanced shutdown=joined\n");
     return 0;
 }

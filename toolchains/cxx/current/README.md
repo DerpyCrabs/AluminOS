@@ -350,7 +350,7 @@ replacement, relaying and balanced release. GPU regression `mind/run.P39OcaGM`
 passed both cycles, including capture retention across resize, rejection, unbind
 and shutdown (eight publications/eight releases). These checks qualify the
 transport and consumer; the new frontend still needs to obtain real OS captures
-and seal them with its page recordings before A2000 desktop deployment.
+before A2000 desktop deployment.
 
 Frontend capture sealing is now wired through `NativeBrowserView::configure_frame`:
 viewport and capture change in one WebContent message, rendering seals retain that
@@ -361,3 +361,11 @@ rejects a second consumption. `spark-2/run.lqkJUcDy` passed the real frontend te
 for initial and resized pixels with their respective captures and balanced release.
 The OS entry still needs to create those captures and select the dedicated GPU
 owner; this test does not establish current-engine desktop deployment on Mind.
+
+The service factory can also host WebContent on the OS owner, preserving the
+owner required by synchronous DOM/OS bindings. Compositor and HTTP owners must
+be distinct from it; invalid configurations fail with `EDEADLK` before launch.
+`spark-2/run.87lxcShW` passed the frontend suite in this configuration, including
+streamed navigation, three tabs, capture sealing, resize and joined shutdown.
+The production kernel HTTP adapter still requires an owner-preserving handoff
+before this configuration can replace the current CPU entry.

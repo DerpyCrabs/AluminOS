@@ -39,14 +39,15 @@ private:
 WebView::Process::NativeFactory browser_service_factory(Gfx::SystemFontProvider& fonts,
     NonnullRefPtr<Core::WeakEventLoopReference> gpu_owner,
     Function<ErrorOr<RefPtr<Gfx::SkiaBackendContext>>()> create_backend, NativePresentationFactory create_presentation,
-    NativeHttpBackend* http, RefPtr<Core::WeakEventLoopReference> http_owner)
+    NativeHttpBackend* http, RefPtr<Core::WeakEventLoopReference> http_owner,
+    RefPtr<Core::WeakEventLoopReference> web_owner)
 {
     auto state = adopt_ref(*new State);
     state->create_backend = move(create_backend);
     state->create_presentation = move(create_presentation);
     state->http = http;
     if (!http_owner) http_owner = gpu_owner;
-    return [&fonts, gpu_owner = move(gpu_owner), http_owner = http_owner.release_nonnull(), state](
+    return [&fonts, gpu_owner = move(gpu_owner), http_owner = http_owner.release_nonnull(), web_owner = move(web_owner), state](
         WebView::ProcessType type, Core::ProcessSpawnOptions const& options, IPC::TransportHandle handle)
         -> ErrorOr<NonnullOwnPtr<NativeComponent>> {
         if (type == WebView::ProcessType::RequestServer) {
@@ -70,15 +71,19 @@ WebView::Process::NativeFactory browser_service_factory(Gfx::SystemFontProvider&
             });
         }
         if (type != WebView::ProcessType::WebContent) return Error::from_errno(ENOTSUP);
+        if (web_owner && (web_owner.ptr() == gpu_owner.ptr() || web_owner.ptr() == http_owner.ptr()))
+            return Error::from_errno(EDEADLK);
         // There is one main-thread Web VM per native address space. Reject a
         // second launch instead of racing its global heap and platform plugins.
         auto web_options = TRY(parse_web_content_options(options.arguments));
         bool expected = false;
         if (!state->web_active.compare_exchange_strong(expected, true)) return Error::from_errno(EBUSY);
-        return NativeComponent::start([handle = move(handle), &fonts, lease = make<WebLease>(state), web_options]() mutable -> NativeComponent::InitResult {
+        NativeComponent::Initializer initialize = [handle = move(handle), &fonts, lease = make<WebLease>(state), web_options]() mutable -> NativeComponent::InitResult {
             auto service = TRY(create_web_content_service(move(handle), fonts, web_options));
             return make<OwnedWebContent>(move(lease), move(service));
-        }, 8 * MiB);
+        };
+        if (web_owner) return NativeComponent::start_on_loop(*web_owner, move(initialize));
+        return NativeComponent::start(move(initialize), 8 * MiB);
     };
 }
 }
