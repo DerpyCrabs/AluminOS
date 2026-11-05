@@ -1,9 +1,18 @@
-> SMP scope correction (2026-10-29): the experimental ImageCodec replacement
+> Historical SMP scope correction (2026-10-29): the experimental ImageCodec replacement
 > is withdrawn. Preserve frozen Ladybird execution semantics; qualify the OS's
 > ability to run existing pthreads, not newly introduced browser parallelism.
 > ADR0119 and codec-* evidence below are historical, not active acceptance gates.
 
 # AluminOS architecture
+
+The active November work is defined in [GOAL.md](GOAL.md): current Ladybird,
+A2000 presentation and hardware video decoding. Builds and executable tests run
+on Mind/Spark. The ARM acceptance narrative below describes the October baseline;
+its frozen-browser and OS-only scope restrictions do not constrain the new goal.
+See [the current migration](toolchains/cxx/current/README.md) for the replacement
+engine's verified boundaries and remaining integration work.
+
+## Historical ARM SMP acceptance
 
 ARM SMP acceptance is complete within the user-corrected OS-only scope; see
 [the acceptance record](tests/runtime-performance/smp/ACCEPTANCE.md). The browser composition pins the engine
@@ -61,7 +70,7 @@ production HTTP portions of ARCH-SMP-001/003. Arbitrary foreign/masked panic rem
 fail-stop; full component restart is separate work. The final source audit found
 no new blocking implementation defects and records the remaining qualifications.
 
-Active SMP work: ARM virt/KVM on spark-3; x86 remains single-CPU.
+That SMP tranche used ARM virt/KVM on spark-3; its x86 baseline was single-CPU.
 The six ordered gates are in [the SMP plan](tests/runtime-performance/smp/PLAN.md).
 [ADR0115](adr/0115-arm-smp-scheduler.md), [ADR0116](adr/0116-smp-memory-ordering.md),
 [ADR0117](adr/0117-native-thread-affinity.md) and
@@ -107,10 +116,10 @@ an emulated syscall boundary. Its libc personality and C ABI adapters translate
 library APIs into direct native calls. They remain useful compatibility code;
 removing a function call would not remove an additional process boundary.
 
-ARM virt/KVM on Spark3 is the primary implementation and verification platform.
-The existing x86 implementation is preserved. ROADMAP.md distinguishes current
-changes from accepted guest evidence; the historical bootstrap records below
-are not the current browser feature inventory.
+Current GPU verification uses x86 on Mind with A2000; Spark 2 cross-builds the
+current engine and runs focused x86 guest checks. ARM acceptance records retain
+their original scope. The historical bootstrap records below are not the current
+browser feature inventory.
 
 ## Native subsystem boundaries
 
@@ -176,7 +185,8 @@ particular architecture change.
 ## Bootstrap acceptance baseline (2026-10-26)
 
 The following baseline describes the earlier accepted bootstrap tranche; later
-features and their narrower source/runtime audits are tracked in ROADMAP.md.
+features have their own tests and acceptance records. ROADMAP.md now records only
+the active unfinished outcomes, not the accumulated historical milestone list.
 
 The present code contains Limine entry paths for aarch64 and x86_64, a no_std Rust
 bootstrap, pinned uACPI barebones table discovery behind Rust/C FFI, firmware-table
@@ -206,9 +216,8 @@ library boundary; it is not permission to implement native system services in C.
 
 Architecture-specific runtime code is confined to arch/aarch64, arch/x86_64 and
 board/. Host tooling may select targets; cfg(test) is allowed. Limine and uACPI
-are required on both platforms. Primary: aarch64 QEMU virt, KVM, spark-3.
-Secondary: x86_64 q35, TCG, spark-2. See GOAL.md's current scope
-override for precedence over older platform assumptions.
+are required on both platforms. That bootstrap used aarch64 QEMU virt/KVM on
+spark-3 and x86_64 q35/TCG on spark-2. See GOAL.md for current runner roles.
 
 Strictly 4KiB pages are required and verified after owned-table takeover on both
 targets. Inherited boot mappings are replaced before heap use. BOOT-4K,

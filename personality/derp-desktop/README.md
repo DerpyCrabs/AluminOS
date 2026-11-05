@@ -33,14 +33,16 @@ in-guest behavior.
 The concrete image backend now initializes at shell startup and uses the single
 composition's Registry. A physically launched native app view3 delivers ready/
 onOpen and renders the real library; parent frozen-source and independent
-scanout replay are recorded in docs/08-parallel-arm-integration.md. This qualifies
+scanout replay are historical records retained in Git at
+`54ddbc59:docs/08-parallel-arm-integration.md`. This qualifies
 launch/root delivery/render, while dynamic window chrome and further usage remain
 open. openResolved obtains typed metadata through ordinary app HTTP, with the
 buffered Fetch framing adapter now covered by ARM red/green tests.
 
 Physical selection/Enter now also resolves the text target through a real POST,
 creates independent view4 and renders arm-notes.txt. Parent frozen-source,
-image/clock and retained/QMP pixel checks are recorded in the integration plan.
+image/clock and retained/QMP pixel checks are recorded in that historical plan;
+they do not qualify the current Ladybird migration.
 This is text opening, not close or edit/save acceptance.
 
 Still required: other associations, close veto/renderer drain/reopen,

@@ -25,6 +25,7 @@ uint32_t current_page_probe(NativeSkiaBackend*);
 #include "NativeGpuPresentation.h"
 int current_native_backing_probe(NativeSkiaBackend&);
 uint32_t current_webcontent_probe(bool, Gfx::SkiaBackendContext*);
+uint32_t current_resources_probe();
 #endif
 
 namespace {
@@ -55,6 +56,9 @@ extern "C" int aluminos_skia_qualify(aluminos_nvk_scene* scene,void* receiver_ow
     {
         install_probe_event_loop();
         Core::EventLoop loop;
+#ifdef ALUMINOS_CURRENT_BROWSER
+        if (auto error = current_resources_probe()) return error;
+#endif
         if (auto error = current_page_probe(backend.ptr())) return error;
 #ifdef ALUMINOS_CURRENT_BROWSER
         if (auto error = current_webcontent_probe(true, backend.ptr())) return error;

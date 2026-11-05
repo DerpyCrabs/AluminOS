@@ -1,0 +1,282 @@
+--- a/Libraries/LibIPC/Attachment.h
++++ b/Libraries/LibIPC/Attachment.h
+@@ -11,6 +11,7 @@
+ #include <AK/Platform.h>
+ #ifdef AK_OS_ALUMINOS
+ #    include <AK/OwnPtr.h>
++#    include <LibIPC/NativeValue.h>
+ #    include <LibCore/AnonymousBuffer.h>
+ #endif
+ 
+@@ -35,6 +36,8 @@
+ #ifdef AK_OS_ALUMINOS
+     static Attachment from_native_endpoint(NonnullOwnPtr<NativeEndpoint>);
+     ErrorOr<NonnullOwnPtr<NativeEndpoint>> take_native_endpoint();
++    static Attachment from_native_value(NonnullRefPtr<NativeValue>);
++    ErrorOr<NonnullRefPtr<NativeValue>> take_native_value();
+     static Attachment from_native_buffer(Core::AnonymousBuffer);
+     ErrorOr<Core::AnonymousBuffer> take_native_buffer();
+ #endif
+@@ -55,6 +58,7 @@
+ #ifdef AK_OS_ALUMINOS
+     OwnPtr<NativeEndpoint> m_native_endpoint;
+     Core::AnonymousBuffer m_native_buffer;
++    RefPtr<NativeValue> m_native_value;
+ #endif
+ #if defined(AK_OS_MACOS) || defined(AK_OS_IOS)
+     Core::MachPort m_port;
+--- a/Libraries/LibIPC/Attachment.cpp
++++ b/Libraries/LibIPC/Attachment.cpp
+@@ -18,6 +18,7 @@
+ #ifdef AK_OS_ALUMINOS
+     : m_native_endpoint(move(other.m_native_endpoint))
+     , m_native_buffer(move(other.m_native_buffer))
++    , m_native_value(move(other.m_native_value))
+     , m_fd(exchange(other.m_fd, -1))
+ #else
+     : m_fd(exchange(other.m_fd, -1))
+@@ -34,6 +35,7 @@
+ #ifdef AK_OS_ALUMINOS
+         m_native_endpoint = move(other.m_native_endpoint);
+         m_native_buffer = move(other.m_native_buffer);
++        m_native_value = move(other.m_native_value);
+ #endif
+     }
+     return *this;
+@@ -64,6 +66,17 @@
+     if (!m_native_endpoint) return Error::from_errno(EINVAL);
+     return m_native_endpoint.release_nonnull();
+ }
++Attachment Attachment::from_native_value(NonnullRefPtr<NativeValue> object)
++{
++    Attachment value;
++    value.m_native_value = move(object);
++    return value;
++}
++ErrorOr<NonnullRefPtr<NativeValue>> Attachment::take_native_value()
++{
++    if (!m_native_value) return Error::from_errno(EINVAL);
++    return m_native_value.release_nonnull();
++}
+ Attachment Attachment::from_native_buffer(Core::AnonymousBuffer buffer)
+ {
+     Attachment value;
+--- a/Libraries/LibCompositing/DisplayList/DisplayList.h
++++ b/Libraries/LibCompositing/DisplayList/DisplayList.h
+@@ -77,6 +77,10 @@
+ 
+     // Taken at send time: the async scrolling metadata is restamped on every send.
+     Properties properties() const;
++#ifdef AK_OS_ALUMINOS
++    // Copies frame properties, shares only immutable storage with its root owner.
++    NonnullRefPtr<DisplayList> native_snapshot() const;
++#endif
+ 
+     u64 compatible_visual_context_tree_structural_epoch() const { return m_compatible_visual_context_tree_structural_epoch; }
+     u64 id() const { return m_id; }
+@@ -127,6 +131,9 @@
+     u64 m_id { 0 };
+     // One strong reference to the Rust storage, which owns the tape.
+     void const* m_storage { nullptr };
++#ifdef AK_OS_ALUMINOS
++    RefPtr<DisplayList const> m_native_storage_owner;
++#endif
+     Optional<Gfx::Color> m_surface_clear_color;
+     Gfx::Color m_root_group_color { Gfx::Color::Transparent };
+     Optional<AsyncScrollingMetadata> m_async_scrolling_metadata;
+--- a/Libraries/LibCompositing/DisplayList/DisplayList.cpp
++++ b/Libraries/LibCompositing/DisplayList/DisplayList.cpp
+@@ -34,8 +34,20 @@
+ 
+ DisplayList::~DisplayList()
+ {
++#ifdef AK_OS_ALUMINOS
++    if (m_native_storage_owner) return;
++#endif
+     RustFFI::display_list_storage_release(m_storage);
+ }
++
++#ifdef AK_OS_ALUMINOS
++NonnullRefPtr<DisplayList> DisplayList::native_snapshot() const
++{
++    auto snapshot = adopt_received_storage(properties(), m_storage);
++    snapshot->m_native_storage_owner = m_native_storage_owner ? m_native_storage_owner.ptr() : this;
++    return snapshot;
++}
++#endif
+ 
+ NonnullRefPtr<DisplayList> DisplayList::create(AccumulatedVisualContextTree const& visual_context_tree)
+ {
+@@ -238,6 +250,10 @@
+ template<>
+ ErrorOr<void> encode(Encoder& encoder, Compositing::DisplayList const& display_list)
+ {
++#ifdef AK_OS_ALUMINOS
++    TRY(encoder.encode(u8 { 1 }));
++    return encoder.append_attachment(Attachment::from_native_value(NativeValueOf<NonnullRefPtr<Compositing::DisplayList>>::create(display_list.native_snapshot())));
++#else
+     TRY(encoder.encode(display_list.properties()));
+     TRY(encoder.encode_size(display_list.tape_size()));
+     TRY(encoder.encode_size(display_list.run_count()));
+@@ -245,6 +261,7 @@
+     Compositing::RustFFI::display_list_storage_write_packed(display_list.rust_handle(), packed.data());
+     TRY(encoder.append(packed.data(), packed.size()));
+     return {};
++#endif
+ }
+ 
+ template<>
+@@ -256,6 +273,10 @@
+ template<>
+ ErrorOr<NonnullRefPtr<Compositing::DisplayList>> decode(Decoder& decoder)
+ {
++#ifdef AK_OS_ALUMINOS
++    if (TRY(decoder.decode<u8>()) != 1 || decoder.attachments().is_empty()) return Error::from_errno(EINVAL);
++    return NativeValueOf<NonnullRefPtr<Compositing::DisplayList>>::take(TRY(decoder.attachments().dequeue().take_native_value()));
++#else
+     auto properties = TRY(decoder.decode<Compositing::DisplayList::Properties>());
+     auto tape_size = TRY(decoder.decode_size());
+     auto run_count = TRY(decoder.decode_size());
+@@ -265,6 +286,7 @@
+         return {};
+     }));
+     return Compositing::DisplayList::adopt_received_storage(move(properties), storage);
+-}
+-
+-}
++#endif
++}
++
++}
+--- a/Services/Compositor/CompositorWebContentServer.ipc
++++ b/Services/Compositor/CompositorWebContentServer.ipc
+@@ -33,7 +33,7 @@
+     stop_presenting_to_client(Web::CompositorContextId context_id) =|
+     destroy_context(Web::CompositorContextId context_id) =|
+ 
+-    update_display_list(Web::CompositorContextId context_id, Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties display_list_properties, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Compositing::ScrollStateSnapshot scroll_state_snapshot) =|
++    update_display_list(Web::CompositorContextId context_id, NonnullRefPtr<Compositing::DisplayList> display_list, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Compositing::ScrollStateSnapshot scroll_state_snapshot) =|
+     update_display_list_resources(Web::CompositorContextId context_id, Compositing::DisplayListResourceTransaction resource_transaction) =|
+     update_visual_context_tree(Web::CompositorContextId context_id, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction) =|
+     update_scroll_state(Web::CompositorContextId context_id, Compositing::ScrollStateSnapshot scroll_state_snapshot, Compositing::KeyboardScrollState keyboard_scroll_state) =|
+@@ -54,7 +54,7 @@
+     commit_placeholder_canvas(Compositing::CanvasId canvas_id, u64 secret, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize size, bool origin_clean) =|
+     get_placeholder_canvas_pixels(Compositing::CanvasId canvas_id, Gfx::IntRect rect) => (Gfx::ShareableBitmap pixels, bool origin_clean)
+ 
+-    rasterize_display_list(Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties display_list_properties, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Gfx::ShareableBitmap target_bitmap) => (bool success)
++    rasterize_display_list(NonnullRefPtr<Compositing::DisplayList> display_list, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Gfx::ShareableBitmap target_bitmap) => (bool success)
+ 
+     create_webgl_context(Compositing::WebGL::WebGLVersion webgl_version, Gfx::IntSize size, bool depth, bool stencil, bool antialias) => (bool success, Compositing::CanvasId canvas_id, Vector<String> supported_extensions)
+     webgl_set_command_buffer(Compositing::CanvasId canvas_id, Core::AnonymousBuffer command_buffer) =|
+--- a/Services/Compositor/ConnectionFromWebContent.h
++++ b/Services/Compositor/ConnectionFromWebContent.h
+@@ -50,7 +50,7 @@
+     virtual void set_parent_context(Web::CompositorContextId, Optional<Web::CompositorContextId>) override;
+     virtual void stop_presenting_to_client(Web::CompositorContextId) override;
+     virtual void destroy_context(Web::CompositorContextId) override;
+-    virtual void update_display_list(Web::CompositorContextId, Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction, Compositing::ScrollStateSnapshot) override;
++    virtual void update_display_list(Web::CompositorContextId, NonnullRefPtr<Compositing::DisplayList>, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction, Compositing::ScrollStateSnapshot) override;
+     virtual void update_visual_context_tree(Web::CompositorContextId, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction) override;
+     virtual void update_scroll_state(Web::CompositorContextId, Compositing::ScrollStateSnapshot, Compositing::KeyboardScrollState) override;
+     virtual void update_display_list_resources(Web::CompositorContextId, Compositing::DisplayListResourceTransaction) override;
+@@ -63,7 +63,7 @@
+     virtual void release_placeholder_canvas(Compositing::CanvasId) override;
+     virtual void commit_placeholder_canvas(Compositing::CanvasId, u64 secret, Optional<Compositing::CanvasId> source_canvas_id, Gfx::IntSize, bool origin_clean) override;
+     virtual Messages::CompositorWebContentServer::GetPlaceholderCanvasPixelsResponse get_placeholder_canvas_pixels(Compositing::CanvasId, Gfx::IntRect) override;
+-    virtual Messages::CompositorWebContentServer::RasterizeDisplayListResponse rasterize_display_list(Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction, Gfx::ShareableBitmap target_bitmap) override;
++    virtual Messages::CompositorWebContentServer::RasterizeDisplayListResponse rasterize_display_list(NonnullRefPtr<Compositing::DisplayList>, Compositing::AccumulatedVisualContextTree, Compositing::DisplayListResourceTransaction, Gfx::ShareableBitmap target_bitmap) override;
+ 
+     virtual Messages::CompositorWebContentServer::CreateWebglContextResponse create_webgl_context(Compositing::WebGL::WebGLVersion webgl_version, Gfx::IntSize size, bool depth, bool stencil, bool antialias) override;
+     virtual void webgl_set_command_buffer(Compositing::CanvasId canvas_id, Core::AnonymousBuffer command_buffer) override;
+--- a/Services/Compositor/ConnectionFromWebContent.cpp
++++ b/Services/Compositor/ConnectionFromWebContent.cpp
+@@ -248,19 +248,14 @@
+     return enabled;
+ }
+ 
+-void ConnectionFromWebContent::update_display_list(Web::CompositorContextId context_id, Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties display_list_properties, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Compositing::ScrollStateSnapshot scroll_state_snapshot)
++void ConnectionFromWebContent::update_display_list(Web::CompositorContextId context_id, NonnullRefPtr<Compositing::DisplayList> display_list, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Compositing::ScrollStateSnapshot scroll_state_snapshot)
+ {
+     auto timer = Core::ElapsedTimer::start_new(Core::TimerType::Precise);
+-    auto display_list = Compositing::DisplayList::create_from_shared_buffer(move(display_list_properties), move(display_list_buffer), tape_size, run_count);
+-    if (display_list.is_error()) {
+-        dbgln("Compositor: Rejecting display list from WebContent: {}", display_list.error());
+-        did_misbehave("WebContent published a display list its shared buffer does not hold");
+-        return;
+-    }
++    auto tape_size = display_list->tape_size();
+     auto adopt_time = timer.elapsed_time();
+     if (!context_is_owned_by_this_connection(context_id))
+         return;
+-    m_compositor_state->update_display_list(context_id, display_list.release_value(), move(visual_context_tree), move(resource_transaction), move(scroll_state_snapshot));
++    m_compositor_state->update_display_list(context_id, move(display_list), move(visual_context_tree), move(resource_transaction), move(scroll_state_snapshot));
+     if (display_list_timing_enabled())
+         dbgln("DISPLAY_LIST_RECEIVE bytes={} adopt={} µs install={} µs", tape_size, adopt_time.to_microseconds(), (timer.elapsed_time() - adopt_time).to_microseconds());
+ }
+@@ -358,17 +353,11 @@
+     return m_canvas_host.read_back_pixels(canvas_id, rect, alpha_type, color_space);
+ }
+ 
+-Messages::CompositorWebContentServer::RasterizeDisplayListResponse ConnectionFromWebContent::rasterize_display_list(Core::AnonymousBuffer display_list_buffer, u64 tape_size, u64 run_count, Compositing::DisplayList::Properties display_list_properties, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Gfx::ShareableBitmap target_bitmap)
+-{
+-    auto display_list = Compositing::DisplayList::create_from_shared_buffer(move(display_list_properties), move(display_list_buffer), tape_size, run_count);
+-    if (display_list.is_error()) {
+-        dbgln("Compositor: Rejecting display list to rasterize from WebContent: {}", display_list.error());
+-        did_misbehave("WebContent asked to rasterize a display list its shared buffer does not hold");
+-        return false;
+-    }
++Messages::CompositorWebContentServer::RasterizeDisplayListResponse ConnectionFromWebContent::rasterize_display_list(NonnullRefPtr<Compositing::DisplayList> display_list, Compositing::AccumulatedVisualContextTree visual_context_tree, Compositing::DisplayListResourceTransaction resource_transaction, Gfx::ShareableBitmap target_bitmap)
++{
+     if (!target_bitmap.is_valid())
+         return false;
+-    if (auto result = Compositor::rasterize_display_list(*display_list.value(), visual_context_tree, move(resource_transaction), *target_bitmap.bitmap()); result.is_error()) {
++    if (auto result = Compositor::rasterize_display_list(*display_list, visual_context_tree, move(resource_transaction), *target_bitmap.bitmap()); result.is_error()) {
+         dbgln("Compositor: Not rasterizing display list from WebContent: {}", result.error());
+         return false;
+     }
+--- a/Libraries/LibWeb/Compositor/CompositorConnection.cpp
++++ b/Libraries/LibWeb/Compositor/CompositorConnection.cpp
+@@ -184,22 +184,14 @@
+     if (!post_resource_additions_in_batches(context_id, update.resource_transaction))
+         return false;
+ 
+-    // The tape and run table go over in a fresh shared buffer that the Compositor takes ownership of;
+-    // this process keeps no mapping once the message is posted.
+     auto& display_list = *update.display_list;
+     auto timer = Core::ElapsedTimer::start_new(Core::TimerType::Precise);
+-    auto shared_tape_buffer = display_list.copy_to_shared_buffer();
+-    if (shared_tape_buffer.is_error()) {
+-        dbgln("WebContent: Could not place a {} byte display list in shared memory: {}", display_list.tape_size(), shared_tape_buffer.error());
+-        return true;
+-    }
+-    auto copy_time = timer.elapsed_time();
+-
+-    auto encoded_message = MUST(Messages::CompositorWebContentServer::UpdateDisplayList::static_encode(context_id, shared_tape_buffer.value(), display_list.tape_size(), display_list.run_count(), display_list.properties(), update.visual_context_tree, update.resource_transaction, update.scroll_state_snapshot));
++    // Native IPC snapshots properties and retains immutable command storage.
++    auto encoded_message = MUST(Messages::CompositorWebContentServer::UpdateDisplayList::static_encode(context_id, update.display_list, update.visual_context_tree, update.resource_transaction, update.scroll_state_snapshot));
+     if (!post(encoded_message))
+         return false;
+     if (display_list_timing_enabled())
+-        dbgln("DISPLAY_LIST_PUBLISH bytes={} copy={} µs encode+post={} µs", display_list.tape_size(), copy_time.to_microseconds(), (timer.elapsed_time() - copy_time).to_microseconds());
++        dbgln("DISPLAY_LIST_PUBLISH bytes={} immutable-share=1 encode+post={} µs", display_list.tape_size(), timer.elapsed_time().to_microseconds());
+     return true;
+ }
+ 
+@@ -454,16 +446,8 @@
+ 
+     // The compositor draws straight into the target, so it has to be memory both processes can map.
+     VERIFY(target->anonymous_buffer().is_valid());
+-    auto shared_tape_buffer = display_list.copy_to_shared_buffer();
+-    if (shared_tape_buffer.is_error()) {
+-        dbgln("WebContent: Could not place a {} byte display list to rasterize in shared memory: {}", display_list.tape_size(), shared_tape_buffer.error());
+-        return false;
+-    }
+     auto response = send_sync_but_allow_failure<Messages::CompositorWebContentServer::RasterizeDisplayList>(
+-        shared_tape_buffer.release_value(),
+-        display_list.tape_size(),
+-        display_list.run_count(),
+-        display_list.properties(),
++        display_list.native_snapshot(),
+         visual_context_tree,
+         move(resource_transaction),
+         Gfx::ShareableBitmap { move(target), Gfx::ShareableBitmap::ConstructWithKnownGoodBitmap });

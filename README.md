@@ -5,38 +5,19 @@ level. Native services use typed function calls and ownership transfer. The
 system owns the retained scene graph, IME, clipboard and window policy. C/C++
 applications are recompiled against a libc personality and native UI backends.
 
-The goal is a windowed desktop running native Ladybird against a real host-served
-HTTPS page, with system IME and clipboard, verified by one command on each target:
+Current work updates Ladybird, integrates its GPU frontend, measures the A2000
+720p120 path and implements hardware video decoding. The deployed desktop still
+uses the January engine; the current engine has separate component qualifications.
+See the [active goal](GOAL.md), [roadmap](ROADMAP.md),
+[current engine recipe](toolchains/cxx/current/README.md) and
+[A2000 operating guide](docs/vfio-a2000.md).
 
-| Target | Board | Runner | Acceleration |
-|---|---|---|---|
-| aarch64 | QEMU virt | spark-3 | KVM |
-| x86-64 | QEMU q35 | spark-2 | TCG |
+Mind owns the physical A2000. Spark 2 builds native dependencies and runs short
+x86/TCG checks; ARM/KVM checks run on the Sparks. Builds and executable tests stay
+off the desktop, which is used for source changes, synchronization and Git.
 
-**Current development and testing is ARM-only across three DGX Sparks.** See
-[the active integration plan](docs/08-parallel-arm-integration.md) for the
-Ladybird/EffectWeb shell, derp apps and platform work. Live shell/app acceptance
-is still open. The x86 demonstration below is a historical checkpoint. Native
-Ladybird now renders the real host HTTPS page in a desktop window. The fresh
-one-command x86 demo passes: real HTTPS, visible system acute composition and
-clipboard transfer of café between two browser textareas, then clean QMP quit.
-This is a finite demo, not general browser or whole-goal acceptance; see
-[the live roadmap](ROADMAP.md) and [the browser verifier contract](adr/0082-browser-end-to-end-verifier.md).
-
-Run the demo from this checkout with the documented SSH aliases:
-
-```sh
-./scripts/remote.sh demo
-```
-
-On the provisioned Spark2 checkout, the equivalent command is `cargo xtask demo`.
-Both default to the complete x86 browser verification pipeline (290-second guest
-deadline), including HTTPS, system composition/clipboard, viewport resize and
-restoration, screenshots and clean teardown. They reject ARM/all and any other
-image case; ARM demo work remains suspended. The explicit
-`test --target x86_64 --case browser --timeout 290` route remains available.
-
-No Linux guest performance comparison has been implemented or claimed.
+Historical performance comparisons apply only to their recorded images and
+workloads; they do not establish current-engine presentation performance.
 
 From this checkout, with the documented SSH aliases:
 
@@ -68,5 +49,5 @@ deadline support. ARM continues to use its installed QEMU/KVM. The `bench` comma
 - [Porting layers](docs/05-porting-layers.md)
 - [Original test-platform research](docs/06-test-platform-and-hardware-portability.md)
 
-Older research includes real-hardware and Linux-VM plans that are outside the
-current phase. The scope override at the top of `GOAL.md` takes precedence.
+Older research and acceptance records describe their original revisions and
+platforms. The current scope is in [GOAL.md](GOAL.md).

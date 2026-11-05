@@ -1,6 +1,6 @@
 # 07 · DGX Spark dev/test runners
 
-Set up 2026-10-26. Three NVIDIA DGX Sparks (GB10, 20× Cortex-X925/A725, 121 GB RAM, 3.7 TB NVMe, Ubuntu 24.04, aarch64). Spark 1 also hosts personal services and inference. Current user direction authorizes isolated development, builds and tests on all three hosts, including ARM/KVM and x86/TCG guests; existing services stay running. See [the current runner allocations and acceptance](08-parallel-arm-integration.md). Historical x86 instructions below describe earlier checkpoints.
+Set up 2026-10-26. Three NVIDIA DGX Sparks (GB10, 20× Cortex-X925/A725, 121 GB RAM, 3.7 TB NVMe, Ubuntu 24.04, aarch64). Spark 1 also hosts personal services and inference. Current user direction authorizes isolated development, builds and tests on all three hosts, including ARM/KVM and x86/TCG guests; existing services stay running. See [the active goal](../GOAL.md) and [A2000 operation](vfio-a2000.md). Historical x86 instructions below describe earlier checkpoints.
 
 | Alias (from this desktop) | Host | LAN IP | Private link from Spark 1 | Role |
 |---|---|---|---|---|
@@ -30,7 +30,7 @@ are not replaced. ARM/KVM continues using the installed QEMU.
 | x86-64 (this desktop's Arch 7.2 kernel) | TCG, 4 vcpu | 4.96 s | 2.41 s |
 | x86-64 same | TCG, 1 vcpu | 5.41 s | 2.90 s |
 
-TCG is ~12× slower than KVM in guest time on this hardware. An x86 Linux kernel boots under TCG in 5 s; AluminOS test images will be far smaller. Kernel and driver tests under x86 TCG are fine here. Ladybird-in-guest runs will want the aarch64/KVM path (`board/qemu-virt`) or the x86 desktop.
+TCG is ~12× slower than KVM in guest time on this hardware. An x86 Linux kernel boots under TCG in 5 s; AluminOS test images will be far smaller. Kernel and driver tests under x86 TCG are fine here. Ladybird-in-guest runs will want the aarch64/KVM path (`board/qemu-virt`) or Mind. Executable tests do not run on the local desktop.
 
 ## Use
 

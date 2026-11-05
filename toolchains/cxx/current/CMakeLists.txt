@@ -198,7 +198,7 @@ if(ALUMINOS_CURRENT_BROWSER)
     target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/kernel-http.cpp)
     target_sources(AluminOSCurrentServiceProbe PRIVATE fixtures/kernel-http.cpp)
     foreach(probe AluminOSCurrentJSProbe AluminOSCurrentServiceProbe)
-        target_sources(${probe} PRIVATE fixtures/resources.cpp)
+        target_sources(${probe} PRIVATE fixtures/resources.cpp fixtures/native-display-list.cpp)
     endforeach()
     target_link_libraries(AluminOSCurrentServiceProbe PRIVATE
         AluminOSNativeEventLoop AluminOSCurrentWebContent LibWebView LibWeb LibGfx LibURL PNG::PNG)

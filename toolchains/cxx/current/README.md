@@ -59,6 +59,27 @@ origins and page/document identities. Mixing private and ordinary tabs in that
 one client is explicitly rejected. Unsupported helper/options fail explicitly. This trusted
 component transport does not provide process isolation.
 
+Display-list IPC snapshots frame properties at send time and retains immutable
+Rust command storage through a typed native attachment. WebContent no longer
+copies the tape into a shared buffer for each compositor update. The receiver
+keeps context ownership and visual-tree epoch validation; the trusted native
+attachment is not an untrusted-process transport. Snapshot relays retain only
+the root storage owner. CPU qualification in
+`target/remote-evidence/spark-2/run.HRjUr7M2/` verifies producer release, property
+isolation, 512 relays, malformed attachment rejection, and cancelled-payload
+destruction outside the channel mutex, alongside real frontend pixel checks.
+The earlier `run.H2Sc1BB5` predates the cancellation assertion in its executable:
+preserved source mtimes had left a stale fixture object; the later run explicitly
+rebuilt it. Do not synchronize edits into an in-flight C++ build, and ensure
+changed inputs get a new destination mtime when transferring older files.
+Both A2000 cycles passed in `target/remote-evidence/mind/run.mfnMIh3b/`
+(invocation `run-1793871548079396262-151004`), including actual GPU text,
+WebContent/compositor pixels, native image leases, final scanout and shutdown.
+Both host outcomes set rendering and presentation verification true. GPU entry
+now initializes the resource catalog before page access and the later generic
+entry reuses it; `run.xcKjoUUN` retains the preceding duplicate-provider failure.
+These are component qualifications, not current desktop or FPS acceptance.
+
 `NativeBrowser` and `NativeBrowserView` host the upstream Application and
 ViewImplementation on a separate UI owner. They use ordinary WebContent mode,
 the upstream navigation machinery and native presentation. Destroying a native
@@ -214,12 +235,13 @@ Latest complete evidence:
   with scripted sources, four
   alternating WebContent owners, composed frames and image-decoder lifecycles.
   This is a CPU fixture, not deployment of the updated shell or a live network
-  test. Missing resource-bundle/profile-persistence warnings remain explicit.
+  test. The later resource-bundle qualification above supplies the real font
+  catalog and WebCompat rules; profile persistence remains unimplemented.
   The new libc filesystem capability exports return `ENOTSUP` without touching
   caller buffers; 26 host tests pass in
   `target/ladybird-upgrade/browser-frontend-abi-tests-2.log`.
-- A2000: `target/remote-evidence/mind/run.PdRQKU5s/`, invocation
-  `run-1793866991299474468-150489`: both host cycles passed. Each includes actual
+- A2000: `target/remote-evidence/mind/run.mfnMIh3b/`, invocation
+  `run-1793871548079396262-151004`: both host cycles passed. Each includes actual
   WebContent → compositor → GPU-surface pixel checks, native backing retention,
   native presentation leases through the scene and final scanout, unbind/rebind
   with an outstanding old read, Skia text/MSAA,
