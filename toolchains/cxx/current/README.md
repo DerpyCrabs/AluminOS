@@ -47,6 +47,17 @@ The producer must stop writing published chunks. The fixture verifies actual
 cross-owner pointer identity as well as bytes. This transport is not yet connected
 to the real HTTP backend and does not qualify browser network navigation.
 
+`RequestService` implements the anonymous request data plane against an owned,
+asynchronous `NativeHttpBackend`. It publishes four immutable shared buffers,
+pauses the source at capacity, and retains at most one extra 64-KiB decoded batch.
+Partial reads do not release credit. Cancellation/disconnection destroys source
+operations; request IDs cannot be reused by late callbacks. Invalid methods and
+headers close the connection. Credentialed requests, transfer leases and
+cache-only misses explicitly fail pending UI cookie/HSTS and transfer integration.
+The seven service regressions use a scripted source with the real IPC service and
+RequestClient, including active disconnect and a source violating the pause limit.
+This service is not yet installed in the browser factory or connected to kernel HTTP.
+
 The kernel's opt-in `browser-stream-v2.h` ABI starts HTTP reads paused and gates
 resumption on both consumer permission and retirement of the previous callback
 batch. Its current implementation supports owner-local remote HTTP; SMP/local
@@ -58,8 +69,9 @@ this new ABI is still unverified. The underlying TCP/TLS pause/resume tests are 
 
 Latest complete evidence:
 
-- CPU services: `target/remote-evidence/spark-2/run.BW2vAsZQ/`, invocation
-  `run-1793853472359327656-2730211`: bounded response-body delivery, four
+- CPU services: `target/remote-evidence/spark-2/run.14tjLT5c/`, invocation
+  `run-1793855269498774030-3060090`: bounded response-body delivery, production
+  request-service lifecycle with a scripted source, four
   alternating WebContent owners, composed frames and image-decoder lifecycles.
 - A2000: `target/remote-evidence/mind/run.VitzhRWN/`, invocation
   `run-1793852053591670407-149157`: both host cycles passed. Each includes actual
