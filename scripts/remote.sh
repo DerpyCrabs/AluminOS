@@ -49,14 +49,25 @@ fi
 if [[ ( "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) && "$action" == run && -z ${ALUMINOS_VFIO_ESP:-} ]]; then
     echo 'browser-nvidia/mesa-nvidia run requires ALUMINOS_VFIO_ESP from the authenticated cross-build' >&2; exit 2
 fi
+# These run profiles consume a frozen ESP; selecting a package here cannot
+# update it. Reject the ambiguous request before any SSH or source sync.
+if [[ "$action" == run && ( "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) && -n ${ALUMINOS_CURRENT_ENGINE:-} ]]; then
+    echo 'VFIO run uses ALUMINOS_VFIO_ESP unchanged; ALUMINOS_CURRENT_ENGINE is a build input. Build with that manifest, transfer the resulting FAT, then run with only ALUMINOS_VFIO_ESP.' >&2; exit 2
+fi
 case "$image_case:$target" in
     primary-idle:aarch64|browser-scanout:aarch64|browser-gpu-smp:aarch64) ;;
     primary-idle:*|browser-scanout:*|browser-gpu-smp:*) echo 'Selected profile requires aarch64' >&2; exit 2 ;;
     audio:all|browser-audio:all|browser-gpu:all|browser-desktop-media:all|block:all|block-ro:all|block-short-used:all|block-bad-used-id:all|block-timeout:all) echo 'Selected profile requires one explicit architecture' >&2; exit 2 ;;
 esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid timeout' >&2; exit 2; }
-if [[ ( "$action" == vfio || "$action" == vfio-setup ) && ( ${#timeout} -gt 3 || "$timeout" -gt 300 ) ]]; then
+if [[ ( "$action" == vfio || "$action" == vfio-setup || ( "$action" == run && ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) ) ) && ( ${#timeout} -gt 3 || "$timeout" -gt 300 ) ]]; then
     echo 'VFIO timeout must be 1..300 seconds per cycle' >&2; exit 2
+fi
+if [[ "$action" == run && "$image_case" == browser-nvidia && -n ${ALUMINOS_VFIO_DRAG_SECONDS:-} ]]; then
+    drag_seconds=$ALUMINOS_VFIO_DRAG_SECONDS
+    if [[ ! "$drag_seconds" =~ ^[1-9][0-9]*$ || ${#drag_seconds} -gt 3 ]] || (( drag_seconds >= timeout )); then
+        echo 'VFIO drag-seconds must be positive and less than --timeout' >&2; exit 2
+    fi
 fi
 if [[ -n "$qemu_pinning" && ! "$qemu_pinning" =~ ^[0-9]+(,[0-9]+)*:[0-9]+$ ]]; then echo "Invalid pinning" >&2; exit 2; fi
 if [[ -n "$browser_candidate" ]]; then

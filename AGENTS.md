@@ -67,3 +67,10 @@
 - Fix recurring launch mistakes in the shared runner with regression coverage;
   do not accumulate handwritten alternative launch scripts. QEMU preflight
   must reject missing or mismatched inputs before rebuilding the browser.
+- `ALUMINOS_CURRENT_ENGINE` selects inputs at build time. A VFIO run consumes
+  the already-built `ALUMINOS_VFIO_ESP` unchanged; do not pass both selectors
+  to `run` or infer its engine revision from the build environment.
+- VFIO `--timeout` is a maximum per cycle (1..300 seconds), not a required
+  observation delay. An explicit drag duration must be shorter. Choose the
+  shortest bound suitable for the affected check; do not lengthen unrelated
+  checks to match an observation session.

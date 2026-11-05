@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class DispatchTests(unittest.TestCase):
-    def dispatch(self, *arguments):
+    def dispatch(self, *arguments, overrides=None):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             # Fail at the first SSH preparation call, after recording which
@@ -20,12 +20,45 @@ class DispatchTests(unittest.TestCase):
             executable.chmod(0o700)
             env = dict(os.environ, PATH=str(directory) + ':' + os.environ['PATH'],
                        UX_DISPATCH_LOG=str(directory / 'calls'))
-            env.pop('ALUMINOS_ARM_BROWSER_CANDIDATE', None)
-            env.pop('ALUMINOS_X86_SMP_NEGATIVE', None)
+            env = {key: value for key, value in env.items() if not key.startswith('ALUMINOS_')}
+            env.update(overrides or {})
             result = subprocess.run(['bash', str(ROOT / 'scripts/remote.sh'), *arguments],
                                     env=env, capture_output=True, text=True)
             calls = (directory / 'calls').read_text().splitlines() if (directory / 'calls').exists() else []
             return result, calls
+
+    def test_frozen_vfio_run_rejects_ignored_engine_selection_before_ssh(self):
+        for profile in ('browser-nvidia', 'mesa-nvidia'):
+            with self.subTest(profile=profile):
+                result, calls = self.dispatch('run', '--target', 'x86_64', '--case', profile,
+                    overrides={'ALUMINOS_VFIO_ESP': '/frozen/fat',
+                               'ALUMINOS_CURRENT_ENGINE': '/new/manifest.json@' + 'a' * 64})
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('is a build input', result.stderr)
+                self.assertEqual(calls, [])
+
+    def test_native_timeout_is_rejected_before_ssh(self):
+        for profile in ('nvidia', 'nvidia-retained', 'browser-nvidia', 'mesa-nvidia'):
+            result, calls = self.dispatch('run', '--target', 'x86_64', '--case', profile,
+                '--timeout', '301', overrides={'ALUMINOS_VFIO_ESP': '/frozen/fat'})
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('1..300', result.stderr)
+            self.assertEqual(calls, [])
+
+    def test_browser_drag_duration_is_rejected_before_ssh(self):
+        for duration in ('0', '-1', '120', '240', '99999999999999999999', 'oops', '08'):
+            result, calls = self.dispatch('run', '--target', 'x86_64', '--case', 'browser-nvidia',
+                overrides={'ALUMINOS_VFIO_ESP': '/frozen/fat',
+                           'ALUMINOS_VFIO_DRAG_SECONDS': duration})
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('drag-seconds', result.stderr)
+            self.assertEqual(calls, [])
+
+    def test_valid_frozen_browser_run_reaches_mind(self):
+        result, calls = self.dispatch('run', '--target', 'x86_64', '--case', 'browser-nvidia',
+            overrides={'ALUMINOS_VFIO_ESP': '/frozen/fat', 'ALUMINOS_VFIO_DRAG_SECONDS': '30'})
+        self.assertIn('mind', calls)
+        self.assertNotEqual(result.returncode, 0)  # mocked SSH, no guest
 
     def test_x86_execution_goes_to_mind(self):
         for action in ('host-test', 'test', 'arch-check'):
