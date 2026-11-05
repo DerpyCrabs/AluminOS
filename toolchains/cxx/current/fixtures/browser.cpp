@@ -12,19 +12,28 @@
 
 namespace {
 constexpr auto page_html = "<!doctype html><title>native-frontend</title><style>html{background:blue}body{margin:0}div{position:absolute;left:40px;top:20px;width:40px;height:40px;background:red}</style><div></div>"sv;
-struct Observed { AK::Atomic<bool> frame { false }, resized { false }; AK::Atomic<unsigned> requests { 0 }; };
+struct Observed { AK::Atomic<bool> frame { false }, resized { false }, second { false }, survivor_resized { false }; AK::Atomic<unsigned> requests { 0 }; };
 class Presentation final : public AluminOS::NativePresentation {
 public:
     explicit Presentation(Observed& observed) : m_observed(observed) { }
-    void allocate(Web::CompositorContextId, Vector<i32> ids, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&& surfaces) override
+    void allocate(Web::CompositorContextId context, Vector<i32> ids, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&& surfaces) override
     {
         VERIFY(ids.size() == surfaces.size());
-        for (size_t i = 0; i < ids.size(); ++i) m_surfaces.set(ids[i], move(surfaces[i]));
+        if (!m_surfaces.contains(context)) m_surfaces.set(context, {});
+        auto& buffers = m_surfaces.find(context)->value;
+        for (size_t i = 0; i < ids.size(); ++i) buffers.set(ids[i], move(surfaces[i]));
     }
-    void retire(Web::CompositorContextId, Vector<i32> ids) override { for (auto id : ids) m_surfaces.remove(id); }
-    void present(Web::CompositorContextId context, Gfx::IntRect, Gfx::IntRect, i32 id, double) override
+    void retire(Web::CompositorContextId context, Vector<i32> ids) override
     {
-        auto surface = m_surfaces.get(id).value();
+        auto it = m_surfaces.find(context);
+        if (it != m_surfaces.end()) {
+            for (auto id : ids) it->value.remove(id);
+            if (it->value.is_empty()) m_surfaces.remove(it);
+        }
+    }
+    void present(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect, i32 id, double) override
+    {
+        auto surface = m_surfaces.find(context)->value.get(id).value();
         auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, surface->size()));
         surface->read_into_bitmap(*bitmap);
         if ((bitmap->size() == Gfx::IntSize(128, 80) || bitmap->size() == Gfx::IntSize(64, 48))
@@ -32,12 +41,18 @@ public:
             if (bitmap->width() == 128) m_observed.frame.store(true);
             else m_observed.resized.store(true);
         }
+        if (bitmap->size() == Gfx::IntSize(96, 64) && bitmap->get_pixel(2, 2) == Gfx::Color(0, 255, 0))
+            m_observed.second.store(true);
+        // A retained backing may be larger than the viewport while resizing.
+        if (content.size() == Gfx::IntSize(80, 56) && bitmap->size().contains(content.size())
+            && bitmap->get_pixel(2, 2) == Gfx::Color(0, 255, 0) && bitmap->get_pixel(79, 55) == Gfx::Color::Red)
+            m_observed.survivor_resized.store(true);
         release_buffer(context, id);
     }
     void shutdown() override { m_surfaces.clear(); }
 private:
     Observed& m_observed;
-    HashMap<i32, NonnullRefPtr<Gfx::PaintingSurface>> m_surfaces;
+    HashMap<Web::CompositorContextId, HashMap<i32, NonnullRefPtr<Gfx::PaintingSurface>>> m_surfaces;
 };
 class Operation final : public AluminOS::NativeHttpOperation {
 public:
@@ -134,7 +149,8 @@ uint32_t current_browser_probe()
         // production entry can use the personality's configured executable path.
         OwnPtr<AluminOS::NativeBrowser> app = MUST(AluminOS::NativeBrowser::create({ 3, argv, { args, 3 } }, Core::EventLoop::current(), ByteString("/bin/Ladybird")));
         {
-            AluminOS::NativeBrowserView view({ 128, 80 });
+            OwnPtr<AluminOS::NativeBrowserView> primary = make<AluminOS::NativeBrowserView>(Web::DevicePixelSize { 128, 80 });
+            auto& view = *primary;
             bool title = false, timeout = false;
             view.on_title_change = [&](Utf16String const& value) { title = value == "native-frontend"sv; };
             view.load(URL::Parser::basic_parse("https://example.invalid/native-frontend"sv).value());
@@ -144,8 +160,33 @@ uint32_t current_browser_probe()
             while ((!title || !observed.frame.load()) && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             VERIFY(observed.requests.load() == 1);
+            {
+                AluminOS::NativeBrowserView second({ 96, 64 });
+                VERIFY(second.page().id() != view.page().id());
+                VERIFY(&second.page().client() == &view.page().client());
+                bool second_title = false;
+                second.on_title_change = [&](Utf16String const& value) { second_title = value == "second-native-tab"sv; };
+                second.load_html("<!doctype html><title>second-native-tab</title><style>html{background:lime}</style>"sv);
+                while ((!second_title || !observed.second.load()) && !timeout) Core::EventLoop::current().pump();
+                VERIFY(!timeout);
+            }
+            // Closing one tab must leave the shared WebContent and first page live.
             view.resize({ 64, 48 });
             while (!observed.resized.load() && !timeout) Core::EventLoop::current().pump();
+            VERIFY(!timeout);
+            VERIFY(app->open_page_for_new_tab(WebView::IsPrivate::Yes).is_error());
+            observed.second.store(false);
+            bool survivor_title = false;
+            AluminOS::NativeBrowserView survivor({ 96, 64 });
+            survivor.on_title_change = [&](Utf16String const& value) { survivor_title = value == "survivor-tab"sv; };
+            survivor.load_html("<!doctype html><title>survivor-tab</title><style>html{background:lime}div{position:fixed;right:0;bottom:0;width:8px;height:8px;background:red}</style><div></div>"sv);
+            while ((!survivor_title || !observed.second.load()) && !timeout) Core::EventLoop::current().pump();
+            VERIFY(!timeout);
+            RefPtr<WebView::WebContentPage> primary_page = view.page();
+            primary.clear();
+            VERIFY(!primary_page->is_open() && survivor.page().is_open());
+            survivor.resize({ 80, 56 });
+            while (!observed.survivor_resized.load() && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             poll->stop(); deadline->stop();
         }
@@ -162,6 +203,6 @@ uint32_t current_browser_probe()
     deadline->stop();
     network->request_stop();
     VERIFY(MUST(network->join(AK::Duration::from_seconds(2))) == 0);
-    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate title=verified compositor-pixels=verified resized-pixels=verified shutdown=joined\n");
+    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate independent-tabs=3 close-secondary=survived close-initial=survived private-mix=rejected title=verified compositor-pixels=verified resized-pixels=verified shutdown=joined\n");
     return 0;
 }

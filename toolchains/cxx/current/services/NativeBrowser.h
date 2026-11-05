@@ -11,6 +11,7 @@ class NativeBrowser final : public WebView::Application {
 public:
     static ErrorOr<NonnullOwnPtr<NativeBrowser>> create(Main::Arguments const&, Core::EventLoop&, Optional<ByteString> binary_path = {});
     ~NativeBrowser() override;
+    ErrorOr<NonnullRefPtr<WebView::WebContentPage>> open_page_for_new_tab(WebView::IsPrivate) override;
 private:
     NativeBrowser(Core::EventLoop&, Optional<ByteString> binary_path);
     Core::EventLoop& create_platform_event_loop() override { return m_loop; }
@@ -20,10 +21,12 @@ private:
     WebView::SiteIsolationMode default_site_isolation_mode() const override;
     void create_platform_options(WebView::BrowserOptions&, WebView::RequestServerOptions&, WebView::WebContentOptions&) override;
     Core::EventLoop& m_loop;
+    RefPtr<WebView::WebContentClient> m_shared_client;
 };
 
 class NativeBrowserView final : public WebView::ViewImplementation {
 public:
+    AK_ALLOC_WITH_KMALLOC;
     explicit NativeBrowserView(Web::DevicePixelSize);
     void resize(Web::DevicePixelSize);
     Web::DevicePixelSize viewport_size() const override { return m_size; }

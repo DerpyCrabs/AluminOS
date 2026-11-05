@@ -2,6 +2,10 @@
 #include "NativeBrowser.h"
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
+#include <LibWebView/CanonicalTraversable.h>
+#include <LibWebView/WebContentClient.h>
+#include <LibWebView/CanonicalBrowsingContext.h>
+#include <LibWebView/CanonicalBrowsingContextGroup.h>
 
 namespace AluminOS {
 NativeBrowser::NativeBrowser(Core::EventLoop& loop, Optional<ByteString> binary_path)
@@ -24,6 +28,27 @@ ErrorOr<NonnullOwnPtr<NativeBrowser>> NativeBrowser::create(Main::Arguments cons
     auto app = adopt_own(*new NativeBrowser(loop, move(binary_path)));
     TRY(app->initialize(arguments));
     return app;
+}
+ErrorOr<NonnullRefPtr<WebView::WebContentPage>> NativeBrowser::open_page_for_new_tab(WebView::IsPrivate privacy)
+{
+    if (!m_shared_client || !m_shared_client->is_open()) {
+        auto page = TRY(WebView::Application::open_page_for_new_tab(privacy));
+        m_shared_client = page->client();
+        return page;
+    }
+    // A native component is not a process boundary. Never merge private and
+    // ordinary sessions into a client with one RequestServer connection.
+    if (m_shared_client->is_private() != privacy) return Error::from_errno(ENOTSUP);
+    auto root = allocate_ui_process_cross_process_id();
+    auto document = allocate_ui_process_cross_process_id();
+    auto history = Web::HTML::create_initial_session_history_entry_descriptor(allocate_ui_process_cross_process_id(), {}, {});
+    history.document_state.origin = URL::Origin::create_opaque();
+    auto& traversable = WebView::CanonicalTraversable::create_a_new_top_level_traversable(root, {}, history, document);
+    auto id = allocate_page_id();
+    auto& page = m_shared_client->open_page_for_new_top_level_traversable(id, traversable);
+    m_shared_client->async_create_native_top_level_page(id, root, move(history), document, Web::HTML::VisibilityState::Visible);
+    page.async_set_browsing_context_group(traversable.active_browsing_context().group()->id());
+    return page;
 }
 WebView::SiteIsolationMode NativeBrowser::default_site_isolation_mode() const
 {

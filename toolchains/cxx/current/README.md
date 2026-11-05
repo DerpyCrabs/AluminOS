@@ -21,7 +21,10 @@ stay on the embedding GPU owner. Native presentation retains PaintingSurfaces
 and releases buffers on that owner after consumers finish. Qualification reads
 pixels back; the presentation boundary itself requires no CPU pixel copy.
 A second simultaneous WebContent returns `EBUSY` because this address space
-supports one Web VM. Unsupported helper/options fail explicitly. This trusted
+supports one Web VM. `NativeBrowser` opens additional tabs as independent
+top-level traversables in its existing WebContent, with distinct initial opaque
+origins and page/document identities. Mixing private and ordinary tabs in that
+one client is explicitly rejected. Unsupported helper/options fail explicitly. This trusted
 component transport does not provide process isolation.
 
 `NativeBrowser` and `NativeBrowserView` host the upstream Application and
@@ -118,11 +121,13 @@ this new ABI is still unverified. The underlying TCP/TLS pause/resume tests are 
 
 Latest complete evidence:
 
-- CPU services/frontend: `target/remote-evidence/spark-2/run.k5oaphQR/`, invocation
-  `run-1793861299585358323-4188133`: upstream Application/ViewImplementation
+- CPU services/frontend: `target/remote-evidence/spark-2/run.T2FVrO4k/`, invocation
+  `run-1793862140921393967-159390`: upstream Application/ViewImplementation
   initialization, ordinary-mode HTTPS URL navigation through a scripted source
   with a response larger than the retained lease window, title, composed pixels before
-  and after resize, and joined shutdown; concurrent hosted services with independent
+  and after resize, three independent tabs sharing WebContent, continued rendering
+  after closing both a secondary and the initial tab, and joined shutdown;
+  concurrent hosted services with independent
   completion; control/client cookie and HSTS exchange,
   bounded response-body delivery, request-service and kernel-adapter lifecycles
   with scripted sources, four
