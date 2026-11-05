@@ -6,6 +6,7 @@
 #include <AK/JsonArray.h>
 #include "../services/BrowserServices.h"
 #include "../services/NativeHttpBackend.h"
+#include "../services/OwnerHttpBackend.h"
 #include "FontProvider.h"
 #include <AK/Atomic.h>
 #include <AK/ThreadID.h>
@@ -137,9 +138,9 @@ private:
 };
 class Network final : public AluminOS::ComponentService {
 public:
-    explicit Network(Observed& observed) : backend(observed) { }
-    void shutdown() override { }
-    Backend backend;
+    explicit Network(NonnullOwnPtr<AluminOS::OwnerHttpBackend> value) : backend(move(value)) { }
+    void shutdown() override { backend = nullptr; }
+    OwnPtr<AluminOS::OwnerHttpBackend> backend;
 };
 }
 uint32_t current_browser_probe()
@@ -149,11 +150,12 @@ uint32_t current_browser_probe()
     auto os_owner = AK::ThreadID::current();
     AK::Atomic<unsigned> os_calls { 0 };
     RefPtr<Core::WeakEventLoopReference> network_loop;
-    Backend* backend = nullptr;
+    Backend source_backend(observed);
+    AluminOS::NativeHttpBackend* backend = nullptr;
     AK::Atomic<bool> network_ready { false };
     auto network = MUST(AluminOS::NativeComponent::start([&]() -> AluminOS::NativeComponent::InitResult {
-        auto service = make<Network>(observed);
-        backend = &service->backend;
+        auto service = make<Network>(TRY(AluminOS::OwnerHttpBackend::create(os_loop, source_backend)));
+        backend = service->backend.ptr();
         network_loop = Core::EventLoop::current_weak();
         network_ready.store(true, AK::MemoryOrder::memory_order_release);
         return service;
@@ -349,7 +351,10 @@ uint32_t current_browser_probe()
     compositor->request_stop();
     VERIFY(MUST(compositor->join(AK::Duration::from_seconds(2))) == 0);
     network->request_stop();
+    expired = false; deadline->start(); network_poll->start();
+    while (!network->finished() && !expired) Core::EventLoop::current().pump();
+    VERIFY(!expired); deadline->stop(); network_poll->stop();
     VERIFY(MUST(network->join(AK::Duration::from_seconds(2))) == 0);
-    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate web-owner=os compositor-owner=separate independent-tabs=3 context-retirement=verified close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified frame-capture=sealed-with-viewport capture-release=balanced shutdown=joined\n");
+    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate http-backend-owner=os web-owner=os compositor-owner=separate independent-tabs=3 context-retirement=verified close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified frame-capture=sealed-with-viewport capture-release=balanced shutdown=joined\n");
     return 0;
 }

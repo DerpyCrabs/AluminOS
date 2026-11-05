@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "../services/KernelHttpBackend.h"
+#include "../services/OwnerHttpBackend.h"
+#include <AluminOSNativeRuntime/NativeComponent.h>
+#include <LibCore/EventLoop.h>
+#include <LibCore/Timer.h>
 #include <AK/ThreadID.h>
 #include <LibCore/ThreadEventQueue.h>
 #include <LibURL/Parser.h>
@@ -26,6 +30,70 @@ u32 start(AluminosBrowserRequest const* request)
 }
 u32 pause(u64 id, u32 value) { assert_owner(); VERIFY(id == last_id && value <= 1); paused = value; ++pauses; return pause_status; }
 void cancel(u64 id) { assert_owner(); VERIFY(id == last_id); ++cancels; }
+}
+static void owner_case(unsigned mode)
+{
+    using AluminOS::KernelHttpBackend;
+    KernelHttpBackend backend({ assert_owner, start, pause, cancel });
+    auto owner = Core::EventLoop::current_weak();
+    start_status = mode == 3 ? ALUMINOS_BROWSER_NETWORK_UNSUPPORTED : 0;
+    pause_status = 0;
+    auto initial_starts = starts;
+    bool sent = false;
+    auto source = Core::Timer::create_repeating(AK::Duration::from_milliseconds(1), [&] {
+        if (mode == 3 || mode == 4 || sent || starts == initial_starts || paused) return;
+        sent = true;
+        KernelHttpBackend::headers(last_id, 200, nullptr, 0);
+        u8 bytes[64 * KiB]; memset(bytes, 0x5a, sizeof(bytes));
+        auto count = mode == 2 ? 5u : 3u;
+        for (unsigned i = 0; i < count; ++i) KernelHttpBackend::body(last_id, { bytes, sizeof(bytes) });
+        memset(bytes, 0, sizeof(bytes)); // Cross-owner delivery must own the borrowed bytes.
+        KernelHttpBackend::finish(last_id, 0);
+    });
+    auto worker = MUST(AluminOS::NativeComponent::start([&, owner]() -> AluminOS::NativeComponent::InitResult {
+        auto client_owner = AK::ThreadID::current();
+        OwnPtr<AluminOS::OwnerHttpBackend> proxy = MUST(AluminOS::OwnerHttpBackend::create(owner, backend));
+        AluminOS::NativeHttpRequest request { "GET", URL::Parser::basic_parse("https://example.invalid/body"sv).value(),
+            { { "X-Test", "value" } }, {}, HTTP::CacheMode::NoStore, {} };
+        bool headers = false, done = false, expired = false;
+        size_t received = 0;
+        OwnPtr<AluminOS::NativeHttpOperation> operation;
+        operation = MUST(proxy->start(request, {
+            [&](u32 status, auto) { VERIFY(client_owner.is_current_thread() && status == 200); headers = true; },
+            [&](ReadonlyBytes bytes) {
+                VERIFY(client_owner.is_current_thread() && headers);
+                for (auto byte : bytes) VERIFY(byte == 0x5a);
+                received += bytes.size();
+                if (mode == 1) { operation = nullptr; done = true; }
+            },
+            [&](auto error) {
+                VERIFY(client_owner.is_current_thread() && mode != 1 && mode != 4);
+                VERIFY(error.has_value() == (mode == 2 || mode == 3));
+                if (mode == 0) VERIFY(received == 192 * KiB);
+                if (mode == 2) VERIFY(received <= 256 * KiB);
+                if (mode == 3) VERIFY(received == 0 && !headers);
+                operation = nullptr; done = true;
+            }
+        }));
+        if (mode == 4) { operation = nullptr; done = true; }
+        else operation->pause(false);
+        auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(2), [&] { expired = true; });
+        deadline->start();
+        while (!done && !expired) Core::EventLoop::current().pump();
+        VERIFY(!expired);
+        deadline->stop();
+        proxy = nullptr;
+        class Done final : public AluminOS::ComponentService { public: void shutdown() override { } };
+        Core::deferred_invoke([] { AluminOS::NativeComponent::request_exit(0); });
+        return make<Done>();
+    }, 2 * MiB));
+    bool expired = false;
+    auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(4), [&] { expired = true; });
+    deadline->start(); source->start();
+    while (!worker->finished() && !expired) Core::EventLoop::current().pump();
+    VERIFY(!expired && MUST(worker->join(AK::Duration::from_seconds(1))) == 0);
+    source->stop(); deadline->stop();
+    start_status = 0;
 }
 uint32_t current_kernel_http_probe()
 {
@@ -102,6 +170,7 @@ uint32_t current_kernel_http_probe()
     KernelHttpBackend::finish(last_id, ALUMINOS_BROWSER_NETWORK_DNS);
     operation = nullptr;
     VERIFY(finishes == 3 && cancels == 3);
-    fprintf(stderr, "current-kernel-http: driver=scripted descriptors=verified borrowed-body=verified owned-headers=verified callback-destruction=safe late-events=ignored rejected-admission=verified pause-failure=deferred terminal-race=verified\n");
+    for (unsigned mode = 0; mode < 5; ++mode) owner_case(mode);
+    fprintf(stderr, "current-kernel-http: owner-handoff=verified handoff-cancel=verified handoff-bound=verified handoff-rejection=verified handoff-shutdown=joined driver=scripted descriptors=verified borrowed-body=verified owned-headers=verified callback-destruction=safe late-events=ignored rejected-admission=verified pause-failure=deferred terminal-race=verified\n");
     return 0;
 }

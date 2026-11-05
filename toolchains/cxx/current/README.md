@@ -367,5 +367,11 @@ owner required by synchronous DOM/OS bindings. Compositor and HTTP owners must
 be distinct from it; invalid configurations fail with `EDEADLK` before launch.
 `spark-2/run.87lxcShW` passed the frontend suite in this configuration, including
 streamed navigation, three tabs, capture sealing, resize and joined shutdown.
-The production kernel HTTP adapter still requires an owner-preserving handoff
-before this configuration can replace the current CPU entry.
+`OwnerHttpBackend` now provides the asynchronous handoff to a borrowed HTTP
+backend on the OS owner. It limits active operations to 64 and queued response
+data to 256 KiB per operation, pauses the source before exhausting that window,
+and joins source cancellation during shutdown. Borrowed response bytes are
+copied once at the owner boundary; this is not a zero-copy network path.
+`spark-2/run.WRkictik` passed scripted kernel-driver cancellation, rejection and
+overflow tests plus streamed frontend navigation with this adapter. The real
+network/GPU desktop entry still needs to select this service configuration.
