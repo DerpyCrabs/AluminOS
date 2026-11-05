@@ -40,6 +40,11 @@ are not yet integrated with this frontend.
 The factory also accepts separate network and GPU loops, matching the desktop
 owner layout. HTTP callbacks and backend destruction remain on the selected
 network owner; the frontend fixture loads and resizes with separate owners.
+`BrowserEventLoop` adapts the embedding BrowserOwner task queue to the current
+Core API, with exact-nanosecond timers, coalesced cross-thread wakes and owner-side
+cancellation. Other component threads retain their independent native loops.
+Its standalone queue fixture verifies delivery, waits and shutdown; the kernel
+ABI binding compiles, but live HTTP/input through it is not yet qualified.
 `NativeWebUI` explicitly grants the upstream JavaScript/IPC channel to one
 loaded, trusted embedded document. It rejects ordinary network pages and duplicate
 grants, checks document identity at both endpoints, and drops messages/replies
@@ -136,6 +141,12 @@ this new ABI is still unverified. The underlying TCP/TLS pause/resume tests are 
 
 Latest complete evidence:
 
+- BrowserOwner loop adapter: `target/remote-evidence/spark-2/run.o31G7EO2/`,
+  invocation `run-1793864695056691090-624380`: independent queue delivery,
+  cross-owner wakes, sub-millisecond timer forwarding, worker timers,
+  cancellation and discarded captures at quit. Build target
+  `AluminOSCurrentLoopProbe`, package with `--probe loop`, then run the ordinary
+  `cxx` case with the returned `ALUMINOS_CURRENT_ENGINE` manifest.
 - CPU services/frontend: `target/remote-evidence/spark-2/run.IvlwNoUK/`, invocation
   `run-1793863597035282200-428149`: upstream Application/ViewImplementation
   initialization, ordinary-mode HTTPS URL navigation through a scripted source

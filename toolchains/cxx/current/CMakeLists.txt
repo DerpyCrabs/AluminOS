@@ -79,9 +79,12 @@ else()
 endif()
 
 option(ALUMINOS_CURRENT_GRAPHICS "Build current native graphics dependencies" OFF)
-add_library(AluminOSNativeEventLoop STATIC runtime/NativeEventLoop.cpp runtime/NativeComponent.cpp)
+add_library(AluminOSNativeEventLoop STATIC runtime/NativeEventLoop.cpp runtime/NativeComponent.cpp runtime/BrowserEventLoop.cpp)
+target_include_directories(AluminOSNativeEventLoop PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/libc/browser/include")
 target_link_libraries(AluminOSNativeEventLoop PUBLIC LibCore)
 target_link_libraries(AluminOSCurrentJSProbe PRIVATE AluminOSNativeEventLoop)
+add_library(AluminOSCurrentLoopProbe STATIC fixtures/browser-loop.cpp)
+target_link_libraries(AluminOSCurrentLoopProbe PRIVATE AluminOSNativeEventLoop LibCore)
 
 if(ALUMINOS_CURRENT_GRAPHICS)
     include(code_generators)
@@ -197,7 +200,7 @@ if(ALUMINOS_CURRENT_BROWSER)
     target_link_libraries(AluminOSCurrentServiceProbe PRIVATE
         AluminOSNativeEventLoop AluminOSCurrentWebContent LibWebView LibWeb LibGfx LibURL PNG::PNG)
     add_library(AluminOSCurrentWebContent STATIC services/WebContentService.cpp services/RequestService.cpp
-        services/KernelHttpBackend.cpp services/KernelHttpExports.cpp)
+        services/KernelHttpBackend.cpp services/KernelHttpExports.cpp services/KernelLoopExports.cpp)
     target_include_directories(AluminOSCurrentWebContent PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/libc/browser/include")
     foreach(unit ConnectionFromClient ConsoleGlobalEnvironmentExtensions DevToolsConsoleClient
             DevToolsDebugger DevToolsIndexedDB PageClient PageHost TestConnection

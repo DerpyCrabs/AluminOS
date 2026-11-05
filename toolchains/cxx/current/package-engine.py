@@ -24,7 +24,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('build', 'sdk', 'entry', 'bridge', 'output'):
         p.add_argument('--'+name, type=Path, required=True)
-    p.add_argument("--probe", choices=("full", "services"), default="full")
+    p.add_argument("--probe", choices=("full", "services", "loop"), default="full")
     a = p.parse_args()
     build, sdk, entry, bridge, output = (getattr(a, n).resolve() for n in ('build','sdk','entry','bridge','output'))
     output.mkdir(parents=True, exist_ok=False)
@@ -82,7 +82,7 @@ def main():
             HERE/'services/AllocatorPools.h', derived_allocator, derived_sysdeps,
             allocator_source, ROOT/'personality/libc/sysdeps/aluminos/sysdeps.cpp')
     }, indent=2)+'\n')
-    probe_archive = 'libAluminOSCurrentJSProbe.a' if a.probe == 'full' else 'libAluminOSCurrentServiceProbe.a'
+    probe_archive = {'full': 'libAluminOSCurrentJSProbe.a', 'services': 'libAluminOSCurrentServiceProbe.a', 'loop': 'libAluminOSCurrentLoopProbe.a'}[a.probe]
     archives = [build/probe_archive, build/'libAluminOSNativeEventLoop.a', build/'AK/liblagom-ak.a']
     skia = [line.split('=', 1)[1] for line in (build/'CMakeCache.txt').read_text().splitlines()
             if line.startswith('ALUMINOS_CURRENT_SKIA_BUILD:')]
