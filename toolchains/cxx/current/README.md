@@ -69,10 +69,13 @@ including a direct RequestClient request, pass in the service fixture:
 
 The actual upstream WebContent service now creates documents over native IPC,
 runs JavaScript, performs CSS layout and returns DOM inspection. Disconnect
-retires pages, the VM and stage workers without exiting the embedding. Two
-successive service lifetimes pass in `target/remote-evidence/spark-2/run.vfgqPkCO/`
-and in both GPU cycles above. Stage identities are reused, but each VM owns fresh
-joined workers; the previous paint sink is released before restart.
+retires pages, the VM and stage workers without exiting the embedding. Launch
+flags configure the actual upstream plugins; unsupported options return `ENOTSUP`.
+IndexedDB releases its thread-local GC root before heap teardown. The CPU service
+fixture verifies embedding → worker → embedding lifetimes, layout, DOM, internals
+flag isolation and EOF shutdown in `target/remote-evidence/spark-2/run.1XpP4pDb/`
+(full host outcome successful). Stage identities are reused, but each VM owns
+fresh joined workers; the previous paint sink is released before restart.
 
 The upstream compositor service owns its control, WebContent and presentation
 connections and closes them before retiring its state. The short service probe

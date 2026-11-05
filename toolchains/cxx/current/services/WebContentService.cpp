@@ -8,6 +8,10 @@
 #include <LibRequests/RequestClient.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
+#include <LibWeb/HTML/Window.h>
+#include <LibWeb/HTML/WindowOrWorkerGlobalScope.h>
+#include <LibWeb/Fetch/Fetching/Fetching.h>
+#include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/FontPlugin.h>
@@ -22,14 +26,22 @@ namespace AluminOS {
 namespace {
 class WebContentService final : public ComponentService {
 public:
-    WebContentService(NonnullOwnPtr<IPC::Transport> transport, Gfx::SystemFontProvider& fonts, bool layout_test_mode)
-        : m_font_plugin(layout_test_mode, &fonts)
+    WebContentService(NonnullOwnPtr<IPC::Transport> transport, Gfx::SystemFontProvider& fonts, WebContentLaunchOptions options)
+        : m_font_plugin(options.test_mode, &fonts)
     {
         Web::Platform::FontPlugin::install(m_font_plugin);
         Web::Platform::EventLoopPlugin::install(m_event_plugin);
+        WebContent::PageClient::set_is_headless(options.headless);
+        Web::HTML::Window::set_enable_test_mode(options.test_mode);
+        Web::HTML::Window::set_internals_object_exposed(options.expose_internals);
+        Web::HTML::WindowOrWorkerGlobalScopeMixin::set_experimental_interfaces_exposed(options.expose_experimental);
+        Web::Fetch::Fetching::set_http_memory_cache_enabled(options.http_memory_cache);
+        Web::Painting::set_paint_viewport_scrollbars(options.paint_scrollbars);
+        JS::set_log_all_js_exceptions(options.log_js_exceptions);
         Web::Bindings::initialize_main_thread_vm(Web::HTML::AgentType::SimilarOriginWindow);
+        Web::Bindings::main_thread_vm().heap().set_should_collect_on_every_allocation(options.collect_every_allocation);
         Web::ResourceLoader::initialize(Web::Bindings::main_thread_vm().heap());
-        m_connection = WebContent::ConnectionFromClient::construct(move(transport), layout_test_mode);
+        m_connection = WebContent::ConnectionFromClient::construct(move(transport), options.test_mode);
         m_connection->on_native_disconnect = [] { NativeComponent::request_exit(0); };
         m_connection->on_request_server_connection = [](auto const& handle, auto client_id, auto const& site) {
             auto transport = handle.create_transport();
@@ -76,6 +88,7 @@ public:
         m_connection->shutdown();
         // Page finalizers may still refer to PageHost and its compositor host.
         // Keep the connection and plugins alive until the heap is fully retired.
+        Web::Fetch::Fetching::clear_http_memory_cache();
         Web::Bindings::shutdown_main_thread_vm();
         m_connection = nullptr;
         m_image_plugin = nullptr;
@@ -90,8 +103,28 @@ private:
     OwnPtr<Web::Platform::RemoteImageCodecPlugin> m_image_plugin;
 };
 }
-NativeComponent::InitResult create_web_content_service(IPC::TransportHandle handle, Gfx::SystemFontProvider& fonts, bool layout_test_mode)
+NativeComponent::InitResult create_web_content_service(IPC::TransportHandle handle, Gfx::SystemFontProvider& fonts, WebContentLaunchOptions options)
 {
-    return make<WebContentService>(TRY(handle.create_transport()), fonts, layout_test_mode);
+    return make<WebContentService>(TRY(handle.create_transport()), fonts, options);
 }
+ErrorOr<WebContentLaunchOptions> parse_web_content_options(ReadonlySpan<ByteString> arguments)
+{
+    WebContentLaunchOptions options;
+    for (auto const& argument : arguments) {
+        if (argument == "--test-mode"sv) options.test_mode = true;
+        else if (argument == "--headless"sv) options.headless = true;
+        else if (argument == "--expose-internals-object"sv) options.expose_internals = true;
+        else if (argument == "--expose-experimental-interfaces"sv) options.expose_experimental = true;
+        else if (argument == "--enable-http-memory-cache"sv) options.http_memory_cache = true;
+        else if (argument == "--log-all-js-exceptions"sv) options.log_js_exceptions = true;
+        else if (argument == "--collect-garbage-on-every-allocation"sv) options.collect_every_allocation = true;
+        else if (argument == "--disable-scrollbar-painting"sv) options.paint_scrollbars = false;
+        // The native embedding owns this trusted component's address space;
+        // no Linux/macOS process sandbox is installed or claimed.
+        else if (argument == "--disable-sandbox"sv) { }
+        else return Error::from_errno(ENOTSUP);
+    }
+    return options;
+}
+
 }

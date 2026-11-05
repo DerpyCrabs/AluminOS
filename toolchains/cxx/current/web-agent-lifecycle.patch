@@ -1,0 +1,48 @@
+--- a/Libraries/LibWeb/Bindings/Rust/src/indexed_db/internal/storage.rs
++++ b/Libraries/LibWeb/Bindings/Rust/src/indexed_db/internal/storage.rs
+@@ -21,6 +21,8 @@
+ 
+ unsafe extern "C" {
+     fn gc_root_create(cell: *mut c_void) -> *mut c_void;
++    #[cfg(target_os = "aluminos")]
++    fn gc_root_destroy(root: *mut c_void);
+ }
+ 
+ // https://w3c.github.io/IndexedDB/#connection-queues
+@@ -67,6 +69,18 @@
+ thread_local! {
+     // NB: Keeping the root here lets the leak checker see it as reachable.
+     static STORAGE: Cell<Option<(StorageRef, NonNull<c_void>)>> = const { Cell::new(None) };
++}
++
++// The native owner can destroy a VM while retaining its host thread. Release
++// the thread's root before that heap is collected, so the next owner cannot
++// reuse a cell from the retired VM.
++#[cfg(target_os = "aluminos")]
++#[unsafe(no_mangle)]
++pub extern "C" fn aluminos_web_indexed_db_shutdown() {
++    if let Some((_, root)) = STORAGE.take() {
++        // SAFETY: Called on the agent owner before destroying its live heap.
++        unsafe { gc_root_destroy(root.as_ptr()) };
++    }
+ }
+ 
+ /// The storage of the current thread's agent, created on first use.
+--- a/Libraries/LibWeb/Bindings/MainThreadVM.cpp
++++ b/Libraries/LibWeb/Bindings/MainThreadVM.cpp
+@@ -742,6 +742,7 @@
+ 
+ #ifdef AK_OS_ALUMINOS
+ extern "C" size_t aluminos_web_stage_threads_shutdown();
++extern "C" void aluminos_web_indexed_db_shutdown();
+ void shutdown_main_thread_vm()
+ {
+     auto& vm = main_thread_vm();
+@@ -750,6 +751,7 @@
+     VERIFY(!loop.has_rendering_update_in_flight());
+     VERIFY(!loop.has_frame_in_flight());
+     ResourceLoader::shutdown();
++    aluminos_web_indexed_db_shutdown();
+     // Platform deferred invocations retain GC::Roots. Cancel them before the
+     // terminal exhaustive collection invalidates their cells and VM pointers.
+     Core::ThreadEventQueue::current().discard_pending_events();

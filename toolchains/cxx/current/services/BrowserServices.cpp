@@ -55,11 +55,11 @@ WebView::Process::NativeFactory browser_service_factory(Gfx::SystemFontProvider&
         if (type != WebView::ProcessType::WebContent) return Error::from_errno(ENOTSUP);
         // There is one main-thread Web VM per native address space. Reject a
         // second launch instead of racing its global heap and platform plugins.
+        auto web_options = TRY(parse_web_content_options(options.arguments));
         bool expected = false;
         if (!state->web_active.compare_exchange_strong(expected, true)) return Error::from_errno(EBUSY);
-        bool test_mode = options.arguments.contains_slow("--test-mode"sv);
-        return NativeComponent::start([handle = move(handle), &fonts, lease = make<WebLease>(state), test_mode]() mutable -> NativeComponent::InitResult {
-            auto service = TRY(create_web_content_service(move(handle), fonts, test_mode));
+        return NativeComponent::start([handle = move(handle), &fonts, lease = make<WebLease>(state), web_options]() mutable -> NativeComponent::InitResult {
+            auto service = TRY(create_web_content_service(move(handle), fonts, web_options));
             return make<OwnedWebContent>(move(lease), move(service));
         }, 8 * MiB);
     };

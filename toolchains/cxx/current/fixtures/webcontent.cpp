@@ -29,7 +29,12 @@ public:
         if (dedicated) {
 #ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
             Core::ProcessSpawnOptions options;
-            Vector<ByteString> arguments { "--test-mode"sv };
+            Vector<ByteString> unsupported { "--proxy-autoconfig-url=https://example.test/proxy"sv };
+            options.arguments = unsupported;
+            auto unsupported_pair = MUST(IPC::Transport::create_paired());
+            auto unsupported_result = factory(WebView::ProcessType::WebContent, options, move(unsupported_pair.remote_handle));
+            VERIFY(unsupported_result.is_error() && unsupported_result.error().code() == ENOTSUP);
+            Vector<ByteString> arguments { "--test-mode"sv, "--expose-internals-object"sv, "--enable-http-memory-cache"sv };
             options.arguments = arguments;
             m_child = MUST(factory(WebView::ProcessType::WebContent, options, move(pair.remote_handle)));
             auto duplicate = MUST(IPC::Transport::create_paired());
@@ -37,12 +42,12 @@ public:
             VERIFY(rejected.is_error() && rejected.error().code() == EBUSY);
 #else
             m_child = MUST(AluminOS::NativeComponent::start([handle = move(pair.remote_handle), &fonts]() mutable {
-                return AluminOS::create_web_content_service(move(handle), fonts, true);
+                return AluminOS::create_web_content_service(move(handle), fonts, { .test_mode = true });
             }, 8 * MiB));
 #endif
         } else {
             m_child = MUST(AluminOS::NativeComponent::start_on_loop(move(web_owner), [handle = move(pair.remote_handle), &fonts]() mutable {
-                return AluminOS::create_web_content_service(move(handle), fonts, true);
+                return AluminOS::create_web_content_service(move(handle), fonts, { .test_mode = true });
             }));
         }
         m_child->on_exit([this](int status) {
@@ -75,7 +80,11 @@ public:
         history.document_state.origin = URL::Origin::create_opaque();
         auto document_id = ids.allocate();
         send(Messages::WebContentServer::Initialize(Web::PageId { 1 }, {}, root, ids, move(history), document_id, Web::HTML::VisibilityState::Hidden));
-        send(Messages::WebContentServer::RunJavascript(Web::PageId { 1 }, "document.body.innerHTML = '<main id=proof style=position:absolute;left:10px;top:12px;width:80px;height:24px>owned-webcontent</main>'; let r = document.getElementById('proof').getBoundingClientRect(); document.title = r.x === 10 && r.y === 12 && r.width === 80 && r.height === 24 ? 'native-service' : 'bad-layout';"_string));
+        bool expect_internals = false;
+#ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
+        expect_internals = dedicated;
+#endif
+        send(Messages::WebContentServer::RunJavascript(Web::PageId { 1 }, MUST(String::formatted("document.body.innerHTML = '<main id=proof style=position:absolute;left:10px;top:12px;width:80px;height:24px>owned-webcontent</main>'; let r = document.getElementById('proof').getBoundingClientRect(); document.title = r.x === 10 && r.y === 12 && r.width === 80 && r.height === 24 && typeof internals === '{}' ? 'native-service' : 'bad-layout';", expect_internals ? "object"sv : "undefined"sv))));
         send(Messages::WebContentServer::InspectDomTree(Web::PageId { 1 }));
     }
     void shutdown() override
@@ -115,6 +124,6 @@ uint32_t current_webcontent_probe(bool dedicated)
     timeout->stop();
     if (expired || MUST(parent->join(AK::Duration::from_seconds(2))) != 0 || !verified) return 121;
     Core::ThreadEventQueue::current().process();
-    fprintf(stderr, "current-webcontent: upstream-service=verified native-ipc=verified document=created script=executed layout=verified dom=verified eof=owned-shutdown owner=%s\n", dedicated ? "worker" : "embedding");
+    fprintf(stderr, "current-webcontent: upstream-service=verified native-ipc=verified document=created script=executed layout=verified dom=verified options=applied eof=owned-shutdown owner=%s\n", dedicated ? "worker" : "embedding");
     return 0;
 }
