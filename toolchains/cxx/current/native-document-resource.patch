@@ -1,0 +1,35 @@
+--- a/Libraries/LibWeb/HTML/LocalNavigable.cpp
++++ b/Libraries/LibWeb/HTML/LocalNavigable.cpp
+@@ -2159,6 +2159,7 @@
+ // https://html.spec.whatwg.org/multipage/browsing-the-web.html#create-navigation-params-from-a-srcdoc-resource
+ static GC::Ref<NavigationParams> create_navigation_params_from_a_srcdoc_resource(
+     DocumentResource const& document_resource,
++    URL::URL const& resource_url,
+     Optional<URL::Origin> const& origin,
+     Variant<SerializedPolicyContainer, DocumentState::Client> const& history_policy_container_variant,
+     Optional<URL::URL> const& about_base_url,
+@@ -2181,7 +2182,16 @@
+     //    header list: (`Content-Type`, `text/html`)
+     //    body: the UTF-8 encoding of documentResource, as a body
+     auto response = Fetch::Infrastructure::Response::create();
++#ifdef AK_OS_ALUMINOS
++    // Native browser UI may supply trusted embedded HTML at its granted HTTPS
++    // URL. Keep that URL through history/population instead of silently making
++    // it srcdoc. Web srcdoc navigations still retain their inherited origin.
++    VERIFY(resource_url == URL::about_srcdoc() || (resource_url.scheme() == "https"sv && !resource_url.serialized_host().is_empty()));
++    response->url_list().append(resource_url);
++#else
++    (void)resource_url;
+     response->url_list().append(URL::about_srcdoc());
++#endif
+     response->header_list()->append({ "Content-Type"sv, "text/html"sv });
+     auto document_resource_utf8 = MUST(document_resource.get<Utf16String>().utf16_view().to_utf8());
+     response->set_body(Fetch::Infrastructure::byte_sequence_as_response_body(document_resource_utf8.bytes()));
+@@ -2925,6 +2935,7 @@
+         if (document_state.resource.has<Utf16String>()) {
+             wrap_navigation_params(create_navigation_params_from_a_srcdoc_resource(
+                 document_state.resource,
++                entry.url,
+                 document_state.origin,
+                 document_state.history_policy_container,
+                 document_state.about_base_url,

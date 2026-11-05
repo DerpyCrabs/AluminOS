@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "../services/NativeBrowser.h"
 #include "../../../../personality/derp-desktop/ScriptValues.h"
+#include "../../../../personality/derp-desktop/SurfaceDocument.h"
 #include <LibJS/Runtime/Promise.h>
 #include "../services/NativeBrowserViews.h"
 #include "../services/NativeShellDocuments.h"
@@ -90,6 +91,24 @@ void install_network_bindings(JS::Realm& realm, JS::Object& global, u64 view)
     };
     AluminOSShell::install_bindings(realm,global,view,"appProbe"sv,methods);
     network_binding_calls.fetch_add(1);
+}
+AK::Atomic<unsigned> surface_attached { 0 };
+void install_surface_bindings(JS::Realm& realm, JS::Object& global, u64 view)
+{
+    VERIFY(binding_owner->is_current_thread() && view == 45);
+    auto url = URL::Parser::basic_parse("https://example.invalid/desktop-surface.html"sv).value();
+    MUST(shell_documents->bind(view,global,url));
+    static AluminOSShell::Method const methods[] {
+        { "attach"sv, 0, [](u64 id, JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
+            VERIFY(id == 45 && binding_owner->is_current_thread());
+            auto document = shell_documents->document(id);
+            VERIFY(document && AluminOSDerp::source_document(vm,document) == document->id());
+            VERIFY(document->url().serialize() == "https://example.invalid/desktop-surface.html"sv);
+            VERIFY(document->origin().serialize() == "https://example.invalid"sv);
+            surface_attached.fetch_add(1); return JS::js_undefined();
+        } },
+    };
+    AluminOSShell::install_bindings(realm,global,view,"derpSurface"sv,methods);
 }
 constexpr auto page_html = "<!doctype html><title>native-frontend</title><style>html{background:blue}body{margin:0}div{position:absolute;left:40px;top:20px;width:40px;height:40px;background:red}</style><div></div>"sv;
 AK::Atomic<unsigned> frame_capture_releases { 0 }, rejected_capture_releases { 0 };
@@ -245,6 +264,9 @@ uint32_t current_browser_probe()
     binding_owner = os_owner;
     auto bindings = AluminOS::NativeDocumentBindings::create(43, install_probe_bindings);
     auto wrong_bindings = AluminOS::NativeDocumentBindings::create(42, install_probe_bindings);
+    surface_attached.store(0);
+    auto surface_url = URL::Parser::basic_parse("https://example.invalid/desktop-surface.html"sv).value();
+    auto surface_bindings = MUST(AluminOS::NativeDocumentBindings::create_for_url(45,install_surface_bindings,surface_url));
     network_binding_calls.store(0);
     auto application_url = URL::Parser::basic_parse("https://example.invalid/second-native"sv).value();
     VERIFY(AluminOS::NativeDocumentBindings::create_for_url(42,install_network_bindings,URL::about_srcdoc()).is_error());
@@ -565,6 +587,23 @@ uint32_t current_browser_probe()
                 VERIFY(views.close(44,retired));
                 while (!retired->outcome().has_value() && !timeout) Core::EventLoop::current().pump();
                 VERIFY(!timeout && retired->outcome().value() == 0 && survivor.page().is_open());
+            }
+            {
+                auto html = MUST(String::from_utf8(AluminOSDerp::surface_document));
+                VERIFY(views.open_document(45,{96,64},URL::about_srcdoc(),html).is_error());
+                VERIFY(!views.find(45));
+                auto& surface = *MUST(views.open_document(45,{96,64},surface_url,html));
+                bool loaded = false;
+                surface.on_load_finish = [&](auto const&) { loaded = true; };
+                while (!loaded && !timeout) Core::EventLoop::current().pump();
+                VERIFY(!timeout && surface.url() == surface_url && surface_attached.load() == 0);
+                MUST(surface.attach_native_bindings(surface_bindings));
+                while (!surface_attached.load() && !timeout) Core::EventLoop::current().pump();
+                VERIFY(!timeout && surface_attached.load() == 1 && observed.requests.load() == 3);
+                auto retired = AluminOS::NativeRetirement::create(45);
+                VERIFY(views.close(45,retired));
+                while (!retired->outcome().has_value() && !timeout) Core::EventLoop::current().pump();
+                VERIFY(!timeout && retired->outcome().value() == 0);
             }
             RefPtr<WebView::WebContentPage> survivor_page = survivor.page();
             views.clear();

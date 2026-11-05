@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "NativeBrowserViews.h"
+#include <LibWebView/CanonicalTraversable.h>
 namespace AluminOS {
 NativeBrowserViews::~NativeBrowserViews() { clear(); }
 ErrorOr<NativeBrowserView*> NativeBrowserViews::create(u64 id, Web::DevicePixelSize size, bool displayed)
@@ -25,6 +26,20 @@ ErrorOr<NativeBrowserView*> NativeBrowserViews::open_url(u64 id, Web::DevicePixe
     // Start the real navigation directly. An intermediate srcdoc navigation
     // would race it and could incorrectly acquire trusted shell bindings.
     view->load(url);
+    return view;
+}
+ErrorOr<NativeBrowserView*> NativeBrowserViews::open_document(u64 id, Web::DevicePixelSize size, URL::URL const& url, String const& html, RefPtr<NativeFrameCapture> capture)
+{
+    VERIFY(m_owner.is_current_thread());
+    if (url.scheme() != "https"sv || url.serialized_host().is_empty() || html.is_empty() || html.bytes_as_string_view().length() > 8*MiB)
+        return Error::from_errno(EINVAL);
+    if (capture && (capture->view != id || size != Web::DevicePixelSize(capture->width,capture->height)))
+        return Error::from_errno(EINVAL);
+    auto* view = TRY(create(id,size));
+    if (capture) MUST(view->configure_frame(capture.release_nonnull()));
+    // Upstream navigation owns the supplied document resource. This creates a
+    // normal document at the granted URL, without an HTTP fetch or srcdoc hop.
+    view->traversable().navigate(url,Utf16String::from_utf8(html));
     return view;
 }
 NativeBrowserView* NativeBrowserViews::find(u64 id)

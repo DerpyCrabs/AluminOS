@@ -1,4 +1,5 @@
 #include "GuestEntry.h"
+#include "SurfaceDocument.h"
 #include "Feed.h"
 #include <LibURL/URL.h>
 #include <LibURL/Parser.h>
@@ -233,8 +234,8 @@ extern "C" DerpCreateResult aluminos_derp_v1_create(uint64_t runtime,uint64_t vi
     producers.set(view,{Producer::NeverStarted,parsed.value(),runtime});
     auto surface=URL::Parser::basic_parse("/desktop-surface.html"sv,parsed.value());
     VERIFY(surface.has_value());
-    constexpr auto bootstrap = R"HTML(<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="data:,"><title>Derp</title></head><body><div id="root"></div><script>window.derpSurface.attach()</script></body></html>)HTML"sv;
-    auto result=AluminOSShell::open_document(view,width,height,*surface,bootstrap,install_surface,&profile());
+
+    auto result=AluminOSShell::open_document(view,width,height,*surface,AluminOSDerp::surface_document,install_surface,&profile());
     // Only the factory's construction lifetime can prove NeverStarted.
     auto producer=static_cast<Producer>(result.producer_state);
     VERIFY(result.producer_state<=2);

@@ -604,27 +604,27 @@ extern "C" void aluminos_shell_v1_notify(u64 id)
     if (result.is_error()) VERIFY(result.error().code() == ENOENT);
 }
 
-extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(u64 id,u32 width,u32 height,
-    uint8_t const* bytes,size_t length,AluminOSShell::InstallBindings installer,
+static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 height,
+    URL::URL url, Optional<String> html, AluminOSShell::InstallBindings installer,
     AluminOSShell::ViewProfile const* profile,bool displayed)
 {
     aluminos_browser_v1_assert_owner_thread();
     if (!root || root->closed || root->shared->stopping.load()) return {ALUMINOS_BROWSER_ENTRY_STATE,0};
     if (!id || id <= root->last_view || !dimensions(width,height)) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
-    auto url = parse_url(bytes,length);
-    if (url.is_error() || url.value().serialized_host().is_empty()) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
+    if (url.scheme() != "https"sv || url.serialized_host().is_empty()) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
     // Custom application profiles still need explicit storage/network routing.
     // Never substitute the ordinary browser session for one.
     if (profile) return {ALUMINOS_BROWSER_ENTRY_ENGINE,0};
     RefPtr<NativeDocumentBindings> bindings;
-    if (installer) bindings = MUST(NativeDocumentBindings::create_for_url(id,install_shell_document,url.value()));
-    auto authorized_url = url.value();
+    if (installer) bindings = MUST(NativeDocumentBindings::create_for_url(id,install_shell_document,url));
+    auto authorized_url = url;
     RefPtr<NativeFrameCapture> capture;
 #ifdef ALUMINOS_CURRENT_DESKTOP
     if (displayed) capture = capture_frame(id,width,height);
 #endif
-    auto status = post_views([shared = root->shared,id,width,height,displayed,url = url.release_value(),capture = move(capture),bindings = move(bindings)](auto& views) mutable {
-        auto created = views.open_url(id,{width,height},url,move(capture),displayed);
+    auto status = post_views([shared = root->shared,id,width,height,displayed,url = move(url),html = move(html),capture = move(capture),bindings = move(bindings)](auto& views) mutable {
+        auto created = html.has_value() ? views.open_document(id,{width,height},url,html.value(),move(capture))
+            : views.open_url(id,{width,height},url,move(capture),displayed);
         if (created.is_error()) { shared->stopping.store(true); return; }
         auto* view = created.value();
         observe_metadata(shared,*view,id);
@@ -641,6 +641,24 @@ extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(u64 id,u32 
     root->last_view = id;
     root->sizes.set(id,{width,height});
     return {0,1};
+}
+extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(u64 id,u32 width,u32 height,
+    uint8_t const* bytes,size_t length,AluminOSShell::InstallBindings installer,
+    AluminOSShell::ViewProfile const* profile,bool displayed)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    auto url = parse_url(bytes,length);
+    if (url.is_error()) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
+    return open_application_document(id,width,height,url.release_value(),{},installer,profile,displayed);
+}
+AluminosShellOpenResult AluminOSShell::open_document(u64 id,u32 width,u32 height,
+    URL::URL const& url,StringView html,InstallBindings installer,ViewProfile const* profile)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (html.is_empty() || html.length() > 8*MiB || !installer) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
+    auto resource = String::from_utf8(html);
+    if (resource.is_error()) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
+    return open_application_document(id,width,height,url,resource.release_value(),installer,profile,true);
 }
 extern "C" u32 aluminos_shell_v1_open_url(u64 id,u32 width,u32 height,
     uint8_t const* bytes,size_t length,AluminOSShell::InstallBindings installer,AluminOSShell::ViewProfile const* profile)
