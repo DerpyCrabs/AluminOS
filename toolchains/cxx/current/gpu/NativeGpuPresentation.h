@@ -9,8 +9,10 @@
 namespace AluminOS {
 // All methods and consumer callbacks run on the same GPU owner. Admission takes
 // the image reference only on true. A consumer retains it through its last GPU
-// read, then calls release exactly once. stop() retires every accepted image
-// before returning; only terminal shutdown may wait for GPU work.
+// read, then calls release exactly once. stop() removes the consumer bindings;
+// outstanding reads may retire afterward. Their leases retain the backend and
+// suppress notifications to the closed presentation. The device owner drains
+// those leases before destroying its Vulkan device.
 // unbind(context) removes that context from the consumer's scene; already
 // submitted reads may finish later. A rebind cannot revoke their leases.
 class NativeGpuPresentation final : public NativePresentation {
@@ -33,13 +35,13 @@ public:
     void present_with_capture(Web::CompositorContextId, Gfx::IntRect, Gfx::IntRect, i32, double, RefPtr<NativeFrameCapture>) override;
 private:
     struct Lease;
-    void released(Web::CompositorContextId, i32);
+    struct LeaseState;
     NonnullRefPtr<NativeSkiaBackend> m_backend;
     Function<bool(Frame const&)> m_admit;
     Function<void(Web::CompositorContextId)> m_unbind;
     Function<void()> m_stop;
     HashMap<Web::CompositorContextId, HashMap<i32, NonnullRefPtr<Gfx::PaintingSurface>>> m_surfaces;
-    HashMap<Web::CompositorContextId, HashTable<i32>> m_in_flight;
+    NonnullRefPtr<LeaseState> m_leases;
     bool m_stopped { false };
 };
 }

@@ -375,3 +375,12 @@ copied once at the owner boundary; this is not a zero-copy network path.
 `spark-2/run.WRkictik` passed scripted kernel-driver cancellation, rejection and
 overflow tests plus streamed frontend navigation with this adapter. The real
 network/GPU desktop entry still needs to select this service configuration.
+
+Native GPU publications now retain independent lease state after presentation
+shutdown. Closing the presentation detaches its release callback; later GPU
+poll/release cannot access the destroyed presentation or backing-store manager.
+The Vulkan device owner still drains all retained publications before device
+shutdown. `mind/run.60ihYwI4` passed both A2000 cycles, including a regression that
+destroys the presentation/backing stores before polling and releasing its image,
+and the existing GPU pixel/scanout/retirement checks. This qualifies lifetime
+handling, not current-engine desktop deployment or browser frame rate.

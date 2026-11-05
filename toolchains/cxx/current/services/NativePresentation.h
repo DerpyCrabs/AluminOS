@@ -24,8 +24,10 @@ public:
     // retire existing reads asynchronously; their leases remain valid.
     virtual void unbind(Web::CompositorContextId) = 0;
     virtual void present(Web::CompositorContextId, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap_id, double scale) = 0;
-    // Terminal teardown only: stop consumers before returning. No per-frame wait
-    // is required; normal completion calls release_buffer() asynchronously.
+    // Terminal teardown only: detach consumers and callbacks before returning.
+    // An implementation may retain independent leases for outstanding GPU reads;
+    // those leases must not call this presentation after shutdown. The device
+    // owner drains outstanding work before destroying the GPU device.
     virtual void shutdown() = 0;
     virtual void present_with_capture(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale, RefPtr<NativeFrameCapture>) { present(context, content, damage, bitmap, scale); }
 

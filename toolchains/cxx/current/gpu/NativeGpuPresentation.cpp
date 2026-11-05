@@ -1,33 +1,50 @@
 // SPDX-License-Identifier: MIT
 #include "NativeGpuPresentation.h"
+#include <AK/RefCounted.h>
 
 namespace AluminOS {
+struct NativeGpuPresentation::LeaseState final : RefCounted<LeaseState> {
+    LeaseState(NonnullRefPtr<NativeSkiaBackend> value, NativeGpuPresentation& owner)
+        : backend(move(value)), presentation(&owner) { }
+    ~LeaseState() { backend->assert_owner(); VERIFY(in_flight.is_empty()); }
+    void released(Web::CompositorContextId context, i32 bitmap)
+    {
+        backend->assert_owner();
+        auto it = in_flight.find(context);
+        VERIFY(it != in_flight.end() && it->value.remove(bitmap));
+        if (it->value.is_empty()) in_flight.remove(it);
+        if (presentation) presentation->release_buffer(context, bitmap);
+    }
+    NonnullRefPtr<NativeSkiaBackend> backend;
+    NativeGpuPresentation* presentation; // GPU-owner-only; detached at shutdown.
+    HashMap<Web::CompositorContextId, HashTable<i32>> in_flight;
+};
 struct NativeGpuPresentation::Lease {
-    NativeGpuPresentation& presentation;
+    NonnullRefPtr<LeaseState> state;
     Web::CompositorContextId context;
     i32 bitmap;
     aluminos_nvk_published_image producer;
     static VkResult poll(void* pointer)
     {
         auto& lease = *static_cast<Lease*>(pointer);
-        lease.presentation.m_backend->assert_owner();
+        lease.state->backend->assert_owner();
         return lease.producer.poll_ready(lease.producer.owner);
     }
     static void release(void* pointer)
     {
         auto* lease = static_cast<Lease*>(pointer);
-        auto& presentation = lease->presentation;
-        presentation.m_backend->assert_owner();
+        auto state = lease->state;
+        state->backend->assert_owner();
         auto context = lease->context;
         auto bitmap = lease->bitmap;
         // Retire the producer reference before allowing another paint.
         lease->producer.release(lease->producer.owner);
         delete lease;
-        presentation.released(context, bitmap);
+        state->released(context, bitmap);
     }
 };
 NativeGpuPresentation::NativeGpuPresentation(NonnullRefPtr<NativeSkiaBackend> backend, Function<bool(Frame const&)> admit, Function<void(Web::CompositorContextId)> unbind, Function<void()> stop)
-    : m_backend(move(backend)), m_admit(move(admit)), m_unbind(move(unbind)), m_stop(move(stop))
+    : m_backend(move(backend)), m_admit(move(admit)), m_unbind(move(unbind)), m_stop(move(stop)), m_leases(adopt_ref(*new LeaseState(m_backend, *this)))
 {
     m_backend->assert_owner();
     VERIFY(m_admit && m_unbind && m_stop);
@@ -35,7 +52,7 @@ NativeGpuPresentation::NativeGpuPresentation(NonnullRefPtr<NativeSkiaBackend> ba
 NativeGpuPresentation::~NativeGpuPresentation()
 {
     m_backend->assert_owner();
-    VERIFY(m_stopped && m_in_flight.is_empty());
+    VERIFY(m_stopped && !m_leases->presentation);
 }
 void NativeGpuPresentation::allocate(Web::CompositorContextId context, Vector<i32> ids, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&& surfaces)
 {
@@ -78,25 +95,18 @@ void NativeGpuPresentation::present_with_capture(Web::CompositorContextId contex
     VERIFY(buffers != m_surfaces.end());
     auto surface = buffers->value.get(bitmap);
     VERIFY(surface.has_value());
-    if (!m_in_flight.contains(context)) m_in_flight.set(context, {});
-    auto& held = m_in_flight.find(context)->value;
+    if (!m_leases->in_flight.contains(context)) m_leases->in_flight.set(context, {});
+    auto& held = m_leases->in_flight.find(context)->value;
     VERIFY(!held.contains(bitmap));
     auto image = m_backend->publish(**surface);
     VERIFY(image.has_value());
     held.set(bitmap);
-    auto* lease = new Lease { *this, context, bitmap, *image };
+    auto* lease = new Lease { m_leases, context, bitmap, *image };
     image->owner = lease;
     image->poll_ready = Lease::poll;
     image->release = Lease::release;
     if (!m_admit({context, content, damage, bitmap, scale, *image, move(capture)}))
         image->release(image->owner);
-}
-void NativeGpuPresentation::released(Web::CompositorContextId context, i32 bitmap)
-{
-    auto it = m_in_flight.find(context);
-    VERIFY(it != m_in_flight.end() && it->value.remove(bitmap));
-    if (it->value.is_empty()) m_in_flight.remove(it);
-    release_buffer(context, bitmap);
 }
 void NativeGpuPresentation::shutdown()
 {
@@ -104,7 +114,8 @@ void NativeGpuPresentation::shutdown()
     if (m_stopped) return;
     m_stopped = true;
     m_stop();
-    VERIFY(m_in_flight.is_empty());
+    m_leases->presentation = nullptr;
+    set_release_callback({});
     m_surfaces.clear();
     m_admit = nullptr;
     m_unbind = nullptr;

@@ -101,7 +101,7 @@
 +void ConnectionFromPresentation::close_native_presentation()
 +{
 +    if (!m_native_presentation) return;
-+    // Finish external readers while the compositor and its device still live.
++    // Detach consumers; independent GPU leases may retire after this connection.
 +    m_native_presentation->shutdown();
 +    m_native_presentation->set_release_callback({});
 +    m_native_presentation = nullptr;

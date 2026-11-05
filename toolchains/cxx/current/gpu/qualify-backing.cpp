@@ -123,6 +123,42 @@ void presentation_probe(NativeSkiaBackend& backend)
     VERIFY(stopped == 1 && readers.is_empty() && backend.publication_count() == 0 && released == 8 && captures == 8 && capture_releases == 8);
     fprintf(stderr, "current-gpu-presentation: cpu-copy=none lease-retirement=verified blocked-reuse=verified resize-retention=verified rejection=verified unbind-rebind=verified shutdown=verified\n");
 }
+void detached_presentation_probe(NativeSkiaBackend& backend)
+{
+    Optional<aluminos_nvk_published_image> reader;
+    unsigned stopped = 0;
+    {
+        Compositor::BackingStoreManager stores;
+        auto allocation = stores.resize_backing_stores_if_needed({32, 16}, Compositing::WindowResizingInProgress::No, true);
+        VERIFY(allocation.has_value());
+        auto buffers = stores.allocate_backing_stores(*allocation, RefPtr<Gfx::SkiaBackendContext>(backend), true,
+            Compositor::BackingStoreManager::GpuSharing::NativeSurfaces);
+        VERIFY(buffers.has_value());
+        AluminOS::NativeGpuPresentation presentation(backend, [&](auto const& frame) {
+            VERIFY(!reader.has_value()); reader = frame.image; return true;
+        }, [](auto) { }, [&] { ++stopped; });
+        presentation.set_release_callback([](auto, auto) { VERIFY_NOT_REACHED(); });
+        presentation.allocate(Web::CompositorContextId { 8 }, move(buffers->bitmap_ids), move(buffers->native_surfaces));
+        auto target = stores.acquire_render_target({{}, {32, 16}});
+        VERIFY(target.has_value());
+        target->surface.canvas().clear(SK_ColorBLUE);
+        stores.complete_rendering(target->bitmap_id, true);
+        presentation.present(Web::CompositorContextId { 8 }, {0, 0, 32, 16}, {0, 0, 32, 16}, target->bitmap_id, 1.0);
+        presentation.shutdown(); presentation.shutdown();
+        VERIFY(stopped == 1 && backend.publication_count() == 1);
+    } // Presentation, backing stores and their callback have been destroyed.
+    auto deadline = now_ns() + 2000000000;
+    for (;;) {
+        auto status = reader->poll_ready(reader->owner);
+        if (status == VK_SUCCESS) break;
+        VERIFY(status == VK_NOT_READY && now_ns() < deadline);
+        sched_yield();
+    }
+    reader->release(reader->owner);
+    reader.clear();
+    VERIFY(backend.publication_count() == 0);
+    fprintf(stderr, "current-gpu-presentation: detached-owner=destroyed pending-read=retained late-poll=verified late-release=verified closed-callback=suppressed publications=0\n");
+}
 }
 int current_native_backing_probe(NativeSkiaBackend& backend)
 {
@@ -165,5 +201,6 @@ int current_native_backing_probe(NativeSkiaBackend& backend)
     if (!stores.release_buffer(resized->bitmap_id) || backend.publication_count()) return 86;
     fprintf(stderr, "current-backing: gpu-surfaces=2 shared-cpu-images=0 blocked-reuse=verified resize-retention=verified pixels=verified\n");
     presentation_probe(backend);
+    detached_presentation_probe(backend);
     return 0;
 }
