@@ -17,6 +17,10 @@ uint32_t current_graphics_probe();
 #ifdef ALUMINOS_CURRENT_WEB
 extern "C" uint32_t aluminos_current_wasm_probe();
 uint32_t current_ipc_probe();
+uint32_t current_component_probe();
+#endif
+#ifdef ALUMINOS_CURRENT_SERVICES
+uint32_t current_process_probe();
 #endif
 #ifdef ALUMINOS_CURRENT_PAGE
 class NativeSkiaBackend;
@@ -58,6 +62,10 @@ extern "C" uint32_t aluminos_native_entry_v1()
 #ifdef ALUMINOS_CURRENT_WEB
     if (auto error = aluminos_current_wasm_probe()) return error;
     if (auto error = current_ipc_probe()) return error;
+    if (auto error = current_component_probe()) return error;
+#endif
+#ifdef ALUMINOS_CURRENT_SERVICES
+    if (auto error = current_process_probe()) return error;
 #endif
     auto run_js = []() -> uint32_t {
     auto vm = JS::VM::create();

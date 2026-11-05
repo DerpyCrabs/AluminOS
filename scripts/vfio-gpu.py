@@ -708,7 +708,7 @@ def validate_skia_result(serial):
 
 def native_guest_failure(serial):
     for line in serial.splitlines():
-        if line.startswith('VERIFICATION FAILED:') or line == 'AluminOS: TEST FAIL':
+        if line.startswith(('VERIFICATION FAILED:', 'UNEXPECTED ERROR:')) or line == 'AluminOS: TEST FAIL':
             return line
     return None
 

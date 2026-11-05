@@ -55,9 +55,11 @@ def prepare(work):
     tree = work / 'ladybird'
     shutil.copytree(recipe / 'native-runtime', tree / 'Libraries/AluminOSNativeRuntime', dirs_exist_ok=True)
     patches = ('native-runtime.patch', 'platform.patch', 'rust-engine.patch', 'gc-memory.patch', 'gc-lifecycle.patch', 'build-system.patch', 'web-build.patch', 'web-platform.patch', 'wasm-native.patch', 'web-lifecycle.patch', 'anonymous-buffer.patch')
-    patches += ('web-stage-lifecycle.patch', 'compositor-native.patch', 'web-event-shutdown.patch', 'compositor-native-surfaces.patch', 'ipc-native.patch')
+    patches += ('web-stage-lifecycle.patch', 'compositor-native.patch', 'web-event-shutdown.patch', 'compositor-native-surfaces.patch', 'ipc-native.patch', 'webview-native-components.patch')
     apply_patches(work / 'ladybird.tar.gz', tree, [recipe / name for name in patches])
     shutil.copytree(recipe / 'ipc', tree / 'Libraries/LibIPC', dirs_exist_ok=True)
+    for header in (recipe / 'runtime').glob('*.h'):
+        shutil.copy2(header, tree / 'Libraries/AluminOSNativeRuntime' / header.name)
     apply_patches(work / 'skia.tar.gz', work / 'skia', [recipe / 'skia-platform.patch'])
     icu_patch = recipe.parents[2] / "personality/libc/patches/icu-aluminos.patch"
     command = ['patch', '--batch', '--force', '--fuzz=0', '-p1', '-i', str(icu_patch)]

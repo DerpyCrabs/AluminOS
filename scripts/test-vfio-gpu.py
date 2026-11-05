@@ -71,6 +71,8 @@ class AssignmentTests(unittest.TestCase):
         self.assertEqual(v.native_guest_failure('boot\nVERIFICATION FAILED: wrapper at Function.h:145\r\n'),
                          'VERIFICATION FAILED: wrapper at Function.h:145')
         self.assertEqual(v.native_guest_failure('AluminOS: TEST FAIL\n'), 'AluminOS: TEST FAIL')
+        self.assertEqual(v.native_guest_failure('boot\nUNEXPECTED ERROR: Invalid argument (EINVAL) at component.cpp:50\n'),
+                         'UNEXPECTED ERROR: Invalid argument (EINVAL) at component.cpp:50')
         self.assertIsNone(v.native_guest_failure('AluminOS: COMPONENT cycle=1 caught=1\nAluminOS: TEST PASS\n'))
 
 

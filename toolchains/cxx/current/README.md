@@ -40,9 +40,18 @@ condition waits preserve fractional-millisecond deadlines; cross-thread posts
 wake the target owner. The fixture additionally performs 64 roundtrips between
 two live loops, starts a fractional-millisecond timer and joins the worker.
 
-Latest accepted GPU/backing-store/IPC/event-loop run:
-`target/remote-evidence/mind/run.lDyZpkyq/` (invocation
-`run-1793838936411968878-147722`), both complete host cycles successful.
+LibWebView's `ProcessManager` now accepts an embedding-supplied native component
+factory. Components own their service loop and shutdown on their worker; exit
+callbacks run once on the frontend owner and are cancelled with their handle.
+Native children have unique upstream child IDs and no fabricated PIDs. Forceful
+termination remains explicitly unsupported; normal teardown is cooperative.
+The executable fixture verifies actual manager registration/removal, channel
+closure, stop requests, late/cancelled callbacks and initialization failures.
+The embedding still needs to install the real browser service factories.
+
+Latest accepted GPU/backing-store/IPC/component-lifecycle run:
+`target/remote-evidence/mind/run.qRHWJlfQ/` (invocation
+`run-1793840224074610850-148089`), both complete host cycles successful.
 Current page pixel evidence: `target/ladybird-upgrade/current-gpu-page.png`.
 Earlier successes and failures remain in ignored per-invocation evidence;
 `outcome.json`, not an intermediate guest PASS, establishes host acceptance.
