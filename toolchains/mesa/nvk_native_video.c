@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native.h"
+#include "nvk_native_video.h"
 #include "nvk_device.h"
 #include "nvk_entrypoints.h"
 #include "fixtures/h264-red-128.h"
@@ -19,8 +20,9 @@ static VkResult video_memory(struct vk_device_dispatch_table *vk, VkDevice dev,
 }
 
 /* A real Vulkan Video session, with CPU readback only for the pixel oracle. */
-bool aluminos_nvk_video_qualification(VkPhysicalDevice physical,
-   const VkPhysicalDeviceMemoryProperties *heaps)
+static bool video_qualification(VkPhysicalDevice physical,
+   const VkPhysicalDeviceMemoryProperties *heaps,const struct aluminos_skia_context *shared,
+   aluminos_nvk_video_sample sample,void *sample_owner)
 {
    VkVideoDecodeH264ProfileInfoKHR h264={.sType=VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR,
       .stdProfileIdc=STD_VIDEO_H264_PROFILE_IDC_BASELINE,
@@ -60,8 +62,8 @@ bool aluminos_nvk_video_qualification(VkPhysicalDevice physical,
    VkPhysicalDeviceSynchronization2Features sync={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,.synchronization2=VK_TRUE};
    VkDeviceCreateInfo create={.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,.pNext=&sync,.queueCreateInfoCount=2,.pQueueCreateInfos=queues,
       .enabledExtensionCount=4,.ppEnabledExtensionNames=extensions};
-   VkDevice dev=VK_NULL_HANDLE;
-   result=nvk_CreateDevice(physical,&create,NULL,&dev);
+   VkDevice dev=shared?shared->device:VK_NULL_HANDLE;
+   result=shared?VK_SUCCESS:nvk_CreateDevice(physical,&create,NULL,&dev);
    if (result!=VK_SUCCESS) {fprintf(stderr,"NVK video device failed: %d\n",result);return false;}
    struct vk_device_dispatch_table *vk=&nvk_device_from_handle(dev)->vk.dispatch_table;
    VkQueue gr,video;vk->GetDeviceQueue(dev,graphics_family,0,&gr);vk->GetDeviceQueue(dev,video_family,0,&video);
@@ -69,6 +71,7 @@ bool aluminos_nvk_video_qualification(VkPhysicalDevice physical,
    VkVideoSessionParametersKHR parameters=VK_NULL_HANDLE;
    VkDeviceMemory session_memory[16]={0},buffer_memory[2]={0},image_memory=VK_NULL_HANDLE;
    VkBuffer buffers[2]={0};void *maps[2]={0};
+   VkDeviceSize image_allocation_size=0;
    VkImage image=VK_NULL_HANDLE;VkImageView view=VK_NULL_HANDLE;
    VkCommandPool pools[2]={0};VkCommandBuffer cmds[2]={0};VkFence fences[2]={0};
    bool ok=false;
@@ -119,10 +122,11 @@ bool aluminos_nvk_video_qualification(VkPhysicalDevice physical,
    uint32_t sharing[2]={graphics_family,video_family};
    VkImageCreateInfo ic={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.pNext=&profiles,.imageType=VK_IMAGE_TYPE_2D,
       .format=VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,.extent={128,128,1},.mipLevels=1,.arrayLayers=1,.samples=VK_SAMPLE_COUNT_1_BIT,
-      .tiling=VK_IMAGE_TILING_OPTIMAL,.usage=VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR|VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      .tiling=VK_IMAGE_TILING_OPTIMAL,.usage=VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR|VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,
       .sharingMode=VK_SHARING_MODE_CONCURRENT,.queueFamilyIndexCount=2,.pQueueFamilyIndices=sharing};
    CHECK(vk->CreateImage(dev,&ic,NULL,&image));
    VkMemoryRequirements mr;vk->GetImageMemoryRequirements(dev,image,&mr);
+   image_allocation_size=mr.size;
    CHECK(video_memory(vk,dev,heaps,&mr,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,&image_memory));
    CHECK(vk->BindImageMemory(dev,image,image_memory,0));
    VkImageViewCreateInfo vc={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=image,.viewType=VK_IMAGE_VIEW_TYPE_2D,
@@ -181,7 +185,23 @@ bool aluminos_nvk_video_qualification(VkPhysicalDevice physical,
       unsigned expected=i<16384?81:((i-16384)&1)?240:90;
       if (((unsigned char *)maps[1])[i]!=expected) {fprintf(stderr,"NVK video pixel %u actual=%u expected=%u\n",i,((unsigned char *)maps[1])[i],expected);goto finish;}
    }
-   fprintf(stderr,"AluminOS: MESA H264 decode=nvk-nvdec extent=128x128 planes=NV12 bytes=24576 pixels=verified\n");ok=true;
+   if (sample) {
+      CHECK(vk->ResetCommandPool(dev,pools[1],0));
+      CHECK(vk->ResetFences(dev,1,&fences[1]));
+      CHECK(vk->BeginCommandBuffer(cmds[1],&cb));
+      barrier.srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT;barrier.srcAccessMask=VK_ACCESS_2_TRANSFER_READ_BIT;
+      barrier.dstStageMask=VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;barrier.dstAccessMask=VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+      barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+      vk->CmdPipelineBarrier2(cmds[1],&dependency);
+      CHECK(vk->EndCommandBuffer(cmds[1]));
+      CHECK(vk->QueueSubmit(gr,1,&submit,fences[1]));CHECK(vk->WaitForFences(dev,1,&fences[1],VK_TRUE,2000000000ull));
+      VkFormatProperties2 properties={.sType=VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
+      nvk_GetPhysicalDeviceFormatProperties2(physical,ic.format,&properties);
+      struct aluminos_nvk_video_image sampled={image,image_memory,image_allocation_size,ic.format,properties.formatProperties.optimalTilingFeatures,ic.usage};
+      if (!sample(sample_owner,&sampled)) goto finish;
+   }
+   if (!shared) fprintf(stderr,"AluminOS: MESA H264 decode=nvk-nvdec extent=128x128 planes=NV12 bytes=24576 pixels=verified\n");
+   ok=true;
 finish:
    /* Device loss remains terminal in the backend; teardown cannot recycle its backing. */
    if (vk->DeviceWaitIdle(dev)!=VK_SUCCESS) ok=false;
@@ -190,6 +210,18 @@ finish:
    for(unsigned i=0;i<2;i++){if(maps[i])vk->UnmapMemory(dev,buffer_memory[i]);if(buffers[i])vk->DestroyBuffer(dev,buffers[i],NULL);if(buffer_memory[i])vk->FreeMemory(dev,buffer_memory[i],NULL);}
    if(parameters)vk->DestroyVideoSessionParametersKHR(dev,parameters,NULL);if(session)vk->DestroyVideoSessionKHR(dev,session,NULL);
    for(unsigned i=0;i<16;i++)if(session_memory[i])vk->FreeMemory(dev,session_memory[i],NULL);
-   vk->DestroyDevice(dev,NULL);return ok;
+   if (!shared) vk->DestroyDevice(dev,NULL);return ok;
 #undef CHECK
+}
+
+bool aluminos_nvk_video_qualification(VkPhysicalDevice physical,const VkPhysicalDeviceMemoryProperties *heaps)
+{
+   return video_qualification(physical,heaps,NULL,NULL,NULL);
+}
+bool aluminos_nvk_video_sampling_qualification(const struct aluminos_skia_context *context,aluminos_nvk_video_sample sample,void *owner)
+{
+   if (!context || !context->sampler_ycbcr || !sample) return false;
+   VkPhysicalDeviceMemoryProperties2 heaps={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+   nvk_GetPhysicalDeviceMemoryProperties2(context->physical,&heaps);
+   return video_qualification(context->physical,&heaps.memoryProperties,context,sample,owner);
 }

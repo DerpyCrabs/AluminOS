@@ -201,7 +201,11 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         unsafe extern "C" {fn aluminos_skia_qualify(scene:*mut c_void,owner:*mut c_void,
             receive:unsafe extern "C" fn(*mut c_void,*const PublishedGpuImage,u32)->i32)->i32;}
         let mut renderer=SceneRenderer::new(gpu).expect("Skia native Vulkan session");
-        assert_eq!(unsafe {aluminos_skia_qualify(renderer.native.as_ptr(),(&mut renderer as *mut SceneRenderer<'_>).cast(),qualify_gpu_publication)},0,"Skia retained GPU rendering");
+        let result=unsafe {aluminos_skia_qualify(renderer.native.as_ptr(),(&mut renderer as *mut SceneRenderer<'_>).cast(),qualify_gpu_publication)};
+        if result!=0 {
+            crate::cxx_guest::output(alloc::format!("AluminOS: SKIA qualification failed code={result}\nAluminOS: TEST FAIL\n").as_bytes());
+            panic!("Skia retained GPU rendering");
+        }
         drop(renderer);
     }
     qualify_outputs(gpu);

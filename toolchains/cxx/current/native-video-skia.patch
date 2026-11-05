@@ -1,0 +1,45 @@
+--- a/Services/Compositor/SkiaBackendContext.h
++++ b/Services/Compositor/SkiaBackendContext.h
+@@ -64,6 +64,10 @@
+     void check_async_work_completion();
+     size_t resource_cache_bytes() const;
+     virtual GrDirectContext* sk_context() const = 0;
++#ifdef AK_OS_ALUMINOS
++    // Only the matching native device may sample a decoded image lease.
++    virtual void const* native_video_device() const { return nullptr; }
++#endif
+ 
+     virtual MetalContext& metal_context() = 0;
+     virtual VulkanContext const& vulkan_context() = 0;
+--- a/Services/Compositor/VideoFrameSkia.cpp
++++ b/Services/Compositor/VideoFrameSkia.cpp
+@@ -26,7 +26,7 @@
+ 
+ namespace Compositor {
+ 
+-#if !defined(AK_OS_MACOS) && !defined(USE_VULKAN_DMABUF_IMAGES)
++#if !defined(AK_OS_ALUMINOS) && !defined(AK_OS_MACOS) && !defined(USE_VULKAN_DMABUF_IMAGES)
+ sk_sp<SkImage> sk_image_from_video_surface(Media::VideoSurface const&, Media::CodingIndependentCodePoints, Gfx::SkiaBackendContext&)
+ {
+     return nullptr;
+@@ -257,6 +257,12 @@
+ 
+ static sk_sp<SkImage> image_for_video_surface(Media::VideoFrame const& frame, Media::VideoSurface const& surface, Gfx::SkiaBackendContext& skia_backend_context)
+ {
++#ifdef AK_OS_ALUMINOS
++    // Native leases keep one decoded frame immutable, not just its allocation.
++    // A one-second allocation cache would prevent returning those frames to the
++    // decoder pool. Skia's borrowed texture keeps the lease through GPU use.
++    return sk_image_from_video_surface(surface, frame.cicp(), skia_backend_context);
++#else
+     auto sender_id = frame.storage()->sender_id();
+     VideoSurfaceImageKey key { sender_id, surface.id() };
+ 
+@@ -290,6 +296,7 @@
+         cached_image->shown_frame_id = frame.id();
+     }
+     return cached_image->image;
++#endif
+ }
+ 
+ static Gfx::ColorSpace color_space_of(Media::VideoFrame const& frame)

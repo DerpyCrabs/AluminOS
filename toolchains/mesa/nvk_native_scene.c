@@ -131,10 +131,24 @@ VkResult aluminos_nvk_scene_create(void *borrowed, const struct aluminos_nvk_mem
    s->timestamp_period = props.limits.timestampPeriod;
 
    float priority = 1;
-   VkDeviceQueueCreateInfo queue = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-      .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &priority };
+   VkQueueFamilyProperties2 video_families[16];
+   uint32_t family_count = 16, video_family = UINT32_MAX;
+   for (unsigned i=0;i<16;i++) video_families[i]=(VkQueueFamilyProperties2){.sType=VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2};
+   nvk_GetPhysicalDeviceQueueFamilyProperties2(physical,&family_count,video_families);
+   if (family_count>16) {result=VK_ERROR_INITIALIZATION_FAILED;goto fail;}
+   for (uint32_t i=0;i<family_count;i++)
+      if (video_families[i].queueFamilyProperties.queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) video_family=i;
+   VkDeviceQueueCreateInfo queues[2] = {
+      { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &priority },
+      { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = video_family, .queueCount = 1, .pQueuePriorities = &priority }};
+   VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES,.samplerYcbcrConversion=VK_TRUE};
+   VkPhysicalDeviceSynchronization2Features sync={.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,.synchronization2=VK_TRUE,.pNext=&ycbcr};
+   const char *video_extensions[]={VK_KHR_VIDEO_QUEUE_EXTENSION_NAME,VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
+      VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME,VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME};
    VkDeviceCreateInfo device = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-      .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue };
+      .pNext=video_family==UINT32_MAX?(void*)&ycbcr:(void*)&sync,
+      .queueCreateInfoCount = video_family==UINT32_MAX?1:2, .pQueueCreateInfos = queues,
+      .enabledExtensionCount=video_family==UINT32_MAX?0:4,.ppEnabledExtensionNames=video_extensions };
    CHECK(nvk_CreateDevice(physical, &device, NULL, &s->device));
    VK(s)->GetDeviceQueue(s->device, 0, 0, &s->queue);
    struct aluminos_nvk_scanout_info mode;
@@ -494,5 +508,6 @@ VkResult aluminos_nvk_scene_skia_context(struct aluminos_nvk_scene *s, struct al
    struct aluminos_nvk_scanout_info mode;
    if (aluminos_nvk_present_info(s->device,&mode)!=VK_SUCCESS) return VK_ERROR_INITIALIZATION_FAILED;
    out->format=mode.format;
+   out->sampler_ycbcr=VK_TRUE;
    return out->device_proc ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
 }

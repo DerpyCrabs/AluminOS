@@ -6,6 +6,7 @@
 #include <LibGfx/Size.h>
 
 namespace AluminOS {
+struct NativeVulkanVideoImage;
 // An immutable decoded image lease, shared by decoder, IPC and compositor.
 // Destruction may occur on any component owner: implementations must dispatch
 // GPU destruction to their device owner. Never return the image to a decode
@@ -15,6 +16,7 @@ public:
     virtual ~NativeVideoSurface() = default;
     u64 id() const { return m_id; }
     Gfx::IntSize size() const { return m_size; }
+    virtual NativeVulkanVideoImage const* vulkan_image() const { return nullptr; }
 protected:
     NativeVideoSurface(u64 id, Gfx::IntSize size)
         : m_id(id), m_size(size)

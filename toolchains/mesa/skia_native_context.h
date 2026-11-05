@@ -17,6 +17,7 @@ struct aluminos_skia_context {
     PFN_vkGetDeviceProcAddr device_proc;
     uint32_t width,height;
     VkFormat format;
+    VkBool32 sampler_ycbcr;
 };
 VkResult aluminos_nvk_scene_skia_context(struct aluminos_nvk_scene*,struct aluminos_skia_context*);
 struct aluminos_nvk_published_image;

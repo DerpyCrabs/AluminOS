@@ -150,19 +150,21 @@ if(ALUMINOS_CURRENT_SKIA_BUILD)
         message(FATAL_ERROR "Rendering qualification requires --page and an absolute Skia build")
     endif()
     add_library(AluminOSCurrentCompositor STATIC)
+    target_sources(AluminOSCurrentCompositor PRIVATE gpu/NativeVideoFrameSkia.cpp)
     foreach(unit ColorSpaceSkia DisplayListPlayer DisplayListPlayerSkia DisplayListRasterCache
             FontSkia PainterSkia PaintingSurface SkiaBackendContext SkiaUtils VideoFrameSkia ScrollbarController)
         target_sources(AluminOSCurrentCompositor PRIVATE "${LADYBIRD_SOURCE_DIR}/Services/Compositor/${unit}.cpp")
     endforeach()
     target_include_directories(AluminOSCurrentCompositor SYSTEM PRIVATE
-        "${ALUMINOS_CURRENT_DEPS}/skia" "${ALUMINOS_CURRENT_DEPS}/skia/include")
+        "${ALUMINOS_CURRENT_DEPS}/skia" "${ALUMINOS_CURRENT_DEPS}/skia/include"
+        "${ALUMINOS_CURRENT_DEPS}/skia/include/third_party/vulkan")
     target_compile_definitions(AluminOSCurrentCompositor PRIVATE SK_BUILD_FOR_UNIX SK_GANESH SK_VULKAN)
     target_link_libraries(AluminOSCurrentCompositor PUBLIC LibGfx LibCompositing LibMedia
         "${ALUMINOS_CURRENT_SKIA_BUILD}/libskia.a")
     target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/render.cpp)
     target_compile_definitions(AluminOSCurrentJSProbe PRIVATE ALUMINOS_CURRENT_RENDER=1)
     target_link_libraries(AluminOSCurrentJSProbe PRIVATE AluminOSCurrentCompositor)
-    add_library(AluminOSCurrentGPU STATIC gpu/NativeSkiaBackend.cpp gpu/qualify.cpp)
+    add_library(AluminOSCurrentGPU STATIC gpu/NativeSkiaBackend.cpp gpu/qualify.cpp gpu/qualify-video.cpp)
     target_include_directories(AluminOSCurrentGPU PRIVATE gpu "${CMAKE_CURRENT_SOURCE_DIR}/../../mesa")
     target_include_directories(AluminOSCurrentGPU SYSTEM PRIVATE
         "${ALUMINOS_CURRENT_DEPS}/skia" "${ALUMINOS_CURRENT_DEPS}/skia/include"

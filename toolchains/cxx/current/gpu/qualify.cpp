@@ -15,6 +15,7 @@
 #include <ctime>
 #include <sched.h>
 #include <AK/ScopeGuard.h>
+int current_native_video_sampling_probe(NativeSkiaBackend&, aluminos_skia_context const&);
 #ifdef ALUMINOS_CURRENT_GPU_PAGE
 #include "../fixtures/EventLoop.h"
 #include <LibCore/EventLoop.h>
@@ -49,6 +50,7 @@ extern "C" int aluminos_skia_qualify(aluminos_nvk_scene* scene,void* receiver_ow
     auto backend=NativeSkiaBackend::create(native);
     if(!backend)return 3;
     auto allocator=backend->allocator_for_diagnostics();
+    if (auto error=current_native_video_sampling_probe(*backend,native)) return error;
 #ifdef ALUMINOS_CURRENT_BROWSER
     if (auto error = current_native_backing_probe(*backend)) return error;
 #endif

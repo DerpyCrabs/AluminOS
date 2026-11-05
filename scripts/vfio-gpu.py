@@ -707,6 +707,17 @@ def summarize_mesa_motion(serial):
                 measurements={key:stats(values) for key, values in phases.items()})
 
 
+def validate_skia_video_result(serial):
+    marker='AluminOS: SKIA video decode=nvdec sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
+    lines=serial.splitlines()
+    if lines.count(marker)!=1:
+        raise RuntimeError('Missing unique NVDEC to Skia pixel and lease qualification')
+    completed=[i for i,line in enumerate(lines) if line.startswith('AluminOS: SKIA backend=')]
+    if len(completed)!=1 or lines.index(marker)>completed[0]:
+        raise RuntimeError('Video sampling did not precede complete Skia qualification')
+    return True
+
+
 def validate_skia_result(serial):
     marker='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
     current = marker.replace('ganesh-vulkan ', 'ganesh-vulkan version=148 ', 1)
@@ -735,8 +746,10 @@ def validate_current_presentation(serial):
     prefix = ('current-presentation: webcontent-ipc=verified compositor=verified '
               'native-surfaces=retained pixels=verified buffer-release=owner-only shutdown=joined backing=')
     lines = [line for line in serial.splitlines() if line.startswith('current-presentation:')]
-    if sorted(lines) != sorted([prefix+'gpu', prefix+'cpu', prefix+'cpu']):
-        raise RuntimeError('Missing current WebContent GPU presentation or repeated CPU owner lifecycle')
+    # The Mesa/Skia profile runs the real GPU WebContent fixture. Repeated CPU
+    # component lifetimes belong to the separate current-engine Cxx profile.
+    if lines != [prefix+'gpu']:
+        raise RuntimeError('Missing unique current WebContent GPU presentation')
     return True
 
 
@@ -1456,6 +1469,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe, browser_scroll)
         if require_skia:
             outcome['skia_vulkan_verified']=validate_skia_result((directory/'serial.log').read_text())
+            outcome['gpu_video_sampling_verified']=validate_skia_video_result((directory/'serial.log').read_text())
         require_reserved(preflight())
         if native_probe:
             dma_environment()

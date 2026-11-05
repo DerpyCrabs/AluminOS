@@ -61,10 +61,10 @@ class AssignmentTests(unittest.TestCase):
                         [hdmi,dp.replace('400006608','0')],[hdmi,dp.replace('8333471','true')]]:
             with self.assertRaises(RuntimeError):v.validate_display_cadence(lines+records)
 
-    def test_current_presentation_requires_gpu_and_owner_restart(self):
+    def test_current_presentation_requires_unique_gpu_owner_lifecycle(self):
         prefix = ('current-presentation: webcontent-ipc=verified compositor=verified '
                   'native-surfaces=retained pixels=verified buffer-release=owner-only shutdown=joined backing=')
-        good = '\n'.join([prefix+'gpu', prefix+'cpu', prefix+'cpu'])
+        good = prefix+'gpu'
         self.assertTrue(v.validate_current_presentation(good))
         for bad in ('', good.replace(prefix+'gpu', ''), good+'\n'+prefix+'gpu',
                     good.replace('backing=gpu', 'backing=cpu'), good.replace('pixels=verified', 'pixels=skipped')):
@@ -84,6 +84,15 @@ class AssignmentTests(unittest.TestCase):
         qmp.call.side_effect = RuntimeError('unmapped address')
         v.capture_failure_stacks(qmp, state)
         self.assertEqual(state['stack-rbp'], {'error': 'unmapped address'})
+
+    def test_video_sampling_requires_pixels_lease_and_finished_skia(self):
+        marker='AluminOS: SKIA video decode=nvdec sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
+        finished='AluminOS: SKIA backend=ganesh-vulkan'
+        self.assertTrue(v.validate_skia_video_result(marker+'\n'+finished))
+        for bad in (finished,marker,marker+'\n'+marker+'\n'+finished,
+                    finished+'\n'+marker,marker.replace('upload=0','upload=1')+'\n'+finished,
+                    marker.replace('lease=released','lease=pending')+'\n'+finished):
+            with self.assertRaises(RuntimeError): v.validate_skia_video_result(bad)
 
     def test_skia_requires_unique_render_and_reclamation_receipt(self):
         good='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
@@ -158,7 +167,8 @@ class AssignmentTests(unittest.TestCase):
     def test_skia_gate_controls_cycle_outcome(self):
         parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests';parent.mkdir(parents=True,exist_ok=True)
         marker='AluminOS: SKIA backend=ganesh-vulkan pixels=36864 verified=1 allocator-live=0 readback=final-scanout imports=1 frames=3 uploads=0 releases=2 scene=retained producer=painting-surface pool=bounded-reuse-resize'
-        for text,accepted in [('',False),(marker,True)]:
+        video='AluminOS: SKIA video decode=nvdec sample=nv12-same-device pixels=16384 verified=1 upload=0 lease=released'
+        for text,accepted in [('',False),(marker,False),(video+'\n'+marker,True)]:
             out=Path(tempfile.mkdtemp(dir=parent));(out/'serial.log').write_text(text)
             with patch.object(v,'vm'),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
                 if accepted:v.run_cycle(out,180,native_probe='mesa',require_skia=True)
@@ -166,7 +176,7 @@ class AssignmentTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):v.run_cycle(out,180,native_probe='mesa',require_skia=True)
             result=json.loads((out/'outcome.json').read_text())
             self.assertEqual(result['success'],accepted)
-            self.assertEqual(result.get('skia_vulkan_verified',False),accepted)
+            self.assertEqual(result.get('gpu_video_sampling_verified',False),accepted)
 
     def test_observation_motion_repeats_and_returns_to_origin(self):
         import sys

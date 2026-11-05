@@ -45,8 +45,9 @@ struct NativeSkiaBackend::Publication {
     }
 };
 
-NativeSkiaBackend::NativeSkiaBackend(sk_sp<AluminOSSkiaAllocator> allocator, sk_sp<GrDirectContext> context)
+NativeSkiaBackend::NativeSkiaBackend(sk_sp<AluminOSSkiaAllocator> allocator, sk_sp<GrDirectContext> context, VkDevice video_device)
     : m_owner(pthread_self())
+    , m_video_device(video_device)
     , m_allocator(std::move(allocator))
     , m_context(std::move(context))
 {
@@ -85,6 +86,11 @@ RefPtr<NativeSkiaBackend> NativeSkiaBackend::create(aluminos_skia_context const&
     backend.fQueue = native.queue;
     backend.fGraphicsQueueIndex = 0;
     backend.fMaxAPIVersion = VK_API_VERSION_1_1;
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES };
+    ycbcr.samplerYcbcrConversion = native.sampler_ycbcr;
+    VkPhysicalDeviceFeatures2 features { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+    features.pNext = &ycbcr;
+    backend.fDeviceFeatures2 = &features;
     backend.fMemoryAllocator = allocator;
     backend.fGetProc = [native](char const* name, VkInstance instance, VkDevice device) {
         return device ? native.device_proc(device, name) : native.instance_proc(instance, name);
@@ -93,7 +99,7 @@ RefPtr<NativeSkiaBackend> NativeSkiaBackend::create(aluminos_skia_context const&
     if (!context)
         return nullptr;
     context->setResourceCacheLimit(256 * 1024 * 1024);
-    return adopt_ref(*new NativeSkiaBackend(std::move(allocator), std::move(context)));
+    return adopt_ref(*new NativeSkiaBackend(std::move(allocator), std::move(context), native.sampler_ycbcr ? native.device : VK_NULL_HANDLE));
 }
 
 Optional<aluminos_nvk_published_image> NativeSkiaBackend::publish(NonnullRefPtr<Gfx::PaintingSurface> surface)

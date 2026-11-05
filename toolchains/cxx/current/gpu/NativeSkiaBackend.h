@@ -20,6 +20,7 @@ public:
     void assert_owner() const;
     Gfx::MetalContext& metal_context() override;
     Gfx::VulkanContext const& vulkan_context() override;
+    void const* native_video_device() const override { return m_video_device; }
     // Producer excludes writes until release. The returned owner belongs to the
     // caller until native scene import succeeds; errors must release it here.
     Optional<aluminos_nvk_published_image> publish(NonnullRefPtr<Gfx::PaintingSurface>);
@@ -29,7 +30,8 @@ private:
     struct Publication;
     pthread_t m_owner;
     size_t m_publications { 0 };
-    NativeSkiaBackend(sk_sp<AluminOSSkiaAllocator>,sk_sp<GrDirectContext>);
+    NativeSkiaBackend(sk_sp<AluminOSSkiaAllocator>,sk_sp<GrDirectContext>,VkDevice);
+    VkDevice m_video_device;
     sk_sp<AluminOSSkiaAllocator> m_allocator;
     sk_sp<GrDirectContext> m_context;
 };
