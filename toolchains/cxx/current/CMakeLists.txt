@@ -71,7 +71,7 @@ endforeach()
 
 add_library(AluminOSCurrentJSProbe STATIC fixtures/engine.cpp fixtures/EventLoop.cpp)
 if(ALUMINOS_CURRENT_WEB)
-    target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/ipc.cpp fixtures/component.cpp)
+    target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/ipc.cpp fixtures/component.cpp fixtures/loader.cpp)
     target_link_libraries(AluminOSCurrentJSProbe PRIVATE LibWeb)
     target_compile_definitions(AluminOSCurrentJSProbe PRIVATE ALUMINOS_CURRENT_WEB=1)
 else()
@@ -183,6 +183,14 @@ if(ALUMINOS_CURRENT_BROWSER)
     target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/process.cpp)
     target_compile_definitions(AluminOSCurrentJSProbe PRIVATE ALUMINOS_CURRENT_SERVICES=1)
     target_link_libraries(AluminOSCurrentJSProbe PRIVATE LibWebView)
+    # The same service fixtures can run in a short Cxx VM without initializing
+    # the GPU or repeating the immutable-scene benchmark.
+    add_library(AluminOSCurrentServiceProbe STATIC fixtures/engine.cpp fixtures/EventLoop.cpp
+        fixtures/graphics.cpp fixtures/ipc.cpp fixtures/component.cpp fixtures/process.cpp fixtures/loader.cpp)
+    target_compile_definitions(AluminOSCurrentServiceProbe PRIVATE
+        ALUMINOS_CURRENT_GRAPHICS=1 ALUMINOS_CURRENT_WEB=1 ALUMINOS_CURRENT_SERVICES=1)
+    target_link_libraries(AluminOSCurrentServiceProbe PRIVATE
+        AluminOSNativeEventLoop LibWebView LibWeb LibGfx LibURL PNG::PNG)
     add_library(AluminOSCurrentWebContent STATIC)
     foreach(unit ConnectionFromClient ConsoleGlobalEnvironmentExtensions DevToolsConsoleClient
             DevToolsDebugger DevToolsIndexedDB PageClient PageHost TestConnection

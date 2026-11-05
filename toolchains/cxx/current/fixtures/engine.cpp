@@ -18,6 +18,7 @@ uint32_t current_graphics_probe();
 extern "C" uint32_t aluminos_current_wasm_probe();
 uint32_t current_ipc_probe();
 uint32_t current_component_probe();
+uint32_t current_loader_probe();
 #endif
 #ifdef ALUMINOS_CURRENT_SERVICES
 uint32_t current_process_probe();
@@ -63,6 +64,8 @@ extern "C" uint32_t aluminos_native_entry_v1()
     if (auto error = aluminos_current_wasm_probe()) return error;
     if (auto error = current_ipc_probe()) return error;
     if (auto error = current_component_probe()) return error;
+    for (unsigned lifetime = 0; lifetime < 2; ++lifetime)
+        if (auto error = current_loader_probe()) return error;
 #endif
 #ifdef ALUMINOS_CURRENT_SERVICES
     if (auto error = current_process_probe()) return error;

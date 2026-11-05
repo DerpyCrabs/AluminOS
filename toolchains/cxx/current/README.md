@@ -60,6 +60,13 @@ Current page pixel evidence: `target/ladybird-upgrade/current-gpu-page.png`.
 Earlier successes and failures remain in ignored per-invocation evidence;
 `outcome.json`, not an intermediate guest PASS, establishes host acceptance.
 
+Native VM teardown cancels outstanding ResourceLoader requests and closes their
+clients after retiring DNS/WebSocket callbacks. Handles retained by a consumer
+can outlive the VM without retaining GC roots. Two consecutive VM lifetimes,
+including a direct RequestClient request, pass in the service fixture:
+`target/remote-evidence/spark-2/run.3Q2ZMJmF/` (invocation
+`run-1793842212109610513-596043`), final host outcome successful; guest phase 13.2 s.
+
 ## Build and qualify
 
 Build only on Spark 2. Use the isolated native mlibc/libc++ SDK under
@@ -89,6 +96,12 @@ with `ALUMINOS_MESA_BUILD=1 ALUMINOS_SKIA_BUILD=1`, in the normal
 that build's frozen FAT to Mind and run it using `ALUMINOS_VFIO_ESP`,
 `ALUMINOS_SKIA_BUILD=1` and `scripts/remote.sh run --target x86_64 --case mesa-nvidia`.
 The GPU-page package deliberately fails in a CPU-only invocation.
+For IPC/component/network lifecycle changes, build the same configured tree with
+`--target AluminOSCurrentServiceProbe` and package with `--probe services` into a
+new output directory. Use that manifest with `scripts/remote.sh run --runner
+spark-2 --target x86_64 --case cxx --timeout 30`. This short CPU-only guest runs the
+actual service fixtures without initializing A2000; it does not verify display
+or replace the GPU qualification after graphics changes.
 
 The freezer verifies every archive against the manifest. Rust dependencies use
 one native feature graph and local-exec TLS. Native anonymous buffers have owned,

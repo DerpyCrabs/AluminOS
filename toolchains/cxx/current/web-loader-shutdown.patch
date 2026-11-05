@@ -1,0 +1,171 @@
+--- a/Libraries/LibRequests/Request.h
++++ b/Libraries/LibRequests/Request.h
+@@ -95,6 +95,11 @@
+     int fd() const { return m_fd; }
+     ByteString const& http_version() const { return m_http_version; }
+     bool stop();
++#ifdef AK_OS_ALUMINOS
++    // Terminal owner teardown, outside request callbacks. Release captures now,
++    // even when a consumer keeps the cancelled request alive beyond its VM.
++    void stop_for_owner_shutdown();
++#endif
+     void set_body_delivery_paused(bool);
+     void resume_body_delivery();
+     void resume_body_delivery_up_to(size_t);
+--- a/Libraries/LibRequests/Request.cpp
++++ b/Libraries/LibRequests/Request.cpp
+@@ -88,6 +88,22 @@
+ 
+     return had_active_request;
+ }
++
++#ifdef AK_OS_ALUMINOS
++void Request::stop_for_owner_shutdown()
++{
++    stop();
++    on_headers_received = nullptr;
++    on_finish = nullptr;
++    on_requires_network = nullptr;
++    m_internal_buffered_data = nullptr;
++    m_internal_stream_data = nullptr;
++    m_write_notifier = nullptr;
++    if (m_fd != -1 && !m_fd_is_owned_by_read_stream)
++        (void)Core::System::close(m_fd);
++    m_fd = -1;
++}
++#endif
+ 
+ void Request::set_body_delivery_paused(bool paused)
+ {
+--- a/Libraries/LibRequests/RequestClient.h
++++ b/Libraries/LibRequests/RequestClient.h
+@@ -49,6 +49,10 @@
+     // For a client whose ID the process that connected it already knows, so that no round trip is needed.
+     RequestClient(NonnullOwnPtr<IPC::Transport>, int client_id);
+     virtual ~RequestClient() override;
++#ifdef AK_OS_ALUMINOS
++    // Terminal owner teardown outside response callbacks, before the owner's VM.
++    void shutdown_for_owner();
++#endif
+ 
+     // Best-effort index into the resolved address pool.
+     RefPtr<Request> start_request(ByteString const& method, URL::URL const&, Optional<HTTP::HeaderList const&> request_headers = {}, ReadonlyBytes request_body = {}, HTTP::CacheMode = HTTP::CacheMode::Default, HTTP::Cookie::IncludeCredentials = HTTP::Cookie::IncludeCredentials::Yes, TransferLease = TransferLease::No, Optional<u32> address_selection_hint = {}, CacheMissNotification = CacheMissNotification::No, u64 originating_page_id = 0, Optional<HTTP::NetworkIsolationKey> = {});
+--- a/Libraries/LibRequests/RequestClient.cpp
++++ b/Libraries/LibRequests/RequestClient.cpp
+@@ -47,6 +47,33 @@
+ }
+ 
+ RequestClient::~RequestClient() = default;
++
++#ifdef AK_OS_ALUMINOS
++void RequestClient::shutdown_for_owner()
++{
++    on_request_server_died = nullptr;
++    auto requests = move(m_requests);
++    for (auto& entry : requests) {
++        if (entry.value)
++            entry.value->stop_for_owner_shutdown();
++    }
++    m_host_lookups.clear();
++    auto websockets = move(m_websockets);
++    for (auto& entry : websockets) {
++        auto& socket = *entry.value;
++        socket.on_open = nullptr;
++        socket.on_message = nullptr;
++        socket.on_error = nullptr;
++        socket.on_close = nullptr;
++        socket.on_ready_state_change = nullptr;
++        socket.detach_from_client({});
++        socket.set_ready_state(WebSocket::ReadyState::Closed);
++    }
++    // ConnectionBase::shutdown invokes die(). Retire every callback first so
++    // terminal cancellation cannot deliver EOF events into the retiring VM.
++    shutdown();
++}
++#endif
+ 
+ void RequestClient::die()
+ {
+--- a/Libraries/LibWeb/Loader/ResourceLoader.h
++++ b/Libraries/LibWeb/Loader/ResourceLoader.h
+@@ -32,6 +32,10 @@
+ public:
+     static void initialize(GC::Heap&);
+     static bool is_initialized();
++#ifdef AK_OS_ALUMINOS
++    // After page producers stop, before their heap is destroyed; owner thread only.
++    static void shutdown();
++#endif
+     static ResourceLoader& the();
+ 
+     static void set_proxy_autoconfig_url(URL::URL);
+--- a/Libraries/LibWeb/Loader/ResourceLoader.cpp
++++ b/Libraries/LibWeb/Loader/ResourceLoader.cpp
+@@ -59,6 +59,33 @@
+ {
+     resource_loader() = adopt_ref(*new ResourceLoader(heap));
+ }
++
++#ifdef AK_OS_ALUMINOS
++void ResourceLoader::shutdown()
++{
++    if (!resource_loader())
++        return;
++    auto loader = resource_loader().release_nonnull();
++    // stop() removes itself from the active set. Retain a snapshot, so neither
++    // iterator invalidation nor a consumer retaining its handle delays teardown.
++    Vector<NonnullRefPtr<Requests::Request>> requests;
++    for (auto const& request : loader->m_active_requests)
++        requests.append(request);
++    for (auto const& request : requests)
++        request->stop_for_owner_shutdown();
++    loader->m_active_requests.clear();
++    auto close_client = [](RefPtr<Requests::RequestClient>& client) {
++        if (!client)
++            return;
++        client->shutdown_for_owner();
++        client = nullptr;
++    };
++    close_client(loader->m_request_client);
++    for (auto& entry : loader->m_site_request_clients)
++        close_client(entry.value);
++    loader->m_site_request_clients.clear();
++}
++#endif
+ 
+ bool ResourceLoader::is_initialized()
+ {
+--- a/Libraries/LibWeb/Platform/EventLoopPlugin.cpp
++++ b/Libraries/LibWeb/Platform/EventLoopPlugin.cpp
+@@ -24,7 +24,13 @@
+     s_the = &plugin;
+ }
+ 
+-EventLoopPlugin::~EventLoopPlugin() = default;
++EventLoopPlugin::~EventLoopPlugin()
++{
++#ifdef AK_OS_ALUMINOS
++    if (s_the == this)
++        s_the = nullptr;
++#endif
++}
+ 
+ void EventLoopPlugin::spin_until(GC::Root<GC::Function<bool()>> goal_condition)
+ {
+--- a/Libraries/LibWeb/Platform/FontPlugin.cpp
++++ b/Libraries/LibWeb/Platform/FontPlugin.cpp
+@@ -54,7 +54,13 @@
+         m_symbol_font_names = { "Noto Emoji"_fly_string };
+ }
+ 
+-FontPlugin::~FontPlugin() = default;
++FontPlugin::~FontPlugin()
++{
++#ifdef AK_OS_ALUMINOS
++    if (s_the == this)
++        s_the = nullptr;
++#endif
++}
+ 
+ RefPtr<Gfx::Font> FontPlugin::default_font(float point_size, Optional<Gfx::FontVariationSettings> const& font_variation_settings, Optional<Gfx::ShapeFeatures> const& shape_features)
+ {

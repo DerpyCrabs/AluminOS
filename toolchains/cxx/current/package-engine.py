@@ -24,6 +24,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('build', 'sdk', 'entry', 'bridge', 'output'):
         p.add_argument('--'+name, type=Path, required=True)
+    p.add_argument("--probe", choices=("full", "services"), default="full")
     a = p.parse_args()
     build, sdk, entry, bridge, output = (getattr(a, n).resolve() for n in ('build','sdk','entry','bridge','output'))
     output.mkdir(parents=True, exist_ok=False)
@@ -47,11 +48,12 @@ def main():
     run('glue', [llvm/'clang++','-I'+str(ROOT/'personality/libc/include'),'-I'+str(proof.parent/'include'),*options,
         '-c',ROOT/'personality/libc/sysdeps/aluminos/glue.cpp','-o',obj],entry/'build/x86_64-libc')
     run('archive', [llvm/'llvm-ar','rDs',libc,obj])
-    archives = [build/'libAluminOSCurrentJSProbe.a', build/'libAluminOSNativeEventLoop.a', build/'AK/liblagom-ak.a']
+    probe_archive = 'libAluminOSCurrentJSProbe.a' if a.probe == 'full' else 'libAluminOSCurrentServiceProbe.a'
+    archives = [build/probe_archive, build/'libAluminOSNativeEventLoop.a', build/'AK/liblagom-ak.a']
     skia = [line.split('=', 1)[1] for line in (build/'CMakeCache.txt').read_text().splitlines()
             if line.startswith('ALUMINOS_CURRENT_SKIA_BUILD:')]
     if len(skia) > 1: raise ValueError('Ambiguous Skia configuration')
-    if skia and skia[0]:
+    if a.probe == "full" and skia and skia[0]:
         if not Path(skia[0]).is_absolute(): raise ValueError('Skia build must be absolute')
         archives += [build/'libAluminOSCurrentGPU.a', build/'libAluminOSCurrentCompositor.a', Path(skia[0])/'libskia.a']
     archives += sorted(build.glob('Libraries/*/liblagom-*.a'))

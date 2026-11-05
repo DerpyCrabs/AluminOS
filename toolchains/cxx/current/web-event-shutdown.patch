@@ -40,20 +40,22 @@
      MutexLocker locker(m_private->mutex);
 --- a/Libraries/LibWeb/Bindings/MainThreadVM.cpp
 +++ b/Libraries/LibWeb/Bindings/MainThreadVM.cpp
-@@ -31,6 +31,9 @@
+@@ -31,6 +31,10 @@
  #include <LibWeb/Bindings/HostDefined.h>
  #include <LibWeb/Bindings/Intrinsics.h>
  #include <LibWeb/Bindings/MainThreadVM.h>
 +#ifdef AK_OS_ALUMINOS
 +#    include <LibCore/ThreadEventQueue.h>
++#    include <LibWeb/Loader/ResourceLoader.h>
 +#endif
  #include <LibWeb/Bindings/MutationRecord.h>
  #include <LibWeb/Bindings/PlatformObject.h>
  #include <LibWeb/Bindings/PrincipalHostDefined.h>
-@@ -739,11 +742,15 @@
+@@ -739,11 +743,16 @@
      auto& loop = HTML::main_thread_event_loop();
      VERIFY(!loop.has_rendering_update_in_flight());
      VERIFY(!loop.has_frame_in_flight());
++    ResourceLoader::shutdown();
 +    // Platform deferred invocations retain GC::Roots. Cancel them before the
 +    // terminal exhaustive collection invalidates their cells and VM pointers.
 +    Core::ThreadEventQueue::current().discard_pending_events();
