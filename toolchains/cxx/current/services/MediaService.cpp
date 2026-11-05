@@ -2,6 +2,7 @@
 #include "MediaService.h"
 #include "../gpu/NativeVideoDecoder.h"
 #include <LibMedia/DecoderRegistrations.h>
+#include <LibMedia/PlaybackManager.h>
 #include <MediaServer/ConnectionFromClient.h>
 #include <pthread.h>
 
@@ -20,10 +21,14 @@ public:
     explicit MediaService(NonnullOwnPtr<IPC::Transport> transport)
     {
         MediaServer::ConnectionFromClient::start_native_service([exit = NativeComponent::exit_handler()] { exit(0); });
+        Media::PlaybackManager::set_native_source_executor([](Function<void()> job) {
+            MediaServer::ConnectionFromClient::submit_native_job(move(job));
+        });
         m_connection = MediaServer::ConnectionFromClient::construct(move(transport), MediaServer::ConnectionFromClient::Role::Controller);
     }
     void shutdown() override
     {
+        Media::PlaybackManager::set_native_source_executor({});
         MediaServer::ConnectionFromClient::stop_native_service();
         m_connection = nullptr;
     }

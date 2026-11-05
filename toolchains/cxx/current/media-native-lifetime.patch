@@ -1,0 +1,221 @@
+--- a/Libraries/LibMedia/PlaybackManager.cpp
++++ b/Libraries/LibMedia/PlaybackManager.cpp
+@@ -26,12 +26,23 @@
+ #include "PlaybackManager.h"
+ 
+ namespace Media {
++#ifdef AK_OS_ALUMINOS
++static thread_local Function<void(Function<void()>)> s_native_source_executor;
++void PlaybackManager::set_native_source_executor(Function<void(Function<void()>)> executor)
++{
++    s_native_source_executor = move(executor);
++}
++#endif
+ 
+ namespace {
+ 
+ HashMap<VideoSinkHandle, PlaybackManager*>& video_sink_registrations()
+ {
++#ifdef AK_OS_ALUMINOS
++    static thread_local NeverDestroyed<HashMap<VideoSinkHandle, PlaybackManager*>> registrations;
++#else
+     static NeverDestroyed<HashMap<VideoSinkHandle, PlaybackManager*>> registrations;
++#endif
+     return *registrations;
+ }
+ 
+@@ -211,7 +222,7 @@
+     auto promise = AddMediaSourcePromise::construct();
+ 
+     // The promise's reference count is not atomic, so it must only be moved to and from the thread.
+-    auto thread = Threading::Thread::construct("InitMediaSource"sv, [self = move(self), stream, &main_thread_event_loop, promise = promise] mutable -> intptr_t {
++    auto initialize = [self = move(self), stream, &main_thread_event_loop, promise = promise] mutable -> intptr_t {
+         auto demuxer_or_error = create_demuxer(stream);
+         if (demuxer_or_error.is_error()) {
+             reject_media_source(move(self), move(promise), main_thread_event_loop, demuxer_or_error.release_error());
+@@ -222,9 +233,15 @@
+         if (maybe_error.is_error())
+             reject_media_source(move(self), move(promise), main_thread_event_loop, maybe_error.release_error());
+         return 0;
+-    });
++    };
++#ifdef AK_OS_ALUMINOS
++    VERIFY(s_native_source_executor);
++    s_native_source_executor([initialize = move(initialize)] mutable { (void)initialize(); });
++#else
++    auto thread = Threading::Thread::construct("InitMediaSource"sv, move(initialize));
+     thread->start();
+     thread->detach();
++#endif
+     return promise;
+ }
+ 
+@@ -235,14 +252,20 @@
+     auto promise = AddMediaSourcePromise::construct();
+ 
+     // The promise's reference count is not atomic, so it must only be moved to and from the thread.
+-    auto thread = Threading::Thread::construct("InitMediaSource"sv, [self = move(self), demuxer, &main_thread_event_loop, promise = promise] mutable -> intptr_t {
++    auto initialize = [self = move(self), demuxer, &main_thread_event_loop, promise = promise] mutable -> intptr_t {
+         auto maybe_error = prepare_playback_from_demuxer(self, demuxer, main_thread_event_loop, promise);
+         if (maybe_error.is_error())
+             reject_media_source(move(self), move(promise), main_thread_event_loop, maybe_error.release_error());
+         return 0;
+-    });
++    };
++#ifdef AK_OS_ALUMINOS
++    VERIFY(s_native_source_executor);
++    s_native_source_executor([initialize = move(initialize)] mutable { (void)initialize(); });
++#else
++    auto thread = Threading::Thread::construct("InitMediaSource"sv, move(initialize));
+     thread->start();
+     thread->detach();
++#endif
+     return promise;
+ }
+ 
+--- a/Libraries/LibMedia/PlaybackManager.h
++++ b/Libraries/LibMedia/PlaybackManager.h
+@@ -50,6 +50,9 @@
+ #undef __MAKE_PLAYBACK_STATE_HANDLER_FRIEND
+ 
+ public:
++#ifdef AK_OS_ALUMINOS
++    static void set_native_source_executor(Function<void(Function<void()>)>);
++#endif
+     AK_ALLOC_WITH_KMALLOC;
+ 
+     static constexpr size_t EXPECTED_VIDEO_TRACK_COUNT = 1;
+--- a/Libraries/LibMedia/Producers/DecodedAudioProducer.cpp
++++ b/Libraries/LibMedia/Producers/DecodedAudioProducer.cpp
+@@ -38,8 +38,13 @@
+         thread_data->release_decoder();
+         return 0;
+     }));
++#ifdef AK_OS_ALUMINOS
++    producer->m_native_thread = thread;
++#endif
+     thread->start();
++#ifndef AK_OS_ALUMINOS
+     thread->detach();
++#endif
+ 
+     return producer;
+ }
+@@ -52,6 +57,9 @@
+ DecodedAudioProducer::~DecodedAudioProducer()
+ {
+     m_thread_data->exit();
++#ifdef AK_OS_ALUMINOS
++    if (m_native_thread) VERIFY(!m_native_thread->join().is_error());
++#endif
+ }
+ 
+ void DecodedAudioProducer::set_error_handler(ErrorHandler&& handler)
+--- a/Libraries/LibMedia/Producers/DecodedAudioProducer.h
++++ b/Libraries/LibMedia/Producers/DecodedAudioProducer.h
+@@ -5,6 +5,9 @@
+  */
+ 
+ #pragma once
++#ifdef AK_OS_ALUMINOS
++#    include <LibThreading/Thread.h>
++#endif
+ 
+ #include <AK/ConditionVariable.h>
+ #include <AK/Mutex.h>
+@@ -178,6 +181,9 @@
+     };
+ 
+     NonnullRefPtr<ThreadData> m_thread_data;
++#ifdef AK_OS_ALUMINOS
++    RefPtr<Threading::Thread> m_native_thread;
++#endif
+ };
+ 
+ }
+--- a/Libraries/LibMedia/Producers/DecodedVideoProducer.cpp
++++ b/Libraries/LibMedia/Producers/DecodedVideoProducer.cpp
+@@ -35,8 +35,13 @@
+         thread_data->release_decoder();
+         return 0;
+     }));
++#ifdef AK_OS_ALUMINOS
++    producer->m_native_thread = thread;
++#endif
+     thread->start();
++#ifndef AK_OS_ALUMINOS
+     thread->detach();
++#endif
+ 
+     return producer;
+ }
+@@ -49,6 +54,9 @@
+ DecodedVideoProducer::~DecodedVideoProducer()
+ {
+     m_thread_data->exit();
++#ifdef AK_OS_ALUMINOS
++    if (m_native_thread) VERIFY(!m_native_thread->join().is_error());
++#endif
+ }
+ 
+ void DecodedVideoProducer::set_error_handler(ErrorHandler&& handler)
+--- a/Libraries/LibMedia/Producers/DecodedVideoProducer.h
++++ b/Libraries/LibMedia/Producers/DecodedVideoProducer.h
+@@ -5,6 +5,9 @@
+  */
+ 
+ #pragma once
++#ifdef AK_OS_ALUMINOS
++#    include <LibThreading/Thread.h>
++#endif
+ 
+ #include <AK/Atomic.h>
+ #include <AK/ConditionVariable.h>
+@@ -195,6 +198,9 @@
+     };
+ 
+     NonnullRefPtr<ThreadData> m_thread_data;
++#ifdef AK_OS_ALUMINOS
++    RefPtr<Threading::Thread> m_native_thread;
++#endif
+ };
+ 
+ }
+--- a/Services/MediaServer/ConnectionFromClient.cpp
++++ b/Services/MediaServer/ConnectionFromClient.cpp
+@@ -58,6 +58,12 @@
+     s_native_jobs = make<Threading::ThreadPool>();
+ }
+ 
++void ConnectionFromClient::submit_native_job(Function<void()> job)
++{
++    VERIFY(s_native_jobs);
++    s_native_jobs->submit(move(job));
++}
++
+ void ConnectionFromClient::stop_native_service()
+ {
+     s_native_disconnect = nullptr;
+@@ -68,6 +74,12 @@
+     for (auto& entry : connections) {
+         auto& connection = *entry.value;
+         connection.shutdown();
++        // Source initialization can be waiting for data while its owner closes.
++        // Revoke callbacks and wake those reads before joining the owned jobs.
++        for (auto& stream : connection.m_media_streams) {
++            stream.value->set_data_request_callback(nullptr);
++            stream.value->make_missing_data_permanently_unavailable();
++        }
+         connection.m_playback_sessions.clear();
+         connection.m_media_streams.clear();
+         connection.m_video_presentation_connection = nullptr;
+--- a/Services/MediaServer/ConnectionFromClient.h
++++ b/Services/MediaServer/ConnectionFromClient.h
+@@ -39,6 +39,7 @@
+ #ifdef AK_OS_ALUMINOS
+     static void start_native_service(Function<void()>);
+     static void stop_native_service();
++    static void submit_native_job(Function<void()>);
+ #endif
+ 
+     // Controller only: asks the Browser for this server's connection to the AudioServer.
