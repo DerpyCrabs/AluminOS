@@ -69,6 +69,7 @@ private:
 class Backend final : public AluminOS::NativeHttpBackend {
 public:
     explicit Backend(Observed& observed) : m_observed(observed) { }
+    bool supports_protocol(StringView protocol) const override { return protocol == "https"sv; }
     ErrorOr<NonnullOwnPtr<AluminOS::NativeHttpOperation>> start(AluminOS::NativeHttpRequest const& request, AluminOS::NativeHttpCallbacks callbacks) override
     {
         VERIFY(request.method == "GET" && request.url.scheme() == "https" && request.body.is_empty());
@@ -95,6 +96,7 @@ void run(unsigned mode)
         return owner;
     }, 2 * MiB));
     RefPtr<Requests::RequestClient> client = MUST(try_make_ref_counted<Requests::RequestClient>(move(pair.local), 82));
+    if (mode == 0) VERIFY(client->is_supported_protocol("https") && !client->is_supported_protocol("http"));
     auto request = client->start_request(mode == 6 ? "CONNECT" : "GET", URL::Parser::basic_parse("https://example.invalid/stream"sv).value(), {}, {},
         mode == 3 ? HTTP::CacheMode::OnlyIfCached : HTTP::CacheMode::NoStore,
         mode == 2 ? HTTP::Cookie::IncludeCredentials::Yes : HTTP::Cookie::IncludeCredentials::No);

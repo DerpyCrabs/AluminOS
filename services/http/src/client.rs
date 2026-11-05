@@ -522,6 +522,17 @@ impl Manager {
         }
         false
     }
+    /// Isolate a newly admitted request from cached TLS tickets before polling.
+    /// Used by owners whose ABI does not yet convey a network partition key.
+    pub fn disable_session_resumption(&mut self, id: RequestId) -> bool {
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == id) {
+            return session.tls.disable_resumption_before_handshake();
+        }
+        if let Some(queued) = self.queued.iter_mut().find(|q| q.session.id == id) {
+            return queued.session.tls.disable_resumption_before_handshake();
+        }
+        false
+    }
     pub fn cancel(&mut self, id: RequestId) -> Option<Event> {
         if let Some(index) = self.sessions.iter().position(|s| s.id == id) {
             return Some(self.finish(index, Err(Error::Cancelled)));

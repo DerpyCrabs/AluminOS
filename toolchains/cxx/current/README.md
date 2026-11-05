@@ -56,22 +56,33 @@ headers close the connection. Credentialed requests, transfer leases and
 cache-only misses explicitly fail pending UI cookie/HSTS and transfer integration.
 The seven service regressions use a scripted source with the real IPC service and
 RequestClient, including active disconnect and a source violating the pause limit.
-This service is not yet installed in the browser factory or connected to kernel HTTP.
+This service is not yet installed in the browser factory. `KernelHttpBackend`
+implements the v2 ABI adapter and real response exports, with monotonic routing
+identities, borrowed body delivery, copied header ownership and cancellation that
+suppresses late callbacks. Its fixture injects a scripted ABI driver and covers
+destruction during callbacks and deferred pause errors; it is not a live HTTP test.
+Protocol discovery follows backend capabilities (the kernel currently supports HTTPS).
 
 The kernel's opt-in `browser-stream-v2.h` ABI starts HTTP reads paused and gates
 resumption on both consumer permission and retirement of the previous callback
 batch. Its current implementation supports owner-local remote HTTP; SMP/local
-routes explicitly reject admission. Flow state tests pass in
+routes explicitly reject admission. Streamed requests detach from shared TLS
+tickets before the handshake because v2 does not yet carry a site-partition key;
+legacy callers retain their existing resumption behavior. Real TLS handshakes
+verify that detached connections and retries neither consume nor replenish shared
+tickets (`target/ladybird-upgrade/http-abi-tls-host-1.log`). HTTP admission, pause
+and cancellation tests pass in `target/ladybird-upgrade/http-abi-http-host-1.log`.
+Flow state tests pass in
 `target/ladybird-upgrade/http-flow-host-1.log`, and browser kernel cross-build
-`target/remote-evidence/spark-2/run.6guDjImE/` passes. A live browser request through
+`target/remote-evidence/spark-2/run.wSM6qgVj/` passes. A live browser request through
 this new ABI is still unverified. The underlying TCP/TLS pause/resume tests are in
 `target/ladybird-upgrade/http-pause-host-3.log`.
 
 Latest complete evidence:
 
-- CPU services: `target/remote-evidence/spark-2/run.14tjLT5c/`, invocation
-  `run-1793855269498774030-3060090`: bounded response-body delivery, production
-  request-service lifecycle with a scripted source, four
+- CPU services: `target/remote-evidence/spark-2/run.uwE3nR04/`, invocation
+  `run-1793855890827139301-3176663`: bounded response-body delivery, production
+  request-service and kernel-adapter lifecycles with scripted sources, four
   alternating WebContent owners, composed frames and image-decoder lifecycles.
 - A2000: `target/remote-evidence/mind/run.VitzhRWN/`, invocation
   `run-1793852053591670407-149157`: both host cycles passed. Each includes actual

@@ -253,6 +253,7 @@ fn exchange_with_response_pause(response: &[u8], request_body: Vec<u8>, wrong_na
     req.headers.push(aluminos_http::Header::new(b"X-Owned", b"yes"));
     let mut r = route(); if wrong_name { r.server_name = "wrong.test".into(); r.authority = b"wrong.test".to_vec(); }
     let id = m.start(r, req, vec![root], &CLOCK, &RUNTIME, limits(), 0).unwrap();
+    if pause_response { assert!(m.disable_session_resumption(id)); }
     let mut encrypted_received = 0; let mut received = Vec::new(); let mut pending = VecDeque::new(); let mut sent_response = false; let mut events = Vec::new(); let mut mutated = false; let mut response_offset = 0;
     let mut paused_at = None;
     let mut resumed = false;
@@ -268,6 +269,7 @@ fn exchange_with_response_pause(response: &[u8], request_body: Vec<u8>, wrong_na
             assert!(batch.iter().all(|e| !matches!(e, Event::Body { .. } | Event::Finish { .. })), "paused response advanced");
         }
         if pause_response && paused_at.is_none() && batch.iter().any(|e| matches!(e, Event::Body { .. })) {
+            assert!(!m.disable_session_resumption(id)); // Handshake is already active.
             assert!(!batch.iter().any(|e| matches!(e, Event::Finish { .. })));
             assert!(m.set_response_paused(id, true)); paused_at = Some(t);
         }
@@ -316,6 +318,7 @@ fn exchange_with_response_pause(response: &[u8], request_body: Vec<u8>, wrong_na
     assert_eq!(m.active(), 0); assert!(m.cancel(id).is_none()); assert!(m.poll(&mut wire, 10_001).is_empty());
     if pause_response { assert!(paused_at.is_some() && resumed); }
     assert!(!m.set_response_paused(id, true));
+    assert!(!m.disable_session_resumption(id));
     (events, received, m)
 }
 #[test]
@@ -545,6 +548,7 @@ fn paused_request_still_obeys_explicit_deadline_and_queued_cancellation() {
     let mut ids = Vec::new();
     for _ in 0..8 { ids.push(manager.start_queued(route(), request(), vec![root.clone()], &CLOCK, &RUNTIME, limits(), 0).unwrap()); }
     let queued = *ids.last().unwrap();
+    assert!(manager.disable_session_resumption(queued));
     assert!(manager.set_response_paused(queued, true));
     assert!(matches!(manager.cancel(queued), Some(Event::Finish { id, .. }) if id == queued));
     assert!(!manager.set_response_paused(queued, false));

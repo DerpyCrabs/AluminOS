@@ -191,6 +191,17 @@ impl Client {
     pub fn state(&self) -> State {
         self.state
     }
+    /// Detach a prepared connection from shared session tickets. Owners without
+    /// a network-partition key must call this before activation. The verifier,
+    /// roots, time source and protocol settings are preserved; future retries
+    /// inherit the detached configuration. Active handshakes cannot be changed.
+    pub fn disable_resumption_before_handshake(&mut self) -> bool {
+        if self.connection.is_some() { return false; }
+        let mut config = (*self.config).clone();
+        config.resumption = rustls::client::Resumption::disabled();
+        self.config = Arc::new(config);
+        true
+    }
     /// A distinct handshake for a distinct owned transport, with the same
     /// authenticated name, roots, clock and entropy provider. Never revives this
     /// connection or carries plaintext/record state across a failure. Early data

@@ -192,9 +192,13 @@ if(ALUMINOS_CURRENT_BROWSER)
         fixtures/graphics.cpp fixtures/ipc.cpp fixtures/component.cpp fixtures/process.cpp fixtures/loader.cpp fixtures/request-body.cpp fixtures/request-service.cpp fixtures/webcontent.cpp fixtures/fonts.cpp fixtures/filesystem.cpp)
     target_compile_definitions(AluminOSCurrentServiceProbe PRIVATE
         ALUMINOS_CURRENT_GRAPHICS=1 ALUMINOS_CURRENT_WEB=1 ALUMINOS_CURRENT_SERVICES=1)
+    target_sources(AluminOSCurrentJSProbe PRIVATE fixtures/kernel-http.cpp)
+    target_sources(AluminOSCurrentServiceProbe PRIVATE fixtures/kernel-http.cpp)
     target_link_libraries(AluminOSCurrentServiceProbe PRIVATE
         AluminOSNativeEventLoop AluminOSCurrentWebContent LibWebView LibWeb LibGfx LibURL PNG::PNG)
-    add_library(AluminOSCurrentWebContent STATIC services/WebContentService.cpp services/RequestService.cpp)
+    add_library(AluminOSCurrentWebContent STATIC services/WebContentService.cpp services/RequestService.cpp
+        services/KernelHttpBackend.cpp services/KernelHttpExports.cpp)
+    target_include_directories(AluminOSCurrentWebContent PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/libc/browser/include")
     foreach(unit ConnectionFromClient ConsoleGlobalEnvironmentExtensions DevToolsConsoleClient
             DevToolsDebugger DevToolsIndexedDB PageClient PageHost TestConnection
             WebContentCompositorHost WebContentConsoleClient WebDriverBiDi WebDriverConnection WebUIConnection)

@@ -505,6 +505,9 @@ impl State {
             let result = unsafe { self.start_inner(owner, request, now, true) };
             if result != 0 { return result; }
             let Some(ResourceId::Remote(native)) = self.mapping.native(request.id) else { owner.die(); };
+            // v2 carries no network-isolation key. It must not share TLS tickets
+            // with another site's requests through the legacy manager cache.
+            assert!(self.manager.disable_session_resumption(native));
             assert!(self.manager.set_response_paused(native, true));
             self.streams.push(StreamFlow { cpp: request.id, native, flow: aluminos_browser_services::flow::DeliveryFlow::initially_paused() });
             0

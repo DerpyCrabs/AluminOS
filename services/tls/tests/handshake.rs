@@ -155,6 +155,34 @@ fn cache_resumes_only_the_same_authenticated_configuration() {
 #[derive(Debug)]
 struct Clock(u64);
 #[test]
+fn detached_prepared_client_neither_consumes_nor_replenishes_shared_tickets() {
+    let (root, mut server_config) = fixture_config(false, None, false, false);
+    Arc::get_mut(&mut server_config).unwrap().send_tls13_tickets = 1;
+    let time = Box::leak(Box::new(Clock(now())));
+    let mut cache = aluminos_tls::ClientCache::default();
+    let config = || Config { trusted_roots: vec![root.clone()], server_name: "localhost".into(), time };
+    let mut first = cache.connect(config(), &RUNTIME).unwrap();
+    exchange(&mut first, &mut rustls::ServerConnection::new(server_config.clone()).unwrap()).unwrap();
+    let mut detached = cache.prepare(config(), &RUNTIME).unwrap();
+    assert!(detached.disable_resumption_before_handshake());
+    let mut server = rustls::ServerConnection::new(server_config.clone()).unwrap();
+    exchange(&mut detached, &mut server).unwrap();
+    assert_eq!(server.handshake_kind(), Some(rustls::HandshakeKind::Full));
+    assert!(!detached.disable_resumption_before_handshake());
+    let mut retry = detached.fresh_connection().unwrap();
+    let mut server = rustls::ServerConnection::new(server_config.clone()).unwrap();
+    exchange(&mut retry, &mut server).unwrap();
+    assert_eq!(server.handshake_kind(), Some(rustls::HandshakeKind::Full));
+    // Exactly the original ticket remains. Activate both before either response
+    // can add another ticket, distinguishing consumption from replenishment.
+    let clients = [cache.connect(config(), &RUNTIME).unwrap(), cache.connect(config(), &RUNTIME).unwrap()];
+    for (mut client, expected) in clients.into_iter().zip([rustls::HandshakeKind::Resumed, rustls::HandshakeKind::Full]) {
+        let mut server = rustls::ServerConnection::new(server_config.clone()).unwrap();
+        exchange(&mut client, &mut server).unwrap();
+        assert_eq!(server.handshake_kind(), Some(expected));
+    }
+}
+#[test]
 fn prepared_connections_use_tickets_arriving_after_request_acceptance() {
     let (root, server_config) = fixture_config(false, None, false, false);
     let time = Box::leak(Box::new(Clock(now())));

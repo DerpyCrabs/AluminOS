@@ -33,6 +33,7 @@ public:
 class NativeHttpBackend {
 public:
     virtual ~NativeHttpBackend() = default;
+    virtual bool supports_protocol(StringView) const = 0;
     // Owner-local, no inline callbacks. Accepted operations start paused. Headers,
     // body and terminal completion are ordered; a paused source can finish its
     // already decoded batch, at most 64 KiB, but must not read another batch.

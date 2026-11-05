@@ -50,7 +50,7 @@ private:
     }
     void die() override { m_requests.clear(); NativeComponent::request_exit(0); }
     Messages::RequestServer::IsSupportedProtocolResponse is_supported_protocol(ByteString protocol) override
-    { return { protocol.is_one_of("http"sv, "https"sv) }; }
+    { return { m_backend.supports_protocol(protocol) }; }
     Messages::RequestServer::GetClientIdResponse get_client_id() override { return { m_id }; }
 
     void flush(u64 id, Request& request)
@@ -140,7 +140,7 @@ private:
                 protocol_error(); return;
             }
         }
-        if (!url.scheme().is_one_of("http"sv, "https"sv) || (url.port().has_value() && HTTP::is_bad_port(*url.port()))) {
+        if (!m_backend.supports_protocol(url.scheme()) || (url.port().has_value() && HTTP::is_bad_port(*url.port()))) {
             async_request_finished(id, 0, {}, Requests::NetworkError::MalformedUrl); return;
         }
         // This anonymous data-plane service does not maintain any shared cache,
