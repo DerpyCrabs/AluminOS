@@ -178,19 +178,15 @@ impl IdleTables<'_> {
 }
 impl vm::Tables for IdleTables<'_> {
     fn read(&self,address:u64)->Result<u64,vm::Error> {
-        let (i,offset)=self.locate(address)?;let mut value=0;
-        for word in 0..4 {
-            // SAFETY: table storage is CPU-owned while the VM is idle.
-            value|=u64::from(unsafe {self.0.tables[i].read_u16(offset+word*2)}.map_err(|_|vm::Error::Bounds)?)<<(word*16);
-        }
-        Ok(value)
+        let (i,offset)=self.locate(address)?;
+        // SAFETY: aligned table storage is CPU-owned while the VM is idle.
+        unsafe {self.0.tables[i].read_u64(offset)}.map_err(|_|vm::Error::Bounds)
     }
     fn write(&mut self,address:u64,value:u64)->Result<(),vm::Error> {
         let (i,offset)=self.locate(address)?;
-        for word in 0..4 {
-            // SAFETY: no queue is admitted until the final TLB invalidate.
-            unsafe {self.0.tables[i].write_u16(offset+word*2,(value>>(word*16)) as u16)}.map_err(|_|vm::Error::Bounds)?;
-        }
+        // SAFETY: aligned table field; no queue is admitted until the final
+        // TLB invalidate. Publish ordering remains explicit below.
+        unsafe {self.0.tables[i].write_u64(offset,value)}.map_err(|_|vm::Error::Bounds)?;
         self.0.tables[i].before_doorbell();Ok(())
     }
     fn allocate(&mut self)->Result<u64,vm::Error> {

@@ -390,6 +390,24 @@ mod native {
             Ok(())
         }
         /// # Safety
+        /// Driver owns this aligned 64-bit field or its protocol permits a
+        /// volatile 64-bit observation. Validate the value before using it.
+        pub unsafe fn read_u64(&self, offset: usize) -> Result<u64, Error> {
+            self.check(offset, 8)?;
+            let value = unsafe { self.base.add(offset).cast::<u64>().read_volatile() };
+            crate::arch::dma::acquire();
+            Ok(u64::from_le(value))
+        }
+        /// # Safety
+        /// Driver exclusively owns this aligned 64-bit field. Hardware must
+        /// not access it until the protocol publishes the completed update.
+        pub unsafe fn write_u64(&mut self, offset: usize, value: u64) -> Result<(), Error> {
+            self.check(offset, 8)?;
+            crate::arch::dma::publish();
+            unsafe { self.base.add(offset).cast::<u64>().write_volatile(value.to_le()) };
+            Ok(())
+        }
+        /// # Safety
         /// Prove this exact requester's hardware can no longer access ANY byte
         /// in the allocation: validated protocol completion for all descriptors,
         /// or completed device reset/quiescence. A used-ring index alone is not

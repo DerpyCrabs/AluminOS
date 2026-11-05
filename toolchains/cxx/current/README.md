@@ -194,6 +194,13 @@ include missed 120 Hz periods, so this is not sustained-120-FPS acceptance.
 The preceding missing input-frame correlation is retained in `mind/run.VcdIyZNr`;
 the older global-idle input stall is retained in `mind/run.wHvXx6Zk`.
 
+Owned GPU page tables use indexed physical extents and aligned 64-bit DMA
+accessors rather than four separately fenced 16-bit accesses per entry.
+Publication barriers, ownership checks and TLB invalidation are retained.
+`mind/run.DSpkwrKr` passed both browser animation/input/shutdown cycles with this
+path; sustained 120 FPS remains unproven. `scripts/test-dma-fields.py` checks
+alignment, endianness, overflow, rejected writes and barrier counts on a runner.
+
 ## Browser video qualification
 
 Build the current browser package with `ALUMINOS_MESA_STOP=1` in addition to the
