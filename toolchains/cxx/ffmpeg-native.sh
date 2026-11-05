@@ -1,5 +1,16 @@
-# Sourced by browser.sh; upstream generic C codecs, no OS loader/network/device.
+# Sourced by browser.sh; native codecs, no OS network/device discovery.
 [[ "$arch" != host ]] || exit 2
+video_options=()
+if [[ -n "${ALUMINOS_FFMPEG_VULKAN_HEADERS:-}" ]]; then
+    # The application supplies its owned VkDevice and proc-address callback.
+    # Do not find a host Vulkan SDK or enable Linux hardware-device backends.
+    [[ "$ALUMINOS_FFMPEG_VULKAN_HEADERS" = /* && "$ALUMINOS_FFMPEG_VULKAN_HEADERS" != *[[:space:]]* && -f "$ALUMINOS_FFMPEG_VULKAN_HEADERS/vulkan/vulkan.h" ]] || {
+        echo 'ALUMINOS_FFMPEG_VULKAN_HEADERS must name an absolute Vulkan include directory' >&2
+        exit 2
+    }
+    target_flags+=" -I$ALUMINOS_FFMPEG_VULKAN_HEADERS"
+    video_options=(--enable-vulkan --enable-hwaccel=h264_vulkan)
+fi
 mkdir -p "$work/build/$arch-ffmpeg"
 cd "$work/build/$arch-ffmpeg"
 # A kernel component has no ELF process auxiliary vector/startup stack.
@@ -16,6 +27,13 @@ export ALUMINOS_LIBC_SYMBOLS="$PWD/libc-functions.txt"
     --disable-everything --enable-avcodec --enable-avformat --enable-swresample \
     --enable-decoder=aac,flac,mp3,opus,pcm_s16le,vorbis,vp8,vp9,h264 \
     --enable-demuxer=matroska,mov,ogg,wav,flac,mp3,aac \
-    --enable-parser=aac,flac,mpegaudio,opus,vorbis,vp8,vp9,h264
+    --enable-parser=aac,flac,mpegaudio,opus,vorbis,vp8,vp9,h264 "${video_options[@]}"
+if (( ${#video_options[@]} )); then
+    # Configure may silently disable an accelerator when a dependency is absent.
+    grep -qx '#define CONFIG_H264_VULKAN_HWACCEL 1' config_components.h || {
+        echo 'FFmpeg did not enable the requested Vulkan H264 decoder' >&2
+        exit 1
+    }
+fi
 make -j "$jobs"
 make DESTDIR="$ALUMINOS_SYSROOT" install-libs install-headers
