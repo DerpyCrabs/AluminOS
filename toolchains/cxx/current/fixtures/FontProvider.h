@@ -8,6 +8,9 @@ class FixtureFontProvider final : public Gfx::SystemFontProvider {
 public:
     AK_ALLOC_WITH_KMALLOC;
     FixtureFontProvider() : m_face(MUST(Gfx::Typeface::try_load_from_temporary_memory({page_font_data, sizeof(page_font_data)}))) { }
+    // The finite pixel fixtures ship one face. Resolve generic families through
+    // this provider even in ordinary (non-layout-test) WebContent mode.
+    Optional<FlyString> resolve_generic_family(StringView, u16, u8) override { return m_face->family(); }
     RefPtr<Gfx::Font> get_font(FlyString const& family, float size, unsigned, unsigned, unsigned,
         Optional<Gfx::FontVariationSettings> const& variations, Optional<Gfx::ShapeFeatures> const& features) override
     {

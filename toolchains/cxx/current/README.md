@@ -24,6 +24,21 @@ A second simultaneous WebContent returns `EBUSY` because this address space
 supports one Web VM. Unsupported helper/options fail explicitly. This trusted
 component transport does not provide process isolation.
 
+`NativeBrowser` and `NativeBrowserView` host the upstream Application and
+ViewImplementation on a separate UI owner. They use ordinary WebContent mode,
+the upstream navigation machinery and native presentation. The application
+disables process coordination, spare WebContent, site isolation and SQL/disk
+caches that this embedding cannot provide. Its temporary root uses private
+permissions. The finite frontend fixture supplies one test font and an explicit
+executable location; the deployed entry must supply its actual resources and
+font catalog. Profile persistence, live HTTP navigation and the existing OS shell
+are not yet integrated with this frontend.
+
+Multiple hosted components can share the network/GPU loop. Each service captures
+its own exit handler during initialization; stopping RequestServer does not stop
+Compositor or the embedding loop. The lifecycle regression runs two concurrent
+hosted services and verifies independent completion and owner-thread destruction.
+
 The browser factory implements WebContent, Compositor, ImageDecoder and, when
 given the network-owner backend, RequestServer lifetimes.
 The current ImageDecoder service verifies synchronous/asynchronous PNG pixels,
@@ -45,8 +60,8 @@ The native RequestClient receives immutable shared chunks with a four-slot,
 completion waits for consumption. Cancellation inside a callback drops retained
 buffers, and excess chunks or a false successful total close the connection.
 The producer must stop writing published chunks. The fixture verifies actual
-cross-owner pointer identity as well as bytes. This transport is not yet connected
-to the real HTTP backend and does not qualify browser network navigation.
+cross-owner pointer identity as well as bytes. The real HTTP adapter is described
+below; live browser navigation through it remains unverified.
 
 `RequestService` implements the anonymous request data plane against an owned,
 asynchronous `NativeHttpBackend`. It publishes four immutable shared buffers,
@@ -91,11 +106,19 @@ this new ABI is still unverified. The underlying TCP/TLS pause/resume tests are 
 
 Latest complete evidence:
 
-- CPU services: `target/remote-evidence/spark-2/run.lG8RGtn6/`, invocation
-  `run-1793857440361432317-3464195`: control/client cookie and HSTS exchange,
+- CPU services/frontend: `target/remote-evidence/spark-2/run.BSPR267T/`, invocation
+  `run-1793859499686505779-3854102`: upstream Application/ViewImplementation
+  initialization, ordinary-mode HTML navigation, title, composed pixels before
+  and after resize, and joined shutdown; concurrent hosted services with independent
+  completion; control/client cookie and HSTS exchange,
   bounded response-body delivery, request-service and kernel-adapter lifecycles
   with scripted sources, four
   alternating WebContent owners, composed frames and image-decoder lifecycles.
+  This is a CPU fixture, not deployment of the updated shell or a live network
+  test. Missing resource-bundle/profile-persistence warnings remain explicit.
+  The new libc filesystem capability exports return `ENOTSUP` without touching
+  caller buffers; 26 host tests pass in
+  `target/ladybird-upgrade/browser-frontend-abi-tests-2.log`.
 - A2000: `target/remote-evidence/mind/run.VitzhRWN/`, invocation
   `run-1793852053591670407-149157`: both host cycles passed. Each includes actual
   WebContent → compositor → GPU-surface pixel checks, native backing retention,

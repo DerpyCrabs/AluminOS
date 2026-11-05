@@ -210,7 +210,7 @@ if(ALUMINOS_CURRENT_BROWSER)
         target_sources(AluminOSCurrentGPU PRIVATE gpu/qualify-backing.cpp)
         target_compile_definitions(AluminOSCurrentGPU PRIVATE ALUMINOS_CURRENT_BROWSER=1)
         foreach(probe AluminOSCurrentJSProbe AluminOSCurrentServiceProbe)
-            target_sources(${probe} PRIVATE fixtures/compositor.cpp fixtures/images.cpp fixtures/request-control.cpp)
+            target_sources(${probe} PRIVATE fixtures/compositor.cpp fixtures/images.cpp fixtures/request-control.cpp fixtures/browser.cpp)
             target_compile_definitions(${probe} PRIVATE ALUMINOS_CURRENT_COMPOSITOR_SERVICE=1)
             target_link_libraries(${probe} PRIVATE AluminOSCurrentCompositor)
             target_include_directories(${probe} SYSTEM PRIVATE "${ALUMINOS_CURRENT_DEPS}/skia" "${ALUMINOS_CURRENT_DEPS}/skia/include")
@@ -218,7 +218,7 @@ if(ALUMINOS_CURRENT_BROWSER)
         # No OpenGL backend is installed. Context creation reports unavailable;
         # Canvas2D and Vulkan page compositing remain enabled.
         target_compile_definitions(AluminOSCurrentCompositor PUBLIC ALUMINOS_COMPOSITOR_NO_WEBGL=1)
-        target_sources(AluminOSCurrentCompositor PRIVATE services/CompositorService.cpp services/BrowserServices.cpp services/ImageDecoderService.cpp
+        target_sources(AluminOSCurrentCompositor PRIVATE services/NativeBrowser.cpp services/CompositorService.cpp services/BrowserServices.cpp services/ImageDecoderService.cpp
             "${LADYBIRD_SOURCE_DIR}/Services/ImageDecoder/ConnectionFromClient.cpp")
         target_link_libraries(AluminOSCurrentCompositor PUBLIC AluminOSNativeEventLoop LibWebView AluminOSCurrentWebContent AluminOSCurrentImageDecoders LibThreading)
         foreach(unit ConnectionFromClient ConnectionFromWebContent ConnectionFromPresentation RenderClockConnection AsyncScrollUpdateOutbox BackingStoreManager BitmapExport Canvas2DCommandPlayer

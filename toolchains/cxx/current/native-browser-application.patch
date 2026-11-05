@@ -1,0 +1,21 @@
+--- a/Libraries/LibWebView/Application.h
++++ b/Libraries/LibWebView/Application.h
+@@ -459,6 +459,7 @@
+ 
+     virtual bool should_coordinate_browser_process() const { return true; }
+     virtual bool should_use_os_geolocation() const { return true; }
++    virtual bool supports_spare_web_content_process() const { return true; }
+     virtual SiteIsolationMode default_site_isolation_mode() const { return SiteIsolationMode::IFrame; }
+ 
+     virtual NonnullRefPtr<Core::Promise<ByteString>> ask_user_for_download_path(ByteString const& file) const;
+--- a/Libraries/LibWebView/Application.cpp
++++ b/Libraries/LibWebView/Application.cpp
+@@ -1640,6 +1640,8 @@
+ 
+ void Application::launch_spare_web_content_process()
+ {
++    if (!supports_spare_web_content_process())
++        return;
+     // Spare WebContent processes inherit the active WebDriver endpoint, but they are not part of the
+     // session and can race browser shutdown while bootstrapping.
+     if (browser_options().webdriver_browser_endpoint.has_value())

@@ -104,4 +104,4 @@ pub fn dup_flags(flags: i32) -> Result<bool> {
 // Pointer-only opaque argument types for explicitly unavailable capabilities.
 // No layouts are guessed and no such object is dereferenced in this personality.
 macro_rules! opaque { ($($name:ident),*) => {$(#[repr(C)] pub struct $name { _private: [u8;0] })*}; }
-opaque!(Sockaddr, Msghdr, Pollfd, Sigset, Termios, Rusage, Rlimit);
+opaque!(Sockaddr, Msghdr, Pollfd, Sigset, Termios, Rusage, Rlimit, Statvfs);

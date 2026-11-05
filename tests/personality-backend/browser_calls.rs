@@ -119,6 +119,11 @@ fn browser_export_calls_real_resources_dirents_and_partial_pread(){unsafe{
     assert_eq!(aluminos_libc_v1_Readlink(sentinel.as_mut_ptr().cast(),sentinel.as_mut_ptr().cast(),0,sentinel.as_mut_ptr().cast()),95);assert_eq!(sentinel,[0x55;32]);
     assert_eq!(aluminos_libc_v1_Recvfrom(0,sentinel.as_mut_ptr().cast(),0,0,sentinel.as_mut_ptr().cast(),sentinel.as_mut_ptr().cast(),sentinel.as_mut_ptr().cast()),95);assert_eq!(sentinel,[0x55;32]);
     assert_eq!(aluminos_libc_v1_Rename(sentinel.as_mut_ptr().cast(),sentinel.as_mut_ptr().cast()),95);assert_eq!(sentinel,[0x55;32]);
+    assert_eq!(aluminos_libc_v1_Renameat(-100,sentinel.as_ptr().cast(),-100,sentinel.as_ptr().cast()),95);
+    assert_eq!(aluminos_libc_v1_Flock(0,2),95);
+    assert_eq!(aluminos_libc_v1_Statvfs(sentinel.as_ptr().cast(),sentinel.as_mut_ptr().cast()),95);
+    assert_eq!(aluminos_libc_v1_Fstatvfs(0,sentinel.as_mut_ptr().cast()),95);
+    assert_eq!(sentinel,[0x55;32]);
     assert_eq!(aluminos_libc_v1_Rmdir(sentinel.as_mut_ptr().cast()),95);assert_eq!(sentinel,[0x55;32]);
     assert_eq!(aluminos_libc_v1_Sendto(0,sentinel.as_mut_ptr().cast(),0,0,sentinel.as_mut_ptr().cast(),0,sentinel.as_mut_ptr().cast()),95);assert_eq!(sentinel,[0x55;32]);
     assert_eq!(aluminos_libc_v1_Shutdown(0,0),95);assert_eq!(sentinel,[0x55;32]);

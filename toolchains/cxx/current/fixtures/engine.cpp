@@ -34,6 +34,7 @@ uint32_t current_filesystem_probe();
 uint32_t current_compositor_probe();
 uint32_t current_images_probe();
 uint32_t current_request_control_probe();
+uint32_t current_browser_probe();
 #endif
 #endif
 #ifdef ALUMINOS_CURRENT_PAGE
@@ -96,6 +97,7 @@ extern "C" uint32_t aluminos_native_entry_v1()
 #ifdef ALUMINOS_CURRENT_COMPOSITOR_SERVICE
     if (auto error = current_compositor_probe()) return error;
     if (auto error = current_images_probe()) return error;
+    if (auto error = current_browser_probe()) return error;
 #endif
     auto run_js = []() -> uint32_t {
     auto vm = JS::VM::create();

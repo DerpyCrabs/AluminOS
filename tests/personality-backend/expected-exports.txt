@@ -18,6 +18,8 @@ aluminos_libc_v1_Fcntl
 aluminos_libc_v1_FdToPath
 aluminos_libc_v1_Fdatasync
 aluminos_libc_v1_Fini
+aluminos_libc_v1_Flock
+aluminos_libc_v1_Fstatvfs
 aluminos_libc_v1_Fsync
 aluminos_libc_v1_Ftruncate
 aluminos_libc_v1_FutexTid
@@ -57,6 +59,7 @@ aluminos_libc_v1_ReadEntries
 aluminos_libc_v1_Readlink
 aluminos_libc_v1_Recvfrom
 aluminos_libc_v1_Rename
+aluminos_libc_v1_Renameat
 aluminos_libc_v1_Rmdir
 aluminos_libc_v1_Seek
 aluminos_libc_v1_Sendto
@@ -69,6 +72,7 @@ aluminos_libc_v1_Socketpair
 aluminos_libc_v1_Sockname
 aluminos_libc_v1_Startup
 aluminos_libc_v1_Stat
+aluminos_libc_v1_Statvfs
 aluminos_libc_v1_Symlink
 aluminos_libc_v1_Sysconf
 aluminos_libc_v1_Tcgetattr

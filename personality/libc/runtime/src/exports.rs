@@ -604,6 +604,29 @@ macro_rules! export_runtime {
             $slot.get().unsupported()
         }
         #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_libc_v1_Renameat(
+            _old_dir: i32, _old: *const core::ffi::c_char,
+            _new_dir: i32, _new: *const core::ffi::c_char,
+        ) -> i32 {
+            $slot.get().unsupported()
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_libc_v1_Flock(_fd: i32, _options: i32) -> i32 {
+            $slot.get().unsupported()
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_libc_v1_Statvfs(
+            _path: *const core::ffi::c_char, _out: *mut $crate::abi::Statvfs,
+        ) -> i32 {
+            $slot.get().unsupported()
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_libc_v1_Fstatvfs(
+            _fd: i32, _out: *mut $crate::abi::Statvfs,
+        ) -> i32 {
+            $slot.get().unsupported()
+        }
+        #[unsafe(no_mangle)]
         #[allow(unused_variables)]
         pub unsafe extern "C" fn aluminos_libc_v1_Rmdir(path: *const core::ffi::c_char) -> i32 {
             $slot.get().unsupported()
