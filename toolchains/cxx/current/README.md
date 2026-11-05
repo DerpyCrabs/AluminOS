@@ -351,3 +351,13 @@ passed both cycles, including capture retention across resize, rejection, unbind
 and shutdown (eight publications/eight releases). These checks qualify the
 transport and consumer; the new frontend still needs to obtain real OS captures
 and seal them with its page recordings before A2000 desktop deployment.
+
+Frontend capture sealing is now wired through `NativeBrowserView::configure_frame`:
+viewport and capture change in one WebContent message, rendering seals retain that
+capture (including clock-lane clones), and a native frame batch delivers resources,
+commands, scrolling and presentation together. The batch snapshots mutable list
+properties, transfers owning references without serializing pixel storage, and
+rejects a second consumption. `spark-2/run.lqkJUcDy` passed the real frontend test
+for initial and resized pixels with their respective captures and balanced release.
+The OS entry still needs to create those captures and select the dedicated GPU
+owner; this test does not establish current-engine desktop deployment on Mind.

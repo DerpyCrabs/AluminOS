@@ -1,0 +1,127 @@
+--- a/Libraries/LibWeb/Compositor/CompositorConnection.cpp
++++ b/Libraries/LibWeb/Compositor/CompositorConnection.cpp
+@@ -198,41 +198,10 @@
+ bool CompositorConnectionFrameSink::submit(CompositorFrame&& frame)
+ {
+     MutexLocker locker(m_mutex);
+-    if (!m_transport)
+-        return false;
+-
+-    auto context_id = frame.context_id;
+-    if (auto& update = frame.display_list_update; update.has_value()) {
+-        if (!post_display_list_update(context_id, *update))
+-            return false;
+-    }
+-    if (auto& update = frame.visual_context_tree_update; update.has_value()) {
+-        if (!post_resource_additions_in_batches(context_id, update->resource_transaction))
+-            return false;
+-        auto encoded_message = MUST(Messages::CompositorWebContentServer::UpdateVisualContextTree::static_encode(context_id, update->visual_context_tree, update->resource_transaction));
+-        if (!post(encoded_message))
+-            return false;
+-    }
+-    if (auto& update = frame.scroll_state_update; update.has_value()) {
+-        auto encoded_message = MUST(Messages::CompositorWebContentServer::UpdateScrollState::static_encode(context_id, update->scroll_state_snapshot, update->keyboard_scroll_state));
+-        if (!post(encoded_message))
+-            return false;
+-    }
+-    if (!frame.scroll_requests.is_empty()) {
+-        auto encoded_message = MUST(Messages::CompositorWebContentServer::ApplyScrollRequests::static_encode(context_id, frame.scroll_requests));
+-        if (!post(encoded_message))
+-            return false;
+-    }
+-    if (frame.present_viewport_rect.has_value()) {
+-        auto encoded_message = MUST(Messages::CompositorWebContentServer::PresentNativeFrame::static_encode(context_id, *frame.present_viewport_rect, frame.native_capture));
+-        if (!post(encoded_message))
+-            return false;
+-    }
+-    if (auto& request = frame.screenshot_request; request.has_value()) {
+-        auto encoded_message = MUST(Messages::CompositorWebContentServer::RequestScreenshot::static_encode(context_id, request->id, request->target));
+-        return post(encoded_message);
+-    }
+-    return true;
++    if (!m_transport) return false;
++    auto batch = AluminOS::NativeFrameBatch::create(move(frame));
++    auto message = MUST(Messages::CompositorWebContentServer::SubmitNativeFrame::static_encode(move(batch)));
++    return post(message);
+ }
+ 
+ CompositorConnection::CompositorConnection(NonnullOwnPtr<IPC::Transport> transport)
+--- a/Services/Compositor/CompositorWebContentServer.ipc
++++ b/Services/Compositor/CompositorWebContentServer.ipc
+@@ -1,3 +1,4 @@
++#include <AluminOSNativeRuntime/NativeFrameBatch.h>
+ #include <AluminOSNativeRuntime/NativeFrameCaptureIPC.h>
+ #include <AK/NonnullRefPtr.h>
+ #include <AK/Optional.h>
+@@ -87,6 +88,7 @@
+     request_rendering_opportunity(Web::CompositorContextId context_id, double maximum_frames_per_second) =|
+     hurry_rendering_opportunity(Web::CompositorContextId context_id) =|
+     present_frame(Web::CompositorContextId context_id, Gfx::IntRect viewport_rect) =|
++    submit_native_frame(NonnullRefPtr<AluminOS::NativeFrameBatch> batch) =|
+     present_native_frame(Web::CompositorContextId context_id, Gfx::IntRect viewport_rect, RefPtr<AluminOS::NativeFrameCapture> capture) =|
+     request_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap) =|
+ }
+--- a/Services/Compositor/ConnectionFromWebContent.h
++++ b/Services/Compositor/ConnectionFromWebContent.h
+@@ -92,6 +92,7 @@
+     virtual void request_rendering_opportunity(Web::CompositorContextId, double maximum_frames_per_second) override;
+     virtual void hurry_rendering_opportunity(Web::CompositorContextId) override;
+     virtual void present_frame(Web::CompositorContextId, Gfx::IntRect viewport_rect) override;
++    virtual void submit_native_frame(NonnullRefPtr<AluminOS::NativeFrameBatch>) override;
+     virtual void present_native_frame(Web::CompositorContextId, Gfx::IntRect, RefPtr<AluminOS::NativeFrameCapture>) override;
+     virtual void request_screenshot(Web::CompositorContextId, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap) override;
+ 
+--- a/Services/Compositor/ConnectionFromWebContent.cpp
++++ b/Services/Compositor/ConnectionFromWebContent.cpp
+@@ -618,6 +618,27 @@
+     m_compositor_state->viewport_size_updated(context_id, viewport_size, device_pixel_ratio, window_resize_in_progress);
+ }
+ 
++void ConnectionFromWebContent::submit_native_frame(NonnullRefPtr<AluminOS::NativeFrameBatch> batch)
++{
++    auto received = batch->take();
++    if (received.is_error()) { did_misbehave("native frame already consumed"); return; }
++    auto frame = received.release_value();
++    auto context = frame.context_id;
++    if (!context_is_owned_by_this_connection(context)) return;
++    m_compositor_state->update_native_frame_capture(context, frame.native_capture);
++    if (auto& update = frame.display_list_update; update.has_value())
++        update_display_list(context, move(update->display_list), move(update->visual_context_tree), move(update->resource_transaction), move(update->scroll_state_snapshot));
++    if (auto& update = frame.visual_context_tree_update; update.has_value())
++        update_visual_context_tree(context, move(update->visual_context_tree), move(update->resource_transaction));
++    if (auto& update = frame.scroll_state_update; update.has_value())
++        update_scroll_state(context, move(update->scroll_state_snapshot), move(update->keyboard_scroll_state));
++    if (!frame.scroll_requests.is_empty()) apply_scroll_requests(context, move(frame.scroll_requests));
++    if (frame.present_viewport_rect.has_value())
++        present_native_frame(context, *frame.present_viewport_rect, move(frame.native_capture));
++    if (auto& request = frame.screenshot_request; request.has_value())
++        request_screenshot(context, request->id, move(request->target));
++}
++
+ void ConnectionFromWebContent::present_native_frame(Web::CompositorContextId context, Gfx::IntRect viewport, RefPtr<AluminOS::NativeFrameCapture> capture)
+ {
+     if (!context_is_owned_by_this_connection(context)) return;
+--- a/Services/Compositor/CompositorState.h
++++ b/Services/Compositor/CompositorState.h
+@@ -159,6 +159,7 @@
+     void set_context_visibility(Web::CompositorContextId, Compositing::ContextVisibility);
+     void set_context_presents_from_cpu_memory(Web::CompositorContextId, bool);
+     void present_frame(Web::CompositorContextId, Gfx::IntRect viewport_rect);
++    void update_native_frame_capture(Web::CompositorContextId, RefPtr<AluminOS::NativeFrameCapture>);
+     void present_native_frame(Web::CompositorContextId, Gfx::IntRect, RefPtr<AluminOS::NativeFrameCapture>);
+     // Delivers the rendering opportunity a context requested now rather than at the next display tick: a
+     // viewport change that arrived while an animation's opportunity was outstanding starts its update at once.
+--- a/Services/Compositor/CompositorState.cpp
++++ b/Services/Compositor/CompositorState.cpp
+@@ -1516,6 +1516,11 @@
+     context->web_content_client().rendering_opportunity(context_id, frame_time.nanoseconds(), frame_interval);
+ }
+ 
++void CompositorState::update_native_frame_capture(Web::CompositorContextId context_id, RefPtr<AluminOS::NativeFrameCapture> capture)
++{
++    if (auto* context = context_if_present(context_id)) context->set_native_frame_capture(move(capture));
++}
++
+ void CompositorState::present_native_frame(Web::CompositorContextId context_id, Gfx::IntRect viewport, RefPtr<AluminOS::NativeFrameCapture> capture)
+ {
+     auto* context = context_if_present(context_id);

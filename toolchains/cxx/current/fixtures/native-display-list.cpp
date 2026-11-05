@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include <LibCompositing/DisplayList/DisplayList.h>
 #include <LibIPC/NativeValue.h>
+#include <AluminOSNativeRuntime/NativeFrameBatch.h>
 #include <LibIPC/Encoder.h>
 #include <LibIPC/Decoder.h>
 #include <LibIPC/Transport.h>
@@ -49,6 +50,19 @@ uint32_t current_native_display_list_probe()
     if (received->native_frame_capture()->id != 1) return 182;
     received = nullptr;
     if (capture_releases[0] != 1 || capture_releases[1] != 1) return 183;
+    {
+        Web::Compositor::CompositorFrame frame;
+        frame.context_id = Web::CompositorContextId { 7 };
+        frame.native_capture = AluminOS::NativeFrameCapture::adopt(1, 7, 13, 640, 480, release_capture);
+        frame.present_viewport_rect = Gfx::IntRect(0,0,640,480);
+        auto batch = AluminOS::NativeFrameBatch::create(move(frame));
+        auto restored = MUST(batch->take());
+        if (!batch->take().is_error() || restored.context_id.value() != 7
+            || !restored.native_capture || restored.native_capture->revision != 13
+            || *restored.present_viewport_rect != Gfx::IntRect(0,0,640,480)) return 184;
+        if (capture_releases[0] != 1) return 185;
+    }
+    if (capture_releases[0] != 2) return 186;
     for (unsigned failure = 0; failure < 3; ++failure) {
         IPC::MessageBuffer bad;
         IPC::Encoder bad_encoder(bad);

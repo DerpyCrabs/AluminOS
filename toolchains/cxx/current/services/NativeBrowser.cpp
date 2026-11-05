@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "NativeBrowser.h"
+#include <limits.h>
 #include <LibCore/StandardPaths.h>
 #include <LibCore/System.h>
 #include <LibWebView/CanonicalTraversable.h>
@@ -77,7 +78,16 @@ void NativeBrowserView::resize(Web::DevicePixelSize size)
     VERIFY(!size.is_empty());
     if (m_size == size) return;
     m_size = size;
+    page().async_set_native_viewport(size, device_pixel_ratio(), is_fullscreen(), {});
     handle_resize();
+}
+ErrorOr<void> NativeBrowserView::configure_frame(NonnullRefPtr<NativeFrameCapture> capture)
+{
+    if (capture->width > INT_MAX || capture->height > INT_MAX) return Error::from_errno(EINVAL);
+    m_size = { capture->width, capture->height };
+    page().async_set_native_viewport(m_size, device_pixel_ratio(), is_fullscreen(), move(capture));
+    handle_resize();
+    return {};
 }
 NativeBrowserView::~NativeBrowserView()
 {

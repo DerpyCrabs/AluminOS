@@ -16,7 +16,9 @@
 
 namespace {
 constexpr auto page_html = "<!doctype html><title>native-frontend</title><style>html{background:blue}body{margin:0}div{position:absolute;left:40px;top:20px;width:40px;height:40px;background:red}</style><div></div>"sv;
-struct Observed { AK::Atomic<bool> frame { false }, resized { false }, second { false }, survivor_resized { false }; AK::Atomic<unsigned> requests { 0 }, retired { 0 }; };
+AK::Atomic<unsigned> frame_capture_releases { 0 };
+void release_frame_capture(u64 id) { VERIFY(id == 1 || id == 2); frame_capture_releases.fetch_add(1); }
+struct Observed { AK::Atomic<bool> frame { false }, resized { false }, captured { false }, resized_capture { false }, second { false }, survivor_resized { false }; AK::Atomic<unsigned> requests { 0 }, retired { 0 }; };
 class Presentation final : public AluminOS::NativePresentation {
 public:
     explicit Presentation(Observed& observed) : m_observed(observed) { }
@@ -35,6 +37,12 @@ public:
             if (it->value.is_empty()) m_surfaces.remove(it);
         }
     }
+    void present_with_capture(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect damage, i32 id, double scale, RefPtr<AluminOS::NativeFrameCapture> capture) override
+    {
+        m_capture = move(capture);
+        present(context, content, damage, id, scale);
+        m_capture = nullptr;
+    }
     void present(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect, i32 id, double) override
     {
         auto surface = m_surfaces.find(context)->value.get(id).value();
@@ -42,6 +50,14 @@ public:
         surface->read_into_bitmap(*bitmap);
         if ((bitmap->size() == Gfx::IntSize(128, 80) || bitmap->size() == Gfx::IntSize(64, 48))
             && bitmap->get_pixel(2, 2) == Gfx::Color::Blue && bitmap->get_pixel(50, 32) == Gfx::Color::Red) {
+            if (m_capture && content.size() == Gfx::IntSize(128,80)) {
+                VERIFY(m_capture->id == 1 && m_capture->view == 7 && m_capture->width == 128 && m_capture->height == 80);
+                m_observed.captured.store(true);
+            }
+            if (m_capture && content.size() == Gfx::IntSize(64,48)) {
+                VERIFY(m_capture->id == 2 && m_capture->view == 7 && m_capture->width == 64 && m_capture->height == 48);
+                m_observed.resized_capture.store(true);
+            }
             if (bitmap->width() == 128) m_observed.frame.store(true);
             else m_observed.resized.store(true);
         }
@@ -60,6 +76,7 @@ public:
     }
 private:
     Observed& m_observed;
+    RefPtr<AluminOS::NativeFrameCapture> m_capture;
     HashMap<Web::CompositorContextId, HashMap<i32, NonnullRefPtr<Gfx::PaintingSurface>>> m_surfaces;
 };
 class Operation final : public AluminOS::NativeHttpOperation {
@@ -201,6 +218,8 @@ uint32_t current_browser_probe()
         {
             OwnPtr<AluminOS::NativeBrowserView> primary = make<AluminOS::NativeBrowserView>(Web::DevicePixelSize { 128, 80 });
             auto& view = *primary;
+            frame_capture_releases.store(0);
+            MUST(view.configure_frame(AluminOS::NativeFrameCapture::adopt(1,7,11,128,80,release_frame_capture)));
             bool title = false, timeout = false, screen120 = false, screen60 = false;
             view.on_title_change = [&](Utf16String const& value) {
                 title = value == "native-frontend"sv;
@@ -211,7 +230,7 @@ uint32_t current_browser_probe()
             auto deadline = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [&] { timeout = true; });
             auto poll = Core::Timer::create_repeating(AK::Duration::from_milliseconds(5), [] { });
             deadline->start(); poll->start();
-            while ((!title || !observed.frame.load()) && !timeout) Core::EventLoop::current().pump();
+            while ((!title || !observed.frame.load() || !observed.captured.load()) && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             VERIFY(observed.requests.load() == 1);
             WebView::ViewImplementation::ScreenRects screens {
@@ -249,8 +268,8 @@ uint32_t current_browser_probe()
                 VERIFY(!timeout);
             }
             // Closing one tab must leave the shared WebContent and first page live.
-            view.resize({ 64, 48 });
-            while (!observed.resized.load() && !timeout) Core::EventLoop::current().pump();
+            MUST(view.configure_frame(AluminOS::NativeFrameCapture::adopt(2,7,12,64,48,release_frame_capture)));
+            while ((!observed.resized.load() || !observed.resized_capture.load()) && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             VERIFY(app->open_page_for_new_tab(WebView::IsPrivate::Yes).is_error());
             observed.second.store(false);
@@ -307,8 +326,9 @@ uint32_t current_browser_probe()
     while (!frontend->finished() && !expired) Core::EventLoop::current().pump();
     VERIFY(!expired && MUST(frontend->join(AK::Duration::from_seconds(2))) == 0);
     deadline->stop();
+    VERIFY(frame_capture_releases.load() == 2);
     network->request_stop();
     VERIFY(MUST(network->join(AK::Duration::from_seconds(2))) == 0);
-    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate independent-tabs=3 context-retirement=verified close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified shutdown=joined\n");
+    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate independent-tabs=3 context-retirement=verified close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified frame-capture=sealed-with-viewport capture-release=balanced shutdown=joined\n");
     return 0;
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include <LibWebView/Application.h>
+#include <AluminOSNativeRuntime/NativeFrameCapture.h>
 #include <LibWebView/ViewImplementation.h>
 
 namespace AluminOS {
@@ -30,6 +31,7 @@ public:
     explicit NativeBrowserView(Web::DevicePixelSize);
     ~NativeBrowserView() override;
     void resize(Web::DevicePixelSize);
+    ErrorOr<void> configure_frame(NonnullRefPtr<NativeFrameCapture>);
     // The desktop supplies the current topology and selected output's rate.
     // Validate the complete update before publishing any part to the renderer.
     ErrorOr<void> configure_display(ScreenRects, Optional<u64> display, double frames_per_second);

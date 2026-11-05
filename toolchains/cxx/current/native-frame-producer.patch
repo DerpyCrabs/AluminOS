@@ -1,0 +1,281 @@
+--- a/Libraries/LibWeb/Page/Page.h
++++ b/Libraries/LibWeb/Page/Page.h
+@@ -8,6 +8,10 @@
+  */
+ 
+ #pragma once
++#include <AK/Platform.h>
++#ifdef AK_OS_ALUMINOS
++#    include <AluminOSNativeRuntime/NativeFrameCapture.h>
++#endif
+ 
+ #include <AK/Assertions.h>
+ #include <AK/ByteBuffer.h>
+@@ -488,6 +492,10 @@
+     void container_fullscreen_complete(HTML::CrossProcessId hosted_root_id);
+     void container_unfullscreen_complete(HTML::CrossProcessId hosted_root_id);
+ 
++#ifdef AK_OS_ALUMINOS
++    void set_native_frame_capture(RefPtr<AluminOS::NativeFrameCapture> capture) { m_native_frame_capture = move(capture); }
++    RefPtr<AluminOS::NativeFrameCapture> native_frame_capture() const { return m_native_frame_capture; }
++#endif
+     ViewportIsFullscreen viewport_is_fullscreen() const { return m_viewport_is_fullscreen; }
+     void set_viewport_is_fullscreen(ViewportIsFullscreen);
+     void did_deny_fullscreen_window();
+@@ -688,6 +696,9 @@
+     using PendingFullscreenOperation = Variant<PendingFullscreenEnter, PendingFullscreenExit>;
+ 
+     Queue<PendingFullscreenOperation> m_pending_fullscreen_operations;
++#ifdef AK_OS_ALUMINOS
++    RefPtr<AluminOS::NativeFrameCapture> m_native_frame_capture;
++#endif
+     ViewportIsFullscreen m_viewport_is_fullscreen { ViewportIsFullscreen::No };
+     bool m_fullscreen_ipc_sent_to_ui { false };
+     bool m_processing_fullscreen_operations { false };
+--- a/Libraries/LibWeb/HTML/LocalNavigable.cpp
++++ b/Libraries/LibWeb/HTML/LocalNavigable.cpp
+@@ -7079,6 +7079,9 @@
+     if (is_top_level_traversable() && !document.layout_is_known_stale())
+         keyboard_scroll_state = page().take_keyboard_scroll_state_for_compositor(0);
+     return Compositor::SealedPresentation {
++#ifdef AK_OS_ALUMINOS
++        .native_capture = page().native_frame_capture(),
++#endif
+         .paint_config = paint_config,
+         .visual_context_tree = move(visual_context_tree),
+         .sends_visual_context_tree = sends_visual_context_tree,
+--- a/Libraries/LibWeb/Compositor/NavigablePresenter.h
++++ b/Libraries/LibWeb/Compositor/NavigablePresenter.h
+@@ -5,6 +5,10 @@
+  */
+ 
+ #pragma once
++#include <AK/Platform.h>
++#ifdef AK_OS_ALUMINOS
++#    include <AluminOSNativeRuntime/NativeFrameCapture.h>
++#endif
+ 
+ #include <AK/AtomicRefCounted.h>
+ #include <AK/Mutex.h>
+@@ -50,6 +54,9 @@
+ // What a frame is built from that its navigable and document held where the frame began, sealed there: the frame reaches
+ // neither of them again before it is presented.
+ struct SealedPresentation {
++#ifdef AK_OS_ALUMINOS
++    RefPtr<AluminOS::NativeFrameCapture> native_capture;
++#endif
+     AK_ALLOC_WITH_KMALLOC;
+ 
+     // The recording's paint config.
+--- a/Libraries/LibWeb/Compositor/NavigablePresenter.cpp
++++ b/Libraries/LibWeb/Compositor/NavigablePresenter.cpp
+@@ -95,6 +95,9 @@
+ 
+     m_last_frame_presented_by = sealed.presented_by;
+     CompositorFrame frame;
++#ifdef AK_OS_ALUMINOS
++    frame.native_capture = sealed.native_capture;
++#endif
+     frame.context_id = sealed.context_id;
+     frame.present_viewport_rect = sealed.present_viewport_rect;
+     bool const display_list_is_unchanged = published.has_value() && m_compositor_display_list == published->display_list;
+@@ -170,6 +173,9 @@
+     if (!source || source != m_compositor_display_list || !m_compositor_visual_context_tree.has_value())
+         return nullptr;
+     auto sealed = make<SealedPresentation>();
++#ifdef AK_OS_ALUMINOS
++    sealed->native_capture = committed.native_capture;
++#endif
+     sealed->paint_config = committed.paint_config;
+     sealed->visual_context_tree = *m_compositor_visual_context_tree;
+     sealed->scroll_state_snapshot = committed.scroll_state_snapshot;
+--- a/Libraries/LibWeb/Compositor/CompositorFrame.h
++++ b/Libraries/LibWeb/Compositor/CompositorFrame.h
+@@ -5,6 +5,10 @@
+  */
+ 
+ #pragma once
++#include <AK/Platform.h>
++#ifdef AK_OS_ALUMINOS
++#    include <AluminOSNativeRuntime/NativeFrameCapture.h>
++#endif
+ 
+ #include <AK/AtomicRefCounted.h>
+ #include <AK/NonnullRefPtr.h>
+@@ -24,6 +28,9 @@
+ // What a navigable hands its compositor context for one frame. The frame owns everything its messages carry, so it
+ // can be handed to the compositor from any thread.
+ struct CompositorFrame {
++#ifdef AK_OS_ALUMINOS
++    RefPtr<AluminOS::NativeFrameCapture> native_capture;
++#endif
+     AK_ALLOC_WITH_KMALLOC;
+ 
+     // A newly recorded display list, with the visual context tree, resources and scroll state it paints with.
+--- a/Libraries/LibWeb/Compositor/CompositorConnection.cpp
++++ b/Libraries/LibWeb/Compositor/CompositorConnection.cpp
+@@ -224,7 +224,7 @@
+             return false;
+     }
+     if (frame.present_viewport_rect.has_value()) {
+-        auto encoded_message = MUST(Messages::CompositorWebContentServer::PresentFrame::static_encode(context_id, *frame.present_viewport_rect));
++        auto encoded_message = MUST(Messages::CompositorWebContentServer::PresentNativeFrame::static_encode(context_id, *frame.present_viewport_rect, frame.native_capture));
+         if (!post(encoded_message))
+             return false;
+     }
+--- a/Services/WebContent/WebContentServer.ipc
++++ b/Services/WebContent/WebContentServer.ipc
+@@ -1,3 +1,4 @@
++#include <AluminOSNativeRuntime/NativeFrameCaptureIPC.h>
+ #include <LibCore/SharedVersion.h>
+ #include <LibGfx/Color.h>
+ #include <LibGfx/Rect.h>
+@@ -147,6 +148,7 @@
+     complete_history_operation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Optional<i32> target_entry_step, u64 session_history_entry_count) =|
+ 
+     set_viewport(Web::PageId page_id, Web::DevicePixelSize size, double device_pixel_ratio, Web::ViewportIsFullscreen is_fullscreen) =|
++    set_native_viewport(Web::PageId page_id, Web::DevicePixelSize size, double device_pixel_ratio, Web::ViewportIsFullscreen is_fullscreen, RefPtr<AluminOS::NativeFrameCapture> capture) =|
+     set_viewport_is_fullscreen(Web::PageId page_id, Web::ViewportIsFullscreen is_fullscreen) =|
+     deny_fullscreen_window(Web::PageId page_id) =|
+ 
+--- a/Services/WebContent/ConnectionFromClient.h
++++ b/Services/WebContent/ConnectionFromClient.h
+@@ -174,6 +174,7 @@
+     virtual void reject_navigation_api_traversal(Web::PageId page_id, Web::HTML::CrossProcessId operation_id) override;
+     virtual void complete_history_operation(Web::PageId page_id, Web::HTML::CrossProcessId operation_id, Optional<i32> target_entry_step, u64 session_history_entry_count) override;
+     virtual void set_viewport(Web::PageId page_id, Web::DevicePixelSize, double device_pixel_ratio, Web::ViewportIsFullscreen is_fullscreen) override;
++    virtual void set_native_viewport(Web::PageId, Web::DevicePixelSize, double, Web::ViewportIsFullscreen, RefPtr<AluminOS::NativeFrameCapture>) override;
+     virtual void set_viewport_is_fullscreen(Web::PageId page_id, Web::ViewportIsFullscreen is_fullscreen) override;
+     virtual void deny_fullscreen_window(Web::PageId page_id) override;
+     virtual void key_event(Web::PageId page_id, Web::KeyEvent) override;
+--- a/Services/WebContent/ConnectionFromClient.cpp
++++ b/Services/WebContent/ConnectionFromClient.cpp
+@@ -918,6 +918,21 @@
+     page->page().history_executor().complete_ui_history_operation(operation_id, target_entry_step);
+ }
+ 
++void ConnectionFromClient::set_native_viewport(Web::PageId page_id, Web::DevicePixelSize size, double scale, Web::ViewportIsFullscreen fullscreen, RefPtr<AluminOS::NativeFrameCapture> capture)
++{
++    if (capture && (size != Web::DevicePixelSize(capture->width, capture->height))) {
++        did_misbehave("native capture viewport mismatch");
++        return;
++    }
++    if (auto page = this->page(page_id); page.has_value()) {
++        // Both values change on the WebContent owner before any rendering task
++        // can seal a new frame. Previously sealed frames retain their old capture.
++        page->page().set_native_frame_capture(move(capture));
++        page->set_viewport(size, scale);
++        page->page().set_viewport_is_fullscreen(fullscreen);
++    }
++}
++
+ void ConnectionFromClient::set_viewport(Web::PageId page_id, Web::DevicePixelSize size, double device_pixel_ratio, Web::ViewportIsFullscreen is_fullscreen)
+ {
+     if (auto page = this->page(page_id); page.has_value()) {
+--- a/Services/Compositor/CompositorWebContentServer.ipc
++++ b/Services/Compositor/CompositorWebContentServer.ipc
+@@ -1,3 +1,4 @@
++#include <AluminOSNativeRuntime/NativeFrameCaptureIPC.h>
+ #include <AK/NonnullRefPtr.h>
+ #include <AK/Optional.h>
+ #include <LibCompositing/DisplayList/AccumulatedVisualContext.h>
+@@ -86,5 +87,6 @@
+     request_rendering_opportunity(Web::CompositorContextId context_id, double maximum_frames_per_second) =|
+     hurry_rendering_opportunity(Web::CompositorContextId context_id) =|
+     present_frame(Web::CompositorContextId context_id, Gfx::IntRect viewport_rect) =|
++    present_native_frame(Web::CompositorContextId context_id, Gfx::IntRect viewport_rect, RefPtr<AluminOS::NativeFrameCapture> capture) =|
+     request_screenshot(Web::CompositorContextId context_id, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap) =|
+ }
+--- a/Services/Compositor/ConnectionFromWebContent.h
++++ b/Services/Compositor/ConnectionFromWebContent.h
+@@ -92,6 +92,7 @@
+     virtual void request_rendering_opportunity(Web::CompositorContextId, double maximum_frames_per_second) override;
+     virtual void hurry_rendering_opportunity(Web::CompositorContextId) override;
+     virtual void present_frame(Web::CompositorContextId, Gfx::IntRect viewport_rect) override;
++    virtual void present_native_frame(Web::CompositorContextId, Gfx::IntRect, RefPtr<AluminOS::NativeFrameCapture>) override;
+     virtual void request_screenshot(Web::CompositorContextId, Compositing::ScreenshotRequestId request_id, Gfx::ShareableBitmap target_bitmap) override;
+ 
+     virtual void dispatch_mouse_event_to_web_content(u64 page_id, Web::MouseEvent const&) override;
+--- a/Services/Compositor/ConnectionFromWebContent.cpp
++++ b/Services/Compositor/ConnectionFromWebContent.cpp
+@@ -618,6 +618,12 @@
+     m_compositor_state->viewport_size_updated(context_id, viewport_size, device_pixel_ratio, window_resize_in_progress);
+ }
+ 
++void ConnectionFromWebContent::present_native_frame(Web::CompositorContextId context, Gfx::IntRect viewport, RefPtr<AluminOS::NativeFrameCapture> capture)
++{
++    if (!context_is_owned_by_this_connection(context)) return;
++    m_compositor_state->present_native_frame(context, viewport, move(capture));
++}
++
+ void ConnectionFromWebContent::present_frame(Web::CompositorContextId context_id, Gfx::IntRect viewport_rect)
+ {
+     if (!context_is_owned_by_this_connection(context_id))
+--- a/Services/Compositor/CompositorState.h
++++ b/Services/Compositor/CompositorState.h
+@@ -159,6 +159,7 @@
+     void set_context_visibility(Web::CompositorContextId, Compositing::ContextVisibility);
+     void set_context_presents_from_cpu_memory(Web::CompositorContextId, bool);
+     void present_frame(Web::CompositorContextId, Gfx::IntRect viewport_rect);
++    void present_native_frame(Web::CompositorContextId, Gfx::IntRect, RefPtr<AluminOS::NativeFrameCapture>);
+     // Delivers the rendering opportunity a context requested now rather than at the next display tick: a
+     // viewport change that arrived while an animation's opportunity was outstanding starts its update at once.
+     void hurry_rendering_opportunity(Web::CompositorContextId);
+--- a/Services/Compositor/CompositorState.cpp
++++ b/Services/Compositor/CompositorState.cpp
+@@ -1516,6 +1516,14 @@
+     context->web_content_client().rendering_opportunity(context_id, frame_time.nanoseconds(), frame_interval);
+ }
+ 
++void CompositorState::present_native_frame(Web::CompositorContextId context_id, Gfx::IntRect viewport, RefPtr<AluminOS::NativeFrameCapture> capture)
++{
++    auto* context = context_if_present(context_id);
++    if (!context) return;
++    context->set_native_frame_capture(move(capture));
++    present_frame(context_id, viewport);
++}
++
+ void CompositorState::present_frame(Web::CompositorContextId context_id, Gfx::IntRect viewport_rect)
+ {
+     auto* context = context_if_present(context_id);
+--- a/Services/Compositor/ContextState.h
++++ b/Services/Compositor/ContextState.h
+@@ -5,6 +5,10 @@
+  */
+ 
+ #pragma once
++#include <AK/Platform.h>
++#ifdef AK_OS_ALUMINOS
++#    include <AluminOSNativeRuntime/NativeFrameCapture.h>
++#endif
+ 
+ #include <AK/Function.h>
+ #include <AK/HashMap.h>
+@@ -62,6 +66,13 @@
+ 
+ public:
+     AK_ALLOC_WITH_KMALLOC;
++#ifdef AK_OS_ALUMINOS
++    void set_native_frame_capture(RefPtr<AluminOS::NativeFrameCapture> capture) { m_native_capture = move(capture); m_native_capture_set = true; }
++private:
++    RefPtr<AluminOS::NativeFrameCapture> m_native_capture;
++    bool m_native_capture_set { false };
++public:
++#endif
+ 
+     struct AsyncScrollResult {
+         Compositing::AsyncScrollEnqueueResult enqueue_result;
+--- a/Services/Compositor/ContextState.cpp
++++ b/Services/Compositor/ContextState.cpp
+@@ -2135,8 +2135,9 @@
+     auto const& presented_scroll_state_snapshot = stretched_scroll_state_snapshot.has_value() ? *stretched_scroll_state_snapshot : m_scroll_state_snapshot;
+     auto frame = m_presenter.prepare_frame(display_list_player, pending_frame, frame_content(presented_scroll_state_snapshot, composited_context_resolver));
+ #ifdef AK_OS_ALUMINOS
+-    if (frame.has_value() && m_scene.display_list())
+-        frame->native_capture = m_scene.display_list()->native_frame_capture();
++    if (frame.has_value())
++        frame->native_capture = m_native_capture_set ? m_native_capture
++            : (m_scene.display_list() ? m_scene.display_list()->native_frame_capture() : nullptr);
+ #endif
+     return frame;
+ }
