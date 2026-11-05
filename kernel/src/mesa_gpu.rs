@@ -244,9 +244,12 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     let surface=gpu.render_scanout_surface().expect("native scanout mode");
     let budget=gpu.render_vram_capacity().expect("scanout budget baseline");
     let mut previous=0;
+    let mut retained_va=0;
     for _ in 0..2 {
         let (id,va)=gpu.render_acquire_scanout().expect("inactive scanout import");
         assert!(id!=previous && va!=0);
+        if retained_va!=0 {assert_eq!(va,retained_va,"cancelled scanout reuses its retained translation");}
+        retained_va=va;
         assert!(gpu.render_acquire_scanout().is_err(),"exclusive scanout producer");
         assert!(gpu.render_memory_map(id).is_err(),"scanout has no CPU mapping");
         let (alias,_)=gpu.render_allocate_view(surface.bytes as u64,4096,0,None).expect("scanout alias");

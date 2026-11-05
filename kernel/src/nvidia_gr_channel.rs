@@ -11,6 +11,7 @@ pub(super) struct Channel {
     commands:RetainedBuffer,methods:RetainedBuffer,context:gr_context::Context,
     entries:alloc::vec::Vec<[u32;2]>,
     memory:alloc::vec::Vec<gr_context::Memory>,vram:alloc::vec::Vec<Vram>,views:alloc::vec::Vec<View>,
+    retained_scanout:alloc::vec::Vec<Vram>,
     #[cfg(feature="test-nvidia-compute")] probe_alias:Option<crate::nvidia_gpu_va::Lease>,
     instance:u64,class:gr::Class,class_engine:u32,compute_engine:Option<u32>,copy_engine:Option<u32>,token:Option<u32>,
     #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
@@ -58,7 +59,7 @@ impl Channel {
             vm::Reservation {va:windows.local,bytes:gr::ComputeWindows::BYTES}];
         let context=gr_context::Context::prepare(domain,frames,info,0,&mappings,&reserved,1<<32,1<<38)?;
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,compute_engine:None,copy_engine:None,token:None,
-            entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),vram:alloc::vec::Vec::new(),views:alloc::vec::Vec::new(),
+            entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),vram:alloc::vec::Vec::new(),views:alloc::vec::Vec::new(),retained_scanout:alloc::vec::Vec::new(),
             #[cfg(feature="test-nvidia-compute")] probe_alias:None,
             put:0,serial:0,pending:None,external_busy:false,failed:false,windows,
             #[cfg(feature="test-nvidia-compute")] compute})
@@ -100,6 +101,29 @@ impl Channel {
     }
     pub(super) fn vram_handle(&self,id:u64)->Option<u32> {
         self.vram.iter().find(|m|m.lease.identity()==id).map(|m|m.handle)
+    }
+    /// Display-owned backing outlives the render VM. Reuse its translation,
+    /// but mint a fresh client identity; retired imports stay inaccessible.
+    pub(super) unsafe fn acquire_scanout_mapping(&mut self,physical:u64,bytes:u64,handle:u32)->Result<(u64,u64),Error> {
+        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
+        let Some(index)=self.retained_scanout.iter().position(|m|m.physical==physical && m.lease.bytes()==bytes && m.handle==handle) else {
+            // SAFETY: caller retains this display backing until VM teardown.
+            return unsafe {self.attach_vram(physical,bytes,4096,handle)};
+        };
+        self.vram.try_reserve(1).map_err(|_|HostError::NoMemory)?;
+        let lease=self.context.renew_va(&self.retained_scanout[index].lease)?;
+        let mut mapping=self.retained_scanout.swap_remove(index);
+        mapping.lease=lease;
+        let result=(mapping.lease.identity(),mapping.lease.address());
+        self.vram.push(mapping);Ok(result)
+    }
+    /// Caller excludes future GPU references; aliases and pending commands
+    /// prevent retirement. Cached translations die with the external VM root.
+    pub(super) unsafe fn retain_scanout_mapping(&mut self,id:u64)->Result<(),Error> {
+        if self.failed || self.pending.is_some() || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
+        let index=self.vram.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
+        self.retained_scanout.try_reserve(1).map_err(|_|HostError::NoMemory)?;
+        self.retained_scanout.push(self.vram.swap_remove(index));Ok(())
     }
     pub(super) fn vram_physical(&self,id:u64)->Result<u64,Error> {
         self.vram.iter().find(|m|m.lease.identity()==id).map(|m|m.physical).ok_or(HostError::Invalid.into())

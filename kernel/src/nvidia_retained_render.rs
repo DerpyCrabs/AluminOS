@@ -229,13 +229,13 @@ impl RetainedDisplay {
         self.control.failed=true;
         // SAFETY: RetainedDisplay owns the RM registration and physical range;
         // failed publication quarantines it with the rest of the device.
-        let (id,va)=unsafe {render.channel.attach_vram(physical,bytes,4096,handle)}?;
+        let (id,va)=unsafe {render.channel.acquire_scanout_mapping(physical,bytes,handle)}?;
         render.scanout.push(ScanoutLease {id,output:index,slot,presented:false,pending:false});
         self.control.failed=false;Ok((id,va))
     }
     /// Producer must complete all writes and exclude future GPU references to
     /// the acquired surface before calling. Completion retires the old display
-    /// surface; freeing this render mapping never frees display-owned storage.
+    /// surface; retiring this import never frees display-owned storage.
     pub unsafe fn render_present_scanout(&mut self,id:u64)->Result<u64,Error> {
         // SAFETY: forward the completed producer and exclusion guarantee.
         unsafe {self.render_begin_scanout(id)?;}
@@ -292,9 +292,9 @@ impl RetainedDisplay {
         if self.control.failed {return Err(HostError::Denied.into());}
         if let Some(index)=self.render.as_ref().and_then(|r|r.scanout.iter().position(|s|s.id==id)) {
             if self.render.as_ref().unwrap().scanout[index].pending {return Err(HostError::Denied.into());}
-            // Revoke only the render mapping. The display keeps physical storage
-            // even when this surface is currently being scanned out.
-            unsafe {self.render.as_mut().unwrap().channel.detach_vram(id)?;}
+            // Revoke this import's identity, retaining the display-owned
+            // translation privately until reacquisition or render VM teardown.
+            unsafe {self.render.as_mut().unwrap().channel.retain_scanout_mapping(id)?;}
             self.render.as_mut().unwrap().scanout.remove(index);return Ok(());
         }
         if let Some(handle)=self.render.as_ref().filter(|r|r.live).and_then(|r|r.channel.vram_handle(id)) {

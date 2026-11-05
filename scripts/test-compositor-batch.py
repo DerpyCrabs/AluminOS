@@ -115,7 +115,7 @@ start=source.index('pub extern "C" fn aluminos_compositor_v1_tick()')
 tick=source[start:source.index('/// # Safety',start)]
 start=source.index('    pub(crate) fn notify_compositor(')
 notify=source[start:source.index('\n    }',start)+6]
-tick_fixture=r'''
+tick_fixture='#[path="'+str(ROOT/'kernel/src/compositor_deadline.rs')+'"] mod compositor_deadline;\n'+r'''
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 static INPUT:AtomicBool=AtomicBool::new(false);
 static POLLS:AtomicU64=AtomicU64::new(0);
@@ -134,7 +134,7 @@ struct Wait;impl Wait{
   if epoch.load(Ordering::Acquire)==observed {PARKS.fetch_add(1,Ordering::Relaxed);} Ok(())
  }
 }
-struct Owner{compositor:AtomicU64,wake:Wake,compositor_epoch:AtomicU64,compositor_wait:Wait,host:Host}
+struct Owner{compositor:AtomicU64,wake:Wake,compositor_epoch:AtomicU64,compositor_deadline:AtomicU64,compositor_wait:Wait,host:Host}
 impl Owner{
  fn check(&self){}
  fn die(&self)->!{panic!("owner mismatch")}
@@ -144,7 +144,7 @@ impl Owner{
   INPUT.load(Ordering::Relaxed)
  }
 }
-static OWNER:Owner=Owner{compositor:AtomicU64::new(9),wake:Wake,compositor_epoch:AtomicU64::new(0),compositor_wait:Wait,host:Host};
+static OWNER:Owner=Owner{compositor:AtomicU64::new(9),wake:Wake,compositor_epoch:AtomicU64::new(0),compositor_deadline:AtomicU64::new(0),compositor_wait:Wait,host:Host};
 struct Services;impl Services{fn get(&self)->&'static Owner{&OWNER}}
 static SERVICES:Services=Services;
 '''+tick+'\nimpl Owner {\n'+notify+'\n}\n'+r'''

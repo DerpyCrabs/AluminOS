@@ -10,7 +10,7 @@ demand=(ROOT/'kernel/src/nvidia_display.rs').read_text().split('#[derive(Default
 shutdown=(ROOT/'kernel/src/nvidia_retained_shutdown.rs').read_text()
 shutdown=shutdown[shutdown.index('impl RetainedControl {'):shutdown.index('impl RetainedDisplay {')]
 render=(ROOT/'kernel/src/nvidia_retained_render.rs').read_text()
-render=render[render.index('    fn render_control('):render.index('    /// Native device callbacks')]
+render=render[render.index('fn render_control('):render.index('    /// Native device callbacks')]
 fixture=r'''
 #![allow(dead_code)]
 extern crate alloc;

@@ -75,6 +75,9 @@ impl Context {
     pub(super) fn allocate_va(&mut self,bytes:u64,alignment:u64,bounds:core::ops::Range<u64>,fixed:Option<u64>)->Result<crate::nvidia_gpu_va::Lease,Error> {
         self.addresses.allocate(bytes,alignment,bounds,fixed).map_err(|_|HostError::NoMemory.into())
     }
+    pub(super) fn renew_va(&mut self,lease:&crate::nvidia_gpu_va::Lease)->Result<crate::nvidia_gpu_va::Lease,Error> {
+        self.addresses.renew(lease).map_err(|_|HostError::Invalid.into())
+    }
     /// Caller drains this VM, retains backing, and keeps it stopped on any
     /// failure or until the following TLB invalidation has completed.
     pub(super) unsafe fn set_ram_binding(&mut self,lease:&crate::nvidia_gpu_va::Lease,

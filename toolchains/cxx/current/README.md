@@ -167,6 +167,19 @@ scripts/remote.sh run --target x86_64 --case browser-nvidia --timeout 120`.
 The harness selects the highest-refresh discovered output, moves the actual
 focused page there, and checks its engine rate separately from frame cadence.
 
+Display-owned scanout translations now remain private to the render VM between
+frames. Reacquisition renews the client identity without rebuilding page tables;
+active scanout, pending flips and alias references still prevent early reuse.
+`mind/run.fAgDZiK4` passed both native Mesa qualification cycles, including
+cancel/reacquire, stale identities, alias retention, pixel checks and teardown.
+Diagnostic startup readback must also wait for the other output's render fence:
+one output's display retirement alone does not make the shared command buffer idle.
+`mind/run.Uq0Cwg23` then passed both browser animation/shutdown cycles. Active
+composition encoding medians were approximately 0.05 ms on both outputs, with
+zero CPU texture-upload bytes. Output 1's observed presentation medians remained
+11.55/10.62 ms with missed refresh periods, so sustained 120 FPS is still unproven.
+The preceding startup-readback failure remains archived in `mind/run.m3g7RwsW`.
+
 ## Browser video qualification
 
 Build the current browser package with `ALUMINOS_MESA_STOP=1` in addition to the

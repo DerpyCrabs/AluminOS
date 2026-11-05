@@ -124,7 +124,10 @@ impl Backend {
         let count=self.pending.len();
         let Some(index)=(0..count).map(|n|(self.next_poll+n)%count).find(|&i|self.pending[i]) else{return Ok(None);};
         self.next_poll=(index+1)%count;
-        if self.expected[index].is_some() && !self.renderer.as_mut().ok_or(-13)?.render_ready()? {return Ok(None);}
+        // A diagnostic readback reuses the scene command buffer. Retiring this
+        // output does not imply another output's render has completed.
+        let capture=index==0 && self.snapshot.is_none() && self.native_snapshot_after.is_some_and(|serial|self.serials[0]>=serial);
+        if (self.expected[index].is_some() || capture) && !self.renderer.as_mut().ok_or(-13)?.render_ready()? {return Ok(None);}
         let result=self.renderer.as_mut().ok_or(-13)?.poll_output(index)?;
         let Some(r)=result else{return Ok(None);};
         self.pending[index]=false;self.frame=self.serials[index];self.current_output=index;
@@ -141,7 +144,7 @@ impl Backend {
             self.snapshot=Some(pixels);
             verified=expected.width() as usize*expected.height() as usize;
         }
-        if index==0 && self.snapshot.is_none() && self.native_snapshot_after.is_some_and(|serial|self.serials[0]>=serial) {
+        if capture {
             let (width,height,pixels)=self.renderer.as_mut().ok_or(-13)?.capture_scanout()?;
             let hash=pixels.iter().fold(0xcbf29ce484222325u64,|h,&b|(h^u64::from(b)).wrapping_mul(0x100000001b3));
             crate::browser_guest::native_failure(format_args!("gpu-native-capture frame={} virtual={:#x} width={width} height={height} pitch={} bytes={} hash={hash:016x}",self.serials[index],pixels.as_ptr() as usize,width as usize*4,pixels.len()));

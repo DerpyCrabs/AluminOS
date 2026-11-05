@@ -67,6 +67,14 @@ impl Space {
         }
         Ok(lease.address+offset..lease.address+offset+bytes)
     }
+    /// Replace a retired client's identity while retaining its address range.
+    /// Physical mapping/backing lifetime remains the VM owner's responsibility.
+    pub fn renew(&mut self,lease:&Lease)->Result<Lease,Error> {
+        let region=self.regions.iter_mut().find(|r|r.id==lease.id).ok_or(Error::Foreign)?;
+        let id=NEXT_ID.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|v|v.checked_add(1)).map_err(|_|Error::Exhausted)?;
+        region.id=id;
+        Ok(Lease {id,address:lease.address,bytes:lease.bytes})
+    }
     /// This releases address reservation only, not physical storage. The caller
     /// must revoke all GPU translations before making the range reusable.
     pub fn release(&mut self,lease:&Lease)->Result<(),Error> {

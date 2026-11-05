@@ -3,6 +3,21 @@ mod va;
 use va::{Space,Error};
 const BASE:u64=0x200000;
 #[test]
+fn va_renew_preserves_reservation_and_revokes_previous_identity() {
+    let mut s=Space::new(BASE..BASE+8192,[]).unwrap();
+    let a=s.allocate(8192,4096,BASE..BASE+8192,None).unwrap();
+    let b=s.renew(&a).unwrap();
+    assert_ne!(a.identity(),b.identity());
+    assert_eq!((a.address(),a.bytes()),(b.address(),b.bytes()));
+    assert_eq!(s.subrange(&a,0,4096),Err(Error::Foreign));
+    assert_eq!(s.release(&a),Err(Error::Foreign));
+    assert!(matches!(s.renew(&a),Err(Error::Foreign)));
+    assert!(matches!(s.allocate(4096,4096,BASE..BASE+8192,None),Err(Error::Exhausted)));
+    assert_eq!(s.subrange(&b,0,8192),Ok(BASE..BASE+8192));
+    s.release(&b).unwrap();
+    assert_eq!(s.allocate(8192,4096,BASE..BASE+8192,None).unwrap().address(),BASE);
+}
+#[test]
 fn va_excludes_context_windows_and_initial_mappings() {
     let mut s=Space::new(BASE..1<<49,[BASE..BASE+4096,1<<32..1<<38,1<<44..(1<<44)+(1<<33)]).unwrap();
     let a=s.allocate(8192,65536,BASE..1<<49,None).unwrap();

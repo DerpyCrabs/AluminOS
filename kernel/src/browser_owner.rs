@@ -448,7 +448,9 @@ impl BrowserOwner {
     fn poll_input(&self)->bool {
         self.assert_state_context();
         #[cfg(feature="test-browser-mesa")]
-        if let Some((index,stamp,uploaded,textures,draws,verified,log))=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|_|self.die()) {
+        if let Some((index,stamp,uploaded,textures,draws,verified,log))=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|error| {
+            crate::browser_guest::native_failure(format_args!("gpu-retirement failed error={error}"));self.die()
+        }) {
             self.state(|s|s.complete_gpu_frame(index,self.host.now_ns()).unwrap_or_else(|_|self.die()));
             if verified!=0 {crate::browser_guest::native_failure(format_args!("gpu-scanout shell=2 pixels={verified} verified=1"));}
             if log {
