@@ -2,6 +2,7 @@
 #include "../services/NativeBrowser.h"
 #include "../services/NativeBrowserViews.h"
 #include "../services/NativeShellDocuments.h"
+#include "../services/NativeInputEvents.h"
 #include "../../../../personality/browser-shell/Bindings.h"
 #include <LibJS/Runtime/AbstractOperations.h>
 #include <LibJS/Runtime/FunctionObject.h>
@@ -56,8 +57,8 @@ void install_probe_bindings(JS::Realm& realm, JS::Object& global, u64 view)
 }
 constexpr auto page_html = "<!doctype html><title>native-frontend</title><style>html{background:blue}body{margin:0}div{position:absolute;left:40px;top:20px;width:40px;height:40px;background:red}</style><div></div>"sv;
 AK::Atomic<unsigned> frame_capture_releases { 0 }, rejected_capture_releases { 0 };
-void release_frame_capture(u64 id) { VERIFY(id == 1 || id == 2); frame_capture_releases.fetch_add(1); }
-struct Observed { AK::Atomic<bool> frame { false }, resized { false }, captured { false }, resized_capture { false }, second { false }, survivor_resized { false }; AK::Atomic<unsigned> requests { 0 }, retired { 0 }; };
+void release_frame_capture(u64 id) { VERIFY(id == 1 || id == 2 || id == 3); frame_capture_releases.fetch_add(1); }
+struct Observed { AK::Atomic<bool> frame { false }, resized { false }, captured { false }, resized_capture { false }, recaptured { false }, second { false }, survivor_resized { false }; AK::Atomic<unsigned> requests { 0 }, retired { 0 }; };
 class Presentation final : public AluminOS::NativePresentation {
 public:
     explicit Presentation(Observed& observed) : m_observed(observed) { }
@@ -94,7 +95,8 @@ public:
                 m_observed.captured.store(true);
             }
             if (m_capture && content.size() == Gfx::IntSize(64,48)) {
-                VERIFY(m_capture->id == 2 && m_capture->view == 41 && m_capture->width == 64 && m_capture->height == 48);
+                VERIFY((m_capture->id == 2 || m_capture->id == 3) && m_capture->view == 41 && m_capture->width == 64 && m_capture->height == 48);
+                if (m_capture->id == 3) { VERIFY(m_capture->revision == 13); m_observed.recaptured.store(true); }
                 m_observed.resized_capture.store(true);
             }
             if (bitmap->width() == 128) m_observed.frame.store(true);
@@ -183,6 +185,12 @@ public:
 }
 uint32_t current_browser_probe()
 {
+    VERIFY(AluminOS::native_key_event(2,0x41,0,'a',0).is_error());
+    VERIFY(AluminOS::native_key_event(1,0x41,0,0xd800,0).is_error());
+    VERIFY(AluminOS::native_key_event(1,0xffffffff,0,'a',0).is_error());
+    VERIFY(AluminOS::native_pointer_event(6,0,0,0,0,0,0,0).is_error());
+    VERIFY(AluminOS::native_pointer_event(0,0,0,3,0,0,0,0).is_error());
+    VERIFY(AluminOS::native_pointer_event(2,0,0,0,32,0,0,0).is_error());
     Observed observed;
     AluminOS::NativeShellDocuments documents;
     shell_documents = &documents;
@@ -386,13 +394,17 @@ uint32_t current_browser_probe()
             MUST(view.configure_frame(AluminOS::NativeFrameCapture::adopt(2,41,12,64,48,release_frame_capture)));
             while ((!observed.resized.load() || !observed.resized_capture.load()) && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
+            MUST(view.configure_frame(AluminOS::NativeFrameCapture::adopt(3,41,13,64,48,release_frame_capture)));
+            while (!observed.recaptured.load() && !timeout) Core::EventLoop::current().pump();
+            VERIFY(!timeout);
             VERIFY(app->open_page_for_new_tab(WebView::IsPrivate::Yes).is_error());
             observed.second.store(false);
             bool survivor_title = false, survivor_loaded = false, bridge_title = false, bridge_absent = false, bindings_ready = false;
             unsigned bridge_calls = 0;
+            bool input_ready = false, input_verified = false;
             auto& survivor = *MUST(views.create(43,{96,64}));
             survivor.on_load_finish = [&](auto const&) { survivor_loaded = true; };
-            survivor.on_title_change = [&](Utf16String const& value) { survivor_title = value == "survivor-tab"sv; bridge_title = value == "native-bridge-ready"sv; bridge_absent = value == "bridge-absent"sv; bindings_ready = value == "native-bindings-ready"sv; };
+            survivor.on_title_change = [&](Utf16String const& value) { survivor_title = value == "survivor-tab"sv; bridge_title = value == "native-bridge-ready"sv; bridge_absent = value == "bridge-absent"sv; bindings_ready = value == "native-bindings-ready"sv; input_ready = value == "native-input-ready"sv; input_verified = value == "native-input-verified"sv; };
             survivor.load_html(R"HTML(<!doctype html><title>survivor-tab</title><style>html{background:lime}div{position:fixed;right:0;bottom:0;width:8px;height:8px;background:red}</style><div></div><script>
                 document.addEventListener('aluminos-native-ready', () => { if (shellProbe.answer() === 42) document.title = 'native-bindings-ready'; });
                 document.addEventListener('WebUILoaded', () => ladybird.sendMessage('probe', {value:7}));
@@ -407,6 +419,25 @@ uint32_t current_browser_probe()
             VERIFY(survivor.attach_native_bindings(bindings).error().code() == EALREADY);
             while (!bindings_ready && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
+            survivor.set_has_system_focus(true);
+            survivor.run_javascript(R"JS(
+                { let down = false, up = false, wheel = false;
+                  const done = () => { if (down && up && wheel) document.title = 'native-input-verified'; };
+                  document.addEventListener('keydown', e => { down = e.isTrusted && e.key === 'a'; done(); }, {once:true});
+                  document.addEventListener('keyup', e => { up = e.isTrusted && e.key === 'a'; done(); }, {once:true});
+                  document.addEventListener('wheel', e => { wheel = e.isTrusted && e.deltaY === 120; done(); }, {once:true});
+                  document.title = 'native-input-ready'; }
+            )JS"_string);
+            while (!input_ready && !timeout) Core::EventLoop::current().pump();
+            VERIFY(!timeout);
+            auto* input_view = views.find(43);
+            VERIFY(input_view && input_view != views.find(41));
+            input_view->enqueue_input_event(MUST(AluminOS::native_key_event(1,0x41,0,'a',0)));
+            input_view->enqueue_input_event(MUST(AluminOS::native_key_event(0,0x41,0,'a',0)));
+            input_view->enqueue_input_event(MUST(AluminOS::native_pointer_event(4,8,9,0,0,0,0,120)));
+            while (!input_verified && !timeout) Core::EventLoop::current().pump();
+            VERIFY(!timeout);
+
             auto ui = MUST(AluminOS::NativeWebUI::attach(survivor, [&](auto& channel, auto name, auto data) {
                 VERIFY(name == "probe"sv && data.is_object() && data.as_object().get_i32("value"sv) == 7);
                 VERIFY(++bridge_calls == 1);
@@ -459,7 +490,7 @@ uint32_t current_browser_probe()
     while (!frontend->finished() && !expired) Core::EventLoop::current().pump();
     VERIFY(!expired && MUST(frontend->join(AK::Duration::from_seconds(2))) == 0);
     deadline->stop();
-    VERIFY(frame_capture_releases.load() == 2);
+    VERIFY(frame_capture_releases.load() == 3);
     compositor->request_stop();
     VERIFY(MUST(compositor->join(AK::Duration::from_seconds(2))) == 0);
     network->request_stop();

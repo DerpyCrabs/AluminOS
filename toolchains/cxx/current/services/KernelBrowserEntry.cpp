@@ -4,6 +4,7 @@
 #include "NativeBrowser.h"
 #include "NativeBrowserViews.h"
 #include "NativeShellDocuments.h"
+#include "NativeInputEvents.h"
 #include "BrowserServices.h"
 #include "KernelHttpBackend.h"
 #ifdef ALUMINOS_CURRENT_DESKTOP
@@ -19,6 +20,7 @@ extern "C" u64 aluminos_ux_trace_v1_revision();
 #include "../runtime/BrowserEventLoop.h"
 #include "../../../../personality/libc/browser-entry/entry.h"
 #include <AK/Atomic.h>
+#include <AK/HashTable.h>
 #include <AK/Mutex.h>
 #include "../../../../personality/browser-shell/Embedding.h"
 #include <AK/AtomicRefCounted.h>
@@ -28,6 +30,9 @@ extern "C" u64 aluminos_ux_trace_v1_revision();
 #include <LibCore/Timer.h>
 #include <LibGfx/Bitmap.h>
 #include <LibGfx/Font/FontDatabase.h>
+#include <LibWeb/DOM/Event.h>
+#include <LibWeb/HTML/Window.h>
+#include <LibJS/Runtime/VM.h>
 #include <LibURL/Parser.h>
 #include <LibWebView/CanonicalTraversable.h>
 #include <stdio.h>
@@ -140,6 +145,8 @@ struct Root {
     NativeShellDocuments documents;
     HashMap<u64, AluminOSShell::InstallBindings> shell_installers;
     u64 last_view { 0 };
+    HashMap<u64, Web::DevicePixelSize> sizes;
+    HashTable<u64> pending_configures;
 #ifdef ALUMINOS_CURRENT_DESKTOP
     pthread_t gpu_thread {};
     bool gpu_started { false };
@@ -273,6 +280,8 @@ u32 post_views(Function<void(NativeBrowserViews&)> command)
 }
 u32 post_view(u64 id, Function<void(NativeBrowserView&)> command)
 {
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root || !root->sizes.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
     return post_views([id, command = move(command)](auto& views) {
         if (auto* view = views.find(id)) command(*view);
     });
@@ -306,6 +315,7 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
     root = new Root { manager.release_value(), make<Core::EventLoop>() };
     root->shared->view_id = view;
     root->last_view = view;
+    root->sizes.set(view,{width,height});
     auto fonts = AluminOS::initialize_native_resources();
     if (fonts.is_error()) { root->closed = true; return ALUMINOS_BROWSER_ENTRY_RESOURCE; }
     auto& catalog = Gfx::FontDatabase::the().install_system_font_provider(fonts.release_value());
@@ -362,6 +372,14 @@ extern "C" uint32_t aluminos_browser_entry_v1_pump(u32 count)
     if (!root || root->closed || count > 64) return ALUMINOS_BROWSER_ENTRY_STATE;
     for (u32 i=0;i<count;++i) {
         if (aluminos_browser_v1_quit_requested() || root->shared->stopping.load()) return ALUMINOS_BROWSER_ENTRY_STATE;
+        // Configure notifications have no rejection return. Retain one per
+        // window until admitted, and capture the latest accepted OS layout.
+        Vector<u64> admitted;
+        for (auto id : root->pending_configures) {
+            auto size = root->sizes.get(id);
+            if (!size.has_value() || !aluminos_shell_v1_resize(id,static_cast<int>(size->width()),static_cast<int>(size->height()))) admitted.append(id);
+        }
+        for (auto id : admitted) root->pending_configures.remove(id);
         root->loop->pump();
     }
     return 0;
@@ -372,18 +390,32 @@ extern "C" uint32_t aluminos_browser_entry_v1_navigate(uint8_t const* bytes,size
     auto url=parse_url(bytes,length);if(url.is_error())return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
     return post([url=url.release_value()](auto& view) {view.load(url);});
 }
-extern "C" uint32_t aluminos_browser_entry_v1_resize(u32 width,u32 height)
+extern "C" u32 aluminos_shell_v1_resize(u64 id,u32 width,u32 height)
 {
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root || root->closed || !root->sizes.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
     if(!dimensions(width,height))return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
 #ifdef ALUMINOS_CURRENT_DESKTOP
-    aluminos_browser_v1_assert_owner_thread();
-    if (!root || root->closed || root->shared->stopping.load()) return ALUMINOS_BROWSER_ENTRY_STATE;
-    return post([capture = capture_frame(root->shared->view_id,width,height)](auto& view) {
+    auto status = post_view(id,[capture = capture_frame(id,width,height)](auto& view) {
         MUST(view.configure_frame(capture));
     });
 #else
-    return post([width,height](auto& view) {view.resize({width,height});});
+    auto status = post_view(id,[width,height](auto& view) {view.resize({width,height});});
 #endif
+    if (!status) root->sizes.set(id,{width,height});
+    return status == ALUMINOS_BROWSER_ENTRY_QUEUE_FULL ? ALUMINOS_INTERACTION_BUSY : status;
+}
+extern "C" u32 aluminos_browser_entry_v1_resize(u32 width,u32 height)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root) return ALUMINOS_BROWSER_ENTRY_STATE;
+    auto status = aluminos_shell_v1_resize(root->shared->view_id,width,height);
+    return status == ALUMINOS_INTERACTION_BUSY ? ALUMINOS_BROWSER_ENTRY_QUEUE_FULL : status;
+}
+extern "C" void aluminos_shell_v1_configure_ready(u64 id)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (root && !root->closed && root->sizes.contains(id)) root->pending_configures.set(id);
 }
 extern "C" uint32_t aluminos_browser_entry_v1_close()
 {
@@ -404,41 +436,48 @@ extern "C" uint32_t aluminos_browser_entry_v1_close()
 #endif
     return result.is_error() || result.value()!=0 ? ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR : 0;
 }
-extern "C" uint32_t aluminos_browser_entry_v1_key(u32 down,u32 key,u32 modifiers,u32 scalar,u32 repeat)
+extern "C" u32 aluminos_shell_v1_key(u64 id,u32 down,u32 key,u32 modifiers,u32 scalar,u32 repeat)
 {
-    if(down>1 || repeat>1 || modifiers>31 || scalar>0x10ffff || (scalar>=0xd800 && scalar<=0xdfff))return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
-    switch(key) {
-#define __ENUMERATE_KEY_CODE(name, text, value) case value: break;
-        ENUMERATE_KEY_CODES
-#undef __ENUMERATE_KEY_CODE
-        default:return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
-    }
-    Web::KeyEvent event { .type=down?Web::KeyEvent::Type::KeyDown:Web::KeyEvent::Type::KeyUp,
-        .key=static_cast<Web::UIEvents::KeyCode>(key), .modifiers=static_cast<Web::UIEvents::KeyModifier>(modifiers),
-        .code_point=scalar,.repeat=bool(repeat),.should_insert_text=down && scalar!=0 };
-    return post([event=move(event)](auto& view) mutable {view.enqueue_input_event(move(event));});
+    aluminos_browser_v1_assert_owner_thread();
+    auto event = native_key_event(down,key,modifiers,scalar,repeat);
+    if (event.is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    auto status = post_view(id,[event = event.release_value()](auto& view) mutable { view.enqueue_input_event(move(event)); });
+    return status == ALUMINOS_BROWSER_ENTRY_QUEUE_FULL ? ALUMINOS_INTERACTION_BUSY : status;
 }
-extern "C" uint32_t aluminos_browser_entry_v1_pointer(u32 kind,i32 x,i32 y,u32 button,u32 buttons,u32 modifiers,i32 dx,i32 dy)
+extern "C" u32 aluminos_shell_v1_pointer(u64 id,u32 kind,i32 x,i32 y,u32 button,u32 buttons,u32 modifiers,i32 dx,i32 dy)
 {
-    if(kind>5 || button>16 || (button && (button&(button-1))) || buttons>31 || modifiers>31)return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
-    Web::MouseEvent::Type type=Web::MouseEvent::Type::MouseMove;
-    switch(kind) {
-        case 0:case 5:type=Web::MouseEvent::Type::MouseDown;break;
-        case 1:type=Web::MouseEvent::Type::MouseUp;break;
-        case 3:type=Web::MouseEvent::Type::MouseLeave;break;
-        case 4:type=Web::MouseEvent::Type::MouseWheel;break;
-    }
-    Web::MouseEvent event { .type=type,.position={x,y},.screen_position={x,y},
-        .button=static_cast<Web::UIEvents::MouseButton>(button),.buttons=static_cast<Web::UIEvents::MouseButton>(buttons),
-        .modifiers=static_cast<Web::UIEvents::KeyModifier>(modifiers),.wheel_delta_x=double(dx),.wheel_delta_y=double(dy),
-        .wheel_tick_120ths_x=Web::wheel_tick_120ths_from_pixel_delta(dx,Web::WheelDeltaPrecision::Discrete),
-        .wheel_tick_120ths_y=Web::wheel_tick_120ths_from_pixel_delta(dy,Web::WheelDeltaPrecision::Discrete),.click_count=kind==5?2:1 };
-    return post([event=move(event)](auto& view) mutable {view.enqueue_input_event(move(event));});
+    aluminos_browser_v1_assert_owner_thread();
+    auto event = native_pointer_event(kind,x,y,button,buttons,modifiers,dx,dy);
+    if (event.is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    auto status = post_view(id,[event = event.release_value()](auto& view) mutable { view.enqueue_input_event(move(event)); });
+    return status == ALUMINOS_BROWSER_ENTRY_QUEUE_FULL ? ALUMINOS_INTERACTION_BUSY : status;
 }
-extern "C" uint32_t aluminos_browser_entry_v1_interaction_focus(u32 active)
+extern "C" u32 aluminos_browser_entry_v1_key(u32 down,u32 key,u32 modifiers,u32 scalar,u32 repeat)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root) return ALUMINOS_BROWSER_ENTRY_STATE;
+    auto status = aluminos_shell_v1_key(root->shared->view_id,down,key,modifiers,scalar,repeat);
+    return status == ALUMINOS_INTERACTION_BUSY ? ALUMINOS_BROWSER_ENTRY_QUEUE_FULL : status;
+}
+extern "C" u32 aluminos_browser_entry_v1_pointer(u32 kind,i32 x,i32 y,u32 button,u32 buttons,u32 modifiers,i32 dx,i32 dy)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root) return ALUMINOS_BROWSER_ENTRY_STATE;
+    auto status = aluminos_shell_v1_pointer(root->shared->view_id,kind,x,y,button,buttons,modifiers,dx,dy);
+    return status == ALUMINOS_INTERACTION_BUSY ? ALUMINOS_BROWSER_ENTRY_QUEUE_FULL : status;
+}
+extern "C" u32 aluminos_shell_v1_interaction_focus(u64 id,u32 active)
 {
     if(active>1)return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
-    return post([active](auto& view) {view.set_has_system_focus(bool(active));});
+    auto status = post_view(id,[active](auto& view) {view.set_has_system_focus(bool(active));});
+    return status == ALUMINOS_BROWSER_ENTRY_QUEUE_FULL ? ALUMINOS_INTERACTION_BUSY : status;
+}
+extern "C" u32 aluminos_browser_entry_v1_interaction_focus(u32 active)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root) return ALUMINOS_BROWSER_ENTRY_STATE;
+    auto status = aluminos_shell_v1_interaction_focus(root->shared->view_id,active);
+    return status == ALUMINOS_INTERACTION_BUSY ? ALUMINOS_BROWSER_ENTRY_QUEUE_FULL : status;
 }
 // The current upstream frontend's asynchronous editor protocol still needs an
 // adapter to the OS Interaction service. Do not report an empty editor as success.
@@ -495,6 +534,7 @@ extern "C" u32 aluminos_shell_v1_create(u64 id, u32 width, u32 height,
     });
     if (!status) {
         root->last_view = id;
+        root->sizes.set(id,{width,height});
         root->shell_installers.set(id,installer);
     }
     return status;
@@ -533,6 +573,23 @@ extern "C" u32 aluminos_shell_v1_close(u64 id)
         // already in flight. UI/page/GPU retirement completes independently.
         root->documents.revoke(id);
         root->shell_installers.remove(id);
+        root->sizes.remove(id);
+        root->pending_configures.remove(id);
     }
     return status;
+}
+
+extern "C" void aluminos_shell_v1_notify(u64 id)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root || root->closed || root->shared->stopping.load()) return;
+    auto result = root->documents.invoke(id,[](u64, JS::VM& vm) -> u32 {
+        auto& global = vm.current_realm()->global_object();
+        auto* window = Web::Bindings::window_from_global_object(global);
+        VERIFY(window);
+        window->dispatch_event(*Web::DOM::Event::create(global,"aluminos-shell-state"_fly_string));
+        return 0;
+    });
+    // Notifications before binding or after revocation have no recipient.
+    if (result.is_error()) VERIFY(result.error().code() == ENOENT);
 }

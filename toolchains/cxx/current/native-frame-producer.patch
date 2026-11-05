@@ -150,7 +150,7 @@
      virtual void key_event(Web::PageId page_id, Web::KeyEvent) override;
 --- a/Services/WebContent/ConnectionFromClient.cpp
 +++ b/Services/WebContent/ConnectionFromClient.cpp
-@@ -918,6 +918,21 @@
+@@ -918,6 +918,25 @@
      page->page().history_executor().complete_ui_history_operation(operation_id, target_entry_step);
  }
  
@@ -166,6 +166,10 @@
 +        page->page().set_native_frame_capture(move(capture));
 +        page->set_viewport(size, scale);
 +        page->page().set_viewport_is_fullscreen(fullscreen);
++        // A configure token can change without changing the viewport. Reuse
++        // the recorded display list, but seal/present it with the new capture.
++        page->page().local_traversable()->set_needs_repaint();
++        page->page().client().request_frame();
 +    }
 +}
 +

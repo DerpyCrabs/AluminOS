@@ -428,9 +428,24 @@ on the Web/OS owner. Invocation uses upstream execution-context preparation and
 microtask cleanup; navigation or explicit revocation denies further callbacks.
 The actual entry uses it for shell creation/invocation/close, and keeps metadata
 per native view. UI admission waits for frontend readiness before desktop startup
-returns. Remaining shell input, profile and retirement APIs still prevent full
+returns. Remaining shell IME, profile and retirement APIs still prevent full
 desktop deployment. `spark-2/run.xT7NGv3U` passed the real frontend fixture with
 live invocation, revocation inside the callback, duplicate-binding rejection and
 rejection after navigation; its host `outcome.json` records success. This tests
 the document binding, not the complete desktop entry. Entry compilation receipts
 are under Spark `target/ladybird-upgrade/shell-entry-documents-*-build.log`.
+
+Native key/pointer conversion is shared by the primary browser and shell-window
+entry points. Focus and input use native view identities; closed IDs are rejected
+before admission. Resize carries a fresh layout capture, and configure-ready
+notifications remain pending under queue backpressure instead of being dropped.
+Shell-state notifications invoke the active trusted document on the Web/OS owner.
+
+`spark-2/run.x3o6lBNE` passed actual DOM keydown/keyup/wheel delivery and renewed
+frame capture with unchanged viewport dimensions, including pixel comparison and
+balanced capture release. The latter exposed a real missing presentation: native
+metadata changes now request a frame through PageClient and bypass the compositor's
+unchanged-pixels suppression. Existing backing-store damage tracking repairs a
+stale selected buffer; an already-current buffer skips painting. Earlier failed
+runs `run.7USqEw2t`, `run.bUYRxVLb`, and `run.sr71ZaTm` remain retained. This verifies
+CPU-backed component behavior, not the full desktop deployment or GPU frame rate.

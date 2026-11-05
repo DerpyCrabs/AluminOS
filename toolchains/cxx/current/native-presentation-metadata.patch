@@ -1,0 +1,70 @@
+--- a/Services/Compositor/ContextPresenter.h
++++ b/Services/Compositor/ContextPresenter.h
+@@ -125,6 +125,9 @@
+ 
+     Optional<PreparedFrame> prepare_frame(DisplayListPlayerSkia&, PendingFrame, FrameContent const&);
+     void did_submit_prepared_frame(Gfx::IntRect);
++#ifdef AK_OS_ALUMINOS
++    void invalidate_native_presentation_metadata() { m_native_metadata_dirty = true; }
++#endif
+     bool present_synchronously(DisplayListPlayerSkia&, FrameContent const&);
+     void paint_screenshot(DisplayListPlayerSkia&, Gfx::ShareableBitmap&, FrameContent const&);
+ 
+@@ -178,6 +181,9 @@
+     Optional<PendingFrame> m_pending_present_frame;
+     bool m_pending_present_frame_scheduled { false };
+     Optional<Gfx::IntRect> m_presented_frame;
++#ifdef AK_OS_ALUMINOS
++    bool m_native_metadata_dirty { false };
++#endif
+ };
+ 
+ }
+--- a/Services/Compositor/ContextPresenter.cpp
++++ b/Services/Compositor/ContextPresenter.cpp
+@@ -305,7 +305,11 @@
+ 
+     auto damage_rect = frame_damage_for(pending_frame, frame_content);
+     // NB: A changed content rect must still reach the client even if the pixels are identical.
+-    if (damage_rect.is_empty() && m_presented_frame == pending_frame.viewport_rect) {
++    if (damage_rect.is_empty() && m_presented_frame == pending_frame.viewport_rect
++#ifdef AK_OS_ALUMINOS
++        && !m_native_metadata_dirty
++#endif
++    ) {
+         remember_rasterized_frame(pending_frame.viewport_rect.size(), frame_content.presented_scroll_state_snapshot);
+         return {};
+     }
+@@ -315,7 +319,15 @@
+         return {};
+     }
+     auto& back_store = render_target->surface;
+-    paint_current_display_list(display_list_player, back_store, frame_content, render_target->damage_rect);
++#ifdef AK_OS_ALUMINOS
++    // Metadata-only publication still acquires a backing-store lease. Repair an
++    // older selected buffer when necessary, but do not redraw current pixels.
++    if (!m_native_metadata_dirty || !damage_rect.is_empty() || !render_target->damage_rect.is_empty())
++#endif
++        paint_current_display_list(display_list_player, back_store, frame_content, render_target->damage_rect);
++#ifdef AK_OS_ALUMINOS
++    m_native_metadata_dirty = false;
++#endif
+     remember_rasterized_frame(pending_frame.viewport_rect.size(), frame_content.presented_scroll_state_snapshot);
+ 
+     return PreparedFrame {
+--- a/Services/Compositor/ContextState.h
++++ b/Services/Compositor/ContextState.h
+@@ -67,7 +67,12 @@
+ public:
+     AK_ALLOC_WITH_KMALLOC;
+ #ifdef AK_OS_ALUMINOS
+-    void set_native_frame_capture(RefPtr<AluminOS::NativeFrameCapture> capture) { m_native_capture = move(capture); m_native_capture_set = true; }
++    void set_native_frame_capture(RefPtr<AluminOS::NativeFrameCapture> capture)
++    {
++        if (m_native_capture.ptr() != capture.ptr()) m_presenter.invalidate_native_presentation_metadata();
++        m_native_capture = move(capture);
++        m_native_capture_set = true;
++    }
+ private:
+     RefPtr<AluminOS::NativeFrameCapture> m_native_capture;
+     bool m_native_capture_set { false };
