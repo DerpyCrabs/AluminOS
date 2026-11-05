@@ -384,3 +384,13 @@ shutdown. `mind/run.60ihYwI4` passed both A2000 cycles, including a regression t
 destroys the presentation/backing stores before polling and releasing its image,
 and the existing GPU pixel/scanout/retirement checks. This qualifies lifetime
 handling, not current-engine desktop deployment or browser frame rate.
+
+`NativeGpuFrameQueue` retains the latest publication per producer/view while the
+OS consumer is busy, without copying pixels or polling GPU completion. Replacing
+a frame preserves its queue position; admission is bounded to 64 slots and
+rejection leaves ownership with the caller. Unbind/shutdown releases pending
+images after queue mutations, permitting lifecycle callbacks to reenter safely.
+`mind/run.F8rU42zU` passed both A2000 cycles, including synthetic capacity/ownership
+checks and real GPU backing-store coalescing, retained backpressure, dispatch
+ordering and retirement. The working desktop still needs this queue wired into
+its current-engine entry and viewport cropping for oversized resize backings.

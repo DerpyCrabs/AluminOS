@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "NativeSkiaBackend.h"
 #include "NativeGpuPresentation.h"
+#include "NativeGpuFrameQueue.h"
 #include <AK/ScopeGuard.h>
 #include <Compositor/BackingStoreManager.h>
 #include <LibGfx/Bitmap.h>
@@ -123,6 +124,93 @@ void presentation_probe(NativeSkiaBackend& backend)
     VERIFY(stopped == 1 && readers.is_empty() && backend.publication_count() == 0 && released == 8 && captures == 8 && capture_releases == 8);
     fprintf(stderr, "current-gpu-presentation: cpu-copy=none lease-retirement=verified blocked-reuse=verified resize-retention=verified rejection=verified unbind-rebind=verified shutdown=verified\n");
 }
+void queue_policy_probe()
+{
+    struct Reader { unsigned releases { 0 }, polls { 0 }; AluminOS::NativeGpuFrameQueue* shutdown_queue { nullptr }; } readers[8];
+    auto make_frame = [&](size_t index, u64 view) {
+        aluminos_nvk_published_image image {};
+        image.owner = &readers[index];
+        image.release = [](void* owner) { auto& reader = *static_cast<Reader*>(owner); VERIFY(++reader.releases == 1); if (reader.shutdown_queue) reader.shutdown_queue->shutdown(); };
+        image.poll_ready = [](void* owner) -> VkResult { ++static_cast<Reader*>(owner)->polls; return VK_NOT_READY; };
+        return AluminOS::NativeGpuPresentation::Frame { Web::CompositorContextId { view }, {0,0,1,1}, {0,0,1,1}, 1, 1.0, image,
+            AluminOS::NativeFrameCapture::adopt(index + 1, view, index + 1, 1, 1, [](u64) { }) };
+    };
+    AluminOS::NativeGpuFrameQueue queue(2);
+    auto a = make_frame(0, 1), b = make_frame(1, 2), c = make_frame(2, 3), replacement = make_frame(3, 1);
+    VERIFY(queue.admit(1, a) && queue.admit(1, b));
+    VERIFY(!queue.admit(1, c) && readers[2].releases == 0);
+    c.image.release(c.image.owner); // Rejection never steals the caller's owner.
+    VERIFY(queue.admit(1, replacement) && readers[0].releases == 1 && queue.size() == 2);
+    queue.unbind(2, Web::CompositorContextId { 1 }); // Other producer cannot revoke it.
+    VERIFY(queue.size() == 2);
+    VERIFY(queue.dispatch([&](auto const& frame) { VERIFY(frame.capture->id == 4); frame.image.release(frame.image.owner); return true; }));
+    VERIFY(readers[3].releases == 1 && queue.size() == 1);
+    queue.remove_producer(1);
+    VERIFY(readers[1].releases == 1 && queue.size() == 0);
+    auto d = make_frame(4, 4), e = make_frame(5, 5);
+    VERIFY(queue.admit(2, d));
+    queue.shutdown(); queue.shutdown();
+    VERIFY(readers[4].releases == 1 && !queue.admit(2, e) && readers[5].releases == 0);
+    e.image.release(e.image.owner);
+    AluminOS::NativeGpuFrameQueue nested(2);
+    auto f = make_frame(6, 6), g = make_frame(7, 7);
+    readers[6].shutdown_queue = &nested;
+    VERIFY(nested.admit(1, f) && nested.admit(1, g));
+    nested.unbind(1, Web::CompositorContextId { 6 });
+    VERIFY(nested.size() == 0);
+    for (auto const& reader : readers) VERIFY(reader.releases == 1 && reader.polls == 0);
+    fprintf(stderr, "current-gpu-frame-queue: capacity=bounded full-replacement=accepted rejected-owner=retained producer-isolation=verified shutdown=idempotent release-reentry=safe gpu-polls=0\n");
+}
+void queued_presentation_probe(NativeSkiaBackend& backend)
+{
+    using Frame = AluminOS::NativeGpuPresentation::Frame;
+    AluminOS::NativeGpuFrameQueue queue(2);
+    Compositor::BackingStoreManager stores;
+    auto allocation = stores.resize_backing_stores_if_needed({32, 16}, Compositing::WindowResizingInProgress::No, true);
+    VERIFY(allocation.has_value());
+    auto buffers = stores.allocate_backing_stores(*allocation, RefPtr<Gfx::SkiaBackendContext>(backend), true,
+        Compositor::BackingStoreManager::GpuSharing::NativeSurfaces);
+    VERIFY(buffers.has_value());
+    unsigned released = 0;
+    AluminOS::NativeGpuPresentation presentation(backend, [&](Frame const& frame) { return queue.admit(17, frame); },
+        [&](auto context) { queue.unbind(17, context); }, [&] { queue.remove_producer(17); });
+    presentation.set_release_callback([&](auto, i32 bitmap) { ++released; stores.release_buffer(bitmap); });
+    presentation.allocate(Web::CompositorContextId { 7 }, move(buffers->bitmap_ids), move(buffers->native_surfaces));
+    auto submit = [&](u64 view, u64 revision) {
+        auto target = stores.acquire_render_target({{}, {32, 16}});
+        VERIFY(target.has_value());
+        target->surface.canvas().clear(SK_ColorBLUE);
+        stores.complete_rendering(target->bitmap_id, true);
+        auto capture = AluminOS::NativeFrameCapture::adopt(revision, view, revision, 32, 16, [](u64) { });
+        presentation.present_with_capture(Web::CompositorContextId { 7 }, {0,0,32,16}, {0,0,32,16}, target->bitmap_id, 1.0, move(capture));
+    };
+    submit(7, 1); submit(7, 2);
+    VERIFY(queue.size() == 1 && released == 1 && backend.publication_count() == 1 && stores.has_available_buffer());
+    VERIFY(!queue.dispatch([](Frame const& frame) { VERIFY(frame.capture->revision == 2); return false; }));
+    VERIFY(queue.size() == 1 && released == 1);
+    submit(8, 3);
+    VERIFY(queue.size() == 2 && !stores.has_available_buffer());
+    Vector<Frame> readers;
+    VERIFY(queue.dispatch([&](Frame const& frame) { VERIFY(frame.capture->view == 7 && frame.capture->revision == 2); readers.append(frame); return true; }));
+    VERIFY(queue.dispatch([&](Frame const& frame) { VERIFY(frame.capture->view == 8); readers.append(frame); return true; }));
+    VERIFY(queue.size() == 0 && released == 1 && backend.publication_count() == 2);
+    for (auto& frame : readers) {
+        auto deadline = now_ns() + 2000000000;
+        for (;;) {
+            auto status = frame.image.poll_ready(frame.image.owner);
+            if (status == VK_SUCCESS) break;
+            VERIFY(status == VK_NOT_READY && now_ns() < deadline); sched_yield();
+        }
+        frame.image.release(frame.image.owner);
+    }
+    readers.clear();
+    VERIFY(released == 3 && backend.publication_count() == 0);
+    submit(7, 4);
+    presentation.unbind(Web::CompositorContextId { 7 });
+    VERIFY(queue.size() == 0 && released == 4 && backend.publication_count() == 0);
+    presentation.shutdown();
+    fprintf(stderr, "current-gpu-frame-queue: coalescing=latest backpressure=retained fairness=verified transfer=owned unbind=retired publications=0\n");
+}
 void detached_presentation_probe(NativeSkiaBackend& backend)
 {
     Optional<aluminos_nvk_published_image> reader;
@@ -202,5 +290,7 @@ int current_native_backing_probe(NativeSkiaBackend& backend)
     fprintf(stderr, "current-backing: gpu-surfaces=2 shared-cpu-images=0 blocked-reuse=verified resize-retention=verified pixels=verified\n");
     presentation_probe(backend);
     detached_presentation_probe(backend);
+    queue_policy_probe();
+    queued_presentation_probe(backend);
     return 0;
 }
