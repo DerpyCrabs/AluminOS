@@ -38,8 +38,64 @@ public:
     pthread_cond_t done;
     pthread_t thread {};
     bool stopping { false }, completed { false }, joined { false };
+    bool owns_thread { true };
+    bool finishing { false }; // Target-owner only.
+    OwnPtr<ComponentService> service; // Constructed and destroyed on the target owner.
     int status { 0 };
 };
+namespace {
+thread_local ComponentState* s_current_component;
+void complete(NonnullRefPtr<ComponentState> state, int status)
+{
+    VERIFY(!state->service);
+    VERIFY(pthread_mutex_lock(&state->mutex) == 0);
+    VERIFY(!state->completed);
+    state->worker_loop = nullptr;
+    state->status = status;
+    state->completed = true;
+    VERIFY(pthread_cond_broadcast(&state->done) == 0);
+    VERIFY(pthread_mutex_unlock(&state->mutex) == 0);
+    if (auto owner = state->owner_loop->take(); owner) {
+        owner->deferred_invoke([state, status] {
+            state->assert_owner();
+            auto callback = move(state->callback);
+            if (callback) callback(status);
+        });
+    }
+}
+void destroy_service(ComponentState& state)
+{
+    VERIFY(s_current_component == &state);
+    state.finishing = true;
+    if (state.service) {
+        state.service->shutdown();
+        state.service = nullptr;
+    }
+    s_current_component = nullptr;
+}
+int initialize_service(ComponentState& state)
+{
+    VERIFY(!s_current_component);
+    s_current_component = &state;
+    auto initialize = move(state.initializer);
+    auto result = initialize();
+    if (result.is_error()) return result.error().is_errno() ? result.error().code() : EIO;
+    state.service = result.release_value();
+    return 0;
+}
+struct DeferredStart {
+    AK_ALLOC_WITH_KMALLOC;
+    NonnullRefPtr<ComponentState> state;
+    bool ran { false };
+    ~DeferredStart()
+    {
+        if (!ran) {
+            state->initializer = nullptr;
+            complete(state, ECANCELED);
+        }
+    }
+};
+}
 NativeComponent::NativeComponent(NonnullRefPtr<ComponentState> state) : m_state(move(state)) { }
 ErrorOr<NonnullOwnPtr<NativeComponent>> NativeComponent::start(Initializer initialize, size_t stack_size)
 {
@@ -51,7 +107,6 @@ ErrorOr<NonnullOwnPtr<NativeComponent>> NativeComponent::start(Initializer initi
     ScopeGuard destroy_attr = [&] { VERIFY(pthread_attr_destroy(&attr) == 0); };
     result = pthread_attr_setstacksize(&attr, stack_size);
     if (result) return Error::from_errno(result);
-    // The extra reference belongs to the new thread, including its exit path.
     state->ref();
     result = pthread_create(&state->thread, &attr, [](void* pointer) -> void* {
         auto state = adopt_ref(*static_cast<ComponentState*>(pointer));
@@ -62,36 +117,60 @@ ErrorOr<NonnullOwnPtr<NativeComponent>> NativeComponent::start(Initializer initi
             state->worker_loop = Core::EventLoop::current_weak();
             bool stopping = state->stopping;
             VERIFY(pthread_mutex_unlock(&state->mutex) == 0);
-            auto initialize = move(state->initializer);
             if (!stopping) {
-                auto service = initialize();
-                if (service.is_error()) status = service.error().is_errno() ? service.error().code() : EIO;
-                else {
-                    // A stop posted while initialize() ran is already queued.
-                    status = loop.exec();
-                    service.value()->shutdown();
-                }
-            }
-            VERIFY(pthread_mutex_lock(&state->mutex) == 0);
-            state->worker_loop = nullptr;
-            VERIFY(pthread_mutex_unlock(&state->mutex) == 0);
+                status = initialize_service(*state);
+                if (!status) status = loop.exec();
+                destroy_service(*state);
+            } else state->initializer = nullptr;
         }
-        VERIFY(pthread_mutex_lock(&state->mutex) == 0);
-        state->status = status;
-        state->completed = true;
-        VERIFY(pthread_cond_broadcast(&state->done) == 0);
-        VERIFY(pthread_mutex_unlock(&state->mutex) == 0);
-        if (auto owner = state->owner_loop->take(); owner) {
-            owner->deferred_invoke([state, status] {
-                state->assert_owner();
-                auto callback = move(state->callback);
-                if (callback) callback(status);
-            });
-        }
+        complete(state, status);
         return nullptr;
     }, state.ptr());
     if (result) { state->unref(); return Error::from_errno(result); }
     return adopt_own(*new NativeComponent(move(state)));
+}
+ErrorOr<NonnullOwnPtr<NativeComponent>> NativeComponent::start_on_loop(NonnullRefPtr<Core::WeakEventLoopReference> target, Initializer initialize)
+{
+    if (target.ptr() == Core::EventLoop::current_weak().ptr()) return Error::from_errno(EDEADLK);
+    auto loop = target->take();
+    if (!loop) return Error::from_errno(ESRCH);
+    auto state = adopt_ref(*new ComponentState(move(initialize)));
+    state->owns_thread = false;
+    state->worker_loop = target;
+    auto capture = adopt_own(*new DeferredStart { state });
+    loop->deferred_invoke([capture = move(capture)] {
+        capture->ran = true;
+        auto state = capture->state;
+        VERIFY(pthread_mutex_lock(&state->mutex) == 0);
+        bool stopping = state->stopping;
+        VERIFY(pthread_mutex_unlock(&state->mutex) == 0);
+        if (stopping || s_current_component) {
+            state->initializer = nullptr;
+            complete(state, stopping ? 0 : EBUSY);
+            return;
+        }
+        auto status = initialize_service(*state);
+        if (status) {
+            destroy_service(*state);
+            complete(state, status);
+        }
+    });
+    return adopt_own(*new NativeComponent(move(state)));
+}
+void NativeComponent::request_exit(int status)
+{
+    VERIFY(s_current_component);
+    auto state = NonnullRefPtr<ComponentState>(*s_current_component);
+    if (state->owns_thread) { Core::EventLoop::current().quit(status); return; }
+    if (state->finishing) return;
+    state->finishing = true;
+    // A connection's callback can request exit. Destroy its service after that
+    // callback returns, never from inside the object being destroyed.
+    Core::EventLoop::current().deferred_invoke([state, status] {
+        if (s_current_component != state.ptr()) return;
+        destroy_service(*state);
+        complete(state, status);
+    });
 }
 NativeComponent::~NativeComponent()
 {
@@ -125,7 +204,9 @@ void NativeComponent::request_stop()
     VERIFY(pthread_mutex_unlock(&m_state->mutex) == 0);
     if (worker) {
         if (auto loop = worker->take(); loop)
-            loop->deferred_invoke([] { Core::EventLoop::current().quit(0); });
+            loop->deferred_invoke([state = m_state] {
+                if (s_current_component == state.ptr()) NativeComponent::request_exit(0);
+            });
     }
 }
 bool NativeComponent::finished() const
@@ -156,7 +237,7 @@ ErrorOr<int> NativeComponent::join(AK::Duration timeout)
     }
     auto status = m_state->status;
     VERIFY(pthread_mutex_unlock(&m_state->mutex) == 0);
-    if (!m_state->joined) {
+    if (m_state->owns_thread && !m_state->joined) {
         int result = pthread_join(m_state->thread, nullptr);
         if (result) return Error::from_errno(result);
         m_state->joined = true;

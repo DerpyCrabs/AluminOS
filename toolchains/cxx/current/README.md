@@ -47,11 +47,15 @@ Native children have unique upstream child IDs and no fabricated PIDs. Forceful
 termination remains explicitly unsupported; normal teardown is cooperative.
 The executable fixture verifies actual manager registration/removal, channel
 closure, stop requests, late/cancelled callbacks and initialization failures.
+A component can also be hosted on an existing loop owned by another thread.
+Its exit retires the service without quitting that embedding loop; the parent
+continues pumping until dependent services stop. The fixture checks owner-bound
+construction/destruction and rejects a same-owner start that would deadlock.
 The embedding still needs to install the real browser service factories.
 
 Latest accepted GPU/backing-store/IPC/component-lifecycle run:
-`target/remote-evidence/mind/run.qRHWJlfQ/` (invocation
-`run-1793840224074610850-148089`), both complete host cycles successful.
+`target/remote-evidence/mind/run.2RRrhu0q/` (invocation
+`run-1793841213934864868-148316`), both complete host cycles successful.
 Current page pixel evidence: `target/ladybird-upgrade/current-gpu-page.png`.
 Earlier successes and failures remain in ignored per-invocation evidence;
 `outcome.json`, not an intermediate guest PASS, establishes host acceptance.

@@ -7,9 +7,12 @@
 #include <AK/RefPtr.h>
 #include <AK/Time.h>
 
+namespace Core { class WeakEventLoopReference; }
+
 namespace AluminOS {
 // A service owns its connections and VM resources on its component thread.
-// shutdown() runs after that thread's event loop stops, before TLS teardown.
+// shutdown() runs on that owner after service callbacks return. Hosted services
+// leave the embedding loop running; dedicated workers then tear down their TLS.
 class ComponentService {
 public:
     AK_ALLOC_WITH_KMALLOC;
@@ -25,6 +28,10 @@ public:
     using InitResult = ErrorOr<NonnullOwnPtr<ComponentService>>;
     using Initializer = Function<InitResult()>;
     static ErrorOr<NonnullOwnPtr<NativeComponent>> start(Initializer, size_t stack_size);
+    // The embedding keeps the target loop alive until the service has stopped.
+    // The caller must belong to another owner, which receives exit notifications.
+    static ErrorOr<NonnullOwnPtr<NativeComponent>> start_on_loop(NonnullRefPtr<Core::WeakEventLoopReference>, Initializer);
+    static void request_exit(int status);
     ~NativeComponent();
     void on_exit(Function<void(int)>);
     void request_stop();

@@ -17,7 +17,7 @@ public:
     {
         m_transport->set_up_read_hook([this] {
             auto eof = m_transport->read_as_many_messages_as_possible_without_blocking([](auto&&) { VERIFY_NOT_REACHED(); });
-            if (eof == IPC::Transport::ShouldShutdown::Yes) Core::EventLoop::current().quit(0);
+            if (eof == IPC::Transport::ShouldShutdown::Yes) AluminOS::NativeComponent::request_exit(0);
         });
     }
     void shutdown() override { m_transport->close(); }
