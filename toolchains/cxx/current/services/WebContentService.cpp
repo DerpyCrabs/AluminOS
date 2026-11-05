@@ -10,6 +10,7 @@
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/Loader/ResourceLoader.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
+#include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/Platform/RemoteImageCodecPlugin.h>
 #include <LibWeb/WebRTC/WebRTCAgent.h>
 #include <WebContent/ConnectionFromClient.h>
@@ -21,12 +22,14 @@ namespace AluminOS {
 namespace {
 class WebContentService final : public ComponentService {
 public:
-    explicit WebContentService(NonnullOwnPtr<IPC::Transport> transport)
+    WebContentService(NonnullOwnPtr<IPC::Transport> transport, Gfx::SystemFontProvider& fonts, bool layout_test_mode)
+        : m_font_plugin(layout_test_mode, &fonts)
     {
+        Web::Platform::FontPlugin::install(m_font_plugin);
         Web::Platform::EventLoopPlugin::install(m_event_plugin);
         Web::Bindings::initialize_main_thread_vm(Web::HTML::AgentType::SimilarOriginWindow);
         Web::ResourceLoader::initialize(Web::Bindings::main_thread_vm().heap());
-        m_connection = WebContent::ConnectionFromClient::construct(move(transport), false);
+        m_connection = WebContent::ConnectionFromClient::construct(move(transport), layout_test_mode);
         m_connection->on_native_disconnect = [] { NativeComponent::request_exit(0); };
         m_connection->on_request_server_connection = [](auto const& handle, auto client_id, auto const& site) {
             auto transport = handle.create_transport();
@@ -81,13 +84,14 @@ public:
     ~WebContentService() override { VERIFY(!m_connection); }
 private:
     Web::Platform::EventLoopPlugin m_event_plugin;
+    Web::Platform::FontPlugin m_font_plugin;
     RefPtr<WebContent::ConnectionFromClient> m_connection;
     RefPtr<ImageDecoderClient::Client> m_image_client;
     OwnPtr<Web::Platform::RemoteImageCodecPlugin> m_image_plugin;
 };
 }
-NativeComponent::InitResult create_web_content_service(IPC::TransportHandle handle)
+NativeComponent::InitResult create_web_content_service(IPC::TransportHandle handle, Gfx::SystemFontProvider& fonts, bool layout_test_mode)
 {
-    return make<WebContentService>(TRY(handle.create_transport()));
+    return make<WebContentService>(TRY(handle.create_transport()), fonts, layout_test_mode);
 }
 }

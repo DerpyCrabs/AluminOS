@@ -14,14 +14,18 @@
 namespace {
 class Frontend final : public AluminOS::ComponentService {
 public:
-    Frontend(NonnullRefPtr<Core::WeakEventLoopReference> web_owner, bool& verified)
+    Frontend(NonnullRefPtr<Core::WeakEventLoopReference> web_owner, bool& verified, Gfx::SystemFontProvider& fonts, bool dedicated)
         : m_verified(verified)
     {
         auto pair = MUST(IPC::Transport::create_paired());
         m_peer = move(pair.local);
-        m_child = MUST(AluminOS::NativeComponent::start_on_loop(move(web_owner), [handle = move(pair.remote_handle)]() mutable {
-            return AluminOS::create_web_content_service(move(handle));
-        }));
+        auto initialize = [handle = move(pair.remote_handle), &fonts]() mutable {
+            return AluminOS::create_web_content_service(move(handle), fonts, true);
+        };
+        if (dedicated)
+            m_child = MUST(AluminOS::NativeComponent::start(move(initialize), 8 * MiB));
+        else
+            m_child = MUST(AluminOS::NativeComponent::start_on_loop(move(web_owner), move(initialize)));
         m_child->on_exit([this](int status) {
             VERIFY(status == 0 && m_title && m_dom);
             m_child = nullptr;
@@ -68,14 +72,12 @@ private:
     bool m_title { false }, m_dom { false };
 };
 }
-uint32_t current_webcontent_probe()
+uint32_t current_webcontent_probe(bool dedicated)
 {
     auto& fonts = fixture_font_provider();
-    Web::Platform::FontPlugin font_plugin(true, &fonts);
-    Web::Platform::FontPlugin::install(font_plugin);
     bool verified = false, expired = false;
-    auto parent = MUST(AluminOS::NativeComponent::start([target = Core::EventLoop::current_weak(), &verified]() -> AluminOS::NativeComponent::InitResult {
-        return make<Frontend>(target, verified);
+    auto parent = MUST(AluminOS::NativeComponent::start([target = Core::EventLoop::current_weak(), &verified, &fonts, dedicated]() -> AluminOS::NativeComponent::InitResult {
+        return make<Frontend>(target, verified, fonts, dedicated);
     }, 2 * MiB));
     auto timeout = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [&] { expired = true; });
     timeout->start();
@@ -83,6 +85,6 @@ uint32_t current_webcontent_probe()
     timeout->stop();
     if (expired || MUST(parent->join(AK::Duration::from_seconds(2))) != 0 || !verified) return 121;
     Core::ThreadEventQueue::current().process();
-    fprintf(stderr, "current-webcontent: upstream-service=verified native-ipc=verified document=created script=executed layout=verified dom=verified eof=owned-shutdown\n");
+    fprintf(stderr, "current-webcontent: upstream-service=verified native-ipc=verified document=created script=executed layout=verified dom=verified eof=owned-shutdown owner=%s\n", dedicated ? "worker" : "embedding");
     return 0;
 }

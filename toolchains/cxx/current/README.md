@@ -87,6 +87,14 @@ These checks, catalog validation and retained font ownership pass in
 `run-1793845665382267788-1255714`). This qualifies services, not frontend navigation
 or frame rate.
 
+WebContent also runs on a dedicated native worker with its font/event plugins
+owned by the service. The same HTML/JS/layout fixture passes once on the embedding
+owner and once on a worker, including VM retirement and worker join:
+`target/remote-evidence/spark-2/run.OIhjwZtf/` (invocation
+`run-1793846142540771728-1344401`). Keep WebContent and its compositor on separate
+event-loop owners: upstream Canvas and scrolling operations make synchronous IPC
+requests between them. GPU ownership can stay on the native presentation owner.
+
 ## Build and qualify
 
 Build only on Spark 2. Use the isolated native mlibc/libc++ SDK under
