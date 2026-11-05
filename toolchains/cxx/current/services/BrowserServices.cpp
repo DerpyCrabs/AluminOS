@@ -2,6 +2,7 @@
 #include "BrowserServices.h"
 #include "WebContentService.h"
 #include "ImageDecoderService.h"
+#include "MediaService.h"
 #include "RequestService.h"
 #include <AK/Atomic.h>
 #include <AK/AtomicRefCounted.h>
@@ -56,6 +57,11 @@ WebView::Process::NativeFactory browser_service_factory(Gfx::SystemFontProvider&
             return NativeComponent::start_on_loop(http_owner, [handle = move(handle), state]() mutable {
                 return create_request_control_service(move(handle), *state->http);
             });
+        }
+        if (type == WebView::ProcessType::MediaServer) {
+            return NativeComponent::start([handle = move(handle)]() mutable {
+                return create_media_service(move(handle));
+            }, 8 * MiB);
         }
         if (type == WebView::ProcessType::ImageDecoder) {
             return NativeComponent::start([handle = move(handle)]() mutable {

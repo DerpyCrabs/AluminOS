@@ -1,0 +1,135 @@
+--- a/Services/MediaServer/ConnectionFromClient.h
++++ b/Services/MediaServer/ConnectionFromClient.h
+@@ -36,6 +36,10 @@
+     ~ConnectionFromClient() override;
+ 
+     virtual void die() override;
++#ifdef AK_OS_ALUMINOS
++    static void start_native_service(Function<void()>);
++    static void stop_native_service();
++#endif
+ 
+     // Controller only: asks the Browser for this server's connection to the AudioServer.
+     ErrorOr<NonnullOwnPtr<IPC::Transport>> request_audio_server_transport();
+--- a/Services/MediaServer/ConnectionFromClient.cpp
++++ b/Services/MediaServer/ConnectionFromClient.cpp
+@@ -25,8 +25,15 @@
+ 
+ namespace Commands = Media::MediaSourceExtensions::Commands;
+ 
+-static NeverDestroyed<HashMap<int, NonnullRefPtr<ConnectionFromClient>>> s_connections;
+-static int s_next_client_id { 1 };
++#ifdef AK_OS_ALUMINOS
++#    define MEDIA_SERVICE_LOCAL thread_local
++static thread_local OwnPtr<Threading::ThreadPool> s_native_jobs;
++static thread_local Function<void()> s_native_disconnect;
++#else
++#    define MEDIA_SERVICE_LOCAL
++#endif
++static MEDIA_SERVICE_LOCAL NeverDestroyed<HashMap<int, NonnullRefPtr<ConnectionFromClient>>> s_connections;
++static MEDIA_SERVICE_LOCAL int s_next_client_id { 1 };
+ 
+ static int allocate_client_id()
+ {
+@@ -43,10 +50,41 @@
+ 
+ ConnectionFromClient::~ConnectionFromClient() = default;
+ 
++#ifdef AK_OS_ALUMINOS
++void ConnectionFromClient::start_native_service(Function<void()> disconnected)
++{
++    VERIFY(!s_native_jobs && s_connections->is_empty());
++    s_native_disconnect = move(disconnected);
++    s_native_jobs = make<Threading::ThreadPool>();
++}
++
++void ConnectionFromClient::stop_native_service()
++{
++    s_native_disconnect = nullptr;
++    // All connections belong to this component's loop. Retire sessions before
++    // joining jobs, and join jobs before the loop can release queued replies.
++    auto connections = move(*s_connections);
++    s_connections->clear();
++    for (auto& entry : connections) {
++        auto& connection = *entry.value;
++        connection.shutdown();
++        connection.m_playback_sessions.clear();
++        connection.m_media_streams.clear();
++        connection.m_video_presentation_connection = nullptr;
++        connection.m_video_decoder_server_transport_requests.clear();
++    }
++    s_native_jobs = nullptr;
++}
++#endif
++
+ void ConnectionFromClient::die()
+ {
++#ifdef AK_OS_ALUMINOS
++    if (s_native_disconnect) s_native_disconnect();
++#else
+     s_connections->remove(client_id());
+     Core::Process::terminate_immediately(0);
++#endif
+ }
+ 
+ ErrorOr<NonnullOwnPtr<IPC::Transport>> ConnectionFromClient::request_audio_server_transport()
+@@ -177,6 +215,15 @@
+ void ConnectionFromClient::request_file_media_support(u64 request_id, String type, String subtype, Optional<String> codecs_parameter)
+ {
+     auto& main_thread_event_loop = Core::EventLoop::current();
++#ifdef AK_OS_ALUMINOS
++    s_native_jobs->submit([strong_this = NonnullRefPtr(*this), &main_thread_event_loop, request_id, type = move(type), subtype = move(subtype), codecs_parameter = move(codecs_parameter)] mutable {
++        auto info = file_media_support_for(move(type), move(subtype), move(codecs_parameter));
++        main_thread_event_loop.deferred_invoke([strong_this = move(strong_this), request_id, info = move(info)] {
++            if (strong_this->is_open())
++                strong_this->async_file_media_support_reported(request_id, info);
++        });
++    });
++#else
+     auto thread = Threading::Thread::construct("MediaSupport"sv, [strong_this = NonnullRefPtr(*this), &main_thread_event_loop, request_id, type = move(type), subtype = move(subtype), codecs_parameter = move(codecs_parameter)] mutable -> intptr_t {
+         auto info = file_media_support_for(move(type), move(subtype), move(codecs_parameter));
+         main_thread_event_loop.deferred_invoke([strong_this = move(strong_this), request_id, info = move(info)] {
+@@ -187,11 +234,21 @@
+     });
+     thread->start();
+     thread->detach();
++#endif
+ }
+ 
+ void ConnectionFromClient::request_decoder_capabilities(u64 request_id, String codecs_parameter)
+ {
+     auto& main_thread_event_loop = Core::EventLoop::current();
++#ifdef AK_OS_ALUMINOS
++    s_native_jobs->submit([strong_this = NonnullRefPtr(*this), &main_thread_event_loop, request_id, codecs_parameter = move(codecs_parameter)] mutable {
++        auto capabilities = decoder_capabilities_for_codecs(codecs_parameter);
++        main_thread_event_loop.deferred_invoke([strong_this = move(strong_this), request_id, capabilities] {
++            if (strong_this->is_open())
++                strong_this->async_decoder_capabilities_reported(request_id, capabilities);
++        });
++    });
++#else
+     auto thread = Threading::Thread::construct("Capabilities"sv, [strong_this = NonnullRefPtr(*this), &main_thread_event_loop, request_id, codecs_parameter = move(codecs_parameter)] mutable -> intptr_t {
+         auto capabilities = decoder_capabilities_for_codecs(codecs_parameter);
+         main_thread_event_loop.deferred_invoke([strong_this = move(strong_this), request_id, capabilities] {
+@@ -202,6 +259,7 @@
+     });
+     thread->start();
+     thread->detach();
++#endif
+ }
+ 
+ struct DecodedAudioSamples {
+@@ -249,7 +307,12 @@
+     }
+ 
+     auto& main_thread_event_loop = Core::EventLoop::current();
+-    Threading::ThreadPool::the().submit([strong_this = NonnullRefPtr(*this), &main_thread_event_loop, request_id, data = move(data), output_sample_rate] mutable {
++#ifdef AK_OS_ALUMINOS
++    s_native_jobs->submit(
++#else
++    Threading::ThreadPool::the().submit(
++#endif
++        [strong_this = NonnullRefPtr(*this), &main_thread_event_loop, request_id, data = move(data), output_sample_rate] mutable {
+         auto result = decode_audio_data_to_shared_buffer(data, output_sample_rate);
+         main_thread_event_loop.deferred_invoke([strong_this = move(strong_this), request_id, result = move(result)] mutable {
+             if (!strong_this->is_open())
