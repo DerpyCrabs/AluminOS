@@ -42,6 +42,37 @@ class PatchedSource(unittest.TestCase):
                 apply_patches(archive, tree, [first, second])
             self.assertEqual(output.read_text(), updated)
 
+    def test_removed_patch_restores_original_and_removes_added_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / 'source.tar.gz'
+            with tarfile.open(archive, 'w:gz') as tar:
+                data = b'original\n'
+                info = tarfile.TarInfo('upstream/source.cpp')
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+            tree = root / 'tree'
+            tree.mkdir()
+            patch = root / 'change.patch'
+            patch.write_text('--- a/source.cpp\n+++ b/source.cpp\n@@ -1 +1 @@\n-original\n+changed\n'
+                             '--- /dev/null\n+++ b/added.cpp\n@@ -0,0 +1 @@\n+added\n')
+            apply_patches(archive, tree, [patch])
+            self.assertEqual((tree / 'source.cpp').read_text(), 'changed\n')
+            self.assertTrue((tree / 'added.cpp').exists())
+            (tree / 'unrelated.cpp').write_text('owned by another generator\n')
+            bad = root / 'bad.patch'
+            bad.write_text('--- a/source.cpp\n+++ b/source.cpp\n@@ -1 +1 @@\n-does not match\n+bad\n')
+            with self.assertRaises(subprocess.CalledProcessError):
+                apply_patches(archive, tree, [bad])
+            self.assertEqual((tree / 'source.cpp').read_text(), 'changed\n')
+            self.assertTrue((tree / 'added.cpp').exists())
+            apply_patches(archive, tree, [])
+            self.assertEqual((tree / 'source.cpp').read_text(), 'original\n')
+            self.assertFalse((tree / 'added.cpp').exists())
+            self.assertEqual((tree / 'unrelated.cpp').read_text(), 'owned by another generator\n')
+            apply_patches(archive, tree, [])
+            self.assertEqual((tree / 'source.cpp').read_text(), 'original\n')
+
 
 if __name__ == '__main__':
     unittest.main()
