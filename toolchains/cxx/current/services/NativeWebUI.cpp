@@ -7,6 +7,16 @@
 #include <LibURL/URL.h>
 
 namespace AluminOS {
+ErrorOr<void> NativeBrowserView::attach_native_bindings(NonnullRefPtr<NativeDocumentBindings> bindings)
+{
+    if (!page().is_open() || traversable().has_uncommitted_navigation() || url() != URL::about_srcdoc())
+        return Error::from_errno(EINVAL);
+    auto document = traversable().active_document().id();
+    if (m_native_bindings_document == document) return Error::from_errno(EALREADY);
+    m_native_bindings_document = document;
+    page().client().async_install_native_document_bindings(page().id(), document, move(bindings));
+    return {};
+}
 NativeWebUI::NativeWebUI(WebView::WebContentClient& client, Web::PageId page, NonnullOwnPtr<IPC::Transport> transport,
     Web::HTML::CrossProcessId document, Handler handler)
     : WebUI(client, page, move(transport), "aluminos-embedded"_string), m_document(document), m_handler(move(handler))

@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "../services/NativeBrowser.h"
+#include "../../../../personality/browser-shell/Bindings.h"
+#include <LibJS/Runtime/AbstractOperations.h>
+#include <LibJS/Runtime/FunctionObject.h>
+#include <LibWeb/Bindings/MainThreadVM.h>
+#include <LibWeb/HTML/Scripting/TemporaryExecutionContext.h>
+#include <LibGC/Root.h>
 #include "../services/NativeWebUI.h"
 #include "../services/NativeActions.h"
 #include <AK/JsonObject.h>
@@ -16,6 +22,21 @@
 #include <stdio.h>
 
 namespace {
+Optional<AK::ThreadID> binding_owner;
+Optional<GC::Root<JS::Object>> retained_binding;
+void install_probe_bindings(JS::Realm& realm, JS::Object& global, u64 view)
+{
+    VERIFY(binding_owner->is_current_thread() && view == 7 && !retained_binding.has_value());
+    static AluminOSShell::Method const methods[] {
+        { "answer"sv, 0, [](u64 id, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
+            VERIFY(binding_owner->is_current_thread() && id == 7); return JS::Value(42);
+        } },
+    };
+    AluminOSShell::install_bindings(realm, global, view, "shellProbe"sv, methods);
+    auto object = MUST(global.get(Utf16FlyString::from_utf8("shellProbe"sv)));
+    auto function = MUST(object.as_object().get(Utf16FlyString::from_utf8("answer"sv)));
+    retained_binding = GC::make_root(function.as_object());
+}
 constexpr auto page_html = "<!doctype html><title>native-frontend</title><style>html{background:blue}body{margin:0}div{position:absolute;left:40px;top:20px;width:40px;height:40px;background:red}</style><div></div>"sv;
 AK::Atomic<unsigned> frame_capture_releases { 0 };
 void release_frame_capture(u64 id) { VERIFY(id == 1 || id == 2); frame_capture_releases.fetch_add(1); }
@@ -148,6 +169,8 @@ uint32_t current_browser_probe()
     Observed observed;
     auto os_loop = Core::EventLoop::current_weak();
     auto os_owner = AK::ThreadID::current();
+    binding_owner = os_owner;
+    auto bindings = AluminOS::NativeDocumentBindings::create(7, install_probe_bindings);
     AK::Atomic<unsigned> os_calls { 0 };
     RefPtr<Core::WeakEventLoopReference> network_loop;
     Backend source_backend(observed);
@@ -196,6 +219,14 @@ uint32_t current_browser_probe()
             VERIFY(os_owner.is_current_thread());
             os_calls.fetch_add(1);
             if (capability != 7) return Error::from_errno(EACCES);
+            if (name == "stale-binding"sv) {
+                VERIFY(retained_binding.has_value());
+                Web::HTML::TemporaryExecutionContext context(*static_cast<JS::FunctionObject&>(*retained_binding.value()).realm());
+                auto result = JS::call(Web::Bindings::main_thread_vm(), JS::Value(&*retained_binding.value()), JS::js_undefined());
+                VERIFY(result.is_error());
+                retained_binding.clear();
+                return JsonValue(true);
+            }
             if (name == "queue"sv) return data;
             if (name != "probe"sv) return Error::from_errno(ENOTSUP);
             VERIFY(data.is_object() && data.as_object().get_i32("value"sv) == 7);
@@ -277,6 +308,7 @@ uint32_t current_browser_probe()
             view.run_javascript("document.title = screen.width === 1920 && screen.height === 1080 && screen.availHeight === 1040 ? 'native-screen-60' : 'screen-wrong'"_string);
             while (!screen60 && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout && view.display_id() == 11 && view.maximum_frames_per_second() == 60.0);
+            VERIFY(view.attach_native_bindings(bindings).is_error());
             VERIFY(AluminOS::NativeWebUI::attach(view, [](auto&, auto, auto) { VERIFY_NOT_REACHED(); }).is_error());
             {
                 AluminOS::NativeBrowserView second({ 96, 64 });
@@ -294,18 +326,23 @@ uint32_t current_browser_probe()
             VERIFY(!timeout);
             VERIFY(app->open_page_for_new_tab(WebView::IsPrivate::Yes).is_error());
             observed.second.store(false);
-            bool survivor_title = false, survivor_loaded = false, bridge_title = false, bridge_absent = false;
+            bool survivor_title = false, survivor_loaded = false, bridge_title = false, bridge_absent = false, bindings_ready = false;
             unsigned bridge_calls = 0;
             AluminOS::NativeBrowserView survivor({ 96, 64 });
             survivor.on_load_finish = [&](auto const&) { survivor_loaded = true; };
-            survivor.on_title_change = [&](Utf16String const& value) { survivor_title = value == "survivor-tab"sv; bridge_title = value == "native-bridge-ready"sv; bridge_absent = value == "bridge-absent"sv; };
+            survivor.on_title_change = [&](Utf16String const& value) { survivor_title = value == "survivor-tab"sv; bridge_title = value == "native-bridge-ready"sv; bridge_absent = value == "bridge-absent"sv; bindings_ready = value == "native-bindings-ready"sv; };
             survivor.load_html(R"HTML(<!doctype html><title>survivor-tab</title><style>html{background:lime}div{position:fixed;right:0;bottom:0;width:8px;height:8px;background:red}</style><div></div><script>
+                document.addEventListener('aluminos-native-ready', () => { if (shellProbe.answer() === 42) document.title = 'native-bindings-ready'; });
                 document.addEventListener('WebUILoaded', () => ladybird.sendMessage('probe', {value:7}));
                 document.addEventListener('WebUIMessage', e => {
                     if(e.detail.name === 'reply' && e.detail.data.value === 8) document.title = 'native-bridge-ready';
                 });
                 </script>)HTML"sv);
             while ((!survivor_title || !survivor_loaded || !observed.second.load()) && !timeout) Core::EventLoop::current().pump();
+            VERIFY(!timeout);
+            MUST(survivor.attach_native_bindings(bindings));
+            VERIFY(survivor.attach_native_bindings(bindings).error().code() == EALREADY);
+            while (!bindings_ready && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             auto ui = MUST(AluminOS::NativeWebUI::attach(survivor, [&](auto& channel, auto name, auto data) {
                 VERIFY(name == "probe"sv && data.is_object() && data.as_object().get_i32("value"sv) == 7);
@@ -325,14 +362,20 @@ uint32_t current_browser_probe()
             survivor.resize({ 80, 56 });
             while ((!observed.survivor_resized.load() || observed.retired.load() < 2) && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
-            survivor.load_html("<!doctype html><script>document.title = typeof ladybird === 'undefined' ? 'bridge-absent' : 'bridge-leaked'</script>"sv);
+            survivor.load_html("<!doctype html><script>document.title = typeof ladybird === 'undefined' && typeof shellProbe === 'undefined' ? 'bridge-absent' : 'bridge-leaked'</script>"sv);
             VERIFY(!ui->is_current() && !ui->send("late"_string, {}));
             while (!bridge_absent && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout && bridge_calls == 1 && !ui->is_current());
+            bool stale_denied = false;
+            MUST(actions->invoke(7, "stale-binding"_string, {}, [&](int status, JsonValue result) {
+                VERIFY(!status && result.as_bool()); stale_denied = true;
+            }));
+            while (!stale_denied && !timeout) Core::EventLoop::current().pump();
+            VERIFY(!timeout);
             ui->shutdown();
             poll->stop(); deadline->stop();
         }
-        VERIFY(os_calls.load() == 34);
+        VERIFY(os_calls.load() == 35);
         MUST(actions->invoke(7, "queue"_string, {}, [](auto, auto) { VERIFY_NOT_REACHED(); }));
         actions->shutdown(); // Queued local callbacks are cancelled, never called by teardown.
         VERIFY(actions->invoke(7, "queue"_string, {}, [](auto, auto) { VERIFY_NOT_REACHED(); }).error().code() == EPIPE);
@@ -355,6 +398,6 @@ uint32_t current_browser_probe()
     while (!network->finished() && !expired) Core::EventLoop::current().pump();
     VERIFY(!expired); deadline->stop(); network_poll->stop();
     VERIFY(MUST(network->join(AK::Duration::from_seconds(2))) == 0);
-    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate http-backend-owner=os web-owner=os compositor-owner=separate independent-tabs=3 context-retirement=verified close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified frame-capture=sealed-with-viewport capture-release=balanced shutdown=joined\n");
+    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate http-backend-owner=os web-owner=os compositor-owner=separate independent-tabs=3 context-retirement=verified close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip native-bindings=document-scoped stale-binding=denied os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified frame-capture=sealed-with-viewport capture-release=balanced shutdown=joined\n");
     return 0;
 }

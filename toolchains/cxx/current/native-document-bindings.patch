@@ -1,0 +1,52 @@
+--- a/Services/WebContent/WebContentServer.ipc
++++ b/Services/WebContent/WebContentServer.ipc
+@@ -1,3 +1,4 @@
++#include <AluminOSNativeRuntime/NativeDocumentBindingsIPC.h>
+ #include <AluminOSNativeRuntime/NativeFrameCaptureIPC.h>
+ #include <LibCore/SharedVersion.h>
+ #include <LibGfx/Color.h>
+@@ -92,6 +93,7 @@
+     run_webdriver_bidi_command(Web::PageId page_id, u64 command_id, Web::HTML::CrossProcessId navigable_id, String method, JsonValue params) =|
+     set_webdriver_bidi_session_state(Web::WebDriver::BiDiSessionState state) =|
+     connect_to_web_ui(Web::PageId page_id, IPC::TransportHandle handle) =|
++    install_native_document_bindings(Web::PageId page_id, Web::HTML::CrossProcessId document_id, NonnullRefPtr<AluminOS::NativeDocumentBindings> bindings) =|
+     connect_to_native_web_ui(Web::PageId page_id, Web::HTML::CrossProcessId document_id, IPC::TransportHandle handle) =|
+     connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site) =|
+     connect_to_test_endpoint(IPC::TransportHandle handle) =|
+--- a/Services/WebContent/ConnectionFromClient.h
++++ b/Services/WebContent/ConnectionFromClient.h
+@@ -122,6 +122,7 @@
+     virtual void run_webdriver_user_prompt_handling(Web::PageId page_id, u64 request_id) override;
+     virtual void did_handle_webdriver_mouse_event(Web::PageId page_id, u64 request_id) override;
+     virtual void connect_to_web_ui(Web::PageId page_id, IPC::TransportHandle handle) override;
++    virtual void install_native_document_bindings(Web::PageId, Web::HTML::CrossProcessId, NonnullRefPtr<AluminOS::NativeDocumentBindings>) override;
+     virtual void connect_to_native_web_ui(Web::PageId, Web::HTML::CrossProcessId, IPC::TransportHandle) override;
+     virtual void connect_to_request_server(IPC::TransportHandle handle, int client_id, Optional<Utf16String> top_level_site) override;
+     virtual void connect_to_test_endpoint(IPC::TransportHandle handle) override;
+--- a/Services/WebContent/ConnectionFromClient.cpp
++++ b/Services/WebContent/ConnectionFromClient.cpp
+@@ -12,1 +12,2 @@
++#include <LibWeb/DOM/Event.h>
+ #include <AK/Debug.h>
+@@ -475,6 +475,21 @@
+     }
+ }
+ 
++void ConnectionFromClient::install_native_document_bindings(Web::PageId page_id, Web::HTML::CrossProcessId document_id, NonnullRefPtr<AluminOS::NativeDocumentBindings> bindings)
++{
++#ifdef AK_OS_ALUMINOS
++    if (auto page = this->page(page_id); page.has_value()) {
++        auto document = page->page().local_traversable()->active_document();
++        if (!document || document->id() != document_id || document->url() != URL::about_srcdoc() || !document->is_fully_active()) return;
++        auto& realm = document->window()->principal_realm();
++        if (bindings->install(realm, realm.global_object()))
++            document->dispatch_event(Web::DOM::Event::create(realm.global_object(), "aluminos-native-ready"_fly_string));
++    }
++#else
++    did_misbehave("Native document bindings are unavailable");
++#endif
++}
++
+ void ConnectionFromClient::connect_to_native_web_ui(Web::PageId page_id, Web::HTML::CrossProcessId document_id, IPC::TransportHandle handle)
+ {
+ #ifdef AK_OS_ALUMINOS

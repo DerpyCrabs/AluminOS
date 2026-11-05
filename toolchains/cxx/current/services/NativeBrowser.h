@@ -2,6 +2,7 @@
 #pragma once
 #include <LibWebView/Application.h>
 #include <AluminOSNativeRuntime/NativeFrameCapture.h>
+#include <AluminOSNativeRuntime/NativeDocumentBindings.h>
 #include <LibWebView/ViewImplementation.h>
 
 namespace AluminOS {
@@ -31,6 +32,8 @@ public:
     explicit NativeBrowserView(Web::DevicePixelSize);
     ~NativeBrowserView() override;
     void resize(Web::DevicePixelSize);
+    // Trusted embedding HTML only, after load completion. Bound to that document.
+    ErrorOr<void> attach_native_bindings(NonnullRefPtr<NativeDocumentBindings>);
     ErrorOr<void> configure_frame(NonnullRefPtr<NativeFrameCapture>);
     // The desktop supplies the current topology and selected output's rate.
     // Validate the complete update before publishing any part to the renderer.
@@ -41,6 +44,7 @@ public:
 private:
     friend class NativeWebUI;
     Optional<Web::HTML::CrossProcessId> m_web_ui_document;
+    Optional<Web::HTML::CrossProcessId> m_native_bindings_document;
     Web::DevicePixelSize m_size;
     Optional<ScreenRects> screen_rects() const override { return m_screens; }
     Optional<ScreenRects> m_screens;

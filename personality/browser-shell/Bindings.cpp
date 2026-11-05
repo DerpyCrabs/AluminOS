@@ -2,18 +2,32 @@
 #include <AK/Utf16FlyString.h>
 #include <LibJS/Runtime/Object.h>
 #include <LibJS/Runtime/Realm.h>
-#include <aluminos/browser-v1.h>
+#include <AK/ThreadID.h>
+#include <LibJS/Runtime/ErrorTypes.h>
+#include <LibJS/Runtime/VM.h>
+#include <LibWeb/DOM/Document.h>
+#include <LibWeb/HTML/Window.h>
 namespace AluminOSShell {
 void install_bindings(JS::Realm& realm, JS::Object& global, u64 view_id,
     StringView object_name, ReadonlySpan<Method> methods)
 {
-    aluminos_browser_v1_assert_owner_thread();
+    auto owner = AK::ThreadID::current();
+    auto* window = Web::Bindings::window_from_global_object(global);
+    VERIFY(window);
+    auto& document = window->associated_document();
+    auto document_id = document.id();
     auto object = JS::Object::create(realm, nullptr);
     for (auto const& method : methods) {
         VERIFY(method.invoke);
         auto invoke = method.invoke;
         object->define_native_function(realm, Utf16FlyString::from_utf8(method.name),
-            [view_id, invoke](JS::VM& vm) { return invoke(view_id, vm); },
+            [view_id, invoke, owner, document_id](JS::VM& vm) -> JS::ThrowCompletionOr<JS::Value> {
+                VERIFY(owner.is_current_thread());
+                auto* window = Web::Bindings::window_from_global_object(vm.current_realm()->global_object());
+                if (!window || window->associated_document().id() != document_id || !window->associated_document().is_fully_active())
+                    return vm.throw_completion<JS::TypeError>("Native binding belongs to an inactive document"_utf16);
+                return invoke(view_id, vm);
+            },
             method.length, JS::Attribute::Enumerable);
     }
     global.define_direct_property(Utf16FlyString::from_utf8(object_name), object,
