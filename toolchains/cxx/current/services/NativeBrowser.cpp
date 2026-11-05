@@ -67,10 +67,10 @@ void NativeBrowser::create_platform_options(WebView::BrowserOptions& browser,
     requests.maximum_site_request_servers = 0;
     web.site_isolation_mode = WebView::SiteIsolationMode::Disabled;
 }
-NativeBrowserView::NativeBrowserView(Web::DevicePixelSize size)
-    : m_size(size)
+NativeBrowserView::NativeBrowserView(u64 native_id, Web::DevicePixelSize size)
+    : m_native_id(native_id), m_size(size)
 {
-    VERIFY(!size.is_empty());
+    VERIFY(native_id && !size.is_empty());
     initialize_tab(Web::HTML::VisibilityState::Visible);
     handle_resize();
 }
@@ -91,6 +91,7 @@ void NativeBrowserView::resize(Web::DevicePixelSize size)
 }
 ErrorOr<void> NativeBrowserView::configure_frame(NonnullRefPtr<NativeFrameCapture> capture)
 {
+    if (capture->view != m_native_id) return Error::from_errno(EINVAL);
     if (capture->width > INT_MAX || capture->height > INT_MAX) return Error::from_errno(EINVAL);
     m_size = { capture->width, capture->height };
     page().async_set_native_viewport(m_size, device_pixel_ratio(), is_fullscreen(), move(capture));

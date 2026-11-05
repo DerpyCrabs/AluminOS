@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "../services/NativeBrowser.h"
+#include "../services/NativeBrowserViews.h"
 #include "../../../../personality/browser-shell/Bindings.h"
 #include <LibJS/Runtime/AbstractOperations.h>
 #include <LibJS/Runtime/FunctionObject.h>
@@ -27,10 +28,10 @@ Optional<AK::ThreadID> binding_owner;
 Optional<GC::Root<JS::Object>> retained_binding;
 void install_probe_bindings(JS::Realm& realm, JS::Object& global, u64 view)
 {
-    VERIFY(binding_owner->is_current_thread() && view == 7 && !retained_binding.has_value());
+    VERIFY(binding_owner->is_current_thread() && view == 43 && !retained_binding.has_value());
     static AluminOSShell::Method const methods[] {
         { "answer"sv, 0, [](u64 id, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
-            VERIFY(binding_owner->is_current_thread() && id == 7); return JS::Value(42);
+            VERIFY(binding_owner->is_current_thread() && id == 43); return JS::Value(42);
         } },
     };
     AluminOSShell::install_bindings(realm, global, view, "shellProbe"sv, methods);
@@ -39,7 +40,7 @@ void install_probe_bindings(JS::Realm& realm, JS::Object& global, u64 view)
     retained_binding = GC::make_root(function.as_object());
 }
 constexpr auto page_html = "<!doctype html><title>native-frontend</title><style>html{background:blue}body{margin:0}div{position:absolute;left:40px;top:20px;width:40px;height:40px;background:red}</style><div></div>"sv;
-AK::Atomic<unsigned> frame_capture_releases { 0 };
+AK::Atomic<unsigned> frame_capture_releases { 0 }, rejected_capture_releases { 0 };
 void release_frame_capture(u64 id) { VERIFY(id == 1 || id == 2); frame_capture_releases.fetch_add(1); }
 struct Observed { AK::Atomic<bool> frame { false }, resized { false }, captured { false }, resized_capture { false }, second { false }, survivor_resized { false }; AK::Atomic<unsigned> requests { 0 }, retired { 0 }; };
 class Presentation final : public AluminOS::NativePresentation {
@@ -74,11 +75,11 @@ public:
         if ((bitmap->size() == Gfx::IntSize(128, 80) || bitmap->size() == Gfx::IntSize(64, 48))
             && bitmap->get_pixel(2, 2) == Gfx::Color::Blue && bitmap->get_pixel(50, 32) == Gfx::Color::Red) {
             if (m_capture && content.size() == Gfx::IntSize(128,80)) {
-                VERIFY(m_capture->id == 1 && m_capture->view == 7 && m_capture->width == 128 && m_capture->height == 80);
+                VERIFY(m_capture->id == 1 && m_capture->view == 41 && m_capture->width == 128 && m_capture->height == 80);
                 m_observed.captured.store(true);
             }
             if (m_capture && content.size() == Gfx::IntSize(64,48)) {
-                VERIFY(m_capture->id == 2 && m_capture->view == 7 && m_capture->width == 64 && m_capture->height == 48);
+                VERIFY(m_capture->id == 2 && m_capture->view == 41 && m_capture->width == 64 && m_capture->height == 48);
                 m_observed.resized_capture.store(true);
             }
             if (bitmap->width() == 128) m_observed.frame.store(true);
@@ -171,7 +172,8 @@ uint32_t current_browser_probe()
     auto os_loop = Core::EventLoop::current_weak();
     auto os_owner = AK::ThreadID::current();
     binding_owner = os_owner;
-    auto bindings = AluminOS::NativeDocumentBindings::create(7, install_probe_bindings);
+    auto bindings = AluminOS::NativeDocumentBindings::create(43, install_probe_bindings);
+    auto wrong_bindings = AluminOS::NativeDocumentBindings::create(42, install_probe_bindings);
     AK::Atomic<unsigned> os_calls { 0 };
     RefPtr<Core::WeakEventLoopReference> network_loop;
     Backend source_backend(observed);
@@ -269,10 +271,19 @@ uint32_t current_browser_probe()
             VERIFY(app->site_compatibility_data().as_array().size() == 2);
         }
         {
-            OwnPtr<AluminOS::NativeBrowserView> primary = make<AluminOS::NativeBrowserView>(Web::DevicePixelSize { 128, 80 });
-            auto& view = *primary;
+            AluminOS::NativeBrowserViews views;
+            VERIFY(views.create(0,{128,80}).is_error());
+            VERIFY(views.create(41,{0,80}).is_error());
+            auto& view = *MUST(views.create(41,{128,80}));
+            VERIFY(views.find(41) == &view && !views.find(42));
+            VERIFY(views.create(41,{128,80}).is_error());
             frame_capture_releases.store(0);
-            MUST(view.configure_frame(AluminOS::NativeFrameCapture::adopt(1,7,11,128,80,release_frame_capture)));
+            rejected_capture_releases.store(0);
+            VERIFY(view.configure_frame(AluminOS::NativeFrameCapture::adopt(999,42,11,20,20,[](u64 id) {
+                VERIFY(id == 999); rejected_capture_releases.fetch_add(1);
+            })).is_error());
+            VERIFY(rejected_capture_releases.load() == 1 && view.viewport_size() == Web::DevicePixelSize(128,80));
+            MUST(view.configure_frame(AluminOS::NativeFrameCapture::adopt(1,41,11,128,80,release_frame_capture)));
             bool title = false, timeout = false, screen120 = false, screen60 = false;
             view.on_title_change = [&](Utf16String const& value) {
                 title = value == "native-frontend"sv;
@@ -337,24 +348,25 @@ uint32_t current_browser_probe()
             VERIFY(view.attach_native_bindings(bindings).is_error());
             VERIFY(AluminOS::NativeWebUI::attach(view, [](auto&, auto, auto) { VERIFY_NOT_REACHED(); }).is_error());
             {
-                AluminOS::NativeBrowserView second({ 96, 64 });
+                auto& second = *MUST(views.create(42,{96,64}));
                 VERIFY(second.page().id() != view.page().id());
                 VERIFY(&second.page().client() == &view.page().client());
                 bool second_title = false;
                 second.on_title_change = [&](Utf16String const& value) { second_title = value == "second-native-tab"sv; };
                 second.load_html("<!doctype html><title>second-native-tab</title><style>html{background:lime}</style>"sv);
                 while ((!second_title || !observed.second.load()) && !timeout) Core::EventLoop::current().pump();
-                VERIFY(!timeout);
+                VERIFY(!timeout && views.close(42));
+                VERIFY(!views.find(42) && views.create(42,{96,64}).is_error());
             }
             // Closing one tab must leave the shared WebContent and first page live.
-            MUST(view.configure_frame(AluminOS::NativeFrameCapture::adopt(2,7,12,64,48,release_frame_capture)));
+            MUST(view.configure_frame(AluminOS::NativeFrameCapture::adopt(2,41,12,64,48,release_frame_capture)));
             while ((!observed.resized.load() || !observed.resized_capture.load()) && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             VERIFY(app->open_page_for_new_tab(WebView::IsPrivate::Yes).is_error());
             observed.second.store(false);
             bool survivor_title = false, survivor_loaded = false, bridge_title = false, bridge_absent = false, bindings_ready = false;
             unsigned bridge_calls = 0;
-            AluminOS::NativeBrowserView survivor({ 96, 64 });
+            auto& survivor = *MUST(views.create(43,{96,64}));
             survivor.on_load_finish = [&](auto const&) { survivor_loaded = true; };
             survivor.on_title_change = [&](Utf16String const& value) { survivor_title = value == "survivor-tab"sv; bridge_title = value == "native-bridge-ready"sv; bridge_absent = value == "bridge-absent"sv; bindings_ready = value == "native-bindings-ready"sv; };
             survivor.load_html(R"HTML(<!doctype html><title>survivor-tab</title><style>html{background:lime}div{position:fixed;right:0;bottom:0;width:8px;height:8px;background:red}</style><div></div><script>
@@ -366,6 +378,7 @@ uint32_t current_browser_probe()
                 </script>)HTML"sv);
             while ((!survivor_title || !survivor_loaded || !observed.second.load()) && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
+            VERIFY(survivor.attach_native_bindings(wrong_bindings).is_error());
             MUST(survivor.attach_native_bindings(bindings));
             VERIFY(survivor.attach_native_bindings(bindings).error().code() == EALREADY);
             while (!bindings_ready && !timeout) Core::EventLoop::current().pump();
@@ -383,7 +396,9 @@ uint32_t current_browser_probe()
             while (!bridge_title && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             RefPtr<WebView::WebContentPage> primary_page = view.page();
-            primary.clear();
+            VERIFY(views.close(41));
+            VERIFY(!views.find(41) && !views.close(41));
+            VERIFY(views.create(41,{128,80}).is_error());
             VERIFY(!primary_page->is_open() && survivor.page().is_open());
             survivor.resize({ 80, 56 });
             while ((!observed.survivor_resized.load() || observed.retired.load() < 2) && !timeout) Core::EventLoop::current().pump();
@@ -399,6 +414,10 @@ uint32_t current_browser_probe()
             while (!stale_denied && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             ui->shutdown();
+            RefPtr<WebView::WebContentPage> survivor_page = survivor.page();
+            views.clear();
+            VERIFY(!survivor_page->is_open());
+            VERIFY(!views.find(43) && views.create(43,{96,64}).is_error());
             poll->stop(); deadline->stop();
         }
         VERIFY(os_calls.load() == 35);
@@ -424,6 +443,6 @@ uint32_t current_browser_probe()
     while (!network->finished() && !expired) Core::EventLoop::current().pump();
     VERIFY(!expired); deadline->stop(); network_poll->stop();
     VERIFY(MUST(network->join(AK::Duration::from_seconds(2))) == 0);
-    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate http-backend-owner=os web-owner=os compositor-owner=separate independent-tabs=3 context-retirement=verified close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip native-bindings=document-scoped stale-binding=denied frontend-history=verified os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified frame-capture=sealed-with-viewport capture-release=balanced shutdown=joined\n");
+    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate http-backend-owner=os web-owner=os compositor-owner=separate independent-tabs=3 native-view-identities=monotonic retired-view-reuse=rejected context-retirement=verified close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip native-bindings=document-scoped stale-binding=denied frontend-history=verified os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified frame-capture=sealed-with-viewport capture-release=balanced shutdown=joined\n");
     return 0;
 }

@@ -15,6 +15,7 @@ public:
         VERIFY(view && installer);
         return adopt_ref(*new NativeDocumentBindings(view, installer));
     }
+    u64 view() const { return m_view; }
     bool install(JS::Realm& realm, JS::Object& global)
     {
         VERIFY(m_owner.is_current_thread());

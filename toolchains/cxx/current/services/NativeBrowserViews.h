@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include "NativeBrowser.h"
+#include <AK/HashMap.h>
+#include <AK/ThreadID.h>
+
+namespace AluminOS {
+// Frontend-owner registry. IDs come from the OS's monotonically allocated view
+// identities, not from upstream page IDs. Retiring a UI entry only stops new UI
+// commands; renderer/GPU retirement must still complete before native removal.
+class NativeBrowserViews {
+public:
+    ~NativeBrowserViews();
+    ErrorOr<NativeBrowserView*> create(u64, Web::DevicePixelSize);
+    NativeBrowserView* find(u64);
+    bool close(u64);
+    void clear();
+private:
+    AK::ThreadID m_owner { AK::ThreadID::current() };
+    u64 m_last_id { 0 };
+    HashMap<u64, NonnullOwnPtr<NativeBrowserView>> m_views;
+};
+}

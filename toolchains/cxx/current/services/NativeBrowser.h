@@ -30,7 +30,7 @@ private:
 class NativeBrowserView final : public WebView::ViewImplementation {
 public:
     AK_ALLOC_WITH_KMALLOC;
-    explicit NativeBrowserView(Web::DevicePixelSize);
+    NativeBrowserView(u64 native_id, Web::DevicePixelSize);
     ~NativeBrowserView() override;
     void resize(Web::DevicePixelSize);
     AluminOSShell::ViewMetadata metadata() const;
@@ -47,6 +47,7 @@ private:
     friend class NativeWebUI;
     Optional<Web::HTML::CrossProcessId> m_web_ui_document;
     Optional<Web::HTML::CrossProcessId> m_native_bindings_document;
+    u64 const m_native_id;
     Web::DevicePixelSize m_size;
     Optional<ScreenRects> screen_rects() const override { return m_screens; }
     Optional<ScreenRects> m_screens;

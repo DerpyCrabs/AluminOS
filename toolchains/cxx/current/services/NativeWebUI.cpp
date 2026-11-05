@@ -9,6 +9,7 @@
 namespace AluminOS {
 ErrorOr<void> NativeBrowserView::attach_native_bindings(NonnullRefPtr<NativeDocumentBindings> bindings)
 {
+    if (bindings->view() != m_native_id) return Error::from_errno(EINVAL);
     if (!page().is_open() || traversable().has_uncommitted_navigation() || url() != URL::about_srcdoc())
         return Error::from_errno(EINVAL);
     auto document = traversable().active_document().id();

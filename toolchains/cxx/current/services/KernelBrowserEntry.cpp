@@ -3,6 +3,7 @@
 // integration uses CPU presentation; GPU presentation uses the same service
 // factory boundary and is not silently substituted by this entry.
 #include "NativeBrowser.h"
+#include "NativeBrowserViews.h"
 #include "BrowserServices.h"
 #include "KernelHttpBackend.h"
 #include "NativeResources.h"
@@ -30,7 +31,7 @@ struct Shared final : AtomicRefCounted<Shared> {
     Atomic<unsigned> queued { 0 };
     // Published before ready; unchanged until after the component joins.
     RefPtr<Core::WeakEventLoopReference> ui_loop;
-    NativeBrowserView* view { nullptr }; // UI-owner-only, including shutdown.
+    NativeBrowserViews* views { nullptr }; // UI-owner-only, including shutdown.
     u64 view_id { 0 }; // Set before starting the frontend; immutable thereafter.
     Mutex metadata_mutex;
     AluminOSShell::ViewMetadata metadata;
@@ -75,7 +76,7 @@ private:
 class Frontend final : public ComponentService {
 public:
     Frontend(NonnullRefPtr<Shared> shared, NonnullOwnPtr<NativeBrowser> app, Web::DevicePixelSize size, URL::URL url)
-        : m_shared(move(shared)), m_app(move(app)), m_view(make<NativeBrowserView>(size))
+        : m_shared(move(shared)), m_app(move(app)), m_view(MUST(m_views.create(m_shared->view_id,size)))
     {
         m_view->on_title_change = [this](auto const& title) {
             publish_metadata();
@@ -92,15 +93,16 @@ public:
         };
         m_view->set_has_system_focus(true);
         m_view->load(url);
-        m_shared->view = m_view.ptr();
+        m_shared->views = &m_views;
         m_shared->ui_loop = Core::EventLoop::current_weak();
         m_shared->ready.store(true, AK::MemoryOrder::memory_order_release);
     }
     void shutdown() override
     {
         m_shared->stopping.store(true);
-        m_shared->view = nullptr;
-        m_view.clear();
+        m_shared->views = nullptr;
+        m_view = nullptr;
+        m_views.clear();
         m_app.clear();
     }
 private:
@@ -114,7 +116,8 @@ private:
     }
     NonnullRefPtr<Shared> m_shared;
     OwnPtr<NativeBrowser> m_app;
-    OwnPtr<NativeBrowserView> m_view;
+    NativeBrowserViews m_views;
+    NativeBrowserView* m_view;
 };
 struct Root {
     NonnullOwnPtr<Core::EventLoopManager> manager;
@@ -152,7 +155,9 @@ u32 post(Function<void(NativeBrowserView&)> command)
     shared->queued.fetch_add(1);
     auto credit = make<Credit>(shared);
     loop->deferred_invoke([shared, credit = move(credit), command = move(command)] {
-        if (!shared->stopping.load() && shared->view) command(*shared->view);
+        if (!shared->stopping.load() && shared->views) {
+            if (auto* view = shared->views->find(shared->view_id)) command(*view);
+        }
     });
     return 0;
 }
