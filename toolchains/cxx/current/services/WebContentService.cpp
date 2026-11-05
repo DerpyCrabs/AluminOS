@@ -42,10 +42,10 @@ public:
         Web::Bindings::main_thread_vm().heap().set_should_collect_on_every_allocation(options.collect_every_allocation);
         Web::ResourceLoader::initialize(Web::Bindings::main_thread_vm().heap());
         m_connection = WebContent::ConnectionFromClient::construct(move(transport), options.test_mode);
-        m_connection->on_native_disconnect = [] { NativeComponent::request_exit(0); };
-        m_connection->on_request_server_connection = [](auto const& handle, auto client_id, auto const& site) {
+        m_connection->on_native_disconnect = [this] { m_exit(0); };
+        m_connection->on_request_server_connection = [this](auto const& handle, auto client_id, auto const& site) {
             auto transport = handle.create_transport();
-            if (transport.is_error()) { NativeComponent::request_exit(EPROTO); return; }
+            if (transport.is_error()) { m_exit(EPROTO); return; }
             auto client = client_id.has_value()
                 ? MUST(try_make_ref_counted<Requests::RequestClient>(transport.release_value(), *client_id))
                 : MUST(try_make_ref_counted<Requests::RequestClient>(transport.release_value()));
@@ -53,7 +53,7 @@ public:
         };
         m_connection->on_image_decoder_connection = [this](auto const& handle) {
             auto transport = handle.create_transport();
-            if (transport.is_error()) { NativeComponent::request_exit(EPROTO); return; }
+            if (transport.is_error()) { m_exit(EPROTO); return; }
             m_image_client = MUST(try_make_ref_counted<ImageDecoderClient::Client>(transport.release_value()));
             if (m_image_plugin) m_image_plugin->set_client(*m_image_client);
             else {
@@ -96,6 +96,7 @@ public:
     }
     ~WebContentService() override { VERIFY(!m_connection); }
 private:
+    Function<void(int)> m_exit { NativeComponent::exit_handler() };
     Web::Platform::EventLoopPlugin m_event_plugin;
     Web::Platform::FontPlugin m_font_plugin;
     RefPtr<WebContent::ConnectionFromClient> m_connection;

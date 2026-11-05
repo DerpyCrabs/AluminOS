@@ -8,7 +8,7 @@ public:
     explicit ImageDecoderService(NonnullOwnPtr<IPC::Transport> transport)
         : m_connection(ImageDecoder::ConnectionFromClient::construct(move(transport)))
     {
-        m_connection->on_native_disconnect = [] { NativeComponent::request_exit(0); };
+        m_connection->on_native_disconnect = [exit = NativeComponent::exit_handler()] { exit(0); };
     }
     void shutdown() override
     {

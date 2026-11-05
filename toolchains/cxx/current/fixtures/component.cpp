@@ -15,7 +15,7 @@ public:
     {
         ++m_counts.created;
         if (exit_on_timer) {
-            m_timer = Core::Timer::create_single_shot(AK::Duration::from_nanoseconds(333333), [] { AluminOS::NativeComponent::request_exit(7); });
+            m_timer = Core::Timer::create_single_shot(AK::Duration::from_nanoseconds(333333), [exit = AluminOS::NativeComponent::exit_handler()] { exit(7); });
             m_timer->start();
         }
     }
@@ -41,12 +41,19 @@ class HostedDriver final : public AluminOS::ComponentService {
 public:
     HostedDriver(NonnullRefPtr<Core::WeakEventLoopReference> target, Counts& counts)
     {
+        m_peer = MUST(AluminOS::NativeComponent::start_on_loop(target, [&]() -> AluminOS::NativeComponent::InitResult {
+            return make<Service>(counts, false);
+        }));
         m_child = MUST(AluminOS::NativeComponent::start_on_loop(move(target), [&]() -> AluminOS::NativeComponent::InitResult {
             return make<Service>(counts, true);
         }));
         m_child->on_exit([this](int status) {
             VERIFY(status == 7);
             m_child = nullptr;
+            VERIFY(!m_peer->finished());
+            m_peer->request_stop();
+            VERIFY(MUST(m_peer->join(AK::Duration::from_seconds(2))) == 0);
+            m_peer = nullptr;
             AluminOS::NativeComponent::request_exit(0);
         });
     }
@@ -57,9 +64,15 @@ public:
             MUST(m_child->join(AK::Duration::from_seconds(2)));
             m_child = nullptr;
         }
+        if (m_peer) {
+            m_peer->request_stop();
+            MUST(m_peer->join(AK::Duration::from_seconds(2)));
+            m_peer = nullptr;
+        }
     }
 private:
     OwnPtr<AluminOS::NativeComponent> m_child;
+    OwnPtr<AluminOS::NativeComponent> m_peer;
 };
 }
 uint32_t current_component_probe()
@@ -126,7 +139,7 @@ uint32_t current_component_probe()
         if (expired || MUST(parent->join(AK::Duration::from_seconds(2))) != 0) return 115;
     }
     Core::ThreadEventQueue::current().process();
-    if (counts.created != 3 || counts.stopped != 3 || counts.destroyed != 3) return 116;
-    fprintf(stderr, "current-component: native-owner=verified hosted-owner=verified service-shutdown=verified exit-notice=exactly-once cancelled-notice=verified init-failure=reported join-timeout=reported\n");
+    if (counts.created != 4 || counts.stopped != 4 || counts.destroyed != 4) return 116;
+    fprintf(stderr, "current-component: native-owner=verified hosted-owner=verified concurrent-hosted=verified independent-exit=verified service-shutdown=verified exit-notice=exactly-once cancelled-notice=verified init-failure=reported join-timeout=reported\n");
     return 0;
 }

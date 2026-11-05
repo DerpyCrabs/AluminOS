@@ -32,6 +32,9 @@ public:
     // The caller must belong to another owner, which receives exit notifications.
     static ErrorOr<NonnullOwnPtr<NativeComponent>> start_on_loop(NonnullRefPtr<Core::WeakEventLoopReference>, Initializer);
     static void request_exit(int status);
+    // Capture during service initialization. Invoke on that service's owner;
+    // unlike request_exit(), this also identifies a hosted service among peers.
+    static Function<void(int)> exit_handler();
     ~NativeComponent();
     void on_exit(Function<void(int)>);
     void request_stop();

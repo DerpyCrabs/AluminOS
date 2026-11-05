@@ -10,7 +10,7 @@ public:
         : m_connection(Compositor::ConnectionFromClient::construct(move(transport), move(backend)))
     {
         m_connection->create_native_presentation = move(presentation);
-        m_connection->on_native_disconnect = [] { NativeComponent::request_exit(0); };
+        m_connection->on_native_disconnect = [exit = NativeComponent::exit_handler()] { exit(0); };
     }
     void shutdown() override
     {

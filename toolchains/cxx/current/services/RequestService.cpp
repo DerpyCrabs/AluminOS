@@ -87,7 +87,7 @@ private:
         stop();
         disconnected();
     }
-    void disconnected() { if (on_disconnect) on_disconnect(); else NativeComponent::request_exit(0); }
+    void disconnected() { if (on_disconnect) on_disconnect(); }
     void die() override { m_requests.clear(); disconnected(); }
     Messages::RequestServer::IsSupportedProtocolResponse is_supported_protocol(ByteString protocol) override
     { return { m_backend.supports_protocol(protocol) }; }
@@ -310,7 +310,7 @@ public:
         shutdown();
     }
 private:
-    void die() override { stop(); NativeComponent::request_exit(0); }
+    void die() override { stop(); m_exit(0); }
     void unsupported(StringView operation)
     {
         dbgln("Native RequestServer: unsupported control operation {}", operation);
@@ -391,6 +391,7 @@ private:
     void remove_cache_entries_accessed_before(UnixDateTime) override { }
     NativeHttpBackend& m_backend;
     HashMap<int, NonnullRefPtr<DataConnection>> m_clients;
+    Function<void(int)> m_exit { NativeComponent::exit_handler() };
 };
 class ControlService final : public ComponentService {
 public:
@@ -403,7 +404,8 @@ private:
 class Service final : public ComponentService {
 public:
     Service(NonnullOwnPtr<IPC::Transport> transport, NativeHttpBackend& backend, int id)
-        : m_connection(adopt_ref(*new DataConnection(move(transport), backend, id))) { }
+        : m_connection(adopt_ref(*new DataConnection(move(transport), backend, id)))
+    { m_connection->on_disconnect = [exit = NativeComponent::exit_handler()] { exit(0); }; }
     void shutdown() override { m_connection->stop(); m_connection = nullptr; }
 private:
     RefPtr<DataConnection> m_connection;
