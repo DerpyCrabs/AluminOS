@@ -45,7 +45,7 @@ void presentation_probe(NativeSkiaBackend& backend)
     Web::CompositorContextId context { 1 };
     Vector<Frame> readers;
     bool reject = false;
-    unsigned released = 0, stopped = 0;
+    unsigned released = 0, stopped = 0, unbound = 0;
     auto finish = [](Frame frame) {
         auto deadline = now_ns() + 2000000000;
         for (;;) {
@@ -63,7 +63,7 @@ void presentation_probe(NativeSkiaBackend& backend)
         if (reject) return false;
         readers.append(frame);
         return true;
-    }, [&] {
+    }, [&](auto id) { VERIFY(id == context); ++unbound; }, [&] {
         ++stopped;
         while (!readers.is_empty()) finish(readers.take_last());
     });
@@ -105,9 +105,17 @@ void presentation_probe(NativeSkiaBackend& backend)
     reject = true;
     submit();
     VERIFY(stores.has_available_buffer() && readers.size() == 1 && backend.publication_count() == 1);
+    presentation.unbind(context);
+    VERIFY(unbound == 1 && readers.size() == 1 && backend.publication_count() == 1);
+    reject = false;
+    allocate({64, 32});
+    submit(); submit();
+    VERIFY(readers.size() == 3 && !stores.has_available_buffer());
+    finish(readers.take(0));
+    VERIFY(!stores.has_available_buffer() && backend.publication_count() == 2);
     presentation.shutdown(); presentation.shutdown();
-    VERIFY(stopped == 1 && readers.is_empty() && backend.publication_count() == 0 && released == 6);
-    fprintf(stderr, "current-gpu-presentation: cpu-copy=none lease-retirement=verified blocked-reuse=verified resize-retention=verified rejection=verified shutdown=verified\n");
+    VERIFY(stopped == 1 && readers.is_empty() && backend.publication_count() == 0 && released == 8);
+    fprintf(stderr, "current-gpu-presentation: cpu-copy=none lease-retirement=verified blocked-reuse=verified resize-retention=verified rejection=verified unbind-rebind=verified shutdown=verified\n");
 }
 }
 int current_native_backing_probe(NativeSkiaBackend& backend)

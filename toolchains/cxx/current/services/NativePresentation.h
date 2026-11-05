@@ -18,6 +18,9 @@ public:
     virtual ~NativePresentation() = default;
     virtual void allocate(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) = 0;
     virtual void retire(Web::CompositorContextId, Vector<i32>) = 0;
+    // No further frames arrive until a new allocation/binding. Consumers may
+    // retire existing reads asynchronously; their leases remain valid.
+    virtual void unbind(Web::CompositorContextId) = 0;
     virtual void present(Web::CompositorContextId, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap_id, double scale) = 0;
     // Terminal teardown only: stop consumers before returning. No per-frame wait
     // is required; normal completion calls release_buffer() asynchronously.

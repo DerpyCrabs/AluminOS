@@ -118,7 +118,7 @@ extern "C" int aluminos_skia_qualify(aluminos_nvk_scene* scene,void* receiver_ow
             [&](AluminOS::NativeGpuPresentation::Frame const& frame) {
                 publication = frame.image;
                 return true;
-            }, [&] {
+            }, [](auto) { }, [&] {
                 if (publication.has_value()) {
                     auto image = publication.release_value();
                     image.release(image.owner);

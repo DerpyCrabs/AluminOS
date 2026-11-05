@@ -26,11 +26,11 @@ struct NativeGpuPresentation::Lease {
         presentation.released(context, bitmap);
     }
 };
-NativeGpuPresentation::NativeGpuPresentation(NonnullRefPtr<NativeSkiaBackend> backend, Function<bool(Frame const&)> admit, Function<void()> stop)
-    : m_backend(move(backend)), m_admit(move(admit)), m_stop(move(stop))
+NativeGpuPresentation::NativeGpuPresentation(NonnullRefPtr<NativeSkiaBackend> backend, Function<bool(Frame const&)> admit, Function<void(Web::CompositorContextId)> unbind, Function<void()> stop)
+    : m_backend(move(backend)), m_admit(move(admit)), m_unbind(move(unbind)), m_stop(move(stop))
 {
     m_backend->assert_owner();
-    VERIFY(m_admit && m_stop);
+    VERIFY(m_admit && m_unbind && m_stop);
 }
 NativeGpuPresentation::~NativeGpuPresentation()
 {
@@ -58,6 +58,13 @@ void NativeGpuPresentation::retire(Web::CompositorContextId context, Vector<i32>
     if (it == m_surfaces.end()) return;
     for (auto id : ids) it->value.remove(id);
     if (it->value.is_empty()) m_surfaces.remove(it);
+}
+void NativeGpuPresentation::unbind(Web::CompositorContextId context)
+{
+    m_backend->assert_owner();
+    VERIFY(!m_stopped);
+    m_surfaces.remove(context);
+    m_unbind(context);
 }
 void NativeGpuPresentation::present(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect damage, i32 bitmap, double scale)
 {
@@ -96,6 +103,7 @@ void NativeGpuPresentation::shutdown()
     VERIFY(m_in_flight.is_empty());
     m_surfaces.clear();
     m_admit = nullptr;
+    m_unbind = nullptr;
     m_stop = nullptr;
 }
 }

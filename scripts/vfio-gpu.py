@@ -152,7 +152,7 @@ class QMP:
     def read(self):
         line = self.file.readline()
         if not line:
-            raise RuntimeError('QMP closed')
+            raise EOFError('QMP closed')
         self.log.write(line.decode()); self.log.flush()
         return json.loads(line)
 
@@ -705,7 +705,7 @@ def validate_skia_result(serial):
         if serial.splitlines().count(backing) != 1:
             raise RuntimeError('Missing unique native GPU backing lifetime qualification')
     if leased in serial.splitlines():
-        receipt = 'current-gpu-presentation: cpu-copy=none lease-retirement=verified blocked-reuse=verified resize-retention=verified rejection=verified shutdown=verified'
+        receipt = 'current-gpu-presentation: cpu-copy=none lease-retirement=verified blocked-reuse=verified resize-retention=verified rejection=verified unbind-rebind=verified shutdown=verified'
         if serial.splitlines().count(receipt) != 1:
             raise RuntimeError('Missing unique native GPU consumer lease qualification')
         imported = 'current-gpu-import: native-presentation=leased consumer=scene final-scanout=verified release=after-consumer'
@@ -730,6 +730,20 @@ def native_guest_failure(serial):
         if line.startswith(('VERIFICATION FAILED:', 'UNEXPECTED ERROR:')) or line == 'AluminOS: TEST FAIL':
             return line
     return None
+
+
+def native_vm_status(proc, qmp):
+    try:
+        return qmp.call('query-status')
+    except (ConnectionError, EOFError) as error:
+        # isa-debug-exit can close QMP between poll() and this request. Only a
+        # reaped process permits falling through to the ordinary exit/evidence
+        # validators; loss of QMP on a live VM remains a failure.
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            raise error
+        return None
 
 
 def validate_mesa_result(code, serial):
@@ -1345,7 +1359,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     if terminal_failure:
                         break
                     if time.monotonic() >= next_status:
-                        status = qmp.call('query-status')
+                        status = native_vm_status(proc, qmp)
+                        if status is None:
+                            break
                         if not status.get('running'):
                             terminal_failure = 'QEMU stopped: '+str(status)
                             break

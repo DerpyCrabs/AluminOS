@@ -21,6 +21,24 @@ def motion_fixture():
     return '\n'.join(rows)
 
 class AssignmentTests(unittest.TestCase):
+    def test_native_status_only_tolerates_qmp_disconnect_after_process_exit(self):
+        proc, qmp = Mock(), Mock()
+        qmp.call.return_value = {'running': True}
+        self.assertEqual(v.native_vm_status(proc, qmp), {'running': True})
+        proc.wait.assert_not_called()
+        for error in [ConnectionResetError('closed'), EOFError('QMP closed')]:
+            qmp.call.side_effect = error
+            proc.wait.side_effect = None
+            proc.wait.return_value = 33
+            self.assertIsNone(v.native_vm_status(proc, qmp))
+            proc.wait.assert_called_with(timeout=1)
+            proc.wait.side_effect = subprocess.TimeoutExpired('qemu', 1)
+            with self.assertRaises(type(error)): v.native_vm_status(proc, qmp)
+        qmp.call.side_effect = RuntimeError('invalid QMP response')
+        proc.reset_mock()
+        with self.assertRaises(RuntimeError): v.native_vm_status(proc, qmp)
+        proc.wait.assert_not_called()
+
     def test_display_cadence_distinguishes_independent_refresh_rates(self):
         lines=['AluminOS: NVIDIA output id=0x400 signal=DisplayPort resource=2:0',
                'AluminOS: NVIDIA raster id=0x200 head=0 refresh-millihz=60000 end',
@@ -72,7 +90,7 @@ class AssignmentTests(unittest.TestCase):
         backing='current-backing: gpu-surfaces=2 shared-cpu-images=0 blocked-reuse=verified resize-retention=verified pixels=verified'
         self.assertTrue(v.validate_skia_result(marker+'\n'+backing))
         leased = marker + ' native-presentation=leased'
-        receipt = 'current-gpu-presentation: cpu-copy=none lease-retirement=verified blocked-reuse=verified resize-retention=verified rejection=verified shutdown=verified'
+        receipt = 'current-gpu-presentation: cpu-copy=none lease-retirement=verified blocked-reuse=verified resize-retention=verified rejection=verified unbind-rebind=verified shutdown=verified'
         imported = 'current-gpu-import: native-presentation=leased consumer=scene final-scanout=verified release=after-consumer'
         self.assertTrue(v.validate_skia_result(leased+'\n'+backing+'\n'+receipt+'\n'+imported))
         for invalid in ['', imported+'\n'+imported, imported.replace('final-scanout=verified', 'final-scanout=failed')]:

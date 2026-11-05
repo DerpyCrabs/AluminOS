@@ -28,6 +28,7 @@ class NativeBrowserView final : public WebView::ViewImplementation {
 public:
     AK_ALLOC_WITH_KMALLOC;
     explicit NativeBrowserView(Web::DevicePixelSize);
+    ~NativeBrowserView() override;
     void resize(Web::DevicePixelSize);
     Web::DevicePixelSize viewport_size() const override { return m_size; }
     Gfx::IntPoint to_content_position(Gfx::IntPoint point) const override { return point; }

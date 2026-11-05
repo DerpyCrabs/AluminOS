@@ -79,4 +79,11 @@ void NativeBrowserView::resize(Web::DevicePixelSize size)
     m_size = size;
     handle_resize();
 }
+NativeBrowserView::~NativeBrowserView()
+{
+    // ViewImplementation retires UI bookkeeping. This embedding shares one
+    // WebContent across tabs, so process exit cannot retire the removed page.
+    // Discard its renderer state explicitly while the IPC endpoint is live.
+    if (page().is_open()) page().async_discard_embedded_page();
+}
 }

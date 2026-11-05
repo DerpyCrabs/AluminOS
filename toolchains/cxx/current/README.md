@@ -27,7 +27,9 @@ rejected admission releases ownership immediately. Shutdown drains consumers
 before destroying the backend. Qualification covers real scene import, final
 scanout pixels and consumer retirement, plus delayed leases, rejection and resize.
 Connecting this adapter to desktop context/view identities and exact shell-frame
-metadata, including context removal, remains part of frontend integration.
+metadata remains part of frontend integration. Context unbinding and destruction
+notify the native consumer and release its backing catalog while old read leases
+remain valid; a late old-buffer release cannot release a rebound buffer.
 A second simultaneous WebContent returns `EBUSY` because this address space
 supports one Web VM. `NativeBrowser` opens additional tabs as independent
 top-level traversables in its existing WebContent, with distinct initial opaque
@@ -37,7 +39,11 @@ component transport does not provide process isolation.
 
 `NativeBrowser` and `NativeBrowserView` host the upstream Application and
 ViewImplementation on a separate UI owner. They use ordinary WebContent mode,
-the upstream navigation machinery and native presentation. The application
+the upstream navigation machinery and native presentation. Destroying a native
+view explicitly discards its renderer page: retiring only the upstream UI object
+does not close a page in the shared WebContent. The fixture requires buffer
+retirement for closed tabs while another tab continues to resize and render.
+The application
 disables process coordination, spare WebContent, site isolation and SQL/disk
 caches that this embedding cannot provide. Its temporary root uses private
 permissions. The finite frontend fixture supplies one test font and an explicit
@@ -155,8 +161,8 @@ Latest complete evidence:
   cancellation and discarded captures at quit. Build target
   `AluminOSCurrentLoopProbe`, package with `--probe loop`, then run the ordinary
   `cxx` case with the returned `ALUMINOS_CURRENT_ENGINE` manifest.
-- CPU services/frontend: `target/remote-evidence/spark-2/run.IvlwNoUK/`, invocation
-  `run-1793863597035282200-428149`: upstream Application/ViewImplementation
+- CPU services/frontend: `target/remote-evidence/spark-2/run.qPns0g3F/`, invocation
+  `run-1793866621253378737-989747`: upstream Application/ViewImplementation
   initialization, ordinary-mode HTTPS URL navigation through a scripted source
   with a response larger than the retained lease window, title, composed pixels before
   and after resize, three independent tabs sharing WebContent, continued rendering
@@ -171,14 +177,15 @@ Latest complete evidence:
   The new libc filesystem capability exports return `ENOTSUP` without touching
   caller buffers; 26 host tests pass in
   `target/ladybird-upgrade/browser-frontend-abi-tests-2.log`.
-- A2000: `target/remote-evidence/mind/run.Ugzk6jOi/`, invocation
-  `run-1793865807625516376-150145`: both host cycles passed. Each includes actual
+- A2000: `target/remote-evidence/mind/run.PdRQKU5s/`, invocation
+  `run-1793866991299474468-150489`: both host cycles passed. Each includes actual
   WebContent → compositor → GPU-surface pixel checks, native backing retention,
-  native presentation leases through the scene and final scanout, Skia text/MSAA,
+  native presentation leases through the scene and final scanout, unbind/rebind
+  with an outstanding old read, Skia text/MSAA,
   NVK and physical Display retirement. This does not qualify the
   deployed frontend or browser FPS. The retained-scene capacity test busy-polls.
-- Host validator tests: `target/ladybird-upgrade/gpu-presentation-build-5.log`
-  (47 tests).
+- Host validator tests: `target/ladybird-upgrade/context-retirement-validator-2.log`
+  (48 tests, including QMP disconnect racing with process exit).
   Saved GPU evidence also passes `validate_current_presentation` and
   `validate_skia_result`; no extra VM is required to recheck these logs.
 

@@ -69,6 +69,7 @@ public:
         release_buffer(context, bitmap);
     }
     void shutdown() override { m_surfaces.clear(); m_probe->retired = true; }
+    void unbind(Web::CompositorContextId) override { m_surfaces.clear(); }
 private:
     NonnullRefPtr<FrameProbe> m_probe;
     HashMap<i32, NonnullRefPtr<Gfx::PaintingSurface>> m_surfaces;

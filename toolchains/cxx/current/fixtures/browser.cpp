@@ -16,7 +16,7 @@
 
 namespace {
 constexpr auto page_html = "<!doctype html><title>native-frontend</title><style>html{background:blue}body{margin:0}div{position:absolute;left:40px;top:20px;width:40px;height:40px;background:red}</style><div></div>"sv;
-struct Observed { AK::Atomic<bool> frame { false }, resized { false }, second { false }, survivor_resized { false }; AK::Atomic<unsigned> requests { 0 }; };
+struct Observed { AK::Atomic<bool> frame { false }, resized { false }, second { false }, survivor_resized { false }; AK::Atomic<unsigned> requests { 0 }, retired { 0 }; };
 class Presentation final : public AluminOS::NativePresentation {
 public:
     explicit Presentation(Observed& observed) : m_observed(observed) { }
@@ -53,7 +53,11 @@ public:
             m_observed.survivor_resized.store(true);
         release_buffer(context, id);
     }
-    void shutdown() override { m_surfaces.clear(); }
+    void shutdown() override { m_observed.retired.fetch_add(m_surfaces.size()); m_surfaces.clear(); }
+    void unbind(Web::CompositorContextId context) override
+    {
+        if (m_surfaces.remove(context)) m_observed.retired.fetch_add(1);
+    }
 private:
     Observed& m_observed;
     HashMap<Web::CompositorContextId, HashMap<i32, NonnullRefPtr<Gfx::PaintingSurface>>> m_surfaces;
@@ -248,7 +252,7 @@ uint32_t current_browser_probe()
             primary.clear();
             VERIFY(!primary_page->is_open() && survivor.page().is_open());
             survivor.resize({ 80, 56 });
-            while (!observed.survivor_resized.load() && !timeout) Core::EventLoop::current().pump();
+            while ((!observed.survivor_resized.load() || observed.retired.load() < 2) && !timeout) Core::EventLoop::current().pump();
             VERIFY(!timeout);
             survivor.load_html("<!doctype html><script>document.title = typeof ladybird === 'undefined' ? 'bridge-absent' : 'bridge-leaked'</script>"sv);
             VERIFY(!ui->is_current() && !ui->send("late"_string, {}));
@@ -274,6 +278,6 @@ uint32_t current_browser_probe()
     deadline->stop();
     network->request_stop();
     VERIFY(MUST(network->join(AK::Duration::from_seconds(2))) == 0);
-    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate independent-tabs=3 close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified shutdown=joined\n");
+    fprintf(stderr, "current-browser: upstream-application=initialized view=native navigation=https source=scripted streaming=beyond-lease-window network-owner=separate independent-tabs=3 context-retirement=verified close-secondary=survived close-initial=survived private-mix=rejected web-ui=round-trip os-actions=separate-owner action-window=bounded action-order=verified action-shutdown=joined document-revocation=verified title=verified compositor-pixels=verified resized-pixels=verified shutdown=joined\n");
     return 0;
 }

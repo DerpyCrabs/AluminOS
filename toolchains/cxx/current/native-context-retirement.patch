@@ -1,0 +1,58 @@
+--- a/Services/Compositor/CompositorState.h
++++ b/Services/Compositor/CompositorState.h
+@@ -42,6 +42,7 @@
+ 
+     // A same-address-space client can retain these GPU surfaces directly. It
+     // releases each presented buffer only after its consumers finish sampling.
++    virtual void did_unbind_native_context(Web::CompositorContextId) { }
+     virtual bool accepts_native_surfaces() const { return false; }
+     virtual void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) { VERIFY_NOT_REACHED(); }
+     virtual void did_allocate_backing_stores(Web::CompositorContextId, Vector<i32> bitmap_ids, Vector<Gfx::SharedImage>&& backing_stores) = 0;
+--- a/Services/Compositor/CompositorState.cpp
++++ b/Services/Compositor/CompositorState.cpp
+@@ -76,8 +76,10 @@
+ 
+ void CompositorState::unbind_presentation(Web::CompositorContextId context_id)
+ {
+-    if (!m_context_presentations.remove(context_id))
+-        return;
++    auto old_presentation = m_context_presentations.take(context_id);
++    if (!old_presentation.has_value())
++        return;
++    old_presentation.value()->did_unbind_native_context(context_id);
+     auto* context = context_if_present(context_id);
+     VERIFY(context);
+ 
+@@ -219,7 +221,8 @@
+         if (parent_context_id.has_value() && *parent_context_id == context_id)
+             possible_child_context.set_parent_context({});
+     }
+-    m_context_presentations.remove(context_id);
++    if (auto presentation = m_context_presentations.take(context_id); presentation.has_value())
++        presentation.value()->did_unbind_native_context(context_id);
+     m_contexts.remove(context_id);
+     update_scroll_capabilities();
+     update_unpainted_video_update_scheduling();
+--- a/Services/Compositor/ConnectionFromPresentation.h
++++ b/Services/Compositor/ConnectionFromPresentation.h
+@@ -58,6 +58,7 @@
+ #ifdef AK_OS_ALUMINOS
+     bool accepts_native_surfaces() const override { return !!m_native_presentation; }
+     void did_allocate_native_backing_stores(Web::CompositorContextId, Vector<i32>, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&&) override;
++    void did_unbind_native_context(Web::CompositorContextId) override;
+     void close_native_presentation();
+     OwnPtr<AluminOS::NativePresentation> m_native_presentation;
+ #endif
+--- a/Services/Compositor/ConnectionFromPresentation.cpp
++++ b/Services/Compositor/ConnectionFromPresentation.cpp
+@@ -103,6 +103,10 @@
+     });
+     m_native_presentation = move(presentation);
+ }
++void ConnectionFromPresentation::did_unbind_native_context(Web::CompositorContextId context)
++{
++    if (m_native_presentation) m_native_presentation->unbind(context);
++}
+ void ConnectionFromPresentation::close_native_presentation()
+ {
+     if (!m_native_presentation) return;
