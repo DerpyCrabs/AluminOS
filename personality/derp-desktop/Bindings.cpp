@@ -1,5 +1,6 @@
 #include "../browser-shell/Trace.h"
 #include "Bindings.h"
+#include "ScriptValues.h"
 #include "Feed.h"
 #include "../browser-shell/Embedding.h"
 #include "../browser-shell/Bindings.h"
@@ -31,17 +32,10 @@ void configure(Native const& native)
     VERIFY(native.live && native.ready && native.open && native.open_resolved && native.reopen_closed && native.copy && native.has_files && native.file_clipboard && native.complete_transfer && native.begin_close && native.finish_close);
     host = &native;
 }
-static JS::Value promise(JS::VM& vm, bool success, JS::Value value = JS::js_undefined())
-{
-    auto result = JS::Promise::create(*vm.current_realm());
-    if (success) result->fulfill(value);
-    else result->reject(JS::Error::create(*vm.current_realm(), "Native derp operation unavailable or failed"sv));
-    return result;
-}
 static bool live(u64 view) { return host && host->live(view); }
 static JS::ThrowCompletionOr<GC::Ref<JS::Object>> object(JS::VM& vm)
 {
-    auto value = TRY(vm.get_global_object().get(key("derpDesktop"sv)));
+    auto value = TRY(vm.global_object().get(key("derpDesktop"sv)));
     if (!value.is_object()) return vm.throw_completion<JS::TypeError>("Missing desktop bridge"sv);
     return value.as_object();
 }
@@ -105,23 +99,21 @@ static JS::ThrowCompletionOr<JS::Value> ready(u64 view, JS::VM& vm)
     auto target = host->ready(view);
     if (target.is_error()) return promise(vm,false);
     auto value = JS::Object::create(*vm.current_realm(),nullptr);
-    value->define_direct_property(key("path"sv), JS::PrimitiveString::create(vm, target.value().path), JS::default_attributes);
+    value->define_direct_property(key("path"sv), js_string(vm, target.value().path), JS::default_attributes);
     value->define_direct_property(key("isDirectory"sv), JS::Value(target.value().directory), JS::default_attributes);
-    value->define_direct_property(key("mediaType"sv), JS::PrimitiveString::create(vm, target.value().media_type), JS::default_attributes);
+    value->define_direct_property(key("mediaType"sv), js_string(vm, target.value().media_type), JS::default_attributes);
     value->define_direct_property(key("reader"sv), JS::Value(target.value().reader), JS::default_attributes);
     TRY(emit(vm,"_open"sv,value));
     AluminOSShell::Trace::record(AluminOSShell::Trace::BridgeReady,view);
     dbgln("derp-native ready view={}",view);
     return promise(vm,true);
 }
-static Optional<u64> source_document(u64 view, JS::VM& vm)
+static Optional<Web::HTML::CrossProcessId> source_document(u64 view, JS::VM& vm)
 {
-    if (!live(view) || !is<Web::HTML::Window>(vm.get_global_object())) return {};
-    auto& document=as<Web::HTML::Window>(vm.get_global_object()).associated_document();
-    if (!document.is_fully_active() || document.page().client().id()!=view) return {};
-    return static_cast<u64>(static_cast<i64>(document.unique_id()));
+    if (!live(view)) return {};
+    return source_document(vm, AluminOSShell::active_document(view));
 }
-static JS::ThrowCompletionOr<JS::Value> launch_target(u64 view, JS::VM& vm, JS::Value input, Optional<bool> reader_override={}, Optional<u64> expected_document={})
+static JS::ThrowCompletionOr<JS::Value> launch_target(u64 view, JS::VM& vm, JS::Value input, Optional<bool> reader_override={}, Optional<Web::HTML::CrossProcessId> expected_document={})
 {
     if (!live(view) || !input.is_object()) return promise(vm,false);
     auto& value=input.as_object();
@@ -130,7 +122,7 @@ static JS::ThrowCompletionOr<JS::Value> launch_target(u64 view, JS::VM& vm, JS::
     auto media=TRY(value.get(key("mediaType"sv)));
     auto reader=TRY(value.get(key("reader"sv)));
     if (!path.is_string() || !media.is_string() || !directory.is_boolean() || (!reader.is_undefined() && !reader.is_boolean())) return promise(vm,false);
-    auto text=TRY(path.to_string(vm));auto media_type=TRY(media.to_string(vm));
+    auto text=TRY(path.to_utf16_string(vm)).to_utf8();auto media_type=TRY(media.to_utf16_string(vm)).to_utf8();
     if (expected_document.has_value() && source_document(view,vm)!=expected_document.value()) return promise(vm,false);
     Target target{move(text),directory.as_bool(),move(media_type),reader_override.value_or(reader.to_boolean())};
     return promise(vm,!host->open_resolved(view,target).is_error());
@@ -144,7 +136,7 @@ static JS::ThrowCompletionOr<JS::Value> continue_open(JS::VM& vm, JS::Value pend
 static JS::ThrowCompletionOr<JS::Value> open(u64 view, JS::VM& vm)
 {
     if (!live(view)) return promise(vm,false);
-    auto path=TRY(vm.argument(0).to_string(vm));
+    auto path=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
     auto reader=vm.argument(1).to_boolean();
     if (path.is_empty()) return promise(vm,!host->open(view,path,reader).is_error());
     auto document=source_document(view,vm);
@@ -152,19 +144,19 @@ static JS::ThrowCompletionOr<JS::Value> open(u64 view, JS::VM& vm)
     // The ordinary client API supplies a path, just like Qt. Resolve it through
     // authenticated app HTTP before using the existing typed native launcher.
     auto payload=GC::make_root(JS::Object::create(*vm.current_realm(),nullptr));
-    payload->define_direct_property(key("path"sv),JS::PrimitiveString::create(vm,path),JS::default_attributes);
+    payload->define_direct_property(key("path"sv),js_string(vm,path),JS::default_attributes);
     payload->define_direct_property(key("absolute"sv),JS::Value(false),JS::default_attributes);
     auto body=TRY(JS::JSONObject::stringify_impl(vm,payload,JS::js_undefined(),JS::js_undefined()));
     if (!body.has_value()) return promise(vm,false);
     auto headers=GC::make_root(JS::Object::create(*vm.current_realm(),nullptr));
-    headers->define_direct_property(key("Content-Type"sv),JS::PrimitiveString::create(vm,"application/json"sv),JS::default_attributes);
+    headers->define_direct_property(key("Content-Type"sv),js_string(vm,"application/json"sv),JS::default_attributes);
     auto options=GC::make_root(JS::Object::create(*vm.current_realm(),nullptr));
-    options->define_direct_property(key("method"sv),JS::PrimitiveString::create(vm,"POST"sv),JS::default_attributes);
-    options->define_direct_property(key("credentials"sv),JS::PrimitiveString::create(vm,"same-origin"sv),JS::default_attributes);
+    options->define_direct_property(key("method"sv),js_string(vm,"POST"sv),JS::default_attributes);
+    options->define_direct_property(key("credentials"sv),js_string(vm,"same-origin"sv),JS::default_attributes);
     options->define_direct_property(key("headers"sv),headers,JS::default_attributes);
-    options->define_direct_property(key("body"sv),JS::PrimitiveString::create(vm,body.release_value()),JS::default_attributes);
-    auto fetch=TRY(vm.get_global_object().get(key("fetch"sv)));
-    auto pending=TRY(JS::call(vm,fetch,&vm.get_global_object(),JS::PrimitiveString::create(vm,"https://aluminos.test/api/desktop/resolve"sv),options));
+    options->define_direct_property(key("body"sv),js_string(vm,body.release_value()),JS::default_attributes);
+    auto fetch=TRY(vm.global_object().get(key("fetch"sv)));
+    auto pending=TRY(JS::call(vm,fetch,&vm.global_object(),js_string(vm,"https://aluminos.test/api/desktop/resolve"sv),options));
     // Promise reactions trace the callbacks. C++ captures retain only scalars,
     // never an untraced Document, Realm, response or JS value across the fetch.
     auto resolved=JS::NativeFunction::create(*vm.current_realm(),[view,id=document.value(),reader](JS::VM& vm)->JS::ThrowCompletionOr<JS::Value> {
@@ -207,7 +199,7 @@ static JS::ThrowCompletionOr<JS::Value> copy(u64 view, JS::VM& vm, bool cut)
     if (!length) return promise(vm,false);
     Vector<String> paths;
     for (size_t i=0; i<length; ++i) {
-        auto path = TRY(TRY(array.get(i)).to_string(vm));
+        auto path = TRY(TRY(array.get(i)).to_utf16_string(vm)).to_utf8();
             paths.append(move(path));
     }
     auto result=host->copy(view,paths,cut);
@@ -229,7 +221,7 @@ static JS::ThrowCompletionOr<JS::Value> file_clipboard(u64 view,JS::VM& vm)
     dbgln("derp-native clipboard-read view={} generation={} count={} cut={}",view,files.value().generation,files.value().paths.size(),files.value().cut);
     auto paths=TRY(JS::Array::create(*vm.current_realm(),0));
     for(size_t i=0;i<files.value().paths.size();++i)
-        TRY(paths->create_data_property_or_throw(i,JS::PrimitiveString::create(vm,files.value().paths[i])));
+        TRY(paths->create_data_property_or_throw(i,js_string(vm,files.value().paths[i])));
     auto result=JS::Object::create(*vm.current_realm(),nullptr);
     result->define_direct_property(key("paths"sv),paths,JS::default_attributes);
     result->define_direct_property(key("generation"sv),JS::PrimitiveString::create_from_unsigned_integer(vm,files.value().generation),JS::default_attributes);
@@ -239,7 +231,7 @@ static JS::ThrowCompletionOr<JS::Value> file_clipboard(u64 view,JS::VM& vm)
 static JS::ThrowCompletionOr<JS::Value> complete_transfer(u64 view,JS::VM& vm)
 {
     if(!live(view) || !vm.argument(0).is_string() || !vm.argument(1).is_boolean())return promise(vm,false);
-    auto text=TRY(vm.argument(0).to_string(vm));
+    auto text=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
     if(text.is_empty())return promise(vm,false);
     for(auto c:text.bytes())if(c<'0' || c>'9')return promise(vm,false);
     auto generation=text.to_number<u64>(TrimWhitespace::No);
@@ -259,7 +251,7 @@ JS::ThrowCompletionOr<JS::Value> request_close(u64 view, JS::VM& vm)
         (void)host->finish_close(view,token.value(),false);
         return results.release_error();
     }
-    auto constructor=TRY(vm.get_global_object().get(vm.names.Promise));
+    auto constructor=TRY(vm.global_object().get(vm.names.Promise));
     auto all=TRY(constructor.as_object().get(vm.names.all));
     auto pending=TRY(JS::call(vm,all,constructor,results.release_value()));
     auto success=JS::NativeFunction::create(*vm.current_realm(),[view,id=token.value()](JS::VM& vm)->JS::ThrowCompletionOr<JS::Value>{
@@ -283,7 +275,7 @@ static JS::ThrowCompletionOr<u64> feed_id(JS::VM& vm,JS::Value value,bool option
 {
     if(optional && value.is_undefined())return 0;
     if(!value.is_string())return vm.throw_completion<JS::TypeError>("Expected opaque feed ID"sv);
-    auto text=TRY(value.to_string(vm));
+    auto text=TRY(value.to_utf16_string(vm)).to_utf8();
     if(text.is_empty())return vm.throw_completion<JS::TypeError>("Invalid feed ID"sv);
     for(auto c:text.bytes())if(c<'0'||c>'9')return vm.throw_completion<JS::TypeError>("Invalid feed ID"sv);
     auto id=text.to_number<u64>(TrimWhitespace::No);
@@ -335,7 +327,7 @@ static JS::ThrowCompletionOr<JS::Value> feed_publish(u64 view,JS::VM& vm)
         auto value=TRY(event.get(key(names[i])));
         if(i && value.is_undefined())continue;
         if(!value.is_string())return vm.throw_completion<JS::TypeError>("Expected event string"sv);
-        fields[i]=TRY(value.to_string(vm));
+        fields[i]=TRY(value.to_utf16_string(vm)).to_utf8();
         if(i)present|=1<<(i-1);
     }
     auto bytes=[](String const& s){return FeedBytes{s.bytes().data(),s.bytes().size()};};
@@ -352,7 +344,7 @@ static uint32_t deliver_feed(u64 view,JS::VM& vm)
     auto message=JS::Object::create(*vm.current_realm(),nullptr);
     StringView names[]={"start"sv,"stop"sv,"data"sv};
     if(input.kind>2)return 1;
-    message->define_direct_property(key("kind"sv),JS::PrimitiveString::create(vm,names[input.kind]),JS::default_attributes);
+    message->define_direct_property(key("kind"sv),js_string(vm,names[input.kind]),JS::default_attributes);
     message->define_direct_property(key("channel"sv),JS::PrimitiveString::create_from_unsigned_integer(vm,input.channel),JS::default_attributes);
     message->define_direct_property(key("epoch"sv),JS::PrimitiveString::create_from_unsigned_integer(vm,input.epoch),JS::default_attributes);
     if(input.kind==2){
@@ -362,7 +354,7 @@ static uint32_t deliver_feed(u64 view,JS::VM& vm)
         for(size_t i=0;i<4;++i){
             if(i && !(input.event.present&(1<<(i-1))))continue;
             auto text=String::from_utf8({fields[i].data,fields[i].size});if(text.is_error())return 1;
-            event->define_direct_property(key(keys[i]),JS::PrimitiveString::create(vm,text.release_value()),JS::default_attributes);
+            event->define_direct_property(key(keys[i]),js_string(vm,text.release_value()),JS::default_attributes);
         }
         message->define_direct_property(key("data"sv),event,JS::default_attributes);
     }
@@ -386,8 +378,8 @@ StringView connection_error(u32 status){
 JS::Value connection_choice(JS::VM& vm,u32 kind,StringView origin){
     if(!kind)return JS::js_null();
     auto choice=JS::Object::create(*vm.current_realm(),nullptr);
-    choice->define_direct_property(key("kind"sv),JS::PrimitiveString::create(vm,kind==1?"in-os"sv:"external"sv),JS::default_attributes);
-    if(kind==2)choice->define_direct_property(key("origin"sv),JS::PrimitiveString::create(vm,origin),JS::default_attributes);
+    choice->define_direct_property(key("kind"sv),js_string(vm,kind==1?"in-os"sv:"external"sv),JS::default_attributes);
+    if(kind==2)choice->define_direct_property(key("origin"sv),js_string(vm,origin),JS::default_attributes);
     return choice;
 }
 JS::ThrowCompletionOr<JS::Value> get_connection(u64 view,JS::VM& vm){
@@ -408,19 +400,19 @@ JS::ThrowCompletionOr<JS::Value> get_connection(u64 view,JS::VM& vm){
     auto result=JS::Object::create(*vm.current_realm(),nullptr);
     StringView states[]={"disconnected"sv,"connecting"sv,"connected"sv,"failed"sv};
     result->define_direct_property(key("generation"sv),JS::PrimitiveString::create_from_unsigned_integer(vm,out.generation),JS::default_attributes);
-    result->define_direct_property(key("state"sv),JS::PrimitiveString::create(vm,states[out.state]),JS::default_attributes);
+    result->define_direct_property(key("state"sv),js_string(vm,states[out.state]),JS::default_attributes);
     result->define_direct_property(key("selected"sv),connection_choice(vm,out.selected,{reinterpret_cast<char const*>(origin.data()),out.size}),JS::default_attributes);
     result->define_direct_property(key("pending"sv),connection_choice(vm,out.pending,{reinterpret_cast<char const*>(pending.data()),out.pending_size}),JS::default_attributes);
     result->define_direct_property(key("switching"sv),JS::Value(out.switching!=0),JS::default_attributes);
     result->define_direct_property(key("inOsAvailable"sv),JS::Value(out.in_os_available!=0),JS::default_attributes);
-    result->define_direct_property(key("error"sv),out.error?JS::Value(JS::PrimitiveString::create(vm,connection_error(out.error))):JS::js_null(),JS::default_attributes);
+    result->define_direct_property(key("error"sv),out.error?JS::Value(js_string(vm,connection_error(out.error))):JS::js_null(),JS::default_attributes);
     return result;
 }
 JS::ThrowCompletionOr<JS::Value> connection_command(u64 view,JS::VM& vm,u32 action){
     String text;
     if(action==1){
         if(!vm.argument(0).is_string())return vm.throw_completion<JS::TypeError>("InvalidOrigin"sv);
-        text=TRY(vm.argument(0).to_string(vm));
+        text=TRY(vm.argument(0).to_utf16_string(vm)).to_utf8();
     }
     auto bytes=text.bytes();auto status=aluminos_derp_v1_connection_command(view,action,{bytes.data(),bytes.size()});
     if(status==7)return vm.throw_completion<JS::RangeError>(connection_error(status));

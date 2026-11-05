@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "../services/NativeBrowser.h"
+#include "../../../../personality/derp-desktop/ScriptValues.h"
+#include <LibJS/Runtime/Promise.h>
 #include "../services/NativeBrowserViews.h"
 #include "../services/NativeShellDocuments.h"
 #include "../services/NativeInputEvents.h"
@@ -39,6 +41,23 @@ void install_probe_bindings(JS::Realm& realm, JS::Object& global, u64 view)
     VERIFY(shell_documents->bind(0,global).error().code() == EINVAL);
     VERIFY(shell_documents->document(view) && !shell_documents->document(999));
     VERIFY(shell_documents->invoke(view,nullptr).error().code() == EINVAL);
+    {
+        Web::HTML::TemporaryExecutionContext context(realm);
+        auto& vm = realm.vm();
+        auto bound = shell_documents->document(view);
+        VERIFY(AluminOSDerp::source_document(vm,bound) == bound->id());
+        VERIFY(!AluminOSDerp::source_document(vm,{}).has_value());
+        auto unicode = AluminOSDerp::js_string(vm,"папка/😀.txt"sv);
+        VERIFY(MUST(JS::Value(unicode).to_utf16_string(vm)).to_utf8() == "папка/😀.txt"sv);
+        auto accepted = MUST(AluminOSDerp::promise(vm,true,unicode));
+        auto& resolved = as<JS::Promise>(accepted.as_object());
+        VERIFY(resolved.state() == JS::Promise::State::Fulfilled);
+        VERIFY(MUST(resolved.result().to_utf16_string(vm)).to_utf8() == "папка/😀.txt"sv);
+        auto denied = MUST(AluminOSDerp::promise(vm,false));
+        auto& rejected = as<JS::Promise>(denied.as_object());
+        VERIFY(rejected.state() == JS::Promise::State::Rejected && rejected.result().is_object());
+        rejected.set_is_handled();
+    }
     VERIFY(MUST(shell_documents->invoke(view,[](u64 id, JS::VM& vm) -> u32 {
         VERIFY(id == 43 && vm.current_realm());
         shell_documents->revoke(id);
@@ -263,6 +282,9 @@ uint32_t current_browser_probe()
                 VERIFY(!documents.document(43));
                 VERIFY(native_document_calls == 1);
                 Web::HTML::TemporaryExecutionContext context(*static_cast<JS::FunctionObject&>(*retained_binding.value()).realm());
+                auto& vm = Web::Bindings::main_thread_vm();
+                auto* stale_window = Web::Bindings::window_from_global_object(vm.global_object());
+                VERIFY(stale_window && !AluminOSDerp::source_document(vm,&stale_window->associated_document()).has_value());
                 auto result = JS::call(Web::Bindings::main_thread_vm(), JS::Value(&*retained_binding.value()), JS::js_undefined());
                 VERIFY(result.is_error());
                 retained_binding.clear();

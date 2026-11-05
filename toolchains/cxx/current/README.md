@@ -16,6 +16,9 @@ hardware video decoding are not verified or complete.
 - The OS owner hosts WebContent and synchronous DOM/OS bindings. The frontend,
   HTTP proxy and compositor have separate owners. Synchronous WebContent calls
   must not target its own owner; factory validation rejects that with `EDEADLK`.
+- Desktop application bindings compile against the current JS API. Native
+  async operations retain full document identities and validate the embedding's
+  active-document mapping, never equality between a page ID and an OS view ID.
 - Closing a window sends WebContent discard followed by a retirement barrier on
   its compositor connection. `NativeRetirement` reports success only after that
   ordered stream reaches the compositor and wakes its owner. It does not wait
@@ -117,6 +120,10 @@ Reports below are under `target/remote-evidence/<runner>/`; retained remote buil
 paths and raw logs are linked from each report. Earlier chronology remains in
 Git and retained artifacts, rather than being a second implementation plan.
 
+- `spark-2/run.TpnKdzeK`: host outcome succeeds. Current application bridge
+  primitives preserve Unicode, settle native success/failure promises, and
+  reject unbound or navigated documents. Desktop application units also compile;
+  application profiles and the complete desktop runtime remain unfinished.
 - `spark-2/run.Zq8EHNNy`: host outcome succeeds. A real page closes through the
   WebContent/compositor retirement barrier, after presentation-context removal;
   mismatched native identities and already-removed pages cannot report success.

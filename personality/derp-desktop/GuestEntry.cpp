@@ -52,7 +52,7 @@ JS::ThrowCompletionOr<JS::Value> runtime_bridge(u64 id,JS::VM& vm)
     auto entry=runtimes.find(id);
     if (!document || entry==runtimes.end() || !same_origin(document->url(),entry->value.origin))
         return vm.throw_completion<JS::TypeError>("Runtime document is unavailable"sv);
-    return document->realm().global_object().get(key("derpRuntime"sv));
+    return document->window()->principal_realm().global_object().get(key("derpRuntime"sv));
 }
 JS::ThrowCompletionOr<void> mount_surface(u64 view,JS::VM& vm)
 {
@@ -73,7 +73,7 @@ JS::ThrowCompletionOr<void> mount_surface(u64 view,JS::VM& vm)
     // Use the web-visible identity shared by defaultView, window and event.view.
     auto window=document->default_view();
     if (!window) return vm.throw_completion<JS::TypeError>("Surface window is unavailable"sv);
-    TRY(JS::call(vm,callback,JS::js_undefined(),window.ptr()));
+    TRY(JS::call(vm,callback,JS::js_undefined(),&window->object()));
     dbgln("derp-runtime mounted host={} view={}",entry->value.runtime,view);
     return {};
 }
@@ -99,7 +99,7 @@ JS::ThrowCompletionOr<JS::Value> attach_surface(u64 view,JS::VM& vm)
     auto entry=producers.find(view);
     auto document=GC::make_root(AluminOSShell::active_document(view));
     if (entry==producers.end() || entry->value.phase!=Producer::Running || !document
-        || &document->realm().global_object()!=&vm.get_global_object()
+        || &document->window()->principal_realm().global_object()!=&vm.global_object()
         || !same_origin(document->url(),entry->value.origin)
         || document->url().serialize_path()!="/desktop-surface.html"sv)
         return vm.throw_completion<JS::TypeError>("Invalid app surface document"sv);
@@ -131,27 +131,27 @@ JS::ThrowCompletionOr<void> unmount_surface(u64 view,JS::VM& vm)
     if (!document) return {};
     auto window=document->default_view();
     if (!window) return vm.throw_completion<JS::TypeError>("Surface window is unavailable"sv);
-    auto result=TRY(JS::call(vm,callback,JS::js_undefined(),window.ptr()));
+    auto result=TRY(JS::call(vm,callback,JS::js_undefined(),&window->object()));
     if (!result.is_object() || !is<JS::Promise>(result.as_object()))
         return vm.throw_completion<JS::TypeError>("Runtime unmount must return a Promise"sv);
-    vm.get_global_object().define_direct_property(key("_derpUnmount"sv),result,JS::default_attributes);
+    vm.global_object().define_direct_property(key("_derpUnmount"sv),result,JS::default_attributes);
     entry->value.unmounting=true;
     return {};
 }
 u32 start_unmount(u64 view,JS::VM& vm)
 {
     auto result=unmount_surface(view,vm);
-    if(result.is_error()) { dbgln("derp-runtime unmount failed view={}: {}",view,result.error().value().to_string_without_side_effects());return 6; }
+    if(result.is_error()) { dbgln("derp-runtime unmount failed view={}: {}",view,result.error().value().to_utf16_string_without_side_effects().to_utf8());return 6; }
     return 0;
 }
 u32 unmount_ready(u64,JS::VM& vm)
 {
-    auto value=vm.get_global_object().get(key("_derpUnmount"sv));
+    auto value=vm.global_object().get(key("_derpUnmount"sv));
     if(value.is_error() || !value.value().is_object() || !is<JS::Promise>(value.value().as_object())) return 6;
     auto& promise=as<JS::Promise>(value.value().as_object());
     if(promise.state()==JS::Promise::State::Pending) return 0;
     if(promise.state()==JS::Promise::State::Rejected) {
-        dbgln("derp-runtime disposal rejected: {}",promise.result().to_string_without_side_effects());return 6;
+        dbgln("derp-runtime disposal rejected: {}",promise.result().to_utf16_string_without_side_effects().to_utf8());return 6;
     }
     return 1;
 }
@@ -176,7 +176,7 @@ JS::ThrowCompletionOr<u32> shutdown_runtime(u64 id,JS::VM& vm)
 u32 poll_shutdown(u64 id,JS::VM& vm)
 {
     auto result=shutdown_runtime(id,vm);
-    if(result.is_error()){dbgln("derp-runtime shutdown failed host={}: {}",id,result.error().value().to_string_without_side_effects());return 6;}
+    if(result.is_error()){dbgln("derp-runtime shutdown failed host={}: {}",id,result.error().value().to_utf16_string_without_side_effects().to_utf8());return 6;}
     return result.value();
 }
 u32 retire_runtime(u64 id)
@@ -283,7 +283,7 @@ uint32_t request_close(uint64_t view,JS::VM& vm)
         // Error reporting must not call user getters/toString or retain a GC
         // value beyond this owner call. Bound emitted UTF-8, including diagnostic
         // scalar snapshots; close-veto behavior remains in request_close.
-        auto detail=result.error().value().to_string_without_side_effects();
+        auto detail=result.error().value().to_utf16_string_without_side_effects().to_utf8();
         auto text=detail.bytes_as_string_view();
         dbgln("Derp close callback rejected for view {}: {}",view,text);
         return 6;
