@@ -70,6 +70,14 @@ if sys.argv[-2] == os.environ['FIXTURE_PROJECT'] + '/':
             self.assertIn('xtask test --target aarch64 --timeout 120', log.read_text())
             self.assertNotIn('--case', log.read_text())
 
+    def test_nvidia_build_requires_shell_assets_before_remote_work(self):
+        env=dict(os.environ)
+        env.pop('ALUMINOS_SHELL_ASSETS',None)
+        result=subprocess.run(['bash',str(Path(__file__).parents[1]/'scripts/remote.sh'),
+            'build','--target','x86_64','--case','browser-nvidia'],env=env,capture_output=True,text=True)
+        self.assertEqual(result.returncode,2)
+        self.assertIn('requires ALUMINOS_SHELL_ASSETS',result.stderr)
+
     def test_validated_forwarding(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

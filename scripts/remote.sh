@@ -46,6 +46,9 @@ case "$image_case" in ""|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|s
 if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) && ( "$target" != x86_64 || ( "$action" != build && "$action" != run && "$action" != host-test ) ) ]]; then
     echo 'nvidia requires explicit x86_64 build, run or host-test' >&2; exit 2
 fi
+if [[ "$image_case" == browser-nvidia && "$action" == build && -z ${ALUMINOS_SHELL_ASSETS:-} ]]; then
+    echo 'browser-nvidia build requires ALUMINOS_SHELL_ASSETS pointing to the built shell dist on the runner' >&2; exit 2
+fi
 if [[ ( "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) && "$action" == run && -z ${ALUMINOS_VFIO_ESP:-} ]]; then
     echo 'browser-nvidia/mesa-nvidia run requires ALUMINOS_VFIO_ESP from the authenticated cross-build' >&2; exit 2
 fi
