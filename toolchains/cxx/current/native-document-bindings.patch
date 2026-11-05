@@ -37,7 +37,7 @@
 +#ifdef AK_OS_ALUMINOS
 +    if (auto page = this->page(page_id); page.has_value()) {
 +        auto document = page->page().local_traversable()->active_document();
-+        if (!document || document->id() != document_id || document->url() != URL::about_srcdoc() || !document->is_fully_active()) return;
++        if (!document || document->id() != document_id || !bindings->allows(document->url()) || !document->is_fully_active()) return;
 +        auto& realm = document->window()->principal_realm();
 +        if (bindings->install(realm, realm.global_object()))
 +            document->dispatch_event(Web::DOM::Event::create(realm.global_object(), "aluminos-native-ready"_fly_string));

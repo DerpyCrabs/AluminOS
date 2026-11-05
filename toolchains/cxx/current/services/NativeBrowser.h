@@ -36,7 +36,7 @@ public:
     void resize(Web::DevicePixelSize);
     void retire(NonnullRefPtr<NativeRetirement>);
     AluminOSShell::ViewMetadata metadata() const;
-    // Trusted embedding HTML only, after load completion. Bound to that document.
+    // Explicit native URL grant, after load completion. Bound to that document.
     ErrorOr<void> attach_native_bindings(NonnullRefPtr<NativeDocumentBindings>);
     ErrorOr<void> configure_frame(NonnullRefPtr<NativeFrameCapture>);
     // The desktop supplies the current topology and selected output's rate.

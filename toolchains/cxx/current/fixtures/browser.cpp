@@ -75,6 +75,22 @@ void install_probe_bindings(JS::Realm& realm, JS::Object& global, u64 view)
     auto function = MUST(object.as_object().get(Utf16FlyString::from_utf8("answer"sv)));
     retained_binding = GC::make_root(function.as_object());
 }
+AK::Atomic<unsigned> network_binding_calls { 0 };
+void install_network_bindings(JS::Realm& realm, JS::Object& global, u64 view)
+{
+    VERIFY(binding_owner->is_current_thread() && view == 42);
+    auto url = URL::Parser::basic_parse("https://example.invalid/second-native"sv).value();
+    VERIFY(shell_documents->bind(view,global).error().code() == EACCES);
+    MUST(shell_documents->bind(view,global,url));
+    static AluminOSShell::Method const methods[] {
+        { "answer"sv, 0, [](u64 id, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
+            VERIFY(id == 42 && binding_owner->is_current_thread());
+            network_binding_calls.fetch_add(1); return JS::Value(73);
+        } },
+    };
+    AluminOSShell::install_bindings(realm,global,view,"appProbe"sv,methods);
+    network_binding_calls.fetch_add(1);
+}
 constexpr auto page_html = "<!doctype html><title>native-frontend</title><style>html{background:blue}body{margin:0}div{position:absolute;left:40px;top:20px;width:40px;height:40px;background:red}</style><div></div>"sv;
 AK::Atomic<unsigned> frame_capture_releases { 0 }, rejected_capture_releases { 0 };
 void release_frame_capture(u64 id) { VERIFY(id == 1 || id == 2 || id == 3); frame_capture_releases.fetch_add(1); }
@@ -226,6 +242,13 @@ uint32_t current_browser_probe()
     binding_owner = os_owner;
     auto bindings = AluminOS::NativeDocumentBindings::create(43, install_probe_bindings);
     auto wrong_bindings = AluminOS::NativeDocumentBindings::create(42, install_probe_bindings);
+    network_binding_calls.store(0);
+    auto application_url = URL::Parser::basic_parse("https://example.invalid/second-native"sv).value();
+    VERIFY(AluminOS::NativeDocumentBindings::create_for_url(42,install_network_bindings,URL::about_srcdoc()).is_error());
+    auto app_bindings = MUST(AluminOS::NativeDocumentBindings::create_for_url(42,install_network_bindings,application_url));
+    auto other_path = MUST(AluminOS::NativeDocumentBindings::create_for_url(42,install_network_bindings,
+        URL::Parser::basic_parse("https://example.invalid/different"sv).value()));
+    VERIFY(!app_bindings->allows(URL::Parser::basic_parse("https://other.invalid/second-native"sv).value()));
     AK::Atomic<unsigned> os_calls { 0 };
     RefPtr<Core::WeakEventLoopReference> network_loop;
     Backend source_backend(observed);
@@ -419,6 +442,18 @@ uint32_t current_browser_probe()
                 VERIFY(!timeout && observed.requests.load() == 2);
                 VERIFY(second.url().serialize() == "https://example.invalid/second-native"sv);
                 VERIFY(second.attach_native_bindings(wrong_bindings).is_error());
+                VERIFY(second.attach_native_bindings(other_path).is_error());
+                // Bypass frontend validation: WebContent must independently
+                // reject a capability naming another URL on the same origin.
+                second.page().client().async_install_native_document_bindings(second.page().id(),second.traversable().active_document().id(),other_path);
+                MUST(second.attach_native_bindings(app_bindings));
+                while (!network_binding_calls.load() && !timeout) Core::EventLoop::current().pump();
+                VERIFY(!timeout && network_binding_calls.load() == 1);
+                VERIFY(second.attach_native_bindings(app_bindings).error().code() == EALREADY);
+                second.run_javascript("if (appProbe.answer() !== 73) throw new Error('native grant')"_string);
+                while (network_binding_calls.load() != 2 && !timeout) Core::EventLoop::current().pump();
+                VERIFY(!timeout);
+                second.page().client().async_install_native_document_bindings(second.page().id(),second.traversable().active_document().id(),app_bindings);
                 auto retired_page_id = second.page().id();
                 auto retired_before = observed.retired.load();
                 auto retirement = AluminOS::NativeRetirement::create(42);
@@ -427,6 +462,7 @@ uint32_t current_browser_probe()
                 VERIFY(views.close(42,retirement));
                 while (!retirement->outcome().has_value() && !timeout) Core::EventLoop::current().pump();
                 VERIFY(!timeout && retirement->outcome().value() == 0 && observed.retired.load() > retired_before);
+                VERIFY(network_binding_calls.load() == 2); // Replayed grant did not install twice.
                 auto missing = AluminOS::NativeRetirement::create(42);
                 view.page().client().async_discard_native_page(retired_page_id,missing);
                 while (!missing->outcome().has_value() && !timeout) Core::EventLoop::current().pump();

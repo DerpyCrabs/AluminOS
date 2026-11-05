@@ -19,6 +19,10 @@ hardware video decoding are not verified or complete.
 - Desktop application bindings compile against the current JS API. Native
   async operations retain full document identities and validate the embedding's
   active-document mapping, never equality between a page ID and an OS view ID.
+- Trusted HTTPS bindings require an explicit one-use grant for the exact URL.
+  Frontend and WebContent both validate it; redirects do not inherit authority.
+  Ordinary pages receive no bindings. The entry supports these grants, while
+  custom profiles and hidden runtime requests remain explicitly unsupported.
 - Closing a window sends WebContent discard followed by a retirement barrier on
   its compositor connection. `NativeRetirement` reports success only after that
   ordered stream reaches the compositor and wakes its owner. It does not wait
@@ -120,6 +124,10 @@ Reports below are under `target/remote-evidence/<runner>/`; retained remote buil
 paths and raw logs are linked from each report. Earlier chronology remains in
 Git and retained artifacts, rather than being a second implementation plan.
 
+- `spark-2/run.ZZw7FwjE`: host outcome succeeds. A real HTTPS page invokes its
+  granted native binding; another path and replay are rejected, including a
+  forged request sent directly to WebContent. Desktop entry compilation passes;
+  this does not verify the complete application profile or desktop runtime.
 - `spark-2/run.TpnKdzeK`: host outcome succeeds. Current application bridge
   primitives preserve Unicode, settle native success/failure promises, and
   reject unbound or navigated documents. Desktop application units also compile;

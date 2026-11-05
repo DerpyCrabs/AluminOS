@@ -143,7 +143,8 @@ struct Root {
     NonnullRefPtr<Shared> shared { adopt_ref(*new Shared) };
     OwnPtr<NativeComponent> frontend;
     NativeShellDocuments documents;
-    HashMap<u64, AluminOSShell::InstallBindings> shell_installers;
+    struct DocumentGrant { AluminOSShell::InstallBindings installer; URL::URL url; };
+    HashMap<u64, DocumentGrant> shell_installers;
     u64 last_view { 0 };
     HashMap<u64, Web::DevicePixelSize> sizes;
     HashTable<u64> pending_configures;
@@ -298,8 +299,8 @@ void install_shell_document(JS::Realm& realm, JS::Object& global, u64 view)
     aluminos_browser_v1_assert_owner_thread();
     auto installer = root->shell_installers.get(view);
     if (!installer.has_value() || root->closed || root->shared->stopping.load()) return;
-    MUST(root->documents.bind(view,global));
-    installer.value()(realm,global,view);
+    MUST(root->documents.bind(view,global,installer.value().url));
+    installer.value().installer(realm,global,view);
 }
 }
 
@@ -536,7 +537,7 @@ extern "C" u32 aluminos_shell_v1_create(u64 id, u32 width, u32 height,
     if (!status) {
         root->last_view = id;
         root->sizes.set(id,{width,height});
-        root->shell_installers.set(id,installer);
+        root->shell_installers.set(id,{installer,URL::about_srcdoc()});
     }
     return status;
 }
@@ -606,20 +607,30 @@ extern "C" AluminosShellOpenResult aluminos_shell_v1_open_url_result(u64 id,u32 
     if (!id || id <= root->last_view || !dimensions(width,height)) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
     auto url = parse_url(bytes,length);
     if (url.is_error() || url.value().serialized_host().is_empty()) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
-    // Application-owned profile routing and hidden runtime documents need their
-    // own upstream service contracts. Never silently grant them browser storage
-    // or install privileged bindings into arbitrary network documents.
-    if (installer || profile || !displayed) return {ALUMINOS_BROWSER_ENTRY_ENGINE,0};
+    // Application-owned profile routing and hidden runtime documents still
+    // require their own service contracts; never substitute browser storage.
+    if (profile || !displayed) return {ALUMINOS_BROWSER_ENTRY_ENGINE,0};
+    RefPtr<NativeDocumentBindings> bindings;
+    if (installer) bindings = MUST(NativeDocumentBindings::create_for_url(id,install_shell_document,url.value()));
+    auto authorized_url = url.value();
     RefPtr<NativeFrameCapture> capture;
 #ifdef ALUMINOS_CURRENT_DESKTOP
     capture = capture_frame(id,width,height);
 #endif
-    auto status = post_views([shared = root->shared,id,width,height,url = url.release_value(),capture = move(capture)](auto& views) mutable {
+    auto status = post_views([shared = root->shared,id,width,height,url = url.release_value(),capture = move(capture),bindings = move(bindings)](auto& views) mutable {
         auto created = views.open_url(id,{width,height},url,move(capture));
         if (created.is_error()) { shared->stopping.store(true); return; }
-        observe_metadata(shared,*created.value(),id);
+        auto* view = created.value();
+        observe_metadata(shared,*view,id);
+        if (bindings) view->on_load_finish = [shared,view,bindings = move(bindings)](auto const&) mutable {
+            if (!bindings) return;
+            // The capability names the requested URL. Redirects do not inherit
+            // native authority, even when their destination has the same origin.
+            if (view->attach_native_bindings(bindings.release_nonnull()).is_error()) shared->stopping.store(true);
+        };
     });
     if (status) return {status,0};
+    if (installer) root->shell_installers.set(id,{installer,move(authorized_url)});
     root->last_view = id;
     root->sizes.set(id,{width,height});
     return {0,1};

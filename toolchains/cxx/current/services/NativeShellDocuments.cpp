@@ -7,13 +7,13 @@
 
 namespace AluminOS {
 NativeShellDocuments::~NativeShellDocuments() { clear(); }
-ErrorOr<void> NativeShellDocuments::bind(u64 view, JS::Object& global)
+ErrorOr<void> NativeShellDocuments::bind(u64 view, JS::Object& global, URL::URL const& authorized_url)
 {
     VERIFY(m_owner.is_current_thread());
     auto* window = Web::Bindings::window_from_global_object(global);
     if (!view || !window) return Error::from_errno(EINVAL);
     auto& document = window->associated_document();
-    if (!document.is_fully_active() || document.url() != URL::about_srcdoc())
+    if (!document.is_fully_active() || document.url() != authorized_url)
         return Error::from_errno(EACCES);
     if (m_documents.contains(view)) return Error::from_errno(EALREADY);
     m_documents.set(view, GC::Weak<Web::DOM::Document>(document));

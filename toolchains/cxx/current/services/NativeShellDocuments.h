@@ -4,6 +4,7 @@
 #include <AK/HashMap.h>
 #include <AK/ThreadID.h>
 #include <LibGC/Weak.h>
+#include <LibURL/URL.h>
 namespace JS { class Object; class VM; }
 namespace Web::DOM { class Document; }
 
@@ -14,7 +15,7 @@ namespace AluminOS {
 class NativeShellDocuments {
 public:
     ~NativeShellDocuments();
-    ErrorOr<void> bind(u64 view, JS::Object& global);
+    ErrorOr<void> bind(u64 view, JS::Object& global, URL::URL const& authorized_url = URL::about_srcdoc());
     GC::Ptr<Web::DOM::Document> document(u64 view);
     ErrorOr<u32> invoke(u64 view, u32 (*callback)(u64, JS::VM&));
     void revoke(u64 view);
