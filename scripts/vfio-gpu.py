@@ -1122,7 +1122,7 @@ def hold_browser_observation(directory, proc, fixture, qmp, motion=None, prepare
         'physical_visual_verified':False},indent=2))
 
 
-def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, browser_scroll=False):
+def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, browser_scroll=False, browser_video=False):
     import shutil
     directory.mkdir()
     shutil.copyfile('/usr/share/edk2/x64/OVMF_VARS.4m.fd', directory/'VARS.fd')
@@ -1232,7 +1232,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 animation_navigated=False
                 animation_stop_sent=False
                 drag_receipts=[]
-                window_result=None;scroll_result=None;drag_cutoff=None
+                window_result=None;scroll_result=None;video_result=None;drag_cutoff=None
                 while time.monotonic() < deadline:
                     if proc.poll() is not None or fixture.poll() is not None:
                         raise RuntimeError('Browser VM or HTTPS fixture exited prematurely')
@@ -1281,7 +1281,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         if browser_animation and drag.finished and not animation_stop_sent:
                             from browser_animation import stop as stop_animation
                             stop_animation(qmp,drag.summary(),lambda:(directory/'serial.log').read_text(),lambda:trace.collect(defer=True));animation_stop_sent=True
-                    if not browser_animation and not browser_windows and not browser_scroll and drag is not None and drag.finished:
+                    if not browser_animation and not browser_windows and not browser_scroll and not browser_video and drag is not None and drag.finished:
                         trace.collect(force=True)
                         if basic_browser_complete((directory/'serial.log').read_text(),trace.events,drag.summary(),injected_at):
                             break
@@ -1292,6 +1292,15 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             drag_cutoff=layout['sequence']
                             from browser_scroll import run as scroll_run
                             scroll_result=scroll_run(qmp,trace,drag.summary(),directory)
+                    if browser_video and drag is not None and drag.finished:
+                        trace.collect(force=True)
+                        layout=trace.layouts.current
+                        if video_result is None and layout is not None and tuple(layout['windows'].get(drag.view,()))==tuple(drag.bounds):
+                            drag_cutoff=layout['sequence']
+                            from browser_video import run as video_run
+                            video_result=video_run(qmp,trace,drag.summary(),directory,deadline)
+                        if video_result is not None and 'AluminOS: browser-native gpu-stop-qualification completed owner=alive' in (directory/'serial.log').read_text().splitlines():
+                            break
                     if browser_windows and drag is not None and drag.finished and window_result is None:
                         trace.collect(force=True)
                         layout=trace.layouts.current
@@ -1332,6 +1341,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         qmp.call('memsave',capture_arguments(final,str(snapshot.resolve())))
                         verify_snapshot(snapshot.read_bytes(),final)
                         (directory/'gpu-final-scanout.json').write_text(json.dumps(final,indent=2))
+                        if browser_video:
+                            from browser_video import verify_final_pixels as verify_video_pixels
+                            pixels=verify_video_pixels(snapshot.read_bytes(),final,drag.summary())
+                            (directory/'browser-video-pixels.json').write_text(json.dumps(pixels,indent=2))
                         if browser_scroll:
                             from browser_scroll import verify_final_pixels
                             pixels=verify_final_pixels(snapshot.read_bytes(),final,drag.summary())
@@ -1379,6 +1392,11 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     if scroll_result is None or not (directory/'browser-scroll-pixels.json').is_file():
                         raise RuntimeError('Scroll qualification requires completed interaction and final GPU readback')
                     validate_scroll(events)
+                if browser_video:
+                    from browser_video import validate as validate_video
+                    if video_result is None or not (directory/'browser-video-pixels.json').is_file():
+                        raise RuntimeError('Video qualification requires completed playback and final GPU readback')
+                    validate_video(events)
                 interaction=inspect_drag([r for r in events if drag_cutoff is None or r["sequence"]<=drag_cutoff],drag.summary())
                 (directory/'window-drag-result.json').write_text(json.dumps(interaction,indent=2))
                 if browser_animation:
@@ -1476,10 +1494,10 @@ def gpu_cycles_verified(outcomes,expected=2):
                                    and o.get('gpu_presentation_verified') is True for o in outcomes)
 
 
-def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, require_skia=False, browser_scroll=False):
+def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, require_skia=False, browser_scroll=False, browser_video=False):
     outcome = {'success': False, 'kind': 'nvidia-mesa-runtime' if native_probe == 'mesa' else 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
-        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe, browser_scroll)
+        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe, browser_scroll, browser_video)
         if require_skia:
             outcome['skia_vulkan_verified']=validate_skia_result((directory/'serial.log').read_text())
             outcome['gpu_video_sampling_verified']=validate_skia_video_result((directory/'serial.log').read_text())
@@ -1494,6 +1512,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         outcome['gpu_presentation_verified'] = native_probe == 'mesa' or gpu_browser
         if gpu_browser:
             outcome['gpu_browser_compositing_verified']=True
+            outcome['browser_video_pixels_verified']=browser_video and (directory/'browser-video-pixels.json').is_file()
             outcome['gpu_browser_scroll_verified']=browser_scroll and (directory/'browser-scroll-pixels.json').is_file()
             outcome['gpu_browser_windows_verified']=browser_windows and (directory/'window-lifecycle-result.json').is_file()
             outcome['gpu_browser_shutdown_verified']=validate_browser_gpu_stop((directory/'serial.log').read_text())
@@ -1517,6 +1536,7 @@ def main():
     p.add_argument('--seconds', type=int, default=15)
     p.add_argument('--browser-observe', action='store_true', help='hold the first qualified browser cycle until its observation-release file is created')
     p.add_argument('--browser-windows', action='store_true', help='resize, open an overlapping browser and close it through native chrome')
+    p.add_argument('--browser-video', action='store_true', help='play real H264 and verify final GPU pixels; requires shutdown qualification image')
     p.add_argument('--browser-scroll', action='store_true', help='wheel through viewport-relative bands and verify final GPU pixels; requires shutdown qualification image')
     p.add_argument('--browser-animation', action='store_true', help='navigate to owned rAF workload and require browser publication during interaction')
     p.add_argument('--drag-seconds', type=int, help='continuous browser window interaction within each cycle')
@@ -1535,6 +1555,7 @@ def main():
     if opts.browser_windows and (not opts.browser or opts.browser_animation or opts.seconds<150):p.error('browser-windows requires browser mode, at least 150 seconds and no animation workload')
     if opts.browser_animation and not opts.browser:p.error('browser-animation requires browser mode')
     if opts.browser_scroll and (not opts.browser or opts.browser_animation or opts.browser_windows or opts.browser_observe):p.error('browser-scroll requires exclusive browser qualification mode')
+    if opts.browser_video and (not opts.browser or opts.browser_animation or opts.browser_windows or opts.browser_scroll or opts.browser_observe):p.error('browser-video requires exclusive browser qualification mode')
     if opts.drag_seconds is not None and (not opts.browser or not 1 <= opts.drag_seconds < opts.seconds):
         p.error('drag-seconds requires browser mode and must be positive and less than seconds')
     drag_seconds=(6 if opts.browser_observe else 30) if opts.drag_seconds is None else opts.drag_seconds
@@ -1568,7 +1589,7 @@ def main():
     print(f'Invocation: {out}', flush=True)
     (out/'requested-command.json').write_text(json.dumps({'action': 'vfio-setup' if opts.reserve else 'vfio',
         'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds,
-        'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_scroll':opts.browser_scroll, 'browser_animation':opts.browser_animation, 'browser_windows':opts.browser_windows, 'browser_observe':opts.browser_observe, 'require_skia':opts.require_skia}))
+        'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_video':opts.browser_video, 'browser_scroll':opts.browser_scroll, 'browser_animation':opts.browser_animation, 'browser_windows':opts.browser_windows, 'browser_observe':opts.browser_observe, 'require_skia':opts.require_skia}))
     result = {'kind': 'nvidia-mesa-runtime' if opts.native_mesa else 'nvidia-browser-startup' if opts.browser else 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
               'gpu_rendering_tested': False, 'nak_compute_requested': opts.native_probe == 'compute', 'cycles': 0, 'passed': False}
     def interrupted(signum, frame):
@@ -1590,7 +1611,7 @@ def main():
             def checks():
                 for i in range(cycles):
                     directory = out/f'cycle-{i+1}'
-                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows, opts.browser_observe and i==0, require_skia=opts.require_skia, browser_scroll=opts.browser_scroll)
+                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows, opts.browser_observe and i==0, require_skia=opts.require_skia, browser_scroll=opts.browser_scroll, browser_video=opts.browser_video)
                     result['cycles'] += 1
             checks()
             result['gpu_rendering_tested'] = gpu_cycles_verified([json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(cycles)],expected=cycles)

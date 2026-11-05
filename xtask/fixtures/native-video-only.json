@@ -1,0 +1,13 @@
+{
+  "format": "H.264 baseline yuv420p, no audio",
+  "width": 320,
+  "height": 180,
+  "fps": 8,
+  "seconds": 4,
+  "frames": 32,
+  "bytes": 11390,
+  "sha256": "0513a9c1217af5c0b32d448a865e22fb4fa1336bf4bf46f1da37e282158cd377",
+  "source": "xtask/fixtures/native-motion.mp4",
+  "source_sha256": "0e5a356f5733e44c174f48dd2cf3ef0480dd005058cdfae569841e2fdf5518b9",
+  "command": "ffmpeg -v error -i xtask/fixtures/native-motion.mp4 -map 0:v:0 -c copy -an -map_metadata -1 -movflags +faststart native-video-only.mp4"
+}

@@ -165,7 +165,7 @@ class AssignmentTests(unittest.TestCase):
 
     def test_explicit_drag_duration_rejects_invalid_or_unrelated_runs(self):
         for args in [ ['--drag-seconds','0','--browser'], ['--drag-seconds','16','--seconds','15','--browser'],
-                     ['--browser-scroll'], ['--browser-scroll','--browser','--browser-animation'], ['--browser-scroll','--browser','--browser-observe'], ['--browser-scroll','--browser','--browser-windows','--seconds','180'], ['--require-skia'], ['--browser-animation'], ['--browser-observe'], ['--browser-windows'], ['--browser-windows','--browser','--seconds','90'], ['--drag-seconds','10'], ['--drag-seconds','-1','--browser'] ]:
+                     ['--browser-video'], ['--browser-video','--browser','--browser-scroll'], ['--browser-video','--browser','--browser-observe'], ['--browser-scroll'], ['--browser-scroll','--browser','--browser-animation'], ['--browser-scroll','--browser','--browser-observe'], ['--browser-scroll','--browser','--browser-windows','--seconds','180'], ['--require-skia'], ['--browser-animation'], ['--browser-observe'], ['--browser-windows'], ['--browser-windows','--browser','--seconds','90'], ['--drag-seconds','10'], ['--drag-seconds','-1','--browser'] ]:
             with patch('sys.argv',['vfio-gpu.py']+args),patch.object(v,'preflight') as preflight:
                 with self.assertRaises(SystemExit) as error:v.main()
                 self.assertEqual(error.exception.code,2);preflight.assert_not_called()
@@ -175,10 +175,13 @@ class AssignmentTests(unittest.TestCase):
         out=Path(tempfile.mkdtemp(dir=parent))
         with patch.object(v,'vm') as vm,patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
             v.run_cycle(out,300,None,'browser','0:1',240)
-            vm.assert_called_once_with(out,300,None,'browser','0:1',240,False,False,False,False)
+            vm.assert_called_once_with(out,300,None,'browser','0:1',240,False,False,False,False,False)
             vm.reset_mock()
             v.run_cycle(out,120,None,'browser',None,5,browser_scroll=True)
-            vm.assert_called_once_with(out,120,None,'browser',None,5,False,False,False,True)
+            vm.assert_called_once_with(out,120,None,'browser',None,5,False,False,False,True,False)
+            vm.reset_mock()
+            v.run_cycle(out,90,None,'browser',None,1,browser_video=True)
+            vm.assert_called_once_with(out,90,None,'browser',None,1,False,False,False,False,True)
 
     def test_skia_gate_controls_cycle_outcome(self):
         parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests';parent.mkdir(parents=True,exist_ok=True)

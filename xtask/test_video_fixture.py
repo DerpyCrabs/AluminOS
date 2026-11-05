@@ -13,7 +13,13 @@ assert catalog['bytes']==len(media) and catalog['sha256']==hashlib.sha256(media)
 assert catalog['generator_sha256']==hashlib.sha256((root/catalog['generator']).read_bytes()).hexdigest()
 assert hashlib.sha256(media).hexdigest()=='0e5a356f5733e44c174f48dd2cf3ef0480dd005058cdfae569841e2fdf5518b9'
 assert b'avc1' in media and b'mp4a' in media and media[4:8]==b'ftyp'
-for mode in ('serve_audio','serve_video'):
+silent=(root/'xtask/fixtures/native-video-only.mp4').read_bytes()
+assert hashlib.sha256(silent).hexdigest()=='0513a9c1217af5c0b32d448a865e22fb4fa1336bf4bf46f1da37e282158cd377'
+silent_catalog=json.loads((root/'xtask/fixtures/native-video-only.json').read_text())
+assert silent_catalog['bytes']==len(silent) and silent_catalog['sha256']==hashlib.sha256(silent).hexdigest()
+assert silent_catalog['source_sha256']==hashlib.sha256(media).hexdigest()
+assert b'avc1' in silent and b'mp4a' not in silent
+for mode in ('serve_audio','serve_video','serve_browser'):
     directory=output/mode;fixture.prepare(directory)
     (directory/'native-motion.mp4').write_bytes(media)
     env=os.environ.copy();env.pop('ALUMINOS_DERP_ORIGIN',None)
@@ -26,12 +32,23 @@ for mode in ('serve_audio','serve_video'):
                 time.sleep(.01)
             trust=ssl.create_default_context(cafile=str(directory/'ca.pem'))
             def get(path,range_header=None):
-                with socket.create_connection(('127.0.0.1',18443),timeout=3) as raw:
+                with socket.create_connection(('127.0.0.1',8443 if mode=='serve_browser' else 18443),timeout=3) as raw:
                     with trust.wrap_socket(raw,server_hostname='aluminos.test') as tls:
                         headers=f'Range: {range_header}\r\n' if range_header else ''
                         tls.sendall(f'GET {path} HTTP/1.1\r\nHost: aluminos.test\r\n{headers}Connection: close\r\n\r\n'.encode())
                         response=http.client.HTTPResponse(tls);response.begin()
                         return response.status,dict(response.getheaders()),response.read()
+            if mode=='serve_browser':
+                status,headers,page=get('/browser-video')
+                assert status==200 and b'/browser-video.mp4' in page and b'<video' in page
+                assert b'autoplay' not in page and b'setInterval' not in page
+                assert get('/browser-video.mp4')[2]==silent
+                status,headers,body=get('/browser-video.mp4','bytes=7-63')
+                assert status==206 and body==silent[7:64]
+                assert get('/browser-video.mp4',f'bytes={len(silent)}-')[0]==416
+                continue
+            assert get('/browser-video')[0]==404
+            assert get('/browser-video.mp4')[0]==404
             status,headers,page=get('/native-audio')
             assert status==200
             if mode=='serve_audio':
@@ -51,4 +68,4 @@ invalid=output/'invalid';fixture.prepare(invalid);(invalid/'native-motion.mp4').
 with (invalid/'stderr.log').open('wb') as errors:
     result=subprocess.run([sys.executable,str(script),'serve_video',str(invalid)],stdout=subprocess.DEVNULL,stderr=errors,timeout=5)
 assert result.returncode!=0 and not (invalid/'ready').exists()
-print('PASS: pinned H264/AAC MP4, mode isolation, real TLS/ranges and changed-input rejection')
+print('PASS: pinned H264/AAC and silent H264, browser mode isolation, real TLS/ranges and changed-input rejection')
