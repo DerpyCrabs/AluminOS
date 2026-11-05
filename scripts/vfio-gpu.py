@@ -1230,6 +1230,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 injected_at = None
                 drag=None
                 animation_navigated=False
+                animation_placed=False
                 animation_stop_sent=False
                 drag_receipts=[]
                 window_result=None;scroll_result=None;video_result=None;drag_cutoff=None
@@ -1262,6 +1263,12 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                                 if not pulses(trace.events):
                                     time.sleep(.01)
                                     continue
+                                if trace.layouts.current['focused'] != pulses(trace.events)[-1]['view']:
+                                    continue
+                                if not animation_placed:
+                                    from browser_animation import place_on_output
+                                    place_on_output(qmp,trace,(directory/'serial.log').read_text(),directory)
+                                    animation_placed=True
                             from scanout_drag import Drag
                             if pinning is not None:
                                 # Boot may create helpers from the vCPU thread.
@@ -1281,6 +1288,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         if browser_animation and drag.finished and not animation_stop_sent:
                             from browser_animation import stop as stop_animation
                             stop_animation(qmp,drag.summary(),lambda:(directory/'serial.log').read_text(),lambda:trace.collect(defer=True));animation_stop_sent=True
+                    if browser_animation and animation_stop_sent and 'AluminOS: browser-native gpu-stop-qualification completed owner=alive' in (directory/'serial.log').read_text().splitlines():
+                        break
                     if not browser_animation and not browser_windows and not browser_scroll and not browser_video and drag is not None and drag.finished:
                         trace.collect(force=True)
                         if basic_browser_complete((directory/'serial.log').read_text(),trace.events,drag.summary(),injected_at):
@@ -1401,9 +1410,11 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 interaction=inspect_drag([r for r in events if drag_cutoff is None or r["sequence"]<=drag_cutoff],drag.summary())
                 (directory/'window-drag-result.json').write_text(json.dumps(interaction,indent=2))
                 if browser_animation:
-                    from browser_animation import summarize as animation_summary
+                    from browser_animation import summarize as animation_summary, verify_display_rate, target_output
                     if not timing['complete_observation']:raise RuntimeError('Incomplete browser animation trace')
-                    (directory/'browser-animation.json').write_text(json.dumps(animation_summary(events,interaction),indent=2))
+                    animation_result=animation_summary(events,interaction,target_output(serial)['index'])
+                    animation_result['engine_refresh_millihz']=verify_display_rate((directory/'serial.log').read_text(),animation_result['page_id'])
+                    (directory/'browser-animation.json').write_text(json.dumps(animation_result,indent=2))
                 if browser_observe:
                     outputs=[o["rectangle"] for o in observed_outputs["outputs"].values()] if gpu else None
                     hold_browser_observation(directory,proc,fixture,qmp,prepare=lambda:prepare_observation_motion(qmp,trace,outputs,directory))

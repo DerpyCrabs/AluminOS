@@ -24,18 +24,15 @@
 #include "../libc/browser-entry/entry.h"
 #include "../libc/browser/OwnedTask.h"
 #include "../libc/browser/include/aluminos/display-v1.h"
+#include "../libc/browser/include/aluminos/shell-state-v1.h"
 
 extern "C" {
-struct ShellSnapshot {u64 revision,focused;u32 output_width,output_height,count,output_count;};
 struct ShellOutput {i32 x,y;u32 width,height;};
 ShellOutput aluminos_shell_output_v1(u32 index);
-struct ShellWindow {u64 id,view;i32 x,y;u32 width,height,application,closing;};
-ShellWindow aluminos_shell_window_v1(u32 index);
 ShellWindow aluminos_shell_new_browser_v1();
 u64 aluminos_shell_begin_browser_close_v1(u64 id);
 u32 aluminos_shell_finish_browser_close_v1(u64 view,u32 proof);
 u32 aluminos_shell_schedule_retirement_v1(AluminosBrowserTask);
-ShellSnapshot aluminos_shell_snapshot_v1();
 struct ShellBytes {uint8_t const* data;size_t length;};
 ShellBytes aluminos_shell_initial_url_v1();
 u32 aluminos_shell_focus_v1(u64);

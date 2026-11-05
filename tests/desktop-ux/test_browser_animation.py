@@ -24,7 +24,7 @@ class Animation(unittest.TestCase):
         packets=a.stop_packets(dict(bounds=(100,80,400,300),extent=(800,600)))
         self.assertEqual(packets[0][0]['data']['value'],round(300*32767/799))
         self.assertEqual([e['data']['down'] for e in packets[-1]],[True,False])
-        rows=self.rows();stop=dict(sequence=41,guest_ns=5000,kind='user-mark',view=1,operation=a.STOPPED,detail=0)
+        rows=self.rows();stop=dict(sequence=41,guest_ns=5000,kind='user-mark',view=4,operation=a.STOPPED,detail=0)
         self.assertEqual(a.validate_stopped(rows+[stop]),41)
         for bad in [rows,rows+[stop,stop],rows+[dict(stop,sequence=2)]]:
             with self.assertRaises(ValueError):a.validate_stopped(bad)
@@ -86,8 +86,32 @@ assert.equal(marks.filter(x=>x==='aluminos.peer.stopped').length,1);
         self.assertGreater(sequence,ring.maxlen)
         self.assertEqual(observed,list(range(1,sequence+1)))
 
+    def test_selects_fastest_discovered_output(self):
+        serial=('AluminOS: browser-native gpu-output index=0 x=0 y=0 width=1920 height=1280\n'
+                'AluminOS: browser-native gpu-output index=1 x=1920 y=0 width=1280 height=720\n'
+                'AluminOS: browser-native gpu-output-mode index=0 display=0x200 head=0 width=1920 height=1280 refresh-millihz=60000 pixel-clock-hz=1\n'
+                'AluminOS: browser-native gpu-output-mode index=1 display=0x800 head=1 width=1280 height=720 refresh-millihz=120000 pixel-clock-hz=1\n')
+        self.assertEqual(a.target_output(serial),dict(index=1,refresh_millihz=120000,rectangle=(1920,0,1280,720)))
+        with self.assertRaises(ValueError):a.target_output('')
+        with self.assertRaises(ValueError):a.verify_display_rate(serial,4)
+        serial+='AluminOS: current-browser display view=4 output=2 refresh-millihz=60000\n'
+        with self.assertRaises(ValueError):a.verify_display_rate(serial,4)
+        serial+='AluminOS: current-browser display view=4 output=3 refresh-millihz=120000\n'
+        self.assertEqual(a.verify_display_rate(serial,4),120000)
+        with self.assertRaises(ValueError):a.verify_display_rate(serial,1)
+
     def rows(self):
-        return [dict(sequence=i+1,guest_ns=i*100,kind='user-mark' if i%2==0 else 'content-presented',view=1,operation=a.PULSE if i%2==0 else i,detail=0) for i in range(40)]
+        return [dict(sequence=i+1,guest_ns=i*100,kind='user-mark' if i%2==0 else 'content-presented',view=4,operation=a.PULSE if i%2==0 else i,detail=0) for i in range(40)]
+    def test_presentation_cadence_uses_selected_output(self):
+        rows=[]
+        for i in range(20):
+            for kind,view in [('user-mark',4),('content-presented',4),('gpu-presented',1)]:
+                rows.append(dict(sequence=len(rows)+1,guest_ns=i*100,kind=kind,view=view,operation=a.PULSE,detail=0))
+        interaction=dict(first_presentation_sequence=1,last_presentation_sequence=len(rows))
+        result=a.summarize(rows,interaction,1)
+        self.assertEqual(result['output_presentations'],20)
+        self.assertEqual(result['output_observed_interval_ns']['p50'],100)
+        with self.assertRaises(ValueError):a.summarize(rows,interaction,0)
     def test_execution_and_publication_are_both_required_across_interval(self):
         rows=self.rows();interval=dict(first_presentation_sequence=1,last_presentation_sequence=40)
         result=a.summarize(rows,interval);self.assertEqual(result['raf_callbacks'],20);self.assertEqual(result['browser_publications'],20)

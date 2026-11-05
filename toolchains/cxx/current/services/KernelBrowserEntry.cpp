@@ -10,8 +10,11 @@
 #ifdef ALUMINOS_CURRENT_DESKTOP
 #include "KernelGpuRenderer.h"
 #include "OwnerHttpBackend.h"
+#include "NativeDisplayLayout.h"
 #include <pthread.h>
 #include <aluminos/compositor-loop-v1.h>
+#include <aluminos/display-v1.h>
+#include <aluminos/shell-state-v1.h>
 extern "C" u64 aluminos_shell_frame_v1_capture(u64,u32,u32);
 extern "C" void aluminos_shell_frame_v1_release(u64);
 extern "C" u64 aluminos_ux_trace_v1_revision();
@@ -157,6 +160,9 @@ struct Root {
     OwnPtr<NativeComponent> network;
     RefPtr<Core::WeakEventLoopReference> network_loop;
     NativeHttpBackend* network_http { nullptr };
+    Optional<u64> display_revision;
+    Vector<AluminosDisplayOutput> display_outputs;
+    HashMap<u64, Gfx::IntRect> display_windows;
 #endif
     bool closed { false };
 };
@@ -281,6 +287,69 @@ u32 post_views(Function<void(NativeBrowserViews&)> command)
     });
     return 0;
 }
+#ifdef ALUMINOS_CURRENT_DESKTOP
+void synchronize_displays()
+{
+    auto snapshot = aluminos_shell_snapshot_v1();
+    if (root->display_revision == snapshot.revision) return;
+    Vector<AluminosDisplayOutput> outputs;
+    WebView::ViewImplementation::ScreenRects screens;
+    for (u32 i = 0; i < snapshot.output_count; ++i) {
+        auto output = aluminos_shell_display_v1(i);
+        if (!output.width || !output.height || output.width > INT_MAX || output.height > INT_MAX) return;
+        outputs.append(output);
+        screens.rects.append({ output.x, output.y, static_cast<int>(output.width), static_cast<int>(output.height) });
+        // The current ABI exposes output bounds, not reserved work areas.
+        screens.available_rects.append(screens.rects.last());
+    }
+    if (outputs.is_empty()) return;
+    bool topology_changed = outputs.size() != root->display_outputs.size();
+    if (!topology_changed) for (size_t i = 0; i < outputs.size(); ++i) {
+        auto const& a = outputs[i]; auto const& b = root->display_outputs[i];
+        if (a.id != b.id || a.x != b.x || a.y != b.y || a.width != b.width || a.height != b.height || a.refresh_millihz != b.refresh_millihz) topology_changed = true;
+    }
+    HashMap<u64, Gfx::IntRect> windows;
+    Vector<ShellWindow> changed;
+    for (u32 i = 0; i < snapshot.count; ++i) {
+        auto window = aluminos_shell_window_v1(i);
+        if (!window.view || window.closing || !root->sizes.contains(window.view)) continue;
+        Gfx::IntRect bounds { window.x, window.y, static_cast<int>(window.width), static_cast<int>(window.height) };
+        windows.set(window.view, bounds);
+        auto previous = root->display_windows.get(window.view);
+        if (topology_changed || !previous.has_value() || previous.value() != bounds) changed.append(window);
+    }
+    if (!changed.is_empty()) {
+        auto status = post_views([changed = move(changed), outputs, screens = move(screens), topology_changed](auto& views) mutable {
+            Vector<Gfx::IntRect> rectangles;
+            for (auto const& output : outputs) rectangles.append({output.x, output.y, static_cast<int>(output.width), static_cast<int>(output.height)});
+            for (auto const& window : changed) {
+                auto* view = views.find(window.view);
+                if (!view || !view->displayed()) continue;
+                Gfx::IntRect bounds { window.x, window.y, static_cast<int>(window.width), static_cast<int>(window.height) };
+                Optional<size_t> current;
+                for (size_t i = 0; i < outputs.size(); ++i) if (view->display_id() == outputs[i].id) current = i;
+                auto selected = display_for_window(rectangles.span(), bounds, current);
+                auto const& output = outputs[selected];
+                view->set_window_position(bounds.location());
+                view->set_window_size(bounds.size());
+                // Unknown firmware rates retain the engine's scheduling policy;
+                // never label a guessed rate as a measured display mode.
+                double rate = output.refresh_millihz ? output.refresh_millihz / 1000.0 : view->maximum_frames_per_second();
+                if (topology_changed || view->display_id() != output.id || view->maximum_frames_per_second() != rate) {
+                    screens.main_screen_index = selected;
+                    MUST(view->configure_display(screens, output.id, rate));
+                    fprintf(stderr, "AluminOS: current-browser display view=%llu output=%llu refresh-millihz=%u\n",
+                        static_cast<unsigned long long>(window.view), static_cast<unsigned long long>(output.id), output.refresh_millihz);
+                }
+            }
+        });
+        if (status) return; // Retry the latest snapshot after queue backpressure.
+    }
+    root->display_revision = snapshot.revision;
+    root->display_outputs = move(outputs);
+    root->display_windows = move(windows);
+}
+#endif
 u32 post_view(u64 id, Function<void(NativeBrowserView&)> command)
 {
     aluminos_browser_v1_assert_owner_thread();
@@ -375,6 +444,9 @@ extern "C" uint32_t aluminos_browser_entry_v1_pump(u32 count)
     if (!root || root->closed || count > 64) return ALUMINOS_BROWSER_ENTRY_STATE;
     for (u32 i=0;i<count;++i) {
         if (aluminos_browser_v1_quit_requested() || root->shared->stopping.load()) return ALUMINOS_BROWSER_ENTRY_STATE;
+#ifdef ALUMINOS_CURRENT_DESKTOP
+        synchronize_displays();
+#endif
         // Configure notifications have no rejection return. Retain one per
         // window until admitted, and capture the latest accepted OS layout.
         Vector<u64> admitted;

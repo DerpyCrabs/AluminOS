@@ -145,6 +145,28 @@ Do not sync sources during a live build. Transfer changed sources with fresh
 mtimes (`rsync --no-times`) to avoid stale incremental objects. Resources,
 compiler receipts and package hashes belong under ignored `target/`.
 
+## Display scheduling qualification
+
+The production entry forwards discovered display geometry and refresh rate to
+the frontend owner. A window selects the output containing its largest visible
+area; equal overlap retains its current output. Layout revisions are coalesced
+and queue rejection retries the latest snapshot. Moving within one output does
+not resend display metadata on every input event.
+
+`mind/run.oq1TIltS` verified two cycles moving the animation page onto HDMI
+1280x720@120. Its engine metadata changed from 60000 to 120000 millihertz;
+median rAF intervals were 8.43/8.34 ms, versus approximately 16.7 ms before the
+change (`mind/run.CVTmlhTN`). Page publication medians remained 16.67/15.09 ms.
+This fixes scheduling metadata, not sustained 120 FPS. Retained traces include
+both output identities; output 0 measurements must not be attributed to output 1.
+
+Reproduce with a frozen image built using `ALUMINOS_DISPLAY_MODES=800:cta47`
+on the current test setup, then `ALUMINOS_VFIO_BROWSER_ANIMATION=1
+ALUMINOS_VFIO_DRAG_SECONDS=10 ALUMINOS_VFIO_ESP=/absolute/fat
+scripts/remote.sh run --target x86_64 --case browser-nvidia --timeout 120`.
+The harness selects the highest-refresh discovered output, moves the actual
+focused page there, and checks its engine rate separately from frame cadence.
+
 ## Browser video qualification
 
 Build the current browser package with `ALUMINOS_MESA_STOP=1` in addition to the

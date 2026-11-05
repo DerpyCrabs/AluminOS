@@ -55,29 +55,86 @@ def stop(qmp,interaction,serial,collect=lambda:None):
 
 
 def validate_stopped(events):
-    marks=[r for r in events if r['kind']=='user-mark' and r['view']==1 and r['operation']==STOPPED]
+    marks=[r for r in events if r['kind']=='user-mark' and r['operation']==STOPPED]
     if len(marks)!=1:raise ValueError('one acknowledged animation stop required')
+    if {r['view'] for r in pulses(events)}!={marks[0]['view']}:raise ValueError('animation stop belongs to a different page')
     if any(r['sequence']>marks[0]['sequence'] for r in pulses(events)):
         raise ValueError('animation continued after stop acknowledgement')
     return marks[0]['sequence']
 
 
 def pulses(events):
-    return [r for r in events if r['kind']=='user-mark' and r['view']==1 and r['operation']==PULSE]
+    return [r for r in events if r['kind']=='user-mark' and r['operation']==PULSE]
 
 
-def summarize(events,interaction):
+def summarize(events,interaction,output_index=None):
     rows=[r for r in events if interaction['first_presentation_sequence']<=r['sequence']<=interaction['last_presentation_sequence']]
     if not rows or any(b['sequence']!=a['sequence']+1 or b['guest_ns']<a['guest_ns'] for a,b in zip(rows,rows[1:])):
         raise ValueError('incomplete animation observation')
     raf=pulses(rows)
-    shown=[r for r in rows if r['kind'] in ('presented','content-presented') and r['view']==1]
+    page_ids={r['view'] for r in raf}
+    if len(page_ids)!=1:raise ValueError('ambiguous animation page identity')
+    page_id=next(iter(page_ids))
+    shown=[r for r in rows if r['kind'] in ('presented','content-presented') and r['view']==page_id]
     if len(raf)<2 or len(shown)<2:raise ValueError('missing real browser animation/publication')
     span=rows[-1]['guest_ns']-rows[0]['guest_ns']
     for group in [raf,shown]:
         if (group[-1]['guest_ns']-group[0]['guest_ns'])*10<span*9:
             raise ValueError('browser animation did not span the interaction')
-    return dict(raf_callbacks=len(raf),browser_publications=len(shown),
+    result=dict(page_id=page_id,raf_callbacks=len(raf),browser_publications=len(shown),
                 raf_interval_ns=distribution([b['guest_ns']-a['guest_ns'] for a,b in zip(raf,raf[1:])]),
                 publication_interval_ns=distribution([b['guest_ns']-a['guest_ns'] for a,b in zip(shown,shown[1:])]),
                 scope='Real rAF execution and completed browser publication during interaction; callback timestamps are not scanout timestamps or a 60 FPS acceptance.')
+    if output_index is not None:
+        presented=[r for r in rows if r['kind']=='gpu-presented' and r['view']==output_index]
+        if len(presented)<2:raise ValueError('missing presentation on selected animation output')
+        result['output_index']=output_index
+        result['output_presentations']=len(presented)
+        result['output_observed_interval_ns']=distribution([b['guest_ns']-a['guest_ns'] for a,b in zip(presented,presented[1:])])
+    return result
+
+
+def target_output(serial):
+    rectangles={int(i):tuple(map(int,(x,y,w,h))) for i,x,y,w,h in re.findall(
+        r'^AluminOS: browser-native gpu-output index=(\d+) x=(\d+) y=(\d+) width=(\d+) height=(\d+)\r?$',serial,re.M)}
+    modes=[(int(rate),int(index)) for index,rate in re.findall(
+        r'^AluminOS: browser-native gpu-output-mode index=(\d+) .* refresh-millihz=(\d+) ',serial,re.M)]
+    if not modes or any(i not in rectangles for _,i in modes):raise ValueError('missing output mode geometry')
+    rate,index=max(modes,key=lambda item:(item[0],-item[1]))
+    return dict(index=index,refresh_millihz=rate,rectangle=rectangles[index])
+
+
+def verify_display_rate(serial,page_id):
+    output=target_output(serial)
+    rates=[int(rate) for view,rate in re.findall(
+        r'^AluminOS: current-browser display view=(\d+) output=\d+ refresh-millihz=(\d+)\r?$',serial,re.M)
+        if int(view)==page_id]
+    if not rates or rates[-1]!=output['refresh_millihz']:
+        raise ValueError('browser scheduling rate does not match the selected output')
+    return rates[-1]
+
+
+def place_on_output(qmp,trace,serial,directory):
+    import json
+    output=target_output(serial)
+    layout=trace.layouts.current
+    if layout is None:raise ValueError('missing animation layout')
+    view=layout['focused'];x,y,w,h=layout['windows'][view]
+    ox,oy,ow,oh=output['rectangle']
+    if w>ow-32 or h>oh-40:raise ValueError('animation window does not fit selected output')
+    tx,ty=ox+(ow-w)//2,oy+40+(oh-40-h)//2
+    if (x,y)!=(tx,ty):
+        def send(events):qmp.call('input-send-event',{'events':events})
+        send(point_events(x+20,y+18,layout['output']));time.sleep(.05)
+        send([{'type':'btn','data':{'button':'left','down':True}}]);time.sleep(.05)
+        send(point_events(tx+20,ty+18,layout['output']));time.sleep(.1)
+        send([{'type':'btn','data':{'button':'left','down':False}}])
+        deadline=time.monotonic()+10
+        while True:
+            trace.collect(force=True)
+            current=trace.layouts.current
+            if current and current['sequence']>layout['sequence'] and tuple(current['windows'].get(view,()))==(tx,ty,w,h):break
+            if time.monotonic()>=deadline:raise ValueError('animation output transfer was not presented')
+            time.sleep(.025)
+    (directory/'browser-animation-output.json').write_text(json.dumps(dict(output=output,view=view,bounds=(tx,ty,w,h)),indent=2))
+    return output
