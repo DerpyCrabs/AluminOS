@@ -25,12 +25,35 @@ class NativeNvkSources(unittest.TestCase):
             self.assertNotEqual(original, shader_id)
             (a / 'fixtures' / 'composite.vert.spvasm').write_text('changed shader')
             self.assertNotEqual(shader_id, native_build_id(a))
+            before_header = native_build_id(a)
+            (a / 'fixtures' / 'video.h').write_text('const unsigned char frame[]={1};')
+            self.assertNotEqual(before_header, native_build_id(a))
             (a / 'sources.json').write_text('{"sha": "updated"}')
             self.assertNotEqual(original, native_build_id(a))
 
     def test_instance_owns_native_context(self):
         result = adapt('nvk_instance.h', '// SPDX-License-Identifier: MIT\nstruct x {\n   struct vk_instance vk;\n};')
         self.assertIn('void *native_context;', result)
+
+    def test_video_queue_binds_the_native_allocated_object(self):
+        source = ('// SPDX-License-Identifier: MIT\n#include "nvk_queue.h"\n'
+                  '      result = nvk_push_video_decode_state_init(queue, p);')
+        result = adapt('nvk_queue.c', source)
+        self.assertIn('aluminos_nvk_video_class(dev->nvkmd, &object)', result)
+        self.assertIn('const uint32_t bind[] = {0x20018000, object}', result)
+        self.assertNotIn('nvk_push_video_decode_state_init', result)
+        with self.assertRaises(ValueError):
+            adapt('nvk_queue.c', source.replace('queue, p', 'queue, changed'))
+
+    def test_upstream_mapping_failure_does_not_decrement_zero_count(self):
+        source = ('// SPDX-License-Identifier: MIT\n#include "nouveau/nvkmd_nouveau.h"\n'
+                  'VkResult\nnvkmd_try_create_pdev_for_drm(void) {}\n'
+                  'VkResult MUST_CHECK\nnvkmd_dev_alloc_mem(void);\n'
+                  '         if (result == VK_SUCCESS)\n            mem->map = map;\n'
+                  '      if (result == VK_SUCCESS)\n         mem->map_cnt++;\n')
+        result = adapt('nvkmd/nvkmd.c', source)
+        self.assertNotIn('mem->map_cnt--', result)
+        self.assertIn('if (result == VK_SUCCESS)\n         mem->map_cnt++', result)
 
     def test_strict_pinned_edits(self):
         self.assertEqual(replace_once('abc', 'b', 'd'), 'adc')

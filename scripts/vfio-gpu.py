@@ -776,6 +776,9 @@ def validate_mesa_result(code, serial):
     if not (0 < heap <= physical and 0 <= free <= heap and 0 <= mappable <= physical and 0 < native_heap <= physical and 0 <= native_free <= native_heap) or any(x % 1024 for x in (physical, heap, free, mappable, native_heap, native_free)):
         raise RuntimeError('Invalid native VRAM heap sizes')
     marker = 'AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=scanout'
+    video = 'AluminOS: MESA H264 decode=nvk-nvdec extent=128x128 planes=NV12 bytes=24576 pixels=verified'
+    if marker not in lines or lines.count(video) != 1 or lines.index(video) > lines.index(marker):
+        raise RuntimeError('Missing verified NVK H264 decoded pixels')
     frontend = [line for line in lines if line.startswith('AluminOS: MESA Vulkan physical ')]
     device = re.search(r' device=([0-9a-f]+) ', identity[0]).group(1)
     expected = [f'AluminOS: MESA Vulkan physical generation={i} device={device} heaps=2 types=2 shared=49152 valid=1' for i in range(2)]
@@ -1459,6 +1462,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         outcome['success'] = True
         outcome['nak_compute_verified'] = native_probe == 'compute'
         gpu_browser=native_probe=='browser' and (directory/'gpu-startup-scanout.json').is_file()
+        outcome['gpu_video_decode_verified'] = native_probe == 'mesa'
         outcome['gpu_rendering_verified'] = native_probe == 'mesa' or gpu_browser
         outcome['gpu_presentation_verified'] = native_probe == 'mesa' or gpu_browser
         if gpu_browser:
@@ -1473,7 +1477,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         directory.mkdir(exist_ok=True)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
-            'Acceptance scope: native NVK Vulkan instance/device lifecycle, timeline64 sync, GPU buffer fill/copy, two optimal-tiled image extents and vertex/fragment pipelines with full pixel readback comparison, native display import and two Vulkan frames at the selected monitor mode with hardware retirement timestamps and full scanout pixel verification after presentation, four recreated compositor sessions with 1200 immutable-window motion frames, zero motion uploads, final pixel comparisons, released payload allocations and a measured process-pool plateau, and orderly shutdown. compositor-motion.json reports capacity under busy polling, not a 60-fps acceptance or production CPU-efficiency claim. See outcome.json for actual success. Browser integration is not tested.\n' if native_probe == 'mesa' else
+            'Acceptance scope: native NVK Vulkan instance/device lifecycle, H264 hardware decode with exact NV12 pixel comparison, timeline64 sync, GPU buffer fill/copy, two optimal-tiled image extents and vertex/fragment pipelines with full pixel readback comparison, native display import and two Vulkan frames at the selected monitor mode with hardware retirement timestamps and full scanout pixel verification after presentation, four recreated compositor sessions with 1200 immutable-window motion frames, zero motion uploads, final pixel comparisons, released payload allocations and a measured process-pool plateau, and orderly shutdown. compositor-motion.json reports capacity under busy polling, not a 60-fps acceptance or production CPU-efficiency claim. See outcome.json for actual success. Browser integration is not tested.\n' if native_probe == 'mesa' else
             'Acceptance scope: base native DMA/GR lifecycle plus host-compiled NAK exit-only and two store shaders, QMD 3 launch, guarded result verification and final teardown. See outcome.json for actual success; Vulkan rendering and guest-side compilation are not tested by this profile.\n' if native_probe == 'compute' else
             'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions and FPS/input latency remain unverified. GPU shutdown is verified only when outcome.json explicitly sets gpu_browser_shutdown_verified=true.\n' if native_probe == 'browser' else
             'Acceptance scope: retained Display after prepare returns, independent C797 VASpace/queue with 1026 interleaved completions, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps, plus independent per-output render leases and fast-output reacquisition while peers remain pending. Also checks orderly firmware unload, requester reset and DMA backing reclamation; see outcome.json for pass/fail. UI, input and FPS are not tested.\n' if native_probe == 'retained' else

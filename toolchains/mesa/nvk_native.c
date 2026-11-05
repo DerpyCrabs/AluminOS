@@ -60,6 +60,9 @@ VkResult aluminos_nvk_enumerate(struct vk_instance *base)
    if (!context) return VK_ERROR_INITIALIZATION_FAILED;
    struct nvkmd_pdev *native = aluminos_nvk_physical_device(context->owner, &context->ops, &context->info);
    if (!native) return VK_ERROR_INITIALIZATION_FAILED;
+   /* Native queue qualification is explicit; no process environment controls
+    * whether a firmware-owned decoder is exposed to this instance. */
+   if (native->dev_info.has_video) instance->experimental_flags |= NVK_EXPERIMENTAL_VIDEO;
    struct vk_physical_device *physical = NULL;
    /* The factory consumes native, including on failure. */
    VkResult result = nvk_create_native_physical_device(base, native, &physical);
@@ -127,6 +130,7 @@ bool aluminos_nvk_frontend_qualification(void *owner,
             ok = ops->memory_budget(owner, &total_before, &free_before) == VK_SUCCESS;
             if (ok) {
                ok = aluminos_nvk_device_qualification(physical, &heaps, generation);
+               if (ok && generation == 0) ok = aluminos_nvk_video_qualification(physical, &heaps);
                bool restored = ops->memory_budget(owner, &total_after, &free_after) == VK_SUCCESS &&
                                total_before == total_after && free_before == free_after;
                fprintf(stderr, "AluminOS: MESA Vulkan resources generation=%u vram-restored=%u\n", generation, restored);

@@ -47,7 +47,7 @@ impl<'a> SceneRenderer<'a> {
             extents.push((mode.width,mode.height));pending.push(None);
         }
         let info=gpu.render_info().map_err(status)?;
-        let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output};
+        let ops=Operations::native();
         let mut native=core::ptr::null_mut();
         // SAFETY: C copies ops/info and exclusively borrows gpu until Drop. The
         // lifetime prevents any Rust access or movement of that owner meanwhile.

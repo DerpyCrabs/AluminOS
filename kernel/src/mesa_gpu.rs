@@ -30,7 +30,11 @@ struct Operations {
     output_count:unsafe extern "C" fn(*mut c_void,*mut u32)->i32,
     output_info:unsafe extern "C" fn(*mut c_void,u32,*mut ScanoutInfo)->i32,
     acquire_output:unsafe extern "C" fn(*mut c_void,u32,*mut Memory)->i32,
+    video_class:unsafe extern "C" fn(*mut c_void,*mut u32)->i32,
+    video_begin:unsafe extern "C" fn(*mut c_void,*const Execute,u32,*mut u64)->i32,
+    video_poll:unsafe extern "C" fn(*mut c_void,u64)->i32,
 }
+impl Operations {fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll}}}
 #[track_caller]
 fn status(error:Error)->i32 {
     let at=core::panic::Location::caller();
@@ -165,6 +169,12 @@ unsafe extern "C" fn execute(owner:*mut c_void,execs:*const Execute,count:u32)->
     loop {let result=unsafe {execute_poll(owner,serial)};if result!=1 {return result;}core::hint::spin_loop();}
 }
 unsafe extern "C" fn execute_begin(owner:*mut c_void,execs:*const Execute,count:u32,serial:*mut u64)->i32 {
+    unsafe {begin_engine(owner,execs,count,serial,false)}
+}
+unsafe extern "C" fn video_begin(owner:*mut c_void,execs:*const Execute,count:u32,serial:*mut u64)->i32 {
+    unsafe {begin_engine(owner,execs,count,serial,true)}
+}
+unsafe fn begin_engine(owner:*mut c_void,execs:*const Execute,count:u32,serial:*mut u64,video:bool)->i32 {
     if count==0 || count>510 || execs.is_null() || serial.is_null() {return -13;}
     // SAFETY: descriptors are borrowed only for this call. Their GPU-addressed
     // command storage stays immutable/retained until execute_poll completes.
@@ -178,7 +188,10 @@ unsafe extern "C" fn execute_begin(owner:*mut c_void,execs:*const Execute,count:
     }
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
     let _mask=gpu.render_mask();
-    match unsafe {gpu.render_begin_commands(&pushes)} {
+    let result=if video {
+        unsafe {gpu.video_begin_commands(&pushes)}.and_then(|()|gpu.video_pending_serial().ok_or(aluminos_acpi::host::HostError::Invalid.into()))
+    }else{unsafe {gpu.render_begin_commands(&pushes)}};
+    match result {
         Ok(value)=>{unsafe {serial.write(u64::from(value))};0},Err(e)=>status(e),
     }
 }
@@ -189,6 +202,17 @@ unsafe extern "C" fn execute_poll(owner:*mut c_void,serial:u64)->i32 {
     match unsafe {gpu.render_poll_commands(serial)} {
         Ok(true)=>0,Ok(false)=>1,Err(e)=>status(e),
     }
+}
+unsafe extern "C" fn video_class(owner:*mut c_void,out:*mut u32)->i32 {
+    if out.is_null() {return -13;}
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    match gpu.video_class() {Some(class)=>{unsafe {out.write(class);}0},None=>-8}
+}
+unsafe extern "C" fn video_poll(owner:*mut c_void,serial:u64)->i32 {
+    let Ok(serial)=u32::try_from(serial) else {return -13;};
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match gpu.video_poll_serial(serial) {Ok(true)=>0,Ok(false)=>1,Err(e)=>status(e)}
 }
 unsafe extern "C" fn allocate_va(owner:*mut c_void,bytes:u64,alignment:u64,kind:u8,fixed:u64,out:*mut Address)->i32 {
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
@@ -257,7 +281,7 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
     }
     crate::cxx_guest::output(b"AluminOS: MESA scanout-import=exclusive alias-retained cancel-recreate=verified flip-retire=verified cpu-map=false\n");
     crate::cxx_guest::output(b"AluminOS: MESA scanout-submit=split pending-release=denied completion=once redundant-gr-fence=0\n");
-    let ops=Operations {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output};
+    let ops=Operations::native();
     let info=gpu.render_info().expect("native GPU topology");
     crate::cxx_guest::output(alloc::format!("AluminOS: MESA topology=gsp sm={} tpc={} mp-per-tpc={} warps={} gpc={}\n",
         info.sm,info.tpc_count,info.mp_per_tpc,info.max_warps_per_mp,info.gpc_count).as_bytes());
@@ -270,7 +294,10 @@ pub(crate) fn qualify(gpu:&mut RetainedDisplay) {
         id.chipset,id.device_id,id.domain,id.bus,id.device,id.function,id.classes[0],id.classes[1],id.classes[2],id.classes[3],id.classes[4],id.classes[5]).as_bytes());
     // SAFETY: both borrows remain live; C destroys all nvkmd objects before it
     // returns, and callbacks cannot unwind through the non-unwind C boundary.
-    assert!(unsafe {aluminos_nvk_owned_qualification((gpu as *mut RetainedDisplay).cast(),&ops,&info)},"serialized native Vulkan owner");
+    if !unsafe {aluminos_nvk_owned_qualification((gpu as *mut RetainedDisplay).cast(),&ops,&info)} {
+        crate::cxx_guest::output(b"AluminOS: MESA serialized native Vulkan owner failed\nAluminOS: TEST FAIL\n");
+        panic!("serialized native Vulkan owner");
+    }
 }
 
 #[path="mesa_scene.rs"]

@@ -134,6 +134,20 @@ impl RetainedDisplay {
         unsafe {self.render_free_memory(memory)?;}
         Ok(())
     }
+    pub fn video_class(&self)->Option<u32> {
+        self.render.as_ref().filter(|r|r.live).and_then(|r|r.video.as_ref()).filter(|q|!q.failed).map(|q|q.class_engine)
+    }
+    pub fn video_pending_serial(&self)->Option<u32> {
+        self.render.as_ref().and_then(|r|r.video.as_ref()).filter(|q|q.pending.is_some()).map(|q|q.serial+1)
+    }
+    pub fn video_poll_serial(&mut self,serial:u32)->Result<bool,Error> {
+        let q=self.render.as_ref().and_then(|r|r.video.as_ref()).ok_or(HostError::Invalid)?;
+        if q.failed || self.control.failed {return Err(HostError::Denied.into());}
+        if serial==0 {return Err(HostError::Invalid.into());}
+        if serial<=q.serial {return Ok(true);}
+        if self.video_pending_serial()!=Some(serial) {return Err(HostError::Invalid.into());}
+        self.video_poll_completion()
+    }
     pub fn video_poll_completion(&mut self)->Result<bool,Error> {
         let result=self.poll_video_queue();
         #[cfg(feature="test-browser-skia")]

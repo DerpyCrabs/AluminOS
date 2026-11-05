@@ -341,7 +341,13 @@ pub unsafe fn run(
             crate::mesa_guest::run(scheduler,
                 #[cfg(feature="test-mesa-nvidia")] gpu);
             stage("entry");
+            // Mesa qualification is a complete GPU/compiler profile. Running
+            // the full browser fixture afterward changes its memory/workload
+            // contract and belongs to the separate current-engine profiles.
+            #[cfg(not(feature="test-mesa"))]
             let result = unsafe { aluminos_native_entry_v1() };
+            #[cfg(feature="test-mesa")]
+            let result = 0;
             #[cfg(feature="test-cxx-threads")]
             child_threads::reap();
             stage("fini");

@@ -24,12 +24,13 @@ struct native_device {
    atomic_uint contexts;
    mtx_t address_mutex, queue_mutex;
    bool asynchronous;
-   uint64_t pending_serial, completed_serial, last_serial;
+   uint64_t pending_serial, completed_serial, last_serial, pending_cookie;
+   bool pending_video;
    struct nvkmd_mem **pending_refs;
    size_t pending_count;
    struct list_head views;
 };
-struct native_context {struct nvkmd_ctx base; uint64_t last_serial;};
+struct native_context {struct nvkmd_ctx base; uint64_t last_serial; bool video;};
 struct native_memory {
    struct nvkmd_mem base;
    struct nvkmd_va address;
@@ -49,6 +50,13 @@ struct native_va {
 };
 static const struct nvkmd_va_ops address_ops;
 static struct native_device *device(struct nvkmd_dev *d) { return (struct native_device *)d; }
+VkResult aluminos_nvk_video_class(struct nvkmd_dev *dev, uint32_t *out)
+{
+   struct native_device *d = device(dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (!out || !dev->pdev->dev_info.has_video || !d->callbacks.video_class) return VK_ERROR_FEATURE_NOT_PRESENT;
+   return d->callbacks.video_class(d->owner, out);
+}
 static struct native_memory *memory(struct nvkmd_mem *m) { return (struct native_memory *)m; }
 /* Lock order: address metadata -> generic memory registry -> owner callbacks.
  * The generic registry releases its mutex before final memory destruction.
@@ -67,7 +75,7 @@ static void unlock_queue(struct native_device *d) {if (mtx_unlock(&d->queue_mute
 static VkResult poll_queue_locked(struct native_device *d, struct retired_refs *retired)
 {
    if (!d->pending_serial) return d->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
-   VkResult result = d->lost ? VK_ERROR_DEVICE_LOST : d->callbacks.execute_poll(d->owner, d->pending_serial);
+   VkResult result = d->lost ? VK_ERROR_DEVICE_LOST : (d->pending_video ? d->callbacks.video_poll(d->owner, d->pending_cookie) : d->callbacks.execute_poll(d->owner, d->pending_cookie));
    if (result == VK_NOT_READY) return result;
    if (result == VK_SUCCESS) d->completed_serial = d->pending_serial;
    else {d->lost = true; result = VK_ERROR_DEVICE_LOST;}
@@ -561,18 +569,28 @@ static VkResult context_exec_locked(struct nvkmd_ctx *ctx, struct vk_object_base
       pushes[i] = (struct aluminos_nvk_exec) { .address = e->addr, .bytes = e->size_B,
                                               .incomplete = e->incomplete, .no_prefetch = e->no_prefetch };
    }
+   bool video = ((struct native_context *)ctx)->video;
+   if (d->last_serial == UINT64_MAX) {result = VK_ERROR_DEVICE_LOST; goto finish;}
    if (d->asynchronous) {
       struct nvkmd_mem **retained = malloc(references.count * sizeof(*retained));
       if (!retained) {result = VK_ERROR_OUT_OF_HOST_MEMORY; goto finish;}
       memcpy(retained, references.items, references.count * sizeof(*retained));
       uint64_t serial = 0;
-      result = d->callbacks.execute_begin(d->owner, pushes, count, &serial);
-      if (result == VK_SUCCESS && serial && serial > d->last_serial) {
-         d->pending_serial = d->last_serial = serial;
-         ((struct native_context *)ctx)->last_serial = serial;
+      result = video ? d->callbacks.video_begin(d->owner, pushes, count, &serial) : d->callbacks.execute_begin(d->owner, pushes, count, &serial);
+      if (result == VK_SUCCESS && serial) {
+         d->pending_cookie = serial; d->pending_video = video;
+         d->pending_serial = ++d->last_serial;
+         ((struct native_context *)ctx)->last_serial = d->pending_serial;
          d->pending_refs = retained; d->pending_count = references.count;
          references.count = 0;
       } else {free(retained); d->lost = true; result = VK_ERROR_DEVICE_LOST;}
+   } else if (video) {
+      uint64_t cookie = 0;
+      result = d->callbacks.video_begin(d->owner, pushes, count, &cookie);
+      if (result == VK_SUCCESS && !cookie) result = VK_ERROR_DEVICE_LOST;
+      if (result == VK_SUCCESS) {
+         do {result = d->callbacks.video_poll(d->owner, cookie); if (result == VK_NOT_READY) thrd_yield();} while (result == VK_NOT_READY);
+      }
    } else result = d->callbacks.execute(d->owner, pushes, count);
    if (result == VK_ERROR_DEVICE_LOST) d->lost = true;
 finish:
@@ -606,10 +624,14 @@ static VkResult create_context(struct nvkmd_dev *dev, struct vk_object_base *log
 {
    *out = NULL;
    if (device(dev)->lost) return VK_ERROR_DEVICE_LOST;
-   if (!engines || (engines & ~(NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE | NVKMD_ENGINE_COPY | NVKMD_ENGINE_BIND))) return VK_ERROR_FEATURE_NOT_PRESENT;
+   bool video = engines == NVKMD_ENGINE_VDEC;
+   if (video) {
+      if (!dev->pdev->dev_info.has_video || !device(dev)->callbacks.video_begin || !device(dev)->callbacks.video_poll) return VK_ERROR_FEATURE_NOT_PRESENT;
+   } else if (!engines || (engines & ~(NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE | NVKMD_ENGINE_COPY | NVKMD_ENGINE_BIND))) return VK_ERROR_FEATURE_NOT_PRESENT;
    struct nvkmd_ctx *ctx = calloc(1, sizeof(struct native_context));
    if (!ctx) return VK_ERROR_OUT_OF_HOST_MEMORY;
    ctx->ops = &context_ops; ctx->dev = dev;
+   ((struct native_context *)ctx)->video = video;
    device(dev)->contexts++; *out = ctx; return VK_SUCCESS;
 }
 static void destroy_device(struct nvkmd_dev *dev)
@@ -701,6 +723,11 @@ struct nvkmd_pdev *aluminos_nvk_physical_device(void *owner, const struct alumin
    p->base.dev_info.cls_m2mf = id->classes[3];
    p->base.dev_info.cls_compute = id->classes[4];
    p->base.dev_info.cls_gpfifo = id->classes[5];
+   uint32_t video_class = 0;
+   if (ops->video_class && ops->video_begin && ops->video_poll && ops->video_class(owner, &video_class) == VK_SUCCESS) {
+      uint32_t cls = video_class & 0xffff;
+      p->base.dev_info.has_video = (cls == 0xc5b0 || cls == 0xc6b0 || cls == 0xc7b0 || cls == 0xc9b0) && (video_class >> 16) < 31;
+   }
    p->base.dev_info.sm = info->sm;
    const uint16_t shared_kib[] = { 0, 8, 16, 32, 64, 100 };
    p->base.dev_info.sm_smem_size_count = ARRAY_SIZE(shared_kib);
@@ -1098,9 +1125,57 @@ finish:
    return true;
 }
 
+/* Alternate engine-local receipts through one Vulkan completion sequence. */
+static bool qualify_video_routing(struct nvkmd_dev *dev)
+{
+   if (!dev->pdev->dev_info.has_video) return true;
+   struct native_device *d = device(dev);
+   bool was_asynchronous = d->asynchronous;
+   struct nvkmd_ctx *gr = NULL, *video = NULL, *mixed = NULL;
+   struct nvkmd_mem *mem = NULL;
+   uint32_t cls = 0;
+   bool ok = false;
+   if (d->callbacks.video_class(d->owner, &cls) != VK_SUCCESS ||
+       create_context(dev, NULL, NVKMD_ENGINE_3D, &gr) != VK_SUCCESS ||
+       create_context(dev, NULL, NVKMD_ENGINE_VDEC, &video) != VK_SUCCESS ||
+       aluminos_nvk_enable_async(dev) != VK_SUCCESS) goto finish;
+   if (create_context(dev, NULL, NVKMD_ENGINE_VDEC | NVKMD_ENGINE_3D, &mixed) != VK_ERROR_FEATURE_NOT_PRESENT || mixed) goto finish;
+   if (nvkmd_dev_alloc_mapped_mem(dev, NULL, 4096, 4096, NVKMD_MEM_GART, NVKMD_MEM_MAP_RDWR, &mem) != VK_SUCCESS) goto finish;
+   ok = true;
+   for (unsigned i = 0; i < 4 && ok; i++) {
+      bool decode = (i & 1) != 0;
+      volatile uint32_t *words = mem->map;
+      uint64_t fence = mem->va->addr + 256;
+      words[64] = 0;
+      words[0] = decode ? 0x20018000 : 0x80000040;
+      if (decode) {
+         words[1] = cls; words[2] = 0x20058017;
+         words[3] = fence; words[4] = fence >> 32;
+         words[5] = i + 1; words[6] = 0; words[7] = 0x100001;
+      }
+      struct nvkmd_ctx_exec exec = {.addr=mem->va->addr,.size_B=decode ? 32 : 4};
+      uint64_t previous = d->last_serial;
+      struct nvkmd_ctx *ctx = decode ? video : gr;
+      ok = context_exec(ctx, NULL, 1, &exec) == VK_SUCCESS;
+      ok &= d->last_serial == previous + 1 && d->pending_video == decode;
+      if (ok) ok = context_sync(ctx, NULL) == VK_SUCCESS;
+      if (ok && decode) ok = words[64] == i + 1;
+   }
+finish:
+   if (mixed) nvkmd_ctx_destroy(mixed);
+   if (video) nvkmd_ctx_destroy(video);
+   if (gr) nvkmd_ctx_destroy(gr);
+   if (mem) nvkmd_mem_unref(mem);
+   d->asynchronous = was_asynchronous;
+   if (ok) fprintf(stderr, "AluminOS: MESA video-routing=gr,nvdec,gr,nvdec receipts=monotonic writes=verified\n");
+   return ok;
+}
+
 bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_memory_ops *ops, const struct aluminos_nvk_render_info *info)
 {
-   if (!qualify_map_failure() || !qualify_physical(owner, ops, info) || !qualify_context_loss(owner, ops, info)) return false;
+   if (!qualify_map_failure()) {fprintf(stderr, "AluminOS: MESA qualification failed: mapping-failure cleanup\n"); return false;}
+   if (!qualify_physical(owner, ops, info)) {fprintf(stderr, "AluminOS: MESA qualification failed: physical-device ownership\n"); return false;}
+   if (!qualify_context_loss(owner, ops, info)) {fprintf(stderr, "AluminOS: MESA qualification failed: context-loss propagation\n"); return false;}
    struct nvkmd_dev *dev = aluminos_nvk_memory_device(owner, ops, info);
    if (!dev) return false;
    if (dev->pdev->dev_info.vram_size_B != info->native_heap || dev->pdev->dev_info.bar_size_B != 0) {
@@ -1120,7 +1195,7 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
        dev->pdev->dev_info.cls_eng3d != id->classes[2] || dev->pdev->dev_info.cls_compute != id->classes[4]) {
       dev->ops->destroy(dev); return false;
    }
-   if (!aluminos_nvk_sync_qualification() || !qualify_metadata_concurrency(dev)) { dev->ops->destroy(dev); return false; }
+   if (!aluminos_nvk_sync_qualification() || !qualify_metadata_concurrency(dev) || !qualify_video_routing(dev)) { dev->ops->destroy(dev); return false; }
    struct nvkmd_ctx *ctx = NULL;
    if (nvkmd_dev_create_ctx(dev, NULL, NVKMD_ENGINE_3D | NVKMD_ENGINE_COMPUTE | NVKMD_ENGINE_COPY, &ctx) != VK_SUCCESS) {
       dev->ops->destroy(dev); return false;

@@ -22,7 +22,7 @@ def replace_once(text, old, new):
 def native_build_id(root):
     # Include pinned dependencies and all native adapters, in stable path order.
     digest = hashlib.sha256()
-    paths = list(root.iterdir()) + list((root / "native").rglob("*.rs")) + list((root / "fixtures").glob("*.spvasm"))
+    paths = list(root.iterdir()) + list((root / "native").rglob("*.rs")) + list((root / "fixtures").rglob("*"))
     for path in sorted(paths):
         if path.is_file() and path.suffix in ('.c', '.h', '.py', '.rs', '.json', '.spvasm'):
             data = path.read_bytes()
@@ -56,8 +56,6 @@ def adapt(name, text):
         start = text.index('VkResult\nnvkmd_try_create_pdev_for_drm(')
         end = text.index('VkResult MUST_CHECK\nnvkmd_dev_alloc_mem(', start)
         text = text[:start] + text[end:]
-        text = replace_once(text, '         if (result == VK_SUCCESS)\n            mem->map = map;',
-                            '         if (result == VK_SUCCESS)\n            mem->map = map;\n         else\n            mem->map_cnt--;')
     elif name in ('nvk_physical_device.c', 'nvk_physical_device.h'):
         text = replace_once(text, 'nvk_create_drm_physical_device(', 'nvk_create_native_physical_device(')
         text = replace_once(text, 'struct _drmDevice *drm_device,', 'struct nvkmd_pdev *nvkmd,')
@@ -102,6 +100,18 @@ def adapt(name, text):
             start = text.index('   uint64_t sysmem_size_B = 0;', text.index('nvk_get_sysmem_heap_available('))
             end = text.index('\n}', start)
             text = text[:start] + '   return aluminos_nvk_sysmem(pdev->vk.instance, true);' + text[end:]
+    elif name == 'nvk_queue.c':
+        text = replace_once(text, '#include "nvk_queue.h"',
+                            '#include "nvk_queue.h"\n#include "nvk_native_memory.h"')
+        # Native RM returns the actual allocated class and engine. Linux's
+        # software object lookup (ENGINE_SW) does not exist in our channel.
+        text = replace_once(text, '      result = nvk_push_video_decode_state_init(queue, p);',
+                            '      uint32_t object = 0;\n'
+                            '      result = aluminos_nvk_video_class(dev->nvkmd, &object);\n'
+                            '      if (result == VK_SUCCESS) {\n'
+                            '         const uint32_t bind[] = {0x20018000, object};\n'
+                            '         nv_push_raw(p, bind, 2);\n'
+                            '      }')
     elif name == 'nvk_image.c':
         text = replace_once(text, '      return wsi_common_create_swapchain_image(&pdev->wsi_device,\n                                               pCreateInfo,\n                                               pImage);',
                             '      return VK_ERROR_FEATURE_NOT_PRESENT;')
@@ -227,7 +237,7 @@ def run(work, sdk, env):
     sources = [out / n for n in files if n.endswith('.c')]
     sources.append(generate_bindings(work, entry,
                    nvk_command(entry, out / 'unused.o', out / 'unused.c'), includes, env))
-    sources += [Path(__file__).with_name('nvk_native_scene.c'), Path(__file__).with_name('nvk_native_composite.c'), Path(__file__).with_name('nvk_native_texture.c'), Path(__file__).with_name('nvk_native_owner.c'), Path(__file__).with_name('nvk_native_present.c'), Path(__file__).with_name('nvk_native_render.c'), Path(__file__).with_name('nvk_native_device.c'), Path(__file__).with_name('nvk_native.c'), Path(__file__).with_name('nvk_native_sync.c'), Path(__file__).with_name('nvk_native_memory.c'), out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
+    sources += [Path(__file__).with_name('nvk_native_video.c'), Path(__file__).with_name('nvk_native_scene.c'), Path(__file__).with_name('nvk_native_composite.c'), Path(__file__).with_name('nvk_native_texture.c'), Path(__file__).with_name('nvk_native_owner.c'), Path(__file__).with_name('nvk_native_present.c'), Path(__file__).with_name('nvk_native_render.c'), Path(__file__).with_name('nvk_native_device.c'), Path(__file__).with_name('nvk_native.c'), Path(__file__).with_name('nvk_native_sync.c'), Path(__file__).with_name('nvk_native_memory.c'), out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
     mme = source / 'src/nouveau/mme'
     sources += [mme / n for n in file_list((mme / 'meson.build').read_text(), 'libnouveau_mme_files') if n.endswith('.c')]
     ninja = ['rule cc', '  command = $command', '  depfile = $out.d', '  deps = gcc',

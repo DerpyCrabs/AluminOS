@@ -55,8 +55,13 @@ struct aluminos_nvk_memory_ops {
    VkResult (*output_count)(void *, uint32_t *);
    VkResult (*output_info)(void *, uint32_t, struct aluminos_nvk_scanout_info *);
    VkResult (*acquire_output)(void *, uint32_t, struct aluminos_nvk_memory *);
+   /* Independent hardware receipts; never compare GR and NVDEC serials. */
+   VkResult (*video_class)(void *, uint32_t *);
+   VkResult (*video_begin)(void *, const struct aluminos_nvk_exec *, uint32_t, uint64_t *);
+   VkResult (*video_poll)(void *, uint64_t);
 };
 struct nvkmd_mem;
+VkResult aluminos_nvk_video_class(struct nvkmd_dev *, uint32_t *);
 VkResult aluminos_nvk_output_count(struct nvkmd_dev *, uint32_t *);
 VkResult aluminos_nvk_output_info(struct nvkmd_dev *, uint32_t, struct aluminos_nvk_scanout_info *);
 VkResult aluminos_nvk_acquire_output(struct nvkmd_dev *, uint32_t, struct nvkmd_mem **);
