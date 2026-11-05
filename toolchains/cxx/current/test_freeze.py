@@ -72,6 +72,7 @@ class ClosureTests(unittest.TestCase):
         self.write()
         data=json.loads(self.manifest.read_text())
         data['entry']='browser'
+        data['presentation']='cpu'
         data['inputs'][0]['name']='libAluminOSCurrentBrowserEntry.a'
         self.manifest.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError,'archive and resources'):
@@ -82,12 +83,14 @@ class ClosureTests(unittest.TestCase):
         output=self.root/'frozen'
         m.freeze(self.manifest,m.sha(self.manifest),output)
         self.assertEqual((output/'current-engine-entry.txt').read_text(),'browser\n')
+        self.assertEqual((output/'current-engine-presentation.txt').read_text(),'cpu\n')
         for name in ['resources.tar','browser-resources.tar']:
             self.assertEqual((output/name).read_bytes(),resource.read_bytes())
         output.chmod(0o755)
         m.freeze(self.manifest,self.write(),output)
         self.assertFalse((output/'resources.tar').exists())
         self.assertEqual((output/'current-engine-entry.txt').read_text(),'probe\n')
+        self.assertEqual((output/'current-engine-presentation.txt').read_text(),'probe\n')
         output.chmod(0o755)
 
     def test_unknown_entry_is_rejected(self):
@@ -95,6 +98,42 @@ class ClosureTests(unittest.TestCase):
         self.manifest.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError,'unsupported current engine entry'):
             m.validate(self.manifest,m.sha(self.manifest))
+
+    def test_browser_presentation_requires_matching_archive(self):
+        self.write()
+        data=json.loads(self.manifest.read_text())
+        data['entry']='browser'
+        data['inputs'][0]['name']='libAluminOSCurrentBrowserEntry.a'
+        resource=self.root/'resources.tar';resource.write_bytes(b'resources')
+        data['resources']=dict(source=str(resource),sha256=m.sha(resource))
+        def validate():
+            self.manifest.write_text(json.dumps(data))
+            return m.validate(self.manifest,m.sha(self.manifest))
+        with self.assertRaisesRegex(ValueError,'explicit presentation'):validate()
+        data['presentation']='gpu'
+        with self.assertRaisesRegex(ValueError,'GPU archive mismatch'):validate()
+        archive=self.root/'libAluminOSCurrentGPU.a';archive.write_bytes(b'GPU renderer')
+        data['inputs'].insert(1,dict(name=archive.name,source=str(archive),sha256=m.sha(archive)))
+        self.assertEqual(validate()['presentation'],'gpu')
+        output=self.root/'gpu-frozen'
+        m.freeze(self.manifest,m.sha(self.manifest),output)
+        self.assertEqual((output/'current-engine-presentation.txt').read_text(),'gpu\n')
+        output.chmod(0o755)
+        data['presentation']='cpu'
+        with self.assertRaisesRegex(ValueError,'GPU archive mismatch'):validate()
+
+    def test_browser_package_requires_explicit_build_configuration(self):
+        spec=importlib.util.spec_from_file_location('package_engine',Path(__file__).with_name('package-engine.py'))
+        package=importlib.util.module_from_spec(spec);spec.loader.exec_module(package)
+        cache=self.root/'CMakeCache.txt'
+        for text in ('', 'ALUMINOS_CURRENT_DESKTOP:BOOL=MAYBE\n',
+                     'ALUMINOS_CURRENT_DESKTOP:BOOL=ON\nALUMINOS_CURRENT_DESKTOP:UNINITIALIZED=OFF\n'):
+            cache.write_text(text)
+            with self.assertRaisesRegex(ValueError,'desktop configuration'):
+                package.desktop_configuration(self.root)
+        for value in ('ON','OFF'):
+            cache.write_text('ALUMINOS_CURRENT_DESKTOP:BOOL='+value+'\n')
+            self.assertEqual(package.desktop_configuration(self.root),value=='ON')
 
 
 if __name__ == '__main__':unittest.main()

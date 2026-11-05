@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: MIT
-// Current upstream frontend hosted by the real BrowserOwner. The initial
-// integration uses CPU presentation; GPU presentation uses the same service
-// factory boundary and is not silently substituted by this entry.
+// Current upstream frontend hosted by BrowserOwner. Desktop presentation uses
+// the dedicated GPU owner; CPU integration exercises the same service boundary.
 #include "NativeBrowser.h"
 #include "NativeBrowserViews.h"
 #include "BrowserServices.h"
 #include "KernelHttpBackend.h"
+#ifdef ALUMINOS_CURRENT_DESKTOP
+#include "KernelGpuRenderer.h"
+#include "OwnerHttpBackend.h"
+#include <pthread.h>
+#include <aluminos/compositor-loop-v1.h>
+extern "C" u64 aluminos_shell_frame_v1_capture(u64,u32,u32);
+extern "C" void aluminos_shell_frame_v1_release(u64);
+extern "C" u64 aluminos_ux_trace_v1_revision();
+#endif
 #include "NativeResources.h"
 #include "../runtime/BrowserEventLoop.h"
 #include "../../../../personality/libc/browser-entry/entry.h"
@@ -75,7 +83,7 @@ private:
 };
 class Frontend final : public ComponentService {
 public:
-    Frontend(NonnullRefPtr<Shared> shared, NonnullOwnPtr<NativeBrowser> app, Web::DevicePixelSize size, URL::URL url)
+    Frontend(NonnullRefPtr<Shared> shared, NonnullOwnPtr<NativeBrowser> app, Web::DevicePixelSize size, URL::URL url, RefPtr<NativeFrameCapture> capture)
         : m_shared(move(shared)), m_app(move(app)), m_view(MUST(m_views.create(m_shared->view_id,size)))
     {
         m_view->on_title_change = [this](auto const& title) {
@@ -91,6 +99,7 @@ public:
             if (upstream) upstream();
             publish_metadata();
         };
+        if (capture) MUST(m_view->configure_frame(capture.release_nonnull()));
         m_view->set_has_system_focus(true);
         m_view->load(url);
         m_shared->views = &m_views;
@@ -125,10 +134,107 @@ struct Root {
     KernelHttpBackend http { create_kernel_http_backend() };
     NonnullRefPtr<Shared> shared { adopt_ref(*new Shared) };
     OwnPtr<NativeComponent> frontend;
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    pthread_t gpu_thread {};
+    bool gpu_started { false };
+    Atomic<bool> gpu_finished { false }, network_ready { false };
+    OwnPtr<NativeComponent> network;
+    RefPtr<Core::WeakEventLoopReference> network_loop;
+    NativeHttpBackend* network_http { nullptr };
+#endif
     bool closed { false };
 };
 Root* root;
 bool attempted;
+#ifdef ALUMINOS_CURRENT_DESKTOP
+NonnullRefPtr<NativeFrameCapture> capture_frame(u64 view, u32 width, u32 height)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    return NativeFrameCapture::adopt(aluminos_shell_frame_v1_capture(view,width,height),
+        view,aluminos_ux_trace_v1_revision(),width,height,aluminos_shell_frame_v1_release);
+}
+bool wait_for(Function<bool()> predicate, AK::Duration bound)
+{
+    bool expired = false;
+    auto deadline = Core::Timer::create_single_shot(bound,[&] { expired = true; });
+    auto poll = Core::Timer::create_repeating(AK::Duration::from_milliseconds(1),[] { });
+    deadline->start(); poll->start();
+    while (!predicate() && !expired) root->loop->pump();
+    deadline->stop(); poll->stop();
+    return !expired;
+}
+void* compositor_main(void*)
+{
+    aluminos_compositor_v1_enter();
+    while (aluminos_compositor_v1_tick() != 2) { }
+    root->gpu_finished.store(true, AK::MemoryOrder::memory_order_release);
+    return nullptr;
+}
+class Network final : public ComponentService {
+public:
+    explicit Network(NonnullOwnPtr<OwnerHttpBackend> value) : backend(move(value)) { }
+    void shutdown() override { backend.clear(); }
+    OwnPtr<OwnerHttpBackend> backend;
+};
+// Frontend services must be joined before this function: their presentation
+// objects own GPU callbacks, and the HTTP proxy can still serve WebContent.
+ErrorOr<void> stop_desktop_services()
+{
+    bool failed = false;
+    if (root->network) {
+        root->network->request_stop();
+        if (!wait_for([] { return root->network->finished(); },AK::Duration::from_seconds(5)))
+            return Error::from_errno(ETIMEDOUT);
+        auto result = root->network->join(AK::Duration::from_seconds(2));
+        if (result.is_error()) return result.release_error();
+        failed = result.value() != 0;
+        root->network.clear();
+        root->network_http = nullptr;
+        root->network_loop.clear();
+    }
+    if (root->gpu_started) {
+        aluminos_compositor_v1_request_stop();
+        if (!wait_for([] { return root->gpu_finished.load(AK::MemoryOrder::memory_order_acquire); },AK::Duration::from_seconds(10)))
+            return Error::from_errno(ETIMEDOUT);
+        auto result = pthread_join(root->gpu_thread,nullptr);
+        if (result) return Error::from_errno(result);
+        root->gpu_started = false;
+    }
+    if (failed) return Error::from_errno(EIO);
+    return {};
+}
+ErrorOr<void> start_desktop_services(Gfx::SystemFontProvider& fonts)
+{
+    auto os_loop = Core::EventLoop::current_weak();
+    pthread_attr_t attributes;
+    auto status = pthread_attr_init(&attributes);
+    if (status) return Error::from_errno(status);
+    ScopeGuard destroy_attributes = [&] { VERIFY(pthread_attr_destroy(&attributes) == 0); };
+    status = pthread_attr_setstacksize(&attributes,8*MiB);
+    if (status) return Error::from_errno(status);
+    status = pthread_create(&root->gpu_thread,&attributes,compositor_main,nullptr);
+    if (status) return Error::from_errno(status);
+    root->gpu_started = true;
+    if (!wait_for([] { return kernel_gpu_renderer_owner() || root->gpu_finished.load(); }, AK::Duration::from_seconds(30)))
+        return Error::from_errno(ETIMEDOUT);
+    auto gpu = kernel_gpu_renderer_owner();
+    if (!gpu) return Error::from_errno(EIO);
+    root->network = TRY(NativeComponent::start([os_loop]() -> NativeComponent::InitResult {
+        auto service = make<Network>(TRY(OwnerHttpBackend::create(os_loop,root->http)));
+        root->network_http = service->backend.ptr();
+        root->network_loop = Core::EventLoop::current_weak();
+        root->network_ready.store(true, AK::MemoryOrder::memory_order_release);
+        return service;
+    },2*MiB));
+    if (!wait_for([] { return root->network_ready.load(AK::MemoryOrder::memory_order_acquire) || root->network->finished(); }, AK::Duration::from_seconds(5)))
+        return Error::from_errno(ETIMEDOUT);
+    if (!root->network_ready.load()) return Error::from_errno(EIO);
+    WebView::Process::set_native_factory(browser_service_factory(fonts,*gpu,
+        []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return kernel_gpu_renderer_backend(); },
+        kernel_gpu_renderer_presentation, root->network_http, root->network_loop, os_loop));
+    return {};
+}
+#endif
 bool dimensions(u32 width, u32 height) { return width && height && width <= INT_MAX && height <= INT_MAX; }
 ErrorOr<URL::URL> parse_url(uint8_t const* bytes, size_t size)
 {
@@ -176,23 +282,46 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
     root = new Root { manager.release_value(), make<Core::EventLoop>() };
     root->shared->view_id = view;
     auto fonts = AluminOS::initialize_native_resources();
-    if (fonts.is_error()) return ALUMINOS_BROWSER_ENTRY_RESOURCE;
+    if (fonts.is_error()) { root->closed = true; return ALUMINOS_BROWSER_ENTRY_RESOURCE; }
     auto& catalog = Gfx::FontDatabase::the().install_system_font_provider(fonts.release_value());
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    if (auto status = start_desktop_services(catalog); status.is_error()) {
+        root->closed = true;
+        auto cleanup = stop_desktop_services();
+        return cleanup.is_error() ? ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR : ALUMINOS_BROWSER_ENTRY_ENGINE;
+    }
+#else
     WebView::Process::set_native_factory(AluminOS::browser_service_factory(catalog,Core::EventLoop::current_weak(),
         []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return nullptr; },
         [view](u64) -> NonnullOwnPtr<AluminOS::NativePresentation> { return make<CpuPresentation>(view); },
         &root->http,Core::EventLoop::current_weak()));
-    auto frontend = NativeComponent::start([shared = root->shared, size = Web::DevicePixelSize(width,height), url = url.release_value()]() mutable -> NativeComponent::InitResult {
+#endif
+    RefPtr<NativeFrameCapture> capture;
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    capture = capture_frame(view,width,height);
+#endif
+    auto frontend = NativeComponent::start([shared = root->shared, size = Web::DevicePixelSize(width,height), url = url.release_value(), capture = move(capture)]() mutable -> NativeComponent::InitResult {
         char name[] = "Ladybird", profile[] = "--profile-path=/native-profile/browser";
         char* argv[] = { name, profile };
         StringView args[] = { {name,sizeof(name)-1}, {profile,sizeof(profile)-1} };
         auto app = TRY(NativeBrowser::create({2,argv,{args,2}},Core::EventLoop::current()));
-        return make<Frontend>(move(shared),move(app),size,move(url));
+        return make<Frontend>(move(shared),move(app),size,move(url),move(capture));
     },8*MiB);
-    if (frontend.is_error()) return ALUMINOS_BROWSER_ENTRY_ENGINE;
+    if (frontend.is_error()) {
+        root->closed = true;
+        WebView::Process::set_native_factory({});
+#ifdef ALUMINOS_CURRENT_DESKTOP
+        if (stop_desktop_services().is_error()) return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
+#endif
+        return ALUMINOS_BROWSER_ENTRY_ENGINE;
+    }
     root->frontend = frontend.release_value();
     root->frontend->on_exit([](int status) { root->shared->stopping.store(true);fprintf(stderr,"AluminOS: current-browser frontend-exit=%d\n",status); });
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    fprintf(stderr,"AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=gpu web-owner=os\n");
+#else
     fprintf(stderr,"AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=cpu\n");
+#endif
     return 0;
 }
 extern "C" uint32_t aluminos_browser_entry_v1_pump(u32 count)
@@ -214,7 +343,15 @@ extern "C" uint32_t aluminos_browser_entry_v1_navigate(uint8_t const* bytes,size
 extern "C" uint32_t aluminos_browser_entry_v1_resize(u32 width,u32 height)
 {
     if(!dimensions(width,height))return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root || root->closed || root->shared->stopping.load()) return ALUMINOS_BROWSER_ENTRY_STATE;
+    return post([capture = capture_frame(root->shared->view_id,width,height)](auto& view) {
+        MUST(view.configure_frame(capture));
+    });
+#else
     return post([width,height](auto& view) {view.resize({width,height});});
+#endif
 }
 extern "C" uint32_t aluminos_browser_entry_v1_close()
 {
@@ -228,6 +365,10 @@ extern "C" uint32_t aluminos_browser_entry_v1_close()
     if(expired)return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
     auto result=root->frontend->join(AK::Duration::from_seconds(2));
     WebView::Process::set_native_factory({});
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    if (result.is_error()) return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
+    if (stop_desktop_services().is_error()) return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
+#endif
     return result.is_error() || result.value()!=0 ? ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR : 0;
 }
 extern "C" uint32_t aluminos_browser_entry_v1_key(u32 down,u32 key,u32 modifiers,u32 scalar,u32 repeat)

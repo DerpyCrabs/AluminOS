@@ -116,6 +116,13 @@ fn main() {
             println!("cargo:rerun-if-changed={}",entry.display());
             let entry=fs::read_to_string(entry).expect("current entry kind");
             assert_eq!(entry,if browser {"browser\n"} else {"probe\n"},"current entry/image mismatch");
+            if browser {
+                let presentation=inputs.join("current-engine-presentation.txt");
+                println!("cargo:rerun-if-changed={}",presentation.display());
+                let presentation=fs::read_to_string(presentation).expect("current presentation kind");
+                let gpu=env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_some();
+                assert_eq!(presentation,if gpu {"gpu\n"} else {"cpu\n"},"current presentation/image mismatch");
+            }
             assert!(!browser || env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_none(),"current shell integration is not ready");
             let count: usize = fs::read_to_string(&current_count).expect("current engine count").trim().parse().expect("numeric archive count");
             assert!((1..128).contains(&count), "current engine archive count bound");

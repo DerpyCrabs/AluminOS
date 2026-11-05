@@ -1197,6 +1197,13 @@ pub extern "C" fn aluminos_shell_frame_v1_enter(id:u64)->u64 {
     let owner=SERVICES.get();owner.assert_owner();owner.shell_frame.swap(id,Ordering::Relaxed)
 }
 
+/// Browser owner stops rendering services before requesting GPU retirement.
+#[cfg(feature="test-browser-mesa")]
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_compositor_v1_request_stop() {
+    SERVICES.get().request_compositor_stop();
+}
+
 /// Dedicated compositor entry; called once by the native pthread bootstrap.
 #[cfg(feature="test-browser-shell")]
 #[unsafe(no_mangle)]

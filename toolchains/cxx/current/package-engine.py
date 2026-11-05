@@ -18,6 +18,14 @@ sys.path.insert(0, str(HERE))
 from freeze import sha
 
 
+def desktop_configuration(build):
+    values = [line.split('=', 1)[1] for line in (build/'CMakeCache.txt').read_text().splitlines()
+              if line.startswith('ALUMINOS_CURRENT_DESKTOP:')]
+    if len(values) != 1 or values[0] not in ('ON', 'OFF'):
+        raise ValueError('Missing or ambiguous desktop configuration; rebuild the browser entry')
+    return values[0] == 'ON'
+
+
 def main():
     if socket.gethostname().split('.')[0] != 'spark-a862':
         raise SystemExit('Build only on Spark2')
@@ -30,6 +38,7 @@ def main():
     if a.probe == 'browser' and not a.resources:
         p.error('browser entry requires authenticated resources')
     build, sdk, entry, bridge, output = (getattr(a, n).resolve() for n in ('build','sdk','entry','bridge','output'))
+    desktop = desktop_configuration(build) if a.probe == 'browser' else False
     output.mkdir(parents=True, exist_ok=False)
     spec = importlib.util.spec_from_file_location('native_inputs', HERE.parent/'native-inputs.py')
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
@@ -93,7 +102,8 @@ def main():
     if skia and skia[0]:
         if not Path(skia[0]).is_absolute(): raise ValueError('Skia build must be absolute')
         archives += [build/'libAluminOSCurrentCompositor.a', Path(skia[0])/'libskia.a']
-        if a.probe == 'full': archives.append(build/'libAluminOSCurrentGPU.a')
+        if a.probe == 'full' or (a.probe == 'browser' and desktop):
+            archives.append(build/'libAluminOSCurrentGPU.a')
     if 'ALUMINOS_CURRENT_BROWSER:UNINITIALIZED=ON' in (build/'CMakeCache.txt').read_text() or 'ALUMINOS_CURRENT_BROWSER:BOOL=ON' in (build/'CMakeCache.txt').read_text():
         archives += [build/'libAluminOSCurrentWebContent.a',build/'libAluminOSCurrentImageDecoders.a']
         archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in ('libavif.a','libdav1d.a','libwebp.a','libwebpdecoder.a','libwebpdemux.a','libwebpmux.a','libsharpyuv.a','libSDL3.a')]
@@ -116,6 +126,8 @@ def main():
     archives += [libc, old['allocator-bridge.o']]
     data={'schema':1,'kind':'aluminos-current-js-x86_64','inputs':[dict(name=p.name,source=str(p),sha256=sha(p)) for p in archives], 'allocator_proof':str(proof)}
     data['entry'] = 'browser' if a.probe == 'browser' else 'probe'
+    if a.probe == 'browser':
+        data['presentation'] = 'gpu' if desktop else 'cpu'
     if a.resources:
         from resources import build as build_resources
         resource_dir = output/'resources'

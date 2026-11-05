@@ -6,6 +6,10 @@
 extern "C" {
 #endif
 void aluminos_compositor_v1_assert_owner(void);
+void aluminos_compositor_v1_enter(void);
+uint32_t aluminos_compositor_v1_tick(void);
+/* Browser owner: call only after renderer services have joined. */
+void aluminos_compositor_v1_request_stop(void);
 /* GPU owner only. Absolute CLOCK_MONOTONIC nanoseconds; zero clears the timer. */
 void aluminos_compositor_v1_set_deadline(uint64_t);
 /* Any admitted native task; wakes the dedicated compositor's epoch wait. */

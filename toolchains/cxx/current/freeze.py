@@ -28,6 +28,11 @@ def validate(manifest, expected):
         raise ValueError('unsupported current engine entry')
     if entry == 'browser' and ('resources' not in data or 'libAluminOSCurrentBrowserEntry.a' not in names):
         raise ValueError('browser entry requires its archive and resources')
+    if entry == 'browser':
+        if data.get('presentation') not in ('cpu', 'gpu'):
+            raise ValueError('browser entry requires explicit presentation')
+        if (data['presentation'] == 'gpu') != ('libAluminOSCurrentGPU.a' in names):
+            raise ValueError('browser presentation/GPU archive mismatch')
     if len(set(names)) != len(names) or names[-1] != 'allocator-bridge.o':
         raise ValueError('current engine duplicate names or missing bridge')
     for i, r in enumerate(records):
@@ -62,6 +67,7 @@ def freeze(manifest, expected, output):
     else:
         (output/'resources.tar').unlink(missing_ok=True)
     input_cache.write(output/'current-engine-entry.txt', data.get('entry', 'probe')+'\n')
+    input_cache.write(output/'current-engine-presentation.txt', data.get('presentation', 'probe')+'\n')
     input_cache.write(output/'link-inputs.txt', ''.join(r['name']+'\n' for r in data['inputs']))
     input_cache.write(output/'current-engine-count.txt', str(len(data['inputs'])-1)+'\n')
     input_cache.write(output/'inputs-manifest.json', json.dumps(data, indent=2)+'\n')

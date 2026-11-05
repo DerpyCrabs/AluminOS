@@ -18,9 +18,12 @@ if __name__ == "__main__":
     parser.add_argument("--skia-build", type=Path)
     parser.add_argument("--gpu-page", action="store_true")
     parser.add_argument("--browser", action="store_true")
+    parser.add_argument("--desktop", action="store_true", help="Use the dedicated native GPU owner in the browser entry")
     parser.add_argument("--target", default="AluminOSCurrentJSProbe")
     parser.add_argument("--jobs", type=int, choices=range(1,9), default=4)
     args = parser.parse_args()
+    if args.desktop and not (args.browser and args.gpu_page):
+        parser.error("--desktop requires --browser and --gpu-page")
     if args.gpu_page and not (args.skia_build and args.page and args.web and args.graphics):
         parser.error("--gpu-page requires --graphics --web --page --skia-build")
     if socket.gethostname().split(".")[0] != "spark-a862":
@@ -45,6 +48,7 @@ if __name__ == "__main__":
         "-DALUMINOS_CURRENT_PAGE=" + ("ON" if args.page else "OFF"),
         "-DALUMINOS_CURRENT_GPU_PAGE=" + ("ON" if args.gpu_page else "OFF"),
         "-DALUMINOS_CURRENT_BROWSER=" + ("ON" if args.browser else "OFF"),
+        "-DALUMINOS_CURRENT_DESKTOP=" + ("ON" if args.desktop else "OFF"),
         "-DCMAKE_PREFIX_PATH=" + str(sysroot / "usr")],
         [cmake, "--build", str(work), "--target", args.target, "--parallel", str(args.jobs)]]
     runtime_command = ["python3", str(recipe / "build-rust.py"), "--source", str(sources / "ladybird"),

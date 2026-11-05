@@ -359,8 +359,8 @@ commands, scrolling and presentation together. The batch snapshots mutable list
 properties, transfers owning references without serializing pixel storage, and
 rejects a second consumption. `spark-2/run.lqkJUcDy` passed the real frontend test
 for initial and resized pixels with their respective captures and balanced release.
-The OS entry still needs to create those captures and select the dedicated GPU
-owner; this test does not establish current-engine desktop deployment on Mind.
+The desktop entry now creates these captures on the OS owner before startup
+and resize. Its integration is compiled, but not yet deployed on Mind.
 
 The service factory can also host WebContent on the OS owner, preserving the
 owner required by synchronous DOM/OS bindings. Compositor and HTTP owners must
@@ -374,7 +374,8 @@ and joins source cancellation during shutdown. Borrowed response bytes are
 copied once at the owner boundary; this is not a zero-copy network path.
 `spark-2/run.WRkictik` passed scripted kernel-driver cancellation, rejection and
 overflow tests plus streamed frontend navigation with this adapter. The real
-network/GPU desktop entry still needs to select this service configuration.
+network/GPU desktop entry selects this configuration with `--desktop`; its
+full shell startup and shutdown remain unverified.
 
 Native GPU publications now retain independent lease state after presentation
 shutdown. Closing the presentation detaches its release callback; later GPU
@@ -392,8 +393,8 @@ rejection leaves ownership with the caller. Unbind/shutdown releases pending
 images after queue mutations, permitting lifecycle callbacks to reenter safely.
 `mind/run.F8rU42zU` passed both A2000 cycles, including synthetic capacity/ownership
 checks and real GPU backing-store coalescing, retained backpressure, dispatch
-ordering and retirement. The working desktop still needs this queue wired into
-its current-engine entry.
+ordering and retirement. `KernelGpuRenderer` connects this queue to native
+scene admission; full current-engine desktop deployment remains unfinished.
 
 GPU scene images now support bounded nested regions sharing the same publication
 and retirement lease. The renderer adds the view origin to logical source
@@ -403,3 +404,21 @@ bounds, overflow, equality, clipping and retention. `mind/run.YeGVnWRF` passed
 both A2000 cycles with final scanout pixel comparisons for the original image,
 a nested offset region clipped by the output, and removal; uploads remain zero.
 This does not establish current-browser shell integration or frame-rate acceptance.
+
+The current browser entry owns a joinable compositor thread and a separate HTTP
+proxy component. WebContent runs on the OS owner; frontend commands run on the
+UI owner. Service shutdown precedes GPU retirement. Desktop startup and resize
+carry native layout captures through the existing typed IPC. The shell adapter
+no longer starts a second detached compositor. These entry paths compile on
+Spark in both GPU and CPU configurations; this is not a desktop runtime pass.
+The incomplete shell C ABI still prevents a current-engine desktop image build.
+
+Browser packages explicitly bind `presentation=cpu|gpu` and include the GPU
+archive only for GPU presentation. The freezer rejects missing modes and archive
+mismatches, and the kernel build checks the selected image profile. Eleven
+`test_freeze.py` tests passed on Spark. Build receipts and package validation
+artifacts are under Spark `target/ladybird-upgrade/`:
+`current-{desktop-capture,cpu-entry}-build.log`,
+`current-presentation-manifest-tests.log`, and `frozen-current-desktop-entry/`.
+The frozen package predates the final startup/resize capture wiring; it proves
+packaging only, not the latest entry's runtime behavior.

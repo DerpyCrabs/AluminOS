@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#include "NativePresentation.h"
+#include <Compositor/NativePresentation.h>
 #include <LibCore/EventLoop.h>
 namespace AluminOS {
 // Bootstrap publishes the owner before the frontend launches compositor helpers.

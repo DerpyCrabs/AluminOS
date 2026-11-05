@@ -1,5 +1,3 @@
-#include <pthread.h>
-#include <time.h>
 #include "NativeBridge.h"
 #include "Bindings.h"
 #include "../derp-desktop/GuestEntry.h"
@@ -397,23 +395,6 @@ void install(JS::Realm& realm,JS::Object& global,u64 view)
     AluminOSDerp::install_connection_bindings(realm,global,view);
 }
 }
-extern "C" void aluminos_compositor_v1_enter();
-extern "C" uint32_t aluminos_compositor_v1_tick();
-static void* compositor_main(void*)
-{
-    aluminos_compositor_v1_enter();
-    for (;;) {
-        // Presentation may have waited through arrivals and already crossed a
-        // native preemption boundary. Drain that input without a second idle
-        // delay/yield; ordinary scheduler preemption still bounds CPU service.
-        auto progress=aluminos_compositor_v1_tick();
-        if (progress==2) return nullptr; // native owner confirmed GPU teardown
-        if (progress)
-            continue;
-        timespec delay { 0, 4'000'000 };
-        while (nanosleep(&delay, &delay) != 0) { }
-    }
-}
 extern "C" uint32_t aluminos_shell_v1_start_desktop(uint64_t view,uint8_t const* html,size_t length)
 {
     auto data=aluminos_shell_snapshot_v1();
@@ -426,9 +407,6 @@ extern "C" uint32_t aluminos_shell_v1_start_desktop(uint64_t view,uint8_t const*
     auto status=aluminos_shell_v1_create(view,data.output_width,data.output_height,html,length,install);
     if (status) return status;
     desktop_view=view;
-    pthread_t compositor;
-    VERIFY(pthread_create(&compositor,nullptr,compositor_main,nullptr)==0);
-    VERIFY(pthread_detach(compositor)==0);
     return 0;
 }
 static bool sync_decoration_surfaces(ShellSnapshot const& snapshot)

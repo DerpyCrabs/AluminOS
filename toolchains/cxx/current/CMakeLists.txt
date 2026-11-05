@@ -21,6 +21,10 @@ set(ENABLE_INSTALL_HEADERS OFF)
 set(LADYBIRD_VERSION "")
 set(LADYBIRD_BROWSER_VERSION "0.1.0")
 set(ENABLE_JS_JIT OFF)
+option(ALUMINOS_CURRENT_DESKTOP "Use native GPU desktop ownership" OFF)
+if(ALUMINOS_CURRENT_DESKTOP AND NOT (ALUMINOS_CURRENT_BROWSER AND ALUMINOS_CURRENT_GPU_PAGE))
+    message(FATAL_ERROR "Desktop entry requires browser and GPU page support")
+endif()
 option(ALUMINOS_CURRENT_WEB "Build current native web engine" OFF)
 option(ALUMINOS_CURRENT_PAGE "Exercise a current native HTML document" OFF)
 if(ALUMINOS_CURRENT_PAGE AND NOT ALUMINOS_CURRENT_WEB)
@@ -236,6 +240,10 @@ if(ALUMINOS_CURRENT_BROWSER)
         add_library(AluminOSCurrentBrowserEntry STATIC services/KernelBrowserEntry.cpp
             "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/browser-shell/NativeBridge.cpp")
         target_link_libraries(AluminOSCurrentBrowserEntry PRIVATE AluminOSCurrentCompositor)
+        if(ALUMINOS_CURRENT_DESKTOP)
+            target_compile_definitions(AluminOSCurrentBrowserEntry PRIVATE ALUMINOS_CURRENT_DESKTOP=1)
+            target_link_libraries(AluminOSCurrentBrowserEntry PRIVATE AluminOSCurrentGPU)
+        endif()
         foreach(unit ConnectionFromClient ConnectionFromWebContent ConnectionFromPresentation RenderClockConnection AsyncScrollUpdateOutbox BackingStoreManager BitmapExport Canvas2DCommandPlayer
                 CanvasHost CaretBlinkTimer CompositorState ContextPresenter ContextScene ContextState
                 ElasticOverscrollController FramePacer KeyboardScrollController PausedDebuggerOverlay

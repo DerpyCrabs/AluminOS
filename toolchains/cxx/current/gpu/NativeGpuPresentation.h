@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 #include "NativeSkiaBackend.h"
-#include "../services/NativePresentation.h"
+#include <Compositor/NativePresentation.h>
 #include <AK/HashMap.h>
 #include <AK/HashTable.h>
 #include <LibGfx/Rect.h>
