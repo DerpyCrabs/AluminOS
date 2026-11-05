@@ -422,3 +422,15 @@ artifacts are under Spark `target/ladybird-upgrade/`:
 `current-presentation-manifest-tests.log`, and `frozen-current-desktop-entry/`.
 The frozen package predates the final startup/resize capture wiring; it proves
 packaging only, not the latest entry's runtime behavior.
+
+`NativeShellDocuments` binds trusted shell windows to weak document references
+on the Web/OS owner. Invocation uses upstream execution-context preparation and
+microtask cleanup; navigation or explicit revocation denies further callbacks.
+The actual entry uses it for shell creation/invocation/close, and keeps metadata
+per native view. UI admission waits for frontend readiness before desktop startup
+returns. Remaining shell input, profile and retirement APIs still prevent full
+desktop deployment. `spark-2/run.xT7NGv3U` passed the real frontend fixture with
+live invocation, revocation inside the callback, duplicate-binding rejection and
+rejection after navigation; its host `outcome.json` records success. This tests
+the document binding, not the complete desktop entry. Entry compilation receipts
+are under Spark `target/ladybird-upgrade/shell-entry-documents-*-build.log`.

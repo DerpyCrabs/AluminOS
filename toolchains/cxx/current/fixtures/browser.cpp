@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "../services/NativeBrowser.h"
 #include "../services/NativeBrowserViews.h"
+#include "../services/NativeShellDocuments.h"
 #include "../../../../personality/browser-shell/Bindings.h"
 #include <LibJS/Runtime/AbstractOperations.h>
 #include <LibJS/Runtime/FunctionObject.h>
@@ -25,10 +26,24 @@
 
 namespace {
 Optional<AK::ThreadID> binding_owner;
+AluminOS::NativeShellDocuments* shell_documents;
+unsigned native_document_calls;
 Optional<GC::Root<JS::Object>> retained_binding;
 void install_probe_bindings(JS::Realm& realm, JS::Object& global, u64 view)
 {
     VERIFY(binding_owner->is_current_thread() && view == 43 && !retained_binding.has_value());
+    MUST(shell_documents->bind(view,global));
+    VERIFY(shell_documents->bind(view,global).error().code() == EALREADY);
+    VERIFY(shell_documents->bind(0,global).error().code() == EINVAL);
+    VERIFY(shell_documents->document(view) && !shell_documents->document(999));
+    VERIFY(shell_documents->invoke(view,nullptr).error().code() == EINVAL);
+    VERIFY(MUST(shell_documents->invoke(view,[](u64 id, JS::VM& vm) -> u32 {
+        VERIFY(id == 43 && vm.current_realm());
+        shell_documents->revoke(id);
+        VERIFY(!shell_documents->document(id));
+        ++native_document_calls; return 17;
+    })) == 17);
+    MUST(shell_documents->bind(view,global));
     static AluminOSShell::Method const methods[] {
         { "answer"sv, 0, [](u64 id, JS::VM&) -> JS::ThrowCompletionOr<JS::Value> {
             VERIFY(binding_owner->is_current_thread() && id == 43); return JS::Value(42);
@@ -169,6 +184,10 @@ public:
 uint32_t current_browser_probe()
 {
     Observed observed;
+    AluminOS::NativeShellDocuments documents;
+    shell_documents = &documents;
+    native_document_calls = 0;
+    ScopeGuard clear_documents = [&] { shell_documents = nullptr; };
     auto os_loop = Core::EventLoop::current_weak();
     auto os_owner = AK::ThreadID::current();
     binding_owner = os_owner;
@@ -224,6 +243,11 @@ uint32_t current_browser_probe()
             if (capability != 7) return Error::from_errno(EACCES);
             if (name == "stale-binding"sv) {
                 VERIFY(retained_binding.has_value());
+                VERIFY(!documents.document(43));
+                VERIFY(documents.invoke(43,[](u64, JS::VM&) -> u32 { VERIFY_NOT_REACHED(); }).error().code() == ENOENT);
+                documents.revoke(43);
+                VERIFY(!documents.document(43));
+                VERIFY(native_document_calls == 1);
                 Web::HTML::TemporaryExecutionContext context(*static_cast<JS::FunctionObject&>(*retained_binding.value()).realm());
                 auto result = JS::call(Web::Bindings::main_thread_vm(), JS::Value(&*retained_binding.value()), JS::js_undefined());
                 VERIFY(result.is_error());

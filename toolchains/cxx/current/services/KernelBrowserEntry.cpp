@@ -3,6 +3,7 @@
 // the dedicated GPU owner; CPU integration exercises the same service boundary.
 #include "NativeBrowser.h"
 #include "NativeBrowserViews.h"
+#include "NativeShellDocuments.h"
 #include "BrowserServices.h"
 #include "KernelHttpBackend.h"
 #ifdef ALUMINOS_CURRENT_DESKTOP
@@ -42,7 +43,7 @@ struct Shared final : AtomicRefCounted<Shared> {
     NativeBrowserViews* views { nullptr }; // UI-owner-only, including shutdown.
     u64 view_id { 0 }; // Set before starting the frontend; immutable thereafter.
     Mutex metadata_mutex;
-    AluminOSShell::ViewMetadata metadata;
+    HashMap<u64, AluminOSShell::ViewMetadata> metadata;
 };
 class CpuPresentation final : public NativePresentation {
 public:
@@ -81,24 +82,34 @@ private:
     u64 m_view;
     HashMap<Web::CompositorContextId, HashMap<i32, NonnullRefPtr<Gfx::PaintingSurface>>> m_surfaces;
 };
+void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64 id)
+{
+    auto publish = [shared, &view, id] {
+        if (shared->stopping.load()) return;
+        auto snapshot = view.metadata();
+        MutexLocker lock(shared->metadata_mutex);
+        shared->metadata.set(id,move(snapshot));
+    };
+    view.on_title_change = [publish](auto const& title) {
+        publish();
+        auto text=title.to_utf8();fprintf(stderr,"AluminOS: current-browser title=%.*s\n",static_cast<int>(text.bytes().size()),text.bytes().data());
+    };
+    view.on_url_change = [publish](auto const&) { publish(); };
+    view.on_loading_state_change = [publish](bool) { publish(); };
+    view.on_top_level_navigation_commit = [publish] { publish(); };
+    view.on_browser_history_traversal_complete = [publish] { publish(); };
+    auto& history_changed = view.traversable().on_session_history_changed;
+    history_changed = [publish, upstream = move(history_changed)] {
+        if (upstream) upstream();
+        publish();
+    };
+}
 class Frontend final : public ComponentService {
 public:
     Frontend(NonnullRefPtr<Shared> shared, NonnullOwnPtr<NativeBrowser> app, Web::DevicePixelSize size, URL::URL url, RefPtr<NativeFrameCapture> capture)
         : m_shared(move(shared)), m_app(move(app)), m_view(MUST(m_views.create(m_shared->view_id,size)))
     {
-        m_view->on_title_change = [this](auto const& title) {
-            publish_metadata();
-            auto text=title.to_utf8();fprintf(stderr,"AluminOS: current-browser title=%.*s\n",static_cast<int>(text.bytes().size()),text.bytes().data());
-        };
-        m_view->on_url_change = [this](auto const&) { publish_metadata(); };
-        m_view->on_loading_state_change = [this](bool) { publish_metadata(); };
-        m_view->on_top_level_navigation_commit = [this] { publish_metadata(); };
-        m_view->on_browser_history_traversal_complete = [this] { publish_metadata(); };
-        auto& history_changed = m_view->traversable().on_session_history_changed;
-        history_changed = [this, upstream = move(history_changed)] {
-            if (upstream) upstream();
-            publish_metadata();
-        };
+        observe_metadata(m_shared,*m_view,m_shared->view_id);
         if (capture) MUST(m_view->configure_frame(capture.release_nonnull()));
         m_view->set_has_system_focus(true);
         m_view->load(url);
@@ -115,14 +126,6 @@ public:
         m_app.clear();
     }
 private:
-    void publish_metadata()
-    {
-        if (m_shared->stopping.load()) return;
-        auto snapshot = m_view->metadata();
-        // Only copy owned values under this lock: no IPC, JS or rendering.
-        MutexLocker lock(m_shared->metadata_mutex);
-        m_shared->metadata = move(snapshot);
-    }
     NonnullRefPtr<Shared> m_shared;
     OwnPtr<NativeBrowser> m_app;
     NativeBrowserViews m_views;
@@ -134,6 +137,9 @@ struct Root {
     KernelHttpBackend http { create_kernel_http_backend() };
     NonnullRefPtr<Shared> shared { adopt_ref(*new Shared) };
     OwnPtr<NativeComponent> frontend;
+    NativeShellDocuments documents;
+    HashMap<u64, AluminOSShell::InstallBindings> shell_installers;
+    u64 last_view { 0 };
 #ifdef ALUMINOS_CURRENT_DESKTOP
     pthread_t gpu_thread {};
     bool gpu_started { false };
@@ -243,7 +249,7 @@ ErrorOr<URL::URL> parse_url(uint8_t const* bytes, size_t size)
     if (!parsed.has_value() || parsed->scheme() != "https"sv) return Error::from_errno(EINVAL);
     return parsed.release_value();
 }
-u32 post(Function<void(NativeBrowserView&)> command)
+u32 post_views(Function<void(NativeBrowserViews&)> command)
 {
     aluminos_browser_v1_assert_owner_thread();
     if (!root || root->closed || root->shared->stopping.load()) return ALUMINOS_BROWSER_ENTRY_STATE;
@@ -261,11 +267,29 @@ u32 post(Function<void(NativeBrowserView&)> command)
     shared->queued.fetch_add(1);
     auto credit = make<Credit>(shared);
     loop->deferred_invoke([shared, credit = move(credit), command = move(command)] {
-        if (!shared->stopping.load() && shared->views) {
-            if (auto* view = shared->views->find(shared->view_id)) command(*view);
-        }
+        if (!shared->stopping.load() && shared->views) command(*shared->views);
     });
     return 0;
+}
+u32 post_view(u64 id, Function<void(NativeBrowserView&)> command)
+{
+    return post_views([id, command = move(command)](auto& views) {
+        if (auto* view = views.find(id)) command(*view);
+    });
+}
+u32 post(Function<void(NativeBrowserView&)> command)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root) return ALUMINOS_BROWSER_ENTRY_STATE;
+    return post_view(root->shared->view_id,move(command));
+}
+void install_shell_document(JS::Realm& realm, JS::Object& global, u64 view)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    auto installer = root->shell_installers.get(view);
+    if (!installer.has_value() || root->closed || root->shared->stopping.load()) return;
+    MUST(root->documents.bind(view,global));
+    installer.value()(realm,global,view);
 }
 }
 
@@ -281,6 +305,7 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
     Core::EventLoopManager::install(*manager.value());
     root = new Root { manager.release_value(), make<Core::EventLoop>() };
     root->shared->view_id = view;
+    root->last_view = view;
     auto fonts = AluminOS::initialize_native_resources();
     if (fonts.is_error()) { root->closed = true; return ALUMINOS_BROWSER_ENTRY_RESOURCE; }
     auto& catalog = Gfx::FontDatabase::the().install_system_font_provider(fonts.release_value());
@@ -318,6 +343,13 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
     root->frontend = frontend.release_value();
     root->frontend->on_exit([](int status) { root->shared->stopping.store(true);fprintf(stderr,"AluminOS: current-browser frontend-exit=%d\n",status); });
 #ifdef ALUMINOS_CURRENT_DESKTOP
+    // The OS starts its shell immediately after this entry returns. Publish a
+    // usable UI command target first; the wait keeps hosted WebContent alive.
+    if (!wait_for([] { return root->shared->ready.load(AK::MemoryOrder::memory_order_acquire) || root->frontend->finished(); },AK::Duration::from_seconds(5))
+        || !root->shared->ready.load(AK::MemoryOrder::memory_order_acquire)) {
+        auto stopped = aluminos_browser_entry_v1_close();
+        return stopped ? ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR : ALUMINOS_BROWSER_ENTRY_ENGINE;
+    }
     fprintf(stderr,"AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=gpu web-owner=os\n");
 #else
     fprintf(stderr,"AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=cpu\n");
@@ -357,7 +389,8 @@ extern "C" uint32_t aluminos_browser_entry_v1_close()
 {
     aluminos_browser_v1_assert_owner_thread();
     if(!root || root->closed)return ALUMINOS_BROWSER_ENTRY_STATE;
-    root->closed=true;root->shared->stopping.store(true);root->frontend->request_stop();
+    root->closed=true;root->documents.clear();root->shell_installers.clear();
+    root->shared->stopping.store(true);root->frontend->request_stop();
     bool expired=false;
     auto timeout=Core::Timer::create_single_shot(AK::Duration::from_seconds(5),[&] {expired=true;});
     timeout->start();
@@ -416,18 +449,90 @@ namespace AluminOSShell {
 ViewMetadata view_metadata(u64 view)
 {
     aluminos_browser_v1_assert_owner_thread();
-    if (!root || root->closed || root->shared->stopping.load() || view != root->shared->view_id) return {};
+    if (!root || root->closed || root->shared->stopping.load()
+        || (view != root->shared->view_id && !root->shell_installers.contains(view))) return {};
     MutexLocker lock(root->shared->metadata_mutex);
-    return root->shared->metadata;
+    return root->shared->metadata.get(view).value_or(AluminOSShell::ViewMetadata {});
 }
 u32 navigate_history(u64 view, int delta)
 {
     aluminos_browser_v1_assert_owner_thread();
-    if (!root || view != root->shared->view_id) return ALUMINOS_BROWSER_ENTRY_STATE;
+    if (!root || (view != root->shared->view_id && !root->shell_installers.contains(view))) return ALUMINOS_BROWSER_ENTRY_STATE;
     if (delta < -1 || delta > 1) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
-    return post([delta](auto& frontend) {
+    return post_view(view,[delta](auto& frontend) {
         if (delta) frontend.traverse_the_history_by_delta(delta);
         else frontend.reload();
     });
 }
+}
+
+extern "C" u32 aluminos_shell_v1_create(u64 id, u32 width, u32 height,
+    uint8_t const* bytes, size_t length, AluminOSShell::InstallBindings installer)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root || root->closed) return ALUMINOS_BROWSER_ENTRY_STATE;
+    if (!id || id <= root->last_view || !dimensions(width,height) || !bytes || !length || length > 8*MiB || !installer)
+        return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    auto html = String::from_utf8({reinterpret_cast<char const*>(bytes),length});
+    if (html.is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
+    RefPtr<NativeFrameCapture> capture;
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    capture = capture_frame(id,width,height);
+#endif
+    auto bindings = NativeDocumentBindings::create(id,install_shell_document);
+    auto status = post_views([shared = root->shared, id, width, height, html = html.release_value(), bindings = move(bindings), capture = move(capture)](auto& views) mutable {
+        auto created = views.create(id,{width,height});
+        if (created.is_error()) { shared->stopping.store(true); return; }
+        auto* view = created.release_value();
+        observe_metadata(shared,*view,id);
+        if (capture) MUST(view->configure_frame(capture.release_nonnull()));
+        view->on_load_finish = [shared,view,bindings = RefPtr<NativeDocumentBindings>(move(bindings))](auto const&) mutable {
+            if (!bindings) return;
+            auto status = view->attach_native_bindings(bindings.release_nonnull());
+            if (status.is_error()) shared->stopping.store(true);
+        };
+        view->load_html(html.bytes_as_string_view());
+    });
+    if (!status) {
+        root->last_view = id;
+        root->shell_installers.set(id,installer);
+    }
+    return status;
+}
+extern "C" u32 aluminos_shell_v1_invoke(u64 id, u32 (*callback)(u64, JS::VM&))
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root || root->closed) return ALUMINOS_BROWSER_ENTRY_STATE;
+    if (root->shared->stopping.load()) return ALUMINOS_BROWSER_ENTRY_STATE;
+    auto result = root->documents.invoke(id,callback);
+    if (result.is_error()) return result.error().code() == EINVAL ? 1 : 2;
+    return result.release_value();
+}
+extern "C" u32 aluminos_shell_v1_request_close(u64 id, u32 (*callback)(u64, JS::VM&))
+{
+    return aluminos_shell_v1_invoke(id,callback);
+}
+namespace AluminOSShell {
+GC::Ptr<Web::DOM::Document> active_document(u64 id)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    return root && !root->closed ? root->documents.document(id) : nullptr;
+}
+}
+extern "C" u32 aluminos_shell_v1_close(u64 id)
+{
+    aluminos_browser_v1_assert_owner_thread();
+    if (!root || root->closed || !root->shell_installers.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
+    auto status = post_views([shared = root->shared,id](auto& views) {
+        views.close(id);
+        MutexLocker lock(shared->metadata_mutex);
+        shared->metadata.remove(id);
+    });
+    if (!status) {
+        // Revoke synchronous OS-to-JS calls immediately, including an installer
+        // already in flight. UI/page/GPU retirement completes independently.
+        root->documents.revoke(id);
+        root->shell_installers.remove(id);
+    }
+    return status;
 }

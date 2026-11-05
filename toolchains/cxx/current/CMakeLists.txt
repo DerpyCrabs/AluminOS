@@ -233,7 +233,7 @@ if(ALUMINOS_CURRENT_BROWSER)
             target_sources(AluminOSCurrentCompositor PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/${endpoint}Endpoint.cpp")
             add_dependencies(AluminOSCurrentCompositor generate_${endpoint}Endpoint.h)
         endforeach()
-        target_sources(AluminOSCurrentCompositor PRIVATE services/NativeActions.cpp "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/browser-shell/Bindings.cpp")
+        target_sources(AluminOSCurrentCompositor PRIVATE services/NativeActions.cpp services/NativeShellDocuments.cpp "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/browser-shell/Bindings.cpp")
         target_sources(AluminOSCurrentCompositor PRIVATE services/NativeBrowser.cpp services/NativeBrowserViews.cpp services/NativeWebUI.cpp services/CompositorService.cpp services/BrowserServices.cpp services/ImageDecoderService.cpp
             "${LADYBIRD_SOURCE_DIR}/Services/ImageDecoder/ConnectionFromClient.cpp")
         target_link_libraries(AluminOSCurrentCompositor PUBLIC AluminOSNativeEventLoop LibWebView AluminOSCurrentWebContent AluminOSCurrentImageDecoders LibThreading)
