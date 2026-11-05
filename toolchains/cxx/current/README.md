@@ -85,11 +85,19 @@ Native component loops also expose an owner-installed wake hook and their next
 absolute monotonic deadline. An external dispatcher can poll Core and combine
 that deadline with its own work, retaining its epoch predicate across poll/wait.
 The hook runs under the wake-state mutex and may only notify that dispatcher;
-detaching waits for prior notifications to finish. This is not yet connected to
-the deployed GPU owner. `AluminOSCurrentLoopProbe` checks a separate dispatcher,
+detaching waits for prior notifications to finish. `CompositorEventLoop` publishes
+the deadline after each nonblocking pump and clears it on detach. Its kernel ABI
+binding targets the dedicated GPU owner; that owner's wait selects the earlier
+Core deadline or GPU completion poll. Terminal GPU retirement ignores obsolete
+renderer timers. The deployed frontend does not yet instantiate this adapter.
+`AluminOSCurrentLoopProbe` checks a separate dispatcher,
 cross-owner delivery, 125,000 ns timers, cancellation, a forced poll/wait arrival
 and detach. Final host outcome passed in
-`target/remote-evidence/spark-2/run.cjPen0gk`; the failed earlier fixture which
+`target/remote-evidence/spark-2/run.XcjMIavB`, including adapter deadline publication
+and detach. Kernel `browser-nvidia` compilation passed in `run.86uQfj50`; this
+build is not a hardware runtime qualification. Three native deadline tests pass
+with `cargo test --locked --manifest-path services/executor/Cargo.toml --test compositor_deadline`
+on Spark. The failed earlier fixture which
 attempted to reinstall Core's global manager remains in `run.WtYy9MQG`.
 
 `NativeWebUI` explicitly grants the upstream JavaScript/IPC channel to one

@@ -18,6 +18,9 @@ use core::{
 #[cfg(feature="test-browser-mesa-stop")]
 #[path="browser_gpu_stop.rs"]
 mod gpu_stop_qualification;
+#[cfg(feature="test-browser-shell")]
+#[path="compositor_deadline.rs"]
+mod compositor_deadline;
 
 pub type NativeScheduler = Scheduler<'static, ClockIrq<'static>>;
 pub const QUEUE_CAPACITY: usize = 1024;
@@ -64,6 +67,8 @@ pub struct BrowserOwner {
     compositor:AtomicU64,
     #[cfg(feature="test-browser-shell")]
     compositor_epoch:AtomicU64,
+    #[cfg(feature="test-browser-shell")]
+    compositor_deadline:AtomicU64,
     #[cfg(feature="test-browser-shell")]
     compositor_wait:spin::Once<ExecutorWake>,
 }
@@ -178,6 +183,8 @@ impl BrowserOwner {
             compositor:AtomicU64::new(0),
             #[cfg(feature="test-browser-shell")]
             compositor_epoch:AtomicU64::new(0),
+            #[cfg(feature="test-browser-shell")]
+            compositor_deadline:AtomicU64::new(0),
             #[cfg(feature="test-browser-shell")]
             compositor_wait:spin::Once::new(),
             interaction:RefCell::new(aluminos_interaction::Interaction::new()),
@@ -1201,7 +1208,9 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
     #[cfg(feature="test-browser-mesa")]
     if owner.compositor_stop.load(Ordering::Acquire)!=0 {
         if owner.retire_compositor() {return 2;}
-        let deadline=owner.host.now_ns().checked_add(4_000_000).unwrap_or_else(||owner.die());
+        // Renderer services must already be stopped here; only GPU retirement
+        // is polled. A stale expired renderer timer must not cause busy waiting.
+        let deadline=compositor_deadline::next(owner.host.now_ns(),0).unwrap_or_else(||owner.die());
         owner.compositor_wait.get().unwrap_or_else(||owner.die())
             .wait(&owner.compositor_epoch,observed,Some(deadline)).unwrap_or_else(|_|owner.die());
         return 1;
@@ -1209,13 +1218,27 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
     if !owner.poll_input() {
         // GPU completion still requires bounded polling until its IRQ is wired.
         // Input and producer arrivals can end this fallback wait immediately.
-        let deadline=owner.host.now_ns().checked_add(4_000_000).unwrap_or_else(||owner.die());
+        let deadline=compositor_deadline::next(owner.host.now_ns(),owner.compositor_deadline.load(Ordering::Relaxed)).unwrap_or_else(||owner.die());
         owner.compositor_wait.get().unwrap_or_else(||owner.die())
             .wait(&owner.compositor_epoch,observed,Some(deadline)).unwrap_or_else(|_|owner.die());
     }
     // Nonzero means this tick already handled progress or idle waiting; the
     // existing native ABI must not add a second userspace sleep afterwards.
     1
+}
+#[cfg(feature="test-browser-shell")]
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_compositor_v1_assert_owner() {
+    let owner=SERVICES.get();owner.check();
+    if owner.compositor.load(Ordering::Acquire)!=owner.wake.current_id().unwrap_or_else(|_|owner.die()).get() {owner.die();}
+}
+/// Called by the renderer on the GPU owner after pumping its Core queue.
+/// Zero clears its timer; other values are absolute native monotonic nanoseconds.
+#[cfg(feature="test-browser-shell")]
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_compositor_v1_set_deadline(deadline:u64) {
+    aluminos_compositor_v1_assert_owner();
+    SERVICES.get().compositor_deadline.store(deadline,Ordering::Relaxed);
 }
 /// # Safety
 /// The raster worker lends a completed BGRA premultiplied CPU surface, with

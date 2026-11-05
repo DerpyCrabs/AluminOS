@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "../runtime/NativeEventLoop.h"
 #include "../runtime/NativeComponent.h"
+#include "../runtime/CompositorEventLoop.h"
 #include <AK/ThreadID.h>
 #include <LibCore/EventLoop.h>
 #include <LibCore/EventLoopImplementation.h>
@@ -13,6 +14,8 @@ struct Dispatcher {
     pthread_mutex_t mutex;
     pthread_cond_t cv;
     u64 epoch { 0 }, skipped { 0 }, sleeps { 0 };
+    u64 timer { 0 };
+    AK::ThreadID owner { AK::ThreadID::current() };
     Dispatcher()
     {
         VERIFY(!pthread_mutex_init(&mutex, nullptr));
@@ -61,7 +64,12 @@ void current_external_loop_probe()
     auto& loop = Core::EventLoop::current();
     Dispatcher driver;
     dispatcher = &driver;
-    native_thread_loop_set_wake_hook([] { dispatcher->notify(); });
+    Optional<AluminOS::CompositorEventLoop> adapter;
+    adapter.emplace(loop, AluminOS::CompositorLoopDriver {
+        [] { VERIFY(dispatcher->owner.is_current_thread()); },
+        [] { dispatcher->notify(); },
+        [](u64 deadline) { VERIFY(dispatcher->owner.is_current_thread()); dispatcher->timer = deadline; }
+    });
     auto owner = AK::ThreadID::current();
     unsigned received = 0, ticks = 0;
     bool timeout = false, raced = false;
@@ -86,25 +94,28 @@ void current_external_loop_probe()
     }, 2 * MiB));
     // Force an arrival between the empty poll and external wait registration.
     auto observed = driver.observe();
-    loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+    adapter->pump();
     Core::deferred_invoke([&] { raced = true; });
-    driver.wait(observed, native_thread_loop_next_deadline().value());
+    VERIFY(driver.timer);
+    driver.wait(observed, driver.timer);
     VERIFY(driver.skipped);
     while ((received != 16 || ticks != 3 || !raced) && !timeout) {
         observed = driver.observe();
-        loop.pump(Core::EventLoop::WaitMode::PollForEvents);
+        adapter->pump();
         if (received == 16 && ticks == 3 && raced) break;
         if (timeout) break;
-        driver.wait(observed, native_thread_loop_next_deadline().value());
+        VERIFY(driver.timer);
+        driver.wait(observed, driver.timer);
     }
     VERIFY(!timeout && MUST(worker->join(AK::Duration::from_seconds(1))) == 0);
     watchdog->stop();
     VERIFY(!native_thread_loop_next_deadline().has_value());
-    native_thread_loop_set_wake_hook(nullptr);
+    adapter.clear();
+    VERIFY(!driver.timer);
     auto detached = driver.observe();
     Core::deferred_invoke([] { });
     loop.pump(Core::EventLoop::WaitMode::PollForEvents);
     VERIFY(driver.observe() == detached);
     dispatcher = nullptr;
-    fprintf(stderr, "current-external-loop: cross-owner=16 timer-ns=125000 timer-ticks=3 cancellation=verified poll-wait-race=verified detach=verified worker=joined\n");
+    fprintf(stderr, "current-external-loop: cross-owner=16 timer-ns=125000 timer-ticks=3 cancellation=verified poll-wait-race=verified detach=verified worker=joined compositor-adapter=verified deadline-publication=verified\n");
 }
