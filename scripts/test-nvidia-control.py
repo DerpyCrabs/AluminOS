@@ -10,6 +10,7 @@ demand=(ROOT/'kernel/src/nvidia_display.rs').read_text().split('#[derive(Default
 shutdown=(ROOT/'kernel/src/nvidia_retained_shutdown.rs').read_text()
 shutdown=shutdown[shutdown.index('impl RetainedControl {'):shutdown.index('impl RetainedDisplay {')]
 render=(ROOT/'kernel/src/nvidia_retained_render.rs').read_text()
+poll=render[render.index('    pub fn render_poll_scanout('):render.index('    pub fn render_memory_map(')]
 render=render[render.index('fn render_control('):render.index('    /// Native device callbacks')]
 fixture=r'''
 #![allow(dead_code)]
@@ -55,13 +56,18 @@ fn check_rm_reply(_: &[u8],_: &[u8;4096])->Result<(),Error> {
 }
 '''+control+shutdown+r'''
 struct CopyPort<'a>{device:&'a pci_device::Device<'a>,host:&'a acpi_host::BootstrapHost}
-struct RetainedDisplay<'a>{control:RetainedControl,copy:CopyPort<'a>}
+struct Lease {id:u64,output:usize,pending:bool}
+struct Render {live:bool,scanout:Vec<Lease>}
+struct Output {stamp:u64}
+impl Output {fn poll_commit(&mut self)->Result<bool,Error>{EVENTS.with(|e|e.borrow_mut().push("scanout"));Ok(true)}}
+struct RetainedDisplay<'a>{control:RetainedControl,copy:CopyPort<'a>,render:Option<Render>,presentation:Option<()>}
 fn queue_control(_: &pci_device::Device<'_>,_: &acpi_host::BootstrapHost,_:&mut (),_:&mut u32,_:&mut u32,
     sequence:&mut u32,_:u32,_:u32,_:u32,_:&[u8])->Result<Vec<u8>,Error> {
     EVENTS.with(|e|e.borrow_mut().push("control"));let result=sequence.to_le_bytes().to_vec();*sequence+=1;Ok(result)
 }
 impl RetainedDisplay<'_>{
-'''+render+r'''
+ fn with_output<T>(&mut self,index:usize,f:impl FnOnce(&mut Output)->Result<T,Error>)->Result<T,Error>{assert_eq!(index,0);f(&mut Output{stamp:77})}
+'''+render+poll+r'''
 }
 
 fn fresh()->RetainedControl {RetainedControl {queues:(),client:1,subdevice:2,sequence:1,tx:0,rx:0,demand:Default::default(),pending:None,failed:false}}
@@ -70,7 +76,7 @@ fn main() {
     let device=pci_device::Device(&());let host=acpi_host::BootstrapHost(Cell::new(10));
     // A live display renewal owns the queue, but a synchronous render RPC
     // retires it and uses the next sequence without waiting for scanout.
-    let mut gpu=RetainedDisplay{control:fresh(),copy:CopyPort{device:&device,host:&host}};
+    let mut gpu=RetainedDisplay{control:fresh(),copy:CopyPort{device:&device,host:&host},render:None,presentation:None};
     gpu.control.active(&device,&host).unwrap();take();host.0.set(1_000_000_010);
     gpu.control.active(&device,&host).unwrap();take();DELAY.with(|d|d.set(2));
     assert_eq!(gpu.render_control(2,3,&[]).unwrap(),3u32.to_le_bytes());
@@ -79,6 +85,20 @@ fn main() {
     host.0.set(2_000_000_010);gpu.control.active(&device,&host).unwrap();take();FAIL.with(|f|f.set(2));
     assert!(gpu.render_control(2,3,&[]).is_err());assert_eq!(take(),["receive"]);
     FAIL.with(|f|f.set(0));assert!(gpu.render_control(2,3,&[]).is_err());assert!(take().is_empty());
+    host.0.set(10);
+    // A completed flip retires after one renewal observation, even if firmware
+    // is still processing it. The next synchronous RPC retains queue ownership.
+    let mut gpu=RetainedDisplay{control:fresh(),copy:CopyPort{device:&device,host:&host},
+        render:Some(Render{live:true,scanout:vec![Lease{id:9,output:0,pending:true}]}),presentation:None};
+    gpu.control.active(&device,&host).unwrap();take();host.0.set(1_000_000_010);
+    gpu.control.active(&device,&host).unwrap();take();DELAY.with(|d|d.set(3));
+    assert_eq!(gpu.render_poll_scanout(9).unwrap(),Some(77));
+    assert_eq!(take(),["scanout","receive"]);
+    assert_eq!(DELAY.with(|d|d.get()),2);
+    assert!(gpu.control.pending.is_some());assert!(!gpu.render.as_ref().unwrap().scanout[0].pending);
+    assert!(gpu.render_poll_scanout(9).is_err());assert!(take().is_empty());
+    gpu.render_control(2,3,&[]).unwrap();assert_eq!(take(),["receive","receive","receive","control"]);
+    assert!(gpu.control.pending.is_none());
     host.0.set(10);
     // Teardown is serialized with renewal and permanently poisons on errors.
     for failure in 0..4 {

@@ -33,13 +33,30 @@ impl RetainedDisplay {
     /// Native device callbacks may allocate or touch bootstrap Host State but
     /// never call foreign code or schedule. Keep only this callback indivisible
     /// against another task on the device's admitted CPU; Mesa runs outside it.
+    #[track_caller]
     pub(crate) fn render_mask(&self)->impl Drop+use<> {
-        struct Mask {host:&'static crate::acpi_host::BootstrapHost,saved:Option<aluminos_acpi::host::InterruptState>}
+        struct Mask {
+            host:&'static crate::acpi_host::BootstrapHost,saved:Option<aluminos_acpi::host::InterruptState>,
+            #[cfg(feature="test-browser-nvidia")] started:u64,
+            #[cfg(feature="test-browser-nvidia")] caller:&'static core::panic::Location<'static>,
+        }
         impl Drop for Mask {
-            fn drop(&mut self) {if let Some(saved)=self.saved.take() {self.host.restore_interrupts(saved);}}
+            fn drop(&mut self) {
+                #[cfg(feature="test-browser-nvidia")]
+                let elapsed=self.host.now_ns().saturating_sub(self.started);
+                if let Some(saved)=self.saved.take() {self.host.restore_interrupts(saved);}
+                #[cfg(feature="test-browser-nvidia")]
+                if elapsed>=2_000_000 {
+                    crate::browser_guest::native_failure(format_args!("gpu-native-critical ns={elapsed} at={}:{}",self.caller.file(),self.caller.line()));
+                }
+            }
         }
         let host=self.copy.host;
-        Mask {host,saved:Some(host.disable_interrupts())}
+        let saved=Some(host.disable_interrupts());
+        Mask {host,saved,
+            #[cfg(feature="test-browser-nvidia")] started:host.now_ns(),
+            #[cfg(feature="test-browser-nvidia")] caller:core::panic::Location::caller(),
+        }
     }
     pub fn create_render_queue(&mut self)->Result<(),Error> {
         if self.render.is_some() || self.presentation.is_some() {return Err(HostError::Denied.into());}
@@ -275,7 +292,10 @@ impl RetainedDisplay {
         let result=self.with_output(index,|view|Ok(view.poll_commit()?.then_some(view.stamp)));
         match result {
             Ok(Some(stamp))=>{
-                self.control.finish(self.copy.device,self.copy.host)?;
+                // An acknowledged live performance lease already admitted this
+                // flip. Observe renewal once; its reply must not stall display
+                // retirement. New firmware RPCs and teardown still finish it.
+                self.control.poll_finish(self.copy.device,self.copy.host)?;
                 self.render.as_mut().unwrap().scanout.iter_mut().find(|s|s.id==id).unwrap().pending=false;
                 Ok(Some(stamp))
             },

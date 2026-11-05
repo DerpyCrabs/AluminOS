@@ -13,6 +13,7 @@ pub(super) struct Memory {
 pub(super) struct Context {
     buffers:alloc::vec::Vec<RetainedBuffer>,
     tables:alloc::vec::Vec<RetainedBuffer>,
+    table_addresses:alloc::collections::BTreeMap<u64,usize>,
     domain:&'static crate::dma::Domain<'static,'static>,
     frames:&'static crate::frame_owner::Frames,
     reserved:alloc::vec::Vec<vm::Reservation>,
@@ -56,7 +57,8 @@ impl Context {
         let root=cpu.address().get();
         vm::build_reserved(cpu.as_bytes_mut(),root,&mappings,reserved).map_err(|_|HostError::Invalid)?;
         let mut reserved=reserved.to_vec();reserved.push(vm::Reservation {va:base,bytes:limit-base});
-        Ok(Self {buffers,tables:alloc::vec![cpu.publish()],entries,domain,frames,reserved,addresses})
+        let table_addresses=alloc::collections::BTreeMap::from([(root,0)]);
+        Ok(Self {buffers,tables:alloc::vec![cpu.publish()],table_addresses,entries,domain,frames,reserved,addresses})
     }
     pub(super) fn storage(&self)->(usize,u64) {
         (self.tables.len()+self.buffers.len(),self.tables.iter().chain(self.buffers.iter()).map(|b|b.len() as u64).sum())
@@ -166,11 +168,12 @@ struct IdleTables<'a>(&'a mut Context);
 impl IdleTables<'_> {
     fn locate(&self,address:u64)->Result<(usize,usize),vm::Error> {
         if address&7!=0 {return Err(vm::Error::Address);}
-        self.0.tables.iter().enumerate().find_map(|(i,b)| {
-            address.checked_sub(b.address().get()).and_then(|offset| {
-                if offset<=b.len() as u64-8 {Some((i,offset as usize))}else{None}
-            })
-        }).ok_or(vm::Error::Bounds)
+        // Table storage is retained until VM teardown. Index its disjoint
+        // physical extents instead of scanning every allocation per PTE read.
+        let (&base,&i)=self.0.table_addresses.range(..=address).next_back().ok_or(vm::Error::Bounds)?;
+        let offset=address-base;
+        if offset>self.0.tables[i].len() as u64-8 {return Err(vm::Error::Bounds);}
+        Ok((i,offset as usize))
     }
 }
 impl vm::Tables for IdleTables<'_> {
@@ -194,6 +197,9 @@ impl vm::Tables for IdleTables<'_> {
         let pages=self.0.frames.allocate(1,1).map_err(|_|vm::Error::Bounds)?;
         let mut cpu=self.0.domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|vm::Error::Bounds)?;
         cpu.as_bytes_mut().fill(0);let address=cpu.address().get();
-        self.0.tables.push(cpu.publish());Ok(address)
+        let index=self.0.tables.len();
+        self.0.tables.push(cpu.publish());
+        self.0.table_addresses.insert(address,index);
+        Ok(address)
     }
 }
