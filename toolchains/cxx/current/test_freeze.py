@@ -46,5 +46,20 @@ class ClosureTests(unittest.TestCase):
         self.records[-1]['name'] = 'other.o'
         with self.assertRaises(ValueError):m.validate(self.manifest,self.write())
 
+    def test_resource_closure(self):
+        self.write()
+        resource = self.root/'resources.tar'; resource.write_bytes(b'resources')
+        data = json.loads(self.manifest.read_text())
+        data['resources'] = dict(source=str(resource), sha256=m.sha(resource))
+        self.manifest.write_text(json.dumps(data))
+        expected = m.sha(self.manifest)
+        frozen = self.root/'frozen'
+        m.freeze(self.manifest, expected, frozen)
+        self.assertEqual((frozen/'browser-resources.tar').read_bytes(), b'resources')
+        frozen.chmod(0o755)
+        resource.write_bytes(b'tampered')
+        with self.assertRaisesRegex(ValueError, 'resources digest'):
+            m.validate(self.manifest, expected)
+
 
 if __name__ == '__main__':unittest.main()

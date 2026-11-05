@@ -25,6 +25,7 @@ def main():
     for name in ('build', 'sdk', 'entry', 'bridge', 'output'):
         p.add_argument('--'+name, type=Path, required=True)
     p.add_argument("--probe", choices=("full", "services", "loop"), default="full")
+    p.add_argument('--resources', type=Path, help='Prepared current-source directory; package its authenticated resources')
     a = p.parse_args()
     build, sdk, entry, bridge, output = (getattr(a, n).resolve() for n in ('build','sdk','entry','bridge','output'))
     output.mkdir(parents=True, exist_ok=False)
@@ -112,6 +113,11 @@ def main():
             ('libxml2.a','libsqlite3.a','libssl.a','libavcodec.a','libavutil.a','libswresample.a')]
     archives += [libc, old['allocator-bridge.o']]
     data={'schema':1,'kind':'aluminos-current-js-x86_64','inputs':[dict(name=p.name,source=str(p),sha256=sha(p)) for p in archives], 'allocator_proof':str(proof)}
+    if a.resources:
+        from resources import build as build_resources
+        resource_dir = output/'resources'
+        resource_manifest = build_resources(a.resources.resolve(), resource_dir)
+        data['resources'] = dict(source=str(resource_dir/'resources.tar'), sha256=resource_manifest['sha256'])
     manifest=output/'manifest.json'; manifest.write_text(json.dumps(data,indent=2)+'\n')
     print(str(manifest)+'@'+sha(manifest))
 

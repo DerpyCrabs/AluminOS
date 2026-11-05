@@ -6,6 +6,17 @@ selected at the start of the November 2026 upgrade, with ICU 78.3 and Skia 148.
 its replacement; frontend/network integration, 720p120 measurements and hardware
 video decoding are unfinished.
 
+`package-engine.py --resources <prepared-current>` additionally builds the
+native USTAR resource bundle from the authenticated current source archive,
+including `WebCompat` rules at their resource URI, pinned Liberation fonts,
+fontconfig configuration and license notices (including Noto Emoji's OFL).
+The package manifest binds its digest and `freeze.py` retains it as
+`browser-resources.tar`. Packaging rejects the kernel's 8 MiB limit; this does
+not yet wire resources into current guest startup. Spark host tests are
+`python3 -m unittest test_resources test_freeze` in this directory. The real
+package/freeze check produced 6,737,920 bytes; retained Spark artifacts are
+`target/ladybird-upgrade/{current-resources-host.log,current-resource-package.log,package-resources-1,frozen-resources-1}`.
+
 ## Verified behavior and ownership
 
 The current C++/Rust engine runs in an x86 AluminOS guest. Executable fixtures

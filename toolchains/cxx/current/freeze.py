@@ -32,6 +32,11 @@ def validate(manifest, expected):
         source = Path(r['source'])
         if not source.is_absolute() or not source.is_file() or sha(source) != r['sha256']:
             raise ValueError('current engine input digest mismatch: '+str(source))
+    if 'resources' in data:
+        resource = data['resources']
+        source = Path(resource['source'])
+        if not source.is_absolute() or not source.is_file() or source.stat().st_size > 8 * 1024 * 1024 or sha(source) != resource['sha256']:
+            raise ValueError('current engine resources digest or size mismatch')
     return data
 
 
@@ -42,6 +47,9 @@ def freeze(manifest, expected, output):
         destination = output/r['name']
         input_cache.copy(Path(r['source']), destination, r['sha256'])
         destination.chmod(0o444)
+    if 'resources' in data:
+        resource = data['resources']
+        input_cache.copy(Path(resource['source']), output/'browser-resources.tar', resource['sha256'])
     input_cache.write(output/'link-inputs.txt', ''.join(r['name']+'\n' for r in data['inputs']))
     input_cache.write(output/'current-engine-count.txt', str(len(data['inputs'])-1)+'\n')
     input_cache.write(output/'inputs-manifest.json', json.dumps(data, indent=2)+'\n')
