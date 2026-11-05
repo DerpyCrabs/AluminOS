@@ -47,6 +47,15 @@ The producer must stop writing published chunks. The fixture verifies actual
 cross-owner pointer identity as well as bytes. This transport is not yet connected
 to the real HTTP backend and does not qualify browser network navigation.
 
+The kernel's opt-in `browser-stream-v2.h` ABI starts HTTP reads paused and gates
+resumption on both consumer permission and retirement of the previous callback
+batch. Its current implementation supports owner-local remote HTTP; SMP/local
+routes explicitly reject admission. Flow state tests pass in
+`target/ladybird-upgrade/http-flow-host-1.log`, and browser kernel cross-build
+`target/remote-evidence/spark-2/run.6guDjImE/` passes. A live browser request through
+this new ABI is still unverified. The underlying TCP/TLS pause/resume tests are in
+`target/ladybird-upgrade/http-pause-host-3.log`.
+
 Latest complete evidence:
 
 - CPU services: `target/remote-evidence/spark-2/run.BW2vAsZQ/`, invocation

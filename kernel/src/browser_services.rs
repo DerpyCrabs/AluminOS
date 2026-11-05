@@ -50,6 +50,8 @@ pub struct Inputs {
 pub(crate) enum ChromeHandoff { Close, Navigate(String), Forward(crate::browser_input::Command) }
 #[cfg(feature="test-browser-shell")]
 struct Configure {generation:u64,applied:u64,bounds:aluminos_scene::Rect,pending:bool,reflow:bool}
+#[cfg(not(feature="test-browser-smp"))]
+struct StreamFlow { cpp: u64, native: RequestId, flow: aluminos_browser_services::flow::DeliveryFlow }
 pub(crate) struct State {
     #[cfg(not(feature="test-browser-smp"))] manager: Manager,
     #[cfg(not(feature="test-browser-smp"))] device: NativeNet,
@@ -61,6 +63,7 @@ pub(crate) struct State {
     entropy: &'static EntropyRuntime,
     limits: Limits,
     mapping: IdMap<ResourceId>,
+    #[cfg(not(feature="test-browser-smp"))] streams: Vec<StreamFlow>,
     #[cfg(feature="test-browser-shell")]
     local:Option<aluminos_derp_desktop::web_route::Route<aluminos_filesystem::resource::ResourceVolume>>,
     stopped: bool,
@@ -205,6 +208,7 @@ impl State {
             entropy: i.entropy,
             limits: i.limits,
             mapping: IdMap::default(),
+            #[cfg(not(feature="test-browser-smp"))] streams: Vec::new(),
             #[cfg(feature="test-browser-shell")] local:None,
             stopped: false,
             desktop: i.desktop,
@@ -489,12 +493,54 @@ impl State {
             }
         }
     }
-    pub unsafe fn start(
+    pub unsafe fn start(&mut self, owner: &BrowserOwner, request: &aluminos_browser_services::Request, now: u64) -> u32 {
+        unsafe { self.start_inner(owner, request, now, false) }
+    }
+    pub unsafe fn start_streamed(&mut self, owner: &BrowserOwner, request: &aluminos_browser_services::Request, now: u64) -> u32 {
+        #[cfg(feature="test-browser-smp")]
+        { let _ = (owner, request, now); return 7; }
+        #[cfg(not(feature="test-browser-smp"))]
+        {
+            if self.streams.try_reserve(1).is_err() { return 8; }
+            let result = unsafe { self.start_inner(owner, request, now, true) };
+            if result != 0 { return result; }
+            let Some(ResourceId::Remote(native)) = self.mapping.native(request.id) else { owner.die(); };
+            assert!(self.manager.set_response_paused(native, true));
+            self.streams.push(StreamFlow { cpp: request.id, native, flow: aluminos_browser_services::flow::DeliveryFlow::initially_paused() });
+            0
+        }
+    }
+    pub fn pause_response(&mut self, cpp: u64, paused: bool) -> u32 {
+        #[cfg(feature="test-browser-smp")]
+        { let _ = (cpp, paused); return 7; }
+        #[cfg(not(feature="test-browser-smp"))]
+        {
+            let Some(stream) = self.streams.iter_mut().find(|s| s.cpp == cpp) else { return 6; };
+            stream.flow.set_paused(paused);
+            self.manager.set_response_paused(stream.native, stream.flow.blocks_reads());
+            0
+        }
+    }
+    fn stream_body_retired(&mut self, cpp: u64) {
+        #[cfg(feature="test-browser-smp")]
+        { let _ = cpp; unreachable!("streamed response is unsupported on this backend"); }
+        #[cfg(not(feature="test-browser-smp"))]
+        {
+            let index = self.streams.iter().position(|s| s.cpp == cpp).expect("owned HTTP body flow");
+            let stream = &mut self.streams[index];
+            stream.flow.release_body().expect("owned HTTP body retirement");
+            if stream.flow.retired() { self.streams.remove(index); }
+            else { self.manager.set_response_paused(stream.native, stream.flow.blocks_reads()); }
+        }
+    }
+    unsafe fn start_inner(
         &mut self,
         owner: &BrowserOwner,
         r: &aluminos_browser_services::Request,
         now: u64,
+        streamed: bool,
     ) -> u32 {
+        let _ = streamed;
         if self.stopped{return 7;}
         if let Err(error)=self.mapping.admit(r.id){return error as u32;}
         let (origin, request) = match unsafe { aluminos_browser_services::copy_request_with_origin(r) } {
@@ -503,6 +549,7 @@ impl State {
         };
         #[cfg(feature="test-browser-shell")]
         if origin.server_name==aluminos_derp_desktop::web_route::HOST&&origin.port==443 {
+            if streamed { return 7; } // Local routes need their own pull/credit adapter.
             if let Some(generation)=crate::derp_native::local_generation(){
                 if let Some(local)=self.local.as_mut().filter(|local|local.generation()==Some(generation)){
                     return match crate::derp_native::try_with_local_windows(generation,|windows|local.start_with_windows(generation,&request,windows)){
@@ -619,7 +666,19 @@ impl State {
                     error: result.as_ref().err().map_or(0, error),
                 },
             };
-            let capture = Box::new(Delivery { owner, completion });
+            let mut body_flow = None;
+            if let Some(index) = self.streams.iter().position(|s| s.cpp == cpp) {
+                let stream = &mut self.streams[index];
+                if matches!(&completion, Completion::Body { .. }) {
+                    stream.flow.retain_body().expect("live HTTP body flow");
+                    self.manager.set_response_paused(stream.native, true);
+                    body_flow = Some(cpp);
+                } else if matches!(&completion, Completion::Finish { .. }) {
+                    stream.flow.finish();
+                    if stream.flow.retired() { self.streams.remove(index); }
+                }
+            }
+            let capture = Box::new(Delivery { owner, completion, body_flow });
             tasks.push(aluminos_browser_runtime::BrowserTask {
                 capture: Box::into_raw(capture).cast(),
                 run: Some(Delivery::run),
@@ -1145,6 +1204,7 @@ pub(crate) fn error(e: &Error) -> u32 {
 struct Delivery {
     owner: &'static BrowserOwner,
     completion: Completion,
+    body_flow: Option<u64>,
 }
 impl Delivery {
     unsafe extern "C" fn run(p: *mut core::ffi::c_void) {
@@ -1157,9 +1217,11 @@ impl Delivery {
     unsafe extern "C" fn destroy(p: *mut core::ffi::c_void) {
         let owner = unsafe { (*p.cast::<Self>()).owner };
         owner.assert_owner();
-        let _mask = owner.irq_mask();
-        unsafe {
-            drop(Box::from_raw(p.cast::<Self>()));
+        let body_flow = unsafe { (*p.cast::<Self>()).body_flow };
+        {
+            let _mask = owner.irq_mask();
+            unsafe { drop(Box::from_raw(p.cast::<Self>())); }
         }
+        if let Some(cpp) = body_flow { owner.state(|state| state.stream_body_retired(cpp)); }
     }
 }

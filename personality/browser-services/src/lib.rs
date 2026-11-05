@@ -1,6 +1,7 @@
 #![no_std]
 //! Exact browser-v1 service descriptors. No native POSIX or fabricated authority.
 extern crate alloc;
+pub mod flow;
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -262,6 +263,9 @@ pub unsafe fn copy_image(f: &Frame) -> Result<aluminos_scene::Image, Error> {
 pub unsafe trait Services: Sync {
     unsafe fn start(&self, r: *const Request) -> u32;
     fn cancel(&self, id: u64);
+    /// Opt-in streaming starts paused. Unsupported backends fail before admission.
+    unsafe fn start_streamed(&self, _r: *const Request) -> u32 { 7 }
+    fn pause_response(&self, _id: u64, _paused: bool) -> u32 { 7 }
     unsafe fn present(&self, f: Frame);
 }
 pub struct Activation<S: Services + 'static> {
@@ -310,6 +314,15 @@ macro_rules! export_browser_services {
         #[unsafe(no_mangle)]
         pub extern "C" fn aluminos_browser_v1_request_cancel(id: u64) {
             $crate::Services::cancel($slot.get(), id)
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_browser_v2_request_start_streamed(r: *const $crate::Request) -> u32 {
+            unsafe { $crate::Services::start_streamed($slot.get(), r) }
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn aluminos_browser_v2_response_pause(id: u64, paused: u32) -> u32 {
+            if paused > 1 { return 7; }
+            $crate::Services::pause_response($slot.get(), id, paused != 0)
         }
         #[unsafe(no_mangle)]
         pub unsafe extern "C" fn aluminos_browser_v1_present(f: $crate::Frame) {

@@ -911,6 +911,16 @@ unsafe impl Services for BrowserOwner {
         }
         self.state(|s| unsafe { s.start(self, &*r, self.now_ms()) })
     }
+    unsafe fn start_streamed(&self, request: *const Request) -> u32 {
+        self.assert_owner();
+        let _ = self.runtime.get();
+        if request.is_null() { return 8; }
+        self.state(|state| unsafe { state.start_streamed(self, &*request, self.now_ms()) })
+    }
+    fn pause_response(&self, id: u64, paused: bool) -> u32 {
+        self.assert_owner();
+        self.state(|state| state.pause_response(id, paused))
+    }
     fn cancel(&self, id: u64) {
         let tasks = self.state(|s| s.cancel(self.immortal(), id));
         self.enqueue(tasks)
