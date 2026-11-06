@@ -23,6 +23,24 @@ struct Retirement { slots: [Option<Lease>; 64], error: Option<Error> }
 pub struct File<'c, 'h> { channel: &'c Channel<'h>, thread: &'c dyn Thread, slot: usize, id: FileId }
 impl<'c, 'h> File<'c, 'h> {
     pub fn open_relative(&self, path: &str, directory: bool) -> Result<File<'c, 'h>, Error> { self.channel.open_owned_relative(self.thread, self.id, path, directory) }
+    pub fn snapshot_directory(&self) -> Result<DirectorySnapshot<'h>, Error> {
+        let mut snapshot = DirectorySnapshot { host: self.channel.host, pages: Some(Vec::new()), length: 0 };
+        let mut cursor = None;
+        loop {
+            // Bound both retained names and traversal of sparse/deleted leaves.
+            if snapshot.pages.as_ref().unwrap().len() == 128 { return Err(Error::Io(aluminos_block::Error::Resources)) }
+            let page = self.read_directory(cursor)?;
+            cursor = page.next();
+            snapshot.length += page.entries().len();
+            {
+                let _mask = Mask::new(self.channel.host);
+                let pages = snapshot.pages.as_mut().unwrap();
+                pages.try_reserve(1).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+                pages.push(page);
+            }
+            if cursor.is_none() { return Ok(snapshot) }
+        }
+    }
     pub fn read_directory(&self, cursor: Option<DirectoryCursor>) -> Result<DirectoryPage<'h>, Error> { self.channel.read_directory(self.thread, self.id, cursor) }
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize, Error> { self.channel.read_at(self.thread, self.id, offset, output) }
     pub fn relative_metadata(&self, path: &str, follow: bool) -> Result<Metadata, Error> { self.channel.relative_metadata(self.thread, self.id, path, follow) }
@@ -53,6 +71,24 @@ impl DirectoryPage<'_> {
 }
 impl Drop for DirectoryPage<'_> {
     fn drop(&mut self) { let _mask = Mask::new(self.host); drop(self.entries.take()); }
+}
+
+/// Immutable owned pages; no copied names or borrowed inode/cache storage.
+/// A mutation between pages invalidates the session cursor and fails the whole
+/// snapshot instead of returning a mixture of directory generations.
+pub struct DirectorySnapshot<'a> { host: &'a BootstrapHost, pages: Option<Vec<DirectoryPage<'a>>>, length: usize }
+impl DirectorySnapshot<'_> {
+    pub fn len(&self) -> usize { self.length }
+    pub fn entry(&self, mut index: usize) -> Option<&DirectoryEntry> {
+        for page in self.pages.as_ref()? {
+            if index < page.entries().len() { return page.entries().get(index) }
+            index -= page.entries().len();
+        }
+        None
+    }
+}
+impl Drop for DirectorySnapshot<'_> {
+    fn drop(&mut self) { let _mask = Mask::new(self.host); drop(self.pages.take()); }
 }
 
 pub struct Channel<'a> {

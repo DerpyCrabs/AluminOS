@@ -90,10 +90,34 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapH
                 assert_eq!(page.entries().iter().filter(|entry| entry.name == name).count(), 1);
             }
             drop(page);
+            let directory = crate::ext4_native::File::adopt(channel.open_owned(thread, "/native", true).unwrap(), 1,
+                aluminos_native_services::Access::Read, aluminos_native_services::Permissions { read: true, write: false, execute: true }).unwrap();
+            let snapshot = directory.snapshot_directory().unwrap();
+            drop(directory);
+            use aluminos_native_services::DirectorySnapshot;
+            assert_eq!(snapshot.len(), 5);
+            for (name, kind) in [(b".".as_slice(), aluminos_native_services::FileKind::Directory), (b"..", aluminos_native_services::FileKind::Directory),
+                (b"renamed", aluminos_native_services::FileKind::Directory), (b"hard", aluminos_native_services::FileKind::Regular), (b"soft", aluminos_native_services::FileKind::Symlink)] {
+                let entry = (0..snapshot.len()).filter_map(|n| snapshot.entry(n)).find(|e| e.name == name).unwrap();
+                assert_eq!(entry.kind, kind); assert!(entry.object != 0);
+            }
+            assert!(snapshot.entry(snapshot.len()).is_none());
+            drop(snapshot);
+            let directory = crate::ext4_native::File::adopt(channel.open_owned(thread, "/pages", true).unwrap(), 1,
+                aluminos_native_services::Access::Read, aluminos_native_services::Permissions { read: true, write: false, execute: true }).unwrap();
+            let snapshot = directory.snapshot_directory().unwrap(); drop(directory);
+            assert_eq!(snapshot.len(),37);
+            for index in 0..35u8 {
+                let name=[b'f',b'0'+index/10,b'0'+index%10];
+                let entries=(0..snapshot.len()).filter_map(|n|snapshot.entry(n));
+                assert_eq!(entries.filter(|e|e.name==name&&e.kind==aluminos_native_services::FileKind::Regular).count(),1);
+            }
+            assert!(snapshot.entry(usize::MAX).is_none()); drop(snapshot);
             let native = crate::ext4_native::File::adopt(
                 channel.open_owned(thread, "/native/soft", false).unwrap(), 1,
                 aluminos_native_services::Access::ReadWrite,
                 aluminos_native_services::Permissions { read: true, write: true, execute: false }).unwrap();
+            assert!(matches!(native.snapshot_directory(), Err(aluminos_native_services::Error::NotDirectory)));
             assert_eq!(native.metadata().unwrap().object, u64::from(stat.inode));
             let now = aluminos_native_services::Timestamp { seconds: 123456789, nanos: 0 };
             let offset = 256 + index * 4;

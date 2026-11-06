@@ -268,6 +268,13 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     if listed!=native||next.is_some()||entries.len()!=5{return Err("namespace listing size")}
     for name in [b".".as_slice(),b"..",b"renamed",b"hard",b"soft"]{if entries.iter().filter(|e|e.name==name).count()!=1{return Err("namespace listing names")}}
     session.fsync(native).map_err(|_|"namespace fsync")?;if !matches!(event(&mut session)?,SessionEvent::Synced(id) if id==native){return Err("namespace fsync event")}
+    options.mode=0x41ed;options.generation=6;
+    session.create(root,"pages",options).map_err(|_|"snapshot mkdir")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("snapshot mkdir event")}
+    session.open_directory("/pages").map_err(|_|"snapshot open")?;let SessionEvent::Opened(pages)=event(&mut session)?else{return Err("snapshot open event")};
+    options.mode=0x81a4;
+    for index in 0..35u8 {let name=[b'f',b'0'+index/10,b'0'+index%10];let name=core::str::from_utf8(&name).map_err(|_|"snapshot name")?;
+        session.create(pages,name,options).map_err(|_|"snapshot create")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("snapshot create event")}}
+    session.close(pages).map_err(|_|"snapshot close")?;
     for id in [file,staging,native,root,initial]{session.close(id).map_err(|_|"namespace close")?;}
     let device=session.release().map_err(|_|"namespace release")?;
     let mut reopen=aluminos_ext4::OpenPath::start(device,"/native/soft").map_err(|_|"namespace reopen")?;let mut handle=None;
@@ -287,7 +294,15 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     let mut completed=0;
     for _ in 0..2_000_000{if let Some(reply)=worker.poll(){let ticket=mailbox.publish(reply).map_err(|_|"mailbox publish")?;let result=mailbox.take(ticket).map_err(|_|"mailbox ticket")?.ok_or("mailbox pending")?;if ticket!=ids[completed]{return Err("owner ordering")}match(completed,result.map_err(|_|"owner request")?){(0,SessionEvent::Read(bytes)) if bytes==data[..64]=>{},(1,SessionEvent::Metadata(stat)) if stat.size==4096&&stat.links==2=>{},(2,SessionEvent::Synced(file)) if file==id=>{},(3,SessionEvent::Closed(file)) if file==id=>{},_=>return Err("owner completion")};completed+=1;if completed==4{break}}}
     if completed!=4{return Err("owner timeout")}
-    let _device=worker.into_owner().map_err(|_|"worker outstanding")?.into_session().map_err(|_|"owner outstanding")?.release().map_err(|_|"owner release")?;
-    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified deferred-close=verified reopen=verified").map_err(|_|"console")?;
+    let mut session=worker.into_owner().map_err(|_|"worker outstanding")?.into_session().map_err(|_|"owner outstanding")?;
+    session.open_directory("/pages").map_err(|_|"snapshot cleanup open")?;let SessionEvent::Opened(pages)=write_session_event(&mut session)?else{return Err("snapshot cleanup event")};
+    for index in 0..35u8 {let name=[b'f',b'0'+index/10,b'0'+index%10];let name=core::str::from_utf8(&name).map_err(|_|"snapshot cleanup name")?;
+        session.unlink(pages,name,123456789,0).map_err(|_|"snapshot cleanup unlink")?;if !matches!(write_session_event(&mut session)?,SessionEvent::Unlinked{..}){return Err("snapshot unlink event")}}
+    session.close(pages).map_err(|_|"snapshot cleanup close")?;
+    session.open_directory("/").map_err(|_|"snapshot cleanup root")?;let SessionEvent::Opened(root)=write_session_event(&mut session)?else{return Err("snapshot root event")};
+    session.rmdir(root,"pages",123456789,0).map_err(|_|"snapshot cleanup rmdir")?;if !matches!(write_session_event(&mut session)?,SessionEvent::Unlinked{..}){return Err("snapshot rmdir event")}
+    session.close(root).map_err(|_|"snapshot root close")?;
+    let _device=session.release().map_err(|_|"owner release")?;
+    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified deferred-close=verified reopen=verified").map_err(|_|"console")?;
     writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;Ok(())
 }

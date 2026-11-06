@@ -28,6 +28,15 @@ impl<'c, 'h> File<'c, 'h> {
         Ok(Self { inner, storage, access, permissions })
     }
     pub fn metadata(&self) -> native::Result<Metadata> { metadata(self.inner.metadata().map_err(error)?, self.storage, self.permissions) }
+    pub fn snapshot_directory(&self) -> native::Result<Directory<'h>> {
+        if !self.access.readable() { return Err(Error::Denied) }
+        if self.metadata()?.kind != FileKind::Directory { return Err(Error::NotDirectory) }
+        let snapshot = self.inner.snapshot_directory().map_err(error)?;
+        for index in 0..snapshot.len() {
+            directory_kind(snapshot.entry(index).ok_or(Error::Io)?.file_type)?;
+        }
+        Ok(Directory(snapshot))
+    }
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> native::Result<usize> {
         if !self.access.readable() { return Err(Error::Denied) }
         self.inner.read_at(offset, output).map_err(error)
@@ -68,5 +77,18 @@ fn error(source: aluminos_ext4::Error) -> Error {
         Ext4::Io(aluminos_block::Error::Busy) => Error::Busy,
         // A failed durability operation is not a safely retryable timeout.
         Ext4::Io(_) | Ext4::Corrupt | Ext4::State | Ext4::RecoveryRequired => Error::Io,
+    }
+}
+
+/// Names and inode identities remain owned after closing the source directory.
+pub struct Directory<'h>(crate::ext4_channel::DirectorySnapshot<'h>);
+fn directory_kind(kind: u8) -> native::Result<FileKind> {
+    match kind { 1 => Ok(FileKind::Regular), 2 => Ok(FileKind::Directory), 7 => Ok(FileKind::Symlink), _ => Err(Error::Unsupported) }
+}
+impl native::DirectorySnapshot for Directory<'_> {
+    fn len(&self) -> usize { self.0.len() }
+    fn entry(&self, index: usize) -> Option<native::DirectoryEntry<'_>> {
+        let entry = self.0.entry(index)?;
+        Some(native::DirectoryEntry { object: u64::from(entry.inode), kind: directory_kind(entry.file_type).ok()?, name: &entry.name })
     }
 }
