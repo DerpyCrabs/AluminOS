@@ -398,8 +398,17 @@ Git and retained artifacts, rather than being a second implementation plan.
   backend. Search-interaction validation did not pass; this is not a successful
   full browser gate. Image: `target/ladybird-upgrade/google-after-bitmap-fix.png`.
 
+The native playback adapter uses a joined HDA worker, link-position timestamps,
+period PCM conversion and explicit drain/discard. `spark-2/run.23tOGqjn` verifies
+these controls against a simulated device in the real guest, including busy
+rejection and two lifetimes; it is not audible-output or A/V-sync evidence.
+Suspended streams release the physical lease and reacquire it on resume.
+The active lease is currently exclusive: simultaneous tab outputs require a
+shared mixer. The DMA period/ring geometry comes from the kernel; the requested
+Ladybird latency is not yet negotiated.
+
 Finish full application UI/feed and editor/IME integration. Measure and optimize
 the complete 720p120 pipeline, extend
-video qualification beyond the short H.264 clip, and connect the current
-AudioServer to native playback. Each requires its own runtime evidence;
+video qualification beyond the short H.264 clip, and qualify current
+AudioServer playback on the physical HDMI output. Each requires its own runtime evidence;
 component compilation cannot close these gaps.

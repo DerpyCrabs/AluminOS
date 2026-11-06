@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "AudioService.h"
+#include "NativePlaybackStream.h"
 #include <AudioServer/ControlConnection.h>
 #include <AudioServer/Tabs.h>
 #include <LibAudio/AudioDevices.h>
@@ -12,7 +13,7 @@ public:
     {
         Audio::AudioDevices::set_native_service_devices(&m_devices);
         AudioServer::Tabs::start_native_service();
-        m_devices.report_device_list(Audio::AudioDeviceEnumeration {});
+        m_devices.report_device_list(native_audio_devices());
         m_connection = AudioServer::ControlConnection::construct(move(transport));
         m_connection->on_disconnect = [exit = NativeComponent::exit_handler()] { exit(0); };
         AudioServer::Tabs::the().set_control_connection(*m_connection);

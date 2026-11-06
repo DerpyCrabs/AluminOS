@@ -8,6 +8,7 @@
 #include "BrowserServices.h"
 #include "KernelHttpBackend.h"
 #ifdef ALUMINOS_CURRENT_DESKTOP
+#include "NativePlaybackStream.h"
 #include "KernelGpuRenderer.h"
 #include "OwnerHttpBackend.h"
 #include "NativeDisplayLayout.h"
@@ -383,6 +384,13 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
     auto url = parse_url(bytes,length);
     if (url.is_error() || !view || !dimensions(width,height)) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
     attempted = true;
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    static AluminOS::NativeAudioBackend const audio_backend {
+        aluminos_hda_v1_open, aluminos_hda_v1_begin, aluminos_hda_v1_clock,
+        aluminos_hda_v1_submit, aluminos_hda_v1_end, aluminos_hda_v1_close
+    };
+    AluminOS::install_native_audio_backend(&audio_backend);
+#endif
     auto manager = AluminOS::create_kernel_browser_loop_manager();
     if (manager.is_error()) return ALUMINOS_BROWSER_ENTRY_ENGINE;
     Core::EventLoopManager::install(*manager.value());
