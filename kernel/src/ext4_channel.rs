@@ -14,6 +14,12 @@ impl<'a> Mask<'a> { pub(super) fn new(host: &'a BootstrapHost) -> Self { Self(ho
 impl Drop for Mask<'_> { fn drop(&mut self) { self.0.restore_interrupts(self.1.take().unwrap()); } }
 
 
+// Called only inside the channel allocator mask; validation precedes allocation.
+fn entry_name(name: &str) -> Result<String, Error> {
+    if name.is_empty() || name.len()>255 || matches!(name,"."|"..") || name.as_bytes().iter().any(|&b| b==0 || b==b'/') { return Err(Error::Unsupported) }
+    let mut owned=String::new();owned.try_reserve_exact(name.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;owned.push_str(name);Ok(owned)
+}
+
 #[derive(Clone, Copy)]
 enum Lease { Reserved, Live(FileId), Closing(FileId), Submitted(FileId, Ticket) }
 struct Retirement { slots: [Option<Lease>; 64], error: Option<Error> }
@@ -22,6 +28,51 @@ struct Retirement { slots: [Option<Lease>; 64], error: Option<Error> }
 /// A channel and its running owner must outlive every file.
 pub struct File<'c, 'h> { channel: &'c Channel<'h>, thread: &'c dyn Thread, slot: usize, id: FileId }
 impl<'c, 'h> File<'c, 'h> {
+    pub fn create(&self, name: &str, options: aluminos_ext4::CreateOptions) -> Result<u32, Error> {
+        let request = { let _mask = Mask::new(self.channel.host); Request::Create { directory: self.id, name: entry_name(name)?, options } };
+        let result = self.channel.call(self.thread, request);
+        let _mask = Mask::new(self.channel.host);
+        match result? { SessionEvent::Created { directory, inode } if directory == self.id => Ok(inode), _ => Err(Error::Corrupt) }
+    }
+    pub fn symlink(&self, name: &str, target: &[u8], options: aluminos_ext4::CreateOptions) -> Result<u32, Error> {
+        if target.is_empty() || target.len() > 4095 || target.contains(&0) { return Err(Error::Unsupported) }
+        let request = { let _mask = Mask::new(self.channel.host); let name = entry_name(name)?;
+            let mut bytes = Vec::new(); bytes.try_reserve_exact(target.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?; bytes.extend_from_slice(target);
+            Request::Symlink { directory: self.id, name, target: bytes, options } };
+        let result = self.channel.call(self.thread, request);
+        let _mask = Mask::new(self.channel.host);
+        match result? { SessionEvent::Created { directory, inode } if directory == self.id => Ok(inode), _ => Err(Error::Corrupt) }
+    }
+    pub fn readlink(&self, name: &str, output: &mut [u8]) -> Result<usize, Error> {
+        let request = { let _mask = Mask::new(self.channel.host); Request::ReadLink { directory: self.id, name: entry_name(name)? } };
+        let result = self.channel.call(self.thread, request);
+        let _mask = Mask::new(self.channel.host);
+        match result? { SessionEvent::ReadLink(bytes) => { let length=bytes.len().min(output.len()); output[..length].copy_from_slice(&bytes[..length]); Ok(length) }, _ => Err(Error::Corrupt) }
+    }
+    pub fn remove(&self, name: &str, directory_entry: bool, seconds: u64, nanos: u32) -> Result<(), Error> {
+        let request = { let _mask = Mask::new(self.channel.host); Request::Remove { directory: self.id, name: entry_name(name)?, directory_entry, seconds, nanos } };
+        let result = self.channel.call(self.thread, request);
+        let _mask = Mask::new(self.channel.host);
+        match result? { SessionEvent::Unlinked { directory } if directory == self.id => Ok(()), _ => Err(Error::Corrupt) }
+    }
+    pub fn rename_noreplace(&self, old: &str, destination: &Self, new: &str, seconds: u64, nanos: u32) -> Result<(), Error> {
+        self.transfer_name(old,destination,new,seconds,nanos,false)
+    }
+    pub fn link(&self, old: &str, destination: &Self, new: &str, seconds: u64, nanos: u32) -> Result<(), Error> {
+        self.transfer_name(old,destination,new,seconds,nanos,true)
+    }
+    fn transfer_name(&self, old: &str, destination: &Self, new: &str, seconds: u64, nanos: u32, link: bool) -> Result<(), Error> {
+        // A file ID is scoped to its owning volume. Never dispatch a foreign
+        // destination through this owner's queue, even if numeric IDs coincide.
+        if !core::ptr::eq(self.channel,destination.channel) { return Err(Error::Unsupported) }
+        let request = { let _mask = Mask::new(self.channel.host); let old=entry_name(old)?; let new=entry_name(new)?;
+            if link { Request::Link { source:self.id, old, destination:destination.id, new, seconds, nanos } }
+            else { Request::RenameNoReplace { source:self.id, old, destination:destination.id, new, seconds, nanos } } };
+        let result = self.channel.call(self.thread, request);
+        let _mask = Mask::new(self.channel.host);
+        match (link,result?) { (true,SessionEvent::Linked{directory}) if directory==destination.id => Ok(()),
+            (false,SessionEvent::Renamed{directory}) if directory==self.id => Ok(()), _=>Err(Error::Corrupt) }
+    }
     pub fn open_relative_options(&self, path: &str, directory: bool, follow: bool) -> Result<File<'c, 'h>, Error> { self.channel.own_open(self.thread, || self.channel.open_relative_options(self.thread, self.id, path, directory, follow)) }
     pub fn open_relative(&self, path: &str, directory: bool) -> Result<File<'c, 'h>, Error> { self.channel.open_owned_relative(self.thread, self.id, path, directory) }
     pub fn snapshot_directory(&self) -> Result<DirectorySnapshot<'h>, Error> {

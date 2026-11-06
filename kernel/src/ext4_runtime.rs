@@ -162,6 +162,8 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapH
                     append.truncate(4096, now).map_err(|error| match error { aluminos_native_services::Error::Unsupported => "append restore unsupported", _ => "append restore" })?;
                     append.sync(false).map_err(|_| "append restore sync")?;
                     if append.metadata().map_err(|_| "append restore metadata")?.length != 4096 { return Err("append restore size") }
+                    drop(append);
+                    qualify_namespace(channel, thread, now)?;
                     Ok(())
                 })();
                 if let Err(error) = result { failure.set(Some(error)); }
@@ -190,4 +192,39 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapH
     let (waits, wakes) = channel.wait_counts();
     if operations.get() != 32 || waits == 0 || wakes == 0 || !channel.idle() || channel.retirement_status() != (0, None) { return Err("ext4 task evidence") }
     worker.into_inner().unwrap().into_owner().map_err(|_| "ext4 task owner retained")
+}
+
+fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thread, now: aluminos_native_services::Timestamp) -> Result<(), &'static str> {
+    use aluminos_native_services::{Access,Permissions,WritePosition,Error};
+    let grants=Permissions{read:true,write:true,execute:true};
+    let directory=crate::ext4_native::File::adopt(channel.open_owned(thread,"/native",true).map_err(|_|"namespace parent open")?,1,Access::Read,grants).map_err(|_|"namespace parent adopt")?;
+    let denied=crate::ext4_native::File::adopt(channel.open_owned(thread,"/native",true).map_err(|_|"namespace denied open")?,1,Access::Read,Permissions{write:false,..grants}).map_err(|_|"namespace denied adopt")?;
+    let mut options=aluminos_ext4::CreateOptions{mode:0x41ed,uid:1000,gid:1000,generation:100,seconds:now.seconds as u64,nanoseconds:now.nanos};
+    if !matches!(denied.create("denied",options),Err(Error::Denied)){return Err("namespace write authority")}
+    drop(denied);
+    if !matches!(directory.create("../outside",options),Err(Error::Unsupported)){return Err("namespace name boundary")}
+    directory.create("work",options).map_err(|_|"native mkdir")?;
+    let work=crate::ext4_native::File::adopt(channel.open_owned(thread,"/native/work",true).map_err(|_|"native work open")?,1,Access::Read,grants).map_err(|_|"native work adopt")?;
+    options.mode=0x81a4;options.generation=101;
+    let inode=work.create("created",options).map_err(|_|"native create")?;
+    let file=crate::ext4_native::File::adopt(channel.open_owned(thread,"/native/work/created",false).map_err(|_|"native created open")?,1,Access::ReadWrite,grants).map_err(|_|"native created adopt")?;
+    file.write(WritePosition::Append,b"retained",now).map_err(|_|"native created write")?;
+    work.link("created",&directory,"alias",now).map_err(|_|"native hardlink")?;
+    if !matches!(work.rename_noreplace("created",&directory,"alias",now),Err(Error::AlreadyExists)){return Err("native rename collision")}
+    work.rename_noreplace("created",&directory,"moved",now).map_err(|_|"native move")?;
+    options.generation=102;directory.symlink("jump",b"moved",options).map_err(|_|"native symlink")?;
+    let mut target=[0xee;8];if directory.readlink("jump",&mut target).map_err(|_|"native readlink")?!=5||&target[..5]!=b"moved"||target[5..]!=[0xee;3]{return Err("native readlink bytes")}
+    let mut short=[0;2];if directory.readlink("jump",&mut short).map_err(|_|"native short readlink")?!=2||&short!=b"mo"{return Err("native readlink truncation")}
+    let stat=file.metadata().map_err(|_|"native created stat")?;if stat.object!=u64::from(inode)||stat.links!=2{return Err("native hardlink identity")}
+    directory.remove("moved",false,now).map_err(|_|"native moved unlink")?;
+    directory.remove("alias",false,now).map_err(|_|"native alias unlink")?;
+    let mut bytes=[0;8];if file.read_at(0,&mut bytes).map_err(|_|"native orphan read")?!=8||&bytes!=b"retained"||file.metadata().map_err(|_|"native orphan stat")?.links!=0{return Err("native retained inode")}
+    file.sync(false).map_err(|_|"native orphan sync")?;drop(file);
+    directory.remove("jump",false,now).map_err(|_|"native symlink unlink")?;
+    drop(work);
+    // Close the now-unlinked file and empty child directory before rmdir.
+    while !channel.idle(){thread.yield_now();}
+    directory.remove("work",true,now).map_err(|_|"native rmdir")?;
+    directory.sync(false).map_err(|_|"native parent sync")?;
+    Ok(())
 }

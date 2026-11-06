@@ -27,6 +27,33 @@ impl<'c, 'h> File<'c, 'h> {
         if access.readable() && !permissions.read || access.writable() && !permissions.write { return Err(Error::Denied) }
         Ok(Self { inner, storage, access, permissions })
     }
+    fn directory_authority(&self, write: bool) -> native::Result<()> {
+        if !self.permissions.execute || write && !self.permissions.write { return Err(Error::Denied) }
+        if self.metadata()?.kind != FileKind::Directory { return Err(Error::NotDirectory) }
+        Ok(())
+    }
+    /// Creation identity/generation is supplied by the trusted mount authority.
+    pub fn create(&self, name: &str, options: aluminos_ext4::CreateOptions) -> native::Result<u32> {
+        self.directory_authority(true)?; self.inner.create(name,options).map_err(error)
+    }
+    pub fn symlink(&self, name: &str, target: &[u8], options: aluminos_ext4::CreateOptions) -> native::Result<u32> {
+        self.directory_authority(true)?; self.inner.symlink(name,target,options).map_err(error)
+    }
+    pub fn readlink(&self, name: &str, output: &mut [u8]) -> native::Result<usize> {
+        self.directory_authority(false)?; self.inner.readlink(name,output).map_err(error)
+    }
+    pub fn remove(&self, name: &str, directory: bool, now: Timestamp) -> native::Result<()> {
+        self.directory_authority(true)?; let (seconds,nanos)=mutation_time(now)?;
+        self.inner.remove(name,directory,seconds,nanos).map_err(error)
+    }
+    pub fn rename_noreplace(&self, old: &str, destination: &Self, new: &str, now: Timestamp) -> native::Result<()> {
+        self.directory_authority(true)?; destination.directory_authority(true)?; let (seconds,nanos)=mutation_time(now)?;
+        self.inner.rename_noreplace(old,&destination.inner,new,seconds,nanos).map_err(error)
+    }
+    pub fn link(&self, old: &str, destination: &Self, new: &str, now: Timestamp) -> native::Result<()> {
+        self.directory_authority(false)?; destination.directory_authority(true)?; let (seconds,nanos)=mutation_time(now)?;
+        self.inner.link(old,&destination.inner,new,seconds,nanos).map_err(error)
+    }
     pub fn metadata(&self) -> native::Result<Metadata> { metadata(self.inner.metadata().map_err(error)?, self.storage, self.permissions) }
     pub fn snapshot_directory(&self) -> native::Result<Directory<'h>> {
         if !self.access.readable() { return Err(Error::Denied) }
@@ -64,6 +91,10 @@ impl<'c, 'h> File<'c, 'h> {
         self.inner.truncate(size, now.seconds as u64, now.nanos).map_err(error)
     }
     pub fn sync(&self, data_only: bool) -> native::Result<()> { self.inner.sync(data_only).map_err(error) }
+}
+fn mutation_time(now: Timestamp) -> native::Result<(u64,u32)> {
+    if now.seconds<0 || now.nanos>=1_000_000_000 { return Err(Error::Invalid) }
+    Ok((now.seconds as u64,now.nanos))
 }
 fn error(source: aluminos_ext4::Error) -> Error {
     use aluminos_ext4::Error as Ext4;
