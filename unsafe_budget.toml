@@ -759,3 +759,6 @@ version = 1
 "drivers/hda/tests/codec.rs" = 0
 
 "drivers/display/src/edid_audio.rs" = 0
+
+"drivers/hda/src/pcm.rs" = 0
+"drivers/hda/tests/pcm.rs" = 0

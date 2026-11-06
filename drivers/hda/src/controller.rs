@@ -1,4 +1,4 @@
-//! Bounded HDA control-plane initialization. PCM streams are a separate owner.
+//! Bounded HDA control and PCM DMA lifecycle with retained transport ownership.
 use crate::{Command, Commands, Event, Responses};
 use core::mem::ManuallyDrop;
 
@@ -36,11 +36,13 @@ pub struct Controller<T:Transport> {
     responses:Responses,
     codecs:u16,
     healthy:bool,
+    output:Option<u16>,
+    clock:Option<crate::pcm::LinkClock>,
 }
 impl<T:Transport> Controller<T> {
     pub fn start(io:T)->Result<Self,(Self,Fault)> {
         let mut owner=Self {io:ManuallyDrop::new(io),commands:Commands::after_reset(2).unwrap(),
-            responses:Responses::after_reset(2).unwrap(),codecs:0,healthy:false};
+            responses:Responses::after_reset(2).unwrap(),codecs:0,healthy:false,output:None,clock:None};
         match owner.initialize() {
             Ok(())=>{owner.healthy=true;Ok(owner)},
             Err(error)=>Err((owner,error)),
@@ -140,11 +142,26 @@ impl<T:Transport> Controller<T> {
             self.io.wait();
         }
     }
-    /// Return genuine hardware owners only after both command DMA engines stop.
+    /// Stop the PCM engine before allowing its descriptor/sample memory to return.
+    pub fn stop_output(&mut self)->Result<(),Fault>{
+        self.clock=None;
+        if let Some(base)=self.output {
+            self.write(base,Width::U8,0)?;
+            self.wait_bits(base,Width::U8,2,0)?;
+            // Reset flushes the FIFO and invalidates cached descriptors.
+            self.write(base,Width::U8,1)?;
+            self.wait_bits(base,Width::U8,1,1)?;
+            self.write(base,Width::U8,0)?;
+            self.wait_bits(base,Width::U8,1,0)?;
+            self.output=None;
+        }
+        Ok(())
+    }
+    /// Return genuine hardware owners only after PCM and command DMA stop.
     /// On failure this owner stays quarantined and may be retried or retained.
     pub fn stop(mut self)->Result<T,(Self,Fault)>{
         self.healthy=false;
-        match self.stop_rings(){Ok(())=>Ok(ManuallyDrop::into_inner(self.io)),Err(e)=>Err((self,e))}
+        match self.stop_output().and_then(|()|self.stop_rings()){Ok(())=>Ok(ManuallyDrop::into_inner(self.io)),Err(e)=>Err((self,e))}
     }
 }
 fn ring_size(capabilities:u32)->Result<(u16,u32),Fault>{
@@ -152,4 +169,58 @@ fn ring_size(capabilities:u32)->Result<(u16,u32),Fault>{
         if capabilities&(1<<bit)!=0{return Ok((entries,selection));}
     }
     Err(Fault::Unsupported)
+}
+
+impl<T:crate::pcm::PlaybackTransport> Controller<T> {
+    /// Start the first dedicated output engine; its index comes from GCAP, not PCI ID.
+    /// Codec routing must already select the same nonzero stream tag and PCM format.
+    pub fn start_output(&mut self,tag:u8)->Result<(),Fault>{
+        if !self.healthy{return Err(Fault::Failed);}
+        if self.output.is_some(){return Err(Fault::Protocol(crate::Error::Busy));}
+        if !(1..=15).contains(&tag){return Err(Fault::Unsupported);}
+        let caps=self.read(0,Width::U16)?;
+        if (caps>>12)&15==0{return Err(Fault::Unsupported);}
+        let layout=self.io.playback_layout();layout.validate(caps&1!=0)?;
+        for (start,len) in [(layout.bdl,u64::from(layout.periods)*16),(layout.samples,u64::from(layout.bytes()?))] {
+            for (ring,size) in [(self.io.corb_address(),1024),(self.io.rirb_address(),2048)] {
+                if start<ring+size && ring<start+len{return Err(Fault::Address);}
+            }
+        }
+        let base=0x80+0x20*((caps>>8)&15) as u16;
+        // Retain stop responsibility before the first possible hardware mutation.
+        self.output=Some(base);
+        let result=self.configure_output(base,tag,layout);
+        if result.is_err(){self.healthy=false;self.clock=None;}
+        result
+    }
+    fn configure_output(&mut self,base:u16,tag:u8,layout:crate::pcm::Layout)->Result<(),Fault>{
+        self.write(base,Width::U8,0)?;self.wait_bits(base,Width::U8,2,0)?;
+        self.write(base,Width::U8,1)?;self.wait_bits(base,Width::U8,1,1)?;
+        self.write(base,Width::U8,0)?;self.wait_bits(base,Width::U8,1,0)?;
+        self.write(base+2,Width::U8,u32::from(tag)<<4)?;
+        self.write(base+3,Width::U8,0x1c)?;
+        self.write(base+8,Width::U32,layout.bytes()?)?;
+        self.write(base+12,Width::U16,u32::from(layout.periods-1))?;
+        self.write(base+18,Width::U16,u32::from(crate::pcm::Format::WIRE))?;
+        let fifo=self.read(base+16,Width::U16)?;
+        crate::pcm::LinkClock::after_reset(layout.bytes()?,fifo,self.io.now_ns())?;
+        for index in 0..layout.periods {self.io.write_descriptor(index,layout.descriptor(index)?)?;}
+        self.write(base+24,Width::U32,layout.bdl as u32)?;
+        self.write(base+28,Width::U32,(layout.bdl>>32) as u32)?;
+        self.io.publish();
+        self.clock=Some(crate::pcm::LinkClock::after_reset(layout.bytes()?,fifo,self.io.now_ns())?);
+        self.write(base,Width::U8,2)?;
+        self.wait_bits(base,Width::U8,2,2)
+    }
+    pub fn output_position(&mut self)->Result<crate::pcm::Position,Fault>{
+        if !self.healthy{return Err(Fault::Failed);}
+        let result=(||{
+            let base=self.output.ok_or(Fault::Failed)?;
+            if self.read(base+3,Width::U8)?&0x18!=0 || self.read(base,Width::U8)?&2==0{return Err(Fault::Io);}
+            let position=self.read(base+4,Width::U32)?;
+            let now=self.io.now_ns();
+            self.clock.as_mut().ok_or(Fault::Failed)?.observe(position,now)
+        })();
+        if result.is_err(){self.healthy=false;self.clock=None;}result
+    }
 }

@@ -5,6 +5,7 @@
 //! The caller retains ring memory and the device until a completed hardware stop.
 pub mod controller;
 pub mod codec;
+pub mod pcm;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { Address, Verb, RingSize, Pointer, Busy, Response, Failed }

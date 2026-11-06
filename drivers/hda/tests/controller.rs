@@ -2,24 +2,30 @@ use aluminos_hda::{Command, controller::{Controller, Fault, Transport, Width}};
 use std::{cell::{Cell,RefCell},rc::Rc};
 
 #[derive(Default)]
-struct Observe { dropped:Cell<bool>, no_reply:Cell<bool>, stuck:Cell<bool>, writes:RefCell<Vec<u16>> }
+struct Observe { dropped:Cell<bool>, no_reply:Cell<bool>, stuck:Cell<bool>, writes:RefCell<Vec<u16>>, stream_stuck:Cell<bool>, stream_fault:Cell<bool> }
 struct Io {
-    state:Rc<Observe>, registers:[u32;128], corb:[u32;256], rirb:[(u32,u32);256],
-    self_clearing:bool, now:u64, published:bool, acquired:bool, corb_address:u64,
+    state:Rc<Observe>, registers:[u32;1024], corb:[u32;256], rirb:[(u32,u32);256],
+    self_clearing:bool, now:u64, published:bool, acquired:bool, corb_address:u64, pcm_address:u64,
 }
 impl Io {
     fn new(state:Rc<Observe>)->Self {
-        let mut registers=[0;128];registers[0]=1;registers[3]=1;
+        let mut registers=[0;1024];registers[0]=1;registers[3]=1;
         registers[0x0e]=5;registers[0x4e]=0x70;registers[0x5e]=0x70;
-        Self{state,registers,corb:[0;256],rirb:[(0,0);256],self_clearing:false,now:0,published:false,acquired:false,corb_address:0x1000}
+        Self{state,registers,corb:[0;256],rirb:[(0,0);256],self_clearing:false,now:0,published:false,acquired:false,corb_address:0x1000,pcm_address:0x4000}
     }
 }
 impl Drop for Io {fn drop(&mut self){self.state.dropped.set(true);}}
 impl Transport for Io {
-    fn read(&mut self,r:u16,_:Width)->Result<u32,Fault>{Ok(self.registers[r as usize])}
+    fn read(&mut self,r:u16,_:Width)->Result<u32,Fault>{
+        if r>=0x80 && r%32==3 && self.state.stream_fault.get(){return Ok(0x18);}
+        Ok(self.registers[r as usize])
+    }
     fn write(&mut self,r:u16,w:Width,v:u32)->Result<(),Fault>{
         assert!(match w {Width::U8=>v<=255,Width::U16=>v<=65535,Width::U32=>true});
         self.state.writes.borrow_mut().push(r);
+        if r>=0x80 && r%32==0 && v==0 && self.state.stream_stuck.get(){return Ok(());}
+        if r>=0x80 && r%32==3 {self.registers[r as usize]&=!v;return Ok(());}
+        if r>=0x80 && r%32==0 && v==2 {assert!(self.published);}
         if matches!(r,0x4c|0x5c) && v==0 && self.state.stuck.get(){return Ok(());}
         if matches!(r,0x4d|0x5d) {self.registers[r as usize]&=!v;return Ok(());}
         self.registers[r as usize]=if r==0x58 || (r==0x4a && self.self_clearing){0}else{v};
@@ -108,4 +114,58 @@ fn self_clearing_corb_reset_does_not_require_a_latched_reset_bit() {
     let mut c=started(io);
     assert_eq!(c.execute(Command::parameter(0,0,0).unwrap()),Ok(0x10de009f));
     assert!(c.stop().is_ok());
+}
+
+impl aluminos_hda::pcm::PlaybackTransport for Io {
+    fn playback_layout(&self)->aluminos_hda::pcm::Layout{
+        aluminos_hda::pcm::Layout{bdl:0x3000,samples:self.pcm_address,period_bytes:4096,periods:4}
+    }
+    fn write_descriptor(&mut self,index:u16,bytes:[u8;16])->Result<(),Fault>{
+        assert_eq!(self.registers[0xc0]&2,0);
+        assert_eq!(u64::from_le_bytes(bytes[..8].try_into().unwrap()),0x4000+u64::from(index)*4096);
+        assert_eq!(&bytes[8..],[0,16,0,0,1,0,0,0]);
+        self.published=false;Ok(())
+    }
+}
+fn playback(state:Rc<Observe>)->Controller<Io>{
+    let mut io=Io::new(state);io.registers[0]=0x1201; // one output after two input streams
+    io.registers[0xd0]=256;
+    started(io)
+}
+#[test]
+fn output_uses_discovered_engine_and_stops_before_returning_dma() {
+    let state=Rc::new(Observe::default());let mut c=playback(state.clone());
+    assert!(c.start_output(3).is_ok());
+    assert_eq!(c.start_output(4),Err(Fault::Protocol(aluminos_hda::Error::Busy)));
+    assert_eq!(c.output_position().unwrap().frames,0);
+    let io=match c.stop(){Ok(io)=>io,Err((_,e))=>panic!("stop {e:?}")};
+    assert_eq!(io.registers[0xc2],0x30);assert_eq!(io.registers[0xc8],16384);
+    assert_eq!(io.registers[0xcc],3);assert_eq!(io.registers[0xd2],0x11);
+    assert_eq!(io.registers[0xd8],0x3000);assert_eq!(io.registers[0xc0],0);
+    let writes=state.writes.borrow();let stop=writes.iter().rposition(|&r|r==0xc0).unwrap();
+    let rings=writes.iter().rposition(|&r|r==0x4c).unwrap();assert!(stop<rings);
+}
+#[test]
+fn stuck_pcm_quarantines_all_dma_even_when_command_rings_could_stop() {
+    let state=Rc::new(Observe::default());let mut c=playback(state.clone());
+    c.start_output(1).unwrap();state.stream_stuck.set(true);
+    assert!(matches!(c.stop(),Err((_,Fault::Timeout(0xc0)))));
+    assert!(!state.dropped.get());
+}
+#[test]
+fn underrun_invalidates_clock_but_keeps_stop_available() {
+    let state=Rc::new(Observe::default());let mut c=playback(state.clone());
+    c.start_output(1).unwrap();state.stream_fault.set(true);
+    assert_eq!(c.output_position(),Err(Fault::Io));
+    assert_eq!(c.output_position(),Err(Fault::Failed));
+    assert!(c.stop().is_ok());
+}
+
+#[test]
+fn playback_cannot_alias_live_command_dma() {
+    let state=Rc::new(Observe::default());let mut io=Io::new(state.clone());
+    io.registers[0]=0x1201;io.pcm_address=0x1000;
+    let mut c=started(io);state.writes.borrow_mut().clear();
+    assert_eq!(c.start_output(1),Err(Fault::Address));
+    assert!(state.writes.borrow().is_empty());assert!(c.stop().is_ok());
 }

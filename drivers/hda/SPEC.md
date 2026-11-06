@@ -1,4 +1,4 @@
-# HDA command ownership
+# HDA DMA ownership
 
 Original MIT implementation from Intel High Definition Audio Specification 1.0a,
 sections 3.6–3.7, 4.4 and 7.3:
@@ -18,13 +18,16 @@ starts the largest supported CORB/RIRB rings. The authenticated NVIDIA adapter
 selects a self-clearing CORBRP reset; other adapters retain the explicit
 assert/clear handshake. Both paths require the final pointer readback to be zero. The transport supplies checked
 register access, DMA barriers and a monotonic clock. Ownership is returned only
-after both command DMA engines stop; failure or accidental drop quarantines it.
+after command DMA and any configured PCM engine stop; failure or accidental drop quarantines it.
 The native adapter claims the GPU’s audio sibling through the retained PCI
 bridge, resets HDA before sizing resources and enables DMA only after installing
 fresh rings. Codec enumeration discovers audio groups, converter formats, pin
 capabilities and short/long connection lists with range expansion. Display/ELD routing is matched by exact HDA byte readback of the monitor-derived
-ELD, including the display owner’s port identity. Playback DMA remains to be
-implemented; command transport and topology verification do not establish audible output.
+ELD, including the display owner’s port identity. The PCM core configures a GCAP-discovered output stream and immutable cyclic BDL
+for stereo signed 16-bit/48 kHz. It retains all DMA owners until RUN clears and
+stream reset completes. Link-position accounting extends LPIB across wraparound,
+rejects ambiguous missed laps and never counts FIFO prefetch as played samples.
+Native PCM allocation/routing and audible output are not yet integrated.
 
 Run `cargo test -p aluminos-hda` on Mind/Spark. Tests cover both verb formats,
 one-request admission, independent unsolicited events, failure isolation and
