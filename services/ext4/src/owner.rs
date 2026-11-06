@@ -19,6 +19,7 @@ pub enum Request {
     OpenRelative { parent: FileId, path: String, directory: bool },
     Metadata(FileId),
     PathMetadata { path: String, follow: bool },
+    RelativeMetadata { parent: FileId, path: String, follow: bool },
     Read { file: FileId, offset: u64, length: usize },
     ReadDirectory { file: FileId, cursor: Option<DirectoryCursor> },
     ReadLink { directory: FileId, name: String },
@@ -40,7 +41,7 @@ impl Request {
         let string = |s: &String, max| if s.len() <= max { Ok(s.capacity()) } else { Err(Error::Unsupported) };
         let pair = |a: &String, b: &String| string(a,255)?.checked_add(string(b,255)?).ok_or(Error::Io(aluminos_block::Error::Resources));
         let amount = match self {
-            Self::Open{path,..}|Self::OpenRelative{path,..}|Self::PathMetadata{path,..} => string(path,4096)?,
+            Self::Open{path,..}|Self::OpenRelative{path,..}|Self::PathMetadata{path,..}|Self::RelativeMetadata{path,..} => string(path,4096)?,
             Self::Read{length,..} => { if *length>65536{return Err(Error::Unsupported)} *length },
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
             Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
@@ -127,6 +128,7 @@ impl<D:BlockDevice> Owner<D> {
             Request::OpenRelative{parent,path,directory}=>s.open_relative(parent,&path,directory)?,
             Request::Metadata(id)=>return s.metadata(id).map(|m|Some(SessionEvent::Metadata(m))),
             Request::PathMetadata{path,follow}=>s.path_metadata(&path,follow)?,
+            Request::RelativeMetadata{parent,path,follow}=>s.relative_metadata(parent,&path,follow)?,
             Request::Read{file,offset,length}=>s.read_at(file,offset,length)?,
             Request::ReadDirectory{file,cursor}=>s.read_directory(file,cursor)?,
             Request::ReadLink{directory,name}=>s.readlink(directory,&name)?,

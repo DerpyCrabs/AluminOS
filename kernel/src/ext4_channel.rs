@@ -25,6 +25,7 @@ impl<'c, 'h> File<'c, 'h> {
     pub fn open_relative(&self, path: &str, directory: bool) -> Result<File<'c, 'h>, Error> { self.channel.open_owned_relative(self.thread, self.id, path, directory) }
     pub fn read_directory(&self, cursor: Option<DirectoryCursor>) -> Result<DirectoryPage<'h>, Error> { self.channel.read_directory(self.thread, self.id, cursor) }
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize, Error> { self.channel.read_at(self.thread, self.id, offset, output) }
+    pub fn relative_metadata(&self, path: &str, follow: bool) -> Result<Metadata, Error> { self.channel.relative_metadata(self.thread, self.id, path, follow) }
     pub fn metadata(&self) -> Result<Metadata, Error> { self.channel.metadata(self.thread, self.id) }
     pub fn sync(&self, data_only: bool) -> Result<(), Error> { self.channel.sync(self.thread, self.id, data_only) }
     pub fn overwrite(&self, offset: u64, input: &[u8], seconds: u64, nanos: u32) -> Result<usize, Error> { self.channel.overwrite(self.thread, self.id, offset, input, seconds, nanos) }
@@ -198,6 +199,15 @@ impl<'a> Channel<'a> {
     }
     pub fn metadata(&self, thread: &dyn Thread, file: FileId) -> Result<Metadata, Error> {
         let result = self.call(thread, Request::Metadata(file));
+        let _mask = Mask::new(self.host);
+        match result? { SessionEvent::Metadata(metadata) => Ok(metadata), _ => Err(Error::Corrupt) }
+    }
+    pub fn relative_metadata(&self, thread: &dyn Thread, parent: FileId, path: &str, follow: bool) -> Result<Metadata, Error> {
+        if path.len() > 4096 { return Err(Error::Unsupported) }
+        let path = { let _mask = Mask::new(self.host); let mut owned = String::new();
+            owned.try_reserve_exact(path.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
+            owned.push_str(path); owned };
+        let result = self.call(thread, Request::RelativeMetadata { parent, path, follow });
         let _mask = Mask::new(self.host);
         match result? { SessionEvent::Metadata(metadata) => Ok(metadata), _ => Err(Error::Corrupt) }
     }

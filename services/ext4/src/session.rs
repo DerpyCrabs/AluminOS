@@ -260,6 +260,15 @@ impl<D:BlockDevice> ReadSession<D> {
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
         self.state=State::Stat(super::resolve::Resolve::start(device,ranges,path,false,self.journal.as_ref())?.for_metadata(follow));Ok(())
     }
+    /// Stat/lstat relative to a retained directory inode; no open slot is used.
+    pub fn relative_metadata(&mut self,parent:FileId,path:&str,follow:bool)->Result<(),Error>{
+        if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
+        if self.kind(parent)?!=FileKind::Directory{return Err(Error::Unsupported)}
+        let number=self.files[self.index(parent)?].file.as_ref().ok_or(Error::State)?.inode.number;
+        let path=crate::path::prepare_relative(path)?;
+        let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
+        self.state=State::Stat(super::resolve::Resolve::start_at(device,ranges,number,path,false,self.journal.as_ref())?.for_metadata(follow));Ok(())
+    }
     pub fn open_path(&mut self,path:&str)->Result<(),Error> {self.open_path_kind(path,false)}
     /// Open a directory capability for namespace operations and synchronization.
     /// Raw directory blocks are not exposed through the regular-file read API.
