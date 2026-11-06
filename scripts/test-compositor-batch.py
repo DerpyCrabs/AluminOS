@@ -165,3 +165,36 @@ fn main(){
 src=out/'tick.rs';src.write_text(tick_fixture)
 subprocess.run(['rustc','--edition=2024','--cfg','feature="test-browser-shell"',str(src),'-o',str(out/'tick')],check=True)
 subprocess.run([str(out/'tick')],check=True,cwd=out)
+
+# GPU ownership replaces State.display with geometry-only metadata. Execute the
+# real source snapshot and lookup to ensure that move cannot lose its MSI wake.
+start=source.index('    pub(crate) fn display_wake_source(')
+wake_method=source[start:source.index('    #[cfg(feature="test-browser-shell")]',start)]
+snapshot=next(line.strip() for line in source.splitlines() if line.strip().startswith('let display_irq='))
+wake_fixture=r'''
+mod aluminos_platform {pub type IrqSource=u64;}
+mod aluminos_display {pub trait Display {fn wake_source(&self)->Option<(usize,u64)>;}}
+struct Device(Option<(usize,u64)>);
+impl aluminos_display::Display for Device {fn wake_source(&self)->Option<(usize,u64)>{self.0}}
+struct Inputs {gpu:Option<Box<Device>>}
+struct Hooks {fatal:fn()->!}
+struct Owner {display_irq:Option<(usize,u64)>}
+impl Owner {
+'''+wake_method+r'''
+}
+fn main() {
+ for expected in [None,Some((0,47)),Some((3,91))] {
+  let mut inputs=Inputs{gpu:Some(Box::new(Device(expected)))};
+  let hooks=Hooks{fatal:||panic!("missing GPU")};
+'''+snapshot+r'''
+  let device=inputs.gpu.take().unwrap();
+  let owner=Owner{display_irq};
+  assert_eq!(owner.display_wake_source(),expected);
+  assert!(inputs.gpu.is_none());
+  drop(device);
+ }
+}
+'''
+src=out/'display-wake.rs';src.write_text(wake_fixture)
+subprocess.run(['rustc','--edition=2024','--cfg','feature="test-browser-mesa"',str(src),'-o',str(out/'display-wake')],check=True)
+subprocess.run([str(out/'display-wake')],check=True,cwd=out)

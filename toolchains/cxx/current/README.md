@@ -188,6 +188,18 @@ GPU progress prevents an unnecessary fallback sleep. Output retirement checks
 all pending outputs once in round-robin order, so a slow output cannot hide a
 ready one. No-ready-work polling remains bounded; the fallback interval is unchanged.
 
+The GPU owner snapshots the retained device's display IRQ source before moving
+it out of browser State. Geometry-only display metadata has no wake source;
+consulting that placeholder lost display-completion notifications. The SMP
+service now wakes the compositor using the retained source without borrowing
+GPU state. GR completion still uses bounded polling.
+`mind/run.MgRRY8ip` passed both animation and GPU shutdown cycles: 1189/1144
+output presentations in approximately ten seconds, compared with 1176/1104 in
+`mind/run.0GLOTzvh`. Hardware notifier deltas included 6/48 double-period gaps
+(previously 20/93); longer gaps and run-to-run variability remain. These short
+runs do not establish sustained 120 FPS. Regression coverage is in
+`scripts/test-compositor-batch.py` and `scripts/test-nvidia-copy-irq.py`.
+
 `mind/run.EJjUw9eh` verified two animation/shutdown cycles on HDMI 1280x720@120.
 The engine selected 120000 millihertz. Median rAF intervals were about 8.33 ms,
 GPU page-image readiness 8.48/8.52 ms and output retirement 8.39/8.37 ms.

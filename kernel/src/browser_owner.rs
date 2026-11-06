@@ -50,6 +50,8 @@ pub struct BrowserOwner {
     hooks: Hooks,
     state: spin::Mutex<State>,
     #[cfg(feature="test-browser-mesa")] gpu:core::cell::UnsafeCell<crate::browser_gpu::Backend>,
+    // Snapshot before moving the device to its exclusive compositor owner.
+    #[cfg(feature="test-browser-mesa")] display_irq:Option<(usize,aluminos_platform::IrqSource)>,
     // Immutable selected modes: frontend reads do not enter the GPU owner.
     #[cfg(feature="test-browser-mesa")] output_timing:Vec<(u64,u32)>,
     // 0 running, 1 stop requested, 2 resources reclaimed. Only the compositor
@@ -172,6 +174,8 @@ impl BrowserOwner {
             }).collect()
         };
         #[cfg(feature="test-browser-mesa")]
+        let display_irq=aluminos_display::Display::wake_source(inputs.gpu.as_deref().unwrap_or_else(||(hooks.fatal)()));
+        #[cfg(feature="test-browser-mesa")]
         let gpu=crate::browser_gpu::Backend::new(inputs.gpu.take().unwrap_or_else(||(hooks.fatal)()),host);
         let state=State::new(inputs).unwrap_or_else(|_|(hooks.fatal)());
         let result = Self {
@@ -181,6 +185,7 @@ impl BrowserOwner {
             hooks,
             state: spin::Mutex::new(state),
             #[cfg(feature="test-browser-mesa")] gpu:core::cell::UnsafeCell::new(gpu),
+            #[cfg(feature="test-browser-mesa")] display_irq,
             #[cfg(feature="test-browser-mesa")] output_timing,
             #[cfg(feature="test-browser-mesa")] compositor_stop:AtomicU64::new(0),
             surfaces: crate::native_surfaces::Registry::new(),
@@ -327,7 +332,10 @@ impl BrowserOwner {
     }
     #[cfg(feature="test-browser-shell")]
     pub(crate) fn display_wake_source(&self)->Option<(usize,aluminos_platform::IrqSource)> {
-        self.state(|s|s.display.wake_source())
+        #[cfg(feature="test-browser-mesa")]
+        {self.display_irq}
+        #[cfg(not(feature="test-browser-mesa"))]
+        {self.state(|s|s.display.wake_source())}
     }
     #[cfg(feature="test-browser-shell")]
     pub(crate) fn notify_compositor(&self) {
