@@ -3,6 +3,11 @@ fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("../..");
     let work = root.join("target/ext4-port");
     let native = root.join("toolchains/ext4");
+    println!("cargo:rerun-if-changed={}", native.join("prepared.py").display());
+    println!("cargo:rerun-if-changed={}", work.join("prepared.json").display());
+    let verified = Command::new("python3").arg(native.join("prepared.py")).arg(&root).output().expect("ext4 preparation verifier");
+    assert!(verified.status.success(), "{}", String::from_utf8_lossy(&verified.stderr));
+    print!("{}", String::from_utf8(verified.stdout).expect("ext4 dependency paths"));
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let target = env::var("TARGET").unwrap();
     let clang_target = match target.as_str() {
