@@ -130,6 +130,10 @@ def check(root, work, source, invocation):
     leaf_full.write_bytes(b''.join(bytes([65+i%26])*4096 if i%2==0 else bytes(4096) for i in range(680)))
     with (invocation/'leaf-full-write.log').open('w') as log:
         subprocess.run(['debugfs','-w','-R',f'write {leaf_full} /leaf-full',str(image)],stdout=log,stderr=subprocess.STDOUT,check=True)
+    index_full=invocation/'index-full.bin'
+    index_full.write_bytes(b''.join(bytes([65+i%26])*4096 if i%2==0 else bytes(4096) for i in range(2712)))
+    with (invocation/'index-full-write.log').open('w') as log:
+        subprocess.run(['debugfs','-w','-R',f'write {index_full} /index-full',str(image)],stdout=log,stderr=subprocess.STDOUT,check=True)
     with (invocation/'fsck.log').open('w') as log:
         subprocess.run(['e2fsck','-fn',str(image)],stdout=log,stderr=subprocess.STDOUT,check=True)
     # Disk is a disposable host-tools fixture, not a trace needed for acceptance.

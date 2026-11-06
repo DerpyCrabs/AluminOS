@@ -133,12 +133,14 @@ int aluminos_ext4_extent_insert(void *bytes,size_t size,uint32_t parent,
     __builtin_memcpy(bytes,storage.bytes,size);return 0;
 }
 
-/* Move an inline leaf into a newly allocated metadata block. Both outputs
+/* Move an inline root into a newly allocated metadata block. Both outputs
  * remain private to the transaction; the caller must account for that block. */
 int aluminos_ext4_extent_grow_root(void *root,size_t size,void *leaf,size_t length,
                                   uint64_t physical,uint32_t seed,valid_range valid,void *owner) {
     if(!root||!leaf||size!=60||length!=4096||!valid||physical>=(1ULL<<48)||!valid(owner,physical,1))return -EINVAL;
-    uint64_t output[3];int error=aluminos_ext4_extent_step(root,60,0,0,0,0,seed,valid,owner,output);
+    uint16_t depth;__builtin_memcpy(&depth,(const unsigned char *)root+6,2);
+    if(depth>=5)return -EOPNOTSUPP;
+    uint64_t output[3];int error=aluminos_ext4_extent_step(root,60,depth,depth,0,0,seed,valid,owner,output);
     if(error<0)return error;
     union {uint64_t align;unsigned char bytes[60];} r;
     union {uint64_t align;unsigned char bytes[4096];} l;
@@ -146,33 +148,36 @@ int aluminos_ext4_extent_grow_root(void *root,size_t size,void *leaf,size_t leng
     struct ext4_extent_header *h=(void *)r.bytes;
     if(!h->eh_entries)return -EINVAL;
     for(unsigned i=0;i<h->eh_entries;i++) {
-        struct ext4_extent *ex=EXT_FIRST_EXTENT(h)+i;uint64_t start=ext4_ext_pblock(ex);
-        if(physical>=start&&physical<start+ext4_ext_get_actual_len(ex))return -EINVAL;
+        if(depth) {if(physical==ext4_idx_pblock(EXT_FIRST_INDEX(h)+i))return -EINVAL;}
+        else {
+            struct ext4_extent *ex=EXT_FIRST_EXTENT(h)+i;uint64_t start=ext4_ext_pblock(ex);
+            if(physical>=start&&physical<start+ext4_ext_get_actual_len(ex))return -EINVAL;
+        }
     }
-    struct inode inode={0,valid,owner};native_grow_root(&inode,r.bytes,l.bytes,physical,seed);
+    struct inode inode={depth,valid,owner};native_grow_root(&inode,r.bytes,l.bytes,physical,seed);
     __builtin_memcpy(root,r.bytes,60);__builtin_memcpy(leaf,l.bytes,4096);return 0;
 }
 
-/* Right-edge split under an inline index with room. Existing leaves are never
+/* Right-edge split under an index with room. Existing leaves are never
  * rewritten: the new leaf and changed root remain transaction-private. */
 int aluminos_ext4_extent_branch(void *root,size_t size,const void *old_leaf,size_t old_length,
                                 uint64_t old_block,void *leaf,size_t length,uint64_t new_block,
-                                uint32_t seed,uint32_t logical,uint64_t physical,uint32_t count,
+                                uint32_t seed,uint32_t parent_key,uint32_t logical,uint64_t physical,uint32_t count,
                                 valid_range valid,void *owner) {
-    if(!root||!old_leaf||!leaf||size!=60||old_length!=4096||length!=4096||!valid||
+    if(!root||!old_leaf||!leaf||(size!=60&&size!=4096)||old_length!=4096||length!=4096||!valid||
        !count||count>32768||new_block>=(1ULL<<48)||physical>=(1ULL<<48)||
        count>(1ULL<<48)-physical||!valid(owner,new_block,1)||!valid(owner,physical,count)||
        (new_block>=physical&&new_block<physical+count))return -EINVAL;
-    uint64_t output[3];int error=aluminos_ext4_extent_step(root,60,1,1,0,logical,seed,valid,owner,output);
+    uint64_t output[3];int error=aluminos_ext4_extent_step(root,size,size==60?1:2,1,parent_key,logical,seed,valid,owner,output);
     if(error<0)return error;
     if(error!=2||output[0]!=old_block||output[2]!=(1ULL<<32))return -EOPNOTSUPP;
     uint32_t parent=output[1];
     error=aluminos_ext4_extent_step(old_leaf,4096,1,0,parent,logical,seed,valid,owner,output);
     if(error<0)return error;
     if(error!=0)return -EOPNOTSUPP;
-    union {uint64_t align;unsigned char bytes[60];} r;
+    union {uint64_t align;unsigned char bytes[4096];} r;
     union {uint64_t align;unsigned char bytes[4096];} l,old;
-    __builtin_memcpy(r.bytes,root,60);__builtin_memcpy(old.bytes,old_leaf,4096);
+    __builtin_memcpy(r.bytes,root,size);__builtin_memcpy(old.bytes,old_leaf,4096);
     struct ext4_extent_header *h=(void *)r.bytes,*previous=(void *)old.bytes;
     if(h->eh_entries==h->eh_max)return -EOPNOTSUPP;
     if(!previous->eh_entries||previous->eh_entries!=previous->eh_max)return -EINVAL;
@@ -195,6 +200,7 @@ int aluminos_ext4_extent_branch(void *root,size_t size,const void *old_leaf,size
     struct inode index={1,valid,owner};path=(struct ext4_ext_path){.p_hdr=h};ext4_ext_binsearch_idx(&index,&path,logical);
     if(logical==path.p_idx->ei_block)return -EINVAL;
     error=native_insert_index(&index,&path,logical,new_block);if(error)return error;
-    if(!ext4_valid_extent_entries(&index,h,0,&bad,1))return -EINVAL;
-    __builtin_memcpy(root,r.bytes,60);__builtin_memcpy(leaf,l.bytes,4096);return 0;
+    if(!ext4_valid_extent_entries(&index,h,parent_key,&bad,1))return -EINVAL;
+    if(size==4096)native_extent_csum(seed,h);
+    __builtin_memcpy(root,r.bytes,size);__builtin_memcpy(leaf,l.bytes,4096);return 0;
 }

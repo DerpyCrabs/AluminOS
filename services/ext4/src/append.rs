@@ -9,7 +9,7 @@ use super::{ReadHandle,valid,aluminos_ext4_extent_step,aluminos_ext4_extent_limi
 use crate::{Error,Inode,ReservedRanges,OpenJournal,Commit,Committed,status};
 use crate::journal::JournalBlock;
 unsafe extern "C" {
-    fn aluminos_ext4_extent_branch(root:*mut c_void,size:usize,old_leaf:*const c_void,old_length:usize,old_block:u64,leaf:*mut c_void,length:usize,new_block:u64,seed:u32,logical:u32,physical:u64,count:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
+    fn aluminos_ext4_extent_branch(root:*mut c_void,size:usize,old_leaf:*const c_void,old_length:usize,old_block:u64,leaf:*mut c_void,length:usize,new_block:u64,seed:u32,parent_key:u32,logical:u32,physical:u64,count:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_extent_grow_root(root:*mut c_void,size:usize,leaf:*mut c_void,length:usize,physical:u64,seed:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_layout(s:*const c_void,len:usize,capacity:u64,out:*mut u64)->c_int;
     fn aluminos_ext4_group_zones(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,out:*mut u64)->c_int;
@@ -45,7 +45,7 @@ impl<D:BlockDevice> ReadHandle<D> {
         let r=self.reader;
         if r.device.geometry().read_only||!r.device.supports_flush(){return Err(Error::Unsupported);}
         let capacity=r.device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
-        let mut blocks=Vec::new();blocks.try_reserve_exact(input.len().div_ceil(4096)+5).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        let mut blocks=Vec::new();blocks.try_reserve_exact(input.len().div_ceil(4096)+6).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let mut nodes=Vec::new();nodes.try_reserve_exact(5).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         Ok(Append{device:Some(r.device),inode:r.inode,ranges:r.ranges,input:owned(input)?,seconds,ns,stage:0,expected:0,capacity,
             root_depth:r.root_depth,depth:r.root_depth,parent:0,limit:1u64<<32,nodes,leaf:Vec::new(),leaf_block:None,
@@ -136,7 +136,20 @@ impl<D:BlockDevice> Append<D> {
                     self.inode.root.copy_from_slice(&self.leaf);self.parent=u32::from_le_bytes(leaf[12..16].try_into().unwrap());
                     status(unsafe{aluminos_ext4_extent_insert(leaf.as_mut_ptr().cast(),4096,self.parent,self.limit,self.inode.seed,(self.inode.size/4096) as u32,self.physical,count,0,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
                     }else{
-                        status(unsafe{aluminos_ext4_extent_branch(self.inode.root.as_mut_ptr().cast(),60,self.leaf.as_ptr().cast(),4096,self.leaf_block.ok_or(Error::State)?,leaf.as_mut_ptr().cast(),4096,block,self.inode.seed,(self.inode.size/4096) as u32,self.physical,count,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                        let full=u16::from_le_bytes(self.inode.root[2..4].try_into().unwrap())==u16::from_le_bytes(self.inode.root[4..6].try_into().unwrap());
+                        let mut index=Vec::new();let mut index_block=0;
+                        if full {
+                            let result=unsafe{aluminos_ext4_bitmap_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),data.as_ptr().cast(),1,alloc_valid,owner,&mut index_block)};
+                            if result==-28{return Err(Error::Unsupported);}status(result)?;
+                            let bit=u32::try_from(index_block-u64::from(self.group)*u64::from(per_group)).map_err(|_|Error::Corrupt)?;
+                            status(unsafe{aluminos_ext4_bitmap_change(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,data.as_mut_ptr().cast(),4096,bit,1,1,alloc_valid,owner)})?;
+                            index=owned(&[0;4096])?;
+                            status(unsafe{aluminos_ext4_extent_grow_root(self.inode.root.as_mut_ptr().cast(),60,index.as_mut_ptr().cast(),4096,index_block,self.inode.seed,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                        }
+                        let parent=if full{&mut index[..]}else{&mut self.inode.root[..]};
+                        let key=u32::from_le_bytes(parent[12..16].try_into().unwrap());
+                        status(unsafe{aluminos_ext4_extent_branch(parent.as_mut_ptr().cast(),parent.len(),self.leaf.as_ptr().cast(),4096,self.leaf_block.ok_or(Error::State)?,leaf.as_mut_ptr().cast(),4096,block,self.inode.seed,key,(self.inode.size/4096) as u32,self.physical,count,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                        if full{self.block(index_block,&index)?;self.allocated+=1;}
                     }
                     self.leaf=leaf;self.leaf_block=Some(block);self.allocated+=1;
                 }else{status(inserted)?;}
