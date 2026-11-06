@@ -174,7 +174,15 @@ fn require_browser_engine(action:&str,case:Option<ImageCase>,current:bool,retire
     Ok(())
 }
 
+fn require_native_browser_graphics(case:ImageCase,mesa:Option<&str>,skia:Option<&str>)->Result<()> {
+    if case==ImageCase::BrowserNvidia && (mesa!=Some("1") || skia!=Some("1")) {
+        return Err("current browser-nvidia requires ALUMINOS_MESA_BUILD=1 and ALUMINOS_SKIA_BUILD=1; its compositor waits for the native Skia renderer".into());
+    }
+    Ok(())
+}
+
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
+    require_native_browser_graphics(case,env::var("ALUMINOS_MESA_BUILD").ok().as_deref(),env::var("ALUMINOS_SKIA_BUILD").ok().as_deref())?;
     let fixture=browser_fixture(arch,case,env::var("ALUMINOS_BROWSER_FIXTURE").ok().as_deref())?;
     match env::var("ALUMINOS_MESA_BUILD").ok().as_deref() {
         None | Some("0") => {},
@@ -1641,6 +1649,16 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+    #[test]
+    fn native_browser_graphics_rejects_missing_renderer_before_build() {
+        use super::{require_native_browser_graphics as check,ImageCase};
+        assert!(check(ImageCase::BrowserNvidia,Some("1"),Some("1")).is_ok());
+        for (mesa,skia) in [(None,None),(Some("1"),None),(Some("1"),Some("0")),(None,Some("1"))] {
+            assert!(check(ImageCase::BrowserNvidia,mesa,skia).is_err());
+        }
+        assert!(check(ImageCase::MesaNvidia,Some("1"),None).is_ok());
+    }
+
     #[test]
     fn browser_preflight_and_launch_share_qemu_selection() {
         for case in [ImageCase::Browser,ImageCase::BrowserGoogle] {

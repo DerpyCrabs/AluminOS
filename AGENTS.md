@@ -63,6 +63,8 @@
   The legacy `browser` profile has only 512 MiB; do not use it as the full
   current-engine startup gate. These are CPU integration
   profiles, not deployment to A2000; never claim that they updated Mind's screen.
+- Current `browser-nvidia` builds require both `ALUMINOS_MESA_BUILD=1` and
+  `ALUMINOS_SKIA_BUILD=1`; the desktop waits for the native Skia renderer.
 - A2000 uses Mind's separate VFIO launch contract with `--case browser-nvidia`
   and an authenticated `ALUMINOS_VFIO_ESP`. Do not substitute its native QEMU
   binary into a Spark TCG profile or bypass executable/ROM pins.
