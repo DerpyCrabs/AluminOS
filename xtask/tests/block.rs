@@ -304,3 +304,25 @@ fn ext4_recovery_expected_image_is_clean_and_extra_mutations_fail() {
     file.seek(SeekFrom::Start(block*4096)).unwrap();file.write_all(&[b'R';4096]).unwrap();file.sync_all().unwrap();
     assert!(disk.verify().is_err());
 }
+
+#[test]
+fn namespace_oracle_accepts_linux_result_and_rejects_wrong_payload(){
+    let directory=directory();
+    let mut disk=TestDisk::create_ext4_namespace(&directory).unwrap();
+    assert!(disk.verify().is_err());
+    let payload=directory.join("namespace-payload.bin");
+    std::fs::write(&payload,(0..4096).map(|i|((i*17+3)%251) as u8).collect::<Vec<_>>()).unwrap();
+    let commands=["mkdir /native".to_owned(),"mkdir /native/renamed".to_owned(),format!("write {} /native/renamed/payload",payload.display()),"ln /native/renamed/payload /native/hard".into(),"set_inode_field /native/hard links_count 2".into(),"symlink /native/soft renamed/payload".into()];
+    for command in commands{assert!(std::process::Command::new("debugfs").args(["-w","-R"]).arg(command).arg(disk.path()).output().unwrap().status.success());}
+    disk.verify().unwrap();
+    assert!(std::process::Command::new("debugfs").args(["-w","-R","set_inode_field /native/hard size 1"]).arg(disk.path()).output().unwrap().status.success());
+    assert!(disk.verify().is_err());
+}
+#[test]
+fn namespace_profile_requires_all_native_operations(){
+    let case=ImageCase::Ext4Namespace;assert!(case.is_block()&&!case.block_read_only());
+    for arch in [Arch::Aarch64,Arch::X86_64]{let args=qemu_args_for_case(arch,&PathBuf::from("/tmp/ext4-test/fat"),&PathBuf::from("/tmp/CODE.fd"),&PathBuf::from("/tmp/VARS.fd"),case);launch::validate_base_for_case(arch,case,&args).unwrap();}
+    let good="AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected reopen=verified\nAluminOS: EXT4 PASS\nAluminOS: TEST PASS\n";
+    block::classify_ext4_namespace(good).unwrap();
+    for bad in [good.replace("move=verified ",""),good.replace("reopen=verified","reopen=submitted"),format!("{good}{good}")]{assert!(block::classify_ext4_namespace(&bad).is_err());}
+}

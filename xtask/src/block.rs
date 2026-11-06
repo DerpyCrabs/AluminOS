@@ -13,6 +13,7 @@ pub struct TestDisk {
     file: File,
     initial: Vec<u8>,
     readonly: bool,
+    namespace: bool,
     replay: Option<usize>,
     finalization: Option<(usize,Vec<u8>,Vec<u8>)>,
     finish: bool,
@@ -53,9 +54,19 @@ impl TestDisk {
         file.sync_all().map_err(|e|e.to_string())?;
         let mut initial=Vec::new();file.read_to_end(&mut initial).map_err(|e|e.to_string())?;
         let m=file.metadata().map_err(|e|e.to_string())?;
-        Ok(Self{path,file,initial,readonly:true,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino()})
+        Ok(Self{path,file,initial,readonly:true,namespace:false,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino()})
     }
 
+    pub fn create_ext4_namespace(directory:&Path)->Result<Self,String>{
+        let mut disk=Self::create_ext4(directory)?;disk.readonly=false;disk.namespace=true;
+        let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/namespace_oracle.py");
+        let output=Command::new("python3").arg(script).arg("--prepare").arg(&disk.path).output().map_err(|e|e.to_string())?;
+        fs::write(disk.path.with_file_name("namespace-prepare.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
+        if !output.status.success(){return Err("namespace journal format failed".into())}
+        disk.file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;disk.initial.clear();disk.file.read_to_end(&mut disk.initial).map_err(|e|e.to_string())?;
+
+        fs::write(disk.path.with_file_name("namespace-before.raw"),&disk.initial).map_err(|e|e.to_string())?;Ok(disk)
+    }
     pub fn create_ext4_replay(directory: &Path) -> Result<Self, String> {Self::create_ext4_seed(directory,false)}
     fn create_ext4_seed(directory: &Path,primary:bool) -> Result<Self, String> {
         let mut disk=Self::create_ext4(directory)?;
@@ -105,6 +116,7 @@ impl TestDisk {
             file,
             initial,
             readonly,
+            namespace:false,
             replay: None,
             finalization:None,finish:false,overwrite:Vec::new(),
             device: m.dev(),
@@ -122,6 +134,12 @@ impl TestDisk {
             || m.len() != self.initial.len() as u64
         {
             return Err("test disk identity/size changed".into());
+        }
+        if self.namespace{
+            let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/namespace_oracle.py");
+            let output=Command::new("python3").arg(script).arg(self.path.with_file_name("namespace-before.raw")).arg(&self.path).output().map_err(|e|e.to_string())?;
+            fs::write(self.path.with_file_name("namespace-oracle.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
+            if !output.status.success(){return Err("ext4 namespace oracle failed".into())}return Ok("namespace=verified contents=verified e2fsck=clean; no whole-image byte equivalence claim\n".into())
         }
         let mut actual = Vec::new();
         self.file
@@ -324,4 +342,9 @@ pub fn classify_ext4_replay(serial: &str) -> Result<(), String> {
     let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ") || line.starts_with("AluminOS: TEST ") || line.starts_with("AluminOS: BLOCK FAIL")).collect();
     if lines != ["AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved", "AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2 mount=verified paths=verified", "AluminOS: EXT4 overwrite offset=113 bytes=2711 data=journaled inode=journaled checkpoint=verified", "AluminOS: EXT4 append bytes=4096 size=73728 allocation=journaled checkpoint=verified", "AluminOS: EXT4 writable handles=3 directories=1 aliases=coherent mutations=2 syncs=3 release=clean", "AluminOS: EXT4 orphans=2 close=non-lifo aliases=coherent release=clean", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 replay evidence".into());}
     Ok(())
+}
+
+pub fn classify_ext4_namespace(serial:&str)->Result<(),String>{
+    let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ")||line.starts_with("AluminOS: TEST ")||line.starts_with("AluminOS: BLOCK FAIL")).collect();
+    if lines!=["AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected reopen=verified","AluminOS: EXT4 PASS","AluminOS: TEST PASS"]{return Err("missing/conflicting ext4 namespace evidence".into())}Ok(())
 }

@@ -33,7 +33,7 @@ pub fn run(d: aluminos_virtio::block::Driver<crate::virtio_device::Backend>, out
     Err("ext4 read timeout")
 }
 
-#[cfg(feature="test-ext4-replay")]
+#[cfg(all(feature="test-ext4-replay",not(feature="test-ext4-namespace")))]
 pub fn run(d: aluminos_virtio::block::Driver<crate::virtio_device::Backend>, out: &mut impl Write) -> Result<(), &'static str> {
     if d.geometry().sectors != 128*1024*1024/512 || d.geometry().read_only {
         return Err("ext4 replay geometry");
@@ -227,4 +227,44 @@ fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Ba
 fn write_session_event(session:&mut aluminos_ext4::WriteSession<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>)->Result<aluminos_ext4::SessionEvent,&'static str> {
     for _ in 0..2_000_000 {if let Some(event)=session.poll().map_err(|_|"write session poll")?{return Ok(event);}core::hint::spin_loop();}
     Err("write session timeout")
+}
+
+#[cfg(feature="test-ext4-namespace")]
+pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,out:&mut impl Write)->Result<(),&'static str>{
+    use aluminos_ext4::{ReadSession,SessionEvent,CreateOptions,Error};
+    if device.geometry().sectors!=128*1024*1024/512||device.geometry().read_only{return Err("namespace geometry")}
+    let mut open=aluminos_ext4::OpenPath::start(device,"/extent-probe").map_err(|_|"namespace open")?;let mut handle=None;
+    for _ in 0..2_000_000{if let Some(done)=open.poll().map_err(|_|"namespace initial poll")?{handle=Some(done);break}}
+    let (session,initial)=ReadSession::from_handle(handle.ok_or("namespace initial timeout")?).map_err(|_|"namespace adopt")?;
+    let mut session=session.into_writable().map_err(|_|"namespace writable")?;
+    session.open_directory("/").map_err(|_|"namespace root")?;let SessionEvent::Opened(root)=write_session_event(&mut session)?else{return Err("namespace root event")};
+    let mut operation=0u32;
+    let mut event=|session:&mut aluminos_ext4::WriteSession<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>|->Result<SessionEvent,&'static str>{operation+=1;for _ in 0..2_000_000{match session.poll(){Ok(Some(done))=>return Ok(done),Ok(None)=>core::hint::spin_loop(),Err(error)=>{writeln!(out,"AluminOS: EXT4 namespace operation={operation} error={error:?}").ok();return Err("namespace operation failed")}}}Err("namespace operation timeout")};
+    let mut options=CreateOptions{mode:0x41ed,uid:1000,gid:1000,generation:1,seconds:123456789,nanoseconds:0};
+    session.create(root,"native",options).map_err(|_|"namespace mkdir")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace mkdir event")}
+    session.open_directory("/native").map_err(|_|"namespace native open")?;let SessionEvent::Opened(native)=event(&mut session)?else{return Err("namespace native event")};
+    options.generation=2;session.create(root,"staging",options).map_err(|_|"namespace staging mkdir")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace staging event")}
+    session.open_directory("/staging").map_err(|_|"namespace staging open")?;let SessionEvent::Opened(staging)=event(&mut session)?else{return Err("namespace staging open event")};
+    options.mode=0x81a4;options.generation=3;session.create(staging,"payload",options).map_err(|_|"namespace create")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace create event")}
+    session.open_path("/staging/payload").map_err(|_|"namespace payload open")?;let SessionEvent::Opened(file)=event(&mut session)?else{return Err("namespace payload event")};
+    let data:[u8;4096]=core::array::from_fn(|i|((i*17+3)%251) as u8);
+    session.append(file,&data,123456789,0).map_err(|_|"namespace append")?;if !matches!(event(&mut session)?,SessionEvent::Written{bytes:4096,..}){return Err("namespace append event")}
+    session.rename_to_noreplace(root,"staging",native,"renamed",123456789,0).map_err(|_|"namespace move")?;if !matches!(event(&mut session)?,SessionEvent::Renamed{..}){return Err("namespace move event")}
+    session.rename_to_noreplace(root,"native",staging,"cycle",123456789,0).map_err(|_|"namespace cycle start")?;let mut rejected=false;
+    for _ in 0..2_000_000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>return Err("namespace cycle outcome")}}if !rejected{return Err("namespace cycle timeout")}
+    session.link(staging,"payload",native,"hard",123456789,0).map_err(|_|"namespace link")?;if !matches!(event(&mut session)?,SessionEvent::Linked{..}){return Err("namespace link event")}
+    options.generation=4;session.symlink(native,"soft",b"renamed/payload",options).map_err(|_|"namespace symlink")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace symlink event")}
+    options.mode=0x41ed;options.generation=5;session.create(native,"temporary",options).map_err(|_|"namespace temporary")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace temporary event")}
+    session.rmdir(native,"temporary",123456789,0).map_err(|_|"namespace rmdir")?;if !matches!(event(&mut session)?,SessionEvent::Unlinked{..}){return Err("namespace rmdir event")}
+    session.read_at(file,0,4096).map_err(|_|"namespace retained read")?;if !matches!(event(&mut session)?,SessionEvent::Read(bytes) if bytes==data){return Err("namespace retained content")}
+    session.fsync(native).map_err(|_|"namespace fsync")?;if !matches!(event(&mut session)?,SessionEvent::Synced(id) if id==native){return Err("namespace fsync event")}
+    for id in [file,staging,native,root,initial]{session.close(id).map_err(|_|"namespace close")?;}
+    let device=session.release().map_err(|_|"namespace release")?;
+    let mut reopen=aluminos_ext4::OpenPath::start(device,"/native/soft").map_err(|_|"namespace reopen")?;let mut handle=None;
+    for _ in 0..2_000_000{if let Some(done)=reopen.poll().map_err(|_|"namespace reopen poll")?{handle=Some(done);break}}
+    let mut handle=handle.ok_or("namespace reopen timeout")?;handle.read_at(0,4096).map_err(|_|"namespace reread")?;let mut verified=false;
+    for _ in 0..2_000_000{if let Some(bytes)=handle.poll_read().map_err(|_|"namespace reread poll")?{if bytes!=data{return Err("namespace reread content")}verified=true;break}}
+    if !verified{return Err("namespace reread timeout")}
+    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected reopen=verified").map_err(|_|"console")?;
+    writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;Ok(())
 }
