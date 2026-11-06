@@ -48,6 +48,10 @@ def check(lib,image,work,invocation):
            ('wrapped',tx(7,a),a,len(mapping)-2)]
     class Slot(C.Structure):_fields_=[('block',C.c_uint64),('sequence',C.c_uint32),('reserved',C.c_uint32)]
     class Block(C.Structure):_fields_=[('block',C.c_uint64),('data',C.c_ubyte*4096)]
+    recovery_admit=C.CDLL(str(lib)).aluminos_ext4_journal_recovery
+    recovery_admit.argtypes=[C.c_void_p,C.c_size_t,C.c_uint64,C.c_void_p,C.c_size_t,C.c_uint32,C.POINTER(C.c_uint64)]
+    clean_probe=C.CDLL(str(lib)).aluminos_ext4_probe
+    clean_probe.argtypes=[C.c_void_p,C.c_size_t,C.c_uint64,C.POINTER(C.c_uint64)]
     fn=C.CDLL(str(lib)).aluminos_jbd2_replay
     fn.argtypes=[C.c_void_p,C.c_size_t,C.POINTER(C.c_uint64),C.c_void_p,C.c_uint64,C.c_void_p,C.c_size_t,C.c_void_p,C.c_size_t,C.POINTER(C.c_size_t)]
     retained=work/('interop-'+invocation.name);retained.mkdir()
@@ -63,7 +67,14 @@ def check(lib,image,work,invocation):
         for record in records:
             journal[position*4096:(position+1)*4096]=record;position+=1
             if position==len(mapping):position=1
-        config=(C.c_uint64*5)(1,start,sequence,features,seed);slots=(Slot*32)();output=(Block*8)();count=C.c_size_t(999)
+        marked=bytearray(sb);struct.pack_into('<I',marked,96,struct.unpack_from('<I',marked,96)[0]|4)
+        struct.pack_into('<I',marked,1020,crc(0xffffffff,bytes(marked[:1020]),1020))
+        admitted=(C.c_uint64*7)()
+        assert recovery_admit(bytes(marked),1024,image.stat().st_size,bytes(header),4096,len(mapping),admitted)==0
+        assert list(admitted)==[image.stat().st_size//4096,len(mapping),1,start,sequence,features,seed]
+        untouched=C.c_uint64(777)
+        assert clean_probe(bytes(marked),1024,image.stat().st_size,C.byref(untouched))!=0 and untouched.value==777
+        config=(C.c_uint64*5)(*admitted[2:]);slots=(Slot*32)();output=(Block*8)();count=C.c_size_t(999)
         result=fn(bytes(journal),len(journal),config,uuid,image.stat().st_size//4096,slots,32,output,8,C.byref(count))
         assert result==0,(name,result)
         recovered={entry.block:bytes(entry.data) for entry in output[:count.value]}
@@ -74,8 +85,6 @@ def check(lib,image,work,invocation):
         subprocess.run(['cp','--reflink=auto','--sparse=always',str(image),str(dirty)],check=True)
         with dirty.open('r+b') as disk:
             for logical,physical in enumerate(mapping):disk.seek(physical*4096);disk.write(journal[logical*4096:(logical+1)*4096])
-            marked=bytearray(sb);struct.pack_into('<I',marked,96,struct.unpack_from('<I',marked,96)[0]|4)
-            struct.pack_into('<I',marked,1020,crc(0xffffffff,bytes(marked[:1020]),1020))
             disk.seek(1024);disk.write(marked)
         subprocess.run(['cp','--reflink=auto','--sparse=always',str(dirty),str(oracle)],check=True)
         recovery=subprocess.run(['e2fsck','-fy','-E','journal_only',str(oracle)],capture_output=True)

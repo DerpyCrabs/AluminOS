@@ -8,13 +8,14 @@
 _Static_assert(sizeof(journal_superblock_t)==1024,"JBD2 superblock layout");
 _Static_assert(offsetof(journal_superblock_t,s_checksum)==252,"JBD2 checksum offset");
 int aluminos_ext4_probe(const void *,size_t,uint64_t,uint64_t *);
+int aluminos_ext4_probe_recovery(const void *,size_t,uint64_t,uint64_t *);
 /* Validate a clean internal journal. Dirty logs are not silently ignored or
  * replayed by this read-only admission path. */
-int aluminos_ext4_journal(const void *super,size_t slen,uint64_t capacity,
-                         const void *bytes,size_t length,uint32_t journal_blocks) {
+static int journal_admit(const void *super,size_t slen,uint64_t capacity,
+                         const void *bytes,size_t length,uint32_t journal_blocks,int recovery,uint64_t *output) {
     if (!bytes || length!=4096) return -EINVAL;
     uint64_t blocks;
-    int error=aluminos_ext4_probe(super,slen,capacity,&blocks);
+    int error=recovery?aluminos_ext4_probe_recovery(super,slen,capacity,&blocks):aluminos_ext4_probe(super,slen,capacity,&blocks);
     if (error) return error;
     struct ext4_super_block es;__builtin_memcpy(&es,super,1024);
     journal_superblock_t disk;__builtin_memcpy(&disk,bytes,1024);
@@ -27,6 +28,26 @@ int aluminos_ext4_journal(const void *super,size_t slen,uint64_t capacity,
     if (be32_to_cpu(disk.s_first)>=be32_to_cpu(disk.s_maxlen)
         || be32_to_cpu(disk.s_nr_users)!=1 || disk.s_dynsuper || disk.s_num_fc_blks) return -EINVAL;
     for (unsigned i=0;i<16;i++) if (disk.s_uuid[i]!=es.s_uuid[i]) return -EINVAL;
+    if(recovery) {
+        u32 first=be32_to_cpu(disk.s_first),last=be32_to_cpu(disk.s_maxlen),start=be32_to_cpu(disk.s_start);
+        u32 features=be32_to_cpu(disk.s_feature_incompat);
+        if(!(es.s_feature_incompat&4))return -EINVAL;
+        if((features&0x18)!=8 && (features&0x18)!=16)return -EOPNOTSUPP;
+        if(start && (start<first||start>=last))return -EINVAL;
+        if(disk.s_errno)return -117;
+        uint64_t values[7]={blocks,last,first,start,be32_to_cpu(disk.s_sequence),features,jbd2_chksum(~0U,disk.s_uuid,16)};
+        __builtin_memcpy(output,values,sizeof(values));return 0;
+    }
     if (disk.s_start || disk.s_errno) return -117; /* recovery/repair required */
     return 0;
+}
+
+int aluminos_ext4_journal(const void *super,size_t slen,uint64_t capacity,const void *bytes,size_t length,uint32_t journal_blocks) {
+    return journal_admit(super,slen,capacity,bytes,length,journal_blocks,0,NULL);
+}
+/* Output parameters belong only to a recovery context, not normal file I/O.
+ * This validates headers; journal extents/ownership require separate admission. */
+int aluminos_ext4_journal_recovery(const void *super,size_t slen,uint64_t capacity,const void *bytes,size_t length,uint32_t journal_blocks,uint64_t *output) {
+    if(!output)return -EINVAL;
+    return journal_admit(super,slen,capacity,bytes,length,journal_blocks,1,output);
 }
