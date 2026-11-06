@@ -1537,6 +1537,8 @@ fn run() -> Result<()> {
         text_host_checks(&root)
     } else if action=="test" && selected_case==Some(ImageCase::Input) && target=="x86_64" {
         input_host_checks(&root)
+    } else if action == "host-test" && selected_case == Some(ImageCase::Block) {
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-virtio", "--tests"]).current_dir(&root))
     } else if action == "test" || action == "host-test" {
         host_checks(&root)
     } else {

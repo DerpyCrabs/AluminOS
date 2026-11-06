@@ -217,7 +217,7 @@ impl<T: Transport> Modern<T> {
         if low != 0 || self.kind == DeviceKind::Block {
             self.common.write(&mut *self.backend, 0, Width::U32, 0)?;
             let offered=self.common.read(&mut *self.backend, 4, Width::U32)?;
-            if self.kind == DeviceKind::Block { low |= offered & (1 << 5); }
+            if self.kind == DeviceKind::Block { low |= offered & ((1 << 5) | (1 << 9)); }
             if offered & low != low {
                 return Err(Error::Features);
             }

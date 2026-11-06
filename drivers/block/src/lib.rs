@@ -15,9 +15,12 @@ pub enum Error {
     ReadOnly,
     Device,
     Timeout,
+    Unsupported,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Completion {
+    /// All writes completed before submission are on stable storage.
+    Flush,
     Read {
         sector: u64,
         data: [u8; SECTOR_BYTES],
@@ -34,5 +37,10 @@ pub trait BlockDevice {
     fn geometry(&self) -> Geometry;
     fn try_read_sector(&mut self, sector: u64) -> Result<(), Error>;
     fn try_write_sector(&mut self, sector: u64, data: &[u8; SECTOR_BYTES]) -> Result<(), Error>;
+    /// Whether an explicit stable-storage barrier is available.
+    fn supports_flush(&self) -> bool;
+    /// Submit a barrier after acquiring earlier write completions. Unsupported
+    /// devices must reject it; a write completion is never a substitute.
+    fn try_flush(&mut self) -> Result<(), Error>;
     fn poll(&mut self) -> Result<Option<Completion>, Error>;
 }

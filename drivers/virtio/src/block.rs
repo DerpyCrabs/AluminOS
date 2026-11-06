@@ -8,10 +8,12 @@ use crate::{
     queue::{Layout, SplitQueue},
 };
 use aluminos_block::{BlockDevice, Completion, Error as BlockError, Geometry, SECTOR_BYTES};
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Operation { Read, Write, Flush }
 #[derive(Clone, Copy)]
 struct Pending {
     sector: u64,
-    write: bool,
+    operation: Operation,
 }
 pub struct Driver<T: Transport> {
     transport: Modern<T>,
@@ -82,30 +84,36 @@ impl<T: Transport> Driver<T> {
         }
         Ok(())
     }
-    fn submit(&mut self, sector: u64, data: Option<&[u8; SECTOR_BYTES]>) -> Result<(), BlockError> {
+    fn submit(&mut self, sector: u64, data: Option<&[u8; SECTOR_BYTES]>, operation: Operation) -> Result<(), BlockError> {
         if self.failed {
             return Err(BlockError::Device);
         }
         if self.pending.is_some() {
             return Err(BlockError::Busy);
         }
-        if sector >= self.geometry.sectors {
+        if operation != Operation::Flush && sector >= self.geometry.sectors {
             return Err(BlockError::Bounds);
         }
         if data.is_some() && self.geometry.read_only {
             return Err(BlockError::ReadOnly);
         }
+        if operation == Operation::Flush && !self.supports_flush() {
+            return Err(BlockError::Unsupported);
+        }
         let result = (|| {
             self.healthy()?;
             for (offset, value) in [
-                (0, u64::from(data.is_some())),
+                (0, match operation { Operation::Read => 0, Operation::Write => 1, Operation::Flush => 4 }),
                 (4, 0),
                 (8, sector as u32 as u64),
                 (12, sector >> 32),
             ] {
                 self.queue.write_buffer(0, offset, Width::U32, value)?;
             }
-            let (request_len, response_len) = if let Some(data) = data {
+            let (request_len, response_len) = if operation == Operation::Flush {
+                self.queue.write_buffer(1, 0, Width::U32, u32::MAX as u64)?;
+                (16, 1)
+            } else if let Some(data) = data {
                 for (index, chunk) in data.chunks_exact(4).enumerate() {
                     self.queue.write_buffer(
                         0,
@@ -135,7 +143,7 @@ impl<T: Transport> Driver<T> {
         }
         self.pending = Some(Pending {
             sector,
-            write: data.is_some(),
+            operation,
         });
         Ok(())
     }
@@ -161,14 +169,20 @@ impl<T: Transport> BlockDevice for Driver<T> {
         self.geometry
     }
     fn try_read_sector(&mut self, sector: u64) -> Result<(), BlockError> {
-        self.submit(sector, None)
+        self.submit(sector, None, Operation::Read)
     }
     fn try_write_sector(
         &mut self,
         sector: u64,
         data: &[u8; SECTOR_BYTES],
     ) -> Result<(), BlockError> {
-        self.submit(sector, Some(data))
+        self.submit(sector, Some(data), Operation::Write)
+    }
+    fn supports_flush(&self) -> bool {
+        self.transport.negotiated_low() & (1 << 9) != 0
+    }
+    fn try_flush(&mut self) -> Result<(), BlockError> {
+        self.submit(0, None, Operation::Flush)
     }
     fn poll(&mut self) -> Result<Option<Completion>, BlockError> {
         if self.failed {
@@ -182,15 +196,17 @@ impl<T: Transport> BlockDevice for Driver<T> {
             let Some(done) = self.queue.pop_used()? else {
                 return Ok(None);
             };
-            let expected = if pending.write { 1 } else { 513 };
+            let expected = if pending.operation == Operation::Read { 513 } else { 1 };
             if done.id != 0 || done.len != expected {
                 return Err(Error::Queue);
             }
-            let status_offset = if pending.write { 0 } else { 512 };
+            let status_offset = if pending.operation == Operation::Read { 512 } else { 0 };
             if self.queue.read_buffer(1, status_offset, Width::U32)? & 255 != 0 {
                 return Err(Error::Config);
             }
-            let completion = if pending.write {
+            let completion = if pending.operation == Operation::Flush {
+                Completion::Flush
+            } else if pending.operation == Operation::Write {
                 Completion::Write {
                     sector: pending.sector,
                 }

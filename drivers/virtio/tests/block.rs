@@ -6,6 +6,8 @@ use support::*;
 struct State {
     disk: Vec<u8>,
     capacity: u64,
+    flush: bool,
+    stable: Vec<u8>,
     read_only: bool,
     hold: bool,
     used_len: Option<u32>,
@@ -31,11 +33,11 @@ unsafe impl Transport for BlockBackend {
     }
     fn bar_read(&mut self, b: u8, o: u64, w: Width) -> Result<u64, Error> {
         if b == 0 && o == 4 && read(&self.base.0.borrow().common, 0, Width::U32) == 0 {
-            return Ok(if self.state.borrow().read_only {
+            return Ok((if self.state.borrow().read_only {
                 1 << 5
             } else {
                 0
-            });
+            }) | if self.state.borrow().flush { 1 << 9 } else { 0 });
         }
         if b == 0 && o == 0x300 {
             return Ok(self.state.borrow().capacity as u32 as u64);
@@ -69,9 +71,11 @@ fn setup() -> (BlockBackend, Rc<RefCell<Model>>, Rc<RefCell<State>>) {
         write(&mut b.cfg, 0x88 + 12, Width::U32, 8);
         b.queues.truncate(1);
     }
-    let disk = (0..8 * 512).map(|i| (i % 251) as u8).collect();
+    let disk: Vec<u8> = (0..8 * 512).map(|i| (i % 251) as u8).collect();
     let state = Rc::new(RefCell::new(State {
+        stable: disk.clone(),
         disk,
+        flush: true,
         capacity: 8,
         read_only: false,
         hold: false,
@@ -124,6 +128,14 @@ fn complete(model: &Rc<RefCell<Model>>, state: &Rc<RefCell<State>>) {
             assert_eq!(read(bytes, 8, Width::U32), 528);
             assert_eq!(read(bytes, 24, Width::U32), 1);
             state.disk[offset..offset + 512].copy_from_slice(&bytes[head + 16..head + 528]);
+            (1, tail)
+        }
+        4 => {
+            assert!(state.flush);
+            assert_eq!(sector, 0);
+            assert_eq!(read(bytes, 8, Width::U32), 16);
+            assert_eq!(read(bytes, 24, Width::U32), 1);
+            if state.status == 0 { state.stable = state.disk.clone(); }
             (1, tail)
         }
         _ => panic!("unsupported command"),
@@ -311,4 +323,65 @@ fn sector_header_preserves_high_32_bits_without_narrowing() {
     let storage = storage.borrow();
     assert_eq!(read(&storage.bytes, layout.buffers + 8, Width::U32), 3);
     assert_eq!(read(&storage.bytes, layout.buffers + 12, Width::U32), 1);
+}
+
+#[test]
+fn flush_persists_completed_writes_and_later_unflushed_writes_are_lost() {
+    let (b, m, s) = setup();
+    let before = s.borrow().stable.clone();
+    let mut d = Driver::initialize(b, 8).unwrap();
+    assert!(d.supports_flush());
+    d.try_write_sector(1, &[42; 512]).unwrap();
+    assert_eq!(d.try_flush(), Err(BlockError::Busy));
+    assert_eq!(d.wait_completion(8).unwrap(), Completion::Write { sector: 1 });
+    assert_eq!(s.borrow().stable, before);
+    s.borrow_mut().hold = true;
+    d.try_flush().unwrap();
+    assert_eq!(d.poll().unwrap(), None);
+    assert_eq!(d.try_write_sector(2, &[43; 512]), Err(BlockError::Busy));
+    complete(&m, &s);
+    assert_eq!(d.poll().unwrap(), Some(Completion::Flush));
+    s.borrow_mut().hold = false;
+    d.try_write_sector(2, &[43; 512]).unwrap();
+    d.wait_completion(8).unwrap();
+    let mut state = s.borrow_mut();
+    state.disk = state.stable.clone(); // power loss drops volatile cache
+    assert_eq!(&state.disk[512..1024], &[42; 512]);
+    assert_eq!(&state.disk[1024..1536], &before[1024..1536]);
+    assert_eq!(state.operations, vec![(1,1), (4,0), (1,2)]);
+}
+#[test]
+fn absent_flush_is_rejected_without_submission() {
+    let (b, _, s) = setup();
+    s.borrow_mut().flush = false;
+    let mut d = Driver::initialize(b, 8).unwrap();
+    assert!(!d.supports_flush());
+    assert_eq!(d.try_flush(), Err(BlockError::Unsupported));
+    assert!(s.borrow().operations.is_empty());
+    d.try_read_sector(0).unwrap();
+    assert!(matches!(d.wait_completion(8), Ok(Completion::Read { .. })));
+}
+#[test]
+fn failed_or_malformed_flush_never_reports_durability() {
+    for fault in 0..6 {
+        let (b, m, s) = setup();
+        let mut d = Driver::initialize(b, 8).unwrap();
+        {
+            let mut state = s.borrow_mut();
+            match fault {
+                0 => state.status = 1,
+                1 => state.status = 2,
+                2 => state.used_len = Some(0),
+                3 => state.used_id = 1,
+                4 => state.write_status = false,
+                _ => state.hold = true,
+            }
+        }
+        d.try_flush().unwrap();
+        assert!(d.wait_completion(2).is_err());
+        assert_eq!(d.try_flush(), Err(BlockError::Device));
+        drop(d);
+        assert!(!m.borrow().backend_dropped);
+        assert!(m.borrow().regions.iter().all(|(_, s)| !s.borrow().dropped));
+    }
 }

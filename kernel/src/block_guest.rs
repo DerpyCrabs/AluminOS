@@ -99,6 +99,12 @@ fn run_normal(mut d: Driver<Backend>, out: &mut impl Write) -> Result<(), &'stat
             "AluminOS: BLOCK write lba=17 submitted=512 busy=preserved completed=512"
         )
         .map_err(|_| "console")?;
+        if !d.supports_flush() { return Err("flush not negotiated"); }
+        d.try_flush().map_err(|_| "flush submit")?;
+        if d.wait_completion(100_000).map_err(|_| "flush completion")? != Completion::Flush {
+            return Err("flush identity");
+        }
+        writeln!(out, "AluminOS: BLOCK flush negotiated=true completed=true").map_err(|_| "console")?;
         let data = read(&mut d, 17)?;
         if data
             .iter()
