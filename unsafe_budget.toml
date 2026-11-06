@@ -801,3 +801,5 @@ version = 1
 "services/ext4/tests/orphan.rs" = 0
 "services/ext4/tests/probe.rs" = 0
 "services/ext4/tests/recovery.rs" = 0
+
+"kernel/src/ext4_channel.rs" = 0

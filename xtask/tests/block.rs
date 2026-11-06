@@ -322,7 +322,7 @@ fn namespace_oracle_accepts_linux_result_and_rejects_wrong_payload(){
 fn namespace_profile_requires_all_native_operations(){
     let case=ImageCase::Ext4Namespace;assert!(case.is_block()&&!case.block_read_only());
     for arch in [Arch::Aarch64,Arch::X86_64]{let args=qemu_args_for_case(arch,&PathBuf::from("/tmp/ext4-test/fat"),&PathBuf::from("/tmp/CODE.fd"),&PathBuf::from("/tmp/VARS.fd"),case);launch::validate_base_for_case(arch,case,&args).unwrap();}
-    let good="AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified reopen=verified\nAluminOS: EXT4 PASS\nAluminOS: TEST PASS\n";
+    let good="AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified reopen=verified\nAluminOS: EXT4 PASS\nAluminOS: TEST PASS\n";
     block::classify_ext4_namespace(good).unwrap();
     for bad in [good.replace("move=verified ",""),good.replace("reopen=verified","reopen=submitted"),format!("{good}{good}")]{assert!(block::classify_ext4_namespace(&bad).is_err());}
 }
