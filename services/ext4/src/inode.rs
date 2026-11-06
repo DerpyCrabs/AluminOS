@@ -7,6 +7,7 @@ unsafe extern "C" {
     fn aluminos_ext4_inode_tree(s:*const c_void,len:usize,capacity:u64,number:u32,raw:*const c_void,length:usize,out:*mut u32,root:*mut u8)->c_int;
     fn aluminos_ext4_inode_location(s:*const c_void,len:usize,capacity:u64,number:u32,out:*mut u64)->c_int;
     fn aluminos_ext4_inode_group(s:*const c_void,len:usize,capacity:u64,number:u32,descriptor:*const c_void,out:*mut u64)->c_int;
+    fn aluminos_ext4_journal_inode_allocated(s:*const c_void,len:usize,capacity:u64,number:u32,descriptor:*const c_void,bitmap:*const c_void,length:usize)->c_int;
     fn aluminos_ext4_inode_allocated(s:*const c_void,len:usize,capacity:u64,number:u32,descriptor:*const c_void,bitmap:*const c_void,length:usize)->c_int;
     fn aluminos_ext4_inode_view(s:*const c_void,len:usize,capacity:u64,number:u32,raw:*const c_void,length:usize,out:*mut u64)->c_int;
 }
@@ -70,7 +71,8 @@ impl<D:BlockDevice> ReadInode<D> {
                 self.inode_block=out[0];self.submit(out[1],Phase::Bitmap)?;
             }
             Phase::Bitmap=>{
-                status(unsafe {aluminos_ext4_inode_allocated(self.superblock.as_ptr().cast(),1024,self.capacity,self.number,self.descriptor.as_ptr().cast(),data.as_ptr().cast(),data.len())})?;
+                let check=if self.recovery{aluminos_ext4_journal_inode_allocated}else{aluminos_ext4_inode_allocated};
+                status(unsafe {check(self.superblock.as_ptr().cast(),1024,self.capacity,self.number,self.descriptor.as_ptr().cast(),data.as_ptr().cast(),data.len())})?;
                 self.submit(self.inode_block,Phase::Inode)?;
             }
             Phase::Inode=>{

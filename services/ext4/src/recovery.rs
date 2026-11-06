@@ -3,6 +3,10 @@ use alloc::vec::Vec;
 use crate::{Error,status};
 use core::ffi::{c_int,c_void};
 unsafe extern "C" {
+    fn aluminos_ext4_inode_location(s:*const c_void,n:usize,capacity:u64,number:u32,out:*mut u64)->c_int;
+    fn aluminos_ext4_inode_group(s:*const c_void,n:usize,capacity:u64,number:u32,desc:*const c_void,out:*mut u64)->c_int;
+    fn aluminos_ext4_inode_allocated(s:*const c_void,n:usize,capacity:u64,number:u32,desc:*const c_void,b:*const c_void,len:usize)->c_int;
+
     fn aluminos_ext4_replayed_super(before:*const c_void,after:*const c_void,capacity:u64)->c_int;
     fn aluminos_ext4_recovery_metadata(bytes:*const c_void,length:usize,capacity:u64,output:*mut c_void)->c_int;
 }
@@ -130,7 +134,7 @@ impl<D:BlockDevice> ReplayWrite<D> {
 /// neither an ordinary filesystem handle nor the device is returned on error.
 pub struct FinishRecovery<D:BlockDevice> {
     image:Option<JournalImage<D>>, header:Vec<u8>, superblock:Vec<u8>,
-    journal_sector:u64, stage:u8,
+    journal_sector:u64, stage:u8,descriptor:[u8;64],expected:u64,group:u32,
 }
 pub struct Recovered<D:BlockDevice> {device:D,ranges:crate::ReservedRanges}
 impl<D:BlockDevice> Recovered<D> {
@@ -150,7 +154,7 @@ impl<D:BlockDevice> ReplayDurable<D> {
         // The same Linux superblock checksum/feature transition used by private
         // admission is persisted ONLY after replay and empty-journal barriers.
         let superblock=metadata_view(&image.superblock,image.device.geometry().sectors*512)?;
-        Ok(FinishRecovery{image:Some(image),header,superblock,journal_sector,stage:0})
+        Ok(FinishRecovery{image:Some(image),header,superblock,journal_sector,stage:5,descriptor:[0;64],expected:0,group:0})
     }
 }
 impl<D:BlockDevice> FinishRecovery<D> {
@@ -162,6 +166,26 @@ impl<D:BlockDevice> FinishRecovery<D> {
     fn step(&mut self)->Result<Option<Recovered<D>>,Error> {
         let image=self.image.as_mut().ok_or(Error::State)?;
         match self.stage {
+            // Bootstrap admitted only the reserved journal inode's bitmap bit.
+            // Validate the post-replay bitmap before emptying the journal or
+            // publishing a clean superblock; failures retain recoverable state.
+            5=>{
+                let mut location=[0;3];status(unsafe{aluminos_ext4_inode_location(self.superblock.as_ptr().cast(),1024,image.device.geometry().sectors*512,image.ranges.journal,location.as_mut_ptr())})?;
+                self.group=location[0] as u32;self.expected=location[1]*8;image.device.try_read(self.expected,8).map_err(Error::Io)?;self.stage=6;
+            },
+            6|7=>{
+                let Some(done)=image.device.poll().map_err(Error::Io)? else{return Ok(None)};
+                let Completion::Read{sector,data}=done else{return Err(Error::Corrupt)};
+                if sector!=self.expected||data.len()!=4096{return Err(Error::Corrupt)}
+                if self.stage==6 {
+                    let offset=(self.group as usize%64)*64;self.descriptor.copy_from_slice(&data[offset..offset+64]);
+                    let mut location=[0;2];status(unsafe{aluminos_ext4_inode_group(self.superblock.as_ptr().cast(),1024,image.device.geometry().sectors*512,image.ranges.journal,self.descriptor.as_ptr().cast(),location.as_mut_ptr())})?;
+                    self.expected=location[1]*8;image.device.try_read(self.expected,8).map_err(Error::Io)?;self.stage=7;
+                }else{
+                    status(unsafe{aluminos_ext4_inode_allocated(self.superblock.as_ptr().cast(),1024,image.device.geometry().sectors*512,image.ranges.journal,self.descriptor.as_ptr().cast(),data.as_ptr().cast(),data.len())})?;
+                    self.stage=0;
+                }
+            },
             0=>{image.device.try_write(self.journal_sector,&self.header).map_err(Error::Io)?;self.stage=1;},
             1|3=>{
                 let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};

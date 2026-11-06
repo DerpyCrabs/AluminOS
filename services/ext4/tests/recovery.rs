@@ -1496,3 +1496,80 @@ fn truncate_preparation_read_failure_never_changes_storage() {
     let mut error=None;for _ in 0..100{match op.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("commit after failed read"),Err(e)=>{error=Some(e);break}}}
     assert!(error.is_some());assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,before);
 }
+
+#[test]
+fn last_unlink_reclaims_inode_and_all_blocks_atomically_across_crashes() {
+    let (disk,state)=setup();let disk=clean_disk(disk);let old=state.borrow().stable.clone();
+    let expected=read_contents(fresh_stable(old.clone()));
+    let mut op=aluminos_ext4::Unlink::start(disk,2,b"extent-probe",123456789,0).unwrap();let mut cuts=Vec::new();let mut committed=None;
+    for _ in 0..10000 {
+        let done=op.poll().unwrap();let ack=done.is_some();cuts.push((state.borrow().stable.clone(),ack));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,ack));
+        if ack{committed=done;break;}
+    }
+    let mut write=committed.unwrap().checkpoint().unwrap();let mut durable=None;
+    for _ in 0..1000 {
+        let done=write.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+        if done.is_some(){durable=done;break;}
+    }
+    let mut finish=durable.unwrap().finish().unwrap();let mut device=None;
+    for _ in 0..1000 {
+        let done=finish.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+        if let Some(done)=done{device=Some(done.into_device());break;}
+    }
+    drop(device.unwrap());
+    assert_eq!(directory_name(state.borrow().stable.clone(),b"extent-probe"),Err(Error::NotFound));
+    let new=state.borrow().stable.clone();let header=state.borrow().header.unwrap().0*8;
+    let homes:Vec<u64>=new.keys().copied().filter(|s|!(*s>=header&&*s<header+8*67)&&*s!=2).collect();
+    for (stable,ack) in cuts {
+        let clean=stable[&2][96]&4==0;let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;if !clean{drop(clean_disk(disk));}
+        let recovered=reboot.borrow().stable.clone();
+        let removed=match directory_name(recovered.clone(),b"extent-probe"){Ok(12)=>false,Err(Error::NotFound)=>true,result=>panic!("bad unlink result {result:?}")};
+        if ack{assert!(removed);}
+        if !removed{assert_eq!(read_contents(fresh_stable(recovered.clone())),expected);}
+        for &home in &homes{assert_eq!(block_contents(&recovered,home),block_contents(if removed{&new}else{&old},home),"unlink split at {home}");}
+    }
+    let path=save_image(&state.borrow(),"last-unlink");let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+    assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+}
+
+#[test]
+fn closed_last_unlink_releases_deep_tree_and_leaves_other_files_unchanged() {
+    for name in ["root-full","leaf-full","index-full"] {
+        let (disk,state)=setup();let disk=clean_disk(disk);let original=read_contents(fresh_stable(state.borrow().stable.clone()));
+        let mut op=aluminos_ext4::Unlink::start(disk,2,name.as_bytes(),123456789,0).unwrap();let mut done=None;
+        for _ in 0..100000{if let Some(out)=op.poll().unwrap(){done=Some(out);break}}
+        let disk=checkpoint(done.expect("last unlink timeout"));assert_eq!(read_contents(disk),original);
+        assert_eq!(directory_name(state.borrow().stable.clone(),name.as_bytes()),Err(Error::NotFound));
+        let path=save_image(&state.borrow(),&format!("last-unlink-{name}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+    }
+}
+#[test]
+fn session_last_unlink_waits_until_every_alias_is_closed() {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_inode(12).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("alias")};
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.close(file).unwrap();let before=state.borrow().stable.clone();let writes=state.borrow().writes;
+    session.unlink(root,"extent-probe",300,0).unwrap();let mut rejected=false;
+    for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("freed open alias")}}assert!(rejected);assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,before);
+    session.close(alias).unwrap();session.unlink(root,"extent-probe",123456789,0).unwrap();let SessionEvent::Unlinked{directory}=session_event(&mut session)else{panic!("unlink")};assert_eq!(directory,root);
+    session.open_path("/extent-probe").unwrap();let mut missing=false;
+    for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::NotFound)=>{missing=true;break},_=>panic!("deleted name")}}assert!(missing);
+    session.fsync(root).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Synced(_)));session.close(root).unwrap();assert!(session.release().is_ok());
+    let path=save_image(&state.borrow(),"session-last-unlink");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+}
+
+#[test]
+fn recovery_checks_deferred_inode_bitmap_before_publishing_clean_state() {
+    let (disk,state)=setup();let durable=durable(disk);
+    let group=block_contents(&state.borrow().stable,8);
+    let bitmap=u64::from(u32::from_le_bytes(group[4..8].try_into().unwrap()))|(u64::from(u32::from_le_bytes(group[36..40].try_into().unwrap()))<<32);
+    let mut bytes=block_contents(&state.borrow().stable,bitmap*8);bytes[100]^=1;
+    persist(&mut state.borrow_mut().stable,bitmap*8,bytes);
+    let writes=state.borrow().writes;let mut finish=durable.finish().unwrap();let mut error=None;
+    for _ in 0..1000{match finish.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("clean state with invalid deferred bitmap"),Err(e)=>{error=Some(e);break}}}
+    assert_eq!(error,Some(Error::Corrupt));assert_eq!(state.borrow().writes,writes);
+}

@@ -99,6 +99,21 @@ int aluminos_ext4_inode_allocated(const void *super,size_t slen,uint64_t capacit
     unsigned bit=(number-1)%es.s_inodes_per_group;
     return (((const unsigned char *)bitmap)[bit/8]&(1U<<(bit%8))) ? 0 : -2;
 }
+/* Journal bootstrap only: a committed checkpoint can update the descriptor
+ * checksum before its inode bitmap home page. The journal inode is permanently
+ * reserved, so verify its bit here and defer the full bitmap checksum until
+ * replay finishes. Ordinary file admission never uses this entry point. */
+int aluminos_ext4_journal_inode_allocated(const void *super,size_t slen,uint64_t capacity,
+                                         uint32_t number,const void *descriptor,
+                                         const void *bitmap,size_t length) {
+    if(!bitmap||length!=4096)return -EINVAL;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
+    int error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
+    if(number!=es.s_journal_inum)return -EINVAL;
+    uint64_t location[2];error=aluminos_ext4_inode_group(super,slen,capacity,number,descriptor,location);if(error)return error;
+    unsigned bit=(number-1)%es.s_inodes_per_group;
+    return (((const unsigned char *)bitmap)[bit/8]&(1U<<(bit%8)))?0:-EINVAL;
+}
 int aluminos_ext4_inode_view(const void *super,size_t slen,uint64_t capacity,
                             uint32_t number,const void *raw,size_t length,
                             uint64_t output[2]) {
@@ -215,6 +230,31 @@ int aluminos_ext4_namespace_touch(const void *s,size_t len,uint64_t capacity,uin
 int aluminos_ext4_inode_links_change(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns,int delta) {
     if(delta!=1&&delta!=-1)return -EINVAL;
     return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,0x8000,0,delta);
+}
+
+/* Retire an already reclaimed, last-linked regular inode. The name removal
+ * and bitmap release must share the native owner's transaction. */
+int aluminos_ext4_inode_retire(const void *s,size_t slen,uint64_t capacity,uint32_t number,
+                              void *data,size_t length,uint64_t seconds,uint32_t ns) {
+    if(!data||length!=256||!seconds)return -EINVAL;
+    union {struct ext4_inode raw;unsigned char bytes[256];} storage;
+    __builtin_memcpy(storage.bytes,data,256);
+    int error=aluminos_ext4_inode_touch(s,slen,capacity,number,storage.bytes,256,seconds,ns);if(error)return error;
+    struct ext4_inode *raw=&storage.raw;
+    if(raw->i_links_count!=1||raw->i_size_lo||raw->i_size_high||raw->i_blocks_lo||raw->i_blocks_high||
+       raw->i_file_acl_lo||raw->osd2.linux2.l_i_file_acl_high)return -EOPNOTSUPP;
+    const unsigned char *tree=(const unsigned char *)raw->i_block;
+    if(tree[2]||tree[3]||tree[6]||tree[7])return -EINVAL;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
+    error=context(s,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
+    if(number<es.s_first_ino||number==es.s_journal_inum)return -EINVAL;
+    /* e2fsprogs interprets small dtime values as orphan-list pointers. */
+    if(seconds<=es.s_inodes_count)return -EOPNOTSUPP;
+    struct inode inode={.i_sb=&sb,.i_nlink=0};
+    struct ext4_inode_info ei={.i_csum_seed=ext4_chksum(sbi.s_csum_seed,&number,4),.i_dtime=(uint32_t)seconds,.i_extra_isize=raw->i_extra_isize};
+    ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
+    native_inode_links_set(raw,&inode);native_inode_dtime_set(raw,&ei);ext4_inode_csum_set(&inode,raw,&ei);
+    __builtin_memcpy(data,storage.bytes,256);return 0;
 }
 
 /* Stage one allocation/free range, with no I/O or publication. The native

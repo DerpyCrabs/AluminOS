@@ -10,6 +10,10 @@ unsafe extern "C" {
     fn aluminos_ext4_extent_trim_last(p:*mut c_void,n:usize,parent:u32,limit:u64,seed:u32,keep:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,out:*mut u64)->c_int;
     fn aluminos_ext4_extent_drop_last_index(p:*mut c_void,n:usize,depth:u32,parent:u32,limit:u64,seed:u32,child:u64,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_extent_reset_root(p:*mut c_void,n:usize)->c_int;
+    fn aluminos_ext4_inode_group(s:*const c_void,n:usize,capacity:u64,number:u32,desc:*const c_void,out:*mut u64)->c_int;
+    fn aluminos_ext4_inode_retire(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,sec:u64,ns:u32)->c_int;
+    fn aluminos_ext4_inode_release(s:*mut c_void,n:usize,capacity:u64,number:u32,desc:*mut c_void,dlen:usize,bitmap:*mut c_void,blen:usize,raw:*const c_void,rlen:usize)->c_int;
+    fn aluminos_ext4_namespace_touch(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,sec:u64,ns:u32,directory:c_int)->c_int;
     fn aluminos_ext4_layout(s:*const c_void,n:usize,capacity:u64,out:*mut u64)->c_int;
     fn aluminos_ext4_group_zones(s:*const c_void,n:usize,capacity:u64,group:u32,desc:*const c_void,out:*mut u64)->c_int;
     fn aluminos_ext4_bitmap_change(s:*mut c_void,n:usize,capacity:u64,group:u32,desc:*mut c_void,dlen:usize,b:*mut c_void,blen:usize,first:u32,count:u32,allocate:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
@@ -20,6 +24,7 @@ pub struct Truncate<D:BlockDevice> {
     device:Option<D>,inode:Inode,ranges:ReservedRanges,size:u64,sec:u64,ns:u32,capacity:u64,
     nodes:Vec<Node>,cursor:usize,stage:u8,expected:u64,blocks:Vec<JournalBlock>,
     allocations:Vec<(u64,u32)>,free:Vec<(u64,u32)>,next:usize,released:u32,tail:Option<u64>,
+    namespace:Option<(Vec<JournalBlock>,Inode)>,
     open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
 }
 fn push<T>(v:&mut Vec<T>,value:T)->Result<(),Error>{v.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;v.push(value);Ok(())}
@@ -34,14 +39,20 @@ impl<D:BlockDevice> ReadHandle<D> {
         if self.failed||self.request.is_some()||self.reader.pending.is_some(){return Err(Error::State);}
         if size>self.len()||sec>0x7fffffff||ns>=1_000_000_000||self.reader.inode.mode&0xf000!=0x8000{return Err(Error::Unsupported);}
         let r=self.reader;if r.device.geometry().read_only||!r.device.supports_flush(){return Err(Error::Unsupported);}
-        // External xattr blocks are not owned by the extent tree.
-        if u32at(&r.inode.raw,104)!=0||u16at(&r.inode.raw,118)!=0{return Err(Error::Unsupported);}
-        let capacity=r.device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
-        let mut nodes=Vec::new();push(&mut nodes,Node{block:None,up:0,depth:r.root_depth,key:0,limit:1u64<<32,data:copy(&r.inode.root)?,changed:false})?;
-        Ok(Truncate{device:Some(r.device),inode:r.inode,ranges:r.ranges,size,sec,ns,capacity,nodes,cursor:0,stage:0,expected:0,blocks:Vec::new(),allocations:Vec::new(),free:Vec::new(),next:0,released:0,tail:None,open:None,commit:None})
+        Truncate::new(r.device,r.inode,r.ranges,size,sec,ns)
     }
 }
 impl<D:BlockDevice> Truncate<D> {
+    fn new(device:D,inode:Inode,ranges:ReservedRanges,size:u64,sec:u64,ns:u32)->Result<Self,Error>{
+        if inode.raw[104..108]!=[0;4]||inode.raw[118..120]!=[0;2]{return Err(Error::Unsupported);}
+        let depth=u32::from(u16at(&inode.root,6));
+        let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
+        let mut nodes=Vec::new();push(&mut nodes,Node{block:None,up:0,depth,key:0,limit:1u64<<32,data:copy(&inode.root)?,changed:false})?;
+        Ok(Truncate{device:Some(device),inode,ranges,size,sec,ns,capacity,nodes,cursor:0,stage:0,expected:0,blocks:Vec::new(),allocations:Vec::new(),free:Vec::new(),next:0,released:0,tail:None,namespace:None,open:None,commit:None})
+    }
+    pub(super) fn reclaim(device:D,inode:Inode,ranges:ReservedRanges,pages:Vec<JournalBlock>,parent:Inode,sec:u64,ns:u32)->Result<Self,Error>{
+        let mut op=Self::new(device,inode,ranges,0,sec,ns)?;op.namespace=Some((pages,parent));Ok(op)
+    }
     fn submit(&mut self,block:u64,stage:u8)->Result<(),Error>{self.device.as_mut().ok_or(Error::State)?.try_read(block*8,8).map_err(Error::Io)?;self.expected=block*8;self.stage=stage;Ok(())}
     fn read(&mut self)->Result<Option<Vec<u8>>,Error>{
         let Some(done)=self.device.as_mut().ok_or(Error::State)?.poll().map_err(Error::Io)? else{return Ok(None)};
@@ -79,7 +90,7 @@ impl<D:BlockDevice> Truncate<D> {
     }
     fn prepare(&mut self)->Result<(),Error>{
         self.allocations.sort_unstable_by_key(|p|p.0);let mut end=0;let mut total=0u64;
-        for &(block,count) in &self.allocations {if block<end{return Err(Error::Corrupt)}end=block+u64::from(count);total+=u64::from(count);}
+        for &(block,count) in &self.allocations {if block<end||self.blocks.iter().any(|p|p.block>=block&&p.block<block+u64::from(count)){return Err(Error::Corrupt)}end=block+u64::from(count);total+=u64::from(count);}
         let sectors=u64::from(u32at(&self.inode.raw,28))|(u64::from(u16at(&self.inode.raw,116))<<32);
         if total*8!=sectors{return Err(Error::Corrupt)}
         let keep=u32::try_from(self.size.div_ceil(4096)).map_err(|_|Error::Unsupported)?;
@@ -114,7 +125,7 @@ impl<D:BlockDevice> Truncate<D> {
     fn step(&mut self)->Result<Option<Committed<D>>,Error>{
         match self.stage {
             0=>self.submit(0,1)?,
-            1=>if let Some(data)=self.read()?{let mut layout=[0;3];status(unsafe{aluminos_ext4_layout(data[1024..2048].as_ptr().cast(),1024,self.capacity,layout.as_mut_ptr())})?;self.stage_block(0,&data)?;self.stage=2;},
+            1=>if let Some(data)=self.read()?{let mut layout=[0;3];status(unsafe{aluminos_ext4_layout(data[1024..2048].as_ptr().cast(),1024,self.capacity,layout.as_mut_ptr())})?;self.stage_block(0,&data)?;if let Some((pages,_))=&mut self.namespace{let pages=core::mem::take(pages);for page in pages{self.stage_block(page.block,&page.bytes)?;}}self.stage=2;},
             2=>{if self.cursor==self.nodes.len(){self.prepare()?;self.stage=4;}else if self.nodes[self.cursor].data.is_empty(){self.submit(self.nodes[self.cursor].block.ok_or(Error::State)?,3)?;}else{self.inspect()?;self.cursor+=1;}},
             3=>if let Some(data)=self.read()?{self.nodes[self.cursor].data=data;self.inspect()?;self.cursor+=1;self.stage=2;},
             4=>{
@@ -134,11 +145,30 @@ impl<D:BlockDevice> Truncate<D> {
             5=>if let Some(data)=self.read()?{self.stage_block(self.expected/8,&data)?;self.stage=4;},
             6=>{if let Some(block)=self.tail {if self.index(block).is_none(){self.submit(block,7)?;return Ok(None)}}
                 if self.index(self.inode.disk_block).is_none(){self.submit(self.inode.disk_block,7)?;return Ok(None)}
+                let mut release=None;
+                if self.namespace.is_some(){
+                    let per=u32at(&self.blocks[0].bytes,1024+40);let group=(self.inode.number-1)/per;let desc=1+u64::from(group)/64;
+                    let Some(di)=self.index(desc)else{self.submit(desc,7)?;return Ok(None)};let offset=(group as usize%64)*64;
+                    let mut out=[0;2];status(unsafe{aluminos_ext4_inode_group(self.blocks[0].bytes[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,self.blocks[di].bytes[offset..offset+64].as_ptr().cast(),out.as_mut_ptr())})?;
+                    if out[0]!=self.inode.disk_block{return Err(Error::Corrupt)}
+                    let Some(bi)=self.index(out[1])else{self.submit(out[1],7)?;return Ok(None)};
+                    if di==bi||di==0||bi==0||di==self.index(self.inode.disk_block).unwrap()||bi==self.index(self.inode.disk_block).unwrap(){return Err(Error::Corrupt)}
+                    release=Some((di,bi,offset));
+                }
                 if let Some(block)=self.tail{let index=self.index(block).ok_or(Error::State)?;self.blocks[index].bytes[self.size as usize%4096..].fill(0);}
                 let index=self.index(self.inode.disk_block).ok_or(Error::State)?;let offset=self.inode.disk_offset;
                 if self.blocks[index].bytes[offset..offset+256]!=self.inode.raw{return Err(Error::Corrupt)}
                 if index==0{return Err(Error::Corrupt)}let pages=self.blocks.as_mut_ptr();
                 status(unsafe{aluminos_ext4_inode_shrink((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(index)).bytes)[offset..offset+256].as_mut_ptr().cast(),256,self.inode.root.as_ptr().cast(),self.size,self.released,self.sec,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                if let Some((di,bi,descriptor_offset))=release {
+                    // Distinct admitted metadata blocks; all pointers refer to
+                    // private pages and no allocation occurs during C calls.
+                    status(unsafe{aluminos_ext4_inode_retire((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(index)).bytes)[offset..offset+256].as_mut_ptr().cast(),256,self.sec,self.ns)})?;
+                    status(unsafe{aluminos_ext4_inode_release((&mut (*pages).bytes)[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(di)).bytes)[descriptor_offset..descriptor_offset+64].as_mut_ptr().cast(),64,(*pages.add(bi)).bytes.as_mut_ptr().cast(),4096,(&(*pages.add(index)).bytes)[offset..offset+256].as_ptr().cast(),256)})?;
+                    let parent=&self.namespace.as_ref().ok_or(Error::State)?.1;let pi=self.index(parent.disk_block).ok_or(Error::State)?;
+                    if self.blocks[pi].bytes[parent.disk_offset..parent.disk_offset+256]!=parent.raw{return Err(Error::Corrupt)}
+                    status(unsafe{aluminos_ext4_namespace_touch((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,parent.number,(&mut (*pages.add(pi)).bytes)[parent.disk_offset..parent.disk_offset+256].as_mut_ptr().cast(),256,self.sec,self.ns,1)})?;
+                }
                 self.open=Some(OpenJournal::start(self.device.take().ok_or(Error::State)?)?);self.stage=8;
             },
             7=>if let Some(data)=self.read()?{self.stage_block(self.expected/8,&data)?;self.stage=6;},

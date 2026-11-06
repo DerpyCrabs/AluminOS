@@ -20,6 +20,9 @@ def prepare(source,work):
     for name in ('static __u32 ext4_inode_csum(', 'static int ext4_inode_csum_verify(', 'void ext4_inode_csum_set(', 'static int ext4_inode_blocks_set('):
         start=inode.index(name); end=inode.index('\n}\n',start)+3
         funcs+=inode[start:end]+'\n'
+    deletion='raw_inode->i_dtime = cpu_to_le32(ei->i_dtime);'
+    assert deletion in inode
+    funcs+='static void native_inode_dtime_set(struct ext4_inode *raw_inode,struct ext4_inode_info *ei) { '+deletion+' }\n'
     link_limit=next(line for line in header.splitlines() if line.startswith('#define EXT4_LINK_MAX'))
     statement='raw_inode->i_links_count = cpu_to_le16(inode->i_nlink);'
     assert statement in inode

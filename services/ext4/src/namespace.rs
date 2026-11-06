@@ -15,10 +15,10 @@ unsafe extern "C" {
 pub(super) enum Kind {Rename,Link,Unlink}
 enum State<D:BlockDevice> {
     Open(InspectFile<D>),Scan(Reading<D>),Target(ReadInode<D>),
-    Inodes(D,usize),Journal(OpenJournal<D>),Commit(Commit<D>),Rejected(D),Terminal,
+    Reclaim(crate::Truncate<D>),Inodes(D,usize),Journal(OpenJournal<D>),Commit(Commit<D>),Rejected(D),Terminal,
 }
 struct Change<D:BlockDevice> {
-    state:State<D>,kind:Kind,parents:[u32;2],destination_scan:bool,destination_start:usize,metadata:Vec<Inode>,old:Vec<u8>,new:Vec<u8>,pages:Vec<JournalBlock>,source:Option<(usize,u32)>,inodes:u32,seconds:u64,ns:u32,ranges:Option<ReservedRanges>,
+    state:State<D>,kind:Kind,open_inodes:Vec<u32>,reclaimed:bool,parents:[u32;2],destination_scan:bool,destination_start:usize,metadata:Vec<Inode>,old:Vec<u8>,new:Vec<u8>,pages:Vec<JournalBlock>,source:Option<(usize,u32)>,inodes:u32,seconds:u64,ns:u32,ranges:Option<ReservedRanges>,
 }
 pub(super) fn validate_name(bytes:&[u8])->Result<(),Error> {
     if bytes.is_empty()||bytes.len()>255||bytes==b"."||bytes==b".."||bytes.iter().any(|&b|b==0||b==b'/'){return Err(Error::Unsupported);}
@@ -47,7 +47,7 @@ impl<D:BlockDevice> Change<D> {
         let old=name(old)?;let new=name(new)?;
         let pages=Vec::new();
         let mut metadata=Vec::new();metadata.try_reserve_exact(3).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        Ok(Self{state:State::Open(reader),kind:Kind::Rename,parents,destination_scan:false,destination_start:0,metadata,old,new,pages,source:None,inodes:0,seconds,ns,ranges:None})
+        Ok(Self{state:State::Open(reader),kind:Kind::Rename,open_inodes:Vec::new(),reclaimed:false,parents,destination_scan:false,destination_start:0,metadata,old,new,pages,source:None,inodes:0,seconds,ns,ranges:None})
     }
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
         let result=self.step();if !matches!(self.state,State::Rejected(_))&&(result.is_err()||matches!(result,Ok(Some(_)))){self.state=State::Terminal;}result
@@ -102,6 +102,9 @@ impl<D:BlockDevice> Change<D> {
             State::Target(mut open)=>{
                 if let Some(target)=open.poll()? {
                     if target.mode&0xf000!=0x8000{self.state=State::Rejected(open.into_device());return Err(Error::Unsupported);}
+                    let last=self.kind==Kind::Unlink&&u16::from_le_bytes(target.raw[26..28].try_into().unwrap())==1;
+                    if last&&(self.open_inodes.contains(&target.number)||self.seconds==0||target.raw[104..108]!=[0;4]||target.raw[118..120]!=[0;2]){self.state=State::Rejected(open.into_device());return Err(Error::Unsupported);}
+                    self.reclaimed=last;
                     let source=self.source.ok_or(Error::State)?.0;
                     let apply=|page:&mut JournalBlock,parent:&Inode,name:&[u8],insert:i32|unsafe{
                         // SAFETY: privately staged page, live name, scalar validated inode identity.
@@ -133,6 +136,9 @@ impl<D:BlockDevice> Change<D> {
                     self.pages.push(JournalBlock{block:inode.disk_block,bytes:data[..].try_into().unwrap()});
                     if let Some(next)=(index+1..self.metadata.len()).find(|&i|!self.pages.iter().any(|p|p.block==self.metadata[i].disk_block)) {
                         device.try_read(self.metadata[next].disk_block*8,8).map_err(Error::Io)?;self.state=State::Inodes(device,next);
+                    }else if self.reclaimed {
+                        let target=self.metadata.last().ok_or(Error::State)?.clone();let parent=self.metadata[0].clone();
+                        self.state=State::Reclaim(crate::Truncate::reclaim(device,target,self.ranges.take().ok_or(Error::State)?,core::mem::take(&mut self.pages),parent,self.seconds,self.ns)?);
                     }else{self.state=State::Journal(OpenJournal::start(device)?);}
                 }else{self.state=State::Inodes(device,index);}
             },
@@ -152,6 +158,11 @@ impl<D:BlockDevice> Change<D> {
                     }
                     self.state=State::Commit(writer.commit(&self.pages,self.seconds,self.ns)?);self.pages=Vec::new();
                 }else{self.state=State::Journal(open);}
+            },
+            State::Reclaim(mut op)=>match op.poll(){
+                Ok(None)=>self.state=State::Reclaim(op),
+                Ok(Some(done))=>return Ok(Some(done)),
+                Err(error)=>{if let Ok((device,ranges))=op.into_unmodified(){self.ranges=Some(ranges);self.state=State::Rejected(device);}return Err(error)},
             },
             State::Commit(mut op)=>{let result=op.poll()?;if result.is_none(){self.state=State::Commit(op);}return Ok(result);},
             State::Terminal|State::Rejected(_)=>return Err(Error::State),
@@ -181,13 +192,14 @@ impl<D:BlockDevice> Link<D> {
     pub(crate) fn into_unmodified(self)->Result<(D,ReservedRanges),Error>{self.change.into_unmodified()}
 }
 
-/// Journaled removal of one regular-file name. Last-link removal currently
-/// fails before writes; it requires the orphan/reclamation transaction path.
+/// Journaled removal of a regular-file name, reclaiming the last-linked inode
+/// in the same transaction when no open handles remain. Open last-link removal
+/// still requires the orphan recovery path and is rejected before writes.
 pub struct Unlink<D:BlockDevice>{change:Change<D>}
 impl<D:BlockDevice> Unlink<D> {
     pub fn start(device:D,directory:u32,name:&[u8],seconds:u64,ns:u32)->Result<Self,Error>{let mut change=Change::between(device,directory,name,directory,name,seconds,ns)?;change.kind=Kind::Unlink;Ok(Self{change})}
-    pub(crate) fn admitted(device:D,ranges:ReservedRanges,directory:u32,name:&[u8],seconds:u64,ns:u32)->Result<Self,Error>{let mut change=Change::admitted(device,ranges,[directory,directory],name,name,seconds,ns)?;change.kind=Kind::Unlink;Ok(Self{change})}
+    pub(crate) fn admitted(device:D,ranges:ReservedRanges,directory:u32,name:&[u8],seconds:u64,ns:u32,open_inodes:Vec<u32>)->Result<Self,Error>{let mut change=Change::admitted(device,ranges,[directory,directory],name,name,seconds,ns)?;change.kind=Kind::Unlink;change.open_inodes=open_inodes;Ok(Self{change})}
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error>{self.change.poll()}
-    pub(crate) fn target(&self)->Result<u32,Error>{self.change.target()}
+    pub(crate) fn target(&self)->Result<u32,Error>{if self.change.reclaimed{Ok(0)}else{self.change.target()}}
     pub(crate) fn into_unmodified(self)->Result<(D,ReservedRanges),Error>{self.change.into_unmodified()}
 }

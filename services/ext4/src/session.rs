@@ -83,11 +83,16 @@ impl<D:BlockDevice> WriteSession<D> {
         if seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
         let index=s.index(directory)?;let number=s.files[index].file.as_ref().ok_or(Error::State)?.inode.number;
         let dest=s.files[s.index(destination)?].file.as_ref().ok_or(Error::State)?.inode.number;let parents=[number,dest];
+        let mut open_inodes=Vec::new();
+        if kind==Kind::Unlink {
+            open_inodes.try_reserve_exact(s.files.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+            for entry in &s.files{open_inodes.push(entry.file.as_ref().ok_or(Error::State)?.inode.number);}
+        }
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else{unreachable!()};
         s.state=match kind {
             Kind::Link=>State::Linking(crate::Link::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?,parents,destination),
             Kind::Rename=>State::Renaming(crate::Rename::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?,parents,directory),
-            Kind::Unlink=>State::Unlinking(crate::Unlink::admitted(device,ranges,number,old.as_bytes(),seconds,ns)?,number,directory),
+            Kind::Unlink=>State::Unlinking(crate::Unlink::admitted(device,ranges,number,old.as_bytes(),seconds,ns,open_inodes)?,number,directory),
         };Ok(())
     }
     /// All current writes are synchronous. Still submit a real device barrier;
