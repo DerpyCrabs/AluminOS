@@ -170,7 +170,7 @@ int aluminos_ext4_inode_tree(const void *super,size_t slen,uint64_t capacity,
  * epoch timestamps and inode flags requiring policy are not yet writable. */
 static int native_inode_touch(const void *super,size_t slen,uint64_t capacity,
                              uint32_t number,void *data,size_t len,
-                             uint64_t seconds,uint32_t nanoseconds,uint16_t kind,int mtime) {
+                             uint64_t seconds,uint32_t nanoseconds,uint16_t kind,int mtime,int link) {
     int error=aluminos_ext4_inode(super,slen,capacity,number,data,len);
     if (error) return error;
     if (seconds>0x7fffffff || nanoseconds>=1000000000) return -EOPNOTSUPP;
@@ -189,6 +189,10 @@ static int native_inode_touch(const void *super,size_t slen,uint64_t capacity,
         (raw->i_flags&~(0x80000U|0x40U|0x80U)) || !(raw->i_flags&0x80000U) ||
         !EXT4_FITS_IN_INODE(raw,&ei,i_mtime_extra) ||
         !EXT4_FITS_IN_INODE(raw,&ei,i_ctime_extra)) return -EOPNOTSUPP;
+    if(link) {
+        if(raw->i_links_count>=EXT4_LINK_MAX)return -31;
+        inode.i_nlink=raw->i_links_count+1;native_inode_links_set(raw,&inode);
+    }
     if(mtime)raw->i_mtime=cpu_to_le32((uint32_t)seconds);
     raw->i_ctime=cpu_to_le32((uint32_t)seconds);
     if(mtime)raw->i_mtime_extra=cpu_to_le32(nanoseconds<<2);
@@ -199,11 +203,15 @@ static int native_inode_touch(const void *super,size_t slen,uint64_t capacity,
 }
 
 int aluminos_ext4_inode_touch(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns) {
-    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,0x8000,1);
+    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,0x8000,1,0);
 }
 int aluminos_ext4_namespace_touch(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns,int directory) {
     if(directory!=0&&directory!=1)return -EINVAL;
-    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,directory?0x4000:0x8000,directory);
+    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,directory?0x4000:0x8000,directory,0);
+}
+
+int aluminos_ext4_inode_link(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns) {
+    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,0x8000,0,1);
 }
 
 /* Stage one allocation/free range, with no I/O or publication. The native

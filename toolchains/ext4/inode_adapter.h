@@ -16,7 +16,7 @@ struct ext4_sb_info {
     uint16_t s_desc_size, s_inode_size;
 };
 struct super_block { struct ext4_sb_info *native; };
-struct inode { struct super_block *i_sb; uint64_t i_blocks; unsigned i_blkbits; uint32_t native_flags; };
+struct inode { struct super_block *i_sb; uint64_t i_blocks; unsigned i_blkbits; uint32_t native_flags;unsigned i_nlink; };
 struct ext4_inode_info { uint32_t i_csum_seed; unsigned i_extra_isize; struct inode vfs_inode; };
 #define EXT4_SB(sb) ((sb)->native)
 #define EXT4_INODE_SIZE(sb) (EXT4_SB(sb)->s_inode_size)

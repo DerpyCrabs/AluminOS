@@ -380,6 +380,6 @@ pub use overwrite::Overwrite;
 mod append;
 pub use append::Append;
 
-#[path="rename.rs"]
-mod rename;
-pub use rename::Rename;
+#[path="namespace.rs"]
+mod namespace;
+pub use namespace::{Rename,Link};

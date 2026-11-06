@@ -1169,18 +1169,24 @@ fn directory_name_at(stable:BTreeMap<u64,Vec<u8>>,directory:u32,name:&[u8])->Res
     panic!("lookup timeout")
 }
 #[test]
-fn rename_journals_namespace_and_inodes_atomically_across_power_cuts() {rename_crash_case(2,"/renamed-file");}
+fn rename_journals_namespace_and_inodes_atomically_across_power_cuts() {rename_crash_case(2,"/renamed-file",false);}
 #[test]
-fn cross_directory_rename_journals_both_parents_atomically_across_power_cuts() {rename_crash_case(11,"/lost+found/renamed-file");}
-fn rename_crash_case(destination:u32,new_path:&str) {
+fn cross_directory_rename_journals_both_parents_atomically_across_power_cuts() {rename_crash_case(11,"/lost+found/renamed-file",false);}
+#[test]
+fn hardlink_journals_new_name_and_link_count_together_across_power_cuts() {rename_crash_case(11,"/lost+found/renamed-file",true);}
+fn rename_crash_case(destination:u32,new_path:&str,link:bool) {
     let (disk,state)=setup();let disk=clean_disk(disk);let old=state.borrow().stable.clone();
     let expected=read_contents(fresh_stable(old.clone()));
     let source=std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap();
     let before=std::process::Command::new("debugfs").args(["-R","stat /extent-probe"]).arg(&source).output().unwrap();
-    let mut rename=aluminos_ext4::Rename::between(disk,2,b"extent-probe",destination,b"renamed-file",123456789,1234).unwrap();
+    let mut poll:Box<dyn FnMut()->Result<Option<aluminos_ext4::Committed<Disk>>,Error>>=if link {
+        let mut op=aluminos_ext4::Link::between(disk,2,b"extent-probe",destination,b"renamed-file",123456789,1234).unwrap();Box::new(move||op.poll())
+    }else{
+        let mut op=aluminos_ext4::Rename::between(disk,2,b"extent-probe",destination,b"renamed-file",123456789,1234).unwrap();Box::new(move||op.poll())
+    };
     let mut cuts=Vec::new();let mut committed=None;
     for _ in 0..10000 {
-        let done=rename.poll().unwrap();let ack=done.is_some();
+        let done=poll().unwrap();let ack=done.is_some();
         cuts.push((state.borrow().stable.clone(),ack));
         let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,ack));
         if ack{committed=done;break;}
@@ -1205,11 +1211,11 @@ fn rename_crash_case(destination:u32,new_path:&str) {
         if !clean{drop(clean_disk(disk));}
         let recovered=reboot.borrow().stable.clone();
         let old_name=directory_name(recovered.clone(),b"extent-probe");let new_name=directory_name_at(recovered.clone(),destination,b"renamed-file");
-        let renamed=match (old_name,new_name){(Ok(12),Err(Error::NotFound))=>false,(Err(Error::NotFound),Ok(12))=>true,pair=>panic!("split namespace: {pair:?}")};
+        let renamed=match (old_name,new_name){(Ok(12),Err(Error::NotFound))=>false,(Err(Error::NotFound),Ok(12)) if !link=>true,(Ok(12),Ok(12)) if link=>true,pair=>panic!("split namespace: {pair:?}")};
         if ack{assert!(renamed);}
         for &home in &homes{assert_eq!(block_contents(&recovered,home),block_contents(if renamed{&new}else{&old},home),"rename inode/dir split at {home}");}
     }
-    let path=save_image(&state.borrow(),&format!("rename-{destination}"));
+    let path=save_image(&state.borrow(),&format!("namespace-{destination}-{link}"));
     let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
     assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
     let cat=std::process::Command::new("debugfs").args(["-R",&format!("cat {new_path}")]).arg(&path).output().unwrap();assert_eq!(cat.stdout,expected);
@@ -1285,4 +1291,40 @@ fn session_moves_file_between_directories_preserving_open_handles() {
     for id in [file,root,folder]{session.close(id).unwrap();}assert!(session.release().is_ok());
     let path=save_image(&state.borrow(),"cross-directory-session");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();
     assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+}
+
+#[test]
+fn session_hardlink_shares_file_data_and_refreshes_inode_link_count() {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session) else{panic!("root")};
+    session.open_directory("/lost+found").unwrap();let SessionEvent::Opened(folder)=session_event(&mut session) else{panic!("folder")};
+    for (destination,name,path) in [(root,"root-link","/root-link"),(folder,"nested-link","/lost+found/nested-link")] {
+        session.link(root,"extent-probe",destination,name,300,0).unwrap();let SessionEvent::Linked{directory}=session_event(&mut session) else{panic!("link event")};assert_eq!(directory,destination);
+        session.open_path(path).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session) else{panic!("link open")};
+        session.overwrite_at(file,0,b"link",301,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:4,..}));
+        session.read_at(alias,0,4).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session) else{panic!("alias read")};assert_eq!(bytes,b"link");
+        session.append(alias,b"tail",302,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:4,..}));assert_eq!(session.len(file),session.len(alias));
+        let writes=state.borrow().writes;session.link(root,"extent-probe",destination,name,303,0).unwrap();let mut rejected=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Exists)=>{rejected=true;break;},_=>panic!("duplicate link")}}assert!(rejected);assert_eq!(state.borrow().writes,writes);
+        session.fsync(destination).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Synced(_)));session.close(alias).unwrap();
+    }
+    for id in [file,root,folder]{session.close(id).unwrap();}assert!(session.release().is_ok());
+    let path=save_image(&state.borrow(),"session-hardlinks");let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+    assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+    let stat=std::process::Command::new("debugfs").args(["-R","stat /extent-probe"]).arg(path).output().unwrap();assert!(String::from_utf8_lossy(&stat.stdout).contains("Links: 3"));
+}
+#[test]
+fn link_limit_rejection_keeps_session_and_disk_unchanged() {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);patch_inode(&state,|raw|raw[26..28].copy_from_slice(&65000u16.to_le_bytes()));
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session) else{panic!("root")};
+    let before=state.borrow().stable.clone();let writes=state.borrow().writes;
+    session.link(root,"extent-probe",root,"too-many",300,0).unwrap();let mut rejected=false;
+    for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::TooManyLinks)=>{rejected=true;break;},_=>panic!("link limit")}}
+    assert!(rejected);assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,before);
+    session.read_at(file,0,1).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session) else{panic!("read after rejection")};assert_eq!(bytes,b"R");
+    session.close(file).unwrap();session.close(root).unwrap();assert!(session.release().is_ok());
 }

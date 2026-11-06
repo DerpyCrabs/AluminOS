@@ -20,6 +20,10 @@ def prepare(source,work):
     for name in ('static __u32 ext4_inode_csum(', 'static int ext4_inode_csum_verify(', 'void ext4_inode_csum_set(', 'static int ext4_inode_blocks_set('):
         start=inode.index(name); end=inode.index('\n}\n',start)+3
         funcs+=inode[start:end]+'\n'
+    link_limit=next(line for line in header.splitlines() if line.startswith('#define EXT4_LINK_MAX'))
+    statement='raw_inode->i_links_count = cpu_to_le16(inode->i_nlink);'
+    assert statement in inode
+    funcs+=link_limit+'\nstatic void native_inode_links_set(struct ext4_inode *raw_inode,struct inode *inode) { '+statement+' }\n'
     bitmap=(source/'fs/ext4/bitmap.c').read_text()
     start=bitmap.index('int ext4_inode_bitmap_csum_verify('); end=bitmap.index('\n}\n',start)+3
     funcs+=bitmap[:bitmap.index('#include')]+bitmap[start:end]+'\n'
