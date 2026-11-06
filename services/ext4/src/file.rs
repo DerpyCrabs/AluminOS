@@ -57,10 +57,11 @@ impl<D:BlockDevice> InspectFile<D> {
         if self.poll()?.is_some(){return Err(Error::State);}
         Ok(None)
     }
-    pub(crate) fn poll_open(&mut self)->Result<Option<ReadHandle<D>>,Error> {
+    pub(crate) fn poll_open(&mut self)->Result<Option<ReadHandle<D>>,Error> {self.poll_open_kind(false)}
+    pub(crate) fn poll_open_kind(&mut self,directory:bool)->Result<Option<ReadHandle<D>>,Error> {
+        if self.directory!=directory{return Err(Error::Unsupported);}
         if matches!(&self.state,State::Reading(reader) if !reader.reserving) {
             let State::Reading(reader)=core::mem::replace(&mut self.state,State::Terminal) else {unreachable!()};
-            if self.directory {return Err(Error::Unsupported);}
             return Ok(Some(ReadHandle{reader,request:None,failed:false}));
         }
         if self.poll()?.is_some() {return Err(Error::State);}
@@ -369,7 +370,7 @@ impl<D:BlockDevice> ReadHandle<D> {
 
 #[path="session.rs"]
 mod session;
-pub use session::{ReadMount,ReadSession,WriteSession,FileId,SessionEvent};
+pub use session::{ReadMount,ReadSession,WriteSession,FileId,FileKind,SessionEvent};
 
 #[path="overwrite.rs"]
 mod overwrite;

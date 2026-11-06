@@ -37,6 +37,10 @@ impl<D:BlockDevice> InspectDirectory<D> {
         if !self.successful {return Err(Error::State);}
         self.reader.next_file(self.found.ok_or(Error::State)?)
     }
+    pub(crate) fn open_directory(self)->Result<InspectFile<D>,Error> {
+        if !self.successful {return Err(Error::State);}
+        self.reader.next_inode(self.found.ok_or(Error::State)?,true)
+    }
     pub fn poll(&mut self)->Result<Option<u32>,Error> {
         if self.terminal {return Err(Error::State);}
         let result=self.step();

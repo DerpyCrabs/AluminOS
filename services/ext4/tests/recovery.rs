@@ -1129,3 +1129,33 @@ fn session_keeps_handles_after_unpublished_allocation_failure() {
         session.close(id).unwrap();assert!(session.release().is_ok());
     }
 }
+
+#[test]
+fn directory_handles_sync_without_exposing_metadata_as_regular_file_bytes() {
+    use aluminos_ext4::{ReadSession,SessionEvent,FileKind};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    assert_eq!(session.kind(file),Ok(FileKind::Regular));
+    for path in ["/","/lost+found"] {
+        session.open_directory(path).unwrap();let SessionEvent::Opened(dir)=session_event(&mut session) else {panic!("directory open")};
+        assert_eq!(session.kind(dir),Ok(FileKind::Directory));
+        let writes=state.borrow().writes;let stable=state.borrow().stable.clone();
+        assert_eq!(session.read_at(dir,0,4096),Err(Error::Unsupported));
+        assert_eq!(session.overwrite_at(dir,0,b"corrupt directory",300,0),Err(Error::Unsupported));
+        assert_eq!(session.append(dir,b"bad",300,0),Err(Error::Unsupported));
+        assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,stable);
+        session.fsync(dir).unwrap();let SessionEvent::Synced(id)=session_event(&mut session) else {panic!("directory sync")};assert_eq!(id,dir);
+        session.close(dir).unwrap();assert_eq!(session.kind(dir),Err(Error::State));
+    }
+    for (path,directory) in [("/extent-probe",true),("/lost+found",false)] {
+        if directory{session.open_directory(path).unwrap();}else{session.open_path(path).unwrap();}
+        let mut rejected=false;
+        for _ in 0..10000 {match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break;},other=>{assert!(other.is_err());panic!("wrong kind result");}}}
+        assert!(rejected);
+        session.read_at(file,0,1).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session) else {panic!("existing file survived")};assert_eq!(bytes,b"R");
+    }
+    session.open_directory("/lost+found/nested/child").unwrap();
+    let mut rejected=false;
+    for _ in 0..10000 {match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break;},_=>panic!("non-directory ancestor accepted")}}
+    assert!(rejected);session.close(file).unwrap();assert!(session.release().is_ok());
+}

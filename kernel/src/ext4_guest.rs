@@ -185,10 +185,17 @@ fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Ba
     if !matches!(write_session_event(&mut session)?,aluminos_ext4::SessionEvent::Synced(id) if id==first){return Err("session fsync event");}
     session.fdatasync(second).map_err(|_|"session fdatasync start")?;
     if !matches!(write_session_event(&mut session)?,aluminos_ext4::SessionEvent::Synced(id) if id==second){return Err("session fdatasync event");}
+    session.open_directory("/").map_err(|_|"session directory start")?;
+    let aluminos_ext4::SessionEvent::Opened(directory)=write_session_event(&mut session)? else {return Err("session directory event");};
+    if session.kind(directory)!=Ok(aluminos_ext4::FileKind::Directory){return Err("session directory kind");}
+    if session.append(directory,b"bad",123456789,0)!=Err(aluminos_ext4::Error::Unsupported){return Err("session directory write accepted");}
+    session.fsync(directory).map_err(|_|"session directory fsync start")?;
+    if !matches!(write_session_event(&mut session)?,aluminos_ext4::SessionEvent::Synced(id) if id==directory){return Err("session directory fsync event");}
+    session.close(directory).map_err(|_|"session close directory")?;
     session.close(first).map_err(|_|"session close first")?;
     session.close(second).map_err(|_|"session close second")?;
     let _device=session.release().map_err(|_|"session release")?;
-    writeln!(out,"AluminOS: EXT4 writable handles=2 aliases=coherent mutations=2 syncs=2 release=clean").map_err(|_|"console")?;
+    writeln!(out,"AluminOS: EXT4 writable handles=3 directories=1 aliases=coherent mutations=2 syncs=3 release=clean").map_err(|_|"console")?;
     Ok(())
 }
 

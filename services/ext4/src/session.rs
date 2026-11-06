@@ -9,6 +9,8 @@ use core::sync::atomic::{AtomicU64,Ordering};
 static NEXT_SESSION:AtomicU64=AtomicU64::new(1);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct FileId {session:u64,id:u64}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum FileKind {Regular,Directory}
 struct Parked {inode:Inode,depth:u32,cache:Vec<(u64,Vec<u8>)>}
 struct Entry {id:u64,file:Option<Parked>}
 enum State<D:BlockDevice> {
@@ -17,7 +19,7 @@ enum State<D:BlockDevice> {
     Appending(crate::Append<D>,u32,usize,FileId),Overwriting(crate::Overwrite<D>,u32,usize,FileId),
     Checkpoint(crate::ReplayWrite<D>,u32,usize,FileId),Finishing(crate::FinishRecovery<D>,u32,usize,FileId),
     Refresh(ReadInode<D>,ReservedRanges,usize,FileId),
-    Reading(ReadHandle<D>,usize),Lookup(InspectDirectory<D>,Vec<u8>,usize),PathFile(InspectFile<D>),Failed,
+    Reading(ReadHandle<D>,usize),Lookup(InspectDirectory<D>,Vec<u8>,usize,bool),PathFile(InspectFile<D>,bool),Failed,
 }
 pub enum SessionEvent {Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId)}
 pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64}
@@ -57,6 +59,7 @@ impl<D:BlockDevice> WriteSession<D> {
         let s=&mut self.session;
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
         let index=s.index(id)?;
+        if s.kind(id)?!=FileKind::Regular{return Err(Error::Unsupported);}
         if input.is_empty()||input.len()>65536||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
         if let Some(offset)=offset {if offset.checked_add(input.len() as u64).is_none_or(|end|end>s.len(id).unwrap_or(0)){return Err(Error::Unsupported);}}
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else {unreachable!()};
@@ -129,6 +132,13 @@ impl<D:BlockDevice> ReadSession<D> {
         if let State::Reading(handle,active)=&self.state {if *active==index{return Ok(handle.len());}}
         Err(Error::State)
     }
+    pub fn kind(&self,id:FileId)->Result<FileKind,Error> {
+        let index=self.index(id)?;
+        let mode=if let Some(file)=&self.files[index].file{file.inode.mode}
+            else if let State::Reading(handle,active)=&self.state {if *active!=index{return Err(Error::State);}handle.reader.inode.mode}
+            else{return Err(Error::State);};
+        match mode&0xf000 {0x8000=>Ok(FileKind::Regular),0x4000=>Ok(FileKind::Directory),_=>Err(Error::Corrupt)}
+    }
     /// Internal inode opening: caller resolves namespace/permissions separately.
     /// Allocation, checksum and file type are verified before publishing an ID.
     pub fn open_inode(&mut self,number:u32)->Result<(),Error> {
@@ -140,19 +150,26 @@ impl<D:BlockDevice> ReadSession<D> {
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed) else {unreachable!()};
         self.state=State::Opening(ReadInode::start(device,number)?,ranges);Ok(())
     }
-    pub fn open_path(&mut self,path:&str)->Result<(),Error> {
+    pub fn open_path(&mut self,path:&str)->Result<(),Error> {self.open_path_kind(path,false)}
+    /// Open a directory capability for namespace operations and synchronization.
+    /// Raw directory blocks are not exposed through the regular-file read API.
+    pub fn open_directory(&mut self,path:&str)->Result<(),Error> {self.open_path_kind(path,true)}
+    fn open_path_kind(&mut self,path:&str,directory:bool)->Result<(),Error> {
         if !matches!(self.state,State::Idle(..)){return Err(Error::State);}
-        let path=crate::path::prepare(path)?;
+        let root=directory&&path=="/";
+        let path=if root{Vec::new()}else{crate::path::prepare(path)?};
         if self.files.len()>=64||self.next==u64::MAX{return Err(Error::Io(aluminos_block::Error::Resources));}
         self.files.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        let end=path[1..].iter().position(|&b|b==b'/').map_or(path.len(),|n|n+1);
+        let end=if root{0}else{path[1..].iter().position(|&b|b==b'/').map_or(path.len(),|n|n+1)};
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed) else {unreachable!()};
+        if root{self.state=State::PathFile(InspectFile::admitted_directory(device,ranges,2)?,true);return Ok(());}
         let lookup=InspectDirectory::admitted(device,ranges,&path[1..end])?;
-        self.state=State::Lookup(lookup,path,end);Ok(())
+        self.state=State::Lookup(lookup,path,end,directory);Ok(())
     }
     pub fn read_at(&mut self,id:FileId,offset:u64,length:usize)->Result<(),Error> {
         if !matches!(self.state,State::Idle(..)){return Err(Error::State);}
         let index=self.index(id)?;
+        if self.kind(id)?!=FileKind::Regular{return Err(Error::Unsupported);}
         if length>65536{return Err(Error::Unsupported);}
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed) else {unreachable!()};
         let file=self.files[index].file.take().ok_or(Error::State)?;
@@ -212,14 +229,14 @@ impl<D:BlockDevice> ReadSession<D> {
                     self.state=State::Idle(op.into_device(),ranges);Ok(Some(SessionEvent::Written{file:id,bytes}))
                 },
             },
-            State::Lookup(mut lookup,path,next)=>match lookup.poll() {
-                Ok(None)=>{self.state=State::Lookup(lookup,path,next);Ok(None)},
+            State::Lookup(mut lookup,path,next,directory)=>match lookup.poll() {
+                Ok(None)=>{self.state=State::Lookup(lookup,path,next,directory);Ok(None)},
                 Ok(Some(_))=>{
-                    if next==path.len(){self.state=State::PathFile(lookup.open_file()?);}
+                    if next==path.len(){self.state=State::PathFile(if directory{lookup.open_directory()?}else{lookup.open_file()?},directory);}
                     else {
                         let start=next+1;
                         let end=path[start..].iter().position(|&b|b==b'/').map_or(path.len(),|n|start+n);
-                        self.state=State::Lookup(lookup.next_directory(&path[start..end])?,path,end);
+                        self.state=State::Lookup(lookup.next_directory(&path[start..end])?,path,end,directory);
                     }
                     Ok(None)
                 },
@@ -228,8 +245,8 @@ impl<D:BlockDevice> ReadSession<D> {
                 },
                 Err(error)=>Err(error),
             },
-            State::PathFile(mut file)=>match file.poll_open() {
-                Ok(None)=>{self.state=State::PathFile(file);Ok(None)},
+            State::PathFile(mut file,directory)=>match file.poll_open_kind(directory) {
+                Ok(None)=>{self.state=State::PathFile(file,directory);Ok(None)},
                 Ok(Some(handle))=>{
                     let (device,ranges,file)=park(handle)?;
                     let id=FileId{session:self.identity,id:self.next};self.next+=1;
