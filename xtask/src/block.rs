@@ -319,6 +319,6 @@ pub fn classify_ext4(serial: &str) -> Result<(), String> {
 
 pub fn classify_ext4_replay(serial: &str) -> Result<(), String> {
     let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ") || line.starts_with("AluminOS: TEST ") || line.starts_with("AluminOS: BLOCK FAIL")).collect();
-    if lines != ["AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved", "AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2 mount=verified paths=verified", "AluminOS: EXT4 overwrite offset=113 bytes=2711 data=journaled inode=journaled checkpoint=verified", "AluminOS: EXT4 append bytes=4096 size=73728 allocation=journaled checkpoint=verified", "AluminOS: EXT4 writable handles=2 aliases=coherent mutations=2 release=clean", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 replay evidence".into());}
+    if lines != ["AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved", "AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2 mount=verified paths=verified", "AluminOS: EXT4 overwrite offset=113 bytes=2711 data=journaled inode=journaled checkpoint=verified", "AluminOS: EXT4 append bytes=4096 size=73728 allocation=journaled checkpoint=verified", "AluminOS: EXT4 writable handles=2 aliases=coherent mutations=2 syncs=2 release=clean", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 replay evidence".into());}
     Ok(())
 }

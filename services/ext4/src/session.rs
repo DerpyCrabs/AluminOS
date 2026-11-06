@@ -3,7 +3,7 @@
 extern crate alloc;
 use super::{ReadHandle,Reading};
 use crate::{Error,Inode,ReadInode,ReservedRanges,InspectDirectory,InspectFile};
-use aluminos_block::BlockDevice;
+use aluminos_block::{BlockDevice,Completion};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64,Ordering};
 static NEXT_SESSION:AtomicU64=AtomicU64::new(1);
@@ -12,13 +12,14 @@ pub struct FileId {session:u64,id:u64}
 struct Parked {inode:Inode,depth:u32,cache:Vec<(u64,Vec<u8>)>}
 struct Entry {id:u64,file:Option<Parked>}
 enum State<D:BlockDevice> {
+    Sync(D,ReservedRanges,FileId,bool),
     Idle(D,ReservedRanges),Opening(ReadInode<D>,ReservedRanges),
     Appending(crate::Append<D>,u32,usize,FileId),Overwriting(crate::Overwrite<D>,u32,usize,FileId),
     Checkpoint(crate::ReplayWrite<D>,u32,usize,FileId),Finishing(crate::FinishRecovery<D>,u32,usize,FileId),
     Refresh(ReadInode<D>,ReservedRanges,usize,FileId),
     Reading(ReadHandle<D>,usize),Lookup(InspectDirectory<D>,Vec<u8>,usize),PathFile(InspectFile<D>),Failed,
 }
-pub enum SessionEvent {Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize}}
+pub enum SessionEvent {Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId)}
 pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
@@ -40,6 +41,18 @@ impl<D:BlockDevice> WriteSession<D> {
     pub fn overwrite_at(&mut self,id:FileId,offset:u64,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         self.mutate(id,Some(offset),input,seconds,ns)
     }
+    /// All current writes are synchronous. Still submit a real device barrier;
+    /// publishing Synced requires its completion, never just queue submission.
+    pub fn fsync(&mut self,id:FileId)->Result<(),Error> {
+        let s=&mut self.session;
+        if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
+        s.index(id)?;
+        let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else {unreachable!()};
+        s.state=State::Sync(device,ranges,id,false);Ok(())
+    }
+    /// With full data journaling this includes metadata needed to retrieve the
+    /// data (and currently also timestamps), a stronger guarantee than required.
+    pub fn fdatasync(&mut self,id:FileId)->Result<(),Error> {self.fsync(id)}
     fn mutate(&mut self,id:FileId,offset:Option<u64>,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         let s=&mut self.session;
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
@@ -48,6 +61,7 @@ impl<D:BlockDevice> WriteSession<D> {
         if let Some(offset)=offset {if offset.checked_add(input.len() as u64).is_none_or(|end|end>s.len(id).unwrap_or(0)){return Err(Error::Unsupported);}}
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else {unreachable!()};
         let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
+        if offset.is_none(){s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});}
         let handle=resume(device,ranges,file);
         s.state=if let Some(offset)=offset {State::Overwriting(handle.overwrite_at(offset,input,seconds,ns)?,number,input.len(),id)}
             else {State::Appending(handle.append(input,seconds,ns)?,number,input.len(),id)};
@@ -155,9 +169,22 @@ impl<D:BlockDevice> ReadSession<D> {
     }
     pub fn poll(&mut self)->Result<Option<SessionEvent>,Error> {
         match core::mem::replace(&mut self.state,State::Failed) {
-            State::Appending(mut op,number,bytes,id)=>match op.poll()? {
-                None=>{self.state=State::Appending(op,number,bytes,id);Ok(None)},
-                Some(done)=>{self.state=State::Checkpoint(done.checkpoint()?,number,bytes,id);Ok(None)},
+            State::Sync(mut device,ranges,id,submitted)=>{
+                if !submitted {
+                    device.try_flush().map_err(Error::Io)?;self.state=State::Sync(device,ranges,id,true);Ok(None)
+                }else{match device.poll().map_err(Error::Io)? {
+                    None=>{self.state=State::Sync(device,ranges,id,true);Ok(None)},
+                    Some(Completion::Flush)=>{self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Synced(id)))},
+                    _=>Err(Error::Corrupt),
+                }}
+            },
+            State::Appending(mut op,number,bytes,id)=>match op.poll() {
+                Ok(None)=>{self.state=State::Appending(op,number,bytes,id);Ok(None)},
+                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,number,bytes,id);Ok(None)},
+                Err(error)=>{
+                    if let Ok((device,ranges))=op.into_unmodified(){self.state=State::Idle(device,ranges);}
+                    Err(error)
+                },
             },
             State::Overwriting(mut op,number,bytes,id)=>match op.poll()? {
                 None=>{self.state=State::Overwriting(op,number,bytes,id);Ok(None)},

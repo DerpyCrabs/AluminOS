@@ -874,24 +874,7 @@ fn append_refuses_busy_oversized_empty_and_read_failures_without_writes() {
 fn append_distinguishes_full_disk_fragmentation_and_bad_bitmap_without_writes() {
     for mode in 0..3 {
         let (disk,state)=setup();let disk=clean_disk(disk);
-        let mut descriptor=block_contents(&state.borrow().stable,8);
-        let bitmap_sector=(u64::from(u32::from_le_bytes(descriptor[..4].try_into().unwrap()))|
-            (u64::from(u32::from_le_bytes(descriptor[32..36].try_into().unwrap()))<<32))*8;
-        let mut bitmap=block_contents(&state.borrow().stable,bitmap_sector);
-        if mode==0{bitmap.fill(255);}
-        else if mode==1 {for i in 0..32768 {if i%2==1 {bitmap[i/8]|=1<<(i%8);}}}
-        let free=bitmap.iter().map(|b|b.count_zeros()).sum::<u32>();
-        let mut sb=state.borrow().stable[&2].clone();let seed=crc(!0,&sb[104..120]);
-        let sum=crc(seed,&bitmap);
-        descriptor[24..26].copy_from_slice(&(sum as u16).to_le_bytes());descriptor[56..58].copy_from_slice(&((sum>>16) as u16).to_le_bytes());
-        descriptor[12..14].copy_from_slice(&(free as u16).to_le_bytes());descriptor[44..46].copy_from_slice(&((free>>16) as u16).to_le_bytes());
-        descriptor[30..32].fill(0);let sum=crc(crc(seed,&0u32.to_le_bytes()),&descriptor[..64]);descriptor[30..32].copy_from_slice(&(sum as u16).to_le_bytes());
-        sb[12..16].copy_from_slice(&free.to_le_bytes());sb[344..348].fill(0);
-        let sum=crc(!0,&sb[..1020]);sb[1020..1024].copy_from_slice(&sum.to_le_bytes());
-        if mode==2 {bitmap[4095]^=1;}
-        {
-            let mut s=state.borrow_mut();persist(&mut s.stable,2,sb);persist(&mut s.stable,8,descriptor);persist(&mut s.stable,bitmap_sector,bitmap);
-        }
+        alter_allocation_bitmap(&state,mode);
         let mut append=open_file(disk).append(&[0;8192],200,0).unwrap();let before=state.borrow().writes;let mut error=None;
         for _ in 0..10000 {match append.poll(){Ok(None)=>{},Err(e)=>{error=Some(e);break;},Ok(Some(_))=>panic!("invalid allocation committed")}}
         assert_eq!(error,Some(match mode{0=>Error::NoSpace,1=>Error::Unsupported,_=>Error::Corrupt}));
@@ -1074,4 +1057,75 @@ fn writable_session_never_acknowledges_failed_flush_or_reuses_uncertain_owner() 
     for _ in 0..10000 {match session.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("false write acknowledgement"),Err(_)=>{failed=true;break;}}}
     assert!(failed);assert!(matches!(session.poll(),Err(Error::State)));assert_eq!(session.read_at(id,0,1),Err(Error::State));
     assert!(session.release().is_err());
+}
+
+fn alter_allocation_bitmap(state:&Rc<RefCell<State>>,mode:u32) {
+        let mut descriptor=block_contents(&state.borrow().stable,8);
+        let bitmap_sector=(u64::from(u32::from_le_bytes(descriptor[..4].try_into().unwrap()))|
+            (u64::from(u32::from_le_bytes(descriptor[32..36].try_into().unwrap()))<<32))*8;
+        let mut bitmap=block_contents(&state.borrow().stable,bitmap_sector);
+        if mode==0{bitmap.fill(255);}
+        else if mode==3 {
+            let free=(0..32768).find(|&i|bitmap[i/8]&(1<<(i%8))==0).unwrap();
+            bitmap.fill(255);bitmap[free/8]&=!(1<<(free%8));
+        }
+        else if mode==1 {for i in 0..32768 {if i%2==1 {bitmap[i/8]|=1<<(i%8);}}}
+        let free=bitmap.iter().map(|b|b.count_zeros()).sum::<u32>();
+        let mut sb=state.borrow().stable[&2].clone();let seed=crc(!0,&sb[104..120]);
+        let sum=crc(seed,&bitmap);
+        descriptor[24..26].copy_from_slice(&(sum as u16).to_le_bytes());descriptor[56..58].copy_from_slice(&((sum>>16) as u16).to_le_bytes());
+        descriptor[12..14].copy_from_slice(&(free as u16).to_le_bytes());descriptor[44..46].copy_from_slice(&((free>>16) as u16).to_le_bytes());
+        descriptor[30..32].fill(0);let sum=crc(crc(seed,&0u32.to_le_bytes()),&descriptor[..64]);descriptor[30..32].copy_from_slice(&(sum as u16).to_le_bytes());
+        sb[12..16].copy_from_slice(&free.to_le_bytes());sb[344..348].fill(0);
+        let sum=crc(!0,&sb[..1020]);sb[1020..1024].copy_from_slice(&sum.to_le_bytes());
+        if mode==2 {bitmap[4095]^=1;}
+        {
+            let mut s=state.borrow_mut();persist(&mut s.stable,2,sb);persist(&mut s.stable,8,descriptor);persist(&mut s.stable,bitmap_sector,bitmap);
+        }
+}
+
+#[test]
+fn session_sync_waits_for_flush_and_rejects_busy_or_closed_handles() {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,id)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.append(id,b"sync",300,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
+    for data_only in [false,true] {
+        let before=state.borrow().flushes;
+        if data_only{session.fdatasync(id).unwrap();}else{session.fsync(id).unwrap();}
+        assert_eq!(session.read_at(id,0,1),Err(Error::State));assert_eq!(session.close(id),Err(Error::State));
+        assert!(session.poll().unwrap().is_none());assert_eq!(state.borrow().flushes,before+1);
+        assert!(session.poll().unwrap().is_none()); // completion deliberately delayed
+        let SessionEvent::Synced(done)=session_event(&mut session) else {panic!("sync event")};assert_eq!(done,id);
+        assert_eq!(state.borrow().flushes,before+1);assert!(state.borrow().volatile.is_empty());
+    }
+    session.close(id).unwrap();let before=state.borrow().flushes;
+    assert_eq!(session.fsync(id),Err(Error::State));assert_eq!(state.borrow().flushes,before);assert!(session.release().is_ok());
+}
+#[test]
+fn session_sync_failure_never_returns_success_or_releases_device() {
+    use aluminos_ext4::ReadSession;
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,id)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    state.borrow_mut().fail_flush=true;session.fsync(id).unwrap();let mut failed=false;
+    for _ in 0..100 {match session.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("failed flush acknowledged"),Err(Error::Io(Io::Device))=>{failed=true;break;},Err(e)=>panic!("{e:?}")}}
+    assert!(failed);assert_eq!(session.fdatasync(id),Err(Error::State));assert!(session.release().is_err());
+}
+#[test]
+fn session_keeps_handles_after_unpublished_allocation_failure() {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for mode in [0,1,3] {
+        let (disk,state)=setup();let disk=clean_disk(disk);alter_allocation_bitmap(&state,mode);
+        let (session,id)=ReadSession::from_handle(open_named(disk,if mode==3{"/root-full"}else{"/extent-probe"})).unwrap();let mut session=session.into_writable().ok().unwrap();
+        let original_size=session.len(id).unwrap();let original=state.borrow().stable.clone();let writes=state.borrow().writes;
+        session.append(id,&vec![b'A';if mode==3{4096}else{8192}],300,0).unwrap();let mut failed=false;
+        for _ in 0..10000 {match session.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("allocation unexpectedly committed"),Err(e)=>{assert_eq!(e,if mode==0{Error::NoSpace}else{Error::Unsupported});failed=true;break;}}}
+        assert!(failed);assert_eq!(session.len(id),Ok(original_size));assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,original);
+        session.read_at(id,0,4).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session) else{panic!("read after full disk")};assert_eq!(bytes,if mode==3{b"AAAA"}else{b"RRRR"});
+        // Existing allocated bytes remain writable even when new allocation fails.
+        session.overwrite_at(id,0,b"safe",301,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:4,..}));
+        session.fsync(id).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Synced(_)));
+        session.read_at(id,0,4).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session) else{panic!("read overwrite")};assert_eq!(bytes,b"safe");
+        session.close(id).unwrap();assert!(session.release().is_ok());
+    }
 }

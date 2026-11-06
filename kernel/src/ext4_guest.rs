@@ -181,10 +181,14 @@ fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Ba
         }
     }
     writeln!(out,"AluminOS: EXT4 append bytes=4096 size=73728 allocation=journaled checkpoint=verified").map_err(|_|"console")?;
+    session.fsync(first).map_err(|_|"session fsync start")?;
+    if !matches!(write_session_event(&mut session)?,aluminos_ext4::SessionEvent::Synced(id) if id==first){return Err("session fsync event");}
+    session.fdatasync(second).map_err(|_|"session fdatasync start")?;
+    if !matches!(write_session_event(&mut session)?,aluminos_ext4::SessionEvent::Synced(id) if id==second){return Err("session fdatasync event");}
     session.close(first).map_err(|_|"session close first")?;
     session.close(second).map_err(|_|"session close second")?;
     let _device=session.release().map_err(|_|"session release")?;
-    writeln!(out,"AluminOS: EXT4 writable handles=2 aliases=coherent mutations=2 release=clean").map_err(|_|"console")?;
+    writeln!(out,"AluminOS: EXT4 writable handles=2 aliases=coherent mutations=2 syncs=2 release=clean").map_err(|_|"console")?;
     Ok(())
 }
 

@@ -108,8 +108,18 @@ impl<D:BlockDevice> Append<D> {
     }
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
         let result=self.step();
-        if result.is_err()||matches!(result,Ok(Some(_))){self.stage=255;self.device.take();self.open.take();self.commit.take();}
+        if self.stage<7&&matches!(result,Err(Error::NoSpace|Error::Unsupported)) {
+            // All preparation reads have completed and no write was submitted.
+            // Keep only the exclusive transport/ranges recoverable; staged inode,
+            // bitmap and extent changes must never escape as admitted metadata.
+            self.stage=254;
+        }else if result.is_err()||matches!(result,Ok(Some(_))){self.stage=255;self.device.take();self.open.take();self.commit.take();}
         result
+    }
+    pub(crate) fn into_unmodified(mut self)->Result<(D,ReservedRanges),Self> {
+        if self.stage!=254{return Err(self);}
+        let Some(device)=self.device.take() else{return Err(self);};
+        Ok((device,self.ranges))
     }
     fn step(&mut self)->Result<Option<Committed<D>>,Error> {
         match self.stage {
