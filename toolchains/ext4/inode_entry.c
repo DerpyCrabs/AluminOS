@@ -260,6 +260,49 @@ int aluminos_ext4_bitmap_change(void *super,size_t slen,uint64_t capacity,
     return 0;
 }
 
+/* Release only an already retired regular inode. The native transaction owner
+ * must remove its last name, reclaim all data/tree blocks, detach any orphan
+ * entry and retire all open handles before publishing these staged buffers.
+ * No I/O occurs here; all rejection paths preserve all caller bytes. */
+int aluminos_ext4_inode_release(void *super,size_t slen,uint64_t capacity,
+                                uint32_t number,void *descriptor,size_t dlen,
+                                void *data,size_t length,const void *raw,size_t rlen) {
+    if(!super||!descriptor||!data||!raw||dlen!=64||length!=4096||rlen!=256)return -EINVAL;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
+    int error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
+    if(number<es.s_first_ino||number>es.s_inodes_count||number==es.s_journal_inum)return -EINVAL;
+    error=aluminos_ext4_inode_allocated(super,slen,capacity,number,descriptor,data,length);if(error)return error;
+    error=aluminos_ext4_inode(super,slen,capacity,number,raw,rlen);if(error)return error;
+    struct ext4_inode inode;__builtin_memcpy(&inode,raw,sizeof(inode));
+    if((inode.i_mode&0xf000)!=0x8000||inode.i_links_count||!inode.i_dtime||
+       inode.i_size_lo||inode.i_size_high||inode.i_blocks_lo||inode.i_blocks_high||
+       inode.i_file_acl_lo||inode.osd2.linux2.l_i_file_acl_high||
+       (inode.i_flags&~(0x80000U|0x40U|0x80U))||!(inode.i_flags&0x80000U))return -EOPNOTSUPP;
+    /* Empty inline extent root: reject any remaining leaf/index records. */
+    const unsigned char *tree=(const unsigned char *)inode.i_block;
+    if(tree[0]!=0x0a||tree[1]!=0xf3||tree[2]||tree[3]||tree[4]!=4||tree[5]||tree[6]||tree[7])return -EINVAL;
+    struct ext4_group_desc gd;__builtin_memcpy(&gd,descriptor,64);
+    union {uint32_t align[1024];unsigned char bytes[4096];} bitmap;
+    __builtin_memcpy(bitmap.bytes,data,4096);
+    unsigned free=0,bits=es.s_inodes_per_group;
+    for(unsigned i=0;i<32768;i++) {
+        unsigned set=(bitmap.bytes[i/8]>>(i%8))&1;
+        if(i<bits)free+=!set;else if(!set)return -EINVAL;
+    }
+    if(free!=ext4_free_inodes_count(&sb,&gd)||free>=bits||
+       es.s_free_inodes_count<free||es.s_free_inodes_count>=es.s_inodes_count)return -EINVAL;
+    unsigned group=(number-1)/bits,bit=(number-1)%bits;
+    mb_clear_bits(bitmap.bytes,bit,1);
+    native_free_inode_count(&sb,&gd);
+    struct buffer_head bh={bitmap.bytes};
+    ext4_inode_bitmap_csum_set(&sb,&gd,&bh);ext4_group_desc_csum_set(&sb,group,&gd);
+    /* Linux publishes this aggregate from its free-inodes counter. Our
+     * exclusive transaction owns the on-disk aggregate directly. */
+    es.s_free_inodes_count++;es.s_checksum=ext4_superblock_csum(&es);
+    __builtin_memcpy(super,&es,1024);__builtin_memcpy(descriptor,&gd,64);__builtin_memcpy(data,bitmap.bytes,4096);
+    return 0;
+}
+
 /* Finalize staged growth after the owner allocated data/tree blocks and edited
  * the extent root. Neither this helper nor the bitmap helper publishes I/O. */
 int aluminos_ext4_extent_step(const void *,size_t,unsigned,unsigned,uint32_t,uint32_t,uint32_t,int (*)(void *,uint64_t,uint32_t),void *,uint64_t *);

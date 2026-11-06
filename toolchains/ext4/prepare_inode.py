@@ -32,10 +32,10 @@ def prepare(source,work):
     for name in ('static inline int test_root(', 'int ext4_bg_has_super('):
         start=balloc.index(name); end=balloc.index('\n}\n',start)+3
         funcs+=balloc[start:end]+'\n'
-    for name in ('int ext4_block_bitmap_csum_verify(', 'void ext4_block_bitmap_csum_set('):
+    for name in ('int ext4_block_bitmap_csum_verify(', 'void ext4_block_bitmap_csum_set(', 'void ext4_inode_bitmap_csum_set('):
         start=bitmap.index(name);end=bitmap.index('\n}\n',start)+3
         funcs+=bitmap[start:end]+'\n'
-    for name in ('__u32 ext4_free_group_clusters(', 'void ext4_free_group_clusters_set(', 'void ext4_group_desc_csum_set('):
+    for name in ('__u32 ext4_free_group_clusters(', 'void ext4_free_group_clusters_set(', 'void ext4_group_desc_csum_set(', '__u32 ext4_free_inodes_count(', 'void ext4_free_inodes_set('):
         start=sup.index(name);end=sup.index('\n}\n',start)+3
         funcs+=sup[start:end]+'\n'
     start=header.index('static inline void ext4_free_blocks_count_set(');end=header.index('\n}\n',start)+3
@@ -53,4 +53,11 @@ def prepare(source,work):
     funcs+='static void native_mark_bitmap(struct super_block *sb, struct ext4_group_desc *gdp, struct buffer_head *bitmap_bh, void *bitmap, ext4_group_t group, unsigned blkoff, unsigned len, unsigned changed, int state) {\n'+fragment+'\n}\n'
     start=header.index('static inline void ext4_isize_set(');end=header.index('\n}\n',start)+3
     funcs+=header[start:end]+'\n'
+    ialloc=(source/'fs/ext4/ialloc.c').read_text()
+    start=ialloc.index('\tcount = ext4_free_inodes_count(sb, gdp) + 1;',ialloc.index('void ext4_free_inode('))
+    end=ialloc.index('\n\tif (is_directory)',start)
+    # The caller validates a regular, fully reclaimed inode. Private bitmap
+    # storage has exclusive ownership; journal publication belongs to Rust.
+    funcs+=ialloc[:ialloc.index('#include')]
+    funcs+='static void native_free_inode_count(struct super_block *sb,struct ext4_group_desc *gdp) { unsigned count;\n'+ialloc[start:end]+'\n}\n'
     (work/'inode_functions.h').write_text(funcs)

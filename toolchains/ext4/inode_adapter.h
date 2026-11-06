@@ -45,6 +45,7 @@ static inline void mb_clear_bit(unsigned bit,void *p) {((unsigned char *)p)[bit/
 typedef uint64_t u64;
 typedef int64_t loff_t;
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
 #define i_blocks_high osd2.linux2.l_i_blocks_high
 #define EFSCORRUPTED EINVAL
 #define EXT4_INODE_HUGE_FILE 18
