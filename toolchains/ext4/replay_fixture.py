@@ -104,6 +104,8 @@ def seed(image,primary=False):
         struct.pack_into('>I',final_header,252,0);struct.pack_into('>I',final_header,252,crc(0xffffffff,bytes(final_header[:1024]),1024))
         overwrite=[(target*4096,list(payload)),(inode_block*4096,list(inode_page)),(mapping[0]*4096,list(final_header))]
         overwrite.extend((mapping[i]*4096,list(record)) for i,record in enumerate(records,1))
+        from append_oracle import expected
+        overwrite.extend(expected(image,clean,inode_page,inode_block,inode_offset,inode_seed,mapping,final_header,tx,crc))
     return dict(target=target*4096,journal=mapping[0]*4096,empty=list(empty),clean=list(clean),overwrite=overwrite)
 
 if __name__=='__main__':
