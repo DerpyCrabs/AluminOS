@@ -459,6 +459,22 @@ fn c_boundary_semantics() {
             assert_eq!(untouched as usize,1);
         }
         assert_eq!(aluminos_libc_v1_Close(15),0);
+        assert_eq!(aluminos_libc_v1_Fsync(-1),9);
+        assert_eq!(aluminos_libc_v1_Open(c"/sync-source".as_ptr(), 2, 0, &mut mapping_fd),0);
+        assert_eq!(aluminos_libc_v1_Dup2(mapping_fd,0,15),0);
+        assert_eq!(aluminos_libc_v1_Close(mapping_fd),0);
+        assert_eq!(aluminos_libc_v1_Fdatasync(15),95);
+        b.sync_result.set(Err(Error::Io));
+        assert_eq!(aluminos_libc_v1_Fsync(15),5);
+        b.sync_result.set(Ok(())); b.sync_hook.set(Some(closing_mapping_file));
+        let drops = b.files.get();
+        assert_eq!(aluminos_libc_v1_Fsync(15),0);
+        assert_eq!(b.files.get(),drops+1);
+        assert_eq!(&*b.sync_calls.borrow(), &[
+            (b"/sync-source".to_vec(),true), (b"/sync-source".to_vec(),false), (b"/sync-source".to_vec(),false),
+        ]);
+        assert_eq!(aluminos_libc_v1_Close(15),0);
+
         assert_eq!(aluminos_libc_v1_AnonFree(last,4096),0);
         for owner in owners { assert_eq!(aluminos_libc_v1_AnonFree(owner,4096),0); }
         assert_eq!(aluminos_libc_v1_Read(fd, ptr::null_mut(), 2, &mut read), 22);

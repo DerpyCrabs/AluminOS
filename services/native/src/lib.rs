@@ -195,7 +195,7 @@ unsafe impl ReservationLease for NoReservation {
 /// single-CPU identity and alignment compatibility paths.
 ///
 /// # Safety
-/// Except compare_park/yield_now/exit_task, methods and resource destructors are
+/// Except sync_file/compare_park/yield_now/exit_task, methods and resource destructors are
 /// bounded non-scheduling, non-reentrant and IRQ-safe. No method panics. Error
 /// returns leave borrowed output buffers unchanged. Successful counts fit their
 /// buffers; timestamps have nanos < 1e9. OwnedFile Drop closes the native resource
@@ -288,6 +288,14 @@ pub unsafe trait NativeServices {
         position: WritePosition,
         input: &[u8],
     ) -> Result<WriteResult>;
+    /// Wait for durability of prior writes to this owned file. data_only may
+    /// omit metadata unrelated to recovering its data; it must retain size and
+    /// allocation metadata needed for recovery. Full sync includes file metadata
+    /// (or directory entries for a directory). Neither implies parent-directory
+    /// durability for a newly created name. Errors never fabricate completion.
+    /// May schedule: callers pin the file and hold no table lock or IRQ mask.
+    /// Providers without a durable sync operation must retain Unsupported.
+    fn sync_file(&self, _file: &Self::OwnedFile, _data_only: bool) -> Result<()> { Err(Error::Unsupported) }
     fn metadata(&self, file: &Self::OwnedFile) -> Result<Metadata>;
     fn path_metadata(&self, path: &[u8], follow_links: bool) -> Result<Metadata>;
     /// Resolve relative to this owned directory, without synthesizing a path.

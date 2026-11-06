@@ -98,6 +98,15 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         Ok(n)
     }
 
+    pub fn sync_file(&self, fd: i32, data_only: bool) -> i32 {
+        self.check();
+        code((|| {
+            let file = self.state(|s| s.fds.pin(fd))?;
+            let result = self.backend.sync_file(&file, data_only);
+            { let _mask = self.backend.mask(); drop(file); }
+            result
+        })())
+    }
     pub(crate) fn descriptor_metadata(&self, fd: i32) -> Result<Metadata> {
         let file = self.state(|s| s.fds.pin(fd))?;
         let result = self.backend.metadata(&file);

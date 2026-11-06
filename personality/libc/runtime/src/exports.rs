@@ -417,12 +417,12 @@ macro_rules! export_runtime {
         #[unsafe(no_mangle)]
         #[allow(unused_variables)]
         pub unsafe extern "C" fn aluminos_libc_v1_Fdatasync(fd: i32) -> i32 {
-            $slot.get().unsupported()
+            $slot.get().sync_file(fd, true)
         }
         #[unsafe(no_mangle)]
         #[allow(unused_variables)]
         pub unsafe extern "C" fn aluminos_libc_v1_Fsync(fd: i32) -> i32 {
-            $slot.get().unsupported()
+            $slot.get().sync_file(fd, false)
         }
         #[unsafe(no_mangle)]
         #[allow(unused_variables)]

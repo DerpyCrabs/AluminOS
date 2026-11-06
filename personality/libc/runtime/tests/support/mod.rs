@@ -58,6 +58,9 @@ pub struct Backend {
     pub deny_search: Cell<bool>,
     pub mapping_hook: Cell<Option<fn(&Backend)>>,
     pub mapped_file: RefCell<Option<Vec<u8>>>,
+    pub sync_hook: Cell<Option<fn(&Backend)>>,
+    pub sync_result: Cell<Result<()>>,
+    pub sync_calls: RefCell<Vec<(Vec<u8>, bool)>>,
     pub bad_alignment: Cell<bool>,
     pub bad_size: Cell<bool>,
     pub depth: Cell<usize>,
@@ -91,6 +94,7 @@ impl Backend {
             metadata_error: Cell::new(None), path_error: Cell::new(None), deny_search: Cell::new(false),
             mapping_hook: Cell::new(None),
             mapped_file: RefCell::new(None),
+            sync_hook: Cell::new(None), sync_result: Cell::new(Err(Error::Unsupported)), sync_calls: RefCell::new(Vec::new()),
             bad_alignment: Cell::new(false),
             bad_size: Cell::new(false),
             depth: Cell::new(0),
@@ -250,6 +254,12 @@ unsafe impl NativeServices for Backend {
             bytes: input.len(),
             next: end as u64,
         })
+    }
+    fn sync_file(&self, file: &File, data_only: bool) -> Result<()> {
+        assert_eq!(self.depth.get(), 0);
+        if let Some(hook) = self.sync_hook.take() { hook(self); }
+        self.sync_calls.borrow_mut().push((file.path.clone(), data_only));
+        self.sync_result.get()
     }
     fn metadata(&self, file: &File) -> Result<Metadata> {
         let mut m = self.path_metadata(&file.path, true)?;
