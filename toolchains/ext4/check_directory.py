@@ -4,6 +4,7 @@ import ctypes.util
 import struct
 import shutil
 import subprocess
+import re
 
 def check(lib,image):
     crc=C.CDLL(ctypes.util.find_library('ext2fs')).ext2fs_crc32c_le
@@ -89,4 +90,39 @@ def check(lib,image):
     before=subprocess.run(['debugfs','-R','cat /extent-probe',str(image)],capture_output=True,check=True)
     after=subprocess.run(['debugfs','-R','cat /renamed-file',str(output)],capture_output=True,check=True)
     assert before.stdout==after.stdout and len(after.stdout)>0
+    # Independently allocated directories from e2fsprogs establish the exact
+    # initial block bytes, including slack clearing, dot entries and checksum.
+    fresh=C.CDLL(str(lib)).aluminos_ext4_directory_new
+    fresh.argtypes=[C.c_void_p,C.c_size_t,C.c_uint32,C.c_uint32,C.c_uint32,C.c_uint32]
+    sample=image.with_name('directory-new.raw');shutil.copyfile(image,sample)
+    def debug(command):
+        result=subprocess.run(['debugfs','-w','-R',command,str(sample)],capture_output=True,check=True)
+        with sample.with_suffix('.debug.log').open('ab') as log:log.write(result.stdout+result.stderr)
+        return result.stdout
+    for path,parent in [('/new-directory',2),('/lost+found/nested-directory',11)]:
+        debug('mkdir '+path)
+        stat=debug('stat '+path)
+        number=int(re.search(rb'Inode: (\d+)',stat)[1])
+        with sample.open('rb') as disk:
+            disk.seek(table*4096+(number-1)*256);raw=disk.read(256)
+            assert struct.unpack_from('<H',raw,46)[0]==0
+            block=struct.unpack_from('<I',raw,60)[0]|struct.unpack_from('<H',raw,58)[0]<<32
+            disk.seek(block*4096);expected=disk.read(4096)
+        newseed=crc(0xffffffff,sb[104:120],16)
+        newseed=crc(newseed,struct.pack('<I',number),4);newseed=crc(newseed,raw[100:104],4)
+        buf=C.create_string_buffer(b'\xa5'*4096,4096)
+        assert fresh(buf,4096,newseed,count,number,parent)==0;cases+=1
+        assert buf.raw==expected,'new directory differs from e2fsprogs'
+        for name,wanted in [(b'.',number),(b'..',parent)]:
+            out=C.c_uint32()
+            assert fn(buf,4096,newseed,count,0,name,len(name),C.byref(out))==0 and out.value==wanted
+            cases+=1
+        with sample.open('r+b') as disk:disk.seek(block*4096);disk.write(buf.raw)
+        for length,total,ino,up in [(0,count,number,parent),(4095,count,number,parent),(4097,count,number,parent),(4096,0,number,parent),(4096,count,0,parent),(4096,count,count+1,parent),(4096,count,number,0),(4096,count,number,count+1)]:
+            buf=C.create_string_buffer(b'\xa5'*4096,4096)
+            assert fresh(buf,length,newseed,total,ino,up)==-22 and buf.raw==b'\xa5'*4096
+            cases+=1
+    result=subprocess.run(['e2fsck','-fn',str(sample)],capture_output=True)
+    sample.with_suffix('.fsck.log').write_bytes(result.stdout+result.stderr)
+    assert result.returncode==0,result.stdout+result.stderr
     return cases

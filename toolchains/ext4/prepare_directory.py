@@ -12,7 +12,7 @@ def prepare(source, work):
     for name in ('ext4_hash_in_dirent','ext4_dir_rec_len','ext4_rec_len_from_disk','ext4_rec_len_to_disk'):
         m=re.search(r'static inline [^{};]+\b'+name+r'\(',h)
         end=h.index('\n}\n',m.start())+3;text+=h[m.start():end]+'\n'
-    for unit,names in ((d,('is_fake_dir_entry','__ext4_check_dir_entry')),(n,('get_dirent_tail','ext4_dirblock_csum','ext4_dirblock_csum_verify','ext4_dirblock_csum_set'))):
+    for unit,names in ((d,('is_fake_dir_entry','__ext4_check_dir_entry')),(n,('ext4_initialize_dirent_tail','get_dirent_tail','ext4_dirblock_csum','ext4_dirblock_csum_verify','ext4_dirblock_csum_set'))):
         text+=unit[:unit.index('#include')]
         for name in names:
             m=re.search(r'^(?:static )?(?:struct [^\n]+|bool|int|void|__le32)\s+\*?\s*'+name+r'\(',unit,re.M)
@@ -37,4 +37,15 @@ def prepare(source, work):
             check='\t\t\tinode_inc_iversion(dir);\n'
             assert check in body;body=body.replace(check,'')
         text+=body+'\n'
+    # Keep Linux's block serialization, excluding inline-directory conversion
+    # (not admitted) and buffer-cache/journal publication (native owner).
+    start=n.index('int ext4_init_dirblock(')
+    body=n[start:n.index('\n}\n',start)+3]
+    body=body[body.index('{')+1:body.index('\n\tBUFFER_TRACE')]
+    body=body.replace('bh->b_size','inode->i_sb->s_blocksize')
+    body=body.replace('csum_size = 0, header_size','csum_size = 0')
+    first=body.index('\tif (inline_buf) {');last=body.index('\n\t} else {',first)
+    end=body.index('\n\t}',last+1)
+    body=body[:first]+body[last+len('\n\t} else {'):end]+body[end+len('\n\t}'):]
+    text+='static void native_init_dirblock(struct inode *inode, struct buffer_head *bh, unsigned int parent_ino)\n{'+body+'\n}\n'
     (work/'directory_functions.h').write_text(text)

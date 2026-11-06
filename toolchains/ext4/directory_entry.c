@@ -8,6 +8,21 @@
 #pragma GCC diagnostic pop
 _Static_assert(offsetof(struct ext4_dir_entry_2,name)==8,"directory name layout");
 _Static_assert(sizeof(struct ext4_dir_entry_tail)==12,"directory tail layout");
+/* Build a private first directory block; allocation, link counts and the
+ * parent entry must be committed atomically by the native transaction owner. */
+int aluminos_ext4_directory_new(void *data,size_t length,u32 seed,u32 inodes,u32 number,u32 parent)
+{
+    if(!data||length!=4096||!inodes||!number||number>inodes||!parent||parent>inodes)return -EINVAL;
+    union {uint64_t align;unsigned char bytes[4096];} copy={0};
+    struct ext4_super_block es={inodes};struct ext4_sb_info info={&es};
+    struct super_block sb={4096,&info};
+    struct inode dir={.i_sb=&sb,.native={seed},.i_ino=number,.i_mode=S_IFDIR};
+    struct buffer_head bh={(char *)copy.bytes,0};
+    native_init_dirblock(&dir,&bh,parent);
+    ext4_dirblock_csum_set(&dir,&bh);
+    if(!ext4_dirblock_csum_verify(&dir,&bh))return -EINVAL;
+    __builtin_memcpy(data,copy.bytes,4096);return 0;
+}
 /* Leaf lookup only, not htree admission. All entries are validated before a
  * match is published; a good first entry cannot hide corruption later on. */
 int aluminos_ext4_directory_find(const void *data,size_t length,u32 seed,u32 inodes,u32 flags,const void *name,size_t name_len,u32 *result)
