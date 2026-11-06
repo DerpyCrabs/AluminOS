@@ -30,8 +30,9 @@ pub struct Principal {
     pub uid: u32,
     pub gid: u32,
 }
-/// Explicit logical filesystem reporting. `blocks` is ceil(length/512), not
-/// physical storage allocation. `storage` selects native metadata's storage
+/// Explicit logical filesystem reporting. Persisted attributes, when supplied,
+/// retain real ownership, mode and allocation; synthetic objects use this policy.
+/// `storage` selects native metadata's storage
 /// value; `device` is a configured logical filesystem identity, not that value.
 #[derive(Clone, Copy)]
 pub struct StatPolicy {
@@ -76,28 +77,24 @@ impl StatPolicy {
             FileKind::Diagnostic => 0o020000,
             FileKind::Symlink => 0o120000,
         };
+        let (mode, uid, gid, blocks) = if let Some(stored) = m.stored {
+            if stored.mode & !0o7777 != 0 { return Err(Error::Io) }
+            (u32::from(stored.mode), stored.owner, stored.group,
+                i64::try_from(stored.allocated_sectors).map_err(|_| Error::Overflow)?)
+        } else {
+            (if m.permissions.read { self.read_mode } else { 0 }
+                | if m.permissions.write { self.write_mode } else { 0 }
+                | if m.permissions.execute { self.execute_mode } else { 0 },
+                self.principal.uid, self.principal.gid,
+                (m.length / 512 + u64::from(m.length % 512 != 0)) as i64)
+        };
         Ok(abi::Stat {
             device: self.device,
             inode: m.object,
             links: m.links.try_into().map_err(|_| Error::Overflow)?,
-            mode: kind
-                | if m.permissions.read {
-                    self.read_mode
-                } else {
-                    0
-                }
-                | if m.permissions.write {
-                    self.write_mode
-                } else {
-                    0
-                }
-                | if m.permissions.execute {
-                    self.execute_mode
-                } else {
-                    0
-                },
-            uid: self.principal.uid,
-            gid: self.principal.gid,
+            mode: kind | mode,
+            uid,
+            gid,
             special_device: if m.kind == FileKind::Diagnostic {
                 self.diagnostic_device
             } else {
@@ -105,7 +102,7 @@ impl StatPolicy {
             },
             size,
             block_size: self.block_size.try_into().map_err(|_| Error::Overflow)?,
-            blocks: (m.length / 512 + u64::from(m.length % 512 != 0)) as i64,
+            blocks,
             accessed: time(m.accessed)?,
             modified: time(m.modified)?,
             changed: time(m.changed)?,

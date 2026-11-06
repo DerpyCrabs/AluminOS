@@ -24,6 +24,8 @@ mod ext4_guest;
 mod ext4_runtime;
 #[cfg(feature="test-ext4-namespace")]
 mod ext4_channel;
+#[cfg(feature="test-ext4-namespace")]
+mod ext4_native;
 #[cfg(feature="test-block-fault")]
 mod block_fault;
 #[cfg(all(feature="test-block-fault",not(any(feature="test-block-short-used",feature="test-block-bad-used-id",feature="test-block-timeout"))))]

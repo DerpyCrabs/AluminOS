@@ -232,7 +232,7 @@ fn symlink_metadata_and_directory_records_preserve_the_link_kind() {
     let policy=StatPolicy{storage:2,device:91,principal:Principal{uid:12,gid:34},
         block_size:4096,read_mode:0o444,write_mode:0o222,execute_mode:0o111,diagnostic_device:92};
     let time=Timestamp{seconds:123456789,nanos:123};
-    let metadata=Metadata{object:17,storage:2,kind:FileKind::Symlink,length:15,links:2,
+    let metadata=Metadata{object:17,storage:2,stored:None,kind:FileKind::Symlink,length:15,links:2,
         permissions:Permissions{read:true,write:true,execute:true},accessed:time,modified:time,changed:time};
     let stat=policy.convert(metadata).unwrap();
     assert_eq!(stat.mode,0o120777);assert_eq!(stat.inode,17);assert_eq!(stat.size,15);
@@ -335,4 +335,22 @@ fn pinned_io_errors_release_cursor_and_append_updates_alias() {
     backend.fail.set(false); assert_eq!(io.write(&backend, b"zz"), Ok(2)); assert_eq!(table.cursor(3), Ok(8));
     assert_eq!(io.seek(&backend, -2, SeekFrom::Current), Ok(6));
     assert_eq!(table.read(&backend, 3, &mut out), Ok(2)); assert_eq!(&out, b"zz");
+}
+
+#[test]
+fn persisted_stat_reports_sparse_allocation_and_real_ownership() {
+    use aluminos_libc_native_runtime::activation::{StatPolicy,Principal};
+    let policy=StatPolicy{storage:2,device:91,principal:Principal{uid:12,gid:34},block_size:4096,
+        read_mode:0o444,write_mode:0o222,execute_mode:0o111,diagnostic_device:92};
+    let time=Timestamp{seconds:1,nanos:0};
+    let mut m=Metadata{object:18,storage:2,kind:FileKind::Regular,length:1024*1024*1024,links:1,
+        stored:Some(StoredMetadata{owner:1001,group:1002,mode:0o6750,allocated_sectors:8}),
+        permissions:Permissions{read:false,write:false,execute:false},accessed:time,modified:time,changed:time};
+    let stat=policy.convert(m).unwrap();
+    assert_eq!((stat.uid,stat.gid,stat.mode,stat.blocks,stat.size),(1001,1002,0o106750,8,1024*1024*1024));
+    m.stored.as_mut().unwrap().allocated_sectors=u64::MAX;
+    assert!(matches!(policy.convert(m),Err(Error::Overflow)));
+    m.stored.as_mut().unwrap().allocated_sectors=0;
+    m.stored.as_mut().unwrap().mode=0x8000;
+    assert!(matches!(policy.convert(m),Err(Error::Io)));
 }

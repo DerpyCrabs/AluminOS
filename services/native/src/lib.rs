@@ -96,6 +96,16 @@ pub struct Timestamp {
     pub seconds: i64,
     pub nanos: u32,
 }
+/// Persisted filesystem attributes for reporting, separate from the caller's
+/// effective capability permissions. Mode contains only the low twelve bits;
+/// the object kind remains authoritative. Allocation is in 512-byte sectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredMetadata {
+    pub owner: u32,
+    pub group: u32,
+    pub mode: u16,
+    pub allocated_sectors: u64,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metadata {
     pub object: u64,
@@ -103,6 +113,7 @@ pub struct Metadata {
     pub kind: FileKind,
     pub length: u64,
     pub links: u64,
+    pub stored: Option<StoredMetadata>,
     pub permissions: Permissions,
     pub accessed: Timestamp,
     pub modified: Timestamp,

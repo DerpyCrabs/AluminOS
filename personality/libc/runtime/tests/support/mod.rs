@@ -272,6 +272,7 @@ unsafe impl NativeServices for Backend {
         if self.reenter_metadata.get() { if let Some(hook) = self.hook.get() { hook(); } }
         Ok(Metadata {
             object: 7,
+            stored: None,
             storage: 2,
             kind: FileKind::Regular,
             length: self.data.borrow().len() as u64,

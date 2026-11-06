@@ -44,6 +44,13 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapH
             let opened = channel.open_owned(thread, "/native/soft", false).expect("ext4 client open");
             let stat = opened.metadata().expect("ext4 client stat");
             assert_eq!((stat.size, stat.links), (4096, 2));
+            let reported = crate::ext4_native::metadata(stat, 1, aluminos_native_services::Permissions { read: true, write: true, execute: false }).unwrap();
+            let policy = aluminos_libc_native_runtime::activation::StatPolicy { storage: 1, device: 1,
+                principal: aluminos_libc_native_runtime::activation::Principal { uid: u32::MAX, gid: u32::MAX },
+                block_size: 4096, read_mode: 0, write_mode: 0, execute_mode: 0, diagnostic_device: 0 };
+            let reported = policy.convert(reported).expect("ext4 native stat conversion");
+            assert_eq!((reported.uid, reported.gid, reported.mode, reported.blocks), (stat.uid, stat.gid, u32::from(stat.mode), stat.sectors as i64));
+
             for length in 1..=16 {
                 let mut output = [0xee; 20];
                 assert_eq!(opened.read_at(0, &mut output[..length]), Ok(length));

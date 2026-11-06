@@ -311,7 +311,7 @@ impl FileStore {
     }
 }
 fn metadata(object: u64, kind: FileKind, permissions: Permissions, now: Timestamp) -> Metadata {
-    Metadata { object, storage: 0, kind, length: 0, links: 1, permissions, accessed: now, modified: now, changed: now }
+    Metadata { object, storage: 0, stored: None, kind, length: 0, links: 1, permissions, accessed: now, modified: now, changed: now }
 }
 
 struct WaitEntry { address: usize, token: Arc<WaitToken>, users: usize }
