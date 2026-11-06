@@ -12,11 +12,17 @@ memory error or RIRB overrun poisons the command session; a late response cannot
 be assigned to another request. New state requires a completed hardware reset.
 
 The adapter must service responses before a full ring lap; hardware FIFO-overrun
-status does not prove software kept up with the RIRB. Initial codec discovery
-will disable unsolicited delivery. This crate does not yet initialize hardware,
-discover widgets, program playback DMA or claim audible output.
+status does not prove software kept up with the RIRB. Controller initialization
+disables unsolicited delivery, resets the link, waits for codec enumeration and
+starts the largest supported CORB/RIRB rings. The transport supplies checked
+register access, DMA barriers and a monotonic clock. Ownership is returned only
+after both command DMA engines stop; failure or accidental drop quarantines it.
+The native PCI/DMA adapter, widget discovery and playback DMA remain to be
+implemented. No physical controller or audible output is claimed as verified.
 
 Run `cargo test -p aluminos-hda` on Mind/Spark. Tests cover both verb formats,
 one-request admission, independent unsolicited events, failure isolation and
-wraparound for all three specified ring sizes. They are protocol tests, not
-hardware acceptance.
+wraparound for all three specified ring sizes. Controller transport tests also
+exercise reset timing, DMA publication/acquisition, independent ring sizes,
+address rejection and retention of owners after failed shutdown. They are
+protocol tests, not hardware acceptance.

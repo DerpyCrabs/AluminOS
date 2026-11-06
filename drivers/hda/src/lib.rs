@@ -3,6 +3,7 @@
 //! HDA codec command protocol, independent of PCI/MMIO/DMA authority.
 //! Intel High Definition Audio Specification 1.0a, sections 3.6–3.7 and 4.4.
 //! The caller retains ring memory and the device until a completed hardware stop.
+pub mod controller;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { Address, Verb, RingSize, Pointer, Busy, Response, Failed }
