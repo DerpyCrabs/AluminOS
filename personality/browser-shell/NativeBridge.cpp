@@ -47,7 +47,7 @@ u32 aluminos_shell_regions_v1(u64,u64,ShellRegion const*,size_t);
 namespace {
 u64 last_revision=0;
 u64 last_viewport_revision=0;
-bool root_capture_pending=false;
+HashTable<u64> frame_captures_pending;
 u64 desktop_view=0;
 bool refreshing_desktop=false;
 HashMap<u64,u64> decoration_windows;
@@ -160,7 +160,7 @@ JS::ThrowCompletionOr<Value> regions(u64 view,JS::VM& vm) {
     bool accepted=aluminos_shell_regions_v1(view,revision.value(),data.data(),data.size())!=0;
     // The next display list must retain the regions just committed by DOM.
     // This is independent of window movement and of viewport size changes.
-    if (accepted && view==desktop_view) root_capture_pending=true;
+    if (accepted) frame_captures_pending.set(view);
     return Value(accepted);
 }
 HashTable<u64> browser_stops;
@@ -475,12 +475,22 @@ extern "C" void aluminos_shell_v1_tick(uint64_t view)
         }
         aluminos_shell_v1_notify(view);last_revision=metadata_revision;
     }
-    if (root_capture_pending) {
-        auto status=aluminos_shell_v1_resize(view,data.output_width,data.output_height);
-        if (status==ALUMINOS_INTERACTION_BUSY) return;
+    Vector<u64> captured;
+    for (auto target:frame_captures_pending) {
+        u32 width=data.output_width,height=data.output_height;
+        if (target!=desktop_view) {
+            auto id=decoration_windows.get(target);
+            if (!id.has_value()) {captured.append(target);continue;}
+            auto window=window_by_id(id.value());
+            if (!window.id || window.closing) {captured.append(target);continue;}
+            width=window.width;height=window.height;
+        }
+        auto status=aluminos_shell_v1_resize(target,width,height);
+        if (status==ALUMINOS_INTERACTION_BUSY) continue;
         VERIFY(!status);
-        root_capture_pending=false;
+        captured.append(target);
     }
+    for (auto target:captured) frame_captures_pending.remove(target);
 
 }
 
