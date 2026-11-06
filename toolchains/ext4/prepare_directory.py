@@ -52,4 +52,13 @@ def prepare(source, work):
     end=n.index('\n\tretval = add_dirent_to_buf',start)
     fragment=n[start:end]
     text+='static void native_empty_dirblock(struct buffer_head *bh) { struct ext4_dir_entry_2 *de; unsigned blocksize=4096, csum_size=sizeof(struct ext4_dir_entry_tail);\n'+fragment+'\n}\n'
+    start=n.index('bool ext4_empty_dir(')
+    part=n[start:n.index('static int ext4_rmdir(',start)]
+    first=part.index('\tif (ext4_check_dir_entry(')
+    first_end=part.index(') {',first)+1
+    second=part.index('\tif (ext4_check_dir_entry(',first_end)
+    second_end=part.index(') {',second)+1
+    a=part[first:first_end].replace('bh->b_size','4096')
+    b=part[second:second_end].replace('bh->b_size','4096')
+    text+='static int native_empty_header(struct inode *inode,struct buffer_head *bh) { struct super_block *sb=inode->i_sb; struct ext4_dir_entry_2 *de=(void *)bh->b_data; unsigned offset;\n'+a+' return -EINVAL;\n offset=ext4_rec_len_from_disk(de->rec_len,sb->s_blocksize); de=ext4_next_entry(de,sb->s_blocksize);\n'+b+' return -EINVAL;\n return offset+ext4_rec_len_from_disk(de->rec_len,sb->s_blocksize);\n}\n'
     (work/'directory_functions.h').write_text(text)

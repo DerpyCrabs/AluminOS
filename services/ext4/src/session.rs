@@ -101,6 +101,9 @@ impl<D:BlockDevice> WriteSession<D> {
     pub fn unlink(&mut self,directory:FileId,name:&str,seconds:u64,ns:u32)->Result<(),Error> {
         self.namespace_change(directory,name,directory,name,seconds,ns,Kind::Unlink)
     }
+    /// Atomically reclaim a closed, empty linear directory. Open directory
+    /// handles and unsupported directory layouts are rejected without writes.
+    pub fn rmdir(&mut self,directory:FileId,name:&str,seconds:u64,ns:u32)->Result<(),Error>{self.namespace_change(directory,name,directory,name,seconds,ns,Kind::Rmdir)}
     fn namespace_change(&mut self,directory:FileId,old:&str,destination:FileId,new:&str,seconds:u64,ns:u32,kind:Kind)->Result<(),Error> {
         let s=&mut self.session;
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
@@ -110,7 +113,7 @@ impl<D:BlockDevice> WriteSession<D> {
         let index=s.index(directory)?;let number=s.files[index].file.as_ref().ok_or(Error::State)?.inode.number;
         let dest=s.files[s.index(destination)?].file.as_ref().ok_or(Error::State)?.inode.number;let parents=[number,dest];
         let mut open_inodes=Vec::new();
-        if kind==Kind::Unlink {
+        if kind.removes() {
             s.orphans.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
             open_inodes.try_reserve_exact(s.files.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
             for entry in &s.files{open_inodes.push(entry.file.as_ref().ok_or(Error::State)?.inode.number);}
@@ -119,7 +122,7 @@ impl<D:BlockDevice> WriteSession<D> {
         s.state=match kind {
             Kind::Link=>State::Linking(if let Some(journal)=s.journal.take(){crate::Link::owned(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns,journal)?}else{crate::Link::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?},parents,destination),
             Kind::Rename=>State::Renaming(if let Some(journal)=s.journal.take(){crate::Rename::owned(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns,journal)?}else{crate::Rename::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?},parents,directory),
-            Kind::Unlink=>State::Unlinking(if let Some(journal)=s.journal.take(){crate::Unlink::owned(device,ranges,number,old.as_bytes(),seconds,ns,open_inodes,journal)?}else{crate::Unlink::admitted(device,ranges,number,old.as_bytes(),seconds,ns,open_inodes)?},number,directory),
+            Kind::Unlink|Kind::Rmdir=>State::Unlinking({let op=if let Some(journal)=s.journal.take(){crate::Unlink::owned(device,ranges,number,old.as_bytes(),seconds,ns,open_inodes,journal)?}else{crate::Unlink::admitted(device,ranges,number,old.as_bytes(),seconds,ns,open_inodes)?};if kind==Kind::Rmdir{op.directory()}else{op}},number,directory),
         };Ok(())
     }
     /// All current writes are synchronous. Still submit a real device barrier;

@@ -2553,3 +2553,38 @@ fn symlink_last_unlink_is_atomic_across_power_cuts(){
         }
     }}
 }
+
+#[test]
+fn rmdir_rejects_nonempty_and_reclaims_grown_empty_directories(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        let before=state.borrow().stable[&2].clone();let mut options=create_options();options.mode=0x41ed;session.create(root,"remove-dir",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        session.open_directory("/remove-dir").unwrap();let SessionEvent::Opened(dir)=session_event(&mut session)else{panic!("dir")};
+        for i in 0..32{session.create(dir,&long_directory_name(i),create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));}
+        assert!(session.len(dir).unwrap()>4096);session.close(dir).unwrap();let stable=state.borrow().stable.clone();let writes=state.borrow().writes;
+        session.rmdir(root,"remove-dir",123456790,0).unwrap();let mut rejected=false;for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::NotEmpty)=>{rejected=true;break},_=>panic!("nonempty rmdir")}}assert!(rejected);assert_eq!(state.borrow().stable,stable);assert_eq!(state.borrow().writes,writes);
+        session.open_directory("/remove-dir").unwrap();let SessionEvent::Opened(dir)=session_event(&mut session)else{panic!("dir")};
+        for i in 0..32{session.unlink(dir,&long_directory_name(i),123456791,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        session.close(dir).unwrap();session.rmdir(root,"remove-dir",123456792,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+        assert_eq!(&state.borrow().stable[&2][12..20],&before[12..20]);session.close(root).unwrap();session.close(old).unwrap();if orphan{assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==old));}assert!(session.release().is_ok());
+        let path=save_image(&state.borrow(),&format!("rmdir-grown-{orphan}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+    }
+}
+#[test]
+fn rmdir_power_cuts_keep_name_inode_and_directory_counters_atomic(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,_old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};let mut options=create_options();options.mode=0x41ed;session.create(root,"victim-dir",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        session.rmdir(root,"victim-dir",123456790,0).unwrap();let mut cuts=Vec::new();let mut finished=false;
+        for _ in 0..10000{let done=session.poll().unwrap();let ack=matches!(done,Some(SessionEvent::Unlinked{..}));assert!(done.is_none()||ack);let s=state.borrow();cuts.push((s.stable.clone(),ack));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));if ack{finished=true;break}}assert!(finished);cuts.dedup();
+        for (index,(stable,ack)) in cuts.into_iter().enumerate(){
+            let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;let dirty=reboot.borrow().stable[&2][96]&4!=0;let disk=if orphan{clear_orphans(disk)}else if dirty{clean_disk(disk)}else{disk};
+            let (read,old)=ReadSession::from_handle(open_named(disk,"/lost+found/nested")).unwrap();let mut read=read.into_writable().ok().unwrap();read.open_directory("/victim-dir").unwrap();let mut exists=false;let mut resolved=false;
+            for _ in 0..1000{match read.poll(){Ok(None)=>{},Ok(Some(SessionEvent::Opened(id)))=>{assert_eq!(read.len(id),Ok(4096));read.close(id).unwrap();exists=true;resolved=true;break},Err(Error::NotFound)=>{resolved=true;break},_=>panic!("partial rmdir")}}assert!(resolved);if ack{assert!(!exists)}read.close(old).unwrap();assert!(read.release().is_ok());
+            let path=save_image(&reboot.borrow(),&format!("rmdir-cut-{orphan}-{index}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+        }
+    }
+}

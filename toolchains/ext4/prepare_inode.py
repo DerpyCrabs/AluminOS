@@ -90,6 +90,9 @@ def prepare(source,work):
     directory_count='ext4_used_dirs_set(sb, gdp, ext4_used_dirs_count(sb, gdp) + 1);'
     assert directory_count in ialloc
     funcs+='static void native_allocate_directory_count(struct super_block *sb,struct ext4_group_desc *gdp) { '+directory_count+' }\n'
+    statement='count = ext4_used_dirs_count(sb, gdp) - 1;'
+    assert statement in ialloc
+    funcs+='static void native_free_directory_count(struct super_block *sb,struct ext4_group_desc *gdp) { unsigned count; '+statement+' ext4_used_dirs_set(sb,gdp,count); }\n'
     orphan=(source/'fs/ext4/orphan.c').read_text()
     funcs+=orphan[:orphan.index('#include')]
     statements=['NEXT_ORPHAN(inode) = le32_to_cpu(sbi->s_es->s_last_orphan);',

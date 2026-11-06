@@ -91,10 +91,10 @@ def check(lib, image, crc):
         checksum=crc(crc(seed,struct.pack('<I',number),4),bytes(raw[100:104]),4)
         checksum=crc(checksum,bytes(raw),256)
         struct.pack_into('<H',raw,124,checksum&65535);struct.pack_into('<H',raw,130,checksum>>16)
-    for offset,fmt,value in ((26,'H',1),(20,'I',0),(4,'I',1),(108,'I',1),
+    for inode_offset,fmt,value in ((26,'H',1),(20,'I',0),(4,'I',1),(108,'I',1),
                              (28,'I',8),(116,'H',1),(104,'I',1),(118,'H',1),
-                             (0,'H',0x41ed),(32,'I',0),(42,'H',1),(46,'H',1)):
-        raw=bytearray(retired);struct.pack_into('<'+fmt,raw,offset,value);inode_sum(raw)
+                             (0,'H',0x21a4),(32,'I',0),(42,'H',1),(46,'H',1)):
+        raw=bytearray(retired);struct.pack_into('<'+fmt,raw,inode_offset,value);inode_sum(raw)
         assert verify(original[0],1024,sample.stat().st_size,number,bytes(raw),256)==0
         invoke(raw=bytes(raw))
     # Substitute native output into the actual Linux-deleted file image and

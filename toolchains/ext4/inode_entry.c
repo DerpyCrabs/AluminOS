@@ -236,16 +236,17 @@ int aluminos_ext4_inode_links_change(const void *s,size_t len,uint64_t capacity,
     return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,(mode&0xf000)==0xa000?0xa000:0x8000,0,delta,0);
 }
 
-/* Retire an already reclaimed, last-linked regular inode. The name removal
+/* Retire an already reclaimed, last-linked regular or empty directory inode. The name removal
  * and bitmap release must share the native owner's transaction. */
 int aluminos_ext4_inode_retire(const void *s,size_t slen,uint64_t capacity,uint32_t number,
                               void *data,size_t length,uint64_t seconds,uint32_t ns) {
     if(!data||length!=256||!seconds)return -EINVAL;
     union {struct ext4_inode raw;unsigned char bytes[256];} storage;
     __builtin_memcpy(storage.bytes,data,256);
-    int error=aluminos_ext4_inode_touch(s,slen,capacity,number,storage.bytes,256,seconds,ns);if(error)return error;
+    int directory=(storage.raw.i_mode&0xf000)==0x4000;
+    int error=native_inode_touch(s,slen,capacity,number,storage.bytes,256,seconds,ns,directory?0x4000:0x8000,1,0,0);if(error)return error;
     struct ext4_inode *raw=&storage.raw;
-    if(raw->i_links_count!=1||raw->i_size_lo||raw->i_size_high||raw->i_blocks_lo||raw->i_blocks_high||
+    if(raw->i_links_count!=(directory?2:1)||raw->i_size_lo||raw->i_size_high||raw->i_blocks_lo||raw->i_blocks_high||
        raw->i_file_acl_lo||raw->osd2.linux2.l_i_file_acl_high)return -EOPNOTSUPP;
     const unsigned char *tree=(const unsigned char *)raw->i_block;
     if(tree[2]||tree[3]||tree[6]||tree[7])return -EINVAL;
@@ -319,7 +320,7 @@ int aluminos_ext4_inode_release(void *super,size_t slen,uint64_t capacity,
     error=aluminos_ext4_inode(super,slen,capacity,number,raw,rlen);if(error)return error;
     struct ext4_inode inode;__builtin_memcpy(&inode,raw,sizeof(inode));
     int inline_link=(inode.i_mode&0xf000)==0xa000&&inode.i_flags==0;
-    if(((inode.i_mode&0xf000)!=0x8000&&(inode.i_mode&0xf000)!=0xa000)||inode.i_links_count||!inode.i_dtime||
+    if(((inode.i_mode&0xf000)!=0x8000&&(inode.i_mode&0xf000)!=0xa000&&(inode.i_mode&0xf000)!=0x4000)||inode.i_links_count||!inode.i_dtime||
        inode.i_size_lo||inode.i_size_high||inode.i_blocks_lo||inode.i_blocks_high||
        inode.i_file_acl_lo||inode.osd2.linux2.l_i_file_acl_high||
        (!inline_link&&((inode.i_flags&~(0x80000U|0x40U|0x80U))||!(inode.i_flags&0x80000U))))return -EOPNOTSUPP;
@@ -339,6 +340,7 @@ int aluminos_ext4_inode_release(void *super,size_t slen,uint64_t capacity,
        es.s_free_inodes_count<free||es.s_free_inodes_count>=es.s_inodes_count)return -EINVAL;
     unsigned group=(number-1)/bits,bit=(number-1)%bits;
     mb_clear_bits(bitmap.bytes,bit,1);
+    if((inode.i_mode&0xf000)==0x4000){if(!ext4_used_dirs_count(&sb,&gd))return -EINVAL;native_free_directory_count(&sb,&gd);}
     native_free_inode_count(&sb,&gd);
     struct buffer_head bh={bitmap.bytes};
     ext4_inode_bitmap_csum_set(&sb,&gd,&bh);ext4_group_desc_csum_set(&sb,group,&gd);
@@ -783,4 +785,15 @@ int aluminos_ext4_symlink_retire(const void *s,size_t len,uint64_t capacity,uint
     if(physical){error=aluminos_ext4_extent_new_root(raw->i_block,60);if(error)return error;}else{__builtin_memset(raw->i_block,0,60);}
     native_inode_links_set(raw,&ei.vfs_inode);native_inode_dtime_set(raw,&ei);ext4_inode_csum_set(&ei.vfs_inode,raw,&ei);
     __builtin_memcpy(data,storage.bytes,256);return 0;
+}
+
+int aluminos_ext4_directory_shrink(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,const void *root,uint64_t size,uint32_t released,uint64_t seconds,uint32_t ns,int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    if(size)return -EINVAL;
+    return native_inode_resize(s,len,capacity,number,raw,rlen,root,size,released,seconds,ns,valid,owner,0,0,0x4000);
+}
+int aluminos_ext4_directory_parent_remove(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,uint64_t seconds,uint32_t ns) {
+    if(!raw||rlen!=256)return -EINVAL;
+    uint16_t links;__builtin_memcpy(&links,(unsigned char *)raw+26,2);
+    if(links<3)return -EINVAL;
+    return native_inode_touch(s,len,capacity,number,raw,rlen,seconds,ns,0x4000,1,-1,0);
 }

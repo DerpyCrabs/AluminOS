@@ -8,6 +8,7 @@ use crate::{Error,Inode,ReadInode,InspectFile,FileEvent,OpenJournal,Commit,Commi
 use crate::journal::JournalBlock;
 use super::Reading;
 unsafe extern "C" {
+    fn aluminos_ext4_directory_is_empty(data:*const c_void,length:usize,seed:u32,inodes:u32,flags:u32,number:u32,parent:u32,first:c_int)->c_int;
     fn aluminos_ext4_symlink_view(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*const c_void,rlen:usize,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,physical:*mut u64)->c_int;
     fn aluminos_ext4_orphan_add(s:*mut c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,seconds:u64,ns:u32)->c_int;
     fn aluminos_ext4_inode_links_change(input:*const c_void,length:usize,capacity:u64,number:u32,raw:*mut c_void,len:usize,seconds:u64,nanoseconds:u32,delta:c_int)->c_int;
@@ -17,9 +18,10 @@ unsafe extern "C" {
     fn aluminos_ext4_directory_change(data:*mut c_void,length:usize,seed:u32,inodes:u32,flags:u32,name:*const c_void,name_len:usize,number:u32,mode:u16,insert:c_int)->c_int;
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
-pub(super) enum Kind {Rename,Link,Unlink}
+pub(super) enum Kind {Rename,Link,Unlink,Rmdir}
+impl Kind {pub(super) fn removes(self)->bool{matches!(self,Self::Unlink|Self::Rmdir)}}
 enum State<D:BlockDevice> {
-    Open(InspectFile<D>),Scan(Reading<D>),Target(ReadInode<D>),
+    Open(InspectFile<D>),Scan(Reading<D>),Target(ReadInode<D>),Validated(D,Inode),EmptyOpen(InspectFile<D>),EmptyScan(Reading<D>),
     Primary(D),Reclaim(crate::Truncate<D>),Inodes(D,usize),Journal(OpenJournal<D>),Commit(Commit<D>),Rejected(D),Terminal,
 }
 struct Change<D:BlockDevice> {
@@ -116,7 +118,7 @@ impl<D:BlockDevice> Change<D> {
                     let physical=reader.last_data.ok_or(Error::Corrupt)?;
                     if bytes.len()!=4096||self.pages.iter().any(|p|p.block==physical){return Err(Error::Corrupt);}
                     for (old,name) in [(true,&self.old),(false,&self.new)] {
-                        if self.kind==Kind::Unlink&&!old{continue;}
+                        if self.kind.removes()&&!old{continue;}
                         if self.parents[0]!=self.parents[1]&&old==self.destination_scan{continue;}
                         let mut number=0;
                         // SAFETY: exact live owned page/name and exclusive scalar output.
@@ -141,18 +143,39 @@ impl<D:BlockDevice> Change<D> {
             },
             State::Target(mut open)=>{
                 if let Some(target)=open.poll()? {
-                    if !matches!(target.mode&0xf000,0x8000|0xa000){self.state=State::Rejected(open.into_device());return Err(Error::Unsupported);}
                     if target.mode&0xf000==0xa000{
                         let (s,capacity)=open.metadata();let mut physical=0;
                         let rc=unsafe{aluminos_ext4_symlink_view(s.as_ptr().cast(),s.len(),capacity,target.number,target.raw.as_ptr().cast(),256,super::valid,(self.ranges.as_ref().ok_or(Error::State)? as *const ReservedRanges).cast_mut().cast(),&mut physical)};
                         if rc==-95{self.state=State::Rejected(open.into_device());return Err(Error::Unsupported)}status(rc)?;
                     }
-                    let last=self.kind==Kind::Unlink&&u16::from_le_bytes(target.raw[26..28].try_into().unwrap())==1;
+                    if self.kind==Kind::Rmdir{
+                        if target.mode&0xf000!=0x4000||target.number==2||target.flags&0x80000==0||target.flags&(0x1000|0x800|0x40000000|0x10000000)!=0||u16::from_le_bytes(target.root[6..8].try_into().unwrap())>5||self.open_inodes.contains(&target.number){self.state=State::Rejected(open.into_device());return Err(Error::Unsupported)}
+                        let (device,superblock)=open.into_parts();self.state=State::EmptyOpen(InspectFile::from_inode(device,self.ranges.take().ok_or(Error::State)?,target,superblock)?);
+                    }else{self.state=State::Validated(open.into_device(),target);}
+                }else{self.state=State::Target(open);}
+            },
+            State::EmptyOpen(mut open)=>{
+                if let Some(handle)=open.poll_open_kind(true)?{
+                    let mut reader=handle.reader;if reader.inode.size>64*4096{self.ranges=Some(reader.ranges);self.state=State::Rejected(reader.device);return Err(Error::Unsupported)}reader.full_blocks=true;self.state=State::EmptyScan(reader);
+                }else{self.state=State::EmptyOpen(open);}
+            },
+            State::EmptyScan(mut reader)=>match reader.poll()?{
+                None=>self.state=State::EmptyScan(reader),
+                Some(FileEvent::Chunk{offset,bytes})=>{
+                    let rc=unsafe{aluminos_ext4_directory_is_empty(bytes.as_ptr().cast(),bytes.len(),reader.inode.seed,self.inodes,reader.inode.flags,reader.inode.number,self.parents[0],i32::from(offset==0))};
+                    if rc==-39{self.ranges=Some(reader.ranges);self.state=State::Rejected(reader.device);return Err(Error::NotEmpty)}status(rc)?;self.state=State::EmptyScan(reader);
+                },
+                Some(FileEvent::End)=>{self.ranges=Some(reader.ranges);self.state=State::Validated(reader.device,reader.inode);},
+            },
+            State::Validated(device,target)=>{
+                if self.kind!=Kind::Rmdir&&!matches!(target.mode&0xf000,0x8000|0xa000){self.state=State::Rejected(device);return Err(Error::Unsupported)}
+                    let last=self.kind==Kind::Rmdir||self.kind.removes()&&u16::from_le_bytes(target.raw[26..28].try_into().unwrap())==1;
+                    if self.kind==Kind::Rmdir&&u16::from_le_bytes(target.raw[26..28].try_into().unwrap())!=2{return Err(Error::Corrupt)}
                     if last&&self.open_inodes.contains(&target.number){self.retain=Some(target.number);}
-                    if self.retain.is_some_and(|number|number!=target.number||!last){self.state=State::Rejected(open.into_device());return Err(Error::Unsupported)}
+                    if self.retain.is_some_and(|number|number!=target.number||!last){self.state=State::Rejected(device);return Err(Error::Unsupported)}
                     self.orphaned=last&&self.retain==Some(target.number);
-                    if self.orphaned&&self.seconds<=u64::from(self.inodes){self.state=State::Rejected(open.into_device());return Err(Error::Unsupported)}
-                    if last&&(self.seconds==0||target.raw[104..108]!=[0;4]||target.raw[118..120]!=[0;2]){self.state=State::Rejected(open.into_device());return Err(Error::Unsupported);}
+                    if self.orphaned&&self.seconds<=u64::from(self.inodes){self.state=State::Rejected(device);return Err(Error::Unsupported)}
+                    if last&&(self.seconds==0||target.raw[104..108]!=[0;4]||target.raw[118..120]!=[0;2]){self.state=State::Rejected(device);return Err(Error::Unsupported);}
                     self.reclaimed=last&&!self.orphaned;
                     let source=self.source.ok_or(Error::State)?.0;
                     let apply=|page:&mut JournalBlock,parent:&Inode,name:&[u8],insert:i32|unsafe{
@@ -160,19 +183,18 @@ impl<D:BlockDevice> Change<D> {
                         aluminos_ext4_directory_change(page.bytes.as_mut_ptr().cast(),4096,parent.seed,self.inodes,parent.flags,name.as_ptr().cast(),name.len(),target.number,target.mode,insert)
                     };
                     if self.kind!=Kind::Link{status(apply(&mut self.pages[source],&self.metadata[0],&self.old,0))?;}
-                    let mut destination=if self.kind==Kind::Unlink{Some(source)}else{None};let parent=self.metadata.last().ok_or(Error::State)?;
-                    if self.kind!=Kind::Unlink {for (index,page) in self.pages.iter_mut().enumerate().skip(self.destination_start) {
+                    let mut destination=if self.kind.removes(){Some(source)}else{None};let parent=self.metadata.last().ok_or(Error::State)?;
+                    if !self.kind.removes() {for (index,page) in self.pages.iter_mut().enumerate().skip(self.destination_start) {
                         let rc=apply(page,parent,&self.new,1);
                         if rc==0{destination=Some(index);break;}if rc!=-28{status(rc)?;}
                     }}
-                    let Some(destination)=destination else{self.state=State::Rejected(open.into_device());return Err(Error::Unsupported);};
+                    let Some(destination)=destination else{self.state=State::Rejected(device);return Err(Error::Unsupported);};
                     let mut index=0;self.pages.retain(|_|{let keep=(self.kind!=Kind::Link&&index==source)||index==destination;index+=1;keep});
                     if self.kind==Kind::Link&&self.parents[0]!=self.parents[1]{self.metadata.remove(0);}
                     self.metadata.push(target);
                     if self.metadata.iter().any(|inode|self.pages.iter().any(|p|p.block==inode.disk_block)){return Err(Error::Corrupt);}
-                    let mut device=open.into_device();device.try_read(self.metadata[0].disk_block*8,8).map_err(Error::Io)?;
+                    let mut device=device;device.try_read(self.metadata[0].disk_block*8,8).map_err(Error::Io)?;
                     self.state=State::Inodes(device,0);
-                }else{self.state=State::Target(open);}
             },
             State::Inodes(mut device,index)=>{
                 let inode=&self.metadata[index];
@@ -276,6 +298,8 @@ impl<D:BlockDevice> Link<D> {
 /// instead publishes an orphan; its owner must keep the volume dirty.
 pub struct Unlink<D:BlockDevice>{change:Change<D>}
 impl<D:BlockDevice> Unlink<D> {
+    pub(crate) fn directory(mut self)->Self{self.change.kind=Kind::Rmdir;self}
+
     pub(crate) fn owned(device:D,ranges:ReservedRanges,directory:u32,name:&[u8],seconds:u64,ns:u32,open_inodes:Vec<u32>,journal:super::JournalLease)->Result<Self,Error>{
         let mut change=Change::owned(device,ranges,[directory,directory],name,name,seconds,ns,journal)?;change.kind=Kind::Unlink;change.open_inodes=open_inodes;Ok(Self{change})
     }

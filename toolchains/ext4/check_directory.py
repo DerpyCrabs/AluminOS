@@ -113,6 +113,25 @@ def check(lib,image):
         buf=C.create_string_buffer(b'\xa5'*4096,4096)
         assert fresh(buf,4096,newseed,count,number,parent)==0;cases+=1
         assert buf.raw==expected,'new directory differs from e2fsprogs'
+        empty=C.CDLL(str(lib)).aluminos_ext4_directory_is_empty
+        empty.argtypes=[C.c_void_p,C.c_size_t,C.c_uint32,C.c_uint32,C.c_uint32,C.c_uint32,C.c_uint32,C.c_int]
+        def check_empty(data,result=0,first=1,up=parent):
+            nonlocal cases
+            assert empty(bytes(data),len(data),newseed,count,0,number,up,first)==result
+            cases+=1
+        check_empty(expected)
+        check_empty(expected,-22,first=0)
+        check_empty(expected,-22,up=parent+1)
+        check_empty(expected[:4095],-22)
+        for i in range(4096):
+            bad=bytearray(expected);bad[i]^=1;check_empty(bad,-22)
+        # Recompute checksums so malformed dot entries cannot hide behind CRC rejection.
+        for offset,fmt,value in [(0,'I',number+1),(7,'B',1),(8,'B',ord('x')),(12,'I',parent+1),(19,'B',1),(20,'B',ord('x'))]:
+            bad=bytearray(expected);struct.pack_into('<'+fmt,bad,offset,value)
+            struct.pack_into('<I',bad,4092,crc(newseed,bytes(bad[:4084]),4084));check_empty(bad,-22)
+        populated=C.create_string_buffer(expected,4096)
+        assert change(populated,4096,newseed,count,0,b'child',5,12,0o100644,1)==0
+        check_empty(populated.raw,-39)
         for name,wanted in [(b'.',number),(b'..',parent)]:
             out=C.c_uint32()
             assert fn(buf,4096,newseed,count,0,name,len(name),C.byref(out))==0 and out.value==wanted

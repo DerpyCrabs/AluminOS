@@ -108,3 +108,24 @@ int aluminos_ext4_directory_change(void *data,size_t length,u32 seed,u32 inodes,
     if(insert?(error||found!=number):(error!=-ENOENT))return -EINVAL;
     __builtin_memcpy(data,copy.bytes,4096);return 0;
 }
+
+/* Verify every block before rmdir. Dot entries occur only at the start of the
+ * first block; the owner checks all subsequent blocks before any mutation. */
+int aluminos_ext4_directory_is_empty(const void *data,size_t length,u32 seed,u32 inodes,u32 flags,u32 number,u32 parent,int first)
+{
+    if(!number||!parent||number>inodes||parent>inodes||(first!=0&&first!=1))return -EINVAL;
+    u32 found=0;int error=aluminos_ext4_directory_find(data,length,seed,inodes,flags,".",1,&found);
+    if(error&&error!=-ENOENT)return error;
+    if(first?(error||found!=number):!error)return -EINVAL;
+    union {uint64_t align;unsigned char bytes[4096];} copy;__builtin_memcpy(copy.bytes,data,4096);
+    struct ext4_super_block es={inodes};struct ext4_sb_info info={&es};struct super_block sb={4096,&info};
+    struct inode dir={.i_sb=&sb,.native={seed},.i_ino=number,.flags=flags};struct buffer_head bh={(char *)copy.bytes,0};
+    unsigned offset=0;
+    if(first){
+        int header=native_empty_header(&dir,&bh);if(header<0)return header;offset=header;
+        struct ext4_dir_entry_2 *dot=(void *)copy.bytes,*up=ext4_next_entry(dot,4096);
+        if(up->inode!=parent||dot->file_type!=EXT4_FT_DIR||up->file_type!=EXT4_FT_DIR)return -EINVAL;
+    }
+    while(offset<4084){struct ext4_dir_entry_2 *de=(void *)(copy.bytes+offset);if(de->inode)return -39;offset+=ext4_rec_len_from_disk(de->rec_len,4096);}
+    return offset==4084?0:-EINVAL;
+}

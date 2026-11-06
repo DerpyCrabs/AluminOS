@@ -7,6 +7,8 @@ use super::{ReadHandle,valid,aluminos_ext4_extent_step,aluminos_ext4_extent_limi
 use crate::{Error,Inode,ReservedRanges,OpenJournal,Commit,Committed,status};
 use crate::journal::JournalBlock;
 unsafe extern "C" {
+    fn aluminos_ext4_directory_shrink(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,root:*const c_void,size:u64,released:u32,sec:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
+    fn aluminos_ext4_directory_parent_remove(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,sec:u64,ns:u32)->c_int;
     fn aluminos_ext4_symlink_view(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*const c_void,rlen:usize,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,physical:*mut u64)->c_int;
     fn aluminos_ext4_symlink_retire(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,released:u32,sec:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_recovery_update(actual:*const c_void,staged:*const c_void,capacity:u64,out:*mut c_void)->c_int;
@@ -218,7 +220,8 @@ impl<D:BlockDevice> Truncate<D> {
                 if self.inode.mode&0xf000==0xa000{
                     status(unsafe{aluminos_ext4_symlink_retire((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(index)).bytes)[offset..offset+256].as_mut_ptr().cast(),256,self.released,self.sec,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
                 }else{
-                status(unsafe{aluminos_ext4_inode_shrink((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(index)).bytes)[offset..offset+256].as_mut_ptr().cast(),256,self.inode.root.as_ptr().cast(),self.size,self.released,self.sec,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                let shrink=if self.inode.mode&0xf000==0x4000{aluminos_ext4_directory_shrink}else{aluminos_ext4_inode_shrink};
+                status(unsafe{shrink((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(index)).bytes)[offset..offset+256].as_mut_ptr().cast(),256,self.inode.root.as_ptr().cast(),self.size,self.released,self.sec,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
                 }
                 if let Some((di,bi,descriptor_offset))=release {
                     // Distinct admitted metadata blocks; all pointers refer to
@@ -229,7 +232,11 @@ impl<D:BlockDevice> Truncate<D> {
                     status(unsafe{aluminos_ext4_inode_release((&mut (*pages).bytes)[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(di)).bytes)[descriptor_offset..descriptor_offset+64].as_mut_ptr().cast(),64,(*pages.add(bi)).bytes.as_mut_ptr().cast(),4096,(&(*pages.add(index)).bytes)[offset..offset+256].as_ptr().cast(),256)})?;
                     let parent=&self.namespace.as_ref().ok_or(Error::State)?.1;let pi=self.index(parent.disk_block).ok_or(Error::State)?;
                     if self.blocks[pi].bytes[parent.disk_offset..parent.disk_offset+256]!=parent.raw{return Err(Error::Corrupt)}
+                    if self.inode.mode&0xf000==0x4000{
+                        status(unsafe{aluminos_ext4_directory_parent_remove((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,parent.number,(&mut (*pages.add(pi)).bytes)[parent.disk_offset..parent.disk_offset+256].as_mut_ptr().cast(),256,self.sec,self.ns)})?;
+                    }else{
                     status(unsafe{aluminos_ext4_namespace_touch((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,parent.number,(&mut (*pages.add(pi)).bytes)[parent.disk_offset..parent.disk_offset+256].as_mut_ptr().cast(),256,self.sec,self.ns,1)})?;
+                    }
                 }
                 if let Some((journal,_))=&self.journal{
                     let mut dirty=[0u8;1024];status(unsafe{aluminos_ext4_recovery_update(journal.superblock.as_ptr().cast(),self.blocks[0].bytes[1024..2048].as_ptr().cast(),self.capacity,dirty.as_mut_ptr().cast())})?;
