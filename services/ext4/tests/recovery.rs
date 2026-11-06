@@ -1647,3 +1647,64 @@ fn linux_recovers_orphans_after_native_dirty_checkpoint_without_metadata_repairs
     let log=[check.stdout,check.stderr].concat();std::fs::write(output.with_extension("fsck.log"),&log).unwrap();assert!(check.status.success(),"{}",String::from_utf8_lossy(&log));
     assert_eq!(cat(&output),expected);
 }
+
+fn resume_dirty(done:aluminos_ext4::Committed<Disk>)->aluminos_ext4::DirtyCheckpoint<Disk>{
+    let mut replay=done.checkpoint().unwrap();let mut durable=None;
+    for _ in 0..100 {if let Some(done)=replay.poll().unwrap(){durable=Some(done);break;}}
+    let mut finish=durable.unwrap().keep_dirty().unwrap();
+    for _ in 0..100 {if let Some(done)=finish.poll().unwrap(){return done;}}panic!("dirty commit checkpoint timeout")
+}
+#[test]
+fn dirty_owner_reuses_journal_without_superblock_writes_or_clean_transition(){
+    let (disk,state)=orphan_disk(BTreeMap::new());let mut owner=dirty_checkpoint(disk);let original=owner.superblock().to_vec();
+    let target=*state.borrow().stable.iter().find(|(_,v)|v==&&vec![b'R';4096]).unwrap().0;
+    for value in [b'S',b'T',b'U'] {
+        let flushes=state.borrow().flushes;
+        let mut op=owner.commit(&[aluminos_ext4::journal::JournalBlock{block:target/8,bytes:[value;4096]}],200,0).unwrap();let mut committed=None;
+        for _ in 0..100 {if let Some(done)=op.poll().unwrap(){committed=Some(done);break;}}
+        assert_eq!(state.borrow().flushes,flushes+3); // active header, body, commit
+        owner=resume_dirty(committed.unwrap());assert_eq!(owner.superblock(),original);
+        assert_eq!(state.borrow().stable[&target],vec![value;4096]);assert!(!state.borrow().completed.contains(&2));
+    }
+    let (disk,_)=orphan_disk(state.borrow().stable.clone());let done=dirty_checkpoint(disk);assert_eq!(done.superblock(),original);
+}
+#[test]
+fn dirty_primary_and_data_commit_survive_every_completion_cut_atomically(){
+    let (mut disk,state)=orphan_disk(BTreeMap::new());let mut primary=[0;4096];disk.file.read_exact(&mut primary).unwrap();
+    let owner=dirty_checkpoint(disk);let before=owner.superblock().to_vec();primary[1024..2048].copy_from_slice(&before);
+    let sb=&mut primary[1024..2048];sb[48..52].copy_from_slice(&345678u32.to_le_bytes());let sum=crc(!0,&sb[..1020]);sb[1020..].copy_from_slice(&sum.to_le_bytes());
+    let after=primary[1024..2048].to_vec();let target=*state.borrow().stable.iter().find(|(_,v)|v==&&vec![b'R';4096]).unwrap().0;
+    let blocks=[aluminos_ext4::journal::JournalBlock{block:0,bytes:primary},aluminos_ext4::journal::JournalBlock{block:target/8,bytes:[b'S';4096]}];
+    let mut commit=owner.commit(&blocks,200,0).unwrap();let mut cuts=Vec::new();let mut committed=None;
+    for _ in 0..100 {let done=commit.poll().unwrap();let s=state.borrow();cuts.push((s.stable.clone(),done.is_some()));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,done.is_some()));if done.is_some(){committed=done;break;}}
+    let mut checkpoint=committed.unwrap().checkpoint().unwrap();let mut durable=None;
+    for _ in 0..100 {let done=checkpoint.poll().unwrap();let s=state.borrow();cuts.push((s.stable.clone(),true));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,true));if done.is_some(){durable=done;break;}}
+    let mut finish=durable.unwrap().keep_dirty().unwrap();let mut complete=false;
+    for _ in 0..100 {let done=finish.poll().unwrap();let s=state.borrow();cuts.push((s.stable.clone(),true));if done.is_some(){complete=true;break;}}assert!(complete);
+    for (stable,acked) in cuts {let (disk,state)=orphan_disk(stable);let done=dirty_checkpoint(disk);let new=done.superblock()==after;
+        assert!(new||done.superblock()==before);assert!(!acked||new,"acknowledged transaction lost");
+        assert_eq!(state.borrow().stable[&target],vec![if new{b'S'}else{b'R'};4096]);assert_eq!(u32::from_le_bytes(done.superblock()[232..236].try_into().unwrap()),14);
+    }
+}
+#[test]
+fn dirty_transaction_rejects_clean_or_changed_geometry_before_writing(){
+    for mode in 0..3 {
+        let (mut disk,state)=orphan_disk(BTreeMap::new());let mut primary=[0;4096];disk.file.read_exact(&mut primary).unwrap();
+        let owner=dirty_checkpoint(disk);primary[1024..2048].copy_from_slice(owner.superblock());let sb=&mut primary[1024..2048];
+        match mode {0=>sb[96]&=!4,1=>sb[104]^=1,_=>sb[1020]^=1}
+        if mode!=2 {let sum=crc(!0,&sb[..1020]);sb[1020..].copy_from_slice(&sum.to_le_bytes());}
+        let writes=state.borrow().writes;assert!(owner.commit(&[aluminos_ext4::journal::JournalBlock{block:0,bytes:primary}],200,0).is_err());assert_eq!(state.borrow().writes,writes);
+    }
+}
+#[test]
+fn resumed_transaction_io_errors_keep_previous_checkpoint_recoverable(){
+    for mode in 0..3 {
+        let (disk,state)=orphan_disk(BTreeMap::new());let owner=dirty_checkpoint(disk);let before=owner.superblock().to_vec();
+        let target=*state.borrow().stable.iter().find(|(_,v)|v==&&vec![b'R';4096]).unwrap().0;
+        let mut op=owner.commit(&[aluminos_ext4::journal::JournalBlock{block:target/8,bytes:[b'S';4096]}],200,0).unwrap();
+        {let mut s=state.borrow_mut();s.fail_write=mode==0;s.fail_flush=mode==1;s.wrong_identity=mode==2;}
+        let mut failed=false;for _ in 0..100 {match op.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed transaction acknowledged")}}
+        assert!(failed);assert!(matches!(op.poll(),Err(Error::State)));assert!(!state.borrow().completed.contains(&2));
+        let (disk,state)=orphan_disk(state.borrow().stable.clone());let owner=dirty_checkpoint(disk);assert_eq!(owner.superblock(),before);assert_eq!(state.borrow().stable[&target],vec![b'R';4096]);
+    }
+}

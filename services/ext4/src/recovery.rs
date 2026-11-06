@@ -154,6 +154,12 @@ pub struct FinishCheckpoint<D:BlockDevice> {inner:Finalize<D>}
 pub struct DirtyCheckpoint<D:BlockDevice> {image:JournalImage<D>}
 impl<D:BlockDevice> DirtyCheckpoint<D> {
     pub fn superblock(&self)->&[u8]{&self.image.superblock}
+    /// Start a new transaction without remounting or clearing recovery. A block
+    /// zero replacement must retain recovery and the same geometry. Filesystem
+    /// mutation code remains responsible for inode/allocation ownership.
+    pub fn commit(self,blocks:&[crate::journal::JournalBlock],seconds:u64,nanoseconds:u32)->Result<crate::Commit<D>,Error>{
+        crate::WriteJournal::from_checkpoint(self.image,blocks,seconds,nanoseconds)
+    }
     pub fn into_device(self)->D{self.image.device}
 }
 impl<D:BlockDevice> FinishRecovery<D> {

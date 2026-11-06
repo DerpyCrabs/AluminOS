@@ -26,7 +26,7 @@ impl<D:BlockDevice> OpenJournal<D> {
 pub struct Commit<D:BlockDevice> {
     image:Option<JournalImage<D>>,encoded:EncodedTransaction,blocks:Vec<JournalBlock>,
     primary_before:Option<Vec<u8>>,primary_after:Option<Vec<u8>>,
-    pending:Vec<u64>,next:usize,depth:usize,stage:u8,start:u64,resume:[u32;2],
+    pending:Vec<u64>,next:usize,depth:usize,stage:u8,start:u64,resume:[u32;2],already_dirty:bool,
 }
 /// Commit record and all its referenced data are durable. Home blocks have not
 /// been checkpointed; the dirty marker and active journal remain on disk.
@@ -59,8 +59,17 @@ impl<D:BlockDevice> WriteJournal<D> {
     /// superblock and unchanged surrounding bytes. The transaction makes its
     /// recovery-bit transition privately; geometry/journal identity cannot
     /// change. Original counters stay on disk until checkpoint/recovery.
-    pub fn commit(mut self,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32)->Result<Commit<D>,Error> {
+    pub fn commit(self,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32)->Result<Commit<D>,Error> {
+        self.prepare(blocks,seconds,nanoseconds,false)
+    }
+    // Only the post-FLUSH DirtyCheckpoint owner may supply an already dirty
+    // image. An arbitrary dirty disk or captured active journal cannot enter.
+    pub(crate) fn from_checkpoint(image:JournalImage<D>,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32)->Result<Commit<D>,Error>{
+        Self{image}.prepare(blocks,seconds,nanoseconds,true)
+    }
+    fn prepare(mut self,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32,already_dirty:bool)->Result<Commit<D>,Error> {
         let parameters=self.image.parameters;
+        if parameters[3]!=0{return Err(Error::State)}
         let start=parameters[2];let sequence=(parameters[4] as u32).wrapping_add(1);
         if blocks.is_empty()||blocks.len()>64{return Err(Error::Unsupported);}
         for block in blocks {
@@ -73,14 +82,18 @@ impl<D:BlockDevice> WriteJournal<D> {
         for block in blocks {owned.push(JournalBlock{block:block.block,bytes:block.bytes});}
         let mut dirty=buffer(1024)?;let mut active=buffer(4096)?;
         // SAFETY: disjoint exact-size owned buffers, no retained pointers.
-        status(unsafe {aluminos_ext4_begin_write(self.image.superblock.as_ptr().cast(),1024,self.image.device.geometry().sectors*512,dirty.as_mut_ptr().cast())})?;
+        if already_dirty {dirty.copy_from_slice(&self.image.superblock);}else{
+            status(unsafe {aluminos_ext4_begin_write(self.image.superblock.as_ptr().cast(),1024,self.image.device.geometry().sectors*512,dirty.as_mut_ptr().cast())})?;
+        }
         let mut primary_before=None;let mut primary_after=None;
         for block in &mut owned {
             if block.block!=0{continue;}
             let mut after=buffer(1024)?;
             // SAFETY: exact, disjoint live buffers. Both candidates are checked
             // by the Linux-backed superblock admission/checksum routines.
-            status(unsafe {aluminos_ext4_begin_write(block.bytes[1024..2048].as_ptr().cast(),1024,self.image.device.geometry().sectors*512,after.as_mut_ptr().cast())})?;
+            if already_dirty {after.copy_from_slice(&block.bytes[1024..2048]);}else{
+                status(unsafe {aluminos_ext4_begin_write(block.bytes[1024..2048].as_ptr().cast(),1024,self.image.device.geometry().sectors*512,after.as_mut_ptr().cast())})?;
+            }
             status(unsafe {aluminos_ext4_replayed_super(dirty.as_ptr().cast(),after.as_ptr().cast(),self.image.device.geometry().sectors*512)})?;
             block.bytes[1024..2048].copy_from_slice(&after);
             primary_after=Some(after);
@@ -95,7 +108,7 @@ impl<D:BlockDevice> WriteJournal<D> {
         if primary_after.is_some(){primary_before=Some(original);}
         self.image.bytes=active;
         self.image.parameters[3]=start;self.image.parameters[4]=u64::from(sequence);
-        Ok(Commit{image:Some(self.image),encoded,blocks:owned,pending,next:0,depth,stage:if primary_after.is_some(){9}else{0},start,primary_before,primary_after,
+        Ok(Commit{image:Some(self.image),encoded,blocks:owned,pending,next:0,depth,stage:if primary_after.is_some(){9}else if already_dirty{11}else{0},start,primary_before,primary_after,already_dirty,
             resume:[sequence.wrapping_add(2),if end==parameters[1]{start as u32}else{end as u32}]})
     }
 }
@@ -116,8 +129,9 @@ impl<D:BlockDevice> Commit<D> {
                 let block=self.blocks.iter().find(|b|b.block==0).ok_or(Error::State)?;
                 if data[..1024]!=block.bytes[..1024]||data[2048..]!=block.bytes[2048..]||
                     data[1024..2048]!=self.primary_before.as_ref().ok_or(Error::State)?[..]{return Err(Error::Corrupt);}
-                self.primary_before=None;self.stage=0;
+                self.primary_before=None;self.stage=if self.already_dirty{11}else{0};
             },
+            11=>{image.device.try_write(image.header_sector()?,&image.bytes).map_err(Error::Io)?;self.stage=3;},
             0=>{image.device.try_write(2,&image.superblock).map_err(Error::Io)?;self.stage=1;},
             1|3|7=>{
                 let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
