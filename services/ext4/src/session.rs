@@ -29,7 +29,7 @@ enum State<D:BlockDevice> {
     Renaming(crate::Rename<D>,[u32;2],FileId),Linking(crate::Link<D>,[u32;2],FileId),Unlinking(crate::Unlink<D>,u32,FileId),
     Checkpoint(crate::ReplayWrite<D>,RefreshSet),Finishing(crate::FinishRecovery<D>,RefreshSet),
     Refresh(ReadInode<D>,ReservedRanges,RefreshSet),
-    Reading(ReadHandle<D>,usize),Lookup(InspectDirectory<D>,Vec<u8>,usize,bool),PathFile(InspectFile<D>,bool),Failed,
+    Reading(ReadHandle<D>,usize),Resolving(super::resolve::Resolve<D>),Failed,
 }
 pub enum SessionEvent {ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
 pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
@@ -247,11 +247,8 @@ impl<D:BlockDevice> ReadSession<D> {
         let path=if root{Vec::new()}else{crate::path::prepare(path)?};
         if self.files.len()>=64||self.next==u64::MAX{return Err(Error::Io(aluminos_block::Error::Resources));}
         self.files.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        let end=if root{0}else{path[1..].iter().position(|&b|b==b'/').map_or(path.len(),|n|n+1)};
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed) else {unreachable!()};
-        if root{let reader=if let Some(journal)=&self.journal{InspectFile::owned_directory(device,ranges,2,journal)?}else{InspectFile::admitted_directory(device,ranges,2)?};self.state=State::PathFile(reader,true);return Ok(());}
-        let lookup=if let Some(journal)=&self.journal{InspectDirectory::owned(device,ranges,&path[1..end],journal)?}else{InspectDirectory::admitted(device,ranges,&path[1..end])?};
-        self.state=State::Lookup(lookup,path,end,directory);Ok(())
+        self.state=State::Resolving(super::resolve::Resolve::start(device,ranges,path,directory,self.journal.as_ref())?);Ok(())
     }
     pub fn readlink(&mut self,directory:FileId,name:&str)->Result<(),Error>{
         super::namespace::validate_name(name.as_bytes())?;
@@ -416,34 +413,16 @@ impl<D:BlockDevice> ReadSession<D> {
                     }else{if let SessionEvent::Closed(id)=refresh.event{let index=self.index(id)?;self.files.swap_remove(index);}self.state=State::Idle(device,ranges);Ok(Some(refresh.event))}
                 },
             },
-            State::Lookup(mut lookup,path,next,directory)=>match lookup.poll() {
-                Ok(None)=>{self.state=State::Lookup(lookup,path,next,directory);Ok(None)},
-                Ok(Some(_))=>{
-                    if next==path.len(){self.state=State::PathFile(if directory{lookup.open_directory()?}else{lookup.open_file()?},directory);}
-                    else {
-                        let start=next+1;
-                        let end=path[start..].iter().position(|&b|b==b'/').map_or(path.len(),|n|start+n);
-                        self.state=State::Lookup(lookup.next_directory(&path[start..end])?,path,end,directory);
-                    }
-                    Ok(None)
-                },
-                Err(error @ (Error::NotFound|Error::Unsupported))=>{
-                    let (device,ranges)=lookup.into_admitted()?;self.state=State::Idle(device,ranges);Err(error)
-                },
-                Err(error)=>Err(error),
-            },
-            State::PathFile(mut file,directory)=>match file.poll_open_kind(directory) {
-                Ok(None)=>{self.state=State::PathFile(file,directory);Ok(None)},
-                Ok(Some(handle))=>{
-                    let (device,ranges,file)=park(handle)?;
+            State::Resolving(mut op)=>match op.poll(self.journal.as_ref()){
+                Ok(None)=>{self.state=State::Resolving(op);Ok(None)},
+                Ok(Some((device,ranges,inode)))=>{
+                    let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     let id=FileId{session:self.identity,id:self.next};self.next+=1;
-                    self.files.push(Entry{id:id.id,file:Some(file)});
+                    self.files.push(Entry{id:id.id,file:Some(Parked{inode,depth,cache:Vec::new()})});
                     self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Opened(id)))
                 },
-                Err(error @ (Error::NotFound|Error::Unsupported))=>{
-                    let (device,ranges)=file.into_admitted()?;self.state=State::Idle(device,ranges);Err(error)
-                },
-                Err(error)=>Err(error),
+                Err(e @ (Error::NotFound|Error::Unsupported|Error::SymlinkLoop))=>{let (d,r)=op.into_idle()?;self.state=State::Idle(d,r);Err(e)},
+                Err(e)=>Err(e),
             },
             State::Opening(mut op,ranges)=>match op.poll() {
                 Ok(None)=>{self.state=State::Opening(op,ranges);Ok(None)},

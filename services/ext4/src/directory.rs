@@ -13,20 +13,9 @@ impl<D:BlockDevice> InspectDirectory<D> {
         Self::validate_name(name)?;
         Self::with_reader(InspectFile::directory(device,number)?,name)
     }
-    pub(crate) fn admitted(device:D,ranges:ReservedRanges,name:&[u8])->Result<Self,Error> {
-        Self::with_reader(InspectFile::admitted_directory(device,ranges,2)?,name)
-    }
-    pub(crate) fn owned(device:D,ranges:ReservedRanges,name:&[u8],journal:&crate::file::JournalLease)->Result<Self,Error>{
-        Self::with_reader(InspectFile::owned_directory(device,ranges,2,journal)?,name)
-    }
     pub(crate) fn into_admitted(self)->Result<(D,ReservedRanges),Error> {self.reader.into_admitted()}
     fn validate_name(name:&[u8])->Result<(),Error> {
         if name.is_empty() || name.len()>255 || name.iter().any(|&b|b==0||b==b'/') {return Err(Error::Unsupported);}Ok(())
-    }
-    pub(crate) fn next_directory(self,name:&[u8])->Result<Self,Error> {
-        Self::validate_name(name)?;
-        if !self.successful {return Err(Error::State);}
-        Self::with_reader(self.reader.next_inode(self.found.ok_or(Error::State)?,true)?,name)
     }
     pub(crate) fn with_reader(reader:InspectFile<D>,name:&[u8])->Result<Self,Error> {
         Self::validate_name(name)?;
@@ -39,10 +28,6 @@ impl<D:BlockDevice> InspectDirectory<D> {
     pub fn open_file(self)->Result<InspectFile<D>,Error> {
         if !self.successful {return Err(Error::State);}
         self.reader.next_file(self.found.ok_or(Error::State)?)
-    }
-    pub(crate) fn open_directory(self)->Result<InspectFile<D>,Error> {
-        if !self.successful {return Err(Error::State);}
-        self.reader.next_inode(self.found.ok_or(Error::State)?,true)
     }
     pub fn poll(&mut self)->Result<Option<u32>,Error> {
         if self.terminal {return Err(Error::State);}

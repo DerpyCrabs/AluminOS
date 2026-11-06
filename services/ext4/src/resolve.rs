@@ -1,0 +1,87 @@
+//! Bounded asynchronous symlink resolution under one volume owner.
+extern crate alloc;
+use alloc::vec::Vec;
+use aluminos_block::BlockDevice;
+use crate::{Error,Inode,ReadInode,ReservedRanges,InspectDirectory,InspectFile};
+use super::{JournalLease,readlink::ReadLink};
+enum State<D:BlockDevice>{Inode(ReadInode<D>,ReservedRanges,bool),At(D,ReservedRanges,Inode,Vec<u8>),Lookup(InspectDirectory<D>),Link(ReadLink<D>),Idle(D,ReservedRanges),Failed}
+pub(crate) struct Resolve<D:BlockDevice>{state:State<D>,remaining:Vec<u8>,parents:Vec<u32>,directory:bool,links:u8}
+impl<D:BlockDevice> Resolve<D>{
+    pub(crate) fn start(device:D,ranges:ReservedRanges,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>)->Result<Self,Error>{
+        let reader=Self::inode(device,2,journal)?;
+        Ok(Self{state:State::Inode(reader,ranges,true),remaining:path,parents:Vec::new(),directory,links:0})
+    }
+    pub(crate) fn from_root(device:D,ranges:ReservedRanges,inode:Inode,s:Vec<u8>,path:Vec<u8>)->Self{
+        Self{state:State::At(device,ranges,inode,s),remaining:path,parents:Vec::new(),directory:false,links:0}
+    }
+    fn inode(device:D,number:u32,journal:Option<&JournalLease>)->Result<ReadInode<D>,Error>{
+        if let Some(j)=journal{ReadInode::start_owned(device,number,&j.superblock,false)}else{ReadInode::start(device,number)}
+    }
+    pub(crate) fn into_idle(self)->Result<(D,ReservedRanges),Error>{if let State::Idle(d,r)=self.state{Ok((d,r))}else{Err(Error::State)}}
+    pub(crate) fn poll(&mut self,journal:Option<&JournalLease>)->Result<Option<(D,ReservedRanges,Inode)>,Error>{
+        match core::mem::replace(&mut self.state,State::Failed){
+            State::Inode(mut op,ranges,at)=>match op.poll(){
+                Ok(None)=>{self.state=State::Inode(op,ranges,at);Ok(None)},
+                Err(Error::NotFound)=>{self.state=State::Idle(op.into_device(),ranges);Err(Error::NotFound)},
+                Err(e)=>Err(e),
+                Ok(Some(inode))=>{
+                    let (device,s)=op.into_parts();
+                    if !at&&inode.mode&0xf000==0xa000{
+                        if self.links==40{self.state=State::Idle(device,ranges);return Err(Error::SymlinkLoop)}self.links+=1;
+                        self.state=State::Link(ReadLink::from_inode(device,ranges,inode,s)?);return Ok(None)
+                    }
+                    if !at&&self.remaining.is_empty(){
+                        let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap());
+                        if inode.mode&0xf000!=if self.directory{0x4000}else{0x8000}||inode.flags&0x80000==0||depth>5||inode.size.div_ceil(4096)>u64::from(u32::MAX)||self.directory&&inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0{
+                            self.state=State::Idle(device,ranges);return Err(Error::Unsupported)
+                        }
+                        if self.directory&&(inode.size==0||inode.size%4096!=0){return Err(Error::Corrupt)}
+                        return Ok(Some((device,ranges,inode)))
+                    }
+                    if inode.mode&0xf000!=0x4000{self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
+                    if inode.flags&0x80000==0||inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0||u16::from_le_bytes(inode.root[6..8].try_into().unwrap())>5||inode.size.div_ceil(4096)>u64::from(u32::MAX){self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
+                    if inode.size==0||inode.size%4096!=0{return Err(Error::Corrupt)}
+                    self.state=State::At(device,ranges,inode,s);Ok(None)
+                }
+            },
+            State::At(device,ranges,inode,s)=>{
+                let start=self.remaining.iter().position(|&b|b!=b'/').unwrap_or(self.remaining.len());
+                if start==self.remaining.len(){
+                    if !self.directory{self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
+                    if inode.flags&0x80000==0||inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0||u16::from_le_bytes(inode.root[6..8].try_into().unwrap())>5||inode.size.div_ceil(4096)>u64::from(u32::MAX){self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
+                    if inode.size==0||inode.size%4096!=0{return Err(Error::Corrupt)}
+                    return Ok(Some((device,ranges,inode)))
+                }
+                let end=self.remaining[start..].iter().position(|&b|b==b'/').map_or(self.remaining.len(),|n|n+start);
+                let name=&self.remaining[start..end];
+                if name==b"."||name==b".."{
+                    let up=name==b"..";self.remaining.drain(..end);
+                    if up{let number=self.parents.pop().unwrap_or(2);self.state=State::Inode(Self::inode(device,number,journal)?,ranges,true);}else{self.state=State::At(device,ranges,inode,s);}return Ok(None)
+                }
+                if name.len()>255||name.contains(&0){self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
+                // Push the containing directory only when consuming an actual
+                // child. A relative symlink restarts in this same parent.
+                if self.parents.len()>=2048{self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
+                self.parents.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;self.parents.push(inode.number);
+                let reader=InspectFile::from_inode(device,ranges,inode,s)?;
+                let lookup=InspectDirectory::with_reader(reader,name)?;self.remaining.drain(..end);self.state=State::Lookup(lookup);Ok(None)
+            },
+            State::Lookup(mut lookup)=>match lookup.poll(){
+                Ok(None)=>{self.state=State::Lookup(lookup);Ok(None)},
+                Ok(Some(number))=>{let (d,r)=lookup.into_admitted()?;if number==r.journal{return Err(Error::Corrupt)}self.state=State::Inode(Self::inode(d,number,journal)?,r,false);Ok(None)},
+                Err(e @ (Error::NotFound|Error::Unsupported))=>{let (d,r)=lookup.into_admitted()?;self.state=State::Idle(d,r);Err(e)},
+                Err(e)=>Err(e),
+            },
+            State::Link(mut op)=>match op.poll()?{
+                None=>{self.state=State::Link(op);Ok(None)},
+                Some(mut target)=>{
+                    let (d,r)=op.into_parts()?;let parent=self.parents.pop().ok_or(Error::Corrupt)?;
+                    if target.len()+self.remaining.len()>4096{self.state=State::Idle(d,r);return Err(Error::Unsupported)}
+                    let absolute=target[0]==b'/';target.try_reserve(self.remaining.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;target.extend_from_slice(&self.remaining);self.remaining=target;
+                    let number=if absolute{self.parents.clear();2}else{parent};self.state=State::Inode(Self::inode(d,number,journal)?,r,true);Ok(None)
+                }
+            },
+            _=>Err(Error::State),
+        }
+    }
+}

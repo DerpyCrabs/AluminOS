@@ -1,18 +1,16 @@
-//! Canonical path traversal using the filesystem service's path convention.
-//! This poll-driven qualification API does not emulate synchronous Filesystem
-//! calls with a spin loop, and does not yet follow symlinks or publish handles.
+//! Canonical input paths with shared asynchronous symlink resolution.
+//! Directory and symlink targets are resolved without synchronous I/O loops.
 extern crate alloc;
 use alloc::vec::Vec;
 use aluminos_block::BlockDevice;
-use crate::{Error,InspectDirectory,InspectFile,FileEvent};
-enum State<D:BlockDevice> {Lookup(InspectDirectory<D>), File(InspectFile<D>), Terminal}
-pub struct InspectPath<D:BlockDevice> {state:State<D>,path:Vec<u8>,next:usize}
+use crate::{Error,InspectFile,FileEvent};
+use crate::file::resolve::Resolve;
+enum State<D:BlockDevice> {Mount(InspectFile<D>), Resolve(Resolve<D>), File(InspectFile<D>), Terminal}
+pub struct InspectPath<D:BlockDevice> {state:State<D>,path:Vec<u8>}
 impl<D:BlockDevice> InspectPath<D> {
     pub fn start(device:D,path:&str)->Result<Self,Error> {
         let owned=prepare(path)?;
-        let end=owned[1..].iter().position(|&b|b==b'/').map_or(owned.len(),|n|n+1);
-        let lookup=InspectDirectory::start(device,2,&owned[1..end])?;
-        Ok(Self{state:State::Lookup(lookup),path:owned,next:end})
+        Ok(Self{state:State::Mount(InspectFile::directory(device,2)?),path:owned})
     }
     fn poll_open(&mut self)->Result<Option<crate::ReadHandle<D>>,Error> {
         match core::mem::replace(&mut self.state,State::Terminal) {
@@ -32,19 +30,11 @@ impl<D:BlockDevice> InspectPath<D> {
     /// may submit the next inode request but never waits for its completion.
     pub fn poll(&mut self)->Result<Option<FileEvent>,Error> {
         match core::mem::replace(&mut self.state,State::Terminal) {
-            State::Lookup(mut lookup)=>{
-                match lookup.poll()? {
-                    None=>self.state=State::Lookup(lookup),
-                    Some(_)=>{
-                        if self.next==self.path.len() {self.state=State::File(lookup.open_file()?);}
-                        else {
-                            let start=self.next+1;
-                            let end=self.path[start..].iter().position(|&b|b==b'/').map_or(self.path.len(),|n|start+n);
-                            self.state=State::Lookup(lookup.next_directory(&self.path[start..end])?);self.next=end;
-                        }
-                    }
-                }
-                Ok(None)
+            State::Mount(mut mount)=>{
+                if let Some((d,r,inode,s))=mount.poll_resolve_root()?{self.state=State::Resolve(Resolve::from_root(d,r,inode,s,core::mem::take(&mut self.path)));}else{self.state=State::Mount(mount);}Ok(None)
+            },
+            State::Resolve(mut resolve)=>{
+                if let Some((d,r,inode))=resolve.poll(None)?{self.state=State::File(InspectFile::resolved(d,r,inode,Vec::new(),false)?);}else{self.state=State::Resolve(resolve);}Ok(None)
             },
             State::File(mut file)=>{
                 let event=file.poll()?;

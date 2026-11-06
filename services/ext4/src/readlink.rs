@@ -12,23 +12,31 @@ pub(crate) fn target(bytes:&[u8])->Result<Vec<u8>,Error>{
     if bytes.is_empty()||bytes.len()>4095||bytes.contains(&0){return Err(Error::Unsupported)}
     let mut out=Vec::new();out.try_reserve_exact(bytes.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;out.extend_from_slice(bytes);Ok(out)
 }
-pub(crate) struct ReadLink<D:BlockDevice>{reader:Option<ReadInode<D>>,device:Option<D>,ranges:Option<ReservedRanges>,physical:u64,length:usize,done:bool}
+pub(crate) struct ReadLink<D:BlockDevice>{reader:Option<ReadInode<D>>,device:Option<D>,ranges:Option<ReservedRanges>,physical:u64,length:usize,done:bool,inline:Option<Vec<u8>>}
 impl<D:BlockDevice> ReadLink<D>{
     pub(crate) fn start(device:D,ranges:ReservedRanges,number:u32,journal:Option<&JournalLease>)->Result<Self,Error>{
         if number==ranges.journal{return Err(Error::Unsupported)}
         let reader=if let Some(j)=journal{ReadInode::start_owned(device,number,&j.superblock,false)?}else{ReadInode::start(device,number)?};
-        Ok(Self{reader:Some(reader),device:None,ranges:Some(ranges),physical:0,length:0,done:false})
+        Ok(Self{reader:Some(reader),device:None,ranges:Some(ranges),physical:0,length:0,done:false,inline:None})
+    }
+    pub(crate) fn from_inode(device:D,ranges:ReservedRanges,inode:crate::Inode,s:Vec<u8>)->Result<Self,Error>{
+        let mut op=Self{reader:None,device:Some(device),ranges:Some(ranges),physical:0,length:0,done:false,inline:None};op.admit(inode,&s)?;Ok(op)
+    }
+    fn admit(&mut self,inode:crate::Inode,s:&[u8])->Result<(),Error>{
+        let capacity=self.device.as_ref().ok_or(Error::State)?.geometry().sectors*512;
+        let owner=(self.ranges.as_ref().ok_or(Error::State)? as *const ReservedRanges).cast_mut().cast();
+        let rc=unsafe{aluminos_ext4_symlink_view(s.as_ptr().cast(),s.len(),capacity,inode.number,inode.raw.as_ptr().cast(),256,valid,owner,&mut self.physical)};if rc==-95{self.done=true;}status(rc)?;
+        self.length=inode.size as usize;
+        if self.physical==0{self.inline=Some(target(&inode.root[..self.length])?);}else{self.device.as_mut().ok_or(Error::State)?.try_read(self.physical*8,8).map_err(Error::Io)?;}Ok(())
     }
     pub(crate) fn poll(&mut self)->Result<Option<Vec<u8>>,Error>{
         if self.done{return Err(Error::State)}
+        if let Some(bytes)=self.inline.take(){self.done=true;return Ok(Some(bytes))}
         if let Some(reader)=&mut self.reader{
             let Some(inode)=reader.poll()?else{return Ok(None)};
-            let (device,s)=self.reader.take().ok_or(Error::State)?.into_parts();let capacity=device.geometry().sectors*512;self.device=Some(device);
-            let owner=(self.ranges.as_ref().ok_or(Error::State)? as *const ReservedRanges).cast_mut().cast();
-            let rc=unsafe{aluminos_ext4_symlink_view(s.as_ptr().cast(),s.len(),capacity,inode.number,inode.raw.as_ptr().cast(),256,valid,owner,&mut self.physical)};if rc==-95{self.done=true;}status(rc)?;
-            self.length=inode.size as usize;
-            if self.physical==0{let result=target(&inode.root[..self.length])?;self.done=true;return Ok(Some(result))}
-            self.device.as_mut().ok_or(Error::State)?.try_read(self.physical*8,8).map_err(Error::Io)?;return Ok(None)
+            let (device,s)=self.reader.take().ok_or(Error::State)?.into_parts();self.device=Some(device);self.admit(inode,&s)?;
+            if let Some(bytes)=self.inline.take(){self.done=true;return Ok(Some(bytes))}return Ok(None)
+
         }
         let Some(completion)=self.device.as_mut().ok_or(Error::State)?.poll().map_err(Error::Io)?else{return Ok(None)};
         let Completion::Read{sector,data}=completion else{return Err(Error::Corrupt)};

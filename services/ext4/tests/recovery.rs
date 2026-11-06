@@ -2472,3 +2472,39 @@ fn symlink_failed_write_or_flush_never_acknowledges(){
         session.symlink(root,"failed",&vec![b'z';length],create_options()).unwrap();let mut failed=false;for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed symlink acknowledged")}}assert!(failed);assert!(session.release().is_err());
     }}
 }
+
+#[test]
+fn session_resolves_absolute_relative_and_intermediate_symlinks_without_writes(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let expected=read_named(fresh_stable(state.borrow().stable.clone()),"/lost+found/nested");let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        session.open_directory("/lost+found").unwrap();let SessionEvent::Opened(folder)=session_event(&mut session)else{panic!("folder")};
+        let cases:[(&str,&[u8]);7]=[("absolute",b"/lost+found/nested"),("relative",b"lost+found/nested"),("directory",b"lost+found"),("dot",b"./lost+found/./nested"),("up",b"directory/../lost+found/nested"),("root",b"/"),("chain",b"absolute")];
+        for (name,target) in cases{session.symlink(root,name,target,create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));}
+        for (name,target) in [("parent",&b"../relative"[..]),("through",&b"../directory/nested"[..]),("bound",&b"../../../lost+found/nested"[..])]{session.symlink(folder,name,target,create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));}
+        let long=format!("{}lost+found/nested","./".repeat(80));session.symlink(root,"long",long.as_bytes(),create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        let writes=state.borrow().writes;
+        for path in ["/absolute","/relative","/directory/nested","/dot","/up","/chain","/lost+found/parent","/lost+found/through","/lost+found/bound","/long","/root/lost+found/nested"]{
+            session.open_path(path).unwrap();let SessionEvent::Opened(id)=session_event(&mut session)else{panic!("resolved")};session.read_at(id,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==expected[..4]),"{path}");session.close(id).unwrap();
+        }
+        for path in ["/directory","/root"]{session.open_directory(path).unwrap();let SessionEvent::Opened(id)=session_event(&mut session)else{panic!("directory link")};session.close(id).unwrap();}
+        assert_eq!(state.borrow().writes,writes);
+        session.close(folder).unwrap();session.close(root).unwrap();session.close(old).unwrap();if orphan{assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==old));}assert!(session.release().is_ok());
+        for path in ["/absolute","/directory/nested","/long"]{assert_eq!(read_named(fresh_stable(state.borrow().stable.clone()),path),expected);}
+    }
+}
+#[test]
+fn symlink_resolution_limits_and_wrong_components_preserve_session(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    for (name,target) in [("self",&b"self"[..]),("a",&b"b"[..]),("b",&b"a"[..]),("dangling",&b"missing/../extent-probe"[..]),("notdir",&b"extent-probe/../lost+found/nested"[..]),("trailing",&b"extent-probe/"[..])]{session.symlink(root,name,target,create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));}
+    for index in (0..41).rev(){let target=if index==40{"extent-probe".into()}else{format!("hop{}",index+1)};session.symlink(root,&format!("hop{index}"),target.as_bytes(),create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));}
+    session.open_path("/hop1").unwrap();let SessionEvent::Opened(id)=session_event(&mut session)else{panic!("40 links")};session.close(id).unwrap();
+    let writes=state.borrow().writes;
+    for (path,expected) in [("/self",Error::SymlinkLoop),("/a",Error::SymlinkLoop),("/hop0",Error::SymlinkLoop),("/dangling",Error::NotFound),("/notdir",Error::Unsupported),("/trailing",Error::Unsupported)]{
+        session.open_path(path).unwrap();let mut failed=false;for _ in 0..20000{match session.poll(){Ok(None)=>{},Err(e)=>{assert_eq!(e,expected,"{path}");failed=true;break},_=>panic!("invalid path opened")}}assert!(failed);
+        session.read_at(old,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"RRRR"));
+    }
+    assert_eq!(state.borrow().writes,writes);session.close(root).unwrap();session.close(old).unwrap();assert!(session.release().is_ok());
+}
