@@ -1,7 +1,7 @@
 //! Owner-only shell bridge. Scalars cross ordinary native calls, never a protocol.
 use crate::browser_owner::shell_owner;
 #[repr(C)]
-pub struct Snapshot {pub revision:u64,pub focused:u64,pub output_width:u32,pub output_height:u32,pub count:u32,pub output_count:u32}
+pub struct Snapshot {pub revision:u64,pub focused:u64,pub output_width:u32,pub output_height:u32,pub count:u32,pub output_count:u32,pub viewport_revision:u64}
 #[repr(C)]
 #[derive(Default)]
 pub struct Window {pub id:u64,pub view:u64,pub x:i32,pub y:i32,pub width:u32,pub height:u32,pub application:u32,pub closing:u32}
@@ -10,7 +10,7 @@ pub extern "C" fn aluminos_shell_snapshot_v1()->Snapshot {
  let owner=shell_owner();owner.assert_owner();
  owner.state(|s|{let o=s.output_info();
  let focused=s.window_registry.live().find(|(_,_,w,_,_)|Some(*w)==s.desktop.focused()).map_or(0,|(a,_,_,_,_)|a.0);
- Snapshot{revision:s.shell_revision,focused,output_width:o.width(),output_height:o.height(),count:s.window_registry.live().count() as u32,output_count:s.desktop.output_layout().outputs().len() as u32}})
+ Snapshot{revision:s.shell_revision,focused,output_width:o.width(),output_height:o.height(),count:s.window_registry.live().count() as u32,output_count:s.desktop.output_layout().outputs().len() as u32,viewport_revision:s.shell_viewport_revision}})
 }
 #[repr(C)]
 #[derive(Default)]

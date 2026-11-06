@@ -23,23 +23,9 @@ are in `xtask/fixtures/native-video-720p60.*`. Regenerate on Mind with
 /usr/bin/ffmpeg`; raw source and independent decode remain in ignored output.
 Page publication counts are not proof of distinct physical scanouts or 120 FPS.
 
-The idle GPU VM now reuses each 2 MiB leaf-table path within one bind/unbind or
-release check, while rereading and validating every PTE. Thirteen GPU VM tests
-pass, including region boundaries, stale old mappings and cache lifetime.
-`mind/run.0GLOTzvh` passed two animation/input/shutdown cycles after this change.
-The two 720p120 samples produced 1181/1178 GPU-ready page images and 1176/1104
-observed output retirements. This variability still prevents sustained-120-FPS
-acceptance. Raw timing and input evidence are in that report; the comparison of
-native critical sections is retained at
-`mind:target/ladybird-upgrade/leaf-batch-critical.json` (only intervals >=2 ms are
-logged; these are observed samples, not a controlled standalone benchmark).
-`mind/run.9x9WAfh7` extends this qualification with ordinary Play/Pause/Seek-start
-buttons, replay and resumed playback in two complete host-validated cycles.
-Each decoder closed with 76 native frames, zero CPU uploads, correct final
-scanout quadrants and GPU shutdown. The >=64-frame requirement was also replayed
-against both saved serial logs (`mind:target/ladybird-upgrade/video-controls-full-validation.json`).
-Media validation reads the retained trace, not only the latest finite ring;
-`run.zxchcZS9` preserves the earlier validator failure caused by ring eviction.
+Media validation reads the retained trace, not only the latest finite ring.
+Earlier video fixtures and their failures remain in the archived reports; the
+current fixture and acceptance scope are described above.
 
 The two-cycle startup/input/window-drag and ordered shutdown check passed in
 `target/remote-evidence/mind/run.biOqXe9j`. The final GPU readback was inspected:
@@ -185,15 +171,23 @@ Completed layout snapshots identify their actual output, and an older peer
 snapshot cannot replace a newer observed desktop revision. No-visible-damage
 transactions need no invented scanout.
 
-`mind/run.WOzrFlO4` passed both animation/shutdown cycles with this scheduling:
-1195/1039 presentations and 1180/1185 new page images over approximately ten
-seconds. This remains variable and does not establish 120 distinct frames/s.
-Saved-trace validation matched 1205/1204 input transactions with zero incomplete
-transactions. Most moving-window input receipts targeted only output 1; shell
-GPU publications still updated both displays almost every frame, which remains
-an optimization target. The primary final readback retained a readable page
-and intact chrome. Geometry, cross-output receipts and trace attribution have
-executable regression coverage in desktop outputs, GPU presentations and UX tests.
+Root raster regions follow an output-viewport revision, independently of native
+window geometry. Metadata-only updates no longer resize/reconfigure the root
+page. A successful DOM region commit renews its immutable capture, including
+queue-backpressure retries; otherwise the initial panel could remain invisible.
+
+`mind/run.7GJPPS7o` passed both animation/input/shutdown cycles: each ten-second
+interval produced 1191 new page images, with 1198/1197 output-1 retirements.
+Neither interval repainted the root shell or composed unchanged output 0.
+Retirement p99 was 11.48/9.92 ms; maximum gaps were 23.72/22.36 ms, so this does
+not establish sustained 120 distinct frames/s. The primary final readback shows
+the launcher/task panel, readable page and decorations. Raw counts are retained
+in `target/ladybird-upgrade/shell-region-capture-results.json`; the inspected
+image is `target/ladybird-upgrade/shell-region-capture-final.png`.
+Geometry, cross-output receipts, root-region admission and configure retries
+have executable regression coverage in desktop outputs and UX tests.
+The intermediate `mind/run.FcWdmYFN` passed host validators but failed visual
+inspection (missing root panel); it is not a qualified desktop image.
 
 The production entry forwards discovered display geometry and refresh rate to
 the frontend owner. A window selects the output containing its largest visible
@@ -215,28 +209,11 @@ interrupt to the runlist engine's firmware-selected vector. The owner clears
 only that source before checking fences and FIFO drain; IRQ delivery alone
 never releases resources. A bounded polling fallback remains.
 
-`mind/run.fdIMpAyU` verified actual render IRQ delivery (vector 0), browser
-animation and GPU shutdown in both cycles. It observed 1063/1137 presentations
-in approximately ten seconds, below the preceding display-only IRQ result.
-This establishes functional completion notification, not a performance gain;
-compositor scheduling and missed refresh periods remain unresolved. Failed
-GR-NOTIFY and generic-FIFO-vector attempts are retained in `mind/run.8QS6NHg3`
-and `mind/run.CCDGye8P`.
-`mind/run.MgRRY8ip` passed both animation and GPU shutdown cycles: 1189/1144
-output presentations in approximately ten seconds, compared with 1176/1104 in
-`mind/run.0GLOTzvh`. Hardware notifier deltas included 6/48 double-period gaps
-(previously 20/93); longer gaps and run-to-run variability remain. These short
-runs do not establish sustained 120 FPS. Regression coverage is in
-`scripts/test-compositor-batch.py` and `scripts/test-nvidia-copy-irq.py`.
-
-`mind/run.EJjUw9eh` verified two animation/shutdown cycles on HDMI 1280x720@120.
-The engine selected 120000 millihertz. Median rAF intervals were about 8.33 ms,
-GPU page-image readiness 8.48/8.52 ms and output retirement 8.39/8.37 ms.
-Observed output throughput was approximately 115 compositions per second;
-long gaps remained, so sustained 120 FPS is unproven. Publication acknowledgements
-can batch across affected outputs and must not be used as second-output cadence.
-The refined analysis of the retained traces is in ignored
-`target/ladybird-upgrade/gpu-progress-revalidated.json`.
+`mind/run.fdIMpAyU` verified actual render IRQ delivery (vector 0) and ordered
+shutdown. This establishes functional notification, not a performance gain.
+IRQ regression coverage is in `scripts/test-compositor-batch.py` and
+`scripts/test-nvidia-copy-irq.py`. Earlier timing samples and failed IRQ attempts
+remain in `target/remote-evidence/mind/` and Git history.
 
 Reproduce with a frozen image built using `ALUMINOS_DISPLAY_MODES=800:cta47`
 on the current test setup, then `ALUMINOS_VFIO_BROWSER_ANIMATION=1
@@ -270,9 +247,11 @@ the older global-idle input stall is retained in `mind/run.wHvXx6Zk`.
 Owned GPU page tables use indexed physical extents and aligned 64-bit DMA
 accessors rather than four separately fenced 16-bit accesses per entry.
 Publication barriers, ownership checks and TLB invalidation are retained.
-`mind/run.DSpkwrKr` passed both browser animation/input/shutdown cycles with this
-path; sustained 120 FPS remains unproven. `scripts/test-dma-fields.py` checks
-alignment, endianness, overflow, rejected writes and barrier counts on a runner.
+Each idle bind/unbind or release operation reuses its 2 MiB leaf-table path
+while rereading every PTE; that cache never survives the operation. GPU VM tests
+cover region boundaries, stale mappings and cache lifetime.
+`scripts/test-dma-fields.py` checks alignment, endianness, overflow, rejected
+writes and barrier counts on a runner.
 
 ## Browser video qualification
 
@@ -283,12 +262,12 @@ ALUMINOS_VFIO_ESP=/absolute/fat scripts/remote.sh run --target x86_64
 --case browser-nvidia --timeout 120`. The timeout is a ceiling; each cycle exits
 when playback and the image's ordered shutdown qualification complete.
 
-`mind/run.OzAWtcAV` passed both complete host-validated cycles: HTTPS MP4,
-ordinary Play input, all 32 native NVK-decoded H.264 frames, media progress/end,
-completed page presentations, final GPU pixels and decoder/compositor teardown.
-The four-second 320x180 clip has no audio. Final pixels match an independent
-FFmpeg BT.709 decode; raw captures and per-cycle validators remain in that run.
-This is not a 120 FPS, physical-monitor, long-playback or audio acceptance.
+The current fixture is the four-second 1280x720@60 H.264 High/B-frame silent
+clip described above. It is displayed in a smaller browser element; decoded
+resolution does not establish fullscreen 60 FPS. The host drives ordinary
+Play/Pause/Seek-start controls and checks replay, progress, final pixels against
+an independent FFmpeg decode, and decoder/compositor teardown. This is not
+physical-monitor, long-playback or audio acceptance.
 
 User Timing observation is part of the current source patch set. Its scalar
 hook accepts WebContent workers; page IDs are not assumed to equal the original
@@ -320,11 +299,11 @@ Git and retained artifacts, rather than being a second implementation plan.
 - `spark-2/run.yvsQpOLa`: host outcome succeeds. The production surface bootstrap
   loads without an HTTP fetch, preserves its HTTPS URL/origin, and attaches only
   after document bindings are installed. Earlier `run.22HAwuti` retains the
-  failed srcdoc-origin attempt. Custom application profiles remain unfinished.
+  failed srcdoc-origin attempt. Profile isolation is qualified separately above.
 - `spark-2/run.4Mbke3sO`: host outcome succeeds. A hidden HTTPS runtime executes
   JavaScript/timers, observes Hidden visibility, rejects output frame capture,
   and retires while another window remains alive. This is component validation;
-  the complete application runtime still requires profile integration.
+  complete application UI/feed interaction remains unqualified.
 - `spark-2/run.ZZw7FwjE`: host outcome succeeds. A real HTTPS page invokes its
   granted native binding; another path and replay are rejected, including a
   forged request sent directly to WebContent. Desktop entry compilation passes;
@@ -354,8 +333,8 @@ Git and retained artifacts, rather than being a second implementation plan.
   backend. Search-interaction validation did not pass; this is not a successful
   full browser gate. Image: `target/ladybird-upgrade/google-after-bitmap-fix.png`.
 
-Finish the real shell/profile/retirement/IME integration and removal of obsolete
-engine build paths. Measure and optimize the complete 720p120 pipeline, extend
+Finish full application UI/feed and editor/IME integration. Measure and optimize
+the complete 720p120 pipeline, extend
 video qualification beyond the short H.264 clip, and connect the current
 AudioServer to native playback. Each requires its own runtime evidence;
 component compilation cannot close these gaps.

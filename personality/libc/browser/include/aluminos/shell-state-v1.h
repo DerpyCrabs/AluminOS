@@ -8,6 +8,8 @@ extern "C" {
 typedef struct {
     uint64_t revision, focused;
     uint32_t output_width, output_height, count, output_count;
+    /* Root raster coordinates change on output reconfiguration, not window motion. */
+    uint64_t viewport_revision;
 } ShellSnapshot;
 typedef struct {
     uint64_t id, view;

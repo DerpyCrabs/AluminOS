@@ -46,6 +46,8 @@ u32 aluminos_shell_regions_v1(u64,u64,ShellRegion const*,size_t);
 }
 namespace {
 u64 last_revision=0;
+u64 last_viewport_revision=0;
+bool root_capture_pending=false;
 u64 desktop_view=0;
 bool refreshing_desktop=false;
 HashMap<u64,u64> decoration_windows;
@@ -104,7 +106,7 @@ JS::ThrowCompletionOr<Value> snapshot(u64 surface_view,JS::VM& vm)
     auto theme=JS::Object::create(realm,nullptr);
     put(*theme,"palette"sv,js_string(vm,theme_palette));
     put(*theme,"mode"sv,js_string(vm,theme_mode));put(*result,"theme"sv,theme);
-    put(*result,"layoutRevision"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,decoration.has_value()?aluminos_shell_decoration_revision_v1(surface_view):data.revision));
+    put(*result,"layoutRevision"sv,JS::PrimitiveString::create_from_unsigned_integer(vm,decoration.has_value()?aluminos_shell_decoration_revision_v1(surface_view):data.viewport_revision));
     auto output=JS::Object::create(realm,nullptr);
     put(*output,"width"sv,Value(data.output_width));put(*output,"height"sv,Value(data.output_height));put(*result,"output"sv,output);
     auto outputs=TRY(JS::Array::create(realm,data.output_count));
@@ -155,7 +157,11 @@ JS::ThrowCompletionOr<Value> regions(u64 view,JS::VM& vm) {
         auto target=TRY(TRY(object->get("target"_utf16_fly_string)).to_u32(vm));
         data.append({x,y,width,height,target});
     }
-    return Value(aluminos_shell_regions_v1(view,revision.value(),data.data(),data.size())!=0);
+    bool accepted=aluminos_shell_regions_v1(view,revision.value(),data.data(),data.size())!=0;
+    // The next display list must retain the regions just committed by DOM.
+    // This is independent of window movement and of viewport size changes.
+    if (accepted && view==desktop_view) root_capture_pending=true;
+    return Value(accepted);
 }
 HashTable<u64> browser_stops;
 ShellWindow window_by_id(u64 id) {
@@ -404,6 +410,7 @@ extern "C" uint32_t aluminos_shell_v1_start_desktop(uint64_t view,uint8_t const*
     auto status=aluminos_shell_v1_create(view,data.output_width,data.output_height,html,length,install);
     if (status) return status;
     desktop_view=view;
+    last_viewport_revision=0;
     return 0;
 }
 static bool sync_decoration_surfaces(ShellSnapshot const& snapshot)
@@ -460,10 +467,19 @@ extern "C" void aluminos_shell_v1_tick(uint64_t view)
     refresh_metadata(data);
     if (last_revision!=metadata_revision) {
         if (!sync_decoration_surfaces(data)) return;
+        if (last_viewport_revision!=data.viewport_revision) {
+            auto status=aluminos_shell_v1_resize(view,data.output_width,data.output_height);
+            if (status==ALUMINOS_INTERACTION_BUSY) return;
+            VERIFY(!status);
+            last_viewport_revision=data.viewport_revision;
+        }
+        aluminos_shell_v1_notify(view);last_revision=metadata_revision;
+    }
+    if (root_capture_pending) {
         auto status=aluminos_shell_v1_resize(view,data.output_width,data.output_height);
         if (status==ALUMINOS_INTERACTION_BUSY) return;
         VERIFY(!status);
-        aluminos_shell_v1_notify(view);last_revision=metadata_revision;
+        root_capture_pending=false;
     }
 
 }

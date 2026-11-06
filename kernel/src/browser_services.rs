@@ -76,6 +76,8 @@ pub(crate) struct State {
     view_id: u64,
     pub shell_view:Option<u64>,
     pub shell_revision:u64,
+    // Root shell regions are local to its output viewport, not window positions.
+    pub shell_viewport_revision:u64,
     shell_presented_frame:u64,
     shell_observed_frame:u64,
     shell_observed_windows:Vec<(u64,aluminos_scene::Rect)>,
@@ -230,7 +232,7 @@ impl State {
             window_registry:aluminos_desktop::shell::Registry::new(3),
             window: i.window,
             view_id: i.view_id,
-            shell_view:None,shell_revision:1,shell_presented_frame:0,shell_observed_frame:0,shell_observed_windows:Vec::new(),shell_observed_controls:Vec::new(),shell_observed_focus:0,shell_observed_output:(0,0),
+            shell_view:None,shell_revision:1,shell_viewport_revision:1,shell_presented_frame:0,shell_observed_frame:0,shell_observed_windows:Vec::new(),shell_observed_controls:Vec::new(),shell_observed_focus:0,shell_observed_output:(0,0),
             #[cfg(feature="test-browser-shell")] shell_observed_popups:Vec::new(),
             #[cfg(feature="test-browser-shell")]
             configures:alloc::collections::BTreeMap::new(),
@@ -344,6 +346,7 @@ impl State {
 
         self.preedit=None;self.refresh_chrome()?;
         self.shell_revision=self.shell_revision.checked_add(1).ok_or(())?;
+        self.shell_viewport_revision=self.shell_viewport_revision.checked_add(1).ok_or(())?;
         if self.display.cursor_plane() {self.display.move_cursor(None).map_err(|_|())?;}
         let bounds=self.desktop.bounds(self.window).ok_or(())?;
         crate::browser_guest::native_failure(format_args!("output-mode width={} height={} viewport={}x{}",info.width(),info.height(),bounds.width,bounds.height-36));

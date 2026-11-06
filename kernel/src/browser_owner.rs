@@ -102,7 +102,9 @@ impl BrowserOwner {
             });
         }
         let frame=self.state(|s| {
-            if revision!=s.shell_revision {return None;}
+            // Captured regions belong to the root viewport. Window movement
+            // stays compositor-owned and cannot invalidate this local raster.
+            if revision!=s.shell_viewport_revision {return None;}
             s.desktop.set_shell_interactive_regions(regions).ok()?;
             s.desktop.capture_shell_frame().ok()
         });

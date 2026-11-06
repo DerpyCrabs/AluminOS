@@ -85,11 +85,13 @@ test('compiled shell routes controls through native identities and refreshes on 
     const themeObserver = new window.MutationObserver(records => themeMutations.push(...records))
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
     const beforeMove = state
+    const moveCommitCount = commits.length
     state = { ...state, revision: 'translated-window', windows: state.windows.map((item, index) =>
       index === 0 ? { ...item, bounds: { ...item.bounds, x: item.bounds.x + 20 } } : item) }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
     await settle()
     assert.equal(themeMutations.length, 0, 'moving a native window must not rewrite the root theme attribute')
+    assert.equal(commits.length, moveCommitCount, 'window translation preserves the root raster and its local input regions')
     state = { ...beforeMove, revision: 'changed-native-theme', theme: { palette: 'cosmic-night', mode: 'light' } }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
     await settle()
