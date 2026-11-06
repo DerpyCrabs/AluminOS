@@ -39,6 +39,14 @@ Google and the desktop chrome render without visible corruption. The image is
 retained at `target/ladybird-upgrade/gpu-current-google-final.png`; physical
 monitor verification and performance acceptance remain separate.
 
+The current AudioServer is hosted as an owned native component. Its tab registry,
+audio-device registry and client connections are isolated by component owner;
+shutdown disconnects clients and retires their mixers. AluminOS does not substitute
+a NullPlaybackStream when the platform device fails. The two-lifetime service
+fixture passed in `target/remote-evidence/spark-2/run.Hn9D14yV/summary.json`, including
+missing-device rejection and pending-client shutdown. This is a CPU service test;
+the platform playback adapter and physical browser audio are still pending.
+
 ## Ownership and contracts
 
 - The OS owner hosts WebContent and synchronous DOM/OS bindings. The frontend,

@@ -2,6 +2,7 @@
 #include "MediaService.h"
 #include "../gpu/NativeVideoDecoder.h"
 #include <LibMedia/DecoderRegistrations.h>
+#include <LibAudio/ClientConnection.h>
 #include <LibMedia/PlaybackManager.h>
 #include <MediaServer/ConnectionFromClient.h>
 #include <pthread.h>
@@ -30,6 +31,7 @@ public:
     {
         Media::PlaybackManager::set_native_source_executor({});
         MediaServer::ConnectionFromClient::stop_native_service();
+        Audio::ClientConnection::reset_native_connection();
         m_connection = nullptr;
     }
 private:

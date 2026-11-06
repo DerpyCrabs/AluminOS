@@ -207,7 +207,7 @@ if(ALUMINOS_CURRENT_BROWSER)
     foreach(probe AluminOSCurrentJSProbe AluminOSCurrentServiceProbe)
         target_sources(${probe} PRIVATE fixtures/resources.cpp fixtures/native-display-list.cpp fixtures/native-video-surface.cpp)
     endforeach()
-    add_library(AluminOSCurrentVideoProbe STATIC fixtures/video-entry.cpp fixtures/EventLoop.cpp fixtures/native-video-surface.cpp fixtures/media-service.cpp)
+    add_library(AluminOSCurrentVideoProbe STATIC fixtures/video-entry.cpp fixtures/EventLoop.cpp fixtures/native-video-surface.cpp fixtures/media-service.cpp fixtures/audio-service.cpp)
     target_link_libraries(AluminOSCurrentVideoProbe PRIVATE AluminOSNativeEventLoop AluminOSCurrentCompositor LibMediaClient LibMediaCodecs LibIPC)
     target_link_libraries(AluminOSCurrentServiceProbe PRIVATE
         AluminOSNativeEventLoop AluminOSCurrentWebContent LibWebView LibWeb LibGfx LibURL PNG::PNG)
@@ -239,10 +239,13 @@ if(ALUMINOS_CURRENT_BROWSER)
             add_dependencies(AluminOSCurrentCompositor generate_${endpoint}Endpoint.h)
         endforeach()
         target_sources(AluminOSCurrentCompositor PRIVATE services/NativeActions.cpp services/NativeShellDocuments.cpp services/NativeInputEvents.cpp "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/browser-shell/Bindings.cpp")
-        target_sources(AluminOSCurrentCompositor PRIVATE services/NativeBrowser.cpp services/NativeBrowserViews.cpp services/NativeWebUI.cpp services/CompositorService.cpp services/BrowserServices.cpp services/ImageDecoderService.cpp services/MediaService.cpp
+        target_sources(AluminOSCurrentCompositor PRIVATE services/NativeBrowser.cpp services/NativeBrowserViews.cpp services/NativeWebUI.cpp services/CompositorService.cpp services/BrowserServices.cpp services/ImageDecoderService.cpp services/MediaService.cpp services/AudioService.cpp
             "${LADYBIRD_SOURCE_DIR}/Services/ImageDecoder/ConnectionFromClient.cpp"
             "${LADYBIRD_SOURCE_DIR}/Services/MediaServer/ConnectionFromClient.cpp"
             "${LADYBIRD_SOURCE_DIR}/Services/MediaServer/PlaybackSession.cpp")
+        foreach(unit CaptureDevices ControlConnection PlatformAudio PlaybackStreamMixer ServerConnection Tabs)
+            target_sources(AluminOSCurrentCompositor PRIVATE "${LADYBIRD_SOURCE_DIR}/Services/AudioServer/${unit}.cpp")
+        endforeach()
         target_link_libraries(AluminOSCurrentCompositor PUBLIC AluminOSNativeEventLoop LibWebView AluminOSCurrentWebContent AluminOSCurrentImageDecoders LibThreading)
         add_library(AluminOSCurrentBrowserEntry STATIC services/KernelBrowserEntry.cpp
             "${CMAKE_CURRENT_SOURCE_DIR}/../../../personality/browser-shell/NativeBridge.cpp")

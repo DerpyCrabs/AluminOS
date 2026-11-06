@@ -82,7 +82,7 @@ public:
             for (auto const& page : pages) page->page().discard();
         }
         MediaClient::Client::set_transport_factory({});
-        Audio::ClientConnection::set_transport_factory({});
+        Audio::ClientConnection::reset_native_connection();
         Web::WebRTC::WebRTCAgent::set_transport_factory({});
         if (m_image_client) m_image_client->shutdown();
         m_connection->shutdown();

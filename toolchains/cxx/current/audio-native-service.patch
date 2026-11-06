@@ -1,0 +1,231 @@
+--- a/Services/AudioServer/ControlConnection.h
++++ b/Services/AudioServer/ControlConnection.h
+@@ -22,6 +22,9 @@
+     virtual ~ControlConnection() override;
+ 
+     virtual void die() override;
++#ifdef AK_OS_ALUMINOS
++    Function<void()> on_disconnect;
++#endif
+ 
+ private:
+     explicit ControlConnection(NonnullOwnPtr<IPC::Transport>);
+--- a/Services/AudioServer/ControlConnection.cpp
++++ b/Services/AudioServer/ControlConnection.cpp
+@@ -19,7 +19,11 @@
+ 
+ void ControlConnection::die()
+ {
++#ifdef AK_OS_ALUMINOS
++    if (on_disconnect) on_disconnect();
++#else
+     Core::Process::terminate_immediately(0);
++#endif
+ }
+ 
+ Messages::AudioServerControl::ConnectNewClientResponse ControlConnection::connect_new_client(u64 tab_id)
+--- a/Services/AudioServer/Tabs.h
++++ b/Services/AudioServer/Tabs.h
+@@ -29,6 +29,11 @@
+ class Tabs {
+ public:
+     static Tabs& the();
++#ifdef AK_OS_ALUMINOS
++    AK_ALLOC_WITH_KMALLOC;
++    static void start_native_service();
++    static void stop_native_service();
++#endif
+ 
+     // Decides what every tab's devices are; headless instances discard their mix into a null stream and capture from a
+     // null input device.
+--- a/Services/AudioServer/Tabs.cpp
++++ b/Services/AudioServer/Tabs.cpp
+@@ -22,10 +22,41 @@
+ // below the lookahead the clients keep in their rings.
+ static constexpr u32 DEVICE_TARGET_LATENCY_MS = 40;
+ 
++#ifdef AK_OS_ALUMINOS
++static thread_local OwnPtr<Tabs> s_native_tabs;
++void Tabs::start_native_service()
++{
++    VERIFY(!s_native_tabs);
++    s_native_tabs = make<Tabs>();
++}
++void Tabs::stop_native_service()
++{
++    VERIFY(s_native_tabs);
++    auto& tabs = *s_native_tabs;
++    tabs.m_control_connection = nullptr;
++    tabs.m_pending_capture_decisions.clear();
++    for (auto& [id, tab] : tabs.m_tabs) {
++        tab.mixer->on_group_audibility_changed = nullptr;
++        for (auto& [client_id, connection] : tab.connections) {
++            connection->on_death = nullptr;
++            connection->stop_native_connection();
++        }
++        tab.connections.clear();
++    }
++    tabs.m_tabs.clear();
++    tabs.m_capture_devices = nullptr;
++    s_native_tabs = nullptr;
++}
++#endif
+ Tabs& Tabs::the()
+ {
++#ifdef AK_OS_ALUMINOS
++    VERIFY(s_native_tabs);
++    return *s_native_tabs;
++#else
+     static NeverDestroyed<Tabs> instance;
+     return *instance;
++#endif
+ }
+ 
+ void Tabs::set_control_connection(ControlConnection& connection)
+@@ -50,6 +81,10 @@
+         return promise;
+     }
+ 
++#ifdef AK_OS_ALUMINOS
++    // A missing physical output must remain an error, not a working null device.
++    return Audio::create_platform_playback_stream(state, target_latency_ms, move(callback));
++#else
+     auto shared_callback = make_ref_counted<SharedDataRequestCallback>(move(callback));
+     auto make_data_request_callback = [shared_callback] {
+         return [shared_callback](Span<float> buffer, MonotonicTime buffer_starts_playing_at) {
+@@ -68,6 +103,7 @@
+         promise->resolve(Audio::NullPlaybackStream::create(state, target_latency_ms, make_data_request_callback()));
+     });
+     return promise;
++#endif
+ }
+ 
+ // The only input device of a headless AudioServer, which opens like any other and delivers nothing.
+--- a/Services/AudioServer/ServerConnection.h
++++ b/Services/AudioServer/ServerConnection.h
+@@ -28,6 +28,9 @@
+     using CapturePermissionRequest = Function<void(ByteString const& device_id, Function<void(bool allowed)> on_decided)>;
+ 
+     virtual ~ServerConnection() override;
++#ifdef AK_OS_ALUMINOS
++    void stop_native_connection() { on_death = nullptr; shutdown(); die(); }
++#endif
+ 
+     // Runs when the client disconnects, after its streams have left the mixer.
+     Function<void()> on_death;
+--- a/Services/AudioServer/ServerConnection.cpp
++++ b/Services/AudioServer/ServerConnection.cpp
+@@ -10,7 +10,11 @@
+ 
+ namespace Audio {
+ 
++#ifdef AK_OS_ALUMINOS
++static thread_local MixerClientId s_next_mixer_client_id { 1 };
++#else
+ static MixerClientId s_next_mixer_client_id { 1 };
++#endif
+ 
+ ServerConnection::ServerConnection(NonnullOwnPtr<IPC::Transport> transport, int client_id, NonnullRefPtr<PlaybackStreamMixer> mixer, NonnullRefPtr<CaptureDevices> capture_devices, CapturePermissionRequest request_capture_permission)
+     : IPC::ConnectionFromClient<AudioClientEndpoint, AudioServerEndpoint>(*this, move(transport), client_id)
+--- a/Libraries/LibAudio/AudioDevices.h
++++ b/Libraries/LibAudio/AudioDevices.h
+@@ -40,6 +40,10 @@
+     AK_ALLOC_WITH_KMALLOC;
+ 
+     static AudioDevices& the();
++#ifdef AK_OS_ALUMINOS
++    // Service-owned registry bypasses client-side discovery in this component.
++    static void set_native_service_devices(AudioDevices*);
++#endif
+ 
+     bool has_device_list() const { return m_has_device_list; }
+     Vector<AudioDeviceInfo> input_devices() const;
+--- a/Libraries/LibAudio/AudioDevices.cpp
++++ b/Libraries/LibAudio/AudioDevices.cpp
+@@ -11,9 +11,24 @@
+ 
+ namespace Audio {
+ 
++#ifdef AK_OS_ALUMINOS
++static thread_local AudioDevices* s_native_service_devices;
++void AudioDevices::set_native_service_devices(AudioDevices* devices)
++{
++    VERIFY(!devices || !s_native_service_devices);
++    s_native_service_devices = devices;
++}
++#endif
+ AudioDevices& AudioDevices::the()
+ {
++#ifdef AK_OS_ALUMINOS
++    if (s_native_service_devices) return *s_native_service_devices;
++#endif
++#ifdef AK_OS_ALUMINOS
++    static thread_local AudioDevices devices;
++#else
+     static AudioDevices& devices = *new AudioDevices;
++#endif
+     devices.ensure_watching();
+     return devices;
+ }
+--- a/Libraries/LibAudio/ClientConnection.cpp
++++ b/Libraries/LibAudio/ClientConnection.cpp
+@@ -17,14 +17,31 @@
+ // The server captures in fragments of this length, so the pump need not look more often.
+ static constexpr AK::Duration CAPTURE_PUMP_PERIOD = AK::Duration::from_milliseconds(20);
+ 
+-static NeverDestroyed<ClientConnection::TransportFactory> s_transport_factory;
+-static NeverDestroyed<RefPtr<ClientConnection>> s_connection;
++#ifdef AK_OS_ALUMINOS
++#    define AUDIO_CLIENT_LOCAL thread_local
++#else
++#    define AUDIO_CLIENT_LOCAL
++#endif
++static AUDIO_CLIENT_LOCAL NeverDestroyed<ClientConnection::TransportFactory> s_transport_factory;
++static AUDIO_CLIENT_LOCAL NeverDestroyed<RefPtr<ClientConnection>> s_connection;
+ 
+ void ClientConnection::set_transport_factory(TransportFactory factory)
+ {
+     *s_transport_factory = move(factory);
+ }
+ 
++#ifdef AK_OS_ALUMINOS
++void ClientConnection::reset_native_connection()
++{
++    auto connection = move(*s_connection);
++    *s_connection = nullptr;
++    *s_transport_factory = nullptr;
++    if (connection) {
++        connection->shutdown();
++        connection->die();
++    }
++}
++#endif
+ bool ClientConnection::has_transport_factory()
+ {
+     return !!*s_transport_factory;
+--- a/Libraries/LibAudio/OutputSession.cpp
++++ b/Libraries/LibAudio/OutputSession.cpp
+@@ -10,7 +10,11 @@
+ 
+ namespace Audio {
+ 
++#ifdef AK_OS_ALUMINOS
++static thread_local u64 s_next_session_id { 1 };
++#else
+ static u64 s_next_session_id { 1 };
++#endif
+ 
+ NonnullRefPtr<OutputSession> OutputSession::create(PlaybackGroupId group)
+ {
+--- a/Libraries/LibAudio/ClientConnection.h
++++ b/Libraries/LibAudio/ClientConnection.h
+@@ -43,6 +43,9 @@
+     // The factory reaches the Browser, which brokers the connection.
+     static void set_transport_factory(TransportFactory);
+     static bool has_transport_factory();
++#ifdef AK_OS_ALUMINOS
++    static void reset_native_connection();
++#endif
+     // The process's connection, established on first use and replaced after it dies.
+     static ErrorOr<NonnullRefPtr<ClientConnection>> acquire();
+     // Whether a capture waits on the server for its device, which another capture of the same device would join.
