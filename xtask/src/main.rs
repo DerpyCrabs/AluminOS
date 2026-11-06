@@ -623,7 +623,7 @@ fn boot(
     }
     let mut block_disk=if case.is_block(){
         xtask::block::authenticate_sources_for_arch(root,arch)?;
-        Some(if case==ImageCase::Ext4Read {xtask::block::TestDisk::create_ext4(fat.parent().ok_or("ext4 disk parent")?)?} else {xtask::block::TestDisk::create(fat.parent().ok_or("block disk parent")?,case.block_read_only())?})
+        Some(if case==ImageCase::Ext4Replay {xtask::block::TestDisk::create_ext4_replay(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Read {xtask::block::TestDisk::create_ext4(fat.parent().ok_or("ext4 disk parent")?)?} else {xtask::block::TestDisk::create(fat.parent().ok_or("block disk parent")?,case.block_read_only())?})
     }else{None};
     if let Some(disk)=&block_disk {
         let hash=Command::new("sha256sum").arg(disk.path()).output()?;
@@ -997,7 +997,7 @@ fn boot(
             .arg(fat.parent().unwrap().join("audio.wav")))?;
     }
     if case.is_block() && verdict.is_ok(){
-        if case==ImageCase::Ext4Read {xtask::block::classify_ext4(&serial)?;} else if let Some(fault)=case.block_fault(){xtask::block::classify_fault(&serial,fault)?;}else{xtask::block::classify(&serial,case.block_read_only())?;}
+        if case==ImageCase::Ext4Replay {xtask::block::classify_ext4_replay(&serial)?;} else if case==ImageCase::Ext4Read {xtask::block::classify_ext4(&serial)?;} else if let Some(fault)=case.block_fault(){xtask::block::classify_fault(&serial,fault)?;}else{xtask::block::classify(&serial,case.block_read_only())?;}
         let boot_check=Command::new("sha256sum").arg("--check").arg(logs.join("image.sha256")).current_dir(fat).output()?;
         fs::write(logs.join("block-boot-image-check.txt"),&boot_check.stdout)?;
         if !boot_check.status.success(){return Err("read-only firmware boot image changed".into());}
@@ -1384,7 +1384,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::MesaNvidia,ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Ext4Read,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::MesaNvidia,ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Ext4Replay,ImageCase::Ext4Read,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -1799,7 +1799,7 @@ mod evidence_tests {
     }
     #[test]
     fn block_requires_one_explicit_target_on_both_boards() {
-        for case in ["ext4-read","block","block-ro","block-short-used","block-bad-used-id","block-timeout"] {
+        for case in ["ext4-replay","ext4-read","block","block-ro","block-short-used","block-bad-used-id","block-timeout"] {
             for target in ["x86_64","aarch64"] {
                 assert!(parse_options(["run","--target",target,"--case",case].map(str::to_owned).into_iter()).is_ok());
             }

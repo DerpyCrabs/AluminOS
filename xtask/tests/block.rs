@@ -252,3 +252,42 @@ fn ext4_profile_and_evidence_are_distinct_from_raw_block() {
         assert!(block::classify_ext4(&bad).is_err());
     }
 }
+
+#[test]
+fn ext4_replay_requires_exact_write_and_keeps_recovery_marker() {
+    let directory=directory();
+    let mut disk=TestDisk::create_ext4_replay(&directory).unwrap();
+    let initial=fs::read(disk.path()).unwrap();
+    assert_ne!(initial[1024+96]&4,0);
+    assert!(disk.verify().is_err()); // A VM that did nothing must fail.
+    let query=std::process::Command::new("debugfs").args(["-R","bmap /extent-probe 0"]).arg(disk.path()).output().unwrap();
+    let block=String::from_utf8(query.stdout).unwrap().trim().parse::<u64>().unwrap();
+    let mut file=fs::OpenOptions::new().write(true).open(disk.path()).unwrap();
+    file.seek(SeekFrom::Start(block*4096)).unwrap();
+    file.write_all(&[b'R';4096]).unwrap();file.sync_all().unwrap();
+    assert!(disk.verify().unwrap().contains("changed-sectors=8"));
+    assert_eq!(&fs::read(disk.path()).unwrap()[1024..2048],&initial[1024..2048]);
+    // Illegally clearing dirty, even with correct replay data, is rejected.
+    file.seek(SeekFrom::Start(1024+96)).unwrap();
+    file.write_all(&[initial[1024+96]&!4]).unwrap();file.sync_all().unwrap();
+    assert!(disk.verify().is_err());
+}
+#[test]
+fn ext4_replay_profile_and_completion_evidence_are_explicit() {
+    let case=ImageCase::Ext4Replay;
+    assert!(case.is_block() && !case.block_read_only());
+    for arch in [Arch::Aarch64,Arch::X86_64] {
+        let args=qemu_args_for_case(arch,&PathBuf::from("/tmp/ext4-test/fat"),&PathBuf::from("/tmp/CODE.fd"),&PathBuf::from("/tmp/VARS.fd"),case);
+        launch::validate_base_for_case(arch,case,&args).unwrap();
+        assert!(launch::validate_base_for_case(arch,ImageCase::Ext4Read,&args).is_err());
+        let contract=std::str::from_utf8(launch::contract_for_case(arch,case)).unwrap();
+        assert!(contract.contains("fresh-owned-ext4-134217728-bytes"));
+        assert!(contract.contains("block-mode=read-write"));
+    }
+    let good="AluminOS: EXT4 replay blocks=1 flush=completed dirty=preserved\nAluminOS: EXT4 PASS\nAluminOS: TEST PASS\n";
+    block::classify_ext4_replay(good).unwrap();
+    for bad in [good.replace("completed","submitted"),good.replace("blocks=1","blocks=0"),good.replace("preserved","cleared"),format!("{good}{good}")] {
+        assert!(block::classify_ext4_replay(&bad).is_err());
+    }
+    assert!(block::classify_ext4(good).is_err());
+}

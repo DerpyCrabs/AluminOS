@@ -118,6 +118,10 @@ pub fn contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
         Arch::Aarch64=>include_bytes!("../../board/qemu-virt/ext4-read-launch-contract.txt"),
         Arch::X86_64=>include_bytes!("../../board/qemu-q35/ext4-read-launch-contract.txt"),
     };}
+    if case==ImageCase::Ext4Replay{return match arch {
+        Arch::Aarch64=>include_bytes!("../../board/qemu-virt/ext4-replay-launch-contract.txt"),
+        Arch::X86_64=>include_bytes!("../../board/qemu-q35/ext4-replay-launch-contract.txt"),
+    };}
     if case==ImageCase::BlockReadOnly{return match arch {
         Arch::Aarch64=>include_bytes!("../../board/qemu-virt/block-ro-launch-contract.txt"),
         Arch::X86_64=>include_bytes!("../../board/qemu-q35/block-ro-launch-contract.txt"),

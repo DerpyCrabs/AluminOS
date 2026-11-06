@@ -18,7 +18,7 @@ mod browser_gpu;
 mod boot_memory;
 #[cfg(feature="test-block")]
 mod block_guest;
-#[cfg(feature="test-ext4-read")]
+#[cfg(any(feature="test-ext4-read",feature="test-ext4-replay"))]
 mod ext4_guest;
 #[cfg(feature="test-block-fault")]
 mod block_fault;
@@ -84,7 +84,7 @@ mod primary_idle;
 mod primary_idle_probe;
 mod desktop;
 mod heap;
-#[cfg(any(feature = "test-text", feature = "test-network", feature = "test-nvidia"))]
+#[cfg(any(feature = "test-text", feature = "test-network", feature = "test-nvidia", feature = "test-ext4-replay"))]
 mod heap_growth;
 #[cfg(feature = "test-text")]
 mod text_guest;
@@ -596,7 +596,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         // Runtime intentions/free-VA metadata can now grow with actual memory;
         // bootstrap arrays and descriptor publication journals remain intact.
         active.enable_memory_backed_metadata().expect("runtime mapping metadata");
-        #[cfg(any(feature = "test-text", feature = "test-network", feature = "test-nvidia"))]
+        #[cfg(any(feature = "test-text", feature = "test-network", feature = "test-nvidia", feature = "test-ext4-replay"))]
         {
             // SAFETY: authentic permanently retained Frames, initialized global
             // allocator, sole bootstrap CPU still masked before Runtime/Host.
@@ -604,7 +604,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             // resize generations in the OS heap. Provision that shared resource
             // domain explicitly; the C++ allocator's separate owned mappings do
             // not provide storage to Rust Vec/Arc allocations.
-            let growth = if cfg!(feature = "test-browser-google") { 128 * 1024 * 1024 } else { 32 * 1024 * 1024 };
+            // Recovery currently bounds captured journal + replay output at 64 + 16 MiB.
+            let growth = if cfg!(feature = "test-browser-google") { 128 * 1024 * 1024 } else if cfg!(feature = "test-ext4-replay") { 96 * 1024 * 1024 } else { 32 * 1024 * 1024 };
             unsafe { heap_growth::grow(&HEAP, frames, growth) }
                 .expect("owned heap growth");
             writeln!(console, "AluminOS: HEAP capacity={} growth={growth}", HEAP.capacity_bytes()).expect("serial failed");
@@ -931,9 +932,9 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         }
         #[cfg(feature="test-block")]
         {
-            #[cfg(not(feature="test-ext4-read"))]
+            #[cfg(not(any(feature="test-ext4-read",feature="test-ext4-replay")))]
             let result=block_guest::run(namespace.block.take().expect("modern test block"),frames,&mut console);
-            #[cfg(feature="test-ext4-read")]
+            #[cfg(any(feature="test-ext4-read",feature="test-ext4-replay"))]
             let result=ext4_guest::run(namespace.block.take().expect("modern ext4 test block"),&mut console);
             if let Err(error)=result {writeln!(console,"AluminOS: BLOCK FAIL {error}").ok();}
             writeln!(console,"AluminOS: TEST {}",if result.is_ok(){"PASS"}else{"FAIL"}).ok();

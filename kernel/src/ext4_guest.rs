@@ -1,7 +1,9 @@
 //! Qualification only: disposable fixture, real native DMA and Linux metadata code.
 use aluminos_block::BlockDevice;
+#[cfg(feature="test-ext4-read")]
 use aluminos_ext4::{FileEvent, InspectPath};
 use core::fmt::Write;
+#[cfg(feature="test-ext4-read")]
 pub fn run(d: aluminos_virtio::block::Driver<crate::virtio_device::Backend>, out: &mut impl Write) -> Result<(), &'static str> {
     if d.geometry().sectors != 128*1024*1024/512 || !d.geometry().read_only {
         return Err("ext4 fixture geometry");
@@ -29,4 +31,36 @@ pub fn run(d: aluminos_virtio::block::Driver<crate::virtio_device::Backend>, out
         }
     }
     Err("ext4 read timeout")
+}
+
+#[cfg(feature="test-ext4-replay")]
+pub fn run(d: aluminos_virtio::block::Driver<crate::virtio_device::Backend>, out: &mut impl Write) -> Result<(), &'static str> {
+    if d.geometry().sectors != 128*1024*1024/512 || d.geometry().read_only {
+        return Err("ext4 replay geometry");
+    }
+    let mut capture=aluminos_ext4::InspectJournal::start(d).map_err(|_|"ext4 recovery start")?;
+    let mut image=None;
+    for _ in 0..2_000_000 {
+        match capture.poll() {
+            Ok(Some(done))=>{image=Some(done);break;},
+            Ok(None)=>core::hint::spin_loop(),
+            Err(error)=>{writeln!(out,"AluminOS: EXT4 error={error:?}").ok();return Err("ext4 journal capture");},
+        }
+    }
+    let plan=image.ok_or("ext4 capture timeout")?.plan(8).map_err(|_|"ext4 replay plan")?;
+    if plan.block_count()!=1 {return Err("ext4 replay block count");}
+    let mut writes=plan.apply().map_err(|_|"ext4 replay apply")?;
+    for _ in 0..2_000_000 {
+        match writes.poll() {
+            Ok(Some(done))=>{
+                if done.replayed_blocks()!=1 || done.original_superblock()[96]&4==0 {return Err("ext4 replay state");}
+                writeln!(out,"AluminOS: EXT4 replay blocks=1 flush=completed dirty=preserved").map_err(|_|"console")?;
+                writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;
+                return Ok(());
+            },
+            Ok(None)=>core::hint::spin_loop(),
+            Err(error)=>{writeln!(out,"AluminOS: EXT4 error={error:?}").ok();return Err("ext4 replay write");},
+        }
+    }
+    Err("ext4 replay timeout")
 }

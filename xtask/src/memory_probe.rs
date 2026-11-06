@@ -55,6 +55,7 @@ pub enum ImageCase {
     Block,
     BlockReadOnly,
     Ext4Read,
+    Ext4Replay,
     BlockShortUsed,
     BlockBadId,
     BlockTimeout,
@@ -138,6 +139,7 @@ impl ImageCase {
             Self::Block => "block",
             Self::BlockReadOnly => "block-ro",
             Self::Ext4Read => "ext4-read",
+            Self::Ext4Replay => "ext4-replay",
             Self::BlockShortUsed => "block-short-used",
             Self::BlockBadId => "block-bad-used-id",
             Self::BlockTimeout => "block-timeout",
@@ -195,6 +197,7 @@ impl ImageCase {
             Self::Block => Some("test-block"),
             Self::BlockReadOnly => Some("test-block-ro"),
             Self::Ext4Read => Some("test-ext4-read"),
+            Self::Ext4Replay => Some("test-ext4-replay"),
             Self::BlockShortUsed => Some("test-block-short-used"),
             Self::BlockBadId => Some("test-block-bad-used-id"),
             Self::BlockTimeout => Some("test-block-timeout"),
@@ -232,8 +235,8 @@ impl ImageCase {
         }
     }
     pub const fn is_preserved_browser(self)->bool {matches!(self,Self::Browser|Self::BrowserSmp)}
-    pub const fn is_block(self)->bool {matches!(self,Self::Ext4Read|Self::Block|Self::BlockReadOnly|Self::BlockShortUsed|Self::BlockBadId|Self::BlockTimeout)}
-    pub const fn block_read_only(self)->bool {self.is_block() && !matches!(self,Self::Block)}
+    pub const fn is_block(self)->bool {matches!(self,Self::Ext4Replay|Self::Ext4Read|Self::Block|Self::BlockReadOnly|Self::BlockShortUsed|Self::BlockBadId|Self::BlockTimeout)}
+    pub const fn block_read_only(self)->bool {self.is_block() && !matches!(self,Self::Block|Self::Ext4Replay)}
     pub const fn block_fault(self)->Option<&'static str>{match self{Self::BlockShortUsed=>Some("short-used"),Self::BlockBadId=>Some("bad-used-id"),Self::BlockTimeout=>Some("timeout"),_=>None}}
     pub const fn uses_browser_audio(self)->bool {matches!(self,Self::BrowserAudio | Self::BrowserVideo|Self::BrowserDesktopMedia)}
     pub const fn uses_gpu(self) -> bool { matches!(self, Self::Gpu | Self::BrowserAudio | Self::BrowserVideo | Self::BrowserDesktopMedia | Self::BrowserGpu | Self::BrowserGpuSmp) }

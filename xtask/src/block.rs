@@ -13,6 +13,7 @@ pub struct TestDisk {
     file: File,
     initial: Vec<u8>,
     readonly: bool,
+    replay: Option<usize>,
     device: u64,
     inode: u64,
 }
@@ -47,7 +48,21 @@ impl TestDisk {
         file.sync_all().map_err(|e|e.to_string())?;
         let mut initial=Vec::new();file.read_to_end(&mut initial).map_err(|e|e.to_string())?;
         let m=file.metadata().map_err(|e|e.to_string())?;
-        Ok(Self{path,file,initial,readonly:true,device:m.dev(),inode:m.ino()})
+        Ok(Self{path,file,initial,readonly:true,replay:None,device:m.dev(),inode:m.ino()})
+    }
+
+    pub fn create_ext4_replay(directory: &Path) -> Result<Self, String> {
+        let mut disk=Self::create_ext4(directory)?;
+        let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/replay_fixture.py");
+        let output=Command::new("python3").arg(script).arg(&disk.path).output().map_err(|e|e.to_string())?;
+        fs::write(directory.join("ext4-seed.stderr"),&output.stderr).map_err(|e|e.to_string())?;
+        if !output.status.success(){return Err("ext4 replay seed failed".into());}
+        let offset=String::from_utf8(output.stdout).map_err(|e|e.to_string())?.trim().parse::<usize>().map_err(|e|e.to_string())?;
+        if offset%4096!=0 || offset<4096 || offset>disk.initial.len()-4096 {return Err("ext4 replay seed range".into());}
+        disk.file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
+        disk.initial.clear();disk.file.read_to_end(&mut disk.initial).map_err(|e|e.to_string())?;
+        disk.readonly=false;disk.replay=Some(offset);
+        Ok(disk)
     }
 
     pub fn create(directory: &Path, readonly: bool) -> std::io::Result<Self> {
@@ -68,6 +83,7 @@ impl TestDisk {
             file,
             initial,
             readonly,
+            replay: None,
             device: m.dev(),
             inode: m.ino(),
         })
@@ -92,7 +108,8 @@ impl TestDisk {
             .read_to_end(&mut actual)
             .map_err(|e| e.to_string())?;
         let mut expected = self.initial.clone();
-        if !self.readonly {
+        if let Some(offset)=self.replay {expected[offset..offset+4096].fill(b'R');}
+        else if !self.readonly {
             for (i, b) in expected[17 * 512..18 * 512].iter_mut().enumerate() {
                 *b = ((i * 13 + 109) % 256) as u8;
             }
@@ -101,7 +118,21 @@ impl TestDisk {
             return Err("whole test image differs; only the intended sector may change".into());
         }
         if self.initial.len()!=BYTES {
-            let output=Command::new("e2fsck").arg("-fn").arg(&self.path).output().map_err(|e|e.to_string())?;
+            let checked=if self.replay.is_some() {
+                let clone=self.path.with_file_name("ext4-after-oracle.raw");
+                // Never let the oracle repair the guest's evidence.
+                let status=Command::new("cp").args(["--reflink=auto","--sparse=always"]).arg(&self.path).arg(&clone).status().map_err(|e|e.to_string())?;
+                if !status.success(){return Err("ext4 oracle clone failed".into());}
+                let output=Command::new("e2fsck").args(["-fy","-E","journal_only"]).arg(&clone).output().map_err(|e|e.to_string())?;
+                fs::write(self.path.with_file_name("ext4-after-recovery.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
+                if !matches!(output.status.code(),Some(0|1)){return Err("ext4 oracle recovery failed".into());}
+                let output=Command::new("debugfs").args(["-R","cat /extent-probe"]).arg(&clone).output().map_err(|e|e.to_string())?;
+                let mut content=fs::read(self.path.with_file_name("ext4-input.bin")).map_err(|e|e.to_string())?;
+                content[..4096].fill(b'R');
+                if !output.status.success() || output.stdout!=content {return Err("ext4 recovered whole-file mismatch".into());}
+                clone
+            } else {self.path.clone()};
+            let output=Command::new("e2fsck").arg("-fn").arg(&checked).output().map_err(|e|e.to_string())?;
             fs::write(self.path.with_file_name("ext4-after-fsck.stdout"),&output.stdout).map_err(|e|e.to_string())?;
             fs::write(self.path.with_file_name("ext4-after-fsck.stderr"),&output.stderr).map_err(|e|e.to_string())?;
             if !output.status.success(){return Err("ext4 post-run e2fsck failed".into());}
@@ -109,7 +140,7 @@ impl TestDisk {
         let bytes=self.initial.len();
         Ok(format!(
             "whole-image=verified bytes={bytes} changed-sectors={}\n",
-            if self.readonly { 0 } else { 1 }
+            if self.replay.is_some() {8} else if self.readonly { 0 } else { 1 }
         ))
     }
 }
@@ -252,5 +283,11 @@ pub fn classify_fault(serial: &str, kind: &str) -> Result<(), String> {
 pub fn classify_ext4(serial: &str) -> Result<(), String> {
     let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ") || line.starts_with("AluminOS: TEST ") || line.starts_with("AluminOS: BLOCK FAIL")).collect();
     if lines != ["AluminOS: EXT4 read path=/lost+found/nested bytes=69632 chunks=17 holes=8 content=verified", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 read evidence".into());}
+    Ok(())
+}
+
+pub fn classify_ext4_replay(serial: &str) -> Result<(), String> {
+    let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ") || line.starts_with("AluminOS: TEST ") || line.starts_with("AluminOS: BLOCK FAIL")).collect();
+    if lines != ["AluminOS: EXT4 replay blocks=1 flush=completed dirty=preserved", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 replay evidence".into());}
     Ok(())
 }

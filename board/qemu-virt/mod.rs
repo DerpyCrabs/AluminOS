@@ -87,7 +87,7 @@ pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-audio-large-launch-contr
 #[cfg(feature="test-browser-desktop-media")]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-desktop-media-launch-contract.txt");
 
-#[cfg(all(feature="test-block",not(feature="test-block-ro")))]
+#[cfg(all(feature="test-block",not(feature="test-block-ro"),not(feature="test-ext4-replay")))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-launch-contract.txt");
 #[cfg(all(feature="test-block-ro",not(feature="test-block-fault"),not(feature="test-ext4-read")))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-ro-launch-contract.txt");
@@ -101,3 +101,6 @@ pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-timeout-launch-contract.tx
 
 #[cfg(feature="test-ext4-read")]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("ext4-read-launch-contract.txt");
+
+#[cfg(feature="test-ext4-replay")]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("ext4-replay-launch-contract.txt");
