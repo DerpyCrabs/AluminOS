@@ -655,3 +655,36 @@ int aluminos_ext4_inode_claim(void *super,size_t slen,uint64_t capacity,uint32_t
     __builtin_memcpy(super,&es,1024);__builtin_memcpy(descriptor,&gd,64);__builtin_memcpy(data,bitmap.bytes,4096);
     return 0;
 }
+
+
+int aluminos_ext4_extent_new_root(void *,size_t);
+/* Serialize a new empty regular inode into private memory. The caller must
+ * journal this output with its allocation bitmap and first directory name.
+ * No old free-inode bytes, xattrs or stale ownership survive initialization. */
+int aluminos_ext4_inode_new(const void *super,size_t slen,uint64_t capacity,uint32_t number,
+                            void *data,size_t length,uint16_t mode,uint32_t uid,uint32_t gid,
+                            uint32_t generation,uint64_t seconds,uint32_t ns) {
+    if(!data||length!=256)return -EINVAL;
+    if((mode&0xf000)!=0x8000||(mode&06000)||!generation||seconds>0x7fffffff||ns>=1000000000)return -EOPNOTSUPP;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
+    int error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
+    if(number<es.s_first_ino||number>es.s_inodes_count||number==es.s_journal_inum)return -EINVAL;
+    unsigned extra=32;
+    if(es.s_min_extra_isize>extra)extra=es.s_min_extra_isize;
+    if(es.s_want_extra_isize>extra)extra=es.s_want_extra_isize;
+    if(extra>128||extra%4)return -EOPNOTSUPP;
+    union {struct ext4_inode raw;unsigned char bytes[256];} storage={0};
+    struct ext4_inode *raw=&storage.raw;
+    native_inode_identity(raw,mode,uid,gid,generation);
+    raw->i_extra_isize=cpu_to_le16(extra);
+    raw->i_flags=cpu_to_le32(0x80000U);
+    raw->i_atime=raw->i_ctime=raw->i_mtime=raw->i_crtime=cpu_to_le32((uint32_t)seconds);
+    raw->i_atime_extra=raw->i_ctime_extra=raw->i_mtime_extra=raw->i_crtime_extra=cpu_to_le32(ns<<2);
+    struct inode inode={.i_sb=&sb,.i_nlink=1};
+    native_inode_links_set(raw,&inode);ext4_isize_set(raw,0);
+    error=aluminos_ext4_extent_new_root(raw->i_block,60);if(error)return error;
+    struct ext4_inode_info ei={.i_csum_seed=ext4_chksum(sbi.s_csum_seed,&number,4),.i_extra_isize=extra};
+    ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
+    ext4_inode_csum_set(&inode,raw,&ei);
+    __builtin_memcpy(data,storage.bytes,256);return 0;
+}

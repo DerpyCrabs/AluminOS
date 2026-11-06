@@ -65,6 +65,8 @@ def check(root, work, source, invocation):
     inode_release_cases=check_inode_release(lib,image,oracle)
     from check_inode_claim import check as check_inode_claim
     inode_claim_cases=check_inode_claim(lib,image,oracle)
+    from check_inode_new import check as check_inode_new
+    inode_new_cases=check_inode_new(lib,image,oracle)
     cases=0
     def test(data,accepted=False,size=128*1024*1024):
         nonlocal cases
@@ -168,6 +170,6 @@ def check(root, work, source, invocation):
     interop_cases=check_interop(lib,retained,work,invocation)
     recovery_fixture=work/('interop-'+invocation.name)/'committed-dirty.raw'
     recovery_journal=recovery_fixture.with_name('committed-journal.bin')
-    report=dict(inode_claim_cases=inode_claim_cases,orphan_fixture=str(orphan_fixture),orphan_cases=orphan_cases,shrink_cases=shrink_cases,trim_cases=trim_cases,inode_release_cases=inode_release_cases,growth_cases=growth_cases,insert_cases=insert_cases,bitmap_cases=bitmap_cases,writer_cases=writer_cases,recovery_fixture=str(recovery_fixture),recovery_journal=str(recovery_journal),interop_cases=interop_cases,replay_cases=replay_cases,scan_cases=scan_cases,recovery_cases=recovery_cases,directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
+    report=dict(inode_new_cases=inode_new_cases,inode_claim_cases=inode_claim_cases,orphan_fixture=str(orphan_fixture),orphan_cases=orphan_cases,shrink_cases=shrink_cases,trim_cases=trim_cases,inode_release_cases=inode_release_cases,growth_cases=growth_cases,insert_cases=insert_cases,bitmap_cases=bitmap_cases,writer_cases=writer_cases,recovery_fixture=str(recovery_fixture),recovery_journal=str(recovery_journal),interop_cases=interop_cases,replay_cases=replay_cases,scan_cases=scan_cases,recovery_cases=recovery_cases,directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
     (invocation/'ext4-metadata.json').write_text(json.dumps(report,indent=2)+'\n')
     return report

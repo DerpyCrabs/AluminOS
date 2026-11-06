@@ -275,3 +275,13 @@ int aluminos_ext4_extent_reset_root(void *bytes,size_t size) {
     if(h->eh_magic!=EXT4_EXT_MAGIC||h->eh_entries||h->eh_depth>5||h->eh_max!=4)return -EINVAL;
     native_init_root(h);__builtin_memcpy(bytes,storage.bytes,60);return 0;
 }
+
+
+/* A new inode has no previous extent tree. Clear all 60 bytes, then use the
+ * imported ext4_ext_tree_init header initialization. */
+int aluminos_ext4_extent_new_root(void *bytes,size_t size) {
+    if(!bytes||size!=60)return -EINVAL;
+    union {uint64_t align;unsigned char bytes[60];} storage={0};
+    native_init_root((struct ext4_extent_header *)storage.bytes);
+    __builtin_memcpy(bytes,storage.bytes,60);return 0;
+}

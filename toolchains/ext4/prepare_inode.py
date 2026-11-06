@@ -27,6 +27,20 @@ def prepare(source,work):
     statement='raw_inode->i_links_count = cpu_to_le16(inode->i_nlink);'
     assert statement in inode
     funcs+=link_limit+'\nstatic void native_inode_links_set(struct ext4_inode *raw_inode,struct inode *inode) { '+statement+' }\n'
+    # Field serialization from ext4_do_update_inode, with native scalar inputs.
+    stores=[
+        ('raw_inode->i_mode = cpu_to_le16(inode->i_mode);','inode->i_mode','mode'),
+        ('raw_inode->i_uid_low = cpu_to_le16(low_16_bits(i_uid));','low_16_bits(i_uid)','(uid & 65535)'),
+        ('raw_inode->i_gid_low = cpu_to_le16(low_16_bits(i_gid));','low_16_bits(i_gid)','(gid & 65535)'),
+        ('raw_inode->i_uid_high =\n\t\t\t\tcpu_to_le16(high_16_bits(i_uid));','high_16_bits(i_uid)','(uid >> 16)'),
+        ('raw_inode->i_gid_high =\n\t\t\t\tcpu_to_le16(high_16_bits(i_gid));','high_16_bits(i_gid)','(gid >> 16)'),
+        ('raw_inode->i_generation = cpu_to_le32(inode->i_generation);','inode->i_generation','generation')]
+    funcs+='static void native_inode_identity(struct ext4_inode *raw_inode,uint16_t mode,uint32_t uid,uint32_t gid,uint32_t generation) {\n'
+    for statement,old,new in stores:
+        assert statement in inode
+        left,equals,right=statement.partition('=')
+        funcs+=(left+equals+right.replace(old,new)).replace('raw_inode->i_uid_low','raw_inode->i_uid').replace('raw_inode->i_gid_low','raw_inode->i_gid').replace('raw_inode->i_uid_high','raw_inode->osd2.linux2.l_i_uid_high').replace('raw_inode->i_gid_high','raw_inode->osd2.linux2.l_i_gid_high')+'\n'
+    funcs+='}\n'
     bitmap=(source/'fs/ext4/bitmap.c').read_text()
     start=bitmap.index('int ext4_inode_bitmap_csum_verify('); end=bitmap.index('\n}\n',start)+3
     funcs+=bitmap[:bitmap.index('#include')]+bitmap[start:end]+'\n'
