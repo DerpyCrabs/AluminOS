@@ -22,6 +22,7 @@ enum State<D:BlockDevice> {
     Sync(D,ReservedRanges,FileId,bool),
     Reclaiming(crate::ReclaimOrphan<D>,FileId),DirtyFinishing(crate::FinishCheckpoint<D>,RefreshSet),
     Idle(D,ReservedRanges),Opening(ReadInode<D>,ReservedRanges),
+    Creating(crate::Create<D>,u32,FileId),
     Truncating(crate::Truncate<D>,u32,u64,FileId),
     Appending(crate::Append<D>,u32,usize,FileId),Overwriting(crate::Overwrite<D>,u32,usize,FileId),
     Renaming(crate::Rename<D>,[u32;2],FileId),Linking(crate::Link<D>,[u32;2],FileId),Unlinking(crate::Unlink<D>,u32,FileId),
@@ -29,7 +30,7 @@ enum State<D:BlockDevice> {
     Refresh(ReadInode<D>,ReservedRanges,RefreshSet),
     Reading(ReadHandle<D>,usize),Lookup(InspectDirectory<D>,Vec<u8>,usize,bool),PathFile(InspectFile<D>,bool),Failed,
 }
-pub enum SessionEvent {Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
+pub enum SessionEvent {Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
 pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
@@ -63,6 +64,15 @@ impl<D:BlockDevice> WriteSession<D> {
         let op=resume(device,ranges,file).truncate(size,seconds,ns)?;
         let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
         s.state=State::Truncating(op,number,size,id);Ok(())
+    }
+    pub fn create(&mut self,directory:FileId,name:&str,options:crate::CreateOptions)->Result<(),Error>{
+        options.validate()?;super::namespace::validate_name(name.as_bytes())?;
+        let s=&mut self.session;
+        if !matches!(s.state,State::Idle(..)){return Err(Error::State)}
+        if s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported)}
+        let number=s.files[s.index(directory)?].file.as_ref().ok_or(Error::State)?.inode.number;
+        let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed)else{unreachable!()};
+        s.state=State::Creating(crate::Create::admitted(device,ranges,number,name.as_bytes(),options,s.journal.take())?,number,directory);Ok(())
     }
     pub fn overwrite_at(&mut self,id:FileId,offset:u64,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         self.mutate(id,Some(offset),input,seconds,ns)
@@ -294,6 +304,11 @@ impl<D:BlockDevice> ReadSession<D> {
                     Some(Completion::Flush)=>{self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Synced(id)))},
                     _=>Err(Error::Corrupt),
                 }}
+            },
+            State::Creating(mut op,parent,directory)=>match op.poll(){
+                Ok(None)=>{self.state=State::Creating(op,parent,directory);Ok(None)},
+                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet{numbers:[parent,0,0],next:0,event:SessionEvent::Created{directory,inode:op.inode()}});Ok(None)},
+                Err(error)=>{let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}Err(error)}
             },
             State::Truncating(mut op,number,size,id)=>match op.poll() {
                 Ok(None)=>{self.state=State::Truncating(op,number,size,id);Ok(None)},

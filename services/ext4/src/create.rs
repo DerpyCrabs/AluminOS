@@ -1,0 +1,159 @@
+//! Atomic creation in an existing linear directory. All allocation and inode
+//! bytes remain private until their directory entry is committed with them.
+extern crate alloc;
+use alloc::vec::Vec;
+use aluminos_block::{BlockDevice,Completion};
+use core::ffi::{c_int,c_void};
+use crate::{Error,Inode,InspectFile,FileEvent,ReservedRanges,OpenJournal,Commit,Committed,status};
+use crate::journal::JournalBlock;
+use super::{Reading,JournalLease};
+unsafe extern "C" {
+    fn aluminos_ext4_layout(s:*const c_void,len:usize,capacity:u64,out:*mut u64)->c_int;
+    fn aluminos_ext4_group_zones(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,out:*mut u64)->c_int;
+    fn aluminos_ext4_inode_find(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,bitmap:*const c_void,length:usize,out:*mut u32)->c_int;
+    fn aluminos_ext4_inode_claim(s:*mut c_void,len:usize,capacity:u64,number:u32,descriptor:*mut c_void,dlen:usize,bitmap:*mut c_void,length:usize)->c_int;
+    fn aluminos_ext4_inode_new(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,mode:u16,uid:u32,gid:u32,generation:u32,seconds:u64,ns:u32)->c_int;
+    fn aluminos_ext4_directory_find(data:*const c_void,length:usize,seed:u32,inodes:u32,flags:u32,name:*const c_void,nlen:usize,out:*mut u32)->c_int;
+    fn aluminos_ext4_directory_change(data:*mut c_void,length:usize,seed:u32,inodes:u32,flags:u32,name:*const c_void,nlen:usize,number:u32,mode:u16,insert:c_int)->c_int;
+    fn aluminos_ext4_namespace_touch(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,seconds:u64,ns:u32,directory:c_int)->c_int;
+    fn aluminos_ext4_recovery_update(actual:*const c_void,staged:*const c_void,capacity:u64,out:*mut c_void)->c_int;
+}
+/// Caller-supplied identity and creation time. The volume owner must choose a
+/// fresh generation when reusing an inode; permission checks precede this API.
+#[derive(Clone,Copy)]
+pub struct CreateOptions {pub mode:u16,pub uid:u32,pub gid:u32,pub generation:u32,pub seconds:u64,pub nanoseconds:u32}
+impl CreateOptions {
+    pub(crate) fn validate(&self)->Result<(),Error>{
+        if self.mode&0xf000!=0x8000||self.mode&0o6000!=0||self.generation==0||self.seconds>0x7fffffff||self.nanoseconds>=1_000_000_000{return Err(Error::Unsupported)}Ok(())
+    }
+}
+pub struct Create<D:BlockDevice>{
+    open:Option<InspectFile<D>>,reader:Option<Reading<D>>,device:Option<D>,ranges:Option<ReservedRanges>,
+    journal:Option<JournalLease>,writer:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
+    parent:Option<Inode>,name:Vec<u8>,options:CreateOptions,pages:Vec<JournalBlock>,directory_pages:usize,
+    stage:u8,expected:u64,pending:bool,capacity:u64,inodes:u32,group:u32,groups:u32,unsupported:bool,number:u32,
+    superpage:Vec<u8>,descriptor:Vec<u8>,bitmap_block:u64,table:u64,table_offset:usize,
+}
+impl<D:BlockDevice> Create<D>{
+    /// Create in an existing linear directory (at most 64 pages). Full
+    /// directories and lazy inode tables require additional allocation paths.
+    pub fn start(device:D,directory:u32,name:&[u8],options:CreateOptions)->Result<Self,Error>{
+        options.validate()?;super::namespace::validate_name(name)?;
+        if device.geometry().read_only||!device.supports_flush(){return Err(Error::Unsupported)}
+        Self::new(InspectFile::directory(device,directory)?,name,options,None)
+    }
+    pub(crate) fn admitted(device:D,ranges:ReservedRanges,directory:u32,name:&[u8],options:CreateOptions,journal:Option<JournalLease>)->Result<Self,Error>{
+        let reader=if let Some(j)=&journal{InspectFile::owned_directory(device,ranges,directory,j)?}else{InspectFile::admitted_directory(device,ranges,directory)?};
+        Self::new(reader,name,options,journal)
+    }
+    fn new(open:InspectFile<D>,name:&[u8],options:CreateOptions,journal:Option<JournalLease>)->Result<Self,Error>{
+        let mut owned=Vec::new();owned.try_reserve_exact(name.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;owned.extend_from_slice(name);
+        Ok(Self{open:Some(open),reader:None,device:None,ranges:None,journal,writer:None,commit:None,parent:None,name:owned,options,pages:Vec::new(),directory_pages:0,stage:0,expected:0,pending:false,capacity:0,inodes:0,group:0,groups:0,unsupported:false,number:0,superpage:Vec::new(),descriptor:Vec::new(),bitmap_block:0,table:0,table_offset:0})
+    }
+    /// Selected inode number; allocation is durable only after poll commits.
+    pub fn inode(&self)->u32{self.number}
+    pub(crate) fn take_journal(&mut self)->Option<JournalLease>{self.journal.take()}
+    pub(crate) fn into_unmodified(mut self)->Result<(D,ReservedRanges),Error>{
+        if self.stage!=254{return Err(Error::State)}
+        Ok((self.device.take().ok_or(Error::State)?,self.ranges.take().ok_or(Error::State)?))
+    }
+    fn adopt(&mut self,reader:Reading<D>){
+        self.capacity=reader.device.geometry().sectors*512;self.parent=Some(reader.inode);self.ranges=Some(reader.ranges);self.device=Some(reader.device);
+    }
+    fn submit(&mut self,block:u64,stage:u8)->Result<(),Error>{
+        self.device.as_mut().ok_or(Error::State)?.try_read(block*8,8).map_err(Error::Io)?;self.expected=block*8;self.pending=true;self.stage=stage;Ok(())
+    }
+    fn read(&mut self)->Result<Option<Vec<u8>>,Error>{
+        let Some(done)=self.device.as_mut().ok_or(Error::State)?.poll().map_err(Error::Io)?else{return Ok(None)};
+        self.pending=false;let Completion::Read{sector,data}=done else{return Err(Error::Corrupt)};
+        if sector!=self.expected||data.len()!=4096{return Err(Error::Corrupt)}Ok(Some(data))
+    }
+    fn add(&mut self,block:u64,data:&[u8])->Result<(),Error>{
+        if data.len()!=4096||self.pages.iter().any(|p|p.block==block){return Err(Error::Corrupt)}
+        self.pages.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        self.pages.push(JournalBlock{block,bytes:data.try_into().unwrap()});Ok(())
+    }
+    pub fn poll(&mut self)->Result<Option<Committed<D>>,Error>{
+        let result=self.step();
+        if self.stage<8&&!self.pending&&self.device.is_some()&&matches!(result,Err(Error::Unsupported|Error::NoSpace|Error::Exists)){self.stage=254}
+        else if result.is_err()||matches!(result,Ok(Some(_))){self.stage=255;self.device.take();self.open.take();self.reader.take();self.writer.take();self.commit.take();}
+        result
+    }
+    fn step(&mut self)->Result<Option<Committed<D>>,Error>{
+        let o=self.options;
+        // Native calls only borrow exact, private buffers during this poll.
+        // No callback retains pointers and no C helper performs I/O.
+        match self.stage{
+            0=>if let Some(handle)=self.open.as_mut().ok_or(Error::State)?.poll_open_kind(true)?{
+                self.inodes=self.open.as_ref().ok_or(Error::State)?.directory_context()?.2;
+                let mut reader=handle.reader;
+                if reader.inode.size>64*4096{self.adopt(reader);return Err(Error::Unsupported)}
+                reader.full_blocks=true;self.reader=Some(reader);self.open=None;self.stage=1;
+            },
+            1=>{
+                let mut reader=self.reader.take().ok_or(Error::State)?;
+                match reader.poll()?{
+                    None=>self.reader=Some(reader),
+                    Some(FileEvent::Chunk{bytes,..})=>{
+                        let mut found=0;let inode=&reader.inode;
+                        let rc=unsafe{aluminos_ext4_directory_find(bytes.as_ptr().cast(),bytes.len(),inode.seed,self.inodes,inode.flags,self.name.as_ptr().cast(),self.name.len(),&mut found)};
+                        if rc==0{self.adopt(reader);return Err(Error::Exists)}if rc!=-2{status(rc)?}
+                        self.add(reader.last_data.ok_or(Error::Corrupt)?,&bytes)?;self.reader=Some(reader);
+                    },
+                    Some(FileEvent::End)=>{self.directory_pages=self.pages.len();self.adopt(reader);self.stage=2;}
+                }
+            },
+            2=>self.submit(0,3)?,
+            3=>if let Some(mut data)=self.read()?{
+                if let Some(j)=&self.journal{if data[1024..2048]!=j.superblock{return Err(Error::Corrupt)}let view=crate::recovery::inspection_view(&j.superblock,self.capacity)?;data[1024..2048].copy_from_slice(&view);}
+                let mut layout=[0;3];status(unsafe{aluminos_ext4_layout(data[1024..2048].as_ptr().cast(),1024,self.capacity,layout.as_mut_ptr())})?;
+                self.groups=layout[1] as u32;self.superpage=data;self.stage=4;
+            },
+            4=>{
+                if self.group>=self.groups{return Err(if self.unsupported{Error::Unsupported}else{Error::NoSpace})}
+                self.submit(1+u64::from(self.group)/64,5)?;
+            },
+            5=>if let Some(data)=self.read()?{
+                let offset=self.group as usize%64*64;let mut zones=[0;8];
+                status(unsafe{aluminos_ext4_group_zones(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,data[offset..offset+64].as_ptr().cast(),zones.as_mut_ptr())})?;
+                self.bitmap_block=zones[2];self.table=zones[4];self.descriptor=data;self.submit(self.bitmap_block,6)?;
+            },
+            6=>if let Some(mut bitmap)=self.read()?{
+                let offset=self.group as usize%64*64;
+                let rc=unsafe{aluminos_ext4_inode_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),bitmap.as_ptr().cast(),4096,&mut self.number)};
+                if rc==-28||rc==-95{self.unsupported|=rc==-95;self.group+=1;self.stage=4;return Ok(None)}status(rc)?;
+                status(unsafe{aluminos_ext4_inode_claim(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.number,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,bitmap.as_mut_ptr().cast(),4096)})?;
+                let per=u32::from_le_bytes(self.superpage[1064..1068].try_into().unwrap());let relative=(self.number-1)%per;
+                self.table+=u64::from(relative/16);self.table_offset=(relative%16) as usize*256;
+                let parent=self.parent.as_ref().ok_or(Error::State)?;let mut chosen=None;
+                for i in 0..self.directory_pages{
+                    let rc=unsafe{aluminos_ext4_directory_change(self.pages[i].bytes.as_mut_ptr().cast(),4096,parent.seed,self.inodes,parent.flags,self.name.as_ptr().cast(),self.name.len(),self.number,o.mode,1)};
+                    if rc==0{chosen=Some(i);break}if rc!=-28{status(rc)?}
+                }
+                let Some(chosen)=chosen else{return Err(Error::Unsupported)};
+                let page=self.pages.swap_remove(chosen);self.pages.clear();self.pages.push(page);
+                self.add(self.bitmap_block,&bitmap)?;let descriptor=core::mem::take(&mut self.descriptor);self.add(1+u64::from(self.group)/64,&descriptor)?;
+                self.stage=7;
+            },
+            7=>{
+                if self.pending{if let Some(data)=self.read()?{self.add(self.expected/8,&data)?;}return Ok(None)}
+                let parent=self.parent.as_ref().ok_or(Error::State)?;
+                for block in [self.table,parent.disk_block]{if !self.pages.iter().any(|p|p.block==block){self.submit(block,7)?;return Ok(None)}}
+                let ni=self.pages.iter().position(|p|p.block==self.table).ok_or(Error::State)?;
+                let pi=self.pages.iter().position(|p|p.block==parent.disk_block).ok_or(Error::State)?;
+                if self.pages[pi].bytes[parent.disk_offset..parent.disk_offset+256]!=parent.raw{return Err(Error::Corrupt)}
+                if ni==pi&&self.table_offset==parent.disk_offset{return Err(Error::Corrupt)}
+                status(unsafe{aluminos_ext4_inode_new(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.number,self.pages[ni].bytes[self.table_offset..self.table_offset+256].as_mut_ptr().cast(),256,o.mode,o.uid,o.gid,o.generation,o.seconds,o.nanoseconds)})?;
+                status(unsafe{aluminos_ext4_namespace_touch(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,parent.number,self.pages[pi].bytes[parent.disk_offset..parent.disk_offset+256].as_mut_ptr().cast(),256,o.seconds,o.nanoseconds,1)})?;
+                if let Some(j)=&self.journal{let mut dirty=[0;1024];status(unsafe{aluminos_ext4_recovery_update(j.superblock.as_ptr().cast(),self.superpage[1024..2048].as_ptr().cast(),self.capacity,dirty.as_mut_ptr().cast())})?;self.superpage[1024..2048].copy_from_slice(&dirty);}
+                let primary=core::mem::take(&mut self.superpage);self.add(0,&primary)?;
+                let device=self.device.take().ok_or(Error::State)?;
+                if let Some(j)=self.journal.take(){self.commit=Some(j.bind(device).commit(&self.pages,o.seconds,o.nanoseconds)?);self.pages=Vec::new();self.stage=9;}
+                else{self.writer=Some(OpenJournal::start(device)?);self.stage=8;}
+            },
+            8=>if let Some(writer)=self.writer.as_mut().ok_or(Error::State)?.poll()?{self.commit=Some(writer.commit(&self.pages,o.seconds,o.nanoseconds)?);self.pages=Vec::new();self.writer=None;self.stage=9;},
+            9=>return self.commit.as_mut().ok_or(Error::State)?.poll(),
+            _=>return Err(Error::State),
+        }Ok(None)
+    }
+}

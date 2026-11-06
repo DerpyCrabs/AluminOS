@@ -2201,3 +2201,70 @@ fn multiple_live_orphan_unlink_and_middle_close_survive_power_cuts(){
         session.overwrite_at(second,0,b"survived",123456791,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
     }
 }
+fn create_options()->aluminos_ext4::CreateOptions{
+    aluminos_ext4::CreateOptions{mode:0x81a4,uid:65537,gid:70000,generation:123,seconds:123456789,nanoseconds:123456789}
+}
+#[test]
+fn create_file_allocates_initializes_and_links_then_supports_writes_and_reuse(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        let mut previous=None;
+        for _ in 0..2{
+            session.create(root,"new-file",create_options()).unwrap();let SessionEvent::Created{inode,..}=session_event(&mut session)else{panic!("created")};
+            if let Some(previous)=previous{assert_eq!(inode,previous)}previous=Some(inode);
+            session.open_path("/new-file").unwrap();let SessionEvent::Opened(file)=session_event(&mut session)else{panic!("file")};assert_eq!(session.len(file),Ok(0));
+            session.append(file,b"created data",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
+            session.read_at(file,0,100).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==b"created data"));
+            session.close(file).unwrap();session.unlink(root,"new-file",123456791,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+        }
+        session.create(root,"kept",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        let writes=state.borrow().writes;session.create(root,"kept",create_options()).unwrap();let mut rejected=false;
+        for _ in 0..1000{match session.poll(){Ok(None)=>{},Err(Error::Exists)=>{rejected=true;break},_=>panic!("duplicate create accepted")}}assert!(rejected);assert_eq!(state.borrow().writes,writes);
+        session.close(old).unwrap();if orphan{assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==old));}
+        session.close(root).unwrap();assert!(session.release().is_ok());
+        let path=save_image(&state.borrow(),&format!("created-{orphan}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+        let stat=std::process::Command::new("debugfs").args(["-R","stat /kept"]).arg(path).output().unwrap();let text=String::from_utf8_lossy(&stat.stdout);assert!(text.contains("65537")&&text.contains("70000")&&text.contains("Size: 0"),"{text}");
+    }
+}
+#[test]
+fn create_file_power_cuts_never_publish_unallocated_or_uninitialized_inodes(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,_old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        session.create(root,"atomic",create_options()).unwrap();let mut cuts=Vec::new();let mut finished=false;
+        for _ in 0..10000{
+            let done=session.poll().unwrap();let ack=matches!(done,Some(SessionEvent::Created{..}));assert!(done.is_none()||ack);
+            let s=state.borrow();cuts.push((s.stable.clone(),ack));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));
+            if ack{finished=true;break}
+        }
+        assert!(finished);
+        for (stable,ack) in cuts{
+            let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;
+            let dirty=reboot.borrow().stable[&2][96]&4!=0;let disk=if orphan{clear_orphans(disk)}else if dirty{clean_disk(disk)}else{disk};
+            let (read,old)=ReadSession::from_handle(open_named(disk,"/lost+found/nested")).unwrap();let mut read=read.into_writable().ok().unwrap();read.open_path("/atomic").unwrap();
+            let mut exists=false;let mut resolved=false;
+            for _ in 0..1000{match read.poll(){Ok(None)=>{},Ok(Some(SessionEvent::Opened(id)))=>{assert_eq!(read.len(id),Ok(0));read.close(id).unwrap();exists=true;resolved=true;break},Err(Error::NotFound)=>{resolved=true;break},_=>panic!("invalid created inode")}}
+            assert!(resolved);if ack{assert!(exists)}
+            read.close(old).unwrap();assert!(read.release().is_ok());
+            // Strict Linux checking covers bitmap, directory and inode agreement.
+            if ack{let path=save_image(&reboot.borrow(),&format!("create-cut-{orphan}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);}
+        }
+    }
+}
+#[test]
+fn create_file_write_or_flush_failure_never_acknowledges(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for flush in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,_)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        {let mut s=state.borrow_mut();s.fail_write=!flush;s.fail_flush=flush;}
+        session.create(root,"failed",create_options()).unwrap();let mut failed=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed create acknowledged")}}assert!(failed);assert!(session.release().is_err());
+        let stable=state.borrow().stable.clone();let dirty=stable[&2][96]&4!=0;let disk=fresh_stable(stable);drop(if dirty{clean_disk(disk)}else{disk});
+    }
+}

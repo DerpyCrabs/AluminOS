@@ -409,3 +409,7 @@ pub use namespace::{Rename,Link,Unlink};
 #[path="truncate.rs"]
 mod truncate;
 pub use truncate::Truncate;
+
+#[path="create.rs"]
+mod create;
+pub use create::{Create,CreateOptions};
