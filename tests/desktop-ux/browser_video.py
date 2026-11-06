@@ -79,6 +79,8 @@ def run(qmp,trace,interaction,directory,deadline):
             if time.monotonic()>=deadline:raise ValueError('video stage timeout: '+name)
             time.sleep(.025)
     try:
+        from video_close import run as close_playing_video
+        close_playing_video(qmp,trace,lambda:(directory/'serial.log').read_text(),directory,deadline)
         navigate(qmp,collect,url=URL);wait('ready')
         page_id=markers(trace.events,'ready')[0]['view']
         layout=trace.layouts.current

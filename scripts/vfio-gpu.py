@@ -1625,6 +1625,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
             outcome['gpu_browser_compositing_verified']=True
             outcome['browser_video_hardware_verified']=browser_video and (directory/'browser-video-hardware.json').is_file()
             outcome['browser_video_pixels_verified']=browser_video and (directory/'browser-video-pixels.json').is_file()
+            outcome['browser_video_close_verified']=browser_video and json.loads((directory/'browser-video-close.json').read_text()).get('verified') is True
             outcome['gpu_browser_scroll_verified']=browser_scroll and (directory/'browser-scroll-pixels.json').is_file()
             outcome['gpu_browser_windows_verified']=browser_windows and (directory/'window-lifecycle-result.json').is_file()
             outcome['gpu_browser_shutdown_verified']=validate_browser_gpu_stop((directory/'serial.log').read_text())

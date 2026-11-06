@@ -137,6 +137,20 @@ def native_video_page():
         b'<video id="media" preload="auto" src="/native-motion.mp4" style="position:absolute;left:80px;top:440px;width:320px;height:180px"></video>')
 
 
+def browser_video_close_page():
+    return b'''<!doctype html><meta charset="utf-8"><title>Close playing video</title>
+<style>body{margin:0;background:#18232d;color:white}button{position:absolute;left:24px;top:16px;width:160px;height:48px}video{position:absolute;left:24px;top:80px;width:320px;height:180px}</style>
+<button id="play">Play before close</button><video id="media" preload="auto" src="/browser-video.mp4"></video>
+<script>
+const media=document.getElementById('media');let progress=false;
+const mark=n=>performance.mark('aluminos.video-close.'+n);
+media.onloadeddata=()=>mark('ready');media.onerror=()=>mark('error');
+media.ontimeupdate=()=>{if(!progress&&media.currentTime>=0.25){progress=true;mark('playing')}};
+media.onended=()=>mark('ended');
+document.getElementById('play').onclick=()=>media.play().catch(()=>mark('error'));
+</script>'''
+
+
 def browser_video_page():
     """Real H264/AAC playback, with milestones from media events only."""
     return b'''<!doctype html><meta charset="utf-8"><title>GPU video</title>
@@ -467,15 +481,15 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             # Keep only its finite controlled pages here; the desktop-client
             # gateway and every other app request retain ordinary proxy routing.
             controlled_shell = shell_input and self.path in (
-                '/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/shell-navigation/pending', '/browser-progress', '/browser-scroll', '/browser-video', '/browser-video.mp4')
+                '/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/shell-navigation/pending', '/browser-progress', '/browser-scroll', '/browser-video', '/browser-video-close', '/browser-video.mp4')
             if not controlled_shell and self.derp_proxy(): return
-            browser_video = self.path in ('/browser-video', '/browser-video.mp4')
+            browser_video = self.path in ('/browser-video', '/browser-video-close', '/browser-video.mp4')
             if browser_video or self.path=='/native-motion.mp4' or (video and self.path=='/native-audio'):
                 if not (shell_input if browser_video else video):self.send_error(404);return
                 if self.headers.get_all('Host')!=['aluminos.test']:self.send_error(400);return
                 media=self.path in ('/native-motion.mp4', '/browser-video.mp4')
                 if browser_video:
-                    payload=(Path(__file__).parent/'fixtures/native-video-av720p60.mp4').read_bytes() if media else browser_video_page()
+                    payload=(Path(__file__).parent/'fixtures/native-video-av720p60.mp4').read_bytes() if media else (browser_video_close_page() if self.path=='/browser-video-close' else browser_video_page())
                     if media and hashlib.sha256(payload).hexdigest()!='cdfe256c649c40709fdc30bf6af208b7494beddab5e9774aaadef27227e7bffd':
                         raise ValueError('browser video fixture identity mismatch')
                 else:
