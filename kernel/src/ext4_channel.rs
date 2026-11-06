@@ -5,7 +5,7 @@ use crate::acpi_host::BootstrapHost;
 use alloc::{string::String, vec::Vec};
 use aluminos_acpi::host::{Host, InterruptState};
 use aluminos_block::BlockDevice;
-use aluminos_ext4::{Error, FileId, Metadata, SessionEvent, mailbox::{Mailbox, Worker, Ticket}, owner::Request};
+use aluminos_ext4::{Error, FileId, Metadata, DirectoryCursor, DirectoryEntry, SessionEvent, mailbox::{Mailbox, Worker, Ticket}, owner::Request};
 use aluminos_scheduler::{Thread, WaitToken};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -21,7 +21,8 @@ struct Retirement { slots: [Option<Lease>; 64], error: Option<Error> }
 /// The scheduler reference names the fixed home, not the task that opened it.
 /// A channel and its running owner must outlive every file.
 pub struct File<'c, 'h> { channel: &'c Channel<'h>, thread: &'c dyn Thread, slot: usize, id: FileId }
-impl File<'_, '_> {
+impl<'c, 'h> File<'c, 'h> {
+    pub fn read_directory(&self, cursor: Option<DirectoryCursor>) -> Result<DirectoryPage<'h>, Error> { self.channel.read_directory(self.thread, self.id, cursor) }
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize, Error> { self.channel.read_at(self.thread, self.id, offset, output) }
     pub fn metadata(&self) -> Result<Metadata, Error> { self.channel.metadata(self.thread, self.id) }
     pub fn sync(&self, data_only: bool) -> Result<(), Error> { self.channel.sync(self.thread, self.id, data_only) }
@@ -37,6 +38,17 @@ impl Drop for File<'_, '_> {
         }
         self.channel.notify_owner(self.thread);
     }
+}
+
+/// One bounded owned page. Both entry names and the vector allocation are
+/// reclaimed with the same allocator IRQ discipline as channel request data.
+pub struct DirectoryPage<'a> { host: &'a BootstrapHost, entries: Option<Vec<DirectoryEntry>>, next: Option<DirectoryCursor> }
+impl DirectoryPage<'_> {
+    pub fn entries(&self) -> &[DirectoryEntry] { self.entries.as_deref().unwrap_or(&[]) }
+    pub fn next(&self) -> Option<DirectoryCursor> { self.next }
+}
+impl Drop for DirectoryPage<'_> {
+    fn drop(&mut self) { let _mask = Mask::new(self.host); drop(self.entries.take()); }
 }
 
 pub struct Channel<'a> {
@@ -172,6 +184,15 @@ impl<'a> Channel<'a> {
         let result = self.call(thread, Request::Metadata(file));
         let _mask = Mask::new(self.host);
         match result? { SessionEvent::Metadata(metadata) => Ok(metadata), _ => Err(Error::Corrupt) }
+    }
+    pub fn read_directory(&self, thread: &dyn Thread, file: FileId, cursor: Option<DirectoryCursor>) -> Result<DirectoryPage<'a>, Error> {
+        let result = self.call(thread, Request::ReadDirectory { file, cursor });
+        let _mask = Mask::new(self.host);
+        match result? {
+            SessionEvent::Directory { file: actual, entries, next } if actual == file && entries.len() <= 32 =>
+                Ok(DirectoryPage { host: self.host, entries: Some(entries), next }),
+            _ => Err(Error::Corrupt),
+        }
     }
     pub fn sync(&self, thread: &dyn Thread, file: FileId, data_only: bool) -> Result<(), Error> {
         let result = self.call(thread, Request::Sync { file, data_only });

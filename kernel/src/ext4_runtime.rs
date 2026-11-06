@@ -63,6 +63,16 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapH
             let original = [((offset * 17 + 3) % 251) as u8, (((offset + 1) * 17 + 3) % 251) as u8];
             assert_eq!(opened.overwrite(offset as u64, &original, 123456789, 0), Ok(2));
             opened.sync(false).expect("ext4 client restore sync");
+            assert!(matches!(opened.read_directory(None), Err(Error::Unsupported)));
+            let directory = channel.open_owned(thread, "/native", true).expect("ext4 client directory");
+            let page = directory.read_directory(None).expect("ext4 client listing");
+            assert_eq!(page.next(), None);
+            assert_eq!(page.entries().len(), 5);
+            drop(directory); // Returned data outlives the descriptor and queued close.
+            for name in [b".".as_slice(), b"..", b"renamed", b"hard", b"soft"] {
+                assert_eq!(page.entries().iter().filter(|entry| entry.name == name).count(), 1);
+            }
+            drop(page);
             drop(opened);
             // More total opens than the session/table capacity detect leaked
             // descriptions or premature slot reuse across asynchronous close.
