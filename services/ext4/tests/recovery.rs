@@ -485,13 +485,15 @@ fn writer_rejects_protected_destinations_before_publishing_io() {
     }
 }
 
-fn open_file(disk:Disk)->aluminos_ext4::ReadHandle<Disk> {
-    let mut open=aluminos_ext4::OpenPath::start(disk,"/extent-probe").unwrap();
+fn open_file(disk:Disk)->aluminos_ext4::ReadHandle<Disk> {open_named(disk,"/extent-probe")}
+fn open_named(disk:Disk,path:&str)->aluminos_ext4::ReadHandle<Disk> {
+    let mut open=aluminos_ext4::OpenPath::start(disk,path).unwrap();
     for _ in 0..10000 {if let Some(file)=open.poll().unwrap(){return file;}}
     panic!("file open timeout")
 }
-fn read_contents(disk:Disk)->Vec<u8> {
-    let mut file=open_file(disk);let mut bytes=Vec::new();let size=file.len();
+fn read_contents(disk:Disk)->Vec<u8> {read_named(disk,"/extent-probe")}
+fn read_named(disk:Disk,path:&str)->Vec<u8> {
+    let mut file=open_named(disk,path);let mut bytes=Vec::new();let size=file.len();
     while (bytes.len() as u64)<size {
         file.read_at(bytes.len() as u64,65536).unwrap();let mut chunk=None;
         for _ in 0..10000 {if let Some(done)=file.poll_read().unwrap(){chunk=Some(done);break;}}
@@ -892,4 +894,48 @@ fn append_distinguishes_full_disk_fragmentation_and_bad_bitmap_without_writes() 
         assert_eq!(error,Some(match mode{0=>Error::NoSpace,1=>Error::Unsupported,_=>Error::Corrupt}));
         assert_eq!(state.borrow().writes,before);
     }
+}
+
+#[test]
+fn root_growth_allocates_metadata_and_data_together_and_survives_crashes() {
+    let (disk,state)=setup();let disk=clean_disk(disk);let old=state.borrow().stable.clone();
+    let original=read_named(fresh_stable(old.clone()),"/root-full");assert_eq!(original.len(),32768);
+    let free=u32::from_le_bytes(old[&2][12..16].try_into().unwrap());
+    let mut expected=original.clone();expected.extend([b'G';4096]);
+    let mut op=open_named(disk,"/root-full").append(&[b'G';4096],123456789,0).unwrap();
+    let mut cuts=Vec::new();let mut committed=None;
+    for _ in 0..10000 {
+        let done=op.poll().unwrap();let ack=done.is_some();
+        cuts.push((state.borrow().stable.clone(),ack));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,ack));
+        if ack{committed=done;break;}
+    }
+    let mut write=committed.unwrap().checkpoint().unwrap();let mut durable=None;
+    for _ in 0..1000 {
+        let done=write.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+        if done.is_some(){durable=done;break;}
+    }
+    let mut finish=durable.unwrap().finish().unwrap();let mut final_disk=None;
+    for _ in 0..1000 {if let Some(done)=finish.poll().unwrap(){final_disk=Some(done.into_device());break;}}
+    assert_eq!(read_named(final_disk.unwrap(),"/root-full"),expected);
+    let new=state.borrow().stable.clone();assert_eq!(u32::from_le_bytes(new[&2][12..16].try_into().unwrap()),free-2);
+    let path=save_image(&state.borrow(),"root-growth");
+    let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+    assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+    let stat=std::process::Command::new("debugfs").args(["-R","stat /root-full"]).arg(&path).output().unwrap();
+    assert!(String::from_utf8_lossy(&stat.stdout).contains("(ETB0)"));
+    let cat=std::process::Command::new("debugfs").args(["-R","cat /root-full"]).arg(&path).output().unwrap();assert_eq!(cat.stdout,expected);
+    let header=state.borrow().header.unwrap().0*8;
+    let homes:Vec<u64>=new.keys().copied().filter(|s|!(*s>=header&&*s<header+72)&&*s!=2).collect();
+    assert!(homes.len()>=6);let mut acknowledged=0;
+    for (stable,ack) in cuts {
+        let clean=stable[&2][96]&4==0;let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;
+        let disk=if clean{disk}else{clean_disk(disk)};
+        let actual=read_named(disk,"/root-full");assert!(actual==original||actual==expected);
+        let accepted=actual==expected;
+        for &home in &homes {assert_eq!(block_contents(&reboot.borrow().stable,home),block_contents(if accepted{&new}else{&old},home),"root allocation split at sector {home}");}
+        if ack{assert!(accepted);acknowledged+=1;}
+    }
+    assert!(acknowledged>0);
 }

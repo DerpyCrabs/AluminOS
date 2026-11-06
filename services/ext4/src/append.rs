@@ -1,5 +1,5 @@
 //! Single-owner, bounded journaled file growth. The initial path accepts an
-//! aligned EOF and one contiguous allocation; splitting full extent leaves and
+//! aligned EOF and one contiguous allocation; splitting full external leaves and
 //! fragmented/multi-group allocation remain explicit unsupported operations.
 extern crate alloc;
 use alloc::vec::Vec;
@@ -9,6 +9,7 @@ use super::{ReadHandle,valid,aluminos_ext4_extent_step,aluminos_ext4_extent_limi
 use crate::{Error,Inode,ReservedRanges,OpenJournal,Commit,Committed,status};
 use crate::journal::JournalBlock;
 unsafe extern "C" {
+    fn aluminos_ext4_extent_grow_root(root:*mut c_void,size:usize,leaf:*mut c_void,length:usize,physical:u64,seed:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_layout(s:*const c_void,len:usize,capacity:u64,out:*mut u64)->c_int;
     fn aluminos_ext4_group_zones(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,out:*mut u64)->c_int;
     fn aluminos_ext4_bitmap_find(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,data:*const c_void,count:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,out:*mut u64)->c_int;
@@ -26,7 +27,7 @@ pub struct Append<D:BlockDevice> {
     device:Option<D>,inode:Inode,ranges:ReservedRanges,input:Vec<u8>,seconds:u64,ns:u32,
     stage:u8,expected:u64,capacity:u64,root_depth:u32,depth:u32,parent:u32,limit:u64,
     nodes:Vec<u64>,leaf:Vec<u8>,leaf_block:Option<u64>,superpage:Vec<u8>,descriptor:Vec<u8>,bitmap:Vec<u8>,
-    group:u32,groups:u32,descriptor_block:Option<u64>,bitmap_block:u64,physical:u64,fragmented:bool,
+    group:u32,groups:u32,descriptor_block:Option<u64>,bitmap_block:u64,physical:u64,allocated:u32,fragmented:bool,
     blocks:Vec<JournalBlock>,open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
 }
 fn owned(bytes:&[u8])->Result<Vec<u8>,Error> {
@@ -47,7 +48,7 @@ impl<D:BlockDevice> ReadHandle<D> {
         let mut nodes=Vec::new();nodes.try_reserve_exact(5).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         Ok(Append{device:Some(r.device),inode:r.inode,ranges:r.ranges,input:owned(input)?,seconds,ns,stage:0,expected:0,capacity,
             root_depth:r.root_depth,depth:r.root_depth,parent:0,limit:1u64<<32,nodes,leaf:Vec::new(),leaf_block:None,
-            superpage:Vec::new(),descriptor:Vec::new(),bitmap:Vec::new(),group:0,groups:0,descriptor_block:None,bitmap_block:0,physical:0,
+            superpage:Vec::new(),descriptor:Vec::new(),bitmap:Vec::new(),group:0,groups:0,descriptor_block:None,bitmap_block:0,physical:0,allocated:0,
             fragmented:false,blocks,open:None,commit:None})
     }
 }
@@ -118,14 +119,29 @@ impl<D:BlockDevice> Append<D> {
                 let per_group=u32::from_le_bytes(self.superpage[1024+32..1024+36].try_into().unwrap());
                 let first=u32::try_from(self.physical-u64::from(self.group)*u64::from(per_group)).map_err(|_|Error::Corrupt)?;
                 status(unsafe{aluminos_ext4_bitmap_change(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,data.as_mut_ptr().cast(),4096,first,count,1,alloc_valid,owner)})?;
-                status(unsafe{aluminos_ext4_extent_insert(self.leaf.as_mut_ptr().cast(),self.leaf.len(),self.parent,self.limit,self.inode.seed,(self.inode.size/4096) as u32,self.physical,count,0,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                self.allocated=count;
+                let inserted=unsafe{aluminos_ext4_extent_insert(self.leaf.as_mut_ptr().cast(),self.leaf.len(),self.parent,self.limit,self.inode.seed,(self.inode.size/4096) as u32,self.physical,count,0,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())};
+                if inserted==-95&&self.leaf_block.is_none()&&self.root_depth==0 {
+                    let mut block=0;
+                    let result=unsafe{aluminos_ext4_bitmap_find(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_ptr().cast(),data.as_ptr().cast(),1,alloc_valid,owner,&mut block)};
+                    // A full selected group is not proof of global ENOSPC.
+                    if result==-28{return Err(Error::Unsupported);}
+                    status(result)?;
+                    let bit=u32::try_from(block-u64::from(self.group)*u64::from(per_group)).map_err(|_|Error::Corrupt)?;
+                    status(unsafe{aluminos_ext4_bitmap_change(self.superpage[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.group,self.descriptor[offset..offset+64].as_mut_ptr().cast(),64,data.as_mut_ptr().cast(),4096,bit,1,1,alloc_valid,owner)})?;
+                    let mut leaf=owned(&[0;4096])?;
+                    status(unsafe{aluminos_ext4_extent_grow_root(self.leaf.as_mut_ptr().cast(),60,leaf.as_mut_ptr().cast(),4096,block,self.inode.seed,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                    self.inode.root.copy_from_slice(&self.leaf);self.parent=u32::from_le_bytes(leaf[12..16].try_into().unwrap());
+                    status(unsafe{aluminos_ext4_extent_insert(leaf.as_mut_ptr().cast(),4096,self.parent,self.limit,self.inode.seed,(self.inode.size/4096) as u32,self.physical,count,0,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                    self.leaf=leaf;self.leaf_block=Some(block);self.allocated+=1;
+                }else{status(inserted)?;}
                 self.bitmap=data;self.submit(self.inode.disk_block,6)?;
             },
             6=>if let Some(mut data)=self.read()? {
                 let offset=self.inode.disk_offset;if data[offset..offset+256]!=self.inode.raw{return Err(Error::Corrupt);}
                 let root=if self.leaf_block.is_some(){&self.inode.root[..]}else{&self.leaf[..]};
                 let count=self.input.len().div_ceil(4096) as u32;
-                status(unsafe{aluminos_ext4_inode_grow(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,data[offset..offset+256].as_mut_ptr().cast(),256,root.as_ptr().cast(),self.inode.size+self.input.len() as u64,count,self.seconds,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                status(unsafe{aluminos_ext4_inode_grow(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,data[offset..offset+256].as_mut_ptr().cast(),256,root.as_ptr().cast(),self.inode.size+self.input.len() as u64,self.allocated,self.seconds,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
                 let superpage=core::mem::take(&mut self.superpage);self.block(0,&superpage)?;
                 let descriptor=core::mem::take(&mut self.descriptor);self.block(self.descriptor_block.ok_or(Error::State)?,&descriptor)?;
                 let bitmap=core::mem::take(&mut self.bitmap);self.block(self.bitmap_block,&bitmap)?;

@@ -61,4 +61,20 @@ def check(lib,crc):
         bad=bytearray(before);bad[offset]^=1;buf=C.create_string_buffer(bytes(bad),4096)
         rc=fn(buf,4096,10,1<<32,seed,12,1002,1,0,valid,None);cases+=1
         assert rc!=0 and buf.raw==bytes(bad)
+    grow=C.CDLL(str(lib)).aluminos_ext4_extent_grow_root
+    grow.argtypes=[C.c_void_p,C.c_size_t,C.c_void_p,C.c_size_t,C.c_uint64,C.c_uint32,callback,C.c_void_p]
+    for physical,accepted in [(5000,True),(1001,False),(99,False),(1<<48,False)]:
+        before=node(60,full);root=C.create_string_buffer(before,60);leaf=C.create_string_buffer(b'?'*4096,4096)
+        rc=grow(root,60,leaf,4096,physical,seed,valid,None);cases+=1
+        assert (rc==0)==accepted
+        if not accepted:assert root.raw==before and leaf.raw==b'?'*4096
+        else:
+            assert struct.unpack_from('<HHH',root.raw,2)==(1,4,1)
+            assert struct.unpack_from('<I',root.raw,16)[0]==physical
+            assert decode(leaf.raw)==full
+            tail=12+12*((4096-12)//12)
+            assert struct.unpack_from('<I',leaf.raw,tail)[0]==crc(seed,leaf.raw[:tail],tail)
+            # The newly allocated leaf has room for a nonmergeable fifth extent.
+            assert fn(leaf,4096,0,1<<32,seed,20,4000,1,0,valid,None)==0
+            assert decode(leaf.raw)==full+[(20,4000,1,0)]
     return cases

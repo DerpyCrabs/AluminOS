@@ -95,7 +95,7 @@ fn corruption_at_each_stage_prevents_later_io_and_handle_publication() {
 }
 #[test]
 fn unallocated_inode_is_rejected_before_reading_its_table_entry() {
-    let (disk,trace)=setup(0);let mut op=ReadInode::start(disk,14).unwrap();
+    let (disk,trace)=setup(0);let mut op=ReadInode::start(disk,15).unwrap();
     loop {match op.poll() {Ok(None)=>{},Err(Error::NotFound)=>break,other=>panic!("{other:?}")}}
     assert_eq!(trace.borrow().requests.len(),3);
 }

@@ -122,6 +122,10 @@ def check(root, work, source, invocation):
     test(original[:1023])
     with (invocation/'nested-write.log').open('w') as log:
         subprocess.run(['debugfs','-w','-R',f'write {invocation/"extent-input.bin"} /lost+found/nested',str(image)],stdout=log,stderr=subprocess.STDOUT,check=True)
+    full=invocation/'root-full.bin'
+    full.write_bytes(b''.join(bytes([65+i])*4096 if i%2==0 else bytes(4096) for i in range(8)))
+    with (invocation/'root-full-write.log').open('w') as log:
+        subprocess.run(['debugfs','-w','-R',f'write {full} /root-full',str(image)],stdout=log,stderr=subprocess.STDOUT,check=True)
     with (invocation/'fsck.log').open('w') as log:
         subprocess.run(['e2fsck','-fn',str(image)],stdout=log,stderr=subprocess.STDOUT,check=True)
     # Disk is a disposable host-tools fixture, not a trace needed for acceptance.

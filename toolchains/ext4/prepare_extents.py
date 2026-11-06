@@ -16,7 +16,7 @@ def prepare(source,work):
 #define EXT_LAST_INDEX(h) (EXT_FIRST_INDEX(h)+(h)->eh_entries-1)
 #define ext_debug(inode,...) ((void)(inode))
 '''
-    for name in ('ext4_ext_is_unwritten','ext4_ext_get_actual_len','ext4_ext_pblock','ext4_idx_pblock','ext4_ext_store_pblock','ext4_ext_mark_unwritten'):
+    for name in ('ext4_ext_is_unwritten','ext4_ext_get_actual_len','ext4_ext_pblock','ext4_idx_pblock','ext4_ext_store_pblock','ext4_idx_store_pblock','ext4_ext_mark_unwritten'):
         match=re.search(r'static inline [^\n]+\b'+name+r'\(',h)
         start=match.start(); end=h.index('\n}\n',start)+3
         text+=h[start:end]+'\n'
@@ -46,4 +46,12 @@ def prepare(source,work):
     fragments,n=re.subn(r'\t+err = ext4_ext_get_access\(handle, inode,\s+path \+ depth\);\n\t+if \(err\)\n\t+goto errout;','',fragments)
     assert n==3
     text+='static int native_insert_leaf(struct inode *inode, struct ext4_ext_path *path, struct ext4_extent *newext) {\nstruct ext4_extent_header *eh; struct ext4_extent *ex, *nearex; int depth=ext_depth(inode), len, err=0, unwritten;\n'+fragments+'\nmerge:\n native_merge_leaf(inode,path,nearex); return 0;\nerrout: return err;\n}\n'
+    start=c.index('static int ext4_ext_grow_indepth(');body=c[start:c.index('\n}\n',start)]
+    move=body[body.index('\text_size = sizeof'):body.index('\n\tset_buffer_uptodate')]
+    root=body[body.index('\tneh = ext_inode_hdr(inode);'):body.index('\n\terr = ext4_mark_inode_dirty')]
+    move=move.replace('sizeof(EXT4_I(inode)->i_data)','60').replace('EXT4_I(inode)->i_data','root').replace('bh->b_data','data').replace('inode->i_sb->s_blocksize','4096').replace('ext_block_hdr(bh)','((struct ext4_extent_header *)data)')
+    move=move.replace('ext4_ext_space_block_idx(inode, 0)','((4096-12)/12)').replace('ext4_ext_space_block(inode, 0)','((4096-12)/12)').replace('ext4_extent_block_csum_set(inode, neh)','native_extent_csum(seed, neh)')
+    root=root.replace('ext_inode_hdr(inode)','((struct ext4_extent_header *)root)').replace('ext4_ext_space_root_idx(inode, 0)','((60-12)/12)')
+    text+='static void native_extent_csum(uint32_t seed, struct ext4_extent_header *h) { size_t offset=12+12*h->eh_max; uint32_t csum=ext4_chksum(seed,h,offset); __builtin_memcpy((char *)h+offset,&csum,4); }\n'
+    text+='static void native_grow_root(struct inode *inode,void *root,void *data,ext4_fsblk_t newblock,uint32_t seed) { struct ext4_extent_header *neh; size_t ext_size;\n'+move+'\n'+root+'\n}\n'
     (work/'extent_functions.h').write_text(text)

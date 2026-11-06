@@ -14,6 +14,8 @@ static int ext4_inode_block_valid(struct inode *inode, uint64_t block, unsigned 
 #define EXT_UNWRITTEN_MAX_LEN (EXT_INIT_MAX_LEN-1)
 #define le16_add_cpu(p,n) (*(p)+=(n))
 #define memmove __builtin_memmove
+#define memset __builtin_memset
+#define EXT4_EXT_MAGIC 0xf30a
 #define BUG_ON(x) do {if(x)__builtin_trap();} while(0)
 #define WARN_ON(x) BUG_ON(x)
 #define EXT4_ERROR_INODE(inode,...) __builtin_trap()
@@ -128,4 +130,24 @@ int aluminos_ext4_extent_insert(void *bytes,size_t size,uint32_t parent,
         __builtin_memcpy(storage.bytes+offset,&sum,4);
     }
     __builtin_memcpy(bytes,storage.bytes,size);return 0;
+}
+
+/* Move an inline leaf into a newly allocated metadata block. Both outputs
+ * remain private to the transaction; the caller must account for that block. */
+int aluminos_ext4_extent_grow_root(void *root,size_t size,void *leaf,size_t length,
+                                  uint64_t physical,uint32_t seed,valid_range valid,void *owner) {
+    if(!root||!leaf||size!=60||length!=4096||!valid||physical>=(1ULL<<48)||!valid(owner,physical,1))return -EINVAL;
+    uint64_t output[3];int error=aluminos_ext4_extent_step(root,60,0,0,0,0,seed,valid,owner,output);
+    if(error<0)return error;
+    union {uint64_t align;unsigned char bytes[60];} r;
+    union {uint64_t align;unsigned char bytes[4096];} l;
+    __builtin_memcpy(r.bytes,root,60);
+    struct ext4_extent_header *h=(void *)r.bytes;
+    if(!h->eh_entries)return -EINVAL;
+    for(unsigned i=0;i<h->eh_entries;i++) {
+        struct ext4_extent *ex=EXT_FIRST_EXTENT(h)+i;uint64_t start=ext4_ext_pblock(ex);
+        if(physical>=start&&physical<start+ext4_ext_get_actual_len(ex))return -EINVAL;
+    }
+    struct inode inode={0,valid,owner};native_grow_root(&inode,r.bytes,l.bytes,physical,seed);
+    __builtin_memcpy(root,r.bytes,60);__builtin_memcpy(leaf,l.bytes,4096);return 0;
 }
