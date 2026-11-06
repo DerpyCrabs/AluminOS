@@ -110,6 +110,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aluminos-hda"
+version = "0.1.0"
+
+[[package]]
 name = "aluminos-http"
 version = "0.1.0"
 dependencies = [

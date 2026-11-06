@@ -219,6 +219,9 @@ allow = ["ui/desktop", "ui/scene", "services/http", "services/filesystem", "sha2
 [[layer]]
 path = "drivers/audio"
 allow = []
+[[layer]]
+path = "drivers/hda"
+allow = []
 
 [[layer]]
 path = "personality/derp-desktop"

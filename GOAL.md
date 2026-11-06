@@ -1,4 +1,18 @@
-# Ladybird upgrade, rendering and hardware-video result
+# Active goal: complete A2000 browser video and audio
+
+Implement native HDMI/DP audio through A2000's passed-through HDA function, connect
+the current Ladybird AudioServer, and verify A/V synchronization, pause, seek,
+replay and tab closure. Qualify fullscreen hardware H.264 720p60 by completed
+page scanouts, then several minutes of playback without growing delay, memory
+usage or GPU hangs. Decoded video must remain on the GPU without CPU copies.
+
+The selected physical output is HDMI/DP on A2000, not virtio-snd or host audio.
+The HDA controller is already passed through; its native driver and the display
+audio configuration are not implemented yet. The first implementation increment
+is the safe command/response protocol in `drivers/hda`, tested on Spark. These
+host tests do not establish hardware playback.
+
+## Previous goal: Ladybird upgrade, rendering and hardware video
 
 The November 2026 goal was to replace the January Ladybird, optimize and measure
 A2000 presentation toward 120 FPS on HDMI 1280×720@120, and implement browser
