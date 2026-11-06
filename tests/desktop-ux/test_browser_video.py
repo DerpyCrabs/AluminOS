@@ -2,7 +2,7 @@ import unittest
 import json
 import tempfile
 from pathlib import Path
-from browser_video import MARKS,NAMES,MIN_FRAMES,FIXTURE,validate,validate_recording,verify_final_pixels,validate_hardware
+from browser_video import MARKS,NAMES,MIN_FRAMES,FIXTURE,validate,validate_recording,verify_final_pixels,validate_hardware,validate_fullscreen
 
 class VideoTests(unittest.TestCase):
     def test_hardware_requires_full_native_output_and_close(self):
@@ -12,6 +12,23 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(validate_hardware(line)['closed_decoder_frames'],[MIN_FRAMES])
         for bad in ('',line.replace(str(MIN_FRAMES),str(MIN_FRAMES-1)),line.replace(str(MIN_FRAMES),str(FIXTURE['frames'])),line.replace('nvk','software'),line.replace('upload=0','upload=1'),line.replace('nonzero=192000','nonzero=0'),line.replace('played=384000','played=1'),line.replace('stopped=true','stopped=false'),line.replace('healthy=true','healthy=false'),line+audio.replace('healthy=true','healthy=false')):
             with self.assertRaises(ValueError):validate_hardware(bad)
+    def test_fullscreen_requires_completed_output_geometry_and_restore(self):
+        rows=[]
+        def emit(kind,view=2,operation=0,detail=0):
+            rows.append(dict(sequence=len(rows)+1,guest_ns=len(rows)+1,kind=kind,view=view,operation=operation,detail=detail))
+        def layout(identity,bounds):
+            x,y,w,h=bounds
+            emit('layout-begin',operation=identity,detail=1)
+            emit('layout-window',view=4,operation=(x<<32)|y,detail=(w<<32)|h)
+            emit('layout-end',operation=identity,detail=4)
+        original=(32,50,800,600);output=(1920,0,1280,720)
+        emit('user-mark',view=4,operation=MARKS['fullscreen-entered']);layout(1,output)
+        emit('user-mark',view=4,operation=MARKS['ended'])
+        emit('user-mark',view=4,operation=MARKS['fullscreen-exited']);layout(2,original)
+        interaction=dict(view=4,bounds=original)
+        self.assertEqual(validate_fullscreen(rows,interaction,{1:dict(rectangle=output)})['fullscreen'][0]['output'],1)
+        for events,rectangle in [(rows[:-1],output),(rows,original),(rows,(1920,0,1280,684))]:
+            with self.assertRaises(ValueError):validate_fullscreen(events,interaction,{1:dict(rectangle=rectangle)})
     def events(self):
         rows=[]
         for name in NAMES:
@@ -28,6 +45,14 @@ class VideoTests(unittest.TestCase):
                     [e for e in events if e['kind']=='user-mark']):
             with self.assertRaises(ValueError):validate(bad)
         events[0]['sequence']=99
+        with self.assertRaises(ValueError):validate(events)
+    def test_fullscreen_change_event_may_follow_play_promise(self):
+        events=self.events()
+        entered=next(e for e in events if e.get('operation')==MARKS['fullscreen-entered'])
+        playing=next(e for e in events if e.get('operation')==MARKS['playing'])
+        entered['sequence'],playing['sequence']=playing['sequence'],entered['sequence']
+        self.assertEqual(validate(events)['page_id'],4)
+        entered['sequence']=next(e['sequence'] for e in events if e.get('operation')==MARKS['ended'])+1
         with self.assertRaises(ValueError):validate(events)
     def test_requires_controls_and_new_publications_after_seek(self):
         events=self.events()

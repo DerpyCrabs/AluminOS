@@ -89,12 +89,13 @@ void NativeBrowserView::resize(Web::DevicePixelSize size)
     page().async_set_native_viewport(size, device_pixel_ratio(), is_fullscreen(), {});
     handle_resize();
 }
-ErrorOr<void> NativeBrowserView::configure_frame(NonnullRefPtr<NativeFrameCapture> capture)
+ErrorOr<void> NativeBrowserView::configure_frame(NonnullRefPtr<NativeFrameCapture> capture, Optional<Web::ViewportIsFullscreen> fullscreen)
 {
     if (!m_displayed) return Error::from_errno(EACCES);
     if (capture->view != m_native_id) return Error::from_errno(EINVAL);
     if (capture->width > INT_MAX || capture->height > INT_MAX) return Error::from_errno(EINVAL);
     m_size = { capture->width, capture->height };
+    if (fullscreen.has_value()) set_is_fullscreen(fullscreen.value());
     page().async_set_native_viewport(m_size, device_pixel_ratio(), is_fullscreen(), move(capture));
     handle_resize();
     return {};

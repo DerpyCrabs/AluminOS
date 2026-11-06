@@ -9,7 +9,7 @@ from window_progress import name_hash
 URL='https://aluminos.test/browser-video'
 FIXTURE=json.loads((Path(__file__).resolve().parents[2]/'xtask/fixtures/native-video-av720p60.json').read_text())
 MIN_FRAMES=2*FIXTURE['frames']
-NAMES=('ready','playing','progress','ended','replaying','replay-progress','paused','seeking','seeked','resumed','replay-ended')
+NAMES=('ready','fullscreen-entered','playing','progress','ended','fullscreen-exited','replaying','replay-progress','paused','seeking','seeked','resumed','replay-ended')
 MARKS={name:name_hash('aluminos.video.'+name) for name in (*NAMES,'error')}
 
 def markers(events,name):
@@ -23,15 +23,39 @@ def validate(events):
         if len(rows)!=1:raise ValueError('missing/duplicate video stage: '+name)
         stages.append(rows[0])
     if len({e['view'] for e in stages})!=1:raise ValueError('video stages belong to different pages')
-    if any(b['sequence']<=a['sequence'] for a,b in zip(stages,stages[1:])):
+    media=[row for name,row in zip(NAMES,stages) if not name.startswith('fullscreen-')]
+    if any(b['sequence']<=a['sequence'] for a,b in zip(media,media[1:])):
         raise ValueError('video stages out of order')
-    shown=[e for e in events if stages[1]['sequence']<e['sequence']<stages[3]['sequence'] and e['view']==stages[0]['view'] and e['kind'] in ('presented','content-presented')]
+    by_name=dict(zip(NAMES,stages))
+    for first,middle,last in [('ready','fullscreen-entered','progress'),('ended','fullscreen-exited','replaying')]:
+        if not by_name[first]['sequence']<by_name[middle]['sequence']<by_name[last]['sequence']:
+            raise ValueError('fullscreen lifecycle out of order')
+    shown=[e for e in events if by_name['playing']['sequence']<e['sequence']<by_name['ended']['sequence'] and e['view']==stages[0]['view'] and e['kind'] in ('presented','content-presented')]
     if len(shown)<2:raise ValueError('video playback lacks completed page publications')
     resumed=[e for e in events if stages[-2]['sequence']<e['sequence']<stages[-1]['sequence'] and e['view']==stages[0]['view'] and e['kind'] in ('presented','content-presented')]
     if len(resumed)<2:raise ValueError('resumed video lacks completed page publications')
     return dict(page_id=stages[0]['view'],stages=list(NAMES),marks=[e['sequence'] for e in stages],publications=len(shown),
         resumed_publications=len(resumed),
         scope='Real HTML video media events and completed page publications; hardware decode and pixels require separate evidence')
+
+def validate_fullscreen(events,interaction,outputs):
+    from frame_layout import Layouts
+    page=interaction['view'];original=tuple(interaction['bounds'])
+    begin=markers(events,'fullscreen-entered')[0]['sequence']
+    end=markers(events,'ended')[0]['sequence']
+    exited=markers(events,'fullscreen-exited')[0]['sequence']
+    rectangles={tuple(o['rectangle']):index for index,o in outputs.items()}
+    layouts=Layouts();full=[];restored=[]
+    for event in events:
+        layouts.observe(event)
+        layout=layouts.current
+        if layout is None or layout['sequence']!=event['sequence']:continue
+        bounds=layout['windows'].get(page)
+        if begin<=event['sequence']<end and bounds in rectangles and bounds!=original:
+            full.append(dict(sequence=event['sequence'],bounds=bounds,output=rectangles[bounds]))
+        if event['sequence']>exited and bounds==original:restored.append(event['sequence'])
+    if not full or not restored:raise ValueError('missing completed fullscreen and restored output geometry')
+    return dict(fullscreen=full,restored=restored,scope='Completed scanout layouts cover one configured physical output and restore the original window; not unique video-frame or pixel verification')
 
 def validate_recording(path):
     # Collector.events is only the latest finite guest ring, not the run.
@@ -65,7 +89,10 @@ def run(qmp,trace,interaction,directory,deadline):
         def click(dx):
             send(point_events(x+dx,y+36+40,interaction['extent']))
             send([{'type':'btn','data':{'button':'left','down':down}} for down in (True,False)])
-        click(104);wait('ended')
+        click(104);wait('ended');wait('fullscreen-exited')
+        while trace.layouts.current['windows'].get(page_id)!=interaction['bounds']:
+            if time.monotonic()>=deadline:raise ValueError('fullscreen did not restore original window geometry')
+            collect();time.sleep(.025)
         click(104);wait('replay-progress')
         click(280);wait('paused')
         click(456);wait('seeked')

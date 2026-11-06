@@ -52,7 +52,7 @@ pub struct Inputs {
 }
 pub(crate) enum ChromeHandoff { Close, Navigate(String), Forward(crate::browser_input::Command) }
 #[cfg(feature="test-browser-shell")]
-struct Configure {generation:u64,applied:u64,bounds:aluminos_scene::Rect,pending:bool,reflow:bool}
+struct Configure {generation:u64,applied:u64,bounds:aluminos_scene::Rect,pending:bool,reflow:bool,fullscreen:Option<bool>}
 #[cfg(not(feature="test-browser-smp"))]
 struct StreamFlow { cpp: u64, native: RequestId, flow: aluminos_browser_services::flow::DeliveryFlow }
 pub(crate) struct State {
@@ -172,20 +172,39 @@ impl State {
         let app=aluminos_desktop::shell::AppWindowId(id);
         let (_,view,window,_,_)=self.window_registry.live().find(|(a,_,_,_,closing)|*a==app && !closing)?;
         let old=self.desktop.bounds(window)?;
+        if self.desktop.is_fullscreen(window) || self.configures.get(&view.0).is_some_and(|c|c.pending && c.fullscreen.is_some()) {return None;}
         if aluminos_desktop::shell::fit_window(&self.desktop,bounds).ok()?!=bounds {return None;}
         let pending=self.configures.get(&view.0).is_some_and(|c|c.pending);
         if (old.width,old.height)!=(bounds.width,bounds.height) || pending {
             if !pending {self.snapshot_content(window,&mut admit).ok()?;}
-            let configure=self.configures.entry(view.0).or_insert(Configure{generation:0,applied:0,bounds:old,pending:false,reflow:false});
+            let configure=self.configures.entry(view.0).or_insert(Configure{generation:0,applied:0,bounds:old,pending:false,reflow:false,fullscreen:None});
             self.next_configure=self.next_configure.checked_add(1)?;
             configure.generation=self.next_configure;
-            configure.bounds=bounds;configure.pending=true;configure.reflow=false;
+            configure.bounds=bounds;configure.pending=true;configure.reflow=false;configure.fullscreen=None;
             Some((window,configure.generation))
         } else {
             self.window_registry.set_bounds(&mut self.desktop,app,bounds).ok()?;
             self.shell_revision=self.shell_revision.checked_add(1)?;
             Some((window,0))
         }
+    }
+    #[cfg(feature="test-browser-shell")]
+    pub fn configured_fullscreen(&self,view:u64)->bool {
+        self.configures.get(&view).and_then(|c|c.fullscreen)
+            .unwrap_or_else(||self.window_for_view(view).is_some_and(|w|self.desktop.is_fullscreen(w)))
+    }
+    #[cfg(feature="test-browser-shell")]
+    pub fn request_fullscreen(&mut self,view:u64,enabled:bool,mut admit:impl FnMut(usize)->Result<(),()>)->Option<(WindowId,u64,u32,u32)> {
+        let (_,_,window,_,_)=self.window_registry.live().find(|(_,v,_,_,closing)|v.0==view && !closing)?;
+        let bounds=self.desktop.fullscreen_bounds(window,enabled)?;
+        let pending=self.configures.get(&view).is_some_and(|c|c.pending);
+        if !pending && self.desktop.is_fullscreen(window)==enabled {return Some((window,0,bounds.width,bounds.height-if enabled{0}else{36}));}
+        let generation=self.next_configure.checked_add(1)?;
+        if !pending {self.snapshot_content(window,&mut admit).ok()?;}
+        let applied=self.applied_configure(view);
+        self.configures.insert(view,Configure{generation,applied,bounds,pending:true,reflow:false,fullscreen:Some(enabled)});
+        self.next_configure=generation;
+        Some((window,generation,bounds.width,bounds.height-if enabled{0}else{36}))
     }
     #[cfg(feature="test-browser-shell")]
     pub fn configure_applied(&mut self,view:u64,generation:u64) {
@@ -197,7 +216,7 @@ impl State {
         if self.configures.get(&view).is_some_and(|c|(c.bounds.width,c.bounds.height)==(width,height)) {return Ok(false);}
         self.next_configure=self.next_configure.checked_add(1).ok_or(())?;
         let generation=self.next_configure;
-        self.configures.insert(view,Configure{generation,applied:generation,bounds:aluminos_scene::Rect{x:0,y:0,width,height},pending:false,reflow:false});
+        self.configures.insert(view,Configure{generation,applied:generation,bounds:aluminos_scene::Rect{x:0,y:0,width,height},pending:false,reflow:false,fullscreen:None});
         Ok(true)
     }
     #[cfg(feature="test-browser-shell")]
@@ -357,7 +376,7 @@ impl State {
                 let generation={
                     let (_,view,_,_,_)=self.window_registry.live().find(|(_,_,w,_,_)|*w==window).expect("live output window");
                     self.next_configure=self.next_configure.checked_add(1).expect("configure identity");
-                    self.configures.insert(view.0,Configure{generation:self.next_configure,applied:0,bounds,pending:true,reflow:true});
+                    self.configures.insert(view.0,Configure{generation:self.next_configure,applied:0,bounds,pending:true,reflow:true,fullscreen:None});
                     self.next_configure
                 };
                 #[cfg(not(feature="test-browser-shell"))]
@@ -389,7 +408,7 @@ impl State {
                 self.next_configure=self.next_configure.checked_add(1).ok_or(())?;
                 let generation=self.next_configure;
                 let applied=self.applied_configure(view.0);
-                self.configures.insert(view.0,Configure{generation,applied,bounds,pending:true,reflow:false});
+                self.configures.insert(view.0,Configure{generation,applied,bounds,pending:true,reflow:false,fullscreen:None});
                 let command=crate::browser_input::Command::ViewResize{window,generation,width:bounds.width,height:bounds.height-36};
                 if pending.len()>1 && matches!(pending.back(),Some(crate::browser_input::Command::ViewResize{window:w,..}) if *w==window) {
                     *pending.back_mut().unwrap()=command;
@@ -425,8 +444,7 @@ impl State {
         let window=if self.shell_view.is_some() {
             self.window_registry.live().find(|(_,id,_,_,closing)|id.0==view && !closing).map(|(_,_,w,_,_)|w)?
         } else {if view!=self.view_id {return None;}self.window};
-        let b=self.desktop.bounds(window)?;
-        Some((aluminos_scene::Rect{y:b.y+36,height:b.height-36,..b},Some(window)))
+        Some((self.desktop.content_bounds(window)?,Some(window)))
     }
     pub fn update_preedit(&mut self,s:&crate::browser_input::Snapshot,bytes:&[u8])->Result<bool,()> {
         if s.focused==0 || s.composing==0 || s.caret_valid==0 || bytes.is_empty() {return Ok(self.clear_preedit());}
@@ -1133,10 +1151,15 @@ impl State {
         if self.shell_view.is_some() {
             if let Some(configure)=self.configures.get_mut(&view) {
                 if capture.configure!=configure.generation {return Ok(false);}
-                if capture.viewport!=(configure.bounds.width,configure.bounds.height-36) {return Ok(false);}
+                let fullscreen=configure.fullscreen.unwrap_or(false);
+                if capture.viewport!=(configure.bounds.width,configure.bounds.height-if fullscreen{0}else{36}) {return Ok(false);}
                 if configure.pending {
                     let app=self.window_registry.app_for_view(aluminos_desktop::shell::ViewId(view)).ok_or(())?;
-                    if configure.reflow {
+                    if let Some(enabled)=configure.fullscreen {
+                        let window=self.window_registry.window(app).ok_or(())?;
+                        if self.desktop.fullscreen_bounds(window,enabled)!=Some(configure.bounds) {return Ok(false);}
+                        self.desktop.set_fullscreen(window,enabled).map_err(|_|())?;
+                    } else if configure.reflow {
                         self.window_registry.complete_reflow(&mut self.desktop,app,configure.bounds).map_err(|_|())?;
                     } else {
                         self.window_registry.set_bounds(&mut self.desktop,app,configure.bounds).map_err(|_|())?;

@@ -33,6 +33,9 @@ fn borderless_output_pixels_input_and_restore() {
     d.set_shell_content(image(640,240,[180,0,0,255])).unwrap();
     d.set_content(w,image(320,240,[0,190,0,255])).unwrap();
     let output=Rect{x:320,y:0,width:320,height:240};
+    assert_eq!(d.fullscreen_bounds(w,true),Some(output));
+    assert_eq!(d.bounds(w),Some(original));
+    assert!(!d.is_fullscreen(w));
     assert_eq!(d.set_fullscreen(w,true).unwrap(),output);
     assert_eq!(d.content_bounds(w),Some(output));
     assert!(d.is_fullscreen(w));
@@ -52,6 +55,9 @@ fn borderless_output_pixels_input_and_restore() {
     }
     d.set_resizable(w,false).unwrap();d.set_resizable(w,true).unwrap();
     d.render_pending(&mut frame).unwrap();assert_eq!(pixel(&frame,635,235),[0,190,0,255]);
+    assert_eq!(d.fullscreen_bounds(w,false),Some(original));
+    assert_eq!(d.bounds(w),Some(output));
+    assert!(d.is_fullscreen(w));
     assert_eq!(d.set_fullscreen(w,false).unwrap(),original);
     assert_eq!(d.content_bounds(w),Some(Rect{y:86,height:124,..original}));
     assert!(!d.is_fullscreen(w));

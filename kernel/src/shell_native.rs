@@ -98,6 +98,20 @@ pub extern "C" fn aluminos_shell_bounds_v1(id:u64,x:i32,y:i32,width:u32,height:u
  crate::browser_guest::native_failure(format_args!("shell-bounds id={id} x={x} y={y} width={width} height={height}"));
  if generation!=0 {owner.shell_resize_view(window,generation,width,body_height);}1
 }
+/// Frontend requests are marshalled to the existing browser owner. A resize
+/// changes visible window geometry only when its matching frame is adopted.
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_fullscreen_v1(view:u64,enabled:u32)->u32 {
+ let owner=shell_owner();owner.assert_owner();
+ if enabled>1 {return 0;}
+ let resize=owner.state(|s|s.request_fullscreen(view,enabled!=0,|bytes|owner.ensure_heap(bytes)));
+ let Some((window,generation,width,height))=resize else{return 0;};
+ if generation!=0 {owner.shell_resize_view(window,generation,width,height);}1
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_shell_fullscreen_state_v1(view:u64)->u32 {
+ let owner=shell_owner();owner.assert_owner();owner.state(|s|u32::from(s.configured_fullscreen(view)))
+}
 #[derive(Clone,Copy)]
 #[repr(C)]
 pub struct Region {pub x:i32,pub y:i32,pub width:u32,pub height:u32,pub target:u64}

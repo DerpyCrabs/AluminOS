@@ -1483,10 +1483,12 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         raise RuntimeError('Scroll qualification requires completed interaction and final GPU readback')
                     validate_scroll(events)
                 if browser_video:
-                    from browser_video import validate as validate_video, validate_hardware
+                    from browser_video import validate as validate_video, validate_hardware, validate_fullscreen
                     if video_result is None or not (directory/'browser-video-pixels.json').is_file():
                         raise RuntimeError('Video qualification requires completed playback and final GPU readback')
                     validate_video(events)
+                    fullscreen=validate_fullscreen(events,video_result['interaction'],observed_outputs['outputs'])
+                    (directory/'browser-video-fullscreen.json').write_text(json.dumps(fullscreen,indent=2))
                     (directory/'browser-video-hardware.json').write_text(json.dumps(validate_hardware(serial),indent=2))
                 interaction=inspect_drag([r for r in events if drag_cutoff is None or r["sequence"]<=drag_cutoff],drag.summary())
                 (directory/'window-drag-result.json').write_text(json.dumps(interaction,indent=2))

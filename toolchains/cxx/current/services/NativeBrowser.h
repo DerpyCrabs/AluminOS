@@ -39,7 +39,7 @@ public:
     AluminOSShell::ViewMetadata metadata() const;
     // Explicit native URL grant, after load completion. Bound to that document.
     ErrorOr<void> attach_native_bindings(NonnullRefPtr<NativeDocumentBindings>);
-    ErrorOr<void> configure_frame(NonnullRefPtr<NativeFrameCapture>);
+    ErrorOr<void> configure_frame(NonnullRefPtr<NativeFrameCapture>, Optional<Web::ViewportIsFullscreen> = {});
     // The desktop supplies the current topology and selected output's rate.
     // Validate the complete update before publishing any part to the renderer.
     ErrorOr<void> configure_display(ScreenRects, Optional<u64> display, double frames_per_second);

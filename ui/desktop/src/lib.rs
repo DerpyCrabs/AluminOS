@@ -229,10 +229,7 @@ impl Desktop {
         let i=self.windows.iter().position(|w|w.id==id).ok_or(Error::InvalidNode)?;
         let window=&self.windows[i];let old=window.bounds;
         if enabled==window.fullscreen_restore.is_some() {return Ok(old);}
-        let bounds=if enabled {self.outputs.outputs()[self.outputs.for_rect(old)]}
-            else {let mut r=window.fullscreen_restore.expect("fullscreen restore");
-                r.width=r.width.min(self.width);r.height=r.height.min(self.height);
-                r.x=r.x.clamp(0,(self.width-r.width) as i32);r.y=r.y.clamp(0,(self.height-r.height) as i32);r};
+        let bounds=self.fullscreen_bounds(id,enabled).ok_or(Error::InvalidNode)?;
         let edit=self.prepare_window_mode(i,bounds,enabled)?;
         let projection=GeometryProjection{bounds:Some((id,bounds)),fullscreen:Some((id,enabled)),..Default::default()};
         let shell=match &self.shell_image {Some(image)=>self.prepare_shell_regions(image,self.active_shell_regions(),false,projection,Some(id))?,None=>None};
@@ -245,6 +242,15 @@ impl Desktop {
         self.commit_shell_regions(shell)?;
         if let Some(damage)=damage {self.damage=damage;}
         self.sync_popups()?;Ok(bounds)
+    }
+    /// Prospective geometry for a producer configure; does not mutate the scene.
+    pub fn fullscreen_bounds(&self,id:WindowId,enabled:bool)->Option<Rect> {
+        let w=self.windows.iter().find(|w|w.id==id)?;
+        if enabled==w.fullscreen_restore.is_some() {return Some(w.bounds);}
+        if enabled {return Some(self.outputs.outputs()[self.outputs.for_rect(w.bounds)]);}
+        let mut r=w.fullscreen_restore?;
+        r.width=r.width.min(self.width);r.height=r.height.min(self.height);
+        r.x=r.x.clamp(0,(self.width-r.width) as i32);r.y=r.y.clamp(0,(self.height-r.height) as i32);Some(r)
     }
     fn effective_shell_regions<'a>(&self,interactive:&'a [Rect],projection:GeometryProjection)->Result<alloc::borrow::Cow<'a,[Rect]>,Error> {
         if !self.windows.iter().any(|w|projected_fullscreen(w,projection)) {return Ok(alloc::borrow::Cow::Borrowed(interactive));}

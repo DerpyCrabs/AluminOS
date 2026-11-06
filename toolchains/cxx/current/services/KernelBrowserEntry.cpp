@@ -19,6 +19,8 @@
 extern "C" u64 aluminos_shell_frame_v1_capture(u64,u32,u32);
 extern "C" void aluminos_shell_frame_v1_release(u64);
 extern "C" u64 aluminos_ux_trace_v1_revision();
+extern "C" u32 aluminos_shell_fullscreen_v1(u64,u32);
+extern "C" u32 aluminos_shell_fullscreen_state_v1(u64);
 #endif
 #include "NativeResources.h"
 #include "../runtime/BrowserEventLoop.h"
@@ -55,6 +57,7 @@ struct Shared final : AtomicRefCounted<Shared> {
     struct RequestProfile { u64 view; AluminOSShell::ViewProfile descriptor; };
     HashMap<u64, RequestProfile> request_profiles; // Protected by metadata_mutex.
     HashMap<u64, AluminOSShell::ViewMetadata> metadata;
+    HashMap<u64, bool> fullscreen_requests; // UI producer, compositor-owner consumer; same mutex.
 };
 class CpuPresentation final : public NativePresentation {
 public:
@@ -109,6 +112,15 @@ void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64
     view.on_loading_state_change = [publish](bool) { publish(); };
     view.on_top_level_navigation_commit = [publish] { publish(); };
     view.on_browser_history_traversal_complete = [publish] { publish(); };
+#ifdef ALUMINOS_CURRENT_DESKTOP
+    auto fullscreen = [shared,id](bool enabled) {
+        if (shared->stopping.load()) return;
+        MutexLocker lock(shared->metadata_mutex);
+        shared->fullscreen_requests.set(id,enabled);
+    };
+    view.on_fullscreen_window = [fullscreen] { fullscreen(true); };
+    view.on_exit_fullscreen_window = [fullscreen] { fullscreen(false); };
+#endif
     auto& history_changed = view.traversable().on_session_history_changed;
     history_changed = [publish, upstream = move(history_changed)] {
         if (upstream) upstream();
@@ -467,6 +479,16 @@ extern "C" uint32_t aluminos_browser_entry_v1_pump(u32 count)
         if (aluminos_browser_v1_quit_requested() || root->shared->stopping.load()) return ALUMINOS_BROWSER_ENTRY_STATE;
 #ifdef ALUMINOS_CURRENT_DESKTOP
         synchronize_displays();
+        HashMap<u64,bool> fullscreen;
+        { MutexLocker lock(root->shared->metadata_mutex);fullscreen = move(root->shared->fullscreen_requests); }
+        for (auto const& request : fullscreen) {
+            if (!root->sizes.contains(request.key) || root->hidden_views.contains(request.key)) continue;
+            if (!aluminos_shell_fullscreen_v1(request.key,request.value)) {
+                MutexLocker lock(root->shared->metadata_mutex);
+                // Keep an unadmitted request, but never overwrite a newer UI request.
+                if (!root->shared->fullscreen_requests.contains(request.key)) root->shared->fullscreen_requests.set(request.key,request.value);
+            }
+        }
 #endif
         // Configure notifications have no rejection return. Retain one per
         // window until admitted, and capture the latest accepted OS layout.
@@ -492,8 +514,9 @@ extern "C" u32 aluminos_shell_v1_resize(u64 id,u32 width,u32 height)
     if (!root || root->closed || !root->sizes.contains(id) || root->hidden_views.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
     if(!dimensions(width,height))return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
 #ifdef ALUMINOS_CURRENT_DESKTOP
-    auto status = post_view(id,[capture = capture_frame(id,width,height)](auto& view) {
-        MUST(view.configure_frame(capture));
+    auto mode = aluminos_shell_fullscreen_state_v1(id) ? Web::ViewportIsFullscreen::Yes : Web::ViewportIsFullscreen::No;
+    auto status = post_view(id,[capture = capture_frame(id,width,height),mode](auto& view) {
+        MUST(view.configure_frame(capture,mode));
     });
 #else
     auto status = post_view(id,[width,height](auto& view) {view.resize({width,height});});
@@ -538,7 +561,10 @@ extern "C" u32 aluminos_shell_v1_key(u64 id,u32 down,u32 key,u32 modifiers,u32 s
     if (root && root->hidden_views.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
     auto event = native_key_event(down,key,modifiers,scalar,repeat);
     if (event.is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
-    auto status = post_view(id,[event = event.release_value()](auto& view) mutable { view.enqueue_input_event(move(event)); });
+    auto status = post_view(id,[event = event.release_value(),down,key](auto& view) mutable {
+        if (down && key==0x1b && view.is_fullscreen()==Web::ViewportIsFullscreen::Yes) {view.exit_fullscreen();return;}
+        view.enqueue_input_event(move(event));
+    });
     return status == ALUMINOS_BROWSER_ENTRY_QUEUE_FULL ? ALUMINOS_INTERACTION_BUSY : status;
 }
 extern "C" u32 aluminos_shell_v1_pointer(u64 id,u32 kind,i32 x,i32 y,u32 button,u32 buttons,u32 modifiers,i32 dx,i32 dy)
