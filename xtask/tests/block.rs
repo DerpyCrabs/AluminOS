@@ -284,10 +284,23 @@ fn ext4_replay_profile_and_completion_evidence_are_explicit() {
         assert!(contract.contains("fresh-owned-ext4-134217728-bytes"));
         assert!(contract.contains("block-mode=read-write"));
     }
-    let good="AluminOS: EXT4 replay blocks=1 flush=completed dirty=preserved\nAluminOS: EXT4 PASS\nAluminOS: TEST PASS\n";
+    let good="AluminOS: EXT4 replay blocks=1 flush=completed dirty=preserved\nAluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified\nAluminOS: EXT4 PASS\nAluminOS: TEST PASS\n";
     block::classify_ext4_replay(good).unwrap();
     for bad in [good.replace("completed","submitted"),good.replace("blocks=1","blocks=0"),good.replace("preserved","cleared"),format!("{good}{good}")] {
         assert!(block::classify_ext4_replay(&bad).is_err());
     }
     assert!(block::classify_ext4(good).is_err());
+}
+
+#[test]
+fn ext4_recovery_expected_image_is_clean_and_extra_mutations_fail() {
+    let directory=directory();let mut disk=TestDisk::create_ext4_recovery(&directory).unwrap();
+    assert!(disk.verify().is_err());
+    // Independent fixture expectations are exercised by the actual VM. Here
+    // require that just copying replay data cannot satisfy full recovery.
+    let query=std::process::Command::new("debugfs").args(["-R","bmap /extent-probe 0"]).arg(disk.path()).output().unwrap();
+    let block=String::from_utf8(query.stdout).unwrap().trim().parse::<u64>().unwrap();
+    let mut file=fs::OpenOptions::new().write(true).open(disk.path()).unwrap();
+    file.seek(SeekFrom::Start(block*4096)).unwrap();file.write_all(&[b'R';4096]).unwrap();file.sync_all().unwrap();
+    assert!(disk.verify().is_err());
 }

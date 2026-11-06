@@ -53,4 +53,12 @@ def prepare(source,work):
     for name in ('static __be32 jbd2_superblock_csum(', 'static int journal_check_superblock('):
         start=source.index(name);end=source.index('\n}\n',start)+3
         text+=source[start:end]+'\n'
+    # Keep Linux's on-disk empty-journal field transition verbatim. Its buffer
+    # locks and write submission are owned by the native async state machine.
+    start=source.index('static void jbd2_mark_journal_empty(')
+    begin=source.index('\tsb->s_sequence =',start)
+    end=source.index('\tif (jbd2_has_feature_fast_commit',begin)
+    text+='static void native_empty_fields(journal_t *journal) {\n'
+    text+='journal_superblock_t *sb = journal->j_superblock;\n'
+    text+=source[begin:end]+'}\n'
     (work/'journal_functions.h').write_text(text)

@@ -7,6 +7,7 @@
 #pragma GCC diagnostic pop
 _Static_assert(sizeof(journal_superblock_t)==1024,"JBD2 superblock layout");
 _Static_assert(offsetof(journal_superblock_t,s_checksum)==252,"JBD2 checksum offset");
+_Static_assert(offsetof(journal_superblock_t,s_head)==88,"JBD2 head offset");
 int aluminos_ext4_probe(const void *,size_t,uint64_t,uint64_t *);
 int aluminos_ext4_probe_recovery(const void *,size_t,uint64_t,uint64_t *);
 /* Validate a clean internal journal. Dirty logs are not silently ignored or
@@ -50,4 +51,24 @@ int aluminos_ext4_journal(const void *super,size_t slen,uint64_t capacity,const 
 int aluminos_ext4_journal_recovery(const void *super,size_t slen,uint64_t capacity,const void *bytes,size_t length,uint32_t journal_blocks,uint64_t *output) {
     if(!output)return -EINVAL;
     return journal_admit(super,slen,capacity,bytes,length,journal_blocks,1,output);
+}
+
+/* Pure preparation. Only a native ReplayDurable owner may persist this header.
+ * Fast commits are rejected by admission, so Linux's fast-commit flag toggle
+ * does not apply. The original journal must remain intact until replay FLUSH. */
+int aluminos_jbd2_empty(const void *super,size_t slen,uint64_t capacity,
+                       const void *bytes,size_t length,uint32_t journal_blocks,
+                       uint32_t sequence,uint32_t head,void *output) {
+    uint64_t parameters[7];
+    if(!output)return -EINVAL;
+    int error=journal_admit(super,slen,capacity,bytes,length,journal_blocks,1,parameters);
+    if(error)return error;
+    if(head<parameters[2]||head>=parameters[1])return -EINVAL;
+    journal_superblock_t disk;__builtin_memcpy(&disk,bytes,1024);
+    journal_t journal={.j_superblock=&disk,.j_blocksize=4096,.j_total_len=journal_blocks,
+                       .j_tail_sequence=sequence,.j_head=head};
+    native_empty_fields(&journal);
+    disk.s_checksum=jbd2_superblock_csum(&disk);
+    __builtin_memcpy(output,bytes,4096);__builtin_memcpy(output,&disk,1024);
+    return 0;
 }

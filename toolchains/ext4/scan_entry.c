@@ -190,7 +190,7 @@ int aluminos_jbd2_revoke_query(void *slots,size_t capacity,uint64_t block,u32 se
 /* In-memory replay qualification only. The caller owns separate scratch revoke
  * slots and output blocks; neither is valid on error. No block device is
  * written, flushed, or marked clean. output_count is published only on success. */
-int aluminos_jbd2_replay(const void *bytes,size_t length,const uint64_t *config,const unsigned char *uuid,uint64_t volume,void *slots,size_t capacity,void *output,size_t output_capacity,size_t *output_count) {
+int aluminos_jbd2_replay_resume(const void *bytes,size_t length,const uint64_t *config,const unsigned char *uuid,uint64_t volume,void *slots,size_t capacity,void *output,size_t output_capacity,size_t *output_count,uint32_t *resume) {
     if(!uuid||!slots||!output||!output_count||!volume||capacity<16||capacity>8192||(capacity&(capacity-1))||output_capacity>4096)return -EINVAL;
     int error=validate_scan(bytes,length,config);if(error)return error;
     if(!(config[3]&1))return -EOPNOTSUPP;
@@ -207,5 +207,10 @@ int aluminos_jbd2_replay(const void *bytes,size_t length,const uint64_t *config,
     error=do_one_pass(&journal,&info,PASS_REVOKE);if(error)return error;
     source.started=0;source.visited=0;source.last=0;
     error=do_one_pass(&journal,&info,PASS_REPLAY);if(error)return error;
+    if(resume){resume[0]=info.end_transaction+1;resume[1]=info.head_block;}
     *output_count=source.output_count;return 0;
+}
+
+int aluminos_jbd2_replay(const void *bytes,size_t length,const uint64_t *config,const unsigned char *uuid,uint64_t volume,void *slots,size_t capacity,void *output,size_t output_capacity,size_t *output_count) {
+    return aluminos_jbd2_replay_resume(bytes,length,config,uuid,volume,slots,capacity,output,output_capacity,output_count,NULL);
 }

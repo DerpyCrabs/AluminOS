@@ -202,6 +202,9 @@ impl<D:BlockDevice> JournalImage<D> {
     pub fn bytes(&self)->&[u8] {&self.bytes}
     /// filesystem blocks, journal blocks, first, start, sequence, features, seed.
     pub fn parameters(&self)->[u64;7] {self.parameters}
+    pub(crate) fn header_sector(&self)->Result<u64,Error> {
+        self.map.iter().find(|&&(logical,_,count)|logical==0&&count>0).map(|&(_,physical,_)|physical*8).ok_or(Error::Corrupt)
+    }
     pub fn original_superblock(&self)->&[u8] {&self.superblock}
     pub fn permits_file_data(&self,block:u64,count:u32)->bool {self.ranges.permits_data(block,count)}
 }

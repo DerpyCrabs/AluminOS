@@ -1,7 +1,7 @@
 use aluminos_block::{BlockDevice,Completion,Error as Io,Geometry};
 use aluminos_ext4::{InspectJournal,JournalImage,Error};
 use std::{cell::RefCell,rc::Rc,collections::BTreeMap,fs::File,io::{Read,Seek,SeekFrom}};
-#[derive(Default)]
+#[derive(Default,Clone)]
 struct State {volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,two_blocks:bool,completed:Vec<u64>,header:Option<(u64,u32)>}
 enum Request {Read(u64,u32),Write(u64,Vec<u8>),Flush}
 struct Disk {file:File,state:Rc<RefCell<State>>,queue:Vec<Request>,delay:bool,reads:usize,readonly:bool,flush:bool}
@@ -13,7 +13,7 @@ impl BlockDevice for Disk {
     fn supports_flush(&self)->bool {self.flush}
     fn try_read(&mut self,sector:u64,count:u32)->Result<(),Io> {self.reads+=1;self.queue.push(Request::Read(sector,count));self.delay=true;Ok(())}
     fn try_write(&mut self,sector:u64,bytes:&[u8])->Result<(),Io> {
-        assert!(!self.readonly);assert!(self.queue.len()<4);assert_eq!(bytes.len(),4096);
+        assert!(!self.readonly);assert!(self.queue.len()<4);assert!(matches!(bytes.len(),1024|4096));
         self.state.borrow_mut().writes+=1;self.queue.push(Request::Write(sector,bytes.to_vec()));self.delay=true;Ok(())
     }
     fn try_flush(&mut self)->Result<(),Io> {assert!(self.flush);assert!(self.queue.is_empty());self.state.borrow_mut().flushes+=1;self.queue.push(Request::Flush);self.delay=true;Ok(())}
@@ -25,6 +25,12 @@ impl BlockDevice for Disk {
             Request::Read(sector,count)=>{
                 let mut bytes=vec![0;count as usize*512];self.file.seek(SeekFrom::Start(sector*512)).unwrap();self.file.read_exact(&mut bytes).unwrap();
                 let mut state=self.state.borrow_mut();
+                // A reboot sees stable writes; a live reader sees volatile writes
+                // too. Overlay intersections, including the 1024-byte superblock.
+                for (&start,data) in state.stable.iter().chain(state.volatile.iter()) {
+                    let a=(sector*512).max(start*512);let b=((sector+u64::from(count))*512).min(start*512+data.len() as u64);
+                    if a<b {bytes[(a-sector*512) as usize..(b-sector*512) as usize].copy_from_slice(&data[(a-start*512) as usize..(b-start*512) as usize]);}
+                }
                 if self.reads==7 {state.header=Some((sector/8,crc(!0,&bytes[48..64])));}
                 if state.two_blocks {if let Some((header,seed))=state.header {
                     let descriptor=(header+1)*8;
@@ -56,8 +62,9 @@ impl BlockDevice for Disk {
             },
             Request::Write(sector,bytes)=>{
                 let mut state=self.state.borrow_mut();if state.fail_write {return Err(Io::Device);}
+                let sectors=bytes.len() as u32/512;
                 state.completed.push(sector);state.volatile.insert(sector,bytes);
-                Ok(Some(Completion::Write{sector:sector+if state.wrong_identity{8}else{0},sectors:8}))
+                Ok(Some(Completion::Write{sector:sector+if state.wrong_identity{8}else{0},sectors}))
             },
             Request::Flush=>{
                 let mut state=self.state.borrow_mut();if state.fail_flush {return Err(Io::Device);}
@@ -126,4 +133,155 @@ fn replay_acquires_reversed_completions_before_submitting_the_barrier() {
     assert!(done);let state=state.borrow();
     assert_eq!(state.completed.len(),2);assert!(state.completed[0]>state.completed[1]);
     assert_eq!(state.stable.len(),2);assert_eq!(state.flushes,1);
+}
+
+fn durable(disk:Disk)->aluminos_ext4::ReplayDurable<Disk> {
+    let mut writer=capture(disk).plan(8).unwrap().apply().unwrap();
+    for _ in 0..100 {if let Some(done)=writer.poll().unwrap(){return done;}}
+    panic!("replay did not finish")
+}
+fn read_recovered(disk:Disk) {
+    let mut reader=aluminos_ext4::InspectPath::start(disk,"/extent-probe").unwrap();
+    let mut content=Vec::new();
+    for _ in 0..10000 {
+        match reader.poll().unwrap() {
+            Some(aluminos_ext4::FileEvent::Chunk{offset,bytes})=>{assert_eq!(offset,content.len() as u64);content.extend(bytes);},
+            Some(aluminos_ext4::FileEvent::End)=>{
+                let mut expected:Vec<u8>=(0..17).flat_map(|i|vec![if i%2==0 {65+i}else{0};4096]).collect();
+                expected[..4096].fill(b'R');assert_eq!(content,expected);return;
+            },
+            None=>{},
+        }
+    }
+    panic!("recovered file did not finish")
+}
+#[test]
+fn recovery_finalization_orders_both_metadata_barriers_then_readmits_file() {
+    let (disk,state)=setup();let done=durable(disk);
+    let journal_sector=state.borrow().header.unwrap().0*8;
+    let mut finalizer=done.finish().unwrap();let mut recovered=None;
+    for _ in 0..100 {
+        let result=finalizer.poll().unwrap();let s=state.borrow();
+        if s.writes>=3 {assert!(s.stable.contains_key(&journal_sector));assert!(s.flushes>=2);}
+        if !s.stable.contains_key(&journal_sector) {assert!(!s.volatile.contains_key(&2));assert!(!s.stable.contains_key(&2));}
+        if let Some(done)=result {assert_eq!(s.flushes,3);assert!(s.volatile.is_empty());recovered=Some(done);break;}
+    }
+    let disk=recovered.expect("finalization completed").into_device();
+    {let s=state.borrow();assert_eq!(s.stable[&journal_sector][28..32],[0;4]);assert_eq!(s.stable[&2][96]&4,0);}
+    assert!(matches!(finalizer.poll(),Err(Error::State)));
+    read_recovered(disk);
+}
+#[test]
+fn every_finalization_io_failure_is_terminal_and_preserves_barrier_order() {
+    for target in 0..4 {
+        let (disk,state)=setup();let mut op=durable(disk).finish().unwrap();
+        let mut failed=false;
+        for _ in 0..100 {
+            {let mut s=state.borrow_mut();
+                s.fail_write=target==0 || (target==2&&s.writes>=3);
+                s.fail_flush=(target==1&&s.flushes>=2)||(target==3&&s.flushes>=3);
+            }
+            match op.poll(){Ok(None)=>{},Err(_)=>{failed=true;break;},Ok(Some(_))=>panic!("failed finalization acknowledged")}
+        }
+        assert!(failed);assert!(!state.borrow().stable.contains_key(&2));
+        if target<2 {assert_eq!(state.borrow().writes,2);}
+        let polls=state.borrow().polls;assert!(matches!(op.poll(),Err(Error::State)));assert_eq!(state.borrow().polls,polls);
+    }
+}
+#[test]
+fn power_cut_at_every_finalization_poll_restarts_without_losing_replayed_data() {
+    let (disk,state)=setup();let mut op=durable(disk).finish().unwrap();let mut snapshots=Vec::new();
+    snapshots.push(state.borrow().stable.clone());
+    for _ in 0..100 {
+        let done=op.poll().unwrap().is_some();
+        snapshots.push(state.borrow().stable.clone());
+        // A drive can persist volatile data before a FLUSH; enumerate that
+        // outcome too, while never making an incomplete flush acknowledge.
+        let mut early=state.borrow().stable.clone();early.extend(state.borrow().volatile.clone());snapshots.push(early);
+        if done {break;}
+    }
+    for stable in snapshots {
+        let clean=stable.get(&2).is_some_and(|sb|sb[96]&4==0);
+        let (disk,state)=setup();state.borrow_mut().stable=stable;
+        if clean {read_recovered(disk);continue;}
+        let mut op=durable(disk).finish().unwrap();let mut result=None;
+        for _ in 0..100 {if let Some(done)=op.poll().unwrap(){result=Some(done);break;}}
+        read_recovered(result.unwrap().into_device());
+    }
+}
+
+#[test]
+fn torn_finalization_metadata_is_rejected_or_recoverable_never_false_clean() {
+    let (disk,state)=setup();let mut op=durable(disk).finish().unwrap();let mut cuts=Vec::new();
+    for _ in 0..100 {
+        let done=op.poll().unwrap().is_some();
+        let s=state.borrow();
+        for (&sector,new) in &s.volatile {
+            let mut file=File::open(std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap()).unwrap();
+            let mut old=vec![0;new.len()];file.seek(SeekFrom::Start(sector*512)).unwrap();file.read_exact(&mut old).unwrap();
+            if let Some(stable)=s.stable.get(&sector){old.copy_from_slice(stable);}
+            for length in [1,4,28,32,97,100,252,253,256,260,512,1020,1021,new.len()-1] {
+                if length>=new.len(){continue;}
+                let mut torn=old.clone();torn[..length].copy_from_slice(&new[..length]);
+                let mut stable=s.stable.clone();stable.insert(sector,torn);cuts.push(stable);
+            }
+        }
+        if done {break;}
+    }
+    assert!(cuts.len()>=28);
+    let cases=cuts.len();
+    let mut refused=0;let mut recovered=0;
+    for stable in cuts {
+        // Already acknowledged replay data must survive every metadata tear.
+        assert!(stable.values().any(|data|data==&vec![b'R';4096]));
+        let clean=stable.get(&2).is_some_and(|sb|sb[96]&4==0);
+        let (disk,state)=setup();state.borrow_mut().stable=stable;
+        if clean {
+            let mut probe=aluminos_ext4::Probe::start(disk).unwrap();
+            let mut valid=false;
+            for _ in 0..100 {
+                match probe.poll() {Ok(None)=>{},Ok(Some(_))=>{valid=true;break;},Err(Error::Corrupt)=>{refused+=1;break;},Err(e)=>panic!("unexpected {e:?}")}
+            }
+            if valid {let (disk,reopened)=setup();reopened.borrow_mut().stable=state.borrow().stable.clone();read_recovered(disk);recovered+=1;}
+        } else {
+            let mut capture=InspectJournal::start(disk).unwrap();let mut image=None;
+            for _ in 0..10000 {
+                match capture.poll(){Ok(None)=>{},Ok(Some(done))=>{image=Some(done);break;},Err(Error::Corrupt)=>{refused+=1;break;},Err(e)=>panic!("unexpected {e:?}")}
+            }
+            if let Some(image)=image {
+                let mut writer=image.plan(8).unwrap().apply().unwrap();let mut durable=None;
+                for _ in 0..100 {if let Some(done)=writer.poll().unwrap(){durable=Some(done);break;}}
+                let mut finish=durable.unwrap().finish().unwrap();let mut result=None;
+                for _ in 0..100 {if let Some(done)=finish.poll().unwrap(){result=Some(done);break;}}
+                read_recovered(result.unwrap().into_device());recovered+=1;
+            }
+        }
+    }
+    assert!(refused>0 && recovered>0);
+    assert_eq!(refused+recovered,cases,"every torn state must terminate");
+}
+
+#[test]
+fn power_cut_with_lost_or_partial_replay_writes_replays_from_unchanged_journal() {
+    let (disk,state)=setup();let mut writer=capture(disk).plan(8).unwrap().apply().unwrap();let mut snapshots=Vec::new();
+    for _ in 0..100 {
+        let done=writer.poll().unwrap().is_some();
+        let s=state.borrow();snapshots.push(s.stable.clone());
+        for (&sector,new) in &s.volatile {
+            let mut file=File::open(std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap()).unwrap();
+            let mut old=vec![0;new.len()];file.seek(SeekFrom::Start(sector*512)).unwrap();file.read_exact(&mut old).unwrap();
+            for length in [1,512,1024,2048,4095,4096] {
+                let mut torn=old.clone();torn[..length].copy_from_slice(&new[..length]);
+                let mut stable=s.stable.clone();stable.insert(sector,torn);snapshots.push(stable);
+            }
+        }
+        if done {break;}
+    }
+    assert!(snapshots.len()>6);
+    for stable in snapshots {
+        let (disk,state)=setup();state.borrow_mut().stable=stable;
+        let mut finish=durable(disk).finish().unwrap();let mut result=None;
+        for _ in 0..100 {if let Some(done)=finish.poll().unwrap(){result=Some(done);break;}}
+        read_recovered(result.unwrap().into_device());
+    }
 }

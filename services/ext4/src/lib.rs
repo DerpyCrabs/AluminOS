@@ -66,4 +66,4 @@ pub use path::InspectPath;
 
 mod recovery;
 pub use file::{InspectJournal,JournalImage};
-pub use recovery::{ReplayPlan,ReplayWrite,ReplayDurable};
+pub use recovery::{ReplayPlan,ReplayWrite,ReplayDurable,FinishRecovery,Recovered};

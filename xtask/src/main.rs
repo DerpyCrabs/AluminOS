@@ -623,7 +623,7 @@ fn boot(
     }
     let mut block_disk=if case.is_block(){
         xtask::block::authenticate_sources_for_arch(root,arch)?;
-        Some(if case==ImageCase::Ext4Replay {xtask::block::TestDisk::create_ext4_replay(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Read {xtask::block::TestDisk::create_ext4(fat.parent().ok_or("ext4 disk parent")?)?} else {xtask::block::TestDisk::create(fat.parent().ok_or("block disk parent")?,case.block_read_only())?})
+        Some(if case==ImageCase::Ext4Replay {xtask::block::TestDisk::create_ext4_recovery(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Read {xtask::block::TestDisk::create_ext4(fat.parent().ok_or("ext4 disk parent")?)?} else {xtask::block::TestDisk::create(fat.parent().ok_or("block disk parent")?,case.block_read_only())?})
     }else{None};
     if let Some(disk)=&block_disk {
         let hash=Command::new("sha256sum").arg(disk.path()).output()?;

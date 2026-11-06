@@ -1,6 +1,5 @@
 //! Qualification only: disposable fixture, real native DMA and Linux metadata code.
 use aluminos_block::BlockDevice;
-#[cfg(feature="test-ext4-read")]
 use aluminos_ext4::{FileEvent, InspectPath};
 use core::fmt::Write;
 #[cfg(feature="test-ext4-read")]
@@ -55,12 +54,43 @@ pub fn run(d: aluminos_virtio::block::Driver<crate::virtio_device::Backend>, out
             Ok(Some(done))=>{
                 if done.replayed_blocks()!=1 || done.original_superblock()[96]&4==0 {return Err("ext4 replay state");}
                 writeln!(out,"AluminOS: EXT4 replay blocks=1 flush=completed dirty=preserved").map_err(|_|"console")?;
-                writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;
-                return Ok(());
+                return finish_recovery(done,out);
             },
             Ok(None)=>core::hint::spin_loop(),
             Err(error)=>{writeln!(out,"AluminOS: EXT4 error={error:?}").ok();return Err("ext4 replay write");},
         }
     }
     Err("ext4 replay timeout")
+}
+
+#[cfg(feature="test-ext4-replay")]
+fn finish_recovery(done:aluminos_ext4::ReplayDurable<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,out:&mut impl Write)->Result<(),&'static str> {
+    let mut finish=done.finish().map_err(|_|"ext4 finish prepare")?;
+    let mut recovered=None;
+    for _ in 0..2_000_000 {
+        match finish.poll() {
+            Ok(Some(done))=>{recovered=Some(done);break;},
+            Ok(None)=>core::hint::spin_loop(),
+            Err(error)=>{writeln!(out,"AluminOS: EXT4 error={error:?}").ok();return Err("ext4 finish IO");},
+        }
+    }
+    let mut reader=InspectPath::start(recovered.ok_or("ext4 finish timeout")?.into_device(),"/extent-probe").map_err(|_|"ext4 recovered path")?;
+    let mut offset=0;
+    for _ in 0..2_000_000 {
+        match reader.poll().map_err(|_|"ext4 recovered read")? {
+            None=>core::hint::spin_loop(),
+            Some(FileEvent::Chunk{offset:actual,bytes})=>{
+                let block=offset/4096;let expected=if block==0 {b'R'}else if block%2==0 {65+block as u8}else{0};
+                if actual!=offset || bytes.len()!=4096 || bytes.iter().any(|&b|b!=expected) {return Err("ext4 recovered content");}
+                offset+=4096;
+            },
+            Some(FileEvent::End)=>{
+                if offset!=17*4096 {return Err("ext4 recovered size");}
+                writeln!(out,"AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified").map_err(|_|"console")?;
+                writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;
+                return Ok(());
+            },
+        }
+    }
+    Err("ext4 recovered read timeout")
 }

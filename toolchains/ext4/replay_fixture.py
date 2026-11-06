@@ -2,6 +2,7 @@
 """Seed the explicit disposable VM fixture with one committed JBD2 transaction."""
 import ctypes as C
 import ctypes.util
+import json
 import os
 import struct
 import subprocess
@@ -55,11 +56,20 @@ def seed(image):
         for logical,physical in enumerate(mapping):
             disk.seek(physical*4096);disk.write(journal[logical*4096:(logical+1)*4096])
         disk.seek(1024);disk.write(sb);disk.flush();os.fsync(disk.fileno())
-    return target*4096
+    clean=bytearray(sb)
+    struct.pack_into('<I',clean,96,struct.unpack_from('<I',clean,96)[0]&~4)
+    struct.pack_into('<H',clean,58,1)
+    struct.pack_into('<I',clean,1020,crc(0xffffffff,bytes(clean[:1020]),1020))
+    empty=bytearray(header)
+    # Fixture has one committed transaction, sequence 7, descriptor/data/commit
+    # at 1/2/3. Linux resumes at end_transaction+1 and head block 4.
+    struct.pack_into('>II',empty,24,9,0);struct.pack_into('>I',empty,88,4)
+    struct.pack_into('>I',empty,252,0);struct.pack_into('>I',empty,252,crc(0xffffffff,bytes(empty[:1024]),1024))
+    return dict(target=target*4096,journal=mapping[0]*4096,empty=list(empty),clean=list(clean))
 
 if __name__=='__main__':
     # Only the runner's newly created, owned test image is accepted.
     image=Path(sys.argv[1])
     assert image.name=='block-test.raw' and image.is_file() and not image.is_symlink()
     assert image.stat().st_size==128*1024*1024
-    print(seed(image))
+    print(json.dumps(seed(image)))
