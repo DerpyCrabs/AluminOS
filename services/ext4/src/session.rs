@@ -35,8 +35,8 @@ pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:
 /// operation owns the device at a time; Written is published only after commit,
 /// checkpoint barriers and checksum-validated inode refresh. Retained unlink
 /// keeps the volume dirty until the last descriptor closes. While an orphan
-/// is live, this stage supports existing-handle reads/sync/close; further opens
-/// and mutations return Unsupported before changing ownership.
+/// is live, reads, opens, in-place writes, sync and close remain available;
+/// allocating and namespace mutations still return Unsupported.
 /// This conservative write policy is synchronous, not a writeback cache.
 pub struct WriteSession<D:BlockDevice> {session:ReadSession<D>}
 impl<D:BlockDevice> core::ops::Deref for WriteSession<D> {
@@ -115,7 +115,7 @@ impl<D:BlockDevice> WriteSession<D> {
     pub fn fdatasync(&mut self,id:FileId)->Result<(),Error> {self.fsync(id)}
     fn mutate(&mut self,id:FileId,offset:Option<u64>,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         let s=&mut self.session;
-        if s.journal.is_some(){return Err(Error::Unsupported)}
+        if s.journal.is_some()&&offset.is_none(){return Err(Error::Unsupported)}
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
         let index=s.index(id)?;
         if s.kind(id)?!=FileKind::Regular{return Err(Error::Unsupported);}
@@ -125,7 +125,10 @@ impl<D:BlockDevice> WriteSession<D> {
         let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
         if offset.is_none(){s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});}
         let handle=resume(device,ranges,file);
-        s.state=if let Some(offset)=offset {State::Overwriting(handle.overwrite_at(offset,input,seconds,ns)?,number,input.len(),id)}
+        s.state=if let Some(offset)=offset {
+            let op=handle.overwrite_at(offset,input,seconds,ns)?;
+            let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphan.is_some_and(|(n,_,_)|n==number))}else{op};
+            State::Overwriting(op,number,input.len(),id)}
             else {State::Appending(handle.append(input,seconds,ns)?,number,input.len(),id)};
         Ok(())
     }
@@ -201,21 +204,21 @@ impl<D:BlockDevice> ReadSession<D> {
     /// Internal inode opening: caller resolves namespace/permissions separately.
     /// Allocation, checksum and file type are verified before publishing an ID.
     pub fn open_inode(&mut self,number:u32)->Result<(),Error> {
-        if self.journal.is_some(){return Err(Error::Unsupported)}
+        if self.orphan.is_some_and(|(n,_,_)|n==number){return Err(Error::NotFound)}
         let State::Idle(_,ranges)=&self.state else {return Err(Error::State);};
         if number==0{return Err(Error::NotFound);}
         if number==ranges.journal{return Err(Error::Unsupported);}
         if self.files.len()>=64||self.next==u64::MAX{return Err(Error::Io(aluminos_block::Error::Resources));}
         self.files.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed) else {unreachable!()};
-        self.state=State::Opening(ReadInode::start(device,number)?,ranges);Ok(())
+        let reader=if let Some(journal)=&self.journal{ReadInode::start_owned(device,number,&journal.superblock,false)?}else{ReadInode::start(device,number)?};
+        self.state=State::Opening(reader,ranges);Ok(())
     }
     pub fn open_path(&mut self,path:&str)->Result<(),Error> {self.open_path_kind(path,false)}
     /// Open a directory capability for namespace operations and synchronization.
     /// Raw directory blocks are not exposed through the regular-file read API.
     pub fn open_directory(&mut self,path:&str)->Result<(),Error> {self.open_path_kind(path,true)}
     fn open_path_kind(&mut self,path:&str,directory:bool)->Result<(),Error> {
-        if self.journal.is_some(){return Err(Error::Unsupported)}
         if !matches!(self.state,State::Idle(..)){return Err(Error::State);}
         let root=directory&&path=="/";
         let path=if root{Vec::new()}else{crate::path::prepare(path)?};
@@ -223,8 +226,8 @@ impl<D:BlockDevice> ReadSession<D> {
         self.files.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let end=if root{0}else{path[1..].iter().position(|&b|b==b'/').map_or(path.len(),|n|n+1)};
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed) else {unreachable!()};
-        if root{self.state=State::PathFile(InspectFile::admitted_directory(device,ranges,2)?,true);return Ok(());}
-        let lookup=InspectDirectory::admitted(device,ranges,&path[1..end])?;
+        if root{let reader=if let Some(journal)=&self.journal{InspectFile::owned_directory(device,ranges,2,journal)?}else{InspectFile::admitted_directory(device,ranges,2)?};self.state=State::PathFile(reader,true);return Ok(());}
+        let lookup=if let Some(journal)=&self.journal{InspectDirectory::owned(device,ranges,&path[1..end],journal)?}else{InspectDirectory::admitted(device,ranges,&path[1..end])?};
         self.state=State::Lookup(lookup,path,end,directory);Ok(())
     }
     pub fn read_at(&mut self,id:FileId,offset:u64,length:usize)->Result<(),Error> {

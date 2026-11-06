@@ -561,3 +561,18 @@ int aluminos_ext4_orphan_retire(void *super,size_t slen,uint64_t capacity,uint32
     if(predecessor)__builtin_memcpy(previous,before.bytes,256);
     return 0;
 }
+
+/* Timestamp mutation under a live, checkpointed journal owner. Only a retained
+ * inode capability may request orphan=true; never synthesize a link count. */
+int aluminos_ext4_live_inode_touch(const void *super,size_t slen,uint64_t capacity,uint32_t number,
+                                  void *data,size_t length,uint64_t seconds,uint32_t ns,int orphan) {
+    if(orphan!=0&&orphan!=1)return -EINVAL;
+    struct ext4_super_block es,view;struct super_block sb;struct ext4_sb_info sbi;
+    int error=orphan_context(super,slen,capacity,&es,&sb,&sbi,&view);if(error)return error;
+    if(!(es.s_feature_incompat&4))return -EINVAL;
+    if(orphan){
+        struct ext4_inode_info ei;error=orphan_inode(&view,capacity,number,data,length,&ei,&sb,&sbi);if(error)return error;
+        if(!es.s_last_orphan||ei.vfs_inode.i_nlink)return -EINVAL;
+    }
+    return native_inode_touch(&view,1024,capacity,number,data,length,seconds,ns,0x8000,1,0,orphan);
+}

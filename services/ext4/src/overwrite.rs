@@ -7,11 +7,15 @@ use crate::{Error,Inode,OpenJournal,Commit,Committed};
 use crate::journal::JournalBlock;
 use aluminos_block::{BlockDevice,Completion};
 use alloc::vec::Vec;
+use core::ffi::{c_int,c_void};
+unsafe extern "C" {
+    fn aluminos_ext4_live_inode_touch(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,seconds:u64,ns:u32,orphan:c_int)->c_int;
+}
 enum State<D:BlockDevice> {
     Data(Reading<D>),Inode(D,Inode),Journal(OpenJournal<D>,Inode),Commit(Commit<D>),Terminal,
 }
 pub struct Overwrite<D:BlockDevice> {
-    state:State<D>,offset:u64,input:Vec<u8>,consumed:usize,blocks:Vec<JournalBlock>,seconds:u64,nanoseconds:u32,
+    state:State<D>,offset:u64,input:Vec<u8>,consumed:usize,blocks:Vec<JournalBlock>,seconds:u64,nanoseconds:u32,journal:Option<(super::JournalLease,bool)>,
 }
 impl<D:BlockDevice> ReadHandle<D> {
     /// Consume the exclusive idle handle; resolve every destination from its
@@ -35,10 +39,12 @@ impl<D:BlockDevice> ReadHandle<D> {
         let mut reader=self.reader;
         reader.logical=u32::try_from(offset/4096).map_err(|_|Error::Unsupported)?;
         reader.depth=reader.root_depth;reader.parent=0;reader.limit=1u64<<32;reader.full_blocks=true;
-        Ok(Overwrite{state:State::Data(reader),offset,input:owned,consumed:0,blocks,seconds,nanoseconds})
+        Ok(Overwrite{state:State::Data(reader),offset,input:owned,consumed:0,blocks,seconds,nanoseconds,journal:None})
     }
 }
 impl<D:BlockDevice> Overwrite<D> {
+    pub(crate) fn with_journal(mut self,journal:super::JournalLease,orphan:bool)->Self{self.journal=Some((journal,orphan));self}
+
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
         let result=self.step();
         if result.is_err()||matches!(result,Ok(Some(_))){self.state=State::Terminal;}
@@ -76,7 +82,14 @@ impl<D:BlockDevice> Overwrite<D> {
                 if data[inode.disk_offset..inode.disk_offset+256]!=inode.raw{return Err(Error::Corrupt);}
                 if self.blocks.iter().any(|b|b.block==inode.disk_block){return Err(Error::Corrupt);}
                 self.blocks.push(JournalBlock{block:inode.disk_block,bytes:data[..].try_into().unwrap()});
-                self.state=State::Journal(OpenJournal::start(device)?,inode);
+                if let Some((journal,orphan))=self.journal.take(){
+                    let block=self.blocks.last_mut().ok_or(Error::State)?;
+                    // Exact owned buffers, with durable authority supplied by the
+                    // session; no clean mount or link-count substitution.
+                    crate::status(unsafe{aluminos_ext4_live_inode_touch(journal.superblock.as_ptr().cast(),journal.superblock.len(),device.geometry().sectors*512,inode.number,block.bytes[inode.disk_offset..inode.disk_offset+256].as_mut_ptr().cast(),256,self.seconds,self.nanoseconds,i32::from(orphan))})?;
+                    self.state=State::Commit(journal.bind(device).commit(&self.blocks,self.seconds,self.nanoseconds)?);
+                    self.blocks=Vec::new();self.input=Vec::new();
+                }else{self.state=State::Journal(OpenJournal::start(device)?,inode);}
             },
             State::Journal(mut open,inode)=>{
                 if let Some(writer)=open.poll()? {

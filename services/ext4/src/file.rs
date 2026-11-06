@@ -20,16 +20,24 @@ enum State<D:BlockDevice> { Layout(InspectLayout<D>), Inode(ReadInode<D>,Reserve
 /// journal format/recovery and directory resolution are still separate gates.
 /// The same device owner moves through every stage; callers cannot mix a layout
 /// from one volume with an inode from another.
-pub struct InspectFile<D:BlockDevice> {state:State<D>,number:u32,superblock:Vec<u8>,directory:bool,context:Option<(u32,u32)>}
+pub struct InspectFile<D:BlockDevice> {state:State<D>,number:u32,superblock:Vec<u8>,directory:bool,context:Option<(u32,u32)>,owned:Option<Vec<u8>>}
 impl<D:BlockDevice> InspectFile<D> {
-    pub fn start(device:D,number:u32)->Result<Self,Error> {Ok(Self{state:State::Layout(InspectLayout::start(device)?),number,superblock:Vec::new(),directory:false,context:None})}
+    pub fn start(device:D,number:u32)->Result<Self,Error> {Ok(Self{state:State::Layout(InspectLayout::start(device)?),number,superblock:Vec::new(),directory:false,context:None,owned:None})}
     pub(crate) fn directory(device:D,number:u32)->Result<Self,Error> {
         let mut reader=Self::start(device,number)?;reader.directory=true;Ok(reader)
     }
     pub(crate) fn admitted_directory(device:D,ranges:ReservedRanges,number:u32)->Result<Self,Error> {
         if number==ranges.journal{return Err(Error::Unsupported);}
         Ok(Self{state:State::Inode(ReadInode::start(device,number)?,ranges,false),number,
-            superblock:Vec::new(),directory:true,context:None})
+            superblock:Vec::new(),directory:true,context:None,owned:None})
+    }
+    /// Read namespace metadata under the session's durable journal authority.
+    /// No dirty image is admitted by the public clean mount entry points.
+    pub(crate) fn owned_directory(device:D,ranges:ReservedRanges,number:u32,journal:&JournalLease)->Result<Self,Error>{
+        if number==ranges.journal{return Err(Error::Unsupported)}
+        let mut actual=Vec::new();actual.try_reserve_exact(journal.superblock.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;actual.extend_from_slice(&journal.superblock);
+        let reader=ReadInode::start_owned(device,number,&actual,false)?;
+        Ok(Self{state:State::Inode(reader,ranges,false),number,superblock:Vec::new(),directory:true,context:None,owned:Some(actual)})
     }
     pub(crate) fn into_admitted(self)->Result<(D,ReservedRanges),Error> {
         let State::Finished(device,ranges)=self.state else {return Err(Error::State);};
@@ -46,7 +54,8 @@ impl<D:BlockDevice> InspectFile<D> {
     pub(crate) fn next_inode(self,number:u32,directory:bool)->Result<Self,Error> {
         let State::Finished(device,ranges)=self.state else {return Err(Error::State);};
         if number==ranges.journal {return Err(Error::Unsupported);}
-        Ok(Self{state:State::Inode(ReadInode::start(device,number)?,ranges,false),number,superblock:self.superblock,directory,context:None})
+        let reader=if let Some(actual)=&self.owned{ReadInode::start_owned(device,number,actual,false)?}else{ReadInode::start(device,number)?};
+        Ok(Self{state:State::Inode(reader,ranges,false),number,superblock:self.superblock,directory,context:None,owned:self.owned})
     }
     pub(crate) fn poll_mount(&mut self)->Result<Option<(D,ReservedRanges)>,Error> {
         if !self.directory {return Err(Error::State);}

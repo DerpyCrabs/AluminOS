@@ -1807,7 +1807,7 @@ fn orphan_session_rejects_unsupported_mutations_without_losing_live_handles(){
     session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
     let writes=state.borrow().writes;
     assert_eq!(session.append(file,b"x",123456790,0),Err(Error::Unsupported));assert_eq!(session.truncate(file,0,123456790,0),Err(Error::Unsupported));
-    assert_eq!(session.open_path("/leaf-full"),Err(Error::Unsupported));assert_eq!(session.open_inode(12),Err(Error::Unsupported));assert_eq!(session.unlink(root,"leaf-full",123456790,0),Err(Error::Unsupported));assert_eq!(state.borrow().writes,writes);
+    assert_eq!(session.open_inode(12),Err(Error::NotFound));assert_eq!(session.unlink(root,"leaf-full",123456790,0),Err(Error::Unsupported));assert_eq!(state.borrow().writes,writes);
     session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==b"RRRR"));
     session.fdatasync(file).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Synced(id) if id==file));
     session.close(file).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==file));session.close(root).unwrap();assert!(session.release().is_ok());
@@ -1821,4 +1821,81 @@ fn failed_orphan_close_does_not_acknowledge_or_return_a_clean_device(){
     state.borrow_mut().fail_flush=true;session.close(file).unwrap();let mut failed=false;
     for _ in 0..10000 {match session.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed close acknowledged")}}assert!(failed);assert!(session.release().is_err());
     let disk=fresh_stable(state.borrow().stable.clone());drop(clear_orphans(disk));
+}
+#[test]
+fn live_orphan_owner_resolves_other_paths_and_deleted_name_stays_absent(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let expected=read_named(fresh_stable(state.borrow().stable.clone()),"/lost+found/nested");
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));let writes=state.borrow().writes;
+    for path in ["/extent-probe","/lost+found/missing"] {
+        session.open_path(path).unwrap();let mut absent=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::NotFound)=>{absent=true;break},_=>panic!("missing path opened")}}assert!(absent);
+    }
+    let mut opened=Vec::new();
+    for path in ["/","/lost+found"]{session.open_directory(path).unwrap();let SessionEvent::Opened(id)=session_event(&mut session)else{panic!("directory")};opened.push(id);}
+    session.open_path("/lost+found/nested").unwrap();let SessionEvent::Opened(nested)=session_event(&mut session)else{panic!("nested")};opened.push(nested);
+    session.open_inode(13).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("inode alias")};opened.push(alias);
+    for id in [nested,alias]{for offset in [0u64,65536]{session.read_at(id,offset,65536).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session)else{panic!("nested read")};assert_eq!(bytes,expected[offset as usize..expected.len().min(offset as usize+65536)]);}}
+    assert_eq!(state.borrow().writes,writes);
+    session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"RRRR"));
+    session.close(file).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==file));
+    // Handles opened under dirty authority remain usable after clean close.
+    session.read_at(nested,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==expected[..4]));
+    for id in opened{session.close(id).unwrap();}session.close(root).unwrap();assert!(session.release().is_ok());
+}
+#[test]
+fn live_path_open_detects_a_changed_superblock_without_publishing_a_handle(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+    let stable=state.borrow().stable.clone();let writes=state.borrow().writes;let mut sb=stable[&2].clone();sb[48]^=1;let sum=crc(!0,&sb[..1020]);sb[1020..].copy_from_slice(&sum.to_le_bytes());persist(&mut state.borrow_mut().stable,2,sb);
+    session.open_path("/lost+found/nested").unwrap();let mut failed=false;
+    for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Corrupt)=>{failed=true;break},_=>panic!("stale journal authority accepted")}}assert!(failed);assert_eq!(state.borrow().writes,writes);assert!(session.release().is_err());
+    drop(clear_orphans(fresh_stable(stable)));
+}
+#[test]
+fn live_owner_overwrites_orphan_and_neighbor_with_coherent_aliases(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_inode(12).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("alias")};
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+    session.open_path("/lost+found/nested").unwrap();let SessionEvent::Opened(neighbor)=session_event(&mut session)else{panic!("neighbor")};
+    for (id,bytes) in [(file,&b"orphan"[..]),(neighbor,&b"linked"[..]),(alias,&b"second"[..])]{
+        session.overwrite_at(id,17,bytes,123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{file:f,bytes:6} if f==id));
+        session.fsync(id).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Synced(f) if f==id));
+    }
+    for id in [file,alias]{session.read_at(id,17,6).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"second"));}
+    session.close(file).unwrap();session.close(alias).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==alias));
+    session.read_at(neighbor,17,6).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"linked"));
+    session.close(neighbor).unwrap();session.close(root).unwrap();assert!(session.release().is_ok());
+    let path=save_image(&state.borrow(),"live-owner-write");let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+    let cat=std::process::Command::new("debugfs").args(["-R","cat /lost+found/nested"]).arg(path).output().unwrap();assert_eq!(&cat.stdout[17..23],b"linked");
+}
+#[test]
+fn acknowledged_live_write_survives_restart_and_orphan_cleanup(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+    session.open_path("/lost+found/nested").unwrap();let SessionEvent::Opened(neighbor)=session_event(&mut session)else{panic!("neighbor")};
+    session.overwrite_at(neighbor,0,b"durable",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
+    let stable=state.borrow().stable.clone();drop(session); // open orphan dies with the owner
+    let disk=clear_orphans(fresh_stable(stable));let bytes=read_named(disk,"/lost+found/nested");assert_eq!(&bytes[..7],b"durable");
+}
+#[test]
+fn failed_live_write_never_returns_written_or_a_reusable_session(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for flush in [false,true] {
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+        {let mut s=state.borrow_mut();s.fail_flush=flush;s.fail_write=!flush;}
+        session.overwrite_at(file,0,b"unacked",123456790,0).unwrap();let mut failed=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed live write acknowledged")}}assert!(failed);assert!(session.release().is_err());
+        drop(clear_orphans(fresh_stable(state.borrow().stable.clone())));
+    }
 }

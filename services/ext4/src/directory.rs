@@ -16,6 +16,9 @@ impl<D:BlockDevice> InspectDirectory<D> {
     pub(crate) fn admitted(device:D,ranges:ReservedRanges,name:&[u8])->Result<Self,Error> {
         Self::with_reader(InspectFile::admitted_directory(device,ranges,2)?,name)
     }
+    pub(crate) fn owned(device:D,ranges:ReservedRanges,name:&[u8],journal:&crate::file::JournalLease)->Result<Self,Error>{
+        Self::with_reader(InspectFile::owned_directory(device,ranges,2,journal)?,name)
+    }
     pub(crate) fn into_admitted(self)->Result<(D,ReservedRanges),Error> {self.reader.into_admitted()}
     fn validate_name(name:&[u8])->Result<(),Error> {
         if name.is_empty() || name.len()>255 || name.iter().any(|&b|b==0||b==b'/') {return Err(Error::Unsupported);}Ok(())
