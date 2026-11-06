@@ -140,6 +140,10 @@ fn assert_cwd(expected: &[u8]) {
         assert_eq!(CStr::from_ptr(bytes.as_ptr()).to_bytes(), expected);
     }
 }
+fn change_cwd_during_configuration(b: &Backend) {
+    assert_eq!(b.depth.get(), 0);
+    unsafe { assert_eq!(aluminos_libc_v1_Chdir(c"/dir".as_ptr()), 0); }
+}
 fn parked() {
     // This will fail with EBUSY because wait pins its tracked backing allocation.
     assert_eq!(
@@ -181,6 +185,21 @@ fn c_boundary_semantics() {
         aluminos_libc_v1_Startup(&mut argc, &mut argv, &mut envp);
         assert_eq!(argc, 1);
         b.hook.set(Some(nested));
+        let browser = aluminos_libc_native_runtime::browser::BrowserConfig {
+            executable_path: b"/browser", hostname: b"test", clock_ticks_per_second: 100, physical_pages: 4096,
+        };
+        b.metadata_error.set(Some(Error::Io));
+        assert_eq!(r.configure_browser(browser), Err(Error::Io)); assert_cwd(b"/");
+        b.metadata_error.set(None);
+        b.open_hook.set(Some(change_cwd_during_configuration));
+        b.reenter_metadata.set(true);
+        assert_eq!(r.configure_browser(browser), Err(Error::Busy)); assert_cwd(b"/dir");
+        assert_eq!(aluminos_libc_v1_Chdir(c"/".as_ptr()), 0);
+        let opens_before = b.opens.get();
+        assert_eq!(r.configure_browser(browser), Ok(()));
+        assert_eq!(b.opens.get(), opens_before); // Uses the pinned cwd capability.
+        assert_eq!(r.configure_browser(browser), Err(Error::Busy));
+        b.reenter_metadata.set(false);
         r.initialize(&[], &[init]).unwrap();
         assert_eq!(r.initialize(&[], &[]), Err(Error::Busy));
         assert_eq!(CALLBACKS.load(Ordering::Relaxed), 1);
@@ -254,7 +273,9 @@ fn c_boundary_semantics() {
         assert_eq!(pos, 2);
         let mut path = ptr::null_mut();
         let allocations_before = ALLOCATIONS.load(Ordering::Relaxed);
+        b.reenter_metadata.set(true);
         assert_eq!(aluminos_libc_v1_FdToPath(fd, &mut path), 0);
+        b.reenter_metadata.set(false);
         assert_eq!(CStr::from_ptr(path).to_bytes(), b"/file");
         assert_eq!(ALLOCATIONS.load(Ordering::Relaxed), allocations_before + 1);
         free(path.cast());

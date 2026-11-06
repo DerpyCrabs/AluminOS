@@ -56,34 +56,48 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         {
             return Err(Error::Invalid);
         }
-        self.state(|s| {
-            if s.browser.is_some() || s.lifecycle.state() != crate::lifecycle::State::Cold {
-                return Err(Error::Busy);
-            }
-            let cwd = self
-                .backend
-                .open(&s.cwd_path[..s.cwd_len], directory_options())?;
-            let metadata = self.backend.metadata(&cwd)?;
-            if metadata.kind != FileKind::Directory {
-                return Err(Error::NotDirectory);
-            }
-            if !metadata.permissions.execute {
-                return Err(Error::Denied);
-            }
-            // Stage the authentic capability's canonical path before publication,
-            // exactly as Chdir does. A failed lookup leaves configuration intact.
+        let mut path = [0; PATH_MAX];
+        let (original, length) = self.state(|s| {
+            if s.browser.is_some() || s.lifecycle.state() != crate::lifecycle::State::Cold { return Err(Error::Busy) }
+            path[..s.cwd_len].copy_from_slice(&s.cwd_path[..s.cwd_len]);
+            Ok((s.cwd.as_ref().map(Arc::clone), s.cwd_len))
+        })?;
+        let cwd = if let Some(cwd) = &original {
+            Arc::clone(cwd)
+        } else {
+            let file = self.backend.open(&path[..length], directory_options())?;
+            let _mask = self.backend.mask();
+            Arc::new(file)
+        };
+        let result = (|| {
             let mut bytes = [0; PATH_MAX];
-            let n = self.backend.file_path(&cwd, &mut bytes)?;
-            if n == 0 || n >= PATH_MAX || bytes[0] != b'/' || bytes[..n].contains(&0) {
-                return Err(Error::Io);
-            }
-            s.cwd = Some(Arc::new(cwd));
-            s.cwd_path = bytes;
-            s.cwd_len = n;
-            s.browser = Some(config);
-            Ok(())
-        })
+            let n = self.validate_directory(&cwd, &mut bytes)?;
+            self.state(|s| {
+                let unchanged = match (&original, &s.cwd) {
+                    (Some(original), Some(current)) => Arc::ptr_eq(original, current),
+                    (None, None) => s.cwd_path[..s.cwd_len] == path[..length],
+                    _ => false,
+                };
+                if !unchanged || s.browser.is_some() || s.lifecycle.state() != crate::lifecycle::State::Cold { return Err(Error::Busy) }
+                s.cwd = Some(Arc::clone(&cwd));
+                s.cwd_path = bytes;
+                s.cwd_len = n;
+                s.browser = Some(config);
+                Ok(())
+            })
+        })();
+        { let _mask = self.backend.mask(); drop(cwd); drop(original); }
+        result
     }
+    fn validate_directory(&self, cwd: &B::OwnedFile, bytes: &mut [u8; PATH_MAX]) -> Result<usize> {
+        let metadata = self.backend.metadata(cwd)?;
+        if metadata.kind != FileKind::Directory { return Err(Error::NotDirectory) }
+        if !metadata.permissions.execute { return Err(Error::Denied) }
+        let n = self.backend.file_path(cwd, bytes)?;
+        if n == 0 || n >= PATH_MAX || bytes[0] != b'/' || bytes[..n].contains(&0) { return Err(Error::Io) }
+        Ok(n)
+    }
+
     pub(crate) fn descriptor_metadata(&self, fd: i32) -> Result<Metadata> {
         let file = self.state(|s| s.fds.pin(fd))?;
         let result = self.backend.metadata(&file);
@@ -298,14 +312,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             { let _mask = self.backend.mask(); drop(parent); }
             let cwd = opened?;
             let mut bytes = [0; PATH_MAX];
-            let validated = (|| {
-                let m = self.backend.metadata(&cwd)?;
-                if m.kind != FileKind::Directory { return Err(Error::NotDirectory) }
-                if !m.permissions.execute { return Err(Error::Denied) }
-                let n = self.backend.file_path(&cwd, &mut bytes)?;
-                if n == 0 || n >= PATH_MAX || bytes[0] != b'/' || bytes[..n].contains(&0) { return Err(Error::Io) }
-                Ok(n)
-            })();
+            let validated = self.validate_directory(&cwd, &mut bytes);
             match validated {
                 Ok(n) => self.state(|s| {
                     s.cwd = Some(Arc::new(cwd));

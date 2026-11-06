@@ -217,7 +217,10 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         code((|| {
             valid(out, 1)?;
             let mut path = [0u8; PATH_MAX];
-            let len = self.state(|s| s.fds.path(self.backend, fd, &mut path))?;
+            let file = self.state(|s| s.fds.pin(fd))?;
+            let result = self.backend.file_path(&file, &mut path);
+            { let _mask = self.backend.mask(); drop(file); }
+            let len = result?;
             if len >= PATH_MAX || path[..len].contains(&0) {
                 return Err(Error::Io);
             }
