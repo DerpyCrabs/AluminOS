@@ -49,7 +49,7 @@ def summarize(events,page,output,first,last):
                         if len(videos)>1:raise ValueError('fixture must contain one selected video frame')
                         video=next(iter(videos),None)
                         if video is not None and video not in timing:raise ValueError('missing decoded timing')
-                        row=dict(sequence=e['sequence'],scanout=e['operation'],hardware_ns=value,video=video,
+                        row=dict(sequence=e['sequence'],scanout=e['operation'],hardware_ns=value,retirement_observed_ns=e['guest_ns'],video=video,
                                  media_ns=timing[video][0] if video is not None else None)
                         if video is not None:
                             samples={images[i][2] for i in f['images'] if images[i][0]==page and video in images[i][1]}

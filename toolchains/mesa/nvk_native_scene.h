@@ -36,4 +36,5 @@ VkResult aluminos_nvk_scene_readback_output(struct aluminos_nvk_scene *, uint32_
 VkResult aluminos_nvk_scene_readback(struct aluminos_nvk_scene *, void *, size_t, size_t);
 /* Diagnostic process-wide physical pool, queried through the exclusive owner. */
 VkResult aluminos_nvk_scene_budget(struct aluminos_nvk_scene *, uint64_t *, uint64_t *);
+VkResult aluminos_nvk_scene_memory_usage(struct aluminos_nvk_scene *, uint64_t *, uint64_t *);
 #endif

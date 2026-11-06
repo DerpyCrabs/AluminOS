@@ -25,10 +25,15 @@ assert gpu_catalog['bytes']==len(gpu) and gpu_catalog['sha256']==hashlib.sha256(
 assert (gpu_catalog['width'],gpu_catalog['height'],gpu_catalog['fps'],gpu_catalog['frames'])==(1280,720,60,240)
 assert b'avc1' in gpu and b'mp4a' in gpu
 assert gpu_catalog['audio']['decoded_frames'] >= 48000 * 4
-for mode in ('serve_audio','serve_video','serve_browser'):
-    directory=output/mode;fixture.prepare(directory)
+for mode,private in [('serve_audio',False),('serve_video',False),('serve_browser',False),('serve_browser',True)]:
+    directory=output/(mode+('-private' if private else ''));fixture.prepare(directory)
     (directory/'native-motion.mp4').write_bytes(media)
     env=os.environ.copy();env.pop('ALUMINOS_DERP_ORIGIN',None)
+    env.pop('ALUMINOS_PRIVATE_OBSERVATION_VIDEO',None)
+    if private:env['ALUMINOS_PRIVATE_OBSERVATION_VIDEO']=str(root/'xtask/fixtures/native-motion.mp4')
+    stability_path=os.environ.get('ALUMINOS_TEST_STABILITY_MANIFEST')
+    if stability_path:env['ALUMINOS_VIDEO_STABILITY_MANIFEST']=stability_path
+    else:env.pop('ALUMINOS_VIDEO_STABILITY_MANIFEST',None)
     with (directory/'requests.log').open('wb') as log,(directory/'server.stderr.log').open('wb') as errors:
         child=subprocess.Popen([sys.executable,str(script),mode,str(directory)],stdout=log,stderr=errors,env=env)
         try:
@@ -48,10 +53,25 @@ for mode in ('serve_audio','serve_video','serve_browser'):
                 status,headers,page=get('/browser-video')
                 assert status==200 and b'/browser-video.mp4' in page and b'<video' in page
                 assert b'autoplay' not in page and b'setInterval' not in page
-                assert get('/browser-video.mp4')[2]==gpu
+                assert get('/browser-video.mp4')[2]==(media if private else gpu)
+                if private:
+                    status,_,part=get('/browser-video.mp4','bytes=7-63')
+                    assert status==206 and part==media[7:64]
+                status,_,page=get('/browser-audio-observation')
+                assert status==200 and (b' loop' in page)==(not private) and b'aluminos.audio-observe.' in page
+                if stability_path:
+                    from video_stability import load
+                    _,long_video=load(stability_path)
+                    assert get('/browser-video-stability')[0]==200
+                    assert b' loop' not in get('/browser-video-stability')[2]
+                    status,_,part=get('/browser-video-stability.mp4','bytes=7-63')
+                    assert status==206 and part==long_video[7:64]
+                    assert get('/browser-video-stability.mp4')[2]==long_video
+                else:assert get('/browser-video-stability.mp4')[0]==404
                 status,headers,body=get('/browser-video.mp4','bytes=7-63')
-                assert status==206 and body==gpu[7:64]
-                assert get('/browser-video.mp4',f'bytes={len(gpu)}-')[0]==416
+                expected=media if private else gpu
+                assert status==206 and body==expected[7:64]
+                assert get('/browser-video.mp4',f'bytes={len(expected)}-')[0]==416
                 continue
             assert get('/browser-video')[0]==404
             assert get('/browser-video.mp4')[0]==404

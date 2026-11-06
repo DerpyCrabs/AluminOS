@@ -1200,7 +1200,7 @@ def hold_browser_observation(directory, proc, fixture, qmp, motion=None, prepare
         'physical_visual_verified':False},indent=2))
 
 
-def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, browser_scroll=False, browser_video=False):
+def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, browser_scroll=False, browser_video=False, video_stability=None):
     import shutil
     directory.mkdir()
     shutil.copyfile('/usr/share/edk2/x64/OVMF_VARS.4m.fd', directory/'VARS.fd')
@@ -1275,7 +1275,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             if network:
                 fixture_log = (fixture_path/'server.stderr.log').open('w')
                 try:
-                    fixture = subprocess.Popen(['python3',str(fixture_script),'serve_browser' if browser else 'serve',str(fixture_path)], stdout=fixture_log,stderr=fixture_log)
+                    fixture_environment=dict(os.environ)
+                    if video_stability:fixture_environment['ALUMINOS_VIDEO_STABILITY_MANIFEST']=str(video_stability)
+                    fixture = subprocess.Popen(['python3',str(fixture_script),'serve_browser' if browser else 'serve',str(fixture_path)], stdout=fixture_log,stderr=fixture_log,env=fixture_environment)
                 finally:
                     fixture_log.close()
                 deadline = time.monotonic()+5
@@ -1387,7 +1389,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         layout=trace.layouts.current
                         if video_result is None and layout is not None and tuple(layout['windows'].get(drag.view,()))==tuple(drag.bounds):
                             drag_cutoff=layout['sequence']
-                            from browser_video import run as video_run
+                            from importlib import import_module
+                            video_run=import_module('browser_video_stability' if video_stability else 'browser_video').run
                             video_result=video_run(qmp,trace,drag.summary(),directory,deadline)
                         if video_result is not None and 'AluminOS: browser-native gpu-stop-qualification completed owner=alive' in (directory/'serial.log').read_text().splitlines():
                             break
@@ -1483,7 +1486,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         raise RuntimeError('Scroll qualification requires completed interaction and final GPU readback')
                     validate_scroll(events)
                 if browser_video:
-                    from browser_video import validate as validate_video, validate_hardware, validate_fullscreen
+                    from importlib import import_module
+                    module=import_module('browser_video_stability' if video_stability else 'browser_video')
+                    validate_video,validate_hardware,validate_fullscreen=module.validate,module.validate_hardware,module.validate_fullscreen
                     if video_result is None or not (directory/'browser-video-pixels.json').is_file():
                         raise RuntimeError('Video qualification requires completed playback and final GPU readback')
                     validate_video(events)
@@ -1495,6 +1500,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     scanouts=video_scanouts(events,video_result['page_id'],first['output'],first['sequence'],video_markers(events,'ended')[0]['sequence'])
                     (directory/'browser-video-scanouts.json').write_text(json.dumps(scanouts,indent=2))
                     (directory/'browser-video-hardware.json').write_text(json.dumps(validate_hardware(serial),indent=2))
+                    if video_stability:
+                        stability=module.measurements(scanouts,serial)
+                        (directory/'browser-video-stability.json').write_text(json.dumps(stability,indent=2))
+                        if not stability['verified']:raise ValueError('; '.join(stability['failures']))
                 interaction=inspect_drag([r for r in events if drag_cutoff is None or r["sequence"]<=drag_cutoff],drag.summary())
                 (directory/'window-drag-result.json').write_text(json.dumps(interaction,indent=2))
                 if browser_animation:
@@ -1506,7 +1515,11 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     (directory/'browser-animation.json').write_text(json.dumps(animation_result,indent=2))
                 if browser_observe:
                     outputs=[o["rectangle"] for o in observed_outputs["outputs"].values()] if gpu else None
-                    hold_browser_observation(directory,proc,fixture,qmp,prepare=lambda:prepare_observation_motion(qmp,trace,outputs,directory))
+                    if browser_observe=='audio':
+                        from browser_audio_observation import prepare
+                        observation_prepare=lambda:prepare(qmp,trace,directory)
+                    else:observation_prepare=lambda:prepare_observation_motion(qmp,trace,outputs,directory)
+                    hold_browser_observation(directory,proc,fixture,qmp,prepare=observation_prepare)
                 qmp.call('quit')
                 proc.wait(timeout=10)
                 if proc.returncode != 0:
@@ -1605,10 +1618,10 @@ def gpu_cycles_verified(outcomes,expected=2):
                                    and o.get('gpu_presentation_verified') is True for o in outcomes)
 
 
-def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, require_skia=False, browser_scroll=False, browser_video=False):
+def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, require_skia=False, browser_scroll=False, browser_video=False, video_stability=None):
     outcome = {'success': False, 'kind': 'nvidia-mesa-runtime' if native_probe == 'mesa' else 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
-        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe, browser_scroll, browser_video)
+        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe, browser_scroll, browser_video, video_stability)
         if require_skia:
             outcome['skia_vulkan_verified']=validate_skia_result((directory/'serial.log').read_text())
             outcome['gpu_video_sampling_verified']=validate_skia_video_result((directory/'serial.log').read_text())
@@ -1625,7 +1638,8 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
             outcome['gpu_browser_compositing_verified']=True
             outcome['browser_video_hardware_verified']=browser_video and (directory/'browser-video-hardware.json').is_file()
             outcome['browser_video_pixels_verified']=browser_video and (directory/'browser-video-pixels.json').is_file()
-            outcome['browser_video_close_verified']=browser_video and json.loads((directory/'browser-video-close.json').read_text()).get('verified') is True
+            outcome['browser_video_close_verified']=browser_video and not video_stability and json.loads((directory/'browser-video-close.json').read_text()).get('verified') is True
+            outcome['browser_video_stability_verified']=bool(video_stability) and (directory/'browser-video-stability.json').is_file()
             outcome['gpu_browser_scroll_verified']=browser_scroll and (directory/'browser-scroll-pixels.json').is_file()
             outcome['gpu_browser_windows_verified']=browser_windows and (directory/'window-lifecycle-result.json').is_file()
             outcome['gpu_browser_shutdown_verified']=validate_browser_gpu_stop((directory/'serial.log').read_text())
@@ -1648,9 +1662,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--seconds', type=int, default=15)
     p.add_argument('--cycles', type=int, choices=(1,2), help='explicit browser reset cycles; default 2, or 1 for observation')
-    p.add_argument('--browser-observe', action='store_true', help='hold the first qualified browser cycle until its observation-release file is created')
+    p.add_argument('--browser-observe', nargs='?', const='motion', choices=('motion','audio'), default=False, help='hold qualified browser for motion or HDMI/DP audio observation until explicitly released')
+    p.add_argument('--observation-video', type=Path, help='temporary user media for audio observation only; never a qualification fixture')
     p.add_argument('--browser-windows', action='store_true', help='resize, open an overlapping browser and close it through native chrome')
     p.add_argument('--browser-video', action='store_true', help='play real H264 and verify final GPU pixels; requires shutdown qualification image')
+    p.add_argument('--video-stability', type=Path, help='authenticated 180-second fixture manifest; requires browser-video and one cycle')
     p.add_argument('--browser-scroll', action='store_true', help='wheel through viewport-relative bands and verify final GPU pixels; requires shutdown qualification image')
     p.add_argument('--browser-animation', action='store_true', help='navigate to owned rAF workload and require browser publication during interaction')
     p.add_argument('--drag-seconds', type=int, help='continuous browser window interaction within each cycle')
@@ -1672,6 +1688,16 @@ def main():
     if opts.browser_animation and not opts.browser:p.error('browser-animation requires browser mode')
     if opts.browser_scroll and (not opts.browser or opts.browser_animation or opts.browser_windows or opts.browser_observe):p.error('browser-scroll requires exclusive browser qualification mode')
     if opts.browser_video and (not opts.browser or opts.browser_animation or opts.browser_windows or opts.browser_scroll or opts.browser_observe):p.error('browser-video requires exclusive browser qualification mode')
+    stability_manifest=None
+    os.environ.pop('ALUMINOS_PRIVATE_OBSERVATION_VIDEO',None)
+    if opts.observation_video:
+        if opts.browser_observe!='audio' or not opts.browser:p.error('observation-video requires audio observation')
+        if not opts.observation_video.is_file():p.error('observation video is missing')
+        os.environ['ALUMINOS_PRIVATE_OBSERVATION_VIDEO']=str(opts.observation_video.resolve())
+    if opts.video_stability:
+        if not opts.browser_video or cycles!=1 or opts.seconds<210:p.error('video-stability requires browser-video, one cycle and at least 210 seconds')
+        from video_stability import load
+        stability_manifest,_=load(opts.video_stability)
     if opts.drag_seconds is not None and (not opts.browser or not 1 <= opts.drag_seconds < opts.seconds):
         p.error('drag-seconds requires browser mode and must be positive and less than seconds')
     drag_seconds=(6 if opts.browser_observe else 30) if opts.drag_seconds is None else opts.drag_seconds
@@ -1703,8 +1729,10 @@ def main():
     out = root/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}'
     out.mkdir(parents=True)
     print(f'Invocation: {out}', flush=True)
+    if stability_manifest is not None:(out/'video-stability-manifest.json').write_text(json.dumps(stability_manifest,indent=2))
     (out/'requested-command.json').write_text(json.dumps({'action': 'vfio-setup' if opts.reserve else 'vfio',
         'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds, 'requested_cycles': cycles,
+        'video_stability':str(opts.video_stability) if opts.video_stability else None,
         'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_video':opts.browser_video, 'browser_scroll':opts.browser_scroll, 'browser_animation':opts.browser_animation, 'browser_windows':opts.browser_windows, 'browser_observe':opts.browser_observe, 'require_skia':opts.require_skia}))
     result = {'kind': 'nvidia-mesa-runtime' if opts.native_mesa else 'nvidia-browser-startup' if opts.browser else 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
               'gpu_rendering_tested': False, 'nak_compute_requested': opts.native_probe == 'compute', 'cycles': 0, 'passed': False}
@@ -1726,7 +1754,7 @@ def main():
             def checks():
                 for i in range(cycles):
                     directory = out/f'cycle-{i+1}'
-                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows, opts.browser_observe and i==0, require_skia=opts.require_skia, browser_scroll=opts.browser_scroll, browser_video=opts.browser_video)
+                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows, opts.browser_observe if i==0 else False, require_skia=opts.require_skia, browser_scroll=opts.browser_scroll, browser_video=opts.browser_video, video_stability=opts.video_stability)
                     result['cycles'] += 1
             checks()
             result['gpu_rendering_tested'] = gpu_cycles_verified([json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(cycles)],expected=cycles)

@@ -59,6 +59,20 @@ VkResult aluminos_nvk_scene_budget(struct aluminos_nvk_scene *s, uint64_t *total
    return aluminos_nvk_owner_callbacks()->sysmem_budget(s->owner, total, available);
 }
 
+VkResult aluminos_nvk_scene_memory_usage(struct aluminos_nvk_scene *s, uint64_t *sysmem, uint64_t *vram)
+{
+   uint64_t total, available;
+   VkResult result = aluminos_nvk_owner_callbacks()->sysmem_budget(s->owner, &total, &available);
+   if (result != VK_SUCCESS) return result;
+   if (available > total) return VK_ERROR_UNKNOWN;
+   *sysmem = total - available;
+   result = aluminos_nvk_owner_callbacks()->memory_budget(s->owner, &total, &available);
+   if (result != VK_SUCCESS) return result;
+   if (available > total) return VK_ERROR_UNKNOWN;
+   *vram = total - available;
+   return VK_SUCCESS;
+}
+
 static void destroy_surface(struct aluminos_nvk_scene *s, struct aluminos_nvk_surface *p)
 {
    if (p->external_release) {

@@ -958,19 +958,23 @@ pub unsafe fn run(
 }
 
 #[cfg(feature="test-browser-google")]
+static LIVE_MAPPINGS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature="test-browser-google")]
+static MAPPED_PAGES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature="test-browser-google")]
+pub(crate) fn mapped_memory_bytes()->u64 {MAPPED_PAGES.load(Ordering::Relaxed)*4096}
+#[cfg(feature="test-browser-google")]
 pub(crate) fn mapping_metric(pages: u64, action: &str) {
-    static LIVE: AtomicU64 = AtomicU64::new(0);
-    static PAGES: AtomicU64 = AtomicU64::new(0);
     static MAPS: AtomicU64 = AtomicU64::new(0);
     match action {
-        "map" => {LIVE.fetch_add(1,Ordering::Relaxed);PAGES.fetch_add(pages,Ordering::Relaxed);},
-        "unmap" => {LIVE.fetch_sub(1,Ordering::Relaxed);PAGES.fetch_sub(pages,Ordering::Relaxed);},
+        "map" => {LIVE_MAPPINGS.fetch_add(1,Ordering::Relaxed);MAPPED_PAGES.fetch_add(pages,Ordering::Relaxed);},
+        "unmap" => {LIVE_MAPPINGS.fetch_sub(1,Ordering::Relaxed);MAPPED_PAGES.fetch_sub(pages,Ordering::Relaxed);},
         _ => (),
     }
     let count=if action=="map" {MAPS.fetch_add(1,Ordering::Relaxed)+1} else {MAPS.load(Ordering::Relaxed)};
     if action=="failed" || (crate::browser_diagnostics::verbose_diagnostics() && !cfg!(feature="test-mapping-benchmark") && action=="map" && count%64==0) {
         native_failure(format_args!("owned-mapping action={action} requested-pages={pages} live={} pages={} maps={count}",
-            LIVE.load(Ordering::Relaxed),PAGES.load(Ordering::Relaxed)));
+            LIVE_MAPPINGS.load(Ordering::Relaxed),MAPPED_PAGES.load(Ordering::Relaxed)));
     }
 }
 

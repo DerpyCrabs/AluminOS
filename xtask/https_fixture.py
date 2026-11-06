@@ -151,6 +151,28 @@ document.getElementById('play').onclick=()=>media.play().catch(()=>mark('error')
 </script>'''
 
 
+def browser_audio_observation_page():
+    page=browser_video_close_page().replace(b'Close playing video',b'A2000 HDMI/DP audio').replace(b'Play before close',b'Play audio/video').replace(b'aluminos.video-close.',b'aluminos.audio-observe.')
+    if os.environ.get('ALUMINOS_PRIVATE_OBSERVATION_VIDEO'):
+        return page.replace(b'width:320px;height:180px',b'width:960px;height:540px')
+    return page.replace(b'preload="auto"',b'preload="auto" loop')
+
+
+def browser_video_stability_page():
+    return b'''<!doctype html><meta charset="utf-8"><title>Continuous GPU video</title>
+<style>body{margin:0;background:#18232d}button{position:absolute;left:24px;top:16px;width:160px;height:48px}video{position:absolute;left:24px;top:80px;width:320px;height:180px}video:fullscreen{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:black}</style>
+<button id="play">Play 180 seconds</button><video id="media" preload="auto" src="/browser-video-stability.mp4"></video>
+<script>
+const media=document.getElementById('media'),marked=new Set();
+function mark(n){if(!marked.has(n)){marked.add(n);performance.mark('aluminos.video.'+n)}}
+media.onloadeddata=()=>mark('ready');media.onplaying=()=>mark('playing');
+media.ontimeupdate=()=>{if(media.currentTime>=1)mark('progress')};
+media.onended=()=>mark('ended');media.onerror=()=>mark('error');
+document.onfullscreenchange=()=>mark(document.fullscreenElement===media?'fullscreen-entered':'fullscreen-exited');
+document.getElementById('play').onclick=async()=>{try{await media.requestFullscreen();await media.play()}catch(e){mark('error')}};
+</script>'''
+
+
 def browser_video_page():
     """Real H264/AAC playback, with milestones from media events only."""
     return b'''<!doctype html><meta charset="utf-8"><title>GPU video</title>
@@ -372,6 +394,10 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
     proxy_enabled = app_server is not None or os.environ.get('ALUMINOS_DERP_ORIGIN') is not None
     class ShortRequestBody(Exception):
         pass
+    stability=None
+    if os.environ.get('ALUMINOS_VIDEO_STABILITY_MANIFEST'):
+        from video_stability import load
+        stability=load(os.environ['ALUMINOS_VIDEO_STABILITY_MANIFEST'])
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def log_message(self, *args):
@@ -481,17 +507,24 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             # Keep only its finite controlled pages here; the desktop-client
             # gateway and every other app request retain ordinary proxy routing.
             controlled_shell = shell_input and self.path in (
-                '/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/shell-navigation/pending', '/browser-progress', '/browser-scroll', '/browser-video', '/browser-video-close', '/browser-video.mp4')
+                '/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/shell-navigation/pending', '/browser-progress', '/browser-scroll', '/browser-video', '/browser-video-close', '/browser-video.mp4', '/browser-video-stability', '/browser-video-stability.mp4', '/browser-audio-observation')
             if not controlled_shell and self.derp_proxy(): return
-            browser_video = self.path in ('/browser-video', '/browser-video-close', '/browser-video.mp4')
+            browser_video = self.path in ('/browser-video', '/browser-video-close', '/browser-video.mp4', '/browser-video-stability', '/browser-video-stability.mp4', '/browser-audio-observation')
             if browser_video or self.path=='/native-motion.mp4' or (video and self.path=='/native-audio'):
                 if not (shell_input if browser_video else video):self.send_error(404);return
                 if self.headers.get_all('Host')!=['aluminos.test']:self.send_error(400);return
-                media=self.path in ('/native-motion.mp4', '/browser-video.mp4')
+                media=self.path in ('/native-motion.mp4', '/browser-video.mp4', '/browser-video-stability.mp4')
                 if browser_video:
-                    payload=(Path(__file__).parent/'fixtures/native-video-av720p60.mp4').read_bytes() if media else (browser_video_close_page() if self.path=='/browser-video-close' else browser_video_page())
-                    if media and hashlib.sha256(payload).hexdigest()!='cdfe256c649c40709fdc30bf6af208b7494beddab5e9774aaadef27227e7bffd':
-                        raise ValueError('browser video fixture identity mismatch')
+                    if self.path.startswith('/browser-video-stability'):
+                        if stability is None:self.send_error(404);return
+                        payload=stability[1] if media else browser_video_stability_page()
+                    elif self.path=='/browser-audio-observation':payload=browser_audio_observation_page()
+                    elif media:
+                        private=os.environ.get('ALUMINOS_PRIVATE_OBSERVATION_VIDEO')
+                        payload=Path(private).read_bytes() if private else (Path(__file__).parent/'fixtures/native-video-av720p60.mp4').read_bytes()
+                        if not private and hashlib.sha256(payload).hexdigest()!='cdfe256c649c40709fdc30bf6af208b7494beddab5e9774aaadef27227e7bffd':
+                            raise ValueError('browser video fixture identity mismatch')
+                    else:payload=browser_video_close_page() if self.path=='/browser-video-close' else browser_video_page()
                 else:
                     payload=(directory/'native-motion.mp4').read_bytes() if media else native_video_page()
                 code=200;start=0;end=len(payload)-1

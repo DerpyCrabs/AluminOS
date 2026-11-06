@@ -428,6 +428,13 @@ impl OwnedRenderer {
     pub(crate) fn collect_gpu_images(&mut self)->Result<usize,i32> {
         self.renderer.as_mut().ok_or(-13)?.collect_gpu_images()
     }
+    pub(crate) fn allocated_memory_bytes(&self)->Result<(u64,u64),i32> {
+        unsafe extern "C" {fn aluminos_nvk_scene_memory_usage(scene:*mut c_void,sysmem:*mut u64,vram:*mut u64)->i32;}
+        let mut sysmem=0;let mut vram=0;
+        // SAFETY: the owned scene remains live; both counters are call-local.
+        check(unsafe {aluminos_nvk_scene_memory_usage(self.renderer.as_ref().ok_or(-13)?.native.as_ptr(),&mut sysmem,&mut vram)})?;
+        Ok((sysmem,vram))
+    }
     /// SAFETY: the caller supplies writable storage for aluminos_skia_context;
     /// all uses of its borrowed handles end before this renderer is destroyed.
     pub(crate) unsafe fn skia_context(&mut self,out:*mut c_void)->Result<(),i32> {
