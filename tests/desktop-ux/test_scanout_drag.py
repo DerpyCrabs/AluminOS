@@ -36,6 +36,17 @@ class DragTests(unittest.TestCase):
         for row in gpu_events:
             if row['kind']=='scanout-begun':row['kind']='gpu-presented'
         self.assertEqual(inspect(gpu_events,summary),result)
+        secondary=[]
+        for row in gpu_events:
+            if row['kind']=='gpu-presented':
+                row=dict(row,view=1)
+                secondary.extend([row,dict(row,kind='layout-presented')])
+            else:secondary.append(row)
+        for i,row in enumerate(secondary):row['sequence']=i+1
+        self.assertEqual(inspect(secondary,summary)['presented_geometry_changes'],2)
+        broken=[dict(r) for r in secondary];broken[1]['operation']=999
+        with self.assertRaisesRegex(ValueError,'matching output'):inspect(broken,summary)
+
         mixed=[]
         for row in gpu_events:
             if row['kind']=='gpu-presented':mixed.append(dict(row,kind='scanout-begun'))

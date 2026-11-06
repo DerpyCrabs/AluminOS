@@ -135,3 +135,5 @@ mod nvidia_gpu_va;
 mod nvidia_gpu_vram_tests;
 #[cfg(test)]
 mod gpu_output_poll_tests;
+#[cfg(test)]
+mod gpu_presentations_tests;

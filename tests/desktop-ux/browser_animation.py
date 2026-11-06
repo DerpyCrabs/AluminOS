@@ -84,7 +84,7 @@ def summarize(events,interaction,output_index=None):
     result=dict(page_id=page_id,raf_callbacks=len(raf),browser_publications=len(shown),
                 raf_interval_ns=distribution([b['guest_ns']-a['guest_ns'] for a,b in zip(raf,raf[1:])]),
                 publication_interval_ns=distribution([b['guest_ns']-a['guest_ns'] for a,b in zip(shown,shown[1:])]),
-                scope='Real rAF and browser publications; publication acknowledgements may batch on the primary output. GPU-ready intervals describe imported page images; selected-output intervals describe observed display retirement, not physical-monitor or sustained-FPS acceptance.')
+                scope='Real rAF and browser publications; publication acknowledgements may batch while affected outputs retire. GPU-ready intervals describe imported page images; selected-output intervals describe observed display retirement, not physical-monitor or sustained-FPS acceptance.')
     if output_index is not None:
         ready=[r for r in rows if r['kind']=='gpu-paint-ready' and r['view']==page_id]
         if len(ready)<2:raise ValueError('missing GPU images for the animation page')

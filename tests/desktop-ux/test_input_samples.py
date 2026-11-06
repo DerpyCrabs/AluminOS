@@ -89,4 +89,30 @@ class InputSamples(unittest.TestCase):
         result=summarize(rows)
         self.assertFalse(result['incomplete']);self.assertFalse(result['frames'])
         self.assertEqual(result['producer_only_presentations'],1)
+    def test_receipts_wait_for_both_outputs_and_allow_secondary_only(self):
+        rows=self.rows();rows[3]['kind']='gpu-capture-start';rows[4]['kind']='gpu-presented'
+        rows[3]['view']=1;rows[4]['view']=1
+        def marker(kind,view,detail):return dict(sequence=0,kind=kind,guest_ns=160,operation=100,detail=detail,view=view)
+        rows[-1:-1]=[marker('input-output-count',0,1),marker('input-output',1,7)]
+        for i,r in enumerate(rows):r['sequence']=i+1
+        self.assertEqual(summarize(rows)['frames'][0]['outputs'],[dict(output=1,frame=7)])
+        dual=[dict(r) for r in rows]
+        dual[5]['detail']=2
+        dual.insert(4,dict(dual[3],view=0,operation=2,guest_ns=140))
+        dual.insert(6,dict(dual[5],view=0,operation=2,guest_ns=155))
+        dual.insert(-1,marker('input-output',0,2))
+        for i,r in enumerate(dual):r['sequence']=i+1
+        result=summarize(dual)
+        self.assertFalse(result['incomplete']);self.assertEqual(result['frames'][0]['poll_to_observed_scanout_ns'],55)
+        for bad_kind in ['missing-peer','duplicate-output','wrong-frame','early-ack']:
+            bad=[dict(r) for r in dual]
+            if bad_kind=='missing-peer':bad=[r for r in bad if not (r['kind']=='gpu-presented' and r['view']==0)]
+            elif bad_kind=='duplicate-output':bad[-2]['view']=1
+            elif bad_kind=='wrong-frame':bad[-2]['detail']=3
+            else:bad[-2]['guest_ns']=145
+            for i,r in enumerate(bad):r['sequence']=i+1
+            if bad_kind=='early-ack':self.assertTrue(summarize(bad)['incomplete'])
+            else:
+                with self.assertRaises(ValueError):summarize(bad)
+
 if __name__=='__main__':unittest.main()

@@ -33,23 +33,43 @@ def summarize(events):
             # to it; the earlier completion still contributes to route latency.
             routed=phases['input-routed']
             presentation_rows=[r for r in rows if r['sequence']>routed['sequence']]
-            presentations=[r for r in presentation_rows if r['kind']==shown_kind and (not gpu or r['view']==0)]
-            # GPU input can be routed while an older frame is still in flight.
-            # New acknowledgements name the immutable snapshot that included
-            # this input, including several transactions coalesced in one frame.
-            frame=row['view'] if gpu else 0
-            if frame:
-                presentations=[r for r in presentations if r['operation']==frame]
-                if not presentations:raise ValueError('missing acknowledged input frame')
-            if not presentations:unpresented+=1;continue
-            if len(presentations)!=1:raise ValueError('ambiguous input presentation')
-            shown=presentations[0];routed=phases['input-routed']
-            if routed['detail']!=row['detail']:raise ValueError('inconsistent input redraw')
-            stages=[r for r in presentation_rows if r['kind']==stage_kind and (not gpu or r['view']==0)]
-            if frame:stages=[r for r in stages if r['operation']==frame]
-            if len(stages)!=1:raise ValueError('ambiguous input staging')
-            staged=stages[0]
-            if staged['operation']!=shown['operation']:raise ValueError('mixed input presentation frames')
+            counts=[r for r in rows if r['kind']=='input-output-count' and r['operation']==key]
+            targets=[r for r in rows if r['kind']=='input-output' and r['operation']==key]
+            if targets and not counts:raise ValueError('missing input output count')
+            if counts:
+                if not gpu or len(counts)!=1 or counts[0]['detail']!=len(targets) or len({r['view'] for r in targets})!=len(targets):
+                    raise ValueError('invalid input output receipts')
+                if not targets:unpresented+=1;continue
+                pairs=[]
+                for target in targets:
+                    shown_rows=[r for r in presentation_rows if r['kind']==shown_kind and r['view']==target['view'] and r['operation']==target['detail']]
+                    stages=[r for r in presentation_rows if r['kind']==stage_kind and r['view']==target['view'] and r['operation']==target['detail']]
+                    if len(shown_rows)!=1 or len(stages)!=1:raise ValueError('missing or ambiguous input output presentation')
+                    staged_one,shown_one=stages[0],shown_rows[0]
+                    if not routed['guest_ns']<=staged_one['guest_ns']<=shown_one['guest_ns']<=counts[0]['guest_ns']<=target['guest_ns']<=row['guest_ns']:
+                        raise ValueError('input output receipt order')
+                    pairs.append((staged_one,shown_one))
+                staged=min((p[0] for p in pairs),key=lambda r:r['guest_ns'])
+                shown=max((p[1] for p in pairs),key=lambda r:r['guest_ns'])
+                if routed['detail']!=row['detail']:raise ValueError('inconsistent input redraw')
+            else:
+                presentations=[r for r in presentation_rows if r['kind']==shown_kind and (not gpu or r['view']==0)]
+                # GPU input can be routed while an older frame is still in flight.
+                # New acknowledgements name the immutable snapshot that included
+                # this input, including several transactions coalesced in one frame.
+                frame=row['view'] if gpu else 0
+                if frame:
+                    presentations=[r for r in presentations if r['operation']==frame]
+                    if not presentations:raise ValueError('missing acknowledged input frame')
+                if not presentations:unpresented+=1;continue
+                if len(presentations)!=1:raise ValueError('ambiguous input presentation')
+                shown=presentations[0];routed=phases['input-routed']
+                if routed['detail']!=row['detail']:raise ValueError('inconsistent input redraw')
+                stages=[r for r in presentation_rows if r['kind']==stage_kind and (not gpu or r['view']==0)]
+                if frame:stages=[r for r in stages if r['operation']==frame]
+                if len(stages)!=1:raise ValueError('ambiguous input staging')
+                staged=stages[0]
+                if staged['operation']!=shown['operation']:raise ValueError('mixed input presentation frames')
             if not row['detail']:
                 # A producer may share the tick with input that changed no
                 # pixels. Require its completed acknowledgement, then exclude
@@ -67,8 +87,11 @@ def summarize(events):
                                publish_ns=shown['guest_ns']-rendered['guest_ns'],
                                poll_to_observed_scanout_ns=shown['guest_ns']-key,
                                service_ns=row['guest_ns']-key))
+            if counts:
+                frames[-1]['output']=shown['view']
+                frames[-1]['outputs']=[dict(output=r['view'],frame=r['detail']) for r in targets]
     incomplete.extend({'input_ns':key,'reason':'unfinished input transaction'} for key in pending)
-    return dict(scope='Primary-output seat input poll to observed scanout, including queued routing; excludes deferred DOM handling, host/device arrival and physical panel latency.',
+    return dict(scope='Seat input poll to retirement of all explicitly affected outputs (older traces cover only the primary output); includes routing, excludes deferred DOM handling, host/device arrival and physical panel latency.',
                 distributions={k:distribution([r[k] for r in frames]) for k in
                                ['route_ns','render_ns','prepare_ns','publish_ns','poll_to_observed_scanout_ns','service_ns']},
                 frames=frames,unpresented=unpresented,producer_only_presentations=producer_only,incomplete=incomplete)

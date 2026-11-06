@@ -1,6 +1,9 @@
 //! Owner-side HTTP admission/delivery and retained desktop state. Only BrowserOwner enters it,
 //! under its real Host mask; no foreign callback or scheduler yield occurs here.
 use crate::{browser_owner::BrowserOwner, net_device::NativeNet};
+#[cfg(feature="test-browser-mesa")]
+#[path="gpu_presentations.rs"]
+mod gpu_presentations;
 use alloc::{boxed::Box, collections::VecDeque, string::String, vec::Vec};
 pub use aluminos_browser_services::Callbacks;
 use aluminos_browser_services::{Completion, IdMap};
@@ -102,9 +105,12 @@ pub(crate) struct State {
     #[cfg(feature="test-browser-mesa")] gpu_dirty:bool,
     #[cfg(feature="test-browser-mesa")] gpu_frame:Vec<u64>,
     #[cfg(feature="test-browser-mesa")] gpu_verification_requested:bool,
-    #[cfg(feature="test-browser-mesa")] gpu_pending:Vec<Option<(OutputLayout,FrameSignals)>>,
+    #[cfg(feature="test-browser-mesa")] gpu_pending:Vec<Option<(OutputLayout,u64)>>,
     #[cfg(feature="test-browser-mesa")] gpu_needed:Vec<bool>,
     #[cfg(feature="test-browser-mesa")] gpu_next:usize,
+    #[cfg(feature="test-browser-mesa")] gpu_revision:u64,
+    #[cfg(feature="test-browser-mesa")] gpu_observed_revision:u64,
+    #[cfg(feature="test-browser-mesa")] gpu_receipts:gpu_presentations::Queue<FrameSignals>,
     #[cfg(feature="test-browser-mesa")] gpu_signals:FrameSignals,
     output_valid: bool,
     logical_output:aluminos_display::DisplayInfo,
@@ -122,6 +128,14 @@ pub(crate) struct FrameSignals {
     pub inputs:Vec<(u64,bool)>,
 }
 impl FrameSignals {
+    #[cfg(feature="test-browser-mesa")]
+    fn complete_outputs(self,ns:u64,outputs:&[(usize,u64)]) {
+        for &(start,_) in &self.inputs {
+            crate::ux_trace::record(ns,57,0,start,outputs.len() as u64);
+            for &(output,frame) in outputs {crate::ux_trace::record(ns,56,output as u64,start,frame);}
+        }
+        self.complete(ns);
+    }
     fn complete(self,ns:u64) {self.complete_frame(ns,0);}
     fn complete_frame(self,ns:u64,frame:u64) {
         for (view,revision) in self.publications {
@@ -241,6 +255,9 @@ impl State {
             #[cfg(feature="test-browser-mesa")] gpu_pending:(0..output_count).map(|_|None).collect(),
             #[cfg(feature="test-browser-mesa")] gpu_needed:alloc::vec![true;output_count],
             #[cfg(feature="test-browser-mesa")] gpu_next:0,
+            #[cfg(feature="test-browser-mesa")] gpu_revision:0,
+            #[cfg(feature="test-browser-mesa")] gpu_observed_revision:0,
+            #[cfg(feature="test-browser-mesa")] gpu_receipts:gpu_presentations::Queue::new(output_count),
             #[cfg(feature="test-browser-mesa")] gpu_signals:FrameSignals {publications:Vec::new(),inputs:Vec::new()},
             output_valid: false,logical_output,output_suspended:false,
             output_damage: Vec::new(),
@@ -1008,11 +1025,25 @@ impl State {
     #[cfg(feature="test-browser-mesa")]
     pub(crate) fn capture_gpu_frame(&mut self,host:&crate::acpi_host::BootstrapHost)->Result<Option<(usize,aluminos_scene::composition::Composition,Option<Frame>,u64)>,()> {
         if self.output_suspended {return Ok(None);}
-        if self.gpu_dirty {self.gpu_needed.fill(true);self.gpu_dirty=false;}
+        if self.gpu_dirty {
+            self.refresh_preedit_scene()?;
+            let (_,damage)=self.desktop.compose_pending::<_,aluminos_scene::Error>(|_,_|Ok(())).map_err(|_|())?;
+            let mut outputs=Vec::new();
+            for index in 0..self.gpu_needed.len() {
+                if self.desktop.output_layout().damaged(index,&damage) {
+                    self.gpu_needed[index]=true;
+                    outputs.push((index,self.gpu_frame[index].checked_add(1).ok_or(())?));
+                }
+            }
+            self.gpu_revision=self.gpu_revision.checked_add(1).ok_or(())?;
+            let signals=core::mem::replace(&mut self.gpu_signals,FrameSignals {publications:Vec::new(),inputs:Vec::new()});
+            if !signals.publications.is_empty() || !signals.inputs.is_empty() {self.gpu_receipts.push(outputs,signals)?;}
+            self.gpu_dirty=false;
+            self.complete_gpu_receipts(host.now_ns());
+        }
         let count=self.gpu_pending.len();
         let Some(index)=(0..count).map(|n|(self.gpu_next+n)%count).find(|&i|self.gpu_needed[i]&&self.gpu_pending[i].is_none()) else{return Ok(None);};
         let viewport=self.desktop.output_layout().outputs()[index];
-        self.refresh_preedit_scene()?;
         let verify=index==0 && self.shell_presented_frame!=0 && !self.gpu_verification_requested && !cfg!(feature="test-browser-skia");
         self.gpu_frame[index]=self.gpu_frame[index].checked_add(1).ok_or(())?;
         // State is already masked: publish the start before doing any work,
@@ -1028,17 +1059,22 @@ impl State {
             scene.capture_viewport(viewport)
         }).map_err(|_|())?;
         self.gpu_verification_requested|=expected.is_some();
-        // Existing publication/input tracing describes the primary output.
-        // Each physical output has its own GPU submission/retirement records.
-        let signals=if index==0 {core::mem::replace(&mut self.gpu_signals,FrameSignals {publications:Vec::new(),inputs:Vec::new()})}
-            else {FrameSignals{publications:Vec::new(),inputs:Vec::new()}};
-        self.gpu_pending[index]=Some((self.output_layout(),signals));self.gpu_needed[index]=false;self.gpu_next=(index+1)%count;
+        self.gpu_pending[index]=Some((self.output_layout(),self.gpu_revision));self.gpu_needed[index]=false;self.gpu_next=(index+1)%count;
         Ok(Some((index,frame,expected,self.gpu_frame[index])))
     }
     #[cfg(feature="test-browser-mesa")]
     pub(crate) fn complete_gpu_frame(&mut self,index:usize,ns:u64)->Result<(),()> {
-        let (layout,signals)=self.gpu_pending.get_mut(index).ok_or(())?.take().ok_or(())?;
-        if index==0 {self.observe_output_layout(ns,layout);signals.complete_frame(ns,self.gpu_frame[index]);}Ok(())
+        let (layout,revision)=self.gpu_pending.get_mut(index).ok_or(())?.take().ok_or(())?;
+        if revision>=self.gpu_observed_revision {
+            crate::ux_trace::record(ns,58,index as u64,self.gpu_frame[index],revision);
+            self.observe_output_layout(ns,layout);self.gpu_observed_revision=revision;
+        }
+        self.gpu_receipts.complete(index,self.gpu_frame[index])?;
+        self.complete_gpu_receipts(ns);Ok(())
+    }
+    #[cfg(feature="test-browser-mesa")]
+    fn complete_gpu_receipts(&mut self,ns:u64) {
+        while let Some(receipt)=self.gpu_receipts.take_ready() {receipt.value.complete_outputs(ns,&receipt.outputs);}
     }
     #[cfg(feature="test-browser-shell")]
     fn output_layout(&self)->OutputLayout {

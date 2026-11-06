@@ -54,9 +54,15 @@ def inspect(events,drag):
     from scanout_samples import distribution
     shown_kind='gpu-presented' if any(r['kind']=='gpu-presented' for r in events) else 'scanout-begun'
     layouts=Layouts();observed=[];last_sequence=0;present=None
+    explicit=any(r['kind']=='layout-presented' for r in events);completed={}
     initial=tuple(drag['bounds']);view=drag['view']
     for row in events:
-        if row['kind']==shown_kind and row['view']==0:present=row
+        if row['kind']==shown_kind:
+            completed[(row['view'],row['operation'])]=row
+            if not explicit and row['view']==0:present=row
+        if row['kind']=='layout-presented':
+            present=completed.get((row['view'],row['operation']))
+            if present is None:raise ValueError('layout lacks matching output retirement')
         layouts.observe(row);layout=layouts.current
         if layout is None or layout['sequence']==last_sequence:continue
         last_sequence=layout['sequence']
@@ -73,7 +79,8 @@ def inspect(events,drag):
     active=[r for r in events if first<=r['guest_ns']<=last]
     if any(b['sequence']!=a['sequence']+1 for a,b in zip(active,active[1:])):
         raise ValueError('incomplete trace during window motion')
-    shown=[r for r in active if r['kind']==shown_kind and r['view']==0]
+    outputs={r['view'] for _,r in observed} if explicit else {0}
+    shown=[r for r in active if r['kind']==shown_kind and r['view'] in outputs]
     return {'presented_geometry_changes':len(moved),'active_presentations':len(shown),
             'active_guest_ns':last-first,'final_bounds':observed[-1][0],
             'active_sequences_complete':True,

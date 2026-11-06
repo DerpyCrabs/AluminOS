@@ -45,3 +45,20 @@ fn windows_choose_visible_monitor_and_new_windows_follow_focus() {
     let offset=fit_on_output(Rect{x:4100,y:1500,width:800,height:600},Rect{x:1920,y:200,width:2560,height:1400}).unwrap();
     assert_eq!(offset,Rect{x:3680,y:1000,width:800,height:600});
 }
+
+#[test]
+fn damage_marks_only_intersecting_outputs_and_both_sides_of_a_move() {
+    use aluminos_desktop::outputs::Layout;
+    use aluminos_scene::Rect;
+    let r=|x,y,width,height|Rect{x,y,width,height};
+    let layout=Layout::new(&[r(0,0,100,100),r(100,0,80,60)]).unwrap();
+    for (damage,expected) in [
+        (vec![r(120,10,10,10)],[false,true]),
+        (vec![r(90,10,10,10)],[true,false]),
+        (vec![r(90,10,20,10)],[true,true]),
+        (vec![r(90,10,10,10),r(120,10,10,10)],[true,true]),
+        (vec![r(120,70,10,10)],[false,false]),
+        (vec![r(90,10,0,10)],[false,false]),
+        (vec![r(i32::MAX,0,u32::MAX,1)],[false,false]),
+    ] {assert_eq!([layout.damaged(0,&damage),layout.damaged(1,&damage)],expected);}
+}

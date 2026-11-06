@@ -178,6 +178,23 @@ compiler receipts and package hashes belong under ignored `target/`.
 
 ## Display scheduling qualification
 
+Desktop damage is intersected with each output before scheduling composition.
+Input/publication receipts name every affected output and its required frame;
+acknowledgement waits for those frames, without blocking independent submissions.
+Completed layout snapshots identify their actual output, and an older peer
+snapshot cannot replace a newer observed desktop revision. No-visible-damage
+transactions need no invented scanout.
+
+`mind/run.WOzrFlO4` passed both animation/shutdown cycles with this scheduling:
+1195/1039 presentations and 1180/1185 new page images over approximately ten
+seconds. This remains variable and does not establish 120 distinct frames/s.
+Saved-trace validation matched 1205/1204 input transactions with zero incomplete
+transactions. Most moving-window input receipts targeted only output 1; shell
+GPU publications still updated both displays almost every frame, which remains
+an optimization target. The primary final readback retained a readable page
+and intact chrome. Geometry, cross-output receipts and trace attribution have
+executable regression coverage in desktop outputs, GPU presentations and UX tests.
+
 The production entry forwards discovered display geometry and refresh rate to
 the frontend owner. A window selects the output containing its largest visible
 area; equal overlap retains its current output. Layout revisions are coalesced
@@ -217,7 +234,7 @@ The engine selected 120000 millihertz. Median rAF intervals were about 8.33 ms,
 GPU page-image readiness 8.48/8.52 ms and output retirement 8.39/8.37 ms.
 Observed output throughput was approximately 115 compositions per second;
 long gaps remained, so sustained 120 FPS is unproven. Publication acknowledgements
-can batch on the primary output and must not be used as second-output cadence.
+can batch across affected outputs and must not be used as second-output cadence.
 The refined analysis of the retained traces is in ignored
 `target/ladybird-upgrade/gpu-progress-revalidated.json`.
 
@@ -241,7 +258,8 @@ startup-readback failure remains archived in `mind/run.m3g7RwsW`.
 GPU input admission no longer waits for every output to be idle simultaneously.
 Submitted scenes retain immutable images; each output still gates reuse of its
 own presentation slot. Coalesced input transactions retain individual completion
-records naming their actual primary-output frame. `mind/run.EWqVFyhw` passed
+records naming their affected output frames. The earlier primary-only
+qualification `mind/run.EWqVFyhw` passed
 two animation/drag cycles and ordered GPU shutdown with no incomplete input
 transactions. Routing p99 was below 1.71 ms in both cycles; this excludes device
 arrival, DOM dispatch and panel latency. The selected-output intervals still

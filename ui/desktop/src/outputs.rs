@@ -19,6 +19,15 @@ impl Layout {
         Ok(Self{outputs:owned,width,height})
     }
     pub fn outputs(&self)->&[Rect] {&self.outputs}
+    /// Half-open desktop-space damage: touching an edge does not dirty its peer.
+    pub fn damaged(&self,index:usize,damage:&[Rect])->bool {
+        let Some(output)=self.outputs.get(index) else {return false;};
+        damage.iter().any(|r|r.width!=0 && r.height!=0
+            && i64::from(r.x)<i64::from(output.x)+i64::from(output.width)
+            && i64::from(output.x)<i64::from(r.x)+i64::from(r.width)
+            && i64::from(r.y)<i64::from(output.y)+i64::from(output.height)
+            && i64::from(output.y)<i64::from(r.y)+i64::from(r.height))
+    }
     pub fn extent(&self)->(u32,u32) {(self.width,self.height)}
     /// Prefer the largest visible portion, with stable ordering at a boundary.
     pub fn for_rect(&self,bounds:Rect)->usize {
