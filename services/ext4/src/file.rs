@@ -379,3 +379,7 @@ pub use overwrite::Overwrite;
 #[path="append.rs"]
 mod append;
 pub use append::Append;
+
+#[path="rename.rs"]
+mod rename;
+pub use rename::Rename;

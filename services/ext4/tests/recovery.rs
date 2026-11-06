@@ -1159,3 +1159,65 @@ fn directory_handles_sync_without_exposing_metadata_as_regular_file_bytes() {
     for _ in 0..10000 {match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break;},_=>panic!("non-directory ancestor accepted")}}
     assert!(rejected);session.close(file).unwrap();assert!(session.release().is_ok());
 }
+
+fn directory_name(stable:BTreeMap<u64,Vec<u8>>,name:&[u8])->Result<u32,Error> {
+    let mut lookup=aluminos_ext4::InspectDirectory::start(fresh_stable(stable),2,name)?;
+    for _ in 0..10000 {if let Some(number)=lookup.poll()?{return Ok(number);}}
+    panic!("lookup timeout")
+}
+#[test]
+fn rename_journals_namespace_and_inodes_atomically_across_power_cuts() {
+    let (disk,state)=setup();let disk=clean_disk(disk);let old=state.borrow().stable.clone();
+    let expected=read_contents(fresh_stable(old.clone()));
+    let source=std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap();
+    let before=std::process::Command::new("debugfs").args(["-R","stat /extent-probe"]).arg(&source).output().unwrap();
+    let mut rename=aluminos_ext4::Rename::start(disk,2,b"extent-probe",b"renamed-file",123456789,1234).unwrap();
+    let mut cuts=Vec::new();let mut committed=None;
+    for _ in 0..10000 {
+        let done=rename.poll().unwrap();let ack=done.is_some();
+        cuts.push((state.borrow().stable.clone(),ack));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,ack));
+        if ack{committed=done;break;}
+    }
+    let mut write=committed.unwrap().checkpoint().unwrap();let mut durable=None;
+    for _ in 0..1000 {
+        let done=write.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+        if done.is_some(){durable=done;break;}
+    }
+    let mut finish=durable.unwrap().finish().unwrap();let mut device=None;
+    for _ in 0..1000 {
+        let done=finish.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+        if let Some(done)=done{device=Some(done.into_device());break;}
+    }
+    assert_eq!(read_named(device.unwrap(),"/renamed-file"),expected);
+    let new=state.borrow().stable.clone();let header=state.borrow().header.unwrap().0*8;
+    let homes:Vec<u64>=new.keys().copied().filter(|s|!(*s>=header&&*s<header+8*67)&&*s!=2).collect();
+    for (stable,ack) in cuts {
+        let clean=stable[&2][96]&4==0;let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;
+        if !clean{drop(clean_disk(disk));}
+        let recovered=reboot.borrow().stable.clone();
+        let old_name=directory_name(recovered.clone(),b"extent-probe");let new_name=directory_name(recovered.clone(),b"renamed-file");
+        let renamed=match (old_name,new_name){(Ok(12),Err(Error::NotFound))=>false,(Err(Error::NotFound),Ok(12))=>true,pair=>panic!("split namespace: {pair:?}")};
+        if ack{assert!(renamed);}
+        for &home in &homes{assert_eq!(block_contents(&recovered,home),block_contents(if renamed{&new}else{&old},home),"rename inode/dir split at {home}");}
+    }
+    let path=save_image(&state.borrow(),"rename");
+    let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+    assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+    let cat=std::process::Command::new("debugfs").args(["-R","cat /renamed-file"]).arg(&path).output().unwrap();assert_eq!(cat.stdout,expected);
+    let after=std::process::Command::new("debugfs").args(["-R","stat /renamed-file"]).arg(&path).output().unwrap();
+    let before=String::from_utf8(before.stdout).unwrap();let after=String::from_utf8(after.stdout).unwrap();
+    for field in [" mtime:"," atime:"]{assert_eq!(before.lines().find(|l|l.starts_with(field)),after.lines().find(|l|l.starts_with(field)));}
+    assert!(after.contains("ctime: 0x075bcd15:00001348"));
+}
+#[test]
+fn rename_rejects_missing_existing_and_nonregular_names_without_writes() {
+    for (old,new,error) in [("absent","new",Error::NotFound),("extent-probe","lost+found",Error::Exists),("lost+found","new",Error::Unsupported)] {
+        let (disk,state)=setup();let disk=clean_disk(disk);let before=state.borrow().stable.clone();let writes=state.borrow().writes;
+        let mut op=aluminos_ext4::Rename::start(disk,2,old.as_bytes(),new.as_bytes(),300,0).unwrap();let mut failed=false;
+        for _ in 0..10000 {match op.poll(){Ok(None)=>{},Err(actual)=>{assert_eq!(actual,error);failed=true;break;},Ok(Some(_))=>panic!("rename unexpectedly committed")}}
+        assert!(failed);assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,before);
+    }
+}

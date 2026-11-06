@@ -165,12 +165,12 @@ int aluminos_ext4_inode_tree(const void *super,size_t slen,uint64_t capacity,
     return 0;
 }
 
-/* Native bounded overwrite: update only timestamps/checksum of an admitted
- * regular inode. Allocation, size and extent tree remain unchanged. Extended
+/* Native staged timestamp update for an admitted regular inode or directory.
+ * Allocation, size and extent tree remain unchanged. Extended
  * epoch timestamps and inode flags requiring policy are not yet writable. */
-int aluminos_ext4_inode_touch(const void *super,size_t slen,uint64_t capacity,
+static int native_inode_touch(const void *super,size_t slen,uint64_t capacity,
                              uint32_t number,void *data,size_t len,
-                             uint64_t seconds,uint32_t nanoseconds) {
+                             uint64_t seconds,uint32_t nanoseconds,uint16_t kind,int mtime) {
     int error=aluminos_ext4_inode(super,slen,capacity,number,data,len);
     if (error) return error;
     if (seconds>0x7fffffff || nanoseconds>=1000000000) return -EOPNOTSUPP;
@@ -184,18 +184,26 @@ int aluminos_ext4_inode_touch(const void *super,size_t slen,uint64_t capacity,
     struct inode inode={.i_sb=&sb};
     struct ext4_inode_info ei={.i_csum_seed=ext4_chksum(sbi.s_csum_seed,&number,4),.i_extra_isize=raw->i_extra_isize};
     ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
-    if ((raw->i_mode&0xf000)!=0x8000 || (raw->i_mode&06000) ||
+    if ((raw->i_mode&0xf000)!=kind || (raw->i_mode&06000) ||
         !raw->i_links_count || raw->i_dtime ||
         (raw->i_flags&~(0x80000U|0x40U|0x80U)) || !(raw->i_flags&0x80000U) ||
         !EXT4_FITS_IN_INODE(raw,&ei,i_mtime_extra) ||
         !EXT4_FITS_IN_INODE(raw,&ei,i_ctime_extra)) return -EOPNOTSUPP;
-    raw->i_mtime=cpu_to_le32((uint32_t)seconds);
+    if(mtime)raw->i_mtime=cpu_to_le32((uint32_t)seconds);
     raw->i_ctime=cpu_to_le32((uint32_t)seconds);
-    raw->i_mtime_extra=cpu_to_le32(nanoseconds<<2);
+    if(mtime)raw->i_mtime_extra=cpu_to_le32(nanoseconds<<2);
     raw->i_ctime_extra=cpu_to_le32(nanoseconds<<2);
     ext4_inode_csum_set(&inode,raw,&ei);
     __builtin_memcpy(data,storage.bytes,256);
     return 0;
+}
+
+int aluminos_ext4_inode_touch(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns) {
+    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,0x8000,1);
+}
+int aluminos_ext4_namespace_touch(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns,int directory) {
+    if(directory!=0&&directory!=1)return -EINVAL;
+    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,directory?0x4000:0x8000,directory);
 }
 
 /* Stage one allocation/free range, with no I/O or publication. The native

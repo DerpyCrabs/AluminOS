@@ -9,7 +9,7 @@ unsafe extern "C" {
     fn aluminos_ext4_probe(bytes: *const c_void, length: usize, device_bytes: u64, blocks: *mut u64) -> c_int;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error { Io(BlockError), Corrupt, Unsupported, State, NotFound, NoSpace, RecoveryRequired }
+pub enum Error { Io(BlockError), Corrupt, Unsupported, State, NotFound, Exists, NoSpace, RecoveryRequired }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Superblock { pub blocks: u64, pub block_bytes: u32 }
 
@@ -51,12 +51,12 @@ impl<D: BlockDevice> Probe<D> {
 mod inode;
 pub use inode::{Inode, ReadInode};
 fn status(code: c_int) -> Result<(), Error> {
-    match code { 0=>Ok(()), -95=>Err(Error::Unsupported), -2=>Err(Error::NotFound), -28=>Err(Error::NoSpace), -117=>Err(Error::RecoveryRequired), _=>Err(Error::Corrupt) }
+    match code { 0=>Ok(()), -95=>Err(Error::Unsupported), -2=>Err(Error::NotFound), -17=>Err(Error::Exists), -28=>Err(Error::NoSpace), -117=>Err(Error::RecoveryRequired), _=>Err(Error::Corrupt) }
 }
 mod layout;
 pub use layout::{InspectLayout,ReservedRanges};
 mod file;
-pub use file::{InspectFile,FileEvent,ReadHandle,ReadMount,ReadSession,WriteSession,FileId,FileKind,SessionEvent,Overwrite,Append};
+pub use file::{InspectFile,FileEvent,ReadHandle,ReadMount,ReadSession,WriteSession,FileId,FileKind,SessionEvent,Overwrite,Append,Rename};
 
 mod directory;
 pub use directory::InspectDirectory;
