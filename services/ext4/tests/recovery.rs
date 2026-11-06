@@ -2090,3 +2090,51 @@ fn live_namespace_failed_flush_never_acknowledges(){
     for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed rename acknowledged")}}
     assert!(failed);assert!(session.release().is_err());drop(clear_orphans(fresh_stable(state.borrow().stable.clone())));
 }
+#[test]
+fn selected_orphan_reclaims_middle_and_tail_without_losing_other_inodes(){
+    for order in [[13,12,14],[12,14,13]]{
+        let (disk,state)=orphan_disk(BTreeMap::new());let mut owner=dirty_checkpoint(disk);let mut remaining=vec![14,13,12];
+        for number in order{
+            let before=u32::from_le_bytes(owner.superblock()[16..20].try_into().unwrap());
+            let mut op=aluminos_ext4::ReclaimOrphan::selected(owner,number,64,123456789,0).unwrap();let mut committed=None;
+            for _ in 0..10000{if let Some(done)=op.poll().unwrap(){committed=Some(done);break}}
+            owner=resume_dirty(committed.unwrap());remaining.retain(|&n|n!=number);
+            assert_eq!(u32::from_le_bytes(owner.superblock()[16..20].try_into().unwrap()),before+1);
+            let (disk,_)=orphan_disk(state.borrow().stable.clone());let mut scan=aluminos_ext4::InspectOrphans::start(disk,64).unwrap();let mut result=None;
+            for _ in 0..1000{if let Some(chain)=scan.poll().unwrap(){result=Some(chain);break}}
+            assert_eq!(result.unwrap().inodes().iter().map(|i|i.number).collect::<Vec<_>>(),remaining);
+        }
+        drop(clean_disk(owner.into_device()));
+        let source=std::path::PathBuf::from(std::env::var_os("ALUMINOS_EXT4_ORPHAN_IMAGE").unwrap());
+        let output=source.with_file_name(format!("selected-orphan-{}-{}.raw",std::process::id(),order[0]));std::fs::copy(&source,&output).unwrap();
+        use std::io::Write;let mut image=std::fs::OpenOptions::new().write(true).open(&output).unwrap();
+        for (&sector,bytes) in &state.borrow().stable{image.seek(SeekFrom::Start(sector*512)).unwrap();image.write_all(bytes).unwrap()}image.sync_all().unwrap();drop(image);
+        let check=std::process::Command::new("e2fsck").arg("-fn").arg(output).output().unwrap();assert!(check.status.success(),"{:?}",check);
+    }
+}
+#[test]
+fn selected_orphan_reclamation_is_atomic_across_power_cuts(){
+    for number in [13,12]{
+        let (disk,state)=orphan_disk(BTreeMap::new());let owner=dirty_checkpoint(disk);let initial=u32::from_le_bytes(owner.superblock()[16..20].try_into().unwrap());
+        let mut op=aluminos_ext4::ReclaimOrphan::selected(owner,number,64,123456789,0).unwrap();let mut cuts=Vec::new();let mut committed=None;
+        for _ in 0..10000{let done=op.poll().unwrap();let s=state.borrow();cuts.push((s.stable.clone(),done.is_some()));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,done.is_some()));if done.is_some(){committed=done;break}}
+        let mut cp=committed.unwrap().checkpoint().unwrap();let mut durable=None;
+        for _ in 0..1000{let done=cp.poll().unwrap();let s=state.borrow();cuts.push((s.stable.clone(),true));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,true));if done.is_some(){durable=done;break}}
+        let mut finish=durable.unwrap().keep_dirty().unwrap();let mut finished=false;
+        for _ in 0..1000{let done=finish.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));if done.is_some(){finished=true;break}}assert!(finished);
+        for (stable,ack) in cuts{
+            let (disk,_)=orphan_disk(stable);let owner=dirty_checkpoint(disk);let free=u32::from_le_bytes(owner.superblock()[16..20].try_into().unwrap());
+            let mut scan=aluminos_ext4::InspectOrphans::start(owner.into_device(),64).unwrap();let mut result=None;
+            for _ in 0..1000{if let Some(chain)=scan.poll().unwrap(){result=Some(chain);break}}
+            let result=result.unwrap();let actual=result.inodes().iter().map(|i|i.number).collect::<Vec<_>>();
+            let after=vec![14,13,12].into_iter().filter(|&n|n!=number).collect::<Vec<_>>();
+            assert!(actual==vec![14,13,12]||actual==after);if ack{assert_eq!(actual,after)}assert_eq!(free,initial+u32::from(actual==after));
+        }
+    }
+}
+#[test]
+fn selected_missing_orphan_is_rejected_without_writes(){
+    let (disk,state)=orphan_disk(BTreeMap::new());let owner=dirty_checkpoint(disk);let writes=state.borrow().writes;
+    let mut op=aluminos_ext4::ReclaimOrphan::selected(owner,15,64,123456789,0).unwrap();let mut rejected=false;
+    for _ in 0..1000{match op.poll(){Ok(None)=>{},Err(Error::NotFound)=>{rejected=true;break},_=>panic!("unexpected reclamation")}}assert!(rejected);assert_eq!(state.borrow().writes,writes);
+}

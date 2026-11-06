@@ -103,15 +103,23 @@ impl<D:BlockDevice> BlockDevice for CheckpointDevice<D> {
 enum ReclaimState<D:BlockDevice>{
     Inspect(InspectOrphans<CheckpointDevice<D>>),Prepare(crate::Truncate<CheckpointDevice<D>>),Commit(crate::Commit<D>),Terminal,
 }
-/// Journal one complete head-orphan reclamation after validating the chain.
+/// Journal one complete orphan reclamation after validating the chain.
+/// The default entry selects its head; selected() accepts a specific member.
 /// This recovery operation requires an exclusive device, with no live file
 /// handles. It returns durable commit authority; checkpoint/finalization remain
 /// explicit. An over-limit tree or chain is rejected without partial cleanup.
-pub struct ReclaimOrphan<D:BlockDevice>{state:ReclaimState<D>,seconds:u64,ns:u32}
+pub struct ReclaimOrphan<D:BlockDevice>{state:ReclaimState<D>,target:Option<u32>,seconds:u64,ns:u32}
 impl<D:BlockDevice> ReclaimOrphan<D>{
     pub fn start(owner:crate::DirtyCheckpoint<D>,limit:usize,seconds:u64,ns:u32)->Result<Self,Error>{
         if seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported)}
-        Ok(Self{state:ReclaimState::Inspect(InspectOrphans::start(CheckpointDevice(owner),limit)?),seconds,ns})
+        Ok(Self{state:ReclaimState::Inspect(InspectOrphans::start(CheckpointDevice(owner),limit)?),target:None,seconds,ns})
+    }
+    /// Reclaim one selected member after validating the complete chain. The
+    /// caller must hold exclusive ownership and have no live handles for this
+    /// inode; surviving predecessors must be refreshed after checkpoint.
+    pub fn selected(owner:crate::DirtyCheckpoint<D>,number:u32,limit:usize,seconds:u64,ns:u32)->Result<Self,Error>{
+        if number==0{return Err(Error::Unsupported)}
+        let mut op=Self::start(owner,limit,seconds,ns)?;op.target=Some(number);Ok(op)
     }
     pub fn poll(&mut self)->Result<Option<crate::Committed<D>>,Error>{
         match core::mem::replace(&mut self.state,ReclaimState::Terminal){
@@ -120,8 +128,10 @@ impl<D:BlockDevice> ReclaimOrphan<D>{
                 Some(mut chain)=>{
                     if chain.superblock!=chain.device.0.superblock(){return Err(Error::Corrupt)}
                     if chain.inodes.is_empty(){return Err(Error::Unsupported)}
-                    let head=chain.inodes.remove(0);let ranges=chain.device.0.image.ranges.try_copy()?;
-                    self.state=ReclaimState::Prepare(crate::Truncate::orphan(chain.device,head,ranges,self.seconds,self.ns)?);Ok(None)
+                    let index=if let Some(number)=self.target{chain.inodes.iter().position(|i|i.number==number).ok_or(Error::NotFound)?}else{0};
+                    let predecessor=index.checked_sub(1).map(|i|chain.inodes[i].clone());
+                    let head=chain.inodes.remove(index);let ranges=chain.device.0.image.ranges.try_copy()?;
+                    self.state=ReclaimState::Prepare(crate::Truncate::orphan(chain.device,head,ranges,predecessor,self.seconds,self.ns)?);Ok(None)
                 },
             },
             ReclaimState::Prepare(mut op)=>match op.poll_orphan()?{
