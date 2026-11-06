@@ -22,6 +22,7 @@ struct Retirement { slots: [Option<Lease>; 64], error: Option<Error> }
 /// A channel and its running owner must outlive every file.
 pub struct File<'c, 'h> { channel: &'c Channel<'h>, thread: &'c dyn Thread, slot: usize, id: FileId }
 impl<'c, 'h> File<'c, 'h> {
+    pub fn open_relative_options(&self, path: &str, directory: bool, follow: bool) -> Result<File<'c, 'h>, Error> { self.channel.own_open(self.thread, || self.channel.open_relative_options(self.thread, self.id, path, directory, follow)) }
     pub fn open_relative(&self, path: &str, directory: bool) -> Result<File<'c, 'h>, Error> { self.channel.open_owned_relative(self.thread, self.id, path, directory) }
     pub fn snapshot_directory(&self) -> Result<DirectorySnapshot<'h>, Error> {
         let mut snapshot = DirectorySnapshot { host: self.channel.host, pages: Some(Vec::new()), length: 0 };
@@ -171,6 +172,9 @@ impl<'a> Channel<'a> {
         let _mask = Mask::new(self.host); let retirement = self.retirement.lock();
         (retirement.slots.iter().flatten().count(), retirement.error)
     }
+    pub fn open_owned_options<'c>(&'c self, thread: &'c dyn Thread, path: &str, directory: bool, follow: bool) -> Result<File<'c, 'a>, Error> {
+        self.own_open(thread, || self.open_options(thread, path, directory, follow))
+    }
     pub fn open_owned<'c>(&'c self, thread: &'c dyn Thread, path: &str, directory: bool) -> Result<File<'c, 'a>, Error> {
         self.own_open(thread, || self.open(thread, path, directory))
     }
@@ -198,21 +202,23 @@ impl<'a> Channel<'a> {
     pub fn notify_owner(&self, thread: &dyn Thread) { thread.wake(&self.requests, false); }
     pub fn wait_counts(&self) -> (usize, usize) { (self.waits.load(Ordering::Relaxed), self.wakes.load(Ordering::Relaxed)) }
 
-    pub fn open(&self, thread: &dyn Thread, path: &str, directory: bool) -> Result<FileId, Error> {
+    pub fn open(&self, thread: &dyn Thread, path: &str, directory: bool) -> Result<FileId, Error> { self.open_options(thread, path, directory, true) }
+    pub fn open_options(&self, thread: &dyn Thread, path: &str, directory: bool, follow: bool) -> Result<FileId, Error> {
         if path.len() > 4096 { return Err(Error::Unsupported) }
         let path = { let _mask = Mask::new(self.host); let mut owned = String::new();
             owned.try_reserve_exact(path.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
             owned.push_str(path); owned };
-        let result = self.call(thread, Request::Open { path, directory });
+        let result = self.call(thread, Request::Open { path, directory, follow });
         let _mask = Mask::new(self.host);
         match result? { SessionEvent::Opened(file) => Ok(file), _ => Err(Error::Corrupt) }
     }
-    pub fn open_relative(&self, thread: &dyn Thread, parent: FileId, path: &str, directory: bool) -> Result<FileId, Error> {
+    pub fn open_relative(&self, thread: &dyn Thread, parent: FileId, path: &str, directory: bool) -> Result<FileId, Error> { self.open_relative_options(thread, parent, path, directory, true) }
+    pub fn open_relative_options(&self, thread: &dyn Thread, parent: FileId, path: &str, directory: bool, follow: bool) -> Result<FileId, Error> {
         if path.len() > 4096 { return Err(Error::Unsupported) }
         let path = { let _mask = Mask::new(self.host); let mut owned = String::new();
             owned.try_reserve_exact(path.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
             owned.push_str(path); owned };
-        let result = self.call(thread, Request::OpenRelative { parent, path, directory });
+        let result = self.call(thread, Request::OpenRelative { parent, path, directory, follow });
         let _mask = Mask::new(self.host);
         match result? { SessionEvent::Opened(file) => Ok(file), _ => Err(Error::Corrupt) }
     }

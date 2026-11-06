@@ -2789,7 +2789,7 @@ fn owner_uncertain_write_failure_poisoning_drains_every_accepted_request_once(){
 fn owner_preserves_session_after_lookup_error_and_waits_for_orphan_close(){
     use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
     let (disk,_)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};let mut owner=Owner::new(session).ok().unwrap();
-    let requests=[Request::Open{path:"/missing".into(),directory:false},Request::Remove{directory:root,name:"extent-probe".into(),directory_entry:false,seconds:123456789,nanos:0},Request::Read{file,offset:0,length:4},Request::Close(file),Request::Close(root)];
+    let requests=[Request::Open{path:"/missing".into(),directory:false,follow:true},Request::Remove{directory:root,name:"extent-probe".into(),directory_entry:false,seconds:123456789,nanos:0},Request::Read{file,offset:0,length:4},Request::Close(file),Request::Close(root)];
     let ids:Vec<_>=requests.into_iter().map(|r|owner.submit(r).ok().unwrap()).collect();let mut index=0;
     for _ in 0..10000{owner.poll();if let Some((id,result))=owner.take(){assert_eq!(id,ids[index]);match(index,result){(0,Err(Error::NotFound))=>{},(1,Ok(SessionEvent::Unlinked{..}))=>{},(2,Ok(SessionEvent::Read(bytes)))=>assert_eq!(bytes,b"RRRR"),(3,Ok(SessionEvent::Closed(id)))=>assert_eq!(id,file),(4,Ok(SessionEvent::Closed(id)))=>assert_eq!(id,root),_=>panic!("orphan queue outcome")};index+=1;if index==ids.len(){break}}}
     assert_eq!(index,ids.len());assert!(!owner.failed());assert!(owner.into_session().ok().unwrap().release().is_ok());
@@ -2862,4 +2862,35 @@ fn queued_appends_retain_their_own_offsets_before_results_are_collected(){
     let mut session=owner.into_session().ok().unwrap();session.read_at(file,base,7).unwrap();
     assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==b"onetwo!"));
     session.close(file).unwrap();assert!(session.release().is_ok());
+}
+
+#[test]
+fn nofollow_rejects_only_final_symlinks_without_leaking_open_slots(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,original)=ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    for (name,target) in [("directory-alias",b"lost+found".as_slice()),("file-alias",b"lost+found/nested"),("missing-alias",b"missing")]{
+        session.symlink(root,name,target,create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+    }
+    let writes=state.borrow().writes;
+    for index in 0..70 {
+        if index%2==0 {session.open_path_options("/file-alias",false,false).unwrap();}
+        else {session.open_relative_options(root,"missing-alias",false,false).unwrap();}
+        let mut rejected=false;for _ in 0..10000 {match session.poll(){Ok(None)=>{},Err(Error::SymlinkLoop)=>{rejected=true;break},_=>panic!("nofollow accepted final symlink")}}
+        assert!(rejected);assert!(session.metadata(root).is_ok());
+    }
+    // Nofollow applies to the final component; traversal through a symlink to
+    // a directory still resolves normally, including relative openat.
+    for relative in [false,true] {
+        if relative {session.open_relative_options(root,"directory-alias/nested",false,false).unwrap();}
+        else {session.open_path_options("/directory-alias/nested",false,false).unwrap();}
+        let SessionEvent::Opened(file)=session_event(&mut session)else{panic!("intermediate symlink")};
+        assert!(session.len(file).unwrap()>0);session.close(file).unwrap();
+    }
+    session.open_path_options("/file-alias",false,true).unwrap();let SessionEvent::Opened(file)=session_event(&mut session)else{panic!("follow")};session.close(file).unwrap();
+    session.open_path_options("/directory-alias",true,false).unwrap();let mut rejected=false;
+    for _ in 0..10000 {match session.poll(){Ok(None)=>{},Err(Error::SymlinkLoop)=>{rejected=true;break},_=>panic!("nofollow directory symlink")}}assert!(rejected);
+    assert_eq!(state.borrow().writes,writes,"resolution must not mutate disk");
+    session.close(root).unwrap();session.close(original).unwrap();assert!(session.release().is_ok());
 }

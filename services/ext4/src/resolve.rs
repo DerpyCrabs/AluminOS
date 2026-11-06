@@ -18,6 +18,7 @@ impl<D:BlockDevice> Resolve<D>{
     pub(crate) fn from_root(device:D,ranges:ReservedRanges,inode:Inode,s:Vec<u8>,path:Vec<u8>)->Self{
         Self{state:State::At(device,ranges,inode,s),remaining:path,parents:Vec::new(),directory:false,links:0,metadata:false,follow_final:true}
     }
+    pub(crate) fn follow_final(mut self,follow:bool)->Self{self.follow_final=follow;self}
     pub(crate) fn for_metadata(mut self,follow_final:bool)->Self{self.metadata=true;self.follow_final=follow_final;self}
     fn inode(device:D,number:u32,journal:Option<&JournalLease>)->Result<ReadInode<D>,Error>{
         if let Some(j)=journal{ReadInode::start_owned(device,number,&j.superblock,false)}else{ReadInode::start(device,number)}
@@ -37,7 +38,7 @@ impl<D:BlockDevice> Resolve<D>{
                     }
                     if !at&&self.remaining.is_empty(){
                         if self.metadata{return Ok(Some((device,ranges,inode)))}
-
+                        if inode.mode&0xf000==0xa000 {self.state=State::Idle(device,ranges);return Err(Error::SymlinkLoop)}
                         let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap());
                         if inode.mode&0xf000!=if self.directory{0x4000}else{0x8000}||inode.flags&0x80000==0||depth>5||inode.size.div_ceil(4096)>u64::from(u32::MAX)||self.directory&&inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0{
                             self.state=State::Idle(device,ranges);return Err(Error::Unsupported)

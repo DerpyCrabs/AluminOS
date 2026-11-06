@@ -270,22 +270,25 @@ impl<D:BlockDevice> ReadSession<D> {
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
         self.state=State::Stat(super::resolve::Resolve::start_at(device,ranges,number,path,false,self.journal.as_ref())?.for_metadata(follow));Ok(())
     }
-    pub fn open_path(&mut self,path:&str)->Result<(),Error> {self.open_path_kind(path,false)}
+    pub fn open_path(&mut self,path:&str)->Result<(),Error> {self.open_path_options(path,false,true)}
     /// Open a directory capability for namespace operations and synchronization.
     /// Raw directory blocks are not exposed through the regular-file read API.
-    pub fn open_directory(&mut self,path:&str)->Result<(),Error> {self.open_path_kind(path,true)}
-    fn open_path_kind(&mut self,path:&str,directory:bool)->Result<(),Error> {
+    pub fn open_directory(&mut self,path:&str)->Result<(),Error> {self.open_path_options(path,true,true)}
+    /// With follow=false a final symlink is rejected before reading its target.
+    /// Intermediate symlinks still resolve; rejection preserves the idle owner.
+    pub fn open_path_options(&mut self,path:&str,directory:bool,follow:bool)->Result<(),Error> {
         if !matches!(self.state,State::Idle(..)){return Err(Error::State);}
         let root=directory&&path=="/";
         let path=if root{Vec::new()}else{crate::path::prepare(path)?};
         if self.files.len()>=64||self.next==u64::MAX{return Err(Error::Io(aluminos_block::Error::Resources));}
         self.files.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed) else {unreachable!()};
-        self.state=State::Resolving(super::resolve::Resolve::start(device,ranges,path,directory,self.journal.as_ref())?);Ok(())
+        self.state=State::Resolving(super::resolve::Resolve::start(device,ranges,path,directory,self.journal.as_ref())?.follow_final(follow));Ok(())
     }
     /// Resolve from the inode retained by an open directory, even after rename.
     /// The volume owner serializes resolution against namespace mutations.
-    pub fn open_relative(&mut self,parent:FileId,path:&str,directory:bool)->Result<(),Error>{
+    pub fn open_relative(&mut self,parent:FileId,path:&str,directory:bool)->Result<(),Error>{self.open_relative_options(parent,path,directory,true)}
+    pub fn open_relative_options(&mut self,parent:FileId,path:&str,directory:bool,follow:bool)->Result<(),Error>{
         if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
         if self.kind(parent)?!=FileKind::Directory{return Err(Error::Unsupported)}
         let number=self.files[self.index(parent)?].file.as_ref().ok_or(Error::State)?.inode.number;
@@ -293,7 +296,7 @@ impl<D:BlockDevice> ReadSession<D> {
         if self.files.len()>=64||self.next==u64::MAX{return Err(Error::Io(aluminos_block::Error::Resources))}
         self.files.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
-        self.state=State::Resolving(super::resolve::Resolve::start_at(device,ranges,number,path,directory,self.journal.as_ref())?);Ok(())
+        self.state=State::Resolving(super::resolve::Resolve::start_at(device,ranges,number,path,directory,self.journal.as_ref())?.follow_final(follow));Ok(())
     }
     pub fn readlink(&mut self,directory:FileId,name:&str)->Result<(),Error>{
         super::namespace::validate_name(name.as_bytes())?;

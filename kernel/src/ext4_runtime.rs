@@ -42,6 +42,12 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapH
         let (channel, done, operations, failure) = (&channel, &done, &operations, &failure);
         clients.push(scheduler.spawn(client_stack, client_tls, Task::new(move |thread| {
             assert_eq!(channel.open(thread, "/native/missing", false), Err(Error::NotFound));
+            assert!(matches!(channel.open_owned_options(thread, "/native/soft", false, false), Err(Error::SymlinkLoop)));
+            let nofollow_dir = channel.open_owned_options(thread, "/native", true, false).unwrap();
+            assert!(matches!(nofollow_dir.open_relative_options("soft", false, false), Err(Error::SymlinkLoop)));
+            let direct = nofollow_dir.open_relative_options("hard", false, false).unwrap();
+            let mut check = [0;2]; assert_eq!(direct.read_at(0,&mut check),Ok(2)); assert_eq!(check,[3,20]);
+            drop(direct); drop(nofollow_dir);
             let opened = channel.open_owned(thread, "/native/soft", false).expect("ext4 client open");
             let stat = opened.metadata().expect("ext4 client stat");
             assert_eq!((stat.size, stat.links), (4096, 2));
