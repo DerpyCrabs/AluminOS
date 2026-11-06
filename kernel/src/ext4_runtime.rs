@@ -2,6 +2,7 @@
 //! the device owner advances I/O; no mailbox guard survives a switch or disk poll.
 use crate::{acpi_host::BootstrapHost, frame_owner::Frames, thread_runtime::{ClockIrq, PageStack, ProbeTls}};
 use alloc::{boxed::Box, vec::Vec};
+use aluminos_acpi::host::Host;
 use crate::ext4_channel::{Channel, Mask};
 use aluminos_block::BlockDevice;
 use aluminos_ext4::{FileId, Error, mailbox::Worker, owner::Owner};
@@ -10,7 +11,7 @@ use core::cell::{Cell, RefCell};
 
 /// Called from the sole foreground namespace gate, before any other scheduler
 /// exists. Setup precedes dispatch; every started task is joined before return.
-pub fn qualify<D: BlockDevice>(owner: Owner<D>, file: FileId, host: &BootstrapHost, frames: &Frames) -> Result<Owner<D>, &'static str> {
+pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapHost, frames: &Frames) -> Result<Owner<D>, &'static str> {
     if !crate::component_runtime::native_threads_allowed() { return Err("ext4 task panic boundary") }
     let setup = Mask::new(host);
     let channel = Channel::new(host).map_err(|_| "ext4 channel")?;
@@ -40,13 +41,12 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, file: FileId, host: &BootstrapHo
         let (channel, done, operations) = (&channel, &done, &operations);
         clients.push(scheduler.spawn(client_stack, client_tls, Task::new(move |thread| {
             assert_eq!(channel.open(thread, "/native/missing", false), Err(Error::NotFound));
-            let opened = channel.open(thread, "/native/soft", false).expect("ext4 client open");
-            assert_ne!(opened, file);
-            let stat = channel.metadata(thread, opened).expect("ext4 client stat");
+            let opened = channel.open_owned(thread, "/native/soft", false).expect("ext4 client open");
+            let stat = opened.metadata().expect("ext4 client stat");
             assert_eq!((stat.size, stat.links), (4096, 2));
             for length in 1..=16 {
                 let mut output = [0xee; 20];
-                assert_eq!(channel.read_at(thread, opened, 0, &mut output[..length]), Ok(length));
+                assert_eq!(opened.read_at(0, &mut output[..length]), Ok(length));
                 for (i, byte) in output[..length].iter().enumerate() { assert_eq!(*byte, ((i * 17 + 3) % 251) as u8); }
                 assert!(output[length..].iter().all(|&byte| byte == 0xee));
                 operations.set(operations.get() + 1);
@@ -55,29 +55,44 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, file: FileId, host: &BootstrapHo
             // expectations depend on scheduler order. Restore only after readback.
             let offset = 128 + index * 4;
             let changed = [0xa5, index as u8];
-            assert_eq!(channel.overwrite(thread, opened, offset as u64, &changed, 123456789, 0), Ok(2));
-            channel.sync(thread, opened, index == 0).expect("ext4 client sync");
+            assert_eq!(opened.overwrite(offset as u64, &changed, 123456789, 0), Ok(2));
+            opened.sync(index == 0).expect("ext4 client sync");
             let mut observed = [0; 2];
-            assert_eq!(channel.read_at(thread, opened, offset as u64, &mut observed), Ok(2));
+            assert_eq!(opened.read_at(offset as u64, &mut observed), Ok(2));
             assert_eq!(observed, changed);
             let original = [((offset * 17 + 3) % 251) as u8, (((offset + 1) * 17 + 3) % 251) as u8];
-            assert_eq!(channel.overwrite(thread, opened, offset as u64, &original, 123456789, 0), Ok(2));
-            channel.sync(thread, opened, false).expect("ext4 client restore sync");
-            channel.close(thread, opened).expect("ext4 client close");
-            assert_eq!(channel.metadata(thread, opened), Err(Error::State));
+            assert_eq!(opened.overwrite(offset as u64, &original, 123456789, 0), Ok(2));
+            opened.sync(false).expect("ext4 client restore sync");
+            drop(opened);
+            // More total opens than the session/table capacity detect leaked
+            // descriptions or premature slot reuse across asynchronous close.
+            for _ in 0..40 {
+                let temporary = channel.open_owned(thread, "/native/soft", false).expect("ext4 recycled open");
+                assert_eq!(temporary.metadata().unwrap().size, 4096);
+                drop(temporary);
+                thread.yield_now();
+            }
+            if index == 0 { while done.get() == 0 { thread.yield_now(); } channel.qualify_close_pressure(thread); }
             done.set(done.get() + 1);
             channel.notify_owner(thread);
             Exit(0)
         })).map_err(|_| "ext4 client spawn")?);
     }
     drop(setup);
-    if scheduler.run(100_000) != Ok(RunResult::Idle { next_deadline: None }) { crate::component_runtime::fatal("ext4 task dispatch"); }
+    let deadline = host.now_ns().checked_add(5_000_000_000).unwrap_or_else(||crate::component_runtime::fatal("ext4 task clock"));
+    loop {
+        match scheduler.run(1000) {
+            Ok(RunResult::Idle { next_deadline: None }) => break,
+            Ok(RunResult::Budget) if host.now_ns() < deadline => {},
+            _ => crate::component_runtime::fatal("ext4 task dispatch"),
+        }
+    }
     for client in &mut clients { if scheduler.try_join(client) != Ok(Some(Exit(0))) { crate::component_runtime::fatal("ext4 client join"); } }
     if scheduler.try_join(&mut owner_task) != Ok(Some(Exit(0))) { crate::component_runtime::fatal("ext4 owner join"); }
     let _cleanup = Mask::new(host);
     drop(scheduler);
     drop(clients);
     let (waits, wakes) = channel.wait_counts();
-    if operations.get() != 32 || waits == 0 || wakes == 0 || !channel.idle() { return Err("ext4 task evidence") }
+    if operations.get() != 32 || waits == 0 || wakes == 0 || !channel.idle() || channel.retirement_status() != (0, None) { return Err("ext4 task evidence") }
     worker.into_inner().unwrap().into_owner().map_err(|_| "ext4 task owner retained")
 }

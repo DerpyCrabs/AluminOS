@@ -5,7 +5,7 @@ use crate::acpi_host::BootstrapHost;
 use alloc::{string::String, vec::Vec};
 use aluminos_acpi::host::{Host, InterruptState};
 use aluminos_block::BlockDevice;
-use aluminos_ext4::{Error, FileId, Metadata, SessionEvent, mailbox::{Mailbox, Worker}, owner::Request};
+use aluminos_ext4::{Error, FileId, Metadata, SessionEvent, mailbox::{Mailbox, Worker, Ticket}, owner::Request};
 use aluminos_scheduler::{Thread, WaitToken};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -13,9 +13,36 @@ pub(super) struct Mask<'a>(&'a BootstrapHost, Option<InterruptState>);
 impl<'a> Mask<'a> { pub(super) fn new(host: &'a BootstrapHost) -> Self { Self(host, Some(host.disable_interrupts())) } }
 impl Drop for Mask<'_> { fn drop(&mut self) { self.0.restore_interrupts(self.1.take().unwrap()); } }
 
+
+#[derive(Clone, Copy)]
+enum Lease { Reserved, Live(FileId), Closing(FileId), Submitted(FileId, Ticket) }
+struct Retirement { slots: [Option<Lease>; 64], error: Option<Error> }
+/// Owns one open description. Drop queues close without allocation or waiting.
+/// The scheduler reference names the fixed home, not the task that opened it.
+/// A channel and its running owner must outlive every file.
+pub struct File<'c, 'h> { channel: &'c Channel<'h>, thread: &'c dyn Thread, slot: usize, id: FileId }
+impl File<'_, '_> {
+    pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize, Error> { self.channel.read_at(self.thread, self.id, offset, output) }
+    pub fn metadata(&self) -> Result<Metadata, Error> { self.channel.metadata(self.thread, self.id) }
+    pub fn sync(&self, data_only: bool) -> Result<(), Error> { self.channel.sync(self.thread, self.id, data_only) }
+    pub fn overwrite(&self, offset: u64, input: &[u8], seconds: u64, nanos: u32) -> Result<usize, Error> { self.channel.overwrite(self.thread, self.id, offset, input, seconds, nanos) }
+}
+impl Drop for File<'_, '_> {
+    fn drop(&mut self) {
+        {
+            let _mask = Mask::new(self.channel.host);
+            let mut retirement = self.channel.retirement.lock();
+            assert!(matches!(retirement.slots[self.slot], Some(Lease::Live(id)) if id == self.id));
+            retirement.slots[self.slot] = Some(Lease::Closing(self.id));
+        }
+        self.channel.notify_owner(self.thread);
+    }
+}
+
 pub struct Channel<'a> {
     host: &'a BootstrapHost,
     mailbox: spin::Mutex<Mailbox>,
+    retirement: spin::Mutex<Retirement>,
     requests: WaitToken,
     replies: WaitToken,
     waits: AtomicUsize,
@@ -24,6 +51,7 @@ pub struct Channel<'a> {
 impl<'a> Channel<'a> {
     pub fn new(host: &'a BootstrapHost) -> Result<Self, Error> {
         Ok(Self { host, mailbox: spin::Mutex::new(Mailbox::new()?),
+            retirement: spin::Mutex::new(Retirement { slots: [None; 64], error: None }),
             requests: WaitToken::new().map_err(|_| Error::State)?, replies: WaitToken::new().map_err(|_| Error::State)?,
             waits: AtomicUsize::new(0), wakes: AtomicUsize::new(0) })
     }
@@ -47,6 +75,16 @@ impl<'a> Channel<'a> {
     }
     /// Sole device owner calls this outside all filesystem locks.
     pub fn step<D: BlockDevice>(&self, thread: &dyn Thread, worker: &mut Worker<D>) {
+        // Lock order is retirement then mailbox, never the reverse. Queue
+        // pressure leaves Closing reserved; no close operation can be lost.
+        {
+            let _mask = Mask::new(self.host);
+            let mut retirement = self.retirement.lock();
+            if let Some(slot) = retirement.slots.iter_mut().find(|s| matches!(s, Some(Lease::Closing(_)))) {
+                let Some(Lease::Closing(file)) = *slot else { unreachable!() };
+                if let Ok(ticket) = self.mailbox.lock().submit(Request::Close(file)) { *slot = Some(Lease::Submitted(file, ticket)); }
+            }
+        }
         let submission = { let _mask = Mask::new(self.host); self.mailbox.lock().dispatch() };
         if let Some(submission) = submission {
             let _mask = Mask::new(self.host);
@@ -58,13 +96,46 @@ impl<'a> Channel<'a> {
             worker.poll()
         };
         if let Some(reply) = reply {
-            { let _mask = Mask::new(self.host); if self.mailbox.lock().publish(reply).is_err() { crate::component_runtime::fatal("ext4 reply identity"); } }
+            {
+                let _mask = Mask::new(self.host);
+                let ticket = reply.ticket();
+                let mut retirement = self.retirement.lock();
+                let mut mailbox = self.mailbox.lock();
+                if mailbox.publish(reply).is_err() { crate::component_runtime::fatal("ext4 reply identity"); }
+                if let Some(index) = retirement.slots.iter().position(|s| matches!(s, Some(Lease::Submitted(_, id)) if *id == ticket)) {
+                    let Some(Lease::Submitted(file, _)) = retirement.slots[index] else { unreachable!() };
+                    let result = mailbox.take(ticket).expect("retired ticket").expect("retired completion");
+                    let error = match result { Ok(SessionEvent::Closed(actual)) if actual == file => None, Err(error) => Some(error), _ => Some(Error::Corrupt) };
+                    if retirement.error.is_none() { retirement.error = error; }
+                    retirement.slots[index] = None;
+                }
+            }
             self.wakes.fetch_add(thread.wake(&self.replies, true), Ordering::Relaxed);
         }
     }
-    pub fn idle(&self) -> bool { let _mask = Mask::new(self.host); self.mailbox.lock().outstanding() == 0 }
+    fn pending_closes(&self) -> bool { self.retirement.lock().slots.iter().any(|s| matches!(s, Some(Lease::Closing(_) | Lease::Submitted(..)))) }
+    pub fn idle(&self) -> bool { let _mask = Mask::new(self.host); !self.pending_closes() && self.mailbox.lock().outstanding() == 0 }
+    pub fn retirement_status(&self) -> (usize, Option<Error>) {
+        let _mask = Mask::new(self.host); let retirement = self.retirement.lock();
+        (retirement.slots.iter().flatten().count(), retirement.error)
+    }
+    pub fn open_owned<'c>(&'c self, thread: &'c dyn Thread, path: &str, directory: bool) -> Result<File<'c, 'a>, Error> {
+        let slot = {
+            let _mask = Mask::new(self.host); let mut retirement = self.retirement.lock();
+            if let Some(error) = retirement.error { return Err(error) }
+            let index = retirement.slots.iter().position(Option::is_none).ok_or(Error::Io(aluminos_block::Error::Resources))?;
+            retirement.slots[index] = Some(Lease::Reserved); index
+        };
+        let result = self.open(thread, path, directory);
+        let _mask = Mask::new(self.host);
+        let mut retirement = self.retirement.lock();
+        match result {
+            Ok(id) => { retirement.slots[slot] = Some(Lease::Live(id)); Ok(File { channel: self, thread, slot, id }) },
+            Err(error) => { retirement.slots[slot] = None; Err(error) },
+        }
+    }
     pub fn wait_for_work(&self, thread: &dyn Thread, stopping: &mut dyn FnMut() -> bool) {
-        thread.wait(&self.requests, None, &mut || !stopping() && self.mailbox.lock().outstanding() == 0);
+        thread.wait(&self.requests, None, &mut || !stopping() && !self.pending_closes() && self.mailbox.lock().outstanding() == 0);
     }
     pub fn notify_owner(&self, thread: &dyn Thread) { thread.wake(&self.requests, false); }
     pub fn wait_counts(&self) -> (usize, usize) { (self.waits.load(Ordering::Relaxed), self.wakes.load(Ordering::Relaxed)) }
@@ -111,5 +182,36 @@ impl<'a> Channel<'a> {
         let result = self.call(thread, Request::Close(file));
         let _mask = Mask::new(self.host);
         match result? { SessionEvent::Closed(actual) if actual == file => Ok(()), _ => Err(Error::Corrupt) }
+    }
+}
+
+#[cfg(feature="test-ext4-namespace")]
+impl Channel<'_> {
+    pub(super) fn qualify_close_pressure(&self, thread: &dyn Thread) {
+        let file = self.open_owned(thread, "/native/soft", false).expect("pressure open");
+        let slot = file.slot;
+        let mut tickets = [None; aluminos_ext4::owner::MAX_REQUESTS];
+        {
+            let _mask = Mask::new(self.host);
+            let mut mailbox = self.mailbox.lock();
+            for ticket in &mut tickets { *ticket = Some(mailbox.submit(Request::Metadata(file.id)).ok().expect("pressure submit")); }
+        }
+        drop(file); // No allocation, waiting, or free mailbox slot is required.
+        thread.yield_now();
+        {
+            let _mask = Mask::new(self.host);
+            assert!(matches!(self.retirement.lock().slots[slot], Some(Lease::Closing(_))));
+            assert_eq!(self.mailbox.lock().outstanding(), aluminos_ext4::owner::MAX_REQUESTS);
+        }
+        for ticket in tickets.into_iter().flatten() {
+            loop {
+                let result = { let _mask = Mask::new(self.host); self.mailbox.lock().take(ticket).unwrap() };
+                if let Some(result) = result { let _mask = Mask::new(self.host); assert!(matches!(result, Ok(SessionEvent::Metadata(_)))); break }
+                thread.wait(&self.replies, None, &mut || !self.mailbox.lock().ready(ticket).unwrap());
+            }
+        }
+        // The reserved close must eventually execute after capacity is released.
+        while self.retirement_status().0 != 0 { thread.yield_now(); }
+        assert_eq!(self.retirement_status(), (0, None));
     }
 }
