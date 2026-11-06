@@ -98,7 +98,7 @@ def main():
     from check_metadata import check
     metadata = check(ROOT, work, source, invocation)
     report = dict(metadata=metadata,linux=VERSION,archive_sha256=ARCHIVE_SHA,files=digests,hash_cases=cases,
-                  passed=True,scope='Linux ext4 directory hashes and initial superblock admission; no filesystem mount or recovery acceptance')
+                  passed=True,scope='Linux ext4 directory hashes and initial superblock/group/inode metadata checks; no filesystem mount or recovery acceptance')
     (invocation/'ext4-hash.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps({k:v for k,v in report.items() if k!='files'}),flush=True)
 

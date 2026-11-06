@@ -6,7 +6,7 @@
 #error Initial native ext4 port requires little-endian target
 #endif
 typedef uint8_t __u8;
-typedef uint16_t __le16;
+typedef uint16_t __le16, __u16;
 typedef uint32_t __le32, __u32, u32;
 typedef uint64_t __le64;
 typedef uint8_t u8;

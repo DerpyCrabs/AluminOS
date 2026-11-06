@@ -1,0 +1,26 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#pragma once
+#include "disk_adapter.h"
+#define EXT4_N_BLOCKS 15
+#define EXT4_GOOD_OLD_INODE_SIZE 128
+#define EXT4_OS_LINUX 0
+#define i_checksum_lo osd2.linux2.l_i_checksum_lo
+#define cpu_to_le16(x) (x)
+#define le16_to_cpu(x) (x)
+#include "inode_structs.h"
+struct super_block;
+struct ext4_sb_info {
+    struct super_block *s_sb;
+    struct ext4_super_block *s_es;
+    uint32_t s_csum_seed;
+    uint16_t s_desc_size, s_inode_size;
+};
+struct super_block { struct ext4_sb_info *native; };
+struct inode { struct super_block *i_sb; };
+struct ext4_inode_info { uint32_t i_csum_seed; unsigned i_extra_isize; };
+#define EXT4_SB(sb) ((sb)->native)
+#define EXT4_INODE_SIZE(sb) (EXT4_SB(sb)->s_inode_size)
+#define EXT4_FITS_IN_INODE(raw, ei, field) (offsetof(struct ext4_inode, field) + sizeof((raw)->field) <= 128 + (ei)->i_extra_isize)
+static inline int ext4_has_feature_metadata_csum(struct super_block *sb) {
+    return (EXT4_SB(sb)->s_es->s_feature_ro_compat & 0x400) != 0;
+}
