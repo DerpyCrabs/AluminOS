@@ -22,7 +22,11 @@ impl BlockDevice for Disk {
         let mut data=vec![0;count as usize*512];
         self.file.seek(SeekFrom::Start(sector*512)).unwrap();self.file.read_exact(&mut data).unwrap();
         if self.trace.borrow().requests.len()==self.corrupt_request {data.fill(0);}
-        if self.corrupt_request==usize::MAX && self.trace.borrow().requests.len()==10 {
+        if self.corrupt_request==usize::MAX-1 && self.trace.borrow().requests.len()==7 {
+            assert_eq!(u32::from_be_bytes(data[40..44].try_into().unwrap()),0);
+            data[28..32].copy_from_slice(&1u32.to_be_bytes());
+        }
+        if self.corrupt_request==usize::MAX && self.trace.borrow().requests.len()==11 {
             // Forge a valid-checksummed file inode pointing into the journal.
             // Both inodes are in this fixture's first inode-table page.
             let journal=7*256;
@@ -144,19 +148,19 @@ fn sparse_file_bytes_flow_through_native_io_without_repeated_metadata_reads() {
     }
     assert!(ended);assert_eq!(bytes.len(),17*4096);
     for block in 0..17 {assert_eq!(&bytes[block*4096..(block+1)*4096],&vec![if block%2==0 {65+block as u8} else {0};4096]);}
-    // layout(2), journal inode(4), file inode(4), one leaf, nine data blocks.
+    // layout(2), journal inode(4), journal header(1), file inode(4), one leaf, nine data blocks.
     // Journal data extents are reserved without reading their contents.
-    assert_eq!(trace.borrow().requests.len(),20);
+    assert_eq!(trace.borrow().requests.len(),21);
 }
 
 #[test]
 fn corrupt_external_extent_never_reaches_data_reads() {
     use aluminos_ext4::{InspectFile,FileEvent};
-    let (disk,trace)=setup(11);let mut op=InspectFile::start(disk,12).unwrap();
+    let (disk,trace)=setup(12);let mut op=InspectFile::start(disk,12).unwrap();
     for _ in 0..50 {
         match op.poll() {
             Ok(None)=>{},Err(Error::Corrupt)=>{
-                assert_eq!(trace.borrow().requests.len(),11);
+                assert_eq!(trace.borrow().requests.len(),12);
                 let polls=trace.borrow().polls;
                 assert!(matches!(op.poll(),Err(Error::State)));
                 assert_eq!(trace.borrow().polls,polls);return;
@@ -177,10 +181,25 @@ fn valid_checksum_cannot_authorize_file_alias_into_journal() {
     for _ in 0..100 {
         match op.poll() {
             Ok(None)=>{},Err(Error::Corrupt)=>{
-                assert_eq!(trace.borrow().requests.len(),10);
+                assert_eq!(trace.borrow().requests.len(),11);
                 assert!(matches!(op.poll(),Err(Error::State)));return;
             },other=>panic!("journal bytes escaped: {other:?}"),
         }
     }
     panic!("unterminated journal alias check");
+}
+
+#[test]
+fn nonempty_journal_requires_recovery_before_file_inode_io() {
+    use aluminos_ext4::InspectFile;
+    let (disk,trace)=setup(usize::MAX-1);let mut op=InspectFile::start(disk,12).unwrap();
+    for _ in 0..100 {
+        match op.poll() {
+            Ok(None)=>{},Err(Error::RecoveryRequired)=>{
+                assert_eq!(trace.borrow().requests.len(),7);
+                assert!(matches!(op.poll(),Err(Error::State)));return;
+            },other=>panic!("dirty journal admitted: {other:?}"),
+        }
+    }
+    panic!("unterminated journal admission");
 }

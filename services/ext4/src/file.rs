@@ -4,6 +4,7 @@ use aluminos_block::{BlockDevice,Completion};
 use core::ffi::{c_int,c_void};
 use crate::{InspectLayout,ReservedRanges,ReadInode,Inode,Error};
 unsafe extern "C" {
+    fn aluminos_ext4_journal(superblock:*const c_void,slen:usize,capacity:u64,bytes:*const c_void,length:usize,journal_blocks:u32)->c_int;
     fn aluminos_ext4_extent_limit(bytes:*const c_void,size:usize,limit:u64)->c_int;
     fn aluminos_ext4_extent_step(bytes:*const c_void,size:usize,root_depth:u32,depth:u32,parent:u32,logical:u32,seed:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,output:*mut u64)->c_int;
 }
@@ -13,15 +14,15 @@ extern "C" fn valid(owner:*mut c_void,block:u64,count:u32)->c_int {
 }
 #[derive(Debug)]
 pub enum FileEvent { Chunk {offset:u64,bytes:Vec<u8>}, End }
-enum State<D:BlockDevice> { Layout(InspectLayout<D>), Inode(ReadInode<D>,ReservedRanges,bool), Reading(Reading<D>), Terminal }
+enum State<D:BlockDevice> { Layout(InspectLayout<D>), Inode(ReadInode<D>,ReservedRanges,bool), Reading(Reading<D>), Header(D,ReservedRanges,u64,u32), Terminal }
 /// Read-only qualification path for connecting Linux algorithms to native I/O.
 /// This is NOT a mounted filesystem or a public NativeServices file capability:
 /// journal format/recovery and directory resolution are still separate gates.
 /// The same device owner moves through every stage; callers cannot mix a layout
 /// from one volume with an inode from another.
-pub struct InspectFile<D:BlockDevice> {state:State<D>,number:u32}
+pub struct InspectFile<D:BlockDevice> {state:State<D>,number:u32,superblock:Vec<u8>}
 impl<D:BlockDevice> InspectFile<D> {
-    pub fn start(device:D,number:u32)->Result<Self,Error> {Ok(Self{state:State::Layout(InspectLayout::start(device)?),number})}
+    pub fn start(device:D,number:u32)->Result<Self,Error> {Ok(Self{state:State::Layout(InspectLayout::start(device)?),number,superblock:Vec::new()})}
     pub fn poll(&mut self)->Result<Option<FileEvent>,Error> {
         let state=core::mem::replace(&mut self.state,State::Terminal);
         match state {
@@ -29,7 +30,8 @@ impl<D:BlockDevice> InspectFile<D> {
                 None=>{self.state=State::Layout(op);Ok(None)},
                 Some(ranges)=>{
                     if self.number==ranges.journal {return Err(Error::Unsupported);}
-                    self.state=State::Inode(ReadInode::start(op.into_device(),ranges.journal)?,ranges,true);Ok(None)
+                    let (device,superblock)=op.into_parts();self.superblock=superblock;
+                    self.state=State::Inode(ReadInode::start(device,ranges.journal)?,ranges,true);Ok(None)
                 },
             },
             State::Inode(mut op,ranges,reserving)=>match op.poll()? {
@@ -40,19 +42,30 @@ impl<D:BlockDevice> InspectFile<D> {
                     let limit=if reserving {inode.size/4096} else {1u64<<32};
                     let root_depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     if root_depth>5 {return Err(Error::Corrupt);}
-                    self.state=State::Reading(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,cache:Vec::new(),reserving,reserved:Vec::new(),nodes:Vec::new()});Ok(None)
+                    self.state=State::Reading(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,cache:Vec::new(),reserving,journal_start:None,reserved:Vec::new(),nodes:Vec::new()});Ok(None)
                 }
             },
             State::Reading(mut reader)=>{
                 let result=reader.poll()?;
                 if matches!(result,Some(FileEvent::End)) && reader.reserving {
                     let ranges=reader.ranges.include_journal(reader.reserved)?;
-                    self.state=State::Inode(ReadInode::start(reader.device,self.number)?,ranges,false);
+                    let physical=reader.journal_start.ok_or(Error::Corrupt)?;
+                    reader.device.try_read(physical*8,8).map_err(Error::Io)?;
+                    self.state=State::Header(reader.device,ranges,physical,(reader.inode.size/4096) as u32);
                     return Ok(None);
                 }
                 if !matches!(result,Some(FileEvent::End)) {self.state=State::Reading(reader);}
                 Ok(result)
             },
+            State::Header(mut device,ranges,physical,journal_blocks)=>{
+                let Some(done)=device.poll().map_err(Error::Io)? else {self.state=State::Header(device,ranges,physical,journal_blocks);return Ok(None);};
+                let Completion::Read{sector,data}=done else {return Err(Error::Corrupt);};
+                if sector!=physical*8 || data.len()!=4096 {return Err(Error::Corrupt);}
+                let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
+                // SAFETY: owned exact-size inputs; C copies them and retains no pointer.
+                crate::status(unsafe {aluminos_ext4_journal(self.superblock.as_ptr().cast(),self.superblock.len(),capacity,data.as_ptr().cast(),data.len(),journal_blocks)})?;
+                self.state=State::Inode(ReadInode::start(device,self.number)?,ranges,false);Ok(None)
+            }
             State::Terminal=>Err(Error::State),
         }
     }
@@ -62,7 +75,7 @@ enum Pending {Node(u64),Data(u64)}
 struct Reading<D:BlockDevice> {
     device:D,inode:Inode,ranges:ReservedRanges,root_depth:u32,depth:u32,parent:u32,logical:u32,
     pending:Option<Pending>,cache:Vec<(u64,Vec<u8>)>,
-    limit:u64,reserving:bool,reserved:Vec<(u64,u64)>,nodes:Vec<u64>,
+    limit:u64,reserving:bool,journal_start:Option<u64>,reserved:Vec<(u64,u64)>,nodes:Vec<u64>,
 }
 impl<D:BlockDevice> Reading<D> {
     fn reserve(&mut self,first:u64,count:u64)->Result<(),Error> {
@@ -124,6 +137,7 @@ impl<D:BlockDevice> Reading<D> {
                 if self.reserving {
                     let remaining=out[1].checked_add(out[2]).and_then(|end|end.checked_sub(u64::from(self.logical))).ok_or(Error::Corrupt)?;
                     if remaining==0 || remaining>self.inode.size/4096-u64::from(self.logical) {return Err(Error::Corrupt);}
+                    if self.logical==0 {self.journal_start=Some(out[0]);}
                     self.reserve(out[0],remaining)?;
                     self.logical=self.logical.checked_add(u32::try_from(remaining).map_err(|_|Error::Corrupt)?).ok_or(Error::Corrupt)?;
                     self.depth=self.root_depth;self.parent=0;self.limit=if self.reserving {self.inode.size/4096} else {1u64<<32};return Ok(None);

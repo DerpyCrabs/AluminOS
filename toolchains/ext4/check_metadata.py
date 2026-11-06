@@ -37,12 +37,14 @@ def check(root, work, source, invocation):
     prepare(source,work)
     from prepare_extents import prepare as prepare_extents
     prepare_extents(source,work)
+    from prepare_journal import prepare as prepare_journal
+    prepare_journal(source,work)
     include = root/'toolchains/ext4'
     common = ['-std=c11','-Wall','-Wextra','-Werror','-I'+str(include),'-I'+str(work)]
     lib = work/'metadata.so'
-    subprocess.run(['cc',*common,'-shared','-fPIC',str(unit),str(include/'metadata_entry.c'),str(include/'inode_entry.c'),str(include/'extent_entry.c'),'-o',str(lib)],check=True)
+    subprocess.run(['cc',*common,'-shared','-fPIC',str(unit),str(include/'metadata_entry.c'),str(include/'inode_entry.c'),str(include/'extent_entry.c'),str(include/'journal_entry.c'),'-o',str(lib)],check=True)
     for target in ('aarch64-none-elf','x86_64-none-elf'):
-        for file in (unit,include/'metadata_entry.c',include/'inode_entry.c',include/'extent_entry.c'):
+        for file in (unit,include/'metadata_entry.c',include/'inode_entry.c',include/'extent_entry.c',include/'journal_entry.c'):
             subprocess.run(['clang','--target='+target,'-ffreestanding',*common,'-c',str(file),'-o',str(work/(target+'-'+file.stem+'.o'))],check=True)
     image = invocation/'fixture.raw'
     with image.open('xb') as f: f.truncate(128*1024*1024)
@@ -86,6 +88,8 @@ def check(root, work, source, invocation):
         cases+=1
     from check_extents import check as check_extents
     extent_cases=check_extents(lib,original,root_inode,oracle,image)
+    from check_journal import check as check_journal
+    journal_cases=check_journal(lib,image,oracle)
     # Valid checksum with a malicious out-of-volume inode-table address.
     bad=bytearray(descriptor); struct.pack_into('<I',bad,8,0xffffffff)
     struct.pack_into('<H',bad,30,0)
@@ -117,6 +121,6 @@ def check(root, work, source, invocation):
     with layout_image.open('xb') as f: f.truncate(1024*1024*1024)
     with (invocation/'layout-mkfs.log').open('w') as log:
         subprocess.run(['mke2fs','-t','ext4','-F','-b4096','-I256','-O',flags,'-E','lazy_itable_init=0,lazy_journal_init=0',str(layout_image)],stdout=log,stderr=subprocess.STDOUT,check=True)
-    report=dict(layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,fixture=str(retained),scope='superblock admission, group checksum/address bounds and inode checksum; not mount')
+    report=dict(layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
     (invocation/'ext4-metadata.json').write_text(json.dumps(report,indent=2)+'\n')
     return report

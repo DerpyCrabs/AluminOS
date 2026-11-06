@@ -102,7 +102,7 @@ def main():
     for target in ('aarch64-unknown-none','x86_64-unknown-none'):
         subprocess.run(['cargo','check','-p','aluminos-ext4','--target',target],cwd=ROOT,check=True)
     report = dict(metadata=metadata,linux=VERSION,archive_sha256=ARCHIVE_SHA,files=digests,hash_cases=cases,
-                  passed=True,scope='Linux ext4 directory hashes and initial superblock/group/inode metadata checks; no filesystem mount or recovery acceptance')
+                  passed=True,scope='Linux ext4 directory hashes, metadata and clean JBD2 header checks; no filesystem mount or recovery acceptance')
     (invocation/'ext4-hash.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps({k:v for k,v in report.items() if k!='files'}),flush=True)
 
