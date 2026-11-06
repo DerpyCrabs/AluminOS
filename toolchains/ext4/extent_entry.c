@@ -10,7 +10,19 @@ static uint16_t ext_depth(struct inode *inode) { return inode->root_depth; }
 static int ext4_inode_block_valid(struct inode *inode, uint64_t block, unsigned count) {
     return inode->valid(inode->owner,block,count);
 }
+#define cpu_to_le16(x) (x)
+#define EXT_UNWRITTEN_MAX_LEN (EXT_INIT_MAX_LEN-1)
+#define le16_add_cpu(p,n) (*(p)+=(n))
+#define memmove __builtin_memmove
+#define BUG_ON(x) do {if(x)__builtin_trap();} while(0)
+#define WARN_ON(x) BUG_ON(x)
+#define EXT4_ERROR_INODE(inode,...) __builtin_trap()
+#define EFSCORRUPTED EINVAL
+#define unlikely(x) (x)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
 #include "extent_functions.h"
+#pragma GCC diagnostic pop
 /* One verified node step, allowing the native I/O owner to fetch each child
  * asynchronously. No disk read is hidden inside this function. The owner must
  * provide an admitted inode root/seed and a metadata-aware range validator.
@@ -77,4 +89,43 @@ int aluminos_ext4_extent_limit(const void *bytes,size_t size,uint64_t limit) {
         }
     }
     return 0;
+}
+
+/* Insert into an already admitted, exclusively owned leaf. Full leaves that
+ * cannot merge require the owner's split/grow operation; no partial mutation
+ * is published. Parent boundary changes likewise require the whole path. */
+int aluminos_ext4_extent_insert(void *bytes,size_t size,uint32_t parent,
+                               uint64_t limit,uint32_t seed,uint32_t logical,
+                               uint64_t physical,uint32_t count,int unwritten,
+                               valid_range valid,void *owner) {
+    if(!bytes||!valid||(size!=60&&size!=4096)||!count||count>32768||
+       (unwritten!=0&&unwritten!=1)||(unwritten&&count==32768)||
+       physical>=(1ULL<<48)||count>(1ULL<<48)-physical||
+       (uint64_t)logical+count>limit||!valid(owner,physical,count))return -EINVAL;
+    uint64_t found[3];
+    int error=aluminos_ext4_extent_step(bytes,size,size==60?0:1,0,parent,logical,seed,valid,owner,found);
+    if(error<0)return error;
+    error=aluminos_ext4_extent_limit(bytes,size,limit);if(error)return error;
+    union {uint64_t align;unsigned char bytes[4096];} storage;
+    __builtin_memcpy(storage.bytes,bytes,size);
+    struct ext4_extent_header *h=(void *)storage.bytes;
+    if(size==4096&&(logical<parent||!h->eh_entries||logical<EXT_FIRST_EXTENT(h)->ee_block))return -EOPNOTSUPP;
+    for(unsigned i=0;i<h->eh_entries;i++) {
+        struct ext4_extent *ex=EXT_FIRST_EXTENT(h)+i;
+        uint64_t start=ex->ee_block,len=ext4_ext_get_actual_len(ex),block=ext4_ext_pblock(ex);
+        if((logical<start+len&&start<(uint64_t)logical+count)||
+           (physical<block+len&&block<physical+count))return -EINVAL;
+    }
+    struct inode inode={0,valid,owner};struct ext4_ext_path path={.p_hdr=h};
+    ext4_ext_binsearch(&inode,&path,logical);
+    struct ext4_extent ex={.ee_block=logical,.ee_len=count};
+    ext4_ext_store_pblock(&ex,physical);if(unwritten)ext4_ext_mark_unwritten(&ex);
+    error=native_insert_leaf(&inode,&path,&ex);if(error)return error;
+    ext4_fsblk_t bad=0;
+    if(!ext4_valid_extent_entries(&inode,h,parent,&bad,0))return -EINVAL;
+    if(size==4096) {
+        size_t offset=12+12*h->eh_max;uint32_t sum=ext4_chksum(seed,storage.bytes,offset);
+        __builtin_memcpy(storage.bytes+offset,&sum,4);
+    }
+    __builtin_memcpy(bytes,storage.bytes,size);return 0;
 }

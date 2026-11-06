@@ -17,7 +17,7 @@ def prepare(source,work):
     group=group[:start]+'\t/* Admission rejects non-metadata_csum volumes. */\n\t__builtin_trap();\n'+group[end:]
     inode=(source/'fs/ext4/inode.c').read_text()
     funcs=sup[:sup.index('#include')]+group+'\n'+inode[:inode.index('#include')]
-    for name in ('static __u32 ext4_inode_csum(', 'static int ext4_inode_csum_verify(', 'void ext4_inode_csum_set('):
+    for name in ('static __u32 ext4_inode_csum(', 'static int ext4_inode_csum_verify(', 'void ext4_inode_csum_set(', 'static int ext4_inode_blocks_set('):
         start=inode.index(name); end=inode.index('\n}\n',start)+3
         funcs+=inode[start:end]+'\n'
     bitmap=(source/'fs/ext4/bitmap.c').read_text()
@@ -47,4 +47,6 @@ def prepare(source,work):
     end=mb.index('\n\text4_unlock_group',start)
     fragment=mb[start:end].replace('bitmap_bh->b_data','bitmap')
     funcs+='static void native_mark_bitmap(struct super_block *sb, struct ext4_group_desc *gdp, struct buffer_head *bitmap_bh, void *bitmap, ext4_group_t group, unsigned blkoff, unsigned len, unsigned changed, int state) {\n'+fragment+'\n}\n'
+    start=header.index('static inline void ext4_isize_set(');end=header.index('\n}\n',start)+3
+    funcs+=header[start:end]+'\n'
     (work/'inode_functions.h').write_text(funcs)

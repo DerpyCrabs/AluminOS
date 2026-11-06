@@ -16,8 +16,8 @@ struct ext4_sb_info {
     uint16_t s_desc_size, s_inode_size;
 };
 struct super_block { struct ext4_sb_info *native; };
-struct inode { struct super_block *i_sb; };
-struct ext4_inode_info { uint32_t i_csum_seed; unsigned i_extra_isize; };
+struct inode { struct super_block *i_sb; uint64_t i_blocks; unsigned i_blkbits; uint32_t native_flags; };
+struct ext4_inode_info { uint32_t i_csum_seed; unsigned i_extra_isize; struct inode vfs_inode; };
 #define EXT4_SB(sb) ((sb)->native)
 #define EXT4_INODE_SIZE(sb) (EXT4_SB(sb)->s_inode_size)
 #define EXT4_FITS_IN_INODE(raw, ei, field) (offsetof(struct ext4_inode, field) + sizeof((raw)->field) <= 128 + (ei)->i_extra_isize)
@@ -41,3 +41,13 @@ static inline int ext4_has_group_desc_csum(struct super_block *sb) {return ext4_
 /* Private, exclusively owned staging buffers; these are non-atomic bit ops. */
 static inline void mb_set_bit(unsigned bit,void *p) {((unsigned char *)p)[bit/8]|=1U<<(bit%8);}
 static inline void mb_clear_bit(unsigned bit,void *p) {((unsigned char *)p)[bit/8]&=~(1U<<(bit%8));}
+
+typedef uint64_t u64;
+typedef int64_t loff_t;
+#define READ_ONCE(x) (x)
+#define i_blocks_high osd2.linux2.l_i_blocks_high
+#define EFSCORRUPTED EINVAL
+#define EXT4_INODE_HUGE_FILE 18
+static inline void ext4_clear_inode_flag(struct inode *inode,unsigned bit) {inode->native_flags&=~(1U<<bit);}
+static inline void ext4_set_inode_flag(struct inode *inode,unsigned bit) {inode->native_flags|=1U<<bit;}
+static inline int ext4_has_feature_huge_file(struct super_block *sb) {return (EXT4_SB(sb)->s_es->s_feature_ro_compat&8)!=0;}

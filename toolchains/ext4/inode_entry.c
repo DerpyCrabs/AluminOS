@@ -48,8 +48,8 @@ int aluminos_ext4_inode(const void *super, size_t slen, uint64_t capacity,
     __builtin_memcpy(storage.bytes,data,256);
     struct ext4_inode *raw=&storage.raw;
     if (raw->i_extra_isize>128 || raw->i_extra_isize%4) return -EINVAL;
-    struct inode inode={&sb};
-    struct ext4_inode_info ei={ext4_chksum(sbi.s_csum_seed,&number,4),raw->i_extra_isize};
+    struct inode inode={.i_sb=&sb};
+    struct ext4_inode_info ei={.i_csum_seed=ext4_chksum(sbi.s_csum_seed,&number,4),.i_extra_isize=raw->i_extra_isize};
     ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
     return ext4_inode_csum_verify(&inode,raw,&ei) ? 0 : -EINVAL;
 }
@@ -181,8 +181,8 @@ int aluminos_ext4_inode_touch(const void *super,size_t slen,uint64_t capacity,
     union { struct ext4_inode raw; unsigned char bytes[256]; } storage;
     __builtin_memcpy(storage.bytes,data,256);
     struct ext4_inode *raw=&storage.raw;
-    struct inode inode={&sb};
-    struct ext4_inode_info ei={ext4_chksum(sbi.s_csum_seed,&number,4),raw->i_extra_isize};
+    struct inode inode={.i_sb=&sb};
+    struct ext4_inode_info ei={.i_csum_seed=ext4_chksum(sbi.s_csum_seed,&number,4),.i_extra_isize=raw->i_extra_isize};
     ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
     if ((raw->i_mode&0xf000)!=0x8000 || (raw->i_mode&06000) ||
         !raw->i_links_count || raw->i_dtime ||
@@ -239,4 +239,37 @@ int aluminos_ext4_bitmap_change(void *super,size_t slen,uint64_t capacity,
     es.s_checksum=ext4_superblock_csum(&es);
     __builtin_memcpy(super,&es,1024);__builtin_memcpy(descriptor,&gd,64);__builtin_memcpy(data,bitmap.bytes,4096);
     return 0;
+}
+
+/* Finalize staged growth after the owner allocated data/tree blocks and edited
+ * the extent root. Neither this helper nor the bitmap helper publishes I/O. */
+int aluminos_ext4_extent_step(const void *,size_t,unsigned,unsigned,uint32_t,uint32_t,uint32_t,int (*)(void *,uint64_t,uint32_t),void *,uint64_t *);
+int aluminos_ext4_extent_limit(const void *,size_t,uint64_t);
+int aluminos_ext4_inode_grow(const void *super,size_t slen,uint64_t capacity,
+                            uint32_t number,void *data,size_t len,const void *root,
+                            uint64_t size,uint32_t allocated,uint64_t seconds,uint32_t ns,
+                            int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    if(!data||len!=256||!root||!valid||!allocated||allocated>64)return -EINVAL;
+    union {struct ext4_inode raw;unsigned char bytes[256];} storage;
+    __builtin_memcpy(storage.bytes,data,256);
+    int error=aluminos_ext4_inode_touch(super,slen,capacity,number,storage.bytes,256,seconds,ns);
+    if(error)return error;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
+    error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
+    struct ext4_inode *raw=&storage.raw;
+    uint64_t old_size=raw->i_size_lo|((uint64_t)raw->i_size_high<<32);
+    uint64_t sectors=raw->i_blocks_lo|((uint64_t)raw->i_blocks_high<<32);
+    if(size<old_size||size>0xffffffffULL*4096||sectors%8||sectors>blocks*8||allocated>blocks-sectors/8)return -EINVAL;
+    struct ext4_inode_info ei={.i_csum_seed=ext4_chksum(sbi.s_csum_seed,&number,4),.i_extra_isize=raw->i_extra_isize,
+        .vfs_inode={.i_sb=&sb,.i_blocks=sectors+(uint64_t)allocated*8,.i_blkbits=12,.native_flags=raw->i_flags}};
+    ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
+    uint16_t depth;__builtin_memcpy(&depth,(const unsigned char *)root+6,2);uint64_t output[3];
+    error=aluminos_ext4_extent_step(root,60,depth,depth,0,0,ei.i_csum_seed,valid,owner,output);
+    if(error<0)return error;
+    error=aluminos_ext4_extent_limit(root,60,(size+4095)/4096);if(error)return error;
+    error=ext4_inode_blocks_set(raw,&ei);if(error)return error;
+    raw->i_flags=ei.vfs_inode.native_flags;
+    ext4_isize_set(raw,size);__builtin_memcpy(raw->i_block,root,60);
+    ext4_inode_csum_set(&ei.vfs_inode,raw,&ei);
+    __builtin_memcpy(data,storage.bytes,256);return 0;
 }
