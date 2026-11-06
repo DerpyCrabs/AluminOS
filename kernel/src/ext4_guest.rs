@@ -132,8 +132,48 @@ fn finish_recovery(done:aluminos_ext4::ReplayDurable<aluminos_virtio::block::Dri
     }
     session.close(first).map_err(|_|"ext4 close first")?;
     session.close(second).map_err(|_|"ext4 close second")?;
-    let _device=session.release().map_err(|_|"ext4 release")?;
+    let device=session.release().map_err(|_|"ext4 release")?;
     writeln!(out,"AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2 mount=verified paths=verified").map_err(|_|"console")?;
+    overwrite_file(device,out)?;
     writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;
+    Ok(())
+}
+
+#[cfg(feature="test-ext4-replay")]
+fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,out:&mut impl Write)->Result<(),&'static str> {
+    let mut open=aluminos_ext4::OpenPath::start(device,"/extent-probe").map_err(|_|"overwrite open start")?;
+    let mut file=None;
+    for _ in 0..2_000_000 {if let Some(done)=open.poll().map_err(|_|"overwrite open")?{file=Some(done);break;}}
+    let mut write=file.ok_or("overwrite open timeout")?.overwrite_at(113,&[b'X';2711],123456789,987654321).map_err(|_|"overwrite start")?;
+    let mut committed=None;
+    for _ in 0..2_000_000 {
+        match write.poll() {
+            Ok(Some(done))=>{committed=Some(done);break;},Ok(None)=>core::hint::spin_loop(),
+            Err(error)=>{writeln!(out,"AluminOS: EXT4 overwrite error={error:?}").ok();return Err("overwrite commit");},
+        }
+    }
+    let mut checkpoint=committed.ok_or("overwrite commit timeout")?.checkpoint().map_err(|_|"overwrite checkpoint start")?;
+    let mut durable=None;
+    for _ in 0..2_000_000 {if let Some(done)=checkpoint.poll().map_err(|_|"overwrite checkpoint")?{durable=Some(done);break;}}
+    let mut finish=durable.ok_or("overwrite checkpoint timeout")?.finish().map_err(|_|"overwrite finish start")?;
+    let mut recovered=None;
+    for _ in 0..2_000_000 {if let Some(done)=finish.poll().map_err(|_|"overwrite finish")?{recovered=Some(done);break;}}
+    let mut open=aluminos_ext4::OpenPath::start(recovered.ok_or("overwrite finish timeout")?.into_device(),"/extent-probe").map_err(|_|"overwrite reopen start")?;
+    let mut file=None;
+    for _ in 0..2_000_000 {if let Some(done)=open.poll().map_err(|_|"overwrite reopen")?{file=Some(done);break;}}
+    let mut file=file.ok_or("overwrite reopen timeout")?;
+    for offset in [0u64,65536] {
+        file.read_at(offset,65536).map_err(|_|"overwrite reread start")?;
+        let mut bytes=None;
+        for _ in 0..2_000_000 {if let Some(done)=file.poll_read().map_err(|_|"overwrite reread")?{bytes=Some(done);break;}}
+        let bytes=bytes.ok_or("overwrite reread timeout")?;
+        if bytes.len()!=(69632-offset as usize).min(65536){return Err("overwrite reread size");}
+        for (index,&b) in bytes.iter().enumerate() {
+            let position=offset+index as u64;let block=position/4096;
+            let expected=if (113..2824).contains(&position){b'X'}else if block==0{b'R'}else if block%2==0{65+block as u8}else{0};
+            if b!=expected{return Err("overwrite reread content");}
+        }
+    }
+    writeln!(out,"AluminOS: EXT4 overwrite offset=113 bytes=2711 data=journaled inode=journaled checkpoint=verified").map_err(|_|"console")?;
     Ok(())
 }

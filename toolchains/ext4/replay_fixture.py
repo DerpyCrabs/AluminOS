@@ -33,9 +33,9 @@ def seed(image,primary=False):
     features=17;sequence=7
     def signed(block,offset=4092):
         struct.pack_into('>I',block,offset,0);struct.pack_into('>I',block,offset,crc(seed,bytes(block),4096));return bytes(block)
-    def commit(seq):
-        b=bytearray(4096);struct.pack_into('>III',b,0,0xc03b3998,2,seq);struct.pack_into('>Q',b,48,100+seq);return signed(b,16)
-    def tx(seq,entries):
+    def commit(seq,seconds=None,nanoseconds=0):
+        b=bytearray(4096);struct.pack_into('>III',b,0,0xc03b3998,2,seq);struct.pack_into('>QI',b,48,100+seq if seconds is None else seconds,nanoseconds);return signed(b,16)
+    def tx(seq,entries,seconds=None,nanoseconds=0):
         b=bytearray(4096);struct.pack_into('>III',b,0,0xc03b3998,1,seq)
         position=12
         for index,(destination,payload) in enumerate(entries):
@@ -43,7 +43,7 @@ def seed(image,primary=False):
             flags=(2 if index else 0)|(8 if index==len(entries)-1 else 0)
             struct.pack_into('>IIII',b,position,destination,flags,0,csum);position+=16
             if index==0:b[position:position+16]=uuid;position+=16
-        return [signed(b),*(payload for _,payload in entries),commit(seq)]
+        return [signed(b),*(payload for _,payload in entries),commit(seq,seconds,nanoseconds)]
     struct.pack_into('<I',sb,96,struct.unpack_from('<I',sb,96)[0]|4)
     struct.pack_into('<I',sb,1020,crc(0xffffffff,bytes(sb[:1020]),1020))
     recovered=bytearray(sb)
@@ -79,7 +79,32 @@ def seed(image,primary=False):
     # Linux resumes at end_transaction+1 and after the commit block.
     struct.pack_into('>II',empty,24,9,0);struct.pack_into('>I',empty,88,3+len(entries))
     struct.pack_into('>I',empty,252,0);struct.pack_into('>I',empty,252,crc(0xffffffff,bytes(empty[:1024]),1024))
-    return dict(target=target*4096,journal=mapping[0]*4096,empty=list(empty),clean=list(clean))
+    overwrite=[]
+    if primary:
+        # Independent oracle for the guest's inode-owned partial overwrite.
+        # e2fsprogs supplies the inode location and CRC32C, never the port.
+        query=subprocess.run(['debugfs','-R','imap /extent-probe',str(image)],capture_output=True,text=True,check=True)
+        location=query.stdout.split('located at block ')[1]
+        inode_block=int(location.split(',')[0]);inode_offset=int(location.split('offset ')[1].strip(),16)
+        with image.open('rb') as disk:
+            disk.seek(inode_block*4096);inode_page=bytearray(disk.read(4096))
+        raw=bytearray(inode_page[inode_offset:inode_offset+256])
+        seconds=123456789;nanoseconds=987654321
+        struct.pack_into('<II',raw,12,seconds,seconds)
+        struct.pack_into('<II',raw,132,nanoseconds<<2,nanoseconds<<2)
+        raw[124:126]=b'\0'*2;raw[130:132]=b'\0'*2
+        inode_seed=crc(crc(crc(0xffffffff,bytes(sb[104:120]),16),struct.pack('<I',12),4),bytes(raw[100:104]),4)
+        inode_crc=crc(inode_seed,bytes(raw),256)
+        struct.pack_into('<H',raw,124,inode_crc&0xffff);struct.pack_into('<H',raw,130,inode_crc>>16)
+        inode_page[inode_offset:inode_offset+256]=raw
+        payload=bytearray(b'R'*4096);payload[113:2824]=b'X'*2711
+        records=tx(10,[(target,bytes(payload)),(inode_block,bytes(inode_page))],seconds,nanoseconds)
+        final_header=bytearray(empty)
+        struct.pack_into('>II',final_header,24,12,0);struct.pack_into('>I',final_header,88,5)
+        struct.pack_into('>I',final_header,252,0);struct.pack_into('>I',final_header,252,crc(0xffffffff,bytes(final_header[:1024]),1024))
+        overwrite=[(target*4096,list(payload)),(inode_block*4096,list(inode_page)),(mapping[0]*4096,list(final_header))]
+        overwrite.extend((mapping[i]*4096,list(record)) for i,record in enumerate(records,1))
+    return dict(target=target*4096,journal=mapping[0]*4096,empty=list(empty),clean=list(clean),overwrite=overwrite)
 
 if __name__=='__main__':
     # Only the runner's newly created, owned test image is accepted.

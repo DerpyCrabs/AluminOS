@@ -2,7 +2,7 @@ use aluminos_block::{BlockDevice,Completion,Error as Io,Geometry};
 use aluminos_ext4::{InspectJournal,JournalImage,Error};
 use std::{cell::RefCell,rc::Rc,collections::BTreeMap,fs::File,io::{Read,Seek,SeekFrom}};
 #[derive(Default,Clone)]
-struct State {volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,header:Option<(u64,u32)>}
+struct State {volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,header:Option<(u64,u32)>}
 enum Request {Read(u64,u32),Write(u64,Vec<u8>),Flush}
 struct Disk {file:File,state:Rc<RefCell<State>>,queue:Vec<Request>,delay:bool,reads:usize,readonly:bool,flush:bool}
 fn crc(mut c:u32,bytes:&[u8])->u32 {for &b in bytes {c^=u32::from(b);for _ in 0..8 {c=(c>>1)^if c&1!=0 {0x82f63b78}else{0};}}c}
@@ -23,6 +23,7 @@ impl BlockDevice for Disk {
         let Some(request)=self.queue.pop() else {return Ok(None);};
         match request {
             Request::Read(sector,count)=>{
+                if self.state.borrow().fail_read {return Err(Io::Device);}
                 let mut bytes=vec![0;count as usize*512];self.file.seek(SeekFrom::Start(sector*512)).unwrap();self.file.read_exact(&mut bytes).unwrap();
                 let mut state=self.state.borrow_mut();
                 // A reboot sees stable writes; a live reader sees volatile writes
@@ -468,5 +469,184 @@ fn writer_rejects_protected_destinations_before_publishing_io() {
         if mode==3 {blocks.push(JournalBlock{block:target,bytes:[1;4096]});}
         assert!(writer.commit(&blocks,200,0).is_err());
         assert_eq!(state.borrow().writes,before);
+    }
+}
+
+fn open_file(disk:Disk)->aluminos_ext4::ReadHandle<Disk> {
+    let mut open=aluminos_ext4::OpenPath::start(disk,"/extent-probe").unwrap();
+    for _ in 0..10000 {if let Some(file)=open.poll().unwrap(){return file;}}
+    panic!("file open timeout")
+}
+fn read_contents(disk:Disk)->Vec<u8> {
+    let mut file=open_file(disk);let mut bytes=Vec::new();let size=file.len();
+    while (bytes.len() as u64)<size {
+        file.read_at(bytes.len() as u64,65536).unwrap();let mut chunk=None;
+        for _ in 0..10000 {if let Some(done)=file.poll_read().unwrap(){chunk=Some(done);break;}}
+        bytes.extend(chunk.expect("read timeout"));
+    }
+    bytes
+}
+fn checkpoint(done:aluminos_ext4::Committed<Disk>)->Disk {
+    let mut write=done.checkpoint().unwrap();let mut durable=None;
+    for _ in 0..1000 {if let Some(done)=write.poll().unwrap(){durable=Some(done);break;}}
+    let mut finish=durable.unwrap().finish().unwrap();
+    for _ in 0..1000 {if let Some(done)=finish.poll().unwrap(){return done.into_device();}}
+    panic!("checkpoint timeout")
+}
+fn fresh_stable(stable:BTreeMap<u64,Vec<u8>>)->Disk {
+    let (disk,state)=setup();state.borrow_mut().stable=stable;disk
+}
+#[test]
+fn positional_overwrite_preserves_neighbors_and_passes_linux_fsck() {
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let before=state.borrow().stable.clone();let mut expected=read_contents(fresh_stable(before));
+    // Two sequential commits, including the last allocated block. Input is
+    // caller-owned and immediately changed to verify immutable submission.
+    let mut disk=disk;
+    for (offset,length,value) in [(113,2711,b'X'),(16*4096+7,4000,b'Y')] {
+        let mut input=vec![value;length];
+        let mut overwrite=open_file(disk).overwrite_at(offset,&input,123456789,987654321).unwrap();
+        input.fill(b'Z');let mut committed=None;
+        for _ in 0..10000 {
+            let polls=state.borrow().polls;
+            let done=overwrite.poll().unwrap();assert!(state.borrow().polls<=polls+1);
+            if done.is_some(){committed=done;break;}
+        }
+        assert!(matches!(overwrite.poll(),Err(Error::State)));
+        disk=checkpoint(committed.expect("overwrite timeout"));
+        expected[offset as usize..offset as usize+length].fill(value);
+        assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())),expected);
+    }
+    drop(disk);
+    // Materialize only the owned fixture plus stable device writes; Linux
+    // independently checks inode CRC, journal state, allocation and contents.
+    let source=std::path::PathBuf::from(std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap());
+    let output=source.parent().unwrap().join(format!("native-overwrite-{}.raw",std::process::id()));
+    std::fs::copy(&source,&output).unwrap();
+    use std::io::Write;
+    let mut image=std::fs::OpenOptions::new().write(true).open(&output).unwrap();
+    for (&sector,bytes) in &state.borrow().stable {image.seek(SeekFrom::Start(sector*512)).unwrap();image.write_all(bytes).unwrap();}
+    image.sync_all().unwrap();drop(image);
+    let check=std::process::Command::new("e2fsck").arg("-fn").arg(&output).output().unwrap();
+    assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+    let cat=std::process::Command::new("debugfs").args(["-R","cat /extent-probe"]).arg(&output).output().unwrap();
+    assert!(cat.status.success());assert_eq!(cat.stdout,expected);
+    let stat=std::process::Command::new("debugfs").args(["-R","stat /extent-probe"]).arg(&output).output().unwrap();
+    let stat=String::from_utf8(stat.stdout).unwrap();
+    // Exact seconds and encoded nanoseconds in the independent inode dump.
+    assert!(stat.contains("075bcd15:eb79a2c4"),"{stat}");
+}
+#[test]
+fn overwrite_rejects_holes_extension_busy_and_invalid_time_without_writes() {
+    for mode in 0..8 {
+        let (disk,state)=setup();let disk=clean_disk(disk);let mut file=open_file(disk);
+        let writes=state.borrow().writes;
+        let (offset,length,seconds,ns)=match mode {
+            0=>(4090,20,123,0), // starts in data but crosses into a hole
+            1=>(4096,1,123,0),
+            2=>(file.len()-2,3,123,0),
+            3=>(u64::MAX,2,123,0),
+            4=>(0,1,123,1_000_000_000),
+            5=>(0,1,0x80000000,0),
+            6=>{file.read_at(0,1).unwrap();(0,1,123,0)},
+            _=>(0,65537,123,0),
+        };
+        let result=file.overwrite_at(offset,&vec![b'X';length],seconds,ns);
+        match result {
+            Err(_)=>{},Ok(mut op)=>{
+                let mut failed=false;
+                for _ in 0..10000 {match op.poll(){Ok(None)=>{},Err(_)=>{failed=true;break;},Ok(Some(_))=>panic!("unsupported write committed")}}
+                assert!(failed);assert!(matches!(op.poll(),Err(Error::State)));
+            },
+        }
+        assert_eq!(state.borrow().writes,writes);
+    }
+}
+#[test]
+fn overwrite_data_and_inode_recover_together_at_each_commit_cut() {
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let old=state.borrow().stable.clone();let original=read_contents(fresh_stable(old.clone()));
+    let mut expected=original.clone();expected[77..3100].fill(b'W');
+    let mut overwrite=open_file(disk).overwrite_at(77,&vec![b'W';3023],123456789,987654321).unwrap();
+    let base=state.borrow().writes;let mut snapshots=Vec::new();let mut committed=None;
+    for _ in 0..10000 {
+        let done=overwrite.poll().unwrap();let ack=done.is_some();
+        if state.borrow().writes>base {
+            snapshots.push((state.borrow().stable.clone(),ack));
+            let mut early=state.borrow().stable.clone();early.extend(state.borrow().volatile.clone());snapshots.push((early,ack));
+        }
+        if ack {committed=done;break;}
+    }
+    let final_disk=checkpoint(committed.unwrap());drop(final_disk);
+    let final_stable=state.borrow().stable.clone();let mut ack_count=0;
+    // Find the inode table page modified by the checkpoint. Its bytes must
+    // recover atomically with data, including all neighboring inodes.
+    let query=std::process::Command::new("debugfs").args(["-R","imap /extent-probe"])
+        .arg(std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap()).output().unwrap();
+    assert!(query.status.success());
+    let mapping=String::from_utf8(query.stdout).unwrap();
+    let inode_sector=mapping.split("located at block ").nth(1).unwrap().split(',').next().unwrap().parse::<u64>().unwrap()*8;
+    let new_inode=&final_stable[&inode_sector];
+    for (stable,ack) in snapshots {
+        let clean=stable[&2][96]&4==0;
+        let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;
+        let disk=if clean {assert!(!ack);disk}else{clean_disk(disk)};
+        let actual=read_contents(disk);
+        assert!(actual==original||actual==expected,"partially recovered file");
+        let changed=actual==expected;
+        if changed {assert_eq!(reboot.borrow().stable.get(&inode_sector),Some(new_inode));}
+        else {assert_eq!(reboot.borrow().stable.get(&inode_sector),old.get(&inode_sector));}
+        if ack {assert!(changed);ack_count+=1;}
+    }
+    assert!(ack_count>0);
+}
+
+fn patch_inode(state:&Rc<RefCell<State>>,mutate:impl FnOnce(&mut [u8]))->(u64,Vec<u8>) {
+    let source=std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap();
+    let query=std::process::Command::new("debugfs").args(["-R","imap /extent-probe"]).arg(&source).output().unwrap();
+    assert!(query.status.success());let mapping=String::from_utf8(query.stdout).unwrap();
+    let location=mapping.split("located at block ").nth(1).unwrap();
+    let block=location.split(',').next().unwrap().parse::<u64>().unwrap();
+    let offset=usize::from_str_radix(location.split("offset 0x").nth(1).unwrap().trim(),16).unwrap();
+    let mut image=File::open(source).unwrap();let mut page=vec![0;4096];
+    image.seek(SeekFrom::Start(block*4096)).unwrap();image.read_exact(&mut page).unwrap();
+    if let Some(stable)=state.borrow().stable.get(&(block*8)){page.copy_from_slice(stable);}
+    let mut uuid=[0;16];image.seek(SeekFrom::Start(1024+104)).unwrap();image.read_exact(&mut uuid).unwrap();
+    let raw=&mut page[offset..offset+256];mutate(raw);
+    raw[124..126].fill(0);raw[130..132].fill(0);
+    let seed=crc(crc(crc(!0,&uuid),&12u32.to_le_bytes()),&raw[100..104]);
+    let checksum=crc(seed,raw);raw[124..126].copy_from_slice(&(checksum as u16).to_le_bytes());raw[130..132].copy_from_slice(&((checksum>>16) as u16).to_le_bytes());
+    state.borrow_mut().stable.insert(block*8,page.clone());(block*8,page)
+}
+#[test]
+fn overwrite_preserves_allocated_tail_beyond_partial_eof() {
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let size=69632u32-123;
+    patch_inode(&state,|raw|raw[4..8].copy_from_slice(&size.to_le_bytes()));
+    let original=read_contents(fresh_stable(state.borrow().stable.clone()));assert_eq!(original.len(),size as usize);
+    let mut op=open_file(disk).overwrite_at(u64::from(size)-19,&[b'Z';19],200,0).unwrap();let mut done=None;
+    for _ in 0..10000 {if let Some(c)=op.poll().unwrap(){done=Some(c);break;}}
+    let disk=checkpoint(done.unwrap());let mut expected=original;expected[size as usize-19..].fill(b'Z');
+    assert_eq!(read_contents(disk),expected);
+    let query=std::process::Command::new("debugfs").args(["-R","bmap /extent-probe 16"])
+        .arg(std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap()).output().unwrap();
+    let sector=String::from_utf8(query.stdout).unwrap().trim().parse::<u64>().unwrap()*8;
+    assert!(state.borrow().stable[&sector][4096-123..].iter().all(|&b|b==b'Q'));
+}
+#[test]
+fn overwrite_rejects_policy_flags_stale_inode_and_read_errors_before_any_write() {
+    for mode in 0..5 {
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        if mode<3 {patch_inode(&state,|raw|match mode {
+            0=>raw[32..36].copy_from_slice(&0x80010u32.to_le_bytes()), // immutable
+            1=>raw[32..36].copy_from_slice(&0x80020u32.to_le_bytes()), // append-only
+            _=>{let bits=u16::from_le_bytes(raw[..2].try_into().unwrap())|0o4000;raw[..2].copy_from_slice(&bits.to_le_bytes());},
+        });}
+        let file=open_file(disk);let before=state.borrow().writes;
+        if mode==3 {patch_inode(&state,|raw|raw[12..16].copy_from_slice(&123u32.to_le_bytes()));}
+        if mode==4 {state.borrow_mut().fail_read=true;}
+        let mut op=file.overwrite_at(17,b"replacement",200,0).unwrap();let mut failed=false;
+        for _ in 0..10000 {match op.poll(){Ok(None)=>{},Err(_)=>{failed=true;break;},Ok(Some(_))=>panic!("invalid write committed")}}
+        assert!(failed);assert_eq!(state.borrow().writes,before);assert!(matches!(op.poll(),Err(Error::State)));
     }
 }

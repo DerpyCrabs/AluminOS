@@ -16,6 +16,7 @@ pub struct TestDisk {
     replay: Option<usize>,
     finalization: Option<(usize,Vec<u8>,Vec<u8>)>,
     finish: bool,
+    overwrite:Vec<(usize,Vec<u8>)>,
     device: u64,
     inode: u64,
 }
@@ -50,7 +51,7 @@ impl TestDisk {
         file.sync_all().map_err(|e|e.to_string())?;
         let mut initial=Vec::new();file.read_to_end(&mut initial).map_err(|e|e.to_string())?;
         let m=file.metadata().map_err(|e|e.to_string())?;
-        Ok(Self{path,file,initial,readonly:true,replay:None,finalization:None,finish:false,device:m.dev(),inode:m.ino()})
+        Ok(Self{path,file,initial,readonly:true,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino()})
     }
 
     pub fn create_ext4_replay(directory: &Path) -> Result<Self, String> {Self::create_ext4_seed(directory,false)}
@@ -69,6 +70,10 @@ impl TestDisk {
         let clean:Vec<u8>=serde_json::from_value(seed["clean"].clone()).map_err(|e|e.to_string())?;
         if journal%4096!=0 || journal>disk.initial.len()-4096 || empty.len()!=4096 || clean.len()!=1024 {return Err("ext4 seed finalization".into());}
         disk.finalization=Some((journal,empty,clean));
+        disk.overwrite=serde_json::from_value(seed["overwrite"].clone()).map_err(|e|e.to_string())?;
+        for (offset,bytes) in &disk.overwrite {
+            if offset%4096!=0||*offset>disk.initial.len()-4096||bytes.len()!=4096{return Err("ext4 overwrite oracle range".into());}
+        }
         if offset%4096!=0 || offset<4096 || offset>disk.initial.len()-4096 {return Err("ext4 replay seed range".into());}
         disk.file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
         disk.initial.clear();disk.file.read_to_end(&mut disk.initial).map_err(|e|e.to_string())?;
@@ -99,7 +104,7 @@ impl TestDisk {
             initial,
             readonly,
             replay: None,
-            finalization:None,finish:false,
+            finalization:None,finish:false,overwrite:Vec::new(),
             device: m.dev(),
             inode: m.ino(),
         })
@@ -134,6 +139,7 @@ impl TestDisk {
             let (offset,header,superblock)=self.finalization.as_ref().ok_or("ext4 finalization expectation")?;
             expected[*offset..*offset+4096].copy_from_slice(header);
             expected[1024..2048].copy_from_slice(superblock);
+            for (offset,bytes) in &self.overwrite {expected[*offset..*offset+4096].copy_from_slice(bytes);}
         }
         if actual != expected {
             let differences:Vec<_>=actual.iter().zip(&expected).enumerate().filter_map(|(offset,(a,b))|(a!=b).then_some(offset)).take(8).collect();
@@ -154,6 +160,7 @@ impl TestDisk {
                 let output=Command::new("debugfs").args(["-R","cat /extent-probe"]).arg(&checked).output().map_err(|e|e.to_string())?;
                 let mut content=fs::read(self.path.with_file_name("ext4-input.bin")).map_err(|e|e.to_string())?;
                 content[..4096].fill(b'R');
+                if self.finish {content[113..2824].fill(b'X');}
                 if !output.status.success() || output.stdout!=content {return Err("ext4 recovered whole-file mismatch".into());}
             }
             let output=Command::new("e2fsck").arg("-fn").arg(&checked).output().map_err(|e|e.to_string())?;
@@ -312,6 +319,6 @@ pub fn classify_ext4(serial: &str) -> Result<(), String> {
 
 pub fn classify_ext4_replay(serial: &str) -> Result<(), String> {
     let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ") || line.starts_with("AluminOS: TEST ") || line.starts_with("AluminOS: BLOCK FAIL")).collect();
-    if lines != ["AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved", "AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2 mount=verified paths=verified", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 replay evidence".into());}
+    if lines != ["AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved", "AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2 mount=verified paths=verified", "AluminOS: EXT4 overwrite offset=113 bytes=2711 data=journaled inode=journaled checkpoint=verified", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 replay evidence".into());}
     Ok(())
 }

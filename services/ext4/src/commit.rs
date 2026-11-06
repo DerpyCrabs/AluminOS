@@ -8,6 +8,7 @@ use core::ffi::{c_int,c_void};
 use crate::{Error,InspectJournal,JournalImage,ReplayPlan,ReplayWrite,status};
 use crate::journal::{EncodedTransaction,JournalBlock};
 unsafe extern "C" {
+    fn aluminos_ext4_inode_touch(input:*const c_void,length:usize,capacity:u64,number:u32,raw:*mut c_void,len:usize,seconds:u64,nanoseconds:u32)->c_int;
     fn aluminos_ext4_begin_write(input:*const c_void,length:usize,capacity:u64,output:*mut c_void)->c_int;
     fn aluminos_jbd2_activate(input:*const c_void,length:usize,sequence:u32,start:u32,output:*mut c_void)->c_int;
 }
@@ -35,6 +36,12 @@ fn buffer(length:usize)->Result<Vec<u8>,Error> {
     let mut bytes=Vec::new();bytes.try_reserve_exact(length).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;bytes.resize(length,0);Ok(bytes)
 }
 impl<D:BlockDevice> WriteJournal<D> {
+    pub(crate) fn touch_inode(&self,number:u32,raw:&mut [u8],seconds:u64,nanoseconds:u32)->Result<(),Error> {
+        // SAFETY: owned superblock and exclusive inode bytes remain live; C
+        // checks lengths and checksum before mutation and retains no pointers.
+        status(unsafe {aluminos_ext4_inode_touch(self.image.superblock.as_ptr().cast(),self.image.superblock.len(),self.image.device.geometry().sectors*512,number,raw.as_mut_ptr().cast(),raw.len(),seconds,nanoseconds)})
+    }
+
     pub fn commit(mut self,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32)->Result<Commit<D>,Error> {
         let parameters=self.image.parameters;
         let start=parameters[2];let sequence=(parameters[4] as u32).wrapping_add(1);

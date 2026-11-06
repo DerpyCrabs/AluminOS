@@ -17,7 +17,7 @@ def prepare(source,work):
     group=group[:start]+'\t/* Admission rejects non-metadata_csum volumes. */\n\t__builtin_trap();\n'+group[end:]
     inode=(source/'fs/ext4/inode.c').read_text()
     funcs=sup[:sup.index('#include')]+group+'\n'+inode[:inode.index('#include')]
-    for name in ('static __u32 ext4_inode_csum(', 'static int ext4_inode_csum_verify('):
+    for name in ('static __u32 ext4_inode_csum(', 'static int ext4_inode_csum_verify(', 'void ext4_inode_csum_set('):
         start=inode.index(name); end=inode.index('\n}\n',start)+3
         funcs+=inode[start:end]+'\n'
     bitmap=(source/'fs/ext4/bitmap.c').read_text()

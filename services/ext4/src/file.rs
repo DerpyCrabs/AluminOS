@@ -97,7 +97,7 @@ impl<D:BlockDevice> InspectFile<D> {
                     let limit=if reserving {inode.size/4096} else {1u64<<32};
                     let (device,superblock)=op.into_parts();
                     if self.superblock.is_empty(){self.superblock=superblock;}
-                    self.state=State::Reading(Reading{device,inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,cache:Vec::new(),reserving,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
+                    self.state=State::Reading(Reading{device,inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,last_data:None,full_blocks:false,cache:Vec::new(),reserving,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
                 }
             },
             State::Reading(mut reader)=>{
@@ -133,7 +133,7 @@ impl<D:BlockDevice> InspectFile<D> {
 enum Pending {Node(u64),Data(u64)}
 struct Reading<D:BlockDevice> {
     device:D,inode:Inode,ranges:ReservedRanges,root_depth:u32,depth:u32,parent:u32,logical:u32,
-    pending:Option<Pending>,cache:Vec<(u64,Vec<u8>)>,
+    pending:Option<Pending>,last_data:Option<u64>,full_blocks:bool,cache:Vec<(u64,Vec<u8>)>,
     limit:u64,reserving:bool,journal_start:Option<u64>,reserved:Vec<(u64,u64)>,nodes:Vec<u64>,journal_map:Vec<(u64,u64,u64)>,
 }
 impl<D:BlockDevice> Reading<D> {
@@ -154,8 +154,9 @@ impl<D:BlockDevice> Reading<D> {
             if sector!=block*8 || data.len()!=4096 {return Err(Error::Corrupt);}
             self.pending=None;
             match pending {
-                Pending::Data(_)=>{
-                    data.truncate((self.inode.size-offset).min(4096) as usize);
+                Pending::Data(block)=>{
+                    self.last_data=Some(block);
+                    if !self.full_blocks {data.truncate((self.inode.size-offset).min(4096) as usize);}
                     self.logical+=1;self.depth=self.root_depth;self.parent=0;self.limit=if self.reserving {self.inode.size/4096} else {1u64<<32};
                     return Ok(Some(FileEvent::Chunk{offset,bytes:data}));
                 }
@@ -185,6 +186,7 @@ impl<D:BlockDevice> Reading<D> {
         crate::status(unsafe {aluminos_ext4_extent_limit(input.as_ptr().cast(),input.len(),self.limit)})?;
         match kind {
             0|3=>{
+                self.last_data=None;
                 if self.reserving {return Err(Error::Corrupt);}
                 let offset=u64::from(self.logical)*4096;
                 let len=(self.inode.size-offset).min(4096) as usize;
@@ -278,7 +280,7 @@ impl<D:BlockDevice> InspectJournal<D> {
                     let root_depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     if root_depth>5 {return Err(Error::Corrupt);}
                     let limit=inode.size/4096;
-                    self.state=JournalState::Map(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,cache:Vec::new(),reserving:true,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
+                    self.state=JournalState::Map(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,last_data:None,full_blocks:false,cache:Vec::new(),reserving:true,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
                 },
             },
             JournalState::Map(mut reader)=>{
@@ -368,3 +370,7 @@ impl<D:BlockDevice> ReadHandle<D> {
 #[path="session.rs"]
 mod session;
 pub use session::{ReadMount,ReadSession,FileId,SessionEvent};
+
+#[path="overwrite.rs"]
+mod overwrite;
+pub use overwrite::Overwrite;
