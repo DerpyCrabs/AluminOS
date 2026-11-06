@@ -18,6 +18,8 @@ mod browser_gpu;
 mod boot_memory;
 #[cfg(feature="test-block")]
 mod block_guest;
+#[cfg(feature="test-ext4-read")]
+mod ext4_guest;
 #[cfg(feature="test-block-fault")]
 mod block_fault;
 #[cfg(all(feature="test-block-fault",not(any(feature="test-block-short-used",feature="test-block-bad-used-id",feature="test-block-timeout"))))]
@@ -929,7 +931,10 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         }
         #[cfg(feature="test-block")]
         {
+            #[cfg(not(feature="test-ext4-read"))]
             let result=block_guest::run(namespace.block.take().expect("modern test block"),frames,&mut console);
+            #[cfg(feature="test-ext4-read")]
+            let result=ext4_guest::run(namespace.block.take().expect("modern ext4 test block"),&mut console);
             if let Err(error)=result {writeln!(console,"AluminOS: BLOCK FAIL {error}").ok();}
             writeln!(console,"AluminOS: TEST {}",if result.is_ok(){"PASS"}else{"FAIL"}).ok();
             console.drain().ok();board::exit(result.is_ok(),summary.psci);

@@ -152,6 +152,7 @@ dependencies = [
  "aluminos-desktop",
  "aluminos-display",
  "aluminos-executor",
+ "aluminos-ext4",
  "aluminos-filesystem",
  "aluminos-font",
  "aluminos-hda",

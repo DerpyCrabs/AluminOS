@@ -22,6 +22,33 @@ pub fn initial_bytes() -> Vec<u8> {
         .collect()
 }
 impl TestDisk {
+    /// No caller-supplied image: construct a fresh disposable ext4 volume.
+    pub fn create_ext4(directory: &Path) -> Result<Self, String> {
+        let directory=fs::canonicalize(directory).map_err(|e|e.to_string())?;
+        let path=directory.join("block-test.raw");
+        let mut file=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path).map_err(|e|e.to_string())?;
+        file.set_len(128*1024*1024).map_err(|e|e.to_string())?;
+        let run=|command: &mut Command, name: &str| -> Result<(),String> {
+            let output=command.output().map_err(|e|e.to_string())?;
+            fs::write(directory.join(format!("ext4-{name}.stdout")),&output.stdout).map_err(|e|e.to_string())?;
+            fs::write(directory.join(format!("ext4-{name}.stderr")),&output.stderr).map_err(|e|e.to_string())?;
+            if !output.status.success(){return Err(format!("ext4 {name} failed"));} Ok(())
+        };
+        run(Command::new("mke2fs").args(["-t","ext4","-F","-b4096","-I256","-O","none,has_journal,extent,64bit,metadata_csum,dir_index,filetype,flex_bg,sparse_super,large_file,huge_file,extra_isize","-E","lazy_itable_init=0,lazy_journal_init=0"]).arg(&path),"mkfs")?;
+        let payload=directory.join("ext4-input.bin");
+        let content: Vec<u8>=(0..17).flat_map(|block|std::iter::repeat_n(if block%2==0 {65+block} else {0},4096)).collect();
+        fs::write(&payload,content).map_err(|e|e.to_string())?;
+        run(Command::new("debugfs").args(["-w","-R"]).arg(format!("write {} /extent-probe",payload.display())).arg(&path),"populate")?;
+        run(Command::new("debugfs").arg("-R").arg("stat /extent-probe").arg(&path),"stat")?;
+        let stat=fs::read_to_string(directory.join("ext4-stat.stdout")).map_err(|e|e.to_string())?;
+        if !stat.starts_with("Inode: 12 ") || !stat.contains("Size: 69632") || !stat.contains("(ETB0)") {return Err("unexpected ext4 fixture inode/size/extent depth".into());}
+        run(Command::new("e2fsck").arg("-fn").arg(&path),"before-fsck")?;
+        file.sync_all().map_err(|e|e.to_string())?;
+        let mut initial=Vec::new();file.read_to_end(&mut initial).map_err(|e|e.to_string())?;
+        let m=file.metadata().map_err(|e|e.to_string())?;
+        Ok(Self{path,file,initial,readonly:true,device:m.dev(),inode:m.ino()})
+    }
+
     pub fn create(directory: &Path, readonly: bool) -> std::io::Result<Self> {
         let directory = fs::canonicalize(directory)?;
         let path = directory.join("block-test.raw");
@@ -52,7 +79,7 @@ impl TestDisk {
         if !m.is_file()
             || m.dev() != self.device
             || m.ino() != self.inode
-            || m.len() != BYTES as u64
+            || m.len() != self.initial.len() as u64
         {
             return Err("test disk identity/size changed".into());
         }
@@ -72,8 +99,15 @@ impl TestDisk {
         if actual != expected {
             return Err("whole test image differs; only the intended sector may change".into());
         }
+        if self.initial.len()!=BYTES {
+            let output=Command::new("e2fsck").arg("-fn").arg(&self.path).output().map_err(|e|e.to_string())?;
+            fs::write(self.path.with_file_name("ext4-after-fsck.stdout"),&output.stdout).map_err(|e|e.to_string())?;
+            fs::write(self.path.with_file_name("ext4-after-fsck.stderr"),&output.stderr).map_err(|e|e.to_string())?;
+            if !output.status.success(){return Err("ext4 post-run e2fsck failed".into());}
+        }
+        let bytes=self.initial.len();
         Ok(format!(
-            "whole-image=verified bytes={BYTES} changed-sectors={}\n",
+            "whole-image=verified bytes={bytes} changed-sectors={}\n",
             if self.readonly { 0 } else { 1 }
         ))
     }
@@ -211,5 +245,11 @@ pub fn classify_fault(serial: &str, kind: &str) -> Result<(), String> {
     {
         return Err("wrong scalar/identity/order/retirement fault evidence".into());
     }
+    Ok(())
+}
+
+pub fn classify_ext4(serial: &str) -> Result<(), String> {
+    let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ") || line.starts_with("AluminOS: TEST ") || line.starts_with("AluminOS: BLOCK FAIL")).collect();
+    if lines != ["AluminOS: EXT4 read inode=12 bytes=69632 chunks=17 holes=8 content=verified", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 read evidence".into());}
     Ok(())
 }

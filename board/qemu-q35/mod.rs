@@ -82,7 +82,7 @@ pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("smp-network-launch-contract.txt"
 #[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-launch-contract.txt");
 
-#[cfg(all(feature="test-block-ro",not(feature="test-block-fault")))]
+#[cfg(all(feature="test-block-ro",not(feature="test-block-fault"),not(feature="test-ext4-read")))]
 #[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-ro-launch-contract.txt");
 
@@ -125,3 +125,6 @@ pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-nvidia-launch-contract.t
 
 #[cfg(feature="test-mesa-nvidia")]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-nvidia-launch-contract.txt");
+
+#[cfg(feature="test-ext4-read")]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("ext4-read-launch-contract.txt");

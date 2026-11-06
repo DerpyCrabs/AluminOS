@@ -221,3 +221,34 @@ fn observed_fault_requires_real_scalar_identity_sticky_rejection_and_retained_fr
     assert!(block::classify_fault(&fault_serial("timeout"), "short-used").is_err());
     assert!(block::classify_fault(&fault_serial("timeout"), "unknown").is_err());
 }
+
+#[test]
+fn ext4_fixture_is_owned_readonly_and_detects_changed_bytes() {
+    let directory=directory();
+    let mut disk=TestDisk::create_ext4(&directory).unwrap();
+    assert!(TestDisk::create_ext4(&directory).is_err());
+    assert_eq!(fs::metadata(disk.path()).unwrap().len(),128*1024*1024);
+    assert!(disk.verify().unwrap().contains("changed-sectors=0"));
+    let mut file=fs::OpenOptions::new().write(true).open(disk.path()).unwrap();
+    file.seek(SeekFrom::Start(128*1024*1024-1)).unwrap();
+    file.write_all(&[255]).unwrap();file.sync_all().unwrap();
+    assert!(disk.verify().is_err());
+}
+#[test]
+fn ext4_profile_and_evidence_are_distinct_from_raw_block() {
+    let case=ImageCase::Ext4Read;
+    assert!(case.is_block() && case.block_read_only());
+    for arch in [Arch::Aarch64,Arch::X86_64] {
+        let fat=PathBuf::from("/tmp/ext4-test/fat");
+        let args=qemu_args_for_case(arch,&fat,&PathBuf::from("/tmp/CODE.fd"),&PathBuf::from("/tmp/VARS.fd"),case);
+        launch::validate_base_for_case(arch,case,&args).unwrap();
+        let contract=std::str::from_utf8(launch::contract_for_case(arch,case)).unwrap();
+        assert!(contract.contains("fresh-owned-ext4-134217728-bytes"));
+        assert!(!contract.contains("fresh-owned-raw-65536-bytes"));
+    }
+    let good="AluminOS: EXT4 read inode=12 bytes=69632 chunks=17 holes=8 content=verified\nAluminOS: EXT4 PASS\nAluminOS: TEST PASS\n";
+    block::classify_ext4(good).unwrap();
+    for bad in [good.replace("69632","69631"),good.replace("holes=8","holes=7"),good.replace("AluminOS: EXT4 PASS\n",""),format!("{good}AluminOS: BLOCK FAIL corrupt\n"),format!("{good}{good}")] {
+        assert!(block::classify_ext4(&bad).is_err());
+    }
+}

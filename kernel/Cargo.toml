@@ -47,6 +47,7 @@ test-fail = []
 test-component-fatal = []
 test-display = []
 test-audio = ["test-display"]
+test-ext4-read = ["test-block-ro", "dep:aluminos-ext4"]
 test-block = []
 test-block-ro = ["test-block"]
 test-block-fault = ["test-block-ro"]
@@ -101,6 +102,7 @@ test-memory-execute-data = ["test-memory"]
 test-memory-retired-alias = ["test-memory"]
 
 [dependencies]
+aluminos-ext4 = { path = "../services/ext4", optional = true }
 aluminos-hda = { path = "../drivers/hda" }
 aluminos-audio = { path = "../drivers/audio" }
 aluminos-block = { path = "../drivers/block" }
