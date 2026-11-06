@@ -13,10 +13,10 @@ unsafe extern "C" {
 #[derive(Debug)]
 pub struct ReservedRanges { pub(crate) journal:u32, blocks:u64, ranges:Vec<(u64,u64)> }
 impl ReservedRanges {
-    pub(crate) fn include_journal(mut self,extra:Vec<(u64,u64)>)->Result<Self,Error> {
+    pub(crate) fn include_journal(mut self,extra:&[(u64,u64)])->Result<Self,Error> {
         if extra.is_empty() {return Err(Error::Corrupt);}
         self.ranges.try_reserve(extra.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        self.ranges.extend(extra);self.ranges.sort_unstable();
+        self.ranges.extend_from_slice(extra);self.ranges.sort_unstable();
         if self.ranges.windows(2).any(|w|w[0].1>w[1].0) {return Err(Error::Corrupt);}
         Ok(self)
     }

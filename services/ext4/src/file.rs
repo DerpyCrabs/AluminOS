@@ -71,7 +71,7 @@ impl<D:BlockDevice> InspectFile<D> {
             State::Reading(mut reader)=>{
                 let result=reader.poll()?;
                 if matches!(result,Some(FileEvent::End)) && reader.reserving {
-                    let ranges=reader.ranges.include_journal(reader.reserved)?;
+                    let ranges=reader.ranges.include_journal(&reader.reserved)?;
                     let physical=reader.journal_start.ok_or(Error::Corrupt)?;
                     reader.device.try_read(physical*8,8).map_err(Error::Io)?;
                     self.state=State::Header(reader.device,ranges,physical,(reader.inode.size/4096) as u32);
@@ -196,7 +196,7 @@ unsafe extern "C" {
 /// Owns the original dirty metadata and device. This is not a clean volume or
 /// permission to write replay output; recovery must retain this ownership.
 pub struct JournalImage<D:BlockDevice> {
-    device:D,superblock:Vec<u8>,ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,bytes:Vec<u8>,parameters:[u64;7],inode_blocks:u32,
+    pub(crate) device:D,pub(crate) superblock:Vec<u8>,ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,pub(crate) bytes:Vec<u8>,pub(crate) parameters:[u64;7],inode_blocks:u32,pub(crate) journal_reserved:Vec<(u64,u64)>,
 }
 impl<D:BlockDevice> JournalImage<D> {
     pub fn bytes(&self)->&[u8] {&self.bytes}
@@ -238,9 +238,9 @@ impl<D:BlockDevice> InspectJournal<D> {
             JournalState::Map(mut reader)=>{
                 if !matches!(reader.poll()?,Some(FileEvent::End)) {self.state=JournalState::Map(reader);return Ok(None);}
                 let physical=reader.journal_start.ok_or(Error::Corrupt)?;
-                let ranges=reader.ranges.include_journal(reader.reserved)?;
+                let ranges=reader.ranges.include_journal(&reader.reserved)?;
                 reader.device.try_read(physical*8,8).map_err(Error::Io)?;
-                let image=JournalImage{device:reader.device,superblock:core::mem::take(&mut self.superblock),ranges,map:reader.journal_map,bytes:Vec::new(),parameters:[0;7],inode_blocks:(reader.inode.size/4096) as u32};
+                let image=JournalImage{device:reader.device,superblock:core::mem::take(&mut self.superblock),ranges,map:reader.journal_map,bytes:Vec::new(),parameters:[0;7],inode_blocks:(reader.inode.size/4096) as u32,journal_reserved:reader.reserved};
                 self.state=JournalState::Read(image,0,physical,8);Ok(None)
             },
             JournalState::Read(mut image,logical,physical,sectors)=>{
