@@ -36,7 +36,7 @@ pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:
 /// checkpoint barriers and checksum-validated inode refresh. Retained unlink
 /// keeps the volume dirty until the last descriptor closes. While an orphan
 /// is live, reads, opens, in-place writes, bounded append/shrink, sync and close
-/// remain available; namespace mutations still return Unsupported.
+/// remain available, as do rename and hardlink; further unlink remains Unsupported.
 /// This conservative write policy is synchronous, not a writeback cache.
 pub struct WriteSession<D:BlockDevice> {session:ReadSession<D>}
 impl<D:BlockDevice> core::ops::Deref for WriteSession<D> {
@@ -83,7 +83,7 @@ impl<D:BlockDevice> WriteSession<D> {
     }
     fn namespace_change(&mut self,directory:FileId,old:&str,destination:FileId,new:&str,seconds:u64,ns:u32,kind:Kind)->Result<(),Error> {
         let s=&mut self.session;
-        if s.journal.is_some(){return Err(Error::Unsupported)}
+        if s.journal.is_some()&&kind==Kind::Unlink{return Err(Error::Unsupported)}
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
         if s.kind(destination)?!=FileKind::Directory||s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported);}
         super::namespace::validate_name(old.as_bytes())?;super::namespace::validate_name(new.as_bytes())?;
@@ -97,8 +97,8 @@ impl<D:BlockDevice> WriteSession<D> {
         }
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else{unreachable!()};
         s.state=match kind {
-            Kind::Link=>State::Linking(crate::Link::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?,parents,destination),
-            Kind::Rename=>State::Renaming(crate::Rename::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?,parents,directory),
+            Kind::Link=>State::Linking(if let Some(journal)=s.journal.take(){crate::Link::owned(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns,journal)?}else{crate::Link::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?},parents,destination),
+            Kind::Rename=>State::Renaming(if let Some(journal)=s.journal.take(){crate::Rename::owned(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns,journal)?}else{crate::Rename::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?},parents,directory),
             Kind::Unlink=>State::Unlinking(crate::Unlink::admitted(device,ranges,number,old.as_bytes(),seconds,ns,open_inodes)?,number,directory),
         };Ok(())
     }
@@ -319,7 +319,7 @@ impl<D:BlockDevice> ReadSession<D> {
                     let refresh=RefreshSet{numbers:[parents[1],op.target()?,0],next:0,event:SessionEvent::Linked{directory}};
                     self.state=State::Checkpoint(done.checkpoint()?,refresh);Ok(None)
                 },
-                Err(error)=>{if let Ok((device,ranges))=op.into_unmodified(){self.state=State::Idle(device,ranges);}Err(error)},
+                Err(error)=>{let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}Err(error)},
             },
             State::Renaming(mut op,parent,directory)=>match op.poll() {
                 Ok(None)=>{self.state=State::Renaming(op,parent,directory);Ok(None)},
@@ -327,7 +327,7 @@ impl<D:BlockDevice> ReadSession<D> {
                     let refresh=RefreshSet{numbers:[parent[0],op.target()?,if parent[1]!=parent[0]{parent[1]}else{0}],next:0,event:SessionEvent::Renamed{directory}};
                     self.state=State::Checkpoint(done.checkpoint()?,refresh);Ok(None)
                 },
-                Err(error)=>{if let Ok((device,ranges))=op.into_unmodified(){self.state=State::Idle(device,ranges);}Err(error)},
+                Err(error)=>{let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}Err(error)},
             },
             State::Checkpoint(mut op,refresh)=>match op.poll()? {
                 None=>{self.state=State::Checkpoint(op,refresh);Ok(None)},

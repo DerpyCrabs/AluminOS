@@ -2028,3 +2028,65 @@ fn live_append_power_cuts_preserve_neighbor_transaction_and_reclaim_orphan(){
         assert!(actual==original||actual==expected);if ack{assert_eq!(actual,expected);}
     }
 }
+#[test]
+fn live_namespace_rename_and_link_keep_orphan_handles_and_recoverable_errors(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.open_directory("/lost+found").unwrap();let SessionEvent::Opened(dir)=session_event(&mut session)else{panic!("dir")};
+    session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+    session.rename_to_noreplace(dir,"nested",root,"root-full",123456790,0).unwrap();
+    let mut rejected=false;for _ in 0..1000{match session.poll(){Ok(None)=>{},Err(Error::Exists)=>{rejected=true;break},_=>panic!("unexpected namespace event")}}assert!(rejected);
+    session.rename_to_noreplace(dir,"missing",root,"moved",123456790,0).unwrap();
+    let mut rejected=false;for _ in 0..1000{match session.poll(){Ok(None)=>{},Err(Error::NotFound)=>{rejected=true;break},_=>panic!("unexpected namespace event")}}assert!(rejected);
+    session.rename_to_noreplace(dir,"nested",root,"moved",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Renamed{..}));
+    session.link(root,"moved",dir,"alias",123456791,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Linked{..}));
+    session.rename_noreplace(root,"moved","renamed",123456792,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Renamed{..}));
+    session.open_path("/lost+found/alias").unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("alias")};
+    session.overwrite_at(alias,0,b"linked",123456793,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
+    session.open_path("/renamed").unwrap();let SessionEvent::Opened(renamed)=session_event(&mut session)else{panic!("renamed")};
+    session.read_at(renamed,0,6).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"linked"));
+    session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"RRRR"));
+    session.close(file).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(f) if f==file));
+    for id in [root,dir,alias,renamed]{session.close(id).unwrap();}assert!(session.release().is_ok());
+    let path=save_image(&state.borrow(),"live-namespace");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+}
+#[test]
+fn live_namespace_power_cuts_preserve_atomic_rename_and_link(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for link in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,_file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        session.open_directory("/lost+found").unwrap();let SessionEvent::Opened(dir)=session_event(&mut session)else{panic!("dir")};
+        session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+        if link{session.link(dir,"nested",root,"new",123456790,0).unwrap()}else{session.rename_to_noreplace(dir,"nested",root,"new",123456790,0).unwrap()}
+        let mut cuts=Vec::new();let mut finished=false;
+        for _ in 0..10000{
+            let done=session.poll().unwrap();let ack=if link{matches!(done,Some(SessionEvent::Linked{..}))}else{matches!(done,Some(SessionEvent::Renamed{..}))};
+            assert!(done.is_none()||ack);let s=state.borrow();cuts.push((s.stable.clone(),ack));
+            let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));
+            if ack{finished=true;break}
+        }
+        assert!(finished);
+        for (stable,ack) in cuts{
+            let disk=clear_orphans(fresh_stable(stable));
+            let mut session=ReadSession::from_handle(open_named(disk,"/root-full")).unwrap().0.into_writable().ok().unwrap();
+            session.open_path("/new").unwrap();let mut added=false;
+            for _ in 0..1000{match session.poll(){Ok(None)=>{},Ok(Some(SessionEvent::Opened(id)))=>{added=true;session.close(id).unwrap();break},Err(Error::NotFound)=>break,_=>panic!("unexpected namespace event")}}
+            if ack{assert!(added)}
+            session.open_path("/lost+found/nested").unwrap();let mut old=false;
+            for _ in 0..1000{match session.poll(){Ok(None)=>{},Ok(Some(SessionEvent::Opened(id)))=>{old=true;session.close(id).unwrap();break},Err(Error::NotFound)=>break,_=>panic!("unexpected namespace event")}}
+            assert_eq!(old,link||!added);
+        }
+    }
+}
+#[test]
+fn live_namespace_failed_flush_never_acknowledges(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,_file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+    state.borrow_mut().fail_flush=true;session.rename_noreplace(root,"root-full","renamed",123456790,0).unwrap();let mut failed=false;
+    for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed rename acknowledged")}}
+    assert!(failed);assert!(session.release().is_err());drop(clear_orphans(fresh_stable(state.borrow().stable.clone())));
+}
