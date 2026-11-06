@@ -20,6 +20,7 @@ pub fn encode(e: DirectoryEntry<'_>, next: u64, out: &mut [u8]) -> Result<usize>
         FileKind::Regular => 8,
         FileKind::Directory => 4,
         FileKind::Diagnostic => 2,
+        FileKind::Symlink => 10,
     };
     out[19..19 + e.name.len()].copy_from_slice(e.name);
     Ok(n)

@@ -32,6 +32,10 @@ pub fn errno(error: Error) -> i32 {
         Error::Io => 5,
         Error::Unsupported => 95,
         Error::BadHandle => 9,
+        Error::NoSpace => 28,
+        Error::DirectoryNotEmpty => 39,
+        Error::TooManyLinks => 31,
+        Error::SymlinkLoop => 40,
     }
 }
 pub const O_CLOEXEC: i32 = 0o2000000;

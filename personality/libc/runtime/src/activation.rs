@@ -72,6 +72,7 @@ impl StatPolicy {
             FileKind::Regular => 0o100000,
             FileKind::Directory => 0o040000,
             FileKind::Diagnostic => 0o020000,
+            FileKind::Symlink => 0o120000,
         };
         Ok(abi::Stat {
             device: self.device,

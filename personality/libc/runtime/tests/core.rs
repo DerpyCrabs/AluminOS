@@ -216,3 +216,32 @@ fn fontconfig_largefile_read_is_native_64_bit_read() {
     assert_eq!(abi::open(abi::O_LARGEFILE | abi::O_CLOEXEC, 0), Ok(base));
     assert_eq!(abi::open(abi::O_LARGEFILE | 0x40000000, 0), Err(Error::Unsupported));
 }
+
+#[test]
+fn persistent_filesystem_errors_remain_distinct_from_memory_and_io_failures() {
+    for (error, number) in [(Error::NoSpace,28),(Error::DirectoryNotEmpty,39),
+        (Error::TooManyLinks,31),(Error::SymlinkLoop,40),
+        (Error::Exhausted,12),(Error::Io,5)] {
+        assert_eq!(abi::errno(error),number);
+    }
+}
+
+#[test]
+fn symlink_metadata_and_directory_records_preserve_the_link_kind() {
+    use aluminos_libc_native_runtime::{activation::{StatPolicy,Principal},directory};
+    let policy=StatPolicy{storage:2,device:91,principal:Principal{uid:12,gid:34},
+        block_size:4096,read_mode:0o444,write_mode:0o222,execute_mode:0o111,diagnostic_device:92};
+    let time=Timestamp{seconds:123456789,nanos:123};
+    let metadata=Metadata{object:17,storage:2,kind:FileKind::Symlink,length:15,links:2,
+        permissions:Permissions{read:true,write:true,execute:true},accessed:time,modified:time,changed:time};
+    let stat=policy.convert(metadata).unwrap();
+    assert_eq!(stat.mode,0o120777);assert_eq!(stat.inode,17);assert_eq!(stat.size,15);
+    assert_eq!(stat.links,2);assert_eq!(stat.special_device,0);
+    let mut bytes=[0xff;64];
+    let length=directory::encode(DirectoryEntry{object:17,kind:FileKind::Symlink,name:b"link"},32,&mut bytes).unwrap();
+    assert_eq!(length,24);assert_eq!(bytes[18],10);assert_eq!(&bytes[19..24],b"link\0");
+    assert_eq!(u64::from_le_bytes(bytes[0..8].try_into().unwrap()),17);
+    // Following a link supplies target metadata and retains its real kind.
+    let target=policy.convert(Metadata{kind:FileKind::Regular,..metadata}).unwrap();
+    assert_eq!(target.mode,0o100777);
+}

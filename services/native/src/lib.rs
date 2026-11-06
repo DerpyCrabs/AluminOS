@@ -26,6 +26,10 @@ pub enum Error {
     Io,
     Unsupported,
     BadHandle,
+    NoSpace,
+    DirectoryNotEmpty,
+    TooManyLinks,
+    SymlinkLoop,
 }
 pub type Result<T> = core::result::Result<T, Error>;
 
@@ -85,6 +89,7 @@ pub enum FileKind {
     Regular,
     Directory,
     Diagnostic,
+    Symlink,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timestamp {
