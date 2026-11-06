@@ -204,3 +204,65 @@ int aluminos_ext4_extent_branch(void *root,size_t size,const void *old_leaf,size
     if(size==4096)native_extent_csum(seed,h);
     __builtin_memcpy(root,r.bytes,size);__builtin_memcpy(leaf,l.bytes,4096);return 0;
 }
+
+/* Stage one rightmost extent trim. `keep` is the first logical block to remove.
+ * The returned physical range must be freed in the SAME native transaction.
+ * An empty external leaf must be pruned from its parent before publication.
+ * Return 1 when trimmed, 0 when no work remains; errors preserve both outputs.
+ * This operation does not zero a partial EOF block or change inode size. */
+int aluminos_ext4_extent_trim_last(void *bytes,size_t size,uint32_t parent,
+                                  uint64_t limit,uint32_t seed,uint32_t keep,
+                                  valid_range valid,void *owner,uint64_t freed[2]) {
+    if(!bytes||!valid||!freed||(size!=60&&size!=4096))return -EINVAL;
+    uint64_t found[3];
+    int error=aluminos_ext4_extent_step(bytes,size,size==60?0:1,0,parent,keep,seed,valid,owner,found);
+    if(error<0)return error;
+    error=aluminos_ext4_extent_limit(bytes,size,limit);if(error)return error;
+    union {uint64_t align;unsigned char bytes[4096];} storage;
+    __builtin_memcpy(storage.bytes,bytes,size);
+    struct ext4_extent_header *h=(void *)storage.bytes;
+    /* Freeing aliased ranges would release blocks still referenced by another
+     * extent. Cross-node ownership checks remain the native tree owner's job. */
+    for(unsigned i=0;i<h->eh_entries;i++)for(unsigned j=0;j<i;j++) {
+        struct ext4_extent *a=EXT_FIRST_EXTENT(h)+i,*b=EXT_FIRST_EXTENT(h)+j;
+        uint64_t x=ext4_ext_pblock(a),y=ext4_ext_pblock(b);
+        if(x<y+ext4_ext_get_actual_len(b)&&y<x+ext4_ext_get_actual_len(a))return -EINVAL;
+    }
+    uint64_t result[2]={0,0};int changed=0;
+    if(h->eh_entries) {
+        struct ext4_extent *ex=EXT_LAST_EXTENT(h);
+        uint32_t start=ex->ee_block,len=ext4_ext_get_actual_len(ex);
+        if((uint64_t)start+len>keep) {
+            unsigned remain=keep>start?keep-start:0;
+            result[0]=ext4_ext_pblock(ex)+remain;result[1]=len-remain;
+            native_trim_extent(h,ex,remain);changed=1;
+            if(size==4096)native_extent_csum(seed,h);
+        }
+    }
+    if(changed)__builtin_memcpy(bytes,storage.bytes,size);
+    __builtin_memcpy(freed,result,sizeof(result));return changed;
+}
+
+/* Remove a rightmost index after its child has been completely reclaimed.
+ * A return of 2 means this index is now empty: prune it recursively, or reset
+ * an inline root to an empty leaf, before committing. The child identity is
+ * checked against the caller's verified traversal, never selected by offset. */
+int aluminos_ext4_extent_drop_last_index(void *bytes,size_t size,unsigned depth,
+                                        uint32_t parent,uint64_t limit,uint32_t seed,
+                                        uint64_t child,valid_range valid,void *owner) {
+    if(!bytes||!valid||(size!=60&&size!=4096)||!depth||depth>5||
+       (size==4096&&depth==5))return -EINVAL;
+    uint64_t found[3];
+    int error=aluminos_ext4_extent_step(bytes,size,size==60?depth:depth+1,depth,parent,0,seed,valid,owner,found);
+    if(error<0)return error;
+    error=aluminos_ext4_extent_limit(bytes,size,limit);if(error)return error;
+    union {uint64_t align;unsigned char bytes[4096];} storage;
+    __builtin_memcpy(storage.bytes,bytes,size);struct ext4_extent_header *h=(void *)storage.bytes;
+    if(ext4_idx_pblock(EXT_LAST_INDEX(h))!=child)return -EINVAL;
+    for(unsigned i=0;i<h->eh_entries;i++)for(unsigned j=0;j<i;j++)
+        if(ext4_idx_pblock(EXT_FIRST_INDEX(h)+i)==ext4_idx_pblock(EXT_FIRST_INDEX(h)+j))return -EINVAL;
+    struct ext4_ext_path path={.p_hdr=h,.p_idx=EXT_LAST_INDEX(h)};
+    native_remove_index(&path);
+    if(size==4096)native_extent_csum(seed,h);
+    __builtin_memcpy(bytes,storage.bytes,size);return h->eh_entries?1:2;
+}

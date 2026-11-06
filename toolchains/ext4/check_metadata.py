@@ -96,6 +96,8 @@ def check(root, work, source, invocation):
     extent_cases=check_extents(lib,original,root_inode,oracle,image)
     from check_insert import check as check_insert
     insert_cases=check_insert(lib,oracle)
+    from check_trim import check as check_trim
+    trim_cases=check_trim(lib,oracle)
     from check_growth import check as check_growth
     growth_cases=check_growth(lib,image,oracle)
     from check_journal import check as check_journal
@@ -159,6 +161,6 @@ def check(root, work, source, invocation):
     interop_cases=check_interop(lib,retained,work,invocation)
     recovery_fixture=work/('interop-'+invocation.name)/'committed-dirty.raw'
     recovery_journal=recovery_fixture.with_name('committed-journal.bin')
-    report=dict(inode_release_cases=inode_release_cases,growth_cases=growth_cases,insert_cases=insert_cases,bitmap_cases=bitmap_cases,writer_cases=writer_cases,recovery_fixture=str(recovery_fixture),recovery_journal=str(recovery_journal),interop_cases=interop_cases,replay_cases=replay_cases,scan_cases=scan_cases,recovery_cases=recovery_cases,directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
+    report=dict(trim_cases=trim_cases,inode_release_cases=inode_release_cases,growth_cases=growth_cases,insert_cases=insert_cases,bitmap_cases=bitmap_cases,writer_cases=writer_cases,recovery_fixture=str(recovery_fixture),recovery_journal=str(recovery_journal),interop_cases=interop_cases,replay_cases=replay_cases,scan_cases=scan_cases,recovery_cases=recovery_cases,directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
     (invocation/'ext4-metadata.json').write_text(json.dumps(report,indent=2)+'\n')
     return report

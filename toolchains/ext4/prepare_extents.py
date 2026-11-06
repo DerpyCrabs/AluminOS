@@ -61,4 +61,14 @@ def prepare(source,work):
     body=body[body.index('\tneh = ext_block_hdr(bh);'):body.index('\n\t/* move remainder')]
     body=body.replace('ext_block_hdr(bh)','((struct ext4_extent_header *)data)').replace('ext4_ext_space_block(inode, 0)','((4096-12)/12)')
     text+='static void native_init_leaf(void *data) {struct ext4_extent_header *neh; __builtin_memset(data,0,4096);\n'+body+'\n}\n'
+    # Import the mutation portion of ext4_ext_rm_leaf. The async owner frees
+    # the returned physical range and publishes all affected pages together.
+    start=c.index('ext4_ext_rm_leaf(handle_t *handle,');body=c[start:c.index('\n}\n',start)]
+    fragment=body[body.index('\t\tif (num == 0)\n'):body.index('\n\t\terr = ext4_ext_dirty')]
+    header=(source/'fs/ext4/ext4.h').read_text()
+    text+=next(line for line in header.splitlines() if line.startswith('#define EXT_MAX_BLOCKS'))+'\n'
+    text+='static void native_trim_extent(struct ext4_extent_header *eh,struct ext4_extent *ex,unsigned num) { unsigned unwritten=ext4_ext_is_unwritten(ex); ext4_lblk_t end=EXT_MAX_BLOCKS-1;\n'+fragment+'\n}\n'
+    start=c.index('static int ext4_ext_rm_idx(');body=c[start:c.index('\n}\n',start)]
+    fragment=body[body.index('\tif (path[k].p_idx !='):body.index('\n\terr = ext4_ext_dirty')]
+    text+='static void native_remove_index(struct ext4_ext_path *path) { int k=0;\n'+fragment+'\n}\n'
     (work/'extent_functions.h').write_text(text)
