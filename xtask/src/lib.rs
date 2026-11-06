@@ -8,7 +8,6 @@ pub mod launch;
 pub mod display;
 pub mod block;
 pub mod x86_inputs;
-pub mod x86_candidate;
 pub mod x86_wall_clock;
 pub mod clock_evidence;
 pub mod memory_probe;

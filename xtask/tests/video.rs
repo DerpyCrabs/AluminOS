@@ -1,6 +1,6 @@
 use xtask::{Arch,ImageCase};
 fn inputs(key:&str)->Option<String>{match key {
-    "ALUMINOS_ARM_BROWSER_CANDIDATE"=>Some(xtask::video::CANDIDATE.into()),
+    "ALUMINOS_CURRENT_ENGINE"=>Some(format!("/frozen/manifest.json@{}","a".repeat(64))),
     "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/frozen/audio-v6.o@{}",xtask::desktop_media::AUDIO_SHA)),_=>None,
 }}
 #[test]
@@ -15,7 +15,6 @@ fn video_is_explicit_fixed_hardware_and_uses_normal_audio(){
     assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,ImageCase::BrowserVideo,&args).is_err());
     assert_eq!(xtask::launch::network_contract_for_case(Arch::Aarch64,ImageCase::BrowserVideo),include_bytes!("../../board/qemu-virt/browser-audio-large-launch-contract.txt"));
     assert!(xtask::video::validate_selection(inputs).is_ok());
-    assert!(xtask::video::validate_selection(|key|if key=="ALUMINOS_ARM_BROWSER_CANDIDATE"{Some(xtask::desktop_media::CANDIDATE.into())}else{inputs(key)}).is_ok());
 }
 #[test]
 fn video_rejects_other_candidates_platforms_memory_and_ambient_diagnostics(){
@@ -28,15 +27,14 @@ fn video_rejects_other_candidates_platforms_memory_and_ambient_diagnostics(){
 }
 
 #[test]
-fn x86_video_uses_only_its_own_candidate_and_normal_object() {
+fn x86_video_uses_current_manifest_and_its_normal_audio_object() {
     let inputs=|key:&str|match key {
-        "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(xtask::x86_candidate::CANDIDATE.into()),
+        "ALUMINOS_CURRENT_ENGINE"=>Some(format!("/frozen/manifest.json@{}","a".repeat(64))),
         "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/target/x86-normal.o@{}",xtask::desktop_media::X86_AUDIO_SHA)),_=>None,
     };
     xtask::video::validate_selection_for_arch(Arch::X86_64,inputs).unwrap();
-    xtask::video::validate_selection_for_arch(Arch::X86_64,|key|if key=="ALUMINOS_X86_BROWSER_CANDIDATE"{Some(xtask::x86_candidate::ORIGINAL.into())}else{inputs(key)}).unwrap();
     assert!(xtask::video::validate_selection_for_arch(Arch::Aarch64,inputs).is_err());
-    for (key,value) in [("ALUMINOS_X86_BROWSER_CANDIDATE",xtask::video::CANDIDATE),
+    for (key,value) in [("ALUMINOS_X86_BROWSER_CANDIDATE","retired"),
         ("ALUMINOS_AUDIO_PLATFORM","/target/arm.o@a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113")] {
         assert!(xtask::video::validate_selection_for_arch(Arch::X86_64,|name|if name==key{Some(value.into())}else{inputs(name)}).is_err());
     }

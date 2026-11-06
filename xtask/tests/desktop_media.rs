@@ -2,116 +2,27 @@ use std::path::Path;
 use xtask::{Arch,ImageCase};
 
 #[test]
-fn memory05_pair_is_exact_explicit_and_arm_only() {
-    use xtask::desktop_media::{CANDIDATE,MEMORY_RUNTIME_CANDIDATE,MEMORY_RESERVE_CANDIDATE,Selection,validate_arm_candidate};
-    assert_eq!(CANDIDATE,"osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c");
-    for candidate in [MEMORY_RUNTIME_CANDIDATE,MEMORY_RESERVE_CANDIDATE] {
-        validate_arm_candidate(candidate).unwrap();
-        for bad in [candidate.to_uppercase(),format!("{}0",&candidate[..candidate.len()-1]),candidate.split('@').next().unwrap().into()] {
-            assert!(validate_arm_candidate(&bad).is_err());
-        }
+fn current_manifest_replaces_archive_candidates_without_weakening_audio_pins() {
+    use xtask::desktop_media::{self,Selection};
+    for arch in [Arch::Aarch64,Arch::X86_64] {
+        let audio=match arch {Arch::Aarch64=>desktop_media::AUDIO_SHA,Arch::X86_64=>desktop_media::X86_AUDIO_SHA};
         let inputs=|key:&str|match key {
-            "ALUMINOS_DERP_ORIGIN"=>Some(xtask::desktop_media::ORIGIN.into()),
-            "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/normal.o@{}",xtask::desktop_media::AUDIO_SHA)),
-            "ALUMINOS_ARM_BROWSER_CANDIDATE"=>Some(candidate.into()),
-            "ALUMINOS_ARM_TRIAL_STORE"=>Some("/owned/store".into()),
-            "ALUMINOS_SHELL_COMPILE_COMMANDS"=>Some("/owned/commands.json".into()),
-            "ALUMINOS_SHELL_ASSETS"=>Some("/owned/assets".into()),
-            _=>None,
-        };
-        Selection::from_lookup(inputs).unwrap();
-        assert!(Selection::from_lookup(|key|if key=="ALUMINOS_ARM_TRIAL_STORE"{None}else{inputs(key)}).is_err());
-        assert!(Selection::from_lookup_for_arch(Arch::X86_64,|key|match key {
-            "ALUMINOS_DERP_ORIGIN"=>Some(xtask::desktop_media::ORIGIN.into()),
-            "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/x86.o@{}",xtask::desktop_media::X86_AUDIO_SHA)),
-            "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(candidate.into()),
-            _=>None,
-        }).is_err());
-    }
-}
-
-#[test]
-fn idle_retirement_is_exact_explicit_and_preserves_defaults() {
-    use xtask::desktop_media::{CANDIDATE,MEMORY_RESERVE_CANDIDATE,IDLE_RETIREMENT_CANDIDATE,Selection,validate_arm_candidate};
-    assert_eq!(IDLE_RETIREMENT_CANDIDATE,"idle-retirement099-draft01@9671dfa1e2ff070f66ec3b0950ad9e519bdcc206639c6a277117bdc256302384");
-    assert_eq!(CANDIDATE,"osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c");
-    validate_arm_candidate(MEMORY_RESERVE_CANDIDATE).unwrap();
-    validate_arm_candidate(IDLE_RETIREMENT_CANDIDATE).unwrap();
-    for bad in [IDLE_RETIREMENT_CANDIDATE.to_uppercase(),IDLE_RETIREMENT_CANDIDATE.replace("draft01","draft02"),
-                format!("{}0",&IDLE_RETIREMENT_CANDIDATE[..IDLE_RETIREMENT_CANDIDATE.len()-1]),
-                IDLE_RETIREMENT_CANDIDATE.split('@').next().unwrap().into(),format!("{IDLE_RETIREMENT_CANDIDATE}@extra")] {
-        assert!(validate_arm_candidate(&bad).is_err());
-    }
-    let inputs=|key:&str|match key {
-        "ALUMINOS_DERP_ORIGIN"=>Some(xtask::desktop_media::ORIGIN.into()),
-        "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/normal.o@{}",xtask::desktop_media::AUDIO_SHA)),
-        "ALUMINOS_ARM_BROWSER_CANDIDATE"=>Some(IDLE_RETIREMENT_CANDIDATE.into()),
-        "ALUMINOS_ARM_TRIAL_STORE"=>Some("/owned/store".into()),
-        "ALUMINOS_SHELL_COMPILE_COMMANDS"=>Some("/owned/commands.json".into()),
-        "ALUMINOS_SHELL_ASSETS"=>Some("/owned/assets".into()),_=>None,
-    };
-    Selection::from_lookup(inputs).unwrap();
-    for store in [None,Some("relative".into())] {
-        assert!(Selection::from_lookup(|key|if key=="ALUMINOS_ARM_TRIAL_STORE"{store.clone()}else{inputs(key)}).is_err());
-    }
-    assert!(Selection::from_lookup_for_arch(Arch::X86_64,|key|match key {
-        "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/x86.o@{}",xtask::desktop_media::X86_AUDIO_SHA)),
-        "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(IDLE_RETIREMENT_CANDIDATE.into()),_=>inputs(key),
-    }).is_err());
-}
-
-#[test]
-fn teardown_candidates_are_exact_explicit_and_preserve_defaults() {
-    use xtask::desktop_media::{CANDIDATE,MEMORY_RESERVE_CANDIDATE,DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE,GC_ENUMERATION_CANDIDATE,Selection,validate_arm_candidate};
-    assert_eq!(DOCUMENT_JOIN_CANDIDATE,"document-join9671-draft01@745cf09858e838b50cc3e06350f5aa2c0b9113a97f24d099e8c6d09df37bde37");
-    assert_eq!(CANDIDATE,"osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c");
-    assert_eq!(PARSER_ABORT_CANDIDATE,"parser-abort745-draft01@0cdfaa87f122bd8c38582b778b7f95bd5af1885ed3ae5fc13ae374151d84179f");
-    validate_arm_candidate(MEMORY_RESERVE_CANDIDATE).unwrap();
-    assert_eq!(GC_ENUMERATION_CANDIDATE,"gc-enumeration0cdf-draft01@238df6324a417e6950f72108a9de1287bb55ac231a6c6a2d236c1a668de4b0ad");
-    for candidate in [DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE,GC_ENUMERATION_CANDIDATE] {
-        validate_arm_candidate(candidate).unwrap();
-        for bad in [candidate.to_uppercase(),candidate.replace("draft01","draft02"),
-                    format!("{}0",&candidate[..candidate.len()-1]),
-                    candidate.split('@').next().unwrap().into(),format!("{candidate}@extra")] {
-            assert!(validate_arm_candidate(&bad).is_err());
-        }
-        let inputs=|key:&str|match key {
-            "ALUMINOS_DERP_ORIGIN"=>Some(xtask::desktop_media::ORIGIN.into()),
-            "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/normal.o@{}",xtask::desktop_media::AUDIO_SHA)),
-            "ALUMINOS_ARM_BROWSER_CANDIDATE"=>Some(candidate.into()),
-            "ALUMINOS_ARM_TRIAL_STORE"=>Some("/owned/store".into()),
+            "ALUMINOS_CURRENT_ENGINE"=>Some(format!("/owned/manifest.json@{}","a".repeat(64))),
+            "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/audio.o@{audio}")),
+            "ALUMINOS_DERP_ORIGIN"=>Some(desktop_media::ORIGIN.into()),
             "ALUMINOS_SHELL_COMPILE_COMMANDS"=>Some("/owned/commands.json".into()),
             "ALUMINOS_SHELL_ASSETS"=>Some("/owned/assets".into()),_=>None,
         };
-        Selection::from_lookup(inputs).unwrap();
-        for store in [None,Some("relative".into())] {
-            assert!(Selection::from_lookup(|key|if key=="ALUMINOS_ARM_TRIAL_STORE"{store.clone()}else{inputs(key)}).is_err());
+        Selection::from_lookup_for_arch(arch,inputs).unwrap();
+        for value in [None,Some("relative.json@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),Some("/owned/manifest.json"),Some("/owned/manifest.json@bad"),Some("/owned/manifest.json@zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")] {
+            assert!(Selection::from_lookup_for_arch(arch,|key|if key=="ALUMINOS_CURRENT_ENGINE"{value.map(str::to_owned)}else{inputs(key)}).is_err());
         }
-        assert!(Selection::from_lookup_for_arch(Arch::X86_64,|key|match key {
-            "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/x86.o@{}",xtask::desktop_media::X86_AUDIO_SHA)),
-            "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(candidate.into()),_=>inputs(key),
-        }).is_err());
+        for key in ["ALUMINOS_ARM_BROWSER_CANDIDATE","ALUMINOS_X86_BROWSER_CANDIDATE","ALUMINOS_ARM_TRIAL_STORE","ALUMINOS_X86_TRIAL_STORE"] {
+            assert!(Selection::from_lookup_for_arch(arch,|name|if name==key{Some("retired".into())}else{inputs(name)}).is_err());
+        }
+        let other=if arch==Arch::X86_64 {desktop_media::AUDIO_SHA}else{desktop_media::X86_AUDIO_SHA};
+        assert!(Selection::from_lookup_for_arch(arch,|key|if key=="ALUMINOS_AUDIO_PLATFORM"{Some(format!("/owned/audio.o@{other}"))}else{inputs(key)}).is_err());
     }
-}
-
-#[test]
-fn reserve_commit_selection_is_exact_and_preserves_original_default() {
-    use xtask::desktop_media::{CANDIDATE,RESERVE_COMMIT_CANDIDATE,validate_arm_candidate};
-    assert_eq!(CANDIDATE,"osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c");
-    validate_arm_candidate(CANDIDATE).unwrap();
-    validate_arm_candidate(RESERVE_COMMIT_CANDIDATE).unwrap();
-    for value in ["", "osreservecommit-perf01", "osreservecommit-perf01@a809", "presentationhandoff01@55c3eb4425b5b7a98f0ef921a54b381af95e6fe924480dbffdd8bab1346ea0e4", xtask::x86_candidate::CANDIDATE] {
-        assert!(validate_arm_candidate(value).is_err());
-    }
-    assert!(validate_arm_candidate(&RESERVE_COMMIT_CANDIDATE.replace("a809","a808")).is_err());
-    assert!(validate_arm_candidate(&RESERVE_COMMIT_CANDIDATE.to_uppercase()).is_err());
-    let wrong_isa=xtask::desktop_media::Selection::from_lookup_for_arch(Arch::X86_64,|key|match key {
-        "ALUMINOS_DERP_ORIGIN"=>Some(xtask::desktop_media::ORIGIN.into()),
-        "ALUMINOS_AUDIO_PLATFORM"=>Some(format!("/owned/x86.o@{}",xtask::desktop_media::X86_AUDIO_SHA)),
-        "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(RESERVE_COMMIT_CANDIDATE.into()),
-        _=>None,
-    }).unwrap_err();
-    assert_eq!(wrong_isa,"desktop media requires an exact x86 desktop candidate");
 }
 
 #[test]
@@ -154,37 +65,6 @@ fn activity_policy_is_default_only_for_non_smp_arm_gpu() {
 }
 
 #[test]
-fn desktop_media_audio_and_candidate_selection_never_cross_architectures() {
-    use xtask::desktop_media::{self,Selection};
-    let arm=format!("/target/arm.o@{}",desktop_media::AUDIO_SHA);
-    let x86=format!("/target/x86.o@{}",desktop_media::X86_AUDIO_SHA);
-    desktop_media::validate_audio_selection_for_arch(&arm,Arch::Aarch64).unwrap();
-    desktop_media::validate_audio_selection_for_arch(&x86,Arch::X86_64).unwrap();
-    assert!(desktop_media::validate_audio_selection_for_arch(&arm,Arch::X86_64).is_err());
-    assert!(desktop_media::validate_audio_selection_for_arch(&x86,Arch::Aarch64).is_err());
-    let unavailable=Selection::from_lookup_for_arch(Arch::X86_64,|key|match key {
-        "ALUMINOS_AUDIO_PLATFORM"=>Some(x86.clone()),
-        "ALUMINOS_DERP_ORIGIN"=>Some(desktop_media::ORIGIN.into()),
-        "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some("unreviewed@not-a-pin".into()),
-        _=>None,
-    }).unwrap_err();
-    assert_eq!(unavailable,"desktop media requires an exact x86 desktop candidate");
-    let inputs=|key:&str|match key {
-        "ALUMINOS_AUDIO_PLATFORM"=>Some(x86.clone()),
-        "ALUMINOS_DERP_ORIGIN"=>Some(desktop_media::ORIGIN.into()),
-        "ALUMINOS_X86_BROWSER_CANDIDATE"=>Some(xtask::x86_candidate::CANDIDATE.into()),
-        "ALUMINOS_X86_TRIAL_STORE"=>Some("/target/x86-store".into()),
-        "ALUMINOS_SHELL_COMPILE_COMMANDS"=>Some("/target/x86-db/compile_commands.json".into()),
-        "ALUMINOS_SHELL_ASSETS"=>Some("/target/assets".into()), _=>None,
-    };
-    Selection::from_lookup_for_arch(Arch::X86_64,inputs).unwrap();
-    for key in ["ALUMINOS_X86_BROWSER_CANDIDATE","ALUMINOS_X86_TRIAL_STORE","ALUMINOS_AUDIO_PLATFORM"] {
-        assert!(Selection::from_lookup_for_arch(Arch::X86_64,|name|if name==key{None}else{inputs(name)}).is_err());
-    }
-    assert!(Selection::from_lookup_for_arch(Arch::Aarch64,inputs).is_err());
-}
-
-#[test]
 fn desktop_media_defaults_to_four_cpus_and_eight_gib() {
     let case=ImageCase::BrowserDesktopMedia;
     assert_eq!(case.id(),"browser-desktop-media");
@@ -218,8 +98,7 @@ fn desktop_media_requires_explicit_inputs_and_refuses_hidden_overrides() {
     let base:BTreeMap<&str,String>=[
         ("ALUMINOS_DERP_ORIGIN",xtask::desktop_media::ORIGIN),
         ("ALUMINOS_AUDIO_PLATFORM","/target/normal.o@a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113"),
-        ("ALUMINOS_ARM_BROWSER_CANDIDATE",xtask::desktop_media::CANDIDATE),
-        ("ALUMINOS_ARM_TRIAL_STORE","/target/store"),
+        ("ALUMINOS_CURRENT_ENGINE","/target/manifest.json@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         ("ALUMINOS_SHELL_COMPILE_COMMANDS","/target/cache/compile_commands.json"),
         ("ALUMINOS_SHELL_ASSETS","/target/shell/dist"),
     ].into_iter().map(|(k,v)|(k,v.into())).collect();
