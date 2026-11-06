@@ -13,15 +13,15 @@ pub struct FileId {session:u64,id:u64}
 pub enum FileKind {Regular,Directory}
 struct Parked {inode:Inode,depth:u32,cache:Vec<(u64,Vec<u8>)>}
 struct Entry {id:u64,file:Option<Parked>}
-struct RefreshSet {numbers:[u32;2],next:usize,event:SessionEvent}
+struct RefreshSet {numbers:[u32;3],next:usize,event:SessionEvent}
 impl RefreshSet {
-    fn write(number:u32,bytes:usize,file:FileId)->Self {Self{numbers:[number,0],next:0,event:SessionEvent::Written{file,bytes}}}
+    fn write(number:u32,bytes:usize,file:FileId)->Self {Self{numbers:[number,0,0],next:0,event:SessionEvent::Written{file,bytes}}}
 }
 enum State<D:BlockDevice> {
     Sync(D,ReservedRanges,FileId,bool),
     Idle(D,ReservedRanges),Opening(ReadInode<D>,ReservedRanges),
     Appending(crate::Append<D>,u32,usize,FileId),Overwriting(crate::Overwrite<D>,u32,usize,FileId),
-    Renaming(crate::Rename<D>,u32,FileId),
+    Renaming(crate::Rename<D>,[u32;2],FileId),
     Checkpoint(crate::ReplayWrite<D>,RefreshSet),Finishing(crate::FinishRecovery<D>,RefreshSet),
     Refresh(ReadInode<D>,ReservedRanges,RefreshSet),
     Reading(ReadHandle<D>,usize),Lookup(InspectDirectory<D>,Vec<u8>,usize,bool),PathFile(InspectFile<D>,bool),Failed,
@@ -51,14 +51,18 @@ impl<D:BlockDevice> WriteSession<D> {
     /// Rename a regular-file entry within this directory; never replace an
     /// existing destination. The event follows checkpoint and inode refresh.
     pub fn rename_noreplace(&mut self,directory:FileId,old:&str,new:&str,seconds:u64,ns:u32)->Result<(),Error> {
+        self.rename_to_noreplace(directory,old,directory,new,seconds,ns)
+    }
+    pub fn rename_to_noreplace(&mut self,directory:FileId,old:&str,destination:FileId,new:&str,seconds:u64,ns:u32)->Result<(),Error> {
         let s=&mut self.session;
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
-        if s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported);}
+        if s.kind(destination)?!=FileKind::Directory||s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported);}
         super::rename::validate_name(old.as_bytes())?;super::rename::validate_name(new.as_bytes())?;
         if seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
         let index=s.index(directory)?;let number=s.files[index].file.as_ref().ok_or(Error::State)?.inode.number;
+        let dest=s.files[s.index(destination)?].file.as_ref().ok_or(Error::State)?.inode.number;let parents=[number,dest];
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else{unreachable!()};
-        s.state=State::Renaming(crate::Rename::admitted(device,ranges,number,old.as_bytes(),new.as_bytes(),seconds,ns)?,number,directory);Ok(())
+        s.state=State::Renaming(crate::Rename::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?,parents,directory);Ok(())
     }
     /// All current writes are synchronous. Still submit a real device barrier;
     /// publishing Synced requires its completion, never just queue submission.
@@ -227,7 +231,7 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Renaming(mut op,parent,directory)=>match op.poll() {
                 Ok(None)=>{self.state=State::Renaming(op,parent,directory);Ok(None)},
                 Ok(Some(done))=>{
-                    let refresh=RefreshSet{numbers:[parent,op.target()?],next:0,event:SessionEvent::Renamed{directory}};
+                    let refresh=RefreshSet{numbers:[parent[0],op.target()?,if parent[1]!=parent[0]{parent[1]}else{0}],next:0,event:SessionEvent::Renamed{directory}};
                     self.state=State::Checkpoint(done.checkpoint()?,refresh);Ok(None)
                 },
                 Err(error)=>{if let Ok((device,ranges))=op.into_unmodified(){self.state=State::Idle(device,ranges);}Err(error)},
