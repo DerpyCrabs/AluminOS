@@ -52,7 +52,7 @@ pub fn run(d: aluminos_virtio::block::Driver<crate::virtio_device::Backend>, out
     for _ in 0..2_000_000 {
         match writes.poll() {
             Ok(Some(done))=>{
-                if done.replayed_blocks()!=1 || done.original_superblock()[96]&4==0 {return Err("ext4 replay state");}
+                if done.replayed_blocks()!=1 || done.recovery_superblock()[96]&4==0 {return Err("ext4 replay state");}
                 writeln!(out,"AluminOS: EXT4 replay blocks=1 flush=completed dirty=preserved").map_err(|_|"console")?;
                 return finish_recovery(done,out);
             },

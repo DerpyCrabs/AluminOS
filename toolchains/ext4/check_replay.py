@@ -51,6 +51,9 @@ def check(lib):
     metadata_like=bytes(header(1,7))
     for features in (9,11,17,19):
         dest=0x100000123 if features&2 else 123
+        run(transaction(7,features,[(0,a,False)]),{0:a},features)
+        run(transaction(7,features,[(0,a,False)])+[revoke(8,features,0),commit(8)],{},features)
+        run(transaction(7,features,[(0,a,False)])+[revoke(8,features,0),commit(8)]+transaction(9,features,[(0,b,False)]),{0:b},features)
         tx=transaction(7,features,[(dest,a,False)])
         run(tx,{dest:a},features)
         run(tx[:-1],{},features)

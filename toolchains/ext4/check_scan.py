@@ -61,7 +61,7 @@ def check(lib):
         assert result==error,(result,error)
         if not error:
             assert count.value==len(wanted)
-            assert {entry.block:entry.sequence for entry in output if entry.block}==wanted
+            assert {entry.block:entry.sequence for entry in output if entry.reserved}==wanted
             for block,seq in wanted.items():
                 assert query(output,capacity,block,seq)==1
                 assert query(output,capacity,block,(seq-1)&0xffffffff)==1

@@ -41,27 +41,27 @@ struct scan_source {
     struct jbd2_revoke_record_s *revokes;size_t capacity,count;uint64_t volume;
 };
 /* Native bounded open-addressed storage; Linux retains the sequence update
- * and lookup semantics. Empty slots use block 0, rejected by this port. */
+ * and lookup semantics. Occupancy is separate from blocknr: block 0 contains the ext4 superblock. */
 static struct jbd2_revoke_record_s *slot(journal_t *journal,uint64_t block) {
     struct scan_source *s=journal->native;
     if(!s->capacity)return NULL;
     size_t at=(block*0x9e3779b97f4a7c15ULL) & (s->capacity-1);
     for(size_t n=0;n<s->capacity;n++,at=(at+1)&(s->capacity-1)) {
-        if(!s->revokes[at].blocknr||s->revokes[at].blocknr==block)return &s->revokes[at];
+        if(!s->revokes[at].reserved||s->revokes[at].blocknr==block)return &s->revokes[at];
     }
     return NULL;
 }
 static struct jbd2_revoke_record_s *find_revoke_record(journal_t *journal,unsigned long long block) {
     struct jbd2_revoke_record_s *entry=slot(journal,block);
-    return entry&&entry->blocknr?entry:NULL;
+    return entry&&entry->reserved?entry:NULL;
 }
 static int insert_revoke_hash(journal_t *journal,unsigned long long block,tid_t sequence) {
     struct scan_source *s=journal->native;
-    if(!block||block>=s->volume)return -EINVAL;
+    if(block>=s->volume)return -EINVAL;
     if(s->count>=s->capacity/2)return -28;
     struct jbd2_revoke_record_s *entry=slot(journal,block);
     if(!entry)return -28;
-    *entry=(struct jbd2_revoke_record_s){block,sequence,0};s->count++;return 0;
+    *entry=(struct jbd2_revoke_record_s){block,sequence,1};s->count++;return 0;
 }
 static int tid_gt(tid_t a,tid_t b) {return (int32_t)(a-b)>0;}
 #include "revoke_table_functions.h"
@@ -109,7 +109,7 @@ static int jread_payload(struct buffer_head **out,journal_t *journal,unsigned lo
 }
 static struct buffer_head *__getblk(void *device,unsigned long long block,unsigned size) {
     struct scan_source *source=device;
-    if(size!=4096||!block||block>=source->volume||source->output_bh.active)return NULL;
+    if(size!=4096||block>=source->volume||source->output_bh.active)return NULL;
     size_t n=0;while(n<source->output_count&&source->output[n].block!=block)n++;
     if(n==source->output_count){if(n>=source->output_capacity)return NULL;source->output[n].block=block;source->output_count++;}
     source->output_bh=(struct buffer_head){.b_data=(char *)source->output[n].bytes,.active=1,.output=1};return &source->output_bh;
@@ -181,7 +181,7 @@ int aluminos_jbd2_revoke_collect(const void *bytes,size_t length,const uint64_t 
 }
 /* Qualification query: the caller may use only a successfully collected map. */
 int aluminos_jbd2_revoke_query(void *slots,size_t capacity,uint64_t block,u32 sequence) {
-    if(!slots||!block||capacity<16||capacity>8192||(capacity&(capacity-1)))return -EINVAL;
+    if(!slots||capacity<16||capacity>8192||(capacity&(capacity-1)))return -EINVAL;
     struct scan_source source={.revokes=slots,.capacity=capacity};
     journal_t journal={.native=&source};
     return jbd2_journal_test_revoke(&journal,block,sequence);

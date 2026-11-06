@@ -42,7 +42,7 @@ struct recovery_info {int nr_revokes;};
 struct revoke_sink {uint64_t *blocks,volume;size_t capacity,count;u32 sequence;int publish;};
 static int jbd2_journal_set_revoke(journal_t *journal,unsigned long long block,tid_t sequence) {
     struct revoke_sink *sink=journal->native;
-    if(sequence!=sink->sequence || !block || block>=sink->volume)return -EINVAL;
+    if(sequence!=sink->sequence || block>=sink->volume)return -EINVAL;
     if(sink->count>=sink->capacity)return -28;
     if(sink->publish)sink->blocks[sink->count]=block;
     sink->count++;return 0;
@@ -108,7 +108,7 @@ static int descriptor_walk(const void *bytes,size_t length,u32 features,u32 seed
             if(flags&~11U)return -EOPNOTSUPP;
             if(!(features&2) && (features&16) && tag3.t_blocknr_high)return -EINVAL;
             uint64_t block=read_tag_block(&journal,&tag);
-            if(!block||block>=volume)return -EINVAL;
+            if(block>=volume)return -EINVAL;
             offset+=width;
             if(!(flags&JBD2_FLAG_SAME_UUID)) {
                 if(offset+16>4092)return -EINVAL;

@@ -60,3 +60,20 @@ int aluminos_ext4_recovery_metadata(const void *bytes,size_t length,uint64_t cap
     es.s_feature_incompat&=~4U;es.s_state=1;es.s_checksum=ext4_superblock_csum(&es);
     __builtin_memcpy(output,&es,1024);return 0;
 }
+
+/* Recovery may replay counters/timestamps in block zero. Changing geometry or
+ * journal identity requires reopening the mapping, not reusing an old owner. */
+int aluminos_ext4_replayed_super(const void *before,const void *after,uint64_t capacity) {
+    uint64_t blocks;int error=probe(after,1024,capacity,&blocks,1);if(error)return error;
+    struct ext4_super_block a,b;__builtin_memcpy(&a,before,1024);__builtin_memcpy(&b,after,1024);
+    if(!(b.s_feature_incompat&4))return -EINVAL;
+#define SAME(field) if(a.field!=b.field)return -EOPNOTSUPP
+    SAME(s_inodes_count);SAME(s_blocks_count_lo);SAME(s_blocks_count_hi);
+    SAME(s_first_data_block);SAME(s_blocks_per_group);SAME(s_clusters_per_group);
+    SAME(s_inodes_per_group);SAME(s_log_groups_per_flex);SAME(s_first_ino);
+    SAME(s_feature_compat);SAME(s_feature_incompat);SAME(s_feature_ro_compat);
+    SAME(s_journal_inum);SAME(s_journal_dev);
+#undef SAME
+    for(unsigned i=0;i<16;i++)if(a.s_uuid[i]!=b.s_uuid[i]||a.s_journal_uuid[i]!=b.s_journal_uuid[i])return -EOPNOTSUPP;
+    return 0;
+}

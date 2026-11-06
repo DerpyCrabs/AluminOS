@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 use crate::{Error,status};
 use core::ffi::{c_int,c_void};
 unsafe extern "C" {
+    fn aluminos_ext4_replayed_super(before:*const c_void,after:*const c_void,capacity:u64)->c_int;
     fn aluminos_ext4_recovery_metadata(bytes:*const c_void,length:usize,capacity:u64,output:*mut c_void)->c_int;
 }
 /// Private in-memory view only; callers keep the original recovery marker.
@@ -53,9 +54,16 @@ impl<D:BlockDevice> JournalImage<D> {
         // Group/inode metadata, in contrast, are legitimate recovery targets.
         self.journal_reserved.sort_unstable();
         for block in &blocks {
-            if block.block==0||block.block>=self.parameters[0] {return Err(Error::Corrupt);}
+            if block.block>=self.parameters[0] {return Err(Error::Corrupt);}
             let index=self.journal_reserved.partition_point(|&(_,end)|end<=block.block);
             if self.journal_reserved.get(index).is_some_and(|&(first,_)|first<=block.block) {return Err(Error::Corrupt);}
+        }
+        if let Some(primary)=blocks.first().filter(|block|block.block==0) {
+            let superblock=&primary.bytes[1024..2048];
+            // SAFETY: both 1024-byte superblocks are owned and live. Validate
+            // checksum and unchanged geometry before any replay write.
+            status(unsafe {aluminos_ext4_replayed_super(self.superblock.as_ptr().cast(),superblock.as_ptr().cast(),self.device.geometry().sectors*512)})?;
+            self.superblock.copy_from_slice(superblock);
         }
         // The replay plan owns the recovered bytes; retain only the header for
         // the later journal reset instead of keeping a whole captured journal.
@@ -70,7 +78,8 @@ pub struct ReplayWrite<D:BlockDevice> {image:Option<JournalImage<D>>,blocks:Vec<
 pub struct ReplayDurable<D:BlockDevice> {image:JournalImage<D>,count:usize,resume:[u32;2]}
 impl<D:BlockDevice> ReplayDurable<D> {
     pub fn replayed_blocks(&self)->usize {self.count}
-    pub fn original_superblock(&self)->&[u8] {&self.image.superblock}
+    /// Authoritative dirty superblock after replay, before clearing recovery.
+    pub fn recovery_superblock(&self)->&[u8] {&self.image.superblock}
 }
 impl<D:BlockDevice> ReplayPlan<D> {
     pub fn block_count(&self)->usize {self.blocks.len()}
