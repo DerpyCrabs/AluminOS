@@ -97,6 +97,10 @@ def main():
         assert list(output)==[123,456]
     from check_metadata import check
     metadata = check(ROOT, work, source, invocation)
+    test_environment = dict(os.environ, ALUMINOS_EXT4_TEST_IMAGE=metadata['fixture'])
+    subprocess.run(['cargo','test','-p','aluminos-ext4'],cwd=ROOT,env=test_environment,check=True)
+    for target in ('aarch64-unknown-none','x86_64-unknown-none'):
+        subprocess.run(['cargo','check','-p','aluminos-ext4','--target',target],cwd=ROOT,check=True)
     report = dict(metadata=metadata,linux=VERSION,archive_sha256=ARCHIVE_SHA,files=digests,hash_cases=cases,
                   passed=True,scope='Linux ext4 directory hashes and initial superblock/group/inode metadata checks; no filesystem mount or recovery acceptance')
     (invocation/'ext4-hash.json').write_text(json.dumps(report,indent=2)+'\n')
