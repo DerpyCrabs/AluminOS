@@ -2642,3 +2642,35 @@ fn directory_move_power_cuts_preserve_name_dotdot_links_and_contents(){
         }
     }
 }
+
+#[test]
+fn directory_pages_are_bounded_and_cursors_follow_descriptor_and_mutation_lifetime(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        let mut options=create_options();options.mode=0x41ed;session.create(root,"enumerated",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        session.open_directory("/enumerated").unwrap();let SessionEvent::Opened(dir)=session_event(&mut session)else{panic!("dir")};
+        let mut expected=vec![b".".to_vec(),b"..".to_vec()];
+        for i in 0..70{let name=if i<50{format!("file-{i}")}else{long_directory_name(i)};session.create(dir,&name,create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));expected.push(name.into_bytes());}
+        session.symlink(dir,"link",b"file-1",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));expected.push(b"link".to_vec());
+        session.read_directory(dir,None).unwrap();assert_eq!(session.close(dir),Err(Error::State));let SessionEvent::Directory{entries,next:Some(cursor),file}=session_event(&mut session)else{panic!("first page")};assert_eq!(file,dir);assert_eq!(entries.len(),32);
+        assert_eq!(session.read_directory(root,Some(cursor)),Err(Error::State));
+        let polls=state.borrow().polls;session.read_directory(dir,Some(cursor)).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Directory{..}));assert_eq!(state.borrow().polls,polls,"same-leaf continuation submitted redundant I/O");
+
+        session.create(dir,"after-cursor",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));expected.push(b"after-cursor".to_vec());assert_eq!(session.read_directory(dir,Some(cursor)),Err(Error::State));
+        session.unlink(dir,"file-3",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));expected.retain(|n|n!=b"file-3");
+        let writes=state.borrow().writes;let mut cursor=None;let mut found=Vec::new();let mut done=false;let mut pages=0;
+        for _ in 0..20{session.read_directory(dir,cursor).unwrap();let SessionEvent::Directory{entries,next,file}=session_event(&mut session)else{panic!("directory page")};assert_eq!(file,dir);assert!(entries.len()<=32);for entry in entries{assert_eq!(entry.file_type,if entry.name==b"link"{7}else if entry.name==b"."||entry.name==b".."{2}else{1});found.push(entry.name);}pages+=1;cursor=next;if next.is_none(){done=true;break}}
+        assert!(done&&pages>=3);found.sort();expected.sort();assert_eq!(found,expected);assert_eq!(state.borrow().writes,writes);
+        assert_eq!(session.read_directory(old,None),Err(Error::Unsupported));session.close(dir).unwrap();assert_eq!(session.read_directory(dir,None),Err(Error::State));
+        session.close(root).unwrap();session.close(old).unwrap();if orphan{assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==old));}assert!(session.release().is_ok());
+    }
+}
+#[test]
+fn directory_io_failure_never_publishes_entries_or_returns_clean_owner(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,_)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    state.borrow_mut().fail_read=true;session.read_directory(root,None).unwrap();let mut failed=false;for _ in 0..1000{match session.poll(){Ok(None)=>{},Err(Error::Io(_))=>{failed=true;break},_=>panic!("failed read published entries")}}assert!(failed);assert!(session.release().is_err());
+}

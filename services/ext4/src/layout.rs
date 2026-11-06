@@ -11,11 +11,11 @@ unsafe extern "C" {
 /// Journal inode extents must be added by mount admission before publishing a
 /// volume. This does not replace inode ownership or bitmap allocation checks.
 #[derive(Debug)]
-pub struct ReservedRanges { pub(crate) journal:u32, blocks:u64, ranges:Vec<(u64,u64)> }
+pub struct ReservedRanges { pub(crate) journal:u32, pub(crate) inodes:u32, blocks:u64, ranges:Vec<(u64,u64)> }
 impl ReservedRanges {
     pub(crate) fn try_copy(&self)->Result<Self,Error>{
         let mut ranges=Vec::new();ranges.try_reserve_exact(self.ranges.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        ranges.extend_from_slice(&self.ranges);Ok(Self{journal:self.journal,blocks:self.blocks,ranges})
+        ranges.extend_from_slice(&self.ranges);Ok(Self{journal:self.journal,inodes:self.inodes,blocks:self.blocks,ranges})
     }
     pub(crate) fn include_journal(mut self,extra:&[(u64,u64)])->Result<Self,Error> {
         if extra.is_empty() {return Err(Error::Corrupt);}
@@ -86,6 +86,6 @@ impl<D:BlockDevice> InspectLayout<D> {
         if self.next<self.groups {self.request_page()?;return Ok(None);}
         self.ranges.sort_unstable();
         if self.ranges.windows(2).any(|w|w[0].1>w[1].0) {return Err(Error::Corrupt);}
-        Ok(Some(ReservedRanges{journal:self.journal,blocks:self.blocks,ranges:core::mem::take(&mut self.ranges)}))
+        Ok(Some(ReservedRanges{journal:self.journal,inodes:u32::from_le_bytes(self.superblock[..4].try_into().unwrap()),blocks:self.blocks,ranges:core::mem::take(&mut self.ranges)}))
     }
 }

@@ -257,6 +257,10 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     options.mode=0x41ed;options.generation=5;session.create(native,"temporary",options).map_err(|_|"namespace temporary")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace temporary event")}
     session.rmdir(native,"temporary",123456789,0).map_err(|_|"namespace rmdir")?;if !matches!(event(&mut session)?,SessionEvent::Unlinked{..}){return Err("namespace rmdir event")}
     session.read_at(file,0,4096).map_err(|_|"namespace retained read")?;if !matches!(event(&mut session)?,SessionEvent::Read(bytes) if bytes==data){return Err("namespace retained content")}
+    session.read_directory(native,None).map_err(|_|"namespace listing")?;
+    let SessionEvent::Directory{file:listed,entries,next}=event(&mut session)?else{return Err("namespace listing event")};
+    if listed!=native||next.is_some()||entries.len()!=5{return Err("namespace listing size")}
+    for name in [b".".as_slice(),b"..",b"renamed",b"hard",b"soft"]{if entries.iter().filter(|e|e.name==name).count()!=1{return Err("namespace listing names")}}
     session.fsync(native).map_err(|_|"namespace fsync")?;if !matches!(event(&mut session)?,SessionEvent::Synced(id) if id==native){return Err("namespace fsync event")}
     for id in [file,staging,native,root,initial]{session.close(id).map_err(|_|"namespace close")?;}
     let device=session.release().map_err(|_|"namespace release")?;
@@ -265,6 +269,6 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     let mut handle=handle.ok_or("namespace reopen timeout")?;handle.read_at(0,4096).map_err(|_|"namespace reread")?;let mut verified=false;
     for _ in 0..2_000_000{if let Some(bytes)=handle.poll_read().map_err(|_|"namespace reread poll")?{if bytes!=data{return Err("namespace reread content")}verified=true;break}}
     if !verified{return Err("namespace reread timeout")}
-    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected reopen=verified").map_err(|_|"console")?;
+    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified reopen=verified").map_err(|_|"console")?;
     writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;Ok(())
 }

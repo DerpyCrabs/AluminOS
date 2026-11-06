@@ -142,3 +142,23 @@ int aluminos_ext4_directory_reparent(void *data,size_t length,u32 seed,u32 inode
     native_reparent(ext4_next_entry((void *)copy.bytes,4096),new_parent);ext4_dirblock_csum_set(&dir,&bh);
     __builtin_memcpy(data,copy.bytes,4096);return 0;
 }
+
+/* Bounded readdir over a fully checked linear leaf. The callback borrows each
+ * name only for the duration of the call; output cursors are record boundaries. */
+int aluminos_ext4_directory_entries(const void *data,size_t length,u32 seed,u32 inodes,u32 flags,u32 start,
+                                   int (*emit)(void *,u32,unsigned,const void *,unsigned),void *owner,u32 *next)
+{
+    if(!emit||!owner||!next||start>=4084)return -EINVAL;
+    u32 found=0;int error=aluminos_ext4_directory_find(data,length,seed,inodes,flags,".",1,&found);
+    if(error&&error!=-ENOENT)return error;
+    union {uint64_t align;unsigned char bytes[4096];} copy;__builtin_memcpy(copy.bytes,data,4096);
+    unsigned offset=0,count=0;
+    while(offset<start){struct ext4_dir_entry_2 *de=(void *)(copy.bytes+offset);offset+=ext4_rec_len_from_disk(de->rec_len,4096);}
+    if(offset!=start)return -EINVAL;
+    while(offset<4084&&count<32){
+        struct ext4_dir_entry_2 *de=(void *)(copy.bytes+offset);
+        if(de->inode){error=emit(owner,de->inode,de->file_type,de->name,de->name_len);if(error)return error;count++;}
+        offset+=ext4_rec_len_from_disk(de->rec_len,4096);
+    }
+    *next=offset==4084?4096:offset;return 0;
+}

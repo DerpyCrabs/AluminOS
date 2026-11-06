@@ -346,5 +346,5 @@ pub fn classify_ext4_replay(serial: &str) -> Result<(), String> {
 
 pub fn classify_ext4_namespace(serial:&str)->Result<(),String>{
     let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ")||line.starts_with("AluminOS: TEST ")||line.starts_with("AluminOS: BLOCK FAIL")).collect();
-    if lines!=["AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected reopen=verified","AluminOS: EXT4 PASS","AluminOS: TEST PASS"]{return Err("missing/conflicting ext4 namespace evidence".into())}Ok(())
+    if lines!=["AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified reopen=verified","AluminOS: EXT4 PASS","AluminOS: TEST PASS"]{return Err("missing/conflicting ext4 namespace evidence".into())}Ok(())
 }

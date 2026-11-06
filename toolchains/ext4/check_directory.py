@@ -141,6 +141,35 @@ def check(lib,image):
             buf=C.create_string_buffer(b'\xa5'*4096,4096)
             assert fresh(buf,length,newseed,total,ino,up)==-22 and buf.raw==b'\xa5'*4096
             cases+=1
+    # Batched listing must validate the complete leaf before any callback.
+    emit_type=C.CFUNCTYPE(C.c_int,C.c_void_p,C.c_uint32,C.c_uint32,C.c_void_p,C.c_uint32)
+    listing=C.CDLL(str(lib)).aluminos_ext4_directory_entries
+    listing.argtypes=[C.c_void_p,C.c_size_t,C.c_uint32,C.c_uint32,C.c_uint32,C.c_uint32,emit_type,C.c_void_p,C.POINTER(C.c_uint32)]
+    page=original
+    names=[b'.',b'..',b'lost+found',b'extent-probe',b'root-full',b'leaf-full',b'index-full']
+    for i in range(40):
+        name=b'entry-'+str(i).encode();page=mutate(page,name);names.append(name)
+    page=mutate(page,b'nonutf8-\xff');names.append(b'nonutf8-\xff')
+    def batch(data,start,expected=0):
+        nonlocal cases
+        entries=[]
+        @emit_type
+        def emit(owner,ino,kind,name,length):
+            entries.append((ino,kind,C.string_at(name,length)));return 0
+        next=C.c_uint32(0xfeed)
+        rc=listing(bytes(data),len(data),seed,count,0,start,emit,1,C.byref(next));cases+=1
+        assert rc==expected,(rc,expected)
+        if rc:assert not entries and next.value==0xfeed
+        else:assert len(entries)<=32 and start<next.value<=4096
+        return entries,next.value
+    cursor=0;found=[]
+    while cursor<4096:
+        entries,cursor=batch(page,cursor);found.extend(name for _,_,name in entries)
+    assert found==names
+    for start in [1,8,4084,4096,0xffffffff]:batch(page,start,-22)
+    for i in range(4096):
+        bad=bytearray(page);bad[i]^=1;batch(bad,0,-22)
+    bad=bytearray(page);struct.pack_into('<H',bad,16,4);batch(checksum(bad),0,-22)
     result=subprocess.run(['e2fsck','-fn',str(sample)],capture_output=True)
     sample.with_suffix('.fsck.log').write_bytes(result.stdout+result.stderr)
     assert result.returncode==0,result.stdout+result.stderr

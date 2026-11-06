@@ -29,10 +29,12 @@ enum State<D:BlockDevice> {
     Renaming(crate::Rename<D>,[u32;2],FileId),Linking(crate::Link<D>,[u32;2],FileId),Unlinking(crate::Unlink<D>,u32,FileId),
     Checkpoint(crate::ReplayWrite<D>,RefreshSet),Finishing(crate::FinishRecovery<D>,RefreshSet),
     Refresh(ReadInode<D>,ReservedRanges,RefreshSet),
+    DirectoryReady(D,ReservedRanges,SessionEvent),
+    DirectoryRead(ReadHandle<D>,usize,u64),
     Reading(ReadHandle<D>,usize),Resolving(super::resolve::Resolve<D>),Failed,
 }
-pub enum SessionEvent {ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
-pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
+pub enum SessionEvent {Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
+pub struct ReadSession<D:BlockDevice> {directory_cache:Option<(u32,u64,Vec<u8>)>,version:u64,state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
 /// checkpoint barriers and checksum-validated inode refresh. Retained unlink
@@ -202,7 +204,7 @@ impl<D:BlockDevice> ReadSession<D> {
     }
     fn empty(device:D,ranges:ReservedRanges)->Result<Self,Error> {
         let identity=NEXT_SESSION.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|Error::State)?;
-        Ok(Self{state:State::Idle(device,ranges),files:Vec::new(),identity,next:1,journal:None,orphans:Vec::new()})
+        Ok(Self{directory_cache:None,version:0,state:State::Idle(device,ranges),files:Vec::new(),identity,next:1,journal:None,orphans:Vec::new()})
     }
     /// Return the device only when every handle is closed and no I/O is owned.
     /// On rejection the caller gets the intact session back.
@@ -217,13 +219,13 @@ impl<D:BlockDevice> ReadSession<D> {
     pub fn len(&self,id:FileId)->Result<u64,Error> {
         let index=self.index(id)?;
         if let Some(file)=&self.files[index].file {return Ok(file.inode.size);}
-        if let State::Reading(handle,active)=&self.state {if *active==index{return Ok(handle.len());}}
+        if let State::Reading(handle,active)|State::DirectoryRead(handle,active,_)=&self.state {if *active==index{return Ok(handle.len());}}
         Err(Error::State)
     }
     pub fn kind(&self,id:FileId)->Result<FileKind,Error> {
         let index=self.index(id)?;
         let mode=if let Some(file)=&self.files[index].file{file.inode.mode}
-            else if let State::Reading(handle,active)=&self.state {if *active!=index{return Err(Error::State);}handle.reader.inode.mode}
+            else if let State::Reading(handle,active)|State::DirectoryRead(handle,active,_)=&self.state {if *active!=index{return Err(Error::State);}handle.reader.inode.mode}
             else{return Err(Error::State);};
         match mode&0xf000 {0x8000=>Ok(FileKind::Regular),0x4000=>Ok(FileKind::Directory),_=>Err(Error::Corrupt)}
     }
@@ -261,6 +263,30 @@ impl<D:BlockDevice> ReadSession<D> {
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
         let reader=if let Some(j)=&self.journal{InspectFile::owned_directory(device,ranges,number,j)?}else{InspectFile::admitted_directory(device,ranges,number)?};
         self.state=State::LinkLookup(InspectDirectory::with_reader(reader,name.as_bytes())?);Ok(())
+    }
+    /// Return at most 32 entries from one checked 4-KiB leaf, including dot
+    /// entries. None starts a new enumeration; the event's None means EOF.
+    /// Names retain arbitrary bytes. A cursor is bound to this descriptor and
+    /// invalidated by any committed mutation in this session. Empty pages may
+    /// have a continuation when deleted records occupy a directory block.
+    pub fn read_directory(&mut self,id:FileId,cursor:Option<crate::DirectoryCursor>)->Result<(),Error>{
+        if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
+        let index=self.index(id)?;if self.kind(id)?!=FileKind::Directory{return Err(Error::Unsupported)}
+        let offset=if let Some(cursor)=cursor{if cursor.file!=id||cursor.version!=self.version{return Err(Error::State)}cursor.offset}else{0};
+        let file=self.files[index].file.as_ref().ok_or(Error::State)?;
+        if offset>=file.inode.size||file.inode.size%4096!=0{return Err(Error::Corrupt)}
+        if let Some((number,block,bytes))=&self.directory_cache{if *number==file.inode.number&&*block==offset/4096{
+            let State::Idle(_,ranges)=&self.state else{unreachable!()};
+            let (entries,next)=crate::listing::page(bytes,&file.inode,ranges.inodes,(offset%4096) as u32)?;
+            let next=offset/4096*4096+u64::from(next);
+            let event=SessionEvent::Directory{file:id,entries,next:if next<file.inode.size{Some(crate::DirectoryCursor{file:id,version:self.version,offset:next})}else{None}};
+            let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};self.state=State::DirectoryReady(device,ranges,event);return Ok(())
+        }}
+
+        let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
+        let mut handle=resume(device,ranges,self.files[index].file.take().ok_or(Error::State)?);
+        if let Err(error)=handle.read_at(offset/4096*4096,4096){let (device,ranges,file)=park(handle)?;self.files[index].file=Some(file);self.state=State::Idle(device,ranges);return Err(error)}
+        self.state=State::DirectoryRead(handle,index,offset);Ok(())
     }
     pub fn read_at(&mut self,id:FileId,offset:u64,length:usize)->Result<(),Error> {
         if !matches!(self.state,State::Idle(..)){return Err(Error::State);}
@@ -386,6 +412,7 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Checkpoint(mut op,refresh)=>match op.poll()? {
                 None=>{self.state=State::Checkpoint(op,refresh);Ok(None)},
                 Some(done)=>{
+                    self.directory_cache=None;self.version=self.version.checked_add(1).ok_or(Error::State)?;
                     self.state=if !self.orphans.is_empty(){State::DirtyFinishing(done.keep_dirty()?,refresh)}else{State::Finishing(done.finish()?,refresh)};Ok(None)
                 },
             },
@@ -441,6 +468,18 @@ impl<D:BlockDevice> ReadSession<D> {
                 },
                 Err(Error::NotFound)=>{self.state=State::Idle(op.into_device(),ranges);Err(Error::NotFound)},
                 Err(error)=>Err(error),
+            },
+            State::DirectoryReady(device,ranges,event)=>{self.state=State::Idle(device,ranges);Ok(Some(event))},
+            State::DirectoryRead(mut handle,index,offset)=>match handle.poll_read()?{
+                None=>{self.state=State::DirectoryRead(handle,index,offset);Ok(None)},
+                Some(bytes)=>{
+                    let (entries,next)=crate::listing::page(&bytes,&handle.reader.inode,handle.reader.ranges.inodes,(offset%4096) as u32)?;
+                    let next=offset/4096*4096+u64::from(next);let size=handle.len();
+                    self.directory_cache=Some((handle.reader.inode.number,offset/4096,bytes));
+                    let (device,ranges,file)=park(handle)?;self.files[index].file=Some(file);self.state=State::Idle(device,ranges);
+                    let id=FileId{session:self.identity,id:self.files[index].id};
+                    Ok(Some(SessionEvent::Directory{file:id,entries,next:if next<size{Some(crate::DirectoryCursor{file:id,version:self.version,offset:next})}else{None}}))
+                },
             },
             State::Reading(mut handle,index)=>match handle.poll_read()? {
                 None=>{self.state=State::Reading(handle,index);Ok(None)},

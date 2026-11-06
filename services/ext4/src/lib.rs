@@ -58,6 +58,8 @@ pub use layout::{InspectLayout,ReservedRanges};
 mod file;
 pub use file::{InspectFile,FileEvent,ReadHandle,ReadMount,ReadSession,WriteSession,FileId,FileKind,SessionEvent,Overwrite,Append,Truncate,Rename,Link,Unlink,Create,CreateOptions};
 
+mod listing;
+pub use listing::{DirectoryCursor,DirectoryEntry};
 mod directory;
 pub use directory::InspectDirectory;
 
