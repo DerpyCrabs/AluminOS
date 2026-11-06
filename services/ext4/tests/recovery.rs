@@ -2692,3 +2692,36 @@ fn stat_snapshots_follow_alias_links_size_times_and_unlinked_lifetime(){
     session.truncate(first,0,123456793,333).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{..}));let stat=session.metadata(second).unwrap();assert_eq!((stat.links,stat.size,stat.sectors),(0,0,0));assert_eq!(stat.modified,Timestamp{seconds:123456793,nanoseconds:333});
     session.close(first).unwrap();assert_eq!(session.metadata(first),Err(Error::State));session.close(second).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==second));session.close(root).unwrap();session.close(old).unwrap();assert!(session.release().is_ok());
 }
+
+#[test]
+fn path_stat_and_lstat_share_resolution_without_following_final_links_when_disabled(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        for (name,target) in [("target","lost+found/nested"),("dir-link","lost+found"),("dangling","missing"),("loop","loop"),("root-link","/")]{session.symlink(root,name,target.as_bytes(),create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));}
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        let writes=state.borrow().writes;let stable=state.borrow().stable.clone();
+        for follow in [false,true]{
+            for path in ["/lost+found/nested","/dir-link/nested"]{session.path_metadata(path,follow).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("stat")};assert_eq!((stat.inode,stat.mode&0xf000,stat.size),(13,0x8000,69632));}
+            session.path_metadata("/",follow).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("root stat")};assert_eq!(stat,session.metadata(root).unwrap());
+        }
+        for (name,length) in [("target",17),("dir-link",10),("dangling",7),("loop",4),("root-link",1)]{session.path_metadata(&format!("/{name}"),false).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("lstat")};assert_eq!((stat.mode&0xf000,stat.size,stat.links),(0xa000,length,1));}
+        session.path_metadata("/target",true).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("target")};assert_eq!(stat.inode,13);
+        session.path_metadata("/root-link",true).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Metadata(stat) if stat.inode==2));
+        for (path,follow,error) in [("/dangling",true,Error::NotFound),("/loop",true,Error::SymlinkLoop),("/loop/child",false,Error::SymlinkLoop),("/missing",false,Error::NotFound),("/lost+found/nested/child",true,Error::Unsupported)]{
+            session.path_metadata(path,follow).unwrap();let mut failed=false;for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(e)=>{assert_eq!(e,error);failed=true;break},_=>panic!("unexpected stat result")}}assert!(failed);
+            assert_eq!(session.metadata(old).unwrap().links,if orphan{0}else{1});
+        }
+        assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,stable);
+        session.close(root).unwrap();session.close(old).unwrap();if orphan{assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==old));}assert!(session.release().is_ok());
+    }
+}
+#[test]
+fn path_stat_does_not_consume_or_require_descriptor_slots(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,_)=setup();let disk=clean_disk(disk);let (session,first)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();let mut ids=vec![first];
+    for _ in 1..64{session.open_inode(12).unwrap();let SessionEvent::Opened(id)=session_event(&mut session)else{panic!("alias")};ids.push(id);}
+    assert!(matches!(session.open_inode(12),Err(Error::Io(Io::Resources))));
+    for _ in 0..70{session.path_metadata("/extent-probe",true).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("stat at capacity")};assert_eq!(stat,session.metadata(first).unwrap());}
+    for id in ids{session.close(id).unwrap();}assert!(session.release().is_ok());
+}

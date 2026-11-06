@@ -5,15 +5,16 @@ use aluminos_block::BlockDevice;
 use crate::{Error,Inode,ReadInode,ReservedRanges,InspectDirectory,InspectFile};
 use super::{JournalLease,readlink::ReadLink};
 enum State<D:BlockDevice>{Inode(ReadInode<D>,ReservedRanges,bool),At(D,ReservedRanges,Inode,Vec<u8>),Lookup(InspectDirectory<D>),Link(ReadLink<D>),Idle(D,ReservedRanges),Failed}
-pub(crate) struct Resolve<D:BlockDevice>{state:State<D>,remaining:Vec<u8>,parents:Vec<u32>,directory:bool,links:u8}
+pub(crate) struct Resolve<D:BlockDevice>{state:State<D>,remaining:Vec<u8>,parents:Vec<u32>,directory:bool,links:u8,metadata:bool,follow_final:bool}
 impl<D:BlockDevice> Resolve<D>{
     pub(crate) fn start(device:D,ranges:ReservedRanges,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>)->Result<Self,Error>{
         let reader=Self::inode(device,2,journal)?;
-        Ok(Self{state:State::Inode(reader,ranges,true),remaining:path,parents:Vec::new(),directory,links:0})
+        Ok(Self{state:State::Inode(reader,ranges,true),remaining:path,parents:Vec::new(),directory,links:0,metadata:false,follow_final:true})
     }
     pub(crate) fn from_root(device:D,ranges:ReservedRanges,inode:Inode,s:Vec<u8>,path:Vec<u8>)->Self{
-        Self{state:State::At(device,ranges,inode,s),remaining:path,parents:Vec::new(),directory:false,links:0}
+        Self{state:State::At(device,ranges,inode,s),remaining:path,parents:Vec::new(),directory:false,links:0,metadata:false,follow_final:true}
     }
+    pub(crate) fn for_metadata(mut self,follow_final:bool)->Self{self.metadata=true;self.follow_final=follow_final;self}
     fn inode(device:D,number:u32,journal:Option<&JournalLease>)->Result<ReadInode<D>,Error>{
         if let Some(j)=journal{ReadInode::start_owned(device,number,&j.superblock,false)}else{ReadInode::start(device,number)}
     }
@@ -26,11 +27,13 @@ impl<D:BlockDevice> Resolve<D>{
                 Err(e)=>Err(e),
                 Ok(Some(inode))=>{
                     let (device,s)=op.into_parts();
-                    if !at&&inode.mode&0xf000==0xa000{
+                    if !at&&inode.mode&0xf000==0xa000&&(self.follow_final||!self.remaining.is_empty()){
                         if self.links==40{self.state=State::Idle(device,ranges);return Err(Error::SymlinkLoop)}self.links+=1;
                         self.state=State::Link(ReadLink::from_inode(device,ranges,inode,s)?);return Ok(None)
                     }
                     if !at&&self.remaining.is_empty(){
+                        if self.metadata{return Ok(Some((device,ranges,inode)))}
+
                         let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap());
                         if inode.mode&0xf000!=if self.directory{0x4000}else{0x8000}||inode.flags&0x80000==0||depth>5||inode.size.div_ceil(4096)>u64::from(u32::MAX)||self.directory&&inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0{
                             self.state=State::Idle(device,ranges);return Err(Error::Unsupported)
@@ -47,6 +50,8 @@ impl<D:BlockDevice> Resolve<D>{
             State::At(device,ranges,inode,s)=>{
                 let start=self.remaining.iter().position(|&b|b!=b'/').unwrap_or(self.remaining.len());
                 if start==self.remaining.len(){
+                    if self.metadata{return Ok(Some((device,ranges,inode)))}
+
                     if !self.directory{self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
                     if inode.flags&0x80000==0||inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0||u16::from_le_bytes(inode.root[6..8].try_into().unwrap())>5||inode.size.div_ceil(4096)>u64::from(u32::MAX){self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
                     if inode.size==0||inode.size%4096!=0{return Err(Error::Corrupt)}

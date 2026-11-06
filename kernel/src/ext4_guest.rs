@@ -257,6 +257,10 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     options.mode=0x41ed;options.generation=5;session.create(native,"temporary",options).map_err(|_|"namespace temporary")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace temporary event")}
     session.rmdir(native,"temporary",123456789,0).map_err(|_|"namespace rmdir")?;if !matches!(event(&mut session)?,SessionEvent::Unlinked{..}){return Err("namespace rmdir event")}
     session.read_at(file,0,4096).map_err(|_|"namespace retained read")?;if !matches!(event(&mut session)?,SessionEvent::Read(bytes) if bytes==data){return Err("namespace retained content")}
+    session.path_metadata("/native/soft",false).map_err(|_|"namespace lstat")?;
+    if !matches!(event(&mut session)?,SessionEvent::Metadata(stat) if stat.mode&0xf000==0xa000&&stat.size==15){return Err("namespace lstat values")}
+    session.path_metadata("/native/soft",true).map_err(|_|"namespace path stat")?;
+    if !matches!(event(&mut session)?,SessionEvent::Metadata(stat) if stat==session.metadata(file).map_err(|_|"namespace stat alias")?){return Err("namespace path stat values")}
     let stat=session.metadata(file).map_err(|_|"namespace stat")?;
     if stat.size!=4096||stat.sectors!=8||stat.links!=2||stat.uid!=1000||stat.gid!=1000||stat.generation!=3||stat.mode!=0x81a4||stat.modified.seconds!=123456789{return Err("namespace stat values")}
     session.read_directory(native,None).map_err(|_|"namespace listing")?;
@@ -271,6 +275,6 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     let mut handle=handle.ok_or("namespace reopen timeout")?;handle.read_at(0,4096).map_err(|_|"namespace reread")?;let mut verified=false;
     for _ in 0..2_000_000{if let Some(bytes)=handle.poll_read().map_err(|_|"namespace reread poll")?{if bytes!=data{return Err("namespace reread content")}verified=true;break}}
     if !verified{return Err("namespace reread timeout")}
-    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified reopen=verified").map_err(|_|"console")?;
+    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified reopen=verified").map_err(|_|"console")?;
     writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;Ok(())
 }
