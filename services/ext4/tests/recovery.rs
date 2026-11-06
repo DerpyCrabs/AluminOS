@@ -6,6 +6,19 @@ struct State {volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes
 enum Request {Read(u64,u32),Write(u64,Vec<u8>),Flush}
 struct Disk {file:File,state:Rc<RefCell<State>>,queue:Vec<Request>,delay:bool,reads:usize,readonly:bool,flush:bool}
 fn crc(mut c:u32,bytes:&[u8])->u32 {for &b in bytes {c^=u32::from(b);for _ in 0..8 {c=(c>>1)^if c&1!=0 {0x82f63b78}else{0};}}c}
+// Keep overlapping completed writes coherent: a later whole-block write
+// supersedes an earlier 1024-byte superblock write, independent of map key
+// ordering. Both representations may remain, but their shared bytes agree.
+fn persist(map:&mut BTreeMap<u64,Vec<u8>>,sector:u64,bytes:Vec<u8>) {
+    for (&start,old) in map.iter_mut() {
+        let a=(start*512).max(sector*512);let b=(start*512+old.len() as u64).min(sector*512+bytes.len() as u64);
+        if a<b {old[(a-start*512) as usize..(b-start*512) as usize].copy_from_slice(&bytes[(a-sector*512) as usize..(b-sector*512) as usize]);}
+    }
+    map.insert(sector,bytes);
+}
+fn merge_writes(map:&mut BTreeMap<u64,Vec<u8>>,writes:BTreeMap<u64,Vec<u8>>) {
+    for (sector,bytes) in writes {persist(map,sector,bytes);}
+}
 impl BlockDevice for Disk {
     fn geometry(&self)->Geometry {Geometry{sectors:self.file.metadata().unwrap().len()/512,read_only:self.readonly}}
     fn queue_depth(&self)->usize {4}
@@ -80,12 +93,12 @@ impl BlockDevice for Disk {
             Request::Write(sector,bytes)=>{
                 let mut state=self.state.borrow_mut();if state.fail_write {return Err(Io::Device);}
                 let sectors=bytes.len() as u32/512;
-                state.completed.push(sector);state.volatile.insert(sector,bytes);
+                state.completed.push(sector);persist(&mut state.volatile,sector,bytes);
                 Ok(Some(Completion::Write{sector:sector+if state.wrong_identity{8}else{0},sectors}))
             },
             Request::Flush=>{
                 let mut state=self.state.borrow_mut();if state.fail_flush {return Err(Io::Device);}
-                let pending=std::mem::take(&mut state.volatile);state.stable.extend(pending);Ok(Some(Completion::Flush))
+                let pending=std::mem::take(&mut state.volatile);merge_writes(&mut state.stable,pending);Ok(Some(Completion::Flush))
             },
         }
     }
@@ -216,7 +229,7 @@ fn power_cut_at_every_finalization_poll_restarts_without_losing_replayed_data() 
         snapshots.push(state.borrow().stable.clone());
         // A drive can persist volatile data before a FLUSH; enumerate that
         // outcome too, while never making an incomplete flush acknowledge.
-        let mut early=state.borrow().stable.clone();early.extend(state.borrow().volatile.clone());snapshots.push(early);
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());snapshots.push(early);
         if done {break;}
     }
     for stable in snapshots {
@@ -242,7 +255,7 @@ fn torn_finalization_metadata_is_rejected_or_recoverable_never_false_clean() {
             for length in [1,4,28,32,97,100,252,253,256,260,512,1020,1021,new.len()-1] {
                 if length>=new.len(){continue;}
                 let mut torn=old.clone();torn[..length].copy_from_slice(&new[..length]);
-                let mut stable=s.stable.clone();stable.insert(sector,torn);cuts.push(stable);
+                let mut stable=s.stable.clone();persist(&mut stable,sector,torn);cuts.push(stable);
             }
         }
         if done {break;}
@@ -291,7 +304,7 @@ fn power_cut_with_lost_or_partial_replay_writes_replays_from_unchanged_journal()
             let mut old=vec![0;new.len()];file.seek(SeekFrom::Start(sector*512)).unwrap();file.read_exact(&mut old).unwrap();
             for length in [1,512,1024,2048,4095,4096] {
                 let mut torn=old.clone();torn[..length].copy_from_slice(&new[..length]);
-                let mut stable=s.stable.clone();stable.insert(sector,torn);snapshots.push(stable);
+                let mut stable=s.stable.clone();persist(&mut stable,sector,torn);snapshots.push(stable);
             }
         }
         if done {break;}
@@ -390,7 +403,7 @@ fn power_cuts_through_commit_preserve_acknowledged_transactions() {
     for _ in 0..100 {
         let acknowledged=commit.poll().unwrap().is_some();
         snapshots.push((state.borrow().stable.clone(),acknowledged));
-        let mut early=state.borrow().stable.clone();early.extend(state.borrow().volatile.clone());snapshots.push((early,acknowledged));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());snapshots.push((early,acknowledged));
         if acknowledged{break;}
     }
     let mut acknowledged_cases=0;
@@ -426,7 +439,7 @@ fn multi_block_commit_is_atomic_after_every_power_cut() {
     for _ in 0..100 {
         let ack=commit.poll().unwrap().is_some();
         snapshots.push((state.borrow().stable.clone(),ack));
-        let mut early=state.borrow().stable.clone();early.extend(state.borrow().volatile.clone());snapshots.push((early,ack));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());snapshots.push((early,ack));
         if ack {break;}
     }
     for (stable,ack) in snapshots {
@@ -573,7 +586,7 @@ fn overwrite_data_and_inode_recover_together_at_each_commit_cut() {
         let done=overwrite.poll().unwrap();let ack=done.is_some();
         if state.borrow().writes>base {
             snapshots.push((state.borrow().stable.clone(),ack));
-            let mut early=state.borrow().stable.clone();early.extend(state.borrow().volatile.clone());snapshots.push((early,ack));
+            let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());snapshots.push((early,ack));
         }
         if ack {committed=done;break;}
     }
@@ -648,5 +661,99 @@ fn overwrite_rejects_policy_flags_stale_inode_and_read_errors_before_any_write()
         let mut op=file.overwrite_at(17,b"replacement",200,0).unwrap();let mut failed=false;
         for _ in 0..10000 {match op.poll(){Ok(None)=>{},Err(_)=>{failed=true;break;},Ok(Some(_))=>panic!("invalid write committed")}}
         assert!(failed);assert_eq!(state.borrow().writes,before);assert!(matches!(op.poll(),Err(Error::State)));
+    }
+}
+
+fn primary_replacement(disk:&mut Disk,time:u32)->aluminos_ext4::journal::JournalBlock {
+    let mut bytes=[0;4096];disk.file.seek(SeekFrom::Start(0)).unwrap();disk.file.read_exact(&mut bytes).unwrap();
+    bytes[1024..2048].copy_from_slice(&disk.state.borrow().stable[&2]);
+    let sb=&mut bytes[1024..2048];sb[48..52].copy_from_slice(&time.to_le_bytes());
+    let sum=crc(!0,&sb[..1020]);sb[1020..1024].copy_from_slice(&sum.to_le_bytes());
+    aluminos_ext4::journal::JournalBlock{block:0,bytes}
+}
+#[test]
+fn primary_commit_and_checkpoint_keep_new_superblock_atomic_with_data() {
+    let (disk,state)=setup();let mut disk=clean_disk(disk);
+    let old_time=u32::from_le_bytes(state.borrow().stable[&2][48..52].try_into().unwrap());
+    let target=*state.borrow().stable.iter().find(|(_,b)|b==&&vec![b'R';4096]).unwrap().0;
+    let primary=primary_replacement(&mut disk,345678901);
+    let data=aluminos_ext4::journal::JournalBlock{block:target/8,bytes:[b'S';4096]};
+    let mut commit=open_writer(disk).commit(&[primary,data],200,0).unwrap();
+    let mut cuts=Vec::new();let mut committed=None;
+    for _ in 0..1000 {
+        let done=commit.poll().unwrap();let ack=done.is_some();
+        cuts.push((state.borrow().stable.clone(),ack));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,ack));
+        // No new superblock contents can reach their home location yet.
+        assert_eq!(u32::from_le_bytes(state.borrow().stable[&2][48..52].try_into().unwrap()),old_time);
+        if ack {committed=done;break;}
+    }
+    let mut checkpoint=committed.unwrap().checkpoint().unwrap();let mut durable=None;
+    for _ in 0..1000 {
+        let done=checkpoint.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+        if done.is_some(){durable=done;break;}
+    }
+    let done=durable.unwrap();assert_eq!(u32::from_le_bytes(done.recovery_superblock()[48..52].try_into().unwrap()),345678901);
+    let mut finish=done.finish().unwrap();let mut final_disk=None;
+    for _ in 0..1000 {
+        let done=finish.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+        if let Some(done)=done {final_disk=Some(done.into_device());break;}
+    }
+    read_recovered_first(final_disk.unwrap(),b'S');
+    assert_eq!(u32::from_le_bytes(state.borrow().stable[&2][48..52].try_into().unwrap()),345678901);
+    let source=std::path::PathBuf::from(std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap());
+    let output=source.parent().unwrap().join(format!("native-primary-{}.raw",std::process::id()));
+    std::fs::copy(&source,&output).unwrap();
+    use std::io::Write;
+    let mut image=std::fs::OpenOptions::new().write(true).open(&output).unwrap();
+    for (&sector,bytes) in &state.borrow().stable {image.seek(SeekFrom::Start(sector*512)).unwrap();image.write_all(bytes).unwrap();}
+    image.sync_all().unwrap();drop(image);
+    let check=std::process::Command::new("e2fsck").arg("-fn").arg(&output).output().unwrap();
+    assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+    let cat=std::process::Command::new("debugfs").args(["-R","cat /extent-probe"]).arg(&output).output().unwrap();
+    assert!(cat.status.success());
+    assert_eq!(cat.stdout,read_contents(fresh_stable(state.borrow().stable.clone())));
+    let mut ack_count=0;
+    for (stable,ack) in cuts {
+        let clean=stable[&2][96]&4==0;let (disk,s)=setup();s.borrow_mut().stable=stable;
+        let disk=if clean {disk}else{clean_disk(disk)};
+        let time=u32::from_le_bytes(s.borrow().stable[&2][48..52].try_into().unwrap());
+        let first=s.borrow().stable[&target][0];
+        assert!((time==old_time&&first==b'R')||(time==345678901&&first==b'S'),"superblock/data transaction split");
+        if ack {assert_eq!(time,345678901);ack_count+=1;}
+        read_recovered_first(disk,first);
+    }
+    assert!(ack_count>0);
+}
+#[test]
+fn primary_commit_rejects_corrupt_identity_and_neighbor_changes_before_writes() {
+    for mode in 0..10 {
+        let (disk,state)=setup();let mut disk=clean_disk(disk);
+        let mut block=primary_replacement(&mut disk,345678901);
+        match mode {
+            0=>block.bytes[1024+1020]^=1,
+            1=>block.bytes[1024+104]^=1, // UUID with valid checksum
+            2=>block.bytes[1024+224..1024+228].copy_from_slice(&12u32.to_le_bytes()),
+            3=>block.bytes[1024+96]|=4, // callers cannot submit dirty primary
+            4=>block.bytes[0]^=1,
+            5=>block.bytes[2048]^=1,
+            7=>block.bytes[1024+12..1024+16].fill(0xff), // impossible free blocks
+            8=>block.bytes[1024+16..1024+20].fill(0xff), // impossible free inodes
+            9=>block.bytes[1024+72..1024+76].copy_from_slice(&1u32.to_le_bytes()), // creator OS
+            _=>{},
+        }
+        if (1..=3).contains(&mode)||mode>=7 {
+            let sum=crc(!0,&block.bytes[1024..2044]);block.bytes[2044..2048].copy_from_slice(&sum.to_le_bytes());
+        }
+        let writer=open_writer(disk);let before=state.borrow().writes;
+        if mode==6 {state.borrow_mut().fail_read=true;}
+        if let Ok(mut commit)=writer.commit(&[block],200,0) {
+            let mut failed=false;
+            for _ in 0..100 {match commit.poll(){Ok(None)=>{},Err(_)=>{failed=true;break;},Ok(Some(_))=>panic!("bad primary committed")}}
+            assert!(failed);assert!(matches!(commit.poll(),Err(Error::State)));
+        }
+        assert_eq!(state.borrow().writes,before);
     }
 }

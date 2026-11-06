@@ -67,10 +67,13 @@ int aluminos_ext4_replayed_super(const void *before,const void *after,uint64_t c
     uint64_t blocks;int error=probe(after,1024,capacity,&blocks,1);if(error)return error;
     struct ext4_super_block a,b;__builtin_memcpy(&a,before,1024);__builtin_memcpy(&b,after,1024);
     if(!(b.s_feature_incompat&4))return -EINVAL;
+    uint64_t free_blocks=b.s_free_blocks_count_lo|((uint64_t)b.s_free_blocks_count_hi<<32);
+    if(free_blocks>blocks || b.s_free_inodes_count>b.s_inodes_count)return -EINVAL;
 #define SAME(field) if(a.field!=b.field)return -EOPNOTSUPP
     SAME(s_inodes_count);SAME(s_blocks_count_lo);SAME(s_blocks_count_hi);
     SAME(s_first_data_block);SAME(s_blocks_per_group);SAME(s_clusters_per_group);
     SAME(s_inodes_per_group);SAME(s_log_groups_per_flex);SAME(s_first_ino);
+    SAME(s_creator_os);SAME(s_reserved_gdt_blocks);
     SAME(s_feature_compat);SAME(s_feature_incompat);SAME(s_feature_ro_compat);
     SAME(s_journal_inum);SAME(s_journal_dev);
 #undef SAME

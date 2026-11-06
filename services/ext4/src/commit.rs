@@ -8,6 +8,7 @@ use core::ffi::{c_int,c_void};
 use crate::{Error,InspectJournal,JournalImage,ReplayPlan,ReplayWrite,status};
 use crate::journal::{EncodedTransaction,JournalBlock};
 unsafe extern "C" {
+    fn aluminos_ext4_replayed_super(before:*const c_void,after:*const c_void,capacity:u64)->c_int;
     fn aluminos_ext4_inode_touch(input:*const c_void,length:usize,capacity:u64,number:u32,raw:*mut c_void,len:usize,seconds:u64,nanoseconds:u32)->c_int;
     fn aluminos_ext4_begin_write(input:*const c_void,length:usize,capacity:u64,output:*mut c_void)->c_int;
     fn aluminos_jbd2_activate(input:*const c_void,length:usize,sequence:u32,start:u32,output:*mut c_void)->c_int;
@@ -22,6 +23,7 @@ impl<D:BlockDevice> OpenJournal<D> {
 }
 pub struct Commit<D:BlockDevice> {
     image:Option<JournalImage<D>>,encoded:EncodedTransaction,blocks:Vec<JournalBlock>,
+    primary_before:Option<Vec<u8>>,primary_after:Option<Vec<u8>>,
     pending:Vec<u64>,next:usize,depth:usize,stage:u8,start:u64,resume:[u32;2],
 }
 /// Commit record and all its referenced data are durable. Home blocks have not
@@ -42,21 +44,17 @@ impl<D:BlockDevice> WriteJournal<D> {
         status(unsafe {aluminos_ext4_inode_touch(self.image.superblock.as_ptr().cast(),self.image.superblock.len(),self.image.device.geometry().sectors*512,number,raw.as_mut_ptr().cast(),raw.len(),seconds,nanoseconds)})
     }
 
+    /// Block zero, when present, must contain a checksummed CLEAN replacement
+    /// superblock and unchanged surrounding bytes. The transaction makes its
+    /// recovery-bit transition privately; geometry/journal identity cannot
+    /// change. Original counters stay on disk until checkpoint/recovery.
     pub fn commit(mut self,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32)->Result<Commit<D>,Error> {
         let parameters=self.image.parameters;
         let start=parameters[2];let sequence=(parameters[4] as u32).wrapping_add(1);
         if blocks.is_empty()||blocks.len()>64{return Err(Error::Unsupported);}
-        // Primary superblock mutations need reconciliation with the mounted
-        // writer state; reject them until that ownership path is implemented.
         for block in blocks {
-            if block.block==0{return Err(Error::Unsupported);}
             if block.block>=parameters[0]||self.image.journal_reserved.iter().any(|&(a,b)|block.block>=a&&block.block<b){return Err(Error::Corrupt);}
         }
-        let uuid:&[u8;16]=self.image.bytes[48..64].try_into().map_err(|_|Error::Corrupt)?;
-        let encoded=EncodedTransaction::prepare(parameters[5] as u32,sequence,uuid,parameters[0],blocks,seconds,nanoseconds)?;
-        let end=start.checked_add(encoded.body_blocks() as u64+1).ok_or(Error::Corrupt)?;
-        if end>parameters[1]{return Err(Error::Io(aluminos_block::Error::Resources));}
-        for logical in start..end {self.image.sector(logical)?;}
         let depth=self.image.device.queue_depth().min(32);
         if depth==0||self.image.device.max_transfer_sectors()<8{return Err(Error::Unsupported);}
         let mut pending=Vec::new();pending.try_reserve_exact(depth).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
@@ -65,10 +63,28 @@ impl<D:BlockDevice> WriteJournal<D> {
         let mut dirty=buffer(1024)?;let mut active=buffer(4096)?;
         // SAFETY: disjoint exact-size owned buffers, no retained pointers.
         status(unsafe {aluminos_ext4_begin_write(self.image.superblock.as_ptr().cast(),1024,self.image.device.geometry().sectors*512,dirty.as_mut_ptr().cast())})?;
+        let mut primary_before=None;let mut primary_after=None;
+        for block in &mut owned {
+            if block.block!=0{continue;}
+            let mut after=buffer(1024)?;
+            // SAFETY: exact, disjoint live buffers. Both candidates are checked
+            // by the Linux-backed superblock admission/checksum routines.
+            status(unsafe {aluminos_ext4_begin_write(block.bytes[1024..2048].as_ptr().cast(),1024,self.image.device.geometry().sectors*512,after.as_mut_ptr().cast())})?;
+            status(unsafe {aluminos_ext4_replayed_super(dirty.as_ptr().cast(),after.as_ptr().cast(),self.image.device.geometry().sectors*512)})?;
+            block.bytes[1024..2048].copy_from_slice(&after);
+            primary_after=Some(after);
+        }
+        let uuid:&[u8;16]=self.image.bytes[48..64].try_into().map_err(|_|Error::Corrupt)?;
+        let encoded=EncodedTransaction::prepare(parameters[5] as u32,sequence,uuid,parameters[0],&owned,seconds,nanoseconds)?;
+        let end=start.checked_add(encoded.body_blocks() as u64+1).ok_or(Error::Corrupt)?;
+        if end>parameters[1]{return Err(Error::Io(aluminos_block::Error::Resources));}
+        for logical in start..end {self.image.sector(logical)?;}
         status(unsafe {aluminos_jbd2_activate(self.image.bytes.as_ptr().cast(),4096,sequence,start as u32,active.as_mut_ptr().cast())})?;
-        self.image.superblock=dirty;self.image.bytes=active;
+        let original=core::mem::replace(&mut self.image.superblock,dirty);
+        if primary_after.is_some(){primary_before=Some(original);}
+        self.image.bytes=active;
         self.image.parameters[3]=start;self.image.parameters[4]=u64::from(sequence);
-        Ok(Commit{image:Some(self.image),encoded,blocks:owned,pending,next:0,depth,stage:0,start,
+        Ok(Commit{image:Some(self.image),encoded,blocks:owned,pending,next:0,depth,stage:if primary_after.is_some(){9}else{0},start,primary_before,primary_after,
             resume:[sequence.wrapping_add(2),if end==parameters[1]{start as u32}else{end as u32}]})
     }
 }
@@ -81,6 +97,16 @@ impl<D:BlockDevice> Commit<D> {
     fn step(&mut self)->Result<Option<Committed<D>>,Error> {
         let image=self.image.as_mut().ok_or(Error::State)?;
         match self.stage {
+            9=>{image.device.try_read(0,8).map_err(Error::Io)?;self.stage=10;},
+            10=>{
+                let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
+                let Completion::Read{sector:0,data}=done else{return Err(Error::Corrupt);};
+                if data.len()!=4096{return Err(Error::Corrupt);}
+                let block=self.blocks.iter().find(|b|b.block==0).ok_or(Error::State)?;
+                if data[..1024]!=block.bytes[..1024]||data[2048..]!=block.bytes[2048..]||
+                    data[1024..2048]!=self.primary_before.as_ref().ok_or(Error::State)?[..]{return Err(Error::Corrupt);}
+                self.primary_before=None;self.stage=0;
+            },
             0=>{image.device.try_write(2,&image.superblock).map_err(Error::Io)?;self.stage=1;},
             1|3|7=>{
                 let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
@@ -97,7 +123,10 @@ impl<D:BlockDevice> Commit<D> {
                     2=>{image.device.try_write(image.header_sector()?,&image.bytes).map_err(Error::Io)?;self.stage=3;},
                     4=>self.stage=5,
                     6=>{image.device.try_write(image.sector(self.start+self.encoded.body_blocks() as u64)?,self.encoded.commit()).map_err(Error::Io)?;self.stage=7;},
-                    _=>return Ok(Some(Committed{image:self.image.take().ok_or(Error::State)?,blocks:core::mem::take(&mut self.blocks),resume:self.resume})),
+                    _=>{
+                        if let Some(after)=self.primary_after.take(){image.superblock=after;}
+                        return Ok(Some(Committed{image:self.image.take().ok_or(Error::State)?,blocks:core::mem::take(&mut self.blocks),resume:self.resume}));
+                    },
                 }
             },
             5=>{
