@@ -2,6 +2,10 @@
 #pragma once
 #include "disk_adapter.h"
 typedef uint32_t __be32;
+typedef uint16_t __be16;
+typedef uint64_t __be64;
+#define JBD2_CHECKSUM_BYTES 8
+#define cpu_to_be16(x) __builtin_bswap16((uint16_t)(x))
 #define cpu_to_be32(x) __builtin_bswap32((uint32_t)(x))
 #define be32_to_cpu(x) __builtin_bswap32((uint32_t)(x))
 #define EFSBADCRC 74
@@ -17,7 +21,7 @@ typedef uint32_t __be32;
 #define printk(...) ((void)0)
 #define jbd2_chksum ext4_chksum
 #include "journal_structs.h"
-typedef struct { journal_superblock_t *j_superblock; uint32_t j_blocksize,j_total_len; } journal_t;
+typedef struct { journal_superblock_t *j_superblock; uint32_t j_blocksize,j_total_len,j_csum_seed; } journal_t;
 static inline int jbd2_format_support_feature(journal_t *j) {return be32_to_cpu(j->j_superblock->s_header.h_blocktype)==4;}
 static inline int jbd2_has_feature_fast_commit(journal_t *j) {return (be32_to_cpu(j->j_superblock->s_feature_incompat)&32)!=0;}
 static inline int jbd2_has_feature_csum2(journal_t *j) {return (be32_to_cpu(j->j_superblock->s_feature_incompat)&8)!=0;}

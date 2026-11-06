@@ -44,9 +44,9 @@ def check(root, work, source, invocation):
     include = root/'toolchains/ext4'
     common = ['-std=c11','-Wall','-Wextra','-Werror','-I'+str(include),'-I'+str(work)]
     lib = work/'metadata.so'
-    subprocess.run(['cc',*common,'-shared','-fPIC',str(unit),str(include/'metadata_entry.c'),str(include/'inode_entry.c'),str(include/'extent_entry.c'),str(include/'journal_entry.c'),str(include/'directory_entry.c'),'-o',str(lib)],check=True)
+    subprocess.run(['cc',*common,'-shared','-fPIC',str(unit),str(include/'metadata_entry.c'),str(include/'inode_entry.c'),str(include/'extent_entry.c'),str(include/'journal_entry.c'),str(include/'directory_entry.c'),str(include/'recovery_entry.c'),'-o',str(lib)],check=True)
     for target in ('aarch64-none-elf','x86_64-none-elf'):
-        for file in (unit,include/'metadata_entry.c',include/'inode_entry.c',include/'extent_entry.c',include/'journal_entry.c',include/'directory_entry.c'):
+        for file in (unit,include/'metadata_entry.c',include/'inode_entry.c',include/'extent_entry.c',include/'journal_entry.c',include/'directory_entry.c',include/'recovery_entry.c'):
             subprocess.run(['clang','--target='+target,'-ffreestanding',*common,'-c',str(file),'-o',str(work/(target+'-'+file.stem+'.o'))],check=True)
     image = invocation/'fixture.raw'
     with image.open('xb') as f: f.truncate(128*1024*1024)
@@ -127,6 +127,8 @@ def check(root, work, source, invocation):
         subprocess.run(['mke2fs','-t','ext4','-F','-b4096','-I256','-O',flags,'-E','lazy_itable_init=0,lazy_journal_init=0',str(layout_image)],stdout=log,stderr=subprocess.STDOUT,check=True)
     from check_directory import check as check_directory
     directory_cases=check_directory(lib,retained)
-    report=dict(directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
+    from check_recovery import check as check_recovery
+    recovery_cases=check_recovery(lib)
+    report=dict(recovery_cases=recovery_cases,directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
     (invocation/'ext4-metadata.json').write_text(json.dumps(report,indent=2)+'\n')
     return report

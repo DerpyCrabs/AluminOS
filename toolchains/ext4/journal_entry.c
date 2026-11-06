@@ -21,7 +21,7 @@ int aluminos_ext4_journal(const void *super,size_t slen,uint64_t capacity,
     if (be32_to_cpu(disk.s_header.h_blocktype)!=4) return -EOPNOTSUPP;
     if (be32_to_cpu(disk.s_feature_compat) || (be32_to_cpu(disk.s_feature_incompat)&~0x1bU)
         || be32_to_cpu(disk.s_feature_ro_compat)) return -EOPNOTSUPP;
-    journal_t journal={&disk,4096,journal_blocks};
+    journal_t journal={&disk,4096,journal_blocks,0};
     error=journal_check_superblock(&journal);
     if (error) return error;
     if (be32_to_cpu(disk.s_first)>=be32_to_cpu(disk.s_maxlen)
