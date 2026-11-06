@@ -15,14 +15,14 @@ ErrorOr<NativeBrowserView*> NativeBrowserViews::create(u64 id, Web::DevicePixelS
     m_views.set(id, move(view));
     return &result;
 }
-ErrorOr<NativeBrowserView*> NativeBrowserViews::open_url(u64 id, Web::DevicePixelSize size, URL::URL const& url, RefPtr<NativeFrameCapture> capture, bool displayed)
+ErrorOr<NativeBrowserView*> NativeBrowserViews::open_url(u64 id, Web::DevicePixelSize size, URL::URL const& url, RefPtr<NativeFrameCapture> capture, bool displayed, RefPtr<NativeStorageProfile> storage)
 {
     VERIFY(m_owner.is_current_thread());
     if (url.scheme() != "https"sv || url.serialized_host().is_empty()) return Error::from_errno(EINVAL);
     if (capture && !displayed) return Error::from_errno(EINVAL);
     if (capture && (capture->view != id || size != Web::DevicePixelSize(capture->width,capture->height)))
         return Error::from_errno(EINVAL);
-    auto* view = TRY(create(id,size,displayed));
+    auto* view = TRY(create(id,size,displayed,move(storage)));
     if (capture) MUST(view->configure_frame(capture.release_nonnull()));
     // Start the real navigation directly. An intermediate srcdoc navigation
     // would race it and could incorrectly acquire trusted shell bindings.

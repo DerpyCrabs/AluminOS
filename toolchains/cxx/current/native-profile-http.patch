@@ -1,0 +1,190 @@
+--- a/Libraries/LibWeb/Loader/ResourceLoader.h
++++ b/Libraries/LibWeb/Loader/ResourceLoader.h
+@@ -43,6 +43,8 @@
+ 
+     // Route requests through their top-level site's client, falling back to the server with no site
+     // for requests without a site or without a client for that site.
++    void set_native_profile_client(u64, NonnullRefPtr<Requests::RequestClient>);
++    RefPtr<Requests::RequestClient> native_request_client_for(GC::Ptr<Page>, Optional<HTTP::NetworkIsolationKey> const&) const;
+     void set_client(Optional<Utf16String> const& top_level_site, NonnullRefPtr<Requests::RequestClient>);
+ 
+     using OnHeadersReceived = GC::Function<void(Fetch::Engine::NetworkTransportHandle*, HTTP::HeaderList const& response_headers, Optional<u32> status_code, Optional<String> const& reason_phrase, Optional<Core::ImmutableBytes> javascript_bytecode, Optional<u64> javascript_bytecode_cache_vary_key, Requests::CacheState cache_state)>;
+@@ -93,6 +95,7 @@
+     void finish_network_request(NonnullRefPtr<Requests::Request>);
+ 
+     GC::Heap& m_heap;
++    HashMap<u64, RefPtr<Requests::RequestClient>> m_native_profile_clients;
+     RefPtr<Requests::RequestClient> m_request_client;
+     HashMap<Utf16String, RefPtr<Requests::RequestClient>> m_site_request_clients;
+     HashTable<NonnullRefPtr<Requests::Request>> m_active_requests;
+--- a/Libraries/LibWeb/Loader/ResourceLoader.cpp
++++ b/Libraries/LibWeb/Loader/ResourceLoader.cpp
+@@ -122,6 +122,22 @@
+         vm.set_source_text_syntaxes(JS::VM::StackFrameSyntax::AtSign, JS::VM::NativeFunctionSourceSyntax::MultiLine);
+ }
+ 
++void ResourceLoader::set_native_profile_client(u64 profile, NonnullRefPtr<Requests::RequestClient> client)
++{
++    VERIFY(profile && !m_native_profile_clients.contains(profile));
++    client->on_request_server_died = [this, profile] { m_native_profile_clients.set(profile, nullptr); };
++    m_native_profile_clients.set(profile, move(client));
++}
++
++RefPtr<Requests::RequestClient> ResourceLoader::native_request_client_for(GC::Ptr<Page> page, Optional<HTTP::NetworkIsolationKey> const& key) const
++{
++    auto profile = page ? page->client().native_storage_namespace() : 0;
++    if (!profile) return request_client_for(key);
++    // A missing or disconnected profile must never inherit ordinary cookies.
++    if (auto it = m_native_profile_clients.find(profile); it != m_native_profile_clients.end()) return it->value;
++    return nullptr;
++}
++
+ void ResourceLoader::set_client(Optional<Utf16String> const& top_level_site, NonnullRefPtr<Requests::RequestClient> request_client)
+ {
+     request_client->on_request_server_died = [this, top_level_site, disconnected_client = request_client->make_weak_ptr<Requests::RequestClient>()]() {
+@@ -193,7 +209,7 @@
+         return;
+ 
+     // FIXME: We could put this request in a queue until the client connection is re-established.
+-    if (auto request_client = request_client_for(speculative_network_isolation_key(document)))
++    if (auto request_client = native_request_client_for(document ? &document->page() : nullptr, speculative_network_isolation_key(document)))
+         request_client->ensure_connection(url, RequestServer::CacheLevel::ResolveOnly);
+ }
+ 
+@@ -214,7 +230,7 @@
+         return;
+ 
+     // FIXME: We could put this request in a queue until the client connection is re-established.
+-    if (auto request_client = request_client_for(speculative_network_isolation_key(document)))
++    if (auto request_client = native_request_client_for(document ? &document->page() : nullptr, speculative_network_isolation_key(document)))
+         request_client->ensure_connection(url, RequestServer::CacheLevel::CreateConnection);
+ }
+ 
+@@ -635,7 +651,7 @@
+ RefPtr<Requests::Request> ResourceLoader::start_network_request(LoadRequest const& request, Requests::RequestClient::TransferLease transfer_lease)
+ {
+     // FIXME: We could put this request in a queue until the client connection is re-established.
+-    auto request_client = request_client_for(request.network_isolation_key());
++    auto request_client = native_request_client_for(request.page(), request.network_isolation_key());
+     if (!request_client) {
+         log_failure(request, "RequestServer is currently unavailable"sv);
+         return nullptr;
+--- a/Libraries/LibWebView/WebContentClient.h
++++ b/Libraries/LibWebView/WebContentClient.h
+@@ -5,6 +5,7 @@
+  */
+ 
+ #pragma once
++#include <AluminOSNativeRuntime/NativeStorageProfile.h>
+ 
+ #include <AK/ByteString.h>
+ #include <AK/Function.h>
+@@ -98,6 +99,7 @@
+     IsPrivate is_private() const { return m_is_private; }
+     BrowsingSession& session() const { return *m_session; }
+ 
++    ErrorOr<void> connect_native_storage_profile(NonnullRefPtr<AluminOS::NativeStorageProfile>);
+     RequestServerSiteBindings& request_server_site_bindings() { return m_request_server_site_bindings; }
+     void remove_blob_url_entries();
+ 
+@@ -242,6 +244,7 @@
+ 
+     IsPrivate m_is_private { IsPrivate::No };
+     RefPtr<BrowsingSession> m_session;
++    HashMap<u64, NonnullRefPtr<AluminOS::NativeStorageProfile>> m_native_storage_profiles;
+     RequestServerSiteBindings m_request_server_site_bindings;
+     bool m_requested_close { false };
+     bool m_rejected_ipc { false };
+--- a/Libraries/LibWebView/WebContentClient.cpp
++++ b/Libraries/LibWebView/WebContentClient.cpp
+@@ -140,6 +140,18 @@
+     clients().set(this);
+ }
+ 
++ErrorOr<void> WebContentClient::connect_native_storage_profile(NonnullRefPtr<AluminOS::NativeStorageProfile> profile)
++{
++    auto id = profile->id();
++    if (m_native_storage_profiles.contains(id)) return {};
++    auto& manager = RequestServerManager::the();
++    auto instance = TRY(manager.browser_instance(session()));
++    auto connection = TRY(manager.connect_new_client(*instance, profile->session(), RequestServer::SiteBinding::Unrestricted));
++    async_connect_native_profile_request_server(id, move(connection.handle), connection.client_id);
++    m_native_storage_profiles.set(id, move(profile));
++    return {};
++}
++
+ WebContentClient::~WebContentClient()
+ {
+     // The tree can still hold a page of a process that is gone; it reads as closed from now on.
+--- a/Libraries/LibWebView/WebContentPage.cpp
++++ b/Libraries/LibWebView/WebContentPage.cpp
+@@ -396,6 +396,7 @@
+ {
+     if (m_native_storage_profile || traversable().has_uncommitted_navigation()
+         || !traversable().active_document().is_initial_about_blank()) return Error::from_errno(EINVAL);
++    TRY(client().connect_native_storage_profile(profile));
+     m_native_storage_profile = move(profile);
+     async_set_native_storage_profile(m_native_storage_profile->id());
+     return {};
+--- a/Services/WebContent/ConnectionFromClient.h
++++ b/Services/WebContent/ConnectionFromClient.h
+@@ -155,6 +155,7 @@
+     virtual void set_rendering_stats_displayed(Web::PageId, Web::HTML::CrossProcessId, bool) override;
+     virtual void run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> navigable_ids, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown) override;
+     virtual void discard_embedded_page(Web::PageId page_id) override;
++    virtual void connect_native_profile_request_server(u64, IPC::TransportHandle, int) override;
+     virtual void set_native_storage_profile(Web::PageId, u64) override;
+     virtual void discard_native_page(Web::PageId, NonnullRefPtr<AluminOS::NativeRetirement>) override;
+     virtual void queue_navigation_api_state_clear_task(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) override;
+--- a/Services/WebContent/ConnectionFromClient.cpp
++++ b/Services/WebContent/ConnectionFromClient.cpp
+@@ -84,6 +84,7 @@
+ #include <LibWeb/Loader/ContentBlocker.h>
+ #include <LibWeb/Loader/LoaderConfig.h>
+ #include <LibWeb/Loader/ResourceLoader.h>
++#include <LibRequests/RequestClient.h>
+ #include <LibWeb/Loader/SourceHighlighter.h>
+ #include <LibWeb/Namespace.h>
+ #include <LibWeb/Page/RenderingStats.h>
+@@ -657,6 +658,13 @@
+ {
+     if (auto page = this->page(page_id); page.has_value())
+         page->did_receive_unload_check_result(check_id, result);
++}
++
++void ConnectionFromClient::connect_native_profile_request_server(u64 profile, IPC::TransportHandle handle, int client_id)
++{
++    auto transport = MUST(handle.create_transport());
++    auto client = MUST(try_make_ref_counted<Requests::RequestClient>(move(transport), client_id));
++    Web::ResourceLoader::the().set_native_profile_client(profile, move(client));
+ }
+ 
+ void ConnectionFromClient::set_native_storage_profile(Web::PageId page_id, u64 storage_namespace)
+--- a/Services/WebContent/WebContentServer.ipc
++++ b/Services/WebContent/WebContentServer.ipc
+@@ -130,6 +130,7 @@
+     set_hosted_root_viewport(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id, Web::DevicePixelSize size, Web::DevicePixelRect viewport_intersection, double device_pixel_ratio) =|
+     run_beforeunload_check(Web::PageId page_id, Web::HTML::CrossProcessId check_id, Vector<Web::HTML::CrossProcessId> navigable_ids, Optional<Web::HTML::SessionHistoryEntryDescriptor> target_entry, Optional<Web::HTML::UserNavigationInvolvement> user_involvement_for_navigate_event, Web::HTML::UnloadPromptShown unload_prompt_shown) =|
+     discard_embedded_page(Web::PageId page_id) =|
++    connect_native_profile_request_server(u64 profile, IPC::TransportHandle handle, int client_id) =|
+     set_native_storage_profile(Web::PageId page_id, u64 storage_namespace) =|
+     discard_native_page(Web::PageId page_id, NonnullRefPtr<AluminOS::NativeRetirement> retirement) =|
+     queue_navigation_api_state_clear_task(Web::PageId page_id, Web::HTML::CrossProcessId navigable_id) =|
+--- a/Libraries/LibWebView/RequestServerManager.cpp
++++ b/Libraries/LibWebView/RequestServerManager.cpp
+@@ -163,10 +163,11 @@
+             continue;
+ 
+         Application::the().did_connect_request_server_client(client_id, session, site_binding);
+-        if (site_binding == RequestServer::SiteBinding::Bound) {
+-            instance.m_client_ids.set(client_id);
+-            instance.m_idle_timer = nullptr;
+-        }
++        // Every connected client can own a navigation response lease. Track
++        // unrestricted native-profile clients too, so adoption can find their
++        // RequestServer and process loss retires their session association.
++        instance.m_client_ids.set(client_id);
++        instance.m_idle_timer = nullptr;
+         return RequestServerClientConnection { .handle = response->take_handle(), .client_id = client_id };
+     }
+     return Error::from_string_literal("RequestServer keeps handing out client IDs that are in use");

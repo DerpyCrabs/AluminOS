@@ -178,18 +178,22 @@ private:
 };
 class Operation final : public AluminOS::NativeHttpOperation {
 public:
-    Operation(AluminOS::NativeHttpCallbacks callbacks, StringView html) : m_callbacks(move(callbacks))
+    Operation(AluminOS::NativeHttpCallbacks callbacks, StringView html, Vector<HTTP::Header> headers = {}, bool padded = true) : m_callbacks(move(callbacks)), m_headers(move(headers))
     {
         // Exceed the retained lease window before the meaningful HTML. Normal
         // navigation must release its sniffing lease and keep streaming.
+        if (!padded) m_body = MUST(ByteBuffer::copy(html.bytes()));
+        else {
         m_body = MUST(ByteBuffer::create_uninitialized(512 * KiB + html.length() + 7));
         memcpy(m_body.data(), "<!--", 4);
         memset(m_body.data() + 4, ' ', 512 * KiB);
         memcpy(m_body.data() + 4 + 512 * KiB, "-->", 3);
         memcpy(m_body.data() + 7 + 512 * KiB, html.characters_without_null_termination(), html.length());
+        }
+        m_headers.append({ "Content-Type", "text/html; charset=utf-8" });
         m_timer = Core::Timer::create_repeating(AK::Duration::from_milliseconds(1), [this] {
             if (m_done) return;
-            if (!m_sent) m_callbacks.headers(200, { { "Content-Type", "text/html; charset=utf-8" } });
+            if (!m_sent) m_callbacks.headers(200, move(m_headers));
             auto count = min(size_t(16 * KiB), m_body.size() - m_sent);
             auto bytes = m_body.bytes().slice(m_sent, count);
             m_sent += count;
@@ -210,6 +214,7 @@ public:
     void cancel() override { m_done = true; m_timer->stop(); }
 private:
     AluminOS::NativeHttpCallbacks m_callbacks;
+    Vector<HTTP::Header> m_headers;
     RefPtr<Core::Timer> m_timer;
     ByteBuffer m_body;
     size_t m_sent { 0 };
@@ -225,6 +230,32 @@ public:
         VERIFY(m_owner.is_current_thread());
         if (request.method != "GET") return Error::from_errno(ENOENT);
         auto url = request.url.serialize();
+        if (request.url.serialize_path().starts_with("/profile-http/"sv)) {
+            ByteString cookies;
+            for (auto const& header : request.headers)
+                if (header.name.equals_ignoring_ascii_case("Cookie"sv)) cookies = header.value;
+            auto path = request.url.serialize_path();
+            bool accepted = false;
+            Vector<HTTP::Header> headers;
+            if (path == "/profile-http/one"sv) {
+                accepted = cookies.contains("profile=one"sv) && !cookies.contains("profile=two"sv);
+                headers.append({ "Set-Cookie", "network=one; Path=/; Secure; SameSite=Lax" });
+            } else if (path == "/profile-http/two"sv) {
+                accepted = cookies.contains("profile=two"sv) && !cookies.contains("network=one"sv) && !cookies.contains("profile=one"sv);
+                headers.append({ "Set-Cookie", "network=two; Path=/; Secure; SameSite=Lax" });
+            } else if (path == "/profile-http/check-one"sv)
+                accepted = cookies.contains("network=one"sv) && !cookies.contains("network=two"sv);
+            else if (path == "/profile-http/ordinary"sv)
+                accepted = !cookies.contains("network="sv) && !cookies.contains("profile="sv);
+            if (path == "/profile-http/nav-one"sv) {
+                accepted = cookies.contains("profile=one"sv) && cookies.contains("network=one"sv) && !cookies.contains("network=two"sv);
+                fprintf(stderr,"profile-navigation: cookies=%s accepted=%d\n",cookies.characters(),accepted);
+                m_observed.requests.fetch_add(1);
+                return make<Operation>(move(callbacks),accepted ? "<!doctype html><title>http-navigation-ok</title>"sv : "<!doctype html><title>http-navigation-bad</title>"sv,Vector<HTTP::Header>{},false);
+            }
+            m_observed.requests.fetch_add(1);
+            return make<Operation>(move(callbacks),accepted ? "ok"sv : "wrong-cookie"sv,move(headers),false);
+        }
         StringView html;
         if (url == "https://example.invalid/native-frontend"sv) html = page_html;
         else if (url == "https://example.invalid/second-native"sv)
@@ -633,6 +664,38 @@ uint32_t current_browser_probe()
                 check_storage(47,second_profile,"let isolated=localStorage.getItem('profile')===null && !document.cookie.includes('profile=one') && sessionStorage.getItem('tab')===null; localStorage.setItem('profile','two'); document.cookie='profile=two; Path=/'; document.title=isolated ? 'storage-ok' : 'storage-bad:'+JSON.stringify([localStorage.getItem('profile'),document.cookie,sessionStorage.getItem('tab')])"sv);
                 check_storage(48,first_profile,"document.title=localStorage.getItem('profile')==='one' && document.cookie.includes('profile=one') && !document.cookie.includes('profile=two') && sessionStorage.getItem('tab')===null ? 'storage-ok' : 'storage-bad:'+JSON.stringify([localStorage.getItem('profile'),document.cookie,sessionStorage.getItem('tab')])"sv);
                 check_storage(49,{},"document.title=localStorage.getItem('profile')===null && !document.cookie.includes('profile=one') && !document.cookie.includes('profile=two') ? 'storage-ok' : 'storage-bad:'+JSON.stringify([localStorage.getItem('profile'),document.cookie,sessionStorage.getItem('tab')])"sv);
+                check_storage(50,first_profile,"fetch('/profile-http/one').then(r=>r.text()).then(t=>document.title=t==='ok' && document.cookie.includes('network=one') ? 'storage-ok' : 'storage-http-bad').catch(()=>document.title='storage-fetch-error')"sv);
+                check_storage(51,second_profile,"fetch('/profile-http/two').then(r=>r.text()).then(t=>document.title=t==='ok' && document.cookie.includes('network=two') && !document.cookie.includes('network=one') ? 'storage-ok' : 'storage-http-bad').catch(()=>document.title='storage-fetch-error')"sv);
+                check_storage(52,first_profile,"fetch('/profile-http/check-one').then(r=>r.text()).then(t=>document.title=t==='ok' ? 'storage-ok' : 'storage-http-bad').catch(()=>document.title='storage-fetch-error')"sv);
+                check_storage(53,{},"fetch('/profile-http/ordinary').then(r=>r.text()).then(t=>document.title=t==='ok' && !document.cookie.includes('network=') ? 'storage-ok' : 'storage-http-bad').catch(()=>document.title='storage-fetch-error')"sv);
+                VERIFY(observed.requests.load() == 7);
+                {
+                    timeout = false; deadline->restart();
+                    auto url = URL::Parser::basic_parse("https://example.invalid/profile-http/nav-one"sv).value();
+                    auto& page = *MUST(views.open_url(54,{96,64},url,{},true,first_profile));
+                    while (page.title().to_utf8() != "http-navigation-ok"sv && !timeout) Core::EventLoop::current().pump();
+                    auto title=page.title().to_utf8();
+                    fprintf(stderr,"profile-navigation: title=%.*s requests=%u timeout=%d\n",static_cast<int>(title.bytes().size()),title.bytes().data(),observed.requests.load(),timeout);
+                    VERIFY(!timeout && observed.requests.load() == 8);
+                    auto retired = AluminOS::NativeRetirement::create(54);
+                    VERIFY(views.close(54,retired));
+                    while (!retired->outcome().has_value() && !timeout) Core::EventLoop::current().pump();
+                    VERIFY(!timeout && retired->outcome().value() == 0);
+                }
+                {
+                    timeout = false; deadline->restart();
+                    auto& page = *MUST(views.create(55,{96,64}));
+                    // A missing profile connection must fail closed, even if
+                    // an ordinary connection is live and has valid cookies.
+                    page.page().async_set_native_storage_profile(UINT64_MAX);
+                    page.traversable().navigate(surface_url,Utf16String::from_utf8("<!doctype html><script>fetch('/profile-http/ordinary').then(()=>document.title='route-leaked',()=>document.title='route-denied')</script>"sv));
+                    while (page.title().to_utf8() != "route-denied"sv && !timeout) Core::EventLoop::current().pump();
+                    VERIFY(!timeout && observed.requests.load() == 8);
+                    auto retired = AluminOS::NativeRetirement::create(55);
+                    VERIFY(views.close(55,retired));
+                    while (!retired->outcome().has_value() && !timeout) Core::EventLoop::current().pump();
+                    VERIFY(!timeout && retired->outcome().value() == 0);
+                }
                 // The first profile remains alive while the other writes, and
                 // the second window of that profile must share its mirror.
                 auto retained_title = views.find(46)->title().to_utf8();

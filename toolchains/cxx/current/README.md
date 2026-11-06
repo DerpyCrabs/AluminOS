@@ -30,8 +30,8 @@ monitor verification and performance acceptance remain separate.
 - Trusted HTTPS bindings require an explicit one-use grant for the exact URL.
   Frontend and WebContent both validate it; redirects do not inherit authority.
   Ordinary pages receive no bindings. The entry supports these grants, while
-  custom profiles remain explicitly unsupported until HTTP routing and the
-  application profile descriptor are migrated. Hidden runtimes use upstream Hidden visibility, do not capture
+  custom profiles remain explicitly unsupported at the production entry until
+  the application profile descriptor is migrated. Hidden runtimes use upstream Hidden visibility, do not capture
   output frames, and reject display configuration and physical input.
 - Embedded application surfaces use upstream navigation/history with an owned
   HTML resource. The native population extension preserves its granted HTTPS URL
@@ -40,9 +40,10 @@ monitor verification and performance acceptance remain separate.
 - Native application storage is frontend-owned. A profile shares its cookie jar
   and localStorage across windows; sessionStorage remains per traversable.
   WebContent mirror keys and storage-event delivery include the profile namespace.
-  Cookie notifications are filtered by their actual jar. Profile-specific HTTP
-  routing and production app descriptors are still being migrated to this owned
-  profile model. This is in-process storage separation, not a process sandbox.
+  Cookie notifications are filtered by their actual jar. Each profile owns a
+  browsing session and a dedicated HTTP client for cookies and HSTS; missing or
+  disconnected profile clients fail closed. Production app descriptors still
+  need migration. This is in-process storage separation, not a process sandbox.
 - Closing a window sends WebContent discard followed by a retirement barrier on
   its compositor connection. `NativeRetirement` reports success only after that
   ordered stream reaches the compositor and wakes its owner. It does not wait
@@ -233,7 +234,12 @@ Git and retained artifacts, rather than being a second implementation plan.
   same-profile windows share localStorage, sessionStorage stays per window, and
   ordinary windows remain independent. `run.zG3APvOO` also checks profile data
   after closing/reopening windows. Failed mirror/event regressions remain in
-  `run.hdNGCKmz` and `run.b08WuOsn`. This does not validate HTTP profile isolation.
+  `run.hdNGCKmz` and `run.b08WuOsn`. `spark-2/run.1APbfrvw` additionally validates
+  profile HTTP cookies, Set-Cookie isolation, ordinary-page isolation, top-level
+  HTTP navigation through response lease adoption, and unknown-profile denial.
+  Reproduce with the current service probe and `scripts/remote.sh run --runner
+  spark-2 --target x86_64 --case cxx --timeout 45`, selecting its authenticated
+  package with `ALUMINOS_CURRENT_ENGINE`.
 - `spark-2/run.yvsQpOLa`: host outcome succeeds. The production surface bootstrap
   loads without an HTTP fetch, preserves its HTTPS URL/origin, and attaches only
   after document bindings are installed. Earlier `run.22HAwuti` retains the
