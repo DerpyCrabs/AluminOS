@@ -129,3 +129,16 @@ int aluminos_ext4_directory_is_empty(const void *data,size_t length,u32 seed,u32
     while(offset<4084){struct ext4_dir_entry_2 *de=(void *)(copy.bytes+offset);if(de->inode)return -39;offset+=ext4_rec_len_from_disk(de->rec_len,4096);}
     return offset==4084?0:-EINVAL;
 }
+
+/* Parent rewrite uses Linux rename's dirent update after full leaf validation. */
+int aluminos_ext4_directory_reparent(void *data,size_t length,u32 seed,u32 inodes,u32 flags,u32 number,u32 old_parent,u32 new_parent)
+{
+    if(!new_parent||new_parent>inodes||new_parent==number)return -EINVAL;
+    int error=aluminos_ext4_directory_is_empty(data,length,seed,inodes,flags,number,old_parent,1);
+    if(error&&error!=-39)return error;
+    union {uint64_t align;unsigned char bytes[4096];} copy;__builtin_memcpy(copy.bytes,data,4096);
+    struct ext4_super_block es={inodes};struct ext4_sb_info info={&es};struct super_block sb={4096,&info};
+    struct inode dir={.i_sb=&sb,.native={seed},.i_ino=number,.flags=flags};struct buffer_head bh={(char *)copy.bytes,0};
+    native_reparent(ext4_next_entry((void *)copy.bytes,4096),new_parent);ext4_dirblock_csum_set(&dir,&bh);
+    __builtin_memcpy(data,copy.bytes,4096);return 0;
+}

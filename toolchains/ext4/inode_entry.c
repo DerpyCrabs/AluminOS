@@ -226,7 +226,7 @@ int aluminos_ext4_namespace_touch(const void *s,size_t len,uint64_t capacity,uin
     if(directory!=0&&directory!=1)return -EINVAL;
     if(!raw||length!=256)return -EINVAL;
     uint16_t mode;__builtin_memcpy(&mode,raw,2);
-    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,directory?0x4000:(mode&0xf000)==0xa000?0xa000:0x8000,directory,0,0);
+    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,directory?0x4000:(mode&0xf000)==0xa000?0xa000:(mode&0xf000)==0x4000?0x4000:0x8000,directory,0,0);
 }
 
 int aluminos_ext4_inode_links_change(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns,int delta) {

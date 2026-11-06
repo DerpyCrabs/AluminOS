@@ -539,7 +539,7 @@ fn positional_overwrite_preserves_neighbors_and_passes_linux_fsck() {
     // independently checks inode CRC, journal state, allocation and contents.
     let source=std::path::PathBuf::from(std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap());
     let output=source.parent().unwrap().join(format!("native-overwrite-{}.raw",std::process::id()));
-    std::fs::copy(&source,&output).unwrap();
+    copy_image(&source,&output);
     use std::io::Write;
     let mut image=std::fs::OpenOptions::new().write(true).open(&output).unwrap();
     for (&sector,bytes) in &state.borrow().stable {image.seek(SeekFrom::Start(sector*512)).unwrap();image.write_all(bytes).unwrap();}
@@ -712,7 +712,7 @@ fn primary_commit_and_checkpoint_keep_new_superblock_atomic_with_data() {
     assert_eq!(u32::from_le_bytes(state.borrow().stable[&2][48..52].try_into().unwrap()),345678901);
     let source=std::path::PathBuf::from(std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap());
     let output=source.parent().unwrap().join(format!("native-primary-{}.raw",std::process::id()));
-    std::fs::copy(&source,&output).unwrap();
+    copy_image(&source,&output);
     use std::io::Write;
     let mut image=std::fs::OpenOptions::new().write(true).open(&output).unwrap();
     for (&sector,bytes) in &state.borrow().stable {image.seek(SeekFrom::Start(sector*512)).unwrap();image.write_all(bytes).unwrap();}
@@ -771,10 +771,14 @@ fn append_named(disk:Disk,name:&str,input:&[u8])->Disk {
     for _ in 0..10000 {if let Some(done)=append.poll().unwrap(){return checkpoint(done);}}
     panic!("append timeout")
 }
+// Preserve every crash artifact without materializing its zero-filled holes.
+fn copy_image(source:&std::path::Path,output:&std::path::Path){
+    assert!(std::process::Command::new("cp").args(["--reflink=auto","--sparse=always"]).arg(source).arg(output).status().unwrap().success());
+}
 fn save_image(state:&State,label:&str)->std::path::PathBuf {
     let source=std::path::PathBuf::from(std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap());
     let output=source.parent().unwrap().join(format!("native-{label}-{}.raw",std::process::id()));
-    std::fs::copy(&source,&output).unwrap();
+    copy_image(&source,&output);
     use std::io::Write;
     let mut image=std::fs::OpenOptions::new().write(true).open(&output).unwrap();
     for (&sector,bytes) in &state.stable {image.seek(SeekFrom::Start(sector*512)).unwrap();image.write_all(bytes).unwrap();}
@@ -1227,8 +1231,8 @@ fn rename_crash_case(destination:u32,new_path:&str,link:bool) {
     assert!(after.contains("ctime: 0x075bcd15:00001348"));
 }
 #[test]
-fn rename_rejects_missing_existing_and_nonregular_names_without_writes() {
-    for (old,new,error) in [("absent","new",Error::NotFound),("extent-probe","lost+found",Error::Exists),("lost+found","new",Error::Unsupported)] {
+fn rename_rejects_missing_and_existing_names_without_writes() {
+    for (old,new,error) in [("absent","new",Error::NotFound),("extent-probe","lost+found",Error::Exists)] {
         let (disk,state)=setup();let disk=clean_disk(disk);let before=state.borrow().stable.clone();let writes=state.borrow().writes;
         let mut op=aluminos_ext4::Rename::start(disk,2,old.as_bytes(),new.as_bytes(),300,0).unwrap();let mut failed=false;
         for _ in 0..10000 {match op.poll(){Ok(None)=>{},Err(actual)=>{assert_eq!(actual,error);failed=true;break;},Ok(Some(_))=>panic!("rename unexpectedly committed")}}
@@ -1246,7 +1250,7 @@ fn session_rename_preserves_open_aliases_and_allows_followup_writes() {
     session.read_at(second,65536,4096).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(_)));
     assert_eq!(session.rename_noreplace(first,"extent-probe","new",300,0),Err(Error::Unsupported));
     assert_eq!(session.rename_noreplace(root,"extent-probe","../bad",300,0),Err(Error::Unsupported));
-    for (old,new,error) in [("missing","new",Error::NotFound),("extent-probe","lost+found",Error::Exists),("lost+found","new",Error::Unsupported)] {
+    for (old,new,error) in [("missing","new",Error::NotFound),("extent-probe","lost+found",Error::Exists)] {
         let writes=state.borrow().writes;session.rename_noreplace(root,old,new,300,0).unwrap();let mut failed=false;
         for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(e)=>{assert_eq!(e,error);failed=true;break;},Ok(Some(_))=>panic!("rejected rename acknowledged")}}
         assert!(failed);assert_eq!(state.borrow().writes,writes);
@@ -1635,7 +1639,7 @@ fn linux_recovers_orphans_after_native_dirty_checkpoint_without_metadata_repairs
     let (disk,state)=orphan_disk(BTreeMap::new());let _done=dirty_checkpoint(disk);
     let source=std::path::PathBuf::from(std::env::var_os("ALUMINOS_EXT4_ORPHAN_IMAGE").unwrap());
     let output=source.parent().unwrap().join(format!("native-orphan-checkpoint-{}.raw",std::process::id()));
-    std::fs::copy(&source,&output).unwrap();
+    copy_image(&source,&output);
     use std::io::Write;
     let mut image=std::fs::OpenOptions::new().write(true).open(&output).unwrap();
     for (&sector,bytes) in &state.borrow().stable {image.seek(SeekFrom::Start(sector*512)).unwrap();image.write_all(bytes).unwrap();}
@@ -1728,7 +1732,7 @@ fn clear_orphans(disk:Disk)->Disk{
 fn native_journal_reclaims_whole_orphan_chain_and_linux_accepts_clean_image(){
     let (disk,state)=orphan_disk(BTreeMap::new());let disk=clear_orphans(disk);assert!(!disk.state.borrow().stable.is_empty());
     let source=std::path::PathBuf::from(std::env::var_os("ALUMINOS_EXT4_ORPHAN_IMAGE").unwrap());
-    let output=source.parent().unwrap().join(format!("native-orphan-reclaimed-{}.raw",std::process::id()));std::fs::copy(&source,&output).unwrap();
+    let output=source.parent().unwrap().join(format!("native-orphan-reclaimed-{}.raw",std::process::id()));copy_image(&source,&output);
     use std::io::Write;let mut image=std::fs::OpenOptions::new().write(true).open(&output).unwrap();
     for (&sector,bytes) in &state.borrow().stable{image.seek(SeekFrom::Start(sector*512)).unwrap();image.write_all(bytes).unwrap();}image.sync_all().unwrap();drop(image);
     let check=std::process::Command::new("e2fsck").arg("-fn").arg(&output).output().unwrap();let log=[check.stdout,check.stderr].concat();std::fs::write(output.with_extension("fsck.log"),&log).unwrap();assert!(check.status.success(),"{}",String::from_utf8_lossy(&log));
@@ -2108,7 +2112,7 @@ fn selected_orphan_reclaims_middle_and_tail_without_losing_other_inodes(){
         }
         drop(clean_disk(owner.into_device()));
         let source=std::path::PathBuf::from(std::env::var_os("ALUMINOS_EXT4_ORPHAN_IMAGE").unwrap());
-        let output=source.with_file_name(format!("selected-orphan-{}-{}.raw",std::process::id(),order[0]));std::fs::copy(&source,&output).unwrap();
+        let output=source.with_file_name(format!("selected-orphan-{}-{}.raw",std::process::id(),order[0]));copy_image(&source,&output);
         use std::io::Write;let mut image=std::fs::OpenOptions::new().write(true).open(&output).unwrap();
         for (&sector,bytes) in &state.borrow().stable{image.seek(SeekFrom::Start(sector*512)).unwrap();image.write_all(bytes).unwrap()}image.sync_all().unwrap();drop(image);
         let check=std::process::Command::new("e2fsck").arg("-fn").arg(output).output().unwrap();assert!(check.status.success(),"{:?}",check);
@@ -2585,6 +2589,56 @@ fn rmdir_power_cuts_keep_name_inode_and_directory_counters_atomic(){
             let (read,old)=ReadSession::from_handle(open_named(disk,"/lost+found/nested")).unwrap();let mut read=read.into_writable().ok().unwrap();read.open_directory("/victim-dir").unwrap();let mut exists=false;let mut resolved=false;
             for _ in 0..1000{match read.poll(){Ok(None)=>{},Ok(Some(SessionEvent::Opened(id)))=>{assert_eq!(read.len(id),Ok(4096));read.close(id).unwrap();exists=true;resolved=true;break},Err(Error::NotFound)=>{resolved=true;break},_=>panic!("partial rmdir")}}assert!(resolved);if ack{assert!(!exists)}read.close(old).unwrap();assert!(read.release().is_ok());
             let path=save_image(&reboot.borrow(),&format!("rmdir-cut-{orphan}-{index}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+        }
+    }
+}
+
+#[test]
+fn directory_moves_update_parents_preserve_handles_and_reject_cycles(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let expected=read_named(fresh_stable(state.borrow().stable.clone()),"/lost+found/nested");
+        let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        session.open_directory("/lost+found").unwrap();let SessionEvent::Opened(moving)=session_event(&mut session)else{panic!("moving")};
+        let mut options=create_options();options.mode=0x41ed;session.create(root,"destination",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        session.open_directory("/destination").unwrap();let SessionEvent::Opened(dest)=session_event(&mut session)else{panic!("dest")};
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        session.rename_to_noreplace(root,"lost+found",dest,"moved",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Renamed{..}));
+        session.symlink(moving,"up",b"../moved/nested",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        session.open_path("/destination/moved/up").unwrap();let SessionEvent::Opened(file)=session_event(&mut session)else{panic!("file")};session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==expected[..4]));session.close(file).unwrap();
+        for destination in [dest,moving]{
+            let stable=state.borrow().stable.clone();let writes=state.borrow().writes;
+            session.rename_to_noreplace(root,"destination",destination,"cycle",123456791,0).unwrap();let mut rejected=false;
+            for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},Err(e)=>panic!("unexpected cycle error: {e:?}"),Ok(Some(_))=>panic!("cycle accepted")}}assert!(rejected);assert_eq!(state.borrow().stable,stable);assert_eq!(state.borrow().writes,writes);
+        }
+        session.rename_noreplace(dest,"moved","renamed",123456792,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Renamed{..}));
+        session.rename_to_noreplace(dest,"renamed",root,"restored",123456793,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Renamed{..}));
+        session.unlink(moving,"up",123456794,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+        session.close(moving).unwrap();session.close(dest).unwrap();session.rmdir(root,"destination",123456795,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+        session.close(root).unwrap();session.close(old).unwrap();if orphan{assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==old));}assert!(session.release().is_ok());
+        assert_eq!(read_named(fresh_stable(state.borrow().stable.clone()),"/restored/nested"),expected);
+        let path=save_image(&state.borrow(),&format!("directory-move-{orphan}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+    }
+}
+#[test]
+fn directory_move_power_cuts_preserve_name_dotdot_links_and_contents(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let expected=read_named(fresh_stable(state.borrow().stable.clone()),"/lost+found/nested");let (session,_old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        let mut options=create_options();options.mode=0x41ed;session.create(root,"destination",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));session.open_directory("/destination").unwrap();let SessionEvent::Opened(dest)=session_event(&mut session)else{panic!("dest")};
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        session.rename_to_noreplace(root,"lost+found",dest,"moved",123456790,0).unwrap();let mut cuts=Vec::new();let mut finished=false;
+        for _ in 0..10000{let done=session.poll().unwrap();let ack=matches!(done,Some(SessionEvent::Renamed{..}));assert!(done.is_none()||ack);let s=state.borrow();cuts.push((s.stable.clone(),ack));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));if ack{finished=true;break}}assert!(finished);cuts.dedup();
+        for (index,(stable,ack)) in cuts.into_iter().enumerate(){
+            let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;let dirty=reboot.borrow().stable[&2][96]&4!=0;let disk=if orphan{clear_orphans(disk)}else if dirty{clean_disk(disk)}else{disk};drop(disk);
+            let mut found=Vec::new();for path in ["/lost+found/nested","/destination/moved/nested"]{
+                let mut op=aluminos_ext4::OpenPath::start(fresh_stable(reboot.borrow().stable.clone()),path).unwrap();
+                for _ in 0..10000{match op.poll(){Ok(None)=>{},Ok(Some(handle))=>{assert_eq!(handle.len(),expected.len() as u64);found.push(path);break},Err(Error::NotFound)=>break,_=>panic!("partial directory move")}}
+            }
+            assert_eq!(found.len(),1);if ack{assert_eq!(found[0],"/destination/moved/nested")};assert_eq!(read_named(fresh_stable(reboot.borrow().stable.clone()),found[0]),expected);
+            let path=save_image(&reboot.borrow(),&format!("directory-move-cut-{orphan}-{index}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
         }
     }
 }

@@ -61,4 +61,7 @@ def prepare(source, work):
     a=part[first:first_end].replace('bh->b_size','4096')
     b=part[second:second_end].replace('bh->b_size','4096')
     text+='static int native_empty_header(struct inode *inode,struct buffer_head *bh) { struct super_block *sb=inode->i_sb; struct ext4_dir_entry_2 *de=(void *)bh->b_data; unsigned offset;\n'+a+' return -EINVAL;\n offset=ext4_rec_len_from_disk(de->rec_len,sb->s_blocksize); de=ext4_next_entry(de,sb->s_blocksize);\n'+b+' return -EINVAL;\n return offset+ext4_rec_len_from_disk(de->rec_len,sb->s_blocksize);\n}\n'
+    statement='ent->parent_de->inode = cpu_to_le32(dir_ino);'
+    assert statement in n
+    text+='static void native_reparent(struct ext4_dir_entry_2 *de,unsigned dir_ino) { '+statement.replace('ent->parent_de','de')+' }\n'
     (work/'directory_functions.h').write_text(text)

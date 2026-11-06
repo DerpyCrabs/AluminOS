@@ -8,6 +8,9 @@ use crate::{Error,Inode,ReadInode,InspectFile,FileEvent,OpenJournal,Commit,Commi
 use crate::journal::JournalBlock;
 use super::Reading;
 unsafe extern "C" {
+    fn aluminos_ext4_directory_parent(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,sec:u64,ns:u32)->c_int;
+    fn aluminos_ext4_directory_parent_remove(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,sec:u64,ns:u32)->c_int;
+    fn aluminos_ext4_directory_reparent(data:*mut c_void,n:usize,seed:u32,inodes:u32,flags:u32,number:u32,old:u32,new:u32)->c_int;
     fn aluminos_ext4_directory_is_empty(data:*const c_void,length:usize,seed:u32,inodes:u32,flags:u32,number:u32,parent:u32,first:c_int)->c_int;
     fn aluminos_ext4_symlink_view(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*const c_void,rlen:usize,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,physical:*mut u64)->c_int;
     fn aluminos_ext4_orphan_add(s:*mut c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,seconds:u64,ns:u32)->c_int;
@@ -22,10 +25,11 @@ pub(super) enum Kind {Rename,Link,Unlink,Rmdir}
 impl Kind {pub(super) fn removes(self)->bool{matches!(self,Self::Unlink|Self::Rmdir)}}
 enum State<D:BlockDevice> {
     Open(InspectFile<D>),Scan(Reading<D>),Target(ReadInode<D>),Validated(D,Inode),EmptyOpen(InspectFile<D>),EmptyScan(Reading<D>),
+    DirectoryOpen(InspectFile<D>),DirectoryRead(Reading<D>),Walk(crate::InspectDirectory<D>),
     Primary(D),Reclaim(crate::Truncate<D>),Inodes(D,usize),Journal(OpenJournal<D>),Commit(Commit<D>),Rejected(D),Terminal,
 }
 struct Change<D:BlockDevice> {
-    state:State<D>,journal:Option<super::JournalLease>,kind:Kind,open_inodes:Vec<u32>,reclaimed:bool,retain:Option<u32>,orphaned:bool,parents:[u32;2],destination_scan:bool,destination_start:usize,metadata:Vec<Inode>,old:Vec<u8>,new:Vec<u8>,pages:Vec<JournalBlock>,source:Option<(usize,u32)>,inodes:u32,seconds:u64,ns:u32,ranges:Option<ReservedRanges>,
+    moved:Option<Inode>,dotdot:Option<JournalBlock>,ancestors:Vec<u32>,state:State<D>,journal:Option<super::JournalLease>,kind:Kind,open_inodes:Vec<u32>,reclaimed:bool,retain:Option<u32>,orphaned:bool,parents:[u32;2],destination_scan:bool,destination_start:usize,metadata:Vec<Inode>,old:Vec<u8>,new:Vec<u8>,pages:Vec<JournalBlock>,source:Option<(usize,u32)>,inodes:u32,seconds:u64,ns:u32,ranges:Option<ReservedRanges>,
 }
 pub(super) fn validate_name(bytes:&[u8])->Result<(),Error> {
     if bytes.is_empty()||bytes.len()>255||bytes==b"."||bytes==b".."||bytes.iter().any(|&b|b==0||b==b'/'){return Err(Error::Unsupported);}
@@ -63,7 +67,11 @@ impl<D:BlockDevice> Change<D> {
             let page=self.pages.iter_mut().find(|p|p.block==inode.disk_block).ok_or(Error::State)?;
             let raw=&mut page.bytes[inode.disk_offset..inode.disk_offset+256];
             // SAFETY: private checked superblock/inode buffers, no retained pointers.
-            let result=status(unsafe{if self.kind!=Kind::Rename&&index+1==self.metadata.len(){
+            let moving=self.kind==Kind::Rename&&self.parents[0]!=self.parents[1]&&self.metadata.last().is_some_and(|i|i.mode&0xf000==0x4000);
+            let result=status(unsafe{if moving&&index+1<self.metadata.len(){
+                let change=if index==0{aluminos_ext4_directory_parent_remove}else{aluminos_ext4_directory_parent};
+                change(view.as_ptr().cast(),view.len(),capacity,inode.number,raw.as_mut_ptr().cast(),raw.len(),self.seconds,self.ns)
+            }else if self.kind!=Kind::Rename&&index+1==self.metadata.len(){
                 aluminos_ext4_inode_links_change(view.as_ptr().cast(),view.len(),capacity,inode.number,raw.as_mut_ptr().cast(),raw.len(),self.seconds,self.ns,if self.kind==Kind::Link{1}else{-1})
             }else{
                 aluminos_ext4_namespace_touch(view.as_ptr().cast(),view.len(),capacity,inode.number,raw.as_mut_ptr().cast(),raw.len(),self.seconds,self.ns,i32::from(index+1<self.metadata.len()))
@@ -89,7 +97,7 @@ impl<D:BlockDevice> Change<D> {
         let old=name(old)?;let new=name(new)?;
         let pages=Vec::new();
         let mut metadata=Vec::new();metadata.try_reserve_exact(3).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        Ok(Self{state:State::Open(reader),journal:None,kind:Kind::Rename,open_inodes:Vec::new(),reclaimed:false,retain:None,orphaned:false,parents,destination_scan:false,destination_start:0,metadata,old,new,pages,source:None,inodes:0,seconds,ns,ranges:None})
+        Ok(Self{moved:None,dotdot:None,ancestors:Vec::new(),state:State::Open(reader),journal:None,kind:Kind::Rename,open_inodes:Vec::new(),reclaimed:false,retain:None,orphaned:false,parents,destination_scan:false,destination_start:0,metadata,old,new,pages,source:None,inodes:0,seconds,ns,ranges:None})
     }
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
         let result=self.step();if !matches!(self.state,State::Rejected(_))&&(result.is_err()||matches!(result,Ok(Some(_)))){self.state=State::Terminal;}result
@@ -98,6 +106,16 @@ impl<D:BlockDevice> Change<D> {
     pub(crate) fn into_unmodified(self)->Result<(D,ReservedRanges),Error> {
         let State::Rejected(device)=self.state else{return Err(Error::State);};
         Ok((device,self.ranges.ok_or(Error::State)?))
+    }
+    fn walk(&mut self,device:D,number:u32)->Result<(),Error>{
+        if number==self.moved.as_ref().ok_or(Error::State)?.number{self.state=State::Rejected(device);return Err(Error::Unsupported)}
+        if number==2{self.state=State::Validated(device,self.moved.take().ok_or(Error::State)?);return Ok(())}
+        if self.ancestors.contains(&number){return Err(Error::Corrupt)}
+        if self.ancestors.len()==2048{self.state=State::Rejected(device);return Err(Error::Unsupported)}
+        self.ancestors.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;self.ancestors.push(number);
+        let ranges=self.ranges.take().ok_or(Error::State)?;
+        let reader=if let Some(j)=&self.journal{InspectFile::owned_directory(device,ranges,number,j)?}else{InspectFile::admitted_directory(device,ranges,number)?};
+        self.state=State::Walk(crate::InspectDirectory::with_reader(reader,b"..")?);Ok(())
     }
     fn step(&mut self)->Result<Option<Committed<D>>,Error> {
         match core::mem::replace(&mut self.state,State::Terminal) {
@@ -151,8 +169,32 @@ impl<D:BlockDevice> Change<D> {
                     if self.kind==Kind::Rmdir{
                         if target.mode&0xf000!=0x4000||target.number==2||target.flags&0x80000==0||target.flags&(0x1000|0x800|0x40000000|0x10000000)!=0||u16::from_le_bytes(target.root[6..8].try_into().unwrap())>5||self.open_inodes.contains(&target.number){self.state=State::Rejected(open.into_device());return Err(Error::Unsupported)}
                         let (device,superblock)=open.into_parts();self.state=State::EmptyOpen(InspectFile::from_inode(device,self.ranges.take().ok_or(Error::State)?,target,superblock)?);
+                    }else if self.kind==Kind::Rename&&target.mode&0xf000==0x4000{
+                        if target.number==2||target.number==self.parents[1]||target.flags&0x80000==0||target.flags&(0x1000|0x800|0x40000000|0x10000000)!=0{self.state=State::Rejected(open.into_device());return Err(Error::Unsupported)}
+                        if self.parents[0]==self.parents[1]{self.state=State::Validated(open.into_device(),target);}
+                        else{let (device,superblock)=open.into_parts();self.state=State::DirectoryOpen(InspectFile::from_inode(device,self.ranges.take().ok_or(Error::State)?,target,superblock)?);}
                     }else{self.state=State::Validated(open.into_device(),target);}
                 }else{self.state=State::Target(open);}
+            },
+            State::DirectoryOpen(mut open)=>{
+                if let Some(handle)=open.poll_open_kind(true)?{let mut reader=handle.reader;reader.full_blocks=true;self.state=State::DirectoryRead(reader);}
+                else{self.state=State::DirectoryOpen(open);}
+            },
+            State::DirectoryRead(mut reader)=>match reader.poll()?{
+                None=>self.state=State::DirectoryRead(reader),
+                Some(FileEvent::Chunk{offset:0,mut bytes})=>{
+                    let physical=reader.last_data.ok_or(Error::Corrupt)?;
+                    if bytes.len()!=4096||self.pages.iter().any(|p|p.block==physical)||self.metadata.iter().any(|i|i.disk_block==physical){return Err(Error::Corrupt)}
+                    status(unsafe{aluminos_ext4_directory_reparent(bytes.as_mut_ptr().cast(),bytes.len(),reader.inode.seed,self.inodes,reader.inode.flags,reader.inode.number,self.parents[0],self.parents[1])})?;
+                    self.dotdot=Some(JournalBlock{block:physical,bytes:bytes[..].try_into().unwrap()});self.moved=Some(reader.inode);self.ranges=Some(reader.ranges);
+                    self.walk(reader.device,self.parents[1])?;
+                },
+                Some(_)=>return Err(Error::Corrupt),
+            },
+            State::Walk(mut lookup)=>{
+                if let Some(parent)=lookup.poll()?{
+                    let (device,ranges)=lookup.into_admitted()?;self.ranges=Some(ranges);self.walk(device,parent)?;
+                }else{self.state=State::Walk(lookup);}
             },
             State::EmptyOpen(mut open)=>{
                 if let Some(handle)=open.poll_open_kind(true)?{
@@ -168,7 +210,7 @@ impl<D:BlockDevice> Change<D> {
                 Some(FileEvent::End)=>{self.ranges=Some(reader.ranges);self.state=State::Validated(reader.device,reader.inode);},
             },
             State::Validated(device,target)=>{
-                if self.kind!=Kind::Rmdir&&!matches!(target.mode&0xf000,0x8000|0xa000){self.state=State::Rejected(device);return Err(Error::Unsupported)}
+                if self.kind!=Kind::Rmdir&&!(matches!(target.mode&0xf000,0x8000|0xa000)||self.kind==Kind::Rename&&target.mode&0xf000==0x4000){self.state=State::Rejected(device);return Err(Error::Unsupported)}
                     let last=self.kind==Kind::Rmdir||self.kind.removes()&&u16::from_le_bytes(target.raw[26..28].try_into().unwrap())==1;
                     if self.kind==Kind::Rmdir&&u16::from_le_bytes(target.raw[26..28].try_into().unwrap())!=2{return Err(Error::Corrupt)}
                     if last&&self.open_inodes.contains(&target.number){self.retain=Some(target.number);}
@@ -191,6 +233,7 @@ impl<D:BlockDevice> Change<D> {
                     let Some(destination)=destination else{self.state=State::Rejected(device);return Err(Error::Unsupported);};
                     let mut index=0;self.pages.retain(|_|{let keep=(self.kind!=Kind::Link&&index==source)||index==destination;index+=1;keep});
                     if self.kind==Kind::Link&&self.parents[0]!=self.parents[1]{self.metadata.remove(0);}
+                    if let Some(page)=self.dotdot.take(){self.pages.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;self.pages.push(page);}
                     self.metadata.push(target);
                     if self.metadata.iter().any(|inode|self.pages.iter().any(|p|p.block==inode.disk_block)){return Err(Error::Corrupt);}
                     let mut device=device;device.try_read(self.metadata[0].disk_block*8,8).map_err(Error::Io)?;
@@ -229,7 +272,8 @@ impl<D:BlockDevice> Change<D> {
                         if self.orphaned&&index+1==self.metadata.len(){continue;}
                         let page=self.pages.iter_mut().find(|p|p.block==inode.disk_block).ok_or(Error::State)?;
                         let raw=&mut page.bytes[inode.disk_offset..inode.disk_offset+256];
-                        let result=if self.kind!=Kind::Rename&&index+1==self.metadata.len(){writer.change_links(inode,raw,self.seconds,self.ns,if self.kind==Kind::Link{1}else{-1})}
+                        let moving=self.kind==Kind::Rename&&self.parents[0]!=self.parents[1]&&self.metadata.last().is_some_and(|i|i.mode&0xf000==0x4000);
+                        let result=if moving&&index+1<self.metadata.len(){writer.move_directory_parent(inode,raw,self.seconds,self.ns,index!=0)}else if self.kind!=Kind::Rename&&index+1==self.metadata.len(){writer.change_links(inode,raw,self.seconds,self.ns,if self.kind==Kind::Link{1}else{-1})}
                             else{writer.touch_namespace(inode,raw,self.seconds,self.ns,index+1<self.metadata.len())};
                         if let Err(error)=result {
                             if matches!(error,Error::Unsupported|Error::TooManyLinks) {

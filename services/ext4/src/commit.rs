@@ -8,6 +8,8 @@ use core::ffi::{c_int,c_void};
 use crate::{Error,InspectJournal,JournalImage,ReplayPlan,ReplayWrite,status};
 use crate::journal::{EncodedTransaction,JournalBlock};
 unsafe extern "C" {
+    fn aluminos_ext4_directory_parent(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,sec:u64,ns:u32)->c_int;
+    fn aluminos_ext4_directory_parent_remove(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,sec:u64,ns:u32)->c_int;
     fn aluminos_ext4_orphan_add(s:*mut c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,seconds:u64,ns:u32)->c_int;
     fn aluminos_ext4_replayed_super(before:*const c_void,after:*const c_void,capacity:u64)->c_int;
     fn aluminos_ext4_inode_touch(input:*const c_void,length:usize,capacity:u64,number:u32,raw:*mut c_void,len:usize,seconds:u64,nanoseconds:u32)->c_int;
@@ -53,6 +55,10 @@ impl<D:BlockDevice> WriteJournal<D> {
     pub(crate) fn change_links(&self,inode:&crate::Inode,raw:&mut [u8],seconds:u64,ns:u32,delta:i32)->Result<(),Error> {
         // SAFETY: exact owned inode slice and admitted superblock; no retained pointers.
         status(unsafe{aluminos_ext4_inode_links_change(self.image.superblock.as_ptr().cast(),self.image.superblock.len(),self.image.device.geometry().sectors*512,inode.number,raw.as_mut_ptr().cast(),raw.len(),seconds,ns,delta)})
+    }
+    pub(crate) fn move_directory_parent(&self,inode:&crate::Inode,raw:&mut [u8],seconds:u64,ns:u32,add:bool)->Result<(),Error>{
+        let change=if add{aluminos_ext4_directory_parent}else{aluminos_ext4_directory_parent_remove};
+        status(unsafe{change(self.image.superblock.as_ptr().cast(),self.image.superblock.len(),self.image.device.geometry().sectors*512,inode.number,raw.as_mut_ptr().cast(),raw.len(),seconds,ns)})
     }
     pub(crate) fn touch_namespace(&self,inode:&crate::Inode,raw:&mut [u8],seconds:u64,ns:u32,directory:bool)->Result<(),Error> {
         // SAFETY: exact owned inode slice and admitted superblock, no retained pointers.

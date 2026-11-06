@@ -87,7 +87,7 @@ impl<D:BlockDevice> WriteSession<D> {
     pub fn overwrite_at(&mut self,id:FileId,offset:u64,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         self.mutate(id,Some(offset),input,seconds,ns)
     }
-    /// Rename a regular-file entry within this directory; never replace an
+    /// Rename a file, symlink or directory within this directory; never replace an
     /// existing destination. The event follows checkpoint and inode refresh.
     pub fn rename_noreplace(&mut self,directory:FileId,old:&str,new:&str,seconds:u64,ns:u32)->Result<(),Error> {
         self.rename_to_noreplace(directory,old,directory,new,seconds,ns)
