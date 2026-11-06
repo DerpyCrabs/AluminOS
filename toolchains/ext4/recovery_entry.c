@@ -73,3 +73,59 @@ int aluminos_jbd2_revoke_read(const void *bytes,size_t length,u32 features,u32 s
     if(error)return error;
     *count=sink.count;return 0;
 }
+
+#define memcpy __builtin_memcpy
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#include "tag_functions.h"
+#pragma GCC diagnostic pop
+/* Result triples: destination block, flags, checksum. A complete bounded list
+ * is validated before any result is published. This is not replay permission:
+ * the transaction commit and revoke passes still determine which blocks apply. */
+int aluminos_jbd2_descriptor_read(const void *bytes,size_t length,u32 features,u32 seed,u32 sequence,const unsigned char *uuid,uint64_t volume,uint64_t *triples,size_t capacity,size_t *count) {
+    if(!uuid||!volume||!count||(!triples&&capacity))return -EINVAL;
+    int error=aluminos_jbd2_record_verify(bytes,length,features,seed,1,sequence);
+    if(error)return error;
+    union {uint64_t align;unsigned char bytes[4096];} copy;
+    __builtin_memcpy(copy.bytes,bytes,4096);
+    journal_superblock_t super={0};journal_t journal;
+    error=context(&journal,&super,features,seed);if(error)return error;
+    size_t width=journal_tag_bytes(&journal);
+    size_t total=0;
+    for(unsigned pass=0;pass<2;pass++) {
+        size_t offset=sizeof(journal_header_t),n=0;int last=0;
+        while(offset+width<=4092) {
+            journal_block_tag_t tag={0};journal_block_tag3_t tag3={0};
+            __builtin_memcpy(&tag,copy.bytes+offset,width<sizeof(tag)?width:sizeof(tag));
+            u32 flags=be16_to_cpu(tag.t_flags);
+            u32 checksum=be16_to_cpu(tag.t_checksum);
+            if(features&16) {
+                __builtin_memcpy(&tag3,copy.bytes+offset,sizeof(tag3));
+                flags=be32_to_cpu(tag3.t_flags);checksum=be32_to_cpu(tag3.t_checksum);
+            }
+            /* DELETED is not emitted by current Linux; reject rather than
+             * guessing whether it consumes a data block during recovery. */
+            if(flags&~11U)return -EOPNOTSUPP;
+            if(!(features&2) && (features&16) && tag3.t_blocknr_high)return -EINVAL;
+            uint64_t block=read_tag_block(&journal,&tag);
+            if(!block||block>=volume)return -EINVAL;
+            offset+=width;
+            if(!(flags&JBD2_FLAG_SAME_UUID)) {
+                if(offset+16>4092)return -EINVAL;
+                for(unsigned i=0;i<16;i++)if(copy.bytes[offset+i]!=uuid[i])return -EINVAL;
+                offset+=16;
+            } else if(n==0)return -EINVAL;
+            if(n>=capacity)return -28;
+            if(pass){triples[n*3]=block;triples[n*3+1]=flags;triples[n*3+2]=checksum;}
+            n++;
+            if(flags&JBD2_FLAG_LAST_TAG){last=1;break;}
+        }
+        if(!last)return -EINVAL;
+        total=n;
+        if(!pass){
+            struct buffer_head bh={(char *)copy.bytes};
+            if((size_t)count_tags(&journal,&bh)!=total)return -EINVAL;
+        }
+    }
+    *count=total;return 0;
+}

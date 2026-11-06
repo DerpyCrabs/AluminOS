@@ -19,7 +19,13 @@ def prepare(source,work):
     (work/'recovery_functions.h').write_text(recovered)
     start=recovery.index('static int scan_revoke_records(journal_t *journal,');end=recovery.index('\n}\n',start)+3
     (work/'revoke_functions.h').write_text(recovery[:recovery.index('#ifndef')]+recovery[start:end]+'\n')
-    source=(source/'fs/jbd2/journal.c').read_text()
+    journal=(source/'fs/jbd2/journal.c').read_text()
+    tags=recovery[:recovery.index('#ifndef')]
+    for unit,signature in ((journal,'size_t journal_tag_bytes('),(recovery,'static inline unsigned long long read_tag_block('),(recovery,'static int count_tags(')):
+        start=unit.index(signature);end=unit.index('\n}\n',start)+3
+        tags+=unit[start:end]+'\n'
+    (work/'tag_functions.h').write_text(tags)
+    source=journal
     text=source[:source.index('#include')]
     for name in ('static __be32 jbd2_superblock_csum(', 'static int journal_check_superblock('):
         start=source.index(name);end=source.index('\n}\n',start)+3

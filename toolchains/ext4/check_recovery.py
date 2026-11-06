@@ -64,4 +64,45 @@ def check(lib):
         revoked(features,[1,100],volume=100,expected=-22)
         for end in (0,15,17,4093,4096,0xffffffff):revoked(features,[],end=end,capacity=1024,expected=-22)
     revoked(19,[0x100000001,0x123456789])
+    descriptor=native.aluminos_jbd2_descriptor_read
+    descriptor.argtypes=[C.c_void_p,C.c_size_t,C.c_uint32,C.c_uint32,C.c_uint32,C.c_void_p,C.c_uint64,C.POINTER(C.c_uint64),C.c_size_t,C.POINTER(C.c_size_t)]
+    uuid=bytes(range(16))
+    def tags(features,entries,capacity=None,expected=0,change=None):
+        nonlocal cases
+        block=bytearray(4096);struct.pack_into('>III',block,0,0xc03b3998,1,sequence)
+        width=16 if features&16 else (14 if features&2 else 10)
+        offset=12
+        for dest,flags,checksum in entries:
+            if features&16:struct.pack_into('>IIII',block,offset,dest&0xffffffff,flags,dest>>32,checksum)
+            else:
+                struct.pack_into('>IHH',block,offset,dest&0xffffffff,checksum,flags)
+                if features&2:struct.pack_into('>I',block,offset+8,dest>>32)
+            offset+=width
+            if not flags&2:block[offset:offset+16]=uuid;offset+=16
+        assert offset<=4092
+        if change:change(block)
+        struct.pack_into('>I',block,4092,crc(seed,bytes(block),4096))
+        output=(C.c_uint64*1536)(*([0xfeed]*1536));count=C.c_size_t(777)
+        result=descriptor(bytes(block),4096,features,seed,sequence,uuid,1<<40,output,len(entries) if capacity is None else capacity,C.byref(count))
+        assert result==expected,(result,expected,features)
+        if result==0:
+            assert count.value==len(entries)
+            assert list(output[:3*count.value])==[v for row in entries for v in row]
+            assert all(v==0xfeed for v in output[3*count.value:])
+        else:assert count.value==777 and all(v==0xfeed for v in output)
+        cases+=1
+    for features in (8,10,16,18):
+        width=16 if features&16 else (14 if features&2 else 10)
+        high=0x123456789 if features&2 else 23
+        tags(features,[(high,8,123)])
+        tags(features,[(1,0,321),(high,11,456)])
+        tags(features,[(1,0,321),(high,11,456)],capacity=1,expected=-28)
+        tags(features,[(1,10,123)],expected=-22)
+        tags(features,[(0,8,123)],expected=-22)
+        tags(features,[(1,12,123)],expected=-95)
+        tags(features,[(1,8,123)],change=lambda b:b.__setitem__(12+width,255),expected=-22)
+        tags(features,[(1,0,123)],capacity=512,expected=-22)
+        max_tags=(4092-12-16)//width
+        entries=[(i+1,0 if i==0 else 2,1) for i in range(max_tags)]
+        entries[-1]=(max_tags,10,1);tags(features,entries)
     return cases

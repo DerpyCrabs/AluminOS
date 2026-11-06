@@ -3,7 +3,10 @@
 #include "disk_adapter.h"
 typedef uint32_t __be32;
 typedef uint16_t __be16;
-typedef uint64_t __be64;
+typedef uint64_t __be64, u64;
+#define be16_to_cpu(x) __builtin_bswap16((uint16_t)(x))
+#define JBD2_FLAG_SAME_UUID 2
+#define JBD2_FLAG_LAST_TAG 8
 #define JBD2_CHECKSUM_BYTES 8
 #define be64_to_cpu(x) __builtin_bswap64((uint64_t)(x))
 #define cpu_to_be16(x) __builtin_bswap16((uint16_t)(x))
