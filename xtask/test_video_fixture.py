@@ -19,6 +19,11 @@ silent_catalog=json.loads((root/'xtask/fixtures/native-video-only.json').read_te
 assert silent_catalog['bytes']==len(silent) and silent_catalog['sha256']==hashlib.sha256(silent).hexdigest()
 assert silent_catalog['source_sha256']==hashlib.sha256(media).hexdigest()
 assert b'avc1' in silent and b'mp4a' not in silent
+gpu=(root/'xtask/fixtures/native-video-720p60.mp4').read_bytes()
+gpu_catalog=json.loads((root/'xtask/fixtures/native-video-720p60.json').read_text())
+assert gpu_catalog['bytes']==len(gpu) and gpu_catalog['sha256']==hashlib.sha256(gpu).hexdigest()
+assert (gpu_catalog['width'],gpu_catalog['height'],gpu_catalog['fps'],gpu_catalog['frames'])==(1280,720,60,240)
+assert b'avc1' in gpu and b'mp4a' not in gpu
 for mode in ('serve_audio','serve_video','serve_browser'):
     directory=output/mode;fixture.prepare(directory)
     (directory/'native-motion.mp4').write_bytes(media)
@@ -42,10 +47,10 @@ for mode in ('serve_audio','serve_video','serve_browser'):
                 status,headers,page=get('/browser-video')
                 assert status==200 and b'/browser-video.mp4' in page and b'<video' in page
                 assert b'autoplay' not in page and b'setInterval' not in page
-                assert get('/browser-video.mp4')[2]==silent
+                assert get('/browser-video.mp4')[2]==gpu
                 status,headers,body=get('/browser-video.mp4','bytes=7-63')
-                assert status==206 and body==silent[7:64]
-                assert get('/browser-video.mp4',f'bytes={len(silent)}-')[0]==416
+                assert status==206 and body==gpu[7:64]
+                assert get('/browser-video.mp4',f'bytes={len(gpu)}-')[0]==416
                 continue
             assert get('/browser-video')[0]==404
             assert get('/browser-video.mp4')[0]==404

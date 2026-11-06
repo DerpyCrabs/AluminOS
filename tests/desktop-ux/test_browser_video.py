@@ -2,13 +2,13 @@ import unittest
 import json
 import tempfile
 from pathlib import Path
-from browser_video import MARKS,NAMES,validate,validate_recording,verify_final_pixels,validate_hardware
+from browser_video import MARKS,NAMES,MIN_FRAMES,FIXTURE,validate,validate_recording,verify_final_pixels,validate_hardware
 
 class VideoTests(unittest.TestCase):
     def test_hardware_requires_full_native_output_and_close(self):
-        line='AluminOS: VIDEO native-decoder closed frames=64 backend=nvk upload=0'
-        self.assertEqual(validate_hardware(line)['closed_decoder_frames'],[64])
-        for bad in ('',line.replace('64','63'),line.replace('64','32'),line.replace('nvk','software'),line.replace('upload=0','upload=1')):
+        line=f'AluminOS: VIDEO native-decoder closed frames={MIN_FRAMES} backend=nvk upload=0'
+        self.assertEqual(validate_hardware(line)['closed_decoder_frames'],[MIN_FRAMES])
+        for bad in ('',line.replace(str(MIN_FRAMES),str(MIN_FRAMES-1)),line.replace(str(MIN_FRAMES),str(FIXTURE['frames'])),line.replace('nvk','software'),line.replace('upload=0','upload=1')):
             with self.assertRaises(ValueError):validate_hardware(bad)
     def events(self):
         rows=[]
@@ -45,7 +45,7 @@ class VideoTests(unittest.TestCase):
         width,height=400,350;data=bytearray(width*height*4)
         descriptor=dict(format='BGRA8',bytes=len(data),width=width,height=height,pitch=width*4)
         interaction=dict(bounds=(0,0,width,height),extent=(width*2,height))
-        for (dx,dy),rgb in zip(((40,30),(240,30),(40,150),(240,150)),((228,199,24),(239,49,29),(18,179,27),(27,42,230))):
+        for (dx,dy),rgb in zip(((40,30),(240,30),(40,150),(240,150)),FIXTURE['final_rgb']):
             offset=(116+dy)*width*4+(24+dx)*4;data[offset:offset+4]=bytes((*reversed(rgb),255))
         self.assertTrue(verify_final_pixels(data,descriptor,interaction)['verified'])
         data[(116+30)*width*4+(24+40)*4]=255

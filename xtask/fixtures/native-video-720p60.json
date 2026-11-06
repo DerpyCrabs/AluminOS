@@ -1,0 +1,33 @@
+{
+  "format": "H.264 High yuv420p BT.709, B-frames, no audio",
+  "width": 1280,
+  "height": 720,
+  "fps": 60,
+  "seconds": 4,
+  "frames": 240,
+  "bytes": 41204,
+  "sha256": "48cbf5dd97612d296f77081db5d2f2a2c52e97196274ee1e67572eed1d4603a9",
+  "generator": "tests/desktop-media/prepare_gpu_video.py",
+  "final_rgb": [
+    [
+      222,
+      208,
+      30
+    ],
+    [
+      222,
+      31,
+      31
+    ],
+    [
+      31,
+      207,
+      30
+    ],
+    [
+      28,
+      31,
+      221
+    ]
+  ]
+}

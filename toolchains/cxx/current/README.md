@@ -12,7 +12,16 @@ select frontend-owned sessions; full application interaction remains unqualified
 The OS editor/IME protocol remains unfinished and explicitly unsupported.
 Sustained 720p120 remains unverified. Native H.264 video now plays through the
 current MediaServer, NVK decoder and same-device Skia sampling; the qualified
-case is a four-second silent clip, not general media compatibility or audio.
+case includes a four-second 720p60 H.264 High/B-frame silent clip, not general
+media compatibility or audio.
+`mind/run.XrKNhZhv` passed two complete cycles with that stream, including replay,
+pause, seek, resumed playback, final pixel comparison and GPU shutdown. The
+decoders produced 522 and 523 native frames without CPU uploads. The fixture has
+240 frames per pass; its SHA-pinned MP4 and independent final-frame RGB oracle
+are in `xtask/fixtures/native-video-720p60.*`. Regenerate on Mind with
+`python3 tests/desktop-media/prepare_gpu_video.py target/<new-directory> --encoder
+/usr/bin/ffmpeg`; raw source and independent decode remain in ignored output.
+Page publication counts are not proof of distinct physical scanouts or 120 FPS.
 `mind/run.9x9WAfh7` extends this qualification with ordinary Play/Pause/Seek-start
 buttons, replay and resumed playback in two complete host-validated cycles.
 Each decoder closed with 76 native frames, zero CPU uploads, correct final

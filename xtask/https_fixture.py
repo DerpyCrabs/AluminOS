@@ -473,8 +473,8 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 if self.headers.get_all('Host')!=['aluminos.test']:self.send_error(400);return
                 media=self.path in ('/native-motion.mp4', '/browser-video.mp4')
                 if browser_video:
-                    payload=(Path(__file__).parent/'fixtures/native-video-only.mp4').read_bytes() if media else browser_video_page()
-                    if media and hashlib.sha256(payload).hexdigest()!='0513a9c1217af5c0b32d448a865e22fb4fa1336bf4bf46f1da37e282158cd377':
+                    payload=(Path(__file__).parent/'fixtures/native-video-720p60.mp4').read_bytes() if media else browser_video_page()
+                    if media and hashlib.sha256(payload).hexdigest()!='48cbf5dd97612d296f77081db5d2f2a2c52e97196274ee1e67572eed1d4603a9':
                         raise ValueError('browser video fixture identity mismatch')
                 else:
                     payload=(directory/'native-motion.mp4').read_bytes() if media else native_video_page()

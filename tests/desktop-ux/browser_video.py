@@ -7,6 +7,8 @@ from browser_animation import navigate
 from scanout_drag import point_events
 from window_progress import name_hash
 URL='https://aluminos.test/browser-video'
+FIXTURE=json.loads((Path(__file__).resolve().parents[2]/'xtask/fixtures/native-video-720p60.json').read_text())
+MIN_FRAMES=2*FIXTURE['frames']
 NAMES=('ready','playing','progress','ended','replaying','replay-progress','paused','seeking','seeked','resumed','replay-ended')
 MARKS={name:name_hash('aluminos.video.'+name) for name in (*NAMES,'error')}
 
@@ -82,11 +84,10 @@ def verify_final_pixels(data,descriptor,interaction):
     x,y,w,h=interaction['bounds'];width,height=descriptor['width'],descriptor['height']
     if interaction['extent'][0]<width or interaction['extent'][1]<height or w<344 or h<316 or x<0 or y<0 or x+w>width or y+h>height:
         raise ValueError('video viewport outside scanout')
-    # Frame 31: phase three rotates the original quadrants. Stay away from
+    # Final frame: phase three rotates the original quadrants. Stay away from
     # chroma boundaries and the moving white square (source y=74..105).
-    # Independent host FFmpeg decode with scale=in_color_matrix=bt709: the
-    # untagged fixture uses Ladybird's BT.709 fallback, not encoder RGB values.
-    colors=((228,199,24),(239,49,29),(18,179,27),(27,42,230))
+    # Independent host FFmpeg decode and scale to the CSS video extent.
+    colors=FIXTURE['final_rgb']
     points=[]
     for (dx,dy),rgb in zip(((40,30),(240,30),(40,150),(240,150)),colors):
         px=x+24+dx;py=y+36+80+dy;offset=py*descriptor['pitch']+px*4
@@ -99,7 +100,7 @@ def verify_final_pixels(data,descriptor,interaction):
 
 def validate_hardware(serial):
     frames=[int(count) for count in re.findall(r'^AluminOS: VIDEO native-decoder closed frames=(\d+) backend=nvk upload=0$',serial,re.M)]
-    if not frames or max(frames)<64:
-        raise ValueError('browser lacks a closed native NVK decoder covering two complete 32-frame passes')
+    if not frames or max(frames)<MIN_FRAMES:
+        raise ValueError(f'browser lacks a closed native NVK decoder covering two complete {FIXTURE["frames"]}-frame passes: {frames}')
     return dict(backend='nvk',closed_decoder_frames=frames,cpu_uploads=0,
                 scope='Native decoder output and teardown; requires separate media-event and final-pixel validation')
