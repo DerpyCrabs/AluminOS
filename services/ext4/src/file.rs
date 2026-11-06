@@ -39,6 +39,15 @@ impl<D:BlockDevice> InspectFile<D> {
         if number==ranges.journal {return Err(Error::Unsupported);}
         Ok(Self{state:State::Inode(ReadInode::start(device,number)?,ranges,false),number,superblock:self.superblock,directory,context:None})
     }
+    pub(crate) fn poll_open(&mut self)->Result<Option<ReadHandle<D>>,Error> {
+        if matches!(&self.state,State::Reading(reader) if !reader.reserving) {
+            let State::Reading(reader)=core::mem::replace(&mut self.state,State::Terminal) else {unreachable!()};
+            if self.directory {return Err(Error::Unsupported);}
+            return Ok(Some(ReadHandle{reader,request:None,failed:false}));
+        }
+        if self.poll()?.is_some() {return Err(Error::State);}
+        Ok(None)
+    }
     pub fn poll(&mut self)->Result<Option<FileEvent>,Error> {
         let state=core::mem::replace(&mut self.state,State::Terminal);
         match state {
@@ -269,6 +278,53 @@ impl<D:BlockDevice> InspectJournal<D> {
                 self.state=JournalState::Read(image,next,block,count as u32*8);Ok(None)
             },
             JournalState::Terminal=>Err(Error::State),
+        }
+    }
+}
+
+/// Exclusive open inode with bounded async positional reads. No inode lookup,
+/// journal admission, or whole-file copy is repeated for successive reads.
+/// The device remains owned until close/drop; write sharing is not enabled.
+pub struct ReadHandle<D:BlockDevice> {reader:Reading<D>,request:Option<ReadRequest>,failed:bool}
+struct ReadRequest {offset:u64,length:usize,bytes:Vec<u8>}
+impl<D:BlockDevice> ReadHandle<D> {
+    pub fn inode_number(&self)->u32 {self.reader.inode.number}
+    pub fn len(&self)->u64 {self.reader.inode.size}
+    pub fn is_empty(&self)->bool {self.len()==0}
+    /// At most 64 KiB per operation. Busy/oversized requests preserve the
+    /// current operation. No submitted DMA buffer is borrowed from a caller.
+    pub fn read_at(&mut self,offset:u64,length:usize)->Result<(),Error> {
+        if self.failed || self.request.is_some(){return Err(Error::State);}
+        if length>65536 {return Err(Error::Unsupported);}
+        let length=length.min(self.len().saturating_sub(offset).min(65536) as usize);
+        let mut bytes=Vec::new();bytes.try_reserve_exact(length).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        if length!=0 {
+            self.reader.logical=u32::try_from(offset/4096).map_err(|_|Error::Unsupported)?;
+            self.reader.depth=self.reader.root_depth;self.reader.parent=0;self.reader.limit=1u64<<32;
+        }
+        self.request=Some(ReadRequest{offset,length,bytes});Ok(())
+    }
+    pub fn poll_read(&mut self)->Result<Option<Vec<u8>>,Error> {
+        if self.failed{return Err(Error::State);}
+        if self.request.is_none(){return Err(Error::State);}
+        let result=self.step_read();
+        if result.is_err(){self.failed=true;self.request.take();}
+        result
+    }
+    fn step_read(&mut self)->Result<Option<Vec<u8>>,Error> {
+        let request=self.request.as_mut().ok_or(Error::State)?;
+        if request.bytes.len()==request.length {return Ok(Some(self.request.take().ok_or(Error::State)?.bytes));}
+        match self.reader.poll()? {
+            None=>Ok(None),
+            Some(FileEvent::End)=>Err(Error::Corrupt),
+            Some(FileEvent::Chunk{offset,bytes})=>{
+                let wanted=request.offset.checked_add(request.bytes.len() as u64).ok_or(Error::Corrupt)?;
+                let start=usize::try_from(wanted.checked_sub(offset).ok_or(Error::Corrupt)?).map_err(|_|Error::Corrupt)?;
+                if start>=bytes.len(){return Err(Error::Corrupt);}
+                let count=(bytes.len()-start).min(request.length-request.bytes.len());
+                request.bytes.extend_from_slice(&bytes[start..start+count]);
+                if request.bytes.len()==request.length {Ok(Some(self.request.take().ok_or(Error::State)?.bytes))} else {Ok(None)}
+            },
         }
     }
 }

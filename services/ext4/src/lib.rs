@@ -56,13 +56,13 @@ fn status(code: c_int) -> Result<(), Error> {
 mod layout;
 pub use layout::{InspectLayout,ReservedRanges};
 mod file;
-pub use file::{InspectFile,FileEvent};
+pub use file::{InspectFile,FileEvent,ReadHandle};
 
 mod directory;
 pub use directory::InspectDirectory;
 
 mod path;
-pub use path::InspectPath;
+pub use path::{InspectPath,OpenPath};
 
 mod recovery;
 pub use file::{InspectJournal,JournalImage};

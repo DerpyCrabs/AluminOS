@@ -20,6 +20,20 @@ impl<D:BlockDevice> InspectPath<D> {
         let lookup=InspectDirectory::start(device,2,&owned[1..end])?;
         Ok(Self{state:State::Lookup(lookup),path:owned,next:end})
     }
+    fn poll_open(&mut self)->Result<Option<crate::ReadHandle<D>>,Error> {
+        match core::mem::replace(&mut self.state,State::Terminal) {
+            State::File(mut file)=>{
+                let result=file.poll_open()?;
+                if result.is_none(){self.state=State::File(file);}
+                Ok(result)
+            },
+            other=>{
+                self.state=other;
+                if self.poll()?.is_some(){return Err(Error::State);}
+                Ok(None)
+            },
+        }
+    }
     /// Each call polls at most one device completion. Changing path components
     /// may submit the next inode request but never waits for its completion.
     pub fn poll(&mut self)->Result<Option<FileEvent>,Error> {
@@ -46,4 +60,12 @@ impl<D:BlockDevice> InspectPath<D> {
             State::Terminal=>Err(Error::State),
         }
     }
+}
+
+/// Resolves and validates a regular file before publishing its exclusive handle.
+/// Each poll acquires at most one completion; no synchronous I/O bridge.
+pub struct OpenPath<D:BlockDevice> {inner:InspectPath<D>}
+impl<D:BlockDevice> OpenPath<D> {
+    pub fn start(device:D,path:&str)->Result<Self,Error> {Ok(Self{inner:InspectPath::start(device,path)?})}
+    pub fn poll(&mut self)->Result<Option<crate::ReadHandle<D>>,Error> {self.inner.poll_open()}
 }

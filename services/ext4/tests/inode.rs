@@ -2,7 +2,7 @@ use aluminos_block::{BlockDevice,Completion,Error as IoError,Geometry};
 use aluminos_ext4::{ReadInode,Error};
 use std::{cell::RefCell,rc::Rc,fs::File,io::{Read,Seek,SeekFrom}};
 #[derive(Default)]
-struct Trace { requests:Vec<(u64,u32)>, polls:usize }
+struct Trace { requests:Vec<(u64,u32)>, polls:usize,fail:bool }
 struct Disk {file:File,trace:Rc<RefCell<Trace>>,pending:Option<(u64,u32)>,delay:bool,corrupt_request:usize}
 impl BlockDevice for Disk {
     fn geometry(&self)->Geometry {Geometry {sectors:self.file.metadata().unwrap().len()/512,read_only:true}}
@@ -17,6 +17,7 @@ impl BlockDevice for Disk {
     fn try_flush(&mut self)->Result<(),IoError> {panic!("read-only admission flushed")}
     fn poll(&mut self)->Result<Option<Completion>,IoError> {
         self.trace.borrow_mut().polls+=1;
+        if self.trace.borrow().fail {return Err(IoError::Device);}
         if self.delay {self.delay=false;return Ok(None);}
         let (sector,count)=self.pending.take().unwrap();
         let mut data=vec![0;count as usize*512];
@@ -331,4 +332,68 @@ fn recovery_metadata_corruption_stops_before_journal_capture() {
         assert!(failed);assert_eq!(trace.borrow().requests.len(),bad);
         assert!(matches!(op.poll(),Err(Error::State)));
     }
+}
+
+fn open_handle()->(aluminos_ext4::ReadHandle<Disk>,Rc<RefCell<Trace>>) {
+    let (disk,trace)=setup(0);
+    let mut op=aluminos_ext4::OpenPath::start(disk,"/extent-probe").unwrap();
+    for _ in 0..10000 {
+        let before=trace.borrow().polls;
+        if let Some(handle)=op.poll().unwrap() {
+            assert!(matches!(op.poll(),Err(Error::State)));
+            return (handle,trace);
+        }
+        assert!(trace.borrow().polls<=before+1);
+    }
+    panic!("open did not terminate")
+}
+fn handle_read(handle:&mut aluminos_ext4::ReadHandle<Disk>,trace:&Rc<RefCell<Trace>>,offset:u64,len:usize)->Vec<u8> {
+    handle.read_at(offset,len).unwrap();
+    for _ in 0..1000 {
+        let before=trace.borrow().polls;
+        let result=handle.poll_read().unwrap();
+        assert!(trace.borrow().polls<=before+1);
+        if let Some(bytes)=result {return bytes;}
+    }
+    panic!("read did not terminate")
+}
+#[test]
+fn open_inode_supports_positional_sparse_reads_without_repeating_admission() {
+    let (mut handle,trace)=open_handle();assert_eq!(handle.inode_number(),12);assert_eq!(handle.len(),69632);
+    let expected:Vec<u8>=(0..17).flat_map(|i|vec![if i%2==0 {65+i}else{0};4096]).collect();
+    let after_open=trace.borrow().requests.len();
+    for (offset,length) in [(4090,20),(16380,8192),(0,13),(65536,8192),(8192,65536),(1,65536)] {
+        let end=(offset+length).min(expected.len());
+        assert_eq!(handle_read(&mut handle,&trace,offset as u64,length),expected[offset..end]);
+    }
+    // No super/GDT/bitmap/inode requests after open; only file nodes/data.
+    assert!(trace.borrow().requests[after_open..].iter().all(|&(_,count)|count==8));
+    let before=trace.borrow().requests.len();
+    assert_eq!(handle_read(&mut handle,&trace,0,1),vec![b'A']);
+    assert_eq!(handle_read(&mut handle,&trace,8192,1),vec![b'C']);
+    // External extent leaf is retained, so each call needs only a data read.
+    assert_eq!(trace.borrow().requests.len()-before,2);
+    let before=trace.borrow().polls;
+    for (offset,length) in [(69632,1),(u64::MAX,65536),(0,0)] {
+        assert!(handle_read(&mut handle,&trace,offset,length).is_empty());
+    }
+    assert_eq!(trace.borrow().polls,before);
+}
+#[test]
+fn open_handle_rejects_busy_requests_and_poisoned_io_without_losing_ownership() {
+    let (mut handle,trace)=open_handle();
+    assert!(matches!(handle.read_at(0,65537),Err(Error::Unsupported)));
+    assert!(matches!(handle.poll_read(),Err(Error::State)));
+    handle.read_at(0,10).unwrap();
+    assert!(matches!(handle.read_at(8192,3),Err(Error::State)));
+    let mut actual=None;
+    for _ in 0..1000 {if let Some(bytes)=handle.poll_read().unwrap(){actual=Some(bytes);break;}}
+    assert_eq!(actual.unwrap(),vec![b'A';10]);
+    handle.read_at(8192,10).unwrap();assert!(handle.poll_read().unwrap().is_none());
+    trace.borrow_mut().fail=true;
+    assert!(matches!(handle.poll_read(),Err(Error::Io(IoError::Device))));
+    let polls=trace.borrow().polls;
+    assert!(matches!(handle.read_at(0,1),Err(Error::State)));
+    assert!(matches!(handle.poll_read(),Err(Error::State)));
+    assert_eq!(trace.borrow().polls,polls);
 }

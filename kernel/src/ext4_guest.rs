@@ -1,5 +1,6 @@
 //! Qualification only: disposable fixture, real native DMA and Linux metadata code.
 use aluminos_block::BlockDevice;
+#[cfg(feature="test-ext4-read")]
 use aluminos_ext4::{FileEvent, InspectPath};
 use core::fmt::Write;
 #[cfg(feature="test-ext4-read")]
@@ -75,23 +76,28 @@ fn finish_recovery(done:aluminos_ext4::ReplayDurable<aluminos_virtio::block::Dri
             Err(error)=>{writeln!(out,"AluminOS: EXT4 error={error:?}").ok();return Err("ext4 finish IO");},
         }
     }
-    let mut reader=InspectPath::start(recovered.ok_or("ext4 finish timeout")?.into_device(),"/extent-probe").map_err(|_|"ext4 recovered path")?;
-    let mut offset=0;
+    let mut open=aluminos_ext4::OpenPath::start(recovered.ok_or("ext4 finish timeout")?.into_device(),"/extent-probe").map_err(|_|"ext4 recovered path")?;
+    let mut handle=None;
     for _ in 0..2_000_000 {
-        match reader.poll().map_err(|_|"ext4 recovered read")? {
-            None=>core::hint::spin_loop(),
-            Some(FileEvent::Chunk{offset:actual,bytes})=>{
-                let block=offset/4096;let expected=if block==0 {b'R'}else if block%2==0 {65+block as u8}else{0};
-                if actual!=offset || bytes.len()!=4096 || bytes.iter().any(|&b|b!=expected) {return Err("ext4 recovered content");}
-                offset+=4096;
-            },
-            Some(FileEvent::End)=>{
-                if offset!=17*4096 {return Err("ext4 recovered size");}
-                writeln!(out,"AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified").map_err(|_|"console")?;
-                writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;
-                return Ok(());
-            },
+        if let Some(done)=open.poll().map_err(|_|"ext4 recovered open")? {handle=Some(done);break;}
+    }
+    let mut handle=handle.ok_or("ext4 open timeout")?;
+    if handle.len()!=69632 {return Err("ext4 recovered size");}
+    for (offset,length) in [(0u64,65536usize),(65536,4096),(4090,20),(0,16),(69632,16)] {
+        handle.read_at(offset,length).map_err(|_|"ext4 positional start")?;
+        let mut data=None;
+        for _ in 0..2_000_000 {
+            if let Some(bytes)=handle.poll_read().map_err(|_|"ext4 positional read")? {data=Some(bytes);break;}
+        }
+        let data=data.ok_or("ext4 positional timeout")?;
+        if data.len()!=length.min(69632usize.saturating_sub(offset as usize)) {return Err("ext4 positional size");}
+        for (index,&byte) in data.iter().enumerate() {
+            let block=(offset+index as u64)/4096;
+            let expected=if block==0 {b'R'}else if block%2==0 {65+block as u8}else{0};
+            if byte!=expected {return Err("ext4 positional content");}
         }
     }
-    Err("ext4 recovered read timeout")
+    writeln!(out,"AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified").map_err(|_|"console")?;
+    writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;
+    Ok(())
 }
