@@ -13,6 +13,13 @@ The OS editor/IME protocol remains unfinished and explicitly unsupported.
 Sustained 720p120 remains unverified. Native H.264 video now plays through the
 current MediaServer, NVK decoder and same-device Skia sampling; the qualified
 case is a four-second silent clip, not general media compatibility or audio.
+`mind/run.9x9WAfh7` extends this qualification with ordinary Play/Pause/Seek-start
+buttons, replay and resumed playback in two complete host-validated cycles.
+Each decoder closed with 76 native frames, zero CPU uploads, correct final
+scanout quadrants and GPU shutdown. The >=64-frame requirement was also replayed
+against both saved serial logs (`mind:target/ladybird-upgrade/video-controls-full-validation.json`).
+Media validation reads the retained trace, not only the latest finite ring;
+`run.zxchcZS9` preserves the earlier validator failure caused by ring eviction.
 
 The two-cycle startup/input/window-drag and ordered shutdown check passed in
 `target/remote-evidence/mind/run.biOqXe9j`. The final GPU readback was inspected:

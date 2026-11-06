@@ -2,11 +2,12 @@
 import json
 import re
 import time
+from pathlib import Path
 from browser_animation import navigate
 from scanout_drag import point_events
 from window_progress import name_hash
 URL='https://aluminos.test/browser-video'
-NAMES=('ready','playing','progress','ended')
+NAMES=('ready','playing','progress','ended','replaying','replay-progress','paused','seeking','seeked','resumed','replay-ended')
 MARKS={name:name_hash('aluminos.video.'+name) for name in (*NAMES,'error')}
 
 def markers(events,name):
@@ -22,10 +23,20 @@ def validate(events):
     if len({e['view'] for e in stages})!=1:raise ValueError('video stages belong to different pages')
     if any(b['sequence']<=a['sequence'] for a,b in zip(stages,stages[1:])):
         raise ValueError('video stages out of order')
-    shown=[e for e in events if stages[1]['sequence']<e['sequence']<stages[-1]['sequence'] and e['view']==stages[0]['view'] and e['kind'] in ('presented','content-presented')]
+    shown=[e for e in events if stages[1]['sequence']<e['sequence']<stages[3]['sequence'] and e['view']==stages[0]['view'] and e['kind'] in ('presented','content-presented')]
     if len(shown)<2:raise ValueError('video playback lacks completed page publications')
+    resumed=[e for e in events if stages[-2]['sequence']<e['sequence']<stages[-1]['sequence'] and e['view']==stages[0]['view'] and e['kind'] in ('presented','content-presented')]
+    if len(resumed)<2:raise ValueError('resumed video lacks completed page publications')
     return dict(page_id=stages[0]['view'],stages=list(NAMES),marks=[e['sequence'] for e in stages],publications=len(shown),
+        resumed_publications=len(resumed),
         scope='Real HTML video media events and completed page publications; hardware decode and pixels require separate evidence')
+
+def validate_recording(path):
+    # Collector.events is only the latest finite guest ring, not the run.
+    # Replay/pause/seek can legitimately evict the initial ready/playing marks.
+    events=[json.loads(line) for line in Path(path).read_text().splitlines()]
+    events.sort(key=lambda row:row['sequence'])
+    return validate(events)
 
 def run(qmp,trace,interaction,directory,deadline):
     receipts=[]
@@ -48,11 +59,17 @@ def run(qmp,trace,interaction,directory,deadline):
             raise ValueError('video page lacks presented window geometry')
         interaction=dict(view=page_id,bounds=layout['windows'][page_id],extent=layout['output'])
         x,y,w,h=interaction['bounds']
-        if w<344 or h<316:raise ValueError('browser viewport too small for video fixture')
-        send(point_events(x+104,y+36+40,interaction['extent']))
-        send([{'type':'btn','data':{'button':'left','down':down}} for down in (True,False)])
-        wait('ended');send(point_events(0,0,interaction['extent']));collect()
-        result=validate(trace.events)
+        if w<560 or h<316:raise ValueError('browser viewport too small for video fixture')
+        def click(dx):
+            send(point_events(x+dx,y+36+40,interaction['extent']))
+            send([{'type':'btn','data':{'button':'left','down':down}} for down in (True,False)])
+        click(104);wait('ended')
+        click(104);wait('replay-progress')
+        click(280);wait('paused')
+        click(456);wait('seeked')
+        click(104);wait('replay-ended')
+        send(point_events(0,0,interaction['extent']));collect()
+        result=validate_recording(trace.output/'events.jsonl')
         result['interaction']=interaction
         (directory/'browser-video-result.json').write_text(json.dumps(result,indent=2))
         return result
@@ -82,7 +99,7 @@ def verify_final_pixels(data,descriptor,interaction):
 
 def validate_hardware(serial):
     frames=[int(count) for count in re.findall(r'^AluminOS: VIDEO native-decoder closed frames=(\d+) backend=nvk upload=0$',serial,re.M)]
-    if not frames or max(frames)<32:
-        raise ValueError('browser lacks a closed native NVK decoder with all 32 video frames')
+    if not frames or max(frames)<64:
+        raise ValueError('browser lacks a closed native NVK decoder covering two complete 32-frame passes')
     return dict(backend='nvk',closed_decoder_frames=frames,cpu_uploads=0,
                 scope='Native decoder output and teardown; requires separate media-event and final-pixel validation')

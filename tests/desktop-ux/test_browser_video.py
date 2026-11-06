@@ -1,17 +1,21 @@
 import unittest
-from browser_video import MARKS,validate,verify_final_pixels,validate_hardware
+import json
+import tempfile
+from pathlib import Path
+from browser_video import MARKS,NAMES,validate,validate_recording,verify_final_pixels,validate_hardware
 
 class VideoTests(unittest.TestCase):
     def test_hardware_requires_full_native_output_and_close(self):
-        line='AluminOS: VIDEO native-decoder closed frames=32 backend=nvk upload=0'
-        self.assertEqual(validate_hardware(line)['closed_decoder_frames'],[32])
-        for bad in ('',line.replace('32','31'),line.replace('nvk','software'),line.replace('upload=0','upload=1')):
+        line='AluminOS: VIDEO native-decoder closed frames=64 backend=nvk upload=0'
+        self.assertEqual(validate_hardware(line)['closed_decoder_frames'],[64])
+        for bad in ('',line.replace('64','63'),line.replace('64','32'),line.replace('nvk','software'),line.replace('upload=0','upload=1')):
             with self.assertRaises(ValueError):validate_hardware(bad)
     def events(self):
         rows=[]
-        for name in ('ready','playing','progress','ended'):
+        for name in NAMES:
             rows.append(dict(kind='user-mark',view=4,operation=MARKS[name],sequence=len(rows)+1))
             rows.append(dict(kind='content-presented',view=4,sequence=len(rows)+1))
+            if name=='resumed':rows.append(dict(kind='content-presented',view=4,sequence=len(rows)+1))
         return rows
     def test_requires_real_ordered_media_progress_and_publications(self):
         events=self.events();self.assertEqual(validate(events)['publications'],2)
@@ -23,6 +27,20 @@ class VideoTests(unittest.TestCase):
             with self.assertRaises(ValueError):validate(bad)
         events[0]['sequence']=99
         with self.assertRaises(ValueError):validate(events)
+    def test_requires_controls_and_new_publications_after_seek(self):
+        events=self.events()
+        self.assertEqual(validate(events)['resumed_publications'],2)
+        for name in ('paused','seeking','seeked','resumed','replay-ended'):
+            with self.assertRaises(ValueError):validate([e for e in events if e.get('operation')!=MARKS[name]])
+        resumed=next(e['sequence'] for e in events if e.get('operation')==MARKS['resumed'])
+        with self.assertRaises(ValueError):validate([e for e in events if e['kind']=='user-mark' or e['sequence']<resumed])
+    def test_recording_retains_stages_evicted_from_latest_ring(self):
+        events=self.events()
+        with self.assertRaises(ValueError):validate(events[-8:])
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'events.jsonl'
+            path.write_text(''.join(json.dumps(e)+'\n' for e in events))
+            self.assertEqual(validate_recording(path)['stages'],list(NAMES))
     def test_pixels_require_decoded_final_quadrants(self):
         width,height=400,350;data=bytearray(width*height*4)
         descriptor=dict(format='BGRA8',bytes=len(data),width=width,height=height,pitch=width*4)
