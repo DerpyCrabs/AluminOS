@@ -27,7 +27,7 @@ pub struct Truncate<D:BlockDevice> {
     device:Option<D>,inode:Inode,ranges:ReservedRanges,size:u64,sec:u64,ns:u32,capacity:u64,
     nodes:Vec<Node>,cursor:usize,stage:u8,expected:u64,blocks:Vec<JournalBlock>,
     allocations:Vec<(u64,u32)>,free:Vec<(u64,u32)>,next:usize,released:u32,tail:Option<u64>,
-    namespace:Option<(Vec<JournalBlock>,Inode)>,orphan:Option<Vec<u8>>,
+    namespace:Option<(Vec<JournalBlock>,Inode)>,orphan:Option<Vec<u8>>,journal:Option<(super::JournalLease,bool)>,
     open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
 }
 fn push<T>(v:&mut Vec<T>,value:T)->Result<(),Error>{v.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;v.push(value);Ok(())}
@@ -46,12 +46,15 @@ impl<D:BlockDevice> ReadHandle<D> {
     }
 }
 impl<D:BlockDevice> Truncate<D> {
+    pub(crate) fn with_journal(mut self,journal:super::JournalLease,orphan:bool)->Self{self.journal=Some((journal,orphan));self}
+    pub(crate) fn take_journal(&mut self)->Option<super::JournalLease>{self.journal.take().map(|(j,_)|j)}
+
     fn new(device:D,inode:Inode,ranges:ReservedRanges,size:u64,sec:u64,ns:u32)->Result<Self,Error>{
         if inode.raw[104..108]!=[0;4]||inode.raw[118..120]!=[0;2]{return Err(Error::Unsupported);}
         let depth=u32::from(u16at(&inode.root,6));
         let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
         let mut nodes=Vec::new();push(&mut nodes,Node{block:None,up:0,depth,key:0,limit:1u64<<32,data:copy(&inode.root)?,changed:false})?;
-        Ok(Truncate{device:Some(device),inode,ranges,size,sec,ns,capacity,nodes,cursor:0,stage:0,expected:0,blocks:Vec::new(),allocations:Vec::new(),free:Vec::new(),next:0,released:0,tail:None,namespace:None,orphan:None,open:None,commit:None})
+        Ok(Truncate{device:Some(device),inode,ranges,size,sec,ns,capacity,nodes,cursor:0,stage:0,expected:0,blocks:Vec::new(),allocations:Vec::new(),free:Vec::new(),next:0,released:0,tail:None,namespace:None,orphan:None,journal:None,open:None,commit:None})
     }
     pub(super) fn reclaim(device:D,inode:Inode,ranges:ReservedRanges,pages:Vec<JournalBlock>,parent:Inode,sec:u64,ns:u32)->Result<Self,Error>{
         let mut op=Self::new(device,inode,ranges,0,sec,ns)?;op.namespace=Some((pages,parent));Ok(op)
@@ -138,6 +141,10 @@ impl<D:BlockDevice> Truncate<D> {
         match self.stage {
             0=>self.submit(0,1)?,
             1=>if let Some(mut data)=self.read()?{
+                if let Some((journal,_))=&self.journal{
+                    if data[1024..2048]!=journal.superblock{return Err(Error::Corrupt)}
+                    let view=crate::recovery::inspection_view(&journal.superblock,self.capacity)?;data[1024..2048].copy_from_slice(&view);
+                }
                 if self.orphan.is_some(){let actual=copy(&data[1024..2048])?;if u32at(&actual,232)!=self.inode.number{return Err(Error::Corrupt)}let view=crate::recovery::inspection_view(&actual,self.capacity)?;data[1024..2048].copy_from_slice(&view);self.orphan=Some(actual);}
                 let mut layout=[0;3];status(unsafe{aluminos_ext4_layout(data[1024..2048].as_ptr().cast(),1024,self.capacity,layout.as_mut_ptr())})?;self.stage_block(0,&data)?;if let Some((pages,_))=&mut self.namespace{let pages=core::mem::take(pages);for page in pages{self.stage_block(page.block,&page.bytes)?;}}self.stage=2;},
             2=>{if self.cursor==self.nodes.len(){self.prepare()?;self.stage=4;}else if self.nodes[self.cursor].data.is_empty(){self.submit(self.nodes[self.cursor].block.ok_or(Error::State)?,3)?;}else{self.inspect()?;self.cursor+=1;}},
@@ -182,6 +189,15 @@ impl<D:BlockDevice> Truncate<D> {
                     status(unsafe{aluminos_ext4_inode_release((&mut (*pages).bytes)[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(di)).bytes)[descriptor_offset..descriptor_offset+64].as_mut_ptr().cast(),64,(*pages.add(bi)).bytes.as_mut_ptr().cast(),4096,(&(*pages.add(index)).bytes)[offset..offset+256].as_ptr().cast(),256)})?;
                     let mut merged=[0u8;1024];status(unsafe{aluminos_ext4_recovery_update(dirty.as_ptr().cast(),(&(*pages).bytes)[1024..2048].as_ptr().cast(),self.capacity,merged.as_mut_ptr().cast())})?;
                     self.blocks[0].bytes[1024..2048].copy_from_slice(&merged);self.stage=10;return Ok(None)
+                }
+                if let Some((journal,orphan))=&self.journal{
+                    let mut dirty=[0u8;1024];status(unsafe{aluminos_ext4_recovery_update(journal.superblock.as_ptr().cast(),(&(*pages).bytes)[1024..2048].as_ptr().cast(),self.capacity,dirty.as_mut_ptr().cast())})?;
+                    let shrink=if *orphan{aluminos_ext4_orphan_shrink}else{aluminos_ext4_inode_shrink};
+                    let superblock=if *orphan{dirty.as_ptr()}else{self.blocks[0].bytes[1024..2048].as_ptr()};
+                    status(unsafe{shrink(superblock.cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(index)).bytes)[offset..offset+256].as_mut_ptr().cast(),256,self.inode.root.as_ptr().cast(),self.size,self.released,self.sec,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                    self.blocks[0].bytes[1024..2048].copy_from_slice(&dirty);
+                    let (journal,_)=self.journal.take().ok_or(Error::State)?;let device=self.device.take().ok_or(Error::State)?;
+                    self.commit=Some(journal.bind(device).commit(&self.blocks,self.sec,self.ns)?);self.blocks=Vec::new();self.free=Vec::new();self.stage=9;return Ok(None)
                 }
                 status(unsafe{aluminos_ext4_inode_shrink((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(index)).bytes)[offset..offset+256].as_mut_ptr().cast(),256,self.inode.root.as_ptr().cast(),self.size,self.released,self.sec,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
                 if let Some((di,bi,descriptor_offset))=release {

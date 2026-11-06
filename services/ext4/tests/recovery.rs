@@ -1806,7 +1806,7 @@ fn orphan_session_rejects_unsupported_mutations_without_losing_live_handles(){
     session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
     session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
     let writes=state.borrow().writes;
-    assert_eq!(session.append(file,b"x",123456790,0),Err(Error::Unsupported));assert_eq!(session.truncate(file,0,123456790,0),Err(Error::Unsupported));
+    assert_eq!(session.append(file,b"x",123456790,0),Err(Error::Unsupported));assert_eq!(session.truncate(file,1_000_000,123456790,0),Err(Error::Unsupported));
     assert_eq!(session.open_inode(12),Err(Error::NotFound));assert_eq!(session.unlink(root,"leaf-full",123456790,0),Err(Error::Unsupported));assert_eq!(state.borrow().writes,writes);
     session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==b"RRRR"));
     session.fdatasync(file).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Synced(id) if id==file));
@@ -1898,4 +1898,40 @@ fn failed_live_write_never_returns_written_or_a_reusable_session(){
         for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed live write acknowledged")}}assert!(failed);assert!(session.release().is_err());
         drop(clear_orphans(fresh_stable(state.borrow().stable.clone())));
     }
+}
+#[test]
+fn live_truncate_updates_aliases_and_neighbor_allocations_then_closes_cleanly(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let expected=read_named(fresh_stable(state.borrow().stable.clone()),"/lost+found/nested");
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_inode(12).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("alias")};session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));session.open_path("/lost+found/nested").unwrap();let SessionEvent::Opened(neighbor)=session_event(&mut session)else{panic!("neighbor")};
+    for (id,size) in [(file,8192+137),(neighbor,8192+77),(alias,1)] {
+        session.truncate(id,size,123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{file:f,size:s} if f==id&&s==size));
+        if id!=neighbor{assert_eq!(session.len(file),Ok(size));assert_eq!(session.len(alias),Ok(size));}
+    }
+    session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"R"));
+    session.overwrite_at(alias,0,b"x",123456791,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:1,..}));
+    session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"x"));
+    session.close(file).unwrap();session.close(alias).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==alias));
+    session.read_at(neighbor,0,65536).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==expected[..8192+77]));
+    session.close(neighbor).unwrap();session.close(root).unwrap();assert!(session.release().is_ok());
+    let path=save_image(&state.borrow(),"live-truncate");let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+}
+#[test]
+fn live_truncate_restarts_without_losing_confirmed_neighbor_size(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let expected=read_named(fresh_stable(state.borrow().stable.clone()),"/lost+found/nested");
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));session.open_path("/lost+found/nested").unwrap();let SessionEvent::Opened(neighbor)=session_event(&mut session)else{panic!("neighbor")};
+    session.truncate(neighbor,4096,123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{..}));
+    session.truncate(file,0,123456791,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{..}));let stable=state.borrow().stable.clone();drop(session);
+    assert_eq!(read_named(clear_orphans(fresh_stable(stable)),"/lost+found/nested"),expected[..4096]);
+}
+#[test]
+fn live_truncate_io_failure_never_acknowledges_and_can_recover(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));state.borrow_mut().fail_flush=true;
+    session.truncate(file,1,123456790,0).unwrap();let mut failed=false;for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed truncate acknowledged")}}assert!(failed);assert!(session.release().is_err());drop(clear_orphans(fresh_stable(state.borrow().stable.clone())));
 }

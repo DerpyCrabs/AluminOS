@@ -35,7 +35,7 @@ pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:
 /// operation owns the device at a time; Written is published only after commit,
 /// checkpoint barriers and checksum-validated inode refresh. Retained unlink
 /// keeps the volume dirty until the last descriptor closes. While an orphan
-/// is live, reads, opens, in-place writes, sync and close remain available;
+/// is live, reads, opens, in-place writes, shrink, sync and close remain available;
 /// allocating and namespace mutations still return Unsupported.
 /// This conservative write policy is synchronous, not a writeback cache.
 pub struct WriteSession<D:BlockDevice> {session:ReadSession<D>}
@@ -53,7 +53,6 @@ impl<D:BlockDevice> WriteSession<D> {
     }
     pub fn truncate(&mut self,id:FileId,size:u64,seconds:u64,ns:u32)->Result<(),Error> {
         let s=&mut self.session;
-        if s.journal.is_some(){return Err(Error::Unsupported)}
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
         if s.kind(id)?!=FileKind::Regular||size>s.len(id)?||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
         let index=s.index(id)?;let file=s.files[index].file.as_ref().ok_or(Error::State)?;
@@ -61,7 +60,9 @@ impl<D:BlockDevice> WriteSession<D> {
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else{unreachable!()};
         let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
         s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});
-        s.state=State::Truncating(resume(device,ranges,file).truncate(size,seconds,ns)?,number,size,id);Ok(())
+        let op=resume(device,ranges,file).truncate(size,seconds,ns)?;
+        let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphan.is_some_and(|(n,_,_)|n==number))}else{op};
+        s.state=State::Truncating(op,number,size,id);Ok(())
     }
     pub fn overwrite_at(&mut self,id:FileId,offset:u64,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         self.mutate(id,Some(offset),input,seconds,ns)
@@ -287,7 +288,7 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Truncating(mut op,number,size,id)=>match op.poll() {
                 Ok(None)=>{self.state=State::Truncating(op,number,size,id);Ok(None)},
                 Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet{numbers:[number,0,0],next:0,event:SessionEvent::Truncated{file:id,size}});Ok(None)},
-                Err(error)=>{if let Ok((device,ranges))=op.into_unmodified(){self.state=State::Idle(device,ranges);}Err(error)},
+                Err(error)=>{let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}Err(error)},
             },
             State::Appending(mut op,number,bytes,id)=>match op.poll() {
                 Ok(None)=>{self.state=State::Appending(op,number,bytes,id);Ok(None)},

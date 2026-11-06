@@ -4,7 +4,7 @@ use aluminos_block::{BlockDevice,Completion};
 use core::ffi::{c_int,c_void};
 use crate::{Error,status};
 unsafe extern "C" {
-    fn aluminos_ext4_orphan_view(s:*const c_void,len:usize,capacity:u64,number:u32,raw:*const c_void,length:usize,out:*mut u64,root:*mut u8)->c_int;
+    fn aluminos_ext4_orphan_view(s:*const c_void,len:usize,capacity:u64,number:u32,raw:*const c_void,length:usize,out:*mut u64,root:*mut c_void)->c_int;
     fn aluminos_ext4_inode_tree(s:*const c_void,len:usize,capacity:u64,number:u32,raw:*const c_void,length:usize,out:*mut u32,root:*mut u8)->c_int;
     fn aluminos_ext4_inode_location(s:*const c_void,len:usize,capacity:u64,number:u32,out:*mut u64)->c_int;
     fn aluminos_ext4_inode_group(s:*const c_void,len:usize,capacity:u64,number:u32,descriptor:*const c_void,out:*mut u64)->c_int;
@@ -86,7 +86,7 @@ impl<D:BlockDevice> ReadInode<D> {
                 let raw=&data[offset..offset+256];let mut out=[0;2];
                 if let Some((actual,true))=&self.owned{
                     let mut values=[0u64;5];let mut root=[0u8;60];
-                    status(unsafe{aluminos_ext4_orphan_view(actual.as_ptr().cast(),actual.len(),self.capacity,self.number,raw.as_ptr().cast(),raw.len(),values.as_mut_ptr(),root.as_mut_ptr())})?;
+                    status(unsafe{aluminos_ext4_orphan_view(actual.as_ptr().cast(),actual.len(),self.capacity,self.number,raw.as_ptr().cast(),raw.len(),values.as_mut_ptr(),root.as_mut_ptr().cast())})?;
                     return Ok(Some(Inode{number:self.number,mode:values[0] as u16,size:values[1],flags:values[2] as u32,seed:values[3] as u32,root,disk_block:self.inode_block,disk_offset:offset,raw:raw.try_into().unwrap()}));
                 }
                 status(unsafe {aluminos_ext4_inode_view(self.superblock.as_ptr().cast(),1024,self.capacity,self.number,raw.as_ptr().cast(),raw.len(),out.as_mut_ptr())})?;
