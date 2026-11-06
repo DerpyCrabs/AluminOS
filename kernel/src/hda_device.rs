@@ -1,0 +1,88 @@
+//! Native HDA command transport. PCI/DMA authority remains in retained owners.
+use aluminos_acpi::host::Host;
+use aluminos_hda::{Command,controller::{Controller,Fault,Transport,Width}};
+type Buffer=crate::dma::DeviceBuffer<'static,'static,'static,'static>;
+struct Native {
+    host:&'static crate::acpi_host::BootstrapHost,
+    bar:crate::pci_device::Bar<'static>,
+    domain:&'static crate::dma::Domain<'static,'static>,
+    corb:Buffer,rirb:Buffer,
+    enabled:bool,
+}
+impl Transport for Native {
+    fn read(&mut self,r:u16,w:Width)->Result<u32,Fault>{
+        match w {Width::U8=>self.bar.read8(r as usize).map(u32::from),
+            Width::U16=>self.bar.read16(r as usize).map(u32::from),Width::U32=>self.bar.read32(r as usize)}.map_err(|_|Fault::Io)
+    }
+    fn write(&mut self,r:u16,w:Width,v:u32)->Result<(),Fault>{
+        // Controller has completed CRST and programmed fresh ring addresses.
+        // Never enable bus mastering while firmware stream addresses are live.
+        if r==0x5c && v&2!=0 && !self.enabled {
+            self.domain.enable_bus_master().map_err(|_|Fault::Io)?;self.enabled=true;
+        }
+        match w {Width::U8=>self.bar.write8(r as usize,v.try_into().map_err(|_|Fault::Io)?),
+            Width::U16=>self.bar.write16(r as usize,v.try_into().map_err(|_|Fault::Io)?),
+            Width::U32=>self.bar.write32(r as usize,v)}.map_err(|_|Fault::Io)
+    }
+    // NVIDIA HDA resets CORBRP and clears its reset bit in hardware.
+    fn corb_reset_self_clears(&self)->bool {true}
+    fn corb_address(&self)->u64{self.corb.address().get()}
+    fn rirb_address(&self)->u64{self.rirb.address().get()}
+    fn write_command(&mut self,index:u16,word:u32)->Result<(),Fault>{
+        if index>=256{return Err(Fault::Address);}
+        // SAFETY: Commands grants this unconsumed CORB slot exclusively. Hardware
+        // cannot read it until the complete word is published through CORBWP.
+        unsafe {
+            self.corb.write_u16(index as usize*4,word as u16).map_err(|_|Fault::Io)?;
+            self.corb.write_u16(index as usize*4+2,(word>>16) as u16).map_err(|_|Fault::Io)
+        }
+    }
+    fn read_response(&mut self,index:u16)->Result<(u32,u32),Fault>{
+        if index>=256{return Err(Fault::Address);}
+        // SAFETY: controller observed RIRBWP and acquired before this completed
+        // slot. Single-flight commands and disabled unsolicited traffic prevent lap.
+        let word=unsafe{self.rirb.read_u64(index as usize*8)}.map_err(|_|Fault::Io)?;
+        Ok((word as u32,(word>>32) as u32))
+    }
+    fn publish(&mut self){self.corb.before_doorbell();}
+    fn acquire(&mut self){crate::arch::dma::acquire();}
+    fn now_ns(&self)->u64{self.host.now_ns()}
+    fn wait(&mut self){self.host.stall_us(10);}
+}
+
+pub(crate) fn probe(gpu:&crate::pci_device::Device<'static>,
+    inventory:&crate::pci_guest::Inventory<'static>,host:&'static crate::acpi_host::BootstrapHost,
+    interpreter:&'static aluminos_acpi::pci::Interpreter<'static>,frames:&'static crate::frame_owner::Frames,
+    proof:&crate::boot_launch::VerifiedNvidiaDma,stage:&mut crate::pci_device::ClaimStage)->Result<[u32;15],Fault>{
+    let device=crate::pci_device::claim_nvidia_audio(gpu,inventory,stage).map_err(|_|Fault::Io)?;
+    let device=alloc::boxed::Box::leak(alloc::boxed::Box::new(device));
+    device.enable_memory().map_err(|_|Fault::Io)?;
+    let mut bar=device.bar(0).map_err(|_|Fault::Io)?;
+    let mask=if bar.read16(0).map_err(|_|Fault::Io)?&1!=0{(1u64<<40)-1}else{u32::MAX as u64};
+    let platform=crate::board::dma::Platform::from_vfio_contract(interpreter,proof).map_err(|_|Fault::Io)?;
+    let domain=crate::dma::Domain::admit(device,platform).map_err(|_|Fault::Io)?;
+    let domain=alloc::boxed::Box::leak(alloc::boxed::Box::new(domain));
+    let allocate=||->Result<Buffer,Fault>{
+        let pages=frames.allocate(1,1).map_err(|_|Fault::Io)?;
+        let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,mask).map_err(|_|Fault::Address)?;
+        cpu.as_bytes_mut().fill(0);Ok(cpu.publish())
+    };
+    let io=Native{host,bar,domain,corb:allocate()?,rirb:allocate()?,enabled:false};
+    let mut controller=match Controller::start(io){Ok(c)=>c,Err((c,e))=>{let _=c.stop();return Err(e);}};
+    let mut vendors=[0;15];
+    let result=(||{
+        if controller.codecs()==0{return Err(Fault::Unsupported);}
+        for codec in 0..15 {
+            if controller.codecs()&(1<<codec)==0{continue;}
+            let vendor=controller.execute(Command::parameter(codec,0,0)?)?;
+            if vendor==0 || vendor==u32::MAX{return Err(Fault::Io);}
+            vendors[codec as usize]=vendor;
+        }
+        Ok(vendors)
+    })();
+    let io=match controller.stop(){Ok(io)=>io,Err((_,e))=>return Err(e)};
+    // SAFETY: successful stop proved both DMA engines stopped; CRST cleared all
+    // firmware PCM streams and this probe never configured or started any stream.
+    unsafe {drop(io.corb.reclaim_quiesced());drop(io.rirb.reclaim_quiesced());}
+    result
+}

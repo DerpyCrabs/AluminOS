@@ -129,3 +129,11 @@ fn nvidia_ui_emulated_dma_excludes_gpu_other_buses_and_unlisted_devices() {
     }}
     for bus in [1,2,255] {assert!(!q35::ui_emulated_endpoint(bus,0x10411af4));}
 }
+
+#[test]
+fn vfio_dma_admits_only_the_pinned_gpu_and_audio_pair() {
+    assert!(q35::vfio_endpoint(0,0,0x253110de));
+    assert!(q35::vfio_endpoint(0,1,0x228e10de));
+    for (device,function,id) in [(0,0,0x228e10de),(0,1,0x253110de),(1,1,0x228e10de),
+        (0,2,0x228e10de),(0,1,0x10591af4)] { assert!(!q35::vfio_endpoint(device,function,id)); }
+}

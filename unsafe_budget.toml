@@ -752,3 +752,5 @@ version = 1
 "tests/desktop-ux/fixtures/deadline/driver.rs" = 0
 
 "arch/x86_64/reserved_mapping.rs" = 6 # Authenticated commit/decommit/retire transactions only.
+
+"kernel/src/hda_device.rs" = 3

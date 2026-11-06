@@ -14,11 +14,15 @@ be assigned to another request. New state requires a completed hardware reset.
 The adapter must service responses before a full ring lap; hardware FIFO-overrun
 status does not prove software kept up with the RIRB. Controller initialization
 disables unsolicited delivery, resets the link, waits for codec enumeration and
-starts the largest supported CORB/RIRB rings. The transport supplies checked
+starts the largest supported CORB/RIRB rings. The authenticated NVIDIA adapter
+selects a self-clearing CORBRP reset; other adapters retain the explicit
+assert/clear handshake. Both paths require the final pointer readback to be zero. The transport supplies checked
 register access, DMA barriers and a monotonic clock. Ownership is returned only
 after both command DMA engines stop; failure or accidental drop quarantines it.
-The native PCI/DMA adapter, widget discovery and playback DMA remain to be
-implemented. No physical controller or audible output is claimed as verified.
+The native adapter claims the GPU’s audio sibling through the retained PCI
+bridge, resets HDA before sizing resources and enables DMA only after installing
+fresh rings. Widget discovery and playback DMA remain to be implemented; command
+transport verification does not establish audible output.
 
 Run `cargo test -p aluminos-hda` on Mind/Spark. Tests cover both verb formats,
 one-request admission, independent unsolicited events, failure isolation and

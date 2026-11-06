@@ -110,6 +110,8 @@ mod dma;
 mod boot_launch;
 #[cfg(feature = "test-nvidia")]
 mod nvidia_probe;
+#[cfg(feature = "test-nvidia")]
+mod hda_device;
 #[cfg(feature="test-nvidia")]
 mod nvidia_falcon;
 #[cfg(feature="test-nvidia")]
@@ -816,6 +818,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             writeln!(console, "AluminOS: NVIDIA CE IRQ source=gsp-table vector={} delivered=1 acknowledged=verified",nvidia.copy_irq).expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA CE bytes=65536 ram-vram-ram=verified fence=a2000001 input=unchanged guard=verified pramin=copy-verified").expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA GSP init-status=0 static-bytes={} hs-executions={} suspend=verified unload=verified", nvidia.gsp.0,nvidia.gsp.1).expect("serial failed");
+            writeln!(console, "AluminOS: HDA codec-vendors={:x?} command-dma=stopped", nvidia.hda_vendors).expect("serial failed");
             writeln!(console, "AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified firmware=booter-upload-verified vbios=fwsec-located fwsec=frts-verified gsp=init-unload-verified").expect("serial failed");
         }
         writeln!(console, "AluminOS: DMA namespace roots={} nodes={} definitions={} coherent={}",

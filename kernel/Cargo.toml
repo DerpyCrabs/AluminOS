@@ -101,6 +101,7 @@ test-memory-execute-data = ["test-memory"]
 test-memory-retired-alias = ["test-memory"]
 
 [dependencies]
+aluminos-hda = { path = "../drivers/hda" }
 aluminos-audio = { path = "../drivers/audio" }
 aluminos-block = { path = "../drivers/block" }
 # ADR0116: shared native ownership registries.

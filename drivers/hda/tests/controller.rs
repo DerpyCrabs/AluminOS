@@ -5,13 +5,13 @@ use std::{cell::{Cell,RefCell},rc::Rc};
 struct Observe { dropped:Cell<bool>, no_reply:Cell<bool>, stuck:Cell<bool>, writes:RefCell<Vec<u16>> }
 struct Io {
     state:Rc<Observe>, registers:[u32;128], corb:[u32;256], rirb:[(u32,u32);256],
-    now:u64, published:bool, acquired:bool, corb_address:u64,
+    self_clearing:bool, now:u64, published:bool, acquired:bool, corb_address:u64,
 }
 impl Io {
     fn new(state:Rc<Observe>)->Self {
         let mut registers=[0;128];registers[0]=1;registers[3]=1;
         registers[0x0e]=5;registers[0x4e]=0x70;registers[0x5e]=0x70;
-        Self{state,registers,corb:[0;256],rirb:[(0,0);256],now:0,published:false,acquired:false,corb_address:0x1000}
+        Self{state,registers,corb:[0;256],rirb:[(0,0);256],self_clearing:false,now:0,published:false,acquired:false,corb_address:0x1000}
     }
 }
 impl Drop for Io {fn drop(&mut self){self.state.dropped.set(true);}}
@@ -22,7 +22,7 @@ impl Transport for Io {
         self.state.writes.borrow_mut().push(r);
         if matches!(r,0x4c|0x5c) && v==0 && self.state.stuck.get(){return Ok(());}
         if matches!(r,0x4d|0x5d) {self.registers[r as usize]&=!v;return Ok(());}
-        self.registers[r as usize]=if r==0x58{0}else{v};
+        self.registers[r as usize]=if r==0x58 || (r==0x4a && self.self_clearing){0}else{v};
         if r==0x48 && self.registers[0x4c]&2!=0 {
             assert!(self.now>=621_000);
             assert!(self.published);self.published=false;
@@ -38,6 +38,7 @@ impl Transport for Io {
         }
         Ok(())
     }
+    fn corb_reset_self_clears(&self)->bool{self.self_clearing}
     fn corb_address(&self)->u64{self.corb_address}
     fn rirb_address(&self)->u64{0x2000}
     fn write_command(&mut self,index:u16,word:u32)->Result<(),Fault>{self.corb[index as usize]=word;self.published=false;Ok(())}
@@ -98,4 +99,13 @@ fn invalid_dma_geometry_is_rejected_before_register_mutation() {
     io.registers[0]=0;io.corb_address=1u64<<32;
     assert!(matches!(Controller::start(io),Err((_,Fault::Address))));
     assert!(state.writes.borrow().is_empty());
+}
+
+#[test]
+fn self_clearing_corb_reset_does_not_require_a_latched_reset_bit() {
+    let state=Rc::new(Observe::default());let mut io=Io::new(state);
+    io.self_clearing=true;
+    let mut c=started(io);
+    assert_eq!(c.execute(Command::parameter(0,0,0).unwrap()),Ok(0x10de009f));
+    assert!(c.stop().is_ok());
 }

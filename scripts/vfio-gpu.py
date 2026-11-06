@@ -597,7 +597,19 @@ def validate_display_windows(lines):
     return len(seen)
 
 
+def validate_hda_commands(serial):
+    rows = [re.fullmatch(r'AluminOS: HDA codec-vendors=\[([0-9a-f, ]+)\] command-dma=stopped', line)
+            for line in serial.splitlines() if line.startswith('AluminOS: HDA ')]
+    if len(rows) != 1 or rows[0] is None:
+        raise RuntimeError('Missing HDA command transport completion')
+    vendors = [int(word.strip(),16) for word in rows[0][1].split(',')]
+    if len(vendors) != 15 or not any(vendors) or any(v and v>>16 != 0x10de for v in vendors):
+        raise RuntimeError('Invalid NVIDIA HDA codec response')
+    return vendors
+
+
 def validate_native_result(code, serial, require_nak=False):
+    validate_hda_commands(serial)
     lines = serial.splitlines()
     nak = 'AluminOS: NVIDIA NAK sm=86 qmd=3 nop=1 stores=2 code-va-bits=39 push=resident split=true ring-wrap=true rebind=allocate-unmap-map grow=verified va-recycle=verified results=verified guards=unchanged compiler=host gpu-executed=true'
     nak_lines = [line for line in lines if line.startswith('AluminOS: NVIDIA NAK ')]
@@ -775,7 +787,13 @@ def native_guest_failure(serial):
 
 def native_vm_status(proc, qmp):
     try:
-        return qmp.call('query-status')
+        status = qmp.call('query-status')
+        if status.get('status') == 'shutdown':
+            # QMP may publish shutdown just before isa-debug-exit reaps.
+            try: proc.wait(timeout=1)
+            except subprocess.TimeoutExpired: return status
+            return None
+        return status
     except (ConnectionError, EOFError) as error:
         # isa-debug-exit can close QMP between poll() and this request. Only a
         # reaped process permits falling through to the ordinary exit/evidence
@@ -1144,7 +1162,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         (directory/'dma-host.json').write_text(json.dumps(dma_environment(), indent=2))
         args[args.index('-smp') + 1] = '1'
         args[args.index('-cpu') + 1] = 'host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce'
-        args += ['-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-no-reboot', '-no-shutdown']
+        # Native probes require the real isa-debug-exit process status.
+        # -no-shutdown keeps recent QEMU alive after that shutdown request.
+        args += ['-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-no-reboot']
+        if browser: args += ['-no-shutdown']
         frozen = directory/'esp'
         shutil.copytree(esp, frozen)
         manifest = validate_native_esp(frozen, Path(__file__).resolve().parents[1], browser, mesa)

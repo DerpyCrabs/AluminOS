@@ -208,6 +208,7 @@ mod host_policy;
 fn pci_device_claim_blocks_ecam_bar_and_unknown_extents_on_failure() {
     use host_policy::{DeviceBar, FunctionClaim, Span};
     let mut claim = FunctionClaim {
+        parent: None,
         config: Span::new(0x100000, 4096).unwrap(),
         lease: core::num::NonZeroUsize::new(1).unwrap(),
         bars: [None; 6],
@@ -352,6 +353,7 @@ fn pci_device_live_a_revoked_when_b_decode_cleanup_is_unverified() {
     }
     for fault in 0..=3 {
         let mut a=FunctionClaim {
+        parent: None,
             config:Span::new(0x100000,4096).unwrap(),
             lease:core::num::NonZeroUsize::new(1).unwrap(),
             bars:[None;6], quarantine_windows:[None;16],healthy:true,runtime_transferred:false, memory_enabled:false,borrowed_bars:0,
@@ -398,6 +400,7 @@ fn transferred_claim_keeps_bar_reservations_and_alias_exclusion() {
     use host_policy::{DeviceBar, FunctionClaim, Span};
     let extent = Span::new(0x80000000, 4096).unwrap();
     let mut claim = FunctionClaim {
+        parent: None,
         config: Span::new(0x100000, 4096).unwrap(),
         lease: core::num::NonZeroUsize::new(1).unwrap(),
         bars: [Some(DeviceBar { physical: extent, lease: None }), None, None, None, None, None],
@@ -418,6 +421,7 @@ fn bar_access_requires_verified_decode_and_live_exclusive_claim() {
     use host_policy::{DeviceBar, FunctionClaim, Span};
     let span = Span::new(0x10000, 4096).unwrap();
     let mut claim = FunctionClaim {
+        parent: None,
         config: span, lease: core::num::NonZeroUsize::new(1).unwrap(),
         bars: [Some(DeviceBar { physical: span, lease: core::num::NonZeroUsize::new(2) }), None, None, None, None, None],
         quarantine_windows: [None; 16], healthy: true, runtime_transferred: false,
@@ -582,4 +586,57 @@ fn msi_readback_failure_never_reaches_enable() {
     let layout=prepare_msi(&mut c).unwrap();c.ignore_write=true;
     assert!(activate_msi(&mut c,&layout,0xfee00000,0xa0).is_err());
     assert_eq!(c.writes,[(0x44,0xfee00000)]);
+}
+
+#[test]
+fn idle_endpoint_admission_rejects_active_dma_without_mutating_config() {
+    for case in 0..7 {
+        let mut c=MsixConfig::new();
+        c.bytes[4]=2; c.put(0x40,0x10); // PCIe endpoint, no FLR capability.
+        c.put(0x48,0);
+        match case {
+            0=>{},
+            1=>c.bytes[4]=6,
+            2=>c.bytes[0x4a]=0x20,
+            3=>c.bytes[0x41]=0x40,
+            4=>c.bytes[0x40]=5,
+            5=>c.bytes[0x42]=0x40, // root port instead of endpoint
+            6=>{c.bytes[0x41]=0x60;c.put(0x60,0x10);},
+            _=>unreachable!(),
+        }
+        assert_eq!(idle_pcie_function(&mut c).is_ok(),case==0,"case {case}");
+        assert!(c.writes.is_empty());
+    }
+}
+
+#[test]
+fn sibling_bridge_authority_requires_exact_healthy_function_and_retained_parent() {
+    use host_policy::{FunctionClaim,Span};
+    let config=Span::new(0x100000,4096).unwrap();
+    let parent=core::num::NonZeroUsize::new(7).unwrap();
+    let mut claim=FunctionClaim {parent:Some(parent),config,
+        lease:core::num::NonZeroUsize::new(8).unwrap(),bars:[None;6],
+        quarantine_windows:[None;16],healthy:true,runtime_transferred:false,
+        memory_enabled:false,borrowed_bars:0};
+    assert_eq!(claim.retained_parent(config),Ok(parent));
+    assert_eq!(claim.retained_parent(Span::new(0x101000,4096).unwrap()),Err(HostError::Denied));
+    claim.healthy=false;
+    assert_eq!(claim.retained_parent(config),Err(HostError::Denied));
+    claim.healthy=true;claim.parent=None;
+    assert_eq!(claim.retained_parent(config),Err(HostError::Denied));
+}
+
+#[test]
+fn hda_global_reset_requires_readback_and_link_reset_interval() {
+    for ignored in [false,true] {
+        let mut mmio=MsixConfig::new();mmio.put(0,1<<24);mmio.put(8,0x101);
+        mmio.ignore_write=ignored;
+        let mut ns=0;
+        let result=reset_hda(&mut mmio,||{ns+=10_000;Ok(ns)});
+        assert_eq!(result,if ignored{Err(HostError::Timeout)}else{Ok(())});
+        assert_eq!(mmio.writes,[(8,0)]);assert!(ns>=100_000);
+    }
+    let mut mmio=MsixConfig::new();
+    assert_eq!(reset_hda(&mut mmio,||Ok(0)),Err(HostError::Unsupported));
+    assert!(mmio.writes.is_empty());
 }

@@ -147,6 +147,7 @@ dependencies = [
  "aluminos-executor",
  "aluminos-filesystem",
  "aluminos-font",
+ "aluminos-hda",
  "aluminos-http",
  "aluminos-input",
  "aluminos-interaction",

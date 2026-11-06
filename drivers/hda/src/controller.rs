@@ -16,6 +16,8 @@ pub enum Width { U8, U16, U32 }
 pub trait Transport {
     fn read(&mut self, register:u16, width:Width)->Result<u32,Fault>;
     fn write(&mut self, register:u16, width:Width, value:u32)->Result<(),Fault>;
+    /// Hardware property supplied by the authenticated adapter, not detected by timeout.
+    fn corb_reset_self_clears(&self)->bool {false}
     fn corb_address(&self)->u64;
     fn rirb_address(&self)->u64;
     fn write_command(&mut self, index:u16, word:u32)->Result<(),Fault>;
@@ -91,8 +93,10 @@ impl<T:Transport> Controller<T> {
         self.write(0x54,Width::U32,(rirb>>32) as u32)?;
         self.write(0x48,Width::U16,0)?;
         self.write(0x4a,Width::U16,0x8000)?;
-        self.wait_bits(0x4a,Width::U16,0x8000,0x8000)?;
-        self.write(0x4a,Width::U16,0)?;
+        if !self.io.corb_reset_self_clears() {
+            self.wait_bits(0x4a,Width::U16,0x8000,0x8000)?;
+            self.write(0x4a,Width::U16,0)?;
+        }
         self.wait_bits(0x4a,Width::U16,0xffff,0)?;
         self.write(0x58,Width::U16,0x8000)?;
         self.wait_bits(0x58,Width::U16,0xff,0)?;

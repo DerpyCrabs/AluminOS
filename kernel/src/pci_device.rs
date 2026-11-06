@@ -285,6 +285,48 @@ fn size_bars_inner(c: &mut impl Configuration, memory_only: bool) -> Result<[Opt
     probe
 }
 
+/// HDA 1.0a global reset: CRST=0 stops all streams and command DMA.
+/// Only mandatory registers in the first 16 bytes of an authenticated HDA BAR
+/// are touched. The caller retains the entire unresolved resource reservation.
+pub(crate) fn reset_hda(mmio:&mut impl Configuration, mut now:impl FnMut()->Result<u64>)->Result<()> {
+    if mmio.read(0,false)?>>24 != 1 {return Err(HostError::Unsupported);}
+    let control=mmio.read(8,false)?;
+    mmio.write(8,false,control&!0x101)?;
+    let start=now()?;
+    let mut previous=start;
+    for _ in 0..20_000_000 {
+        let current=now()?;
+        if current<previous{return Err(HostError::Internal);}
+        previous=current;
+        if mmio.read(8,false)?&1==0 && current-start>=100_000 {return Ok(());}
+        if current-start>=100_000_000{return Err(HostError::Timeout);}
+        core::hint::spin_loop();
+    }
+    Err(HostError::Timeout)
+}
+
+/// Firmware-idle endpoint admission for devices whose functional reset is MMIO.
+/// Never clears BME to manufacture an idle proof. Reset engines before enabling DMA.
+pub(crate) fn idle_pcie_function(c: &mut impl Configuration) -> Result<()> {
+    if c.read(4,true)? & 4 != 0 || c.read(6,true)? & 0x10 == 0 { return Err(HostError::Denied); }
+    let mut next = usize::from(c.read8(0x34)?);
+    let mut seen = [false;256];
+    let mut endpoint = false;
+    while next != 0 {
+        if !(0x40..=0xfc).contains(&next) || next%4 != 0 || seen[next] { return Err(HostError::Invalid); }
+        seen[next] = true;
+        let header = c.read(next,false)?;
+        if header & 255 == 0x10 {
+            if endpoint || next > 0xf4 || (header>>20)&15 > 1 { return Err(HostError::Unsupported); }
+            if c.read(next+10,true)? & 0x20 != 0 { return Err(HostError::Denied); }
+            endpoint = true;
+        }
+        next = ((header>>8)&255) as usize;
+    }
+    if !endpoint { return Err(HostError::Unsupported); }
+    Ok(())
+}
+
 /// PCIe Base Specification 2.1, section 6.6.2. Native implementation, not a
 /// Linux reset helper port. Requires an exclusively owned function and clock.
 /// Success proves function reset, not readiness of GPU firmware or engines.
@@ -423,7 +465,7 @@ pub use native::{Bar, Device, claim, claim_diagnosed};
 #[cfg(not(test))]
 pub(crate) use native::claim_handoff;
 #[cfg(all(not(test),feature="test-nvidia"))]
-pub(crate) use native::claim_nvidia;
+pub(crate) use native::{claim_nvidia, claim_nvidia_audio};
 #[cfg(not(test))]
 mod native {
     use super::*;
@@ -456,6 +498,17 @@ mod native {
             && f.address.function() == 0 && f.address.segment == 0).ok_or(HostError::Denied)?;
         let id = host.claim_nvidia_function(root, &n.gpu, parent, proof, stage)?;
         Ok(Device { host, id, root: *root, address: n.gpu.address, _cpu: PhantomData })
+    }
+    #[cfg(feature="test-nvidia")]
+    pub fn claim_nvidia_audio<'h>(gpu: &Device<'h>, inventory: &Inventory<'h>,
+        stage: &mut ClaimStage) -> Result<Device<'h>> {
+        if !inventory.belongs_to(gpu.host) { return Err(HostError::Denied); }
+        let n = crate::nvidia_probe::discover(inventory.functions()).map_err(|_|HostError::Denied)?;
+        if gpu.address != n.gpu.address { return Err(HostError::Denied); }
+        let parent = inventory.functions().iter().find(|f| f.address.bus == 0 && f.address.device() == 2
+            && f.address.function() == 0 && f.address.segment == 0).ok_or(HostError::Denied)?;
+        let id = gpu.host.claim_nvidia_audio(&gpu.root, &n.audio, parent, &gpu.id, stage)?;
+        Ok(Device { host: gpu.host, id, root: gpu.root, address: n.audio.address, _cpu: PhantomData })
     }
     /// Same claim transaction, with its last attempted stage on error.
     pub fn claim_diagnosed<'h>(

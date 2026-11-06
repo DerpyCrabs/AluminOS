@@ -621,8 +621,24 @@ class AssignmentTests(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaises(RuntimeError):
                 v.validate_dma_environment(dict(good, **{key: value}))
 
+    def test_hda_completion_requires_unique_real_codec_and_stopped_dma(self):
+        good='AluminOS: HDA codec-vendors=['+', '.join(['10de009f']+['0']*14)+'] command-dma=stopped'
+        self.assertEqual(v.validate_hda_commands(good),[0x10de009f]+[0]*14)
+        for bad in ['',good+'\n'+good,good.replace('10de009f','0'),good.replace('10de009f','ffffffff'),
+                    good.replace('10de009f','80860000'),good.replace('stopped','running'),good.replace(', 0','',1)]:
+            with self.subTest(bad=bad),self.assertRaises(RuntimeError):v.validate_hda_commands(bad)
+
+    def test_shutdown_status_requires_reaped_process_before_exit_validation(self):
+        proc=Mock();proc.wait.return_value=33
+        qmp=Mock();qmp.call.return_value={'status':'shutdown','running':False}
+        self.assertIsNone(v.native_vm_status(proc,qmp))
+        proc.wait.assert_called_once_with(timeout=1)
+        proc.wait.side_effect=subprocess.TimeoutExpired('qemu',1)
+        self.assertEqual(v.native_vm_status(proc,qmp),{'status':'shutdown','running':False})
+
     def test_native_result_requires_guest_inventory_and_normal_exit(self):
-        lines = ['AluminOS: LAUNCH contract=verified',
+        lines = ['AluminOS: HDA codec-vendors=['+', '.join(['10de009f']+['0']*14)+'] command-dma=stopped',
+                 'AluminOS: LAUNCH contract=verified',
                 'AluminOS: NVIDIA GSP init-status=0 static-bytes=896 hs-executions=1 suspend=verified unload=verified',
                  'AluminOS: NVIDIA inventory=verified reset=flr mmio=ga106 windows=verified native-dma=falcon-256b-verified firmware=booter-upload-verified vbios=fwsec-located fwsec=frts-verified gsp=init-unload-verified',
                  'AluminOS: NVIDIA CE bytes=65536 ram-vram-ram=verified fence=a2000001 input=unchanged guard=verified pramin=copy-verified',

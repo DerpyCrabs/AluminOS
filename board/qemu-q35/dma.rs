@@ -93,8 +93,8 @@ mod native {
                 let id=device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Platform)?;
                 if !super::ui_emulated_endpoint(address.bus,id) {return Err(Error::Platform);}
             }
-            if self.vfio_a2000 && (address.device()!=0 || address.function()!=0
-                || device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Device)?!=0x253110de) {
+            if self.vfio_a2000 && !super::vfio_endpoint(address.device(),address.function(),
+                device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Device)?) {
                 return Err(Error::Platform);
             }
             Ok(())
@@ -129,4 +129,9 @@ mod native {
 /// proof never grants this authority, and this list never admits the GPU.
 pub(crate) fn ui_emulated_endpoint(bus:u8,id:u32)->bool {
     bus==0 && id&0xffff==0x1af4 && matches!(id>>16,0x1041|0x1052)
+}
+
+/// Both functions are authenticated members of the pinned VFIO group.
+pub(crate) fn vfio_endpoint(device:u8,function:u8,id:u32)->bool {
+    device==0 && matches!((function,id),(0,0x253110de)|(1,0x228e10de))
 }
