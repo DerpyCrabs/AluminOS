@@ -42,7 +42,7 @@ def check(lib,image,crc):
     assert bitmap_change(s,1024,128*1024*1024,0,g,64,b,4096,physical,1,1,valid,None)==0
     assert insert(l,4096,0,1<<32,seed,17,physical,1,0,valid,None)==0
     cases=2
-    for size,allocated,time,ns in [(0,1,200,0),(73728,0,200,0),(73728,65,200,0),(73728,1,1<<31,0),(73728,1,200,1000000000)]:
+    for size,allocated,time,ns in [(0,1,200,0),(73728,65,200,0),(73728,1,1<<31,0),(73728,1,200,1000000000)]:
         before=i.raw
         assert grow(s,1024,128*1024*1024,number,i,256,root,size,allocated,time,ns,valid,None)!=0
         assert i.raw==before;cases+=1

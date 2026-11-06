@@ -617,8 +617,11 @@ fn overwrite_data_and_inode_recover_together_at_each_commit_cut() {
 }
 
 fn patch_inode(state:&Rc<RefCell<State>>,mutate:impl FnOnce(&mut [u8]))->(u64,Vec<u8>) {
+    patch_named_inode(state,"/extent-probe",12,mutate)
+}
+fn patch_named_inode(state:&Rc<RefCell<State>>,name:&str,number:u32,mutate:impl FnOnce(&mut [u8]))->(u64,Vec<u8>) {
     let source=std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap();
-    let query=std::process::Command::new("debugfs").args(["-R","imap /extent-probe"]).arg(&source).output().unwrap();
+    let query=std::process::Command::new("debugfs").args(["-R",&format!("imap {name}")]).arg(&source).output().unwrap();
     assert!(query.status.success());let mapping=String::from_utf8(query.stdout).unwrap();
     let location=mapping.split("located at block ").nth(1).unwrap();
     let block=location.split(',').next().unwrap().parse::<u64>().unwrap();
@@ -629,7 +632,7 @@ fn patch_inode(state:&Rc<RefCell<State>>,mutate:impl FnOnce(&mut [u8]))->(u64,Ve
     let mut uuid=[0;16];image.seek(SeekFrom::Start(1024+104)).unwrap();image.read_exact(&mut uuid).unwrap();
     let raw=&mut page[offset..offset+256];mutate(raw);
     raw[124..126].fill(0);raw[130..132].fill(0);
-    let seed=crc(crc(crc(!0,&uuid),&12u32.to_le_bytes()),&raw[100..104]);
+    let seed=crc(crc(crc(!0,&uuid),&number.to_le_bytes()),&raw[100..104]);
     let checksum=crc(seed,raw);raw[124..126].copy_from_slice(&(checksum as u16).to_le_bytes());raw[130..132].copy_from_slice(&((checksum>>16) as u16).to_le_bytes());
     state.borrow_mut().stable.insert(block*8,page.clone());(block*8,page)
 }
@@ -760,8 +763,9 @@ fn primary_commit_rejects_corrupt_identity_and_neighbor_changes_before_writes() 
     }
 }
 
-fn append_file(disk:Disk,input:&[u8])->Disk {
-    let mut append=open_file(disk).append(input,123456789,123456789).unwrap();
+fn append_file(disk:Disk,input:&[u8])->Disk {append_named(disk,"/extent-probe",input)}
+fn append_named(disk:Disk,name:&str,input:&[u8])->Disk {
+    let mut append=open_named(disk,name).append(input,123456789,123456789).unwrap();
     for _ in 0..10000 {if let Some(done)=append.poll().unwrap(){return checkpoint(done);}}
     panic!("append timeout")
 }
@@ -848,10 +852,9 @@ fn append_crash_recovery_keeps_size_bitmap_counters_and_data_in_one_transaction(
     assert!(acknowledged>0);
 }
 #[test]
-fn append_refuses_busy_unaligned_oversized_and_read_failures_without_writes() {
-    for mode in 0..5 {
+fn append_refuses_busy_oversized_empty_and_read_failures_without_writes() {
+    for mode in [0,2,3,4] {
         let (disk,state)=setup();let disk=clean_disk(disk);
-        if mode==1 {patch_inode(&state,|raw|raw[4..8].copy_from_slice(&69631u32.to_le_bytes()));}
         let mut file=open_file(disk);let before=state.borrow().writes;
         if mode==0{file.read_at(0,1).unwrap();}
         if mode==4{state.borrow_mut().fail_read=true;}
@@ -952,4 +955,70 @@ fn tree_growth_case(name:&str,size:usize,allocated:u32) {
         if ack{assert!(accepted);acknowledged+=1;}
     }
     assert!(acknowledged>0);
+}
+
+#[test]
+fn partial_eof_append_preserves_prefix_and_zeroes_unwritten_tail() {
+    for (old_size,length) in [(69600usize,17usize),(69600,32),(69600,33),(69600,65536),(32737,17),(32737,65536)] {
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        let (name,number)=if old_size==32737{("/root-full",14)}else{("/extent-probe",12)};
+        patch_named_inode(&state,name,number,|raw|raw[4..8].copy_from_slice(&(old_size as u32).to_le_bytes()));
+        let original=read_named(fresh_stable(state.borrow().stable.clone()),name);
+        let free=u32::from_le_bytes(state.borrow().stable[&2][12..16].try_into().unwrap());
+        let input:Vec<u8>=(0..length).map(|i|(i%251) as u8).collect();
+        let disk=append_named(disk,name,&input);let mut expected=original;expected.extend(input);
+        assert_eq!(read_named(disk,name),expected);
+        // The sparse case fills the trailing hole of a full inline root,
+        // which also requires allocating its external extent leaf.
+        let allocated=if old_size==32737{(old_size%4096+length).div_ceil(4096)+1}else{(old_size%4096+length).div_ceil(4096)-1};
+        assert_eq!(u32::from_le_bytes(state.borrow().stable[&2][12..16].try_into().unwrap()),free-allocated as u32);
+        let path=save_image(&state.borrow(),&format!("partial-append-{old_size}-{length}"));
+        let cat=std::process::Command::new("debugfs").args(["-R",&format!("cat {name}")]).arg(&path).output().unwrap();assert_eq!(cat.stdout,expected);
+        let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+        assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+        let last=(expected.len()-1)/4096;
+        let map=std::process::Command::new("debugfs").args(["-R",&format!("bmap {name} {last}")]).arg(&path).output().unwrap();
+        let block=String::from_utf8(map.stdout).unwrap().trim().parse::<u64>().unwrap();
+        let page=block_contents(&state.borrow().stable,block*8);let end=expected.len()%4096;
+        if end!=0{assert!(page[end..].iter().all(|&b|b==0));}
+    }
+}
+
+#[test]
+fn partial_append_is_atomic_through_commit_checkpoint_and_finish() {
+    for length in [17,4096] {
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        patch_inode(&state,|raw|raw[4..8].copy_from_slice(&69600u32.to_le_bytes()));
+        let old=state.borrow().stable.clone();let original=read_contents(fresh_stable(old.clone()));
+        let mut expected=original.clone();expected.extend(vec![b'P';length]);
+        let mut append=open_file(disk).append(&vec![b'P';length],200,0).unwrap();
+        let mut cuts=Vec::new();let mut committed=None;
+        for _ in 0..10000 {
+            let done=append.poll().unwrap();let ack=done.is_some();
+            cuts.push((state.borrow().stable.clone(),ack));
+            let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,ack));
+            if ack{committed=done;break;}
+        }
+        let mut write=committed.unwrap().checkpoint().unwrap();let mut durable=None;
+        for _ in 0..1000 {
+            let done=write.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+            let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+            if done.is_some(){durable=done;break;}
+        }
+        let mut finish=durable.unwrap().finish().unwrap();let mut finished=false;
+        for _ in 0..1000 {
+            let done=finish.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+            let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+            if done.is_some(){finished=true;break;}
+        }
+        assert!(finished);let new=state.borrow().stable.clone();let header=state.borrow().header.unwrap().0*8;
+        let homes:Vec<u64>=new.keys().copied().filter(|s|!(*s>=header&&*s<header+80)&&*s!=2).collect();
+        for (stable,ack) in cuts {
+            let clean=stable[&2][96]&4==0;let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;
+            let disk=if clean{disk}else{clean_disk(disk)};let actual=read_contents(disk);
+            assert!(actual==original||actual==expected);if ack{assert_eq!(actual,expected);}
+            let chosen=if actual==expected{&new}else{&old};
+            for &home in &homes {assert_eq!(block_contents(&reboot.borrow().stable,home),block_contents(chosen,home),"partial append split at {home}");}
+        }
+    }
 }

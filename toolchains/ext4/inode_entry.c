@@ -249,7 +249,7 @@ int aluminos_ext4_inode_grow(const void *super,size_t slen,uint64_t capacity,
                             uint32_t number,void *data,size_t len,const void *root,
                             uint64_t size,uint32_t allocated,uint64_t seconds,uint32_t ns,
                             int (*valid)(void *,uint64_t,uint32_t),void *owner) {
-    if(!data||len!=256||!root||!valid||!allocated||allocated>64)return -EINVAL;
+    if(!data||len!=256||!root||!valid||allocated>64)return -EINVAL;
     union {struct ext4_inode raw;unsigned char bytes[256];} storage;
     __builtin_memcpy(storage.bytes,data,256);
     int error=aluminos_ext4_inode_touch(super,slen,capacity,number,storage.bytes,256,seconds,ns);
