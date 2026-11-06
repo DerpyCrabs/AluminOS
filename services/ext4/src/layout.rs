@@ -41,6 +41,7 @@ impl<D:BlockDevice> InspectLayout<D> {
         if result.is_err() || matches!(result,Ok(Some(_))) {self.terminal=true;}
         result
     }
+    pub(crate) fn into_device(self)->D { self.device }
     fn request_page(&mut self)->Result<(),Error> {
         let block=1+u64::from(self.next)/64;
         if block>=self.blocks {return Err(Error::Corrupt);}

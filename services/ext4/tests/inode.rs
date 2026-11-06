@@ -100,3 +100,39 @@ fn flex_group_layout_includes_sparse_backup_superblocks() {
     assert!(ranges.permits_data(2*32768,1));
     assert!(ranges.permits_data(4*32768,1));
 }
+
+#[test]
+fn sparse_file_bytes_flow_through_native_io_without_repeated_metadata_reads() {
+    use aluminos_ext4::{InspectFile,FileEvent};
+    let (disk,trace)=setup(0);let mut op=InspectFile::start(disk,12).unwrap();
+    let mut bytes=vec![];let mut ended=false;
+    for _ in 0..100 {
+        let polls=trace.borrow().polls;
+        match op.poll().unwrap() {
+            Some(FileEvent::Chunk{offset,bytes:chunk})=>{assert_eq!(offset,bytes.len() as u64);bytes.extend(chunk);},
+            Some(FileEvent::End)=>{ended=true;break;},None=>{},
+        }
+        assert!(trace.borrow().polls<=polls+1);
+    }
+    assert!(ended);assert_eq!(bytes.len(),17*4096);
+    for block in 0..17 {assert_eq!(&bytes[block*4096..(block+1)*4096],&vec![if block%2==0 {65+block as u8} else {0};4096]);}
+    // layout(2), inode(4), one external leaf, nine data blocks; holes perform no I/O.
+    assert_eq!(trace.borrow().requests.len(),16);
+}
+
+#[test]
+fn corrupt_external_extent_never_reaches_data_reads() {
+    use aluminos_ext4::{InspectFile,FileEvent};
+    let (disk,trace)=setup(7);let mut op=InspectFile::start(disk,12).unwrap();
+    for _ in 0..30 {
+        match op.poll() {
+            Ok(None)=>{},Err(Error::Corrupt)=>{
+                assert_eq!(trace.borrow().requests.len(),7);
+                let polls=trace.borrow().polls;
+                assert!(matches!(op.poll(),Err(Error::State)));
+                assert_eq!(trace.borrow().polls,polls);return;
+            },Ok(Some(FileEvent::Chunk{..}))=>panic!("unverified tree exposed bytes"),other=>panic!("{other:?}"),
+        }
+    }
+    panic!("operation did not terminate");
+}

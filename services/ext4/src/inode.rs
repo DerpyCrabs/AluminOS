@@ -4,6 +4,7 @@ use aluminos_block::{BlockDevice,Completion};
 use core::ffi::{c_int,c_void};
 use crate::{Error,status};
 unsafe extern "C" {
+    fn aluminos_ext4_inode_tree(s:*const c_void,len:usize,capacity:u64,number:u32,raw:*const c_void,length:usize,out:*mut u32,root:*mut u8)->c_int;
     fn aluminos_ext4_inode_location(s:*const c_void,len:usize,capacity:u64,number:u32,out:*mut u64)->c_int;
     fn aluminos_ext4_inode_group(s:*const c_void,len:usize,capacity:u64,number:u32,descriptor:*const c_void,out:*mut u64)->c_int;
     fn aluminos_ext4_inode_allocated(s:*const c_void,len:usize,capacity:u64,number:u32,descriptor:*const c_void,bitmap:*const c_void,length:usize)->c_int;
@@ -12,7 +13,7 @@ unsafe extern "C" {
 /// Verified metadata, not yet a mounted-filesystem capability. Its identity
 /// must be attached to a volume owner before exposing it through NativeServices.
 #[derive(Debug)]
-pub struct Inode { pub number:u32, pub mode:u16, pub size:u64 }
+pub struct Inode { pub number:u32, pub mode:u16, pub size:u64, pub(crate) root:[u8;60], pub(crate) seed:u32, pub(crate) flags:u32 }
 #[derive(Clone,Copy)]
 enum Phase { Super, Group, Bitmap, Inode, Terminal }
 pub struct ReadInode<D:BlockDevice> {
@@ -29,6 +30,7 @@ impl<D:BlockDevice> ReadInode<D> {
         device.try_read(2,2).map_err(Error::Io)?;
         Ok(Self {device,capacity,number,phase:Phase::Super,expected:(2,1024),superblock:Vec::new(),descriptor:[0;64],group:0,index:0,inode_block:0})
     }
+    pub(crate) fn into_device(self)->D { self.device }
     fn submit(&mut self,block:u64,phase:Phase)->Result<(),Error> {
         let sector=block.checked_mul(8).ok_or(Error::Corrupt)?;
         if sector.checked_add(8).is_none_or(|end| end>self.capacity/512) {return Err(Error::Corrupt);}
@@ -72,7 +74,9 @@ impl<D:BlockDevice> ReadInode<D> {
                 let offset=(self.index as usize%16)*256;
                 let raw=&data[offset..offset+256];let mut out=[0;2];
                 status(unsafe {aluminos_ext4_inode_view(self.superblock.as_ptr().cast(),1024,self.capacity,self.number,raw.as_ptr().cast(),raw.len(),out.as_mut_ptr())})?;
-                return Ok(Some(Inode {number:self.number,mode:out[0] as u16,size:out[1]}));
+                let mut tree=[0u32;2];let mut root=[0u8;60];
+                status(unsafe {aluminos_ext4_inode_tree(self.superblock.as_ptr().cast(),1024,self.capacity,self.number,raw.as_ptr().cast(),raw.len(),tree.as_mut_ptr(),root.as_mut_ptr())})?;
+                return Ok(Some(Inode {number:self.number,mode:out[0] as u16,size:out[1],root,seed:tree[0],flags:tree[1]}));
             }
             Phase::Terminal=>return Err(Error::State),
         }

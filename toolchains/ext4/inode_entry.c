@@ -146,3 +146,20 @@ int aluminos_ext4_group_zones(const void *super,size_t length,uint64_t capacity,
     __builtin_memcpy(output,zones,sizeof(zones));
     return 0;
 }
+int aluminos_ext4_inode_tree(const void *super,size_t slen,uint64_t capacity,
+                            uint32_t number,const void *raw,size_t length,
+                            uint32_t output[2],unsigned char root[60]) {
+    if (!output || !root) return -EINVAL;
+    uint64_t view[2];
+    int error=aluminos_ext4_inode_view(super,slen,capacity,number,raw,length,view);
+    if (error) return error;
+    struct ext4_super_block es; struct super_block sb; struct ext4_sb_info sbi;
+    uint64_t blocks;
+    error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);
+    if (error) return error;
+    struct ext4_inode inode; __builtin_memcpy(&inode,raw,sizeof(inode));
+    uint32_t seed=ext4_chksum(sbi.s_csum_seed,&number,4);
+    output[0]=ext4_chksum(seed,&inode.i_generation,4);output[1]=inode.i_flags;
+    __builtin_memcpy(root,inode.i_block,60);
+    return 0;
+}
