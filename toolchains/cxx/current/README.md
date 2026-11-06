@@ -22,6 +22,17 @@ are in `xtask/fixtures/native-video-720p60.*`. Regenerate on Mind with
 `python3 tests/desktop-media/prepare_gpu_video.py target/<new-directory> --encoder
 /usr/bin/ffmpeg`; raw source and independent decode remain in ignored output.
 Page publication counts are not proof of distinct physical scanouts or 120 FPS.
+
+The idle GPU VM now reuses each 2 MiB leaf-table path within one bind/unbind or
+release check, while rereading and validating every PTE. Thirteen GPU VM tests
+pass, including region boundaries, stale old mappings and cache lifetime.
+`mind/run.0GLOTzvh` passed two animation/input/shutdown cycles after this change.
+The two 720p120 samples produced 1181/1178 GPU-ready page images and 1176/1104
+observed output retirements. This variability still prevents sustained-120-FPS
+acceptance. Raw timing and input evidence are in that report; the comparison of
+native critical sections is retained at
+`mind:target/ladybird-upgrade/leaf-batch-critical.json` (only intervals >=2 ms are
+logged; these are observed samples, not a controlled standalone benchmark).
 `mind/run.9x9WAfh7` extends this qualification with ordinary Play/Pause/Seek-start
 buttons, replay and resumed playback in two complete host-validated cycles.
 Each decoder closed with 76 native frames, zero CPU uploads, correct final

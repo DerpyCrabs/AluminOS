@@ -100,10 +100,12 @@ impl Context {
         let physical=page.physical;
         page.entry().map_err(|_|HostError::Invalid)?;
         vm::Page {physical:physical.checked_add(bytes-4096).ok_or(HostError::Invalid)?,..page}.entry().map_err(|_|HostError::Invalid)?;
+        if self.reserved.iter().any(|r|range.start<r.va+r.bytes && r.va<range.end) {return Err(HostError::Denied.into());}
+        let root=self.root();let mut idle=IdleTables(self);
+        let mut batch=vm::LeafBatch::new(&mut idle,root).map_err(|_|HostError::Invalid)?;
         for va in (range.start..range.end).step_by(4096) {
             let page=vm::Page {physical:physical+va-range.start,..page};
-            // SAFETY: caller supplies the common idle and retained-buffer proof.
-            unsafe {self.update_leaf(va,if bind {None}else{Some(page)},if bind {Some(page)}else{None})?;}
+            batch.replace(va,if bind {None}else{Some(page)},if bind {Some(page)}else{None}).map_err(|_|HostError::Denied)?;
         }
         Ok(())
     }
@@ -112,11 +114,9 @@ impl Context {
     pub(super) unsafe fn release_va(&mut self,lease:&crate::nvidia_gpu_va::Lease)->Result<(),Error> {
         let range=self.addresses.subrange(lease,0,lease.bytes()).map_err(|_|HostError::Denied)?;
         let root=self.root();let mut idle=IdleTables(self);
-        use vm::Tables;
+        let mut batch=vm::LeafBatch::new(&mut idle,root).map_err(|_|HostError::Invalid)?;
         for va in (range.start..range.end).step_by(4096) {
-            if let Some(at)=vm::lookup_leaf(&mut idle,root,va).map_err(|_|HostError::Invalid)? {
-                if idle.read(at).map_err(|_|HostError::Invalid)?!=0 {return Err(HostError::Denied.into());}
-            }
+            if !batch.is_unmapped(va).map_err(|_|HostError::Invalid)? {return Err(HostError::Denied.into());}
         }
         self.addresses.release(lease).map_err(|_|HostError::Denied.into())
     }

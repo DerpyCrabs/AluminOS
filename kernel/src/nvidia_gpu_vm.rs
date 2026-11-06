@@ -182,6 +182,44 @@ pub trait Tables {
     fn allocate(&mut self)->Result<u64,Error>;
 }
 
+/// A short-lived walk over an idle VM. Directory pages are never reclaimed
+/// during this borrow, and only leaf entries can be changed through the batch.
+/// Cache the owned 2 MiB leaf-table path, never the leaf contents themselves.
+pub struct LeafBatch<'a,T:Tables> {
+    tables:&'a mut T,
+    root:u64,
+    cached:Option<(u64,u64)>,
+}
+impl<'a,T:Tables> LeafBatch<'a,T> {
+    pub fn new(tables:&'a mut T,root:u64)->Result<Self,Error> {
+        if root==0 || root&4095!=0 || root>=1<<40 {return Err(Error::Address);}
+        Ok(Self {tables,root,cached:None})
+    }
+    fn entry(&mut self,va:u64,create:bool)->Result<Option<(u64,u64)>,Error> {
+        if va<VA_BASE || va>=VA_LIMIT || va&4095!=0 {return Err(Error::Address);}
+        let region=va>>21;let offset=((va>>12)&511)*8;
+        let address=if let Some((_,base))=self.cached.filter(|(cached,_)|*cached==region) {
+            base+offset
+        }else {
+            let Some(address)=walk_leaf(self.tables,self.root,va,create)? else {return Ok(None)};
+            self.cached=Some((region,address-offset));
+            address
+        };
+        // Still validate ownership and read the current complete PTE on every
+        // access, including a second mutation of the same VA within this batch.
+        Ok(Some((address,self.tables.read(address)?)))
+    }
+    pub fn replace(&mut self,va:u64,old:Option<Page>,new:Option<Page>)->Result<(),Error> {
+        leaf_transition(old.map_or(Ok(0),Page::entry)?,old,new)?;
+        let (address,observed)=self.entry(va,old.is_none() && new.is_some())?.ok_or(Error::Address)?;
+        let value=leaf_transition(observed,old,new)?;
+        self.tables.write(address,value)
+    }
+    pub fn is_unmapped(&mut self,va:u64)->Result<bool,Error> {
+        Ok(self.entry(va,false)?.is_none_or(|(_,value)|value==0))
+    }
+}
+
 /// Grow a small-page path in an idle VM. On failure, the caller must keep the
 /// queue stopped: already published empty directories remain owned, not freed.
 /// This deliberately does not reclaim directories when a leaf is unmapped.

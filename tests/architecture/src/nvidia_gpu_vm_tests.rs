@@ -279,3 +279,55 @@ fn image_leaf_matches_nvidia_ver2_wire_fields() {
     assert_eq!(vm::Page {physical:0x12345000,aperture:Aperture::CoherentRam,kind:6}.entry(),
         Ok(0x0600_0000_0123_450d));
 }
+
+#[test]
+fn leaf_batch_reuses_paths_but_checks_every_mapping_and_region_boundary() {
+    struct Model {pages:std::collections::BTreeMap<u64,[u64;512]>,reads:std::cell::Cell<usize>,next:u64}
+    impl vm::Tables for Model {
+        fn read(&self,a:u64)->Result<u64,vm::Error> {
+            self.reads.set(self.reads.get()+1);
+            self.pages.get(&(a&!4095)).map(|p|p[((a&4095)/8) as usize]).ok_or(vm::Error::Bounds)
+        }
+        fn write(&mut self,a:u64,v:u64)->Result<(),vm::Error> {
+            self.pages.get_mut(&(a&!4095)).ok_or(vm::Error::Bounds)?[((a&4095)/8) as usize]=v;Ok(())
+        }
+        fn allocate(&mut self)->Result<u64,vm::Error> {
+            self.next-=0x3000;self.pages.insert(self.next,[0;512]);Ok(self.next)
+        }
+    }
+    let root=0x1000000;let mut m=Model {pages:[(root,[0;512])].into(),reads:0.into(),next:root};
+    let base=vm::VA_BASE;let page=|i|vm::Page::coherent(0x20000000+i*4096);
+    {
+        let mut batch=vm::LeafBatch::new(&mut m,root).unwrap();
+        // Cross a 2 MiB boundary into a separately allocated leaf table.
+        for i in 0..513 {batch.replace(base+i*4096,None,Some(page(i))).unwrap();}
+        assert_eq!(batch.replace(base+512*4096,None,Some(page(512))),Err(vm::Error::Overlap));
+        assert_eq!(batch.replace(base+512*4096,Some(page(0)),None),Err(vm::Error::Overlap));
+        assert!(!batch.is_unmapped(base+512*4096).unwrap());
+        for bad in [0,base+1,vm::VA_LIMIT,u64::MAX] {assert!(batch.is_unmapped(bad).is_err());}
+        // Failed lookups must not poison a cached, valid region.
+        batch.replace(base+512*4096,Some(page(512)),None).unwrap();
+        assert!(batch.is_unmapped(base+512*4096).unwrap());
+        assert_eq!(batch.replace(base+512*4096,Some(page(512)),None),Err(vm::Error::Overlap));
+    }
+    // One current-PTE read per access, plus five reads per newly walked path;
+    // not four directory reads repeated for all 513 pages.
+    assert!(m.reads.get()<540,"unexpected directory rereads: {}",m.reads.get());
+    let pages=m.pages.len();m.reads.set(0);
+    {
+        let mut batch=vm::LeafBatch::new(&mut m,root).unwrap();
+        assert!(batch.is_unmapped(base+(1<<22)).unwrap());
+        for i in 0..512 {
+            assert!(!batch.is_unmapped(base+i*4096).unwrap());
+            batch.replace(base+i*4096,Some(page(i)),None).unwrap();
+            assert!(batch.is_unmapped(base+i*4096).unwrap());
+        }
+    }
+    assert_eq!(m.pages.len(),pages); // A release check never grows absent paths.
+    assert!(m.reads.get()<1550);
+    // A new batch re-walks the tree: no cache survives a directory mutation.
+    use vm::Tables;
+    m.write(root,(root>>4)|12).unwrap();
+    let mut batch=vm::LeafBatch::new(&mut m,root).unwrap();
+    assert_eq!(batch.is_unmapped(base),Err(vm::Error::Overlap));
+}
