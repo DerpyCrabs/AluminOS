@@ -19,7 +19,7 @@ enum Phase { Super, Group, Bitmap, Inode, Terminal }
 pub struct ReadInode<D:BlockDevice> {
     device:D, capacity:u64, number:u32, phase:Phase,
     expected:(u64,usize), superblock:Vec<u8>, descriptor:[u8;64],
-    group:u32, index:u32, inode_block:u64,
+    group:u32, index:u32, inode_block:u64,recovery:bool,
 }
 impl<D:BlockDevice> ReadInode<D> {
     pub fn start(mut device:D,number:u32)->Result<Self,Error> {
@@ -28,8 +28,9 @@ impl<D:BlockDevice> ReadInode<D> {
         let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
         if capacity<2048 { return Err(Error::Corrupt); }
         device.try_read(2,2).map_err(Error::Io)?;
-        Ok(Self {device,capacity,number,phase:Phase::Super,expected:(2,1024),superblock:Vec::new(),descriptor:[0;64],group:0,index:0,inode_block:0})
+        Ok(Self {device,capacity,number,phase:Phase::Super,expected:(2,1024),superblock:Vec::new(),descriptor:[0;64],group:0,index:0,inode_block:0,recovery:false})
     }
+    pub(crate) fn start_recovery(device:D,number:u32)->Result<Self,Error> {let mut op=Self::start(device,number)?;op.recovery=true;Ok(op)}
     pub(crate) fn into_device(self)->D { self.device }
     fn submit(&mut self,block:u64,phase:Phase)->Result<(),Error> {
         let sector=block.checked_mul(8).ok_or(Error::Corrupt)?;
@@ -45,13 +46,14 @@ impl<D:BlockDevice> ReadInode<D> {
     }
     fn advance(&mut self)->Result<Option<Inode>,Error> {
         let Some(done)=self.device.poll().map_err(Error::Io)? else {return Ok(None);};
-        let Completion::Read {sector,data}=done else {return Err(Error::Corrupt);};
+        let Completion::Read {sector,mut data}=done else {return Err(Error::Corrupt);};
         if (sector,data.len())!=self.expected {return Err(Error::Corrupt);}
         // SAFETY for these calls: all input pointers reference owned buffers
         // alive throughout the call, descriptor and inode slices have exact
         // lengths, output arrays are exclusive; C retains no pointers.
         match self.phase {
             Phase::Super=>{
+                if self.recovery {data=crate::recovery::metadata_view(&data,self.capacity)?;}
                 let mut out=[0;3];
                 status(unsafe {aluminos_ext4_inode_location(data.as_ptr().cast(),data.len(),self.capacity,self.number,out.as_mut_ptr())})?;
                 self.group=u32::try_from(out[0]).map_err(|_|Error::Corrupt)?;

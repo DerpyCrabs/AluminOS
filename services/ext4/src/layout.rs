@@ -33,22 +33,23 @@ impl ReservedRanges {
 /// every group. Larger volumes fail explicitly before allocating unbounded RAM.
 pub struct InspectLayout<D:BlockDevice> {
     device:D,capacity:u64,superblock:Vec<u8>,blocks:u64,groups:u32,next:u32,journal:u32,
-    ranges:Vec<(u64,u64)>,terminal:bool,
+    ranges:Vec<(u64,u64)>,terminal:bool,recovery:bool,original:Vec<u8>,
 }
 impl<D:BlockDevice> InspectLayout<D> {
     pub fn start(mut device:D)->Result<Self,Error> {
         if device.max_transfer_sectors()<8 {return Err(Error::Unsupported);}
         let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
         device.try_read(2,2).map_err(Error::Io)?;
-        Ok(Self{device,capacity,superblock:Vec::new(),blocks:0,groups:0,next:0,journal:0,ranges:Vec::new(),terminal:false})
+        Ok(Self{device,capacity,superblock:Vec::new(),blocks:0,groups:0,next:0,journal:0,ranges:Vec::new(),terminal:false,recovery:false,original:Vec::new()})
     }
+    pub(crate) fn start_recovery(device:D)->Result<Self,Error> {let mut op=Self::start(device)?;op.recovery=true;Ok(op)}
     pub fn poll(&mut self)->Result<Option<ReservedRanges>,Error> {
         if self.terminal {return Err(Error::State);}
         let result=self.advance();
         if result.is_err() || matches!(result,Ok(Some(_))) {self.terminal=true;}
         result
     }
-    pub(crate) fn into_parts(self)->(D,Vec<u8>) { (self.device,self.superblock) }
+    pub(crate) fn into_parts(self)->(D,Vec<u8>) { (self.device,if self.recovery {self.original} else {self.superblock}) }
     fn request_page(&mut self)->Result<(),Error> {
         let block=1+u64::from(self.next)/64;
         if block>=self.blocks {return Err(Error::Corrupt);}
@@ -56,9 +57,10 @@ impl<D:BlockDevice> InspectLayout<D> {
     }
     fn advance(&mut self)->Result<Option<ReservedRanges>,Error> {
         let Some(done)=self.device.poll().map_err(Error::Io)? else {return Ok(None);};
-        let Completion::Read{sector,data}=done else {return Err(Error::Corrupt);};
+        let Completion::Read{sector,mut data}=done else {return Err(Error::Corrupt);};
         if self.superblock.is_empty() {
             if sector!=2 || data.len()!=1024 {return Err(Error::Corrupt);}
+            if self.recovery {self.original=data;data=crate::recovery::metadata_view(&self.original,self.capacity)?;}
             let mut out=[0;3];
             // SAFETY: exact owned input and exclusive fixed output, no retention.
             status(unsafe {aluminos_ext4_layout(data.as_ptr().cast(),1024,self.capacity,out.as_mut_ptr())})?;

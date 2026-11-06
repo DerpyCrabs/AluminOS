@@ -290,3 +290,45 @@ fn canonical_paths_traverse_multiple_directory_blocks_without_readmitting_volume
         assert!(found);assert!(matches!(op.poll(),Err(Error::State)));
     }
 }
+
+fn recovery_setup(corrupt_request:usize)->(Disk,Rc<RefCell<Trace>>) {
+    let (mut disk,trace)=setup(corrupt_request);
+    disk.file=File::open(std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap()).unwrap();(disk,trace)
+}
+#[test]
+fn dirty_journal_capture_preserves_marker_and_batches_native_reads() {
+    use aluminos_ext4::InspectJournal;
+    let (disk,trace)=recovery_setup(0);let mut op=InspectJournal::start(disk).unwrap();
+    let mut captured=None;
+    for _ in 0..10000 {
+        let before=trace.borrow().polls;
+        if let Some(image)=op.poll().unwrap(){captured=Some(image);break;}
+        assert!(trace.borrow().polls<=before+1);
+    }
+    let image=captured.expect("bounded capture completed");
+    let expected=std::fs::read(std::env::var_os("ALUMINOS_EXT4_RECOVERY_JOURNAL").unwrap()).unwrap();
+    assert_eq!(image.bytes(),expected);
+    assert_eq!(image.parameters()[3..6],[1,7,17]);
+    assert_ne!(u32::from_le_bytes(image.original_superblock()[96..100].try_into().unwrap())&4,0);
+    let requests=&trace.borrow().requests;
+    let first=requests[6].0/8;
+    assert!(!image.permits_file_data(first,1));
+    assert!(!image.permits_file_data(first+1,1));
+    assert!(requests[7..].iter().any(|&(_,count)|count==128));
+    assert!(requests.len()<expected.len()/4096/8);
+    assert!(matches!(op.poll(),Err(Error::State)));
+    let (disk,_)=recovery_setup(0);let mut normal=aluminos_ext4::Probe::start(disk).unwrap();
+    assert!(normal.poll().unwrap().is_none());assert!(matches!(normal.poll(),Err(Error::Unsupported)));
+}
+#[test]
+fn recovery_metadata_corruption_stops_before_journal_capture() {
+    use aluminos_ext4::InspectJournal;
+    for bad in 1..=7 {
+        let (disk,trace)=recovery_setup(bad);let mut op=InspectJournal::start(disk).unwrap();let mut failed=false;
+        for _ in 0..100 {
+            match op.poll(){Ok(None)=>{},Err(_)=>{failed=true;break;},Ok(Some(_))=>panic!("corrupt recovery accepted")}
+        }
+        assert!(failed);assert_eq!(trace.borrow().requests.len(),bad);
+        assert!(matches!(op.poll(),Err(Error::State)));
+    }
+}

@@ -65,7 +65,7 @@ impl<D:BlockDevice> InspectFile<D> {
                     let limit=if reserving {inode.size/4096} else {1u64<<32};
                     let root_depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     if root_depth>5 {return Err(Error::Corrupt);}
-                    self.state=State::Reading(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,cache:Vec::new(),reserving,journal_start:None,reserved:Vec::new(),nodes:Vec::new()});Ok(None)
+                    self.state=State::Reading(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,cache:Vec::new(),reserving,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
                 }
             },
             State::Reading(mut reader)=>{
@@ -102,7 +102,7 @@ enum Pending {Node(u64),Data(u64)}
 struct Reading<D:BlockDevice> {
     device:D,inode:Inode,ranges:ReservedRanges,root_depth:u32,depth:u32,parent:u32,logical:u32,
     pending:Option<Pending>,cache:Vec<(u64,Vec<u8>)>,
-    limit:u64,reserving:bool,journal_start:Option<u64>,reserved:Vec<(u64,u64)>,nodes:Vec<u64>,
+    limit:u64,reserving:bool,journal_start:Option<u64>,reserved:Vec<(u64,u64)>,nodes:Vec<u64>,journal_map:Vec<(u64,u64,u64)>,
 }
 impl<D:BlockDevice> Reading<D> {
     fn reserve(&mut self,first:u64,count:u64)->Result<(),Error> {
@@ -166,6 +166,8 @@ impl<D:BlockDevice> Reading<D> {
                     if remaining==0 || remaining>self.inode.size/4096-u64::from(self.logical) {return Err(Error::Corrupt);}
                     if self.logical==0 {self.journal_start=Some(out[0]);}
                     self.reserve(out[0],remaining)?;
+                    self.journal_map.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                    self.journal_map.push((u64::from(self.logical),out[0],remaining));
                     self.logical=self.logical.checked_add(u32::try_from(remaining).map_err(|_|Error::Corrupt)?).ok_or(Error::Corrupt)?;
                     self.depth=self.root_depth;self.parent=0;self.limit=if self.reserving {self.inode.size/4096} else {1u64<<32};return Ok(None);
                 }
@@ -184,6 +186,86 @@ impl<D:BlockDevice> Reading<D> {
                 self.device.try_read(out[0]*8,8).map_err(Error::Io)?;self.pending=Some(Pending::Node(out[0]));Ok(None)
             }
             _=>Err(Error::Corrupt),
+        }
+    }
+}
+
+unsafe extern "C" {
+    fn aluminos_ext4_journal_recovery(superblock:*const c_void,slen:usize,capacity:u64,bytes:*const c_void,length:usize,journal_blocks:u32,output:*mut u64)->c_int;
+}
+/// Owns the original dirty metadata and device. This is not a clean volume or
+/// permission to write replay output; recovery must retain this ownership.
+pub struct JournalImage<D:BlockDevice> {
+    device:D,superblock:Vec<u8>,ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,bytes:Vec<u8>,parameters:[u64;7],inode_blocks:u32,
+}
+impl<D:BlockDevice> JournalImage<D> {
+    pub fn bytes(&self)->&[u8] {&self.bytes}
+    /// filesystem blocks, journal blocks, first, start, sequence, features, seed.
+    pub fn parameters(&self)->[u64;7] {self.parameters}
+    pub fn original_superblock(&self)->&[u8] {&self.superblock}
+    pub fn permits_file_data(&self,block:u64,count:u32)->bool {self.ranges.permits_data(block,count)}
+}
+enum JournalState<D:BlockDevice> {
+    Layout(InspectLayout<D>),Inode(ReadInode<D>,ReservedRanges),Map(Reading<D>),
+    Read(JournalImage<D>,u64,u64,u32),Terminal,
+}
+/// Bounded asynchronous capture of an internal journal, including dirty-volume
+/// admission. The journal's complete extent map is checked before reading its
+/// contents. Each poll acquires at most one native device completion.
+pub struct InspectJournal<D:BlockDevice> {state:JournalState<D>,superblock:Vec<u8>}
+impl<D:BlockDevice> InspectJournal<D> {
+    pub fn start(device:D)->Result<Self,Error> {Ok(Self{state:JournalState::Layout(InspectLayout::start_recovery(device)?),superblock:Vec::new()})}
+    pub fn poll(&mut self)->Result<Option<JournalImage<D>>,Error> {
+        match core::mem::replace(&mut self.state,JournalState::Terminal) {
+            JournalState::Layout(mut op)=>match op.poll()? {
+                None=>{self.state=JournalState::Layout(op);Ok(None)},
+                Some(ranges)=>{
+                    let (device,superblock)=op.into_parts();self.superblock=superblock;
+                    self.state=JournalState::Inode(ReadInode::start_recovery(device,ranges.journal)?,ranges);Ok(None)
+                },
+            },
+            JournalState::Inode(mut op,ranges)=>match op.poll()? {
+                None=>{self.state=JournalState::Inode(op,ranges);Ok(None)},
+                Some(inode)=>{
+                    if inode.flags&0x80000==0||inode.mode&0xf000!=0x8000 {return Err(Error::Unsupported);}
+                    if inode.size%4096!=0||inode.size<1024*4096||inode.size>16384*4096 {return Err(Error::Unsupported);}
+                    let root_depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
+                    if root_depth>5 {return Err(Error::Corrupt);}
+                    let limit=inode.size/4096;
+                    self.state=JournalState::Map(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,cache:Vec::new(),reserving:true,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
+                },
+            },
+            JournalState::Map(mut reader)=>{
+                if !matches!(reader.poll()?,Some(FileEvent::End)) {self.state=JournalState::Map(reader);return Ok(None);}
+                let physical=reader.journal_start.ok_or(Error::Corrupt)?;
+                let ranges=reader.ranges.include_journal(reader.reserved)?;
+                reader.device.try_read(physical*8,8).map_err(Error::Io)?;
+                let image=JournalImage{device:reader.device,superblock:core::mem::take(&mut self.superblock),ranges,map:reader.journal_map,bytes:Vec::new(),parameters:[0;7],inode_blocks:(reader.inode.size/4096) as u32};
+                self.state=JournalState::Read(image,0,physical,8);Ok(None)
+            },
+            JournalState::Read(mut image,logical,physical,sectors)=>{
+                let Some(done)=image.device.poll().map_err(Error::Io)? else {self.state=JournalState::Read(image,logical,physical,sectors);return Ok(None);};
+                let Completion::Read{sector,data}=done else {return Err(Error::Corrupt);};
+                if sector!=physical*8||data.len()!=sectors as usize*512||image.bytes.len() as u64!=logical*4096 {return Err(Error::Corrupt);}
+                if logical==0 {
+                    let capacity=image.device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
+                    // SAFETY: exact owned buffers and exclusive seven-u64 output.
+                    crate::status(unsafe {aluminos_ext4_journal_recovery(image.superblock.as_ptr().cast(),image.superblock.len(),capacity,data.as_ptr().cast(),data.len(),image.inode_blocks,image.parameters.as_mut_ptr())})?;
+                    if !(1024..=16384).contains(&image.parameters[1]) {return Err(Error::Unsupported);}
+                    image.bytes.try_reserve_exact(image.parameters[1] as usize*4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                }
+                image.bytes.extend_from_slice(&data);
+                let next=logical+u64::from(sectors)/8;
+                if next==image.parameters[1] {return Ok(Some(image));}
+                if next>image.parameters[1] {return Err(Error::Corrupt);}
+                let &(first,base,length)=image.map.iter().find(|&&(first,_,length)|next>=first&&next-first<length).ok_or(Error::Corrupt)?;
+                let count=(length-(next-first)).min(image.parameters[1]-next).min(u64::from(image.device.max_transfer_sectors()/8));
+                if count==0 {return Err(Error::Unsupported);}
+                let block=base+next-first;
+                image.device.try_read(block*8,count as u32*8).map_err(Error::Io)?;
+                self.state=JournalState::Read(image,next,block,count as u32*8);Ok(None)
+            },
+            JournalState::Terminal=>Err(Error::State),
         }
     }
 }

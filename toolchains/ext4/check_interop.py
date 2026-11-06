@@ -82,6 +82,7 @@ def check(lib,image,work,invocation):
         assert recovered.get(target,before)==expected,name
         # Preserve the exact dirty image as evidence; e2fsck changes only its clone.
         dirty=retained/(name+'-dirty.raw');oracle=retained/(name+'-oracle.raw')
+        (retained/(name+'-journal.bin')).write_bytes(journal)
         subprocess.run(['cp','--reflink=auto','--sparse=always',str(image),str(dirty)],check=True)
         with dirty.open('r+b') as disk:
             for logical,physical in enumerate(mapping):disk.seek(physical*4096);disk.write(journal[logical*4096:(logical+1)*4096])

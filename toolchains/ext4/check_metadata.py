@@ -135,6 +135,8 @@ def check(root, work, source, invocation):
     replay_cases=check_replay(lib)
     from check_interop import check as check_interop
     interop_cases=check_interop(lib,retained,work,invocation)
-    report=dict(interop_cases=interop_cases,replay_cases=replay_cases,scan_cases=scan_cases,recovery_cases=recovery_cases,directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
+    recovery_fixture=work/('interop-'+invocation.name)/'committed-dirty.raw'
+    recovery_journal=recovery_fixture.with_name('committed-journal.bin')
+    report=dict(recovery_fixture=str(recovery_fixture),recovery_journal=str(recovery_journal),interop_cases=interop_cases,replay_cases=replay_cases,scan_cases=scan_cases,recovery_cases=recovery_cases,directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
     (invocation/'ext4-metadata.json').write_text(json.dumps(report,indent=2)+'\n')
     return report

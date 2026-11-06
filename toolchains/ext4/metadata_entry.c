@@ -48,3 +48,15 @@ int aluminos_ext4_probe(const void *bytes,size_t length,uint64_t device_bytes,ui
 int aluminos_ext4_probe_recovery(const void *bytes,size_t length,uint64_t device_bytes,uint64_t *blocks) {
     return probe(bytes,length,device_bytes,blocks,1);
 }
+/* Private metadata-reader view. This never modifies a disk or authenticates a
+ * clean mount: the original dirty superblock must remain in the recovery owner.
+ * Existing checksum/geometry helpers can inspect static group/inode metadata
+ * using this view while public clean-volume admission stays unchanged. */
+int aluminos_ext4_recovery_metadata(const void *bytes,size_t length,uint64_t capacity,void *output) {
+    if(!output)return -EINVAL;
+    uint64_t blocks;int error=probe(bytes,length,capacity,&blocks,1);if(error)return error;
+    struct ext4_super_block es;__builtin_memcpy(&es,bytes,1024);
+    if(!(es.s_feature_incompat&4))return -EINVAL;
+    es.s_feature_incompat&=~4U;es.s_state=1;es.s_checksum=ext4_superblock_csum(&es);
+    __builtin_memcpy(output,&es,1024);return 0;
+}

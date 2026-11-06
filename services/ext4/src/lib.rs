@@ -63,3 +63,6 @@ pub use directory::InspectDirectory;
 
 mod path;
 pub use path::InspectPath;
+
+mod recovery;
+pub use file::{InspectJournal,JournalImage};

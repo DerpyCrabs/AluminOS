@@ -101,7 +101,7 @@ def main():
     record(ROOT,digests)
     verify(ROOT)
     subprocess.run(['python3','toolchains/ext4/test_prepared.py'],cwd=ROOT,check=True)
-    test_environment = dict(os.environ, ALUMINOS_EXT4_TEST_IMAGE=metadata['fixture'], ALUMINOS_EXT4_LAYOUT_IMAGE=metadata['layout_fixture'])
+    test_environment = dict(os.environ, ALUMINOS_EXT4_TEST_IMAGE=metadata['fixture'], ALUMINOS_EXT4_LAYOUT_IMAGE=metadata['layout_fixture'], ALUMINOS_EXT4_RECOVERY_IMAGE=metadata['recovery_fixture'], ALUMINOS_EXT4_RECOVERY_JOURNAL=metadata['recovery_journal'])
     subprocess.run(['cargo','test','-p','aluminos-ext4'],cwd=ROOT,env=test_environment,check=True)
     for target in ('aarch64-unknown-none','x86_64-unknown-none'):
         subprocess.run(['cargo','check','-p','aluminos-ext4','--target',target],cwd=ROOT,check=True)
