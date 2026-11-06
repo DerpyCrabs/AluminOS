@@ -2725,3 +2725,50 @@ fn path_stat_does_not_consume_or_require_descriptor_slots(){
     for _ in 0..70{session.path_metadata("/extent-probe",true).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("stat at capacity")};assert_eq!(stat,session.metadata(first).unwrap());}
     for id in ids{session.close(id).unwrap();}assert!(session.release().is_ok());
 }
+
+#[test]
+fn owner_orders_requests_and_reserves_results_until_consumed(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request,MAX_REQUESTS}};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+    let before=(state.borrow().polls,state.borrow().writes);
+    let a=owner.submit(Request::Write{file,offset:Some(0),bytes:b"owner".to_vec(),seconds:123456789,nanos:0}).ok().unwrap();
+    let b=owner.submit(Request::Read{file,offset:0,length:5}).ok().unwrap();let c=owner.submit(Request::Sync{file,data_only:false}).ok().unwrap();
+    assert_eq!((state.borrow().polls,state.borrow().writes),before,"admission performed I/O");let mut ids=vec![a,b,c];
+    for _ in 3..MAX_REQUESTS{ids.push(owner.submit(Request::Metadata(file)).ok().unwrap());}
+    assert!(matches!(owner.submit(Request::Metadata(file)),Err((Error::Io(Io::Resources),_))));
+    let mut completed=0;for _ in 0..10000{let polls=state.borrow().polls;if owner.poll(){completed+=1;}assert!(state.borrow().polls<=polls+1);if completed==MAX_REQUESTS{break}}
+    assert_eq!(completed,MAX_REQUESTS);assert_eq!(owner.outstanding(),MAX_REQUESTS);assert!(matches!(owner.submit(Request::Metadata(file)),Err((Error::Io(Io::Resources),_))));
+    for (index,id) in ids.into_iter().enumerate(){let (actual,event)=owner.take().unwrap();assert_eq!(actual,id);match (index,event.unwrap()){(0,SessionEvent::Written{bytes:5,..})=>{},(1,SessionEvent::Read(bytes))=>assert_eq!(bytes,b"owner"),(2,SessionEvent::Synced(found))=>assert_eq!(found,file),(3..,SessionEvent::Metadata(stat))=>assert_eq!(stat.inode,12),_=>panic!("wrong request completion")}}
+    assert_eq!(owner.reserved_payload(),0);assert!(owner.take().is_none());assert!(!owner.failed());let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+}
+#[test]
+fn owner_payload_budget_counts_capacities_and_unconsumed_reads(){
+    use aluminos_ext4::{ReadSession,owner::{Owner,Request,MAX_PAYLOAD_BYTES}};
+    let (disk,_)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+    let mut oversized=Vec::with_capacity(MAX_PAYLOAD_BYTES+1);oversized.push(1);let pointer=oversized.as_ptr();
+    let Err((Error::Io(Io::Resources),Request::Write{bytes,..}))=owner.submit(Request::Write{file,offset:Some(0),bytes:oversized,seconds:123456789,nanos:0})else{panic!("capacity admission")};assert_eq!(bytes.as_ptr(),pointer);assert_eq!(owner.outstanding(),0);
+    for _ in 0..4{assert!(owner.submit(Request::Read{file,offset:0,length:65536}).is_ok());}
+    assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES);assert!(matches!(owner.submit(Request::Read{file,offset:0,length:1}),Err((Error::Io(Io::Resources),_))));
+    let mut completed=0;for _ in 0..10000{if owner.poll(){completed+=1}if completed==4{break}}assert_eq!(completed,4);assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES);
+    assert!(owner.take().unwrap().1.is_ok());assert_eq!(owner.reserved_payload(),MAX_PAYLOAD_BYTES-65536);assert!(owner.submit(Request::Read{file,offset:0,length:1}).is_ok());
+    while owner.take().is_some(){}for _ in 0..1000{if owner.poll(){break}}assert!(owner.take().unwrap().1.is_ok());let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+}
+#[test]
+fn owner_uncertain_write_failure_poisoning_drains_every_accepted_request_once(){
+    use aluminos_ext4::{ReadSession,owner::{Owner,Request}};
+    for flush in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+        if flush{state.borrow_mut().fail_flush=true}else{state.borrow_mut().fail_write=true}
+        let first=owner.submit(Request::Write{file,offset:Some(0),bytes:b"bad".to_vec(),seconds:123456789,nanos:0}).ok().unwrap();let second=owner.submit(Request::Read{file,offset:0,length:3}).ok().unwrap();
+        let mut completed=0;for _ in 0..10000{if owner.poll(){completed+=1}if completed==2{break}}assert_eq!(completed,2);let (id,result)=owner.take().unwrap();assert_eq!(id,first);assert!(matches!(result,Err(Error::Io(_))));let (id,result)=owner.take().unwrap();assert_eq!(id,second);assert!(matches!(result,Err(Error::State)));assert!(owner.take().is_none());assert!(owner.failed());assert!(matches!(owner.submit(Request::Close(file)),Err((Error::State,_))));assert!(owner.into_session().is_err());
+    }
+}
+#[test]
+fn owner_preserves_session_after_lookup_error_and_waits_for_orphan_close(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,_)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};let mut owner=Owner::new(session).ok().unwrap();
+    let requests=[Request::Open{path:"/missing".into(),directory:false},Request::Remove{directory:root,name:"extent-probe".into(),directory_entry:false,seconds:123456789,nanos:0},Request::Read{file,offset:0,length:4},Request::Close(file),Request::Close(root)];
+    let ids:Vec<_>=requests.into_iter().map(|r|owner.submit(r).ok().unwrap()).collect();let mut index=0;
+    for _ in 0..10000{owner.poll();if let Some((id,result))=owner.take(){assert_eq!(id,ids[index]);match(index,result){(0,Err(Error::NotFound))=>{},(1,Ok(SessionEvent::Unlinked{..}))=>{},(2,Ok(SessionEvent::Read(bytes)))=>assert_eq!(bytes,b"RRRR"),(3,Ok(SessionEvent::Closed(id)))=>assert_eq!(id,file),(4,Ok(SessionEvent::Closed(id)))=>assert_eq!(id,root),_=>panic!("orphan queue outcome")};index+=1;if index==ids.len(){break}}}
+    assert_eq!(index,ids.len());assert!(!owner.failed());assert!(owner.into_session().ok().unwrap().release().is_ok());
+}

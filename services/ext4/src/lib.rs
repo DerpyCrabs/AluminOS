@@ -48,6 +48,7 @@ impl<D: BlockDevice> Probe<D> {
     }
 }
 
+pub mod owner;
 mod metadata;
 pub use metadata::{Metadata,Timestamp};
 mod inode;

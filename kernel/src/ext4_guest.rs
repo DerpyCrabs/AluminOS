@@ -275,6 +275,15 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     let mut handle=handle.ok_or("namespace reopen timeout")?;handle.read_at(0,4096).map_err(|_|"namespace reread")?;let mut verified=false;
     for _ in 0..2_000_000{if let Some(bytes)=handle.poll_read().map_err(|_|"namespace reread poll")?{if bytes!=data{return Err("namespace reread content")}verified=true;break}}
     if !verified{return Err("namespace reread timeout")}
-    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified reopen=verified").map_err(|_|"console")?;
+    let (session,id)=ReadSession::from_handle(handle).map_err(|_|"owner adopt")?;
+    let mut owner=aluminos_ext4::owner::Owner::new(session.into_writable().map_err(|_|"owner writable")?).map_err(|_|"owner start")?;
+    use aluminos_ext4::owner::Request;
+    let mut ids=alloc::vec::Vec::new();
+    for request in [Request::Read{file:id,offset:0,length:64},Request::Metadata(id),Request::Sync{file:id,data_only:false},Request::Close(id)]{ids.push(owner.submit(request).map_err(|_|"owner submit")?);}
+    let mut completed=0;
+    for _ in 0..2_000_000{owner.poll();if let Some((ticket,result))=owner.take(){if ticket!=ids[completed]{return Err("owner ordering")}match(completed,result.map_err(|_|"owner request")?){(0,SessionEvent::Read(bytes)) if bytes==data[..64]=>{},(1,SessionEvent::Metadata(stat)) if stat.size==4096&&stat.links==2=>{},(2,SessionEvent::Synced(file)) if file==id=>{},(3,SessionEvent::Closed(file)) if file==id=>{},_=>return Err("owner completion")};completed+=1;if completed==4{break}}}
+    if completed!=4{return Err("owner timeout")}
+    let _device=owner.into_session().map_err(|_|"owner outstanding")?.release().map_err(|_|"owner release")?;
+    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo reopen=verified").map_err(|_|"console")?;
     writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;Ok(())
 }

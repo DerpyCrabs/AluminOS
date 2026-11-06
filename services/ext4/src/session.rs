@@ -185,6 +185,7 @@ fn resume<D:BlockDevice>(device:D,ranges:ReservedRanges,file:Parked)->ReadHandle
         request:None,failed:false}
 }
 impl<D:BlockDevice> ReadSession<D> {
+    pub(crate) fn idle(&self)->bool{matches!(self.state,State::Idle(..))}
     /// Upgrade only an idle session whose transport can honor durability.
     /// Rejection returns the intact read session, including all open handles.
     pub fn into_writable(self)->Result<WriteSession<D>,Self> {

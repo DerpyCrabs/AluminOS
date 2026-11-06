@@ -1,0 +1,141 @@
+//! Task-owned filesystem request dispatcher. Admission and completion transfer
+//! owned values; only poll touches the session/device. No locks or waits here.
+//! A runtime can keep its mailbox lock separate and park clients outside it.
+extern crate alloc;
+use alloc::{collections::VecDeque, string::String, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
+use aluminos_block::BlockDevice;
+use crate::{CreateOptions, DirectoryCursor, Error, FileId, SessionEvent, WriteSession};
+
+pub const MAX_REQUESTS: usize = 32;
+pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestId { owner: u64, sequence: u64 }
+
+pub enum Request {
+    Open { path: String, directory: bool },
+    Metadata(FileId),
+    PathMetadata { path: String, follow: bool },
+    Read { file: FileId, offset: u64, length: usize },
+    ReadDirectory { file: FileId, cursor: Option<DirectoryCursor> },
+    ReadLink { directory: FileId, name: String },
+    Create { directory: FileId, name: String, options: CreateOptions },
+    Symlink { directory: FileId, name: String, target: Vec<u8>, options: CreateOptions },
+    /// None appends; Some overwrites within the current file extent.
+    Write { file: FileId, offset: Option<u64>, bytes: Vec<u8>, seconds: u64, nanos: u32 },
+    Truncate { file: FileId, size: u64, seconds: u64, nanos: u32 },
+    RenameNoReplace { source: FileId, old: String, destination: FileId, new: String, seconds: u64, nanos: u32 },
+    Link { source: FileId, old: String, destination: FileId, new: String, seconds: u64, nanos: u32 },
+    Remove { directory: FileId, name: String, directory_entry: bool, seconds: u64, nanos: u32 },
+    Sync { file: FileId, data_only: bool },
+    Close(FileId),
+}
+impl Request {
+    // Bound retained capacities, not only lengths. Result storage is reserved
+    // until the client takes completion; the session working set is separate.
+    fn charge(&self) -> Result<usize, Error> {
+        let string = |s: &String, max| if s.len() <= max { Ok(s.capacity()) } else { Err(Error::Unsupported) };
+        let pair = |a: &String, b: &String| string(a,255)?.checked_add(string(b,255)?).ok_or(Error::Io(aluminos_block::Error::Resources));
+        let amount = match self {
+            Self::Open{path,..}|Self::PathMetadata{path,..} => string(path,4096)?,
+            Self::Read{length,..} => { if *length>65536{return Err(Error::Unsupported)} *length },
+            Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
+            Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
+            Self::Create{name,..}|Self::Remove{name,..} => string(name,255)?,
+            Self::Symlink{name,target,..} => {
+                if target.len()>4095{return Err(Error::Unsupported)}
+                string(name,255)?.checked_add(target.capacity()).ok_or(Error::Io(aluminos_block::Error::Resources))?
+            },
+            Self::Write{bytes,..} => {if bytes.len()>65536{return Err(Error::Unsupported)} bytes.capacity()},
+            Self::RenameNoReplace{old,new,..}|Self::Link{old,new,..} => pair(old,new)?,
+            _ => 0,
+        };
+        if amount>MAX_PAYLOAD_BYTES{return Err(Error::Io(aluminos_block::Error::Resources))}Ok(amount)
+    }
+}
+struct Queued { id: RequestId, charge: usize, request: Request }
+struct Finished { id: RequestId, charge: usize, result: Result<SessionEvent,Error> }
+/// FIFO admission, execution and delivery. Uncollected results count against
+/// both limits, so slow clients cannot grow a hidden completion queue. Drop is
+/// not cancellation: transport ownership/quarantine rules still apply.
+pub struct Owner<D:BlockDevice> {
+    session: WriteSession<D>,
+    queued: VecDeque<Queued>,
+    finished: VecDeque<Finished>,
+    active: Option<(RequestId,usize)>,
+    identity: u64,
+    next: u64,
+    payload: usize,
+    failed: bool,
+}
+impl<D:BlockDevice> Owner<D> {
+    pub fn new(session: WriteSession<D>) -> Result<Self,WriteSession<D>> {
+        if !session.idle(){return Err(session)}
+        let Ok(identity)=NEXT_OWNER.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)) else{return Err(session)};
+        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,identity,next:1,payload:0,failed:false})
+    }
+    pub fn outstanding(&self)->usize {self.queued.len()+self.finished.len()+usize::from(self.active.is_some())}
+    pub fn reserved_payload(&self)->usize {self.payload}
+    pub fn failed(&self)->bool {self.failed}
+    /// No I/O. Failure returns the original request and allocates no ID.
+    pub fn submit(&mut self,request:Request)->Result<RequestId,(Error,Request)> {
+        let charge=match request.charge(){Ok(n)=>n,Err(e)=>return Err((e,request))};
+        if self.failed{return Err((Error::State,request))}
+        let count=self.outstanding();
+        if self.next==0||count==MAX_REQUESTS||charge>MAX_PAYLOAD_BYTES-self.payload{return Err((Error::Io(aluminos_block::Error::Resources),request))}
+        if self.queued.try_reserve(1).is_err()||self.finished.try_reserve(count+1-self.finished.len()).is_err(){return Err((Error::Io(aluminos_block::Error::Resources),request))}
+        let id=RequestId{owner:self.identity,sequence:self.next};self.next=self.next.checked_add(1).unwrap_or(0);
+        self.queued.push_back(Queued{id,charge,request});self.payload+=charge;Ok(id)
+    }
+    /// Advance at most one filesystem poll or start one request. True means a
+    /// new completion is available, not that all outstanding work is finished.
+    /// The runtime calls this outside any mailbox/global filesystem lock.
+    pub fn poll(&mut self)->bool {
+        if let Some((id,charge))=self.active.take(){
+            match self.session.poll(){
+                Ok(None)=>{self.active=Some((id,charge));false},
+                Ok(Some(event))=>{self.complete(id,charge,Ok(event));true},
+                Err(error)=>{self.complete(id,charge,Err(error));true},
+            }
+        }else if let Some(Queued{id,charge,request})=self.queued.pop_front(){
+            if self.failed{self.complete(id,charge,Err(Error::State));return true}
+            match self.start(request){
+                Ok(None)=>{self.active=Some((id,charge));false},
+                Ok(Some(event))=>{self.complete(id,charge,Ok(event));true},
+                Err(error)=>{self.complete(id,charge,Err(error));true},
+            }
+        }else{false}
+    }
+    fn complete(&mut self,id:RequestId,charge:usize,result:Result<SessionEvent,Error>){
+        if !self.session.idle(){self.failed=true;}
+        self.finished.push_back(Finished{id,charge,result});
+    }
+    pub fn take(&mut self)->Option<(RequestId,Result<SessionEvent,Error>)>{
+        self.finished.pop_front().map(|done|{self.payload-=done.charge;(done.id,done.result)})
+    }
+    /// No accepted request/result may be abandoned to extract the device owner.
+    pub fn into_session(self)->Result<WriteSession<D>,Self>{
+        if self.outstanding()!=0||self.failed||!self.session.idle(){return Err(self)}Ok(self.session)
+    }
+    fn start(&mut self,request:Request)->Result<Option<SessionEvent>,Error>{
+        let s=&mut self.session;
+        match request {
+            Request::Open{path,directory}=>if directory{s.open_directory(&path)?}else{s.open_path(&path)?},
+            Request::Metadata(id)=>return s.metadata(id).map(|m|Some(SessionEvent::Metadata(m))),
+            Request::PathMetadata{path,follow}=>s.path_metadata(&path,follow)?,
+            Request::Read{file,offset,length}=>s.read_at(file,offset,length)?,
+            Request::ReadDirectory{file,cursor}=>s.read_directory(file,cursor)?,
+            Request::ReadLink{directory,name}=>s.readlink(directory,&name)?,
+            Request::Create{directory,name,options}=>s.create(directory,&name,options)?,
+            Request::Symlink{directory,name,target,options}=>s.symlink(directory,&name,&target,options)?,
+            Request::Write{file,offset,bytes,seconds,nanos}=>if let Some(offset)=offset{s.overwrite_at(file,offset,&bytes,seconds,nanos)?}else{s.append(file,&bytes,seconds,nanos)?},
+            Request::Truncate{file,size,seconds,nanos}=>s.truncate(file,size,seconds,nanos)?,
+            Request::RenameNoReplace{source,old,destination,new,seconds,nanos}=>s.rename_to_noreplace(source,&old,destination,&new,seconds,nanos)?,
+            Request::Link{source,old,destination,new,seconds,nanos}=>s.link(source,&old,destination,&new,seconds,nanos)?,
+            Request::Remove{directory,name,directory_entry,seconds,nanos}=>if directory_entry{s.rmdir(directory,&name,seconds,nanos)?}else{s.unlink(directory,&name,seconds,nanos)?},
+            Request::Sync{file,data_only}=>if data_only{s.fdatasync(file)?}else{s.fsync(file)?},
+            Request::Close(id)=>{s.close(id)?;if s.idle(){return Ok(Some(SessionEvent::Closed(id)))}}
+        }Ok(None)
+    }
+}
