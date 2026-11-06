@@ -79,7 +79,7 @@ impl<D:BlockDevice> InspectOrphans<D> {
                 status(unsafe{aluminos_ext4_orphan_view(self.original.as_ptr().cast(),1024,self.capacity,self.number,raw.as_ptr().cast(),256,out.as_mut_ptr(),root.as_mut_ptr().cast())})?;
                 if out[1].div_ceil(4096)>u64::from(u32::MAX)||u16::from_le_bytes(root[6..8].try_into().unwrap())>5{return Err(Error::Unsupported)}
                 self.inodes.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-                self.inodes.push(Inode{number:self.number,mode:out[0] as u16,size:out[1],flags:out[2] as u32,seed:out[3] as u32,root,disk_block:self.table,disk_offset:offset,raw:raw.try_into().unwrap()});
+                self.inodes.push(Inode{metadata:crate::metadata::decode(&self.view,self.capacity,self.number,raw)?,number:self.number,mode:out[0] as u16,size:out[1],flags:out[2] as u32,seed:out[3] as u32,root,disk_block:self.table,disk_offset:offset,raw:raw.try_into().unwrap()});
                 self.number=out[4] as u32;self.phase=Phase::Locate;
             },
             Phase::Locate|Phase::Terminal=>return Err(Error::State),

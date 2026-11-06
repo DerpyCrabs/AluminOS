@@ -52,3 +52,8 @@ typedef int64_t loff_t;
 static inline void ext4_clear_inode_flag(struct inode *inode,unsigned bit) {inode->native_flags&=~(1U<<bit);}
 static inline void ext4_set_inode_flag(struct inode *inode,unsigned bit) {inode->native_flags|=1U<<bit;}
 static inline int ext4_has_feature_huge_file(struct super_block *sb) {return (EXT4_SB(sb)->s_es->s_feature_ro_compat&8)!=0;}
+
+typedef uint64_t blkcnt_t;
+struct timespec64 {int64_t tv_sec;long tv_nsec;};
+#define unlikely(x) (x)
+static inline int ext4_test_inode_flag(struct inode *inode,unsigned bit){return (inode->native_flags&(1U<<bit))!=0;}

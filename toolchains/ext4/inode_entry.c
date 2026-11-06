@@ -797,3 +797,24 @@ int aluminos_ext4_directory_parent_remove(const void *s,size_t len,uint64_t capa
     if(links<3)return -EINVAL;
     return native_inode_touch(s,len,capacity,number,raw,rlen,seconds,ns,0x4000,1,-1,0);
 }
+
+/* Native stat snapshot; validation is independent of namespace link count so
+ * retained open orphans report nlink=0 without becoming openable by path. */
+int aluminos_ext4_inode_stat(const void *super,size_t slen,uint64_t capacity,uint32_t number,const void *data,size_t length,uint64_t output[16]) {
+    if(!output)return -EINVAL;
+    int error=aluminos_ext4_inode(super,slen,capacity,number,data,length);if(error)return error;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
+    error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
+    struct ext4_inode raw;__builtin_memcpy(&raw,data,sizeof(raw));
+    struct ext4_inode_info ei={.i_extra_isize=raw.i_extra_isize,.vfs_inode={.i_sb=&sb,.i_blkbits=12,.native_flags=raw.i_flags}};
+    uint32_t uid,gid;native_inode_owners(&raw,&uid,&gid);
+    uint64_t values[16]={raw.i_mode,uid,gid,raw.i_links_count,raw.i_size_lo|((uint64_t)raw.i_size_high<<32),ext4_inode_blocks(&raw,&ei),raw.i_generation};
+    struct timespec64 times[4]={
+        ext4_decode_extra_time(raw.i_atime,EXT4_FITS_IN_INODE(&raw,&ei,i_atime_extra)?raw.i_atime_extra:0),
+        ext4_decode_extra_time(raw.i_mtime,EXT4_FITS_IN_INODE(&raw,&ei,i_mtime_extra)?raw.i_mtime_extra:0),
+        ext4_decode_extra_time(raw.i_ctime,EXT4_FITS_IN_INODE(&raw,&ei,i_ctime_extra)?raw.i_ctime_extra:0),{0}};
+    values[15]=EXT4_FITS_IN_INODE(&raw,&ei,i_crtime);
+    if(values[15])times[3]=ext4_decode_extra_time(raw.i_crtime,EXT4_FITS_IN_INODE(&raw,&ei,i_crtime_extra)?raw.i_crtime_extra:0);
+    for(unsigned i=0;i<4;i++){if(times[i].tv_nsec<0||times[i].tv_nsec>=1000000000)return -EINVAL;values[7+i*2]=(uint64_t)times[i].tv_sec;values[8+i*2]=(uint64_t)times[i].tv_nsec;}
+    __builtin_memcpy(output,values,sizeof(values));return 0;
+}

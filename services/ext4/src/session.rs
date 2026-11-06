@@ -216,6 +216,12 @@ impl<D:BlockDevice> ReadSession<D> {
         if id.session!=self.identity{return Err(Error::State);}
         self.files.iter().position(|entry|entry.id==id.id).ok_or(Error::State)
     }
+    /// Cached checksum-verified inode metadata. Durable mutations refresh all
+    /// aliases before their completion event. No disk I/O or atime write here.
+    pub fn metadata(&self,id:FileId)->Result<crate::Metadata,Error>{
+        if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
+        Ok(self.files[self.index(id)?].file.as_ref().ok_or(Error::State)?.inode.metadata())
+    }
     pub fn len(&self,id:FileId)->Result<u64,Error> {
         let index=self.index(id)?;
         if let Some(file)=&self.files[index].file {return Ok(file.inode.size);}

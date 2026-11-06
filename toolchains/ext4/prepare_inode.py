@@ -17,9 +17,18 @@ def prepare(source,work):
     group=group[:start]+'\t/* Admission rejects non-metadata_csum volumes. */\n\t__builtin_trap();\n'+group[end:]
     inode=(source/'fs/ext4/inode.c').read_text()
     funcs=sup[:sup.index('#include')]+group+'\n'+inode[:inode.index('#include')]
-    for name in ('static __u32 ext4_inode_csum(', 'static int ext4_inode_csum_verify(', 'void ext4_inode_csum_set(', 'static int ext4_inode_blocks_set('):
+    for name in ('static __u32 ext4_inode_csum(', 'static int ext4_inode_csum_verify(', 'void ext4_inode_csum_set(', 'static int ext4_inode_blocks_set(', 'static blkcnt_t ext4_inode_blocks('):
         start=inode.index(name); end=inode.index('\n}\n',start)+3
         funcs+=inode[start:end]+'\n'
+    for name in ('EXT4_EPOCH_BITS','EXT4_EPOCH_MASK','EXT4_NSEC_MASK'):
+        funcs+=next(line for line in header.splitlines() if line.startswith('#define '+name))+'\n'
+    start=header.index('static inline struct timespec64 ext4_decode_extra_time(');end=header.index('\n}\n',start)+3
+    funcs+=header[start:end]+'\n'
+    funcs+='static void native_inode_owners(struct ext4_inode *raw_inode,uint32_t *uid,uint32_t *gid) { uint32_t i_uid,i_gid;\n'
+    for statement in ('i_uid = (uid_t)le16_to_cpu(raw_inode->i_uid_low);','i_gid = (gid_t)le16_to_cpu(raw_inode->i_gid_low);','i_uid |= le16_to_cpu(raw_inode->i_uid_high) << 16;','i_gid |= le16_to_cpu(raw_inode->i_gid_high) << 16;'):
+        assert statement in inode
+        funcs+=statement.replace('(uid_t)','(uint32_t)').replace('(gid_t)','(uint32_t)').replace('raw_inode->i_uid_low','raw_inode->i_uid').replace('raw_inode->i_gid_low','raw_inode->i_gid').replace('raw_inode->i_uid_high','raw_inode->osd2.linux2.l_i_uid_high').replace('raw_inode->i_gid_high','raw_inode->osd2.linux2.l_i_gid_high')+'\n'
+    funcs+='*uid=i_uid;*gid=i_gid;}\n'
     deletion='raw_inode->i_dtime = cpu_to_le32(ei->i_dtime);'
     assert deletion in inode
     funcs+='static void native_inode_dtime_set(struct ext4_inode *raw_inode,struct ext4_inode_info *ei) { '+deletion+' }\n'

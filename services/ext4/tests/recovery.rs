@@ -2674,3 +2674,21 @@ fn directory_io_failure_never_publishes_entries_or_returns_clean_owner(){
     let (disk,state)=setup();let disk=clean_disk(disk);let (session,_)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
     state.borrow_mut().fail_read=true;session.read_directory(root,None).unwrap();let mut failed=false;for _ in 0..1000{match session.poll(){Ok(None)=>{},Err(Error::Io(_))=>{failed=true;break},_=>panic!("failed read published entries")}}assert!(failed);assert!(session.release().is_err());
 }
+
+#[test]
+fn stat_snapshots_follow_alias_links_size_times_and_unlinked_lifetime(){
+    use aluminos_ext4::{ReadSession,SessionEvent,Timestamp};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    let mut options=create_options();options.uid=0x12345678;options.gid=0xfedcba98;options.generation=42;options.nanoseconds=123456789;
+    session.create(root,"stat-file",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));session.open_path("/stat-file").unwrap();let SessionEvent::Opened(first)=session_event(&mut session)else{panic!("file")};
+    session.open_path("/stat-file").unwrap();let SessionEvent::Opened(second)=session_event(&mut session)else{panic!("alias")};
+    let before=state.borrow().polls;let stat=session.metadata(first).unwrap();assert_eq!(stat,session.metadata(second).unwrap());assert_eq!((stat.uid,stat.gid,stat.generation,stat.mode,stat.links,stat.size,stat.sectors),(options.uid,options.gid,42,options.mode,1,0,0));assert_eq!(stat.created,Some(Timestamp{seconds:options.seconds as i64,nanoseconds:options.nanoseconds}));assert_eq!(state.borrow().polls,before);
+    session.append(first,b"metadata",123456790,999).unwrap();assert_eq!(session.metadata(first),Err(Error::State));assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
+    let written=session.metadata(second).unwrap();assert_eq!(written.size,8);assert_eq!(written.sectors,8);assert_eq!(written.modified,Timestamp{seconds:123456790,nanoseconds:999});assert_eq!(written.accessed,stat.accessed);
+    session.link(root,"stat-file",root,"stat-alias",123456791,111).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Linked{..}));assert_eq!(session.metadata(first).unwrap().links,2);assert_eq!(session.metadata(second).unwrap().changed,Timestamp{seconds:123456791,nanoseconds:111});
+    for name in ["stat-file","stat-alias"]{session.unlink(root,name,123456792,222).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+    assert_eq!(session.metadata(first).unwrap().links,0);assert_eq!(session.metadata(first),session.metadata(second));
+    session.truncate(first,0,123456793,333).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{..}));let stat=session.metadata(second).unwrap();assert_eq!((stat.links,stat.size,stat.sectors),(0,0,0));assert_eq!(stat.modified,Timestamp{seconds:123456793,nanoseconds:333});
+    session.close(first).unwrap();assert_eq!(session.metadata(first),Err(Error::State));session.close(second).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==second));session.close(root).unwrap();session.close(old).unwrap();assert!(session.release().is_ok());
+}

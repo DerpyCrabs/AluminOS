@@ -15,7 +15,8 @@ unsafe extern "C" {
 /// Verified metadata, not yet a mounted-filesystem capability. Its identity
 /// must be attached to a volume owner before exposing it through NativeServices.
 #[derive(Clone,Debug)]
-pub struct Inode { pub number:u32, pub mode:u16, pub size:u64, pub(crate) root:[u8;60], pub(crate) seed:u32, pub(crate) flags:u32, pub(crate) disk_block:u64, pub(crate) disk_offset:usize, pub(crate) raw:[u8;256] }
+pub struct Inode { pub(crate) metadata:crate::Metadata, pub number:u32, pub mode:u16, pub size:u64, pub(crate) root:[u8;60], pub(crate) seed:u32, pub(crate) flags:u32, pub(crate) disk_block:u64, pub(crate) disk_offset:usize, pub(crate) raw:[u8;256] }
+impl Inode {pub fn metadata(&self)->crate::Metadata{self.metadata}}
 #[derive(Clone,Copy)]
 enum Phase { Super, Group, Bitmap, Inode, Terminal }
 pub struct ReadInode<D:BlockDevice> {
@@ -85,15 +86,16 @@ impl<D:BlockDevice> ReadInode<D> {
             Phase::Inode=>{
                 let offset=(self.index as usize%16)*256;
                 let raw=&data[offset..offset+256];let mut out=[0;2];
+                let metadata=crate::metadata::decode(&self.superblock,self.capacity,self.number,raw)?;
                 if let Some((actual,true))=&self.owned{
                     let mut values=[0u64;5];let mut root=[0u8;60];
                     status(unsafe{aluminos_ext4_orphan_view(actual.as_ptr().cast(),actual.len(),self.capacity,self.number,raw.as_ptr().cast(),raw.len(),values.as_mut_ptr(),root.as_mut_ptr().cast())})?;
-                    return Ok(Some(Inode{number:self.number,mode:values[0] as u16,size:values[1],flags:values[2] as u32,seed:values[3] as u32,root,disk_block:self.inode_block,disk_offset:offset,raw:raw.try_into().unwrap()}));
+                    return Ok(Some(Inode{metadata,number:self.number,mode:values[0] as u16,size:values[1],flags:values[2] as u32,seed:values[3] as u32,root,disk_block:self.inode_block,disk_offset:offset,raw:raw.try_into().unwrap()}));
                 }
                 status(unsafe {aluminos_ext4_inode_view(self.superblock.as_ptr().cast(),1024,self.capacity,self.number,raw.as_ptr().cast(),raw.len(),out.as_mut_ptr())})?;
                 let mut tree=[0u32;2];let mut root=[0u8;60];
                 status(unsafe {aluminos_ext4_inode_tree(self.superblock.as_ptr().cast(),1024,self.capacity,self.number,raw.as_ptr().cast(),raw.len(),tree.as_mut_ptr(),root.as_mut_ptr())})?;
-                return Ok(Some(Inode {number:self.number,mode:out[0] as u16,size:out[1],root,seed:tree[0],flags:tree[1],disk_block:self.inode_block,disk_offset:offset,raw:raw.try_into().unwrap()}));
+                return Ok(Some(Inode {metadata,number:self.number,mode:out[0] as u16,size:out[1],root,seed:tree[0],flags:tree[1],disk_block:self.inode_block,disk_offset:offset,raw:raw.try_into().unwrap()}));
             }
             Phase::Terminal=>return Err(Error::State),
         }

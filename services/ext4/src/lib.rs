@@ -48,6 +48,8 @@ impl<D: BlockDevice> Probe<D> {
     }
 }
 
+mod metadata;
+pub use metadata::{Metadata,Timestamp};
 mod inode;
 pub use inode::{Inode, ReadInode};
 fn status(code: c_int) -> Result<(), Error> {
