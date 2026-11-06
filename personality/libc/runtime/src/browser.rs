@@ -261,15 +261,20 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         code((|| {
             let path = unsafe { string(path, PATH_MAX) }?;
             if path.is_empty() { return Err(Error::Missing); }
-            self.state(|s| {
+            let mut scratch = [0; PATH_MAX];
+            let (permissions, cwd, length) = self.state(|s| -> Result<_> {
                 let permissions = abi::creation_permissions(mode & !s.umask)?;
-                if path[0] == b'/' { self.backend.create_directory(path, permissions) }
-                else if let Some(cwd) = &s.cwd { self.backend.relative_create_directory(cwd, path, permissions) }
-                else {
-                    let mut scratch = [0; PATH_MAX];
-                    self.backend.create_directory(absolute(&s.cwd_path[..s.cwd_len], path, &mut scratch)?, permissions)
-                }
-            })
+                if path[0] == b'/' { return Ok((permissions, None, 0)) }
+                if let Some(cwd) = &s.cwd { return Ok((permissions, Some(Arc::clone(cwd)), 0)) }
+                Ok((permissions, None, absolute(&s.cwd_path[..s.cwd_len], path, &mut scratch)?.len()))
+            })?;
+            let result = if let Some(cwd) = &cwd {
+                self.backend.relative_create_directory(cwd, path, permissions)
+            } else {
+                self.backend.create_directory(if length == 0 { path } else { &scratch[..length] }, permissions)
+            };
+            { let _mask = self.backend.mask(); drop(cwd); }
+            result
         })())
     }
     pub unsafe fn chdir(&self, path: *const c_char) -> i32 {
@@ -279,35 +284,37 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             if path.is_empty() {
                 return Err(Error::Missing);
             }
-            self.state(|s| {
-                let cwd = if path[0] == b'/' {
-                    self.backend.open(path, directory_options())?
-                } else if let Some(cwd) = &s.cwd {
-                    self.backend.relative_open(cwd, path, directory_options())?
-                } else {
-                    let mut scratch = [0; PATH_MAX];
-                    self.backend.open(
-                        absolute(&s.cwd_path[..s.cwd_len], path, &mut scratch)?,
-                        directory_options(),
-                    )?
-                };
+            let mut scratch = [0; PATH_MAX];
+            let (parent, length) = self.state(|s| -> Result<_> {
+                if path[0] == b'/' { return Ok((None, 0)) }
+                if let Some(cwd) = &s.cwd { return Ok((Some(Arc::clone(cwd)), 0)) }
+                Ok((None, absolute(&s.cwd_path[..s.cwd_len], path, &mut scratch)?.len()))
+            })?;
+            let opened = if let Some(parent) = &parent {
+                self.backend.relative_open(parent, path, directory_options())
+            } else {
+                self.backend.open(if length == 0 { path } else { &scratch[..length] }, directory_options())
+            };
+            { let _mask = self.backend.mask(); drop(parent); }
+            let cwd = opened?;
+            let mut bytes = [0; PATH_MAX];
+            let validated = (|| {
                 let m = self.backend.metadata(&cwd)?;
-                if m.kind != FileKind::Directory {
-                    return Err(Error::NotDirectory);
-                }
-                if !m.permissions.execute {
-                    return Err(Error::Denied);
-                }
-                let mut bytes = [0; PATH_MAX];
+                if m.kind != FileKind::Directory { return Err(Error::NotDirectory) }
+                if !m.permissions.execute { return Err(Error::Denied) }
                 let n = self.backend.file_path(&cwd, &mut bytes)?;
-                if n == 0 || n >= PATH_MAX || bytes[0] != b'/' || bytes[..n].contains(&0) {
-                    return Err(Error::Io);
-                }
-                s.cwd = Some(Arc::new(cwd));
-                s.cwd_path = bytes;
-                s.cwd_len = n;
-                Ok(())
-            })
+                if n == 0 || n >= PATH_MAX || bytes[0] != b'/' || bytes[..n].contains(&0) { return Err(Error::Io) }
+                Ok(n)
+            })();
+            match validated {
+                Ok(n) => self.state(|s| {
+                    s.cwd = Some(Arc::new(cwd));
+                    s.cwd_path = bytes;
+                    s.cwd_len = n;
+                    Ok(())
+                }),
+                Err(error) => { let _mask = self.backend.mask(); drop(cwd); Err(error) }
+            }
         })())
     }
     pub unsafe fn duplicate(&self, fd: i32, flags: i32, out: *mut i32) -> i32 {

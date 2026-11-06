@@ -126,6 +126,20 @@ fn replacing_openat_directory(b: &Backend) {
         assert_eq!(fd, 3);
     }
 }
+fn cwd_io_reentry(b: &Backend) { assert_eq!(b.depth.get(), 0); nested(); }
+fn change_cwd_during_mkdir(b: &Backend) {
+    assert_eq!(b.depth.get(), 0);
+    let drops = b.files.get();
+    unsafe { assert_eq!(aluminos_libc_v1_Chdir(c"/other".as_ptr()), 0); }
+    assert_eq!(b.files.get(), drops); // mkdir pins the old cwd until it finishes.
+}
+fn assert_cwd(expected: &[u8]) {
+    let mut bytes = [0 as c_char; 128];
+    unsafe {
+        assert_eq!(aluminos_libc_v1_GetCwd(bytes.as_mut_ptr(), bytes.len()), 0);
+        assert_eq!(CStr::from_ptr(bytes.as_ptr()).to_bytes(), expected);
+    }
+}
 fn parked() {
     // This will fail with EBUSY because wait pins its tracked backing allocation.
     assert_eq!(
@@ -401,6 +415,29 @@ fn c_boundary_semantics() {
         for owner in owners { assert_eq!(aluminos_libc_v1_AnonFree(owner,4096),0); }
         assert_eq!(aluminos_libc_v1_Read(fd, ptr::null_mut(), 2, &mut read), 22);
         assert_eq!(aluminos_libc_v1_Read(fd, ptr::null_mut(), 0, &mut read), 0);
+        b.open_hook.set(Some(cwd_io_reentry)); b.reenter_metadata.set(true);
+        assert_eq!(aluminos_libc_v1_Chdir(c"/dir".as_ptr()), 0); assert_cwd(b"/dir");
+        b.mkdir_hook.set(Some(change_cwd_during_mkdir));
+        let drops = b.files.get();
+        assert_eq!(aluminos_libc_v1_Mkdir(c"new".as_ptr(), 0o700), 0);
+        assert_eq!(b.files.get(), drops + 1); assert_cwd(b"/other");
+        assert_eq!(b.created_directories.borrow()[0].0, b"/dir/new");
+        assert_eq!(b.created_directories.borrow()[0].1, Permissions { read: true, write: true, execute: true });
+        b.mkdir_hook.set(Some(cwd_io_reentry));
+        assert_eq!(aluminos_libc_v1_Mkdir(c"/absolute-new".as_ptr(), 0o500), 0);
+        assert_eq!(b.created_directories.borrow()[1].0, b"/absolute-new");
+        assert_eq!(aluminos_libc_v1_Chdir(c"/file".as_ptr()), 20); assert_cwd(b"/other");
+        b.deny_search.set(true);
+        assert_eq!(aluminos_libc_v1_Chdir(c"/dir".as_ptr()), 13); assert_cwd(b"/other");
+        b.deny_search.set(false); b.metadata_error.set(Some(Error::Io));
+        assert_eq!(aluminos_libc_v1_Chdir(c"/dir".as_ptr()), 5); assert_cwd(b"/other");
+        b.metadata_error.set(None); b.path_error.set(Some(Error::Io));
+        assert_eq!(aluminos_libc_v1_Chdir(c"/dir".as_ptr()), 5); assert_cwd(b"/other");
+        b.path_error.set(None);
+        assert_eq!(aluminos_libc_v1_Chdir(c"/dir".as_ptr()), 0);
+        b.relative_open_hook.set(Some(cwd_io_reentry));
+        assert_eq!(aluminos_libc_v1_Chdir(c"child".as_ptr()), 0); assert_cwd(b"/dir/child");
+        b.reenter_metadata.set(false);
         aluminos_libc_v1_Yield();
         aluminos_libc_v1_Fini();
         aluminos_libc_v1_Fini();

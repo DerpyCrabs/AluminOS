@@ -51,6 +51,11 @@ pub struct Backend {
     pub allocation_hook: Cell<Option<fn(&Backend)>>,
     pub open_hook: Cell<Option<fn(&Backend)>>,
     pub relative_open_hook: Cell<Option<fn(&Backend)>>,
+    pub mkdir_hook: Cell<Option<fn(&Backend)>>,
+    pub created_directories: RefCell<Vec<(Vec<u8>, Permissions)>>,
+    pub metadata_error: Cell<Option<Error>>,
+    pub path_error: Cell<Option<Error>>,
+    pub deny_search: Cell<bool>,
     pub mapping_hook: Cell<Option<fn(&Backend)>>,
     pub bad_alignment: Cell<bool>,
     pub bad_size: Cell<bool>,
@@ -81,6 +86,8 @@ impl Backend {
             allocation_hook: Cell::new(None),
             open_hook: Cell::new(None),
             relative_open_hook: Cell::new(None),
+            mkdir_hook: Cell::new(None), created_directories: RefCell::new(Vec::new()),
+            metadata_error: Cell::new(None), path_error: Cell::new(None), deny_search: Cell::new(false),
             mapping_hook: Cell::new(None),
             bad_alignment: Cell::new(false),
             bad_size: Cell::new(false),
@@ -140,6 +147,19 @@ unsafe impl NativeServices for Backend {
         full.extend_from_slice(path);
         self.open(&full, options)
     }
+    fn create_directory(&self, path: &[u8], permissions: Permissions) -> Result<()> {
+        if let Some(hook) = self.mkdir_hook.take() { hook(self); }
+        self.created_directories.borrow_mut().push((path.to_vec(), permissions));
+        Ok(())
+    }
+    fn relative_create_directory(&self, directory: &File, path: &[u8], permissions: Permissions) -> Result<()> {
+        if let Some(hook) = self.mkdir_hook.take() { hook(self); }
+        if directory.kind != FileKind::Directory { return Err(Error::NotDirectory) }
+        let mut full = directory.path.clone();
+        if full.last() != Some(&b'/') { full.push(b'/'); }
+        full.extend_from_slice(path);
+        self.create_directory(&full, permissions)
+    }
     fn snapshot_directory(&self, dir: &File) -> Result<()> {
         if self.reenter_metadata.get() { if let Some(hook) = self.hook.get() { hook(); } }
         if dir.kind != FileKind::Directory {
@@ -177,7 +197,7 @@ unsafe impl NativeServices for Backend {
         }
         self.opens.set(self.opens.get() + 1);
         Ok(File {
-            kind: if path == b"/dir" {
+            kind: if matches!(path, b"/" | b"/dir" | b"/other" | b"/dir/child") {
                 FileKind::Directory
             } else if path == b"/console" {
                 FileKind::Diagnostic
@@ -228,9 +248,11 @@ unsafe impl NativeServices for Backend {
     fn metadata(&self, file: &File) -> Result<Metadata> {
         let mut m = self.path_metadata(&file.path, true)?;
         m.kind = file.kind;
+        if m.kind == FileKind::Directory { m.permissions.execute = !self.deny_search.get(); }
         Ok(m)
     }
     fn path_metadata(&self, _: &[u8], _: bool) -> Result<Metadata> {
+        if let Some(error) = self.metadata_error.get() { return Err(error) }
         if self.reenter_metadata.get() { if let Some(hook) = self.hook.get() { hook(); } }
         Ok(Metadata {
             object: 7,
@@ -264,6 +286,8 @@ unsafe impl NativeServices for Backend {
         self.path_metadata(path, follow)
     }
     fn file_path(&self, file: &File, out: &mut [u8]) -> Result<usize> {
+        if self.reenter_metadata.get() { if let Some(hook) = self.hook.get() { hook(); } }
+        if let Some(error) = self.path_error.get() { return Err(error) }
         if out.len() < file.path.len() { return Err(Error::NameTooLong); }
         out[..file.path.len()].copy_from_slice(&file.path);
         Ok(file.path.len())
