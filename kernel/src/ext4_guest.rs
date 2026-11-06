@@ -194,8 +194,32 @@ fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Ba
     session.close(directory).map_err(|_|"session close directory")?;
     session.close(first).map_err(|_|"session close first")?;
     session.close(second).map_err(|_|"session close second")?;
-    let _device=session.release().map_err(|_|"session release")?;
+    let device=session.release().map_err(|_|"session release")?;
     writeln!(out,"AluminOS: EXT4 writable handles=3 directories=1 aliases=coherent mutations=2 syncs=3 release=clean").map_err(|_|"console")?;
+    let mut open=aluminos_ext4::OpenPath::start(device,"/orphan-a").map_err(|_|"orphan open")?;let mut handle=None;
+    for _ in 0..2_000_000{if let Some(done)=open.poll().map_err(|_|"orphan poll")?{handle=Some(done);break}}
+    let (session,a)=aluminos_ext4::ReadSession::from_handle(handle.ok_or("orphan timeout")?).map_err(|_|"orphan adopt")?;
+    let mut session=session.into_writable().map_err(|_|"orphan writable")?;
+    session.open_path("/orphan-b").map_err(|_|"orphan b open")?;
+    let aluminos_ext4::SessionEvent::Opened(b)=write_session_event(&mut session)? else{return Err("orphan b event")};
+    session.open_inode(15).map_err(|_|"orphan alias open")?;
+    let aluminos_ext4::SessionEvent::Opened(alias)=write_session_event(&mut session)? else{return Err("orphan alias event")};
+    session.open_directory("/").map_err(|_|"orphan root open")?;
+    let aluminos_ext4::SessionEvent::Opened(root)=write_session_event(&mut session)? else{return Err("orphan root event")};
+    for name in ["orphan-a","orphan-b"]{
+        session.unlink(root,name,123456789,0).map_err(|_|"orphan unlink")?;
+        if !matches!(write_session_event(&mut session)?,aluminos_ext4::SessionEvent::Unlinked{..}){return Err("orphan unlink event")}
+    }
+    session.close(b).map_err(|_|"orphan alias close")?;
+    session.close(a).map_err(|_|"orphan middle close")?;
+    if !matches!(write_session_event(&mut session)?,aluminos_ext4::SessionEvent::Closed(id) if id==a){return Err("orphan middle event")}
+    session.read_at(alias,0,1).map_err(|_|"orphan alias read")?;
+    if !matches!(write_session_event(&mut session)?,aluminos_ext4::SessionEvent::Read(bytes) if bytes.is_empty()){return Err("orphan alias content")}
+    session.close(alias).map_err(|_|"orphan final close")?;
+    if !matches!(write_session_event(&mut session)?,aluminos_ext4::SessionEvent::Closed(id) if id==alias){return Err("orphan final event")}
+    session.close(root).map_err(|_|"orphan root close")?;let _device=session.release().map_err(|_|"orphan release")?;
+    writeln!(out,"AluminOS: EXT4 orphans=2 close=non-lifo aliases=coherent release=clean").map_err(|_|"console")?;
+
     Ok(())
 }
 

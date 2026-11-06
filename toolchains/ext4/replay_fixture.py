@@ -106,6 +106,8 @@ def seed(image,primary=False):
         overwrite.extend((mapping[i]*4096,list(record)) for i,record in enumerate(records,1))
         from append_oracle import expected
         overwrite.extend(expected(image,clean,inode_page,inode_block,inode_offset,inode_seed,mapping,final_header,tx,crc))
+        from lifecycle_oracle import expected as lifecycle
+        overwrite.extend(lifecycle(image,overwrite,mapping,tx,crc))
     return dict(target=target*4096,journal=mapping[0]*4096,empty=list(empty),clean=list(clean),overwrite=overwrite)
 
 if __name__=='__main__':

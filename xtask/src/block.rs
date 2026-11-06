@@ -47,6 +47,8 @@ impl TestDisk {
         let stat=fs::read_to_string(directory.join("ext4-stat.stdout")).map_err(|e|e.to_string())?;
         if !stat.starts_with("Inode: 12 ") || !stat.contains("Size: 69632") || !stat.contains("(ETB0)") {return Err("unexpected ext4 fixture inode/size/extent depth".into());}
         run(Command::new("debugfs").args(["-w","-R"]).arg(format!("write {} /lost+found/nested",payload.display())).arg(&path),"populate-nested")?;
+        let empty=directory.join("ext4-empty.bin");fs::write(&empty,[]).map_err(|e|e.to_string())?;
+        for name in ["orphan-a","orphan-b"] {run(Command::new("debugfs").args(["-w","-R"]).arg(format!("write {} /{name}",empty.display())).arg(&path),name)?;}
         run(Command::new("e2fsck").arg("-fn").arg(&path),"before-fsck")?;
         file.sync_all().map_err(|e|e.to_string())?;
         let mut initial=Vec::new();file.read_to_end(&mut initial).map_err(|e|e.to_string())?;
@@ -142,6 +144,7 @@ impl TestDisk {
             for (offset,bytes) in &self.overwrite {expected[*offset..*offset+4096].copy_from_slice(bytes);}
         }
         if actual != expected {
+            fs::write(self.path.with_file_name("block-expected.raw"),&expected).map_err(|e|e.to_string())?;
             let differences:Vec<_>=actual.iter().zip(&expected).enumerate().filter_map(|(offset,(a,b))|(a!=b).then_some(offset)).take(8).collect();
             return Err(format!("whole test image differs at bytes {differences:?}; only the intended ranges may change"));
         }
@@ -319,6 +322,6 @@ pub fn classify_ext4(serial: &str) -> Result<(), String> {
 
 pub fn classify_ext4_replay(serial: &str) -> Result<(), String> {
     let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ") || line.starts_with("AluminOS: TEST ") || line.starts_with("AluminOS: BLOCK FAIL")).collect();
-    if lines != ["AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved", "AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2 mount=verified paths=verified", "AluminOS: EXT4 overwrite offset=113 bytes=2711 data=journaled inode=journaled checkpoint=verified", "AluminOS: EXT4 append bytes=4096 size=73728 allocation=journaled checkpoint=verified", "AluminOS: EXT4 writable handles=3 directories=1 aliases=coherent mutations=2 syncs=3 release=clean", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 replay evidence".into());}
+    if lines != ["AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved", "AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2 mount=verified paths=verified", "AluminOS: EXT4 overwrite offset=113 bytes=2711 data=journaled inode=journaled checkpoint=verified", "AluminOS: EXT4 append bytes=4096 size=73728 allocation=journaled checkpoint=verified", "AluminOS: EXT4 writable handles=3 directories=1 aliases=coherent mutations=2 syncs=3 release=clean", "AluminOS: EXT4 orphans=2 close=non-lifo aliases=coherent release=clean", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 replay evidence".into());}
     Ok(())
 }
