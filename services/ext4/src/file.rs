@@ -374,3 +374,7 @@ pub use session::{ReadMount,ReadSession,FileId,SessionEvent};
 #[path="overwrite.rs"]
 mod overwrite;
 pub use overwrite::Overwrite;
+
+#[path="append.rs"]
+mod append;
+pub use append::Append;

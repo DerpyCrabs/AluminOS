@@ -757,3 +757,139 @@ fn primary_commit_rejects_corrupt_identity_and_neighbor_changes_before_writes() 
         assert_eq!(state.borrow().writes,before);
     }
 }
+
+fn append_file(disk:Disk,input:&[u8])->Disk {
+    let mut append=open_file(disk).append(input,123456789,123456789).unwrap();
+    for _ in 0..10000 {if let Some(done)=append.poll().unwrap(){return checkpoint(done);}}
+    panic!("append timeout")
+}
+fn save_image(state:&State,label:&str)->std::path::PathBuf {
+    let source=std::path::PathBuf::from(std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap());
+    let output=source.parent().unwrap().join(format!("native-{label}-{}.raw",std::process::id()));
+    std::fs::copy(&source,&output).unwrap();
+    use std::io::Write;
+    let mut image=std::fs::OpenOptions::new().write(true).open(&output).unwrap();
+    for (&sector,bytes) in &state.stable {image.seek(SeekFrom::Start(sector*512)).unwrap();image.write_all(bytes).unwrap();}
+    image.sync_all().unwrap();output
+}
+#[test]
+fn native_append_extends_file_and_preserves_allocations_across_reopen() {
+    let (disk,state)=setup();let mut disk=clean_disk(disk);
+    let mut expected=read_contents(fresh_stable(state.borrow().stable.clone()));
+    let free=u32::from_le_bytes(state.borrow().stable[&2][12..16].try_into().unwrap());
+    for length in [4096,65536,513] {
+        let input:Vec<u8>=(0..length).map(|i|((i*19+3)%251) as u8).collect();
+        disk=append_file(disk,&input);expected.extend(input);
+        assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())),expected);
+    }
+    assert_eq!(u32::from_le_bytes(state.borrow().stable[&2][12..16].try_into().unwrap()),free-18);
+    drop(disk);
+    let path=save_image(&state.borrow(),"append");
+    let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+    assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+    let cat=std::process::Command::new("debugfs").args(["-R","cat /extent-probe"]).arg(&path).output().unwrap();
+    assert!(cat.status.success());assert_eq!(cat.stdout,expected);
+    let map=std::process::Command::new("debugfs").args(["-R","bmap /extent-probe 34"]).arg(&path).output().unwrap();
+    let last=String::from_utf8(map.stdout).unwrap().trim().parse::<u64>().unwrap()*8;
+    assert!(state.borrow().stable[&last][513..].iter().all(|&b|b==0),"new tail leaked old device contents");
+}
+fn block_contents(stable:&BTreeMap<u64,Vec<u8>>,sector:u64)->Vec<u8> {
+    let mut file=File::open(std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap()).unwrap();
+    let mut bytes=vec![0;4096];file.seek(SeekFrom::Start(sector*512)).unwrap();file.read_exact(&mut bytes).unwrap();
+    for (&start,data) in stable {
+        let a=(start*512).max(sector*512);let b=(start*512+data.len() as u64).min(sector*512+4096);
+        if a<b{bytes[(a-sector*512) as usize..(b-sector*512) as usize].copy_from_slice(&data[(a-start*512) as usize..(b-start*512) as usize]);}
+    }
+    bytes
+}
+#[test]
+fn append_crash_recovery_keeps_size_bitmap_counters_and_data_in_one_transaction() {
+    let (disk,state)=setup();let disk=clean_disk(disk);let old=state.borrow().stable.clone();
+    let original=read_contents(fresh_stable(old.clone()));let mut expected=original.clone();expected.extend([b'V';4096]);
+    let mut append=open_file(disk).append(&[b'V';4096],123456789,0).unwrap();let base=state.borrow().writes;
+    let mut cuts=Vec::new();let mut committed=None;
+    for _ in 0..10000 {
+        let polls=state.borrow().polls;let done=append.poll().unwrap();assert!(state.borrow().polls<=polls+1);
+        let ack=done.is_some();
+        if state.borrow().writes>base {
+            cuts.push((state.borrow().stable.clone(),ack));
+            let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,ack));
+        }
+        if ack{committed=done;break;}
+    }
+    let mut write=committed.unwrap().checkpoint().unwrap();let mut durable=None;
+    for _ in 0..1000 {
+        let done=write.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+        if done.is_some(){durable=done;break;}
+    }
+    let mut finish=durable.unwrap().finish().unwrap();let mut final_disk=None;
+    for _ in 0..1000 {
+        let done=finish.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+        if let Some(done)=done{final_disk=Some(done.into_device());break;}
+    }
+    assert_eq!(read_contents(final_disk.unwrap()),expected);
+    let new=state.borrow().stable.clone();let header=state.borrow().header.unwrap().0*8;
+    let homes:Vec<u64>=new.keys().copied().filter(|s|!(*s>=header&&*s<header+72)&&*s!=2).collect();
+    assert!(homes.len()>=6);let mut acknowledged=0;
+    for (stable,ack) in cuts {
+        let clean=stable[&2][96]&4==0;let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;
+        let disk=if clean{disk}else{clean_disk(disk)};
+        let actual=read_contents(disk);assert!(actual==original||actual==expected);
+        let accepted=actual==expected;
+        for &home in &homes {
+            assert_eq!(block_contents(&reboot.borrow().stable,home),block_contents(if accepted{&new}else{&old},home),"allocation metadata split at sector {home}");
+        }
+        if ack{assert!(accepted);acknowledged+=1;}
+    }
+    assert!(acknowledged>0);
+}
+#[test]
+fn append_refuses_busy_unaligned_oversized_and_read_failures_without_writes() {
+    for mode in 0..5 {
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        if mode==1 {patch_inode(&state,|raw|raw[4..8].copy_from_slice(&69631u32.to_le_bytes()));}
+        let mut file=open_file(disk);let before=state.borrow().writes;
+        if mode==0{file.read_at(0,1).unwrap();}
+        if mode==4{state.borrow_mut().fail_read=true;}
+        let bytes=vec![0;if mode==2{65537}else if mode==3{0}else{4096}];
+        match file.append(&bytes,200,0) {
+            Err(_)=>{},Ok(mut op)=>{
+                let mut failed=false;
+                for _ in 0..10000{match op.poll(){Ok(None)=>{},Err(_)=>{failed=true;break;},Ok(Some(_))=>panic!("invalid append committed")}}
+                assert!(failed);assert!(matches!(op.poll(),Err(Error::State)));
+            },
+        }
+        assert_eq!(state.borrow().writes,before);
+    }
+}
+
+#[test]
+fn append_distinguishes_full_disk_fragmentation_and_bad_bitmap_without_writes() {
+    for mode in 0..3 {
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        let mut descriptor=block_contents(&state.borrow().stable,8);
+        let bitmap_sector=(u64::from(u32::from_le_bytes(descriptor[..4].try_into().unwrap()))|
+            (u64::from(u32::from_le_bytes(descriptor[32..36].try_into().unwrap()))<<32))*8;
+        let mut bitmap=block_contents(&state.borrow().stable,bitmap_sector);
+        if mode==0{bitmap.fill(255);}
+        else if mode==1 {for i in 0..32768 {if i%2==1 {bitmap[i/8]|=1<<(i%8);}}}
+        let free=bitmap.iter().map(|b|b.count_zeros()).sum::<u32>();
+        let mut sb=state.borrow().stable[&2].clone();let seed=crc(!0,&sb[104..120]);
+        let sum=crc(seed,&bitmap);
+        descriptor[24..26].copy_from_slice(&(sum as u16).to_le_bytes());descriptor[56..58].copy_from_slice(&((sum>>16) as u16).to_le_bytes());
+        descriptor[12..14].copy_from_slice(&(free as u16).to_le_bytes());descriptor[44..46].copy_from_slice(&((free>>16) as u16).to_le_bytes());
+        descriptor[30..32].fill(0);let sum=crc(crc(seed,&0u32.to_le_bytes()),&descriptor[..64]);descriptor[30..32].copy_from_slice(&(sum as u16).to_le_bytes());
+        sb[12..16].copy_from_slice(&free.to_le_bytes());sb[344..348].fill(0);
+        let sum=crc(!0,&sb[..1020]);sb[1020..1024].copy_from_slice(&sum.to_le_bytes());
+        if mode==2 {bitmap[4095]^=1;}
+        {
+            let mut s=state.borrow_mut();persist(&mut s.stable,2,sb);persist(&mut s.stable,8,descriptor);persist(&mut s.stable,bitmap_sector,bitmap);
+        }
+        let mut append=open_file(disk).append(&[0;8192],200,0).unwrap();let before=state.borrow().writes;let mut error=None;
+        for _ in 0..10000 {match append.poll(){Ok(None)=>{},Err(e)=>{error=Some(e);break;},Ok(Some(_))=>panic!("invalid allocation committed")}}
+        assert_eq!(error,Some(match mode{0=>Error::NoSpace,1=>Error::Unsupported,_=>Error::Corrupt}));
+        assert_eq!(state.borrow().writes,before);
+    }
+}

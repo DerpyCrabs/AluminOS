@@ -273,3 +273,35 @@ int aluminos_ext4_inode_grow(const void *super,size_t slen,uint64_t capacity,
     ext4_inode_csum_set(&ei.vfs_inode,raw,&ei);
     __builtin_memcpy(data,storage.bytes,256);return 0;
 }
+
+/* Native placement policy over an admitted Linux bitmap. Mutation remains in
+ * ext4_mb_mark_context's imported core. Return -28 only for a genuinely full
+ * group; -95 distinguishes fragmentation/unsupported lazy initialization. */
+int aluminos_ext4_bitmap_find(const void *super,size_t slen,uint64_t capacity,
+                             uint32_t group,const void *descriptor,const void *data,
+                             uint32_t count,int (*valid)(void *,uint64_t,uint32_t),void *owner,uint64_t *output) {
+    if(!data||!valid||!output||!count||count>32768)return -EINVAL;
+    uint64_t table,blocks;
+    int error=aluminos_ext4_group(super,slen,capacity,group,descriptor,64,&table);if(error)return error;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;
+    error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
+    struct ext4_group_desc gd;__builtin_memcpy(&gd,descriptor,64);
+    if((gd.bg_flags&2)||es.s_clusters_per_group%8)return -EOPNOTSUPP;
+    struct buffer_head bh={data};
+    if(!ext4_block_bitmap_csum_verify(&sb,&gd,&bh))return -EINVAL;
+    uint64_t base=(uint64_t)group*es.s_blocks_per_group;
+    unsigned bits=(blocks-base<es.s_blocks_per_group)?blocks-base:es.s_blocks_per_group;
+    unsigned free=0,run=0,start=0,chosen=32768;
+    const unsigned char *bitmap=data;
+    for(unsigned i=0;i<32768;i++) {
+        unsigned set=(bitmap[i/8]>>(i%8))&1;
+        if(i>=bits){if(!set)return -EINVAL;continue;}
+        if(set){run=0;continue;}
+        if(!valid(owner,base+i,1))return -EINVAL;
+        free++;if(!run)start=i;run++;
+        if(run==count&&chosen==32768)chosen=start;
+    }
+    if(free!=ext4_free_group_clusters(&sb,&gd))return -EINVAL;
+    if(chosen==32768)return free?-EOPNOTSUPP:-28;
+    *output=base+chosen;return 0;
+}
