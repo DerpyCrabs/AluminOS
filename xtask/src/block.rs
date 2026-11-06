@@ -42,6 +42,7 @@ impl TestDisk {
         run(Command::new("debugfs").arg("-R").arg("stat /extent-probe").arg(&path),"stat")?;
         let stat=fs::read_to_string(directory.join("ext4-stat.stdout")).map_err(|e|e.to_string())?;
         if !stat.starts_with("Inode: 12 ") || !stat.contains("Size: 69632") || !stat.contains("(ETB0)") {return Err("unexpected ext4 fixture inode/size/extent depth".into());}
+        run(Command::new("debugfs").args(["-w","-R"]).arg(format!("write {} /lost+found/nested",payload.display())).arg(&path),"populate-nested")?;
         run(Command::new("e2fsck").arg("-fn").arg(&path),"before-fsck")?;
         file.sync_all().map_err(|e|e.to_string())?;
         let mut initial=Vec::new();file.read_to_end(&mut initial).map_err(|e|e.to_string())?;
@@ -250,6 +251,6 @@ pub fn classify_fault(serial: &str, kind: &str) -> Result<(), String> {
 
 pub fn classify_ext4(serial: &str) -> Result<(), String> {
     let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ") || line.starts_with("AluminOS: TEST ") || line.starts_with("AluminOS: BLOCK FAIL")).collect();
-    if lines != ["AluminOS: EXT4 lookup name=extent-probe inode=12 verified=true", "AluminOS: EXT4 read inode=12 bytes=69632 chunks=17 holes=8 content=verified", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 read evidence".into());}
+    if lines != ["AluminOS: EXT4 read path=/lost+found/nested bytes=69632 chunks=17 holes=8 content=verified", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 read evidence".into());}
     Ok(())
 }

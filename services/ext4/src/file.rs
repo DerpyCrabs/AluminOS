@@ -33,10 +33,11 @@ impl<D:BlockDevice> InspectFile<D> {
     }
     /// Continue only after the previous operation consumed every completion.
     /// Keep admitted journal/system ranges tied to the same exclusive device.
-    pub(crate) fn next_file(self,number:u32)->Result<Self,Error> {
+    pub(crate) fn next_file(self,number:u32)->Result<Self,Error> {self.next_inode(number,false)}
+    pub(crate) fn next_inode(self,number:u32,directory:bool)->Result<Self,Error> {
         let State::Finished(device,ranges)=self.state else {return Err(Error::State);};
         if number==ranges.journal {return Err(Error::Unsupported);}
-        Ok(Self{state:State::Inode(ReadInode::start(device,number)?,ranges,false),number,superblock:self.superblock,directory:false,context:None})
+        Ok(Self{state:State::Inode(ReadInode::start(device,number)?,ranges,false),number,superblock:self.superblock,directory,context:None})
     }
     pub fn poll(&mut self)->Result<Option<FileEvent>,Error> {
         let state=core::mem::replace(&mut self.state,State::Terminal);

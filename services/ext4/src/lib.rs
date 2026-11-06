@@ -60,3 +60,6 @@ pub use file::{InspectFile,FileEvent};
 
 mod directory;
 pub use directory::InspectDirectory;
+
+mod path;
+pub use path::InspectPath;

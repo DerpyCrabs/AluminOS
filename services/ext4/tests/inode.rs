@@ -94,7 +94,7 @@ fn corruption_at_each_stage_prevents_later_io_and_handle_publication() {
 }
 #[test]
 fn unallocated_inode_is_rejected_before_reading_its_table_entry() {
-    let (disk,trace)=setup(0);let mut op=ReadInode::start(disk,13).unwrap();
+    let (disk,trace)=setup(0);let mut op=ReadInode::start(disk,14).unwrap();
     loop {match op.poll() {Ok(None)=>{},Err(Error::NotFound)=>break,other=>panic!("{other:?}")}}
     assert_eq!(trace.borrow().requests.len(),3);
 }
@@ -261,4 +261,32 @@ fn directory_match_opens_on_same_device_without_repeating_volume_admission() {
     let mut lookup=InspectDirectory::start(disk,2,b"extent-probe").unwrap();
     for _ in 0..100 {if lookup.poll().is_err(){break;}}
     assert!(matches!(lookup.open_file(),Err(Error::State)));
+}
+
+#[test]
+fn canonical_paths_traverse_multiple_directory_blocks_without_readmitting_volume() {
+    use aluminos_ext4::{InspectPath,FileEvent};
+    for path in ["/extent-probe","/lost+found/nested"] {
+        let (disk,trace)=setup(0);let mut op=InspectPath::start(disk,path).unwrap();
+        let mut bytes=Vec::new();let mut ended=false;
+        for _ in 0..300 {
+            let before=trace.borrow().polls;let event=op.poll().unwrap();
+            assert!(trace.borrow().polls<=before+1);
+            match event {Some(FileEvent::Chunk{offset,bytes:chunk})=>{assert_eq!(offset,bytes.len() as u64);bytes.extend(chunk);},Some(FileEvent::End)=>{ended=true;break;},None=>{}}
+        }
+        assert!(ended);assert_eq!(bytes.len(),17*4096);
+        for (i,b) in bytes.into_iter().enumerate(){let block=i/4096;assert_eq!(b,if block%2==0 {65+block as u8} else {0});}
+        assert!(matches!(op.poll(),Err(Error::State)));
+        // Only the initial journal admission and per-inode superblock reads.
+        assert_eq!(trace.borrow().requests.iter().filter(|&&(lba,n)|lba==2&&n==2).count(),if path=="/extent-probe" {4} else {5});
+    }
+    for path in ["", "/", "relative", "/a/", "/a//b", "/./a", "/a/../b", "/a\0b"] {
+        let (disk,trace)=setup(0);assert!(matches!(InspectPath::start(disk,path),Err(Error::Unsupported)));
+        assert!(trace.borrow().requests.is_empty());
+    }
+    for (path,wanted) in [("/lost+found/absent",Error::NotFound),("/extent-probe/child",Error::Unsupported)] {
+        let (disk,_)=setup(0);let mut op=InspectPath::start(disk,path).unwrap();let mut found=false;
+        for _ in 0..300 {match op.poll(){Ok(None)=>{},Err(e)=>{assert_eq!(e,wanted);found=true;break;},other=>panic!("{other:?}")}}
+        assert!(found);assert!(matches!(op.poll(),Err(Error::State)));
+    }
 }
