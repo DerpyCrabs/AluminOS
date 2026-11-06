@@ -65,7 +65,9 @@ function addressShortcut(event: KeyboardEvent) {
   } else owner.patch({ launcher: true, serverOpen: false })
 }
 function applyTheme(theme: Theme) {
-  document.documentElement.setAttribute('data-theme', resolveTheme(theme, (systemPreference?.matches ?? false)))
+  const resolved = resolveTheme(theme, (systemPreference?.matches ?? false))
+  if (document.documentElement.getAttribute('data-theme') !== resolved)
+    document.documentElement.setAttribute('data-theme', resolved)
 }
 function selectTheme(theme: Theme) {
   if (!perform(() => accepted(bridge().setTheme(theme.palette, theme.mode)))) return

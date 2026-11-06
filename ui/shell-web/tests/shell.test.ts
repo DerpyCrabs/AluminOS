@@ -81,6 +81,24 @@ test('compiled shell routes controls through native identities and refreshes on 
     assert.equal(document.querySelectorAll('.desktop').length, 1)
     assert.equal(document.querySelector('.titlebar'), null, 'root surface contains no window decorations')
     assertRegions()
+    const themeMutations: unknown[] = []
+    const themeObserver = new window.MutationObserver(records => themeMutations.push(...records))
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+    const beforeMove = state
+    state = { ...state, revision: 'translated-window', windows: state.windows.map((item, index) =>
+      index === 0 ? { ...item, bounds: { ...item.bounds, x: item.bounds.x + 20 } } : item) }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    assert.equal(themeMutations.length, 0, 'moving a native window must not rewrite the root theme attribute')
+    state = { ...beforeMove, revision: 'changed-native-theme', theme: { palette: 'cosmic-night', mode: 'light' } }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
+    assert.equal(document.documentElement.getAttribute('data-theme'), 'cosmic-night-light')
+    assert.equal(themeMutations.length, 1, 'a real native theme change updates the root once')
+    themeObserver.disconnect()
+    state = { ...beforeMove, revision: 'restored-native-theme' }
+    window.dispatchEvent(new window.Event('aluminos-shell-state'))
+    await settle()
     const commitCount = commits.length
     state = { ...state, revision: 'new-layout-same-regions', layoutRevision: '2' }
     window.dispatchEvent(new window.Event('aluminos-shell-state'))
