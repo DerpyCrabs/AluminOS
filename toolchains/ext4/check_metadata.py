@@ -44,9 +44,9 @@ def check(root, work, source, invocation):
     include = root/'toolchains/ext4'
     common = ['-std=c11','-Wall','-Wextra','-Werror','-I'+str(include),'-I'+str(work)]
     lib = work/'metadata.so'
-    subprocess.run(['cc',*common,'-shared','-fPIC',str(unit),str(include/'metadata_entry.c'),str(include/'inode_entry.c'),str(include/'extent_entry.c'),str(include/'journal_entry.c'),str(include/'directory_entry.c'),str(include/'recovery_entry.c'),str(include/'scan_entry.c'),'-o',str(lib)],check=True)
+    subprocess.run(['cc',*common,'-shared','-fPIC',str(unit),str(include/'metadata_entry.c'),str(include/'inode_entry.c'),str(include/'extent_entry.c'),str(include/'journal_entry.c'),str(include/'directory_entry.c'),str(include/'recovery_entry.c'),str(include/'scan_entry.c'),str(include/'writer_entry.c'),'-o',str(lib)],check=True)
     for target in ('aarch64-none-elf','x86_64-none-elf'):
-        for file in (unit,include/'metadata_entry.c',include/'inode_entry.c',include/'extent_entry.c',include/'journal_entry.c',include/'directory_entry.c',include/'recovery_entry.c',include/'scan_entry.c'):
+        for file in (unit,include/'metadata_entry.c',include/'inode_entry.c',include/'extent_entry.c',include/'journal_entry.c',include/'directory_entry.c',include/'recovery_entry.c',include/'scan_entry.c',include/'writer_entry.c'):
             subprocess.run(['clang','--target='+target,'-ffreestanding',*common,'-c',str(file),'-o',str(work/(target+'-'+file.stem+'.o'))],check=True)
     image = invocation/'fixture.raw'
     with image.open('xb') as f: f.truncate(128*1024*1024)
@@ -133,10 +133,12 @@ def check(root, work, source, invocation):
     scan_cases=check_scan(lib)
     from check_replay import check as check_replay
     replay_cases=check_replay(lib)
+    from check_writer import check as check_writer
+    writer_cases=check_writer(lib)
     from check_interop import check as check_interop
     interop_cases=check_interop(lib,retained,work,invocation)
     recovery_fixture=work/('interop-'+invocation.name)/'committed-dirty.raw'
     recovery_journal=recovery_fixture.with_name('committed-journal.bin')
-    report=dict(recovery_fixture=str(recovery_fixture),recovery_journal=str(recovery_journal),interop_cases=interop_cases,replay_cases=replay_cases,scan_cases=scan_cases,recovery_cases=recovery_cases,directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
+    report=dict(writer_cases=writer_cases,recovery_fixture=str(recovery_fixture),recovery_journal=str(recovery_journal),interop_cases=interop_cases,replay_cases=replay_cases,scan_cases=scan_cases,recovery_cases=recovery_cases,directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
     (invocation/'ext4-metadata.json').write_text(json.dumps(report,indent=2)+'\n')
     return report

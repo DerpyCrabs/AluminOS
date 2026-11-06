@@ -19,6 +19,7 @@ def prepare(source,work):
     (work/'recovery_functions.h').write_text(recovered)
     start=recovery.index('static int scan_revoke_records(journal_t *journal,');end=recovery.index('\n}\n',start)+3
     (work/'revoke_functions.h').write_text(recovery[:recovery.index('#ifndef')]+recovery[start:end]+'\n')
+    commit=(source/'fs/jbd2/commit.c').read_text()
     journal=(source/'fs/jbd2/journal.c').read_text()
     tags=recovery[:recovery.index('#ifndef')]
     for unit,signature in ((journal,'size_t journal_tag_bytes('),(recovery,'static inline unsigned long long read_tag_block('),(recovery,'static int count_tags(')):
@@ -62,3 +63,16 @@ def prepare(source,work):
     text+='journal_superblock_t *sb = journal->j_superblock;\n'
     text+=source[begin:end]+'}\n'
     (work/'journal_functions.h').write_text(text)
+
+    writer=commit[:commit.index('#include')]
+    for signature in ('static void jbd2_commit_block_csum_set(', 'static void write_tag_block(', 'static void jbd2_block_tag_csum_set('):
+        start=commit.index(signature);end=commit.index('\n}\n',start)+3
+        function=commit[start:end]
+        # Our transaction owns a contiguous payload; no Linux folio mapping.
+        function=function.replace('kmap_local_folio(bh->b_folio, bh_offset(bh))','(__u8 *)bh->b_data').replace('kunmap_local(addr);','/* native owned buffer */')
+        writer+=function+'\n'
+    writer+=journal[:journal.index('#include')]
+    for signature in ('void jbd2_descriptor_block_csum_set(', 'size_t journal_tag_bytes('):
+        start=journal.index(signature);end=journal.index('\n}\n',start)+3
+        writer+='static '+journal[start:end]+'\n'
+    (work/'writer_functions.h').write_text(writer)

@@ -34,11 +34,15 @@ def check(lib,image,work,invocation):
         struct.pack_into('>I',block,offset,0);struct.pack_into('>I',block,offset,crc(seed,bytes(block),4096));return bytes(block)
     def commit(seq):
         b=bytearray(4096);struct.pack_into('>III',b,0,0xc03b3998,2,seq);struct.pack_into('>Q',b,48,100+seq);return signed(b,16)
+    class Input(C.Structure):_fields_=[('block',C.c_uint64),('data',C.c_ubyte*4096)]
+    encode=C.CDLL(str(lib)).aluminos_jbd2_encode
+    encode.argtypes=[C.c_uint32,C.c_uint32,C.c_void_p,C.c_uint64,C.c_void_p,C.c_size_t,C.c_uint64,C.c_uint32,C.c_void_p,C.c_size_t]
     def tx(seq,payload):
-        b=bytearray(4096);struct.pack_into('>III',b,0,0xc03b3998,1,seq)
-        csum=crc(crc(seed,struct.pack('>I',seq),4),payload,4096)
-        struct.pack_into('>IIII',b,12,target,8,0,csum);b[28:44]=uuid
-        return [signed(b),payload,commit(seq)]
+        source=Input();source.block=target;source.data[:]=payload
+        output=C.create_string_buffer(3*4096)
+        assert encode(features,seq,uuid,image.stat().st_size//4096,C.byref(source),1,100+seq,0,output,len(output))==0
+        data=bytes(output)
+        return [data[n:n+4096] for n in range(0,len(data),4096)]
     def revoke(seq):
         b=bytearray(4096);struct.pack_into('>IIIII',b,0,0xc03b3998,5,seq,20,target);return signed(b)
     a=b'R'*4096;b=b'S'*4096
@@ -105,5 +109,5 @@ def check(lib,image,work,invocation):
         assert fsck.returncode==0,(name,'post-recovery fsck',fsck.stdout,fsck.stderr)
         results.append(dict(case=name,dirty_image=str(dirty),oracle_image=str(oracle),replayed_blocks=count.value,
                             file_sha256=hashlib.sha256(dump.stdout).hexdigest(),e2fsck_exit=recovery.returncode,post_fsck_exit=fsck.returncode))
-    (invocation/'recovery-interop.json').write_text(json.dumps(dict(passed=True,cases=results,scope='synthetic transactions on ext4 images; native replay in memory compared with e2fsck disk recovery; no native durable writes'),indent=2)+'\n')
+    (invocation/'recovery-interop.json').write_text(json.dumps(dict(passed=True,cases=results,scope='native Linux-derived transaction encoder on ext4 images; native replay in memory compared with e2fsck disk recovery; no native durable writes'),indent=2)+'\n')
     return len(results)
