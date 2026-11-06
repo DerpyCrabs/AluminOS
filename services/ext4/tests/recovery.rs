@@ -2607,6 +2607,21 @@ fn directory_moves_update_parents_preserve_handles_and_reject_cycles(){
         session.rename_to_noreplace(root,"lost+found",dest,"moved",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Renamed{..}));
         session.symlink(moving,"up",b"../moved/nested",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
         session.open_path("/destination/moved/up").unwrap();let SessionEvent::Opened(file)=session_event(&mut session)else{panic!("file")};session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==expected[..4]));session.close(file).unwrap();
+        // A retained capability follows the moved inode, not its former path.
+        for path in ["nested","./nested","../moved/nested","../../destination/moved/nested","up"] {
+            session.open_relative(moving,path,false).unwrap();
+            let SessionEvent::Opened(file)=session_event(&mut session)else{panic!("relative open")};
+            session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==expected[..4]));
+            session.close(file).unwrap();
+        }
+        for path in [".","..","../.."] {
+            session.open_relative(moving,path,true).unwrap();let SessionEvent::Opened(file)=session_event(&mut session)else{panic!("relative directory")};
+            let expected_id=match path{"."=>moving,".."=>dest,_=>root};
+            assert_eq!(session.metadata(file).unwrap().inode,session.metadata(expected_id).unwrap().inode);
+            session.close(file).unwrap();
+        }
+        assert_eq!(session.open_relative(old,"nested",false),Err(Error::Unsupported));
+        assert_eq!(session.open_relative(moving,"/destination",true),Err(Error::Unsupported));
         for destination in [dest,moving]{
             let stable=state.borrow().stable.clone();let writes=state.borrow().writes;
             session.rename_to_noreplace(root,"destination",destination,"cycle",123456791,0).unwrap();let mut rejected=false;

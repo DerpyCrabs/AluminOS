@@ -65,3 +65,14 @@ pub(crate) fn prepare(path:&str)->Result<Vec<u8>,Error> {
     owned.extend_from_slice(path.as_bytes());
     Ok(owned)
 }
+
+/// Relative capability lookup permits dot components; resolution validates every
+/// traversed inode. Absolute paths belong to the separate root-based operation.
+pub(crate) fn prepare_relative(path:&str)->Result<Vec<u8>,Error>{
+    if path.is_empty()||path.starts_with('/')||path.len()>4096{return Err(Error::Unsupported)}
+    for component in path.split('/'){
+        if component.is_empty()||component.len()>255||component.as_bytes().contains(&0){return Err(Error::Unsupported)}
+    }
+    let mut owned=Vec::new();owned.try_reserve_exact(path.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+    owned.extend_from_slice(path.as_bytes());Ok(owned)
+}

@@ -273,6 +273,18 @@ impl<D:BlockDevice> ReadSession<D> {
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed) else {unreachable!()};
         self.state=State::Resolving(super::resolve::Resolve::start(device,ranges,path,directory,self.journal.as_ref())?);Ok(())
     }
+    /// Resolve from the inode retained by an open directory, even after rename.
+    /// The volume owner serializes resolution against namespace mutations.
+    pub fn open_relative(&mut self,parent:FileId,path:&str,directory:bool)->Result<(),Error>{
+        if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
+        if self.kind(parent)?!=FileKind::Directory{return Err(Error::Unsupported)}
+        let number=self.files[self.index(parent)?].file.as_ref().ok_or(Error::State)?.inode.number;
+        let path=crate::path::prepare_relative(path)?;
+        if self.files.len()>=64||self.next==u64::MAX{return Err(Error::Io(aluminos_block::Error::Resources))}
+        self.files.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
+        self.state=State::Resolving(super::resolve::Resolve::start_at(device,ranges,number,path,directory,self.journal.as_ref())?);Ok(())
+    }
     pub fn readlink(&mut self,directory:FileId,name:&str)->Result<(),Error>{
         super::namespace::validate_name(name.as_bytes())?;
         if !matches!(self.state,State::Idle(..)){return Err(Error::State)}

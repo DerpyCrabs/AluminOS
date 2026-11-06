@@ -65,6 +65,12 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapH
             opened.sync(false).expect("ext4 client restore sync");
             assert!(matches!(opened.read_directory(None), Err(Error::Unsupported)));
             let directory = channel.open_owned(thread, "/native", true).expect("ext4 client directory");
+            let relative = directory.open_relative("renamed/../hard", false).expect("ext4 relative client open");
+            assert_eq!(relative.metadata().unwrap().inode, stat.inode);
+            let mut relative_bytes = [0; 2];
+            assert_eq!(relative.read_at(0, &mut relative_bytes), Ok(2));
+            assert_eq!(relative_bytes, [3,20]);
+            drop(relative);
             let page = directory.read_directory(None).expect("ext4 client listing");
             assert_eq!(page.next(), None);
             assert_eq!(page.entries().len(), 5);

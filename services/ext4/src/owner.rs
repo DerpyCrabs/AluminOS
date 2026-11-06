@@ -16,6 +16,7 @@ pub struct RequestId { owner: u64, sequence: u64 }
 
 pub enum Request {
     Open { path: String, directory: bool },
+    OpenRelative { parent: FileId, path: String, directory: bool },
     Metadata(FileId),
     PathMetadata { path: String, follow: bool },
     Read { file: FileId, offset: u64, length: usize },
@@ -39,7 +40,7 @@ impl Request {
         let string = |s: &String, max| if s.len() <= max { Ok(s.capacity()) } else { Err(Error::Unsupported) };
         let pair = |a: &String, b: &String| string(a,255)?.checked_add(string(b,255)?).ok_or(Error::Io(aluminos_block::Error::Resources));
         let amount = match self {
-            Self::Open{path,..}|Self::PathMetadata{path,..} => string(path,4096)?,
+            Self::Open{path,..}|Self::OpenRelative{path,..}|Self::PathMetadata{path,..} => string(path,4096)?,
             Self::Read{length,..} => { if *length>65536{return Err(Error::Unsupported)} *length },
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
             Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
@@ -123,6 +124,7 @@ impl<D:BlockDevice> Owner<D> {
         let s=&mut self.session;
         match request {
             Request::Open{path,directory}=>if directory{s.open_directory(&path)?}else{s.open_path(&path)?},
+            Request::OpenRelative{parent,path,directory}=>s.open_relative(parent,&path,directory)?,
             Request::Metadata(id)=>return s.metadata(id).map(|m|Some(SessionEvent::Metadata(m))),
             Request::PathMetadata{path,follow}=>s.path_metadata(&path,follow)?,
             Request::Read{file,offset,length}=>s.read_at(file,offset,length)?,

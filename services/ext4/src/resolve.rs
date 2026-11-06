@@ -5,11 +5,14 @@ use alloc::vec::Vec;
 use aluminos_block::BlockDevice;
 use crate::{Error,Inode,ReadInode,ReservedRanges,InspectDirectory,InspectFile};
 use super::{JournalLease,readlink::ReadLink};
-enum State<D:BlockDevice>{Inode(ReadInode<D>,ReservedRanges,bool),At(D,ReservedRanges,Inode,Vec<u8>),Lookup(InspectDirectory<D>),Link(ReadLink<D>),Idle(D,ReservedRanges),Failed}
+enum State<D:BlockDevice>{Inode(ReadInode<D>,ReservedRanges,bool),At(D,ReservedRanges,Inode,Vec<u8>),Lookup(InspectDirectory<D>,bool),Link(ReadLink<D>),Idle(D,ReservedRanges),Failed}
 pub(crate) struct Resolve<D:BlockDevice>{state:State<D>,remaining:Vec<u8>,parents:Vec<u32>,directory:bool,links:u8,metadata:bool,follow_final:bool}
 impl<D:BlockDevice> Resolve<D>{
     pub(crate) fn start(device:D,ranges:ReservedRanges,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>)->Result<Self,Error>{
-        let reader=Self::inode(device,2,journal)?;
+        Self::start_at(device,ranges,2,path,directory,journal)
+    }
+    pub(crate) fn start_at(device:D,ranges:ReservedRanges,number:u32,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>)->Result<Self,Error>{
+        let reader=Self::inode(device,number,journal)?;
         Ok(Self{state:State::Inode(reader,ranges,true),remaining:path,parents:Vec::new(),directory,links:0,metadata:false,follow_final:true})
     }
     pub(crate) fn from_root(device:D,ranges:ReservedRanges,inode:Inode,s:Vec<u8>,path:Vec<u8>)->Self{
@@ -62,7 +65,15 @@ impl<D:BlockDevice> Resolve<D>{
                 let name=&self.remaining[start..end];
                 if name==b"."||name==b".."{
                     let up=name==b"..";self.remaining.drain(..end);
-                    if up{let number=self.parents.pop().unwrap_or(2);self.state=State::Inode(Self::inode(device,number,journal)?,ranges,true);}else{self.state=State::At(device,ranges,inode,s);}return Ok(None)
+                    if up {
+                        if let Some(number)=self.parents.pop(){self.state=State::Inode(Self::inode(device,number,journal)?,ranges,true);}
+                        else {
+                            // An open directory may have been renamed. Its checked
+                            // on-disk dotdot is authoritative, never a cached path.
+                            let reader=InspectFile::from_inode(device,ranges,inode,s)?;
+                            self.state=State::Lookup(InspectDirectory::with_reader(reader,b"..")?,true);
+                        }
+                    }else{self.state=State::At(device,ranges,inode,s);}return Ok(None)
                 }
                 if name.len()>255||name.contains(&0){self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
                 // Push the containing directory only when consuming an actual
@@ -70,11 +81,11 @@ impl<D:BlockDevice> Resolve<D>{
                 if self.parents.len()>=2048{self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
                 self.parents.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;self.parents.push(inode.number);
                 let reader=InspectFile::from_inode(device,ranges,inode,s)?;
-                let lookup=InspectDirectory::with_reader(reader,name)?;self.remaining.drain(..end);self.state=State::Lookup(lookup);Ok(None)
+                let lookup=InspectDirectory::with_reader(reader,name)?;self.remaining.drain(..end);self.state=State::Lookup(lookup,false);Ok(None)
             },
-            State::Lookup(mut lookup)=>match lookup.poll(){
-                Ok(None)=>{self.state=State::Lookup(lookup);Ok(None)},
-                Ok(Some(number))=>{let (d,r)=lookup.into_admitted()?;if number==r.journal{return Err(Error::Corrupt)}self.state=State::Inode(Self::inode(d,number,journal)?,r,false);Ok(None)},
+            State::Lookup(mut lookup,at)=>match lookup.poll(){
+                Ok(None)=>{self.state=State::Lookup(lookup,at);Ok(None)},
+                Ok(Some(number))=>{let (d,r)=lookup.into_admitted()?;if number==r.journal{return Err(Error::Corrupt)}self.state=State::Inode(Self::inode(d,number,journal)?,r,at);Ok(None)},
                 Err(e @ (Error::NotFound|Error::Unsupported))=>{let (d,r)=lookup.into_admitted()?;self.state=State::Idle(d,r);Err(e)},
                 Err(e)=>Err(e),
             },
