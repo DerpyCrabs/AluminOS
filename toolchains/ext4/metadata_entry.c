@@ -111,3 +111,17 @@ int aluminos_ext4_begin_write(const void *bytes,size_t length,uint64_t capacity,
     es.s_feature_incompat|=4U;es.s_checksum=ext4_superblock_csum(&es);
     __builtin_memcpy(output,&es,1024);return 0;
 }
+
+/* Merge privately staged clean-view metadata back into its recovery owner.
+ * Never publish the private view: retain the actual orphan head and recovery
+ * bit, and reject geometry/journal changes before returning any output. */
+int aluminos_ext4_recovery_update(const void *actual,const void *staged,uint64_t capacity,void *output) {
+    if(!output)return -EINVAL;
+    uint64_t blocks;int error=probe(actual,1024,capacity,&blocks,2);if(error)return error;
+    error=probe(staged,1024,capacity,&blocks,0);if(error)return error;
+    struct ext4_super_block a,b;__builtin_memcpy(&a,actual,1024);__builtin_memcpy(&b,staged,1024);
+    if(!(a.s_feature_incompat&4))return -EINVAL;
+    b.s_feature_incompat|=4;b.s_last_orphan=a.s_last_orphan;b.s_checksum=ext4_superblock_csum(&b);
+    error=aluminos_ext4_replayed_super(actual,&b,capacity);if(error)return error;
+    __builtin_memcpy(output,&b,1024);return 0;
+}

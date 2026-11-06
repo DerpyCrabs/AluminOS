@@ -73,4 +73,4 @@ mod commit;
 pub use commit::{OpenJournal,WriteJournal,Commit,Committed};
 
 mod orphan;
-pub use orphan::{InspectOrphans,OrphanChain};
+pub use orphan::{InspectOrphans,OrphanChain,ReclaimOrphan};

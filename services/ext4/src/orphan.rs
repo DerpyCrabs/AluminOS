@@ -86,3 +86,52 @@ impl<D:BlockDevice> InspectOrphans<D> {
         }Ok(None)
     }
 }
+
+// Move the authenticated journal owner through existing asynchronous readers
+// without duplicating the device or rebuilding/capturing its journal mapping.
+struct CheckpointDevice<D:BlockDevice>(crate::DirtyCheckpoint<D>);
+impl<D:BlockDevice> BlockDevice for CheckpointDevice<D> {
+    fn geometry(&self)->aluminos_block::Geometry{self.0.image.device.geometry()}
+    fn queue_depth(&self)->usize{self.0.image.device.queue_depth()}
+    fn max_transfer_sectors(&self)->u32{self.0.image.device.max_transfer_sectors()}
+    fn supports_flush(&self)->bool{self.0.image.device.supports_flush()}
+    fn try_read(&mut self,s:u64,n:u32)->Result<(),aluminos_block::Error>{self.0.image.device.try_read(s,n)}
+    fn try_write(&mut self,s:u64,b:&[u8])->Result<(),aluminos_block::Error>{self.0.image.device.try_write(s,b)}
+    fn try_flush(&mut self)->Result<(),aluminos_block::Error>{self.0.image.device.try_flush()}
+    fn poll(&mut self)->Result<Option<Completion>,aluminos_block::Error>{self.0.image.device.poll()}
+}
+enum ReclaimState<D:BlockDevice>{
+    Inspect(InspectOrphans<CheckpointDevice<D>>),Prepare(crate::Truncate<CheckpointDevice<D>>),Commit(crate::Commit<D>),Terminal,
+}
+/// Journal one complete head-orphan reclamation after validating the chain.
+/// This recovery operation requires an exclusive device, with no live file
+/// handles. It returns durable commit authority; checkpoint/finalization remain
+/// explicit. An over-limit tree or chain is rejected without partial cleanup.
+pub struct ReclaimOrphan<D:BlockDevice>{state:ReclaimState<D>,seconds:u64,ns:u32}
+impl<D:BlockDevice> ReclaimOrphan<D>{
+    pub fn start(owner:crate::DirtyCheckpoint<D>,limit:usize,seconds:u64,ns:u32)->Result<Self,Error>{
+        if seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported)}
+        Ok(Self{state:ReclaimState::Inspect(InspectOrphans::start(CheckpointDevice(owner),limit)?),seconds,ns})
+    }
+    pub fn poll(&mut self)->Result<Option<crate::Committed<D>>,Error>{
+        match core::mem::replace(&mut self.state,ReclaimState::Terminal){
+            ReclaimState::Inspect(mut scan)=>match scan.poll()? {
+                None=>{self.state=ReclaimState::Inspect(scan);Ok(None)},
+                Some(mut chain)=>{
+                    if chain.superblock!=chain.device.0.superblock(){return Err(Error::Corrupt)}
+                    if chain.inodes.is_empty(){return Err(Error::Unsupported)}
+                    let head=chain.inodes.remove(0);let ranges=chain.device.0.image.ranges.try_copy()?;
+                    self.state=ReclaimState::Prepare(crate::Truncate::orphan(chain.device,head,ranges,self.seconds,self.ns)?);Ok(None)
+                },
+            },
+            ReclaimState::Prepare(mut op)=>match op.poll_orphan()?{
+                None=>{self.state=ReclaimState::Prepare(op);Ok(None)},
+                Some((device,blocks))=>{self.state=ReclaimState::Commit(device.0.commit(&blocks,self.seconds,self.ns)?);Ok(None)},
+            },
+            ReclaimState::Commit(mut op)=>match op.poll()?{
+                None=>{self.state=ReclaimState::Commit(op);Ok(None)},Some(done)=>Ok(Some(done)),
+            },
+            ReclaimState::Terminal=>Err(Error::State),
+        }
+    }
+}

@@ -13,6 +13,10 @@ unsafe extern "C" {
 #[derive(Debug)]
 pub struct ReservedRanges { pub(crate) journal:u32, blocks:u64, ranges:Vec<(u64,u64)> }
 impl ReservedRanges {
+    pub(crate) fn try_copy(&self)->Result<Self,Error>{
+        let mut ranges=Vec::new();ranges.try_reserve_exact(self.ranges.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        ranges.extend_from_slice(&self.ranges);Ok(Self{journal:self.journal,blocks:self.blocks,ranges})
+    }
     pub(crate) fn include_journal(mut self,extra:&[(u64,u64)])->Result<Self,Error> {
         if extra.is_empty() {return Err(Error::Corrupt);}
         self.ranges.try_reserve(extra.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;

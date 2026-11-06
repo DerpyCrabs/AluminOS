@@ -151,7 +151,7 @@ pub struct FinishRecovery<D:BlockDevice> {inner:Finalize<D>}
 pub struct FinishCheckpoint<D:BlockDevice> {inner:Finalize<D>}
 /// Empty, durable journal, with the original dirty superblock retained. This
 /// cannot be converted to Recovered or an ordinary filesystem session.
-pub struct DirtyCheckpoint<D:BlockDevice> {image:JournalImage<D>}
+pub struct DirtyCheckpoint<D:BlockDevice> {pub(crate) image:JournalImage<D>}
 impl<D:BlockDevice> DirtyCheckpoint<D> {
     pub fn superblock(&self)->&[u8]{&self.image.superblock}
     /// Start a new transaction without remounting or clearing recovery. A block
