@@ -1759,3 +1759,41 @@ fn orphan_cleanup_limits_and_io_failures_never_publish_partial_success(){
         let (disk,_)=orphan_disk(state.borrow().stable.clone());let owner=dirty_checkpoint(disk);assert_eq!(u32::from_le_bytes(owner.superblock()[232..236].try_into().unwrap()),14);
     }
 }
+
+#[test]
+fn retained_unlink_atomically_moves_name_to_orphan_chain_without_freeing_data(){
+    let (disk,state)=setup();let disk=clean_disk(disk);let old=state.borrow().stable.clone();let expected=read_contents(fresh_stable(old.clone()));
+    let mut op=aluminos_ext4::Unlink::retaining(disk,2,b"extent-probe",12,123456789,0).unwrap();let mut cuts=Vec::new();let mut committed=None;
+    for _ in 0..10000 {let done=op.poll().unwrap();let s=state.borrow();cuts.push((s.stable.clone(),done.is_some()));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,done.is_some()));if done.is_some(){committed=done;break;}}
+    let mut checkpoint=committed.unwrap().checkpoint().unwrap();let mut durable=None;
+    for _ in 0..1000 {let done=checkpoint.poll().unwrap();let s=state.borrow();cuts.push((s.stable.clone(),true));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,true));if done.is_some(){durable=done;break;}}
+    let mut finish=durable.unwrap().keep_dirty().unwrap();let mut owner=None;
+    for _ in 0..1000 {let done=finish.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));if done.is_some(){owner=done;break;}}
+    let owner=owner.unwrap();assert_eq!(u32::from_le_bytes(owner.superblock()[232..236].try_into().unwrap()),12);
+    assert_eq!(&owner.superblock()[12..20],&old[&2][12..20]); // no allocation released
+    let new=state.borrow().stable.clone();let header=state.borrow().header.unwrap().0*8;
+    let homes:Vec<u64>=new.keys().copied().filter(|s|!(*s>=header&&*s<header+8*67)&&*s!=2&&*s!=0).collect();
+    // Parent and target share one inode-table page in this fixture.
+    assert!(homes.len()>=2);
+    for (stable,acked) in cuts {
+        let clean=stable[&2][96]&4==0;let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;
+        let removed=if clean {false}else{let checkpoint=dirty_checkpoint(disk);u32::from_le_bytes(checkpoint.superblock()[232..236].try_into().unwrap())==12};
+        assert!(!acked||removed);
+        for &home in &homes{assert_eq!(block_contents(&reboot.borrow().stable,home),block_contents(if removed{&new}else{&old},home),"orphan namespace split at {home}");}
+    }
+    let path=save_image(&state.borrow(),"retained-unlink");
+    let cat=std::process::Command::new("debugfs").args(["-R","cat <12>"]).arg(&path).output().unwrap();assert_eq!(cat.stdout,expected);
+    let stat=std::process::Command::new("debugfs").args(["-R","stat /extent-probe"]).arg(&path).output().unwrap();assert!(String::from_utf8_lossy(&stat.stderr).contains("File not found"));
+    let owner=resume_dirty(reclaim_head(owner));let disk=clean_disk(owner.into_device());drop(disk);
+    let path=save_image(&state.borrow(),"retained-unlink-reclaimed");let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+}
+#[test]
+fn retained_unlink_rejects_wrong_inode_and_transport_errors_without_ack(){
+    for mode in 0..5 {
+        let (disk,state)=setup();let disk=clean_disk(disk);let writes=state.borrow().writes;let before=state.borrow().stable.clone();
+        let mut op=aluminos_ext4::Unlink::retaining(disk,2,b"extent-probe",if mode==0{13}else{12},123456789,0).unwrap();
+        {let mut s=state.borrow_mut();s.fail_read=mode==1;s.fail_write=mode==2;s.fail_flush=mode==3;s.wrong_identity=mode==4;}
+        let mut failed=false;for _ in 0..10000{match op.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("invalid retained unlink acknowledged")}}assert!(failed);assert!(matches!(op.poll(),Err(Error::State)));
+        if mode<=1{assert_eq!(state.borrow().writes,writes);}assert_eq!(state.borrow().stable,before);
+    }
+}

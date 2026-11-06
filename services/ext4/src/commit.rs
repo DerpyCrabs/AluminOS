@@ -8,6 +8,7 @@ use core::ffi::{c_int,c_void};
 use crate::{Error,InspectJournal,JournalImage,ReplayPlan,ReplayWrite,status};
 use crate::journal::{EncodedTransaction,JournalBlock};
 unsafe extern "C" {
+    fn aluminos_ext4_orphan_add(s:*mut c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,seconds:u64,ns:u32)->c_int;
     fn aluminos_ext4_replayed_super(before:*const c_void,after:*const c_void,capacity:u64)->c_int;
     fn aluminos_ext4_inode_touch(input:*const c_void,length:usize,capacity:u64,number:u32,raw:*mut c_void,len:usize,seconds:u64,nanoseconds:u32)->c_int;
     fn aluminos_ext4_inode_links_change(input:*const c_void,length:usize,capacity:u64,number:u32,raw:*mut c_void,len:usize,seconds:u64,nanoseconds:u32,delta:c_int)->c_int;
@@ -40,6 +41,14 @@ fn buffer(length:usize)->Result<Vec<u8>,Error> {
     let mut bytes=Vec::new();bytes.try_reserve_exact(length).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;bytes.resize(length,0);Ok(bytes)
 }
 impl<D:BlockDevice> WriteJournal<D> {
+    pub(crate) fn orphan_inode(&self,superblock:&mut [u8],inode:&crate::Inode,raw:&mut [u8],seconds:u64,ns:u32)->Result<(),Error>{
+        if superblock!=self.image.superblock{return Err(Error::Corrupt)}
+        status(unsafe{aluminos_ext4_orphan_add(superblock.as_mut_ptr().cast(),superblock.len(),self.image.device.geometry().sectors*512,inode.number,raw.as_mut_ptr().cast(),raw.len(),seconds,ns)})
+    }
+    pub(crate) fn commit_orphan(self,blocks:&[JournalBlock],seconds:u64,ns:u32)->Result<Commit<D>,Error>{
+        if !blocks.iter().any(|b|b.block==0&&u32::from_le_bytes(b.bytes[1256..1260].try_into().unwrap())!=0){return Err(Error::State)}
+        self.prepare(blocks,seconds,ns,false,true)
+    }
     pub(crate) fn into_unmodified(self)->(D,crate::ReservedRanges){(self.image.device,self.image.ranges)}
     pub(crate) fn change_links(&self,inode:&crate::Inode,raw:&mut [u8],seconds:u64,ns:u32,delta:i32)->Result<(),Error> {
         // SAFETY: exact owned inode slice and admitted superblock; no retained pointers.
@@ -60,14 +69,14 @@ impl<D:BlockDevice> WriteJournal<D> {
     /// recovery-bit transition privately; geometry/journal identity cannot
     /// change. Original counters stay on disk until checkpoint/recovery.
     pub fn commit(self,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32)->Result<Commit<D>,Error> {
-        self.prepare(blocks,seconds,nanoseconds,false)
+        self.prepare(blocks,seconds,nanoseconds,false,false)
     }
     // Only the post-FLUSH DirtyCheckpoint owner may supply an already dirty
     // image. An arbitrary dirty disk or captured active journal cannot enter.
     pub(crate) fn from_checkpoint(image:JournalImage<D>,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32)->Result<Commit<D>,Error>{
-        Self{image}.prepare(blocks,seconds,nanoseconds,true)
+        Self{image}.prepare(blocks,seconds,nanoseconds,true,true)
     }
-    fn prepare(mut self,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32,already_dirty:bool)->Result<Commit<D>,Error> {
+    fn prepare(mut self,blocks:&[JournalBlock],seconds:u64,nanoseconds:u32,already_dirty:bool,dirty_primary:bool)->Result<Commit<D>,Error> {
         let parameters=self.image.parameters;
         if parameters[3]!=0{return Err(Error::State)}
         let start=parameters[2];let sequence=(parameters[4] as u32).wrapping_add(1);
@@ -91,7 +100,7 @@ impl<D:BlockDevice> WriteJournal<D> {
             let mut after=buffer(1024)?;
             // SAFETY: exact, disjoint live buffers. Both candidates are checked
             // by the Linux-backed superblock admission/checksum routines.
-            if already_dirty {after.copy_from_slice(&block.bytes[1024..2048]);}else{
+            if dirty_primary {after.copy_from_slice(&block.bytes[1024..2048]);}else{
                 status(unsafe {aluminos_ext4_begin_write(block.bytes[1024..2048].as_ptr().cast(),1024,self.image.device.geometry().sectors*512,after.as_mut_ptr().cast())})?;
             }
             status(unsafe {aluminos_ext4_replayed_super(dirty.as_ptr().cast(),after.as_ptr().cast(),self.image.device.geometry().sectors*512)})?;
