@@ -24,7 +24,7 @@ static int probe(const void *bytes, size_t length, uint64_t device_bytes,
     if (es.s_log_block_size != 2 || es.s_log_cluster_size != 2
         || es.s_inode_size != 256 || es.s_desc_size != 64) return -EOPNOTSUPP;
     if ((es.s_state!=1 && !(recovery && es.s_state==0 && (es.s_feature_incompat&4)))
-        || es.s_last_orphan || es.s_journal_dev) return -EOPNOTSUPP;
+        || (es.s_last_orphan && recovery!=2) || es.s_journal_dev) return -EOPNOTSUPP;
     uint64_t count = es.s_blocks_count_lo | ((uint64_t)es.s_blocks_count_hi << 32);
     if (!count || count > device_bytes / 4096 || es.s_first_data_block != 0
         || !es.s_blocks_per_group || es.s_blocks_per_group > 32768
@@ -36,6 +36,8 @@ static int probe(const void *bytes, size_t length, uint64_t device_bytes,
         || es.s_log_groups_per_flex > 31) return -EINVAL;
     uint64_t groups = (count + es.s_blocks_per_group - 1) / es.s_blocks_per_group;
     if (groups * es.s_inodes_per_group != es.s_inodes_count) return -EINVAL;
+    if(es.s_last_orphan && (!(es.s_feature_incompat&4)||es.s_last_orphan<es.s_first_ino||
+       es.s_last_orphan>es.s_inodes_count||es.s_last_orphan==es.s_journal_inum))return -EINVAL;
     *blocks = count;
     return 0;
 }
@@ -47,6 +49,16 @@ int aluminos_ext4_probe(const void *bytes,size_t length,uint64_t device_bytes,ui
  * this result or assume that the filesystem is clean. */
 int aluminos_ext4_probe_recovery(const void *bytes,size_t length,uint64_t device_bytes,uint64_t *blocks) {
     return probe(bytes,length,device_bytes,blocks,1);
+}
+/* Private orphan codec view, never public mount admission. Preserve the
+ * caller's real superblock separately; this view cannot authorize clean state.
+ * Generic recovery and clean admission still reject nonempty orphan lists. */
+int aluminos_ext4_orphan_metadata(const void *bytes,size_t length,uint64_t capacity,void *output) {
+    if(!output)return -EINVAL;
+    uint64_t blocks;int error=probe(bytes,length,capacity,&blocks,2);if(error)return error;
+    struct ext4_super_block es;__builtin_memcpy(&es,bytes,1024);
+    es.s_last_orphan=0;es.s_feature_incompat&=~4U;es.s_state=1;es.s_checksum=ext4_superblock_csum(&es);
+    __builtin_memcpy(output,&es,1024);return 0;
 }
 /* Private metadata-reader view. This never modifies a disk or authenticates a
  * clean mount: the original dirty superblock must remain in the recovery owner.

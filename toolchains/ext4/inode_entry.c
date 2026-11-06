@@ -430,3 +430,77 @@ int aluminos_ext4_bitmap_find(const void *super,size_t slen,uint64_t capacity,
     if(chosen==32768)return free?-EOPNOTSUPP:-28;
     *output=base+chosen;return 0;
 }
+
+/* Orphan-list codec. Callers own complete chain validation, bitmap allocation,
+ * open-handle lifetime and journal publication. These routines only stage
+ * disjoint private buffers and never authorize an ordinary mount. */
+int aluminos_ext4_orphan_metadata(const void *,size_t,uint64_t,void *);
+static int orphan_context(const void *super,size_t length,uint64_t capacity,
+                          struct ext4_super_block *es,struct super_block *sb,
+                          struct ext4_sb_info *sbi,struct ext4_super_block *view) {
+    int error=aluminos_ext4_orphan_metadata(super,length,capacity,view);if(error)return error;
+    uint64_t blocks;error=context(view,1024,capacity,es,sb,sbi,&blocks);if(error)return error;
+    __builtin_memcpy(es,super,1024);return 0;
+}
+static int orphan_inode(const struct ext4_super_block *view,uint64_t capacity,uint32_t number,
+                        const void *data,size_t length,struct ext4_inode_info *ei,
+                        struct super_block *sb,struct ext4_sb_info *sbi) {
+    if(number<view->s_first_ino||number>view->s_inodes_count||number==view->s_journal_inum)return -EINVAL;
+    int error=aluminos_ext4_inode(view,1024,capacity,number,data,length);if(error)return error;
+    struct ext4_inode raw;__builtin_memcpy(&raw,data,sizeof(raw));
+    if((raw.i_mode&0xf000)!=0x8000||!(raw.i_flags&0x80000U)||
+       (raw.i_flags&~(0x80000U|0x40U|0x80U))||raw.i_file_acl_lo||raw.osd2.linux2.l_i_file_acl_high)return -EOPNOTSUPP;
+    if(raw.i_dtime&&(raw.i_dtime<view->s_first_ino||raw.i_dtime>view->s_inodes_count||raw.i_dtime==view->s_journal_inum||raw.i_dtime==number))return -EINVAL;
+    *ei=(struct ext4_inode_info){.i_csum_seed=ext4_chksum(sbi->s_csum_seed,&number,4),.i_dtime=raw.i_dtime,
+        .i_extra_isize=raw.i_extra_isize,.vfs_inode={.i_sb=sb,.i_nlink=raw.i_links_count}};
+    ei->i_csum_seed=ext4_chksum(ei->i_csum_seed,&raw.i_generation,4);return 0;
+}
+int aluminos_ext4_orphan_next(const void *super,size_t slen,uint64_t capacity,uint32_t number,
+                             const void *data,size_t length,uint32_t *next) {
+    if(!next)return -EINVAL;
+    struct ext4_super_block es,view;struct super_block sb;struct ext4_sb_info sbi;
+    int error=orphan_context(super,slen,capacity,&es,&sb,&sbi,&view);if(error)return error;
+    if(!es.s_last_orphan)return -EINVAL;
+    struct ext4_inode_info ei;error=orphan_inode(&view,capacity,number,data,length,&ei,&sb,&sbi);if(error)return error;
+    if(ei.vfs_inode.i_nlink)return -EINVAL;
+    *next=ei.i_dtime;return 0;
+}
+int aluminos_ext4_orphan_add(void *super,size_t slen,uint64_t capacity,uint32_t number,
+                            void *data,size_t length,uint64_t seconds,uint32_t ns) {
+    if(!data||length!=256)return -EINVAL;
+    struct ext4_super_block es,view;struct super_block sb;struct ext4_sb_info sbi;
+    int error=orphan_context(super,slen,capacity,&es,&sb,&sbi,&view);if(error)return error;
+    struct ext4_inode_info ei;error=orphan_inode(&view,capacity,number,data,length,&ei,&sb,&sbi);if(error)return error;
+    if(ei.vfs_inode.i_nlink!=1||ei.i_dtime||es.s_last_orphan==number)return -EINVAL;
+    union {struct ext4_inode raw;unsigned char bytes[256];} storage;
+    __builtin_memcpy(storage.bytes,data,256);
+    error=native_inode_touch(&view,1024,capacity,number,storage.bytes,256,seconds,ns,0x8000,0,0);if(error)return error;
+    native_orphan_add(&sbi,&ei,number);ei.vfs_inode.i_nlink=0;
+    native_inode_links_set(&storage.raw,&ei.vfs_inode);native_inode_dtime_set(&storage.raw,&ei);
+    ext4_inode_csum_set(&ei.vfs_inode,&storage.raw,&ei);
+    es.s_feature_incompat|=4U;es.s_checksum=ext4_superblock_csum(&es);
+    __builtin_memcpy(super,&es,1024);__builtin_memcpy(data,storage.bytes,256);return 0;
+}
+int aluminos_ext4_orphan_remove(void *super,size_t slen,uint64_t capacity,uint32_t number,
+                               void *data,size_t length,uint32_t predecessor,void *previous,size_t plen) {
+    if(!data||length!=256||((predecessor!=0)&&(!previous||plen!=256))||(!predecessor&&(previous||plen)))return -EINVAL;
+    struct ext4_super_block es,view;struct super_block sb;struct ext4_sb_info sbi;
+    int error=orphan_context(super,slen,capacity,&es,&sb,&sbi,&view);if(error)return error;
+    struct ext4_inode_info ei,pi;
+    error=orphan_inode(&view,capacity,number,data,length,&ei,&sb,&sbi);if(error)return error;
+    if(!es.s_last_orphan||ei.vfs_inode.i_nlink||number==predecessor)return -EINVAL;
+    if(predecessor){
+        if(number==es.s_last_orphan||ei.i_dtime==predecessor)return -EINVAL;
+        error=orphan_inode(&view,capacity,predecessor,previous,plen,&pi,&sb,&sbi);if(error)return error;
+        if(pi.vfs_inode.i_nlink||pi.i_dtime!=number)return -EINVAL;
+    }else if(es.s_last_orphan!=number)return -EINVAL;
+    union {struct ext4_inode raw;unsigned char bytes[256];} storage,before;
+    __builtin_memcpy(storage.bytes,data,256);if(predecessor)__builtin_memcpy(before.bytes,previous,256);
+    native_orphan_remove(&sbi,&ei,predecessor?&pi:0,ei.i_dtime);
+    native_inode_dtime_set(&storage.raw,&ei);ext4_inode_csum_set(&ei.vfs_inode,&storage.raw,&ei);
+    if(predecessor){native_inode_dtime_set(&before.raw,&pi);ext4_inode_csum_set(&pi.vfs_inode,&before.raw,&pi);}
+    es.s_checksum=ext4_superblock_csum(&es);
+    __builtin_memcpy(super,&es,1024);__builtin_memcpy(data,storage.bytes,256);
+    if(predecessor)__builtin_memcpy(previous,before.bytes,256);
+    return 0;
+}

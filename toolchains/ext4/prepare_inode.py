@@ -63,4 +63,15 @@ def prepare(source,work):
     # storage has exclusive ownership; journal publication belongs to Rust.
     funcs+=ialloc[:ialloc.index('#include')]
     funcs+='static void native_free_inode_count(struct super_block *sb,struct ext4_group_desc *gdp) { unsigned count;\n'+ialloc[start:end]+'\n}\n'
+    orphan=(source/'fs/ext4/orphan.c').read_text()
+    funcs+=orphan[:orphan.index('#include')]
+    statements=['NEXT_ORPHAN(inode) = le32_to_cpu(sbi->s_es->s_last_orphan);',
+                'sbi->s_es->s_last_orphan = cpu_to_le32(inode->i_ino);',
+                'sbi->s_es->s_last_orphan = cpu_to_le32(ino_next);',
+                'NEXT_ORPHAN(i_prev) = ino_next;', 'NEXT_ORPHAN(inode) = 0;']
+    for statement in statements:assert statement in orphan
+    def adapted(statement):
+        return statement.replace('NEXT_ORPHAN(inode)','ei->i_dtime').replace('NEXT_ORPHAN(i_prev)','previous->i_dtime').replace('inode->i_ino','number')
+    funcs+='static void native_orphan_add(struct ext4_sb_info *sbi,struct ext4_inode_info *ei,uint32_t number) { '+adapted(statements[0])+adapted(statements[1])+' }\n'
+    funcs+='static void native_orphan_remove(struct ext4_sb_info *sbi,struct ext4_inode_info *ei,struct ext4_inode_info *previous,uint32_t ino_next) { if(previous) { '+adapted(statements[3])+' } else { '+adapted(statements[2])+' } '+adapted(statements[4])+' }\n'
     (work/'inode_functions.h').write_text(funcs)
