@@ -19,7 +19,7 @@ int aluminos_ext4_directory_find(const void *data,size_t length,u32 seed,u32 ino
     union {uint64_t align;unsigned char bytes[4096];} copy;
     __builtin_memcpy(copy.bytes,data,4096);
     struct ext4_super_block es={inodes};struct ext4_sb_info info={&es};
-    struct super_block sb={4096,&info};struct inode dir={&sb,{seed},flags};
+    struct super_block sb={4096,&info};struct inode dir={.i_sb=&sb,.native={seed},.flags=flags};
     struct buffer_head bh={(char *)copy.bytes,0};
     if(!ext4_dirblock_csum_verify(&dir,&bh))return -EINVAL;
     unsigned offset=0;u32 found=0;
@@ -42,4 +42,43 @@ int aluminos_ext4_directory_find(const void *data,size_t length,u32 seed,u32 ino
     if(offset!=4084)return -EINVAL;
     if(!found)return -2;
     *result=found;return 0;
+}
+
+/* Staged leaf mutation only. The native transaction owner must validate target
+ * inode identity/type, check the rest of the directory for duplicates, and
+ * journal parent/target inode updates together with this block. No I/O here. */
+int aluminos_ext4_directory_change(void *data,size_t length,u32 seed,u32 inodes,u32 flags,
+                                  const void *name,size_t name_len,u32 number,uint16_t mode,int insert)
+{
+    if(!data||length!=4096||!name||!name_len||name_len>255||!number||number>inodes||(insert!=0&&insert!=1))return -EINVAL;
+    const unsigned char *n=name;
+    if((name_len==1&&n[0]=='.')||(name_len==2&&n[0]=='.'&&n[1]=='.'))return -EINVAL;
+    if((mode&S_IFMT)!=S_IFREG&&(mode&S_IFMT)!=S_IFDIR&&(mode&S_IFMT)!=S_IFLNK)return -EOPNOTSUPP;
+    u32 found=0;int error=aluminos_ext4_directory_find(data,length,seed,inodes,flags,name,name_len,&found);
+    if(error!=0&&error!=-ENOENT)return error;
+    if(insert&&error==0)return -17;
+    if(!insert&&(error||found!=number))return error?error:-EINVAL;
+    union {uint64_t align;unsigned char bytes[4096];} copy;
+    __builtin_memcpy(copy.bytes,data,4096);
+    struct ext4_super_block es={inodes};struct ext4_sb_info info={&es};struct super_block sb={4096,&info};
+    struct inode dir={.i_sb=&sb,.native={seed},.flags=flags},target={.i_sb=&sb,.i_ino=number,.i_mode=mode};
+    struct buffer_head bh={(char *)copy.bytes,0};struct ext4_dir_entry_2 *de;
+    struct ext4_filename fname={.name=name,.length=name_len};
+    if(insert) {
+        error=ext4_find_dest_de(&dir,&bh,copy.bytes,4084,&fname,&de);if(error)return error;
+        ext4_insert_dentry(&dir,&target,de,4096,&fname);
+    }else{
+        de=(void *)copy.bytes;
+        while((char *)de<(char *)copy.bytes+4084) {
+            if(de->inode==number&&de->name_len==name_len&&!__builtin_memcmp(de->name,name,name_len))break;
+            de=ext4_next_entry(de,4096);
+        }
+        if((char *)de>=(char *)copy.bytes+4084)return -EINVAL;
+        if(de->file_type!=ext4_type_by_mode[(mode&S_IFMT)>>S_SHIFT])return -EINVAL;
+        error=ext4_generic_delete_entry(&dir,de,&bh,copy.bytes,4096,12);if(error)return error;
+    }
+    ext4_dirblock_csum_set(&dir,&bh);
+    found=0;error=aluminos_ext4_directory_find(copy.bytes,4096,seed,inodes,flags,name,name_len,&found);
+    if(insert?(error||found!=number):(error!=-ENOENT))return -EINVAL;
+    __builtin_memcpy(data,copy.bytes,4096);return 0;
 }

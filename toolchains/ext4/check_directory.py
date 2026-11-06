@@ -2,6 +2,8 @@
 import ctypes as C
 import ctypes.util
 import struct
+import shutil
+import subprocess
 
 def check(lib,image):
     crc=C.CDLL(ctypes.util.find_library('ext2fs')).ext2fs_crc32c_le
@@ -41,4 +43,50 @@ def check(lib,image):
     # Validate beyond an earlier successful match, not only until first hit.
     data=bytearray(original);struct.pack_into('<H',data,16,4);test(checksum(data),b'.')
     for name in (b'',b'a/b',b'a\0b',b'a'*256):test(original,name)
+    change=C.CDLL(str(lib)).aluminos_ext4_directory_change
+    change.argtypes=[C.c_void_p,C.c_size_t,C.c_uint32,C.c_uint32,C.c_uint32,C.c_void_p,C.c_size_t,C.c_uint32,C.c_uint16,C.c_int]
+    def mutate(data,name,number=12,mode=0o100644,insert=1,expected=0,flags=0):
+        nonlocal cases
+        buf=C.create_string_buffer(bytes(data),len(data))
+        rc=change(buf,len(data),seed,count,flags,name,len(name),number,mode,insert);cases+=1
+        assert rc==expected,(rc,expected,name)
+        if rc:assert buf.raw==bytes(data),'rejected mutation changed caller buffer'
+        return buf.raw
+    for name in (b'.',b'..',b'',b'a/b',b'a\0b',b'a'*256):mutate(original,name,expected=-22)
+    mutate(original,b'extent-probe',expected=-17)
+    mutate(original,b'absent',insert=0,expected=-2)
+    mutate(original,b'extent-probe',number=13,insert=0,expected=-22)
+    mutate(original,b'extent-probe',mode=0o040755,insert=0,expected=-22)
+    mutate(original,b'new',number=count+1,expected=-22)
+    mutate(original,b'new',mode=0o020600,expected=-95)
+    for flags in (0x1000,0x800,0x40000000,0x10000000):mutate(original,b'new',flags=flags,expected=-95)
+    for i in range(4096):
+        bad=bytearray(original);bad[i]^=1;mutate(bad,b'new',expected=-22)
+    changed=mutate(original,b'new-name');test(changed,b'new-name',0,12)
+    changed=mutate(changed,b'new-name',insert=0);test(changed,b'new-name',-2)
+    # Fill slack until genuinely full, and free/reuse every inserted slot.
+    page=original;names=[]
+    for i in range(30):
+        name=(f'{i:03d}-'.encode()+b'x'*251)
+        buf=C.create_string_buffer(page,4096)
+        rc=change(buf,4096,seed,count,0,name,len(name),12,0o100644,1);cases+=1
+        if rc==-28:
+            assert buf.raw==page;break
+        assert rc==0;page=buf.raw;names.append(name)
+    else:raise AssertionError('directory never filled')
+    assert len(names)>10
+    for name in reversed(names):page=mutate(page,name,insert=0)
+    test(page,b'extent-probe',0,12)
+    # A private two-step rename is installed only after both mutations succeed.
+    renamed=mutate(original,b'extent-probe',insert=0)
+    renamed=mutate(renamed,b'renamed-file')
+    test(renamed,b'extent-probe',-2);test(renamed,b'renamed-file',0,12)
+    output=image.with_name('directory-rename.raw');shutil.copyfile(image,output)
+    with output.open('r+b') as disk:disk.seek(physical*4096);disk.write(renamed)
+    result=subprocess.run(['e2fsck','-fn',str(output)],capture_output=True)
+    output.with_suffix('.fsck.log').write_bytes(result.stdout+result.stderr)
+    assert result.returncode==0,result.stdout+result.stderr
+    before=subprocess.run(['debugfs','-R','cat /extent-probe',str(image)],capture_output=True,check=True)
+    after=subprocess.run(['debugfs','-R','cat /renamed-file',str(output)],capture_output=True,check=True)
+    assert before.stdout==after.stdout and len(after.stdout)>0
     return cases

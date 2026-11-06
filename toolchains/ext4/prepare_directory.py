@@ -9,13 +9,32 @@ def prepare(source, work):
     for name in ('ext4_dir_entry_2','ext4_dir_entry_hash','ext4_dir_entry_tail'):
         start=h.index('struct '+name+' {');end=h.index('\n};',start)+3
         text+=h[start:end]+'\n'
-    for name in ('ext4_hash_in_dirent','ext4_dir_rec_len','ext4_rec_len_from_disk'):
+    for name in ('ext4_hash_in_dirent','ext4_dir_rec_len','ext4_rec_len_from_disk','ext4_rec_len_to_disk'):
         m=re.search(r'static inline [^{};]+\b'+name+r'\(',h)
         end=h.index('\n}\n',m.start())+3;text+=h[m.start():end]+'\n'
-    for unit,names in ((d,('is_fake_dir_entry','__ext4_check_dir_entry')),(n,('get_dirent_tail','ext4_dirblock_csum','ext4_dirblock_csum_verify'))):
+    for unit,names in ((d,('is_fake_dir_entry','__ext4_check_dir_entry')),(n,('get_dirent_tail','ext4_dirblock_csum','ext4_dirblock_csum_verify','ext4_dirblock_csum_set'))):
         text+=unit[:unit.index('#include')]
         for name in names:
-            m=re.search(r'^(?:static )?(?:struct [^\n]+|bool|int|__le32)\s+\*?\s*'+name+r'\(',unit,re.M)
+            m=re.search(r'^(?:static )?(?:struct [^\n]+|bool|int|void|__le32)\s+\*?\s*'+name+r'\(',unit,re.M)
             if not m:raise ValueError(name)
             end=unit.index('\n}\n',m.start())+3;text+=unit[m.start():end]+'\n'
+    start=h.index('#define S_SHIFT 12')
+    end=h.index('\n}\n',h.index('static inline void ext4_set_de_type',start))+3
+    text+=h[start:end]+'\n'
+    start=n.index('static inline struct ext4_dir_entry_2 *\next4_next_entry(')
+    text+=n[start:n.index('\n}\n',start)+3]+'\n'
+    for name in ('ext4_find_dest_de','ext4_insert_dentry','ext4_generic_delete_entry'):
+        m=re.search(r'^(?:int|void) '+name+r'\(',n,re.M)
+        body=n[m.start():n.index('\n}\n',m.start())+3]
+        if name=='ext4_find_dest_de':
+            # The boundary validates the entire block and rejects duplicate
+            # names before selecting space; encrypted/casefolded names fail closed.
+            check='\t\tif (ext4_match(dir, fname, de))\n\t\t\treturn -EEXIST;\n'
+            assert check in body;body=body.replace(check,'')
+        if name=='ext4_generic_delete_entry':
+            # This is a private dirent mutation, not inode publication. Native
+            # transaction ownership must update parent metadata with the block.
+            check='\t\t\tinode_inc_iversion(dir);\n'
+            assert check in body;body=body.replace(check,'')
+        text+=body+'\n'
     (work/'directory_functions.h').write_text(text)
