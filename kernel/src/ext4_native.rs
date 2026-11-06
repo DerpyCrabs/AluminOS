@@ -34,16 +34,25 @@ impl<'c, 'h> File<'c, 'h> {
     }
     pub fn write(&self, position: native::WritePosition, input: &[u8], now: Timestamp) -> native::Result<native::WriteResult> {
         if !self.access.writable() { return Err(Error::Denied) }
-        // Append needs the resulting offset from the same owner transaction.
-        // A later metadata query would race another append and is not a substitute.
-        let native::WritePosition::At(offset) = position else { return Err(Error::Unsupported) };
+        let offset = match position { native::WritePosition::At(offset) => Some(offset), native::WritePosition::Append => None };
         if now.seconds < 0 || now.nanos >= 1_000_000_000 { return Err(Error::Invalid) }
         let count = input.len().min(65536);
-        let end = offset.checked_add(count as u64).filter(|&n| n <= i64::MAX as u64).ok_or(Error::Overflow)?;
-        if count == 0 { return Ok(native::WriteResult { bytes: 0, next: offset }) }
-        let bytes = self.inner.overwrite(offset, &input[..count], now.seconds as u64, now.nanos).map_err(error)?;
-        if bytes != count { return Err(Error::Io) }
-        Ok(native::WriteResult { bytes, next: end })
+        if let Some(offset) = offset {
+            offset.checked_add(count as u64).filter(|&n| n <= i64::MAX as u64).ok_or(Error::Overflow)?;
+        }
+        if count == 0 {
+            let next = match offset { Some(offset) => offset, None => self.metadata()?.length };
+            if next > i64::MAX as u64 { return Err(Error::Overflow) }
+            return Ok(native::WriteResult { bytes: 0, next })
+        }
+        let (bytes, next) = self.inner.write(offset, &input[..count], now.seconds as u64, now.nanos).map_err(error)?;
+        if bytes != count || next > i64::MAX as u64 { return Err(Error::Io) }
+        Ok(native::WriteResult { bytes, next })
+    }
+    pub fn truncate(&self, size: u64, now: Timestamp) -> native::Result<()> {
+        if !self.access.writable() { return Err(Error::Denied) }
+        if now.seconds < 0 || now.nanos >= 1_000_000_000 { return Err(Error::Invalid) }
+        self.inner.truncate(size, now.seconds as u64, now.nanos).map_err(error)
     }
     pub fn sync(&self, data_only: bool) -> native::Result<()> { self.inner.sync(data_only).map_err(error) }
 }

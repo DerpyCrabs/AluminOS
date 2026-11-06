@@ -1033,7 +1033,7 @@ fn writable_session_preserves_handles_and_refreshes_duplicate_inode_caches() {
         assert_eq!(session.read_at(other,0,1),Err(Error::State));
         assert_eq!(session.close(id),Err(Error::State));
         assert_eq!(session.append(id,&input,300,0),Err(Error::State));
-        let SessionEvent::Written{file,bytes}=session_event(&mut session) else {panic!("write")};
+        let SessionEvent::Written{file,bytes,..}=session_event(&mut session) else {panic!("write")};
         assert_eq!(file,id);assert_eq!(bytes,length);size+=length as u64;tail.extend(input);
         assert_eq!(session.len(first),Ok(size));assert_eq!(session.len(second),Ok(size));assert_eq!(session.len(other),Ok(other_size));
         assert!(state.borrow().volatile.is_empty());assert_eq!(state.borrow().stable[&2][96]&4,0);
@@ -1871,7 +1871,7 @@ fn live_owner_overwrites_orphan_and_neighbor_with_coherent_aliases(){
     session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
     session.open_path("/lost+found/nested").unwrap();let SessionEvent::Opened(neighbor)=session_event(&mut session)else{panic!("neighbor")};
     for (id,bytes) in [(file,&b"orphan"[..]),(neighbor,&b"linked"[..]),(alias,&b"second"[..])]{
-        session.overwrite_at(id,17,bytes,123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{file:f,bytes:6} if f==id));
+        session.overwrite_at(id,17,bytes,123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{file:f,bytes:6,..} if f==id));
         session.fsync(id).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Synced(f) if f==id));
     }
     for id in [file,alias]{session.read_at(id,17,6).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"second"));}
@@ -2845,4 +2845,21 @@ fn mailbox_delivers_io_failure_to_each_waiting_client(){
     assert!(matches!(mailbox.take(first),Ok(Some(Err(Error::Io(_))))));assert!(matches!(mailbox.take(second),Ok(Some(Err(Error::State)))));
     // A request accepted after poisoning still receives a terminal reply.
     let third=mailbox.submit(Request::Metadata(file)).ok().unwrap();assert!(worker.accept(mailbox.dispatch().unwrap()).is_ok());assert!(mailbox.publish(worker.poll().unwrap()).is_ok());assert!(matches!(mailbox.take(third),Ok(Some(Err(Error::State)))));assert_eq!(mailbox.outstanding(),0);
+}
+
+#[test]
+fn queued_appends_retain_their_own_offsets_before_results_are_collected(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,_)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();
+    let base=session.len(file).unwrap();let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+    let a=owner.submit(Request::Write{file,offset:None,bytes:b"one".to_vec(),seconds:123456789,nanos:0}).ok().unwrap();
+    let b=owner.submit(Request::Write{file,offset:None,bytes:b"two!".to_vec(),seconds:123456790,nanos:0}).ok().unwrap();
+    let mut completed=0;for _ in 0..10000{if owner.poll(){completed+=1;}if completed==2{break}}assert_eq!(completed,2);
+    for (id,bytes,end) in [(a,3,base+3),(b,4,base+7)] {
+        let (actual,event)=owner.take().unwrap();assert_eq!(actual,id);
+        assert!(matches!(event,Ok(SessionEvent::Written{file:f,bytes:n,next}) if f==file&&n==bytes&&next==end));
+    }
+    let mut session=owner.into_session().ok().unwrap();session.read_at(file,base,7).unwrap();
+    assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==b"onetwo!"));
+    session.close(file).unwrap();assert!(session.release().is_ok());
 }

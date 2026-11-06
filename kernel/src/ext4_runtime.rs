@@ -18,6 +18,7 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapH
     let worker = RefCell::new(Some(Worker::new(owner).map_err(|_| "ext4 worker")?));
     let done = Cell::new(0usize);
     let operations = Cell::new(0usize);
+    let failure = Cell::new(None);
     let owner_stack = Box::new(PageStack::allocate(frames, 64).map_err(|_| "ext4 owner stack")?);
     let owner_tls = Box::new(ProbeTls::allocate(frames, 1).map_err(|_| "ext4 owner tls")?);
     // SAFETY: sole foreground gate, authentic Host, no unwind scope/nested
@@ -38,7 +39,7 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapH
     for index in 0..2 {
         let client_stack = Box::new(PageStack::allocate(frames, 16).map_err(|_| "ext4 client stack")?);
         let client_tls = Box::new(ProbeTls::allocate(frames, index + 2).map_err(|_| "ext4 client tls")?);
-        let (channel, done, operations) = (&channel, &done, &operations);
+        let (channel, done, operations, failure) = (&channel, &done, &operations, &failure);
         clients.push(scheduler.spawn(client_stack, client_tls, Task::new(move |thread| {
             assert_eq!(channel.open(thread, "/native/missing", false), Err(Error::NotFound));
             let opened = channel.open_owned(thread, "/native/soft", false).expect("ext4 client open");
@@ -117,7 +118,25 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapH
                 drop(temporary);
                 thread.yield_now();
             }
-            if index == 0 { while done.get() == 0 { thread.yield_now(); } channel.qualify_close_pressure(thread); }
+            if index == 0 {
+                while done.get() == 0 { thread.yield_now(); }
+                let result = (|| -> Result<(), &'static str> {
+                    let append = crate::ext4_native::File::adopt(channel.open_owned(thread, "/native/soft", false).map_err(|_| "append open")?, 1,
+                        aluminos_native_services::Access::ReadWrite, aluminos_native_services::Permissions { read: true, write: true, execute: false }).map_err(|_| "append adopt")?;
+                    let written = append.write(aluminos_native_services::WritePosition::Append, b"append", now).map_err(|error| match error { aluminos_native_services::Error::Unsupported => "append unsupported", _ => "append write" })?;
+                    let empty = append.write(aluminos_native_services::WritePosition::Append, b"", now).map_err(|_| "empty append")?;
+                    if (empty.bytes, empty.next) != (0,4102) { return Err("empty append position") }
+                    if (written.bytes, written.next) != (6,4102) { return Err("append position") }
+                    append.sync(true).map_err(|_| "append sync")?;
+                    let mut tail = [0; 6]; if append.read_at(4096, &mut tail).map_err(|_| "append read")? != 6 || &tail != b"append" { return Err("append readback") }
+                    append.truncate(4096, now).map_err(|error| match error { aluminos_native_services::Error::Unsupported => "append restore unsupported", _ => "append restore" })?;
+                    append.sync(false).map_err(|_| "append restore sync")?;
+                    if append.metadata().map_err(|_| "append restore metadata")?.length != 4096 { return Err("append restore size") }
+                    Ok(())
+                })();
+                if let Err(error) = result { failure.set(Some(error)); }
+                if failure.get().is_none() { channel.qualify_close_pressure(thread); }
+            }
             done.set(done.get() + 1);
             channel.notify_owner(thread);
             Exit(0)
@@ -137,6 +156,7 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapH
     let _cleanup = Mask::new(host);
     drop(scheduler);
     drop(clients);
+    if let Some(error) = failure.get() { return Err(error) }
     let (waits, wakes) = channel.wait_counts();
     if operations.get() != 32 || waits == 0 || wakes == 0 || !channel.idle() || channel.retirement_status() != (0, None) { return Err("ext4 task evidence") }
     worker.into_inner().unwrap().into_owner().map_err(|_| "ext4 task owner retained")

@@ -17,7 +17,7 @@ struct Parked {inode:Inode,depth:u32,cache:Vec<(u64,Vec<u8>)>}
 struct Entry {id:u64,file:Option<Parked>}
 struct RefreshSet {numbers:[u32;3],next:usize,event:SessionEvent}
 impl RefreshSet {
-    fn write(number:u32,bytes:usize,file:FileId)->Self {Self{numbers:[number,0,0],next:0,event:SessionEvent::Written{file,bytes}}}
+    fn write(number:u32,bytes:usize,file:FileId,next:u64)->Self {Self{numbers:[number,0,0],next:0,event:SessionEvent::Written{file,bytes,next}}}
 }
 enum State<D:BlockDevice> {
     Sync(D,ReservedRanges,FileId,bool),
@@ -26,7 +26,7 @@ enum State<D:BlockDevice> {
     Creating(crate::Create<D>,u32,FileId),
     LinkLookup(InspectDirectory<D>),LinkRead(super::readlink::ReadLink<D>),
     Truncating(crate::Truncate<D>,u32,u64,FileId),
-    Appending(crate::Append<D>,u32,usize,FileId),Overwriting(crate::Overwrite<D>,u32,usize,FileId),
+    Appending(crate::Append<D>,u32,usize,FileId,u64),Overwriting(crate::Overwrite<D>,u32,usize,FileId,u64),
     Renaming(crate::Rename<D>,[u32;2],FileId),Linking(crate::Link<D>,[u32;2],FileId),Unlinking(crate::Unlink<D>,u32,FileId),
     Checkpoint(crate::ReplayWrite<D>,RefreshSet),Finishing(crate::FinishRecovery<D>,RefreshSet),
     Refresh(ReadInode<D>,ReservedRanges,RefreshSet),
@@ -35,7 +35,7 @@ enum State<D:BlockDevice> {
     Stat(super::resolve::Resolve<D>),
     Reading(ReadHandle<D>,usize),Resolving(super::resolve::Resolve<D>),Failed,
 }
-pub enum SessionEvent {Metadata(crate::Metadata),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
+pub enum SessionEvent {Metadata(crate::Metadata),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize,next:u64},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
 pub struct ReadSession<D:BlockDevice> {directory_cache:Option<(u32,u64,Vec<u8>)>,version:u64,state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
@@ -148,6 +148,7 @@ impl<D:BlockDevice> WriteSession<D> {
         if s.kind(id)?!=FileKind::Regular{return Err(Error::Unsupported);}
         if input.is_empty()||input.len()>65536||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
         if let Some(offset)=offset {if offset.checked_add(input.len() as u64).is_none_or(|end|end>s.len(id).unwrap_or(0)){return Err(Error::Unsupported);}}
+        let next=offset.unwrap_or(s.len(id)?).checked_add(input.len() as u64).ok_or(Error::Unsupported)?;
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else {unreachable!()};
         let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
         if offset.is_none(){s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});}
@@ -155,11 +156,11 @@ impl<D:BlockDevice> WriteSession<D> {
         s.state=if let Some(offset)=offset {
             let op=handle.overwrite_at(offset,input,seconds,ns)?;
             let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
-            State::Overwriting(op,number,input.len(),id)}
+            State::Overwriting(op,number,input.len(),id,next)}
             else {
                 let op=handle.append(input,seconds,ns)?;
                 let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
-                State::Appending(op,number,input.len(),id)};
+                State::Appending(op,number,input.len(),id,next)};
         Ok(())
     }
 }
@@ -411,17 +412,17 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet{numbers:[number,0,0],next:0,event:SessionEvent::Truncated{file:id,size}});Ok(None)},
                 Err(error)=>{let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}Err(error)},
             },
-            State::Appending(mut op,number,bytes,id)=>match op.poll() {
-                Ok(None)=>{self.state=State::Appending(op,number,bytes,id);Ok(None)},
-                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id));Ok(None)},
+            State::Appending(mut op,number,bytes,id,next)=>match op.poll() {
+                Ok(None)=>{self.state=State::Appending(op,number,bytes,id,next);Ok(None)},
+                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id,next));Ok(None)},
                 Err(error)=>{
                     let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}
                     Err(error)
                 },
             },
-            State::Overwriting(mut op,number,bytes,id)=>match op.poll()? {
-                None=>{self.state=State::Overwriting(op,number,bytes,id);Ok(None)},
-                Some(done)=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id));Ok(None)},
+            State::Overwriting(mut op,number,bytes,id,next)=>match op.poll()? {
+                None=>{self.state=State::Overwriting(op,number,bytes,id,next);Ok(None)},
+                Some(done)=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id,next));Ok(None)},
             },
             State::Unlinking(mut op,parent,directory)=>match op.poll() {
                 Ok(None)=>{self.state=State::Unlinking(op,parent,directory);Ok(None)},

@@ -28,6 +28,8 @@ impl<'c, 'h> File<'c, 'h> {
     pub fn relative_metadata(&self, path: &str, follow: bool) -> Result<Metadata, Error> { self.channel.relative_metadata(self.thread, self.id, path, follow) }
     pub fn metadata(&self) -> Result<Metadata, Error> { self.channel.metadata(self.thread, self.id) }
     pub fn sync(&self, data_only: bool) -> Result<(), Error> { self.channel.sync(self.thread, self.id, data_only) }
+    pub fn write(&self, offset: Option<u64>, input: &[u8], seconds: u64, nanos: u32) -> Result<(usize, u64), Error> { self.channel.write(self.thread, self.id, offset, input, seconds, nanos) }
+    pub fn truncate(&self, size: u64, seconds: u64, nanos: u32) -> Result<(), Error> { self.channel.truncate(self.thread, self.id, size, seconds, nanos) }
     pub fn overwrite(&self, offset: u64, input: &[u8], seconds: u64, nanos: u32) -> Result<usize, Error> { self.channel.overwrite(self.thread, self.id, offset, input, seconds, nanos) }
 }
 impl Drop for File<'_, '_> {
@@ -189,13 +191,16 @@ impl<'a> Channel<'a> {
         }
     }
     pub fn overwrite(&self, thread: &dyn Thread, file: FileId, offset: u64, input: &[u8], seconds: u64, nanos: u32) -> Result<usize, Error> {
+        self.write(thread, file, Some(offset), input, seconds, nanos).map(|(bytes, _)| bytes)
+    }
+    pub fn write(&self, thread: &dyn Thread, file: FileId, offset: Option<u64>, input: &[u8], seconds: u64, nanos: u32) -> Result<(usize, u64), Error> {
         if input.len() > 65536 { return Err(Error::Unsupported) }
         let bytes = { let _mask = Mask::new(self.host); let mut bytes = Vec::new();
             bytes.try_reserve_exact(input.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
             bytes.extend_from_slice(input); bytes };
-        let result = self.call(thread, Request::Write { file, offset: Some(offset), bytes, seconds, nanos });
+        let result = self.call(thread, Request::Write { file, offset, bytes, seconds, nanos });
         let _mask = Mask::new(self.host);
-        match result? { SessionEvent::Written { file: actual, bytes } if actual == file && bytes == input.len() => Ok(bytes), _ => Err(Error::Corrupt) }
+        match result? { SessionEvent::Written { file: actual, bytes, next } if actual == file && bytes == input.len() => Ok((bytes, next)), _ => Err(Error::Corrupt) }
     }
     pub fn metadata(&self, thread: &dyn Thread, file: FileId) -> Result<Metadata, Error> {
         let result = self.call(thread, Request::Metadata(file));
@@ -220,6 +225,11 @@ impl<'a> Channel<'a> {
             _ => Err(Error::Corrupt),
         }
     }
+    pub fn truncate(&self, thread: &dyn Thread, file: FileId, size: u64, seconds: u64, nanos: u32) -> Result<(), Error> {
+        let result = self.call(thread, Request::Truncate { file, size, seconds, nanos });
+        let _mask = Mask::new(self.host);
+        match result? { SessionEvent::Truncated { file: actual, size: actual_size } if actual == file && actual_size == size => Ok(()), _ => Err(Error::Corrupt) }
+    }
     pub fn sync(&self, thread: &dyn Thread, file: FileId, data_only: bool) -> Result<(), Error> {
         let result = self.call(thread, Request::Sync { file, data_only });
         let _mask = Mask::new(self.host);
@@ -235,6 +245,10 @@ impl<'a> Channel<'a> {
 #[cfg(feature="test-ext4-namespace")]
 impl Channel<'_> {
     pub(super) fn qualify_close_pressure(&self, thread: &dyn Thread) {
+        // This fixture fills every mailbox slot itself. Drain earlier deferred
+        // closes first; a pending close legitimately occupies a slot.
+        while self.retirement_status().0 != 0 { thread.yield_now(); }
+        assert_eq!(self.retirement_status(), (0, None));
         let file = self.open_owned(thread, "/native/soft", false).expect("pressure open");
         let slot = file.slot;
         let mut tickets = [None; aluminos_ext4::owner::MAX_REQUESTS];

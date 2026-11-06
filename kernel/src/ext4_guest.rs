@@ -150,7 +150,7 @@ fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Ba
     let aluminos_ext4::SessionEvent::Opened(second)=write_session_event(&mut session)? else {return Err("session alias event");};
     session.overwrite_at(first,113,&[b'X';2711],123456789,987654321).map_err(|_|"overwrite start")?;
     match write_session_event(&mut session)? {
-        aluminos_ext4::SessionEvent::Written{file,bytes} if file==first&&bytes==2711=>{},
+        aluminos_ext4::SessionEvent::Written{file,bytes,..} if file==first&&bytes==2711=>{},
         _=>return Err("overwrite event"),
     }
     for offset in [0u64,65536] {
@@ -166,7 +166,7 @@ fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Ba
     writeln!(out,"AluminOS: EXT4 overwrite offset=113 bytes=2711 data=journaled inode=journaled checkpoint=verified").map_err(|_|"console")?;
     session.append(second,&[b'Z';4096],123456789,987654321).map_err(|_|"append start")?;
     match write_session_event(&mut session)? {
-        aluminos_ext4::SessionEvent::Written{file,bytes} if file==second&&bytes==4096=>{},
+        aluminos_ext4::SessionEvent::Written{file,bytes,..} if file==second&&bytes==4096=>{},
         _=>return Err("append event"),
     }
     if session.len(first)!=Ok(73728)||session.len(second)!=Ok(73728){return Err("session alias size");}
@@ -288,6 +288,6 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     for _ in 0..2_000_000{if let Some(reply)=worker.poll(){let ticket=mailbox.publish(reply).map_err(|_|"mailbox publish")?;let result=mailbox.take(ticket).map_err(|_|"mailbox ticket")?.ok_or("mailbox pending")?;if ticket!=ids[completed]{return Err("owner ordering")}match(completed,result.map_err(|_|"owner request")?){(0,SessionEvent::Read(bytes)) if bytes==data[..64]=>{},(1,SessionEvent::Metadata(stat)) if stat.size==4096&&stat.links==2=>{},(2,SessionEvent::Synced(file)) if file==id=>{},(3,SessionEvent::Closed(file)) if file==id=>{},_=>return Err("owner completion")};completed+=1;if completed==4{break}}}
     if completed!=4{return Err("owner timeout")}
     let _device=worker.into_owner().map_err(|_|"worker outstanding")?.into_session().map_err(|_|"owner outstanding")?.release().map_err(|_|"owner release")?;
-    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified deferred-close=verified reopen=verified").map_err(|_|"console")?;
+    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified deferred-close=verified reopen=verified").map_err(|_|"console")?;
     writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;Ok(())
 }
