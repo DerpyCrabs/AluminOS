@@ -213,12 +213,28 @@ in 4782/4783 completed compositions, with 28/31 repeated page frames and no
 frames missing the page. Device-clock cadence was 118.85/118.80 image changes/s;
 the largest unchanged-page intervals were 208/192 ms. Sustained 120 FPS is not
 established. The trace places the long gaps before the next producer admission,
-while native composition continues; the cause still needs investigation.
+while native composition continues. Subsequent instrumentation in
+`mind/run.sOOcbzHC` measured background GC mapping retirement taking 192–216 ms;
+its first retirement overlapped the two longest page-production gaps.
 The desktop wrapper failed after saving the successful report because its
 script was edited during execution; the transcript and `wrapper-note.txt` in
 that report preserve this separate failure. Do not rerun the guest merely to
 replace that wrapper outcome. Negative source-identity/duplicate/missing-record
 cases are covered by `tests/desktop-ux/test_page_scanouts.py`.
+
+Native GC retirement now yields after 1 ms of completed mapping work, or the
+upstream 64-block limit, whichever comes first. It never yields inside a mapping
+retirement or while holding the allocator mutex, and other tasks' runtime does
+not count against the next work budget. The prepared production loop is exercised
+by `python3 toolchains/cxx/current/test_gc_budget.py <prepared-ladybird>`.
+`mind/run.RIi7mgpG` passed the same 40-second animation and shutdown check with
+4777 page images in 4799 completed compositions: 119.42 image changes/s, a maximum
+device-clock image-change interval of 16.67 ms and no missing page sources.
+This removes the long stalls in this observation, but occasional repeated frames
+remain; it does not establish sustained 120 FPS. The inspected final primary
+readback is `target/ladybird-upgrade/gc-budget-final.png`.
+The same frozen `package-gc-budget` image passed both hardware-video cycles in
+`mind/run.pnpfuQHo`, including final pixel validation and ordered GPU shutdown.
 
 Geometry, cross-output receipts, root-region admission and configure retries
 have executable regression coverage in desktop outputs and UX tests.
