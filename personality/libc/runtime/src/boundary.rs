@@ -164,10 +164,12 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
     }
     pub fn isatty(&self, fd: i32) -> i32 {
         self.check();
-        code(
-            self.state(|s| s.fds.is_terminal(self.backend, fd))
-                .and_then(|yes| if yes { Ok(()) } else { Err(Error::NotTerminal) }),
-        )
+        code((|| {
+            let file = self.state(|s| s.fds.pin(fd))?;
+            let result = self.backend.is_terminal(&file);
+            { let _mask = self.backend.mask(); drop(file); }
+            result.and_then(|yes| if yes { Ok(()) } else { Err(Error::NotTerminal) })
+        })())
     }
     pub unsafe fn stat(
         &self,

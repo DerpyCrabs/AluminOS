@@ -459,6 +459,16 @@ fn c_boundary_semantics() {
             assert_eq!(untouched as usize,1);
         }
         assert_eq!(aluminos_libc_v1_Close(15),0);
+        assert_eq!(aluminos_libc_v1_Isatty(-1),9);
+        assert_eq!(aluminos_libc_v1_Open(c"/terminal-source".as_ptr(), 2, 0, &mut mapping_fd),0);
+        assert_eq!(aluminos_libc_v1_Dup2(mapping_fd,0,15),0);
+        assert_eq!(aluminos_libc_v1_Close(mapping_fd),0);
+        b.terminal_hook.set(Some(closing_mapping_file));
+        let drops = b.files.get();
+        assert_eq!(aluminos_libc_v1_Isatty(15),25);
+        assert_eq!(b.terminal_file.borrow().as_deref(),Some(b"/terminal-source".as_slice()));
+        assert_eq!(b.files.get(),drops+1);
+        assert_eq!(aluminos_libc_v1_Close(15),0);
         assert_eq!(aluminos_libc_v1_Ftruncate(-1,0),9);
         assert_eq!(aluminos_libc_v1_Open(c"/truncate-readonly".as_ptr(), 0, 0, &mut mapping_fd),0);
         assert_eq!(aluminos_libc_v1_Ftruncate(mapping_fd,0),9);

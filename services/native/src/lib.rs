@@ -206,8 +206,13 @@ unsafe impl ReservationLease for NoReservation {
 /// single-CPU identity and alignment compatibility paths.
 ///
 /// # Safety
-/// Except truncate_file/sync_file/compare_park/yield_now/exit_task, methods and resource destructors are
-/// bounded non-scheduling, non-reentrant and IRQ-safe. No method panics. Error
+/// Filesystem calls (open/relative_open, read_at/write, metadata/path_metadata/
+/// relative_metadata, file_path, snapshot_directory, create_directory/
+/// relative_create_directory, truncate_file/sync_file, is_terminal), map_file,
+/// and compare_park/yield_now/exit_task may schedule. Callers must pin borrowed
+/// resources and enter without an IRQ mask or global adapter/table lock.
+/// Other methods and resource destructors are bounded non-scheduling,
+/// non-reentrant and IRQ-safe. No method panics. Error
 /// returns leave borrowed output buffers unchanged. Successful counts fit their
 /// buffers; timestamps have nanos < 1e9. OwnedFile Drop closes the native resource
 /// exactly once, infallibly. No libc allocator, fd, errno or POSIX dispatch below
