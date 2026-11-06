@@ -58,6 +58,9 @@ pub struct Backend {
     pub deny_search: Cell<bool>,
     pub mapping_hook: Cell<Option<fn(&Backend)>>,
     pub mapped_file: RefCell<Option<Vec<u8>>>,
+    pub truncate_hook: Cell<Option<fn(&Backend)>>,
+    pub truncate_result: Cell<Result<()>>,
+    pub truncate_calls: RefCell<Vec<(Vec<u8>, u64)>>,
     pub sync_hook: Cell<Option<fn(&Backend)>>,
     pub sync_result: Cell<Result<()>>,
     pub sync_calls: RefCell<Vec<(Vec<u8>, bool)>>,
@@ -94,6 +97,7 @@ impl Backend {
             metadata_error: Cell::new(None), path_error: Cell::new(None), deny_search: Cell::new(false),
             mapping_hook: Cell::new(None),
             mapped_file: RefCell::new(None),
+            truncate_hook: Cell::new(None), truncate_result: Cell::new(Err(Error::Unsupported)), truncate_calls: RefCell::new(Vec::new()),
             sync_hook: Cell::new(None), sync_result: Cell::new(Err(Error::Unsupported)), sync_calls: RefCell::new(Vec::new()),
             bad_alignment: Cell::new(false),
             bad_size: Cell::new(false),
@@ -254,6 +258,14 @@ unsafe impl NativeServices for Backend {
             bytes: input.len(),
             next: end as u64,
         })
+    }
+    fn truncate_file(&self, file: &File, size: u64) -> Result<()> {
+        assert_eq!(self.depth.get(), 0);
+        if let Some(hook) = self.truncate_hook.take() { hook(self); }
+        self.truncate_calls.borrow_mut().push((file.path.clone(), size));
+        self.truncate_result.get()?;
+        self.data.borrow_mut().resize(size as usize, 0);
+        Ok(())
     }
     fn sync_file(&self, file: &File, data_only: bool) -> Result<()> {
         assert_eq!(self.depth.get(), 0);

@@ -427,7 +427,7 @@ macro_rules! export_runtime {
         #[unsafe(no_mangle)]
         #[allow(unused_variables)]
         pub unsafe extern "C" fn aluminos_libc_v1_Ftruncate(fd: i32, size: usize) -> i32 {
-            $slot.get().unsupported()
+            $slot.get().truncate_file(fd, size)
         }
         #[unsafe(no_mangle)]
         #[allow(unused_variables)]

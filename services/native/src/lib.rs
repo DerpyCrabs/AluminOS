@@ -206,7 +206,7 @@ unsafe impl ReservationLease for NoReservation {
 /// single-CPU identity and alignment compatibility paths.
 ///
 /// # Safety
-/// Except sync_file/compare_park/yield_now/exit_task, methods and resource destructors are
+/// Except truncate_file/sync_file/compare_park/yield_now/exit_task, methods and resource destructors are
 /// bounded non-scheduling, non-reentrant and IRQ-safe. No method panics. Error
 /// returns leave borrowed output buffers unchanged. Successful counts fit their
 /// buffers; timestamps have nanos < 1e9. OwnedFile Drop closes the native resource
@@ -299,6 +299,10 @@ pub unsafe trait NativeServices {
         position: WritePosition,
         input: &[u8],
     ) -> Result<WriteResult>;
+    /// Change the length of a writable regular file without changing its open
+    /// description cursor. Growth must read as zero; unsupported growth must
+    /// fail explicitly. May schedule under the same ownership rules as sync.
+    fn truncate_file(&self, _file: &Self::OwnedFile, _size: u64) -> Result<()> { Err(Error::Unsupported) }
     /// Wait for durability of prior writes to this owned file. data_only may
     /// omit metadata unrelated to recovering its data; it must retain size and
     /// allocation metadata needed for recovery. Full sync includes file metadata

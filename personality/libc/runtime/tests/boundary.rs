@@ -459,6 +459,35 @@ fn c_boundary_semantics() {
             assert_eq!(untouched as usize,1);
         }
         assert_eq!(aluminos_libc_v1_Close(15),0);
+        assert_eq!(aluminos_libc_v1_Ftruncate(-1,0),9);
+        assert_eq!(aluminos_libc_v1_Open(c"/truncate-readonly".as_ptr(), 0, 0, &mut mapping_fd),0);
+        assert_eq!(aluminos_libc_v1_Ftruncate(mapping_fd,0),9);
+        assert_eq!(aluminos_libc_v1_Close(mapping_fd),0);
+        assert!(b.truncate_calls.borrow().is_empty());
+        assert_eq!(aluminos_libc_v1_Open(c"/truncate-source".as_ptr(), 2, 0, &mut mapping_fd),0);
+        assert_eq!(aluminos_libc_v1_Dup2(mapping_fd,0,15),0);
+        assert_eq!(aluminos_libc_v1_Close(mapping_fd),0);
+        assert_eq!(aluminos_libc_v1_Ftruncate(15,usize::MAX),22);
+        assert!(b.truncate_calls.borrow().is_empty());
+        assert_eq!(aluminos_libc_v1_Ftruncate(15,3),95);
+        let before = b.data.borrow().clone();
+        b.truncate_result.set(Err(Error::Io));
+        assert_eq!(aluminos_libc_v1_Ftruncate(15,3),5);
+        assert_eq!(*b.data.borrow(),before);
+        b.truncate_result.set(Ok(()));
+        assert_eq!(aluminos_libc_v1_Seek(15,27,0,&mut pos),0);
+        assert_eq!(aluminos_libc_v1_Ftruncate(15,0),0);
+        assert_eq!(aluminos_libc_v1_Seek(15,0,1,&mut pos),0);
+        assert_eq!(pos,27); // Shrink does not reposition an open description.
+        assert_eq!(aluminos_libc_v1_Ftruncate(15,8),0);
+        assert_eq!(&*b.data.borrow(), &[0;8]);
+        b.truncate_hook.set(Some(closing_mapping_file));
+        let drops = b.files.get();
+        assert_eq!(aluminos_libc_v1_Ftruncate(15,3),0);
+        assert_eq!(b.files.get(),drops+1);
+        assert_eq!(b.data.borrow().len(),3);
+        assert_eq!(&*b.truncate_calls.borrow(), &[(b"/truncate-source".to_vec(),3),(b"/truncate-source".to_vec(),3),(b"/truncate-source".to_vec(),0),(b"/truncate-source".to_vec(),8),(b"/truncate-source".to_vec(),3)]);
+        assert_eq!(aluminos_libc_v1_Close(15),0);
         assert_eq!(aluminos_libc_v1_Fsync(-1),9);
         assert_eq!(aluminos_libc_v1_Open(c"/sync-source".as_ptr(), 2, 0, &mut mapping_fd),0);
         assert_eq!(aluminos_libc_v1_Dup2(mapping_fd,0,15),0);

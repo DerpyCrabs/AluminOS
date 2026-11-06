@@ -98,6 +98,17 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         Ok(n)
     }
 
+    pub fn truncate_file(&self, fd: i32, size: usize) -> i32 {
+        self.check();
+        code((|| {
+            // The mlibc ABI carries off_t in usize; negative values wrap.
+            if size > i64::MAX as usize { return Err(Error::Invalid) }
+            let file = self.state(|s| s.fds.pin_writable(fd))?;
+            let result = self.backend.truncate_file(&file, size as u64);
+            { let _mask = self.backend.mask(); drop(file); }
+            result
+        })())
+    }
     pub fn sync_file(&self, fd: i32, data_only: bool) -> i32 {
         self.check();
         code((|| {

@@ -76,6 +76,11 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         b.relative_metadata(&d.file, path, follow)
     }
     pub fn pin(&self, fd: i32) -> Result<Arc<F>> { Ok(Arc::clone(&self.description(fd)?.file)) }
+    pub(crate) fn pin_writable(&self, fd: i32) -> Result<Arc<F>> {
+        let description = self.description(fd)?;
+        if !description.access.writable() { return Err(Error::BadHandle) }
+        Ok(Arc::clone(&description.file))
+    }
     pub(crate) fn file(&self, fd: i32) -> Result<&F> {
         Ok(&self.description(fd)?.file)
     }

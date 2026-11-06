@@ -4,9 +4,6 @@ Chmod
 Connect
 Fchmod
 Fchownat
-Fdatasync
-Fsync
-Ftruncate
 GetRlimit
 GetRusage
 GetSockopt
