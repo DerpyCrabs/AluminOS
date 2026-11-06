@@ -12,3 +12,52 @@ pub fn metadata(source: aluminos_ext4::Metadata, storage: u64, permissions: Perm
         stored: Some(StoredMetadata { owner: source.uid, group: source.gid, mode: source.mode & 0o7777, allocated_sectors: source.sectors }),
         accessed: time(source.accessed)?, modified: time(source.modified)?, changed: time(source.changed)? })
 }
+
+/// Native file capability. The mount authority supplies effective grants after
+/// checking traversal and access; adopting a channel file does not grant rights.
+/// The inner owner retains the bounded, non-waiting deferred-close protocol.
+pub struct File<'c, 'h> {
+    inner: crate::ext4_channel::File<'c, 'h>,
+    storage: u64,
+    access: native::Access,
+    permissions: Permissions,
+}
+impl<'c, 'h> File<'c, 'h> {
+    pub fn adopt(inner: crate::ext4_channel::File<'c, 'h>, storage: u64, access: native::Access, permissions: Permissions) -> native::Result<Self> {
+        if access.readable() && !permissions.read || access.writable() && !permissions.write { return Err(Error::Denied) }
+        Ok(Self { inner, storage, access, permissions })
+    }
+    pub fn metadata(&self) -> native::Result<Metadata> { metadata(self.inner.metadata().map_err(error)?, self.storage, self.permissions) }
+    pub fn read_at(&self, offset: u64, output: &mut [u8]) -> native::Result<usize> {
+        if !self.access.readable() { return Err(Error::Denied) }
+        self.inner.read_at(offset, output).map_err(error)
+    }
+    pub fn write(&self, position: native::WritePosition, input: &[u8], now: Timestamp) -> native::Result<native::WriteResult> {
+        if !self.access.writable() { return Err(Error::Denied) }
+        // Append needs the resulting offset from the same owner transaction.
+        // A later metadata query would race another append and is not a substitute.
+        let native::WritePosition::At(offset) = position else { return Err(Error::Unsupported) };
+        if now.seconds < 0 || now.nanos >= 1_000_000_000 { return Err(Error::Invalid) }
+        let count = input.len().min(65536);
+        let end = offset.checked_add(count as u64).filter(|&n| n <= i64::MAX as u64).ok_or(Error::Overflow)?;
+        if count == 0 { return Ok(native::WriteResult { bytes: 0, next: offset }) }
+        let bytes = self.inner.overwrite(offset, &input[..count], now.seconds as u64, now.nanos).map_err(error)?;
+        if bytes != count { return Err(Error::Io) }
+        Ok(native::WriteResult { bytes, next: end })
+    }
+    pub fn sync(&self, data_only: bool) -> native::Result<()> { self.inner.sync(data_only).map_err(error) }
+}
+fn error(source: aluminos_ext4::Error) -> Error {
+    use aluminos_ext4::Error as Ext4;
+    match source {
+        Ext4::NotFound => Error::Missing, Ext4::Exists => Error::AlreadyExists,
+        Ext4::NotEmpty => Error::DirectoryNotEmpty, Ext4::NoSpace => Error::NoSpace,
+        Ext4::TooManyLinks => Error::TooManyLinks, Ext4::SymlinkLoop => Error::SymlinkLoop,
+        Ext4::Unsupported => Error::Unsupported,
+        Ext4::Io(aluminos_block::Error::Resources) => Error::Exhausted,
+        Ext4::Io(aluminos_block::Error::ReadOnly) => Error::ReadOnly,
+        Ext4::Io(aluminos_block::Error::Busy) => Error::Busy,
+        // A failed durability operation is not a safely retryable timeout.
+        Ext4::Io(_) | Ext4::Corrupt | Ext4::State | Ext4::RecoveryRequired => Error::Io,
+    }
+}

@@ -89,6 +89,25 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapH
                 assert_eq!(page.entries().iter().filter(|entry| entry.name == name).count(), 1);
             }
             drop(page);
+            let native = crate::ext4_native::File::adopt(
+                channel.open_owned(thread, "/native/soft", false).unwrap(), 1,
+                aluminos_native_services::Access::ReadWrite,
+                aluminos_native_services::Permissions { read: true, write: true, execute: false }).unwrap();
+            assert_eq!(native.metadata().unwrap().object, u64::from(stat.inode));
+            let now = aluminos_native_services::Timestamp { seconds: 123456789, nanos: 0 };
+            let offset = 256 + index * 4;
+            let changed = [0x5a, index as u8];
+            let result = native.write(aluminos_native_services::WritePosition::At(offset as u64), &changed, now).unwrap();
+            assert_eq!((result.bytes, result.next), (2, offset as u64 + 2));
+            native.sync(index == 0).unwrap();
+            let mut observed = [0; 2]; assert_eq!(native.read_at(offset as u64, &mut observed), Ok(2)); assert_eq!(observed, changed);
+            let original = [((offset * 17 + 3) % 251) as u8, (((offset + 1) * 17 + 3) % 251) as u8];
+            native.write(aluminos_native_services::WritePosition::At(offset as u64), &original, now).unwrap();
+            native.sync(false).unwrap(); drop(native);
+            let readonly = crate::ext4_native::File::adopt(channel.open_owned(thread, "/native/soft", false).unwrap(), 1,
+                aluminos_native_services::Access::Read, aluminos_native_services::Permissions { read: true, write: false, execute: false }).unwrap();
+            assert!(matches!(readonly.write(aluminos_native_services::WritePosition::At(0), b"bad", now), Err(aluminos_native_services::Error::Denied)));
+            drop(readonly);
             drop(opened);
             // More total opens than the session/table capacity detect leaked
             // descriptions or premature slot reuse across asynchronous close.
