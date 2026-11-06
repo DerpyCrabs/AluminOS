@@ -190,8 +190,10 @@ static int native_inode_touch(const void *super,size_t slen,uint64_t capacity,
         !EXT4_FITS_IN_INODE(raw,&ei,i_mtime_extra) ||
         !EXT4_FITS_IN_INODE(raw,&ei,i_ctime_extra)) return -EOPNOTSUPP;
     if(link) {
-        if(raw->i_links_count>=EXT4_LINK_MAX)return -31;
-        inode.i_nlink=raw->i_links_count+1;native_inode_links_set(raw,&inode);
+        if(link>0&&raw->i_links_count>=EXT4_LINK_MAX)return -31;
+        /* Last-link removal needs orphan handling and allocation release. */
+        if(link<0&&raw->i_links_count<=1)return -EOPNOTSUPP;
+        inode.i_nlink=raw->i_links_count+link;native_inode_links_set(raw,&inode);
     }
     if(mtime)raw->i_mtime=cpu_to_le32((uint32_t)seconds);
     raw->i_ctime=cpu_to_le32((uint32_t)seconds);
@@ -210,8 +212,9 @@ int aluminos_ext4_namespace_touch(const void *s,size_t len,uint64_t capacity,uin
     return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,directory?0x4000:0x8000,directory,0);
 }
 
-int aluminos_ext4_inode_link(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns) {
-    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,0x8000,0,1);
+int aluminos_ext4_inode_links_change(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns,int delta) {
+    if(delta!=1&&delta!=-1)return -EINVAL;
+    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,0x8000,0,delta);
 }
 
 /* Stage one allocation/free range, with no I/O or publication. The native

@@ -1,4 +1,4 @@
-//! Bounded rename and hardlink between linear directories. Linux dirent mutations,
+//! Bounded rename, hardlink and unlink between linear directories. Linux dirent mutations,
 //! parent mtime/ctime and file ctime are one immutable journal transaction.
 extern crate alloc;
 use alloc::vec::Vec;
@@ -11,12 +11,14 @@ unsafe extern "C" {
     fn aluminos_ext4_directory_find(data:*const c_void,length:usize,seed:u32,inodes:u32,flags:u32,name:*const c_void,name_len:usize,result:*mut u32)->c_int;
     fn aluminos_ext4_directory_change(data:*mut c_void,length:usize,seed:u32,inodes:u32,flags:u32,name:*const c_void,name_len:usize,number:u32,mode:u16,insert:c_int)->c_int;
 }
+#[derive(Clone,Copy,PartialEq,Eq)]
+pub(super) enum Kind {Rename,Link,Unlink}
 enum State<D:BlockDevice> {
     Open(InspectFile<D>),Scan(Reading<D>),Target(ReadInode<D>),
     Inodes(D,usize),Journal(OpenJournal<D>),Commit(Commit<D>),Rejected(D),Terminal,
 }
 struct Change<D:BlockDevice> {
-    state:State<D>,link:bool,parents:[u32;2],destination_scan:bool,destination_start:usize,metadata:Vec<Inode>,old:Vec<u8>,new:Vec<u8>,pages:Vec<JournalBlock>,source:Option<(usize,u32)>,inodes:u32,seconds:u64,ns:u32,ranges:Option<ReservedRanges>,
+    state:State<D>,kind:Kind,parents:[u32;2],destination_scan:bool,destination_start:usize,metadata:Vec<Inode>,old:Vec<u8>,new:Vec<u8>,pages:Vec<JournalBlock>,source:Option<(usize,u32)>,inodes:u32,seconds:u64,ns:u32,ranges:Option<ReservedRanges>,
 }
 pub(super) fn validate_name(bytes:&[u8])->Result<(),Error> {
     if bytes.is_empty()||bytes.len()>255||bytes==b"."||bytes==b".."||bytes.iter().any(|&b|b==0||b==b'/'){return Err(Error::Unsupported);}
@@ -45,7 +47,7 @@ impl<D:BlockDevice> Change<D> {
         let old=name(old)?;let new=name(new)?;
         let pages=Vec::new();
         let mut metadata=Vec::new();metadata.try_reserve_exact(3).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        Ok(Self{state:State::Open(reader),link:false,parents,destination_scan:false,destination_start:0,metadata,old,new,pages,source:None,inodes:0,seconds,ns,ranges:None})
+        Ok(Self{state:State::Open(reader),kind:Kind::Rename,parents,destination_scan:false,destination_start:0,metadata,old,new,pages,source:None,inodes:0,seconds,ns,ranges:None})
     }
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
         let result=self.step();if !matches!(self.state,State::Rejected(_))&&(result.is_err()||matches!(result,Ok(Some(_)))){self.state=State::Terminal;}result
@@ -74,6 +76,7 @@ impl<D:BlockDevice> Change<D> {
                     let physical=reader.last_data.ok_or(Error::Corrupt)?;
                     if bytes.len()!=4096||self.pages.iter().any(|p|p.block==physical){return Err(Error::Corrupt);}
                     for (old,name) in [(true,&self.old),(false,&self.new)] {
+                        if self.kind==Kind::Unlink&&!old{continue;}
                         if self.parents[0]!=self.parents[1]&&old==self.destination_scan{continue;}
                         let mut number=0;
                         // SAFETY: exact live owned page/name and exclusive scalar output.
@@ -104,15 +107,15 @@ impl<D:BlockDevice> Change<D> {
                         // SAFETY: privately staged page, live name, scalar validated inode identity.
                         aluminos_ext4_directory_change(page.bytes.as_mut_ptr().cast(),4096,parent.seed,self.inodes,parent.flags,name.as_ptr().cast(),name.len(),target.number,target.mode,insert)
                     };
-                    if !self.link{status(apply(&mut self.pages[source],&self.metadata[0],&self.old,0))?;}
-                    let mut destination=None;let parent=self.metadata.last().ok_or(Error::State)?;
-                    for (index,page) in self.pages.iter_mut().enumerate().skip(self.destination_start) {
+                    if self.kind!=Kind::Link{status(apply(&mut self.pages[source],&self.metadata[0],&self.old,0))?;}
+                    let mut destination=if self.kind==Kind::Unlink{Some(source)}else{None};let parent=self.metadata.last().ok_or(Error::State)?;
+                    if self.kind!=Kind::Unlink {for (index,page) in self.pages.iter_mut().enumerate().skip(self.destination_start) {
                         let rc=apply(page,parent,&self.new,1);
                         if rc==0{destination=Some(index);break;}if rc!=-28{status(rc)?;}
-                    }
+                    }}
                     let Some(destination)=destination else{self.state=State::Rejected(open.into_device());return Err(Error::Unsupported);};
-                    let mut index=0;self.pages.retain(|_|{let keep=(!self.link&&index==source)||index==destination;index+=1;keep});
-                    if self.link&&self.parents[0]!=self.parents[1]{self.metadata.remove(0);}
+                    let mut index=0;self.pages.retain(|_|{let keep=(self.kind!=Kind::Link&&index==source)||index==destination;index+=1;keep});
+                    if self.kind==Kind::Link&&self.parents[0]!=self.parents[1]{self.metadata.remove(0);}
                     self.metadata.push(target);
                     if self.metadata.iter().any(|inode|self.pages.iter().any(|p|p.block==inode.disk_block)){return Err(Error::Corrupt);}
                     let mut device=open.into_device();device.try_read(self.metadata[0].disk_block*8,8).map_err(Error::Io)?;
@@ -138,7 +141,7 @@ impl<D:BlockDevice> Change<D> {
                     for (index,inode) in self.metadata.iter().enumerate() {
                         let page=self.pages.iter_mut().find(|p|p.block==inode.disk_block).ok_or(Error::State)?;
                         let raw=&mut page.bytes[inode.disk_offset..inode.disk_offset+256];
-                        let result=if self.link&&index+1==self.metadata.len(){writer.touch_link(inode,raw,self.seconds,self.ns)}
+                        let result=if self.kind!=Kind::Rename&&index+1==self.metadata.len(){writer.change_links(inode,raw,self.seconds,self.ns,if self.kind==Kind::Link{1}else{-1})}
                             else{writer.touch_namespace(inode,raw,self.seconds,self.ns,index+1<self.metadata.len())};
                         if let Err(error)=result {
                             if matches!(error,Error::Unsupported|Error::TooManyLinks) {
@@ -171,8 +174,19 @@ impl<D:BlockDevice> Rename<D> {
 /// link count atomically. Directory links and existing names are rejected.
 pub struct Link<D:BlockDevice>{change:Change<D>}
 impl<D:BlockDevice> Link<D> {
-    pub fn between(device:D,source:u32,old:&[u8],destination:u32,new:&[u8],seconds:u64,ns:u32)->Result<Self,Error>{let mut change=Change::between(device,source,old,destination,new,seconds,ns)?;change.link=true;Ok(Self{change})}
-    pub(crate) fn admitted(device:D,ranges:ReservedRanges,parents:[u32;2],old:&[u8],new:&[u8],seconds:u64,ns:u32)->Result<Self,Error>{let mut change=Change::admitted(device,ranges,parents,old,new,seconds,ns)?;change.link=true;Ok(Self{change})}
+    pub fn between(device:D,source:u32,old:&[u8],destination:u32,new:&[u8],seconds:u64,ns:u32)->Result<Self,Error>{let mut change=Change::between(device,source,old,destination,new,seconds,ns)?;change.kind=Kind::Link;Ok(Self{change})}
+    pub(crate) fn admitted(device:D,ranges:ReservedRanges,parents:[u32;2],old:&[u8],new:&[u8],seconds:u64,ns:u32)->Result<Self,Error>{let mut change=Change::admitted(device,ranges,parents,old,new,seconds,ns)?;change.kind=Kind::Link;Ok(Self{change})}
+    pub fn poll(&mut self)->Result<Option<Committed<D>>,Error>{self.change.poll()}
+    pub(crate) fn target(&self)->Result<u32,Error>{self.change.target()}
+    pub(crate) fn into_unmodified(self)->Result<(D,ReservedRanges),Error>{self.change.into_unmodified()}
+}
+
+/// Journaled removal of one regular-file name. Last-link removal currently
+/// fails before writes; it requires the orphan/reclamation transaction path.
+pub struct Unlink<D:BlockDevice>{change:Change<D>}
+impl<D:BlockDevice> Unlink<D> {
+    pub fn start(device:D,directory:u32,name:&[u8],seconds:u64,ns:u32)->Result<Self,Error>{let mut change=Change::between(device,directory,name,directory,name,seconds,ns)?;change.kind=Kind::Unlink;Ok(Self{change})}
+    pub(crate) fn admitted(device:D,ranges:ReservedRanges,directory:u32,name:&[u8],seconds:u64,ns:u32)->Result<Self,Error>{let mut change=Change::admitted(device,ranges,[directory,directory],name,name,seconds,ns)?;change.kind=Kind::Unlink;Ok(Self{change})}
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error>{self.change.poll()}
     pub(crate) fn target(&self)->Result<u32,Error>{self.change.target()}
     pub(crate) fn into_unmodified(self)->Result<(D,ReservedRanges),Error>{self.change.into_unmodified()}

@@ -2,6 +2,7 @@
 //! Canonical path lookup and explicitly enabled synchronous durable mutations.
 extern crate alloc;
 use super::{ReadHandle,Reading};
+use super::namespace::Kind;
 use crate::{Error,Inode,ReadInode,ReservedRanges,InspectDirectory,InspectFile};
 use aluminos_block::{BlockDevice,Completion};
 use alloc::vec::Vec;
@@ -21,12 +22,12 @@ enum State<D:BlockDevice> {
     Sync(D,ReservedRanges,FileId,bool),
     Idle(D,ReservedRanges),Opening(ReadInode<D>,ReservedRanges),
     Appending(crate::Append<D>,u32,usize,FileId),Overwriting(crate::Overwrite<D>,u32,usize,FileId),
-    Renaming(crate::Rename<D>,[u32;2],FileId),Linking(crate::Link<D>,[u32;2],FileId),
+    Renaming(crate::Rename<D>,[u32;2],FileId),Linking(crate::Link<D>,[u32;2],FileId),Unlinking(crate::Unlink<D>,u32,FileId),
     Checkpoint(crate::ReplayWrite<D>,RefreshSet),Finishing(crate::FinishRecovery<D>,RefreshSet),
     Refresh(ReadInode<D>,ReservedRanges,RefreshSet),
     Reading(ReadHandle<D>,usize),Lookup(InspectDirectory<D>,Vec<u8>,usize,bool),PathFile(InspectFile<D>,bool),Failed,
 }
-pub enum SessionEvent {Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId}}
+pub enum SessionEvent {Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
 pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
@@ -54,12 +55,15 @@ impl<D:BlockDevice> WriteSession<D> {
         self.rename_to_noreplace(directory,old,directory,new,seconds,ns)
     }
     pub fn rename_to_noreplace(&mut self,directory:FileId,old:&str,destination:FileId,new:&str,seconds:u64,ns:u32)->Result<(),Error> {
-        self.namespace_change(directory,old,destination,new,seconds,ns,false)
+        self.namespace_change(directory,old,destination,new,seconds,ns,Kind::Rename)
     }
     pub fn link(&mut self,source:FileId,old:&str,destination:FileId,new:&str,seconds:u64,ns:u32)->Result<(),Error> {
-        self.namespace_change(source,old,destination,new,seconds,ns,true)
+        self.namespace_change(source,old,destination,new,seconds,ns,Kind::Link)
     }
-    fn namespace_change(&mut self,directory:FileId,old:&str,destination:FileId,new:&str,seconds:u64,ns:u32,link:bool)->Result<(),Error> {
+    pub fn unlink(&mut self,directory:FileId,name:&str,seconds:u64,ns:u32)->Result<(),Error> {
+        self.namespace_change(directory,name,directory,name,seconds,ns,Kind::Unlink)
+    }
+    fn namespace_change(&mut self,directory:FileId,old:&str,destination:FileId,new:&str,seconds:u64,ns:u32,kind:Kind)->Result<(),Error> {
         let s=&mut self.session;
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
         if s.kind(destination)?!=FileKind::Directory||s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported);}
@@ -68,8 +72,11 @@ impl<D:BlockDevice> WriteSession<D> {
         let index=s.index(directory)?;let number=s.files[index].file.as_ref().ok_or(Error::State)?.inode.number;
         let dest=s.files[s.index(destination)?].file.as_ref().ok_or(Error::State)?.inode.number;let parents=[number,dest];
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else{unreachable!()};
-        s.state=if link{State::Linking(crate::Link::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?,parents,destination)}
-            else{State::Renaming(crate::Rename::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?,parents,directory)};Ok(())
+        s.state=match kind {
+            Kind::Link=>State::Linking(crate::Link::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?,parents,destination),
+            Kind::Rename=>State::Renaming(crate::Rename::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?,parents,directory),
+            Kind::Unlink=>State::Unlinking(crate::Unlink::admitted(device,ranges,number,old.as_bytes(),seconds,ns)?,number,directory),
+        };Ok(())
     }
     /// All current writes are synchronous. Still submit a real device barrier;
     /// publishing Synced requires its completion, never just queue submission.
@@ -234,6 +241,14 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Overwriting(mut op,number,bytes,id)=>match op.poll()? {
                 None=>{self.state=State::Overwriting(op,number,bytes,id);Ok(None)},
                 Some(done)=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id));Ok(None)},
+            },
+            State::Unlinking(mut op,parent,directory)=>match op.poll() {
+                Ok(None)=>{self.state=State::Unlinking(op,parent,directory);Ok(None)},
+                Ok(Some(done))=>{
+                    let refresh=RefreshSet{numbers:[parent,op.target()?,0],next:0,event:SessionEvent::Unlinked{directory}};
+                    self.state=State::Checkpoint(done.checkpoint()?,refresh);Ok(None)
+                },
+                Err(error)=>{if let Ok((device,ranges))=op.into_unmodified(){self.state=State::Idle(device,ranges);}Err(error)},
             },
             State::Linking(mut op,parents,directory)=>match op.poll() {
                 Ok(None)=>{self.state=State::Linking(op,parents,directory);Ok(None)},

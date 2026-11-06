@@ -382,4 +382,4 @@ pub use append::Append;
 
 #[path="namespace.rs"]
 mod namespace;
-pub use namespace::{Rename,Link};
+pub use namespace::{Rename,Link,Unlink};

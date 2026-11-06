@@ -56,7 +56,7 @@ fn status(code: c_int) -> Result<(), Error> {
 mod layout;
 pub use layout::{InspectLayout,ReservedRanges};
 mod file;
-pub use file::{InspectFile,FileEvent,ReadHandle,ReadMount,ReadSession,WriteSession,FileId,FileKind,SessionEvent,Overwrite,Append,Rename,Link};
+pub use file::{InspectFile,FileEvent,ReadHandle,ReadMount,ReadSession,WriteSession,FileId,FileKind,SessionEvent,Overwrite,Append,Rename,Link,Unlink};
 
 mod directory;
 pub use directory::InspectDirectory;

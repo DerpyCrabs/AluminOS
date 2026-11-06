@@ -1328,3 +1328,66 @@ fn link_limit_rejection_keeps_session_and_disk_unchanged() {
     session.read_at(file,0,1).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session) else{panic!("read after rejection")};assert_eq!(bytes,b"R");
     session.close(file).unwrap();session.close(root).unwrap();assert!(session.release().is_ok());
 }
+
+fn make_survivor_link(disk:Disk)->Disk {
+    let mut op=aluminos_ext4::Link::between(disk,2,b"extent-probe",2,b"survivor",200,0).unwrap();
+    for _ in 0..10000{if let Some(done)=op.poll().unwrap(){return checkpoint(done);}}
+    panic!("link setup timeout")
+}
+#[test]
+fn unlink_name_and_decrement_are_atomic_across_crashes() {
+    let (disk,state)=setup();let disk=make_survivor_link(clean_disk(disk));let old=state.borrow().stable.clone();
+    let expected=read_contents(fresh_stable(old.clone()));
+    let mut op=aluminos_ext4::Unlink::start(disk,2,b"extent-probe",300,0).unwrap();let mut cuts=Vec::new();let mut committed=None;
+    for _ in 0..10000 {
+        let done=op.poll().unwrap();let ack=done.is_some();cuts.push((state.borrow().stable.clone(),ack));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,ack));
+        if ack{committed=done;break;}
+    }
+    let mut write=committed.unwrap().checkpoint().unwrap();let mut durable=None;
+    for _ in 0..1000 {
+        let done=write.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+        if done.is_some(){durable=done;break;}
+    }
+    let mut finish=durable.unwrap().finish().unwrap();let mut device=None;
+    for _ in 0..1000 {
+        let done=finish.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+        if let Some(done)=done{device=Some(done.into_device());break;}
+    }
+    assert_eq!(read_named(device.unwrap(),"/survivor"),expected);
+    let new=state.borrow().stable.clone();let header=state.borrow().header.unwrap().0*8;
+    let homes:Vec<u64>=new.keys().copied().filter(|s|!(*s>=header&&*s<header+8*67)&&*s!=2).collect();
+    for (stable,ack) in cuts {
+        let clean=stable[&2][96]&4==0;let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;if !clean{drop(clean_disk(disk));}
+        let recovered=reboot.borrow().stable.clone();assert_eq!(directory_name(recovered.clone(),b"survivor"),Ok(12));
+        let removed=match directory_name(recovered.clone(),b"extent-probe"){Ok(12)=>false,Err(Error::NotFound)=>true,result=>panic!("bad unlink result {result:?}")};
+        if ack{assert!(removed);}
+        for &home in &homes{assert_eq!(block_contents(&recovered,home),block_contents(if removed{&new}else{&old},home),"unlink split at {home}");}
+    }
+    let path=save_image(&state.borrow(),"unlink");let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+    assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+    let stat=std::process::Command::new("debugfs").args(["-R","stat /survivor"]).arg(path).output().unwrap();assert!(String::from_utf8_lossy(&stat.stdout).contains("Links: 1"));
+}
+#[test]
+fn session_unlink_retains_open_file_and_rejects_unimplemented_last_link_removal() {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=make_survivor_link(clean_disk(disk));
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session) else{panic!("root")};
+    session.unlink(root,"extent-probe",300,0).unwrap();let SessionEvent::Unlinked{directory}=session_event(&mut session) else{panic!("unlink event")};assert_eq!(directory,root);
+    session.open_path("/extent-probe").unwrap();let mut missing=false;
+    for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::NotFound)=>{missing=true;break;},_=>panic!("old name still present")}}assert!(missing);
+    session.overwrite_at(file,0,b"live",301,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:4,..}));
+    session.open_path("/survivor").unwrap();let SessionEvent::Opened(alias)=session_event(&mut session) else{panic!("surviving name")};
+    session.read_at(alias,0,4).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session) else{panic!("surviving read")};assert_eq!(bytes,b"live");
+    let writes=state.borrow().writes;let stable=state.borrow().stable.clone();session.unlink(root,"survivor",302,0).unwrap();let mut rejected=false;
+    for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break;},_=>panic!("last link removal without orphan support")}}
+    assert!(rejected);assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,stable);
+    session.append(file,b"tail",303,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:4,..}));assert_eq!(session.len(file),session.len(alias));
+    session.fsync(root).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Synced(_)));
+    for id in [file,alias,root]{session.close(id).unwrap();}assert!(session.release().is_ok());
+    let path=save_image(&state.borrow(),"session-unlink");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();
+    assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+}
