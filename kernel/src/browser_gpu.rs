@@ -67,10 +67,13 @@ impl Backend {
         if self.painting.is_some() || view==0 || frame!=self.painted.checked_add(1).ok_or(-13)? {return Err(-13);}
         self.observe_paint(50,view,frame,task);Ok(())
     }
-    pub(crate) fn observe_video_sample(&self,view:u64,frame:u64,video:u64,timestamp:i64,duration:i64)->Result<(),i32> {
+    pub(crate) fn observe_video_sample(&self,view:u64,frame:u64,video:u64,timestamp:i64,duration:i64,sampled:i64,clock:i64,epoch:u64,flags:u32)->Result<(),i32> {
         if self.painting.is_some() || view==0 || frame!=self.painted.checked_add(1).ok_or(-13)? || duration<0 {return Err(-13);}
         self.observe_paint(62,view,frame,video);
-        self.observe_paint(63,video,timestamp as u64,duration as u64);Ok(())
+        self.observe_paint(63,video,timestamp as u64,duration as u64);
+        self.observe_paint(64,video,frame,sampled as u64);
+        self.observe_paint(65,video,frame,clock as u64);
+        self.observe_paint(66,video,frame,epoch.checked_mul(4).and_then(|v|v.checked_add(u64::from(flags))).ok_or(-13)?);Ok(())
     }
     /// The dedicated GPU task accepts exactly one producer submission. Its
     /// ownership survives window closure until readiness is observed.

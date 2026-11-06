@@ -1390,9 +1390,9 @@ pub extern "C" fn aluminos_gpu_v1_paint_begin(view:u64,frame:u64) {
 }
 #[cfg(feature="test-browser-skia")]
 #[unsafe(no_mangle)]
-pub extern "C" fn aluminos_gpu_v1_video_sample(view:u64,frame:u64,video:u64,timestamp:i64,duration:i64) {
+pub extern "C" fn aluminos_gpu_v1_video_sample(view:u64,frame:u64,video:u64,timestamp:i64,duration:i64,sampled:i64,clock:i64,epoch:u64,flags:u32) {
     let owner=SERVICES.get();
-    owner.with_gpu(|gpu|gpu.observe_video_sample(view,frame,video,timestamp,duration)).unwrap_or_else(|_|owner.die());
+    owner.with_gpu(|gpu|gpu.observe_video_sample(view,frame,video,timestamp,duration,sampled,clock,epoch,flags)).unwrap_or_else(|_|owner.die());
 }
 #[cfg(feature="test-browser-skia")]
 #[unsafe(no_mangle)]

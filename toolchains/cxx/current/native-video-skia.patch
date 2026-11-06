@@ -57,14 +57,14 @@
 +#ifdef AK_OS_ALUMINOS
 +    // Metadata for the video resources selected into this immutable raster.
 +    // Empty for a raster without video; repeated frames retain their identity.
-+    struct NativeVideoSample { u64 id; i64 timestamp_ns; i64 duration_ns; };
++    struct NativeVideoSample { u64 id; i64 timestamp_ns; i64 duration_ns; i64 sampled_ns; i64 clock_ns; u64 clock_epoch; u32 clock_flags; };
 +    Vector<NativeVideoSample> native_video_samples;
 +#endif
 
      // A surface whose pixels are in the color space, which is sRGB unless one is given.
 --- a/Services/Compositor/ContextPresenter.cpp
 +++ b/Services/Compositor/ContextPresenter.cpp
-@@ -330,4 +330,13 @@
+@@ -330,4 +330,18 @@
  #endif
      remember_rasterized_frame(pending_frame.viewport_rect.size(), frame_content.presented_scroll_state_snapshot);
 +#ifdef AK_OS_ALUMINOS
@@ -73,8 +73,44 @@
 +        auto sink = m_scene.resource_storage().video_sink(Compositing::VideoSinkResourceId { id });
 +        if (!sink) continue;
 +        auto video = sink->current_frame();
-+        if (video) back_store.native_video_samples.append({video->id(), video->timestamp().to_nanoseconds(), video->duration().to_nanoseconds()});
++        if (video) {
++            auto now = MonotonicTime::now();
++            auto clock = sink->native_time_state(now);
++            u32 flags = u32(clock.native_audio_driven) | (u32(clock.native_progression == Media::MediaTimeProgression::Advancing) << 1);
++            back_store.native_video_samples.append({video->id(), video->timestamp().to_nanoseconds(), video->duration().to_nanoseconds(), now.nanoseconds(), clock.time.to_nanoseconds(), clock.native_epoch, flags});
++        }
 +    }
 +#endif
 
      return PreparedFrame {
+--- a/Libraries/LibMedia/MediaTime.h
++++ b/Libraries/LibMedia/MediaTime.h
+@@ -159,4 +159,9 @@
+         AK::Duration time;
+         bool is_advancing { false };
++#ifdef AK_OS_ALUMINOS
++        bool native_audio_driven { false };
++        MediaTimeProgression native_progression { MediaTimeProgression::Stopped };
++        u64 native_epoch { 0 };
++#endif
+     };
+
+@@ -216,5 +221,9 @@
+         if (record.mode == MediaTimeMode::MonotonicDriven)
+             is_advancing = is_advancing && record.playback_rate != 0.0f;
+-        return { time, is_advancing };
++        return { time, is_advancing
++#ifdef AK_OS_ALUMINOS
++            , record.mode == MediaTimeMode::AudioDriven, record.progression, record.epoch
++#endif
++        };
+     }
+
+--- a/Libraries/LibMedia/Sinks/DisplayingVideoSink.h
++++ b/Libraries/LibMedia/Sinks/DisplayingVideoSink.h
+@@ -57,2 +57,5 @@
+     RefPtr<VideoFrame> current_frame() const;
++#ifdef AK_OS_ALUMINOS
++    MediaTimeReader::TimeState native_time_state(MonotonicTime now) const { return m_time_reader.time_state(now); }
++#endif
+     DisplayingVideoSinkFrameCounts take_frame_counts() { return exchange(m_frame_counts, {}); }
