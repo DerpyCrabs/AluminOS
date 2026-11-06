@@ -69,13 +69,13 @@ class VideoTests(unittest.TestCase):
             path.write_text(''.join(json.dumps(e)+'\n' for e in events))
             self.assertEqual(validate_recording(path)['stages'],list(NAMES))
     def test_pixels_require_decoded_final_quadrants(self):
-        width,height=400,350;data=bytearray(width*height*4)
+        width,height=1280,720;data=bytearray(width*height*4)
         descriptor=dict(format='BGRA8',bytes=len(data),width=width,height=height,pitch=width*4)
-        interaction=dict(bounds=(0,0,width,height),extent=(width*2,height))
+        interaction=dict(final_bounds=(0,0,width,height),extent=(width*2,height))
         for (dx,dy),rgb in zip(((40,30),(240,30),(40,150),(240,150)),FIXTURE['final_rgb']):
-            offset=(116+dy)*width*4+(24+dx)*4;data[offset:offset+4]=bytes((*reversed(rgb),255))
+            offset=(dy*4)*width*4+(dx*4)*4;data[offset:offset+4]=bytes((*reversed(rgb),255))
         self.assertTrue(verify_final_pixels(data,descriptor,interaction)['verified'])
-        data[(116+30)*width*4+(24+40)*4]=255
+        data[(30*4)*width*4+(40*4)*4]=255
         with self.assertRaises(ValueError):verify_final_pixels(data,descriptor,interaction)
 
 if __name__=='__main__':unittest.main()

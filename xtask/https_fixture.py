@@ -141,20 +141,21 @@ def browser_video_page():
     """Real H264/AAC playback, with milestones from media events only."""
     return b'''<!doctype html><meta charset="utf-8"><title>GPU video</title>
 <style>body{margin:0;background:#18232d;color:white;font:20px sans-serif}button{position:absolute;left:24px;top:16px;width:160px;height:48px}video{position:absolute;left:24px;top:80px;width:320px;height:180px}p{position:absolute;left:24px;top:280px}video:fullscreen{position:fixed;inset:0;width:100%;height:100%;object-fit:contain;background:black}</style>
-<button id="play">Play video</button><button id="pause" style="left:200px">Pause</button><button id="seek" style="left:376px">Seek start</button><video id="media" preload="auto" src="/browser-video.mp4"></video><p id="status">Ready</p>
+<button id="play">Play video</button><button id="pause" style="left:200px">Pause</button><button id="seek" style="left:376px">Seek start</button><button id="fullscreen" style="left:552px">Fullscreen</button><video id="media" preload="auto" src="/browser-video.mp4"></video><p id="status">Ready</p>
 <script>
 const media=document.getElementById('media'),status=document.getElementById('status');
 const marked=new Set();
 function mark(name){if(marked.has(name))return;marked.add(name);performance.mark('aluminos.video.'+name);status.textContent=name}
-let phase='initial',manualSeek=false;
+let phase='initial',manualSeek=false,finalFullscreen=false;
 media.onloadeddata=()=>mark('ready');
 media.onplaying=()=>mark(phase==='initial'?'playing':phase==='replay'?'replaying':'resumed');
 media.ontimeupdate=()=>{if(phase==='initial'&&media.currentTime>=1)mark('progress');if(phase==='replay'&&media.currentTime>=0.5)mark('replay-progress')};
 media.onpause=()=>{if(phase==='replay'&&!media.ended)mark('paused')};
 media.onseeking=()=>{if(manualSeek)mark('seeking')};
 media.onseeked=()=>{if(manualSeek){if(!media.paused||Math.abs(media.currentTime)>0.125)mark('error');else mark('seeked');manualSeek=false}};
-media.onended=()=>{mark(phase==='initial'?'ended':'replay-ended');if(document.fullscreenElement)document.exitFullscreen().catch(()=>mark('error'))};media.onerror=()=>mark('error');
-document.onfullscreenchange=()=>mark(document.fullscreenElement===media?'fullscreen-entered':'fullscreen-exited');
+media.onended=()=>mark(phase==='initial'?'ended':'replay-ended');media.onerror=()=>mark('error');
+document.onfullscreenchange=()=>mark(document.fullscreenElement===media?(finalFullscreen?'final-fullscreen':'fullscreen-entered'):'fullscreen-exited');
+document.getElementById('fullscreen').onclick=()=>{if(!marked.has('replay-ended')){mark('error');return}finalFullscreen=true;media.requestFullscreen().catch(()=>mark('error'))};
 document.getElementById('play').onclick=async()=>{if(marked.has('seeked'))phase='resume';else if(marked.has('ended'))phase='replay';try{if(phase==='initial')await media.requestFullscreen();await media.play()}catch(e){mark('error')}};
 document.getElementById('pause').onclick=()=>media.pause();
 document.getElementById('seek').onclick=()=>{if(!media.paused||!marked.has('paused')){mark('error');return}manualSeek=true;media.currentTime=0};
