@@ -157,7 +157,8 @@ fn durable(disk:Disk)->aluminos_ext4::ReplayDurable<Disk> {
     panic!("replay did not finish")
 }
 fn read_recovered(disk:Disk) {read_recovered_first(disk,b'R');}
-fn read_recovered_first(disk:Disk,first:u8) {
+fn read_recovered_first(disk:Disk,first:u8) {read_recovered_pair(disk,first,b'C');}
+fn read_recovered_pair(disk:Disk,first:u8,second:u8) {
     let mut reader=aluminos_ext4::InspectPath::start(disk,"/extent-probe").unwrap();
     let mut content=Vec::new();
     for _ in 0..10000 {
@@ -165,7 +166,7 @@ fn read_recovered_first(disk:Disk,first:u8) {
             Some(aluminos_ext4::FileEvent::Chunk{offset,bytes})=>{assert_eq!(offset,content.len() as u64);content.extend(bytes);},
             Some(aluminos_ext4::FileEvent::End)=>{
                 let mut expected:Vec<u8>=(0..17).flat_map(|i|vec![if i%2==0 {65+i}else{0};4096]).collect();
-                expected[..4096].fill(first);assert_eq!(content,expected);return;
+                expected[..4096].fill(first);expected[8192..12288].fill(second);assert!(content==expected,"whole recovered file mismatch (first byte {:?}, expected {first})",content.first());return;
             },
             None=>{},
         }
@@ -321,5 +322,151 @@ fn replayed_primary_superblock_is_validated_and_survives_finalization() {
         for _ in 0..100 {if let Some(done)=finish.poll().unwrap(){result=Some(done);break;}}
         assert_eq!(u32::from_le_bytes(state.borrow().stable[&2][48..52].try_into().unwrap()),123456);
         read_recovered_first(result.unwrap().into_device(),b'A');
+    }
+}
+
+fn clean_disk(disk:Disk)->Disk {
+    let mut finish=durable(disk).finish().unwrap();
+    for _ in 0..100 {if let Some(done)=finish.poll().unwrap(){return done.into_device();}}
+    panic!("clean recovery timeout")
+}
+fn open_writer(disk:Disk)->aluminos_ext4::WriteJournal<Disk> {
+    let mut open=aluminos_ext4::OpenJournal::start(disk).unwrap();
+    for _ in 0..10000 {if let Some(done)=open.poll().unwrap(){return done;}}
+    panic!("writer admission timeout")
+}
+fn commit_setup()->(aluminos_ext4::Commit<Disk>,Rc<RefCell<State>>,u64,usize) {
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let target=*state.borrow().stable.iter().find(|(_,bytes)|bytes==&&vec![b'R';4096]).unwrap().0;
+    let flushes=state.borrow().flushes;
+    let writer=open_writer(disk);
+    let block=aluminos_ext4::journal::JournalBlock{block:target/8,bytes:[b'S';4096]};
+    let commit=writer.commit(&[block],200,0).unwrap();
+    (commit,state,target,flushes)
+}
+#[test]
+fn commit_ack_requires_all_barriers_then_checkpoint_updates_home_block() {
+    let (mut commit,state,target,base)=commit_setup();let mut committed=None;
+    let header=state.borrow().header.unwrap().0*8;
+    for _ in 0..100 {
+        let polls=state.borrow().polls;let result=commit.poll().unwrap();
+        assert!(state.borrow().polls<=polls+1);
+        let s=state.borrow();assert_eq!(s.stable[&target],vec![b'R';4096],"no early home write");
+        if s.volatile.keys().any(|&sector|sector>header&&sector<=header+24) {
+            assert_ne!(s.stable[&2][96]&4,0);
+            assert_ne!(u32::from_be_bytes(s.stable[&header][28..32].try_into().unwrap()),0);
+        }
+        if s.volatile.contains_key(&(header+24)) {
+            assert!(s.stable.contains_key(&(header+8)) && s.stable.contains_key(&(header+16)));
+        }
+        if let Some(done)=result {
+            assert_eq!(s.flushes-base,4);assert!(s.volatile.is_empty());committed=Some(done);break;
+        }
+    }
+    let mut checkpoint=committed.unwrap().checkpoint().unwrap();let mut durable=None;
+    for _ in 0..100 {if let Some(done)=checkpoint.poll().unwrap(){durable=Some(done);break;}}
+    assert_eq!(state.borrow().stable[&target],vec![b'S';4096]);
+    let mut finish=durable.unwrap().finish().unwrap();let mut recovered=None;
+    for _ in 0..100 {if let Some(done)=finish.poll().unwrap(){recovered=Some(done);break;}}
+    read_recovered_first(recovered.unwrap().into_device(),b'S');
+    assert!(matches!(commit.poll(),Err(Error::State)));
+}
+#[test]
+fn every_commit_flush_error_refuses_acknowledgement_and_never_checkpoints() {
+    for flush in 1..=4 {
+        let (mut commit,state,target,base)=commit_setup();let mut failed=false;
+        for _ in 0..100 {
+            if state.borrow().flushes>=base+flush {state.borrow_mut().fail_flush=true;}
+            match commit.poll(){Ok(None)=>{},Err(_)=>{failed=true;break;},Ok(Some(_))=>panic!("failed flush acknowledged")}
+        }
+        assert!(failed);assert_eq!(state.borrow().stable[&target],vec![b'R';4096]);
+        let polls=state.borrow().polls;assert!(matches!(commit.poll(),Err(Error::State)));assert_eq!(state.borrow().polls,polls);
+    }
+}
+#[test]
+fn power_cuts_through_commit_preserve_acknowledged_transactions() {
+    let (mut commit,state,home_sector,_)=commit_setup();let mut snapshots=Vec::new();
+    for _ in 0..100 {
+        let acknowledged=commit.poll().unwrap().is_some();
+        snapshots.push((state.borrow().stable.clone(),acknowledged));
+        let mut early=state.borrow().stable.clone();early.extend(state.borrow().volatile.clone());snapshots.push((early,acknowledged));
+        if acknowledged{break;}
+    }
+    let mut acknowledged_cases=0;
+    for (stable,acknowledged) in snapshots {
+        let clean=stable[&2][96]&4==0;
+        let (disk,state)=setup();state.borrow_mut().stable=stable;
+        if clean {assert!(!acknowledged);read_recovered_first(disk,b'R');continue;}
+        let mut capture=InspectJournal::start(disk).unwrap();let mut image=None;
+        for _ in 0..10000 {if let Some(done)=capture.poll().unwrap(){image=Some(done);break;}}
+        let mut replay=image.unwrap().plan(8).unwrap().apply().unwrap();let mut done=None;
+        for _ in 0..100 {if let Some(result)=replay.poll().unwrap(){done=Some(result);break;}}
+        let mut finish=done.unwrap().finish().unwrap();let mut recovered=None;
+        for _ in 0..100 {if let Some(result)=finish.poll().unwrap(){recovered=Some(result);break;}}
+        let target=state.borrow().stable[&home_sector][0];
+        if acknowledged {assert_eq!(target,b'S');acknowledged_cases+=1;}
+        assert!(matches!(target,b'R'|b'S'));
+        read_recovered_first(recovered.unwrap().into_device(),target);
+    }
+    assert!(acknowledged_cases>0);
+}
+
+#[test]
+fn multi_block_commit_is_atomic_after_every_power_cut() {
+    use aluminos_ext4::journal::JournalBlock;
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let first=*state.borrow().stable.iter().find(|(_,bytes)|bytes==&&vec![b'R';4096]).unwrap().0;
+    let path=std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap();
+    let query=std::process::Command::new("debugfs").args(["-R","bmap /extent-probe 2"]).arg(path).output().unwrap();
+    assert!(query.status.success());
+    let second=String::from_utf8(query.stdout).unwrap().trim().parse::<u64>().unwrap()*8;
+    let mut commit=open_writer(disk).commit(&[JournalBlock{block:first/8,bytes:[b'S';4096]},JournalBlock{block:second/8,bytes:[b'T';4096]}],200,0).unwrap();
+    let mut snapshots=Vec::new();let mut ack_count=0;
+    for _ in 0..100 {
+        let ack=commit.poll().unwrap().is_some();
+        snapshots.push((state.borrow().stable.clone(),ack));
+        let mut early=state.borrow().stable.clone();early.extend(state.borrow().volatile.clone());snapshots.push((early,ack));
+        if ack {break;}
+    }
+    for (stable,ack) in snapshots {
+        let clean=stable[&2][96]&4==0;
+        let (disk,state)=setup();state.borrow_mut().stable=stable;
+        if clean {assert!(!ack);read_recovered_pair(disk,b'R',b'C');continue;}
+        let disk=clean_disk(disk);
+        let a=state.borrow().stable[&first][0];
+        let b=state.borrow().stable.get(&second).map_or(b'C',|bytes|bytes[0]);
+        assert!(matches!((a,b),(b'R',b'C')|(b'S',b'T')),"partially recovered transaction");
+        if ack {assert_eq!((a,b),(b'S',b'T'));ack_count+=1;}
+        read_recovered_pair(disk,a,b);
+    }
+    assert!(ack_count>0);
+}
+#[test]
+fn commit_write_errors_and_wrong_completions_poison_without_home_writes() {
+    for stage in 1..=6 {
+        let (mut commit,state,target,_)=commit_setup();
+        let initial=state.borrow().writes;let mut failed=false;
+        for _ in 0..100 {
+            if state.borrow().writes>=initial+stage.min(5) {
+                if stage==6 {state.borrow_mut().wrong_identity=true;}else{state.borrow_mut().fail_write=true;}
+            }
+            match commit.poll(){Ok(None)=>{},Err(_)=>{failed=true;break;},Ok(Some(_))=>panic!("failed write acknowledged")}
+        }
+        assert!(failed);assert_eq!(state.borrow().stable[&target],vec![b'R';4096]);
+        assert!(matches!(commit.poll(),Err(Error::State)));
+    }
+}
+
+#[test]
+fn writer_rejects_protected_destinations_before_publishing_io() {
+    use aluminos_ext4::journal::JournalBlock;
+    for mode in 0..4 {
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        let target=match mode {0=>0,1=>state.borrow().header.unwrap().0,2=>disk.geometry().sectors/8,_=>42};
+        let writer=open_writer(disk);let before=state.borrow().writes;
+        let mut blocks=vec![JournalBlock{block:target,bytes:[0;4096]}];
+        if mode==3 {blocks.push(JournalBlock{block:target,bytes:[1;4096]});}
+        assert!(writer.commit(&blocks,200,0).is_err());
+        assert_eq!(state.borrow().writes,before);
     }
 }

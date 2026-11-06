@@ -18,8 +18,7 @@ pub(crate) fn metadata_view(raw:&[u8],capacity:u64)->Result<Vec<u8>,Error> {
 
 use aluminos_block::{BlockDevice,Completion};
 use crate::JournalImage;
-#[repr(C)]
-struct ReplayedBlock {block:u64,bytes:[u8;4096]}
+use crate::journal::JournalBlock as ReplayedBlock;
 #[repr(C)]
 struct RevokeSlot {block:u64,sequence:u32,reserved:u32}
 unsafe extern "C" {
@@ -28,7 +27,7 @@ unsafe extern "C" {
 }
 /// A complete checked replay result, bound to the device that supplied it.
 /// This does not authorize clearing the dirty marker or mounting the volume.
-pub struct ReplayPlan<D:BlockDevice> {image:JournalImage<D>,blocks:Vec<ReplayedBlock>,resume:[u32;2]}
+pub struct ReplayPlan<D:BlockDevice> {pub(crate) image:JournalImage<D>,pub(crate) blocks:Vec<ReplayedBlock>,pub(crate) resume:[u32;2]}
 impl<D:BlockDevice> JournalImage<D> {
     /// CPU-only bounded Linux replay. No device I/O and no locks; invoke from a
     /// task context. max_blocks is a memory bound, not permission to drop data.

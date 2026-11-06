@@ -69,3 +69,5 @@ pub use file::{InspectJournal,JournalImage};
 pub use recovery::{ReplayPlan,ReplayWrite,ReplayDurable,FinishRecovery,Recovered};
 
 pub mod journal;
+mod commit;
+pub use commit::{OpenJournal,WriteJournal,Commit,Committed};

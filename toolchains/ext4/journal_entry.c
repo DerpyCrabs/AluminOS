@@ -72,3 +72,25 @@ int aluminos_jbd2_empty(const void *super,size_t slen,uint64_t capacity,
     __builtin_memcpy(output,bytes,4096);__builtin_memcpy(output,&disk,1024);
     return 0;
 }
+
+/* Clean writer admission: no implicit recovery and no checksum feature upgrade. */
+int aluminos_ext4_journal_writer(const void *super,size_t slen,uint64_t capacity,const void *bytes,size_t length,uint32_t journal_blocks,uint64_t *output) {
+    if(!output)return -EINVAL;
+    int error=journal_admit(super,slen,capacity,bytes,length,journal_blocks,0,NULL);if(error)return error;
+    journal_superblock_t disk;__builtin_memcpy(&disk,bytes,1024);
+    u32 features=be32_to_cpu(disk.s_feature_incompat);
+    if(features!=9&&features!=11&&features!=17&&features!=19)return -EOPNOTSUPP;
+    uint64_t blocks;error=aluminos_ext4_probe(super,slen,capacity,&blocks);if(error)return error;
+    uint64_t values[7]={blocks,be32_to_cpu(disk.s_maxlen),be32_to_cpu(disk.s_first),0,be32_to_cpu(disk.s_sequence),features,jbd2_chksum(~0U,disk.s_uuid,16)};
+    __builtin_memcpy(output,values,sizeof(values));return 0;
+}
+/* Native equivalent of the buffer mutation in jbd2_journal_update_sb_log_tail.
+ * The native owner supplies the write and barrier, not Linux buffer_head I/O. */
+int aluminos_jbd2_activate(const void *bytes,size_t length,u32 sequence,u32 start,void *output) {
+    if(!bytes||!output||length!=4096)return -EINVAL;
+    journal_superblock_t disk;__builtin_memcpy(&disk,bytes,1024);
+    if(disk.s_start||start<be32_to_cpu(disk.s_first)||start>=be32_to_cpu(disk.s_maxlen))return -EINVAL;
+    disk.s_sequence=cpu_to_be32(sequence);disk.s_start=cpu_to_be32(start);
+    disk.s_checksum=jbd2_superblock_csum(&disk);
+    __builtin_memcpy(output,bytes,4096);__builtin_memcpy(output,&disk,1024);return 0;
+}

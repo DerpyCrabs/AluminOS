@@ -77,3 +77,13 @@ int aluminos_ext4_replayed_super(const void *before,const void *after,uint64_t c
     for(unsigned i=0;i<16;i++)if(a.s_uuid[i]!=b.s_uuid[i]||a.s_journal_uuid[i]!=b.s_journal_uuid[i])return -EOPNOTSUPP;
     return 0;
 }
+
+/* ext4_setup_super's recovery-bit transition for an exclusively owned clean
+ * volume. Native code must persist it before publishing a journal transaction. */
+int aluminos_ext4_begin_write(const void *bytes,size_t length,uint64_t capacity,void *output) {
+    if(!output)return -EINVAL;
+    uint64_t blocks;int error=probe(bytes,length,capacity,&blocks,0);if(error)return error;
+    struct ext4_super_block es;__builtin_memcpy(&es,bytes,1024);
+    es.s_feature_incompat|=4U;es.s_checksum=ext4_superblock_csum(&es);
+    __builtin_memcpy(output,&es,1024);return 0;
+}

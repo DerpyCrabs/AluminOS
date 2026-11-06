@@ -223,6 +223,7 @@ impl<D:BlockDevice> Reading<D> {
 }
 
 unsafe extern "C" {
+    fn aluminos_ext4_journal_writer(superblock:*const c_void,slen:usize,capacity:u64,bytes:*const c_void,length:usize,journal_blocks:u32,output:*mut u64)->c_int;
     fn aluminos_ext4_journal_recovery(superblock:*const c_void,slen:usize,capacity:u64,bytes:*const c_void,length:usize,journal_blocks:u32,output:*mut u64)->c_int;
 }
 /// Owns the original dirty metadata and device. This is not a clean volume or
@@ -237,6 +238,11 @@ impl<D:BlockDevice> JournalImage<D> {
     pub(crate) fn header_sector(&self)->Result<u64,Error> {
         self.map.iter().find(|&&(logical,_,count)|logical==0&&count>0).map(|&(_,physical,_)|physical*8).ok_or(Error::Corrupt)
     }
+    pub(crate) fn sector(&self,logical:u64)->Result<u64,Error> {
+        if logical>=self.parameters[1]{return Err(Error::Corrupt);}
+        let &(first,base,_)=self.map.iter().find(|&&(first,_,count)|logical>=first&&logical-first<count).ok_or(Error::Corrupt)?;
+        Ok((base+logical-first)*8)
+    }
     pub fn original_superblock(&self)->&[u8] {&self.superblock}
     pub fn permits_file_data(&self,block:u64,count:u32)->bool {self.ranges.permits_data(block,count)}
 }
@@ -247,16 +253,21 @@ enum JournalState<D:BlockDevice> {
 /// Bounded asynchronous capture of an internal journal, including dirty-volume
 /// admission. The journal's complete extent map is checked before reading its
 /// contents. Each poll acquires at most one native device completion.
-pub struct InspectJournal<D:BlockDevice> {state:JournalState<D>,superblock:Vec<u8>}
+pub struct InspectJournal<D:BlockDevice> {state:JournalState<D>,superblock:Vec<u8>,clean:bool}
 impl<D:BlockDevice> InspectJournal<D> {
-    pub fn start(device:D)->Result<Self,Error> {Ok(Self{state:JournalState::Layout(InspectLayout::start_recovery(device)?),superblock:Vec::new()})}
+    pub fn start(device:D)->Result<Self,Error> {Ok(Self{state:JournalState::Layout(InspectLayout::start_recovery(device)?),superblock:Vec::new(),clean:false})}
+    pub(crate) fn start_writer(device:D)->Result<Self,Error> {
+        if device.geometry().read_only{return Err(Error::Io(aluminos_block::Error::ReadOnly));}
+        if !device.supports_flush(){return Err(Error::Unsupported);}
+        Ok(Self{state:JournalState::Layout(InspectLayout::start(device)?),superblock:Vec::new(),clean:true})
+    }
     pub fn poll(&mut self)->Result<Option<JournalImage<D>>,Error> {
         match core::mem::replace(&mut self.state,JournalState::Terminal) {
             JournalState::Layout(mut op)=>match op.poll()? {
                 None=>{self.state=JournalState::Layout(op);Ok(None)},
                 Some(ranges)=>{
                     let (device,superblock)=op.into_parts();self.superblock=superblock;
-                    self.state=JournalState::Inode(ReadInode::start_recovery(device,ranges.journal)?,ranges);Ok(None)
+                    self.state=JournalState::Inode(if self.clean {ReadInode::start(device,ranges.journal)?}else{ReadInode::start_recovery(device,ranges.journal)?},ranges);Ok(None)
                 },
             },
             JournalState::Inode(mut op,ranges)=>match op.poll()? {
@@ -285,7 +296,9 @@ impl<D:BlockDevice> InspectJournal<D> {
                 if logical==0 {
                     let capacity=image.device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
                     // SAFETY: exact owned buffers and exclusive seven-u64 output.
-                    crate::status(unsafe {aluminos_ext4_journal_recovery(image.superblock.as_ptr().cast(),image.superblock.len(),capacity,data.as_ptr().cast(),data.len(),image.inode_blocks,image.parameters.as_mut_ptr())})?;
+                    let admit=if self.clean {aluminos_ext4_journal_writer}else{aluminos_ext4_journal_recovery};
+                    crate::status(unsafe {admit(image.superblock.as_ptr().cast(),image.superblock.len(),capacity,data.as_ptr().cast(),data.len(),image.inode_blocks,image.parameters.as_mut_ptr())})?;
+                    if self.clean {image.bytes=data;return Ok(Some(image));}
                     if !(1024..=16384).contains(&image.parameters[1]) {return Err(Error::Unsupported);}
                     image.bytes.try_reserve_exact(image.parameters[1] as usize*4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
                 }
