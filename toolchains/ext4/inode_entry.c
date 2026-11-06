@@ -536,6 +536,19 @@ int aluminos_ext4_orphan_shrink(const void *super,size_t slen,uint64_t capacity,
     return native_inode_resize(&view,1024,capacity,number,data,length,root,size,released,seconds,ns,valid,owner,0,1);
 }
 
+/* Growth keeps the orphan linked until its last open handle closes. */
+int aluminos_ext4_orphan_grow(const void *super,size_t slen,uint64_t capacity,uint32_t number,
+                               void *data,size_t length,const void *root,uint64_t size,
+                               uint32_t allocated,uint64_t seconds,uint32_t ns,
+                               int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    struct ext4_super_block es,view;struct super_block sb;struct ext4_sb_info sbi;
+    int error=orphan_context(super,slen,capacity,&es,&sb,&sbi,&view);if(error)return error;
+    if(!es.s_last_orphan)return -EINVAL;
+    struct ext4_inode_info ei;error=orphan_inode(&view,capacity,number,data,length,&ei,&sb,&sbi);if(error)return error;
+    if(ei.vfs_inode.i_nlink)return -EINVAL;
+    return native_inode_resize(&view,1024,capacity,number,data,length,root,size,allocated,seconds,ns,valid,owner,1,1);
+}
+
 /* Detach a fully reclaimed orphan and serialize Linux's deletion timestamp.
  * All three outputs are private until the owner journals inode bitmap release
  * together with them. Rejection leaves every supplied buffer unchanged. */

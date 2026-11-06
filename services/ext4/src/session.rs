@@ -35,8 +35,8 @@ pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:
 /// operation owns the device at a time; Written is published only after commit,
 /// checkpoint barriers and checksum-validated inode refresh. Retained unlink
 /// keeps the volume dirty until the last descriptor closes. While an orphan
-/// is live, reads, opens, in-place writes, shrink, sync and close remain available;
-/// allocating and namespace mutations still return Unsupported.
+/// is live, reads, opens, in-place writes, bounded append/shrink, sync and close
+/// remain available; namespace mutations still return Unsupported.
 /// This conservative write policy is synchronous, not a writeback cache.
 pub struct WriteSession<D:BlockDevice> {session:ReadSession<D>}
 impl<D:BlockDevice> core::ops::Deref for WriteSession<D> {
@@ -116,7 +116,6 @@ impl<D:BlockDevice> WriteSession<D> {
     pub fn fdatasync(&mut self,id:FileId)->Result<(),Error> {self.fsync(id)}
     fn mutate(&mut self,id:FileId,offset:Option<u64>,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         let s=&mut self.session;
-        if s.journal.is_some()&&offset.is_none(){return Err(Error::Unsupported)}
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
         let index=s.index(id)?;
         if s.kind(id)?!=FileKind::Regular{return Err(Error::Unsupported);}
@@ -130,7 +129,10 @@ impl<D:BlockDevice> WriteSession<D> {
             let op=handle.overwrite_at(offset,input,seconds,ns)?;
             let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphan.is_some_and(|(n,_,_)|n==number))}else{op};
             State::Overwriting(op,number,input.len(),id)}
-            else {State::Appending(handle.append(input,seconds,ns)?,number,input.len(),id)};
+            else {
+                let op=handle.append(input,seconds,ns)?;
+                let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphan.is_some_and(|(n,_,_)|n==number))}else{op};
+                State::Appending(op,number,input.len(),id)};
         Ok(())
     }
 }
@@ -294,7 +296,7 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(None)=>{self.state=State::Appending(op,number,bytes,id);Ok(None)},
                 Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id));Ok(None)},
                 Err(error)=>{
-                    if let Ok((device,ranges))=op.into_unmodified(){self.state=State::Idle(device,ranges);}
+                    let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}
                     Err(error)
                 },
             },

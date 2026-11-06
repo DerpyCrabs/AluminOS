@@ -17,6 +17,8 @@ unsafe extern "C" {
     fn aluminos_ext4_bitmap_change(s:*mut c_void,len:usize,capacity:u64,group:u32,descriptor:*mut c_void,dlen:usize,data:*mut c_void,length:usize,first:u32,count:u32,allocate:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_extent_insert(bytes:*mut c_void,len:usize,parent:u32,limit:u64,seed:u32,logical:u32,physical:u64,count:u32,unwritten:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_inode_grow(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,root:*const c_void,size:u64,allocated:u32,seconds:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
+    fn aluminos_ext4_orphan_grow(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,root:*const c_void,size:u64,allocated:u32,seconds:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
+    fn aluminos_ext4_recovery_update(actual:*const c_void,staged:*const c_void,capacity:u64,out:*mut c_void)->c_int;
 }
 struct AllocationView<'a> {ranges:&'a ReservedRanges,nodes:&'a [u64],tail:Option<u64>}
 extern "C" fn alloc_valid(owner:*mut c_void,block:u64,count:u32)->c_int {
@@ -29,7 +31,7 @@ pub struct Append<D:BlockDevice> {
     stage:u8,expected:u64,capacity:u64,logical:u32,target_size:u64,consumed:usize,tail:Option<u64>,root_depth:u32,depth:u32,parent:u32,limit:u64,
     nodes:Vec<u64>,leaf:Vec<u8>,leaf_block:Option<u64>,superpage:Vec<u8>,descriptor:Vec<u8>,bitmap:Vec<u8>,
     group:u32,groups:u32,descriptor_block:Option<u64>,bitmap_block:u64,physical:u64,allocated:u32,fragmented:bool,
-    blocks:Vec<JournalBlock>,open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
+    journal:Option<(super::JournalLease,bool)>,blocks:Vec<JournalBlock>,open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
 }
 fn owned(bytes:&[u8])->Result<Vec<u8>,Error> {
     let mut result=Vec::new();result.try_reserve_exact(bytes.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;result.extend_from_slice(bytes);Ok(result)
@@ -52,10 +54,12 @@ impl<D:BlockDevice> ReadHandle<D> {
         Ok(Append{device:Some(r.device),inode:r.inode,ranges:r.ranges,input:owned(input)?,seconds,ns,stage:0,expected:0,capacity,logical,target_size,consumed:0,tail:None,
             root_depth:r.root_depth,depth:r.root_depth,parent:0,limit:1u64<<32,nodes,leaf:Vec::new(),leaf_block:None,
             superpage:Vec::new(),descriptor:Vec::new(),bitmap:Vec::new(),group:0,groups:0,descriptor_block:None,bitmap_block:0,physical:0,allocated:0,
-            fragmented:false,blocks,open:None,commit:None})
+            fragmented:false,journal:None,blocks,open:None,commit:None})
     }
 }
 impl<D:BlockDevice> Append<D> {
+    pub(crate) fn with_journal(mut self,journal:super::JournalLease,orphan:bool)->Self{self.journal=Some((journal,orphan));self}
+    pub(crate) fn take_journal(&mut self)->Option<super::JournalLease>{self.journal.take().map(|(j,_)|j)}
     fn submit(&mut self,block:u64,stage:u8)->Result<(),Error> {
         self.device.as_mut().ok_or(Error::State)?.try_read(block*8,8).map_err(Error::Io)?;self.expected=block*8;self.stage=stage;Ok(())
     }
@@ -124,7 +128,11 @@ impl<D:BlockDevice> Append<D> {
     fn step(&mut self)->Result<Option<Committed<D>>,Error> {
         match self.stage {
             0=>self.submit(0,1)?,
-            1=>if let Some(data)=self.read()? {
+            1=>if let Some(mut data)=self.read()? {
+                if let Some((journal,_))=&self.journal{
+                    if data[1024..2048]!=journal.superblock{return Err(Error::Corrupt)}
+                    let view=crate::recovery::inspection_view(&journal.superblock,self.capacity)?;data[1024..2048].copy_from_slice(&view);
+                }
                 let mut layout=[0;3];status(unsafe{aluminos_ext4_layout(data[1024..2048].as_ptr().cast(),1024,self.capacity,layout.as_mut_ptr())})?;
                 self.groups=u32::try_from(layout[1]).map_err(|_|Error::Corrupt)?;self.superpage=data;
                 self.map(owned(&self.inode.root)?)?;
@@ -184,7 +192,14 @@ impl<D:BlockDevice> Append<D> {
                 let offset=self.inode.disk_offset;if data[offset..offset+256]!=self.inode.raw{return Err(Error::Corrupt);}
                 let root=if self.leaf_block.is_some(){&self.inode.root[..]}else{&self.leaf[..]};
                 let count=(self.input.len()-self.consumed).div_ceil(4096) as u32;
-                status(unsafe{aluminos_ext4_inode_grow(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,data[offset..offset+256].as_mut_ptr().cast(),256,root.as_ptr().cast(),self.target_size,self.allocated,self.seconds,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                let mut dirty=[0u8;1024];
+                if let Some((journal,_))=&self.journal{status(unsafe{aluminos_ext4_recovery_update(journal.superblock.as_ptr().cast(),self.superpage[1024..2048].as_ptr().cast(),self.capacity,dirty.as_mut_ptr().cast())})?;}
+                let orphan=self.journal.as_ref().is_some_and(|(_,orphan)|*orphan);
+                let resize=if orphan{aluminos_ext4_orphan_grow}else{aluminos_ext4_inode_grow};
+                let superblock=if orphan{&dirty[..]}else{&self.superpage[1024..2048]};
+                status(unsafe{resize(superblock.as_ptr().cast(),1024,self.capacity,self.inode.number,data[offset..offset+256].as_mut_ptr().cast(),256,root.as_ptr().cast(),self.target_size,self.allocated,self.seconds,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                if self.journal.is_some(){self.superpage[1024..2048].copy_from_slice(&dirty);}
+
                 if self.allocated!=0 {
                 let superpage=core::mem::take(&mut self.superpage);self.block(0,&superpage)?;
                 let descriptor=core::mem::take(&mut self.descriptor);self.block(self.descriptor_block.ok_or(Error::State)?,&descriptor)?;
@@ -196,7 +211,10 @@ impl<D:BlockDevice> Append<D> {
                     let mut bytes=[0;4096];let start=self.consumed+n*4096;let len=(self.input.len()-start).min(4096);bytes[..len].copy_from_slice(&self.input[start..start+len]);
                     self.block(self.physical+n as u64,&bytes)?;
                 }
-                self.open=Some(OpenJournal::start(self.device.take().ok_or(Error::State)?)?);self.stage=7;
+                if let Some((journal,_))=self.journal.take(){
+                    self.commit=Some(journal.bind(self.device.take().ok_or(Error::State)?).commit(&self.blocks,self.seconds,self.ns)?);
+                    self.blocks=Vec::new();self.input=Vec::new();self.stage=8;
+                }else{self.open=Some(OpenJournal::start(self.device.take().ok_or(Error::State)?)?);self.stage=7;}
             },
             7=>if let Some(writer)=self.open.as_mut().ok_or(Error::State)?.poll()? {
                 self.commit=Some(writer.commit(&self.blocks,self.seconds,self.ns)?);self.open=None;self.blocks=Vec::new();self.input=Vec::new();self.stage=8;
