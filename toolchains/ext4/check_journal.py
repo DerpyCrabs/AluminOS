@@ -63,8 +63,23 @@ def check(lib,image,crc):
     admit(superblock,active,-22)
     admit(dirty,original,-95)
     unclean=bytearray(dirty);struct.pack_into('<H',unclean,58,0);super_csum(unclean);admit(unclean,active)
-    for offset,fmt,value in [(58,'H',2),(232,'I',12),(96,'I',0x800002c6)]:
+    for offset,fmt,value in [(58,'H',2),(96,'I',0x800002c6)]:
         bad=bytearray(dirty);struct.pack_into('<'+fmt,bad,offset,value);super_csum(bad);admit(bad,active,-95)
+    orphan=bytearray(dirty);struct.pack_into('<I',orphan,232,12);super_csum(orphan);admit(orphan,active)
+    for head in (1,8,0xffffffff):
+        bad=bytearray(orphan);struct.pack_into('<I',bad,232,head);super_csum(bad);admit(bad,active,-22)
+    # Inspection may hide dirty fields only in a private view. The actual
+    # finalization codec must reject this same superblock without changing out.
+    native=C.CDLL(str(lib))
+    for name,expected in [('aluminos_ext4_recovery_inspection',0),('aluminos_ext4_recovery_metadata',-95)]:
+        helper=getattr(native,name);helper.argtypes=[C.c_void_p,C.c_size_t,C.c_uint64,C.c_void_p]
+        output=C.create_string_buffer(b'Z'*1024,1024)
+        assert helper(bytes(orphan),1024,capacity,output)==expected
+        if expected:assert output.raw==b'Z'*1024
+        else:
+            assert struct.unpack_from('<I',output.raw,232)[0]==0
+            assert not struct.unpack_from('<I',output.raw,96)[0]&4
+        cases+=1
     for offset,value,error in [(28,blocks,-22),(28,0xffffffff,-22),(32,1,-117)]:
         bad=bytearray(active);struct.pack_into('>I',bad,offset,value);journal_csum(bad);admit(dirty,bad,error)
     bad=bytearray(dirty);bad[4]^=1;admit(bad,active,-22)

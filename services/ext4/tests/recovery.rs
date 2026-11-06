@@ -1573,3 +1573,77 @@ fn recovery_checks_deferred_inode_bitmap_before_publishing_clean_state() {
     for _ in 0..1000{match finish.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("clean state with invalid deferred bitmap"),Err(e)=>{error=Some(e);break}}}
     assert_eq!(error,Some(Error::Corrupt));assert_eq!(state.borrow().writes,writes);
 }
+
+fn orphan_disk(stable:BTreeMap<u64,Vec<u8>>)->(Disk,Rc<RefCell<State>>) {
+    let (mut disk,state)=setup();disk.file=File::open(std::env::var_os("ALUMINOS_EXT4_ORPHAN_IMAGE").unwrap()).unwrap();state.borrow_mut().stable=stable;(disk,state)
+}
+fn dirty_checkpoint(disk:Disk)->aluminos_ext4::DirtyCheckpoint<Disk> {
+    let mut finish=durable(disk).keep_dirty().unwrap();
+    for _ in 0..100 {if let Some(done)=finish.poll().unwrap(){assert!(matches!(finish.poll(),Err(Error::State)));return done;}}
+    panic!("dirty checkpoint timeout")
+}
+#[test]
+fn orphan_replay_cannot_publish_clean_mount_and_checkpoint_preserves_chain() {
+    let (disk,state)=orphan_disk(BTreeMap::new());let done=durable(disk);
+    assert_eq!(done.replayed_blocks(),1);let original=done.recovery_superblock().to_vec();
+    assert!(matches!(done.finish(),Err(Error::Unsupported)));
+    assert_eq!(state.borrow().writes,1);assert_eq!(state.borrow().flushes,1);
+    let (disk,state)=orphan_disk(BTreeMap::new());let done=dirty_checkpoint(disk);
+    assert_eq!(done.superblock(),original);assert_eq!(state.borrow().writes,2);assert_eq!(state.borrow().flushes,2);
+    assert!(!state.borrow().completed.contains(&2));assert!(state.borrow().volatile.is_empty());
+    // The typed result permits inspection, never clean admission. Replaying the
+    // now empty journal must remain repeatable without losing the orphan head.
+    let disk=done.into_device();let mut scan=aluminos_ext4::InspectOrphans::start(disk,64).unwrap();let mut chain=None;
+    for _ in 0..100 {if let Some(done)=scan.poll().unwrap(){chain=Some(done);break;}}
+    let chain=chain.unwrap();assert_eq!(chain.inodes().iter().map(|i|i.number).collect::<Vec<_>>(),vec![14,13,12]);
+    let image=capture(chain.into_device());assert_eq!(image.plan(8).unwrap().block_count(),0);
+    let (disk,_)=orphan_disk(state.borrow().stable.clone());let done=dirty_checkpoint(disk);assert_eq!(done.superblock(),original);
+    let mut probe=aluminos_ext4::Probe::start(done.into_device()).unwrap();let mut rejected=false;
+    for _ in 0..10 {match probe.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("orphan checkpoint allowed mount")}}assert!(rejected);
+}
+#[test]
+fn dirty_checkpoint_errors_never_return_an_owner() {
+    for failure in 0..4 {
+        let (disk,state)=orphan_disk(BTreeMap::new());let done=durable(disk);let mut finish=done.keep_dirty().unwrap();
+        {let mut s=state.borrow_mut();s.fail_read=failure==0;s.fail_write=failure==1;s.fail_flush=failure==2;s.wrong_identity=failure==3;}
+        let mut failed=false;for _ in 0..100 {match finish.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("published failed checkpoint")}}
+        assert!(failed);assert!(matches!(finish.poll(),Err(Error::State)));assert!(!state.borrow().completed.contains(&2));
+        let (disk,_)=orphan_disk(state.borrow().stable.clone());let done=dirty_checkpoint(disk);assert_eq!(u32::from_le_bytes(done.superblock()[232..236].try_into().unwrap()),14);
+    }
+}
+#[test]
+fn dirty_checkpoint_power_cuts_never_clear_orphans_or_lose_replay() {
+    let (disk,state)=orphan_disk(BTreeMap::new());let done=durable(disk);let original=done.recovery_superblock().to_vec();
+    let replayed=state.borrow().stable.clone();assert_eq!(replayed.len(),1);assert!(replayed.values().all(|b|b==&vec![b'R';4096]));
+    let mut finish=done.keep_dirty().unwrap();let mut cuts=Vec::new();let mut complete=false;
+    for _ in 0..100 {
+        let done=finish.poll().unwrap();let s=state.borrow();cuts.push(s.stable.clone());
+        let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push(early);
+        if done.is_some(){complete=true;break;}
+    }
+    assert!(complete);
+    for stable in cuts {let (disk,state)=orphan_disk(stable);let done=dirty_checkpoint(disk);assert_eq!(done.superblock(),original);
+        for (sector,bytes) in &replayed {assert_eq!(state.borrow().stable.get(sector),Some(bytes));}
+    }
+}
+#[test]
+fn linux_recovers_orphans_after_native_dirty_checkpoint_without_metadata_repairs() {
+    let (disk,state)=orphan_disk(BTreeMap::new());let _done=dirty_checkpoint(disk);
+    let source=std::path::PathBuf::from(std::env::var_os("ALUMINOS_EXT4_ORPHAN_IMAGE").unwrap());
+    let output=source.parent().unwrap().join(format!("native-orphan-checkpoint-{}.raw",std::process::id()));
+    std::fs::copy(&source,&output).unwrap();
+    use std::io::Write;
+    let mut image=std::fs::OpenOptions::new().write(true).open(&output).unwrap();
+    for (&sector,bytes) in &state.borrow().stable {image.seek(SeekFrom::Start(sector*512)).unwrap();image.write_all(bytes).unwrap();}
+    image.sync_all().unwrap();drop(image);
+    let cat=|path:&std::path::Path|std::process::Command::new("debugfs").args(["-R","cat /leaf-full"]).arg(path).output().unwrap().stdout;
+    let expected=cat(&source);
+    let check=std::process::Command::new("e2fsck").arg("-fy").arg(&output).output().unwrap();
+    let log=[check.stdout,check.stderr].concat();std::fs::write(output.with_extension("recovery.log"),&log).unwrap();
+    let text=String::from_utf8_lossy(&log);assert!(matches!(check.status.code(),Some(0|1)),"{text}");
+    assert!(!text.to_lowercase().contains("corrupt")&&!text.contains("Fix?")&&!text.contains("differences:"),"{text}");
+    for number in [12,13,14] {assert!(text.contains(&format!("Clearing orphaned inode {number}")),"{text}");}
+    let check=std::process::Command::new("e2fsck").arg("-fn").arg(&output).output().unwrap();
+    let log=[check.stdout,check.stderr].concat();std::fs::write(output.with_extension("fsck.log"),&log).unwrap();assert!(check.status.success(),"{}",String::from_utf8_lossy(&log));
+    assert_eq!(cat(&output),expected);
+}

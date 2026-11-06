@@ -60,7 +60,7 @@ impl<D:BlockDevice> InspectLayout<D> {
         let Completion::Read{sector,mut data}=done else {return Err(Error::Corrupt);};
         if self.superblock.is_empty() {
             if sector!=2 || data.len()!=1024 {return Err(Error::Corrupt);}
-            if self.recovery {self.original=data;data=crate::recovery::metadata_view(&self.original,self.capacity)?;}
+            if self.recovery {self.original=data;data=crate::recovery::inspection_view(&self.original,self.capacity)?;}
             let mut out=[0;3];
             // SAFETY: exact owned input and exclusive fixed output, no retention.
             status(unsafe {aluminos_ext4_layout(data.as_ptr().cast(),1024,self.capacity,out.as_mut_ptr())})?;

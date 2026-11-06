@@ -55,7 +55,7 @@ impl<D:BlockDevice> ReadInode<D> {
         // lengths, output arrays are exclusive; C retains no pointers.
         match self.phase {
             Phase::Super=>{
-                if self.recovery {data=crate::recovery::metadata_view(&data,self.capacity)?;}
+                if self.recovery {data=crate::recovery::inspection_view(&data,self.capacity)?;}
                 let mut out=[0;3];
                 status(unsafe {aluminos_ext4_inode_location(data.as_ptr().cast(),data.len(),self.capacity,self.number,out.as_mut_ptr())})?;
                 self.group=u32::try_from(out[0]).map_err(|_|Error::Corrupt)?;

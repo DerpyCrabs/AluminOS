@@ -106,6 +106,9 @@ def check(lib,image,crc):
     # without repairing corrupt metadata. Keep all logs and the recovered image.
     result=image.with_name('orphan-recovery.raw');shutil.copyfile(image,result)
     expected=debug(image,'cat /leaf-full')
+    # A committed data transaction must replay before Linux clears the orphans.
+    from replay_fixture import seed
+    seed(result)
     for name,_,_ in records.values():debug(result,'unlink '+name,True)
     with result.open('r+b') as disk:
         disk.seek(1024);disk.write(chain_super)

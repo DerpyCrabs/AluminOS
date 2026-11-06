@@ -8,6 +8,7 @@ unsafe extern "C" {
     fn aluminos_ext4_inode_allocated(s:*const c_void,n:usize,capacity:u64,number:u32,desc:*const c_void,b:*const c_void,len:usize)->c_int;
 
     fn aluminos_ext4_replayed_super(before:*const c_void,after:*const c_void,capacity:u64)->c_int;
+    fn aluminos_ext4_recovery_inspection(bytes:*const c_void,length:usize,capacity:u64,output:*mut c_void)->c_int;
     fn aluminos_ext4_recovery_metadata(bytes:*const c_void,length:usize,capacity:u64,output:*mut c_void)->c_int;
 }
 /// Private in-memory view only; callers keep the original recovery marker.
@@ -20,6 +21,12 @@ pub(crate) fn metadata_view(raw:&[u8],capacity:u64)->Result<Vec<u8>,Error> {
     Ok(view)
 }
 
+/// Inspection only: orphan head/recovery marker remain in the actual owner.
+pub(crate) fn inspection_view(raw:&[u8],capacity:u64)->Result<Vec<u8>,Error> {
+    let mut view=Vec::new();view.try_reserve_exact(1024).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;view.resize(1024,0);
+    status(unsafe{aluminos_ext4_recovery_inspection(raw.as_ptr().cast(),raw.len(),capacity,view.as_mut_ptr().cast())})?;Ok(view)
+}
+
 use aluminos_block::{BlockDevice,Completion};
 use crate::JournalImage;
 use crate::journal::JournalBlock as ReplayedBlock;
@@ -27,6 +34,7 @@ use crate::journal::JournalBlock as ReplayedBlock;
 struct RevokeSlot {block:u64,sequence:u32,reserved:u32}
 unsafe extern "C" {
     fn aluminos_jbd2_replay_resume(bytes:*const c_void,length:usize,config:*const u64,uuid:*const u8,volume:u64,slots:*mut c_void,capacity:usize,output:*mut c_void,output_capacity:usize,output_count:*mut usize,resume:*mut u32)->c_int;
+    fn aluminos_ext4_journal_recovery(superblock:*const c_void,slen:usize,capacity:u64,bytes:*const c_void,length:usize,journal_blocks:u32,output:*mut u64)->c_int;
     fn aluminos_jbd2_empty(superblock:*const c_void,slen:usize,capacity:u64,bytes:*const c_void,length:usize,journal_blocks:u32,sequence:u32,head:u32,output:*mut c_void)->c_int;
 }
 /// A complete checked replay result, bound to the device that supplied it.
@@ -129,12 +137,30 @@ impl<D:BlockDevice> ReplayWrite<D> {
     }
 }
 
-/// Ordered recovery finalization: empty journal -> FLUSH -> clean super -> FLUSH.
+/// Ordered finalization: empty journal -> FLUSH, optionally followed by
+/// clean super -> FLUSH. Dirty completion never writes the inspection view.
 /// Every step retains exclusive ownership. Any error poisons the operation;
 /// neither an ordinary filesystem handle nor the device is returned on error.
-pub struct FinishRecovery<D:BlockDevice> {
+struct Finalize<D:BlockDevice> {
     image:Option<JournalImage<D>>, header:Vec<u8>, superblock:Vec<u8>,
-    journal_sector:u64, stage:u8,descriptor:[u8;64],expected:u64,group:u32,
+    journal_sector:u64, stage:u8,clean:bool,descriptor:[u8;64],expected:u64,group:u32,
+}
+/// Completes recovery only when no orphan inode remains.
+pub struct FinishRecovery<D:BlockDevice> {inner:Finalize<D>}
+/// Empties a checkpointed journal while preserving the recovery marker.
+pub struct FinishCheckpoint<D:BlockDevice> {inner:Finalize<D>}
+/// Empty, durable journal, with the original dirty superblock retained. This
+/// cannot be converted to Recovered or an ordinary filesystem session.
+pub struct DirtyCheckpoint<D:BlockDevice> {image:JournalImage<D>}
+impl<D:BlockDevice> DirtyCheckpoint<D> {
+    pub fn superblock(&self)->&[u8]{&self.image.superblock}
+    pub fn into_device(self)->D{self.image.device}
+}
+impl<D:BlockDevice> FinishRecovery<D> {
+    pub fn poll(&mut self)->Result<Option<Recovered<D>>,Error>{Ok(self.inner.poll()?.map(|image|Recovered{device:image.device,ranges:image.ranges}))}
+}
+impl<D:BlockDevice> FinishCheckpoint<D> {
+    pub fn poll(&mut self)->Result<Option<DirtyCheckpoint<D>>,Error>{Ok(self.inner.poll()?.map(|image|DirtyCheckpoint{image}))}
 }
 pub struct Recovered<D:BlockDevice> {device:D,ranges:crate::ReservedRanges}
 impl<D:BlockDevice> Recovered<D> {
@@ -144,26 +170,30 @@ impl<D:BlockDevice> Recovered<D> {
     pub(crate) fn into_admitted(self)->(D,crate::ReservedRanges) {(self.device,self.ranges)}
 }
 impl<D:BlockDevice> ReplayDurable<D> {
-    pub fn finish(self)->Result<FinishRecovery<D>,Error> {
+    pub fn finish(self)->Result<FinishRecovery<D>,Error>{Ok(FinishRecovery{inner:self.finalize(true)?})}
+    /// Checkpoint replay while retaining the dirty marker and orphan head.
+    /// Orphan cleanup or a live volume owner must still finish the filesystem.
+    pub fn keep_dirty(self)->Result<FinishCheckpoint<D>,Error>{Ok(FinishCheckpoint{inner:self.finalize(false)?})}
+    fn finalize(self,clean:bool)->Result<Finalize<D>,Error> {
         let image=self.image;
         let journal_sector=image.header_sector()?;
         let mut header=Vec::new();header.try_reserve_exact(4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;header.resize(4096,0);
         // SAFETY: separately owned exact-sized buffers, validated replay resume
         // state and original header, no aliases or retained pointers.
         status(unsafe {aluminos_jbd2_empty(image.superblock.as_ptr().cast(),image.superblock.len(),image.device.geometry().sectors*512,image.bytes.as_ptr().cast(),image.bytes.len(),image.parameters[1] as u32,self.resume[0],self.resume[1],header.as_mut_ptr().cast())})?;
-        // The same Linux superblock checksum/feature transition used by private
-        // admission is persisted ONLY after replay and empty-journal barriers.
-        let superblock=metadata_view(&image.superblock,image.device.geometry().sectors*512)?;
-        Ok(FinishRecovery{image:Some(image),header,superblock,journal_sector,stage:5,descriptor:[0;64],expected:0,group:0})
+        // Metadata validation uses a private view. Only clean finalization may
+        // persist it, after replay and empty-journal barriers.
+        let superblock=if clean{metadata_view(&image.superblock,image.device.geometry().sectors*512)?}else{inspection_view(&image.superblock,image.device.geometry().sectors*512)?};
+        Ok(Finalize{image:Some(image),header,superblock,journal_sector,stage:5,clean,descriptor:[0;64],expected:0,group:0})
     }
 }
-impl<D:BlockDevice> FinishRecovery<D> {
-    pub fn poll(&mut self)->Result<Option<Recovered<D>>,Error> {
+impl<D:BlockDevice> Finalize<D> {
+    fn poll(&mut self)->Result<Option<JournalImage<D>>,Error> {
         let result=self.step();
         if result.is_err()||matches!(result,Ok(Some(_))) {self.stage=255;self.image.take();}
         result
     }
-    fn step(&mut self)->Result<Option<Recovered<D>>,Error> {
+    fn step(&mut self)->Result<Option<JournalImage<D>>,Error> {
         let image=self.image.as_mut().ok_or(Error::State)?;
         match self.stage {
             // Bootstrap admitted only the reserved journal inode's bitmap bit.
@@ -196,7 +226,12 @@ impl<D:BlockDevice> FinishRecovery<D> {
             2|4=>{
                 let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
                 if !matches!(done,Completion::Flush) {return Err(Error::Corrupt);}
-                if self.stage==4 {let image=self.image.take().ok_or(Error::State)?;return Ok(Some(Recovered{device:image.device,ranges:image.ranges}));}
+                if self.stage==4 {return Ok(Some(self.image.take().ok_or(Error::State)?));}
+                if !self.clean {
+                    status(unsafe{aluminos_ext4_journal_recovery(image.superblock.as_ptr().cast(),1024,image.device.geometry().sectors*512,self.header.as_ptr().cast(),4096,image.parameters[1] as u32,image.parameters.as_mut_ptr())})?;
+                    image.bytes=core::mem::take(&mut self.header);
+                    return Ok(Some(self.image.take().ok_or(Error::State)?));
+                }
                 image.device.try_write(2,&self.superblock).map_err(Error::Io)?;self.stage=3;
             },
             _=>return Err(Error::State),

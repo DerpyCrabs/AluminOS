@@ -48,17 +48,26 @@ int aluminos_ext4_probe(const void *bytes,size_t length,uint64_t device_bytes,ui
 /* Separate recovery-only admission; callers may not publish file handles from
  * this result or assume that the filesystem is clean. */
 int aluminos_ext4_probe_recovery(const void *bytes,size_t length,uint64_t device_bytes,uint64_t *blocks) {
-    return probe(bytes,length,device_bytes,blocks,1);
+    return probe(bytes,length,device_bytes,blocks,2);
 }
 /* Private orphan codec view, never public mount admission. Preserve the
  * caller's real superblock separately; this view cannot authorize clean state.
- * Generic recovery and clean admission still reject nonempty orphan lists. */
+ * Clean admission and finalization still reject nonempty orphan lists. */
 int aluminos_ext4_orphan_metadata(const void *bytes,size_t length,uint64_t capacity,void *output) {
     if(!output)return -EINVAL;
     uint64_t blocks;int error=probe(bytes,length,capacity,&blocks,2);if(error)return error;
     struct ext4_super_block es;__builtin_memcpy(&es,bytes,1024);
     es.s_last_orphan=0;es.s_feature_incompat&=~4U;es.s_state=1;es.s_checksum=ext4_superblock_csum(&es);
     __builtin_memcpy(output,&es,1024);return 0;
+}
+/* Recovery inspection may read a valid orphan-bearing volume, but must not
+ * persist this view. The strict recovery_metadata below remains the only clean
+ * transition and continues to reject a nonempty orphan list. */
+int aluminos_ext4_recovery_inspection(const void *bytes,size_t length,uint64_t capacity,void *output) {
+    uint64_t blocks;int error=probe(bytes,length,capacity,&blocks,2);if(error)return error;
+    struct ext4_super_block es;__builtin_memcpy(&es,bytes,1024);
+    if(!(es.s_feature_incompat&4))return -EINVAL;
+    return aluminos_ext4_orphan_metadata(bytes,length,capacity,output);
 }
 /* Private metadata-reader view. This never modifies a disk or authenticates a
  * clean mount: the original dirty superblock must remain in the recovery owner.
@@ -76,7 +85,7 @@ int aluminos_ext4_recovery_metadata(const void *bytes,size_t length,uint64_t cap
 /* Recovery may replay counters/timestamps in block zero. Changing geometry or
  * journal identity requires reopening the mapping, not reusing an old owner. */
 int aluminos_ext4_replayed_super(const void *before,const void *after,uint64_t capacity) {
-    uint64_t blocks;int error=probe(after,1024,capacity,&blocks,1);if(error)return error;
+    uint64_t blocks;int error=probe(after,1024,capacity,&blocks,2);if(error)return error;
     struct ext4_super_block a,b;__builtin_memcpy(&a,before,1024);__builtin_memcpy(&b,after,1024);
     if(!(b.s_feature_incompat&4))return -EINVAL;
     uint64_t free_blocks=b.s_free_blocks_count_lo|((uint64_t)b.s_free_blocks_count_hi<<32);
