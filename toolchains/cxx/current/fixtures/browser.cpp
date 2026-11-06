@@ -637,8 +637,10 @@ uint32_t current_browser_probe()
                 VERIFY(!timeout && retired->outcome().value() == 0);
             }
             {
-                auto first_profile = AluminOS::NativeStorageProfile::create();
-                auto second_profile = AluminOS::NativeStorageProfile::create();
+                auto first_profile = views.storage_profile(1);
+                auto second_profile = views.storage_profile(2);
+                VERIFY(first_profile.ptr() == views.storage_profile(1).ptr());
+                VERIFY(first_profile.ptr() != second_profile.ptr());
                 auto check_storage = [&](u64 id, RefPtr<AluminOS::NativeStorageProfile> profile, StringView script, bool retain = false) {
                     timeout = false; deadline->restart(); // Fresh bound for each independent storage operation.
                     auto html = MUST(String::formatted("<!doctype html><script>try {{ {} }} catch(e) {{ document.title='storage-error:'+e.message; }}</script>",script));

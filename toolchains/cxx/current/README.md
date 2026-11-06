@@ -7,8 +7,9 @@ fallback. Generic native libc/toolchain inputs are reused, not the old browser.
 
 The current engine boots the GPU desktop on Mind. The January shell implementation
 and additive override build are removed. Pages, shell regions, decorations and
-popups publish GPU images into the scene. Application profile descriptors and
-the OS editor/IME protocol remain unfinished and explicitly unsupported.
+popups publish GPU images into the scene. Application profile descriptors now
+select frontend-owned sessions; full application interaction remains unqualified.
+The OS editor/IME protocol remains unfinished and explicitly unsupported.
 Sustained 720p120 remains unverified. Native H.264 video now plays through the
 current MediaServer, NVK decoder and same-device Skia sampling; the qualified
 case is a four-second silent clip, not general media compatibility or audio.
@@ -29,9 +30,8 @@ monitor verification and performance acceptance remain separate.
   active-document mapping, never equality between a page ID and an OS view ID.
 - Trusted HTTPS bindings require an explicit one-use grant for the exact URL.
   Frontend and WebContent both validate it; redirects do not inherit authority.
-  Ordinary pages receive no bindings. The entry supports these grants, while
-  custom profiles remain explicitly unsupported at the production entry until
-  the application profile descriptor is migrated. Hidden runtimes use upstream Hidden visibility, do not capture
+  Ordinary pages receive no bindings. The entry supports these grants and
+  stable application profile identities. Hidden runtimes use upstream Hidden visibility, do not capture
   output frames, and reject display configuration and physical input.
 - Embedded application surfaces use upstream navigation/history with an owned
   HTML resource. The native population extension preserves its granted HTTPS URL
@@ -42,8 +42,9 @@ monitor verification and performance acceptance remain separate.
   WebContent mirror keys and storage-event delivery include the profile namespace.
   Cookie notifications are filtered by their actual jar. Each profile owns a
   browsing session and a dedicated HTTP client for cookies and HSTS; missing or
-  disconnected profile clients fail closed. Production app descriptors still
-  need migration. This is in-process storage separation, not a process sandbox.
+  disconnected profile clients fail closed. Application descriptors contain no
+  borrowed jars; the frontend retains the session across window closure. This
+  is in-process storage separation, not a process sandbox.
 - Closing a window sends WebContent discard followed by a retirement barrier on
   its compositor connection. `NativeRetirement` reports success only after that
   ordered stream reaches the compositor and wakes its owner. It does not wait
@@ -64,8 +65,10 @@ monitor verification and performance acceptance remain separate.
 - `NativeShellDocuments` keeps weak document references on the Web/OS owner.
   Trusted HTML bindings are installed after load and scoped to the active
   document. Navigation and close revoke OS-to-JS calls. Network windows receive
-  no shell capabilities. Application-owned profiles remain rejected by the
-  production entry until their network routing is integrated.
+  no shell capabilities. Application profile and request-attribution routes are
+  installed before navigation starts. Kernel HTTP observations use actual
+  kernel request IDs and deliver completion once on cancellation or termination,
+  retaining the completion callback even after its view closes.
 - Input, metadata and resize use native view identities. Native frame captures
   seal view, viewport, configure/layout identity and revision before recording.
   Configure-ready notifications are retained under admission backpressure.
@@ -240,6 +243,11 @@ Git and retained artifacts, rather than being a second implementation plan.
   Reproduce with the current service probe and `scripts/remote.sh run --runner
   spark-2 --target x86_64 --case cxx --timeout 45`, selecting its authenticated
   package with `ALUMINOS_CURRENT_ENGINE`.
+  `spark-2/run.WU68UjM9` also checks stable frontend profile lookup and kernel HTTP
+  observation identity/lifetime across cancellation, duplicate late completion,
+  start rejection, pause failure and cross-owner handoff. The production entry
+  compiles with the new descriptor; this component run does not establish full
+  application UI/feed acceptance on Mind.
 - `spark-2/run.yvsQpOLa`: host outcome succeeds. The production surface bootstrap
   loads without an HTTP fetch, preserves its HTTPS URL/origin, and attaches only
   after document bindings are installed. Earlier `run.22HAwuti` retains the

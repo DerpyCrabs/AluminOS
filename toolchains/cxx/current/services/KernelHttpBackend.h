@@ -15,6 +15,13 @@ public:
         void (*cancel)(uint64_t);
     };
     explicit KernelHttpBackend(Driver);
+    struct Observation {
+        u64 view { 0 };
+        void (*finished)(u64 view, u64 request) { nullptr };
+    };
+    // Runs on the network/OS owner. The returned completion is retained by the
+    // operation, including after its view has closed; it must not pump or call JS.
+    void set_observer(Function<Observation(u64 page, u64 request, URL::URL const&)> observer) { m_observer = move(observer); }
     bool supports_protocol(StringView protocol) const override { return protocol == "https"sv; }
     ErrorOr<NonnullOwnPtr<NativeHttpOperation>> start(NativeHttpRequest const&, NativeHttpCallbacks) override;
     static void headers(u64, u32, AluminosBrowserHeader const*, size_t);
@@ -22,6 +29,7 @@ public:
     static void finish(u64, u32);
 private:
     Driver m_driver;
+    Function<Observation(u64, u64, URL::URL const&)> m_observer;
 };
 // Uses the real kernel ABI; the injectable Driver above is only a boundary for
 // deterministic lifecycle tests, not an alternative browser network stack.

@@ -17,6 +17,12 @@ struct State final : RefCounted<State> {
     KernelHttpBackend::Driver driver;
     NativeHttpCallbacks callbacks;
     Phase phase { Phase::Active };
+    KernelHttpBackend::Observation observation;
+    void finish_observation()
+    {
+        auto value = exchange(observation, {});
+        if (value.finished) value.finished(value.view, id);
+    }
 };
 Optional<AK::ThreadID> owner;
 u64 next_id { 0 };
@@ -57,6 +63,7 @@ public:
         // arrive later, but cannot observe a freed sink or a reused identity.
         active.remove(m_state->id);
         m_state->driver.cancel(m_state->id);
+        m_state->finish_observation();
     }
     void pause(bool paused) override
     {
@@ -69,6 +76,7 @@ public:
         active.remove(m_state->id);
         m_state->phase = Phase::Terminal;
         m_state->driver.cancel(m_state->id);
+        m_state->finish_observation();
         Core::deferred_invoke([state = m_state, status] {
             if (state->phase == Phase::Terminal) state->callbacks.finish(network_error(status));
         });
@@ -113,6 +121,7 @@ ErrorOr<NonnullOwnPtr<NativeHttpOperation>> KernelHttpBackend::start(NativeHttpR
         state->phase = Phase::Cancelled;
         return Error::from_errno(status == ALUMINOS_BROWSER_NETWORK_UNSUPPORTED ? ENOTSUP : EIO);
     }
+    if (m_observer) state->observation = m_observer(request.originating_page_id, id, request.url);
     return make<Operation>(move(state));
 }
 void KernelHttpBackend::headers(u64 id, u32 status, AluminosBrowserHeader const* headers, size_t count)
@@ -139,6 +148,7 @@ void KernelHttpBackend::finish(u64 id, u32 code)
     if (!state) return;
     active.remove(id);
     state->phase = Phase::Terminal;
+    state->finish_observation();
     // Keep State alive when the sink destroys its Operation inside this call.
     state->callbacks.finish(network_error(code));
 }

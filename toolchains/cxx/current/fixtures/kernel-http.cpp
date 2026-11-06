@@ -15,7 +15,21 @@ u64 last_id;
 unsigned starts, cancels, pauses;
 u32 start_status, pause_status;
 bool paused;
+Vector<u64> observed_starts, observed_finishes;
 void assert_owner() { VERIFY(root.is_current_thread()); }
+void observed_finish(u64 view, u64 request)
+{
+    assert_owner();
+    VERIFY(view == 77 && observed_starts.contains_slow(request) && !observed_finishes.contains_slow(request));
+    observed_finishes.append(request);
+}
+AluminOS::KernelHttpBackend::Observation observe(u64 page, u64 request, URL::URL const& url)
+{
+    assert_owner();
+    VERIFY(page == 42 && url.serialize() == "https://example.invalid/body"sv);
+    observed_starts.append(request);
+    return {77, observed_finish};
+}
 u32 start(AluminosBrowserRequest const* request)
 {
     assert_owner();
@@ -35,6 +49,7 @@ static void owner_case(unsigned mode)
 {
     using AluminOS::KernelHttpBackend;
     KernelHttpBackend backend({ assert_owner, start, pause, cancel });
+    backend.set_observer(observe);
     auto owner = Core::EventLoop::current_weak();
     start_status = mode == 3 ? ALUMINOS_BROWSER_NETWORK_UNSUPPORTED : 0;
     pause_status = 0;
@@ -54,7 +69,7 @@ static void owner_case(unsigned mode)
         auto client_owner = AK::ThreadID::current();
         OwnPtr<AluminOS::OwnerHttpBackend> proxy = MUST(AluminOS::OwnerHttpBackend::create(owner, backend));
         AluminOS::NativeHttpRequest request { "GET", URL::Parser::basic_parse("https://example.invalid/body"sv).value(),
-            { { "X-Test", "value" } }, {}, HTTP::CacheMode::NoStore, {} };
+            { { "X-Test", "value" } }, {}, HTTP::CacheMode::NoStore, {}, 42 };
         bool headers = false, done = false, expired = false;
         size_t received = 0;
         OwnPtr<AluminOS::NativeHttpOperation> operation;
@@ -94,14 +109,16 @@ static void owner_case(unsigned mode)
     VERIFY(!expired && MUST(worker->join(AK::Duration::from_seconds(1))) == 0);
     source->stop(); deadline->stop();
     start_status = 0;
+    VERIFY(observed_starts.size() == observed_finishes.size());
 }
 uint32_t current_kernel_http_probe()
 {
     using AluminOS::KernelHttpBackend;
     KernelHttpBackend backend({ assert_owner, start, pause, cancel });
+    backend.set_observer(observe);
     VERIFY(backend.supports_protocol("https"sv) && !backend.supports_protocol("http"sv));
     AluminOS::NativeHttpRequest request { "GET", URL::Parser::basic_parse("https://example.invalid/body"sv).value(),
-        { { "X-Test", "value" } }, {}, HTTP::CacheMode::NoStore, {} };
+        { { "X-Test", "value" } }, {}, HTTP::CacheMode::NoStore, {}, 42 };
     OwnPtr<AluminOS::NativeHttpOperation> operation;
     Vector<HTTP::Header> saved_headers;
     unsigned bodies = 0, finishes = 0;
@@ -139,6 +156,7 @@ uint32_t current_kernel_http_probe()
     start_status = ALUMINOS_BROWSER_NETWORK_UNSUPPORTED;
     auto rejected = backend.start(request, { [](auto...) { VERIFY_NOT_REACHED(); }, [](auto) { VERIFY_NOT_REACHED(); }, [](auto) { VERIFY_NOT_REACHED(); } });
     VERIFY(rejected.is_error());
+    VERIFY(observed_starts.size() == 2 && observed_finishes.size() == 2);
     KernelHttpBackend::finish(last_id, 0);
     start_status = 0;
 
@@ -170,6 +188,7 @@ uint32_t current_kernel_http_probe()
     KernelHttpBackend::finish(last_id, ALUMINOS_BROWSER_NETWORK_DNS);
     operation = nullptr;
     VERIFY(finishes == 3 && cancels == 3);
+    VERIFY(observed_starts.size() == 5 && observed_finishes.size() == 5);
     for (unsigned mode = 0; mode < 5; ++mode) owner_case(mode);
     fprintf(stderr, "current-kernel-http: owner-handoff=verified handoff-cancel=verified handoff-bound=verified handoff-rejection=verified handoff-shutdown=joined driver=scripted descriptors=verified borrowed-body=verified owned-headers=verified callback-destruction=safe late-events=ignored rejected-admission=verified pause-failure=deferred terminal-race=verified\n");
     return 0;

@@ -3,7 +3,6 @@
 #include "Feed.h"
 #include <LibURL/URL.h>
 #include <LibURL/Parser.h>
-#include "AppProfile.h"
 #include "Bindings.h"
 #include "../browser-shell/Embedding.h"
 #include <AK/HashMap.h>
@@ -43,7 +42,7 @@ void request_started(u64 view,u64 request,URL::URL const& url)
 }
 AluminOSShell::ViewProfile const& profile()
 {
-    static AluminOSShell::ViewProfile descriptor { &AluminOSDerp::app_cookies(), &AluminOSDerp::app_local_storage(), request_started, aluminos_derp_v1_feed_request_finished };
+    static AluminOSShell::ViewProfile descriptor { 1, request_started, aluminos_derp_v1_feed_request_finished };
     return descriptor;
 }
 

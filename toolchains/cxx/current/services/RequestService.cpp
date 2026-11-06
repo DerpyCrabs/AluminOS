@@ -209,7 +209,7 @@ private:
     }
     void start_request(u64 id, ByteString method, URL::URL url, Vector<HTTP::Header> headers, ByteBuffer body,
         HTTP::CacheMode cache_mode, Optional<HTTP::NetworkIsolationKey> isolation_key, HTTP::Cookie::IncludeCredentials credentials,
-        bool lease, Optional<u32>, bool notify_miss, i32, u64) override
+        bool lease, Optional<u32>, bool notify_miss, i32, u64 originating_page_id) override
     {
         if ((m_last_id.has_value() && id <= *m_last_id) || !HTTP::is_method(method) || HTTP::is_forbidden_method(method)
             || static_cast<unsigned>(cache_mode) > static_cast<unsigned>(HTTP::CacheMode::OnlyIfCached)
@@ -239,7 +239,7 @@ private:
         request->url = url;
         request->credentials = credentials == HTTP::Cookie::IncludeCredentials::Yes;
         if (isolation_key.has_value()) request->partition = HTTP::Cookie::PartitionContext { isolation_key->top_level_site, isolation_key->has_cross_site_ancestor };
-        request->pending = NativeHttpRequest { move(method), move(url), move(headers), move(body), cache_mode, move(isolation_key) };
+        request->pending = NativeHttpRequest { move(method), move(url), move(headers), move(body), cache_mode, move(isolation_key), originating_page_id };
         auto* admitted = request.ptr();
         m_requests.set(id, move(request));
         if (notify_miss) async_request_requires_network(id);

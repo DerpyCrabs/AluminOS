@@ -3,6 +3,11 @@
 #include <LibWebView/CanonicalTraversable.h>
 namespace AluminOS {
 NativeBrowserViews::~NativeBrowserViews() { clear(); }
+NonnullRefPtr<NativeStorageProfile> NativeBrowserViews::storage_profile(u64 identity)
+{
+    VERIFY(m_owner.is_current_thread() && identity);
+    return m_profiles.ensure(identity, [] { return NativeStorageProfile::create(); });
+}
 ErrorOr<NativeBrowserView*> NativeBrowserViews::create(u64 id, Web::DevicePixelSize size, bool displayed, RefPtr<NativeStorageProfile> storage)
 {
     VERIFY(m_owner.is_current_thread());

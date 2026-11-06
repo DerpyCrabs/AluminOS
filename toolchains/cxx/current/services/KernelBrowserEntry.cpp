@@ -51,6 +51,8 @@ struct Shared final : AtomicRefCounted<Shared> {
     NativeBrowserViews* views { nullptr }; // UI-owner-only, including shutdown.
     u64 view_id { 0 }; // Set before starting the frontend; immutable thereafter.
     Mutex metadata_mutex;
+    struct RequestProfile { u64 view; AluminOSShell::ViewProfile descriptor; };
+    HashMap<u64, RequestProfile> request_profiles; // Protected by metadata_mutex.
     HashMap<u64, AluminOSShell::ViewMetadata> metadata;
 };
 class CpuPresentation final : public NativePresentation {
@@ -386,6 +388,17 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
     Core::EventLoopManager::install(*manager.value());
     root = new Root { manager.release_value(), make<Core::EventLoop>() };
     root->shared->view_id = view;
+    root->http.set_observer([shared = root->shared](u64 page, u64 request, URL::URL const& url) -> KernelHttpBackend::Observation {
+        Optional<Shared::RequestProfile> route;
+        {
+            MutexLocker lock(shared->metadata_mutex);
+            route = shared->request_profiles.get(page);
+        }
+        if (!route.has_value()) return {};
+        auto const& profile = route->descriptor;
+        if (profile.request_started) profile.request_started(route->view, request, url);
+        return { route->view, profile.request_finished };
+    });
     root->last_view = view;
     root->sizes.set(view,{width,height});
     auto fonts = AluminOS::initialize_native_resources();
@@ -669,6 +682,11 @@ extern "C" u32 aluminos_shell_v1_close(u64 id)
         if (!views.close(id,retirement)) retirement->complete(ENOENT);
         MutexLocker lock(shared->metadata_mutex);
         shared->metadata.remove(id);
+        for (auto const& entry : shared->request_profiles) {
+            if (entry.value.view != id) continue;
+            shared->request_profiles.remove(entry.key);
+            break;
+        }
     });
     if (!status) {
         root->retirements.set(id,move(retirement));
@@ -706,9 +724,9 @@ static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 he
     if (!root || root->closed || root->shared->stopping.load()) return {ALUMINOS_BROWSER_ENTRY_STATE,0};
     if (!id || id <= root->last_view || !dimensions(width,height)) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
     if (url.scheme() != "https"sv || url.serialized_host().is_empty()) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
-    // Custom application profiles still need explicit storage/network routing.
-    // Never substitute the ordinary browser session for one.
-    if (profile) return {ALUMINOS_BROWSER_ENTRY_ENGINE,0};
+    if (profile && !profile->identity) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
+    if (html.has_value() && (html->is_empty() || html->bytes_as_string_view().length() > 8*MiB)) return {ALUMINOS_BROWSER_ENTRY_ARGUMENT,0};
+    auto descriptor = profile ? Optional<AluminOSShell::ViewProfile>(*profile) : Optional<AluminOSShell::ViewProfile> {};
     RefPtr<NativeDocumentBindings> bindings;
     if (installer) bindings = MUST(NativeDocumentBindings::create_for_url(id,install_shell_document,url));
     auto authorized_url = url;
@@ -716,11 +734,17 @@ static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 he
 #ifdef ALUMINOS_CURRENT_DESKTOP
     if (displayed) capture = capture_frame(id,width,height);
 #endif
-    auto status = post_views([shared = root->shared,id,width,height,displayed,url = move(url),html = move(html),capture = move(capture),bindings = move(bindings)](auto& views) mutable {
-        auto created = html.has_value() ? views.open_document(id,{width,height},url,html.value(),move(capture))
-            : views.open_url(id,{width,height},url,move(capture),displayed);
+    auto status = post_views([shared = root->shared,id,width,height,displayed,url = move(url),html = move(html),capture = move(capture),bindings = move(bindings),descriptor](auto& views) mutable {
+        RefPtr<NativeStorageProfile> storage;
+        if (descriptor.has_value()) storage = views.storage_profile(descriptor->identity);
+        auto created = views.create(id,{width,height},displayed,move(storage));
         if (created.is_error()) { shared->stopping.store(true); return; }
         auto* view = created.value();
+        if (capture && view->configure_frame(capture.release_nonnull()).is_error()) { shared->stopping.store(true); return; }
+        if (descriptor.has_value()) {
+            MutexLocker lock(shared->metadata_mutex);
+            shared->request_profiles.set(view->page().id().value(), { id, *descriptor });
+        }
         observe_metadata(shared,*view,id);
         if (bindings) view->on_load_finish = [shared,view,bindings = move(bindings)](auto const&) mutable {
             if (!bindings) return;
@@ -728,6 +752,10 @@ static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 he
             // native authority, even when their destination has the same origin.
             if (view->attach_native_bindings(bindings.release_nonnull()).is_error()) shared->stopping.store(true);
         };
+        // Publish storage, request attribution and binding callbacks before any
+        // navigation can start a fetch or complete through synchronous IPC.
+        if (html.has_value()) view->traversable().navigate(url,Utf16String::from_utf8(*html));
+        else view->load(url);
     });
     if (status) return {status,0};
     if (installer) root->shell_installers.set(id,{installer,move(authorized_url)});

@@ -16,6 +16,7 @@ struct NativeHttpRequest {
     ByteBuffer body;
     HTTP::CacheMode cache_mode;
     Optional<HTTP::NetworkIsolationKey> network_isolation_key;
+    u64 originating_page_id { 0 };
 };
 struct NativeHttpCallbacks {
     Function<void(u32, Vector<HTTP::Header>)> headers;

@@ -183,7 +183,7 @@ ErrorOr<NonnullOwnPtr<NativeHttpOperation>> OwnerHttpBackend::start(NativeHttpRe
     if (!supports_protocol(request.url.scheme())) return Error::from_errno(ENOTSUP);
     if (m_state->routes.size() >= 64) return Error::from_errno(EBUSY);
     if (m_state->next == NumericLimits<u64>::max()) return Error::from_errno(EOVERFLOW);
-    NativeHttpRequest owned { request.method, request.url, request.headers, TRY(ByteBuffer::copy(request.body)), request.cache_mode, request.network_isolation_key };
+    NativeHttpRequest owned { request.method, request.url, request.headers, TRY(ByteBuffer::copy(request.body)), request.cache_mode, request.network_isolation_key, request.originating_page_id };
     auto id = m_state->next++;
     auto route = adopt_ref(*new Route(id, move(callbacks)));
     m_state->routes.set(id, route);

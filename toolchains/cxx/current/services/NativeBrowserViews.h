@@ -12,6 +12,7 @@ namespace AluminOS {
 class NativeBrowserViews {
 public:
     ~NativeBrowserViews();
+    NonnullRefPtr<NativeStorageProfile> storage_profile(u64 identity);
     ErrorOr<NativeBrowserView*> create(u64, Web::DevicePixelSize, bool displayed = true, RefPtr<NativeStorageProfile> = {});
     ErrorOr<NativeBrowserView*> open_url(u64, Web::DevicePixelSize, URL::URL const&, RefPtr<NativeFrameCapture> = {}, bool displayed = true, RefPtr<NativeStorageProfile> = {});
     ErrorOr<NativeBrowserView*> open_document(u64, Web::DevicePixelSize, URL::URL const&, String const&, RefPtr<NativeFrameCapture> = {}, RefPtr<NativeStorageProfile> = {});
@@ -22,5 +23,6 @@ private:
     AK::ThreadID m_owner { AK::ThreadID::current() };
     u64 m_last_id { 0 };
     HashMap<u64, NonnullOwnPtr<NativeBrowserView>> m_views;
+    HashMap<u64, NonnullRefPtr<NativeStorageProfile>> m_profiles;
 };
 }
