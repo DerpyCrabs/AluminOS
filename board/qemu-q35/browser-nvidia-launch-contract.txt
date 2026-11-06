@@ -47,3 +47,7 @@ firmware-build-provenance=ADR0044-retained-source-patches-toolchain-and-artifact
 firmware-binary-identity=new-build-not-official-binary-equivalence
 qemu-rom-manifest-sha256=ec54e007def69f4a8bc4dbbb48944b1dfd766e880fa75b8f7e077d26be389db4
 libslirp-sha256=91ebce3a6429ccb3bf5331fdb06360ad2229d28c59cf0d43ae48e251535b4068
+wall-clock-policy=fresh-kvm-clock-pairing-wallclock-v1
+wall-clock-admission=fresh-utc-against-authenticated-launch-stamp
+wall-clock-runtime=fresh-synchronous-pairing-and-monotonic-drift-validation
+wall-clock-source-failure=reject-no-fallback

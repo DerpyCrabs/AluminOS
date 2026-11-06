@@ -31,8 +31,9 @@ The native adapter retains separate BDL/sample allocations and programs a
 capability-checked converter selected from the matched pin's connection list.
 HDMI stereo routing verifies converter format/tag, pin state and packet readback.
 A one-second silent native probe recycles periods, measures link progress and completes stream reset;
-it does not establish audible output or browser integration. DP packet formatting,
-production AudioServer integration remain pending. The cyclic PCM producer only
+it does not establish audible output or browser integration. DP packet formatting
+remains pending. AudioServer uses the retained HDMI route through the native
+PlaybackStream adapter. The cyclic PCM producer only
 recycles complete retired periods, keeps a FIFO plus one-period copy margin and
 checks it again after copying. A missed deadline stops the stream and invalidates
 the run; this detects scheduling loss, rather than guaranteeing glitch-free audio
@@ -74,6 +75,29 @@ stops before display/firmware teardown: two hardware cycles passed in
 `target/remote-evidence/mind/run.Bbg9f50C/summary.json`. The browser kernel now
 installs a CPU0 worker backend with non-reused session authority and explicit
 retirement; its exported clock includes played and next-submission frame positions.
-The final browser image compiled in `spark-2/run.78lVtqwg`; it has not been
-qualified with a C++ platform PlaybackStream consumer yet. Session regressions
-are in `kernel/src/audio_session.rs`, run through the architecture test crate.
+Session regressions are in `kernel/src/audio_session.rs`, run through the
+architecture test crate.
+
+The current Ladybird PlaybackStream consumer passed pause, seek, replay and
+document retirement in `target/remote-evidence/mind/run.YHsi3cq5/summary.json`.
+One continuous 180-second H264/AAC stream passed device retirement, GPU scanout
+and bounded observed memory checks in `target/remote-evidence/mind/run.U5ddFkWg/summary.json`.
+It decoded 10,800 frames; the measured fullscreen interval contains 10,798
+distinct completed scanouts and 600 frames in every steady ten-second window.
+Software-observed A/V lag p95 is 31.01 ms, with median drift of -1.47 ms.
+Heap, mapped-memory and VRAM observations remain bounded; managed physical
+memory shows recurring allocation/reclamation within about 1.2 MiB after startup.
+These are finite-run results, not an unbounded leak guarantee or acoustic latency.
+HDMI source mute and sink AVMUTE must be cleared in addition to enabling HDA.
+Physical sound was confirmed by the user with that fix in
+`target/remote-evidence/mind/run.PDicpqwD/summary.json`; the separate human report
+is `target/ladybird-upgrade/hdmi-audio-unmute-physical.json`.
+This confirms audible HDMI playback, not physical A/V latency or DP audio.
+
+The A2000 browser profile uses fresh KVM wall-clock pairing. Its earlier
+launch-stamp clock expired after 450 seconds and caused libc timer reads to fail.
+`target/remote-evidence/mind/run.VNIJYePQ/summary.json` verifies playback continuing
+beyond 480 seconds; `video-clock.json` in its cycle records fresh clock samples
+and subsequent GPU publications. Replay with `video_clock.verify` from
+`tests/desktop-ux/video_clock.py`; the checks reject stale time, missing boundary
+evidence, stopped rendering and browser failure.
