@@ -53,10 +53,13 @@ impl TestDisk {
         Ok(Self{path,file,initial,readonly:true,replay:None,finalization:None,finish:false,device:m.dev(),inode:m.ino()})
     }
 
-    pub fn create_ext4_replay(directory: &Path) -> Result<Self, String> {
+    pub fn create_ext4_replay(directory: &Path) -> Result<Self, String> {Self::create_ext4_seed(directory,false)}
+    fn create_ext4_seed(directory: &Path,primary:bool) -> Result<Self, String> {
         let mut disk=Self::create_ext4(directory)?;
         let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/replay_fixture.py");
-        let output=Command::new("python3").arg(script).arg(&disk.path).output().map_err(|e|e.to_string())?;
+        let mut command=Command::new("python3");command.arg(script).arg(&disk.path);
+        if primary {command.arg("--primary");}
+        let output=command.output().map_err(|e|e.to_string())?;
         fs::write(directory.join("ext4-seed.stderr"),&output.stderr).map_err(|e|e.to_string())?;
         if !output.status.success(){return Err("ext4 replay seed failed".into());}
         let seed:serde_json::Value=serde_json::from_slice(&output.stdout).map_err(|e|e.to_string())?;
@@ -74,7 +77,7 @@ impl TestDisk {
     }
 
     pub fn create_ext4_recovery(directory: &Path) -> Result<Self,String> {
-        let mut disk=Self::create_ext4_replay(directory)?;disk.finish=true;Ok(disk)
+        let mut disk=Self::create_ext4_seed(directory,true)?;disk.finish=true;Ok(disk)
     }
 
     pub fn create(directory: &Path, readonly: bool) -> std::io::Result<Self> {
@@ -309,6 +312,6 @@ pub fn classify_ext4(serial: &str) -> Result<(), String> {
 
 pub fn classify_ext4_replay(serial: &str) -> Result<(), String> {
     let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ") || line.starts_with("AluminOS: TEST ") || line.starts_with("AluminOS: BLOCK FAIL")).collect();
-    if lines != ["AluminOS: EXT4 replay blocks=1 flush=completed dirty=preserved", "AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 replay evidence".into());}
+    if lines != ["AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved", "AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 replay evidence".into());}
     Ok(())
 }

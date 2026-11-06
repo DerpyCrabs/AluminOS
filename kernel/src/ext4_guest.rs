@@ -47,13 +47,14 @@ pub fn run(d: aluminos_virtio::block::Driver<crate::virtio_device::Backend>, out
         }
     }
     let plan=image.ok_or("ext4 capture timeout")?.plan(8).map_err(|_|"ext4 replay plan")?;
-    if plan.block_count()!=1 {return Err("ext4 replay block count");}
+    if plan.block_count()!=2 {return Err("ext4 replay block count");}
     let mut writes=plan.apply().map_err(|_|"ext4 replay apply")?;
     for _ in 0..2_000_000 {
         match writes.poll() {
             Ok(Some(done))=>{
-                if done.replayed_blocks()!=1 || done.recovery_superblock()[96]&4==0 {return Err("ext4 replay state");}
-                writeln!(out,"AluminOS: EXT4 replay blocks=1 flush=completed dirty=preserved").map_err(|_|"console")?;
+                if done.replayed_blocks()!=2 || done.recovery_superblock()[96]&4==0 {return Err("ext4 replay state");}
+                writeln!(out,"AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved").map_err(|_|"console")?;
+                if u32::from_le_bytes(done.recovery_superblock()[48..52].try_into().unwrap())!=123456 {return Err("ext4 replay superblock");}
                 return finish_recovery(done,out);
             },
             Ok(None)=>core::hint::spin_loop(),
