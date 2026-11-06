@@ -654,13 +654,14 @@ def validate_hda_pcm(serial):
     outputs=validate_hda_outputs(serial);found={}
     for line in serial.splitlines():
         if not line.startswith('AluminOS: HDA PCM '):continue
-        m=re.fullmatch(r'AluminOS: HDA PCM display=0x([0-9a-f]+) frames=(\d+) elapsed-ns=(\d+) silent=true stopped=true',line)
+        m=re.fullmatch(r'AluminOS: HDA PCM display=0x([0-9a-f]+) frames=(\d+) elapsed-ns=(\d+) refills=(\d+) silent=true stopped=true',line)
         if m is None:raise RuntimeError('Malformed HDA PCM evidence')
-        display=int(m[1],16);frames,elapsed=map(int,m.groups()[1:])
+        display=int(m[1],16);frames,elapsed,refills=map(int,m.groups()[1:])
         if display not in outputs or display in found:raise RuntimeError('Unknown or repeated PCM display')
-        if not 250_000_000<=elapsed<=300_000_000 or abs(frames*1_000_000_000-elapsed*48_000)>elapsed*2400:
+        if not 1_000_000_000<=elapsed<=1_050_000_000 or abs(frames*1_000_000_000-elapsed*48_000)>elapsed*2400:
             raise RuntimeError('HDA link progress does not match 48 kHz')
-        found[display]={'frames':frames,'elapsed_ns':elapsed}
+        if refills<40 or abs(refills-frames//1024)>1:raise RuntimeError('Missing continuous PCM refill')
+        found[display]={'frames':frames,'elapsed_ns':elapsed,'refills':refills}
     if not found:raise RuntimeError('Missing HDA PCM progress and stop')
     return found
 

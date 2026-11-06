@@ -34,3 +34,23 @@ fn reject_reset_backwards_time_and_impossible_position() {
         assert_eq!(clock.observe(position,time),Err(Fault::Io));
     }
 }
+#[test]
+fn refill_wraps_only_released_periods_and_keeps_prefetch_separate() {
+    use aluminos_hda::pcm::Refill;
+    let mut ring=Refill::new(1920,4,256).unwrap();
+    for period in 0..100u64 {
+        assert_eq!(ring.available(period*480+479).unwrap(),None);
+        assert_eq!(ring.available((period+1)*480).unwrap(),Some((period%4) as u16));
+        ring.publish((period+1)*480+1).unwrap();
+    }
+}
+#[test]
+fn producer_starvation_and_late_publication_are_errors_not_repeated_audio() {
+    use aluminos_hda::pcm::Refill;
+    let mut ring=Refill::new(1920,4,256).unwrap();
+    assert_eq!(ring.available(480).unwrap(),Some(0));
+    assert_eq!(ring.publish(1400),Err(Fault::Io)); // lost one-period + prefetch margin
+    assert_eq!(ring.check(1856),Err(Fault::Io)); // FIFO can already reach stale data
+    assert!(Refill::new(1920,2,256).is_err());
+    assert!(Refill::new(1920,4,6000).is_err());
+}

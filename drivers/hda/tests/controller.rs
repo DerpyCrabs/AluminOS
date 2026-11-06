@@ -2,7 +2,7 @@ use aluminos_hda::{Command, controller::{Controller, Fault, Transport, Width}};
 use std::{cell::{Cell,RefCell},rc::Rc};
 
 #[derive(Default)]
-struct Observe { dropped:Cell<bool>, no_reply:Cell<bool>, stuck:Cell<bool>, writes:RefCell<Vec<u16>>, stream_stuck:Cell<bool>, stream_fault:Cell<bool> }
+struct Observe { dropped:Cell<bool>, no_reply:Cell<bool>, stuck:Cell<bool>, writes:RefCell<Vec<u16>>, stream_stuck:Cell<bool>, stream_fault:Cell<bool>, position:Cell<u32>, elapsed:Cell<u64>, slow_copy:Cell<bool>, copied:Cell<usize> }
 struct Io {
     state:Rc<Observe>, registers:[u32;1024], corb:[u32;256], rirb:[(u32,u32);256],
     self_clearing:bool, now:u64, published:bool, acquired:bool, corb_address:u64, pcm_address:u64,
@@ -17,6 +17,7 @@ impl Io {
 impl Drop for Io {fn drop(&mut self){self.state.dropped.set(true);}}
 impl Transport for Io {
     fn read(&mut self,r:u16,_:Width)->Result<u32,Fault>{
+        if r==0xc4{return Ok(self.state.position.get());}
         if r>=0x80 && r%32==3 && self.state.stream_fault.get(){return Ok(0x18);}
         Ok(self.registers[r as usize])
     }
@@ -51,7 +52,7 @@ impl Transport for Io {
     fn read_response(&mut self,index:u16)->Result<(u32,u32),Fault>{assert!(self.acquired);self.acquired=false;Ok(self.rirb[index as usize])}
     fn publish(&mut self){self.published=true;}
     fn acquire(&mut self){self.acquired=true;}
-    fn now_ns(&self)->u64{self.now}
+    fn now_ns(&self)->u64{self.now+self.state.elapsed.get()}
     fn wait(&mut self){self.now+=10_000;}
 }
 fn started(io:Io)->Controller<Io>{match Controller::start(io){Ok(c)=>c,Err((_,e))=>panic!("start: {e:?}")}}
@@ -117,6 +118,11 @@ fn self_clearing_corb_reset_does_not_require_a_latched_reset_bit() {
 }
 
 impl aluminos_hda::pcm::PlaybackTransport for Io {
+    fn write_period(&mut self,index:u16,samples:&[i16])->Result<(),Fault>{
+        assert!(index<4);assert_eq!(samples.len(),2048);self.state.copied.set(self.state.copied.get()+1);
+        if self.state.slow_copy.get(){self.state.position.set(15000);self.state.elapsed.set(78_000_000);}
+        Ok(())
+    }
     fn playback_layout(&self)->aluminos_hda::pcm::Layout{
         aluminos_hda::pcm::Layout{bdl:0x3000,samples:self.pcm_address,period_bytes:4096,periods:4}
     }
@@ -168,4 +174,19 @@ fn playback_cannot_alias_live_command_dma() {
     let mut c=started(io);state.writes.borrow_mut().clear();
     assert_eq!(c.start_output(1),Err(Fault::Address));
     assert!(state.writes.borrow().is_empty());assert!(c.stop().is_ok());
+}
+
+#[test]
+fn streaming_backpressure_and_late_copy_stop_without_reusing_stale_audio() {
+    let state=Rc::new(Observe::default());let mut c=playback(state.clone());
+    c.start_stream(1).unwrap();
+    assert_eq!(c.try_write_period(&[0;2048]),Ok(false));assert_eq!(state.copied.get(),0);
+    state.position.set(4096);state.elapsed.set(22_000_000);
+    assert_eq!(c.try_write_period(&[1;2048]),Ok(true));assert_eq!(state.copied.get(),1);
+    assert!(c.stop().is_ok());
+
+    let state=Rc::new(Observe::default());let mut c=playback(state.clone());c.start_stream(1).unwrap();
+    state.position.set(4096);state.elapsed.set(22_000_000);state.slow_copy.set(true);
+    assert_eq!(c.try_write_period(&[1;2048]),Err(Fault::Io));
+    let io=match c.stop(){Ok(io)=>io,Err((_,e))=>panic!("{e:?}")};assert_eq!(io.registers[0xc0]&2,0);
 }

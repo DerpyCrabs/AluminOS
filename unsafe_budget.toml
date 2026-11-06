@@ -158,7 +158,7 @@ version = 1
 
 "tests/architecture/src/pci_device_tests.rs" = 0
 
-"kernel/src/dma.rs" = 8
+"kernel/src/dma.rs" = 14 # Two admitted addresses; u16/u64 accessors, output PCM copy and reclamation (function + block).
 
 "tests/architecture/src/dma_owner_tests.rs" = 0
 
@@ -753,7 +753,7 @@ version = 1
 
 "arch/x86_64/reserved_mapping.rs" = 6 # Authenticated commit/decommit/retire transactions only.
 
-"kernel/src/hda_device.rs" = 4
+"kernel/src/hda_device.rs" = 5
 
 "drivers/hda/src/codec.rs" = 0
 "drivers/hda/tests/codec.rs" = 0

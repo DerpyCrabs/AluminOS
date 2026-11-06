@@ -46,6 +46,9 @@ impl Layout {
 pub trait PlaybackTransport:Transport {
     fn playback_layout(&self)->Layout;
     fn write_descriptor(&mut self,index:u16,bytes:[u8;16])->Result<(),Fault>;
+    /// Copy exactly one retired period. Controller checks the prefetch margin
+    /// before and after, publishing only a complete copy that met its deadline.
+    fn write_period(&mut self,_index:u16,_samples:&[i16])->Result<(),Fault>{Err(Fault::Unsupported)}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,5 +80,37 @@ impl LinkClock {
         self.total=self.total.checked_add(delta).ok_or(Fault::Io)?;
         self.last=current;self.time=now;
         Ok(Position{frames:self.total/u64::from(Format::FRAME_BYTES),observed_ns:now})
+    }
+}
+
+/// Producer frontier for an immutable cyclic BDL. Initially the entire ring is
+/// initialized (possibly silence). Recycling is allowed only after a complete
+/// period has left the link, with a separate guard for the DMA prefetch FIFO.
+pub struct Refill {period:u64,capacity:u64,prefetch:u64,next:u64}
+impl Refill {
+    pub fn new(period_bytes:u32,periods:u16,fifo_bytes:u32)->Result<Self,Fault>{
+        if period_bytes==0 || period_bytes%Format::FRAME_BYTES!=0 || periods<3{return Err(Fault::Address);}
+        let period=u64::from(period_bytes/Format::FRAME_BYTES);
+        let capacity=period.checked_mul(u64::from(periods)).ok_or(Fault::Address)?;
+        let prefetch=u64::from(fifo_bytes).div_ceil(u64::from(Format::FRAME_BYTES));
+        if prefetch+period>=capacity{return Err(Fault::Address);}
+        Ok(Self{period,capacity,prefetch,next:capacity})
+    }
+    pub fn check(&self,played:u64)->Result<(),Fault>{
+        if played.checked_add(self.prefetch).is_none_or(|v|v>=self.next){return Err(Fault::Io);}
+        Ok(())
+    }
+    pub fn available(&self,played:u64)->Result<Option<u16>,Fault>{
+        self.check(played)?;
+        let released=self.next-self.capacity+self.period;
+        if played<released{return Ok(None);}
+        // Keep one period in addition to the FIFO ahead of the copy. A post-copy
+        // check rejects publication that lost this margin through descheduling.
+        if played.checked_add(self.prefetch+self.period).is_none_or(|v|v>=self.next){return Err(Fault::Io);}
+        Ok(Some(((self.next%self.capacity)/self.period) as u16))
+    }
+    pub fn publish(&mut self,played:u64)->Result<(),Fault>{
+        if self.available(played)?.is_none(){return Err(Fault::Io);}
+        self.next=self.next.checked_add(self.period).ok_or(Fault::Io)?;Ok(())
     }
 }

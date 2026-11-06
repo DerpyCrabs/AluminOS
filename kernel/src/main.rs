@@ -823,8 +823,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 writeln!(console,"AluminOS: HDA widget codec={} group={} node={} caps={:x} pcm={:x} formats={:x} pin={:x} config={:x} connections={:?}",
                     w.codec,w.group,w.node,w.capabilities,w.pcm,w.formats,w.pin_caps,w.configuration,row.connections).expect("serial failed");
             }
-            for &(display,frames,elapsed) in &nvidia.hda.pcm {
-                writeln!(console,"AluminOS: HDA PCM display={:#x} frames={} elapsed-ns={} silent=true stopped=true",display,frames,elapsed).expect("serial failed");
+            for &(display,frames,elapsed,refills) in &nvidia.hda.pcm {
+                writeln!(console,"AluminOS: HDA PCM display={:#x} frames={} elapsed-ns={} refills={} silent=true stopped=true",display,frames,elapsed,refills).expect("serial failed");
             }
             for &(display,codec,pin,bytes) in &nvidia.hda.outputs {
                 writeln!(console,"AluminOS: HDA output display={:#x} codec={} pin={} eld-bytes={} eld-readback=verified",display,codec,pin,bytes).expect("serial failed");

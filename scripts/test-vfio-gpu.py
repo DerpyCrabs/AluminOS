@@ -649,10 +649,10 @@ class AssignmentTests(unittest.TestCase):
                 with self.subTest(bad=bad),self.assertRaises(RuntimeError):v.validate_hda_outputs(bad)
 
     def test_pcm_requires_link_progress_rate_binding_and_stop(self):
-        good='AluminOS: HDA PCM display=0x800 frames=11952 elapsed-ns=250000000 silent=true stopped=true'
+        good='AluminOS: HDA PCM display=0x800 frames=47952 elapsed-ns=1000000000 refills=46 silent=true stopped=true'
         with patch.object(v,'validate_hda_outputs',return_value={0x800:{}}):
             self.assertIn(0x800,v.validate_hda_pcm(good))
-            for bad in ['',good+'\n'+good,good.replace('11952','0'),good.replace('11952','24000'),
+            for bad in ['',good+'\n'+good,good.replace('47952','0'),good.replace('47952','96000'),good.replace('refills=46','refills=0'),
                         good.replace('0x800','0x200'),good.replace('stopped=true','stopped=false')]:
                 with self.subTest(bad=bad),self.assertRaises(RuntimeError):v.validate_hda_pcm(bad)
 
@@ -672,7 +672,7 @@ class AssignmentTests(unittest.TestCase):
                  'AluminOS: NVIDIA CE bytes=65536 ram-vram-ram=verified fence=a2000001 input=unchanged guard=verified pramin=copy-verified',
                 'AluminOS: NVIDIA MSI source=gpu-leaf-trigger delivered=2 masked=verified ack-rearm=verified disabled=verified',
                  'AluminOS: TEST PASS']
-        lines.append('AluminOS: HDA PCM display=0x800 frames=11952 elapsed-ns=250000000 silent=true stopped=true')
+        lines.append('AluminOS: HDA PCM display=0x800 frames=47952 elapsed-ns=1000000000 refills=46 silent=true stopped=true')
         lines.append('AluminOS: HDA output display=0x800 codec=0 pin=3 eld-bytes=36 eld-readback=verified')
         lines.extend([
             'AluminOS: HDA widget codec=0 group=1 node=2 caps=201 pcm=20040 formats=1 pin=0 config=0 connections=[]',

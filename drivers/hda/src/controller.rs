@@ -38,11 +38,13 @@ pub struct Controller<T:Transport> {
     healthy:bool,
     output:Option<u16>,
     clock:Option<crate::pcm::LinkClock>,
+    refill:Option<crate::pcm::Refill>,
+    fifo:u32,
 }
 impl<T:Transport> Controller<T> {
     pub fn start(io:T)->Result<Self,(Self,Fault)> {
         let mut owner=Self {io:ManuallyDrop::new(io),commands:Commands::after_reset(2).unwrap(),
-            responses:Responses::after_reset(2).unwrap(),codecs:0,healthy:false,output:None,clock:None};
+            responses:Responses::after_reset(2).unwrap(),codecs:0,healthy:false,output:None,clock:None,refill:None,fifo:0};
         match owner.initialize() {
             Ok(())=>{owner.healthy=true;Ok(owner)},
             Err(error)=>Err((owner,error)),
@@ -155,7 +157,7 @@ impl<T:Transport> Controller<T> {
     }
     /// Stop the PCM engine before allowing its descriptor/sample memory to return.
     pub fn stop_output(&mut self)->Result<(),Fault>{
-        self.clock=None;
+        self.clock=None;self.refill=None;
         if let Some(base)=self.output {
             self.write(base,Width::U8,0)?;
             self.wait_bits(base,Width::U8,2,0)?;
@@ -215,6 +217,7 @@ impl<T:crate::pcm::PlaybackTransport> Controller<T> {
         self.write(base+18,Width::U16,u32::from(crate::pcm::Format::WIRE))?;
         let fifo=self.read(base+16,Width::U16)?;
         crate::pcm::LinkClock::after_reset(layout.bytes()?,fifo,self.io.now_ns())?;
+        self.fifo=fifo;
         for index in 0..layout.periods {self.io.write_descriptor(index,layout.descriptor(index)?)?;}
         self.write(base+24,Width::U32,layout.bdl as u32)?;
         self.write(base+28,Width::U32,(layout.bdl>>32) as u32)?;
@@ -223,6 +226,30 @@ impl<T:crate::pcm::PlaybackTransport> Controller<T> {
         self.write(base,Width::U8,2)?;
         self.wait_bits(base,Width::U8,2,2)
     }
+    /// Start continuous output from a fully initialized ring. Unlike the static
+    /// probe, every consumed period must be replaced before its next fetch.
+    pub fn start_stream(&mut self,tag:u8)->Result<(),Fault>{
+        self.start_output(tag)?;
+        let layout=self.io.playback_layout();
+        match crate::pcm::Refill::new(layout.period_bytes,layout.periods,self.fifo) {
+            Ok(refill)=>{self.refill=Some(refill);Ok(())},
+            Err(e)=>{self.stop_output()?;Err(e)},
+        }
+    }
+    pub fn try_write_period(&mut self,samples:&[i16])->Result<bool,Fault>{
+        if samples.len()!=self.io.playback_layout().period_bytes as usize/2 {return Err(Fault::Address);}
+        let result=(||{
+            let position=self.output_position()?;
+            let Some(index)=self.refill.as_ref().ok_or(Fault::Failed)?.available(position.frames)? else {return Ok(false);};
+            self.io.write_period(index,samples)?;
+            self.io.publish();
+            let after=self.output_position()?;
+            self.refill.as_mut().ok_or(Fault::Failed)?.publish(after.frames)?;
+            Ok(true)
+        })();
+        if result.is_err(){self.healthy=false;self.stop_output()?;}
+        result
+    }
     pub fn output_position(&mut self)->Result<crate::pcm::Position,Fault>{
         if !self.healthy{return Err(Fault::Failed);}
         let result=(||{
@@ -230,8 +257,10 @@ impl<T:crate::pcm::PlaybackTransport> Controller<T> {
             if self.read(base+3,Width::U8)?&0x18!=0 || self.read(base,Width::U8)?&2==0{return Err(Fault::Io);}
             let position=self.read(base+4,Width::U32)?;
             let now=self.io.now_ns();
-            self.clock.as_mut().ok_or(Fault::Failed)?.observe(position,now)
+            let position=self.clock.as_mut().ok_or(Fault::Failed)?.observe(position,now)?;
+            if let Some(refill)=&self.refill {refill.check(position.frames)?;}
+            Ok(position)
         })();
-        if result.is_err(){self.healthy=false;self.clock=None;}result
+        if result.is_err(){self.healthy=false;self.stop_output()?;}result
     }
 }

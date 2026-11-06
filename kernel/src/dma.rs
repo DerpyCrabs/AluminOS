@@ -354,6 +354,25 @@ mod native {
         pub fn direction(&self) -> Direction {
             self.direction
         }
+        /// Replace output-only cyclic samples without exposing a Rust reference
+        /// into DMA storage. Device reads are permitted; device writes are not.
+        /// The audio owner must check its recycle deadline before and after this
+        /// bounded copy and stop on a missed deadline (the data is then invalid).
+        /// # Safety
+        /// No other CPU may access this range, and the device must never write it.
+        /// Source samples must not alias the allocation. This does not itself
+        /// establish that hardware consumed the old data or accepted the new data.
+        pub unsafe fn write_output_samples(&mut self,offset:usize,samples:&[i16])->Result<(),Error>{
+            if offset%2!=0 || samples.len().checked_mul(2).and_then(|n|offset.checked_add(n)).is_none_or(|end|end>self.length) {
+                return Err(Error::Bounds);
+            }
+            for (i,&sample) in samples.iter().enumerate() {
+                // SAFETY: checked in-bounds aligned range, retained allocation;
+                // output-only ownership and nonaliasing source required above.
+                unsafe {self.base.add(offset+i*2).cast::<i16>().write_volatile(sample.to_le());}
+            }
+            crate::arch::dma::publish();Ok(())
+        }
         /// Orders queue availability before MMIO notification. Call after the
         /// driver's volatile availability store and before its doorbell write.
         pub fn before_doorbell(&self) {

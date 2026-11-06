@@ -30,9 +30,13 @@ rejects ambiguous missed laps and never counts FIFO prefetch as played samples.
 The native adapter retains separate BDL/sample allocations and programs a
 capability-checked converter selected from the matched pin's connection list.
 HDMI stereo routing verifies converter format/tag, pin state and packet readback.
-A 250 ms silent native probe measures link progress and completes stream reset;
+A one-second silent native probe recycles periods, measures link progress and completes stream reset;
 it does not establish audible output or browser integration. DP packet formatting,
-continuous mixer refill and production AudioServer integration remain pending.
+production AudioServer integration remain pending. The cyclic PCM producer only
+recycles complete retired periods, keeps a FIFO plus one-period copy margin and
+checks it again after copying. A missed deadline stops the stream and invalidates
+the run; this detects scheduling loss, rather than guaranteeing glitch-free audio
+during arbitrary CPU/VM stalls. No DMA-backed Rust slices escape to the mixer.
 
 Run `cargo test -p aluminos-hda` on Mind/Spark. Tests cover both verb formats,
 one-request admission, independent unsolicited events, failure isolation and
@@ -56,3 +60,11 @@ Native silent PCM passed both cycles in
 outputs, approximately 12,000 link frames per 250 ms, checked against 48 kHz,
 with converter/packet readback and completed DMA stop. Reproduce through
 `scripts/remote.sh run --target x86_64 --case nvidia --timeout 120`.
+
+Continuous refill passed both cycles in
+`target/remote-evidence/mind/run.bew7Angn/summary.json`: each HDMI output carried
+approximately 48,000 link frames in one second with 46 recycled periods and
+completed stop. Driver regressions: `target/ladybird-upgrade/pcm-stream-tests.log`;
+host validator: `target/ladybird-upgrade/pcm-stream-host-tests.log`.
+The repository-wide architecture check still reports unrelated existing failures;
+`target/ladybird-upgrade/pcm-stream-arch-check-final.log` contains the full result.
