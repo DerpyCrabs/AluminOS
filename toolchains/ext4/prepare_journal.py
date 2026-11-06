@@ -39,6 +39,12 @@ def prepare(source,work):
     end=recovery.index('\n}\n',start)+3
     scan+=recovery[start:end]+'\n'
     (work/'scan_functions.h').write_text(scan)
+    revoke=(source/'fs/jbd2/revoke.c').read_text()
+    table=revoke[:revoke.index('#ifndef')]
+    for name in ('jbd2_journal_set_revoke','jbd2_journal_test_revoke'):
+        start=revoke.index('int '+name+'(');end=revoke.index('\n}\n',start)+3
+        table+='static '+revoke[start:end]+'\n'
+    (work/'revoke_table_functions.h').write_text(table)
     source=journal
     text=source[:source.index('#include')]
     for name in ('static __be32 jbd2_superblock_csum(', 'static int journal_check_superblock('):

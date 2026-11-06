@@ -47,4 +47,39 @@ def check(lib):
     run({1:record(1,8)},[7,7,1,0])
     # No unbounded traversal of a ring with no unambiguous end.
     run({i:record(2,i+6) for i in range(1,1024)},None,error=-5)
+    class Slot(C.Structure):_fields_=[('block',C.c_uint64),('sequence',C.c_uint32),('reserved',C.c_uint32)]
+    collect=C.CDLL(str(lib)).aluminos_jbd2_revoke_collect
+    collect.argtypes=[C.c_void_p,C.c_size_t,C.POINTER(C.c_uint64),C.c_uint64,C.c_void_p,C.c_size_t,C.POINTER(C.c_size_t)]
+    query=C.CDLL(str(lib)).aluminos_jbd2_revoke_query
+    query.argtypes=[C.c_void_p,C.c_size_t,C.c_uint64,C.c_uint32]
+    def collect_case(records,wanted,sequence=7,capacity=16,error=0):
+        nonlocal cases
+        image=bytearray(1024*4096)
+        for pos,block in records.items():image[pos*4096:(pos+1)*4096]=block
+        output=(Slot*capacity)();count=C.c_size_t(777);config=(C.c_uint64*5)(1,1,sequence,17,seed)
+        result=collect(bytes(image),len(image),config,32768,output,capacity,C.byref(count))
+        assert result==error,(result,error)
+        if not error:
+            assert count.value==len(wanted)
+            assert {entry.block:entry.sequence for entry in output if entry.block}==wanted
+            for block,seq in wanted.items():
+                assert query(output,capacity,block,seq)==1
+                assert query(output,capacity,block,(seq-1)&0xffffffff)==1
+                assert query(output,capacity,block,(seq+1)&0xffffffff)==0
+            assert query(output,capacity,32767,sequence)==0
+        else:assert count.value==777
+        cases+=1
+    collect_case({1:record(5,7),2:record(2,7)},{123:7})
+    collect_case({1:record(5,7)},{})
+    collect_case({1:record(5,7),2:record(2,7),3:record(5,8)},{123:7})
+    collect_case({1:record(5,7),2:record(2,7),3:record(5,8),4:record(2,8)},{123:8})
+    collect_case({1:record(5,0xffffffff),2:record(2,0xffffffff),3:record(5,0),4:record(2,0)},{123:0},sequence=0xffffffff)
+    many=record(5,7);struct.pack_into('>I',many,12,16+9*4)
+    for i in range(9):struct.pack_into('>I',many,16+i*4,i+1)
+    struct.pack_into('>I',many,4092,0);struct.pack_into('>I',many,4092,crc(seed,bytes(many),4096))
+    collect_case({1:many,2:record(2,7)},None,error=-28)
+    collect_case({1:many,2:record(2,7)},{i:7 for i in range(1,10)},capacity=32)
+    malformed=record(5,7);struct.pack_into('>I',malformed,12,15)
+    struct.pack_into('>I',malformed,4092,0);struct.pack_into('>I',malformed,4092,crc(seed,bytes(malformed),4096))
+    collect_case({1:malformed,2:record(2,7)},None,error=-22)
     return cases
