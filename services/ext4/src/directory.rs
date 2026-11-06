@@ -28,7 +28,7 @@ impl<D:BlockDevice> InspectDirectory<D> {
         if !self.successful {return Err(Error::State);}
         Self::with_reader(self.reader.next_inode(self.found.ok_or(Error::State)?,true)?,name)
     }
-    fn with_reader(reader:InspectFile<D>,name:&[u8])->Result<Self,Error> {
+    pub(crate) fn with_reader(reader:InspectFile<D>,name:&[u8])->Result<Self,Error> {
         Self::validate_name(name)?;
         let mut owned=Vec::new();owned.try_reserve_exact(name.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         owned.extend_from_slice(name);

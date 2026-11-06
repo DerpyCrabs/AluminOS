@@ -678,10 +678,11 @@ int aluminos_ext4_extent_insert(void *,size_t,uint32_t,uint64_t,uint32_t,uint32_
 static int native_inode_new(const void *super,size_t slen,uint64_t capacity,uint32_t number,
                             void *data,size_t length,uint16_t mode,uint32_t uid,uint32_t gid,
                             uint32_t generation,uint64_t seconds,uint32_t ns,uint64_t physical,
-                            int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+                            int (*valid)(void *,uint64_t,uint32_t),void *owner,const void *target,size_t tlen) {
     if(!data||length!=256)return -EINVAL;
-    int directory=physical!=0;
-    if((mode&0xf000)!=(directory?0x4000:0x8000)||(mode&06000)||!generation||seconds>0x7fffffff||ns>=1000000000)return -EOPNOTSUPP;
+    int symlink=target!=NULL,directory=(mode&0xf000)==0x4000;
+    if(symlink){if(!tlen||tlen>4095||(tlen>=60)!=(physical!=0))return -EINVAL;for(size_t i=0;i<tlen;i++)if(!((const unsigned char *)target)[i])return -EINVAL;}
+    if((mode&0xf000)!=(symlink?0xa000:physical?0x4000:0x8000)||(mode&06000)||!generation||seconds>0x7fffffff||ns>=1000000000)return -EOPNOTSUPP;
     struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
     int error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
     if(number<es.s_first_ino||number>es.s_inodes_count||number==es.s_journal_inum)return -EINVAL;
@@ -701,26 +702,57 @@ static int native_inode_new(const void *super,size_t slen,uint64_t capacity,uint
     error=aluminos_ext4_extent_new_root(raw->i_block,60);if(error)return error;
     struct ext4_inode_info ei={.i_csum_seed=ext4_chksum(sbi.s_csum_seed,&number,4),.i_extra_isize=extra};
     ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
-    if(directory){
+    if(physical){
         if(!valid||physical>=blocks)return -EINVAL;
         error=aluminos_ext4_extent_insert(raw->i_block,60,0,0xffffffffU,ei.i_csum_seed,0,physical,1,0,valid,owner);if(error)return error;
         ei.vfs_inode=(struct inode){.i_sb=&sb,.i_blocks=8,.i_blkbits=12,.native_flags=raw->i_flags};
         error=ext4_inode_blocks_set(raw,&ei);if(error)return error;
         ext4_isize_set(raw,4096);
     }
+    if(symlink){
+        ext4_isize_set(raw,tlen);
+        if(!physical){__builtin_memset(raw->i_block,0,60);native_symlink_copy(raw->i_block,target,tlen);raw->i_flags=0;}
+    }
     ext4_inode_csum_set(&inode,raw,&ei);
     __builtin_memcpy(data,storage.bytes,256);return 0;
 }
 
 int aluminos_ext4_inode_new(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,uint16_t mode,uint32_t uid,uint32_t gid,uint32_t generation,uint64_t seconds,uint32_t ns) {
-    return native_inode_new(s,len,capacity,number,raw,rlen,mode,uid,gid,generation,seconds,ns,0,NULL,NULL);
+    return native_inode_new(s,len,capacity,number,raw,rlen,mode,uid,gid,generation,seconds,ns,0,NULL,NULL,NULL,0);
 }
 int aluminos_ext4_directory_inode(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,uint16_t mode,uint32_t uid,uint32_t gid,uint32_t generation,uint64_t seconds,uint32_t ns,uint64_t physical,int (*valid)(void *,uint64_t,uint32_t),void *owner) {
     if(!physical)return -EINVAL;
-    return native_inode_new(s,len,capacity,number,raw,rlen,mode,uid,gid,generation,seconds,ns,physical,valid,owner);
+    return native_inode_new(s,len,capacity,number,raw,rlen,mode,uid,gid,generation,seconds,ns,physical,valid,owner,NULL,0);
 }
 
 int aluminos_ext4_directory_grow(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,const void *root,uint64_t size,uint32_t allocated,uint64_t seconds,uint32_t ns,int (*valid)(void *,uint64_t,uint32_t),void *owner) {
     if(size%4096||!allocated)return -EINVAL;
     return native_inode_resize(s,len,capacity,number,raw,rlen,root,size,allocated,seconds,ns,valid,owner,1,0,0x4000);
+}
+
+int aluminos_ext4_symlink_inode(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,uint32_t uid,uint32_t gid,uint32_t generation,uint64_t seconds,uint32_t ns,const void *target,size_t tlen,uint64_t physical,int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    if(!target)return -EINVAL;
+    return native_inode_new(s,len,capacity,number,raw,rlen,0xa1ff,uid,gid,generation,seconds,ns,physical,valid,owner,target,tlen);
+}
+/* Readlink admission: encrypted, inline-data and xattr-backed links are not
+ * interpreted as ordinary inline strings or extents. No I/O occurs here. */
+int aluminos_ext4_symlink_view(const void *s,size_t len,uint64_t capacity,uint32_t number,const void *data,size_t rlen,int (*valid)(void *,uint64_t,uint32_t),void *owner,uint64_t *physical) {
+    if(!physical||!valid)return -EINVAL;
+    uint64_t view[2];int error=aluminos_ext4_inode_view(s,len,capacity,number,data,rlen,view);if(error)return error;
+    struct ext4_inode raw;__builtin_memcpy(&raw,data,sizeof(raw));
+    if((raw.i_mode&0xf000)!=0xa000||!view[1]||view[1]>4095||raw.i_file_acl_lo||raw.osd2.linux2.l_i_file_acl_high||raw.i_blocks_high)return -EOPNOTSUPP;
+    if(!raw.i_blocks_lo){
+        if(raw.i_flags||view[1]>=60)return -EOPNOTSUPP;
+        const unsigned char *p=(const void *)raw.i_block;
+        for(size_t i=0;i<view[1];i++)if(!p[i])return -EINVAL;
+        if(p[view[1]])return -EINVAL;
+        *physical=0;return 0;
+    }
+    if(raw.i_flags!=0x80000||raw.i_blocks_lo!=8||view[1]<60)return -EOPNOTSUPP;
+    uint32_t info[2];unsigned char root[60];uint64_t out[3];
+    error=aluminos_ext4_inode_tree(s,len,capacity,number,data,rlen,info,root);if(error)return error;
+    error=aluminos_ext4_extent_step(root,60,0,0,0,0,info[0],valid,owner,out);
+    if(error!=1)return error<0?error:-EINVAL;
+    error=aluminos_ext4_extent_limit(root,60,1);if(error)return error;
+    *physical=out[0];return 0;
 }

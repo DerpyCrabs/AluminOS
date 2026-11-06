@@ -8,6 +8,7 @@ use crate::{Error,Inode,InspectFile,FileEvent,ReservedRanges,OpenJournal,Commit,
 use crate::journal::JournalBlock;
 use super::{Reading,JournalLease,valid};
 unsafe extern "C" {
+    fn aluminos_ext4_symlink_inode(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,uid:u32,gid:u32,generation:u32,seconds:u64,ns:u32,target:*const c_void,tlen:usize,physical:u64,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_directory_empty(data:*mut c_void,length:usize,seed:u32)->c_int;
     fn aluminos_ext4_directory_grow(s:*const c_void,len:usize,capacity:u64,number:u32,data:*mut c_void,length:usize,root:*const c_void,size:u64,allocated:u32,seconds:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_extent_insert(bytes:*mut c_void,len:usize,parent:u32,limit:u64,seed:u32,logical:u32,physical:u64,count:u32,unwritten:c_int,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
@@ -45,7 +46,7 @@ pub struct Create<D:BlockDevice>{
     parent:Option<Inode>,name:Vec<u8>,options:CreateOptions,pages:Vec<JournalBlock>,directory_pages:usize,
     stage:u8,expected:u64,pending:bool,capacity:u64,inodes:u32,group:u32,groups:u32,unsupported:bool,number:u32,
     superpage:Vec<u8>,descriptor:Vec<u8>,bitmap_block:u64,table:u64,table_offset:usize,physical:u64,
-    growth:bool,child:u64,extension:u64,metadata:u64,root:[u8;60],leaf:Vec<u8>,leaf_block:Option<u64>,leaf_key:u32,data_blocks:Vec<u64>,
+    growth:bool,child:u64,extension:u64,metadata:u64,root:[u8;60],leaf:Vec<u8>,leaf_block:Option<u64>,leaf_key:u32,data_blocks:Vec<u64>,target:Vec<u8>,
 }
 impl<D:BlockDevice> Create<D>{
     /// Create in a linear directory, growing it up to 64 pages. Growth accepts
@@ -60,9 +61,12 @@ impl<D:BlockDevice> Create<D>{
         let reader=if let Some(j)=&journal{InspectFile::owned_directory(device,ranges,directory,j)?}else{InspectFile::admitted_directory(device,ranges,directory)?};
         Self::new(reader,name,options,journal)
     }
+    pub(crate) fn symlink_admitted(device:D,ranges:ReservedRanges,directory:u32,name:&[u8],options:CreateOptions,journal:Option<JournalLease>,target:Vec<u8>)->Result<Self,Error>{
+        let mut op=Self::admitted(device,ranges,directory,name,options,journal)?;op.options.mode=0xa1ff;op.target=target;Ok(op)
+    }
     fn new(open:InspectFile<D>,name:&[u8],options:CreateOptions,journal:Option<JournalLease>)->Result<Self,Error>{
         let mut owned=Vec::new();owned.try_reserve_exact(name.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;owned.extend_from_slice(name);
-        Ok(Self{open:Some(open),reader:None,device:None,ranges:None,journal,writer:None,commit:None,parent:None,name:owned,options,pages:Vec::new(),directory_pages:0,stage:0,expected:0,pending:false,capacity:0,inodes:0,group:0,groups:0,unsupported:false,number:0,superpage:Vec::new(),descriptor:Vec::new(),bitmap_block:0,table:0,table_offset:0,physical:0,growth:false,child:0,extension:0,metadata:0,root:[0;60],leaf:Vec::new(),leaf_block:None,leaf_key:0,data_blocks:Vec::new()})
+        Ok(Self{open:Some(open),reader:None,device:None,ranges:None,journal,writer:None,commit:None,parent:None,name:owned,options,pages:Vec::new(),directory_pages:0,stage:0,expected:0,pending:false,capacity:0,inodes:0,group:0,groups:0,unsupported:false,number:0,superpage:Vec::new(),descriptor:Vec::new(),bitmap_block:0,table:0,table_offset:0,physical:0,growth:false,child:0,extension:0,metadata:0,root:[0;60],leaf:Vec::new(),leaf_block:None,leaf_key:0,data_blocks:Vec::new(),target:Vec::new()})
     }
     /// Selected inode number; allocation is durable only after poll commits.
     pub fn inode(&self)->u32{self.number}
@@ -100,7 +104,7 @@ impl<D:BlockDevice> Create<D>{
         result
     }
     fn step(&mut self)->Result<Option<Committed<D>>,Error>{
-        let o=self.options;
+        let o=self.options;let child_data=o.mode&0xf000==0x4000||self.target.len()>=60;
         // Native calls only borrow exact, private buffers during this poll.
         // No callback retains pointers and no C helper performs I/O.
         match self.stage{
@@ -158,7 +162,7 @@ impl<D:BlockDevice> Create<D>{
                     self.growth=true;self.root=parent.root;self.pages.clear();
                 }
                 self.add(self.bitmap_block,&bitmap)?;let descriptor=core::mem::take(&mut self.descriptor);self.add(1+u64::from(self.group)/64,&descriptor)?;
-                if o.mode&0xf000==0x4000||self.growth{
+                if child_data||self.growth{
                     self.group=0;self.unsupported=false;self.stage=10;
                     if self.growth{
                         let parent=self.parent.as_ref().ok_or(Error::State)?;let depth=u16::from_le_bytes(self.root[6..8].try_into().unwrap()) as u32;
@@ -182,7 +186,12 @@ impl<D:BlockDevice> Create<D>{
                 if self.pages[pi].bytes[parent.disk_offset..parent.disk_offset+256]!=parent.raw{return Err(Error::Corrupt)}
                 if ni==pi&&self.table_offset==parent.disk_offset{return Err(Error::Corrupt)}
                 let parent_number=parent.number;let parent_offset=parent.disk_offset;
-                if o.mode&0xf000==0x4000{
+                if !self.target.is_empty(){
+                    let owner=(self.ranges.as_ref().ok_or(Error::State)? as *const ReservedRanges).cast_mut().cast();
+                    status(unsafe{aluminos_ext4_symlink_inode(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.number,self.pages[ni].bytes[self.table_offset..self.table_offset+256].as_mut_ptr().cast(),256,o.uid,o.gid,o.generation,o.seconds,o.nanoseconds,self.target.as_ptr().cast(),self.target.len(),self.child,valid,owner)})?;
+                    if self.child!=0{let mut block=[0;4096];block[..self.target.len()].copy_from_slice(&self.target);self.add(self.child,&block)?;}
+                    status(unsafe{aluminos_ext4_namespace_touch(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,parent_number,self.pages[pi].bytes[parent_offset..parent_offset+256].as_mut_ptr().cast(),256,o.seconds,o.nanoseconds,1)})?;
+                }else if o.mode&0xf000==0x4000{
                     let owner=(self.ranges.as_ref().ok_or(Error::State)? as *const ReservedRanges).cast_mut().cast();
                     status(unsafe{aluminos_ext4_directory_inode(self.superpage[1024..2048].as_ptr().cast(),1024,self.capacity,self.number,self.pages[ni].bytes[self.table_offset..self.table_offset+256].as_mut_ptr().cast(),256,o.mode,o.uid,o.gid,o.generation,o.seconds,o.nanoseconds,self.child,valid,owner)})?;
                     let mut identity=[0;2];let mut tree=[0;60];
@@ -232,7 +241,7 @@ impl<D:BlockDevice> Create<D>{
                 if let Some(page)=self.pages.iter_mut().find(|p|p.block==self.bitmap_block){page.bytes.copy_from_slice(&bitmap)}else{self.add(self.bitmap_block,&bitmap)?;}
                 let block=1+u64::from(self.group)/64;
                 if let Some(page)=self.pages.iter_mut().find(|p|p.block==block){page.bytes.copy_from_slice(&self.descriptor)}else{let data=core::mem::take(&mut self.descriptor);self.add(block,&data)?;}
-                if o.mode&0xf000==0x4000&&self.child==0{self.child=self.physical}else if self.growth&&self.extension==0{self.extension=self.physical}else{self.metadata=self.physical}
+                if child_data&&self.child==0{self.child=self.physical}else if self.growth&&self.extension==0{self.extension=self.physical}else{self.metadata=self.physical}
                 if self.growth&&self.extension==0{self.group=0;self.unsupported=false;self.stage=10}else{self.stage=if self.growth{13}else{7}}
             },
             14=>if let Some(data)=self.read()?{self.leaf=data;self.stage=10;},

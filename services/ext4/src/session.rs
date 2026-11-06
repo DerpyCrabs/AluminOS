@@ -23,6 +23,7 @@ enum State<D:BlockDevice> {
     Reclaiming(crate::ReclaimOrphan<D>,FileId),DirtyFinishing(crate::FinishCheckpoint<D>,RefreshSet),
     Idle(D,ReservedRanges),Opening(ReadInode<D>,ReservedRanges),
     Creating(crate::Create<D>,u32,FileId),
+    LinkLookup(InspectDirectory<D>),LinkRead(super::readlink::ReadLink<D>),
     Truncating(crate::Truncate<D>,u32,u64,FileId),
     Appending(crate::Append<D>,u32,usize,FileId),Overwriting(crate::Overwrite<D>,u32,usize,FileId),
     Renaming(crate::Rename<D>,[u32;2],FileId),Linking(crate::Link<D>,[u32;2],FileId),Unlinking(crate::Unlink<D>,u32,FileId),
@@ -30,7 +31,7 @@ enum State<D:BlockDevice> {
     Refresh(ReadInode<D>,ReservedRanges,RefreshSet),
     Reading(ReadHandle<D>,usize),Lookup(InspectDirectory<D>,Vec<u8>,usize,bool),PathFile(InspectFile<D>,bool),Failed,
 }
-pub enum SessionEvent {Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
+pub enum SessionEvent {ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
 pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
@@ -73,6 +74,15 @@ impl<D:BlockDevice> WriteSession<D> {
         let number=s.files[s.index(directory)?].file.as_ref().ok_or(Error::State)?.inode.number;
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed)else{unreachable!()};
         s.state=State::Creating(crate::Create::admitted(device,ranges,number,name.as_bytes(),options,s.journal.take())?,number,directory);Ok(())
+    }
+    pub fn symlink(&mut self,directory:FileId,name:&str,target:&[u8],options:crate::CreateOptions)->Result<(),Error>{
+        options.validate()?;super::namespace::validate_name(name.as_bytes())?;let target=super::readlink::target(target)?;
+        let s=&mut self.session;
+        if !matches!(s.state,State::Idle(..)){return Err(Error::State)}
+        if s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported)}
+        let number=s.files[s.index(directory)?].file.as_ref().ok_or(Error::State)?.inode.number;
+        let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed)else{unreachable!()};
+        s.state=State::Creating(crate::Create::symlink_admitted(device,ranges,number,name.as_bytes(),options,s.journal.take(),target)?,number,directory);Ok(())
     }
     pub fn overwrite_at(&mut self,id:FileId,offset:u64,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         self.mutate(id,Some(offset),input,seconds,ns)
@@ -243,6 +253,15 @@ impl<D:BlockDevice> ReadSession<D> {
         let lookup=if let Some(journal)=&self.journal{InspectDirectory::owned(device,ranges,&path[1..end],journal)?}else{InspectDirectory::admitted(device,ranges,&path[1..end])?};
         self.state=State::Lookup(lookup,path,end,directory);Ok(())
     }
+    pub fn readlink(&mut self,directory:FileId,name:&str)->Result<(),Error>{
+        super::namespace::validate_name(name.as_bytes())?;
+        if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
+        if self.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported)}
+        let number=self.files[self.index(directory)?].file.as_ref().ok_or(Error::State)?.inode.number;
+        let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
+        let reader=if let Some(j)=&self.journal{InspectFile::owned_directory(device,ranges,number,j)?}else{InspectFile::admitted_directory(device,ranges,number)?};
+        self.state=State::LinkLookup(InspectDirectory::with_reader(reader,name.as_bytes())?);Ok(())
+    }
     pub fn read_at(&mut self,id:FileId,offset:u64,length:usize)->Result<(),Error> {
         if !matches!(self.state,State::Idle(..)){return Err(Error::State);}
         let index=self.index(id)?;
@@ -304,6 +323,18 @@ impl<D:BlockDevice> ReadSession<D> {
                     Some(Completion::Flush)=>{self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Synced(id)))},
                     _=>Err(Error::Corrupt),
                 }}
+            },
+            State::LinkLookup(mut lookup)=>match lookup.poll(){
+                Ok(None)=>{self.state=State::LinkLookup(lookup);Ok(None)},
+                Ok(Some(number))=>{let (device,ranges)=lookup.into_admitted()?;self.state=State::LinkRead(super::readlink::ReadLink::start(device,ranges,number,self.journal.as_ref())?);Ok(None)},
+                Err(Error::NotFound)=>{let (device,ranges)=lookup.into_admitted()?;self.state=State::Idle(device,ranges);Err(Error::NotFound)},
+                Err(e)=>Err(e),
+            },
+            State::LinkRead(mut op)=>match op.poll(){
+                Ok(None)=>{self.state=State::LinkRead(op);Ok(None)},
+                Ok(Some(bytes))=>{let (device,ranges)=op.into_parts()?;self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::ReadLink(bytes)))},
+                Err(Error::Unsupported)=>{let (device,ranges)=op.into_parts()?;self.state=State::Idle(device,ranges);Err(Error::Unsupported)},
+                Err(e)=>Err(e),
             },
             State::Creating(mut op,parent,directory)=>match op.poll(){
                 Ok(None)=>{self.state=State::Creating(op,parent,directory);Ok(None)},

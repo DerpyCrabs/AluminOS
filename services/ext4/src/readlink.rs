@@ -1,0 +1,41 @@
+//! Read one admitted symlink without creating a writable file capability.
+extern crate alloc;
+use alloc::vec::Vec;
+use aluminos_block::{BlockDevice,Completion};
+use core::ffi::{c_int,c_void};
+use crate::{Error,ReadInode,ReservedRanges,status};
+use super::{JournalLease,valid};
+unsafe extern "C" {
+    fn aluminos_ext4_symlink_view(s:*const c_void,len:usize,capacity:u64,number:u32,data:*const c_void,length:usize,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,physical:*mut u64)->c_int;
+}
+pub(crate) fn target(bytes:&[u8])->Result<Vec<u8>,Error>{
+    if bytes.is_empty()||bytes.len()>4095||bytes.contains(&0){return Err(Error::Unsupported)}
+    let mut out=Vec::new();out.try_reserve_exact(bytes.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;out.extend_from_slice(bytes);Ok(out)
+}
+pub(crate) struct ReadLink<D:BlockDevice>{reader:Option<ReadInode<D>>,device:Option<D>,ranges:Option<ReservedRanges>,physical:u64,length:usize,done:bool}
+impl<D:BlockDevice> ReadLink<D>{
+    pub(crate) fn start(device:D,ranges:ReservedRanges,number:u32,journal:Option<&JournalLease>)->Result<Self,Error>{
+        if number==ranges.journal{return Err(Error::Unsupported)}
+        let reader=if let Some(j)=journal{ReadInode::start_owned(device,number,&j.superblock,false)?}else{ReadInode::start(device,number)?};
+        Ok(Self{reader:Some(reader),device:None,ranges:Some(ranges),physical:0,length:0,done:false})
+    }
+    pub(crate) fn poll(&mut self)->Result<Option<Vec<u8>>,Error>{
+        if self.done{return Err(Error::State)}
+        if let Some(reader)=&mut self.reader{
+            let Some(inode)=reader.poll()?else{return Ok(None)};
+            let (device,s)=self.reader.take().ok_or(Error::State)?.into_parts();let capacity=device.geometry().sectors*512;self.device=Some(device);
+            let owner=(self.ranges.as_ref().ok_or(Error::State)? as *const ReservedRanges).cast_mut().cast();
+            let rc=unsafe{aluminos_ext4_symlink_view(s.as_ptr().cast(),s.len(),capacity,inode.number,inode.raw.as_ptr().cast(),256,valid,owner,&mut self.physical)};if rc==-95{self.done=true;}status(rc)?;
+            self.length=inode.size as usize;
+            if self.physical==0{let result=target(&inode.root[..self.length])?;self.done=true;return Ok(Some(result))}
+            self.device.as_mut().ok_or(Error::State)?.try_read(self.physical*8,8).map_err(Error::Io)?;return Ok(None)
+        }
+        let Some(completion)=self.device.as_mut().ok_or(Error::State)?.poll().map_err(Error::Io)?else{return Ok(None)};
+        let Completion::Read{sector,data}=completion else{return Err(Error::Corrupt)};
+        if sector!=self.physical*8||data.len()!=4096||data[self.length]!=0||data[..self.length].contains(&0){return Err(Error::Corrupt)}
+        let result=target(&data[..self.length])?;self.done=true;Ok(Some(result))
+    }
+    pub(crate) fn into_parts(mut self)->Result<(D,ReservedRanges),Error>{
+        if !self.done{return Err(Error::State)}Ok((self.device.take().ok_or(Error::State)?,self.ranges.take().ok_or(Error::State)?))
+    }
+}

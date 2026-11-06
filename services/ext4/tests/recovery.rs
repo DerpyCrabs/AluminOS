@@ -2422,3 +2422,53 @@ fn directory_growth_allocation_failure_discards_all_private_allocations(){
     session.overwrite_at(file,0,b"safe",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
     session.close(file).unwrap();session.close(dir).unwrap();assert!(session.release().is_ok());
 }
+
+#[test]
+fn symlink_creation_and_readlink_interoperate_for_inline_and_block_targets(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        for length in [1,59,60,255,4095]{
+            let name=format!("link-{length}");let target=vec![b'x';length];session.symlink(root,&name,&target,create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+            session.readlink(root,&name).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::ReadLink(bytes) if bytes==target));
+        }
+        let writes=state.borrow().writes;
+        for target in [&b""[..],&b"a\0b"[..],&vec![b'x';4096][..]]{assert_eq!(session.symlink(root,"bad",target,create_options()),Err(Error::Unsupported));}
+        assert_eq!(state.borrow().writes,writes);
+        session.readlink(root,"lost+found").unwrap();let mut rejected=false;for _ in 0..1000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("readlink accepted directory")}}assert!(rejected);
+        session.readlink(root,"missing").unwrap();let mut rejected=false;for _ in 0..1000{match session.poll(){Ok(None)=>{},Err(Error::NotFound)=>{rejected=true;break},_=>panic!("missing link")}}assert!(rejected);
+        session.close(old).unwrap();if orphan{assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==old));}session.close(root).unwrap();assert!(session.release().is_ok());
+        let path=save_image(&state.borrow(),&format!("symlink-{orphan}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+        for length in [1,59,60,255,4095]{let stat=std::process::Command::new("debugfs").args(["-R",&format!("stat /link-{length}")]).arg(&path).output().unwrap();let text=String::from_utf8_lossy(&stat.stdout);assert!(text.contains("Type: symlink")&&text.contains(&format!("Size: {length}")),"{text}");}
+    }
+}
+#[test]
+fn symlink_targets_survive_power_loss_atomically_with_namespace(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{for length in [59,60]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,_old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        let target=vec![b'y';length];session.symlink(root,"atomic-link",&target,create_options()).unwrap();let mut cuts=Vec::new();let mut finished=false;
+        for _ in 0..10000{let done=session.poll().unwrap();let ack=matches!(done,Some(SessionEvent::Created{..}));assert!(done.is_none()||ack);let s=state.borrow();cuts.push((s.stable.clone(),ack));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));if ack{finished=true;break}}
+        assert!(finished);cuts.dedup();
+        for (index,(stable,ack)) in cuts.into_iter().enumerate(){
+            let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;let dirty=reboot.borrow().stable[&2][96]&4!=0;let disk=if orphan{clear_orphans(disk)}else if dirty{clean_disk(disk)}else{disk};
+            let (read,old)=ReadSession::from_handle(open_named(disk,"/lost+found/nested")).unwrap();let mut read=read.into_writable().ok().unwrap();read.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut read)else{panic!("root")};read.readlink(root,"atomic-link").unwrap();
+            let mut exists=false;let mut resolved=false;for _ in 0..1000{match read.poll(){Ok(None)=>{},Ok(Some(SessionEvent::ReadLink(bytes)))=>{assert_eq!(bytes,target);exists=true;resolved=true;break},Err(Error::NotFound)=>{resolved=true;break},_=>panic!("invalid symlink")}}
+            assert!(resolved);if ack{assert!(exists)}read.close(root).unwrap();read.close(old).unwrap();assert!(read.release().is_ok());
+            let path=save_image(&reboot.borrow(),&format!("symlink-cut-{orphan}-{length}-{index}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+        }
+    }}
+}
+#[test]
+fn symlink_failed_write_or_flush_never_acknowledges(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for flush in [false,true]{for length in [59,60]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,_)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        {let mut s=state.borrow_mut();s.fail_write=!flush;s.fail_flush=flush;}
+        session.symlink(root,"failed",&vec![b'z';length],create_options()).unwrap();let mut failed=false;for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed symlink acknowledged")}}assert!(failed);assert!(session.release().is_err());
+    }}
+}

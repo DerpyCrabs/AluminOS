@@ -41,6 +41,11 @@ def prepare(source,work):
         left,equals,right=statement.partition('=')
         funcs+=(left+equals+right.replace(old,new)).replace('raw_inode->i_uid_low','raw_inode->i_uid').replace('raw_inode->i_gid_low','raw_inode->i_gid').replace('raw_inode->i_uid_high','raw_inode->osd2.linux2.l_i_uid_high').replace('raw_inode->i_gid_high','raw_inode->osd2.linux2.l_i_gid_high')+'\n'
     funcs+='}\n'
+    namei=(source/'fs/ext4/namei.c').read_text()
+    statement='memcpy(kaddr, disk_link->name, disk_link->len);'
+    assert statement in namei
+    funcs+=namei[:namei.index('#include')]
+    funcs+='static void native_symlink_copy(void *kaddr,const void *name,size_t len) { '+statement.replace('memcpy','__builtin_memcpy').replace('disk_link->name','name').replace('disk_link->len','len')+' }\n'
     bitmap=(source/'fs/ext4/bitmap.c').read_text()
     start=bitmap.index('int ext4_inode_bitmap_csum_verify('); end=bitmap.index('\n}\n',start)+3
     funcs+=bitmap[:bitmap.index('#include')]+bitmap[start:end]+'\n'

@@ -413,3 +413,6 @@ pub use truncate::Truncate;
 #[path="create.rs"]
 mod create;
 pub use create::{Create,CreateOptions};
+
+#[path="readlink.rs"]
+mod readlink;
