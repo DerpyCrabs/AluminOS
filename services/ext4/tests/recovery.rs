@@ -1391,3 +1391,108 @@ fn session_unlink_retains_open_file_and_rejects_unimplemented_last_link_removal(
     let path=save_image(&state.borrow(),"session-unlink");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();
     assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
 }
+
+#[test]
+fn truncate_crash_recovery_keeps_size_bitmap_counters_and_data_in_one_transaction() {
+    let (disk,state)=setup();let disk=clean_disk(disk);let old=state.borrow().stable.clone();
+    let original=read_contents(fresh_stable(old.clone()));let expected=original[..8192+137].to_vec();
+    let mut append=open_file(disk).truncate(8192+137,123456789,0).unwrap();let base=state.borrow().writes;
+    let mut cuts=Vec::new();let mut committed=None;
+    for _ in 0..10000 {
+        let polls=state.borrow().polls;let done=append.poll().unwrap();assert!(state.borrow().polls<=polls+1);
+        let ack=done.is_some();
+        if state.borrow().writes>base {
+            cuts.push((state.borrow().stable.clone(),ack));
+            let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,ack));
+        }
+        if ack{committed=done;break;}
+    }
+    let mut write=committed.unwrap().checkpoint().unwrap();let mut durable=None;
+    for _ in 0..1000 {
+        let done=write.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+        if done.is_some(){durable=done;break;}
+    }
+    let mut finish=durable.unwrap().finish().unwrap();let mut final_disk=None;
+    for _ in 0..1000 {
+        let done=finish.poll().unwrap();cuts.push((state.borrow().stable.clone(),true));
+        let mut early=state.borrow().stable.clone();merge_writes(&mut early,state.borrow().volatile.clone());cuts.push((early,true));
+        if let Some(done)=done{final_disk=Some(done.into_device());break;}
+    }
+    assert_eq!(read_contents(final_disk.unwrap()),expected);
+    let new=state.borrow().stable.clone();let header=state.borrow().header.unwrap().0*8;
+    let homes:Vec<u64>=new.keys().copied().filter(|s|!(*s>=header&&*s<header+72)&&*s!=2).collect();
+    assert!(homes.len()>=5);let mut acknowledged=0;
+    for (stable,ack) in cuts {
+        let clean=stable[&2][96]&4==0;let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;
+        let disk=if clean{disk}else{clean_disk(disk)};
+        let actual=read_contents(disk);assert!(actual==original||actual==expected);
+        let accepted=actual==expected;
+        for &home in &homes {
+            assert_eq!(block_contents(&reboot.borrow().stable,home),block_contents(if accepted{&new}else{&old},home),"allocation metadata split at sector {home}");
+        }
+        if ack{assert!(accepted);acknowledged+=1;}
+    }
+    assert!(acknowledged>0);
+}
+
+#[test]
+fn truncate_sparse_files_prunes_trees_and_preserves_content_for_linux() {
+    for (name,size) in [("/extent-probe",0),("/extent-probe",1),("/extent-probe",4097),("/extent-probe",8192+137),("/root-full",4096),("/leaf-full",4096),("/index-full",8192+17)] {
+        let (disk,state)=setup();let disk=clean_disk(disk);let before=state.borrow().stable.clone();
+        let original=read_named(fresh_stable(before),name);let mut op=open_named(disk,name).truncate(size,123456789,321).unwrap();let mut done=None;
+        for _ in 0..100000 {let polls=state.borrow().polls;let out=op.poll().unwrap();assert!(state.borrow().polls<=polls+1);if out.is_some(){done=out;break}}
+        let disk=checkpoint(done.expect("truncate timeout"));assert!(matches!(op.poll(),Err(Error::State)));
+        assert_eq!(read_named(disk,name),original[..size as usize]);
+        let path=save_image(&state.borrow(),&format!("truncate-{}-{size}",name.trim_start_matches('/')));
+        let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
+        assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+        let cat=std::process::Command::new("debugfs").args(["-R",&format!("cat {name}")]).arg(&path).output().unwrap();assert_eq!(cat.stdout,original[..size as usize]);
+    }
+}
+#[test]
+fn truncate_then_append_reuses_space_without_exposing_old_tail() {
+    let (disk,state)=setup();let disk=clean_disk(disk);let original=read_contents(fresh_stable(state.borrow().stable.clone()));
+    let mut shrink=open_file(disk).truncate(137,123456789,0).unwrap();let mut done=None;
+    for _ in 0..10000 {if let Some(out)=shrink.poll().unwrap(){done=Some(out);break}}
+    let disk=checkpoint(done.unwrap());let mut grow=open_file(disk).append(&[b'Z';5000],123456790,0).unwrap();let mut done=None;
+    for _ in 0..10000 {if let Some(out)=grow.poll().unwrap(){done=Some(out);break}}
+    let disk=checkpoint(done.unwrap());let mut expected=original[..137].to_vec();expected.extend([b'Z';5000]);assert_eq!(read_contents(disk),expected);
+    let path=save_image(&state.borrow(),"truncate-regrow");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+}
+
+#[test]
+fn session_truncate_refreshes_aliases_and_keeps_owner_on_rejected_extension() {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,first)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_inode(12).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("open")};
+    session.read_at(alias,65536,4096).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(_)));
+    let old=session.len(first).unwrap();let writes=state.borrow().writes;
+    assert_eq!(session.truncate(first,old+1,300,0),Err(Error::Unsupported));assert_eq!(state.borrow().writes,writes);
+    for size in [8192+137,137,0] {
+        session.truncate(first,size,300,0).unwrap();assert_eq!(session.close(alias),Err(Error::State));
+        let SessionEvent::Truncated{file,size:actual}=session_event(&mut session)else{panic!("truncate")};assert_eq!(file,first);assert_eq!(actual,size);
+        assert_eq!(session.len(alias),Ok(size));assert!(state.borrow().volatile.is_empty());
+        session.read_at(alias,size,1).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session)else{panic!("read")};assert!(bytes.is_empty());
+    }
+    session.append(alias,b"new",301,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:3,..}));
+    session.read_at(first,0,3).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session)else{panic!("read")};assert_eq!(bytes,b"new");
+    session.close(first).unwrap();session.close(alias).unwrap();assert!(session.release().is_ok());
+    let path=save_image(&state.borrow(),"session-truncate");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+}
+
+#[test]
+fn truncate_flush_failure_poisons_session_without_acknowledgement() {
+    use aluminos_ext4::ReadSession;
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,id)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.truncate(id,137,300,0).unwrap();state.borrow_mut().fail_flush=true;
+    let mut error=None;for _ in 0..10000{match session.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("acknowledged failed truncate"),Err(e)=>{error=Some(e);break}}}
+    assert!(error.is_some());assert_eq!(session.read_at(id,0,1),Err(Error::State));assert!(session.release().is_err());
+}
+#[test]
+fn truncate_preparation_read_failure_never_changes_storage() {
+    let (disk,state)=setup();let disk=clean_disk(disk);let mut op=open_file(disk).truncate(0,300,0).unwrap();let before=state.borrow().stable.clone();let writes=state.borrow().writes;
+    state.borrow_mut().fail_read=true;
+    let mut error=None;for _ in 0..100{match op.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("commit after failed read"),Err(e)=>{error=Some(e);break}}}
+    assert!(error.is_some());assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,before);
+}

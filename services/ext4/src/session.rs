@@ -21,13 +21,14 @@ impl RefreshSet {
 enum State<D:BlockDevice> {
     Sync(D,ReservedRanges,FileId,bool),
     Idle(D,ReservedRanges),Opening(ReadInode<D>,ReservedRanges),
+    Truncating(crate::Truncate<D>,u32,u64,FileId),
     Appending(crate::Append<D>,u32,usize,FileId),Overwriting(crate::Overwrite<D>,u32,usize,FileId),
     Renaming(crate::Rename<D>,[u32;2],FileId),Linking(crate::Link<D>,[u32;2],FileId),Unlinking(crate::Unlink<D>,u32,FileId),
     Checkpoint(crate::ReplayWrite<D>,RefreshSet),Finishing(crate::FinishRecovery<D>,RefreshSet),
     Refresh(ReadInode<D>,ReservedRanges,RefreshSet),
     Reading(ReadHandle<D>,usize),Lookup(InspectDirectory<D>,Vec<u8>,usize,bool),PathFile(InspectFile<D>,bool),Failed,
 }
-pub enum SessionEvent {Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
+pub enum SessionEvent {Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
 pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
@@ -45,6 +46,17 @@ impl<D:BlockDevice> WriteSession<D> {
     pub fn release(self)->Result<D,Self> {self.session.release().map_err(|session|Self{session})}
     pub fn append(&mut self,id:FileId,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         self.mutate(id,None,input,seconds,ns)
+    }
+    pub fn truncate(&mut self,id:FileId,size:u64,seconds:u64,ns:u32)->Result<(),Error> {
+        let s=&mut self.session;
+        if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
+        if s.kind(id)?!=FileKind::Regular||size>s.len(id)?||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
+        let index=s.index(id)?;let file=s.files[index].file.as_ref().ok_or(Error::State)?;
+        if file.inode.raw[104..108]!=[0;4]||file.inode.raw[118..120]!=[0;2]{return Err(Error::Unsupported);}
+        let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else{unreachable!()};
+        let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
+        s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});
+        s.state=State::Truncating(resume(device,ranges,file).truncate(size,seconds,ns)?,number,size,id);Ok(())
     }
     pub fn overwrite_at(&mut self,id:FileId,offset:u64,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         self.mutate(id,Some(offset),input,seconds,ns)
@@ -229,6 +241,11 @@ impl<D:BlockDevice> ReadSession<D> {
                     Some(Completion::Flush)=>{self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Synced(id)))},
                     _=>Err(Error::Corrupt),
                 }}
+            },
+            State::Truncating(mut op,number,size,id)=>match op.poll() {
+                Ok(None)=>{self.state=State::Truncating(op,number,size,id);Ok(None)},
+                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet{numbers:[number,0,0],next:0,event:SessionEvent::Truncated{file:id,size}});Ok(None)},
+                Err(error)=>{if let Ok((device,ranges))=op.into_unmodified(){self.state=State::Idle(device,ranges);}Err(error)},
             },
             State::Appending(mut op,number,bytes,id)=>match op.poll() {
                 Ok(None)=>{self.state=State::Appending(op,number,bytes,id);Ok(None)},
