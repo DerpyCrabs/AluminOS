@@ -35,12 +35,14 @@ def check(root, work, source, invocation):
     unit.write_text(text)
     from prepare_inode import prepare
     prepare(source,work)
+    from prepare_extents import prepare as prepare_extents
+    prepare_extents(source,work)
     include = root/'toolchains/ext4'
     common = ['-std=c11','-Wall','-Wextra','-Werror','-I'+str(include),'-I'+str(work)]
     lib = work/'metadata.so'
-    subprocess.run(['cc',*common,'-shared','-fPIC',str(unit),str(include/'metadata_entry.c'),str(include/'inode_entry.c'),'-o',str(lib)],check=True)
+    subprocess.run(['cc',*common,'-shared','-fPIC',str(unit),str(include/'metadata_entry.c'),str(include/'inode_entry.c'),str(include/'extent_entry.c'),'-o',str(lib)],check=True)
     for target in ('aarch64-none-elf','x86_64-none-elf'):
-        for file in (unit,include/'metadata_entry.c',include/'inode_entry.c'):
+        for file in (unit,include/'metadata_entry.c',include/'inode_entry.c',include/'extent_entry.c'):
             subprocess.run(['clang','--target='+target,'-ffreestanding',*common,'-c',str(file),'-o',str(work/(target+'-'+file.stem+'.o'))],check=True)
     image = invocation/'fixture.raw'
     with image.open('xb') as f: f.truncate(128*1024*1024)
@@ -82,6 +84,8 @@ def check(root, work, source, invocation):
         bad=bytearray(root_inode); bad[offset]^=1
         assert inode(original,1024,128*1024*1024,2,bytes(bad),256)!=0
         cases+=1
+    from check_extents import check as check_extents
+    extent_cases=check_extents(lib,original,root_inode,oracle,image)
     # Valid checksum with a malicious out-of-volume inode-table address.
     bad=bytearray(descriptor); struct.pack_into('<I',bad,8,0xffffffff)
     struct.pack_into('<H',bad,30,0)
@@ -109,6 +113,6 @@ def check(root, work, source, invocation):
     # Disk is a disposable host-tools fixture, not a trace needed for acceptance.
     # Keep it remotely but exclude from runner evidence copy.
     retained=work/('fixture-'+invocation.name+'.raw'); image.rename(retained)
-    report=dict(passed=True,cases=cases,fixture=str(retained),scope='superblock admission, group checksum/address bounds and inode checksum; not mount')
+    report=dict(passed=True,cases=cases,extent_cases=extent_cases,fixture=str(retained),scope='superblock admission, group checksum/address bounds and inode checksum; not mount')
     (invocation/'ext4-metadata.json').write_text(json.dumps(report,indent=2)+'\n')
     return report
