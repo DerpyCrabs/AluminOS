@@ -15,7 +15,7 @@ pub(super) struct Channel {
     #[cfg(feature="test-nvidia-compute")] probe_alias:Option<crate::nvidia_gpu_va::Lease>,
     instance:u64,class:gr::Class,class_engine:u32,compute_engine:Option<u32>,copy_engine:Option<u32>,token:Option<u32>,
     #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
-    put:u32,serial:u32,pending:Option<Pending>,external_busy:bool,failed:bool,windows:gr::ComputeWindows,
+    put:u32,serial:u32,pending:Option<Pending>,external_busy:bool,wake_completion:bool,failed:bool,windows:gr::ComputeWindows,
 }
 struct Vram {lease:crate::nvidia_gpu_va::Lease,physical:u64,handle:u32}
 struct View {lease:crate::nvidia_gpu_va::Lease,kind:u8,bindings:crate::nvidia_gpu_bindings::Bindings}
@@ -61,7 +61,7 @@ impl Channel {
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,compute_engine:None,copy_engine:None,token:None,
             entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),vram:alloc::vec::Vec::new(),views:alloc::vec::Vec::new(),retained_scanout:alloc::vec::Vec::new(),
             #[cfg(feature="test-nvidia-compute")] probe_alias:None,
-            put:0,serial:0,pending:None,external_busy:false,failed:false,windows,
+            put:0,serial:0,pending:None,external_busy:false,wake_completion:false,failed:false,windows,
             #[cfg(feature="test-nvidia-compute")] compute})
     }
     pub(super) fn graphics_storage(&self)->(usize,u64) {
@@ -228,6 +228,10 @@ impl Channel {
         gr::release(self.class,class_engine,Self::FENCE,1).map_err(|_|HostError::Invalid)?;
         self.class_engine=class_engine;self.token=Some(token);Ok(())
     }
+    pub(super) fn enable_completion_wake(&mut self)->Result<(),Error> {
+        if self.class!=gr::Class::Graphics || self.serial!=0 || self.pending.is_some() || self.failed || self.wake_completion {return Err(HostError::Invalid.into());}
+        self.wake_completion=true;Ok(())
+    }
     fn userd(&self,offset:usize,write:Option<u32>)->Result<u32,Error> {
         let mut bus=self.device.bar_window(0,0x1000,4096)?;let saved=bus.read32(0x700)?;
         bus.write32(0x700,(saved&0xfc000000)|((self.instance>>16) as u32))?;drop(bus);
@@ -370,7 +374,7 @@ impl Channel {
         let token=self.token.ok_or(HostError::Invalid)?;
         let serial=self.serial.checked_add(1).ok_or(HostError::Invalid)?;
         let compute;let graphics;
-        let mut combined=[0u32;23];
+        let mut combined=[0u32;42];
         let words=match self.class {
             gr::Class::Compute=>{
                 compute=gr::compute_batch(self.class_engine,if self.serial==0 {Some(self.windows)}else{None},
@@ -387,7 +391,12 @@ impl Channel {
                     let release=gr::release(gr::Class::Compute,engine,Self::FENCE+4,serial).map_err(|_|HostError::Invalid)?;
                     combined[length..length+8].copy_from_slice(release.words());length+=8;
                 }
-                combined[length..length+7].copy_from_slice(graphics.words());length+=7;&combined[..length]
+                combined[length..length+7].copy_from_slice(graphics.words());length+=7;
+                if self.wake_completion {
+                    let wake=gr::completion_wake(Self::FENCE,serial,self.compute_engine.is_some(),self.copy_engine.is_some()).map_err(|_|HostError::Invalid)?;
+                    combined[length..length+wake.words().len()].copy_from_slice(wake.words());length+=wake.words().len();
+                }
+                &combined[..length]
             },
         };
         let completion=gr::Push {address:ce::PUSH,bytes:(words.len()*4) as u32,incomplete:false,no_prefetch:false};

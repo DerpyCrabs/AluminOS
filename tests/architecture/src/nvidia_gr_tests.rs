@@ -249,3 +249,28 @@ fn nvidia_gr_resident_batches_keep_boundaries_flags_and_ring_wrap() {
     assert!(gr::Push {address:(1<<40)-4,bytes:4,..p}.entry().is_ok());
     assert!(gr::Push {bytes:(1<<23)-4,..p}.entry().is_ok());
 }
+
+#[test]
+fn render_wake_waits_for_each_participating_engine_before_notifying() {
+    for compute in [false,true] {for copy in [false,true] {
+        let base=(1u64<<32)+0x1000;
+        let packet=gr::completion_wake(base,37,compute,copy).unwrap();
+        let words=packet.words();let mut acquires=Vec::new();let mut i=0;
+        while i<words.len() {
+            let h=words[i];assert_eq!(h>>29,1);assert_eq!((h>>13)&7,0);
+            let count=((h>>16)&0x1fff) as usize;let data=&words[i+1..i+1+count];
+            match (h&0xfff)*4 {
+                0x10=>{assert_eq!(count,4);assert_eq!(&data[2..],&[37,1]);acquires.push((u64::from(data[0])<<32)|u64::from(data[1]));},
+                0x20=>{assert_eq!(count,1);assert_eq!(i+count+1,words.len());assert_eq!(data[0],0);},
+                method=>panic!("unexpected completion method {method:x}"),
+            }
+            i+=count+1;
+        }
+        let expected:Vec<_>=[Some(base),compute.then_some(base+4),copy.then_some(base+8)].into_iter().flatten().collect();
+        assert_eq!(acquires,expected);
+    }}
+    for (fence,value) in [(0,1),(3,1),(1<<40,1),(4,0),((1<<40)-8,1)] {
+        assert!(gr::completion_wake(fence,value,true,true).is_err());
+    }
+    assert!(gr::completion_wake((1<<40)-12,1,true,true).is_ok());
+}

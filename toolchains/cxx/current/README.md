@@ -192,7 +192,19 @@ The GPU owner snapshots the retained device's display IRQ source before moving
 it out of browser State. Geometry-only display metadata has no wake source;
 consulting that placeholder lost display-completion notifications. The SMP
 service now wakes the compositor using the retained source without borrowing
-GPU state. GR completion still uses bounded polling.
+GPU state. Render batches now append host acquires for their participating
+engine fences followed by FIFO NON_STALL_INTERRUPT. Ampere RAMFC routes that
+interrupt to the runlist engine's firmware-selected vector. The owner clears
+only that source before checking fences and FIFO drain; IRQ delivery alone
+never releases resources. A bounded polling fallback remains.
+
+`mind/run.fdIMpAyU` verified actual render IRQ delivery (vector 0), browser
+animation and GPU shutdown in both cycles. It observed 1063/1137 presentations
+in approximately ten seconds, below the preceding display-only IRQ result.
+This establishes functional completion notification, not a performance gain;
+compositor scheduling and missed refresh periods remain unresolved. Failed
+GR-NOTIFY and generic-FIFO-vector attempts are retained in `mind/run.8QS6NHg3`
+and `mind/run.CCDGye8P`.
 `mind/run.MgRRY8ip` passed both animation and GPU shutdown cycles: 1189/1144
 output presentations in approximately ten seconds, compared with 1176/1104 in
 `mind/run.0GLOTzvh`. Hardware notifier deltas included 6/48 double-period gaps

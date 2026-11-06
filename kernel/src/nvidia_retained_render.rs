@@ -144,6 +144,12 @@ impl RetainedDisplay {
         let object=self.render_control(CHANNEL,0x906f0101,&params)?;
         if u32::from_le_bytes(object[8..12].try_into().unwrap())!=0xc797 {return Err(HostError::Invalid.into());}
         channel.activate(u32::from_le_bytes(object[4..8].try_into().unwrap()),u32::from_le_bytes(token[..4].try_into().unwrap()))?;
+        let interrupts=self.render_control(subdevice,0x20800a5c,&[0;2112])?;
+        // Ampere RAMFC routes PBDMA NON_STALL_INTERRUPT to the runlist
+        // engine's notification vector (NVIDIA kfifoInitRamfcIntrNotify_GA100).
+        let vector=wire::notification_vector(&interrupts,84).map_err(Error::GspInit)?;
+        self.copy.irq.enable_render(self.copy.device,vector)?;
+        channel.enable_completion_wake()?;
         self.render_control(GROUP,0xa06c0101,&[1,0,0])?;
         Ok(Render {channel,live:true,info:render_info,video:None,vram:alloc::vec::Vec::new(),heap,next_vram:0xc7000000,scanout:alloc::vec::Vec::new()})
     }
@@ -371,6 +377,9 @@ impl RetainedDisplay {
     /// Already completed receipts can be queried by several dependent fences.
     pub fn render_poll_commands(&mut self,serial:u32)->Result<bool,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
+        // Clear before observing completion: a later hardware notification
+        // remains pending and can wake the owner after this bounded poll.
+        self.copy.irq.acknowledge_render(self.copy.device)?;
         let result=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.poll_serial(serial);
         #[cfg(feature="test-browser-skia")]
         if result.is_err() {self.report_engine_fault()?;}

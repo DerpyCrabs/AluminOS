@@ -45,6 +45,14 @@ fn main(){
   expected.extend([(bank*4,bit),(0x200+bank*4,bit),(db*4,dbit),(0x200+db*4,dbit),
    (0xbeef,1),(0x608,(1<<(vector/64))|(1<<(display_vector/64)))]);
   WRITES.with(|w|assert_eq!(*w.borrow(),expected));
+  let render=(vector+129)%256;let rb=render as usize/32;let rbit=1u32<<(render%32);
+  WRITES.with(|w|w.borrow_mut().clear());irq.enable_render(&d,render).unwrap();
+  WRITES.with(|w|assert_eq!(*w.borrow(),[(rb*4,rbit),(0x200+rb*4,rbit),(0x608,0x608|(1<<(render/64)))]));
+  assert_eq!(irq.render_vector,Some(render));
+  WRITES.with(|w|w.borrow_mut().clear());assert!(irq.enable_render(&d,render).is_err());
+  WRITES.with(|w|assert!(w.borrow().is_empty()));
+  irq.acknowledge_render(&d).unwrap();
+  WRITES.with(|w|assert_eq!(*w.borrow(),if (rb*4) as u32&rbit!=0 {vec![(rb*4,rbit)]} else {vec![]}));
   WRITES.with(|w|w.borrow_mut().clear());irq.acknowledge(&d).unwrap();
   assert!(irq.logged);WRITES.with(|w|assert_eq!(*w.borrow(),[(bank*4,bit)]));
   WRITES.with(|w|w.borrow_mut().clear());irq.acknowledge_display(&d,0).unwrap();

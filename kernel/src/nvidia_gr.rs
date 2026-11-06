@@ -30,6 +30,24 @@ pub fn release(class:Class,class_engine:u32,address:u64,value:u32)->Result<Packe
     }})
 }
 
+/// Wake only after all participating engines released their existing fences.
+/// Host acquires gate the FIFO non-stall interrupt, not resource reuse: the CPU
+/// still validates the fences and FIFO drain. No notifier storage is needed.
+pub struct WakePacket {words:[u32;17],len:usize}
+impl WakePacket {pub fn words(&self)->&[u32] {&self.words[..self.len]}}
+pub fn completion_wake(fence:u64,value:u32,compute:bool,copy:bool)->Result<WakePacket,Error> {
+    if value==0 || fence==0 || fence&3!=0 || fence.checked_add(12).is_none_or(|e|e>1<<40) {return Err(Error::Address);}
+    let mut packet=WakePacket {words:[0;17],len:0};
+    for offset in [Some(0),compute.then_some(4),copy.then_some(8)].into_iter().flatten() {
+        let address=fence+offset;let at=packet.len;
+        packet.words[at..at+5].copy_from_slice(&[header(0x10,4),(address>>32) as u32,address as u32,value,1]);
+        packet.len+=5;
+    }
+    let at=packet.len;
+    packet.words[at..at+2].copy_from_slice(&[header(0x20,1),0]);
+    packet.len+=2;Ok(packet)
+}
+
 /// R615 STATIC_GR_GET_CONTEXT_BUFFERS_INFO: 8 engines, 26 size/alignment pairs.
 /// Selected engine must match the channel's RM engine, independently of class.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
