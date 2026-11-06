@@ -7,7 +7,7 @@ from browser_animation import navigate
 from scanout_drag import point_events
 from window_progress import name_hash
 URL='https://aluminos.test/browser-video'
-FIXTURE=json.loads((Path(__file__).resolve().parents[2]/'xtask/fixtures/native-video-720p60.json').read_text())
+FIXTURE=json.loads((Path(__file__).resolve().parents[2]/'xtask/fixtures/native-video-av720p60.json').read_text())
 MIN_FRAMES=2*FIXTURE['frames']
 NAMES=('ready','playing','progress','ended','replaying','replay-progress','paused','seeking','seeked','resumed','replay-ended')
 MARKS={name:name_hash('aluminos.video.'+name) for name in (*NAMES,'error')}
@@ -102,5 +102,15 @@ def validate_hardware(serial):
     frames=[int(count) for count in re.findall(r'^AluminOS: VIDEO native-decoder closed frames=(\d+) backend=nvk upload=0$',serial,re.M)]
     if not frames or max(frames)<MIN_FRAMES:
         raise ValueError(f'browser lacks a closed native NVK decoder covering two complete {FIXTURE["frames"]}-frame passes: {frames}')
-    return dict(backend='nvk',closed_decoder_frames=frames,cpu_uploads=0,
-                scope='Native decoder output and teardown; requires separate media-event and final-pixel validation')
+    audio=[]
+    for line in serial.splitlines():
+        if not line.startswith('AluminOS: AUDIO HDA closed '):continue
+        row=re.fullmatch(r'AluminOS: AUDIO HDA closed submitted=(\d+) nonzero=(\d+) played=(\d+) rate=48000 stopped=true healthy=true',line)
+        if row is None:raise ValueError('HDA stream did not close healthy')
+        submitted,nonzero,played=map(int,row.groups())
+        if nonzero>submitted*2:raise ValueError('invalid HDA sample accounting')
+        audio.append((submitted,nonzero,played))
+    if sum(row[2] for row in audio)<48000*7 or sum(row[1] for row in audio)<48000:
+        raise ValueError('browser lacks nonzero PCM and HDA link progress covering replay')
+    return dict(backend='nvk',closed_decoder_frames=frames,cpu_uploads=0,hda_streams=audio,
+                scope='Native NVK output, nonzero PCM, healthy HDA link progress and teardown; not audible-output or A/V-sync verification')

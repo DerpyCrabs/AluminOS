@@ -403,12 +403,17 @@ period PCM conversion and explicit drain/discard. `spark-2/run.23tOGqjn` verifie
 these controls against a simulated device in the real guest, including busy
 rejection and two lifetimes; it is not audible-output or A/V-sync evidence.
 Suspended streams release the physical lease and reacquire it on resume.
+`mind/run.Rt5bT3tv` passes the short H.264/AAC browser gate: play, pause, seek,
+replay, 532 native NVK outputs with zero video CPU uploads, nonzero HDA PCM and
+link progress, final scanout pixels, and joined browser/Skia/GPU shutdown. The
+saved screenshot is `target/ladybird-upgrade/final-audio-video.png`. This is one
+short run with a 320×180 CSS video; audible output, measured A/V synchronization,
+fullscreen 720p60 and multi-minute stability remain unqualified.
 The active lease is currently exclusive: simultaneous tab outputs require a
 shared mixer. The DMA period/ring geometry comes from the kernel; the requested
 Ladybird latency is not yet negotiated.
 
 Finish full application UI/feed and editor/IME integration. Measure and optimize
 the complete 720p120 pipeline, extend
-video qualification beyond the short H.264 clip, and qualify current
-AudioServer playback on the physical HDMI output. Each requires its own runtime evidence;
+video qualification beyond the short H.264 clip, and verify audible output and A/V synchronization on the physical HDMI output. Each requires its own runtime evidence;
 component compilation cannot close these gaps.

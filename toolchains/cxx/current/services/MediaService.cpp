@@ -26,6 +26,9 @@ public:
             MediaServer::ConnectionFromClient::submit_native_job(move(job));
         });
         m_connection = MediaServer::ConnectionFromClient::construct(move(transport), MediaServer::ConnectionFromClient::Role::Controller);
+        Audio::ClientConnection::set_transport_factory([connection = m_connection] {
+            return connection->request_audio_server_transport();
+        });
     }
     void shutdown() override
     {

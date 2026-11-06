@@ -134,6 +134,10 @@ pub(crate) fn latency_record(args: core::fmt::Arguments<'_>) {
     foreground_console(|c| {failed=writeln!(c,"AluminOS: browser-native {args}").is_err();});
     if failed {fatal();}
 }
+#[cfg(feature="test-browser-nvidia")]
+pub(crate) fn audio_record(args: core::fmt::Arguments<'_>) {
+    foreground_console(|c| {writeln!(c,"AluminOS: AUDIO HDA {args}").expect("audio evidence serial");});
+}
 extern "C" fn early_thread_fatal() -> ! {
     #[cfg(feature="test-smp-foreign")] { crate::smp_foreign::fatal(); }
     boundary_fatal("thread-exports")

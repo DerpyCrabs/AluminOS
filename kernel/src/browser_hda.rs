@@ -8,6 +8,7 @@ const OK:u32=0;const BUSY:u32=1;const DEVICE:u32=2;const INVALID:u32=3;
 struct Audio {
     device:RefCell<Option<crate::hda_device::Device>>,
     session:RefCell<crate::audio_session::Session>,playing:Cell<bool>,
+    submitted:Cell<u64>,nonzero:Cell<u64>,played:Cell<u64>,failed:Cell<bool>,
 }
 // SAFETY: all runtime access authenticates CPU0 and masks local interrupts;
 // borrows never yield. Installation happens once during single-owner bootstrap.
@@ -16,7 +17,7 @@ unsafe impl Sync for Audio {}
 static AUDIO:AtomicPtr<Audio>=AtomicPtr::new(core::ptr::null_mut());
 pub(crate) struct Retirement {audio:&'static Audio}
 pub(crate) fn install(device:crate::hda_device::Device)->Result<Retirement,Fault>{
-    let audio=Box::leak(Box::new(Audio{device:RefCell::new(Some(device)),session:RefCell::new(crate::audio_session::Session::new()),playing:Cell::new(false)}));
+    let audio=Box::leak(Box::new(Audio{device:RefCell::new(Some(device)),session:RefCell::new(crate::audio_session::Session::new()),playing:Cell::new(false),submitted:Cell::new(0),nonzero:Cell::new(0),played:Cell::new(0),failed:Cell::new(false)}));
     AUDIO.compare_exchange(core::ptr::null_mut(),audio,Ordering::Release,Ordering::Relaxed).map_err(|_|Fault::Failed)?;
     Ok(Retirement{audio})
 }
@@ -49,6 +50,7 @@ pub struct Clock {pub observed_ns:u64,pub played_frames:u64,pub next_frame:u64,p
 pub extern "C" fn aluminos_hda_v1_open()->u64 {
     with_audio(|a,thread|{
         if !a.session.borrow().idle() || a.device.borrow().as_ref().and_then(|d|d.default_output()).is_none(){return 0;}
+        a.submitted.set(0);a.nonzero.set(0);a.played.set(0);a.failed.set(false);
         a.session.borrow_mut().open(thread.get()).unwrap_or(0)
     }).unwrap_or(0)
 }
@@ -66,8 +68,8 @@ pub extern "C" fn aluminos_hda_v1_clock(token:u64)->Clock {
     owned(token,|a|{
         if !a.playing.get(){return Clock{period_frames:crate::hda_device::PERIOD_FRAMES,buffer_frames:crate::hda_device::PERIOD_FRAMES*u32::from(crate::hda_device::PERIODS),status:BUSY,..Default::default()};}
         match a.device.borrow_mut().as_mut().ok_or(Fault::Failed).and_then(|d|d.clock()) {
-            Ok((position,next,writable))=>Clock{observed_ns:position.observed_ns,played_frames:position.frames,next_frame:next,period_frames:crate::hda_device::PERIOD_FRAMES,buffer_frames:crate::hda_device::PERIOD_FRAMES*u32::from(crate::hda_device::PERIODS),writable:u32::from(writable),status:OK},
-            Err(_)=>Clock{status:DEVICE,..Default::default()},
+            Ok((position,next,writable))=>{a.played.set(position.frames);Clock{observed_ns:position.observed_ns,played_frames:position.frames,next_frame:next,period_frames:crate::hda_device::PERIOD_FRAMES,buffer_frames:crate::hda_device::PERIOD_FRAMES*u32::from(crate::hda_device::PERIODS),writable:u32::from(writable),status:OK}},
+            Err(_)=>{a.failed.set(true);Clock{status:DEVICE,..Default::default()}},
         }
     }).unwrap_or(Clock{status:DEVICE,..Default::default()})
 }
@@ -82,13 +84,16 @@ pub unsafe extern "C" fn aluminos_hda_v1_submit(token:u64,samples:*const i16,cou
         // SAFETY: admitted native ABI above, with authenticated worker ownership.
         let samples=unsafe {core::slice::from_raw_parts(samples,count)};
         match a.device.borrow_mut().as_mut().ok_or(Fault::Failed).and_then(|d|d.write(samples)) {
-            Ok(true)=>OK,Ok(false)=>BUSY,Err(_)=>DEVICE,
+            Ok(true)=>{a.submitted.set(a.submitted.get()+count as u64/2);a.nonzero.set(a.nonzero.get()+samples.iter().filter(|sample|**sample!=0).count() as u64);OK},Ok(false)=>BUSY,Err(_)=>{a.failed.set(true);DEVICE},
         }
     }).unwrap_or(DEVICE)
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_hda_v1_end(token:u64)->u32 {
     owned(token,|a|{
+        if a.playing.get(){
+            if let Some(device)=a.device.borrow_mut().as_mut(){match device.clock(){Ok((position,_,_))=>a.played.set(position.frames),Err(_)=>a.failed.set(true)}}
+        }
         let result=a.device.borrow_mut().as_mut().ok_or(Fault::Failed).and_then(|d|d.end());
         if result.is_err(){return DEVICE;}a.playing.set(false);OK
     }).unwrap_or(DEVICE)
@@ -96,5 +101,8 @@ pub extern "C" fn aluminos_hda_v1_end(token:u64)->u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_hda_v1_close(token:u64)->u32 {
     if aluminos_hda_v1_end(token)!=OK{return DEVICE;}
-    with_audio(|a,thread|if a.session.borrow_mut().close(thread.get(),token){OK}else{DEVICE}).unwrap_or(DEVICE)
+    let evidence=with_audio(|a,thread|if a.session.borrow_mut().close(thread.get(),token){Some((a.submitted.get(),a.nonzero.get(),a.played.get(),!a.failed.get()))}else{None}).flatten();
+    let Some((submitted,nonzero,played,healthy))=evidence else{return DEVICE;};
+    if submitted>0 {crate::browser_guest::audio_record(format_args!("closed submitted={submitted} nonzero={nonzero} played={played} rate=48000 stopped=true healthy={healthy}"));}
+    OK
 }

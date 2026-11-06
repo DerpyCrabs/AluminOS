@@ -19,11 +19,12 @@ silent_catalog=json.loads((root/'xtask/fixtures/native-video-only.json').read_te
 assert silent_catalog['bytes']==len(silent) and silent_catalog['sha256']==hashlib.sha256(silent).hexdigest()
 assert silent_catalog['source_sha256']==hashlib.sha256(media).hexdigest()
 assert b'avc1' in silent and b'mp4a' not in silent
-gpu=(root/'xtask/fixtures/native-video-720p60.mp4').read_bytes()
-gpu_catalog=json.loads((root/'xtask/fixtures/native-video-720p60.json').read_text())
+gpu=(root/'xtask/fixtures/native-video-av720p60.mp4').read_bytes()
+gpu_catalog=json.loads((root/'xtask/fixtures/native-video-av720p60.json').read_text())
 assert gpu_catalog['bytes']==len(gpu) and gpu_catalog['sha256']==hashlib.sha256(gpu).hexdigest()
 assert (gpu_catalog['width'],gpu_catalog['height'],gpu_catalog['fps'],gpu_catalog['frames'])==(1280,720,60,240)
-assert b'avc1' in gpu and b'mp4a' not in gpu
+assert b'avc1' in gpu and b'mp4a' in gpu
+assert gpu_catalog['audio']['decoded_frames'] >= 48000 * 4
 for mode in ('serve_audio','serve_video','serve_browser'):
     directory=output/mode;fixture.prepare(directory)
     (directory/'native-motion.mp4').write_bytes(media)

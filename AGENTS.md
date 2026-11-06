@@ -81,3 +81,8 @@
   observation delay. An explicit drag duration must be shorter. Choose the
   shortest bound suitable for the affected check; do not lengthen unrelated
   checks to match an observation session.
+
+- For short GPU shutdown qualification, build with `ALUMINOS_MESA_STOP=1` and
+  an explicit `ALUMINOS_MESA_STOP_MS` (e.g. `25000` for the short video gate).
+  It is measured after browser startup; the VM timeout must also cover boot
+  and up to 10 seconds of retirement. Ordinary desktop images do not stop.

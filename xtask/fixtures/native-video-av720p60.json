@@ -1,0 +1,42 @@
+{
+  "format": "H.264 High BT.709 B-frames + AAC stereo",
+  "width": 1280,
+  "height": 720,
+  "fps": 60,
+  "seconds": 4,
+  "frames": 240,
+  "bytes": 109810,
+  "sha256": "cdfe256c649c40709fdc30bf6af208b7494beddab5e9774aaadef27227e7bffd",
+  "generator": "tests/desktop-media/prepare_gpu_av.py",
+  "final_rgb": [
+    [
+      222,
+      208,
+      30
+    ],
+    [
+      222,
+      31,
+      31
+    ],
+    [
+      31,
+      207,
+      30
+    ],
+    [
+      28,
+      31,
+      221
+    ]
+  ],
+  "video_source_sha256": "48cbf5dd97612d296f77081db5d2f2a2c52e97196274ee1e67572eed1d4603a9",
+  "audio_source_sha256": "0e5a356f5733e44c174f48dd2cf3ef0480dd005058cdfae569841e2fdf5518b9",
+  "audio": {
+    "codec": "aac",
+    "decoded_rate": 48000,
+    "channels": 2,
+    "decoded_frames": 192000,
+    "decoded_sha256": "92078394691d9c5d2e09f6fc1f4626858d96b8c6962938fe92850695a2947de7"
+  }
+}

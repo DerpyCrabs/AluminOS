@@ -417,8 +417,10 @@ impl BrowserOwner {
     #[cfg(feature="test-browser-mesa-stop")]
     pub(crate) fn schedule_compositor_stop_qualification(&self) {
         self.assert_owner();
+        let delay_ms=option_env!("ALUMINOS_MESA_STOP_MS").unwrap_or("60000").parse::<u64>().expect("validated qualification delay");
         gpu_stop_qualification::schedule(self.runtime.get(), self.immortal(),
-            60_000_000_000, 10_000_000_000);
+            delay_ms*1_000_000, 10_000_000_000);
+        crate::browser_guest::native_failure(format_args!("gpu-stop-deadline delay-ms={delay_ms}"));
         crate::browser_guest::native_failure(format_args!("gpu-stop-qualification enabled"));
     }
     #[cfg(feature="test-browser-mesa-stop")]

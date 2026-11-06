@@ -174,6 +174,13 @@ fn require_browser_engine(action:&str,case:Option<ImageCase>,current:bool,retire
     Ok(())
 }
 
+fn browser_stop_delay(enabled:bool,value:Option<&str>)->Result<u64> {
+    if value.is_some() && !enabled {return Err("ALUMINOS_MESA_STOP_MS requires ALUMINOS_MESA_STOP=1".into());}
+    let ms=value.unwrap_or("60000").parse::<u64>().map_err(|_|"invalid ALUMINOS_MESA_STOP_MS")?;
+    if !(1000..=240000).contains(&ms) {return Err("ALUMINOS_MESA_STOP_MS must be 1000..240000".into());}
+    Ok(ms)
+}
+
 fn require_native_browser_graphics(case:ImageCase,mesa:Option<&str>,skia:Option<&str>)->Result<()> {
     if case==ImageCase::BrowserNvidia && (mesa!=Some("1") || skia!=Some("1")) {
         return Err("current browser-nvidia requires ALUMINOS_MESA_BUILD=1 and ALUMINOS_SKIA_BUILD=1; its compositor waits for the native Skia renderer".into());
@@ -207,6 +214,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         Some("1") if arch==Arch::X86_64 && case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1")=>true,
         _=>return Err("ALUMINOS_MESA_STOP=1 requires the x86 browser-nvidia Mesa build".into()),
     };
+    let stop_delay=browser_stop_delay(mesa_stop,env::var("ALUMINOS_MESA_STOP_MS").ok().as_deref())?;
     if case==ImageCase::MesaNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()!=Ok("1") {return Err("mesa-nvidia requires ALUMINOS_MESA_BUILD=1".into());}
     let nak_probe=match env::var("ALUMINOS_NAK_PROBE").ok().as_deref() {
         None | Some("0")=>false,
@@ -331,6 +339,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         cmd.env("ALUMINOS_CXX_INPUTS", inputs.join("cxx-inputs"));
     }
     if case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1") {
+        if mesa_stop {cmd.env("ALUMINOS_MESA_STOP_MS",stop_delay.to_string());}
         cmd.args(["--features",if mesa_stop {"test-browser-mesa-stop"} else {"test-browser-mesa"}]).env("ALUMINOS_MESA_WORK",root.join("target/mesa"));
         if env::var("ALUMINOS_SKIA_BUILD").as_deref()==Ok("1") {cmd.args(["--features","test-browser-skia"]);}
     }
@@ -1649,6 +1658,13 @@ fn run() -> Result<()> {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+    #[test]
+    fn browser_stop_delay_is_explicit_and_bounded() {
+        assert_eq!(super::browser_stop_delay(true,Some("25000")).unwrap(),25000);
+        assert_eq!(super::browser_stop_delay(true,None).unwrap(),60000);
+        for value in ["0","999","240001","bad"] {assert!(super::browser_stop_delay(true,Some(value)).is_err());}
+        assert!(super::browser_stop_delay(false,Some("25000")).is_err());
+    }
     #[test]
     fn native_browser_graphics_rejects_missing_renderer_before_build() {
         use super::{require_native_browser_graphics as check,ImageCase};

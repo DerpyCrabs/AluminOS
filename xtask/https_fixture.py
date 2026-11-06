@@ -138,7 +138,7 @@ def native_video_page():
 
 
 def browser_video_page():
-    """Real silent H264 playback, with milestones from media events only."""
+    """Real H264/AAC playback, with milestones from media events only."""
     return b'''<!doctype html><meta charset="utf-8"><title>GPU video</title>
 <style>body{margin:0;background:#18232d;color:white;font:20px sans-serif}button{position:absolute;left:24px;top:16px;width:160px;height:48px}video{position:absolute;left:24px;top:80px;width:320px;height:180px}p{position:absolute;left:24px;top:280px}</style>
 <button id="play">Play video</button><button id="pause" style="left:200px">Pause</button><button id="seek" style="left:376px">Seek start</button><video id="media" preload="auto" src="/browser-video.mp4"></video><p id="status">Ready</p>
@@ -473,8 +473,8 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 if self.headers.get_all('Host')!=['aluminos.test']:self.send_error(400);return
                 media=self.path in ('/native-motion.mp4', '/browser-video.mp4')
                 if browser_video:
-                    payload=(Path(__file__).parent/'fixtures/native-video-720p60.mp4').read_bytes() if media else browser_video_page()
-                    if media and hashlib.sha256(payload).hexdigest()!='48cbf5dd97612d296f77081db5d2f2a2c52e97196274ee1e67572eed1d4603a9':
+                    payload=(Path(__file__).parent/'fixtures/native-video-av720p60.mp4').read_bytes() if media else browser_video_page()
+                    if media and hashlib.sha256(payload).hexdigest()!='cdfe256c649c40709fdc30bf6af208b7494beddab5e9774aaadef27227e7bffd':
                         raise ValueError('browser video fixture identity mismatch')
                 else:
                     payload=(directory/'native-motion.mp4').read_bytes() if media else native_video_page()

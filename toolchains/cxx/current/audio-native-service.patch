@@ -229,3 +229,90 @@
      // The process's connection, established on first use and replaced after it dies.
      static ErrorOr<NonnullRefPtr<ClientConnection>> acquire();
      // Whether a capture waits on the server for its device, which another capture of the same device would join.
+--- a/Libraries/LibAudio/PlaybackStream.cpp
++++ b/Libraries/LibAudio/PlaybackStream.cpp
+@@ -29,28 +29,32 @@
+         };
+     };
+
+-    auto fall_back_to_null = [promise, make_data_request_callback, initial_output_state, target_latency_ms](Error& error) {
++    auto handle_creation_error = [promise, make_data_request_callback, initial_output_state, target_latency_ms](Error& error) {
++#ifdef AK_OS_ALUMINOS
++        promise->reject(Error::copy(error));
++#else
+         warnln("Failed to create playback stream: {}; falling back to null output", error);
+         promise->resolve(NullPlaybackStream::create(initial_output_state, target_latency_ms, make_data_request_callback()));
++#endif
+     };
+
+-    // Only the AudioServer opens devices. A process with no server to reach plays into nothing.
++    // Only AudioServer opens devices. AluminOS propagates missing service/device errors.
+     if (!ClientConnection::has_transport_factory()) {
+         auto no_server = Error::from_string_literal("No AudioServer to reach");
+-        fall_back_to_null(no_server);
++        handle_creation_error(no_server);
+         return promise;
+     }
+
+     auto connection = ClientConnection::acquire();
+     if (connection.is_error()) {
+-        fall_back_to_null(connection.error());
++        handle_creation_error(connection.error());
+         return promise;
+     }
+     auto remote_promise = connection.value()->create_stream(initial_output_state, target_latency_ms, move(session), make_data_request_callback());
+     remote_promise->when_resolved([promise](NonnullRefPtr<PlaybackStream>& stream) {
+         promise->resolve(stream);
+     });
+-    remote_promise->when_rejected(move(fall_back_to_null));
++    remote_promise->when_rejected(move(handle_creation_error));
+     return promise;
+ }
+
+--- a/Libraries/LibMedia/Sinks/AudioPlaybackSink.cpp
++++ b/Libraries/LibMedia/Sinks/AudioPlaybackSink.cpp
+@@ -246,8 +246,13 @@
+
+             return 0;
+         }));
++#ifdef AK_OS_ALUMINOS
++    sink->m_native_processor = thread;
++#endif
+     thread->start();
++#ifndef AK_OS_ALUMINOS
+     thread->detach();
++#endif
+
+     return sink;
+ }
+@@ -283,6 +288,12 @@
+     }
+     if (input != nullptr)
+         input->set_wake_handler(nullptr);
++#ifdef AK_OS_ALUMINOS
++    // A native component shares its lifetime with the service's event loop.
++    // Retire its producer before that loop and its thread-local state disappear.
++    if (m_native_processor)
++        VERIFY(!m_native_processor->join().is_error());
++#endif
+ }
+
+ ErrorOr<void> AudioPlaybackSink::connect_input(NonnullRefPtr<AudioProducer> const& input)
+--- a/Libraries/LibMedia/Sinks/AudioPlaybackSink.h
++++ b/Libraries/LibMedia/Sinks/AudioPlaybackSink.h
+@@ -6,4 +6,7 @@
+
+ #pragma once
++#ifdef AK_OS_ALUMINOS
++#    include <LibThreading/Thread.h>
++#endif
+
+ #include <AK/Function.h>
+@@ -85,4 +88,7 @@
+     NonnullRefPtr<OutputThreadData> m_output_thread_data;
+     RefPtr<Core::Timer> m_played_out_timer;
++#ifdef AK_OS_ALUMINOS
++    RefPtr<Threading::Thread> m_native_processor;
++#endif
+     MediaTimeReader m_time_reader;
+ };

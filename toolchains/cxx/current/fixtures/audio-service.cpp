@@ -10,6 +10,20 @@
 
 uint32_t current_audio_service_probe()
 {
+    {
+        // The public API must not mask a missing AudioServer with NullPlaybackStream.
+        bool rejected = false, resolved = false, expired = false;
+        auto promise = Audio::PlaybackStream::create(Audio::OutputState::Suspended, 40,
+            Audio::OutputSession::create(Audio::PlaybackGroupId { 1 }),
+            [](Span<float>, MonotonicTime) -> ReadonlySpan<float> { VERIFY_NOT_REACHED(); });
+        promise->when_resolved([&](auto&) { resolved = true; });
+        promise->when_rejected([&](Error&) { rejected = true; });
+        auto timer = Core::Timer::create_single_shot(AK::Duration::from_seconds(2), [&] { expired = true; });
+        timer->start();
+        while (!rejected && !resolved && !expired) Core::EventLoop::current().pump();
+        timer->stop();
+        if (!rejected || resolved || expired) return 264;
+    }
     for (unsigned lifetime = 0; lifetime < 2; ++lifetime) {
         auto paired = MUST(IPC::Transport::create_paired());
         auto service = MUST(AluminOS::NativeComponent::start([handle = move(paired.remote_handle)]() mutable {
