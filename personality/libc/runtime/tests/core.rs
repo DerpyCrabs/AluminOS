@@ -245,3 +245,33 @@ fn symlink_metadata_and_directory_records_preserve_the_link_kind() {
     let target=policy.convert(Metadata{kind:FileKind::Regular,..metadata}).unwrap();
     assert_eq!(target.mode,0o100777);
 }
+
+#[test]
+fn pread_pin_survives_close_and_descriptor_reuse_without_moving_cursor() {
+    let backend=Backend::new();let mut table=Descriptors::<File,4>::default();
+    let original=table.open(&backend,b"original",options(),false,false).unwrap();
+    table.dup2(original,3,false).unwrap();
+    let pinned=table.prepare_pread(original,2,2).unwrap();
+    table.close(original).unwrap();table.close(3).unwrap();
+    assert_eq!(backend.files.get(),0);
+    let replacement=table.open(&backend,b"/dir",options(),false,false).unwrap();
+    assert_eq!(replacement,original);
+    let mut directory_bytes=[0;2];assert_eq!(table.pread(&backend,replacement,0,&mut directory_bytes),Err(Error::NotSeekable));
+    let mut bytes=[0;2];assert_eq!(pinned.read(&backend,&mut bytes),Ok(2));assert_eq!(&bytes,b"cd");
+    assert_eq!(table.cursor(replacement),Ok(0));
+    drop(pinned);assert_eq!(backend.files.get(),1);
+    table.close(replacement).unwrap();assert_eq!(backend.files.get(),2);
+}
+#[test]
+fn pread_pin_rejects_invalid_access_and_preserves_shared_cursor() {
+    let backend=Backend::new();let mut table=Descriptors::<File,4>::default();
+    let file=table.open(&backend,b"file",options(),false,false).unwrap();
+    let pinned=table.prepare_pread(file,1,2).unwrap();
+    let mut ordinary=[0;3];assert_eq!(table.read(&backend,file,&mut ordinary),Ok(3));
+    let mut bytes=[0xee;2];assert_eq!(pinned.read(&backend,&mut bytes[..1]),Err(Error::Invalid));assert_eq!(bytes,[0xee;2]);
+    assert_eq!(pinned.read(&backend,&mut bytes),Ok(2));assert_eq!(&bytes,b"bc");assert_eq!(table.cursor(file),Ok(3));
+    assert!(matches!(table.prepare_pread(file,-1,2),Err(Error::Invalid)));
+    let mut write=options();write.access=Access::Write;
+    let file=table.open(&backend,b"write",write,false,false).unwrap();
+    assert!(matches!(table.prepare_pread(file,0,1),Err(Error::BadHandle)));
+}

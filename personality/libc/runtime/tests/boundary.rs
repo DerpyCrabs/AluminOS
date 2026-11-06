@@ -172,6 +172,17 @@ fn c_boundary_semantics() {
         let mut pos = -9;
         assert_eq!(aluminos_libc_v1_Seek(10, 0, 1, &mut pos), 0);
         assert_eq!(pos, 2);
+        // The native read callback reenters the exported runtime. Pread must
+        // have released table admission and its IRQ mask before this point.
+        b.reenter_read.set(true);
+        let mut positional = [0; 2];
+        assert_eq!(aluminos_libc_v1_Pread(fd, positional.as_mut_ptr().cast(), 2, 1, &mut read), 0);
+        b.reenter_read.set(false);
+        assert_eq!(read, 2);
+        assert_eq!(&positional, &b.data.borrow()[1..3]);
+        assert_eq!(aluminos_libc_v1_Seek(10, 0, 1, &mut pos), 0);
+        assert_eq!(pos, 2);
+
         assert_eq!(aluminos_libc_v1_Seek(10, 0, 99, &mut pos), 22);
         assert_eq!(pos, 2);
         let mut path = ptr::null_mut();

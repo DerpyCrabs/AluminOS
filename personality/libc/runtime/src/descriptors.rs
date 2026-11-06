@@ -1,4 +1,6 @@
 //! POSIX descriptor ownership is confined here; backend files are owned objects.
+extern crate alloc;
+use alloc::sync::Arc;
 use crate::native::*;
 #[derive(Clone, Copy)]
 struct Descriptor {
@@ -7,7 +9,7 @@ struct Descriptor {
 }
 struct Description<F, D> {
     directory: Option<D>,
-    file: F,
+    file: Arc<F>,
     cursor: u64,
     access: Access,
     append: bool,
@@ -46,7 +48,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
             .ok_or(Error::HandleLimit)?;
         self.descriptions[index] = Some(Description {
             directory: None,
-            file,
+            file: Arc::new(file),
             cursor: 0,
             access,
             append: false,
@@ -129,28 +131,16 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         d.append = flags & 0o2000 != 0;
         Ok(())
     }
-    pub fn pread<B: NativeServices<OwnedFile = F>>(
-        &self,
-        b: &B,
-        fd: i32,
-        offset: i64,
-        out: &mut [u8],
-    ) -> Result<usize> {
-        if offset < 0 || out.len() > isize::MAX as usize {
-            return Err(Error::Invalid);
-        }
-        let d = self.description(fd)?;
-        if !d.access.readable() {
-            return Err(Error::BadHandle);
-        }
-        if b.metadata(&d.file)?.kind != FileKind::Regular {
-            return Err(Error::NotSeekable);
-        }
-        let n = b.read_at(&d.file, offset as u64, out)?;
-        if n > out.len() {
-            return Err(Error::Io);
-        }
-        Ok(n)
+    /// Pin the open description's native owner, never the reusable descriptor
+    /// number. The returned operation holds no borrow of this table or cursor.
+    pub fn prepare_pread(&self, fd: i32, offset: i64, length: usize) -> Result<PinnedRead<F>> {
+        if offset < 0 || length > isize::MAX as usize { return Err(Error::Invalid) }
+        let description = self.description(fd)?;
+        if !description.access.readable() { return Err(Error::BadHandle) }
+        Ok(PinnedRead { file: Arc::clone(&description.file), offset: offset as u64, length })
+    }
+    pub fn pread<B: NativeServices<OwnedFile = F>>(&self, b: &B, fd: i32, offset: i64, out: &mut [u8]) -> Result<usize> {
+        self.prepare_pread(fd, offset, out.len())?.read(b, out)
     }
     fn index(fd: i32) -> Result<usize> {
         let index = usize::try_from(fd).map_err(|_| Error::BadHandle)?;
@@ -198,7 +188,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         let file = b.open(path, options)?;
         self.descriptions[index] = Some(Description {
             directory: None,
-            file,
+            file: Arc::new(file),
             cursor: 0,
             access: options.access,
             append,
@@ -425,5 +415,18 @@ impl<F, const N: usize, D: DirectorySnapshot> Descriptors<F, N, D> {
         }
         d.cursor = end as u64;
         Ok(bytes)
+    }
+}
+
+/// Keep this owner alive across the native operation, then drop under the
+/// backend's resource-destruction mask. No descriptor-table lock is required.
+pub struct PinnedRead<F> { file: Arc<F>, offset: u64, length: usize }
+impl<F> PinnedRead<F> {
+    pub fn read<B: NativeServices<OwnedFile = F>>(&self, backend: &B, out: &mut [u8]) -> Result<usize> {
+        if out.len() != self.length { return Err(Error::Invalid) }
+        if backend.metadata(&self.file)?.kind != FileKind::Regular { return Err(Error::NotSeekable) }
+        let count = backend.read_at(&self.file, self.offset, out)?;
+        if count > out.len() { return Err(Error::Io) }
+        Ok(count)
     }
 }

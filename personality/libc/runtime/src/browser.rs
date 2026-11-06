@@ -194,7 +194,12 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         code((|| {
             valid(out, 1)?;
             let bytes = unsafe { output(buffer, count) }?;
-            let n = self.state(|s| s.fds.pread(self.backend, fd, offset, bytes))?;
+            let pinned = self.state(|s| s.fds.prepare_pread(fd, offset, bytes.len()))?;
+            let result = pinned.read(self.backend, bytes);
+            // Last close may have happened during I/O. Release the pinned
+            // native owner with allocator/IRQ exclusion, outside the table.
+            { let _mask = self.backend.mask(); drop(pinned); }
+            let n = result?;
             unsafe { out.write(n as isize) };
             Ok(())
         })())
