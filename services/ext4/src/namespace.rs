@@ -8,6 +8,7 @@ use crate::{Error,Inode,ReadInode,InspectFile,FileEvent,OpenJournal,Commit,Commi
 use crate::journal::JournalBlock;
 use super::Reading;
 unsafe extern "C" {
+    fn aluminos_ext4_orphan_add(s:*mut c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,seconds:u64,ns:u32)->c_int;
     fn aluminos_ext4_inode_links_change(input:*const c_void,length:usize,capacity:u64,number:u32,raw:*mut c_void,len:usize,seconds:u64,nanoseconds:u32,delta:c_int)->c_int;
     fn aluminos_ext4_namespace_touch(input:*const c_void,length:usize,capacity:u64,number:u32,raw:*mut c_void,len:usize,seconds:u64,nanoseconds:u32,directory:c_int)->c_int;
 
@@ -55,11 +56,12 @@ impl<D:BlockDevice> Change<D> {
         let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
         let view=crate::recovery::inspection_view(&journal.superblock,capacity)?;
         for (index,inode) in self.metadata.iter().enumerate(){
+            if self.orphaned&&index+1==self.metadata.len(){continue}
             let page=self.pages.iter_mut().find(|p|p.block==inode.disk_block).ok_or(Error::State)?;
             let raw=&mut page.bytes[inode.disk_offset..inode.disk_offset+256];
             // SAFETY: private checked superblock/inode buffers, no retained pointers.
-            let result=status(unsafe{if self.kind==Kind::Link&&index+1==self.metadata.len(){
-                aluminos_ext4_inode_links_change(view.as_ptr().cast(),view.len(),capacity,inode.number,raw.as_mut_ptr().cast(),raw.len(),self.seconds,self.ns,1)
+            let result=status(unsafe{if self.kind!=Kind::Rename&&index+1==self.metadata.len(){
+                aluminos_ext4_inode_links_change(view.as_ptr().cast(),view.len(),capacity,inode.number,raw.as_mut_ptr().cast(),raw.len(),self.seconds,self.ns,if self.kind==Kind::Link{1}else{-1})
             }else{
                 aluminos_ext4_namespace_touch(view.as_ptr().cast(),view.len(),capacity,inode.number,raw.as_mut_ptr().cast(),raw.len(),self.seconds,self.ns,i32::from(index+1<self.metadata.len()))
             }});
@@ -67,6 +69,15 @@ impl<D:BlockDevice> Change<D> {
                 if matches!(error,Error::Unsupported|Error::TooManyLinks){self.state=State::Rejected(device);}
                 return Err(error)
             }
+        }
+        if self.orphaned{
+            let inode=self.metadata.last().ok_or(Error::State)?;
+            let pi=self.pages.iter().position(|p|p.block==0).ok_or(Error::State)?;
+            let ii=self.pages.iter().position(|p|p.block==inode.disk_block).ok_or(Error::State)?;
+            if pi==ii||self.pages[pi].bytes[1024..2048]!=journal.superblock{return Err(Error::Corrupt)}
+            let pages=self.pages.as_mut_ptr();
+            // SAFETY: separate owned pages, checked lengths, no retained pointers.
+            status(unsafe{aluminos_ext4_orphan_add((&mut (*pages.add(pi)).bytes)[1024..2048].as_mut_ptr().cast(),1024,capacity,inode.number,(&mut (*pages.add(ii)).bytes)[inode.disk_offset..inode.disk_offset+256].as_mut_ptr().cast(),256,self.seconds,self.ns)})?;
         }
         let journal=self.journal.take().ok_or(Error::State)?;
         self.state=State::Commit(journal.bind(device).commit(&self.pages,self.seconds,self.ns)?);self.pages=Vec::new();Ok(())
@@ -170,7 +181,8 @@ impl<D:BlockDevice> Change<D> {
                         device.try_read(self.metadata[next].disk_block*8,8).map_err(Error::Io)?;self.state=State::Inodes(device,next);
                     }else if self.reclaimed {
                         let target=self.metadata.last().ok_or(Error::State)?.clone();let parent=self.metadata[0].clone();
-                        self.state=State::Reclaim(crate::Truncate::reclaim(device,target,self.ranges.take().ok_or(Error::State)?,core::mem::take(&mut self.pages),parent,self.seconds,self.ns)?);
+                        let op=crate::Truncate::reclaim(device,target,self.ranges.take().ok_or(Error::State)?,core::mem::take(&mut self.pages),parent,self.seconds,self.ns)?;
+                        self.state=State::Reclaim(if let Some(journal)=self.journal.take(){op.with_journal(journal,false)}else{op});
                     }else if self.orphaned {device.try_read(0,8).map_err(Error::Io)?;self.state=State::Primary(device);}
                     else if self.journal.is_some(){self.commit_owned(device)?;}else{self.state=State::Journal(OpenJournal::start(device)?);}
                 }else{self.state=State::Inodes(device,index);}
@@ -180,7 +192,7 @@ impl<D:BlockDevice> Change<D> {
                     let Completion::Read{sector:0,data}=done else{return Err(Error::Corrupt)};
                     if data.len()!=4096||self.pages.iter().any(|p|p.block==0){return Err(Error::Corrupt)}
                     self.pages.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-                    self.pages.push(JournalBlock{block:0,bytes:data[..].try_into().unwrap()});self.state=State::Journal(OpenJournal::start(device)?);
+                    self.pages.push(JournalBlock{block:0,bytes:data[..].try_into().unwrap()});if self.journal.is_some(){self.commit_owned(device)?}else{self.state=State::Journal(OpenJournal::start(device)?);}
                 }else{self.state=State::Primary(device)}
             },
             State::Journal(mut open)=>{
@@ -213,7 +225,7 @@ impl<D:BlockDevice> Change<D> {
             State::Reclaim(mut op)=>match op.poll(){
                 Ok(None)=>self.state=State::Reclaim(op),
                 Ok(Some(done))=>return Ok(Some(done)),
-                Err(error)=>{if let Ok((device,ranges))=op.into_unmodified(){self.ranges=Some(ranges);self.state=State::Rejected(device);}return Err(error)},
+                Err(error)=>{let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.ranges=Some(ranges);self.state=State::Rejected(device);}return Err(error)},
             },
             State::Commit(mut op)=>{let result=op.poll()?;if result.is_none(){self.state=State::Commit(op);}return Ok(result);},
             State::Terminal|State::Rejected(_)=>return Err(Error::State),
@@ -258,6 +270,11 @@ impl<D:BlockDevice> Link<D> {
 /// instead publishes an orphan; its owner must keep the volume dirty.
 pub struct Unlink<D:BlockDevice>{change:Change<D>}
 impl<D:BlockDevice> Unlink<D> {
+    pub(crate) fn owned(device:D,ranges:ReservedRanges,directory:u32,name:&[u8],seconds:u64,ns:u32,open_inodes:Vec<u32>,journal:super::JournalLease)->Result<Self,Error>{
+        let mut change=Change::owned(device,ranges,[directory,directory],name,name,seconds,ns,journal)?;change.kind=Kind::Unlink;change.open_inodes=open_inodes;Ok(Self{change})
+    }
+    pub(crate) fn take_journal(&mut self)->Option<super::JournalLease>{self.change.journal.take()}
+
     /// Unlink a known last-linked inode while retaining its data in the orphan
     /// chain. The caller must keep the live inode capability and finalize with
     /// keep_dirty; ordinary clean finalization remains forbidden. This low-level

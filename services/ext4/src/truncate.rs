@@ -200,7 +200,7 @@ impl<D:BlockDevice> Truncate<D> {
                     let mut merged=[0u8;1024];status(unsafe{aluminos_ext4_recovery_update(dirty.as_ptr().cast(),(&(*pages).bytes)[1024..2048].as_ptr().cast(),self.capacity,merged.as_mut_ptr().cast())})?;
                     self.blocks[0].bytes[1024..2048].copy_from_slice(&merged);self.stage=10;return Ok(None)
                 }
-                if let Some((journal,orphan))=&self.journal{
+                if let Some((journal,orphan))=self.journal.as_ref().filter(|_|self.namespace.is_none()){
                     let mut dirty=[0u8;1024];status(unsafe{aluminos_ext4_recovery_update(journal.superblock.as_ptr().cast(),(&(*pages).bytes)[1024..2048].as_ptr().cast(),self.capacity,dirty.as_mut_ptr().cast())})?;
                     let shrink=if *orphan{aluminos_ext4_orphan_shrink}else{aluminos_ext4_inode_shrink};
                     let superblock=if *orphan{dirty.as_ptr()}else{self.blocks[0].bytes[1024..2048].as_ptr()};
@@ -219,7 +219,12 @@ impl<D:BlockDevice> Truncate<D> {
                     if self.blocks[pi].bytes[parent.disk_offset..parent.disk_offset+256]!=parent.raw{return Err(Error::Corrupt)}
                     status(unsafe{aluminos_ext4_namespace_touch((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,parent.number,(&mut (*pages.add(pi)).bytes)[parent.disk_offset..parent.disk_offset+256].as_mut_ptr().cast(),256,self.sec,self.ns,1)})?;
                 }
-                self.open=Some(OpenJournal::start(self.device.take().ok_or(Error::State)?)?);self.stage=8;
+                if let Some((journal,_))=&self.journal{
+                    let mut dirty=[0u8;1024];status(unsafe{aluminos_ext4_recovery_update(journal.superblock.as_ptr().cast(),self.blocks[0].bytes[1024..2048].as_ptr().cast(),self.capacity,dirty.as_mut_ptr().cast())})?;
+                    self.blocks[0].bytes[1024..2048].copy_from_slice(&dirty);
+                    let (journal,_)=self.journal.take().ok_or(Error::State)?;
+                    self.commit=Some(journal.bind(self.device.take().ok_or(Error::State)?).commit(&self.blocks,self.sec,self.ns)?);self.blocks=Vec::new();self.free=Vec::new();self.stage=9;
+                }else{self.open=Some(OpenJournal::start(self.device.take().ok_or(Error::State)?)?);self.stage=8;}
             },
             7=>if let Some(data)=self.read()?{self.stage_block(self.expected/8,&data)?;self.stage=6;},
             8=>if let Some(writer)=self.open.as_mut().ok_or(Error::State)?.poll()?{self.commit=Some(writer.commit(&self.blocks,self.sec,self.ns)?);self.open=None;self.blocks=Vec::new();self.free=Vec::new();self.stage=9;},

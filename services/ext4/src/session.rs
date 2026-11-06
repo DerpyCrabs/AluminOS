@@ -30,13 +30,13 @@ enum State<D:BlockDevice> {
     Reading(ReadHandle<D>,usize),Lookup(InspectDirectory<D>,Vec<u8>,usize,bool),PathFile(InspectFile<D>,bool),Failed,
 }
 pub enum SessionEvent {Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
-pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphan:Option<(u32,u64,u32)>}
+pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
 /// checkpoint barriers and checksum-validated inode refresh. Retained unlink
 /// keeps the volume dirty until the last descriptor closes. While an orphan
 /// is live, reads, opens, in-place writes, bounded append/shrink, sync and close
-/// remain available, as do rename and hardlink; further unlink remains Unsupported.
+/// remain available, as do rename, hardlink and unlink of other files.
 /// This conservative write policy is synchronous, not a writeback cache.
 pub struct WriteSession<D:BlockDevice> {session:ReadSession<D>}
 impl<D:BlockDevice> core::ops::Deref for WriteSession<D> {
@@ -61,7 +61,7 @@ impl<D:BlockDevice> WriteSession<D> {
         let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
         s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});
         let op=resume(device,ranges,file).truncate(size,seconds,ns)?;
-        let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphan.is_some_and(|(n,_,_)|n==number))}else{op};
+        let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
         s.state=State::Truncating(op,number,size,id);Ok(())
     }
     pub fn overwrite_at(&mut self,id:FileId,offset:u64,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
@@ -83,7 +83,6 @@ impl<D:BlockDevice> WriteSession<D> {
     }
     fn namespace_change(&mut self,directory:FileId,old:&str,destination:FileId,new:&str,seconds:u64,ns:u32,kind:Kind)->Result<(),Error> {
         let s=&mut self.session;
-        if s.journal.is_some()&&kind==Kind::Unlink{return Err(Error::Unsupported)}
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
         if s.kind(destination)?!=FileKind::Directory||s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported);}
         super::namespace::validate_name(old.as_bytes())?;super::namespace::validate_name(new.as_bytes())?;
@@ -92,6 +91,7 @@ impl<D:BlockDevice> WriteSession<D> {
         let dest=s.files[s.index(destination)?].file.as_ref().ok_or(Error::State)?.inode.number;let parents=[number,dest];
         let mut open_inodes=Vec::new();
         if kind==Kind::Unlink {
+            s.orphans.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
             open_inodes.try_reserve_exact(s.files.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
             for entry in &s.files{open_inodes.push(entry.file.as_ref().ok_or(Error::State)?.inode.number);}
         }
@@ -99,7 +99,7 @@ impl<D:BlockDevice> WriteSession<D> {
         s.state=match kind {
             Kind::Link=>State::Linking(if let Some(journal)=s.journal.take(){crate::Link::owned(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns,journal)?}else{crate::Link::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?},parents,destination),
             Kind::Rename=>State::Renaming(if let Some(journal)=s.journal.take(){crate::Rename::owned(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns,journal)?}else{crate::Rename::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?},parents,directory),
-            Kind::Unlink=>State::Unlinking(crate::Unlink::admitted(device,ranges,number,old.as_bytes(),seconds,ns,open_inodes)?,number,directory),
+            Kind::Unlink=>State::Unlinking(if let Some(journal)=s.journal.take(){crate::Unlink::owned(device,ranges,number,old.as_bytes(),seconds,ns,open_inodes,journal)?}else{crate::Unlink::admitted(device,ranges,number,old.as_bytes(),seconds,ns,open_inodes)?},number,directory),
         };Ok(())
     }
     /// All current writes are synchronous. Still submit a real device barrier;
@@ -127,11 +127,11 @@ impl<D:BlockDevice> WriteSession<D> {
         let handle=resume(device,ranges,file);
         s.state=if let Some(offset)=offset {
             let op=handle.overwrite_at(offset,input,seconds,ns)?;
-            let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphan.is_some_and(|(n,_,_)|n==number))}else{op};
+            let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
             State::Overwriting(op,number,input.len(),id)}
             else {
                 let op=handle.append(input,seconds,ns)?;
-                let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphan.is_some_and(|(n,_,_)|n==number))}else{op};
+                let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
                 State::Appending(op,number,input.len(),id)};
         Ok(())
     }
@@ -179,7 +179,7 @@ impl<D:BlockDevice> ReadSession<D> {
     }
     fn empty(device:D,ranges:ReservedRanges)->Result<Self,Error> {
         let identity=NEXT_SESSION.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|Error::State)?;
-        Ok(Self{state:State::Idle(device,ranges),files:Vec::new(),identity,next:1,journal:None,orphan:None})
+        Ok(Self{state:State::Idle(device,ranges),files:Vec::new(),identity,next:1,journal:None,orphans:Vec::new()})
     }
     /// Return the device only when every handle is closed and no I/O is owned.
     /// On rejection the caller gets the intact session back.
@@ -207,7 +207,7 @@ impl<D:BlockDevice> ReadSession<D> {
     /// Internal inode opening: caller resolves namespace/permissions separately.
     /// Allocation, checksum and file type are verified before publishing an ID.
     pub fn open_inode(&mut self,number:u32)->Result<(),Error> {
-        if self.orphan.is_some_and(|(n,_,_)|n==number){return Err(Error::NotFound)}
+        if self.orphans.iter().any(|&(n,_,_)|n==number){return Err(Error::NotFound)}
         let State::Idle(_,ranges)=&self.state else {return Err(Error::State);};
         if number==0{return Err(Error::NotFound);}
         if number==ranges.journal{return Err(Error::Unsupported);}
@@ -253,12 +253,12 @@ impl<D:BlockDevice> ReadSession<D> {
     pub fn close(&mut self,id:FileId)->Result<(),Error> {
         if !matches!(self.state,State::Idle(..)){return Err(Error::State);}
         let index=self.index(id)?;
-        if let Some((number,seconds,ns))=self.orphan {
+        if let Some(&(number,seconds,ns))=self.orphans.iter().find(|&&(n,_,_)|self.files[index].file.as_ref().is_some_and(|p|p.inode.number==n)) {
             if self.files[index].file.as_ref().is_some_and(|p|p.inode.number==number)&&
                !self.files.iter().enumerate().any(|(i,e)|i!=index&&e.file.as_ref().is_some_and(|p|p.inode.number==number)) {
                 let State::Idle(device,_)=core::mem::replace(&mut self.state,State::Failed) else{unreachable!()};
                 let owner=self.journal.take().ok_or(Error::State)?.bind(device);
-                self.state=State::Reclaiming(crate::ReclaimOrphan::start(owner,64,seconds,ns)?,id);return Ok(())
+                self.state=State::Reclaiming(crate::ReclaimOrphan::selected(owner,number,64,seconds,ns)?,id);return Ok(())
             }
         }
         self.files.swap_remove(index);Ok(())
@@ -267,13 +267,21 @@ impl<D:BlockDevice> ReadSession<D> {
         match core::mem::replace(&mut self.state,State::Failed) {
             State::Reclaiming(mut op,id)=>match op.poll()?{
                 None=>{self.state=State::Reclaiming(op,id);Ok(None)},
-                Some(done)=>{self.orphan=None;self.state=State::Checkpoint(done.checkpoint()?,RefreshSet{numbers:[0;3],next:0,event:SessionEvent::Closed(id)});Ok(None)},
+                Some(done)=>{
+                    let number=self.files[self.index(id)?].file.as_ref().ok_or(Error::State)?.inode.number;
+                    self.orphans.retain(|&(n,_,_)|n!=number);
+                    self.state=State::Checkpoint(done.checkpoint()?,RefreshSet{numbers:[op.predecessor(),0,0],next:0,event:SessionEvent::Closed(id)});Ok(None)
+                },
             },
             State::DirtyFinishing(mut op,refresh)=>match op.poll()?{
                 None=>{self.state=State::DirtyFinishing(op,refresh);Ok(None)},
                 Some(done)=>{
                     let ranges=done.image.ranges.try_copy()?;let (device,journal)=done.image.lease();
-                    let orphan=self.orphan.is_some_and(|(n,_,_)|n==refresh.numbers[0]);
+                    if refresh.numbers[0]==0{
+                        let SessionEvent::Closed(id)=refresh.event else{return Err(Error::State)};
+                        let index=self.index(id)?;self.files.swap_remove(index);self.journal=Some(journal);self.state=State::Idle(device,ranges);return Ok(Some(SessionEvent::Closed(id)))
+                    }
+                    let orphan=self.orphans.iter().any(|&(n,_,_)|n==refresh.numbers[0]);
                     let reader=ReadInode::start_owned(device,refresh.numbers[0],&journal.superblock,orphan)?;
                     self.journal=Some(journal);self.state=State::Refresh(reader,ranges,refresh);Ok(None)
                 },
@@ -307,11 +315,11 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Unlinking(mut op,parent,directory)=>match op.poll() {
                 Ok(None)=>{self.state=State::Unlinking(op,parent,directory);Ok(None)},
                 Ok(Some(done))=>{
-                    self.orphan=op.retained();
+                    if let Some(orphan)=op.retained(){self.orphans.push(orphan);}
                     let refresh=RefreshSet{numbers:[parent,op.target()?,0],next:0,event:SessionEvent::Unlinked{directory}};
                     self.state=State::Checkpoint(done.checkpoint()?,refresh);Ok(None)
                 },
-                Err(error)=>{if let Ok((device,ranges))=op.into_unmodified(){self.state=State::Idle(device,ranges);}Err(error)},
+                Err(error)=>{let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}Err(error)},
             },
             State::Linking(mut op,parents,directory)=>match op.poll() {
                 Ok(None)=>{self.state=State::Linking(op,parents,directory);Ok(None)},
@@ -332,7 +340,7 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Checkpoint(mut op,refresh)=>match op.poll()? {
                 None=>{self.state=State::Checkpoint(op,refresh);Ok(None)},
                 Some(done)=>{
-                    self.state=if self.orphan.is_some(){State::DirtyFinishing(done.keep_dirty()?,refresh)}else{State::Finishing(done.finish()?,refresh)};Ok(None)
+                    self.state=if !self.orphans.is_empty(){State::DirtyFinishing(done.keep_dirty()?,refresh)}else{State::Finishing(done.finish()?,refresh)};Ok(None)
                 },
             },
             State::Finishing(mut op,refresh)=>match op.poll()? {
@@ -356,10 +364,10 @@ impl<D:BlockDevice> ReadSession<D> {
                     refresh.next+=1;let device=op.into_device();
                     if refresh.next<refresh.numbers.len()&&refresh.numbers[refresh.next]!=0 {
                         let number=refresh.numbers[refresh.next];let reader=if let Some(journal)=&self.journal{
-                            ReadInode::start_owned(device,number,&journal.superblock,self.orphan.is_some_and(|(n,_,_)|n==number))?
+                            ReadInode::start_owned(device,number,&journal.superblock,self.orphans.iter().any(|&(n,_,_)|n==number))?
                         }else{ReadInode::start(device,number)?};
                         self.state=State::Refresh(reader,ranges,refresh);Ok(None)
-                    }else{self.state=State::Idle(device,ranges);Ok(Some(refresh.event))}
+                    }else{if let SessionEvent::Closed(id)=refresh.event{let index=self.index(id)?;self.files.swap_remove(index);}self.state=State::Idle(device,ranges);Ok(Some(refresh.event))}
                 },
             },
             State::Lookup(mut lookup,path,next,directory)=>match lookup.poll() {

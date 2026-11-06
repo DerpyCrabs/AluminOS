@@ -108,12 +108,13 @@ enum ReclaimState<D:BlockDevice>{
 /// This recovery operation requires an exclusive device, with no live file
 /// handles. It returns durable commit authority; checkpoint/finalization remain
 /// explicit. An over-limit tree or chain is rejected without partial cleanup.
-pub struct ReclaimOrphan<D:BlockDevice>{state:ReclaimState<D>,target:Option<u32>,seconds:u64,ns:u32}
+pub struct ReclaimOrphan<D:BlockDevice>{state:ReclaimState<D>,target:Option<u32>,previous:u32,seconds:u64,ns:u32}
 impl<D:BlockDevice> ReclaimOrphan<D>{
     pub fn start(owner:crate::DirtyCheckpoint<D>,limit:usize,seconds:u64,ns:u32)->Result<Self,Error>{
         if seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported)}
-        Ok(Self{state:ReclaimState::Inspect(InspectOrphans::start(CheckpointDevice(owner),limit)?),target:None,seconds,ns})
+        Ok(Self{state:ReclaimState::Inspect(InspectOrphans::start(CheckpointDevice(owner),limit)?),target:None,previous:0,seconds,ns})
     }
+    pub(crate) fn predecessor(&self)->u32{self.previous}
     /// Reclaim one selected member after validating the complete chain. The
     /// caller must hold exclusive ownership and have no live handles for this
     /// inode; surviving predecessors must be refreshed after checkpoint.
@@ -129,7 +130,7 @@ impl<D:BlockDevice> ReclaimOrphan<D>{
                     if chain.superblock!=chain.device.0.superblock(){return Err(Error::Corrupt)}
                     if chain.inodes.is_empty(){return Err(Error::Unsupported)}
                     let index=if let Some(number)=self.target{chain.inodes.iter().position(|i|i.number==number).ok_or(Error::NotFound)?}else{0};
-                    let predecessor=index.checked_sub(1).map(|i|chain.inodes[i].clone());
+                    let predecessor=index.checked_sub(1).map(|i|chain.inodes[i].clone());self.previous=predecessor.as_ref().map_or(0,|i|i.number);
                     let head=chain.inodes.remove(index);let ranges=chain.device.0.image.ranges.try_copy()?;
                     self.state=ReclaimState::Prepare(crate::Truncate::orphan(chain.device,head,ranges,predecessor,self.seconds,self.ns)?);Ok(None)
                 },
