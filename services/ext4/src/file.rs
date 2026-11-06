@@ -234,7 +234,20 @@ unsafe extern "C" {
 pub struct JournalImage<D:BlockDevice> {
     pub(crate) device:D,pub(crate) superblock:Vec<u8>,pub(crate) ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,pub(crate) bytes:Vec<u8>,pub(crate) parameters:[u64;7],inode_blocks:u32,pub(crate) journal_reserved:Vec<(u64,u64)>,
 }
+// A session temporarily lends its sole device to a read operation while
+// retaining authenticated journal state. Neither half is publicly constructible.
+pub(crate) struct JournalLease {
+    pub(crate) superblock:Vec<u8>,ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,bytes:Vec<u8>,parameters:[u64;7],inode_blocks:u32,journal_reserved:Vec<(u64,u64)>,
+}
+impl JournalLease {
+    pub(crate) fn bind<D:BlockDevice>(self,device:D)->crate::DirtyCheckpoint<D>{
+        crate::DirtyCheckpoint{image:JournalImage{device,superblock:self.superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved}}
+    }
+}
 impl<D:BlockDevice> JournalImage<D> {
+    pub(crate) fn lease(self)->(D,JournalLease){
+        (self.device,JournalLease{superblock:self.superblock,ranges:self.ranges,map:self.map,bytes:self.bytes,parameters:self.parameters,inode_blocks:self.inode_blocks,journal_reserved:self.journal_reserved})
+    }
     pub fn bytes(&self)->&[u8] {&self.bytes}
     /// filesystem blocks, journal blocks, first, start, sequence, features, seed.
     pub fn parameters(&self)->[u64;7] {self.parameters}

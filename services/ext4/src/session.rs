@@ -20,6 +20,7 @@ impl RefreshSet {
 }
 enum State<D:BlockDevice> {
     Sync(D,ReservedRanges,FileId,bool),
+    Reclaiming(crate::ReclaimOrphan<D>,FileId),DirtyFinishing(crate::FinishCheckpoint<D>,RefreshSet),
     Idle(D,ReservedRanges),Opening(ReadInode<D>,ReservedRanges),
     Truncating(crate::Truncate<D>,u32,u64,FileId),
     Appending(crate::Append<D>,u32,usize,FileId),Overwriting(crate::Overwrite<D>,u32,usize,FileId),
@@ -28,12 +29,15 @@ enum State<D:BlockDevice> {
     Refresh(ReadInode<D>,ReservedRanges,RefreshSet),
     Reading(ReadHandle<D>,usize),Lookup(InspectDirectory<D>,Vec<u8>,usize,bool),PathFile(InspectFile<D>,bool),Failed,
 }
-pub enum SessionEvent {Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
-pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64}
+pub enum SessionEvent {Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
+pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphan:Option<(u32,u64,u32)>}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
-/// checkpoint, clean-journal barriers and checksum-validated inode refresh.
-/// This conservative first write policy is synchronous, not a writeback cache.
+/// checkpoint barriers and checksum-validated inode refresh. Retained unlink
+/// keeps the volume dirty until the last descriptor closes. While an orphan
+/// is live, this stage supports existing-handle reads/sync/close; further opens
+/// and mutations return Unsupported before changing ownership.
+/// This conservative write policy is synchronous, not a writeback cache.
 pub struct WriteSession<D:BlockDevice> {session:ReadSession<D>}
 impl<D:BlockDevice> core::ops::Deref for WriteSession<D> {
     type Target=ReadSession<D>;
@@ -49,6 +53,7 @@ impl<D:BlockDevice> WriteSession<D> {
     }
     pub fn truncate(&mut self,id:FileId,size:u64,seconds:u64,ns:u32)->Result<(),Error> {
         let s=&mut self.session;
+        if s.journal.is_some(){return Err(Error::Unsupported)}
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
         if s.kind(id)?!=FileKind::Regular||size>s.len(id)?||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
         let index=s.index(id)?;let file=s.files[index].file.as_ref().ok_or(Error::State)?;
@@ -77,6 +82,7 @@ impl<D:BlockDevice> WriteSession<D> {
     }
     fn namespace_change(&mut self,directory:FileId,old:&str,destination:FileId,new:&str,seconds:u64,ns:u32,kind:Kind)->Result<(),Error> {
         let s=&mut self.session;
+        if s.journal.is_some(){return Err(Error::Unsupported)}
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
         if s.kind(destination)?!=FileKind::Directory||s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported);}
         super::namespace::validate_name(old.as_bytes())?;super::namespace::validate_name(new.as_bytes())?;
@@ -109,6 +115,7 @@ impl<D:BlockDevice> WriteSession<D> {
     pub fn fdatasync(&mut self,id:FileId)->Result<(),Error> {self.fsync(id)}
     fn mutate(&mut self,id:FileId,offset:Option<u64>,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         let s=&mut self.session;
+        if s.journal.is_some(){return Err(Error::Unsupported)}
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
         let index=s.index(id)?;
         if s.kind(id)?!=FileKind::Regular{return Err(Error::Unsupported);}
@@ -166,12 +173,12 @@ impl<D:BlockDevice> ReadSession<D> {
     }
     fn empty(device:D,ranges:ReservedRanges)->Result<Self,Error> {
         let identity=NEXT_SESSION.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|Error::State)?;
-        Ok(Self{state:State::Idle(device,ranges),files:Vec::new(),identity,next:1})
+        Ok(Self{state:State::Idle(device,ranges),files:Vec::new(),identity,next:1,journal:None,orphan:None})
     }
     /// Return the device only when every handle is closed and no I/O is owned.
     /// On rejection the caller gets the intact session back.
     pub fn release(self)->Result<D,Self> {
-        if !self.files.is_empty()||!matches!(self.state,State::Idle(..)){return Err(self);}
+        if self.journal.is_some()||!self.files.is_empty()||!matches!(self.state,State::Idle(..)){return Err(self);}
         let State::Idle(device,_)=self.state else {unreachable!()};Ok(device)
     }
     fn index(&self,id:FileId)->Result<usize,Error> {
@@ -194,6 +201,7 @@ impl<D:BlockDevice> ReadSession<D> {
     /// Internal inode opening: caller resolves namespace/permissions separately.
     /// Allocation, checksum and file type are verified before publishing an ID.
     pub fn open_inode(&mut self,number:u32)->Result<(),Error> {
+        if self.journal.is_some(){return Err(Error::Unsupported)}
         let State::Idle(_,ranges)=&self.state else {return Err(Error::State);};
         if number==0{return Err(Error::NotFound);}
         if number==ranges.journal{return Err(Error::Unsupported);}
@@ -207,6 +215,7 @@ impl<D:BlockDevice> ReadSession<D> {
     /// Raw directory blocks are not exposed through the regular-file read API.
     pub fn open_directory(&mut self,path:&str)->Result<(),Error> {self.open_path_kind(path,true)}
     fn open_path_kind(&mut self,path:&str,directory:bool)->Result<(),Error> {
+        if self.journal.is_some(){return Err(Error::Unsupported)}
         if !matches!(self.state,State::Idle(..)){return Err(Error::State);}
         let root=directory&&path=="/";
         let path=if root{Vec::new()}else{crate::path::prepare(path)?};
@@ -232,12 +241,37 @@ impl<D:BlockDevice> ReadSession<D> {
         }
         self.state=State::Reading(handle,index);Ok(())
     }
+    /// Ordinary closes complete immediately. Closing the final orphan alias
+    /// starts journaled reclamation; poll until Closed before releasing the
+    /// session. Errors poison the owner and never publish clean completion.
     pub fn close(&mut self,id:FileId)->Result<(),Error> {
         if !matches!(self.state,State::Idle(..)){return Err(Error::State);}
-        let index=self.index(id)?;self.files.swap_remove(index);Ok(())
+        let index=self.index(id)?;
+        if let Some((number,seconds,ns))=self.orphan {
+            if self.files[index].file.as_ref().is_some_and(|p|p.inode.number==number)&&
+               !self.files.iter().enumerate().any(|(i,e)|i!=index&&e.file.as_ref().is_some_and(|p|p.inode.number==number)) {
+                let State::Idle(device,_)=core::mem::replace(&mut self.state,State::Failed) else{unreachable!()};
+                let owner=self.journal.take().ok_or(Error::State)?.bind(device);
+                self.state=State::Reclaiming(crate::ReclaimOrphan::start(owner,64,seconds,ns)?,id);return Ok(())
+            }
+        }
+        self.files.swap_remove(index);Ok(())
     }
     pub fn poll(&mut self)->Result<Option<SessionEvent>,Error> {
         match core::mem::replace(&mut self.state,State::Failed) {
+            State::Reclaiming(mut op,id)=>match op.poll()?{
+                None=>{self.state=State::Reclaiming(op,id);Ok(None)},
+                Some(done)=>{self.orphan=None;self.state=State::Checkpoint(done.checkpoint()?,RefreshSet{numbers:[0;3],next:0,event:SessionEvent::Closed(id)});Ok(None)},
+            },
+            State::DirtyFinishing(mut op,refresh)=>match op.poll()?{
+                None=>{self.state=State::DirtyFinishing(op,refresh);Ok(None)},
+                Some(done)=>{
+                    let ranges=done.image.ranges.try_copy()?;let (device,journal)=done.image.lease();
+                    let orphan=self.orphan.is_some_and(|(n,_,_)|n==refresh.numbers[0]);
+                    let reader=ReadInode::start_owned(device,refresh.numbers[0],&journal.superblock,orphan)?;
+                    self.journal=Some(journal);self.state=State::Refresh(reader,ranges,refresh);Ok(None)
+                },
+            },
             State::Sync(mut device,ranges,id,submitted)=>{
                 if !submitted {
                     device.try_flush().map_err(Error::Io)?;self.state=State::Sync(device,ranges,id,true);Ok(None)
@@ -267,6 +301,7 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Unlinking(mut op,parent,directory)=>match op.poll() {
                 Ok(None)=>{self.state=State::Unlinking(op,parent,directory);Ok(None)},
                 Ok(Some(done))=>{
+                    self.orphan=op.retained();
                     let refresh=RefreshSet{numbers:[parent,op.target()?,0],next:0,event:SessionEvent::Unlinked{directory}};
                     self.state=State::Checkpoint(done.checkpoint()?,refresh);Ok(None)
                 },
@@ -290,11 +325,15 @@ impl<D:BlockDevice> ReadSession<D> {
             },
             State::Checkpoint(mut op,refresh)=>match op.poll()? {
                 None=>{self.state=State::Checkpoint(op,refresh);Ok(None)},
-                Some(done)=>{self.state=State::Finishing(done.finish()?,refresh);Ok(None)},
+                Some(done)=>{
+                    self.state=if self.orphan.is_some(){State::DirtyFinishing(done.keep_dirty()?,refresh)}else{State::Finishing(done.finish()?,refresh)};Ok(None)
+                },
             },
             State::Finishing(mut op,refresh)=>match op.poll()? {
                 None=>{self.state=State::Finishing(op,refresh);Ok(None)},
-                Some(done)=>{let (device,ranges)=done.into_admitted();self.state=State::Refresh(ReadInode::start(device,refresh.numbers[0])?,ranges,refresh);Ok(None)},
+                Some(done)=>{let (device,ranges)=done.into_admitted();
+                    if let SessionEvent::Closed(id)=refresh.event {let index=self.index(id)?;self.files.swap_remove(index);self.state=State::Idle(device,ranges);return Ok(Some(SessionEvent::Closed(id)))}
+                    self.state=State::Refresh(ReadInode::start(device,refresh.numbers[0])?,ranges,refresh);Ok(None)},
             },
             State::Refresh(mut op,ranges,mut refresh)=>match op.poll()? {
                 None=>{self.state=State::Refresh(op,ranges,refresh);Ok(None)},
@@ -310,7 +349,10 @@ impl<D:BlockDevice> ReadSession<D> {
                     }
                     refresh.next+=1;let device=op.into_device();
                     if refresh.next<refresh.numbers.len()&&refresh.numbers[refresh.next]!=0 {
-                        self.state=State::Refresh(ReadInode::start(device,refresh.numbers[refresh.next])?,ranges,refresh);Ok(None)
+                        let number=refresh.numbers[refresh.next];let reader=if let Some(journal)=&self.journal{
+                            ReadInode::start_owned(device,number,&journal.superblock,self.orphan.is_some_and(|(n,_,_)|n==number))?
+                        }else{ReadInode::start(device,number)?};
+                        self.state=State::Refresh(reader,ranges,refresh);Ok(None)
                     }else{self.state=State::Idle(device,ranges);Ok(Some(refresh.event))}
                 },
             },

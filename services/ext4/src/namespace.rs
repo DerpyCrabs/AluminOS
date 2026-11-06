@@ -103,9 +103,11 @@ impl<D:BlockDevice> Change<D> {
                 if let Some(target)=open.poll()? {
                     if target.mode&0xf000!=0x8000{self.state=State::Rejected(open.into_device());return Err(Error::Unsupported);}
                     let last=self.kind==Kind::Unlink&&u16::from_le_bytes(target.raw[26..28].try_into().unwrap())==1;
+                    if last&&self.open_inodes.contains(&target.number){self.retain=Some(target.number);}
                     if self.retain.is_some_and(|number|number!=target.number||!last){self.state=State::Rejected(open.into_device());return Err(Error::Unsupported)}
                     self.orphaned=last&&self.retain==Some(target.number);
-                    if last&&(self.open_inodes.contains(&target.number)||self.seconds==0||target.raw[104..108]!=[0;4]||target.raw[118..120]!=[0;2]){self.state=State::Rejected(open.into_device());return Err(Error::Unsupported);}
+                    if self.orphaned&&self.seconds<=u64::from(self.inodes){self.state=State::Rejected(open.into_device());return Err(Error::Unsupported)}
+                    if last&&(self.seconds==0||target.raw[104..108]!=[0;4]||target.raw[118..120]!=[0;2]){self.state=State::Rejected(open.into_device());return Err(Error::Unsupported);}
                     self.reclaimed=last&&!self.orphaned;
                     let source=self.source.ok_or(Error::State)?.0;
                     let apply=|page:&mut JournalBlock,parent:&Inode,name:&[u8],insert:i32|unsafe{
@@ -214,8 +216,8 @@ impl<D:BlockDevice> Link<D> {
 }
 
 /// Journaled removal of a regular-file name, reclaiming the last-linked inode
-/// in the same transaction when no open handles remain. Open last-link removal
-/// still requires the orphan recovery path and is rejected before writes.
+/// in the same transaction when no open handles remain. A retained last link
+/// instead publishes an orphan; its owner must keep the volume dirty.
 pub struct Unlink<D:BlockDevice>{change:Change<D>}
 impl<D:BlockDevice> Unlink<D> {
     /// Unlink a known last-linked inode while retaining its data in the orphan
@@ -229,6 +231,7 @@ impl<D:BlockDevice> Unlink<D> {
     pub fn start(device:D,directory:u32,name:&[u8],seconds:u64,ns:u32)->Result<Self,Error>{let mut change=Change::between(device,directory,name,directory,name,seconds,ns)?;change.kind=Kind::Unlink;Ok(Self{change})}
     pub(crate) fn admitted(device:D,ranges:ReservedRanges,directory:u32,name:&[u8],seconds:u64,ns:u32,open_inodes:Vec<u32>)->Result<Self,Error>{let mut change=Change::admitted(device,ranges,[directory,directory],name,name,seconds,ns)?;change.kind=Kind::Unlink;change.open_inodes=open_inodes;Ok(Self{change})}
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error>{self.change.poll()}
+    pub(crate) fn retained(&self)->Option<(u32,u64,u32)>{if self.change.orphaned{self.change.retain.map(|n|(n,self.change.seconds,self.change.ns))}else{None}}
     pub(crate) fn target(&self)->Result<u32,Error>{if self.change.reclaimed{Ok(0)}else{self.change.target()}}
     pub(crate) fn into_unmodified(self)->Result<(D,ReservedRanges),Error>{self.change.into_unmodified()}
 }
