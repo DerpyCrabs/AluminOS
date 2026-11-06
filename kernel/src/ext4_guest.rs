@@ -1,13 +1,22 @@
 //! Qualification only: disposable fixture, real native DMA and Linux metadata code.
 use aluminos_block::BlockDevice;
-use aluminos_ext4::{FileEvent, InspectFile};
+use aluminos_ext4::{FileEvent, InspectDirectory};
 use core::fmt::Write;
 pub fn run(d: aluminos_virtio::block::Driver<crate::virtio_device::Backend>, out: &mut impl Write) -> Result<(), &'static str> {
     if d.geometry().sectors != 128*1024*1024/512 || !d.geometry().read_only {
         return Err("ext4 fixture geometry");
     }
-    // Inode 12 is checked by the fixture producer, not a production lookup API.
-    let mut reader=InspectFile::start(d,12).map_err(|_|"ext4 start")?;
+    let mut lookup=InspectDirectory::start(d,2,b"extent-probe").map_err(|_|"ext4 lookup start")?;
+    let mut found=None;
+    for _ in 0..2_000_000 {
+        match lookup.poll().map_err(|_|"ext4 lookup")? {
+            None=>core::hint::spin_loop(),
+            Some(number)=>{found=Some(number);break;},
+        }
+    }
+    if found!=Some(12) {return Err("ext4 lookup result/timeout");}
+    writeln!(out,"AluminOS: EXT4 lookup name=extent-probe inode=12 verified=true").map_err(|_|"console")?;
+    let mut reader=lookup.open_file().map_err(|_|"ext4 open")?;
     let mut offset=0u64;
     let mut chunks=0;
     for _ in 0..2_000_000 {

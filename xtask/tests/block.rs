@@ -246,7 +246,7 @@ fn ext4_profile_and_evidence_are_distinct_from_raw_block() {
         assert!(contract.contains("fresh-owned-ext4-134217728-bytes"));
         assert!(!contract.contains("fresh-owned-raw-65536-bytes"));
     }
-    let good="AluminOS: EXT4 read inode=12 bytes=69632 chunks=17 holes=8 content=verified\nAluminOS: EXT4 PASS\nAluminOS: TEST PASS\n";
+    let good="AluminOS: EXT4 lookup name=extent-probe inode=12 verified=true\nAluminOS: EXT4 read inode=12 bytes=69632 chunks=17 holes=8 content=verified\nAluminOS: EXT4 PASS\nAluminOS: TEST PASS\n";
     block::classify_ext4(good).unwrap();
     for bad in [good.replace("69632","69631"),good.replace("holes=8","holes=7"),good.replace("AluminOS: EXT4 PASS\n",""),format!("{good}AluminOS: BLOCK FAIL corrupt\n"),format!("{good}{good}")] {
         assert!(block::classify_ext4(&bad).is_err());

@@ -229,3 +229,36 @@ fn directory_lookup_uses_verified_inode_and_blocks_and_is_terminal() {
     assert!(matches!(InspectDirectory::start(disk,2,b"a/b"),Err(Error::Unsupported)));
     assert!(trace.borrow().requests.is_empty());
 }
+
+#[test]
+fn directory_match_opens_on_same_device_without_repeating_volume_admission() {
+    use aluminos_ext4::{InspectDirectory,FileEvent};
+    let (disk,trace)=setup(0);
+    let mut lookup=InspectDirectory::start(disk,2,b"extent-probe").unwrap();
+    let mut matched=false;
+    for _ in 0..100 {
+        if let Some(number)=lookup.poll().unwrap(){assert_eq!(number,12);matched=true;break;}
+    }
+    assert!(matched);
+    let mut file=lookup.open_file().unwrap();
+    let mut content=Vec::new();let mut ended=false;
+    for _ in 0..200 {
+        let before=trace.borrow().polls;
+        let event=file.poll().unwrap();assert!(trace.borrow().polls<=before+1);
+        match event {
+            Some(FileEvent::Chunk{offset,bytes})=>{assert_eq!(offset,content.len() as u64);content.extend(bytes);},
+            Some(FileEvent::End)=>{ended=true;break;},None=>{},
+        }
+    }
+    assert!(ended);assert_eq!(content.len(),17*4096);
+    for (i,&byte) in content.iter().enumerate(){let block=i/4096;assert_eq!(byte,if block%2==0 {65+block as u8} else {0});}
+    assert_eq!(trace.borrow().requests.len(),26);
+    assert!(matches!(file.poll(),Err(Error::State)));
+    let (disk,_)=setup(0);
+    let lookup=InspectDirectory::start(disk,2,b"extent-probe").unwrap();
+    assert!(matches!(lookup.open_file(),Err(Error::State)));
+    let (disk,_)=setup(12);
+    let mut lookup=InspectDirectory::start(disk,2,b"extent-probe").unwrap();
+    for _ in 0..100 {if lookup.poll().is_err(){break;}}
+    assert!(matches!(lookup.open_file(),Err(Error::State)));
+}

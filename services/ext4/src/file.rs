@@ -14,7 +14,7 @@ extern "C" fn valid(owner:*mut c_void,block:u64,count:u32)->c_int {
 }
 #[derive(Debug)]
 pub enum FileEvent { Chunk {offset:u64,bytes:Vec<u8>}, End }
-enum State<D:BlockDevice> { Layout(InspectLayout<D>), Inode(ReadInode<D>,ReservedRanges,bool), Reading(Reading<D>), Header(D,ReservedRanges,u64,u32), Terminal }
+enum State<D:BlockDevice> { Layout(InspectLayout<D>), Inode(ReadInode<D>,ReservedRanges,bool), Reading(Reading<D>), Header(D,ReservedRanges,u64,u32), Finished(D,ReservedRanges), Terminal }
 /// Read-only qualification path for connecting Linux algorithms to native I/O.
 /// This is NOT a mounted filesystem or a public NativeServices file capability:
 /// journal format/recovery and directory resolution are still separate gates.
@@ -30,6 +30,13 @@ impl<D:BlockDevice> InspectFile<D> {
         let (seed,flags)=self.context.ok_or(Error::State)?;
         let count=u32::from_le_bytes(self.superblock.get(..4).ok_or(Error::State)?.try_into().unwrap());
         Ok((seed,flags,count))
+    }
+    /// Continue only after the previous operation consumed every completion.
+    /// Keep admitted journal/system ranges tied to the same exclusive device.
+    pub(crate) fn next_file(self,number:u32)->Result<Self,Error> {
+        let State::Finished(device,ranges)=self.state else {return Err(Error::State);};
+        if number==ranges.journal {return Err(Error::Unsupported);}
+        Ok(Self{state:State::Inode(ReadInode::start(device,number)?,ranges,false),number,superblock:self.superblock,directory:false,context:None})
     }
     pub fn poll(&mut self)->Result<Option<FileEvent>,Error> {
         let state=core::mem::replace(&mut self.state,State::Terminal);
@@ -69,7 +76,10 @@ impl<D:BlockDevice> InspectFile<D> {
                     self.state=State::Header(reader.device,ranges,physical,(reader.inode.size/4096) as u32);
                     return Ok(None);
                 }
-                if !matches!(result,Some(FileEvent::End)) {self.state=State::Reading(reader);}
+                if matches!(result,Some(FileEvent::End)) {
+                    debug_assert!(reader.pending.is_none());
+                    self.state=State::Finished(reader.device,reader.ranges);
+                } else {self.state=State::Reading(reader);}
                 Ok(result)
             },
             State::Header(mut device,ranges,physical,journal_blocks)=>{
@@ -81,6 +91,7 @@ impl<D:BlockDevice> InspectFile<D> {
                 crate::status(unsafe {aluminos_ext4_journal(self.superblock.as_ptr().cast(),self.superblock.len(),capacity,data.as_ptr().cast(),data.len(),journal_blocks)})?;
                 self.state=State::Inode(ReadInode::start(device,self.number)?,ranges,false);Ok(None)
             }
+            State::Finished(device,ranges)=>{self.state=State::Finished(device,ranges);Err(Error::State)},
             State::Terminal=>Err(Error::State),
         }
     }

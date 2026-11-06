@@ -250,6 +250,6 @@ pub fn classify_fault(serial: &str, kind: &str) -> Result<(), String> {
 
 pub fn classify_ext4(serial: &str) -> Result<(), String> {
     let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ") || line.starts_with("AluminOS: TEST ") || line.starts_with("AluminOS: BLOCK FAIL")).collect();
-    if lines != ["AluminOS: EXT4 read inode=12 bytes=69632 chunks=17 holes=8 content=verified", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 read evidence".into());}
+    if lines != ["AluminOS: EXT4 lookup name=extent-probe inode=12 verified=true", "AluminOS: EXT4 read inode=12 bytes=69632 chunks=17 holes=8 content=verified", "AluminOS: EXT4 PASS", "AluminOS: TEST PASS"] {return Err("missing/conflicting ext4 read evidence".into());}
     Ok(())
 }
