@@ -20,4 +20,7 @@ def prepare(source,work):
     for name in ('static __u32 ext4_inode_csum(', 'static int ext4_inode_csum_verify('):
         start=inode.index(name); end=inode.index('\n}\n',start)+3
         funcs+=inode[start:end]+'\n'
+    bitmap=(source/'fs/ext4/bitmap.c').read_text()
+    start=bitmap.index('int ext4_inode_bitmap_csum_verify('); end=bitmap.index('\n}\n',start)+3
+    funcs+=bitmap[:bitmap.index('#include')]+bitmap[start:end]+'\n'
     (work/'inode_functions.h').write_text(funcs)

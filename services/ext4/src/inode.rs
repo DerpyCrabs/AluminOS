@@ -1,0 +1,81 @@
+extern crate alloc;
+use alloc::vec::Vec;
+use aluminos_block::{BlockDevice,Completion};
+use core::ffi::{c_int,c_void};
+use crate::{Error,status};
+unsafe extern "C" {
+    fn aluminos_ext4_inode_location(s:*const c_void,len:usize,capacity:u64,number:u32,out:*mut u64)->c_int;
+    fn aluminos_ext4_inode_group(s:*const c_void,len:usize,capacity:u64,number:u32,descriptor:*const c_void,out:*mut u64)->c_int;
+    fn aluminos_ext4_inode_allocated(s:*const c_void,len:usize,capacity:u64,number:u32,descriptor:*const c_void,bitmap:*const c_void,length:usize)->c_int;
+    fn aluminos_ext4_inode_view(s:*const c_void,len:usize,capacity:u64,number:u32,raw:*const c_void,length:usize,out:*mut u64)->c_int;
+}
+/// Verified metadata, not yet a mounted-filesystem capability. Its identity
+/// must be attached to a volume owner before exposing it through NativeServices.
+#[derive(Debug)]
+pub struct Inode { pub number:u32, pub mode:u16, pub size:u64 }
+#[derive(Clone,Copy)]
+enum Phase { Super, Group, Bitmap, Inode, Terminal }
+pub struct ReadInode<D:BlockDevice> {
+    device:D, capacity:u64, number:u32, phase:Phase,
+    expected:(u64,usize), superblock:Vec<u8>, descriptor:[u8;64],
+    group:u32, index:u32, inode_block:u64,
+}
+impl<D:BlockDevice> ReadInode<D> {
+    pub fn start(mut device:D,number:u32)->Result<Self,Error> {
+        if number==0 { return Err(Error::NotFound); }
+        if device.max_transfer_sectors()<8 { return Err(Error::Unsupported); }
+        let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
+        if capacity<2048 { return Err(Error::Corrupt); }
+        device.try_read(2,2).map_err(Error::Io)?;
+        Ok(Self {device,capacity,number,phase:Phase::Super,expected:(2,1024),superblock:Vec::new(),descriptor:[0;64],group:0,index:0,inode_block:0})
+    }
+    fn submit(&mut self,block:u64,phase:Phase)->Result<(),Error> {
+        let sector=block.checked_mul(8).ok_or(Error::Corrupt)?;
+        if sector.checked_add(8).is_none_or(|end| end>self.capacity/512) {return Err(Error::Corrupt);}
+        self.device.try_read(sector,8).map_err(Error::Io)?;
+        self.expected=(sector,4096);self.phase=phase;Ok(())
+    }
+    pub fn poll(&mut self)->Result<Option<Inode>,Error> {
+        if matches!(self.phase,Phase::Terminal) {return Err(Error::State);}
+        let result=self.advance();
+        if result.is_err() || matches!(result,Ok(Some(_))) {self.phase=Phase::Terminal;}
+        result
+    }
+    fn advance(&mut self)->Result<Option<Inode>,Error> {
+        let Some(done)=self.device.poll().map_err(Error::Io)? else {return Ok(None);};
+        let Completion::Read {sector,data}=done else {return Err(Error::Corrupt);};
+        if (sector,data.len())!=self.expected {return Err(Error::Corrupt);}
+        // SAFETY for these calls: all input pointers reference owned buffers
+        // alive throughout the call, descriptor and inode slices have exact
+        // lengths, output arrays are exclusive; C retains no pointers.
+        match self.phase {
+            Phase::Super=>{
+                let mut out=[0;3];
+                status(unsafe {aluminos_ext4_inode_location(data.as_ptr().cast(),data.len(),self.capacity,self.number,out.as_mut_ptr())})?;
+                self.group=u32::try_from(out[0]).map_err(|_|Error::Corrupt)?;
+                self.index=u32::try_from(out[2]).map_err(|_|Error::Corrupt)?;
+                self.superblock=data;
+                self.submit(out[1],Phase::Group)?;
+            }
+            Phase::Group=>{
+                let offset=(self.group as usize%64)*64;
+                self.descriptor.copy_from_slice(&data[offset..offset+64]);
+                let mut out=[0;2];
+                status(unsafe {aluminos_ext4_inode_group(self.superblock.as_ptr().cast(),1024,self.capacity,self.number,self.descriptor.as_ptr().cast(),out.as_mut_ptr())})?;
+                self.inode_block=out[0];self.submit(out[1],Phase::Bitmap)?;
+            }
+            Phase::Bitmap=>{
+                status(unsafe {aluminos_ext4_inode_allocated(self.superblock.as_ptr().cast(),1024,self.capacity,self.number,self.descriptor.as_ptr().cast(),data.as_ptr().cast(),data.len())})?;
+                self.submit(self.inode_block,Phase::Inode)?;
+            }
+            Phase::Inode=>{
+                let offset=(self.index as usize%16)*256;
+                let raw=&data[offset..offset+256];let mut out=[0;2];
+                status(unsafe {aluminos_ext4_inode_view(self.superblock.as_ptr().cast(),1024,self.capacity,self.number,raw.as_ptr().cast(),raw.len(),out.as_mut_ptr())})?;
+                return Ok(Some(Inode {number:self.number,mode:out[0] as u16,size:out[1]}));
+            }
+            Phase::Terminal=>return Err(Error::State),
+        }
+        Ok(None)
+    }
+}

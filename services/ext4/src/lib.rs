@@ -9,7 +9,7 @@ unsafe extern "C" {
     fn aluminos_ext4_probe(bytes: *const c_void, length: usize, device_bytes: u64, blocks: *mut u64) -> c_int;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error { Io(BlockError), Corrupt, Unsupported, State }
+pub enum Error { Io(BlockError), Corrupt, Unsupported, State, NotFound }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Superblock { pub blocks: u64, pub block_bytes: u32 }
 
@@ -46,4 +46,10 @@ impl<D: BlockDevice> Probe<D> {
             _ => Err(Error::Corrupt),
         }
     }
+}
+
+mod inode;
+pub use inode::{Inode, ReadInode};
+fn status(code: c_int) -> Result<(), Error> {
+    match code { 0=>Ok(()), -95=>Err(Error::Unsupported), -2=>Err(Error::NotFound), _=>Err(Error::Corrupt) }
 }

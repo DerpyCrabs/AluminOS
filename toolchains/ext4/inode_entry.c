@@ -50,3 +50,61 @@ int aluminos_ext4_inode(const void *super, size_t slen, uint64_t capacity,
     ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
     return ext4_inode_csum_verify(&inode,raw,&ei) ? 0 : -EINVAL;
 }
+/* Native owner helpers: offsets come from admitted upstream disk structures. */
+int aluminos_ext4_inode_location(const void *super,size_t slen,uint64_t capacity,
+                                uint32_t number,uint64_t output[3]) {
+    if (!output) return -EINVAL;
+    struct ext4_super_block es; struct super_block sb; struct ext4_sb_info sbi;
+    uint64_t blocks;
+    int error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);
+    if (error) return error;
+    if (!number || number>es.s_inodes_count) return -EINVAL;
+    uint32_t group=(number-1)/es.s_inodes_per_group;
+    uint64_t block=1+group/64;
+    if (block>=blocks) return -EINVAL;
+    output[0]=group; output[1]=block; output[2]=(number-1)%es.s_inodes_per_group;
+    return 0;
+}
+int aluminos_ext4_inode_group(const void *super,size_t slen,uint64_t capacity,
+                             uint32_t number,const void *descriptor,uint64_t output[2]) {
+    if (!descriptor || !output) return -EINVAL;
+    uint64_t location[3],table;
+    int error=aluminos_ext4_inode_location(super,slen,capacity,number,location);
+    if (error) return error;
+    error=aluminos_ext4_group(super,slen,capacity,location[0],descriptor,64,&table);
+    if (error) return error;
+    struct ext4_group_desc gd; __builtin_memcpy(&gd,descriptor,64);
+    if (gd.bg_flags&1) return -2; /* INODE_UNINIT: no allocated inode bitmap */
+    output[0]=table+location[2]/16;
+    output[1]=gd.bg_inode_bitmap_lo|((uint64_t)gd.bg_inode_bitmap_hi<<32);
+    return 0;
+}
+int aluminos_ext4_inode_allocated(const void *super,size_t slen,uint64_t capacity,
+                                 uint32_t number,const void *descriptor,
+                                 const void *bitmap,size_t length) {
+    if (!bitmap || length!=4096) return -EINVAL;
+    uint64_t location[2];
+    int error=aluminos_ext4_inode_group(super,slen,capacity,number,descriptor,location);
+    if (error) return error;
+    struct ext4_super_block es; struct super_block sb; struct ext4_sb_info sbi;
+    uint64_t blocks;
+    error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);
+    if (error) return error;
+    struct ext4_group_desc gd; __builtin_memcpy(&gd,descriptor,64);
+    struct buffer_head bh={bitmap};
+    if (!ext4_inode_bitmap_csum_verify(&sb,&gd,&bh)) return -EINVAL;
+    unsigned bit=(number-1)%es.s_inodes_per_group;
+    return (((const unsigned char *)bitmap)[bit/8]&(1U<<(bit%8))) ? 0 : -2;
+}
+int aluminos_ext4_inode_view(const void *super,size_t slen,uint64_t capacity,
+                            uint32_t number,const void *raw,size_t length,
+                            uint64_t output[2]) {
+    if (!output) return -EINVAL;
+    int error=aluminos_ext4_inode(super,slen,capacity,number,raw,length);
+    if (error) return error;
+    struct ext4_inode inode; __builtin_memcpy(&inode,raw,sizeof(inode));
+    if (!inode.i_links_count || inode.i_dtime) return -EINVAL;
+    output[0]=inode.i_mode;
+    output[1]=inode.i_size_lo|((uint64_t)inode.i_size_high<<32);
+    return 0;
+}
