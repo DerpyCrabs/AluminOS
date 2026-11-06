@@ -16,6 +16,7 @@ static int ext4_inode_block_valid(struct inode *inode, uint64_t block, unsigned 
 #define memmove __builtin_memmove
 #define memset __builtin_memset
 #define EXT4_EXT_MAGIC 0xf30a
+#define EXT_MAX_INDEX(h) (EXT_FIRST_INDEX(h)+(h)->eh_max-1)
 #define BUG_ON(x) do {if(x)__builtin_trap();} while(0)
 #define WARN_ON(x) BUG_ON(x)
 #define EXT4_ERROR_INODE(inode,...) __builtin_trap()
@@ -149,5 +150,51 @@ int aluminos_ext4_extent_grow_root(void *root,size_t size,void *leaf,size_t leng
         if(physical>=start&&physical<start+ext4_ext_get_actual_len(ex))return -EINVAL;
     }
     struct inode inode={0,valid,owner};native_grow_root(&inode,r.bytes,l.bytes,physical,seed);
+    __builtin_memcpy(root,r.bytes,60);__builtin_memcpy(leaf,l.bytes,4096);return 0;
+}
+
+/* Right-edge split under an inline index with room. Existing leaves are never
+ * rewritten: the new leaf and changed root remain transaction-private. */
+int aluminos_ext4_extent_branch(void *root,size_t size,const void *old_leaf,size_t old_length,
+                                uint64_t old_block,void *leaf,size_t length,uint64_t new_block,
+                                uint32_t seed,uint32_t logical,uint64_t physical,uint32_t count,
+                                valid_range valid,void *owner) {
+    if(!root||!old_leaf||!leaf||size!=60||old_length!=4096||length!=4096||!valid||
+       !count||count>32768||new_block>=(1ULL<<48)||physical>=(1ULL<<48)||
+       count>(1ULL<<48)-physical||!valid(owner,new_block,1)||!valid(owner,physical,count)||
+       (new_block>=physical&&new_block<physical+count))return -EINVAL;
+    uint64_t output[3];int error=aluminos_ext4_extent_step(root,60,1,1,0,logical,seed,valid,owner,output);
+    if(error<0)return error;
+    if(error!=2||output[0]!=old_block||output[2]!=(1ULL<<32))return -EOPNOTSUPP;
+    uint32_t parent=output[1];
+    error=aluminos_ext4_extent_step(old_leaf,4096,1,0,parent,logical,seed,valid,owner,output);
+    if(error<0)return error;
+    if(error!=0)return -EOPNOTSUPP;
+    union {uint64_t align;unsigned char bytes[60];} r;
+    union {uint64_t align;unsigned char bytes[4096];} l,old;
+    __builtin_memcpy(r.bytes,root,60);__builtin_memcpy(old.bytes,old_leaf,4096);
+    struct ext4_extent_header *h=(void *)r.bytes,*previous=(void *)old.bytes;
+    if(h->eh_entries==h->eh_max)return -EOPNOTSUPP;
+    if(!previous->eh_entries||previous->eh_entries!=previous->eh_max)return -EINVAL;
+    struct ext4_extent *last=EXT_LAST_EXTENT(previous);
+    if(logical<(uint64_t)last->ee_block+ext4_ext_get_actual_len(last))return -EINVAL;
+    for(unsigned i=0;i<h->eh_entries;i++) {
+        uint64_t child=ext4_idx_pblock(EXT_FIRST_INDEX(h)+i);
+        if(child==new_block||(child>=physical&&child<physical+count))return -EINVAL;
+    }
+    for(unsigned i=0;i<previous->eh_entries;i++) {
+        struct ext4_extent *ex=EXT_FIRST_EXTENT(previous)+i;uint64_t start=ext4_ext_pblock(ex),end=start+ext4_ext_get_actual_len(ex);
+        if((physical<end&&start<physical+count)||(new_block>=start&&new_block<end))return -EINVAL;
+    }
+    native_init_leaf(l.bytes);struct inode local={0,valid,owner};
+    struct ext4_ext_path path={.p_hdr=(void *)l.bytes};struct ext4_extent ex={.ee_block=logical,.ee_len=count};
+    ext4_ext_store_pblock(&ex,physical);ext4_fsblk_t bad=0;
+    if(!ext4_valid_extent(&local,&ex))return -EINVAL;
+    error=native_insert_leaf(&local,&path,&ex);if(error)return error;
+    native_extent_csum(seed,(void *)l.bytes);
+    struct inode index={1,valid,owner};path=(struct ext4_ext_path){.p_hdr=h};ext4_ext_binsearch_idx(&index,&path,logical);
+    if(logical==path.p_idx->ei_block)return -EINVAL;
+    error=native_insert_index(&index,&path,logical,new_block);if(error)return error;
+    if(!ext4_valid_extent_entries(&index,h,0,&bad,1))return -EINVAL;
     __builtin_memcpy(root,r.bytes,60);__builtin_memcpy(leaf,l.bytes,4096);return 0;
 }

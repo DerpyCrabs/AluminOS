@@ -54,4 +54,11 @@ def prepare(source,work):
     root=root.replace('ext_inode_hdr(inode)','((struct ext4_extent_header *)root)').replace('ext4_ext_space_root_idx(inode, 0)','((60-12)/12)')
     text+='static void native_extent_csum(uint32_t seed, struct ext4_extent_header *h) { size_t offset=12+12*h->eh_max; uint32_t csum=ext4_chksum(seed,h,offset); __builtin_memcpy((char *)h+offset,&csum,4); }\n'
     text+='static void native_grow_root(struct inode *inode,void *root,void *data,ext4_fsblk_t newblock,uint32_t seed) { struct ext4_extent_header *neh; size_t ext_size;\n'+move+'\n'+root+'\n}\n'
+    start=c.index('static int ext4_ext_insert_index(');body=c[start:c.index('\n}\n',start)]
+    body=body[body.index('\tif (logical >'):body.index('\n\terr = ext4_ext_dirty')]
+    text+='static int native_insert_index(struct inode *inode,struct ext4_ext_path *curp,uint32_t logical,ext4_fsblk_t ptr) {struct ext4_extent_idx *ix; int len;\n'+body+'\nreturn 0;\n}\n'
+    start=c.index('static int ext4_ext_split(');body=c[start:]
+    body=body[body.index('\tneh = ext_block_hdr(bh);'):body.index('\n\t/* move remainder')]
+    body=body.replace('ext_block_hdr(bh)','((struct ext4_extent_header *)data)').replace('ext4_ext_space_block(inode, 0)','((4096-12)/12)')
+    text+='static void native_init_leaf(void *data) {struct ext4_extent_header *neh; __builtin_memset(data,0,4096);\n'+body+'\n}\n'
     (work/'extent_functions.h').write_text(text)

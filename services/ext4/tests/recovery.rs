@@ -897,12 +897,15 @@ fn append_distinguishes_full_disk_fragmentation_and_bad_bitmap_without_writes() 
 }
 
 #[test]
-fn root_growth_allocates_metadata_and_data_together_and_survives_crashes() {
+fn root_growth_allocates_metadata_and_data_together_and_survives_crashes() {tree_growth_case("/root-full",32768);}
+#[test]
+fn full_external_leaf_adds_a_branch_atomically_and_survives_crashes() {tree_growth_case("/leaf-full",680*4096);}
+fn tree_growth_case(name:&str,size:usize) {
     let (disk,state)=setup();let disk=clean_disk(disk);let old=state.borrow().stable.clone();
-    let original=read_named(fresh_stable(old.clone()),"/root-full");assert_eq!(original.len(),32768);
+    let original=read_named(fresh_stable(old.clone()),name);assert_eq!(original.len(),size);
     let free=u32::from_le_bytes(old[&2][12..16].try_into().unwrap());
     let mut expected=original.clone();expected.extend([b'G';4096]);
-    let mut op=open_named(disk,"/root-full").append(&[b'G';4096],123456789,0).unwrap();
+    let mut op=open_named(disk,name).append(&[b'G';4096],123456789,0).unwrap();
     let mut cuts=Vec::new();let mut committed=None;
     for _ in 0..10000 {
         let done=op.poll().unwrap();let ack=done.is_some();
@@ -918,21 +921,21 @@ fn root_growth_allocates_metadata_and_data_together_and_survives_crashes() {
     }
     let mut finish=durable.unwrap().finish().unwrap();let mut final_disk=None;
     for _ in 0..1000 {if let Some(done)=finish.poll().unwrap(){final_disk=Some(done.into_device());break;}}
-    assert_eq!(read_named(final_disk.unwrap(),"/root-full"),expected);
+    assert_eq!(read_named(final_disk.unwrap(),name),expected);
     let new=state.borrow().stable.clone();assert_eq!(u32::from_le_bytes(new[&2][12..16].try_into().unwrap()),free-2);
-    let path=save_image(&state.borrow(),"root-growth");
+    let path=save_image(&state.borrow(),name.strip_prefix('/').unwrap());
     let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();
     assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
-    let stat=std::process::Command::new("debugfs").args(["-R","stat /root-full"]).arg(&path).output().unwrap();
+    let stat=std::process::Command::new("debugfs").args(["-R",&format!("stat {name}")]).arg(&path).output().unwrap();
     assert!(String::from_utf8_lossy(&stat.stdout).contains("(ETB0)"));
-    let cat=std::process::Command::new("debugfs").args(["-R","cat /root-full"]).arg(&path).output().unwrap();assert_eq!(cat.stdout,expected);
+    let cat=std::process::Command::new("debugfs").args(["-R",&format!("cat {name}")]).arg(&path).output().unwrap();assert_eq!(cat.stdout,expected);
     let header=state.borrow().header.unwrap().0*8;
     let homes:Vec<u64>=new.keys().copied().filter(|s|!(*s>=header&&*s<header+72)&&*s!=2).collect();
     assert!(homes.len()>=6);let mut acknowledged=0;
     for (stable,ack) in cuts {
         let clean=stable[&2][96]&4==0;let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;
         let disk=if clean{disk}else{clean_disk(disk)};
-        let actual=read_named(disk,"/root-full");assert!(actual==original||actual==expected);
+        let actual=read_named(disk,name);assert!(actual==original||actual==expected);
         let accepted=actual==expected;
         for &home in &homes {assert_eq!(block_contents(&reboot.borrow().stable,home),block_contents(if accepted{&new}else{&old},home),"root allocation split at sector {home}");}
         if ack{assert!(accepted);acknowledged+=1;}
