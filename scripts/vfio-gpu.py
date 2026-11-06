@@ -1502,6 +1502,16 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             qmp_path.unlink(missing_ok=True)
 
 
+def browser_cycle_count(browser,observe,requested):
+    if requested is not None:
+        if not browser or type(requested) is not int or requested not in (1,2):
+            raise ValueError('cycles requires browser mode and 1 or 2')
+        if observe and requested!=1:
+            raise ValueError('browser observation requires one cycle')
+        return requested
+    return 1 if observe else 2
+
+
 def gpu_cycles_verified(outcomes,expected=2):
     return expected in (1,2) and len(outcomes)==expected and all(o.get('success') is True and o.get('gpu_rendering_verified') is True
                                    and o.get('gpu_presentation_verified') is True for o in outcomes)
@@ -1548,6 +1558,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--seconds', type=int, default=15)
+    p.add_argument('--cycles', type=int, choices=(1,2), help='explicit browser reset cycles; default 2, or 1 for observation')
     p.add_argument('--browser-observe', action='store_true', help='hold the first qualified browser cycle until its observation-release file is created')
     p.add_argument('--browser-windows', action='store_true', help='resize, open an overlapping browser and close it through native chrome')
     p.add_argument('--browser-video', action='store_true', help='play real H264 and verify final GPU pixels; requires shutdown qualification image')
@@ -1564,6 +1575,8 @@ def main():
     p.add_argument('--native-retained', action='store_true', help='validate retained NVIDIA display ownership')
     p.add_argument('--browser', action='store_true', help='validate real shell startup on the retained NVIDIA display')
     opts = p.parse_args()
+    try: cycles=browser_cycle_count(opts.browser,opts.browser_observe,opts.cycles)
+    except ValueError as error:p.error(str(error))
     if opts.require_skia and not opts.native_mesa:p.error('require-skia requires native-mesa')
     if opts.browser_observe and not opts.browser:p.error('browser-observe requires browser mode')
     if opts.browser_windows and (not opts.browser or opts.browser_animation or opts.seconds<150):p.error('browser-windows requires browser mode, at least 150 seconds and no animation workload')
@@ -1602,7 +1615,7 @@ def main():
     out.mkdir(parents=True)
     print(f'Invocation: {out}', flush=True)
     (out/'requested-command.json').write_text(json.dumps({'action': 'vfio-setup' if opts.reserve else 'vfio',
-        'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds,
+        'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds, 'requested_cycles': cycles,
         'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_video':opts.browser_video, 'browser_scroll':opts.browser_scroll, 'browser_animation':opts.browser_animation, 'browser_windows':opts.browser_windows, 'browser_observe':opts.browser_observe, 'require_skia':opts.require_skia}))
     result = {'kind': 'nvidia-mesa-runtime' if opts.native_mesa else 'nvidia-browser-startup' if opts.browser else 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
               'gpu_rendering_tested': False, 'nak_compute_requested': opts.native_probe == 'compute', 'cycles': 0, 'passed': False}
@@ -1621,7 +1634,6 @@ def main():
                 result['passed'] = True
                 return
             require_reserved(state)
-            cycles=1 if opts.browser_observe else 2
             def checks():
                 for i in range(cycles):
                     directory = out/f'cycle-{i+1}'

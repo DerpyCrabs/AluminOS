@@ -20,6 +20,17 @@ def motion_fixture():
     rows.append('AluminOS: MESA motion-done rounds=4 frames=300 extent=1920x1080 upload-bytes=0 final-pixels=verified close=reclaimed vram-restored=1 sysmem=payload-reclaimed pool=plateau polling=busy')
     return '\n'.join(rows)
 
+class BrowserCycles(unittest.TestCase):
+    def test_explicit_diagnostic_does_not_change_default_reset_gate(self):
+        self.assertEqual(v.browser_cycle_count(True,False,None),2)
+        self.assertEqual(v.browser_cycle_count(True,False,1),1)
+        self.assertEqual(v.browser_cycle_count(True,False,2),2)
+        self.assertEqual(v.browser_cycle_count(True,True,None),1)
+        self.assertEqual(v.browser_cycle_count(True,True,1),1)
+        for args in [(False,False,1),(True,True,2),(True,False,0),(True,False,3),(True,False,True)]:
+            with self.subTest(args=args),self.assertRaises(ValueError):v.browser_cycle_count(*args)
+
+
 class AssignmentTests(unittest.TestCase):
     def test_basic_browser_exits_only_after_motion_input_and_optional_shutdown(self):
         import sys

@@ -81,6 +81,14 @@ esac
 if [[ ( "$action" == vfio || "$action" == vfio-setup || ( "$action" == run && ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) ) ) && ( ${#timeout} -gt 3 || "$timeout" -gt 300 ) ]]; then
     echo 'VFIO timeout must be 1..300 seconds per cycle' >&2; exit 2
 fi
+if [[ -n ${ALUMINOS_VFIO_CYCLES:-} ]]; then
+    if [[ "$action:$image_case" != run:browser-nvidia || ! "$ALUMINOS_VFIO_CYCLES" =~ ^[12]$ ]]; then
+        echo 'ALUMINOS_VFIO_CYCLES requires browser-nvidia run and 1 or 2' >&2; exit 2
+    fi
+    if [[ ${ALUMINOS_VFIO_BROWSER_OBSERVE:-0} == 1 && "$ALUMINOS_VFIO_CYCLES" != 1 ]]; then
+        echo 'Browser observation requires one cycle' >&2; exit 2
+    fi
+fi
 if [[ "$action" == run && "$image_case" == browser-nvidia && -n ${ALUMINOS_VFIO_DRAG_SECONDS:-} ]]; then
     drag_seconds=$ALUMINOS_VFIO_DRAG_SECONDS
     if [[ ! "$drag_seconds" =~ ^[1-9][0-9]*$ || ${#drag_seconds} -gt 3 ]] || (( drag_seconds >= timeout )); then
@@ -142,7 +150,7 @@ run_one() {
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$browser_candidate" "$qemu_pinning" "$x86_smp_negative" "$jobs"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_CURRENT_ENGINE ALUMINOS_DISPLAY_MODES ALUMINOS_BROWSER_FIXTURE ALUMINOS_SKIA_BUILD ALUMINOS_NAK_PROBE ALUMINOS_MESA_BUILD ALUMINOS_MESA_STOP ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS ALUMINOS_VFIO_ESP CLANG LLVM_AR ALUMINOS_LOCAL_DESKTOP ALUMINOS_X86_BROWSER_CANDIDATE ALUMINOS_X86_TRIAL_STORE ALUMINOS_LIMINE_ARCHIVE ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_INPUT ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_VFIO_CYCLES ALUMINOS_CURRENT_ENGINE ALUMINOS_DISPLAY_MODES ALUMINOS_BROWSER_FIXTURE ALUMINOS_SKIA_BUILD ALUMINOS_NAK_PROBE ALUMINOS_MESA_BUILD ALUMINOS_MESA_STOP ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS ALUMINOS_VFIO_ESP CLANG LLVM_AR ALUMINOS_LOCAL_DESKTOP ALUMINOS_X86_BROWSER_CANDIDATE ALUMINOS_X86_TRIAL_STORE ALUMINOS_LIMINE_ARCHIVE ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_INPUT ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument
@@ -186,6 +194,7 @@ if [[ "$2" == run && "${5:-}" == mesa-nvidia ]]; then
 fi
 if [[ "$2" == run && "${5:-}" == browser-nvidia ]]; then
     browser_args=()
+    if [[ -n ${ALUMINOS_VFIO_CYCLES:-} ]]; then browser_args+=(--cycles "$ALUMINOS_VFIO_CYCLES"); fi
     case "${ALUMINOS_VFIO_BROWSER_VIDEO:-0}" in
         0) ;; 1) browser_args+=(--browser-video) ;; *) echo 'Invalid VFIO browser video selector' >&2; exit 2 ;;
     esac

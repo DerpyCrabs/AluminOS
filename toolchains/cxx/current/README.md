@@ -298,6 +298,11 @@ ALUMINOS_VFIO_ESP=/absolute/fat scripts/remote.sh run --target x86_64
 --case browser-nvidia --timeout 120`. The timeout is a ceiling; each cycle exits
 when playback and the image's ordered shutdown qualification complete.
 
+For a diagnostic iteration, `ALUMINOS_VFIO_CYCLES=1` runs one browser cycle
+through the same validators and records that choice in `requested-command.json`.
+Omit it for the default two-cycle reset qualification; a single cycle does not
+prove repeat startup after GPU teardown.
+
 The current fixture is the four-second 1280x720@60 H.264 High/B-frame silent
 clip described above. It is displayed in a smaller browser element; decoded
 resolution does not establish fullscreen 60 FPS. The host drives ordinary
