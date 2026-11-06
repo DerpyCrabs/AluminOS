@@ -1010,6 +1010,12 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                     let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
                     audio.match_eld(*id,eld.bytes()).map_err(Error::Hda)?;
                     if matches!(connection,aluminos_display::edid_audio::Connection::Hdmi) && edid.audio.supports_pcm(2,48_000,16) {
+                        let params=crate::nvidia_display::hdmi_clear_avmute(*id).map_err(Error::DisplayCaps)?;
+                        let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x730288,&params).map_err(Error::GspInit)?;
+                        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
+                        let params=crate::nvidia_display::hdmi_audio_mute(*id,false).map_err(Error::DisplayCaps)?;
+                        let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x730275,&params).map_err(Error::GspInit)?;
+                        let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
                         audio.add_pcm_output(*id);
                         if !retain {audio.probe_pcm(*id).map_err(Error::Hda)?;}
                     }

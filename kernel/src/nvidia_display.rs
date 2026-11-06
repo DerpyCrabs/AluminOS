@@ -486,6 +486,26 @@ pub fn hdmi_enable(display:u32,enabled:bool)->Result<[u8;12],Error> {
     let mut p=[0;12];p[4..8].copy_from_slice(&display.to_le_bytes());p[8]=u8::from(enabled);Ok(p)
 }
 
+/// NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM (MIT R615 ABI).
+/// HDMI transport enable and HDA converter enable do not clear source mute.
+pub fn hdmi_audio_mute(display:u32,muted:bool)->Result<[u8;12],Error> {
+    if display.count_ones()!=1 {return Err(Error::Identity);}
+    let mut p=[0;12];p[4..8].copy_from_slice(&display.to_le_bytes());p[8]=u8::from(muted);Ok(p)
+}
+
+/// Clear sink AVMUTE with a repeating HDMI General Control Packet. The native
+/// scanout uses 8-bit RGB, so default color depth and packing phase are valid.
+/// NV0073_CTRL_SPECIFIC_SET_OD_PACKET_PARAMS: byte packet follows NvBool at 20.
+pub fn hdmi_clear_avmute(display:u32)->Result<[u8;60],Error> {
+    if display.count_ones()!=1 {return Err(Error::Identity);}
+    let mut p=[0;60];p[4..8].copy_from_slice(&display.to_le_bytes());
+    p[8..12].copy_from_slice(&1u32.to_le_bytes()); // enable, every frame
+    p[12..16].copy_from_slice(&10u32.to_le_bytes());
+    p[21]=3; // General Control Packet header
+    p[24]=0x10; // Clear_AVMUTE
+    Ok(p)
+}
+
 /// NV0073_CTRL_DFP_SET_ELD_AUDIO_CAP_PARAMS, NVIDIA MIT R615 ctrl0073dfp.h.
 /// The RM client supplies the complete 96-byte ELD buffer (including padding).
 pub fn eld_audio(display:u32,eld:Option<&[u8]>,rate:u32,entry:u32)->Result<[u8;120],Error>{

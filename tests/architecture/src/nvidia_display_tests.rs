@@ -377,6 +377,20 @@ fn nvidia_display_vram_descriptors_and_frame_notifiers_are_distinct_from_ram_and
     assert_eq!(&a[surface.pitch as usize*129..],&b[surface.pitch as usize*129..]);
     let p=display::hdmi_enable(0x200,true).unwrap();assert_eq!(p,[0,0,0,0,0,2,0,0,1,0,0,0]);
     assert!(display::hdmi_enable(3,true).is_err());
+    let muted=display::hdmi_audio_mute(0x800,true).unwrap();
+    assert_eq!(muted,[0,0,0,0,0,8,0,0,1,0,0,0]);
+    let unmuted=display::hdmi_audio_mute(0x800,false).unwrap();
+    assert_eq!(&unmuted[4..8],&0x800u32.to_le_bytes());
+    assert_eq!(&unmuted[8..],&[0;4]);
+    assert!(display::hdmi_audio_mute(3,false).is_err());
+    assert!(display::hdmi_audio_mute(0,false).is_err());
+    let gcp=display::hdmi_clear_avmute(0x800).unwrap();
+    assert_eq!(&gcp[4..8],&0x800u32.to_le_bytes());
+    assert_eq!(&gcp[8..12],&1u32.to_le_bytes());
+    assert_eq!(&gcp[12..16],&10u32.to_le_bytes());
+    assert_eq!(&gcp[21..31],&[3,0,0,0x10,0,0,0,0,0,0]);
+    assert!(gcp[31..].iter().all(|&b|b==0));
+    assert!(display::hdmi_clear_avmute(3).is_err());
 }
 
 #[test]
