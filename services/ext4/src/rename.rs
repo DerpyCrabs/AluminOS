@@ -4,7 +4,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::ffi::{c_int,c_void};
 use aluminos_block::{BlockDevice,Completion};
-use crate::{Error,Inode,ReadInode,InspectFile,FileEvent,OpenJournal,Commit,Committed,status};
+use crate::{Error,Inode,ReadInode,InspectFile,FileEvent,OpenJournal,Commit,Committed,ReservedRanges,status};
 use crate::journal::JournalBlock;
 use super::Reading;
 unsafe extern "C" {
@@ -13,13 +13,17 @@ unsafe extern "C" {
 }
 enum State<D:BlockDevice> {
     Open(InspectFile<D>),Scan(Reading<D>),Target(ReadInode<D>,Inode),
-    Inodes(D,Inode,Inode,usize),Journal(OpenJournal<D>,Inode,Inode),Commit(Commit<D>),Terminal,
+    Inodes(D,Inode,Inode,usize),Journal(OpenJournal<D>,Inode,Inode),Commit(Commit<D>),Rejected(D),Terminal,
 }
 pub struct Rename<D:BlockDevice> {
-    state:State<D>,old:Vec<u8>,new:Vec<u8>,pages:Vec<JournalBlock>,source:Option<(usize,u32)>,inodes:u32,seconds:u64,ns:u32,
+    state:State<D>,old:Vec<u8>,new:Vec<u8>,pages:Vec<JournalBlock>,source:Option<(usize,u32)>,inodes:u32,seconds:u64,ns:u32,ranges:Option<ReservedRanges>,
+}
+pub(super) fn validate_name(bytes:&[u8])->Result<(),Error> {
+    if bytes.is_empty()||bytes.len()>255||bytes==b"."||bytes==b".."||bytes.iter().any(|&b|b==0||b==b'/'){return Err(Error::Unsupported);}
+    Ok(())
 }
 fn name(bytes:&[u8])->Result<Vec<u8>,Error> {
-    if bytes.is_empty()||bytes.len()>255||bytes==b"."||bytes==b".."||bytes.iter().any(|&b|b==0||b==b'/'){return Err(Error::Unsupported);}
+    validate_name(bytes)?;
     let mut out=Vec::new();out.try_reserve_exact(bytes.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;out.extend_from_slice(bytes);Ok(out)
 }
 impl<D:BlockDevice> Rename<D> {
@@ -28,12 +32,24 @@ impl<D:BlockDevice> Rename<D> {
     /// source inode. Existing destinations and unsupported layouts fail closed.
     pub fn start(device:D,directory:u32,old:&[u8],new:&[u8],seconds:u64,ns:u32)->Result<Self,Error> {
         if seconds>0x7fffffff||ns>=1_000_000_000||device.geometry().read_only||!device.supports_flush(){return Err(Error::Unsupported);}
+        validate_name(old)?;validate_name(new)?;
+        Self::with_reader(InspectFile::directory(device,directory)?,old,new,seconds,ns)
+    }
+    pub(crate) fn admitted(device:D,ranges:ReservedRanges,directory:u32,old:&[u8],new:&[u8],seconds:u64,ns:u32)->Result<Self,Error> {
+        Self::with_reader(InspectFile::admitted_directory(device,ranges,directory)?,old,new,seconds,ns)
+    }
+    fn with_reader(reader:InspectFile<D>,old:&[u8],new:&[u8],seconds:u64,ns:u32)->Result<Self,Error> {
         let old=name(old)?;let new=name(new)?;
         let mut pages=Vec::new();pages.try_reserve_exact(66).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        Ok(Self{state:State::Open(InspectFile::directory(device,directory)?),old,new,pages,source:None,inodes:0,seconds,ns})
+        Ok(Self{state:State::Open(reader),old,new,pages,source:None,inodes:0,seconds,ns,ranges:None})
     }
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
-        let result=self.step();if result.is_err()||matches!(result,Ok(Some(_))){self.state=State::Terminal;}result
+        let result=self.step();if !matches!(self.state,State::Rejected(_))&&(result.is_err()||matches!(result,Ok(Some(_)))){self.state=State::Terminal;}result
+    }
+    pub(crate) fn target(&self)->Result<u32,Error>{self.source.map(|(_,number)|number).ok_or(Error::State)}
+    pub(crate) fn into_unmodified(self)->Result<(D,ReservedRanges),Error> {
+        let State::Rejected(device)=self.state else{return Err(Error::State);};
+        Ok((device,self.ranges.ok_or(Error::State)?))
     }
     fn step(&mut self)->Result<Option<Committed<D>>,Error> {
         match core::mem::replace(&mut self.state,State::Terminal) {
@@ -41,7 +57,7 @@ impl<D:BlockDevice> Rename<D> {
                 if let Some(handle)=open.poll_open_kind(true)? {
                     self.inodes=u32::from_le_bytes(open.superblock[..4].try_into().unwrap());
                     let mut reader=handle.reader;
-                    if reader.inode.size>64*4096{return Err(Error::Unsupported);}
+                    if reader.inode.size>64*4096{self.ranges=Some(reader.ranges);self.state=State::Rejected(reader.device);return Err(Error::Unsupported);}
                     reader.full_blocks=true;self.state=State::Scan(reader);
                 }else{self.state=State::Open(open);}
             },
@@ -55,20 +71,21 @@ impl<D:BlockDevice> Rename<D> {
                         // SAFETY: exact live owned page/name and exclusive scalar output.
                         let rc=unsafe{aluminos_ext4_directory_find(bytes.as_ptr().cast(),4096,reader.inode.seed,self.inodes,reader.inode.flags,name.as_ptr().cast(),name.len(),&mut number)};
                         if rc==0 {
-                            if !old{return Err(Error::Exists);}
+                            if !old{self.ranges=Some(reader.ranges);self.state=State::Rejected(reader.device);return Err(Error::Exists);}
                             if number==reader.ranges.journal||self.source.replace((self.pages.len(),number)).is_some(){return Err(Error::Corrupt);}
                         }else if rc!=-2{status(rc)?;}
                     }
                     self.pages.push(JournalBlock{block:physical,bytes:bytes[..].try_into().unwrap()});self.state=State::Scan(reader);
                 },
                 Some(FileEvent::End)=>{
-                    let (_,number)=self.source.ok_or(Error::NotFound)?;
+                    self.ranges=Some(reader.ranges);
+                    let Some((_,number))=self.source else{self.state=State::Rejected(reader.device);return Err(Error::NotFound);};
                     self.state=State::Target(ReadInode::start(reader.device,number)?,reader.inode);
                 },
             },
             State::Target(mut open,parent)=>{
                 if let Some(target)=open.poll()? {
-                    if target.mode&0xf000!=0x8000{return Err(Error::Unsupported);}
+                    if target.mode&0xf000!=0x8000{self.state=State::Rejected(open.into_device());return Err(Error::Unsupported);}
                     let source=self.source.ok_or(Error::State)?.0;
                     let apply=|page:&mut JournalBlock,name:&[u8],insert:i32|unsafe{
                         // SAFETY: privately staged page, live name, scalar validated inode identity.
@@ -80,7 +97,7 @@ impl<D:BlockDevice> Rename<D> {
                         let rc=apply(page,&self.new,1);
                         if rc==0{destination=Some(index);break;}if rc!=-28{status(rc)?;}
                     }
-                    let destination=destination.ok_or(Error::Unsupported)?; // needs directory growth, not global ENOSPC
+                    let Some(destination)=destination else{self.state=State::Rejected(open.into_device());return Err(Error::Unsupported);}; // directory growth required
                     let mut index=0;self.pages.retain(|_|{let keep=index==source||index==destination;index+=1;keep});
                     let mut device=open.into_device();device.try_read(parent.disk_block*8,8).map_err(Error::Io)?;
                     self.state=State::Inodes(device,parent,target,0);
@@ -108,7 +125,7 @@ impl<D:BlockDevice> Rename<D> {
                 }else{self.state=State::Journal(open,parent,target);}
             },
             State::Commit(mut op)=>{let result=op.poll()?;if result.is_none(){self.state=State::Commit(op);}return Ok(result);},
-            State::Terminal=>return Err(Error::State),
+            State::Terminal|State::Rejected(_)=>return Err(Error::State),
         }
         Ok(None)
     }

@@ -1221,3 +1221,38 @@ fn rename_rejects_missing_existing_and_nonregular_names_without_writes() {
         assert!(failed);assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,before);
     }
 }
+
+#[test]
+fn session_rename_preserves_open_aliases_and_allows_followup_writes() {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,first)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_inode(12).unwrap();let SessionEvent::Opened(second)=session_event(&mut session) else{panic!("alias")};
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session) else{panic!("root")};
+    session.read_at(second,65536,4096).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(_)));
+    assert_eq!(session.rename_noreplace(first,"extent-probe","new",300,0),Err(Error::Unsupported));
+    assert_eq!(session.rename_noreplace(root,"extent-probe","../bad",300,0),Err(Error::Unsupported));
+    for (old,new,error) in [("missing","new",Error::NotFound),("extent-probe","lost+found",Error::Exists),("lost+found","new",Error::Unsupported)] {
+        let writes=state.borrow().writes;session.rename_noreplace(root,old,new,300,0).unwrap();let mut failed=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(e)=>{assert_eq!(e,error);failed=true;break;},Ok(Some(_))=>panic!("rejected rename acknowledged")}}
+        assert!(failed);assert_eq!(state.borrow().writes,writes);
+        session.read_at(first,0,1).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session) else{panic!("read after rejection")};assert_eq!(bytes,b"R");
+    }
+    for (old,new) in [("extent-probe","renamed"),("renamed","final-name")] {
+        session.rename_noreplace(root,old,new,301,0).unwrap();assert_eq!(session.close(first),Err(Error::State));
+        let SessionEvent::Renamed{directory}=session_event(&mut session) else{panic!("rename event")};assert_eq!(directory,root);
+        assert!(state.borrow().volatile.is_empty());assert_eq!(state.borrow().stable[&2][96]&4,0);
+        session.open_path(&format!("/{old}")).unwrap();let mut missing=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::NotFound)=>{missing=true;break;},_=>panic!("old name survived")}}assert!(missing);
+        session.open_path(&format!("/{new}")).unwrap();let SessionEvent::Opened(reopened)=session_event(&mut session) else{panic!("new name")};
+        // These writes compare cached raw inode checksums with disk, so stale
+        // alias refresh would fail even though data extents did not change.
+        session.overwrite_at(first,0,b"new",302,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:3,..}));
+        session.overwrite_at(second,3,b"!",303,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:1,..}));
+        session.read_at(reopened,0,4).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session) else{panic!("new path contents")};assert_eq!(bytes,b"new!");
+        session.fsync(root).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Synced(_)));session.close(reopened).unwrap();
+    }
+    for id in [first,second,root]{session.close(id).unwrap();}assert!(session.release().is_ok());
+    let path=save_image(&state.borrow(),"session-rename");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();
+    assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+}

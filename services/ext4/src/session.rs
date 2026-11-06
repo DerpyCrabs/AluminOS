@@ -13,15 +13,20 @@ pub struct FileId {session:u64,id:u64}
 pub enum FileKind {Regular,Directory}
 struct Parked {inode:Inode,depth:u32,cache:Vec<(u64,Vec<u8>)>}
 struct Entry {id:u64,file:Option<Parked>}
+struct RefreshSet {numbers:[u32;2],next:usize,event:SessionEvent}
+impl RefreshSet {
+    fn write(number:u32,bytes:usize,file:FileId)->Self {Self{numbers:[number,0],next:0,event:SessionEvent::Written{file,bytes}}}
+}
 enum State<D:BlockDevice> {
     Sync(D,ReservedRanges,FileId,bool),
     Idle(D,ReservedRanges),Opening(ReadInode<D>,ReservedRanges),
     Appending(crate::Append<D>,u32,usize,FileId),Overwriting(crate::Overwrite<D>,u32,usize,FileId),
-    Checkpoint(crate::ReplayWrite<D>,u32,usize,FileId),Finishing(crate::FinishRecovery<D>,u32,usize,FileId),
-    Refresh(ReadInode<D>,ReservedRanges,usize,FileId),
+    Renaming(crate::Rename<D>,u32,FileId),
+    Checkpoint(crate::ReplayWrite<D>,RefreshSet),Finishing(crate::FinishRecovery<D>,RefreshSet),
+    Refresh(ReadInode<D>,ReservedRanges,RefreshSet),
     Reading(ReadHandle<D>,usize),Lookup(InspectDirectory<D>,Vec<u8>,usize,bool),PathFile(InspectFile<D>,bool),Failed,
 }
-pub enum SessionEvent {Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId)}
+pub enum SessionEvent {Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize},Synced(FileId),Renamed{directory:FileId}}
 pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
@@ -42,6 +47,18 @@ impl<D:BlockDevice> WriteSession<D> {
     }
     pub fn overwrite_at(&mut self,id:FileId,offset:u64,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         self.mutate(id,Some(offset),input,seconds,ns)
+    }
+    /// Rename a regular-file entry within this directory; never replace an
+    /// existing destination. The event follows checkpoint and inode refresh.
+    pub fn rename_noreplace(&mut self,directory:FileId,old:&str,new:&str,seconds:u64,ns:u32)->Result<(),Error> {
+        let s=&mut self.session;
+        if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
+        if s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported);}
+        super::rename::validate_name(old.as_bytes())?;super::rename::validate_name(new.as_bytes())?;
+        if seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
+        let index=s.index(directory)?;let number=s.files[index].file.as_ref().ok_or(Error::State)?.inode.number;
+        let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else{unreachable!()};
+        s.state=State::Renaming(crate::Rename::admitted(device,ranges,number,old.as_bytes(),new.as_bytes(),seconds,ns)?,number,directory);Ok(())
     }
     /// All current writes are synchronous. Still submit a real device barrier;
     /// publishing Synced requires its completion, never just queue submission.
@@ -197,7 +214,7 @@ impl<D:BlockDevice> ReadSession<D> {
             },
             State::Appending(mut op,number,bytes,id)=>match op.poll() {
                 Ok(None)=>{self.state=State::Appending(op,number,bytes,id);Ok(None)},
-                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,number,bytes,id);Ok(None)},
+                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id));Ok(None)},
                 Err(error)=>{
                     if let Ok((device,ranges))=op.into_unmodified(){self.state=State::Idle(device,ranges);}
                     Err(error)
@@ -205,28 +222,40 @@ impl<D:BlockDevice> ReadSession<D> {
             },
             State::Overwriting(mut op,number,bytes,id)=>match op.poll()? {
                 None=>{self.state=State::Overwriting(op,number,bytes,id);Ok(None)},
-                Some(done)=>{self.state=State::Checkpoint(done.checkpoint()?,number,bytes,id);Ok(None)},
+                Some(done)=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id));Ok(None)},
             },
-            State::Checkpoint(mut op,number,bytes,id)=>match op.poll()? {
-                None=>{self.state=State::Checkpoint(op,number,bytes,id);Ok(None)},
-                Some(done)=>{self.state=State::Finishing(done.finish()?,number,bytes,id);Ok(None)},
+            State::Renaming(mut op,parent,directory)=>match op.poll() {
+                Ok(None)=>{self.state=State::Renaming(op,parent,directory);Ok(None)},
+                Ok(Some(done))=>{
+                    let refresh=RefreshSet{numbers:[parent,op.target()?],next:0,event:SessionEvent::Renamed{directory}};
+                    self.state=State::Checkpoint(done.checkpoint()?,refresh);Ok(None)
+                },
+                Err(error)=>{if let Ok((device,ranges))=op.into_unmodified(){self.state=State::Idle(device,ranges);}Err(error)},
             },
-            State::Finishing(mut op,number,bytes,id)=>match op.poll()? {
-                None=>{self.state=State::Finishing(op,number,bytes,id);Ok(None)},
-                Some(done)=>{let (device,ranges)=done.into_admitted();self.state=State::Refresh(ReadInode::start(device,number)?,ranges,bytes,id);Ok(None)},
+            State::Checkpoint(mut op,refresh)=>match op.poll()? {
+                None=>{self.state=State::Checkpoint(op,refresh);Ok(None)},
+                Some(done)=>{self.state=State::Finishing(done.finish()?,refresh);Ok(None)},
             },
-            State::Refresh(mut op,ranges,bytes,id)=>match op.poll()? {
-                None=>{self.state=State::Refresh(op,ranges,bytes,id);Ok(None)},
+            State::Finishing(mut op,refresh)=>match op.poll()? {
+                None=>{self.state=State::Finishing(op,refresh);Ok(None)},
+                Some(done)=>{let (device,ranges)=done.into_admitted();self.state=State::Refresh(ReadInode::start(device,refresh.numbers[0])?,ranges,refresh);Ok(None)},
+            },
+            State::Refresh(mut op,ranges,mut refresh)=>match op.poll()? {
+                None=>{self.state=State::Refresh(op,ranges,refresh);Ok(None)},
                 Some(inode)=>{
-                    let active=self.index(id)?;let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
-                    // All descriptors for this inode must observe the new size,
-                    // raw checksum snapshot and tree; old extent caches expire.
+                    let active=match &refresh.event{SessionEvent::Written{file,..}=>Some(self.index(*file)?),_=>None};
+                    let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
+                    // Refresh every alias. Namespace changes preserve IDs while
+                    // invalidating checksum snapshots and extent caches.
                     for (i,entry) in self.files.iter_mut().enumerate() {
-                        if i==active||entry.file.as_ref().is_some_and(|p|p.inode.number==inode.number) {
+                        if Some(i)==active||entry.file.as_ref().is_some_and(|p|p.inode.number==inode.number) {
                             entry.file=Some(Parked{inode:inode.clone(),depth,cache:Vec::new()});
                         }
                     }
-                    self.state=State::Idle(op.into_device(),ranges);Ok(Some(SessionEvent::Written{file:id,bytes}))
+                    refresh.next+=1;let device=op.into_device();
+                    if refresh.next<refresh.numbers.len()&&refresh.numbers[refresh.next]!=0 {
+                        self.state=State::Refresh(ReadInode::start(device,refresh.numbers[refresh.next])?,ranges,refresh);Ok(None)
+                    }else{self.state=State::Idle(device,ranges);Ok(Some(refresh.event))}
                 },
             },
             State::Lookup(mut lookup,path,next,directory)=>match lookup.poll() {
