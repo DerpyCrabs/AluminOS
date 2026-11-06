@@ -113,6 +113,10 @@ def check(root, work, source, invocation):
     # Disk is a disposable host-tools fixture, not a trace needed for acceptance.
     # Keep it remotely but exclude from runner evidence copy.
     retained=work/('fixture-'+invocation.name+'.raw'); image.rename(retained)
-    report=dict(passed=True,cases=cases,extent_cases=extent_cases,fixture=str(retained),scope='superblock admission, group checksum/address bounds and inode checksum; not mount')
+    layout_image=work/('layout-'+invocation.name+'.raw')
+    with layout_image.open('xb') as f: f.truncate(1024*1024*1024)
+    with (invocation/'layout-mkfs.log').open('w') as log:
+        subprocess.run(['mke2fs','-t','ext4','-F','-b4096','-I256','-O',flags,'-E','lazy_itable_init=0,lazy_journal_init=0',str(layout_image)],stdout=log,stderr=subprocess.STDOUT,check=True)
+    report=dict(layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,fixture=str(retained),scope='superblock admission, group checksum/address bounds and inode checksum; not mount')
     (invocation/'ext4-metadata.json').write_text(json.dumps(report,indent=2)+'\n')
     return report

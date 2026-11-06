@@ -66,3 +66,37 @@ fn unallocated_inode_is_rejected_before_reading_its_table_entry() {
     loop {match op.poll() {Ok(None)=>{},Err(Error::NotFound)=>break,other=>panic!("{other:?}")}}
     assert_eq!(trace.borrow().requests.len(),3);
 }
+
+#[test]
+fn all_metadata_zones_are_excluded_before_data_io() {
+    use aluminos_ext4::InspectLayout;
+    let (disk,trace)=setup(0);let mut op=InspectLayout::start(disk).unwrap();
+    let ranges=loop {if let Some(ranges)=op.poll().unwrap() {break ranges;}};
+    assert_eq!(trace.borrow().requests,vec![(2,2),(8,8)]);
+    assert!(!ranges.permits_data(0,1));assert!(!ranges.permits_data(1,1));
+    assert!(!ranges.permits_data(u64::MAX,2));assert!(!ranges.permits_data(32768,1));
+    let mut file=File::open(std::env::var_os("ALUMINOS_EXT4_TEST_IMAGE").unwrap()).unwrap();
+    file.seek(SeekFrom::Start(4096)).unwrap();let mut group=[0;64];file.read_exact(&mut group).unwrap();
+    for offset in [0,4,8] {
+        let block=u32::from_le_bytes(group[offset..offset+4].try_into().unwrap()) as u64;
+        assert!(!ranges.permits_data(block,1));
+        assert!(!ranges.permits_data(block-1,2));
+    }
+    assert!(ranges.permits_data(32767,1));
+}
+
+#[test]
+fn flex_group_layout_includes_sparse_backup_superblocks() {
+    let (mut disk,trace)=setup(0);
+    disk.file=File::open(std::env::var_os("ALUMINOS_EXT4_LAYOUT_IMAGE").unwrap()).unwrap();
+    let mut op=aluminos_ext4::InspectLayout::start(disk).unwrap();
+    let ranges=loop {if let Some(ranges)=op.poll().unwrap(){break ranges;}};
+    // Eight group descriptors share one page; each page is read only once.
+    assert_eq!(trace.borrow().requests,vec![(2,2),(8,8)]);
+    for group in [0,1,3,5,7] {
+        assert!(!ranges.permits_data(group*32768,1));
+        assert!(!ranges.permits_data(group*32768+1,1));
+    }
+    assert!(ranges.permits_data(2*32768,1));
+    assert!(ranges.permits_data(4*32768,1));
+}

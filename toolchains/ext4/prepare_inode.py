@@ -23,4 +23,9 @@ def prepare(source,work):
     bitmap=(source/'fs/ext4/bitmap.c').read_text()
     start=bitmap.index('int ext4_inode_bitmap_csum_verify('); end=bitmap.index('\n}\n',start)+3
     funcs+=bitmap[:bitmap.index('#include')]+bitmap[start:end]+'\n'
+    balloc=(source/'fs/ext4/balloc.c').read_text()
+    funcs+=balloc[:balloc.index('#include')]
+    for name in ('static inline int test_root(', 'int ext4_bg_has_super('):
+        start=balloc.index(name); end=balloc.index('\n}\n',start)+3
+        funcs+=balloc[start:end]+'\n'
     (work/'inode_functions.h').write_text(funcs)

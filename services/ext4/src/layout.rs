@@ -1,0 +1,77 @@
+extern crate alloc;
+use alloc::vec::Vec;
+use aluminos_block::{BlockDevice,Completion};
+use core::ffi::{c_int,c_void};
+use crate::{Error,status};
+unsafe extern "C" {
+    fn aluminos_ext4_layout(s:*const c_void,len:usize,capacity:u64,out:*mut u64)->c_int;
+    fn aluminos_ext4_group_zones(s:*const c_void,len:usize,capacity:u64,group:u32,descriptor:*const c_void,out:*mut u64)->c_int;
+}
+/// Checked group-system metadata ranges for the supported disk-feature subset.
+/// Journal inode extents must be added by mount admission before publishing a
+/// volume. This does not replace inode ownership or bitmap allocation checks.
+#[derive(Debug)]
+pub struct ReservedRanges { blocks:u64, ranges:Vec<(u64,u64)> }
+impl ReservedRanges {
+    pub fn permits_data(&self,first:u64,count:u32)->bool {
+        if first==0 || count==0 {return false;}
+        let Some(end)=first.checked_add(u64::from(count)) else {return false;};
+        if end>self.blocks {return false;}
+        let index=self.ranges.partition_point(|&(_,end)| end<=first);
+        self.ranges.get(index).is_none_or(|&(start,_)| start>=end)
+    }
+}
+/// Asynchronous descriptor-table inspection. At most one poll and one page of
+/// (64) descriptors are processed per call; descriptor pages are not reread for
+/// every group. Larger volumes fail explicitly before allocating unbounded RAM.
+pub struct InspectLayout<D:BlockDevice> {
+    device:D,capacity:u64,superblock:Vec<u8>,blocks:u64,groups:u32,next:u32,
+    ranges:Vec<(u64,u64)>,terminal:bool,
+}
+impl<D:BlockDevice> InspectLayout<D> {
+    pub fn start(mut device:D)->Result<Self,Error> {
+        if device.max_transfer_sectors()<8 {return Err(Error::Unsupported);}
+        let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
+        device.try_read(2,2).map_err(Error::Io)?;
+        Ok(Self{device,capacity,superblock:Vec::new(),blocks:0,groups:0,next:0,ranges:Vec::new(),terminal:false})
+    }
+    pub fn poll(&mut self)->Result<Option<ReservedRanges>,Error> {
+        if self.terminal {return Err(Error::State);}
+        let result=self.advance();
+        if result.is_err() || matches!(result,Ok(Some(_))) {self.terminal=true;}
+        result
+    }
+    fn request_page(&mut self)->Result<(),Error> {
+        let block=1+u64::from(self.next)/64;
+        if block>=self.blocks {return Err(Error::Corrupt);}
+        self.device.try_read(block*8,8).map_err(Error::Io)
+    }
+    fn advance(&mut self)->Result<Option<ReservedRanges>,Error> {
+        let Some(done)=self.device.poll().map_err(Error::Io)? else {return Ok(None);};
+        let Completion::Read{sector,data}=done else {return Err(Error::Corrupt);};
+        if self.superblock.is_empty() {
+            if sector!=2 || data.len()!=1024 {return Err(Error::Corrupt);}
+            let mut out=[0;2];
+            // SAFETY: exact owned input and exclusive fixed output, no retention.
+            status(unsafe {aluminos_ext4_layout(data.as_ptr().cast(),1024,self.capacity,out.as_mut_ptr())})?;
+            if out[1]==0 || out[1]>4096 {return Err(Error::Unsupported);}
+            self.blocks=out[0];self.groups=out[1] as u32;
+            self.ranges.try_reserve_exact(self.groups as usize*4).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+            self.superblock=data;self.request_page()?;return Ok(None);
+        }
+        if sector!=(1+u64::from(self.next)/64)*8 || data.len()!=4096 {return Err(Error::Corrupt);}
+        let stop=(self.next+64).min(self.groups);
+        for group in self.next..stop {
+            let offset=(group as usize%64)*64;let mut out=[0;8];
+            // SAFETY: group descriptor is a complete 64-byte slice; all buffers
+            // remain owned and live for the call, and no pointers are retained.
+            status(unsafe {aluminos_ext4_group_zones(self.superblock.as_ptr().cast(),1024,self.capacity,group,data[offset..offset+64].as_ptr().cast(),out.as_mut_ptr())})?;
+            for pair in out.chunks_exact(2) {if pair[1]!=0 {self.ranges.push((pair[0],pair[0]+pair[1]));}}
+        }
+        self.next=stop;
+        if self.next<self.groups {self.request_page()?;return Ok(None);}
+        self.ranges.sort_unstable();
+        if self.ranges.windows(2).any(|w|w[0].1>w[1].0) {return Err(Error::Corrupt);}
+        Ok(Some(ReservedRanges{blocks:self.blocks,ranges:core::mem::take(&mut self.ranges)}))
+    }
+}

@@ -27,3 +27,7 @@ static inline int ext4_has_feature_metadata_csum(struct super_block *sb) {
 struct buffer_head { const unsigned char *b_data; };
 #define EXT4_INODES_PER_GROUP(sb) (EXT4_SB(sb)->s_es->s_inodes_per_group)
 #define EXT4_BG_INODE_BITMAP_CSUM_HI_END (offsetof(struct ext4_group_desc,bg_inode_bitmap_csum_hi)+2)
+typedef uint32_t ext4_group_t;
+#define le32_to_cpu(x) (x)
+static inline int ext4_has_feature_sparse_super2(struct super_block *sb) { return (EXT4_SB(sb)->s_es->s_feature_compat&0x200)!=0; }
+static inline int ext4_has_feature_sparse_super(struct super_block *sb) { return (EXT4_SB(sb)->s_es->s_feature_ro_compat&1)!=0; }

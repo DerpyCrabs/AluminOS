@@ -53,3 +53,5 @@ pub use inode::{Inode, ReadInode};
 fn status(code: c_int) -> Result<(), Error> {
     match code { 0=>Ok(()), -95=>Err(Error::Unsupported), -2=>Err(Error::NotFound), _=>Err(Error::Corrupt) }
 }
+mod layout;
+pub use layout::{InspectLayout,ReservedRanges};

@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "inode_adapter.h"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wsign-compare"
 #include "inode_functions.h"
+#pragma GCC diagnostic pop
 int aluminos_ext4_probe(const void *, size_t, uint64_t, uint64_t *);
 static int context(const void *super, size_t length, uint64_t capacity,
                    struct ext4_super_block *es, struct super_block *sb,
@@ -106,5 +109,40 @@ int aluminos_ext4_inode_view(const void *super,size_t slen,uint64_t capacity,
     if (!inode.i_links_count || inode.i_dtime) return -EINVAL;
     output[0]=inode.i_mode;
     output[1]=inode.i_size_lo|((uint64_t)inode.i_size_high<<32);
+    return 0;
+}
+int aluminos_ext4_layout(const void *super,size_t length,uint64_t capacity,uint64_t output[2]) {
+    if (!output) return -EINVAL;
+    struct ext4_super_block es; struct super_block sb; struct ext4_sb_info sbi;
+    uint64_t blocks;
+    int error=context(super,length,capacity,&es,&sb,&sbi,&blocks);
+    if (error) return error;
+    output[0]=blocks;
+    output[1]=(blocks+es.s_blocks_per_group-1)/es.s_blocks_per_group;
+    return 0;
+}
+/* Return four start/count pairs. Flex groups may put bitmap/table blocks in
+ * another group, so the native owner checks overlaps globally after collecting
+ * every descriptor. No data extent is admitted before that collection. */
+int aluminos_ext4_group_zones(const void *super,size_t length,uint64_t capacity,
+                             uint32_t group,const void *descriptor,uint64_t output[8]) {
+    if (!output) return -EINVAL;
+    uint64_t table;
+    int error=aluminos_ext4_group(super,length,capacity,group,descriptor,64,&table);
+    if (error) return error;
+    struct ext4_super_block es; struct super_block sb; struct ext4_sb_info sbi;
+    uint64_t blocks;
+    error=context(super,length,capacity,&es,&sb,&sbi,&blocks);
+    if (error) return error;
+    struct ext4_group_desc gd; __builtin_memcpy(&gd,descriptor,64);
+    uint64_t groups=(blocks+es.s_blocks_per_group-1)/es.s_blocks_per_group;
+    uint64_t zones[8]={gd.bg_block_bitmap_lo|((uint64_t)gd.bg_block_bitmap_hi<<32),1,
+        gd.bg_inode_bitmap_lo|((uint64_t)gd.bg_inode_bitmap_hi<<32),1,
+        table,es.s_inodes_per_group/16,(uint64_t)group*es.s_blocks_per_group,0};
+    if (ext4_bg_has_super(&sb,group)) zones[7]=1+(groups+63)/64+es.s_reserved_gdt_blocks;
+    for (unsigned i=0;i<8;i+=2) {
+        if (zones[i]>blocks || zones[i+1]>blocks-zones[i]) return -EINVAL;
+    }
+    __builtin_memcpy(output,zones,sizeof(zones));
     return 0;
 }
