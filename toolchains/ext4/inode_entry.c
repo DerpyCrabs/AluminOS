@@ -201,7 +201,7 @@ static int native_inode_touch(const void *super,size_t slen,uint64_t capacity,
     ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
     if ((raw->i_mode&0xf000)!=kind || (raw->i_mode&06000) ||
         (orphan ? (raw->i_links_count||link) : (!raw->i_links_count||raw->i_dtime)) ||
-        (raw->i_flags&~(0x80000U|0x40U|0x80U)) || !(raw->i_flags&0x80000U) ||
+        (kind==0xa000 ? (raw->i_flags!=0&&raw->i_flags!=0x80000U) : ((raw->i_flags&~(0x80000U|0x40U|0x80U)) || !(raw->i_flags&0x80000U))) ||
         !EXT4_FITS_IN_INODE(raw,&ei,i_mtime_extra) ||
         !EXT4_FITS_IN_INODE(raw,&ei,i_ctime_extra)) return -EOPNOTSUPP;
     if(link) {
@@ -224,12 +224,16 @@ int aluminos_ext4_inode_touch(const void *s,size_t len,uint64_t capacity,uint32_
 }
 int aluminos_ext4_namespace_touch(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns,int directory) {
     if(directory!=0&&directory!=1)return -EINVAL;
-    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,directory?0x4000:0x8000,directory,0,0);
+    if(!raw||length!=256)return -EINVAL;
+    uint16_t mode;__builtin_memcpy(&mode,raw,2);
+    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,directory?0x4000:(mode&0xf000)==0xa000?0xa000:0x8000,directory,0,0);
 }
 
 int aluminos_ext4_inode_links_change(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns,int delta) {
     if(delta!=1&&delta!=-1)return -EINVAL;
-    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,0x8000,0,delta,0);
+    if(!raw||length!=256)return -EINVAL;
+    uint16_t mode;__builtin_memcpy(&mode,raw,2);
+    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,(mode&0xf000)==0xa000?0xa000:0x8000,0,delta,0);
 }
 
 /* Retire an already reclaimed, last-linked regular inode. The name removal
@@ -300,7 +304,7 @@ int aluminos_ext4_bitmap_change(void *super,size_t slen,uint64_t capacity,
     return 0;
 }
 
-/* Release only an already retired regular inode. The native transaction owner
+/* Release only an already retired regular inode or symlink. The native transaction owner
  * must remove its last name, reclaim all data/tree blocks, detach any orphan
  * entry and retire all open handles before publishing these staged buffers.
  * No I/O occurs here; all rejection paths preserve all caller bytes. */
@@ -314,13 +318,15 @@ int aluminos_ext4_inode_release(void *super,size_t slen,uint64_t capacity,
     error=aluminos_ext4_inode_allocated(super,slen,capacity,number,descriptor,data,length);if(error)return error;
     error=aluminos_ext4_inode(super,slen,capacity,number,raw,rlen);if(error)return error;
     struct ext4_inode inode;__builtin_memcpy(&inode,raw,sizeof(inode));
-    if((inode.i_mode&0xf000)!=0x8000||inode.i_links_count||!inode.i_dtime||
+    int inline_link=(inode.i_mode&0xf000)==0xa000&&inode.i_flags==0;
+    if(((inode.i_mode&0xf000)!=0x8000&&(inode.i_mode&0xf000)!=0xa000)||inode.i_links_count||!inode.i_dtime||
        inode.i_size_lo||inode.i_size_high||inode.i_blocks_lo||inode.i_blocks_high||
        inode.i_file_acl_lo||inode.osd2.linux2.l_i_file_acl_high||
-       (inode.i_flags&~(0x80000U|0x40U|0x80U))||!(inode.i_flags&0x80000U))return -EOPNOTSUPP;
+       (!inline_link&&((inode.i_flags&~(0x80000U|0x40U|0x80U))||!(inode.i_flags&0x80000U))))return -EOPNOTSUPP;
     /* Empty inline extent root: reject any remaining leaf/index records. */
     const unsigned char *tree=(const unsigned char *)inode.i_block;
-    if(tree[0]!=0x0a||tree[1]!=0xf3||tree[2]||tree[3]||tree[4]!=4||tree[5]||tree[6]||tree[7])return -EINVAL;
+    if(inline_link){for(unsigned i=0;i<60;i++)if(tree[i])return -EINVAL;}
+    else if(tree[0]!=0x0a||tree[1]!=0xf3||tree[2]||tree[3]||tree[4]!=4||tree[5]||tree[6]||tree[7])return -EINVAL;
     struct ext4_group_desc gd;__builtin_memcpy(&gd,descriptor,64);
     union {uint32_t align[1024];unsigned char bytes[4096];} bitmap;
     __builtin_memcpy(bitmap.bytes,data,4096);
@@ -755,4 +761,26 @@ int aluminos_ext4_symlink_view(const void *s,size_t len,uint64_t capacity,uint32
     if(error!=1)return error<0?error:-EINVAL;
     error=aluminos_ext4_extent_limit(root,60,1);if(error)return error;
     *physical=out[0];return 0;
+}
+
+/* Last-link symlink retirement after the native owner staged its exact block
+ * release. Never dereference the target; short links have no data allocation. */
+int aluminos_ext4_symlink_retire(const void *s,size_t len,uint64_t capacity,uint32_t number,void *data,size_t length,uint32_t released,uint64_t seconds,uint32_t ns,int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    uint64_t physical;int error=aluminos_ext4_symlink_view(s,len,capacity,number,data,length,valid,owner,&physical);if(error)return error;
+    if(released!=(physical?1U:0U))return -EINVAL;
+    union {struct ext4_inode raw;unsigned char bytes[256];} storage;__builtin_memcpy(storage.bytes,data,256);
+    struct ext4_inode *raw=&storage.raw;
+    if(raw->i_links_count!=1)return -EINVAL;
+    error=native_inode_touch(s,len,capacity,number,storage.bytes,256,seconds,ns,0xa000,0,0,0);if(error)return error;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
+    error=context(s,len,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
+    if(number<es.s_first_ino||number==es.s_journal_inum)return -EINVAL;
+    if(seconds<=es.s_inodes_count)return -EOPNOTSUPP;
+    struct ext4_inode_info ei={.i_csum_seed=ext4_chksum(sbi.s_csum_seed,&number,4),.i_dtime=(uint32_t)seconds,.i_extra_isize=raw->i_extra_isize,
+        .vfs_inode={.i_sb=&sb,.i_nlink=0,.i_blocks=0,.i_blkbits=12,.native_flags=raw->i_flags}};
+    ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
+    ext4_isize_set(raw,0);error=ext4_inode_blocks_set(raw,&ei);if(error)return error;
+    if(physical){error=aluminos_ext4_extent_new_root(raw->i_block,60);if(error)return error;}else{__builtin_memset(raw->i_block,0,60);}
+    native_inode_links_set(raw,&ei.vfs_inode);native_inode_dtime_set(raw,&ei);ext4_inode_csum_set(&ei.vfs_inode,raw,&ei);
+    __builtin_memcpy(data,storage.bytes,256);return 0;
 }

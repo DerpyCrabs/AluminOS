@@ -37,6 +37,7 @@ impl<D:BlockDevice> ReadInode<D> {
         let mut original=Vec::new();original.try_reserve_exact(superblock.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;original.extend_from_slice(superblock);
         let mut op=Self::start(device,number)?;op.owned=Some((original,orphan));Ok(op)
     }
+    pub(crate) fn metadata(&self)->(&[u8],u64){(&self.superblock,self.capacity)}
     pub(crate) fn into_device(self)->D { self.device }
     pub(crate) fn into_parts(self)->(D,Vec<u8>) {(self.device,self.superblock)}
     fn submit(&mut self,block:u64,phase:Phase)->Result<(),Error> {

@@ -7,6 +7,8 @@ use super::{ReadHandle,valid,aluminos_ext4_extent_step,aluminos_ext4_extent_limi
 use crate::{Error,Inode,ReservedRanges,OpenJournal,Commit,Committed,status};
 use crate::journal::JournalBlock;
 unsafe extern "C" {
+    fn aluminos_ext4_symlink_view(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*const c_void,rlen:usize,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,physical:*mut u64)->c_int;
+    fn aluminos_ext4_symlink_retire(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,released:u32,sec:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_recovery_update(actual:*const c_void,staged:*const c_void,capacity:u64,out:*mut c_void)->c_int;
     fn aluminos_ext4_orphan_shrink(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,root:*const c_void,size:u64,released:u32,sec:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_orphan_retire(s:*mut c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,previous:u32,p:*mut c_void,plen:usize,sec:u64,ns:u32)->c_int;
@@ -53,7 +55,7 @@ impl<D:BlockDevice> Truncate<D> {
         if inode.raw[104..108]!=[0;4]||inode.raw[118..120]!=[0;2]{return Err(Error::Unsupported);}
         let depth=u32::from(u16at(&inode.root,6));
         let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
-        let mut nodes=Vec::new();push(&mut nodes,Node{block:None,up:0,depth,key:0,limit:1u64<<32,data:copy(&inode.root)?,changed:false})?;
+        let mut nodes=Vec::new();if inode.mode&0xf000!=0xa000{push(&mut nodes,Node{block:None,up:0,depth,key:0,limit:1u64<<32,data:copy(&inode.root)?,changed:false})?;}
         Ok(Truncate{device:Some(device),inode,ranges,size,sec,ns,capacity,nodes,cursor:0,stage:0,expected:0,blocks:Vec::new(),allocations:Vec::new(),free:Vec::new(),next:0,released:0,tail:None,namespace:None,orphan:None,predecessor:None,journal:None,open:None,commit:None})
     }
     pub(super) fn reclaim(device:D,inode:Inode,ranges:ReservedRanges,pages:Vec<JournalBlock>,parent:Inode,sec:u64,ns:u32)->Result<Self,Error>{
@@ -147,7 +149,11 @@ impl<D:BlockDevice> Truncate<D> {
                 }
                 if self.orphan.is_some(){let actual=copy(&data[1024..2048])?;if self.predecessor.is_none()&&u32at(&actual,232)!=self.inode.number{return Err(Error::Corrupt)}let view=crate::recovery::inspection_view(&actual,self.capacity)?;data[1024..2048].copy_from_slice(&view);self.orphan=Some(actual);}
                 let mut layout=[0;3];status(unsafe{aluminos_ext4_layout(data[1024..2048].as_ptr().cast(),1024,self.capacity,layout.as_mut_ptr())})?;self.stage_block(0,&data)?;if let Some((pages,_))=&mut self.namespace{let pages=core::mem::take(pages);for page in pages{self.stage_block(page.block,&page.bytes)?;}}self.stage=2;},
-            2=>{if self.cursor==self.nodes.len(){self.prepare()?;self.stage=4;}else if self.nodes[self.cursor].data.is_empty(){self.submit(self.nodes[self.cursor].block.ok_or(Error::State)?,3)?;}else{self.inspect()?;self.cursor+=1;}},
+            2=>{if self.inode.mode&0xf000==0xa000{
+                if self.namespace.is_none()||self.orphan.is_some()||self.size!=0{return Err(Error::Unsupported)}
+                let mut physical=0;status(unsafe{aluminos_ext4_symlink_view(self.blocks[0].bytes[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,self.inode.raw.as_ptr().cast(),256,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast(),&mut physical)})?;
+                if physical!=0{if self.blocks.iter().any(|p|p.block==physical){return Err(Error::Corrupt)}push(&mut self.free,(physical,1))?;self.released=1;}self.stage=4;return Ok(None)
+            }if self.cursor==self.nodes.len(){self.prepare()?;self.stage=4;}else if self.nodes[self.cursor].data.is_empty(){self.submit(self.nodes[self.cursor].block.ok_or(Error::State)?,3)?;}else{self.inspect()?;self.cursor+=1;}},
             3=>if let Some(data)=self.read()?{self.nodes[self.cursor].data=data;self.inspect()?;self.cursor+=1;self.stage=2;},
             4=>{
                 if self.next==self.free.len(){self.stage=6;return Ok(None)}
@@ -209,11 +215,17 @@ impl<D:BlockDevice> Truncate<D> {
                     let (journal,_)=self.journal.take().ok_or(Error::State)?;let device=self.device.take().ok_or(Error::State)?;
                     self.commit=Some(journal.bind(device).commit(&self.blocks,self.sec,self.ns)?);self.blocks=Vec::new();self.free=Vec::new();self.stage=9;return Ok(None)
                 }
+                if self.inode.mode&0xf000==0xa000{
+                    status(unsafe{aluminos_ext4_symlink_retire((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(index)).bytes)[offset..offset+256].as_mut_ptr().cast(),256,self.released,self.sec,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                }else{
                 status(unsafe{aluminos_ext4_inode_shrink((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(index)).bytes)[offset..offset+256].as_mut_ptr().cast(),256,self.inode.root.as_ptr().cast(),self.size,self.released,self.sec,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
+                }
                 if let Some((di,bi,descriptor_offset))=release {
                     // Distinct admitted metadata blocks; all pointers refer to
                     // private pages and no allocation occurs during C calls.
+                    if self.inode.mode&0xf000!=0xa000{
                     status(unsafe{aluminos_ext4_inode_retire((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(index)).bytes)[offset..offset+256].as_mut_ptr().cast(),256,self.sec,self.ns)})?;
+                    }
                     status(unsafe{aluminos_ext4_inode_release((&mut (*pages).bytes)[1024..2048].as_mut_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(di)).bytes)[descriptor_offset..descriptor_offset+64].as_mut_ptr().cast(),64,(*pages.add(bi)).bytes.as_mut_ptr().cast(),4096,(&(*pages.add(index)).bytes)[offset..offset+256].as_ptr().cast(),256)})?;
                     let parent=&self.namespace.as_ref().ok_or(Error::State)?.1;let pi=self.index(parent.disk_block).ok_or(Error::State)?;
                     if self.blocks[pi].bytes[parent.disk_offset..parent.disk_offset+256]!=parent.raw{return Err(Error::Corrupt)}

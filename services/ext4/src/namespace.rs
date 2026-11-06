@@ -8,6 +8,7 @@ use crate::{Error,Inode,ReadInode,InspectFile,FileEvent,OpenJournal,Commit,Commi
 use crate::journal::JournalBlock;
 use super::Reading;
 unsafe extern "C" {
+    fn aluminos_ext4_symlink_view(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*const c_void,rlen:usize,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,physical:*mut u64)->c_int;
     fn aluminos_ext4_orphan_add(s:*mut c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,seconds:u64,ns:u32)->c_int;
     fn aluminos_ext4_inode_links_change(input:*const c_void,length:usize,capacity:u64,number:u32,raw:*mut c_void,len:usize,seconds:u64,nanoseconds:u32,delta:c_int)->c_int;
     fn aluminos_ext4_namespace_touch(input:*const c_void,length:usize,capacity:u64,number:u32,raw:*mut c_void,len:usize,seconds:u64,nanoseconds:u32,directory:c_int)->c_int;
@@ -35,7 +36,7 @@ fn name(bytes:&[u8])->Result<Vec<u8>,Error> {
 impl<D:BlockDevice> Change<D> {
     /// The caller owns namespace permission checks. This initial operation admits
     /// a clean volume, a linear directory of at most 64 blocks, and a regular
-    /// source inode. Existing destinations and unsupported layouts fail closed.
+    /// or symlink source inode. Existing destinations and unsupported layouts fail closed.
     pub fn start(device:D,directory:u32,old:&[u8],new:&[u8],seconds:u64,ns:u32)->Result<Self,Error> {
         Self::between(device,directory,old,directory,new,seconds,ns)
     }
@@ -140,7 +141,12 @@ impl<D:BlockDevice> Change<D> {
             },
             State::Target(mut open)=>{
                 if let Some(target)=open.poll()? {
-                    if target.mode&0xf000!=0x8000{self.state=State::Rejected(open.into_device());return Err(Error::Unsupported);}
+                    if !matches!(target.mode&0xf000,0x8000|0xa000){self.state=State::Rejected(open.into_device());return Err(Error::Unsupported);}
+                    if target.mode&0xf000==0xa000{
+                        let (s,capacity)=open.metadata();let mut physical=0;
+                        let rc=unsafe{aluminos_ext4_symlink_view(s.as_ptr().cast(),s.len(),capacity,target.number,target.raw.as_ptr().cast(),256,super::valid,(self.ranges.as_ref().ok_or(Error::State)? as *const ReservedRanges).cast_mut().cast(),&mut physical)};
+                        if rc==-95{self.state=State::Rejected(open.into_device());return Err(Error::Unsupported)}status(rc)?;
+                    }
                     let last=self.kind==Kind::Unlink&&u16::from_le_bytes(target.raw[26..28].try_into().unwrap())==1;
                     if last&&self.open_inodes.contains(&target.number){self.retain=Some(target.number);}
                     if self.retain.is_some_and(|number|number!=target.number||!last){self.state=State::Rejected(open.into_device());return Err(Error::Unsupported)}

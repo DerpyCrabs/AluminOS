@@ -2508,3 +2508,48 @@ fn symlink_resolution_limits_and_wrong_components_preserve_session(){
     }
     assert_eq!(state.borrow().writes,writes);session.close(root).unwrap();session.close(old).unwrap();assert!(session.release().is_ok());
 }
+
+#[test]
+fn symlink_rename_hardlink_and_last_unlink_preserve_target_and_release_storage(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{for long in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let expected=read_named(fresh_stable(state.borrow().stable.clone()),"/lost+found/nested");let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        session.open_directory("/lost+found").unwrap();let SessionEvent::Opened(dir)=session_event(&mut session)else{panic!("dir")};
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        let target=if long{format!("/{}lost+found/nested","./".repeat(40))}else{"/lost+found/nested".into()};
+        let before=state.borrow().stable[&2].clone();let mut reused=None;
+        for _ in 0..2{
+            session.symlink(root,"source",target.as_bytes(),create_options()).unwrap();let SessionEvent::Created{inode,..}=session_event(&mut session)else{panic!("created")};if let Some(old)=reused{assert_eq!(inode,old)}reused=Some(inode);
+            session.link(root,"source",dir,"alias",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Linked{..}));
+            session.rename_to_noreplace(root,"source",dir,"moved",123456791,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Renamed{..}));
+            session.readlink(dir,"moved").unwrap();assert!(matches!(session_event(&mut session),SessionEvent::ReadLink(bytes) if bytes==target.as_bytes()));
+            session.unlink(dir,"moved",123456792,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+            session.readlink(dir,"alias").unwrap();assert!(matches!(session_event(&mut session),SessionEvent::ReadLink(bytes) if bytes==target.as_bytes()));
+            session.open_path("/lost+found/alias").unwrap();let SessionEvent::Opened(file)=session_event(&mut session)else{panic!("target")};
+            session.unlink(dir,"alias",123456793,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+            session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==expected[..4]));session.close(file).unwrap();
+        }
+        let after=state.borrow().stable[&2].clone();assert_eq!(&after[12..20],&before[12..20],"free block/inode counters did not recover");
+        session.close(old).unwrap();if orphan{assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==old));}session.close(dir).unwrap();session.close(root).unwrap();assert!(session.release().is_ok());
+        assert_eq!(read_named(fresh_stable(state.borrow().stable.clone()),"/lost+found/nested"),expected);
+        let path=save_image(&state.borrow(),&format!("symlink-lifecycle-{orphan}-{long}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+    }}
+}
+#[test]
+fn symlink_last_unlink_is_atomic_across_power_cuts(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{for length in [59,60]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,_old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        let target=vec![b'x';length];session.symlink(root,"victim",&target,create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        session.unlink(root,"victim",123456790,0).unwrap();let mut cuts=Vec::new();let mut finished=false;
+        for _ in 0..10000{let done=session.poll().unwrap();let ack=matches!(done,Some(SessionEvent::Unlinked{..}));assert!(done.is_none()||ack);let s=state.borrow();cuts.push((s.stable.clone(),ack));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));if ack{finished=true;break}}
+        assert!(finished);cuts.dedup();
+        for (index,(stable,ack)) in cuts.into_iter().enumerate(){
+            let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;let dirty=reboot.borrow().stable[&2][96]&4!=0;let disk=if orphan{clear_orphans(disk)}else if dirty{clean_disk(disk)}else{disk};
+            let (read,old)=ReadSession::from_handle(open_named(disk,"/lost+found/nested")).unwrap();let mut read=read.into_writable().ok().unwrap();read.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut read)else{panic!("root")};read.readlink(root,"victim").unwrap();let mut exists=false;let mut resolved=false;
+            for _ in 0..1000{match read.poll(){Ok(None)=>{},Ok(Some(SessionEvent::ReadLink(bytes)))=>{assert_eq!(bytes,target);exists=true;resolved=true;break},Err(Error::NotFound)=>{resolved=true;break},_=>panic!("partial symlink unlink")}}assert!(resolved);if ack{assert!(!exists)}read.close(root).unwrap();read.close(old).unwrap();assert!(read.release().is_ok());
+            let path=save_image(&reboot.borrow(),&format!("symlink-unlink-cut-{orphan}-{length}-{index}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+        }
+    }}
+}
