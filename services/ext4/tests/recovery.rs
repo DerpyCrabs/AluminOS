@@ -2772,3 +2772,55 @@ fn owner_preserves_session_after_lookup_error_and_waits_for_orphan_close(){
     for _ in 0..10000{owner.poll();if let Some((id,result))=owner.take(){assert_eq!(id,ids[index]);match(index,result){(0,Err(Error::NotFound))=>{},(1,Ok(SessionEvent::Unlinked{..}))=>{},(2,Ok(SessionEvent::Read(bytes)))=>assert_eq!(bytes,b"RRRR"),(3,Ok(SessionEvent::Closed(id)))=>assert_eq!(id,file),(4,Ok(SessionEvent::Closed(id)))=>assert_eq!(id,root),_=>panic!("orphan queue outcome")};index+=1;if index==ids.len(){break}}}
     assert_eq!(index,ids.len());assert!(!owner.failed());assert!(owner.into_session().ok().unwrap().release().is_ok());
 }
+
+#[test]
+fn mailbox_keeps_capacity_until_client_consumes_and_rejects_foreign_tickets(){
+    use aluminos_ext4::{ReadSession,owner::{Owner,Request,MAX_REQUESTS},mailbox::{Mailbox,Worker}};
+    let (disk,_)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();let mut worker=Worker::new(owner).ok().unwrap();
+    let mut mailbox=Mailbox::new().unwrap();let mut foreign=Mailbox::new().unwrap();let mut tickets=Vec::new();
+    for _ in 0..MAX_REQUESTS{tickets.push(mailbox.submit(Request::Read{file,offset:0,length:4}).ok().unwrap());}
+    assert!(mailbox.take(tickets[0]).unwrap().is_none());assert!(matches!(foreign.take(tickets[0]),Err(Error::State)));
+    while let Some(request)=mailbox.dispatch(){assert!(worker.accept(request).is_ok());}
+    assert_eq!(mailbox.outstanding(),MAX_REQUESTS);assert_eq!(mailbox.reserved_payload(),MAX_REQUESTS*4);assert!(mailbox.submit(Request::Metadata(file)).is_err());
+    let mut count=0;for _ in 0..10000{if let Some(reply)=worker.poll(){assert_eq!(reply.ticket(),tickets[count]);let reply=foreign.publish(reply).err().unwrap();assert!(mailbox.publish(reply).is_ok());count+=1;if count==MAX_REQUESTS{break}}}assert_eq!(count,MAX_REQUESTS);
+    assert!(mailbox.submit(Request::Metadata(file)).is_err());
+    for ticket in tickets.into_iter().rev(){assert!(matches!(mailbox.take(ticket),Ok(Some(Ok(aluminos_ext4::SessionEvent::Read(bytes)))) if bytes==b"RRRR"));assert!(matches!(mailbox.take(ticket),Err(Error::State)));}
+    assert_eq!(mailbox.reserved_payload(),0);let mut session=worker.into_owner().ok().unwrap().into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+}
+#[test]
+fn mailbox_concurrent_clients_receive_only_their_results(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request},mailbox::{Mailbox,Worker}};
+    use std::sync::{Mutex,Condvar,atomic::{AtomicUsize,Ordering}};
+    let (disk,_)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();let mut worker=Worker::new(owner).ok().unwrap();
+    let mailbox=Mutex::new(Mailbox::new().unwrap());let changed=Condvar::new();let done=AtomicUsize::new(0);let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
+    std::thread::scope(|scope|{
+        for client in 0..8{let mailbox=&mailbox;let changed=&changed;let done=&done;scope.spawn(move||{
+            for iteration in 0..24{
+                let length=1+client*24+iteration;let mut request=Request::Read{file,offset:0,length};
+                let mut guard=mailbox.lock().unwrap();let ticket=loop{match guard.submit(request){Ok(ticket)=>break ticket,Err((Error::Io(Io::Resources),returned))=>{request=returned;assert!(std::time::Instant::now()<deadline);guard=changed.wait_timeout(guard,std::time::Duration::from_millis(100)).unwrap().0},_=>panic!("admission")}};
+                let result=loop{if let Some(result)=guard.take(ticket).unwrap(){break result}assert!(std::time::Instant::now()<deadline);guard=changed.wait_timeout(guard,std::time::Duration::from_millis(100)).unwrap().0};
+                drop(guard);changed.notify_all();let SessionEvent::Read(bytes)=result.unwrap()else{panic!("client result")};assert_eq!(bytes,vec![b'R';length]);
+            }done.fetch_add(1,Ordering::Release);
+        });}
+        while done.load(Ordering::Acquire)!=8{
+            assert!(std::time::Instant::now()<deadline);
+            let submission={mailbox.lock().unwrap().dispatch()};
+            // Both accept and device polling happen after the guard is dropped.
+            if let Some(submission)=submission{assert!(worker.accept(submission).is_ok());}
+            if let Some(reply)=worker.poll(){assert!(mailbox.lock().unwrap().publish(reply).is_ok());changed.notify_all();}
+            std::thread::yield_now();
+        }
+    });
+    assert_eq!(mailbox.lock().unwrap().outstanding(),0);let mut session=worker.into_owner().ok().unwrap().into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+}
+#[test]
+fn mailbox_delivers_io_failure_to_each_waiting_client(){
+    use aluminos_ext4::{ReadSession,owner::{Owner,Request},mailbox::{Mailbox,Worker}};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut worker=Worker::new(Owner::new(session.into_writable().ok().unwrap()).ok().unwrap()).ok().unwrap();let mut mailbox=Mailbox::new().unwrap();state.borrow_mut().fail_flush=true;
+    let first=mailbox.submit(Request::Sync{file,data_only:false}).ok().unwrap();let second=mailbox.submit(Request::Read{file,offset:0,length:4}).ok().unwrap();
+    while let Some(submission)=mailbox.dispatch(){assert!(worker.accept(submission).is_ok());}
+    let mut count=0;for _ in 0..10000{if let Some(reply)=worker.poll(){assert!(mailbox.publish(reply).is_ok());count+=1;if count==2{break}}}assert_eq!(count,2);
+    assert!(matches!(mailbox.take(first),Ok(Some(Err(Error::Io(_))))));assert!(matches!(mailbox.take(second),Ok(Some(Err(Error::State)))));
+    // A request accepted after poisoning still receives a terminal reply.
+    let third=mailbox.submit(Request::Metadata(file)).ok().unwrap();assert!(worker.accept(mailbox.dispatch().unwrap()).is_ok());assert!(mailbox.publish(worker.poll().unwrap()).is_ok());assert!(matches!(mailbox.take(third),Ok(Some(Err(Error::State)))));assert_eq!(mailbox.outstanding(),0);
+}

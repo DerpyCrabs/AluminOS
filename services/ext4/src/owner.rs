@@ -34,7 +34,7 @@ pub enum Request {
 impl Request {
     // Bound retained capacities, not only lengths. Result storage is reserved
     // until the client takes completion; the session working set is separate.
-    fn charge(&self) -> Result<usize, Error> {
+    pub(crate) fn charge(&self) -> Result<usize, Error> {
         let string = |s: &String, max| if s.len() <= max { Ok(s.capacity()) } else { Err(Error::Unsupported) };
         let pair = |a: &String, b: &String| string(a,255)?.checked_add(string(b,255)?).ok_or(Error::Io(aluminos_block::Error::Resources));
         let amount = match self {

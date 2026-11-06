@@ -79,3 +79,5 @@ pub use commit::{OpenJournal,WriteJournal,Commit,Committed};
 
 mod orphan;
 pub use orphan::{InspectOrphans,OrphanChain,ReclaimOrphan};
+
+pub mod mailbox;

@@ -1,0 +1,105 @@
+//! Fixed storage for transfers across a runtime-provided mailbox lock.
+//! Take a Submission under the lock, release it, then call Worker::accept/poll.
+//! Publish replies under the lock; wake/park clients only after releasing it.
+//! Tickets identify operations, not security principals. The runtime must bind
+//! them to clients and must not discard accepted operations on client timeout.
+use core::sync::atomic::{AtomicU64, Ordering};
+use aluminos_block::BlockDevice;
+use crate::{Error, SessionEvent, owner::{Owner, Request, RequestId, MAX_REQUESTS, MAX_PAYLOAD_BYTES}};
+
+static NEXT_MAILBOX: AtomicU64 = AtomicU64::new(1);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket { mailbox: u64, sequence: u64 }
+enum State { Queued(Request), Dispatched, Finished(Result<SessionEvent, Error>) }
+struct Slot { ticket: Ticket, charge: usize, state: State }
+pub struct Submission { ticket: Ticket, request: Request }
+pub struct Reply { ticket: Ticket, result: Result<SessionEvent, Error> }
+impl Reply { pub fn ticket(&self) -> Ticket { self.ticket } }
+
+/// No allocation, I/O or waiting in transfer methods. Accepted payload remains
+/// charged while in the worker and after publication until the client takes it.
+pub struct Mailbox {
+    identity: u64,
+    next: u64,
+    payload: usize,
+    slots: [Option<Slot>; MAX_REQUESTS],
+}
+impl Mailbox {
+    pub fn new() -> Result<Self, Error> {
+        let identity = NEXT_MAILBOX.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| Error::State)?;
+        Ok(Self { identity, next: 1, payload: 0, slots: core::array::from_fn(|_| None) })
+    }
+    pub fn outstanding(&self) -> usize { self.slots.iter().flatten().count() }
+    pub fn reserved_payload(&self) -> usize { self.payload }
+    pub fn submit(&mut self, request: Request) -> Result<Ticket, (Error, Request)> {
+        let charge = match request.charge() { Ok(n) => n, Err(e) => return Err((e, request)) };
+        if self.next == 0 || charge > MAX_PAYLOAD_BYTES - self.payload { return Err((Error::Io(aluminos_block::Error::Resources), request)) }
+        let Some(slot) = self.slots.iter_mut().find(|s| s.is_none()) else { return Err((Error::Io(aluminos_block::Error::Resources), request)) };
+        let ticket = Ticket { mailbox: self.identity, sequence: self.next };
+        self.next = self.next.checked_add(1).unwrap_or(0);
+        *slot = Some(Slot { ticket, charge, state: State::Queued(request) });
+        self.payload += charge;
+        Ok(ticket)
+    }
+    /// FIFO, including when freed slots are reused. Moving a request out does
+    /// not release admission capacity or permit reuse of its ticket.
+    pub fn dispatch(&mut self) -> Option<Submission> {
+        let slot = self.slots.iter_mut().flatten().filter(|s| matches!(s.state, State::Queued(_))).min_by_key(|s| s.ticket.sequence)?;
+        let State::Queued(request) = core::mem::replace(&mut slot.state, State::Dispatched) else { unreachable!() };
+        Some(Submission { ticket: slot.ticket, request })
+    }
+    /// Invalid/foreign delivery returns the reply intact; no destructor runs
+    /// under the mailbox lock. Publication alone does not wake a client.
+    pub fn publish(&mut self, reply: Reply) -> Result<Ticket, Reply> {
+        let Some(slot) = self.slots.iter_mut().flatten().find(|s| s.ticket == reply.ticket && matches!(s.state, State::Dispatched)) else { return Err(reply) };
+        slot.state = State::Finished(reply.result);
+        Ok(reply.ticket)
+    }
+    /// None means still queued/in flight. An invalid or already consumed
+    /// ticket is an error, never an indefinite wait. Completion is consumed once.
+    pub fn take(&mut self, ticket: Ticket) -> Result<Option<Result<SessionEvent, Error>>, Error> {
+        let Some(index) = self.slots.iter().position(|s| s.as_ref().is_some_and(|s| s.ticket == ticket)) else { return Err(Error::State) };
+        if !matches!(self.slots[index].as_ref().unwrap().state, State::Finished(_)) { return Ok(None) }
+        let slot = self.slots[index].take().unwrap();
+        self.payload -= slot.charge;
+        let State::Finished(result) = slot.state else { unreachable!() };
+        Ok(Some(result))
+    }
+}
+
+enum Work { Running(RequestId, Ticket), Ready(Reply) }
+/// Private device/session owner. This type deliberately contains no reference
+/// to Mailbox, making disk I/O independent of its runtime lock's lifetime.
+pub struct Worker<D: BlockDevice> { owner: Owner<D>, work: [Option<Work>; MAX_REQUESTS] }
+impl<D: BlockDevice> Worker<D> {
+    pub fn new(owner: Owner<D>) -> Result<Self, Owner<D>> {
+        if owner.outstanding() != 0 { return Err(owner) }
+        Ok(Self { owner, work: core::array::from_fn(|_| None) })
+    }
+    /// Outside the mailbox lock. A full worker returns ownership for retry;
+    /// filesystem admission errors become ordinary replies to the client.
+    pub fn accept(&mut self, submission: Submission) -> Result<(), Submission> {
+        let Some(slot) = self.work.iter_mut().find(|s| s.is_none()) else { return Err(submission) };
+        let Submission { ticket, request } = submission;
+        *slot = Some(match self.owner.submit(request) {
+            Ok(id) => Work::Running(id, ticket),
+            Err((error, _request)) => Work::Ready(Reply { ticket, result: Err(error) }),
+        });
+        Ok(())
+    }
+    pub fn poll(&mut self) -> Option<Reply> {
+        if let Some(slot) = self.work.iter_mut().find(|s| matches!(s, Some(Work::Ready(_)))) {
+            let Some(Work::Ready(reply)) = slot.take() else { unreachable!() };
+            return Some(reply)
+        }
+        self.owner.poll();
+        let (id, result) = self.owner.take()?;
+        let slot = self.work.iter_mut().find(|s| matches!(s, Some(Work::Running(found, _)) if *found == id)).expect("worker owns all accepted requests");
+        let Some(Work::Running(_, ticket)) = slot.take() else { unreachable!() };
+        Some(Reply { ticket, result })
+    }
+    pub fn into_owner(self) -> Result<Owner<D>, Self> {
+        if self.work.iter().any(Option::is_some) { return Err(self) }
+        Ok(self.owner)
+    }
+}

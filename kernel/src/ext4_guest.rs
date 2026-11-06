@@ -276,14 +276,17 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     for _ in 0..2_000_000{if let Some(bytes)=handle.poll_read().map_err(|_|"namespace reread poll")?{if bytes!=data{return Err("namespace reread content")}verified=true;break}}
     if !verified{return Err("namespace reread timeout")}
     let (session,id)=ReadSession::from_handle(handle).map_err(|_|"owner adopt")?;
-    let mut owner=aluminos_ext4::owner::Owner::new(session.into_writable().map_err(|_|"owner writable")?).map_err(|_|"owner start")?;
+    let owner=aluminos_ext4::owner::Owner::new(session.into_writable().map_err(|_|"owner writable")?).map_err(|_|"owner start")?;
     use aluminos_ext4::owner::Request;
+    let mut mailbox=aluminos_ext4::mailbox::Mailbox::new().map_err(|_|"mailbox start")?;
+    let mut worker=aluminos_ext4::mailbox::Worker::new(owner).map_err(|_|"worker start")?;
     let mut ids=alloc::vec::Vec::new();
-    for request in [Request::Read{file:id,offset:0,length:64},Request::Metadata(id),Request::Sync{file:id,data_only:false},Request::Close(id)]{ids.push(owner.submit(request).map_err(|_|"owner submit")?);}
+    for request in [Request::Read{file:id,offset:0,length:64},Request::Metadata(id),Request::Sync{file:id,data_only:false},Request::Close(id)]{ids.push(mailbox.submit(request).map_err(|_|"owner submit")?);}
+    while let Some(submission)=mailbox.dispatch(){worker.accept(submission).map_err(|_|"worker capacity")?;}
     let mut completed=0;
-    for _ in 0..2_000_000{owner.poll();if let Some((ticket,result))=owner.take(){if ticket!=ids[completed]{return Err("owner ordering")}match(completed,result.map_err(|_|"owner request")?){(0,SessionEvent::Read(bytes)) if bytes==data[..64]=>{},(1,SessionEvent::Metadata(stat)) if stat.size==4096&&stat.links==2=>{},(2,SessionEvent::Synced(file)) if file==id=>{},(3,SessionEvent::Closed(file)) if file==id=>{},_=>return Err("owner completion")};completed+=1;if completed==4{break}}}
+    for _ in 0..2_000_000{if let Some(reply)=worker.poll(){let ticket=mailbox.publish(reply).map_err(|_|"mailbox publish")?;let result=mailbox.take(ticket).map_err(|_|"mailbox ticket")?.ok_or("mailbox pending")?;if ticket!=ids[completed]{return Err("owner ordering")}match(completed,result.map_err(|_|"owner request")?){(0,SessionEvent::Read(bytes)) if bytes==data[..64]=>{},(1,SessionEvent::Metadata(stat)) if stat.size==4096&&stat.links==2=>{},(2,SessionEvent::Synced(file)) if file==id=>{},(3,SessionEvent::Closed(file)) if file==id=>{},_=>return Err("owner completion")};completed+=1;if completed==4{break}}}
     if completed!=4{return Err("owner timeout")}
-    let _device=owner.into_session().map_err(|_|"owner outstanding")?.release().map_err(|_|"owner release")?;
-    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo reopen=verified").map_err(|_|"console")?;
+    let _device=worker.into_owner().map_err(|_|"worker outstanding")?.into_session().map_err(|_|"owner outstanding")?.release().map_err(|_|"owner release")?;
+    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified reopen=verified").map_err(|_|"console")?;
     writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;Ok(())
 }
