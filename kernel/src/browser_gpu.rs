@@ -85,6 +85,7 @@ impl Backend {
                 let painting=self.painting.take().unwrap();
                 self.painted=self.painted.checked_add(1).ok_or(-13)?;
                 self.observe_paint(52,painting.capture.view,self.painted,painting.polls);
+                self.observe_paint(59,painting.capture.view,self.painted,image.serial());
                 if cfg!(aluminos_current_resources) && painting.capture.view==2 && self.snapshot.is_none() && self.native_snapshot_after.is_none() {
                     self.native_snapshot_after=Some(self.serials[0].checked_add(1).ok_or(-13)?);
                 }
@@ -205,6 +206,15 @@ impl Backend {
         if self.pending.get(index)!=Some(&false) || serial<=self.serials[index] {return Err(-13);}
         self.frame=serial;self.current_output=index;self.serials[index]=serial;
         self.observe(&[(44,0)]);
+        // These are the immutable images sampled by this output's commands,
+        // not all publications acknowledged when the desktop receipt retires.
+        let mut sources=0;
+        for draw in scene.draws() {
+            if let aluminos_scene::composition::Source::GpuImage {image,..}=draw.source {
+                self.observe(&[(60,image.serial())]);sources+=1;
+            }
+        }
+        self.observe(&[(61,sources)]);
         self.renderer.as_mut().ok_or(-13)?.submit_output(index,scene)?;
         self.observe(&[(45,0)]);
         self.pending[index]=true;self.expected[index]=expected;Ok(())

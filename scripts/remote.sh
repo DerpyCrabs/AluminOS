@@ -32,6 +32,21 @@ if [[ ( "$action" == vfio || "$action" == vfio-setup ) && ( "$target" != x86_64 
     echo 'vfio requires --target x86_64, no --case, and --timeout <= 300 (seconds per cycle)' >&2; exit 2
 fi
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
+# Browser builds have one engine closure. Frozen VFIO runs consume their ESP.
+if [[ -n "$browser_candidate" ]]; then
+    echo 'Retired browser candidates are unsupported; use ALUMINOS_CURRENT_ENGINE' >&2; exit 2
+fi
+for name in ALUMINOS_X86_CXX_ENTRY_ROOT ALUMINOS_X86_CXX_BRIDGE_OBJECT ALUMINOS_X86_BROWSER_CANDIDATE ALUMINOS_X86_TRIAL_STORE ALUMINOS_ARM_TRIAL_STORE; do
+    if [[ -v "$name" ]]; then echo "Retired browser selector: $name; use ALUMINOS_CURRENT_ENGINE" >&2; exit 2; fi
+done
+if [[ "$action" == build || "$action" == run || "$action" == test || "$action" == demo ]]; then
+    case "$image_case" in
+        browser*|mapping-benchmark|memory-compare|owner-ledger|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared)
+            if [[ "$action:$image_case" != run:browser-nvidia && -z ${ALUMINOS_CURRENT_ENGINE:-} ]]; then
+                echo 'Browser build requires ALUMINOS_CURRENT_ENGINE=manifest@sha256; the January engine is removed' >&2; exit 2
+            fi ;;
+    esac
+fi
 case "${ALUMINOS_MESA_BUILD:-0}" in 0|1) ;; *) echo 'ALUMINOS_MESA_BUILD must be 0 or 1' >&2; exit 2 ;; esac
 if [[ -n "$runner_override" ]]; then
     if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
@@ -73,10 +88,7 @@ if [[ "$action" == run && "$image_case" == browser-nvidia && -n ${ALUMINOS_VFIO_
     fi
 fi
 if [[ -n "$qemu_pinning" && ! "$qemu_pinning" =~ ^[0-9]+(,[0-9]+)*:[0-9]+$ ]]; then echo "Invalid pinning" >&2; exit 2; fi
-if [[ -n "$browser_candidate" ]]; then
-    [[ "$browser_candidate" =~ ^[a-zA-Z0-9_-]+@[0-9a-f]{64}$ && "$target" == aarch64 ]] || { echo 'Candidate requires aarch64 and id@sha256' >&2; exit 2; }
-    case "$action:$image_case" in build:browser*|run:browser*|test:browser*|build:mapping-benchmark|run:mapping-benchmark|test:mapping-benchmark|build:memory-compare|run:memory-compare|test:memory-compare|build:owner-ledger|run:owner-ledger|test:owner-ledger|build:smp-foreign|run:smp-foreign|test:smp-foreign|build:smp-http-stress|run:smp-http-stress|test:smp-http-stress|build:smp-browser-owner|run:smp-browser-owner|test:smp-browser-owner|build:smp-browser-shared|run:smp-browser-shared|test:smp-browser-shared) ;; *) echo 'Candidate requires a browser image build/run/test' >&2; exit 2;; esac
-fi
+
 if [[ "$image_case" == browser-smp && "$target" != x86_64 ]]; then echo 'preserved SMP browser requires x86_64' >&2;exit 2;fi
 if [[ "$action" == demo && ( "$target" != x86_64 || "$image_case" != browser ) ]]; then
     echo 'demo requires x86_64 and the complete browser image' >&2; exit 2

@@ -10,6 +10,31 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class RemoteTests(unittest.TestCase):
+    def test_browser_selection_rejects_old_engine_before_contacting_runner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory);binary=base/'bin';binary.mkdir()
+            marker=base/'contacted'
+            ssh=binary/'ssh'
+            ssh.write_text('#!/bin/sh\ntouch "$TEST_CONTACT"\nexit 99\n');ssh.chmod(0o755)
+            clean={k:v for k,v in os.environ.items() if not k.startswith('ALUMINOS_')}
+            clean.update(PATH=str(binary)+':'+clean['PATH'],TEST_CONTACT=str(marker))
+            def run(case,extra):
+                marker.unlink(missing_ok=True)
+                result=subprocess.run(['bash',str(ROOT/'scripts/remote.sh'),'build','--target','x86_64','--case',case],
+                                      env=dict(clean,**extra),capture_output=True,text=True)
+                return result,marker.exists()
+            result,contacted=run('browser',{})
+            self.assertEqual(result.returncode,2);self.assertFalse(contacted)
+            self.assertIn('ALUMINOS_CURRENT_ENGINE',result.stderr)
+            current={'ALUMINOS_CURRENT_ENGINE':'/absolute/manifest.json@'+'a'*64}
+            for key in ('ALUMINOS_ARM_BROWSER_CANDIDATE','ALUMINOS_X86_BROWSER_CANDIDATE','ALUMINOS_X86_CXX_ENTRY_ROOT'):
+                result,contacted=run('browser',dict(current,**{key:'retired'}))
+                self.assertEqual(result.returncode,2);self.assertFalse(contacted)
+                self.assertIn('Retired browser',result.stderr)
+            result,contacted=run('browser',current)
+            self.assertTrue(contacted,result.stdout+result.stderr)
+            self.assertNotEqual(result.returncode,0)
+
     def test_incremental_sync_deletions_cache_and_current_results(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

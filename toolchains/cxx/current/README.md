@@ -5,6 +5,12 @@ at the start of the November 2026 upgrade. Dependencies include ICU 78.3 and
 Skia 148. This port replaces the January browser; do not add an old-engine
 fallback. Generic native libc/toolchain inputs are reused, not the old browser.
 
+Normal browser builds require `ALUMINOS_CURRENT_ENGINE=manifest@sha256`.
+The runner rejects retired ARM/x86 archive selectors before contacting a build
+host; xtask has no January browser freezer branch, and kernel linking rejects
+browser inputs without the current-engine marker. The frozen VFIO ESP remains
+a separate runtime input. Profiles not ported to this engine fail explicitly.
+
 The current engine boots the GPU desktop on Mind. The January shell implementation
 and additive override build are removed. Pages, shell regions, decorations and
 popups publish GPU images into the scene. Application profile descriptors now
@@ -200,6 +206,20 @@ not sustained distinct physical scanouts for arbitrary pages. The primary final
 readback retains the launcher/task panel, readable page and decorations.
 Raw counts and the inspected image are retained in
 `target/ladybird-upgrade/buffer-pipeline-results.json` and `buffer-pipeline-final.png`.
+The longer `mind/run.IpQhrJX8` observation joins imported image identities to
+actual captured draw sources and completed output commands. Both 40-second
+cycles passed all remote validators: 4754/4752 distinct page images appeared
+in 4782/4783 completed compositions, with 28/31 repeated page frames and no
+frames missing the page. Device-clock cadence was 118.85/118.80 image changes/s;
+the largest unchanged-page intervals were 208/192 ms. Sustained 120 FPS is not
+established. The trace places the long gaps before the next producer admission,
+while native composition continues; the cause still needs investigation.
+The desktop wrapper failed after saving the successful report because its
+script was edited during execution; the transcript and `wrapper-note.txt` in
+that report preserve this separate failure. Do not rerun the guest merely to
+replace that wrapper outcome. Negative source-identity/duplicate/missing-record
+cases are covered by `tests/desktop-ux/test_page_scanouts.py`.
+
 Geometry, cross-output receipts, root-region admission and configure retries
 have executable regression coverage in desktop outputs and UX tests.
 The intermediate `mind/run.FcWdmYFN` passed host validators but failed visual

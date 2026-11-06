@@ -110,6 +110,7 @@ fn main() {
                 println!("cargo:rustc-cfg=aluminos_current_resources");
             }
         }
+        assert!(!browser || current_count.exists(), "browser requires authenticated current-engine inputs");
         let archive_count = if current_count.exists() {
             assert_eq!(target, "x86_64-unknown-none", "current engine requires x86");
             let entry=inputs.join("current-engine-entry.txt");
@@ -126,7 +127,7 @@ fn main() {
             let count: usize = fs::read_to_string(&current_count).expect("current engine count").trim().parse().expect("numeric archive count");
             assert!((1..128).contains(&count), "current engine archive count bound");
             count
-        } else if browser { 76 } else { 12 };
+        } else { 12 };
         let list = inputs.join("link-inputs.txt");
         let names = fs::read_to_string(&list).expect("native input list");
         let names: Vec<_> = names.lines().collect();

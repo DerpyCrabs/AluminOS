@@ -166,6 +166,14 @@ fn current_engine_profile(action: &str, target: &str, case: Option<ImageCase>) -
         && matches!(action, "build" | "run" | "test")
 }
 
+fn require_browser_engine(action:&str,case:Option<ImageCase>,current:bool,retired_selector:bool)->Result<()> {
+    if retired_selector {return Err("retired browser archive selectors are unsupported; use ALUMINOS_CURRENT_ENGINE".into());}
+    if matches!(action,"build"|"run"|"test") && case.is_some_and(ImageCase::is_browser) && !current {
+        return Err("browser builds require ALUMINOS_CURRENT_ENGINE=manifest@sha256; the January engine is removed".into());
+    }
+    Ok(())
+}
+
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
     let fixture=browser_fixture(arch,case,env::var("ALUMINOS_BROWSER_FIXTURE").ok().as_deref())?;
     match env::var("ALUMINOS_MESA_BUILD").ok().as_deref() {
@@ -400,13 +408,10 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
 // This hash belongs to the reviewed frozen browser closure, never a caller path.
 fn browser_resource_hash(inputs: &Path) -> Result<String> {
     let frozen=inputs.join("browser-inputs");
-    if frozen.join("current-engine-count.txt").exists() {
-        let manifest:serde_json::Value=serde_json::from_slice(&fs::read(frozen.join("inputs-manifest.json"))?)?;
-        if manifest["entry"].as_str()!=Some("browser") {return Err("current browser requires browser entry".into());}
-        return Ok(manifest["resources"]["sha256"].as_str().ok_or("missing current resource digest")?.to_owned());
-    }
-    let lock: serde_json::Value = serde_json::from_str(include_str!("../../toolchains/cxx/browser-inputs.lock.json"))?;
-    Ok(lock["resources"]["sha256"].as_str().ok_or("missing browser resource pin")?.to_owned())
+    if !frozen.join("current-engine-count.txt").exists() {return Err("current browser input marker required".into());}
+    let manifest:serde_json::Value=serde_json::from_slice(&fs::read(frozen.join("inputs-manifest.json"))?)?;
+    if manifest["entry"].as_str()!=Some("browser") {return Err("current browser requires browser entry".into());}
+    Ok(manifest["resources"]["sha256"].as_str().ok_or("missing current resource digest")?.to_owned())
 }
 fn copy_browser_resources(inputs: &Path, fat: &Path) -> Result<()> {
     let source = inputs.join("browser-inputs/resources.tar");
@@ -1422,18 +1427,10 @@ fn run() -> Result<()> {
     if current_engine.is_some() && !current_engine_profile(&action, &target, selected_case) {
         return Err("current engine requires a native x86 qualification profile or browser-nvidia build (VFIO runs use frozen ESP)".into());
     }
-    let x86_inputs = xtask::x86_inputs::Selection::select(
-        target == "x86_64" && selected_case.is_some_and(ImageCase::is_browser)
-            && matches!(action.as_str(), "build" | "run" | "test"),
-        env::var_os("ALUMINOS_X86_CXX_ENTRY_ROOT").map(PathBuf::from),
-        env::var_os("ALUMINOS_X86_CXX_BRIDGE_OBJECT").map(PathBuf::from),
-    )?;
-    let x86_candidate = xtask::x86_candidate::select(
-        target == "x86_64" && selected_case.is_some_and(ImageCase::is_browser)
-            && matches!(action.as_str(), "build" | "run" | "test"),
-        x86_inputs.is_some(), env::var("ALUMINOS_X86_BROWSER_CANDIDATE").ok(),
-        env::var_os("ALUMINOS_X86_TRIAL_STORE").map(PathBuf::from),
-    )?;
+    require_browser_engine(&action,selected_case,current_engine.is_some(),
+        ["ALUMINOS_X86_CXX_ENTRY_ROOT","ALUMINOS_X86_CXX_BRIDGE_OBJECT","ALUMINOS_X86_BROWSER_CANDIDATE",
+         "ALUMINOS_X86_TRIAL_STORE","ALUMINOS_ARM_BROWSER_CANDIDATE","ALUMINOS_ARM_TRIAL_STORE"]
+            .iter().any(|name|env::var_os(name).is_some()))?;
     let idle_selector=env::var("ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS").ok();
     if let Ok(policy)=env::var("ALUMINOS_NATIVE_IDLE_POLICY") {
         xtask::desktop_media::idle_policy_feature(if target=="aarch64" {Arch::Aarch64}else{Arch::X86_64},
@@ -1447,16 +1444,6 @@ fn run() -> Result<()> {
     let desktop_media_selection=if selected_case==Some(ImageCase::BrowserDesktopMedia) {
         Some(xtask::desktop_media::Selection::from_env_for_arch(if target=="x86_64"{Arch::X86_64}else{Arch::Aarch64})?)
     } else {None};
-    let browser_candidate = match env::var("ALUMINOS_ARM_BROWSER_CANDIDATE") {
-        Ok(value) => Some(value),
-        Err(env::VarError::NotPresent) => None,
-        Err(error) => return Err(error.into()),
-    };
-    if browser_candidate.is_some() && (target != "aarch64"
-        || !selected_case.is_some_and(ImageCase::is_browser)
-        || !matches!(action.as_str(), "build" | "run" | "test")) {
-        return Err("ARM browser candidate requires an explicit ARM browser build/run/test".into());
-    }
     let arches = match target.as_str() {
         "aarch64" => vec![Arch::Aarch64],
         "x86_64" => vec![Arch::X86_64],
@@ -1501,7 +1488,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "scripts/test-host-mask-depth.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/mesa/test_timestamps.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "xtask/test_qemu_affinity.py"]).current_dir(&root))?;
-        checked(Command::new("python3").args(["-B", "-m", "unittest", "test_trace_reader", "test_scanout_samples", "test_gpu_samples", "test_gpu_paint_samples", "test_scanout_capture", "test_scanout_drag", "test_compositor_input", "test_window_lifecycle", "test_shell_refresh", "test_shell_viewport", "test_input_samples", "test_browser_animation", "test_browser_scroll"]).current_dir(root.join("tests/desktop-ux")))?;
+        checked(Command::new("python3").args(["-B", "-m", "unittest", "test_trace_reader", "test_scanout_samples", "test_gpu_samples", "test_gpu_paint_samples", "test_scanout_capture", "test_scanout_drag", "test_compositor_input", "test_window_lifecycle", "test_shell_refresh", "test_shell_viewport", "test_input_samples", "test_browser_animation", "test_page_scanouts", "test_browser_scroll"]).current_dir(root.join("tests/desktop-ux")))?;
         if selected_case==Some(ImageCase::BrowserNvidia) {
             checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-input/Cargo.toml", "--target-dir"])
                 .arg(root.join("target/browser-input")).current_dir(&root))?;
@@ -1555,10 +1542,6 @@ fn run() -> Result<()> {
     println!("Invocation: {}", invocation.display());
     let mut timings = xtask::timing::Timings::new(&invocation.join("timings.json"));
     fs::write(invocation.join("requested-command.json"), serde_json::to_vec_pretty(&requested)?)?;
-    if let Some(selection) = &browser_candidate {
-        fs::write(invocation.join("browser-candidate-selection.json"),
-            serde_json::to_vec_pretty(&serde_json::json!({"selection": selection, "accepted": false}))?)?;
-    }
     fs::write(
         invocation.join("host-result.txt"),
         if action=="run" {String::from("Skipped: focused guest run; no host suite claimed\n")}else{format!("{host_result:?}\n")},
@@ -1568,10 +1551,7 @@ fn run() -> Result<()> {
         current_browser_preflight(&root,selected_case.unwrap())?;
     }
     // Native inputs stay at stable paths across run/test/build and image cases.
-    let selection = browser_candidate.as_deref()
-        .or_else(|| x86_candidate.as_ref().map(|(value, _)| value.as_str())).unwrap_or("original");
-    let selection: String = selection.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-    let inputs = root.join("target/xtask/inputs").join(&target).join(selection);
+    let inputs = root.join("target/xtask/inputs").join(&target).join("current");
     fs::create_dir_all(&inputs)?;
     let source = root.clone();
     // Consumers resolve source references here; this is the live checkout, not a snapshot.
@@ -1605,37 +1585,11 @@ fn run() -> Result<()> {
         }
     }
     if selected_case.is_some_and(ImageCase::is_browser) {
-        if let Some(selection) = &current_engine {
-            if x86_candidate.is_some() || browser_candidate.is_some() || x86_inputs.is_some() {return Err("conflicting browser closures".into());}
-            let (manifest,digest)=selection.rsplit_once('@').ok_or("current engine requires manifest@sha256")?;
-            if !Path::new(manifest).is_absolute() {return Err("current engine manifest must be absolute".into());}
-            checked(Command::new("python3").arg(source.join("toolchains/cxx/current/freeze.py"))
-                .arg(manifest).arg(digest).arg(inputs.join("browser-inputs")))?;
-        } else if let Some((selection,store)) = &x86_candidate {
-            let (id,expected)=selection.split_once('@').ok_or("x86 candidate descriptor required")?;
-            checked(Command::new("python3").arg(source.join(xtask::x86_candidate::freezer(selection)?))
-                .arg("freeze").arg(store.join(id)).arg(expected).arg(inputs.join("browser-inputs")))?;
-            fs::write(invocation.join("x86-browser-candidate-selection.json"),serde_json::to_vec_pretty(&serde_json::json!({
-                "selection":selection,"store":store,"accepted":false,
-            }))?)?;
-        } else if let Some(selection) = &browser_candidate {
-            checked(Command::new("python3")
-                .arg(source.join("toolchains/cxx/arm-browser/derivative15/recipe/trial-inputs.py"))
-                .arg(inputs.join("browser-inputs")).arg(selection))?;
-        } else {
-            let freezer = if target == "aarch64" { "toolchains/cxx/arm-activation/browser-inputs.py" }
-                else { "toolchains/cxx/browser-inputs.py" };
-            let mut command = Command::new("python3");
-            command.arg(source.join(freezer)).arg(inputs.join("browser-inputs"));
-            if let Some(selection) = &x86_inputs {
-                selection.append_to(&mut command);
-                fs::write(invocation.join("x86-cxx-selection.json"), serde_json::to_vec_pretty(&serde_json::json!({
-                    "entry_root": selection.entry_root, "bridge_object": selection.bridge_object,
-                    "payload_authentication": "unchanged browser-inputs.py pins",
-                }))?)?;
-            }
-            checked(&mut command)?;
-        }
+        let selection=current_engine.as_ref().ok_or("current browser engine required")?;
+        let (manifest,digest)=selection.rsplit_once('@').ok_or("current engine requires manifest@sha256")?;
+        if !Path::new(manifest).is_absolute() {return Err("current engine manifest must be absolute".into());}
+        checked(Command::new("python3").arg(source.join("toolchains/cxx/current/freeze.py"))
+            .arg(manifest).arg(digest).arg(inputs.join("browser-inputs")))?;
     }
     if let Some(selection)=&desktop_media_selection {
         checked(Command::new("python3").arg(source.join("xtask/prepare_desktop_media.py"))
@@ -1700,6 +1654,18 @@ mod evidence_tests {
             assert_eq!(binary,Path::new("/explicit/build/qemu-system-x86_64"));
             assert!(standard_x86_qemu(case,|_|None).is_err());
         }
+    }
+    #[test]
+    fn browser_selection_cannot_restore_retired_archives() {
+        for action in ["build","run","test"] {
+            for case in [ImageCase::Browser,ImageCase::BrowserGoogle,ImageCase::BrowserNvidia,ImageCase::BrowserGpu,ImageCase::BrowserAudio] {
+                assert!(require_browser_engine(action,Some(case),false,false).is_err());
+                assert!(require_browser_engine(action,Some(case),true,false).is_ok());
+                assert!(require_browser_engine(action,Some(case),true,true).is_err());
+            }
+        }
+        assert!(require_browser_engine("build",Some(ImageCase::Pass),false,false).is_ok());
+        assert!(require_browser_engine("host-test",None,false,false).is_ok());
     }
     #[test]
     fn current_engine_is_scoped_to_native_qualification() {

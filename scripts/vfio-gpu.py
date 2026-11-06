@@ -1410,10 +1410,11 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 interaction=inspect_drag([r for r in events if drag_cutoff is None or r["sequence"]<=drag_cutoff],drag.summary())
                 (directory/'window-drag-result.json').write_text(json.dumps(interaction,indent=2))
                 if browser_animation:
-                    from browser_animation import summarize as animation_summary, verify_display_rate, target_output
+                    from browser_animation import summarize as animation_summary, verify_display_rate, target_output, page_scanouts
                     if not timing['complete_observation']:raise RuntimeError('Incomplete browser animation trace')
                     animation_result=animation_summary(events,interaction,target_output(serial)['index'])
                     animation_result['engine_refresh_millihz']=verify_display_rate((directory/'serial.log').read_text(),animation_result['page_id'])
+                    animation_result['page_scanouts']=page_scanouts(events,interaction,animation_result['page_id'],animation_result['output_index'])
                     (directory/'browser-animation.json').write_text(json.dumps(animation_result,indent=2))
                 if browser_observe:
                     outputs=[o["rectangle"] for o in observed_outputs["outputs"].values()] if gpu else None

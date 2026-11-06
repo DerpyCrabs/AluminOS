@@ -142,3 +142,64 @@ def place_on_output(qmp,trace,serial,directory):
             time.sleep(.025)
     (directory/'browser-animation-output.json').write_text(json.dumps(dict(output=output,view=view,bounds=(tx,ty,w,h)),indent=2))
     return output
+
+
+def page_scanouts(events, interaction, page_id, output_index):
+    """Join immutable source identities to completed output commands.
+
+    A published/ready image is not a scanout. Count only frames whose captured
+    sources and submission precede completion; repeated images stay explicit.
+    Clipped draws share an image identity and count once per completed frame.
+    This is device presentation evidence, not a physical-monitor capture.
+    """
+    images={};frames={};completed=[]
+    first,last=(interaction[k] for k in ('first_presentation_sequence','last_presentation_sequence'))
+    for row in events:
+        kind=row['kind'];key=(row['view'],row['operation'])
+        if kind=='gpu-paint-image':
+            image=row['detail']
+            if image<=0 or image in images:raise ValueError('duplicate or invalid GPU image identity')
+            images[image]=row['view']
+        elif row['view']==output_index:
+            if kind=='gpu-encode-start':
+                if key in frames:raise ValueError('duplicate output encoding')
+                frames[key]=dict(images=[],count=None,submitted=False)
+            elif kind in ('gpu-source-image','gpu-source-count','gpu-submitted','gpu-presented'):
+                frame=frames.get(key)
+                if frame is None:
+                    if row['sequence']<first:continue
+                    raise ValueError('missing output encoding/source history')
+                if kind=='gpu-source-image':
+                    if frame['submitted'] or frame['count'] is not None:raise ValueError('late GPU source')
+                    if row['detail'] not in images:raise ValueError('unknown GPU source image')
+                    frame['images'].append(row['detail'])
+                elif kind=='gpu-source-count':
+                    if frame['count'] is not None or frame['submitted']:raise ValueError('duplicate or late GPU source count')
+                    frame['count']=row['detail']
+                elif kind=='gpu-submitted':
+                    if frame['submitted']:raise ValueError('duplicate GPU submission')
+                    frame['submitted']=True
+                else:
+                    if not frame['submitted'] or frame['count']!=len(frame['images']):
+                        raise ValueError('incomplete GPU source evidence')
+                    if first<=row['sequence']<=last:
+                        page_images=frozenset(image for image in frame['images'] if images[image]==page_id)
+                        completed.append((row,page_images))
+                    del frames[key]
+    if len(completed)<2:raise ValueError('missing completed page scanout interval')
+    changes=[];previous=None;all_images=set();repeated=absent=0
+    for row,sources in completed:
+        if not sources:absent+=1
+        elif sources==previous:repeated+=1
+        else:changes.append(row)
+        all_images.update(sources);previous=sources
+    if any(b[0]['detail']<=a[0]['detail'] for a,b in zip(completed,completed[1:])):
+        raise ValueError('device presentation clock regressed')
+    duration=completed[-1][0]['detail']-completed[0][0]['detail']
+    if duration<=0:raise ValueError('invalid device presentation interval')
+    return dict(completed_frames=len(completed),page_image_changes=len(changes),
+                distinct_page_images=len(all_images),repeated_page_frames=repeated,
+                frames_without_page=absent,hardware_duration_ns=duration,
+                page_change_intervals_per_second=(len(changes)-1)*1e9/duration if changes else 0,
+                page_change_hardware_interval_ns=distribution([b['detail']-a['detail'] for a,b in zip(changes,changes[1:])]),
+                scope='Immutable page images sampled by completed compositions on the selected output. Repeated sources are not new page frames; distinct image identity does not prove distinct pixel contents or physical-monitor correctness.')
