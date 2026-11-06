@@ -1,5 +1,5 @@
 //! Single device owner and bounded open-inode table. No lock or I/O wait.
-//! Read-only mount and canonical path lookup; journaled mutation is separate.
+//! Canonical path lookup and explicitly enabled synchronous durable mutations.
 extern crate alloc;
 use super::{ReadHandle,Reading};
 use crate::{Error,Inode,ReadInode,ReservedRanges,InspectDirectory,InspectFile};
@@ -13,10 +13,47 @@ struct Parked {inode:Inode,depth:u32,cache:Vec<(u64,Vec<u8>)>}
 struct Entry {id:u64,file:Option<Parked>}
 enum State<D:BlockDevice> {
     Idle(D,ReservedRanges),Opening(ReadInode<D>,ReservedRanges),
+    Appending(crate::Append<D>,u32,usize,FileId),Overwriting(crate::Overwrite<D>,u32,usize,FileId),
+    Checkpoint(crate::ReplayWrite<D>,u32,usize,FileId),Finishing(crate::FinishRecovery<D>,u32,usize,FileId),
+    Refresh(ReadInode<D>,ReservedRanges,usize,FileId),
     Reading(ReadHandle<D>,usize),Lookup(InspectDirectory<D>,Vec<u8>,usize),PathFile(InspectFile<D>),Failed,
 }
-pub enum SessionEvent {Opened(FileId),Read(Vec<u8>)}
+pub enum SessionEvent {Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize}}
 pub struct ReadSession<D:BlockDevice> {state:State<D>,files:Vec<Entry>,identity:u64,next:u64}
+/// Explicit write capability over the same bounded open-handle table. One
+/// operation owns the device at a time; Written is published only after commit,
+/// checkpoint, clean-journal barriers and checksum-validated inode refresh.
+/// This conservative first write policy is synchronous, not a writeback cache.
+pub struct WriteSession<D:BlockDevice> {session:ReadSession<D>}
+impl<D:BlockDevice> core::ops::Deref for WriteSession<D> {
+    type Target=ReadSession<D>;
+    fn deref(&self)->&Self::Target {&self.session}
+}
+impl<D:BlockDevice> core::ops::DerefMut for WriteSession<D> {
+    fn deref_mut(&mut self)->&mut Self::Target {&mut self.session}
+}
+impl<D:BlockDevice> WriteSession<D> {
+    pub fn release(self)->Result<D,Self> {self.session.release().map_err(|session|Self{session})}
+    pub fn append(&mut self,id:FileId,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
+        self.mutate(id,None,input,seconds,ns)
+    }
+    pub fn overwrite_at(&mut self,id:FileId,offset:u64,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
+        self.mutate(id,Some(offset),input,seconds,ns)
+    }
+    fn mutate(&mut self,id:FileId,offset:Option<u64>,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
+        let s=&mut self.session;
+        if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
+        let index=s.index(id)?;
+        if input.is_empty()||input.len()>65536||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
+        if let Some(offset)=offset {if offset.checked_add(input.len() as u64).is_none_or(|end|end>s.len(id).unwrap_or(0)){return Err(Error::Unsupported);}}
+        let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else {unreachable!()};
+        let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
+        let handle=resume(device,ranges,file);
+        s.state=if let Some(offset)=offset {State::Overwriting(handle.overwrite_at(offset,input,seconds,ns)?,number,input.len(),id)}
+            else {State::Appending(handle.append(input,seconds,ns)?,number,input.len(),id)};
+        Ok(())
+    }
+}
 /// Admit a clean internal-journal volume and its root inode. No recovery writes
 /// are implicit in a read-only mount; dirty images must pass explicit recovery.
 pub struct ReadMount<D:BlockDevice> {reader:InspectFile<D>}
@@ -40,6 +77,14 @@ fn resume<D:BlockDevice>(device:D,ranges:ReservedRanges,file:Parked)->ReadHandle
         request:None,failed:false}
 }
 impl<D:BlockDevice> ReadSession<D> {
+    /// Upgrade only an idle session whose transport can honor durability.
+    /// Rejection returns the intact read session, including all open handles.
+    pub fn into_writable(self)->Result<WriteSession<D>,Self> {
+        match &self.state {
+            State::Idle(device,_) if !device.geometry().read_only&&device.supports_flush()=>Ok(WriteSession{session:self}),
+            _=>Err(self),
+        }
+    }
     /// Adopt a fully admitted idle handle. Device and range map remain unique;
     /// parked handles retain only inode identity and their bounded extent cache.
     pub fn from_handle(handle:ReadHandle<D>)->Result<(Self,FileId),Error> {
@@ -110,6 +155,36 @@ impl<D:BlockDevice> ReadSession<D> {
     }
     pub fn poll(&mut self)->Result<Option<SessionEvent>,Error> {
         match core::mem::replace(&mut self.state,State::Failed) {
+            State::Appending(mut op,number,bytes,id)=>match op.poll()? {
+                None=>{self.state=State::Appending(op,number,bytes,id);Ok(None)},
+                Some(done)=>{self.state=State::Checkpoint(done.checkpoint()?,number,bytes,id);Ok(None)},
+            },
+            State::Overwriting(mut op,number,bytes,id)=>match op.poll()? {
+                None=>{self.state=State::Overwriting(op,number,bytes,id);Ok(None)},
+                Some(done)=>{self.state=State::Checkpoint(done.checkpoint()?,number,bytes,id);Ok(None)},
+            },
+            State::Checkpoint(mut op,number,bytes,id)=>match op.poll()? {
+                None=>{self.state=State::Checkpoint(op,number,bytes,id);Ok(None)},
+                Some(done)=>{self.state=State::Finishing(done.finish()?,number,bytes,id);Ok(None)},
+            },
+            State::Finishing(mut op,number,bytes,id)=>match op.poll()? {
+                None=>{self.state=State::Finishing(op,number,bytes,id);Ok(None)},
+                Some(done)=>{let (device,ranges)=done.into_admitted();self.state=State::Refresh(ReadInode::start(device,number)?,ranges,bytes,id);Ok(None)},
+            },
+            State::Refresh(mut op,ranges,bytes,id)=>match op.poll()? {
+                None=>{self.state=State::Refresh(op,ranges,bytes,id);Ok(None)},
+                Some(inode)=>{
+                    let active=self.index(id)?;let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
+                    // All descriptors for this inode must observe the new size,
+                    // raw checksum snapshot and tree; old extent caches expire.
+                    for (i,entry) in self.files.iter_mut().enumerate() {
+                        if i==active||entry.file.as_ref().is_some_and(|p|p.inode.number==inode.number) {
+                            entry.file=Some(Parked{inode:inode.clone(),depth,cache:Vec::new()});
+                        }
+                    }
+                    self.state=State::Idle(op.into_device(),ranges);Ok(Some(SessionEvent::Written{file:id,bytes}))
+                },
+            },
             State::Lookup(mut lookup,path,next)=>match lookup.poll() {
                 Ok(None)=>{self.state=State::Lookup(lookup,path,next);Ok(None)},
                 Ok(Some(_))=>{

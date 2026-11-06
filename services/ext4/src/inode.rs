@@ -12,7 +12,7 @@ unsafe extern "C" {
 }
 /// Verified metadata, not yet a mounted-filesystem capability. Its identity
 /// must be attached to a volume owner before exposing it through NativeServices.
-#[derive(Debug)]
+#[derive(Clone,Debug)]
 pub struct Inode { pub number:u32, pub mode:u16, pub size:u64, pub(crate) root:[u8;60], pub(crate) seed:u32, pub(crate) flags:u32, pub(crate) disk_block:u64, pub(crate) disk_offset:usize, pub(crate) raw:[u8;256] }
 #[derive(Clone,Copy)]
 enum Phase { Super, Group, Bitmap, Inode, Terminal }

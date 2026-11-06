@@ -132,11 +132,12 @@ pub struct FinishRecovery<D:BlockDevice> {
     image:Option<JournalImage<D>>, header:Vec<u8>, superblock:Vec<u8>,
     journal_sector:u64, stage:u8,
 }
-pub struct Recovered<D:BlockDevice> {device:D}
+pub struct Recovered<D:BlockDevice> {device:D,ranges:crate::ReservedRanges}
 impl<D:BlockDevice> Recovered<D> {
     /// Re-admit through the normal mount/read path; cached pre-replay inode and
     /// layout objects must not survive recovery.
     pub fn into_device(self)->D {self.device}
+    pub(crate) fn into_admitted(self)->(D,crate::ReservedRanges) {(self.device,self.ranges)}
 }
 impl<D:BlockDevice> ReplayDurable<D> {
     pub fn finish(self)->Result<FinishRecovery<D>,Error> {
@@ -171,7 +172,7 @@ impl<D:BlockDevice> FinishRecovery<D> {
             2|4=>{
                 let Some(done)=image.device.poll().map_err(Error::Io)? else {return Ok(None);};
                 if !matches!(done,Completion::Flush) {return Err(Error::Corrupt);}
-                if self.stage==4 {return Ok(Some(Recovered{device:self.image.take().ok_or(Error::State)?.device}));}
+                if self.stage==4 {let image=self.image.take().ok_or(Error::State)?;return Ok(Some(Recovered{device:image.device,ranges:image.ranges}));}
                 image.device.try_write(2,&self.superblock).map_err(Error::Io)?;self.stage=3;
             },
             _=>return Err(Error::State),

@@ -1022,3 +1022,56 @@ fn partial_append_is_atomic_through_commit_checkpoint_and_finish() {
         }
     }
 }
+
+fn session_event(session:&mut aluminos_ext4::WriteSession<Disk>)->aluminos_ext4::SessionEvent {
+    for _ in 0..10000 {if let Some(event)=session.poll().unwrap(){return event;}}
+    panic!("writable session timeout")
+}
+#[test]
+fn writable_session_preserves_handles_and_refreshes_duplicate_inode_caches() {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,first)=ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session=session.into_writable().ok().unwrap();
+    session.open_inode(12).unwrap();let SessionEvent::Opened(second)=session_event(&mut session) else {panic!("open")};
+    session.open_inode(13).unwrap();let SessionEvent::Opened(other)=session_event(&mut session) else {panic!("open")};
+    // Fill the alias's external extent cache before extending its inode.
+    session.read_at(second,65536,4096).unwrap();let SessionEvent::Read(old)=session_event(&mut session) else {panic!("read")};assert_eq!(old,vec![b'Q';4096]);
+    let other_size=session.len(other).unwrap();let mut size=session.len(first).unwrap();let mut tail=Vec::new();
+    for (id,length) in [(first,513),(second,17),(first,4096)] {
+        let input=vec![(length%251) as u8;length];
+        session.append(id,&input,300,0).unwrap();
+        assert_eq!(session.read_at(other,0,1),Err(Error::State));
+        assert_eq!(session.close(id),Err(Error::State));
+        assert_eq!(session.append(id,&input,300,0),Err(Error::State));
+        let SessionEvent::Written{file,bytes}=session_event(&mut session) else {panic!("write")};
+        assert_eq!(file,id);assert_eq!(bytes,length);size+=length as u64;tail.extend(input);
+        assert_eq!(session.len(first),Ok(size));assert_eq!(session.len(second),Ok(size));assert_eq!(session.len(other),Ok(other_size));
+        assert!(state.borrow().volatile.is_empty());assert_eq!(state.borrow().stable[&2][96]&4,0);
+        session.read_at(second,69632,tail.len()).unwrap();
+        let SessionEvent::Read(actual)=session_event(&mut session) else {panic!("read alias")};assert_eq!(actual,tail);
+    }
+    session.overwrite_at(second,69633,b"updated",301,0).unwrap();
+    assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:7,..}));tail[1..8].copy_from_slice(b"updated");
+    session.read_at(first,69632,tail.len()).unwrap();let SessionEvent::Read(actual)=session_event(&mut session) else {panic!("read refreshed")};assert_eq!(actual,tail);
+    assert_eq!(session.overwrite_at(first,size,b"x",301,0),Err(Error::Unsupported));
+    assert_eq!(session.append(first,&[],301,0),Err(Error::Unsupported));
+    // Invalid request validation retains the session and its device owner.
+    session.read_at(other,0,1).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(_)));
+    for id in [first,second,other]{session.close(id).unwrap();}
+    assert_eq!(session.read_at(first,0,1),Err(Error::State));assert!(session.release().is_ok());
+    let path=save_image(&state.borrow(),"writable-session");
+    let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();
+    assert!(check.status.success(),"{} {}",String::from_utf8_lossy(&check.stdout),String::from_utf8_lossy(&check.stderr));
+}
+#[test]
+fn writable_session_never_acknowledges_failed_flush_or_reuses_uncertain_owner() {
+    use aluminos_ext4::ReadSession;
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,id)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.append(id,b"durable?",300,0).unwrap();state.borrow_mut().fail_flush=true;
+    let mut failed=false;
+    for _ in 0..10000 {match session.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("false write acknowledgement"),Err(_)=>{failed=true;break;}}}
+    assert!(failed);assert!(matches!(session.poll(),Err(Error::State)));assert_eq!(session.read_at(id,0,1),Err(Error::State));
+    assert!(session.release().is_err());
+}

@@ -231,7 +231,7 @@ unsafe extern "C" {
 /// Owns the original dirty metadata and device. This is not a clean volume or
 /// permission to write replay output; recovery must retain this ownership.
 pub struct JournalImage<D:BlockDevice> {
-    pub(crate) device:D,pub(crate) superblock:Vec<u8>,ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,pub(crate) bytes:Vec<u8>,pub(crate) parameters:[u64;7],inode_blocks:u32,pub(crate) journal_reserved:Vec<(u64,u64)>,
+    pub(crate) device:D,pub(crate) superblock:Vec<u8>,pub(crate) ranges:ReservedRanges,map:Vec<(u64,u64,u64)>,pub(crate) bytes:Vec<u8>,pub(crate) parameters:[u64;7],inode_blocks:u32,pub(crate) journal_reserved:Vec<(u64,u64)>,
 }
 impl<D:BlockDevice> JournalImage<D> {
     pub fn bytes(&self)->&[u8] {&self.bytes}
@@ -369,7 +369,7 @@ impl<D:BlockDevice> ReadHandle<D> {
 
 #[path="session.rs"]
 mod session;
-pub use session::{ReadMount,ReadSession,FileId,SessionEvent};
+pub use session::{ReadMount,ReadSession,WriteSession,FileId,SessionEvent};
 
 #[path="overwrite.rs"]
 mod overwrite;

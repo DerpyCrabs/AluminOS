@@ -144,29 +144,18 @@ fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Ba
     let mut open=aluminos_ext4::OpenPath::start(device,"/extent-probe").map_err(|_|"overwrite open start")?;
     let mut file=None;
     for _ in 0..2_000_000 {if let Some(done)=open.poll().map_err(|_|"overwrite open")?{file=Some(done);break;}}
-    let mut write=file.ok_or("overwrite open timeout")?.overwrite_at(113,&[b'X';2711],123456789,987654321).map_err(|_|"overwrite start")?;
-    let mut committed=None;
-    for _ in 0..2_000_000 {
-        match write.poll() {
-            Ok(Some(done))=>{committed=Some(done);break;},Ok(None)=>core::hint::spin_loop(),
-            Err(error)=>{writeln!(out,"AluminOS: EXT4 overwrite error={error:?}").ok();return Err("overwrite commit");},
-        }
+    let (session,first)=aluminos_ext4::ReadSession::from_handle(file.ok_or("overwrite open timeout")?).map_err(|_|"session adopt")?;
+    let mut session=session.into_writable().map_err(|_|"session writable")?;
+    session.open_inode(12).map_err(|_|"session alias start")?;
+    let aluminos_ext4::SessionEvent::Opened(second)=write_session_event(&mut session)? else {return Err("session alias event");};
+    session.overwrite_at(first,113,&[b'X';2711],123456789,987654321).map_err(|_|"overwrite start")?;
+    match write_session_event(&mut session)? {
+        aluminos_ext4::SessionEvent::Written{file,bytes} if file==first&&bytes==2711=>{},
+        _=>return Err("overwrite event"),
     }
-    let mut checkpoint=committed.ok_or("overwrite commit timeout")?.checkpoint().map_err(|_|"overwrite checkpoint start")?;
-    let mut durable=None;
-    for _ in 0..2_000_000 {if let Some(done)=checkpoint.poll().map_err(|_|"overwrite checkpoint")?{durable=Some(done);break;}}
-    let mut finish=durable.ok_or("overwrite checkpoint timeout")?.finish().map_err(|_|"overwrite finish start")?;
-    let mut recovered=None;
-    for _ in 0..2_000_000 {if let Some(done)=finish.poll().map_err(|_|"overwrite finish")?{recovered=Some(done);break;}}
-    let mut open=aluminos_ext4::OpenPath::start(recovered.ok_or("overwrite finish timeout")?.into_device(),"/extent-probe").map_err(|_|"overwrite reopen start")?;
-    let mut file=None;
-    for _ in 0..2_000_000 {if let Some(done)=open.poll().map_err(|_|"overwrite reopen")?{file=Some(done);break;}}
-    let mut file=file.ok_or("overwrite reopen timeout")?;
     for offset in [0u64,65536] {
-        file.read_at(offset,65536).map_err(|_|"overwrite reread start")?;
-        let mut bytes=None;
-        for _ in 0..2_000_000 {if let Some(done)=file.poll_read().map_err(|_|"overwrite reread")?{bytes=Some(done);break;}}
-        let bytes=bytes.ok_or("overwrite reread timeout")?;
+        session.read_at(second,offset,65536).map_err(|_|"overwrite reread start")?;
+        let aluminos_ext4::SessionEvent::Read(bytes)=write_session_event(&mut session)? else {return Err("overwrite read event");};
         if bytes.len()!=(69632-offset as usize).min(65536){return Err("overwrite reread size");}
         for (index,&b) in bytes.iter().enumerate() {
             let position=offset+index as u64;let block=position/4096;
@@ -175,30 +164,15 @@ fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Ba
         }
     }
     writeln!(out,"AluminOS: EXT4 overwrite offset=113 bytes=2711 data=journaled inode=journaled checkpoint=verified").map_err(|_|"console")?;
-    let mut append=file.append(&[b'Z';4096],123456789,987654321).map_err(|_|"append start")?;
-    let mut committed=None;
-    for _ in 0..2_000_000 {
-        match append.poll() {
-            Ok(Some(done))=>{committed=Some(done);break;},Ok(None)=>core::hint::spin_loop(),
-            Err(error)=>{writeln!(out,"AluminOS: EXT4 append error={error:?}").ok();return Err("append commit");},
-        }
+    session.append(second,&[b'Z';4096],123456789,987654321).map_err(|_|"append start")?;
+    match write_session_event(&mut session)? {
+        aluminos_ext4::SessionEvent::Written{file,bytes} if file==second&&bytes==4096=>{},
+        _=>return Err("append event"),
     }
-    let mut checkpoint=committed.ok_or("append commit timeout")?.checkpoint().map_err(|_|"append checkpoint start")?;
-    let mut durable=None;
-    for _ in 0..2_000_000 {if let Some(done)=checkpoint.poll().map_err(|_|"append checkpoint")?{durable=Some(done);break;}}
-    let mut finish=durable.ok_or("append checkpoint timeout")?.finish().map_err(|_|"append finish start")?;
-    let mut recovered=None;
-    for _ in 0..2_000_000 {if let Some(done)=finish.poll().map_err(|_|"append finish")?{recovered=Some(done);break;}}
-    let mut open=aluminos_ext4::OpenPath::start(recovered.ok_or("append finish timeout")?.into_device(),"/extent-probe").map_err(|_|"append reopen start")?;
-    let mut file=None;
-    for _ in 0..2_000_000 {if let Some(done)=open.poll().map_err(|_|"append reopen")?{file=Some(done);break;}}
-    let mut file=file.ok_or("append reopen timeout")?;
-    if file.len()!=73728{return Err("append size");}
+    if session.len(first)!=Ok(73728)||session.len(second)!=Ok(73728){return Err("session alias size");}
     for offset in [0u64,65536] {
-        file.read_at(offset,65536).map_err(|_|"append reread start")?;
-        let mut bytes=None;
-        for _ in 0..2_000_000 {if let Some(done)=file.poll_read().map_err(|_|"append reread")?{bytes=Some(done);break;}}
-        let bytes=bytes.ok_or("append reread timeout")?;
+        session.read_at(first,offset,65536).map_err(|_|"append reread start")?;
+        let aluminos_ext4::SessionEvent::Read(bytes)=write_session_event(&mut session)? else {return Err("append read event");};
         if bytes.len()!=(73728-offset as usize).min(65536){return Err("append reread size");}
         for (index,&b) in bytes.iter().enumerate() {
             let position=offset+index as u64;let block=position/4096;
@@ -207,5 +181,15 @@ fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Ba
         }
     }
     writeln!(out,"AluminOS: EXT4 append bytes=4096 size=73728 allocation=journaled checkpoint=verified").map_err(|_|"console")?;
+    session.close(first).map_err(|_|"session close first")?;
+    session.close(second).map_err(|_|"session close second")?;
+    let _device=session.release().map_err(|_|"session release")?;
+    writeln!(out,"AluminOS: EXT4 writable handles=2 aliases=coherent mutations=2 release=clean").map_err(|_|"console")?;
     Ok(())
+}
+
+#[cfg(feature="test-ext4-replay")]
+fn write_session_event(session:&mut aluminos_ext4::WriteSession<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>)->Result<aluminos_ext4::SessionEvent,&'static str> {
+    for _ in 0..2_000_000 {if let Some(event)=session.poll().map_err(|_|"write session poll")?{return Ok(event);}core::hint::spin_loop();}
+    Err("write session timeout")
 }
