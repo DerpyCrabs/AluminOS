@@ -628,6 +628,16 @@ class AssignmentTests(unittest.TestCase):
                     good.replace('10de009f','80860000'),good.replace('stopped','running'),good.replace(', 0','',1)]:
             with self.subTest(bad=bad),self.assertRaises(RuntimeError):v.validate_hda_commands(bad)
 
+    def test_hda_routes_cannot_reference_missing_or_foreign_widgets(self):
+        vendor='AluminOS: HDA codec-vendors=['+', '.join(['10de009f']+['0']*14)+'] command-dma=stopped'
+        converter='AluminOS: HDA widget codec=0 group=1 node=2 caps=201 pcm=20040 formats=1 pin=0 config=0 connections=[]'
+        pin='AluminOS: HDA widget codec=0 group=1 node=3 caps=400300 pcm=0 formats=0 pin=94 config=18560010 connections=[2]'
+        good='\n'.join([vendor,converter,pin])
+        self.assertEqual(v.validate_hda_topology(good)['routes'],[{'codec':0,'pin':3,'converter':2,'selector':0}])
+        for bad in [good.replace('connections=[2]','connections=[7]'),good.replace('group=1 node=2','group=4 node=2'),
+                    good.replace('caps=201','caps=1'),good+'\n'+pin,vendor]:
+            with self.subTest(bad=bad),self.assertRaises(RuntimeError):v.validate_hda_topology(bad)
+
     def test_shutdown_status_requires_reaped_process_before_exit_validation(self):
         proc=Mock();proc.wait.return_value=33
         qmp=Mock();qmp.call.return_value={'status':'shutdown','running':False}
@@ -644,6 +654,9 @@ class AssignmentTests(unittest.TestCase):
                  'AluminOS: NVIDIA CE bytes=65536 ram-vram-ram=verified fence=a2000001 input=unchanged guard=verified pramin=copy-verified',
                 'AluminOS: NVIDIA MSI source=gpu-leaf-trigger delivered=2 masked=verified ack-rearm=verified disabled=verified',
                  'AluminOS: TEST PASS']
+        lines.extend([
+            'AluminOS: HDA widget codec=0 group=1 node=2 caps=201 pcm=20040 formats=1 pin=0 config=0 connections=[]',
+            'AluminOS: HDA widget codec=0 group=1 node=3 caps=400300 pcm=0 formats=0 pin=94 config=18560010 connections=[2]'])
         lines.insert(1, 'AluminOS: NVIDIA RM objects=19 alloc-free=verified invalid-class=22 gpu-vm=copy-translation-verified pramin=64k-two-patterns vram-offset=0x172da0000 vram-bytes=131072')
         lines.insert(2, 'AluminOS: NVIDIA channel=alloc-free-verified class=c56f ce=c7b5 engine=copy2 schedule=enable-submit-disable token=0x10001 method-bytes=20480')
         lines.append('AluminOS: NVIDIA GR graphics=c797 compute=c7c0 completions=2 fence=system-visible guards=unchanged alloc-free=verified submissions=1028 ring-wrap=verified admission=exclusive')

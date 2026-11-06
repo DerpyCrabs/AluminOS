@@ -50,10 +50,14 @@ impl Transport for Native {
     fn wait(&mut self){self.host.stall_us(10);}
 }
 
+#[derive(Default)]
+pub(crate) struct Evidence {pub vendors:[u32;15],pub widgets:alloc::vec::Vec<WidgetEvidence>}
+pub(crate) struct WidgetEvidence {pub widget:aluminos_hda::codec::Widget,pub connections:alloc::vec::Vec<u8>}
+
 pub(crate) fn probe(gpu:&crate::pci_device::Device<'static>,
     inventory:&crate::pci_guest::Inventory<'static>,host:&'static crate::acpi_host::BootstrapHost,
     interpreter:&'static aluminos_acpi::pci::Interpreter<'static>,frames:&'static crate::frame_owner::Frames,
-    proof:&crate::boot_launch::VerifiedNvidiaDma,stage:&mut crate::pci_device::ClaimStage)->Result<[u32;15],Fault>{
+    proof:&crate::boot_launch::VerifiedNvidiaDma,stage:&mut crate::pci_device::ClaimStage)->Result<Evidence,Fault>{
     let device=crate::pci_device::claim_nvidia_audio(gpu,inventory,stage).map_err(|_|Fault::Io)?;
     let device=alloc::boxed::Box::leak(alloc::boxed::Box::new(device));
     device.enable_memory().map_err(|_|Fault::Io)?;
@@ -69,16 +73,25 @@ pub(crate) fn probe(gpu:&crate::pci_device::Device<'static>,
     };
     let io=Native{host,bar,domain,corb:allocate()?,rirb:allocate()?,enabled:false};
     let mut controller=match Controller::start(io){Ok(c)=>c,Err((c,e))=>{let _=c.stop();return Err(e);}};
-    let mut vendors=[0;15];
+    let mut evidence=Evidence::default();
     let result=(||{
         if controller.codecs()==0{return Err(Fault::Unsupported);}
         for codec in 0..15 {
             if controller.codecs()&(1<<codec)==0{continue;}
             let vendor=controller.execute(Command::parameter(codec,0,0)?)?;
             if vendor==0 || vendor==u32::MAX{return Err(Fault::Io);}
-            vendors[codec as usize]=vendor;
+            evidence.vendors[codec as usize]=vendor;
+            let mut widgets=alloc::vec::Vec::new();
+            aluminos_hda::codec::discover(&mut controller,codec,|w|{widgets.push(w);Ok(())})?;
+            for widget in &widgets {
+                let connections=aluminos_hda::codec::connections(&mut controller,widget)?;
+                if connections.nodes().iter().any(|node| !widgets.iter().any(|w|w.node==*node && w.group==widget.group)) {
+                    return Err(Fault::Protocol(aluminos_hda::Error::Response));
+                }
+                evidence.widgets.push(WidgetEvidence{widget:*widget,connections:connections.nodes().into()});
+            }
         }
-        Ok(vendors)
+        Ok(evidence)
     })();
     let io=match controller.stop(){Ok(io)=>io,Err((_,e))=>return Err(e)};
     // SAFETY: successful stop proved both DMA engines stopped; CRST cleared all

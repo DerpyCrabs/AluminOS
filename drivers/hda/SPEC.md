@@ -1,7 +1,7 @@
 # HDA command ownership
 
 Original MIT implementation from Intel High Definition Audio Specification 1.0a,
-sections 3.6–3.7 and 4.4:
+sections 3.6–3.7, 4.4 and 7.3:
 https://www.intel.com/content/dam/www/public/us/en/documents/product-specifications/high-definition-audio-specification.pdf
 
 This crate owns protocol state only. It grants no PCI, MMIO, DMA or interrupt
@@ -21,8 +21,10 @@ register access, DMA barriers and a monotonic clock. Ownership is returned only
 after both command DMA engines stop; failure or accidental drop quarantines it.
 The native adapter claims the GPU’s audio sibling through the retained PCI
 bridge, resets HDA before sizing resources and enables DMA only after installing
-fresh rings. Widget discovery and playback DMA remain to be implemented; command
-transport verification does not establish audible output.
+fresh rings. Codec enumeration discovers audio groups, converter formats, pin
+capabilities and short/long connection lists with range expansion. Playback DMA
+and display/ELD routing remain to be implemented; command transport and topology
+verification do not establish audible output.
 
 Run `cargo test -p aluminos-hda` on Mind/Spark. Tests cover both verb formats,
 one-request admission, independent unsolicited events, failure isolation and
@@ -30,3 +32,9 @@ wraparound for all three specified ring sizes. Controller transport tests also
 exercise reset timing, DMA publication/acquisition, independent ring sizes,
 address rejection and retention of owners after failed shutdown. They are
 protocol tests, not hardware acceptance.
+
+A2000 command transport and topology passed two native cycles in
+`target/remote-evidence/mind/run.AkfqTdwG/summary.json`: eight widgets, four
+pins and four digital converters. The stricter topology validator was replayed
+on those saved cycles on Mind; its receipt is
+`mind:/home/crab/Projects/AluminOS-build/target/ladybird-upgrade/hda-topology-replay.json`.

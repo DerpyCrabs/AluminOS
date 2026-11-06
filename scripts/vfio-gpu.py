@@ -599,7 +599,7 @@ def validate_display_windows(lines):
 
 def validate_hda_commands(serial):
     rows = [re.fullmatch(r'AluminOS: HDA codec-vendors=\[([0-9a-f, ]+)\] command-dma=stopped', line)
-            for line in serial.splitlines() if line.startswith('AluminOS: HDA ')]
+            for line in serial.splitlines() if line.startswith('AluminOS: HDA codec-vendors=')]
     if len(rows) != 1 or rows[0] is None:
         raise RuntimeError('Missing HDA command transport completion')
     vendors = [int(word.strip(),16) for word in rows[0][1].split(',')]
@@ -608,8 +608,33 @@ def validate_hda_commands(serial):
     return vendors
 
 
+def validate_hda_topology(serial):
+    vendors=validate_hda_commands(serial)
+    widgets={}
+    for line in serial.splitlines():
+        if not line.startswith('AluminOS: HDA widget '):continue
+        m=re.fullmatch(r'AluminOS: HDA widget codec=(\d+) group=(\d+) node=(\d+) caps=([0-9a-f]+) pcm=([0-9a-f]+) formats=([0-9a-f]+) pin=([0-9a-f]+) config=([0-9a-f]+) connections=\[([0-9, ]*)\]',line)
+        if m is None:raise RuntimeError('Invalid HDA widget descriptor')
+        codec,group,node=map(int,m.groups()[:3]);caps,pcm,formats,pin,config=(int(v,16) for v in m.groups()[3:8])
+        connections=[] if not m[9] else [int(v.strip()) for v in m[9].split(',')]
+        if not (0<=codec<15 and vendors[codec] and 0<group<256 and 0<node<256) or group==node or (codec,node) in widgets:
+            raise RuntimeError('Invalid HDA widget ownership')
+        if any(v>0xffffffff for v in (caps,pcm,formats,pin,config)) or len(connections)>256:
+            raise RuntimeError('Invalid HDA widget extent')
+        widgets[codec,node]=(group,caps,pcm,formats,pin,connections)
+    routes=[]
+    for (codec,node),(group,caps,pcm,formats,pin,connections) in widgets.items():
+        for index,source in enumerate(connections):
+            target=widgets.get((codec,source))
+            if target is None or target[0]!=group:raise RuntimeError('HDA connection escapes its audio group')
+            if (caps>>20)&15==4 and caps&(1<<9) and (target[1]>>20)&15==0 and target[1]&(1<<9):
+                routes.append({'codec':codec,'pin':node,'converter':source,'selector':index})
+    if not routes:raise RuntimeError('No enumerated HDA digital output route')
+    return {'widgets':len(widgets),'routes':routes}
+
+
 def validate_native_result(code, serial, require_nak=False):
-    validate_hda_commands(serial)
+    validate_hda_topology(serial)
     lines = serial.splitlines()
     nak = 'AluminOS: NVIDIA NAK sm=86 qmd=3 nop=1 stores=2 code-va-bits=39 push=resident split=true ring-wrap=true rebind=allocate-unmap-map grow=verified va-recycle=verified results=verified guards=unchanged compiler=host gpu-executed=true'
     nak_lines = [line for line in lines if line.startswith('AluminOS: NVIDIA NAK ')]

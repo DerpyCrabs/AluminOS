@@ -110,7 +110,7 @@ pub fn discover(functions: &[Function]) -> Result<Inventory, &'static str> {
 
 #[cfg(not(test))]
 pub struct Evidence {
-    pub hda_vendors:[u32;15],
+    pub hda:crate::hda_device::Evidence,
     pub inventory: Inventory,
     pub boot0: u32,
     pub register_bytes: u64,
@@ -220,7 +220,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let domain=crate::dma::Domain::admit(&device,platform).map_err(|_|HostError::Denied)?;
     let domain:&'static crate::dma::Domain<'static,'static>=alloc::boxed::Box::leak(alloc::boxed::Box::new(domain));
     drop(pmc);
-    let hda_vendors=if !retain {crate::hda_device::probe(device,inventory,host,interpreter,frames,&dma_proof,stage).map_err(Error::Hda)?} else {[0;15]};
+    let hda=if !retain {crate::hda_device::probe(device,inventory,host,interpreter,frames,&dma_proof,stage).map_err(Error::Hda)?} else {crate::hda_device::Evidence::default()};
     let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
     cpu.as_bytes_mut().fill(0);
@@ -1492,7 +1492,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let vbios=(vbios.prom_offset,vbios.bytes.len(),fwsec.offset,fwsec.version,fwsec.image.len());
     let command = device.config_read(4, Width::U16)?;
     if command & 7 != 2 { return Err(HostError::Denied.into()); }
-    Ok(Started::Probe(Evidence { hda_vendors, inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, gr_completions,gr_submissions, #[cfg(feature="test-nvidia-compute")] compute_stores, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows, mode_check, presentations, cadence }))
+    Ok(Started::Probe(Evidence { hda, inventory: description, boot0, register_bytes, command, vbios, frts, gsp:(static_bytes,hs_count), vram:memory_extent, channel:(work_token,method_bytes), copy_irq, gr_completions,gr_submissions, #[cfg(feature="test-nvidia-compute")] compute_stores, fault_wait, displays, monitors, outputs, display_engine, routes, rasters, windows, mode_check, presentations, cadence }))
 }
 
 #[cfg(not(test))]
