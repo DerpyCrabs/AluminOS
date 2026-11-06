@@ -350,11 +350,11 @@ int aluminos_ext4_extent_limit(const void *,size_t,uint64_t);
 static int native_inode_resize(const void *super,size_t slen,uint64_t capacity,
                             uint32_t number,void *data,size_t len,const void *root,
                             uint64_t size,uint32_t allocated,uint64_t seconds,uint32_t ns,
-                            int (*valid)(void *,uint64_t,uint32_t),void *owner,int grow,int orphan) {
+                            int (*valid)(void *,uint64_t,uint32_t),void *owner,int grow,int orphan,uint16_t kind) {
     if(!data||len!=256||!root||!valid||(grow&&allocated>64))return -EINVAL;
     union {struct ext4_inode raw;unsigned char bytes[256];} storage;
     __builtin_memcpy(storage.bytes,data,256);
-    int error=native_inode_touch(super,slen,capacity,number,storage.bytes,256,seconds,ns,0x8000,1,0,orphan);
+    int error=native_inode_touch(super,slen,capacity,number,storage.bytes,256,seconds,ns,kind,1,0,orphan);
     if(error)return error;
     struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
     error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
@@ -390,13 +390,13 @@ int aluminos_ext4_inode_grow(const void *s,size_t slen,uint64_t capacity,uint32_
                             void *raw,size_t length,const void *root,uint64_t size,
                             uint32_t allocated,uint64_t seconds,uint32_t ns,
                             int (*valid)(void *,uint64_t,uint32_t),void *owner) {
-    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,allocated,seconds,ns,valid,owner,1,0);
+    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,allocated,seconds,ns,valid,owner,1,0,0x8000);
 }
 int aluminos_ext4_inode_shrink(const void *s,size_t slen,uint64_t capacity,uint32_t number,
                               void *raw,size_t length,const void *root,uint64_t size,
                               uint32_t released,uint64_t seconds,uint32_t ns,
                               int (*valid)(void *,uint64_t,uint32_t),void *owner) {
-    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,released,seconds,ns,valid,owner,0,0);
+    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,released,seconds,ns,valid,owner,0,0,0x8000);
 }
 
 /* Native placement policy over an admitted Linux bitmap. Mutation remains in
@@ -533,7 +533,7 @@ int aluminos_ext4_orphan_shrink(const void *super,size_t slen,uint64_t capacity,
     if(!es.s_last_orphan)return -EINVAL;
     struct ext4_inode_info ei;error=orphan_inode(&view,capacity,number,data,length,&ei,&sb,&sbi);if(error)return error;
     if(ei.vfs_inode.i_nlink)return -EINVAL;
-    return native_inode_resize(&view,1024,capacity,number,data,length,root,size,released,seconds,ns,valid,owner,0,1);
+    return native_inode_resize(&view,1024,capacity,number,data,length,root,size,released,seconds,ns,valid,owner,0,1,0x8000);
 }
 
 /* Growth keeps the orphan linked until its last open handle closes. */
@@ -546,7 +546,7 @@ int aluminos_ext4_orphan_grow(const void *super,size_t slen,uint64_t capacity,ui
     if(!es.s_last_orphan)return -EINVAL;
     struct ext4_inode_info ei;error=orphan_inode(&view,capacity,number,data,length,&ei,&sb,&sbi);if(error)return error;
     if(ei.vfs_inode.i_nlink)return -EINVAL;
-    return native_inode_resize(&view,1024,capacity,number,data,length,root,size,allocated,seconds,ns,valid,owner,1,1);
+    return native_inode_resize(&view,1024,capacity,number,data,length,root,size,allocated,seconds,ns,valid,owner,1,1,0x8000);
 }
 
 /* Detach a fully reclaimed orphan and serialize Linux's deletion timestamp.
@@ -718,4 +718,9 @@ int aluminos_ext4_inode_new(const void *s,size_t len,uint64_t capacity,uint32_t 
 int aluminos_ext4_directory_inode(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,uint16_t mode,uint32_t uid,uint32_t gid,uint32_t generation,uint64_t seconds,uint32_t ns,uint64_t physical,int (*valid)(void *,uint64_t,uint32_t),void *owner) {
     if(!physical)return -EINVAL;
     return native_inode_new(s,len,capacity,number,raw,rlen,mode,uid,gid,generation,seconds,ns,physical,valid,owner);
+}
+
+int aluminos_ext4_directory_grow(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,const void *root,uint64_t size,uint32_t allocated,uint64_t seconds,uint32_t ns,int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    if(size%4096||!allocated)return -EINVAL;
+    return native_inode_resize(s,len,capacity,number,raw,rlen,root,size,allocated,seconds,ns,valid,owner,1,0,0x4000);
 }

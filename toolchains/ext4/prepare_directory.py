@@ -48,4 +48,8 @@ def prepare(source, work):
     end=body.index('\n\t}',last+1)
     body=body[:first]+body[last+len('\n\t} else {'):end]+body[end+len('\n\t}'):]
     text+='static void native_init_dirblock(struct inode *inode, struct buffer_head *bh, unsigned int parent_ino)\n{'+body+'\n}\n'
+    start=n.index('\tde = (struct ext4_dir_entry_2 *) bh->b_data;',n.index('add_to_new_block:'))
+    end=n.index('\n\tretval = add_dirent_to_buf',start)
+    fragment=n[start:end]
+    text+='static void native_empty_dirblock(struct buffer_head *bh) { struct ext4_dir_entry_2 *de; unsigned blocksize=4096, csum_size=sizeof(struct ext4_dir_entry_tail);\n'+fragment+'\n}\n'
     (work/'directory_functions.h').write_text(text)

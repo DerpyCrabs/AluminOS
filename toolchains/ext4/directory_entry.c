@@ -23,6 +23,17 @@ int aluminos_ext4_directory_new(void *data,size_t length,u32 seed,u32 inodes,u32
     if(!ext4_dirblock_csum_verify(&dir,&bh))return -EINVAL;
     __builtin_memcpy(data,copy.bytes,4096);return 0;
 }
+/* Blank extension leaf, without dot entries; initialized before publication. */
+int aluminos_ext4_directory_empty(void *data,size_t length,u32 seed)
+{
+    if(!data||length!=4096)return -EINVAL;
+    union {uint64_t align;unsigned char bytes[4096];} copy={0};
+    struct ext4_super_block es={0};struct ext4_sb_info info={&es};
+    struct super_block sb={4096,&info};struct inode dir={.i_sb=&sb,.native={seed}};
+    struct buffer_head bh={(char *)copy.bytes,0};
+    native_empty_dirblock(&bh);ext4_dirblock_csum_set(&dir,&bh);
+    __builtin_memcpy(data,copy.bytes,4096);return 0;
+}
 /* Leaf lookup only, not htree admission. All entries are validated before a
  * match is published; a good first entry cannot hide corruption later on. */
 int aluminos_ext4_directory_find(const void *data,size_t length,u32 seed,u32 inodes,u32 flags,const void *name,size_t name_len,u32 *result)

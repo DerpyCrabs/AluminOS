@@ -166,8 +166,10 @@ fn replay_acquires_reversed_completions_before_submitting_the_barrier() {
 }
 
 fn durable(disk:Disk)->aluminos_ext4::ReplayDurable<Disk> {
-    let mut writer=capture(disk).plan(8).unwrap().apply().unwrap();
-    for _ in 0..100 {if let Some(done)=writer.poll().unwrap(){return done;}}
+    // Namespace transactions may span separate parent/child inode pages and
+    // an extent-tree block. Keep a finite budget for these larger transactions.
+    let mut writer=capture(disk).plan(64).unwrap().apply().unwrap();
+    for _ in 0..1024 {if let Some(done)=writer.poll().unwrap(){return done;}}
     panic!("replay did not finish")
 }
 fn read_recovered(disk:Disk) {read_recovered_first(disk,b'R');}
@@ -2338,4 +2340,85 @@ fn mkdir_allocation_and_parent_link_limits_leave_no_partial_inode(){
         session.close(file).unwrap();if orphan{assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==file));}
         session.close(root).unwrap();assert!(session.release().is_ok());
     }}
+}
+
+fn long_directory_name(index:usize)->String{format!("{index:04}-{}","x".repeat(250))}
+#[test]
+fn directory_growth_preserves_entries_and_expands_extent_root(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    let mut options=create_options();options.mode=0x41ed;
+    session.create(root,"growing",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+    session.open_directory("/growing").unwrap();let SessionEvent::Opened(dir)=session_event(&mut session)else{panic!("dir")};
+    session.open_directory("/growing").unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("alias")};
+    for index in 0..110{
+        let mut o=create_options();if index%2==0{o.mode=0x41ed;}
+        session.create(dir,&long_directory_name(index),o).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        assert_eq!(session.len(dir),session.len(alias));
+    }
+    assert!(session.len(dir).unwrap()>=7*4096);
+    for index in 0..110{
+        let path=format!("/growing/{}",long_directory_name(index));
+        if index%2==0{session.open_directory(&path).unwrap()}else{session.open_path(&path).unwrap()}
+        let SessionEvent::Opened(id)=session_event(&mut session)else{panic!("entry")};assert_eq!(session.len(id),Ok(if index%2==0{4096}else{0}));session.close(id).unwrap();
+    }
+    for id in [alias,dir,root,old]{session.close(id).unwrap();}assert!(session.release().is_ok());
+    let path=save_image(&state.borrow(),"directory-growth");let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+    let stat=std::process::Command::new("debugfs").args(["-R","stat /growing"]).arg(path).output().unwrap();let text=String::from_utf8_lossy(&stat.stdout);assert!(text.contains("(ETB0)"),"extent root did not expand: {text}");
+}
+#[test]
+fn directory_growth_and_extent_root_conversion_are_atomic_across_power_cuts(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{for count in [15,60]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,_old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        let mut options=create_options();options.mode=0x41ed;
+        session.create(root,"full",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        session.open_directory("/full").unwrap();let SessionEvent::Opened(dir)=session_event(&mut session)else{panic!("dir")};
+        // Child blocks prevent adjacent parent extents from merging, so the
+        // fifth leaf forces the actual inline-to-external extent transition.
+        for index in 0..count{session.create(dir,&long_directory_name(index),options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));}
+        let before=session.len(dir).unwrap();assert_eq!(before,(count/15) as u64*4096);
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        let name=long_directory_name(count);if count==15{options.mode=0x81a4;}
+        session.create(dir,&name,options).unwrap();let mut cuts=Vec::new();let mut finished=false;
+        for _ in 0..10000{
+            let done=session.poll().unwrap();let ack=matches!(done,Some(SessionEvent::Created{..}));assert!(done.is_none()||ack);
+            let s=state.borrow();cuts.push((s.stable.clone(),ack));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));
+            if ack{finished=true;break}
+        }
+        assert!(finished);assert_eq!(session.len(dir),Ok(before+4096));cuts.dedup();
+        for (index,(stable,ack)) in cuts.into_iter().enumerate(){
+            let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;let dirty=reboot.borrow().stable[&2][96]&4!=0;
+            let disk=if orphan{clear_orphans(disk)}else if dirty{clean_disk(disk)}else{disk};
+            let (read,old)=ReadSession::from_handle(open_named(disk,"/lost+found/nested")).unwrap();let mut read=read.into_writable().ok().unwrap();
+            let path=format!("/full/{name}");if count==15{read.open_path(&path).unwrap()}else{read.open_directory(&path).unwrap()}
+            let mut exists=false;let mut resolved=false;
+            for _ in 0..1000{match read.poll(){Ok(None)=>{},Ok(Some(SessionEvent::Opened(id)))=>{assert_eq!(read.len(id),Ok(if count==15{0}else{4096}));read.close(id).unwrap();exists=true;resolved=true;break},Err(Error::NotFound)=>{resolved=true;break},_=>panic!("invalid directory extension")}}
+            assert!(resolved);if ack{assert!(exists)}read.open_directory("/full").unwrap();let SessionEvent::Opened(parent)=session_event(&mut read)else{panic!("parent")};assert_eq!(read.len(parent),Ok(before+if exists{4096}else{0}));read.close(parent).unwrap();read.close(old).unwrap();assert!(read.release().is_ok());
+            let path=save_image(&reboot.borrow(),&format!("directory-growth-cut-{orphan}-{count}-{index}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+        }
+    }}
+}
+
+#[test]
+fn directory_growth_allocation_failure_discards_all_private_allocations(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    let mut options=create_options();options.mode=0x41ed;session.create(root,"full",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+    session.open_directory("/full").unwrap();let SessionEvent::Opened(dir)=session_event(&mut session)else{panic!("dir")};
+    for index in 0..15{session.create(dir,&long_directory_name(index),create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));}
+    for id in [dir,root,old]{session.close(id).unwrap();}let disk=session.release().ok().unwrap();
+    // One block can initialize the child, but cannot also grow its parent.
+    alter_allocation_bitmap(&state,3);
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/full").unwrap();let SessionEvent::Opened(dir)=session_event(&mut session)else{panic!("dir")};
+    let stable=state.borrow().stable.clone();let writes=state.borrow().writes;
+    session.create(dir,&long_directory_name(15),options).unwrap();let mut rejected=false;
+    for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::NoSpace)=>{rejected=true;break},_=>panic!("partial growth accepted")}}
+    assert!(rejected);assert_eq!(state.borrow().stable,stable);assert_eq!(state.borrow().writes,writes);assert_eq!(session.len(dir),Ok(4096));
+    session.overwrite_at(file,0,b"safe",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
+    session.close(file).unwrap();session.close(dir).unwrap();assert!(session.release().is_ok());
 }
