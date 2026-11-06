@@ -7,9 +7,9 @@ fn initial(sector: u64, index: usize) -> u8 {
     ((sector * 29 + index as u64 * 7 + 13) % 251) as u8
 }
 fn read(d: &mut Driver<Backend>, sector: u64) -> Result<[u8; 512], &'static str> {
-    d.try_read_sector(sector).map_err(|_| "read submit")?;
+    d.try_read(sector, 1).map_err(|_| "read submit")?;
     match d.wait_completion(100_000).map_err(|_| "read completion")? {
-        Completion::Read { sector: done, data } if done == sector => Ok(data),
+        Completion::Read { sector: done, data } if done == sector => data.try_into().map_err(|_| "read length"),
         _ => Err("read identity"),
     }
 }
@@ -62,8 +62,18 @@ fn run_normal(mut d: Driver<Backend>, out: &mut impl Write) -> Result<(), &'stat
         )
         .map_err(|_| "console")?;
     }
-    if d.try_read_sector(geometry.sectors) != Err(Error::Bounds)
-        || d.try_read_sector(u64::MAX) != Err(Error::Bounds)
+    d.try_read(0, 8).map_err(|_| "range submit")?;
+    match d.wait_completion(100_000).map_err(|_| "range completion")? {
+        Completion::Read { sector: 0, data } if data.len() == 4096 => {
+            if data.iter().enumerate().any(|(i, &b)| b != initial((i / 512) as u64, i % 512)) {
+                return Err("range content");
+            }
+        }
+        _ => return Err("range identity"),
+    }
+    writeln!(out, "AluminOS: BLOCK range sectors=8 bytes=4096 verified=true").map_err(|_| "console")?;
+    if d.try_read(geometry.sectors, 1) != Err(Error::Bounds)
+        || d.try_read(u64::MAX, 1) != Err(Error::Bounds)
     {
         return Err("capacity bounds");
     }
@@ -74,7 +84,7 @@ fn run_normal(mut d: Driver<Backend>, out: &mut impl Write) -> Result<(), &'stat
         *b = (i as u8).wrapping_mul(13).wrapping_add(109);
     }
     if geometry.read_only {
-        if d.try_write_sector(17, &input) != Err(Error::ReadOnly) || d.poll() != Ok(None) {
+        if d.try_write(17, &input) != Err(Error::ReadOnly) || d.poll() != Ok(None) {
             return Err("read-only mutation");
         }
         let data = read(&mut d, 17)?;
@@ -84,13 +94,13 @@ fn run_normal(mut d: Driver<Backend>, out: &mut impl Write) -> Result<(), &'stat
         writeln!(out, "AluminOS: BLOCK readonly write=rejected before-submit")
             .map_err(|_| "console")?;
     } else {
-        d.try_write_sector(17, &input).map_err(|_| "write submit")?;
+        d.try_write(17, &input).map_err(|_| "write submit")?;
         input.fill(0xcc);
-        if d.try_write_sector(18, &input) != Err(Error::Busy) {
+        if d.try_write(18, &input) != Err(Error::Busy) {
             return Err("pending write overwritten");
         }
         if d.wait_completion(100_000).map_err(|_| "write completion")?
-            != (Completion::Write { sector: 17 })
+            != (Completion::Write { sector: 17, sectors: 1 })
         {
             return Err("write identity");
         }
@@ -130,7 +140,7 @@ fn run_fault(
     out: &mut impl Write,
 ) -> Result<(), &'static str> {
     let before = frames.availability();
-    d.try_read_sector(0).map_err(|_| "fault read submit")?;
+    d.try_read(0, 1).map_err(|_| "fault read submit")?;
     let result = d.wait_completion(100_000);
     let kind = crate::block_fault::selected();
     let expected = if matches!(kind, crate::block_fault::Kind::Timeout) {
@@ -141,7 +151,7 @@ fn run_fault(
     if result != Err(expected) {
         return Err("injected observation was accepted as success");
     }
-    if d.try_read_sector(1) != Err(Error::Device) || d.poll() != Err(Error::Device) {
+    if d.try_read(1, 1) != Err(Error::Device) || d.poll() != Err(Error::Device) {
         return Err("fault was not sticky");
     }
     let (actual, observed, count) =

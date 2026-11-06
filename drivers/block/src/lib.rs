@@ -1,6 +1,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 //! Single-owner native sector I/O. No filesystem, descriptors or raw DMA API.
+extern crate alloc;
+use alloc::vec::Vec;
 pub const SECTOR_BYTES: usize = 512;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
@@ -16,6 +18,7 @@ pub enum Error {
     Device,
     Timeout,
     Unsupported,
+    Resources,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Completion {
@@ -23,10 +26,11 @@ pub enum Completion {
     Flush,
     Read {
         sector: u64,
-        data: [u8; SECTOR_BYTES],
+        data: Vec<u8>,
     },
     Write {
         sector: u64,
+        sectors: u32,
     },
 }
 /// Exactly one outstanding request. Successful writes COPY the caller's bytes;
@@ -35,8 +39,10 @@ pub enum Completion {
 /// Completion alone makes no general power-loss durability guarantee.
 pub trait BlockDevice {
     fn geometry(&self) -> Geometry;
-    fn try_read_sector(&mut self, sector: u64) -> Result<(), Error>;
-    fn try_write_sector(&mut self, sector: u64, data: &[u8; SECTOR_BYTES]) -> Result<(), Error>;
+    fn max_transfer_sectors(&self) -> u32;
+    /// Nonempty range, validated without overflow before device publication.
+    fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error>;
+    fn try_write(&mut self, sector: u64, data: &[u8]) -> Result<(), Error>;
     /// Whether an explicit stable-storage barrier is available.
     fn supports_flush(&self) -> bool;
     /// Submit a barrier after acquiring earlier write completions. Unsupported

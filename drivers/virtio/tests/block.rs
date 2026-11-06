@@ -120,14 +120,16 @@ fn complete(model: &Rc<RefCell<Model>>, state: &Rc<RefCell<State>>) {
     let (used, status_offset) = match op {
         0 => {
             assert_eq!(read(bytes, 8, Width::U32), 16);
-            assert_eq!(read(bytes, 24, Width::U32), 513);
-            bytes[tail..tail + 512].copy_from_slice(&state.disk[offset..offset + 512]);
-            (513, tail + 512)
+            let len = read(bytes, 24, Width::U32) as usize - 1;
+            assert_eq!(len % 512, 0);
+            bytes[tail..tail + len].copy_from_slice(&state.disk[offset..offset + len]);
+            ((len + 1) as u32, tail + len)
         }
         1 => {
-            assert_eq!(read(bytes, 8, Width::U32), 528);
+            let len = read(bytes, 8, Width::U32) as usize - 16;
+            assert_eq!(len % 512, 0);
             assert_eq!(read(bytes, 24, Width::U32), 1);
-            state.disk[offset..offset + 512].copy_from_slice(&bytes[head + 16..head + 528]);
+            state.disk[offset..offset + len].copy_from_slice(&bytes[head + 16..head + 16 + len]);
             (1, tail)
         }
         4 => {
@@ -166,23 +168,23 @@ fn native_read_write_completion_reread_and_owned_bytes() {
     let (b, m, s) = setup();
     let mut d = Driver::initialize(b, 8).unwrap();
     assert_eq!(d.geometry().sectors, 8);
-    d.try_read_sector(7).unwrap();
+    d.try_read(7, 1).unwrap();
     let first = d.wait_completion(8).unwrap();
     assert!(matches!(&first,Completion::Read{sector:7,data} if data[..]==s.borrow().disk[7*512..]));
     let original = first.clone();
     let mut input = [0x6d; 512];
-    d.try_write_sector(7, &input).unwrap();
+    d.try_write(7, &input).unwrap();
     input.fill(0x11);
     assert_eq!(
         d.wait_completion(8).unwrap(),
-        Completion::Write { sector: 7 }
+        Completion::Write { sector: 7, sectors: 1 }
     );
-    d.try_read_sector(7).unwrap();
+    d.try_read(7, 1).unwrap();
     assert_eq!(
         d.wait_completion(8).unwrap(),
         Completion::Read {
             sector: 7,
-            data: [0x6d; 512]
+            data: vec![0x6d; 512]
         }
     );
     assert_eq!(first, original);
@@ -196,14 +198,14 @@ fn bounds_read_only_and_busy_do_not_mutate_requests() {
     s.borrow_mut().read_only = true;
     let mut d = Driver::initialize(b, 8).unwrap();
     assert!(d.geometry().read_only);
-    assert_eq!(d.try_write_sector(0, &[3; 512]), Err(BlockError::ReadOnly));
+    assert_eq!(d.try_write(0, &[3; 512]), Err(BlockError::ReadOnly));
     assert!(s.borrow().operations.is_empty());
-    assert_eq!(d.try_read_sector(8), Err(BlockError::Bounds));
-    assert_eq!(d.try_read_sector(u64::MAX), Err(BlockError::Bounds));
+    assert_eq!(d.try_read(8, 1), Err(BlockError::Bounds));
+    assert_eq!(d.try_read(u64::MAX, 1), Err(BlockError::Bounds));
     s.borrow_mut().hold = true;
-    d.try_read_sector(7).unwrap();
+    d.try_read(7, 1).unwrap();
     assert_eq!(d.poll().unwrap(), None);
-    assert_eq!(d.try_read_sector(0), Err(BlockError::Busy));
+    assert_eq!(d.try_read(0, 1), Err(BlockError::Busy));
     complete(&m, &s);
     assert!(matches!(
         d.poll().unwrap(),
@@ -227,9 +229,9 @@ fn malformed_and_timeout_completions_quarantine_dma() {
                 _ => s.hold = true,
             }
         }
-        d.try_read_sector(0).unwrap();
+        d.try_read(0, 1).unwrap();
         assert!(d.wait_completion(2).is_err());
-        assert_eq!(d.try_read_sector(1), Err(BlockError::Device));
+        assert_eq!(d.try_read(1, 1), Err(BlockError::Device));
         drop(d);
         assert!(!m.borrow().backend_dropped);
         assert!(m.borrow().regions.iter().all(|(_, s)| !s.borrow().dropped));
@@ -259,16 +261,16 @@ fn deferred_write_copies_bytes_and_busy_preserves_dma_until_acquisition() {
     s.borrow_mut().hold = true;
     let before = s.borrow().disk.clone();
     let mut data = [0x39; 512];
-    d.try_write_sector(6, &data).unwrap();
+    d.try_write(6, &data).unwrap();
     data.fill(0x71);
-    assert_eq!(d.try_write_sector(7, &data), Err(BlockError::Busy));
-    assert_eq!(d.try_read_sector(0), Err(BlockError::Busy));
+    assert_eq!(d.try_write(7, &data), Err(BlockError::Busy));
+    assert_eq!(d.try_read(0, 1), Err(BlockError::Busy));
     assert_eq!(d.wait_completion(0), Err(BlockError::Bounds));
     assert_eq!(s.borrow().disk, before);
     assert_eq!(d.poll().unwrap(), None);
     complete(&m, &s);
     let mark = m.borrow().log.borrow().len();
-    assert_eq!(d.poll().unwrap(), Some(Completion::Write { sector: 6 }));
+    assert_eq!(d.poll().unwrap(), Some(Completion::Write { sector: 6, sectors: 1 }));
     let log = m.borrow().log.clone();
     assert_eq!(&log.borrow()[mark..mark + 2], &["read", "acquire"]);
     let after = &s.borrow().disk;
@@ -290,7 +292,7 @@ fn write_short_length_and_unknown_status_never_release_driver_for_reuse() {
                 _ => s.status = 0x7f,
             }
         }
-        d.try_write_sector(0, &[2; 512]).unwrap();
+        d.try_write(0, &[2; 512]).unwrap();
         assert!(d.wait_completion(8).is_err());
         assert_eq!(d.poll(), Err(BlockError::Device));
         drop(d);
@@ -303,7 +305,7 @@ fn changed_generation_fails_closed_without_device_request() {
     let (b, m, s) = setup();
     let mut d = Driver::initialize(b, 8).unwrap();
     m.borrow_mut().generation = 1;
-    assert_eq!(d.try_read_sector(0), Err(BlockError::Device));
+    assert_eq!(d.try_read(0, 1), Err(BlockError::Device));
     assert!(s.borrow().operations.is_empty());
     drop(d);
     assert!(!m.borrow().backend_dropped);
@@ -317,7 +319,7 @@ fn sector_header_preserves_high_32_bits_without_narrowing() {
         s.hold = true;
     }
     let mut d = Driver::initialize(b, 8).unwrap();
-    d.try_read_sector((1u64 << 32) + 3).unwrap();
+    d.try_read((1u64 << 32) + 3, 1).unwrap();
     let m = m.borrow();
     let (layout, storage) = &m.regions[0];
     let storage = storage.borrow();
@@ -331,18 +333,18 @@ fn flush_persists_completed_writes_and_later_unflushed_writes_are_lost() {
     let before = s.borrow().stable.clone();
     let mut d = Driver::initialize(b, 8).unwrap();
     assert!(d.supports_flush());
-    d.try_write_sector(1, &[42; 512]).unwrap();
+    d.try_write(1, &[42; 512]).unwrap();
     assert_eq!(d.try_flush(), Err(BlockError::Busy));
-    assert_eq!(d.wait_completion(8).unwrap(), Completion::Write { sector: 1 });
+    assert_eq!(d.wait_completion(8).unwrap(), Completion::Write { sector: 1, sectors: 1 });
     assert_eq!(s.borrow().stable, before);
     s.borrow_mut().hold = true;
     d.try_flush().unwrap();
     assert_eq!(d.poll().unwrap(), None);
-    assert_eq!(d.try_write_sector(2, &[43; 512]), Err(BlockError::Busy));
+    assert_eq!(d.try_write(2, &[43; 512]), Err(BlockError::Busy));
     complete(&m, &s);
     assert_eq!(d.poll().unwrap(), Some(Completion::Flush));
     s.borrow_mut().hold = false;
-    d.try_write_sector(2, &[43; 512]).unwrap();
+    d.try_write(2, &[43; 512]).unwrap();
     d.wait_completion(8).unwrap();
     let mut state = s.borrow_mut();
     state.disk = state.stable.clone(); // power loss drops volatile cache
@@ -358,7 +360,7 @@ fn absent_flush_is_rejected_without_submission() {
     assert!(!d.supports_flush());
     assert_eq!(d.try_flush(), Err(BlockError::Unsupported));
     assert!(s.borrow().operations.is_empty());
-    d.try_read_sector(0).unwrap();
+    d.try_read(0, 1).unwrap();
     assert!(matches!(d.wait_completion(8), Ok(Completion::Read { .. })));
 }
 #[test]
@@ -383,5 +385,40 @@ fn failed_or_malformed_flush_never_reports_durability() {
         drop(d);
         assert!(!m.borrow().backend_dropped);
         assert!(m.borrow().regions.iter().all(|(_, s)| !s.borrow().dropped));
+    }
+}
+
+#[test]
+fn range_io_checks_entire_extent_and_preserves_neighbors() {
+    let (b, _, s) = setup();
+    let before = s.borrow().disk.clone();
+    let mut d = Driver::initialize(b, 8).unwrap();
+    for (sector, count) in [(0,0), (7,2), (u64::MAX,2), (0,129)] {
+        assert_eq!(d.try_read(sector,count), Err(BlockError::Bounds));
+    }
+    for data in [&[][..], &[0;511][..], &[0;513][..]] {
+        assert_eq!(d.try_write(0,data), Err(BlockError::Bounds));
+    }
+    assert!(s.borrow().operations.is_empty());
+    let payload: Vec<u8> = (0..6*512).map(|i| (i*19) as u8).collect();
+    d.try_write(1, &payload).unwrap();
+    assert_eq!(d.wait_completion(8).unwrap(), Completion::Write { sector:1, sectors:6 });
+    d.try_read(1,6).unwrap();
+    assert_eq!(d.wait_completion(8).unwrap(), Completion::Read { sector:1, data:payload });
+    assert_eq!(&s.borrow().disk[..512], &before[..512]);
+    assert_eq!(&s.borrow().disk[7*512..], &before[7*512..]);
+}
+#[test]
+fn maximum_range_and_short_range_completion() {
+    for short in [false,true] {
+        let (b, _, s) = setup();
+        s.borrow_mut().capacity = 128;
+        s.borrow_mut().disk.resize(128*512, 0x59);
+        let mut d = Driver::initialize(b,8).unwrap();
+        if short { s.borrow_mut().used_len = Some(513); }
+        d.try_read(0,d.max_transfer_sectors()).unwrap();
+        let result = d.wait_completion(8);
+        if short { assert_eq!(result,Err(BlockError::Device)); }
+        else { assert!(matches!(result,Ok(Completion::Read{data,..}) if data.len()==65536 && data[65535]==0x59)); }
     }
 }

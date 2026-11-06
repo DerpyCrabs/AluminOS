@@ -1,7 +1,10 @@
-//! Modern virtio1.2 block I/O, one copied512-byte sector in flight.
+//! Modern virtio1.2 block I/O, one bounded multi-sector request in flight.
 //! VERSION_1 permits readable header/data and writable data/status to share
 //! descriptors; legacy framing is deliberately unsupported. Every drop/fault
 //! retains transport and DMA through the existing quarantined queue owners.
+extern crate alloc;
+use alloc::vec::Vec;
+const MAX_SECTORS: u32 = 128;
 use crate::{
     Error, Transport, Width,
     pci::{DeviceKind, Modern},
@@ -10,10 +13,11 @@ use crate::{
 use aluminos_block::{BlockDevice, Completion, Error as BlockError, Geometry, SECTOR_BYTES};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation { Read, Write, Flush }
-#[derive(Clone, Copy)]
 struct Pending {
     sector: u64,
     operation: Operation,
+    bytes: usize,
+    readback: Vec<u8>,
 }
 pub struct Driver<T: Transport> {
     transport: Modern<T>,
@@ -39,7 +43,7 @@ impl<T: Transport> Driver<T> {
             if transport.queue_size(0, 2)? != 2 {
                 return Err(Error::Queue);
             }
-            let layout = Layout::new(2, 528)?;
+            let layout = Layout::new(2, MAX_SECTORS as usize * SECTOR_BYTES + 16)?;
             let mut queue = SplitQueue::new(transport.allocate(layout)?, layout)?;
             queue.before_doorbell();
             let notify = transport.configure_queue(0, 2, queue.addresses())?;
@@ -84,14 +88,16 @@ impl<T: Transport> Driver<T> {
         }
         Ok(())
     }
-    fn submit(&mut self, sector: u64, data: Option<&[u8; SECTOR_BYTES]>, operation: Operation) -> Result<(), BlockError> {
+    fn submit(&mut self, sector: u64, data: Option<&[u8]>, operation: Operation, bytes: usize) -> Result<(), BlockError> {
         if self.failed {
             return Err(BlockError::Device);
         }
         if self.pending.is_some() {
             return Err(BlockError::Busy);
         }
-        if operation != Operation::Flush && sector >= self.geometry.sectors {
+        if operation != Operation::Flush && (bytes == 0 || bytes % SECTOR_BYTES != 0
+            || bytes > MAX_SECTORS as usize * SECTOR_BYTES
+            || sector.checked_add((bytes / SECTOR_BYTES) as u64).is_none_or(|end| end > self.geometry.sectors)) {
             return Err(BlockError::Bounds);
         }
         if data.is_some() && self.geometry.read_only {
@@ -99,6 +105,11 @@ impl<T: Transport> Driver<T> {
         }
         if operation == Operation::Flush && !self.supports_flush() {
             return Err(BlockError::Unsupported);
+        }
+        let mut readback = Vec::new();
+        if operation == Operation::Read {
+            readback.try_reserve_exact(bytes).map_err(|_| BlockError::Resources)?;
+            readback.resize(bytes, 0);
         }
         let result = (|| {
             self.healthy()?;
@@ -123,16 +134,16 @@ impl<T: Transport> Driver<T> {
                     )?;
                 }
                 self.queue.write_buffer(1, 0, Width::U32, u32::MAX as u64)?;
-                (528, 1)
+                ((16 + bytes) as u32, 1)
             } else {
                 // Only the low byte of the last word is device-visible status.
                 // Padding stays driver-owned; aligned scalar access adds no raw
                 // byte DMA escape to the shared adapter.
-                for offset in (0..516).step_by(4) {
+                for offset in (0..bytes + 4).step_by(4) {
                     self.queue
                         .write_buffer(1, offset, Width::U32, u32::MAX as u64)?;
                 }
-                (16, 513)
+                (16, (bytes + 1) as u32)
             };
             self.queue.submit_request(0, request_len, 1, response_len)?;
             self.queue.before_doorbell();
@@ -144,6 +155,8 @@ impl<T: Transport> Driver<T> {
         self.pending = Some(Pending {
             sector,
             operation,
+            bytes,
+            readback,
         });
         Ok(())
     }
@@ -168,27 +181,28 @@ impl<T: Transport> BlockDevice for Driver<T> {
     fn geometry(&self) -> Geometry {
         self.geometry
     }
-    fn try_read_sector(&mut self, sector: u64) -> Result<(), BlockError> {
-        self.submit(sector, None, Operation::Read)
+    fn max_transfer_sectors(&self) -> u32 { MAX_SECTORS }
+    fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), BlockError> {
+        self.submit(sector, None, Operation::Read, (sectors as usize).checked_mul(SECTOR_BYTES).ok_or(BlockError::Bounds)?)
     }
-    fn try_write_sector(
+    fn try_write(
         &mut self,
         sector: u64,
-        data: &[u8; SECTOR_BYTES],
+        data: &[u8],
     ) -> Result<(), BlockError> {
-        self.submit(sector, Some(data), Operation::Write)
+        self.submit(sector, Some(data), Operation::Write, data.len())
     }
     fn supports_flush(&self) -> bool {
         self.transport.negotiated_low() & (1 << 9) != 0
     }
     fn try_flush(&mut self) -> Result<(), BlockError> {
-        self.submit(0, None, Operation::Flush)
+        self.submit(0, None, Operation::Flush, 0)
     }
     fn poll(&mut self) -> Result<Option<Completion>, BlockError> {
         if self.failed {
             return Err(BlockError::Device);
         }
-        let Some(pending) = self.pending else {
+        let Some(mut pending) = self.pending.take() else {
             return Ok(None);
         };
         let result = (|| {
@@ -196,11 +210,11 @@ impl<T: Transport> BlockDevice for Driver<T> {
             let Some(done) = self.queue.pop_used()? else {
                 return Ok(None);
             };
-            let expected = if pending.operation == Operation::Read { 513 } else { 1 };
+            let expected = if pending.operation == Operation::Read { (pending.bytes + 1) as u32 } else { 1 };
             if done.id != 0 || done.len != expected {
                 return Err(Error::Queue);
             }
-            let status_offset = if pending.operation == Operation::Read { 512 } else { 0 };
+            let status_offset = if pending.operation == Operation::Read { pending.bytes } else { 0 };
             if self.queue.read_buffer(1, status_offset, Width::U32)? & 255 != 0 {
                 return Err(Error::Config);
             }
@@ -209,9 +223,10 @@ impl<T: Transport> BlockDevice for Driver<T> {
             } else if pending.operation == Operation::Write {
                 Completion::Write {
                     sector: pending.sector,
+                    sectors: (pending.bytes / SECTOR_BYTES) as u32,
                 }
             } else {
-                let mut data = [0; SECTOR_BYTES];
+                let data = &mut pending.readback;
                 for (index, chunk) in data.chunks_exact_mut(4).enumerate() {
                     chunk.copy_from_slice(
                         &(self.queue.read_buffer(1, index * 4, Width::U32)? as u32).to_le_bytes(),
@@ -219,7 +234,7 @@ impl<T: Transport> BlockDevice for Driver<T> {
                 }
                 Completion::Read {
                     sector: pending.sector,
-                    data,
+                    data: core::mem::take(data),
                 }
             };
             Ok(Some(completion))
@@ -229,7 +244,7 @@ impl<T: Transport> BlockDevice for Driver<T> {
                 self.pending = None;
                 Ok(Some(done))
             }
-            Ok(None) => Ok(None),
+            Ok(None) => { self.pending = Some(pending); Ok(None) },
             Err(_) => Err(self.fault()),
         }
     }
