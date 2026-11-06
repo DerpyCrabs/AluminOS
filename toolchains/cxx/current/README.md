@@ -14,9 +14,9 @@ Sustained 720p120 remains unverified. Native H.264 video now plays through the
 current MediaServer, NVK decoder and same-device Skia sampling; the qualified
 case includes a four-second 720p60 H.264 High/B-frame silent clip, not general
 media compatibility or audio.
-`mind/run.XrKNhZhv` passed two complete cycles with that stream, including replay,
+`mind/run.Xe8g18VB` passed two complete cycles with that stream, including replay,
 pause, seek, resumed playback, final pixel comparison and GPU shutdown. The
-decoders produced 522 and 523 native frames without CPU uploads. The fixture has
+decoders each produced 523 native frames without CPU uploads. The fixture has
 240 frames per pass; its SHA-pinned MP4 and independent final-frame RGB oracle
 are in `xtask/fixtures/native-video-720p60.*`. Regenerate on Mind with
 `python3 tests/desktop-media/prepare_gpu_video.py target/<new-directory> --encoder
@@ -182,15 +182,24 @@ still applies during rendering; teardown cancels maintenance before destroying
 the context. `mind/run.JoZAobqU` measured synchronous age cleanup at 19.6/19.3 ms
 inside active frames; the temporary instrumentation is archived, not shipped.
 
-`mind/run.l2oDK0y5` passed both animation/input/shutdown cycles. Over ten seconds,
-output 1 retired 1200/1199 compositions: hardware intervals were all 8.33 ms in
-the first cycle, with one doubled period in the second. Neither interval
-repainted the root shell or composed unchanged output 0. New page images remain
-variable (612/1195), despite 1199 rAF callbacks in both cycles. Thus smooth native
-window movement does not establish sustained 120 distinct browser frames/s.
-The primary final readback retains the launcher/task panel, readable page and
-decorations. Raw counts and the inspected image are retained in
-`target/ladybird-upgrade/skia-idle-results.json` and `skia-idle-final.png`.
+Native GPU publications use three backing stores: the scene can retain the
+current image while the previous composition retires, without consuming the
+next render target. CPU and unpublished surfaces keep their existing policy.
+Leases still prevent early reuse; this adds one GPU surface per published
+context, not an extra pixel copy or an unbounded frame queue. Run the production
+buffer-state regression on Spark after preparation with
+`python3 toolchains/cxx/current/test_buffer_pipeline.py <prepared-ladybird>`.
+
+`mind/run.hvyxg7Av` passed both animation/input/shutdown cycles. Over ten seconds,
+new page images numbered 1197/1199, compared with 612/1195 in the preceding
+two-buffer run `mind/run.l2oDK0y5`. Output 1 retired 1200/1199 compositions;
+hardware intervals were all 8.33 ms in the first cycle, with one doubled period
+in the second. Neither interval repainted the root shell or composed unchanged
+output 0. This establishes near-120 image production for this short workload,
+not sustained distinct physical scanouts for arbitrary pages. The primary final
+readback retains the launcher/task panel, readable page and decorations.
+Raw counts and the inspected image are retained in
+`target/ladybird-upgrade/buffer-pipeline-results.json` and `buffer-pipeline-final.png`.
 Geometry, cross-output receipts, root-region admission and configure retries
 have executable regression coverage in desktop outputs and UX tests.
 The intermediate `mind/run.FcWdmYFN` passed host validators but failed visual

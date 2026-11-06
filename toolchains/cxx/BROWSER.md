@@ -1,17 +1,17 @@
 # Ladybird build entry points
 
-The active upstream migration is documented in [current/README.md](current/README.md).
-It has a separate source lock and isolated SDK. The existing browser image
-recipes still use the January 2026 baseline until the complete new browser
-passes runtime and display validation.
+The production browser uses the pinned current engine in
+[current/README.md](current/README.md). That recipe owns source preparation,
+SDK construction, engine packaging and deployment. The January browser is
+replaced; historical compile recipes are not an alternative engine selector.
 
-The old compile-only milestones and port plan have been removed: their claims
-that native browser execution and parent services were pending no longer
-represented the running browser. Historical build evidence remains under
-`evidence/` and in Git history. Some historical pinned artifacts are still
-consumed by the accepted build recipes and must not be deleted as documentation.
+Build and run through `scripts/remote.sh` on Mind/Spark. CPU integration on
+Spark and A2000 VFIO on Mind have separate launch contracts; see
+[repository instructions](../../AGENTS.md). Verify the engine revision in guest
+startup evidence, not by the name or timestamp of a build directory.
 
-Existing native service contracts are in
-[the libc/browser handoff](../../personality/libc/BROWSER-NATIVE.md) and
-[the runtime ABI](../../personality/libc/RUNTIME-ABI.md). Use `scripts/remote.sh`
-for builds and VM validation; builds and tests run only on Mind/Spark.
+Native service and personality contracts are described in
+[the browser handoff](../../personality/libc/BROWSER-NATIVE.md) and
+[the runtime ABI](../../personality/libc/RUNTIME-ABI.md).
+Historical compile-only results remain in retained evidence and Git history;
+they do not describe the current browser's capabilities or deployment state.

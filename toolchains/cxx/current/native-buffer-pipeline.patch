@@ -1,0 +1,57 @@
+--- a/Services/Compositor/BackingStoreManager.h
++++ b/Services/Compositor/BackingStoreManager.h
+@@ -60,7 +60,7 @@
+     static void set_presentation_drm_format_modifiers(Vector<u64>);
+ 
+     Optional<Allocation> resize_backing_stores_if_needed(
+-        Gfx::IntSize viewport_size, Compositing::WindowResizingInProgress, bool should_publish);
++        Gfx::IntSize viewport_size, Compositing::WindowResizingInProgress, bool should_publish, GpuSharing = GpuSharing::Disallowed);
+     Optional<Publication> allocate_backing_stores(Allocation const&, RefPtr<Gfx::SkiaBackendContext> const&, bool should_publish, GpuSharing);
+ 
+     void invalidate() { m_allocated_size = {}; }
+--- a/Services/Compositor/BackingStoreManager.cpp
++++ b/Services/Compositor/BackingStoreManager.cpp
+@@ -119,8 +119,12 @@
+ // A published store is released by the UI when it presents the next one, but on macOS the UI hands the
+ // surface itself to the window server, which keeps reading it until it has composited the replacement.
+ // A third store lets the compositor keep rendering through that window instead of waiting for it.
+-static size_t backing_store_count_for(bool should_publish)
+-{
++static size_t backing_store_count_for(bool should_publish, BackingStoreManager::GpuSharing gpu_sharing)
++{
++    // Native presentation retains the old image until GPU sampling retires.
++    // Keep a render target available while old and replacement images are leased.
++    if (should_publish && gpu_sharing == BackingStoreManager::GpuSharing::NativeSurfaces)
++        return 3;
+ #ifdef AK_OS_MACOS
+     if (should_publish)
+         return 3;
+@@ -131,7 +135,7 @@
+ }
+ 
+ Optional<BackingStoreManager::Allocation> BackingStoreManager::resize_backing_stores_if_needed(
+-    Gfx::IntSize viewport_size, Compositing::WindowResizingInProgress window_resize_in_progress, bool should_publish)
++    Gfx::IntSize viewport_size, Compositing::WindowResizingInProgress window_resize_in_progress, bool should_publish, GpuSharing gpu_sharing)
+ {
+     if (viewport_size.is_empty())
+         return {};
+@@ -150,7 +154,7 @@
+ 
+     if (needs_allocation) {
+         m_allocated_size = allocation_size;
+-        auto buffer_count = backing_store_count_for(should_publish);
++        auto buffer_count = backing_store_count_for(should_publish, gpu_sharing);
+         Vector<i32> bitmap_ids;
+         bitmap_ids.ensure_capacity(buffer_count);
+         for (size_t i = 0; i < buffer_count; ++i)
+--- a/Services/Compositor/ContextPresenter.cpp
++++ b/Services/Compositor/ContextPresenter.cpp
+@@ -129,7 +129,7 @@
+         }
+     }
+     auto should_publish = presents_to_client() && publication_mode == BackingStoreManager::PublicationMode::Published;
+-    auto allocation = m_backing_store_manager.resize_backing_stores_if_needed(raster_size(), m_window_resize_in_progress, should_publish);
++    auto allocation = m_backing_store_manager.resize_backing_stores_if_needed(raster_size(), m_window_resize_in_progress, should_publish, gpu_sharing);
+     if (!allocation.has_value())
+         return {};
+     m_latest_rendered_surface = nullptr;

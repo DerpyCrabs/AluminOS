@@ -1,11 +1,10 @@
 # Native desktop shell
 
-The shell adapter targets the current Ladybird frontend in `toolchains/cxx/current`.
-The production entry migration is in progress: the current browser entry still
-presents one CPU-rendered browser view. Multi-view shell lifecycle and the GPU
-entry must be connected before this is an A2000 desktop deployment.
-The January PageClient implementation is being replaced, not maintained as an
-alternative build. Historical evidence remains in retained run artifacts and Git.
+The shell adapter targets the current Ladybird frontend in
+`toolchains/cxx/current`. The GPU desktop on Mind publishes shell, page and
+decoration images into the native scene; the January PageClient is replaced.
+See [current qualification and limits](../../toolchains/cxx/current/README.md)
+for the deployed engine, measured presentation and browser video coverage.
 
 `Bindings.cpp` installs synchronous methods into one document on the Web/OS
 owner. `NativeDocumentBindings` transfers the installation capability through
