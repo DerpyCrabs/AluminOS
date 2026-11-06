@@ -753,7 +753,7 @@ version = 1
 
 "arch/x86_64/reserved_mapping.rs" = 6 # Authenticated commit/decommit/retire transactions only.
 
-"kernel/src/hda_device.rs" = 3
+"kernel/src/hda_device.rs" = 4
 
 "drivers/hda/src/codec.rs" = 0
 "drivers/hda/tests/codec.rs" = 0
@@ -762,3 +762,6 @@ version = 1
 
 "drivers/hda/src/pcm.rs" = 0
 "drivers/hda/tests/pcm.rs" = 0
+
+"drivers/hda/src/route.rs" = 0
+"drivers/hda/tests/route.rs" = 0

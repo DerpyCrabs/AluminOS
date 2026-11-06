@@ -6,6 +6,7 @@
 pub mod controller;
 pub mod codec;
 pub mod pcm;
+pub mod route;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { Address, Verb, RingSize, Pointer, Busy, Response, Failed }

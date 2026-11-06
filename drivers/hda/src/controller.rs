@@ -49,6 +49,17 @@ impl<T:Transport> Controller<T> {
         }
     }
     pub fn codecs(&self)->u16 {self.codecs}
+    pub fn power_d0(&mut self,codec:u8,node:u8)->Result<(),Fault>{
+        self.execute(Command::verb8(codec,node,0x705,0)?)?;
+        let start=self.io.now_ns();
+        loop {
+            let state=self.execute(Command::verb8(codec,node,0xf05,0)?)?;
+            if state&0x100!=0{return Err(Fault::Io);}
+            if state&255==0{return Ok(());}
+            if self.io.now_ns().saturating_sub(start)>=100_000_000{return Err(Fault::Timeout(0xf05));}
+            self.io.wait();
+        }
+    }
     fn read(&mut self, r:u16,w:Width)->Result<u32,Fault>{self.io.read(r,w)}
     fn write(&mut self,r:u16,w:Width,v:u32)->Result<(),Fault>{self.io.write(r,w,v)}
     fn wait_bits(&mut self,r:u16,w:Width,mask:u32,value:u32)->Result<(),Fault>{

@@ -27,7 +27,12 @@ ELD, including the display owner’s port identity. The PCM core configures a GC
 for stereo signed 16-bit/48 kHz. It retains all DMA owners until RUN clears and
 stream reset completes. Link-position accounting extends LPIB across wraparound,
 rejects ambiguous missed laps and never counts FIFO prefetch as played samples.
-Native PCM allocation/routing and audible output are not yet integrated.
+The native adapter retains separate BDL/sample allocations and programs a
+capability-checked converter selected from the matched pin's connection list.
+HDMI stereo routing verifies converter format/tag, pin state and packet readback.
+A 250 ms silent native probe measures link progress and completes stream reset;
+it does not establish audible output or browser integration. DP packet formatting,
+continuous mixer refill and production AudioServer integration remain pending.
 
 Run `cargo test -p aluminos-hda` on Mind/Spark. Tests cover both verb formats,
 one-request admission, independent unsolicited events, failure isolation and
@@ -45,3 +50,9 @@ on those saved cycles on Mind; its receipt is
 EDID-derived ELD publication and pin matching passed both native cycles in
 `target/remote-evidence/mind/run.Jxn7kQUO/summary.json`. The saved-output validation
 receipt is `target/ladybird-upgrade/eld-replay.json`; neither run transmitted PCM.
+
+Native silent PCM passed both cycles in
+`target/remote-evidence/mind/run.ABiUUuVw/summary.json`: two ELD-bound HDMI
+outputs, approximately 12,000 link frames per 250 ms, checked against 48 kHz,
+with converter/packet readback and completed DMA stop. Reproduce through
+`scripts/remote.sh run --target x86_64 --case nvidia --timeout 120`.

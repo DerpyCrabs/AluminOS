@@ -1009,6 +1009,9 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                     let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x731144,&params).map_err(Error::GspInit)?;
                     let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
                     audio.match_eld(*id,eld.bytes()).map_err(Error::Hda)?;
+                    if matches!(connection,aluminos_display::edid_audio::Connection::Hdmi) && edid.audio.supports_pcm(2,48_000,16) {
+                        audio.probe_pcm(*id).map_err(Error::Hda)?;
+                    }
                 }
             }}
             if retain && phase==2 {

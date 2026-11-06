@@ -650,8 +650,23 @@ def validate_hda_outputs(serial):
     return outputs
 
 
+def validate_hda_pcm(serial):
+    outputs=validate_hda_outputs(serial);found={}
+    for line in serial.splitlines():
+        if not line.startswith('AluminOS: HDA PCM '):continue
+        m=re.fullmatch(r'AluminOS: HDA PCM display=0x([0-9a-f]+) frames=(\d+) elapsed-ns=(\d+) silent=true stopped=true',line)
+        if m is None:raise RuntimeError('Malformed HDA PCM evidence')
+        display=int(m[1],16);frames,elapsed=map(int,m.groups()[1:])
+        if display not in outputs or display in found:raise RuntimeError('Unknown or repeated PCM display')
+        if not 250_000_000<=elapsed<=300_000_000 or abs(frames*1_000_000_000-elapsed*48_000)>elapsed*2400:
+            raise RuntimeError('HDA link progress does not match 48 kHz')
+        found[display]={'frames':frames,'elapsed_ns':elapsed}
+    if not found:raise RuntimeError('Missing HDA PCM progress and stop')
+    return found
+
+
 def validate_native_result(code, serial, require_nak=False):
-    validate_hda_outputs(serial)
+    validate_hda_pcm(serial)
     lines = serial.splitlines()
     nak = 'AluminOS: NVIDIA NAK sm=86 qmd=3 nop=1 stores=2 code-va-bits=39 push=resident split=true ring-wrap=true rebind=allocate-unmap-map grow=verified va-recycle=verified results=verified guards=unchanged compiler=host gpu-executed=true'
     nak_lines = [line for line in lines if line.startswith('AluminOS: NVIDIA NAK ')]
