@@ -203,3 +203,29 @@ fn nonempty_journal_requires_recovery_before_file_inode_io() {
     }
     panic!("unterminated journal admission");
 }
+
+#[test]
+fn directory_lookup_uses_verified_inode_and_blocks_and_is_terminal() {
+    use aluminos_ext4::InspectDirectory;
+    for (name,wanted) in [(b".".as_slice(),Ok(2)),(b"..",Ok(2)),(b"extent-probe",Ok(12)),(b"missing",Err(Error::NotFound))] {
+        let (disk,trace)=setup(0);
+        let mut op=InspectDirectory::start(disk,2,name).unwrap();
+        let mut result=None;
+        for _ in 0..100 {
+            let before=trace.borrow().polls;
+            let poll=op.poll();assert!(trace.borrow().polls<=before+1);
+            match poll {Ok(None)=>{},Ok(Some(n))=>{result=Some(Ok(n));break;},Err(e)=>{result=Some(Err(e));break;}}
+        }
+        assert_eq!(result,Some(wanted));assert_eq!(op.poll(),Err(Error::State));
+        assert_eq!(trace.borrow().requests.len(),12);
+    }
+    let (disk,trace)=setup(12);
+    let mut op=InspectDirectory::start(disk,2,b".").unwrap();
+    let mut result=Ok(None);
+    for _ in 0..100 {result=op.poll();if result.is_err(){break;}}
+    assert_eq!(result,Err(Error::Corrupt));assert_eq!(trace.borrow().requests.len(),12);
+    assert_eq!(op.poll(),Err(Error::State));
+    let (disk,trace)=setup(0);
+    assert!(matches!(InspectDirectory::start(disk,2,b"a/b"),Err(Error::Unsupported)));
+    assert!(trace.borrow().requests.is_empty());
+}

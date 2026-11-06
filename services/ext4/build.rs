@@ -19,7 +19,7 @@ fn main() {
         }
     }
     let mut objects = Vec::new();
-    for source in [work.join("metadata.c"), native.join("metadata_entry.c"), native.join("inode_entry.c"), native.join("extent_entry.c"), native.join("journal_entry.c")] {
+    for source in [work.join("metadata.c"), native.join("metadata_entry.c"), native.join("inode_entry.c"), native.join("extent_entry.c"), native.join("journal_entry.c"), native.join("directory_entry.c")] {
         assert!(source.is_file(), "missing pinned ext4 source preparation");
         let object = out.join(source.file_stem().unwrap()).with_extension("o");
         let mut compiler = Command::new("clang");

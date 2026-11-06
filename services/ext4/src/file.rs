@@ -20,9 +20,17 @@ enum State<D:BlockDevice> { Layout(InspectLayout<D>), Inode(ReadInode<D>,Reserve
 /// journal format/recovery and directory resolution are still separate gates.
 /// The same device owner moves through every stage; callers cannot mix a layout
 /// from one volume with an inode from another.
-pub struct InspectFile<D:BlockDevice> {state:State<D>,number:u32,superblock:Vec<u8>}
+pub struct InspectFile<D:BlockDevice> {state:State<D>,number:u32,superblock:Vec<u8>,directory:bool,context:Option<(u32,u32)>}
 impl<D:BlockDevice> InspectFile<D> {
-    pub fn start(device:D,number:u32)->Result<Self,Error> {Ok(Self{state:State::Layout(InspectLayout::start(device)?),number,superblock:Vec::new()})}
+    pub fn start(device:D,number:u32)->Result<Self,Error> {Ok(Self{state:State::Layout(InspectLayout::start(device)?),number,superblock:Vec::new(),directory:false,context:None})}
+    pub(crate) fn directory(device:D,number:u32)->Result<Self,Error> {
+        let mut reader=Self::start(device,number)?;reader.directory=true;Ok(reader)
+    }
+    pub(crate) fn directory_context(&self)->Result<(u32,u32,u32),Error> {
+        let (seed,flags)=self.context.ok_or(Error::State)?;
+        let count=u32::from_le_bytes(self.superblock.get(..4).ok_or(Error::State)?.try_into().unwrap());
+        Ok((seed,flags,count))
+    }
     pub fn poll(&mut self)->Result<Option<FileEvent>,Error> {
         let state=core::mem::replace(&mut self.state,State::Terminal);
         match state {
@@ -37,7 +45,14 @@ impl<D:BlockDevice> InspectFile<D> {
             State::Inode(mut op,ranges,reserving)=>match op.poll()? {
                 None=>{self.state=State::Inode(op,ranges,reserving);Ok(None)},
                 Some(inode)=>{
-                    if inode.flags&0x80000==0 || inode.mode&0xf000!=0x8000 || inode.size.div_ceil(4096)>u64::from(u32::MAX) {return Err(Error::Unsupported);}
+                    let directory=self.directory && !reserving;
+                    let mode=if directory {0x4000} else {0x8000};
+                    if directory {
+                        if inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0 {return Err(Error::Unsupported);}
+                        if inode.size==0 || inode.size%4096!=0 {return Err(Error::Corrupt);}
+                        self.context=Some((inode.seed,inode.flags));
+                    }
+                    if inode.flags&0x80000==0 || inode.mode&0xf000!=mode || inode.size.div_ceil(4096)>u64::from(u32::MAX) {return Err(Error::Unsupported);}
                     if reserving && (inode.size==0 || inode.size%4096!=0) {return Err(Error::Corrupt);}
                     let limit=if reserving {inode.size/4096} else {1u64<<32};
                     let root_depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;

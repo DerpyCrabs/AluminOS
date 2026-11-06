@@ -57,3 +57,6 @@ mod layout;
 pub use layout::{InspectLayout,ReservedRanges};
 mod file;
 pub use file::{InspectFile,FileEvent};
+
+mod directory;
+pub use directory::InspectDirectory;
