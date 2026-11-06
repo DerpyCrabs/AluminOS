@@ -194,7 +194,11 @@ fn c_boundary_semantics() {
             inode: 999,
             ..Default::default()
         };
+        b.reenter_metadata.set(true);
         assert_eq!(aluminos_libc_v1_Stat(2, fd, ptr::null(), 0, &mut stat), 0);
+        assert_eq!(aluminos_libc_v1_Stat(1, -999, c"/file".as_ptr(), 0, &mut stat), 0);
+        assert_eq!(aluminos_libc_v1_Stat(1, -999, c"file".as_ptr(), 0, &mut stat), 0);
+        b.reenter_metadata.set(false);
         assert_eq!(stat.device, 91);
         assert_eq!(stat.inode, 7);
         assert_eq!(stat.uid, 12);

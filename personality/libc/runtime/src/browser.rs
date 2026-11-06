@@ -1,4 +1,6 @@
 //! Finite browser filesystem and platform personality. No socket/process service.
+extern crate alloc;
+use alloc::sync::Arc;
 use crate::{
     abi,
     activation::{PATH_MAX, Runtime},
@@ -69,40 +71,42 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             if n == 0 || n >= PATH_MAX || bytes[0] != b'/' || bytes[..n].contains(&0) {
                 return Err(Error::Io);
             }
-            s.cwd = Some(cwd);
+            s.cwd = Some(Arc::new(cwd));
             s.cwd_path = bytes;
             s.cwd_len = n;
             s.browser = Some(config);
             Ok(())
         })
     }
+    pub(crate) fn descriptor_metadata(&self, fd: i32) -> Result<Metadata> {
+        let file = self.state(|s| s.fds.pin(fd))?;
+        let result = self.backend.metadata(&file);
+        { let _mask = self.backend.mask(); drop(file); }
+        result
+    }
     pub(crate) fn metadata_at(&self, fd: i32, path: &[u8], follow: bool) -> Result<Metadata> {
-        self.state(|s| {
-            if path.first() == Some(&b'/') {
-                return self.backend.path_metadata(path, follow);
-            }
-            if fd == -100 {
-                if let Some(cwd) = &s.cwd {
-                    if path.is_empty() {
-                        self.backend.metadata(cwd)
-                    } else {
-                        self.backend.relative_metadata(cwd, path, follow)
-                    }
-                } else {
-                    let mut scratch = [0; PATH_MAX];
-                    let full = if path.is_empty() {
-                        &s.cwd_path[..s.cwd_len]
-                    } else {
-                        absolute(&s.cwd_path[..s.cwd_len], path, &mut scratch)?
-                    };
-                    self.backend.path_metadata(full, follow)
-                }
-            } else if path.is_empty() {
-                s.fds.metadata(self.backend, fd)
+        if path.first() == Some(&b'/') { return self.backend.path_metadata(path, follow) }
+        let mut scratch = [0; PATH_MAX];
+        let (file, length) = self.state(|s| -> Result<_> {
+            if fd != -100 { return Ok((Some(s.fds.pin(fd)?), 0)) }
+            if let Some(cwd) = &s.cwd { return Ok((Some(Arc::clone(cwd)), 0)) }
+            if path.is_empty() {
+                scratch[..s.cwd_len].copy_from_slice(&s.cwd_path[..s.cwd_len]);
+                Ok((None, s.cwd_len))
             } else {
-                s.fds.relative_metadata(self.backend, fd, path, follow)
+                let length = absolute(&s.cwd_path[..s.cwd_len], path, &mut scratch)?.len();
+                Ok((None, length))
             }
-        })
+        })?;
+        let result = (|| {
+            if let Some(file) = &file {
+                if path.is_empty() { return self.backend.metadata(file) }
+                if self.backend.metadata(file)?.kind != FileKind::Directory { return Err(Error::NotDirectory) }
+                self.backend.relative_metadata(file, path, follow)
+            } else { self.backend.path_metadata(&scratch[..length], follow) }
+        })();
+        { let _mask = self.backend.mask(); drop(file); }
+        result
     }
     fn open_file(&self, fd: i32, path: &[u8], flags: i32, mode: u32) -> Result<i32> {
         if path.is_empty() {
@@ -295,7 +299,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
                 if n == 0 || n >= PATH_MAX || bytes[0] != b'/' || bytes[..n].contains(&0) {
                     return Err(Error::Io);
                 }
-                s.cwd = Some(cwd);
+                s.cwd = Some(Arc::new(cwd));
                 s.cwd_path = bytes;
                 s.cwd_len = n;
                 Ok(())

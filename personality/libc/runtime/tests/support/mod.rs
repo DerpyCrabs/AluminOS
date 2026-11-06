@@ -57,6 +57,7 @@ pub struct Backend {
     pub entropy_ok: Cell<bool>,
     pub panic_log: Cell<bool>,
     pub reenter_read: Cell<bool>,
+    pub reenter_metadata: Cell<bool>,
     pub messages: RefCell<Vec<Vec<u8>>>,
     pub pages: Rc<Cell<usize>>,
     pub files: Rc<Cell<usize>>,
@@ -81,6 +82,7 @@ impl Backend {
             entropy_ok: Cell::new(false),
             panic_log: Cell::new(false),
             reenter_read: Cell::new(false),
+            reenter_metadata: Cell::new(false),
             messages: RefCell::new(Vec::new()),
             pages: Rc::new(Cell::new(0)),
             files: Rc::new(Cell::new(0)),
@@ -214,6 +216,7 @@ unsafe impl NativeServices for Backend {
         Ok(m)
     }
     fn path_metadata(&self, _: &[u8], _: bool) -> Result<Metadata> {
+        if self.reenter_metadata.get() { if let Some(hook) = self.hook.get() { hook(); } }
         Ok(Metadata {
             object: 7,
             storage: 2,

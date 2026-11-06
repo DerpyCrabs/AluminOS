@@ -275,3 +275,14 @@ fn pread_pin_rejects_invalid_access_and_preserves_shared_cursor() {
     let file=table.open(&backend,b"write",write,false,false).unwrap();
     assert!(matches!(table.prepare_pread(file,0,1),Err(Error::BadHandle)));
 }
+
+#[test]
+fn pinned_directory_identity_survives_replacement() {
+    let backend=Backend::new();let mut table=Descriptors::<File,2>::default();
+    let directory=table.open(&backend,b"/dir",options(),false,false).unwrap();
+    let pinned=table.pin(directory).unwrap();table.close(directory).unwrap();
+    let regular=table.open(&backend,b"file",options(),false,false).unwrap();assert_eq!(regular,directory);
+    assert_eq!(backend.metadata(&pinned).unwrap().kind,FileKind::Directory);
+    assert_eq!(table.metadata(&backend,regular).unwrap().kind,FileKind::Regular);
+    assert_eq!(backend.files.get(),0);drop(pinned);assert_eq!(backend.files.get(),1);
+}

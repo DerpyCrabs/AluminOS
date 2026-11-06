@@ -188,7 +188,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
                     if flags != 0 {
                         return Err(Error::Invalid);
                     }
-                    self.state(|s| s.fds.metadata(self.backend, fd))?
+                    self.descriptor_metadata(fd)?
                 }
                 1 | 3 => {
                     let bytes = if target == 3 && flags & 0x1000 != 0 && path.is_null() {

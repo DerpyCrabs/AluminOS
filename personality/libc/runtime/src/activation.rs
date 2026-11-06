@@ -1,4 +1,6 @@
 //! Single-image, immortal activation. No global mutable reference survives a call.
+extern crate alloc;
+use alloc::sync::Arc;
 use crate::{abi, descriptors::Descriptors, lifecycle::Lifecycle, memory::Ledger, native::*};
 use core::{
     ffi::{c_char, c_void},
@@ -162,7 +164,7 @@ pub(crate) struct State<B: NativeServices, const F: usize> {
     pub fds: Descriptors<B::OwnedFile, F, B::Directory>,
     pub lifecycle: Lifecycle,
     pub browser: Option<crate::browser::BrowserConfig>,
-    pub cwd: Option<B::OwnedFile>,
+    pub cwd: Option<Arc<B::OwnedFile>>,
     pub cwd_path: [u8; PATH_MAX],
     pub cwd_len: usize,
     pub umask: u32,
