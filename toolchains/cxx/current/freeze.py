@@ -2,6 +2,7 @@
 """Freeze an explicitly selected current-engine closure by its manifest digest."""
 import hashlib
 import json
+import shutil
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -72,6 +73,20 @@ def freeze(manifest, expected, output):
     input_cache.write(output/'current-engine-count.txt', str(len(data['inputs'])-1)+'\n')
     input_cache.write(output/'inputs-manifest.json', json.dumps(data, indent=2)+'\n')
     input_cache.write(output/'provenance.json', json.dumps({'manifest':str(manifest),'sha256':expected})+'\n')
+    retained = {r['name'] for r in data['inputs']} | {
+        'current-engine-entry.txt', 'current-engine-presentation.txt',
+        'link-inputs.txt', 'current-engine-count.txt', 'inputs-manifest.json', 'provenance.json'}
+    if 'resources' in data:
+        retained.add('browser-resources.tar')
+    if data.get('entry') == 'browser':
+        retained.add('resources.tar')
+    # The directory is an owned build-input cache, not an archive of old engines.
+    # Validate and copy the new closure before removing retired inputs. prepare()
+    # has rejected symlinks/nonregular entries throughout this tree.
+    for path in output.iterdir():
+        if path.name not in retained:
+            if path.is_dir(): shutil.rmtree(path)
+            else: path.unlink()
     for p in output.iterdir():
         p.chmod(0o444)
     output.chmod(0o555)

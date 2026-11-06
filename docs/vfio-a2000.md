@@ -22,7 +22,7 @@ See
 pin, executable checks and acceptance scope. Its library tests do not replace
 physical validation of a newly built browser. Current-engine browser hardware
 H.264 decoding passed two short silent-clip cycles with pixel validation in
-`target/remote-evidence/mind/run.OzAWtcAV`. Native application integration,
+`target/remote-evidence/mind/run.pnpfuQHo`. Native application integration,
 broader media coverage and sustained 720p120 performance remain unfinished.
 
 The native driver uses R615 firmware interfaces and original encoders based on

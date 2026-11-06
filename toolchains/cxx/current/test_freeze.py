@@ -26,6 +26,31 @@ class ClosureTests(unittest.TestCase):
     def test_authenticated_inputs(self):
         self.assertEqual(m.validate(self.manifest, self.write())['inputs'], self.records)
 
+    def test_replacement_prunes_retired_inputs_and_preserves_unchanged_files(self):
+        output = self.root/'frozen'
+        m.freeze(self.manifest, self.write(), output)
+        original_time = (output/'allocator-bridge.o').stat().st_mtime_ns
+        output.chmod(0o755)
+        old = output/'retired-tree'
+        old.mkdir()
+        (old/'old.a').write_bytes(b'old archive')
+        replacement = self.root/'replacement.a'
+        replacement.write_bytes(b'current archive')
+        self.records[0] = dict(name=replacement.name, source=str(replacement), sha256=m.sha(replacement))
+        digest = self.write()
+        with self.assertRaises(ValueError): m.freeze(self.manifest, '0'*64, output)
+        self.assertTrue((output/'engine.a').exists())
+        self.assertTrue(old.exists())
+        m.freeze(self.manifest, digest, output)
+        self.assertFalse((output/'engine.a').exists())
+        self.assertFalse(old.exists())
+        self.assertEqual((output/'replacement.a').read_bytes(), replacement.read_bytes())
+        self.assertEqual((output/'allocator-bridge.o').stat().st_mtime_ns, original_time)
+        times = {p.name:p.stat().st_mtime_ns for p in output.iterdir()}
+        m.freeze(self.manifest, digest, output)
+        self.assertEqual(times, {p.name:p.stat().st_mtime_ns for p in output.iterdir()})
+        output.chmod(0o755)
+
     def test_manifest_tampering(self):
         digest = self.write()
         self.manifest.write_text(self.manifest.read_text()+' ')
