@@ -57,6 +57,10 @@ NativeSkiaBackend::~NativeSkiaBackend()
     // The last publication/surface releases this backend during scene teardown,
     // while its borrowed VkDevice is still alive. Check in release builds too.
     assert_owner();
+    if (m_idle_cleanup) {
+        m_idle_cleanup->stop();
+        m_idle_cleanup = nullptr;
+    }
     VERIFY(m_publications == 0);
     VERIFY(m_context->unique());
     m_context.reset();
@@ -65,6 +69,26 @@ NativeSkiaBackend::~NativeSkiaBackend()
     fprintf(stderr, "AluminOS: SKIA released publications=0 allocator-live=0 context=destroyed\n");
 }
 void NativeSkiaBackend::assert_owner() const { VERIFY(pthread_equal(m_owner, pthread_self())); }
+void NativeSkiaBackend::perform_post_flush_cleanup()
+{
+    note_render_activity();
+}
+void NativeSkiaBackend::note_render_activity()
+{
+    assert_owner();
+    // Destruction of aged Vulkan resources can take several frame periods.
+    // Keep the bounded cache during rendering and trim on the same GPU owner
+    // after quiescence, never from another thread or inside a frame submission.
+    if (!m_idle_cleanup) {
+        // Match the upstream resource age so the one idle pass can reclaim
+        // resources from the last frame without a repeating idle wakeup.
+        m_idle_cleanup = Core::Timer::create_single_shot(AK::Duration::from_seconds(5), [this] {
+            assert_owner();
+            Gfx::SkiaBackendContext::perform_post_flush_cleanup();
+        });
+    }
+    m_idle_cleanup->restart();
+}
 GrDirectContext* NativeSkiaBackend::sk_context() const { assert_owner(); return m_context.get(); }
 Gfx::MetalContext& NativeSkiaBackend::metal_context() { VERIFY_NOT_REACHED(); }
 Gfx::VulkanContext const& NativeSkiaBackend::vulkan_context() { VERIFY_NOT_REACHED(); }

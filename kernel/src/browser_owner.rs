@@ -563,6 +563,8 @@ impl BrowserOwner {
         if self.with_gpu(|gpu|gpu.can_compose()).unwrap_or_else(|_|self.die())
             && let Some((index,frame,expected,serial))=self.state(|s|s.capture_gpu_frame(self.host).unwrap_or_else(|_|self.die())) {
             self.with_gpu(|gpu|gpu.submit(index,&frame,expected,serial)).unwrap_or_else(|_|self.die());
+            #[cfg(feature="test-browser-skia")]
+            {unsafe extern "C" {fn aluminos_gpu_renderer_activity();} unsafe {aluminos_gpu_renderer_activity();}}
             drop(frame);
             gpu_progress=true;
         }

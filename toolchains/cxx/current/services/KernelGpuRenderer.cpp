@@ -59,6 +59,11 @@ extern "C" bool aluminos_gpu_renderer_pump()
     auto dispatched = renderer->dispatch->pump();
     return renderer->output->pump() || dispatched != 0;
 }
+extern "C" void aluminos_gpu_renderer_activity()
+{
+    VERIFY(renderer);
+    renderer->backend->note_render_activity();
+}
 extern "C" void aluminos_gpu_renderer_shutdown()
 {
     VERIFY(renderer);

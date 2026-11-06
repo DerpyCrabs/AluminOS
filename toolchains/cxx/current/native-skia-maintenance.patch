@@ -1,0 +1,8 @@
+--- a/Services/Compositor/SkiaBackendContext.h
++++ b/Services/Compositor/SkiaBackendContext.h
+@@ -75,3 +75,3 @@
+-private:
+-    void perform_post_flush_cleanup();
++protected:
++    virtual void perform_post_flush_cleanup();
+ };

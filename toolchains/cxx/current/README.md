@@ -176,14 +176,21 @@ window geometry. Metadata-only updates no longer resize/reconfigure the root
 page. A successful DOM region commit renews its immutable capture, including
 queue-backpressure retries; otherwise the initial panel could remain invisible.
 
-`mind/run.7GJPPS7o` passed both animation/input/shutdown cycles: each ten-second
-interval produced 1191 new page images, with 1198/1197 output-1 retirements.
-Neither interval repainted the root shell or composed unchanged output 0.
-Retirement p99 was 11.48/9.92 ms; maximum gaps were 23.72/22.36 ms, so this does
-not establish sustained 120 distinct frames/s. The primary final readback shows
-the launcher/task panel, readable page and decorations. Raw counts are retained
-in `target/ladybird-upgrade/shell-region-capture-results.json`; the inspected
-image is `target/ladybird-upgrade/shell-region-capture-final.png`.
+The native Skia backend trims aged resources after five seconds without raster
+or native scene submissions, on the same GPU owner. Its 256 MiB cache budget
+still applies during rendering; teardown cancels maintenance before destroying
+the context. `mind/run.JoZAobqU` measured synchronous age cleanup at 19.6/19.3 ms
+inside active frames; the temporary instrumentation is archived, not shipped.
+
+`mind/run.l2oDK0y5` passed both animation/input/shutdown cycles. Over ten seconds,
+output 1 retired 1200/1199 compositions: hardware intervals were all 8.33 ms in
+the first cycle, with one doubled period in the second. Neither interval
+repainted the root shell or composed unchanged output 0. New page images remain
+variable (612/1195), despite 1199 rAF callbacks in both cycles. Thus smooth native
+window movement does not establish sustained 120 distinct browser frames/s.
+The primary final readback retains the launcher/task panel, readable page and
+decorations. Raw counts and the inspected image are retained in
+`target/ladybird-upgrade/skia-idle-results.json` and `skia-idle-final.png`.
 Geometry, cross-output receipts, root-region admission and configure retries
 have executable regression coverage in desktop outputs and UX tests.
 The intermediate `mind/run.FcWdmYFN` passed host validators but failed visual
