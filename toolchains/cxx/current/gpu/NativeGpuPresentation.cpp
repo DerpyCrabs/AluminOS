@@ -105,7 +105,7 @@ void NativeGpuPresentation::present_with_capture(Web::CompositorContextId contex
     image->owner = lease;
     image->poll_ready = Lease::poll;
     image->release = Lease::release;
-    if (!m_admit({context, content, damage, bitmap, scale, *image, move(capture)}))
+    if (!m_admit({context, content, damage, bitmap, scale, *image, move(capture), (*surface)->native_video_samples}))
         image->release(image->owner);
 }
 void NativeGpuPresentation::shutdown()

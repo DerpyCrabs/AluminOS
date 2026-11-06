@@ -1489,6 +1489,11 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     validate_video(events)
                     fullscreen=validate_fullscreen(events,video_result['interaction'],observed_outputs['outputs'])
                     (directory/'browser-video-fullscreen.json').write_text(json.dumps(fullscreen,indent=2))
+                    from video_scanouts import summarize as video_scanouts
+                    from browser_video import markers as video_markers
+                    first=fullscreen['fullscreen'][0]
+                    scanouts=video_scanouts(events,video_result['page_id'],first['output'],first['sequence'],video_markers(events,'ended')[0]['sequence'])
+                    (directory/'browser-video-scanouts.json').write_text(json.dumps(scanouts,indent=2))
                     (directory/'browser-video-hardware.json').write_text(json.dumps(validate_hardware(serial),indent=2))
                 interaction=inspect_drag([r for r in events if drag_cutoff is None or r["sequence"]<=drag_cutoff],drag.summary())
                 (directory/'window-drag-result.json').write_text(json.dumps(interaction,indent=2))

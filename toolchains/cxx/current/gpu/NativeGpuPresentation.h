@@ -24,6 +24,7 @@ public:
         double scale;
         aluminos_nvk_published_image image;
         RefPtr<NativeFrameCapture> capture;
+        Vector<Gfx::PaintingSurface::NativeVideoSample> video_samples;
     };
     NativeGpuPresentation(NonnullRefPtr<NativeSkiaBackend>, Function<bool(Frame const&)> admit, Function<void(Web::CompositorContextId)> unbind, Function<void()> stop);
     ~NativeGpuPresentation() override;

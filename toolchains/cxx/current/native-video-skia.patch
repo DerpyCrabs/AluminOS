@@ -43,3 +43,38 @@
  }
  
  static Gfx::ColorSpace color_space_of(Media::VideoFrame const& frame)
+--- a/Services/Compositor/PaintingSurface.h
++++ b/Services/Compositor/PaintingSurface.h
+@@ -11,4 +11,5 @@
+ #include <AK/NonnullOwnPtr.h>
+ #include <AK/RefPtr.h>
++#include <AK/Vector.h>
+ #include <Compositor/SkiaBackendContext.h>
+ #include <LibGfx/Color.h>
+@@ -53,4 +54,10 @@
+
+     Function<void(PaintingSurface&)> on_flush;
++#ifdef AK_OS_ALUMINOS
++    // Metadata for the video resources selected into this immutable raster.
++    // Empty for a raster without video; repeated frames retain their identity.
++    struct NativeVideoSample { u64 id; i64 timestamp_ns; i64 duration_ns; };
++    Vector<NativeVideoSample> native_video_samples;
++#endif
+
+     // A surface whose pixels are in the color space, which is sRGB unless one is given.
+--- a/Services/Compositor/ContextPresenter.cpp
++++ b/Services/Compositor/ContextPresenter.cpp
+@@ -330,4 +330,13 @@
+ #endif
+     remember_rasterized_frame(pending_frame.viewport_rect.size(), frame_content.presented_scroll_state_snapshot);
++#ifdef AK_OS_ALUMINOS
++    back_store.native_video_samples.clear_with_capacity();
++    for (auto const& [id, handle] : m_scene.video_sink_handles()) {
++        auto sink = m_scene.resource_storage().video_sink(Compositing::VideoSinkResourceId { id });
++        if (!sink) continue;
++        auto video = sink->current_frame();
++        if (video) back_store.native_video_samples.append({video->id(), video->timestamp().to_nanoseconds(), video->duration().to_nanoseconds()});
++    }
++#endif
+
+     return PreparedFrame {
