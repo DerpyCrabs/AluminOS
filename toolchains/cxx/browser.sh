@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Isolated upstream browser-closure builds. Never run target executables.
+# Shared native dependency builds. The browser engine is built by current/.
 set -euo pipefail
+stage=${1:?stage} arch=${2:-host}
+case "$stage" in
+    ffmpeg|image-deps|webp|sdl|gperf-host|font-deps|gn-host|skia-core|skia-fonts|web-deps|cxx-localization|simple-deps|openssl|icu|icu-host|host-deps|host-tools) ;;
+    *) echo "Unknown dependency stage: $stage; browser builds use toolchains/cxx/current" >&2; exit 2;;
+esac
 [[ $(hostname -s) == spark-a862 ]] || { echo 'Use Spark 2 only' >&2; exit 2; }
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 work=${CXX_WORK:-$HOME/Projects/AluminOS-cxx-entry}
 jobs=${CXX_JOBS:-8}
 [[ "$work" = /* && "$work" != *[[:space:]]* && "$jobs" =~ ^[1-8]$ ]] || exit 2
-stage=${1:?stage} arch=${2:-host}
 case "$arch" in host|aarch64|x86_64) ;; *) exit 2;; esac
 # Explicit guest ISA only; never inherit the Spark host CPU target.
 export ALUMINOS_ARM_ISA=${ALUMINOS_ARM_ISA:-armv8-a}
@@ -166,40 +170,6 @@ openssl)
         no-asm no-afalgeng no-async --with-rand-seed=getrandom
     make -j "$jobs" build_libs
     make DESTDIR="$ALUMINOS_SYSROOT" install_dev
-    ;;
-js|gfx|media|native-browser|web-prerequisites|web-syntax|web-full-probe)
-    [[ "$arch" != host ]] || exit 2
-    extra=(-DALUMINOS_WEB_FULL_PROBE=OFF -DALUMINOS_WEB_SYNTAX_ONLY=OFF)
-    [[ "$stage" != gfx ]] || extra+=(-DALUMINOS_GFX=ON)
-    [[ "$stage" != media ]] || extra+=(-DALUMINOS_MEDIA=ON)
-    [[ "$stage" != native-browser ]] || extra+=(-DALUMINOS_NATIVE_BROWSER=ON -DALUMINOS_MEDIA=ON -DALUMINOS_GFX=ON)
-    browser_build="$work/build/$arch-browser"
-    [[ "$stage" != web-full-probe ]] || browser_build="$work/build/$arch-web-full-probe"
-    [[ "$stage" == js ]] || extra+=(-DALUMINOS_WEB_PREREQUISITES=ON)
-    [[ "$stage" != web-syntax ]] || extra+=(-DALUMINOS_WEB_SYNTAX_ONLY=ON)
-    [[ "$stage" != web-full-probe ]] || extra+=(-DALUMINOS_WEB_FULL_PROBE=ON -DALUMINOS_WEB_SYNTAX_ONLY=OFF)
-    cmake -S "$src/ladybird/Meta/Lagom" -B "$browser_build" "${extra[@]}" "${common[@]}" \
-        -DCMAKE_PREFIX_PATH="$prefix" -DLagomTools_DIR="$work/host-browser/share/LagomTools" \
-        -DALUMINOS_ENGINE_STAGE=JS -DENABLE_NETWORK_DOWNLOADS=OFF -DPUBLIC_SUFFIX_PATH="$work/browser-data/PublicSuffix" \
-        -DENABLE_SWIFT=OFF -DENABLE_QT=OFF -DENABLE_GUI_TARGETS=OFF -DENABLE_LTO_FOR_RELEASE=OFF -DBUILD_TESTING=OFF \
-        -DENABLE_LAGOM_CCACHE=OFF -DCMAKE_DISABLE_FIND_PACKAGE_Backtrace=ON -DCMAKE_DISABLE_FIND_PACKAGE_cpptrace=ON
-    if [[ "$stage" == js ]]; then
-        cmake --build "$work/build/$arch-browser" --target LibJS --parallel "$jobs"
-    elif [[ "$stage" == native-browser ]]; then
-        # The pinned complete closure retains LibDNS even when the native
-        # request adapter does not create a direct browser dependency on it.
-        cmake --build "$browser_build" --target LibWeb LibWebView LibDNS --parallel "$jobs"
-    elif [[ "$stage" == media ]]; then
-        cmake --build "$browser_build" --target LibHTTP LibMedia --parallel "$jobs"
-    elif [[ "$stage" == gfx ]]; then
-        cmake --build "$browser_build" --target LibGfx --parallel "$jobs"
-    elif [[ "$stage" == web-syntax ]]; then
-        cmake --build "$work/build/$arch-browser" --target AluminOSWebSyntax AluminOSWebBindings AluminOSWebCanvas --parallel "$jobs"
-    elif [[ "$stage" == web-full-probe ]]; then
-        cmake --build "$browser_build" --target LibWeb --parallel "$jobs"
-    else
-        cmake --build "$work/build/$arch-browser" --target LibCompress LibTLS LibDNS LibThreading LibWasm LibXML LibDatabase --parallel "$jobs"
-    fi
     ;;
 icu)
     [[ "$arch" != host ]] || exit 2

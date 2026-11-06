@@ -10,6 +10,17 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 class Contract(unittest.TestCase):
+    def test_dependency_builder_cannot_build_retired_engine(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)/'must-not-be-created'
+            env = dict(os.environ, CXX_WORK=str(work))
+            for stage in ('js', 'gfx', 'media', 'native-browser', 'web-prerequisites', 'web-syntax', 'web-full-probe'):
+                result = subprocess.run(['bash', str(ROOT/'toolchains/cxx/browser.sh'), stage, 'x86_64'],
+                                        env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('Unknown dependency stage', result.stderr)
+                self.assertFalse(work.exists())
+
     def test_remote_shell_input_selector_is_forwarded_literally(self):
         # Exercise the real outer wrapper without opening SSH or running Cargo.
         with tempfile.TemporaryDirectory() as directory:
@@ -31,7 +42,8 @@ else:
             rsync.chmod(0o755)
             for selector in (None, '1', 'invalid selector'):
                 env = {key:value for key,value in os.environ.items() if not key.startswith('ALUMINOS_')}
-                env.update(PATH=str(binary)+':'+os.environ['PATH'], FORWARD_CALL=str(root/'call'), ALUMINOS_SHELL='1')
+                env.update(PATH=str(binary)+':'+os.environ['PATH'], FORWARD_CALL=str(root/'call'), ALUMINOS_SHELL='1',
+                           ALUMINOS_CURRENT_ENGINE='/fixture/manifest.json@'+'a'*64)
                 if selector is not None:
                     env['ALUMINOS_SHELL_INPUT'] = selector
                 result = subprocess.run(['bash', str(ROOT/'scripts/remote.sh'), 'build', '--target', 'aarch64', '--case', 'browser-gpu'], env=env, capture_output=True, text=True)
@@ -45,9 +57,10 @@ else:
     def test_build_environment_and_provision_order(self):
         source = (ROOT / 'xtask/src/main.rs').read_text()
         self.assertIn('cmd.env("ALUMINOS_BROWSER_INPUTS", inputs.join("browser-inputs"))', source)
-        for freezer in ('toolchains/cxx/browser-inputs.py', 'toolchains/cxx/arm-activation/browser-inputs.py'):
-            self.assertIn(f'"{freezer}"', source)
-        self.assertLess(source.index('arg(source.join(freezer))'), source.index('let fat = build(&source'))
+        self.assertIn('toolchains/cxx/current/freeze.py', source)
+        for retired in ('toolchains/cxx/browser-inputs.py', 'toolchains/cxx/arm-activation/browser-inputs.py'):
+            self.assertNotIn(retired, source)
+        self.assertLess(source.index('toolchains/cxx/current/freeze.py'), source.index('let fat = build(&source'))
         self.assertIn('invocation.join("browser-kernel.elf")', source)
         self.assertIn('image_files.push(fat.join("browser-resources.tar"))', source)
 

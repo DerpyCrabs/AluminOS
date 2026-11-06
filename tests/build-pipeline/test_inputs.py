@@ -1,4 +1,5 @@
 import hashlib
+import json
 import importlib.util
 from pathlib import Path
 import sys
@@ -8,7 +9,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT/'toolchains/cxx'))
 import input_cache
-spec = importlib.util.spec_from_file_location('browser_inputs', ROOT/'toolchains/cxx/browser-inputs.py')
+spec = importlib.util.spec_from_file_location('browser_inputs', ROOT/'toolchains/cxx/current/freeze.py')
 browser = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(browser)
 
@@ -20,18 +21,25 @@ class InputsTests(unittest.TestCase):
             source, out = root/'lib.a', root/'cache'
             source.write_bytes(b'validated library')
             row = dict(name='lib.a', kind='archive', source=str(source), sha256=input_cache.digest(source))
-            browser.freeze_files(out, [row], {})
+            bridge = root/'allocator-bridge.o'
+            bridge.write_bytes(b'bridge')
+            manifest = root/'manifest.json'
+            def freeze():
+                manifest.write_text(json.dumps(dict(schema=1, kind='aluminos-current-js-x86_64', inputs=[
+                    row, dict(name=bridge.name, source=str(bridge), sha256=input_cache.digest(bridge))])))
+                browser.freeze(manifest, input_cache.digest(manifest), out)
+            freeze()
             times = {p.name:p.stat().st_mtime_ns for p in out.iterdir()}
-            browser.freeze_files(out, [row], {})
+            freeze()
             self.assertEqual(times, {p.name:p.stat().st_mtime_ns for p in out.iterdir()})
             (out/'lib.a').chmod(0o644)
             (out/'lib.a').write_bytes(b'corrupt cached library')
-            browser.freeze_files(out, [row], {})
+            freeze()
             self.assertEqual((out/'lib.a').read_bytes(), source.read_bytes())
             source.write_bytes(b'changed unapproved source')
-            with self.assertRaises(ValueError): browser.freeze_files(out, [row], {})
+            with self.assertRaises(ValueError): freeze()
             row['sha256'] = input_cache.digest(source)
-            browser.freeze_files(out, [row], {})
+            freeze()
             self.assertEqual((out/'lib.a').read_bytes(), source.read_bytes())
             self.assertEqual((out/'lib.a').stat().st_mode & 0o222, 0)
 
