@@ -57,6 +57,7 @@ pub struct Backend {
     pub path_error: Cell<Option<Error>>,
     pub deny_search: Cell<bool>,
     pub mapping_hook: Cell<Option<fn(&Backend)>>,
+    pub mapped_file: RefCell<Option<Vec<u8>>>,
     pub bad_alignment: Cell<bool>,
     pub bad_size: Cell<bool>,
     pub depth: Cell<usize>,
@@ -89,6 +90,7 @@ impl Backend {
             mkdir_hook: Cell::new(None), created_directories: RefCell::new(Vec::new()),
             metadata_error: Cell::new(None), path_error: Cell::new(None), deny_search: Cell::new(false),
             mapping_hook: Cell::new(None),
+            mapped_file: RefCell::new(None),
             bad_alignment: Cell::new(false),
             bad_size: Cell::new(false),
             depth: Cell::new(0),
@@ -129,7 +131,11 @@ unsafe impl NativeServices for Backend {
         if let Some(hook)=self.mapping_hook.take(){hook(self);}
         Err(Error::Unsupported)
     }
-    fn map_file(&self,_:&Self::OwnedFile,_:u64,_:usize,_:MappingAccess,_:FileView)->Result<Self::Mapping>{Err(Error::Unsupported)}
+    fn map_file(&self,file:&Self::OwnedFile,_:u64,_:usize,_:MappingAccess,_:FileView)->Result<Self::Mapping>{
+        if let Some(hook)=self.mapping_hook.take(){hook(self);}
+        *self.mapped_file.borrow_mut()=Some(file.path.clone());
+        Err(Error::Unsupported)
+    }
     fn protect_mapping(&self,_:&mut Self::Mapping,_:MappingAccess)->Result<()>{Err(Error::Unsupported)}
     fn release_mapping(&self,_:Self::Mapping)->Result<()>{Err(Error::Unsupported)}
 

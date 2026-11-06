@@ -61,10 +61,10 @@ impl<B:NativeServices,const F:usize,const M:usize,const T:usize> Runtime<B,F,M,T
             if immutable && mode!=MappingAccess::ReadOnly{return Err(Error::Unsupported);}
             let reservation=self.reserve_memory(crate::activation::MemoryKind::Mapping)?;
             let owner=if anonymous{self.backend.map_zeroed(bytes/4096,mode)?}else{
-                self.state(|state| {
-                    let file=state.fds.file(fd)?;
-                    self.backend.map_file(file,offset as u64,size,mode,if immutable{FileView::Immutable}else{FileView::Private})
-                })?
+                let file=self.state(|state| state.fds.pin(fd))?;
+                let result=self.backend.map_file(&file,offset as u64,size,mode,if immutable{FileView::Immutable}else{FileView::Private});
+                { let _mask=self.backend.mask(); drop(file); }
+                result?
             };
             // Do not drop a malformed native owner: foreign/native aliases
             // may exist even on contract violation. Quarantine then fatal.

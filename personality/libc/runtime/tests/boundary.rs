@@ -165,6 +165,16 @@ fn preparing_with_full_reservation(b: &Backend) {
     assert_eq!(unsafe { aluminos_libc_v1_AnonAllocate(4096, &mut untouched) }, 12);
     assert_eq!(untouched as usize, 1);
 }
+fn closing_mapping_file(b: &Backend) {
+    assert_eq!(b.depth.get(), 0);
+    nested();
+    let drops = b.files.get();
+    unsafe {
+        assert_eq!(aluminos_libc_v1_Close(15), 0);
+        assert_eq!(b.files.get(), drops);
+        assert_eq!(aluminos_libc_v1_Dup2(0, 0, 15), 0);
+    }
+}
 fn preparing_mapping(b: &Backend) {
     assert_eq!(b.depth.get(), 0);
     // SAFETY: same retained initialized word as the anonymous preparation hook.
@@ -432,6 +442,23 @@ fn c_boundary_semantics() {
             assert_eq!(r.vm_map(ptr::null_mut(),4096,3,0x22,-1,0,&mut untouched),95);
             assert_eq!(untouched as usize,1);
         }
+        let mut mapping_fd = -1;
+        assert_eq!(aluminos_libc_v1_Open(c"/mapping-source".as_ptr(), 0, 0, &mut mapping_fd), 0);
+        assert_eq!(aluminos_libc_v1_Dup2(mapping_fd, 0, 15), 0);
+        assert_eq!(aluminos_libc_v1_Close(mapping_fd), 0);
+        let drops = b.files.get();
+        b.mapping_hook.set(Some(closing_mapping_file));
+        let mut untouched = 1usize as *mut c_void;
+        assert_eq!(r.vm_map(ptr::null_mut(),4096,1,2,15,0,&mut untouched),95);
+        assert_eq!(untouched as usize,1);
+        assert_eq!(b.mapped_file.borrow().as_deref(),Some(b"/mapping-source".as_slice()));
+        assert_eq!(b.files.get(),drops+1);
+        for _ in 0..32 {
+            b.mapping_hook.set(Some(preparing_mapping));
+            assert_eq!(r.vm_map(ptr::null_mut(),4096,1,2,15,0,&mut untouched),95);
+            assert_eq!(untouched as usize,1);
+        }
+        assert_eq!(aluminos_libc_v1_Close(15),0);
         assert_eq!(aluminos_libc_v1_AnonFree(last,4096),0);
         for owner in owners { assert_eq!(aluminos_libc_v1_AnonFree(owner,4096),0); }
         assert_eq!(aluminos_libc_v1_Read(fd, ptr::null_mut(), 2, &mut read), 22);
