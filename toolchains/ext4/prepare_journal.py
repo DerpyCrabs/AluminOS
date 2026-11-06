@@ -23,8 +23,22 @@ def prepare(source,work):
     tags=recovery[:recovery.index('#ifndef')]
     for unit,signature in ((journal,'size_t journal_tag_bytes('),(recovery,'static inline unsigned long long read_tag_block('),(recovery,'static int count_tags(')):
         start=unit.index(signature);end=unit.index('\n}\n',start)+3
-        tags+=unit[start:end]+'\n'
+        tags+=('static ' if signature.startswith('size_t ') else '')+unit[start:end]+'\n'
     (work/'tag_functions.h').write_text(tags)
+    scan=recovery[:recovery.index('#ifndef')]
+    start=recovery.index('struct recovery_info\n');end=recovery.index('\n};',start)+3
+    scan+=recovery[start:end]+'\n'
+    start=recovery.index('static bool jbd2_commit_block_csum_verify_partial(');end=recovery.index('\n}\n',start)+3
+    partial=recovery[start:end]
+    partial=partial.replace('void *tmpbuf;', 'unsigned char storage[4096] = {0};\n\tvoid *tmpbuf;')
+    partial=partial.replace('kzalloc(j->j_blocksize, GFP_KERNEL)', 'storage').replace('kfree(tmpbuf);','/* bounded stack storage */')
+    scan+=partial+'\n'
+    start=recovery.index('static int scan_revoke_records(journal_t *journal,');end=recovery.index('\n}\n',start)+3
+    scan+=recovery[start:end]+'\n'
+    start=recovery.index('static int do_one_pass(journal_t *journal,',recovery.index('static __always_inline int jbd2_do_replay'))
+    end=recovery.index('\n}\n',start)+3
+    scan+=recovery[start:end]+'\n'
+    (work/'scan_functions.h').write_text(scan)
     source=journal
     text=source[:source.index('#include')]
     for name in ('static __be32 jbd2_superblock_csum(', 'static int journal_check_superblock('):

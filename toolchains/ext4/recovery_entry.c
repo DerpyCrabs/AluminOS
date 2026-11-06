@@ -9,7 +9,7 @@ _Static_assert(sizeof(journal_block_tag3_t)==16,"v3 tag size");
 static int context(journal_t *j,journal_superblock_t *super,u32 features,u32 seed) {
     if((features&~0x1bU) || ((features&0x18)!=8 && (features&0x18)!=16))return -EOPNOTSUPP;
     super->s_feature_incompat=cpu_to_be32(features);
-    *j=(journal_t){super,4096,0,seed,NULL};return 0;
+    *j=(journal_t){.j_superblock=super,.j_blocksize=4096,.j_csum_seed=seed};return 0;
 }
 int aluminos_jbd2_record_verify(const void *bytes,size_t length,u32 features,u32 seed,u32 type,u32 sequence) {
     if(!bytes||length!=4096)return -EINVAL;

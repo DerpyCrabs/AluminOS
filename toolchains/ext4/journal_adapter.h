@@ -25,7 +25,7 @@ typedef uint64_t __be64, u64;
 #define printk(...) ((void)0)
 #define jbd2_chksum ext4_chksum
 #include "journal_structs.h"
-typedef struct { journal_superblock_t *j_superblock; uint32_t j_blocksize,j_total_len,j_csum_seed; void *native; } journal_t;
+typedef struct { journal_superblock_t *j_superblock; uint32_t j_blocksize,j_total_len,j_csum_seed; void *native; unsigned long j_first,j_last; u32 j_failed_commit; void *j_revoke,*j_revoke_table[2]; } journal_t;
 static inline int jbd2_format_support_feature(journal_t *j) {return be32_to_cpu(j->j_superblock->s_header.h_blocktype)==4;}
 static inline int jbd2_has_feature_fast_commit(journal_t *j) {return (be32_to_cpu(j->j_superblock->s_feature_incompat)&32)!=0;}
 static inline int jbd2_has_feature_csum2(journal_t *j) {return (be32_to_cpu(j->j_superblock->s_feature_incompat)&8)!=0;}
@@ -35,3 +35,5 @@ static inline int jbd2_journal_has_csum_v2or3(journal_t *j) {return jbd2_has_fea
 static inline int jbd2_journal_get_num_fc_blks(journal_superblock_t *s) {return be32_to_cpu(s->s_num_fc_blks);}
 
 static inline int jbd2_has_feature_64bit(journal_t *j) {return (be32_to_cpu(j->j_superblock->s_feature_incompat)&2)!=0;}
+
+static inline int jbd2_has_feature_async_commit(journal_t *j) {return (be32_to_cpu(j->j_superblock->s_feature_incompat)&4)!=0;}
