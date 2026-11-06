@@ -4,6 +4,7 @@
 
 extern crate alloc;
 pub mod edid;
+pub mod edid_audio;
 
 use aluminos_memory::{
     Mapping, MemoryKind, PAGE_SIZE, Permissions, PhysAddr, PhysRange, VirtAddr, VirtRange,

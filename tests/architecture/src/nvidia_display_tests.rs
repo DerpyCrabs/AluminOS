@@ -254,7 +254,7 @@ fn nvidia_display_mode_policy_uses_advertised_preference_and_link_limit() {
     let high=full_hd();let low=Timing {pixel_clock_hz:74_250_000,width:1280,height:720,
         htotal:1650,vtotal:750,hsync_start:1390,hsync_end:1430,vsync_start:725,vsync_end:730,
         hsync_positive:true,vsync_positive:true};
-    let mut edid=Edid {digital:true,hdmi:false,preferred:Some(low),detailed:vec![high,low],cta:vec![]};
+    let mut edid=Edid {audio:Default::default(),digital:true,hdmi:false,preferred:Some(low),detailed:vec![high,low],cta:vec![]};
     assert_eq!(display::Raster::select(&edid,&caps).unwrap().timing,low);
     edid.preferred=None;assert_eq!(display::Raster::select(&edid,&caps).unwrap().timing,high);
     edid.preferred=Some(high);caps.pixel_clock_limit_hz=100_000_000;
@@ -581,7 +581,7 @@ fn nvidia_display_requested_mode_is_advertised_and_dp_transport_bounded() {
     let (d,c,r,a)=records();let mut caps=OutputCaps::decode(0x800,&d,&c,&r,Some(&a)).unwrap();
     caps.signal=Signal::DisplayPort;caps.protocol=8;caps.pixel_clock_limit_hz=600_000_000;
     let low=full_hd();let high=aluminos_display::edid::Timing {pixel_clock_hz:296_995_000,..low};
-    let edid=Edid {digital:true,hdmi:false,preferred:Some(low),detailed:vec![low,high],cta:vec![]};
+    let edid=Edid {audio:Default::default(),digital:true,hdmi:false,preferred:Some(low),detailed:vec![low,high],cta:vec![]};
     let link=DpLink {rate:20,lanes:4,enhanced:true};
     let mode=Raster::requested(&edid,&caps,Some(link),1920,1080,120_000).unwrap();
     assert_eq!(mode.timing,high);
@@ -637,7 +637,7 @@ fn nvidia_display_dp_status_distinguishes_lane_counts_from_errors() {
 #[test]
 fn explicit_cta_override_preserves_transport_limits_and_auto_policy() {
     let (d,c,r,a)=records();let mut caps=OutputCaps::decode(0x800,&d,&c,&r,Some(&a)).unwrap();
-    let low=full_hd();let edid=aluminos_display::edid::Edid {digital:true,hdmi:true,preferred:Some(low),detailed:vec![low],cta:vec![]};
+    let low=full_hd();let edid=aluminos_display::edid::Edid {audio:Default::default(),digital:true,hdmi:true,preferred:Some(low),detailed:vec![low],cta:vec![]};
     let request=display::mode_requests("800:cta47").unwrap()[0];
     assert_eq!((request.width,request.height,request.refresh,request.cta),(1280,720,120000,Some(47)));
     assert!(display::Raster::requested(&edid,&caps,None,1280,720,120000).is_err());
@@ -645,4 +645,17 @@ fn explicit_cta_override_preserves_transport_limits_and_auto_policy() {
     assert_eq!(display::Raster::explicit_cta(&edid,&caps,None,47).unwrap().timing.refresh_millihz(),Some(120000));
     caps.pixel_clock_limit_hz=148_499_999;assert!(display::Raster::explicit_cta(&edid,&caps,None,47).is_err());
     for text in ["800:cta0","800:cta175","800:cta5","800:cta47,800:cta4"] {assert!(display::mode_requests(text).is_err());}
+}
+
+#[test]
+fn eld_control_has_fixed_rm_layout_and_explicit_disconnect(){
+    let mut eld=[0;24];eld[0]=0x10;eld[2]=5;
+    let p=display::eld_audio(0x800,Some(&eld),3,0).unwrap();
+    assert_eq!(&p[4..12],&[0,8,0,0,96,0,0,0]);assert_eq!(&p[12..36],&eld);
+    assert!(p[36..108].iter().all(|&v|v==0));assert_eq!(&p[108..],&[3,0,0,0,3,0,0,0,0,0,0,0]);
+    let p=display::eld_audio(0x800,None,0,7).unwrap();assert!(p[8..116].iter().all(|&v|v==0));
+    assert_eq!(&p[116..],&[7,0,0,0]);
+    assert!(display::eld_audio(3,Some(&eld),3,0).is_err());
+    assert!(display::eld_audio(1,Some(&eld),0,0).is_err());
+    assert!(display::eld_audio(1,None,0,0).is_err());
 }

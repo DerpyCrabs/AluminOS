@@ -220,7 +220,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let domain=crate::dma::Domain::admit(&device,platform).map_err(|_|HostError::Denied)?;
     let domain:&'static crate::dma::Domain<'static,'static>=alloc::boxed::Box::leak(alloc::boxed::Box::new(domain));
     drop(pmc);
-    let hda=if !retain {crate::hda_device::probe(device,inventory,host,interpreter,frames,&dma_proof,stage).map_err(Error::Hda)?} else {crate::hda_device::Evidence::default()};
+    let mut hda_device=if !retain {Some(crate::hda_device::start(device,inventory,host,interpreter,frames,&dma_proof,stage).map_err(Error::Hda)?)} else {None};
     let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
     cpu.as_bytes_mut().fill(0);
@@ -996,6 +996,21 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                 if observed!=expected {return Err(Error::DisplayCommit {phase,step:3,observed,expected});}
             }
             drop(armed);
+            if phase==2 {if let Some(audio)=hda_device.as_mut() {
+                for (id,_,edid) in &monitors {
+                    let output=outputs.iter().find(|o|o.display==*id).ok_or(HostError::Invalid)?;
+                    let connection=match output.signal {crate::nvidia_display::Signal::Tmds=>aluminos_display::edid_audio::Connection::Hdmi,
+                        crate::nvidia_display::Signal::DisplayPort=>aluminos_display::edid_audio::Connection::DisplayPort};
+                    let eld=match edid.audio.eld(connection,u64::from(*id).to_le_bytes()) {
+                        Ok(eld)=>eld,Err(aluminos_display::edid_audio::EldError::NoAudio)=>continue,
+                        Err(_)=>return Err(HostError::Unsupported.into()),
+                    };
+                    let params=crate::nvidia_display::eld_audio(*id,Some(eld.bytes()),edid.audio.maximum_rate_code(),0).map_err(Error::DisplayCaps)?;
+                    let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x731144,&params).map_err(Error::GspInit)?;
+                    let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
+                    audio.match_eld(*id,eld.bytes()).map_err(Error::Hda)?;
+                }
+            }}
             if retain && phase==2 {
                 if windows.is_empty() {return Err(HostError::Unsupported.into());}
                 let mut retained_outputs=alloc::vec::Vec::new();
@@ -1117,6 +1132,15 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
             }
         }
     }
+    let hda=if let Some(audio)=hda_device.take(){
+        let evidence=audio.stop().map_err(Error::Hda)?;
+        for &(id,_,_,_) in &evidence.outputs {
+            let params=crate::nvidia_display::eld_audio(id,None,0,7).map_err(Error::DisplayCaps)?;
+            let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x731144,&params).map_err(Error::GspInit)?;
+            let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
+        }
+        evidence
+    } else {crate::hda_device::Evidence::default()};
     for (id,link,_) in &dp_links {
         let params=link.training(*id,false).map_err(Error::DisplayCaps)?;
         let request=crate::nvidia_gsp_init::rm_control(sequence,client,display_handle,0x731343,&params).map_err(Error::GspInit)?;

@@ -486,6 +486,27 @@ pub fn hdmi_enable(display:u32,enabled:bool)->Result<[u8;12],Error> {
     let mut p=[0;12];p[4..8].copy_from_slice(&display.to_le_bytes());p[8]=u8::from(enabled);Ok(p)
 }
 
+/// NV0073_CTRL_DFP_SET_ELD_AUDIO_CAP_PARAMS, NVIDIA MIT R615 ctrl0073dfp.h.
+/// The RM client supplies the complete 96-byte ELD buffer (including padding).
+pub fn eld_audio(display:u32,eld:Option<&[u8]>,rate:u32,entry:u32)->Result<[u8;120],Error>{
+    if display.count_ones()!=1{return Err(Error::Identity);}
+    let mut p=[0;120];p[4..8].copy_from_slice(&display.to_le_bytes());
+    if let Some(eld)=eld {
+        if eld.len()<20 || eld.len()>80 || eld.len()%4!=0 || !(1..=7).contains(&rate) || entry>3 {
+            return Err(Error::Length);
+        }
+        p[8..12].copy_from_slice(&96u32.to_le_bytes());
+        p[12..12+eld.len()].copy_from_slice(eld);
+        p[108..112].copy_from_slice(&rate.to_le_bytes());
+        p[112..116].copy_from_slice(&3u32.to_le_bytes());
+        p[116..120].copy_from_slice(&entry.to_le_bytes());
+    } else {
+        if rate!=0 || entry!=7{return Err(Error::Resources);}
+        p[116..120].copy_from_slice(&7u32.to_le_bytes());
+    }
+    Ok(p)
+}
+
 /// A window reports the new frame as BEGUN; FINISHED belongs to core updates.
 /// Reject tearing flips in the native synchronized presentation path.
 pub fn presentation_progress(word:u32)->Result<u32,Error> {

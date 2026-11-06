@@ -633,8 +633,25 @@ def validate_hda_topology(serial):
     return {'widgets':len(widgets),'routes':routes}
 
 
+def validate_hda_outputs(serial):
+    topology=validate_hda_topology(serial)
+    pins={(r['codec'],r['pin']) for r in topology['routes']}
+    outputs={};used=set()
+    for line in serial.splitlines():
+        if not line.startswith('AluminOS: HDA output '):continue
+        m=re.fullmatch(r'AluminOS: HDA output display=0x([0-9a-f]+) codec=(\d+) pin=(\d+) eld-bytes=(\d+) eld-readback=verified',line)
+        if m is None:raise RuntimeError('Malformed HDA display binding')
+        display=int(m[1],16);codec,pin,size=map(int,m.groups()[1:])
+        if display==0 or display>0xffffffff or display&(display-1) or display in outputs or (codec,pin) not in pins or (codec,pin) in used:
+            raise RuntimeError('Ambiguous HDA display binding')
+        if not 20<=size<=80 or size%4:raise RuntimeError('Invalid HDA ELD length')
+        outputs[display]={'codec':codec,'pin':pin,'eld_bytes':size};used.add((codec,pin))
+    if not outputs:raise RuntimeError('No HDA output with verified ELD readback')
+    return outputs
+
+
 def validate_native_result(code, serial, require_nak=False):
-    validate_hda_topology(serial)
+    validate_hda_outputs(serial)
     lines = serial.splitlines()
     nak = 'AluminOS: NVIDIA NAK sm=86 qmd=3 nop=1 stores=2 code-va-bits=39 push=resident split=true ring-wrap=true rebind=allocate-unmap-map grow=verified va-recycle=verified results=verified guards=unchanged compiler=host gpu-executed=true'
     nak_lines = [line for line in lines if line.startswith('AluminOS: NVIDIA NAK ')]
@@ -1597,7 +1614,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
             'Acceptance scope: base native DMA/GR lifecycle plus host-compiled NAK exit-only and two store shaders, QMD 3 launch, guarded result verification and final teardown. See outcome.json for actual success; Vulkan rendering and guest-side compilation are not tested by this profile.\n' if native_probe == 'compute' else
             'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions and FPS/input latency remain unverified. GPU shutdown is verified only when outcome.json explicitly sets gpu_browser_shutdown_verified=true.\n' if native_probe == 'browser' else
             'Acceptance scope: retained Display after prepare returns, independent C797 VASpace/queue with 1026 interleaved completions, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps, plus independent per-output render leases and fast-output reacquisition while peers remain pending. Also checks orderly firmware unload, requester reset and DMA backing reclamation; see outcome.json for pass/fail. UI, input and FPS are not tested.\n' if native_probe == 'retained' else
-            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, base and per-window RM objects allocated/freed, C67D consumption of an owned coherent RAM pushbuffer and two UPDATE completions through an owned instance table and guarded notifier RAM, dynamic display discovery and raw EDID checksum/timing decoding, IMP-validated RGB modes, two host-owned VRAM scanout buffers registered with GSP, readback-verified uploads, ordered non-tearing frame and blanking notifiers, physical-output disable and RM alias teardown, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation; C797 graphics and C7C0 compute semaphore execution with owned context buffers, explicit TLB invalidation, unchanged guards and channel teardown. Shaders and Vulkan rendering are not tested. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
+            'Acceptance scope: PCI, FLR, BAR windows and Falcon coherent RAM read/write, pinned SEC2 booter upload and complete DMEM readback, VBIOS/FWSEC location, FWSEC FRTS, R615 GSP_INIT with authenticated HS callback, normal suspend/unload, WPR2 teardown and post-FLR GFW completion, base and per-window RM objects allocated/freed, C67D consumption of an owned coherent RAM pushbuffer and two UPDATE completions through an owned instance table and guarded notifier RAM, dynamic display discovery and raw EDID checksum/timing decoding, IMP-validated RGB modes, two host-owned VRAM scanout buffers registered with GSP, readback-verified uploads, ordered non-tearing frame and blanking notifiers, physical-output disable and RM alias teardown, C56F/C7B5 COPY2 submission and work token, external GMMU root bind/unbind, invalid-class rejection, 64 KiB GPU-VA RAM-VRAM-RAM copying with fence, unchanged input, guard and independent PRAMIN checks, two GPU leaf-trigger MSI deliveries with masking and acknowledgement/rearm, and a CE completion IRQ matched to the GSP interrupt table after an intentional unmapped-input MMU fault, bounded fence timeout, unchanged RAM/VRAM and channel recreation; C797 graphics and C7C0 compute semaphore execution with owned context buffers, explicit TLB invalidation, unchanged guards and channel teardown. HDA command DMA, codec topology and monitor-derived ELD pin readback are verified; PCM and audible output are not tested. Shaders and Vulkan rendering are not tested. See outcome.json for pass/fail; browser rendering and video acceleration are not tested.\n' if native_probe else
             'PCI assignment and VM lifecycle only; no GPU rendering, VRAM test or AluminOS host validators.\n')
 
 

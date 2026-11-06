@@ -51,13 +51,15 @@ impl Transport for Native {
 }
 
 #[derive(Default)]
-pub(crate) struct Evidence {pub vendors:[u32;15],pub widgets:alloc::vec::Vec<WidgetEvidence>}
+pub(crate) struct Evidence {pub vendors:[u32;15],pub widgets:alloc::vec::Vec<WidgetEvidence>,pub outputs:alloc::vec::Vec<(u32,u8,u8,usize)>}
 pub(crate) struct WidgetEvidence {pub widget:aluminos_hda::codec::Widget,pub connections:alloc::vec::Vec<u8>}
 
-pub(crate) fn probe(gpu:&crate::pci_device::Device<'static>,
+pub(crate) struct Device {controller:Controller<Native>,evidence:Evidence}
+
+pub(crate) fn start(gpu:&crate::pci_device::Device<'static>,
     inventory:&crate::pci_guest::Inventory<'static>,host:&'static crate::acpi_host::BootstrapHost,
     interpreter:&'static aluminos_acpi::pci::Interpreter<'static>,frames:&'static crate::frame_owner::Frames,
-    proof:&crate::boot_launch::VerifiedNvidiaDma,stage:&mut crate::pci_device::ClaimStage)->Result<Evidence,Fault>{
+    proof:&crate::boot_launch::VerifiedNvidiaDma,stage:&mut crate::pci_device::ClaimStage)->Result<Device,Fault>{
     let device=crate::pci_device::claim_nvidia_audio(gpu,inventory,stage).map_err(|_|Fault::Io)?;
     let device=alloc::boxed::Box::leak(alloc::boxed::Box::new(device));
     device.enable_memory().map_err(|_|Fault::Io)?;
@@ -93,9 +95,36 @@ pub(crate) fn probe(gpu:&crate::pci_device::Device<'static>,
         }
         Ok(evidence)
     })();
-    let io=match controller.stop(){Ok(io)=>io,Err((_,e))=>return Err(e)};
-    // SAFETY: successful stop proved both DMA engines stopped; CRST cleared all
-    // firmware PCM streams and this probe never configured or started any stream.
-    unsafe {drop(io.corb.reclaim_quiesced());drop(io.rirb.reclaim_quiesced());}
-    result
+    match result {
+        Ok(evidence)=>Ok(Device{controller,evidence}),
+        Err(e)=>{let _=controller.stop();Err(e)},
+    }
+}
+impl Device {
+    pub(crate) fn match_eld(&mut self,display:u32,expected:&[u8])->Result<(),Fault>{
+        let mut matched=None;
+        for row in &self.evidence.widgets {
+            let w=row.widget;if w.kind()!=4 || !w.digital(){continue;}
+            let sense=self.controller.execute(Command::verb8(w.codec,w.node,0xf09,0)?)?;
+            if sense&0xc0000000!=0xc0000000{continue;}
+            let size=self.controller.execute(Command::verb8(w.codec,w.node,0xf2e,8)?)?;
+            if size>255 || (size as usize)+1<expected.len(){continue;}
+            let mut matches=true;
+            for (offset,&byte) in expected.iter().enumerate(){
+                let value=self.controller.execute(Command::verb8(w.codec,w.node,0xf2f,offset as u8)?)?;
+                if value!=0x80000000|u32::from(byte){matches=false;break;}
+            }
+            if matches {
+                if matched.replace((w.codec,w.node)).is_some(){return Err(Fault::Protocol(aluminos_hda::Error::Response));}
+            }
+        }
+        let (codec,pin)=matched.ok_or(Fault::Unsupported)?;
+        self.evidence.outputs.push((display,codec,pin,expected.len()));Ok(())
+    }
+    pub(crate) fn stop(self)->Result<Evidence,Fault>{
+        let io=match self.controller.stop(){Ok(io)=>io,Err((_,e))=>return Err(e)};
+        // SAFETY: both DMA engines stopped, firmware PCM was reset, no stream started.
+        unsafe {drop(io.corb.reclaim_quiesced());drop(io.rirb.reclaim_quiesced());}
+        Ok(self.evidence)
+    }
 }

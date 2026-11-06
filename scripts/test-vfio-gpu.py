@@ -638,6 +638,16 @@ class AssignmentTests(unittest.TestCase):
                     good.replace('caps=201','caps=1'),good+'\n'+pin,vendor]:
             with self.subTest(bad=bad),self.assertRaises(RuntimeError):v.validate_hda_topology(bad)
 
+    def test_eld_binding_rejects_unknown_pins_duplicates_and_bad_lengths(self):
+        topology={'routes':[{'codec':0,'pin':4}]}
+        good='AluminOS: HDA output display=0x800 codec=0 pin=4 eld-bytes=36 eld-readback=verified'
+        with patch.object(v,'validate_hda_topology',return_value=topology):
+            self.assertEqual(v.validate_hda_outputs(good),{0x800:{'codec':0,'pin':4,'eld_bytes':36}})
+            for bad in ['',good+'\n'+good,good.replace('pin=4','pin=5'),good.replace('36','35'),
+                        good.replace('0x800','0x801'),good.replace('verified','untested'),
+                        good+'\n'+good.replace('0x800','0x200')]:
+                with self.subTest(bad=bad),self.assertRaises(RuntimeError):v.validate_hda_outputs(bad)
+
     def test_shutdown_status_requires_reaped_process_before_exit_validation(self):
         proc=Mock();proc.wait.return_value=33
         qmp=Mock();qmp.call.return_value={'status':'shutdown','running':False}
@@ -654,6 +664,7 @@ class AssignmentTests(unittest.TestCase):
                  'AluminOS: NVIDIA CE bytes=65536 ram-vram-ram=verified fence=a2000001 input=unchanged guard=verified pramin=copy-verified',
                 'AluminOS: NVIDIA MSI source=gpu-leaf-trigger delivered=2 masked=verified ack-rearm=verified disabled=verified',
                  'AluminOS: TEST PASS']
+        lines.append('AluminOS: HDA output display=0x800 codec=0 pin=3 eld-bytes=36 eld-readback=verified')
         lines.extend([
             'AluminOS: HDA widget codec=0 group=1 node=2 caps=201 pcm=20040 formats=1 pin=0 config=0 connections=[]',
             'AluminOS: HDA widget codec=0 group=1 node=3 caps=400300 pcm=0 formats=0 pin=94 config=18560010 connections=[2]'])

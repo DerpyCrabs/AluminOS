@@ -22,9 +22,9 @@ after both command DMA engines stop; failure or accidental drop quarantines it.
 The native adapter claims the GPU’s audio sibling through the retained PCI
 bridge, resets HDA before sizing resources and enables DMA only after installing
 fresh rings. Codec enumeration discovers audio groups, converter formats, pin
-capabilities and short/long connection lists with range expansion. Playback DMA
-and display/ELD routing remain to be implemented; command transport and topology
-verification do not establish audible output.
+capabilities and short/long connection lists with range expansion. Display/ELD routing is matched by exact HDA byte readback of the monitor-derived
+ELD, including the display owner’s port identity. Playback DMA remains to be
+implemented; command transport and topology verification do not establish audible output.
 
 Run `cargo test -p aluminos-hda` on Mind/Spark. Tests cover both verb formats,
 one-request admission, independent unsolicited events, failure isolation and
@@ -38,3 +38,7 @@ A2000 command transport and topology passed two native cycles in
 pins and four digital converters. The stricter topology validator was replayed
 on those saved cycles on Mind; its receipt is
 `mind:/home/crab/Projects/AluminOS-build/target/ladybird-upgrade/hda-topology-replay.json`.
+
+EDID-derived ELD publication and pin matching passed both native cycles in
+`target/remote-evidence/mind/run.Jxn7kQUO/summary.json`. The saved-output validation
+receipt is `target/ladybird-upgrade/eld-replay.json`; neither run transmitted PCM.

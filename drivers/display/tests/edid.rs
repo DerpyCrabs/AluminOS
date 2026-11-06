@@ -101,3 +101,54 @@ fn cta_720p120_is_available_only_when_advertised() {
     assert_eq!((m.hsync_start,m.hsync_end,m.vsync_start,m.vsync_end),(1390,1430,725,730));
     b[133]=4;b[134]=4;checksum(&mut b[128..]);assert!(Edid::parse(&b).unwrap().cta.iter().all(|m|m.refresh_millihz()!=Some(120_000)));
 }
+
+fn audio_edid(flags:u8,data:&[u8])->Vec<u8>{
+    let mut b=vec![0;256];b[..128].copy_from_slice(&base());b[126]=1;
+    b[8..12].copy_from_slice(&[0x12,0x34,0x78,0x56]);
+    b[72..90].fill(0);b[75]=0xfc;b[77..90].copy_from_slice(b"Test panel\n  ");
+    checksum(&mut b[..128]);b[128]=2;b[129]=3;b[130]=(4+data.len()) as u8;b[131]=flags;
+    b[132..132+data.len()].copy_from_slice(data);checksum(&mut b[128..]);b
+}
+#[test]
+fn audio_capabilities_do_not_cross_product_distinct_pcm_descriptors(){
+    let e=Edid::parse(&audio_edid(0,&[0x26,9,4,1,9,2,4])).unwrap();
+    assert!(e.audio.supports_pcm(2,48000,16));assert!(e.audio.supports_pcm(2,44100,24));
+    assert!(!e.audio.supports_pcm(2,48000,24));assert!(!e.audio.supports_pcm(3,48000,16));
+    assert!(!e.audio.supports_pcm(0,48000,16));assert!(!e.audio.supports_pcm(2,12345,16));
+}
+#[test]
+fn eld_matches_wire_identity_descriptors_and_dword_length(){
+    use aluminos_display::edid_audio::Connection;
+    let e=Edid::parse(&audio_edid(0,&[0x23,9,4,1,0x83,1,0,0])).unwrap();
+    let eld=e.audio.eld(Connection::DisplayPort,[1,2,3,4,5,6,7,8]).unwrap();let b=eld.bytes();
+    assert_eq!(&b[..8],&[0x10,0,8,0,0x6a,0x14,0,1]);
+    assert_eq!(&b[8..20],&[1,2,3,4,5,6,7,8,0x12,0x34,0x78,0x56]);
+    assert_eq!(&b[20..33],b"Test panel\x09\x04\x01");
+    assert_eq!(&b[33..],&[0,0,0]);assert_eq!(b.len(),4+usize::from(b[2])*4);
+}
+#[test]
+fn basic_audio_is_explicit_and_silent_sinks_never_gain_pcm(){
+    use aluminos_display::edid_audio::{Connection,EldError};
+    let e=Edid::parse(&audio_edid(0x40,&[])).unwrap();
+    for rate in [32000,44100,48000]{assert!(e.audio.supports_pcm(2,rate,16));}
+    assert!(!e.audio.supports_pcm(2,96000,16));assert!(!e.audio.supports_pcm(2,48000,24));
+    let eld=e.audio.eld(Connection::Hdmi,[0;8]).unwrap();assert_eq!(&eld.bytes()[30..33],&[9,7,1]);
+    let e=Edid::parse(&audio_edid(0,&[])).unwrap();assert!(!e.audio.supports_pcm(2,48000,16));
+    assert_eq!(e.audio.eld(Connection::Hdmi,[0;8]).unwrap_err(),EldError::NoAudio);
+}
+#[test]
+fn malformed_audio_blocks_are_rejected_before_capabilities_are_used(){
+    for data in [&[0x22,9,4][..],&[0x23,9,0,1],&[0x23,9,4,0],&[0x82,1,0]] {
+        assert_eq!(Edid::parse(&audio_edid(0,data)).unwrap_err(),Error::Extension);
+    }
+}
+
+#[test]
+fn eld_rejects_unrepresentable_descriptor_count_without_truncating_edid(){
+    use aluminos_display::edid_audio::{Connection,EldError};
+    let mut data=Vec::new();let descriptors:Vec<[u8;3]>=(0..16).map(|i|[((1+i/8)<<3)|(i%8),4,1]).collect();
+    for group in descriptors.chunks(10){data.push(0x20|(3*group.len()) as u8);for sad in group{data.extend_from_slice(sad);}}
+    let e=Edid::parse(&audio_edid(0,&data)).unwrap();
+    assert_eq!(e.audio.descriptors(),descriptors);assert_eq!(e.audio.maximum_rate_code(),3);
+    assert_eq!(e.audio.eld(Connection::Hdmi,[0;8]).unwrap_err(),EldError::Capacity);
+}

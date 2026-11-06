@@ -21,6 +21,7 @@ impl Timing {
 }
 #[derive(Debug)]
 pub struct Edid {
+    pub audio:crate::edid_audio::Audio,
     pub digital:bool,
     pub hdmi:bool,
     pub preferred:Option<Timing>,
@@ -58,7 +59,7 @@ impl Edid {
         for block in bytes.chunks_exact(128) {
             if block.iter().fold(0u8,|sum,b|sum.wrapping_add(*b))!=0 {return Err(Error::Checksum);}
         }
-        let mut result=Self {digital:bytes[20]&0x80!=0,hdmi:false,preferred:None,detailed:Vec::new(),cta:Vec::new()};
+        let mut result=Self {audio:crate::edid_audio::Audio::from_base(bytes),digital:bytes[20]&0x80!=0,hdmi:false,preferred:None,detailed:Vec::new(),cta:Vec::new()};
         for (i,descriptor) in bytes[54..126].chunks_exact(18).enumerate() {
             if let Some(mode)=detailed(descriptor)? {
                 if i==0 && bytes[24]&2!=0 {result.preferred=Some(mode);}
@@ -67,6 +68,7 @@ impl Edid {
         }
         for block in bytes[128..].chunks_exact(128) {
             if block[0]!=2 {continue;}
+            result.audio.cta_header(block[1],block[3]);
             let start=usize::from(block[2]);
             if start==0 {continue;}
             if !(4..=127).contains(&start) {return Err(Error::Extension);}
@@ -75,6 +77,7 @@ impl Edid {
                 let tag=block[at]>>5;let length=usize::from(block[at]&31);
                 let end=at+1+length;
                 if end>start {return Err(Error::Extension);}
+                result.audio.block(tag,&block[at+1..end])?;
                 if tag==2 {
                     for &svd in &block[at+1..end] {
                         if let Some(mode)=cta_timing(svd) {
