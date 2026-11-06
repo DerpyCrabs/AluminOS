@@ -55,6 +55,12 @@ impl Mailbox {
         slot.state = State::Finished(reply.result);
         Ok(reply.ticket)
     }
+    /// Non-consuming condition for scheduler compare-and-park. Invalid tickets
+    /// are errors rather than a condition that could sleep forever.
+    pub fn ready(&self, ticket: Ticket) -> Result<bool, Error> {
+        let slot = self.slots.iter().flatten().find(|s| s.ticket == ticket).ok_or(Error::State)?;
+        Ok(matches!(slot.state, State::Finished(_)))
+    }
     /// None means still queued/in flight. An invalid or already consumed
     /// ticket is an error, never an indefinite wait. Completion is consumed once.
     pub fn take(&mut self, ticket: Ticket) -> Result<Option<Result<SessionEvent, Error>>, Error> {

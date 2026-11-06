@@ -768,3 +768,5 @@ version = 1
 
 "kernel/src/audio_session.rs" = 0
 "kernel/src/browser_hda.rs" = 10 # CPU0 owner publication, trusted sample ABI and exported symbols.
+
+"kernel/src/ext4_runtime.rs" = 1 # Sole foreground native scheduler construction; no raw device access.

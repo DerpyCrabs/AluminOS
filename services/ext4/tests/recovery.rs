@@ -2779,12 +2779,12 @@ fn mailbox_keeps_capacity_until_client_consumes_and_rejects_foreign_tickets(){
     let (disk,_)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();let mut worker=Worker::new(owner).ok().unwrap();
     let mut mailbox=Mailbox::new().unwrap();let mut foreign=Mailbox::new().unwrap();let mut tickets=Vec::new();
     for _ in 0..MAX_REQUESTS{tickets.push(mailbox.submit(Request::Read{file,offset:0,length:4}).ok().unwrap());}
-    assert!(mailbox.take(tickets[0]).unwrap().is_none());assert!(matches!(foreign.take(tickets[0]),Err(Error::State)));
+    assert_eq!(mailbox.ready(tickets[0]),Ok(false));assert!(mailbox.take(tickets[0]).unwrap().is_none());assert!(matches!(foreign.take(tickets[0]),Err(Error::State)));
     while let Some(request)=mailbox.dispatch(){assert!(worker.accept(request).is_ok());}
     assert_eq!(mailbox.outstanding(),MAX_REQUESTS);assert_eq!(mailbox.reserved_payload(),MAX_REQUESTS*4);assert!(mailbox.submit(Request::Metadata(file)).is_err());
     let mut count=0;for _ in 0..10000{if let Some(reply)=worker.poll(){assert_eq!(reply.ticket(),tickets[count]);let reply=foreign.publish(reply).err().unwrap();assert!(mailbox.publish(reply).is_ok());count+=1;if count==MAX_REQUESTS{break}}}assert_eq!(count,MAX_REQUESTS);
     assert!(mailbox.submit(Request::Metadata(file)).is_err());
-    for ticket in tickets.into_iter().rev(){assert!(matches!(mailbox.take(ticket),Ok(Some(Ok(aluminos_ext4::SessionEvent::Read(bytes)))) if bytes==b"RRRR"));assert!(matches!(mailbox.take(ticket),Err(Error::State)));}
+    for ticket in tickets.into_iter().rev(){assert_eq!(mailbox.ready(ticket),Ok(true));assert!(matches!(mailbox.take(ticket),Ok(Some(Ok(aluminos_ext4::SessionEvent::Read(bytes)))) if bytes==b"RRRR"));assert!(matches!(mailbox.take(ticket),Err(Error::State)));assert_eq!(mailbox.ready(ticket),Err(Error::State));}
     assert_eq!(mailbox.reserved_payload(),0);let mut session=worker.into_owner().ok().unwrap().into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
 #[test]

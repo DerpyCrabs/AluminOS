@@ -230,7 +230,7 @@ fn write_session_event(session:&mut aluminos_ext4::WriteSession<aluminos_virtio:
 }
 
 #[cfg(feature="test-ext4-namespace")]
-pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,out:&mut impl Write)->Result<(),&'static str>{
+pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,host:&crate::acpi_host::BootstrapHost,frames:&crate::frame_owner::Frames,out:&mut impl Write)->Result<(),&'static str>{
     use aluminos_ext4::{ReadSession,SessionEvent,CreateOptions,Error};
     if device.geometry().sectors!=128*1024*1024/512||device.geometry().read_only{return Err("namespace geometry")}
     let mut open=aluminos_ext4::OpenPath::start(device,"/extent-probe").map_err(|_|"namespace open")?;let mut handle=None;
@@ -277,6 +277,7 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     if !verified{return Err("namespace reread timeout")}
     let (session,id)=ReadSession::from_handle(handle).map_err(|_|"owner adopt")?;
     let owner=aluminos_ext4::owner::Owner::new(session.into_writable().map_err(|_|"owner writable")?).map_err(|_|"owner start")?;
+    let owner=crate::ext4_runtime::qualify(owner,id,host,frames)?;
     use aluminos_ext4::owner::Request;
     let mut mailbox=aluminos_ext4::mailbox::Mailbox::new().map_err(|_|"mailbox start")?;
     let mut worker=aluminos_ext4::mailbox::Worker::new(owner).map_err(|_|"worker start")?;
@@ -287,6 +288,6 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     for _ in 0..2_000_000{if let Some(reply)=worker.poll(){let ticket=mailbox.publish(reply).map_err(|_|"mailbox publish")?;let result=mailbox.take(ticket).map_err(|_|"mailbox ticket")?.ok_or("mailbox pending")?;if ticket!=ids[completed]{return Err("owner ordering")}match(completed,result.map_err(|_|"owner request")?){(0,SessionEvent::Read(bytes)) if bytes==data[..64]=>{},(1,SessionEvent::Metadata(stat)) if stat.size==4096&&stat.links==2=>{},(2,SessionEvent::Synced(file)) if file==id=>{},(3,SessionEvent::Closed(file)) if file==id=>{},_=>return Err("owner completion")};completed+=1;if completed==4{break}}}
     if completed!=4{return Err("owner timeout")}
     let _device=worker.into_owner().map_err(|_|"worker outstanding")?.into_session().map_err(|_|"owner outstanding")?.release().map_err(|_|"owner release")?;
-    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified reopen=verified").map_err(|_|"console")?;
+    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified reopen=verified").map_err(|_|"console")?;
     writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;Ok(())
 }

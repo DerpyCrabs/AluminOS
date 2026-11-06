@@ -20,6 +20,8 @@ mod boot_memory;
 mod block_guest;
 #[cfg(any(feature="test-ext4-read",feature="test-ext4-replay"))]
 mod ext4_guest;
+#[cfg(feature="test-ext4-namespace")]
+mod ext4_runtime;
 #[cfg(feature="test-block-fault")]
 mod block_fault;
 #[cfg(all(feature="test-block-fault",not(any(feature="test-block-short-used",feature="test-block-bad-used-id",feature="test-block-timeout"))))]
@@ -33,7 +35,7 @@ mod boot_https;
 mod network_guest;
 mod boot_store;
 mod component_runtime;
-#[cfg(any(feature = "native-primary-idle", feature = "test-threads", feature = "test-cxx", feature = "test-smp-scheduler", feature = "test-smp-personality", feature = "test-smp-host"))]
+#[cfg(any(feature = "test-ext4-namespace", feature = "native-primary-idle", feature = "test-threads", feature = "test-cxx", feature = "test-smp-scheduler", feature = "test-smp-personality", feature = "test-smp-host"))]
 mod thread_runtime;
 #[cfg(any(feature = "test-cxx", feature = "test-smp-memory"))]
 mod personality_backend;
@@ -934,8 +936,10 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         {
             #[cfg(not(any(feature="test-ext4-read",feature="test-ext4-replay")))]
             let result=block_guest::run(namespace.block.take().expect("modern test block"),frames,&mut console);
-            #[cfg(any(feature="test-ext4-read",feature="test-ext4-replay"))]
+            #[cfg(all(not(feature="test-ext4-namespace"),any(feature="test-ext4-read",feature="test-ext4-replay")))]
             let result=ext4_guest::run(namespace.block.take().expect("modern ext4 test block"),&mut console);
+            #[cfg(feature="test-ext4-namespace")]
+            let result=ext4_guest::run(namespace.block.take().expect("modern ext4 test block"),host,frames,&mut console);
             if let Err(error)=result {writeln!(console,"AluminOS: BLOCK FAIL {error}").ok();}
             writeln!(console,"AluminOS: TEST {}",if result.is_ok(){"PASS"}else{"FAIL"}).ok();
             console.drain().ok();board::exit(result.is_ok(),summary.psci);
