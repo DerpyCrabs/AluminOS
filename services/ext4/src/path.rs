@@ -9,13 +9,7 @@ enum State<D:BlockDevice> {Lookup(InspectDirectory<D>), File(InspectFile<D>), Te
 pub struct InspectPath<D:BlockDevice> {state:State<D>,path:Vec<u8>,next:usize}
 impl<D:BlockDevice> InspectPath<D> {
     pub fn start(device:D,path:&str)->Result<Self,Error> {
-        // A bounded canonical absolute UTF-8 file path, as in Filesystem.
-        if !path.starts_with('/') || path.len()>4096 {return Err(Error::Unsupported);}
-        for component in path[1..].split('/') {
-            if component.is_empty() || component.len()>255 || component=="." || component==".." || component.as_bytes().contains(&0) {return Err(Error::Unsupported);}
-        }
-        let mut owned=Vec::new();owned.try_reserve_exact(path.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        owned.extend_from_slice(path.as_bytes());
+        let owned=prepare(path)?;
         let end=owned[1..].iter().position(|&b|b==b'/').map_or(owned.len(),|n|n+1);
         let lookup=InspectDirectory::start(device,2,&owned[1..end])?;
         Ok(Self{state:State::Lookup(lookup),path:owned,next:end})
@@ -68,4 +62,15 @@ pub struct OpenPath<D:BlockDevice> {inner:InspectPath<D>}
 impl<D:BlockDevice> OpenPath<D> {
     pub fn start(device:D,path:&str)->Result<Self,Error> {Ok(Self{inner:InspectPath::start(device,path)?})}
     pub fn poll(&mut self)->Result<Option<crate::ReadHandle<D>>,Error> {self.inner.poll_open()}
+}
+
+pub(crate) fn prepare(path:&str)->Result<Vec<u8>,Error> {
+    // A bounded canonical absolute UTF-8 file path, as in Filesystem.
+    if !path.starts_with('/') || path.len()>4096 {return Err(Error::Unsupported);}
+    for component in path[1..].split('/') {
+        if component.is_empty() || component.len()>255 || component=="." || component==".." || component.as_bytes().contains(&0) {return Err(Error::Unsupported);}
+    }
+    let mut owned=Vec::new();owned.try_reserve_exact(path.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+    owned.extend_from_slice(path.as_bytes());
+    Ok(owned)
 }

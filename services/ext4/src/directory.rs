@@ -3,7 +3,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use aluminos_block::BlockDevice;
 use core::ffi::{c_int,c_void};
-use crate::{Error,FileEvent,InspectFile};
+use crate::{Error,FileEvent,InspectFile,ReservedRanges};
 unsafe extern "C" {
     fn aluminos_ext4_directory_find(data:*const c_void,length:usize,seed:u32,inodes:u32,flags:u32,name:*const c_void,name_len:usize,result:*mut u32)->c_int;
 }
@@ -13,6 +13,10 @@ impl<D:BlockDevice> InspectDirectory<D> {
         Self::validate_name(name)?;
         Self::with_reader(InspectFile::directory(device,number)?,name)
     }
+    pub(crate) fn admitted(device:D,ranges:ReservedRanges,name:&[u8])->Result<Self,Error> {
+        Self::with_reader(InspectFile::admitted_directory(device,ranges,2)?,name)
+    }
+    pub(crate) fn into_admitted(self)->Result<(D,ReservedRanges),Error> {self.reader.into_admitted()}
     fn validate_name(name:&[u8])->Result<(),Error> {
         if name.is_empty() || name.len()>255 || name.iter().any(|&b|b==0||b==b'/') {return Err(Error::Unsupported);}Ok(())
     }

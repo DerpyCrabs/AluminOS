@@ -478,3 +478,82 @@ fn session_handle_capacity_is_bounded_and_closed_slots_are_reusable() {
     for id in ids {session.close(id).unwrap();}
     session.close(new).unwrap();assert!(session.release().is_ok());
 }
+
+#[test]
+fn session_path_lookup_reuses_admission_and_keeps_existing_handles_after_misses() {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (handle,trace)=open_handle();let (mut session,first)=ReadSession::from_handle(handle).unwrap();
+    let before=trace.borrow().requests.len();
+    session.open_path("/lost+found/nested").unwrap();
+    let SessionEvent::Opened(nested)=session_poll(&mut session,&trace) else {panic!("open path")};
+    // Three inodes (root, lost+found, file), four reads each; directory blocks
+    // add data reads, but there must be no journal-inode/header admission.
+    let super_reads=trace.borrow().requests[before..].iter().filter(|&&(sector,count)|sector==2&&count==2).count();
+    assert_eq!(super_reads,3);
+    for path in ["/missing","/lost+found/missing","/extent-probe/child","/lost+found"] {
+        session.open_path(path).unwrap();
+        let mut refused=false;
+        for _ in 0..1000 {
+            match session.poll() {
+                Ok(None)=>{},
+                Err(Error::NotFound|Error::Unsupported)=>{refused=true;break;},
+                Err(error)=>panic!("unexpected {error:?}"),
+                Ok(Some(_))=>panic!("opened non-file"),
+            }
+        }
+        assert!(refused);
+        session.read_at(first,0,4).unwrap();
+        let SessionEvent::Read(bytes)=session_poll(&mut session,&trace) else {panic!("read after miss")};
+        assert_eq!(bytes,vec![b'A';4]);
+    }
+    let before=trace.borrow().requests.len();
+    for path in ["","/","relative","//file","/lost+found/../extent-probe","/extent-probe/"] {
+        assert!(session.open_path(path).is_err());
+    }
+    assert_eq!(trace.borrow().requests.len(),before);
+    session.read_at(nested,8192,3).unwrap();
+    let SessionEvent::Read(bytes)=session_poll(&mut session,&trace) else {panic!("read nested")};
+    assert_eq!(bytes,vec![b'C';3]);
+    session.close(first).unwrap();session.close(nested).unwrap();assert!(session.release().is_ok());
+}
+
+#[test]
+fn clean_volume_mount_publishes_empty_session_then_opens_paths() {
+    use aluminos_ext4::{ReadMount,SessionEvent};
+    let (disk,trace)=setup(0);let mut mount=ReadMount::start(disk).unwrap();let mut session=None;
+    for _ in 0..1000 {
+        if let Some(done)=mount.poll().unwrap(){session=Some(done);break;}
+    }
+    assert!(matches!(mount.poll(),Err(Error::State)));
+    let mut session=session.unwrap();let mut ids=Vec::new();
+    for path in ["/extent-probe","/lost+found/nested"] {
+        session.open_path(path).unwrap();
+        let SessionEvent::Opened(id)=session_poll(&mut session,&trace) else {panic!("open")};
+        ids.push(id);
+        session.read_at(id,0,5).unwrap();
+        let SessionEvent::Read(bytes)=session_poll(&mut session,&trace) else {panic!("read")};
+        assert_eq!(bytes,vec![b'A';5]);
+    }
+    for id in ids {session.close(id).unwrap();}
+    assert!(session.release().is_ok());
+}
+
+#[test]
+fn read_mount_never_publishes_dirty_or_corrupt_admission() {
+    for stage in 1..=11 {
+        let (disk,_)=setup(stage);let mut mount=aluminos_ext4::ReadMount::start(disk).unwrap();
+        let mut rejected=false;
+        for _ in 0..1000 {
+            match mount.poll(){Ok(None)=>{},Err(_)=>{rejected=true;break;},Ok(Some(_))=>panic!("corrupt mount published at read {stage}")}
+        }
+        assert!(rejected);
+    }
+    let (mut disk,_)=setup(0);
+    disk.file=File::open(std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap()).unwrap();
+    let mut mount=aluminos_ext4::ReadMount::start(disk).unwrap();
+    let mut rejected=false;
+    for _ in 0..1000 {
+        match mount.poll(){Ok(None)=>{},Err(_)=>{rejected=true;break;},Ok(Some(_))=>panic!("dirty mount published")}
+    }
+    assert!(rejected);
+}

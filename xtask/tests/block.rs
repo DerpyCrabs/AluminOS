@@ -284,7 +284,7 @@ fn ext4_replay_profile_and_completion_evidence_are_explicit() {
         assert!(contract.contains("fresh-owned-ext4-134217728-bytes"));
         assert!(contract.contains("block-mode=read-write"));
     }
-    let good="AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved\nAluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2\nAluminOS: EXT4 PASS\nAluminOS: TEST PASS\n";
+    let good="AluminOS: EXT4 replay blocks=2 flush=completed dirty=preserved\nAluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2 mount=verified paths=verified\nAluminOS: EXT4 PASS\nAluminOS: TEST PASS\n";
     block::classify_ext4_replay(good).unwrap();
     for bad in [good.replace("completed","submitted"),good.replace("blocks=2","blocks=1"),good.replace("preserved","cleared"),format!("{good}{good}")] {
         assert!(block::classify_ext4_replay(&bad).is_err());

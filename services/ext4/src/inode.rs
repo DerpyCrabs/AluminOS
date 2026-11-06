@@ -32,6 +32,7 @@ impl<D:BlockDevice> ReadInode<D> {
     }
     pub(crate) fn start_recovery(device:D,number:u32)->Result<Self,Error> {let mut op=Self::start(device,number)?;op.recovery=true;Ok(op)}
     pub(crate) fn into_device(self)->D { self.device }
+    pub(crate) fn into_parts(self)->(D,Vec<u8>) {(self.device,self.superblock)}
     fn submit(&mut self,block:u64,phase:Phase)->Result<(),Error> {
         let sector=block.checked_mul(8).ok_or(Error::Corrupt)?;
         if sector.checked_add(8).is_none_or(|end| end>self.capacity/512) {return Err(Error::Corrupt);}

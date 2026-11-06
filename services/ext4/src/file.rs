@@ -26,6 +26,15 @@ impl<D:BlockDevice> InspectFile<D> {
     pub(crate) fn directory(device:D,number:u32)->Result<Self,Error> {
         let mut reader=Self::start(device,number)?;reader.directory=true;Ok(reader)
     }
+    pub(crate) fn admitted_directory(device:D,ranges:ReservedRanges,number:u32)->Result<Self,Error> {
+        if number==ranges.journal{return Err(Error::Unsupported);}
+        Ok(Self{state:State::Inode(ReadInode::start(device,number)?,ranges,false),number,
+            superblock:Vec::new(),directory:true,context:None})
+    }
+    pub(crate) fn into_admitted(self)->Result<(D,ReservedRanges),Error> {
+        let State::Finished(device,ranges)=self.state else {return Err(Error::State);};
+        Ok((device,ranges))
+    }
     pub(crate) fn directory_context(&self)->Result<(u32,u32,u32),Error> {
         let (seed,flags)=self.context.ok_or(Error::State)?;
         let count=u32::from_le_bytes(self.superblock.get(..4).ok_or(Error::State)?.try_into().unwrap());
@@ -38,6 +47,15 @@ impl<D:BlockDevice> InspectFile<D> {
         let State::Finished(device,ranges)=self.state else {return Err(Error::State);};
         if number==ranges.journal {return Err(Error::Unsupported);}
         Ok(Self{state:State::Inode(ReadInode::start(device,number)?,ranges,false),number,superblock:self.superblock,directory,context:None})
+    }
+    pub(crate) fn poll_mount(&mut self)->Result<Option<(D,ReservedRanges)>,Error> {
+        if !self.directory {return Err(Error::State);}
+        if matches!(&self.state,State::Reading(reader) if !reader.reserving) {
+            let State::Reading(reader)=core::mem::replace(&mut self.state,State::Terminal) else {unreachable!()};
+            return Ok(Some((reader.device,reader.ranges)));
+        }
+        if self.poll()?.is_some(){return Err(Error::State);}
+        Ok(None)
     }
     pub(crate) fn poll_open(&mut self)->Result<Option<ReadHandle<D>>,Error> {
         if matches!(&self.state,State::Reading(reader) if !reader.reserving) {
@@ -64,17 +82,22 @@ impl<D:BlockDevice> InspectFile<D> {
                 Some(inode)=>{
                     let directory=self.directory && !reserving;
                     let mode=if directory {0x4000} else {0x8000};
-                    if directory {
-                        if inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0 {return Err(Error::Unsupported);}
-                        if inode.size==0 || inode.size%4096!=0 {return Err(Error::Corrupt);}
-                        self.context=Some((inode.seed,inode.flags));
-                    }
-                    if inode.flags&0x80000==0 || inode.mode&0xf000!=mode || inode.size.div_ceil(4096)>u64::from(u32::MAX) {return Err(Error::Unsupported);}
-                    if reserving && (inode.size==0 || inode.size%4096!=0) {return Err(Error::Corrupt);}
-                    let limit=if reserving {inode.size/4096} else {1u64<<32};
                     let root_depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
-                    if root_depth>5 {return Err(Error::Corrupt);}
-                    self.state=State::Reading(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,cache:Vec::new(),reserving,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
+                    let error=if directory && inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0 {
+                        Some(Error::Unsupported)
+                    } else if inode.flags&0x80000==0||inode.mode&0xf000!=mode||inode.size.div_ceil(4096)>u64::from(u32::MAX) {
+                        Some(Error::Unsupported)
+                    } else if directory && (inode.size==0||inode.size%4096!=0) {
+                        Some(Error::Corrupt)
+                    } else if reserving && (inode.size==0||inode.size%4096!=0)||root_depth>5 {
+                        Some(Error::Corrupt)
+                    } else {None};
+                    if let Some(error)=error {self.state=State::Finished(op.into_device(),ranges);return Err(error);}
+                    if directory {self.context=Some((inode.seed,inode.flags));}
+                    let limit=if reserving {inode.size/4096} else {1u64<<32};
+                    let (device,superblock)=op.into_parts();
+                    if self.superblock.is_empty(){self.superblock=superblock;}
+                    self.state=State::Reading(Reading{device,inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,cache:Vec::new(),reserving,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
                 }
             },
             State::Reading(mut reader)=>{
@@ -331,4 +354,4 @@ impl<D:BlockDevice> ReadHandle<D> {
 
 #[path="session.rs"]
 mod session;
-pub use session::{ReadSession,FileId,SessionEvent};
+pub use session::{ReadMount,ReadSession,FileId,SessionEvent};
