@@ -211,10 +211,10 @@ impl Seat {
             desktop.input_window_ids().rev().find(|&id|desktop.input_bounds(id).is_some_and(|b|
                 p.x>=b.x && p.y>=b.y && i64::from(p.x)<i64::from(b.x)+i64::from(b.width)
                 && i64::from(p.y)<i64::from(b.y)+i64::from(b.height)))
-                .filter(|&id|desktop.input_bounds(id).is_some_and(|b|p.y>=b.y+36))
+                .filter(|&id|desktop.content_bounds(id).is_some_and(|b|p.y>=b.y))
         };
         let target=self.view_capture.unwrap_or(hit);
-        let coordinate=|target:Option<WindowId>|target.and_then(|id|desktop.input_bounds(id)).map_or((p.x,p.y),|b|(p.x-b.x,p.y-b.y-36));
+        let coordinate=|target:Option<WindowId>|target.and_then(|id|desktop.content_bounds(id)).map_or((p.x,p.y),|b|(p.x-b.x,p.y-b.y));
         let (x,y)=coordinate(target);
         let configure=target.and_then(|id|desktop.input_configure(id)).unwrap_or(0);
         let modifiers=browser_modifiers(self.modifiers());
@@ -262,14 +262,14 @@ impl Seat {
     fn pointer(&mut self,desktop:&Desktop,window:WindowId,button:Option<(Button,bool)>,out:&mut VecDeque<Command>) {
         if self.shell_mode {self.view_pointer(desktop,window,button,None,out);return;}
         let Some(p)=desktop.pointer() else{return;};
-        let Some(w)=desktop.bounds(window) else{return;};
-        let (x,y)=(p.x-w.x,p.y-w.y-36);
+        let Some(w)=desktop.content_bounds(window) else{return;};
+        let (x,y)=(p.x-w.x,p.y-w.y);
         if self.system_primary && (button.is_none() || matches!(button,Some((Button::Primary,_)))) {
             if self.inside {out.push_back(Command::Pointer{kind:3,x,y,button:0,buttons:self.buttons,modifiers:browser_modifiers(self.modifiers())});}
             self.inside=false;
             return;
         }
-        let inside=!self.system_primary && !desktop.shell_interactive_hit(p) && x>=0 && y>=0 && (x as u32)<w.width && (y as u32)<w.height.saturating_sub(36);
+        let inside=!self.system_primary && !desktop.shell_interactive_hit(p) && x>=0 && y>=0 && (x as u32)<w.width && (y as u32)<w.height;
         if let Some((button,down))=button {
             if down && button==Button::Primary && desktop.focused()!=Some(window) {return;}
             let bit=match button {Button::Primary=>1,Button::Secondary=>2,Button::Middle=>4,Button::Back=>8,Button::Forward=>16,Button::Contact=>return};
@@ -285,11 +285,11 @@ impl Seat {
         self.inside=inside;
     }
     fn apply(&mut self,desktop:&mut Desktop,window:WindowId,events:&[Event],out:&mut VecDeque<Command>) {
-        let before=desktop.bounds(window);
+        let before=desktop.content_bounds(window);
         desktop.batch(events);
-        if let (Some(before),Some(after))=(before,desktop.bounds(window)) {
+        if let (Some(before),Some(after))=(before,desktop.content_bounds(window)) {
             if !self.shell_mode && (before.width,before.height)!=(after.width,after.height) {
-                out.push_back(Command::Resize{width:after.width,height:after.height.saturating_sub(36)});
+                out.push_back(Command::Resize{width:after.width,height:after.height});
             }
         }
     }
@@ -395,9 +395,9 @@ impl Seat {
                         let wheel=match axis {aluminos_input::Axis::X=>(delta,0),aluminos_input::Axis::Y=>(0,delta)};
                         self.view_pointer(desktop,window,None,Some(wheel),out);
                     }else if !self.system_primary {
-                        if let (Some(p),Some(w))=(desktop.pointer(),desktop.bounds(window)) {
-                            let (x,y)=(p.x-w.x,p.y-w.y-36);
-                            if x>=0 && y>=0 && (x as u32)<w.width && (y as u32)<w.height.saturating_sub(36) {
+                        if let (Some(p),Some(w))=(desktop.pointer(),desktop.content_bounds(window)) {
+                            let (x,y)=(p.x-w.x,p.y-w.y);
+                            if x>=0 && y>=0 && (x as u32)<w.width && (y as u32)<w.height {
                                 // Native discrete-wheel policy: 120 CSS pixels per notch (stock Qt Ladybird comparison policy).
                                 let delta=steps.saturating_mul(120);
                                 let (dx,dy)=match axis {aluminos_input::Axis::X=>(delta,0),aluminos_input::Axis::Y=>(0,delta)};

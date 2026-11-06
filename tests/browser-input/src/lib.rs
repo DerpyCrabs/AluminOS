@@ -16,6 +16,28 @@ mod tests {
         Event::Absolute{axis:Axis::X,position:((u32::from(x)*65535+511)/1023)as u16},
         Event::Absolute{axis:Axis::Y,position:((u32::from(y)*65535+383)/767)as u16}]}
     #[test]
+    fn fullscreen_pointer_and_wheel_use_content_origin_without_chrome() {
+        for shell in [false,true] {
+            let (mut d,w)=desktop();let original=d.bounds(w).unwrap();
+            let mut seat=Seat::new();let mut q=VecDeque::new();
+            if shell {seat.enable_shell();seat.focus_view(Some(w),w,&mut q);}
+            d.set_fullscreen(w,true).unwrap();q.clear();
+            seat.batch(&mut d,w,&point(10,10),&mut q).unwrap();
+            seat.batch(&mut d,w,&[Event::Button{button:Button::Primary,pressed:true},Event::Button{button:Button::Primary,pressed:false},Event::Scroll{axis:Axis::Y,steps:1}],&mut q).unwrap();
+            assert_eq!(d.pointer_capture(),None);
+            if shell {
+                assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(id),kind:0,x:10,y:10,..} if *id==w)));
+                assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{window:Some(id),kind:4,x:10,y:10,dy:120,..} if *id==w)));
+            } else {
+                assert!(q.iter().any(|c|matches!(c,Command::Pointer{kind:0,x:10,y:10,..})));
+                assert!(q.iter().any(|c|matches!(c,Command::Wheel{x:10,y:10,dy:120,..})));
+            }
+            d.set_fullscreen(w,false).unwrap();q.clear();
+            seat.batch(&mut d,w,&point((original.x+10) as u16,(original.y+46) as u16),&mut q).unwrap();
+            assert!(q.iter().any(|c|matches!(c,Command::ViewPointer{kind:2,x:10,y:10,..}|Command::Pointer{kind:2,x:10,y:10,..})));
+        }
+    }
+    #[test]
     fn pending_motion_preserves_drag_endpoint_release_and_final_pixels() {
         use aluminos_input::InputSink;
         let reports=alloc::vec![point(52,42).to_vec(),
