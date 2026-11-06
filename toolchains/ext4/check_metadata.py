@@ -143,7 +143,8 @@ def check(root, work, source, invocation):
     with (invocation/'fsck.log').open('w') as log:
         subprocess.run(['e2fsck','-fn',str(image)],stdout=log,stderr=subprocess.STDOUT,check=True)
     from check_orphan import check as check_orphan
-    orphan_cases=check_orphan(lib,image,oracle)
+    orphan_cases,orphan_fixture=check_orphan(lib,image,oracle)
+    retained_orphans=work/('orphans-'+invocation.name+'.raw');orphan_fixture.rename(retained_orphans);orphan_fixture=retained_orphans
     # Disk is a disposable host-tools fixture, not a trace needed for acceptance.
     # Keep it remotely but exclude from runner evidence copy.
     retained=work/('fixture-'+invocation.name+'.raw'); image.rename(retained)
@@ -165,6 +166,6 @@ def check(root, work, source, invocation):
     interop_cases=check_interop(lib,retained,work,invocation)
     recovery_fixture=work/('interop-'+invocation.name)/'committed-dirty.raw'
     recovery_journal=recovery_fixture.with_name('committed-journal.bin')
-    report=dict(orphan_cases=orphan_cases,shrink_cases=shrink_cases,trim_cases=trim_cases,inode_release_cases=inode_release_cases,growth_cases=growth_cases,insert_cases=insert_cases,bitmap_cases=bitmap_cases,writer_cases=writer_cases,recovery_fixture=str(recovery_fixture),recovery_journal=str(recovery_journal),interop_cases=interop_cases,replay_cases=replay_cases,scan_cases=scan_cases,recovery_cases=recovery_cases,directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
+    report=dict(orphan_fixture=str(orphan_fixture),orphan_cases=orphan_cases,shrink_cases=shrink_cases,trim_cases=trim_cases,inode_release_cases=inode_release_cases,growth_cases=growth_cases,insert_cases=insert_cases,bitmap_cases=bitmap_cases,writer_cases=writer_cases,recovery_fixture=str(recovery_fixture),recovery_journal=str(recovery_journal),interop_cases=interop_cases,replay_cases=replay_cases,scan_cases=scan_cases,recovery_cases=recovery_cases,directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
     (invocation/'ext4-metadata.json').write_text(json.dumps(report,indent=2)+'\n')
     return report

@@ -110,6 +110,7 @@ def check(lib,image,crc):
     with result.open('r+b') as disk:
         disk.seek(1024);disk.write(chain_super)
         for n,(_,address,_) in records.items():disk.seek(address);disk.write(chain_inodes[n])
+    pending=image.with_name('orphan-pending.raw');shutil.copyfile(result,pending)
     run=subprocess.run(['e2fsck','-fy',str(result)],capture_output=True)
     result.with_suffix('.recovery.log').write_bytes(run.stdout+run.stderr)
     output=run.stdout+run.stderr
@@ -122,4 +123,4 @@ def check(lib,image,crc):
     with result.open('rb') as disk:disk.seek(1024);recovered=disk.read(1024)
     assert struct.unpack_from('<I',recovered,232)[0]==0
     assert struct.unpack_from('<I',recovered,16)[0]==struct.unpack_from('<I',original,16)[0]+len(numbers)
-    return cases+1
+    return cases+1,pending

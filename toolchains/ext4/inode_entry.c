@@ -504,3 +504,18 @@ int aluminos_ext4_orphan_remove(void *super,size_t slen,uint64_t capacity,uint32
     if(predecessor)__builtin_memcpy(previous,before.bytes,256);
     return 0;
 }
+
+/* Authenticated orphan metadata for the async chain owner. This does not turn
+ * an unlinked inode into an ordinary file capability or validate its extents. */
+int aluminos_ext4_orphan_view(const void *super,size_t slen,uint64_t capacity,uint32_t number,
+                             const void *data,size_t length,uint64_t output[5],void *root) {
+    if(!output||!root)return -EINVAL;
+    struct ext4_super_block es,view;struct super_block sb;struct ext4_sb_info sbi;
+    int error=orphan_context(super,slen,capacity,&es,&sb,&sbi,&view);if(error)return error;
+    if(!es.s_last_orphan)return -EINVAL;
+    struct ext4_inode_info ei;error=orphan_inode(&view,capacity,number,data,length,&ei,&sb,&sbi);if(error)return error;
+    if(ei.vfs_inode.i_nlink)return -EINVAL;
+    struct ext4_inode raw;__builtin_memcpy(&raw,data,sizeof(raw));
+    uint64_t result[5]={raw.i_mode,raw.i_size_lo|((uint64_t)raw.i_size_high<<32),raw.i_flags,ei.i_csum_seed,ei.i_dtime};
+    __builtin_memcpy(output,result,sizeof(result));__builtin_memcpy(root,raw.i_block,60);return 0;
+}
