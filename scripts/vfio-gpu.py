@@ -1043,6 +1043,8 @@ def validate_vulkan_outputs(serial):
 
 def validate_retained_result(code, serial):
     lines = serial.splitlines()
+    if lines.count('AluminOS: HDA retained restarts=2 pcm=refilled stopped=true')!=1:
+        raise RuntimeError('Missing retained HDA restart and retirement')
     outputs = [re.fullmatch(r'AluminOS: NVIDIA retained-outputs count=([0-9]+) rounds=12 overlap=([0-9]+) duplicate=denied pending-free=denied stale=denied reacquire=independent', line)
                for line in lines if line.startswith('AluminOS: NVIDIA retained-outputs ')]
     if len(outputs) != 1 or outputs[0] is None:

@@ -190,3 +190,17 @@ fn streaming_backpressure_and_late_copy_stop_without_reusing_stale_audio() {
     assert_eq!(c.try_write_period(&[1;2048]),Err(Fault::Io));
     let io=match c.stop(){Ok(io)=>io,Err((_,e))=>panic!("{e:?}")};assert_eq!(io.registers[0xc0]&2,0);
 }
+
+#[test]
+fn priming_is_only_allowed_while_stopped_and_clock_exposes_next_period(){
+    let state=Rc::new(Observe::default());let mut c=playback(state.clone());
+    assert_eq!(c.prime_output(&[0;4]),Err(Fault::Address));
+    c.prime_output(&[0;2048]).unwrap();assert_eq!(state.copied.get(),4);
+    c.start_stream(1).unwrap();assert_eq!(c.prime_output(&[0;2048]),Err(Fault::Failed));
+    let (position,next,writable)=c.stream_clock().unwrap();assert_eq!(position.frames,0);assert_eq!(next,4096);assert!(!writable);
+    state.position.set(4096);state.elapsed.set(22_000_000);
+    assert!(c.stream_clock().unwrap().2);assert!(c.try_write_period(&[1;2048]).unwrap());
+    assert_eq!(c.stream_clock().unwrap().1,5120);
+    c.stop_output().unwrap();c.prime_output(&[0;2048]).unwrap();assert_eq!(state.copied.get(),9);
+    assert!(c.stop().is_ok());
+}

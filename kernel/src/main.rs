@@ -47,6 +47,10 @@ mod browser_idle_counters;
 mod browser_idle;
 #[cfg(feature="test-browser-audio")]
 mod browser_audio;
+#[cfg(feature="test-browser-nvidia")]
+mod browser_hda;
+#[cfg(feature="test-browser-nvidia")]
+mod audio_session;
 mod copy_profile;
 mod browser_diagnostics;
 #[cfg(feature="test-cxx")]
@@ -723,6 +727,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         {
             use aluminos_display::Display;
             let mut output=namespace.nvidia_display.take().expect("retained NVIDIA display");
+            output.qualify_audio().expect("retained HDA restart");
             output.create_render_queue().expect("retained GR create");
             let info=output.info();
             let mut frame=aluminos_scene::Frame::new(info.width(),info.height(),info.pitch()).expect("retained frame");
@@ -764,6 +769,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 }
             };
             image.try_into_frame().expect("shutdown releases pending source");
+            writeln!(console,"AluminOS: HDA retained restarts=2 pcm=refilled stopped=true").expect("serial");
             writeln!(console,"AluminOS: NVIDIA shutdown pending-source=released reclaimed-buffers={} reclaimed-bytes={} firmware=unloaded reset=verified dma=disabled",stopped.reclaimed_buffers,stopped.reclaimed_bytes).expect("serial");
             writeln!(console,"AluminOS: TEST PASS").expect("serial");console.drain().ok();
             board::exit(true,summary.psci);
@@ -976,7 +982,9 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                         .and_then(|pages| total.checked_add(pages))
                 }).expect("classified physical page count");
                 #[cfg(feature="test-browser-nvidia")]
-                let gpu=alloc::boxed::Box::new(namespace.nvidia_display.take().expect("NVIDIA browser display"));
+                let mut gpu=alloc::boxed::Box::new(namespace.nvidia_display.take().expect("NVIDIA browser display"));
+                #[cfg(feature="test-browser-nvidia")]
+                gpu.install_audio().expect("NVIDIA audio owner");
                 #[cfg(feature="test-browser-mesa")]
                 let display:alloc::boxed::Box<dyn aluminos_display::Display>={
                     let (width,height)=browser_gpu::output_layout(&gpu).expect("native output layout").extent();

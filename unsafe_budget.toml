@@ -765,3 +765,6 @@ version = 1
 
 "drivers/hda/src/route.rs" = 0
 "drivers/hda/tests/route.rs" = 0
+
+"kernel/src/audio_session.rs" = 0
+"kernel/src/browser_hda.rs" = 10 # CPU0 owner publication, trusted sample ABI and exported symbols.

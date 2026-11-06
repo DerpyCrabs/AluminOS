@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+// Trusted native worker ABI. Each token belongs to its opening CPU0 worker.
+// PCM: 48 kHz, stereo signed i16. Submit copies exactly one period; it never
+// retains the source or grants access to DMA memory. Status: 0 OK, 1 not ready,
+// 2 device/authority failure, 3 invalid input. Only close releases authority.
+struct AluminOSAudioClock {
+    uint64_t observed_ns;
+    uint64_t played_frames; // Actual HDA link progress, not DMA FIFO completion.
+    uint64_t next_frame; // Timeline position of the next submitted period.
+    uint32_t period_frames;
+    uint32_t buffer_frames;
+    uint32_t writable;
+    uint32_t status;
+};
+static_assert(sizeof(AluminOSAudioClock) == 40);
+extern "C" {
+uint64_t aluminos_hda_v1_open();
+uint32_t aluminos_hda_v1_begin(uint64_t);
+AluminOSAudioClock aluminos_hda_v1_clock(uint64_t);
+uint32_t aluminos_hda_v1_submit(uint64_t, int16_t const*, size_t);
+uint32_t aluminos_hda_v1_end(uint64_t);
+uint32_t aluminos_hda_v1_close(uint64_t);
+}

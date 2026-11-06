@@ -220,7 +220,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let domain=crate::dma::Domain::admit(&device,platform).map_err(|_|HostError::Denied)?;
     let domain:&'static crate::dma::Domain<'static,'static>=alloc::boxed::Box::leak(alloc::boxed::Box::new(domain));
     drop(pmc);
-    let mut hda_device=if !retain {Some(crate::hda_device::start(device,inventory,host,interpreter,frames,&dma_proof,stage).map_err(Error::Hda)?)} else {None};
+    let mut hda_device=Some(crate::hda_device::start(device,inventory,host,interpreter,frames,&dma_proof,stage).map_err(Error::Hda)?);
     let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
     cpu.as_bytes_mut().fill(0);
@@ -1010,7 +1010,8 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                     let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
                     audio.match_eld(*id,eld.bytes()).map_err(Error::Hda)?;
                     if matches!(connection,aluminos_display::edid_audio::Connection::Hdmi) && edid.audio.supports_pcm(2,48_000,16) {
-                        audio.probe_pcm(*id).map_err(Error::Hda)?;
+                        audio.add_pcm_output(*id);
+                        if !retain {audio.probe_pcm(*id).map_err(Error::Hda)?;}
                     }
                 }
             }}
@@ -1048,7 +1049,9 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                         Ok((*id,*head,sor,protocol,hdmi))
                     }).collect::<Result<alloc::vec::Vec<_>,Error>>()?,
                 };
-                return Ok(Started::Display(RetainedDisplay {shutdown,render:None,copy,outputs:retained_outputs,presentation:None,
+                return Ok(Started::Display(RetainedDisplay {audio:hda_device.take(),
+                    #[cfg(feature="test-browser-nvidia")] audio_retirement:None,
+                    shutdown,render:None,copy,outputs:retained_outputs,presentation:None,
                     notifier:display_notifier,notify_context,_core:display_commands,
                     control:RetainedControl {queues,client,subdevice:subdevice_handle,sequence,tx:tx_head,rx:tail,demand:Default::default(),pending:None,failed:false},
                     _backing:backing,_rm_state:(device_handle,engine_handle,display_handle,vaspace_handle),
@@ -2707,6 +2710,8 @@ enum PendingPresentation {
 /// presentation and revokes hardware access before reclaiming DMA backing.
 #[cfg(not(test))]
 pub struct RetainedDisplay {
+    audio:Option<crate::hda_device::Device>,
+    #[cfg(feature="test-browser-nvidia")] audio_retirement:Option<crate::browser_hda::Retirement>,
     render:Option<retained_render::Render>,
     shutdown:retained_shutdown::Metadata,
     presentation:Option<PendingPresentation>,
@@ -2720,6 +2725,17 @@ pub struct RetainedDisplay {
 }
 #[cfg(not(test))]
 impl RetainedDisplay {
+    #[cfg(feature="test-browser-nvidia")]
+    pub(crate) fn install_audio(&mut self)->Result<(),Error>{
+        let audio=self.audio.take().ok_or(aluminos_acpi::host::HostError::Invalid)?;
+        self.audio_retirement=Some(crate::browser_hda::install(audio).map_err(Error::Hda)?);Ok(())
+    }
+    pub(crate) fn qualify_audio(&mut self)->Result<(),Error>{
+        let audio=self.audio.as_mut().ok_or(aluminos_acpi::host::HostError::Invalid)?;
+        let display=audio.default_output().ok_or(aluminos_acpi::host::HostError::Unsupported)?;
+        for _ in 0..2 {audio.probe_pcm(display).map_err(Error::Hda)?;}
+        Ok(())
+    }
     pub fn copy_evidence(&self)->(u32,u32,u64,u64) {
         (self.copy.serial,self.copy.verified,self.copy.total_ns,self.copy.max_ns)
     }

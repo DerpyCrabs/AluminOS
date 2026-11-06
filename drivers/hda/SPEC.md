@@ -68,3 +68,12 @@ completed stop. Driver regressions: `target/ladybird-upgrade/pcm-stream-tests.lo
 host validator: `target/ladybird-upgrade/pcm-stream-host-tests.log`.
 The repository-wide architecture check still reports unrelated existing failures;
 `target/ladybird-upgrade/pcm-stream-arch-check-final.log` contains the full result.
+
+Retained-display HDA survives initialization and two PCM restart cycles, then
+stops before display/firmware teardown: two hardware cycles passed in
+`target/remote-evidence/mind/run.Bbg9f50C/summary.json`. The browser kernel now
+installs a CPU0 worker backend with non-reused session authority and explicit
+retirement; its exported clock includes played and next-submission frame positions.
+The final browser image compiled in `spark-2/run.78lVtqwg`; it has not been
+qualified with a C++ platform PlaybackStream consumer yet. Session regressions
+are in `kernel/src/audio_session.rs`, run through the architecture test crate.

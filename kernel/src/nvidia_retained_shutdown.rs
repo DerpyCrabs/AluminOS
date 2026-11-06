@@ -116,6 +116,15 @@ impl RetainedDisplay {
         }
         self.control.finish(device,host)?;
         *phase=Phase::Blank;
+        #[cfg(feature="test-browser-nvidia")]
+        if let Some(retirement)=self.audio_retirement.take() {self.audio=Some(retirement.stop().map_err(Error::Hda)?);}
+        if let Some(audio)=self.audio.take() {
+            let evidence=audio.stop().map_err(Error::Hda)?;
+            for &(display,_,_,_) in &evidence.outputs {
+                let params=crate::nvidia_display::eld_audio(display,None,0,7).map_err(Error::DisplayCaps)?;
+                self.teardown_control(self._rm_state.2,0x731144,&params)?;
+            }
+        }
         self.blank_outputs()?;
         *phase=Phase::Objects;
         self.close_render()?;

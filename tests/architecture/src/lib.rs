@@ -137,3 +137,7 @@ mod nvidia_gpu_vram_tests;
 mod gpu_output_poll_tests;
 #[cfg(test)]
 mod gpu_presentations_tests;
+
+#[cfg(test)]
+#[path = "../../../kernel/src/audio_session.rs"]
+mod audio_session;

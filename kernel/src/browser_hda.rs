@@ -1,0 +1,100 @@
+//! CPU0 audio-worker authority. Retirement returns the genuine device to the
+//! display owner only after the worker has released its stream token.
+use alloc::boxed::Box;
+use core::{cell::{Cell,RefCell},sync::atomic::{AtomicPtr,Ordering}};
+use aluminos_hda::controller::Fault;
+use aluminos_scheduler::ThreadId;
+const OK:u32=0;const BUSY:u32=1;const DEVICE:u32=2;const INVALID:u32=3;
+struct Audio {
+    device:RefCell<Option<crate::hda_device::Device>>,
+    session:RefCell<crate::audio_session::Session>,playing:Cell<bool>,
+}
+// SAFETY: all runtime access authenticates CPU0 and masks local interrupts;
+// borrows never yield. Installation happens once during single-owner bootstrap.
+// The Box is permanent; only successful explicit retirement extracts its device.
+unsafe impl Sync for Audio {}
+static AUDIO:AtomicPtr<Audio>=AtomicPtr::new(core::ptr::null_mut());
+pub(crate) struct Retirement {audio:&'static Audio}
+pub(crate) fn install(device:crate::hda_device::Device)->Result<Retirement,Fault>{
+    let audio=Box::leak(Box::new(Audio{device:RefCell::new(Some(device)),session:RefCell::new(crate::audio_session::Session::new()),playing:Cell::new(false)}));
+    AUDIO.compare_exchange(core::ptr::null_mut(),audio,Ordering::Release,Ordering::Relaxed).map_err(|_|Fault::Failed)?;
+    Ok(Retirement{audio})
+}
+impl Retirement {
+    pub(crate) fn stop(self)->Result<crate::hda_device::Device,Fault>{
+        if crate::arch::runtime::current_cpu_index()!=Some(0){return Err(Fault::Failed);}
+        crate::arch::runtime::with_local_interrupts_masked(||{
+            if !self.audio.session.borrow().idle() || self.audio.playing.get(){return Err(Fault::Failed);}
+            let device=self.audio.device.borrow_mut().take().ok_or(Fault::Failed)?;
+            AUDIO.store(core::ptr::null_mut(),Ordering::Release);Ok(device)
+        })
+    }
+}
+fn with_audio<R>(f:impl FnOnce(&Audio,ThreadId)->R)->Option<R>{
+    let (thread,engine)=crate::browser_guest::audio_thread_identity()?;
+    if engine{return None;}
+    crate::arch::runtime::with_local_interrupts_masked(||{
+        // SAFETY: pointer published from Box::leak, never freed. CPU0 is checked
+        // above, and retirement cannot interleave inside the local mask.
+        unsafe {AUDIO.load(Ordering::Acquire).as_ref()}.map(|a|f(a,thread))
+    })
+}
+fn owned<R>(token:u64,f:impl FnOnce(&Audio)->R)->Option<R>{
+    with_audio(|a,thread|if a.session.borrow().owns(thread.get(),token){Some(f(a))}else{None}).flatten()
+}
+#[repr(C)]
+#[derive(Default)]
+pub struct Clock {pub observed_ns:u64,pub played_frames:u64,pub next_frame:u64,pub period_frames:u32,pub buffer_frames:u32,pub writable:u32,pub status:u32}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_hda_v1_open()->u64 {
+    with_audio(|a,thread|{
+        if !a.session.borrow().idle() || a.device.borrow().as_ref().and_then(|d|d.default_output()).is_none(){return 0;}
+        a.session.borrow_mut().open(thread.get()).unwrap_or(0)
+    }).unwrap_or(0)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_hda_v1_begin(token:u64)->u32 {
+    owned(token,|a|{
+        if a.playing.get(){return OK;}
+        let mut device=a.device.borrow_mut();let Some(device)=device.as_mut() else{return DEVICE;};
+        let Some(output)=device.default_output() else{return DEVICE;};
+        match device.begin(output){Ok(())=>{a.playing.set(true);OK},Err(_)=>DEVICE}
+    }).unwrap_or(DEVICE)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_hda_v1_clock(token:u64)->Clock {
+    owned(token,|a|{
+        if !a.playing.get(){return Clock{period_frames:crate::hda_device::PERIOD_FRAMES,buffer_frames:crate::hda_device::PERIOD_FRAMES*u32::from(crate::hda_device::PERIODS),status:BUSY,..Default::default()};}
+        match a.device.borrow_mut().as_mut().ok_or(Fault::Failed).and_then(|d|d.clock()) {
+            Ok((position,next,writable))=>Clock{observed_ns:position.observed_ns,played_frames:position.frames,next_frame:next,period_frames:crate::hda_device::PERIOD_FRAMES,buffer_frames:crate::hda_device::PERIOD_FRAMES*u32::from(crate::hda_device::PERIODS),writable:u32::from(writable),status:OK},
+            Err(_)=>Clock{status:DEVICE,..Default::default()},
+        }
+    }).unwrap_or(Clock{status:DEVICE,..Default::default()})
+}
+/// # Safety
+/// Trusted compiled audio adapter supplies 2048 stable aligned i16 samples.
+/// The buffer is copied synchronously and is never retained or used as DMA memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aluminos_hda_v1_submit(token:u64,samples:*const i16,count:usize)->u32 {
+    if samples.is_null() || samples as usize%2!=0 || count!=crate::hda_device::PERIOD_SAMPLES{return INVALID;}
+    owned(token,|a|{
+        if !a.playing.get(){return DEVICE;}
+        // SAFETY: admitted native ABI above, with authenticated worker ownership.
+        let samples=unsafe {core::slice::from_raw_parts(samples,count)};
+        match a.device.borrow_mut().as_mut().ok_or(Fault::Failed).and_then(|d|d.write(samples)) {
+            Ok(true)=>OK,Ok(false)=>BUSY,Err(_)=>DEVICE,
+        }
+    }).unwrap_or(DEVICE)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_hda_v1_end(token:u64)->u32 {
+    owned(token,|a|{
+        let result=a.device.borrow_mut().as_mut().ok_or(Fault::Failed).and_then(|d|d.end());
+        if result.is_err(){return DEVICE;}a.playing.set(false);OK
+    }).unwrap_or(DEVICE)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_hda_v1_close(token:u64)->u32 {
+    if aluminos_hda_v1_end(token)!=OK{return DEVICE;}
+    with_audio(|a,thread|if a.session.borrow_mut().close(thread.get(),token){OK}else{DEVICE}).unwrap_or(DEVICE)
+}

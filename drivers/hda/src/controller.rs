@@ -226,6 +226,18 @@ impl<T:crate::pcm::PlaybackTransport> Controller<T> {
         self.write(base,Width::U8,2)?;
         self.wait_bits(base,Width::U8,2,2)
     }
+    pub fn prime_output(&mut self,samples:&[i16])->Result<(),Fault>{
+        if !self.healthy || self.output.is_some(){return Err(Fault::Failed);}
+        let layout=self.io.playback_layout();
+        if samples.len()!=layout.period_bytes as usize/2{return Err(Fault::Address);}
+        for index in 0..layout.periods {self.io.write_period(index,samples)?;}
+        self.io.publish();Ok(())
+    }
+    pub fn stream_clock(&mut self)->Result<(crate::pcm::Position,u64,bool),Fault>{
+        let position=self.output_position()?;
+        let refill=self.refill.as_ref().ok_or(Fault::Failed)?;
+        Ok((position,refill.next_frame(),refill.available(position.frames)?.is_some()))
+    }
     /// Start continuous output from a fully initialized ring. Unlike the static
     /// probe, every consumed period must be replaced before its next fetch.
     pub fn start_stream(&mut self,tag:u8)->Result<(),Fault>{

@@ -96,6 +96,7 @@ impl Refill {
         if prefetch+period>=capacity{return Err(Fault::Address);}
         Ok(Self{period,capacity,prefetch,next:capacity})
     }
+    pub fn next_frame(&self)->u64 {self.next}
     pub fn check(&self,played:u64)->Result<(),Fault>{
         if played.checked_add(self.prefetch).is_none_or(|v|v>=self.next){return Err(Fault::Io);}
         Ok(())

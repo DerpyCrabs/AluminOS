@@ -1,6 +1,10 @@
 //! Native HDA command transport. PCI/DMA authority remains in retained owners.
 use aluminos_acpi::host::Host;
 use aluminos_hda::{Command,controller::{Controller,Fault,Transport,Width}};
+pub(crate) const PERIOD_FRAMES:u32=1024;
+pub(crate) const PERIOD_SAMPLES:usize=PERIOD_FRAMES as usize*2;
+pub(crate) const PERIODS:u16=4;
+const PERIOD_BYTES:usize=PERIOD_SAMPLES*2;
 type Buffer=crate::dma::DeviceBuffer<'static,'static,'static,'static>;
 struct Native {
     host:&'static crate::acpi_host::BootstrapHost,
@@ -52,17 +56,17 @@ impl Transport for Native {
 
 impl aluminos_hda::pcm::PlaybackTransport for Native {
     fn playback_layout(&self)->aluminos_hda::pcm::Layout {
-        aluminos_hda::pcm::Layout{bdl:self.bdl.address().get(),samples:self.samples.address().get(),period_bytes:4096,periods:4}
+        aluminos_hda::pcm::Layout{bdl:self.bdl.address().get(),samples:self.samples.address().get(),period_bytes:PERIOD_BYTES as u32,periods:PERIODS}
     }
     fn write_period(&mut self,index:u16,samples:&[i16])->Result<(),Fault>{
-        if index>=4 || samples.len()!=2048{return Err(Fault::Address);}
+        if index>=PERIODS || samples.len()!=PERIOD_SAMPLES{return Err(Fault::Address);}
         // SAFETY: exclusive audio worker; this allocation is output-only PCM,
         // never a device write target. Controller bounds the recycle window and
         // verifies its deadline after the copy; no DMA-backed slices are exposed.
-        unsafe {self.samples.write_output_samples(index as usize*4096,samples)}.map_err(|_|Fault::Io)
+        unsafe {self.samples.write_output_samples(index as usize*PERIOD_BYTES,samples)}.map_err(|_|Fault::Io)
     }
     fn write_descriptor(&mut self,index:u16,bytes:[u8;16])->Result<(),Fault>{
-        if index>=4{return Err(Fault::Address);}
+        if index>=PERIODS{return Err(Fault::Address);}
         // SAFETY: Controller writes descriptors only after completed stream reset,
         // before publishing their address and enabling RUN. Both allocations stay owned.
         unsafe {
@@ -76,7 +80,7 @@ impl aluminos_hda::pcm::PlaybackTransport for Native {
 pub(crate) struct Evidence {pub vendors:[u32;15],pub widgets:alloc::vec::Vec<WidgetEvidence>,pub outputs:alloc::vec::Vec<(u32,u8,u8,usize)>,pub pcm:alloc::vec::Vec<(u32,u64,u64,u64)>}
 pub(crate) struct WidgetEvidence {pub widget:aluminos_hda::codec::Widget,pub connections:alloc::vec::Vec<u8>}
 
-pub(crate) struct Device {controller:Controller<Native>,evidence:Evidence,host:&'static crate::acpi_host::BootstrapHost}
+pub(crate) struct Device {controller:Controller<Native>,evidence:Evidence,host:&'static crate::acpi_host::BootstrapHost,route:Option<aluminos_hda::route::Route>,playable:alloc::vec::Vec<u32>}
 
 pub(crate) fn start(gpu:&crate::pci_device::Device<'static>,
     inventory:&crate::pci_guest::Inventory<'static>,host:&'static crate::acpi_host::BootstrapHost,
@@ -95,7 +99,7 @@ pub(crate) fn start(gpu:&crate::pci_device::Device<'static>,
         let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,mask).map_err(|_|Fault::Address)?;
         cpu.as_bytes_mut().fill(0);Ok(cpu.publish())
     };
-    let io=Native{host,bar,domain,corb:allocate(1)?,rirb:allocate(1)?,bdl:allocate(1)?,samples:allocate(4)?,enabled:false};
+    let io=Native{host,bar,domain,corb:allocate(1)?,rirb:allocate(1)?,bdl:allocate(1)?,samples:allocate((PERIOD_BYTES as u64*u64::from(PERIODS)).div_ceil(4096))?,enabled:false};
     let mut controller=match Controller::start(io){Ok(c)=>c,Err((c,e))=>{let _=c.stop();return Err(e);}};
     let mut evidence=Evidence::default();
     let result=(||{
@@ -118,7 +122,7 @@ pub(crate) fn start(gpu:&crate::pci_device::Device<'static>,
         Ok(evidence)
     })();
     match result {
-        Ok(evidence)=>Ok(Device{controller,evidence,host}),
+        Ok(evidence)=>Ok(Device{controller,evidence,host,route:None,playable:alloc::vec::Vec::new()}),
         Err(e)=>{let _=controller.stop();Err(e)},
     }
 }
@@ -143,9 +147,26 @@ impl Device {
         let (codec,pin)=matched.ok_or(Fault::Unsupported)?;
         self.evidence.outputs.push((display,codec,pin,expected.len()));Ok(())
     }
+    pub(crate) fn add_pcm_output(&mut self,display:u32){self.playable.push(display);}
+    pub(crate) fn default_output(&self)->Option<u32>{self.playable.first().copied()}
+    pub(crate) fn begin(&mut self,display:u32)->Result<(),Fault>{
+        if self.route.is_some() || !self.playable.contains(&display){return Err(Fault::Unsupported);}
+        let route=self.prepare_route(display)?;
+        self.route=Some(route);
+        self.controller.prime_output(&[0;PERIOD_SAMPLES])?;
+        route.configure(&mut self.controller,1,&aluminos_hda::route::hdmi_stereo_packet())?;
+        self.controller.start_stream(1)
+    }
+    pub(crate) fn end(&mut self)->Result<(),Fault>{
+        self.controller.stop_output()?;
+        if let Some(route)=self.route {route.disable(&mut self.controller)?;self.route=None;}
+        Ok(())
+    }
+    pub(crate) fn write(&mut self,samples:&[i16])->Result<bool,Fault>{self.controller.try_write_period(samples)}
+    pub(crate) fn clock(&mut self)->Result<(aluminos_hda::pcm::Position,u64,bool),Fault>{self.controller.stream_clock()}
     /// Bounded silent streaming test: validates hardware link progress and stop,
     /// not audible output. The same route and stream owner will serve the mixer.
-    pub(crate) fn probe_pcm(&mut self,display:u32)->Result<(),Fault>{
+    fn prepare_route(&mut self,display:u32)->Result<aluminos_hda::route::Route,Fault>{
         let &(_,codec,pin,_)=self.evidence.outputs.iter().find(|o|o.0==display).ok_or(Fault::Unsupported)?;
         let row=self.evidence.widgets.iter().find(|w|w.widget.codec==codec && w.widget.node==pin).ok_or(Fault::Unsupported)?;
         let converter=self.evidence.widgets.iter().find(|w|w.widget.codec==codec && w.widget.kind()==0
@@ -154,10 +175,12 @@ impl Device {
         let route=aluminos_hda::route::Route::discover(&mut self.controller,widget,converter)?;
         self.controller.power_d0(codec,widget.group)?;
         for w in [widget,converter] {if w.capabilities&(1<<10)!=0 {self.controller.power_d0(codec,w.node)?;}}
+        Ok(route)
+    }
+    pub(crate) fn probe_pcm(&mut self,display:u32)->Result<(),Fault>{
         let result=(||{
-            route.configure(&mut self.controller,1,&aluminos_hda::route::hdmi_stereo_packet())?;
-            self.controller.start_stream(1)?;
-            let start=self.host.now_ns();let mut frames=0;let mut refills=0;let silence=[0i16;2048];
+            self.begin(display)?;
+            let start=self.host.now_ns();let mut frames=0;let mut refills=0;let silence=[0i16;PERIOD_SAMPLES];
             while self.host.now_ns()-start<1_000_000_000 {
                 frames=self.controller.output_position()?.frames;
                 if self.controller.try_write_period(&silence)? {refills+=1;}
@@ -167,11 +190,11 @@ impl Device {
             if !(46_000..=50_000).contains(&frames) || refills<40{return Err(Fault::Io);}
             Ok((frames,elapsed,refills))
         })();
-        self.controller.stop_output()?;
-        let disabled=route.disable(&mut self.controller);
+        let disabled=self.end();
         let (frames,elapsed,refills)=result?;disabled?;self.evidence.pcm.push((display,frames,elapsed,refills));Ok(())
     }
-    pub(crate) fn stop(self)->Result<Evidence,Fault>{
+    pub(crate) fn stop(mut self)->Result<Evidence,Fault>{
+        self.end()?;
         let io=match self.controller.stop(){Ok(io)=>io,Err((_,e))=>return Err(e)};
         // SAFETY: Controller stopped command DMA and completed PCM stop/reset.
         unsafe {drop(io.corb.reclaim_quiesced());drop(io.rirb.reclaim_quiesced());drop(io.bdl.reclaim_quiesced());drop(io.samples.reclaim_quiesced());}

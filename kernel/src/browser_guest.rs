@@ -64,7 +64,7 @@ fn services() -> Option<&'static Services> {
     // SAFETY: published only once from Box::leak; never removed or freed.
     unsafe { SERVICES.load(Ordering::Acquire).as_ref() }
 }
-#[cfg(feature="test-browser-audio")]
+#[cfg(any(feature="test-browser-audio",feature="test-browser-nvidia"))]
 pub(crate) fn audio_thread_identity()->Option<(ThreadId,bool)> {
     if !context_ok() || arch::runtime::current_cpu_index()!=Some(0){return None;}
     let id=current_scheduler().current_id();Some((id,id==initial().id))
