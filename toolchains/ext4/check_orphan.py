@@ -85,6 +85,32 @@ def check(lib,image,crc):
             for n,raw in inodes.items():assert rawcheck(original,1024,capacity,n,raw,256)==0
             assert struct.unpack_from('<I',inodes[number].raw,20)[0]==0
     low,middle,high=numbers
+    # Reclaim a middle orphan privately; preserving NEXT_ORPHAN during shrink
+    # and atomically rewiring its predecessor on retirement are independent of
+    # the single-head e2fsprogs scenario in check_shrink.
+    callback=C.CFUNCTYPE(C.c_int,C.c_void_p,C.c_uint64,C.c_uint32)
+    valid=callback(lambda owner,block,count:int(block>=2 and block+count<=capacity//4096))
+    shrink=native.aluminos_ext4_orphan_shrink
+    shrink.argtypes=[C.c_void_p,C.c_size_t,C.c_uint64,C.c_uint32,C.c_void_p,C.c_size_t,C.c_void_p,C.c_uint64,C.c_uint32,C.c_uint64,C.c_uint32,callback,C.c_void_p]
+    retire=native.aluminos_ext4_orphan_retire
+    retire.argtypes=[C.c_void_p,C.c_size_t,C.c_uint64,C.c_uint32,C.c_void_p,C.c_size_t,C.c_uint32,C.c_void_p,C.c_size_t,C.c_uint64,C.c_uint32]
+    empty=struct.pack('<HHHHI',0xf30a,0,4,0,0)+bytes(48)
+    a=C.create_string_buffer(chain_super,1024);b=C.create_string_buffer(chain_inodes[middle],256);c=C.create_string_buffer(chain_inodes[high],256)
+    before=(a.raw,b.raw,c.raw)
+    assert retire(a,1024,capacity,middle,b,256,high,c,256,123456789,123)!=0
+    assert (a.raw,b.raw,c.raw)==before;cases+=1
+    released=(struct.unpack_from('<I',b.raw,28)[0]|(struct.unpack_from('<H',b.raw,116)[0]<<32))//8
+    assert shrink(a,1024,capacity,middle,b,256,empty,0,released,123456789,123,valid,None)==0
+    assert struct.unpack_from('<I',b.raw,20)[0]==low and struct.unpack_from('<H',b.raw,26)[0]==0
+    assert a.raw==chain_super and c.raw==chain_inodes[high];cases+=1
+    before=(a.raw,b.raw,c.raw)
+    assert retire(a,1024,capacity,middle,b,256,0,None,0,123456789,123)!=0
+    assert (a.raw,b.raw,c.raw)==before;cases+=1
+    assert retire(a,1024,capacity,middle,b,256,high,c,256,123456789,123)==0
+    assert struct.unpack_from('<I',a.raw,232)[0]==high
+    assert struct.unpack_from('<I',c.raw,20)[0]==low
+    assert struct.unpack_from('<I',b.raw,20)[0]==123456789
+    assert rawcheck(original,1024,capacity,middle,b,256)==0 and rawcheck(original,1024,capacity,high,c,256)==0;cases+=1
     for which in ('target','previous'):
         for offset in range(256):
             a=C.create_string_buffer(chain_super,1024)

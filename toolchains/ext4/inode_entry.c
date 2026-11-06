@@ -185,7 +185,7 @@ int aluminos_ext4_inode_tree(const void *super,size_t slen,uint64_t capacity,
  * epoch timestamps and inode flags requiring policy are not yet writable. */
 static int native_inode_touch(const void *super,size_t slen,uint64_t capacity,
                              uint32_t number,void *data,size_t len,
-                             uint64_t seconds,uint32_t nanoseconds,uint16_t kind,int mtime,int link) {
+                             uint64_t seconds,uint32_t nanoseconds,uint16_t kind,int mtime,int link,int orphan) {
     int error=aluminos_ext4_inode(super,slen,capacity,number,data,len);
     if (error) return error;
     if (seconds>0x7fffffff || nanoseconds>=1000000000) return -EOPNOTSUPP;
@@ -200,7 +200,7 @@ static int native_inode_touch(const void *super,size_t slen,uint64_t capacity,
     struct ext4_inode_info ei={.i_csum_seed=ext4_chksum(sbi.s_csum_seed,&number,4),.i_extra_isize=raw->i_extra_isize};
     ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
     if ((raw->i_mode&0xf000)!=kind || (raw->i_mode&06000) ||
-        !raw->i_links_count || raw->i_dtime ||
+        (orphan ? (raw->i_links_count||link) : (!raw->i_links_count||raw->i_dtime)) ||
         (raw->i_flags&~(0x80000U|0x40U|0x80U)) || !(raw->i_flags&0x80000U) ||
         !EXT4_FITS_IN_INODE(raw,&ei,i_mtime_extra) ||
         !EXT4_FITS_IN_INODE(raw,&ei,i_ctime_extra)) return -EOPNOTSUPP;
@@ -220,16 +220,16 @@ static int native_inode_touch(const void *super,size_t slen,uint64_t capacity,
 }
 
 int aluminos_ext4_inode_touch(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns) {
-    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,0x8000,1,0);
+    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,0x8000,1,0,0);
 }
 int aluminos_ext4_namespace_touch(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns,int directory) {
     if(directory!=0&&directory!=1)return -EINVAL;
-    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,directory?0x4000:0x8000,directory,0);
+    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,directory?0x4000:0x8000,directory,0,0);
 }
 
 int aluminos_ext4_inode_links_change(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns,int delta) {
     if(delta!=1&&delta!=-1)return -EINVAL;
-    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,0x8000,0,delta);
+    return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,0x8000,0,delta,0);
 }
 
 /* Retire an already reclaimed, last-linked regular inode. The name removal
@@ -350,11 +350,11 @@ int aluminos_ext4_extent_limit(const void *,size_t,uint64_t);
 static int native_inode_resize(const void *super,size_t slen,uint64_t capacity,
                             uint32_t number,void *data,size_t len,const void *root,
                             uint64_t size,uint32_t allocated,uint64_t seconds,uint32_t ns,
-                            int (*valid)(void *,uint64_t,uint32_t),void *owner,int grow) {
+                            int (*valid)(void *,uint64_t,uint32_t),void *owner,int grow,int orphan) {
     if(!data||len!=256||!root||!valid||(grow&&allocated>64))return -EINVAL;
     union {struct ext4_inode raw;unsigned char bytes[256];} storage;
     __builtin_memcpy(storage.bytes,data,256);
-    int error=aluminos_ext4_inode_touch(super,slen,capacity,number,storage.bytes,256,seconds,ns);
+    int error=native_inode_touch(super,slen,capacity,number,storage.bytes,256,seconds,ns,0x8000,1,0,orphan);
     if(error)return error;
     struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
     error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
@@ -390,13 +390,13 @@ int aluminos_ext4_inode_grow(const void *s,size_t slen,uint64_t capacity,uint32_
                             void *raw,size_t length,const void *root,uint64_t size,
                             uint32_t allocated,uint64_t seconds,uint32_t ns,
                             int (*valid)(void *,uint64_t,uint32_t),void *owner) {
-    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,allocated,seconds,ns,valid,owner,1);
+    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,allocated,seconds,ns,valid,owner,1,0);
 }
 int aluminos_ext4_inode_shrink(const void *s,size_t slen,uint64_t capacity,uint32_t number,
                               void *raw,size_t length,const void *root,uint64_t size,
                               uint32_t released,uint64_t seconds,uint32_t ns,
                               int (*valid)(void *,uint64_t,uint32_t),void *owner) {
-    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,released,seconds,ns,valid,owner,0);
+    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,released,seconds,ns,valid,owner,0,0);
 }
 
 /* Native placement policy over an admitted Linux bitmap. Mutation remains in
@@ -474,7 +474,7 @@ int aluminos_ext4_orphan_add(void *super,size_t slen,uint64_t capacity,uint32_t 
     if(ei.vfs_inode.i_nlink!=1||ei.i_dtime||es.s_last_orphan==number)return -EINVAL;
     union {struct ext4_inode raw;unsigned char bytes[256];} storage;
     __builtin_memcpy(storage.bytes,data,256);
-    error=native_inode_touch(&view,1024,capacity,number,storage.bytes,256,seconds,ns,0x8000,0,0);if(error)return error;
+    error=native_inode_touch(&view,1024,capacity,number,storage.bytes,256,seconds,ns,0x8000,0,0,0);if(error)return error;
     native_orphan_add(&sbi,&ei,number);ei.vfs_inode.i_nlink=0;
     native_inode_links_set(&storage.raw,&ei.vfs_inode);native_inode_dtime_set(&storage.raw,&ei);
     ext4_inode_csum_set(&ei.vfs_inode,&storage.raw,&ei);
@@ -518,4 +518,46 @@ int aluminos_ext4_orphan_view(const void *super,size_t slen,uint64_t capacity,ui
     struct ext4_inode raw;__builtin_memcpy(&raw,data,sizeof(raw));
     uint64_t result[5]={raw.i_mode,raw.i_size_lo|((uint64_t)raw.i_size_high<<32),raw.i_flags,ei.i_csum_seed,ei.i_dtime};
     __builtin_memcpy(output,result,sizeof(result));__builtin_memcpy(root,raw.i_block,60);return 0;
+}
+
+/* Explicit orphan shrink: preserve zero links and NEXT_ORPHAN in the actual
+ * inode. The private superblock view is never a disk write or mount authority.
+ * The caller must prove chain membership and publish freed bitmap ranges in
+ * the same transaction, just as for linked-file shrink. */
+int aluminos_ext4_orphan_shrink(const void *super,size_t slen,uint64_t capacity,uint32_t number,
+                               void *data,size_t length,const void *root,uint64_t size,
+                               uint32_t released,uint64_t seconds,uint32_t ns,
+                               int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    struct ext4_super_block es,view;struct super_block sb;struct ext4_sb_info sbi;
+    int error=orphan_context(super,slen,capacity,&es,&sb,&sbi,&view);if(error)return error;
+    if(!es.s_last_orphan)return -EINVAL;
+    struct ext4_inode_info ei;error=orphan_inode(&view,capacity,number,data,length,&ei,&sb,&sbi);if(error)return error;
+    if(ei.vfs_inode.i_nlink)return -EINVAL;
+    return native_inode_resize(&view,1024,capacity,number,data,length,root,size,released,seconds,ns,valid,owner,0,1);
+}
+
+/* Detach a fully reclaimed orphan and serialize Linux's deletion timestamp.
+ * All three outputs are private until the owner journals inode bitmap release
+ * together with them. Rejection leaves every supplied buffer unchanged. */
+int aluminos_ext4_orphan_retire(void *super,size_t slen,uint64_t capacity,uint32_t number,
+                               void *data,size_t length,uint32_t predecessor,void *previous,size_t plen,
+                               uint64_t seconds,uint32_t ns) {
+    if(!data||length!=256||((predecessor!=0)&&(!previous||plen!=256))||(!predecessor&&(previous||plen)))return -EINVAL;
+    struct ext4_super_block es,view;struct super_block sb;struct ext4_sb_info sbi;
+    int error=orphan_context(super,slen,capacity,&es,&sb,&sbi,&view);if(error)return error;
+    struct ext4_inode_info ei;error=orphan_inode(&view,capacity,number,data,length,&ei,&sb,&sbi);if(error)return error;
+    if(!es.s_last_orphan||ei.vfs_inode.i_nlink)return -EINVAL;
+    if(seconds<=es.s_inodes_count)return -EOPNOTSUPP;
+    union {struct ext4_inode raw;unsigned char bytes[256];} storage,before;
+    __builtin_memcpy(storage.bytes,data,256);if(predecessor)__builtin_memcpy(before.bytes,previous,256);
+    struct ext4_inode *raw=&storage.raw;
+    const unsigned char *tree=(const unsigned char *)raw->i_block;
+    if(raw->i_size_lo||raw->i_size_high||raw->i_blocks_lo||raw->i_blocks_high)return -EOPNOTSUPP;
+    if(tree[0]!=0x0a||tree[1]!=0xf3||tree[2]||tree[3]||tree[4]!=4||tree[5]||tree[6]||tree[7])return -EINVAL;
+    error=native_inode_touch(&view,1024,capacity,number,storage.bytes,256,seconds,ns,0x8000,1,0,1);if(error)return error;
+    error=aluminos_ext4_orphan_remove(&es,1024,capacity,number,storage.bytes,256,predecessor,predecessor?before.bytes:0,predecessor?256:0);if(error)return error;
+    ei.i_dtime=(uint32_t)seconds;native_inode_dtime_set(raw,&ei);ext4_inode_csum_set(&ei.vfs_inode,raw,&ei);
+    __builtin_memcpy(super,&es,1024);__builtin_memcpy(data,storage.bytes,256);
+    if(predecessor)__builtin_memcpy(previous,before.bytes,256);
+    return 0;
 }
