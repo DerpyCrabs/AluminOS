@@ -397,3 +397,84 @@ fn open_handle_rejects_busy_requests_and_poisoned_io_without_losing_ownership() 
     assert!(matches!(handle.poll_read(),Err(Error::State)));
     assert_eq!(trace.borrow().polls,polls);
 }
+
+fn session_poll(session:&mut aluminos_ext4::ReadSession<Disk>,trace:&Rc<RefCell<Trace>>)->aluminos_ext4::SessionEvent {
+    for _ in 0..1000 {
+        let before=trace.borrow().polls;let event=session.poll().unwrap();assert!(trace.borrow().polls<=before+1);
+        if let Some(event)=event{return event;}
+    }
+    panic!("session did not complete")
+}
+#[test]
+fn multiple_inode_handles_share_one_device_and_keep_separate_extent_caches() {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (handle,trace)=open_handle();let (session,first)=ReadSession::from_handle(handle).unwrap();
+    let session=match session.release(){Err(session)=>session,Ok(_)=>panic!("released with open handle")};
+    let mut session=session;
+    let before=trace.borrow().requests.len();
+    session.open_inode(13).unwrap();
+    let SessionEvent::Opened(second)=session_poll(&mut session,&trace) else {panic!("open event")};
+    // A new inode requires four metadata reads, not another journal/layout scan.
+    assert_eq!(trace.borrow().requests.len()-before,4);
+    assert_ne!(first,second);assert_eq!(session.len(first).unwrap(),69632);assert_eq!(session.len(second).unwrap(),69632);
+    for id in [first,second,first,second] {
+        let before=trace.borrow().requests.len();
+        session.read_at(id,8192,7).unwrap();
+        assert!(matches!(session.close(id),Err(Error::State)));
+        assert!(matches!(session.open_inode(12),Err(Error::State)));
+        let SessionEvent::Read(bytes)=session_poll(&mut session,&trace) else {panic!("read event")};
+        assert_eq!(bytes,vec![b'C';7]);
+        assert!(trace.borrow().requests.len()-before<=2);
+    }
+    let before=trace.borrow().requests.len();
+    for id in [first,second] {
+        session.read_at(id,0,1).unwrap();
+        let SessionEvent::Read(bytes)=session_poll(&mut session,&trace) else {panic!("read event")};
+        assert_eq!(bytes,vec![b'A']);
+    }
+    assert_eq!(trace.borrow().requests.len()-before,2);
+    session.close(first).unwrap();assert!(session.len(first).is_err());
+    session.open_inode(12).unwrap();let SessionEvent::Opened(reopened)=session_poll(&mut session,&trace) else {panic!("open event")};
+    assert_ne!(reopened,first);assert!(session.read_at(first,0,1).is_err());
+    session.close(second).unwrap();session.close(reopened).unwrap();
+    assert!(session.release().is_ok());
+}
+#[test]
+fn session_rejects_foreign_handles_and_poisoned_device_without_extra_io() {
+    use aluminos_ext4::ReadSession;
+    let (a,trace)=open_handle();let (b,_)=open_handle();
+    let (mut session,local)=ReadSession::from_handle(a).unwrap();
+    let (_other,foreign)=ReadSession::from_handle(b).unwrap();
+    let before=trace.borrow().requests.len();
+    assert!(session.read_at(foreign,0,1).is_err());assert!(session.close(foreign).is_err());
+    assert!(matches!(session.open_inode(0),Err(Error::NotFound)));
+    assert!(matches!(session.open_inode(8),Err(Error::Unsupported)));
+    assert_eq!(trace.borrow().requests.len(),before);
+    session.read_at(local,0,1).unwrap();assert!(session.poll().unwrap().is_none());
+    trace.borrow_mut().fail=true;
+    assert!(matches!(session.poll(),Err(Error::Io(IoError::Device))));
+    let polls=trace.borrow().polls;
+    assert!(session.read_at(local,8192,1).is_err());assert!(session.open_inode(13).is_err());
+    assert!(session.poll().is_err());assert!(session.release().is_err());
+    assert_eq!(trace.borrow().polls,polls);
+}
+
+#[test]
+fn session_handle_capacity_is_bounded_and_closed_slots_are_reusable() {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (handle,trace)=open_handle();let (mut session,first)=ReadSession::from_handle(handle).unwrap();
+    let mut ids=vec![first];
+    for _ in 1..64 {
+        session.open_inode(12).unwrap();
+        let SessionEvent::Opened(id)=session_poll(&mut session,&trace) else {panic!("open")};ids.push(id);
+    }
+    let reads=trace.borrow().requests.len();
+    assert!(matches!(session.open_inode(12),Err(Error::Io(IoError::Resources))));
+    assert_eq!(trace.borrow().requests.len(),reads);
+    let stale=ids.pop().unwrap();session.close(stale).unwrap();
+    session.open_inode(12).unwrap();
+    let SessionEvent::Opened(new)=session_poll(&mut session,&trace) else {panic!("open")};
+    assert_ne!(new,stale);assert!(session.len(stale).is_err());
+    for id in ids {session.close(id).unwrap();}
+    session.close(new).unwrap();assert!(session.release().is_ok());
+}

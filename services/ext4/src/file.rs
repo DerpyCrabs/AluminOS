@@ -328,3 +328,7 @@ impl<D:BlockDevice> ReadHandle<D> {
         }
     }
 }
+
+#[path="session.rs"]
+mod session;
+pub use session::{ReadSession,FileId,SessionEvent};

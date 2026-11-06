@@ -97,7 +97,32 @@ fn finish_recovery(done:aluminos_ext4::ReplayDurable<aluminos_virtio::block::Dri
             if byte!=expected {return Err("ext4 positional content");}
         }
     }
-    writeln!(out,"AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified").map_err(|_|"console")?;
+    let (mut session,first)=aluminos_ext4::ReadSession::from_handle(handle).map_err(|_|"ext4 session")?;
+    session.open_inode(13).map_err(|_|"ext4 second inode")?;
+    let mut second=None;
+    for _ in 0..2_000_000 {
+        if let Some(event)=session.poll().map_err(|_|"ext4 second open")? {
+            let aluminos_ext4::SessionEvent::Opened(id)=event else {return Err("ext4 open event");};
+            second=Some(id);break;
+        }
+    }
+    let second=second.ok_or("ext4 second timeout")?;
+    for (id,expected) in [(first,b'R'),(second,b'A'),(first,b'R'),(second,b'A')] {
+        session.read_at(id,0,16).map_err(|_|"ext4 session read")?;
+        let mut done=false;
+        for _ in 0..2_000_000 {
+            if let Some(event)=session.poll().map_err(|_|"ext4 session poll")? {
+                let aluminos_ext4::SessionEvent::Read(bytes)=event else {return Err("ext4 read event");};
+                if bytes.len()!=16||bytes.iter().any(|&b|b!=expected){return Err("ext4 handle isolation");}
+                done=true;break;
+            }
+        }
+        if !done {return Err("ext4 session timeout");}
+    }
+    session.close(first).map_err(|_|"ext4 close first")?;
+    session.close(second).map_err(|_|"ext4 close second")?;
+    let _device=session.release().map_err(|_|"ext4 release")?;
+    writeln!(out,"AluminOS: EXT4 recovery journal=empty super=clean flushes=3 file=verified positional=verified handles=2").map_err(|_|"console")?;
     writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;
     Ok(())
 }
