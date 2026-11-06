@@ -49,6 +49,8 @@ impl Drop for File {
 pub struct Backend {
     pub aligned_request: Cell<Option<(usize,usize)>>,
     pub allocation_hook: Cell<Option<fn(&Backend)>>,
+    pub open_hook: Cell<Option<fn(&Backend)>>,
+    pub relative_open_hook: Cell<Option<fn(&Backend)>>,
     pub mapping_hook: Cell<Option<fn(&Backend)>>,
     pub bad_alignment: Cell<bool>,
     pub bad_size: Cell<bool>,
@@ -77,6 +79,8 @@ impl Backend {
         Self {
             aligned_request: Cell::new(None),
             allocation_hook: Cell::new(None),
+            open_hook: Cell::new(None),
+            relative_open_hook: Cell::new(None),
             mapping_hook: Cell::new(None),
             bad_alignment: Cell::new(false),
             bad_size: Cell::new(false),
@@ -125,6 +129,7 @@ unsafe impl NativeServices for Backend {
     type OwnedFile = File;
     type Directory = ();
     fn relative_open(&self, dir: &File, path: &[u8], options: OpenOptions) -> Result<File> {
+        if let Some(hook) = self.relative_open_hook.take() { hook(self); }
         if dir.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
@@ -166,6 +171,7 @@ unsafe impl NativeServices for Backend {
         })
     }
     fn open(&self, path: &[u8], _: OpenOptions) -> Result<File> {
+        if let Some(hook) = self.open_hook.take() { hook(self); }
         if self.fail.get() {
             return Err(Error::Missing);
         }
@@ -257,12 +263,10 @@ unsafe impl NativeServices for Backend {
         }
         self.path_metadata(path, follow)
     }
-    fn file_path(&self, _: &File, out: &mut [u8]) -> Result<usize> {
-        if out.len() < 5 {
-            return Err(Error::NameTooLong);
-        }
-        out[..5].copy_from_slice(b"/file");
-        Ok(5)
+    fn file_path(&self, file: &File, out: &mut [u8]) -> Result<usize> {
+        if out.len() < file.path.len() { return Err(Error::NameTooLong); }
+        out[..file.path.len()].copy_from_slice(&file.path);
+        Ok(file.path.len())
     }
     fn is_terminal(&self, file: &File) -> Result<bool> {
         Ok(file.kind == FileKind::Diagnostic)

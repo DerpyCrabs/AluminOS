@@ -99,6 +99,33 @@ fn setup() -> (&'static Backend, &'static Runtime<Backend, 16, 16, 8>) {
 fn nested() {
     unsafe { aluminos_libc_v1_LibcLog(c"reentry".as_ptr()) };
 }
+fn opening_with_reserved_slot(b: &Backend) {
+    assert_eq!(b.depth.get(), 0);
+    nested();
+    unsafe {
+        assert_eq!(aluminos_libc_v1_Close(3), 9);
+        assert_eq!(aluminos_libc_v1_Dup2(0, 0, 3), 16);
+        for expected in 4..16 {
+            let mut fd = -1;
+            assert_eq!(aluminos_libc_v1_Open(c"nested".as_ptr(), 0, 0, &mut fd), 0);
+            assert_eq!(fd, expected);
+        }
+        let before = b.opens.get(); let mut untouched = -17;
+        assert_eq!(aluminos_libc_v1_Open(c"must-not-create".as_ptr(), 0o100 | 0o1000 | 2, 0o600, &mut untouched), 24);
+        assert_eq!(untouched, -17); assert_eq!(b.opens.get(), before);
+    }
+}
+fn replacing_openat_directory(b: &Backend) {
+    assert_eq!(b.depth.get(), 0);
+    let drops = b.files.get();
+    unsafe {
+        assert_eq!(aluminos_libc_v1_Close(3), 0);
+        assert_eq!(b.files.get(), drops); // openat still owns the original directory.
+        let mut fd = -1;
+        assert_eq!(aluminos_libc_v1_Open(c"replacement".as_ptr(), 0, 0, &mut fd), 0);
+        assert_eq!(fd, 3);
+    }
+}
 fn parked() {
     // This will fail with EBUSY because wait pins its tracked backing allocation.
     assert_eq!(
@@ -154,6 +181,26 @@ fn c_boundary_semantics() {
         );
         b.reenter_read.set(false);
         assert_eq!(written, 2);
+        let mut staged = -1;
+        b.open_hook.set(Some(opening_with_reserved_slot));
+        assert_eq!(aluminos_libc_v1_Open(c"reserved".as_ptr(), 2, 0, &mut staged), 0);
+        assert_eq!(staged, 3); assert_eq!(aluminos_libc_v1_Close(staged), 0);
+        for fd in 4..16 { assert_eq!(aluminos_libc_v1_Close(fd), 0); }
+        b.fail.set(true); staged = -17;
+        assert_eq!(aluminos_libc_v1_Open(c"fails".as_ptr(), 2, 0, &mut staged), 2);
+        assert_eq!(staged, -17); b.fail.set(false);
+        assert_eq!(aluminos_libc_v1_Open(c"/dir".as_ptr(), 0, 0, &mut staged), 0);
+        assert_eq!(staged, 3); // failed open relinquished its reservation.
+        b.relative_open_hook.set(Some(replacing_openat_directory));
+        let drops = b.files.get();
+        assert_eq!(r.openat(3, c"child".as_ptr(), 0, 0, &mut staged), 0);
+        assert_eq!(staged, 4); assert_eq!(b.files.get(), drops + 1);
+        let mut child_path = ptr::null_mut();
+        assert_eq!(aluminos_libc_v1_FdToPath(staged, &mut child_path), 0);
+        assert_eq!(CStr::from_ptr(child_path).to_bytes(), b"/dir/child");
+        free(child_path.cast());
+        assert_eq!(aluminos_libc_v1_Close(3), 0);
+        assert_eq!(aluminos_libc_v1_Close(4), 0);
         let mut fd = -7;
         assert_eq!(aluminos_libc_v1_Open(c"file".as_ptr(), 2, 0, &mut fd), 0);
         assert_eq!(fd, 3);
@@ -192,9 +239,10 @@ fn c_boundary_semantics() {
         assert_eq!(aluminos_libc_v1_Seek(10, 0, 99, &mut pos), 22);
         assert_eq!(pos, 2);
         let mut path = ptr::null_mut();
+        let allocations_before = ALLOCATIONS.load(Ordering::Relaxed);
         assert_eq!(aluminos_libc_v1_FdToPath(fd, &mut path), 0);
         assert_eq!(CStr::from_ptr(path).to_bytes(), b"/file");
-        assert_eq!(ALLOCATIONS.load(Ordering::Relaxed), 1);
+        assert_eq!(ALLOCATIONS.load(Ordering::Relaxed), allocations_before + 1);
         free(path.cast());
         let mut stat = abi::Stat {
             inode: 999,

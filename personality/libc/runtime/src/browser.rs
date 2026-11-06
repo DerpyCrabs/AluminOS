@@ -115,35 +115,33 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         result
     }
     fn open_file(&self, fd: i32, path: &[u8], flags: i32, mode: u32) -> Result<i32> {
-        if path.is_empty() {
-            return Err(Error::Missing);
-        }
-        self.state(|s| {
+        if path.is_empty() { return Err(Error::Missing) }
+        let mut scratch = [0; PATH_MAX];
+        let (options, directory, length, reservation) = self.state(|s| -> Result<_> {
             let options = abi::open(flags, mode & !s.umask)?;
-            s.fds.next_fd(0)?; // No create/truncate before personality capacity check.
-            let file = if path[0] == b'/' {
-                self.backend.open(path, options.native)?
-            } else if fd == -100 {
-                if let Some(cwd) = &s.cwd {
-                    self.backend.relative_open(cwd, path, options.native)?
-                } else {
-                    let mut scratch = [0; PATH_MAX];
-                    self.backend.open(
-                        absolute(&s.cwd_path[..s.cwd_len], path, &mut scratch)?,
-                        options.native,
-                    )?
-                }
+            let (directory, length) = if path[0] == b'/' {
+                (None, 0)
+            } else if fd != -100 {
+                (Some(s.fds.pin(fd)?), 0)
+            } else if let Some(cwd) = &s.cwd {
+                (Some(Arc::clone(cwd)), 0)
             } else {
-                self.backend
-                    .relative_open(s.fds.file(fd)?, path, options.native)?
+                (None, absolute(&s.cwd_path[..s.cwd_len], path, &mut scratch)?.len())
             };
-            s.fds.insert(
-                file,
-                options.native.access,
-                options.append,
-                options.close_on_exec,
-            )
-        })
+            let reservation = s.fds.reserve_open()?;
+            Ok((options, directory, length, reservation))
+        })?;
+        // The directory identity and output capacity survive scheduling, close,
+        // dup2 and concurrent opens. No native call borrows the table.
+        let result = if let Some(directory) = &directory {
+            self.backend.relative_open(directory, path, options.native)
+        } else {
+            self.backend.open(if length == 0 { path } else { &scratch[..length] }, options.native)
+        };
+        { let _mask = self.backend.mask(); drop(directory); }
+        // Publication or rollback is one bounded transaction. Even a failed
+        // native open relinquishes its reservation before returning to libc.
+        self.state(|s| s.fds.finish_open(reservation, result, options.native.access, options.append, options.close_on_exec))
     }
     pub unsafe fn openat(
         &self,

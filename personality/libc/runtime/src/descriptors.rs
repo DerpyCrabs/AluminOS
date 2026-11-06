@@ -24,12 +24,14 @@ pub enum SeekFrom {
 }
 pub struct Descriptors<F, const N: usize, D = ()> {
     fds: [Option<Descriptor>; N],
+    reserved: [bool; N],
     descriptions: [Option<Description<F, D>>; N],
 }
 impl<F, const N: usize, D> Default for Descriptors<F, N, D> {
     fn default() -> Self {
         Self {
             fds: [None; N],
+            reserved: [false; N],
             descriptions: core::array::from_fn(|_| None),
         }
     }
@@ -39,7 +41,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
     /// On failure the transferred capability is dropped, never published.
     pub fn adopt(&mut self, fd: i32, file: F, access: Access) -> Result<()> {
         let target = Self::index(fd)?;
-        if self.fds[target].is_some() {
+        if self.fds[target].is_some() || self.reserved[target] {
             return Err(Error::Busy);
         }
         let index = self
@@ -89,6 +91,25 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         }
         Ok(fd)
     }
+    // A reserved number is invisible to descriptor operations but unavailable
+    // to allocation and dup2. Each live description owns at least one fd, so
+    // reserving an fd also guarantees room for its eventual description.
+    pub(crate) fn reserve_open(&mut self) -> Result<i32> {
+        let fd = self.next_fd(0)?;
+        self.reserved[fd as usize] = true;
+        Ok(fd)
+    }
+    pub(crate) fn finish_open(&mut self, fd: i32, result: Result<F>, access: Access, append: bool, cloexec: bool) -> Result<i32> {
+        let index = Self::index(fd)?;
+        if !self.reserved[index] { return Err(Error::Invalid) }
+        self.reserved[index] = false;
+        let file = result?;
+        self.adopt(fd, file, access)?;
+        let description = self.descriptor(fd)?.description;
+        self.descriptions[description].as_mut().ok_or(Error::BadHandle)?.append = append;
+        self.fds[index].as_mut().ok_or(Error::BadHandle)?.close_on_exec = cloexec;
+        Ok(fd)
+    }
     pub fn next_fd(&self, minimum: i32) -> Result<i32> {
         if minimum < 0 || minimum as usize >= N {
             return Err(Error::Invalid);
@@ -97,7 +118,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
             .iter()
             .enumerate()
             .skip(minimum as usize)
-            .find(|(_, d)| d.is_none())
+            .find(|(i, d)| d.is_none() && !self.reserved[*i])
             .map(|(i, _)| i32::try_from(i).map_err(|_| Error::Overflow))
             .unwrap_or(Err(Error::HandleLimit))
     }
@@ -175,12 +196,8 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
             return Err(Error::Invalid);
         }
         // Reserve capacity before potentially creating/truncating a native file.
-        let fd = self
-            .fds
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::HandleLimit)?;
-        let result = i32::try_from(fd).map_err(|_| Error::Overflow)?;
+        let result = self.next_fd(0)?;
+        let fd = result as usize;
         let index = self
             .descriptions
             .iter()
@@ -214,6 +231,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
     pub fn dup2(&mut self, old: i32, new: i32, close_on_exec: bool) -> Result<()> {
         let source = self.descriptor(old)?;
         let target = Self::index(new)?;
+        if self.reserved[target] { return Err(Error::Busy) }
         if old == new {
             return if close_on_exec {
                 Err(Error::Invalid)
