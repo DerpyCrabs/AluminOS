@@ -82,8 +82,8 @@ int aluminos_jbd2_revoke_read(const void *bytes,size_t length,u32 features,u32 s
 /* Result triples: destination block, flags, checksum. A complete bounded list
  * is validated before any result is published. This is not replay permission:
  * the transaction commit and revoke passes still determine which blocks apply. */
-int aluminos_jbd2_descriptor_read(const void *bytes,size_t length,u32 features,u32 seed,u32 sequence,const unsigned char *uuid,uint64_t volume,uint64_t *triples,size_t capacity,size_t *count) {
-    if(!uuid||!volume||!count||(!triples&&capacity))return -EINVAL;
+static int descriptor_walk(const void *bytes,size_t length,u32 features,u32 seed,u32 sequence,const unsigned char *uuid,uint64_t volume,uint64_t *triples,size_t capacity,size_t *count) {
+    if(!uuid||!volume||!count)return -EINVAL;
     int error=aluminos_jbd2_record_verify(bytes,length,features,seed,1,sequence);
     if(error)return error;
     union {uint64_t align;unsigned char bytes[4096];} copy;
@@ -116,7 +116,7 @@ int aluminos_jbd2_descriptor_read(const void *bytes,size_t length,u32 features,u
                 offset+=16;
             } else if(n==0)return -EINVAL;
             if(n>=capacity)return -28;
-            if(pass){triples[n*3]=block;triples[n*3+1]=flags;triples[n*3+2]=checksum;}
+            if(pass&&triples){triples[n*3]=block;triples[n*3+1]=flags;triples[n*3+2]=checksum;}
             n++;
             if(flags&JBD2_FLAG_LAST_TAG){last=1;break;}
         }
@@ -128,4 +128,14 @@ int aluminos_jbd2_descriptor_read(const void *bytes,size_t length,u32 features,u
         }
     }
     *count=total;return 0;
+}
+
+int aluminos_jbd2_descriptor_read(const void *bytes,size_t length,u32 features,u32 seed,u32 sequence,const unsigned char *uuid,uint64_t volume,uint64_t *triples,size_t capacity,size_t *count) {
+    if(!triples&&capacity)return -EINVAL;
+    return descriptor_walk(bytes,length,features,seed,sequence,uuid,volume,triples,capacity,count);
+}
+int aluminos_jbd2_descriptor_validate(const void *bytes,u32 features,u32 seed,const unsigned char *uuid,uint64_t volume) {
+    journal_header_t header;__builtin_memcpy(&header,bytes,sizeof(header));
+    size_t count;
+    return descriptor_walk(bytes,4096,features,seed,be32_to_cpu(header.h_sequence),uuid,volume,NULL,408,&count);
 }

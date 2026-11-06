@@ -35,6 +35,9 @@ def prepare(source,work):
     scan+=partial+'\n'
     start=recovery.index('static int scan_revoke_records(journal_t *journal,');end=recovery.index('\n}\n',start)+3
     scan+=recovery[start:end]+'\n'
+    start=recovery.index('static __always_inline int jbd2_do_replay(');end=recovery.index('\n}\n',start)+3
+    replay=recovery[start:end].replace('static __always_inline int','static int').replace('jread(&obh,','jread_payload(&obh,')
+    scan+=replay+'\n'
     start=recovery.index('static int do_one_pass(journal_t *journal,',recovery.index('static __always_inline int jbd2_do_replay'))
     end=recovery.index('\n}\n',start)+3
     scan+=recovery[start:end]+'\n'
