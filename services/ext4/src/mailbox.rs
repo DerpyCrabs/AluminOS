@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Fixed storage for transfers across a runtime-provided mailbox lock.
 //! Take a Submission under the lock, release it, then call Worker::accept/poll.
 //! Publish replies under the lock; wake/park clients only after releasing it.

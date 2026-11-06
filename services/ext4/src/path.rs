@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Canonical input paths with shared asynchronous symlink resolution.
 //! Directory and symlink targets are resolved without synchronous I/O loops.
 extern crate alloc;

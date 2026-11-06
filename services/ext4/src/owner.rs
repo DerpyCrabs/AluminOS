@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Task-owned filesystem request dispatcher. Admission and completion transfer
 //! owned values; only poll touches the session/device. No locks or waits here.
 //! A runtime can keep its mailbox lock separate and park clients outside it.

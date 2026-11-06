@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Single device owner and bounded open-inode table. No lock or I/O wait.
 //! Canonical path lookup and explicitly enabled synchronous durable mutations.
 extern crate alloc;

@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Bounded asynchronous symlink resolution under one volume owner.
 extern crate alloc;
 use alloc::vec::Vec;

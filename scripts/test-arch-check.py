@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Policy regression tests: isolated fixtures, no builds or QEMU required."""
+import json
+import shutil
+import tomllib
 import pathlib
 import subprocess
 import sys
@@ -193,6 +196,51 @@ allow = []
         self.put('HACKS.md', 'not a machine readable ledger')
         self.rejects('policy configuration')
 
+
+
+class Ext4PolicyTests(unittest.TestCase):
+    """Real port/config subset, independent of unrelated repository violations."""
+    put = PolicyTests.put
+    run_check = PolicyTests.run_check
+    rejects = PolicyTests.rejects
+
+    def setUp(self):
+        PolicyTests.setUp(self)
+        repository = CHECK.parent.parent
+        policy = tomllib.loads((repository / 'arch/layers.toml').read_text())
+        paths = ('services/ext4', 'drivers/block')
+        for path in paths:
+            shutil.copytree(repository / path, self.root / path)
+        layers = [layer for layer in policy['layer'] if layer['path'] in (*paths, 'kernel')]
+        self.put('arch/layers.toml', 'version=1\ncurrent_milestone="M0"\nhost_paths=[]\n' +
+                 ''.join('[[layer]]\npath=' + json.dumps(layer['path']) + '\nallow=' + json.dumps(layer['allow']) + '\n' for layer in layers))
+        budget = tomllib.loads((repository / 'unsafe_budget.toml').read_text())['budget']
+        self.put('unsafe_budget.toml', 'version=1\n[budget]\n"kernel/src/lib.rs"=0\n' +
+                 ''.join(json.dumps(path) + '=' + str(limit) + '\n' for path, limit in budget.items()
+                         if any(path.startswith(prefix + '/') for prefix in paths)))
+        self.put('kernel/Cargo.toml', '[package]\nname="kernel"\nversion="0.1.0"\n[dependencies]\nport={path="../services/ext4"}\n')
+
+    def test_ext4_real_sources_have_registered_boundaries(self):
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_ext4_cannot_depend_on_kernel_or_personality(self):
+        path = self.root / 'services/ext4/Cargo.toml'
+        original = path.read_text()
+        for dependency in ('kernel', 'personality/libc/runtime'):
+            with self.subTest(dependency=dependency):
+                path.write_text(original + '\nforbidden={path="../../' + dependency + '"}\n')
+                self.rejects('services/ext4/Cargo.toml: forbidden layer dependency ' + dependency)
+
+    def test_ext4_control_plane_cannot_gain_raw_pointer_operations(self):
+        path = self.root / 'services/ext4/src/mailbox.rs'
+        path.write_text(path.read_text() + '\nunsafe fn bypass() {}\n')
+        self.rejects('services/ext4/src/mailbox.rs: unsafe budget exceeded')
+
+    def test_ext4_port_does_not_bypass_architecture_rules(self):
+        path = self.root / 'services/ext4/src/inode.rs'
+        path.write_text(path.read_text() + '\n#[cfg(target_arch="aarch64")] fn bypass() {}\n')
+        self.rejects('services/ext4/src/inode.rs: architecture dispatch')
 
 if __name__ == '__main__':
     unittest.main()
