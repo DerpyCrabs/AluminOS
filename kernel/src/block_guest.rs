@@ -72,6 +72,22 @@ fn run_normal(mut d: Driver<Backend>, out: &mut impl Write) -> Result<(), &'stat
         _ => return Err("range identity"),
     }
     writeln!(out, "AluminOS: BLOCK range sectors=8 bytes=4096 verified=true").map_err(|_| "console")?;
+    let depth = d.queue_depth();
+    for sector in 0..depth { d.try_read(sector as u64, 1).map_err(|_| "queue submit")?; }
+    if d.try_read(depth as u64, 1) != Err(Error::Busy) { return Err("queue bound"); }
+    let mut seen = 0u64;
+    for _ in 0..depth {
+        match d.wait_completion(100_000).map_err(|_| "queue completion")? {
+            Completion::Read { sector, data } if sector < depth as u64 && data.len() == 512 => {
+                if seen & (1 << sector) != 0 || data.iter().enumerate().any(|(i,&b)| b != initial(sector,i)) {
+                    return Err("queue identity or content");
+                }
+                seen |= 1 << sector;
+            }
+            _ => return Err("queue identity"),
+        }
+    }
+    writeln!(out, "AluminOS: BLOCK queued depth={depth} identity=verified").map_err(|_| "console")?;
     if d.try_read(geometry.sectors, 1) != Err(Error::Bounds)
         || d.try_read(u64::MAX, 1) != Err(Error::Bounds)
     {
@@ -96,7 +112,7 @@ fn run_normal(mut d: Driver<Backend>, out: &mut impl Write) -> Result<(), &'stat
     } else {
         d.try_write(17, &input).map_err(|_| "write submit")?;
         input.fill(0xcc);
-        if d.try_write(18, &input) != Err(Error::Busy) {
+        if d.try_write(17, &input) != Err(Error::Busy) {
             return Err("pending write overwritten");
         }
         if d.wait_completion(100_000).map_err(|_| "write completion")?

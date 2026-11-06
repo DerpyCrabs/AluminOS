@@ -106,37 +106,40 @@ fn complete(model: &Rc<RefCell<Model>>, state: &Rc<RefCell<State>>) {
     if available == m.queues[0].consumed {
         return;
     }
-    assert_eq!(read(bytes, 12, Width::U16), 1);
-    assert_eq!(read(bytes, 14, Width::U16), 1);
-    assert_eq!(read(bytes, 28, Width::U16), 2);
-    let op = read(bytes, layout.buffers, Width::U32) as u32;
-    assert_eq!(read(bytes, layout.buffers + 4, Width::U32), 0);
-    let sector = read(bytes, layout.buffers + 8, Width::U32)
-        | (read(bytes, layout.buffers + 12, Width::U32) << 32);
-    let head = layout.buffers;
+    let avail_slot = layout.available + 4 + usize::from(m.queues[0].consumed % layout.size) * 2;
+    let id = read(bytes, avail_slot, Width::U16) as usize;
+    let desc = id * 16;
+    assert_eq!(read(bytes, desc + 12, Width::U16), 1);
+    assert_eq!(read(bytes, desc + 14, Width::U16), (id + 1) as u64);
+    assert_eq!(read(bytes, desc + 28, Width::U16), 2);
+    let head = layout.buffers + id * layout.stride;
+    let op = read(bytes, head, Width::U32) as u32;
+    assert_eq!(read(bytes, head + 4, Width::U32), 0);
+    let sector = read(bytes, head + 8, Width::U32)
+        | (read(bytes, head + 12, Width::U32) << 32);
     let tail = head + layout.stride;
     let offset = sector as usize * 512;
     state.operations.push((op, sector));
     let (used, status_offset) = match op {
         0 => {
-            assert_eq!(read(bytes, 8, Width::U32), 16);
-            let len = read(bytes, 24, Width::U32) as usize - 1;
+            assert_eq!(read(bytes, desc + 8, Width::U32), 16);
+            let len = read(bytes, desc + 24, Width::U32) as usize - 1;
             assert_eq!(len % 512, 0);
             bytes[tail..tail + len].copy_from_slice(&state.disk[offset..offset + len]);
             ((len + 1) as u32, tail + len)
         }
         1 => {
-            let len = read(bytes, 8, Width::U32) as usize - 16;
+            let len = read(bytes, desc + 8, Width::U32) as usize - 16;
             assert_eq!(len % 512, 0);
-            assert_eq!(read(bytes, 24, Width::U32), 1);
+            assert_eq!(read(bytes, desc + 24, Width::U32), 1);
             state.disk[offset..offset + len].copy_from_slice(&bytes[head + 16..head + 16 + len]);
             (1, tail)
         }
         4 => {
             assert!(state.flush);
             assert_eq!(sector, 0);
-            assert_eq!(read(bytes, 8, Width::U32), 16);
-            assert_eq!(read(bytes, 24, Width::U32), 1);
+            assert_eq!(read(bytes, desc + 8, Width::U32), 16);
+            assert_eq!(read(bytes, desc + 24, Width::U32), 1);
             if state.status == 0 { state.stable = state.disk.clone(); }
             (1, tail)
         }
@@ -147,7 +150,7 @@ fn complete(model: &Rc<RefCell<Model>>, state: &Rc<RefCell<State>>) {
     }
     let index = m.queues[0].used;
     let slot = layout.used + 4 + usize::from(index % layout.size) * 8;
-    write(bytes, slot, Width::U32, u64::from(state.used_id));
+    write(bytes, slot, Width::U32, (id as u64) + u64::from(state.used_id));
     write(
         bytes,
         slot + 4,
@@ -155,7 +158,7 @@ fn complete(model: &Rc<RefCell<Model>>, state: &Rc<RefCell<State>>) {
         u64::from(state.used_len.unwrap_or(used)),
     );
     m.queues[0].used = index.wrapping_add(1);
-    m.queues[0].consumed = available;
+    m.queues[0].consumed = m.queues[0].consumed.wrapping_add(1);
     write(
         bytes,
         layout.used + 2,
@@ -205,7 +208,7 @@ fn bounds_read_only_and_busy_do_not_mutate_requests() {
     s.borrow_mut().hold = true;
     d.try_read(7, 1).unwrap();
     assert_eq!(d.poll().unwrap(), None);
-    assert_eq!(d.try_read(0, 1), Err(BlockError::Busy));
+    assert_eq!(d.try_read(7, 1), Err(BlockError::Busy));
     complete(&m, &s);
     assert!(matches!(
         d.poll().unwrap(),
@@ -263,8 +266,8 @@ fn deferred_write_copies_bytes_and_busy_preserves_dma_until_acquisition() {
     let mut data = [0x39; 512];
     d.try_write(6, &data).unwrap();
     data.fill(0x71);
-    assert_eq!(d.try_write(7, &data), Err(BlockError::Busy));
-    assert_eq!(d.try_read(0, 1), Err(BlockError::Busy));
+    assert_eq!(d.try_write(6, &data), Err(BlockError::Busy));
+    assert_eq!(d.try_read(6, 1), Err(BlockError::Busy));
     assert_eq!(d.wait_completion(0), Err(BlockError::Bounds));
     assert_eq!(s.borrow().disk, before);
     assert_eq!(d.poll().unwrap(), None);
@@ -421,4 +424,52 @@ fn maximum_range_and_short_range_completion() {
         if short { assert_eq!(result,Err(BlockError::Device)); }
         else { assert!(matches!(result,Ok(Completion::Read{data,..}) if data.len()==65536 && data[65535]==0x59)); }
     }
+}
+
+#[test]
+fn queue_backpressure_reverse_completion_and_flush_fence() {
+    let (b, m, s) = setup();
+    s.borrow_mut().hold = true;
+    let mut d = Driver::initialize(b,8).unwrap();
+    assert_eq!(d.queue_depth(),4);
+    for sector in 0..4 { d.try_write(sector,&[sector as u8 + 70;512]).unwrap(); }
+    assert_eq!(d.try_write(4,&[1;512]),Err(BlockError::Busy));
+    assert_eq!(d.try_flush(),Err(BlockError::Busy));
+    // Model a device that fetches all available heads, then executes in reverse.
+    {
+        let model = m.borrow();
+        let (l, storage) = &model.regions[0];
+        let mut storage = storage.borrow_mut();
+        for i in 0..4 { write(&mut storage.bytes,l.available+4+i*2,Width::U16,((3-i)*2) as u64); }
+    }
+    for sector in (0..4).rev() {
+        complete(&m,&s);
+        assert_eq!(d.try_flush(),Err(BlockError::Busy));
+        assert_eq!(d.poll().unwrap(),Some(Completion::Write {sector,sectors:1}));
+    }
+    d.try_flush().unwrap();
+    assert_eq!(d.try_read(7,1),Err(BlockError::Busy));
+    complete(&m,&s);
+    assert_eq!(d.poll().unwrap(),Some(Completion::Flush));
+    for sector in 0..4 { assert_eq!(&s.borrow().stable[sector*512..(sector+1)*512],&[sector as u8+70;512]); }
+    // Reuse descriptors repeatedly, including ring-slot wrap, with independent buffers.
+    for _ in 0..12 {
+        for sector in 0..4 { d.try_read(sector,1).unwrap(); }
+        for sector in 0..4 {
+            complete(&m,&s);
+            assert_eq!(d.poll().unwrap(),Some(Completion::Read {sector,data:vec![sector as u8+70;512]}));
+        }
+    }
+}
+#[test]
+fn overlapping_ranges_remain_busy_until_completion_is_acquired() {
+    let (b, _, _) = setup();
+    let mut d = Driver::initialize(b,8).unwrap();
+    d.try_read(2,3).unwrap();
+    for (sector,count) in [(1,2),(2,1),(4,2),(0,8)] {
+        assert_eq!(d.try_read(sector,count),Err(BlockError::Busy));
+    }
+    d.try_read(5,1).unwrap();
+    d.wait_completion(8).unwrap();
+    d.try_write(2,&[1;512]).unwrap();
 }

@@ -33,12 +33,14 @@ pub enum Completion {
         sectors: u32,
     },
 }
-/// Exactly one outstanding request. Successful writes COPY the caller's bytes;
+/// Bounded queue of nonoverlapping ranges; completions may arrive out of order.
+/// A range remains busy until its completion is acquired. Successful writes COPY the caller's bytes;
 /// reads return owned CPU bytes only after DMA completion/status acquisition.
 /// Busy/bounds/read-only errors do not mutate the pending request or device.
 /// Completion alone makes no general power-loss durability guarantee.
 pub trait BlockDevice {
     fn geometry(&self) -> Geometry;
+    fn queue_depth(&self) -> usize;
     fn max_transfer_sectors(&self) -> u32;
     /// Nonempty range, validated without overflow before device publication.
     fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error>;

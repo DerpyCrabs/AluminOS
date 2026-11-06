@@ -24,14 +24,18 @@ This document records implemented scope, not whole-device conformance.
 
 ## Block I/O
 
-Sections 4.1 and 5.2: modern PCI1042, queue0, VERSION_1 and offered RO only.
-Capacity is generation-stable and measured in512-byte sectors. One IN/OUT request
+Sections 4.1 and 5.2: modern PCI1042, queue0, VERSION_1 and offered RO/FLUSH.
+Capacity is generation-stable and measured in512-byte sectors. Up to four
+nonoverlapping requests of at most128 sectors share queue0. Each IN/OUT request
 uses a readable header/data descriptor followed by writable data/status; writes
 copy caller bytes. The driver requires the head identity, exact used length and
 OK status before returning owned data. Publication/acquisition uses the shared
 queue barriers. Bounds and RO reject before submission. Faults retain DMA.
 
-Flush, discard, multiqueue and durability are unimplemented. Native contract and
+FLUSH uses type4, a zero sector field, header-only readable descriptor and one
+writable status byte. It is submitted only after all earlier completions have
+been acquired and excludes later I/O until completion. Discard, multiqueue and
+filesystem-level crash recovery are unimplemented. Native contract and
 actual qualification: [block SPEC](../block/SPEC.md), [verification](../block/VERIFICATION.md).
 
 ## GPU control path (in progress)
