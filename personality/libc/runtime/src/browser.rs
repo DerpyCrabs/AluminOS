@@ -33,6 +33,12 @@ fn directory_options() -> OpenOptions {
     }
 }
 impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<B, F, M, T> {
+    pub(crate) fn file_io<R>(&self, fd: i32, operation: impl FnOnce(&crate::descriptors::PinnedIo<B::OwnedFile, B::Directory>) -> Result<R>) -> Result<R> {
+        let pinned = self.state(|s| s.fds.prepare_io(fd))?;
+        let result = operation(&pinned);
+        { let _mask = self.backend.mask(); drop(pinned); }
+        result
+    }
     /// Once, before initialize. Caller attests this image's actual resource path,
     /// node name, tick units and boot physical memory count. No default executable.
     pub fn configure_browser(&self, config: BrowserConfig) -> Result<()> {
@@ -162,7 +168,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             valid(out, 1)?;
             let path = unsafe { string(path, PATH_MAX) }?;
             let fd = self.open_file(-100, path, abi::O_DIRECTORY | abi::O_CLOEXEC, 0)?;
-            if let Err(e) = self.state(|s| s.fds.prepare_directory(self.backend, fd)) {
+            if let Err(e) = self.file_io(fd, |file| file.prepare_directory(self.backend)) {
                 self.state(|s| s.fds.close(fd)).ok();
                 return Err(e);
             }
@@ -181,7 +187,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         code((|| {
             valid(out, 1)?;
             let bytes = unsafe { output(buffer, capacity) }?;
-            let n = self.state(|s| s.fds.read_entries(self.backend, fd, bytes))?;
+            let n = self.file_io(fd, |file| file.read_entries(self.backend, bytes))?;
             unsafe { out.write(n) };
             Ok(())
         })())

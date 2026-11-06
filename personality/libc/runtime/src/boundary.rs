@@ -126,7 +126,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         code((|| {
             valid(out, 1)?;
             let buffer = unsafe { output(buffer, count) }?;
-            let n = self.state(|s| s.fds.read(self.backend, fd, buffer))?;
+            let n = self.file_io(fd, |file| file.read(self.backend, buffer))?;
             unsafe { out.write(n as isize) };
             Ok(())
         })())
@@ -142,7 +142,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         code((|| {
             valid(out, 1)?;
             let buffer = unsafe { input(buffer, count) }?;
-            let n = self.state(|s| s.fds.write(self.backend, fd, buffer))?;
+            let n = self.file_io(fd, |file| file.write(self.backend, buffer))?;
             unsafe { out.write(n as isize) };
             Ok(())
         })())
@@ -157,7 +157,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
                 2 => SeekFrom::End,
                 _ => return Err(Error::Invalid),
             };
-            let n = self.state(|s| s.fds.seek(self.backend, fd, offset, origin))?;
+            let n = self.file_io(fd, |file| file.seek(self.backend, offset, origin))?;
             unsafe { out.write(n as i64) };
             Ok(())
         })())

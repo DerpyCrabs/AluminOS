@@ -147,10 +147,12 @@ fn c_boundary_semantics() {
         assert_eq!(aluminos_libc_v1_FutexTid(), 23);
         assert_eq!(aluminos_libc_v1_Isatty(1), 0);
         let mut written = -9;
+        b.reenter_read.set(true);
         assert_eq!(
             aluminos_libc_v1_Write(1, c"ok".as_ptr().cast(), 2, &mut written),
             0
         );
+        b.reenter_read.set(false);
         assert_eq!(written, 2);
         let mut fd = -7;
         assert_eq!(aluminos_libc_v1_Open(c"file".as_ptr(), 2, 0, &mut fd), 0);
@@ -164,14 +166,18 @@ fn c_boundary_semantics() {
         assert_eq!(aluminos_libc_v1_Dup2(fd, 0, 10), 0);
         let mut buf = [0u8; 2];
         let mut read = -9;
+        b.reenter_read.set(true);
         assert_eq!(
             aluminos_libc_v1_Read(fd, buf.as_mut_ptr().cast(), 2, &mut read),
             0
         );
+        b.reenter_read.set(false);
         assert_eq!(read, 2);
+        b.reenter_metadata.set(true);
         let mut pos = -9;
         assert_eq!(aluminos_libc_v1_Seek(10, 0, 1, &mut pos), 0);
         assert_eq!(pos, 2);
+        b.reenter_metadata.set(false);
         // The native read callback reenters the exported runtime. Pread must
         // have released table admission and its IRQ mask before this point.
         b.reenter_read.set(true);
@@ -221,6 +227,12 @@ fn c_boundary_semantics() {
         );
         let mut dir = -1;
         assert_eq!(aluminos_libc_v1_Open(c"/dir".as_ptr(), 0, 0, &mut dir), 0);
+        b.reenter_metadata.set(true);
+        let mut entries = [0u8; 64]; let mut entry_bytes = usize::MAX;
+        assert_eq!(r.read_entries(dir, entries.as_mut_ptr().cast(), entries.len(), &mut entry_bytes), 0);
+        assert_eq!(entry_bytes, 0);
+        assert_eq!(aluminos_libc_v1_Seek(dir, 0, 0, &mut pos), 0);
+        b.reenter_metadata.set(false);
         assert_eq!(
             aluminos_libc_v1_Stat(3, dir, c"child".as_ptr(), 0, &mut stat),
             0
@@ -385,13 +397,6 @@ fn fatal_child() {
                 b.context.set(false);
                 aluminos_libc_v1_GetPid();
             }
-            "reentry" => {
-                b.hook.set(Some(nested));
-                b.reenter_read.set(true);
-                let mut byte = 0u8;
-                let mut count = 0;
-                aluminos_libc_v1_Read(0, (&mut byte as *mut u8).cast(), 1, &mut count);
-            }
             "panic" => {
                 b.panic_log.set(true);
                 aluminos_libc_v1_LibcLog(c"panic".as_ptr());
@@ -409,7 +414,6 @@ fn fatal_and_unwind_never_cross_c() {
         ("before", Some(85)),
         ("context", Some(86)),
         ("fatal", Some(86)),
-        ("reentry", Some(86)),
         ("exit", Some(87)),
         ("panic", None),
     ] {

@@ -34,14 +34,16 @@ impl Drop for Pages {
         }
     }
 }
+pub struct DropCount(std::sync::atomic::AtomicUsize);
+impl DropCount { pub fn get(&self) -> usize { self.0.load(std::sync::atomic::Ordering::SeqCst) } }
 pub struct File {
     kind: FileKind,
     path: Vec<u8>,
-    dropped: Rc<Cell<usize>>,
+    dropped: std::sync::Arc<DropCount>,
 }
 impl Drop for File {
     fn drop(&mut self) {
-        self.dropped.set(self.dropped.get() + 1);
+        self.dropped.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 pub struct Backend {
@@ -60,7 +62,10 @@ pub struct Backend {
     pub reenter_metadata: Cell<bool>,
     pub messages: RefCell<Vec<Vec<u8>>>,
     pub pages: Rc<Cell<usize>>,
-    pub files: Rc<Cell<usize>>,
+    pub files: std::sync::Arc<DropCount>,
+    pub io_hook: RefCell<Option<Box<dyn Fn()>>>,
+    pub park_pair: Option<std::sync::Arc<(std::sync::Mutex<()>, std::sync::Condvar)>>,
+    pub park_entered: Option<std::sync::mpsc::SyncSender<()>>,
     pub opens: Cell<usize>,
     pub data: RefCell<Vec<u8>>,
     pub fail: Cell<bool>,
@@ -85,7 +90,8 @@ impl Backend {
             reenter_metadata: Cell::new(false),
             messages: RefCell::new(Vec::new()),
             pages: Rc::new(Cell::new(0)),
-            files: Rc::new(Cell::new(0)),
+            files: std::sync::Arc::new(DropCount(std::sync::atomic::AtomicUsize::new(0))),
+            io_hook: RefCell::new(None), park_pair: None, park_entered: None,
             opens: Cell::new(0),
             data: RefCell::new(b"abcdef".to_vec()),
             fail: Cell::new(false),
@@ -130,6 +136,7 @@ unsafe impl NativeServices for Backend {
         self.open(&full, options)
     }
     fn snapshot_directory(&self, dir: &File) -> Result<()> {
+        if self.reenter_metadata.get() { if let Some(hook) = self.hook.get() { hook(); } }
         if dir.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
@@ -176,6 +183,7 @@ unsafe impl NativeServices for Backend {
         })
     }
     fn read_at(&self, _: &File, offset: u64, out: &mut [u8]) -> Result<usize> {
+        if let Some(hook) = self.io_hook.borrow_mut().take() { hook(); }
         if self.reenter_read.get() {
             if let Some(hook) = self.hook.get() {
                 hook();
@@ -193,6 +201,7 @@ unsafe impl NativeServices for Backend {
         Ok(count)
     }
     fn write(&self, _: &File, position: WritePosition, input: &[u8]) -> Result<WriteResult> {
+        if self.reenter_read.get() { if let Some(hook) = self.hook.get() { hook(); } }
         if self.fail.get() {
             return Err(Error::ReadOnly);
         }
@@ -294,9 +303,15 @@ unsafe impl NativeServices for Backend {
     }
     fn compare_park(&self, word: &AtomicI32, expected: i32, _: Option<Duration>) -> Result<()> {
         assert_eq!(self.depth.get(), 0);
-        if let Some(hook) = self.hook.get() {
-            hook();
+        if let Some(pair) = &self.park_pair {
+            let lock = pair.0.lock().unwrap();
+            if let Some(entered) = &self.park_entered { entered.send(()).unwrap(); }
+            let (_guard, timeout) = pair.1.wait_timeout_while(lock, std::time::Duration::from_secs(5), |_| word.load(std::sync::atomic::Ordering::Acquire) == expected).unwrap();
+            assert!(!timeout.timed_out(), "cursor waiter was not awakened");
+            self.waits.set(self.waits.get()+1);
+            return Ok(());
         }
+        if let Some(hook) = self.hook.get() { hook(); }
         if word.load(std::sync::atomic::Ordering::Acquire) != expected {
             return Err(Error::CompareMismatch);
         }
@@ -304,6 +319,7 @@ unsafe impl NativeServices for Backend {
         Err(Error::TimedOut)
     }
     fn wake(&self, _: &AtomicI32, _: Wake) -> Result<()> {
+        if let Some(pair) = &self.park_pair { let _lock = pair.0.lock().unwrap(); pair.1.notify_all(); return Ok(()) }
         Err(Error::Missing)
     }
     fn yield_now(&self) {

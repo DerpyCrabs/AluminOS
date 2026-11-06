@@ -1,6 +1,8 @@
 //! POSIX descriptor ownership is confined here; backend files are owned objects.
 extern crate alloc;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicI32, Ordering};
+use spin::Mutex;
 use crate::native::*;
 #[derive(Clone, Copy)]
 struct Descriptor {
@@ -8,9 +10,8 @@ struct Descriptor {
     close_on_exec: bool,
 }
 struct Description<F, D> {
-    directory: Option<D>,
     file: Arc<F>,
-    cursor: u64,
+    position: Arc<SharedPosition<D>>,
     access: Access,
     append: bool,
     references: usize,
@@ -47,9 +48,8 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
             .position(Option::is_none)
             .ok_or(Error::HandleLimit)?;
         self.descriptions[index] = Some(Description {
-            directory: None,
             file: Arc::new(file),
-            cursor: 0,
+            position: Arc::new(SharedPosition::new()),
             access,
             append: false,
             references: 1,
@@ -188,9 +188,8 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
             .ok_or(Error::HandleLimit)?;
         let file = b.open(path, options)?;
         self.descriptions[index] = Some(Description {
-            directory: None,
             file: Arc::new(file),
-            cursor: 0,
+            position: Arc::new(SharedPosition::new()),
             access: options.access,
             append,
             references: 1,
@@ -246,16 +245,105 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         Ok(self.descriptor(fd)?.close_on_exec)
     }
     pub fn cursor(&self, fd: i32) -> Result<u64> {
-        Ok(self.description(fd)?.cursor)
+        self.description(fd)?.position.state.lock().as_ref().map(|s| s.cursor).ok_or(Error::Busy)
     }
-    pub fn read<B: NativeServices<OwnedFile = F>>(
-        &mut self,
+    pub fn prepare_io(&self, fd: i32) -> Result<PinnedIo<F, D>> {
+        let d = self.description(fd)?;
+        Ok(PinnedIo { file: Arc::clone(&d.file), position: Arc::clone(&d.position), access: d.access, append: d.append })
+    }
+    pub fn read<B: NativeServices<OwnedFile = F>>(&mut self, b: &B, fd: i32, output: &mut [u8]) -> Result<usize> {
+        self.prepare_io(fd)?.read(b, output)
+    }
+    pub fn write<B: NativeServices<OwnedFile = F>>(&mut self, b: &B, fd: i32, input: &[u8]) -> Result<usize> {
+        self.prepare_io(fd)?.write(b, input)
+    }
+    pub fn seek<B: NativeServices<OwnedFile = F, Directory = D>>(&mut self, b: &B, fd: i32, offset: i64, origin: SeekFrom) -> Result<u64>
+    where D: DirectorySnapshot { self.prepare_io(fd)?.seek(b, offset, origin) }
+    pub fn metadata<B: NativeServices<OwnedFile = F>>(&self, b: &B, fd: i32) -> Result<Metadata> {
+        b.metadata(&self.description(fd)?.file)
+    }
+    pub fn path<B: NativeServices<OwnedFile = F>>(
+        &self,
         b: &B,
         fd: i32,
         output: &mut [u8],
     ) -> Result<usize> {
-        let d = self.description_mut(fd)?;
-        if !d.access.readable() {
+        b.file_path(&self.description(fd)?.file, output)
+    }
+    pub fn is_terminal<B: NativeServices<OwnedFile = F>>(&self, b: &B, fd: i32) -> Result<bool> {
+        b.is_terminal(&self.description(fd)?.file)
+    }
+}
+
+impl<F, const N: usize, D: DirectorySnapshot> Descriptors<F, N, D> {
+    pub fn prepare_directory<B: NativeServices<OwnedFile = F, Directory = D>>(&mut self, b: &B, fd: i32) -> Result<()> {
+        self.prepare_io(fd)?.prepare_directory(b)
+    }
+    pub fn read_entries<B: NativeServices<OwnedFile = F, Directory = D>>(&mut self, b: &B, fd: i32, out: &mut [u8]) -> Result<usize> {
+        self.prepare_io(fd)?.read_entries(b, out)
+    }
+}
+
+/// Keep this owner alive across the native operation, then drop under the
+/// backend's resource-destruction mask. No descriptor-table lock is required.
+pub struct PinnedRead<F> { file: Arc<F>, offset: u64, length: usize }
+impl<F> PinnedRead<F> {
+    pub fn read<B: NativeServices<OwnedFile = F>>(&self, backend: &B, out: &mut [u8]) -> Result<usize> {
+        if out.len() != self.length { return Err(Error::Invalid) }
+        if backend.metadata(&self.file)?.kind != FileKind::Regular { return Err(Error::NotSeekable) }
+        let count = backend.read_at(&self.file, self.offset, out)?;
+        if count > out.len() { return Err(Error::Io) }
+        Ok(count)
+    }
+}
+
+// A cursor operation owns the state, not a lock guard, while calling the backend.
+// The gate spans dup aliases and remains alive after all descriptor numbers close.
+struct Position<D> { cursor: u64, directory: Option<D> }
+// gate: 0 = free, 1 = owned, 2 = owned with possible waiters. A contended
+// acquirer retains state 2 so release wakes remaining aliases as well.
+struct SharedPosition<D> { gate: AtomicI32, state: Mutex<Option<Position<D>>> }
+impl<D> SharedPosition<D> {
+    fn new() -> Self { Self { gate: AtomicI32::new(0), state: Mutex::new(Some(Position { cursor: 0, directory: None })) } }
+    fn acquire<'a, B: NativeServices>(&'a self, backend: &'a B) -> Result<PositionGuard<'a, B, D>> {
+        if self.gate.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            loop {
+                if self.gate.swap(2, Ordering::Acquire) == 0 { break }
+                match backend.compare_park(&self.gate, 2, None) {
+                    Ok(()) | Err(Error::CompareMismatch) => (),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let state = { let _mask = backend.mask(); self.state.lock().take() };
+        Ok(PositionGuard { shared: self, backend, state })
+    }
+}
+struct PositionGuard<'a, B: NativeServices, D> {
+    shared: &'a SharedPosition<D>, backend: &'a B, state: Option<Position<D>>,
+}
+impl<B: NativeServices, D> Drop for PositionGuard<'_, B, D> {
+    fn drop(&mut self) {
+        { let _mask = self.backend.mask(); *self.shared.state.lock() = self.state.take(); }
+        if self.shared.gate.swap(0, Ordering::Release) == 2 {
+            // A failed wake could strand an accepted operation indefinitely.
+            if self.backend.wake(&self.shared.gate, Wake::All).is_err() { self.backend.fatal() }
+        }
+    }
+}
+
+/// Pin before releasing table admission; execute and wait only outside it.
+/// As with PinnedRead, destroy the final owner under the backend resource mask.
+pub struct PinnedIo<F, D> { file: Arc<F>, position: Arc<SharedPosition<D>>, access: Access, append: bool }
+impl<F, D> PinnedIo<F, D> {
+    pub fn read<B: NativeServices<OwnedFile = F>>(
+        &self,
+        b: &B,
+        output: &mut [u8],
+    ) -> Result<usize> {
+        let mut guard = self.position.acquire(b)?;
+        let d = guard.state.as_mut().ok_or(Error::Io)?;
+        if !self.access.readable() {
             return Err(Error::BadHandle);
         }
         if output.len() > isize::MAX as usize
@@ -266,7 +354,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         {
             return Err(Error::Overflow);
         }
-        let count = b.read_at(&d.file, d.cursor, output)?;
+        let count = b.read_at(&self.file, d.cursor, output)?;
         if count > output.len() {
             return Err(Error::Io);
         }
@@ -274,21 +362,21 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         Ok(count)
     }
     pub fn write<B: NativeServices<OwnedFile = F>>(
-        &mut self,
+        &self,
         b: &B,
-        fd: i32,
         input: &[u8],
     ) -> Result<usize> {
-        let d = self.description_mut(fd)?;
-        if !d.access.writable() {
+        let mut guard = self.position.acquire(b)?;
+        let d = guard.state.as_mut().ok_or(Error::Io)?;
+        if !self.access.writable() {
             return Err(Error::BadHandle);
         }
         if input.len() > isize::MAX as usize || d.cursor.checked_add(input.len() as u64).is_none() {
             return Err(Error::Overflow);
         }
         let result = b.write(
-            &d.file,
-            if d.append {
+            &self.file,
+            if self.append {
                 WritePosition::Append
             } else {
                 WritePosition::At(d.cursor)
@@ -302,20 +390,20 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         Ok(result.bytes)
     }
     pub fn seek<B: NativeServices<OwnedFile = F, Directory = D>>(
-        &mut self,
+        &self,
         b: &B,
-        fd: i32,
         offset: i64,
         origin: SeekFrom,
     ) -> Result<u64>
     where
         D: DirectorySnapshot,
     {
-        let d = self.description_mut(fd)?;
-        let metadata = b.metadata(&d.file)?;
+        let mut guard = self.position.acquire(b)?;
+        let d = guard.state.as_mut().ok_or(Error::Io)?;
+        let metadata = b.metadata(&self.file)?;
         if metadata.kind == FileKind::Directory {
             if d.directory.is_none() {
-                d.directory = Some(b.snapshot_directory(&d.file)?);
+                d.directory = Some(b.snapshot_directory(&self.file)?);
             }
             let limit = d.directory.as_ref().ok_or(Error::Io)?.len() as u64;
             let base = match origin {
@@ -348,46 +436,31 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         d.cursor = next as u64;
         Ok(d.cursor)
     }
-    pub fn metadata<B: NativeServices<OwnedFile = F>>(&self, b: &B, fd: i32) -> Result<Metadata> {
-        b.metadata(&self.description(fd)?.file)
-    }
-    pub fn path<B: NativeServices<OwnedFile = F>>(
+}
+impl<F, D: DirectorySnapshot> PinnedIo<F, D> {
+    pub fn prepare_directory<B: NativeServices<OwnedFile = F, Directory = D>>(
         &self,
         b: &B,
-        fd: i32,
-        output: &mut [u8],
-    ) -> Result<usize> {
-        b.file_path(&self.description(fd)?.file, output)
-    }
-    pub fn is_terminal<B: NativeServices<OwnedFile = F>>(&self, b: &B, fd: i32) -> Result<bool> {
-        b.is_terminal(&self.description(fd)?.file)
-    }
-}
-
-impl<F, const N: usize, D: DirectorySnapshot> Descriptors<F, N, D> {
-    pub fn prepare_directory<B: NativeServices<OwnedFile = F, Directory = D>>(
-        &mut self,
-        b: &B,
-        fd: i32,
     ) -> Result<()> {
-        let d = self.description_mut(fd)?;
+        let mut guard = self.position.acquire(b)?;
+        let d = guard.state.as_mut().ok_or(Error::Io)?;
         if d.directory.is_none() {
-            d.directory = Some(b.snapshot_directory(&d.file)?);
+            d.directory = Some(b.snapshot_directory(&self.file)?);
         }
         Ok(())
     }
     pub fn read_entries<B: NativeServices<OwnedFile = F, Directory = D>>(
-        &mut self,
+        &self,
         b: &B,
-        fd: i32,
         out: &mut [u8],
     ) -> Result<usize> {
-        let d = self.description_mut(fd)?;
-        if !d.access.readable() {
+        let mut guard = self.position.acquire(b)?;
+        let d = guard.state.as_mut().ok_or(Error::Io)?;
+        if !self.access.readable() {
             return Err(Error::BadHandle);
         }
         if d.directory.is_none() {
-            d.directory = Some(b.snapshot_directory(&d.file)?);
+            d.directory = Some(b.snapshot_directory(&self.file)?);
         }
         let snapshot = d.directory.as_ref().ok_or(Error::Io)?;
         let start = usize::try_from(d.cursor).map_err(|_| Error::Overflow)?;
@@ -416,18 +489,5 @@ impl<F, const N: usize, D: DirectorySnapshot> Descriptors<F, N, D> {
         }
         d.cursor = end as u64;
         Ok(bytes)
-    }
-}
-
-/// Keep this owner alive across the native operation, then drop under the
-/// backend's resource-destruction mask. No descriptor-table lock is required.
-pub struct PinnedRead<F> { file: Arc<F>, offset: u64, length: usize }
-impl<F> PinnedRead<F> {
-    pub fn read<B: NativeServices<OwnedFile = F>>(&self, backend: &B, out: &mut [u8]) -> Result<usize> {
-        if out.len() != self.length { return Err(Error::Invalid) }
-        if backend.metadata(&self.file)?.kind != FileKind::Regular { return Err(Error::NotSeekable) }
-        let count = backend.read_at(&self.file, self.offset, out)?;
-        if count > out.len() { return Err(Error::Io) }
-        Ok(count)
     }
 }

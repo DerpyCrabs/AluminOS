@@ -286,3 +286,53 @@ fn pinned_directory_identity_survives_replacement() {
     assert_eq!(table.metadata(&backend,regular).unwrap().kind,FileKind::Regular);
     assert_eq!(backend.files.get(),0);drop(pinned);assert_eq!(backend.files.get(),1);
 }
+
+#[test]
+fn pinned_io_serializes_aliases_across_close_and_reuse() {
+    use std::sync::{Arc, Mutex, Condvar, mpsc::sync_channel};
+    let backend = Backend::new();
+    let mut table = Descriptors::<File, 4>::default();
+    let fd = table.open(&backend, b"file", options(), false, false).unwrap();
+    table.dup2(fd, 3, false).unwrap();
+    let first = table.prepare_io(fd).unwrap();
+    let second = table.prepare_io(3).unwrap();
+    let pair = Arc::new((Mutex::new(()), Condvar::new()));
+    let (started_tx, started_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    let (park_tx, park_rx) = sync_channel(1);
+    let first_pair = pair.clone();
+    let a = std::thread::spawn(move || {
+        let mut b = Backend::new(); b.park_pair = Some(first_pair);
+        *b.io_hook.borrow_mut() = Some(Box::new(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        }));
+        let mut out = [0; 2]; assert_eq!(first.read(&b, &mut out), Ok(2)); out
+    });
+    started_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let b = std::thread::spawn(move || {
+        let mut b = Backend::new(); b.park_pair = Some(pair); b.park_entered = Some(park_tx);
+        let mut out = [0; 2]; assert_eq!(second.read(&b, &mut out), Ok(2));
+        assert!(b.waits.get() > 0); out
+    });
+    park_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    table.close(fd).unwrap(); table.close(3).unwrap();
+    let replacement = table.open(&backend, b"replacement", options(), false, false).unwrap();
+    assert_eq!(replacement, fd); assert_eq!(backend.files.get(), 0);
+    release_tx.send(()).unwrap();
+    assert_eq!(a.join().unwrap(), *b"ab"); assert_eq!(b.join().unwrap(), *b"cd");
+    assert_eq!(table.cursor(replacement), Ok(0)); assert_eq!(backend.files.get(), 1);
+}
+#[test]
+fn pinned_io_errors_release_cursor_and_append_updates_alias() {
+    let backend = Backend::new(); let mut table = Descriptors::<File, 4>::default();
+    let fd = table.open(&backend, b"file", options(), true, false).unwrap();
+    table.dup2(fd, 3, false).unwrap();
+    let io = table.prepare_io(fd).unwrap();
+    backend.fail.set(true); let mut out = [0xee; 2];
+    assert_eq!(io.read(&backend, &mut out), Err(Error::Io)); assert_eq!(out, [0xee; 2]);
+    assert_eq!(io.write(&backend, b"zz"), Err(Error::ReadOnly)); assert_eq!(table.cursor(3), Ok(0));
+    backend.fail.set(false); assert_eq!(io.write(&backend, b"zz"), Ok(2)); assert_eq!(table.cursor(3), Ok(8));
+    assert_eq!(io.seek(&backend, -2, SeekFrom::Current), Ok(6));
+    assert_eq!(table.read(&backend, 3, &mut out), Ok(2)); assert_eq!(&out, b"zz");
+}
