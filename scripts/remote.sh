@@ -27,7 +27,10 @@ while (($#)); do
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
-case "$action" in fs-bench|vfio|vfio-setup|demo|build|run|test|host-test|arch-check) ;; *) echo 'Use fs-bench, demo, build, run, test, host-test, arch-check, vfio or vfio-setup' >&2; exit 2 ;; esac
+case "$action" in ext4-check|fs-bench|vfio|vfio-setup|demo|build|run|test|host-test|arch-check) ;; *) echo 'Use ext4-check, fs-bench, demo, build, run, test, host-test, arch-check, vfio or vfio-setup' >&2; exit 2 ;; esac
+if [[ "$action" == ext4-check && ( "$target" != aarch64 || -n "$image_case" ) ]]; then
+    echo 'ext4-check requires --target aarch64 without --case' >&2; exit 2
+fi
 if [[ "$action" == fs-bench && ( "$target" != aarch64 || -n "$image_case" || ( -n "$runner_override" && "$runner_override" != spark-3 ) ) ]]; then
     echo 'fs-bench requires --target aarch64 on spark-3, without --case' >&2; exit 2
 fi
@@ -170,6 +173,9 @@ if [[ -n "${7:-}" ]]; then export ALUMINOS_QEMU_PINNING="$7"; else unset ALUMINO
 if [[ -n "${6:-}" ]]; then export ALUMINOS_ARM_BROWSER_CANDIDATE="$6"; else unset ALUMINOS_ARM_BROWSER_CANDIDATE; fi
 if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/network-firmware.fd"; fi
 vfio_pinning=()
+if [[ "$2" == ext4-check ]]; then
+    exec python3 toolchains/ext4/check.py
+fi
 if [[ "$2" == fs-bench ]]; then
     exec python3 toolchains/fs-bench/run.py --timeout "$4"
 fi
