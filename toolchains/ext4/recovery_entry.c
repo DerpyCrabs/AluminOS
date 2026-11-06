@@ -9,7 +9,7 @@ _Static_assert(sizeof(journal_block_tag3_t)==16,"v3 tag size");
 static int context(journal_t *j,journal_superblock_t *super,u32 features,u32 seed) {
     if((features&~0x1bU) || ((features&0x18)!=8 && (features&0x18)!=16))return -EOPNOTSUPP;
     super->s_feature_incompat=cpu_to_be32(features);
-    *j=(journal_t){super,4096,0,seed};return 0;
+    *j=(journal_t){super,4096,0,seed,NULL};return 0;
 }
 int aluminos_jbd2_record_verify(const void *bytes,size_t length,u32 features,u32 seed,u32 type,u32 sequence) {
     if(!bytes||length!=4096)return -EINVAL;
@@ -31,4 +31,45 @@ int aluminos_jbd2_data_verify(const void *bytes,size_t length,u32 features,u32 s
     journal_block_tag_t tag={0};journal_block_tag3_t tag3={0};
     tag.t_checksum=cpu_to_be16(checksum);tag3.t_checksum=cpu_to_be32(checksum);
     return jbd2_block_tag_csum_verify(&journal,&tag,&tag3,(void *)bytes,sequence)?0:-EFSBADCRC;
+}
+
+/* The donor scanner targets an explicit native sink, not Linux global state.
+ * Validate the entire record before publishing any output. */
+struct buffer_head {char *b_data;};
+typedef u32 tid_t;
+enum passtype {PASS_SCAN,PASS_REVOKE};
+struct recovery_info {int nr_revokes;};
+struct revoke_sink {uint64_t *blocks,volume;size_t capacity,count;u32 sequence;int publish;};
+static int jbd2_journal_set_revoke(journal_t *journal,unsigned long long block,tid_t sequence) {
+    struct revoke_sink *sink=journal->native;
+    if(sequence!=sink->sequence || !block || block>=sink->volume)return -EINVAL;
+    if(sink->count>=sink->capacity)return -28;
+    if(sink->publish)sink->blocks[sink->count]=block;
+    sink->count++;return 0;
+}
+#include "revoke_functions.h"
+int aluminos_jbd2_revoke_read(const void *bytes,size_t length,u32 features,u32 seed,u32 sequence,uint64_t volume,uint64_t *blocks,size_t capacity,size_t *count) {
+    if(!count || (!blocks && capacity) || !volume)return -EINVAL;
+    if(!(features&1))return -EOPNOTSUPP;
+    int error=aluminos_jbd2_record_verify(bytes,length,features,seed,5,sequence);
+    if(error)return error;
+    union {uint64_t align;unsigned char bytes[4096];} copy;
+    __builtin_memcpy(copy.bytes,bytes,4096);
+    jbd2_journal_revoke_header_t *header=(void *)copy.bytes;
+    u32 end=be32_to_cpu(header->r_count);
+    unsigned width=(features&2)?8:4;
+    if(end<sizeof(*header) || end>4092 || (end-sizeof(*header))%width)return -EINVAL;
+    journal_superblock_t super={0};journal_t journal;
+    error=context(&journal,&super,features,seed);if(error)return error;
+    struct revoke_sink sink={blocks,volume,capacity,0,sequence,0};journal.native=&sink;
+    struct buffer_head bh={(char *)copy.bytes};struct recovery_info info={0};
+    error=scan_revoke_records(&journal,PASS_SCAN,&bh,sequence,&info);
+    if(error)return error;
+    if((size_t)info.nr_revokes>capacity)return -28;
+    error=scan_revoke_records(&journal,PASS_REVOKE,&bh,sequence,&info);
+    if(error)return error;
+    sink.publish=1;sink.count=0;
+    error=scan_revoke_records(&journal,PASS_REVOKE,&bh,sequence,&info);
+    if(error)return error;
+    *count=sink.count;return 0;
 }

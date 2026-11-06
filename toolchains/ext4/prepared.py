@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 from check import VERSION, ARCHIVE_SHA
 
-OUTPUTS=('directory_functions.h','disk_structs.h','extent_functions.h','hash.c','inode_functions.h','inode_structs.h','journal_functions.h','journal_structs.h','metadata.c','recovery_functions.h')
+OUTPUTS=('directory_functions.h','disk_structs.h','extent_functions.h','hash.c','inode_functions.h','inode_structs.h','journal_functions.h','journal_structs.h','metadata.c','recovery_functions.h','revoke_functions.h')
 GENERATORS=('check.py','check_metadata.py','prepare_directory.py','prepare_extents.py','prepare_inode.py','prepare_journal.py','prepared.py')
 SOURCES=('fs/ext4/ext4.h','fs/ext4/ext4_extents.h','fs/ext4/hash.c','fs/ext4/super.c','fs/ext4/inode.c','fs/ext4/bitmap.c','fs/ext4/balloc.c','fs/ext4/extents.c','fs/ext4/dir.c','fs/ext4/namei.c','fs/jbd2/journal.c','fs/jbd2/recovery.c','include/linux/jbd2.h','lib/crc/crc32-main.c')
 RECEIPT='target/ext4-port/prepared.json'

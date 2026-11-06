@@ -37,4 +37,31 @@ def check(lib):
     for features in (0,1,2,24,32,0x80000010):
         call(record,bytes(4096),features,1,sequence,-95)
         call(data,bytes(4096),features,sequence,0,-95)
+    revoke=native.aluminos_jbd2_revoke_read
+    revoke.argtypes=[C.c_void_p,C.c_size_t,C.c_uint32,C.c_uint32,C.c_uint32,C.c_uint64,C.POINTER(C.c_uint64),C.c_size_t,C.POINTER(C.c_size_t)]
+    def revoked(features,values,end=None,capacity=None,expected=0,volume=1<<40):
+        nonlocal cases
+        width=8 if features&2 else 4
+        block=bytearray(4096)
+        struct.pack_into('>IIII',block,0,0xc03b3998,5,sequence,16+len(values)*width if end is None else end)
+        for index,value in enumerate(values):struct.pack_into('>Q' if width==8 else '>I',block,16+index*width,value)
+        struct.pack_into('>I',block,4092,crc(seed,bytes(block),4096))
+        output=(C.c_uint64*1024)(*([0xfeed]*1024));count=C.c_size_t(777)
+        result=revoke(bytes(block),4096,features,seed,sequence,volume,output,len(values) if capacity is None else capacity,C.byref(count))
+        assert result==expected,(result,expected,features,end)
+        if expected==0:
+            assert count.value==len(values) and list(output[:count.value])==values
+            assert all(n==0xfeed for n in output[count.value:])
+        else:assert count.value==777 and all(n==0xfeed for n in output)
+        cases+=1
+    for features in (9,11,17,19):
+        width=8 if features&2 else 4
+        revoked(features,[])
+        revoked(features,[1,27,27,123456])
+        revoked(features,list(range(1,(4092-16)//width+1)))
+        revoked(features,[1,2],capacity=1,expected=-28)
+        revoked(features,[1,0],expected=-22)
+        revoked(features,[1,100],volume=100,expected=-22)
+        for end in (0,15,17,4093,4096,0xffffffff):revoked(features,[],end=end,capacity=1024,expected=-22)
+    revoked(19,[0x100000001,0x123456789])
     return cases
