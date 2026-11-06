@@ -71,4 +71,8 @@ def prepare(source,work):
     start=c.index('static int ext4_ext_rm_idx(');body=c[start:c.index('\n}\n',start)]
     fragment=body[body.index('\tif (path[k].p_idx !='):body.index('\n\terr = ext4_ext_dirty')]
     text+='static void native_remove_index(struct ext4_ext_path *path) { int k=0;\n'+fragment+'\n}\n'
+    start=c.index('void ext4_ext_tree_init(');body=c[start:c.index('\n}\n',start)]
+    fragment=body[body.index('\teh->eh_depth'):body.index('\n\text4_mark_inode_dirty')]
+    fragment=fragment.replace('ext4_ext_space_root(inode, 0)','((60-12)/12)')
+    text+='static void native_init_root(struct ext4_extent_header *eh) {\n'+fragment+'\n}\n'
     (work/'extent_functions.h').write_text(text)

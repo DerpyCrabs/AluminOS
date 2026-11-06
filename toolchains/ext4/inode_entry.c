@@ -307,11 +307,11 @@ int aluminos_ext4_inode_release(void *super,size_t slen,uint64_t capacity,
  * the extent root. Neither this helper nor the bitmap helper publishes I/O. */
 int aluminos_ext4_extent_step(const void *,size_t,unsigned,unsigned,uint32_t,uint32_t,uint32_t,int (*)(void *,uint64_t,uint32_t),void *,uint64_t *);
 int aluminos_ext4_extent_limit(const void *,size_t,uint64_t);
-int aluminos_ext4_inode_grow(const void *super,size_t slen,uint64_t capacity,
+static int native_inode_resize(const void *super,size_t slen,uint64_t capacity,
                             uint32_t number,void *data,size_t len,const void *root,
                             uint64_t size,uint32_t allocated,uint64_t seconds,uint32_t ns,
-                            int (*valid)(void *,uint64_t,uint32_t),void *owner) {
-    if(!data||len!=256||!root||!valid||allocated>64)return -EINVAL;
+                            int (*valid)(void *,uint64_t,uint32_t),void *owner,int grow) {
+    if(!data||len!=256||!root||!valid||(grow&&allocated>64))return -EINVAL;
     union {struct ext4_inode raw;unsigned char bytes[256];} storage;
     __builtin_memcpy(storage.bytes,data,256);
     int error=aluminos_ext4_inode_touch(super,slen,capacity,number,storage.bytes,256,seconds,ns);
@@ -321,19 +321,42 @@ int aluminos_ext4_inode_grow(const void *super,size_t slen,uint64_t capacity,
     struct ext4_inode *raw=&storage.raw;
     uint64_t old_size=raw->i_size_lo|((uint64_t)raw->i_size_high<<32);
     uint64_t sectors=raw->i_blocks_lo|((uint64_t)raw->i_blocks_high<<32);
-    if(size<old_size||size>0xffffffffULL*4096||sectors%8||sectors>blocks*8||allocated>blocks-sectors/8)return -EINVAL;
+    if(size>0xffffffffULL*4096||sectors%8||sectors>blocks*8)return -EINVAL;
+    if(grow ? (size<old_size||allocated>blocks-sectors/8) : (size>old_size||allocated>sectors/8))return -EINVAL;
+    uint64_t new_sectors=grow?sectors+(uint64_t)allocated*8:sectors-(uint64_t)allocated*8;
+    if(!size&&new_sectors)return -EINVAL;
     struct ext4_inode_info ei={.i_csum_seed=ext4_chksum(sbi.s_csum_seed,&number,4),.i_extra_isize=raw->i_extra_isize,
-        .vfs_inode={.i_sb=&sb,.i_blocks=sectors+(uint64_t)allocated*8,.i_blkbits=12,.native_flags=raw->i_flags}};
+        .vfs_inode={.i_sb=&sb,.i_blocks=new_sectors,.i_blkbits=12,.native_flags=raw->i_flags}};
     ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
     uint16_t depth;__builtin_memcpy(&depth,(const unsigned char *)root+6,2);uint64_t output[3];
     error=aluminos_ext4_extent_step(root,60,depth,depth,0,0,ei.i_csum_seed,valid,owner,output);
     if(error<0)return error;
-    error=aluminos_ext4_extent_limit(root,60,(size+4095)/4096);if(error)return error;
+    if(!size) {
+        const unsigned char *r=root;
+        if(depth||r[2]||r[3])return -EINVAL;
+    } else {error=aluminos_ext4_extent_limit(root,60,(size+4095)/4096);if(error)return error;}
     error=ext4_inode_blocks_set(raw,&ei);if(error)return error;
     raw->i_flags=ei.vfs_inode.native_flags;
     ext4_isize_set(raw,size);__builtin_memcpy(raw->i_block,root,60);
     ext4_inode_csum_set(&ei.vfs_inode,raw,&ei);
     __builtin_memcpy(data,storage.bytes,256);return 0;
+}
+
+/* Both directions share imported size/block-count/checksum code. The owner
+ * supplies the completely staged extent tree and exact data+metadata block
+ * delta; it must also zero bytes past a partial EOF and publish freed bitmap
+ * ranges in the same transaction. No allocation or I/O is hidden here. */
+int aluminos_ext4_inode_grow(const void *s,size_t slen,uint64_t capacity,uint32_t number,
+                            void *raw,size_t length,const void *root,uint64_t size,
+                            uint32_t allocated,uint64_t seconds,uint32_t ns,
+                            int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,allocated,seconds,ns,valid,owner,1);
+}
+int aluminos_ext4_inode_shrink(const void *s,size_t slen,uint64_t capacity,uint32_t number,
+                              void *raw,size_t length,const void *root,uint64_t size,
+                              uint32_t released,uint64_t seconds,uint32_t ns,
+                              int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    return native_inode_resize(s,slen,capacity,number,raw,length,root,size,released,seconds,ns,valid,owner,0);
 }
 
 /* Native placement policy over an admitted Linux bitmap. Mutation remains in
