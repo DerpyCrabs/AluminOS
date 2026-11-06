@@ -59,6 +59,8 @@ def check(root, work, source, invocation):
     oracle=C.CDLL(ctypes.util.find_library('ext2fs')).ext2fs_crc32c_le
     oracle.argtypes=[C.c_uint32,C.c_void_p,C.c_size_t]; oracle.restype=C.c_uint32
     assert oracle(0xffffffff,original,1020)==struct.unpack_from('<I',original,1020)[0]
+    from check_bitmap import check as check_bitmap
+    bitmap_cases=check_bitmap(lib,image,oracle)
     cases=0
     def test(data,accepted=False,size=128*1024*1024):
         nonlocal cases
@@ -139,6 +141,6 @@ def check(root, work, source, invocation):
     interop_cases=check_interop(lib,retained,work,invocation)
     recovery_fixture=work/('interop-'+invocation.name)/'committed-dirty.raw'
     recovery_journal=recovery_fixture.with_name('committed-journal.bin')
-    report=dict(writer_cases=writer_cases,recovery_fixture=str(recovery_fixture),recovery_journal=str(recovery_journal),interop_cases=interop_cases,replay_cases=replay_cases,scan_cases=scan_cases,recovery_cases=recovery_cases,directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
+    report=dict(bitmap_cases=bitmap_cases,writer_cases=writer_cases,recovery_fixture=str(recovery_fixture),recovery_journal=str(recovery_journal),interop_cases=interop_cases,replay_cases=replay_cases,scan_cases=scan_cases,recovery_cases=recovery_cases,directory_cases=directory_cases,layout_fixture=str(layout_image),passed=True,cases=cases,extent_cases=extent_cases,journal_cases=journal_cases,fixture=str(retained),scope='ext4 metadata and clean JBD2 header admission; not mount or journal replay')
     (invocation/'ext4-metadata.json').write_text(json.dumps(report,indent=2)+'\n')
     return report

@@ -197,3 +197,46 @@ int aluminos_ext4_inode_touch(const void *super,size_t slen,uint64_t capacity,
     __builtin_memcpy(data,storage.bytes,256);
     return 0;
 }
+
+/* Stage one allocation/free range, with no I/O or publication. The native
+ * volume owner must supply its complete system/journal reservation predicate.
+ * All three buffers are disjoint and remain unchanged on rejection. */
+__le32 ext4_superblock_csum(struct ext4_super_block *);
+int aluminos_ext4_bitmap_change(void *super,size_t slen,uint64_t capacity,
+                               uint32_t group,void *descriptor,size_t dlen,
+                               void *data,size_t length,uint32_t first,uint32_t count,
+                               int allocate,int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    if(!super||!descriptor||!data||!valid||dlen!=64||length!=4096||!count||
+       (allocate!=0&&allocate!=1))return -EINVAL;
+    uint64_t table,blocks;
+    int error=aluminos_ext4_group(super,slen,capacity,group,descriptor,dlen,&table);
+    if(error)return error;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;
+    error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
+    struct ext4_group_desc gd;__builtin_memcpy(&gd,descriptor,64);
+    if((gd.bg_flags&2)||es.s_clusters_per_group%8)return -EOPNOTSUPP;
+    uint64_t base=(uint64_t)group*es.s_blocks_per_group;
+    uint32_t bits=(blocks-base<es.s_blocks_per_group)?blocks-base:es.s_blocks_per_group;
+    if(first>=bits||count>bits-first||!valid(owner,base+first,count))return -EINVAL;
+    union {uint32_t align[1024];unsigned char bytes[4096];} bitmap;
+    __builtin_memcpy(bitmap.bytes,data,4096);
+    struct buffer_head bh={bitmap.bytes};
+    if(!ext4_block_bitmap_csum_verify(&sb,&gd,&bh))return -EINVAL;
+    uint32_t free=0;
+    for(uint32_t i=0;i<32768;i++) {
+        unsigned set=(bitmap.bytes[i/8]>>(i%8))&1;
+        if(i<bits)free+=!set;else if(!set)return -EINVAL;
+    }
+    if(free!=ext4_free_group_clusters(&sb,&gd))return -EINVAL;
+    uint64_t total=es.s_free_blocks_count_lo|((uint64_t)es.s_free_blocks_count_hi<<32);
+    if(total>blocks||total<free)return -EINVAL;
+    for(uint32_t i=first;i<first+count;i++)
+        if(((bitmap.bytes[i/8]>>(i%8))&1)==(unsigned)allocate)return -EINVAL;
+    if(allocate) {if(count>free||count>total)return -EINVAL;}
+    else if(count>bits-free||count>blocks-total)return -EINVAL;
+    native_mark_bitmap(&sb,&gd,&bh,bitmap.bytes,group,first,count,count,allocate);
+    ext4_free_blocks_count_set(&es,allocate?total-count:total+count);
+    es.s_checksum=ext4_superblock_csum(&es);
+    __builtin_memcpy(super,&es,1024);__builtin_memcpy(descriptor,&gd,64);__builtin_memcpy(data,bitmap.bytes,4096);
+    return 0;
+}

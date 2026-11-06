@@ -28,4 +28,23 @@ def prepare(source,work):
     for name in ('static inline int test_root(', 'int ext4_bg_has_super('):
         start=balloc.index(name); end=balloc.index('\n}\n',start)+3
         funcs+=balloc[start:end]+'\n'
+    for name in ('int ext4_block_bitmap_csum_verify(', 'void ext4_block_bitmap_csum_set('):
+        start=bitmap.index(name);end=bitmap.index('\n}\n',start)+3
+        funcs+=bitmap[start:end]+'\n'
+    for name in ('__u32 ext4_free_group_clusters(', 'void ext4_free_group_clusters_set(', 'void ext4_group_desc_csum_set('):
+        start=sup.index(name);end=sup.index('\n}\n',start)+3
+        funcs+=sup[start:end]+'\n'
+    start=header.index('static inline void ext4_free_blocks_count_set(');end=header.index('\n}\n',start)+3
+    funcs+=header[start:end]+'\n'
+    mb=(source/'fs/ext4/mballoc.c').read_text()
+    funcs+=mb[:mb.index('#include')]
+    for name in ('static void mb_clear_bits(', 'void mb_set_bits('):
+        start=mb.index(name);end=mb.index('\n}\n',start)+3
+        funcs+=mb[start:end]+'\n'
+    # The disk mutation portion of ext4_mb_mark_context. Native transactions
+    # own staged buffers; no Linux locks, buffer cache or implicit I/O wrappers.
+    start=mb.index('\tif (state) {',mb.index('ext4_mb_mark_context('))
+    end=mb.index('\n\text4_unlock_group',start)
+    fragment=mb[start:end].replace('bitmap_bh->b_data','bitmap')
+    funcs+='static void native_mark_bitmap(struct super_block *sb, struct ext4_group_desc *gdp, struct buffer_head *bitmap_bh, void *bitmap, ext4_group_t group, unsigned blkoff, unsigned len, unsigned changed, int state) {\n'+fragment+'\n}\n'
     (work/'inode_functions.h').write_text(funcs)
