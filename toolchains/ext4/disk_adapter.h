@@ -13,6 +13,7 @@ typedef uint8_t u8;
 #define __nonstring
 #define EXT4_LABEL_MAX 16
 #define EINVAL 22
+#define ENOSPC 28
 #define EOPNOTSUPP 95
 #define cpu_to_le32(x) (x)
 u32 ext4_chksum(u32, const void *, size_t);

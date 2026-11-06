@@ -38,7 +38,7 @@ def prepare(source,work):
     for name in ('int ext4_block_bitmap_csum_verify(', 'void ext4_block_bitmap_csum_set(', 'void ext4_inode_bitmap_csum_set('):
         start=bitmap.index(name);end=bitmap.index('\n}\n',start)+3
         funcs+=bitmap[start:end]+'\n'
-    for name in ('__u32 ext4_free_group_clusters(', 'void ext4_free_group_clusters_set(', 'void ext4_group_desc_csum_set(', '__u32 ext4_free_inodes_count(', 'void ext4_free_inodes_set('):
+    for name in ('__u32 ext4_free_group_clusters(', 'void ext4_free_group_clusters_set(', 'void ext4_group_desc_csum_set(', '__u32 ext4_free_inodes_count(', 'void ext4_free_inodes_set(', '__u32 ext4_itable_unused_count(', 'void ext4_itable_unused_set('):
         start=sup.index(name);end=sup.index('\n}\n',start)+3
         funcs+=sup[start:end]+'\n'
     start=header.index('static inline void ext4_free_blocks_count_set(');end=header.index('\n}\n',start)+3
@@ -63,6 +63,11 @@ def prepare(source,work):
     # storage has exclusive ownership; journal publication belongs to Rust.
     funcs+=ialloc[:ialloc.index('#include')]
     funcs+='static void native_free_inode_count(struct super_block *sb,struct ext4_group_desc *gdp) { unsigned count;\n'+ialloc[start:end]+'\n}\n'
+    allocation='ext4_free_inodes_set(sb, gdp, ext4_free_inodes_count(sb, gdp) - 1);'
+    assert allocation in ialloc
+    start=ialloc.index('\t\tif (ino > free)',ialloc.index('/* Update the relevant bg descriptor fields */'))
+    end=ialloc.index('\n\t\tif (!(sbi->s_mount_state',start)
+    funcs+='static void native_allocate_inode_count(struct super_block *sb,struct ext4_group_desc *gdp,unsigned ino) { unsigned free=EXT4_INODES_PER_GROUP(sb)-ext4_itable_unused_count(sb,gdp);\n'+ialloc[start:end]+'\n'+allocation+'\n}\n'
     orphan=(source/'fs/ext4/orphan.c').read_text()
     funcs+=orphan[:orphan.index('#include')]
     statements=['NEXT_ORPHAN(inode) = le32_to_cpu(sbi->s_es->s_last_orphan);',

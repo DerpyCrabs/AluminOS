@@ -589,3 +589,69 @@ int aluminos_ext4_live_inode_touch(const void *super,size_t slen,uint64_t capaci
     }
     return native_inode_touch(&view,1024,capacity,number,data,length,seconds,ns,0x8000,1,0,orphan);
 }
+
+
+/* Admit an initialized inode bitmap before selecting or claiming a slot. A
+ * lazy inode table is deliberately unsupported until its initialization can
+ * participate in the same native journal transaction. */
+static int native_inode_pool(const void *super,size_t slen,uint64_t capacity,
+                              uint32_t group,const void *descriptor,const void *data,size_t length,
+                              struct ext4_super_block *es,struct super_block *sb,
+                              struct ext4_sb_info *sbi,struct ext4_group_desc *gd) {
+    if(!descriptor||!data||length!=4096)return -EINVAL;
+    uint64_t table,blocks;
+    int error=aluminos_ext4_group(super,slen,capacity,group,descriptor,64,&table);if(error)return error;
+    error=context(super,slen,capacity,es,sb,sbi,&blocks);if(error)return error;
+    __builtin_memcpy(gd,descriptor,64);
+    if((gd->bg_flags&1)||!(gd->bg_flags&4))return -EOPNOTSUPP;
+    struct buffer_head bh={data};if(!ext4_inode_bitmap_csum_verify(sb,gd,&bh))return -EINVAL;
+    unsigned bits=es->s_inodes_per_group,free=0,unused=ext4_itable_unused_count(sb,gd);
+    uint64_t base=(uint64_t)group*bits;
+    if(!bits||bits>32768||bits%8||unused>bits||base>=es->s_inodes_count)return -EINVAL;
+    unsigned count=es->s_inodes_count-base<bits?es->s_inodes_count-base:bits;
+    const unsigned char *bitmap=data;
+    for(unsigned i=0;i<32768;i++){
+        unsigned set=(bitmap[i/8]>>(i%8))&1;
+        if(i<count){
+            uint64_t number=base+i+1;
+            if((number<es->s_first_ino||number==es->s_journal_inum)&&!set)return -EINVAL;
+            if(set&&i>=bits-unused)return -EINVAL;
+            free+=!set;
+        }else if(!set)return -EINVAL;
+    }
+    if(free!=ext4_free_inodes_count(sb,gd)||es->s_free_inodes_count<free||
+       es->s_free_inodes_count>es->s_inodes_count)return -EINVAL;
+    return 0;
+}
+int aluminos_ext4_inode_find(const void *super,size_t slen,uint64_t capacity,uint32_t group,
+                             const void *descriptor,const void *bitmap,size_t length,uint32_t *number) {
+    if(!number)return -EINVAL;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;struct ext4_group_desc gd;
+    int error=native_inode_pool(super,slen,capacity,group,descriptor,bitmap,length,&es,&sb,&sbi,&gd);if(error)return error;
+    uint64_t base=(uint64_t)group*es.s_inodes_per_group;
+    for(unsigned i=0;i<es.s_inodes_per_group&&base+i<es.s_inodes_count;i++){
+        if(!(((const unsigned char *)bitmap)[i/8]>>(i%8)&1)){*number=base+i+1;return 0;}
+    }
+    return -ENOSPC;
+}
+/* Only privately stage bitmap/counters. The caller must initialize this inode
+ * and publish its directory entry in the SAME transaction. No I/O is hidden. */
+int aluminos_ext4_inode_claim(void *super,size_t slen,uint64_t capacity,uint32_t number,
+                              void *descriptor,size_t dlen,void *data,size_t length) {
+    if(!super||!descriptor||!data||dlen!=64)return -EINVAL;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
+    int error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
+    if(number<es.s_first_ino||number>es.s_inodes_count||number==es.s_journal_inum)return -EINVAL;
+    unsigned group=(number-1)/es.s_inodes_per_group,bit=(number-1)%es.s_inodes_per_group;
+    struct ext4_group_desc gd;
+    error=native_inode_pool(super,slen,capacity,group,descriptor,data,length,&es,&sb,&sbi,&gd);if(error)return error;
+    if(((const unsigned char *)data)[bit/8]>>(bit%8)&1)return -EINVAL;
+    if(!ext4_free_inodes_count(&sb,&gd)||!es.s_free_inodes_count)return -ENOSPC;
+    union {uint32_t align[1024];unsigned char bytes[4096];} bitmap;
+    __builtin_memcpy(bitmap.bytes,data,4096);
+    mb_set_bits(bitmap.bytes,bit,1);native_allocate_inode_count(&sb,&gd,bit+1);
+    struct buffer_head bh={bitmap.bytes};ext4_inode_bitmap_csum_set(&sb,&gd,&bh);ext4_group_desc_csum_set(&sb,group,&gd);
+    es.s_free_inodes_count--;es.s_checksum=ext4_superblock_csum(&es);
+    __builtin_memcpy(super,&es,1024);__builtin_memcpy(descriptor,&gd,64);__builtin_memcpy(data,bitmap.bytes,4096);
+    return 0;
+}
