@@ -6,6 +6,7 @@ import ctypes as C
 import ctypes.util
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -20,7 +21,7 @@ HASH_SHA = 'c4f3cc94e8c576c90eb91e723f8d96a30bdef7d9816da14aadfcccb47c1cd9ba'
 def main():
     work = ROOT / 'target/ext4-port'
     work.mkdir(parents=True, exist_ok=True)
-    invocation = ROOT / 'target/xtask/logs' / ('run-ext4-' + str(time.time_ns()))
+    invocation = ROOT / 'target/xtask/logs' / ('run-' + str(time.time_ns()) + '-' + str(os.getpid()))
     invocation.mkdir(parents=True)
     print('Invocation: ' + str(invocation), flush=True)
     archive = ROOT / 'target/ext4-preflight' / f'linux-{VERSION}.tar.xz'
@@ -41,7 +42,7 @@ def main():
         for member in tar:
             if not member.isfile() or not member.name.startswith(prefix): continue
             relative = member.name[len(prefix):]
-            if not (relative.startswith(('fs/ext4/','fs/jbd2/','LICENSES/')) or relative in ('COPYING','include/linux/jbd2.h')): continue
+            if not (relative.startswith(('fs/ext4/','fs/jbd2/','LICENSES/')) or relative in ('COPYING','include/linux/jbd2.h','lib/crc/crc32-main.c')): continue
             if '..' in Path(relative).parts: raise ValueError('unsafe source path')
             data = tar.extractfile(member).read()
             path = source / relative
@@ -94,8 +95,10 @@ def main():
         output = (C.c_uint32*2)(123,456)
         assert native(name,length,version,None,output) != 0
         assert list(output)==[123,456]
-    report = dict(linux=VERSION,archive_sha256=ARCHIVE_SHA,files=digests,hash_cases=cases,
-                  passed=True,scope='Linux ext4 directory hashes only; no filesystem mount or recovery acceptance')
+    from check_metadata import check
+    metadata = check(ROOT, work, source, invocation)
+    report = dict(metadata=metadata,linux=VERSION,archive_sha256=ARCHIVE_SHA,files=digests,hash_cases=cases,
+                  passed=True,scope='Linux ext4 directory hashes and initial superblock admission; no filesystem mount or recovery acceptance')
     (invocation/'ext4-hash.json').write_text(json.dumps(report,indent=2)+'\n')
     print(json.dumps({k:v for k,v in report.items() if k!='files'}),flush=True)
 

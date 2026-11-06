@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: GPL-2.0-only
+"""Build actual Linux disk structures/checksum code and test real mkfs metadata."""
+import ctypes as C
+import ctypes.util
+import json
+from pathlib import Path
+import struct
+import subprocess
+
+
+def check(root, work, source, invocation):
+    header = (source/'fs/ext4/ext4.h').read_text()
+    begin = header.index('struct ext4_super_block {')
+    end = header.index('\n};',begin)+3
+    copyright = header[:header.index('#ifndef')]
+    (work/'disk_structs.h').write_text(copyright+header[begin:end]+'\n')
+    sup = (source/'fs/ext4/super.c').read_text()
+    begin = sup.index('__le32 ext4_superblock_csum(')
+    end = sup.index('\n}\n',begin)+3
+    crc = (source/'lib/crc/crc32-main.c').read_text()
+    begin_crc = crc.index('static inline u32 __maybe_unused\ncrc32c_base(')
+    end_crc = crc.index('\n}\n',begin_crc)+3
+    table = []
+    for byte in range(256):
+        value = byte
+        for _ in range(8): value = (value>>1) ^ (0x82f63b78 if value&1 else 0)
+        table.append(value)
+    text = crc[:crc.index('#include')]
+    text += '#include "disk_adapter.h"\n#include "disk_structs.h"\n#define __maybe_unused\n'
+    text += 'static const u32 crc32ctable_le[256] = {'+','.join(hex(x) for x in table)+'};\n'
+    text += crc[begin_crc:end_crc]
+    text += '\nu32 ext4_chksum(u32 crc, const void *p, size_t n) { return crc32c_base(crc,p,n); }\n'
+    text += sup[:sup.index('#include')] + sup[begin:end]
+    unit = work/'metadata.c'
+    unit.write_text(text)
+    include = root/'toolchains/ext4'
+    common = ['-std=c11','-Wall','-Wextra','-Werror','-I'+str(include),'-I'+str(work)]
+    lib = work/'metadata.so'
+    subprocess.run(['cc',*common,'-shared','-fPIC',str(unit),str(include/'metadata_entry.c'),'-o',str(lib)],check=True)
+    for target in ('aarch64-none-elf','x86_64-none-elf'):
+        for file in (unit,include/'metadata_entry.c'):
+            subprocess.run(['clang','--target='+target,'-ffreestanding',*common,'-c',str(file),'-o',str(work/(target+'-'+file.stem+'.o'))],check=True)
+    image = invocation/'fixture.raw'
+    with image.open('xb') as f: f.truncate(128*1024*1024)
+    flags='none,has_journal,extent,64bit,metadata_csum,dir_index,filetype,flex_bg,sparse_super,large_file,huge_file,extra_isize'
+    with (invocation/'mkfs.log').open('w') as log:
+        subprocess.run(['mke2fs','-t','ext4','-F','-b4096','-I256','-O',flags,'-E','lazy_itable_init=0,lazy_journal_init=0',str(image)],stdout=log,stderr=subprocess.STDOUT,check=True)
+    with image.open('rb') as f: f.seek(1024); original=f.read(1024)
+    native=C.CDLL(str(lib)).aluminos_ext4_probe
+    native.argtypes=[C.c_void_p,C.c_size_t,C.c_uint64,C.POINTER(C.c_uint64)]
+    oracle=C.CDLL(ctypes.util.find_library('ext2fs')).ext2fs_crc32c_le
+    oracle.argtypes=[C.c_uint32,C.c_void_p,C.c_size_t]; oracle.restype=C.c_uint32
+    assert oracle(0xffffffff,original,1020)==struct.unpack_from('<I',original,1020)[0]
+    cases=0
+    def test(data,accepted=False,size=128*1024*1024):
+        nonlocal cases
+        output=C.c_uint64(0xdeadbeef)
+        result=native(bytes(data),len(data),size,C.byref(output))
+        assert (result==0)==accepted,(result,len(data))
+        assert output.value==(32768 if accepted else 0xdeadbeef)
+        cases+=1
+    test(original,True)
+    for offset in range(1024):
+        altered=bytearray(original); altered[offset]^=1
+        test(altered)
+    for offset,fmt,value in [(96,'I',0x800002c2),(100,'I',0x8000044b),
+                             (96,'I',0x2c6),(24,'I',31),(32,'I',0),
+                             (40,'I',0),(88,'H',128),(254,'H',32),
+                             (232,'I',12),(58,'H',0),(4,'I',0xffffffff)]:
+        altered=bytearray(original); struct.pack_into('<'+fmt,altered,offset,value)
+        struct.pack_into('<I',altered,1020,oracle(0xffffffff,bytes(altered),1020))
+        test(altered)
+    test(original,size=4096)
+    test(original[:1023])
+    with (invocation/'fsck.log').open('w') as log:
+        subprocess.run(['e2fsck','-fn',str(image)],stdout=log,stderr=subprocess.STDOUT,check=True)
+    # Disk is a disposable host-tools fixture, not a trace needed for acceptance.
+    # Keep it remotely but exclude from runner evidence copy.
+    retained=work/('fixture-'+invocation.name+'.raw'); image.rename(retained)
+    report=dict(passed=True,cases=cases,fixture=str(retained),scope='superblock admission only, not mount')
+    (invocation/'ext4-metadata.json').write_text(json.dumps(report,indent=2)+'\n')
+    return report
