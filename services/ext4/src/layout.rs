@@ -11,8 +11,15 @@ unsafe extern "C" {
 /// Journal inode extents must be added by mount admission before publishing a
 /// volume. This does not replace inode ownership or bitmap allocation checks.
 #[derive(Debug)]
-pub struct ReservedRanges { blocks:u64, ranges:Vec<(u64,u64)> }
+pub struct ReservedRanges { pub(crate) journal:u32, blocks:u64, ranges:Vec<(u64,u64)> }
 impl ReservedRanges {
+    pub(crate) fn include_journal(mut self,extra:Vec<(u64,u64)>)->Result<Self,Error> {
+        if extra.is_empty() {return Err(Error::Corrupt);}
+        self.ranges.try_reserve(extra.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        self.ranges.extend(extra);self.ranges.sort_unstable();
+        if self.ranges.windows(2).any(|w|w[0].1>w[1].0) {return Err(Error::Corrupt);}
+        Ok(self)
+    }
     pub fn permits_data(&self,first:u64,count:u32)->bool {
         if first==0 || count==0 {return false;}
         let Some(end)=first.checked_add(u64::from(count)) else {return false;};
@@ -25,7 +32,7 @@ impl ReservedRanges {
 /// (64) descriptors are processed per call; descriptor pages are not reread for
 /// every group. Larger volumes fail explicitly before allocating unbounded RAM.
 pub struct InspectLayout<D:BlockDevice> {
-    device:D,capacity:u64,superblock:Vec<u8>,blocks:u64,groups:u32,next:u32,
+    device:D,capacity:u64,superblock:Vec<u8>,blocks:u64,groups:u32,next:u32,journal:u32,
     ranges:Vec<(u64,u64)>,terminal:bool,
 }
 impl<D:BlockDevice> InspectLayout<D> {
@@ -33,7 +40,7 @@ impl<D:BlockDevice> InspectLayout<D> {
         if device.max_transfer_sectors()<8 {return Err(Error::Unsupported);}
         let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
         device.try_read(2,2).map_err(Error::Io)?;
-        Ok(Self{device,capacity,superblock:Vec::new(),blocks:0,groups:0,next:0,ranges:Vec::new(),terminal:false})
+        Ok(Self{device,capacity,superblock:Vec::new(),blocks:0,groups:0,next:0,journal:0,ranges:Vec::new(),terminal:false})
     }
     pub fn poll(&mut self)->Result<Option<ReservedRanges>,Error> {
         if self.terminal {return Err(Error::State);}
@@ -52,11 +59,11 @@ impl<D:BlockDevice> InspectLayout<D> {
         let Completion::Read{sector,data}=done else {return Err(Error::Corrupt);};
         if self.superblock.is_empty() {
             if sector!=2 || data.len()!=1024 {return Err(Error::Corrupt);}
-            let mut out=[0;2];
+            let mut out=[0;3];
             // SAFETY: exact owned input and exclusive fixed output, no retention.
             status(unsafe {aluminos_ext4_layout(data.as_ptr().cast(),1024,self.capacity,out.as_mut_ptr())})?;
             if out[1]==0 || out[1]>4096 {return Err(Error::Unsupported);}
-            self.blocks=out[0];self.groups=out[1] as u32;
+            self.blocks=out[0];self.groups=out[1] as u32;self.journal=u32::try_from(out[2]).map_err(|_|Error::Corrupt)?;
             self.ranges.try_reserve_exact(self.groups as usize*4).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
             self.superblock=data;self.request_page()?;return Ok(None);
         }
@@ -73,6 +80,6 @@ impl<D:BlockDevice> InspectLayout<D> {
         if self.next<self.groups {self.request_page()?;return Ok(None);}
         self.ranges.sort_unstable();
         if self.ranges.windows(2).any(|w|w[0].1>w[1].0) {return Err(Error::Corrupt);}
-        Ok(Some(ReservedRanges{blocks:self.blocks,ranges:core::mem::take(&mut self.ranges)}))
+        Ok(Some(ReservedRanges{journal:self.journal,blocks:self.blocks,ranges:core::mem::take(&mut self.ranges)}))
     }
 }

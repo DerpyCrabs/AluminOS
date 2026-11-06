@@ -15,7 +15,8 @@ static int ext4_inode_block_valid(struct inode *inode, uint64_t block, unsigned 
  * asynchronously. No disk read is hidden inside this function. The owner must
  * provide an admitted inode root/seed and a metadata-aware range validator.
  * Returns hole=0, written=1, child=2, unwritten=3; negative means corruption.
- * output={physical block, logical start, extent length}. */
+ * output={physical block, logical start, extent length}; for a child, the
+ * third value is the next sibling logical boundary (exclusive). */
 int aluminos_ext4_extent_step(const void *bytes,size_t size,unsigned root_depth,
                              unsigned depth,uint32_t parent_start,uint32_t logical,
                              uint32_t checksum_seed,valid_range valid,void *owner,
@@ -41,6 +42,7 @@ int aluminos_ext4_extent_step(const void *bytes,size_t size,unsigned root_depth,
     if (depth) {
         ext4_ext_binsearch_idx(&inode,&path,logical);
         result[0]=ext4_idx_pblock(path.p_idx); result[1]=path.p_idx->ei_block;
+        result[2]=(path.p_idx+1 < EXT_FIRST_INDEX(h)+h->eh_entries) ? (uint64_t)path.p_idx[1].ei_block : (1ULL<<32);
         kind=2;
     } else {
         ext4_ext_binsearch(&inode,&path,logical);
@@ -56,4 +58,23 @@ int aluminos_ext4_extent_step(const void *bytes,size_t size,unsigned root_depth,
     }
     __builtin_memcpy(output,result,sizeof(result));
     return kind;
+}
+
+/* Parent upper boundary validation. Required when walking every journal range:
+ * a leaf must not cover the next sibling and hide an unvisited tree branch. */
+int aluminos_ext4_extent_limit(const void *bytes,size_t size,uint64_t limit) {
+    if (!bytes || (size!=60 && size!=4096) || !limit || limit>(1ULL<<32)) return -EINVAL;
+    union { uint64_t align; unsigned char bytes[4096]; } storage;
+    __builtin_memcpy(storage.bytes,bytes,size);
+    struct ext4_extent_header *h=(void *)storage.bytes;
+    if (h->eh_entries>(size-12)/12) return -EINVAL;
+    for (unsigned i=0;i<h->eh_entries;i++) {
+        if (h->eh_depth) {
+            if ((uint64_t)EXT_FIRST_INDEX(h)[i].ei_block>=limit) return -EINVAL;
+        } else {
+            struct ext4_extent *extent=EXT_FIRST_EXTENT(h)+i;
+            if ((uint64_t)extent->ee_block+ext4_ext_get_actual_len(extent)>limit) return -EINVAL;
+        }
+    }
+    return 0;
 }

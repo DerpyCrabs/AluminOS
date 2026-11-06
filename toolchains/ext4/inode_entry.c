@@ -111,7 +111,7 @@ int aluminos_ext4_inode_view(const void *super,size_t slen,uint64_t capacity,
     output[1]=inode.i_size_lo|((uint64_t)inode.i_size_high<<32);
     return 0;
 }
-int aluminos_ext4_layout(const void *super,size_t length,uint64_t capacity,uint64_t output[2]) {
+int aluminos_ext4_layout(const void *super,size_t length,uint64_t capacity,uint64_t output[3]) {
     if (!output) return -EINVAL;
     struct ext4_super_block es; struct super_block sb; struct ext4_sb_info sbi;
     uint64_t blocks;
@@ -119,6 +119,7 @@ int aluminos_ext4_layout(const void *super,size_t length,uint64_t capacity,uint6
     if (error) return error;
     output[0]=blocks;
     output[1]=(blocks+es.s_blocks_per_group-1)/es.s_blocks_per_group;
+    output[2]=es.s_journal_inum;
     return 0;
 }
 /* Return four start/count pairs. Flex groups may put bitmap/table blocks in

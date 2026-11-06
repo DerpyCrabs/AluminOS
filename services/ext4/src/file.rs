@@ -4,6 +4,7 @@ use aluminos_block::{BlockDevice,Completion};
 use core::ffi::{c_int,c_void};
 use crate::{InspectLayout,ReservedRanges,ReadInode,Inode,Error};
 unsafe extern "C" {
+    fn aluminos_ext4_extent_limit(bytes:*const c_void,size:usize,limit:u64)->c_int;
     fn aluminos_ext4_extent_step(bytes:*const c_void,size:usize,root_depth:u32,depth:u32,parent:u32,logical:u32,seed:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,output:*mut u64)->c_int;
 }
 extern "C" fn valid(owner:*mut c_void,block:u64,count:u32)->c_int {
@@ -12,10 +13,10 @@ extern "C" fn valid(owner:*mut c_void,block:u64,count:u32)->c_int {
 }
 #[derive(Debug)]
 pub enum FileEvent { Chunk {offset:u64,bytes:Vec<u8>}, End }
-enum State<D:BlockDevice> { Layout(InspectLayout<D>), Inode(ReadInode<D>,ReservedRanges), Reading(Reading<D>), Terminal }
+enum State<D:BlockDevice> { Layout(InspectLayout<D>), Inode(ReadInode<D>,ReservedRanges,bool), Reading(Reading<D>), Terminal }
 /// Read-only qualification path for connecting Linux algorithms to native I/O.
 /// This is NOT a mounted filesystem or a public NativeServices file capability:
-/// journal ownership/recovery and directory resolution are still separate gates.
+/// journal format/recovery and directory resolution are still separate gates.
 /// The same device owner moves through every stage; callers cannot mix a layout
 /// from one volume with an inode from another.
 pub struct InspectFile<D:BlockDevice> {state:State<D>,number:u32}
@@ -26,19 +27,29 @@ impl<D:BlockDevice> InspectFile<D> {
         match state {
             State::Layout(mut op)=>match op.poll()? {
                 None=>{self.state=State::Layout(op);Ok(None)},
-                Some(ranges)=>{self.state=State::Inode(ReadInode::start(op.into_device(),self.number)?,ranges);Ok(None)},
+                Some(ranges)=>{
+                    if self.number==ranges.journal {return Err(Error::Unsupported);}
+                    self.state=State::Inode(ReadInode::start(op.into_device(),ranges.journal)?,ranges,true);Ok(None)
+                },
             },
-            State::Inode(mut op,ranges)=>match op.poll()? {
-                None=>{self.state=State::Inode(op,ranges);Ok(None)},
+            State::Inode(mut op,ranges,reserving)=>match op.poll()? {
+                None=>{self.state=State::Inode(op,ranges,reserving);Ok(None)},
                 Some(inode)=>{
                     if inode.flags&0x80000==0 || inode.mode&0xf000!=0x8000 || inode.size.div_ceil(4096)>u64::from(u32::MAX) {return Err(Error::Unsupported);}
+                    if reserving && (inode.size==0 || inode.size%4096!=0) {return Err(Error::Corrupt);}
+                    let limit=if reserving {inode.size/4096} else {1u64<<32};
                     let root_depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     if root_depth>5 {return Err(Error::Corrupt);}
-                    self.state=State::Reading(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,pending:None,cache:Vec::new()});Ok(None)
+                    self.state=State::Reading(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,cache:Vec::new(),reserving,reserved:Vec::new(),nodes:Vec::new()});Ok(None)
                 }
             },
             State::Reading(mut reader)=>{
                 let result=reader.poll()?;
+                if matches!(result,Some(FileEvent::End)) && reader.reserving {
+                    let ranges=reader.ranges.include_journal(reader.reserved)?;
+                    self.state=State::Inode(ReadInode::start(reader.device,self.number)?,ranges,false);
+                    return Ok(None);
+                }
                 if !matches!(result,Some(FileEvent::End)) {self.state=State::Reading(reader);}
                 Ok(result)
             },
@@ -51,8 +62,16 @@ enum Pending {Node(u64),Data(u64)}
 struct Reading<D:BlockDevice> {
     device:D,inode:Inode,ranges:ReservedRanges,root_depth:u32,depth:u32,parent:u32,logical:u32,
     pending:Option<Pending>,cache:Vec<(u64,Vec<u8>)>,
+    limit:u64,reserving:bool,reserved:Vec<(u64,u64)>,nodes:Vec<u64>,
 }
 impl<D:BlockDevice> Reading<D> {
+    fn reserve(&mut self,first:u64,count:u64)->Result<(),Error> {
+        if self.reserved.len()>=65536 {return Err(Error::Unsupported);}
+        let end=first.checked_add(count).ok_or(Error::Corrupt)?;
+        if count==0 {return Err(Error::Corrupt);}
+        self.reserved.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        self.reserved.push((first,end));Ok(())
+    }
     fn poll(&mut self)->Result<Option<FileEvent>,Error> {
         let offset=u64::from(self.logical)*4096;
         if offset>=self.inode.size {return Ok(Some(FileEvent::End));}
@@ -65,7 +84,7 @@ impl<D:BlockDevice> Reading<D> {
             match pending {
                 Pending::Data(_)=>{
                     data.truncate((self.inode.size-offset).min(4096) as usize);
-                    self.logical+=1;self.depth=self.root_depth;self.parent=0;
+                    self.logical+=1;self.depth=self.root_depth;self.parent=0;self.limit=if self.reserving {self.inode.size/4096} else {1u64<<32};
                     return Ok(Some(FileEvent::Chunk{offset,bytes:data}));
                 }
                 Pending::Node(block)=>{
@@ -89,18 +108,37 @@ impl<D:BlockDevice> Reading<D> {
         // SAFETY: input is a complete owned root/node, callback context remains
         // shared and live, and C retains neither pointer. Output is exclusive.
         let kind=unsafe {aluminos_ext4_extent_step(input.as_ptr().cast(),input.len(),self.root_depth,self.depth,self.parent,self.logical,self.inode.seed,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast(),out.as_mut_ptr())};
+        if kind<0 {return Err(Error::Corrupt);}
+        // SAFETY: same bounded, live input as extent_step; this call retains nothing.
+        crate::status(unsafe {aluminos_ext4_extent_limit(input.as_ptr().cast(),input.len(),self.limit)})?;
         match kind {
             0|3=>{
+                if self.reserving {return Err(Error::Corrupt);}
                 let offset=u64::from(self.logical)*4096;
                 let len=(self.inode.size-offset).min(4096) as usize;
                 let mut bytes=Vec::new();bytes.try_reserve_exact(len).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;bytes.resize(len,0);
-                self.logical+=1;self.depth=self.root_depth;self.parent=0;
+                self.logical+=1;self.depth=self.root_depth;self.parent=0;self.limit=if self.reserving {self.inode.size/4096} else {1u64<<32};
                 Ok(Some(FileEvent::Chunk{offset,bytes}))
             }
-            1=>{self.device.try_read(out[0]*8,8).map_err(Error::Io)?;self.pending=Some(Pending::Data(out[0]));Ok(None)}
+            1=>{
+                if self.reserving {
+                    let remaining=out[1].checked_add(out[2]).and_then(|end|end.checked_sub(u64::from(self.logical))).ok_or(Error::Corrupt)?;
+                    if remaining==0 || remaining>self.inode.size/4096-u64::from(self.logical) {return Err(Error::Corrupt);}
+                    self.reserve(out[0],remaining)?;
+                    self.logical=self.logical.checked_add(u32::try_from(remaining).map_err(|_|Error::Corrupt)?).ok_or(Error::Corrupt)?;
+                    self.depth=self.root_depth;self.parent=0;self.limit=if self.reserving {self.inode.size/4096} else {1u64<<32};return Ok(None);
+                }
+                self.device.try_read(out[0]*8,8).map_err(Error::Io)?;self.pending=Some(Pending::Data(out[0]));Ok(None)
+            }
             2=>{
+                if self.reserving && !self.nodes.contains(&out[0]) {
+                    self.reserve(out[0],1)?;
+                    self.nodes.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                    self.nodes.push(out[0]);
+                }
                 self.depth=self.depth.checked_sub(1).ok_or(Error::Corrupt)?;
                 self.parent=u32::try_from(out[1]).map_err(|_|Error::Corrupt)?;
+                self.limit=self.limit.min(out[2]);
                 if self.cache.iter().any(|(b,_)|*b==out[0]) {return self.step_cached(out[0]);}
                 self.device.try_read(out[0]*8,8).map_err(Error::Io)?;self.pending=Some(Pending::Node(out[0]));Ok(None)
             }

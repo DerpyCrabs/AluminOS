@@ -31,9 +31,13 @@ def check(lib,superblock,root_inode,crc,image):
         test(leaf,0,0,logical,kind,expected=expected)
     for offset,fmt,value in [(0,'H',0),(2,'H',5),(4,'H',5),(6,'H',1),(16,'H',0),(20,'I',32768),(24,'I',1)]:
         bad=bytearray(leaf); struct.pack_into('<'+fmt,bad,offset,value); test(bad,0,0,0,-22)
+    bound=C.CDLL(str(lib)).aluminos_ext4_extent_limit
+    bound.argtypes=[C.c_void_p,C.c_size_t,C.c_uint64]
+    assert bound(bytes(leaf),60,11)==0
+    assert bound(bytes(leaf),60,10)!=0
     # Root index selects an external leaf; field encoding for index differs.
     index=node(60,1,[(4,500,0,0)])
-    test(index,1,1,4,2,expected=[500,4,0])
+    test(index,1,1,4,2,expected=[500,4,1<<32])
     external=node(4096,0,[(4,2,0,100)])
     seed=12345
     offset=12+12*((4096-12)//12)

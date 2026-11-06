@@ -22,6 +22,34 @@ impl BlockDevice for Disk {
         let mut data=vec![0;count as usize*512];
         self.file.seek(SeekFrom::Start(sector*512)).unwrap();self.file.read_exact(&mut data).unwrap();
         if self.trace.borrow().requests.len()==self.corrupt_request {data.fill(0);}
+        if self.corrupt_request==usize::MAX && self.trace.borrow().requests.len()==10 {
+            // Forge a valid-checksummed file inode pointing into the journal.
+            // Both inodes are in this fixture's first inode-table page.
+            let journal=7*256;
+            assert_eq!(u16::from_le_bytes(data[journal+46..journal+48].try_into().unwrap()),0);
+            let physical=u32::from_le_bytes(data[journal+60..journal+64].try_into().unwrap());
+            let file=11*256;let root=file+40;
+            data[root..root+60].fill(0);
+            data[root..root+2].copy_from_slice(&0xf30au16.to_le_bytes());
+            data[root+2..root+4].copy_from_slice(&1u16.to_le_bytes());
+            data[root+4..root+6].copy_from_slice(&4u16.to_le_bytes());
+            data[root+16..root+18].copy_from_slice(&17u16.to_le_bytes());
+            data[root+20..root+24].copy_from_slice(&physical.to_le_bytes());
+            let mut uuid=[0;16];self.file.seek(SeekFrom::Start(1024+104)).unwrap();self.file.read_exact(&mut uuid).unwrap();
+            let seed=crc32c(crc32c(crc32c(!0,&uuid),&12u32.to_le_bytes()),&data[file+100..file+104]);
+            data[file+124..file+126].fill(0);data[file+130..file+132].fill(0);
+            let checksum=crc32c(seed,&data[file..file+256]);
+            data[file+124..file+126].copy_from_slice(&(checksum as u16).to_le_bytes());
+            data[file+130..file+132].copy_from_slice(&((checksum>>16) as u16).to_le_bytes());
+            unsafe extern "C" {
+                fn aluminos_ext4_inode_view(superblock:*const u8,len:usize,capacity:u64,number:u32,raw:*const u8,raw_len:usize,output:*mut u64)->i32;
+            }
+            let mut superblock=[0;1024];self.file.seek(SeekFrom::Start(1024)).unwrap();self.file.read_exact(&mut superblock).unwrap();
+            let mut output=[0;2];
+            // SAFETY: live exact-size input buffers and exclusive two-u64 output.
+            assert_eq!(unsafe {aluminos_ext4_inode_view(superblock.as_ptr(),1024,self.file.metadata().unwrap().len(),12,data[file..file+256].as_ptr(),256,output.as_mut_ptr())},0,
+                "forged fixture must pass inode checksum validation before testing journal exclusion");
+        }
         Ok(Some(Completion::Read {sector,data}))
     }
 }
@@ -116,18 +144,19 @@ fn sparse_file_bytes_flow_through_native_io_without_repeated_metadata_reads() {
     }
     assert!(ended);assert_eq!(bytes.len(),17*4096);
     for block in 0..17 {assert_eq!(&bytes[block*4096..(block+1)*4096],&vec![if block%2==0 {65+block as u8} else {0};4096]);}
-    // layout(2), inode(4), one external leaf, nine data blocks; holes perform no I/O.
-    assert_eq!(trace.borrow().requests.len(),16);
+    // layout(2), journal inode(4), file inode(4), one leaf, nine data blocks.
+    // Journal data extents are reserved without reading their contents.
+    assert_eq!(trace.borrow().requests.len(),20);
 }
 
 #[test]
 fn corrupt_external_extent_never_reaches_data_reads() {
     use aluminos_ext4::{InspectFile,FileEvent};
-    let (disk,trace)=setup(7);let mut op=InspectFile::start(disk,12).unwrap();
-    for _ in 0..30 {
+    let (disk,trace)=setup(11);let mut op=InspectFile::start(disk,12).unwrap();
+    for _ in 0..50 {
         match op.poll() {
             Ok(None)=>{},Err(Error::Corrupt)=>{
-                assert_eq!(trace.borrow().requests.len(),7);
+                assert_eq!(trace.borrow().requests.len(),11);
                 let polls=trace.borrow().polls;
                 assert!(matches!(op.poll(),Err(Error::State)));
                 assert_eq!(trace.borrow().polls,polls);return;
@@ -135,4 +164,23 @@ fn corrupt_external_extent_never_reaches_data_reads() {
         }
     }
     panic!("operation did not terminate");
+}
+
+fn crc32c(mut crc:u32,bytes:&[u8])->u32 {
+    for &byte in bytes {crc^=u32::from(byte);for _ in 0..8 {crc=(crc>>1)^if crc&1!=0 {0x82f63b78} else {0};}}
+    crc
+}
+#[test]
+fn valid_checksum_cannot_authorize_file_alias_into_journal() {
+    use aluminos_ext4::InspectFile;
+    let (disk,trace)=setup(usize::MAX);let mut op=InspectFile::start(disk,12).unwrap();
+    for _ in 0..100 {
+        match op.poll() {
+            Ok(None)=>{},Err(Error::Corrupt)=>{
+                assert_eq!(trace.borrow().requests.len(),10);
+                assert!(matches!(op.poll(),Err(Error::State)));return;
+            },other=>panic!("journal bytes escaped: {other:?}"),
+        }
+    }
+    panic!("unterminated journal alias check");
 }
