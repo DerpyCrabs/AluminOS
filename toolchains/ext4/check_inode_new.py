@@ -56,4 +56,29 @@ def check(lib, image, crc):
         bad=bytearray(superblock);struct.pack_into('<H',bad,350,extra)
         struct.pack_into('<I',bad,1020,crc(0xffffffff,bytes(bad[:1020]),1020))
         invoke(s=bytes(bad))
+    # Directory inode serialization is independently compared with debugfs,
+    # including its extent root, block count, link count and both checksums.
+    debug('mkdir /new-directory')
+    number=int(re.search(rb'Inode: (\d+)',debug('stat /new-directory'))[1])
+    offset=table*4096+(number-1)*256
+    with sample.open('rb') as disk:
+        disk.seek(1024);directory_super=disk.read(1024)
+        disk.seek(offset);directory_inode=disk.read(256)
+    physical=struct.unpack_from('<I',directory_inode,60)[0]|struct.unpack_from('<H',directory_inode,58)[0]<<32
+    callback=C.CFUNCTYPE(C.c_int,C.c_void_p,C.c_uint64,C.c_uint32)
+    allow=callback(lambda owner,block,count:int(block==physical and count==1))
+    reject=callback(lambda owner,block,count:0)
+    directory=library.aluminos_ext4_directory_inode
+    directory.argtypes=native.argtypes+[C.c_uint64,callback,C.c_void_p];directory.restype=C.c_int
+    args=(0x41ed,65537,70000,123,123456789,123456789)
+    for name,value in [('mode','040755'),('uid','65537'),('gid','70000'),('generation','123')]+[(n,v) for t in ('atime','mtime','ctime','crtime') for n,v in [(t,'@123456789'),(t+'_extra',str(123456789<<2))]]:
+        debug('set_inode_field /new-directory '+name+' '+value)
+    with sample.open('rb') as disk:disk.seek(offset);expected=disk.read(256)
+    output=C.create_string_buffer(b'\xa5'*256,256)
+    assert directory(directory_super,1024,sample.stat().st_size,number,output,256,*args,physical,allow,None)==0;calls+=1
+    assert output.raw==expected,[(i,a,b) for i,(a,b) in enumerate(zip(output.raw,expected)) if a!=b][:16]
+    for block,validator in [(0,allow),(sample.stat().st_size//4096,allow),(physical,reject)]:
+        output=C.create_string_buffer(b'\xa5'*256,256)
+        assert directory(directory_super,1024,sample.stat().st_size,number,output,256,*args,block,validator,None)!=0;calls+=1
+        assert output.raw==b'\xa5'*256
     return calls

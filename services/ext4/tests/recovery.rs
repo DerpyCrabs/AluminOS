@@ -2259,12 +2259,83 @@ fn create_file_power_cuts_never_publish_unallocated_or_uninitialized_inodes(){
 #[test]
 fn create_file_write_or_flush_failure_never_acknowledges(){
     use aluminos_ext4::{ReadSession,SessionEvent};
-    for flush in [false,true]{
+    for (flush,directory) in [(false,false),(true,false),(false,true),(true,true)]{
         let (disk,state)=setup();let disk=clean_disk(disk);let (session,_)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
         session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
         {let mut s=state.borrow_mut();s.fail_write=!flush;s.fail_flush=flush;}
-        session.create(root,"failed",create_options()).unwrap();let mut failed=false;
+        let mut options=create_options();if directory{options.mode=0x41ed;}session.create(root,"failed",options).unwrap();let mut failed=false;
         for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed create acknowledged")}}assert!(failed);assert!(session.release().is_err());
         let stable=state.borrow().stable.clone();let dirty=stable[&2][96]&4!=0;let disk=fresh_stable(stable);drop(if dirty{clean_disk(disk)}else{disk});
     }
+}
+
+#[test]
+fn mkdir_allocates_directory_and_supports_nested_creation_with_live_orphans(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        let mut options=create_options();options.mode=0x41ed;
+        session.create(root,"new-dir",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        session.open_directory("/new-dir").unwrap();let SessionEvent::Opened(dir)=session_event(&mut session)else{panic!("dir")};
+        assert_eq!(session.len(dir),Ok(4096));
+        session.create(dir,"nested",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        session.open_directory("/new-dir/nested").unwrap();let SessionEvent::Opened(nested)=session_event(&mut session)else{panic!("nested")};
+        session.create(nested,"data",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        session.open_path("/new-dir/nested/data").unwrap();let SessionEvent::Opened(file)=session_event(&mut session)else{panic!("file")};
+        session.append(file,b"new directory payload",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
+        session.close(file).unwrap();session.close(nested).unwrap();session.close(dir).unwrap();session.close(root).unwrap();
+        session.close(old).unwrap();if orphan{assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==old));}assert!(session.release().is_ok());
+        let path=save_image(&state.borrow(),&format!("mkdir-{orphan}"));
+        let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+        let read=std::process::Command::new("debugfs").args(["-R","cat /new-dir/nested/data"]).arg(&path).output().unwrap();assert_eq!(read.stdout,b"new directory payload");
+        let stat=std::process::Command::new("debugfs").args(["-R","stat /new-dir"]).arg(path).output().unwrap();let text=String::from_utf8_lossy(&stat.stdout);assert!(text.contains("65537")&&text.contains("70000")&&text.contains("Links: 3"),"{text}");
+    }
+}
+#[test]
+fn mkdir_power_cuts_preserve_allocation_dot_entries_and_parent_links(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,_)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        let mut options=create_options();options.mode=0x41ed;session.create(root,"atomic-dir",options).unwrap();let mut cuts=Vec::new();let mut finished=false;
+        for _ in 0..10000{
+            let done=session.poll().unwrap();let ack=matches!(done,Some(SessionEvent::Created{..}));assert!(done.is_none()||ack);
+            let s=state.borrow();cuts.push((s.stable.clone(),ack));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));
+            if ack{finished=true;break}
+        }
+        assert!(finished);
+        cuts.dedup();
+        for (index,(stable,ack)) in cuts.into_iter().enumerate(){
+            let (disk,reboot)=setup();reboot.borrow_mut().stable=stable;let dirty=reboot.borrow().stable[&2][96]&4!=0;
+            let disk=if orphan{clear_orphans(disk)}else if dirty{clean_disk(disk)}else{disk};
+            let (read,old)=ReadSession::from_handle(open_named(disk,"/lost+found/nested")).unwrap();let mut read=read.into_writable().ok().unwrap();read.open_directory("/atomic-dir").unwrap();
+            let mut exists=false;let mut resolved=false;
+            for _ in 0..1000{match read.poll(){Ok(None)=>{},Ok(Some(SessionEvent::Opened(id)))=>{assert_eq!(read.len(id),Ok(4096));read.close(id).unwrap();exists=true;resolved=true;break},Err(Error::NotFound)=>{resolved=true;break},_=>panic!("invalid new directory")}}
+            assert!(resolved);if ack{assert!(exists)}read.close(old).unwrap();assert!(read.release().is_ok());
+            let path=save_image(&reboot.borrow(),&format!("mkdir-cut-{orphan}-{index}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+        }
+    }
+}
+
+#[test]
+fn mkdir_allocation_and_parent_link_limits_leave_no_partial_inode(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for orphan in [false,true]{for links in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        if links{patch_named_inode(&state,"/",2,|raw|raw[26..28].copy_from_slice(&65000u16.to_le_bytes()));}else{alter_allocation_bitmap(&state,0);}
+        let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        let stable=state.borrow().stable.clone();let writes=state.borrow().writes;
+        let mut options=create_options();options.mode=0x41ed;session.create(root,"rejected-dir",options).unwrap();let mut rejected=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(error)=>{assert_eq!(error,if links{Error::TooManyLinks}else{Error::NoSpace});rejected=true;break},_=>panic!("invalid mkdir accepted")}}
+        assert!(rejected);assert_eq!(state.borrow().stable,stable);assert_eq!(state.borrow().writes,writes);
+        session.overwrite_at(file,0,b"safe",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
+        session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"safe"));
+        session.close(file).unwrap();if orphan{assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==file));}
+        session.close(root).unwrap();assert!(session.release().is_ok());
+    }}
 }

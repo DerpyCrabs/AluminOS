@@ -636,8 +636,8 @@ int aluminos_ext4_inode_find(const void *super,size_t slen,uint64_t capacity,uin
 }
 /* Only privately stage bitmap/counters. The caller must initialize this inode
  * and publish its directory entry in the SAME transaction. No I/O is hidden. */
-int aluminos_ext4_inode_claim(void *super,size_t slen,uint64_t capacity,uint32_t number,
-                              void *descriptor,size_t dlen,void *data,size_t length) {
+static int native_inode_claim(void *super,size_t slen,uint64_t capacity,uint32_t number,
+                              void *descriptor,size_t dlen,void *data,size_t length,int directory) {
     if(!super||!descriptor||!data||dlen!=64)return -EINVAL;
     struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
     int error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
@@ -649,23 +649,39 @@ int aluminos_ext4_inode_claim(void *super,size_t slen,uint64_t capacity,uint32_t
     if(!ext4_free_inodes_count(&sb,&gd)||!es.s_free_inodes_count)return -ENOSPC;
     union {uint32_t align[1024];unsigned char bytes[4096];} bitmap;
     __builtin_memcpy(bitmap.bytes,data,4096);
+    if(directory&&ext4_used_dirs_count(&sb,&gd)>es.s_inodes_per_group-ext4_free_inodes_count(&sb,&gd))return -EINVAL;
     mb_set_bits(bitmap.bytes,bit,1);native_allocate_inode_count(&sb,&gd,bit+1);
+    if(directory)native_allocate_directory_count(&sb,&gd);
     struct buffer_head bh={bitmap.bytes};ext4_inode_bitmap_csum_set(&sb,&gd,&bh);ext4_group_desc_csum_set(&sb,group,&gd);
     es.s_free_inodes_count--;es.s_checksum=ext4_superblock_csum(&es);
     __builtin_memcpy(super,&es,1024);__builtin_memcpy(descriptor,&gd,64);__builtin_memcpy(data,bitmap.bytes,4096);
     return 0;
 }
 
+int aluminos_ext4_inode_claim(void *s,size_t len,uint64_t capacity,uint32_t number,void *gd,size_t dlen,void *bitmap,size_t blen) {
+    return native_inode_claim(s,len,capacity,number,gd,dlen,bitmap,blen,0);
+}
+int aluminos_ext4_directory_claim(void *s,size_t len,uint64_t capacity,uint32_t number,void *gd,size_t dlen,void *bitmap,size_t blen) {
+    return native_inode_claim(s,len,capacity,number,gd,dlen,bitmap,blen,1);
+}
+int aluminos_ext4_directory_parent(void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,uint64_t seconds,uint32_t ns) {
+    return native_inode_touch(s,len,capacity,number,raw,rlen,seconds,ns,0x4000,1,1,0);
+}
+
 
 int aluminos_ext4_extent_new_root(void *,size_t);
-/* Serialize a new empty regular inode into private memory. The caller must
+int aluminos_ext4_extent_insert(void *,size_t,uint32_t,uint64_t,uint32_t,uint32_t,uint64_t,uint32_t,int,int (*)(void *,uint64_t,uint32_t),void *);
+/* Serialize a new regular inode or one-block directory into private memory.
+ * The caller must
  * journal this output with its allocation bitmap and first directory name.
  * No old free-inode bytes, xattrs or stale ownership survive initialization. */
-int aluminos_ext4_inode_new(const void *super,size_t slen,uint64_t capacity,uint32_t number,
+static int native_inode_new(const void *super,size_t slen,uint64_t capacity,uint32_t number,
                             void *data,size_t length,uint16_t mode,uint32_t uid,uint32_t gid,
-                            uint32_t generation,uint64_t seconds,uint32_t ns) {
+                            uint32_t generation,uint64_t seconds,uint32_t ns,uint64_t physical,
+                            int (*valid)(void *,uint64_t,uint32_t),void *owner) {
     if(!data||length!=256)return -EINVAL;
-    if((mode&0xf000)!=0x8000||(mode&06000)||!generation||seconds>0x7fffffff||ns>=1000000000)return -EOPNOTSUPP;
+    int directory=physical!=0;
+    if((mode&0xf000)!=(directory?0x4000:0x8000)||(mode&06000)||!generation||seconds>0x7fffffff||ns>=1000000000)return -EOPNOTSUPP;
     struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
     int error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
     if(number<es.s_first_ino||number>es.s_inodes_count||number==es.s_journal_inum)return -EINVAL;
@@ -680,11 +696,26 @@ int aluminos_ext4_inode_new(const void *super,size_t slen,uint64_t capacity,uint
     raw->i_flags=cpu_to_le32(0x80000U);
     raw->i_atime=raw->i_ctime=raw->i_mtime=raw->i_crtime=cpu_to_le32((uint32_t)seconds);
     raw->i_atime_extra=raw->i_ctime_extra=raw->i_mtime_extra=raw->i_crtime_extra=cpu_to_le32(ns<<2);
-    struct inode inode={.i_sb=&sb,.i_nlink=1};
+    struct inode inode={.i_sb=&sb,.i_nlink=directory?2:1};
     native_inode_links_set(raw,&inode);ext4_isize_set(raw,0);
     error=aluminos_ext4_extent_new_root(raw->i_block,60);if(error)return error;
     struct ext4_inode_info ei={.i_csum_seed=ext4_chksum(sbi.s_csum_seed,&number,4),.i_extra_isize=extra};
     ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
+    if(directory){
+        if(!valid||physical>=blocks)return -EINVAL;
+        error=aluminos_ext4_extent_insert(raw->i_block,60,0,0xffffffffU,ei.i_csum_seed,0,physical,1,0,valid,owner);if(error)return error;
+        ei.vfs_inode=(struct inode){.i_sb=&sb,.i_blocks=8,.i_blkbits=12,.native_flags=raw->i_flags};
+        error=ext4_inode_blocks_set(raw,&ei);if(error)return error;
+        ext4_isize_set(raw,4096);
+    }
     ext4_inode_csum_set(&inode,raw,&ei);
     __builtin_memcpy(data,storage.bytes,256);return 0;
+}
+
+int aluminos_ext4_inode_new(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,uint16_t mode,uint32_t uid,uint32_t gid,uint32_t generation,uint64_t seconds,uint32_t ns) {
+    return native_inode_new(s,len,capacity,number,raw,rlen,mode,uid,gid,generation,seconds,ns,0,NULL,NULL);
+}
+int aluminos_ext4_directory_inode(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t rlen,uint16_t mode,uint32_t uid,uint32_t gid,uint32_t generation,uint64_t seconds,uint32_t ns,uint64_t physical,int (*valid)(void *,uint64_t,uint32_t),void *owner) {
+    if(!physical)return -EINVAL;
+    return native_inode_new(s,len,capacity,number,raw,rlen,mode,uid,gid,generation,seconds,ns,physical,valid,owner);
 }
