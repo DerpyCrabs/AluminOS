@@ -3,6 +3,7 @@
 
 This verifies the workload/oracle, not native mlibc, ext4, or crash recovery.
 The native entry is the same source without ALUMINOS_HOST_REFERENCE.
+Runner dependency: SQLite development headers/library (Debian libsqlite3-dev).
 """
 import hashlib
 import json
@@ -18,7 +19,7 @@ def run(output):
     source = Path(__file__).with_name('filesystem_program.c').resolve()
     binary = output / 'filesystem-program'
     compile_command = [os.environ.get('CC', 'cc'), '-std=c11', '-Wall', '-Wextra',
-                       '-Werror', '-O2', '-DALUMINOS_HOST_REFERENCE', str(source), '-o', str(binary)]
+                       '-Werror', '-O2', '-DALUMINOS_HOST_REFERENCE', str(source), '-lsqlite3', '-o', str(binary)]
     command = [str(binary), str(output / 'work')]
     receipt = {'source_sha256': hashlib.sha256(source.read_bytes()).hexdigest(),
                'compile': compile_command, 'run': command, 'passed': False,

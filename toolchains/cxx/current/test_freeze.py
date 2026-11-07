@@ -25,7 +25,7 @@ class ClosureTests(unittest.TestCase):
 
     def test_native_filesystem_closure_excludes_browser_resources_and_entries(self):
         records = []
-        for name in ('libAluminOSFilesystemProgram.a', 'libc++.a', 'libc++abi.a', 'libc.a', 'allocator-bridge.o'):
+        for name in ('libAluminOSFilesystemProgram.a', 'libsqlite3.a', 'libc++.a', 'libc++abi.a', 'libc.a', 'allocator-bridge.o'):
             path = self.root/name; path.write_bytes(name.encode())
             records.append(dict(name=name, source=str(path), sha256=m.sha(path)))
         data = dict(schema=1, kind='aluminos-native-x86_64', entry='ext4', inputs=records)

@@ -23,6 +23,7 @@ def package(manifest, digest, output, git=False):
         raise ValueError('expected current runtime donor')
     names = ('libc++.a', 'libc++abi.a', 'libc.a', 'allocator-bridge.o')
     if git: names = ('libz.a', *names)
+    else: names = ('libsqlite3.a', *names)
     selected = []
     for name in names:
         records = [r for r in donor['inputs'] if r['name'] == name]

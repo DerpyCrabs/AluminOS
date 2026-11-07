@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,55 @@
 #include <unistd.h>
 
 #define CHECK(expression) do { if (!(expression)) return __LINE__; } while (0)
+static int sql(sqlite3 *db,const char *text)
+{
+    char *error=NULL;
+    int rc=sqlite3_exec(db,text,NULL,NULL,&error);
+    if(rc!=SQLITE_OK) fprintf(stderr,"SQLite rc=%d extended=%d: %s: %s\n",rc,sqlite3_extended_errcode(db),text,error?error:sqlite3_errmsg(db));
+    sqlite3_free(error);return rc;
+}
+static int database_program(const char *directory)
+{
+    char path[4096];CHECK(snprintf(path,sizeof(path),"%s/profile.db",directory)>0);
+    sqlite3 *db=NULL,*other=NULL;
+    CHECK(sqlite3_open(path,&db)==SQLITE_OK);
+    CHECK(sql(db,"PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; CREATE TABLE profile(origin TEXT PRIMARY KEY,value BLOB NOT NULL)")==SQLITE_OK);
+    sqlite3_stmt *statement=NULL;
+    CHECK(sqlite3_prepare_v2(db,"PRAGMA journal_mode",-1,&statement,NULL)==SQLITE_OK);
+    CHECK(sqlite3_step(statement)==SQLITE_ROW && strcmp((const char*)sqlite3_column_text(statement,0),"delete")==0);
+    CHECK(sqlite3_finalize(statement)==SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(db,"PRAGMA synchronous",-1,&statement,NULL)==SQLITE_OK);
+    CHECK(sqlite3_step(statement)==SQLITE_ROW && sqlite3_column_int(statement,0)==3);
+    CHECK(sqlite3_finalize(statement)==SQLITE_OK);
+    CHECK(sql(db,"BEGIN IMMEDIATE; INSERT INTO profile VALUES('https://a.example',x'000102ff'); COMMIT")==SQLITE_OK);
+    CHECK(sqlite3_open(path,&other)==SQLITE_OK);
+    CHECK(sql(other,"PRAGMA synchronous=EXTRA")==SQLITE_OK);
+    CHECK(sql(db,"BEGIN IMMEDIATE; UPDATE profile SET value=x'cc'")==SQLITE_OK);
+    CHECK(sqlite3_exec(other,"BEGIN IMMEDIATE",NULL,NULL,NULL)==SQLITE_BUSY);
+    CHECK(sql(db,"ROLLBACK")==SQLITE_OK);
+    CHECK(sql(other,"BEGIN IMMEDIATE; INSERT INTO profile VALUES('https://b.example',x'040506'); INSERT INTO profile VALUES('https://c.example',zeroblob(131089)); COMMIT")==SQLITE_OK);
+    CHECK(sqlite3_close(other)==SQLITE_OK && sqlite3_close(db)==SQLITE_OK);
+    CHECK(sqlite3_open(path,&db)==SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(db,"SELECT origin,hex(value) FROM profile WHERE origin!='https://c.example' ORDER BY origin",-1,&statement,NULL)==SQLITE_OK);
+    CHECK(sqlite3_step(statement)==SQLITE_ROW);
+    CHECK(strcmp((const char*)sqlite3_column_text(statement,0),"https://a.example")==0);
+    CHECK(strcmp((const char*)sqlite3_column_text(statement,1),"000102FF")==0);
+    CHECK(sqlite3_step(statement)==SQLITE_ROW);
+    CHECK(strcmp((const char*)sqlite3_column_text(statement,0),"https://b.example")==0);
+    CHECK(strcmp((const char*)sqlite3_column_text(statement,1),"040506")==0);
+    CHECK(sqlite3_step(statement)==SQLITE_DONE && sqlite3_finalize(statement)==SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(db,"SELECT value FROM profile WHERE origin='https://c.example'",-1,&statement,NULL)==SQLITE_OK);
+    CHECK(sqlite3_step(statement)==SQLITE_ROW && sqlite3_column_bytes(statement,0)==131089);
+    const unsigned char *blob=sqlite3_column_blob(statement,0);CHECK(blob!=NULL);
+    for(unsigned i=0;i<131089;++i) CHECK(blob[i]==0);
+    CHECK(sqlite3_step(statement)==SQLITE_DONE && sqlite3_finalize(statement)==SQLITE_OK);
+    CHECK(sqlite3_prepare_v2(db,"PRAGMA integrity_check",-1,&statement,NULL)==SQLITE_OK);
+    CHECK(sqlite3_step(statement)==SQLITE_ROW && strcmp((const char*)sqlite3_column_text(statement,0),"ok")==0);
+    CHECK(sqlite3_step(statement)==SQLITE_DONE && sqlite3_finalize(statement)==SQLITE_OK);
+    CHECK(sqlite3_close(db)==SQLITE_OK);
+    CHECK(unlink(path)==0);
+    return 0;
+}
 static int filesystem_program(const char *path)
 {
     int nullfd = open("/dev/null", O_RDWR);
@@ -156,6 +206,7 @@ static int filesystem_program(const char *path)
     for(unsigned i=9;i<4096;++i) CHECK(retained[i]==0);
     CHECK(munmap(retained,4096)==0);
     CHECK(fsync(dir) == 0 && close(dir) == 0);
+    int database_result=database_program(path);if(database_result)return database_result;
     CHECK(rmdir(path) == 0);
     return 0;
 }

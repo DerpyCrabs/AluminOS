@@ -26,7 +26,7 @@ def validate(manifest, expected):
     names = [r['name'] for r in records]
     entry = data.get('entry', 'probe')
     if data['kind'] == 'aluminos-native-x86_64':
-        expected_names = ['libAluminOSFilesystemProgram.a', *(['libAluminOSGit.a', 'libz.a'] if entry == 'ext4-git' else []), 'libc++.a', 'libc++abi.a', 'libc.a', 'allocator-bridge.o']
+        expected_names = ['libAluminOSFilesystemProgram.a', *(['libAluminOSGit.a', 'libz.a'] if entry == 'ext4-git' else ['libsqlite3.a']), 'libc++.a', 'libc++abi.a', 'libc.a', 'allocator-bridge.o']
         if entry not in ('ext4', 'ext4-git') or 'resources' in data or names != expected_names:
             raise ValueError('invalid native filesystem program closure')
     elif entry not in ('browser', 'probe'):
