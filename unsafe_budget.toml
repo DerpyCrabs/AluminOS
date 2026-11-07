@@ -943,3 +943,5 @@ version = 1
 "toolchains/mesa/stream_tests.rs" = 5
 "drivers/block/src/partition.rs" = 0
 "drivers/block/tests/partition.rs" = 0
+"drivers/block/src/gpt.rs" = 0
+"drivers/block/tests/gpt.rs" = 0

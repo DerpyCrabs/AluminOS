@@ -55,3 +55,4 @@ pub trait BlockDevice {
 
 pub mod cache;
 pub mod partition;
+pub mod gpt;
