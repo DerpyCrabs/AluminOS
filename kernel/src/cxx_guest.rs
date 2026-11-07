@@ -347,7 +347,10 @@ pub unsafe fn run(
                 startup: Startup { argc: 1, argv: argv.as_mut_ptr(), envc: 0, envp: envp.as_mut_ptr() },
                 cwd: b"/", fini, allocator: Allocator {
                     allocate: aluminos_personality_path_allocate, free: aluminos_personality_path_free },
-                stat: StatPolicy { storage: if cfg!(feature="test-cxx-ext4"){1}else{0}, device: 1, principal: Principal { uid: if cfg!(feature="test-cxx-ext4"){1000}else{0}, gid: if cfg!(feature="test-cxx-ext4"){1000}else{0} },
+                stat: StatPolicy { volumes: if cfg!(feature="test-cxx-ext4") {
+                    &[aluminos_libc_native_runtime::activation::StorageDevice{storage:0,device:1},
+                      aluminos_libc_native_runtime::activation::StorageDevice{storage:1,device:2}]
+                } else {&[aluminos_libc_native_runtime::activation::StorageDevice{storage:0,device:1}]}, principal: Principal { uid: if cfg!(feature="test-cxx-ext4"){1000}else{0}, gid: if cfg!(feature="test-cxx-ext4"){1000}else{0} },
                     block_size: 4096, read_mode: 0o400, write_mode: 0o200, execute_mode: 0o100, diagnostic_device: 2 },
             }, streams) })));
             require(RUNTIME.install(runtime));

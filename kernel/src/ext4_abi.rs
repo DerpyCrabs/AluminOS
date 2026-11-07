@@ -38,7 +38,7 @@ pub fn qualify(backend:&'static Backend,channel:&Channel<'_>,thread:&dyn Thread)
         // mutable startup storage become permanent before any exported call.
         Box::leak(Box::new(unsafe{Runtime::<Backend,16,8,2>::new(backend,Config{
             startup:Startup{argc:1,argv:argv.as_mut_ptr(),envc:0,envp:envp.as_mut_ptr()},cwd:b"/",fini:&[],
-            allocator:Allocator{allocate,free},stat:StatPolicy{storage:1,device:1,principal:Principal{uid:1000,gid:1000},
+            allocator:Allocator{allocate,free},stat:StatPolicy{volumes: &[aluminos_libc_native_runtime::activation::StorageDevice { storage: 1, device: 1 }],principal:Principal{uid:1000,gid:1000},
                 block_size:4096,read_mode:0o400,write_mode:0o200,execute_mode:0o100,diagnostic_device:2},
         },[None,None,None])}?))};
     ACTIVE.install(runtime)?;

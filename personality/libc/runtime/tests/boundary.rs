@@ -71,8 +71,7 @@ fn config() -> Config {
         fini: &[fini_a, fini_b],
         allocator: Allocator { allocate, free },
         stat: StatPolicy {
-            storage: 2,
-            device: 91,
+            volumes: &[aluminos_libc_native_runtime::activation::StorageDevice { storage: 2, device: 91 }],
             principal: Principal { uid: 12, gid: 34 },
             block_size: 4096,
             read_mode: 0o444,
@@ -685,6 +684,21 @@ fn activation_rejects_bad_vectors_and_policy() {
             Runtime::<_, 8, 8, 8>::new(b, c, [None, None, None]),
             Err(Error::Invalid)
         ));
+        use aluminos_libc_native_runtime::activation::StorageDevice;
+        for volumes in [
+            &[][..],
+            &[StorageDevice{storage:2,device:0}][..],
+            &[StorageDevice{storage:2,device:91},StorageDevice{storage:2,device:92}][..],
+            &[StorageDevice{storage:2,device:91},StorageDevice{storage:3,device:91}][..],
+        ] {
+            let mut c=config();c.stat.volumes=volumes;
+            assert!(matches!(Runtime::<_,8,8,8>::new(b,c,[None,None,None]),Err(Error::Invalid)));
+        }
+        let volumes=Box::leak(Box::new(core::array::from_fn::<_,17,_>(|i|StorageDevice{storage:i as u64,device:i as u64+1})));
+        let mut c=config();c.stat.volumes=volumes;
+        assert!(matches!(Runtime::<_,8,8,8>::new(b,c,[None,None,None]),Err(Error::Invalid)));
+        let mut c=config();c.stat.volumes=&[StorageDevice{storage:2,device:91},StorageDevice{storage:3,device:92}];
+        assert!(Runtime::<_,8,8,8>::new(b,c,[None,None,None]).is_ok());
         let mut c = config();
         c.stat.block_size = 0;
         assert!(matches!(

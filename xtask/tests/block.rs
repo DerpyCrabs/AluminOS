@@ -398,7 +398,10 @@ fn git_oracle_requires_real_repository_and_rejects_missing_head(){
     debug(disk.path(),format!("write {} /native/checkout/tracked.bin",captured.display()));
     assert!(disk.verify().is_err(),"empty checkout cannot pass");
     debug(disk.path(),"rm /native/checkout/tracked.bin".into());
-    debug(disk.path(),format!("write {} /native/checkout/tracked.bin",directory.join("git-payload.bin").display()));disk.verify().unwrap();
+    debug(disk.path(),format!("write {} /native/checkout/tracked.bin",directory.join("git-payload.bin").display()));
+    // debugfs inherits the source file mode; the reference fixture must match
+    // the native caller's explicit umask instead of the runner host's mask.
+    debug(disk.path(),"set_inode_field /native/checkout/tracked.bin mode 0100644".into());disk.verify().unwrap();
     debug(disk.path(),"set_inode_field /native/checkout/tracked.bin mode 0100666".into());
     assert!(disk.verify().is_err(),"wrong checkout permissions cannot pass");
     debug(disk.path(),"set_inode_field /native/checkout/tracked.bin mode 0100644".into());disk.verify().unwrap();

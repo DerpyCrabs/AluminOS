@@ -532,7 +532,7 @@ fn setup(boot: Boot) -> Started {
     let runtime: &'static Runtime = Box::leak(Box::new(require(unsafe {Runtime::new(backend,Config {
         startup:Startup {argc:1,argv:argv.as_mut_ptr(),envc:0,envp:envp.as_mut_ptr()},cwd:b"/",fini,
         allocator:Allocator {allocate:aluminos_personality_path_allocate,free:aluminos_personality_path_free},
-        stat:StatPolicy {storage:0,device:1,principal:Principal {uid:0,gid:0},block_size:4096,
+        stat:StatPolicy {volumes: &[aluminos_libc_native_runtime::activation::StorageDevice { storage: 0, device: 1 }],principal:Principal {uid:0,gid:0},block_size:4096,
             read_mode:0o400,write_mode:0o200,execute_mode:0o100,diagnostic_device:2},
     },streams)})));
     require(runtime.configure_browser(aluminos_libc_native_runtime::browser::BrowserConfig {

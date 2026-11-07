@@ -38,6 +38,9 @@ static int filesystem_program(const char *path)
         CHECK(created>=0);
         CHECK(write(created,"created",7)==7);
         CHECK(fstat(created,&nullstat)==0 && (nullstat.st_mode&0777)==0400);
+#ifndef ALUMINOS_HOST_REFERENCE
+        CHECK(nullstat.st_dev==2); // Explicit native persistent-volume mapping.
+#endif
         errno=0;CHECK(open(path,O_WRONLY|O_CREAT,0600)==-1 && errno==EACCES);
         CHECK(close(created)==0);
         int reopened=open(path,O_RDONLY);

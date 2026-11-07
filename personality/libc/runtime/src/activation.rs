@@ -32,12 +32,15 @@ pub struct Principal {
 }
 /// Explicit logical filesystem reporting. Persisted attributes, when supplied,
 /// retain real ownership, mode and allocation; synthetic objects use this policy.
-/// `storage` selects native metadata's storage
-/// value; `device` is a configured logical filesystem identity, not that value.
+/// Each entry binds an admitted native storage identity to a distinct logical
+/// device. These reporting bindings do not grant filesystem access: the native
+/// backend must authenticate the file capability before producing metadata.
+#[derive(Clone, Copy)]
+pub struct StorageDevice { pub storage:u64, pub device:u64 }
+/// Immutable mount identity table, shared by every stat path in this runtime.
 #[derive(Clone, Copy)]
 pub struct StatPolicy {
-    pub storage: u64,
-    pub device: u64,
+    pub volumes: &'static [StorageDevice],
     pub principal: Principal,
     pub block_size: u64,
     pub read_mode: u32,
@@ -47,6 +50,10 @@ pub struct StatPolicy {
 }
 impl StatPolicy {
     fn validate(self) -> Result<()> {
+        if self.volumes.is_empty() || self.volumes.len()>16 || self.volumes.iter().enumerate().any(|(i,v)|
+            v.device==0 || self.volumes[..i].iter().any(|old|old.storage==v.storage||old.device==v.device)) {
+            return Err(Error::Invalid);
+        }
         if self.block_size == 0
             || self.block_size > i64::MAX as u64
             || self.read_mode & !0o444 != 0
@@ -59,9 +66,9 @@ impl StatPolicy {
     }
     pub fn convert(self, m: Metadata) -> Result<abi::Stat> {
         let native_device = m.storage == 0 && matches!(m.kind, FileKind::Null | FileKind::Diagnostic);
-        if m.storage != self.storage && !native_device {
-            return Err(Error::Unsupported);
-        }
+        let device=if native_device{0}else{
+            self.volumes.iter().find(|v|v.storage==m.storage).ok_or(Error::Unsupported)?.device
+        };
         let size = i64::try_from(m.length).map_err(|_| Error::Overflow)?;
         let time = |t: Timestamp| -> Result<abi::Timespec> {
             if t.nanos >= 1_000_000_000 {
@@ -90,7 +97,7 @@ impl StatPolicy {
                 (m.length / 512 + u64::from(m.length % 512 != 0)) as i64)
         };
         Ok(abi::Stat {
-            device: if native_device { 0 } else { self.device },
+            device,
             inode: m.object,
             links: m.links.try_into().map_err(|_| Error::Overflow)?,
             mode: kind | mode,

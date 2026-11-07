@@ -235,7 +235,7 @@ fn persistent_filesystem_errors_remain_distinct_from_memory_and_io_failures() {
 #[test]
 fn symlink_metadata_and_directory_records_preserve_the_link_kind() {
     use aluminos_libc_native_runtime::{activation::{StatPolicy,Principal},directory};
-    let policy=StatPolicy{storage:2,device:91,principal:Principal{uid:12,gid:34},
+    let policy=StatPolicy{volumes: &[aluminos_libc_native_runtime::activation::StorageDevice { storage: 2, device: 91 }],principal:Principal{uid:12,gid:34},
         block_size:4096,read_mode:0o444,write_mode:0o222,execute_mode:0o111,diagnostic_device:92};
     let time=Timestamp{seconds:123456789,nanos:123};
     let metadata=Metadata{object:17,storage:2,stored:None,kind:FileKind::Symlink,length:15,links:2,
@@ -351,7 +351,7 @@ fn pinned_io_errors_release_cursor_and_append_updates_alias() {
 #[test]
 fn persisted_stat_reports_sparse_allocation_and_real_ownership() {
     use aluminos_libc_native_runtime::activation::{StatPolicy,Principal};
-    let policy=StatPolicy{storage:2,device:91,principal:Principal{uid:12,gid:34},block_size:4096,
+    let policy=StatPolicy{volumes: &[aluminos_libc_native_runtime::activation::StorageDevice { storage: 2, device: 91 }],principal:Principal{uid:12,gid:34},block_size:4096,
         read_mode:0o444,write_mode:0o222,execute_mode:0o111,diagnostic_device:92};
     let time=Timestamp{seconds:1,nanos:0};
     let mut m=Metadata{object:18,storage:2,kind:FileKind::Regular,length:1024*1024*1024,links:1,
@@ -388,4 +388,21 @@ fn pwrite_retains_owner_ignores_append_and_preserves_shared_cursor() {
     let mut read=options();read.access=Access::Read;
     let readonly=table.open(&backend,b"file",read,false,false).unwrap();
     assert!(matches!(table.prepare_pwrite(readonly,0,1),Err(Error::BadHandle)));
+}
+
+#[test]
+fn stat_distinguishes_admitted_volumes_with_equal_inode_numbers(){
+    use aluminos_libc_native_runtime::activation::{StatPolicy,StorageDevice,Principal};
+    let policy=StatPolicy{volumes:&[StorageDevice{storage:0,device:11},StorageDevice{storage:7,device:29}],
+        principal:Principal{uid:1000,gid:1000},block_size:4096,read_mode:0o444,write_mode:0o222,execute_mode:0o111,diagnostic_device:92};
+    let time=Timestamp{seconds:1,nanos:0};
+    let image=Metadata{object:18,storage:0,kind:FileKind::Regular,length:1,links:1,stored:None,
+        permissions:Permissions{read:true,write:false,execute:false},accessed:time,modified:time,changed:time};
+    let disk=Metadata{storage:7,stored:Some(StoredMetadata{owner:17,group:23,mode:0o640,allocated_sectors:8}),..image};
+    let a=policy.convert(image).unwrap();let b=policy.convert(disk).unwrap();
+    assert_eq!((a.device,a.inode,a.mode,a.uid),(11,18,0o100444,1000));
+    assert_eq!((b.device,b.inode,b.mode,b.uid,b.gid,b.blocks),(29,18,0o100640,17,23,8));
+    assert_eq!(policy.convert(Metadata{storage:8,..disk}).err(),Some(Error::Unsupported));
+    let endpoint=policy.convert(Metadata{kind:FileKind::Null,..image}).unwrap();
+    assert_eq!((endpoint.device,endpoint.mode),(0,0o020444));
 }

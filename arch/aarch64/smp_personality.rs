@@ -177,7 +177,7 @@ pub(crate) fn initialize(frames: &'static Frames, mappings: &'static HostMapping
     let config = Config {
         startup: Startup { argc: 0, argv: argv.as_mut_ptr(), envc: 0, envp: envp.as_mut_ptr() }, cwd: b"/", fini: &[],
         allocator: Allocator { allocate: no_allocate, free: no_free },
-        stat: StatPolicy { storage: 0, device: 0, principal: Principal { uid: 0, gid: 0 }, block_size: 4096,
+        stat: StatPolicy { volumes: &[aluminos_libc_native_runtime::activation::StorageDevice { storage: 0, device: 1 }], principal: Principal { uid: 0, gid: 0 }, block_size: 4096,
             read_mode: 0o444, write_mode: 0o222, execute_mode: 0o111, diagnostic_device: 0 },
     };
     // SAFETY: writable immortal terminated vectors; fixed terminal bridge; backend
