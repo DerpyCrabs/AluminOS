@@ -137,6 +137,10 @@ static int SDLCALL NativeThread(void *argument)
     /* SDL's normal mixer and lifecycle stay authoritative. OpenDevice holds
      * the device lock until core scratch buffers are ready; Iterate takes it.
      * Use the current WaitDevice because SDL replaces it on disconnection. */
+    /* HDA starts with a fully primed ring. Its first writable period appears
+     * only after that period has left the link, just like every later refill.
+     * SDL's first Iterate calls PlayDevice without an implicit WaitDevice. */
+    if (!device->WaitDevice(device)) SDL_AudioDeviceDisconnected(device);
     while (SDL_PlaybackAudioThreadIterate(device)) {
         if (!device->WaitDevice(device)) SDL_AudioDeviceDisconnected(device);
     }

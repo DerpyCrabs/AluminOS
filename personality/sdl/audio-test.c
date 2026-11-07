@@ -89,7 +89,7 @@ int main(void) {
     assert(!impl.WaitDevice(&d)); assert(now-before==1000000000); finish(&impl,&d);
     assert(closed==5 && logged==0 && created==joined);
     // Exercise the driver's actual thread entry through SDL's mixer helpers.
-    d=(SDL_AudioDevice){.WaitDevice=impl.WaitDevice};writable_at=now;
+    d=(SDL_AudioDevice){.WaitDevice=impl.WaitDevice};writable_at=now+21000000;
     assert(impl.OpenDevice(&d) && placement==3);worker=true;
     assert(latest_thread->entry(latest_thread->argument)==0);
     assert(!active && iterations==3 && submitted==4);worker=false;
