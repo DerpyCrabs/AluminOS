@@ -47,6 +47,7 @@ impl Drop for File {
     }
 }
 pub struct Backend {
+    pub eligible_cpus: Cell<usize>,
     pub aligned_request: Cell<Option<(usize,usize)>>,
     pub allocation_hook: Cell<Option<fn(&Backend)>>,
     pub open_hook: Cell<Option<fn(&Backend)>>,
@@ -105,6 +106,7 @@ pub struct Backend {
 impl Backend {
     pub fn new() -> Self {
         Self {
+            eligible_cpus: Cell::new(1),
             aligned_request: Cell::new(None),
             allocation_hook: Cell::new(None),
             open_hook: Cell::new(None),
@@ -146,6 +148,7 @@ impl Backend {
 // Test-only in-memory service: never linked as a target provider. Scheduling is
 // modeled separately; this backend is not evidence of native service readiness.
 unsafe impl NativeServices for Backend {
+    fn available_parallelism(&self) -> Result<usize> { Ok(self.eligible_cpus.get()) }
     type Mask<'a> = Mask<'a>;
     fn mask(&self) -> Mask<'_> {
         self.depth.set(self.depth.get() + 1);

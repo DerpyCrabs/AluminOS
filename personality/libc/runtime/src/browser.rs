@@ -574,7 +574,11 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             let n = match key {
                 30 => 4096,
                 4 => i64::try_from(F).map_err(|_| Error::Overflow)?,
-                83 | 84 => 1, // eligible sole CPU
+                83 | 84 => {
+                    let count = self.backend.available_parallelism()?;
+                    if count == 0 { return Err(Error::Invalid); }
+                    i64::try_from(count).map_err(|_| Error::Overflow)?
+                },
                 2 | 85 => {
                     let c = self.state(|s| s.browser.ok_or(Error::Unsupported))?;
                     if key == 2 {

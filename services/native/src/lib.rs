@@ -265,6 +265,9 @@ pub unsafe trait NativeServices {
     fn current_cpu(&self) -> Option<usize> {
         self.is_current_context().then_some(0)
     }
+    /// Logical CPUs available to this component's worker placement domain.
+    /// This is not the current thread's temporary placement or host topology.
+    fn available_parallelism(&self) -> Result<usize> { Err(Error::Unsupported) }
     type Pages: PageLease;
     type Reservation: ReservationLease;
     fn reserve_address_space(&self, _bytes: usize, _alignment: usize) -> Result<Self::Reservation> { Err(Error::Unsupported) }

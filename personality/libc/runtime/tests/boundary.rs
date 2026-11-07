@@ -183,6 +183,19 @@ fn preparing_mapping(b: &Backend) {
 fn c_boundary_semantics() {
     unsafe {
         let (b, r) = setup();
+        for count in [1, 4, 64] {
+            b.eligible_cpus.set(count);
+            for key in [83, 84] {
+                let mut reported = -1;
+                assert_eq!(aluminos_libc_v1_Sysconf(key, &mut reported), 0);
+                assert_eq!(reported, count as i64);
+            }
+        }
+        b.eligible_cpus.set(0);
+        let mut reported = -1;
+        assert_ne!(aluminos_libc_v1_Sysconf(84, &mut reported), 0);
+        assert_eq!(reported, -1);
+        b.eligible_cpus.set(1);
         assert_eq!(ACTIVE.install(r), Err(Error::Busy));
         let mut argc = -1;
         let mut argv = ptr::null_mut();

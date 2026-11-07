@@ -869,6 +869,13 @@ mod production {
             if !(self.hooks.is_current_context)() { return None; }
             arch::runtime::current_cpu_index()
         }
+        fn available_parallelism(&self) -> Result<usize> {
+            self.check();
+            Ok(match self.scheduler {
+                NativeSchedulerAccess::Local(_) => 1,
+                NativeSchedulerAccess::Homes(homes) => homes.cpu_count(),
+            })
+        }
         fn allocate_pages(&self, count: usize) -> Result<NativePages> {
             self.check(); let _mask = IrqMask::new(self.host);
             let bytes = count.checked_mul(4096).filter(|n| *n != 0 && *n <= isize::MAX as usize).ok_or(Error::Invalid)?;
