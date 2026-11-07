@@ -12,17 +12,17 @@ struct aluminos_wsi_chain_ops {
    void *context;
    VkResult (*create)(void *, const VkImageCreateInfo *, VkImage *, VkDeviceMemory *);
    void (*destroy)(void *, VkImage, VkDeviceMemory);
-   VkResult (*submit)(void *, VkImage, uint32_t, const VkSemaphore *, uint64_t *);
+   VkResult (*submit)(void *, VkQueue, VkImage, uint32_t, const VkSemaphore *, uint64_t *);
    VkResult (*poll)(void *, uint64_t);
    VkResult (*signal_acquire)(void *, VkSemaphore, VkFence);
 };
 VkResult aluminos_wsi_chain_create(VkInstance, const VkSwapchainCreateInfoKHR *,
-   const struct aluminos_wsi_chain_ops *, struct aluminos_wsi_chain **);
+   const struct aluminos_wsi_chain_ops *, const VkAllocationCallbacks *, struct aluminos_wsi_chain **);
 VkResult aluminos_wsi_chain_images(struct aluminos_wsi_chain *, uint32_t *, VkImage *);
 /* Nonblocking operations, serialized by the WSI dispatch adapter. Timeout and
  * scheduler waits belong outside this core; NOT_READY never consumes an image. */
 VkResult aluminos_wsi_chain_acquire(struct aluminos_wsi_chain *, VkSemaphore, VkFence, uint32_t *);
-VkResult aluminos_wsi_chain_present(struct aluminos_wsi_chain *, uint32_t, uint32_t, const VkSemaphore *);
+VkResult aluminos_wsi_chain_present(struct aluminos_wsi_chain *, VkQueue, uint32_t, uint32_t, const VkSemaphore *);
 VkResult aluminos_wsi_chain_poll(struct aluminos_wsi_chain *);
 void aluminos_wsi_chain_retire(struct aluminos_wsi_chain *);
 /* Caller first completes application GPU accesses, as required by Vulkan.

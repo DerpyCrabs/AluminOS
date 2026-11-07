@@ -12,9 +12,16 @@ def main():
     args = parser.parse_args()
     output = root/'target/wsi-tests'/str(time.time_ns())
     output.mkdir(parents=True)
-    for name, extra in [('native-wsi-test', []), ('native-swapchain-test', ['nvk_native_swapchain.c'])]:
+    stubs = output/'mesa-runtime'
+    (stubs/'c11').mkdir(parents=True)
+    for header in ['nvk_device.h', 'nvk_physical_device.h', 'nvk_entrypoints.h', 'vk_instance.h',
+                   'vk_queue.h', 'vk_fence.h', 'vk_semaphore.h', 'vk_sync.h', 'c11/threads.h']:
+        (stubs/header).write_text('#include "runtime.h"\n')
+    for name, extra in [('native-wsi-test', []), ('native-swapchain-test', ['nvk_native_swapchain.c']),
+                        ('native-swapchain-dispatch-test', ['nvk_native_swapchain.c'])]:
         subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-g',
-                        '-I'+str(args.headers),'-I'+str(root/'toolchains/mesa'),
+                        '-D_POSIX_C_SOURCE=200809L', '-I'+str(args.headers),'-I'+str(root/'toolchains/mesa'),
+                        '-I'+str(stubs), '-I'+str(root/'toolchains/mesa/fixtures/wsi-dispatch'),
                         str(root/'toolchains/mesa/nvk_native_wsi.c'),
                         *[str(root/'toolchains/mesa'/p) for p in extra],
                         str(root/'toolchains/mesa/fixtures'/(name+'.c')),

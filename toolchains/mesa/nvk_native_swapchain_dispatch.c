@@ -1,0 +1,191 @@
+/* SPDX-License-Identifier: MIT */
+#include "nvk_native_swapchain.h"
+#include "nvk_device.h"
+#include "nvk_physical_device.h"
+#include "nvk_entrypoints.h"
+#include "vk_instance.h"
+#include "vk_queue.h"
+#include "vk_fence.h"
+#include "vk_semaphore.h"
+#include "vk_sync.h"
+#include "c11/threads.h"
+#include <time.h>
+#include <stdlib.h>
+
+struct native_swapchain {
+   VkDevice device;
+   VkAllocationCallbacks allocator;
+   struct aluminos_wsi_consumer consumer;
+   struct aluminos_wsi_chain *chain;
+   mtx_t mutex;
+};
+static struct native_swapchain *swapchain(VkSwapchainKHR handle) {return (void *)(uintptr_t)handle;}
+static VkResult create_image(void *context,const VkImageCreateInfo *info,VkImage *image,VkDeviceMemory *memory)
+{
+   return aluminos_nvk_swapchain_image_create(((struct native_swapchain *)context)->device,info,image,memory);
+}
+static void destroy_image(void *context,VkImage image,VkDeviceMemory memory)
+{
+   aluminos_nvk_swapchain_image_destroy(((struct native_swapchain *)context)->device,image,memory);
+}
+static VkResult submit_image(void *context,VkQueue queue,VkImage image,uint32_t count,const VkSemaphore *waits,uint64_t *receipt)
+{
+   (void)waits;
+   if (count) return VK_ERROR_INITIALIZATION_FAILED; /* QueuePresent consumes the batch waits exactly once. */
+   struct native_swapchain *s=context;
+   return s->consumer.submit(s->consumer.context,queue,image,receipt);
+}
+static VkResult poll_image(void *context,uint64_t receipt)
+{
+   struct native_swapchain *s=context;
+   return s->consumer.poll(s->consumer.context,receipt);
+}
+static VkResult signal_acquire(void *context,VkSemaphore sem,VkFence fence)
+{
+   struct vk_device *device=&nvk_device_from_handle(((struct native_swapchain *)context)->device)->vk;
+   VkResult result;
+   if (sem) {
+      struct vk_semaphore *semaphore=vk_semaphore_from_handle(sem);
+      if (semaphore->base.device!=device || semaphore->type!=VK_SEMAPHORE_TYPE_BINARY) return VK_ERROR_INITIALIZATION_FAILED;
+      result=vk_sync_signal(device,vk_semaphore_get_active_sync(semaphore),0);
+      if (result!=VK_SUCCESS) return result;
+   }
+   if (fence) {
+      struct vk_fence *f=vk_fence_from_handle(fence);
+      if (f->base.device!=device) return VK_ERROR_INITIALIZATION_FAILED;
+      result=vk_sync_signal(device,vk_fence_get_active_sync(f),0);
+      if (result!=VK_SUCCESS) return result;
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL nvk_CreateSwapchainKHR(VkDevice device,const VkSwapchainCreateInfoKHR *info,
+   const VkAllocationCallbacks *allocator,VkSwapchainKHR *output)
+{
+   *output=VK_NULL_HANDLE;
+   struct nvk_device *dev=nvk_device_from_handle(device);
+   if (info->oldSwapchain) {
+      struct native_swapchain *old=swapchain(info->oldSwapchain);
+      if (old->device!=device) return VK_ERROR_INITIALIZATION_FAILED;
+      mtx_lock(&old->mutex); aluminos_wsi_chain_retire(old->chain); mtx_unlock(&old->mutex);
+   }
+   const VkAllocationCallbacks *alloc=allocator ? allocator : &dev->vk.alloc;
+   struct native_swapchain *s=vk_zalloc(alloc,sizeof(*s),8,VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   s->device=device; s->allocator=*alloc;
+   if (mtx_init(&s->mutex,mtx_plain)!=thrd_success) {vk_free(alloc,s); return VK_ERROR_OUT_OF_HOST_MEMORY;}
+   VkInstance instance=vk_instance_to_handle(nvk_device_physical_mut(dev)->vk.instance);
+   VkResult result=aluminos_wsi_surface_connect(instance,info->surface,device,info,&s->consumer);
+   if (result!=VK_SUCCESS) goto fail;
+   if (!s->consumer.context || !s->consumer.submit || !s->consumer.poll || !s->consumer.disconnect) {
+      result=VK_ERROR_INITIALIZATION_FAILED; goto disconnect;
+   }
+   struct aluminos_wsi_chain_ops ops={s,create_image,destroy_image,submit_image,poll_image,signal_acquire};
+   result=aluminos_wsi_chain_create(instance,info,&ops,alloc,&s->chain);
+   if (result!=VK_SUCCESS) goto disconnect;
+   *output=(VkSwapchainKHR)(uintptr_t)s; return VK_SUCCESS;
+disconnect:
+   if (s->consumer.disconnect) s->consumer.disconnect(s->consumer.context);
+fail:
+   mtx_destroy(&s->mutex); vk_free(alloc,s); return result;
+}
+
+static void yield_ns(uint64_t ns)
+{
+   struct timespec duration={.tv_sec=ns/1000000000ull,.tv_nsec=ns%1000000000ull};
+   thrd_sleep(&duration,NULL);
+}
+
+VKAPI_ATTR void VKAPI_CALL nvk_DestroySwapchainKHR(VkDevice device,VkSwapchainKHR handle,const VkAllocationCallbacks *allocator)
+{
+   (void)allocator;
+   if (!handle) return;
+   struct native_swapchain *s=swapchain(handle);
+   if (s->device!=device) return;
+   for (;;) {
+      mtx_lock(&s->mutex);
+      VkResult result=aluminos_wsi_chain_destroy(s->chain);
+      mtx_unlock(&s->mutex);
+      if (result==VK_SUCCESS) break;
+      if (result!=VK_NOT_READY) {
+         vk_device_set_lost(&nvk_device_from_handle(device)->vk,"native presentation retirement failed");
+         /* GPU reader retirement is unknown. Preserve backing, never free it
+          * underneath an active engine. Device recovery must quiesce it. */
+         return;
+      }
+      yield_ns(1000000);
+   }
+   s->consumer.disconnect(s->consumer.context);
+   mtx_destroy(&s->mutex);
+   VkAllocationCallbacks alloc=s->allocator; vk_free(&alloc,s);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL nvk_GetSwapchainImagesKHR(VkDevice device,VkSwapchainKHR handle,uint32_t *count,VkImage *images)
+{
+   struct native_swapchain *s=swapchain(handle);
+   if (s->device!=device) return VK_ERROR_INITIALIZATION_FAILED;
+   mtx_lock(&s->mutex);
+   VkResult result=aluminos_wsi_chain_images(s->chain,count,images);
+   mtx_unlock(&s->mutex); return result;
+}
+
+static uint64_t monotonic_ns(void)
+{
+   struct timespec time;
+   if (clock_gettime(CLOCK_MONOTONIC,&time)) return 0;
+   return (uint64_t)time.tv_sec*1000000000ull+time.tv_nsec;
+}
+VKAPI_ATTR VkResult VKAPI_CALL nvk_AcquireNextImageKHR(VkDevice device,VkSwapchainKHR handle,uint64_t timeout,
+   VkSemaphore semaphore,VkFence fence,uint32_t *index)
+{
+   struct native_swapchain *s=swapchain(handle);
+   if (s->device!=device) return VK_ERROR_INITIALIZATION_FAILED;
+   uint64_t start=monotonic_ns(),deadline=UINT64_MAX;
+   if (timeout<UINT64_MAX-start) deadline=start+timeout;
+   for (;;) {
+      if (vk_device_is_lost(&nvk_device_from_handle(device)->vk)) return VK_ERROR_DEVICE_LOST;
+      mtx_lock(&s->mutex);
+      VkResult result=aluminos_wsi_chain_acquire(s->chain,semaphore,fence,index);
+      mtx_unlock(&s->mutex);
+      if (result!=VK_NOT_READY || !timeout) return result;
+      uint64_t now=monotonic_ns();
+      if (now>=deadline) return VK_TIMEOUT;
+      uint64_t remaining=deadline-now;
+      yield_ns(remaining<1000000 ? remaining : 1000000);
+   }
+}
+VKAPI_ATTR VkResult VKAPI_CALL nvk_AcquireNextImage2KHR(VkDevice device,const VkAcquireNextImageInfoKHR *info,uint32_t *index)
+{
+   if (info->deviceMask!=1) return VK_ERROR_FEATURE_NOT_PRESENT;
+   return nvk_AcquireNextImageKHR(device,info->swapchain,info->timeout,info->semaphore,info->fence,index);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL nvk_QueuePresentKHR(VkQueue queue,const VkPresentInfoKHR *info)
+{
+   struct vk_device *device=vk_queue_from_handle(queue)->base.device;
+   VkDevice handle=vk_device_to_handle(device);
+   VkResult overall=VK_SUCCESS;
+   if (info->pNext) return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (info->waitSemaphoreCount) {
+      VkPipelineStageFlags *stages=calloc(info->waitSemaphoreCount,sizeof(*stages));
+      if (!stages) return VK_ERROR_OUT_OF_HOST_MEMORY;
+      for (uint32_t i=0;i<info->waitSemaphoreCount;i++) stages[i]=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+      VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.waitSemaphoreCount=info->waitSemaphoreCount,
+                          .pWaitSemaphores=info->pWaitSemaphores,.pWaitDstStageMask=stages};
+      overall=device->dispatch_table.QueueSubmit(queue,1,&submit,VK_NULL_HANDLE);
+      free(stages);
+   }
+   const VkResult submit_result=overall;
+   for (uint32_t i=0;i<info->swapchainCount;i++) {
+      struct native_swapchain *s=swapchain(info->pSwapchains[i]);
+      VkResult result=submit_result<0 ? submit_result : VK_ERROR_INITIALIZATION_FAILED;
+      if (submit_result>=0 && s->device==handle) {
+         mtx_lock(&s->mutex);
+         result=aluminos_wsi_chain_present(s->chain,queue,info->pImageIndices[i],0,NULL);
+         mtx_unlock(&s->mutex);
+      }
+      if (info->pResults) info->pResults[i]=result;
+      if (result<0 && overall>=0) overall=result;
+   }
+   return overall;
+}

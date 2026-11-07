@@ -2,10 +2,13 @@
 #include "nvk_native_swapchain.h"
 #include <stdlib.h>
 #include <stdint.h>
+#include <string.h>
 
 enum image_state {AVAILABLE, ACQUIRED, PRESENTED};
 struct chain_image {VkImage image; VkDeviceMemory memory; enum image_state state; uint64_t receipt;};
 struct aluminos_wsi_chain {
+   VkAllocationCallbacks allocator;
+   bool custom_allocator;
    VkInstance instance;
    VkSurfaceKHR surface;
    VkExtent2D extent;
@@ -16,8 +19,14 @@ struct aluminos_wsi_chain {
    struct chain_image images[];
 };
 
+static void free_chain(struct aluminos_wsi_chain *chain)
+{
+   if (chain->custom_allocator) chain->allocator.pfnFree(chain->allocator.pUserData,chain);
+   else free(chain);
+}
+
 VkResult aluminos_wsi_chain_create(VkInstance instance, const VkSwapchainCreateInfoKHR *info,
-   const struct aluminos_wsi_chain_ops *ops, struct aluminos_wsi_chain **out)
+   const struct aluminos_wsi_chain_ops *ops, const VkAllocationCallbacks *allocator, struct aluminos_wsi_chain **out)
 {
    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
    *out=NULL;
@@ -39,8 +48,12 @@ VkResult aluminos_wsi_chain_create(VkInstance instance, const VkSwapchainCreateI
    size_t bytes;
    if (__builtin_mul_overflow((size_t)info->minImageCount, sizeof(struct chain_image), &bytes) ||
        __builtin_add_overflow(bytes, sizeof(struct aluminos_wsi_chain), &bytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
-   struct aluminos_wsi_chain *chain=calloc(1,bytes);
+   if (allocator && (!allocator->pfnAllocation || !allocator->pfnFree)) return VK_ERROR_INITIALIZATION_FAILED;
+   struct aluminos_wsi_chain *chain=allocator ? allocator->pfnAllocation(allocator->pUserData,bytes,
+      _Alignof(struct aluminos_wsi_chain),VK_SYSTEM_ALLOCATION_SCOPE_OBJECT) : malloc(bytes);
    if (!chain) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   memset(chain,0,bytes);
+   if (allocator) {chain->custom_allocator=true; chain->allocator=*allocator;}
    chain->instance=instance; chain->surface=info->surface; chain->extent=info->imageExtent; chain->ops=*ops;
    VkImageCreateInfo image = {.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType=VK_IMAGE_TYPE_2D,.format=info->imageFormat,
@@ -52,7 +65,7 @@ VkResult aluminos_wsi_chain_create(VkInstance instance, const VkSwapchainCreateI
       result=ops->create(ops->context,&image,&chain->images[i].image,&chain->images[i].memory);
       if (result != VK_SUCCESS) {
          for (uint32_t j=0;j<i;j++) ops->destroy(ops->context,chain->images[j].image,chain->images[j].memory);
-         free(chain); return result;
+         free_chain(chain); return result;
       }
       chain->count++;
    }
@@ -107,7 +120,7 @@ VkResult aluminos_wsi_chain_acquire(struct aluminos_wsi_chain *chain, VkSemaphor
    return VK_NOT_READY;
 }
 
-VkResult aluminos_wsi_chain_present(struct aluminos_wsi_chain *chain, uint32_t index,
+VkResult aluminos_wsi_chain_present(struct aluminos_wsi_chain *chain, VkQueue queue, uint32_t index,
                                    uint32_t wait_count, const VkSemaphore *waits)
 {
    if (chain->failed) return VK_ERROR_DEVICE_LOST;
@@ -116,7 +129,7 @@ VkResult aluminos_wsi_chain_present(struct aluminos_wsi_chain *chain, uint32_t i
    /* An acquired image from a retired chain may still be presented. The
     * consumer must retire it normally, including its render-finished waits. */
    uint64_t receipt=0;
-   VkResult result=chain->ops.submit(chain->ops.context,chain->images[index].image,wait_count,waits,&receipt);
+   VkResult result=chain->ops.submit(chain->ops.context,queue,chain->images[index].image,wait_count,waits,&receipt);
    if (result != VK_SUCCESS || receipt<=chain->last_receipt) {
       chain->failed=true; return result < 0 ? result : VK_ERROR_DEVICE_LOST;
    }
@@ -133,5 +146,5 @@ VkResult aluminos_wsi_chain_destroy(struct aluminos_wsi_chain *chain)
    VkResult result=aluminos_wsi_chain_poll(chain);
    if (result != VK_SUCCESS) return result;
    for (uint32_t i=0;i<chain->count;i++) chain->ops.destroy(chain->ops.context,chain->images[i].image,chain->images[i].memory);
-   free(chain); return VK_SUCCESS;
+   free_chain(chain); return VK_SUCCESS;
 }

@@ -30,7 +30,7 @@ static void VKAPI_CALL deallocate(void *context, void *memory) {
 int main(void) {
    VkInstance instance=(VkInstance)(uintptr_t)1;
    struct owner owner={.extent={1280,720}};
-   struct aluminos_wsi_window window={&owner,retain,release,snapshot};
+   struct aluminos_wsi_window window={.owner=&owner,.retain=retain,.release=release,.snapshot=snapshot};
    struct allocation memory={0};
    VkAllocationCallbacks allocator={.pUserData=&memory,.pfnAllocation=allocate,.pfnFree=deallocate};
    VkSurfaceKHR surface;

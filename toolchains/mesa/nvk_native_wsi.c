@@ -17,6 +17,18 @@ static struct native_surface *surface_ptr(VkSurfaceKHR handle)
    return (struct native_surface *)(uintptr_t)handle;
 }
 
+VkResult aluminos_wsi_surface_connect(VkInstance instance, VkSurfaceKHR handle, VkDevice device,
+   const VkSwapchainCreateInfoKHR *info, struct aluminos_wsi_consumer *consumer)
+{
+   VkExtent2D extent;
+   VkResult result=aluminos_wsi_surface_extent(instance,handle,&extent);
+   if (result != VK_SUCCESS) return result;
+   struct native_surface *surface=surface_ptr(handle);
+   if (!surface->window.connect) return VK_ERROR_FEATURE_NOT_PRESENT;
+   *consumer=(struct aluminos_wsi_consumer){0};
+   return surface->window.connect(surface->window.owner,device,info,consumer);
+}
+
 VkResult aluminos_wsi_surface_extent(VkInstance instance, VkSurfaceKHR handle, VkExtent2D *extent)
 {
    struct native_surface *surface = surface_ptr(handle);
