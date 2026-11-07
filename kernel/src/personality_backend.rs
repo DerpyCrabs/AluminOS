@@ -941,6 +941,14 @@ mod production {
             #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(parent)?{return self.disk()?.ok_or(Error::BadHandle)?.relative_readlink(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,output)}
             let _=(parent,bytes,output);Err(Error::Unsupported)
         }
+        fn rename(&self,source:Option<&OwnedFile>,old:&[u8],destination:Option<&OwnedFile>,new:&[u8])->Result<()>{
+            #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{
+                let source=source.map(|f|self.disk_file(f)?.ok_or(Error::BadHandle)).transpose()?;
+                let destination=destination.map(|f|self.disk_file(f)?.ok_or(Error::BadHandle)).transpose()?;
+                return mount.rename(source,core::str::from_utf8(old).map_err(|_|Error::Invalid)?,destination,core::str::from_utf8(new).map_err(|_|Error::Invalid)?,self.time()?);
+            }
+            let _=(source,old,destination,new);Err(Error::Unsupported)
+        }
         fn remove(&self,bytes:&[u8],directory:bool)->Result<()>{
             #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{return mount.remove(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,directory,self.time()?)}
             let _=(bytes,directory);Err(Error::Unsupported)

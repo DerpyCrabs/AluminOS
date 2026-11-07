@@ -301,6 +301,10 @@ pub unsafe trait NativeServices {
     /// May schedule; callers hold no table lock or IRQ mask.
     fn remove(&self, _path:&[u8], _directory:bool)->Result<()> { Err(Error::Unsupported) }
     fn relative_remove(&self, _parent:&Self::OwnedFile, _path:&[u8], _directory:bool)->Result<()> { Err(Error::Unsupported) }
+    /// Atomically move/replace a name. None means an absolute path; Some is
+    /// an authentic directory anchor for a relative path. Do not follow final
+    /// symlinks; enforce both parent permissions and sticky ownership. May wait.
+    fn rename(&self,_source:Option<&Self::OwnedFile>,_old:&[u8],_destination:Option<&Self::OwnedFile>,_new:&[u8])->Result<()>{Err(Error::Unsupported)}
     /// Copy the final symlink's bytes, truncating to output capacity; no NUL is
     /// appended. Check parent search authority, not access to the link target.
     fn readlink(&self,_path:&[u8],_output:&mut[u8])->Result<usize>{Err(Error::Unsupported)}

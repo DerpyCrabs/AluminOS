@@ -315,6 +315,35 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             unsafe{length.write(count as isize)};Ok(())
         })())
     }
+    pub unsafe fn renameat(&self,old_fd:i32,old:*const c_char,new_fd:i32,new:*const c_char)->i32{
+        self.check();code((||{
+            // SAFETY: the ABI caller supplies readable NUL-terminated paths.
+            let (old,new)=unsafe{(string(old,PATH_MAX)?,string(new,PATH_MAX)?)};
+            if old.is_empty()||new.is_empty(){return Err(Error::Missing)}
+            let mut old_scratch=[0;PATH_MAX];let mut new_scratch=[0;PATH_MAX];
+            // Capture both anchors under one state lock. Failed second pin
+            // drops the first while the backend mask is still held.
+            let (source,old_len,destination,new_len)=self.state(|s|->Result<_>{
+                let pin=|fd,path:&[u8],scratch:&mut[u8;PATH_MAX]|->Result<_>{
+                    if path[0]==b'/'{return Ok((None,0))}
+                    if fd!=-100{return Ok((Some(s.fds.pin(fd)?),0))}
+                    if let Some(cwd)=&s.cwd{return Ok((Some(Arc::clone(cwd)),0))}
+                    Ok((None,absolute(&s.cwd_path[..s.cwd_len],path,scratch)?.len()))
+                };
+                let (source,old_len)=pin(old_fd,old,&mut old_scratch)?;
+                let (destination,new_len)=pin(new_fd,new,&mut new_scratch)?;
+                Ok((source,old_len,destination,new_len))
+            })?;
+            let result=(||{
+                for parent in [source.as_ref(),destination.as_ref()].into_iter().flatten(){
+                    if self.backend.metadata(parent)?.kind!=FileKind::Directory{return Err(Error::NotDirectory)}
+                }
+                self.backend.rename(source.as_deref(),if old_len==0{old}else{&old_scratch[..old_len]},destination.as_deref(),if new_len==0{new}else{&new_scratch[..new_len]})
+            })();
+            {let _mask=self.backend.mask();drop(source);drop(destination);}
+            result
+        })())
+    }
     pub unsafe fn unlinkat(&self, fd:i32, path:*const c_char, flags:i32)->i32 {
         self.check();
         code((|| {

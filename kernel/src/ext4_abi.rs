@@ -71,6 +71,18 @@ pub fn qualify(backend:&'static Backend,channel:&Channel<'_>,thread:&dyn Thread)
         if count!=9{return Err(n::Error::Io)}checked!(aluminos_libc_v1_Fsync(file))?;
         let mut stat=abi::Stat::default();checked!(aluminos_libc_v1_Stat(2,file,ptr::null(),0,&mut stat))?;
         if stat.size!=9||stat.uid!=1000||stat.gid!=1000||stat.mode&0o777!=0o600{return Err(n::Error::Io)}
+        let mut replacement=-1;checked!(aluminos_libc_v1_Openat(directory,c"replacement".as_ptr(),2|0o100|0o200,0o600,&mut replacement))?;
+        checked!(aluminos_libc_v1_Write(replacement,b"new".as_ptr().cast(),3,&mut count))?;
+        if aluminos_libc_v1_Renameat(-1,c"replacement".as_ptr(),directory,c"payload".as_ptr())!=9{return Err(n::Error::Io)}
+        checked!(aluminos_libc_v1_Renameat(directory,c"replacement".as_ptr(),-1,c"/native/abi/payload".as_ptr()))?;
+        checked!(aluminos_libc_v1_Stat(2,file,ptr::null(),0,&mut stat))?;
+        if stat.links!=0{return Err(n::Error::Io)}
+        checked!(aluminos_libc_v1_Rename(c"/native/abi/payload".as_ptr(),c"/native/abi/moved".as_ptr()))?;
+        checked!(aluminos_libc_v1_Renameat(-1,c"/native/abi/moved".as_ptr(),directory,c"payload".as_ptr()))?;
+        let mut published=-1;checked!(aluminos_libc_v1_Openat(directory,c"payload".as_ptr(),0,0,&mut published))?;
+        let mut new_bytes=[0;8];checked!(aluminos_libc_v1_Pread(published,new_bytes.as_mut_ptr().cast(),new_bytes.len(),0,&mut count))?;
+        if count!=3||&new_bytes[..3]!=b"new"{return Err(n::Error::Io)}
+        checked!(aluminos_libc_v1_Close(published))?;checked!(aluminos_libc_v1_Close(replacement))?;
         let mut duplicate=-1;checked!(aluminos_libc_v1_Dup(file,0,&mut duplicate))?;
         checked!(aluminos_libc_v1_Ftruncate(file,4))?;
         checked!(aluminos_libc_v1_Unlinkat(directory,c"payload".as_ptr(),0))?;

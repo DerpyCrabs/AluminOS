@@ -51,6 +51,9 @@ pub struct Backend {
     pub allocation_hook: Cell<Option<fn(&Backend)>>,
     pub open_hook: Cell<Option<fn(&Backend)>>,
     pub relative_open_hook: Cell<Option<fn(&Backend)>>,
+    pub rename_hook: Cell<Option<fn(&Backend)>>,
+    pub renamed: RefCell<Vec<(Vec<u8>,Vec<u8>)>>,
+    pub rename_result: Cell<Result<()>>,
     pub remove_hook: Cell<Option<fn(&Backend)>>,
     pub removed: RefCell<Vec<(Vec<u8>,bool)>>,
     pub remove_result: Cell<Result<()>>,
@@ -98,6 +101,7 @@ impl Backend {
             allocation_hook: Cell::new(None),
             open_hook: Cell::new(None),
             relative_open_hook: Cell::new(None),
+            rename_hook:Cell::new(None),renamed:RefCell::new(Vec::new()),rename_result:Cell::new(Ok(())),
             remove_hook:Cell::new(None), removed:RefCell::new(Vec::new()), remove_result:Cell::new(Ok(())),
             mkdir_hook: Cell::new(None), created_directories: RefCell::new(Vec::new()),
             metadata_error: Cell::new(None), path_error: Cell::new(None), deny_search: Cell::new(false),
@@ -169,6 +173,16 @@ unsafe impl NativeServices for Backend {
         }
         full.extend_from_slice(path);
         self.open(&full, options)
+    }
+    fn rename(&self,source:Option<&File>,old:&[u8],destination:Option<&File>,new:&[u8])->Result<()>{
+        assert_eq!(self.depth.get(),0);
+        if let Some(hook)=self.rename_hook.take(){hook(self)}
+        let resolve=|parent:Option<&File>,path:&[u8]|{
+            let mut full=parent.map_or_else(Vec::new,|p|p.path.clone());
+            if parent.is_some()&&full.last()!=Some(&b'/'){full.push(b'/')}
+            full.extend_from_slice(path);full
+        };
+        self.renamed.borrow_mut().push((resolve(source,old),resolve(destination,new)));self.rename_result.get()
     }
     fn remove(&self,path:&[u8],directory:bool)->Result<()> {
         assert_eq!(self.depth.get(),0);
