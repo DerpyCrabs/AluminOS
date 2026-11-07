@@ -177,10 +177,18 @@ impl<D:BlockDevice> Owner<D> {
     pub fn into_session(self)->Result<WriteSession<D>,Self>{
         if self.outstanding()!=0||self.failed||!self.session.idle(){return Err(self)}Ok(self.session)
     }
+    fn creation_options(session:&WriteSession<D>,directory:FileId,mut options:CreateOptions,access:crate::OpenAccess)->Result<CreateOptions,Error>{
+        if options.uid!=access.uid||options.gid!=access.gid{return Err(Error::Denied)}
+        session.authorize_directory(directory,crate::OpenAccess{requested:3,..access})?;
+        let parent=session.metadata(directory)?;
+        if parent.mode&0o2000!=0{
+            options.gid=parent.gid;
+            if options.mode&0xf000==0x4000{options.mode|=0o2000;}
+        }
+        Ok(options)
+    }
     fn begin_missing_create(&mut self,pending:PendingCreate)->Result<(),Error>{
-        let options=pending.create?;
-        if options.uid!=pending.access.uid||options.gid!=pending.access.gid{return Err(Error::Denied)}
-        self.session.authorize_directory(pending.directory,crate::OpenAccess{requested:3,..pending.access})?;
+        let options=Self::creation_options(&self.session,pending.directory,pending.create?,pending.access)?;
         if options.mode&0xf000!=0x8000{return Err(Error::Unsupported)}
         self.session.reserve_open_slot()?;self.session.create(pending.directory,&pending.name,options)?;
         self.create_open=Some(pending.directory);self.missing_create=true;Ok(())
@@ -206,8 +214,7 @@ impl<D:BlockDevice> Owner<D> {
                 self.lookup_create=Some(PendingCreate{directory,name,create,access});
             },
             Request::CreateOpenChecked{directory,name,options,access}=>{
-                if options.uid!=access.uid||options.gid!=access.gid{return Err(Error::Denied)}
-                s.authorize_directory(directory,crate::OpenAccess{requested:3,..access})?;
+                let options=Self::creation_options(s,directory,options,access)?;
                 if options.mode&0xf000!=0x8000{return Err(Error::Unsupported)}
                 s.reserve_open_slot()?;s.create(directory,&name,options)?;self.create_open=Some(directory);
             },
@@ -218,8 +225,7 @@ impl<D:BlockDevice> Owner<D> {
                 self.create_open=Some(directory);
             },
             Request::CreateChecked{directory,name,options,access}=>{
-                if options.uid!=access.uid||options.gid!=access.gid{return Err(Error::Denied)}
-                s.authorize_directory(directory,crate::OpenAccess{requested:3,..access})?;
+                let options=Self::creation_options(s,directory,options,access)?;
                 if !matches!(options.mode&0xf000,0x4000|0x8000){return Err(Error::Unsupported)}
                 s.create(directory,&name,options)?;
             },

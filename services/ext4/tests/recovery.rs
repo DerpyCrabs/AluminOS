@@ -3561,3 +3561,35 @@ fn checked_directory_creation_binds_identity_and_checks_parent_before_writes(){
     session.rmdir(root,"checked-directory",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
     session.close(root).unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
+
+#[test]
+fn checked_creation_inherits_setgid_parent_for_files_and_nested_directories(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenAccess,OpenKind,owner::{Owner,Request}};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    patch_named_inode(&state,"/",2,|raw|{raw[..2].copy_from_slice(&0x45ffu16.to_le_bytes());raw[24..26].copy_from_slice(&77u16.to_le_bytes());raw[122..124].fill(0);});
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    let access=OpenAccess{uid:123,gid:456,requested:6};
+    let options=aluminos_ext4::CreateOptions{mode:0x8180,uid:123,gid:456,..create_options()};
+    let mut owner=Owner::new(session).ok().unwrap();
+    for request in [
+        Request::CreateOpenChecked{directory:root,name:"exclusive".into(),options,access},
+        Request::OpenOrCreateChecked{directory:root,name:"ordinary".into(),create:Ok(options),access,follow:true},
+        Request::CreateChecked{directory:root,name:"shared".into(),options:aluminos_ext4::CreateOptions{mode:0x41c0,..options},access},
+    ]{owner.submit(request).ok().unwrap();}
+    let mut count=0;for _ in 0..30000{if owner.poll(){count+=1}if count==3{break}}assert_eq!(count,3);
+    let mut files=vec![file];for _ in 0..2{let Ok(SessionEvent::Opened(id))=owner.take().unwrap().1 else{panic!("file")};files.push(id);}
+    assert!(matches!(owner.take().unwrap().1,Ok(SessionEvent::Created{..})));
+    let mut session=owner.into_session().ok().unwrap();
+    for name in ["/exclusive","/ordinary","/shared"]{
+        session.path_metadata(name,true).unwrap();let SessionEvent::Metadata(m)=session_event(&mut session)else{panic!("stat")};
+        assert_eq!((m.uid,m.gid),(123,77));assert_eq!(m.mode,if name=="/shared"{0x45c0}else{0x8180});
+    }
+    session.open_path_checked("/shared",OpenKind::Directory,true,access).unwrap();let SessionEvent::Opened(shared)=session_event(&mut session)else{panic!("directory")};
+    let mut owner=Owner::new(session).ok().unwrap();
+    owner.submit(Request::CreateChecked{directory:shared,name:"nested".into(),options:aluminos_ext4::CreateOptions{mode:0x41c0,..options},access}).ok().unwrap();
+    for _ in 0..10000{if owner.poll(){break}}assert!(matches!(owner.take().unwrap().1,Ok(SessionEvent::Created{..})));
+    let mut session=owner.into_session().ok().unwrap();session.path_metadata("/shared/nested",true).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Metadata(m) if m.gid==77&&m.mode==0x45c0));
+    for id in files{session.close(id).unwrap();}session.close(shared).unwrap();session.close(root).unwrap();assert!(session.release().is_ok());
+    let path=save_image(&state.borrow(),"checked-setgid");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+}

@@ -37,7 +37,7 @@ unsafe extern "C" {
 pub struct CreateOptions {pub mode:u16,pub uid:u32,pub gid:u32,pub generation:u32,pub seconds:u64,pub nanoseconds:u32}
 impl CreateOptions {
     pub(crate) fn validate(&self)->Result<(),Error>{
-        if !matches!(self.mode&0xf000,0x8000|0x4000)||self.mode&0o6000!=0||self.generation==0||self.seconds>0x7fffffff||self.nanoseconds>=1_000_000_000{return Err(Error::Unsupported)}Ok(())
+        if !matches!(self.mode&0xf000,0x8000|0x4000)||(self.mode&0o4000!=0||self.mode&0o2000!=0&&self.mode&0xf000!=0x4000)||self.generation==0||self.seconds>0x7fffffff||self.nanoseconds>=1_000_000_000{return Err(Error::Unsupported)}Ok(())
     }
 }
 pub struct Create<D:BlockDevice>{

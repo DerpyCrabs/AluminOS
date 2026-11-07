@@ -199,7 +199,7 @@ static int native_inode_touch(const void *super,size_t slen,uint64_t capacity,
     struct inode inode={.i_sb=&sb};
     struct ext4_inode_info ei={.i_csum_seed=ext4_chksum(sbi.s_csum_seed,&number,4),.i_extra_isize=raw->i_extra_isize};
     ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&raw->i_generation,4);
-    if ((raw->i_mode&0xf000)!=kind || (raw->i_mode&06000) ||
+    if ((raw->i_mode&0xf000)!=kind || ((raw->i_mode&04000)||((raw->i_mode&02000)&&kind!=0x4000)) ||
         (orphan ? (raw->i_links_count||link) : (!raw->i_links_count||raw->i_dtime)) ||
         (kind==0xa000 ? (raw->i_flags!=0&&raw->i_flags!=0x80000U) : ((raw->i_flags&~(0x80000U|0x40U|0x80U)) || !(raw->i_flags&0x80000U))) ||
         !EXT4_FITS_IN_INODE(raw,&ei,i_mtime_extra) ||
@@ -690,7 +690,7 @@ static int native_inode_new(const void *super,size_t slen,uint64_t capacity,uint
     if(!data||length!=256)return -EINVAL;
     int symlink=target!=NULL,directory=(mode&0xf000)==0x4000;
     if(symlink){if(!tlen||tlen>4095||(tlen>=60)!=(physical!=0))return -EINVAL;for(size_t i=0;i<tlen;i++)if(!((const unsigned char *)target)[i])return -EINVAL;}
-    if((mode&0xf000)!=(symlink?0xa000:physical?0x4000:0x8000)||(mode&06000)||!generation||seconds>0x7fffffff||ns>=1000000000)return -EOPNOTSUPP;
+    if((mode&0xf000)!=(symlink?0xa000:physical?0x4000:0x8000)||((mode&04000)||((mode&02000)&&!directory))||!generation||seconds>0x7fffffff||ns>=1000000000)return -EOPNOTSUPP;
     struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
     int error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
     if(number<es.s_first_ino||number>es.s_inodes_count||number==es.s_journal_inum)return -EINVAL;
