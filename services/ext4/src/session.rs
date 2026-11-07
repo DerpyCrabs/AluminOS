@@ -26,6 +26,7 @@ enum State<D:BlockDevice> {
     Creating(crate::Create<D>,u32,FileId),
     LinkLookup(InspectDirectory<D>),LinkRead(super::readlink::ReadLink<D>),
     Truncating(crate::Truncate<D>,u32,u64,FileId),
+    ChangingMode(super::chmod::Chmod<D>,u32,FileId),
     Appending(crate::Append<D>,u32,usize,FileId,u64),
     Renaming(crate::Rename<D>,[u32;2],FileId),Linking(crate::Link<D>,[u32;2],FileId),Unlinking(crate::Unlink<D>,u32,FileId),
     Checkpoint(crate::ReplayWrite<D>,RefreshSet),Finishing(crate::FinishRecovery<D>,RefreshSet),
@@ -35,7 +36,7 @@ enum State<D:BlockDevice> {
     Stat(super::resolve::Resolve<D>),
     Reading(ReadHandle<D>,usize),Resolving(super::resolve::Resolve<D>),Failed,
 }
-pub enum SessionEvent {Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize,next:u64},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
+pub enum SessionEvent {ModeChanged(FileId),Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize,next:u64},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
 pub struct ReadSession<D:BlockDevice> {directory_cache:Option<(u32,u64,Vec<u8>)>,version:u64,state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
@@ -56,6 +57,16 @@ impl<D:BlockDevice> WriteSession<D> {
     pub fn release(self)->Result<D,Self> {self.session.release().map_err(|session|Self{session})}
     pub fn append(&mut self,id:FileId,input:&[u8],seconds:u64,ns:u32)->Result<(),Error> {
         self.mutate(id,None,input,seconds,ns)
+    }
+    /// Persist ordinary access bits for the actual owner; no privileged bypass.
+    pub fn chmod(&mut self,id:FileId,uid:u32,mode:u16,seconds:u64,ns:u32)->Result<(),Error>{
+        let s=&mut self.session;
+        if !matches!(s.state,State::Idle(..)){return Err(Error::State)}
+        let inode=s.files[s.index(id)?].file.as_ref().ok_or(Error::State)?.inode.clone();
+        super::chmod::validate(&inode,uid,mode,seconds,ns)?;
+        let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed)else{unreachable!()};
+        let number=inode.number;
+        s.state=State::ChangingMode(super::chmod::Chmod::new(device,inode,ranges,s.journal.take(),uid,mode,seconds,ns),number,id);Ok(())
     }
     pub fn truncate(&mut self,id:FileId,size:u64,seconds:u64,ns:u32)->Result<(),Error> {
         let s=&mut self.session;
@@ -450,6 +461,11 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(None)=>{self.state=State::Creating(op,parent,directory);Ok(None)},
                 Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet{numbers:[parent,0,0,0],next:0,event:SessionEvent::Created{directory,inode:op.inode()}});Ok(None)},
                 Err(error)=>{let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}Err(error)}
+            },
+            State::ChangingMode(mut op,number,id)=>match op.poll(){
+                Ok(None)=>{self.state=State::ChangingMode(op,number,id);Ok(None)},
+                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet{numbers:[number,0,0,0],next:0,event:SessionEvent::ModeChanged(id)});Ok(None)},
+                Err(error)=>{let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges)}Err(error)},
             },
             State::Truncating(mut op,number,size,id)=>match op.poll() {
                 Ok(None)=>{self.state=State::Truncating(op,number,size,id);Ok(None)},

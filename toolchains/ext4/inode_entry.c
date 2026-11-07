@@ -219,6 +219,36 @@ static int native_inode_touch(const void *super,size_t slen,uint64_t capacity,
     return 0;
 }
 
+/* Stage an owner-authorized permission change. The caller must journal this
+ * private inode image; this function neither writes disk nor publishes success.
+ * Keep identity, allocation, mtime, type and special mode bits untouched. */
+int aluminos_ext4_inode_chmod(const void *super,size_t slen,uint64_t capacity,
+                            uint32_t number,void *data,size_t len,uint32_t caller,
+                            uint16_t permissions,uint64_t seconds,uint32_t ns) {
+    int error=aluminos_ext4_inode(super,slen,capacity,number,data,len);
+    if(error)return error;
+    if(permissions&~0777)return -EOPNOTSUPP;
+    struct ext4_super_block es;struct super_block sb;struct ext4_sb_info sbi;uint64_t blocks;
+    error=context(super,slen,capacity,&es,&sb,&sbi,&blocks);if(error)return error;
+    if(number==es.s_journal_inum)return -EOPNOTSUPP;
+    union {struct ext4_inode raw;unsigned char bytes[256];} staged;
+    __builtin_memcpy(staged.bytes,data,256);
+    uint32_t uid,gid;native_inode_owners(&staged.raw,&uid,&gid);
+    if(uid!=caller)return -13; /* EACCES: no implicit root bypass. */
+    uint16_t mode=le16_to_cpu(staged.raw.i_mode),kind=mode&0xf000;
+    if((kind!=0x8000&&kind!=0x4000)||(mode&07000)||
+       (staged.raw.i_flags&(0x10U|0x20U)))return -EOPNOTSUPP;
+    error=native_inode_touch(super,slen,capacity,number,staged.bytes,256,
+                             seconds,ns,kind,0,0,!staged.raw.i_links_count);
+    if(error)return error;
+    native_inode_mode_set(&staged.raw,kind|permissions);
+    struct inode inode={.i_sb=&sb};
+    struct ext4_inode_info ei={.i_csum_seed=ext4_chksum(sbi.s_csum_seed,&number,4),.i_extra_isize=staged.raw.i_extra_isize};
+    ei.i_csum_seed=ext4_chksum(ei.i_csum_seed,&staged.raw.i_generation,4);
+    ext4_inode_csum_set(&inode,&staged.raw,&ei);
+    __builtin_memcpy(data,staged.bytes,256);return 0;
+}
+
 int aluminos_ext4_inode_touch(const void *s,size_t len,uint64_t capacity,uint32_t number,void *raw,size_t length,uint64_t seconds,uint32_t ns) {
     return native_inode_touch(s,len,capacity,number,raw,length,seconds,ns,0x8000,1,0,0);
 }

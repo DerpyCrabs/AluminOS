@@ -3843,3 +3843,95 @@ fn owner_directory_path_tracks_reparenting_and_retains_fifo_without_writes(){
     let mut session=owner.into_session().ok().unwrap();for id in [regular,root,parent,child]{session.close(id).unwrap();}
     assert!(session.release().is_ok());
 }
+
+#[test]
+fn chmod_preserves_contents_refreshes_aliases_and_rejects_unauthorized_changes(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_inode(12).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("alias")};
+    let before=session.metadata(file).unwrap();let writes=state.borrow().writes;
+    assert_eq!(session.chmod(file,before.uid.wrapping_add(1),0o600,300,1),Err(Error::Denied));
+    assert_eq!(session.chmod(file,before.uid,0o4755,300,1),Err(Error::Unsupported));
+    assert_eq!(state.borrow().writes,writes);assert_eq!(session.metadata(alias).unwrap(),before);
+    for mode in [0,0o640,0o755]{
+        session.chmod(file,before.uid,mode,300,123).unwrap();
+        assert!(matches!(session_event(&mut session),SessionEvent::ModeChanged(id) if id==file));
+        let after=session.metadata(alias).unwrap();assert_eq!(after.mode,0x8000|mode);
+        assert_eq!(after.modified,before.modified);assert_eq!(after.size,before.size);assert_eq!(after.sectors,before.sectors);
+        assert_eq!(after.changed,aluminos_ext4::Timestamp{seconds:300,nanoseconds:123});
+        assert!(state.borrow().volatile.is_empty());
+    }
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    let owner=session.metadata(root).unwrap().uid;session.chmod(root,owner,0o750,301,0).unwrap();
+    assert!(matches!(session_event(&mut session),SessionEvent::ModeChanged(id) if id==root));
+    assert_eq!(session.metadata(root).unwrap().mode,0o40750);
+    session.close(root).unwrap();session.close(alias).unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+    let path=save_image(&state.borrow(),"chmod-session");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+}
+
+#[test]
+fn chmod_power_cuts_preserve_acknowledged_mode_and_file_bytes(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for dirty in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        let expected=read_named(fresh_stable(state.borrow().stable.clone()),"/lost+found/nested");
+        let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        if dirty{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        session.open_path("/lost+found/nested").unwrap();let SessionEvent::Opened(target)=session_event(&mut session)else{panic!("target")};
+        let old=session.metadata(target).unwrap();session.chmod(target,old.uid,0o751,123456790,123).unwrap();
+        let mut cuts=Vec::new();let mut finished=false;
+        for _ in 0..10000{
+            let polls=state.borrow().polls;let done=session.poll().unwrap();assert!(state.borrow().polls<=polls+1);
+            let ack=matches!(done,Some(SessionEvent::ModeChanged(id)) if id==target);assert!(done.is_none()||ack);
+            let s=state.borrow();cuts.push((s.stable.clone(),ack));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));
+            if ack{finished=true;break}
+        }
+        assert!(finished);let new=session.metadata(target).unwrap();
+        for (stable,ack) in cuts{
+            let clean=stable[&2][96]&4==0;let disk=fresh_stable(stable);
+            let disk=if clean{disk}else{clear_orphans(disk)};let handle=open_named(disk,"/lost+found/nested");
+            let (session,id)=ReadSession::from_handle(handle).unwrap();let actual=session.metadata(id).unwrap();
+            assert!(actual==old||actual==new);if ack{assert_eq!(actual,new)}
+            let mut session=session.into_writable().ok().unwrap();
+            for (index,chunk) in expected.chunks(65536).enumerate(){
+                session.read_at(id,(index*65536) as u64,chunk.len()).unwrap();
+                assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==chunk));
+            }
+        }
+        // The open orphan can also change its permissions without clearing its
+        // orphan link or losing its extents before the final close.
+        if dirty{let uid=session.metadata(file).unwrap().uid;session.chmod(file,uid,0o600,123456791,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::ModeChanged(id) if id==file));}
+    }
+}
+
+#[test]
+fn chmod_io_failure_never_acknowledges_or_reuses_uncertain_session(){
+    use aluminos_ext4::ReadSession;
+    for read_error in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,id)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        let uid=session.metadata(id).unwrap().uid;let writes=state.borrow().writes;
+        session.chmod(id,uid,0o600,300,0).unwrap();
+        if read_error{state.borrow_mut().fail_read=true}else{state.borrow_mut().fail_flush=true}
+        let mut failed=false;for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed chmod acknowledged")}}
+        assert!(failed);if read_error{assert_eq!(state.borrow().writes,writes)}
+        assert_eq!(session.read_at(id,0,1),Err(Error::State));assert!(session.release().is_err());
+    }
+}
+
+#[test]
+fn chmod_owner_fifo_reports_new_metadata_only_after_durable_completion(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state)=setup();let (session,file)=ReadSession::from_handle(open_file(clean_disk(disk))).unwrap();let session=session.into_writable().ok().unwrap();
+    let uid=session.metadata(file).unwrap().uid;let mut owner=Owner::new(session).ok().unwrap();
+    let denied=owner.submit(Request::Chmod{file,uid:uid.wrapping_add(1),mode:0o600,seconds:300,nanos:0}).ok().unwrap();
+    let changed=owner.submit(Request::Chmod{file,uid,mode:0o751,seconds:301,nanos:2}).ok().unwrap();
+    let stat=owner.submit(Request::Metadata(file)).ok().unwrap();
+    let mut results=Vec::new();for _ in 0..10000{if owner.poll(){results.push(owner.take().unwrap());if results.len()==3{break}}}
+    assert_eq!(results.len(),3);assert_eq!(results[0].0,denied);assert!(matches!(results[0].1,Err(Error::Denied)));
+    assert_eq!(results[1].0,changed);assert!(matches!(results[1].1,Ok(SessionEvent::ModeChanged(id)) if id==file));
+    assert_eq!(results[2].0,stat);assert!(matches!(results[2].1,Ok(SessionEvent::Metadata(m)) if m.mode==0o100751));
+    assert!(!owner.failed());assert_eq!(owner.reserved_payload(),0);assert!(state.borrow().volatile.is_empty());
+    let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+}

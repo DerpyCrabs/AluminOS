@@ -55,7 +55,7 @@ pub use metadata::{Metadata,Timestamp};
 mod inode;
 pub use inode::{Inode, ReadInode};
 fn status(code: c_int) -> Result<(), Error> {
-    match code { 0=>Ok(()), -95=>Err(Error::Unsupported), -2=>Err(Error::NotFound), -17=>Err(Error::Exists), -31=>Err(Error::TooManyLinks), -28=>Err(Error::NoSpace), -117=>Err(Error::RecoveryRequired), _=>Err(Error::Corrupt) }
+    match code { 0=>Ok(()), -13=>Err(Error::Denied), -95=>Err(Error::Unsupported), -2=>Err(Error::NotFound), -17=>Err(Error::Exists), -31=>Err(Error::TooManyLinks), -28=>Err(Error::NoSpace), -117=>Err(Error::RecoveryRequired), _=>Err(Error::Corrupt) }
 }
 mod layout;
 pub use layout::{InspectLayout,ReservedRanges};

@@ -36,6 +36,9 @@ def prepare(source,work):
     statement='raw_inode->i_links_count = cpu_to_le16(inode->i_nlink);'
     assert statement in inode
     funcs+=link_limit+'\nstatic void native_inode_links_set(struct ext4_inode *raw_inode,struct inode *inode) { '+statement+' }\n'
+    mode_store='raw_inode->i_mode = cpu_to_le16(inode->i_mode);'
+    assert mode_store in inode
+    funcs+='static void native_inode_mode_set(struct ext4_inode *raw_inode,uint16_t mode) { '+mode_store.replace('cpu_to_le16(inode->i_mode)','cpu_to_le16(mode)')+' }\n'
     # Field serialization from ext4_do_update_inode, with native scalar inputs.
     stores=[
         ('raw_inode->i_mode = cpu_to_le16(inode->i_mode);','inode->i_mode','mode'),

@@ -423,6 +423,9 @@ pub use append::Append;
 pub(crate) mod namespace;
 pub use namespace::{Rename,Link,Unlink};
 
+#[path="chmod.rs"]
+pub(crate) mod chmod;
+
 #[path="truncate.rs"]
 mod truncate;
 pub use truncate::Truncate;

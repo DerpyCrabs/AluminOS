@@ -816,3 +816,5 @@ version = 1
 "services/ext4/src/owner_path.rs" = 0 # Serialized bounded reverse-directory lookup.
 
 "personality/libc/runtime/src/vectored.rs" = 5 # Trusted native vectors, gather/scatter and result output.
+
+"services/ext4/src/chmod.rs" = 2 # Bounded inode staging FFI; no pointer retention.

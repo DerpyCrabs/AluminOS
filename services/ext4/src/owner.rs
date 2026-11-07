@@ -40,6 +40,7 @@ pub enum Request {
     Symlink { directory: FileId, name: String, target: Vec<u8>, options: CreateOptions },
     /// None appends; Some writes existing bytes or extends EOF, including a sparse gap.
     Write { file: FileId, offset: Option<u64>, bytes: Vec<u8>, seconds: u64, nanos: u32 },
+    Chmod { file: FileId, uid: u32, mode: u16, seconds: u64, nanos: u32 },
     Truncate { file: FileId, size: u64, seconds: u64, nanos: u32 },
     RenameChecked { source: FileId, old: String, destination: FileId, new: String, seconds: u64, nanos: u32, access: crate::OpenAccess },
     RenameNoReplace { source: FileId, old: String, destination: FileId, new: String, seconds: u64, nanos: u32 },
@@ -286,6 +287,7 @@ impl<D:BlockDevice> Owner<D> {
             Request::Create{directory,name,options}=>s.create(directory,&name,options)?,
             Request::Symlink{directory,name,target,options}=>s.symlink(directory,&name,&target,options)?,
             Request::Write{file,offset,bytes,seconds,nanos}=>if let Some(offset)=offset{s.overwrite_at(file,offset,&bytes,seconds,nanos)?}else{s.append(file,&bytes,seconds,nanos)?},
+            Request::Chmod{file,uid,mode,seconds,nanos}=>s.chmod(file,uid,mode,seconds,nanos)?,
             Request::Truncate{file,size,seconds,nanos}=>s.truncate(file,size,seconds,nanos)?,
             Request::RenameChecked{source,old,destination,new,seconds,nanos,access}=>{
                 crate::file::namespace::validate_name(old.as_bytes())?;crate::file::namespace::validate_name(new.as_bytes())?;

@@ -42,6 +42,9 @@ fn buffer(length:usize)->Result<Vec<u8>,Error> {
     let mut bytes=Vec::new();bytes.try_reserve_exact(length).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;bytes.resize(length,0);Ok(bytes)
 }
 impl<D:BlockDevice> WriteJournal<D> {
+    pub(crate) fn chmod_inode(&self,inode:&crate::Inode,raw:&mut[u8],uid:u32,mode:u16,seconds:u64,ns:u32)->Result<(),Error>{
+        crate::file::chmod::stage(&self.image.superblock,self.image.device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?,inode,raw,uid,mode,seconds,ns)
+    }
     pub(crate) fn orphan_inode(&self,superblock:&mut [u8],inode:&crate::Inode,raw:&mut [u8],seconds:u64,ns:u32)->Result<(),Error>{
         if superblock!=self.image.superblock{return Err(Error::Corrupt)}
         status(unsafe{aluminos_ext4_orphan_add(superblock.as_mut_ptr().cast(),superblock.len(),self.image.device.geometry().sectors*512,inode.number,raw.as_mut_ptr().cast(),raw.len(),seconds,ns)})
