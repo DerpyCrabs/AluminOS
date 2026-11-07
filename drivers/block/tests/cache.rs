@@ -1,37 +1,42 @@
 use aluminos_block::{cache::Cache,BlockDevice,Completion,Error,Geometry};
-use std::{cell::RefCell,rc::Rc};
+use std::{cell::RefCell,rc::Rc,collections::VecDeque};
 #[derive(Default)]
-struct State {stable:Vec<u8>,volatile:Vec<u8>,writes:usize,reads:usize,flushes:usize,fail:Option<Error>,wrong:bool,readonly:bool,noflush:bool}
-struct Device {state:Rc<RefCell<State>>,pending:Option<Completion>}
+struct State {stable:Vec<u8>,volatile:Vec<u8>,writes:usize,reads:usize,flushes:usize,fail:Option<Error>,wrong:bool,readonly:bool,noflush:bool,depth:usize,reverse:bool,fail_submit:usize}
+struct Device {state:Rc<RefCell<State>>,pending:VecDeque<Completion>}
 impl BlockDevice for Device {
     fn geometry(&self)->Geometry{Geometry{sectors:32,read_only:self.state.borrow().readonly}}
-    fn queue_depth(&self)->usize{1}
+    fn queue_depth(&self)->usize{self.state.borrow().depth.max(1)}
     fn max_transfer_sectors(&self)->u32{4}
     fn supports_flush(&self)->bool{!self.state.borrow().noflush}
     fn try_read(&mut self,s:u64,n:u32)->Result<(),Error>{
         let mut state=self.state.borrow_mut();state.reads+=1;
-        self.pending=Some(Completion::Read{sector:s,data:state.volatile[s as usize*512..(s+n as u64) as usize*512].to_vec()});Ok(())
+        self.pending.push_back(Completion::Read{sector:s,data:state.volatile[s as usize*512..(s+n as u64) as usize*512].to_vec()});Ok(())
     }
     fn try_write(&mut self,s:u64,b:&[u8])->Result<(),Error>{
-        let mut state=self.state.borrow_mut();state.writes+=1;
+        assert!(self.pending.len()<self.queue_depth());
+        assert!(self.pending.iter().all(|p|matches!(p,Completion::Write{sector,sectors} if *sector+u64::from(*sectors)<=s || s+(b.len()/512) as u64<=*sector)));
+        let mut state=self.state.borrow_mut();
+        if state.fail_submit!=0&&state.writes+1==state.fail_submit{return Err(Error::Device)}
+        state.writes+=1;
         state.volatile[s as usize*512..s as usize*512+b.len()].copy_from_slice(b);
-        self.pending=Some(Completion::Write{sector:s,sectors:(b.len()/512) as u32});Ok(())
+        self.pending.push_back(Completion::Write{sector:s,sectors:(b.len()/512) as u32});Ok(())
     }
     fn try_flush(&mut self)->Result<(),Error>{
+        assert!(self.pending.is_empty());
         let mut state=self.state.borrow_mut();state.flushes+=1;
         if state.fail.is_none(){state.stable=state.volatile.clone()}
-        self.pending=Some(Completion::Flush);Ok(())
+        self.pending.push_back(Completion::Flush);Ok(())
     }
     fn poll(&mut self)->Result<Option<Completion>,Error>{
         let state=self.state.borrow();
         if let Some(e)=state.fail{return Err(e)}
-        if state.wrong&&self.pending.is_some(){return Ok(Some(Completion::Flush))}
-        Ok(self.pending.take())
+        if state.wrong&&!self.pending.is_empty(){return Ok(Some(Completion::Flush))}
+        Ok(if state.reverse{self.pending.pop_back()}else{self.pending.pop_front()})
     }
 }
 fn setup()->(Cache<Device>,Rc<RefCell<State>>){
     let state=Rc::new(RefCell::new(State{stable:vec![0;16384],volatile:vec![0;16384],..State::default()}));
-    let cache=Cache::new(Device{state:state.clone(),pending:None},2048).ok().unwrap();(cache,state)
+    let cache=Cache::new(Device{state:state.clone(),pending:VecDeque::new()},2048).ok().unwrap();(cache,state)
 }
 fn complete(c:&mut Cache<Device>)->Result<Completion,Error>{for _ in 0..100{if let Some(done)=c.poll()?{return Ok(done)}}panic!("unbounded cache operation")}
 fn write(c:&mut Cache<Device>,s:u64,n:usize,value:u8){c.try_write(s,&vec![value;n*512]).unwrap();assert_eq!(complete(c),Ok(Completion::Write{sector:s,sectors:n as u32}));}
@@ -120,4 +125,31 @@ fn read_lru_is_bounded_and_refreshes_the_used_range(){
     read(&mut c,4,1);assert_eq!(s.borrow().reads,6); // Least recently used evicted.
     write(&mut c,0,1,7);assert_eq!(c.clean_bytes(),1536);
     assert_eq!(read(&mut c,0,1),vec![7;512]);assert!(c.clean_bytes()<=2048);
+}
+
+#[test]
+fn disjoint_writeback_uses_device_queue_and_accepts_reverse_completions(){
+    let (mut c,s)=setup();s.borrow_mut().depth=4;s.borrow_mut().reverse=true;
+    for sector in 0..4{write(&mut c,sector,1,sector as u8+1)}
+    c.try_flush().unwrap();assert_eq!(c.poll(),Ok(None));assert_eq!(s.borrow().writes,4);
+    assert_eq!(s.borrow().flushes,0);assert_eq!(c.stats().peak_device_writes,4);
+    for _ in 0..4{assert_eq!(c.poll(),Ok(None));assert_eq!(s.borrow().flushes,0);}
+    assert_eq!(complete(&mut c),Ok(Completion::Flush));
+    for sector in 0..4{assert_eq!(&s.borrow().stable[sector*512..(sector+1)*512],vec![sector as u8+1;512]);}
+}
+#[test]
+fn overlapping_ranges_form_separate_batches_even_with_reverse_completion(){
+    let (mut c,s)=setup();s.borrow_mut().depth=4;s.borrow_mut().reverse=true;
+    write(&mut c,0,1,1);write(&mut c,2,1,2);write(&mut c,0,2,3);
+    c.try_flush().unwrap();assert_eq!(c.poll(),Ok(None));assert_eq!(s.borrow().writes,2);
+    assert_eq!(complete(&mut c),Ok(Completion::Flush));
+    assert_eq!(&s.borrow().stable[..1024],&[3;1024]);assert_eq!(&s.borrow().stable[1024..1536],&[2;512]);
+}
+#[test]
+fn partial_batch_submission_failure_is_terminal_without_flush_or_release(){
+    let (mut c,s)=setup();s.borrow_mut().depth=4;s.borrow_mut().fail_submit=3;
+    for sector in 0..4{write(&mut c,sector,1,7)}
+    c.try_flush().unwrap();assert_eq!(c.poll(),Err(Error::Device));
+    assert_eq!(s.borrow().writes,2);assert_eq!(s.borrow().flushes,0);assert_eq!(c.dirty_bytes(),2048);
+    assert_eq!(c.poll(),Err(Error::Device));assert!(c.into_inner().is_err());
 }

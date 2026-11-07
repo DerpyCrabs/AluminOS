@@ -6,14 +6,14 @@ use crate::{BlockDevice,Completion,Error,Geometry,SECTOR_BYTES};
 pub const MAX_DIRTY_BYTES:usize=256*1024;
 pub const MAX_DIRTY_RANGES:usize=64;
 #[derive(Default,Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Stats {pub read_hits:u64,pub coalesced:u64,pub device_writes:u64,pub flushes:u64,pub peak_dirty_bytes:usize}
+pub struct Stats {pub read_hits:u64,pub coalesced:u64,pub device_writes:u64,pub flushes:u64,pub peak_dirty_bytes:usize,pub peak_device_writes:usize}
 struct Write {sector:u64,bytes:Vec<u8>}
 enum Request {Write(Write),Read{sector:u64,sectors:u32},Flush,Ready(Completion)}
 #[derive(Clone,Copy)]
-enum Flight {Write{sector:u64,sectors:u32},Read{sector:u64,sectors:u32},Flush}
+enum Flight {Read{sector:u64,sectors:u32},Flush}
 pub struct Cache<D:BlockDevice> {
     device:D,dirty:VecDeque<Write>,bytes:usize,limit:usize,
-    active:Option<Request>,flight:Option<Flight>,read:VecDeque<(u64,Vec<u8>)>,read_bytes:usize,failure:Option<Error>,stats:Stats,
+    active:Option<Request>,flight:Option<Flight>,writes_in_flight:usize,read:VecDeque<(u64,Vec<u8>)>,read_bytes:usize,failure:Option<Error>,stats:Stats,
 }
 fn copy(bytes:&[u8])->Result<Vec<u8>,Error>{
     let mut output=Vec::new();output.try_reserve_exact(bytes.len()).map_err(|_|Error::Resources)?;
@@ -22,14 +22,15 @@ fn copy(bytes:&[u8])->Result<Vec<u8>,Error>{
 }
 impl<D:BlockDevice> Cache<D> {
     /// The caller transfers exclusive access. Unsupported barriers are rejected
-    /// before accepting any writes. Memory is bounded by two limits
+    /// before accepting any writes. Cache-owned payload memory is bounded by two limits
     /// (dirty and clean ranges) plus one maximum active transfer, plus slots.
+    /// The underlying transport retains its independently bounded DMA budget.
     pub fn new(device:D,limit:usize)->Result<Self,D>{
         let Some(transfer)=(device.max_transfer_sectors() as usize).checked_mul(SECTOR_BYTES) else{return Err(device)};
         if transfer==0 || limit<transfer || limit>MAX_DIRTY_BYTES || !device.supports_flush() || device.queue_depth()==0{return Err(device)}
         let mut dirty=VecDeque::new();if dirty.try_reserve_exact(MAX_DIRTY_RANGES).is_err(){return Err(device)}
         let mut read=VecDeque::new();if read.try_reserve_exact(MAX_DIRTY_RANGES).is_err(){return Err(device)}
-        Ok(Self{device,dirty,bytes:0,limit,active:None,flight:None,read,read_bytes:0,failure:None,stats:Stats::default()})
+        Ok(Self{device,dirty,bytes:0,limit,active:None,flight:None,writes_in_flight:0,read,read_bytes:0,failure:None,stats:Stats::default()})
     }
     pub fn stats(&self)->Stats{self.stats}
     pub fn dirty_bytes(&self)->usize{self.bytes}
@@ -44,18 +45,33 @@ impl<D:BlockDevice> Cache<D> {
         Ok(())
     }
     fn drain(&mut self)->Result<(),Error>{
-        let w=self.dirty.front().ok_or(Error::Device)?;
-        self.device.try_write(w.sector,&w.bytes)?;
-        self.flight=Some(Flight::Write{sector:w.sector,sectors:(w.bytes.len()/SECTOR_BYTES) as u32});
-        self.stats.device_writes=self.stats.device_writes.saturating_add(1);Ok(())
+        if self.writes_in_flight!=0||self.dirty.is_empty(){return Err(Error::Device)}
+        // Submit a bounded nonoverlapping prefix. A later overlapping write
+        // waits for every earlier member; completion order within a batch is
+        // arbitrary. Dirty buffers remain owned until their exact completion.
+        for index in 0..self.dirty.len().min(self.device.queue_depth()).min(MAX_DIRTY_RANGES){
+            let w=&self.dirty[index];let end=w.sector+(w.bytes.len()/SECTOR_BYTES) as u64;
+            if self.dirty.iter().take(index).any(|old|old.sector<end&&w.sector<old.sector+(old.bytes.len()/SECTOR_BYTES) as u64){break}
+            match self.device.try_write(w.sector,&w.bytes){
+                Ok(())=>{},Err(Error::Busy) if self.writes_in_flight>0=>break,Err(error)=>return Err(error),
+            }
+            self.writes_in_flight+=1;
+            self.stats.device_writes=self.stats.device_writes.saturating_add(1);
+            self.stats.peak_device_writes=self.stats.peak_device_writes.max(self.writes_in_flight);
+        }
+        Ok(())
     }
     fn advance(&mut self)->Result<Option<Completion>,Error>{
+        if self.writes_in_flight>0 {
+            let Some(done)=self.device.poll()? else{return Ok(None)};
+            let Completion::Write{sector,sectors}=done else{return Err(Error::Device)};
+            let index=self.dirty.iter().take(self.writes_in_flight).position(|w|w.sector==sector&&w.bytes.len()/SECTOR_BYTES==sectors as usize).ok_or(Error::Device)?;
+            let w=self.dirty.remove(index).ok_or(Error::Device)?;
+            self.bytes-=w.bytes.len();self.writes_in_flight-=1;return Ok(None)
+        }
         if let Some(flight)=self.flight {
             let Some(done)=self.device.poll()? else{return Ok(None)};
             match (flight,done) {
-                (Flight::Write{sector,sectors},Completion::Write{sector:s,sectors:n}) if sector==s&&sectors==n=>{
-                    let w=self.dirty.pop_front().ok_or(Error::Device)?;self.bytes-=w.bytes.len();self.flight=None;return Ok(None)
-                },
                 (Flight::Read{sector,sectors},Completion::Read{sector:s,data}) if sector==s&&data.len()==sectors as usize*SECTOR_BYTES=>{
                     // A cache allocation failure must not discard successful I/O.
                     while self.read_bytes+data.len()>self.limit || self.read.len()==MAX_DIRTY_RANGES {
