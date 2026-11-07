@@ -61,6 +61,16 @@ impl Channel {
         if result.is_ok() { self.wake_worker(); }
         result
     }
+    pub(crate) fn submit_streamed(&self, work: Work) -> Result<Key, Error> {
+        let result = self.supervisor.with(|state| state.submit_streamed(work)).map_err(|_| Error::Capacity);
+        if result.is_ok() { self.wake_worker(); }
+        result
+    }
+    pub(crate) fn pause_response(&self, key: Key, paused: bool) -> bool {
+        let changed = self.supervisor.with(|state| state.pause_response(key, paused));
+        if changed { self.wake_worker(); }
+        changed
+    }
     pub(crate) fn cancel(&self, key: Key) {
         self.supervisor.with(|state| state.cancel(key));
         self.wake_worker(); self.notify_owner();

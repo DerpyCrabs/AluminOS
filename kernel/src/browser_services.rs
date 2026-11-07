@@ -538,7 +538,7 @@ impl State {
     }
     pub unsafe fn start_streamed(&mut self, owner: &BrowserOwner, request: &aluminos_browser_services::Request, now: u64) -> u32 {
         #[cfg(feature="test-browser-smp")]
-        { let _ = (owner, request, now); return 7; }
+        { unsafe { self.start_inner(owner, request, now, true) } }
         #[cfg(not(feature="test-browser-smp"))]
         {
             if self.streams.try_reserve(1).is_err() { return 8; }
@@ -555,7 +555,10 @@ impl State {
     }
     pub fn pause_response(&mut self, cpp: u64, paused: bool) -> u32 {
         #[cfg(feature="test-browser-smp")]
-        { let _ = (cpp, paused); return 7; }
+        {
+            let Some(ResourceId::Remote(native)) = self.mapping.native(cpp) else { return 6; };
+            if self.http.pause_response(native, paused) { 0 } else { 6 }
+        }
         #[cfg(not(feature="test-browser-smp"))]
         {
             let Some(stream) = self.streams.iter_mut().find(|s| s.cpp == cpp) else { return 6; };
@@ -617,7 +620,7 @@ impl State {
         }
         let (destination, fixture) = crate::browser_route::destination(origin, &self.route);
         let roots = if fixture { &self.roots } else { &self.public_roots };
-        let result = self.begin(destination, request, roots.clone(), now);
+        let result = self.begin(destination, request, roots.clone(), now, streamed);
         match result {
             Ok(native) => {
                 #[cfg(all(feature="test-browser-shell",not(feature="test-browser-smp")))]
@@ -636,11 +639,12 @@ impl State {
         }
     }
     fn begin(&mut self, destination: Destination, request: aluminos_http::client::Request,
-        roots: Vec<Vec<u8>>, now: u64) -> Result<NativeId, Error> {
+        roots: Vec<Vec<u8>>, now: u64, streamed: bool) -> Result<NativeId, Error> {
         #[cfg(feature="test-browser-smp")]
-        { let _ = now; self.http.submit(Work { destination, request, roots, limits: self.limits }) }
+        { let _ = now; let work = Work { destination, request, roots, limits: self.limits };
+          if streamed { self.http.submit_streamed(work) } else { self.http.submit(work) } }
         #[cfg(not(feature="test-browser-smp"))]
-        { crate::browser_http_admission::start(&mut self.manager,destination,request,roots,self.time,self.entropy,self.limits,now) }
+        { let _ = streamed; crate::browser_http_admission::start(&mut self.manager,destination,request,roots,self.time,self.entropy,self.limits,now) }
     }
     #[cfg(feature="test-browser-smp")]
     pub(crate) fn native_completions(&mut self, owner: &'static BrowserOwner) -> Vec<aluminos_executor::Task> {

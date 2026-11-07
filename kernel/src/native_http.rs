@@ -44,7 +44,7 @@ impl Drop for Witness {
         #[cfg(feature="test-smp-browser-owner")] crate::browser_http_probe::owner_destroyed(self.0);
     }
 }
-enum Operation { Admit(Submission), Cancel(Key), Poll,
+enum Operation { Admit(Submission), Cancel(Key), Pause(Key, bool), Poll,
     #[cfg(any(feature="test-smp-foreign",feature="test-smp-browser-owner"))] Panic,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +107,7 @@ impl Worker {
             match operation {
                 Operation::Admit(submission) => owned.engine.accept(submission, clock, tls, now),
                 Operation::Cancel(key) => owned.engine.cancel(key),
+                Operation::Pause(key, paused) => owned.engine.pause_response(key, paused),
                 Operation::Poll => owned.engine.poll(&mut owned.net, now),
                 #[cfg(any(feature="test-smp-foreign",feature="test-smp-browser-owner"))]
                 Operation::Panic => {
@@ -142,6 +143,9 @@ impl Worker {
         if let Some(key) = cancel {
             self.operate(scheduler, Operation::Cancel(key))?;
             supervisor.with(|state| state.worker_finished(key, Terminal::Cancelled));
+        }
+        while let Some((key, paused)) = supervisor.with(|state| state.take_response_control()) {
+            self.operate(scheduler, Operation::Pause(key, paused))?;
         }
         let ready = self.owned.as_ref().ok_or(Failed)?.engine.ready();
         if ready {
