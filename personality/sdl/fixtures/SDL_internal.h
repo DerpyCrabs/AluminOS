@@ -10,6 +10,10 @@ typedef uint8_t Uint8;
 typedef uint64_t Uint64;
 typedef int16_t Sint16;
 typedef struct { int value; } SDL_AtomicInt;
+typedef struct SDL_Thread SDL_Thread;
+#define SDLCALL
+SDL_Thread *SDL_CreateThread(int (*)(void *), const char *, void *);
+void SDL_WaitThread(SDL_Thread *, int *);
 static inline int SDL_GetAtomicInt(SDL_AtomicInt *a) { return a->value; }
 #define SDL_calloc calloc
 #define SDL_free free

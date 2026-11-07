@@ -31,7 +31,9 @@ fn admission()->Option<ThreadId>{let id=THREAD.load(Ordering::Relaxed);(id!=1).t
 fn report(args:core::fmt::Arguments<'_>){assert!(args.to_string().contains("submitted=1024"));REPORTS.fetch_add(1,Ordering::Relaxed);}
 #[test]fn native_application_audio_without_browser_runtime(){
  use native_hda::*;
+ assert_eq!(aluminos_hda_v1_home(),-1);
  let retirement=install(hda_device::Device{samples:0,playing:false},admission,report).unwrap();
+ assert_eq!(aluminos_hda_v1_home(),0);
  assert_eq!(aluminos_hda_v1_open(),0);
  THREAD.store(2,Ordering::Relaxed);CPU.store(1,Ordering::Relaxed);
  assert_eq!(aluminos_hda_v1_open(),0);
@@ -43,5 +45,6 @@ fn report(args:core::fmt::Arguments<'_>){assert!(args.to_string().contains("subm
  assert_eq!(aluminos_hda_v1_close(token),0);assert_eq!(REPORTS.load(Ordering::Relaxed),1);
  assert_ne!(aluminos_hda_v1_begin(token),0);
  let device=retirement.stop().unwrap();assert_eq!(device.samples,2048);assert!(!device.playing);
+ assert_eq!(aluminos_hda_v1_home(),-1);
  assert_eq!(aluminos_hda_v1_open(),0);
 }

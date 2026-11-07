@@ -7,6 +7,7 @@ typedef struct SDL_AudioDevice {
     int sample_frames, buffer_size;
     SDL_AtomicInt shutdown;
     struct SDL_PrivateAudioData *hidden;
+    bool (*WaitDevice)(struct SDL_AudioDevice *);
 } SDL_AudioDevice;
 typedef struct {
     bool (*OpenDevice)(SDL_AudioDevice *);
@@ -17,6 +18,7 @@ typedef struct {
     Uint8 *(*GetDeviceBuf)(SDL_AudioDevice *, int *);
     bool (*PlayDevice)(SDL_AudioDevice *, const Uint8 *, int);
     bool OnlyHasDefaultPlaybackDevice;
+    bool ProvidesOwnCallbackThread;
 } SDL_AudioDriverImpl;
 typedef struct {
     const char *name, *description;
@@ -24,3 +26,7 @@ typedef struct {
     bool demand_only, preferred;
 } AudioBootStrap;
 void SDL_UpdatedAudioDeviceFormat(SDL_AudioDevice *);
+void SDL_PlaybackAudioThreadSetup(SDL_AudioDevice *);
+bool SDL_PlaybackAudioThreadIterate(SDL_AudioDevice *);
+void SDL_PlaybackAudioThreadShutdown(SDL_AudioDevice *);
+void SDL_AudioDeviceDisconnected(SDL_AudioDevice *);

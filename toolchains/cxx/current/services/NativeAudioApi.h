@@ -22,6 +22,9 @@ extern "C" {
 #else
 _Static_assert(sizeof(AluminOSAudioClock) == 40, "native audio ABI");
 #endif
+// Owning scheduler home, or -1 when no device is installed. Discovery is safe
+// from application workers; the resulting placement does not grant a token.
+int32_t aluminos_hda_v1_home(void);
 uint64_t aluminos_hda_v1_open(void);
 uint32_t aluminos_hda_v1_begin(uint64_t);
 AluminOSAudioClock aluminos_hda_v1_clock(uint64_t);

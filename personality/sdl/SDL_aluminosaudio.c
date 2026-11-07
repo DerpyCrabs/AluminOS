@@ -2,16 +2,20 @@
 #include "SDL_internal.h"
 #include "../SDL_sysaudio.h"
 #include "NativeAudioApi.h"
+#include <stdlib.h>
 
 /* The current HDA worker ABI accepts stereo S16/48kHz periods of 1024 frames.
  * SDL converts application streams to this device format before PlayDevice.
  * All stream authority stays on SDL's audio thread, including close. */
 enum { NATIVE_FRAMES = 1024, NATIVE_SAMPLES = 2 * NATIVE_FRAMES };
 struct SDL_PrivateAudioData {
+    SDL_Thread *thread;
     uint64_t token;
     bool failed;
     Sint16 samples[NATIVE_SAMPLES];
 };
+extern int aluminos_thread_v1_creation_home(size_t, size_t *);
+static int SDLCALL NativeThread(void *argument);
 
 static bool NativeOpen(SDL_AudioDevice *device)
 {
@@ -27,6 +31,15 @@ static bool NativeOpen(SDL_AudioDevice *device)
     device->spec.channels = 2;
     device->sample_frames = NATIVE_FRAMES;
     SDL_UpdatedAudioDeviceFormat(device);
+    int32_t home = aluminos_hda_v1_home();
+    size_t previous;
+    if (home < 0 || aluminos_thread_v1_creation_home((size_t)home, &previous)) {
+        return SDL_SetError("AluminOS audio device placement unavailable");
+    }
+    device->hidden->thread = SDL_CreateThread(NativeThread, "AluminOS audio", device);
+    size_t ignored;
+    if (aluminos_thread_v1_creation_home(previous, &ignored)) abort();
+    if (!device->hidden->thread) return false;
     return true;
 }
 
@@ -110,10 +123,25 @@ static void NativeThreadDeinit(SDL_AudioDevice *device)
 
 static void NativeClose(SDL_AudioDevice *device)
 {
-    /* SDL joins its audio thread before this callback. No source buffer is
-     * retained by HDA, even on a failed device; DMA memory belongs to the OS. */
+    /* SDL has published shutdown and released its device mutex. Join our own
+     * callback thread before freeing its state, including failed-open cleanup. */
+    if (device->hidden && device->hidden->thread) SDL_WaitThread(device->hidden->thread, NULL);
     SDL_free(device->hidden);
     device->hidden = NULL;
+}
+
+static int SDLCALL NativeThread(void *argument)
+{
+    SDL_AudioDevice *device = argument;
+    SDL_PlaybackAudioThreadSetup(device);
+    /* SDL's normal mixer and lifecycle stay authoritative. OpenDevice holds
+     * the device lock until core scratch buffers are ready; Iterate takes it.
+     * Use the current WaitDevice because SDL replaces it on disconnection. */
+    while (SDL_PlaybackAudioThreadIterate(device)) {
+        if (!device->WaitDevice(device)) SDL_AudioDeviceDisconnected(device);
+    }
+    SDL_PlaybackAudioThreadShutdown(device);
+    return 0;
 }
 
 static bool NativeInit(SDL_AudioDriverImpl *impl)
@@ -126,6 +154,7 @@ static bool NativeInit(SDL_AudioDriverImpl *impl)
     impl->GetDeviceBuf = NativeBuffer;
     impl->PlayDevice = NativePlay;
     impl->OnlyHasDefaultPlaybackDevice = true;
+    impl->ProvidesOwnCallbackThread = true;
     return true;
 }
 

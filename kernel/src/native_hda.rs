@@ -54,6 +54,12 @@ fn owned<R>(token:u64,f:impl FnOnce(&Audio)->R)->Option<R>{
 #[repr(C)]
 #[derive(Default)]
 pub struct Clock {pub observed_ns:u64,pub played_frames:u64,pub next_frame:u64,pub period_frames:u32,pub buffer_frames:u32,pub writable:u32,pub status:u32}
+/// Placement discovery only: no device access or stream authority is granted.
+/// The service is currently owned by CPU0; open authenticates the actual task.
+#[unsafe(no_mangle)]
+pub extern "C" fn aluminos_hda_v1_home()->i32 {
+    if AUDIO.load(Ordering::Acquire).is_null(){-1}else{0}
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_hda_v1_open()->u64 {
     with_audio(|a,thread|{
