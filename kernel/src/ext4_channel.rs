@@ -35,6 +35,13 @@ impl<'c, 'h> File<'c, 'h> {
     pub(crate) fn create_open_checked(&self,name:&str,options:aluminos_ext4::CreateOptions,access:aluminos_ext4::OpenAccess)->Result<Self,Error>{
         self.create_open_authorized(name,options,Some(access))
     }
+    pub(crate) fn open_or_create_checked(&self,name:&str,create:Result<aluminos_ext4::CreateOptions,Error>,access:aluminos_ext4::OpenAccess,follow:bool)->Result<Self,Error>{
+        self.channel.own_open(self.thread,||{
+            let request={let _mask=Mask::new(self.channel.host);Request::OpenOrCreateChecked{directory:self.id,name:entry_name(name)?,create,access,follow}};
+            let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
+            match result?{SessionEvent::Opened(id)=>Ok(id),_=>Err(Error::Corrupt)}
+        })
+    }
     fn create_open_authorized(&self,name:&str,options:aluminos_ext4::CreateOptions,access:Option<aluminos_ext4::OpenAccess>)->Result<Self,Error>{
         self.channel.own_open(self.thread, || {
             let request={let _mask=Mask::new(self.channel.host);let name=entry_name(name)?;

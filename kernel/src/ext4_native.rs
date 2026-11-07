@@ -53,8 +53,16 @@ impl<'c,'h> Mount<'c,'h>{
         let inner=parent.create_open_checked(name,create,aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3}).map_err(error)?;
         File::adopt(inner,self.storage,options.access,options.permissions)
     }
+    fn open_or_create_in(&self,parent:crate::ext4_channel::File<'c,'h>,name:&str,options:native::OpenOptions,now:Timestamp,allow_create:bool)->native::Result<File<'c,'h>>{
+        // Creation-only policy errors do not deny an existing file. The owner
+        // evaluates them only after a serialized lookup proves absence.
+        let create=if allow_create{self.creation(options,now)}else{Err(Error::Denied)}.map_err(|e|match e{
+            Error::Denied=>aluminos_ext4::Error::Denied,Error::NotDirectory=>aluminos_ext4::Error::NotDirectory,
+            Error::Exhausted=>aluminos_ext4::Error::Io(aluminos_block::Error::Resources),_=>aluminos_ext4::Error::Unsupported});
+        self.finish(parent.open_or_create_checked(name,create,self.access(options)?,options.follow_links),options,now)
+    }
     fn finish(&self,result:Result<crate::ext4_channel::File<'c,'h>,aluminos_ext4::Error>,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
-        let inner=match result{Ok(file)=>file,Err(aluminos_ext4::Error::NotFound) if options.create=>return Err(Error::Unsupported),Err(e)=>return Err(error(e))};
+        let inner=result.map_err(error)?;
         let stat=inner.metadata().map_err(error)?;
         let shift=if self.uid==stat.uid{6}else if self.gid==stat.gid{3}else{0};let mode=(stat.mode>>shift)&7;
         let grants=Permissions{read:self.maximum.read&&mode&4!=0,write:self.maximum.write&&mode&2!=0,execute:self.maximum.execute&&mode&1!=0};
@@ -62,13 +70,19 @@ impl<'c,'h> Mount<'c,'h>{
     }
     /// Existing inode open, including atomic path traversal and final DAC checks.
     /// Exclusive creation returns the inode retained by the namespace owner.
-    /// Missing nonexclusive O_CREAT still requires owner-side open-or-create.
+    /// Nonexclusive creation keeps lookup/create/open in one owner request.
+    /// Creation through a dangling final symlink remains explicitly unsupported.
     pub fn open(&self,path:&str,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
         let access=self.access(options)?;
         if options.create&&options.exclusive{
             let create=self.creation(options,now)?;let (parent,name)=Self::parent_name(path,true)?;
             let directory=self.channel.open_owned_checked(self.thread,parent,aluminos_ext4::OpenKind::Directory,true,aluminos_ext4::OpenAccess{requested:3,..access}).map_err(error)?;
             return self.create_in(directory,name,options,create)
+        }
+        if options.create{
+            let (parent,name)=Self::parent_name(path,true)?;
+            let directory=self.channel.open_owned_checked(self.thread,parent,aluminos_ext4::OpenKind::Directory,true,aluminos_ext4::OpenAccess{requested:1,..access}).map_err(error)?;
+            return self.open_or_create_in(directory,name,options,now,true)
         }
         self.finish(self.channel.open_owned_checked(self.thread,path,aluminos_ext4::OpenKind::Any,options.follow_links,access),options,now)
     }
@@ -80,6 +94,11 @@ impl<'c,'h> Mount<'c,'h>{
             let create=self.creation(options,now)?;let (prefix,name)=Self::parent_name(path,false)?;
             let directory=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,aluminos_ext4::OpenAccess{requested:3,..access}).map_err(error)?;
             return self.create_in(directory,name,options,create)
+        }
+        if options.create{
+            let (prefix,name)=Self::parent_name(path,false)?;
+            let directory=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,aluminos_ext4::OpenAccess{requested:1,..access}).map_err(error)?;
+            return self.open_or_create_in(directory,name,options,now,parent.permissions.write)
         }
         self.finish(parent.inner.open_relative_checked(path,aluminos_ext4::OpenKind::Any,options.follow_links,access),options,now)
     }

@@ -258,7 +258,7 @@ fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thr
     if !matches!(foreign.open_relative(&opened_dir,"created",options,now),Err(NativeError::Denied)){return Err("mount storage isolation")}
     let readonly=crate::ext4_native::Mount::new(channel,thread,1,1000,1000,Permissions{write:false,..grants});
     if !matches!(readonly.open_relative(&opened_dir,"created",options,now),Err(NativeError::Denied)){return Err("mount relative grant limit")}
-    if !matches!(mount.open("/native/work/missing",aluminos_native_services::OpenOptions{create:true,..options},now),Err(NativeError::Unsupported)){return Err("mount missing creation")}
+    if !matches!(mount.open("/native/work/missing",aluminos_native_services::OpenOptions{create:true,..options},now),Err(NativeError::Denied)){return Err("mount missing creation grants")}
     if !matches!(mount.open("/native/soft",aluminos_native_services::OpenOptions{follow_links:false,..options},now),Err(NativeError::SymlinkLoop)){return Err("mount nofollow")}
     let create=aluminos_native_services::OpenOptions{create:true,exclusive:true,permissions:Permissions{read:true,write:true,execute:false},..options};
     if !matches!(readonly.open("/native/work/denied-create",aluminos_native_services::OpenOptions{access:Access::Read,permissions:Permissions{read:true,write:false,execute:false},..create},now),Err(NativeError::Denied)){return Err("readonly mount namespace mutation")}
@@ -268,7 +268,11 @@ fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thr
     if stored.owner!=1000||stored.group!=1000||stored.mode!=0o600{return Err("mount creation identity")}
     mounted.write(WritePosition::At(0),b"mounted",now).map_err(|_|"mount created write")?;
     if !matches!(mount.open_relative(&opened_dir,"mounted",create,now),Err(NativeError::AlreadyExists)){return Err("mount exclusive collision")}
-    let another=mount.open_relative(&opened_dir,"relative-created",create,now).map_err(|_|"mount relative create")?;
+    let another=mount.open_relative(&opened_dir,"relative-created",aluminos_native_services::OpenOptions{exclusive:false,..create},now).map_err(|_|"mount relative create")?;
+    let reused=readonly.open("/native/work/mounted",aluminos_native_services::OpenOptions{access:Access::Read,create:true,..options},now).map_err(|_|"readonly mount existing O_CREAT")?;
+    if reused.metadata().map_err(|_|"mount reused stat")?.object!=created_stat.object{return Err("mount reused identity")}
+    if !matches!(readonly.open("/native/work/no-create",aluminos_native_services::OpenOptions{access:Access::Read,create:true,..options},now),Err(NativeError::Denied)){return Err("readonly missing O_CREAT")}
+    drop(reused);
     let mut bytes=[0;7];if mounted.read_at(0,&mut bytes).map_err(|_|"mount collision data")?!=7||&bytes!=b"mounted"{return Err("mount collision modified data")}
     drop(another);drop(mounted);
     work.remove("mounted",false,now).map_err(|_|"mount created cleanup")?;

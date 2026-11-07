@@ -25,6 +25,9 @@ pub enum Request {
     Read { file: FileId, offset: u64, length: usize },
     ReadDirectory { file: FileId, cursor: Option<DirectoryCursor> },
     ReadLink { directory: FileId, name: String },
+    /// Lookup and optional creation complete before another request executes.
+    /// A creation-only policy error is applied only when the name is absent.
+    OpenOrCreateChecked { directory: FileId, name: String, create: Result<CreateOptions,Error>, access: crate::OpenAccess, follow: bool },
     /// Exclusive regular-file creation and open without interleaved requests.
     CreateOpenChecked { directory: FileId, name: String, options: CreateOptions, access: crate::OpenAccess },
     CreateOpen { directory: FileId, name: String, options: CreateOptions },
@@ -50,7 +53,7 @@ impl Request {
             Self::Read{length,..} => { if *length>65536{return Err(Error::Unsupported)} *length },
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
             Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
-            Self::CreateOpenChecked{name,..}|Self::Create{name,..}|Self::CreateOpen{name,..}|Self::Remove{name,..} => string(name,255)?,
+            Self::OpenOrCreateChecked{name,..}|Self::CreateOpenChecked{name,..}|Self::Create{name,..}|Self::CreateOpen{name,..}|Self::Remove{name,..} => string(name,255)?,
             Self::Symlink{name,target,..} => {
                 if target.len()>4095{return Err(Error::Unsupported)}
                 string(name,255)?.checked_add(target.capacity()).ok_or(Error::Io(aluminos_block::Error::Resources))?
@@ -62,6 +65,7 @@ impl Request {
         if amount>MAX_PAYLOAD_BYTES{return Err(Error::Io(aluminos_block::Error::Resources))}Ok(amount)
     }
 }
+struct PendingCreate {directory:FileId,name:String,create:Result<CreateOptions,Error>,access:crate::OpenAccess}
 struct Queued { id: RequestId, charge: usize, request: Request }
 struct Finished { id: RequestId, charge: usize, result: Result<SessionEvent,Error> }
 /// FIFO admission, execution and delivery. Uncollected results count against
@@ -73,6 +77,8 @@ pub struct Owner<D:BlockDevice> {
     finished: VecDeque<Finished>,
     active: Option<(RequestId,usize)>,
     create_open: Option<FileId>,
+    lookup_create: Option<PendingCreate>,
+    missing_create: bool,
     identity: u64,
     next: u64,
     payload: usize,
@@ -82,7 +88,7 @@ impl<D:BlockDevice> Owner<D> {
     pub fn new(session: WriteSession<D>) -> Result<Self,WriteSession<D>> {
         if !session.idle(){return Err(session)}
         let Ok(identity)=NEXT_OWNER.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)) else{return Err(session)};
-        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,create_open:None,identity,next:1,payload:0,failed:false})
+        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,create_open:None,lookup_create:None,missing_create:false,identity,next:1,payload:0,failed:false})
     }
     pub fn outstanding(&self)->usize {self.queued.len()+self.finished.len()+usize::from(self.active.is_some())}
     pub fn reserved_payload(&self)->usize {self.payload}
@@ -118,7 +124,19 @@ impl<D:BlockDevice> Owner<D> {
                     }
                     self.complete(id,charge,Ok(event));true
                 },
-                Err(error)=>{self.complete(id,charge,Err(error));true},
+                Err(Error::NotFound) if self.lookup_create.is_some()=>{
+                    let pending=self.lookup_create.take().unwrap();
+                    match self.begin_missing_create(pending){
+                        Ok(())=>{self.active=Some((id,charge));false},
+                        Err(error)=>{self.complete(id,charge,Err(error));true},
+                    }
+                },
+                Err(error)=>{
+                    // A missing target reached through a dangling final link
+                    // must not cause replacement or creation at the link name.
+                    let error=if self.missing_create&&error==Error::Exists{Error::Unsupported}else{error};
+                    self.complete(id,charge,Err(error));true
+                },
             }
         }else if let Some(Queued{id,charge,request})=self.queued.pop_front(){
             if self.failed{self.complete(id,charge,Err(Error::State));return true}
@@ -130,7 +148,7 @@ impl<D:BlockDevice> Owner<D> {
         }else{false}
     }
     fn complete(&mut self,id:RequestId,charge:usize,result:Result<SessionEvent,Error>){
-        self.create_open=None;
+        self.create_open=None;self.lookup_create=None;self.missing_create=false;
         if !self.session.idle(){self.failed=true;}
         self.finished.push_back(Finished{id,charge,result});
     }
@@ -140,6 +158,14 @@ impl<D:BlockDevice> Owner<D> {
     /// No accepted request/result may be abandoned to extract the device owner.
     pub fn into_session(self)->Result<WriteSession<D>,Self>{
         if self.outstanding()!=0||self.failed||!self.session.idle(){return Err(self)}Ok(self.session)
+    }
+    fn begin_missing_create(&mut self,pending:PendingCreate)->Result<(),Error>{
+        let options=pending.create?;
+        if options.uid!=pending.access.uid||options.gid!=pending.access.gid{return Err(Error::Denied)}
+        self.session.authorize_directory(pending.directory,crate::OpenAccess{requested:3,..pending.access})?;
+        if options.mode&0xf000!=0x8000{return Err(Error::Unsupported)}
+        self.session.reserve_open_slot()?;self.session.create(pending.directory,&pending.name,options)?;
+        self.create_open=Some(pending.directory);self.missing_create=true;Ok(())
     }
     fn start(&mut self,request:Request)->Result<Option<SessionEvent>,Error>{
         let s=&mut self.session;
@@ -154,6 +180,11 @@ impl<D:BlockDevice> Owner<D> {
             Request::Read{file,offset,length}=>s.read_at(file,offset,length)?,
             Request::ReadDirectory{file,cursor}=>s.read_directory(file,cursor)?,
             Request::ReadLink{directory,name}=>s.readlink(directory,&name)?,
+            Request::OpenOrCreateChecked{directory,name,create,access,follow}=>{
+                if name.is_empty()||matches!(name.as_str(),"."|"..")||name.as_bytes().iter().any(|&b|b==0||b==b'/'){return Err(Error::Unsupported)}
+                s.open_relative_checked(directory,&name,crate::OpenKind::Any,follow,access)?;
+                self.lookup_create=Some(PendingCreate{directory,name,create,access});
+            },
             Request::CreateOpenChecked{directory,name,options,access}=>{
                 if options.uid!=access.uid||options.gid!=access.gid{return Err(Error::Denied)}
                 s.authorize_directory(directory,crate::OpenAccess{requested:3,..access})?;

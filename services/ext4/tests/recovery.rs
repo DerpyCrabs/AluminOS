@@ -3412,3 +3412,72 @@ fn checked_create_open_rechecks_parent_and_binds_creation_identity(){
     for id in [old,root,created]{session.close(id).unwrap();}assert!(session.release().is_ok());
     assert_eq!(read_named(fresh_stable(state.borrow().stable.clone()),"/checked"),b"checked");
 }
+
+#[test]
+fn nonexclusive_open_or_create_holds_fifo_and_reuses_existing_inode(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    let mut owner=Owner::new(session).ok().unwrap();
+    let requests=[
+        Request::OpenOrCreateChecked{directory:root,name:"lock".into(),create:Ok(aluminos_ext4::CreateOptions{uid:0,gid:0,..create_options()}),access:aluminos_ext4::OpenAccess{uid:0,gid:0,requested:6},follow:true},
+        Request::Remove{directory:root,name:"lock".into(),directory_entry:false,seconds:123456790,nanos:0},
+        Request::OpenOrCreateChecked{directory:root,name:"lock".into(),create:Ok(aluminos_ext4::CreateOptions{uid:0,gid:0,..create_options()}),access:aluminos_ext4::OpenAccess{uid:0,gid:0,requested:6},follow:true},
+        Request::OpenOrCreateChecked{directory:root,name:"lock".into(),create:Ok(aluminos_ext4::CreateOptions{uid:0,gid:0,..create_options()}),access:aluminos_ext4::OpenAccess{uid:0,gid:0,requested:6},follow:true},
+    ];
+    let ids:Vec<_>=requests.into_iter().map(|r|owner.submit(r).ok().unwrap()).collect();
+    let mut completed=0;for _ in 0..30000{if owner.poll(){completed+=1}if completed==4{break}}assert_eq!(completed,4);
+    let mut files=Vec::new();
+    for (index,id) in ids.into_iter().enumerate(){
+        let (actual,result)=owner.take().unwrap();assert_eq!(actual,id);
+        match (index,result){
+            (0|2|3,Ok(SessionEvent::Opened(file)))=>files.push(file),
+            (1,Ok(SessionEvent::Unlinked{directory}))=>assert_eq!(directory,root),
+            (index,Err(error))=>panic!("create/open completion {index}: {error:?}"),
+            (index,Ok(_))=>panic!("wrong create/open event {index}"),
+        }
+    }
+    assert!(!owner.failed());assert_eq!(owner.reserved_payload(),0);
+    let mut session=owner.into_session().ok().unwrap();
+    assert_ne!(session.metadata(files[0]).unwrap().inode,session.metadata(files[1]).unwrap().inode);
+    assert_eq!(session.metadata(files[0]).unwrap().links,0);
+    assert_eq!(session.metadata(files[1]).unwrap().inode,session.metadata(files[2]).unwrap().inode);
+    for (file,bytes) in [(files[0],b"old"),(files[1],b"new")]{
+        session.overwrite_at(file,0,bytes,123456791,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:3,..}));
+        session.read_at(file,0,3).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==bytes));
+    }
+    session.close(files[0]).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(_)));
+    for id in [files[1],files[2],root,old]{session.close(id).unwrap();}assert!(session.release().is_ok());
+    assert_eq!(read_named(fresh_stable(state.borrow().stable.clone()),"/lock"),b"new");
+    let path=save_image(&state.borrow(),"nonexclusive-create-open");
+    let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+}
+
+#[test]
+fn open_or_create_defers_creation_policy_until_absence(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenAccess,owner::{Owner,Request}};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    let writes=state.borrow().writes;let mut owner=Owner::new(session).ok().unwrap();let mut files=vec![old,root];
+    for (name,exists) in [("extent-probe",true),("missing",false)]{
+        owner.submit(Request::OpenOrCreateChecked{directory:root,name:name.into(),create:Err(Error::Denied),access:OpenAccess{uid:65537,gid:70000,requested:4},follow:true}).ok().unwrap();
+        let mut completed=false;for _ in 0..10000{if owner.poll(){completed=true;break}}assert!(completed);
+        match owner.take().unwrap().1{Ok(SessionEvent::Opened(file)) if exists=>files.push(file),Err(Error::Denied) if !exists=>{},_=>panic!("creation policy applied to wrong case")}
+        assert!(!owner.failed());assert_eq!(state.borrow().writes,writes);
+    }
+    let mut session=owner.into_session().ok().unwrap();for id in files{session.close(id).unwrap();}assert!(session.release().is_ok());
+}
+#[test]
+fn open_or_create_dangling_symlink_never_replaces_link_or_creates_wrong_name(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenAccess,owner::{Owner,Request}};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    let options=aluminos_ext4::CreateOptions{uid:0,gid:0,..create_options()};
+    session.symlink(root,"dangling",b"absent-target",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+    let writes=state.borrow().writes;let before=state.borrow().stable.clone();let mut owner=Owner::new(session).ok().unwrap();
+    owner.submit(Request::OpenOrCreateChecked{directory:root,name:"dangling".into(),create:Ok(options),access:OpenAccess{uid:0,gid:0,requested:6},follow:true}).ok().unwrap();
+    let mut completed=false;for _ in 0..10000{if owner.poll(){completed=true;break}}assert!(completed);
+    assert!(matches!(owner.take().unwrap().1,Err(Error::Unsupported)));assert!(!owner.failed());assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,before);
+    let mut session=owner.into_session().ok().unwrap();session.readlink(root,"dangling").unwrap();assert!(matches!(session_event(&mut session),SessionEvent::ReadLink(b) if b==b"absent-target"));
+    for id in [root,old]{session.close(id).unwrap();}assert!(session.release().is_ok());
+}
