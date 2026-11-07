@@ -48,6 +48,14 @@ impl<'c, 'h> File<'c, 'h> {
         if self.metadata()?.kind != FileKind::Directory { return Err(Error::NotDirectory) }
         Ok(())
     }
+    /// Exclusive creation; mount authority supplies identity and effective grants.
+    pub fn create_open(&self, name:&str, options:aluminos_ext4::CreateOptions,
+        access:native::Access, permissions:Permissions)->native::Result<Self>{
+        self.directory_authority(true)?;
+        if access.readable()&&!permissions.read || access.writable()&&!permissions.write{return Err(Error::Denied)}
+        let inner=self.inner.create_open(name,options).map_err(error)?;
+        Self::adopt(inner,self.storage,access,permissions)
+    }
     /// Creation identity/generation is supplied by the trusted mount authority.
     pub fn create(&self, name: &str, options: aluminos_ext4::CreateOptions) -> native::Result<u32> {
         self.directory_authority(true)?; self.inner.create(name,options).map_err(error)

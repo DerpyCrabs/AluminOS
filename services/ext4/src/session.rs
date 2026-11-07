@@ -243,6 +243,13 @@ impl<D:BlockDevice> ReadSession<D> {
             else{return Err(Error::State);};
         match mode&0xf000 {0x8000=>Ok(FileKind::Regular),0x4000=>Ok(FileKind::Directory),_=>Err(Error::Corrupt)}
     }
+    /// Reserve a descriptor slot's storage before a serialized create/open.
+    /// The owner must not interleave requests before consuming this capacity.
+    pub(crate) fn reserve_open_slot(&mut self)->Result<(),Error>{
+        if !self.idle(){return Err(Error::State)}
+        if self.files.len()>=64||self.next==u64::MAX{return Err(Error::Io(aluminos_block::Error::Resources))}
+        self.files.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))
+    }
     /// Internal inode opening: caller resolves namespace/permissions separately.
     /// Allocation, checksum and file type are verified before publishing an ID.
     pub fn open_inode(&mut self,number:u32)->Result<(),Error> {

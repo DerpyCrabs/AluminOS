@@ -23,6 +23,8 @@ pub enum Request {
     Read { file: FileId, offset: u64, length: usize },
     ReadDirectory { file: FileId, cursor: Option<DirectoryCursor> },
     ReadLink { directory: FileId, name: String },
+    /// Exclusive regular-file creation and open without interleaved requests.
+    CreateOpen { directory: FileId, name: String, options: CreateOptions },
     Create { directory: FileId, name: String, options: CreateOptions },
     Symlink { directory: FileId, name: String, target: Vec<u8>, options: CreateOptions },
     /// None appends; Some writes existing bytes and may extend EOF, without creating a gap.
@@ -45,7 +47,7 @@ impl Request {
             Self::Read{length,..} => { if *length>65536{return Err(Error::Unsupported)} *length },
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
             Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
-            Self::Create{name,..}|Self::Remove{name,..} => string(name,255)?,
+            Self::Create{name,..}|Self::CreateOpen{name,..}|Self::Remove{name,..} => string(name,255)?,
             Self::Symlink{name,target,..} => {
                 if target.len()>4095{return Err(Error::Unsupported)}
                 string(name,255)?.checked_add(target.capacity()).ok_or(Error::Io(aluminos_block::Error::Resources))?
@@ -67,6 +69,7 @@ pub struct Owner<D:BlockDevice> {
     queued: VecDeque<Queued>,
     finished: VecDeque<Finished>,
     active: Option<(RequestId,usize)>,
+    create_open: Option<FileId>,
     identity: u64,
     next: u64,
     payload: usize,
@@ -76,7 +79,7 @@ impl<D:BlockDevice> Owner<D> {
     pub fn new(session: WriteSession<D>) -> Result<Self,WriteSession<D>> {
         if !session.idle(){return Err(session)}
         let Ok(identity)=NEXT_OWNER.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)) else{return Err(session)};
-        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,identity,next:1,payload:0,failed:false})
+        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,create_open:None,identity,next:1,payload:0,failed:false})
     }
     pub fn outstanding(&self)->usize {self.queued.len()+self.finished.len()+usize::from(self.active.is_some())}
     pub fn reserved_payload(&self)->usize {self.payload}
@@ -98,7 +101,20 @@ impl<D:BlockDevice> Owner<D> {
         if let Some((id,charge))=self.active.take(){
             match self.session.poll(){
                 Ok(None)=>{self.active=Some((id,charge));false},
-                Ok(Some(event))=>{self.complete(id,charge,Ok(event));true},
+                Ok(Some(event))=>{
+                    if let Some(parent)=self.create_open.take(){
+                        match event{
+                            SessionEvent::Created{directory,inode} if directory==parent=>{
+                                match self.session.open_inode(inode){
+                                    Ok(())=>{self.active=Some((id,charge));return false},
+                                    Err(error)=>{self.complete(id,charge,Err(error));return true},
+                                }
+                            },
+                            _=>{self.failed=true;self.complete(id,charge,Err(Error::Corrupt));return true},
+                        }
+                    }
+                    self.complete(id,charge,Ok(event));true
+                },
                 Err(error)=>{self.complete(id,charge,Err(error));true},
             }
         }else if let Some(Queued{id,charge,request})=self.queued.pop_front(){
@@ -111,6 +127,7 @@ impl<D:BlockDevice> Owner<D> {
         }else{false}
     }
     fn complete(&mut self,id:RequestId,charge:usize,result:Result<SessionEvent,Error>){
+        self.create_open=None;
         if !self.session.idle(){self.failed=true;}
         self.finished.push_back(Finished{id,charge,result});
     }
@@ -132,6 +149,12 @@ impl<D:BlockDevice> Owner<D> {
             Request::Read{file,offset,length}=>s.read_at(file,offset,length)?,
             Request::ReadDirectory{file,cursor}=>s.read_directory(file,cursor)?,
             Request::ReadLink{directory,name}=>s.readlink(directory,&name)?,
+            Request::CreateOpen{directory,name,options}=>{
+                if options.mode&0xf000!=0x8000{return Err(Error::Unsupported)}
+                s.reserve_open_slot()?;
+                s.create(directory,&name,options)?;
+                self.create_open=Some(directory);
+            },
             Request::Create{directory,name,options}=>s.create(directory,&name,options)?,
             Request::Symlink{directory,name,target,options}=>s.symlink(directory,&name,&target,options)?,
             Request::Write{file,offset,bytes,seconds,nanos}=>if let Some(offset)=offset{s.overwrite_at(file,offset,&bytes,seconds,nanos)?}else{s.append(file,&bytes,seconds,nanos)?},

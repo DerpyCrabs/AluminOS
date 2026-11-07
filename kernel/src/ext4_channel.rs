@@ -28,6 +28,14 @@ struct Retirement { slots: [Option<Lease>; 64], error: Option<Error> }
 /// A channel and its running owner must outlive every file.
 pub struct File<'c, 'h> { channel: &'c Channel<'h>, thread: &'c dyn Thread, slot: usize, id: FileId }
 impl<'c, 'h> File<'c, 'h> {
+    pub fn create_open(&self, name: &str, options: aluminos_ext4::CreateOptions) -> Result<Self, Error> {
+        self.channel.own_open(self.thread, || {
+            let request={let _mask=Mask::new(self.channel.host);Request::CreateOpen{directory:self.id,name:entry_name(name)?,options}};
+            let result=self.channel.call(self.thread,request);
+            let _mask=Mask::new(self.channel.host);
+            match result?{SessionEvent::Opened(id)=>Ok(id),_=>Err(Error::Corrupt)}
+        })
+    }
     pub fn create(&self, name: &str, options: aluminos_ext4::CreateOptions) -> Result<u32, Error> {
         let request = { let _mask = Mask::new(self.channel.host); Request::Create { directory: self.id, name: entry_name(name)?, options } };
         let result = self.channel.call(self.thread, request);

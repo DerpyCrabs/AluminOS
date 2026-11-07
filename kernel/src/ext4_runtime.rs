@@ -223,8 +223,9 @@ fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thr
     directory.create("work",options).map_err(|_|"native mkdir")?;
     let work=crate::ext4_native::File::adopt(channel.open_owned(thread,"/native/work",true).map_err(|_|"native work open")?,1,Access::Read,grants).map_err(|_|"native work adopt")?;
     options.mode=0x81a4;options.generation=101;
-    let inode=work.create("created",options).map_err(|_|"native create")?;
-    let file=crate::ext4_native::File::adopt(channel.open_owned(thread,"/native/work/created",false).map_err(|_|"native created open")?,1,Access::ReadWrite,grants).map_err(|_|"native created adopt")?;
+    let file=work.create_open("created",options,Access::ReadWrite,grants).map_err(|_|"native exclusive create open")?;
+    let inode=file.metadata().map_err(|_|"native new inode")?.object;
+    if !matches!(work.create_open("created",options,Access::ReadWrite,grants),Err(Error::AlreadyExists)){return Err("native exclusive duplicate")}
     file.write(WritePosition::At(0),b"retain",now).map_err(|_|"native created write")?;
     file.write(WritePosition::At(4),b"ined",now).map_err(|_|"native sequential write")?;
     // Native open flags operate on a resolved capability, before publishing it

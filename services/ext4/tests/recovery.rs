@@ -3073,3 +3073,68 @@ fn non_directory_paths_report_type_errors_without_poisoning_or_leaking_handles()
     assert_eq!(state.borrow().writes,writes);
     for id in [file,root]{session.close(id).unwrap();}assert!(session.release().is_ok());
 }
+
+#[test]
+fn exclusive_create_open_holds_fifo_until_the_new_inode_is_open(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    let mut owner=Owner::new(session).ok().unwrap();
+    let requests=[
+        Request::CreateOpen{directory:root,name:"lock".into(),options:create_options()},
+        Request::Remove{directory:root,name:"lock".into(),directory_entry:false,seconds:123456790,nanos:0},
+        Request::CreateOpen{directory:root,name:"lock".into(),options:create_options()},
+        Request::CreateOpen{directory:root,name:"lock".into(),options:create_options()},
+    ];
+    let ids:Vec<_>=requests.into_iter().map(|r|owner.submit(r).ok().unwrap()).collect();
+    let mut completed=0;for _ in 0..30000{if owner.poll(){completed+=1}if completed==4{break}}assert_eq!(completed,4);
+    let mut files=Vec::new();
+    for (index,id) in ids.into_iter().enumerate(){
+        let (actual,result)=owner.take().unwrap();assert_eq!(actual,id);
+        match (index,result){
+            (0|2,Ok(SessionEvent::Opened(file)))=>files.push(file),
+            (1,Ok(SessionEvent::Unlinked{directory}))=>assert_eq!(directory,root),
+            (3,Err(Error::Exists))=>{},
+            (index,Err(error))=>panic!("create/open completion {index}: {error:?}"),
+            (index,Ok(_))=>panic!("wrong create/open event {index}"),
+        }
+    }
+    assert!(!owner.failed());assert_eq!(owner.reserved_payload(),0);
+    let mut session=owner.into_session().ok().unwrap();
+    assert_ne!(session.metadata(files[0]).unwrap().inode,session.metadata(files[1]).unwrap().inode);
+    assert_eq!(session.metadata(files[0]).unwrap().links,0);
+    for (file,bytes) in [(files[0],b"old"),(files[1],b"new")]{
+        session.overwrite_at(file,0,bytes,123456791,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:3,..}));
+        session.read_at(file,0,3).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==bytes));
+    }
+    session.close(files[0]).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(_)));
+    for id in [files[1],root,old]{session.close(id).unwrap();}assert!(session.release().is_ok());
+    assert_eq!(read_named(fresh_stable(state.borrow().stable.clone()),"/lock"),b"new");
+    let path=save_image(&state.borrow(),"exclusive-create-open");
+    let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+}
+#[test]
+fn exclusive_create_open_reserves_descriptor_capacity_before_disk_mutation(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    let mut files=vec![old,root];while files.len()<64{session.open_inode(12).unwrap();let SessionEvent::Opened(id)=session_event(&mut session)else{panic!("alias")};files.push(id);}
+    let writes=state.borrow().writes;let mut owner=Owner::new(session).ok().unwrap();
+    owner.submit(Request::CreateOpen{directory:root,name:"must-not-exist".into(),options:create_options()}).ok().unwrap();
+    assert!(owner.poll());assert!(matches!(owner.take().unwrap().1,Err(Error::Io(Io::Resources))));assert!(!owner.failed());
+    assert_eq!(state.borrow().writes,writes);
+    let mut session=owner.into_session().ok().unwrap();for file in files{session.close(file).unwrap();}assert!(session.release().is_ok());
+}
+#[test]
+fn exclusive_create_open_does_not_publish_a_descriptor_after_failed_durability(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    for flush in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,_)=ReadSession::from_handle(open_file(disk)).unwrap();
+        let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        {let mut s=state.borrow_mut();s.fail_flush=flush;s.fail_write=!flush;}
+        let mut owner=Owner::new(session).ok().unwrap();
+        owner.submit(Request::CreateOpen{directory:root,name:"failed".into(),options:create_options()}).ok().unwrap();
+        let mut completed=false;for _ in 0..10000{if owner.poll(){completed=true;break}}
+        assert!(completed);assert!(matches!(owner.take().unwrap().1,Err(Error::Io(_))));assert!(owner.failed());assert!(owner.into_session().is_err());
+    }
+}
