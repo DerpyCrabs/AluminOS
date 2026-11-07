@@ -75,7 +75,7 @@ def verify(image, files):
             raise ValueError('root volume identity/mode mismatch: '+name)
 
 
-def verify_profile(image):
+def verify_profile(image, nonce=None):
     """Check actual frontend profile initialization, not persistence of page data."""
     base = '/home/browser/profiles/browser'
     stat = debug(image, 'stat '+base).decode()
@@ -96,6 +96,16 @@ def verify_profile(image):
                           'SELECT storage_endpoint,storage_key,bottle_key,bottle_value FROM WebStorage',
                           'SELECT domain,include_sub_domains FROM HSTSPolicies'):
                 connection.execute(query).fetchall()
+            if nonce is not None:
+                if not re.fullmatch('[0-9a-f]{32}',nonce): raise ValueError('invalid profile nonce')
+                rows=connection.execute('SELECT storage_endpoint,storage_key,bottle_key,bottle_value FROM WebStorage').fetchall()
+                if rows != [(2,'https://aluminos.test','aluminos.ext4.restart',nonce)]:
+                    raise ValueError('persisted page localStorage mismatch')
+                cookies=connection.execute('SELECT name,value,domain,path,secure,http_only,persistent FROM Cookies ORDER BY name').fetchall()
+                if cookies != [('client_token',nonce,'aluminos.test','/',1,0,1),('server_token',nonce,'aluminos.test','/',1,1,1)]:
+                    raise ValueError('persisted page cookies mismatch')
+                if connection.execute('SELECT domain,include_sub_domains FROM HSTSPolicies').fetchall() != [('aluminos.test',1)]:
+                    raise ValueError('persisted page HSTS mismatch')
         finally:
             connection.close()
 
@@ -141,11 +151,13 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--verify', action='store_true')
     parser.add_argument('--profile', action='store_true')
+    parser.add_argument('--nonce')
     parser.add_argument('bundle', type=Path)
     parser.add_argument('digest')
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     if args.profile and not args.verify: parser.error('--profile requires --verify')
+    if args.nonce and not args.profile: parser.error('--nonce requires --profile')
     if args.verify: verify(args.output, resources(args.bundle, args.digest))
     else: create(args.bundle, args.digest, args.output)
-    if args.profile: verify_profile(args.output)
+    if args.profile: verify_profile(args.output,args.nonce)

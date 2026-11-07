@@ -269,6 +269,21 @@ pub fn classify_google_diagnostic(serial:&str)->Result<Verdict,String> {
         else {"unverified: actual Google search interaction has not been verified"}.into())
 }
 
+/// Lifecycle half only. Caller must also validate the HTTPS page result,
+/// final success pixels and independently extracted persistent database.
+pub fn classify_ext4_startup(code:Option<i32>,serial:&str,timed_out:bool,lifecycle:&Lifecycle,display:&DisplayEvidence)->Result<Verdict,String>{
+    let lines:Vec<_>=serial.lines().collect();
+    let titles=lines.iter().filter(|line|matches!(**line,"AluminOS: current-browser title=EXT4 profile write verified"|"AluminOS: current-browser title=EXT4 profile read verified")).count();
+    if code!=Some(0)||timed_out||google_fatal(serial)||serial.contains("EXT4 profile FAILED")
+        ||lines.iter().filter(|line|**line==READY).count()!=1||titles!=1
+        ||lines.iter().filter(|line|**line=="AluminOS: EXT4 browser root=mounted profile=/home/browser/profiles").count()!=1
+        ||!display.screenshot_checked||!display.quit_requested||!display.quit_acknowledged
+        ||lifecycle.rejected_event||lifecycle.shutdowns!=["host-qmp-quit"]{
+        return Err("ext4 browser requires real page completion and acknowledged QMP shutdown".into())
+    }
+    Ok(Verdict::Pass)
+}
+
 /// Official page load is diagnostic until real completion/metrics are integrated.
 pub fn classify_speedometer_diagnostic(serial:&str)->Result<Verdict,String> {
     Err(if google_fatal(serial) {"unverified: Speedometer diagnostic guest failed"}

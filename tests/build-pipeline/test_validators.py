@@ -26,7 +26,7 @@ class Validators(unittest.TestCase):
             for case, names in cases.items():
                 called = []
                 def load(name):
-                    return SimpleNamespace(verify=lambda *args: called.append((name,args)))
+                    return SimpleNamespace(verify=lambda *args, **kwargs: called.append((name,args,kwargs)))
                 with patch.object(module, 'load', side_effect=load), patch.object(Path, 'read_text', return_value='transcript') as read:
                     rows = module.verify('aarch64',case,serial)
                     read.assert_called_once()
@@ -48,9 +48,15 @@ class Validators(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             serial=Path(directory)/'serial.log';serial.write_text('browser')
             called=[]
-            with patch.object(module,'load',return_value=SimpleNamespace(verify=lambda *args:called.append(args))):
+            with patch.object(module,'load',return_value=SimpleNamespace(verify=lambda *args, **kwargs:called.append((args,kwargs)))):
                 rows=module.verify('x86_64','browser',serial,browser=True,smp_browser=True)
-                self.assertEqual(called,[('x86_64','browser',True),('x86_64','browser',True,True)])
+                self.assertEqual(called,[(('x86_64','browser',True),{}),(('x86_64','browser',True,True),{'native_cxx':False,'large_browser':False})])
+                called.clear()
+                module.verify('x86_64','browser-ext4',serial,browser=True)
+                self.assertEqual(called[-1],(('x86_64','browser',True,False),{'native_cxx':False,'large_browser':True}))
+                called.clear()
+                module.verify('x86_64','cxx-ext4',serial)
+                self.assertEqual(called[-1],(('x86_64','browser',False,False),{'native_cxx':True,'large_browser':False}))
                 rows=module.verify('x86_64','browser',serial,browser=True,takeover=False)
                 self.assertEqual(len(rows),1)
 

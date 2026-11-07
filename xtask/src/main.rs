@@ -553,6 +553,16 @@ fn current_browser_preflight(root: &Path, case: ImageCase) -> Result<()> {
 // Git commands run in fresh guests against one exclusively created disposable
 // volume. A failed stage stops the sequence and retains that disk as evidence.
 fn boot(root:&Path,invocation:&Path,inputs:&Path,arch:Arch,fat:&Path,case:ImageCase,timeout:Duration)->Result<()> {
+    if case==ImageCase::BrowserExt4{
+        xtask::block::authenticate_sources_for_arch(root,arch)?;
+        let mut disk=xtask::block::TestDisk::create_browser(fat.parent().ok_or("browser disk directory")?,&fat.join("browser-resources.tar"),&browser_resource_hash(inputs)?)?;
+        for step in 0..2{
+            disk.prepare_browser_step(step)?;
+            boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk))?;
+            disk.retain_browser_step()?;
+        }
+        return Ok(())
+    }
     if case==ImageCase::ProfileExt4{
         xtask::block::authenticate_sources_for_arch(root,arch)?;
         let mut disk=xtask::block::TestDisk::create_ext4_program(fat.parent().ok_or("profile disk directory")?)?;
@@ -762,6 +772,9 @@ fn boot_once(
         for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
             fs::copy(fat.parent().unwrap().join("https").join(name), directory.join(name))?;
         }
+        if case==ImageCase::BrowserExt4{
+            fs::write(directory.join("ext4-profile-phase"),block_disk.as_ref().and_then(|disk|disk.browser_phase()).ok_or("missing browser phase")?)?;
+        }
         Some(if case.is_speedometer() {
             xtask::network::Fixture::start_speedometer(&root.join("toolchains/speedometer-2.0/server.py"), &directory)?
         } else if case == ImageCase::SmpForeign { xtask::network::Fixture::start_worker(&directory)? }
@@ -901,7 +914,8 @@ fn boot_once(
         classify(arch, completion.status.code(), &serial, completion.timed_out, &lifecycle)
             .and_then(|v| (if case == ImageCase::SmpBrowserShared { xtask::smp::validate_browser_shared(&serial) } else if case == ImageCase::SmpHttpStress { xtask::smp::validate_http_stress(&serial) } else if case == ImageCase::SmpBrowserOwner { xtask::smp::validate_browser_owner(&serial) } else if case == ImageCase::SmpForeign { xtask::smp::validate_foreign(&serial) } else if case == ImageCase::OwnerLedger { xtask::owner_ledger::validate(&serial) } else if case == ImageCase::MemoryCompare { xtask::memory_compare::validate(&serial) } else { xtask::mapping_benchmark::validate(&serial) }).map(|()| v))
     } else if case.is_diagnostic_browser() {
-        if case==ImageCase::BrowserDesktopMedia {Err("combined desktop media requires physical app/media/video and close/reopen evidence; not yet verified".into())}
+        if case==ImageCase::BrowserExt4 {xtask::browser::classify_ext4_startup(completion.status.code(),&serial,completion.timed_out,&lifecycle,&display_evidence)}
+        else if case==ImageCase::BrowserDesktopMedia {Err("combined desktop media requires physical app/media/video and close/reopen evidence; not yet verified".into())}
         else if case==ImageCase::BrowserVideo {Err("CPU presentation video requires independent motion/colour/frame and audio evidence; not yet verified".into())}
         else if case==ImageCase::BrowserAudio {xtask::browser::classify_audio(completion.status.code(),&serial,completion.timed_out,&lifecycle,&display_evidence)}
         else if case.is_speedometer() { xtask::browser::classify_speedometer_diagnostic(&serial) }
@@ -1043,13 +1057,15 @@ fn boot_once(
             fs::write(logs.join("ext4-workload.json"),serde_json::to_vec_pretty(&metrics)?)?;
         } else if case==ImageCase::BrowserExt4 {
             if !serial.contains("AluminOS: EXT4 browser root=mounted profile=/home/browser/profiles"){return Err("persistent browser root was not installed".into())}
+            let phase=block_disk.as_ref().and_then(|disk|disk.browser_phase()).ok_or("missing browser phase")?;
+            checked(Command::new("python3").arg(root.join("xtask/ext4_profile.py")).arg(&logs).arg(fs::read_to_string(fat.join("https-nonce"))?.trim()).arg(phase))?;
         } else if case==ImageCase::Ext4Namespace {xtask::block::classify_ext4_namespace(&serial)?;} else if case==ImageCase::Ext4Replay {xtask::block::classify_ext4_replay(&serial)?;} else if case==ImageCase::Ext4Read {xtask::block::classify_ext4(&serial)?;} else if let Some(fault)=case.block_fault(){xtask::block::classify_fault(&serial,fault)?;}else{xtask::block::classify(&serial,case.block_read_only())?;}
         let boot_check=Command::new("sha256sum").arg("--check").arg(logs.join("image.sha256")).current_dir(fat).output()?;
         fs::write(logs.join("block-boot-image-check.txt"),&boot_check.stdout)?;
         if !boot_check.status.success(){return Err("read-only firmware boot image changed".into());}
         let checked=block_disk.as_mut().ok_or("missing owned test disk")?.verify()?;
         fs::write(logs.join("block-host-image.txt"),checked)?;
-        if case==ImageCase::BrowserExt4{block_disk.as_ref().unwrap().verify_browser_profile()?;}
+        if case==ImageCase::BrowserExt4{block_disk.as_ref().unwrap().verify_browser_profile(fs::read_to_string(fat.join("https-nonce"))?.trim())?;}
         let hash=Command::new("sha256sum").arg(block_disk.as_ref().unwrap().path()).output()?;
         if !hash.status.success(){return Err("final test disk hash failed".into());}
         fs::write(logs.join("block-after.sha256"),hash.stdout)?;
@@ -1594,12 +1610,14 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/current/test_rebuild_engine.py")))?;
         checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/current/test_freeze.py")))
     } else if action == "host-test" && selected_case == Some(ImageCase::Ext4Read) {
+        checked(Command::new("python3").args(["-B"]).arg(root.join("tests/build-pipeline/test_validators.py")))?;
+        checked(Command::new("python3").args(["-B"]).arg(root.join("xtask/test_ext4_profile.py")))?;
         checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/ext4/test_browser_volume.py")))?;
         checked(Command::new("cargo").args(["test", "--locked", "-p", "aluminos-filesystem"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "--locked", "-p", "aluminos-scheduler"]).current_dir(&root))?;
         checked(Command::new("python3").arg(root.join("scripts/test-arch-check.py")))?;
         checked(Command::new("cargo").args(["test", "--locked", "--manifest-path"]).arg(root.join("personality/libc/runtime/Cargo.toml")).arg("--target-dir").arg(root.join("target/libc-native-runtime")).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "xtask", "--test", "block", "--test", "block_x86"]).current_dir(&root))
+        checked(Command::new("cargo").args(["test", "-p", "xtask", "--test", "block", "--test", "block_x86", "--test", "browser"]).current_dir(&root))
     } else if action == "host-test" && selected_case == Some(ImageCase::Block) {
         checked(Command::new("cargo").args(["test", "-p", "aluminos-block", "-p", "aluminos-virtio", "--tests"]).current_dir(&root))
     } else if action == "test" || action == "host-test" {

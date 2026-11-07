@@ -32,10 +32,11 @@ replays a dirty journal.
 ## Important limits
 
 - The single-home x86 CPU `browser-ext4` launch uses ext4 for resources and the
-  frontend/profile filesystem. Startup, a rendered Google page and its actual
-  SQLite profile have been inspected; page-driven persistence across browser
-  restarts is not yet qualified. The A2000/SMP deployment still uses RAM storage.
-  The separate `profile-ext4` test exercises upstream jars, not a browser page.
+  frontend/profile filesystem. A real page writes localStorage and cookies,
+  then reads them in a fresh VM without rewriting; the host checks both HTTP
+  cookies, success pixels, exact SQLite rows/HSTS, resources and e2fsck. The
+  A2000/SMP deployment still uses RAM storage. The separate `profile-ext4` test
+  exercises upstream jars, not a browser page.
 - Native paths currently require UTF-8. Full Git workflows involving child
   processes are not qualified. Shared file mmap and blocking record locks are
   unsupported. Private mmap does not write changes back to disk.
@@ -58,8 +59,8 @@ Run executable checks remotely; the desktop only edits, syncs and commits.
 
 ```sh
 scripts/remote.sh engine-build --runner spark-2 --target x86_64 --case browser-ext4
-# Use its printed manifest for the diagnostic CPU launch:
-ALUMINOS_CURRENT_ENGINE=/absolute/printed/manifest.json@sha256 scripts/remote.sh run --runner spark-2 --target x86_64 --case browser-ext4 --timeout 45
+# Use its printed manifest for two page-driven CPU browser boots:
+ALUMINOS_CURRENT_ENGINE=/absolute/printed/manifest.json@sha256 scripts/remote.sh run --runner spark-2 --target x86_64 --case browser-ext4 --timeout 75
 scripts/remote.sh engine-build --runner spark-2 --target x86_64 --case profile-ext4
 ALUMINOS_CURRENT_ENGINE=/absolute/printed/manifest.json@sha256 scripts/remote.sh run --runner spark-2 --target x86_64 --case profile-ext4 --timeout 30
 scripts/remote.sh ext4-check --runner spark-3 --target aarch64
@@ -71,6 +72,17 @@ ALUMINOS_CURRENT_ENGINE=/absolute/manifest.json@sha256 scripts/remote.sh run --r
 ```
 
 Known completed reports under ignored `target/remote-evidence/`:
+
+- `spark-2/run.kScxs9PD`: both browser/ext4 restart outcomes verified. A fresh
+  page sets localStorage, JavaScript and HttpOnly cookies; the second guest
+  reads the same state without resetting it. Exact database contents including
+  HSTS, both HTTP cookies, final green pixels, e2fsck and immutable resources
+  pass independent checks. First boot waits 31 seconds for upstream's existing
+  30-second cookie persistence timer; second boot stops on confirmation. This
+  is a VM/application restart test, not simulated power-loss safety or orderly
+  browser service retirement. Per-phase raw volumes remain in the remote build.
+  `spark-3/run.uLP07ZNj` covers protocol/pixel/database, lifecycle, phase-order
+  and 8 GiB memory-proof validator regressions.
 
 - `spark-3/run.L17QAgSY`: 180 recovery/operation tests plus donor/interoperability
   and host C reference checks. Checksummed root-parent redirection and non-root

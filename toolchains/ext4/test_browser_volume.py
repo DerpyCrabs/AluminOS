@@ -67,9 +67,16 @@ class BrowserVolume(unittest.TestCase):
             volume.verify_profile(self.image)
         database = self.root/'profile.db'
         connection = sqlite3.connect(database)
-        connection.executescript('CREATE TABLE Cookies(name,value,domain,path); CREATE TABLE WebStorage(storage_endpoint,storage_key,bottle_key,bottle_value); CREATE TABLE HSTSPolicies(domain,include_sub_domains);')
+        connection.executescript('CREATE TABLE Cookies(name,value,domain,path,secure,http_only,persistent); CREATE TABLE WebStorage(storage_endpoint,storage_key,bottle_key,bottle_value); CREATE TABLE HSTSPolicies(domain,include_sub_domains);')
+        nonce='b'*32
+        connection.execute('INSERT INTO WebStorage VALUES(?,?,?,?)',(2,'https://aluminos.test','aluminos.ext4.restart',nonce))
+        connection.executemany('INSERT INTO Cookies VALUES(?,?,?,?,?,?,?)',[(name,nonce,'aluminos.test','/',1,hidden,1) for name,hidden in [('client_token',0),('server_token',1)]])
+        connection.execute("INSERT INTO HSTSPolicies VALUES('aluminos.test',1)")
+        connection.commit()
         connection.close()
         volume.run(['debugfs', '-w', '-R', f'write {database} /home/browser/profiles/browser/Storage.db', str(self.image)])
+        volume.verify_profile(self.image,nonce)
+        with self.assertRaisesRegex(ValueError,'localStorage mismatch'):volume.verify_profile(self.image,'c'*32)
         volume.verify_profile(self.image)
         volume.run(['debugfs', '-w', '-R', 'set_inode_field /home/browser/profiles/browser mode 040755', str(self.image)])
         with self.assertRaisesRegex(ValueError, 'profile identity'):

@@ -385,6 +385,10 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
     directory = Path(directory)
     nonce = (directory / 'https-nonce').read_text()
     body = f'AluminOS HTTPS nonce={nonce}\n'.encode('ascii')
+    profile_phase=(directory/'ext4-profile-phase').read_text().strip() if (directory/'ext4-profile-phase').exists() else None
+    if profile_phase is not None:
+        import ext4_profile
+        ext4_profile.identity(nonce,profile_phase)
     audio_codec=(directory/'audio-codec').read_text().strip() if (directory/'audio-codec').exists() else 'wav'
     if audio_codec not in ('wav','flac'):raise ValueError('unsupported audio fixture codec')
     if video and hashlib.sha256((directory/'native-motion.mp4').read_bytes()).hexdigest()!='0e5a356f5733e44c174f48dd2cf3ef0480dd005058cdfae569841e2fdf5518b9':
@@ -509,6 +513,30 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             controlled_shell = shell_input and self.path in (
                 '/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/shell-navigation/pending', '/browser-progress', '/browser-scroll', '/browser-video', '/browser-video-close', '/browser-video.mp4', '/browser-video-stability', '/browser-video-stability.mp4', '/browser-audio-observation')
             if not controlled_shell and self.derp_proxy(): return
+            if self.path.startswith('/ext4-profile'):
+                if profile_phase is None or self.headers.get_all('Host')!=['aluminos.test']:
+                    self.send_error(400);return
+                if self.path=='/ext4-profile':
+                    payload=ext4_profile.page(nonce,profile_phase)
+                else:
+                    try:
+                        result=ext4_profile.accept(self.path,self.headers.get_all('Host'),self.headers.get_all('Cookie') or [],nonce,profile_phase)
+                    except ValueError:
+                        self.send_error(400);return
+                    temporary=directory/'ext4-profile-result.tmp'
+                    temporary.write_text(json.dumps(result)+'\n')
+                    temporary.replace(directory/'ext4-profile-result.json')
+                    payload=b'verified'
+                self.send_response(200)
+                self.send_header('Content-Type','text/html; charset=utf-8')
+                self.send_header('Cache-Control','no-store')
+                if self.path=='/ext4-profile' and profile_phase=='write':
+                    self.send_header('Set-Cookie',f'server_token={nonce}; Max-Age=86400; Path=/; Secure; HttpOnly; SameSite=Strict')
+                    self.send_header('Strict-Transport-Security','max-age=86400; includeSubDomains')
+                self.send_header('Content-Length',str(len(payload)));self.send_header('Connection','close');self.end_headers()
+                self.wfile.write(payload);self.close_connection=True
+                print(f'EXT4 PROFILE phase={profile_phase} path={self.path} nonce={nonce}',flush=True)
+                return
             browser_video = self.path in ('/browser-video', '/browser-video-close', '/browser-video.mp4', '/browser-video-stability', '/browser-video-stability.mp4', '/browser-audio-observation')
             if browser_video or self.path=='/native-motion.mp4' or (video and self.path=='/native-audio'):
                 if not (shell_input if browser_video else video):self.send_error(404);return

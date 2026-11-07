@@ -340,3 +340,14 @@ fn public_audio_discard_requires_async_promise_retirement_and_real_replay() {
         xtask::browser::classify_audio_discard_control(&std::fs::read_to_string(path).unwrap()).unwrap();
     }
 }
+
+#[test]
+fn ext4_page_lifecycle_requires_completion_and_real_shutdown(){
+ let s=format!("{}\nAluminOS: EXT4 browser root=mounted profile=/home/browser/profiles\nAluminOS: current-browser title=EXT4 profile read verified\n",browser::READY);
+ let d=DisplayEvidence{screenshot_checked:true,quit_requested:true,quit_acknowledged:true};
+ let life=Lifecycle{shutdowns:vec!["host-qmp-quit".into()],rejected_event:false};
+ assert!(browser::classify_ext4_startup(Some(0),&s,false,&life,&d).is_ok());
+ for bad in [s.replace("read verified","pending"),s.replace(browser::READY,""),format!("{s}AluminOS: BROWSER terminal\n"),format!("{s}{s}")]{assert!(browser::classify_ext4_startup(Some(0),&bad,false,&life,&d).is_err());}
+ assert!(browser::classify_ext4_startup(Some(0),&s,true,&life,&d).is_err());
+ assert!(browser::classify_ext4_startup(Some(0),&s,false,&life,&DisplayEvidence{quit_acknowledged:false,..d}).is_err());
+}

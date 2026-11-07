@@ -613,7 +613,7 @@ fn run_inner(
                         let audio_ends=serial.matches("AUDIO-CONSUMER end frames=").count();
                         let audio_begins=serial.matches("AUDIO-CONSUMER begin worker=").count();
                         let audio_target_reached=audio_ends>=if audio_lifecycle {3}else if audio_teardown || audio_controls {2}else{1};
-                        let stop_requested = fatal || speedometer_result_captured || (desktop_media_diagnostic && log_path.with_file_name("desktop-media-stop").exists()) || (audio_diagnostic && ((audio_target_reached && audio_final_checked) || serial.contains("Audio output is not available for this platform"))) || (page_load && log_path.with_file_name("page-load-stop").exists())
+                        let stop_requested = fatal || speedometer_result_captured || log_path.with_file_name("https").join("ext4-profile-result.json").exists() || (desktop_media_diagnostic && log_path.with_file_name("desktop-media-stop").exists()) || (audio_diagnostic && ((audio_target_reached && audio_final_checked) || serial.contains("Audio output is not available for this platform"))) || (page_load && log_path.with_file_name("page-load-stop").exists())
                             || (input_latency && log_path.with_file_name("input-latency-stop").exists());
                         let capture_requested = if input_latency {
                             match fs::read_to_string(log_path.with_file_name("input-latency-capture-request")) {
@@ -638,6 +638,16 @@ fn run_inner(
                                     writeln!(captures,"{record}")?;
                                 }
                                 fs::copy(&path,screenshot)?;
+                                let profile_directory=log_path.with_file_name("https");
+                                if profile_directory.join("ext4-profile-result.json").exists(){
+                                    let output=Command::new("python3").args(["-c",include_str!("../ext4_profile.py")])
+                                        .arg(log_path.parent().ok_or_else(||io::Error::other("profile log directory"))?)
+                                        .arg(fs::read_to_string(profile_directory.join("https-nonce"))?.trim())
+                                        .arg(fs::read_to_string(profile_directory.join("ext4-profile-phase"))?.trim()).output()?;
+                                    fs::write(log_path.with_file_name("ext4-profile-pixels.log"),[output.stdout,output.stderr].concat())?;
+                                    if !output.status.success(){return Err(io::Error::other("profile result/pixels rejected"))}
+                                    protocol.evidence.screenshot_checked=true;
+                                }
                                 if audio_diagnostic {
                                     let pixels=fs::read(&path)?;
                                     let header=b"P6\n1024 768\n255\n";

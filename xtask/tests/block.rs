@@ -524,6 +524,10 @@ fn browser_root_disk_retains_identity_and_rejects_replacement_and_resize(){
     assert!(prepared.status.success());let digest=String::from_utf8(prepared.stdout).unwrap();
     let mut disk=TestDisk::create_browser(&directory,&bundle,digest.trim()).unwrap();
     assert!(disk.verify().unwrap().contains("profile contents require separate acceptance"));
+    assert!(disk.prepare_browser_step(1).is_err());disk.prepare_browser_step(0).unwrap();
+    assert_eq!(disk.browser_phase(),Some("write"));assert!(disk.prepare_browser_step(0).is_err());
+    disk.prepare_browser_step(1).unwrap();assert_eq!(disk.browser_phase(),Some("read"));
+    assert!(disk.prepare_browser_step(2).is_err());
     assert!(TestDisk::create_browser(&directory,&bundle,digest.trim()).is_err());
     fs::OpenOptions::new().write(true).open(disk.path()).unwrap().set_len(4096).unwrap();
     assert!(disk.verify().unwrap_err().contains("identity/size"));

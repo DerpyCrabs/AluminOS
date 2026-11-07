@@ -445,7 +445,9 @@ static TLS_CLOCK:TlsClock = TlsClock;
 static TLS_ENTROPY:TlsEntropy = TlsEntropy;
 static TLS_RUNTIME:aluminos_tls::Runtime = aluminos_tls::Runtime::new(&TLS_ENTROPY);
 
-pub const INITIAL_URL: &str = if cfg!(feature="test-browser-fixture") {
+pub const INITIAL_URL: &str = if cfg!(feature="test-browser-ext4") {
+    "https://aluminos.test/ext4-profile"
+} else if cfg!(feature="test-browser-fixture") {
     "https://aluminos.test/browser"
 } else if cfg!(feature="test-browser-desktop-media") {
     "https://aluminos.test/desktop"

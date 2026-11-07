@@ -20,6 +20,7 @@ pub struct TestDisk {
     sqlite_step:Option<u8>,
     profile_step:Option<u8>,
     browser_bundle:Option<(PathBuf,String)>,
+    browser_step:Option<u8>,
     replay: Option<usize>,
     finalization: Option<(usize,Vec<u8>,Vec<u8>)>,
     finish: bool,
@@ -64,7 +65,7 @@ impl TestDisk {
         file.sync_all().map_err(|e|e.to_string())?;
         let mut initial=Vec::new();file.read_to_end(&mut initial).map_err(|e|e.to_string())?;
         let m=file.metadata().map_err(|e|e.to_string())?;
-        Ok(Self{path,file,initial,readonly:true,namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,profile_step:None,browser_bundle:None,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino(),bytes:m.len()})
+        Ok(Self{path,file,initial,readonly:true,namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,profile_step:None,browser_bundle:None,browser_step:None,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino(),bytes:m.len()})
     }
 
     pub fn create_browser(directory:&Path,bundle:&Path,digest:&str)->Result<Self,String>{
@@ -77,7 +78,17 @@ impl TestDisk {
         if !output.status.success(){return Err("browser root preparation failed".into())}
         let file=OpenOptions::new().read(true).write(true).open(&path).map_err(|e|e.to_string())?;
         let m=file.metadata().map_err(|e|e.to_string())?;
-        Ok(Self{path,file,initial:Vec::new(),readonly:false,namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,profile_step:None,browser_bundle:Some((bundle,digest.into())),replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino(),bytes:m.len()})
+        Ok(Self{path,file,initial:Vec::new(),readonly:false,namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,profile_step:None,browser_bundle:Some((bundle,digest.into())),browser_step:None,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino(),bytes:m.len()})
+    }
+
+    pub fn browser_phase(&self)->Option<&'static str>{self.browser_step.map(|n|if n==0{"write"}else{"read"})}
+    pub fn prepare_browser_step(&mut self,step:u8)->Result<(),String>{
+        if self.browser_bundle.is_none()||step>1||self.browser_step.map_or(step!=0,|old|step!=old+1){return Err("invalid browser stage transition".into())}
+        self.verify_identity()?;self.browser_step=Some(step);Ok(())
+    }
+    pub fn retain_browser_step(&self)->Result<(),String>{
+        self.verify_identity()?;
+        fs::copy(&self.path,self.path.with_file_name(format!("browser-{}.raw",self.browser_phase().ok_or("missing browser phase")?))).map_err(|e|e.to_string())?;Ok(())
     }
 
     pub fn create_ext4_program(directory:&Path)->Result<Self,String>{Self::create_ext4_program_kind(directory,false)}
@@ -184,7 +195,7 @@ impl TestDisk {
             file,
             initial,
             readonly,
-            namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,profile_step:None,browser_bundle:None,
+            namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,profile_step:None,browser_bundle:None,browser_step:None,
             replay: None,
             finalization:None,finish:false,overwrite:Vec::new(),
             device: m.dev(),
@@ -205,11 +216,11 @@ impl TestDisk {
         }
         Ok(())
     }
-    pub fn verify_browser_profile(&self)->Result<(),String>{
+    pub fn verify_browser_profile(&self,nonce:&str)->Result<(),String>{
         self.verify_identity()?;
         let (bundle,digest)=self.browser_bundle.as_ref().ok_or("not a browser volume")?;
         let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/browser_volume.py");
-        let output=Command::new("python3").arg(script).args(["--verify","--profile"]).arg(bundle).arg(digest).arg(&self.path).output().map_err(|e|e.to_string())?;
+        let output=Command::new("python3").arg(script).args(["--verify","--profile","--nonce",nonce]).arg(bundle).arg(digest).arg(&self.path).output().map_err(|e|e.to_string())?;
         fs::write(self.path.with_file_name("browser-profile-oracle.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
         if !output.status.success(){return Err("browser profile oracle failed".into())}Ok(())
     }

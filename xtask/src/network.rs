@@ -94,6 +94,10 @@ impl Fixture {
         if ready.exists() { return Err(io::Error::other("fixture directory already used")); }
         let mut command=Command::new("python3");
         command.args(["-c", include_str!("../https_fixture.py"), mode]).arg(directory);
+        if directory.join("ext4-profile-phase").exists(){
+            fs::write(directory.join("ext4_profile.py"),include_bytes!("../ext4_profile.py"))?;
+            command.env("PYTHONPATH",directory);
+        }
         if matches!(mode,"serve_audio"|"serve_video") {command.env_remove("ALUMINOS_DERP_ORIGIN");}
         if let Some(origin)=origin {command.env_remove("ALUMINOS_DERP_ORIGIN").env("ALUMINOS_DERP_ORIGIN",origin);}
         let child = command.stdin(Stdio::null()).stdout(fs::File::create(directory.join("requests.log"))?)
