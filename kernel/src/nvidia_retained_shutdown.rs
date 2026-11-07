@@ -116,7 +116,7 @@ impl RetainedDisplay {
         }
         self.control.finish(device,host)?;
         *phase=Phase::Blank;
-        #[cfg(feature="test-browser-nvidia")]
+        #[cfg(feature="native-hda")]
         if let Some(retirement)=self.audio_retirement.take() {self.audio=Some(retirement.stop().map_err(Error::Hda)?);}
         if let Some(audio)=self.audio.take() {
             let evidence=audio.stop().map_err(Error::Hda)?;

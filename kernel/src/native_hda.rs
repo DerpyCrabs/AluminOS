@@ -1,11 +1,14 @@
-//! CPU0 audio-worker authority. Retirement returns the genuine device to the
+//! Native CPU0 audio-worker authority, admitted by the owning application. Retirement returns the genuine device to the
 //! display owner only after the worker has released its stream token.
 use alloc::boxed::Box;
 use core::{cell::{Cell,RefCell},sync::atomic::{AtomicPtr,Ordering}};
 use aluminos_hda::controller::Fault;
 use aluminos_scheduler::ThreadId;
 const OK:u32=0;const BUSY:u32=1;const DEVICE:u32=2;const INVALID:u32=3;
+pub(crate) type Admission=fn()->Option<ThreadId>;
+pub(crate) type Report=for<'a> fn(core::fmt::Arguments<'a>);
 struct Audio {
+    admission:Admission,report:Report,
     device:RefCell<Option<crate::hda_device::Device>>,
     session:RefCell<crate::audio_session::Session>,playing:Cell<bool>,
     submitted:Cell<u64>,nonzero:Cell<u64>,played:Cell<u64>,failed:Cell<bool>,
@@ -16,8 +19,8 @@ struct Audio {
 unsafe impl Sync for Audio {}
 static AUDIO:AtomicPtr<Audio>=AtomicPtr::new(core::ptr::null_mut());
 pub(crate) struct Retirement {audio:&'static Audio}
-pub(crate) fn install(device:crate::hda_device::Device)->Result<Retirement,Fault>{
-    let audio=Box::leak(Box::new(Audio{device:RefCell::new(Some(device)),session:RefCell::new(crate::audio_session::Session::new()),playing:Cell::new(false),submitted:Cell::new(0),nonzero:Cell::new(0),played:Cell::new(0),failed:Cell::new(false)}));
+pub(crate) fn install(device:crate::hda_device::Device,admission:Admission,report:Report)->Result<Retirement,Fault>{
+    let audio=Box::leak(Box::new(Audio{admission,report,device:RefCell::new(Some(device)),session:RefCell::new(crate::audio_session::Session::new()),playing:Cell::new(false),submitted:Cell::new(0),nonzero:Cell::new(0),played:Cell::new(0),failed:Cell::new(false)}));
     AUDIO.compare_exchange(core::ptr::null_mut(),audio,Ordering::Release,Ordering::Relaxed).map_err(|_|Fault::Failed)?;
     Ok(Retirement{audio})
 }
@@ -32,12 +35,17 @@ impl Retirement {
     }
 }
 fn with_audio<R>(f:impl FnOnce(&Audio,ThreadId)->R)->Option<R>{
-    let (thread,engine)=crate::browser_guest::audio_thread_identity()?;
-    if engine{return None;}
+    if crate::arch::runtime::current_cpu_index()!=Some(0){return None;}
+    // Installation retains the service permanently. Authenticate through the
+    // application's task registry before entering the non-yielding device gate.
+    // SAFETY: installation publishes a leaked Box; retirement never frees it.
+    let audio=unsafe {AUDIO.load(Ordering::Acquire).as_ref()}?;
+    let thread=(audio.admission)()?;
     crate::arch::runtime::with_local_interrupts_masked(||{
-        // SAFETY: pointer published from Box::leak, never freed. CPU0 is checked
-        // above, and retirement cannot interleave inside the local mask.
-        unsafe {AUDIO.load(Ordering::Acquire).as_ref()}.map(|a|f(a,thread))
+        // Retirement may detach the permanent service, but cannot free it.
+        // Recheck admission inside the same CPU0 gate as device access.
+        if AUDIO.load(Ordering::Acquire)!=audio as *const Audio as *mut Audio{return None;}
+        Some(f(audio,thread))
     })
 }
 fn owned<R>(token:u64,f:impl FnOnce(&Audio)->R)->Option<R>{
@@ -101,8 +109,8 @@ pub extern "C" fn aluminos_hda_v1_end(token:u64)->u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_hda_v1_close(token:u64)->u32 {
     if aluminos_hda_v1_end(token)!=OK{return DEVICE;}
-    let evidence=with_audio(|a,thread|if a.session.borrow_mut().close(thread.get(),token){Some((a.submitted.get(),a.nonzero.get(),a.played.get(),!a.failed.get()))}else{None}).flatten();
-    let Some((submitted,nonzero,played,healthy))=evidence else{return DEVICE;};
-    if submitted>0 {crate::browser_guest::audio_record(format_args!("closed submitted={submitted} nonzero={nonzero} played={played} rate=48000 stopped=true healthy={healthy}"));}
+    let evidence=with_audio(|a,thread|if a.session.borrow_mut().close(thread.get(),token){Some((a.submitted.get(),a.nonzero.get(),a.played.get(),!a.failed.get(),a.report))}else{None}).flatten();
+    let Some((submitted,nonzero,played,healthy,report))=evidence else{return DEVICE;};
+    if submitted>0 {report(format_args!("closed submitted={submitted} nonzero={nonzero} played={played} rate=48000 stopped=true healthy={healthy}"));}
     OK
 }

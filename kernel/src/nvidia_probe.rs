@@ -1056,7 +1056,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                     }).collect::<Result<alloc::vec::Vec<_>,Error>>()?,
                 };
                 return Ok(Started::Display(RetainedDisplay {audio:hda_device.take(),
-                    #[cfg(feature="test-browser-nvidia")] audio_retirement:None,
+                    #[cfg(feature="native-hda")] audio_retirement:None,
                     shutdown,render:None,copy,outputs:retained_outputs,presentation:None,
                     notifier:display_notifier,notify_context,_core:display_commands,
                     control:RetainedControl {queues,client,subdevice:subdevice_handle,sequence,tx:tx_head,rx:tail,demand:Default::default(),pending:None,failed:false},
@@ -2717,7 +2717,7 @@ enum PendingPresentation {
 #[cfg(not(test))]
 pub struct RetainedDisplay {
     audio:Option<crate::hda_device::Device>,
-    #[cfg(feature="test-browser-nvidia")] audio_retirement:Option<crate::browser_hda::Retirement>,
+    #[cfg(feature="native-hda")] audio_retirement:Option<crate::native_hda::Retirement>,
     render:Option<retained_render::Render>,
     shutdown:retained_shutdown::Metadata,
     presentation:Option<PendingPresentation>,
@@ -2731,10 +2731,10 @@ pub struct RetainedDisplay {
 }
 #[cfg(not(test))]
 impl RetainedDisplay {
-    #[cfg(feature="test-browser-nvidia")]
-    pub(crate) fn install_audio(&mut self)->Result<(),Error>{
+    #[cfg(feature="native-hda")]
+    pub(crate) fn install_audio(&mut self,admission:crate::native_hda::Admission,report:crate::native_hda::Report)->Result<(),Error>{
         let audio=self.audio.take().ok_or(aluminos_acpi::host::HostError::Invalid)?;
-        self.audio_retirement=Some(crate::browser_hda::install(audio).map_err(Error::Hda)?);Ok(())
+        self.audio_retirement=Some(crate::native_hda::install(audio,admission,report).map_err(Error::Hda)?);Ok(())
     }
     pub(crate) fn qualify_audio(&mut self)->Result<(),Error>{
         let audio=self.audio.as_mut().ok_or(aluminos_acpi::host::HostError::Invalid)?;

@@ -763,7 +763,7 @@ version = 1
 "drivers/hda/tests/route.rs" = 0
 
 "kernel/src/audio_session.rs" = 0
-"kernel/src/browser_hda.rs" = 10 # CPU0 owner publication, trusted sample ABI and exported symbols.
+"kernel/src/native_hda.rs" = 10 # CPU0 owner publication, trusted sample ABI and exported symbols.
 
 "kernel/src/ext4_runtime.rs" = 3 # Sole foreground native scheduler construction; no raw device access.
 

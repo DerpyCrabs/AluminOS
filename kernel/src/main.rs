@@ -67,9 +67,9 @@ mod browser_idle_counters;
 mod browser_idle;
 #[cfg(feature="test-browser-audio")]
 mod browser_audio;
-#[cfg(feature="test-browser-nvidia")]
-mod browser_hda;
-#[cfg(feature="test-browser-nvidia")]
+#[cfg(feature="native-hda")]
+mod native_hda;
+#[cfg(feature="native-hda")]
 mod audio_session;
 mod copy_profile;
 mod browser_diagnostics;
@@ -1015,7 +1015,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 #[cfg(feature="test-browser-nvidia")]
                 let mut gpu=alloc::boxed::Box::new(namespace.nvidia_display.take().expect("NVIDIA browser display"));
                 #[cfg(feature="test-browser-nvidia")]
-                gpu.install_audio().expect("NVIDIA audio owner");
+                gpu.install_audio(|| browser_guest::audio_thread_identity().and_then(|(id,engine)| (!engine).then_some(id)),browser_guest::audio_record).expect("NVIDIA audio owner");
                 #[cfg(feature="test-browser-mesa")]
                 let display:alloc::boxed::Box<dyn aluminos_display::Display>={
                     let (width,height)=browser_gpu::output_layout(&gpu).expect("native output layout").extent();
