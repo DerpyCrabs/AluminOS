@@ -36,3 +36,4 @@ VkResult aluminos_wsi_surface_connect(VkInstance, VkSurfaceKHR, VkDevice,
 /* NVK binding supplies the physical image limit and originating instance. */
 VkResult aluminos_nvk_surface_create(VkPhysicalDevice, const struct aluminos_wsi_window *,
    const VkAllocationCallbacks *, VkSurfaceKHR *);
+VkBool32 aluminos_nvk_presentation_support(VkInstance, VkPhysicalDevice, uint32_t family);

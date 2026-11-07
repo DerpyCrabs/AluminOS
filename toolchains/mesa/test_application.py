@@ -32,8 +32,29 @@ VkResult aluminos_window_v1_gpu_acquire(struct aluminos_nvk_application_gpu *out
  leases++;*out=(struct aluminos_nvk_application_gpu){.owner=(void*)42,.release=release};return VK_SUCCESS;
 }
 static void driver_function(void){}
+static unsigned surface_refs,enumerations;
+static VkResult enumeration=VK_SUCCESS;
+static VkResult enumerate(VkInstance i,uint32_t *count,VkPhysicalDevice *out){
+ assert(i==(VkInstance)(uintptr_t)7 && *count==1);enumerations++;
+ *count=1;*out=(VkPhysicalDevice)(uintptr_t)8;return enumeration;
+}
+static VkResult retain(void *p){assert(p==(void*)43);surface_refs++;return VK_SUCCESS;}
+static void drop_window(void *p){assert(p==(void*)43 && surface_refs);surface_refs--;}
+static VkResult snapshot(void *p,VkExtent2D *out){assert(p==(void*)43);*out=(VkExtent2D){80,60};return VK_SUCCESS;}
+VkResult aluminos_window_v1_surface_owner(uint64_t token,struct aluminos_wsi_window *out){
+ if(token!=123)return VK_ERROR_SURFACE_LOST_KHR;
+ *out=(struct aluminos_wsi_window){.owner=(void*)43,.retain=retain,.release=drop_window,.snapshot=snapshot};return VK_SUCCESS;
+}
+VkResult aluminos_nvk_surface_create(VkPhysicalDevice p,const struct aluminos_wsi_window *w,const VkAllocationCallbacks *a,VkSurfaceKHR *out){
+ assert(p==(VkPhysicalDevice)(uintptr_t)8);return aluminos_wsi_surface_create((VkInstance)(uintptr_t)7,w,(VkExtent2D){100,100},a,out);
+}
+VkBool32 aluminos_nvk_presentation_support(VkInstance i,VkPhysicalDevice p,uint32_t family){
+ return i==(VkInstance)(uintptr_t)7 && p==(VkPhysicalDevice)(uintptr_t)8 && family==0;
+}
 PFN_vkVoidFunction aluminos_nvk_instance_proc(VkInstance i,const char *name){
- assert(i==(VkInstance)(uintptr_t)7);return !strcmp(name,"vkCreateDevice")?driver_function:NULL;
+ assert(i==(VkInstance)(uintptr_t)7);
+ if(!strcmp(name,"vkEnumeratePhysicalDevices"))return (PFN_vkVoidFunction)enumerate;
+ return !strcmp(name,"vkCreateDevice")?driver_function:NULL;
 }
 int main(void){
  PFN_vkGetInstanceProcAddr proc=(void*)aluminos_window_v1_vulkan_proc(NULL,"vkGetInstanceProcAddr");
@@ -47,13 +68,25 @@ int main(void){
  aluminos_nvk_finish(nvk_instance_from_handle(instance)->native_context);free(instance);assert(!leases);
  assert(proc((VkInstance)(uintptr_t)7,"vkCreateDevice")==driver_function);
  assert(!proc(NULL,NULL));
+ VkSurfaceKHR surface=(VkSurfaceKHR)(uintptr_t)99;instance=(VkInstance)(uintptr_t)7;
+ assert(aluminos_window_v1_vulkan_surface(999,instance,NULL,&surface)==VK_ERROR_SURFACE_LOST_KHR && !surface && !enumerations);
+ enumeration=VK_INCOMPLETE;
+ assert(aluminos_window_v1_vulkan_surface(123,instance,NULL,&surface)==VK_ERROR_INITIALIZATION_FAILED && !surface && !surface_refs);
+ enumeration=VK_ERROR_DEVICE_LOST;
+ assert(aluminos_window_v1_vulkan_surface(123,instance,NULL,&surface)==VK_ERROR_DEVICE_LOST && !surface && !surface_refs);
+ enumeration=VK_SUCCESS;
+ assert(aluminos_window_v1_vulkan_surface(123,instance,NULL,&surface)==VK_SUCCESS && surface && surface_refs==1);
+ assert(aluminos_window_v1_vulkan_support(instance,(VkPhysicalDevice)(uintptr_t)8,0));
+ assert(!aluminos_window_v1_vulkan_support(instance,(VkPhysicalDevice)(uintptr_t)8,1));
+ assert(!aluminos_window_v1_vulkan_support(NULL,(VkPhysicalDevice)(uintptr_t)8,0));
+ aluminos_wsi_surface_destroy(instance,surface);assert(!surface_refs);
  aluminos_nvk_finish(NULL);
 }
 '''
         (out/'test.c').write_text(fixture)
         headers=root/'target/mesa-dev/host-source/include'
         subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-I'+str(mesa),'-I'+str(headers),
-            str(out/'test.c'),str(mesa/'nvk_native_application.c'),'-o',str(out/'test')],check=True)
+            str(out/'test.c'),str(mesa/'nvk_native_application.c'),str(mesa/'nvk_native_wsi.c'),'-o',str(out/'test')],check=True)
         subprocess.run([str(out/'test')],check=True,timeout=5)
 
 

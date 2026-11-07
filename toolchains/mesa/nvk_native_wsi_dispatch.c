@@ -16,6 +16,13 @@ VkResult aluminos_nvk_surface_create(VkPhysicalDevice physical, const struct alu
                                      (VkExtent2D){limit,limit}, allocator, output);
 }
 
+VkBool32 aluminos_nvk_presentation_support(VkInstance instance, VkPhysicalDevice physical, uint32_t family)
+{
+   struct nvk_physical_device *pdev = nvk_physical_device_from_handle(physical);
+   return vk_instance_to_handle(pdev->vk.instance) == instance && family < pdev->queue_family_count &&
+          (pdev->queue_families[family].queue_flags & VK_QUEUE_GRAPHICS_BIT) != 0;
+}
+
 VKAPI_ATTR void VKAPI_CALL nvk_DestroySurfaceKHR(VkInstance instance, VkSurfaceKHR surface,
                                                 const VkAllocationCallbacks *allocator)
 {
