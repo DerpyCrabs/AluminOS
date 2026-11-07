@@ -356,6 +356,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         self.check();
         self.backend.component_id().get() as i32
     }
+    pub fn get_ppid(&self)->i32{self.check();self.backend.parent_component_id().map_or(0,|id|id.get() as i32)}
     pub fn futex_tid(&self) -> i32 {
         self.check();
         self.backend.task_id().get() as i32

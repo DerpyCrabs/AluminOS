@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #define CHECK(expression) do { if (!(expression)) return __LINE__; } while (0)
@@ -33,7 +34,8 @@ static int filesystem_program(const char *path)
     CHECK(next >= 0);
     errno = 0;
     CHECK(openat(dir, "index.lock", O_RDWR | O_CREAT | O_EXCL, 0600) == -1 && errno == EEXIST);
-    CHECK(write(next, "new-index", 9) == 9);
+    struct iovec parts[] = {{"new-", 4}, {"index", 5}};
+    CHECK(writev(next, parts, 2) == 9);
     CHECK(fdatasync(next) == 0);
     CHECK(renameat(dir, "index.lock", dir, "index") == 0);
     CHECK(fsync(dir) == 0);
@@ -46,6 +48,8 @@ static int filesystem_program(const char *path)
     CHECK(pread(old, bytes, sizeof(bytes), 0) == 3 && memcmp(bytes, "old", 3) == 0);
     int published = openat(dir, "index", O_RDONLY);
     CHECK(published >= 0);
+    struct iovec read_parts[] = {{bytes, 4}, {bytes + 4, 5}};
+    CHECK(readv(published, read_parts, 2) == 9 && memcmp(bytes, "new-index", 9) == 0);
     CHECK(pread(published, bytes, sizeof(bytes), 0) == 9 && memcmp(bytes, "new-index", 9) == 0);
     CHECK(pwrite(next, "tail", 4, 8192) == 4);
     CHECK(fsync(next) == 0);

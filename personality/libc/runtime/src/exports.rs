@@ -199,6 +199,15 @@ macro_rules! export_runtime {
         }
         #[unsafe(no_mangle)]
         #[allow(unused_unsafe)]
+        pub unsafe extern "C" fn aluminos_libc_v1_GetPpid()->i32{unsafe{$slot.get().get_ppid()}}
+        #[unsafe(no_mangle)]
+        #[allow(unused_unsafe)]
+        pub unsafe extern "C" fn aluminos_libc_v1_Readv(fd:i32,vectors:*const $crate::vectored::IoVec,count:i32,out:*mut isize)->i32{unsafe{$slot.get().vectored(fd,vectors,count,out,false)}}
+        #[unsafe(no_mangle)]
+        #[allow(unused_unsafe)]
+        pub unsafe extern "C" fn aluminos_libc_v1_Writev(fd:i32,vectors:*const $crate::vectored::IoVec,count:i32,out:*mut isize)->i32{unsafe{$slot.get().vectored(fd,vectors,count,out,true)}}
+        #[unsafe(no_mangle)]
+        #[allow(unused_unsafe)]
         pub unsafe extern "C" fn aluminos_libc_v1_FutexTid() -> i32 {
             unsafe { $slot.get().futex_tid() }
         }

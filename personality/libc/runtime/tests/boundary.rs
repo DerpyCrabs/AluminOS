@@ -607,6 +607,27 @@ fn c_boundary_semantics() {
         b.deny_search.set(true);assert_eq!(aluminos_libc_v1_Fchdir(mapping_fd),13);assert_cwd(b"/other");b.deny_search.set(false);
         assert_eq!(aluminos_libc_v1_Fchdir(mapping_fd),0);assert_eq!(aluminos_libc_v1_Close(mapping_fd),0);assert_cwd(b"/dir");
         b.reenter_metadata.set(false);
+        use aluminos_libc_native_runtime::vectored::IoVec;
+        assert_eq!(aluminos_libc_v1_GetPpid(),0); // Root fixture has no process parent.
+        *b.data.borrow_mut()=b"abcdef".to_vec();
+        let mut vector_fd=-1;assert_eq!(aluminos_libc_v1_Open(c"/vectors".as_ptr(),2,0,&mut vector_fd),0);
+        let mut first=*b"12";let mut second=*b"345";
+        let vectors=[IoVec{base:first.as_mut_ptr().cast(),length:2},IoVec{base:second.as_mut_ptr().cast(),length:3}];
+        let mut amount=-1;
+        assert_eq!(aluminos_libc_v1_Writev(vector_fd,vectors.as_ptr(),2,&mut amount),0);assert_eq!(amount,5);assert_eq!(&*b.data.borrow(),b"12345f");
+        let mut position=-1;assert_eq!(aluminos_libc_v1_Seek(vector_fd,0,0,&mut position),0);
+        let mut a=[0u8;2];let mut z=[0u8;4];
+        let output=[IoVec{base:a.as_mut_ptr().cast(),length:2},IoVec{base:z.as_mut_ptr().cast(),length:4}];
+        assert_eq!(aluminos_libc_v1_Readv(vector_fd,output.as_ptr(),2,&mut amount),0);assert_eq!(amount,6);assert_eq!(&a,b"12");assert_eq!(&z,b"345f");
+        let bad=[vectors[0],IoVec{base:ptr::null_mut(),length:1}];amount=-1;
+        assert_eq!(aluminos_libc_v1_Writev(vector_fd,bad.as_ptr(),2,&mut amount),22);assert_eq!(amount,-1);assert_eq!(&*b.data.borrow(),b"12345f");
+        for count in [-1,1025]{assert_eq!(aluminos_libc_v1_Readv(vector_fd,output.as_ptr(),count,&mut amount),22);}
+        assert_eq!(aluminos_libc_v1_Readv(-1,output.as_ptr(),2,&mut amount),9);
+        assert_eq!(aluminos_libc_v1_Writev(vector_fd,ptr::null(),0,&mut amount),0);assert_eq!(amount,0);
+        let mut large=vec![7u8;70000];let vector=IoVec{base:large.as_mut_ptr().cast(),length:large.len()};
+        assert_eq!(aluminos_libc_v1_Writev(vector_fd,&vector,1,&mut amount),0);assert_eq!(amount,65536);
+        assert_eq!(aluminos_libc_v1_Seek(vector_fd,0,1,&mut position),0);assert_eq!(position,65542);
+        assert_eq!(aluminos_libc_v1_Close(vector_fd),0);
         aluminos_libc_v1_Yield();
         aluminos_libc_v1_Fini();
         aluminos_libc_v1_Fini();

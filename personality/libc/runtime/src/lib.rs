@@ -19,3 +19,5 @@ pub mod native;
 pub mod services;
 pub mod threads;
 pub mod vm;
+
+pub mod vectored;

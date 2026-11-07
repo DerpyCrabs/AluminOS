@@ -1,5 +1,6 @@
 
 #include <sys/mman.h>
+#include <sys/uio.h>
 /* Compile only, with -nostdinc and the pinned architecture target headers. */
 #include <stddef.h>
 #include <sys/stat.h>
@@ -9,6 +10,8 @@
 #include <aluminos/runtime-v1.h>
 #include <aluminos/startup-v1.h>
 #define EQ(a,b) _Static_assert((a)==(b), #a)
+EQ(sizeof(struct iovec),16); EQ(_Alignof(struct iovec),8);
+EQ(offsetof(struct iovec,iov_base),0); EQ(offsetof(struct iovec,iov_len),8);
 EQ(sizeof(void *),8); EQ(sizeof(pid_t),4); EQ(sizeof(mode_t),4);
 EQ(sizeof(off_t),8); EQ(sizeof(time_t),8); EQ(sizeof(long),8);
 EQ(sizeof(struct timespec),16); EQ(_Alignof(struct timespec),8);

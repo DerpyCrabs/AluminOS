@@ -291,7 +291,7 @@ version = 1
 "personality/libc/runtime/src/reservations.rs" = 6 # Decommit boundary and numeric test-only reservation fixture.
 "personality/libc/runtime/src/boundary.rs" = 45
 "personality/libc/runtime/src/descriptors.rs" = 0
-"personality/libc/runtime/src/exports.rs" = 255 # Export macro recount: unsafe attribute, ABI declaration and forwarding block.
+"personality/libc/runtime/src/exports.rs" = 264 # Export macro recount: unsafe attribute, ABI declaration and forwarding block.
 "personality/libc/runtime/src/lib.rs" = 0
 "personality/libc/runtime/src/lifecycle.rs" = 0
 "personality/libc/runtime/src/memory.rs" = 1
@@ -814,3 +814,5 @@ version = 1
 "kernel/src/ext4_program.rs" = 0
 
 "services/ext4/src/owner_path.rs" = 0 # Serialized bounded reverse-directory lookup.
+
+"personality/libc/runtime/src/vectored.rs" = 5 # Trusted native vectors, gather/scatter and result output.

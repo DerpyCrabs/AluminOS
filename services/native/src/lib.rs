@@ -345,6 +345,9 @@ pub unsafe trait NativeServices {
     /// Entire output is securely filled, or left untouched on failure.
     fn entropy(&self, output: &mut [u8]) -> Result<()>;
     fn component_id(&self) -> ComponentId;
+    /// Visible process parent, if this component was created by one. Boot
+    /// components have no parent in the application's process namespace.
+    fn parent_component_id(&self)->Option<ComponentId>{None}
     fn task_id(&self) -> TaskId;
     fn task_name(&self, task: TaskId, output: &mut [u8]) -> Result<usize>;
     fn diagnostic(&self, message: &[u8]);
