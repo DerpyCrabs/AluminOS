@@ -1,4 +1,4 @@
-//! Exclusive, bounded full-data-journal shrink. No home write precedes commit.
+//! Exclusive, bounded full-data-journal resize. No home write precedes commit.
 extern crate alloc;
 use alloc::vec::Vec;
 use core::ffi::{c_int,c_void};
@@ -7,6 +7,8 @@ use super::{ReadHandle,valid,aluminos_ext4_extent_step,aluminos_ext4_extent_limi
 use crate::{Error,Inode,ReservedRanges,OpenJournal,Commit,Committed,status};
 use crate::journal::JournalBlock;
 unsafe extern "C" {
+    fn aluminos_ext4_inode_grow(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,root:*const c_void,size:u64,allocated:u32,sec:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
+    fn aluminos_ext4_orphan_grow(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,root:*const c_void,size:u64,allocated:u32,sec:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_directory_shrink(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,root:*const c_void,size:u64,released:u32,sec:u64,ns:u32,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void)->c_int;
     fn aluminos_ext4_directory_parent_remove(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,sec:u64,ns:u32)->c_int;
     fn aluminos_ext4_symlink_view(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*const c_void,rlen:usize,valid:extern "C" fn(*mut c_void,u64,u32)->c_int,owner:*mut c_void,physical:*mut u64)->c_int;
@@ -39,12 +41,13 @@ fn copy(data:&[u8])->Result<Vec<u8>,Error>{let mut v=Vec::new();v.try_reserve_ex
 fn u16at(p:&[u8],i:usize)->u16{u16::from_le_bytes(p[i..i+2].try_into().unwrap())}
 fn u32at(p:&[u8],i:usize)->u32{u32::from_le_bytes(p[i..i+4].try_into().unwrap())}
 impl<D:BlockDevice> ReadHandle<D> {
-    /// Shrink through one transaction. At most 64 tree nodes and 64 changed
+    /// Resize through one transaction; extension preserves allocation and zeros
+    /// the old partial EOF block. Preallocation past EOF is not admitted. At most 64 tree nodes and 64 changed
     /// home pages; larger operations need a future resumable orphan protocol.
     /// No write is submitted when these preparation limits are exceeded.
     pub fn truncate(self,size:u64,sec:u64,ns:u32)->Result<Truncate<D>,Error>{
         if self.failed||self.request.is_some()||self.reader.pending.is_some(){return Err(Error::State);}
-        if size>self.len()||sec>0x7fffffff||ns>=1_000_000_000||self.reader.inode.mode&0xf000!=0x8000{return Err(Error::Unsupported);}
+        if size>u64::from(u32::MAX)*4096||sec>0x7fffffff||ns>=1_000_000_000||self.reader.inode.mode&0xf000!=0x8000{return Err(Error::Unsupported);}
         let r=self.reader;if r.device.geometry().read_only||!r.device.supports_flush(){return Err(Error::Unsupported);}
         Truncate::new(r.device,r.inode,r.ranges,size,sec,ns)
     }
@@ -102,7 +105,9 @@ impl<D:BlockDevice> Truncate<D> {
             }else{
                 let encoded=u16at(&n.data,at+4);let length=u32::from(if encoded>32768{encoded-32768}else{encoded});
                 let block=u64::from(u32at(&n.data,at+8))|(u64::from(u16at(&n.data,at+6))<<32);
-                if self.size%4096!=0&&encoded<=32768&&u64::from(logical)<=self.size/4096&&self.size/4096<u64::from(logical)+u64::from(length){self.tail=Some(block+self.size/4096-u64::from(logical));}
+                if self.size>self.inode.size&&u64::from(logical)+u64::from(length)>self.inode.size.div_ceil(4096){return Err(Error::Unsupported)}
+                let boundary=self.size.min(self.inode.size);
+                if boundary%4096!=0&&encoded<=32768&&u64::from(logical)<=boundary/4096&&boundary/4096<u64::from(logical)+u64::from(length){self.tail=Some(block+boundary/4096-u64::from(logical));}
                 push(&mut self.allocations,(block,length))?;
             }
         }Ok(())
@@ -112,6 +117,9 @@ impl<D:BlockDevice> Truncate<D> {
         for &(block,count) in &self.allocations {if block<end||self.blocks.iter().any(|p|p.block>=block&&p.block<block+u64::from(count)){return Err(Error::Corrupt)}end=block+u64::from(count);total+=u64::from(count);}
         let sectors=u64::from(u32at(&self.inode.raw,28))|(u64::from(u16at(&self.inode.raw,116))<<32);
         if total*8!=sectors{return Err(Error::Corrupt)}
+        if self.size>self.inode.size{
+            self.nodes=Vec::new();self.allocations=Vec::new();return Ok(());
+        }
         let keep=u32::try_from(self.size.div_ceil(4096)).map_err(|_|Error::Unsupported)?;
         let owner=(&self.ranges as *const ReservedRanges).cast_mut().cast();
         for i in (0..self.nodes.len()).rev(){
@@ -189,7 +197,7 @@ impl<D:BlockDevice> Truncate<D> {
                     if di==bi||di==0||bi==0||di==self.index(self.inode.disk_block).unwrap()||bi==self.index(self.inode.disk_block).unwrap(){return Err(Error::Corrupt)}
                     release=Some((di,bi,offset));
                 }
-                if let Some(block)=self.tail{let index=self.index(block).ok_or(Error::State)?;self.blocks[index].bytes[self.size as usize%4096..].fill(0);}
+                if let Some(block)=self.tail{let index=self.index(block).ok_or(Error::State)?;self.blocks[index].bytes[self.size.min(self.inode.size) as usize%4096..].fill(0);}
                 let index=self.index(self.inode.disk_block).ok_or(Error::State)?;let offset=self.inode.disk_offset;
                 if self.blocks[index].bytes[offset..offset+256]!=self.inode.raw{return Err(Error::Corrupt)}
                 if index==0{return Err(Error::Corrupt)}let pages=self.blocks.as_mut_ptr();
@@ -210,7 +218,7 @@ impl<D:BlockDevice> Truncate<D> {
                 }
                 if let Some((journal,orphan))=self.journal.as_ref().filter(|_|self.namespace.is_none()){
                     let mut dirty=[0u8;1024];status(unsafe{aluminos_ext4_recovery_update(journal.superblock.as_ptr().cast(),(&(*pages).bytes)[1024..2048].as_ptr().cast(),self.capacity,dirty.as_mut_ptr().cast())})?;
-                    let shrink=if *orphan{aluminos_ext4_orphan_shrink}else{aluminos_ext4_inode_shrink};
+                    let shrink=match (*orphan,self.size>self.inode.size){(true,true)=>aluminos_ext4_orphan_grow,(false,true)=>aluminos_ext4_inode_grow,(true,false)=>aluminos_ext4_orphan_shrink,(false,false)=>aluminos_ext4_inode_shrink};
                     let superblock=if *orphan{dirty.as_ptr()}else{self.blocks[0].bytes[1024..2048].as_ptr()};
                     status(unsafe{shrink(superblock.cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(index)).bytes)[offset..offset+256].as_mut_ptr().cast(),256,self.inode.root.as_ptr().cast(),self.size,self.released,self.sec,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
                     self.blocks[0].bytes[1024..2048].copy_from_slice(&dirty);
@@ -220,7 +228,7 @@ impl<D:BlockDevice> Truncate<D> {
                 if self.inode.mode&0xf000==0xa000{
                     status(unsafe{aluminos_ext4_symlink_retire((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(index)).bytes)[offset..offset+256].as_mut_ptr().cast(),256,self.released,self.sec,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
                 }else{
-                let shrink=if self.inode.mode&0xf000==0x4000{aluminos_ext4_directory_shrink}else{aluminos_ext4_inode_shrink};
+                let shrink=if self.inode.mode&0xf000==0x4000{aluminos_ext4_directory_shrink}else if self.size>self.inode.size{aluminos_ext4_inode_grow}else{aluminos_ext4_inode_shrink};
                 status(unsafe{shrink((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,self.inode.number,(&mut (*pages.add(index)).bytes)[offset..offset+256].as_mut_ptr().cast(),256,self.inode.root.as_ptr().cast(),self.size,self.released,self.sec,self.ns,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast())})?;
                 }
                 if let Some((di,bi,descriptor_offset))=release {

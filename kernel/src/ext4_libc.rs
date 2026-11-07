@@ -119,7 +119,17 @@ pub fn qualify<'c,'h:'c>(host:&'h BootstrapHost,file:File<'c,'h>,directory:File<
             io.seek(&backend,length as i64-2,SeekFrom::Start)?;
             if io.write(&backend,&tail)?!=2{return Err(n::Error::Io)}
             backend.sync_file(&file,false)?;
-            if backend.metadata(&file)?.length!=length{return Err(n::Error::Io)}
+            let before=backend.metadata(&file)?;
+            if before.length!=length{return Err(n::Error::Io)}
+            backend.truncate_file(&file,length+9000)?;
+            let extended=backend.metadata(&file)?;
+            if extended.length!=length+9000||extended.stored.ok_or(n::Error::Io)?.allocated_sectors!=before.stored.ok_or(n::Error::Io)?.allocated_sectors{return Err(n::Error::Io)}
+            if io.seek(&backend,0,SeekFrom::Current)?!=length{return Err(n::Error::Io)}
+            let mut zeros=[0xff;512];
+            if io.read(&backend,&mut zeros)?!=512||zeros!=[0;512]{return Err(n::Error::Io)}
+            backend.sync_file(&file,true)?;
+            backend.truncate_file(&file,length)?;
+            backend.sync_file(&file,false)?;
             Ok(())
         })();
         {let _mask=backend.mask();drop(file);}result?;

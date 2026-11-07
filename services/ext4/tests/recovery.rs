@@ -1470,13 +1470,13 @@ fn truncate_then_append_reuses_space_without_exposing_old_tail() {
 }
 
 #[test]
-fn session_truncate_refreshes_aliases_and_keeps_owner_on_rejected_extension() {
+fn session_truncate_refreshes_aliases_and_keeps_owner_on_rejected_size() {
     use aluminos_ext4::{ReadSession,SessionEvent};
     let (disk,state)=setup();let disk=clean_disk(disk);let (session,first)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
     session.open_inode(12).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("open")};
     session.read_at(alias,65536,4096).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(_)));
-    let old=session.len(first).unwrap();let writes=state.borrow().writes;
-    assert_eq!(session.truncate(first,old+1,300,0),Err(Error::Unsupported));assert_eq!(state.borrow().writes,writes);
+    let writes=state.borrow().writes;
+    assert_eq!(session.truncate(first,u64::MAX,300,0),Err(Error::Unsupported));assert_eq!(state.borrow().writes,writes);
     for size in [8192+137,137,0] {
         session.truncate(first,size,300,0).unwrap();assert_eq!(session.close(alias),Err(Error::State));
         let SessionEvent::Truncated{file,size:actual}=session_event(&mut session)else{panic!("truncate")};assert_eq!(file,first);assert_eq!(actual,size);
@@ -1812,7 +1812,7 @@ fn orphan_session_rejects_unsupported_mutations_without_losing_live_handles(){
     session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
     session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
     let writes=state.borrow().writes;
-    assert_eq!(session.append(file,b"",123456790,0),Err(Error::Unsupported));assert_eq!(session.truncate(file,1_000_000,123456790,0),Err(Error::Unsupported));
+    assert_eq!(session.append(file,b"",123456790,0),Err(Error::Unsupported));assert_eq!(session.truncate(file,u64::MAX,123456790,0),Err(Error::Unsupported));
     assert_eq!(session.open_inode(12),Err(Error::NotFound));session.unlink(root,"lost+found",123456790,0).unwrap();let mut rejected=false;for _ in 0..1000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("closed unlink unexpectedly admitted")}}assert!(rejected);assert_eq!(state.borrow().writes,writes);
     session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==b"RRRR"));
     session.fdatasync(file).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Synced(id) if id==file));
@@ -3136,5 +3136,73 @@ fn exclusive_create_open_does_not_publish_a_descriptor_after_failed_durability()
         owner.submit(Request::CreateOpen{directory:root,name:"failed".into(),options:create_options()}).ok().unwrap();
         let mut completed=false;for _ in 0..10000{if owner.poll(){completed=true;break}}
         assert!(completed);assert!(matches!(owner.take().unwrap().1,Err(Error::Io(_))));assert!(owner.failed());assert!(owner.into_session().is_err());
+    }
+}
+
+#[test]
+fn sparse_truncate_growth_preserves_prefix_and_allocation_across_aliases(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for length in [0,137,4096,5000]{
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.truncate(file,length,300,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{..}));
+        session.open_inode(12).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("alias")};
+        session.read_at(alias,0,length as usize).unwrap();let SessionEvent::Read(prefix)=session_event(&mut session)else{panic!("prefix")};
+        let sectors=session.metadata(file).unwrap().sectors;
+        for size in [length+17,9000,1024*1024]{
+            session.truncate(file,size,301,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{size:n,..} if n==size));
+            assert_eq!(session.len(alias),Ok(size));assert_eq!(session.metadata(alias).unwrap().sectors,sectors);
+            for begin in (0..size as usize).step_by(65536){
+                session.read_at(alias,begin as u64,65536).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session)else{panic!("zero read")};
+                for (i,b) in bytes.into_iter().enumerate(){assert_eq!(b,prefix.get(begin+i).copied().unwrap_or(0));}
+            }
+        }
+        for id in [file,alias]{session.close(id).unwrap();}assert!(session.release().is_ok());
+        let bytes=read_named(fresh_stable(state.borrow().stable.clone()),"/extent-probe");assert_eq!(&bytes[..prefix.len()],prefix);assert!(bytes[prefix.len()..].iter().all(|&b|b==0));
+        let path=save_image(&state.borrow(),"sparse-truncate-growth");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+    }
+}
+#[test]
+fn sparse_truncate_growth_is_atomic_across_power_loss(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    // Valid partial EOF with nonzero physical bytes beyond it: growth must
+    // erase that tail, not merely rely on our shrink having erased it earlier.
+    patch_inode(&state,|raw|raw[4..8].copy_from_slice(&69600u32.to_le_bytes()));
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    let original=read_named(fresh_stable(state.borrow().stable.clone()),"/extent-probe");let mut expected=original.clone();expected.resize(90000,0);
+    session.truncate(file,90000,301,0).unwrap();let mut cuts=Vec::new();let mut finished=false;
+    for _ in 0..10000{
+        let done=session.poll().unwrap();let ack=matches!(done,Some(SessionEvent::Truncated{size:90000,..}));assert!(done.is_none()||ack);
+        let s=state.borrow();cuts.push((s.stable.clone(),ack));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));
+        if ack{finished=true;break}
+    }
+    assert!(finished);
+    for (stable,ack) in cuts{let dirty=stable[&2][96]&4!=0;let disk=fresh_stable(stable);let actual=read_named(if dirty{clear_orphans(disk)}else{disk},"/extent-probe");assert!(actual==original||actual==expected);if ack{assert_eq!(actual,expected);}}
+}
+
+#[test]
+fn sparse_growth_of_an_open_orphan_keeps_zero_data_and_reclaims_on_close(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+    let sectors=session.metadata(file).unwrap().sectors;let start=session.len(file).unwrap();
+    session.truncate(file,1_000_000,123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{size:1_000_000,..}));
+    assert_eq!(session.metadata(file).unwrap().sectors,sectors);assert_eq!(session.metadata(file).unwrap().links,0);
+    session.read_at(file,start,4096).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==vec![0;4096]));
+    session.close(file).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(_)));
+    session.close(root).unwrap();assert!(session.release().is_ok());
+    let path=save_image(&state.borrow(),"sparse-orphan-growth");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+}
+#[test]
+fn sparse_growth_write_and_flush_errors_never_acknowledge(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for flush in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        {let mut s=state.borrow_mut();s.fail_flush=flush;s.fail_write=!flush;}
+        session.truncate(file,1_000_000,301,0).unwrap();let mut failed=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Io(_))=>{failed=true;break},Ok(Some(SessionEvent::Truncated{..}))=>panic!("failed growth acknowledged"),_=>panic!("unexpected growth error")}}
+        assert!(failed);assert!(session.release().is_err());
     }
 }

@@ -60,7 +60,7 @@ impl<D:BlockDevice> WriteSession<D> {
     pub fn truncate(&mut self,id:FileId,size:u64,seconds:u64,ns:u32)->Result<(),Error> {
         let s=&mut self.session;
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
-        if s.kind(id)?!=FileKind::Regular||size>s.len(id)?||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
+        if s.kind(id)?!=FileKind::Regular||size>u64::from(u32::MAX)*4096||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
         let index=s.index(id)?;let file=s.files[index].file.as_ref().ok_or(Error::State)?;
         if file.inode.raw[104..108]!=[0;4]||file.inode.raw[118..120]!=[0;2]{return Err(Error::Unsupported);}
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else{unreachable!()};
