@@ -1256,6 +1256,11 @@ mod native {
         }
         #[track_caller]
         fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+            // A preemption tail itself uses Host state to switch the scheduler
+            // deadline. Never let it interrupt a live mutable State borrow.
+            // Mask tokens that escape a transaction are acquired/restored by
+            // their callers, outside this temporary raw interrupt mask.
+            crate::arch::runtime::with_local_interrupts_masked(|| {
             assert!(bootstrap_state_allowed(crate::arch::runtime::current_cpu_index()),
                 "bootstrap Host state requires its owning CPU");
             let admission = self.admission.enter()
@@ -1279,6 +1284,7 @@ mod native {
             };
             require_healthy_host(transaction.state.poisoned || self.admission.poisoned.load(Ordering::Acquire));
             f(transaction.state)
+            })
         }
         /// Parent's sole foreground poll point, including while idle. Only actual
         /// counter-delivered SCI is dispatched; no polling a fabricated IRQ.
@@ -1387,6 +1393,7 @@ mod native {
             result
         }
         fn drain_irq(&self) -> Result<()> {
+            let mask=disable_mask();
             let pending = self.with(|s| -> Result<_> {
                 if s.irq_depth != 0 {
                     return Ok(None);
@@ -1401,15 +1408,16 @@ mod native {
                 if count == irq.seen {
                     return Ok(None);
                 }
-                let mask = s.runtime.disable_interrupts();
                 s.runtime.mask(&irq.binding).expect("SCI mask failed");
                 irq.seen = s.runtime.count(&irq.binding);
                 irq.running = true;
                 s.irq_depth = 1;
-                Ok(Some((handler, mask, crate::arch::runtime::host_mask_depth())))
-            })?;
-            let Some((handler, mask, mask_depth)) = pending else {
-                return Ok(());
+                Ok(Some((handler, crate::arch::runtime::host_mask_depth())))
+            });
+            let (handler,mask_depth)=match pending {
+                Ok(Some(pending))=>pending,
+                Ok(None)=>{restore_mask(mask)?;return Ok(());},
+                Err(error)=>{restore_mask(mask)?;return Err(error);},
             };
             let handled = unsafe { handler.invoke() }; // atomic/masked foreground IRQ context
             self.with(|s| {
@@ -1421,12 +1429,8 @@ mod native {
                 if handled && irq.callback.is_some() {
                     s.runtime.unmask(&irq.binding).expect("SCI unmask failed");
                 }
-                unsafe {
-                    s.runtime
-                        .restore_interrupts(mask)
-                        .expect("SCI mask restoration failed");
-                }
             });
+            restore_mask(mask)?;
             if handled {
                 Ok(())
             } else {
@@ -1437,12 +1441,15 @@ mod native {
         /// Parent has retained every installed source/stack and no other owner
         /// changes interrupt delivery. Never invoke from a callback/critical section.
         pub unsafe fn enable_interrupts(&self) -> Result<()> {
-            self.with(|s| {
+            let runtime=self.with(|s| {
                 if crate::arch::runtime::host_mask_depth() != 0 || s.irq_depth != 0 || s.work_depth != 0 {
                     return Err(HostError::Denied);
                 }
-                unsafe { s.runtime.enable_interrupts() }.map_err(runtime_error)
-            })
+                Ok(s.runtime as *const Runtime)
+            })?;
+            // SAFETY: permanent primary Runtime, validated above on its owning
+            // CPU; the State borrow has ended before interrupts can resume.
+            unsafe {(&*runtime).enable_interrupts()}.map_err(runtime_error)
         }
         #[cfg(feature="native-smp")]
         pub(crate) fn arm_idle_deadline(&self,deadline:u64)->Result<()> {
@@ -2689,12 +2696,12 @@ mod native {
             });
         }
         fn spinlock_lock(&self, lock: &Spinlock) -> InterruptState {
+            let token=disable_mask().0;
             self.with(|s| {
                 assert!(
                     s.locks.get(lock.0).expect("live lock").is_none(),
                     "recursive sole-thread spinlock"
                 );
-                let token = disable_mask().0;
                 *s.locks.get_mut(lock.0).unwrap() = Some(token);
                 InterruptState(token)
             })
@@ -2708,9 +2715,9 @@ mod native {
                 );
                 // Reject foreign/stale/LIFO-invalid IDs before retiring the
                 // logical lock. IRQs touch counters only; no IRQ can enter State.
-                restore_mask(flags).expect("local spinlock IRQ restoration");
                 *s.locks.get_mut(lock.0).unwrap() = None;
             });
+            restore_mask(flags).expect("local spinlock IRQ restoration");
         }
         fn interrupt_install(&self, request: u32, handler: InterruptHandler) -> Result<Interrupt> {
             self.with(|s| {

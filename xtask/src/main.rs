@@ -1592,6 +1592,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-stop.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-async.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-host-mask-depth.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-host-transaction.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/mesa/test_timestamps.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "xtask/test_qemu_affinity.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "-m", "unittest", "test_trace_reader", "test_scanout_samples", "test_gpu_samples", "test_gpu_paint_samples", "test_scanout_capture", "test_scanout_drag", "test_compositor_input", "test_window_lifecycle", "test_shell_refresh", "test_shell_viewport", "test_input_samples", "test_browser_animation", "test_page_scanouts", "test_browser_scroll"]).current_dir(root.join("tests/desktop-ux")))?;
