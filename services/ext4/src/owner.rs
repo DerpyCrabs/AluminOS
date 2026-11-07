@@ -15,8 +15,8 @@ static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 pub struct RequestId { owner: u64, sequence: u64 }
 
 pub enum Request {
-    Open { path: String, directory: bool, follow: bool },
-    OpenRelative { parent: FileId, path: String, directory: bool, follow: bool },
+    Open { path: String, kind: crate::OpenKind, follow: bool },
+    OpenRelative { parent: FileId, path: String, kind: crate::OpenKind, follow: bool },
     Metadata(FileId),
     PathMetadata { path: String, follow: bool },
     RelativeMetadata { parent: FileId, path: String, follow: bool },
@@ -124,8 +124,8 @@ impl<D:BlockDevice> Owner<D> {
     fn start(&mut self,request:Request)->Result<Option<SessionEvent>,Error>{
         let s=&mut self.session;
         match request {
-            Request::Open{path,directory,follow}=>s.open_path_options(&path,directory,follow)?,
-            Request::OpenRelative{parent,path,directory,follow}=>s.open_relative_options(parent,&path,directory,follow)?,
+            Request::Open{path,kind,follow}=>s.open_path_options(&path,kind,follow)?,
+            Request::OpenRelative{parent,path,kind,follow}=>s.open_relative_options(parent,&path,kind,follow)?,
             Request::Metadata(id)=>return s.metadata(id).map(|m|Some(SessionEvent::Metadata(m))),
             Request::PathMetadata{path,follow}=>s.path_metadata(&path,follow)?,
             Request::RelativeMetadata{parent,path,follow}=>s.relative_metadata(parent,&path,follow)?,

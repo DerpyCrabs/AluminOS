@@ -2789,7 +2789,7 @@ fn owner_uncertain_write_failure_poisoning_drains_every_accepted_request_once(){
 fn owner_preserves_session_after_lookup_error_and_waits_for_orphan_close(){
     use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
     let (disk,_)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};let mut owner=Owner::new(session).ok().unwrap();
-    let requests=[Request::Open{path:"/missing".into(),directory:false,follow:true},Request::Remove{directory:root,name:"extent-probe".into(),directory_entry:false,seconds:123456789,nanos:0},Request::Read{file,offset:0,length:4},Request::Close(file),Request::Close(root)];
+    let requests=[Request::Open{path:"/missing".into(),kind:aluminos_ext4::OpenKind::Regular,follow:true},Request::Remove{directory:root,name:"extent-probe".into(),directory_entry:false,seconds:123456789,nanos:0},Request::Read{file,offset:0,length:4},Request::Close(file),Request::Close(root)];
     let ids:Vec<_>=requests.into_iter().map(|r|owner.submit(r).ok().unwrap()).collect();let mut index=0;
     for _ in 0..10000{owner.poll();if let Some((id,result))=owner.take(){assert_eq!(id,ids[index]);match(index,result){(0,Err(Error::NotFound))=>{},(1,Ok(SessionEvent::Unlinked{..}))=>{},(2,Ok(SessionEvent::Read(bytes)))=>assert_eq!(bytes,b"RRRR"),(3,Ok(SessionEvent::Closed(id)))=>assert_eq!(id,file),(4,Ok(SessionEvent::Closed(id)))=>assert_eq!(id,root),_=>panic!("orphan queue outcome")};index+=1;if index==ids.len(){break}}}
     assert_eq!(index,ids.len());assert!(!owner.failed());assert!(owner.into_session().ok().unwrap().release().is_ok());
@@ -2875,22 +2875,50 @@ fn nofollow_rejects_only_final_symlinks_without_leaking_open_slots(){
     }
     let writes=state.borrow().writes;
     for index in 0..70 {
-        if index%2==0 {session.open_path_options("/file-alias",false,false).unwrap();}
-        else {session.open_relative_options(root,"missing-alias",false,false).unwrap();}
+        if index%2==0 {session.open_path_options("/file-alias",aluminos_ext4::OpenKind::Regular,false).unwrap();}
+        else {session.open_relative_options(root,"missing-alias",aluminos_ext4::OpenKind::Regular,false).unwrap();}
         let mut rejected=false;for _ in 0..10000 {match session.poll(){Ok(None)=>{},Err(Error::SymlinkLoop)=>{rejected=true;break},_=>panic!("nofollow accepted final symlink")}}
         assert!(rejected);assert!(session.metadata(root).is_ok());
     }
     // Nofollow applies to the final component; traversal through a symlink to
     // a directory still resolves normally, including relative openat.
     for relative in [false,true] {
-        if relative {session.open_relative_options(root,"directory-alias/nested",false,false).unwrap();}
-        else {session.open_path_options("/directory-alias/nested",false,false).unwrap();}
+        if relative {session.open_relative_options(root,"directory-alias/nested",aluminos_ext4::OpenKind::Regular,false).unwrap();}
+        else {session.open_path_options("/directory-alias/nested",aluminos_ext4::OpenKind::Regular,false).unwrap();}
         let SessionEvent::Opened(file)=session_event(&mut session)else{panic!("intermediate symlink")};
         assert!(session.len(file).unwrap()>0);session.close(file).unwrap();
     }
-    session.open_path_options("/file-alias",false,true).unwrap();let SessionEvent::Opened(file)=session_event(&mut session)else{panic!("follow")};session.close(file).unwrap();
-    session.open_path_options("/directory-alias",true,false).unwrap();let mut rejected=false;
+    session.open_path_options("/file-alias",aluminos_ext4::OpenKind::Regular,true).unwrap();let SessionEvent::Opened(file)=session_event(&mut session)else{panic!("follow")};session.close(file).unwrap();
+    session.open_path_options("/directory-alias",aluminos_ext4::OpenKind::Directory,false).unwrap();let mut rejected=false;
     for _ in 0..10000 {match session.poll(){Ok(None)=>{},Err(Error::SymlinkLoop)=>{rejected=true;break},_=>panic!("nofollow directory symlink")}}assert!(rejected);
     assert_eq!(state.borrow().writes,writes,"resolution must not mutate disk");
     session.close(root).unwrap();session.close(original).unwrap();assert!(session.release().is_ok());
+}
+
+#[test]
+fn mounted_root_opens_regular_or_directory_without_a_separate_stat(){
+    use aluminos_ext4::{ReadMount,OpenKind,FileKind,SessionEvent};
+    fn event(session:&mut aluminos_ext4::ReadSession<Disk>)->SessionEvent {
+        for _ in 0..10000{if let Some(event)=session.poll().unwrap(){return event}}panic!("mounted operation timeout")
+    }
+    let (disk,state)=setup();let disk=clean_disk(disk);let writes=state.borrow().writes;
+    let mut mount=ReadMount::start(disk).unwrap();let mut session=None;
+    for _ in 0..10000 {if let Some(done)=mount.poll().unwrap(){session=Some(done);break}}
+    let mut session=session.expect("mount root");
+    session.open_path_options("/",OpenKind::Any,false).unwrap();
+    let SessionEvent::Opened(root)=event(&mut session)else{panic!("root")};assert_eq!(session.metadata(root).unwrap().inode,2);
+    for (path,relative,kind) in [("/lost+found",false,FileKind::Directory),("lost+found/nested",true,FileKind::Regular),(".",true,FileKind::Directory),("lost+found/..",true,FileKind::Directory)] {
+        if relative{session.open_relative_options(root,path,OpenKind::Any,true).unwrap();}else{session.open_path_options(path,OpenKind::Any,true).unwrap();}
+        let SessionEvent::Opened(file)=event(&mut session)else{panic!("generic open")};assert_eq!(session.kind(file).unwrap(),kind);
+        if kind==FileKind::Directory {assert_eq!(session.read_at(file,0,8),Err(Error::Unsupported));}
+        else {session.read_at(file,0,8).unwrap();assert!(matches!(event(&mut session),SessionEvent::Read(bytes) if bytes.len()==8));}
+        session.close(file).unwrap();
+    }
+    // Explicit type requirements remain enforced and do not poison the mount.
+    assert_eq!(session.open_path_options("/",OpenKind::Regular,true),Err(Error::Unsupported));
+    for (path,kind) in [("/lost+found",OpenKind::Regular),("/extent-probe",OpenKind::Directory)] {
+        session.open_path_options(path,kind,true).unwrap();let mut rejected=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("wrong kind accepted")}}assert!(rejected);
+    }
+    session.close(root).unwrap();assert!(session.release().is_ok());assert_eq!(state.borrow().writes,writes);
 }
