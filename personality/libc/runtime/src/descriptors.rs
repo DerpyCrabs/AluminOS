@@ -130,7 +130,8 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
     pub fn duplicate(&mut self, old: i32, minimum: i32, cloexec: bool) -> Result<i32> {
         self.descriptor(old)?;
         let fd = self.next_fd(minimum)?;
-        self.dup2(old, fd, cloexec)?;
+        // next_fd selects a vacant target; duplication closes nothing.
+        self.dup2(old, fd, cloexec, |_|{})?;
         Ok(fd)
     }
     pub fn set_cloexec(&mut self, fd: i32, value: bool) -> Result<()> {
@@ -229,15 +230,18 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         });
         Ok(result)
     }
-    pub(crate) fn retire(&mut self)->Result<()> {
+    pub(crate) fn retire(&mut self,mut closed:impl FnMut(&F))->Result<()> {
         if self.reserved.iter().any(|reserved|*reserved){return Err(Error::Busy)}
-        for i in 0..N{if self.fds[i].is_some(){self.close(i32::try_from(i).map_err(|_|Error::Overflow)?)?;}}
+        for i in 0..N{if self.fds[i].is_some(){self.close(i32::try_from(i).map_err(|_|Error::Overflow)?,&mut closed)?;}}
         Ok(())
     }
-    pub fn close(&mut self, fd: i32) -> Result<()> {
+    pub fn close(&mut self, fd: i32, closed:impl FnOnce(&F)) -> Result<()> {
         let index = Self::index(fd)?;
         let descriptor = self.fds[index].take().ok_or(Error::BadHandle)?;
         if let Some(description) = &mut self.descriptions[descriptor.description] {
+            // Descriptor retirement and native file destruction are distinct:
+            // aliases and active pins must not postpone POSIX lock release.
+            closed(&description.file);
             description.references -= 1;
             if description.references == 0 {
                 self.descriptions[descriptor.description] = None;
@@ -245,7 +249,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         }
         Ok(())
     }
-    pub fn dup2(&mut self, old: i32, new: i32, close_on_exec: bool) -> Result<()> {
+    pub fn dup2(&mut self, old: i32, new: i32, close_on_exec: bool, closed:impl FnOnce(&F)) -> Result<()> {
         let source = self.descriptor(old)?;
         let target = Self::index(new)?;
         if self.reserved[target] { return Err(Error::Busy) }
@@ -263,7 +267,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
             .checked_add(1)
             .ok_or(Error::Overflow)?;
         if self.fds[target].is_some() {
-            self.close(new)?;
+            self.close(new,closed)?;
         }
         // Closing an alias may have reduced the same description's refcount.
         let _ = references;

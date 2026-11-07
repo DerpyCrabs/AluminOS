@@ -262,7 +262,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
     pub unsafe fn retire_files(&self)->Result<()> {
         self.state(|s|{
             if s.lifecycle.state()!=crate::lifecycle::State::Finished{return Err(Error::Busy)}
-            s.fds.retire()?;s.cwd=None;Ok(())
+            s.fds.retire(|file|self.backend.descriptor_closed(file))?;s.cwd=None;Ok(())
         })
     }
     /// Close native filesystem capabilities at the final libc Exit boundary.
@@ -275,7 +275,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
     /// calling task must immediately terminate and no application or finalizer
     /// may ever reenter this runtime after success (including skipped fini).
     pub unsafe fn retire_files_on_exit(&self)->Result<()> {
-        self.state(|s|{s.fds.retire()?;s.cwd=None;Ok(())})
+        self.state(|s|{s.fds.retire(|file|self.backend.descriptor_closed(file))?;s.cwd=None;Ok(())})
     }
     pub(crate) fn check(&self) {
         if !self.admission.is_idle(self.cpu()) { self.backend.fatal(); }

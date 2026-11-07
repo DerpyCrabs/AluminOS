@@ -65,7 +65,7 @@ fn dup_shares_cursor_and_last_close_owns_file() {
     let b = Backend::new();
     let mut d = Descriptors::<File, 4>::default();
     let a = d.open(&b, b"/file", options(), false, true).unwrap();
-    d.dup2(a, 3, false).unwrap();
+    d.dup2(a, 3, false, |_|{}).unwrap();
     assert!(!d.close_on_exec(3).unwrap());
     let mut out = [0; 2];
     assert_eq!(d.read(&b, a, &mut out), Ok(2));
@@ -73,11 +73,11 @@ fn dup_shares_cursor_and_last_close_owns_file() {
     assert_eq!(d.read(&b, 3, &mut out), Ok(2));
     assert_eq!(&out, b"cd");
     assert_eq!(d.cursor(a), Ok(4));
-    d.close(a).unwrap();
+    d.close(a, |_|{}).unwrap();
     assert_eq!(b.files.get(), 0);
-    d.close(3).unwrap();
+    d.close(3, |_|{}).unwrap();
     assert_eq!(b.files.get(), 1);
-    assert_eq!(d.close(3), Err(Error::BadHandle));
+    assert_eq!(d.close(3, |_|{}), Err(Error::BadHandle));
 }
 #[test]
 fn dup_replacement_and_alias_replacement() {
@@ -85,15 +85,15 @@ fn dup_replacement_and_alias_replacement() {
     let mut d = Descriptors::<File, 4>::default();
     let a = d.open(&b, b"a", options(), false, false).unwrap();
     let target = d.open(&b, b"b", options(), false, false).unwrap();
-    assert_eq!(d.dup2(-1, target, false), Err(Error::BadHandle));
+    assert_eq!(d.dup2(-1, target, false, |_|{}), Err(Error::BadHandle));
     assert_eq!(b.files.get(), 0);
-    d.dup2(a, target, true).unwrap();
+    d.dup2(a, target, true, |_|{}).unwrap();
     assert_eq!(b.files.get(), 1);
     assert!(d.close_on_exec(target).unwrap());
-    d.dup2(a, target, false).unwrap();
+    d.dup2(a, target, false, |_|{}).unwrap();
     assert_eq!(b.files.get(), 1);
-    assert_eq!(d.dup2(a, a, true), Err(Error::Invalid));
-    d.dup2(a, a, false).unwrap();
+    assert_eq!(d.dup2(a, a, true, |_|{}), Err(Error::Invalid));
+    d.dup2(a, a, false, |_|{}).unwrap();
     drop(d);
     assert_eq!(b.files.get(), 2);
 }
@@ -261,9 +261,9 @@ fn symlink_metadata_and_directory_records_preserve_the_link_kind() {
 fn pread_pin_survives_close_and_descriptor_reuse_without_moving_cursor() {
     let backend=Backend::new();let mut table=Descriptors::<File,4>::default();
     let original=table.open(&backend,b"original",options(),false,false).unwrap();
-    table.dup2(original,3,false).unwrap();
+    table.dup2(original,3,false, |_|{}).unwrap();
     let pinned=table.prepare_pread(original,2,2).unwrap();
-    table.close(original).unwrap();table.close(3).unwrap();
+    table.close(original, |_|{}).unwrap();table.close(3, |_|{}).unwrap();
     assert_eq!(backend.files.get(),0);
     let replacement=table.open(&backend,b"/dir",options(),false,false).unwrap();
     assert_eq!(replacement,original);
@@ -271,7 +271,7 @@ fn pread_pin_survives_close_and_descriptor_reuse_without_moving_cursor() {
     let mut bytes=[0;2];assert_eq!(pinned.read(&backend,&mut bytes),Ok(2));assert_eq!(&bytes,b"cd");
     assert_eq!(table.cursor(replacement),Ok(0));
     drop(pinned);assert_eq!(backend.files.get(),1);
-    table.close(replacement).unwrap();assert_eq!(backend.files.get(),2);
+    table.close(replacement, |_|{}).unwrap();assert_eq!(backend.files.get(),2);
 }
 #[test]
 fn pread_pin_rejects_invalid_access_and_preserves_shared_cursor() {
@@ -291,7 +291,7 @@ fn pread_pin_rejects_invalid_access_and_preserves_shared_cursor() {
 fn pinned_directory_identity_survives_replacement() {
     let backend=Backend::new();let mut table=Descriptors::<File,2>::default();
     let directory=table.open(&backend,b"/dir",options(),false,false).unwrap();
-    let pinned=table.pin(directory).unwrap();table.close(directory).unwrap();
+    let pinned=table.pin(directory).unwrap();table.close(directory, |_|{}).unwrap();
     let regular=table.open(&backend,b"file",options(),false,false).unwrap();assert_eq!(regular,directory);
     assert_eq!(backend.metadata(&pinned).unwrap().kind,FileKind::Directory);
     assert_eq!(table.metadata(&backend,regular).unwrap().kind,FileKind::Regular);
@@ -304,7 +304,7 @@ fn pinned_io_serializes_aliases_across_close_and_reuse() {
     let backend = Backend::new();
     let mut table = Descriptors::<File, 4>::default();
     let fd = table.open(&backend, b"file", options(), false, false).unwrap();
-    table.dup2(fd, 3, false).unwrap();
+    table.dup2(fd, 3, false, |_|{}).unwrap();
     let first = table.prepare_io(fd).unwrap();
     let second = table.prepare_io(3).unwrap();
     let pair = Arc::new((Mutex::new(()), Condvar::new()));
@@ -327,7 +327,7 @@ fn pinned_io_serializes_aliases_across_close_and_reuse() {
         assert!(b.waits.get() > 0); out
     });
     park_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-    table.close(fd).unwrap(); table.close(3).unwrap();
+    table.close(fd, |_|{}).unwrap(); table.close(3, |_|{}).unwrap();
     let replacement = table.open(&backend, b"replacement", options(), false, false).unwrap();
     assert_eq!(replacement, fd); assert_eq!(backend.files.get(), 0);
     release_tx.send(()).unwrap();
@@ -338,7 +338,7 @@ fn pinned_io_serializes_aliases_across_close_and_reuse() {
 fn pinned_io_errors_release_cursor_and_append_updates_alias() {
     let backend = Backend::new(); let mut table = Descriptors::<File, 4>::default();
     let fd = table.open(&backend, b"file", options(), true, false).unwrap();
-    table.dup2(fd, 3, false).unwrap();
+    table.dup2(fd, 3, false, |_|{}).unwrap();
     let io = table.prepare_io(fd).unwrap();
     backend.fail.set(true); let mut out = [0xee; 2];
     assert_eq!(io.read(&backend, &mut out), Err(Error::Io)); assert_eq!(out, [0xee; 2]);
@@ -370,7 +370,7 @@ fn persisted_stat_reports_sparse_allocation_and_real_ownership() {
 fn pwrite_retains_owner_ignores_append_and_preserves_shared_cursor() {
     let backend=Backend::new();let mut table=Descriptors::<File,4>::default();
     let file=table.open(&backend,b"file",options(),false,false).unwrap();
-    table.dup2(file,3,false).unwrap();
+    table.dup2(file,3,false, |_|{}).unwrap();
     let mut ordinary=[0;3];assert_eq!(table.read(&backend,file,&mut ordinary),Ok(3));
     table.set_flags(file,2|0o2000).unwrap();
     let pinned=table.prepare_pwrite(file,1,2).unwrap();
@@ -379,7 +379,7 @@ fn pwrite_retains_owner_ignores_append_and_preserves_shared_cursor() {
     assert!(matches!(table.prepare_pwrite(file,-1,2),Err(Error::Invalid)));
     assert!(matches!(table.prepare_pwrite(file,i64::MAX,1),Err(Error::Overflow)));
     assert_eq!(pinned.write(&backend,b"X"),Err(Error::Invalid));
-    table.close(file).unwrap();table.close(3).unwrap();assert_eq!(backend.files.get(),0);
+    table.close(file, |_|{}).unwrap();table.close(3, |_|{}).unwrap();assert_eq!(backend.files.get(),0);
     let replacement=table.open(&backend,b"/dir",options(),false,false).unwrap();assert_eq!(replacement,file);
     assert_eq!(pinned.write(&backend,b"YZ"),Ok(2));assert_eq!(table.cursor(replacement),Ok(0));
     assert_eq!(table.prepare_pwrite(replacement,0,1).unwrap().write(&backend,b"X"),Err(Error::NotSeekable));
@@ -405,4 +405,15 @@ fn stat_distinguishes_admitted_volumes_with_equal_inode_numbers(){
     assert_eq!(policy.convert(Metadata{storage:8,..disk}).err(),Some(Error::Unsupported));
     let endpoint=policy.convert(Metadata{kind:FileKind::Null,..image}).unwrap();
     assert_eq!((endpoint.device,endpoint.mode),(0,0o020444));
+}
+
+#[test]
+fn active_file_pin_does_not_delay_descriptor_close_notification(){
+    let b=Backend::new();let mut d=Descriptors::<File,4>::default();
+    let fd=d.open(&b,b"/file",options(),false,false).unwrap();
+    let pin=d.pin(fd).unwrap();let mut closes=0;
+    d.close(fd,|_|closes+=1).unwrap();
+    assert_eq!(closes,1);assert_eq!(b.files.get(),0);
+    assert_eq!(d.close(fd,|_|closes+=1),Err(Error::BadHandle));
+    assert_eq!(closes,1);drop(pin);assert_eq!(b.files.get(),1);
 }

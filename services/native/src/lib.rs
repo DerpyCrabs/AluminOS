@@ -352,6 +352,12 @@ pub unsafe trait NativeServices {
     /// May schedule: callers pin the file and hold no table lock or IRQ mask.
     /// Providers without a durable sync operation must retain Unsupported.
     fn sync_file(&self, _file: &Self::OwnedFile, _data_only: bool) -> Result<()> { Err(Error::Unsupported) }
+    /// One POSIX descriptor is closing, even if aliases or in-flight pins keep
+    /// the owned file alive. Release this component's inode-scoped advisory
+    /// locks here. Called under the adapter table lock/IRQ mask: no I/O,
+    /// scheduling, allocation, failure or callback into the adapter is allowed.
+    /// Providers without lock support have nothing to release.
+    fn descriptor_closed(&self, _file:&Self::OwnedFile) {}
     fn metadata(&self, file: &Self::OwnedFile) -> Result<Metadata>;
     fn path_metadata(&self, path: &[u8], follow_links: bool) -> Result<Metadata>;
     /// Resolve relative to this owned directory, without synthesizing a path.

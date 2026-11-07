@@ -99,7 +99,7 @@ fn qualify_paths<'c,'h:'c>(backend:&Probe<'c,'h>,fds:&mut aluminos_libc_native_r
             let mut bytes=[0;10];if io.read(backend,&mut bytes)?!=10||&bytes!=b"descriptor"{return Err(n::Error::Io)}
             Ok(())
         })();
-        {let _mask=backend.mask();drop(io);fds.close(6)?;}result?;
+        {let _mask=backend.mask();drop(io);fds.close(6,|file|backend.descriptor_closed(file))?;}result?;
         let reopened=backend.open(b"/native/libc-created",n::OpenOptions{access:n::Access::Read,exclusive:false,..options})?;
         {let _mask=backend.mask();fds.adopt(6,reopened,n::Access::Read)?;}
         let io={let _mask=backend.mask();fds.prepare_io(6)?};
@@ -112,7 +112,7 @@ fn qualify_paths<'c,'h:'c>(backend:&Probe<'c,'h>,fds:&mut aluminos_libc_native_r
             if io.read(backend,&mut bytes)?!=10||&bytes!=b"descriptor"{return Err(n::Error::Io)}
             Ok(())
         })();
-        {let _mask=backend.mask();drop(io);fds.close(6)?;}result?;
+        {let _mask=backend.mask();drop(io);fds.close(6,|file|backend.descriptor_closed(file))?;}result?;
         if backend.remove(b"/native/libc-created",false)!=Err(n::Error::Missing){return Err(n::Error::Io)}
         if !matches!(backend.relative_open(&parent,b"libc-created",n::OpenOptions{create:false,..options}),Err(n::Error::Missing)){return Err(n::Error::Io)}
         Ok(())
@@ -213,7 +213,7 @@ pub fn qualify<'c,'h:'c>(host:&'h BootstrapHost,mount:Mount<'c,'h>,now:n::Timest
         })();
         {let _mask=backend.mask();drop(file);}result?;
         // A pinned description remains usable after every descriptor closes.
-        {let _mask=backend.mask();fds.close(3)?;fds.close(5)?;}
+        {let _mask=backend.mask();fds.close(3,|file|backend.descriptor_closed(file))?;fds.close(5,|file|backend.descriptor_closed(file))?;}
         if io.seek(&backend,0,SeekFrom::Start)?!=0{return Err(n::Error::Io)}
         let mut bytes=[0;2];if io.read(&backend,&mut bytes)?!=2||bytes!=first{return Err(n::Error::Io)}
         Ok(())

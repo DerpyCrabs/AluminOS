@@ -112,13 +112,13 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
     }
     pub fn close(&self, fd: i32) -> i32 {
         self.check();
-        code(self.state(|s| s.fds.close(fd)))
+        code(self.state(|s| s.fds.close(fd,|file|self.backend.descriptor_closed(file))))
     }
     pub fn dup2(&self, fd: i32, flags: i32, newfd: i32) -> i32 {
         self.check();
         code(
             abi::dup_flags(flags)
-                .and_then(|cloexec| self.state(|s| s.fds.dup2(fd, newfd, cloexec))),
+                .and_then(|cloexec| self.state(|s| s.fds.dup2(fd, newfd, cloexec,|file|self.backend.descriptor_closed(file)))),
         )
     }
     pub unsafe fn read(&self, fd: i32, buffer: *mut c_void, count: usize, out: *mut isize) -> i32 {

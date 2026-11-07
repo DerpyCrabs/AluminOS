@@ -90,6 +90,7 @@ pub struct Backend {
     pub messages: RefCell<Vec<Vec<u8>>>,
     pub pages: Rc<Cell<usize>>,
     pub files: std::sync::Arc<DropCount>,
+    pub descriptor_closes: std::sync::atomic::AtomicUsize,
     pub io_hook: RefCell<Option<Box<dyn Fn()>>>,
     pub park_pair: Option<std::sync::Arc<(std::sync::Mutex<()>, std::sync::Condvar)>>,
     pub park_entered: Option<std::sync::mpsc::SyncSender<()>>,
@@ -129,6 +130,7 @@ impl Backend {
             messages: RefCell::new(Vec::new()),
             pages: Rc::new(Cell::new(0)),
             files: std::sync::Arc::new(DropCount(std::sync::atomic::AtomicUsize::new(0))),
+            descriptor_closes: std::sync::atomic::AtomicUsize::new(0),
             io_hook: RefCell::new(None), park_pair: None, park_entered: None,
             opens: Cell::new(0),
             data: RefCell::new(b"abcdef".to_vec()),
@@ -332,6 +334,7 @@ unsafe impl NativeServices for Backend {
         self.sync_calls.borrow_mut().push((file.path.clone(), data_only));
         self.sync_result.get()
     }
+    fn descriptor_closed(&self,_file:&File){self.descriptor_closes.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
     fn metadata(&self, file: &File) -> Result<Metadata> {
         assert_eq!(self.depth.get(),0);
         let mut m = self.path_metadata(&file.path, true)?;

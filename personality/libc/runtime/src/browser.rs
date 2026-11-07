@@ -227,7 +227,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             let path = unsafe { string(path, PATH_MAX) }?;
             let fd = self.open_file(-100, path, abi::O_DIRECTORY | abi::O_CLOEXEC, 0)?;
             if let Err(e) = self.file_io(fd, |file| file.prepare_directory(self.backend)) {
-                self.state(|s| s.fds.close(fd)).ok();
+                self.state(|s| s.fds.close(fd,|file|self.backend.descriptor_closed(file))).ok();
                 return Err(e);
             }
             unsafe { out.write(fd) };

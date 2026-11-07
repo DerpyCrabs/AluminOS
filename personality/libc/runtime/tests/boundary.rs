@@ -754,3 +754,28 @@ fn fatal_and_unwind_never_cross_c() {
         }
     }
 }
+
+#[test]
+fn descriptor_close_notifications_cover_alias_replacement_and_exit() {
+    unsafe {
+        let b=Box::leak(Box::new(Backend::new()));
+        let r=Runtime::<_,8,8,8>::new(b,config(),[None,None,None]).unwrap();
+        let mut fd=-1;
+        assert_eq!(r.open(c"/file".as_ptr(),0,0,&mut fd),0);
+        assert_eq!(r.dup2(fd,0,6),0);
+        assert_eq!(b.descriptor_closes.load(Ordering::Relaxed),0);
+        assert_eq!(r.dup2(fd,0,6),0); // Replacing an alias still closes a descriptor.
+        assert_eq!(b.descriptor_closes.load(Ordering::Relaxed),1);
+        assert_eq!(r.dup2(fd,0,fd),0); // The identical descriptor is a no-op.
+        assert_eq!(r.close(-1),9);
+        assert_eq!(b.descriptor_closes.load(Ordering::Relaxed),1);
+        assert_eq!(r.close(fd),0);
+        assert_eq!(b.descriptor_closes.load(Ordering::Relaxed),2);
+        assert_eq!(b.files.get(),0); // Alias still retains the open description.
+        r.retire_files_on_exit().unwrap();
+        assert_eq!(b.descriptor_closes.load(Ordering::Relaxed),3);
+        assert_eq!(b.files.get(),1);
+        r.retire_files_on_exit().unwrap();
+        assert_eq!(b.descriptor_closes.load(Ordering::Relaxed),3);
+    }
+}
