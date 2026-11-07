@@ -1,0 +1,58 @@
+//! Disposable C-program mount in the program's existing scheduler.
+#![forbid(unsafe_code)]
+use alloc::boxed::Box;
+use core::cell::Cell;
+use aluminos_acpi::host::Host;
+use aluminos_scheduler::{Exit,RunResult,Task,Thread};
+use aluminos_block::BlockDevice;
+use crate::{acpi_host::BootstrapHost,frame_owner::Frames,personality_backend::NativeScheduler,thread_runtime::{PageStack,ProbeTls}};
+type Device=aluminos_virtio::block::Driver<crate::virtio_device::Backend>;
+type Owner=aluminos_ext4::owner::Owner<Device>;
+pub fn mount(device:Device,host:&BootstrapHost)->Result<Owner,&'static str>{
+    if device.geometry().read_only||device.geometry().sectors!=128*1024*1024/512{return Err("C program disk geometry")}
+    let mut mount=aluminos_ext4::ReadMount::start(device).map_err(|_|"C program mount start")?;
+    let deadline=host.now_ns().saturating_add(5_000_000_000);
+    loop{
+        if let Some(session)=mount.poll().map_err(|_|"C program mount")?{
+            return aluminos_ext4::owner::Owner::new(session.into_writable().map_err(|_|"C program writable mount")?).map_err(|_|"C program owner")
+        }
+        if host.now_ns()>=deadline{return Err("C program mount timeout")}
+    }
+}
+pub struct Running {
+    pub service:&'static crate::ext4_service::Service<'static,Device>,
+    stop:&'static Cell<bool>,
+    task:aluminos_scheduler::JoinHandle,
+}
+impl Running{
+    /// Called under the bootstrap mask; only allocates and queues a task.
+    pub fn start(owner:Owner,host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler)->Result<Self,&'static str>{
+        let service=Box::leak(Box::new(crate::ext4_service::Service::new(host,scheduler.scheduler_id(),owner).map_err(|_|"C program service")?));
+        let service:&'static crate::ext4_service::Service<'static,Device>=service;
+        let stop:&'static Cell<bool>=Box::leak(Box::new(Cell::new(false)));
+        let stack=Box::new(PageStack::allocate(frames,64).map_err(|_|"C program owner stack")?);
+        let tls=Box::new(ProbeTls::allocate(frames,1).map_err(|_|"C program owner TLS")?);
+        let task=scheduler.spawn(stack,tls,Task::new(move|thread|{
+            Exit(if service.run(thread,||stop.get()).is_ok(){0}else{1})
+        })).map_err(|_|"C program service task")?;
+        Ok(Self{service,stop,task})
+    }
+    pub fn stop(mut self,host:&BootstrapHost,scheduler:&NativeScheduler)->Result<(),&'static str>{
+        self.stop.set(true);self.service.channel().notify_owner(scheduler);
+        let deadline=host.now_ns().saturating_add(5_000_000_000);
+        loop{
+            let state=scheduler.run(64).map_err(|_|"C program owner dispatch")?;
+            if let Some(exit)=scheduler.try_join(&mut self.task).map_err(|_|"C program owner join")?{
+                if exit!=Exit(0){return Err("C program owner exit")}
+                break
+            }
+            if host.now_ns()>=deadline||matches!(state,RunResult::Idle{next_deadline:None}){return Err("C program owner retirement")}
+            host.dispatch().map_err(|_|"C program owner events")?;
+        }
+        let _mask=crate::ext4_channel::Mask::new(host);
+        let owner=self.service.take_owner().map_err(|_|"C program sealed owner")?;
+        let session=owner.into_session().map_err(|_|"C program final session")?;
+        let device=session.release().map_err(|_|"C program dirty final mount")?;
+        drop(device);Ok(())
+    }
+}

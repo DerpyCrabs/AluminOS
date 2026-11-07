@@ -18,14 +18,17 @@ def validate(manifest, expected):
     if len(expected) != 64 or sha(manifest) != expected:
         raise ValueError('current engine manifest digest mismatch')
     data = json.loads(manifest.read_text())
-    if data.get('schema') != 1 or data.get('kind') != 'aluminos-current-js-x86_64':
+    if data.get('schema') != 1 or data.get('kind') not in ('aluminos-current-js-x86_64', 'aluminos-native-x86_64'):
         raise ValueError('unsupported current engine manifest')
     records = data['inputs']
     if not 2 <= len(records) <= 128:
         raise ValueError('current engine input count')
     names = [r['name'] for r in records]
     entry = data.get('entry', 'probe')
-    if entry not in ('browser', 'probe'):
+    if data['kind'] == 'aluminos-native-x86_64':
+        if entry != 'ext4' or 'resources' in data or names != ['libAluminOSFilesystemProgram.a', 'libc++.a', 'libc++abi.a', 'libc.a', 'allocator-bridge.o']:
+            raise ValueError('invalid native filesystem program closure')
+    elif entry not in ('browser', 'probe'):
         raise ValueError('unsupported current engine entry')
     if entry == 'browser' and ('resources' not in data or 'libAluminOSCurrentBrowserEntry.a' not in names):
         raise ValueError('browser entry requires its archive and resources')

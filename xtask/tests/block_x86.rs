@@ -53,3 +53,30 @@ fn x86_handoff_authenticates_its_own_firmware_source() {
     std::fs::write(&path,b"changed firmware reset").unwrap();
     assert!(xtask::block::authenticate_sources_for_arch(&shadow,Arch::X86_64).is_err());
 }
+
+#[test]
+fn x86_block_c_program_requires_both_launch_contracts() {
+    let case=ImageCase::CxxExt4;
+    let args=qemu_args_for_case(Arch::X86_64,Path::new("/own/fat"),Path::new("/own/code"),Path::new("/own/vars"),case);
+    launch::validate_network_for_case(Arch::X86_64,case,&args).unwrap();
+    let contract=std::str::from_utf8(launch::network_contract_for_case(Arch::X86_64,case)).unwrap();
+    assert!(contract.contains("block-handoff=virtio-pci-cfg-ebs-reset-v1"));
+    assert!(contract.contains("block-mode=read-write"));
+    assert!(!case.block_read_only());
+    assert!(case.is_block()&&case.uses_network()&&case.uses_display());
+    for changed in ["readonly=on", "cache=unsafe", "file=/other.raw"] {
+        let mut bad=args.clone();
+        let i=bad.iter().position(|v|v.starts_with("if=none,id=native_block,")).unwrap();
+        bad[i]=match changed {
+            "readonly=on"=>bad[i].replace("readonly=off",changed),
+            "cache=unsafe"=>bad[i].replace("cache=directsync",changed),
+            _=>bad[i].replace("file=/own/block-test.raw",changed),
+        };
+        assert!(launch::validate_network_for_case(Arch::X86_64,case,&bad).is_err());
+    }
+    let mut missing=args.clone();let i=missing.iter().position(|v|v==xtask::block::DEVICE).unwrap();missing.drain(i-1..=i);
+    assert!(launch::validate_network_for_case(Arch::X86_64,case,&missing).is_err());
+    let mut doubled=args.clone();doubled.extend(["-device".into(),xtask::block::DEVICE.into()]);
+    assert!(launch::validate_network_for_case(Arch::X86_64,case,&doubled).is_err());
+    assert!(launch::validate_network_for_case(Arch::Aarch64,case,&args).is_err());
+}

@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use crate::{
     abi,
     activation::{PATH_MAX, Runtime},
-    boundary::{absolute, code, output, string, valid},
+    boundary::{absolute, code, input, output, string, valid},
     native::*,
 };
 use core::ffi::{c_char, c_void};
@@ -240,6 +240,19 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             let result = pinned.read(self.backend, bytes);
             // Last close may have happened during I/O. Release the pinned
             // native owner with allocator/IRQ exclusion, outside the table.
+            { let _mask = self.backend.mask(); drop(pinned); }
+            let n = result?;
+            unsafe { out.write(n as isize) };
+            Ok(())
+        })())
+    }
+    pub unsafe fn pwrite(&self, fd: i32, buffer: *const c_void, count: usize, offset: i64, out: *mut isize) -> i32 {
+        self.check();
+        code((|| {
+            valid(out, 1)?;
+            let bytes = unsafe { input(buffer, count) }?;
+            let pinned = self.state(|s| s.fds.prepare_pwrite(fd, offset, bytes.len()))?;
+            let result = pinned.write(self.backend, bytes);
             { let _mask = self.backend.mask(); drop(pinned); }
             let n = result?;
             unsafe { out.write(n as isize) };

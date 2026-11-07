@@ -235,7 +235,10 @@ pub unsafe fn run(
     prepared: arch::cxx_image::Prepared, config: &boot_https::Config,
     console: board::Console, psci: aluminos_acpi::Psci,
     #[cfg(feature="test-mesa-nvidia")] gpu:crate::nvidia_probe::RetainedDisplay,
+    #[cfg(feature="test-cxx-ext4")] disk:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
 ) -> ! {
+    #[cfg(feature="test-cxx-ext4")]
+    let disk_owner=crate::ext4_program::mount(disk,host).unwrap_or_else(|_|fatal());
     let setup = Mask::new(host);
     let s = Box::leak(Box::new(Services { host, clock: require(board::network::Clock::new(require(config.unix_seconds(0)),host.now_ns()).ok_or(native::Error::TimedOut)), psci,
         console: UnsafeCell::new(console), console_busy: AtomicBool::new(false) }));
@@ -255,6 +258,10 @@ pub unsafe fn run(
     // SAFETY: extracting the Box moves no Scheduler allocation. It is leaked
     // immediately and cannot subsequently move or be freed.
     let scheduler: &'static NativeScheduler = Box::leak(unsafe { Pin::into_inner_unchecked(scheduler) });
+    #[cfg(feature="test-cxx-ext4")]
+    let disk_running=crate::ext4_program::Running::start(disk_owner,host,frames,scheduler).unwrap_or_else(|_|fatal());
+    #[cfg(feature="test-cxx-ext4")]
+    let disk_channel=disk_running.service.channel();
     let identity = require(scheduler.prepare_thread());
     let tid = require(i32::try_from(identity.id().get()));
     // Match full current-browser startup: the larger owned libc ledger has a
@@ -300,6 +307,8 @@ pub unsafe fn run(
                     if cfg!(aluminos_current_resources) { 8 * 1024 * 1024 } else { 1024 * 1024 },
                 Hooks { is_current_context: context_ok, entropy, wall, output, diagnostic: output, fatal },
             ) });
+            #[cfg(feature="test-cxx-ext4")]
+            require(backend.install_ext4(crate::ext4_native::Mount::new(disk_channel,scheduler,1,1000,1000,permissions)));
             #[cfg(aluminos_current_resources)]
             {
                 // The authenticated freezer's bytes are owned by the kernel image.
@@ -325,7 +334,7 @@ pub unsafe fn run(
                 startup: Startup { argc: 1, argv: argv.as_mut_ptr(), envc: 0, envp: envp.as_mut_ptr() },
                 cwd: b"/", fini, allocator: Allocator {
                     allocate: aluminos_personality_path_allocate, free: aluminos_personality_path_free },
-                stat: StatPolicy { storage: 0, device: 1, principal: Principal { uid: 0, gid: 0 },
+                stat: StatPolicy { storage: if cfg!(feature="test-cxx-ext4"){1}else{0}, device: 1, principal: Principal { uid: if cfg!(feature="test-cxx-ext4"){1000}else{0}, gid: if cfg!(feature="test-cxx-ext4"){1000}else{0} },
                     block_size: 4096, read_mode: 0o400, write_mode: 0o200, execute_mode: 0o100, diagnostic_device: 2 },
             }, streams) })));
             require(RUNTIME.install(runtime));
@@ -369,7 +378,7 @@ pub unsafe fn run(
         loop {
             let result=require(scheduler.run(64));
             if let Some(exit)=require(scheduler.try_join(&mut handle)) {
-                if exit!=Exit(0) {fatal();} break;
+                if exit!=Exit(0) {with_console(|c|{writeln!(c,"AluminOS: CXX returned error={}",exit.0).ok();});fatal();} break;
             }
             if host.now_ns()>=deadline {fatal();}
             require(host.dispatch());
@@ -378,6 +387,11 @@ pub unsafe fn run(
                 if matches!(require(scheduler.idle_readiness()),aluminos_scheduler::IdleReadiness::Quiescent {..}) {host.stall_us(50);}
             }
         }
+    }
+    #[cfg(feature="test-cxx-ext4")]
+    {
+        if let Err(error)=disk_running.stop(host,scheduler){with_console(|c|{writeln!(c,"AluminOS: EXT4 C program stop error={error}").ok();});fatal();}
+        with_console(|c|{writeln!(c,"AluminOS: EXT4 C program owner=stopped mount=clean").ok();});
     }
     if unsafe { context::thread_pointer() } != original_tp || unsafe { context::Controls::read() } != original_fp { fatal(); }
     // SAFETY: joined, no foreign frame or task can access the TCB/name. Backing

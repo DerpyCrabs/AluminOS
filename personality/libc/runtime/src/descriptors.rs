@@ -169,6 +169,13 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
     pub fn pread<B: NativeServices<OwnedFile = F>>(&self, b: &B, fd: i32, offset: i64, out: &mut [u8]) -> Result<usize> {
         self.prepare_pread(fd, offset, out.len())?.read(b, out)
     }
+    pub fn prepare_pwrite(&self, fd: i32, offset: i64, length: usize) -> Result<PinnedWrite<F>> {
+        if offset < 0 || length > isize::MAX as usize { return Err(Error::Invalid) }
+        if (offset as u64).checked_add(length as u64).is_none_or(|end| end > i64::MAX as u64) { return Err(Error::Overflow) }
+        let description = self.description(fd)?;
+        if !description.access.writable() { return Err(Error::BadHandle) }
+        Ok(PinnedWrite { file: Arc::clone(&description.file), offset: offset as u64, length })
+    }
     fn index(fd: i32) -> Result<usize> {
         let index = usize::try_from(fd).map_err(|_| Error::BadHandle)?;
         if index >= N {
@@ -317,6 +324,20 @@ impl<F> PinnedRead<F> {
         let count = backend.read_at(&self.file, self.offset, out)?;
         if count > out.len() { return Err(Error::Io) }
         Ok(count)
+    }
+}
+
+/// Positional writes retain the owner but never acquire or modify its cursor.
+/// O_APPEND affects ordinary write only; pwrite uses the supplied offset.
+/// Destroy the pin under the backend resource mask after the operation.
+pub struct PinnedWrite<F> { file: Arc<F>, offset: u64, length: usize }
+impl<F> PinnedWrite<F> {
+    pub fn write<B: NativeServices<OwnedFile = F>>(&self, backend: &B, input: &[u8]) -> Result<usize> {
+        if input.len() != self.length { return Err(Error::Invalid) }
+        if backend.metadata(&self.file)?.kind != FileKind::Regular { return Err(Error::NotSeekable) }
+        let result = backend.write(&self.file, WritePosition::At(self.offset), input)?;
+        if result.bytes > input.len() || self.offset.checked_add(result.bytes as u64) != Some(result.next) { return Err(Error::Io) }
+        Ok(result.bytes)
     }
 }
 

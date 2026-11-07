@@ -49,6 +49,7 @@ int aluminos_libc_v1_OpenDir(const char *path, int *handle);
 int aluminos_libc_v1_ReadEntries(int handle, void *buffer, size_t max_size, size_t *bytes_read);
 int aluminos_libc_v1_Read(int fd, void *buf, size_t count, ssize_t *bytes_read);
 int aluminos_libc_v1_Write(int fd, const void *buf, size_t count, ssize_t *bytes_written);
+int aluminos_libc_v1_Pwrite(int fd, const void *buf, size_t n, off_t off, ssize_t *bytes_written);
 int aluminos_libc_v1_Pread(int fd, void *buf, size_t n, off_t off, ssize_t *bytes_read);
 int aluminos_libc_v1_Seek(int fd, off_t offset, int whence, off_t *new_offset);
 int aluminos_libc_v1_Close(int fd);

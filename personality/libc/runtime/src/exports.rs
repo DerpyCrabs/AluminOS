@@ -259,6 +259,11 @@ macro_rules! export_runtime {
         }
         #[unsafe(no_mangle)]
         #[allow(unused_unsafe)]
+        pub unsafe extern "C" fn aluminos_libc_v1_Pwrite(fd: i32, buffer: *const core::ffi::c_void, count: usize, offset: i64, out: *mut isize) -> i32 {
+            unsafe { $slot.get().pwrite(fd, buffer, count, offset, out) }
+        }
+        #[unsafe(no_mangle)]
+        #[allow(unused_unsafe)]
         pub unsafe extern "C" fn aluminos_libc_v1_Access(
             path: *const core::ffi::c_char,
             mode: i32,

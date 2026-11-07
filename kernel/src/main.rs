@@ -30,6 +30,8 @@ mod ext4_libc;
 mod ext4_abi;
 #[cfg(feature="native-ext4")]
 mod ext4_channel;
+#[cfg(feature="test-cxx-ext4")]
+mod ext4_program;
 #[cfg(feature="native-ext4")]
 mod ext4_native;
 #[cfg(feature="test-block-fault")]
@@ -942,7 +944,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 }
             }
         }
-        #[cfg(feature="test-block")]
+        #[cfg(all(feature="test-block",not(feature="test-cxx-ext4")))]
         {
             #[cfg(not(any(feature="test-ext4-read",feature="test-ext4-replay")))]
             let result=block_guest::run(namespace.block.take().expect("modern test block"),frames,&mut console);
@@ -1035,7 +1037,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 // HTTPS, outside Host callbacks/catch scopes and all masks.
                 cxx_guest::run(host, frames, cxx_image,
                     launch.as_ref().expect("launch proof").https(), console, summary.psci,
-                    #[cfg(feature="test-mesa-nvidia")] namespace.nvidia_display.take().expect("Mesa GPU owner"));
+                    #[cfg(feature="test-mesa-nvidia")] namespace.nvidia_display.take().expect("Mesa GPU owner"),
+                    #[cfg(feature="test-cxx-ext4")] namespace.block.take().expect("C program ext4 disk"));
             }
             #[cfg(all(feature="test-gpu",not(feature="test-browser")))]
             {

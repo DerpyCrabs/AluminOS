@@ -61,6 +61,7 @@ fn main() {
         format!("const SELECTED_MEMORY_CASE: memory_probe::Case = memory_probe::Case::{variant};\nconst SELECTED_MEMORY_CASES: &[memory_probe::Case] = &[SELECTED_MEMORY_CASE];\n")
     }) };
     let target = env::var("TARGET").unwrap();
+    assert!(env::var_os("CARGO_FEATURE_TEST_CXX_EXT4").is_none() || env::var_os("CARGO_FEATURE_TEST_MESA").is_none(), "filesystem program cannot be replaced by Mesa entry");
     if env::var_os("CARGO_FEATURE_NATIVE_PRIMARY_IDLE").is_some() {
         assert!(target=="aarch64-unknown-none" && env::var_os("CARGO_FEATURE_TEST_SMP").is_none(),
             "primary idle requires the sole ARM CPU and retained bootstrap Runtime");
@@ -116,7 +117,7 @@ fn main() {
             let entry=inputs.join("current-engine-entry.txt");
             println!("cargo:rerun-if-changed={}",entry.display());
             let entry=fs::read_to_string(entry).expect("current entry kind");
-            assert_eq!(entry,if browser {"browser\n"} else {"probe\n"},"current entry/image mismatch");
+            assert_eq!(entry,if browser {"browser\n"} else if env::var_os("CARGO_FEATURE_TEST_CXX_EXT4").is_some() {"ext4\n"} else {"probe\n"},"current entry/image mismatch");
             if browser {
                 let presentation=inputs.join("current-engine-presentation.txt");
                 println!("cargo:rerun-if-changed={}",presentation.display());

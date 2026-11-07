@@ -14,6 +14,7 @@ pub struct TestDisk {
     initial: Vec<u8>,
     readonly: bool,
     namespace: bool,
+    program:bool,
     replay: Option<usize>,
     finalization: Option<(usize,Vec<u8>,Vec<u8>)>,
     finish: bool,
@@ -54,9 +55,18 @@ impl TestDisk {
         file.sync_all().map_err(|e|e.to_string())?;
         let mut initial=Vec::new();file.read_to_end(&mut initial).map_err(|e|e.to_string())?;
         let m=file.metadata().map_err(|e|e.to_string())?;
-        Ok(Self{path,file,initial,readonly:true,namespace:false,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino()})
+        Ok(Self{path,file,initial,readonly:true,namespace:false,program:false,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino()})
     }
 
+    pub fn create_ext4_program(directory:&Path)->Result<Self,String>{
+        let mut disk=Self::create_ext4(directory)?;disk.readonly=false;disk.program=true;
+        let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/program_oracle.py");
+        let output=Command::new("python3").arg(script).arg("--prepare").arg(&disk.path).output().map_err(|e|e.to_string())?;
+        fs::write(disk.path.with_file_name("program-prepare.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
+        if !output.status.success(){return Err("C program image preparation failed".into())}
+        disk.file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;disk.initial.clear();disk.file.read_to_end(&mut disk.initial).map_err(|e|e.to_string())?;
+        fs::write(disk.path.with_file_name("program-before.raw"),&disk.initial).map_err(|e|e.to_string())?;Ok(disk)
+    }
     pub fn create_ext4_namespace(directory:&Path)->Result<Self,String>{
         let mut disk=Self::create_ext4(directory)?;disk.readonly=false;disk.namespace=true;
         let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/namespace_oracle.py");
@@ -116,7 +126,7 @@ impl TestDisk {
             file,
             initial,
             readonly,
-            namespace:false,
+            namespace:false,program:false,
             replay: None,
             finalization:None,finish:false,overwrite:Vec::new(),
             device: m.dev(),
@@ -134,6 +144,13 @@ impl TestDisk {
             || m.len() != self.initial.len() as u64
         {
             return Err("test disk identity/size changed".into());
+        }
+        if self.program{
+            let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/program_oracle.py");
+            let output=Command::new("python3").arg(script).arg(self.path.with_file_name("program-before.raw")).arg(&self.path).output().map_err(|e|e.to_string())?;
+            fs::write(self.path.with_file_name("program-oracle.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
+            if !output.status.success(){return Err("C program filesystem oracle failed".into())}
+            return Ok("C program namespace/content/allocation counts verified; e2fsck clean\n".into())
         }
         if self.namespace{
             let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/namespace_oracle.py");

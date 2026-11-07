@@ -354,3 +354,27 @@ fn persisted_stat_reports_sparse_allocation_and_real_ownership() {
     m.stored.as_mut().unwrap().mode=0x8000;
     assert!(matches!(policy.convert(m),Err(Error::Io)));
 }
+
+#[test]
+fn pwrite_retains_owner_ignores_append_and_preserves_shared_cursor() {
+    let backend=Backend::new();let mut table=Descriptors::<File,4>::default();
+    let file=table.open(&backend,b"file",options(),false,false).unwrap();
+    table.dup2(file,3,false).unwrap();
+    let mut ordinary=[0;3];assert_eq!(table.read(&backend,file,&mut ordinary),Ok(3));
+    table.set_flags(file,2|0o2000).unwrap();
+    let pinned=table.prepare_pwrite(file,1,2).unwrap();
+    assert_eq!(pinned.write(&backend,b"XY"),Ok(2));
+    assert_eq!(&*backend.data.borrow(),b"aXYdef");assert_eq!(table.cursor(3),Ok(3));
+    assert!(matches!(table.prepare_pwrite(file,-1,2),Err(Error::Invalid)));
+    assert!(matches!(table.prepare_pwrite(file,i64::MAX,1),Err(Error::Overflow)));
+    assert_eq!(pinned.write(&backend,b"X"),Err(Error::Invalid));
+    table.close(file).unwrap();table.close(3).unwrap();assert_eq!(backend.files.get(),0);
+    let replacement=table.open(&backend,b"/dir",options(),false,false).unwrap();assert_eq!(replacement,file);
+    assert_eq!(pinned.write(&backend,b"YZ"),Ok(2));assert_eq!(table.cursor(replacement),Ok(0));
+    assert_eq!(table.prepare_pwrite(replacement,0,1).unwrap().write(&backend,b"X"),Err(Error::NotSeekable));
+    backend.fail.set(true);assert_eq!(pinned.write(&backend,b"QQ"),Err(Error::ReadOnly));
+    backend.fail.set(false);drop(pinned);assert_eq!(backend.files.get(),1);
+    let mut read=options();read.access=Access::Read;
+    let readonly=table.open(&backend,b"file",read,false,false).unwrap();
+    assert!(matches!(table.prepare_pwrite(readonly,0,1),Err(Error::BadHandle)));
+}

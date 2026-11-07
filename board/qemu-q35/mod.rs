@@ -54,7 +54,7 @@ pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("network-launch-contract.txt")
 #[cfg(all(feature="test-browser-google",not(feature="test-smp"),not(feature="test-browser-gpu")))]
 #[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("google-launch-contract.txt");
-#[cfg(all(feature="test-cxx",not(feature="test-browser"),not(feature="test-mesa")))]
+#[cfg(all(feature="test-cxx",not(feature="test-browser"),not(feature="test-mesa"),not(feature="test-cxx-ext4")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("cxx-launch-contract.txt");
 #[cfg(feature = "test-network")]
 pub mod network;
@@ -78,7 +78,7 @@ pub(crate) const SMP_RUNTIME_TEST_BUDGET_NS:u64=1_800_000_000_000;
 #[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("smp-network-launch-contract.txt");
 
-#[cfg(all(feature="test-block",not(feature="test-block-ro"),not(feature="test-ext4-replay")))]
+#[cfg(all(feature="test-block",not(feature="test-block-ro"),not(feature="test-ext4-replay"),not(feature="test-cxx-ext4")))]
 #[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-launch-contract.txt");
 
@@ -131,3 +131,6 @@ pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("ext4-read-launch-contract.txt");
 
 #[cfg(feature="test-ext4-replay")]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("ext4-replay-launch-contract.txt");
+
+#[cfg(feature="test-cxx-ext4")]
+pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("cxx-ext4-launch-contract.txt");

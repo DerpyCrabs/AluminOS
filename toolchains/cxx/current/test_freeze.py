@@ -23,6 +23,24 @@ class ClosureTests(unittest.TestCase):
         self.manifest.write_text(json.dumps(dict(schema=1,kind='aluminos-current-js-x86_64',inputs=self.records)))
         return m.sha(self.manifest)
 
+    def test_native_filesystem_closure_excludes_browser_resources_and_entries(self):
+        records = []
+        for name in ('libAluminOSFilesystemProgram.a', 'libc++.a', 'libc++abi.a', 'libc.a', 'allocator-bridge.o'):
+            path = self.root/name; path.write_bytes(name.encode())
+            records.append(dict(name=name, source=str(path), sha256=m.sha(path)))
+        data = dict(schema=1, kind='aluminos-native-x86_64', entry='ext4', inputs=records)
+        def validate():
+            self.manifest.write_text(json.dumps(data))
+            return m.validate(self.manifest, m.sha(self.manifest))
+        self.assertEqual(validate()['entry'], 'ext4')
+        for entry in ('probe', 'browser'):
+            data['entry'] = entry
+            with self.assertRaises(ValueError): validate()
+        data['entry'] = 'ext4'; data['resources'] = {}
+        with self.assertRaises(ValueError): validate()
+        del data['resources']; data['inputs'] = records[1:]
+        with self.assertRaises(ValueError): validate()
+
     def test_authenticated_inputs(self):
         self.assertEqual(m.validate(self.manifest, self.write())['inputs'], self.records)
 

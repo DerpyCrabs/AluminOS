@@ -197,6 +197,22 @@ pub fn validate_network(arch: Arch, args: &[String]) -> Result<(), &'static str>
 /// Validate an explicitly selected network image and its exact memory budget.
 /// Public SMP desktop and large ARM browser profiles use separate 8GiB contracts.
 pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
+    if case==ImageCase::CxxExt4{
+        if arch!=Arch::X86_64{return Err("ext4 C program requires x86")}
+        let mut base=Vec::new();let mut disks=0;let mut devices=0;let mut i=0;
+        while i<args.len(){
+            if args[i]=="-no-reboot"{base.push(args[i].clone());i+=1;continue}
+            let value=args.get(i+1).ok_or("missing argument")?;
+            if args[i]=="-device"&&value==crate::block::DEVICE{devices+=1;}
+            else if args[i]=="-drive"&&value.starts_with("if=none,id=native_block,"){
+                let path=value.strip_prefix("if=none,id=native_block,format=raw,cache=directsync,aio=threads,readonly=off,file=").ok_or("invalid ext4 disk options")?;
+                if !path.starts_with('/')||!path.ends_with("/block-test.raw")||path.contains([',','\n']){return Err("invalid ext4 disk path")}disks+=1;
+            }else{base.extend_from_slice(&args[i..i+2]);}i+=2;
+        }
+        if disks!=1||devices!=1{return Err("exactly one owned ext4 disk required")}
+        return validate_network_framebuffer(arch,ImageCase::Cxx,&base)
+    }
+
     if case.uses_browser_audio() {
         let base=audio_baseline(args)?;let base=gpu_framebuffer_baseline(arch,&base)?;
         return validate_network_framebuffer(arch,case,&base);
@@ -209,7 +225,7 @@ pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -
 }
 fn validate_network_framebuffer(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if !case.uses_network() { return Err("non-network image case"); }
-    let memory = if arch == Arch::X86_64 && case == ImageCase::Cxx { "1024M" }
+    let memory = if arch == Arch::X86_64 && matches!(case,ImageCase::Cxx|ImageCase::CxxExt4) { "1024M" }
     else if case==ImageCase::BrowserAudio {audio_browser_memory()?} else if case.uses_large_browser_profile() {
         if arch != Arch::Aarch64 && !matches!(case,ImageCase::BrowserGoogle|ImageCase::BrowserGpu|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia) { return Err("unsupported large browser profile on x86"); }
         "8192M"
@@ -280,7 +296,8 @@ pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
     if arch == Arch::X86_64 && case == ImageCase::BrowserGoogle {
         return include_bytes!("../../board/qemu-q35/google-launch-contract.txt");
     }
-    if arch == Arch::X86_64 && case == ImageCase::Cxx {
+    if case==ImageCase::CxxExt4{assert_eq!(arch,Arch::X86_64);return include_bytes!("../../board/qemu-q35/cxx-ext4-launch-contract.txt");}
+    if arch == Arch::X86_64 && matches!(case,ImageCase::Cxx|ImageCase::CxxExt4) {
         return include_bytes!("../../board/qemu-q35/cxx-launch-contract.txt");
     }
     if matches!(case,ImageCase::BrowserNvidia|ImageCase::MesaNvidia) {assert_eq!(arch,Arch::X86_64);return include_bytes!("../../board/qemu-q35/browser-nvidia-launch-contract.txt");}

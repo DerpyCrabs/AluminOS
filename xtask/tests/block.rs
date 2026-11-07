@@ -326,3 +326,17 @@ fn namespace_profile_requires_all_native_operations(){
     block::classify_ext4_namespace(good).unwrap();
     for bad in [good.replace("move=verified ",""),good.replace("reopen=verified","reopen=submitted"),format!("{good}{good}")]{assert!(block::classify_ext4_namespace(&bad).is_err());}
 }
+
+#[test]
+fn c_program_oracle_rejects_unexpected_namespace_and_content() {
+    let directory=directory();
+    let mut disk=TestDisk::create_ext4_program(&directory).unwrap();
+    disk.verify().unwrap();
+    let result=std::process::Command::new("debugfs").args(["-w","-R","mkdir /native/leaked"])
+        .arg(disk.path()).output().unwrap();assert!(result.status.success());
+    assert!(disk.verify().is_err());
+    std::fs::copy(directory.join("program-before.raw"),disk.path()).unwrap();
+    let result=std::process::Command::new("debugfs").args(["-w","-R","set_inode_field /extent-probe size 1"])
+        .arg(disk.path()).output().unwrap();assert!(result.status.success());
+    assert!(disk.verify().is_err());
+}

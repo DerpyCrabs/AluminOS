@@ -58,12 +58,12 @@ if [[ -n "$runner_override" ]]; then
     if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == mind ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$image_case" == smp-runtime && "$action" == run ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$image_case" == cxx && "$action" == run ]]; then :
+    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$image_case" == cxx || "$image_case" == cxx-ext4 ) && "$action" == run ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$image_case" == browser || "$image_case" == browser-google ) && "$action" == run && -n ${ALUMINOS_CURRENT_ENGINE:-} ]]; then :
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
-case "$image_case" in ""|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|ext4-namespace|ext4-read|ext4-replay|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+case "$image_case" in ""|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|cxx-ext4|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|ext4-namespace|ext4-read|ext4-replay|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
 if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) && ( "$target" != x86_64 || ( "$action" != build && "$action" != run && "$action" != host-test ) ) ]]; then
     echo 'nvidia requires explicit x86_64 build, run or host-test' >&2; exit 2
 fi
@@ -113,7 +113,7 @@ fi
 if [[ ( "$image_case" == smp || "$image_case" == smp-topology || "$image_case" == smp-runtime || "$image_case" == smp-deadlines || "$image_case" == smp-memory || "$image_case" == smp-scheduler || "$image_case" == smp-personality || "$image_case" == smp-host || "$image_case" == smp-foreign || "$image_case" == smp-http-stress || "$image_case" == smp-browser-owner || "$image_case" == smp-browser-shared || "$image_case" == browser-google-smp-single || "$image_case" == browser-google-smp || "$image_case" == browser-speedometer-smp || "$image_case" == browser-speedometer-smp-single ) && "$target" != aarch64 && !( "$target" == x86_64 && ( "$image_case" == smp || "$image_case" == smp-memory || "$image_case" == smp-scheduler || "$image_case" == smp-runtime ) ) ]]; then
     echo 'SMP requires one supported explicit architecture/profile' >&2; exit 2
 fi
-if [[ "$image_case" == cxx && "$target" != x86_64 ]]; then
+if [[ ( "$image_case" == cxx || "$image_case" == cxx-ext4 ) && "$target" != x86_64 ]]; then
     echo "$image_case requires explicit --target x86_64" >&2; exit 2
 fi
 if [[ "$action" == run && ( "$target" == all || -z "$image_case" ) ]]; then
@@ -189,7 +189,7 @@ if [[ "$2" == vfio || "$2" == vfio-setup ]]; then
 fi
 cargo_command=(cargo +nightly-2026-10-26)
 export RUST_BACKTRACE=1
-if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) && !( "$2" == run && "${5:-}" == smp-runtime && "$(hostname)" == spark-a862 ) && !( "$2" == run && "${5:-}" == cxx && "$(hostname)" == spark-a862 ) && !( "$2" == run && ( "${5:-}" == browser || "${5:-}" == browser-google ) && "$(hostname)" == spark-a862 && -n ${ALUMINOS_CURRENT_ENGINE:-} ) ]]; then
+if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) && !( "$2" == run && "${5:-}" == smp-runtime && "$(hostname)" == spark-a862 ) && !( "$2" == run && ( "${5:-}" == cxx || "${5:-}" == cxx-ext4 ) && "$(hostname)" == spark-a862 ) && !( "$2" == run && ( "${5:-}" == browser || "${5:-}" == browser-google ) && "$(hostname)" == spark-a862 && -n ${ALUMINOS_CURRENT_ENGINE:-} ) ]]; then
     [[ "$(uname -m)" == x86_64 && "$(hostname)" == lunarempire ]] || { echo 'x86 execution requires mind' >&2; exit 2; }
     export CARGO_HOME="$HOME/Projects/AluminOS-mind/target/cargo-home"
     unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH
