@@ -242,3 +242,12 @@ fn directory_creation_obeys_parent_capability_and_is_atomic_on_failure() {
     assert_eq!(s.create_directory("/denied", permissions().into(), now(5)), Err(Error::Denied));
     assert!(s.fs.metadata("/denied").is_err());
 }
+
+#[test]
+fn disk_private_mapping_rejects_shared_even_for_readonly_inode(){
+    let mut m=metadata(2,FileKind::Regular,permissions(),now(1));m.length=4100;m.permissions.write=false;
+    assert_eq!(disk_view_plan(m,4096,4,MappingAccess::ReadWrite,FileView::Private,7168),Ok((1,4)));
+    assert_eq!(disk_view_plan(m,0,4,MappingAccess::ReadOnly,FileView::Immutable,7168),Err(Error::Unsupported));
+    m.kind=FileKind::Directory;
+    assert_eq!(disk_view_plan(m,0,4,MappingAccess::ReadOnly,FileView::Private,7168),Err(Error::Unsupported));
+}

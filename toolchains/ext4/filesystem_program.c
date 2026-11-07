@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -107,7 +108,27 @@ static int filesystem_program(const char *path)
     CHECK(pread(published, bytes, sizeof(bytes), 4096) == sizeof(bytes));
     for (unsigned i = 0; i < sizeof(bytes); ++i) CHECK(bytes[i] == 0);
     CHECK(pread(published, bytes, sizeof(bytes), 8192) == 4 && memcmp(bytes, "tail", 4) == 0);
+    // Populate private pages from the persistent inode, including sparse data
+    // and the zero-filled last page. Writes to the view must not write back.
+    unsigned char *view=mmap(NULL,12288,PROT_READ|PROT_WRITE,MAP_PRIVATE,published,0);
+    CHECK(view!=MAP_FAILED && memcmp(view,"new-index",9)==0);
+    for(unsigned i=9;i<8192;++i) CHECK(view[i]==0);
+    CHECK(memcmp(view+8192,"tail",4)==0);
+    for(unsigned i=8196;i<12288;++i) CHECK(view[i]==0);
+    view[0]='X';view[8192]='Y';
+    CHECK(pread(published,bytes,9,0)==9 && memcmp(bytes,"new-index",9)==0);
+    CHECK(pread(published,bytes,4,8192)==4 && memcmp(bytes,"tail",4)==0);
+    CHECK(mprotect(view,12288,PROT_READ)==0);
+    CHECK(munmap(view,12288)==0);
+    unsigned char *tail=mmap(NULL,4096,PROT_READ,MAP_PRIVATE,published,8192);
+    CHECK(tail!=MAP_FAILED && memcmp(tail,"tail",4)==0);
+    CHECK(munmap(tail,4096)==0);
+#ifndef ALUMINOS_HOST_REFERENCE
+    CHECK(mmap(NULL,4096,PROT_READ,MAP_SHARED,published,0)==MAP_FAILED);
+#endif
     CHECK(ftruncate(next, 9) == 0 && fsync(next) == 0);
+    unsigned char *retained=mmap(NULL,4096,PROT_READ,MAP_PRIVATE,published,0);
+    CHECK(retained!=MAP_FAILED && memcmp(retained,"new-index",9)==0);
     CHECK(unlinkat(dir, "index", 0) == 0);
     errno = 0;
     CHECK(openat(dir, "index", O_RDONLY) == -1 && errno == ENOENT);
@@ -116,6 +137,9 @@ static int filesystem_program(const char *path)
     CHECK(fchmod(published, 0600) == 0);
     CHECK(fstat(next, &nullstat) == 0 && (nullstat.st_mode & 0777) == 0600);
     CHECK(close(published) == 0 && close(next) == 0 && close(old) == 0);
+    CHECK(memcmp(retained,"new-index",9)==0);
+    for(unsigned i=9;i<4096;++i) CHECK(retained[i]==0);
+    CHECK(munmap(retained,4096)==0);
     CHECK(fsync(dir) == 0 && close(dir) == 0);
     CHECK(rmdir(path) == 0);
     return 0;

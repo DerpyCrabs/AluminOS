@@ -30,6 +30,13 @@ fn file_view_plan(m:Metadata,offset:u64,length:usize,access:MappingAccess,view:F
     // mmap exposes whole pages; the final partial file page is zero padded.
     Ok((bytes/4096,remaining.min(bytes as u64) as usize))
 }
+// Disk permissions alone cannot establish lifetime immutability. Private views
+// own a populated copy; shared views need a coherent pager before admission.
+#[cfg(any(test,feature="native-ext4"))]
+fn disk_view_plan(m:Metadata,offset:u64,length:usize,access:MappingAccess,view:FileView,max_pages:u64)->Result<(usize,usize)>{
+    if view!=FileView::Private || m.kind!=FileKind::Regular{return Err(Error::Unsupported)}
+    file_view_plan(m,offset,length,access,view,max_pages)
+}
 fn populate_view(bytes:&mut[u8],copy:usize,offset:u64,mut read:impl FnMut(u64,&mut[u8])->Result<usize>)->Result<()>{
     if copy>bytes.len(){return Err(Error::Invalid);}
     bytes.fill(0);let mut done=0;
@@ -783,8 +790,23 @@ mod production {
             {let _=(file,offset,length,access,view);Err(Error::Unsupported)}
             #[cfg(feature="test-cxx")]
             {
-                self.vm_admitted()?;let _mask=IrqMask::new(self.host);self.validate(file)?;
+                self.vm_admitted()?;self.validate(file)?;
                 if !file.access.readable(){return Err(Error::Denied);}
+                #[cfg(feature="native-ext4")]
+                if let Some(disk)=self.disk_file(file)? {
+                    let (count,copy)=disk_view_plan(disk.metadata()?,offset,length,access,view,arch::memory::owned::MAX_PAGES)?;
+                    let mut pages={
+                        let _mask=IrqMask::new(self.host);
+                        self.frames.allocate_view(count as u64).map_err(|_|Error::Exhausted)?
+                    };
+                    // The owner can park this task. Neither IRQ masking nor a
+                    // filesystem/allocator lock may survive the disk read.
+                    let result=populate_view(pages.as_bytes_mut(),copy,offset,|at,out|disk.read_at(at,out));
+                    let _mask=IrqMask::new(self.host);
+                    if let Err(error)=result{drop(pages);return Err(error)}
+                    return self.publish_view(pages,access)
+                }
+                let _mask=IrqMask::new(self.host);
                 let index=match file.resource{Resource::File(i)=>i,_=>return Err(Error::Unsupported)};
                 let now=self.time()?;
                 // Private store has no removal/replacement/chmod interface.
