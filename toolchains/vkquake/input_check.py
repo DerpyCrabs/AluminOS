@@ -25,7 +25,12 @@ def exercise(qmp,read_serial,directory):
     def tap(name):
         key(name,True);key(name,False);time.sleep(.05)
     def command(text):
-        for ch in text:tap('spc' if ch==' ' else ch)
+        for ch in text:
+            if ch=='_':
+                key('shift',True)
+                try:tap('minus')
+                finally:key('shift',False)
+            else:tap('spc' if ch==' ' else ch)
         tap('ret')
     def sample():
         before=len(poses(read_serial()));command('viewpos');deadline=time.monotonic()+10
@@ -52,4 +57,17 @@ def exercise(qmp,read_serial,directory):
         time.sleep(.2);tap('grave_accent');samples.append(sample())
     report=validate(samples)
     (directory/'gameplay-input.json').write_text(json.dumps(report,indent=2))
+    command('bind f12 screenshot');command('scr_conspeed 100000')
+    tap('grave_accent');time.sleep(.2);tap('f12')
+    deadline=time.monotonic()+10
+    while time.monotonic()<deadline:
+        names=re.findall(r'Wrote (vkQuake[^\r\n/]*\.png)',read_serial())
+        if names:
+            name=names[-1]
+            if not re.fullmatch(r'[A-Za-z0-9_.-]+\.png',name):raise ValueError('unsafe screenshot filename')
+            (directory/'game-screenshot.json').write_text(json.dumps(dict(filename=name,physical_image_verified=False)))
+            break
+        time.sleep(.05)
+    else:raise RuntimeError('game did not acknowledge screenshot')
+    tap('grave_accent')
     return report

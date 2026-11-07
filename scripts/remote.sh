@@ -288,7 +288,7 @@ REMOTE
     while IFS= read -r invocation; do
         [[ "$invocation" =~ ^run-[0-9]+-[0-9]+$ ]] || continue
         mkdir -p "$evidence/logs/$invocation"
-        rsync -a --exclude=VARS.fd --exclude=CODE.fd --exclude=build/ --exclude=source --exclude=browser-inputs/ --exclude=cxx-inputs/ --exclude=desktop-media-inputs/ --exclude=browser-kernel.elf --exclude=cxx-kernel.elf --exclude=network-firmware.fd --exclude=audio-platform.o --exclude='qemu-system-*' --exclude=qemu-roms/ "$runner:$remote/target/xtask/logs/$invocation/" "$evidence/logs/$invocation/" || status=1
+        rsync -a --exclude=linux-root.raw --exclude=VARS.fd --exclude=CODE.fd --exclude=build/ --exclude=source --exclude=browser-inputs/ --exclude=cxx-inputs/ --exclude=desktop-media-inputs/ --exclude=browser-kernel.elf --exclude=cxx-kernel.elf --exclude=network-firmware.fd --exclude=audio-platform.o --exclude='qemu-system-*' --exclude=qemu-roms/ "$runner:$remote/target/xtask/logs/$invocation/" "$evidence/logs/$invocation/" || status=1
     done < <(sed -n "s|^Invocation: $remote/target/xtask/logs/||p" "$evidence/session.log")
     python3 "$root/xtask/report.py" "$evidence" --runner "$runner" --remote "$remote" --exit-code "$status" || status=1
     echo "Evidence: $evidence (build tree: $remote)"

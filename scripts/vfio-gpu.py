@@ -11,6 +11,7 @@ import subprocess
 import time
 import hashlib
 import secrets
+import tempfile
 import re
 import sys
 
@@ -1333,6 +1334,9 @@ class GameVolume(BrowserVolume):
             if hashlib.sha256(payload.stdout).hexdigest()!=digest:
                 raise RuntimeError('game modified immutable asset: '+name)
         (directory/'game-volume-verified.json').write_text(json.dumps({'paks':manifest['paks'],'filesystem_consistent':True},indent=2))
+        sys.path.insert(0,str(self.root/'toolchains/vkquake'))
+        from screenshot import extract
+        extract(extracted,'/native/quake-user/id1',directory)
 
 
 def base_arguments(directory,qmp_path):
@@ -1684,7 +1688,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 next_status = time.monotonic()
                 while proc.poll() is None and time.monotonic() < deadline:
                     game_serial=(directory/'serial.log').read_text(errors='replace')
-                    if game and not game_quit and re.search(r'frames.*seconds.*fps',game_serial,re.I):
+                    if game and not game_quit and 'timedemo-timing-end' in game_serial:
                         sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
                         from input_check import exercise
                         exercise(qmp,lambda:(directory/'serial.log').read_text(errors='replace'),directory)
@@ -1843,6 +1847,20 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
             outcome['gameplay_input_verified']=(directory/'gameplay-input.json').is_file()
             sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
             from timing import parse
+            if root_volume is not None and (directory/'game-screenshot.json').is_file():
+                try:
+                    if not (directory/'game.png').is_file():
+                        # The original boot disk remains the reproducible evidence.
+                        # Do not retain and transfer a second complete root copy.
+                        with tempfile.TemporaryDirectory(prefix='screenshot-',dir=directory) as temporary:
+                            extracted=Path(temporary)/'root.raw'
+                            run('python3',str(root_volume.root/'toolchains/boot/extract.py'),str(root_volume.boot_path),str(root_volume.manifest),str(extracted))
+                            from screenshot import extract
+                            extract(extracted,'/native/quake-user/id1',directory)
+                    outcome['game_screenshot']=json.loads((directory/'game-screenshot.json').read_text())
+                except Exception as error:
+                    outcome['game_screenshot_error']=str(error)
+                    outcome['success']=False
             try:
                 timings=parse((directory/'serial.log').read_text(errors='replace'))
                 if timings is not None:

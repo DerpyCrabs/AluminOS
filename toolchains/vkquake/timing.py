@@ -26,3 +26,14 @@ def parse(serial):
                 frame_ms=dict(min=ordered[0]*1000,median=statistics.median(ordered)*1000,
                               p95=ordered[math.ceil(count*.95)-1]*1000,p99=ordered[math.ceil(count*.99)-1]*1000,max=ordered[-1]*1000),
                 intervals_seconds=intervals)
+
+
+def present_mode(serial, vsync):
+    # Later map changes may recreate the swapchain. Only the mode in effect
+    # before the measured interval belongs to this result.
+    modes=re.findall(r'Using (FIFO|MAILBOX|IMMEDIATE) present mode',
+                     serial.split('timedemo-timing frames=',1)[0])
+    if not modes:raise ValueError('missing actual Vulkan present mode')
+    if vsync==0 and modes[-1]!='IMMEDIATE':
+        raise ValueError('uncapped comparison requires actual IMMEDIATE presentation')
+    return modes[-1]

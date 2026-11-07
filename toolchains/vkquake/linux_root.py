@@ -35,7 +35,7 @@ def prepare(work, invocation):
     environment = dict(os.environ, LD_LIBRARY_PATH=str(prefix/'lib'))
     with tempfile.TemporaryDirectory(prefix='root-',dir=output) as temporary:
         root = Path(temporary)
-        for name in ('usr/bin','usr/lib','etc','proc','sys','dev','run','tmp','var/lib/quake','opt/quake/id1'):
+        for name in ('usr/bin','usr/lib','etc','proc','sys','dev','run','tmp','var/lib/quake','var/log','var/lib/xkb','opt/quake/id1'):
             (root/name).mkdir(parents=True,exist_ok=True)
         for name,target in (('bin','usr/bin'),('sbin','usr/bin'),('lib','usr/lib'),('lib64','usr/lib'),('usr/lib64','lib'),('usr/sbin','bin')):
             (root/name).symlink_to(target)
@@ -58,15 +58,28 @@ def prepare(work, invocation):
             for line in process.stdout.splitlines():
                 match=re.search(r'(?:=>\s+)?(/\S+)\s+\(',line)
                 if match:copy(Path(match[1]))
-        for name in ('bash','mount','modprobe','udevadm','sleep','sync','cat','mkdir','uname','env','dmesg','stdbuf'):
+        for name in ('bash','mount','modprobe','udevadm','sleep','sync','cat','mkdir','uname','env','dmesg','stdbuf','xkbcomp','xdpyinfo','xrandr'):
             binary(Path(shutil.which(name) or '/missing') )
         (root/'usr/bin/sh').symlink_to('bash')
+        binary(Path('/usr/lib/Xorg'))
         binary(Path('/usr/lib/systemd/systemd-udevd'))
         binary(Path('/usr/lib/coreutils/libstdbuf.so'))
         for source in Path('/usr/lib').glob('libnss_files.so*'):binary(source)
         for stem in ('libudev.so','libdrm.so','libgbm.so','libasound.so','libvulkan.so','libxkbcommon.so'):
             for source in Path('/usr/lib').glob(stem+'*'):binary(source)
         for source in Path('/usr/lib/alsa-lib').glob('*.so'):binary(source)
+        # Xorg has no compositor; Present/DRI3 supports the game's requested
+        # immediate mode. Its runtime is captured independently of pinned NVK.
+        for source in Path('/usr/lib/xorg/modules').rglob('*.so'):binary(source)
+        for stem in ('libEGL.so','libEGL_mesa.so','libGLdispatch.so','libGLX.so','libGLX_mesa.so','libGL.so','libgallium-',
+                     'libX11.so','libXext.so','libXcursor.so','libXi.so','libXfixes.so','libXrandr.so','libXss.so'):
+            for source in Path('/usr/lib').glob(stem+'*'):binary(source)
+        binary(Path('/usr/lib/dri/nouveau_dri.so'))
+        for source in Path('/usr/lib/gbm').glob('*.so*'):binary(source)
+        for tree in ('/usr/share/X11/xkb','/usr/share/glvnd/egl_vendor.d','/usr/share/libinput'):
+            for source in Path(tree).rglob('*'):
+                if source.is_file():copy(source)
+        copy(Path('/usr/share/X11/xorg.conf.d/40-libinput.conf'))
         for source in (prefix/'lib').glob('*.so*'):binary(source)
         binary(Path(build['executable']))
         for source in (prefix/'share/vulkan/icd.d').glob('*.json'):copy(source)
@@ -113,7 +126,7 @@ modprobe virtio_input
 modprobe evdev
 udevadm trigger --action=add
 udevadm settle
-export SDL_VIDEODRIVER=kmsdrm SDL_AUDIODRIVER=alsa XDG_RUNTIME_DIR=/run/sdl
+export SDL_VIDEODRIVER=x11 SDL_AUDIODRIVER=alsa XDG_RUNTIME_DIR=/run/sdl
 export SDL_AUDIO_ALSA_DEFAULT_PLAYBACK_DEVICE=plughw:0,3
 for device in /sys/class/drm/card[0-9]*; do
     case "$device" in *-*) continue;; esac
@@ -122,6 +135,46 @@ for device in /sys/class/drm/card[0-9]*; do
     fi
 done
 '''+f'export LD_LIBRARY_PATH={prefix}/lib\nexport VK_DRIVER_FILES={icds[0]}\n'+'''
+export DISPLAY=:0
+cat > /etc/xorg.conf <<EOF
+Section "Device"
+    Identifier "A2000"
+    Driver "modesetting"
+    Option "kmsdev" "/dev/dri/card${SDL_KMSDRM_DEVICE_INDEX}"
+    Option "AccelMethod" "glamor"
+    Option "TearFree" "false"
+EndSection
+Section "ServerFlags"
+    Option "AutoAddGPU" "false"
+EndSection
+EOF
+/usr/lib/Xorg :0 -noreset -nolisten tcp -ac -config /etc/xorg.conf -logfile /var/log/Xorg.0.log &
+xserver=$!
+ready=0
+for attempt in {1..100}; do
+    if xdpyinfo >/dev/null 2>&1; then ready=1; break; fi
+    if ! kill -0 "$xserver" 2>/dev/null; then break; fi
+    sleep .1
+done
+if [ "$ready" != 1 ]; then
+    cat /var/log/Xorg.0.log
+    echo 'Linux vkQuake comparison: failed X11 startup'
+    while :; do sleep 1; done
+fi
+xdpyinfo
+# Use the first connector's EDID-preferred mode, matching the native game's
+# first output. Xorg otherwise clones both monitors at their common mode.
+xrandr > /run/outputs
+primary=
+while read -r connector status rest; do
+    if [ "$status" = connected ]; then
+        if [ -z "$primary" ]; then primary="$connector";
+        else xrandr --output "$connector" --off || exit 1; fi
+    fi
+done < /run/outputs
+[ -n "$primary" ] || exit 1
+xrandr --output "$primary" --preferred --primary || exit 1
+xrandr
 echo 'Linux vkQuake comparison: beginning'
 uname -a
 cat /proc/meminfo
@@ -132,8 +185,8 @@ for connector in /sys/class/drm/card*-*/status; do
 done
 '''+'stdbuf -oL -eL '+str(build['executable'])+''' -basedir /opt/quake -userdir /var/lib/quake -current -timedemo-frametimes +vid_vsync '''+str(vsync)+''' +timedemo demo1
 status=$?
-echo "Linux vkQuake comparison: exited status=$status"
 sync
+echo "Linux vkQuake comparison: exited status=$status"
 while :; do sleep 1; done
 '''
         (root/'init').write_text(init);(root/'init').chmod(0o755)
@@ -145,7 +198,7 @@ while :; do sleep 1; done
             subprocess.run(['debugfs','-w',str(disk)],input='cd /dev\nmknod console c 5 1\nmknod null c 1 3\n',text=True,stdout=stream,stderr=subprocess.STDOUT,check=True)
             subprocess.run(['e2fsck','-fn',str(disk)],stdout=stream,stderr=subprocess.STDOUT,check=True)
     kernel=output/'vmlinuz';shutil.copyfile(modules/'vmlinuz',kernel)
-    manifest=dict(benchmark_patch_sha256=build.get("benchmark_patch_sha256"),vsync=vsync,kernel_release=kernel_release,inputs=inputs,build_sources=build['sources'],
+    manifest=dict(video_backend='x11',compositor=False,benchmark_patch_sha256=build.get("benchmark_patch_sha256"),vsync=vsync,kernel_release=kernel_release,inputs=inputs,build_sources=build['sources'],
                   kernel=str(kernel),kernel_sha256=digest(kernel),root=str(disk),root_sha256=digest(disk))
     path=output/'manifest.json';path.write_text(json.dumps(manifest,indent=2)+'\n')
     (work/'image.json').write_text(json.dumps(dict(manifest=str(path),sha256=digest(path)),indent=2)+'\n')

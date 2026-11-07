@@ -86,8 +86,8 @@ def main():
     run(['cmake','-S',sources['sdl'],'-B',sdl_build,'-G','Ninja',
          '-DCMAKE_BUILD_TYPE=Release','-DCMAKE_INSTALL_PREFIX='+str(prefix),'-DCMAKE_INSTALL_LIBDIR=lib',
          '-DSDL_SHARED=ON','-DSDL_STATIC=OFF','-DSDL_TESTS=OFF','-DSDL_TEST_LIBRARY=OFF',
-         '-DSDL_X11=OFF','-DSDL_WAYLAND=OFF','-DSDL_KMSDRM=ON','-DSDL_VULKAN=ON',
-         '-DSDL_UNIX_CONSOLE_BUILD=ON'])
+         '-DSDL_X11=ON','-DSDL_WAYLAND=OFF','-DSDL_KMSDRM=ON','-DSDL_VULKAN=ON',
+         '-DSDL_UNIX_CONSOLE_BUILD=OFF'])
     run(['cmake','--build',sdl_build,'--parallel','4'])
     run(['cmake','--install',sdl_build])
     for component, options in (

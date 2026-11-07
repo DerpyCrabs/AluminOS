@@ -19,7 +19,7 @@ def timedemo(serial):
     rows=re.findall(r'^\s*(\d+) frames\s+([0-9]+(?:\.[0-9]+)?) seconds\s+([0-9]+(?:\.[0-9]+)?) fps\s*$',serial,re.M)
     if not rows:return None
     frames,seconds,fps=map(float,rows[-1])
-    if frames<2 or seconds<=0 or fps<=0 or abs(frames/seconds-fps)>max(1,fps*.02):
+    if frames<2 or seconds<=0 or fps<=0 or not ((seconds-.05)*(fps-.05) <= frames <= (seconds+.05)*(fps+.05)):
         raise ValueError('invalid timedemo measurement')
     return dict(frames=int(frames),seconds=seconds,fps=fps)
 
@@ -47,6 +47,10 @@ def run(vfio,selector,esp,directory,seconds,pinning):
         (directory/'lib').mkdir()
         shutil.copyfile(vfio.BROWSER_SLIRP,directory/'lib/libslirp.so.0')
         if digest(directory/'lib/libslirp.so.0')!=pins['libslirp-sha256']:raise ValueError('QEMU slirp snapshot changed')
+        writable=directory/'linux-root.raw'
+        subprocess.run(['cp','--reflink=auto','--sparse=always','--',image['root'],str(writable)],check=True)
+        writable.chmod(0o644)
+        outcome['retained_root']=str(writable)
         args=vfio.browser_arguments(vfio.base_arguments(directory,socket),relative_pointer=True)
         # Same machine, CPU features, RAM, input, PCI placement and device pair.
         # Only the guest boot protocol differs: the Linux kernel boots directly.
@@ -56,7 +60,7 @@ def run(vfio,selector,esp,directory,seconds,pinning):
         args[args.index('-cpu')+1]='host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce'
         args+=['-L',str(directory/'roms'),'-kernel',image['kernel'],'-append',
                'root=/dev/vda rootwait rw init=/init console=ttyS0,115200 panic=-1',
-               '-drive',f'if=none,id=root,format=raw,snapshot=on,file={image["root"]}',
+               '-drive',f'if=none,id=root,format=raw,file={writable}',
                '-device','virtio-blk-pci,drive=root','-no-reboot']
         (directory/'command.json').write_text(json.dumps(args,indent=2))
         environment=dict(os.environ)
@@ -77,7 +81,7 @@ def run(vfio,selector,esp,directory,seconds,pinning):
                 if proc.poll() is not None:raise RuntimeError('Linux VM exited before benchmark completion')
                 serial=(directory/'serial.log').read_text(errors='replace')
                 measurement=timedemo(serial)
-                if measurement and not quit_sent:
+                if measurement and 'timedemo-timing-end' in serial and not quit_sent:
                     from input_check import exercise
                     exercise(qmp,lambda:(directory/'serial.log').read_text(errors='replace'),directory)
                     for key in ('q','u','i','t','ret'):
@@ -91,10 +95,14 @@ def run(vfio,selector,esp,directory,seconds,pinning):
                     from timing import parse
                     timings=parse(serial)
                     if timings is None:raise RuntimeError('missing frame timing report')
+                    from timing import present_mode
+                    outcome['present_mode']=present_mode(serial,image['vsync'])
                     (directory/'frame-timings.json').write_text(json.dumps(timings,indent=2))
                     outcome.update(success=True,timedemo=measurement,frame_timing_verified=True,application_exit=0,gameplay_input_verified=True)
                     qmp.call('quit');proc.wait(timeout=10)
                     if proc.returncode:raise RuntimeError('Linux QEMU shutdown failed')
+                    from screenshot import extract
+                    extract(writable,'/var/lib/quake/id1',directory)
                     return
                 time.sleep(.1)
             raise RuntimeError('Linux vkQuake timed out; see serial.log')
