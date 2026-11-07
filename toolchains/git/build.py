@@ -92,7 +92,7 @@ def main():
     command = ['make', '-f', str(makefile), '-j8', 'aluminos-native', 'CC='+cc, 'AR='+str(llvm/'llvm-ar'),
         'CFLAGS='+cflags, 'uname_S=AluminOS', 'uname_M=x86_64', 'NO_CURL=YesPlease',
         'NO_GETTEXT=YesPlease', 'NO_TCLTK=YesPlease', 'NO_OPENSSL=YesPlease',
-        'NO_ICONV=YesPlease', 'NO_PTHREADS=YesPlease', 'NO_MMAP=YesPlease',
+        'NO_RUST=YesPlease', 'CSPRNG_METHOD=getentropy', 'NO_ICONV=YesPlease', 'NO_PTHREADS=YesPlease', 'NO_MMAP=YesPlease',
         'NO_REGEX=YesPlease', 'NO_UNIX_SOCKETS=YesPlease', 'NO_PERL=YesPlease', 'NO_PYTHON=YesPlease']
     receipt = dict(version=1, git=VERSION, archive_sha256=SHA256, argv=command, cwd=str(source),
         compiler_sha256=sha(llvm/'clang'), archiver_sha256=sha(llvm/'llvm-ar'),

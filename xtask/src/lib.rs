@@ -422,7 +422,7 @@ pub fn qemu_args_for_case(
         let memory=args.iter().position(|a|a=="-m").unwrap();args[memory+1]=launch::audio_browser_memory().expect("audio memory").into();
     }
     // The complete current Web engine includes large native stage-thread stacks.
-    if arch == Arch::X86_64 && matches!(case,ImageCase::Cxx|ImageCase::CxxExt4) {
+    if arch == Arch::X86_64 && matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4) {
         let memory = args.iter().position(|a| a == "-m").unwrap();
         args[memory + 1] = "1024M".into();
     }

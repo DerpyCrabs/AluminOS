@@ -45,7 +45,7 @@ fn native_float_target(arch:Arch,case:ImageCase,negative:bool)->Result<bool> {
     if negative && (arch != Arch::X86_64 || case != ImageCase::Cxx) {
         return Err("softfloat negative control requires the explicit x86 Cxx smoke".into());
     }
-    Ok(!negative && arch == Arch::X86_64 && (matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::MesaNvidia) || case.is_browser()))
+    Ok(!negative && arch == Arch::X86_64 && (matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) || case.is_browser()))
 }
 fn audio_platform_build_env(cmd:&mut Command,invocation:&Path,negative:bool) {
     cmd.env_remove("ALUMINOS_AUDIO_PLATFORM_OBJECT");
@@ -161,7 +161,7 @@ fn browser_fixture(arch: Arch, case: ImageCase, value: Option<&str>) -> Result<b
 }
 
 fn current_engine_profile(action: &str, target: &str, case: Option<ImageCase>) -> bool {
-    target == "x86_64" && (matches!(case, Some(ImageCase::Cxx | ImageCase::CxxExt4 | ImageCase::MesaNvidia | ImageCase::Browser | ImageCase::BrowserGoogle))
+    target == "x86_64" && (matches!(case, Some(ImageCase::Cxx | ImageCase::CxxExt4 | ImageCase::GitExt4 | ImageCase::MesaNvidia | ImageCase::Browser | ImageCase::BrowserGoogle))
         || (case == Some(ImageCase::BrowserNvidia) && action == "build"))
         && matches!(action, "build" | "run" | "test")
 }
@@ -328,7 +328,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     if case==ImageCase::MesaNvidia && env::var("ALUMINOS_SKIA_BUILD").as_deref()==Ok("1") {
         cmd.args(["--features","test-skia-nvidia"]);
     }
-    if matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::MesaNvidia) {
+    if matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) {
         if env::var("ALUMINOS_MESA_BUILD").as_deref() == Ok("1") {
             cmd.args(["--features", "test-mesa"])
                 .env("ALUMINOS_MESA_WORK", root.join("target/mesa"));
@@ -371,7 +371,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     if case == ImageCase::MesaNvidia || (case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1")) {
         checked(Command::new("python3").arg(root.join("toolchains/mesa/check_dispatch.py")).arg(&kernel))?;
     }
-    if matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::MesaNvidia) {
+    if matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) {
         let retained = invocation.join("cxx-kernel.elf");
         fs::copy(&kernel, &retained)?;
         let mut permissions = fs::metadata(&retained)?.permissions();
@@ -623,7 +623,7 @@ fn boot(
     }
     let mut block_disk=if case.is_block(){
         xtask::block::authenticate_sources_for_arch(root,arch)?;
-        Some(if case==ImageCase::CxxExt4 {xtask::block::TestDisk::create_ext4_program(fat.parent().ok_or("ext4 program disk parent")?)?} else if case==ImageCase::Ext4Namespace {xtask::block::TestDisk::create_ext4_namespace(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Replay {xtask::block::TestDisk::create_ext4_recovery(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Read {xtask::block::TestDisk::create_ext4(fat.parent().ok_or("ext4 disk parent")?)?} else {xtask::block::TestDisk::create(fat.parent().ok_or("block disk parent")?,case.block_read_only())?})
+        Some(if matches!(case,ImageCase::CxxExt4|ImageCase::GitExt4) {xtask::block::TestDisk::create_ext4_program_kind(fat.parent().ok_or("ext4 program disk parent")?,case==ImageCase::GitExt4)?} else if case==ImageCase::Ext4Namespace {xtask::block::TestDisk::create_ext4_namespace(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Replay {xtask::block::TestDisk::create_ext4_recovery(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Read {xtask::block::TestDisk::create_ext4(fat.parent().ok_or("ext4 disk parent")?)?} else {xtask::block::TestDisk::create(fat.parent().ok_or("block disk parent")?,case.block_read_only())?})
     }else{None};
     if let Some(disk)=&block_disk {
         let hash=Command::new("sha256sum").arg(disk.path()).output()?;
@@ -929,7 +929,7 @@ fn boot(
         }
     }
     drop(https_fixture);
-    if matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::MesaNvidia) {
+    if matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) {
         let mut parser = Command::new("python3");
         parser.arg(root.join("scripts/test-cxx.py")).arg(logs.join("serial.log"));
         if env::var("ALUMINOS_MESA_BUILD").as_deref() == Ok("1") { parser.arg("--mesa"); }
@@ -997,7 +997,7 @@ fn boot(
             .arg(fat.parent().unwrap().join("audio.wav")))?;
     }
     if case.is_block() && verdict.is_ok(){
-        if case==ImageCase::CxxExt4 {if !serial.lines().any(|l|l=="AluminOS: EXT4 C program owner=stopped mount=clean"){return Err("missing ext4 C program shutdown".into())}} else if case==ImageCase::Ext4Namespace {xtask::block::classify_ext4_namespace(&serial)?;} else if case==ImageCase::Ext4Replay {xtask::block::classify_ext4_replay(&serial)?;} else if case==ImageCase::Ext4Read {xtask::block::classify_ext4(&serial)?;} else if let Some(fault)=case.block_fault(){xtask::block::classify_fault(&serial,fault)?;}else{xtask::block::classify(&serial,case.block_read_only())?;}
+        if matches!(case,ImageCase::CxxExt4|ImageCase::GitExt4) {if !serial.lines().any(|l|l=="AluminOS: EXT4 C program owner=stopped mount=clean"){return Err("missing ext4 C program shutdown".into())}} else if case==ImageCase::Ext4Namespace {xtask::block::classify_ext4_namespace(&serial)?;} else if case==ImageCase::Ext4Replay {xtask::block::classify_ext4_replay(&serial)?;} else if case==ImageCase::Ext4Read {xtask::block::classify_ext4(&serial)?;} else if let Some(fault)=case.block_fault(){xtask::block::classify_fault(&serial,fault)?;}else{xtask::block::classify(&serial,case.block_read_only())?;}
         let boot_check=Command::new("sha256sum").arg("--check").arg(logs.join("image.sha256")).current_dir(fat).output()?;
         fs::write(logs.join("block-boot-image-check.txt"),&boot_check.stdout)?;
         if !boot_check.status.success(){return Err("read-only firmware boot image changed".into());}
@@ -1384,7 +1384,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::CxxExt4,ImageCase::MesaNvidia,ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Ext4Namespace,ImageCase::Ext4Replay,ImageCase::Ext4Read,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::CxxExt4,ImageCase::GitExt4,ImageCase::MesaNvidia,ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Ext4Namespace,ImageCase::Ext4Replay,ImageCase::Ext4Read,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -1465,9 +1465,9 @@ fn run() -> Result<()> {
         "all" => vec![Arch::Aarch64, Arch::X86_64],
         _ => return Err("invalid target".into()),
     };
-    if selected_case==Some(ImageCase::CxxExt4)&&action!="host-test"&&current_engine.is_none(){return Err("cxx-ext4 requires an authenticated native program manifest".into());}
-    if selected_case==Some(ImageCase::CxxExt4)&&env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1"){return Err("ext4 C workload cannot be replaced by Mesa qualification".into());}
-    if matches!(selected_case,Some(ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::MesaNvidia)) && target != "x86_64" {
+    if matches!(selected_case,Some(ImageCase::CxxExt4|ImageCase::GitExt4))&&action!="host-test"&&current_engine.is_none(){return Err("cxx-ext4 requires an authenticated native program manifest".into());}
+    if matches!(selected_case,Some(ImageCase::CxxExt4|ImageCase::GitExt4))&&env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1"){return Err("ext4 C workload cannot be replaced by Mesa qualification".into());}
+    if matches!(selected_case,Some(ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia)) && target != "x86_64" {
         return Err("cxx requires explicit --target x86_64".into());
     }
     if selected_case.is_some_and(ImageCase::is_browser) && target == "all" {
@@ -1539,8 +1539,11 @@ fn run() -> Result<()> {
         text_host_checks(&root)
     } else if action=="test" && selected_case==Some(ImageCase::Input) && target=="x86_64" {
         input_host_checks(&root)
+    } else if action == "host-test" && selected_case == Some(ImageCase::GitExt4) {
+        checked(Command::new("cargo").args(["test", "-p", "xtask", "--test", "block", "git_oracle_requires_real_repository_and_rejects_missing_head"]).current_dir(&root))
     } else if action == "host-test" && selected_case == Some(ImageCase::CxxExt4) {
         checked(Command::new("python3").arg(root.join("tests/native-contract/check.py")))?;
+        checked(Command::new("cargo").args(["test", "--offline", "--manifest-path"]).arg(root.join("tests/personality-backend/Cargo.toml")).current_dir(&root))?;
         checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/current/test_freeze.py")))
     } else if action == "host-test" && selected_case == Some(ImageCase::Ext4Read) {
         checked(Command::new("cargo").args(["test", "--locked", "-p", "aluminos-scheduler"]).current_dir(&root))?;
@@ -1600,12 +1603,12 @@ fn run() -> Result<()> {
         permissions.set_readonly(true);
         fs::set_permissions(&frozen, permissions)?;
     }
-    if arches.contains(&Arch::X86_64) && (matches!(selected_case,Some(ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::MesaNvidia)) || (selected_case.is_none() && action == "test")) {
+    if arches.contains(&Arch::X86_64) && (matches!(selected_case,Some(ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia)) || (selected_case.is_none() && action == "test")) {
         if let Some(selection) = &current_engine {
             let (manifest, digest) = selection.rsplit_once('@').ok_or("current engine requires manifest@sha256")?;
             if !Path::new(manifest).is_absolute() {return Err("current engine manifest must be absolute".into());}
-            checked(Command::new("python3").arg(source.join(if selected_case==Some(ImageCase::CxxExt4) {"toolchains/ext4/package_program.py"} else {"toolchains/cxx/current/freeze.py"}))
-                .arg(manifest).arg(digest).arg(inputs.join("cxx-inputs")))?;
+            checked(Command::new("python3").arg(source.join(if matches!(selected_case,Some(ImageCase::CxxExt4|ImageCase::GitExt4)) {"toolchains/ext4/package_program.py"} else {"toolchains/cxx/current/freeze.py"}))
+                .arg(manifest).arg(digest).arg(inputs.join("cxx-inputs")).args(if selected_case==Some(ImageCase::GitExt4){vec!["--git"]}else{vec![]}))?;
         } else {
             checked(Command::new("python3").arg(source.join("toolchains/cxx/native-inputs.py"))
                 .arg(inputs.join("cxx-inputs")))?;

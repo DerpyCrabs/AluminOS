@@ -56,7 +56,7 @@ fn x86_handoff_authenticates_its_own_firmware_source() {
 
 #[test]
 fn x86_block_c_program_requires_both_launch_contracts() {
-    let case=ImageCase::CxxExt4;
+    for case in [ImageCase::CxxExt4,ImageCase::GitExt4]{
     let args=qemu_args_for_case(Arch::X86_64,Path::new("/own/fat"),Path::new("/own/code"),Path::new("/own/vars"),case);
     launch::validate_network_for_case(Arch::X86_64,case,&args).unwrap();
     let contract=std::str::from_utf8(launch::network_contract_for_case(Arch::X86_64,case)).unwrap();
@@ -79,4 +79,5 @@ fn x86_block_c_program_requires_both_launch_contracts() {
     let mut doubled=args.clone();doubled.extend(["-device".into(),xtask::block::DEVICE.into()]);
     assert!(launch::validate_network_for_case(Arch::X86_64,case,&doubled).is_err());
     assert!(launch::validate_network_for_case(Arch::Aarch64,case,&args).is_err());
+    }
 }

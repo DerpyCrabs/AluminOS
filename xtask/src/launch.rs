@@ -197,7 +197,7 @@ pub fn validate_network(arch: Arch, args: &[String]) -> Result<(), &'static str>
 /// Validate an explicitly selected network image and its exact memory budget.
 /// Public SMP desktop and large ARM browser profiles use separate 8GiB contracts.
 pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
-    if case==ImageCase::CxxExt4{
+    if matches!(case,ImageCase::CxxExt4|ImageCase::GitExt4){
         if arch!=Arch::X86_64{return Err("ext4 C program requires x86")}
         let mut base=Vec::new();let mut disks=0;let mut devices=0;let mut i=0;
         while i<args.len(){
@@ -225,7 +225,7 @@ pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -
 }
 fn validate_network_framebuffer(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if !case.uses_network() { return Err("non-network image case"); }
-    let memory = if arch == Arch::X86_64 && matches!(case,ImageCase::Cxx|ImageCase::CxxExt4) { "1024M" }
+    let memory = if arch == Arch::X86_64 && matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4) { "1024M" }
     else if case==ImageCase::BrowserAudio {audio_browser_memory()?} else if case.uses_large_browser_profile() {
         if arch != Arch::Aarch64 && !matches!(case,ImageCase::BrowserGoogle|ImageCase::BrowserGpu|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia) { return Err("unsupported large browser profile on x86"); }
         "8192M"
@@ -296,8 +296,8 @@ pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
     if arch == Arch::X86_64 && case == ImageCase::BrowserGoogle {
         return include_bytes!("../../board/qemu-q35/google-launch-contract.txt");
     }
-    if case==ImageCase::CxxExt4{assert_eq!(arch,Arch::X86_64);return include_bytes!("../../board/qemu-q35/cxx-ext4-launch-contract.txt");}
-    if arch == Arch::X86_64 && matches!(case,ImageCase::Cxx|ImageCase::CxxExt4) {
+    if matches!(case,ImageCase::CxxExt4|ImageCase::GitExt4){assert_eq!(arch,Arch::X86_64);return include_bytes!("../../board/qemu-q35/cxx-ext4-launch-contract.txt");}
+    if arch == Arch::X86_64 && matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4) {
         return include_bytes!("../../board/qemu-q35/cxx-launch-contract.txt");
     }
     if matches!(case,ImageCase::BrowserNvidia|ImageCase::MesaNvidia) {assert_eq!(arch,Arch::X86_64);return include_bytes!("../../board/qemu-q35/browser-nvidia-launch-contract.txt");}

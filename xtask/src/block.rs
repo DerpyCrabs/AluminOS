@@ -15,6 +15,7 @@ pub struct TestDisk {
     readonly: bool,
     namespace: bool,
     program:bool,
+    git_program:bool,
     replay: Option<usize>,
     finalization: Option<(usize,Vec<u8>,Vec<u8>)>,
     finish: bool,
@@ -55,11 +56,12 @@ impl TestDisk {
         file.sync_all().map_err(|e|e.to_string())?;
         let mut initial=Vec::new();file.read_to_end(&mut initial).map_err(|e|e.to_string())?;
         let m=file.metadata().map_err(|e|e.to_string())?;
-        Ok(Self{path,file,initial,readonly:true,namespace:false,program:false,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino()})
+        Ok(Self{path,file,initial,readonly:true,namespace:false,program:false,git_program:false,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino()})
     }
 
-    pub fn create_ext4_program(directory:&Path)->Result<Self,String>{
-        let mut disk=Self::create_ext4(directory)?;disk.readonly=false;disk.program=true;
+    pub fn create_ext4_program(directory:&Path)->Result<Self,String>{Self::create_ext4_program_kind(directory,false)}
+    pub fn create_ext4_program_kind(directory:&Path,git:bool)->Result<Self,String>{
+        let mut disk=Self::create_ext4(directory)?;disk.readonly=false;disk.program=true;disk.git_program=git;
         let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/program_oracle.py");
         let output=Command::new("python3").arg(script).arg("--prepare").arg(&disk.path).output().map_err(|e|e.to_string())?;
         fs::write(disk.path.with_file_name("program-prepare.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
@@ -126,7 +128,7 @@ impl TestDisk {
             file,
             initial,
             readonly,
-            namespace:false,program:false,
+            namespace:false,program:false,git_program:false,
             replay: None,
             finalization:None,finish:false,overwrite:Vec::new(),
             device: m.dev(),
@@ -147,10 +149,10 @@ impl TestDisk {
         }
         if self.program{
             let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/program_oracle.py");
-            let output=Command::new("python3").arg(script).arg(self.path.with_file_name("program-before.raw")).arg(&self.path).output().map_err(|e|e.to_string())?;
+            let output=Command::new("python3").arg(script).arg(self.path.with_file_name("program-before.raw")).arg(&self.path).args(if self.git_program{vec!["--git"]}else{vec![]}).output().map_err(|e|e.to_string())?;
             fs::write(self.path.with_file_name("program-oracle.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
             if !output.status.success(){return Err("C program filesystem oracle failed".into())}
-            return Ok("C program namespace/content/allocation counts verified; e2fsck clean\n".into())
+            return Ok(if self.git_program { "Git repository/namespace/unrelated content verified; e2fsck clean\n" } else { "C program namespace/content/allocation counts verified; e2fsck clean\n" }.into())
         }
         if self.namespace{
             let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/namespace_oracle.py");

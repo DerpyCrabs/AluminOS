@@ -117,7 +117,7 @@ fn main() {
             let entry=inputs.join("current-engine-entry.txt");
             println!("cargo:rerun-if-changed={}",entry.display());
             let entry=fs::read_to_string(entry).expect("current entry kind");
-            assert_eq!(entry,if browser {"browser\n"} else if env::var_os("CARGO_FEATURE_TEST_CXX_EXT4").is_some() {"ext4\n"} else {"probe\n"},"current entry/image mismatch");
+            assert_eq!(entry,if browser {"browser\n"} else if env::var_os("CARGO_FEATURE_TEST_GIT_EXT4").is_some() {"ext4-git\n"} else if env::var_os("CARGO_FEATURE_TEST_CXX_EXT4").is_some() {"ext4\n"} else {"probe\n"},"current entry/image mismatch");
             if browser {
                 let presentation=inputs.join("current-engine-presentation.txt");
                 println!("cargo:rerun-if-changed={}",presentation.display());

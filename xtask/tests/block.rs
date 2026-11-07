@@ -340,3 +340,22 @@ fn c_program_oracle_rejects_unexpected_namespace_and_content() {
         .arg(disk.path()).output().unwrap();assert!(result.status.success());
     assert!(disk.verify().is_err());
 }
+
+#[test]
+fn git_oracle_requires_real_repository_and_rejects_missing_head(){
+    fn debug(image:&std::path::Path,command:String){
+        let output=std::process::Command::new("debugfs").args(["-w","-R"]).arg(command).arg(image).output().unwrap();assert!(output.status.success(),"{output:?}");
+    }
+    fn populate(image:&std::path::Path,source:&std::path::Path,destination:&str){
+        debug(image,format!("mkdir {destination}"));
+        for entry in std::fs::read_dir(source).unwrap(){let entry=entry.unwrap();let path=entry.path();let name=entry.file_name().into_string().unwrap();let target=format!("{destination}/{name}");
+            if path.is_dir(){populate(image,&path,&target)}else{assert!(path.is_file()&&!path.is_symlink());debug(image,format!("write {} {target}",path.display()));}
+        }
+    }
+    let directory=directory();let mut disk=TestDisk::create_ext4_program_kind(&directory,true).unwrap();
+    assert!(disk.verify().is_err());
+    let source=directory.join("git-source");
+    let output=std::process::Command::new("git").args(["init","--bare","--template=","--initial-branch=main"]).arg(&source).output().unwrap();assert!(output.status.success(),"{output:?}");
+    populate(disk.path(),&source,"/native/repository");disk.verify().unwrap();
+    debug(disk.path(),"rm /native/repository/HEAD".into());assert!(disk.verify().is_err());
+}

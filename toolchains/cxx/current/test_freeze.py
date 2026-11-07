@@ -41,6 +41,19 @@ class ClosureTests(unittest.TestCase):
         del data['resources']; data['inputs'] = records[1:]
         with self.assertRaises(ValueError): validate()
 
+    def test_git_entry_requires_its_complete_native_closure(self):
+        records=[]
+        for name in ('libAluminOSFilesystemProgram.a', 'libAluminOSGit.a', 'libz.a', 'libc++.a', 'libc++abi.a', 'libc.a', 'allocator-bridge.o'):
+            path=self.root/name;path.write_bytes(name.encode());records.append(dict(name=name,source=str(path),sha256=m.sha(path)))
+        data=dict(schema=1,kind='aluminos-native-x86_64',entry='ext4-git',inputs=records)
+        def validate():
+            self.manifest.write_text(json.dumps(data));return m.validate(self.manifest,m.sha(self.manifest))
+        self.assertEqual(validate()['entry'],'ext4-git')
+        data['entry']='ext4'
+        with self.assertRaises(ValueError):validate()
+        data['entry']='ext4-git';data['inputs']=records[:1]+records[2:]
+        with self.assertRaises(ValueError):validate()
+
     def test_authenticated_inputs(self):
         self.assertEqual(m.validate(self.manifest, self.write())['inputs'], self.records)
 
