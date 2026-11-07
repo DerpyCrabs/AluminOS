@@ -1573,23 +1573,9 @@ fn run() -> Result<()> {
                 .arg(root.join("target/browser-input")).current_dir(&root))?;
         }
         checked(Command::new("cargo").args(["test", "-p", "xtask", "nvidia"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "dma_owner_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "acpi_host_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "pci_device_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_falcon_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_gsp_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_gpu_vm_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_gpu_va_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_gpu_vram_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_gpu_bindings_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_ce_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_gr_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_compute_image_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_display_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_fwsec_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_vbios_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_firmware_tests"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib", "nvidia_probe_tests"]).current_dir(&root))?;
+        // One invocation runs the platform regressions without reloading the
+        // same test binary and replaying build diagnostics for every module.
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "--lib"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/mesa/check_rust.py", "--work", "target/mesa"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/mesa/build_host.py", "--work", "target/mesa"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/mesa/build_nak.py", "--work", "target/mesa"]).current_dir(&root))?;

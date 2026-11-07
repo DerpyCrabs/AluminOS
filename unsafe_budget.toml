@@ -297,7 +297,7 @@ version = 1
 "personality/libc/runtime/src/memory.rs" = 1
 "personality/libc/runtime/src/native.rs" = 0
 "personality/libc/runtime/src/services.rs" = 0
-"personality/libc/runtime/tests/boundary.rs" = 22 # Includes descriptor retirement with owned test buffers.
+"personality/libc/runtime/tests/boundary.rs" = 28 # ADR0137: current native boundary inventory.
 "personality/libc/runtime/tests/core.rs" = 7
 "personality/libc/runtime/tests/aligned_allocation.rs" = 10
 "personality/libc/runtime/tests/support/mod.rs" = 4
@@ -312,24 +312,24 @@ version = 1
 
 # Browser queue/services and VM source reviews, 2026-10-27; thread fixes remain separate.
 "personality/browser-runtime/src/lib.rs" = 0
-"personality/browser-runtime/src/exports.rs" = 11
+"personality/browser-runtime/src/exports.rs" = 14 # ADR0137: current native boundary inventory.
 "services/executor/src/queue.rs" = 0
-"services/executor/src/lib.rs" = 12
-"services/executor/tests/owner.rs" = 33
+"services/executor/src/lib.rs" = 14 # ADR0137: current native boundary inventory.
+"services/executor/tests/owner.rs" = 34 # ADR0137: current native boundary inventory.
 "services/executor/tests/memory_backed.rs" = 18 # Real allocator failure, exclusive Send captures and owner-only lifecycle callbacks.
 "personality/browser-runtime/tests/owner.rs" = 29
-"personality/browser-services/src/lib.rs" = 34
-"kernel/src/browser_services.rs" = 12 # Existing callbacks plus authentic local task adoption/rejection reclaim.
+"personality/browser-services/src/lib.rs" = 39 # ADR0137: current native boundary inventory.
+"kernel/src/browser_services.rs" = 18 # ADR0137: current native boundary inventory.
 # Owned input delivery callbacks reviewed in browser-input-polling-source, 2026-10-27.
-"kernel/src/browser_owner.rs" = 40 # Authenticated compositor/raster exports and owner-thread browser shutdown before device retirement.
+"kernel/src/browser_owner.rs" = 65 # ADR0137: current native boundary inventory.
 "kernel/src/browser_diagnostics.rs" = 0
 "tests/browser-services/src/lib.rs" = 23 # Owned large-resize snapshot and live owned-ABI request buffer fixtures; no production unsafe increase.
 "personality/libc/runtime/src/vm.rs" = 7
 "personality/libc/runtime/src/range_index.rs" = 0
 
 # Thread R3 and browser image source reviews, 2026-10-27.
-"kernel/src/personality_threads.rs" = 26
-"personality/libc/thread-runtime/src/lib.rs" = 20
+"kernel/src/personality_threads.rs" = 28 # ADR0137: current native boundary inventory.
+"personality/libc/thread-runtime/src/lib.rs" = 26 # ADR0137: current native boundary inventory.
 "personality/libc/thread-runtime/src/mapping.rs" = 0
 "tests/personality-threads/src/lib.rs" = 0
 "kernel/src/browser_resources.rs" = 0
@@ -337,7 +337,7 @@ version = 1
 
 # Browser activation/capability reviews; register exact RSP observation relocation
 # under arch/x86_64, not generic kernel assembly. Narrow relocation review pending.
-"kernel/src/browser_guest.rs" = 43
+"kernel/src/browser_guest.rs" = 49 # ADR0137: current native boundary inventory.
 "personality/libc/runtime/src/browser.rs" = 56 # Exact recount includes unsafe method declarations; pwrite adds three.
 "personality/libc/runtime/src/directory.rs" = 0
 "services/filesystem/src/archive.rs" = 0
@@ -512,7 +512,7 @@ version = 1
 "kernel/src/smp_record_probe.rs" = 0
 
 # ADR0115/0117: authenticated permanent home lookup, no remote Core access.
-"kernel/scheduler/src/home.rs" = 9
+"kernel/scheduler/src/home.rs" = 14 # ADR0137: current native boundary inventory.
 
 # ADR0115: actual shared Host integration probe; no architecture operations here.
 "kernel/src/smp_host_probe.rs" = 0
@@ -543,7 +543,7 @@ version = 1
 
 "kernel/src/deadline_probe.rs" = 6 # Native deadline measurement callbacks/Host adapter.
 
-"services/executor/tests/deadlines.rs" = 6 # Stateless test callbacks and owner transfers.
+"services/executor/tests/deadlines.rs" = 7 # ADR0137: current native boundary inventory.
 
 "kernel/src/deadline_trace.rs" = 0 # Diagnostic phase accounting, safe only.
 
@@ -595,7 +595,7 @@ version = 1
 "apps/derp/src/associations.rs" = 0
 "kernel/src/browser_audio.rs" = 14 # ADR0129: 12 PCM sites + 2 test-only scalar control sites.
 
-"kernel/src/shell_native.rs" = 30 # Owner-only shell and local decoration configure FFI.
+"kernel/src/shell_native.rs" = 34 # ADR0137: current native boundary inventory.
 
 "ui/desktop/src/proof.rs" = 0
 "kernel/src/derp_native.rs" = 17 # ADR0130 owner adapter, including owner-only shared-runtime retirement FFI.
@@ -681,7 +681,7 @@ version = 1
 "tests/x86-platform/fixtures/clock-open.rs" = 1 # ADR0053: test-only destruction of the fixture's sole ManuallyDrop Arc owner.
 
 # ADR0135 proposed boundary: individually enumerated source/conduit operations.
-"arch/x86_64/wall_clock.rs" = 16
+"arch/x86_64/wall_clock.rs" = 17 # ADR0137: current native boundary inventory.
 "tests/x86-platform/clock_protocol.rs" = 12 # ADR0135 inert lease/conduit/allocator controls.
 "xtask/tests/x86_wall_clock.rs" = 0
 "xtask/src/x86_wall_clock.rs" = 0
@@ -804,7 +804,7 @@ version = 1
 
 "kernel/src/ext4_service.rs" = 0 # Borrowed fixed-home service; no lifetime widening.
 
-"kernel/src/ext4_abi.rs" = 4 # Retained ABI activation, exact allocator header, caller-owned C buffers.
+"kernel/src/ext4_abi.rs" = 6 # ADR0137: current native boundary inventory.
 
 # Persistent filesystem lifecycle in the native scheduler.
 "kernel/src/ext4_mount.rs" = 0
@@ -906,3 +906,38 @@ version = 1
 "ui/scene/src/gpu.rs" = 0
 "ui/scene/tests/draws.rs" = 0
 "ui/scene/tests/gpu.rs" = 0
+
+# ADR0137: native GPU, current Rust platform and qualification boundaries.
+"kernel/src/browser_gpu.rs" = 7
+"kernel/src/browser_gpu_stop.rs" = 6
+"kernel/src/mesa_gpu.rs" = 107
+"kernel/src/mesa_guest.rs" = 10
+"kernel/src/mesa_runtime.rs" = 7
+"kernel/src/mesa_scene.rs" = 42
+"kernel/src/mesa_scene_benchmark.rs" = 4
+"kernel/src/nvidia_compute_memory.rs" = 4
+"kernel/src/nvidia_gr_channel.rs" = 31
+"kernel/src/nvidia_gr_context.rs" = 11
+"kernel/src/nvidia_probe.rs" = 43
+"kernel/src/nvidia_retained_render.rs" = 49
+"kernel/src/nvidia_retained_shutdown.rs" = 2
+"kernel/src/nvidia_video_channel.rs" = 8
+"personality/browser-runtime/tests/deadline_abi.rs" = 6
+"services/executor/tests/browser_gpu_stop.rs" = 1
+"toolchains/cxx/current/native-runtime/src/wasm_probe.rs" = 1
+"toolchains/cxx/current/rust-platform/alloc.rs" = 10
+"toolchains/cxx/current/rust-platform/error.rs" = 2
+"toolchains/cxx/current/rust-platform/futex.rs" = 4
+"toolchains/cxx/current/rust-platform/key.rs" = 10
+"toolchains/cxx/current/rust-platform/random.rs" = 2
+"toolchains/cxx/current/rust-platform/stdio.rs" = 3
+"toolchains/cxx/current/rust-platform/tests.rs" = 13
+"toolchains/cxx/current/rust-platform/thread.rs" = 14
+"toolchains/cxx/current/rust-platform/time.rs" = 2
+"toolchains/mesa/export_store.rs" = 6
+"toolchains/mesa/nak_runtime.rs" = 8
+"toolchains/mesa/nak_runtime_host.rs" = 5
+"toolchains/mesa/nak_runtime_tests.rs" = 9
+"toolchains/mesa/native/nil/qualification.rs" = 4
+"toolchains/mesa/native_io.rs" = 2
+"toolchains/mesa/stream_tests.rs" = 5

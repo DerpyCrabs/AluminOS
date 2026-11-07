@@ -9,18 +9,14 @@ import subprocess
 import sys
 
 from check_rust import cached_archive
-from prepare import prepare
+from host_source import ensure_host_source
 
 
 def run(work):
     work.mkdir(parents=True, exist_ok=True)
     pin = json.loads(Path(__file__).with_name('sources.json').read_text())['mesa']
     archive = cached_archive(work, 'mesa', pin)
-    source = work / 'host-source'
-    if not source.exists():
-        prepare(archive, source, pin)
-    if json.loads((source / 'aluminos-source.json').read_text()) != pin:
-        raise ValueError('host source does not match pinned Mesa')
+    source = ensure_host_source(work, archive, pin)
     python_root = work / 'host-python'
     python = python_root / 'bin/python3'
     if not python.exists():
