@@ -461,8 +461,11 @@ pub fn classify_ext4_replay(serial: &str) -> Result<(), String> {
 }
 
 pub fn classify_ext4_namespace(serial:&str)->Result<(),String>{
+    classify_ext4_namespace_boot(serial,false)
+}
+pub fn classify_ext4_namespace_boot(serial:&str,persisted:bool)->Result<(),String>{
     let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ")||line.starts_with("AluminOS: TEST ")||line.starts_with("AluminOS: BLOCK FAIL")).collect();
-    if lines!=["AluminOS: EXT4 SMP owner=0 clients=1,2 rounds=32 lock-conflict=verified lock-handoff=verified restored=true joined=2","AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified open-kind=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified","AluminOS: EXT4 PASS","AluminOS: TEST PASS"]{return Err("missing/conflicting ext4 namespace evidence".into())}
+    if lines!=["AluminOS: EXT4 SMP owner=0 clients=1,2 rounds=32 lock-conflict=verified lock-handoff=verified restored=true joined=2",if persisted {"AluminOS: EXT4 persistence reboot=verified contents=verified metadata=verified links=verified owner=verified reopen=verified"} else {"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified open-kind=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified"},"AluminOS: EXT4 PASS","AluminOS: TEST PASS"]{return Err("missing/conflicting ext4 namespace evidence".into())}
     let mut expected:Vec<String>=(0..4).map(|cpu|format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true")).collect();
     expected.push("AluminOS: SMP PASS cpus=4".into());
     let observed:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: SMP ")).collect();

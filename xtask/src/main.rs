@@ -559,12 +559,21 @@ fn current_browser_preflight(root: &Path, case: ImageCase) -> Result<()> {
 // Git commands run in fresh guests against one exclusively created disposable
 // volume. A failed stage stops the sequence and retains that disk as evidence.
 fn boot(root:&Path,invocation:&Path,inputs:&Path,arch:Arch,fat:&Path,case:ImageCase,timeout:Duration)->Result<()> {
+    if case==ImageCase::Ext4Namespace{
+        xtask::block::authenticate_sources_for_arch(root,arch)?;
+        let mut disk=xtask::block::TestDisk::create_ext4_namespace(fat.parent().ok_or("namespace disk directory")?)?;
+        let boot_disk=xtask::boot_disk::BootDisk::create(root,invocation,fat,disk.path(),arch)?;
+        for persisted in [false,true] {
+            boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk),Some((&boot_disk,persisted)))?;
+        }
+        return Ok(())
+    }
     if case==ImageCase::BrowserExt4{
         xtask::block::authenticate_sources_for_arch(root,arch)?;
         let mut disk=xtask::block::TestDisk::create_browser(fat.parent().ok_or("browser disk directory")?,&fat.join("browser-resources.tar"),&browser_resource_hash(inputs)?)?;
         for step in 0..2{
             disk.prepare_browser_step(step)?;
-            boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk))?;
+            boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk),None)?;
             disk.retain_browser_step()?;
         }
         return Ok(())
@@ -574,7 +583,7 @@ fn boot(root:&Path,invocation:&Path,inputs:&Path,arch:Arch,fat:&Path,case:ImageC
         let mut disk=xtask::block::TestDisk::create_ext4_program(fat.parent().ok_or("profile disk directory")?)?;
         for step in 0..2{
             disk.prepare_profile_step(step)?;
-            boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk))?;
+            boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk),None)?;
             disk.retain_profile_step()?;
         }
         return Ok(())
@@ -584,17 +593,17 @@ fn boot(root:&Path,invocation:&Path,inputs:&Path,arch:Arch,fat:&Path,case:ImageC
         let mut disk=xtask::block::TestDisk::create_ext4_program(fat.parent().ok_or("SQLite disk directory")?)?;
         for step in 0..3{
             disk.prepare_sqlite_step(step)?;
-            boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk))?;
+            boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk),None)?;
             disk.retain_sqlite_step()?;
         }
         return Ok(())
     }
-    if case!=ImageCase::GitExt4{return boot_once(root,invocation,inputs,arch,fat,case,timeout,None)}
+    if case!=ImageCase::GitExt4{return boot_once(root,invocation,inputs,arch,fat,case,timeout,None,None)}
     xtask::block::authenticate_sources_for_arch(root,arch)?;
     let mut disk=xtask::block::TestDisk::create_ext4_program_kind(fat.parent().ok_or("Git disk directory")?,true)?;
     for step in 0..7 {
         disk.prepare_git_step(step)?;
-        boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk))?;
+        boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk),None)?;
         disk.retain_git_step()?;
     }
     Ok(())
@@ -609,6 +618,7 @@ fn boot_once(
     case: ImageCase,
     timeout: Duration,
     supplied_disk: Option<&mut xtask::block::TestDisk>,
+    supplied_boot: Option<(&xtask::boot_disk::BootDisk,bool)>,
 ) -> Result<()> {
     let negative=arch==Arch::X86_64 && case==ImageCase::SmpMemory
         && std::env::var("ALUMINOS_X86_SMP_NEGATIVE").ok().as_deref()==Some("1");
@@ -757,11 +767,10 @@ fn boot_once(
         args.extend(["-L".into(), roms.to_string_lossy().into_owned()]);
         binary
     };
-    let boot_disk=if case==ImageCase::Ext4Namespace {
+    if let Some((disk,_))=supplied_boot {
         let volume=block_disk.as_ref().ok_or("missing GPT root volume")?.path();
-        let disk=xtask::boot_disk::BootDisk::create(root,&logs,fat,volume,arch)?;
-        args=disk.arguments(arch,fat,volume,&args)?;Some(disk)
-    }else{None};
+        args=disk.arguments(arch,fat,volume,&args)?;
+    }
     let mut cmd = Command::new(&binary);
     if case.uses_browser_audio() || (arch==Arch::X86_64 && case==ImageCase::Audio) {
         let slirp=PathBuf::from(env::var_os("ALUMINOS_AUDIO_SLIRP").ok_or("audio slirp path")?);
@@ -1069,13 +1078,13 @@ fn boot_once(
             if !serial.contains("AluminOS: EXT4 browser root=mounted profile=/home/browser/profiles"){return Err("persistent browser root was not installed".into())}
             let phase=block_disk.as_ref().and_then(|disk|disk.browser_phase()).ok_or("missing browser phase")?;
             checked(Command::new("python3").arg(root.join("xtask/ext4_profile.py")).arg(&logs).arg(fs::read_to_string(fat.join("https-nonce"))?.trim()).arg(phase))?;
-        } else if case==ImageCase::Ext4Namespace {xtask::block::classify_ext4_namespace(&serial)?;} else if case==ImageCase::Ext4Replay {xtask::block::classify_ext4_replay(&serial)?;} else if case==ImageCase::Ext4Read {xtask::block::classify_ext4(&serial)?;} else if let Some(fault)=case.block_fault(){xtask::block::classify_fault(&serial,fault)?;}else{xtask::block::classify(&serial,case.block_read_only())?;}
+        } else if case==ImageCase::Ext4Namespace {xtask::block::classify_ext4_namespace_boot(&serial,supplied_boot.ok_or("missing namespace GPT disk")?.1)?;} else if case==ImageCase::Ext4Replay {xtask::block::classify_ext4_replay(&serial)?;} else if case==ImageCase::Ext4Read {xtask::block::classify_ext4(&serial)?;} else if let Some(fault)=case.block_fault(){xtask::block::classify_fault(&serial,fault)?;}else{xtask::block::classify(&serial,case.block_read_only())?;}
         let boot_check=Command::new("sha256sum").arg("--check").arg(logs.join("image.sha256")).current_dir(fat).output()?;
         fs::write(logs.join("block-boot-image-check.txt"),&boot_check.stdout)?;
         if !boot_check.status.success(){return Err("read-only firmware boot image changed".into());}
-        if let Some(disk)=&boot_disk {
+        if let Some((disk,_))=supplied_boot {
             if serial.lines().filter(|line|*line=="AluminOS: GPT root identity=verified copies=consistent scope=partition").count()!=1{return Err("missing GPT root admission".into())}
-            let extracted=disk.extract(root)?;
+            let extracted=disk.extract(root,&logs)?;
             block_disk.as_mut().ok_or("missing root oracle")?.import_root(&extracted)?;
         }
         let checked=block_disk.as_mut().ok_or("missing owned test disk")?.verify()?;

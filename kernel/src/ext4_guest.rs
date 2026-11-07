@@ -251,14 +251,27 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     session.open_directory("/").map_err(|_|"namespace root")?;let SessionEvent::Opened(root)=write_session_event(&mut session)?else{return Err("namespace root event")};
     let mut operation=0u32;
     let mut event=|session:&mut aluminos_ext4::WriteSession<aluminos_block::partition::Partition<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>>|->Result<SessionEvent,&'static str>{operation+=1;for _ in 0..2_000_000{match session.poll(){Ok(Some(done))=>return Ok(done),Ok(None)=>core::hint::spin_loop(),Err(error)=>{writeln!(out,"AluminOS: EXT4 namespace operation={operation} error={error:?}").ok();return Err("namespace operation failed")}}}Err("namespace operation timeout")};
+    session.read_directory(root,None).map_err(|_|"boot root listing")?;
+    let SessionEvent::Directory{entries,next,..}=event(&mut session)?else{return Err("boot root listing event")};
+    if next.is_some(){return Err("unexpected boot root pagination")}
+    let persisted=entries.iter().any(|entry|entry.name==b"native");
+    let data:[u8;4096]=core::array::from_fn(|i|((i*17+3)%251) as u8);
     let mut options=CreateOptions{mode:0x41ed,uid:1000,gid:1000,generation:1,seconds:123456789,nanoseconds:0};
+    let (native,staging,file)=if persisted {
+        session.open_directory("/native").map_err(|_|"persisted native")?;
+        let SessionEvent::Opened(native)=event(&mut session)?else{return Err("persisted native event")};
+        session.open_directory("/native/renamed").map_err(|_|"persisted renamed")?;
+        let SessionEvent::Opened(staging)=event(&mut session)?else{return Err("persisted renamed event")};
+        session.open_path("/native/soft").map_err(|_|"persisted payload")?;
+        let SessionEvent::Opened(file)=event(&mut session)?else{return Err("persisted payload event")};
+        (native,staging,file)
+    }else{
     session.create(root,"native",options).map_err(|_|"namespace mkdir")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace mkdir event")}
     session.open_directory("/native").map_err(|_|"namespace native open")?;let SessionEvent::Opened(native)=event(&mut session)?else{return Err("namespace native event")};
     options.generation=2;session.create(root,"staging",options).map_err(|_|"namespace staging mkdir")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace staging event")}
     session.open_directory("/staging").map_err(|_|"namespace staging open")?;let SessionEvent::Opened(staging)=event(&mut session)?else{return Err("namespace staging open event")};
     options.mode=0x81a4;options.generation=3;session.create(staging,"payload",options).map_err(|_|"namespace create")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace create event")}
     session.open_path("/staging/payload").map_err(|_|"namespace payload open")?;let SessionEvent::Opened(file)=event(&mut session)?else{return Err("namespace payload event")};
-    let data:[u8;4096]=core::array::from_fn(|i|((i*17+3)%251) as u8);
     session.append(file,&data,123456789,0).map_err(|_|"namespace append")?;if !matches!(event(&mut session)?,SessionEvent::Written{bytes:4096,..}){return Err("namespace append event")}
     session.rename_to_noreplace(root,"staging",native,"renamed",123456789,0).map_err(|_|"namespace move")?;if !matches!(event(&mut session)?,SessionEvent::Renamed{..}){return Err("namespace move event")}
     session.rename_to_noreplace(root,"native",staging,"cycle",123456789,0).map_err(|_|"namespace cycle start")?;let mut rejected=false;
@@ -267,6 +280,8 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     options.generation=4;session.symlink(native,"soft",b"renamed/payload",options).map_err(|_|"namespace symlink")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace symlink event")}
     options.mode=0x41ed;options.generation=5;session.create(native,"temporary",options).map_err(|_|"namespace temporary")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace temporary event")}
     session.rmdir(native,"temporary",123456789,0).map_err(|_|"namespace rmdir")?;if !matches!(event(&mut session)?,SessionEvent::Unlinked{..}){return Err("namespace rmdir event")}
+        (native,staging,file)
+    };
     session.read_at(file,0,4096).map_err(|_|"namespace retained read")?;if !matches!(event(&mut session)?,SessionEvent::Read(bytes) if bytes==data){return Err("namespace retained content")}
     session.path_metadata("/native/soft",false).map_err(|_|"namespace lstat")?;
     if !matches!(event(&mut session)?,SessionEvent::Metadata(stat) if stat.mode&0xf000==0xa000&&stat.size==15){return Err("namespace lstat values")}
@@ -335,6 +350,8 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
         device=mounted.release().map_err(|_|"remount release")?;
     }
     drop(device);
+    if persisted {writeln!(out,"AluminOS: EXT4 persistence reboot=verified contents=verified metadata=verified links=verified owner=verified reopen=verified").map_err(|_|"console")?;} else {
     writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified open-kind=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified").map_err(|_|"console")?;
+    }
     writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;Ok(())
 }

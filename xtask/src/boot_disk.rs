@@ -5,7 +5,7 @@ pub fn preflight(root:&Path)->Result<(),String>{
     let status=Command::new("python3").arg(root.join("toolchains/boot/image.py")).arg("--check-tools").status().map_err(|e|e.to_string())?;
     if !status.success(){return Err("GPT tool preflight failed before kernel build".into())}Ok(())
 }
-pub struct BootDisk {path:PathBuf,manifest:PathBuf,directory:PathBuf}
+pub struct BootDisk {path:PathBuf,manifest:PathBuf}
 impl BootDisk {
     pub fn create(root:&Path,directory:&Path,fat:&Path,volume:&Path,arch:Arch)->Result<Self,String>{
         let path=directory.join("boot-disk.raw");let manifest=directory.join("boot-disk.json");
@@ -18,15 +18,15 @@ impl BootDisk {
         let text=String::from_utf8(output.stdout).map_err(|e|e.to_string())?;
         let layout:serde_json::Value=serde_json::from_str(text.lines().last().ok_or("missing GPT layout")?).map_err(|e|e.to_string())?;
         fs::write(&manifest,serde_json::to_vec_pretty(&layout).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-        Ok(Self{path,manifest,directory:directory.to_owned()})
+        Ok(Self{path,manifest})
     }
     pub fn arguments(&self,arch:Arch,fat:&Path,volume:&Path,args:&[String])->Result<Vec<String>,String>{
         replace_boot_devices(arch,fat,volume,&self.path,args)
     }
-    pub fn extract(&self,root:&Path)->Result<PathBuf,String>{
-        let path=self.directory.join("root-after.raw");
+    pub fn extract(&self,root:&Path,directory:&Path)->Result<PathBuf,String>{
+        let path=directory.join("root-after.raw");
         let output=Command::new("python3").arg(root.join("toolchains/boot/extract.py")).arg(&self.path).arg(&self.manifest).arg(&path).output().map_err(|e|e.to_string())?;
-        fs::write(self.directory.join("boot-disk-verify.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
+        fs::write(directory.join("boot-disk-verify.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
         if !output.status.success(){return Err("GPT/ESP verification or root extraction failed".into())}Ok(path)
     }
 }

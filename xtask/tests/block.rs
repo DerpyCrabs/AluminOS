@@ -324,6 +324,13 @@ fn namespace_profile_requires_all_native_operations(){
     for arch in [Arch::Aarch64,Arch::X86_64]{let args=qemu_args_for_case(arch,&PathBuf::from("/tmp/ext4-test/fat"),&PathBuf::from("/tmp/CODE.fd"),&PathBuf::from("/tmp/VARS.fd"),case);launch::validate_base_for_case(arch,case,&args).unwrap();}
     let good="AluminOS: EXT4 SMP owner=0 clients=1,2 rounds=32 lock-conflict=verified lock-handoff=verified restored=true joined=2\nAluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified open-kind=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified\nAluminOS: EXT4 PASS\nAluminOS: SMP CPU id=0 online=true timer=true sgi=true\nAluminOS: SMP CPU id=1 online=true timer=true sgi=true\nAluminOS: SMP CPU id=2 online=true timer=true sgi=true\nAluminOS: SMP CPU id=3 online=true timer=true sgi=true\nAluminOS: SMP PASS cpus=4\nAluminOS: TEST PASS\n";
     block::classify_ext4_namespace(good).unwrap();
+    let original=good.lines().find(|line|line.starts_with("AluminOS: EXT4 namespace ")).unwrap();
+    let reboot=good.replace(original,"AluminOS: EXT4 persistence reboot=verified contents=verified metadata=verified links=verified owner=verified reopen=verified");
+    block::classify_ext4_namespace_boot(&reboot,true).unwrap();
+    assert!(block::classify_ext4_namespace_boot(good,true).is_err());
+    assert!(block::classify_ext4_namespace_boot(&reboot,false).is_err());
+    assert!(block::classify_ext4_namespace_boot(&reboot.replace("contents=verified","contents=missing"),true).is_err());
+
     for bad in [good.replace("id=2 online=true","id=2 online=false"),good.replace("clients=1,2","clients=0,0"),good.replace("AluminOS: SMP PASS cpus=4\n",""),good.replace("move=verified ",""),good.replace("reopen=verified","reopen=submitted"),format!("{good}{good}")]{assert!(block::classify_ext4_namespace(&bad).is_err());}
 }
 
