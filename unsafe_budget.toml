@@ -818,3 +818,6 @@ version = 1
 "personality/libc/runtime/src/vectored.rs" = 5 # Trusted native vectors, gather/scatter and result output.
 
 "services/ext4/src/chmod.rs" = 2 # Bounded inode staging FFI; no pointer retention.
+
+"drivers/block/src/cache.rs" = 0 # Exclusive bounded cache and barrier state machine.
+"drivers/block/tests/cache.rs" = 0

@@ -3935,3 +3935,56 @@ fn chmod_owner_fifo_reports_new_metadata_only_after_durable_completion(){
     assert!(!owner.failed());assert_eq!(owner.reserved_payload(),0);assert!(state.borrow().volatile.is_empty());
     let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
+
+fn cached_commit_setup()->(aluminos_ext4::Commit<aluminos_block::cache::Cache<Disk>>,Rc<RefCell<State>>,u64,usize){
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let target=*state.borrow().stable.iter().find(|(_,bytes)|bytes==&&vec![b'R';4096]).unwrap().0;
+    let base=state.borrow().flushes;
+    let cache=aluminos_block::cache::Cache::new(disk,65536).ok().unwrap();
+    let mut open=aluminos_ext4::OpenJournal::start(cache).unwrap();let mut writer=None;
+    for _ in 0..10000{if let Some(done)=open.poll().unwrap(){writer=Some(done);break}}
+    let commit=writer.unwrap().commit(&[aluminos_ext4::journal::JournalBlock{block:target/8,bytes:[b'S';4096]}],200,0).unwrap();
+    (commit,state,target,base)
+}
+#[test]
+fn cached_journal_power_cuts_include_software_writeback_commit_and_checkpoint(){
+    let (mut commit,state,home,_)=cached_commit_setup();let mut snapshots=Vec::new();
+    let mut save=|ack|{
+        let s=state.borrow();snapshots.push((s.stable.clone(),ack));
+        let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());snapshots.push((early,ack));
+    };
+    let mut committed=None;
+    for _ in 0..1000{let done=commit.poll().unwrap();save(done.is_some());if done.is_some(){committed=done;break}}
+    let mut checkpoint=committed.unwrap().checkpoint().unwrap();let mut checkpointed=None;
+    for _ in 0..1000{let done=checkpoint.poll().unwrap();save(true);if done.is_some(){checkpointed=done;break}}
+    let mut finish=checkpointed.unwrap().finish().unwrap();let mut finished=None;
+    for _ in 0..1000{let done=finish.poll().unwrap();save(true);if done.is_some(){finished=done;break}}
+    let cache=finished.unwrap().into_device();assert_eq!(cache.dirty_bytes(),0);assert!(cache.into_inner().is_ok());
+    let mut durable_cases=0;
+    for (stable,ack) in snapshots {
+        // Neither software dirty pages nor hardware volatile data survives.
+        let clean=stable[&2][96]&4==0;let (disk,s)=setup();s.borrow_mut().stable=stable;
+        if clean {read_recovered_first(disk,if ack{b'S'}else{b'R'});if ack{durable_cases+=1;}continue}
+        let mut inspect=InspectJournal::start(disk).unwrap();let mut image=None;
+        for _ in 0..10000{if let Some(done)=inspect.poll().unwrap(){image=Some(done);break}}
+        let mut replay=image.unwrap().plan(8).unwrap().apply().unwrap();let mut replayed=None;
+        for _ in 0..1000{if let Some(done)=replay.poll().unwrap(){replayed=Some(done);break}}
+        let mut finish=replayed.unwrap().finish().unwrap();let mut recovered=None;
+        for _ in 0..1000{if let Some(done)=finish.poll().unwrap(){recovered=Some(done);break}}
+        let byte=s.borrow().stable[&home][0];assert!(matches!(byte,b'R'|b'S'));
+        if ack{assert_eq!(byte,b'S');durable_cases+=1;}
+        read_recovered_first(recovered.unwrap().into_device(),byte);
+    }
+    assert!(durable_cases>10);
+}
+#[test]
+fn cached_journal_flush_errors_cannot_acknowledge_commit(){
+    for barrier in 1..=4{
+        let (mut commit,state,home,base)=cached_commit_setup();let mut failed=false;
+        for _ in 0..1000{
+            if state.borrow().flushes>=base+barrier{state.borrow_mut().fail_flush=true;}
+            match commit.poll(){Ok(None)=>{},Ok(Some(_))=>panic!("failed cached barrier acknowledged"),Err(_)=>{failed=true;break}}
+        }
+        assert!(failed);assert_eq!(state.borrow().stable[&home],vec![b'R';4096]);
+    }
+}

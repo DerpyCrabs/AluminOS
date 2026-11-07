@@ -6,10 +6,12 @@ use aluminos_acpi::host::Host;
 use aluminos_scheduler::{Exit,RunResult,Task,Thread};
 use aluminos_block::BlockDevice;
 use crate::{acpi_host::BootstrapHost,frame_owner::Frames,personality_backend::NativeScheduler,thread_runtime::{PageStack,ProbeTls}};
-type Device=aluminos_virtio::block::Driver<crate::virtio_device::Backend>;
+type Transport=aluminos_virtio::block::Driver<crate::virtio_device::Backend>;
+type Device=aluminos_block::cache::Cache<Transport>;
 type Owner=aluminos_ext4::owner::Owner<Device>;
-pub fn mount(device:Device,host:&BootstrapHost)->Result<Owner,&'static str>{
+pub fn mount(device:Transport,host:&BootstrapHost)->Result<Owner,&'static str>{
     if device.geometry().read_only||device.geometry().sectors!=128*1024*1024/512{return Err("C program disk geometry")}
+    let device=Device::new(device,65536).map_err(|_|"C program block cache admission")?;
     let mut mount=aluminos_ext4::ReadMount::start(device).map_err(|_|"C program mount start")?;
     let deadline=host.now_ns().saturating_add(5_000_000_000);
     loop{
@@ -37,7 +39,7 @@ impl Running{
         })).map_err(|_|"C program service task")?;
         Ok(Self{service,stop,task})
     }
-    pub fn stop(mut self,host:&BootstrapHost,scheduler:&NativeScheduler)->Result<(),&'static str>{
+    pub fn stop(mut self,host:&BootstrapHost,scheduler:&NativeScheduler)->Result<aluminos_block::cache::Stats,&'static str>{
         self.stop.set(true);self.service.channel().notify_owner(scheduler);
         let deadline=host.now_ns().saturating_add(5_000_000_000);
         loop{
@@ -53,6 +55,8 @@ impl Running{
         let owner=self.service.take_owner().map_err(|_|"C program sealed owner")?;
         let session=owner.into_session().map_err(|_|"C program final session")?;
         let device=session.release().map_err(|_|"C program dirty final mount")?;
-        drop(device);Ok(())
+        let stats=device.stats();
+        let device=device.into_inner().map_err(|_|"C program dirty block cache")?;
+        drop(device);Ok(stats)
     }
 }

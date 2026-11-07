@@ -52,3 +52,5 @@ pub trait BlockDevice {
     fn try_flush(&mut self) -> Result<(), Error>;
     fn poll(&mut self) -> Result<Option<Completion>, Error>;
 }
+
+pub mod cache;

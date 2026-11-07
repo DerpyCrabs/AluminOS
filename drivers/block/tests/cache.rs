@@ -1,0 +1,123 @@
+use aluminos_block::{cache::Cache,BlockDevice,Completion,Error,Geometry};
+use std::{cell::RefCell,rc::Rc};
+#[derive(Default)]
+struct State {stable:Vec<u8>,volatile:Vec<u8>,writes:usize,reads:usize,flushes:usize,fail:Option<Error>,wrong:bool,readonly:bool,noflush:bool}
+struct Device {state:Rc<RefCell<State>>,pending:Option<Completion>}
+impl BlockDevice for Device {
+    fn geometry(&self)->Geometry{Geometry{sectors:32,read_only:self.state.borrow().readonly}}
+    fn queue_depth(&self)->usize{1}
+    fn max_transfer_sectors(&self)->u32{4}
+    fn supports_flush(&self)->bool{!self.state.borrow().noflush}
+    fn try_read(&mut self,s:u64,n:u32)->Result<(),Error>{
+        let mut state=self.state.borrow_mut();state.reads+=1;
+        self.pending=Some(Completion::Read{sector:s,data:state.volatile[s as usize*512..(s+n as u64) as usize*512].to_vec()});Ok(())
+    }
+    fn try_write(&mut self,s:u64,b:&[u8])->Result<(),Error>{
+        let mut state=self.state.borrow_mut();state.writes+=1;
+        state.volatile[s as usize*512..s as usize*512+b.len()].copy_from_slice(b);
+        self.pending=Some(Completion::Write{sector:s,sectors:(b.len()/512) as u32});Ok(())
+    }
+    fn try_flush(&mut self)->Result<(),Error>{
+        let mut state=self.state.borrow_mut();state.flushes+=1;
+        if state.fail.is_none(){state.stable=state.volatile.clone()}
+        self.pending=Some(Completion::Flush);Ok(())
+    }
+    fn poll(&mut self)->Result<Option<Completion>,Error>{
+        let state=self.state.borrow();
+        if let Some(e)=state.fail{return Err(e)}
+        if state.wrong&&self.pending.is_some(){return Ok(Some(Completion::Flush))}
+        Ok(self.pending.take())
+    }
+}
+fn setup()->(Cache<Device>,Rc<RefCell<State>>){
+    let state=Rc::new(RefCell::new(State{stable:vec![0;16384],volatile:vec![0;16384],..State::default()}));
+    let cache=Cache::new(Device{state:state.clone(),pending:None},2048).ok().unwrap();(cache,state)
+}
+fn complete(c:&mut Cache<Device>)->Result<Completion,Error>{for _ in 0..100{if let Some(done)=c.poll()?{return Ok(done)}}panic!("unbounded cache operation")}
+fn write(c:&mut Cache<Device>,s:u64,n:usize,value:u8){c.try_write(s,&vec![value;n*512]).unwrap();assert_eq!(complete(c),Ok(Completion::Write{sector:s,sectors:n as u32}));}
+fn read(c:&mut Cache<Device>,s:u64,n:u32)->Vec<u8>{c.try_read(s,n).unwrap();let Completion::Read{sector,data}=complete(c).unwrap() else{panic!()};assert_eq!(sector,s);data}
+#[test]
+fn volatile_completion_coalesces_but_only_flush_proves_durability(){
+    let (mut c,s)=setup();write(&mut c,1,1,1);write(&mut c,1,1,2);
+    assert_eq!(c.dirty_bytes(),512);assert_eq!(c.stats().coalesced,1);assert_eq!(s.borrow().writes,0);
+    assert!(s.borrow().stable.iter().all(|&b|b==0));assert!(c.into_inner().is_err());
+    let (mut c,s)=setup();write(&mut c,1,1,1);write(&mut c,1,1,2);
+    c.try_flush().unwrap();assert_eq!(c.try_write(4,&[0;512]),Err(Error::Busy));
+    assert_eq!(complete(&mut c),Ok(Completion::Flush));assert_eq!(s.borrow().writes,1);
+    assert_eq!(&s.borrow().stable[512..1024],&[2;512]);assert_eq!(c.dirty_bytes(),0);assert!(c.into_inner().is_ok());
+}
+#[test]
+fn overlapping_writes_keep_order_and_reads_observe_latest_bytes(){
+    let (mut c,s)=setup();write(&mut c,0,2,1);write(&mut c,1,1,2);write(&mut c,0,2,3);
+    assert_eq!(c.stats().coalesced,0);assert!(c.stats().peak_dirty_bytes<=2048);
+    assert_eq!(read(&mut c,0,2),vec![3;1024]);assert!(s.borrow().stable.iter().all(|&b|b==0));
+    c.try_flush().unwrap();assert_eq!(complete(&mut c),Ok(Completion::Flush));assert_eq!(&s.borrow().stable[..1024],&[3;1024]);
+}
+#[test]
+fn read_cache_hits_subranges_and_invalidates_only_overlapping_writes(){
+    let (mut c,s)=setup();assert_eq!(read(&mut c,0,4),vec![0;2048]);assert_eq!(read(&mut c,1,1),vec![0;512]);
+    assert_eq!(s.borrow().reads,1);write(&mut c,8,1,8);assert_eq!(read(&mut c,2,1),vec![0;512]);
+    assert_eq!(s.borrow().writes,0);write(&mut c,1,1,9);assert_eq!(read(&mut c,1,1),vec![9;512]);
+    assert_eq!(s.borrow().reads,2);assert_eq!(c.stats().read_hits,2);
+}
+#[test]
+fn errors_never_publish_a_flush_or_allow_further_io(){
+    for fail_on_flush in [false,true]{
+        let (mut c,s)=setup();write(&mut c,1,1,7);
+        if fail_on_flush {assert_eq!(read(&mut c,1,1),vec![7;512]);}
+        s.borrow_mut().fail=Some(Error::Timeout);c.try_flush().unwrap();
+        assert_eq!(complete(&mut c),Err(Error::Timeout));assert_eq!(c.poll(),Err(Error::Timeout));
+        assert_eq!(c.try_read(0,1),Err(Error::Timeout));assert!(s.borrow().stable.iter().all(|&b|b==0));assert!(c.into_inner().is_err());
+    }
+}
+#[test]
+fn corrupt_completion_and_failed_admission_preserve_owned_dirty_data(){
+    let (mut c,s)=setup();write(&mut c,0,1,3);
+    assert_eq!(c.try_write(32,&[4;512]),Err(Error::Bounds));assert_eq!(c.try_read(u64::MAX,1),Err(Error::Bounds));
+    assert_eq!(c.dirty_bytes(),512);assert_eq!(s.borrow().writes,0);
+    s.borrow_mut().wrong=true;c.try_flush().unwrap();assert_eq!(complete(&mut c),Err(Error::Device));assert_eq!(c.dirty_bytes(),512);
+}
+#[test]
+fn cache_pressure_is_bounded_and_all_acknowledged_writes_survive_flush(){
+    let (mut c,s)=setup();
+    for i in 0..100 {write(&mut c,i%32,1,i as u8);assert!(c.dirty_bytes()<=2048)}
+    c.try_flush().unwrap();assert_eq!(complete(&mut c),Ok(Completion::Flush));
+    let mut expected=vec![0;16384];for i in 0..100{expected[(i%32)*512..(i%32+1)*512].fill(i as u8)}
+    assert_eq!(s.borrow().stable,expected);assert!(c.stats().peak_dirty_bytes<=2048);
+}
+
+#[test]
+fn power_cuts_at_every_flush_poll_keep_prior_durable_data() {
+    for cut in 0..12 {
+        let (mut c,s)=setup();write(&mut c,0,1,1);c.try_flush().unwrap();assert_eq!(complete(&mut c),Ok(Completion::Flush));
+        write(&mut c,0,1,2);write(&mut c,1,1,3);c.try_flush().unwrap();
+        let mut acknowledged=false;
+        for _ in 0..cut {if c.poll().unwrap()==Some(Completion::Flush){acknowledged=true;break}}
+        drop(c); // Lose software cache and hardware volatile writes.
+        let mut state=s.borrow_mut();state.volatile=state.stable.clone();
+        if acknowledged {assert_eq!(&state.stable[..512],&[2;512]);assert_eq!(&state.stable[512..1024],&[3;512]);}
+        else {assert!(state.stable[..512]==[1;512]||state.stable[..512]==[2;512]);}
+        assert!(state.stable[1024..].iter().all(|&b|b==0));
+    }
+}
+#[test]
+fn constructor_readonly_and_copied_payload_contract() {
+    let (c,s)=setup();let device=c.into_inner().ok().unwrap();s.borrow_mut().noflush=true;
+    let device=Cache::new(device,2048).err().unwrap();assert_eq!(s.borrow().writes,0);
+    s.borrow_mut().noflush=false;let device=Cache::new(device,1024).err().unwrap();
+    let mut c=Cache::new(device,2048).ok().unwrap();s.borrow_mut().readonly=true;
+    assert_eq!(c.try_write(0,&[1;512]),Err(Error::ReadOnly));assert_eq!(c.dirty_bytes(),0);
+    s.borrow_mut().readonly=false;let mut bytes=[4;512];c.try_write(0,&bytes).unwrap();bytes.fill(9);
+    assert_eq!(c.try_read(0,1),Err(Error::Busy));complete(&mut c).unwrap();assert_eq!(read(&mut c,0,1),vec![4;512]);
+}
+
+#[test]
+fn read_lru_is_bounded_and_refreshes_the_used_range(){
+    let (mut c,s)=setup();for sector in [0,4,8,12]{read(&mut c,sector,1);}
+    assert_eq!(c.clean_bytes(),2048);assert_eq!(s.borrow().reads,4);
+    read(&mut c,0,1);read(&mut c,16,1);assert_eq!(c.clean_bytes(),2048);
+    read(&mut c,0,1);assert_eq!(s.borrow().reads,5); // Refreshed entry survived.
+    read(&mut c,4,1);assert_eq!(s.borrow().reads,6); // Least recently used evicted.
+    write(&mut c,0,1,7);assert_eq!(c.clean_bytes(),1536);
+    assert_eq!(read(&mut c,0,1),vec![7;512]);assert!(c.clean_bytes()<=2048);
+}

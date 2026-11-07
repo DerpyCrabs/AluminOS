@@ -1567,7 +1567,7 @@ fn run() -> Result<()> {
         checked(Command::new("cargo").args(["test", "--locked", "--manifest-path"]).arg(root.join("personality/libc/runtime/Cargo.toml")).arg("--target-dir").arg(root.join("target/libc-native-runtime")).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "xtask", "--test", "block", "--test", "block_x86"]).current_dir(&root))
     } else if action == "host-test" && selected_case == Some(ImageCase::Block) {
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-virtio", "--tests"]).current_dir(&root))
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-block", "-p", "aluminos-virtio", "--tests"]).current_dir(&root))
     } else if action == "test" || action == "host-test" {
         host_checks(&root)
     } else {
