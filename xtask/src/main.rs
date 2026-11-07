@@ -1562,6 +1562,7 @@ fn run() -> Result<()> {
         checked(Command::new("cargo").args(["test", "--offline", "--manifest-path"]).arg(root.join("tests/personality-backend/Cargo.toml")).current_dir(&root))?;
         checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/current/test_freeze.py")))
     } else if action == "host-test" && selected_case == Some(ImageCase::Ext4Read) {
+        checked(Command::new("cargo").args(["test", "--locked", "-p", "aluminos-filesystem"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "--locked", "-p", "aluminos-scheduler"]).current_dir(&root))?;
         checked(Command::new("python3").arg(root.join("scripts/test-arch-check.py")))?;
         checked(Command::new("cargo").args(["test", "--locked", "--manifest-path"]).arg(root.join("personality/libc/runtime/Cargo.toml")).arg("--target-dir").arg(root.join("target/libc-native-runtime")).current_dir(&root))?;

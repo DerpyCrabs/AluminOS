@@ -4,6 +4,7 @@
 //! Direct-call filesystem API and volatile RAM implementation. Requires an allocator.
 extern crate alloc;
 pub mod archive;
+pub mod locks;
 pub mod resource;
 
 use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
