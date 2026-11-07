@@ -28,7 +28,7 @@ impl OpenAccess {
         ((inode.mode>>shift) as u8&requested)==requested
     }
 }
-enum State<D:BlockDevice>{Inode(ReadInode<D>,ReservedRanges,bool),At(D,ReservedRanges,Inode,Vec<u8>),Lookup(InspectDirectory<D>,bool),Link(ReadLink<D>),Idle(D,ReservedRanges),Failed}
+enum State<D:BlockDevice>{Inode(ReadInode<D>,ReservedRanges,bool),At(D,ReservedRanges,Inode,Vec<u8>),Lookup(InspectDirectory<D>,Option<u32>),Link(ReadLink<D>),Idle(D,ReservedRanges),Failed}
 pub(crate) struct Resolve<D:BlockDevice>{state:State<D>,remaining:Vec<u8>,parents:Vec<u32>,kind:OpenKind,links:u8,metadata:bool,follow_final:bool,access:Option<OpenAccess>}
 impl<D:BlockDevice> Resolve<D>{
     pub(crate) fn start(device:D,ranges:ReservedRanges,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>)->Result<Self,Error>{
@@ -107,8 +107,9 @@ impl<D:BlockDevice> Resolve<D>{
                         else {
                             // An open directory may have been renamed. Its checked
                             // on-disk dotdot is authoritative, never a cached path.
+                            let child=inode.number;
                             let reader=InspectFile::from_inode(device,ranges,inode,s)?;
-                            self.state=State::Lookup(InspectDirectory::with_reader(reader,b"..")?,true);
+                            self.state=State::Lookup(InspectDirectory::with_reader(reader,b"..")?,Some(child));
                         }
                     }else{self.state=State::At(device,ranges,inode,s);}return Ok(None)
                 }
@@ -118,11 +119,18 @@ impl<D:BlockDevice> Resolve<D>{
                 if self.parents.len()>=2048{self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
                 self.parents.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;self.parents.push(inode.number);
                 let reader=InspectFile::from_inode(device,ranges,inode,s)?;
-                let lookup=InspectDirectory::with_reader(reader,name)?;self.remaining.drain(..end);self.state=State::Lookup(lookup,false);Ok(None)
+                let lookup=InspectDirectory::with_reader(reader,name)?;self.remaining.drain(..end);self.state=State::Lookup(lookup,None);Ok(None)
             },
             State::Lookup(mut lookup,at)=>match lookup.poll(){
                 Ok(None)=>{self.state=State::Lookup(lookup,at);Ok(None)},
-                Ok(Some(number))=>{let (d,r)=lookup.into_admitted()?;if number==r.journal{return Err(Error::Corrupt)}self.state=State::Inode(Self::inode(d,number,journal)?,r,at);Ok(None)},
+                Ok(Some(number))=>{
+                    let (d,r)=lookup.into_admitted()?;
+                    // A checksummed dirent is not proof of a valid parent.
+                    // Root must remain root; no other directory can parent
+                    // itself. Reject before opening or mutating that target.
+                    if number==r.journal||at.is_some_and(|child|if child==2{number!=2}else{number==child}){return Err(Error::Corrupt)}
+                    self.state=State::Inode(Self::inode(d,number,journal)?,r,at.is_some());Ok(None)
+                },
                 Err(e @ (Error::NotFound|Error::Unsupported))=>{let (d,r)=lookup.into_admitted()?;self.state=State::Idle(d,r);Err(e)},
                 Err(e)=>Err(e),
             },

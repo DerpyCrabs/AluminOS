@@ -61,8 +61,9 @@ ALUMINOS_CURRENT_ENGINE=/absolute/manifest.json@sha256 scripts/remote.sh run --r
 
 Known completed reports under ignored `target/remote-evidence/`:
 
-- `spark-3/run.hdNlAa3M`: 179 recovery/operation tests plus donor/interoperability
-  and host C reference checks.
+- `spark-3/run.6WFuYcMH`: 180 recovery/operation tests plus donor/interoperability
+  and host C reference checks. Checksummed root-parent redirection and non-root
+  self-parent entries are rejected before writes; valid parent walks still pass.
 - `spark-3/run.xqE2kbjZ`: native ARM namespace/capability/lock qualification.
 - `spark-2/run.z6hmpMex`: three SQLite guests, including native hot-journal
   recovery and final allocation reclamation; all three outcomes verified.

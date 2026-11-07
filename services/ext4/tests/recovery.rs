@@ -3988,3 +3988,46 @@ fn cached_journal_flush_errors_cannot_acknowledge_commit(){
         assert!(failed);assert_eq!(state.borrow().stable[&home],vec![b'R';4096]);
     }
 }
+
+
+#[test]
+fn parent_resolution_rejects_checksummed_root_redirection_and_self_parent(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for (path,number,parent) in [("/",2u32,2u32),("/",2,11),("/lost+found",11,2),("/lost+found",11,11)]{
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        let source=std::env::var_os("ALUMINOS_EXT4_RECOVERY_IMAGE").unwrap();
+        let mut generation=[0;4];
+        patch_named_inode(&state,path,number,|raw|generation.copy_from_slice(&raw[100..104]));
+        let query=std::process::Command::new("debugfs").args(["-R",&format!("bmap {path} 0")]).arg(&source).output().unwrap();
+        assert!(query.status.success());let block=String::from_utf8(query.stdout).unwrap().trim().parse::<u64>().unwrap();
+        let mut image=File::open(source).unwrap();let mut uuid=[0;16];
+        image.seek(SeekFrom::Start(1024+104)).unwrap();image.read_exact(&mut uuid).unwrap();
+        let mut bytes=vec![0;4096];image.seek(SeekFrom::Start(block*4096)).unwrap();image.read_exact(&mut bytes).unwrap();
+        let up=u16::from_le_bytes(bytes[4..6].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[up+8..up+10],b"..");
+        bytes[up..up+4].copy_from_slice(&parent.to_le_bytes());
+        let seed=crc(crc(crc(!0,&uuid),&number.to_le_bytes()),&generation);
+        let checksum=crc(seed,&bytes[..4084]);bytes[4092..4096].copy_from_slice(&checksum.to_le_bytes());
+        state.borrow_mut().stable.insert(block*8,bytes);
+        let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();
+        let mut session=session.into_writable().ok().unwrap();
+        session.open_directory(path).unwrap();let SessionEvent::Opened(directory)=session_event(&mut session)else{panic!("directory")};
+        let writes=state.borrow().writes;let flushes=state.borrow().flushes;
+        // Start from an owned directory so resolution must inspect its current
+        // on-disk parent rather than use an ancestor already visited in a path.
+        session.open_relative(directory,"..",true).unwrap();
+        if parent==2{
+            let SessionEvent::Opened(up)=session_event(&mut session)else{panic!("valid parent rejected")};
+            assert_eq!(session.metadata(up).unwrap().inode,2);
+            session.close(up).unwrap();session.close(directory).unwrap();session.close(old).unwrap();
+            assert!(session.release().is_ok());assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().flushes,flushes);
+            continue;
+        }
+        let mut rejected=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Corrupt)=>{rejected=true;break},Err(error)=>panic!("wrong parent error: {error:?}"),Ok(Some(_))=>panic!("invalid parent admitted")}}
+        assert!(rejected);assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().flushes,flushes);
+        // Metadata corruption poisons this mount instead of exposing a partial
+        // namespace or allowing a writable owner to resume after the error.
+        assert!(session.read_at(old,0,1).is_err());assert!(session.release().is_err());
+    }
+}
