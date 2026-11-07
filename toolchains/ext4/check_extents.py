@@ -27,8 +27,10 @@ def check(lib,superblock,root_inode,crc,image):
         for i,entry in enumerate(entries): struct.pack_into('<IHHI',b,12+i*12,*entry)
         return b
     leaf=node(60,0,[(0,2,0,100),(4,0x8003,0,200),(10,1,0,300)])
-    for logical,kind,expected in [(0,1,[100,0,2]),(1,1,[101,0,2]),(2,0,[0,0,0]),(4,3,[200,4,3]),(6,3,[202,4,3]),(7,0,[0,0,0]),(10,1,[300,10,1]),(11,0,[0,0,0])]:
+    for logical,kind,expected in [(0,1,[100,0,2]),(1,1,[101,0,2]),(2,0,[0,2,4]),(4,3,[200,4,3]),(6,3,[202,4,3]),(7,0,[0,7,10]),(10,1,[300,10,1]),(11,0,[0,11,1<<32])]:
         test(leaf,0,0,logical,kind,expected=expected)
+    test(node(60,0,[]),0,0,7,0,expected=[0,7,1<<32])
+    test(node(60,0,[(4,1,0,100)]),0,0,0,0,expected=[0,0,4])
     for offset,fmt,value in [(0,'H',0),(2,'H',5),(4,'H',5),(6,'H',1),(16,'H',0),(20,'I',32768),(24,'I',1)]:
         bad=bytearray(leaf); struct.pack_into('<'+fmt,bad,offset,value); test(bad,0,0,0,-22)
     bound=C.CDLL(str(lib)).aluminos_ext4_extent_limit

@@ -129,11 +129,11 @@ pub fn qualify<'c,'h:'c>(host:&'h BootstrapHost,file:File<'c,'h>,directory:File<
             if io.seek(&backend,0,SeekFrom::Current)?!=length{return Err(n::Error::Io)}
             let mut zeros=[0xff;512];
             if io.read(&backend,&mut zeros)?!=512||zeros!=[0;512]{return Err(n::Error::Io)}
-            // Unsupported hole allocation must leave this descriptor, its
-            // cursor and the session usable; no partial write is published.
-            if io.write(&backend,b"hole")!=Err(n::Error::Unsupported)||io.seek(&backend,0,SeekFrom::Current)?!=length+512{return Err(n::Error::Io)}
-            zeros.fill(0xff);
-            if io.read(&backend,&mut zeros)?!=512||zeros!=[0;512]{return Err(n::Error::Io)}
+            if io.write(&backend,b"hole")?!=4||io.seek(&backend,0,SeekFrom::Current)?!=length+516{return Err(n::Error::Io)}
+            if backend.metadata(&file)?.length!=length+9000{return Err(n::Error::Io)}
+            io.seek(&backend,length as i64+510,SeekFrom::Start)?;
+            let mut around=[0xff;8];
+            if io.read(&backend,&mut around)?!=8||around!=[0,0,b'h',b'o',b'l',b'e',0,0]{return Err(n::Error::Io)}
             backend.sync_file(&file,true)?;
             backend.truncate_file(&file,length)?;
             backend.sync_file(&file,false)?;

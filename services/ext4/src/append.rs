@@ -1,4 +1,4 @@
-//! Single-owner, bounded journaled file growth, optionally overwriting an
+//! Single-owner, bounded journaled file write, optionally overwriting an
 //! initialized prefix. The path accepts a partial EOF and contiguous allocation. Fragmented/multi-group allocation
 //! and splitting already-deep trees remain explicit unsupported operations.
 extern crate alloc;
@@ -45,12 +45,17 @@ impl<D:BlockDevice> ReadHandle<D> {
         let offset=self.len();self.grow_at(offset,input,seconds,ns)
     }
     /// One full-data journal transaction for an overwrite that extends EOF.
-    /// Existing initialized blocks and new allocation commit together.
     pub fn grow_at(self,offset:u64,input:&[u8],seconds:u64,ns:u32)->Result<Append<D>,Error> {
+        if offset.checked_add(input.len() as u64).is_none_or(|end|end<=self.len()){return Err(Error::Unsupported)}
+        self.write_allocating_at(offset,input,seconds,ns)
+    }
+    /// Existing initialized blocks and one trailing hole allocation commit
+    /// together. Writes within EOF retain the existing size and untouched bytes.
+    pub fn write_allocating_at(self,offset:u64,input:&[u8],seconds:u64,ns:u32)->Result<Append<D>,Error> {
         if self.failed||self.request.is_some()||self.reader.pending.is_some(){return Err(Error::State);}
         if input.is_empty()||input.len()>65536||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
-        let target_size=offset.checked_add(input.len() as u64).ok_or(Error::Unsupported)?;
-        if target_size<=self.len()||target_size>u64::from(u32::MAX)*4096{return Err(Error::Unsupported);}
+        let target_size=offset.checked_add(input.len() as u64).ok_or(Error::Unsupported)?.max(self.len());
+        if target_size>u64::from(u32::MAX)*4096{return Err(Error::Unsupported);}
         let gap=offset>self.len();
         let logical=u32::try_from(if gap{self.len()/4096}else{offset/4096}).map_err(|_|Error::Unsupported)?;
         let r=self.reader;
@@ -103,7 +108,8 @@ impl<D:BlockDevice> Append<D> {
                 self.submit(output[0],2)
             },
             0=>{
-                if u64::from(self.logical)*4096<self.inode.size/4096*4096{return Err(Error::Unsupported);}
+                let count=((self.start+self.consumed as u64)%4096+(self.input.len()-self.consumed) as u64).div_ceil(4096);
+                if u64::from(self.logical)+count>output[2].min(self.limit){return Err(Error::Unsupported)}
                 self.leaf=data;self.leaf_block=self.nodes.last().copied();
                 if (self.start+self.consumed as u64)%4096!=0 {
                     // A sparse EOF has no old bytes to read. The new extent
@@ -114,13 +120,12 @@ impl<D:BlockDevice> Append<D> {
                 }
                 self.stage=3;Ok(())
             },
-            1 if u64::from(self.logical)*4096<self.inode.size/4096*4096=>{
+            1=>{
+                self.leaf=data;self.leaf_block=self.nodes.last().copied();
+                if u64::from(self.logical)*4096>=self.inode.size.div_ceil(4096)*4096{return Err(Error::Unsupported)}
                 self.submit(output[0],10)
             },
-            1 if self.tail.is_none()&&self.inode.size%4096!=0&&u64::from(self.logical)==self.inode.size/4096=>{
-                self.leaf=data;self.leaf_block=self.nodes.last().copied();self.tail=Some(output[0]);self.submit(output[0],9)
-            },
-            1|3=>Err(Error::Unsupported), // preallocation past EOF needs conversion
+            3=>Err(Error::Unsupported), // unwritten allocation needs conversion
             _=>Err(Error::Corrupt),
         }
     }
@@ -135,7 +140,7 @@ impl<D:BlockDevice> Append<D> {
     }
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
         let result=self.step();
-        if matches!(self.stage,0..=6|9|10|11)&&matches!(result,Err(Error::NoSpace|Error::Unsupported)) {
+        if matches!(self.stage,0..=6|10|11)&&matches!(result,Err(Error::NoSpace|Error::Unsupported)) {
             // All preparation reads have completed and no write was submitted.
             // Keep only the exclusive transport/ranges recoverable; staged inode,
             // bitmap and extent changes must never escape as admitted metadata.
@@ -243,27 +248,20 @@ impl<D:BlockDevice> Append<D> {
                 self.commit=Some(writer.commit(&self.blocks,self.seconds,self.ns)?);self.open=None;self.blocks=Vec::new();self.input=Vec::new();self.stage=8;
             },
             8=>return self.commit.as_mut().ok_or(Error::State)?.poll(),
-            9=>if let Some(mut data)=self.read()? {
+            10=>if let Some(mut data)=self.read()? {
                 let offset=((self.start+self.consumed as u64)%4096) as usize;
-                let count=(self.input.len()-self.consumed).min(4096-offset);
-                data[offset..].fill(0);data[offset..offset+count].copy_from_slice(&self.input[self.consumed..self.consumed+count]);
-                self.consumed+=count;
-                self.block(self.tail.ok_or(Error::State)?,&data)?;
+                let count=(4096-offset).min(self.input.len()-self.consumed);
+                if self.target_size>self.inode.size&&u64::from(self.logical)==self.inode.size/4096{
+                    data[(self.inode.size%4096) as usize..].fill(0);
+                }
+                data[offset..offset+count].copy_from_slice(&self.input[self.consumed..self.consumed+count]);
+                self.block(self.expected/8,&data)?;self.consumed+=count;
                 if self.consumed==self.input.len(){self.submit(self.inode.disk_block,6)?;}
-                else {
+                else{
                     self.logical=self.logical.checked_add(1).ok_or(Error::Unsupported)?;
                     self.depth=self.root_depth;self.parent=0;self.limit=1u64<<32;self.nodes.clear();
                     self.map(owned(&self.inode.root)?)?;
                 }
-            },
-            10=>if let Some(mut data)=self.read()? {
-                let offset=((self.start+self.consumed as u64)%4096) as usize;
-                let count=4096-offset;
-                data[offset..].copy_from_slice(&self.input[self.consumed..self.consumed+count]);
-                self.block(self.expected/8,&data)?;self.consumed+=count;
-                self.logical=self.logical.checked_add(1).ok_or(Error::Unsupported)?;
-                self.depth=self.root_depth;self.parent=0;self.limit=1u64<<32;self.nodes.clear();
-                self.map(owned(&self.inode.root)?)?;
             },
             11=>if let Some(mut data)=self.read()?{
                 data[(self.inode.size%4096) as usize..].fill(0);

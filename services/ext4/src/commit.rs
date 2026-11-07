@@ -12,7 +12,6 @@ unsafe extern "C" {
     fn aluminos_ext4_directory_parent_remove(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,sec:u64,ns:u32)->c_int;
     fn aluminos_ext4_orphan_add(s:*mut c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,seconds:u64,ns:u32)->c_int;
     fn aluminos_ext4_replayed_super(before:*const c_void,after:*const c_void,capacity:u64)->c_int;
-    fn aluminos_ext4_inode_touch(input:*const c_void,length:usize,capacity:u64,number:u32,raw:*mut c_void,len:usize,seconds:u64,nanoseconds:u32)->c_int;
     fn aluminos_ext4_inode_links_change(input:*const c_void,length:usize,capacity:u64,number:u32,raw:*mut c_void,len:usize,seconds:u64,nanoseconds:u32,delta:c_int)->c_int;
     fn aluminos_ext4_namespace_touch(input:*const c_void,length:usize,capacity:u64,number:u32,raw:*mut c_void,len:usize,seconds:u64,nanoseconds:u32,directory:c_int)->c_int;
     fn aluminos_ext4_begin_write(input:*const c_void,length:usize,capacity:u64,output:*mut c_void)->c_int;
@@ -64,12 +63,6 @@ impl<D:BlockDevice> WriteJournal<D> {
         // SAFETY: exact owned inode slice and admitted superblock, no retained pointers.
         status(unsafe{aluminos_ext4_namespace_touch(self.image.superblock.as_ptr().cast(),self.image.superblock.len(),self.image.device.geometry().sectors*512,inode.number,raw.as_mut_ptr().cast(),raw.len(),seconds,ns,i32::from(directory))})
     }
-    pub(crate) fn touch_inode(&self,number:u32,raw:&mut [u8],seconds:u64,nanoseconds:u32)->Result<(),Error> {
-        // SAFETY: owned superblock and exclusive inode bytes remain live; C
-        // checks lengths and checksum before mutation and retains no pointers.
-        status(unsafe {aluminos_ext4_inode_touch(self.image.superblock.as_ptr().cast(),self.image.superblock.len(),self.image.device.geometry().sectors*512,number,raw.as_mut_ptr().cast(),raw.len(),seconds,nanoseconds)})
-    }
-
     /// Block zero, when present, must contain a checksummed CLEAN replacement
     /// superblock and unchanged surrounding bytes. The transaction makes its
     /// recovery-bit transition privately; geometry/journal identity cannot

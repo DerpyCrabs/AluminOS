@@ -26,7 +26,7 @@ enum State<D:BlockDevice> {
     Creating(crate::Create<D>,u32,FileId),
     LinkLookup(InspectDirectory<D>),LinkRead(super::readlink::ReadLink<D>),
     Truncating(crate::Truncate<D>,u32,u64,FileId),
-    Appending(crate::Append<D>,u32,usize,FileId,u64),Overwriting(crate::Overwrite<D>,u32,usize,FileId,u64),
+    Appending(crate::Append<D>,u32,usize,FileId,u64),
     Renaming(crate::Rename<D>,[u32;2],FileId),Linking(crate::Link<D>,[u32;2],FileId),Unlinking(crate::Unlink<D>,u32,FileId),
     Checkpoint(crate::ReplayWrite<D>,RefreshSet),Finishing(crate::FinishRecovery<D>,RefreshSet),
     Refresh(ReadInode<D>,ReservedRanges,RefreshSet),
@@ -150,20 +150,14 @@ impl<D:BlockDevice> WriteSession<D> {
         let length=s.len(id)?;
         let start=offset.unwrap_or(length);
         let next=start.checked_add(input.len() as u64).ok_or(Error::Unsupported)?;
-        let append=next>length;
         if next>u64::from(u32::MAX)*4096{return Err(Error::Unsupported);}
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else {unreachable!()};
         let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
         s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});
         let handle=resume(device,ranges,file);
-        s.state=if !append {
-            let op=handle.overwrite_at(offset.ok_or(Error::State)?,input,seconds,ns)?;
-            let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
-            State::Overwriting(op,number,input.len(),id,next)}
-            else {
-                let op=handle.grow_at(start,input,seconds,ns)?;
-                let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
-                State::Appending(op,number,input.len(),id,next)};
+        let op=handle.write_allocating_at(start,input,seconds,ns)?;
+        let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
+        s.state=State::Appending(op,number,input.len(),id,next);
         Ok(())
     }
 }
@@ -427,14 +421,6 @@ impl<D:BlockDevice> ReadSession<D> {
             },
             State::Appending(mut op,number,bytes,id,next)=>match op.poll() {
                 Ok(None)=>{self.state=State::Appending(op,number,bytes,id,next);Ok(None)},
-                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id,next));Ok(None)},
-                Err(error)=>{
-                    let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}
-                    Err(error)
-                },
-            },
-            State::Overwriting(mut op,number,bytes,id,next)=>match op.poll() {
-                Ok(None)=>{self.state=State::Overwriting(op,number,bytes,id,next);Ok(None)},
                 Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id,next));Ok(None)},
                 Err(error)=>{
                     let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}

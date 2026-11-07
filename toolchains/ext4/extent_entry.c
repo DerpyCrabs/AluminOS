@@ -31,7 +31,8 @@ static int ext4_inode_block_valid(struct inode *inode, uint64_t block, unsigned 
  * provide an admitted inode root/seed and a metadata-aware range validator.
  * Returns hole=0, written=1, child=2, unwritten=3; negative means corruption.
  * output={physical block, logical start, extent length}; for a child, the
- * third value is the next sibling logical boundary (exclusive). */
+ * third value is the next sibling logical boundary (exclusive). For a hole,
+ * output={0, logical, next extent boundary (exclusive)}. */
 int aluminos_ext4_extent_step(const void *bytes,size_t size,unsigned root_depth,
                              unsigned depth,uint32_t parent_start,uint32_t logical,
                              uint32_t checksum_seed,valid_range valid,void *owner,
@@ -68,6 +69,15 @@ int aluminos_ext4_extent_step(const void *bytes,size_t size,unsigned root_depth,
                 result[0]=ext4_ext_pblock(path.p_ext)+(logical-start);
                 result[1]=start; result[2]=length;
                 kind=ext4_ext_is_unwritten(path.p_ext)?3:1;
+            }
+        }
+        if (!kind) {
+            /* Bound a hole by its next initialized or unwritten extent.
+             * The owner also applies the enclosing index boundary. */
+            result[1]=logical;result[2]=(1ULL<<32);
+            for (unsigned i=0;i<h->eh_entries;i++) {
+                struct ext4_extent *ex=EXT_FIRST_EXTENT(h)+i;
+                if (ex->ee_block>logical) {result[2]=ex->ee_block;break;}
             }
         }
     }
