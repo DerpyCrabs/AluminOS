@@ -27,7 +27,7 @@ extern "C" u32 aluminos_shell_fullscreen_state_v1(u64);
 #endif
 #include "NativeResources.h"
 #include "../runtime/BrowserEventLoop.h"
-#include "../../../../personality/libc/browser-entry/entry.h"
+#include <aluminos/browser-entry-v1.h>
 #include <AK/Atomic.h>
 #include <AK/HashTable.h>
 #include <AK/Mutex.h>

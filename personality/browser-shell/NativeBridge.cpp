@@ -21,7 +21,7 @@
 #include <AK/StringBuilder.h>
 #include <AK/HashTable.h>
 #include <LibURL/Parser.h>
-#include "../libc/browser-entry/entry.h"
+#include <aluminos/browser-entry-v1.h>
 #include "../libc/browser/OwnedTask.h"
 #include "../libc/browser/include/aluminos/display-v1.h"
 #include "../libc/browser/include/aluminos/shell-state-v1.h"
