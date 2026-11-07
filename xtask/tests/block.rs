@@ -436,6 +436,28 @@ with sqlite3.connect(sys.argv[1]) as db:
         .arg(&source).output().unwrap();assert!(output.status.success());
     debug("rm /native/profile.db".into());debug(format!("write {} /native/profile.db",source.display()));
     assert!(disk.verify().is_err(),"integrity alone cannot prove committed data");
-    debug("rm /native/profile.db".into());
-    disk.prepare_sqlite_step(1).unwrap();disk.verify().unwrap();assert!(disk.prepare_sqlite_step(2).is_err());
+    disk.prepare_sqlite_step(1).unwrap();
+    assert!(disk.verify().is_err(),"hot stage requires a journal, not just a database");
+    let output=std::process::Command::new("python3").args(["-c",r#"
+import sqlite3,sys,os
+with sqlite3.connect(sys.argv[1]) as clean:
+ clean.execute("UPDATE profile SET value=x'000102ff' WHERE origin='https://a.example'")
+db=sqlite3.connect(sys.argv[1])
+db.execute('PRAGMA synchronous=EXTRA')
+db.execute('PRAGMA cache_size=1')
+db.execute('BEGIN IMMEDIATE')
+db.execute("UPDATE profile SET value=x'cc' WHERE origin='https://a.example'")
+db.execute("UPDATE profile SET value=zeroblob(262177) WHERE origin='https://c.example'")
+# No connection destructor/rollback: dirty pages have spilled with cache_size=1.
+os._exit(0)
+"#]).arg(&source).output().unwrap();assert!(output.status.success(),"{output:?}");
+    debug("rm /native/profile.db".into());debug(format!("write {} /native/profile.db",source.display()));
+    let journal=source.with_file_name("reference.db-journal");
+    debug(format!("write {} /native/profile.db-journal",journal.display()));disk.verify().unwrap();
+    disk.retain_sqlite_step().unwrap();assert!(directory.join("sqlite-step-1.raw").is_file());
+    let mut broken=std::fs::read(&journal).unwrap();broken[0]=0;std::fs::write(&journal,&broken).unwrap();
+    debug("rm /native/profile.db-journal".into());debug(format!("write {} /native/profile.db-journal",journal.display()));
+    assert!(disk.verify().is_err(),"an invalid journal header cannot prove recovery");
+    debug("rm /native/profile.db-journal".into());debug("rm /native/profile.db".into());
+    disk.prepare_sqlite_step(2).unwrap();disk.verify().unwrap();assert!(disk.prepare_sqlite_step(3).is_err());
 }

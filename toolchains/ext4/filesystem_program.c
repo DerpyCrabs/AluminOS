@@ -26,7 +26,7 @@ static int database_program(const char *directory,int phase)
     char path[4096];CHECK(snprintf(path,sizeof(path),"%s/profile.db",directory)>0);
     sqlite3 *db=NULL,*other=NULL;
     sqlite3_stmt *statement=NULL;
-    if(phase!=1){
+    if(phase<=0){
     CHECK(sqlite3_open(path,&db)==SQLITE_OK);
     CHECK(sql(db,"PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; CREATE TABLE profile(origin TEXT PRIMARY KEY,value BLOB NOT NULL)")==SQLITE_OK);
     CHECK(sqlite3_prepare_v2(db,"PRAGMA journal_mode",-1,&statement,NULL)==SQLITE_OK);
@@ -61,6 +61,19 @@ static int database_program(const char *directory,int phase)
     CHECK(sqlite3_prepare_v2(db,"PRAGMA integrity_check",-1,&statement,NULL)==SQLITE_OK);
     CHECK(sqlite3_step(statement)==SQLITE_ROW && strcmp((const char*)sqlite3_column_text(statement,0),"ok")==0);
     CHECK(sqlite3_step(statement)==SQLITE_DONE && sqlite3_finalize(statement)==SQLITE_OK);
+    if(phase==1){
+        // Spill uncommitted pages to the main database. Deliberately leave the
+        // connection alive: component exit closes descriptors, not SQLite's
+        // transaction. The next fresh guest must recover the hot journal.
+        CHECK(sql(db,"PRAGMA synchronous=EXTRA; PRAGMA cache_size=1; BEGIN IMMEDIATE; UPDATE profile SET value=x'cc' WHERE origin='https://a.example'; UPDATE profile SET value=zeroblob(262177) WHERE origin='https://c.example'")==SQLITE_OK);
+        CHECK(sqlite3_db_cacheflush(db)==SQLITE_OK);
+        char journal[4096];CHECK(snprintf(journal,sizeof(journal),"%s-journal",path)>0);
+        int fd=open(journal,O_RDONLY);unsigned char magic[8];
+        static const unsigned char expected[]={0xd9,0xd5,0x05,0xf9,0x20,0xa1,0x63,0xd7};
+        CHECK(fd>=0 && read(fd,magic,sizeof(magic))==sizeof(magic) && memcmp(magic,expected,sizeof(magic))==0);
+        CHECK(close(fd)==0);
+        return 0;
+    }
     CHECK(sqlite3_close(db)==SQLITE_OK);
     if(phase!=0) CHECK(unlink(path)==0);
     return 0;
@@ -238,7 +251,13 @@ uint32_t aluminos_native_entry_v1(void)
     if(present!=0 && errno!=ENOENT)return 1;
     uint32_t result=0;
     if(present!=0) result=(uint32_t)filesystem_program("/native/c-program");
-    if(!result) result=(uint32_t)database_program("/native",present==0?1:0);
+    int phase=0;
+    if(present==0){
+        int hot=stat("/native/profile.db-journal",&persisted);
+        if(hot!=0 && errno!=ENOENT)return 1;
+        phase=hot==0?2:1;
+    }
+    if(!result) result=(uint32_t)database_program("/native",phase);
     if (result) return result;
     if (mkdir("/native/exit-finalizer",0700) != 0) return 1;
     exit_file=open("/native/exit-open",O_RDWR|O_CREAT|O_EXCL,0600);

@@ -80,25 +80,39 @@ def verify(before, after, git=False, step=None, sqlite_step=None):
     for name in ['/extent-probe', '/lost+found/nested', '/orphan-a', '/orphan-b']:
         if debugfs(before, 'cat '+name) != debugfs(after, 'cat '+name):
             raise ValueError('C workload modified unrelated file '+name)
-    for name in ['/', '/lost+found', *([] if git or sqlite_step==0 else ['/native'])]:
+    for name in ['/', '/lost+found', *([] if git or sqlite_step in (0,1) else ['/native'])]:
         if debugfs(before, 'ls -p '+name) != debugfs(after, 'ls -p '+name):
             raise ValueError('C workload left namespace changes at '+name)
     with before.open('rb') as a, after.open('rb') as b:
         a.seek(1024); b.seek(1024); old, new = a.read(1024), b.read(1024)
-    if not git and sqlite_step!=0 and old[12:20] != new[12:20]:
+    if not git and sqlite_step not in (0,1) and old[12:20] != new[12:20]:
         raise ValueError('C workload leaked blocks or inodes')
     if struct.unpack_from('<I', new, 96)[0] & 4 or struct.unpack_from('<I', new, 232)[0]:
         raise ValueError('C workload left recovery or orphan state')
-    if sqlite_step==0:
+    if sqlite_step in (0,1):
         entries={line.split('/')[5] for line in debugfs(after,'ls -p /native').decode().splitlines() if line.startswith('/')}
-        if entries!={'.','..','profile.db'}:raise ValueError('unexpected SQLite persistent namespace')
-        extracted=after.parent/'sqlite-oracle.db'
-        extracted.write_bytes(debugfs(after,'cat /native/profile.db'))
-        with sqlite3.connect(extracted.as_uri()+'?mode=ro',uri=True) as db:
+        if entries!={'.','..','profile.db', *(['profile.db-journal'] if sqlite_step==1 else [])}:raise ValueError('unexpected SQLite persistent namespace')
+        # Never recover the guest image or overwrite earlier oracle evidence.
+        directory=Path(tempfile.mkdtemp(prefix='sqlite-oracle-',dir=after.parent))
+        extracted=directory/'profile.db'
+        database=debugfs(after,'cat /native/profile.db')
+        extracted.write_bytes(database)
+        if sqlite_step==1:
+            journal=debugfs(after,'cat /native/profile.db-journal')
+            if len(journal)<512 or journal[:8]!=bytes.fromhex('d9d505f920a163d7'):
+                raise ValueError('missing hot SQLite journal header')
+            # Recover a copy; retain the exact raw main file and journal too.
+            (directory/'before.db').write_bytes(database)
+            (directory/'before.db-journal').write_bytes(journal)
+            (directory/'profile.db-journal').write_bytes(journal)
+        with sqlite3.connect(extracted.as_uri()+'?mode='+('rw' if sqlite_step==1 else 'ro'),uri=True) as db:
             if db.execute('PRAGMA integrity_check').fetchall()!=[('ok',)]:raise ValueError('SQLite integrity check failed')
             rows=db.execute('SELECT origin,value FROM profile ORDER BY origin').fetchall()
             if rows!=[('https://a.example',bytes.fromhex('000102ff')),('https://b.example',bytes.fromhex('040506')),('https://c.example',bytes(131089))]:
                 raise ValueError('SQLite persisted contents mismatch')
+        if sqlite_step==1:
+            if extracted.read_bytes()==database:raise ValueError('hot journal test did not restore any spilled main-file pages')
+            if (directory/'profile.db-journal').exists():raise ValueError('SQLite recovery did not remove hot journal')
         print('Persisted native SQLite database independently decoded and verified')
     if git:
         if debugfs(after, 'cat /native/repository/HEAD') != b'ref: refs/heads/main\n':
@@ -140,7 +154,7 @@ def verify(before, after, git=False, step=None, sqlite_step=None):
             if debugfs(after,'cat /native/checkout/tracked.bin')!=git_payload():raise ValueError('checkout content mismatch')
             print('Native Git index, tree and checked-out file independently verified')
         print('Independent host Git fsck and bare repository metadata verified')
-    elif sqlite_step!=0:
+    elif sqlite_step not in (0,1):
         print('C workload namespace and allocation counts verified')
     print('Unrelated content and clean mount verified')
 

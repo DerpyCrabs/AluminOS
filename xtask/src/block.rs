@@ -78,7 +78,7 @@ impl TestDisk {
         fs::write(disk.path.with_file_name("program-before.raw"),&disk.initial).map_err(|e|e.to_string())?;Ok(disk)
     }
     pub fn prepare_sqlite_step(&mut self,step:u8)->Result<(),String>{
-        if !self.program || self.git_program || step>1 || self.sqlite_step.map_or(step!=0,|old|step!=old+1){return Err("invalid SQLite stage transition".into())}
+        if !self.program || self.git_program || step>2 || self.sqlite_step.map_or(step!=0,|old|step!=old+1){return Err("invalid SQLite stage transition".into())}
         self.verify_identity()?;self.sqlite_step=Some(step);Ok(())
     }
     pub fn retain_sqlite_step(&self)->Result<(),String>{
@@ -187,7 +187,7 @@ impl TestDisk {
             let output=Command::new("python3").arg(script).arg(self.path.with_file_name("program-before.raw")).arg(&self.path).args(if self.git_program{vec!["--git".to_owned()]}else{vec![]}).args(self.git_step.map(|n|n.to_string())).args(self.sqlite_step.map(|n|vec!["--sqlite".to_owned(),n.to_string()]).unwrap_or_default()).output().map_err(|e|e.to_string())?;
             fs::write(self.path.with_file_name(self.git_step.map_or_else(||self.sqlite_step.map_or_else(||"program-oracle.log".to_owned(),|n|format!("sqlite-step-{n}-oracle.log")),|n|format!("git-step-{n}-oracle.log"))),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
             if !output.status.success(){return Err("C program filesystem oracle failed".into())}
-            return Ok(if self.git_program { "Git repository/namespace/unrelated content verified; e2fsck clean\n" } else if self.sqlite_step==Some(0) { "SQLite persistent rows and namespace independently verified; e2fsck clean\n" } else { "C program namespace/content/allocation counts verified; e2fsck clean\n" }.into())
+            return Ok(if self.git_program { "Git repository/namespace/unrelated content verified; e2fsck clean\n" } else if matches!(self.sqlite_step,Some(0|1)) { "SQLite committed rows and namespace independently verified (hot journal recovered on oracle copy when present); e2fsck clean\n" } else { "C program namespace/content/allocation counts verified; e2fsck clean\n" }.into())
         }
         if self.namespace{
             let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/namespace_oracle.py");

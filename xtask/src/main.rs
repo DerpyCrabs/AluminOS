@@ -556,7 +556,7 @@ fn boot(root:&Path,invocation:&Path,inputs:&Path,arch:Arch,fat:&Path,case:ImageC
     if case==ImageCase::CxxExt4{
         xtask::block::authenticate_sources_for_arch(root,arch)?;
         let mut disk=xtask::block::TestDisk::create_ext4_program(fat.parent().ok_or("SQLite disk directory")?)?;
-        for step in 0..2{
+        for step in 0..3{
             disk.prepare_sqlite_step(step)?;
             boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk))?;
             disk.retain_sqlite_step()?;
