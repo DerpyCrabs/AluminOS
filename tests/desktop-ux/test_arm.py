@@ -1,3 +1,4 @@
+import sys
 """ARM provisioning safety controls; no emulator or personal display is used."""
 import importlib.util
 import json
@@ -126,106 +127,22 @@ class ArmProvisioning(unittest.TestCase):
                 adapter.socket.shutdown.assert_called_once_with(socket.SHUT_RDWR)
                 receipt=json.loads((session.run/'failure-registers.json').read_text())
                 self.assertTrue(receipt['transport_retired']);self.assertIn('TimeoutError',receipt['error'])
-    def test_explicit_reserve_candidate_preserves_default_and_rejects_wrong_hash(self):
-        with patch.dict(os.environ,{'ALUMINOS_ARM_BROWSER_CANDIDATE':'ambient-unaccepted','ALUMINOS_ARM_TRIAL_STORE':'/ambient'}):
-            selected,store=arm.selection()
-        self.assertEqual(selected,arm.CANDIDATE)
-        self.assertEqual(store,arm.PLATFORM/'target/cxx-trials')
-        self.assertEqual(arm.selection(arm.RESERVE_COMMIT_CANDIDATE,Path('/owned/store')),
-                         (arm.RESERVE_COMMIT_CANDIDATE,Path('/owned/store')))
-        for value in ['', 'missing-hash',arm.RESERVE_COMMIT_CANDIDATE.replace('a809','a808'),
-                      arm.RESERVE_COMMIT_CANDIDATE.upper(),
-                      'presentationhandoff01@55c3eb4425b5b7a98f0ef921a54b381af95e6fe924480dbffdd8bab1346ea0e4']:
-            with self.subTest(value=value),self.assertRaises(ValueError):arm.selection(value,Path('/owned/store'))
-        with self.assertRaises(ValueError):arm.selection(arm.RESERVE_COMMIT_CANDIDATE)
-        with self.assertRaises(ValueError):arm.selection(arm.RESERVE_COMMIT_CANDIDATE,Path('relative'))
-        rust=(arm.ROOT/'xtask/src/desktop_media.rs').read_text()
-        for name in ['CANDIDATE','RESERVE_COMMIT_CANDIDATE','MEMORY_RUNTIME_CANDIDATE','MEMORY_RESERVE_CANDIDATE','IDLE_RETIREMENT_CANDIDATE','DOCUMENT_JOIN_CANDIDATE','PARSER_ABORT_CANDIDATE','GC_ENUMERATION_CANDIDATE']:
-            self.assertEqual(re.search(r'pub const '+name+r':&str="([^"]+)"',rust)[1],getattr(arm,name))
-
-    def test_memory05_exact_pair_needs_store_and_preserves_allocator_labels(self):
-        for candidate,policy in [(arm.MEMORY_RUNTIME_CANDIDATE,'eager'),(arm.MEMORY_RESERVE_CANDIDATE,'reserve/commit'),(arm.IDLE_RETIREMENT_CANDIDATE,'reserve/commit'),(arm.DOCUMENT_JOIN_CANDIDATE,'reserve/commit'),(arm.PARSER_ABORT_CANDIDATE,'reserve/commit'),(arm.GC_ENUMERATION_CANDIDATE,'reserve/commit')]:
-            self.assertEqual(arm.selection(candidate,Path('/owned/store')),(candidate,Path('/owned/store')))
-            self.assertEqual(arm.allocator_policy(candidate),policy)
-            for store in [None,Path('relative')]:
-                with self.assertRaises(ValueError):arm.selection(candidate,store)
-            for bad in [candidate.upper(),candidate[:-1]+'0',candidate.split('@')[0],candidate.replace('01@','02@')]:
-                with self.assertRaises(ValueError):arm.selection(bad,Path('/owned/store'))
-        self.assertEqual(arm.allocator_policy(arm.CANDIDATE),'eager')
-        self.assertEqual(arm.allocator_policy(arm.RESERVE_COMMIT_CANDIDATE),'reserve/commit')
-
-    def test_idle_retirement_is_exact_opt_in_without_ambient_default_change(self):
-        self.assertEqual(arm.IDLE_RETIREMENT_CANDIDATE,'idle-retirement099-draft01@9671dfa1e2ff070f66ec3b0950ad9e519bdcc206639c6a277117bdc256302384')
-        with patch.dict(os.environ,{'ALUMINOS_ARM_BROWSER_CANDIDATE':arm.IDLE_RETIREMENT_CANDIDATE,'ALUMINOS_ARM_TRIAL_STORE':'/owned/store'}):
-            self.assertEqual(arm.selection(),(arm.CANDIDATE,arm.PLATFORM/'target/cxx-trials'))
-        for bad in [arm.IDLE_RETIREMENT_CANDIDATE+'@extra',arm.IDLE_RETIREMENT_CANDIDATE.replace('draft01','draft02')]:
-            with self.assertRaises(ValueError):arm.selection(bad,Path('/owned/store'))
-
-    def test_document_join_is_exact_opt_in_without_ambient_default_change(self):
-        candidate='document-join9671-draft01@745cf09858e838b50cc3e06350f5aa2c0b9113a97f24d099e8c6d09df37bde37'
-        self.assertEqual(arm.selection(candidate,Path('/owned/store')),(candidate,Path('/owned/store')))
-        self.assertEqual(arm.DOCUMENT_JOIN_CANDIDATE,candidate)
-        with patch.dict(os.environ,{'ALUMINOS_ARM_BROWSER_CANDIDATE':arm.DOCUMENT_JOIN_CANDIDATE,'ALUMINOS_ARM_TRIAL_STORE':'/owned/store'}):
-            self.assertEqual(arm.selection(),(arm.CANDIDATE,arm.PLATFORM/'target/cxx-trials'))
-        for bad in [arm.DOCUMENT_JOIN_CANDIDATE+'@extra',arm.DOCUMENT_JOIN_CANDIDATE.replace('draft01','draft02')]:
-            with self.assertRaises(ValueError):arm.selection(bad,Path('/owned/store'))
-
-    def test_parser_abort_is_exact_opt_in_without_ambient_default_change(self):
-        candidate='parser-abort745-draft01@0cdfaa87f122bd8c38582b778b7f95bd5af1885ed3ae5fc13ae374151d84179f'
-        self.assertEqual(arm.PARSER_ABORT_CANDIDATE,candidate)
-        self.assertEqual(arm.selection(candidate,Path('/owned/store')),(candidate,Path('/owned/store')))
-        with patch.dict(os.environ,{'ALUMINOS_ARM_BROWSER_CANDIDATE':candidate,'ALUMINOS_ARM_TRIAL_STORE':'/owned/store'}):
-            self.assertEqual(arm.selection(),(arm.CANDIDATE,arm.PLATFORM/'target/cxx-trials'))
-        for bad in [candidate+'@extra',candidate.replace('draft01','draft02')]:
-            with self.assertRaises(ValueError):arm.selection(bad,Path('/owned/store'))
-
-    def test_gc_enumeration_is_exact_opt_in_without_ambient_default_change(self):
-        candidate='gc-enumeration0cdf-draft01@238df6324a417e6950f72108a9de1287bb55ac231a6c6a2d236c1a668de4b0ad'
-        self.assertEqual(arm.GC_ENUMERATION_CANDIDATE,candidate)
-        self.assertEqual(arm.selection(candidate,Path('/owned/store')),(candidate,Path('/owned/store')))
-        with patch.dict(os.environ,{'ALUMINOS_ARM_BROWSER_CANDIDATE':candidate,'ALUMINOS_ARM_TRIAL_STORE':'/owned/store'}):
-            self.assertEqual(arm.selection(),(arm.CANDIDATE,arm.PLATFORM/'target/cxx-trials'))
-        for bad in [candidate+'@extra',candidate.replace('draft01','draft02')]:
-            with self.assertRaises(ValueError):arm.selection(bad,Path('/owned/store'))
-
-    def test_wrong_isa_and_descriptor_hash_reject_before_kvm_or_build(self):
-        for candidate in [arm.RESERVE_COMMIT_CANDIDATE,arm.MEMORY_RUNTIME_CANDIDATE,arm.MEMORY_RESERVE_CANDIDATE,arm.IDLE_RETIREMENT_CANDIDATE,arm.DOCUMENT_JOIN_CANDIDATE,arm.PARSER_ABORT_CANDIDATE,arm.GC_ENUMERATION_CANDIDATE]:
-            with patch.object(arm.platform,'machine',return_value='x86_64'),patch.object(arm,'sha') as digest:
-                with self.assertRaises(RuntimeError):arm.inspect('/assets',candidate=candidate,trial_store=Path('/owned/store'))
-                digest.assert_not_called()
-            with patch.object(arm.platform,'machine',return_value='aarch64'),patch.object(arm,'inputs',return_value={'candidate':Path('/descriptor')}),patch.object(arm,'sha',return_value='0'*64),patch.object(arm.os,'open') as kvm:
-                with self.assertRaisesRegex(ValueError,'input mismatch: candidate'):
-                    arm.inspect('/assets',candidate=candidate,trial_store=Path('/owned/store'))
-                kvm.assert_not_called()
-        with patch.object(arm,'inspect') as inspect,patch.object(arm,'ignored') as output:
-            with self.assertRaises(ValueError):arm.build('/assets','/output',candidate='wrong')
-            inspect.assert_not_called();output.assert_not_called()
-
-    def test_actual_build_plan_forwards_explicit_candidate_and_equal_legacy_policy(self):
-        for candidate,store in [(arm.CANDIDATE,arm.PLATFORM/'target/cxx-trials')]+[
-                (candidate,Path('/owned/immutable-store')) for candidate in
-                [arm.RESERVE_COMMIT_CANDIDATE,arm.MEMORY_RUNTIME_CANDIDATE,arm.MEMORY_RESERVE_CANDIDATE,arm.IDLE_RETIREMENT_CANDIDATE,arm.DOCUMENT_JOIN_CANDIDATE,arm.PARSER_ABORT_CANDIDATE,arm.GC_ENUMERATION_CANDIDATE]]:
-            with tempfile.TemporaryDirectory(dir=arm.ROOT/'target',prefix='arm-candidate-plan-') as directory:
-                with patch.dict(os.environ,{'CARGO_HOME':'/owned/cache','ALUMINOS_NATIVE_IDLE_POLICY':'deadline'}),patch.object(arm,'inspect',return_value={}) as inspect,patch.object(arm.subprocess,'run',side_effect=RuntimeError('captured plan')) as child:
-                    with self.assertRaisesRegex(RuntimeError,'captured plan'):
-                        arm.build('/assets',Path(directory)/'build',candidate=candidate,trial_store=store)
-                env=child.call_args.kwargs['env']
-                self.assertEqual(env['ALUMINOS_ARM_BROWSER_CANDIDATE'],candidate)
-                self.assertEqual(env['ALUMINOS_ARM_TRIAL_STORE'],str(store))
-                self.assertEqual(env['ALUMINOS_NATIVE_IDLE_POLICY'],'legacy')
-                self.assertEqual(env['ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS'],'0')
-                self.assertEqual(env['ALUMINOS_AUDIO_BROWSER_MEMORY'],'8192')
-                self.assertEqual(env['CARGO_BUILD_JOBS'],'2')
-                self.assertEqual(env['CARGO_HOME'],'/owned/cache')
-                inspect.assert_called_once_with('/assets',arm.PLATFORM,candidate,store)
+    def test_old_engine_build_modes_are_removed(self):
+        self.assertEqual(set(arm.inputs()),{'qemu','slirp','code','vars','rom'})
+        for name in ('CANDIDATE','selection','allocator_policy','inspect','build'):
+            self.assertFalse(hasattr(arm,name),name)
+        for mode in ('build','inspect'):
+            result=subprocess.run([sys.executable,str(Path(arm.__file__)),mode],capture_output=True)
+            self.assertEqual(result.returncode,2)
+            self.assertIn(b'invalid choice',result.stderr)
 
     def test_closed_hardware_uses_kvm_headless_physical_input_and_unix_endpoints(self):
         args=arm.build_command('/owned/runtime','/owned/run','/owned/fat')
         def value(name):return args[args.index(name)+1]
         self.assertEqual(value('-accel'),'kvm');self.assertEqual(value('-cpu'),'host')
         self.assertEqual(value('-m'),'8192M');self.assertEqual(value('-smp'),'4')
-        single=arm.build_command('/owned/runtime','/owned/run','/owned/fat',cpus=1)
-        self.assertEqual(single[single.index('-smp')+1],'1')
+        with self.assertRaises(ValueError):
+            arm.build_command('/owned/runtime','/owned/run','/owned/fat',cpus=1)
         self.assertEqual(value('-display'),'none');self.assertIn('-S',args)
         self.assertIn('virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off,xres=1920,yres=1080',args)
         self.assertIn('virtio-keyboard-pci,disable-legacy=on,disable-modern=off',args)

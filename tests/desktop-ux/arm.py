@@ -27,23 +27,11 @@ metrics=importlib.util.module_from_spec(metrics_spec);metrics_spec.loader.exec_m
 
 ROOT=Path(__file__).resolve().parents[2]
 PLATFORM=Path('/home/crab/Projects/AluminOS-platform-d72254c1')
-CANDIDATE='osrasterinterface01@d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c'
-RESERVE_COMMIT_CANDIDATE='osreservecommit-perf01@a809f323dfa9ec3a79dd6a3ef5804e287674cc5a90fc76a118e6bb4762addc42'
-MEMORY_RUNTIME_CANDIDATE='contextinitialized-runtime01@cb26a4377a1fe6315e9c70902d36140ffdf5c9586cc6da1e8184a7d66a393411'
-MEMORY_RESERVE_CANDIDATE='contextinitialized-reserve01@099cbabbc7f07d0a96641cfd5b506f145782b5bfb10b32cddfdb362ca2bf2f5d'
-IDLE_RETIREMENT_CANDIDATE='idle-retirement099-draft01@9671dfa1e2ff070f66ec3b0950ad9e519bdcc206639c6a277117bdc256302384'
-DOCUMENT_JOIN_CANDIDATE='document-join9671-draft01@745cf09858e838b50cc3e06350f5aa2c0b9113a97f24d099e8c6d09df37bde37'
-PARSER_ABORT_CANDIDATE='parser-abort745-draft01@0cdfaa87f122bd8c38582b778b7f95bd5af1885ed3ae5fc13ae374151d84179f'
-GC_ENUMERATION_CANDIDATE='gc-enumeration0cdf-draft01@238df6324a417e6950f72108a9de1287bb55ac231a6c6a2d236c1a668de4b0ad'
-COMPILER='4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1'
-COMMANDS='8c379556e3fe4ddc9bb50d994d832a377e8eeaec0a9bad6320f4b85a62c038a9'
-AUDIO='a993ca7b844e132c599cdc2163f6aafda9ce74f2cd3998df1540aeaf06717113'
 QEMU='37194bd1f3474a2b04fe375e3259ac8d816a690c9a49799f864bd331c4b773ee'
 SLIRP='8323b74b15d0636350d559cdbf38ad9b8460f20580c1a45e9cad02ffe1164e0e'
 CODE='edc5918cad7caa122afc3d35867a4ffd4b2dcd7f44a6122433315bfa17dbd943'
 VARS='b3b855c5a80310168051164986855692d1bdb06e67619856177965cd87c6774f'
 ROM='547afbe25102dd113e6c6c20a84d135e252ad2ba0d35521c097abbe16b85c29a'
-LIMINE=PLATFORM/'target/xtask/logs/run-1793421330902986012-947199/source/target/xtask/deps/limine-12.9.4/limine-binary.tar.xz'
 
 def sha(path):
     with Path(path).open('rb') as source:return hashlib.file_digest(source,'sha256').hexdigest()
@@ -53,98 +41,18 @@ def ignored(path):
     if not any(path.is_relative_to(ROOT/name) for name in ('target','artifacts')):raise ValueError('owned ignored output required')
     return path
 
-def selection(candidate=None,trial_store=None,platform_root=PLATFORM):
-    candidate=CANDIDATE if candidate is None else candidate
-    if candidate not in (CANDIDATE,RESERVE_COMMIT_CANDIDATE,MEMORY_RUNTIME_CANDIDATE,MEMORY_RESERVE_CANDIDATE,IDLE_RETIREMENT_CANDIDATE,DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE,GC_ENUMERATION_CANDIDATE):raise ValueError('exact explicitly admitted ARM candidate required')
-    if candidate!=CANDIDATE and trial_store is None:raise ValueError('nondefault candidate requires an explicit immutable trial store')
-    store=Path(trial_store) if trial_store is not None else Path(platform_root)/'target/cxx-trials'
-    if not store.is_absolute():raise ValueError('absolute trial store required')
-    return candidate,store
-
-def allocator_policy(candidate):
-    return 'reserve/commit' if candidate in (RESERVE_COMMIT_CANDIDATE,MEMORY_RESERVE_CANDIDATE,IDLE_RETIREMENT_CANDIDATE,DOCUMENT_JOIN_CANDIDATE,PARSER_ABORT_CANDIDATE,GC_ENUMERATION_CANDIDATE) else 'eager'
-
-def inputs(platform_root=PLATFORM,candidate=None,trial_store=None):
+# Engine builds go through scripts/remote.sh and ALUMINOS_CURRENT_ENGINE.
+# This module freezes only the independently pinned host VM runtime.
+def inputs(platform_root=PLATFORM):
     base=Path(platform_root).resolve()
-    candidate,store=selection(candidate,trial_store,base)
-    return {'candidate':store/candidate.split('@',1)[0]/'descriptor.json',
-        'compiler':base/'target/audio-cxx/work/host/usr/lib/llvm-19/bin/clang++',
-        'commands':base/'target/audio-cxx/compile_commands.json',
-        'audio':base/'target/audio-cxx/NativePlaybackStream-v6.o',
-        'qemu':base/'target/audio-qemu-network/build/qemu-system-aarch64',
+    return {'qemu':base/'target/audio-qemu-network/build/qemu-system-aarch64',
         'slirp':base/'target/audio-lib/libslirp.so.0.4.0',
         'code':ROOT/'toolchains/firmware/arm/evidence/artifacts/AAVMF_CODE.no-net.fd',
         'vars':ROOT/'toolchains/firmware/arm/evidence/artifacts/AAVMF_VARS.no-net.fd',
         'rom':ROOT/'toolchains/firmware/arm/qemu-evidence/vgabios-ramfb.bin'}
 
-def inspect(assets,platform_root=PLATFORM,candidate=None,trial_store=None):
-    if platform.machine()!='aarch64':raise RuntimeError('ARM lane requires an actual aarch64 host')
-    candidate,store=selection(candidate,trial_store,platform_root)
-    paths=inputs(platform_root,candidate,store)
-    expected={'candidate':candidate.split('@')[1],'compiler':COMPILER,'commands':COMMANDS,'audio':AUDIO,
-        'qemu':QEMU,'slirp':SLIRP,'code':CODE,'vars':VARS,'rom':ROM}
-    rows={}
-    for name,path in paths.items():
-        digest=sha(path)
-        if digest!=expected[name]:raise ValueError('authenticated ARM input mismatch: '+name)
-        rows[name]={'path':str(path),'sha256':digest,'bytes':path.stat().st_size}
-    assets=Path(assets).resolve()
-    if not (assets/'index.html').is_file() or any(p.is_symlink() for p in assets.rglob('*')):raise ValueError('regular exact shared shell assets required')
-    fd=os.open('/dev/kvm',os.O_RDWR)
-    try:api=fcntl.ioctl(fd,0xae00,0)
-    finally:os.close(fd)
-    if api!=12:raise RuntimeError('unexpected KVM API')
-    return {'target':'aarch64','host':platform.node(),'uname':list(platform.uname()),'host_cpus':os.cpu_count(),
-        'loadavg':Path('/proc/loadavg').read_text().strip(),'meminfo':Path('/proc/meminfo').read_text(),
-        'cpuinfo':Path('/proc/cpuinfo').read_text(),'kvm_api_version':api,'kvm_enabled_attestation':'query-kvm required at actual launch',
-        'wall_ns':time.time_ns(),'monotonic_ns':time.monotonic_ns(),'inputs':rows,
-        'shell_assets':{str(p.relative_to(assets)):sha(p) for p in sorted(assets.rglob('*')) if p.is_file()},
-        'profile':{'case':'browser-desktop-media','shell':True,'input_probe':False,'guest_mib':8192,'guest_cpus':4,
-            'accelerator':'kvm','cpu':'host','display':'none','local_desktop_feature':False,'verbose_diagnostics':True,
-            'automatic_library_launch':False,'local_desktop_raster_demand_growth':False,
-            'comparison':'per-platform current behavior; diagnostic/auto-launch/heap policy differs from x86 local desktop',
-            'native_closure':candidate,'allocator_policy':allocator_policy(candidate),
-            'native_adapter_capacity_delta':'ARM native adapter capacities unchanged; x86 native-capacity derivative is not substituted'}}
-
-def build(assets,output,platform_root=PLATFORM,candidate=None,trial_store=None):
-    candidate,store=selection(candidate,trial_store,platform_root)
-    preflight=inspect(assets,platform_root,candidate,store)
-    output=ignored(output);output.mkdir(parents=True,exist_ok=False)
-    record(output/'preflight.json',preflight)
-    base=Path(platform_root).resolve();paths=inputs(base,candidate,store)
-    env=dict(os.environ,CARGO_BUILD_JOBS='2',CARGO_NET_OFFLINE='true',
-        CARGO_HOME=os.environ.get('CARGO_HOME','/home/crab/Projects/AluminOS-parent-idle-review/target/cargo-home'),
-        PATH='/home/crab/.cargo/bin:'+str(base/'target/platform-bin')+':'+os.environ.get('PATH',''),
-        ALUMINOS_ARM_TRIAL_STORE=str(store),ALUMINOS_ARM_BROWSER_CANDIDATE=candidate,
-        ALUMINOS_SHELL='1',ALUMINOS_AUDIO_BROWSER_MEMORY='8192',ALUMINOS_DERP_ORIGIN='http://127.0.0.1:31983',
-        ALUMINOS_AUDIO_QEMU=str(paths['qemu']),ALUMINOS_AUDIO_SLIRP=str(paths['slirp']),
-        ALUMINOS_AUDIO_PLATFORM=str(paths['audio'])+'@'+AUDIO,
-        ALUMINOS_SHELL_COMPILE_COMMANDS=str(paths['commands']),ALUMINOS_SHELL_ASSETS=str(Path(assets).resolve()),
-        ALUMINOS_LIMINE_ARCHIVE=str(LIMINE),ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS='0',ALUMINOS_NATIVE_IDLE_POLICY='legacy')
-    for name in ('ALUMINOS_LOCAL_DESKTOP','ALUMINOS_SHELL_INPUT','ALUMINOS_PAGE_LOAD','ALUMINOS_INPUT_LATENCY',
-        'ALUMINOS_DERP_ROOT','ALUMINOS_DEADLINE_TRACE','ALUMINOS_AUDIO_CONTROL_TEST','ALUMINOS_AUDIO_NEGATIVE',
-        'ALUMINOS_AUDIO_LIFECYCLE','ALUMINOS_AUDIO_TEARDOWN','ALUMINOS_X86_BROWSER_CANDIDATE','ALUMINOS_X86_TRIAL_STORE'):
-        env.pop(name,None)
-    command=['/home/crab/.cargo/bin/cargo','+nightly-2026-10-26','xtask','build','--target','aarch64','--case','browser-desktop-media']
-    record(output/'command.json',{'argv':command,'cwd':str(ROOT),'environment':{k:v for k,v in env.items() if k.startswith(('ALUMINOS_','CARGO_')) or k=='PATH'}})
-    before=set((ROOT/'target/xtask/logs').glob('run-*'))
-    with (output/'build.log').open('wb') as log:subprocess.run(command,cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
-    created=set((ROOT/'target/xtask/logs').glob('run-*'))-before
-    if len(created)!=1:raise RuntimeError('build invocation is ambiguous')
-    invocation=created.pop();fat=invocation/'build/aarch64-browser-desktop-media/fat'
-    if not fat.is_dir():
-        candidates=list((invocation/'build').rglob('fat'))
-        if len(candidates)!=1:raise RuntimeError('built FAT is ambiguous')
-        fat=candidates[0]
-    result={'invocation':str(invocation),'fat':str(fat),'kernel_sha256':sha(fat/'kernel'),
-        'source_manifest_sha256':sha(invocation/'source-manifest.json'),
-        'fat_files':{str(p.relative_to(fat)):{'sha256':sha(p),'bytes':p.stat().st_size} for p in sorted(fat.rglob('*')) if p.is_file()},
-        'post_build_loadavg':Path('/proc/loadavg').read_text().strip(),'ready_to_launch':True,'launched':False}
-    record(output/'image.json',result);print(json.dumps(result,indent=2))
-    return result
-
 def build_command(runtime,run,fat,width=1920,height=1080,cpus=4):
-    if type(cpus) is not int or cpus not in (1,4):raise ValueError("desktop CPU count must be 1 or 4")
+    if type(cpus) is not int or cpus != 4:raise ValueError("desktop requires four CPUs")
     runtime,run,fat=map(lambda p:Path(p).resolve(),(runtime,run,fat))
     if not 1<=width<=0xffffffff or not 1<=height<=0xffffffff:raise ValueError('invalid GPU extent')
     return [str(runtime/'qemu-system-aarch64'),'-machine','virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off',
@@ -548,21 +456,13 @@ def _run_flow(image_json,backend,runtime,output,width=1920,height=1080,stop=None
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__);sub=parser.add_subparsers(dest='mode',required=True)
-    p=sub.add_parser('inspect');p.add_argument('--assets',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
-    p.add_argument('--candidate');p.add_argument('--trial-store',type=Path)
-    p=sub.add_parser('build');p.add_argument('--assets',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
-    p.add_argument('--candidate');p.add_argument('--trial-store',type=Path)
     p=sub.add_parser('runtime');p.add_argument('--output',type=Path,required=True)
     p=sub.add_parser('run');p.add_argument('--image',type=Path,required=True);p.add_argument('--backend',type=Path,required=True);p.add_argument('--runtime',type=Path,required=True);p.add_argument('--output',type=Path,required=True)
-    p.add_argument('--cpus',type=int,choices=(1,4),default=4)
+    p.add_argument('--cpus',type=int,choices=(4,),default=4)
     p.add_argument('--stages',help='affected subset; initial and cleanup always run')
     p.add_argument('--strict-stop-plan',type=Path);p.add_argument('--strict-stop-plan-sha256')
     args=parser.parse_args()
-    if args.mode=='inspect':
-        result=inspect(args.assets,candidate=args.candidate,trial_store=args.trial_store)
-        out=ignored(args.output);out.parent.mkdir(parents=True,exist_ok=True);record(out,result)
-    elif args.mode=='build':build(args.assets,args.output,candidate=args.candidate,trial_store=args.trial_store)
-    elif args.mode=='runtime':freeze_runtime(args.output)
+    if args.mode=='runtime':freeze_runtime(args.output)
     else:
         result=run_flow(args.image,args.backend,args.runtime,args.output,strict_stop_plan=args.strict_stop_plan,strict_stop_plan_sha256=args.strict_stop_plan_sha256,cpus=args.cpus,stages=args.stages)
         print(json.dumps(result,indent=2))
