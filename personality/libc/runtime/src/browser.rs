@@ -290,6 +290,31 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             other => code(other),
         }
     }
+    pub unsafe fn readlinkat(&self,fd:i32,path:*const c_char,buffer:*mut c_void,max:usize,length:*mut isize)->i32{
+        self.check();code((||{
+            valid(length,1)?;if max==0{return Err(Error::Invalid)}
+            let path=unsafe{string(path,PATH_MAX)}?;if path.is_empty(){return Err(Error::Missing)}
+            // C may reuse its pathname buffer as the destination. Finish the
+            // source copy before forming the mutable output slice.
+            let mut path_bytes=[0;PATH_MAX];path_bytes[..path.len()].copy_from_slice(path);let path=&path_bytes[..path.len()];
+            let output=unsafe{output(buffer,max)}?;let mut scratch=[0;PATH_MAX];
+            let (parent,count)=self.state(|s|->Result<_>{
+                if path[0]==b'/'{return Ok((None,0))}
+                if fd!=-100{return Ok((Some(s.fds.pin(fd)?),0))}
+                if let Some(cwd)=&s.cwd{return Ok((Some(Arc::clone(cwd)),0))}
+                Ok((None,absolute(&s.cwd_path[..s.cwd_len],path,&mut scratch)?.len()))
+            })?;
+            let result=(||{
+                if let Some(parent)=&parent{
+                    if self.backend.metadata(parent)?.kind!=FileKind::Directory{return Err(Error::NotDirectory)}
+                    self.backend.relative_readlink(parent,path,output)
+                }else{self.backend.readlink(if count==0{path}else{&scratch[..count]},output)}
+            })();
+            {let _mask=self.backend.mask();drop(parent);}
+            let count=result?;if count>max{return Err(Error::Io)}
+            unsafe{length.write(count as isize)};Ok(())
+        })())
+    }
     pub unsafe fn unlinkat(&self, fd:i32, path:*const c_char, flags:i32)->i32 {
         self.check();
         code((|| {

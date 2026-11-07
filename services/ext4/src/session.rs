@@ -437,7 +437,7 @@ impl<D:BlockDevice> ReadSession<D> {
             State::LinkRead(mut op)=>match op.poll(){
                 Ok(None)=>{self.state=State::LinkRead(op);Ok(None)},
                 Ok(Some(bytes))=>{let (device,ranges)=op.into_parts()?;self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::ReadLink(bytes)))},
-                Err(Error::Unsupported)=>{let (device,ranges)=op.into_parts()?;self.state=State::Idle(device,ranges);Err(Error::Unsupported)},
+                Err(e @ (Error::Unsupported|Error::NotSymlink))=>{let (device,ranges)=op.into_parts()?;self.state=State::Idle(device,ranges);Err(e)},
                 Err(e)=>Err(e),
             },
             State::Creating(mut op,parent,directory)=>match op.poll(){

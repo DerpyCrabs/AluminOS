@@ -580,7 +580,11 @@ macro_rules! export_runtime {
             max: usize,
             length: *mut isize,
         ) -> i32 {
-            $slot.get().unsupported()
+            unsafe { $slot.get().readlinkat(-100,path,buffer,max,length) }
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_libc_v1_Readlinkat(fd:i32,path:*const core::ffi::c_char,buffer:*mut core::ffi::c_void,max:usize,length:*mut isize)->i32{
+            unsafe { $slot.get().readlinkat(fd,path,buffer,max,length) }
         }
         #[unsafe(no_mangle)]
         #[allow(unused_variables)]

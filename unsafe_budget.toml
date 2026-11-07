@@ -291,7 +291,7 @@ version = 1
 "personality/libc/runtime/src/reservations.rs" = 6 # Decommit boundary and numeric test-only reservation fixture.
 "personality/libc/runtime/src/boundary.rs" = 45
 "personality/libc/runtime/src/descriptors.rs" = 0
-"personality/libc/runtime/src/exports.rs" = 231
+"personality/libc/runtime/src/exports.rs" = 233
 "personality/libc/runtime/src/lib.rs" = 0
 "personality/libc/runtime/src/lifecycle.rs" = 0
 "personality/libc/runtime/src/memory.rs" = 1
@@ -338,7 +338,7 @@ version = 1
 # Browser activation/capability reviews; register exact RSP observation relocation
 # under arch/x86_64, not generic kernel assembly. Narrow relocation review pending.
 "kernel/src/browser_guest.rs" = 43
-"personality/libc/runtime/src/browser.rs" = 41
+"personality/libc/runtime/src/browser.rs" = 44
 "personality/libc/runtime/src/directory.rs" = 0
 "services/filesystem/src/archive.rs" = 0
 "services/filesystem/tests/archive.rs" = 0

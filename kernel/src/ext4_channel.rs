@@ -71,6 +71,11 @@ impl<'c, 'h> File<'c, 'h> {
         let _mask = Mask::new(self.channel.host);
         match result? { SessionEvent::Created { directory, inode } if directory == self.id => Ok(inode), _ => Err(Error::Corrupt) }
     }
+    pub fn readlink_checked(&self,name:&str,output:&mut[u8],access:aluminos_ext4::OpenAccess)->Result<usize,Error>{
+        let request={let _mask=Mask::new(self.channel.host);Request::ReadLinkChecked{directory:self.id,name:entry_name(name)?,access}};
+        let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
+        match result?{SessionEvent::ReadLink(bytes)=>{let count=bytes.len().min(output.len());output[..count].copy_from_slice(&bytes[..count]);Ok(count)},_=>Err(Error::Corrupt)}
+    }
     pub fn readlink(&self, name: &str, output: &mut [u8]) -> Result<usize, Error> {
         let request = { let _mask = Mask::new(self.channel.host); Request::ReadLink { directory: self.id, name: entry_name(name)? } };
         let result = self.channel.call(self.thread, request);

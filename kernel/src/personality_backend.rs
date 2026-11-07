@@ -933,6 +933,14 @@ mod production {
             #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.sync(data_only)}
             let _=(file,data_only);Err(Error::Unsupported)
         }
+        fn readlink(&self,bytes:&[u8],output:&mut[u8])->Result<usize>{
+            #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{return mount.readlink(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,output)}
+            let _=(bytes,output);Err(Error::Unsupported)
+        }
+        fn relative_readlink(&self,parent:&OwnedFile,bytes:&[u8],output:&mut[u8])->Result<usize>{
+            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(parent)?{return self.disk()?.ok_or(Error::BadHandle)?.relative_readlink(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,output)}
+            let _=(parent,bytes,output);Err(Error::Unsupported)
+        }
         fn remove(&self,bytes:&[u8],directory:bool)->Result<()>{
             #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{return mount.remove(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,directory,self.time()?)}
             let _=(bytes,directory);Err(Error::Unsupported)

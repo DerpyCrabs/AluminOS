@@ -23,6 +23,7 @@ impl<D:BlockDevice> ReadLink<D>{
         let mut op=Self{reader:None,device:Some(device),ranges:Some(ranges),physical:0,length:0,done:false,inline:None};op.admit(inode,&s)?;Ok(op)
     }
     fn admit(&mut self,inode:crate::Inode,s:&[u8])->Result<(),Error>{
+        if inode.mode&0xf000!=0xa000{self.done=true;return Err(Error::NotSymlink)}
         let capacity=self.device.as_ref().ok_or(Error::State)?.geometry().sectors*512;
         let owner=(self.ranges.as_ref().ok_or(Error::State)? as *const ReservedRanges).cast_mut().cast();
         let rc=unsafe{aluminos_ext4_symlink_view(s.as_ptr().cast(),s.len(),capacity,inode.number,inode.raw.as_ptr().cast(),256,valid,owner,&mut self.physical)};if rc==-95{self.done=true;}status(rc)?;

@@ -26,6 +26,7 @@ pub enum Request {
     RelativeMetadata { parent: FileId, path: String, follow: bool },
     Read { file: FileId, offset: u64, length: usize },
     ReadDirectory { file: FileId, cursor: Option<DirectoryCursor> },
+    ReadLinkChecked { directory:FileId,name:String,access:crate::OpenAccess },
     ReadLink { directory: FileId, name: String },
     /// Lookup and optional creation complete before another request executes.
     /// A creation-only policy error is applied only when the name is absent.
@@ -56,7 +57,7 @@ impl Request {
             Self::OpenRelativeChecked{path,..}|Self::OpenChecked{path,..}|Self::Open{path,..}|Self::OpenRelative{path,..}|Self::PathMetadataChecked{path,..}|Self::RelativeMetadataChecked{path,..}|Self::PathMetadata{path,..}|Self::RelativeMetadata{path,..} => string(path,4096)?,
             Self::Read{length,..} => { if *length>65536{return Err(Error::Unsupported)} *length },
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
-            Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
+            Self::ReadLinkChecked{name,..}|Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
             Self::OpenOrCreateChecked{name,..}|Self::CreateOpenChecked{name,..}|Self::CreateChecked{name,..}|Self::Create{name,..}|Self::CreateOpen{name,..}|Self::RemoveChecked{name,..}|Self::Remove{name,..} => string(name,255)?,
             Self::Symlink{name,target,..} => {
                 if target.len()>4095{return Err(Error::Unsupported)}
@@ -207,6 +208,7 @@ impl<D:BlockDevice> Owner<D> {
             Request::RelativeMetadata{parent,path,follow}=>s.relative_metadata(parent,&path,follow)?,
             Request::Read{file,offset,length}=>s.read_at(file,offset,length)?,
             Request::ReadDirectory{file,cursor}=>s.read_directory(file,cursor)?,
+            Request::ReadLinkChecked{directory,name,access}=>{s.authorize_directory(directory,crate::OpenAccess{requested:1,..access})?;s.readlink(directory,&name)?;},
             Request::ReadLink{directory,name}=>s.readlink(directory,&name)?,
             Request::OpenOrCreateChecked{directory,name,create,access,follow}=>{
                 crate::file::namespace::validate_name(name.as_bytes())?;

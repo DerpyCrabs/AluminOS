@@ -2439,7 +2439,7 @@ fn symlink_creation_and_readlink_interoperate_for_inline_and_block_targets(){
         let writes=state.borrow().writes;
         for target in [&b""[..],&b"a\0b"[..],&vec![b'x';4096][..]]{assert_eq!(session.symlink(root,"bad",target,create_options()),Err(Error::Unsupported));}
         assert_eq!(state.borrow().writes,writes);
-        session.readlink(root,"lost+found").unwrap();let mut rejected=false;for _ in 0..1000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("readlink accepted directory")}}assert!(rejected);
+        session.readlink(root,"lost+found").unwrap();let mut rejected=false;for _ in 0..1000{match session.poll(){Ok(None)=>{},Err(Error::NotSymlink)=>{rejected=true;break},_=>panic!("readlink accepted directory")}}assert!(rejected);
         session.readlink(root,"missing").unwrap();let mut rejected=false;for _ in 0..1000{match session.poll(){Ok(None)=>{},Err(Error::NotFound)=>{rejected=true;break},_=>panic!("missing link")}}assert!(rejected);
         session.close(old).unwrap();if orphan{assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==old));}session.close(root).unwrap();assert!(session.release().is_ok());
         let path=save_image(&state.borrow(),&format!("symlink-{orphan}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(&path).output().unwrap();assert!(check.status.success(),"{:?}",check);
@@ -3592,4 +3592,23 @@ fn checked_creation_inherits_setgid_parent_for_files_and_nested_directories(){
     let mut session=owner.into_session().ok().unwrap();session.path_metadata("/shared/nested",true).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Metadata(m) if m.gid==77&&m.mode==0x45c0));
     for id in files{session.close(id).unwrap();}session.close(shared).unwrap();session.close(root).unwrap();assert!(session.release().is_ok());
     let path=save_image(&state.borrow(),"checked-setgid");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+}
+
+#[test]
+fn checked_readlink_requires_parent_search_but_never_follows_target(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenAccess,owner::{Owner,Request}};
+    for (mode,allowed) in [(0x4049u16,true),(0x4124u16,false)]{
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        patch_named_inode(&state,"/",2,|raw|raw[..2].copy_from_slice(&mode.to_le_bytes()));
+        let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        session.symlink(root,"readlink",b"/lost+found/missing",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        let writes=state.borrow().writes;let mut owner=Owner::new(session).ok().unwrap();
+        owner.submit(Request::ReadLinkChecked{directory:root,name:"readlink".into(),access:OpenAccess{uid:123,gid:456,requested:4}}).ok().unwrap();
+        for _ in 0..10000{if owner.poll(){break}}
+        let result=owner.take().unwrap().1;
+        if allowed{assert!(matches!(result,Ok(SessionEvent::ReadLink(bytes)) if bytes==b"/lost+found/missing"))}else{assert!(matches!(result,Err(Error::Denied)))}
+        assert_eq!(state.borrow().writes,writes);assert!(!owner.failed());
+        let mut session=owner.into_session().ok().unwrap();session.close(root).unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+    }
 }

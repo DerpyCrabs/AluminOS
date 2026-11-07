@@ -48,6 +48,22 @@ pub fn qualify(backend:&'static Backend,channel:&Channel<'_>,thread:&dyn Thread)
     unsafe{
         let allocation=allocate(37);if allocation.is_null(){return Err(n::Error::Exhausted)}
         allocation.cast::<u8>().write_bytes(0x5a,37);free(allocation);
+        let mut link=[0xa5u8;32];let mut link_length=-1;
+        checked!(aluminos_libc_v1_Readlink(c"/native/soft".as_ptr(),link.as_mut_ptr().cast(),link.len(),&mut link_length))?;
+        if link_length!=15||&link[..15]!=b"renamed/payload"||link[15]!=0xa5{return Err(n::Error::Io)}
+        let mut parent=-1;checked!(aluminos_libc_v1_Open(c"/native".as_ptr(),abi::O_DIRECTORY,0,&mut parent))?;
+        link.fill(0xa5);
+        checked!(aluminos_libc_v1_Readlinkat(parent,c"soft".as_ptr(),link.as_mut_ptr().cast(),4,&mut link_length))?;
+        if link_length!=4||&link[..4]!=b"rena"||link[4]!=0xa5{return Err(n::Error::Io)}
+        link_length=-7;
+        if aluminos_libc_v1_Readlinkat(parent,c"hard".as_ptr(),link.as_mut_ptr().cast(),32,&mut link_length)!=22||link_length!=-7{return Err(n::Error::Io)}
+        if aluminos_libc_v1_Readlinkat(-1,c"soft".as_ptr(),link.as_mut_ptr().cast(),32,&mut link_length)!=9{return Err(n::Error::Io)}
+        if aluminos_libc_v1_Readlink(c"/native/soft".as_ptr(),link.as_mut_ptr().cast(),0,&mut link_length)!=22{return Err(n::Error::Io)}
+        checked!(aluminos_libc_v1_Readlinkat(-1,c"/native/soft".as_ptr(),link.as_mut_ptr().cast(),32,&mut link_length))?;
+        link.fill(0);link[..12].copy_from_slice(b"/native/soft");
+        checked!(aluminos_libc_v1_Readlink(link.as_ptr().cast(),link.as_mut_ptr().cast(),32,&mut link_length))?;
+        if link_length!=15||&link[..15]!=b"renamed/payload"{return Err(n::Error::Io)}
+        checked!(aluminos_libc_v1_Close(parent))?;
         checked!(aluminos_libc_v1_Mkdir(c"/native/abi".as_ptr(),0o700))?;
         let mut directory=-1;checked!(aluminos_libc_v1_Open(c"/native/abi".as_ptr(),abi::O_DIRECTORY,0,&mut directory))?;
         let mut file=-1;checked!(aluminos_libc_v1_Openat(directory,c"payload".as_ptr(),2|0o100|0o200,0o600,&mut file))?;

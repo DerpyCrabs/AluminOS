@@ -301,6 +301,10 @@ pub unsafe trait NativeServices {
     /// May schedule; callers hold no table lock or IRQ mask.
     fn remove(&self, _path:&[u8], _directory:bool)->Result<()> { Err(Error::Unsupported) }
     fn relative_remove(&self, _parent:&Self::OwnedFile, _path:&[u8], _directory:bool)->Result<()> { Err(Error::Unsupported) }
+    /// Copy the final symlink's bytes, truncating to output capacity; no NUL is
+    /// appended. Check parent search authority, not access to the link target.
+    fn readlink(&self,_path:&[u8],_output:&mut[u8])->Result<usize>{Err(Error::Unsupported)}
+    fn relative_readlink(&self,_parent:&Self::OwnedFile,_path:&[u8],_output:&mut[u8])->Result<usize>{Err(Error::Unsupported)}
     fn open(&self, path: &[u8], options: OpenOptions) -> Result<Self::OwnedFile>;
     fn read_at(&self, file: &Self::OwnedFile, offset: u64, output: &mut [u8]) -> Result<usize>;
     /// Append selection and writing must be atomic against all opens of the file.

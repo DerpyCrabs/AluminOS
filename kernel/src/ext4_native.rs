@@ -80,6 +80,19 @@ impl<'c,'h> Mount<'c,'h>{
         let parent=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
         parent.create_checked(name,options,access).map(|_|()).map_err(error)
     }
+    pub fn readlink(&self,path:&str,output:&mut[u8])->native::Result<usize>{
+        let (prefix,name)=Self::parent_name(path,true)?;
+        let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:1};
+        let parent=self.channel.open_owned_checked(self.thread,prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
+        parent.readlink_checked(name,output,access).map_err(error)
+    }
+    pub fn relative_readlink(&self,parent:&File<'c,'h>,path:&str,output:&mut[u8])->native::Result<usize>{
+        if parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
+        parent.directory_authority(false)?;let (prefix,name)=Self::parent_name(path,false)?;
+        let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:1};
+        let parent=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
+        parent.readlink_checked(name,output,access).map_err(error)
+    }
     pub fn remove(&self,path:&str,directory:bool,now:Timestamp)->native::Result<()>{
         if !self.maximum.write{return Err(Error::Denied)}
         let (seconds,nanos)=mutation_time(now)?;let (prefix,name)=Self::parent_name(path,true)?;
@@ -264,6 +277,7 @@ fn error(source: aluminos_ext4::Error) -> Error {
         Ext4::Denied => Error::Denied, Ext4::NotDirectory => Error::NotDirectory, Ext4::NotFound => Error::Missing, Ext4::Exists => Error::AlreadyExists,
         Ext4::NotEmpty => Error::DirectoryNotEmpty, Ext4::NoSpace => Error::NoSpace,
         Ext4::TooManyLinks => Error::TooManyLinks, Ext4::SymlinkLoop => Error::SymlinkLoop,
+        Ext4::NotSymlink => Error::Invalid,
         Ext4::Unsupported => Error::Unsupported,
         Ext4::Io(aluminos_block::Error::Resources) => Error::Exhausted,
         Ext4::Io(aluminos_block::Error::ReadOnly) => Error::ReadOnly,
