@@ -185,7 +185,10 @@ pub fn qualify<D: BlockDevice+'static>(owner: Owner<D>, host: &'static Bootstrap
                     let mount=crate::ext4_native::Mount::new(channel,thread,1,1000,1000,
                         aluminos_native_services::Permissions{read:true,write:true,execute:true});
                     crate::ext4_libc::qualify(host,mount,now).map_err(|_|"libc mount descriptors")?;
-                    qualify_backend(host,frames,service.channel(),scheduler).map_err(|_|"production ext4 backend")?;
+                    qualify_backend(host,frames,service.channel(),scheduler).map_err(|_|{
+                        #[cfg(not(feature="test-cxx"))] if let Some(error)=crate::ext4_abi::failure(){return error}
+                        "production ext4 backend"
+                    })?;
                     Ok(())
                 })();
                 if let Err(error) = result { failure.set(Some(error)); }
@@ -351,5 +354,7 @@ fn qualify_backend(host:&'static BootstrapHost,frames:&'static Frames,channel:&'
     while channel.retirement_status().0!=0{scheduler.yield_now();}
     backend.remove(b"/native/backend",true)?;
     if !matches!(backend.open(b"/native/backend",n::OpenOptions{create:false,..options}),Err(n::Error::Missing)){return Err(n::Error::Io)}
+    #[cfg(not(feature="test-cxx"))]
+    crate::ext4_abi::qualify(backend,channel,scheduler)?;
     Ok(())
 }

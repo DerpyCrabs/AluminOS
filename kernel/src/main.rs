@@ -26,6 +26,8 @@ mod ext4_runtime;
 mod ext4_service;
 #[cfg(feature="test-ext4-namespace")]
 mod ext4_libc;
+#[cfg(all(feature="test-ext4-namespace",not(feature="test-cxx")))]
+mod ext4_abi;
 #[cfg(feature="native-ext4")]
 mod ext4_channel;
 #[cfg(feature="native-ext4")]

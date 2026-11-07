@@ -807,3 +807,5 @@ version = 1
 "kernel/src/ext4_libc.rs" = 2 # Scoped descriptor qualification adapter and uninhabited page lease.
 
 "kernel/src/ext4_service.rs" = 0 # Borrowed fixed-home service; no lifetime widening.
+
+"kernel/src/ext4_abi.rs" = 4 # Retained ABI activation, exact allocator header, caller-owned C buffers.
