@@ -218,6 +218,11 @@ fn qualify_outputs(gpu:&mut RetainedDisplay) {
     use aluminos_scene::{Color,Content,Frame,Node,Point,Rect,Scene};
     unsafe extern "C" {fn aluminos_nvk_scene_readback_output(scene:*mut c_void,index:u32,out:*mut u8,bytes:usize,stride:usize)->i32;}
     let mut renderer=SceneRenderer::new(gpu).expect("multi-output compositor");
+    unsafe extern "C" {fn aluminos_nvk_scene_qualify_borrowed(scene:*mut c_void)->bool;}
+    // SAFETY: idle renderer retains the device/queue throughout both borrowed
+    // sessions; subsequent frames below exercise that same device after teardown.
+    assert!(unsafe {aluminos_nvk_scene_qualify_borrowed(renderer.native.as_ptr())},"application-device compositor pixels and teardown");
+    crate::cxx_guest::output(b"AluminOS: borrowed-device compositor pixel verification passed\n");
     let extents=renderer.output_extents().to_vec();let count=extents.len();
     let mut x=0;let mut viewports=Vec::new();
     for &(width,height) in &extents {viewports.push(Rect{x,y:0,width,height});x+=width as i32;}

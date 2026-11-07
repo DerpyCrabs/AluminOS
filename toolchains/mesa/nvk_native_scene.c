@@ -4,6 +4,9 @@
 #include "nvk_native_timestamps.h"
 #include "nvk_native_composite.h"
 #include "nvk_device.h"
+#include "nvk_physical_device.h"
+#include "vk_queue.h"
+#include "vk_instance.h"
 #include "nvk_entrypoints.h"
 #include <stdlib.h>
 #include <stdio.h>
@@ -46,7 +49,7 @@ struct aluminos_nvk_scene {
    bool timing_valid;
    struct aluminos_nvk_draw *draws;
    uint32_t draw_capacity;
-   bool recording, pending, rendering, failed;
+   bool recording, pending, rendering, failed, borrowed_device;
 };
 static struct aluminos_nvk_target *target(struct aluminos_nvk_scene *s)
 {
@@ -56,11 +59,13 @@ static struct aluminos_nvk_target *target(struct aluminos_nvk_scene *s)
 
 VkResult aluminos_nvk_scene_budget(struct aluminos_nvk_scene *s, uint64_t *total, uint64_t *available)
 {
+   if (!s->owner) return VK_ERROR_FEATURE_NOT_PRESENT;
    return aluminos_nvk_owner_callbacks()->sysmem_budget(s->owner, total, available);
 }
 
 VkResult aluminos_nvk_scene_memory_usage(struct aluminos_nvk_scene *s, uint64_t *sysmem, uint64_t *vram)
 {
+   if (!s->owner) return VK_ERROR_FEATURE_NOT_PRESENT;
    uint64_t total, available;
    VkResult result = aluminos_nvk_owner_callbacks()->sysmem_budget(s->owner, &total, &available);
    if (result != VK_SUCCESS) return result;
@@ -106,11 +111,87 @@ void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
          destroy_surface(s,surface);
       }
       aluminos_nvk_compositor_destroy(s->device, &s->compositor);
-      nvk_DestroyDevice(s->device, NULL);
+      if (!s->borrowed_device) nvk_DestroyDevice(s->device, NULL);
    }
-   if (s->instance) nvk_DestroyInstance(s->instance, NULL);
+   if (s->instance && !s->borrowed_device) nvk_DestroyInstance(s->instance, NULL);
    if (s->owner) aluminos_nvk_owner_destroy(s->owner);
    free(s->outputs); free(s->draws); free(s);
+}
+
+/* Rendering resources belong to this scene; the Vulkan device may belong to
+ * an application. This keeps swapchain composition on the producer's device,
+ * without passing foreign VkImage handles into the desktop device. */
+static VkResult initialize_scene_rendering(struct aluminos_nvk_scene *s)
+{
+   VkResult result;
+#define CHECK(call) do { result=(call); if(result!=VK_SUCCESS) return result; } while(0)
+   struct aluminos_nvk_scanout_info mode;
+   CHECK(aluminos_nvk_present_info(s->device, &mode));
+   /* Descriptor allocation limit is a resource admission policy, not a window
+    * or monitor identity. Exhaustion is reported and never silently drops UI. */
+   CHECK(aluminos_nvk_compositor_create(s->device, &s->heaps, mode.width, mode.height, mode.format, 4096, &s->compositor));
+   uint32_t outputs=0;
+   CHECK(aluminos_nvk_output_count(nvk_device_from_handle(s->device)->nvkmd,&outputs));
+   if (!outputs || outputs>4) {return VK_ERROR_INITIALIZATION_FAILED;}
+   s->outputs=calloc(outputs,sizeof(*s->outputs));
+   if (!s->outputs) {return VK_ERROR_OUT_OF_HOST_MEMORY;}
+   s->output_count=outputs;
+   for (uint32_t i=1;i<outputs;i++) {
+      struct aluminos_nvk_scanout_info other;
+      CHECK(aluminos_nvk_present_output_info(s->device,i,&other));
+      if (other.format!=mode.format) {return VK_ERROR_FORMAT_NOT_SUPPORTED;}
+      CHECK(aluminos_nvk_target_create(s->device,&s->heaps,&s->compositor,other.width,other.height,&s->outputs[i].target));
+   }
+   VkCommandPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = 0 };
+   CHECK(VK(s)->CreateCommandPool(s->device, &pool, NULL, &s->pool));
+   VkCommandBufferAllocateInfo commands = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = s->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+   CHECK(VK(s)->AllocateCommandBuffers(s->device, &commands, &s->cmd));
+   VkFenceCreateInfo fence = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+   CHECK(VK(s)->CreateFence(s->device, &fence, NULL, &s->fence));
+   if (s->timestamp_bits && s->timestamp_period > 0) {
+      VkQueryPoolCreateInfo queries = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+         .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 3 };
+      CHECK(VK(s)->CreateQueryPool(s->device, &queries, NULL, &s->timestamps));
+   }
+
+   CHECK(aluminos_nvk_enable_async(nvk_device_from_handle(s->device)->nvkmd));
+   return VK_SUCCESS;
+#undef CHECK
+}
+
+VkResult aluminos_nvk_scene_create_on_device(VkDevice device, VkQueue queue, struct aluminos_nvk_scene **out)
+{
+   if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+   *out=NULL;
+   if (!device || !queue) return VK_ERROR_INITIALIZATION_FAILED;
+   struct nvk_device *dev=nvk_device_from_handle(device);
+   struct vk_queue *q=vk_queue_from_handle(queue);
+   if (q->base.device!=&dev->vk || q->queue_family_index!=0) return VK_ERROR_FEATURE_NOT_PRESENT;
+   struct aluminos_nvk_scene *s=calloc(1,sizeof(*s));
+   if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   s->device=device; s->queue=queue; s->borrowed_device=true; s->video_queue_family=UINT32_MAX;
+   VkPhysicalDevice physical=nvk_physical_device_to_handle(nvk_device_physical_mut(dev));
+   s->instance=vk_instance_to_handle(nvk_device_physical_mut(dev)->vk.instance);
+   PFN_vkGetPhysicalDeviceMemoryProperties memory=(void *)nvk_GetInstanceProcAddr(s->instance,"vkGetPhysicalDeviceMemoryProperties");
+   PFN_vkGetPhysicalDeviceProperties properties_fn=(void *)nvk_GetInstanceProcAddr(s->instance,"vkGetPhysicalDeviceProperties");
+   PFN_vkGetPhysicalDeviceQueueFamilyProperties families=(void *)nvk_GetInstanceProcAddr(s->instance,"vkGetPhysicalDeviceQueueFamilyProperties");
+   VkResult result=VK_ERROR_INITIALIZATION_FAILED;
+   if (!memory || !properties_fn || !families) goto fail;
+   memory(physical,&s->heaps);
+   VkPhysicalDeviceProperties properties;
+   properties_fn(physical,&properties);
+   VkQueueFamilyProperties family;
+   uint32_t count=1;
+   families(physical,&count,&family);
+   if (!count || family.timestampValidBits>64) goto fail;
+   s->timestamp_bits=family.timestampValidBits; s->timestamp_period=properties.limits.timestampPeriod;
+   result=initialize_scene_rendering(s);
+   if (result!=VK_SUCCESS) goto fail;
+   *out=s; return VK_SUCCESS;
+fail:
+   aluminos_nvk_scene_destroy(s); return result;
 }
 
 VkResult aluminos_nvk_scene_create(void *borrowed, const struct aluminos_nvk_memory_ops *ops,
@@ -170,38 +251,7 @@ VkResult aluminos_nvk_scene_create(void *borrowed, const struct aluminos_nvk_mem
    VK(s)->GetDeviceQueue(s->device, 0, 0, &s->queue);
    s->video_queue_family=video_family;
    if(video_family!=UINT32_MAX)VK(s)->GetDeviceQueue(s->device,video_family,0,&s->video_queue);
-   struct aluminos_nvk_scanout_info mode;
-   CHECK(aluminos_nvk_present_info(s->device, &mode));
-   /* Descriptor allocation limit is a resource admission policy, not a window
-    * or monitor identity. Exhaustion is reported and never silently drops UI. */
-   CHECK(aluminos_nvk_compositor_create(s->device, &s->heaps, mode.width, mode.height, mode.format, 4096, &s->compositor));
-   uint32_t outputs=0;
-   CHECK(aluminos_nvk_output_count(nvk_device_from_handle(s->device)->nvkmd,&outputs));
-   if (!outputs || outputs>4) {result=VK_ERROR_INITIALIZATION_FAILED;goto fail;}
-   s->outputs=calloc(outputs,sizeof(*s->outputs));
-   if (!s->outputs) {result=VK_ERROR_OUT_OF_HOST_MEMORY;goto fail;}
-   s->output_count=outputs;
-   for (uint32_t i=1;i<outputs;i++) {
-      struct aluminos_nvk_scanout_info other;
-      CHECK(aluminos_nvk_present_output_info(s->device,i,&other));
-      if (other.format!=mode.format) {result=VK_ERROR_FORMAT_NOT_SUPPORTED;goto fail;}
-      CHECK(aluminos_nvk_target_create(s->device,&s->heaps,&s->compositor,other.width,other.height,&s->outputs[i].target));
-   }
-   VkCommandPoolCreateInfo pool = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = 0 };
-   CHECK(VK(s)->CreateCommandPool(s->device, &pool, NULL, &s->pool));
-   VkCommandBufferAllocateInfo commands = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-      .commandPool = s->pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
-   CHECK(VK(s)->AllocateCommandBuffers(s->device, &commands, &s->cmd));
-   VkFenceCreateInfo fence = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-   CHECK(VK(s)->CreateFence(s->device, &fence, NULL, &s->fence));
-   if (s->timestamp_bits && s->timestamp_period > 0) {
-      VkQueryPoolCreateInfo queries = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-         .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 3 };
-      CHECK(VK(s)->CreateQueryPool(s->device, &queries, NULL, &s->timestamps));
-   }
-
-   CHECK(aluminos_nvk_enable_async(nvk_device_from_handle(s->device)->nvkmd));
+   CHECK(initialize_scene_rendering(s));
    *out = s;
    return VK_SUCCESS;
 fail:

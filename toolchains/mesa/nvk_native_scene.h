@@ -13,6 +13,11 @@ struct aluminos_nvk_surface;
  * display notifier; other outputs may render while that flip remains pending. */
 VkResult aluminos_nvk_scene_create(void *, const struct aluminos_nvk_memory_ops *,
    const struct aluminos_nvk_render_info *, struct aluminos_nvk_scene **);
+/* Application-owned device/queue must outlive the scene. Call and submit on
+ * the externally synchronized graphics queue; destruction releases only scene
+ * resources, never the borrowed instance/device. */
+VkResult aluminos_nvk_scene_create_on_device(VkDevice, VkQueue, struct aluminos_nvk_scene **);
+bool aluminos_nvk_scene_qualify_borrowed(struct aluminos_nvk_scene *);
 void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *);
 VkResult aluminos_nvk_scene_begin(struct aluminos_nvk_scene *);
 VkResult aluminos_nvk_scene_begin_output(struct aluminos_nvk_scene *, uint32_t);

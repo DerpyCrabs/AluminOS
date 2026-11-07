@@ -7,6 +7,8 @@ REQUIRED = {
     'nvk_CreateInstance', 'nvk_DestroyInstance', 'nvk_CreateDevice', 'nvk_DestroyDevice',
     'nvk_GetPhysicalDeviceMemoryProperties2', 'nvk_GetPhysicalDeviceQueueFamilyProperties2',
     'vk_common_GetPhysicalDeviceProperties2', 'vk_common_GetPhysicalDeviceFeatures2',
+    'nvk_CreateSwapchainKHR', 'nvk_DestroySwapchainKHR', 'nvk_GetSwapchainImagesKHR',
+    'nvk_AcquireNextImageKHR', 'nvk_QueuePresentKHR', 'nvk_GetPhysicalDeviceSurfaceCapabilitiesKHR',
     'nvk_AllocateMemory', 'nvk_CreateImage', 'nvk_CmdDraw', 'nvk_CmdDispatchBase',
     'vk_common_CmdCopyImageToBuffer2',
     'nvk_CreateVideoSessionKHR', 'vk_common_CreateVideoSessionParametersKHR',
