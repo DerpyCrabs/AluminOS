@@ -49,6 +49,11 @@ impl<T, V: Copy, const N: usize> Records<T, V, N> {
     pub fn find(&self, matches: impl Fn(V) -> bool) -> Option<V> {
         self.slots.lock().slice().iter().filter_map(|s| s.view).find(|v| matches(*v))
     }
+    /// Snapshot only: the caller must exclude future owner construction/use.
+    /// Reservations without published metadata are also active ownership.
+    pub fn all_unleased(&self, idle: impl Fn(V)->bool)->bool {
+        self.slots.lock().slice().iter().all(|s| !s.reserved && s.view.is_none_or(&idle))
+    }
     /// Quiescent owner removal: a concurrently leased record cannot be removed.
     pub fn remove(&self, index: usize) -> Option<T> {
         let mut slots = self.slots.lock();
@@ -83,6 +88,22 @@ impl<T, V: Copy, const N: usize> Drop for Lease<'_, T, V, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quiescence_rejects_unpublished_and_edited_owners() {
+        let records=Records::<usize,bool,1>::new();
+        assert!(records.all_unleased(|live|!live));
+        let mut lease=records.reserve().unwrap();
+        assert!(!records.all_unleased(|live|!live));
+        lease.set(1,false);
+        assert!(!records.all_unleased(|live|!live));
+        drop(lease);
+        assert!(records.all_unleased(|live|!live));
+        let mut lease=records.edit(|_|true).unwrap();
+        lease.update(true);drop(lease);
+        assert!(!records.all_unleased(|live|!live));
+        records.remove(0);
+        assert!(records.all_unleased(|live|!live));
+    }
     #[test]
     fn owner_edit_retains_identity_and_capacity_until_return() {
         let records = Records::<usize, usize, 1>::new();

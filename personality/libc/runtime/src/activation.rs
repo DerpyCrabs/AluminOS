@@ -258,6 +258,18 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             s.fds.retire()?;s.cwd=None;Ok(())
         })
     }
+    /// Close native filesystem capabilities at the final libc Exit boundary.
+    /// Normal exit has already run callbacks; _Exit/quick_exit deliberately
+    /// skip some or all callbacks. This never invokes application code.
+    /// Deferred native closes still require the filesystem owner to drain.
+    ///
+    /// # Safety
+    /// All other application tasks and file operations are quiescent. The
+    /// calling task must immediately terminate and no application or finalizer
+    /// may ever reenter this runtime after success (including skipped fini).
+    pub unsafe fn retire_files_on_exit(&self)->Result<()> {
+        self.state(|s|{s.fds.retire()?;s.cwd=None;Ok(())})
+    }
     pub(crate) fn check(&self) {
         if !self.admission.is_idle(self.cpu()) { self.backend.fatal(); }
     }

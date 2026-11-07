@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -112,8 +113,22 @@ int main(int argc, char **argv)
     return result ? 1 : 0;
 }
 #else
+static int exit_file;
+static void exit_finalizer(void)
+{
+    // Keep an unlinked file open through finalization. The terminal owner must
+    // close it and drain orphan retirement before the independent allocation
+    // count/e2fsck gate. Missing atexit execution leaves a visible directory.
+    if (write(exit_file, "exit", 4) != 4 || rmdir("/native/exit-finalizer") != 0)
+        _Exit(1);
+}
 uint32_t aluminos_native_entry_v1(void)
 {
-    return (uint32_t)filesystem_program("/native/c-program");
+    uint32_t result=(uint32_t)filesystem_program("/native/c-program");
+    if (result) return result;
+    if (mkdir("/native/exit-finalizer",0700) != 0) return 1;
+    exit_file=open("/native/exit-open",O_RDWR|O_CREAT|O_EXCL,0600);
+    if (exit_file<0 || unlink("/native/exit-open") != 0 || atexit(exit_finalizer) != 0) return 1;
+    exit(0);
 }
 #endif

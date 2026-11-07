@@ -254,6 +254,15 @@ impl Backend {
         }
         Ok(count)
     }
+    /// Single-scheduler supervisor check. The caller must exclude subsequent
+    /// child construction; a successful snapshot is not an SMP stop protocol.
+    pub fn reap_quiescent_children(&self)->Result<()> {
+        if !matches!(self.scheduler,aluminos_scheduler::home::Access::Local(_)){return Err(Error::Unsupported);}
+        self.reap()?;
+        let _mask=Mask::new(self.host);
+        if self.records.all_unleased(|r|!r.live && !r.prepared && !r.has_handle){Ok(())}
+        else {Err(Error::Busy)}
+    }
     /// # Safety
     /// Parent has stopped the whole component: no live/saved foreign execution,
     /// joiner, TCB/TLS pointer or destructor can access any child, including

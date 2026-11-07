@@ -659,6 +659,23 @@ fn c_boundary_semantics() {
     }
 }
 #[test]
+fn terminal_exit_closes_files_without_requiring_or_running_finalizers() {
+    unsafe {
+        let b=Box::leak(Box::new(Backend::new()));
+        let r=Runtime::<_,8,8,8>::new(b,config(),[Some((b.open(b"/input",abi::open(2,0).unwrap().native).unwrap(),Access::Read)),None,None]).unwrap();
+        r.initialize(&[],&[]).unwrap();
+        assert_eq!(r.retire_files(),Err(Error::Busy));
+        let before=b.files.get();
+        r.retire_files_on_exit().unwrap();
+        assert!(b.files.get()>before);
+        let before=b.files.get();
+        r.retire_files_on_exit().unwrap();
+        assert_eq!(b.files.get(),before);
+        // Skipped fini remains skipped; termination is not fake finalization.
+        assert_eq!(r.retire_files(),Err(Error::Busy));
+    }
+}
+#[test]
 fn activation_rejects_bad_vectors_and_policy() {
     unsafe {
         let b = Box::leak(Box::new(Backend::new()));

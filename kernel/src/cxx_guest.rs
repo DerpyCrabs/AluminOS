@@ -21,6 +21,7 @@ aluminos_libc_native_runtime::export_runtime!(RUNTIME, Backend, 64, ANONYMOUS_AL
 #[cfg(feature="test-cxx-threads")]
 mod child_threads {
     use super::*;
+    use aluminos_scheduler::Thread;
     use aluminos_libc_thread_runtime::{NativeServices,StackInfo};
     aluminos_libc_thread_runtime::export_threads!(THREADS,crate::personality_threads::Backend,early_fatal);
     unsafe fn register(tcb:*mut c_void,task:native::TaskId)->native::Result<()> {unsafe {RUNTIME.get().register_tcb(tcb,task)}}
@@ -48,7 +49,19 @@ mod child_threads {
         if !admitted {with_console(|c| {writeln!(c,"AluminOS: native-stack denied bounds={bounds:?} sp={sp:#x}").ok();});}
         admitted
     }
-    fn terminate(_:i32)->! {fatal()}
+    fn terminate(status:i32)->! {
+        // Qualification supports termination from the authentic initial task
+        // only, after every child has departed. Never abandon a live worker
+        // and then release its filesystem capabilities.
+        let initial=unsafe {INITIAL.load(Ordering::Acquire).as_ref()}.unwrap_or_else(||fatal());
+        if initial.scheduler.current_id()!=initial.id || unsafe {context::thread_pointer()}!=initial.tls.thread_pointer(){fatal();}
+        quiescent();
+        // SAFETY: sole remaining application task, no outstanding file calls.
+        // This is the final libc boundary; _Exit must not run skipped fini.
+        require(unsafe {RUNTIME.get().retire_files_on_exit()});
+        // SAFETY: no owner/guard survives this terminal scheduler switch.
+        unsafe {initial.scheduler.exit(Exit(status as usize))}
+    }
     // A poisoned Host cannot be consulted by the terminal thread-owner hook.
     fn thread_fatal()->! {arch::halt()}
     pub(super) unsafe fn install(host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler,
@@ -61,7 +74,7 @@ mod child_threads {
         require(unsafe {children.register_initial(id,stack,tls)});
         require(THREADS.install(children));
     }
-    pub(super) fn reap() {require(THREADS.get().reap());}
+    pub(super) fn quiescent() {require(THREADS.get().reap_quiescent_children());}
 }
 
 unsafe extern "C" {
@@ -358,9 +371,11 @@ pub unsafe fn run(
             #[cfg(feature="test-mesa")]
             let result = 0;
             #[cfg(feature="test-cxx-threads")]
-            child_threads::reap();
+            child_threads::quiescent();
             stage("fini");
             unsafe { aluminos_libc_v1_Fini(); }
+            #[cfg(feature="test-cxx-threads")]
+            child_threads::quiescent(); // Finalizers may have created workers.
             #[cfg(feature="test-cxx-ext4")]
             // SAFETY: this filesystem program has one application task; its
             // entry and finalizers returned and no further file calls follow.
