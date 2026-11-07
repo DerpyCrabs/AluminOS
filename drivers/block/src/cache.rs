@@ -104,7 +104,11 @@ impl<D:BlockDevice> Cache<D> {
             },
             Request::Read{sector,sectors}=>{
                 self.active=Some(Request::Read{sector,sectors});
-                if !self.dirty.is_empty(){self.drain()?}else{self.device.try_read(sector,sectors)?;self.stats.device_reads=self.stats.device_reads.saturating_add(1);self.stats.device_read_bytes=self.stats.device_read_bytes.saturating_add(u64::from(sectors)*SECTOR_BYTES as u64);self.flight=Some(Flight::Read{sector,sectors});}
+                // A read only depends on writes to its own range. Unrelated
+                // buffered writes stay coalescible until pressure or FLUSH.
+                let end=sector+u64::from(sectors);
+                let overlap=self.dirty.iter().any(|w|w.sector<end&&sector<w.sector+(w.bytes.len()/SECTOR_BYTES) as u64);
+                if overlap {self.drain()?}else{self.device.try_read(sector,sectors)?;self.stats.device_reads=self.stats.device_reads.saturating_add(1);self.stats.device_read_bytes=self.stats.device_read_bytes.saturating_add(u64::from(sectors)*SECTOR_BYTES as u64);self.flight=Some(Flight::Read{sector,sectors});}
                 Ok(None)
             },
             Request::Flush=>{

@@ -165,7 +165,7 @@ pub(crate) fn disable_msi(c:&mut impl Configuration,l:&MsiLayout)->Result<()> {
     }
     checked_write(c,l.capability+2,true,l.control)
 }
-#[cfg(all(not(test),feature="test-nvidia",target_arch="x86_64"))]
+#[cfg(all(not(test),feature="test-nvidia"))]
 pub(crate) struct MsiRoute {
     pub(crate) source:usize,
     pub(crate) layout:MsiLayout,
@@ -555,7 +555,7 @@ mod native {
         pub(crate) fn prepare_msix(&self) -> Result<MsixLayout> { self.host.device_prepare_msix(&self.id) }
         #[cfg(feature="test-smp-host")]
         pub(crate) fn activate_msix(&self, layout: &MsixLayout) -> Result<()> { self.host.device_activate_msix(&self.id, layout) }
-        #[cfg(all(feature="test-nvidia",target_arch="x86_64"))]
+        #[cfg(feature="test-nvidia")]
         pub(crate) fn enable_msi(&self,domain:&crate::dma::Domain<'_, '_>)->Result<MsiRoute> {
             if !domain.belongs_to(self) || !matches!(domain.evidence().topology,
                 aluminos_acpi::dma::Topology::NoRemappingTableReported) || self.address.segment!=0 {
@@ -563,7 +563,7 @@ mod native {
             }
             self.host.device_enable_msi(&self.id)
         }
-        #[cfg(all(feature="test-nvidia",target_arch="x86_64"))]
+        #[cfg(feature="test-nvidia")]
         pub(crate) fn disable_msi(&self,route:MsiRoute)->Result<()> {
             self.host.device_disable_msi(&self.id,&route)
         }

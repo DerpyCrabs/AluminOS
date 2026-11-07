@@ -164,6 +164,12 @@ mod hardware {
         _cpu: PhantomData<*mut ()>,
     }
     impl Runtime {
+        /// The current GIC bootstrap exposes no primary MSI allocator. Keep
+        /// admission in the platform boundary, not architecture branches in PCI.
+        #[cfg(feature="test-nvidia")]
+        pub(crate) fn allocate_primary_msi(&mut self)->Result<(aluminos_platform::Binding,aluminos_platform::MsiMessage),Error>{
+            Err(Error::Unsupported)
+        }
         /// Initialize once instead of calling irq_boot::smoke separately. Executes
         /// the identical smoke and keeps its tested controller, clock and binding.
         /// # Safety

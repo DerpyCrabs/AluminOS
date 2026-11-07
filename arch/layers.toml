@@ -3,8 +3,7 @@ version = 1
 current_milestone = "M1"
 # Explicit host-side tooling only; firmware runtime is not exempt.
 host_paths = [
-    # Retained host CMake compiler probe from the Linux comparison failure.
-    "toolchains/linux-comparison/evidence/build/vm/logs/failure-root-cross-03/CMakeFiles/3.30.5/CompilerIdC/CMakeCCompilerId.c","xtask", "scripts", "kernel/build.rs", "kernel/scheduler/build.rs", "personality/libc/runtime/build.rs", "personality/derp-desktop/build.rs", "tests/browser-services/build.rs", "firmware/acpi/build.rs", "toolchains/cxx/probe",
+    "xtask", "scripts", "kernel/build.rs", "kernel/scheduler/build.rs", "personality/libc/runtime/build.rs", "personality/derp-desktop/build.rs", "tests/browser-services/build.rs", "firmware/acpi/build.rs",
     # Compile-only architecture ABI/ELF fixtures, never native runtime objects.
     "personality/libc/runtime/abi/target.c", "tests/arm-libc-stat/src/lib.rs", "tests/arm-cxx-image/fixture.S",
     # Exact retained primary-source evidence (hash/provenance in test evidence).
@@ -20,7 +19,7 @@ host_paths = [
 
 [[layer]]
 path = "kernel"
-allow = ["apps/derp", "personality/derp-desktop", "spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/display", "drivers/audio", "drivers/hda", "drivers/block", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "services/ext4", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding"]
+allow = ["apps/derp", "personality/derp-desktop", "spin", "services/executor", "services/native", "limine", "firmware/acpi", "drivers/serial", "drivers/display", "drivers/audio", "drivers/hda", "drivers/block", "drivers/pci", "drivers/input", "drivers/virtio", "drivers/net", "services/interaction", "kernel/memory", "kernel/platform", "services/filesystem", "services/ext4", "ui/scene", "ui/desktop", "ui/text", "ui/font", "kernel/scheduler", "services/network", "services/tls", "personality/libc/runtime", "personality/libc/thread-runtime", "personality/browser-runtime", "personality/browser-services", "personality/browser-interaction", "services/http", "rustls", "unwinding", "toolchains/mesa/native/nak", "toolchains/mesa/native/bindings", "toolchains/mesa/native/nil"]
 [[layer]]
 path = "firmware/acpi"
 allow = []
@@ -59,7 +58,8 @@ allow = []
 
 [[layer]]
 path = "drivers/display"
-allow = ["kernel/memory", "ui/scene"]
+# IRQ observation is a typed platform value; the driver owns no controller.
+allow = ["kernel/memory", "kernel/platform", "ui/scene"]
 
 [[vendor]]
 path = "kernel/vendor/unwinding-0.2.10"
@@ -240,3 +240,63 @@ allow = ["services/executor"]
 [[layer]]
 path = "services/ext4"
 allow = ["drivers/block"]
+
+[[layer]]
+path = "toolchains/mesa/native/bindings"
+allow = ["toolchains/mesa/native/compiler"]
+
+[[layer]]
+path = "toolchains/mesa/native/compiler"
+allow = ["hashbrown"]
+
+[[layer]]
+path = "toolchains/mesa/native/compiler-proc"
+allow = ["syn", "quote", "proc-macro2", "unicode-ident"]
+
+[[layer]]
+path = "toolchains/mesa/native/hash"
+allow = ["hashbrown", "rustc-hash"]
+
+[[layer]]
+path = "toolchains/mesa/native/headers"
+allow = []
+
+[[layer]]
+path = "toolchains/mesa/native/ir-proc"
+allow = ["toolchains/mesa/native/compiler-proc", "syn", "quote", "proc-macro2", "unicode-ident"]
+
+[[layer]]
+path = "toolchains/mesa/native/latencies"
+allow = []
+
+[[layer]]
+path = "toolchains/mesa/native/nak"
+allow = ["paste", "hashbrown", "toolchains/mesa/native/hash", "toolchains/mesa/native/compiler", "toolchains/mesa/native/bindings", "toolchains/mesa/native/util", "toolchains/mesa/native/headers", "toolchains/mesa/native/latencies", "toolchains/mesa/native/ir-proc", "toolchains/mesa/native/nvk"]
+
+[[layer]]
+path = "toolchains/mesa/native/nil"
+allow = ["paste", "toolchains/mesa/native/nil-bindings", "toolchains/mesa/native/util", "toolchains/mesa/native/headers"]
+
+[[layer]]
+path = "toolchains/mesa/native/nil-bindings"
+allow = []
+
+[[layer]]
+path = "toolchains/mesa/native/nvk"
+allow = ["toolchains/mesa/native/nvk-bindings", "toolchains/mesa/native/push", "toolchains/mesa/native/headers", "toolchains/mesa/native/hash", "paste"]
+
+[[layer]]
+path = "toolchains/mesa/native/nvk-bindings"
+allow = []
+
+[[layer]]
+path = "toolchains/mesa/native/push"
+allow = ["toolchains/mesa/native/headers"]
+
+[[layer]]
+path = "toolchains/mesa/native/util"
+allow = []
+
+[[layer]]
+path = "toolchains/cxx/current/native-runtime"
+allow = ["toolchains/cxx/current/LibJS/Rust", "toolchains/cxx/current/LibRegex/Rust", "toolchains/cxx/current/LibTextCodec/Rust", "toolchains/cxx/current/LibUnicode/Rust", "toolchains/cxx/current/LibGfx/Rust", "toolchains/cxx/current/LibURL/Rust", "toolchains/cxx/current/LibWeb/Bindings/Rust", "toolchains/cxx/current/LibWeb/ContentBlocker/Rust", "toolchains/cxx/current/LibWasm/Engine"]

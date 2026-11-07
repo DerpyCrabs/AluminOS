@@ -138,3 +138,6 @@ pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("cxx-ext4-launch-contract.txt");
 
 #[cfg(feature="test-browser-ext4")]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-ext4-launch-contract.txt");
+
+// Match this board's standalone CXX RAM launch contract.
+pub const CXX_LARGE_BOOT_ARENA: bool = true;

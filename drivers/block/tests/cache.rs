@@ -157,3 +157,20 @@ fn partial_batch_submission_failure_is_terminal_without_flush_or_release(){
     assert_eq!(s.borrow().writes,2);assert_eq!(s.borrow().flushes,0);assert_eq!(c.dirty_bytes(),2048);
     assert_eq!(c.poll(),Err(Error::Device));assert!(c.into_inner().is_err());
 }
+
+#[test]
+fn unrelated_cache_miss_does_not_force_buffered_writes_to_device() {
+    let (mut c,s)=setup();
+    write(&mut c,8,1,1);
+    assert_eq!(read(&mut c,0,1),vec![0;512]);
+    assert_eq!(s.borrow().writes,0);
+    assert_eq!(c.dirty_bytes(),512);
+    write(&mut c,8,1,2);
+    assert_eq!(c.stats().coalesced,1);
+    assert_eq!(read(&mut c,8,1),vec![2;512]);
+    assert_eq!(s.borrow().writes,1);
+    assert!(s.borrow().stable.iter().all(|&b|b==0));
+    c.try_flush().unwrap();
+    assert_eq!(complete(&mut c),Ok(Completion::Flush));
+    assert_eq!(&s.borrow().stable[4096..4608],&[2;512]);
+}

@@ -122,6 +122,14 @@ def check(root):
     for base, directories, names in os.walk(root, followlinks=False):
         if pathlib.Path(base) == root:
             directories[:] = [name for name in directories if name not in EXCLUDED_ROOTS]
+        elif (pathlib.Path(base) / 'Cargo.toml').is_file():
+            # Standalone crates generate their own Cargo target directory.
+            # Do not ignore arbitrary nested source directories named target:
+            # require Cargo's cache marker at the actual crate output root.
+            cache = pathlib.Path(base) / 'target'
+            marker = cache / 'CACHEDIR.TAG'
+            if marker.is_file() and marker.read_text(errors='replace').startswith('Signature: 8a477f597d28d172789f06886806bc55'):
+                directories[:] = [name for name in directories if name != 'target']
         files.extend(pathlib.Path(base) / name for name in names
                      if (pathlib.Path(base) / name).is_file()
                      and (pathlib.Path(base) != root or name not in EXCLUDED_ROOTS))

@@ -94,6 +94,9 @@ fn host_runner_allowed(host: &str, action: &str, target: &str) -> bool {
 fn enforce_runner(action: &str, target: &str, case: Option<ImageCase>) -> Result<()> {
     let hostname = String::from_utf8(Command::new("hostname").output()?.stdout)?;
     let host = hostname.trim();
+    if action=="run" && target=="x86_64" && case.is_some_and(|case|include_str!("../cpu-profiles.txt").lines().any(|profile|profile==case.id())) && host!="spark-a862" {
+        return Err("x86 CPU profile requires spark-2; Mind is the GPU/VFIO runner".into());
+    }
     if !host_runner_allowed(host, action, target)
         && !current_browser_runner_allowed(host,action,target,case,env::var_os("ALUMINOS_CURRENT_ENGINE").is_some())
         && !(host == "lunarempire" && action == "build" && target == "x86_64" && matches!(case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::BrowserNvidia))) {
@@ -104,7 +107,7 @@ fn enforce_runner(action: &str, target: &str, case: Option<ImageCase>) -> Result
     Ok(())
 }
 fn current_browser_runner_allowed(host:&str,action:&str,target:&str,case:Option<ImageCase>,current:bool)->bool {
-    current && host=="lunarempire" && action=="run" && target=="x86_64"
+    current && host=="spark-a862" && action=="run" && target=="x86_64"
         && matches!(case,Some(ImageCase::BrowserExt4|ImageCase::Browser|ImageCase::BrowserGoogle))
 }
 
@@ -1627,6 +1630,10 @@ fn run() -> Result<()> {
         checked(Command::new("cargo").args(["test", "--locked", "--manifest-path"]).arg(root.join("personality/libc/runtime/Cargo.toml")).arg("--target-dir").arg(root.join("target/libc-native-runtime")).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "xtask", "--test", "block", "--test", "block_x86", "--test", "browser"]).current_dir(&root))
     } else if action == "host-test" && selected_case == Some(ImageCase::Ext4Namespace) {
+        checked(Command::new("cargo").args(["test","-p","aluminos-platform-tests","--lib","service_publication"]).current_dir(&root))?;
+        for script in ["scripts/test-arch-check.py","personality/browser-shell/test_compile_inputs.py"] {
+            checked(Command::new("python3").arg(root.join(script)))?;
+        }
         checked(Command::new("cargo").args(["test","-p","xtask","--lib","--bin","xtask","--test","block","--test","block_x86"]).current_dir(&root))?;
         checked(Command::new("python3").arg(root.join("xtask/test_remote_display.py")))?;
         checked(Command::new("python3").arg(root.join("tests/browser-harness/test_contract.py")))?;
@@ -1800,10 +1807,10 @@ mod evidence_tests {
     }
     #[test]
     fn current_engine_is_scoped_to_native_qualification() {
-        assert!(current_browser_runner_allowed("lunarempire","run","x86_64",Some(ImageCase::Browser),true));
-        assert!(!current_browser_runner_allowed("lunarempire","run","x86_64",Some(ImageCase::Browser),false));
+        assert!(current_browser_runner_allowed("spark-a862","run","x86_64",Some(ImageCase::Browser),true));
+        assert!(!current_browser_runner_allowed("spark-a862","run","x86_64",Some(ImageCase::Browser),false));
         assert!(!current_browser_runner_allowed("desktop","run","x86_64",Some(ImageCase::Browser),true));
-        assert!(!current_browser_runner_allowed("lunarempire","run","x86_64",Some(ImageCase::BrowserNvidia),true));
+        assert!(!current_browser_runner_allowed("spark-a862","run","x86_64",Some(ImageCase::BrowserNvidia),true));
         for action in ["build", "run", "test"] {
             for case in [ImageCase::Cxx, ImageCase::MesaNvidia, ImageCase::Browser, ImageCase::BrowserGoogle] {
                 assert!(current_engine_profile(action, "x86_64", Some(case)));

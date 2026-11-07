@@ -1292,8 +1292,8 @@ pub extern "C" fn aluminos_compositor_v1_tick()->u32 {
         return 1;
     }
     if !owner.poll_input() {
-        // GPU completion still requires bounded polling until its IRQ is wired.
-        // Input and producer arrivals can end this fallback wait immediately.
+        // Render/display IRQs, input and producers notify this same epoch.
+        // The timer is a bounded recovery poll, not a mandatory frame delay.
         let deadline=compositor_deadline::next(owner.host.now_ns(),owner.compositor_deadline.load(Ordering::Relaxed)).unwrap_or_else(||owner.die());
         owner.compositor_wait.get().unwrap_or_else(||owner.die())
             .wait(&owner.compositor_epoch,observed,Some(deadline)).unwrap_or_else(|_|owner.die());

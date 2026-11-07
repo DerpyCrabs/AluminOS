@@ -96,21 +96,24 @@ impl RetainedDisplay{
  fn render_mask(&self){}
  fn shutdown(self)->Result<Evidence,()>{note("shutdown");Ok(Evidence{reclaimed_buffers:3,reclaimed_bytes:4096})}
 }
+mod browser_guest {pub fn native_failure(_:std::fmt::Arguments<'_>) {}}
 struct OwnedRenderer{renderer:Option<Session>,gpu:Option<Box<RetainedDisplay>>}
 impl OwnedRenderer{
+ fn capture_scanout(&mut self)->Result<(u32,u32,Vec<u8>),i32>{note("capture");Ok((1,1,vec![1,2,3,4]))}
+
 '''+into+'}\n'+drop+r'''
-struct Backend{pending:Vec<bool>,renderer:Option<OwnedRenderer>,device:Option<Box<RetainedDisplay>>,expected:Vec<Option<()>>,snapshot:Option<()>}
+struct Backend{pending:Vec<bool>,renderer:Option<OwnedRenderer>,device:Option<Box<RetainedDisplay>>,expected:Vec<Option<()>>,snapshot:Option<()>,final_snapshot:Option<Vec<u8>>,serials:[u64;2]}
 impl Backend{
 '''+shutdown+r'''
 }
-fn backend(pending:bool)->Backend{Backend{pending:vec![pending,false],renderer:Some(OwnedRenderer{renderer:Some(Session),gpu:Some(Box::new(RetainedDisplay))}),device:None,expected:vec![None,None],snapshot:Some(())}}
+fn backend(pending:bool)->Backend{Backend{pending:vec![pending,false],renderer:Some(OwnedRenderer{renderer:Some(Session),gpu:Some(Box::new(RetainedDisplay))}),device:None,expected:vec![None,None],snapshot:Some(()),final_snapshot:None,serials:[1,0]}}
 fn main(){
  let mut b=backend(true);assert_eq!(b.shutdown(),Err(-13));assert!(events().is_empty());
  b.pending=vec![false,true];assert_eq!(b.shutdown(),Err(-13));assert!(events().is_empty());
- b.pending.fill(false);assert_eq!(b.shutdown(),Ok((3,4096)));assert_eq!(events(),["session","shutdown","device"]);assert!(b.snapshot.is_some());
+ b.pending.fill(false);assert_eq!(b.shutdown(),Ok((3,4096)));assert_eq!(events(),["capture","session","shutdown","device"]);assert!(b.snapshot.is_some());assert_eq!(b.final_snapshot.as_deref(),Some(&[1,2,3,4][..]));
  assert_eq!(b.shutdown(),Err(-13));drop(b);assert!(events().is_empty());
- let mut b=Backend{pending:vec![false,false],renderer:None,device:Some(Box::new(RetainedDisplay)),expected:vec![None,None],snapshot:None};
- assert!(b.shutdown().is_ok());assert_eq!(events(),["shutdown","device"]);
+ let mut b=Backend{pending:vec![false,false],renderer:None,device:Some(Box::new(RetainedDisplay)),expected:vec![None,None],snapshot:None,final_snapshot:None,serials:[0,0]};
+ assert_eq!(b.shutdown(),Err(-13));assert!(events().is_empty());assert!(b.device.is_some());drop(b);assert_eq!(events(),["device"]);
  let b=backend(false);drop(b);assert_eq!(events(),["session","device"]);
 }
 '''

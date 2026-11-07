@@ -131,6 +131,14 @@ allow = []
                 self.rejects(f'{rel}: {message}')
                 (self.root / rel).unlink()
 
+    def test_standalone_cargo_generated_output_is_not_source(self):
+        self.put('kernel/target/CACHEDIR.TAG', 'Signature: 8a477f597d28d172789f06886806bc55\n')
+        self.put('kernel/target/debug/build/probe/out/probe.rs', 'unsafe fn generated() { asm!("nop"); }')
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (self.root/'kernel/target/CACHEDIR.TAG').unlink()
+        self.rejects('kernel/target/debug/build/probe/out/probe.rs:')
+
     def test_nested_output_names_require_budget(self):
         self.nested_source('fn f() {}', 'missing unsafe budget')
 

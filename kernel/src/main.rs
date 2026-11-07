@@ -35,6 +35,8 @@ mod ext4_channel;
 #[cfg(feature="native-ext4")]
 mod ext4_mount;
 #[cfg(feature="native-ext4")]
+mod service_publication;
+#[cfg(feature="native-ext4")]
 mod ext4_native;
 #[cfg(feature="test-block-fault")]
 mod block_fault;

@@ -2,7 +2,7 @@
 //! Transport discovery/authentication belongs to boot; ext4 validates on-disk
 //! geometry against the actual device before exposing a writable owner.
 #![forbid(unsafe_code)]
-use alloc::boxed::Box;
+use alloc::{boxed::Box,rc::Rc};
 use core::cell::Cell;
 use aluminos_acpi::host::Host;
 use aluminos_scheduler::{Exit,RunResult,Task,Thread,WaitToken};
@@ -25,9 +25,9 @@ pub fn mount(device:Transport,host:&BootstrapHost,cache_bytes:usize)->Result<Own
 }
 pub struct Running {
     pub service:&'static crate::ext4_service::Service<'static,Device>,
-    stop:&'static Cell<bool>,
-    finished:&'static Cell<bool>,
-    completion:&'static WaitToken,
+    stop:Rc<Cell<bool>>,
+    finished:Rc<Cell<bool>>,
+    completion:Rc<WaitToken>,
     task:aluminos_scheduler::JoinHandle,
 }
 impl Running{
@@ -37,18 +37,23 @@ impl Running{
     }
     pub fn start_clients(owner:Owner,host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler,
         clients:Option<&'static crate::personality_backend::NativeSchedulerAccess>)->Result<Self,&'static str>{
-        let service=Box::leak(Box::new(crate::ext4_service::Service::new(host,scheduler.scheduler_id(),owner).map_err(|_|"ext4 service")?));
+        // Retain all owners normally until the scheduler has accepted the task.
+        // No task can run while this caller holds the bootstrap allocation mask.
+        let mut service=Box::new(crate::ext4_service::Service::new(host,scheduler.scheduler_id(),owner).map_err(|_|"ext4 service")?);
         if let Some(clients)=clients{service.share(clients).map_err(|_|"ext4 client scheduler registry")?;}
-        let service:&'static crate::ext4_service::Service<'static,Device>=service;
-        let stop:&'static Cell<bool>=Box::leak(Box::new(Cell::new(false)));
-        let finished:&'static Cell<bool>=Box::leak(Box::new(Cell::new(false)));
-        let completion:&'static WaitToken=Box::leak(Box::new(WaitToken::new().map_err(|_|"ext4 completion token")?));
+        let stop=Rc::new(Cell::new(false));
+        let finished=Rc::new(Cell::new(false));
+        let completion=Rc::new(WaitToken::new().map_err(|_|"ext4 completion token")?);
         let stack=Box::new(PageStack::allocate(frames,64).map_err(|_|"ext4 owner stack")?);
         let tls=Box::new(ProbeTls::allocate(frames,1).map_err(|_|"ext4 owner TLS")?);
-        let task=scheduler.spawn(stack,tls,Task::new(move|thread|{
-            let exit=Exit(if service.run(thread,||stop.get()).is_ok(){0}else{1});
-            finished.set(true);thread.wake(completion,true);exit
-        })).map_err(|_|"ext4 service task")?;
+        let (task_stop,task_finished,task_completion)=(stop.clone(),finished.clone(),completion.clone());
+        let (service,task)=crate::service_publication::after_spawn(service,|task_service|{
+            scheduler.spawn(stack,tls,Task::new(move|thread|{
+                let service=task_service.get().expect("ext4 service published before dispatch");
+                let exit=Exit(if service.run(thread,||task_stop.get()).is_ok(){0}else{1});
+                task_finished.set(true);thread.wake(&task_completion,true);exit
+            })).map_err(|_|"ext4 service task")
+        })?;
         Ok(Self{service,stop,finished,completion,task})
     }
     /// Shutdown from a native client task. Park on owner completion; never run
@@ -58,7 +63,7 @@ impl Running{
         let deadline=host.now_ns().saturating_add(5_000_000_000);
         while !self.finished.get() {
             if host.now_ns()>=deadline{return Err("ext4 owner retirement timeout")}
-            thread.wait(self.completion,Some(deadline),&mut ||!self.finished.get());
+            thread.wait(&self.completion,Some(deadline),&mut ||!self.finished.get());
         }
         if thread.join(&mut self.task).map_err(|_|"ext4 owner join")?!=Exit(0){return Err("ext4 owner exit")}
         self.release(host)

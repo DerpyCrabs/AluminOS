@@ -141,3 +141,10 @@ mod gpu_presentations_tests;
 #[cfg(test)]
 #[path = "../../../kernel/src/audio_session.rs"]
 mod audio_session;
+
+#[cfg(test)]
+#[path="../../../kernel/src/service_publication.rs"]
+mod service_publication;
+
+#[cfg(test)]
+mod board {pub const CXX_LARGE_BOOT_ARENA:bool=false;}

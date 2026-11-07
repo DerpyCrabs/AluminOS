@@ -2269,7 +2269,7 @@ mod native {
                 result
             })
         }
-        #[cfg(all(feature="test-nvidia",target_arch="x86_64"))]
+        #[cfg(feature="test-nvidia")]
         pub(crate) fn device_enable_msi(&self,token:&FunctionToken)->Result<crate::pci_device::MsiRoute> {
             if crate::arch::runtime::current_cpu_index()!=Some(0) {return Err(HostError::Denied);}
             self.with(|s| {
@@ -2285,7 +2285,7 @@ mod native {
                 Ok(crate::pci_device::MsiRoute {source:token.0.get(),layout,binding})
             })
         }
-        #[cfg(all(feature="test-nvidia",target_arch="x86_64"))]
+        #[cfg(feature="test-nvidia")]
         pub(crate) fn device_disable_msi(&self,token:&FunctionToken,route:&crate::pci_device::MsiRoute)->Result<()> {
             if route.source!=token.0.get() || crate::arch::runtime::current_cpu_index()!=Some(0) {return Err(HostError::Denied);}
             self.with(|s| {

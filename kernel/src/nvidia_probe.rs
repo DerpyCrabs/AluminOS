@@ -1977,7 +1977,7 @@ fn verify_copy_vram(device:&crate::pci_device::Device<'_>,address:u64,inverse:bo
 /// Exercise the GPU's CPU interrupt tree and the real PCI/VFIO/LAPIC path.
 /// NVIDIA MIT dev_vm.h specifies the leaf trigger and W1C acknowledgement.
 /// This deliberately does not claim a CE completion interrupt.
-#[cfg(all(not(test),target_arch="x86_64"))]
+#[cfg(not(test))]
 fn verify_msi(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
     domain:&crate::dma::Domain<'_, '_>)->Result<(),Error> {
     use aluminos_acpi::host::{Host,HostError};
@@ -2022,7 +2022,7 @@ fn verify_msi(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::Boot
     result
 }
 
-#[cfg(all(not(test),target_arch="x86_64"))]
+#[cfg(not(test))]
 fn copy_with_irq(device:&crate::pci_device::Device<'_>,host:&crate::acpi_host::BootstrapHost,
     domain:&crate::dma::Domain<'_, '_>,instance:u64,token:u32,
     data:&crate::dma::DeviceBuffer<'_, '_, '_, '_>,vector:u32)->Result<(),Error> {

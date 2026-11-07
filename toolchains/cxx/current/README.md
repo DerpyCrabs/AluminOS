@@ -44,8 +44,9 @@ audio-device registry and client connections are isolated by component owner;
 shutdown disconnects clients and retires their mixers. AluminOS does not substitute
 a NullPlaybackStream when the platform device fails. The two-lifetime service
 fixture passed in `target/remote-evidence/spark-2/run.Hn9D14yV/summary.json`, including
-missing-device rejection and pending-client shutdown. This is a CPU service test;
-the platform playback adapter and physical browser audio are still pending.
+missing-device rejection and pending-client shutdown. This report covers the CPU service test. The native HDMI/DP platform adapter
+was subsequently verified on A2000, including physical playback confirmed by
+the user. Private playback media were removed after that check.
 
 ## Ownership and contracts
 

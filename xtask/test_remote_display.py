@@ -20,6 +20,7 @@ class RemoteCaseTests(unittest.TestCase):
             shutil.copyfile(Path(__file__).parents[1]/'scripts/remote.sh', root/'scripts/remote.sh')
             (root/'xtask').mkdir()
             shutil.copyfile(Path(__file__).with_name('report.py'), root/'xtask/report.py')
+            shutil.copyfile(Path(__file__).with_name('cpu-profiles.txt'), root/'xtask/cpu-profiles.txt')
             kept = ['Cargo.lock', 'firmware/acpi/artifacts/required.bin',
                     'tests/fixtures/artifacts/input', 'tests/fixtures/.cache/input']
             excluded = ['artifacts/reference/cache', '.cache/compiler/cache',
@@ -57,6 +58,8 @@ if sys.argv[-2] == os.environ['FIXTURE_PROJECT'] + '/':
         body = text.split("<<'REMOTE'", 1)[1].split('\n', 1)[1].split('\nREMOTE', 1)[0]
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            (root/'xtask').mkdir()
+            shutil.copyfile(Path(__file__).with_name('cpu-profiles.txt'), root/'xtask/cpu-profiles.txt')
             binary = root/'bin'
             binary.mkdir()
             cargo = binary/'cargo'
@@ -86,6 +89,7 @@ if sys.argv[-2] == os.environ['FIXTURE_PROJECT'] + '/':
             shutil.copyfile(Path(__file__).parents[1]/'scripts/remote.sh', script)
             (root/'xtask').mkdir()
             shutil.copyfile(Path(__file__).with_name('report.py'), root/'xtask/report.py')
+            shutil.copyfile(Path(__file__).with_name('cpu-profiles.txt'), root/'xtask/cpu-profiles.txt')
             binary = root/'bin'
             binary.mkdir()
             ssh = binary/'ssh'
@@ -137,6 +141,10 @@ else:
             result = subprocess.run(['bash',str(script),'run','--runner','spark-2','--target','x86_64','--case','ext4-namespace'],env=env,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(forwarded(), ['run','x86_64','120','ext4-namespace','','','0'])
+            for cpu_case in (Path(__file__).with_name('cpu-profiles.txt').read_text().splitlines()):
+                result=subprocess.run(['bash',str(script),'run','--target','x86_64','--case',cpu_case],env=env,capture_output=True)
+                self.assertEqual(result.returncode,0,result.stderr)
+                self.assertIn('spark-2',json.loads(log.read_text().splitlines()[-1]))
             negative_env = dict(env, ALUMINOS_X86_SMP_NEGATIVE='1')
             result = subprocess.run(['bash',str(script),'run','--target','x86_64','--case','smp-memory'],env=negative_env,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)

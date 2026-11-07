@@ -101,3 +101,9 @@ pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("ext4-read-launch-contract.txt");
 
 #[cfg(feature="test-ext4-replay")]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("ext4-replay-launch-contract.txt");
+
+// Match this board's standalone CXX RAM launch contract.
+pub const CXX_LARGE_BOOT_ARENA: bool = false;
+
+#[cfg(feature="test-mesa")]
+compile_error!("Mesa compiler qualification requires the x86 CXX board");

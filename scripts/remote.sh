@@ -27,6 +27,12 @@ while (($#)); do
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+# Shared with xtask admission: these x86 CPU profiles require Spark's pinned
+# TCG installation. GPU/VFIO execution remains on Mind.
+cpu_profile=false
+while IFS= read -r profile; do
+    if [[ "$image_case" == "$profile" ]]; then cpu_profile=true; fi
+done < "$root/xtask/cpu-profiles.txt"
 case "$action" in engine-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|demo|build|run|test|host-test|arch-check) ;; *) echo 'Use engine-build, git-build, ext4-check, fs-bench, demo, build, run, test, host-test, arch-check, vfio or vfio-setup' >&2; exit 2 ;; esac
 if [[ "$action" == ext4-check && ( "$target" != aarch64 || -n "$image_case" ) ]]; then
     echo 'ext4-check requires --target aarch64 without --case' >&2; exit 2
@@ -61,9 +67,7 @@ if [[ -n "$runner_override" ]]; then
     if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$action" == git-build || "$action" == engine-build || "$action" == build ) ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == mind ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$image_case" == smp-runtime || "$image_case" == ext4-namespace ) && "$action" == run ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$image_case" == cxx || "$image_case" == cxx-ext4 || "$image_case" == profile-ext4 || "$image_case" == git-ext4 ) && "$action" == run ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$image_case" == browser-ext4 || "$image_case" == browser || "$image_case" == browser-google ) && "$action" == run && -n ${ALUMINOS_CURRENT_ENGINE:-} ]]; then :
+    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$cpu_profile" == true && "$action" == run ]]; then :
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
@@ -133,10 +137,9 @@ run_one() {
     case "$arch" in
         aarch64) runner=spark-3 ;;
         x86_64)
-            # The authenticated cross-compiler SDK is ARM-hosted. Only a
-            # build may use it by default; the explicit Mesa CXX compiler
-            # qualification can use the existing Spark TCG profile (no GPU).
-            if [[ "$action" == build || "$action" == git-build || "$action" == engine-build ]]; then runner=spark-2; else runner=mind; fi ;;
+            # Cross builds and catalogued CPU runs use Spark's pinned SDK/TCG.
+            # Device/VFIO execution and x86 host checks use Mind.
+            if [[ "$action" == build || "$action" == git-build || "$action" == engine-build || ( "$action" == run && "$cpu_profile" == true ) ]]; then runner=spark-2; else runner=mind; fi ;;
     esac
     if [[ -n "$runner_override" ]]; then runner=$runner_override; fi
     if [[ "$runner" == spark-1 ]]; then jobs=2; fi
@@ -203,7 +206,11 @@ if [[ "$2" == vfio || "$2" == vfio-setup ]]; then
 fi
 cargo_command=(cargo +nightly-2026-10-26)
 export RUST_BACKTRACE=1
-if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) && !( "$2" == run && ( "${5:-}" == smp-runtime || "${5:-}" == ext4-namespace ) && "$(hostname)" == spark-a862 ) && !( "$2" == run && ( "${5:-}" == cxx || "${5:-}" == cxx-ext4 || "${5:-}" == profile-ext4 || "${5:-}" == git-ext4 ) && "$(hostname)" == spark-a862 ) && !( "$2" == run && ( "${5:-}" == browser-ext4 || "${5:-}" == browser || "${5:-}" == browser-google ) && "$(hostname)" == spark-a862 && -n ${ALUMINOS_CURRENT_ENGINE:-} ) ]]; then
+cpu_profile=false
+while IFS= read -r profile; do
+    if [[ "${5:-}" == "$profile" ]]; then cpu_profile=true; fi
+done < xtask/cpu-profiles.txt
+if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) && !( "$2" == run && "$cpu_profile" == true && "$(hostname)" == spark-a862 ) ]]; then
     [[ "$(uname -m)" == x86_64 && "$(hostname)" == lunarempire ]] || { echo 'x86 execution requires mind' >&2; exit 2; }
     export CARGO_HOME="$HOME/Projects/AluminOS-mind/target/cargo-home"
     unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH

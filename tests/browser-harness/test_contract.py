@@ -41,6 +41,8 @@ class Contract(unittest.TestCase):
         # Exercise the real outer wrapper without opening SSH or running Cargo.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root/'xtask').mkdir()
+            (root/'xtask/cpu-profiles.txt').write_bytes((ROOT/'xtask/cpu-profiles.txt').read_bytes())
             binary = root / 'bin'
             binary.mkdir()
             ssh = binary / 'ssh'
@@ -110,6 +112,8 @@ else:
         source = (ROOT / 'scripts/remote.sh').read_text()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root/'xtask').mkdir()
+            (root/'xtask/cpu-profiles.txt').write_bytes((ROOT/'xtask/cpu-profiles.txt').read_bytes())
             binary = root / 'bin'
             binary.mkdir()
             cargo = binary / 'cargo'
