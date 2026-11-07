@@ -7,7 +7,7 @@ use aluminos_acpi::host::{Host, InterruptState};
 use aluminos_block::BlockDevice;
 use aluminos_ext4::{Error, FileId, Metadata, DirectoryCursor, DirectoryEntry, SessionEvent, mailbox::{Mailbox, Worker, Ticket}, owner::Request};
 use aluminos_scheduler::{Thread, ThreadId, WaitToken};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub(super) struct Mask<'a>(&'a BootstrapHost, Option<InterruptState>);
 impl<'a> Mask<'a> { pub(super) fn new(host: &'a BootstrapHost) -> Self { Self(host, Some(host.disable_interrupts())) } }
@@ -185,6 +185,7 @@ impl Drop for DirectorySnapshot<'_> {
 
 pub struct Channel<'a> {
     home: ThreadId,
+    sealed: AtomicBool,
     host: &'a BootstrapHost,
     mailbox: spin::Mutex<Mailbox>,
     retirement: spin::Mutex<Retirement>,
@@ -195,7 +196,7 @@ pub struct Channel<'a> {
 }
 impl<'a> Channel<'a> {
     pub fn new(host: &'a BootstrapHost, home: ThreadId) -> Result<Self, Error> {
-        Ok(Self { host, home, mailbox: spin::Mutex::new(Mailbox::new()?),
+        Ok(Self { host, home, sealed: AtomicBool::new(false), mailbox: spin::Mutex::new(Mailbox::new()?),
             retirement: spin::Mutex::new(Retirement { slots: [None; 64], error: None }),
             requests: WaitToken::new().map_err(|_| Error::State)?, replies: WaitToken::new().map_err(|_| Error::State)?,
             waits: AtomicUsize::new(0), wakes: AtomicUsize::new(0) })
@@ -205,7 +206,7 @@ impl<'a> Channel<'a> {
     pub fn call(&self, thread: &dyn Thread, request: Request) -> Result<SessionEvent, Error> {
         let ticket = {
             let _mask = Mask::new(self.host);
-            if thread.scheduler_id()!=self.home { drop(request); return Err(Error::State) }
+            if thread.scheduler_id()!=self.home || self.sealed.load(Ordering::Acquire) { drop(request); return Err(Error::State) }
             let admitted = { self.mailbox.lock().submit(request) };
             match admitted { Ok(ticket) => ticket, Err((error, request)) => { drop(request); return Err(error) } }
         };
@@ -262,6 +263,18 @@ impl<'a> Channel<'a> {
     }
     fn pending_closes(&self) -> bool { self.retirement.lock().slots.iter().any(|s| matches!(s, Some(Lease::Closing(_) | Lease::Submitted(..)))) }
     pub fn idle(&self) -> bool { let _mask = Mask::new(self.host); !self.pending_closes() && self.mailbox.lock().outstanding() == 0 }
+    /// Permanently close admission before the caller joins the device owner.
+    /// Idle alone is insufficient: a live file can submit more I/O or queue a
+    /// deferred close. Failure leaves admission open and ownership unchanged.
+    /// The fixed-home caller cannot switch during this bounded transaction.
+    pub fn seal(&self,thread:&dyn Thread)->Result<(),Error>{
+        if thread.scheduler_id()!=self.home{return Err(Error::State)}
+        let _mask=Mask::new(self.host);
+        let retirement=self.retirement.lock();
+        if retirement.slots.iter().any(Option::is_some)||self.mailbox.lock().outstanding()!=0{return Err(Error::State)}
+        if let Some(error)=retirement.error{return Err(error)}
+        self.sealed.store(true,Ordering::Release);Ok(())
+    }
     pub fn retirement_status(&self) -> (usize, Option<Error>) {
         let _mask = Mask::new(self.host); let retirement = self.retirement.lock();
         (retirement.slots.iter().flatten().count(), retirement.error)
@@ -279,7 +292,7 @@ impl<'a> Channel<'a> {
         self.own_open(thread, || self.open_relative(thread, parent, path, directory))
     }
     fn own_open<'c>(&'c self, thread: &'c dyn Thread, open: impl FnOnce() -> Result<FileId, Error>) -> Result<File<'c, 'a>, Error> {
-        if thread.scheduler_id()!=self.home { return Err(Error::State) }
+        if thread.scheduler_id()!=self.home || self.sealed.load(Ordering::Acquire) { return Err(Error::State) }
         let slot = {
             let _mask = Mask::new(self.host); let mut retirement = self.retirement.lock();
             if let Some(error) = retirement.error { return Err(error) }

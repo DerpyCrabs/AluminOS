@@ -32,13 +32,14 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
     // queue admission, descriptor reservation or device operation.
     assert!(matches!(channel.open_owned(&*foreign,"/native/soft",false),Err(Error::State)));
     assert!(matches!(channel.call(&*foreign,aluminos_ext4::owner::Request::PathMetadata{path:alloc::string::String::from("/native/soft"),follow:true}),Err(Error::State)));
+    assert_eq!(channel.seal(&*foreign),Err(Error::State));
     assert!(channel.idle());assert_eq!(channel.retirement_status(),(0,None));assert_eq!(channel.wait_counts(),(0,0));
     drop(foreign);
     let mut owner_task = scheduler.spawn(owner_stack, owner_tls, Task::new(|thread| {
         loop {
             channel.step(thread, worker.borrow_mut().as_mut().unwrap());
             if channel.idle() {
-                if done.get() == 2 { break }
+                if done.get() == 2 { channel.seal(thread).expect("ext4 seal after retirement"); break }
                 channel.wait_for_work(thread, &mut || done.get() == 2);
             } else { thread.yield_now(); }
         }
@@ -61,6 +62,8 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
                 aluminos_ext4::OpenAccess{uid:2000,gid:2000,requested:2}),Err(Error::Denied)));
             let opened = channel.open_owned_checked(thread,"/native/soft",aluminos_ext4::OpenKind::Regular,true,
                 aluminos_ext4::OpenAccess{uid:1000,gid:1000,requested:6}).expect("ext4 checked client open");
+            // A live descriptor prevents unmount even when the queue is idle.
+            assert_eq!(channel.seal(thread),Err(Error::State));
             let stat = opened.metadata().expect("ext4 client stat");
             assert_eq!((stat.size, stat.links), (4096, 2));
             let reported = crate::ext4_native::metadata(stat, 1, aluminos_native_services::Permissions { read: true, write: true, execute: false }).unwrap();
@@ -155,6 +158,7 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
             assert!(matches!(readonly.write(aluminos_native_services::WritePosition::At(0), b"bad", now), Err(aluminos_native_services::Error::Denied)));
             drop(readonly);
             drop(opened);
+            assert_eq!(channel.seal(thread),Err(Error::State)); // deferred close is still pending
             // More total opens than the session/table capacity detect leaked
             // descriptions or premature slot reuse across asynchronous close.
             for _ in 0..40 {
@@ -203,6 +207,12 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
     }
     for client in &mut clients { if scheduler.try_join(client) != Ok(Some(Exit(0))) { crate::component_runtime::fatal("ext4 client join"); } }
     if scheduler.try_join(&mut owner_task) != Ok(Some(Exit(0))) { crate::component_runtime::fatal("ext4 owner join"); }
+    // Joining is not enough: the closed channel must reject stale backend
+    // references without reserving slots, submitting I/O or waiting on a dead owner.
+    assert_eq!(channel.seal(&*scheduler),Ok(()));
+    assert!(matches!(channel.open_owned(&*scheduler,"/native/soft",false),Err(Error::State)));
+    let request={let _mask=Mask::new(host);aluminos_ext4::owner::Request::PathMetadata{path:alloc::string::String::from("/native/soft"),follow:true}};
+    assert!(matches!(channel.call(&*scheduler,request),Err(Error::State)));
     let _cleanup = Mask::new(host);
     drop(scheduler);
     drop(clients);
