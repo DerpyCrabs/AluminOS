@@ -415,12 +415,12 @@ macro_rules! export_runtime {
             path: *const core::ffi::c_char,
             mode: u32,
         ) -> i32 {
-            $slot.get().unsupported()
+            unsafe { $slot.get().chmod(path,mode) }
         }
         #[unsafe(no_mangle)]
         #[allow(unused_variables)]
         pub unsafe extern "C" fn aluminos_libc_v1_Fchmod(fd: i32, mode: u32) -> i32 {
-            $slot.get().unsupported()
+            $slot.get().fchmod(fd,mode)
         }
         #[unsafe(no_mangle)]
         #[allow(unused_variables)]

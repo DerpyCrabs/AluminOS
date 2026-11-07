@@ -92,6 +92,26 @@ impl<'c,'h> Mount<'c,'h>{
         let parent=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
         parent.readlink_checked(name,output,access).map_err(error)
     }
+    fn chmod_mode(&self,p:CreationPermissions)->native::Result<u16>{
+        if !self.maximum.write||[p.owner,p.group,p.other].iter().any(|g|g.read&&!self.maximum.read||g.write&&!self.maximum.write||g.execute&&!self.maximum.execute){return Err(Error::Denied)}
+        let bits=|g:Permissions|u16::from(g.read)*4|u16::from(g.write)*2|u16::from(g.execute);
+        Ok((bits(p.owner)<<6)|(bits(p.group)<<3)|bits(p.other))
+    }
+    pub fn chmod_file(&self,file:&File<'c,'h>,p:CreationPermissions,now:Timestamp)->native::Result<()>{
+        if file.storage!=self.storage||!file.inner.belongs_to(self.channel){return Err(Error::Denied)}
+        let mode=self.chmod_mode(p)?;let (seconds,nanos)=mutation_time(now)?;
+        file.inner.chmod(self.uid,mode,seconds,nanos).map_err(|e|if e==aluminos_ext4::Error::Denied{Error::NotOwner}else{error(e)})
+    }
+    pub fn chmod_path(&self,parent:Option<&File<'c,'h>>,path:&str,p:CreationPermissions,now:Timestamp)->native::Result<()>{
+        let mode=self.chmod_mode(p)?;let (seconds,nanos)=mutation_time(now)?;
+        let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:0};
+        let file=if let Some(parent)=parent{
+            if parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
+            parent.directory_authority(false)?;
+            parent.inner.open_relative_checked(path,aluminos_ext4::OpenKind::Any,true,access)
+        }else{self.channel.open_owned_checked(self.thread,path,aluminos_ext4::OpenKind::Any,true,access)}.map_err(error)?;
+        file.chmod(self.uid,mode,seconds,nanos).map_err(|e|if e==aluminos_ext4::Error::Denied{Error::NotOwner}else{error(e)})
+    }
     pub fn remove(&self,path:&str,directory:bool,now:Timestamp)->native::Result<()>{
         if !self.maximum.write{return Err(Error::Denied)}
         let (seconds,nanos)=mutation_time(now)?;let (prefix,name)=Self::parent_name(path,true)?;

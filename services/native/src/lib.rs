@@ -9,6 +9,7 @@ pub enum Error {
     Invalid,
     Missing,
     Denied,
+    NotOwner,
     Exhausted,
     HandleLimit,
     Busy,
@@ -224,7 +225,8 @@ unsafe impl ReservationLease for NoReservation {
 /// # Safety
 /// Filesystem calls (open/relative_open, read_at/write, metadata/path_metadata/
 /// relative_metadata, file_path, snapshot_directory, create_directory/
-/// relative_create_directory, truncate_file/sync_file, is_terminal), map_file,
+/// relative_create_directory, change_file_permissions/change_path_permissions,
+/// truncate_file/sync_file, is_terminal), map_file,
 /// and compare_park/yield_now/exit_task may schedule. Callers must pin borrowed
 /// resources and enter without an IRQ mask or global adapter/table lock.
 /// Other methods and resource destructors are bounded non-scheduling,
@@ -337,6 +339,10 @@ pub unsafe trait NativeServices {
     /// Change the length of a writable regular file without changing its open
     /// description cursor. Growth must read as zero; unsupported growth must
     /// fail explicitly. May schedule under the same ownership rules as sync.
+    /// Change stored grants on an owned inode, independently of descriptor access.
+    fn change_file_permissions(&self,_file:&Self::OwnedFile,_permissions:CreationPermissions)->Result<()>{Err(Error::Unsupported)}
+    /// Follow the final link; None anchors an absolute path, Some a relative one.
+    fn change_path_permissions(&self,_parent:Option<&Self::OwnedFile>,_path:&[u8],_permissions:CreationPermissions)->Result<()>{Err(Error::Unsupported)}
     fn truncate_file(&self, _file: &Self::OwnedFile, _size: u64) -> Result<()> { Err(Error::Unsupported) }
     /// Wait for durability of prior writes to this owned file. data_only may
     /// omit metadata unrelated to recovering its data; it must retain size and

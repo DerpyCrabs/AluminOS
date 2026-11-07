@@ -154,6 +154,11 @@ impl<'c, 'h> File<'c, 'h> {
         match result?{SessionEvent::Path(bytes)=>{if bytes.len()<=output.len(){output[..bytes.len()].copy_from_slice(&bytes);}Ok(bytes.len())},_=>Err(Error::Corrupt)}
     }
     pub fn metadata(&self) -> Result<Metadata, Error> { self.channel.metadata(self.thread, self.id) }
+    pub fn chmod(&self,uid:u32,mode:u16,seconds:u64,nanos:u32)->Result<(),Error>{
+        let result=self.channel.call(self.thread,Request::Chmod{file:self.id,uid,mode,seconds,nanos});
+        let _mask=Mask::new(self.channel.host);
+        match result?{SessionEvent::ModeChanged(id) if id==self.id=>Ok(()),_=>Err(Error::Corrupt)}
+    }
     pub fn sync(&self, data_only: bool) -> Result<(), Error> { self.channel.sync(self.thread, self.id, data_only) }
     pub fn write(&self, offset: Option<u64>, input: &[u8], seconds: u64, nanos: u32) -> Result<(usize, u64), Error> { self.channel.write(self.thread, self.id, offset, input, seconds, nanos) }
     pub fn truncate(&self, size: u64, seconds: u64, nanos: u32) -> Result<(), Error> { self.channel.truncate(self.thread, self.id, size, seconds, nanos) }

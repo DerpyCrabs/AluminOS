@@ -941,6 +941,17 @@ mod production {
                 #[cfg(feature="native-ext4")] Resource::Ext4(_)=>Err(Error::BadHandle),
             }
         }
+        fn change_file_permissions(&self,file:&OwnedFile,p:CreationPermissions)->Result<()>{
+            #[cfg(feature="native-ext4")] if let Some(inner)=self.disk_file(file)?{return self.disk()?.ok_or(Error::BadHandle)?.chmod_file(inner,p,self.time()?)}
+            let _=(file,p);Err(Error::Unsupported)
+        }
+        fn change_path_permissions(&self,parent:Option<&OwnedFile>,path:&[u8],p:CreationPermissions)->Result<()>{
+            #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{
+                let parent=parent.map(|f|self.disk_file(f)?.ok_or(Error::BadHandle)).transpose()?;
+                return mount.chmod_path(parent,core::str::from_utf8(path).map_err(|_|Error::Invalid)?,p,self.time()?);
+            }
+            let _=(parent,path,p);Err(Error::Unsupported)
+        }
         fn truncate_file(&self,file:&OwnedFile,size:u64)->Result<()>{
             #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.truncate(size,self.time()?)}
             let _=(file,size);Err(Error::Unsupported)

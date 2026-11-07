@@ -60,6 +60,16 @@ static int filesystem_program(const char *path)
     struct iovec parts[] = {{"new-", 4}, {"index", 5}};
     CHECK(writev(next, parts, 2) == 9);
     CHECK(fdatasync(next) == 0);
+    CHECK(fchmod(next, 0400) == 0);
+    CHECK(fstat(next, &nullstat) == 0 && (nullstat.st_mode & 0777) == 0400);
+    errno = 0;
+    CHECK(openat(dir, "index.lock", O_RDWR) == -1 && errno == EACCES);
+    CHECK(snprintf(cwd, sizeof(cwd), "%s/index.lock", path) > 0);
+    CHECK(chmod(cwd, 0600) == 0);
+    CHECK(chdir(path) == 0 && chmod("index.lock", 0640) == 0 && chdir("/") == 0);
+    CHECK(fstat(next, &nullstat) == 0 && (nullstat.st_mode & 0777) == 0640);
+    errno = 0;
+    CHECK(fchmod(-1, 0600) == -1 && errno == EBADF);
     CHECK(renameat(dir, "index.lock", dir, "index") == 0);
     CHECK(fsync(dir) == 0);
     CHECK(renameat(dir, "index", dir, "index") == 0);
@@ -85,6 +95,9 @@ static int filesystem_program(const char *path)
     errno = 0;
     CHECK(openat(dir, "index", O_RDONLY) == -1 && errno == ENOENT);
     CHECK(pread(published, bytes, sizeof(bytes), 0) == 9 && memcmp(bytes, "new-index", 9) == 0);
+    // Read-only descriptors still authorize owner chmod, including unlinked inodes.
+    CHECK(fchmod(published, 0600) == 0);
+    CHECK(fstat(next, &nullstat) == 0 && (nullstat.st_mode & 0777) == 0600);
     CHECK(close(published) == 0 && close(next) == 0 && close(old) == 0);
     CHECK(fsync(dir) == 0 && close(dir) == 0);
     CHECK(rmdir(path) == 0);

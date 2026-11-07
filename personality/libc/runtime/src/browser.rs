@@ -109,6 +109,32 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             result
         })())
     }
+    pub fn fchmod(&self,fd:i32,mode:u32)->i32{
+        self.check();let result=(||{
+            let permissions=abi::creation_permissions(mode)?;
+            let file=self.state(|s|s.fds.pin(fd))?;
+            let result=self.backend.change_file_permissions(&file,permissions);
+            {let _mask=self.backend.mask();drop(file);}result
+        })();
+        code(result)
+    }
+    /// # Safety
+    /// Native caller owns an accessible NUL-terminated path for this call.
+    pub unsafe fn chmod(&self,path:*const c_char,mode:u32)->i32{
+        self.check();let result=(||{
+            let permissions=abi::creation_permissions(mode)?;
+            let path=unsafe{string(path,PATH_MAX)}?;if path.is_empty(){return Err(Error::Missing)}
+            let mut scratch=[0;PATH_MAX];
+            let (parent,length)=self.state(|s|->Result<_>{
+                if path[0]==b'/'{return Ok((None,0))}
+                if let Some(cwd)=&s.cwd{return Ok((Some(Arc::clone(cwd)),0))}
+                Ok((None,absolute(&s.cwd_path[..s.cwd_len],path,&mut scratch)?.len()))
+            })?;
+            let result=self.backend.change_path_permissions(parent.as_deref(),if length==0{path}else{&scratch[..length]},permissions);
+            {let _mask=self.backend.mask();drop(parent);}result
+        })();
+        code(result)
+    }
     pub fn sync_file(&self, fd: i32, data_only: bool) -> i32 {
         self.check();
         code((|| {

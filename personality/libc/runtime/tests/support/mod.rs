@@ -68,6 +68,9 @@ pub struct Backend {
     pub mapped_file: RefCell<Option<Vec<u8>>>,
     pub terminal_hook: Cell<Option<fn(&Backend)>>,
     pub terminal_file: RefCell<Option<Vec<u8>>>,
+    pub chmod_hook: Cell<Option<fn(&Backend)>>,
+    pub chmod_result: Cell<Result<()>>,
+    pub chmod_calls: RefCell<Vec<(Vec<u8>,CreationPermissions)>>,
     pub truncate_hook: Cell<Option<fn(&Backend)>>,
     pub truncate_result: Cell<Result<()>>,
     pub truncate_calls: RefCell<Vec<(Vec<u8>, u64)>>,
@@ -110,6 +113,7 @@ impl Backend {
             mapping_hook: Cell::new(None),
             mapped_file: RefCell::new(None),
             terminal_hook: Cell::new(None), terminal_file: RefCell::new(None),
+            chmod_hook:Cell::new(None),chmod_result:Cell::new(Ok(())),chmod_calls:RefCell::new(Vec::new()),
             truncate_hook: Cell::new(None), truncate_result: Cell::new(Err(Error::Unsupported)), truncate_calls: RefCell::new(Vec::new()),
             sync_hook: Cell::new(None), sync_result: Cell::new(Err(Error::Unsupported)), sync_calls: RefCell::new(Vec::new()),
             bad_alignment: Cell::new(false),
@@ -301,6 +305,18 @@ unsafe impl NativeServices for Backend {
             bytes: input.len(),
             next: end as u64,
         })
+    }
+    fn change_file_permissions(&self,file:&File,p:CreationPermissions)->Result<()>{
+        assert_eq!(self.depth.get(),0);
+        if let Some(hook)=self.chmod_hook.take(){hook(self)}
+        self.chmod_calls.borrow_mut().push((file.path.clone(),p));self.chmod_result.get()
+    }
+    fn change_path_permissions(&self,parent:Option<&File>,path:&[u8],p:CreationPermissions)->Result<()>{
+        assert_eq!(self.depth.get(),0);
+        if let Some(hook)=self.chmod_hook.take(){hook(self)}
+        let mut full=if let Some(parent)=parent{if parent.kind!=FileKind::Directory{return Err(Error::NotDirectory)}parent.path.clone()}else{Vec::new()};
+        if !full.is_empty()&&full.last()!=Some(&b'/'){full.push(b'/')}
+        full.extend_from_slice(path);self.chmod_calls.borrow_mut().push((full,p));self.chmod_result.get()
     }
     fn truncate_file(&self, file: &File, size: u64) -> Result<()> {
         assert_eq!(self.depth.get(), 0);

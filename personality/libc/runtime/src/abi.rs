@@ -15,6 +15,7 @@ pub fn errno(error: Error) -> i32 {
         Error::Invalid => 22,
         Error::Missing => 2,
         Error::Denied => 13,
+        Error::NotOwner => 1,
         Error::Exhausted => 12,
         Error::HandleLimit => 24,
         Error::Busy => 16,
