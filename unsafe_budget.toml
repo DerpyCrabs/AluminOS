@@ -941,3 +941,5 @@ version = 1
 "toolchains/mesa/native/nil/qualification.rs" = 4
 "toolchains/mesa/native_io.rs" = 2
 "toolchains/mesa/stream_tests.rs" = 5
+"drivers/block/src/partition.rs" = 0
+"drivers/block/tests/partition.rs" = 0
