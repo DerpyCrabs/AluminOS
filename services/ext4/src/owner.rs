@@ -40,6 +40,7 @@ pub enum Request {
     /// None appends; Some writes existing bytes or extends EOF, including a sparse gap.
     Write { file: FileId, offset: Option<u64>, bytes: Vec<u8>, seconds: u64, nanos: u32 },
     Truncate { file: FileId, size: u64, seconds: u64, nanos: u32 },
+    RenameChecked { source: FileId, old: String, destination: FileId, new: String, seconds: u64, nanos: u32, access: crate::OpenAccess },
     RenameNoReplace { source: FileId, old: String, destination: FileId, new: String, seconds: u64, nanos: u32 },
     Link { source: FileId, old: String, destination: FileId, new: String, seconds: u64, nanos: u32 },
     RemoveChecked { directory: FileId, name: String, directory_entry: bool, seconds: u64, nanos: u32, access: crate::OpenAccess },
@@ -64,10 +65,17 @@ impl Request {
                 string(name,255)?.checked_add(target.capacity()).ok_or(Error::Io(aluminos_block::Error::Resources))?
             },
             Self::Write{bytes,..} => {if bytes.len()>65536{return Err(Error::Unsupported)} bytes.capacity()},
-            Self::RenameNoReplace{old,new,..}|Self::Link{old,new,..} => pair(old,new)?,
+            Self::RenameChecked{old,new,..}|Self::RenameNoReplace{old,new,..}|Self::Link{old,new,..} => pair(old,new)?,
             _ => 0,
         };
         if amount>MAX_PAYLOAD_BYTES{return Err(Error::Io(aluminos_block::Error::Resources))}Ok(amount)
+    }
+}
+struct PendingRename {source:FileId,old:String,destination:FileId,new:String,seconds:u64,nanos:u32,access:crate::OpenAccess,sticky:[Option<u32>;2],destination_lookup:bool}
+impl PendingRename {
+    fn authorize(&self,stat:crate::Metadata)->Result<(),Error>{
+        let owner=self.sticky[usize::from(self.destination_lookup)];
+        if owner.is_some_and(|uid|self.access.uid!=uid&&self.access.uid!=stat.uid){Err(Error::Denied)}else{Ok(())}
     }
 }
 struct PendingRemove {directory:FileId,name:String,directory_entry:bool,seconds:u64,nanos:u32,sticky_owner:Option<u32>,uid:u32}
@@ -86,6 +94,7 @@ pub struct Owner<D:BlockDevice> {
     lookup_create: Option<PendingCreate>,
     missing_create: bool,
     lookup_remove: Option<PendingRemove>,
+    lookup_rename: Option<PendingRename>,
     identity: u64,
     next: u64,
     payload: usize,
@@ -95,7 +104,7 @@ impl<D:BlockDevice> Owner<D> {
     pub fn new(session: WriteSession<D>) -> Result<Self,WriteSession<D>> {
         if !session.idle(){return Err(session)}
         let Ok(identity)=NEXT_OWNER.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)) else{return Err(session)};
-        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,create_open:None,lookup_create:None,missing_create:false,lookup_remove:None,identity,next:1,payload:0,failed:false})
+        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,create_open:None,lookup_create:None,missing_create:false,lookup_remove:None,lookup_rename:None,identity,next:1,payload:0,failed:false})
     }
     pub fn outstanding(&self)->usize {self.queued.len()+self.finished.len()+usize::from(self.active.is_some())}
     pub fn reserved_payload(&self)->usize {self.payload}
@@ -118,6 +127,18 @@ impl<D:BlockDevice> Owner<D> {
             match self.session.poll(){
                 Ok(None)=>{self.active=Some((id,charge));false},
                 Ok(Some(event))=>{
+                    if let Some(mut pending)=self.lookup_rename.take(){
+                        let result=match event{
+                            SessionEvent::Metadata(stat)=>pending.authorize(stat).and_then(|()|{
+                                if pending.destination_lookup{self.begin_rename(pending)}else{
+                                    self.session.relative_metadata_checked(pending.destination,&pending.new,false,pending.access)?;
+                                    pending.destination_lookup=true;self.lookup_rename=Some(pending);Ok(())
+                                }
+                            }),
+                            _=>Err(Error::Corrupt),
+                        };
+                        match result{Ok(())=>{self.active=Some((id,charge));return false},Err(error)=>{self.complete(id,charge,Err(error));return true}}
+                    }
                     if let Some(pending)=self.lookup_remove.take(){
                         let result=match event{
                             SessionEvent::Metadata(stat)=>{
@@ -143,6 +164,13 @@ impl<D:BlockDevice> Owner<D> {
                     }
                     self.complete(id,charge,Ok(event));true
                 },
+                Err(Error::NotFound) if self.lookup_rename.as_ref().is_some_and(|p|p.destination_lookup)=>{
+                    let pending=self.lookup_rename.take().unwrap();
+                    match self.begin_rename(pending){
+                        Ok(())=>{self.active=Some((id,charge));false},
+                        Err(error)=>{self.complete(id,charge,Err(error));true},
+                    }
+                },
                 Err(Error::NotFound) if self.lookup_create.is_some()=>{
                     let pending=self.lookup_create.take().unwrap();
                     match self.begin_missing_create(pending){
@@ -167,7 +195,7 @@ impl<D:BlockDevice> Owner<D> {
         }else{false}
     }
     fn complete(&mut self,id:RequestId,charge:usize,result:Result<SessionEvent,Error>){
-        self.create_open=None;self.lookup_create=None;self.missing_create=false;self.lookup_remove=None;
+        self.create_open=None;self.lookup_create=None;self.missing_create=false;self.lookup_remove=None;self.lookup_rename=None;
         if !self.session.idle(){self.failed=true;}
         self.finished.push_back(Finished{id,charge,result});
     }
@@ -177,6 +205,9 @@ impl<D:BlockDevice> Owner<D> {
     /// No accepted request/result may be abandoned to extract the device owner.
     pub fn into_session(self)->Result<WriteSession<D>,Self>{
         if self.outstanding()!=0||self.failed||!self.session.idle(){return Err(self)}Ok(self.session)
+    }
+    fn begin_rename(&mut self,pending:PendingRename)->Result<(),Error>{
+        self.session.rename_to(pending.source,&pending.old,pending.destination,&pending.new,pending.seconds,pending.nanos)
     }
     fn creation_options(session:&WriteSession<D>,directory:FileId,mut options:CreateOptions,access:crate::OpenAccess)->Result<CreateOptions,Error>{
         if options.uid!=access.uid||options.gid!=access.gid{return Err(Error::Denied)}
@@ -235,6 +266,19 @@ impl<D:BlockDevice> Owner<D> {
             Request::Symlink{directory,name,target,options}=>s.symlink(directory,&name,&target,options)?,
             Request::Write{file,offset,bytes,seconds,nanos}=>if let Some(offset)=offset{s.overwrite_at(file,offset,&bytes,seconds,nanos)?}else{s.append(file,&bytes,seconds,nanos)?},
             Request::Truncate{file,size,seconds,nanos}=>s.truncate(file,size,seconds,nanos)?,
+            Request::RenameChecked{source,old,destination,new,seconds,nanos,access}=>{
+                crate::file::namespace::validate_name(old.as_bytes())?;crate::file::namespace::validate_name(new.as_bytes())?;
+                let access=crate::OpenAccess{requested:3,..access};
+                let mut sticky=[None;2];
+                for (index,parent) in [source,destination].into_iter().enumerate(){
+                    s.authorize_directory(parent,access)?;let stat=s.metadata(parent)?;
+                    if stat.mode&0o1000!=0{sticky[index]=Some(stat.uid);}
+                }
+                // Final symlinks are namespace entries, not paths to authorize.
+                // Both lookups and the transaction retain this FIFO request.
+                s.relative_metadata_checked(source,&old,false,access)?;
+                self.lookup_rename=Some(PendingRename{source,old,destination,new,seconds,nanos,access,sticky,destination_lookup:false});
+            },
             Request::RenameNoReplace{source,old,destination,new,seconds,nanos}=>s.rename_to_noreplace(source,&old,destination,&new,seconds,nanos)?,
             Request::Link{source,old,destination,new,seconds,nanos}=>s.link(source,&old,destination,&new,seconds,nanos)?,
             Request::RemoveChecked{directory,name,directory_entry,seconds,nanos,access}=>{

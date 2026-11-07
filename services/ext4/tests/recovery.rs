@@ -3715,3 +3715,63 @@ fn replacing_rename_uses_owned_journal_with_an_existing_orphan(){
         let path=save_image(&state.borrow(),&format!("replace-owned-{retained}-{linked}"));let check=std::process::Command::new("e2fsck").args(["-fn"]).arg(path).output().unwrap();assert!(check.status.success(),"{check:?}");
     }}
 }
+
+#[test]
+fn checked_rename_authorizes_both_parents_and_sticky_entries_without_following_links(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenAccess,owner::{Owner,Request}};
+    // Directory modes, caller, source/victim ownership, destination presence.
+    for (sm,dm,uid,suid,duid,present,expected) in [
+        (0o1777,0o1777,2000,2000,2000,true,None),
+        (0o1777,0o1777,2000,3000,2000,true,Some(Error::Denied)),
+        (0o1777,0o1777,2000,2000,3000,true,Some(Error::Denied)),
+        (0o1777,0o1777,0,2000,2000,true,Some(Error::Denied)),
+        (0o1777,0o1777,1000,3000,1000,true,None),
+        (0o1777,0o1777,1000,3000,3000,true,Some(Error::Denied)),
+        (0o1777,0o1777,2000,2000,3000,false,None),
+        (0o777,0o777,2000,3000,3000,true,None),
+        (0o755,0o777,2000,2000,2000,true,Some(Error::Denied)),
+        (0o777,0o755,2000,2000,2000,true,Some(Error::Denied)),
+        (0o666,0o777,2000,2000,2000,true,Some(Error::Denied)),
+        (0o777,0o666,2000,2000,2000,true,Some(Error::Denied)),
+    ]{
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        for (path,number,mode,owner_uid) in [("/",2,sm,1000u16),("/lost+found",11,dm,1100u16)]{
+            patch_named_inode(&state,path,number,|raw|{raw[..2].copy_from_slice(&(0x4000u16|mode).to_le_bytes());raw[2..4].copy_from_slice(&owner_uid.to_le_bytes());raw[24..26].copy_from_slice(&1000u16.to_le_bytes());raw[120..124].fill(0);});
+        }
+        let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        session.open_directory("/lost+found").unwrap();let SessionEvent::Opened(dir)=session_event(&mut session)else{panic!("dir")};
+        let mut options=create_options();options.uid=suid;session.symlink(root,"source",b"missing-source-target",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        if present{options.uid=duid;session.symlink(dir,"destination",b"../extent-probe",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));}
+        let writes=state.borrow().writes;let mut owner=Owner::new(session).ok().unwrap();
+        let request=owner.submit(Request::RenameChecked{source:root,old:"source".into(),destination:dir,new:"destination".into(),seconds:123456790,nanos:0,access:OpenAccess{uid,gid:4000,requested:0}}).ok().unwrap();
+        for _ in 0..10000{if owner.poll(){break}}
+        let (id,result)=owner.take().unwrap();assert_eq!(id,request);
+        if let Some(error)=expected{assert!(matches!(result,Err(e) if e==error));assert_eq!(state.borrow().writes,writes);}else{assert!(matches!(result,Ok(SessionEvent::Renamed{directory}) if directory==root));}
+        assert!(!owner.failed());assert_eq!(owner.reserved_payload(),0);let mut session=owner.into_session().ok().unwrap();
+        if expected.is_none(){session.readlink(dir,"destination").unwrap();assert!(matches!(session_event(&mut session),SessionEvent::ReadLink(b) if b==b"missing-source-target"));}
+        session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"RRRR"));
+        for id in [file,root,dir]{session.close(id).unwrap();}assert!(session.release().is_ok());
+    }
+}
+
+#[test]
+fn checked_rename_holds_fifo_and_payload_until_both_lookups_and_commit_finish(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenAccess,owner::{Owner,Request}};
+    let (disk,_)=setup();let (session,file)=ReadSession::from_handle(open_file(clean_disk(disk))).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.create(root,"source",create_options()).unwrap();let SessionEvent::Created{inode,..}=session_event(&mut session)else{panic!("create")};
+    let uid=session.metadata(root).unwrap().uid;let gid=session.metadata(root).unwrap().gid;let access=OpenAccess{uid,gid,requested:0};
+    let mut owner=Owner::new(session).ok().unwrap();let mut old=String::with_capacity(64);old.push_str("source");let mut new=String::with_capacity(128);new.push_str("extent-probe");let charged=old.capacity()+new.capacity();
+    let first=owner.submit(Request::RenameChecked{source:root,old,destination:root,new,seconds:123456790,nanos:0,access}).ok().unwrap();
+    let second=owner.submit(Request::RelativeMetadataChecked{parent:root,path:"extent-probe".into(),follow:false,access}).ok().unwrap();
+    for _ in 0..10000{assert!(owner.reserved_payload()>=charged);if owner.poll(){break}}
+    let (id,result)=owner.take().unwrap();assert_eq!(id,first);assert!(matches!(result,Ok(SessionEvent::Renamed{..})));
+    for _ in 0..10000{if owner.poll(){break}}
+    let (id,result)=owner.take().unwrap();assert_eq!(id,second);assert!(matches!(result,Ok(SessionEvent::Metadata(m)) if m.inode==inode));assert_eq!(owner.reserved_payload(),0);
+    // Missing source must not be confused with a missing destination and must
+    // leave the owner usable for the next request.
+    owner.submit(Request::RenameChecked{source:root,old:"missing".into(),destination:root,new:"extent-probe".into(),seconds:123456791,nanos:0,access}).ok().unwrap();
+    for _ in 0..10000{if owner.poll(){break}}assert!(matches!(owner.take().unwrap().1,Err(Error::NotFound)));assert!(!owner.failed());
+    let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==file));session.close(root).unwrap();assert!(session.release().is_ok());
+}

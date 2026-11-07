@@ -286,8 +286,13 @@ fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thr
     if !matches!(readonly.open("/native/work/no-create",aluminos_native_services::OpenOptions{access:Access::Read,create:true,..options},now),Err(NativeError::Denied)){return Err("readonly missing O_CREAT")}
     drop(reused);
     let mut bytes=[0;7];if mounted.read_at(0,&mut bytes).map_err(|_|"mount collision data")?!=7||&bytes!=b"mounted"{return Err("mount collision modified data")}
+    if !matches!(readonly.rename(Some(&opened_dir),"relative-created",None,"/native/work/mounted",now),Err(NativeError::Denied)){return Err("readonly mount rename")}
+    if !matches!(foreign.rename(Some(&opened_dir),"relative-created",None,"/native/work/mounted",now),Err(NativeError::Denied)){return Err("foreign mount rename")}
+    mount.rename(Some(&opened_dir),"relative-created",None,"/native/work/mounted",now).map_err(|_|"mount replacing rename")?;
+    if mounted.read_at(0,&mut bytes).map_err(|_|"mount replaced open victim")?!=7||&bytes!=b"mounted"||mounted.metadata().map_err(|_|"mount replaced victim links")?.links!=0{return Err("mount replaced victim lifetime")}
+    if mount.path_metadata("/native/work/mounted",true).map_err(|_|"mount replacement metadata")?.object!=another.metadata().map_err(|_|"mount source metadata")?.object{return Err("mount replacement identity")}
+    mount.rename(None,"/native/work/mounted",Some(&opened_dir),"relative-created",now).map_err(|_|"mount absent rename")?;
     drop(another);drop(mounted);
-    work.remove("mounted",false,now).map_err(|_|"mount created cleanup")?;
     work.remove("relative-created",false,now).map_err(|_|"mount relative cleanup")?;
     drop(relative);drop(opened_dir);
     let truncated=open("/native/work/created",aluminos_native_services::OpenOptions{truncate:true,..options},grants).map_err(|_|"native truncating open")?;

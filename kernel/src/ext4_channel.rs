@@ -93,6 +93,12 @@ impl<'c, 'h> File<'c, 'h> {
         let _mask = Mask::new(self.channel.host);
         match result? { SessionEvent::Unlinked { directory } if directory == self.id => Ok(()), _ => Err(Error::Corrupt) }
     }
+    pub fn rename_checked(&self,old:&str,destination:&Self,new:&str,seconds:u64,nanos:u32,access:aluminos_ext4::OpenAccess)->Result<(),Error>{
+        if !core::ptr::eq(self.channel,destination.channel){return Err(Error::Unsupported)}
+        let request={let _mask=Mask::new(self.channel.host);Request::RenameChecked{source:self.id,old:entry_name(old)?,destination:destination.id,new:entry_name(new)?,seconds,nanos,access}};
+        let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
+        match result?{SessionEvent::Renamed{directory} if directory==self.id=>Ok(()),_=>Err(Error::Corrupt)}
+    }
     pub fn rename_noreplace(&self, old: &str, destination: &Self, new: &str, seconds: u64, nanos: u32) -> Result<(), Error> {
         self.transfer_name(old,destination,new,seconds,nanos,false)
     }

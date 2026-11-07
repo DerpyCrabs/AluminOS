@@ -108,6 +108,25 @@ impl<'c,'h> Mount<'c,'h>{
         let parent=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
         parent.remove_checked(name,directory,seconds,nanos,access).map_err(error)
     }
+    /// None selects an absolute path; Some anchors a relative path at an owned
+    /// directory. Both parents are pinned before one checked owner transaction.
+    pub fn rename(&self,source:Option<&File<'c,'h>>,old:&str,destination:Option<&File<'c,'h>>,new:&str,now:Timestamp)->native::Result<()>{
+        if !self.maximum.write{return Err(Error::Denied)}
+        let (seconds,nanos)=mutation_time(now)?;
+        let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3};
+        for parent in [source,destination].into_iter().flatten(){
+            if parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
+            parent.directory_authority(false)?;
+        }
+        let (old_prefix,old_name)=Self::parent_name(old,source.is_none())?;
+        let (new_prefix,new_name)=Self::parent_name(new,destination.is_none())?;
+        let open=|parent:Option<&File<'c,'h>>,prefix:&str|match parent{
+            Some(parent)=>parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,access),
+            None=>self.channel.open_owned_checked(self.thread,prefix,aluminos_ext4::OpenKind::Directory,true,access),
+        };
+        let source=open(source,old_prefix).map_err(error)?;let destination=open(destination,new_prefix).map_err(error)?;
+        source.rename_checked(old_name,&destination,new_name,seconds,nanos,access).map_err(error)
+    }
     fn grants(&self,stat:aluminos_ext4::Metadata)->Permissions{
         let shift=if self.uid==stat.uid{6}else if self.gid==stat.gid{3}else{0};let mode=(stat.mode>>shift)&7;
         Permissions{read:self.maximum.read&&mode&4!=0,write:self.maximum.write&&mode&2!=0,execute:self.maximum.execute&&mode&1!=0}
