@@ -39,7 +39,7 @@ mod native {
         pub unsafe fn from_boot_contract(interpreter: &'a Interpreter<'_>) -> Result<Self, Error> {
             // Physical-GPU admission requires its separate VFIO proof.
             // It must never mint the emulated-device DMA authority below.
-            if cfg!(feature = "test-nvidia") && !cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")) { return Err(Error::Platform); }
+            if cfg!(feature = "test-nvidia") && !cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) { return Err(Error::Platform); }
             // DmaTables is public numeric evidence, so never accept one from caller.
             let tables = interpreter.dma_tables().map_err(|_| Error::Firmware)?;
             // IVRS is not covered by evaluate(); reject even if DMAR/VIOT absent.
@@ -56,7 +56,7 @@ mod native {
             ) {
                 return Err(Error::Platform);
             }
-            if cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")) && !crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n')
+            if cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) && !crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n')
                 .any(|line|line==b"emulated-dma=direct-coherent-root-virtio-v1") {return Err(Error::Platform);}
             Ok(Self { tables, vfio_a2000: false })
         }
@@ -89,7 +89,7 @@ mod native {
             {
                 return Err(Error::Platform);
             }
-            if !self.vfio_a2000 && cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")) {
+            if !self.vfio_a2000 && cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) {
                 let id=device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Platform)?;
                 if !super::ui_emulated_endpoint(address.bus,id) {return Err(Error::Platform);}
             }
@@ -109,7 +109,7 @@ mod native {
             &self.tables
         }
         pub(crate) fn aperture(&self) -> (u64, u64) {
-            (0, if self.vfio_a2000 && !cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")) {1u64<<30} else {1u64<<40})
+            (0, if self.vfio_a2000 && !cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) {1u64<<30} else {1u64<<40})
         }
         pub(crate) fn default_coherence(&self) -> Option<bool> {
             Some(true)

@@ -673,3 +673,18 @@ fn eld_control_has_fixed_rm_layout_and_explicit_disconnect(){
     assert!(display::eld_audio(1,Some(&eld),0,0).is_err());
     assert!(display::eld_audio(1,None,0,0).is_err());
 }
+
+#[test]
+fn nvidia_immediate_flip_preserves_retirement_and_has_no_refresh_interval() {
+    let surface=display::Surface::new(1280,720).unwrap();
+    let fifo=display::present_window(surface,7,9,1024,0).unwrap();
+    let immediate=display::present_window_mode(surface,7,9,1024,0,display::PresentMode::Immediate).unwrap();
+    let method=fifo.iter().position(|&v|v==((1<<18)|0x308)).unwrap();
+    assert_eq!(fifo[method+1],1);
+    assert_eq!(immediate[method+1],1<<4);
+    for i in 0..fifo.len() {if i!=method+1 {assert_eq!(fifo[i],immediate[i]);}}
+    assert_eq!(display::presentation_progress_mode(0,display::PresentMode::Immediate),Ok(0));
+    assert_eq!(display::presentation_progress_mode(0x40000200,display::PresentMode::Immediate),Ok(4));
+    assert!(display::presentation_progress(0x40000200).is_err());
+    assert!(display::presentation_progress_mode(0x80000000,display::PresentMode::Immediate).is_err());
+}

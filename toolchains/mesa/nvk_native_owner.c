@@ -74,6 +74,9 @@ SERIAL(present_scanout, (void *owner, uint64_t id, uint64_t *stamp), FIELDS_pres
 #define FIELDS_begin_scanout(X) X(uint64_t, id)
 SERIAL(begin_scanout, (void *owner, uint64_t id), FIELDS_begin_scanout)
 #undef FIELDS_begin_scanout
+#define FIELDS_begin_scanout_mode(X) X(uint64_t, id) X(uint32_t, mode)
+SERIAL(begin_scanout_mode, (void *owner, uint64_t id, uint32_t mode), FIELDS_begin_scanout_mode)
+#undef FIELDS_begin_scanout_mode
 #define FIELDS_poll_scanout(X) X(uint64_t, id) X(uint64_t *, stamp)
 SERIAL(poll_scanout, (void *owner, uint64_t id, uint64_t *stamp), FIELDS_poll_scanout)
 #undef FIELDS_poll_scanout
@@ -111,7 +114,7 @@ static const struct aluminos_nvk_memory_ops serialized = {
    .allocate_vram=serial_allocate_vram, .sysmem_budget=serial_sysmem_budget,
    .memory_budget=serial_memory_budget, .scanout_info=serial_scanout_info,
    .acquire_scanout=serial_acquire_scanout, .present_scanout=serial_present_scanout,
-   .begin_scanout=serial_begin_scanout, .poll_scanout=serial_poll_scanout,
+   .begin_scanout=serial_begin_scanout, .begin_scanout_mode=serial_begin_scanout_mode, .poll_scanout=serial_poll_scanout,
    .execute_begin=serial_execute_begin, .execute_poll=serial_execute_poll,
    .video_class=serial_video_class, .video_begin=serial_video_begin, .video_poll=serial_video_poll,
    .output_count=serial_output_count, .output_info=serial_output_info, .acquire_output=serial_acquire_output,

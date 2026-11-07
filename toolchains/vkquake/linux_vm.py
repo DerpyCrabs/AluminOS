@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: MIT
+"""Linux comparison inside the shared Mind VFIO reservation and launch contract."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream,'sha256').hexdigest()
+
+
+def timedemo(serial):
+    rows=re.findall(r'^\s*(\d+) frames\s+([0-9]+(?:\.[0-9]+)?) seconds\s+([0-9]+(?:\.[0-9]+)?) fps\s*$',serial,re.M)
+    if not rows:return None
+    frames,seconds,fps=map(float,rows[-1])
+    if frames<2 or seconds<=0 or fps<=0 or abs(frames/seconds-fps)>max(1,fps*.02):
+        raise ValueError('invalid timedemo measurement')
+    return dict(frames=int(frames),seconds=seconds,fps=fps)
+
+
+def run(vfio,selector,esp,directory,seconds,pinning):
+    directory.mkdir()
+    outcome=dict(success=False,kind='vkquake-linux-timedemo',physical_image_verified=False,physical_audio_verified=False)
+    proc=qmp=None
+    socket=Path(f'/run/aluminos-vfio-{os.getpid()}.sock')
+    try:
+        root=Path(vfio.__file__).resolve().parents[1]
+        selected=json.loads(selector.read_text())
+        manifest=Path(selected['manifest'])
+        if not manifest.is_file() or digest(manifest)!=selected['sha256']:raise ValueError('Linux image manifest changed')
+        image=json.loads(manifest.read_text())
+        for key in ('kernel','root'):
+            path=Path(image[key])
+            if not path.is_file() or path.is_symlink() or ',' in str(path) or digest(path)!=image[key+'_sha256']:
+                raise ValueError('Linux '+key+' changed or is not a regular owned file')
+        (directory/'image-manifest.json').write_text(json.dumps(image,indent=2))
+        vfio.validate_native_esp(esp,root,mesa=True)
+        pins=dict(line.split('=',1) for line in (esp/'launch-contract').read_text().splitlines() if '=' in line)
+        vfio.run('python3',str(root/'toolchains/qemu/slirp/rom-snapshot.py'),str(vfio.BROWSER_ROMS),str(directory/'roms'),str(directory/'roms.json'))
+        if digest(directory/'roms.json')!=pins['qemu-rom-manifest-sha256']:raise ValueError('QEMU ROM snapshot changed')
+        (directory/'lib').mkdir()
+        shutil.copyfile(vfio.BROWSER_SLIRP,directory/'lib/libslirp.so.0')
+        if digest(directory/'lib/libslirp.so.0')!=pins['libslirp-sha256']:raise ValueError('QEMU slirp snapshot changed')
+        args=vfio.browser_arguments(vfio.base_arguments(directory,socket))
+        # Same machine, CPU features, RAM, input, PCI placement and device pair.
+        # Only the guest boot protocol differs: the Linux kernel boots directly.
+        for i in range(len(args)-2,0,-1):
+            if args[i]=='-drive' and args[i+1].startswith('if=pflash,'):del args[i:i+2]
+        args[args.index('-smp')+1]='4'
+        args[args.index('-cpu')+1]='host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce'
+        args+=['-L',str(directory/'roms'),'-kernel',image['kernel'],'-append',
+               'root=/dev/vda rootwait rw init=/init console=ttyS0,115200 panic=-1',
+               '-drive',f'if=none,id=root,format=raw,snapshot=on,file={image["root"]}',
+               '-device','virtio-blk-pci,drive=root','-no-reboot']
+        (directory/'command.json').write_text(json.dumps(args,indent=2))
+        environment=dict(os.environ)
+        for key in ('LD_PRELOAD','LD_AUDIT','LD_LIBRARY_PATH'):environment.pop(key,None)
+        environment['LD_LIBRARY_PATH']=str(directory/'lib')
+        with (directory/'qemu.stderr.log').open('w') as stderr,(directory/'qmp.jsonl').open('w') as log:
+            proc=subprocess.Popen(args,stdout=stderr,stderr=stderr,env=environment)
+            deadline=time.monotonic()+15
+            while not socket.exists():
+                if proc.poll() is not None or time.monotonic()>deadline:raise RuntimeError('Linux QEMU did not open QMP')
+                time.sleep(.05)
+            qmp=vfio.QMP(socket,log)
+            if pinning:vfio.pin_owned_qemu(proc,qmp,pinning,directory)
+            qmp.call('cont')
+            deadline=time.monotonic()+seconds
+            quit_sent=False
+            while time.monotonic()<deadline:
+                if proc.poll() is not None:raise RuntimeError('Linux VM exited before benchmark completion')
+                serial=(directory/'serial.log').read_text(errors='replace')
+                measurement=timedemo(serial)
+                if measurement and not quit_sent:
+                    for key in ('q','u','i','t','ret'):
+                        for down in (True,False):
+                            qmp.call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':key}}}]})
+                        time.sleep(.15)
+                    quit_sent=True
+                exit_match=re.search(r'^Linux vkQuake comparison: exited status=(\d+)$',serial,re.M)
+                if exit_match:
+                    if not measurement or exit_match[1]!='0' or 'Task workers joined' not in serial:raise RuntimeError('Linux vkQuake failed; see serial.log')
+                    from timing import parse
+                    timings=parse(serial)
+                    if timings is None:raise RuntimeError('missing frame timing report')
+                    (directory/'frame-timings.json').write_text(json.dumps(timings,indent=2))
+                    outcome.update(success=True,timedemo=measurement,frame_timing_verified=True,application_exit=0)
+                    qmp.call('quit');proc.wait(timeout=10)
+                    if proc.returncode:raise RuntimeError('Linux QEMU shutdown failed')
+                    return
+                time.sleep(.1)
+            raise RuntimeError('Linux vkQuake timed out; see serial.log')
+    except Exception as error:
+        outcome['success']=False;outcome['error']=str(error)
+        raise
+    finally:
+        if qmp:qmp.close()
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:proc.kill();proc.wait()
+        socket.unlink(missing_ok=True)
+        (directory/'outcome.json').write_text(json.dumps(outcome,indent=2))
+        (directory/'diagnostic-acceptance.txt').write_text('Linux vkQuake timedemo and application exit only. Physical image/audio, matching render settings and comparative conclusions require separate evidence.\n')

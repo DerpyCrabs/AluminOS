@@ -11,6 +11,7 @@ struct presenter {
    VkDevice device;
    VkQueue queue;
    uint32_t output;
+   VkPresentModeKHR mode;
    VkExtent2D extent;
    struct aluminos_nvk_scene *scene;
    struct aluminos_nvk_surface *surface;
@@ -73,7 +74,7 @@ static VkResult submit(void *context,VkQueue queue,VkImage image,uint64_t *recei
    if (result!=VK_SUCCESS) return result;
    result=aluminos_nvk_scene_import_present(p->scene,image,&p->surface);
    if(result!=VK_SUCCESS)return result;
-   result=aluminos_nvk_scene_begin_output(p->scene,p->output);
+   result=aluminos_nvk_scene_begin_output_mode(p->scene,p->output,p->mode);
    struct aluminos_nvk_scene_draw draw={.surface=p->surface,.width=p->extent.width,.height=p->extent.height,.color={1,1,1,1}};
    if(result==VK_SUCCESS)result=aluminos_nvk_scene_submit(p->scene,&draw,1);
    if(result!=VK_SUCCESS){p->failed=true;return result;}
@@ -100,7 +101,7 @@ VkResult aluminos_nvk_wsi_presenter(VkDevice device,uint32_t output,
    if(info->imageExtent.width!=mode.width || info->imageExtent.height!=mode.height)return VK_ERROR_OUT_OF_DATE_KHR;
    struct presenter *p=calloc(1,sizeof(*p));
    if(!p)return VK_ERROR_OUT_OF_HOST_MEMORY;
-   p->device=device;p->output=output;p->extent=info->imageExtent;
+   p->device=device;p->output=output;p->extent=info->imageExtent;p->mode=info->presentMode;
    *consumer=(struct aluminos_wsi_consumer){p,submit,poll,disconnect};
    return VK_SUCCESS;
 }
@@ -114,7 +115,7 @@ bool aluminos_nvk_wsi_presenter_qualify(VkDevice device,VkQueue queue)
    if(aluminos_nvk_present_output_info(device,0,&mode)!=VK_SUCCESS)return false;
    struct aluminos_wsi_consumer consumer={0};
    VkSwapchainCreateInfoKHR info={.sType=VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-      .imageExtent={mode.width,mode.height}};
+      .imageExtent={mode.width,mode.height},.presentMode=VK_PRESENT_MODE_FIFO_KHR};
    if(aluminos_nvk_wsi_presenter(device,0,&info,&consumer)!=VK_SUCCESS)return false;
    VkImage image=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;
    VkCommandPool pool=VK_NULL_HANDLE;VkCommandBuffer command=VK_NULL_HANDLE;

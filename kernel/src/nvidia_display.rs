@@ -529,8 +529,11 @@ pub fn eld_audio(display:u32,eld:Option<&[u8]>,rate:u32,entry:u32)->Result<[u8;1
 
 /// A window reports the new frame as BEGUN; FINISHED belongs to core updates.
 /// Reject tearing flips in the native synchronized presentation path.
-pub fn presentation_progress(word:u32)->Result<u32,Error> {
-    match word>>30 {0=>Ok(0),1 if word&(1<<9)==0=>Ok(4),_=>Err(Error::Resources)}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PresentMode {Fifo,Immediate}
+pub fn presentation_progress(word:u32)->Result<u32,Error> {presentation_progress_mode(word,PresentMode::Fifo)}
+pub fn presentation_progress_mode(word:u32,mode:PresentMode)->Result<u32,Error> {
+    match word>>30 {0=>Ok(0),1 if mode==PresentMode::Immediate || word&(1<<9)==0=>Ok(4),_=>Err(Error::Resources)}
 }
 
 /// Probe-scoped VRAM arena. Only unreserved ISO-capable regions explicitly
@@ -595,13 +598,18 @@ pub fn reserve_push(put:usize,get:usize,words:usize,bytes:usize)->Result<Option<
 /// address with unchanged scanout state did not emit a second notification on
 /// A2000. Reclaim a slot only after its preceding timestamp is published.
 pub fn present_window(surface:Surface,context:u32,notifier:u32,offset:u32,window:u32)->Result<[u32;25],Error> {
+    present_window_mode(surface,context,notifier,offset,window,PresentMode::Fifo)
+}
+pub fn present_window_mode(surface:Surface,context:u32,notifier:u32,offset:u32,window:u32,mode:PresentMode)->Result<[u32;25],Error> {
     if Surface::new(surface.width,surface.height)?!=surface || context==0 || notifier==0
         || window>=32 || offset&15!=0 || offset>4096-16 {return Err(Error::Resources);}
     let mut words=[0;25];words[0]=0x60000001;
     for (i,(method,value)) in surface.methods(context)?.into_iter().enumerate() {
         words[1+i*2]=(1<<18)|method;
-        // At least one refresh per presentation, without tearing.
-        words[2+i*2]=if method==0x308 {1} else {value};
+        // C37E SET_PRESENT_CONTROL: interval[3:0], begin mode[6:4].
+        // Immediate changes the scanout at once; it still requires a real
+        // BEGUN notifier before the previous display allocation can be reused.
+        words[2+i*2]=if method==0x308 {match mode {PresentMode::Fifo=>1,PresentMode::Immediate=>1<<4}} else {value};
     }
     words[15..].copy_from_slice(&[(1<<18)|0x21c,notifier,(1<<18)|0x220,offset,
         (1<<18)|0x370,0,(1<<18)|0x374,1<<window,(1<<18)|0x200,1]);

@@ -41,6 +41,7 @@ struct aluminos_nvk_scene {
    struct aluminos_nvk_surface *surfaces;
    struct scene_output *outputs;
    uint32_t output_count, current_output, completed_output;
+   VkPresentModeKHR present_mode;
    VkCommandPool pool;
    VkCommandBuffer cmd;
    VkFence fence;
@@ -268,11 +269,16 @@ VkResult aluminos_nvk_scene_begin(struct aluminos_nvk_scene *s)
 }
 VkResult aluminos_nvk_scene_begin_output(struct aluminos_nvk_scene *s, uint32_t index)
 {
+   return aluminos_nvk_scene_begin_output_mode(s,index,VK_PRESENT_MODE_FIFO_KHR);
+}
+VkResult aluminos_nvk_scene_begin_output_mode(struct aluminos_nvk_scene *s, uint32_t index, VkPresentModeKHR mode)
+{
+   if (mode!=VK_PRESENT_MODE_FIFO_KHR && mode!=VK_PRESENT_MODE_IMMEDIATE_KHR) return VK_ERROR_FEATURE_NOT_PRESENT;
    if (s->failed || s->recording || index>=s->output_count) return VK_ERROR_UNKNOWN;
    VkResult ready=aluminos_nvk_scene_render_ready(s);
    if (ready!=VK_SUCCESS) return ready;
    if (s->outputs[index].pending) return VK_NOT_READY;
-   s->current_output=index;
+   s->current_output=index;s->present_mode=mode;
    aluminos_nvk_present_release(s->device, &s->outputs[s->current_output].scanout);
    VkResult result = VK(s)->ResetCommandBuffer(s->cmd, 0);
    if (result == VK_SUCCESS) result = aluminos_nvk_present_output_acquire(s->device, s->current_output, &s->outputs[s->current_output].scanout);
@@ -498,7 +504,7 @@ VkResult aluminos_nvk_scene_render_ready(struct aluminos_nvk_scene *s)
             else s->timing_valid = true;
          }
       }
-      if (result == VK_SUCCESS) result = aluminos_nvk_present_begin(s->device, &s->outputs[s->current_output].scanout);
+      if (result == VK_SUCCESS) result = aluminos_nvk_present_begin_mode(s->device, &s->outputs[s->current_output].scanout,s->present_mode);
       if (result != VK_SUCCESS) {s->failed = true; return result;}
       s->outputs[s->current_output].timing_valid=s->timing_valid;
       s->outputs[s->current_output].gpu_render_ns=s->gpu_render_ns;

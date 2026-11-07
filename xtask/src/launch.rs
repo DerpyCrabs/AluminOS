@@ -307,7 +307,7 @@ pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
     if arch == Arch::X86_64 && matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4) {
         return include_bytes!("../../board/qemu-q35/cxx-launch-contract.txt");
     }
-    if matches!(case,ImageCase::BrowserNvidia|ImageCase::MesaNvidia) {assert_eq!(arch,Arch::X86_64);return include_bytes!("../../board/qemu-q35/browser-nvidia-launch-contract.txt");}
+    if matches!(case,ImageCase::BrowserNvidia|ImageCase::MesaNvidia|ImageCase::VkQuake) {assert_eq!(arch,Arch::X86_64);return include_bytes!("../../board/qemu-q35/browser-nvidia-launch-contract.txt");}
     if case==ImageCase::BrowserDesktopMedia {return match arch {
         Arch::Aarch64=>include_bytes!("../../board/qemu-virt/browser-desktop-media-launch-contract.txt"),
         Arch::X86_64=>include_bytes!("../../board/qemu-q35/browser-desktop-media-launch-contract.txt"),

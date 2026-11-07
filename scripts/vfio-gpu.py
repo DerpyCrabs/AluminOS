@@ -1313,12 +1313,29 @@ def hold_browser_observation(directory, proc, fixture, qmp, motion=None, prepare
         'physical_visual_verified':False},indent=2))
 
 
-def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None):
-    import shutil
-    directory.mkdir()
-    shutil.copyfile('/usr/share/edk2/x64/OVMF_VARS.4m.fd', directory/'VARS.fd')
-    # A short socket path avoids AF_UNIX's 108-byte limit.
-    qmp_path = Path(f'/run/aluminos-vfio-{os.getpid()}.sock')
+class GameVolume(BrowserVolume):
+    def __init__(self,root,assets,directory,vsync=1):
+        self.root=root;self.boot_path=None;self.profile=False;self.nonce=None;self.phase=None
+        self.path=directory/'game-root.raw'
+        run('python3',str(root/'toolchains/vkquake/volume.py'),str(assets),str(self.path),str(vsync))
+        owner=root.stat()
+        os.chown(self.path,owner.st_uid,owner.st_gid)
+        self.identity=self._identity()
+    def verify(self,directory):
+        self.arguments()
+        extracted=directory/'root-after.raw'
+        result=run('python3',str(self.root/'toolchains/boot/extract.py'),str(self.boot_path),str(self.manifest),str(extracted),capture_output=True)
+        (directory/'boot-disk-verify.log').write_bytes(result.stdout+result.stderr)
+        run('e2fsck','-fn',str(extracted))
+        manifest=json.loads(self.path.with_suffix('.json').read_text())
+        for name,digest in manifest['paks'].items():
+            payload=run('debugfs','-R','cat /native/quake/id1/'+name,str(extracted),capture_output=True)
+            if hashlib.sha256(payload.stdout).hexdigest()!=digest:
+                raise RuntimeError('game modified immutable asset: '+name)
+        (directory/'game-volume-verified.json').write_text(json.dumps({'paks':manifest['paks'],'filesystem_consistent':True},indent=2))
+
+
+def base_arguments(directory,qmp_path):
     args = ['/usr/bin/qemu-system-x86_64', '-machine', 'q35', '-accel', 'kvm', '-cpu', 'host',
             '-m', '1024', '-smp', '2', '-display', 'none', '-nic', 'none', '-S',
             '-drive', 'if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd',
@@ -1328,9 +1345,20 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             '-device', f'vfio-pci,host={AUDIO},bus=gpuport,addr=0x0.1',
             '-qmp', f'unix:{qmp_path},server=on,wait=off',
             '-serial', f'file:{directory}/serial.log', '-monitor', 'none']
+    return args
+
+
+def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None):
+    import shutil
+    directory.mkdir()
+    shutil.copyfile('/usr/share/edk2/x64/OVMF_VARS.4m.fd', directory/'VARS.fd')
+    # A short socket path avoids AF_UNIX's 108-byte limit.
+    qmp_path = Path(f'/run/aluminos-vfio-{os.getpid()}.sock')
+    args = base_arguments(directory,qmp_path)
     browser = native_probe == 'browser'
     mesa = native_probe == 'mesa'
-    network = browser or mesa
+    game = native_probe == 'game'
+    network = browser or mesa or game
     if native_probe:
         (directory/'dma-host.json').write_text(json.dumps(dma_environment(), indent=2))
         args[args.index('-smp') + 1] = '4'
@@ -1341,7 +1369,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         if browser: args += ['-no-shutdown']
         frozen = directory/'esp'
         shutil.copytree(esp, frozen)
-        manifest = validate_native_esp(frozen, Path(__file__).resolve().parents[1], browser, mesa)
+        manifest = validate_native_esp(frozen, Path(__file__).resolve().parents[1], browser, mesa or game)
         (directory/'image-manifest.json').write_text(json.dumps(manifest, indent=2))
         esp = frozen
         run('python3', str(Path(__file__).resolve().parents[1]/'board/qemu-q35/spcr.py'), str(directory))
@@ -1379,12 +1407,12 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             shutil.copyfile(fixture_path/name, esp/name)
         (esp/'boot-time').write_bytes(int(time.time()).to_bytes(8, 'little'))
         # Record the actual immutable boot inputs, including this invocation's TLS roots.
-        manifest = validate_native_esp(esp, Path(__file__).resolve().parents[1], browser, mesa)
+        manifest = validate_native_esp(esp, Path(__file__).resolve().parents[1], browser, mesa or game)
         (directory/'image-manifest.json').write_text(json.dumps(manifest, indent=2))
-    if esp is not None and not browser:
+    if esp is not None and not (browser or game):
         args += ['-drive', f'if=none,id=esp,format=raw,readonly=on,file=fat:ro:{esp}',
                  '-device', 'virtio-blk-pci,drive=esp']
-    if browser:
+    if browser or game:
         if root_volume is None: raise RuntimeError('browser requires its owned persistent root volume')
         root_volume.prepare_boot(esp,directory)
         args += root_volume.arguments()
@@ -1652,9 +1680,21 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 return
             if native_probe:
                 terminal_failure = None
+                game_quit=False
                 next_status = time.monotonic()
                 while proc.poll() is None and time.monotonic() < deadline:
-                    terminal_failure = native_guest_failure((directory/'serial.log').read_text(errors='replace'))
+                    game_serial=(directory/'serial.log').read_text(errors='replace')
+                    if game and not game_quit and re.search(r'frames.*seconds.*fps',game_serial,re.I):
+                        # CL_StopPlayback leaves the disconnected console open.
+                        # Toggling it here would close text input and route the
+                        # command letters to menu/game key bindings instead.
+                        for key in ['q','u','i','t','ret']:
+                            qmp.call('input-send-event',{'events':[
+                                {'type':'key','data':{'down':down,'key':{'type':'qcode','data':key}}}
+                                for down in (True,False)]})
+                            time.sleep(.15)
+                        game_quit=True
+                    terminal_failure = native_guest_failure(game_serial)
                     if terminal_failure:
                         break
                     if time.monotonic() >= next_status:
@@ -1678,7 +1718,15 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     (directory/'failure-state.json').write_text(json.dumps(failure, indent=2))
                     raise RuntimeError('Native guest stopped: '+terminal_failure if terminal_failure else 'Native A2000 probe timed out')
                 serial = (directory/'serial.log').read_text()
-                if mesa:
+                if game:
+                    if proc.returncode!=33 or 'Task workers joined' not in serial or 'AluminOS: native-application shutdown=verified' not in serial or not re.search(r'frames.*seconds.*fps',serial,re.I):
+                        raise RuntimeError('vkQuake timedemo/shutdown incomplete')
+                    sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
+                    from timing import parse
+                    if parse(serial) is None:
+                        raise RuntimeError('vkQuake frame timing report missing')
+                    (directory/'vkquake-result.json').write_text(json.dumps({'timedemo':re.findall(r'^.*frames.*seconds.*fps.*$',serial,re.M|re.I),'shutdown':True},indent=2))
+                elif mesa:
                     motion = validate_mesa_result(proc.returncode, serial)
                     (directory/'compositor-motion.json').write_text(json.dumps(motion, indent=2))
                 elif native_probe == 'retained': validate_retained_result(proc.returncode, serial)
@@ -1748,10 +1796,10 @@ def gpu_cycles_verified(outcomes,expected=2):
 
 
 def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, require_skia=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None):
-    outcome = {'success': False, 'kind': 'nvidia-mesa-runtime' if native_probe == 'mesa' else 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
+    outcome = {'success': False, 'kind': 'vkquake-timedemo' if native_probe == 'game' else 'nvidia-mesa-runtime' if native_probe == 'mesa' else 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
         vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe, browser_scroll, browser_video, video_stability, root_volume)
-        if native_probe == 'browser':
+        if native_probe in ('browser','game'):
             root_volume.verify(directory)
             outcome['ext4_volume_verified'] = True
             if root_volume.profile:
@@ -1766,6 +1814,9 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         if native_probe:
             dma_environment()
         outcome['success'] = True
+        if native_probe == 'game':
+            outcome['vkquake_timedemo'] = json.loads((directory/'vkquake-result.json').read_text())
+            outcome['physical_visual_verified'] = False
         outcome['nak_compute_verified'] = native_probe == 'compute'
         gpu_browser=native_probe=='browser' and (directory/'gpu-startup-scanout.json').is_file()
         outcome['gpu_video_decode_verified'] = native_probe == 'mesa'
@@ -1785,8 +1836,20 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         raise
     finally:
         directory.mkdir(exist_ok=True)
+        if native_probe=='game' and (directory/'serial.log').is_file():
+            sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
+            from timing import parse
+            try:
+                timings=parse((directory/'serial.log').read_text(errors='replace'))
+                if timings is not None:
+                    (directory/'frame-timings.json').write_text(json.dumps(timings,indent=2))
+                    outcome['frame_timing_verified']=True
+            except ValueError as error:
+                outcome['frame_timing_error']=str(error)
+                outcome['success']=False
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
+            'Acceptance scope: native vkQuake timedemo completion, application GPU shutdown and disposable ext4 volume consistency. Rendered pixels, physical audio, interactive control and comparative performance still require separate verification.\n' if native_probe == 'game' else
             'Acceptance scope: native NVK Vulkan instance/device lifecycle, H264 hardware decode with exact NV12 pixel comparison, timeline64 sync, GPU buffer fill/copy, two optimal-tiled image extents and vertex/fragment pipelines with full pixel readback comparison, native display import and two Vulkan frames at the selected monitor mode with hardware retirement timestamps and full scanout pixel verification after presentation, four recreated compositor sessions with 1200 immutable-window motion frames, zero motion uploads, final pixel comparisons, released payload allocations and a measured process-pool plateau, and orderly shutdown. compositor-motion.json reports capacity under busy polling, not a 60-fps acceptance or production CPU-efficiency claim. See outcome.json for actual success. Browser integration is not tested.\n' if native_probe == 'mesa' else
             'Acceptance scope: base native DMA/GR lifecycle plus host-compiled NAK exit-only and two store shaders, QMD 3 launch, guarded result verification and final teardown. See outcome.json for actual success; Vulkan rendering and guest-side compilation are not tested by this profile.\n' if native_probe == 'compute' else
             'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions and FPS/input latency remain unverified. GPU shutdown is verified only when outcome.json explicitly sets gpu_browser_shutdown_verified=true.\n' if native_probe == 'browser' else
@@ -1816,7 +1879,10 @@ def main():
     p.add_argument('--require-skia', action='store_true', help='require Skia Ganesh/Vulkan pixel oracle and allocator reclamation')
     p.add_argument('--native-mesa', action='store_true', help='validate native Mesa task with retained GPU ownership')
     p.add_argument('--native-retained', action='store_true', help='validate retained NVIDIA display ownership')
+    p.add_argument('--game-assets', type=Path, help='native vkQuake with an owned ext4 game volume')
     p.add_argument('--browser', action='store_true', help='validate real shell startup on the retained NVIDIA display')
+    p.add_argument('--game-vsync',type=int,choices=(0,1),default=1)
+    p.add_argument('--linux-game',type=Path,help='authenticated owned Linux comparison image selector')
     opts = p.parse_args()
     try: cycles=browser_cycle_count(opts.browser,opts.browser_observe,opts.cycles)
     except ValueError as error:p.error(str(error))
@@ -1851,6 +1917,13 @@ def main():
     if opts.native_compute:
         if opts.native_probe: p.error('choose one native mode')
         opts.native_probe = 'compute'
+    if opts.linux_game:
+        if opts.native_probe or opts.browser or opts.native_mesa or opts.game_assets or opts.reserve or opts.esp is None:p.error('Linux comparison requires only its image and paired ESP')
+        cycles=1
+    if opts.game_assets:
+        if opts.native_probe or opts.browser or opts.native_mesa:p.error('choose one native application')
+        opts.native_probe='game'
+        cycles=1
     if opts.native_mesa:
         if opts.native_probe: p.error('choose one native mode')
         opts.native_probe = 'mesa'
@@ -1874,7 +1947,7 @@ def main():
         'kind': 'native-dma' if opts.native_probe else 'assignment-only', 'seconds_per_cycle': opts.seconds, 'requested_cycles': cycles,
         'video_stability':str(opts.video_stability) if opts.video_stability else None,
         'esp': str(opts.esp) if opts.esp else None, 'pinning':opts.pinning, 'drag_seconds':drag_seconds if opts.browser else None, 'browser_video':opts.browser_video, 'browser_scroll':opts.browser_scroll, 'browser_animation':opts.browser_animation, 'browser_windows':opts.browser_windows, 'browser_observe':opts.browser_observe, 'require_skia':opts.require_skia}))
-    result = {'kind': 'nvidia-mesa-runtime' if opts.native_mesa else 'nvidia-browser-startup' if opts.browser else 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
+    result = {'kind': 'vkquake-timedemo' if opts.game_assets else 'nvidia-mesa-runtime' if opts.native_mesa else 'nvidia-browser-startup' if opts.browser else 'nvidia-retained-display' if opts.native_probe == 'retained' else 'nvidia-native-dma' if opts.native_probe else 'vfio-assignment-only',
               'gpu_rendering_tested': False, 'nak_compute_requested': opts.native_probe == 'compute', 'cycles': 0, 'passed': False}
     def interrupted(signum, frame):
         raise RuntimeError(f'interrupted by signal {signum}')
@@ -1892,7 +1965,13 @@ def main():
                 return
             require_reserved(state)
             def checks():
-                root_volume=BrowserVolume(root, opts.esp, out, profile=opts.browser_profile) if opts.browser else None
+                if opts.linux_game:
+                    sys.path.insert(0,str(root/'toolchains/vkquake'))
+                    from linux_vm import run as run_linux
+                    run_linux(sys.modules[__name__],opts.linux_game,opts.esp,out/'cycle-1',opts.seconds,opts.pinning)
+                    result['kind']='vkquake-linux-timedemo';result['cycles']=1
+                    return
+                root_volume=GameVolume(root,opts.game_assets,out,opts.game_vsync) if opts.game_assets else BrowserVolume(root, opts.esp, out, profile=opts.browser_profile) if opts.browser else None
                 for i in range(cycles):
                     if root_volume is not None and root_volume.profile:root_volume.phase='write' if i==0 else 'read'
                     directory = out/f'cycle-{i+1}'

@@ -16,7 +16,7 @@ use core::{
 // blocks compress the hardware tree; 2048 therefore capped coverage at 4 GiB.
 // 8192 retains that verifier contract with 16 GiB total coverage headroom.
 // Established images retain their original finite table arena.
-pub const TABLE_PAGES: usize = if cfg!(any(feature = "test-browser-google", feature = "test-browser-smp", feature = "test-mesa-nvidia")) {
+pub const TABLE_PAGES: usize = if cfg!(any(feature = "test-browser-google", feature = "test-browser-smp", feature = "test-mesa-nvidia", feature = "test-vkquake")) {
     8192
 } else if cfg!(feature = "test-nvidia") || (crate::board::CXX_LARGE_BOOT_ARENA && cfg!(all(feature="test-cxx", not(feature="test-browser"), not(feature="test-mesa")))) {
     // The 1 GiB device and complete C++ engine guests retain image/firmware aliases.

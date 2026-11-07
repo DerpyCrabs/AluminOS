@@ -24,6 +24,8 @@ uint32_t aluminos_native_entry_v1(void)
         offset += strlen(command + offset) + 1;
     }
     argv[argc] = NULL;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
     umask(0022);
     if (setenv("HOME", "/native", 1)) return 254;
     printf("AluminOS: vkQuake native entry argc=%d\n", argc);

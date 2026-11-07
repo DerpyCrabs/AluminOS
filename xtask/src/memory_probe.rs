@@ -49,6 +49,7 @@ pub enum ImageCase {
     Nvidia,
     NvidiaRetained,
     MesaNvidia,
+    VkQuake,
     BrowserNvidia,
     Audio,
     Block,
@@ -135,6 +136,7 @@ impl ImageCase {
             Self::Nvidia => "nvidia",
             Self::NvidiaRetained => "nvidia-retained",
             Self::MesaNvidia => "mesa-nvidia",
+            Self::VkQuake => "vkquake",
             Self::BrowserNvidia => "browser-nvidia",
             Self::Audio => "audio",
             Self::Block => "block",
@@ -195,6 +197,7 @@ impl ImageCase {
             Self::Nvidia => Some("test-nvidia"),
             Self::NvidiaRetained => Some("test-nvidia-retained"),
             Self::MesaNvidia => Some("test-mesa-nvidia"),
+            Self::VkQuake => Some("test-vkquake"),
             Self::BrowserNvidia => Some("test-browser-nvidia"),
             Self::Audio => Some("test-audio"),
             Self::Block => Some("test-block"),
@@ -254,8 +257,8 @@ impl ImageCase {
     pub const fn is_diagnostic_browser(self) -> bool { matches!(self, Self::BrowserNvidia | Self::BrowserAudio | Self::BrowserVideo | Self::BrowserDesktopMedia | Self::BrowserScanout | Self::BrowserGpu | Self::BrowserGpuSmp | Self::BrowserExt4 | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::BrowserGoogleSmp | Self::BrowserSpeedometerSmp) }
     pub const fn uses_large_browser_profile(self) -> bool { self.is_diagnostic_browser() || self.is_runtime_benchmark() }
     pub const fn is_browser(self) -> bool { matches!(self, Self::BrowserNvidia | Self::BrowserAudio | Self::BrowserVideo | Self::BrowserDesktopMedia | Self::Browser | Self::BrowserSmp | Self::BrowserScanout | Self::BrowserGpu | Self::BrowserGpuSmp | Self::BrowserExt4 | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::BrowserGoogleSmp | Self::BrowserSpeedometerSmp) }
-    pub const fn uses_display(self) -> bool { matches!(self, Self::MesaNvidia | Self::BrowserNvidia | Self::BrowserAudio | Self::BrowserVideo | Self::BrowserDesktopMedia | Self::Display | Self::Gpu | Self::Audio | Self::Input | Self::PrimaryIdle | Self::Threads | Self::Text | Self::Network | Self::ProfileExt4 | Self::CxxExt4 | Self::GitExt4 | Self::Cxx | Self::Browser | Self::BrowserSmp | Self::BrowserScanout | Self::BrowserGpu | Self::BrowserGpuSmp | Self::BrowserExt4 | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::BrowserGoogleSmp | Self::BrowserSpeedometerSmp) }
-    pub const fn uses_network(self) -> bool { matches!(self, Self::MesaNvidia | Self::BrowserNvidia | Self::BrowserAudio | Self::BrowserVideo | Self::BrowserDesktopMedia | Self::Network | Self::ProfileExt4 | Self::CxxExt4 | Self::GitExt4 | Self::Cxx | Self::Browser | Self::BrowserSmp | Self::BrowserScanout | Self::BrowserGpu | Self::BrowserGpuSmp | Self::BrowserExt4 | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::BrowserGoogleSmp | Self::BrowserSpeedometerSmp) }
+    pub const fn uses_display(self) -> bool { matches!(self, Self::VkQuake | Self::MesaNvidia | Self::BrowserNvidia | Self::BrowserAudio | Self::BrowserVideo | Self::BrowserDesktopMedia | Self::Display | Self::Gpu | Self::Audio | Self::Input | Self::PrimaryIdle | Self::Threads | Self::Text | Self::Network | Self::ProfileExt4 | Self::CxxExt4 | Self::GitExt4 | Self::Cxx | Self::Browser | Self::BrowserSmp | Self::BrowserScanout | Self::BrowserGpu | Self::BrowserGpuSmp | Self::BrowserExt4 | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::BrowserGoogleSmp | Self::BrowserSpeedometerSmp) }
+    pub const fn uses_network(self) -> bool { matches!(self, Self::VkQuake | Self::MesaNvidia | Self::BrowserNvidia | Self::BrowserAudio | Self::BrowserVideo | Self::BrowserDesktopMedia | Self::Network | Self::ProfileExt4 | Self::CxxExt4 | Self::GitExt4 | Self::Cxx | Self::Browser | Self::BrowserSmp | Self::BrowserScanout | Self::BrowserGpu | Self::BrowserGpuSmp | Self::BrowserExt4 | Self::BrowserGoogle | Self::BrowserSpeedometer | Self::MappingBenchmark | Self::MemoryCompare | Self::OwnerLedger | Self::SmpForeign | Self::SmpBrowserOwner | Self::SmpHttpStress | Self::BrowserGoogleSmp | Self::BrowserSpeedometerSmp) }
     pub const fn expected(self) -> Verdict {
         match self {
             Self::DeliberateFail | Self::ComponentFatal => Verdict::Fail,

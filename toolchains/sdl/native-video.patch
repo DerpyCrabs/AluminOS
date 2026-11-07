@@ -32,13 +32,24 @@
  #cmakedefine SDL_VIDEO_DRIVER_HAIKU 1
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -3057,6 +3057,13 @@
+@@ -1621,2 +1621,4 @@
+-    sdl_glob_sources("${SDL3_SOURCE_DIR}/src/tray/unix/*.c")
+-    set(HAVE_SDL_TRAY TRUE)
++    if(NOT CMAKE_SYSTEM_NAME STREQUAL "AluminOS" AND NOT SDL_ALUMINOS_NATIVE)
++      sdl_glob_sources("${SDL3_SOURCE_DIR}/src/tray/unix/*.c")
++      set(HAVE_SDL_TRAY TRUE)
++    endif()
+@@ -3057,6 +3057,17 @@
    endif()
  endif()
  
 +if((CMAKE_SYSTEM_NAME STREQUAL "AluminOS" OR SDL_ALUMINOS_NATIVE) AND SDL_VIDEO)
 +  set(SDL_VIDEO_DRIVER_ALUMINOS 1)
 +  set(SDL_VIDEO_VULKAN 1)
++  # Header availability does not imply native POSIX signal delivery.
++  set(HAVE_SIGNAL_H 0)
++  set(HAVE_SIGACTION 0)
++  set(HAVE_SA_SIGACTION 0)
 +  sdl_glob_sources("${SDL3_SOURCE_DIR}/src/video/aluminos/*.c")
 +  set(HAVE_SDL_VIDEO TRUE)
 +endif()

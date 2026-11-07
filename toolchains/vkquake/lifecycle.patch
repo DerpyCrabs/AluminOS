@@ -1,0 +1,95 @@
+--- a/Quake/tasks.c
++++ b/Quake/tasks.c
+@@ -120,6 +120,7 @@
+ 
+ static int pinned_workers_core_ids[TASKS_MAX_WORKERS];
+ static int num_pinned_workers = 0;
++static SDL_Thread *worker_threads[TASKS_MAX_WORKERS];
+ 
+ /*
+ ====================
+@@ -315,6 +316,8 @@
+ 	while (true)
+ 	{
+ 		uint32_t task_index = TaskQueuePop (executable_task_queue);
++		if (task_index == UINT32_MAX)
++			break;
+ 		task_t	*task = &tasks[task_index];
+ 		ANNOTATE_HAPPENS_AFTER (task);
+ 
+@@ -450,8 +453,49 @@
+ 	indexed_task_counters = Mem_Alloc (sizeof (task_counter_t) * num_workers * MAX_PENDING_TASKS);
+ 	for (int i = 0; i < num_workers; ++i)
+ 	{
+-		SDL_DetachThread (SDL_CreateThread (Task_Worker, va ("Task_Worker_%d", i), (void *)(intptr_t)i));
+-	}
++		worker_threads[i] = SDL_CreateThread (Task_Worker, va ("Task_Worker_%d", i), (void *)(intptr_t)i);
++		if (!worker_threads[i])
++			Sys_Error ("Could not create task worker: %s", SDL_GetError ());
++	}
++}
++
++/* Called after the main thread stops producing work. Waiting for all slots
++ * to return also drains tasks created by workers, without withholding slots
++ * needed by nested producers. Then sentinel entries stop the consumers. */
++void Tasks_Shutdown (void)
++{
++	assert (!Tasks_IsWorker ());
++	if (!num_workers)
++		return;
++#ifdef USE_SDL3
++	while (SDL_GetSemaphoreValue (free_task_queue->pop_semaphore) != MAX_PENDING_TASKS - 1)
++#else
++	while (SDL_SemValue (free_task_queue->pop_semaphore) != MAX_PENDING_TASKS - 1)
++#endif
++		SDL_Delay (1);
++	for (int i = 0; i < num_workers; ++i)
++		TaskQueuePush (executable_task_queue, UINT32_MAX);
++	for (int i = 0; i < num_workers; ++i)
++	{
++		SDL_WaitThread (worker_threads[i], NULL);
++		worker_threads[i] = NULL;
++	}
++	num_workers = 0;
++	for (uint32_t i = 0; i < MAX_PENDING_TASKS; ++i)
++	{
++		SDL_DestroyCondition (tasks[i].epoch_condition);
++		SDL_DestroyMutex (tasks[i].epoch_mutex);
++	}
++	SDL_DestroySemaphore (free_task_queue->push_semaphore);
++	SDL_DestroySemaphore (free_task_queue->pop_semaphore);
++	SDL_DestroySemaphore (executable_task_queue->push_semaphore);
++	SDL_DestroySemaphore (executable_task_queue->pop_semaphore);
++	Mem_Free (free_task_queue);
++	Mem_Free (executable_task_queue);
++	Mem_Free (indexed_task_counters);
++	free_task_queue = executable_task_queue = NULL;
++	indexed_task_counters = NULL;
++	Sys_Printf ("Task workers joined\n");
+ }
+ 
+ /*
+--- a/Quake/tasks.h
++++ b/Quake/tasks.h
+@@ -36,6 +36,8 @@
+ typedef void (*task_indexed_func_t) (int, void *);
+ 
+ void		  Tasks_Init (void);
++// Stop producers before calling; drains dependency graphs and joins workers.
++void          Tasks_Shutdown (void);
+ int			  Tasks_NumWorkers (void);
+ qboolean	  Tasks_IsWorker (void);
+ // The current worker's index. Only valid on a worker thread.
+--- a/Quake/host.c
++++ b/Quake/host.c
+@@ -1500,6 +1500,10 @@
+ 	scr_disabled_for_loading = true;
+ 
+ 	Host_ShutdownSave ();
++	// No worker may retain renderer or sound state during teardown.
++	if (cls.state != ca_dedicated)
++		GL_SynchronizeEndRenderingTask ();
++	Tasks_Shutdown ();
+ 	Host_WriteConfiguration ();
+ 
+ 	NET_Shutdown ();

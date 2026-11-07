@@ -59,6 +59,7 @@ struct aluminos_nvk_memory_ops {
    VkResult (*video_class)(void *, uint32_t *);
    VkResult (*video_begin)(void *, const struct aluminos_nvk_exec *, uint32_t, uint64_t *);
    VkResult (*video_poll)(void *, uint64_t);
+   VkResult (*begin_scanout_mode)(void *, uint64_t, uint32_t);
 };
 struct nvkmd_mem;
 VkResult aluminos_nvk_video_class(struct nvkmd_dev *, uint32_t *);
@@ -69,6 +70,7 @@ VkResult aluminos_nvk_scanout_info(struct nvkmd_dev *, struct aluminos_nvk_scano
 VkResult aluminos_nvk_acquire_scanout(struct nvkmd_dev *, struct nvkmd_mem **);
 VkResult aluminos_nvk_present_scanout(struct nvkmd_mem *, uint64_t *);
 VkResult aluminos_nvk_begin_scanout(struct nvkmd_mem *);
+VkResult aluminos_nvk_begin_scanout_mode(struct nvkmd_mem *, VkPresentModeKHR);
 VkResult aluminos_nvk_poll_scanout(struct nvkmd_mem *, uint64_t *);
 /* Memory portion of nvkmd only; this does not create a Vulkan physical device. */
 VkResult aluminos_nvk_enable_async(struct nvkmd_dev *);

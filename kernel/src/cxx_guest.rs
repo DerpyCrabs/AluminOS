@@ -14,7 +14,7 @@ static ACTIVE_BACKEND: AtomicPtr<Backend> = AtomicPtr::new(ptr::null_mut());
 
 // Current-engine component tests create real browser documents. Match the
 // production browser ledger rather than the tiny standalone C++ probe budget.
-const ANONYMOUS_ALLOCATIONS: usize = if cfg!(aluminos_current_resources) {8192} else {256};
+const ANONYMOUS_ALLOCATIONS: usize = if cfg!(aluminos_current_resources) || cfg!(feature="test-vkquake") {8192} else {256};
 type Runtime = activation::Runtime<Backend, 64, ANONYMOUS_ALLOCATIONS, 32>;
 aluminos_libc_native_runtime::export_runtime!(RUNTIME, Backend, 64, ANONYMOUS_ALLOCATIONS, 32, early_fatal);
 
@@ -59,6 +59,7 @@ mod child_threads {
         // and then release its filesystem capabilities.
         let initial=unsafe {INITIAL.load(Ordering::Acquire).as_ref()}.unwrap_or_else(||fatal());
         if require(crate::smp_runtime::homes().current()).current_id()!=initial.id || unsafe {context::thread_pointer()}!=initial.tls.thread_pointer(){fatal();}
+        #[cfg(feature="test-vkquake")] crate::native_application::stop();
         quiescent();
         // SAFETY: sole remaining application task, no outstanding file calls.
         // This is the final libc boundary; _Exit must not run skipped fini.
@@ -310,9 +311,10 @@ pub unsafe fn run(
     host: &'static BootstrapHost, frames: &'static Frames,
     prepared: arch::cxx_image::Prepared, config: &boot_https::Config,
     console: board::Console, psci: aluminos_acpi::Psci,
-    #[cfg(feature="test-mesa-nvidia")] gpu:crate::nvidia_probe::RetainedDisplay,
+    #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))] gpu:crate::nvidia_probe::RetainedDisplay,
     #[cfg(feature="test-cxx-ext4")] disk:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     #[cfg(feature="test-cxx-threads")] smp_prepared:arch::smp::Prepared,
+    #[cfg(feature="test-vkquake")] inputs:[crate::input_device::NativeInput;2],
 ) -> ! {
     #[cfg(feature="test-cxx-ext4")]
     let disk_owner=crate::ext4_mount::mount(disk,host,65536).unwrap_or_else(|_|fatal());
@@ -348,14 +350,16 @@ pub unsafe fn run(
     #[cfg(not(feature="test-cxx-threads"))]
     let scheduler: &'static NativeScheduler = Box::leak(unsafe { Pin::into_inner_unchecked(scheduler) });
     #[cfg(feature="test-cxx-ext4")]
-    let disk_running=crate::ext4_mount::Running::start_clients(disk_owner,host,frames,scheduler,Some(Box::leak(Box::new(scheduler_access(scheduler))))).unwrap_or_else(|_|fatal());
+    let disk_clients=&*Box::leak(Box::new(scheduler_access(scheduler)));
+    #[cfg(feature="test-cxx-ext4")]
+    let disk_running=crate::ext4_mount::Running::start_clients(disk_owner,host,frames,scheduler,Some(disk_clients)).unwrap_or_else(|_|fatal());
     #[cfg(feature="test-cxx-ext4")]
     let disk_channel=disk_running.service.channel();
     let identity = require(scheduler.prepare_thread());
     let tid = require(i32::try_from(identity.id().get()));
     // Match full current-browser startup: the larger owned libc ledger has a
     // multi-MiB construction frame, in addition to normal mapping headroom.
-    let owner_stack_pages = if cfg!(aluminos_current_resources) {4096} else if cfg!(feature="test-cxx-threads") {1024} else {256};
+    let owner_stack_pages = if cfg!(aluminos_current_resources) || cfg!(feature="test-vkquake") {4096} else if cfg!(feature="test-cxx-threads") {1024} else {256};
     let stack: &'static arch::memory::owned::OwnedMapping = Box::leak(Box::new(require(host.map_owned(
         require(frames.allocate(owner_stack_pages, 1)), arch::memory::owned::Layout::Guarded))));
     let (bottom, top) = RetainedStack(stack).bounds();
@@ -397,7 +401,7 @@ pub unsafe fn run(
                 Hooks { is_current_context: context_ok, entropy, wall, output, diagnostic: output, fatal },
             ) });
             #[cfg(feature="test-cxx-ext4")]
-            require(backend.install_ext4(crate::ext4_native::Mount::new(disk_channel,scheduler_access(scheduler),1,1000,1000,permissions)));
+            require(backend.install_ext4(crate::ext4_native::Mount::new(disk_channel,disk_clients,1,1000,1000,permissions)));
             #[cfg(aluminos_current_resources)]
             {
                 // The authenticated freezer's bytes are owned by the kernel image.
@@ -441,6 +445,7 @@ pub unsafe fn run(
             #[cfg(feature="test-mesa")]
             crate::mesa_guest::run(scheduler,
                 #[cfg(feature="test-mesa-nvidia")] gpu);
+            #[cfg(feature="test-vkquake")] crate::native_application::start(Box::new(gpu),inputs);
             stage("entry");
             // Mesa qualification is a complete GPU/compiler profile. Running
             // the full browser fixture afterward changes its memory/workload
@@ -449,6 +454,7 @@ pub unsafe fn run(
             let result = unsafe { aluminos_native_entry_v1() };
             #[cfg(feature="test-mesa")]
             let result = 0;
+            #[cfg(feature="test-vkquake")] crate::native_application::stop();
             #[cfg(feature="test-cxx-threads")]
             child_threads::quiescent();
             stage("fini");
@@ -525,7 +531,7 @@ pub unsafe fn run(
         writeln!(c, "AluminOS: TEST PASS").ok();
         c.drain().ok();
     }) { fatal(); }
-    #[cfg(feature="test-mesa-nvidia")]
+    #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))]
     board::exit(true,psci);
     arch::halt()
     };

@@ -1,0 +1,129 @@
+//! Standalone native Vulkan application: real display outputs, window leases,
+//! input and audio. The device is borrowed only through its serialized service.
+use alloc::{boxed::Box,sync::Arc,vec::Vec,collections::VecDeque};
+use core::{ffi::{c_void,c_char},sync::atomic::{AtomicPtr,AtomicBool,AtomicUsize,Ordering}};
+use aluminos_input::{InputSource,InputSink,Event,Key,KeyState,Axis,Button};
+use crate::{nvidia_probe::RetainedDisplay,mesa_gpu::Operations};
+#[repr(C)] #[derive(Clone,Copy,Default)]
+pub struct Geometry {x:i32,y:i32,width:u32,height:u32}
+#[repr(C)] #[derive(Clone,Copy)]
+pub struct Output {geometry:Geometry,refresh:u32}
+#[repr(C)] #[derive(Clone,Copy,Default)]
+pub struct Input {window:u64,time:u64,kind:u32,code:u32,flags:u32,x:f32,y:f32,geometry:Geometry}
+struct Screen {index:u32,mode:Output,claimed:AtomicBool}
+struct Window {id:u64,screen:spin::Mutex<Arc<Screen>>,geometry:spin::Mutex<Geometry>,closed:AtomicBool,relative:AtomicBool}
+impl Window {
+ fn bounds(&self)->Geometry{crate::arch::runtime::with_local_interrupts_masked(||*self.geometry.lock())}
+ fn set_bounds(&self,g:Geometry){crate::arch::runtime::with_local_interrupts_masked(||*self.geometry.lock()=g);}
+ fn output(&self)->Arc<Screen>{crate::arch::runtime::with_local_interrupts_masked(||self.screen.lock().clone())}
+ fn set_output(&self,o:Arc<Screen>){crate::arch::runtime::with_local_interrupts_masked(||*self.screen.lock()=o);}
+}
+struct State {gpu:Option<Box<RetainedDisplay>>,owner:*mut c_void,
+ info:crate::nvidia_gsp_init::RenderInfo,leases:AtomicUsize,screens:Vec<Arc<Screen>>,windows:Vec<Arc<Window>>,next:u64,
+ inputs:[crate::input_device::NativeInput;2],events:VecDeque<Input>,position:[u16;2],visible:Option<u64>}
+static STATE:AtomicPtr<State>=AtomicPtr::new(core::ptr::null_mut());
+// Immutable identity is separate from the exclusively borrowed UI state.
+static UI_OWNER:spin::Once<aluminos_scheduler::ThreadId>=spin::Once::new();
+#[repr(C)] struct ApplicationGpu {owner:*mut c_void,ops:Operations,info:crate::nvidia_gsp_init::RenderInfo,release:unsafe extern "C" fn(*mut c_void)}
+#[repr(C)] struct Extent {width:u32,height:u32}
+#[repr(C)] struct Consumer {context:*mut c_void,submit:unsafe extern "C" fn(*mut c_void,*mut c_void,u64,*mut u64)->i32,poll:unsafe extern "C" fn(*mut c_void,u64)->i32,disconnect:unsafe extern "C" fn(*mut c_void)}
+#[repr(C)] struct SurfaceOwner {owner:*mut c_void,retain:unsafe extern "C" fn(*mut c_void)->i32,release:unsafe extern "C" fn(*mut c_void),snapshot:unsafe extern "C" fn(*mut c_void,*mut Extent)->i32,connect:unsafe extern "C" fn(*mut c_void,*mut c_void,*const c_void,*mut Consumer)->i32,immediate_present:u32}
+unsafe extern "C" {
+ fn aluminos_nvk_owner_create(owner:*mut c_void,ops:*const Operations)->*mut c_void;
+ fn aluminos_nvk_owner_callbacks()->*const Operations;
+ fn aluminos_nvk_owner_destroy(owner:*mut c_void);
+ fn aluminos_nvk_wsi_presenter(device:*mut c_void,output:u32,info:*const c_void,out:*mut Consumer)->i32;
+}
+fn current()->aluminos_scheduler::ThreadId {crate::smp_runtime::homes().current().expect("native application home").current_id()}
+fn state()->&'static mut State {
+ let p=STATE.load(Ordering::Acquire);assert!(!p.is_null(),"native application not installed");
+ // SAFETY: window mutations run on the sole authenticated UI task; callbacks
+ // retain only independent Arc/atomic window metadata, never this mutable view.
+ assert_eq!(current(),*UI_OWNER.get().expect("native UI owner installed"),"native UI owner");
+ unsafe{&mut *p}
+}
+fn window(s:&State,id:u64)->Option<Arc<Window>> {s.windows.iter().find(|w|w.id==id && !w.closed.load(Ordering::Acquire)).cloned()}
+pub(crate) fn start(mut gpu:Box<RetainedDisplay>,inputs:[crate::input_device::NativeInput;2]) {
+ crate::mesa_gpu::initialize(&mut gpu).expect("application GPU initialization");
+ gpu.install_audio(||Some(current()),|args|crate::cxx_guest::output(alloc::format!("AluminOS: HDA {args}\n").as_bytes())).expect("application audio");
+ let mut screens=Vec::new();let mut x=0i32;
+ for i in 0..gpu.render_output_count(){let surface=gpu.render_output_surface(i).unwrap();let (_,_,timing)=gpu.render_output_mode(i).unwrap();
+  screens.push(Arc::new(Screen{index:i as u32,mode:Output{geometry:Geometry{x,y:0,width:surface.width,height:surface.height},refresh:timing.refresh_millihz().unwrap()},claimed:AtomicBool::new(false)}));x=x.checked_add(surface.width as i32).unwrap();}
+ let info=gpu.render_info().expect("application GPU identity");
+ let owner=unsafe{aluminos_nvk_owner_create((&mut *gpu as *mut RetainedDisplay).cast(),&Operations::native())};assert!(!owner.is_null());
+ assert!(UI_OWNER.get().is_none(),"native application already installed");
+ UI_OWNER.call_once(current);
+ let s=Box::new(State{gpu:Some(gpu),owner,info,leases:AtomicUsize::new(0),screens,windows:Vec::new(),next:1,inputs,events:VecDeque::new(),position:[0;2],visible:None});
+ assert!(STATE.compare_exchange(core::ptr::null_mut(),Box::into_raw(s),Ordering::Release,Ordering::Relaxed).is_ok());
+ crate::cxx_guest::output(b"AluminOS: native-application devices=ready graphics=vulkan input=virtio audio=hda\n");
+}
+pub(crate) fn stop(){
+ if STATE.load(Ordering::Acquire).is_null(){return;}
+ let s=state();if s.gpu.is_none(){return;}
+ assert_eq!(s.leases.load(Ordering::Acquire),0,"application Vulkan instances still alive");
+ assert!(s.screens.iter().all(|o|!o.claimed.load(Ordering::Acquire)),"application swapchains still alive");
+ unsafe{aluminos_nvk_owner_destroy(s.owner)};s.owner=core::ptr::null_mut();
+ s.gpu.take().unwrap().shutdown().expect("application GPU shutdown");
+ crate::cxx_guest::output(b"AluminOS: native-application shutdown=verified\n");
+}
+unsafe extern "C" fn release_gpu(_: *mut c_void){let s=state();assert_eq!(s.leases.fetch_sub(1,Ordering::AcqRel),1);}
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_window_v1_gpu_acquire(out:*mut ApplicationGpu)->i32 {
+ let s=state();if s.gpu.is_none() || s.leases.compare_exchange(0,1,Ordering::AcqRel,Ordering::Acquire).is_err(){return -3;}
+ unsafe{out.write(ApplicationGpu{owner:s.owner,ops:*aluminos_nvk_owner_callbacks(),info:s.info,release:release_gpu});}0
+}
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_window_v1_output(index:u32,out:*mut Output)->i32 {let s=state();let Some(screen)=s.screens.get(index as usize)else{return 0;};unsafe{out.write(screen.mode)};1}
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_window_v1_create(_: *const c_char,g:*mut Geometry)->u64 {
+ let s=state();let geometry=unsafe{*g};if geometry.width==0 || geometry.height==0{return 0;}
+ let Some(screen)=s.screens.first().cloned()else{return 0;};let id=s.next;s.next=s.next.checked_add(1).expect("window identity exhausted");
+ s.windows.push(Arc::new(Window{id,screen:spin::Mutex::new(screen),geometry:spin::Mutex::new(geometry),closed:AtomicBool::new(false),relative:AtomicBool::new(false)}));id
+}
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_window_v1_geometry(id:u64,g:*mut Geometry)->i32 {let Some(w)=window(state(),id)else{return 0;};let geometry=unsafe{*g};if geometry.width==0 || geometry.height==0{return 0;}w.set_bounds(geometry);1}
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_window_v1_fullscreen(id:u64,output:u32,enabled:i32,g:*mut Geometry)->i32 {
+ let s=state();let Some(w)=window(s,id)else{return 0;};let Some(screen)=s.screens.get(output as usize).cloned()else{return 0;};
+ if enabled==0{unsafe{g.write(w.bounds())};return 1;}
+ if w.output().claimed.load(Ordering::Acquire){return 0;}
+ let geometry=screen.mode.geometry;w.set_output(screen);w.set_bounds(geometry);unsafe{g.write(geometry)};1
+}
+#[unsafe(no_mangle)] extern "C" fn aluminos_window_v1_visible(id:u64,visible:i32)->i32 {
+ let s=state();if window(s,id).is_none(){return 0;}s.visible=if visible!=0{Some(id)}else{None};
+ s.events.push_back(Input{window:id,kind:5,flags:u32::from(visible!=0),..Default::default()});1
+}
+#[unsafe(no_mangle)] extern "C" fn aluminos_window_v1_title(id:u64,_:*const c_char)->i32 {i32::from(window(state(),id).is_some())}
+#[unsafe(no_mangle)] extern "C" fn aluminos_window_v1_relative(id:u64,enabled:i32)->i32 {let Some(w)=window(state(),id)else{return 0;};w.relative.store(enabled!=0,Ordering::Release);1}
+#[unsafe(no_mangle)] extern "C" fn aluminos_window_v1_destroy(id:u64){let s=state();if let Some(w)=window(s,id){w.closed.store(true,Ordering::Release);}s.windows.retain(|w|w.id!=id);if s.visible==Some(id){s.visible=None;}}
+unsafe extern "C" fn retain(p:*mut c_void)->i32 {unsafe{Arc::increment_strong_count(p.cast::<Window>())};0}
+unsafe extern "C" fn release(p:*mut c_void){unsafe{Arc::decrement_strong_count(p.cast::<Window>())};}
+unsafe extern "C" fn snapshot(p:*mut c_void,e:*mut Extent)->i32 {let w=unsafe{&*p.cast::<Window>()};if w.closed.load(Ordering::Acquire){return -1000000000;}let g=w.bounds();unsafe{e.write(Extent{width:g.width,height:g.height})};0}
+struct Connection{inner:Consumer,screen:Arc<Screen>}
+unsafe extern "C" fn submit(p:*mut c_void,q:*mut c_void,i:u64,r:*mut u64)->i32 {let c=unsafe{&mut *p.cast::<Connection>()};unsafe{(c.inner.submit)(c.inner.context,q,i,r)}}
+unsafe extern "C" fn poll(p:*mut c_void,r:u64)->i32 {let c=unsafe{&mut *p.cast::<Connection>()};unsafe{(c.inner.poll)(c.inner.context,r)}}
+unsafe extern "C" fn disconnect(p:*mut c_void){let c=unsafe{Box::from_raw(p.cast::<Connection>())};unsafe{(c.inner.disconnect)(c.inner.context)};c.screen.claimed.store(false,Ordering::Release);}
+unsafe extern "C" fn connect(p:*mut c_void,d:*mut c_void,info:*const c_void,out:*mut Consumer)->i32 {
+ let w=unsafe{&*p.cast::<Window>()};if w.closed.load(Ordering::Acquire){return -1000000000;}
+ let screen=w.output();let g=w.bounds();if g.width!=screen.mode.geometry.width || g.height!=screen.mode.geometry.height{return -3;}
+ if screen.claimed.swap(true,Ordering::AcqRel){return -1000000001;}
+ let index=screen.index;
+ let mut inner=core::mem::MaybeUninit::uninit();let result=unsafe{aluminos_nvk_wsi_presenter(d,index,info,inner.as_mut_ptr())};
+ if result!=0{screen.claimed.store(false,Ordering::Release);return result;}
+ let c=Box::new(Connection{inner:unsafe{inner.assume_init()},screen});unsafe{out.write(Consumer{context:Box::into_raw(c).cast(),submit,poll,disconnect})};0
+}
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_window_v1_surface_owner(id:u64,out:*mut SurfaceOwner)->i32 {let Some(w)=window(state(),id)else{return -1000000000;};unsafe{out.write(SurfaceOwner{owner:Arc::as_ptr(&w) as *mut c_void,retain,release,snapshot,connect,immediate_present:1})};0}
+fn scancode(key:Key)->u32 {match key {
+ Key::Us(c)=>match c.to_ascii_lowercase(){'a'..='z'=>4+c.to_ascii_lowercase() as u32-'a' as u32,'1'..='9'=>30+c as u32-'1' as u32,'0'=>39,' '=>44,'-'=>45,'='=>46,'['=>47,']'=>48,'\\'=>49,';'=>51,'\''=>52,'`'=>53,','=>54,'.'=>55,'/'=>56,_=>0},
+ Key::Enter=>40,Key::Escape=>41,Key::Backspace=>42,Key::Tab=>43,Key::CapsLock=>57,Key::Function(n) if (1..=12).contains(&n)=>57+n as u32,
+ Key::ScrollLock=>71,Key::Insert=>73,Key::Home=>74,Key::PageUp=>75,Key::Delete=>76,Key::End=>77,Key::PageDown=>78,Key::Right=>79,Key::Left=>80,Key::Down=>81,Key::Up=>82,Key::NumLock=>83,
+ Key::LeftControl=>224,Key::LeftShift=>225,Key::LeftAlt=>226,Key::LeftMeta=>227,Key::RightControl=>228,Key::RightShift=>229,Key::RightAlt=>230,Key::RightMeta=>231,_=>0}}
+struct Batch(Vec<Event>);impl InputSink for Batch{fn batch(&mut self,e:&[Event]){self.0.extend_from_slice(e);}}
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_window_v1_poll(out:*mut Input)->i32 {
+ let s=state();if s.events.is_empty(){let mut batch=Batch(Vec::new());for d in &mut s.inputs{if let Err(error)=d.poll(128,&mut batch){panic!("native input poll: {error:?}");}}
+ if let Some(w)=s.visible.and_then(|id|window(s,id)){let g=w.bounds();for event in batch.0 {let mut e=Input{window:w.id,..Default::default()};match event {
+ Event::Key{key,state}=>{if state==KeyState::Repeat{continue;}e.kind=1;e.code=scancode(key);e.flags=u32::from(state==KeyState::Pressed);},
+ Event::Button{button,pressed}=>{e.kind=3;e.code=match button{Button::Primary=>1,Button::Middle=>2,Button::Secondary=>3,Button::Back=>4,Button::Forward=>5,Button::Contact=>continue};e.flags=u32::from(pressed);},
+ Event::Absolute{axis,position}=>{let i=if axis==Axis::X{0}else{1};let previous=s.position[i];s.position[i]=position;e.kind=2;let relative=w.relative.load(Ordering::Acquire);e.flags=u32::from(relative);
+ if relative{let delta=(i32::from(position)-i32::from(previous)) as f32*(if i==0{g.width}else{g.height}) as f32/65535.0;if i==0{e.x=delta}else{e.y=delta}}
+ else{e.x=f32::from(s.position[0])*g.width as f32/65535.0;e.y=f32::from(s.position[1])*g.height as f32/65535.0;}},
+ Event::Scroll{axis,steps}=>{e.kind=4;if axis==Axis::X{e.x=steps as f32}else{e.y=-(steps as f32)}},
+ Event::Resynchronize=>{e.kind=5;e.flags=0;s.events.push_back(e);e.flags=1;},}
+ s.events.push_back(e);}}}
+ if let Some(e)=s.events.pop_front(){unsafe{out.write(e)};1}else{0}
+}

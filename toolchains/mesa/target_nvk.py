@@ -60,6 +60,8 @@ def adapt(name, text):
         text = replace_once(text, 'nvk_create_drm_physical_device(', 'nvk_create_native_physical_device(')
         text = replace_once(text, 'struct _drmDevice *drm_device,', 'struct nvkmd_pdev *nvkmd,')
         if name.endswith('.c'):
+            text = replace_once(text, '      .KHR_swapchain = true,', '')
+            text = replace_once(text, '   struct vk_features supported_features;', '   supported_extensions.KHR_swapchain = true;\n   struct vk_features supported_features;')
             text = replace_once(text, '#include "nvk_instance.h"', '#include "nvk_instance.h"\n#include "nvk_native.h"')
             for include in ('nvkmd/nouveau/nvkmd_nouveau.h', 'vk_drm_syncobj.h'):
                 text = replace_once(text, '#include "' + include + '"\n', '')
@@ -130,6 +132,8 @@ def adapt(name, text):
         text = replace_once(text, '      vk_device_set_drm_fd(&dev->vk, nvkmd_dev_get_drm_fd(dev->nvkmd));\n', '')
         text = replace_once(text, '      dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;\n', '')
     elif name == 'nvk_instance.c':
+        text = replace_once(text, '   .KHR_surface = true,', '')
+        text = replace_once(text, 'static const struct vk_instance_extension_table instance_extensions = {', 'static const struct vk_instance_extension_table instance_extensions = {\n   .KHR_surface = true,')
         text = replace_once(text, '   vk_instance_dispatch_table_from_entrypoints(&dispatch_table,\n                                               &wsi_instance_entrypoints,\n                                               false);\n', '')
         text = replace_once(text, '.EXT_headless_surface = true,', '.EXT_headless_surface = false,')
         text = replace_once(text, '#include "nvk_instance.h"', '#include "nvk_instance.h"\n#include "nvk_native.h"')

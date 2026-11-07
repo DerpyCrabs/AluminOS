@@ -33,7 +33,10 @@ cpu_profile=false
 while IFS= read -r profile; do
     if [[ "$image_case" == "$profile" ]]; then cpu_profile=true; fi
 done < "$root/xtask/cpu-profiles.txt"
-case "$action" in quake-build|engine-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|demo|build|run|test|host-test|arch-check) ;; *) echo 'Use quake-build, engine-build, git-build, ext4-check, fs-bench, demo, build, run, test, host-test, arch-check, vfio or vfio-setup' >&2; exit 2 ;; esac
+case "$action" in quake-linux|quake-linux-build|quake-build|engine-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|demo|build|run|test|host-test|arch-check) ;; *) echo 'Use quake-build, engine-build, git-build, ext4-check, fs-bench, demo, build, run, test, host-test, arch-check, vfio or vfio-setup' >&2; exit 2 ;; esac
+if [[ ( "$action" == quake-linux-build || "$action" == quake-linux ) && ( "$target" != x86_64 || -n "$image_case" || ( -n "$runner_override" && "$runner_override" != mind ) ) ]]; then
+    echo 'quake-linux-build requires --target x86_64 on mind, without --case' >&2; exit 2
+fi
 if [[ "$action" == ext4-check && ( "$target" != aarch64 || -n "$image_case" ) ]]; then
     echo 'ext4-check requires --target aarch64 without --case' >&2; exit 2
 fi
@@ -71,19 +74,19 @@ if [[ -n "$runner_override" ]]; then
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
-case "$image_case" in ""|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|cxx-ext4|profile-ext4|browser-ext4|git-ext4|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp|browser-speedometer-smp|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|ext4-namespace|ext4-read|ext4-replay|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
-if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) && ( "$target" != x86_64 || ( "$action" != build && "$action" != run && "$action" != host-test && !( "$action" == engine-build && "$image_case" == browser-nvidia ) ) ) ]]; then
+case "$image_case" in ""|vkquake|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|cxx-ext4|profile-ext4|browser-ext4|git-ext4|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp|browser-speedometer-smp|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|ext4-namespace|ext4-read|ext4-replay|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia || "$image_case" == vkquake ) && ( "$target" != x86_64 || ( "$action" != build && "$action" != run && "$action" != host-test && !( "$action" == engine-build && "$image_case" == browser-nvidia ) ) ) ]]; then
     echo 'nvidia requires explicit x86_64 build, run or host-test' >&2; exit 2
 fi
 if [[ "$image_case" == browser-nvidia && "$action" == build && -z ${ALUMINOS_SHELL_ASSETS:-} ]]; then
     echo 'browser-nvidia build requires ALUMINOS_SHELL_ASSETS pointing to the built shell dist on the runner' >&2; exit 2
 fi
-if [[ ( "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) && "$action" == run && -z ${ALUMINOS_VFIO_ESP:-} ]]; then
+if [[ ( "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia || "$image_case" == vkquake ) && "$action" == run && -z ${ALUMINOS_VFIO_ESP:-} ]]; then
     echo 'browser-nvidia/mesa-nvidia run requires ALUMINOS_VFIO_ESP from the authenticated cross-build' >&2; exit 2
 fi
 # These run profiles consume a frozen ESP; selecting a package here cannot
 # update it. Reject the ambiguous request before any SSH or source sync.
-if [[ "$action" == run && ( "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) && -n ${ALUMINOS_CURRENT_ENGINE:-} ]]; then
+if [[ "$action" == run && ( "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia || "$image_case" == vkquake ) && -n ${ALUMINOS_CURRENT_ENGINE:-} ]]; then
     echo 'VFIO run uses ALUMINOS_VFIO_ESP unchanged; ALUMINOS_CURRENT_ENGINE is a build input. Build with that manifest, transfer the resulting FAT, then run with only ALUMINOS_VFIO_ESP.' >&2; exit 2
 fi
 case "$image_case:$target" in
@@ -92,7 +95,7 @@ case "$image_case:$target" in
     audio:all|browser-audio:all|browser-gpu:all|browser-desktop-media:all|block:all|block-ro:all|block-short-used:all|block-bad-used-id:all|block-timeout:all) echo 'Selected profile requires one explicit architecture' >&2; exit 2 ;;
 esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid timeout' >&2; exit 2; }
-if [[ ( "$action" == vfio || "$action" == vfio-setup || ( "$action" == run && ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) ) ) && ( ${#timeout} -gt 3 || "$timeout" -gt 300 ) ]]; then
+if [[ ( "$action" == vfio || "$action" == vfio-setup || ( "$action" == run && ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia || "$image_case" == vkquake ) ) ) && ( ${#timeout} -gt 3 || "$timeout" -gt 300 ) ]]; then
     echo 'VFIO timeout must be 1..300 seconds per cycle' >&2; exit 2
 fi
 if [[ -n ${ALUMINOS_VFIO_CYCLES:-} ]]; then
@@ -163,7 +166,7 @@ run_one() {
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$browser_candidate" "$qemu_pinning" "$x86_smp_negative" "$jobs"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_CURRENT_ENGINE ALUMINOS_DISPLAY_MODES ALUMINOS_BROWSER_FIXTURE ALUMINOS_SKIA_BUILD ALUMINOS_NAK_PROBE ALUMINOS_MESA_BUILD ALUMINOS_MESA_STOP ALUMINOS_MESA_STOP_MS ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS ALUMINOS_VFIO_ESP CLANG LLVM_AR ALUMINOS_LOCAL_DESKTOP ALUMINOS_X86_BROWSER_CANDIDATE ALUMINOS_X86_TRIAL_STORE ALUMINOS_LIMINE_ARCHIVE ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_INPUT ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_VKQUAKE_VSYNC ALUMINOS_VKQUAKE_ASSETS ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_CURRENT_ENGINE ALUMINOS_DISPLAY_MODES ALUMINOS_BROWSER_FIXTURE ALUMINOS_SKIA_BUILD ALUMINOS_NAK_PROBE ALUMINOS_MESA_BUILD ALUMINOS_MESA_STOP ALUMINOS_MESA_STOP_MS ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS ALUMINOS_VFIO_ESP CLANG LLVM_AR ALUMINOS_LOCAL_DESKTOP ALUMINOS_X86_BROWSER_CANDIDATE ALUMINOS_X86_TRIAL_STORE ALUMINOS_LIMINE_ARCHIVE ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_INPUT ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument
@@ -186,6 +189,14 @@ if [[ "$2" == engine-build ]]; then
     if [[ "${5:-}" == browser-ext4 ]]; then engine_args+=(--cpu-browser); fi
     if [[ "${5:-}" == browser-nvidia ]]; then engine_args+=(--desktop); fi
     exec python3 toolchains/cxx/current/rebuild-engine.py "${engine_args[@]}"
+fi
+if [[ "$2" == quake-linux ]]; then
+    [[ -n ${ALUMINOS_VFIO_ESP:-} ]] || { echo 'Linux comparison requires the paired AluminOS ESP launch contract'; exit 2; }
+    python3 toolchains/vkquake/linux_root.py
+    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='vkQuake Linux comparison' python3 scripts/vfio-gpu.py --seconds "$4" --esp "$ALUMINOS_VFIO_ESP" --linux-game target/vkquake-linux/image.json
+fi
+if [[ "$2" == quake-linux-build ]]; then
+    exec python3 toolchains/vkquake/linux.py
 fi
 if [[ "$2" == quake-build ]]; then
     exec python3 toolchains/vkquake/build.py
@@ -221,6 +232,11 @@ fi
 "${cargo_command[@]}" --version
 case_args=()
 if [[ -n "${5:-}" ]]; then case_args=(--case "$5"); fi
+if [[ "$2" == run && "${5:-}" == vkquake ]]; then
+    [[ -n ${ALUMINOS_VFIO_ESP:-} && -n ${ALUMINOS_VKQUAKE_ASSETS:-} ]] || { echo 'vkquake requires built ESP and runner-local assets'; exit 2; }
+    [[ -z ${ALUMINOS_CURRENT_ENGINE:-} ]] || { echo 'VFIO consumes the built ESP, not build selectors'; exit 2; }
+    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS vkQuake' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --game-assets "$ALUMINOS_VKQUAKE_ASSETS" --game-vsync "${ALUMINOS_VKQUAKE_VSYNC:-1}"
+fi
 if [[ "$2" == run && "${5:-}" == mesa-nvidia ]]; then
     skia_args=()
     case "${ALUMINOS_SKIA_BUILD:-0}" in

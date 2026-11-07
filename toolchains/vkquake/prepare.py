@@ -30,6 +30,30 @@ def prepare(archive, destination, pin):
                 source.rename(destination)
 
 
+def apply_benchmark(archive, source, pin):
+    """Both callers authenticate the archive before preparing this shared file."""
+    return apply_shared(archive, source, pin, "benchmark.patch", ("Quake/cl_demo.c",))
+
+
+def apply_lifecycle(archive, source, pin):
+    return apply_shared(archive, source, pin, "lifecycle.patch", ("Quake/tasks.c", "Quake/tasks.h", "Quake/host.c"))
+
+
+def apply_shared(archive, source, pin, patch_name, files):
+    import subprocess
+    patch=Path(__file__).with_name(patch_name)
+    with tempfile.TemporaryDirectory(prefix='.benchmark-',dir=source.parent) as stage:
+        with tarfile.open(archive) as tar:
+            for name in files:
+                target=Path(stage)/name;target.parent.mkdir(parents=True,exist_ok=True)
+                target.write_bytes(tar.extractfile('vkQuake-'+pin['revision']+'/'+name).read())
+        subprocess.run(['patch','--batch','--silent','-p1','--input='+str(patch)],cwd=stage,check=True)
+        for name in files:
+            target=Path(stage)/name;destination=source/name
+            if target.read_bytes()!=destination.read_bytes():destination.write_bytes(target.read_bytes())
+    return hashlib.sha256(patch.read_bytes()).hexdigest()
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive', type=Path, required=True)

@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""Create an owned Linux comparison disk from explicit runtime inputs only."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream,'sha256').hexdigest()
+
+
+def prepare(work, invocation):
+    vsync=int(os.environ.get("ALUMINOS_VKQUAKE_VSYNC","1"))
+    if vsync not in (0,1):raise ValueError("vsync must be 0 or 1")
+    build = json.loads((work/'build.json').read_text())
+    if not build['passed']: raise ValueError('Linux build is incomplete')
+    prefix = Path(build['prefix'])
+    kernel_release = os.uname().release
+    modules = Path('/usr/lib/modules')/kernel_release
+    # Direct root boot is admitted only with the actual kernel's built-in drivers.
+    for module in ('virtio_pci','virtio_blk','ext4'):
+        if subprocess.check_output(['modprobe','--show-depends',module],text=True).strip() != 'builtin '+module:
+            raise ValueError('comparison kernel needs an initramfs for '+module)
+    output = work/'images'/str(time.time_ns())
+    output.mkdir(parents=True)
+    inputs = {}
+    environment = dict(os.environ, LD_LIBRARY_PATH=str(prefix/'lib'))
+    with tempfile.TemporaryDirectory(prefix='root-',dir=output) as temporary:
+        root = Path(temporary)
+        for name in ('usr/bin','usr/lib','etc','proc','sys','dev','run','tmp','var/lib/quake','opt/quake/id1'):
+            (root/name).mkdir(parents=True,exist_ok=True)
+        for name,target in (('bin','usr/bin'),('sbin','usr/bin'),('lib','usr/lib'),('lib64','usr/lib'),('usr/lib64','lib'),('usr/sbin','bin')):
+            (root/name).symlink_to(target)
+        copied = set()
+        def copy(source):
+            source = Path(source)
+            if source in copied:return
+            if not source.is_absolute() or '..' in source.parts:raise ValueError('nonabsolute runtime input')
+            destination = root/source.relative_to('/')
+            destination.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(source,destination)
+            destination.chmod(source.stat().st_mode & 0o777)
+            inputs[str(source)] = digest(source)
+            copied.add(source)
+        def binary(source):
+            source = Path(source);copy(source)
+            process=subprocess.run(['ldd',str(source)],env=environment,text=True,capture_output=True)
+            if process.returncode:raise ValueError('cannot resolve ELF dependencies: '+str(source)+' '+process.stderr)
+            if 'not found' in process.stdout:raise ValueError(process.stdout)
+            for line in process.stdout.splitlines():
+                match=re.search(r'(?:=>\s+)?(/\S+)\s+\(',line)
+                if match:copy(Path(match[1]))
+        for name in ('bash','mount','modprobe','udevadm','sleep','sync','cat','mkdir','uname','env','dmesg','stdbuf'):
+            binary(Path(shutil.which(name) or '/missing') )
+        (root/'usr/bin/sh').symlink_to('bash')
+        binary(Path('/usr/lib/systemd/systemd-udevd'))
+        binary(Path('/usr/lib/coreutils/libstdbuf.so'))
+        for source in Path('/usr/lib').glob('libnss_files.so*'):binary(source)
+        for stem in ('libudev.so','libdrm.so','libgbm.so','libasound.so','libvulkan.so','libxkbcommon.so'):
+            for source in Path('/usr/lib').glob(stem+'*'):binary(source)
+        for source in Path('/usr/lib/alsa-lib').glob('*.so'):binary(source)
+        for source in (prefix/'lib').glob('*.so*'):binary(source)
+        binary(Path(build['executable']))
+        for source in (prefix/'share/vulkan/icd.d').glob('*.json'):copy(source)
+        for source in Path('/usr/share/alsa').rglob('*'):
+            if source.is_file():copy(source)
+        for name in ('50-udev-default.rules','60-input-id.rules','60-persistent-input.rules','60-drm.rules'):
+            copy(Path('/usr/lib/udev/rules.d')/name)
+        for name in ('passwd','group'):
+            (root/'etc'/name).write_text('root:x:0:0:root:/root:/bin/sh\n' if name=='passwd' else 'root:x:0:\n')
+        (root/'etc/nsswitch.conf').write_text('passwd: files\ngroup: files\n')
+        for module in ('nouveau','snd_hda_intel','snd_hda_codec_hdmi','virtio_input','evdev'):
+            for line in subprocess.check_output(['modprobe','--show-depends',module],text=True).splitlines():
+                if line.startswith('insmod '):copy(Path(line.split()[1]))
+        for source in modules.glob('modules.*'):
+            if source.is_file():copy(source)
+        firmware = subprocess.check_output(['modinfo','nouveau','-F','firmware'],text=True).splitlines()
+        for name in firmware:
+            if not (name.startswith('nvidia/ga106/') or name.startswith('nvidia/ga102/gsp/')):continue
+            for suffix in ('','.zst','.xz'):
+                source=Path('/usr/lib/firmware')/(name+suffix)
+                if source.is_file():copy(source);break
+            else:raise ValueError('missing GPU firmware: '+name)
+        assets=Path(os.environ.get('ALUMINOS_VKQUAKE_ASSETS',ROOT/'target/vkquake-port/id1'))
+        for name in ('pak0.pak','pak1.pak'):
+            matches=[p for p in assets.iterdir() if p.name.lower()==name]
+            if len(matches)!=1:raise ValueError('missing or ambiguous '+name)
+            source=matches[0]
+            shutil.copyfile(source,root/'opt/quake/id1'/name)
+            inputs['game/'+name]=digest(source)
+        icds=list((prefix/'share/vulkan/icd.d').glob('*nouveau*.json'))
+        if len(icds)!=1:raise ValueError('expected one native NVK ICD')
+        init='''#!/bin/sh
+export PATH=/usr/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mount -t tmpfs tmpfs /run
+mount -t tmpfs tmpfs /tmp
+mkdir -p /run/udev /run/sdl
+/usr/lib/systemd/systemd-udevd --daemon
+modprobe nouveau atomic=1
+modprobe snd_hda_intel
+modprobe virtio_input
+modprobe evdev
+udevadm trigger --action=add
+udevadm settle
+export SDL_VIDEODRIVER=kmsdrm SDL_AUDIODRIVER=alsa XDG_RUNTIME_DIR=/run/sdl
+export SDL_AUDIO_ALSA_DEFAULT_PLAYBACK_DEVICE=plughw:0,3
+for device in /sys/class/drm/card[0-9]*; do
+    case "$device" in *-*) continue;; esac
+    if [ "$(cat "$device/device/vendor" 2>/dev/null)" = 0x10de ]; then
+        export SDL_KMSDRM_DEVICE_INDEX="${device##*card}"
+    fi
+done
+'''+f'export LD_LIBRARY_PATH={prefix}/lib\nexport VK_DRIVER_FILES={icds[0]}\n'+'''
+echo 'Linux vkQuake comparison: beginning'
+uname -a
+cat /proc/meminfo
+dmesg
+for connector in /sys/class/drm/card*-*/status; do
+    echo "DRM connector: $connector"
+    cat "$connector"
+done
+'''+'stdbuf -oL -eL '+str(build['executable'])+''' -basedir /opt/quake -userdir /var/lib/quake -current -timedemo-frametimes +vid_vsync '''+str(vsync)+''' +timedemo demo1
+status=$?
+echo "Linux vkQuake comparison: exited status=$status"
+sync
+while :; do sleep 1; done
+'''
+        (root/'init').write_text(init);(root/'init').chmod(0o755)
+        disk=output/'root.raw'
+        with os.fdopen(os.open(disk,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),'wb') as stream:stream.truncate(1024**3)
+        log=invocation/'linux-root.log'
+        with log.open('w') as stream:
+            subprocess.run(['mke2fs','-F','-t','ext4','-b4096','-I256','-E','lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0','-d',str(root),str(disk)],stdout=stream,stderr=subprocess.STDOUT,check=True)
+            subprocess.run(['debugfs','-w',str(disk)],input='cd /dev\nmknod console c 5 1\nmknod null c 1 3\n',text=True,stdout=stream,stderr=subprocess.STDOUT,check=True)
+            subprocess.run(['e2fsck','-fn',str(disk)],stdout=stream,stderr=subprocess.STDOUT,check=True)
+    kernel=output/'vmlinuz';shutil.copyfile(modules/'vmlinuz',kernel)
+    manifest=dict(benchmark_patch_sha256=build.get("benchmark_patch_sha256"),vsync=vsync,kernel_release=kernel_release,inputs=inputs,build_sources=build['sources'],
+                  kernel=str(kernel),kernel_sha256=digest(kernel),root=str(disk),root_sha256=digest(disk))
+    path=output/'manifest.json';path.write_text(json.dumps(manifest,indent=2)+'\n')
+    (work/'image.json').write_text(json.dumps(dict(manifest=str(path),sha256=digest(path)),indent=2)+'\n')
+    print('Linux VM image: '+str(path),flush=True)
+    return path
+
+if __name__=='__main__':
+    work=ROOT/'target/vkquake-linux'
+    invocation=ROOT/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}'
+    invocation.mkdir(parents=True)
+    print('Invocation: '+str(invocation),flush=True)
+    prepare(work,invocation)

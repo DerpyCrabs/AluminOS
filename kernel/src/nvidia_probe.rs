@@ -214,7 +214,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let mut pmc=device.bar_window(0,0,4096)?;
     if pmc.read32(0)?!=boot0 {return Err(HostError::Denied.into());}
     *stage=crate::pci_device::ClaimStage::DmaAdmission;
-    if !cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")) && launch.platform(interpreter).is_ok() {return Err(HostError::Denied.into());}
+    if !cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) && launch.platform(interpreter).is_ok() {return Err(HostError::Denied.into());}
     let dma_proof=launch.nvidia_dma().ok_or(HostError::Denied)?;
     let platform=crate::board::dma::Platform::from_vfio_contract(interpreter,&dma_proof).map_err(|_|HostError::Denied)?;
     let domain=crate::dma::Domain::admit(&device,platform).map_err(|_|HostError::Denied)?;
@@ -2194,7 +2194,7 @@ struct ScanoutDisplay<'a,'b,'d,'h,'p> {
 #[cfg(not(test))]
 enum PendingScanout {
     Copy {next:usize},
-    Flip {next:usize,offset:u32,begun:bool,completion:crate::nvidia_ce::ValueCompletion},
+    Flip {next:usize,offset:u32,begun:bool,mode:crate::nvidia_display::PresentMode,completion:crate::nvidia_ce::ValueCompletion},
 }
 #[cfg(not(test))]
 impl ScanoutDisplay<'_,'_,'_,'_,'_> {
@@ -2233,6 +2233,9 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
         }
     }
     fn submit_flip(&mut self,next:usize)->Result<(),Error> {
+        self.submit_flip_mode(next,crate::nvidia_display::PresentMode::Fifo)
+    }
+    fn submit_flip_mode(&mut self,next:usize,mode:crate::nvidia_display::PresentMode)->Result<(),Error> {
         use aluminos_acpi::host::{Host,HostError};
         if let Some(copy)=self.copy.as_deref() {
             for (i,ns) in copy.timings.iter().enumerate() {self.observe(30+i as u64,*ns);}
@@ -2243,11 +2246,12 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
             unsafe {self.notifier.write_u16(at,0)}.map_err(|_|HostError::Denied)?;
         }
         self.notifier.before_doorbell();
-        let present=if self.copy.is_some() {crate::nvidia_display::present_window_awaken} else {crate::nvidia_display::present_window};
-        self.commands.submit(&present(self.surface,self.contexts[next],
-            self.notify_context,offset,self.window).map_err(Error::DisplayCaps)?)?;
+        let mut words=crate::nvidia_display::present_window_mode(self.surface,self.contexts[next],
+            self.notify_context,offset,self.window,mode).map_err(Error::DisplayCaps)?;
+        if self.copy.is_some() {words[18]|=1;}
+        self.commands.submit(&words)?;
         self.observe(28,0);
-        self.pending=Some(PendingScanout::Flip {next,offset,begun:false,
+        self.pending=Some(PendingScanout::Flip {next,offset,begun:false,mode,
             completion:crate::nvidia_ce::ValueCompletion::new(4,self.commands.host.now_ns(),2_000_000_000,20_000_000)});
         self.failed=false;Ok(())
     }
@@ -2265,19 +2269,19 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
                 } else {self.pending=Some(PendingScanout::Copy {next});self.failed=false;}
                 Ok(false)
             },
-            PendingScanout::Flip {next,offset,mut begun,mut completion}=>{
+            PendingScanout::Flip {next,offset,mut begun,mode,mut completion}=>{
                 if !begun {
-                    let value=crate::nvidia_display::presentation_progress(
-                        read_display_notifier(self.notifier,offset as usize)?).map_err(Error::DisplayCaps)?;
+                    let value=crate::nvidia_display::presentation_progress_mode(
+                        read_display_notifier(self.notifier,offset as usize)?,mode).map_err(Error::DisplayCaps)?;
                     if !completion.poll(value,self.commands.host.now_ns()).map_err(|_|HostError::Internal)? {
-                        self.pending=Some(PendingScanout::Flip {next,offset,begun,completion});self.failed=false;return Ok(false);
+                        self.pending=Some(PendingScanout::Flip {next,offset,begun,mode,completion});self.failed=false;return Ok(false);
                     }
                     begun=true;
                     completion=crate::nvidia_ce::ValueCompletion::new(1,self.commands.host.now_ns(),1_000_000_000,10_000_000);
                 }
                 let high=read_display_notifier(self.notifier,offset as usize+12)?;
                 if !completion.poll(u32::from(high!=0),self.commands.host.now_ns()).map_err(|_|HostError::Internal)? {
-                    self.pending=Some(PendingScanout::Flip {next,offset,begun,completion});self.failed=false;return Ok(false);
+                    self.pending=Some(PendingScanout::Flip {next,offset,begun,mode,completion});self.failed=false;return Ok(false);
                 }
                 let stamp=u64::from(read_display_notifier(self.notifier,offset as usize+8)?)|(u64::from(high)<<32);
                 if stamp<=self.stamp {return Err(HostError::Invalid.into());}

@@ -72,3 +72,39 @@
          use_sdl3 = sdl_dep.found()
      endif
  endif
+--- a/Quake/sys_sdl_unix.c
++++ b/Quake/sys_sdl_unix.c
+@@ -800,4 +800,28 @@
+ {
++#if defined(__aluminos__)
++	/* The static native image has no dladdr/dlopen symbolizer. Frame pointers
++	 * are enabled by the upstream build; bound every read to this task's stack.
++	 * Raw return addresses can be symbolized against the retained kernel ELF. */
++	extern int aluminos_libc_v1_GetCurrentStackInfo (void **, size_t *);
++	void *base = NULL;
++	size_t length = 0;
++	char *trace = NULL;
++	if (aluminos_libc_v1_GetCurrentStackInfo (&base, &length) != 0 ||
++		length < 2 * sizeof(uintptr_t) || (uintptr_t)base > UINTPTR_MAX - length)
++		return q_strcatf (trace, "Native stack bounds unavailable\n");
++	uintptr_t low = (uintptr_t)base, high = low + length;
++	uintptr_t frame = (uintptr_t)__builtin_frame_address (0);
++	for (int index = 0; index < 24; ++index)
++	{
++		if (frame < low || frame > high - 2 * sizeof(uintptr_t) || frame % sizeof(uintptr_t))
++			break;
++		const uintptr_t *record = (const uintptr_t *)frame;
++		trace = q_strcatf (trace, "%i: 0x%" PRIxPTR "\n", index, record[1]);
++		if (record[0] <= frame) break;
++		frame = record[0];
++	}
++	return trace;
++#else
+ #define MAX_STACK_FRAMES 24
+ 
+ 	char *output_buffer = NULL;
+@@ -834,3 +858,4 @@
+ 
+ #undef MAX_STACK_FRAMES
++#endif
+ }

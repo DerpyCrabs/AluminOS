@@ -65,5 +65,5 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_GetPhysicalDeviceSurfacePresentModesKHR(VkPhy
    struct nvk_physical_device *pdev = nvk_physical_device_from_handle(physical);
    VkExtent2D extent;
    VkResult result = aluminos_wsi_surface_extent(vk_instance_to_handle(pdev->vk.instance), surface, &extent);
-   return result == VK_SUCCESS ? aluminos_wsi_surface_present_modes(count, modes) : result;
+   return result == VK_SUCCESS ? aluminos_wsi_surface_present_modes(vk_instance_to_handle(pdev->vk.instance),surface,count,modes) : result;
 }

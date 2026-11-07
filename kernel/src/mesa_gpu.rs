@@ -10,7 +10,8 @@ struct Address {id:u64,address:u64}
 #[repr(C)]
 struct Execute {address:u64,bytes:u32,incomplete:u8,no_prefetch:u8}
 #[repr(C)]
-struct Operations {
+#[derive(Clone,Copy)]
+pub(crate) struct Operations {
     allocate:unsafe extern "C" fn(*mut c_void,u64,u64,*mut Memory)->i32,
     free:unsafe extern "C" fn(*mut c_void,u64)->i32,
     execute:unsafe extern "C" fn(*mut c_void,*const Execute,u32)->i32,
@@ -33,8 +34,9 @@ struct Operations {
     video_class:unsafe extern "C" fn(*mut c_void,*mut u32)->i32,
     video_begin:unsafe extern "C" fn(*mut c_void,*const Execute,u32,*mut u64)->i32,
     video_poll:unsafe extern "C" fn(*mut c_void,u64)->i32,
+    begin_scanout_mode:unsafe extern "C" fn(*mut c_void,u64,u32)->i32,
 }
-impl Operations {fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll}}}
+impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode}}}
 #[track_caller]
 fn status(error:Error)->i32 {
     let at=core::panic::Location::caller();
@@ -154,6 +156,12 @@ unsafe extern "C" fn begin_scanout(owner:*mut c_void,id:u64)->i32 {
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
     let _mask=gpu.render_mask();
     match unsafe {gpu.render_begin_scanout(id)} {Ok(())=>0,Err(e)=>status(e)}
+}
+unsafe extern "C" fn begin_scanout_mode(owner:*mut c_void,id:u64,mode:u32)->i32 {
+    let mode=match mode {0=>crate::nvidia_display::PresentMode::Immediate,2=>crate::nvidia_display::PresentMode::Fifo,_=>return -3};
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match unsafe {gpu.render_begin_scanout_mode(id,mode)} {Ok(())=>0,Err(e)=>status(e)}
 }
 unsafe extern "C" fn poll_scanout(owner:*mut c_void,id:u64,stamp:*mut u64)->i32 {
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};

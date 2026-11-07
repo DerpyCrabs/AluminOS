@@ -79,6 +79,9 @@ def build(root, sdk, invocation):
                    SDL_AUDIO='ON', SDL_DUMMYAUDIO='OFF', SDL_DISKAUDIO='OFF',
                    SDL_VIDEO='ON', SDL_DUMMYVIDEO='OFF', SDL_OFFSCREEN='OFF', SDL_RENDER='OFF', SDL_CAMERA='OFF', SDL_SENSOR='OFF',
                    SDL_HAPTIC='OFF', SDL_OPENGL='OFF', SDL_OPENGLES='OFF', SDL_VULKAN='ON',
+                   # Headers describe libc syntax, not native process/signal
+                   # facilities. SDL uses window events and native task joins.
+                   SDL_PROCESS='OFF',
                    SDL_UNIX_CONSOLE_BUILD='ON', CMAKE_INSTALL_PREFIX=str(install),
                    CMAKE_INSTALL_LIBDIR='lib', CMAKE_BUILD_TYPE='Release',
                    CMAKE_TOOLCHAIN_FILE=str(root/'toolchains/cxx/cmake/aluminos.cmake'))

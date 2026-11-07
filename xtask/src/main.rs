@@ -45,7 +45,7 @@ fn native_float_target(arch:Arch,case:ImageCase,negative:bool)->Result<bool> {
     if negative && (arch != Arch::X86_64 || case != ImageCase::Cxx) {
         return Err("softfloat negative control requires the explicit x86 Cxx smoke".into());
     }
-    Ok(!negative && arch == Arch::X86_64 && (matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) || case.is_browser()))
+    Ok(!negative && arch == Arch::X86_64 && (matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia|ImageCase::VkQuake) || case.is_browser()))
 }
 fn audio_platform_build_env(cmd:&mut Command,invocation:&Path,negative:bool) {
     cmd.env_remove("ALUMINOS_AUDIO_PLATFORM_OBJECT");
@@ -99,7 +99,7 @@ fn enforce_runner(action: &str, target: &str, case: Option<ImageCase>) -> Result
     }
     if !host_runner_allowed(host, action, target)
         && !current_browser_runner_allowed(host,action,target,case,env::var_os("ALUMINOS_CURRENT_ENGINE").is_some())
-        && !(host == "lunarempire" && action == "build" && target == "x86_64" && matches!(case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::BrowserNvidia))) {
+        && !(host == "lunarempire" && action == "build" && target == "x86_64" && matches!(case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::VkQuake|ImageCase::BrowserNvidia))) {
         return Err(
             format!("unsupported runner {host}; build/test require an authorized Spark").into(),
         );
@@ -164,7 +164,7 @@ fn browser_fixture(arch: Arch, case: ImageCase, value: Option<&str>) -> Result<b
 }
 
 fn current_engine_profile(action: &str, target: &str, case: Option<ImageCase>) -> bool {
-    target == "x86_64" && (matches!(case, Some(ImageCase::Cxx | ImageCase::ProfileExt4 | ImageCase::CxxExt4 | ImageCase::GitExt4 | ImageCase::MesaNvidia | ImageCase::BrowserExt4 | ImageCase::Browser | ImageCase::BrowserGoogle))
+    target == "x86_64" && (matches!(case, Some(ImageCase::Cxx | ImageCase::ProfileExt4 | ImageCase::CxxExt4 | ImageCase::GitExt4 | ImageCase::MesaNvidia | ImageCase::VkQuake | ImageCase::BrowserExt4 | ImageCase::Browser | ImageCase::BrowserGoogle))
         || (case == Some(ImageCase::BrowserNvidia) && action == "build"))
         && matches!(action, "build" | "run" | "test")
 }
@@ -201,7 +201,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     let fixture=browser_fixture(arch,case,env::var("ALUMINOS_BROWSER_FIXTURE").ok().as_deref())?;
     match env::var("ALUMINOS_MESA_BUILD").ok().as_deref() {
         None | Some("0") => {},
-        Some("1") if arch == Arch::X86_64 && matches!(case, ImageCase::Nvidia | ImageCase::Cxx | ImageCase::MesaNvidia | ImageCase::BrowserNvidia) => {
+        Some("1") if arch == Arch::X86_64 && matches!(case, ImageCase::Nvidia | ImageCase::Cxx | ImageCase::MesaNvidia | ImageCase::VkQuake | ImageCase::BrowserNvidia) => {
             checked(Command::new("python3").args(["-B", "toolchains/mesa/build_target.py", "--work", "target/mesa"]).current_dir(root))?;
         },
         _ => return Err("Mesa target build requires explicit x86_64 nvidia or cxx build and selector 0 or 1".into()),
@@ -221,7 +221,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         _=>return Err("ALUMINOS_MESA_STOP=1 requires the x86 browser-nvidia Mesa build".into()),
     };
     let stop_delay=browser_stop_delay(mesa_stop,env::var("ALUMINOS_MESA_STOP_MS").ok().as_deref())?;
-    if case==ImageCase::MesaNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()!=Ok("1") {return Err("mesa-nvidia requires ALUMINOS_MESA_BUILD=1".into());}
+    if matches!(case,ImageCase::MesaNvidia|ImageCase::VkQuake) && env::var("ALUMINOS_MESA_BUILD").as_deref()!=Ok("1") {return Err("mesa-nvidia requires ALUMINOS_MESA_BUILD=1".into());}
     let nak_probe=match env::var("ALUMINOS_NAK_PROBE").ok().as_deref() {
         None | Some("0")=>false,
         Some("1") if arch==Arch::X86_64 && case==ImageCase::Nvidia=>true,
@@ -334,9 +334,9 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     if case==ImageCase::MesaNvidia && env::var("ALUMINOS_SKIA_BUILD").as_deref()==Ok("1") {
         cmd.args(["--features","test-skia-nvidia"]);
     }
-    if matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) {
+    if matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia|ImageCase::VkQuake) {
         if env::var("ALUMINOS_MESA_BUILD").as_deref() == Ok("1") {
-            cmd.args(["--features", "test-mesa"])
+            cmd.args(["--features", if case==ImageCase::VkQuake {"native-mesa"}else{"test-mesa"}])
                 .env("ALUMINOS_MESA_WORK", root.join("target/mesa"));
         }
         if env::var_os("ALUMINOS_CURRENT_ENGINE").is_some() {
@@ -374,10 +374,10 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
             .arg(root.join("scripts/test-kernel-layout.py"))
             .arg(&kernel),
     )?;
-    if case == ImageCase::MesaNvidia || (case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1")) {
+    if matches!(case,ImageCase::MesaNvidia|ImageCase::VkQuake) || (case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1")) {
         checked(Command::new("python3").arg(root.join("toolchains/mesa/check_dispatch.py")).arg(&kernel))?;
     }
-    if matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) {
+    if matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia|ImageCase::VkQuake) {
         let retained = invocation.join("cxx-kernel.elf");
         fs::copy(&kernel, &retained)?;
         let mut permissions = fs::metadata(&retained)?.permissions();
@@ -1002,7 +1002,7 @@ fn boot_once(
         }
     }
     drop(https_fixture);
-    if matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) {
+    if matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia|ImageCase::VkQuake) {
         let mut parser = Command::new("python3");
         parser.arg(root.join("scripts/test-cxx.py")).arg(logs.join("serial.log"));
         if env::var("ALUMINOS_MESA_BUILD").as_deref() == Ok("1") { parser.arg("--mesa"); }
@@ -1468,7 +1468,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::BrowserExt4,ImageCase::ProfileExt4,ImageCase::CxxExt4,ImageCase::GitExt4,ImageCase::MesaNvidia,ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Ext4Namespace,ImageCase::Ext4Replay,ImageCase::Ext4Read,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::BrowserExt4,ImageCase::ProfileExt4,ImageCase::CxxExt4,ImageCase::GitExt4,ImageCase::MesaNvidia,ImageCase::VkQuake,ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Ext4Namespace,ImageCase::Ext4Replay,ImageCase::Ext4Read,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -1483,7 +1483,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             _ => return Err(format!("unknown argument {arg}").into()),
         }
     }
-    if matches!(selected_case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::BrowserNvidia)) && (target != "x86_64" || !matches!(action.as_str(), "build" | "host-test")) {
+    if matches!(selected_case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::VkQuake|ImageCase::BrowserNvidia)) && (target != "x86_64" || !matches!(action.as_str(), "build" | "host-test")) {
         return Err("nvidia requires x86 build; execute through scripts/remote.sh run --case nvidia".into());
     }
     if selected_case.is_some_and(ImageCase::is_block) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("block requires one explicit target".into());}
@@ -1551,7 +1551,7 @@ fn run() -> Result<()> {
     };
     if matches!(selected_case,Some(ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4))&&action!="host-test"&&current_engine.is_none(){return Err("cxx-ext4 requires an authenticated native program manifest".into());}
     if matches!(selected_case,Some(ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4))&&env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1"){return Err("ext4 C workload cannot be replaced by Mesa qualification".into());}
-    if matches!(selected_case,Some(ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia)) && target != "x86_64" {
+    if matches!(selected_case,Some(ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia|ImageCase::VkQuake)) && target != "x86_64" {
         return Err("cxx requires explicit --target x86_64".into());
     }
     if selected_case.is_some_and(ImageCase::is_browser) && target == "all" {
@@ -1566,7 +1566,7 @@ fn run() -> Result<()> {
     if action == "arch-check" {
         return architecture_check(&root);
     }
-    let host_result = if action == "host-test" && matches!(selected_case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::BrowserNvidia)) {
+    let host_result = if action == "host-test" && matches!(selected_case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::VkQuake|ImageCase::BrowserNvidia)) {
         if selected_case == Some(ImageCase::BrowserNvidia) {clock_protocol_checks(&root)?;}
         if selected_case == Some(ImageCase::MesaNvidia) {
             checked(Command::new("cargo").args(["test", "-p", "aluminos-memory", "--test", "frames"]).current_dir(&root))?;
@@ -1708,7 +1708,7 @@ fn run() -> Result<()> {
         permissions.set_readonly(true);
         fs::set_permissions(&frozen, permissions)?;
     }
-    if arches.contains(&Arch::X86_64) && (matches!(selected_case,Some(ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia)) || (selected_case.is_none() && action == "test")) {
+    if arches.contains(&Arch::X86_64) && (matches!(selected_case,Some(ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia|ImageCase::VkQuake)) || (selected_case.is_none() && action == "test")) {
         if let Some(selection) = &current_engine {
             let (manifest, digest) = selection.rsplit_once('@').ok_or("current engine requires manifest@sha256")?;
             if !Path::new(manifest).is_absolute() {return Err("current engine manifest must be absolute".into());}

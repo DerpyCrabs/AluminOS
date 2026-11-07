@@ -52,6 +52,10 @@ int main(void) {
    VkAllocationCallbacks allocator={.pUserData=&allocation,.pfnAllocation=allocate,.pfnFree=deallocate};
    assert(aluminos_wsi_chain_create(instance,&info,&ops,&allocator,&chain)==VK_ERROR_OUT_OF_HOST_MEMORY);
    assert(!chain && !t.attempts && !allocation.live);
+   info.presentMode=VK_PRESENT_MODE_IMMEDIATE_KHR;
+   assert(aluminos_wsi_chain_create(instance,&info,&ops,&allocator,&chain)==VK_ERROR_INITIALIZATION_FAILED);
+   assert(!chain && !t.attempts);
+   info.presentMode=VK_PRESENT_MODE_FIFO_KHR;
    allocation.reject=false;
    t.fail_at=2;
    assert(aluminos_wsi_chain_create(instance,&info,&ops,&allocator,&chain)==VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -80,5 +84,11 @@ int main(void) {
    t.completed=2;
    assert(aluminos_wsi_chain_destroy(chain)==VK_SUCCESS && !t.live && !allocation.live);
    aluminos_wsi_surface_destroy(instance,surface); assert(!t.leases);
+   window.immediate_present=VK_TRUE;
+   assert(aluminos_wsi_surface_create(instance,&window,(VkExtent2D){8192,8192},NULL,&surface)==VK_SUCCESS);
+   info.surface=surface;info.presentMode=VK_PRESENT_MODE_IMMEDIATE_KHR;
+   assert(aluminos_wsi_chain_create(instance,&info,&ops,&allocator,&chain)==VK_SUCCESS && t.live==2);
+   assert(aluminos_wsi_chain_destroy(chain)==VK_SUCCESS && !t.live);
+   aluminos_wsi_surface_destroy(instance,surface);assert(!t.leases);
    puts("Native swapchain: allocation rollback, GPU-reader retirement, semaphore handoff and resize verified");
 }

@@ -117,7 +117,7 @@ fn main() {
             let entry=inputs.join("current-engine-entry.txt");
             println!("cargo:rerun-if-changed={}",entry.display());
             let entry=fs::read_to_string(entry).expect("current entry kind");
-            assert_eq!(entry,if browser {"browser\n"} else if env::var_os("CARGO_FEATURE_TEST_PROFILE_EXT4").is_some() {"ext4-profile\n"} else if env::var_os("CARGO_FEATURE_TEST_GIT_EXT4").is_some() {"ext4-git\n"} else if env::var_os("CARGO_FEATURE_TEST_CXX_EXT4").is_some() {"ext4\n"} else {"probe\n"},"current entry/image mismatch");
+            assert_eq!(entry,if browser {"browser\n"} else if env::var_os("CARGO_FEATURE_TEST_VKQUAKE").is_some() {"vkquake\n"} else if env::var_os("CARGO_FEATURE_TEST_PROFILE_EXT4").is_some() {"ext4-profile\n"} else if env::var_os("CARGO_FEATURE_TEST_GIT_EXT4").is_some() {"ext4-git\n"} else if env::var_os("CARGO_FEATURE_TEST_CXX_EXT4").is_some() {"ext4\n"} else {"probe\n"},"current entry/image mismatch");
             if browser {
                 let presentation=inputs.join("current-engine-presentation.txt");
                 println!("cargo:rerun-if-changed={}",presentation.display());
@@ -215,7 +215,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ALUMINOS_CXX_INPUTS");
     println!("cargo:rerun-if-env-changed=ALUMINOS_BROWSER_INPUTS");
     assert!(!threads || (target == "x86_64-unknown-none" && !input), "thread smoke is a separate x86-64 image");
-    assert!(!network || ((!input || browser) && !threads), "network guest is separate from input/thread smokes");
+    assert!(!network || ((!input || browser || env::var_os("CARGO_FEATURE_TEST_VKQUAKE").is_some()) && !threads), "network guest is separate from input/thread smokes");
     let (arch, board) = match target.as_str() {
         "aarch64-unknown-none" => ("aarch64", "qemu-virt"),
         "x86_64-unknown-none" => ("x86_64", "qemu-q35"),

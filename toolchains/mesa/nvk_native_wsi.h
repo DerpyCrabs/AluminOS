@@ -22,13 +22,14 @@ struct aluminos_wsi_window {
    void (*release)(void *);
    VkResult (*snapshot)(void *, VkExtent2D *);
    VkResult (*connect)(void *, VkDevice, const VkSwapchainCreateInfoKHR *, struct aluminos_wsi_consumer *);
+   VkBool32 immediate_present; /* The owner can change scanout without waiting for vertical blank. */
 };
 VkResult aluminos_wsi_surface_create(VkInstance, const struct aluminos_wsi_window *,
    VkExtent2D max_extent, const VkAllocationCallbacks *, VkSurfaceKHR *);
 void aluminos_wsi_surface_destroy(VkInstance, VkSurfaceKHR);
 VkResult aluminos_wsi_surface_capabilities(VkInstance, VkSurfaceKHR, VkSurfaceCapabilitiesKHR *);
 VkResult aluminos_wsi_surface_formats(uint32_t *, VkSurfaceFormatKHR *);
-VkResult aluminos_wsi_surface_present_modes(uint32_t *, VkPresentModeKHR *);
+VkResult aluminos_wsi_surface_present_modes(VkInstance, VkSurfaceKHR, uint32_t *, VkPresentModeKHR *);
 /* Used again at swapchain acquisition/presentation, not only at creation. */
 VkResult aluminos_wsi_surface_extent(VkInstance, VkSurfaceKHR, VkExtent2D *);
 VkResult aluminos_wsi_surface_connect(VkInstance, VkSurfaceKHR, VkDevice,

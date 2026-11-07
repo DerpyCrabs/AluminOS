@@ -81,10 +81,14 @@ VkResult aluminos_nvk_present(VkDevice device, const struct aluminos_nvk_scanout
 
 VkResult aluminos_nvk_present_begin(VkDevice device, const struct aluminos_nvk_scanout *surface)
 {
+   return aluminos_nvk_present_begin_mode(device,surface,VK_PRESENT_MODE_FIFO_KHR);
+}
+VkResult aluminos_nvk_present_begin_mode(VkDevice device, const struct aluminos_nvk_scanout *surface, VkPresentModeKHR mode)
+{
    if (!surface->memory || !surface->buffer) return VK_ERROR_UNKNOWN;
    struct nvk_device_memory *memory = nvk_device_memory_from_handle(surface->memory);
    if (memory->vk.base.device != &nvk_device_from_handle(device)->vk) return VK_ERROR_UNKNOWN;
-   return aluminos_nvk_begin_scanout(memory->mem);
+   return aluminos_nvk_begin_scanout_mode(memory->mem,mode);
 }
 VkResult aluminos_nvk_present_poll(VkDevice device, const struct aluminos_nvk_scanout *surface, uint64_t *stamp)
 {

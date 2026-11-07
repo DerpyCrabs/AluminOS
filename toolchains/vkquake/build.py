@@ -10,7 +10,7 @@ import sys
 import time
 import tempfile
 
-from prepare import prepare
+from prepare import prepare, apply_benchmark, apply_lifecycle
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -44,7 +44,7 @@ def main():
     # current platform patch. Preserve mtimes of unchanged files for Ninja.
     import tarfile
     patch = here/'native-build.patch'
-    adapted_files = ('meson.build', 'Quake/arch_def.h')
+    adapted_files = ('meson.build', 'Quake/arch_def.h', 'Quake/sys_sdl_unix.c')
     with tempfile.TemporaryDirectory(prefix='.patch-', dir=work) as stage:
         with tarfile.open(archive) as tar:
             for name in adapted_files:
@@ -58,6 +58,8 @@ def main():
             destination = source/name
             if destination.read_bytes() != data:
                 destination.write_bytes(data)
+    benchmark_sha=apply_benchmark(archive,source,pin)
+    lifecycle_sha=apply_lifecycle(archive,source,pin)
     sdk = ROOT/'target/ladybird-upgrade/current-sdk'
     spec = importlib.util.spec_from_file_location('native_sdl_build', ROOT/'toolchains/sdl/build.py')
     native_sdl_build = importlib.util.module_from_spec(spec)
@@ -93,10 +95,10 @@ def main():
     if (build/'meson-private/coredata.dat').exists():
         setup += ['--reconfigure']
     commands = [setup+[str(build), str(source), '--cross-file', str(cross),
-                       '--wrap-mode=nodownload', '-Duse_sdl3=enabled'],
+                       '--wrap-mode=nodownload', '-Duse_sdl3=enabled', '-Ddo_userdirs=enabled'],
                 ['ninja', '-C', str(build), '-j8'],
                 [str(llvm/'clang'), *flags, '-O2', '-c', str(here/'entry.c'), '-o', str(work/'entry.o')]]
-    receipt = dict(source=pin, patch_sha256=sha(patch), entry_sha256=sha(here/'entry.c'), steps=[],
+    receipt = dict(source=pin, lifecycle_patch_sha256=lifecycle_sha, benchmark_patch_sha256=benchmark_sha, patch_sha256=sha(patch), entry_sha256=sha(here/'entry.c'), steps=[],
                    scope='native archive only; runtime and presentation not yet qualified')
     for index, command in enumerate(commands):
         log = invocation/f'build-{index}.log'
@@ -123,7 +125,8 @@ def main():
         if not separator:
             raise ValueError('current runtime requires manifest@sha256')
         packaged = package(Path(manifest), digest, published, sdl/'lib/libSDL3.a',
-                           invocation/'package', dict(source=pin, patch_sha256=sha(patch), entry_sha256=sha(here/'entry.c')))
+                           invocation/'package', dict(source=pin, patch_sha256=sha(patch), benchmark_patch_sha256=benchmark_sha,
+                                                      lifecycle_patch_sha256=lifecycle_sha, entry_sha256=sha(here/'entry.c')))
         receipt['package'] = dict(manifest=str(packaged), sha256=sha(packaged))
         print(json.dumps(receipt['package']), flush=True)
     (invocation/'result.json').write_text(json.dumps(receipt, indent=2)+'\n')

@@ -36,7 +36,7 @@ VkResult aluminos_wsi_chain_create(VkInstance instance, const VkSwapchainCreateI
    VkResult result = aluminos_wsi_surface_capabilities(instance, info->surface, &caps);
    if (result != VK_SUCCESS) return result;
    if (info->flags || info->pNext || info->imageArrayLayers != 1 || info->minImageCount < caps.minImageCount ||
-       info->imageSharingMode != VK_SHARING_MODE_EXCLUSIVE || info->presentMode != VK_PRESENT_MODE_FIFO_KHR ||
+       info->imageSharingMode != VK_SHARING_MODE_EXCLUSIVE ||
        info->preTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR || info->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ||
        info->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || !info->imageUsage ||
        (info->imageUsage & ~caps.supportedUsageFlags)) return VK_ERROR_INITIALIZATION_FAILED;
@@ -45,6 +45,12 @@ VkResult aluminos_wsi_chain_create(VkInstance instance, const VkSwapchainCreateI
    if (!info->imageExtent.width || !info->imageExtent.height ||
        info->imageExtent.width != caps.currentExtent.width || info->imageExtent.height != caps.currentExtent.height)
       return VK_ERROR_OUT_OF_DATE_KHR;
+   VkPresentModeKHR supported[2];uint32_t supported_count=2;
+   result=aluminos_wsi_surface_present_modes(instance,info->surface,&supported_count,supported);
+   if (result!=VK_SUCCESS) return result;
+   bool admitted=false;
+   for(uint32_t i=0;i<supported_count;i++) admitted |= supported[i]==info->presentMode;
+   if(!admitted) return VK_ERROR_INITIALIZATION_FAILED;
    size_t bytes;
    if (__builtin_mul_overflow((size_t)info->minImageCount, sizeof(struct chain_image), &bytes) ||
        __builtin_add_overflow(bytes, sizeof(struct aluminos_wsi_chain), &bytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;

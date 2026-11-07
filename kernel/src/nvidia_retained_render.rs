@@ -273,6 +273,10 @@ impl RetainedDisplay {
     /// All producer writes are complete; no future references may write this
     /// scanout until a later acquisition retires its display ownership.
     pub unsafe fn render_begin_scanout(&mut self,id:u64)->Result<(),Error> {
+        unsafe {self.render_begin_scanout_mode(id,crate::nvidia_display::PresentMode::Fifo)}
+    }
+    /// Same producer exclusion and retirement contract as render_begin_scanout.
+    pub unsafe fn render_begin_scanout_mode(&mut self,id:u64,mode:crate::nvidia_display::PresentMode)->Result<(),Error> {
         if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
         let lease=self.render.as_ref().filter(|r|r.live).and_then(|r|r.scanout.iter().find(|s|s.id==id)).ok_or(HostError::Invalid)?;
         if lease.id!=id || lease.presented {return Err(HostError::Invalid.into());}
@@ -284,7 +288,7 @@ impl RetainedDisplay {
         // Mark before publication; failed UPDATE cannot be retried or released.
         let lease=self.render.as_mut().unwrap().scanout.iter_mut().find(|s|s.id==id).unwrap();
         lease.presented=true;lease.pending=true;
-        let result=self.with_output(index,|view|view.submit_flip(slot));
+        let result=self.with_output(index,|view|view.submit_flip_mode(slot,mode));
         if result.is_err() {self.control.failed=true;}
         result
     }

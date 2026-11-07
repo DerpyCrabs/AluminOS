@@ -285,6 +285,17 @@ VkResult aluminos_nvk_begin_scanout(struct nvkmd_mem *mem)
    if (result == VK_ERROR_DEVICE_LOST) d->lost = true;
    return result;
 }
+VkResult aluminos_nvk_begin_scanout_mode(struct nvkmd_mem *mem, VkPresentModeKHR mode)
+{
+   if (mode == VK_PRESENT_MODE_FIFO_KHR) return aluminos_nvk_begin_scanout(mem);
+   struct native_device *d=device(mem->dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (mode != VK_PRESENT_MODE_IMMEDIATE_KHR || mem->ops != &memory_ops ||
+       !memory(mem)->scanout || !d->callbacks.begin_scanout_mode) return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result=d->callbacks.begin_scanout_mode(d->owner,memory(mem)->allocation.id,mode);
+   if (result == VK_ERROR_DEVICE_LOST) d->lost=true;
+   return result;
+}
 VkResult aluminos_nvk_poll_scanout(struct nvkmd_mem *mem, uint64_t *stamp)
 {
    struct native_device *d = device(mem->dev);

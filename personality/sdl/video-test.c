@@ -80,6 +80,22 @@ int main(void) {
         if (event.type==SDL_EVENT_WINDOW_CLOSE_REQUESTED) close++;
     }
     assert(down==1 && up==1 && close==1);
+    assert(SDL_StartTextInput(window));
+    queue(ALUMINOS_WINDOW_KEY,SDL_SCANCODE_Q,1);
+    queue(ALUMINOS_WINDOW_KEY,SDL_SCANCODE_Q,0);
+    queue(ALUMINOS_WINDOW_KEY,SDL_SCANCODE_LSHIFT,1);
+    queue(ALUMINOS_WINDOW_KEY,SDL_SCANCODE_A,1);
+    queue(ALUMINOS_WINDOW_KEY,SDL_SCANCODE_A,0);
+    queue(ALUMINOS_WINDOW_KEY,SDL_SCANCODE_LSHIFT,0);
+    unsigned text_count=0;
+    while (SDL_PollEvent(&event)) {
+        if (event.type==SDL_EVENT_TEXT_INPUT) {
+            assert(text_count<2);
+            assert(!strcmp(event.text.text,text_count++ ? "A" : "q"));
+        }
+    }
+    assert(text_count==2);
+    assert(SDL_StopTextInput(window));
     assert(SDL_SetWindowRelativeMouseMode(window,true)); assert(relative);
     assert(SDL_SetWindowRelativeMouseMode(window,false)); assert(!relative);
     assert(SDL_SetWindowFullscreen(window,true)); assert(geometry.width==1920 && geometry.height==1080);

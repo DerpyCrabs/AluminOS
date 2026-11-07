@@ -11,8 +11,10 @@ use core::fmt::Write;
 mod mesa_runtime;
 #[cfg(feature="test-mesa")]
 mod mesa_guest;
-#[cfg(any(feature="test-mesa-nvidia",feature="test-browser-mesa"))]
+#[cfg(any(feature="test-mesa-nvidia",feature="test-browser-mesa",feature="test-vkquake"))]
 mod mesa_gpu;
+#[cfg(feature="test-vkquake")]
+mod native_application;
 #[cfg(feature="test-browser-mesa")]
 mod browser_gpu;
 mod boot_memory;
@@ -746,7 +748,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             namespace.roots, namespace.memory_windows, namespace.bus_windows, namespace.pci_reads).expect("serial failed");
         writeln!(console, "AluminOS: PCI inventory roots={} buses={} functions={} reads={}",
             namespace.inventory.roots, namespace.inventory.buses, namespace.inventory.functions, namespace.inventory.reads).expect("serial failed");
-        #[cfg(all(feature="test-nvidia-retained",not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia"))))]
+        #[cfg(all(feature="test-nvidia-retained",not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake"))))]
         {
             use aluminos_display::Display;
             let mut output=namespace.nvidia_display.take().expect("retained NVIDIA display");
@@ -971,7 +973,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             writeln!(console, "AluminOS: DEVICES claimed={} reset={} dma-buffers={} reclaimed={}",
                 namespace.devices, namespace.devices, namespace.devices, namespace.devices).expect("serial failed");
             writeln!(console, "AluminOS: PCI input functions={} modern-regions=complete", namespace.input_functions).expect("serial failed");
-            #[cfg(all(feature="test-input", not(feature="test-browser")))]
+            #[cfg(all(feature="test-input", not(any(feature="test-browser",feature="test-vkquake"))))]
             {
                 writeln!(console,"AluminOS: DEVICES claimed=2 queues=4 dma=active").expect("serial failed");
                 let devices=namespace.inputs.as_mut().expect("initialized native inputs");
@@ -1047,9 +1049,10 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 // HTTPS, outside Host callbacks/catch scopes and all masks.
                 cxx_guest::run(host, frames, cxx_image,
                     launch.as_ref().expect("launch proof").https(), console, summary.psci,
-                    #[cfg(feature="test-mesa-nvidia")] namespace.nvidia_display.take().expect("Mesa GPU owner"),
+                    #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))] namespace.nvidia_display.take().expect("Mesa GPU owner"),
                     #[cfg(feature="test-cxx-ext4")] namespace.block.take().expect("C program ext4 disk"),
-                    #[cfg(feature="test-cxx-threads")] smp_prepared);
+                    #[cfg(feature="test-cxx-threads")] smp_prepared,
+                    #[cfg(feature="test-vkquake")] namespace.inputs.take().expect("application inputs"));
             }
             #[cfg(all(feature="test-gpu",not(feature="test-browser")))]
             {

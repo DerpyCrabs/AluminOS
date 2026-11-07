@@ -163,8 +163,21 @@ static void NativePump(SDL_VideoDevice *device)
         if (!window) continue; /* retired window event */
         switch (event.kind) {
         case ALUMINOS_WINDOW_KEY:
-            if (SDL_GetKeyboardFocus() == window && event.code < SDL_SCANCODE_COUNT)
+            if (SDL_GetKeyboardFocus() == window && event.code < SDL_SCANCODE_COUNT) {
                 SDL_SendKeyboardKey(event.timestamp_ns, 0, event.code, (SDL_Scancode)event.code, event.flags != 0);
+                /* This input device supplies physical US keys. SDL's keymap
+                 * applies Shift/Caps Lock; text is separate from key events. */
+                SDL_Keymod modifiers = SDL_GetModState();
+                if (event.flags && SDL_TextInputActive(window) &&
+                    !(modifiers & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI))) {
+                    SDL_Keycode key = SDL_GetKeyFromScancode((SDL_Scancode)event.code, modifiers, false);
+                    if (key >= 0x20 && key != 0x7f && key <= 0x10ffff) {
+                        char text[5];
+                        *SDL_UCS4ToUTF8(key, text) = '\0';
+                        SDL_SendKeyboardText(text);
+                    }
+                }
+            }
             break;
         case ALUMINOS_WINDOW_MOTION:
             SDL_SendMouseMotion(event.timestamp_ns, window, 0, event.flags != 0, event.x, event.y); break;

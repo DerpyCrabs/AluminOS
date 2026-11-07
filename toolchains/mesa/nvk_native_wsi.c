@@ -118,12 +118,16 @@ VkResult aluminos_wsi_surface_formats(uint32_t *count, VkSurfaceFormatKHR *forma
    return written < 2 ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
-VkResult aluminos_wsi_surface_present_modes(uint32_t *count, VkPresentModeKHR *modes)
+VkResult aluminos_wsi_surface_present_modes(VkInstance instance, VkSurfaceKHR handle, uint32_t *count, VkPresentModeKHR *modes)
 {
    if (!count) return VK_ERROR_INITIALIZATION_FAILED;
-   if (!modes) { *count=1; return VK_SUCCESS; }
-   if (!*count) return VK_INCOMPLETE;
-   modes[0] = VK_PRESENT_MODE_FIFO_KHR;
-   *count=1;
-   return VK_SUCCESS;
+   VkExtent2D extent;
+   VkResult result=aluminos_wsi_surface_extent(instance,handle,&extent);
+   if (result!=VK_SUCCESS) return result;
+   const VkPresentModeKHR supported[]={VK_PRESENT_MODE_FIFO_KHR,VK_PRESENT_MODE_IMMEDIATE_KHR};
+   uint32_t available=surface_ptr(handle)->window.immediate_present ? 2 : 1;
+   if (!modes) {*count=available;return VK_SUCCESS;}
+   uint32_t written=*count<available ? *count : available;
+   memcpy(modes,supported,written*sizeof(*modes));*count=written;
+   return written<available ? VK_INCOMPLETE : VK_SUCCESS;
 }

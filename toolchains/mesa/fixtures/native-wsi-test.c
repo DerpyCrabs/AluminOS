@@ -65,9 +65,20 @@ int main(void) {
    assert(aluminos_wsi_surface_formats(&count,formats)==VK_INCOMPLETE && count==1);
    assert(formats[0].format==VK_FORMAT_B8G8R8A8_UNORM && formats[1].format==VK_FORMAT_UNDEFINED);
    count=2; assert(aluminos_wsi_surface_formats(&count,formats)==VK_SUCCESS && count==2);
+   memory.reject=false;owner.extent=(VkExtent2D){1280,720};
+   assert(aluminos_wsi_surface_create(instance,&window,(VkExtent2D){8192,8192},&allocator,&surface)==VK_SUCCESS);
    VkPresentModeKHR mode=VK_PRESENT_MODE_IMMEDIATE_KHR; count=0;
-   assert(aluminos_wsi_surface_present_modes(&count,&mode)==VK_INCOMPLETE && count==0);
+   assert(aluminos_wsi_surface_present_modes(instance,surface,&count,&mode)==VK_INCOMPLETE && count==0);
    assert(mode==VK_PRESENT_MODE_IMMEDIATE_KHR);
-   count=1; assert(aluminos_wsi_surface_present_modes(&count,&mode)==VK_SUCCESS && mode==VK_PRESENT_MODE_FIFO_KHR);
+   count=1; assert(aluminos_wsi_surface_present_modes(instance,surface,&count,&mode)==VK_SUCCESS && mode==VK_PRESENT_MODE_FIFO_KHR);
+   aluminos_wsi_surface_destroy(instance,surface);
+   window.immediate_present=VK_TRUE;
+   assert(aluminos_wsi_surface_create(instance,&window,(VkExtent2D){8192,8192},&allocator,&surface)==VK_SUCCESS);
+   count=0;assert(aluminos_wsi_surface_present_modes(instance,surface,&count,NULL)==VK_SUCCESS && count==2);
+   VkPresentModeKHR modes[2];count=1;
+   assert(aluminos_wsi_surface_present_modes(instance,surface,&count,modes)==VK_INCOMPLETE && count==1 && modes[0]==VK_PRESENT_MODE_FIFO_KHR);
+   count=2;assert(aluminos_wsi_surface_present_modes(instance,surface,&count,modes)==VK_SUCCESS && count==2 && modes[1]==VK_PRESENT_MODE_IMMEDIATE_KHR);
+   aluminos_wsi_surface_destroy(instance,surface);
+   assert(owner.leases==0 && memory.count==0);
    puts("Native WSI surfaces: retained close/resize, allocation rollback and Vulkan enumeration verified");
 }

@@ -11,7 +11,7 @@ typedef int VkResult;
 #define VK_QUERY_RESULT_64_BIT 1
 struct scene_output {int scanout;bool pending,timing_valid;uint64_t gpu_render_ns,gpu_copy_ns;};
 struct aluminos_nvk_scene {
-   int device,fence,timestamps;
+   int device,fence,timestamps,present_mode;
    struct scene_output outputs[2];uint32_t output_count,current_output,completed_output;
    uint32_t timestamp_bits;float timestamp_period;
    uint64_t gpu_render_ns,gpu_copy_ns;
@@ -27,7 +27,8 @@ static int queries(int d,int q,unsigned first,unsigned count,size_t size,void *o
 }
 static struct {int (*GetFenceStatus)(int,int);int (*GetQueryPoolResults)(int,int,unsigned,unsigned,size_t,void*,size_t,unsigned);} vk={fence,queries};
 #define VK(s) (&vk)
-static int aluminos_nvk_present_begin(int d,int *scanout){assert(d==1&&*scanout==4);begins++;return VK_SUCCESS;}
+static int expected_mode=2;
+static int aluminos_nvk_present_begin_mode(int d,int *scanout,int mode){assert(d==1&&*scanout==4&&mode==expected_mode);begins++;return VK_SUCCESS;}
 static int aluminos_nvk_present_poll(int d,int *scanout,uint64_t *stamp){assert(d==1&&*scanout==4);presents++;*stamp=99;return present_result;}
 VkResult aluminos_nvk_scene_poll_output(struct aluminos_nvk_scene *,uint32_t,uint64_t *);
 /* PRODUCTION */
@@ -40,7 +41,7 @@ int main(void) {
    assert(!aluminos_nvk_timestamp_ns(0,1,64,NAN,&ns));
    assert(!aluminos_nvk_timestamp_ns(0,1,64,INFINITY,&ns));
    assert(!aluminos_nvk_timestamp_ns(0,UINT64_MAX,64,2,&ns));
-   struct aluminos_nvk_scene s={.device=1,.fence=2,.timestamps=3,.outputs={{.scanout=4,.pending=true},{.scanout=4}},.output_count=2,.timestamp_bits=8,.timestamp_period=2,.pending=true,.rendering=true};
+   struct aluminos_nvk_scene s={.present_mode=2,.device=1,.fence=2,.timestamps=3,.outputs={{.scanout=4,.pending=true},{.scanout=4}},.output_count=2,.timestamp_bits=8,.timestamp_period=2,.pending=true,.rendering=true};
    uint64_t stamp=0,a=0,b=0;
    fence_result=VK_NOT_READY;
    assert(aluminos_nvk_scene_poll(&s,&stamp)==VK_NOT_READY&&!reads&&!begins);
@@ -53,7 +54,7 @@ int main(void) {
    assert(aluminos_nvk_scene_poll(&s,&stamp)==VK_SUCCESS&&reads==2&&begins==1&&presents==2&&!s.pending);
    assert(aluminos_nvk_scene_gpu_times(&s,&a,&b)==VK_SUCCESS&&a==32&&b==20);
    s.recording=true;assert(aluminos_nvk_scene_gpu_times(&s,&a,&b)==VK_NOT_READY);s.recording=false;
-   s.outputs[0].pending=true;s.pending=true;s.rendering=true;s.timing_valid=false;s.timestamps=0;
+   s.outputs[0].pending=true;s.pending=true;s.rendering=true;s.timing_valid=false;s.timestamps=0;s.present_mode=0;expected_mode=0;
    assert(aluminos_nvk_scene_poll(&s,&stamp)==VK_SUCCESS&&reads==2);
    assert(aluminos_nvk_scene_gpu_times(&s,&a,&b)==VK_NOT_READY);
    // Finishing an older output must not poll or overwrite another output's

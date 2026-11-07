@@ -25,6 +25,7 @@ VkResult aluminos_nvk_scene_import_present(struct aluminos_nvk_scene *, VkImage,
 void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *);
 VkResult aluminos_nvk_scene_begin(struct aluminos_nvk_scene *);
 VkResult aluminos_nvk_scene_begin_output(struct aluminos_nvk_scene *, uint32_t);
+VkResult aluminos_nvk_scene_begin_output_mode(struct aluminos_nvk_scene *, uint32_t, VkPresentModeKHR);
 VkResult aluminos_nvk_scene_render_ready(struct aluminos_nvk_scene *);
 VkResult aluminos_nvk_scene_poll_output(struct aluminos_nvk_scene *, uint32_t, uint64_t *);
 VkResult aluminos_nvk_scene_surface(struct aluminos_nvk_scene *, uint32_t, uint32_t, uint32_t,
