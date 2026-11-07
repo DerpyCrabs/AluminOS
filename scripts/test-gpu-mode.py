@@ -28,7 +28,7 @@ def validate_launch(args,target):
         raise ValueError('GPU replay target differs from executable')
     accel,machine=expected[target]
     cpu='host' if target=='aarch64' else 'Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,enforce'
-    for key,value in [('-accel',accel),('-machine',machine),('-cpu',cpu),('-m','512M'),('-smp','1')]:
+    for key,value in [('-accel',accel),('-machine',machine),('-cpu',cpu),('-m','512M'),('-smp','4')]:
         if args.count(key)!=1 or args.index(key)+1>=len(args) or args[args.index(key)+1]!=value:
             raise ValueError(f'GPU replay changed {key}')
 

@@ -1,0 +1,61 @@
+--- a/Libraries/LibThreading/ThreadPool.h
++++ b/Libraries/LibThreading/ThreadPool.h
+@@ -21,6 +21,10 @@
+     AK_ALLOC_WITH_KMALLOC;
+ 
+     static ThreadPool& the();
++#ifdef AK_OS_ALUMINOS
++    // Caller has stopped producers; joins jobs before their owner is destroyed.
++    static void shutdown_current();
++#endif
+     ThreadPool();
+     ~ThreadPool();
+ 
+--- a/Libraries/LibThreading/ThreadPool.cpp
++++ b/Libraries/LibThreading/ThreadPool.cpp
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <AK/Time.h>
++#include <AK/OwnPtr.h>
+ #include <AK/kmalloc.h>
+ #include <LibThreading/ThreadPool.h>
+ 
+@@ -14,11 +15,37 @@
+ 
+ namespace Threading {
+ 
++#ifdef AK_OS_ALUMINOS
++// Native components share an address space, not a process lifetime. A pool
++// belongs to the submitting owner, just like its event queue and VM.
++static thread_local OwnPtr<ThreadPool> s_native_pool;
++static thread_local bool s_native_pool_stopping;
++#endif
++
+ ThreadPool& ThreadPool::the()
+ {
++#ifdef AK_OS_ALUMINOS
++    VERIFY(!s_native_pool_stopping);
++    if (!s_native_pool)
++        s_native_pool = make<ThreadPool>();
++    return *s_native_pool;
++#else
+     static ThreadPool* instance = new ThreadPool;
+     return *instance;
++#endif
+ }
++
++#ifdef AK_OS_ALUMINOS
++void ThreadPool::shutdown_current()
++{
++    VERIFY(!s_native_pool_stopping);
++    s_native_pool_stopping = true;
++    // The destructor drains accepted work and joins all workers. Deferred
++    // completions are now exclusively owned by the still-live origin queue.
++    s_native_pool.clear();
++    s_native_pool_stopping = false;
++}
++#endif
+ 
+ ThreadPool::ThreadPool()
+ {

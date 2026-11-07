@@ -93,7 +93,7 @@ fn arm_block_launch_is_explicit_and_closed() {
         assert!(!ImageCase::ALL.contains(&case));
         for (before, after) in [
             ("512M", "8192M"),
-            ("1", "2"),
+            ("4", "1"),
             (block::DEVICE, "virtio-blk-pci,drive=native_block"),
         ] {
             let mut wrong = args.clone();

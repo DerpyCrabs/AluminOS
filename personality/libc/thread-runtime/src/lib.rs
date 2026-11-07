@@ -43,6 +43,8 @@ pub struct PreparedStack { pub info:StackInfo, pub guard:usize, pub cookie:usize
 /// upstream helper, never calls the entry inline. Raw values are lookup keys,
 /// not authority. No borrow/guard survives a foreign nonreturning exit.
 pub unsafe trait NativeServices {
+    fn current_home(&self)->Result<usize>{Err(Error::Unsupported)}
+    fn exchange_creation_home(&self,_home:Option<usize>)->Result<Option<usize>>{Err(Error::Unsupported)}
     fn allocate_tcb(&self)->Result<usize>;
     fn prepare_stack(&self,tcb:usize,entry:usize,argument:usize,request:StackRequest)->Result<PreparedStack>;
     fn spawn(&self,tcb:usize,cookie:usize)->Result<i32>;
@@ -85,6 +87,20 @@ pub unsafe fn prepare<N:NativeServices>(n:&N,stack:*mut *mut c_void,entry:*mut c
 macro_rules! export_threads {
     ($slot:ident,$backend:ty,$fatal:path) => {
         pub static $slot:$crate::Activation<$backend>=$crate::Activation::new($fatal);
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_thread_v1_current_home(output:*mut usize)->i32 {
+            use $crate::NativeServices;
+            if output.is_null(){return $crate::Error::Invalid.errno();}
+            match $slot.get().current_home(){Ok(home)=>{unsafe{*output=home};0},Err(e)=>e.errno()}
+        }
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C" fn aluminos_thread_v1_creation_home(home:usize,previous:*mut usize)->i32 {
+            use $crate::NativeServices;
+            if previous.is_null(){return $crate::Error::Invalid.errno();}
+            match $slot.get().exchange_creation_home((home!=usize::MAX).then_some(home)) {
+                Ok(old)=>{unsafe{*previous=old.unwrap_or(usize::MAX)};0},Err(e)=>e.errno()
+            }
+        }
         #[unsafe(no_mangle)]
         pub extern "C" fn aluminos_libc_v1_AllocateTcb()->*mut core::ffi::c_void {
             use $crate::NativeServices;

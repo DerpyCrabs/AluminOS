@@ -306,7 +306,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         cmd.args(["--features", "test-page-load"]);
     }
     if std::env::var("ALUMINOS_DEADLINE_TRACE").ok().as_deref() == Some("1") {
-        if !matches!(case,ImageCase::BrowserSpeedometerSmp|ImageCase::BrowserSpeedometerSmpSingle) {
+        if !matches!(case,ImageCase::BrowserSpeedometerSmp) {
             return Err("deadline trace requires an explicit SMP Speedometer diagnostic run".into());
         }
         cmd.args(["--features","test-deadline-trace"]);
@@ -766,7 +766,7 @@ fn boot_once(
     if case.uses_browser_audio() {version_command.env("LD_LIBRARY_PATH",PathBuf::from(env::var_os("ALUMINOS_AUDIO_SLIRP").ok_or("audio slirp path")?).parent().ok_or("audio slirp parent")?);}
     let version = version_command.arg("--version").output()?;
     fs::write(logs.join("qemu-version.txt"), version.stdout)?;
-    let mut https_fixture = if case.uses_network() && (!case.is_runtime_benchmark() || matches!(case, ImageCase::SmpForeign | ImageCase::SmpBrowserOwner | ImageCase::SmpHttpStress | ImageCase::SmpBrowserShared)) {
+    let mut https_fixture = if case.uses_network() && (!case.is_runtime_benchmark() || matches!(case, ImageCase::SmpForeign | ImageCase::SmpBrowserOwner | ImageCase::SmpHttpStress)) {
         let directory = logs.join("https");
         fs::create_dir(&directory)?;
         for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
@@ -785,7 +785,7 @@ fn boot_once(
         else if case.is_browser() { xtask::network::Fixture::start_browser(&directory)? }
         else { xtask::network::Fixture::start(&directory)? })
     } else { None };
-    if case.is_runtime_benchmark() && !matches!(case, ImageCase::SmpForeign | ImageCase::SmpBrowserOwner | ImageCase::SmpHttpStress | ImageCase::SmpBrowserShared) {
+    if case.is_runtime_benchmark() && !matches!(case, ImageCase::SmpForeign | ImageCase::SmpBrowserOwner | ImageCase::SmpHttpStress) {
         fs::create_dir(logs.join("https"))?;
         for name in ["server.pem", "server.key", "https-nonce", "ca.pem", "https-root.der"] {
             fs::copy(fat.parent().unwrap().join("https").join(name), logs.join("https").join(name))?;
@@ -912,7 +912,7 @@ fn boot_once(
             .and_then(|v| xtask::smp::validate_foreign(&serial).map(|()| v))
     } else if case.is_runtime_benchmark() {
         classify(arch, completion.status.code(), &serial, completion.timed_out, &lifecycle)
-            .and_then(|v| (if case == ImageCase::SmpBrowserShared { xtask::smp::validate_browser_shared(&serial) } else if case == ImageCase::SmpHttpStress { xtask::smp::validate_http_stress(&serial) } else if case == ImageCase::SmpBrowserOwner { xtask::smp::validate_browser_owner(&serial) } else if case == ImageCase::SmpForeign { xtask::smp::validate_foreign(&serial) } else if case == ImageCase::OwnerLedger { xtask::owner_ledger::validate(&serial) } else if case == ImageCase::MemoryCompare { xtask::memory_compare::validate(&serial) } else { xtask::mapping_benchmark::validate(&serial) }).map(|()| v))
+            .and_then(|v| (if case == ImageCase::SmpHttpStress { xtask::smp::validate_http_stress(&serial) } else if case == ImageCase::SmpBrowserOwner { xtask::smp::validate_browser_owner(&serial) } else if case == ImageCase::SmpForeign { xtask::smp::validate_foreign(&serial) } else if case == ImageCase::OwnerLedger { xtask::owner_ledger::validate(&serial) } else if case == ImageCase::MemoryCompare { xtask::memory_compare::validate(&serial) } else { xtask::mapping_benchmark::validate(&serial) }).map(|()| v))
     } else if case.is_diagnostic_browser() {
         if case==ImageCase::BrowserExt4 {xtask::browser::classify_ext4_startup(completion.status.code(),&serial,completion.timed_out,&lifecycle,&display_evidence)}
         else if case==ImageCase::BrowserDesktopMedia {Err("combined desktop media requires physical app/media/video and close/reopen evidence; not yet verified".into())}
@@ -968,7 +968,6 @@ fn boot_once(
             });
             verdict = verdict.and_then(|v| {
                 let result=if case==ImageCase::SmpForeign {xtask::network::verify_worker_https(&serial,&evidence,&nonce)}
-                    else if case==ImageCase::SmpBrowserShared {xtask::network::verify_shared_https(&serial,&evidence,&nonce)}
                     else if case==ImageCase::SmpHttpStress {xtask::network::verify_stress_https(&serial,&evidence,&nonce)}
                     else if case==ImageCase::SmpBrowserOwner {xtask::network::verify_owner_https(&serial,&evidence,&nonce)}
                     else if case.is_preserved_browser() && arch==Arch::Aarch64 {xtask::browser::verify_startup_https(&serial,&evidence,&nonce)}
@@ -1283,6 +1282,9 @@ fn presentation_handoff_checks(root: &Path) -> Result<()> {
         checked(Command::new("python3").arg("-B")
             .arg(root.join("tests/x86-platform/test_clock_abi.py")))?;
     }
+    clock_protocol_checks(root)
+}
+fn clock_protocol_checks(root:&Path)->Result<()> {
     let protocol = root.join("target/x86-clock-protocol-tests");
     checked(Command::new("rustup").args(["run", TOOLCHAIN, "rustc", "--edition=2024", "--test"])
         .arg(root.join("arch/x86_64/wall_clock.rs")).arg("-o").arg(&protocol))?;
@@ -1447,7 +1449,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::BrowserExt4,ImageCase::ProfileExt4,ImageCase::CxxExt4,ImageCase::GitExt4,ImageCase::MesaNvidia,ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Ext4Namespace,ImageCase::Ext4Replay,ImageCase::Ext4Read,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::BrowserExt4,ImageCase::ProfileExt4,ImageCase::CxxExt4,ImageCase::GitExt4,ImageCase::MesaNvidia,ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Ext4Namespace,ImageCase::Ext4Replay,ImageCase::Ext4Read,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -1545,6 +1547,7 @@ fn run() -> Result<()> {
         return architecture_check(&root);
     }
     let host_result = if action == "host-test" && matches!(selected_case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::BrowserNvidia)) {
+        if selected_case == Some(ImageCase::BrowserNvidia) {clock_protocol_checks(&root)?;}
         if selected_case == Some(ImageCase::MesaNvidia) {
             checked(Command::new("cargo").args(["test", "-p", "aluminos-memory", "--test", "frames"]).current_dir(&root))?;
         }
@@ -1605,11 +1608,23 @@ fn run() -> Result<()> {
     } else if action == "host-test" && selected_case == Some(ImageCase::GitExt4) {
         checked(Command::new("cargo").args(["test", "-p", "xtask", "--test", "block", "git_oracle_requires_real_repository_and_rejects_missing_head"]).current_dir(&root))
     } else if action == "host-test" && selected_case == Some(ImageCase::CxxExt4) {
+        checked(Command::new("python3").arg("-B").arg(root.join("tests/desktop-ux/test_browser_profile.py")))?;
+        checked(Command::new("python3").arg("-B").arg(root.join("tests/desktop-ux/test_gpu_samples.py")))?;
+        checked(Command::new("python3").arg("-B").arg(root.join("scripts/test-vfio-gpu.py")))?;
+        checked(Command::new("cargo").args(["test", "--offline", "--manifest-path"]).arg(root.join("tests/browser-input/Cargo.toml")).arg("shutdown_tests").current_dir(&root))?;
+        checked(Command::new("python3").arg("-B").arg(root.join("tests/desktop-ux/test_scanout_drag.py")))?;
+        checked(Command::new("cargo").args(["test", "--offline", "--manifest-path"]).arg(root.join("tests/architecture/Cargo.toml")).arg("ux_trace::tests").current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "--offline", "--manifest-path"]).arg(root.join("services/http/Cargo.toml")).args(["--test", "worker", "--test", "client"]).current_dir(&root))?;
         checked(Command::new("python3").arg(root.join("tests/native-contract/check.py")))?;
         checked(Command::new("cargo").args(["test", "--offline", "--manifest-path"]).arg(root.join("tests/personality-backend/Cargo.toml")).current_dir(&root))?;
         checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/current/test_rebuild_engine.py")))?;
         checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/current/test_freeze.py")))
     } else if action == "host-test" && selected_case == Some(ImageCase::Ext4Read) {
+        checked(Command::new("cargo").args(["test", "-p", "xtask", "--lib", "--test", "launch", "--test", "display", "--test", "desktop_media", "--test", "x86_wall_clock"]).current_dir(&root))?;
+        for script in ["tests/desktop-ux/test_x86.py", "tests/desktop-ux/test_arm.py", "scripts/test-gpu-mode-profile.py"] {
+            checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
+        }
+        checked(Command::new("python3").args(["-B", "-m", "unittest", "discover", "-s"]).arg(root.join("tests/shell-replay")))?;
         checked(Command::new("python3").args(["-B"]).arg(root.join("tests/build-pipeline/test_validators.py")))?;
         checked(Command::new("python3").args(["-B"]).arg(root.join("xtask/test_ext4_profile.py")))?;
         checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/ext4/test_browser_volume.py")))?;

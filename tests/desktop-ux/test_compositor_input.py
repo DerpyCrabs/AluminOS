@@ -1,59 +1,46 @@
-"""Execute the real compositor loop: productive ticks must not take an idle delay."""
+"""Execute the current desktop compositor loop and its completion publication."""
 from pathlib import Path
 import os
 import subprocess
 import tempfile
 import unittest
-ROOT=Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[2]
+
 class InputDrain(unittest.TestCase):
-    def test_progress_drains_and_idle_preserves_interrupted_sleep(self):
-        source=(ROOT/'personality/browser-shell/NativeBridge.cpp').read_text()
-        body=source[source.index('static void* compositor_main'):source.index('extern "C" uint32_t aluminos_shell_v1_start_desktop')]
-        body=body.replace('nanosleep(', 'fake_sleep(')
-        fixture='''#include <cassert>
+    def test_current_loop_drains_and_publishes_stop_without_extra_delay(self):
+        source = (ROOT/'toolchains/cxx/current/services/KernelBrowserEntry.cpp').read_text()
+        body = source[source.index('void* compositor_main(void*)'):source.index('class Network final')]
+        fixture = '''#include <cassert>
+#include <atomic>
 #include <cstdint>
-#include <ctime>
-static int ticks=0,sleeps=0,enters=0;
-void aluminos_compositor_v1_enter() { ++enters; }
-uint32_t aluminos_compositor_v1_tick() { ++ticks; assert(ticks<=3); return ticks<3; }
-int fake_sleep(timespec* requested,timespec* remaining) {
-    ++sleeps; assert(ticks==3);
-    if(sleeps==1) { assert(requested->tv_nsec==4000000); remaining->tv_nsec=1000000;return -1; }
-    assert(requested->tv_nsec==1000000);throw 7;
-}
-'''+body+'''
-int main() { try { compositor_main(nullptr); } catch(int value) {assert(value==7);}
-    assert(ticks==3 && enters==1 && sleeps==2);
-}
-'''
-        parent=ROOT/'target/compositor-input-tests';parent.mkdir(parents=True,exist_ok=True)
-        out=Path(tempfile.mkdtemp(dir=parent,prefix='run-'))
-        for name,text,success in [('production',fixture,True),('always-sleep',fixture.replace('if (progress)', 'if (progress && false)'),False)]:
-            src=out/(name+'.cpp');src.write_text(text);binary=out/name
-            subprocess.run([os.environ.get('CXX','c++'),'-std=c++20','-Wall','-Wextra','-Werror',str(src),'-o',str(binary)],check=True)
-            with (out/(name+'.log')).open('w') as log:
-                result=subprocess.run([str(binary)],stdout=log,stderr=log,cwd=out)
-            self.assertEqual(result.returncode==0,success)
-    def test_confirmed_stop_returns_without_sleep_or_another_tick(self):
-        source=(ROOT/'personality/browser-shell/NativeBridge.cpp').read_text()
-        body=source[source.index('static void* compositor_main'):source.index('extern "C" uint32_t aluminos_shell_v1_start_desktop')]
-        body=body.replace('nanosleep(', 'fake_sleep(')
-        fixture='''#include <cassert>
-#include <cstdint>
-#include <ctime>
+namespace AK::MemoryOrder { constexpr auto memory_order_release = std::memory_order_release; }
+struct Root { std::atomic<bool> gpu_finished{false}; } state;
+Root* root = &state;
 static int ticks=0,enters=0;
 void aluminos_compositor_v1_enter() { ++enters; }
-uint32_t aluminos_compositor_v1_tick() { ++ticks; assert(ticks<=2); return ticks==1 ? 1 : 2; }
-int fake_sleep(timespec*,timespec*) { assert(false);return 0; }
+uint32_t aluminos_compositor_v1_tick() {
+    ++ticks; assert(ticks<=4); assert(!state.gpu_finished.load());
+    return ticks==4 ? 2 : ticks%2;
+}
+[[maybe_unused]] void unexpected_sleep() { assert(false); }
 '''+body+'''
-int main() {assert(compositor_main(nullptr)==nullptr);assert(ticks==2 && enters==1);}
+int main() {
+    assert(compositor_main(nullptr)==nullptr);
+    assert(ticks==4 && enters==1);
+    assert(state.gpu_finished.load(std::memory_order_acquire));
+}
 '''
         parent=ROOT/'target/compositor-input-tests';parent.mkdir(parents=True,exist_ok=True)
-        out=Path(tempfile.mkdtemp(dir=parent,prefix='stop-'))
-        for name,text,success in [('production',fixture,True),('ignore-stop',fixture.replace('if (progress==2) return nullptr;', ''),False)]:
+        out=Path(tempfile.mkdtemp(dir=parent,prefix='current-'))
+        mutations=[('production',fixture,True),
+            ('extra-delay',fixture.replace('!= 2) { }','!= 2) { unexpected_sleep(); }'),False),
+            ('ignore-stop',fixture.replace('!= 2)', '!= 99)'),False),
+            ('missing-publication',fixture.replace('store(true,','store(false,'),False)]
+        for name,text,success in mutations:
             src=out/(name+'.cpp');src.write_text(text);binary=out/name
             subprocess.run([os.environ.get('CXX','c++'),'-std=c++20','-Wall','-Wextra','-Werror',str(src),'-o',str(binary)],check=True)
             with (out/(name+'.log')).open('w') as log:
                 result=subprocess.run([str(binary)],stdout=log,stderr=log,cwd=out)
-            self.assertEqual(result.returncode==0,success)
+            self.assertEqual(result.returncode==0,success,name)
+
 if __name__=='__main__':unittest.main()

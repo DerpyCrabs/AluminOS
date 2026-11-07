@@ -51,7 +51,7 @@ def launch(gui, original, server, cpus=4):
   raise
 
 def _launch(gui, original, server, children, cpus=4):
- if type(cpus) is not int or cpus not in (1,4):raise ValueError("desktop CPU count must be 1 or 4")
+ if type(cpus) is not int or cpus != 4:raise ValueError("desktop requires four CPUs")
  original=Path(original).resolve();manifest=json.loads((original/'local-desktop-original-manifest.json').read_text())
  for name,row in manifest['files'].items():
   path=original/'fat'/name
@@ -124,4 +124,4 @@ def _launch(gui, original, server, children, cpus=4):
  q=Qmp(run/'qmp.sock',run/'qmp.jsonl');assert q.call('query-status')['running'];assert q.call('query-kvm')['enabled'];q.close()
  (BASE/'current-run.txt').write_text(str(run)+'\n');print(run,flush=True)
 if __name__=='__main__':
- p=argparse.ArgumentParser();p.add_argument('--gui',action='store_true');p.add_argument('--image',type=Path,default=BASE/'image-current');p.add_argument('--server',default=_gateway.DEFAULT_APP_SERVER);p.add_argument('--cpus',type=int,choices=(1,4),default=4);a=p.parse_args();launch(a.gui,a.image,a.server,a.cpus)
+ p=argparse.ArgumentParser();p.add_argument('--gui',action='store_true');p.add_argument('--image',type=Path,default=BASE/'image-current');p.add_argument('--server',default=_gateway.DEFAULT_APP_SERVER);p.add_argument('--cpus',type=int,choices=(4,),default=4);a=p.parse_args();launch(a.gui,a.image,a.server,a.cpus)

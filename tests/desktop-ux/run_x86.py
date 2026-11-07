@@ -164,7 +164,7 @@ def run(args):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ('image','fixture','output','bundle'):parser.add_argument('--'+name,type=Path,required=True)
-    parser.add_argument('--cpus',type=int,choices=(1,4),default=4,help='virtual CPUs; one CPU exercises scheduler contention')
+    parser.add_argument('--cpus',type=int,choices=(4,),default=4,help='four virtual CPUs for the desktop SMP contract')
     parser.add_argument('--stages',help='affected subset; initial and cleanup always run')
     args=parser.parse_args();result=run(args)
     sys.exit(0 if all(s['status']=='passed' for s in result['stages']) else 1)

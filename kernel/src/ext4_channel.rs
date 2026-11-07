@@ -28,10 +28,12 @@ struct Retirement { slots: [Option<Lease>; 64], error: Option<Error> }
 /// A channel and its running owner must outlive every file.
 pub struct File<'c, 'h> { channel: &'c Channel<'h>, thread: &'c dyn Thread, slot: usize, id: FileId }
 impl<'c, 'h> File<'c, 'h> {
+    pub fn scheduler_id(&self)->ThreadId { self.thread.scheduler_id() }
     pub(super) fn with_locks<T>(&self,operation:impl FnOnce(&mut aluminos_filesystem::locks::Table<128>)->aluminos_native_services::Result<T>)->aluminos_native_services::Result<T>{
         let _mask=Mask::new(self.channel.host);
-        if self.thread.scheduler_id()!=self.channel.home || self.channel.sealed.load(Ordering::Acquire){return Err(aluminos_native_services::Error::BadHandle)}
-        operation(&mut self.channel.locks.lock())
+        let mut locks=self.channel.locks.lock();
+        if !self.channel.admits(self.thread) || self.channel.sealed.load(Ordering::Acquire){return Err(aluminos_native_services::Error::BadHandle)}
+        operation(&mut locks)
     }
 
     pub(crate) fn belongs_to(&self,channel:&Channel<'h>)->bool{core::ptr::eq(self.channel,channel)}
@@ -213,6 +215,7 @@ impl Drop for DirectorySnapshot<'_> {
 
 pub struct Channel<'a> {
     home: ThreadId,
+    clients: Option<&'static crate::personality_backend::NativeSchedulerAccess>,
     sealed: AtomicBool,
     host: &'a BootstrapHost,
     mailbox: spin::Mutex<Mailbox>,
@@ -225,19 +228,35 @@ pub struct Channel<'a> {
 }
 impl<'a> Channel<'a> {
     pub fn new(host: &'a BootstrapHost, home: ThreadId) -> Result<Self, Error> {
-        Ok(Self { host, home, sealed: AtomicBool::new(false), mailbox: spin::Mutex::new(Mailbox::new()?),
+        Ok(Self { host, home, clients:None, sealed: AtomicBool::new(false), mailbox: spin::Mutex::new(Mailbox::new()?),
             retirement: spin::Mutex::new(Retirement { slots: [None; 64], error: None }),
             locks: spin::Mutex::new(Default::default()),
             requests: WaitToken::new().map_err(|_| Error::State)?, replies: WaitToken::new().map_err(|_| Error::State)?,
             waits: AtomicUsize::new(0), wakes: AtomicUsize::new(0) })
+    }
+    /// Configure before publication. All clients must resolve their own CPU in
+    /// the same scheduler registry as the fixed device owner.
+    pub fn share(&mut self,clients:&'static crate::personality_backend::NativeSchedulerAccess)->Result<(),Error>{
+        if clients.current().map(|s|s.scheduler_id()).ok()!=Some(self.home){return Err(Error::State)}
+        self.clients=Some(clients);Ok(())
+    }
+    fn admits(&self,thread:&dyn Thread)->bool{
+        match self.clients {
+            Some(access)=>access.current().map(|s|s.scheduler_id()).ok()==Some(thread.scheduler_id()),
+            None=>thread.scheduler_id()==self.home,
+        }
     }
     /// Admission errors have no effect. Once admitted, wait for the terminal
     /// result: a timeout must not silently discard a possibly committed write.
     pub fn call(&self, thread: &dyn Thread, request: Request) -> Result<SessionEvent, Error> {
         let ticket = {
             let _mask = Mask::new(self.host);
-            if thread.scheduler_id()!=self.home || self.sealed.load(Ordering::Acquire) { drop(request); return Err(Error::State) }
-            let admitted = { self.mailbox.lock().submit(request) };
+            if !self.admits(thread) { drop(request); return Err(Error::State) }
+            let admitted = {
+                let mut mailbox=self.mailbox.lock();
+                if self.sealed.load(Ordering::Acquire){drop(mailbox);drop(request);return Err(Error::State)}
+                mailbox.submit(request)
+            };
             match admitted { Ok(ticket) => ticket, Err((error, request)) => { drop(request); return Err(error) } }
         };
         thread.wake(&self.requests, false);
@@ -270,7 +289,8 @@ impl<'a> Channel<'a> {
         }
         let reply = {
             let _mask = Mask::new(self.host);
-            assert!(self.mailbox.try_lock().is_some());
+            // No mailbox guard is held by this owner. A remote client may
+            // legitimately hold it concurrently while preparing another call.
             worker.poll()
         };
         if let Some(reply) = reply {
@@ -301,7 +321,9 @@ impl<'a> Channel<'a> {
         if thread.scheduler_id()!=self.home{return Err(Error::State)}
         let _mask=Mask::new(self.host);
         let retirement=self.retirement.lock();
-        if retirement.slots.iter().any(Option::is_some)||self.mailbox.lock().outstanding()!=0||self.locks.lock().entries().next().is_some(){return Err(Error::State)}
+        let mailbox=self.mailbox.lock();
+        let locks=self.locks.lock();
+        if retirement.slots.iter().any(Option::is_some)||mailbox.outstanding()!=0||locks.entries().next().is_some(){return Err(Error::State)}
         if let Some(error)=retirement.error{return Err(error)}
         self.sealed.store(true,Ordering::Release);Ok(())
     }
@@ -322,9 +344,10 @@ impl<'a> Channel<'a> {
         self.own_open(thread, || self.open_relative(thread, parent, path, directory))
     }
     fn own_open<'c>(&'c self, thread: &'c dyn Thread, open: impl FnOnce() -> Result<FileId, Error>) -> Result<File<'c, 'a>, Error> {
-        if thread.scheduler_id()!=self.home || self.sealed.load(Ordering::Acquire) { return Err(Error::State) }
+        if !self.admits(thread) { return Err(Error::State) }
         let slot = {
             let _mask = Mask::new(self.host); let mut retirement = self.retirement.lock();
+            if self.sealed.load(Ordering::Acquire){return Err(Error::State)}
             if let Some(error) = retirement.error { return Err(error) }
             let index = retirement.slots.iter().position(Option::is_none).ok_or(Error::Io(aluminos_block::Error::Resources))?;
             retirement.slots[index] = Some(Lease::Reserved); index
@@ -341,7 +364,7 @@ impl<'a> Channel<'a> {
         assert_eq!(thread.scheduler_id(),self.home);
         thread.wait(&self.requests, None, &mut || !stopping() && !self.pending_closes() && self.mailbox.lock().outstanding() == 0);
     }
-    pub fn notify_owner(&self, thread: &dyn Thread) { assert_eq!(thread.scheduler_id(),self.home); thread.wake(&self.requests, false); }
+    pub fn notify_owner(&self, thread: &dyn Thread) { assert!(self.admits(thread)); thread.wake(&self.requests, false); }
     pub fn wait_counts(&self) -> (usize, usize) { (self.waits.load(Ordering::Relaxed), self.wakes.load(Ordering::Relaxed)) }
 
     pub fn open(&self, thread: &dyn Thread, path: &str, directory: bool) -> Result<FileId, Error> { self.open_options(thread, path, directory, true) }

@@ -21,7 +21,7 @@ fn x86_block_uses_q35_contract_and_keeps_boot_disk_unclaimed() {
         assert!(!contract.contains("aavmf") && !contract.contains("qemu-virt-"));
         assert_ne!(launch::contract_for_case(Arch::Aarch64, case), contract.as_bytes());
         assert!(!ImageCase::ALL.contains(&case));
-        for (before, after) in [("512M", "8192M"), ("1", "2"),
+        for (before, after) in [("512M", "8192M"), ("4", "1"),
             (xtask::block::DEVICE, "virtio-blk-pci,drive=native_block")] {
             let mut bad = args.clone();
             let i = bad.iter().position(|v| v == before).unwrap(); bad[i] = after.into();

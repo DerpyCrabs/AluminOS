@@ -16,14 +16,14 @@ pub fn audio_browser_memory()->Result<&'static str,&'static str>{
 pub fn topology_cpus() -> Result<usize, &'static str> {
     let text=std::env::var("ALUMINOS_TOPOLOGY_CPUS").unwrap_or_else(|_|"2".into());
     let cpus=text.parse::<usize>().map_err(|_|"invalid topology CPU count")?;
-    if !(1..=64).contains(&cpus) {return Err("topology CPU count exceeds supported ceiling");}
+    if !(2..=64).contains(&cpus) {return Err("topology CPU count exceeds supported ceiling");}
     Ok(cpus)
 }
 pub fn validate_base(arch:Arch,args:&[String])->Result<(), &'static str> {
     validate_base_memory(arch, args, "512M")
 }
 fn validate_base_memory(arch:Arch,args:&[String],memory:&str)->Result<(), &'static str> {
-    validate_base_configuration(arch, args, memory, "1")
+    validate_base_configuration(arch, args, memory, "4")
 }
 // Diagnostic pixel/input oracles are calibrated to this initial viewport.
 // QEMU otherwise prefers1280x800, which the native driver now discovers.
@@ -89,7 +89,7 @@ pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> R
             base[cpu+1]="Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,enforce".into();
             return validate_base_configuration(arch,&base,"512M","4");
         }
-        let cpus=if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) {topology_cpus()?.to_string()} else if case.is_shared_smp() {"1".into()} else {"4".into()};
+        let cpus=if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) {topology_cpus()?.to_string()} else {"4".into()};
         validate_base_configuration(arch, args, "512M", &cpus)
     } else { validate_base(arch, args) }
 }
@@ -192,7 +192,7 @@ pub fn contract(arch:Arch)->&'static [u8] {
 /// caller must independently authenticate artifacts, boot media and history.
 /// In particular, success does not mint a guest network handoff proof.
 pub fn validate_network(arch: Arch, args: &[String]) -> Result<(), &'static str> {
-    validate_network_memory(arch, args, "512M", "1")
+    validate_network_memory(arch, args, "512M", "4")
 }
 /// Validate an explicitly selected network image and its exact memory budget.
 /// Public SMP desktop and large ARM browser profiles use separate 8GiB contracts.
@@ -238,7 +238,7 @@ fn validate_network_framebuffer(arch: Arch, case: ImageCase, args: &[String]) ->
         if baseline.get(i+1).map(String::as_str)!=Some(crate::network::SMP_CPU){return Err("changed SMP network CPU");}baseline[i+1]=crate::network::CPU.into();
         return validate_network_memory(arch,&baseline,"8192M","4");
     }
-    validate_network_memory(arch, args, memory, if case.is_smp_browser() && !case.is_shared_smp() {"4"} else {"1"})
+    validate_network_memory(arch, args, memory, "4")
 }
 fn validate_network_memory(arch: Arch, args: &[String], memory: &str, cpus: &str) -> Result<(), &'static str> {
     const NIC: &str = "virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=";
@@ -325,7 +325,7 @@ pub fn network_contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
         Arch::X86_64 => include_bytes!("../../board/qemu-q35/browser-gpu-launch-contract.txt"),
     }; }
 
-    if arch == Arch::Aarch64 && case.is_smp_browser() && !case.is_shared_smp() {
+    if arch == Arch::Aarch64 && case.is_smp_browser() {
         include_bytes!("../../board/qemu-virt/smp-network-launch-contract.txt")
     } else if arch == Arch::Aarch64 && case.uses_large_browser_profile() {
         include_bytes!("../../board/qemu-virt/google-launch-contract.txt")

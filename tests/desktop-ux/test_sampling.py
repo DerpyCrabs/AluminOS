@@ -173,7 +173,7 @@ class SessionConstruction(unittest.TestCase):
         original_sha=arm.sha;self_test=self
         try:
             with patch.object(arm,'ignored',side_effect=lambda p:Path(p)),patch.object(arm,'sha',side_effect=lambda p:pins.get(Path(p).name) or original_sha(p)),patch.object(arm,'environment',return_value={}),patch.object(arm,'build_command',return_value=['fake-qemu']),patch.object(arm.subprocess,'check_output',return_value=''),patch.object(arm.subprocess,'Popen',side_effect=spawn),patch.object(arm,'load_flow',return_value=SimpleNamespace(Session=Adapter)),patch.object(metrics,'Sampler',side_effect=sampler):
-                yield lambda:arm.Session(runtime,run,directory,http,cpus=1,stop=arm.strict_stop.StopState(strict)),events,created,run
+                yield lambda:arm.Session(runtime,run,directory,http,cpus=4,stop=arm.strict_stop.StopState(strict)),events,created,run
         finally:
             ARCHIVE.mkdir(parents=True,exist_ok=True);saved=Path(tempfile.mkdtemp(prefix='session-',dir=ARCHIVE))
             shutil.copytree(directory,saved/'files');shutil.rmtree(directory)

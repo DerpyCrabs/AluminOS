@@ -100,8 +100,8 @@ class Qmp:
 
 
 def build_command(bundle, run, fat, width, height, memory_mib=8192, cpus=4):
-    if type(cpus) is not int or not 1 <= cpus <= 64:
-        raise ValueError("virtual CPU count must be between 1 and 64")
+    if type(cpus) is not int or not 2 <= cpus <= 64:
+        raise ValueError("virtual CPU count must be between 2 and 64")
     bundle, run, fat = map(lambda p: Path(p).resolve(), (bundle, run, fat))
     for dimension in (width, height):
         if dimension < 1 or dimension > 0xffffffff:
@@ -316,7 +316,7 @@ def preflight(bundle, output, kvm=False):
         process = peer = None
         qmp = output / 'qmp.sock'
         argv = prefix + ['-machine', 'pc-q35-8.2,acpi=on', '-accel', 'kvm', '-cpu', KVM_CPU,
-                          '-nodefaults', '-m', '128M', '-smp', '1', '-display', 'none', '-monitor', 'none', '-S',
+                          '-nodefaults', '-m', '128M', '-smp', '4', '-display', 'none', '-monitor', 'none', '-S',
                           '-L', str(bundle / 'roms'), '-qmp', f'unix:{qmp},server=on,wait=off']
         record(output / 'argv.json', argv)
         try:

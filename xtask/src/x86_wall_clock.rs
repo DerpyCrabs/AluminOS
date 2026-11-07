@@ -11,7 +11,7 @@ pub const BOUNDARY_NS:u64=450_000_000_000;
 /// An environment value can select code, never waive runtime evidence/admission.
 pub fn select(action:&str,arch:Arch,case:Option<ImageCase>,value:Option<&str>,shell:bool,input:bool,local:bool)->Result<Option<&'static str>,String>{
     let Some(value)=value else{return Ok(None)};
-    if value!=SELECTOR || action!="build" || arch!=Arch::X86_64 || case!=Some(ImageCase::BrowserGpu) || !shell || !input || local {return Err("fresh wall clock requires explicit build-only x86 single-CPU browser-gpu/shell-input policy".into());}
+    if value!=SELECTOR || action!="build" || arch!=Arch::X86_64 || case!=Some(ImageCase::BrowserGpu) || !shell || !input || local {return Err("fresh wall clock requires explicit build-only x86 SMP browser-gpu/shell-input policy".into());}
     Ok(Some(FEATURE))
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -33,7 +33,7 @@ pub fn validate_topology(args:&[String],verified_bundle:&str)->Result<(),String>
         if !matches!(key,"-machine"|"-accel"|"-cpu"|"-m"|"-smp"|"-display"|"-monitor"|"-nic"|"-serial"|"-device"|"-drive"|"-netdev"|"-vga"|"-L"|"-qmp"|"-vnc"|"-chardev"|"-acpitable"|"-name"|"-S"|"-no-reboot"){return Err("unrecognized KVM clock launch option".into());}
         let value=if flag{""}else{args.get(i+1).ok_or("missing launch value")?.as_str()};fields.entry(key).or_default().push(value);i+=if flag{1}else{2};
     }
-    for(key,value)in[("-machine","pc-q35-8.2,acpi=on"),("-accel","kvm"),("-cpu",CPU),("-m","8192M"),("-smp","1"),("-display","none"),("-monitor","none"),("-nic","none"),("-serial","none"),("-vga","none"),("-netdev","user,id=net0"),("-chardev","stdio,id=uart"),("-name","AluminOS mind isolated UX"),("-S",""),("-no-reboot","")]{if fields.remove(key)!=Some(vec![value]){return Err(format!("changed fresh clock topology {key}"));}}
+    for(key,value)in[("-machine","pc-q35-8.2,acpi=on"),("-accel","kvm"),("-cpu",CPU),("-m","8192M"),("-smp","4"),("-display","none"),("-monitor","none"),("-nic","none"),("-serial","none"),("-vga","none"),("-netdev","user,id=net0"),("-chardev","stdio,id=uart"),("-name","AluminOS mind isolated UX"),("-S",""),("-no-reboot","")]{if fields.remove(key)!=Some(vec![value]){return Err(format!("changed fresh clock topology {key}"));}}
     let expected=["isa-debug-exit,iobase=0xf4,iosize=0x04","virtio-blk-pci,drive=esp","virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off,xres=1024,yres=768","virtio-keyboard-pci,disable-legacy=on,disable-modern=off","virtio-tablet-pci,disable-legacy=on,disable-modern=off","virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=","isa-serial,chardev=uart,iobase=0x3f8,irq=4"];
     if fields.remove("-device").as_deref()!=Some(expected.as_slice()){return Err("changed fresh clock devices/order".into());}
     let paths=[("-L","","/roms"),("-acpitable","file=","/spcr.bin"),("-qmp","unix:",",server=on,wait=off"),("-vnc","unix:","")];

@@ -426,6 +426,7 @@ fn run_inner(
     InputEvidence,
     TextEvidence,
 )> {
+    crate::require_smp_command(cmd)?;
     let desktop_media_diagnostic=google_diagnostic==Some(Diagnostic::DesktopMedia);
     let speedometer_diagnostic = google_diagnostic == Some(Diagnostic::Speedometer);
     let audio_diagnostic = google_diagnostic == Some(Diagnostic::Audio);

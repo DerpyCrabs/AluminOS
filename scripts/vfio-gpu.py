@@ -10,6 +10,7 @@ import socket
 import subprocess
 import time
 import hashlib
+import secrets
 import re
 import sys
 
@@ -257,6 +258,46 @@ def browser_arguments(args):
     return args
 
 
+class BrowserVolume:
+    """One owned disposable filesystem, retained across every cycle of a run."""
+    def __init__(self, root, esp, directory, profile=False):
+        self.profile=profile
+        self.nonce=secrets.token_hex(16) if profile else None
+        self.phase=None
+        self.tool = root/'toolchains/ext4/browser_volume.py'
+        self.bundle = esp/'browser-resources.tar'
+        self.digest = hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+        self.path = directory/'browser-root.raw'
+        run('python3', str(self.tool), str(self.bundle), self.digest, str(self.path))
+        owner=root.stat()
+        os.chown(self.path,owner.st_uid,owner.st_gid)
+        self.identity = self._identity()
+
+    def _identity(self):
+        import stat
+        info = self.path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size != 134217728:
+            raise RuntimeError('invalid owned browser root volume')
+        return info.st_dev, info.st_ino, info.st_size
+
+    def arguments(self):
+        if self._identity() != self.identity or ',' in str(self.path):
+            raise RuntimeError('browser root volume replaced or resized')
+        return ['-drive', f'if=none,id=rootfs,format=raw,cache=writeback,file={self.path}',
+                '-device', 'virtio-blk-pci,disable-legacy=on,disable-modern=off,drive=rootfs']
+
+    def verify(self, directory):
+        self.arguments()
+        arguments=['python3', str(self.tool), '--verify', str(self.bundle), self.digest, str(self.path)]
+        if self.profile:arguments+=['--profile','--nonce',self.nonce]
+        result = subprocess.run(arguments, capture_output=True)
+        (directory/'ext4-volume-check.log').write_bytes(result.stdout+result.stderr)
+        result.check_returncode()
+        with self.path.open('rb') as source: digest=hashlib.file_digest(source,'sha256').hexdigest()
+        (directory/'ext4-volume.json').write_text(json.dumps(dict(
+            path=str(self.path), identity=self.identity, verified=True, sha256=digest),indent=2))
+
+
 def gpu_composition_complete(line):
     return re.fullmatch(r'AluminOS: browser-native gpu-composition stamp=[1-9][0-9]* upload-bytes=[0-9]+ textures=[0-9]+ draws=[1-9][0-9]* cpu-compose=0',line) is not None
 
@@ -269,11 +310,22 @@ def validate_browser_gpu_stop(serial):
     related=[line for line in lines if 'gpu-stop-qualification' in line or 'gpu-compositor stopped' in line]
     if not related:return False
     stopped=[line for line in lines if re.fullmatch(r'AluminOS: browser-native gpu-compositor stopped buffers=[1-9][0-9]* bytes=[1-9][0-9]* pending=0',line)]
-    if len(related)!=4 or len(stopped)!=1 or any(lines.count(m)!=1 for m in (enabled,requested,completed)):
-        raise RuntimeError('Incomplete GPU compositor shutdown')
-    stop=lines.index(stopped[0])
-    if not lines.index(enabled)<lines.index(requested)<stop<lines.index(completed) or any(gpu_composition_complete(line) for line in lines[stop+1:]):
-        raise RuntimeError('GPU compositor shutdown order mismatch')
+    if any('system-shutdown' in line for line in lines):
+        from browser_profile import validate_shutdown
+        try: validate_shutdown(serial)
+        except ValueError as error: raise RuntimeError(str(error)) from error
+        if any('gpu-stop-qualification' in line for line in lines) or len(stopped)!=1:
+            raise RuntimeError('Ambiguous browser shutdown protocol')
+        requested='AluminOS: browser-native system-shutdown requested'
+        stop=lines.index(stopped[0])
+    else:
+        if len(related)!=4 or len(stopped)!=1 or any(lines.count(m)!=1 for m in (enabled,requested,completed)):
+            raise RuntimeError('Incomplete GPU compositor shutdown')
+        stop=lines.index(stopped[0])
+        if not lines.index(enabled)<lines.index(requested)<stop<lines.index(completed):
+            raise RuntimeError('GPU compositor shutdown order mismatch')
+    if any(gpu_composition_complete(line) for line in lines[stop+1:]):
+        raise RuntimeError('GPU work submitted after shutdown')
     skia='AluminOS: SKIA browser-backend started'
     released='AluminOS: SKIA released publications=0 allocator-live=0 context=destroyed'
     if skia in lines:
@@ -1200,7 +1252,7 @@ def hold_browser_observation(directory, proc, fixture, qmp, motion=None, prepare
         'physical_visual_verified':False},indent=2))
 
 
-def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, browser_scroll=False, browser_video=False, video_stability=None):
+def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None):
     import shutil
     directory.mkdir()
     shutil.copyfile('/usr/share/edk2/x64/OVMF_VARS.4m.fd', directory/'VARS.fd')
@@ -1220,7 +1272,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     network = browser or mesa
     if native_probe:
         (directory/'dma-host.json').write_text(json.dumps(dma_environment(), indent=2))
-        args[args.index('-smp') + 1] = '1'
+        args[args.index('-smp') + 1] = '4'
         args[args.index('-cpu') + 1] = 'host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce'
         # Native probes require the real isa-debug-exit process status.
         # -no-shutdown keeps recent QEMU alive after that shutdown request.
@@ -1240,6 +1292,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     fixture = None
     if network:
         args = browser_arguments(args)
+        args[args.index('-smp')+1] = '4'
         root = Path(__file__).resolve().parents[1]
         pins = dict(line.split('=',1) for line in (esp/'launch-contract').read_text().splitlines() if '=' in line)
         run('python3',str(root/'toolchains/qemu/slirp/rom-snapshot.py'),str(BROWSER_ROMS),str(directory/'roms'),str(directory/'roms.json'))
@@ -1253,6 +1306,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         fixture_path = directory/'https'
         fixture_script = Path(__file__).resolve().parents[1]/'xtask/https_fixture.py'
         run('python3', str(fixture_script), 'prepare', str(fixture_path))
+        if root_volume is not None and root_volume.profile:
+            (fixture_path/'https-nonce').write_text(root_volume.nonce)
+            (fixture_path/'ext4-profile-phase').write_text(root_volume.phase)
         # Keep private ephemeral keys private, while allowing the invoking
         # checkout owner to collect the run evidence after this root-only VM.
         owner = Path(__file__).resolve().parents[1].stat()
@@ -1267,6 +1323,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     if esp is not None:
         args += ['-drive', f'if=none,id=esp,format=raw,readonly=on,file=fat:ro:{esp}',
                  '-device', 'virtio-blk-pci,drive=esp']
+    if browser:
+        if root_volume is None: raise RuntimeError('browser requires its owned persistent root volume')
+        args += root_volume.arguments()
     (directory/'command.json').write_text(json.dumps(args, indent=2))
     qmp = None
     with (directory/'qemu.stderr.log').open('w') as err, (directory/'qmp.jsonl').open('w') as log:
@@ -1334,7 +1393,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             qmp.call('input-send-event',{'events':events[:2]})
                             qmp.call('input-send-event',{'events':events[2:3]})
                             qmp.call('input-send-event',{'events':events[3:]})
-                    if drag is None and injected_at is not None and trace.layouts.current is not None:
+                    from scanout_drag import ready as drag_ready
+                    if drag is None and injected_at is not None and drag_ready(trace.layouts.current):
                         try: validate_browser_network((directory/'serial.log').read_text())
                         except RuntimeError: pass
                         else:
@@ -1520,6 +1580,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         observation_prepare=lambda:prepare(qmp,trace,directory)
                     else:observation_prepare=lambda:prepare_observation_motion(qmp,trace,outputs,directory)
                     hold_browser_observation(directory,proc,fixture,qmp,prepare=observation_prepare)
+                if root_volume.profile:
+                    from browser_profile import run as profile_run
+                    profile_run(qmp,trace,directory,root_volume.nonce,root_volume.phase,drag.summary(),deadline)
                 qmp.call('quit')
                 proc.wait(timeout=10)
                 if proc.returncode != 0:
@@ -1574,8 +1637,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             if proc.returncode != 0:
                 raise RuntimeError(f'QEMU exit {proc.returncode}')
         except Exception:
-            if browser and qmp is not None and proc is not None and proc.poll() is None:
-                failure = {}
+            if browser and qmp is not None and proc is not None:
+                failure = {'qemu_exit_before_capture': proc.poll()}
                 for command, arguments in [('query-status', None), ('query-cpus-fast', None),
                                            ('human-monitor-command', {'command-line': 'info registers'})]:
                     try:
@@ -1583,6 +1646,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     except Exception as error:
                         failure[command] = {'error': str(error)}
                 capture_failure_stacks(qmp, failure)
+                if proc.poll() is None and all('error' in failure.get(command,{}) for command in ('query-status','query-cpus-fast','human-monitor-command')):
+                    try: proc.wait(timeout=1)
+                    except subprocess.TimeoutExpired: pass
+                failure['qemu_exit_after_capture'] = proc.poll()
                 (directory/'failure-state.json').write_text(json.dumps(failure, indent=2))
             raise
         finally:
@@ -1618,10 +1685,18 @@ def gpu_cycles_verified(outcomes,expected=2):
                                    and o.get('gpu_presentation_verified') is True for o in outcomes)
 
 
-def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, require_skia=False, browser_scroll=False, browser_video=False, video_stability=None):
+def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, require_skia=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None):
     outcome = {'success': False, 'kind': 'nvidia-mesa-runtime' if native_probe == 'mesa' else 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
-        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe, browser_scroll, browser_video, video_stability)
+        vm(directory, seconds, esp, native_probe, pinning, drag_seconds, browser_animation, browser_windows, browser_observe, browser_scroll, browser_video, video_stability, root_volume)
+        if native_probe == 'browser':
+            root_volume.verify(directory)
+            outcome['ext4_volume_verified'] = True
+            if root_volume.profile:
+                profile=json.loads((directory/'browser-profile.json').read_text())
+                outcome['ext4_profile_verified']=profile['phase']
+                outcome['ext4_shutdown_verified']=profile['lifecycle']['verified']
+                outcome['ext4_profile_pixels_verified']=profile['pixels']['verified']
         if require_skia:
             outcome['skia_vulkan_verified']=validate_skia_result((directory/'serial.log').read_text())
             outcome['gpu_video_sampling_verified']=validate_skia_video_result((directory/'serial.log').read_text())
@@ -1665,6 +1740,7 @@ def main():
     p.add_argument('--browser-observe', nargs='?', const='motion', choices=('motion','audio'), default=False, help='hold qualified browser for motion or HDMI/DP audio observation until explicitly released')
     p.add_argument('--observation-video', type=Path, help='temporary user media for audio observation only; never a qualification fixture')
     p.add_argument('--browser-windows', action='store_true', help='resize, open an overlapping browser and close it through native chrome')
+    p.add_argument('--browser-profile', action='store_true', help='write/read persistent ext4 profile across two orderly desktop shutdowns')
     p.add_argument('--browser-video', action='store_true', help='play real H264 and verify final GPU pixels; requires shutdown qualification image')
     p.add_argument('--video-stability', type=Path, help='authenticated 180-second fixture manifest; requires browser-video and one cycle')
     p.add_argument('--browser-scroll', action='store_true', help='wheel through viewport-relative bands and verify final GPU pixels; requires shutdown qualification image')
@@ -1682,6 +1758,7 @@ def main():
     opts = p.parse_args()
     try: cycles=browser_cycle_count(opts.browser,opts.browser_observe,opts.cycles)
     except ValueError as error:p.error(str(error))
+    if opts.browser_profile and (not opts.browser or cycles!=2 or opts.browser_observe or opts.browser_video or opts.browser_scroll or opts.browser_windows or opts.browser_animation):p.error('browser-profile requires exclusive browser mode and exactly two cycles')
     if opts.require_skia and not opts.native_mesa:p.error('require-skia requires native-mesa')
     if opts.browser_observe and not opts.browser:p.error('browser-observe requires browser mode')
     if opts.browser_windows and (not opts.browser or opts.browser_animation or opts.seconds<150):p.error('browser-windows requires browser mode, at least 150 seconds and no animation workload')
@@ -1752,9 +1829,11 @@ def main():
                 return
             require_reserved(state)
             def checks():
+                root_volume=BrowserVolume(root, opts.esp, out, profile=opts.browser_profile) if opts.browser else None
                 for i in range(cycles):
+                    if root_volume is not None and root_volume.profile:root_volume.phase='write' if i==0 else 'read'
                     directory = out/f'cycle-{i+1}'
-                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows, opts.browser_observe if i==0 else False, require_skia=opts.require_skia, browser_scroll=opts.browser_scroll, browser_video=opts.browser_video, video_stability=opts.video_stability)
+                    run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows, opts.browser_observe if i==0 else False, require_skia=opts.require_skia, browser_scroll=opts.browser_scroll, browser_video=opts.browser_video, video_stability=opts.video_stability, root_volume=root_volume)
                     result['cycles'] += 1
             checks()
             result['gpu_rendering_tested'] = gpu_cycles_verified([json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(cycles)],expected=cycles)

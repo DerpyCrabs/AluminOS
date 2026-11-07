@@ -26,6 +26,7 @@ pub struct Hooks {
     /// Terminal after Host poison: no Host calls (even logging/context checks),
     /// no scheduling and no unwinding. Masks intentionally remain held on fatal.
     pub fatal:fn()->!,
+    pub fatal_reason:fn(&'static str)->!,
 }
 struct Mask { host:&'static BootstrapHost, saved:Option<InterruptState> }
 impl Mask { fn new(host:&'static BootstrapHost)->Self { Self{host,saved:Some(host.disable_interrupts())} } }
@@ -77,14 +78,14 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread)->! {
     unsafe { aluminos_libc_thread_enter_v1(entry as *mut c_void,argument as *mut c_void,tcb as *mut c_void) }
 }
 struct Record {
-    id:ThreadId, home:usize, published:bool, tls:Owner<'static>, stack:Option<OwnedStack>, info:StackInfo,
+    id:ThreadId, home:usize, creation:crate::thread_affinity::Creation, published:bool, tls:Owner<'static>, stack:Option<OwnedStack>, info:StackInfo,
     prepared:Option<PreparedThread>, entry:Option<Entry>, handle:Option<JoinHandle>,
 }
 #[derive(Clone,Copy)]
-struct View { id:ThreadId, home:usize, tcb:usize, tp:usize, info:StackInfo, live:bool, prepared:bool, has_handle:bool }
-impl Record { fn view(&self)->View { View { id:self.id, home:self.home, tcb:self.tls.tcb_pointer(), tp:self.tls.thread_pointer(), info:self.info, live:self.published, prepared:self.prepared.is_some(), has_handle:self.handle.is_some() } } }
+struct View { id:ThreadId, home:usize, tcb:usize, tp:usize, info:StackInfo, live:bool, prepared:bool, has_handle:bool, creation:crate::thread_affinity::Creation }
+impl Record { fn view(&self)->View { View { id:self.id, home:self.home, tcb:self.tls.tcb_pointer(), tp:self.tls.thread_pointer(), info:self.info, live:self.published, prepared:self.prepared.is_some(), has_handle:self.handle.is_some(), creation:self.creation } } }
 #[derive(Clone,Copy)]
-struct Initial { id:ThreadId, stack:&'static OwnedMapping, tls:&'static Owner<'static> }
+struct Initial { id:ThreadId, creation:crate::thread_affinity::Creation, stack:&'static OwnedMapping, tls:&'static Owner<'static> }
 pub struct Backend {
     host:&'static BootstrapHost, frames:&'static Frames, scheduler:NativeSchedulerAccess,
     services:&'static Services, image:TlsMetadata, initialized:&'static [u8], descriptor:&'static TcbLayoutV1,
@@ -118,7 +119,7 @@ impl Backend {
         Ok(Self{host,frames,scheduler,services,image,initialized,descriptor,hooks,placement,next_worker:AtomicUsize::new(0),records:Records::memory_backed(),initial:spin::Mutex::new(None)})
     }
     fn scheduler(&self)->&'static NativeScheduler {
-        self.scheduler.current().unwrap_or_else(|_|(self.hooks.fatal)())
+        self.scheduler.current().unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/scheduler"))
     }
     fn spawn_remote(&self,tcb:usize,cookie:usize,homes:&'static aluminos_scheduler::home::Homes<crate::thread_runtime::ClockIrq<'static>>)->Result<i32>{
         let mut lease=self.records.edit(|v|v.tcb==tcb).ok_or_else(||
@@ -136,8 +137,8 @@ impl Backend {
         let package=aluminos_scheduler::TaskTransfer::new(prepared,Box::new(stack),Box::new(RetainedTls(r.tls.thread_pointer())),task);
         // SAFETY: this authentic prepared identity is not runnable yet. Complete
         // both registries and stable metadata before any home can consume it.
-        let assigned=unsafe{self.services.register_task(id,b"native-cxx-child",true)}.unwrap_or_else(|_|(self.hooks.fatal)());
-        unsafe{(self.hooks.register_tcb)(tcb as *mut c_void,assigned)}.unwrap_or_else(|_|(self.hooks.fatal)());
+        let assigned=unsafe{self.services.register_task(id,b"native-cxx-child",true)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn_remote/register-task"));
+        unsafe{(self.hooks.register_tcb)(tcb as *mut c_void,assigned)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn_remote/tcb"));
         r.published=true;
         let view=r.view();lease.update(view);drop(lease);
         match homes.submit(home,package){
@@ -145,9 +146,9 @@ impl Backend {
             Err((_,package))=>{
                 // SAFETY: rejection retained all owners and the child was never
                 // queued/runnable. Remove TCB first, then its prepared identity.
-                unsafe{(self.hooks.unregister_tcb)(tcb as *mut c_void)}.unwrap_or_else(|_|(self.hooks.fatal)());
-                unsafe{self.services.unregister_unstarted_task(id)}.unwrap_or_else(|_|(self.hooks.fatal)());
-                self.with_record(tcb,|r|{r.published=false;Ok(())}).unwrap_or_else(|_|(self.hooks.fatal)());
+                unsafe{(self.hooks.unregister_tcb)(tcb as *mut c_void)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn_remote/tcb"));
+                unsafe{self.services.unregister_unstarted_task(id)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn_remote"));
+                self.with_record(tcb,|r|{r.published=false;Ok(())}).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn_remote"));
                 drop(package);Err(Error::Exhausted)
             }
         }
@@ -155,22 +156,22 @@ impl Backend {
     /// Home dispatcher only, before run. Install handles before any queued child
     /// can execute; no queue or record lock spans spawn or stack disposal.
     pub fn drain_ready(&self)->Result<usize>{
-        self.check();admit_mapping(self.hooks.mapping_stack)?;
+        self.check("native-threads/drain_ready/context");admit_mapping(self.hooks.mapping_stack)?;
         let aluminos_scheduler::home::Access::Homes(homes)=self.scheduler else{return Ok(0)};
         let _mask=Mask::new(self.host);
         let scheduler=self.scheduler();let home=scheduler.target().cpu().unwrap_or(0);
         let mut count=0;
         while let Some(package)=homes.take().map_err(|_|Error::Denied)?{
             let id=package.id();
-            let mut lease=self.records.edit(|v|v.id==id).unwrap_or_else(||(self.hooks.fatal)());
+            let mut lease=self.records.edit(|v|v.id==id).unwrap_or_else(||(self.hooks.fatal_reason)("native-threads/drain_ready/record"));
             let r=lease.value();
-            if r.home!=home || !r.published || r.handle.is_some(){(self.hooks.fatal)();}
-            let handle=scheduler.spawn_transfer(package).unwrap_or_else(|_|(self.hooks.fatal)());
+            if r.home!=home || !r.published || r.handle.is_some(){(self.hooks.fatal_reason)("native-threads/drain_ready");}
+            let handle=scheduler.spawn_transfer(package).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/drain_ready/spawn"));
             r.handle=Some(handle);let view=r.view();lease.update(view);drop(lease);count+=1;
         }
         Ok(count)
     }
-    fn check(&self) {if !(self.hooks.is_current_context)(){(self.hooks.fatal)();}}
+    fn check(&self, site: &'static str) {if !(self.hooks.is_current_context)(){(self.hooks.fatal_reason)(site);}}
     fn tcb_diagnostic(&self,stage:&str,success:bool,detail:core::fmt::Arguments<'_>) {
         #[cfg(feature="test-browser-google")]
         {
@@ -193,10 +194,10 @@ impl Backend {
     /// stack and TLS; parent retains both through component quiescence. Call
     /// before execution; existing initial task/runtime registration stays parent-owned.
     pub unsafe fn register_initial(&self,id:ThreadId,stack:&'static OwnedMapping,tls:&'static Owner<'static>)->Result<()> {
-        self.check();let _mask=Mask::new(self.host);
+        self.check("native-threads/register_initial/context");let _mask=Mask::new(self.host);
         let mut initial=self.initial.lock();
         if initial.is_some(){return Err(Error::Busy);}
-        *initial=Some(Initial{id,stack,tls});Ok(())
+        *initial=Some(Initial{id,creation:Default::default(),stack,tls});Ok(())
     }
     // Keep the slot and copy-only lookup metadata while the owned record is
     // temporarily out of the mutex. No allocation/Host/scheduler call holds it.
@@ -229,7 +230,7 @@ impl Backend {
     /// drops the departed scheduler stack after upstream ThreadExit switched out.
     /// TLS remains quarantined even after scheduler handle retirement.
     pub fn reap(&self)->Result<usize> {
-        self.check();admit_mapping(self.hooks.mapping_stack)?;
+        self.check("native-threads/reap/context");admit_mapping(self.hooks.mapping_stack)?;
         let _mask=Mask::new(self.host);
         let mut count=0;
         for index in 0..self.records.len() {
@@ -243,8 +244,8 @@ impl Backend {
                 if let Some(handle)=r.handle.as_mut() {
                     if self.scheduler().try_join(handle).map_err(|_|Error::Invalid)?.is_some() {
                         unsafe {
-                            (self.hooks.unregister_tcb)(r.tls.tcb_pointer() as *mut c_void).unwrap_or_else(|_|(self.hooks.fatal)());
-                            self.services.unregister_joined_task(r.id).unwrap_or_else(|_|(self.hooks.fatal)());
+                            (self.hooks.unregister_tcb)(r.tls.tcb_pointer() as *mut c_void).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/reap/tcb"));
+                            self.services.unregister_joined_task(r.id).unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/reap/unregister-task"));
                         }
                         r.handle=None;r.published=false;count+=1;
                     }
@@ -258,6 +259,24 @@ impl Backend {
     /// child construction; a successful snapshot is not an SMP stop protocol.
     pub fn reap_quiescent_children(&self)->Result<()> {
         if !matches!(self.scheduler,aluminos_scheduler::home::Access::Local(_)){return Err(Error::Unsupported);}
+        // SAFETY: the local supervisor excludes new child construction.
+        unsafe { self.reap_stopped_children() }
+    }
+    pub fn visit_pending_children(&self, mut visit:impl FnMut(ThreadId,usize,bool,bool,bool,StackInfo)) {
+        let count={let _mask=Mask::new(self.host);self.records.len()};
+        for index in 0..count {
+            let view={let _mask=Mask::new(self.host);self.records.view(index)};
+            if let Some(v)=view.filter(|v|v.live||v.prepared||v.has_handle) {
+                visit(v.id,v.home,v.live,v.prepared,v.has_handle,v.info);
+            }
+        }
+    }
+    /// Verify joined application children on every home after producers stop.
+    /// # Safety
+    /// The caller has closed application services and excluded new child
+    /// creation. No finalizer may run concurrently with this check. This is
+    /// a validation of completed joins, never a request to stop live tasks.
+    pub unsafe fn reap_stopped_children(&self)->Result<()> {
         self.reap()?;
         let _mask=Mask::new(self.host);
         if self.records.all_unleased(|r|!r.live && !r.prepared && !r.has_handle){Ok(())}
@@ -269,7 +288,7 @@ impl Backend {
     /// failed construction TCBs. Initial TLS remains parent-owned. Never call
     /// while a Runtime or foreign caller can enter these exports again.
     pub unsafe fn reclaim_quiescent(&self)->Result<()> {
-        self.check();admit_mapping(self.hooks.mapping_stack)?;
+        self.check("native-threads/reclaim_quiescent/context");admit_mapping(self.hooks.mapping_stack)?;
         let _mask=Mask::new(self.host);
         if self.records.views().iter().flatten().any(|r|r.live){return Err(Error::Busy);}
         for index in 0..self.records.len() {
@@ -282,10 +301,28 @@ impl Backend {
 // SAFETY: all owners are authentic; masking excludes allocator reentry; no
 // scheduler dispatch occurs during any registry borrow. Publication is deferred.
 unsafe impl NativeServices for Backend {
+    fn current_home(&self)->Result<usize>{
+        self.current_stack()?;
+        Ok(self.scheduler().target().cpu().unwrap_or(0))
+    }
+    fn exchange_creation_home(&self,home:Option<usize>)->Result<Option<usize>> {
+        self.current_stack()?;
+        let _mask=Mask::new(self.host);
+        let cpus=match self.scheduler {aluminos_scheduler::home::Access::Local(_)=>1,aluminos_scheduler::home::Access::Homes(homes)=>{
+            if let Some(home)=home{homes.target(home).map_err(|_|Error::Denied)?;}
+            homes.cpu_count()
+        }};
+        let id=self.scheduler().current_id();
+        if let Some(record)=self.records.find(|v|v.id==id && v.live){
+            self.with_record(record.tcb,|r|r.creation.exchange(home,cpus).map_err(|_|Error::Invalid))
+        }else{
+            self.initial.lock().as_mut().filter(|r|r.id==id).ok_or(Error::Denied)?.creation.exchange(home,cpus).map_err(|_|Error::Invalid)
+        }
+    }
     fn is_current_context(&self)->bool {(self.hooks.is_current_context)()}
-    fn fatal(&self)->! {(self.hooks.fatal)()}
+    fn fatal(&self)->! {(self.hooks.fatal_reason)("native-threads/fatal")}
     fn allocate_tcb(&self)->Result<usize> {
-        self.check();admit_mapping(self.hooks.mapping_stack).map_err(|error|{
+        self.check("native-threads/allocate_tcb/context");admit_mapping(self.hooks.mapping_stack).map_err(|error|{
             self.tcb_diagnostic("admission",false,format_args!("error={error:?}"));error
         })?;
         // A component can create and join many workers before returning to its
@@ -300,7 +337,10 @@ unsafe impl NativeServices for Backend {
         let target=match self.scheduler {
             aluminos_scheduler::home::Access::Local(s)=>s.target(),
             aluminos_scheduler::home::Access::Homes(homes)=>{
-                let home=self.placement.worker(self.next_worker.fetch_add(1,Ordering::Relaxed));
+                let id=self.scheduler().current_id();
+                let creation=if let Some(record)=self.records.find(|v|v.id==id && v.live){record.creation}
+                    else{self.initial.lock().as_ref().filter(|r|r.id==id).ok_or(Error::Denied)?.creation};
+                let home=creation.home().unwrap_or_else(||self.placement.worker(self.next_worker.fetch_add(1,Ordering::Relaxed)));
                 homes.target(home).map_err(|_|Error::Busy)?
             }
         };
@@ -323,7 +363,7 @@ unsafe impl NativeServices for Backend {
             self.tcb_diagnostic("tls",false,format_args!("error={error:?}"));Error::Exhausted
         })?;
         let pointer=tls.tcb_pointer();
-        let record=Record{id,home,published:false,tls,stack:Some(stack),info,prepared:Some(prepared),entry:None,handle:None};
+        let record=Record{id,home,creation:Default::default(),published:false,tls,stack:Some(stack),info,prepared:Some(prepared),entry:None,handle:None};
         let view=record.view();
         reservation.set(record,view);
         drop(reservation);
@@ -331,7 +371,7 @@ unsafe impl NativeServices for Backend {
         Ok(pointer)
     }
     fn prepare_stack(&self,tcb:usize,entry:usize,argument:usize,request:StackRequest)->Result<PreparedStack> {
-        self.check();admit_mapping(self.hooks.mapping_stack)?;
+        self.check("native-threads/prepare_stack/context");admit_mapping(self.hooks.mapping_stack)?;
         let _mask=Mask::new(self.host);
         // Trait callers also cannot bypass ABI policy by constructing the report.
         if entry==0 || StackRequest::new(0,request.bytes,request.guard)? != request {return Err(Error::Invalid);}
@@ -350,7 +390,7 @@ unsafe impl NativeServices for Backend {
         })
     }
     fn spawn(&self,tcb:usize,cookie:usize)->Result<i32> {
-        self.check();admit_mapping(self.hooks.mapping_stack)?;
+        self.check("native-threads/spawn/context");admit_mapping(self.hooks.mapping_stack)?;
         let _mask=Mask::new(self.host);
         if let aluminos_scheduler::home::Access::Homes(homes)=self.scheduler{return self.spawn_remote(tcb,cookie,homes);}
         self.with_record(tcb,|r|{
@@ -362,13 +402,13 @@ unsafe impl NativeServices for Backend {
         let handle=self.scheduler().spawn_prepared(prepared,Box::new(stack),Box::new(RetainedTls(r.tls.thread_pointer())),task).map_err(|_|Error::Exhausted)?;
         // Once published, failure is fail-stop; never unregister a ready task or
         // free a TCB still held by scheduler contexts. No task can run here.
-        let assigned=unsafe{self.services.register_task(handle.id(),b"native-cxx-child",true)}.unwrap_or_else(|_|(self.hooks.fatal)());
-        unsafe{(self.hooks.register_tcb)(tcb as *mut c_void,assigned)}.unwrap_or_else(|_|(self.hooks.fatal)());
+        let assigned=unsafe{self.services.register_task(handle.id(),b"native-cxx-child",true)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn/register-task"));
+        unsafe{(self.hooks.register_tcb)(tcb as *mut c_void,assigned)}.unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/spawn/tcb"));
         r.handle=Some(handle);r.published=true;Ok(r.id.get() as i32)
         })
     }
     fn validate_current_tcb(&self,tcb:usize)->Result<()> {
-        self.check();let _mask=Mask::new(self.host);
+        self.check("native-threads/validate_current_tcb/context");let _mask=Mask::new(self.host);
         if tcb==0 {return Err(Error::Denied);}
         let tp=unsafe{context::thread_pointer()};
         let id=self.scheduler().current_id();
@@ -377,7 +417,7 @@ unsafe impl NativeServices for Backend {
         if initial.as_ref().is_some_and(|r|r.id==id && r.tls.tcb_pointer()==tcb && r.tls.thread_pointer()==tp){Ok(())}else{Err(Error::Denied)}
     }
     fn current_stack(&self)->Result<StackInfo> {
-        self.check();let _mask=Mask::new(self.host);
+        self.check("native-threads/current_stack/context");let _mask=Mask::new(self.host);
         let tp=unsafe{context::thread_pointer()};
         let id=self.scheduler().current_id();
         if let Some(r)=self.records.find(|r|r.id==id && r.live && r.tp==tp){return Ok(r.info);}
@@ -386,9 +426,9 @@ unsafe impl NativeServices for Backend {
         Ok(StackInfo{base:r.stack.address() as usize,size:r.stack.bytes() as usize})
     }
     fn terminate_component(&self,status:i32)->! {
-        self.check();
+        self.check("native-threads/terminate_component/context");
         // Leave no registry borrow/mask on the stack abandoned by parent exit.
-        self.current_stack().unwrap_or_else(|_|(self.hooks.fatal)());
+        self.current_stack().unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/terminate_component"));
         (self.hooks.terminate_component)(status)
     }
 }

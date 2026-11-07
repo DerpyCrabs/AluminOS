@@ -9,8 +9,8 @@ def validate(args, target):
         return args[args.index(name)+1]
     if target not in ('aarch64', 'x86_64') or target not in Path(args[0]).name:
         raise ValueError('shell replay target differs from frozen QEMU')
-    if option('-m') != '8192M' or option('-smp') != '1':
-        raise ValueError('shell replay requires the admitted 8GiB single CPU profile')
+    if option('-m') != '8192M' or option('-smp') != '4':
+        raise ValueError('shell replay requires the admitted 8GiB four CPU profile')
     if option('-accel') != ('kvm' if target == 'aarch64' else 'tcg'):
         raise ValueError('shell replay accelerator differs from runner contract')
     if target == 'x86_64' and option('-machine') != 'pc-q35-8.2,acpi=on':

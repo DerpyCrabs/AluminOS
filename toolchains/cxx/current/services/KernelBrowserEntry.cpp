@@ -1,3 +1,4 @@
+#include <LibGC/BlockAllocator.h>
 // SPDX-License-Identifier: MIT
 // Current upstream frontend hosted by BrowserOwner. Desktop presentation uses
 // the dedicated GPU owner; CPU integration exercises the same service boundary.
@@ -19,6 +20,8 @@
 extern "C" u64 aluminos_shell_frame_v1_capture(u64,u32,u32);
 extern "C" void aluminos_shell_frame_v1_release(u64);
 extern "C" u64 aluminos_ux_trace_v1_revision();
+extern "C" int aluminos_thread_v1_current_home(size_t*);
+extern "C" int aluminos_thread_v1_creation_home(size_t,size_t*);
 extern "C" u32 aluminos_shell_fullscreen_v1(u64,u32);
 extern "C" u32 aluminos_shell_fullscreen_state_v1(u64);
 #endif
@@ -249,8 +252,21 @@ ErrorOr<void> start_desktop_services(Gfx::SystemFontProvider& fonts)
     ScopeGuard destroy_attributes = [&] { VERIFY(pthread_attr_destroy(&attributes) == 0); };
     status = pthread_attr_setstacksize(&attributes,8*MiB);
     if (status) return Error::from_errno(status);
-    status = pthread_create(&root->gpu_thread,&attributes,compositor_main,nullptr);
-    if (status) return Error::from_errno(status);
+    {
+        // Device service inherits its admitted owner's home; general browser
+        // workers retain the default distribution across independent CPUs.
+        size_t home, previous;
+        status = aluminos_thread_v1_current_home(&home);
+        if (status) return Error::from_errno(status);
+        status = aluminos_thread_v1_creation_home(home,&previous);
+        if (status) return Error::from_errno(status);
+        ScopeGuard restore_creation = [&] {
+            size_t discarded;
+            VERIFY(aluminos_thread_v1_creation_home(previous,&discarded) == 0);
+        };
+        status = pthread_create(&root->gpu_thread,&attributes,compositor_main,nullptr);
+        if (status) return Error::from_errno(status);
+    }
     root->gpu_started = true;
     if (!wait_for([] { return kernel_gpu_renderer_owner() || root->gpu_finished.load(); }, AK::Duration::from_seconds(30)))
         return Error::from_errno(ETIMEDOUT);
@@ -555,7 +571,11 @@ extern "C" uint32_t aluminos_browser_entry_v1_close()
     if (result.is_error()) return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
     if (stop_desktop_services().is_error()) return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
 #endif
-    return result.is_error() || result.value()!=0 ? ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR : 0;
+    if (result.is_error() || result.value()!=0) return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
+    // All WebContent heaps and their producers are retired. The shared GC
+    // decommit worker belongs to this browser lifetime, not to any one page.
+    GC::BlockAllocator::shutdown_background_worker();
+    return 0;
 }
 extern "C" u32 aluminos_shell_v1_key(u64 id,u32 down,u32 key,u32 modifiers,u32 scalar,u32 repeat)
 {

@@ -47,7 +47,7 @@ def main():
  files=json.loads(listing).get('files',[])
  if not isinstance(files,list) or len(files)<3 or not isinstance(files[2],dict) or files[2].get('path')!='arm-colors.png':raise ValueError('known first image row fixture required')
  if args[0].startswith('LD_LIBRARY_PATH='):env['LD_LIBRARY_PATH']=args.pop(0).split('=',1)[1]
- assert args[args.index('-accel')+1]=='kvm' and args[args.index('-m')+1]=='8192M' and args[args.index('-smp')+1]=='1'
+ assert args[args.index('-accel')+1]=='kvm' and args[args.index('-m')+1]=='8192M' and args[args.index('-smp')+1]=='4'
  assert 'aarch64' in args[0]
  expected=(boot/'qemu-binary.sha256').read_text().split()[0]
  if sha(Path(args[0]))!=expected:raise ValueError('frozen QEMU binary changed')

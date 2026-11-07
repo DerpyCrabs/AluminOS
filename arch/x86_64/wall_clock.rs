@@ -90,6 +90,29 @@ impl<L:Ram,P:Platform> Source<L,P> {
     }
 }
 
+/// Bounded per-CPU sources. The caller supplies its authenticated CPU index;
+/// each retained Source independently rejects execution on a different CPU.
+/// Busy rejection also prevents recursive initialization from aliasing storage.
+pub struct Sources<L:Ram,P:Platform,const N:usize> {
+    slots:[UnsafeCell<Option<Source<L,P>>>;N],
+    busy:[AtomicBool;N],
+}
+impl<L:Ram,P:Platform,const N:usize> Sources<L,P,N> {
+    pub fn new()->Self {
+        Self{slots:core::array::from_fn(|_|UnsafeCell::new(None)),busy:core::array::from_fn(|_|AtomicBool::new(false))}
+    }
+    pub fn sample(&self,cpu:usize,initialize:impl FnOnce()->Result<Source<L,P>,Error>)->Result<Sample,Error>{
+        let busy=self.busy.get(cpu).ok_or(Error::WrongCpu)?;
+        if busy.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_err(){return Err(Error::Busy)}
+        let _busy=Busy(busy);
+        // SAFETY: this slot's guard excludes every other access, including
+        // initialization and reentry. Neither source nor RAM reference escapes.
+        let slot=unsafe{&mut *self.slots[cpu].get()};
+        if slot.is_none(){*slot=Some(initialize()?);}
+        slot.as_ref().unwrap().sample()
+    }
+}
+
 /// Fresh UTC validation owns the *paired* TSC origin, not the caller's epoch.
 pub struct Anchor {unix_ns:u64,paired_ns:u64}
 impl Anchor {

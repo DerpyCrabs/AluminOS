@@ -73,7 +73,7 @@ def replay(directory, policy):
     if words[:1] != ['cd'] or words[2] != '&&':
         raise ValueError('unrecognized owned launch')
     args = words[3:]
-    for flag, value in [('-accel', 'kvm'), ('-cpu', 'host'), ('-m', '512M'), ('-smp', '1')]:
+    for flag, value in [('-accel', 'kvm'), ('-cpu', 'host'), ('-m', '512M'), ('-smp', '4')]:
         if args[args.index(flag)+1] != value:
             raise ValueError('unmatched native probe hardware')
     frozen = directory.parent/'source'

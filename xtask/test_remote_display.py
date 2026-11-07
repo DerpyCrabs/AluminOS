@@ -128,7 +128,7 @@ else:
             result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case','browser-speedometer-smp','--pinning','5,6,7,8:9'],env=env,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertEqual(forwarded(), ['run','aarch64','120','browser-speedometer-smp','','5,6,7,8:9','0'])
-            for case in ['smp-topology','smp-runtime','smp-browser-shared','browser-speedometer-smp-single']:
+            for case in ['smp-topology','smp-runtime']:
                 result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case',case],env=env,capture_output=True)
                 self.assertEqual(result.returncode,0,result.stderr)
                 self.assertEqual(forwarded(), ['run','aarch64','120',case,'','','0'])

@@ -62,3 +62,30 @@ unsafe impl std::alloc::GlobalAlloc for CountAlloc{
 #[global_allocator]static ALLOCATOR:CountAlloc=CountAlloc;
 #[test]fn reads_do_not_allocate(){let(source,state,_)=fixture();ALLOC.with(|c|c.set((true,0)));let first=source.sample();state.status.set(-95);let failed=source.sample();let n=ALLOC.with(|c|{let n=c.get().1;c.set((false,n));n});assert!(first.is_ok());assert_eq!(failed,Err(Error::Hypercall(-95)));assert_eq!(n,0);}
 #[test]fn cadence_captures_first_actual_boundary_even_between_minutes(){let c=Cadence::new();assert_eq!(c.due(0),1);assert_eq!(c.due(420_000_000_000),4);assert_eq!(c.due(449_999_999_999),0);assert_eq!(c.due(450_000_000_000),2);assert_eq!(c.due(477_000_000_000),0);assert_eq!(c.due(480_000_000_000),4);let late=Cadence::new();assert_eq!(late.due(477_000_000_000),7);assert_eq!(late.due(477_000_000_001),0);}
+
+#[test]fn per_cpu_pairing_pages_are_retained_and_reject_wrong_home(){
+ let sources=Sources::<Lease,Machine,2>::new();
+ let (first,a,adrops)=fixture();let(second,b,bdrops)=fixture();
+ b.cpu.set(8);
+ // Reconstruct on CPU8: the source's captured home is never rewritten.
+ let Source{ram,platform,..}=second;
+ let second=Source::new(ram.into_inner(),platform).unwrap();
+ assert!(sources.sample(0,||Ok(first)).is_ok());
+ assert!(sources.sample(1,||Ok(second)).is_ok());
+ assert_eq!((adrops.get(),bdrops.get()),(0,0));
+ a.ticks.set(100);b.ticks.set(100);
+ assert!(sources.sample(0,||panic!("source must be reused")).is_ok());
+ assert!(sources.sample(1,||panic!("source must be reused")).is_ok());
+ a.cpu.set(8);assert_eq!(sources.sample(0,||panic!()),Err(Error::WrongCpu));
+ assert_eq!(sources.sample(2,||panic!()),Err(Error::WrongCpu));
+ drop(sources);assert_eq!((adrops.get(),bdrops.get()),(1,1));
+}
+#[test]fn per_cpu_initialization_failure_and_recursion_do_not_publish_a_source(){
+ let sources=Sources::<Lease,Machine,1>::new();
+ assert_eq!(sources.sample(0,||{
+   assert_eq!(sources.sample(0,||panic!()),Err(Error::Busy));
+   Err(Error::Unsupported)
+ }),Err(Error::Unsupported));
+ let (source,_,drops)=fixture();assert!(sources.sample(0,||Ok(source)).is_ok());
+ drop(sources);assert_eq!(drops.get(),1);
+}

@@ -185,19 +185,25 @@ class AssignmentTests(unittest.TestCase):
     def test_cycle_forwards_requested_interaction_duration(self):
         parent=Path(__file__).resolve().parents[1]/'target/vfio-duration-tests';parent.mkdir(parents=True,exist_ok=True)
         out=Path(tempfile.mkdtemp(dir=parent))
+        volume=Mock(profile=False)
         with patch.object(v,'vm') as vm,patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'):
-            v.run_cycle(out,300,None,'browser','0:1',240)
-            vm.assert_called_once_with(out,300,None,'browser','0:1',240,False,False,False,False,False,None)
+            v.run_cycle(out,300,None,'browser','0:1',240,root_volume=volume)
+            vm.assert_called_once_with(out,300,None,'browser','0:1',240,False,False,False,False,False,None,volume)
             vm.reset_mock()
-            v.run_cycle(out,120,None,'browser',None,5,browser_scroll=True)
-            vm.assert_called_once_with(out,120,None,'browser',None,5,False,False,False,True,False,None)
+            v.run_cycle(out,120,None,'browser',None,5,browser_scroll=True,root_volume=volume)
+            vm.assert_called_once_with(out,120,None,'browser',None,5,False,False,False,True,False,None,volume)
             vm.reset_mock()
-            v.run_cycle(out,90,None,'browser',None,1,browser_video=True)
-            vm.assert_called_once_with(out,90,None,'browser',None,1,False,False,False,False,True,None)
+            v.run_cycle(out,90,None,'browser',None,1,browser_video=True,root_volume=volume)
+            vm.assert_called_once_with(out,90,None,'browser',None,1,False,False,False,False,True,None,volume)
             vm.reset_mock()
             fixture=out/'manifest.json'
-            v.run_cycle(out,260,None,'browser',None,1,browser_video=True,video_stability=fixture)
-            vm.assert_called_once_with(out,260,None,'browser',None,1,False,False,False,False,True,fixture)
+            v.run_cycle(out,260,None,'browser',None,1,browser_video=True,video_stability=fixture,root_volume=volume)
+            vm.assert_called_once_with(out,260,None,'browser',None,1,False,False,False,False,True,fixture,volume)
+            self.assertEqual(volume.verify.call_count,4)
+            volume.verify.side_effect=RuntimeError('damaged volume')
+            with self.assertRaisesRegex(RuntimeError,'damaged volume'):
+                v.run_cycle(out,90,None,'browser',None,1,root_volume=volume)
+            self.assertFalse(json.loads((out/'outcome.json').read_text())['success'])
 
     def test_skia_gate_controls_cycle_outcome(self):
         parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests';parent.mkdir(parents=True,exist_ok=True)
@@ -413,6 +419,17 @@ class AssignmentTests(unittest.TestCase):
                     good+'\nAluminOS: browser-native gpu-composition stamp=1234 upload-bytes=0 textures=3 draws=7 cpu-compose=0']:
             with self.assertRaises(RuntimeError):v.validate_browser_gpu_stop(bad)
 
+    def test_normal_shutdown_requires_clean_filesystem_and_retired_gpu(self):
+        rows=['AluminOS: browser-native system-shutdown requested',
+              'AluminOS: browser-native gpu-compositor stopped buffers=4 bytes=4096 pending=0',
+              'AluminOS: browser-native ext4-shutdown completed handles=0 requests=0 dirty=0 device-writes=30 flushes=12',
+              'AluminOS: browser-native system-shutdown completed']
+        self.assertTrue(v.validate_browser_gpu_stop('\n'.join(rows)))
+        for bad in [rows[:-1],rows[:2]+rows[3:],rows[::-1],
+                    [row.replace('dirty=0','dirty=1') for row in rows],
+                    rows+['AluminOS: browser-native gpu-stop-qualification enabled']]:
+            with self.subTest(serial=bad),self.assertRaises(RuntimeError):v.validate_browser_gpu_stop('\n'.join(bad))
+
     def test_skia_release_precedes_native_device_shutdown(self):
         start='AluminOS: SKIA browser-backend started'
         release='AluminOS: SKIA released publications=0 allocator-live=0 context=destroyed'
@@ -427,6 +444,29 @@ class AssignmentTests(unittest.TestCase):
                     '\n'.join([markers[0],start,release,markers[2],*markers[4:]]),
                     '\n'.join([*markers[:3],markers[4],release,markers[5]])]:
             with self.subTest(serial=bad),self.assertRaises(RuntimeError):v.validate_browser_gpu_stop(bad)
+
+    def test_browser_volume_reuses_one_owned_disk_and_rejects_substitution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);esp=root/'esp';esp.mkdir()
+            (esp/'browser-resources.tar').write_bytes(b'resources')
+            def create(*args):
+                with Path(args[-1]).open('xb') as file:file.truncate(134217728)
+            with patch.object(v,'run',side_effect=create) as launch:
+                volume=v.BrowserVolume(root,esp,root)
+            self.assertEqual(launch.call_count,1)
+            first=volume.arguments()
+            self.assertEqual(volume.arguments(),first)
+            self.assertIn('cache=writeback',first[1])
+            self.assertEqual(first[3],'virtio-blk-pci,disable-legacy=on,disable-modern=off,drive=rootfs')
+            with volume.path.open('r+b') as image:image.truncate(4096)
+            with self.assertRaises(RuntimeError):volume.arguments()
+            with volume.path.open('r+b') as image:image.truncate(134217728)
+            replacement=root/'replacement.raw'
+            with replacement.open('xb') as image:image.truncate(134217728)
+            replacement.replace(volume.path)
+            with self.assertRaises(RuntimeError):volume.arguments()
+            volume.path.unlink();volume.path.symlink_to(esp/'browser-resources.tar')
+            with self.assertRaises(RuntimeError):volume.arguments()
 
     def test_browser_launch_adds_only_root_network_and_input(self):
         base=['/usr/bin/qemu-system-x86_64','-m','1024','-nic','none','-drive',

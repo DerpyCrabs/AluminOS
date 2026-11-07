@@ -101,7 +101,25 @@ pub struct Completion {
     pub status: ExitStatus,
     pub timed_out: bool,
 }
+/// Every AluminOS QEMU launch must expose multiple CPUs. Old diagnostic
+/// profiles cannot silently become acceptance paths for single-CPU code.
+pub fn require_smp_launch(args: &[String]) -> Result<(), &'static str> {
+    let mut counts=args.windows(2).filter(|pair|pair[0]=="-smp");
+    let value=counts.next().ok_or("QEMU requires explicit SMP topology")?;
+    if counts.next().is_some() || value[1].parse::<usize>().ok().is_none_or(|n|n<2) {
+        return Err("single-CPU QEMU launch removed; use a qualified SMP profile");
+    }
+    Ok(())
+}
+pub fn require_smp_command(cmd: &Command) -> io::Result<()> {
+    if cmd.get_program().to_string_lossy().contains("qemu-system-") {
+        let args=cmd.get_args().map(|s|s.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        require_smp_launch(&args).map_err(|e|io::Error::new(io::ErrorKind::InvalidInput,e))?;
+    }
+    Ok(())
+}
 pub fn run_bounded(cmd: &mut Command, timeout: Duration) -> io::Result<Completion> {
+    require_smp_command(cmd)?;
     let mut child = cmd.spawn()?;
     let started = std::time::Instant::now();
     loop {
@@ -162,7 +180,7 @@ pub fn qemu_args(arch: Arch, fat: &Path, code: &Path, vars: &Path) -> Vec<String
             "-m",
             "512M",
             "-smp",
-            "1",
+            "4",
             "-display",
             "none",
             "-serial",
@@ -409,7 +427,7 @@ pub fn qemu_args_for_case(
             args[cpu+1]=launch::X86_SMP_CPU.into();
         }
         let cpus = args.iter().position(|a| a == "-smp").unwrap();
-        args[cpus + 1] = if arch==Arch::X86_64 {"4".into()} else if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) {launch::topology_cpus().expect("validated topology profile").to_string()} else if case.is_shared_smp() {"1".into()} else {"4".into()};
+        args[cpus + 1] = if arch==Arch::X86_64 {"4".into()} else if matches!(case, ImageCase::SmpTopology | ImageCase::SmpRuntime | ImageCase::SmpDeadlines) {launch::topology_cpus().expect("validated topology profile").to_string()} else {"4".into()};
     }
     // Public browsing needs the same 8GiB budget as the ARM diagnostic workloads.
     // Keep small non-browser runtime gates on their original launch contracts.

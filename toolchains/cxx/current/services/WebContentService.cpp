@@ -6,6 +6,7 @@
 #include <LibJS/Runtime/VM.h>
 #include <LibMediaClient/Client.h>
 #include <LibRequests/RequestClient.h>
+#include <LibThreading/ThreadPool.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
 #include <LibWeb/HTML/Window.h>
@@ -89,6 +90,9 @@ public:
         // Page finalizers may still refer to PageHost and its compositor host.
         // Keep the connection and plugins alive until the heap is fully retired.
         Web::Fetch::Fetching::clear_http_memory_cache();
+        // Parsing/font jobs can own callbacks rooted in this VM. Join them
+        // before shutdown_main_thread_vm discards deferred events and GC roots.
+        Threading::ThreadPool::shutdown_current();
         Web::Bindings::shutdown_main_thread_vm();
         m_connection = nullptr;
         m_image_plugin = nullptr;

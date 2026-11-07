@@ -10,7 +10,7 @@ helper=importlib.util.module_from_spec(spec);spec.loader.exec_module(helper)
 
 def argv(target):
     return [f'/frozen/qemu-system-{target}','-machine','pc-q35-8.2,acpi=on' if target=='x86_64' else 'virt',
-            '-accel','tcg' if target=='x86_64' else 'kvm','-m','8192M','-smp','1',
+            '-accel','tcg' if target=='x86_64' else 'kvm','-m','8192M','-smp','4',
             '-device','virtio-gpu-pci,id=gpu','-device','virtio-keyboard-pci','-device','virtio-tablet-pci']
 
 

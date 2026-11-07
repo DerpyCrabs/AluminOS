@@ -66,6 +66,10 @@ impl Drop for HostAdmissionGuard<'_> {
     fn drop(&mut self) { self.0.busy.store(false, Ordering::Release); }
 }
 
+/// Mutable bootstrap device state has one CPU owner. Shared services use their
+/// independent capabilities and must never enter this state transaction.
+pub(crate) fn bootstrap_state_allowed(cpu: Option<usize>) -> bool { cpu == Some(0) }
+
 pub(crate) fn foreground_state_allowed(poisoned: bool, irq_depth: usize, work_depth: usize) -> bool {
     !poisoned && irq_depth == 0 && work_depth == 0
 }
@@ -1250,7 +1254,10 @@ mod native {
         pub fn allocation_failure(&self) -> Option<AllocationFailure> {
             self.heap.failure()
         }
+        #[track_caller]
         fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+            assert!(bootstrap_state_allowed(crate::arch::runtime::current_cpu_index()),
+                "bootstrap Host state requires its owning CPU");
             let admission = self.admission.enter()
                 .expect("reentrant/concurrent bootstrap Host state");
             struct Transaction<'a> {

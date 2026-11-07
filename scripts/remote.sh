@@ -50,7 +50,7 @@ for name in ALUMINOS_X86_CXX_ENTRY_ROOT ALUMINOS_X86_CXX_BRIDGE_OBJECT ALUMINOS_
 done
 if [[ "$action" == build || "$action" == run || "$action" == test || "$action" == demo ]]; then
     case "$image_case" in
-        browser*|mapping-benchmark|memory-compare|owner-ledger|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared)
+        browser*|mapping-benchmark|memory-compare|owner-ledger|smp-foreign|smp-http-stress|smp-browser-owner)
             if [[ "$action:$image_case" != run:browser-nvidia && -z ${ALUMINOS_CURRENT_ENGINE:-} ]]; then
                 echo 'Browser build requires ALUMINOS_CURRENT_ENGINE=manifest@sha256; the January engine is removed' >&2; exit 2
             fi ;;
@@ -59,7 +59,7 @@ fi
 case "${ALUMINOS_MESA_BUILD:-0}" in 0|1) ;; *) echo 'ALUMINOS_MESA_BUILD must be 0 or 1' >&2; exit 2 ;; esac
 if [[ -n "$runner_override" ]]; then
     if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$action" == git-build || "$action" == engine-build ) ]]; then :
+    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$action" == git-build || "$action" == engine-build || "$action" == build ) ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == mind ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$image_case" == smp-runtime && "$action" == run ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$image_case" == cxx || "$image_case" == cxx-ext4 || "$image_case" == profile-ext4 || "$image_case" == git-ext4 ) && "$action" == run ]]; then :
@@ -67,7 +67,7 @@ if [[ -n "$runner_override" ]]; then
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
-case "$image_case" in ""|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|cxx-ext4|profile-ext4|browser-ext4|git-ext4|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|ext4-namespace|ext4-read|ext4-replay|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+case "$image_case" in ""|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|cxx-ext4|profile-ext4|browser-ext4|git-ext4|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp|browser-speedometer-smp|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|ext4-namespace|ext4-read|ext4-replay|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
 if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) && ( "$target" != x86_64 || ( "$action" != build && "$action" != run && "$action" != host-test && !( "$action" == engine-build && "$image_case" == browser-nvidia ) ) ) ]]; then
     echo 'nvidia requires explicit x86_64 build, run or host-test' >&2; exit 2
 fi
@@ -114,7 +114,7 @@ fi
 if [[ ( "$image_case" == browser-google || "$image_case" == browser-speedometer || "$image_case" == mapping-benchmark || "$image_case" == memory-compare || "$image_case" == owner-ledger ) && "$target" != aarch64 && !( "$image_case" == browser-google && "$target" == x86_64 && -n ${ALUMINOS_CURRENT_ENGINE:-} ) ]]; then
     echo "$image_case requires explicit --target aarch64" >&2; exit 2
 fi
-if [[ ( "$image_case" == smp || "$image_case" == smp-topology || "$image_case" == smp-runtime || "$image_case" == smp-deadlines || "$image_case" == smp-memory || "$image_case" == smp-scheduler || "$image_case" == smp-personality || "$image_case" == smp-host || "$image_case" == smp-foreign || "$image_case" == smp-http-stress || "$image_case" == smp-browser-owner || "$image_case" == smp-browser-shared || "$image_case" == browser-google-smp-single || "$image_case" == browser-google-smp || "$image_case" == browser-speedometer-smp || "$image_case" == browser-speedometer-smp-single ) && "$target" != aarch64 && !( "$target" == x86_64 && ( "$image_case" == smp || "$image_case" == smp-memory || "$image_case" == smp-scheduler || "$image_case" == smp-runtime ) ) ]]; then
+if [[ ( "$image_case" == smp || "$image_case" == smp-topology || "$image_case" == smp-runtime || "$image_case" == smp-deadlines || "$image_case" == smp-memory || "$image_case" == smp-scheduler || "$image_case" == smp-personality || "$image_case" == smp-host || "$image_case" == smp-foreign || "$image_case" == smp-http-stress || "$image_case" == smp-browser-owner || "$image_case" == browser-google-smp || "$image_case" == browser-speedometer-smp ) && "$target" != aarch64 && !( "$target" == x86_64 && ( "$image_case" == smp || "$image_case" == smp-memory || "$image_case" == smp-scheduler || "$image_case" == smp-runtime ) ) ]]; then
     echo 'SMP requires one supported explicit architecture/profile' >&2; exit 2
 fi
 if [[ ( "$image_case" == cxx || "$image_case" == cxx-ext4 || "$image_case" == profile-ext4 || "$image_case" == git-ext4 ) && "$target" != x86_64 ]]; then
@@ -160,7 +160,7 @@ run_one() {
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$browser_candidate" "$qemu_pinning" "$x86_smp_negative" "$jobs"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_CURRENT_ENGINE ALUMINOS_DISPLAY_MODES ALUMINOS_BROWSER_FIXTURE ALUMINOS_SKIA_BUILD ALUMINOS_NAK_PROBE ALUMINOS_MESA_BUILD ALUMINOS_MESA_STOP ALUMINOS_MESA_STOP_MS ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS ALUMINOS_VFIO_ESP CLANG LLVM_AR ALUMINOS_LOCAL_DESKTOP ALUMINOS_X86_BROWSER_CANDIDATE ALUMINOS_X86_TRIAL_STORE ALUMINOS_LIMINE_ARCHIVE ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_INPUT ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_CURRENT_ENGINE ALUMINOS_DISPLAY_MODES ALUMINOS_BROWSER_FIXTURE ALUMINOS_SKIA_BUILD ALUMINOS_NAK_PROBE ALUMINOS_MESA_BUILD ALUMINOS_MESA_STOP ALUMINOS_MESA_STOP_MS ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS ALUMINOS_VFIO_ESP CLANG LLVM_AR ALUMINOS_LOCAL_DESKTOP ALUMINOS_X86_BROWSER_CANDIDATE ALUMINOS_X86_TRIAL_STORE ALUMINOS_LIMINE_ARCHIVE ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_INPUT ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument
@@ -223,6 +223,9 @@ if [[ "$2" == run && "${5:-}" == browser-nvidia ]]; then
     if [[ -n ${ALUMINOS_VFIO_OBSERVATION_VIDEO:-} ]]; then browser_args+=(--observation-video "$ALUMINOS_VFIO_OBSERVATION_VIDEO"); fi
     if [[ -n ${ALUMINOS_VFIO_CYCLES:-} ]]; then browser_args+=(--cycles "$ALUMINOS_VFIO_CYCLES"); fi
     if [[ -n ${ALUMINOS_VFIO_VIDEO_STABILITY:-} ]]; then browser_args+=(--video-stability "$ALUMINOS_VFIO_VIDEO_STABILITY"); fi
+    case "${ALUMINOS_VFIO_BROWSER_PROFILE:-0}" in
+        0) ;; 1) browser_args+=(--browser-profile) ;; *) echo 'Invalid VFIO browser profile selector' >&2; exit 2 ;;
+    esac
     case "${ALUMINOS_VFIO_BROWSER_VIDEO:-0}" in
         0) ;; 1) browser_args+=(--browser-video) ;; *) echo 'Invalid VFIO browser video selector' >&2; exit 2 ;;
     esac

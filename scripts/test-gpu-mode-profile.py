@@ -6,7 +6,7 @@ spec=importlib.util.spec_from_file_location('gpu_mode',Path(__file__).with_name(
 mode=importlib.util.module_from_spec(spec);spec.loader.exec_module(mode)
 class Profiles(unittest.TestCase):
  def args(self,target):
-  return [f'/target/qemu-system-{target}','-accel','kvm' if target=='aarch64' else 'tcg','-m','512M','-smp','1',
+  return [f'/target/qemu-system-{target}','-accel','kvm' if target=='aarch64' else 'tcg','-m','512M','-smp','4',
           '-cpu','host' if target=='aarch64' else 'Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,enforce',
           '-machine','virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off' if target=='aarch64' else 'pc-q35-8.2,acpi=on']
  def test_both_real_guest_targets_are_explicit(self):

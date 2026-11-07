@@ -32,7 +32,6 @@ pub(crate) struct Backend {
     // never allocate/read back an output image.
     snapshot:Option<Vec<u8>>,
     native_snapshot_after:Option<u64>,
-    #[cfg(feature="test-browser-mesa-stop")]
     final_snapshot:Option<Vec<u8>>,
     #[cfg(feature="test-browser-skia")]
     painting:Option<Painting>,
@@ -126,7 +125,7 @@ impl Backend {
         #[cfg(feature="test-browser-skia")] if self.painting.is_some() {return Ok(false);}
         self.renderer.as_mut().ok_or(-13)?.render_ready()
     }
-    pub(crate) fn new(device:Box<RetainedDisplay>,host:&'static crate::acpi_host::BootstrapHost)->Self {let count=device.render_output_count();Self {device:Some(device),renderer:None,pending:alloc::vec![false;count],expected:(0..count).map(|_|None).collect(),serials:alloc::vec![0;count],next_poll:0,current_output:0,host,frame:0,last_log:alloc::vec![0;count],snapshot:None,native_snapshot_after:None,#[cfg(feature="test-browser-mesa-stop")] final_snapshot:None,#[cfg(feature="test-browser-skia")] painting:None,#[cfg(feature="test-browser-skia")] painted:0}}
+    pub(crate) fn new(device:Box<RetainedDisplay>,host:&'static crate::acpi_host::BootstrapHost)->Self {let count=device.render_output_count();Self {device:Some(device),renderer:None,pending:alloc::vec![false;count],expected:(0..count).map(|_|None).collect(),serials:alloc::vec![0;count],next_poll:0,current_output:0,host,frame:0,last_log:alloc::vec![0;count],snapshot:None,native_snapshot_after:None,final_snapshot:None,#[cfg(feature="test-browser-skia")] painting:None,#[cfg(feature="test-browser-skia")] painted:0}}
     pub(crate) fn start(&mut self)->Result<(),i32> {
         if self.renderer.is_some() {return Err(-13);}
         self.renderer=Some(OwnedRenderer::new(self.device.take().ok_or(-13)?)?);Ok(())
@@ -182,7 +181,6 @@ impl Backend {
         if self.pending.iter().any(|p|*p) {return Err(-13);}
         #[cfg(feature="test-browser-skia")]
         if self.painting.is_some() {return Err(-13);}
-        #[cfg(feature="test-browser-mesa-stop")]
         {
             if self.final_snapshot.is_some() {return Err(-13);}
             let (width,height,pixels)=self.renderer.as_mut().ok_or(-13)?.capture_scanout()?;

@@ -345,6 +345,10 @@ impl BrowserOwner {
         if let Some(wake)=self.compositor_wait.get() {wake.notify().unwrap_or_else(|_|self.die());}
     }
     #[cfg(feature="test-browser-smp")]
+    pub(crate) fn quit_after_producers(&self) {
+        self.assert_owner();self.shutdown();self.runtime.get().request_quit();
+    }
+    #[cfg(feature="test-browser-smp")]
     /// Outer lifecycle only: call shutdown and stop/join all foreign producers
     /// first. Executor retirement is a snapshot, not an enqueue prohibition.
     /// An active callback/destructor makes this return false; never free its
@@ -637,6 +641,10 @@ impl BrowserOwner {
     fn dispatch_input(&self,command:crate::browser_input::Command)->Result<crate::browser_input::Dispatch,u32> {
         use crate::browser_input::{Command,Dispatch};
         use crate::browser_services::ChromeHandoff;
+        if crate::browser_input::requests_shutdown(command) {
+            crate::browser_guest::request_shutdown();
+            return Ok(Dispatch::Completed);
+        }
         #[cfg(feature="test-browser-shell")]
         if let Some(result)=crate::shell_native::dispatch(self,command) {return result;}
         if let Some(result)=self.chrome_handoff() {return result;}

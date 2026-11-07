@@ -23,6 +23,17 @@ impl Placement {
         bits.trailing_zeros() as usize
     }
 }
+/// Per-parent creation policy. Changing it never migrates a running task and
+/// does not change another parent's policy. New children start with no override.
+#[derive(Clone,Copy,Default)]
+pub(crate) struct Creation { home:Option<usize> }
+impl Creation {
+    pub(crate) fn home(self)->Option<usize>{self.home}
+    pub(crate) fn exchange(&mut self,home:Option<usize>,cpus:usize)->Result<Option<usize>,()> {
+        if cpus==0 || home.is_some_and(|h|h>=cpus){return Err(())}
+        Ok(core::mem::replace(&mut self.home,home))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::Placement;
@@ -61,5 +72,21 @@ mod tests {
         for (cpus, owner) in [(0,0),(1,1),(2,2),(65,0)] {
             assert_eq!(Placement::new(cpus, owner), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod creation_tests {
+    use super::Creation;
+    #[test]
+    fn scoped_creation_restores_parent_without_affecting_peer_or_child() {
+        let mut parent=Creation::default();let peer=Creation::default();
+        let old=parent.exchange(Some(0),4).unwrap();
+        assert_eq!(parent.home(),Some(0));assert_eq!(peer.home(),None);
+        let nested=parent.exchange(Some(2),4).unwrap();
+        assert_eq!(parent.exchange(Some(4),4),Err(()));assert_eq!(parent.home(),Some(2));
+        parent.exchange(nested,4).unwrap();assert_eq!(parent.home(),Some(0));
+        let child=Creation::default();assert_eq!(child.home(),None);
+        parent.exchange(old,4).unwrap();assert_eq!(parent.home(),None);
     }
 }

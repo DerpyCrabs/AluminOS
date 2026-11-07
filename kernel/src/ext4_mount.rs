@@ -5,7 +5,7 @@
 use alloc::boxed::Box;
 use core::cell::Cell;
 use aluminos_acpi::host::Host;
-use aluminos_scheduler::{Exit,RunResult,Task,Thread};
+use aluminos_scheduler::{Exit,RunResult,Task,Thread,WaitToken};
 use aluminos_block::BlockDevice;
 use crate::{acpi_host::BootstrapHost,frame_owner::Frames,personality_backend::NativeScheduler,thread_runtime::{PageStack,ProbeTls}};
 type Transport=aluminos_virtio::block::Driver<crate::virtio_device::Backend>;
@@ -26,20 +26,51 @@ pub fn mount(device:Transport,host:&BootstrapHost,cache_bytes:usize)->Result<Own
 pub struct Running {
     pub service:&'static crate::ext4_service::Service<'static,Device>,
     stop:&'static Cell<bool>,
+    finished:&'static Cell<bool>,
+    completion:&'static WaitToken,
     task:aluminos_scheduler::JoinHandle,
 }
 impl Running{
     /// Called under the bootstrap mask; only allocates and queues a task.
     pub fn start(owner:Owner,host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler)->Result<Self,&'static str>{
+        Self::start_clients(owner,host,frames,scheduler,None)
+    }
+    pub fn start_clients(owner:Owner,host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler,
+        clients:Option<&'static crate::personality_backend::NativeSchedulerAccess>)->Result<Self,&'static str>{
         let service=Box::leak(Box::new(crate::ext4_service::Service::new(host,scheduler.scheduler_id(),owner).map_err(|_|"ext4 service")?));
+        if let Some(clients)=clients{service.share(clients).map_err(|_|"ext4 client scheduler registry")?;}
         let service:&'static crate::ext4_service::Service<'static,Device>=service;
         let stop:&'static Cell<bool>=Box::leak(Box::new(Cell::new(false)));
+        let finished:&'static Cell<bool>=Box::leak(Box::new(Cell::new(false)));
+        let completion:&'static WaitToken=Box::leak(Box::new(WaitToken::new().map_err(|_|"ext4 completion token")?));
         let stack=Box::new(PageStack::allocate(frames,64).map_err(|_|"ext4 owner stack")?);
         let tls=Box::new(ProbeTls::allocate(frames,1).map_err(|_|"ext4 owner TLS")?);
         let task=scheduler.spawn(stack,tls,Task::new(move|thread|{
-            Exit(if service.run(thread,||stop.get()).is_ok(){0}else{1})
+            let exit=Exit(if service.run(thread,||stop.get()).is_ok(){0}else{1});
+            finished.set(true);thread.wake(completion,true);exit
         })).map_err(|_|"ext4 service task")?;
-        Ok(Self{service,stop,task})
+        Ok(Self{service,stop,finished,completion,task})
+    }
+    /// Shutdown from a native client task. Park on owner completion; never run
+    /// a nested scheduler or retain a filesystem lock while the owner drains.
+    pub fn stop_from_thread(mut self,host:&BootstrapHost,thread:&dyn Thread)->Result<aluminos_block::cache::Stats,&'static str>{
+        self.stop.set(true);self.service.channel().notify_owner(thread);
+        let deadline=host.now_ns().saturating_add(5_000_000_000);
+        while !self.finished.get() {
+            if host.now_ns()>=deadline{return Err("ext4 owner retirement timeout")}
+            thread.wait(self.completion,Some(deadline),&mut ||!self.finished.get());
+        }
+        if thread.join(&mut self.task).map_err(|_|"ext4 owner join")?!=Exit(0){return Err("ext4 owner exit")}
+        self.release(host)
+    }
+    fn release(self,host:&BootstrapHost)->Result<aluminos_block::cache::Stats,&'static str>{
+        let _mask=crate::ext4_channel::Mask::new(host);
+        let owner=self.service.take_owner().map_err(|_|"ext4 sealed owner")?;
+        let session=owner.into_session().map_err(|_|"ext4 final session")?;
+        let device=session.release().map_err(|_|"ext4 dirty final mount")?;
+        let stats=device.stats();
+        let device=device.into_inner().map_err(|_|"ext4 dirty block cache")?;
+        drop(device);Ok(stats)
     }
     pub fn stop(mut self,host:&BootstrapHost,scheduler:&NativeScheduler)->Result<aluminos_block::cache::Stats,&'static str>{
         self.stop.set(true);self.service.channel().notify_owner(scheduler);
@@ -53,12 +84,6 @@ impl Running{
             if host.now_ns()>=deadline||matches!(state,RunResult::Idle{next_deadline:None}){return Err("ext4 owner retirement")}
             host.dispatch().map_err(|_|"ext4 owner events")?;
         }
-        let _mask=crate::ext4_channel::Mask::new(host);
-        let owner=self.service.take_owner().map_err(|_|"ext4 sealed owner")?;
-        let session=owner.into_session().map_err(|_|"ext4 final session")?;
-        let device=session.release().map_err(|_|"ext4 dirty final mount")?;
-        let stats=device.stats();
-        let device=device.into_inner().map_err(|_|"ext4 dirty block cache")?;
-        drop(device);Ok(stats)
+        self.release(host)
     }
 }

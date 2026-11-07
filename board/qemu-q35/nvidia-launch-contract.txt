@@ -2,7 +2,7 @@ AluminOS trusted launch v2
 board=qemu-q35-nvidia
 qemu-sha256=c43e631d642ba63a5af8f02a555fc679c30d38bdda8d4cd08897c3ca1dfa233a
 memory=1024MiB
-cpus=1
+cpus=4
 cpu=host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce
 pci=one-root-port-a2000-and-audio
 passthrough=10de:2531,10de:228e

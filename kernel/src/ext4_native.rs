@@ -223,6 +223,7 @@ pub struct File<'c, 'h> {
     permissions: Permissions,
 }
 impl<'c, 'h> File<'c, 'h> {
+    pub fn scheduler_id(&self)->aluminos_scheduler::ThreadId{self.inner.scheduler_id()}
     pub fn adopt(inner: crate::ext4_channel::File<'c, 'h>, storage: u64, access: native::Access, permissions: Permissions) -> native::Result<Self> {
         if access.readable() && !permissions.read || access.writable() && !permissions.write { return Err(Error::Denied) }
         let stat=inner.metadata().map_err(error)?;

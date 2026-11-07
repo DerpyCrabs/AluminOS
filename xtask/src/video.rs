@@ -1,4 +1,4 @@
-//! Explicit CPU presentation qualification, using the unchanged one-CPU8GiB
+//! Explicit CPU presentation qualification, using the four-CPU 8GiB
 //! BrowserAudio hardware/feature contract and authenticated current engine.
 pub const FIXTURE_SHA:&str="0e5a356f5733e44c174f48dd2cf3ef0480dd005058cdfae569841e2fdf5518b9";
 pub fn validate_selection(get:impl FnMut(&str)->Option<String>)->Result<(),String>{

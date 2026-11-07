@@ -104,7 +104,7 @@ def final_snapshot_descriptor(serial,events):
     lines=serial.splitlines()
     capture=next(i for i,line in enumerate(lines) if line.startswith(prefix))
     stopped=[i for i,line in enumerate(lines) if re.fullmatch(r'AluminOS: browser-native gpu-compositor stopped buffers=[0-9]+ bytes=[0-9]+ pending=0',line)]
-    verified=[i for i,line in enumerate(lines) if line=='AluminOS: browser-native gpu-stop-qualification completed owner=alive']
+    verified=[i for i,line in enumerate(lines) if line in ('AluminOS: browser-native gpu-stop-qualification completed owner=alive','AluminOS: browser-native system-shutdown completed')]
     if len(stopped)!=1 or len(verified)!=1 or not capture<stopped[0]<verified[0]:
         raise ValueError('final snapshot lacks completed shutdown ordering')
     summary=summarize(events)

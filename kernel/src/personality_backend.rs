@@ -464,10 +464,10 @@ mod production {
         }
     }
     #[cfg(feature="native-ext4")]
-    struct DiskFile { file:crate::ext4_native::File<'static,'static>, scheduler:NativeSchedulerAccess, home:ThreadId, context:fn()->bool, fatal:fn()->! }
+    struct DiskFile { file:crate::ext4_native::File<'static,'static>, scheduler:NativeSchedulerAccess, context:fn()->bool, fatal:fn()->! }
     #[cfg(feature="native-ext4")]
     impl Drop for DiskFile {fn drop(&mut self){
-        if !(self.context)()||self.scheduler.current().map(|s|s.scheduler_id()).ok()!=Some(self.home){(self.fatal)()}
+        if !(self.context)()||self.scheduler.current().map(|s|s.scheduler_id()).ok()!=Some(self.file.scheduler_id()){(self.fatal)()}
         // The inner file queues retirement on its authenticated home; no wait.
     }}
     enum Resource { File(usize), EmptyInput(Metadata), Diagnostic(Metadata), Null(Metadata),
@@ -568,7 +568,7 @@ mod production {
         fn own_disk(&self,file:crate::ext4_native::File<'static,'static>,access:Access)->OwnedFile{
             let _mask=IrqMask::new(self.host);
             OwnedFile{host:self.host,store:ManuallyDrop::new(Arc::clone(&self.files)),access,
-                resource:Resource::Ext4(DiskFile{file,scheduler:self.scheduler,home:self.scheduler().scheduler_id(),context:self.hooks.is_current_context,fatal:self.hooks.fatal})}
+                resource:Resource::Ext4(DiskFile{file,scheduler:self.scheduler,context:self.hooks.is_current_context,fatal:self.hooks.fatal})}
         }
         fn scheduler(&self)->&'static NativeScheduler {
             self.scheduler.current().unwrap_or_else(|_|backend_failure!(self.hooks.fatal))

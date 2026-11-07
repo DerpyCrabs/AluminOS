@@ -9,8 +9,7 @@ a=s.index('    pub(crate) fn request_compositor_stop(')
 methods=s[a:s.index('    fn poll_input(',a)]
 a=s.index('pub extern "C" fn aluminos_compositor_v1_tick()')
 tick=s[a:s.index('/// # Safety',a)]
-fixture=r'''
-#![allow(dead_code)]
+fixture='#[path="'+str(root/'kernel/src/compositor_deadline.rs')+'"] mod compositor_deadline;\n'+r'''
 use std::{cell::RefCell,sync::atomic::{AtomicU64,Ordering}};
 thread_local!{static EVENTS:RefCell<Vec<&'static str>>=const{RefCell::new(Vec::new())};}
 fn note(s:&'static str){EVENTS.with(|e|e.borrow_mut().push(s));}
@@ -37,7 +36,7 @@ struct Wait;impl Wait{
  fn get(&self)->Option<&Self>{Some(self)}
  fn wait(&self,_:&AtomicU64,_:u64,deadline:Option<u64>)->Result<(),()>{assert_eq!(deadline,Some(4_000_100));note("wait");Ok(())}
 }
-struct Owner{compositor_stop:AtomicU64,compositor:AtomicU64,compositor_epoch:AtomicU64,
+struct Owner{compositor_stop:AtomicU64,compositor:AtomicU64,compositor_epoch:AtomicU64,compositor_deadline:AtomicU64,
  compositor_wait:Wait,wake:Wake,host:Host,gpu:RefCell<Gpu>,state:RefCell<State>}
 impl Owner {
  fn assert_owner(&self){}
@@ -49,7 +48,7 @@ impl Owner {
  fn poll_input(&self)->bool{note("input");true}
 '''+methods+r'''
 }
-fn owner(pending:bool)->Owner{Owner{compositor_stop:AtomicU64::new(0),compositor:AtomicU64::new(9),compositor_epoch:AtomicU64::new(0),
+fn owner(pending:bool)->Owner{Owner{compositor_stop:AtomicU64::new(0),compositor:AtomicU64::new(9),compositor_epoch:AtomicU64::new(0),compositor_deadline:AtomicU64::new(0),
  compositor_wait:Wait,wake:Wake,host:Host,gpu:RefCell::new(Gpu{pending,ready:false,failed:false,stopped:false}),state:RefCell::new(State{pending})}}
 thread_local!{static OWNER:Owner=owner(true);}
 struct Services;impl Services{fn get(&self)->&'static Owner{OWNER.with(|o|unsafe{&*(o as *const Owner)})}}
@@ -85,7 +84,6 @@ a=s.index('    pub(crate) fn into_device(');into=s[a:s.index('    /// Diagnostic
 a=s.index('impl Drop for OwnedRenderer');drop=s[a:]
 s=(root/'kernel/src/browser_gpu.rs').read_text();a=s.index('    pub(crate) fn shutdown(');shutdown=s[a:s.index('    fn observe(',a)]
 fixture=r'''
-#![allow(dead_code)]
 extern crate alloc;
 use std::cell::RefCell;
 thread_local!{static EVENTS:RefCell<Vec<&'static str>>=const{RefCell::new(Vec::new())};}
@@ -125,7 +123,6 @@ print('Compositor ownership: session-before-device, pending rejection and exactl
 s=(root/'kernel/src/browser_owner.rs').read_text();a=s.index('    pub(crate) fn ensure_heap(')
 ensure=s[a:s.index('    /// Runtime must have',a)]
 fixture=r'''
-#![allow(dead_code)]
 use std::sync::atomic::{AtomicUsize,AtomicBool,Ordering};
 static AVAILABLE:AtomicUsize=AtomicUsize::new(0);
 static GROWTH:AtomicUsize=AtomicUsize::new(0);

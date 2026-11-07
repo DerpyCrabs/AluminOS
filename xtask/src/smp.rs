@@ -3,7 +3,7 @@ pub fn validate(serial: &str) -> Result<(), String> {
     validate_topology(serial,4)
 }
 pub fn validate_topology(serial: &str, cpus: usize) -> Result<(), String> {
-    if !(1..=64).contains(&cpus) {return Err("unsupported CPU count".into());}
+    if !(2..=64).contains(&cpus) {return Err("unsupported CPU count".into());}
     let mut expected = vec![format!("AluminOS: SMP BEGIN cpus={cpus}")];
     for cpu in 0..cpus {
         expected.push(format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true"));
@@ -20,17 +20,17 @@ mod tests {
     use super::*;
     #[test]
     fn topology_evidence_must_match_requested_cpu_count() {
-        for cpus in [1, 2, 3, 4, 8, 64] {
+        for cpus in [2, 3, 4, 8, 64] {
             let mut serial = format!("AluminOS: SMP BEGIN cpus={cpus}\n");
             for cpu in 0..cpus {
                 serial += &format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\n");
             }
             serial += &format!("AluminOS: SMP PASS cpus={cpus}\n");
             assert!(validate_topology(&serial, cpus).is_ok());
-            assert!(validate_topology(&serial, if cpus == 1 {2} else {cpus - 1}).is_err());
+            assert!(validate_topology(&serial, cpus - 1).is_err());
             assert!(validate_topology(&serial.replace("sgi=true", "sgi=false"), cpus).is_err());
         }
-        for invalid in [0, 65] { assert!(validate_topology("", invalid).is_err()); }
+        for invalid in [0, 1, 65] { assert!(validate_topology("", invalid).is_err()); }
     }
     #[test]
     fn rejects_boot_only_missing_cpu_and_duplicate_delivery() {
@@ -466,7 +466,7 @@ mod runtime_tests {
     use super::*;
     #[test]
     fn runtime_requires_each_home_and_complete_retirement() {
-        for cpus in [1,2,3,4,8] {
+        for cpus in [2,3,4,8] {
             let mut serial=format!("AluminOS: SMP BEGIN cpus={cpus}\n");
             for cpu in 0..cpus {serial+=&format!("AluminOS: SMP CPU id={cpu} online=true timer=true sgi=true\n");}
             serial+=&format!("AluminOS: SMP PASS cpus={cpus}\n");
@@ -501,52 +501,6 @@ pub fn validate_runtime_retirement(serial: &str, cpus: usize) -> Result<(), Stri
     let actual:Vec<_>=serial.lines().filter(|s|s.starts_with("AluminOS: SMP-RETIRE ")).collect();
     if actual!=expected {return Err("missing or inconsistent every-CPU retirement-fault evidence".into());}
     Ok(())
-}
-
-
-pub fn validate_browser_shared(serial: &str) -> Result<(), String> {
-    crate::owner_ledger::validate(serial)?;
-    validate_topology(serial, 1)?;
-    for marker in [
-        "AluminOS: SMP-BROWSER-SHARED PASS owner=0 workers=0 executor=owner devices=retained",
-        "AluminOS: SMP-BROWSER-SYNC mutex=true condvar=true rounds=1024",
-        "AluminOS: SMP-HTTP-OWNER PASS worker=0 owner=0 headers=1 bytes=54 finish=1 nested=true",
-        "AluminOS: SMP-HTTP-TERMINAL PASS published-before-notify=true",
-        "AluminOS: SMP-HTTP-WORKER joined cpu=0 exit=0",
-        "AluminOS: SMP-HTTP-SHUTDOWN PASS requests=0 callbacks=0 captures=retired source=retired worker=finished",
-    ] {
-        if serial.lines().filter(|line| *line == marker).count()!=1 {return Err(format!("missing shared-home evidence: {marker}"));}
-    }
-    validate_browser_threads(serial, &[0;4], 0)?;
-    Ok(())
-}
-
-#[cfg(test)]
-mod browser_shared_tests {
-    #[test]
-    fn shared_home_requires_real_threads_and_complete_retirement() {
-        let mut serial = String::from("AluminOS: SMP BEGIN cpus=1\nAluminOS: SMP CPU id=0 online=true timer=true sgi=true\nAluminOS: SMP PASS cpus=1\nAluminOS: OWNER-LEDGER BEGIN v=1 live=64 vm=32\nAluminOS: OWNER-LEDGER ANON PASS zero=true pinned=true reuse=63 exact=true\nAluminOS: OWNER-LEDGER VM PASS mismatch-unpins=true protect=true exact=true\nAluminOS: OWNER-LEDGER RESERVATION PASS exports=true holes=rejected zero=true preserved=true pins=retired exact=true\nAluminOS: OWNER-LEDGER PASS\nAluminOS: TEST PASS\n");
-        for marker in [
-            "SMP-BROWSER-SHARED PASS owner=0 workers=0 executor=owner devices=retained",
-            "SMP-BROWSER-SYNC mutex=true condvar=true rounds=1024",
-            "SMP-HTTP-OWNER PASS worker=0 owner=0 headers=1 bytes=54 finish=1 nested=true",
-            "SMP-HTTP-TERMINAL PASS published-before-notify=true",
-            "SMP-HTTP-WORKER joined cpu=0 exit=0",
-            "SMP-HTTP-SHUTDOWN PASS requests=0 callbacks=0 captures=retired source=retired worker=finished",
-            "SMP-BROWSER-EXECUTOR owner=0 tasks=64 retired=64 remote-notify=0 waits=64",
-            "SMP-BROWSER-NOTIFY PASS enqueues=64 sources=64 distinguished=true",
-        ] {serial += &format!("AluminOS: {marker}\n");}
-        assert!(super::validate_browser_shared(&serial).is_err());
-        for id in 0..4 {serial += &format!("AluminOS: SMP-BROWSER-WORKER id={id} home=0 tls={} identity={} rounds=128\n",100+id,200+id);}
-        assert!(super::validate_browser_shared(&serial).is_ok());
-        for (old,new) in [("home=0","home=1"),("tls=101","tls=100"),("identity=201","identity=200"),("waits=64","waits=63"),("retired=64","retired=63"),("sources=64","sources=63"),("remote-notify=0","remote-notify=64")] {
-            assert!(super::validate_browser_shared(&serial.replace(old,new)).is_err());
-        }
-        for line in serial.lines().filter(|l|l.contains("SMP-BROWSER") || l.contains("SMP-HTTP")) {
-            assert!(super::validate_browser_shared(&serial.replace(&format!("{line}\n"), "")).is_err());
-            assert!(super::validate_browser_shared(&(serial.clone()+line+"\n")).is_err());
-        }
-    }
 }
 
 

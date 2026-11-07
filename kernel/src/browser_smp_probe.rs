@@ -56,7 +56,6 @@ unsafe extern "C" fn destroy(pointer:*mut c_void){
     assert_eq!(RETIRED.fetch_add(1,Ordering::AcqRel),payload.sequence);
     drop(payload);
 }
-fn shared()->bool{browser_smp::homes().cpu_count()==1}
 fn produce(worker:usize)->usize{
     let placement=crate::thread_affinity::Placement::new(browser_smp::homes().cpu_count(),0).unwrap();
     assert_eq!(cpu(),placement.worker(worker));
@@ -65,7 +64,7 @@ fn produce(worker:usize)->usize{
         let sequence=round*4+worker as u64;
         loop {
             if TURN.load(Ordering::Acquire)==sequence && RETIRED.load(Ordering::Acquire)==sequence
-                && (shared() || crate::arch::smp::idle_counts(0).0>=IDLE_GOAL.load(Ordering::Acquire))
+                && crate::arch::smp::idle_counts(0).0>=IDLE_GOAL.load(Ordering::Acquire)
                 && WAITING.compare_exchange(true,false,Ordering::AcqRel,Ordering::Acquire).is_ok(){break;}
             if o.now_ms().saturating_sub(start)>10_000{browser_guest::smp_fatal();}
             browser_smp::homes().current().unwrap().yield_now();
@@ -90,7 +89,6 @@ fn produce(worker:usize)->usize{
 }
 fn drive(){
     let o=owner();o.assert_owner();let start=o.now_ms();
-    if !shared(){
     while !STDOUT_READY.load(Ordering::Acquire){
         if o.now_ms().saturating_sub(start)>10_000{browser_guest::smp_fatal();}
     }
@@ -105,7 +103,6 @@ fn drive(){
         if o.now_ms().saturating_sub(start)>10_000{browser_guest::smp_fatal();}
     }
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-CONSOLE PASS stdout=peer diagnostic=held progress=true"));
-    }
     let before=crate::arch::smp::idle_counts(0);
     while RETIRED.load(Ordering::Acquire)<64{
         o.probe_runtime().dispatch_one();
@@ -113,14 +110,14 @@ fn drive(){
     }
     let after=crate::arch::smp::idle_counts(0);
     let wfi=after.0-before.0;let sgi=after.1-before.1;
-    if !shared(){assert!(wfi>=64 && sgi>0);}
+    assert!(wfi>=64 && sgi>0);
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-IDLE wfi={wfi} sgi={sgi}"));
 }
 pub(crate) fn exercise(o:&'static BrowserOwner){
     o.assert_owner();assert_eq!(cpu(),0);
     assert!(OWNER.compare_exchange(ptr::null_mut(),core::ptr::from_ref(o).cast_mut(),Ordering::Release,Ordering::Relaxed).is_ok());
     let placement=crate::thread_affinity::Placement::new(browser_smp::homes().cpu_count(),0).unwrap();
-    let console=(!shared()).then_some(aluminos_libc_thread_runtime::smp_probe::ConsoleProbe{before:before_stdout,after:after_stdout});
+    let console=Some(aluminos_libc_thread_runtime::smp_probe::ConsoleProbe{before:before_stdout,after:after_stdout});
     // SAFETY: initialized authentic mlibc owner/exports; callbacks unwind nowhere
     // and actual joins retain every borrowed probe record until child teardown.
     let report=unsafe{aluminos_libc_thread_runtime::smp_probe::run(cpu,browser_guest::smp_fatal,drive,produce,
@@ -134,17 +131,13 @@ pub(crate) fn exercise(o:&'static BrowserOwner){
         browser_smp::homes().current().unwrap().yield_now();
     }
     assert_eq!(RUN.load(Ordering::Acquire),64);assert_eq!(RETIRED.load(Ordering::Acquire),64);
-    assert_eq!(TURN.load(Ordering::Acquire),64);assert_eq!(NOTIFY.load(Ordering::Acquire),if shared(){0}else{64});
+    assert_eq!(TURN.load(Ordering::Acquire),64);assert_eq!(NOTIFY.load(Ordering::Acquire),64);
     assert_eq!(SOURCE_NOTIFY.load(Ordering::Acquire),64);
     assert!(WAITS.load(Ordering::Acquire)>=64);
     for id in 0..4{browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-WORKER id={id} home={} tls={} identity={} rounds=128",report.homes[id],report.tls[id],report.identities[id]));}
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-EXECUTOR owner=0 tasks=64 retired=64 remote-notify={} waits={}",NOTIFY.load(Ordering::Acquire),WAITS.load(Ordering::Acquire)));
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-NOTIFY PASS enqueues=64 sources=64 distinguished=true"));
     crate::browser_http_probe::exercise(o);
-    if shared(){
-        browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-SHARED PASS owner=0 workers=0 executor=owner devices=retained"));
-        return;
-    }
     #[cfg(not(feature="test-smp-http-stress"))]
     crate::browser_http_probe::failure(o);
     browser_guest::smp_log(format_args!("AluminOS: SMP-BROWSER-OWNER PASS owner=0 workers=1,2,3 executor=owner devices=retained"));

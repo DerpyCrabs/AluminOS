@@ -2,7 +2,7 @@ AluminOS trusted launch v2
 board=qemu-virt-8.2
 qemu-sha256=e19e11bd054ccf0f3cfcea8e0acdcc4288de6abd2ed6c30f743092c362eb2673
 memory=512MiB
-cpus=immutable-cold-boot-topology-1-through-64
+cpus=immutable-cold-boot-topology-2-through-64
 actual-cpus=recorded-qemu-argv-and-matched-Limine-ACPI
 pci=direct-built-in-emulated-devices
 remappers=none

@@ -10,6 +10,14 @@ pub fn shell_redraw(events: &[Event]) -> bool {
     events.iter().any(|event| !matches!(event, Event::Key { .. } | Event::Scroll { .. }))
 }
 
+/// System shutdown is a seat command, independent of the focused web surface.
+pub fn requests_shutdown(command:Command)->bool {
+    matches!(command,Command::Key{key:Key::Delete,state:KeyState::Pressed,modifiers}
+        |Command::ViewKey{key:Key::Delete,state:KeyState::Pressed,modifiers,..}
+        |Command::SurfaceKey{key:Key::Delete,state:KeyState::Pressed,modifiers,..}
+        if modifiers & 12 == 12)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     SurfacePointer {view:u64,configure:u64,kind:u32,x:i32,y:i32,button:u32,buttons:u32,modifiers:u32,dx:i32,dy:i32},
@@ -713,5 +721,20 @@ mod pointer_admission_tests {
         seat.view_pointer(&desktop,lower,Some((Button::Primary,false)),None,&mut out);
         let edges:Vec<_>=out.iter().filter_map(|c|match c {Command::ViewPointer{window,kind,buttons,..}if *kind<2=>Some((*window,*kind,*buttons)),_=>None}).collect();
         assert_eq!(edges,[(Some(lower),0,1),(Some(lower),1,0)]);assert_eq!(seat.buttons,0);
+    }
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    #[test]
+    fn shutdown_requires_control_alt_delete_press() {
+        for modifiers in [0,4,8] {
+            assert!(!requests_shutdown(Command::Key{key:Key::Delete,state:KeyState::Pressed,modifiers}));
+        }
+        assert!(!requests_shutdown(Command::Key{key:Key::Delete,state:KeyState::Released,modifiers:12}));
+        for command in [Command::Key{key:Key::Delete,state:KeyState::Pressed,modifiers:12},
+            Command::ViewKey{window:None,key:Key::Delete,state:KeyState::Pressed,modifiers:12},
+            Command::SurfaceKey{view:2,key:Key::Delete,state:KeyState::Pressed,modifiers:12}] {assert!(requests_shutdown(command));}
     }
 }

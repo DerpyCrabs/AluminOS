@@ -256,3 +256,11 @@ fn nvidia_bar_window_admission_accounts_for_page_rounding_and_capacity() {
         assert_eq!(bar_window_span(resource,offset,bytes,60),Err(HostError::Invalid));
     }
 }
+
+#[test]
+fn mutable_bootstrap_state_rejects_all_foreign_homes() {
+    assert!(host::bootstrap_state_allowed(Some(0)));
+    assert!(!host::bootstrap_state_allowed(None));
+    for cpu in 1..64 { assert!(!host::bootstrap_state_allowed(Some(cpu))); }
+    assert!(!host::bootstrap_state_allowed(Some(usize::MAX)));
+}

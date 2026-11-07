@@ -1,3 +1,4 @@
+#include <LibThreading/ThreadPool.h>
 // SPDX-License-Identifier: MIT
 #include "NativeComponent.h"
 #include <AK/AtomicRefCounted.h>
@@ -70,6 +71,7 @@ void destroy_service(ComponentState& state)
     state.finishing = true;
     if (state.service) {
         state.service->shutdown();
+        Threading::ThreadPool::shutdown_current();
         state.service = nullptr;
     }
 }

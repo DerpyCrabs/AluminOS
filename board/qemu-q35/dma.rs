@@ -128,7 +128,7 @@ mod native {
 /// Closed root-endpoint allowlist for the combined NVIDIA UI launch. A VFIO
 /// proof never grants this authority, and this list never admits the GPU.
 pub(crate) fn ui_emulated_endpoint(bus:u8,id:u32)->bool {
-    bus==0 && id&0xffff==0x1af4 && matches!(id>>16,0x1041|0x1052)
+    bus==0 && id&0xffff==0x1af4 && matches!(id>>16,0x1041|0x1042|0x1052)
 }
 
 /// Both functions are authenticated members of the pinned VFIO group.

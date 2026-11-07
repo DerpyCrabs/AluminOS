@@ -206,7 +206,7 @@ fn gpu_smp_browser_has_four_cpu_contract_and_rejects_single_cpu_launch() {
     assert!(xtask::launch::validate_network_for_case(arch,case,&args).is_ok());
     let contract=std::str::from_utf8(xtask::launch::network_contract_for_case(arch,case)).unwrap();
     assert!(contract.starts_with("AluminOS trusted launch v6\n") && contract.contains("cpus=4\n") && contract.contains("gpu-handoff=virtio-pci-cfg-ebs-reset-v1\n"));
-    assert!(xtask::launch::validate_network_for_case(arch,ImageCase::BrowserGpu,&args).is_err());
+    assert!(xtask::launch::validate_network_for_case(arch,ImageCase::BrowserGpu,&args).is_ok());
     let index=args.iter().position(|a|a=="-smp").unwrap();args[index+1]="1".into();
     assert!(xtask::launch::validate_network_for_case(arch,case,&args).is_err());
 }

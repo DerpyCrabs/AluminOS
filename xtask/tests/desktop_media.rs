@@ -80,7 +80,7 @@ fn desktop_media_defaults_to_four_cpus_and_eight_gib() {
         assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,case,&changed).is_err());
     }
     let contract=std::str::from_utf8(xtask::launch::network_contract_for_case(Arch::Aarch64,case)).unwrap();
-    for field in ["memory=8192MiB","cpus=4","test-cpus=1","network-host-https-endpoint=10.0.2.2:18444","fixture-endpoint=10.0.2.2:18444","initial-url=https://aluminos.test/desktop","host-app-origin=http://127.0.0.1:31983"] {assert!(contract.lines().any(|line|line==field),"missing {field}");}
+    for field in ["memory=8192MiB","cpus=4","network-host-https-endpoint=10.0.2.2:18444","fixture-endpoint=10.0.2.2:18444","initial-url=https://aluminos.test/desktop","host-app-origin=http://127.0.0.1:31983"] {assert!(contract.lines().any(|line|line==field),"missing {field}");}
     assert_ne!(contract,std::str::from_utf8(xtask::launch::network_contract_for_case(Arch::Aarch64,ImageCase::BrowserAudio)).unwrap());
 }
 
@@ -150,11 +150,10 @@ fn idle_default_and_explicit_legacy_cover_every_image_case_and_isa() {
     use xtask::desktop_media::idle_policy_feature as select;
     use ImageCase::*;
     let cases=[Smp,SmpTopology,SmpRuntime,SmpDeadlines,SmpMemory,SmpScheduler,SmpPersonality,SmpHost,SmpForeign,
-        SmpBrowserOwner,SmpHttpStress,SmpBrowserShared,Pass,DeliberateFail,ComponentFatal,Display,Gpu,Audio,Block,
+        SmpBrowserOwner,SmpHttpStress,Pass,DeliberateFail,ComponentFatal,Display,Gpu,Audio,Block,
         BlockReadOnly,BlockShortUsed,BlockBadId,BlockTimeout,BrowserAudio,BrowserVideo,BrowserDesktopMedia,Input,
         Threads,PrimaryIdle,Text,Network,Cxx,Browser,BrowserSmp,BrowserGoogle,BrowserGpu,BrowserGpuSmp,BrowserScanout,
-        BrowserSpeedometer,BrowserGoogleSmp,BrowserGoogleSmpSingle,BrowserSpeedometerSmp,BrowserSpeedometerSmpSingle,
-        MappingBenchmark,MemoryCompare,OwnerLedger];
+        BrowserSpeedometer,BrowserGoogleSmp,BrowserSpeedometerSmp,MappingBenchmark,MemoryCompare,OwnerLedger];
     for arch in [Arch::Aarch64,Arch::X86_64] {
         for case in cases.into_iter().chain(ImageCase::ALL) {
             let expected=if arch==Arch::Aarch64 && case==BrowserGpu {Some("native-primary-idle-activity")}else{None};

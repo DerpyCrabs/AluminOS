@@ -2,7 +2,7 @@ AluminOS trusted launch v3
 board=qemu-q35-nvidia
 qemu-sha256=75421bfe321ef9a003053fa1766fa5d6481e1aadf58378884337fa229f758985
 memory=8192MiB
-cpus=1
+cpus=4
 cpu=host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce
 pci=root-virtio-network-input-and-dedicated-a2000-port
 passthrough=10de:2531,10de:228e
@@ -51,3 +51,10 @@ wall-clock-policy=fresh-kvm-clock-pairing-wallclock-v1
 wall-clock-admission=fresh-utc-against-authenticated-launch-stamp
 wall-clock-runtime=fresh-synchronous-pairing-and-monotonic-drift-validation
 wall-clock-source-failure=reject-no-fallback
+block-handoff=virtio-pci-cfg-ebs-reset-v1
+block-firmware-exitboot=reset-before-memory-reuse
+block-firmware-source-sha256=08502d1e84b1d786a9e38e231c3dfd1044e48eb6c548a63eff2d7ad4cc904b06
+block-qemu-reset-source-sha256=9a772b903cca961b780ca1da49a990dc6b55651900606b5a7abf7fb6ba1ecc9a
+block-test-disk=fresh-owned-ext4-134217728-bytes
+block-boot1001=read-only-unclaimed
+block-mode=read-write

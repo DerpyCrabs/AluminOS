@@ -35,7 +35,7 @@ def main():
  (out/'backend-input.json').write_bytes(listing)
  oracle.backend_fixture(json.loads(listing))
  if args[0].startswith('LD_LIBRARY_PATH='):env['LD_LIBRARY_PATH']=args.pop(0).split('=',1)[1]
- assert args[args.index('-accel')+1]=='kvm' and args[args.index('-m')+1]=='8192M' and args[args.index('-smp')+1]=='1'
+ assert args[args.index('-accel')+1]=='kvm' and args[args.index('-m')+1]=='8192M' and args[args.index('-smp')+1]=='4'
  assert 'aarch64' in args[0]
  expected=(boot/'qemu-binary.sha256').read_text().split()[0]
  if sha(Path(args[0]))!=expected:raise ValueError('frozen QEMU binary changed')

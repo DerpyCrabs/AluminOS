@@ -28,6 +28,10 @@ impl<'h,D:BlockDevice> Service<'h,D> {
         Ok(Self{channel,home,worker:RefCell::new(Some(worker)),phase:Cell::new(Phase::Ready)})
     }
     pub fn channel(&self)->&Channel<'h>{&self.channel}
+    pub fn share(&mut self,clients:&'static crate::personality_backend::NativeSchedulerAccess)->Result<(),Error>{
+        if self.phase.get()!=Phase::Ready{return Err(Error::State)}
+        self.channel.share(clients)
+    }
     /// Run on the retained home scheduler without an outer IRQ mask. The caller
     /// asks to stop only after it has stopped publishing new client work. Live
     /// handles, accepted requests and deferred closes still prevent shutdown.
