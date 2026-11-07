@@ -1,9 +1,9 @@
 //! Real ext4 qualification through libc's descriptor/cursor machinery.
-//! This scoped test adapter exposes only owned-file I/O; it is not an application
+//! This scoped adapter exposes mount-backed path and owned-file I/O; it is not an application
 //! mount or a replacement for the production platform/memory backend.
-use crate::{acpi_host::BootstrapHost, ext4_channel::Mask, ext4_native::{File, Directory}};
+use crate::{acpi_host::BootstrapHost, ext4_channel::Mask, ext4_native::{File, Directory, Mount}};
 use aluminos_native_services::{self as n, NativeServices};
-use core::{marker::PhantomData, ptr::NonNull, sync::atomic::AtomicI32};
+use core::{ptr::NonNull, sync::atomic::AtomicI32};
 
 enum NoPages {}
 // SAFETY: uninhabited type; the adapter never allocates or fabricates a page lease.
@@ -11,11 +11,12 @@ unsafe impl n::PageLease for NoPages {
     fn base(&self)->NonNull<u8>{match *self{}}
     fn bytes(&self)->usize{match *self{}}
 }
-struct Probe<'c,'h>{host:&'h BootstrapHost,now:n::Timestamp,cpu:usize,component:n::ComponentId,task:n::TaskId,_files:PhantomData<&'c ()>}
+struct Probe<'c,'h>{host:&'h BootstrapHost,now:n::Timestamp,cpu:usize,component:n::ComponentId,task:n::TaskId,mount:Mount<'c,'h>}
 // SAFETY: constructed and used only by the sole foreground qualification task.
 // Authentic host masks protect allocator access; file methods use the already
 // qualified channel, pin owners through waits, and never retain table locks.
-// No memory/namespace/futex capability is fabricated: unsupported calls fail.
+// Memory and futex capabilities remain unsupported; path calls use the real
+// mount policy and serialized filesystem owner.
 // This scoped probe is never published to IRQs, other CPUs or foreign code.
 unsafe impl<'c,'h:'c> NativeServices for Probe<'c,'h>{
     type Mask<'a>=Mask<'a> where Self:'a;
@@ -31,8 +32,12 @@ unsafe impl<'c,'h:'c> NativeServices for Probe<'c,'h>{
     fn map_file(&self,_:&Self::OwnedFile,_:u64,_:usize,_:n::MappingAccess,_:n::FileView)->n::Result<Self::Mapping>{Err(n::Error::Unsupported)}
     fn protect_mapping(&self,m:&mut Self::Mapping,_:n::MappingAccess)->n::Result<()>{match *m{}}
     fn release_mapping(&self,m:Self::Mapping)->n::Result<()>{match m{}}
-    fn open(&self,_:&[u8],_:n::OpenOptions)->n::Result<Self::OwnedFile>{Err(n::Error::Unsupported)}
-    fn relative_open(&self,_:&Self::OwnedFile,_:&[u8],_:n::OpenOptions)->n::Result<Self::OwnedFile>{Err(n::Error::Unsupported)}
+    fn open(&self,path:&[u8],options:n::OpenOptions)->n::Result<Self::OwnedFile>{
+        self.mount.open(core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,options,self.now)
+    }
+    fn relative_open(&self,directory:&Self::OwnedFile,path:&[u8],options:n::OpenOptions)->n::Result<Self::OwnedFile>{
+        self.mount.open_relative(directory,core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,options,self.now)
+    }
     fn snapshot_directory(&self,file:&Self::OwnedFile)->n::Result<Self::Directory>{file.snapshot_directory()}
     fn read_at(&self,file:&Self::OwnedFile,offset:u64,out:&mut[u8])->n::Result<usize>{file.read_at(offset,out)}
     fn write(&self,file:&Self::OwnedFile,at:n::WritePosition,data:&[u8])->n::Result<n::WriteResult>{file.write(at,data,self.now)}
@@ -59,14 +64,52 @@ unsafe impl<'c,'h:'c> NativeServices for Probe<'c,'h>{
 struct Table<'c,'h:'c> { host:&'h BootstrapHost, fds:Option<aluminos_libc_native_runtime::descriptors::Descriptors<File<'c,'h>,8,Directory<'h>>> }
 impl Drop for Table<'_,'_> {fn drop(&mut self){let _mask=Mask::new(self.host);drop(self.fds.take());}}
 
-pub fn qualify<'c,'h:'c>(host:&'h BootstrapHost,file:File<'c,'h>,directory:File<'c,'h>,now:n::Timestamp)->n::Result<()> {
+fn qualify_paths<'c,'h:'c>(backend:&Probe<'c,'h>,fds:&mut aluminos_libc_native_runtime::descriptors::Descriptors<File<'c,'h>,8,Directory<'h>>)->n::Result<()>{
+    use aluminos_libc_native_runtime::descriptors::SeekFrom;
+    let options=n::OpenOptions{access:n::Access::ReadWrite,create:true,exclusive:true,truncate:false,directory:false,follow_links:true,permissions:n::Permissions{read:true,write:true,execute:false}};
+    // The table is private to this task. Confirm capacity before namespace
+    // mutation; calls wait without holding an allocator mask or table lock.
+    let parent={let _mask=backend.mask();if fds.next_fd(6)?!=6{return Err(n::Error::HandleLimit)}fds.pin(4)?};
+    let result=(||{
+        let created=backend.relative_open(&parent,b"libc-created",options)?;
+        {let _mask=backend.mask();fds.adopt(6,created,options.access)?;}
+        let io={let _mask=backend.mask();fds.prepare_io(6)?};
+        let result=(||{
+            if io.write(backend,b"descriptor")?!=10{return Err(n::Error::Io)}
+            if !matches!(backend.relative_open(&parent,b"libc-created",options),Err(n::Error::AlreadyExists)){return Err(n::Error::Io)}
+            io.seek(backend,0,SeekFrom::Start)?;
+            let mut bytes=[0;10];if io.read(backend,&mut bytes)?!=10||&bytes!=b"descriptor"{return Err(n::Error::Io)}
+            Ok(())
+        })();
+        {let _mask=backend.mask();drop(io);fds.close(6)?;}result?;
+        let reopened=backend.open(b"/native/libc-created",n::OpenOptions{access:n::Access::Read,exclusive:false,..options})?;
+        {let _mask=backend.mask();fds.adopt(6,reopened,n::Access::Read)?;}
+        let io={let _mask=backend.mask();fds.prepare_io(6)?};
+        let result=(||{
+            let mut bytes=[0;10];if io.read(backend,&mut bytes)?!=10||&bytes!=b"descriptor"{return Err(n::Error::Io)}
+            if io.write(backend,b"X")!=Err(n::Error::BadHandle){return Err(n::Error::Io)}
+            Ok(())
+        })();
+        {let _mask=backend.mask();drop(io);fds.close(6)?;}result?;
+        parent.remove("libc-created",false,backend.now)?;
+        if !matches!(backend.relative_open(&parent,b"libc-created",n::OpenOptions{create:false,..options}),Err(n::Error::Missing)){return Err(n::Error::Io)}
+        Ok(())
+    })();
+    {let _mask=backend.mask();drop(parent);}result
+}
+
+pub fn qualify<'c,'h:'c>(host:&'h BootstrapHost,mount:Mount<'c,'h>,now:n::Timestamp)->n::Result<()> {
     use aluminos_libc_native_runtime::descriptors::{Descriptors,SeekFrom};
-    let backend=Probe{host,now,cpu:crate::arch::runtime::current_cpu_index().ok_or(n::Error::Denied)?,component:n::ComponentId::assigned(1)?,task:n::TaskId::assigned(1)?,_files:PhantomData};
+    let backend=Probe{host,now,cpu:crate::arch::runtime::current_cpu_index().ok_or(n::Error::Denied)?,component:n::ComponentId::assigned(1)?,task:n::TaskId::assigned(1)?,mount};
+    let options=n::OpenOptions{access:n::Access::ReadWrite,create:false,exclusive:false,truncate:false,directory:false,follow_links:true,permissions:n::Permissions{read:false,write:false,execute:false}};
+    let file=backend.open(b"/native/soft",options)?;
+    let directory=backend.open(b"/native",n::OpenOptions{access:n::Access::Read,directory:true,..options})?;
     // One client owns this local table; each operation pins under the mask and
     // performs real disk I/O after releasing it, like Runtime::file_io.
     let mut table=Table{host,fds:Some(Descriptors::default())};
     let fds=table.fds.as_mut().ok_or(n::Error::Io)?;
     {let _mask=backend.mask();fds.adopt(3,file,n::Access::ReadWrite)?;fds.adopt(4,directory,n::Access::Read)?;fds.duplicate(3,5,false)?;}
+    qualify_paths(&backend,fds)?;
     let io={let _mask=backend.mask();fds.prepare_io(3)?};
     let result=(||{
         let mut first=[0;2];if io.read(&backend,&mut first)?!=2||first!=[3,20]{return Err(n::Error::Io)}

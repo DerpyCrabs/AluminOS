@@ -179,11 +179,9 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
                     if append.metadata().map_err(|_| "append restore metadata")?.length != 4096 { return Err("append restore size") }
                     drop(append);
                     qualify_namespace(channel, thread, now)?;
-                    let file=crate::ext4_native::File::adopt(channel.open_owned(thread,"/native/soft",false).map_err(|_|"libc file open")?,1,
-                        aluminos_native_services::Access::ReadWrite,aluminos_native_services::Permissions{read:true,write:true,execute:false}).map_err(|_|"libc file adopt")?;
-                    let directory=crate::ext4_native::File::adopt(channel.open_owned(thread,"/native",true).map_err(|_|"libc directory open")?,1,
-                        aluminos_native_services::Access::Read,aluminos_native_services::Permissions{read:true,write:false,execute:true}).map_err(|_|"libc directory adopt")?;
-                    crate::ext4_libc::qualify(host,file,directory,now).map_err(|_|"libc descriptors")?;
+                    let mount=crate::ext4_native::Mount::new(channel,thread,1,1000,1000,
+                        aluminos_native_services::Permissions{read:true,write:true,execute:true});
+                    crate::ext4_libc::qualify(host,mount,now).map_err(|_|"libc mount descriptors")?;
                     Ok(())
                 })();
                 if let Err(error) = result { failure.set(Some(error)); }
