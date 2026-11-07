@@ -19,7 +19,17 @@
      HashTable<NonnullRefPtr<Requests::Request>> m_active_requests;
 --- a/Libraries/LibWeb/Loader/ResourceLoader.cpp
 +++ b/Libraries/LibWeb/Loader/ResourceLoader.cpp
-@@ -122,6 +122,22 @@
+@@ -83,6 +83,9 @@
+     for (auto& entry : loader->m_site_request_clients)
+         close_client(entry.value);
+     loader->m_site_request_clients.clear();
++    for (auto& entry : loader->m_native_profile_clients)
++        close_client(entry.value);
++    loader->m_native_profile_clients.clear();
+ }
+ #endif
+ 
+@@ -122,6 +125,22 @@
          vm.set_source_text_syntaxes(JS::VM::StackFrameSyntax::AtSign, JS::VM::NativeFunctionSourceSyntax::MultiLine);
  }
  
