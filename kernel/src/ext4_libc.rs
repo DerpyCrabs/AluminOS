@@ -84,6 +84,45 @@ pub fn qualify<'c,'h:'c>(host:&'h BootstrapHost,file:File<'c,'h>,directory:File<
             Ok(())
         })();
         {let _mask=backend.mask();drop(alias);drop(positional);}result?;
+        // Exercise growth through the real shared cursor, including O_APPEND.
+        // Keep the fixture intact for the independent host content/fsck oracle.
+        let file={let _mask=backend.mask();fds.pin(3)?};
+        let result=(||{
+            let length=backend.metadata(&file)?.length;
+            if length!=4096{return Err(n::Error::Io)}
+            io.seek(&backend,-2,SeekFrom::End)?;
+            let mut tail=[0;2];if io.read(&backend,&mut tail)?!=2{return Err(n::Error::Io)}
+            io.seek(&backend,-2,SeekFrom::End)?;
+            if io.write(&backend,b"EXT4")?!=4||io.seek(&backend,0,SeekFrom::Current)?!=length+2{return Err(n::Error::Io)}
+            if backend.metadata(&file)?.length!=length+2{return Err(n::Error::Io)}
+            {let _mask=backend.mask();fds.set_flags(5,0o2000)?;}
+            let append={let _mask=backend.mask();fds.prepare_io(3)?};
+            let result=(||{
+                // Shared O_APPEND ignores the current cursor but publishes the
+                // committed end position back to every duplicate description.
+                append.seek(&backend,0,SeekFrom::Start)?;
+                if append.write(&backend,b"tail")?!=4{return Err(n::Error::Io)}
+                if io.seek(&backend,0,SeekFrom::Current)?!=length+6{return Err(n::Error::Io)}
+                backend.sync_file(&file,true)?;
+                io.seek(&backend,length as i64-2,SeekFrom::Start)?;
+                let mut bytes=[0;8];if io.read(&backend,&mut bytes)?!=8||&bytes!=b"EXT4tail"{return Err(n::Error::Io)}
+                Ok(())
+            })();
+            {let _mask=backend.mask();drop(append);fds.set_flags(3,0)?;}result?;
+            // A rejected gap write leaves the shared cursor and inode intact.
+            io.seek(&backend,1,SeekFrom::End)?;
+            if io.write(&backend,b"x")!=Err(n::Error::Unsupported)||io.seek(&backend,0,SeekFrom::Current)?!=length+7{return Err(n::Error::Io)}
+            if backend.metadata(&file)?.length!=length+6{return Err(n::Error::Io)}
+            backend.truncate_file(&file,length)?;
+            if io.seek(&backend,0,SeekFrom::Current)?!=length+7{return Err(n::Error::Io)}
+            let mut byte=[0;1];if io.read(&backend,&mut byte)?!=0{return Err(n::Error::Io)}
+            io.seek(&backend,length as i64-2,SeekFrom::Start)?;
+            if io.write(&backend,&tail)?!=2{return Err(n::Error::Io)}
+            backend.sync_file(&file,false)?;
+            if backend.metadata(&file)?.length!=length{return Err(n::Error::Io)}
+            Ok(())
+        })();
+        {let _mask=backend.mask();drop(file);}result?;
         // A pinned description remains usable after every descriptor closes.
         {let _mask=backend.mask();fds.close(3)?;fds.close(5)?;}
         if io.seek(&backend,0,SeekFrom::Start)?!=0{return Err(n::Error::Io)}
