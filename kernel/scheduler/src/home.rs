@@ -170,6 +170,34 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn retained_thread_access_resolves_each_executing_home() {
+        use crate::Thread;
+        let domain=crate::wait::WaitDomain::new(4,2,Arc::new(Notify)).unwrap();
+        // SAFETY: the model changes CPU identity only between calls; it never
+        // dispatches a task or retains a scheduler reference across calls.
+        let homes=Box::leak(Box::new(unsafe{Homes::<ModelHost>::new(domain.clone(),2,cpu)}.unwrap()));
+        let access=Access::Homes(homes);
+        let mut identities=std::vec![];
+        for id in 0..2 {
+            CPU.set(Some(id));
+            let scheduler=unsafe{Scheduler::new_on_cpu(ModelHost(id),1,domain.clone(),id)}.unwrap();
+            let scheduler=Box::leak(unsafe{Pin::into_inner_unchecked(scheduler)});
+            homes.install(scheduler).unwrap();
+            identities.push((scheduler.scheduler_id(),scheduler.id()));
+        }
+        assert_ne!(identities[0].0,identities[1].0);
+        let token=crate::WaitToken::new().unwrap();
+        for id in [0,1,0,1] {
+            CPU.set(Some(id));
+            assert_eq!((access.scheduler_id(),access.id()),identities[id]);
+            assert_eq!(access.wake(&token,true),0);
+        }
+        CPU.set(None);
+        assert!(access.current().is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||access.id())).is_err());
+    }
 }
 
 /// Shared interfaces can retain a sole-CPU reference or an authenticated home
@@ -191,5 +219,34 @@ impl<H:Host> Access<H> {
     /// current CPU on every access and fails before any unknown-slot dereference.
     pub fn current(&self)->Result<&'static Scheduler<'static,H>,Error>{
         match self {Self::Local(scheduler)=>Ok(*scheduler),Self::Homes(homes)=>homes.current()}
+    }
+}
+
+/// Resolve the executing CPU for each operation. A shared filesystem client
+/// can retain this access instead of retaining the scheduler that opened a
+/// descriptor. This never accesses a remote scheduler's execution context.
+impl<H:Host> crate::Thread for Access<H> {
+    fn scheduler_id(&self)->crate::ThreadId {
+        crate::Thread::scheduler_id(self.current().expect("authenticated scheduler access"))
+    }
+    fn id(&self)->crate::ThreadId {
+        crate::Thread::id(self.current().expect("authenticated scheduler access"))
+    }
+    fn yield_now(&self) {
+        crate::Thread::yield_now(self.current().expect("authenticated scheduler access"))
+    }
+    fn join(&self,handle:&mut crate::JoinHandle)->Result<crate::Exit,Error> {
+        crate::Thread::join(self.current()?,handle)
+    }
+    fn wait(&self,token:&crate::WaitToken,deadline:Option<u64>,unchanged:&mut dyn FnMut()->bool)->crate::WaitResult {
+        crate::Thread::wait(self.current().expect("authenticated scheduler access"),token,deadline,unchanged)
+    }
+    fn wake(&self,token:&crate::WaitToken,all:bool)->usize {
+        crate::Thread::wake(self.current().expect("authenticated scheduler access"),token,all)
+    }
+    unsafe fn exit(&self,result:crate::Exit)->! {
+        // SAFETY: caller supplies Thread::exit's foreign-stack retirement proof;
+        // current() authenticates the executing CPU before forwarding it.
+        unsafe {crate::Thread::exit(self.current().expect("authenticated scheduler access"),result)}
     }
 }
