@@ -51,6 +51,9 @@ pub struct Backend {
     pub allocation_hook: Cell<Option<fn(&Backend)>>,
     pub open_hook: Cell<Option<fn(&Backend)>>,
     pub relative_open_hook: Cell<Option<fn(&Backend)>>,
+    pub remove_hook: Cell<Option<fn(&Backend)>>,
+    pub removed: RefCell<Vec<(Vec<u8>,bool)>>,
+    pub remove_result: Cell<Result<()>>,
     pub mkdir_hook: Cell<Option<fn(&Backend)>>,
     pub created_directories: RefCell<Vec<(Vec<u8>, Permissions)>>,
     pub metadata_error: Cell<Option<Error>>,
@@ -95,6 +98,7 @@ impl Backend {
             allocation_hook: Cell::new(None),
             open_hook: Cell::new(None),
             relative_open_hook: Cell::new(None),
+            remove_hook:Cell::new(None), removed:RefCell::new(Vec::new()), remove_result:Cell::new(Ok(())),
             mkdir_hook: Cell::new(None), created_directories: RefCell::new(Vec::new()),
             metadata_error: Cell::new(None), path_error: Cell::new(None), deny_search: Cell::new(false),
             mapping_hook: Cell::new(None),
@@ -165,6 +169,18 @@ unsafe impl NativeServices for Backend {
         }
         full.extend_from_slice(path);
         self.open(&full, options)
+    }
+    fn remove(&self,path:&[u8],directory:bool)->Result<()> {
+        assert_eq!(self.depth.get(),0);
+        if let Some(hook)=self.remove_hook.take(){hook(self)}
+        self.removed.borrow_mut().push((path.to_vec(),directory));self.remove_result.get()
+    }
+    fn relative_remove(&self,parent:&File,path:&[u8],directory:bool)->Result<()> {
+        assert_eq!(self.depth.get(),0);
+        if let Some(hook)=self.remove_hook.take(){hook(self)}
+        if parent.kind!=FileKind::Directory{return Err(Error::NotDirectory)}
+        let mut full=parent.path.clone();if full.last()!=Some(&b'/'){full.push(b'/')};full.extend_from_slice(path);
+        self.remove(&full,directory)
     }
     fn create_directory(&self, path: &[u8], permissions: Permissions) -> Result<()> {
         assert_eq!(self.depth.get(),0);

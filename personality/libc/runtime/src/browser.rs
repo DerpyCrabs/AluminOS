@@ -290,6 +290,29 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             other => code(other),
         }
     }
+    pub unsafe fn unlinkat(&self, fd:i32, path:*const c_char, flags:i32)->i32 {
+        self.check();
+        code((|| {
+            if flags & !0x200 != 0 { return Err(Error::Invalid) }
+            let path=unsafe { string(path,PATH_MAX) }?;
+            if path.is_empty(){return Err(Error::Missing)}
+            let mut scratch=[0;PATH_MAX];
+            let (parent,length)=self.state(|s|->Result<_>{
+                if path[0]==b'/'{return Ok((None,0))}
+                if fd != -100{return Ok((Some(s.fds.pin(fd)?),0))}
+                if let Some(cwd)=&s.cwd{return Ok((Some(Arc::clone(cwd)),0))}
+                Ok((None,absolute(&s.cwd_path[..s.cwd_len],path,&mut scratch)?.len()))
+            })?;
+            let result=(||{
+                if let Some(parent)=&parent{
+                    if self.backend.metadata(parent)?.kind!=FileKind::Directory{return Err(Error::NotDirectory)}
+                    self.backend.relative_remove(parent,path,flags==0x200)
+                }else{self.backend.remove(if length==0{path}else{&scratch[..length]},flags==0x200)}
+            })();
+            {let _mask=self.backend.mask();drop(parent);}
+            result
+        })())
+    }
     pub unsafe fn mkdir(&self, path: *const c_char, mode: u32) -> i32 {
         self.check();
         code((|| {

@@ -629,7 +629,7 @@ macro_rules! export_runtime {
         #[unsafe(no_mangle)]
         #[allow(unused_variables)]
         pub unsafe extern "C" fn aluminos_libc_v1_Rmdir(path: *const core::ffi::c_char) -> i32 {
-            $slot.get().unsupported()
+            unsafe { $slot.get().unlinkat(-100, path, 0x200) }
         }
         #[unsafe(no_mangle)]
         #[allow(unused_variables)]
@@ -700,7 +700,7 @@ macro_rules! export_runtime {
             path: *const core::ffi::c_char,
             flags: i32,
         ) -> i32 {
-            $slot.get().unsupported()
+            unsafe { $slot.get().unlinkat(fd, path, flags) }
         }
         #[unsafe(no_mangle)]
         #[allow(unused_variables)]
