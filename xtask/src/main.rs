@@ -534,7 +534,7 @@ fn classify_image(
 
 // Shared by preflight and launch: never guess a different executable on failure.
 fn standard_x86_qemu(case: ImageCase, mut lookup: impl FnMut(&str)->Option<PathBuf>) -> Result<(PathBuf,PathBuf,&'static str)> {
-    let (variable, default, pin) = if case.is_smp() {
+    let (variable, default, pin) = if case.uses_smp_qemu() {
         ("QEMU_SMP_ROOT", "qemu-tsc-deadline-smp", "qemu_smp_binary")
     } else if case.uses_network() {
         ("QEMU_NETWORK_ROOT", "qemu-tsc-deadline-net-header", "qemu_network_binary")
@@ -767,25 +767,6 @@ fn boot_once(
         args.extend(["-L".into(), roms.to_string_lossy().into_owned()]);
         binary
     };
-    if let Some((disk,_))=supplied_boot {
-        let volume=block_disk.as_ref().ok_or("missing GPT root volume")?.path();
-        args=disk.arguments(arch,fat,volume,&args)?;
-    }
-    let mut cmd = Command::new(&binary);
-    if case.uses_browser_audio() || (arch==Arch::X86_64 && case==ImageCase::Audio) {
-        let slirp=PathBuf::from(env::var_os("ALUMINOS_AUDIO_SLIRP").ok_or("audio slirp path")?);
-        cmd.env("LD_LIBRARY_PATH",slirp.parent().ok_or("audio slirp parent")?);
-    }
-    if arch == Arch::Aarch64 { cmd.current_dir(&logs); }
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(fs::File::create(logs.join("serial.log"))?)
-        .stderr(fs::File::create(logs.join("qemu.stderr.log"))?);
-    fs::write(logs.join("command.txt"), format!("{cmd:?}\n"))?;
-    let mut version_command=Command::new(&binary);
-    if case.uses_browser_audio() {version_command.env("LD_LIBRARY_PATH",PathBuf::from(env::var_os("ALUMINOS_AUDIO_SLIRP").ok_or("audio slirp path")?).parent().ok_or("audio slirp parent")?);}
-    let version = version_command.arg("--version").output()?;
-    fs::write(logs.join("qemu-version.txt"), version.stdout)?;
     let mut https_fixture = if case.uses_network() && (!case.is_runtime_benchmark() || matches!(case, ImageCase::SmpForeign | ImageCase::SmpBrowserOwner | ImageCase::SmpHttpStress)) {
         let directory = logs.join("https");
         fs::create_dir(&directory)?;
@@ -832,6 +813,29 @@ fn boot_once(
             fs::copy(logs.join("firmware.sha256"), logs.join("network-firmware-input.sha256"))?;
         }
     }
+    let fresh_boot=if matches!(case,ImageCase::BrowserExt4|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4) {
+        Some(xtask::boot_disk::BootDisk::create(root,&logs,fat,block_disk.as_ref().ok_or("missing GPT root")?.path(),arch)?)
+    }else{None};
+    let boot_disk=supplied_boot.map(|(disk,_)|disk).or(fresh_boot.as_ref());
+    if let Some(disk)=boot_disk {
+        let volume=block_disk.as_ref().ok_or("missing GPT root volume")?.path();
+        args=disk.arguments(arch,fat,volume,&args)?;
+    }
+    let mut cmd = Command::new(&binary);
+    if case.uses_browser_audio() || (arch==Arch::X86_64 && case==ImageCase::Audio) {
+        let slirp=PathBuf::from(env::var_os("ALUMINOS_AUDIO_SLIRP").ok_or("audio slirp path")?);
+        cmd.env("LD_LIBRARY_PATH",slirp.parent().ok_or("audio slirp parent")?);
+    }
+    if arch == Arch::Aarch64 { cmd.current_dir(&logs); }
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(logs.join("serial.log"))?)
+        .stderr(fs::File::create(logs.join("qemu.stderr.log"))?);
+    fs::write(logs.join("command.txt"), format!("{cmd:?}\n"))?;
+    let mut version_command=Command::new(&binary);
+    if case.uses_browser_audio() {version_command.env("LD_LIBRARY_PATH",PathBuf::from(env::var_os("ALUMINOS_AUDIO_SLIRP").ok_or("audio slirp path")?).parent().ok_or("audio slirp parent")?);}
+    let version = version_command.arg("--version").output()?;
+    fs::write(logs.join("qemu-version.txt"), version.stdout)?;
     let mut image_files = vec![fat.join("kernel"), fat.join("limine.conf"), fat.join("launch-contract")];
     image_files.push(fat.join("EFI/BOOT").join(if arch == Arch::X86_64 { "BOOTX64.EFI" } else { "BOOTAA64.EFI" }));
     if case.uses_network() {
@@ -1082,8 +1086,8 @@ fn boot_once(
         let boot_check=Command::new("sha256sum").arg("--check").arg(logs.join("image.sha256")).current_dir(fat).output()?;
         fs::write(logs.join("block-boot-image-check.txt"),&boot_check.stdout)?;
         if !boot_check.status.success(){return Err("read-only firmware boot image changed".into());}
-        if let Some((disk,_))=supplied_boot {
-            if serial.lines().filter(|line|*line=="AluminOS: GPT root identity=verified copies=consistent scope=partition").count()!=1{return Err("missing GPT root admission".into())}
+        if let Some(disk)=boot_disk {
+            if case==ImageCase::Ext4Namespace && serial.lines().filter(|line|*line=="AluminOS: GPT root identity=verified copies=consistent scope=partition").count()!=1{return Err("missing GPT root admission".into())}
             let extracted=disk.extract(root,&logs)?;
             block_disk.as_mut().ok_or("missing root oracle")?.import_root(&extracted)?;
         }
@@ -1555,7 +1559,7 @@ fn run() -> Result<()> {
     }
     enforce_runner(&action, &target, selected_case)?;
     let root = root();
-    if action=="run" && selected_case==Some(ImageCase::Ext4Namespace) {xtask::boot_disk::preflight(&root)?;}
+    if action=="run" && matches!(selected_case,Some(ImageCase::Ext4Namespace|ImageCase::BrowserExt4|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4)) {xtask::boot_disk::preflight(&root)?;}
     fs::create_dir_all(root.join("target/xtask"))?;
     let build_lock = fs::File::create(root.join("target/xtask/build.lock"))?;
     build_lock.lock()?;
@@ -1788,6 +1792,12 @@ mod evidence_tests {
 
     #[test]
     fn browser_preflight_and_launch_share_qemu_selection() {
+        for case in [ImageCase::BrowserExt4,ImageCase::ProfileExt4,ImageCase::CxxExt4,ImageCase::GitExt4] {
+            let (binary,_,pin)=standard_x86_qemu(case,|key|(key=="QEMU_SMP_ROOT").then(||PathBuf::from("/smp"))).unwrap();
+            assert_eq!(binary,Path::new("/smp/build/qemu-system-x86_64"));
+            assert_eq!(pin,"qemu_smp_binary");
+            assert!(standard_x86_qemu(case,|key|(key=="QEMU_NETWORK_ROOT").then(||PathBuf::from("/old"))).is_err());
+        }
         assert!(require_current_skia(true).is_ok());
         assert!(require_current_skia(false).is_err());
         for case in [ImageCase::Browser,ImageCase::BrowserGoogle] {

@@ -216,7 +216,7 @@ pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -
             }else{base.extend_from_slice(&args[i..i+2]);}i+=2;
         }
         if disks!=1||devices!=1{return Err("exactly one owned ext4 disk required")}
-        return validate_network_framebuffer(arch,if case==ImageCase::BrowserExt4{ImageCase::BrowserGoogle}else{ImageCase::Cxx},&base)
+        return validate_network_framebuffer(arch,case,&base)
     }
 
     if case.uses_browser_audio() {
@@ -232,17 +232,17 @@ pub fn validate_network_for_case(arch: Arch, case: ImageCase, args: &[String]) -
 fn validate_network_framebuffer(arch: Arch, case: ImageCase, args: &[String]) -> Result<(), &'static str> {
     if !case.uses_network() { return Err("non-network image case"); }
     let memory = if arch == Arch::X86_64 && matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4) { "1024M" }
-    else if case==ImageCase::BrowserAudio {audio_browser_memory()?} else if case.uses_large_browser_profile() {
+    else if case==ImageCase::BrowserSmp {"8192M"} else if case==ImageCase::BrowserAudio {audio_browser_memory()?} else if case.uses_large_browser_profile() {
         if arch != Arch::Aarch64 && !matches!(case,ImageCase::BrowserExt4|ImageCase::BrowserGoogle|ImageCase::BrowserGpu|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia) { return Err("unsupported large browser profile on x86"); }
         "8192M"
     } else { "512M" };
-    if arch==Arch::X86_64&&matches!(case,ImageCase::BrowserSmp|ImageCase::BrowserDesktopMedia) {
+    if arch==Arch::X86_64&&case.uses_smp_qemu() {
         let mut baseline=args.to_vec();
         let i=baseline.iter().position(|a|a=="-accel").ok_or("missing accelerator")?;
         if baseline.get(i+1).map(String::as_str)!=Some("tcg,thread=single"){return Err("SMP network requires reviewed single-thread TCG");}baseline[i+1]="tcg".into();
         let i=baseline.iter().position(|a|a=="-cpu").ok_or("missing CPU")?;
         if baseline.get(i+1).map(String::as_str)!=Some(crate::network::SMP_CPU){return Err("changed SMP network CPU");}baseline[i+1]=crate::network::CPU.into();
-        return validate_network_memory(arch,&baseline,"8192M","4");
+        return validate_network_memory(arch,&baseline,memory,"4");
     }
     validate_network_memory(arch, args, memory, "4")
 }

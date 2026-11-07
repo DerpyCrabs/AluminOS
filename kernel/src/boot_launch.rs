@@ -38,12 +38,7 @@ pub fn capture() -> Option<Verified> {
     #[cfg(feature = "test-browser")]
     let resources = crate::browser_resources::authenticate(unique("aluminos-browser-resources-v1")?)?;
     #[cfg(feature="native-ext4")]
-    {
-        let count=modules.iter().filter(|m|m.cmdline()=="aluminos-root-volume-v1").count();
-        if count>0 {crate::boot_root::capture(unique("aluminos-root-volume-v1")?)?;}
-        #[cfg(feature="test-ext4-namespace")]
-        if count!=1 {return None;}
-    }
+    crate::boot_root::capture(unique("aluminos-root-volume-v1")?)?;
     Some(Verified {
         #[cfg(feature = "test-browser")]
         resources,

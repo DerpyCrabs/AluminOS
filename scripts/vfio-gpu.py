@@ -261,6 +261,8 @@ def browser_arguments(args):
 class BrowserVolume:
     """One owned disposable filesystem, retained across every cycle of a run."""
     def __init__(self, root, esp, directory, profile=False):
+        self.root=root
+        self.boot_path=None
         self.profile=profile
         self.nonce=secrets.token_hex(16) if profile else None
         self.phase=None
@@ -280,14 +282,42 @@ class BrowserVolume:
             raise RuntimeError('invalid owned browser root volume')
         return info.st_dev, info.st_ino, info.st_size
 
-    def arguments(self):
+    def prepare_boot(self,esp,directory):
+        self.check_identity()
+        path=directory/'boot-disk.raw'
+        result=run('python3',str(self.root/'toolchains/boot/image.py'),
+                   '--fat',str(esp),'--root',str(self.path),'--output',str(path),capture_output=True)
+        (directory/'boot-disk-build.log').write_bytes(result.stdout+result.stderr)
+        self.manifest=directory/'boot-disk.json'
+        self.manifest.write_text(json.dumps(json.loads(result.stdout.splitlines()[-1]),indent=2))
+        self.boot_path=path
+        self.boot_identity=self.boot_path.stat()
+
+    def check_identity(self):
         if self._identity() != self.identity or ',' in str(self.path):
             raise RuntimeError('browser root volume replaced or resized')
-        return ['-drive', f'if=none,id=rootfs,format=raw,cache=writeback,file={self.path}',
+
+    def arguments(self):
+        self.check_identity()
+        if self.boot_path is None:raise RuntimeError('browser requires prepared GPT image')
+        info=self.boot_path.lstat()
+        old=self.boot_identity
+        if (info.st_dev,info.st_ino,info.st_size,info.st_mode)!=(old.st_dev,old.st_ino,old.st_size,old.st_mode):
+            raise RuntimeError('browser GPT image replaced or resized')
+        if ',' in str(self.boot_path):raise RuntimeError('invalid GPT path')
+        return ['-drive', f'if=none,id=rootfs,format=raw,cache=writeback,file={self.boot_path}',
                 '-device', 'virtio-blk-pci,disable-legacy=on,disable-modern=off,drive=rootfs']
 
     def verify(self, directory):
         self.arguments()
+        extracted=directory/'root-after.raw'
+        result=run('python3',str(self.root/'toolchains/boot/extract.py'),str(self.boot_path),str(self.manifest),str(extracted),capture_output=True)
+        (directory/'boot-disk-verify.log').write_bytes(result.stdout+result.stderr)
+        if extracted.stat().st_size!=self.identity[2]:raise RuntimeError('GPT root size changed')
+        import shutil
+        with extracted.open('rb') as source,self.path.open('r+b') as target:
+            shutil.copyfileobj(source,target);target.flush();os.fsync(target.fileno())
+        self.check_identity()
         arguments=['python3', str(self.tool), '--verify', str(self.bundle), self.digest, str(self.path)]
         if self.profile:arguments+=['--profile','--nonce',self.nonce]
         result = subprocess.run(arguments, capture_output=True)
@@ -1320,11 +1350,12 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         # Record the actual immutable boot inputs, including this invocation's TLS roots.
         manifest = validate_native_esp(esp, Path(__file__).resolve().parents[1], browser, mesa)
         (directory/'image-manifest.json').write_text(json.dumps(manifest, indent=2))
-    if esp is not None:
+    if esp is not None and not browser:
         args += ['-drive', f'if=none,id=esp,format=raw,readonly=on,file=fat:ro:{esp}',
                  '-device', 'virtio-blk-pci,drive=esp']
     if browser:
         if root_volume is None: raise RuntimeError('browser requires its owned persistent root volume')
+        root_volume.prepare_boot(esp,directory)
         args += root_volume.arguments()
     (directory/'command.json').write_text(json.dumps(args, indent=2))
     qmp = None
@@ -1803,6 +1834,7 @@ def main():
     if os.geteuid() != 0:
         p.error('run via sudo')
     root = Path(__file__).resolve().parents[1]
+    if opts.browser:run('python3',str(root/'toolchains/boot/image.py'),'--check-tools')
     out = root/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}'
     out.mkdir(parents=True)
     print(f'Invocation: {out}', flush=True)

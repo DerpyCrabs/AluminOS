@@ -9,10 +9,11 @@ use aluminos_scheduler::{Exit,RunResult,Task,Thread,WaitToken};
 use aluminos_block::BlockDevice;
 use crate::{acpi_host::BootstrapHost,frame_owner::Frames,personality_backend::NativeScheduler,thread_runtime::{PageStack,ProbeTls}};
 type Transport=aluminos_virtio::block::Driver<crate::virtio_device::Backend>;
-type Device=aluminos_block::cache::Cache<Transport>;
+type Device=aluminos_block::cache::Cache<aluminos_block::partition::Partition<Transport>>;
 type Owner=aluminos_ext4::owner::Owner<Device>;
 pub fn mount(device:Transport,host:&BootstrapHost,cache_bytes:usize)->Result<Owner,&'static str>{
     if device.geometry().read_only{return Err("ext4 read-only transport")}
+    let device=crate::boot_root::open(device,||host.now_ns())?;
     let device=Device::new(device,cache_bytes).map_err(|_|"ext4 block cache admission")?;
     let mut mount=aluminos_ext4::ReadMount::start(device).map_err(|_|"ext4 mount start")?;
     let deadline=host.now_ns().saturating_add(5_000_000_000);

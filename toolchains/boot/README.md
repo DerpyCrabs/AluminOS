@@ -24,6 +24,12 @@ scripts/remote.sh run --runner spark-3 --target aarch64 --case ext4-namespace --
 Evidence is retained under `target/remote-evidence/<runner>/`; the runner's
 invocation directory retains `boot-disk.raw` and `boot-disk.json`. Each boot
 has separate serial logs, outcome, extracted root and host verification results.
-Other profiles have not yet migrated to this GPT path. Native physical storage
-on Mind still requires a controller driver after ExitBootServices; passing this
-VM gate does not establish physical boot support.
+Persistent application profiles (`profile-ext4`, `cxx-ext4`, `git-ext4`,
+`browser-ext4`) and the VFIO browser runner also use GPT. Their fixture stages
+package the retained ext4 contents with the current boot inputs; browser TLS
+inputs can change between stages. This differs from the namespace gate above,
+which reuses the identical GPT image without host writes between boots.
+Runtime mounting requires the boot root GUID; it has no raw-volume fallback.
+
+Native physical storage on Mind still requires a controller driver after
+ExitBootServices; passing VM gates does not establish physical boot support.

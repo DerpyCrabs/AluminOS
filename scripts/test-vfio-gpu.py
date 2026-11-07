@@ -454,7 +454,14 @@ class AssignmentTests(unittest.TestCase):
             with patch.object(v,'run',side_effect=create) as launch:
                 volume=v.BrowserVolume(root,esp,root)
             self.assertEqual(launch.call_count,1)
+            with self.assertRaises(RuntimeError):volume.arguments()
+            def prepare(*args,**kwargs):
+                image=Path(args[-1]);image.write_bytes(b'GPT image')
+                return type('Result',(),dict(stdout=b'{}',stderr=b''))()
+            with patch.object(v,'run',side_effect=prepare):volume.prepare_boot(esp,root)
             first=volume.arguments()
+            self.assertIn('boot-disk.raw',first[1])
+            self.assertNotIn('browser-root.raw',first[1])
             self.assertEqual(volume.arguments(),first)
             self.assertIn('cache=writeback',first[1])
             self.assertEqual(first[3],'virtio-blk-pci,disable-legacy=on,disable-modern=off,drive=rootfs')

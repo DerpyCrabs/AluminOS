@@ -419,7 +419,7 @@ pub fn qemu_args_for_case(
     case: ImageCase,
 ) -> Vec<String> {
     let mut args = qemu_args(arch, fat, code, vars);
-    if case.is_smp() {
+    if case.uses_smp_qemu() {
         if arch == Arch::X86_64 {
             let accel=args.iter().position(|arg|arg=="-accel").unwrap();
             args[accel+1]="tcg,thread=single".into();
@@ -468,7 +468,7 @@ pub fn qemu_args_for_case(
     if case.uses_network() {
         if arch == Arch::X86_64 {
             let cpu = args.iter().position(|a| a == "-cpu").unwrap();
-            args[cpu + 1] = if case.is_smp(){network::SMP_CPU}else{network::CPU}.into();
+            args[cpu + 1] = if case.uses_smp_qemu(){network::SMP_CPU}else{network::CPU}.into();
         }
         args.extend(["-netdev", "user,id=net0", "-device", network::DEVICE].map(str::to_owned));
     }

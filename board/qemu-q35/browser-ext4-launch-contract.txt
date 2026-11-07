@@ -1,9 +1,10 @@
 AluminOS trusted launch v4
 board=qemu-q35-8.2
-qemu-sha256=6ad09891e964cef55a10db8b86f238d6f3162bb84010bcf9f752b75d20985147
+qemu-sha256=588251a9f278946869b9f74f7a65854c377f86021cf244fb9a389ed657ecb37c
 memory=8192MiB
 cpus=4
-cpu=Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,rdrand=on,enforce
+accel=tcg,thread=single
+cpu=Nehalem-v1,tcg-tsc-deadline=on,tcg-tsc-deadline-smp=on,tsc-deadline=on,tsc-frequency=1000000000,rdrand=on,enforce
 entropy=host-crypto-rdrand-no-seed-or-replay
 pci=direct-built-in-emulated-devices
 remappers=none
@@ -32,7 +33,7 @@ ovmf-code-sha256=6e527194bc808337734b2a9aaf2664e509f0668d0a6c29790857a8c0cefc4cb
 ovmf-pristine-vars-sha256=5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e
 limine-efi-sha256=8a7214bfd8b9a044b780f1e71b2752dc12ecc25c06b9cf39ac6a0a341c802282
 qemu-rom-manifest-sha256=ec54e007def69f4a8bc4dbbb48944b1dfd766e880fa75b8f7e077d26be389db4
-boot-media=generated-closed-read-only-fat
+boot-media=owned-gpt-fat32-esp-ext4-root
 boot-vars=fresh-pinned-template
 external-efi-and-option-roms=absent
 boot-intervention=forbidden
@@ -42,5 +43,5 @@ block-firmware-exitboot=reset-before-memory-reuse
 block-firmware-source-sha256=08502d1e84b1d786a9e38e231c3dfd1044e48eb6c548a63eff2d7ad4cc904b06
 block-qemu-reset-source-sha256=9a772b903cca961b780ca1da49a990dc6b55651900606b5a7abf7fb6ba1ecc9a
 block-test-disk=fresh-owned-ext4-134217728-bytes
-block-boot1001=read-only-unclaimed
+block-root=boot-module-guid-validated-gpt-partition
 block-mode=read-write

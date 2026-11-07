@@ -241,6 +241,7 @@ impl ImageCase {
         }
     }
     pub const fn is_preserved_browser(self)->bool {matches!(self,Self::Browser|Self::BrowserSmp)}
+    pub const fn uses_smp_qemu(self)->bool {self.is_smp() || matches!(self,Self::BrowserExt4|Self::ProfileExt4|Self::CxxExt4|Self::GitExt4)}
     pub const fn is_block(self)->bool {matches!(self,Self::BrowserExt4|Self::ProfileExt4|Self::CxxExt4|Self::GitExt4|Self::Ext4Namespace|Self::Ext4Replay|Self::Ext4Read|Self::Block|Self::BlockReadOnly|Self::BlockShortUsed|Self::BlockBadId|Self::BlockTimeout)}
     pub const fn block_read_only(self)->bool {self.is_block() && !matches!(self,Self::BrowserExt4|Self::ProfileExt4|Self::CxxExt4|Self::GitExt4|Self::Block|Self::Ext4Replay|Self::Ext4Namespace)}
     pub const fn block_fault(self)->Option<&'static str>{match self{Self::BlockShortUsed=>Some("short-used"),Self::BlockBadId=>Some("bad-used-id"),Self::BlockTimeout=>Some("timeout"),_=>None}}
