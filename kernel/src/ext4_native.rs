@@ -61,6 +61,21 @@ impl<'c,'h> Mount<'c,'h>{
             Error::Exhausted=>aluminos_ext4::Error::Io(aluminos_block::Error::Resources),_=>aluminos_ext4::Error::Unsupported});
         self.finish(parent.open_or_create_checked(name,create,self.access(options)?,options.follow_links),options,now)
     }
+    pub fn remove(&self,path:&str,directory:bool,now:Timestamp)->native::Result<()>{
+        if !self.maximum.write{return Err(Error::Denied)}
+        let (seconds,nanos)=mutation_time(now)?;let (prefix,name)=Self::parent_name(path,true)?;
+        let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3};
+        let parent=self.channel.open_owned_checked(self.thread,prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
+        parent.remove_checked(name,directory,seconds,nanos,access).map_err(error)
+    }
+    pub fn relative_remove(&self,parent:&File<'c,'h>,path:&str,directory:bool,now:Timestamp)->native::Result<()>{
+        if !self.maximum.write||parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
+        parent.directory_authority(false)?;
+        let (seconds,nanos)=mutation_time(now)?;let (prefix,name)=Self::parent_name(path,false)?;
+        let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3};
+        let parent=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
+        parent.remove_checked(name,directory,seconds,nanos,access).map_err(error)
+    }
     fn grants(&self,stat:aluminos_ext4::Metadata)->Permissions{
         let shift=if self.uid==stat.uid{6}else if self.gid==stat.gid{3}else{0};let mode=(stat.mode>>shift)&7;
         Permissions{read:self.maximum.read&&mode&4!=0,write:self.maximum.write&&mode&2!=0,execute:self.maximum.execute&&mode&1!=0}

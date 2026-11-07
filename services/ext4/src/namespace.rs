@@ -31,7 +31,7 @@ enum State<D:BlockDevice> {
 struct Change<D:BlockDevice> {
     moved:Option<Inode>,dotdot:Option<JournalBlock>,ancestors:Vec<u32>,state:State<D>,journal:Option<super::JournalLease>,kind:Kind,open_inodes:Vec<u32>,reclaimed:bool,retain:Option<u32>,orphaned:bool,parents:[u32;2],destination_scan:bool,destination_start:usize,metadata:Vec<Inode>,old:Vec<u8>,new:Vec<u8>,pages:Vec<JournalBlock>,source:Option<(usize,u32)>,inodes:u32,seconds:u64,ns:u32,ranges:Option<ReservedRanges>,
 }
-pub(super) fn validate_name(bytes:&[u8])->Result<(),Error> {
+pub(crate) fn validate_name(bytes:&[u8])->Result<(),Error> {
     if bytes.is_empty()||bytes.len()>255||bytes==b"."||bytes==b".."||bytes.iter().any(|&b|b==0||b==b'/'){return Err(Error::Unsupported);}
     Ok(())
 }

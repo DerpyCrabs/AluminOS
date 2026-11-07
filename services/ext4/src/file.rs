@@ -420,7 +420,7 @@ mod append;
 pub use append::Append;
 
 #[path="namespace.rs"]
-mod namespace;
+pub(crate) mod namespace;
 pub use namespace::{Rename,Link,Unlink};
 
 #[path="truncate.rs"]

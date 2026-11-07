@@ -40,6 +40,7 @@ pub enum Request {
     Truncate { file: FileId, size: u64, seconds: u64, nanos: u32 },
     RenameNoReplace { source: FileId, old: String, destination: FileId, new: String, seconds: u64, nanos: u32 },
     Link { source: FileId, old: String, destination: FileId, new: String, seconds: u64, nanos: u32 },
+    RemoveChecked { directory: FileId, name: String, directory_entry: bool, seconds: u64, nanos: u32, access: crate::OpenAccess },
     Remove { directory: FileId, name: String, directory_entry: bool, seconds: u64, nanos: u32 },
     Sync { file: FileId, data_only: bool },
     Close(FileId),
@@ -55,7 +56,7 @@ impl Request {
             Self::Read{length,..} => { if *length>65536{return Err(Error::Unsupported)} *length },
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
             Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
-            Self::OpenOrCreateChecked{name,..}|Self::CreateOpenChecked{name,..}|Self::Create{name,..}|Self::CreateOpen{name,..}|Self::Remove{name,..} => string(name,255)?,
+            Self::OpenOrCreateChecked{name,..}|Self::CreateOpenChecked{name,..}|Self::Create{name,..}|Self::CreateOpen{name,..}|Self::RemoveChecked{name,..}|Self::Remove{name,..} => string(name,255)?,
             Self::Symlink{name,target,..} => {
                 if target.len()>4095{return Err(Error::Unsupported)}
                 string(name,255)?.checked_add(target.capacity()).ok_or(Error::Io(aluminos_block::Error::Resources))?
@@ -67,6 +68,7 @@ impl Request {
         if amount>MAX_PAYLOAD_BYTES{return Err(Error::Io(aluminos_block::Error::Resources))}Ok(amount)
     }
 }
+struct PendingRemove {directory:FileId,name:String,directory_entry:bool,seconds:u64,nanos:u32,sticky_owner:Option<u32>,uid:u32}
 struct PendingCreate {directory:FileId,name:String,create:Result<CreateOptions,Error>,access:crate::OpenAccess}
 struct Queued { id: RequestId, charge: usize, request: Request }
 struct Finished { id: RequestId, charge: usize, result: Result<SessionEvent,Error> }
@@ -81,6 +83,7 @@ pub struct Owner<D:BlockDevice> {
     create_open: Option<FileId>,
     lookup_create: Option<PendingCreate>,
     missing_create: bool,
+    lookup_remove: Option<PendingRemove>,
     identity: u64,
     next: u64,
     payload: usize,
@@ -90,7 +93,7 @@ impl<D:BlockDevice> Owner<D> {
     pub fn new(session: WriteSession<D>) -> Result<Self,WriteSession<D>> {
         if !session.idle(){return Err(session)}
         let Ok(identity)=NEXT_OWNER.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)) else{return Err(session)};
-        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,create_open:None,lookup_create:None,missing_create:false,identity,next:1,payload:0,failed:false})
+        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,create_open:None,lookup_create:None,missing_create:false,lookup_remove:None,identity,next:1,payload:0,failed:false})
     }
     pub fn outstanding(&self)->usize {self.queued.len()+self.finished.len()+usize::from(self.active.is_some())}
     pub fn reserved_payload(&self)->usize {self.payload}
@@ -113,6 +116,18 @@ impl<D:BlockDevice> Owner<D> {
             match self.session.poll(){
                 Ok(None)=>{self.active=Some((id,charge));false},
                 Ok(Some(event))=>{
+                    if let Some(pending)=self.lookup_remove.take(){
+                        let result=match event{
+                            SessionEvent::Metadata(stat)=>{
+                                if pending.sticky_owner.is_some_and(|owner|pending.uid!=owner&&pending.uid!=stat.uid){Err(Error::Denied)}
+                                else if pending.directory_entry{self.session.rmdir(pending.directory,&pending.name,pending.seconds,pending.nanos)}
+                                else{self.session.unlink(pending.directory,&pending.name,pending.seconds,pending.nanos)}
+                            },
+                            _=>Err(Error::Corrupt),
+                        };
+                        match result{Ok(())=>{self.active=Some((id,charge));return false},Err(error)=>{self.complete(id,charge,Err(error));return true}}
+                    }
+
                     if let Some(parent)=self.create_open.take(){
                         match event{
                             SessionEvent::Created{directory,inode} if directory==parent=>{
@@ -150,7 +165,7 @@ impl<D:BlockDevice> Owner<D> {
         }else{false}
     }
     fn complete(&mut self,id:RequestId,charge:usize,result:Result<SessionEvent,Error>){
-        self.create_open=None;self.lookup_create=None;self.missing_create=false;
+        self.create_open=None;self.lookup_create=None;self.missing_create=false;self.lookup_remove=None;
         if !self.session.idle(){self.failed=true;}
         self.finished.push_back(Finished{id,charge,result});
     }
@@ -185,7 +200,7 @@ impl<D:BlockDevice> Owner<D> {
             Request::ReadDirectory{file,cursor}=>s.read_directory(file,cursor)?,
             Request::ReadLink{directory,name}=>s.readlink(directory,&name)?,
             Request::OpenOrCreateChecked{directory,name,create,access,follow}=>{
-                if name.is_empty()||matches!(name.as_str(),"."|"..")||name.as_bytes().iter().any(|&b|b==0||b==b'/'){return Err(Error::Unsupported)}
+                crate::file::namespace::validate_name(name.as_bytes())?;
                 s.open_relative_checked(directory,&name,crate::OpenKind::Any,follow,access)?;
                 self.lookup_create=Some(PendingCreate{directory,name,create,access});
             },
@@ -207,6 +222,16 @@ impl<D:BlockDevice> Owner<D> {
             Request::Truncate{file,size,seconds,nanos}=>s.truncate(file,size,seconds,nanos)?,
             Request::RenameNoReplace{source,old,destination,new,seconds,nanos}=>s.rename_to_noreplace(source,&old,destination,&new,seconds,nanos)?,
             Request::Link{source,old,destination,new,seconds,nanos}=>s.link(source,&old,destination,&new,seconds,nanos)?,
+            Request::RemoveChecked{directory,name,directory_entry,seconds,nanos,access}=>{
+                crate::file::namespace::validate_name(name.as_bytes())?;
+                s.authorize_directory(directory,crate::OpenAccess{requested:3,..access})?;
+                let parent=s.metadata(directory)?;
+                // Keep lookup, sticky-directory ownership check and unlink in
+                // the same owner request. Never follow the final symlink.
+                s.relative_metadata_checked(directory,&name,false,access)?;
+                self.lookup_remove=Some(PendingRemove{directory,name,directory_entry,seconds,nanos,
+                    sticky_owner:if parent.mode&0o1000!=0{Some(parent.uid)}else{None},uid:access.uid});
+            },
             Request::Remove{directory,name,directory_entry,seconds,nanos}=>if directory_entry{s.rmdir(directory,&name,seconds,nanos)?}else{s.unlink(directory,&name,seconds,nanos)?},
             Request::Sync{file,data_only}=>if data_only{s.fdatasync(file)?}else{s.fsync(file)?},
             Request::Close(id)=>{s.close(id)?;if s.idle(){return Ok(Some(SessionEvent::Closed(id)))}}

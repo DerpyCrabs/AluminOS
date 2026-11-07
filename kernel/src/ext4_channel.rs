@@ -72,6 +72,11 @@ impl<'c, 'h> File<'c, 'h> {
         let _mask = Mask::new(self.channel.host);
         match result? { SessionEvent::ReadLink(bytes) => { let length=bytes.len().min(output.len()); output[..length].copy_from_slice(&bytes[..length]); Ok(length) }, _ => Err(Error::Corrupt) }
     }
+    pub fn remove_checked(&self,name:&str,directory_entry:bool,seconds:u64,nanos:u32,access:aluminos_ext4::OpenAccess)->Result<(),Error>{
+        let request={let _mask=Mask::new(self.channel.host);Request::RemoveChecked{directory:self.id,name:entry_name(name)?,directory_entry,seconds,nanos,access}};
+        let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
+        match result?{SessionEvent::Unlinked{directory} if directory==self.id=>Ok(()),_=>Err(Error::Corrupt)}
+    }
     pub fn remove(&self, name: &str, directory_entry: bool, seconds: u64, nanos: u32) -> Result<(), Error> {
         let request = { let _mask = Mask::new(self.channel.host); Request::Remove { directory: self.id, name: entry_name(name)?, directory_entry, seconds, nanos } };
         let result = self.channel.call(self.thread, request);

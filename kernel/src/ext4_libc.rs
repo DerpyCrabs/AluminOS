@@ -38,6 +38,8 @@ unsafe impl<'c,'h:'c> NativeServices for Probe<'c,'h>{
     fn relative_open(&self,directory:&Self::OwnedFile,path:&[u8],options:n::OpenOptions)->n::Result<Self::OwnedFile>{
         self.mount.open_relative(directory,core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,options,self.now)
     }
+    fn remove(&self,path:&[u8],directory:bool)->n::Result<()>{self.mount.remove(core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,directory,self.now)}
+    fn relative_remove(&self,parent:&Self::OwnedFile,path:&[u8],directory:bool)->n::Result<()>{self.mount.relative_remove(parent,core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,directory,self.now)}
     fn snapshot_directory(&self,file:&Self::OwnedFile)->n::Result<Self::Directory>{file.snapshot_directory()}
     fn read_at(&self,file:&Self::OwnedFile,offset:u64,out:&mut[u8])->n::Result<usize>{file.read_at(offset,out)}
     fn write(&self,file:&Self::OwnedFile,at:n::WritePosition,data:&[u8])->n::Result<n::WriteResult>{file.write(at,data,self.now)}
@@ -93,10 +95,14 @@ fn qualify_paths<'c,'h:'c>(backend:&Probe<'c,'h>,fds:&mut aluminos_libc_native_r
         let result=(||{
             let mut bytes=[0;10];if io.read(backend,&mut bytes)?!=10||&bytes!=b"descriptor"{return Err(n::Error::Io)}
             if io.write(backend,b"X")!=Err(n::Error::BadHandle){return Err(n::Error::Io)}
+            backend.relative_remove(&parent,b"libc-created",false)?;
+            if !matches!(backend.path_metadata(b"/native/libc-created",true),Err(n::Error::Missing)){return Err(n::Error::Io)}
+            io.seek(backend,0,SeekFrom::Start)?;
+            if io.read(backend,&mut bytes)?!=10||&bytes!=b"descriptor"{return Err(n::Error::Io)}
             Ok(())
         })();
         {let _mask=backend.mask();drop(io);fds.close(6)?;}result?;
-        parent.remove("libc-created",false,backend.now)?;
+        if backend.remove(b"/native/libc-created",false)!=Err(n::Error::Missing){return Err(n::Error::Io)}
         if !matches!(backend.relative_open(&parent,b"libc-created",n::OpenOptions{create:false,..options}),Err(n::Error::Missing)){return Err(n::Error::Io)}
         Ok(())
     })();

@@ -295,6 +295,12 @@ pub unsafe trait NativeServices {
     fn create_directory(&self, _path: &[u8], _permissions: Permissions) -> Result<()> { Err(Error::Unsupported) }
     /// Resolve against an authentic owned directory capability.
     fn relative_create_directory(&self, _directory: &Self::OwnedFile, _path: &[u8], _permissions: Permissions) -> Result<()> { Err(Error::Unsupported) }
+    /// Remove one name without following its final symlink. directory=true
+    /// requires an empty directory. Existing owned files remain usable after
+    /// unlink. Check parent search/write rights and sticky-directory ownership.
+    /// May schedule; callers hold no table lock or IRQ mask.
+    fn remove(&self, _path:&[u8], _directory:bool)->Result<()> { Err(Error::Unsupported) }
+    fn relative_remove(&self, _parent:&Self::OwnedFile, _path:&[u8], _directory:bool)->Result<()> { Err(Error::Unsupported) }
     fn open(&self, path: &[u8], options: OpenOptions) -> Result<Self::OwnedFile>;
     fn read_at(&self, file: &Self::OwnedFile, offset: u64, output: &mut [u8]) -> Result<usize>;
     /// Append selection and writing must be atomic against all opens of the file.

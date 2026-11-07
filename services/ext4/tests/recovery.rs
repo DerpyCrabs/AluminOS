@@ -3520,3 +3520,24 @@ fn checked_owner_stat_preserves_final_symlink_and_checks_target_search(){
     }}
     let mut session=owner.into_session().ok().unwrap();session.close(root).unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
+
+#[test]
+fn checked_remove_enforces_parent_and_sticky_ownership_without_root_bypass(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenAccess,owner::{Owner,Request}};
+    for (mode,uid,allowed) in [(0x41ff,2000,true),(0x41ff,0,true),(0x41ff,3000,true),(0x41ed,3000,false),(0x41b6,2000,false),(0x41ff|0o1000,2000,true),(0x41ff|0o1000,3000,false),(0x41ff|0o1000,0,false),(0x41ff|0o1000,1000,true)]{
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        patch_named_inode(&state,"/",2,|raw|{raw[..2].copy_from_slice(&(mode as u16).to_le_bytes());raw[2..4].copy_from_slice(&1000u16.to_le_bytes());raw[24..26].copy_from_slice(&1000u16.to_le_bytes());raw[120..124].fill(0);});
+        let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        let mut options=create_options();options.uid=2000;options.gid=2000;
+        session.symlink(root,"remove-link",b"extent-probe",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        let writes=state.borrow().writes;let mut owner=Owner::new(session).ok().unwrap();
+        owner.submit(Request::RemoveChecked{directory:root,name:"remove-link".into(),directory_entry:false,seconds:123456790,nanos:0,access:OpenAccess{uid,gid:3000,requested:0}}).ok().unwrap();
+        for _ in 0..10000{if owner.poll(){break}}
+        let result=owner.take().unwrap().1;
+        if allowed{assert!(matches!(result,Ok(SessionEvent::Unlinked{..})))}else{assert!(matches!(result,Err(Error::Denied)));assert_eq!(state.borrow().writes,writes)}
+        assert!(!owner.failed());let mut session=owner.into_session().ok().unwrap();
+        session.path_metadata("/extent-probe",true).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Metadata(m) if m.inode==12));
+        session.close(root).unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+    }
+}
