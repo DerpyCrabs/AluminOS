@@ -27,7 +27,7 @@ while (($#)); do
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
-case "$action" in git-build|ext4-check|fs-bench|vfio|vfio-setup|demo|build|run|test|host-test|arch-check) ;; *) echo 'Use git-build, ext4-check, fs-bench, demo, build, run, test, host-test, arch-check, vfio or vfio-setup' >&2; exit 2 ;; esac
+case "$action" in engine-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|demo|build|run|test|host-test|arch-check) ;; *) echo 'Use engine-build, git-build, ext4-check, fs-bench, demo, build, run, test, host-test, arch-check, vfio or vfio-setup' >&2; exit 2 ;; esac
 if [[ "$action" == ext4-check && ( "$target" != aarch64 || -n "$image_case" ) ]]; then
     echo 'ext4-check requires --target aarch64 without --case' >&2; exit 2
 fi
@@ -37,8 +37,8 @@ fi
 if [[ ( "$action" == vfio || "$action" == vfio-setup ) && ( "$target" != x86_64 || -n "$image_case" ) ]]; then
     echo 'vfio requires --target x86_64, no --case, and --timeout <= 300 (seconds per cycle)' >&2; exit 2
 fi
-if [[ "$action" == git-build && ( "$target" != x86_64 || -n "$image_case" || ( -n "$runner_override" && "$runner_override" != spark-2 ) ) ]]; then
-    echo 'git-build requires --target x86_64 without --case, using spark-2' >&2; exit 2
+if [[ ( "$action" == git-build || "$action" == engine-build ) && ( "$target" != x86_64 || -n "$image_case" || ( -n "$runner_override" && "$runner_override" != spark-2 ) ) ]]; then
+    echo "$action requires --target x86_64 without --case, using spark-2" >&2; exit 2
 fi
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
 # Browser builds have one engine closure. Frozen VFIO runs consume their ESP.
@@ -59,7 +59,7 @@ fi
 case "${ALUMINOS_MESA_BUILD:-0}" in 0|1) ;; *) echo 'ALUMINOS_MESA_BUILD must be 0 or 1' >&2; exit 2 ;; esac
 if [[ -n "$runner_override" ]]; then
     if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$action" == git-build ]]; then :
+    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$action" == git-build || "$action" == engine-build ) ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == mind ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$image_case" == smp-runtime && "$action" == run ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$image_case" == cxx || "$image_case" == cxx-ext4 || "$image_case" == git-ext4 ) && "$action" == run ]]; then :
@@ -136,7 +136,7 @@ run_one() {
             # The authenticated cross-compiler SDK is ARM-hosted. Only a
             # build may use it by default; the explicit Mesa CXX compiler
             # qualification can use the existing Spark TCG profile (no GPU).
-            if [[ "$action" == build || "$action" == git-build ]]; then runner=spark-2; else runner=mind; fi ;;
+            if [[ "$action" == build || "$action" == git-build || "$action" == engine-build ]]; then runner=spark-2; else runner=mind; fi ;;
     esac
     if [[ -n "$runner_override" ]]; then runner=$runner_override; fi
     if [[ "$runner" == spark-1 ]]; then jobs=2; fi
@@ -177,6 +177,9 @@ if [[ -n "${7:-}" ]]; then export ALUMINOS_QEMU_PINNING="$7"; else unset ALUMINO
 if [[ -n "${6:-}" ]]; then export ALUMINOS_ARM_BROWSER_CANDIDATE="$6"; else unset ALUMINOS_ARM_BROWSER_CANDIDATE; fi
 if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/network-firmware.fd"; fi
 vfio_pinning=()
+if [[ "$2" == engine-build ]]; then
+    exec python3 toolchains/cxx/current/rebuild-engine.py
+fi
 if [[ "$2" == git-build ]]; then
     exec python3 toolchains/git/build.py
 fi
