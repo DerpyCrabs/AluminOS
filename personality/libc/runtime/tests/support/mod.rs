@@ -58,7 +58,7 @@ pub struct Backend {
     pub removed: RefCell<Vec<(Vec<u8>,bool)>>,
     pub remove_result: Cell<Result<()>>,
     pub mkdir_hook: Cell<Option<fn(&Backend)>>,
-    pub created_directories: RefCell<Vec<(Vec<u8>, Permissions)>>,
+    pub created_directories: RefCell<Vec<(Vec<u8>, CreationPermissions)>>,
     pub metadata_error: Cell<Option<Error>>,
     pub path_error: Cell<Option<Error>>,
     pub path_override: RefCell<Option<Vec<u8>>>,
@@ -198,13 +198,13 @@ unsafe impl NativeServices for Backend {
         let mut full=parent.path.clone();if full.last()!=Some(&b'/'){full.push(b'/')};full.extend_from_slice(path);
         self.remove(&full,directory)
     }
-    fn create_directory(&self, path: &[u8], permissions: Permissions) -> Result<()> {
+    fn create_directory(&self, path: &[u8], permissions: CreationPermissions) -> Result<()> {
         assert_eq!(self.depth.get(),0);
         if let Some(hook) = self.mkdir_hook.take() { hook(self); }
         self.created_directories.borrow_mut().push((path.to_vec(), permissions));
         Ok(())
     }
-    fn relative_create_directory(&self, directory: &File, path: &[u8], permissions: Permissions) -> Result<()> {
+    fn relative_create_directory(&self, directory: &File, path: &[u8], permissions: CreationPermissions) -> Result<()> {
         assert_eq!(self.depth.get(),0);
         if let Some(hook) = self.mkdir_hook.take() { hook(self); }
         if directory.kind != FileKind::Directory { return Err(Error::NotDirectory) }

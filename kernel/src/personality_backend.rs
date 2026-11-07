@@ -194,8 +194,9 @@ impl FileStore {
             }
             Err(aluminos_filesystem::Error::NotFound) if o.create => {
                 if o.directory { return Err(Error::NotDirectory); }
-                if !self.policy.allow_create || !permits(self.policy.maximum_created, o.permissions) { return Err(Error::Denied); }
-                if (o.access.readable() && !o.permissions.read) || (o.access.writable() && !o.permissions.write) { return Err(Error::Denied); }
+                let permissions=o.permissions.owner_only()?;
+                if !self.policy.allow_create || !permits(self.policy.maximum_created, permissions) { return Err(Error::Denied); }
+                if (o.access.readable() && !permissions.read) || (o.access.writable() && !permissions.write) { return Err(Error::Denied); }
                 self.objects.try_reserve(1).map_err(|_|Error::Exhausted)?;
                 let parent = p.rsplit_once('/').ok_or(Error::Invalid)?.0;
                 let parent = if parent.is_empty() { "/" } else { parent };
@@ -205,7 +206,7 @@ impl FileStore {
                 let owned = String::from(p);
                 self.fs.create_file(p).map_err(fs_error)?;
                 let i = self.objects.len();
-                self.objects.push(Object { path: owned, metadata: metadata(i as u64 + 1, FileKind::Regular, o.permissions, now) });
+                self.objects.push(Object { path: owned, metadata: metadata(i as u64 + 1, FileKind::Regular, permissions, now) });
                 i
             }
             Err(e) => return Err(fs_error(e)),
@@ -217,7 +218,8 @@ impl FileStore {
         }
         Ok(index)
     }
-    fn create_directory(&mut self, p: &str, permissions: Permissions, now: Timestamp) -> Result<()> {
+    fn create_directory(&mut self, p: &str, permissions: CreationPermissions, now: Timestamp) -> Result<()> {
+        let permissions=permissions.owner_only()?;
         path(p.as_bytes())?; self.traverse(p)?; valid_time(now)?;
         if self.fs.metadata(p).is_ok() { return Err(Error::AlreadyExists); }
         if !self.policy.allow_create || !permits(self.policy.maximum_created, permissions) { return Err(Error::Denied); }
@@ -891,12 +893,12 @@ mod production {
             #[cfg(not(feature="test-cxx"))]
             {let _=count;Err(Error::Unsupported)}
         }
-        fn create_directory(&self, bytes: &[u8], permissions: Permissions) -> Result<()> {
+        fn create_directory(&self, bytes: &[u8], permissions: CreationPermissions) -> Result<()> {
             #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{return mount.create_directory(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,permissions,self.time()?)}
             self.check(); let _mask=IrqMask::new(self.host); let now=self.time()?;
             self.with_files(|s| {let p=s.resolve("/",bytes)?; s.create_directory(&p,permissions,now)})
         }
-        fn relative_create_directory(&self, directory:&OwnedFile, bytes:&[u8], permissions:Permissions)->Result<()> {
+        fn relative_create_directory(&self, directory:&OwnedFile, bytes:&[u8], permissions:CreationPermissions)->Result<()> {
             #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(directory)?{return self.disk()?.ok_or(Error::BadHandle)?.relative_create_directory(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,permissions,self.time()?)}
             self.check(); let _mask=IrqMask::new(self.host); self.validate(directory)?; let now=self.time()?;
             match directory.resource {

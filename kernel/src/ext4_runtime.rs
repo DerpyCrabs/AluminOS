@@ -252,14 +252,14 @@ fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thr
     // Native open flags operate on a resolved capability, before publishing it
     // to libc. Rejections must preserve the existing file and other aliases.
     {
-    let options=aluminos_native_services::OpenOptions{access:Access::ReadWrite,create:false,exclusive:false,truncate:false,directory:false,follow_links:true,permissions:Permissions{read:false,write:false,execute:false}};
+    let options=aluminos_native_services::OpenOptions{access:Access::ReadWrite,create:false,exclusive:false,truncate:false,directory:false,follow_links:true,permissions:Permissions{read:false,write:false,execute:false}.into()};
     let open=|path:&str,options:aluminos_native_services::OpenOptions,permissions|{
         crate::ext4_native::Mount::new(channel,thread,1,1000,1000,permissions).open(path,options,now)
     };
     use aluminos_native_services::Error as NativeError;
     for (request,permissions,expected) in [
         (aluminos_native_services::OpenOptions{access:Access::Read,truncate:true,..options},grants,NativeError::Denied),
-        (aluminos_native_services::OpenOptions{create:true,exclusive:true,truncate:true,permissions:grants,..options},grants,NativeError::AlreadyExists),
+        (aluminos_native_services::OpenOptions{create:true,exclusive:true,truncate:true,permissions: grants.into(),..options},grants,NativeError::AlreadyExists),
         (aluminos_native_services::OpenOptions{directory:true,truncate:true,..options},grants,NativeError::NotDirectory),
         (aluminos_native_services::OpenOptions{truncate:true,..options},Permissions{write:false,..grants},NativeError::Denied),
     ]{
@@ -278,8 +278,8 @@ fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thr
     if !matches!(readonly.open_relative(&opened_dir,"created",options,now),Err(NativeError::Denied)){return Err("mount relative grant limit")}
     if !matches!(mount.open("/native/work/missing",aluminos_native_services::OpenOptions{create:true,..options},now),Err(NativeError::Denied)){return Err("mount missing creation grants")}
     if !matches!(mount.open("/native/soft",aluminos_native_services::OpenOptions{follow_links:false,..options},now),Err(NativeError::SymlinkLoop)){return Err("mount nofollow")}
-    let create=aluminos_native_services::OpenOptions{create:true,exclusive:true,permissions:Permissions{read:true,write:true,execute:false},..options};
-    if !matches!(readonly.open("/native/work/denied-create",aluminos_native_services::OpenOptions{access:Access::Read,permissions:Permissions{read:true,write:false,execute:false},..create},now),Err(NativeError::Denied)){return Err("readonly mount namespace mutation")}
+    let create=aluminos_native_services::OpenOptions{create:true,exclusive:true,permissions:Permissions{read:true,write:true,execute:false}.into(),..options};
+    if !matches!(readonly.open("/native/work/denied-create",aluminos_native_services::OpenOptions{access:Access::Read,permissions:Permissions{read:true,write:false,execute:false}.into(),..create},now),Err(NativeError::Denied)){return Err("readonly mount namespace mutation")}
     let mounted=mount.open("/native/work/mounted",create,now).map_err(|_|"mount exclusive create")?;
     let created_stat=mounted.metadata().map_err(|_|"mount created stat")?;
     let stored=created_stat.stored.ok_or("mount created stored stat")?;
@@ -347,8 +347,8 @@ fn qualify_backend(host:&'static BootstrapHost,frames:&'static Frames,channel:&'
     backend.install_ext4(crate::ext4_native::Mount::new(channel,scheduler,1,1000,1000,permissions))?;
     if backend.install_resources(&[])!=Err(n::Error::Busy){return Err(n::Error::Io)}
     let backend={let _mask=Mask::new(host);Box::leak(Box::new(backend))};
-    backend.create_directory(b"/native/backend",permissions)?;
-    let options=n::OpenOptions{access:n::Access::ReadWrite,create:true,exclusive:true,truncate:false,directory:false,follow_links:true,permissions:n::Permissions{read:true,write:true,execute:false}};
+    backend.create_directory(b"/native/backend",permissions.into())?;
+    let options=n::OpenOptions{access:n::Access::ReadWrite,create:true,exclusive:true,truncate:false,directory:false,follow_links:true,permissions:n::Permissions{read:true,write:true,execute:false}.into()};
     let directory=backend.open(b"/native/backend",n::OpenOptions{access:n::Access::Read,create:false,exclusive:false,directory:true,..options})?;
     let file=backend.relative_open(&directory,b"payload",options)?;
     if backend.write(&file,n::WritePosition::At(0),b"production")?.bytes!=10{return Err(n::Error::Io)}

@@ -40,7 +40,7 @@ fn main(){
  if case=="denied"{CONTEXT.store(false,Ordering::Relaxed)}
  let backend=Backend{host:(),files:Arc::new(Mutex::new(Store::default())),hooks:Hooks{wall}};
  let missing=case=="missing"||case=="missing-after";let path=if missing{b"/missing".as_slice()}else{b"/res/themes/Default.ini".as_slice()};
- let options=OpenOptions{access:Access::Read,create:false,exclusive:false,truncate:false,directory:false,follow_links:true,permissions:Permissions{read:true,write:false,execute:false}};
+ let options=OpenOptions{access:Access::Read,create:false,exclusive:false,truncate:false,directory:false,follow_links:true,permissions:Permissions{read:true,write:false,execute:false}.into()};
  let result=backend.open(path,options);let store=backend.files.lock().unwrap();
  if case=="denied"{assert!(matches!(result,Err(Error::Denied)));assert_eq!((store.resolves,store.opens),(0,0));}
  else if now>450_000_000_000 && !cfg!(feature="test-browser-local-desktop") {assert!(matches!(result,Err(Error::TimedOut)));assert_eq!(errno(result.err().unwrap()),110);assert_eq!((store.resolves,store.opens),(0,0));}

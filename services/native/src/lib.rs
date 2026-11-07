@@ -75,14 +75,27 @@ pub struct OpenOptions {
     pub truncate: bool,
     pub directory: bool,
     pub follow_links: bool,
-    /// Native access policy, not a POSIX mode word.
-    pub permissions: Permissions,
+    /// Persistent creation grants, distinct from effective handle access.
+    pub permissions: CreationPermissions,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Permissions {
     pub read: bool,
     pub write: bool,
     pub execute: bool,
+}
+/// Grants persisted for each filesystem identity class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreationPermissions { pub owner: Permissions, pub group: Permissions, pub other: Permissions }
+impl From<Permissions> for CreationPermissions {
+    fn from(owner:Permissions)->Self{let none=Permissions{read:false,write:false,execute:false};Self{owner,group:none,other:none}}
+}
+impl CreationPermissions {
+    /// Providers without identity classes must reject grants they cannot retain.
+    pub fn owner_only(self)->Result<Permissions>{
+        let none=Permissions{read:false,write:false,execute:false};
+        if self.group!=none||self.other!=none{return Err(Error::Unsupported)}Ok(self.owner)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileKind {
@@ -295,9 +308,9 @@ pub unsafe trait NativeServices {
     }
     /// Create exactly one directory, checking parent traversal/write authority.
     /// Failure leaves the namespace unchanged; never creates missing ancestors.
-    fn create_directory(&self, _path: &[u8], _permissions: Permissions) -> Result<()> { Err(Error::Unsupported) }
+    fn create_directory(&self, _path: &[u8], _permissions: CreationPermissions) -> Result<()> { Err(Error::Unsupported) }
     /// Resolve against an authentic owned directory capability.
-    fn relative_create_directory(&self, _directory: &Self::OwnedFile, _path: &[u8], _permissions: Permissions) -> Result<()> { Err(Error::Unsupported) }
+    fn relative_create_directory(&self, _directory: &Self::OwnedFile, _path: &[u8], _permissions: CreationPermissions) -> Result<()> { Err(Error::Unsupported) }
     /// Remove one name without following its final symlink. directory=true
     /// requires an empty directory. Existing owned files remain usable after
     /// unlink. Check parent search/write rights and sticky-directory ownership.

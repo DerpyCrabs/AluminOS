@@ -29,7 +29,7 @@ fn directory_options() -> OpenOptions {
             read: false,
             write: false,
             execute: false,
-        },
+        }.into(),
     }
 }
 impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<B, F, M, T> {

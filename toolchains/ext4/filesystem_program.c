@@ -30,7 +30,10 @@ static int filesystem_program(const char *path)
     errno = 0;
     CHECK(write(nullfd, discard, 3) == -1 && errno == EBADF);
     CHECK(close(nullfd) == 0);
-    CHECK(mkdir(path, 0700) == 0);
+    mode_t previous_mask = umask(0027);
+    CHECK(mkdir(path, 0777) == 0);
+    CHECK(stat(path, &nullstat) == 0 && (nullstat.st_mode & 0777) == 0750);
+    umask(previous_mask);
     int dir = open(path, O_RDONLY | O_DIRECTORY);
     CHECK(dir >= 0);
     char cwd[4096], moved[4096];
@@ -47,8 +50,11 @@ static int filesystem_program(const char *path)
     CHECK(old >= 0);
     CHECK(write(old, "old", 3) == 3);
     CHECK(fsync(old) == 0);
-    int next = openat(dir, "index.lock", O_RDWR | O_CREAT | O_EXCL, 0600);
+    previous_mask = umask(0027);
+    int next = openat(dir, "index.lock", O_RDWR | O_CREAT | O_EXCL, 0666);
+    umask(previous_mask);
     CHECK(next >= 0);
+    CHECK(fstat(next, &nullstat) == 0 && (nullstat.st_mode & 0777) == 0640);
     errno = 0;
     CHECK(openat(dir, "index.lock", O_RDWR | O_CREAT | O_EXCL, 0600) == -1 && errno == EEXIST);
     struct iovec parts[] = {{"new-", 4}, {"index", 5}};

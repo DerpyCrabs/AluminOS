@@ -2,7 +2,16 @@ use super::*;
 fn now(n: i64) -> Timestamp { Timestamp { seconds: n, nanos: 123 } }
 fn permissions() -> Permissions { Permissions { read: true, write: true, execute: true } }
 fn store() -> FileStore { FileStore::new(64, PermissionPolicy { root: permissions(), maximum_created: permissions(), allow_create: true }, now(1)).unwrap() }
-fn options() -> OpenOptions { OpenOptions { access: Access::ReadWrite, create: true, exclusive: false, truncate: false, directory: false, follow_links: true, permissions: permissions() } }
+fn options() -> OpenOptions { OpenOptions { access: Access::ReadWrite, create: true, exclusive: false, truncate: false, directory: false, follow_links: true, permissions: permissions().into() } }
+#[test]
+fn ram_store_rejects_identity_grants_without_creating_objects() {
+    let mut s=store();let mut options=options();
+    options.permissions.group=permissions();
+    assert_eq!(s.open("/unrepresentable",options,now(2)),Err(Error::Unsupported));
+    assert_eq!(s.index("/unrepresentable"),Err(Error::Missing));
+    assert_eq!(s.create_directory("/unrepresentable",options.permissions,now(2)),Err(Error::Unsupported));
+    assert_eq!(s.index("/unrepresentable"),Err(Error::Missing));
+}
 #[test]
 fn independent_opens_retain_identity_and_append_atomically() {
     let mut s = store();
@@ -215,21 +224,21 @@ fn wait_registry_owners_can_cross_cpu_boundaries() {
 #[test]
 fn directory_creation_obeys_parent_capability_and_is_atomic_on_failure() {
     let mut s = store();
-    s.create_directory("/profile", permissions(), now(2)).unwrap();
+    s.create_directory("/profile", permissions().into(), now(2)).unwrap();
     let parent = s.index("/profile").unwrap();
     assert_eq!(s.metadata(parent).unwrap().kind, FileKind::Directory);
     let child = s.directory_path(parent, b"cache").unwrap();
-    s.create_directory(&child, permissions(), now(3)).unwrap();
+    s.create_directory(&child, permissions().into(), now(3)).unwrap();
     let count = s.objects.len();
-    assert_eq!(s.create_directory("/profile", permissions(), now(4)), Err(Error::AlreadyExists));
-    assert_eq!(s.create_directory("/missing/child", permissions(), now(4)), Err(Error::Missing));
+    assert_eq!(s.create_directory("/profile", permissions().into(), now(4)), Err(Error::AlreadyExists));
+    assert_eq!(s.create_directory("/missing/child", permissions().into(), now(4)), Err(Error::Missing));
     s.open("/file", options(), now(4)).unwrap();
-    assert_eq!(s.create_directory("/file/child", permissions(), now(5)), Err(Error::NotDirectory));
+    assert_eq!(s.create_directory("/file/child", permissions().into(), now(5)), Err(Error::NotDirectory));
     s.objects[parent].metadata.permissions.write = false;
-    assert_eq!(s.create_directory("/profile/denied", permissions(), now(5)), Err(Error::Denied));
+    assert_eq!(s.create_directory("/profile/denied", permissions().into(), now(5)), Err(Error::Denied));
     assert!(s.fs.metadata("/profile/denied").is_err());
     assert_eq!(s.objects.len(), count + 1);
     s.policy.maximum_created.execute = false;
-    assert_eq!(s.create_directory("/denied", permissions(), now(5)), Err(Error::Denied));
+    assert_eq!(s.create_directory("/denied", permissions().into(), now(5)), Err(Error::Denied));
     assert!(s.fs.metadata("/denied").is_err());
 }

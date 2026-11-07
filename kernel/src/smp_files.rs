@@ -14,7 +14,7 @@ pub(crate) fn initialize() -> Result<(), &'static str> {
     let mut store = FileStore::new(16384, PermissionPolicy { root: permissions, maximum_created: permissions, allow_create: true }, now())
         .map_err(|_| "file store construction")?;
     let index = store.open("/shared", OpenOptions { access: Access::ReadWrite, create: true,
-        exclusive: true, truncate: false, directory: false, follow_links: true, permissions }, now()).map_err(|_| "file create")?;
+        exclusive: true, truncate: false, directory: false, follow_links: true, permissions:permissions.into() }, now()).map_err(|_| "file create")?;
     if index != 1 { return Err("file identity"); }
     *FILES.lock() = Some(Arc::new(SharedFiles { store: spin::Mutex::new(store) }));
     Ok(())

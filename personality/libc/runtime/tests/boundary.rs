@@ -577,7 +577,7 @@ fn c_boundary_semantics() {
         assert_eq!(aluminos_libc_v1_Mkdir(c"new".as_ptr(), 0o700), 0);
         assert_eq!(b.files.get(), drops + 1); assert_cwd(b"/other");
         assert_eq!(b.created_directories.borrow()[0].0, b"/dir/new");
-        assert_eq!(b.created_directories.borrow()[0].1, Permissions { read: true, write: true, execute: true });
+        assert_eq!(b.created_directories.borrow()[0].1, Permissions { read: true, write: true, execute: true }.into());
         b.mkdir_hook.set(Some(cwd_io_reentry));
         assert_eq!(aluminos_libc_v1_Mkdir(c"/absolute-new".as_ptr(), 0o500), 0);
         assert_eq!(b.created_directories.borrow()[1].0, b"/absolute-new");

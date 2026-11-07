@@ -38,8 +38,8 @@ unsafe impl<'c,'h:'c> NativeServices for Probe<'c,'h>{
     fn relative_open(&self,directory:&Self::OwnedFile,path:&[u8],options:n::OpenOptions)->n::Result<Self::OwnedFile>{
         self.mount.open_relative(directory,core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,options,self.now)
     }
-    fn create_directory(&self,path:&[u8],permissions:n::Permissions)->n::Result<()>{self.mount.create_directory(core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,permissions,self.now)}
-    fn relative_create_directory(&self,parent:&Self::OwnedFile,path:&[u8],permissions:n::Permissions)->n::Result<()>{self.mount.relative_create_directory(parent,core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,permissions,self.now)}
+    fn create_directory(&self,path:&[u8],permissions:n::CreationPermissions)->n::Result<()>{self.mount.create_directory(core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,permissions,self.now)}
+    fn relative_create_directory(&self,parent:&Self::OwnedFile,path:&[u8],permissions:n::CreationPermissions)->n::Result<()>{self.mount.relative_create_directory(parent,core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,permissions,self.now)}
     fn remove(&self,path:&[u8],directory:bool)->n::Result<()>{self.mount.remove(core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,directory,self.now)}
     fn relative_remove(&self,parent:&Self::OwnedFile,path:&[u8],directory:bool)->n::Result<()>{self.mount.relative_remove(parent,core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,directory,self.now)}
     fn snapshot_directory(&self,file:&Self::OwnedFile)->n::Result<Self::Directory>{file.snapshot_directory()}
@@ -70,15 +70,15 @@ impl Drop for Table<'_,'_> {fn drop(&mut self){let _mask=Mask::new(self.host);dr
 
 fn qualify_paths<'c,'h:'c>(backend:&Probe<'c,'h>,fds:&mut aluminos_libc_native_runtime::descriptors::Descriptors<File<'c,'h>,8,Directory<'h>>)->n::Result<()>{
     use aluminos_libc_native_runtime::descriptors::SeekFrom;
-    let options=n::OpenOptions{access:n::Access::ReadWrite,create:true,exclusive:true,truncate:false,directory:false,follow_links:true,permissions:n::Permissions{read:true,write:true,execute:false}};
+    let options=n::OpenOptions{access:n::Access::ReadWrite,create:true,exclusive:true,truncate:false,directory:false,follow_links:true,permissions:n::Permissions{read:true,write:true,execute:false}.into()};
     // The table is private to this task. Confirm capacity before namespace
     // mutation; calls wait without holding an allocator mask or table lock.
     let parent={let _mask=backend.mask();if fds.next_fd(6)?!=6{return Err(n::Error::HandleLimit)}fds.pin(4)?};
     let result=(||{
         let permissions=n::Permissions{read:true,write:true,execute:true};
-        backend.create_directory(b"/native/libc-directory",permissions)?;
-        if backend.relative_create_directory(&parent,b"libc-directory",permissions)!=Err(n::Error::AlreadyExists){return Err(n::Error::Io)}
-        backend.relative_create_directory(&parent,b"libc-directory/nested",permissions)?;
+        backend.create_directory(b"/native/libc-directory",permissions.into())?;
+        if backend.relative_create_directory(&parent,b"libc-directory",permissions.into())!=Err(n::Error::AlreadyExists){return Err(n::Error::Io)}
+        backend.relative_create_directory(&parent,b"libc-directory/nested",permissions.into())?;
         let stat=backend.path_metadata(b"/native/libc-directory/nested",true)?;
         if stat.kind!=n::FileKind::Directory||stat.stored.ok_or(n::Error::Io)?.mode!=0o700{return Err(n::Error::Io)}
         if backend.remove(b"/native/libc-directory",true)!=Err(n::Error::DirectoryNotEmpty){return Err(n::Error::Io)}
@@ -123,7 +123,7 @@ fn qualify_paths<'c,'h:'c>(backend:&Probe<'c,'h>,fds:&mut aluminos_libc_native_r
 pub fn qualify<'c,'h:'c>(host:&'h BootstrapHost,mount:Mount<'c,'h>,now:n::Timestamp)->n::Result<()> {
     use aluminos_libc_native_runtime::descriptors::{Descriptors,SeekFrom};
     let backend=Probe{host,now,cpu:crate::arch::runtime::current_cpu_index().ok_or(n::Error::Denied)?,component:n::ComponentId::assigned(1)?,task:n::TaskId::assigned(1)?,mount};
-    let options=n::OpenOptions{access:n::Access::ReadWrite,create:false,exclusive:false,truncate:false,directory:false,follow_links:true,permissions:n::Permissions{read:false,write:false,execute:false}};
+    let options=n::OpenOptions{access:n::Access::ReadWrite,create:false,exclusive:false,truncate:false,directory:false,follow_links:true,permissions:n::Permissions{read:false,write:false,execute:false}.into()};
     let file=backend.open(b"/native/soft",options)?;
     let directory=backend.open(b"/native",n::OpenOptions{access:n::Access::Read,directory:true,..options})?;
     // One client owns this local table; each operation pins under the mask and

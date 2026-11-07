@@ -45,10 +45,11 @@ pub struct Open {
     pub append: bool,
     pub close_on_exec: bool,
 }
-pub fn creation_permissions(mode: u32) -> Result<Permissions> {
-    // No uid/gid policy exists yet: unsupported grants must not be discarded.
-    if mode & !0o700 != 0 { return Err(Error::Unsupported); }
-    Ok(Permissions { read: mode & 0o400 != 0, write: mode & 0o200 != 0, execute: mode & 0o100 != 0 })
+pub fn creation_permissions(mode: u32) -> Result<CreationPermissions> {
+    // Special inode flags require explicit policy support; never discard them.
+    if mode & !0o777 != 0 { return Err(Error::Unsupported); }
+    let grants=|bits:u32|Permissions{read:bits&4!=0,write:bits&2!=0,execute:bits&1!=0};
+    Ok(CreationPermissions{owner:grants(mode>>6),group:grants(mode>>3),other:grants(mode)})
 }
 pub fn open(flags: i32, mode: u32) -> Result<Open> {
     const ALLOWED: i32 = 3 | 0o100 | 0o200 | 0o1000 | 0o2000 | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_LARGEFILE;

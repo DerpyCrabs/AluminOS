@@ -143,7 +143,13 @@ fn append_and_independent_opens() {
 fn abi_validation_and_identity() {
     assert_eq!(abi::open(3, 0), Err(Error::Invalid));
     assert_eq!(abi::open(0x40000000, 0), Err(Error::Unsupported));
-    assert_eq!(abi::open(0o100 | 2, 0o777), Err(Error::Unsupported));
+    assert_eq!(abi::open(0o100 | 2, 0o1777), Err(Error::Unsupported));
+    for mode in 0..=0o777 {
+        let p=abi::open(0o100 | 2,mode).unwrap().native.permissions;
+        let bits=|g:Permissions|u32::from(g.read)*4|u32::from(g.write)*2|u32::from(g.execute);
+        assert_eq!((bits(p.owner)<<6)|(bits(p.group)<<3)|bits(p.other),mode);
+        assert_eq!(p.owner_only().is_ok(),mode&0o77==0);
+    }
     assert_eq!(
         abi::timeout(abi::Timespec {
             seconds: -1,
