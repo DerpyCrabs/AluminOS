@@ -102,3 +102,8 @@ EQ(PROT_NONE,0); EQ(PROT_READ,1); EQ(PROT_WRITE,2); EQ(PROT_EXEC,4);
 EQ(MAP_SHARED,1); EQ(MAP_PRIVATE,2); EQ(MAP_FIXED,0x10); EQ(MAP_ANONYMOUS,0x20);
 FN(VmMap,int (*)(void *,size_t,int,int,int,off_t,void **));
 FN(VmProtect,int (*)(void *,size_t,int)); FN(VmUnmap,int (*)(void *,size_t));
+
+EQ(sizeof(struct flock),32); EQ(_Alignof(struct flock),8);
+EQ(offsetof(struct flock,l_type),0); EQ(offsetof(struct flock,l_whence),2);
+EQ(offsetof(struct flock,l_start),8); EQ(offsetof(struct flock,l_len),16); EQ(offsetof(struct flock,l_pid),24);
+EQ(F_GETLK,5); EQ(F_SETLK,6); EQ(F_SETLKW,7); EQ(F_RDLCK,0); EQ(F_WRLCK,1); EQ(F_UNLCK,2);

@@ -487,6 +487,10 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         self.check();
         code((|| {
             valid(out, 1)?;
+            if matches!(command,5|6){
+                unsafe{self.file_lock(fd,command,arg)?;out.write(0);}
+                return Ok(())
+            }
             let value = self.state(|s| match command {
                 0 | 1030 => {
                     let minimum = i32::try_from(arg).map_err(|_| Error::Invalid)?;
@@ -506,8 +510,8 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
                     s.fds.set_flags(fd, flags)?;
                     Ok(0)
                 }
-                // Advisory locks/ownership/signals have no native service.
-                5..=9 => {
+                // Blocking locks and ownership/signals remain unsupported.
+                7..=9 => {
                     s.fds.file(fd)?;
                     Err(Error::Unsupported)
                 }

@@ -417,3 +417,22 @@ fn active_file_pin_does_not_delay_descriptor_close_notification(){
     assert_eq!(d.close(fd,|_|closes+=1),Err(Error::BadHandle));
     assert_eq!(closes,1);drop(pin);assert_eq!(b.files.get(),1);
 }
+
+#[test]
+fn flock_layout_and_signed_ranges(){
+    use aluminos_libc_native_runtime::abi::{Flock,lock_range};
+    assert_eq!(core::mem::size_of::<Flock>(),32);
+    assert_eq!(core::mem::align_of::<Flock>(),8);
+    assert_eq!(core::mem::offset_of!(Flock,start),8);
+    assert_eq!(core::mem::offset_of!(Flock,length),16);
+    assert_eq!(core::mem::offset_of!(Flock,pid),24);
+    assert_eq!(lock_range(10,-2,3),Ok((8,3)));
+    assert_eq!(lock_range(10,0,-3),Ok((7,3)));
+    assert_eq!(lock_range(10,0,0),Ok((10,0)));
+    assert_eq!(lock_range(0,-1,1),Err(Error::Invalid));
+    assert_eq!(lock_range(0,0,-1),Err(Error::Invalid));
+    assert_eq!(lock_range(0,i64::MAX,2),Err(Error::Overflow));
+    assert_eq!(lock_range(u64::MAX,0,0),Err(Error::Overflow));
+    assert_eq!(lock_range(i64::MAX as u64,1,-1),Err(Error::Overflow));
+    assert_eq!(lock_range(0,i64::MAX,1),Ok((i64::MAX as u64,1)));
+}

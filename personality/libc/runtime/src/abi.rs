@@ -111,3 +111,16 @@ pub fn dup_flags(flags: i32) -> Result<bool> {
 // No layouts are guessed and no such object is dereferenced in this personality.
 macro_rules! opaque { ($($name:ident),*) => {$(#[repr(C)] pub struct $name { _private: [u8;0] })*}; }
 opaque!(Sockaddr, Msghdr, Pollfd, Sigset, Termios, Rusage, Rlimit, Statvfs);
+
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct Flock { pub kind:i16,pub whence:i16,pub start:i64,pub length:i64,pub pid:i32 }
+/// Normalize negative-length POSIX ranges with checked signed offsets.
+pub fn lock_range(base:u64,start:i64,length:i64)->Result<(u64,u64)>{
+    let anchor=i128::from(base)+i128::from(start);
+    let first=anchor+i128::from(length.min(0));
+    let last=if length==0{i128::from(i64::MAX)}else{anchor+i128::from(length.max(0))-1};
+    if first<0 || anchor<0{return Err(Error::Invalid)}
+    if anchor>i128::from(i64::MAX) || first>i128::from(i64::MAX) || last>i128::from(i64::MAX){return Err(Error::Overflow)}
+    Ok((first as u64,if length==0{0}else{length.unsigned_abs()}))
+}

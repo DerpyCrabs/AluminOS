@@ -779,3 +779,23 @@ fn descriptor_close_notifications_cover_alias_replacement_and_exit() {
         assert_eq!(b.descriptor_closes.load(Ordering::Relaxed),3);
     }
 }
+
+#[test]
+fn fcntl_reports_conflict_owner_and_normalized_range(){
+    unsafe {
+        let b=Box::leak(Box::new(Backend::new()));
+        let r=Runtime::<_,8,8,8>::new(b,config(),[None,None,None]).unwrap();
+        let mut fd=-1;assert_eq!(r.open(c"/file".as_ptr(),0,0,&mut fd),0);
+        b.lock_conflict.set(Some(FileLock{owner:ComponentId::assigned(73).unwrap(),start:12,length:0,kind:FileLockKind::Write}));
+        let mut lock=abi::Flock{kind:0,whence:0,start:10,length:-2,pid:999};let mut out=-1;
+        assert_eq!(r.fcntl(fd,5,(&mut lock as *mut abi::Flock) as usize,&mut out),0);
+        assert_eq!(b.lock_query.get(),Some((8,2,FileLockKind::Read)));
+        assert_eq!(lock,abi::Flock{kind:1,whence:0,start:12,length:0,pid:73});assert_eq!(out,0);
+        b.lock_conflict.set(None);
+        assert_eq!(r.fcntl(fd,5,(&mut lock as *mut abi::Flock) as usize,&mut out),0);assert_eq!(lock.kind,2);
+        let before=lock;out=99;
+        assert_eq!(r.fcntl(fd,5,(&mut lock as *mut abi::Flock) as usize,&mut out),22);
+        assert_eq!(lock,before);assert_eq!(out,99);
+        assert_eq!(r.close(fd),0);
+    }
+}

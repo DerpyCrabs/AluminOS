@@ -297,7 +297,7 @@ version = 1
 "personality/libc/runtime/src/memory.rs" = 1
 "personality/libc/runtime/src/native.rs" = 0
 "personality/libc/runtime/src/services.rs" = 0
-"personality/libc/runtime/tests/boundary.rs" = 21 # Includes descriptor retirement with owned test buffers.
+"personality/libc/runtime/tests/boundary.rs" = 22 # Includes descriptor retirement with owned test buffers.
 "personality/libc/runtime/tests/core.rs" = 7
 "personality/libc/runtime/tests/aligned_allocation.rs" = 10
 "personality/libc/runtime/tests/support/mod.rs" = 4
@@ -338,7 +338,7 @@ version = 1
 # Browser activation/capability reviews; register exact RSP observation relocation
 # under arch/x86_64, not generic kernel assembly. Narrow relocation review pending.
 "kernel/src/browser_guest.rs" = 43
-"personality/libc/runtime/src/browser.rs" = 55 # Exact recount includes unsafe method declarations; pwrite adds three.
+"personality/libc/runtime/src/browser.rs" = 56 # Exact recount includes unsafe method declarations; pwrite adds three.
 "personality/libc/runtime/src/directory.rs" = 0
 "services/filesystem/src/archive.rs" = 0
 "services/filesystem/tests/archive.rs" = 0
@@ -824,3 +824,5 @@ version = 1
 
 "services/filesystem/src/locks.rs" = 0
 "services/filesystem/tests/locks.rs" = 0
+
+"personality/libc/runtime/src/file_locks.rs" = 3 # Caller-owned flock input/output; no retained foreign pointer.

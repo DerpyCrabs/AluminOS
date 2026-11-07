@@ -21,3 +21,5 @@ pub mod threads;
 pub mod vm;
 
 pub mod vectored;
+
+mod file_locks;
