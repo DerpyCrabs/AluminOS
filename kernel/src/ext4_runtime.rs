@@ -151,7 +151,27 @@ pub fn qualify<D: BlockDevice+'static>(owner: Owner<D>, host: &'static Bootstrap
             let mut observed = [0; 2]; assert_eq!(native.read_at(offset as u64, &mut observed), Ok(2)); assert_eq!(observed, changed);
             let original = [((offset * 17 + 3) % 251) as u8, (((offset + 1) * 17 + 3) % 251) as u8];
             native.write(aluminos_native_services::WritePosition::At(offset as u64), &original, now).unwrap();
-            native.sync(false).unwrap(); drop(native);
+            native.sync(false).unwrap();
+            {
+                use aluminos_native_services::{ComponentId,FileLockKind as K,Error as E,Access,Permissions};
+                let first=ComponentId::assigned(110).unwrap();let second=ComponentId::assigned(111).unwrap();
+                // Another open and a different reporting label still refer to
+                // the same channel/inode and must share advisory locks.
+                let alias=crate::ext4_native::File::adopt(channel.open_owned(thread,"/native/soft",false).unwrap(),99,
+                    Access::Read,Permissions{read:true,write:false,execute:false}).unwrap();
+                native.set_lock(first,4096,0,Some(K::Write)).unwrap();
+                assert!(native.query_lock(first,4096,1,K::Write).unwrap().is_none());
+                let conflict=alias.query_lock(second,8192,1,K::Read).unwrap().unwrap();
+                assert_eq!((conflict.owner,conflict.start,conflict.length,conflict.kind),(first,4096,0,K::Write));
+                assert_eq!(alias.set_lock(second,8192,1,Some(K::Read)),Err(E::CompareMismatch));
+                assert_eq!(alias.set_lock(second,0,1,Some(K::Write)),Err(E::BadHandle));
+                alias.release_locks(first).unwrap();
+                assert!(native.query_lock(second,8192,1,K::Read).unwrap().is_none());
+                alias.set_lock(second,0,1,Some(K::Read)).unwrap();
+                assert_eq!(native.set_lock(first,0,1,Some(K::Write)),Err(E::CompareMismatch));
+                alias.release_locks(second).unwrap();
+            }
+            drop(native);
             let readonly = crate::ext4_native::File::adopt(channel.open_owned(thread, "/native/soft", false).unwrap(), 1,
                 aluminos_native_services::Access::Read, aluminos_native_services::Permissions { read: true, write: false, execute: false }).unwrap();
             assert!(matches!(readonly.write(aluminos_native_services::WritePosition::At(0), b"bad", now), Err(aluminos_native_services::Error::Denied)));
@@ -276,7 +296,11 @@ fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thr
     if !matches!(foreign.open_relative(&opened_dir,"created",options,now),Err(NativeError::Denied)){return Err("mount storage isolation")}
     let readonly=crate::ext4_native::Mount::new(channel,thread,1,1000,1000,Permissions{write:false,..grants});
     if !matches!(readonly.open_relative(&opened_dir,"created",options,now),Err(NativeError::Denied)){return Err("mount relative grant limit")}
-    if !matches!(mount.open("/native/work/missing",aluminos_native_services::OpenOptions{create:true,..options},now),Err(NativeError::Denied)){return Err("mount missing creation grants")}
+    let initial=mount.open("/native/work/missing",aluminos_native_services::OpenOptions{create:true,..options},now).map_err(|_|"mount initial creation handle")?;
+    if initial.metadata().map_err(|_|"mount zero mode stat")?.stored.ok_or("mount stored mode")?.mode!=0{return Err("mount zero mode")}
+    initial.write(WritePosition::At(0),b"initial",now).map_err(|_|"mount initial handle write")?;
+    if !matches!(mount.open("/native/work/missing",options,now),Err(NativeError::Denied)){return Err("mount zero mode reopen")}
+    mount.remove("/native/work/missing",false,now).map_err(|_|"mount zero mode cleanup")?;drop(initial);
     if !matches!(mount.open("/native/soft",aluminos_native_services::OpenOptions{follow_links:false,..options},now),Err(NativeError::SymlinkLoop)){return Err("mount nofollow")}
     let create=aluminos_native_services::OpenOptions{create:true,exclusive:true,permissions:Permissions{read:true,write:true,execute:false}.into(),..options};
     if !matches!(readonly.open("/native/work/denied-create",aluminos_native_services::OpenOptions{access:Access::Read,permissions:Permissions{read:true,write:false,execute:false}.into(),..create},now),Err(NativeError::Denied)){return Err("readonly mount namespace mutation")}

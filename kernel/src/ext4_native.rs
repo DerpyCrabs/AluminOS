@@ -167,7 +167,7 @@ impl<'c,'h> Mount<'c,'h>{
         // The serialized owner already authorized this open: against inode
         // DAC for an existing file, or parent creation authority for a new one.
         let grants=opened_grants(self.grants(stat),options.access);
-        File::open_existing(inner,self.storage,options,grants,now)
+        File::open_with_metadata(inner,self.storage,options,grants,now,stat)
     }
     /// Existing inode open, including atomic path traversal and final DAC checks.
     /// Exclusive creation returns the inode retained by the namespace owner.
@@ -217,13 +217,21 @@ fn opened_grants(mut grants:Permissions,access:native::Access)->Permissions {
 pub struct File<'c, 'h> {
     inner: crate::ext4_channel::File<'c, 'h>,
     storage: u64,
+    inode:u32,
+    kind:FileKind,
     access: native::Access,
     permissions: Permissions,
 }
 impl<'c, 'h> File<'c, 'h> {
     pub fn adopt(inner: crate::ext4_channel::File<'c, 'h>, storage: u64, access: native::Access, permissions: Permissions) -> native::Result<Self> {
         if access.readable() && !permissions.read || access.writable() && !permissions.write { return Err(Error::Denied) }
-        Ok(Self { inner, storage, access, permissions })
+        let stat=inner.metadata().map_err(error)?;
+        Self::adopt_metadata(inner,storage,access,permissions,stat)
+    }
+    fn adopt_metadata(inner:crate::ext4_channel::File<'c,'h>,storage:u64,access:native::Access,permissions:Permissions,stat:aluminos_ext4::Metadata)->native::Result<Self>{
+        if access.readable()&&!permissions.read || access.writable()&&!permissions.write{return Err(Error::Denied)}
+        let kind=metadata(stat,storage,permissions)?.kind;
+        Ok(Self { inner, storage, inode:stat.inode, kind, access, permissions })
     }
     /// Complete an existing-inode open after the mount authority resolved the
     /// path with options.follow_links and checked traversal/effective grants.
@@ -232,14 +240,46 @@ impl<'c, 'h> File<'c, 'h> {
     /// existing inode's grants. No mutation precedes access/type validation.
     pub fn open_existing(inner: crate::ext4_channel::File<'c, 'h>, storage: u64,
         options: native::OpenOptions, permissions: Permissions, now: Timestamp) -> native::Result<Self> {
+        let stat=inner.metadata().map_err(error)?;
+        Self::open_with_metadata(inner,storage,options,permissions,now,stat)
+    }
+    fn open_with_metadata(inner:crate::ext4_channel::File<'c,'h>,storage:u64,options:native::OpenOptions,permissions:Permissions,now:Timestamp,stat:aluminos_ext4::Metadata)->native::Result<Self>{
         if options.truncate && !options.access.writable() { return Err(Error::Denied) }
         if options.create && options.exclusive { return Err(Error::AlreadyExists) }
-        let file=Self::adopt(inner,storage,options.access,permissions)?;
-        let kind=file.metadata()?.kind;
+        let file=Self::adopt_metadata(inner,storage,options.access,permissions,stat)?;
+        let kind=file.kind;
         if options.directory && kind!=FileKind::Directory { return Err(Error::NotDirectory) }
         if kind==FileKind::Directory && (options.access.writable() || options.truncate) { return Err(Error::IsDirectory) }
         if options.truncate { file.truncate(0,now)?; }
         Ok(file)
+    }
+    fn lock_identity(&self)->native::Result<aluminos_filesystem::locks::File>{
+        if self.kind!=FileKind::Regular{return Err(Error::Unsupported)}
+        // Channel identity already selects the volume. Logical st_dev labels
+        // must not split locks if two components assign different labels.
+        Ok(aluminos_filesystem::locks::File{storage:0,object:u64::from(self.inode)})
+    }
+    pub fn query_lock(&self,owner:native::ComponentId,start:u64,length:u64,kind:native::FileLockKind)->native::Result<Option<native::FileLock>>{
+        use aluminos_filesystem::locks::{Range,Kind};
+        let file=self.lock_identity()?;let range=Range::new(start,length).ok_or(Error::Overflow)?;
+        let kind=match kind{native::FileLockKind::Read=>Kind::Read,native::FileLockKind::Write=>Kind::Write};
+        self.inner.with_locks(|table|table.conflict(file,u64::from(owner.get()),range,kind).map(|lock|{
+            Ok(native::FileLock{owner:native::ComponentId::assigned(u32::try_from(lock.owner).map_err(|_|Error::Overflow)?)?,
+                start:lock.range.first(),length:if lock.range.last()==u64::MAX{0}else{lock.range.last()-lock.range.first()+1},
+                kind:match lock.kind{Kind::Read=>native::FileLockKind::Read,Kind::Write=>native::FileLockKind::Write}})
+        }).transpose())
+    }
+    pub fn set_lock(&self,owner:native::ComponentId,start:u64,length:u64,kind:Option<native::FileLockKind>)->native::Result<()>{
+        use aluminos_filesystem::locks::{Range,Kind,Error as E};
+        if kind==Some(native::FileLockKind::Read)&&!self.access.readable() || kind==Some(native::FileLockKind::Write)&&!self.access.writable(){return Err(Error::BadHandle)}
+        let file=self.lock_identity()?;let range=Range::new(start,length).ok_or(Error::Overflow)?;
+        let kind=kind.map(|k|match k{native::FileLockKind::Read=>Kind::Read,native::FileLockKind::Write=>Kind::Write});
+        self.inner.with_locks(|table|table.set(file,u64::from(owner.get()),range,kind).map_err(|e|match e{E::Conflict(_)=>Error::CompareMismatch,E::Capacity=>Error::Exhausted}))
+    }
+    pub fn release_locks(&self,owner:native::ComponentId)->native::Result<()>{
+        if self.kind!=FileKind::Regular{return Ok(())}
+        let file=self.lock_identity()?;
+        self.inner.with_locks(|table|{table.release_file(file,u64::from(owner.get()));Ok(())})
     }
     fn directory_authority(&self, write: bool) -> native::Result<()> {
         if !self.permissions.execute || write && !self.permissions.write { return Err(Error::Denied) }

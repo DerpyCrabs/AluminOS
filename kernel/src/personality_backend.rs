@@ -963,6 +963,22 @@ mod production {
                 #[cfg(feature="native-ext4")] Resource::Ext4(_)=>Err(Error::BadHandle),
             }
         }
+        fn descriptor_closed(&self,file:&OwnedFile){
+            #[cfg(feature="native-ext4")]
+            match self.disk_file(file){
+                Ok(Some(file))=>if file.release_locks(self.component.0).is_err(){backend_failure!(self.hooks.fatal)},
+                Ok(None)=>{},Err(_)=>backend_failure!(self.hooks.fatal),
+            }
+            #[cfg(not(feature="native-ext4"))] let _=file;
+        }
+        fn query_file_lock(&self,file:&OwnedFile,start:u64,length:u64,kind:FileLockKind)->Result<Option<FileLock>>{
+            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.query_lock(self.component.0,start,length,kind)}
+            let _=(file,start,length,kind);Err(Error::Unsupported)
+        }
+        fn set_file_lock(&self,file:&OwnedFile,start:u64,length:u64,kind:Option<FileLockKind>)->Result<()>{
+            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.set_lock(self.component.0,start,length,kind)}
+            let _=(file,start,length,kind);Err(Error::Unsupported)
+        }
         fn change_file_permissions(&self,file:&OwnedFile,p:CreationPermissions)->Result<()>{
             #[cfg(feature="native-ext4")] if let Some(inner)=self.disk_file(file)?{return self.disk()?.ok_or(Error::BadHandle)?.chmod_file(inner,p,self.time()?)}
             let _=(file,p);Err(Error::Unsupported)

@@ -54,6 +54,12 @@ macro_rules! identity {
 identity!(ComponentId);
 identity!(TaskId);
 
+/// Advisory lock ownership is the calling component, never an input PID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileLockKind { Read, Write }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileLock { pub owner:ComponentId, pub start:u64, pub length:u64, pub kind:FileLockKind }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Read,
@@ -358,6 +364,12 @@ pub unsafe trait NativeServices {
     /// scheduling, allocation, failure or callback into the adapter is allowed.
     /// Providers without lock support have nothing to release.
     fn descriptor_closed(&self, _file:&Self::OwnedFile) {}
+    /// Atomic nonblocking lock operations. Zero length extends through future
+    /// EOF. These run under descriptor serialization: no allocation, scheduling
+    /// or I/O. Conflict on setting returns CompareMismatch; None unlocks.
+    fn query_file_lock(&self,_file:&Self::OwnedFile,_start:u64,_length:u64,_kind:FileLockKind)->Result<Option<FileLock>>{Err(Error::Unsupported)}
+    fn set_file_lock(&self,_file:&Self::OwnedFile,_start:u64,_length:u64,_kind:Option<FileLockKind>)->Result<()>{Err(Error::Unsupported)}
+
     fn metadata(&self, file: &Self::OwnedFile) -> Result<Metadata>;
     fn path_metadata(&self, path: &[u8], follow_links: bool) -> Result<Metadata>;
     /// Resolve relative to this owned directory, without synthesizing a path.

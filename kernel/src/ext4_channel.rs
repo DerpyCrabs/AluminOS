@@ -28,6 +28,12 @@ struct Retirement { slots: [Option<Lease>; 64], error: Option<Error> }
 /// A channel and its running owner must outlive every file.
 pub struct File<'c, 'h> { channel: &'c Channel<'h>, thread: &'c dyn Thread, slot: usize, id: FileId }
 impl<'c, 'h> File<'c, 'h> {
+    pub(super) fn with_locks<T>(&self,operation:impl FnOnce(&mut aluminos_filesystem::locks::Table<128>)->aluminos_native_services::Result<T>)->aluminos_native_services::Result<T>{
+        let _mask=Mask::new(self.channel.host);
+        if self.thread.scheduler_id()!=self.channel.home || self.channel.sealed.load(Ordering::Acquire){return Err(aluminos_native_services::Error::BadHandle)}
+        operation(&mut self.channel.locks.lock())
+    }
+
     pub(crate) fn belongs_to(&self,channel:&Channel<'h>)->bool{core::ptr::eq(self.channel,channel)}
     pub fn create_open(&self, name: &str, options: aluminos_ext4::CreateOptions) -> Result<Self, Error> {
         self.create_open_authorized(name,options,None)
@@ -211,6 +217,7 @@ pub struct Channel<'a> {
     host: &'a BootstrapHost,
     mailbox: spin::Mutex<Mailbox>,
     retirement: spin::Mutex<Retirement>,
+    locks: spin::Mutex<aluminos_filesystem::locks::Table<128>>,
     requests: WaitToken,
     replies: WaitToken,
     waits: AtomicUsize,
@@ -220,6 +227,7 @@ impl<'a> Channel<'a> {
     pub fn new(host: &'a BootstrapHost, home: ThreadId) -> Result<Self, Error> {
         Ok(Self { host, home, sealed: AtomicBool::new(false), mailbox: spin::Mutex::new(Mailbox::new()?),
             retirement: spin::Mutex::new(Retirement { slots: [None; 64], error: None }),
+            locks: spin::Mutex::new(Default::default()),
             requests: WaitToken::new().map_err(|_| Error::State)?, replies: WaitToken::new().map_err(|_| Error::State)?,
             waits: AtomicUsize::new(0), wakes: AtomicUsize::new(0) })
     }
@@ -293,7 +301,7 @@ impl<'a> Channel<'a> {
         if thread.scheduler_id()!=self.home{return Err(Error::State)}
         let _mask=Mask::new(self.host);
         let retirement=self.retirement.lock();
-        if retirement.slots.iter().any(Option::is_some)||self.mailbox.lock().outstanding()!=0{return Err(Error::State)}
+        if retirement.slots.iter().any(Option::is_some)||self.mailbox.lock().outstanding()!=0||self.locks.lock().entries().next().is_some(){return Err(Error::State)}
         if let Some(error)=retirement.error{return Err(error)}
         self.sealed.store(true,Ordering::Release);Ok(())
     }
