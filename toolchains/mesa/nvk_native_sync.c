@@ -85,6 +85,28 @@ VkResult aluminos_nvk_sync_defer(struct vk_sync *sync, uint64_t value, void *own
    mtx_unlock(&s->mutex);
    return ret == thrd_success ? VK_SUCCESS : VK_ERROR_UNKNOWN;
 }
+VkResult aluminos_nvk_sync_ordered_receipt(struct vk_sync *sync,uint64_t value,void *owner,
+   aluminos_nvk_completion_poll poll,bool consume_binary,uint64_t *receipt)
+{
+   if (!sync || sync->type!=&aluminos_nvk_sync_type || !owner || !poll || !receipt ||
+       (!(sync->flags & VK_SYNC_IS_TIMELINE) && value)) return VK_ERROR_UNKNOWN;
+   struct native_sync *s=event(sync);
+   uint64_t target=(sync->flags & VK_SYNC_IS_TIMELINE) ? value : 1;
+   if (mtx_lock(&s->mutex)!=thrd_success) return VK_ERROR_UNKNOWN;
+   VkResult result=VK_NOT_READY;
+   if (s->value>=target) { *receipt=0;result=VK_SUCCESS; }
+   else if (s->completion && s->completion->owner==owner && s->completion->poll==poll &&
+            s->completion->value>=target) {
+      *receipt=s->completion->receipt;result=VK_SUCCESS;
+   }
+   if (result==VK_SUCCESS && consume_binary && !(sync->flags & VK_SYNC_IS_TIMELINE)) {
+      struct native_completion *c=s->completion;
+      s->completion=NULL;s->value=0;
+      unref_completion(c);
+   }
+   mtx_unlock(&s->mutex);
+   return result;
+}
 static VkResult signal_event(struct vk_device *dev, struct vk_sync *sync, uint64_t value)
 {
    if (!(sync->flags & VK_SYNC_IS_TIMELINE) && value) return VK_ERROR_UNKNOWN;
@@ -255,6 +277,11 @@ static bool qualify_deferred(void)
    struct deferred_probe p = {.sync=&a,.receipt=19};
    atomic_init(&p.result, VK_NOT_READY);
    bool ok = aluminos_nvk_sync_defer(&a.base, 0, &p, poll_probe, p.receipt) == VK_SUCCESS;
+   uint64_t ordered=0;
+   unsigned before_polls=p.polls;
+   ok &= aluminos_nvk_sync_ordered_receipt(&a.base,0,&p,poll_probe,false,&ordered)==VK_SUCCESS && ordered==19;
+   ok &= p.polls==before_polls; /* No completion poll and no premature host signal. */
+   ok &= aluminos_nvk_sync_ordered_receipt(&a.base,0,&b,poll_probe,false,&ordered)==VK_NOT_READY;
    ok &= vk_sync_wait(NULL, &a.base, 0, VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS;
    ok &= vk_sync_wait(NULL, &a.base, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT;
    ok &= vk_sync_reset(NULL, &a.base) == VK_ERROR_UNKNOWN;
@@ -264,6 +291,11 @@ static bool qualify_deferred(void)
    ok &= vk_sync_wait(NULL, &a.base, 0, VK_SYNC_WAIT_PENDING, 0) == VK_TIMEOUT;
    ok &= vk_sync_wait(NULL, &b.base, 0, VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS;
    ok &= vk_sync_wait(NULL, &b.base, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT;
+   ok &= aluminos_nvk_sync_ordered_receipt(&b.base,0,&p,poll_probe,true,&ordered)==VK_SUCCESS && ordered==19;
+   ok &= vk_sync_reset(NULL,&b.base)==VK_SUCCESS;
+   ok &= vk_sync_wait(NULL,&b.base,0,VK_SYNC_WAIT_COMPLETE,0)==VK_TIMEOUT;
+   /* Reusing the binary semaphore must install a fresh payload. */
+   ok &= aluminos_nvk_sync_defer(&b.base,0,&p,poll_probe,p.receipt)==VK_SUCCESS;
    atomic_store(&p.result, VK_SUCCESS);
    ok &= vk_sync_wait(NULL, &b.base, 0, VK_SYNC_WAIT_COMPLETE, 0) == VK_SUCCESS;
    unsigned polls = p.polls;
@@ -277,6 +309,9 @@ static bool qualify_deferred(void)
    ok &= vk_sync_get_value(NULL, &timeline.base, &value) == VK_SUCCESS && value == 7;
    ok &= vk_sync_wait(NULL, &timeline.base, target, VK_SYNC_WAIT_PENDING, 0) == VK_SUCCESS;
    ok &= vk_sync_wait(NULL, &timeline.base, target, VK_SYNC_WAIT_COMPLETE, 0) == VK_TIMEOUT;
+   ok &= aluminos_nvk_sync_ordered_receipt(&timeline.base,target,&p,poll_probe,false,&ordered)==VK_SUCCESS && ordered==p.receipt;
+   ok &= aluminos_nvk_sync_ordered_receipt(&timeline.base,target+1,&p,poll_probe,false,&ordered)==VK_NOT_READY;
+   ok &= aluminos_nvk_sync_ordered_receipt(&timeline.base,7,&p,poll_probe,false,&ordered)==VK_SUCCESS && ordered==0;
    atomic_store(&p.result, VK_SUCCESS);
    ok &= vk_sync_get_value(NULL, &timeline.base, &value) == VK_SUCCESS && value == target;
    ok &= aluminos_nvk_sync_defer(&timeline.base, target - 1, &p, poll_probe, p.receipt) == VK_ERROR_UNKNOWN;

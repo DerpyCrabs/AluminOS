@@ -10,5 +10,13 @@ extern const struct vk_sync_type aluminos_nvk_sync_type;
 typedef VkResult (*aluminos_nvk_completion_poll)(void *, uint64_t);
 VkResult aluminos_nvk_sync_defer(struct vk_sync *, uint64_t, void *,
    aluminos_nvk_completion_poll, uint64_t);
+/* Return an already published receipt in this backend's globally ordered
+ * submission domain. This does NOT signal the sync or prove CPU completion.
+ * consume_binary detaches an admitted binary GPU wait payload; the backend
+ * owns its receipt independently and Mesa can reset/reuse the semaphore.
+ * The caller must propagate the receipt through signal-only submissions and
+ * order subsequent execution after it. NOT_READY requires a real host wait. */
+VkResult aluminos_nvk_sync_ordered_receipt(struct vk_sync *, uint64_t, void *,
+   aluminos_nvk_completion_poll, bool consume_binary, uint64_t *);
 bool aluminos_nvk_sync_qualification(void);
 #endif

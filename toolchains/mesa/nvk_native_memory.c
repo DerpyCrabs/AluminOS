@@ -451,6 +451,27 @@ static VkResult context_wait(struct nvkmd_ctx *ctx, struct vk_object_base *log,
          return VK_ERROR_FEATURE_NOT_PRESENT;
    uint64_t deadline = os_time_get_nano() + UINT64_C(2000000000);
    for (uint32_t i = 0; i < count; i++) {
+      struct native_device *d=device(ctx->dev);
+      if (log && log->device && vk_device_is_lost_no_report(log->device)) {
+         d->lost=true;return VK_ERROR_DEVICE_LOST;
+      }
+      {
+         uint64_t receipt=0;
+         VkResult ordered=aluminos_nvk_sync_ordered_receipt(waits[i].sync,waits[i].wait_value,d,poll_submission,true,&receipt);
+         if (ordered==VK_SUCCESS) {
+            /* Every execution enters the same globally serialized channel.
+             * A published predecessor is already ordered before future work;
+             * only CPU observers require its completion now. An empty submit
+             * must carry this dependency forward to its own signals. */
+            lock_queue(d);
+            if (d->lost || receipt>d->last_serial) {d->lost=true;unlock_queue(d);return VK_ERROR_DEVICE_LOST;}
+            struct native_context *c=(struct native_context *)ctx;
+            if (receipt>c->last_serial) c->last_serial=receipt;
+            unlock_queue(d);
+            continue;
+         }
+         if (ordered!=VK_NOT_READY) return ordered;
+      }
       VkResult result = aluminos_nvk_sync_type.wait(log ? log->device : NULL,
          waits[i].sync, waits[i].wait_value, VK_SYNC_WAIT_COMPLETE, deadline);
       if (result == VK_TIMEOUT || result == VK_ERROR_DEVICE_LOST) { device(ctx->dev)->lost = true; return VK_ERROR_DEVICE_LOST; }
@@ -1136,6 +1157,34 @@ finish:
    return true;
 }
 
+/* A signal-only submission on another context must retain its predecessor's
+ * receipt, even though it emits no new GPU commands. */
+static bool qualify_ordered_signal(struct nvkmd_ctx *producer,struct nvkmd_ctx *consumer)
+{
+   struct native_device *d=device(producer->dev);
+   struct vk_sync *first=calloc(1,aluminos_nvk_sync_type.size),*second=calloc(1,aluminos_nvk_sync_type.size);
+   bool a=false,b=false,ok=false;
+   if (!first || !second) goto done;
+   if (vk_sync_init(NULL,first,&aluminos_nvk_sync_type,0,0)!=VK_SUCCESS) goto done;
+   a=true;
+   if (vk_sync_init(NULL,second,&aluminos_nvk_sync_type,0,0)!=VK_SUCCESS) goto done;
+   b=true;
+   uint64_t receipt=((struct native_context *)producer)->last_serial,forwarded=0;
+   struct vk_sync_signal signal={.sync=first};
+   struct vk_sync_wait wait={.sync=first,.stage_mask=~(VkPipelineStageFlags2)0};
+   if (context_signal(producer,NULL,1,&signal)!=VK_SUCCESS || context_wait(consumer,NULL,1,&wait)!=VK_SUCCESS) goto done;
+   signal.sync=second;
+   if (context_signal(consumer,NULL,1,&signal)!=VK_SUCCESS) goto done;
+   ok=aluminos_nvk_sync_ordered_receipt(second,0,d,poll_submission,false,&forwarded)==VK_SUCCESS && forwarded==receipt;
+   ok &= ((struct native_context *)consumer)->last_serial==receipt;
+   ok &= context_sync(consumer,NULL)==VK_SUCCESS;
+   ok &= vk_sync_wait(NULL,second,0,VK_SYNC_WAIT_COMPLETE,0)==VK_SUCCESS;
+done:
+   if (b) vk_sync_finish(NULL,second);
+   if (a) vk_sync_finish(NULL,first);
+   free(second);free(first);return ok;
+}
+
 /* Alternate engine-local receipts through one Vulkan completion sequence. */
 static bool qualify_video_routing(struct nvkmd_dev *dev)
 {
@@ -1169,6 +1218,7 @@ static bool qualify_video_routing(struct nvkmd_dev *dev)
       struct nvkmd_ctx *ctx = decode ? video : gr;
       ok = context_exec(ctx, NULL, 1, &exec) == VK_SUCCESS;
       ok &= d->last_serial == previous + 1 && d->pending_video == decode;
+      if (ok) ok = qualify_ordered_signal(ctx,decode ? gr : video);
       if (ok) ok = context_sync(ctx, NULL) == VK_SUCCESS;
       if (ok && decode) ok = words[64] == i + 1;
    }
