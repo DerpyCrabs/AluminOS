@@ -61,11 +61,24 @@ impl<'c,'h> Mount<'c,'h>{
             Error::Exhausted=>aluminos_ext4::Error::Io(aluminos_block::Error::Resources),_=>aluminos_ext4::Error::Unsupported});
         self.finish(parent.open_or_create_checked(name,create,self.access(options)?,options.follow_links),options,now)
     }
+    fn grants(&self,stat:aluminos_ext4::Metadata)->Permissions{
+        let shift=if self.uid==stat.uid{6}else if self.gid==stat.gid{3}else{0};let mode=(stat.mode>>shift)&7;
+        Permissions{read:self.maximum.read&&mode&4!=0,write:self.maximum.write&&mode&2!=0,execute:self.maximum.execute&&mode&1!=0}
+    }
+    pub fn path_metadata(&self,path:&str,follow:bool)->native::Result<Metadata>{
+        let stat=self.channel.path_metadata_checked(self.thread,None,path,follow,aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:0}).map_err(error)?;
+        metadata(stat,self.storage,self.grants(stat))
+    }
+    pub fn relative_metadata(&self,parent:&File<'c,'h>,path:&str,follow:bool)->native::Result<Metadata>{
+        if parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
+        parent.directory_authority(false)?;
+        let stat=parent.inner.relative_metadata_checked(path,follow,aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:0}).map_err(error)?;
+        metadata(stat,self.storage,self.grants(stat))
+    }
     fn finish(&self,result:Result<crate::ext4_channel::File<'c,'h>,aluminos_ext4::Error>,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
         let inner=result.map_err(error)?;
         let stat=inner.metadata().map_err(error)?;
-        let shift=if self.uid==stat.uid{6}else if self.gid==stat.gid{3}else{0};let mode=(stat.mode>>shift)&7;
-        let grants=Permissions{read:self.maximum.read&&mode&4!=0,write:self.maximum.write&&mode&2!=0,execute:self.maximum.execute&&mode&1!=0};
+        let grants=self.grants(stat);
         File::open_existing(inner,self.storage,options,grants,now)
     }
     /// Existing inode open, including atomic path traversal and final DAC checks.

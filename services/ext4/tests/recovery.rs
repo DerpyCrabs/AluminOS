@@ -3481,3 +3481,42 @@ fn open_or_create_dangling_symlink_never_replaces_link_or_creates_wrong_name(){
     let mut session=owner.into_session().ok().unwrap();session.readlink(root,"dangling").unwrap();assert!(matches!(session_event(&mut session),SessionEvent::ReadLink(b) if b==b"absent-target"));
     for id in [root,old]{session.close(id).unwrap();}assert!(session.release().is_ok());
 }
+
+#[test]
+fn checked_stat_needs_search_not_file_read_or_open_slots(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenAccess,OpenKind};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    patch_inode(&state,|raw|raw[..2].copy_from_slice(&0x8000u16.to_le_bytes()));
+    patch_named_inode(&state,"/lost+found",11,|raw|raw[..2].copy_from_slice(&0x4180u16.to_le_bytes()));
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    let access=OpenAccess{uid:0,gid:0,requested:4};let writes=state.borrow().writes;
+    session.open_path_checked("/extent-probe",OpenKind::Regular,true,access).unwrap();
+    let mut denied=false;for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Denied)=>{denied=true;break},_=>panic!("unreadable open")}}assert!(denied);
+    let mut slots=vec![file];for _ in 1..64{session.open_directory("/").unwrap();let SessionEvent::Opened(id)=session_event(&mut session)else{panic!("root")};slots.push(id);}
+    assert!(matches!(session.open_directory("/"),Err(Error::Io(aluminos_block::Error::Resources))));
+    for _ in 0..70{
+        session.path_metadata_checked("/extent-probe",true,access).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("stat")};assert_eq!(stat.mode,0x8000);
+        session.relative_metadata_checked(slots[1],"extent-probe",true,access).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Metadata(m) if m.inode==stat.inode));
+    }
+    session.path_metadata_checked("/lost+found/missing",true,access).unwrap();
+    let mut denied=false;for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Denied)=>{denied=true;break},_=>panic!("stat disclosed child")}}assert!(denied);
+    assert_eq!(state.borrow().writes,writes);for id in slots{session.close(id).unwrap();}assert!(session.release().is_ok());
+}
+
+#[test]
+fn checked_owner_stat_preserves_final_symlink_and_checks_target_search(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenAccess,owner::{Owner,Request}};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    patch_named_inode(&state,"/lost+found",11,|raw|raw[..2].copy_from_slice(&0x4180u16.to_le_bytes()));
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.symlink(root,"stat-link",b"lost+found/missing",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+    let mut owner=Owner::new(session).ok().unwrap();let access=OpenAccess{uid:0,gid:0,requested:0};
+    for relative in [false,true]{for follow in [false,true]{
+        let request=if relative{Request::RelativeMetadataChecked{parent:root,path:"stat-link".into(),follow,access}}else{Request::PathMetadataChecked{path:"/stat-link".into(),follow,access}};
+        owner.submit(request).ok().unwrap();for _ in 0..10000{if owner.poll(){break}}
+        let result=owner.take().unwrap().1;
+        if follow{assert!(matches!(result,Err(Error::Denied)))}else{assert!(matches!(result,Ok(SessionEvent::Metadata(m)) if m.mode&0xf000==0xa000))}
+    }}
+    let mut session=owner.into_session().ok().unwrap();session.close(root).unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+}

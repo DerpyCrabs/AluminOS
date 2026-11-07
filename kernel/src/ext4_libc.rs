@@ -44,8 +44,8 @@ unsafe impl<'c,'h:'c> NativeServices for Probe<'c,'h>{
     fn truncate_file(&self,file:&Self::OwnedFile,size:u64)->n::Result<()>{file.truncate(size,self.now)}
     fn sync_file(&self,file:&Self::OwnedFile,data_only:bool)->n::Result<()>{file.sync(data_only)}
     fn metadata(&self,file:&Self::OwnedFile)->n::Result<n::Metadata>{file.metadata()}
-    fn path_metadata(&self,_:&[u8],_:bool)->n::Result<n::Metadata>{Err(n::Error::Unsupported)}
-    fn relative_metadata(&self,_:&Self::OwnedFile,_:&[u8],_:bool)->n::Result<n::Metadata>{Err(n::Error::Unsupported)}
+    fn path_metadata(&self,path:&[u8],follow:bool)->n::Result<n::Metadata>{self.mount.path_metadata(core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,follow)}
+    fn relative_metadata(&self,parent:&Self::OwnedFile,path:&[u8],follow:bool)->n::Result<n::Metadata>{self.mount.relative_metadata(parent,core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,follow)}
     fn file_path(&self,_:&Self::OwnedFile,_:&mut[u8])->n::Result<usize>{Err(n::Error::Unsupported)}
     fn is_terminal(&self,_:&Self::OwnedFile)->n::Result<bool>{Ok(false)}
     fn clock(&self,_:n::Clock)->n::Result<n::Timestamp>{Err(n::Error::Unsupported)}
@@ -71,6 +71,11 @@ fn qualify_paths<'c,'h:'c>(backend:&Probe<'c,'h>,fds:&mut aluminos_libc_native_r
     // mutation; calls wait without holding an allocator mask or table lock.
     let parent={let _mask=backend.mask();if fds.next_fd(6)?!=6{return Err(n::Error::HandleLimit)}fds.pin(4)?};
     let result=(||{
+        let target=backend.path_metadata(b"/native/soft",true)?;
+        let link=backend.relative_metadata(&parent,b"soft",false)?;
+        let relative=backend.relative_metadata(&parent,b"soft",true)?;
+        if target.kind!=n::FileKind::Regular||link.kind!=n::FileKind::Symlink||target.object!=relative.object||target.storage!=relative.storage||target.object==link.object{return Err(n::Error::Io)}
+        if !matches!(backend.path_metadata(b"/native/stat-missing",true),Err(n::Error::Missing)){return Err(n::Error::Io)}
         let created=backend.relative_open(&parent,b"libc-created",options)?;
         {let _mask=backend.mask();fds.adopt(6,created,options.access)?;}
         let io={let _mask=backend.mask();fds.prepare_io(6)?};

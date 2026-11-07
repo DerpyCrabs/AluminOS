@@ -20,6 +20,8 @@ pub enum Request {
     OpenRelativeChecked { parent: FileId, path: String, kind: crate::OpenKind, follow: bool, access: crate::OpenAccess },
     OpenRelative { parent: FileId, path: String, kind: crate::OpenKind, follow: bool },
     Metadata(FileId),
+    PathMetadataChecked { path: String, follow: bool, access: crate::OpenAccess },
+    RelativeMetadataChecked { parent: FileId, path: String, follow: bool, access: crate::OpenAccess },
     PathMetadata { path: String, follow: bool },
     RelativeMetadata { parent: FileId, path: String, follow: bool },
     Read { file: FileId, offset: u64, length: usize },
@@ -49,7 +51,7 @@ impl Request {
         let string = |s: &String, max| if s.len() <= max { Ok(s.capacity()) } else { Err(Error::Unsupported) };
         let pair = |a: &String, b: &String| string(a,255)?.checked_add(string(b,255)?).ok_or(Error::Io(aluminos_block::Error::Resources));
         let amount = match self {
-            Self::OpenRelativeChecked{path,..}|Self::OpenChecked{path,..}|Self::Open{path,..}|Self::OpenRelative{path,..}|Self::PathMetadata{path,..}|Self::RelativeMetadata{path,..} => string(path,4096)?,
+            Self::OpenRelativeChecked{path,..}|Self::OpenChecked{path,..}|Self::Open{path,..}|Self::OpenRelative{path,..}|Self::PathMetadataChecked{path,..}|Self::RelativeMetadataChecked{path,..}|Self::PathMetadata{path,..}|Self::RelativeMetadata{path,..} => string(path,4096)?,
             Self::Read{length,..} => { if *length>65536{return Err(Error::Unsupported)} *length },
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
             Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
@@ -175,6 +177,8 @@ impl<D:BlockDevice> Owner<D> {
             Request::OpenRelativeChecked{parent,path,kind,follow,access}=>s.open_relative_checked(parent,&path,kind,follow,access)?,
             Request::OpenRelative{parent,path,kind,follow}=>s.open_relative_options(parent,&path,kind,follow)?,
             Request::Metadata(id)=>return s.metadata(id).map(|m|Some(SessionEvent::Metadata(m))),
+            Request::PathMetadataChecked{path,follow,access}=>s.path_metadata_checked(&path,follow,access)?,
+            Request::RelativeMetadataChecked{parent,path,follow,access}=>s.relative_metadata_checked(parent,&path,follow,access)?,
             Request::PathMetadata{path,follow}=>s.path_metadata(&path,follow)?,
             Request::RelativeMetadata{parent,path,follow}=>s.relative_metadata(parent,&path,follow)?,
             Request::Read{file,offset,length}=>s.read_at(file,offset,length)?,

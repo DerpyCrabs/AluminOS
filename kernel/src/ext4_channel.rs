@@ -122,6 +122,9 @@ impl<'c, 'h> File<'c, 'h> {
     }
     pub fn read_directory(&self, cursor: Option<DirectoryCursor>) -> Result<DirectoryPage<'h>, Error> { self.channel.read_directory(self.thread, self.id, cursor) }
     pub fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize, Error> { self.channel.read_at(self.thread, self.id, offset, output) }
+    pub fn relative_metadata_checked(&self,path:&str,follow:bool,access:aluminos_ext4::OpenAccess)->Result<Metadata,Error>{
+        self.channel.path_metadata_checked(self.thread,Some(self.id),path,follow,access)
+    }
     pub fn relative_metadata(&self, path: &str, follow: bool) -> Result<Metadata, Error> { self.channel.relative_metadata(self.thread, self.id, path, follow) }
     pub fn metadata(&self) -> Result<Metadata, Error> { self.channel.metadata(self.thread, self.id) }
     pub fn sync(&self, data_only: bool) -> Result<(), Error> { self.channel.sync(self.thread, self.id, data_only) }
@@ -347,6 +350,16 @@ impl<'a> Channel<'a> {
         let result = self.call(thread, Request::Metadata(file));
         let _mask = Mask::new(self.host);
         match result? { SessionEvent::Metadata(metadata) => Ok(metadata), _ => Err(Error::Corrupt) }
+    }
+    /// Metadata queries own no file/retirement slot, including when all slots are occupied.
+    pub fn path_metadata_checked(&self,thread:&dyn Thread,parent:Option<FileId>,path:&str,follow:bool,access:aluminos_ext4::OpenAccess)->Result<Metadata,Error>{
+        if path.len()>4096{return Err(Error::Unsupported)}
+        let path={let _mask=Mask::new(self.host);let mut owned=String::new();
+            owned.try_reserve_exact(path.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+            owned.push_str(path);owned};
+        let request=match parent{Some(parent)=>Request::RelativeMetadataChecked{parent,path,follow,access},None=>Request::PathMetadataChecked{path,follow,access}};
+        let result=self.call(thread,request);let _mask=Mask::new(self.host);
+        match result?{SessionEvent::Metadata(metadata)=>Ok(metadata),_=>Err(Error::Corrupt)}
     }
     pub fn relative_metadata(&self, thread: &dyn Thread, parent: FileId, path: &str, follow: bool) -> Result<Metadata, Error> {
         if path.len() > 4096 { return Err(Error::Unsupported) }

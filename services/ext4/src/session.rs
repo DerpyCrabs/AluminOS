@@ -260,19 +260,33 @@ impl<D:BlockDevice> ReadSession<D> {
     /// symlinks are followed; follow=false preserves the final symlink itself.
     /// The caller retains responsibility for namespace permission checks.
     pub fn path_metadata(&mut self,path:&str,follow:bool)->Result<(),Error>{
+        self.path_metadata_authorized(path,follow,None)
+    }
+    /// Check directory search rights without requiring final-inode read access.
+    pub fn path_metadata_checked(&mut self,path:&str,follow:bool,access:crate::OpenAccess)->Result<(),Error>{
+        access.validate()?;self.path_metadata_authorized(path,follow,Some(crate::OpenAccess{requested:0,..access}))
+    }
+    fn path_metadata_authorized(&mut self,path:&str,follow:bool,access:Option<crate::OpenAccess>)->Result<(),Error>{
         if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
         let path=if path=="/"{Vec::new()}else{crate::path::prepare(path)?};
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
-        self.state=State::Stat(super::resolve::Resolve::start(device,ranges,path,false,self.journal.as_ref())?.for_metadata(follow));Ok(())
+        self.state=State::Stat(super::resolve::Resolve::start(device,ranges,path,false,self.journal.as_ref())?.for_metadata(follow).access(access));Ok(())
     }
     /// Stat/lstat relative to a retained directory inode; no open slot is used.
     pub fn relative_metadata(&mut self,parent:FileId,path:&str,follow:bool)->Result<(),Error>{
+        self.relative_metadata_authorized(parent,path,follow,None)
+    }
+    /// Check directory search rights without requiring final-inode read access.
+    pub fn relative_metadata_checked(&mut self,parent:FileId,path:&str,follow:bool,access:crate::OpenAccess)->Result<(),Error>{
+        access.validate()?;self.relative_metadata_authorized(parent,path,follow,Some(crate::OpenAccess{requested:0,..access}))
+    }
+    fn relative_metadata_authorized(&mut self,parent:FileId,path:&str,follow:bool,access:Option<crate::OpenAccess>)->Result<(),Error>{
         if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
         if self.kind(parent)?!=FileKind::Directory{return Err(Error::NotDirectory)}
         let number=self.files[self.index(parent)?].file.as_ref().ok_or(Error::State)?.inode.number;
         let path=crate::path::prepare_relative(path)?;
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
-        self.state=State::Stat(super::resolve::Resolve::start_at(device,ranges,number,path,false,self.journal.as_ref())?.for_metadata(follow));Ok(())
+        self.state=State::Stat(super::resolve::Resolve::start_at(device,ranges,number,path,false,self.journal.as_ref())?.for_metadata(follow).access(access));Ok(())
     }
     pub(crate) fn authorize_directory(&self,id:FileId,access:crate::OpenAccess)->Result<(),Error>{
         if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
