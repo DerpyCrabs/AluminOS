@@ -71,7 +71,7 @@ impl TestDisk {
         fs::write(disk.path.with_file_name("program-before.raw"),&disk.initial).map_err(|e|e.to_string())?;Ok(disk)
     }
     pub fn prepare_git_step(&mut self,step:u8)->Result<(),String>{
-        if !self.git_program || step>5 || self.git_step.map_or(step!=0,|old|step!=old+1){return Err("invalid Git stage transition".into())}
+        if !self.git_program || step>6 || self.git_step.map_or(step!=0,|old|step!=old+1){return Err("invalid Git stage transition".into())}
         self.verify_identity()?;
         let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/program_oracle.py");
         let output=Command::new("python3").arg(script).arg("--git-command").arg(&self.path).arg(step.to_string()).output().map_err(|e|e.to_string())?;

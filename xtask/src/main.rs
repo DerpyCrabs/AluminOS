@@ -556,7 +556,7 @@ fn boot(root:&Path,invocation:&Path,inputs:&Path,arch:Arch,fat:&Path,case:ImageC
     if case!=ImageCase::GitExt4{return boot_once(root,invocation,inputs,arch,fat,case,timeout,None)}
     xtask::block::authenticate_sources_for_arch(root,arch)?;
     let mut disk=xtask::block::TestDisk::create_ext4_program_kind(fat.parent().ok_or("Git disk directory")?,true)?;
-    for step in 0..6 {
+    for step in 0..7 {
         disk.prepare_git_step(step)?;
         boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk))?;
         disk.retain_git_step()?;

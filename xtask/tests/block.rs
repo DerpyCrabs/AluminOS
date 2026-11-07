@@ -405,5 +405,9 @@ fn git_oracle_requires_real_repository_and_rejects_missing_head(){
     debug(disk.path(),"set_inode_field /native/checkout/tracked.bin mode 0100666".into());
     assert!(disk.verify().is_err(),"wrong checkout permissions cannot pass");
     debug(disk.path(),"set_inode_field /native/checkout/tracked.bin mode 0100644".into());disk.verify().unwrap();
+    disk.prepare_git_step(6).unwrap();assert!(disk.verify().is_err(),"checkout alone does not prove native status");
+    std::fs::write(&captured,b"A  tracked.bin\n").unwrap();debug(disk.path(),"rm /native/git-output".into());
+    debug(disk.path(),format!("write {} /native/git-output",captured.display()));disk.verify().unwrap();
+    assert!(disk.prepare_git_step(7).is_err());
     debug(disk.path(),"rm /native/repository/HEAD".into());assert!(disk.verify().is_err());
 }

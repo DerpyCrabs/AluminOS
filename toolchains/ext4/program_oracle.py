@@ -56,7 +56,8 @@ def git_command(step):
               ['/bin/git','--git-dir=/native/repository','cat-file','blob',git_object()],
               ['/bin/git','--git-dir=/native/repository','update-index','--add','--cacheinfo','100644,'+git_object()+',tracked.bin'],
               ['/bin/git','--git-dir=/native/repository','write-tree'],
-              ['/bin/git','--git-dir=/native/repository','--work-tree=/native','checkout-index','--all','--prefix=/native/checkout/']]
+              ['/bin/git','--git-dir=/native/repository','--work-tree=/native','checkout-index','--all','--prefix=/native/checkout/'],
+              ['/bin/git','--git-dir=/native/repository','--work-tree=/native/checkout','status','--porcelain=v1','--untracked-files=all']]
     if step not in range(len(commands)):raise ValueError('invalid Git step')
     return b'\0'.join(a.encode() for a in commands[step])+b'\0'
 
@@ -111,7 +112,7 @@ def verify(before, after, git=False, step=None):
             if content!=git_payload():raise ValueError('Git object contents mismatch')
             print('Native Git object independently decoded and compared byte for byte')
         if step is not None and step>=1:
-            expected={1:(git_object()+'\n').encode(),2:git_payload(),3:b'',4:(git_tree()+'\n').encode(),5:b''}[step]
+            expected={1:(git_object()+'\n').encode(),2:git_payload(),3:b'',4:(git_tree()+'\n').encode(),5:b'',6:b'A  tracked.bin\n'}[step]
             if debugfs(after,'cat /native/git-output')!=expected:raise ValueError('native Git command output mismatch')
         if step is not None and step>=3:
             index=subprocess.check_output(['git','--git-dir='+str(repo),'ls-files','--stage'],env=env)
