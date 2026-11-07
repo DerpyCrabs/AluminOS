@@ -82,6 +82,9 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapH
             assert_eq!(directory.relative_metadata("soft", true).unwrap().inode, stat.inode);
             assert_eq!(directory.relative_metadata("soft", false).unwrap().mode & 0xf000, 0xa000);
             assert_eq!(directory.relative_metadata("missing", true), Err(Error::NotFound));
+            assert!(matches!(directory.open_relative_kind("hard/child",aluminos_ext4::OpenKind::Any,true),Err(Error::NotDirectory)));
+            assert_eq!(directory.relative_metadata("soft/child",true),Err(Error::NotDirectory));
+            assert!(matches!(opened.open_relative("child",false),Err(Error::NotDirectory)));
             let relative = directory.open_relative("renamed/../hard", false).expect("ext4 relative client open");
             assert_eq!(relative.metadata().unwrap().inode, stat.inode);
             let mut relative_bytes = [0; 2];

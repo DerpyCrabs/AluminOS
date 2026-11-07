@@ -48,13 +48,14 @@ impl<D:BlockDevice> Resolve<D>{
                         let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap());
                         let directory=inode.mode&0xf000==0x4000;
                         let accepted=match self.kind{OpenKind::Regular=>inode.mode&0xf000==0x8000,OpenKind::Directory=>directory,OpenKind::Any=>directory||inode.mode&0xf000==0x8000};
+                        if self.kind==OpenKind::Directory&&!directory{self.state=State::Idle(device,ranges);return Err(Error::NotDirectory)}
                         if !accepted||inode.flags&0x80000==0||depth>5||inode.size.div_ceil(4096)>u64::from(u32::MAX)||directory&&inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0{
                             self.state=State::Idle(device,ranges);return Err(Error::Unsupported)
                         }
                         if directory&&(inode.size==0||inode.size%4096!=0){return Err(Error::Corrupt)}
                         return Ok(Some((device,ranges,inode)))
                     }
-                    if inode.mode&0xf000!=0x4000{self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
+                    if inode.mode&0xf000!=0x4000{self.state=State::Idle(device,ranges);return Err(Error::NotDirectory)}
                     if inode.flags&0x80000==0||inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0||u16::from_le_bytes(inode.root[6..8].try_into().unwrap())>5||inode.size.div_ceil(4096)>u64::from(u32::MAX){self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
                     if inode.size==0||inode.size%4096!=0{return Err(Error::Corrupt)}
                     self.state=State::At(device,ranges,inode,s);Ok(None)

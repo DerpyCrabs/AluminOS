@@ -1156,13 +1156,13 @@ fn directory_handles_sync_without_exposing_metadata_as_regular_file_bytes() {
     for (path,directory) in [("/extent-probe",true),("/lost+found",false)] {
         if directory{session.open_directory(path).unwrap();}else{session.open_path(path).unwrap();}
         let mut rejected=false;
-        for _ in 0..10000 {match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break;},other=>{assert!(other.is_err());panic!("wrong kind result");}}}
+        for _ in 0..10000 {match session.poll(){Ok(None)=>{},Err(e) if e==if directory{Error::NotDirectory}else{Error::Unsupported}=>{rejected=true;break;},other=>{assert!(other.is_err());panic!("wrong kind result");}}}
         assert!(rejected);
         session.read_at(file,0,1).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session) else {panic!("existing file survived")};assert_eq!(bytes,b"R");
     }
     session.open_directory("/lost+found/nested/child").unwrap();
     let mut rejected=false;
-    for _ in 0..10000 {match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break;},_=>panic!("non-directory ancestor accepted")}}
+    for _ in 0..10000 {match session.poll(){Ok(None)=>{},Err(Error::NotDirectory)=>{rejected=true;break;},_=>panic!("non-directory ancestor accepted")}}
     assert!(rejected);session.close(file).unwrap();assert!(session.release().is_ok());
 }
 
@@ -2506,7 +2506,7 @@ fn symlink_resolution_limits_and_wrong_components_preserve_session(){
     for index in (0..41).rev(){let target=if index==40{"extent-probe".into()}else{format!("hop{}",index+1)};session.symlink(root,&format!("hop{index}"),target.as_bytes(),create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));}
     session.open_path("/hop1").unwrap();let SessionEvent::Opened(id)=session_event(&mut session)else{panic!("40 links")};session.close(id).unwrap();
     let writes=state.borrow().writes;
-    for (path,expected) in [("/self",Error::SymlinkLoop),("/a",Error::SymlinkLoop),("/hop0",Error::SymlinkLoop),("/dangling",Error::NotFound),("/notdir",Error::Unsupported),("/trailing",Error::Unsupported)]{
+    for (path,expected) in [("/self",Error::SymlinkLoop),("/a",Error::SymlinkLoop),("/hop0",Error::SymlinkLoop),("/dangling",Error::NotFound),("/notdir",Error::NotDirectory),("/trailing",Error::NotDirectory)]{
         session.open_path(path).unwrap();let mut failed=false;for _ in 0..20000{match session.poll(){Ok(None)=>{},Err(e)=>{assert_eq!(e,expected,"{path}");failed=true;break},_=>panic!("invalid path opened")}}assert!(failed);
         session.read_at(old,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"RRRR"));
     }
@@ -2622,7 +2622,7 @@ fn directory_moves_update_parents_preserve_handles_and_reject_cycles(){
             assert_eq!(session.metadata(file).unwrap().inode,session.metadata(expected_id).unwrap().inode);
             session.close(file).unwrap();
         }
-        assert_eq!(session.open_relative(old,"nested",false),Err(Error::Unsupported));
+        assert_eq!(session.open_relative(old,"nested",false),Err(Error::NotDirectory));
         assert_eq!(session.open_relative(moving,"/destination",true),Err(Error::Unsupported));
         for destination in [dest,moving]{
             let stable=state.borrow().stable.clone();let writes=state.borrow().writes;
@@ -2725,7 +2725,7 @@ fn path_stat_and_lstat_share_resolution_without_following_final_links_when_disab
         for (name,length) in [("target",17),("dir-link",10),("dangling",7),("loop",4),("root-link",1)]{session.path_metadata(&format!("/{name}"),false).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("lstat")};assert_eq!((stat.mode&0xf000,stat.size,stat.links),(0xa000,length,1));}
         session.path_metadata("/target",true).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("target")};assert_eq!(stat.inode,13);
         session.path_metadata("/root-link",true).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Metadata(stat) if stat.inode==2));
-        for (path,follow,error) in [("/dangling",true,Error::NotFound),("/loop",true,Error::SymlinkLoop),("/loop/child",false,Error::SymlinkLoop),("/missing",false,Error::NotFound),("/lost+found/nested/child",true,Error::Unsupported)]{
+        for (path,follow,error) in [("/dangling",true,Error::NotFound),("/loop",true,Error::SymlinkLoop),("/loop/child",false,Error::SymlinkLoop),("/missing",false,Error::NotFound),("/lost+found/nested/child",true,Error::NotDirectory)]{
             session.path_metadata(path,follow).unwrap();let mut failed=false;for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(e)=>{assert_eq!(e,error);failed=true;break},_=>panic!("unexpected stat result")}}assert!(failed);
             assert_eq!(session.metadata(old).unwrap().links,if orphan{0}else{1});
         }
@@ -2918,7 +2918,7 @@ fn mounted_root_opens_regular_or_directory_without_a_separate_stat(){
     assert_eq!(session.open_path_options("/",OpenKind::Regular,true),Err(Error::Unsupported));
     for (path,kind) in [("/lost+found",OpenKind::Regular),("/extent-probe",OpenKind::Directory)] {
         session.open_path_options(path,kind,true).unwrap();let mut rejected=false;
-        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("wrong kind accepted")}}assert!(rejected);
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(e) if e==if kind==OpenKind::Directory{Error::NotDirectory}else{Error::Unsupported}=>{rejected=true;break},_=>panic!("wrong kind accepted")}}assert!(rejected);
     }
     session.close(root).unwrap();assert!(session.release().is_ok());assert_eq!(state.borrow().writes,writes);
 }
@@ -3043,4 +3043,33 @@ fn crossing_eof_sparse_prefix_rejection_keeps_disk_and_session_unchanged(){
     assert!(rejected);assert_eq!(state.borrow().writes,writes);assert_eq!(session.len(file),Ok(8192));
     session.read_at(file,0,8192).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==before));
     session.close(file).unwrap();assert!(session.release().is_ok());
+}
+
+#[test]
+fn non_directory_paths_report_type_errors_without_poisoning_or_leaking_handles(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenKind};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.symlink(root,"regular-link",b"extent-probe",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+    let writes=state.borrow().writes;
+    for cycle in 0..70{
+        for path in ["/extent-probe/child","/regular-link/child"]{
+            if cycle%2==0{session.open_path_options(path,OpenKind::Any,true).unwrap();}
+            else{session.path_metadata(path,false).unwrap();}
+            let mut rejected=false;
+            for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::NotDirectory)=>{rejected=true;break},_=>panic!("wrong ancestor error")}}
+            assert!(rejected);
+        }
+        session.open_relative_options(root,"extent-probe/.",OpenKind::Any,true).unwrap();
+        let mut rejected=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::NotDirectory)=>{rejected=true;break},_=>panic!("dot traversed regular inode")}}
+        assert!(rejected);
+        assert_eq!(session.open_relative(file,"child",false),Err(Error::NotDirectory));
+        assert_eq!(session.relative_metadata(file,"child",true),Err(Error::NotDirectory));
+        session.open_relative(root,"extent-probe",false).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("open after rejection")};
+        session.close(alias).unwrap();
+    }
+    assert_eq!(state.borrow().writes,writes);
+    for id in [file,root]{session.close(id).unwrap();}assert!(session.release().is_ok());
 }

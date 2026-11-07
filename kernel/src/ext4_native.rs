@@ -115,7 +115,7 @@ fn mutation_time(now: Timestamp) -> native::Result<(u64,u32)> {
 fn error(source: aluminos_ext4::Error) -> Error {
     use aluminos_ext4::Error as Ext4;
     match source {
-        Ext4::NotFound => Error::Missing, Ext4::Exists => Error::AlreadyExists,
+        Ext4::NotDirectory => Error::NotDirectory, Ext4::NotFound => Error::Missing, Ext4::Exists => Error::AlreadyExists,
         Ext4::NotEmpty => Error::DirectoryNotEmpty, Ext4::NoSpace => Error::NoSpace,
         Ext4::TooManyLinks => Error::TooManyLinks, Ext4::SymlinkLoop => Error::SymlinkLoop,
         Ext4::Unsupported => Error::Unsupported,

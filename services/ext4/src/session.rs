@@ -268,7 +268,7 @@ impl<D:BlockDevice> ReadSession<D> {
     /// Stat/lstat relative to a retained directory inode; no open slot is used.
     pub fn relative_metadata(&mut self,parent:FileId,path:&str,follow:bool)->Result<(),Error>{
         if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
-        if self.kind(parent)?!=FileKind::Directory{return Err(Error::Unsupported)}
+        if self.kind(parent)?!=FileKind::Directory{return Err(Error::NotDirectory)}
         let number=self.files[self.index(parent)?].file.as_ref().ok_or(Error::State)?.inode.number;
         let path=crate::path::prepare_relative(path)?;
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
@@ -294,7 +294,7 @@ impl<D:BlockDevice> ReadSession<D> {
     pub fn open_relative(&mut self,parent:FileId,path:&str,directory:bool)->Result<(),Error>{self.open_relative_options(parent,path,if directory{OpenKind::Directory}else{OpenKind::Regular},true)}
     pub fn open_relative_options(&mut self,parent:FileId,path:&str,kind:OpenKind,follow:bool)->Result<(),Error>{
         if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
-        if self.kind(parent)?!=FileKind::Directory{return Err(Error::Unsupported)}
+        if self.kind(parent)?!=FileKind::Directory{return Err(Error::NotDirectory)}
         let number=self.files[self.index(parent)?].file.as_ref().ok_or(Error::State)?.inode.number;
         let path=crate::path::prepare_relative(path)?;
         if self.files.len()>=64||self.next==u64::MAX{return Err(Error::Io(aluminos_block::Error::Resources))}
@@ -493,7 +493,7 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Stat(mut op)=>match op.poll(self.journal.as_ref()){
                 Ok(None)=>{self.state=State::Stat(op);Ok(None)},
                 Ok(Some((device,ranges,inode)))=>{self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Metadata(inode.metadata())))},
-                Err(e @ (Error::NotFound|Error::Unsupported|Error::SymlinkLoop))=>{let (device,ranges)=op.into_idle()?;self.state=State::Idle(device,ranges);Err(e)},
+                Err(e @ (Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{let (device,ranges)=op.into_idle()?;self.state=State::Idle(device,ranges);Err(e)},
                 Err(e)=>Err(e),
             },
             State::Resolving(mut op)=>match op.poll(self.journal.as_ref()){
@@ -504,7 +504,7 @@ impl<D:BlockDevice> ReadSession<D> {
                     self.files.push(Entry{id:id.id,file:Some(Parked{inode,depth,cache:Vec::new()})});
                     self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Opened(id)))
                 },
-                Err(e @ (Error::NotFound|Error::Unsupported|Error::SymlinkLoop))=>{let (d,r)=op.into_idle()?;self.state=State::Idle(d,r);Err(e)},
+                Err(e @ (Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{let (d,r)=op.into_idle()?;self.state=State::Idle(d,r);Err(e)},
                 Err(e)=>Err(e),
             },
             State::Opening(mut op,ranges)=>match op.poll() {

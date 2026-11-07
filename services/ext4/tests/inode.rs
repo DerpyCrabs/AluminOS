@@ -285,7 +285,7 @@ fn canonical_paths_traverse_multiple_directory_blocks_without_readmitting_volume
         let (disk,trace)=setup(0);assert!(matches!(InspectPath::start(disk,path),Err(Error::Unsupported)));
         assert!(trace.borrow().requests.is_empty());
     }
-    for (path,wanted) in [("/lost+found/absent",Error::NotFound),("/extent-probe/child",Error::Unsupported)] {
+    for (path,wanted) in [("/lost+found/absent",Error::NotFound),("/extent-probe/child",Error::NotDirectory)] {
         let (disk,_)=setup(0);let mut op=InspectPath::start(disk,path).unwrap();let mut found=false;
         for _ in 0..300 {match op.poll(){Ok(None)=>{},Err(e)=>{assert_eq!(e,wanted);found=true;break;},other=>panic!("{other:?}")}}
         assert!(found);assert!(matches!(op.poll(),Err(Error::State)));
@@ -496,7 +496,7 @@ fn session_path_lookup_reuses_admission_and_keeps_existing_handles_after_misses(
         for _ in 0..1000 {
             match session.poll() {
                 Ok(None)=>{},
-                Err(Error::NotFound|Error::Unsupported)=>{refused=true;break;},
+                Err(error) if error==match path{"/extent-probe/child"=>Error::NotDirectory,"/lost+found"=>Error::Unsupported,_=>Error::NotFound}=>{refused=true;break;},
                 Err(error)=>panic!("unexpected {error:?}"),
                 Ok(Some(_))=>panic!("opened non-file"),
             }
