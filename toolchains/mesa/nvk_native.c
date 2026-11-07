@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native.h"
+#include "nvk_native_application.h"
 #include "nvk_instance.h"
 #include "nvk_physical_device.h"
 #include "nvk_entrypoints.h"
@@ -11,6 +12,7 @@
 
 struct native_instance_context {
    void *owner;
+   void (*release)(void *);
    struct aluminos_nvk_memory_ops ops;
    struct aluminos_nvk_render_info info;
 };
@@ -31,7 +33,12 @@ uint64_t aluminos_nvk_sysmem(struct vk_instance *base, bool available)
    return available ? free_bytes : total;
 }
 
-void aluminos_nvk_finish(void *context) { free(context); }
+void aluminos_nvk_finish(void *context)
+{
+   struct native_instance_context *c=context;
+   if(c && c->release)c->release(c->owner);
+   free(context);
+}
 
 VkResult aluminos_nvk_create_instance(void *owner,
                                      const struct aluminos_nvk_memory_ops *ops,
@@ -51,6 +58,20 @@ VkResult aluminos_nvk_create_instance(void *owner,
     * or TLS state: the explicit owner's lifetime encloses the entire instance. */
    nvk_instance_from_handle(*out)->native_context = context;
    return VK_SUCCESS;
+}
+
+VkResult aluminos_nvk_application_instance(const struct aluminos_nvk_application_gpu *lease,
+   const VkInstanceCreateInfo *create,const VkAllocationCallbacks *allocator,VkInstance *out)
+{
+   *out=VK_NULL_HANDLE;
+   if(!lease || !lease->owner || !lease->release)return VK_ERROR_INITIALIZATION_FAILED;
+   VkResult result=aluminos_nvk_create_instance(lease->owner,&lease->ops,&lease->info,create,allocator,out);
+   if(result!=VK_SUCCESS)lease->release(lease->owner);
+   else {
+      struct native_instance_context *context=nvk_instance_from_handle(*out)->native_context;
+      context->release=lease->release;
+   }
+   return result;
 }
 
 VkResult aluminos_nvk_enumerate(struct vk_instance *base)

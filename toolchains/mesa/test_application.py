@@ -1,0 +1,60 @@
+import importlib.util
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+class ApplicationAdmission(unittest.TestCase):
+    def test_instance_admission_and_release(self):
+        root=Path(__file__).resolve().parents[2];mesa=root/'toolchains/mesa'
+        source=(mesa/'nvk_native.c').read_text()
+        context=source[source.index('struct native_instance_context {'):source.index('bool aluminos_nvk_build_id')]
+        lifecycle=source[source.index('void aluminos_nvk_finish('):source.index('VkResult aluminos_nvk_enumerate(')]
+        parent=root/'target/native-application-tests';parent.mkdir(parents=True,exist_ok=True)
+        out=Path(tempfile.mkdtemp(dir=parent))
+        fixture='''#include "nvk_native_application.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+struct fake_instance {void *native_context;};
+static unsigned leases,created;
+static VkResult admission=VK_SUCCESS,creation=VK_SUCCESS;
+static struct fake_instance *nvk_instance_from_handle(VkInstance i){return (void*)i;}
+static VkResult nvk_CreateInstance(const VkInstanceCreateInfo *info,const VkAllocationCallbacks *a,VkInstance *out){
+ (void)a;assert(info);if(creation!=VK_SUCCESS)return creation;
+ *out=(VkInstance)calloc(1,sizeof(struct fake_instance));assert(*out);created++;return VK_SUCCESS;
+}
+'''+context+lifecycle+'''
+static void release(void *owner){assert(owner==(void*)42 && leases);leases--;}
+VkResult aluminos_window_v1_gpu_acquire(struct aluminos_nvk_application_gpu *out){
+ if(admission!=VK_SUCCESS)return admission;
+ leases++;*out=(struct aluminos_nvk_application_gpu){.owner=(void*)42,.release=release};return VK_SUCCESS;
+}
+static void driver_function(void){}
+PFN_vkVoidFunction aluminos_nvk_instance_proc(VkInstance i,const char *name){
+ assert(i==(VkInstance)(uintptr_t)7);return !strcmp(name,"vkCreateDevice")?driver_function:NULL;
+}
+int main(void){
+ PFN_vkGetInstanceProcAddr proc=(void*)aluminos_window_v1_vulkan_proc(NULL,"vkGetInstanceProcAddr");
+ assert(proc==(PFN_vkGetInstanceProcAddr)aluminos_window_v1_vulkan_proc);
+ PFN_vkCreateInstance create=(void*)proc(NULL,"vkCreateInstance");
+ VkInstanceCreateInfo info={.sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};VkInstance instance=(void*)99;
+ admission=VK_ERROR_DEVICE_LOST;assert(create(&info,NULL,&instance)==VK_ERROR_DEVICE_LOST && !instance && !leases && !created);
+ admission=VK_SUCCESS;creation=VK_ERROR_OUT_OF_HOST_MEMORY;
+ assert(create(&info,NULL,&instance)==VK_ERROR_OUT_OF_HOST_MEMORY && !instance && !leases && !created);
+ creation=VK_SUCCESS;assert(create(&info,NULL,&instance)==VK_SUCCESS && instance && leases==1 && created==1);
+ aluminos_nvk_finish(nvk_instance_from_handle(instance)->native_context);free(instance);assert(!leases);
+ assert(proc((VkInstance)(uintptr_t)7,"vkCreateDevice")==driver_function);
+ assert(!proc(NULL,NULL));
+ aluminos_nvk_finish(NULL);
+}
+'''
+        (out/'test.c').write_text(fixture)
+        headers=root/'target/mesa-dev/host-source/include'
+        subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-I'+str(mesa),'-I'+str(headers),
+            str(out/'test.c'),str(mesa/'nvk_native_application.c'),'-o',str(out/'test')],check=True)
+        subprocess.run([str(out/'test')],check=True,timeout=5)
+
+
+if __name__=='__main__':unittest.main()
