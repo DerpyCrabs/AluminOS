@@ -47,6 +47,13 @@ impl<'h,D:BlockDevice> Service<'h,D> {
             }else{thread.yield_now();}
         }
     }
+    /// A permanent service allocation may return its device after shutdown;
+    /// stale channel references remain sealed. Extraction succeeds only once.
+    pub fn take_owner(&self)->Result<Owner<D>,Error>{
+        if self.phase.get()!=Phase::Stopped||!self.channel.idle()||self.channel.retirement_status()!=(0,None){return Err(Error::State)}
+        let worker=self.worker.borrow_mut().take().ok_or(Error::State)?;
+        match worker.into_owner(){Ok(owner)=>Ok(owner),Err(worker)=>{*self.worker.borrow_mut()=Some(worker);Err(Error::State)}}
+    }
     /// Call after joining the service task. Borrowed channels/files prevent
     /// moving the service while in use. Incomplete shutdown returns ownership
     /// intact; a failed owner must not be turned into an apparently clean mount.

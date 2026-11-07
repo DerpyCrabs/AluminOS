@@ -26,6 +26,7 @@ pub struct Mount<'c,'h>{
 impl<'c,'h> Mount<'c,'h>{
     pub fn new(channel:&'c crate::ext4_channel::Channel<'h>,thread:&'c dyn aluminos_scheduler::Thread,
         storage:u64,uid:u32,gid:u32,maximum:Permissions)->Self{Self{channel,thread,storage,uid,gid,maximum}}
+    pub fn scheduler_id(&self)->aluminos_scheduler::ThreadId{self.thread.scheduler_id()}
     fn access(&self,options:native::OpenOptions)->native::Result<aluminos_ext4::OpenAccess>{
         if options.truncate&&!options.access.writable()||options.access.readable()&&!self.maximum.read||options.access.writable()&&!self.maximum.write{return Err(Error::Denied)}
         Ok(aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:if options.access.readable(){4}else{0}|if options.access.writable(){2}else{0}})

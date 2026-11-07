@@ -11,13 +11,13 @@ use core::cell::Cell;
 
 /// Called from the sole foreground namespace gate, before any other scheduler
 /// exists. Setup precedes dispatch; every started task is joined before return.
-pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &Frames) -> Result<Owner<D>, &'static str> {
+pub fn qualify<D: BlockDevice+'static>(owner: Owner<D>, host: &'static BootstrapHost, frames: &'static Frames) -> Result<Owner<D>, &'static str> {
     if !crate::component_runtime::native_threads_allowed() { return Err("ext4 task panic boundary") }
     let setup = Mask::new(host);
-    let service; // Outlives scheduler captures, including early-return cleanup.
-    let done = Cell::new(0usize);
-    let operations = Cell::new(0usize);
-    let failure = Cell::new(None);
+    let service:&'static crate::ext4_service::Service<'static,D>; // Outlives scheduler captures, including early-return cleanup.
+    let done:&'static Cell<usize>=Box::leak(Box::new(Cell::new(0)));
+    let operations:&'static Cell<usize>=Box::leak(Box::new(Cell::new(0)));
+    let failure:&'static Cell<Option<&'static str>>=Box::leak(Box::new(Cell::new(None)));
     let owner_stack = Box::new(PageStack::allocate(frames, 64).map_err(|_| "ext4 owner stack")?);
     let owner_tls = Box::new(ProbeTls::allocate(frames, 1).map_err(|_| "ext4 owner tls")?);
     // SAFETY: sole foreground gate, authentic Host, no unwind scope/nested
@@ -25,9 +25,12 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
     // Tasks borrow retained state; liveness failure halts without dropping it.
     let (scheduler,foreign) = unsafe { (Scheduler::new(ClockIrq::new(host), 3),Scheduler::new(ClockIrq::new(host), 1)) };
     let scheduler=scheduler.map_err(|_|"ext4 scheduler")?;
+    // SAFETY: allocation stays pinned at the same address and is retained for
+    // the permanent backend. Only this foreground home dispatches it.
+    let scheduler:&'static crate::personality_backend::NativeScheduler=Box::leak(unsafe{core::pin::Pin::into_inner_unchecked(scheduler)});
     let foreign=foreign.map_err(|_|"ext4 foreign scheduler")?;
     let prepared=crate::ext4_service::Service::new(host,scheduler.scheduler_id(),owner).map_err(|_|"ext4 service")?;
-    service=match prepared.into_owner(){Err(service)=>service,Ok(_)=>return Err("ext4 premature owner release")};
+    service=Box::leak(Box::new(match prepared.into_owner(){Err(service)=>service,Ok(_)=>return Err("ext4 premature owner release")}));
     assert_eq!(service.run(&*foreign,||true),Err(Error::State));
     let channel=service.channel();
     // No foreign task is dispatched: rejection must happen before any wait,
@@ -37,7 +40,7 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
     assert_eq!(channel.seal(&*foreign),Err(Error::State));
     assert!(channel.idle());assert_eq!(channel.retirement_status(),(0,None));assert_eq!(channel.wait_counts(),(0,0));
     drop(foreign);
-    let mut owner_task = scheduler.spawn(owner_stack, owner_tls, Task::new(|thread| {
+    let mut owner_task = scheduler.spawn(owner_stack, owner_tls, Task::new(move |thread| {
         service.run(thread,||done.get()==2).expect("ext4 service run");
         Exit(0)
     })).map_err(|_| "ext4 owner spawn")?;
@@ -45,7 +48,7 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
     for index in 0..2 {
         let client_stack = Box::new(PageStack::allocate(frames, 16).map_err(|_| "ext4 client stack")?);
         let client_tls = Box::new(ProbeTls::allocate(frames, index + 2).map_err(|_| "ext4 client tls")?);
-        let (channel, done, operations, failure) = (channel, &done, &operations, &failure);
+        let (channel, done, operations, failure) = (channel, done, operations, failure);
         clients.push(scheduler.spawn(client_stack, client_tls, Task::new(move |thread| {
             assert_eq!(channel.open(thread, "/native/missing", false), Err(Error::NotFound));
             assert!(matches!(channel.open_owned_options(thread, "/native/soft", false, false), Err(Error::SymlinkLoop)));
@@ -182,6 +185,7 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
                     let mount=crate::ext4_native::Mount::new(channel,thread,1,1000,1000,
                         aluminos_native_services::Permissions{read:true,write:true,execute:true});
                     crate::ext4_libc::qualify(host,mount,now).map_err(|_|"libc mount descriptors")?;
+                    qualify_backend(host,frames,service.channel(),scheduler).map_err(|_|"production ext4 backend")?;
                     Ok(())
                 })();
                 if let Err(error) = result { failure.set(Some(error)); }
@@ -211,12 +215,12 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
     assert!(matches!(channel.call(&*scheduler,request),Err(Error::State)));
     assert_eq!(service.run(&*scheduler,||true),Err(Error::State));
     let _cleanup = Mask::new(host);
-    drop(scheduler);
     drop(clients);
     if let Some(error) = failure.get() { return Err(error) }
     let (waits, wakes) = channel.wait_counts();
     if operations.get() != 32 || waits == 0 || wakes == 0 || !channel.idle() || channel.retirement_status() != (0, None) { return Err("ext4 task evidence") }
-    service.into_owner().map_err(|_| "ext4 task owner retained")
+    let owner=service.take_owner().map_err(|_|"ext4 task owner retained")?;
+    assert!(service.take_owner().is_err());Ok(owner)
 }
 
 fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thread, now: aluminos_native_services::Timestamp) -> Result<(), &'static str> {
@@ -307,5 +311,45 @@ fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thr
     while !channel.idle(){thread.yield_now();}
     directory.remove("work",true,now).map_err(|_|"native rmdir")?;
     directory.sync(false).map_err(|_|"native parent sync")?;
+    Ok(())
+}
+
+
+fn qualify_backend(host:&'static BootstrapHost,frames:&'static Frames,channel:&'static Channel<'static>,scheduler:&'static crate::personality_backend::NativeScheduler)->aluminos_native_services::Result<()>{
+    use aluminos_native_services::{self as n,NativeServices};
+    use crate::personality_backend::{Backend,AssignedComponentId,PermissionPolicy,Hooks};
+    fn context()->bool{crate::arch::runtime::current_cpu_index()==Some(0)}
+    fn wall()->n::Result<n::Timestamp>{Ok(n::Timestamp{seconds:123456789,nanos:0})}
+    fn entropy(_: &mut[u8])->n::Result<()>{Err(n::Error::Unsupported)}
+    fn output(_: &[u8]){crate::component_runtime::fatal("unexpected ext4 backend output")}
+    fn fatal()->!{crate::component_runtime::fatal("ext4 backend context")}
+    let permissions=n::Permissions{read:true,write:true,execute:true};
+    // SAFETY: sole foreground fixed home, permanently retained host/frames and
+    // scheduler. Test hooks never schedule or call foreign code. ID 100 is
+    // reserved to this retained component; backend is published only below.
+    let mut backend=unsafe{Backend::new(host,frames,scheduler,AssignedComponentId::new(100)?,
+        PermissionPolicy{root:permissions,maximum_created:permissions,allow_create:true},65536,
+        Hooks{is_current_context:context,wall,entropy,output,diagnostic:output,fatal})}?;
+    backend.install_ext4(crate::ext4_native::Mount::new(channel,scheduler,1,1000,1000,permissions))?;
+    if backend.install_resources(&[])!=Err(n::Error::Busy){return Err(n::Error::Io)}
+    let backend={let _mask=Mask::new(host);Box::leak(Box::new(backend))};
+    backend.create_directory(b"/native/backend",permissions)?;
+    let options=n::OpenOptions{access:n::Access::ReadWrite,create:true,exclusive:true,truncate:false,directory:false,follow_links:true,permissions:n::Permissions{read:true,write:true,execute:false}};
+    let directory=backend.open(b"/native/backend",n::OpenOptions{access:n::Access::Read,create:false,exclusive:false,directory:true,..options})?;
+    let file=backend.relative_open(&directory,b"payload",options)?;
+    if backend.write(&file,n::WritePosition::At(0),b"production")?.bytes!=10{return Err(n::Error::Io)}
+    backend.sync_file(&file,false)?;
+    if backend.path_metadata(b"/native/backend/payload",true)?.length!=10{return Err(n::Error::Io)}
+    backend.truncate_file(&file,4)?;
+    backend.relative_remove(&directory,b"payload",false)?;
+    let mut bytes=[0;8];if backend.read_at(&file,0,&mut bytes)?!=4||&bytes[..4]!=b"prod"{return Err(n::Error::Io)}
+    if backend.metadata(&file)?.links!=0{return Err(n::Error::Io)}
+    drop(file);
+    let snapshot=backend.snapshot_directory(&directory)?;
+    use n::DirectorySnapshot;if snapshot.len()!=2{return Err(n::Error::Io)}drop(snapshot);drop(directory);
+    // Rmdir rejects still-open directory handles; let the owner retire them.
+    while channel.retirement_status().0!=0{scheduler.yield_now();}
+    backend.remove(b"/native/backend",true)?;
+    if !matches!(backend.open(b"/native/backend",n::OpenOptions{create:false,..options}),Err(n::Error::Missing)){return Err(n::Error::Io)}
     Ok(())
 }

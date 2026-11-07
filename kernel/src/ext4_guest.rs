@@ -241,7 +241,7 @@ fn mount_namespace<D:BlockDevice>(device:D)->Result<aluminos_ext4::WriteSession<
 }
 
 #[cfg(feature="test-ext4-namespace")]
-pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,host:&crate::acpi_host::BootstrapHost,frames:&crate::frame_owner::Frames,out:&mut impl Write)->Result<(),&'static str>{
+pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,host:&'static crate::acpi_host::BootstrapHost,frames:&'static crate::frame_owner::Frames,out:&mut impl Write)->Result<(),&'static str>{
     use aluminos_ext4::{SessionEvent,CreateOptions,Error};
     if device.geometry().sectors!=128*1024*1024/512||device.geometry().read_only{return Err("namespace geometry")}
     let mut session=mount_namespace(device)?;

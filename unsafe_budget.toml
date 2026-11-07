@@ -769,7 +769,7 @@ version = 1
 "kernel/src/audio_session.rs" = 0
 "kernel/src/browser_hda.rs" = 10 # CPU0 owner publication, trusted sample ABI and exported symbols.
 
-"kernel/src/ext4_runtime.rs" = 1 # Sole foreground native scheduler construction; no raw device access.
+"kernel/src/ext4_runtime.rs" = 3 # Sole foreground native scheduler construction; no raw device access.
 
 # ext4: freeze existing synchronous C boundary; no allowance for new unsafe sites.
 "kernel/src/ext4_guest.rs" = 0

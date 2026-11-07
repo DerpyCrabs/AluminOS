@@ -22,13 +22,13 @@ mod block_guest;
 mod ext4_guest;
 #[cfg(feature="test-ext4-namespace")]
 mod ext4_runtime;
-#[cfg(feature="test-ext4-namespace")]
+#[cfg(feature="native-ext4")]
 mod ext4_service;
 #[cfg(feature="test-ext4-namespace")]
 mod ext4_libc;
-#[cfg(feature="test-ext4-namespace")]
+#[cfg(feature="native-ext4")]
 mod ext4_channel;
-#[cfg(feature="test-ext4-namespace")]
+#[cfg(feature="native-ext4")]
 mod ext4_native;
 #[cfg(feature="test-block-fault")]
 mod block_fault;
@@ -45,7 +45,7 @@ mod boot_store;
 mod component_runtime;
 #[cfg(any(feature = "test-ext4-namespace", feature = "native-primary-idle", feature = "test-threads", feature = "test-cxx", feature = "test-smp-scheduler", feature = "test-smp-personality", feature = "test-smp-host"))]
 mod thread_runtime;
-#[cfg(any(feature = "test-cxx", feature = "test-smp-memory"))]
+#[cfg(any(feature = "test-cxx", feature = "test-smp-memory",feature="test-ext4-namespace"))]
 mod personality_backend;
 #[cfg(all(feature = "test-cxx", not(feature = "test-browser")))]
 mod cxx_guest;
