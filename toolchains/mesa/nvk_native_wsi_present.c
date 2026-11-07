@@ -1,0 +1,174 @@
+/* SPDX-License-Identifier: MIT */
+#include "nvk_native_wsi_present.h"
+#include "nvk_native_swapchain.h"
+#include "nvk_native_scene.h"
+#include "nvk_device.h"
+#include "vk_queue.h"
+#include "util/os_time.h"
+#include <stdlib.h>
+
+struct presenter {
+   VkDevice device;
+   VkQueue queue;
+   uint32_t output;
+   VkExtent2D extent;
+   struct aluminos_nvk_scene *scene;
+   struct aluminos_nvk_surface *surface;
+   uint64_t submitted,completed;
+   bool flip_pending,failed;
+};
+static VkResult retire_reader(struct presenter *p)
+{
+   if (p->failed) return VK_ERROR_DEVICE_LOST;
+   if (!p->surface) return VK_SUCCESS;
+   VkResult result=aluminos_nvk_scene_render_ready(p->scene);
+   if (result==VK_NOT_READY) return result;
+   if (result==VK_SUCCESS) result=aluminos_nvk_scene_release(p->scene,p->surface);
+   if (result!=VK_SUCCESS) {p->failed=true;return result;}
+   p->surface=NULL;p->completed=p->submitted;
+   return VK_SUCCESS;
+}
+static VkResult poll(void *context,uint64_t receipt)
+{
+   struct presenter *p=context;
+   if (!receipt || receipt>p->submitted) return VK_ERROR_INITIALIZATION_FAILED;
+   VkResult result=retire_reader(p);
+   if (result<0) return result;
+   return receipt<=p->completed ? VK_SUCCESS : VK_NOT_READY;
+}
+static VkResult wait_output(struct presenter *p)
+{
+   /* One scene command buffer and two native scanout buffers. Keep the wait
+    * here on QueuePresent's externally synchronized queue, never in poll().
+    * GPU-read completion and display retirement remain separate events. */
+   int64_t deadline=os_time_get_nano()+INT64_C(2000000000);
+   for (;;) {
+      VkResult result=retire_reader(p);
+      if (result<0) return result;
+      if (result==VK_SUCCESS && p->flip_pending) {
+         uint64_t stamp;
+         result=aluminos_nvk_scene_poll_output(p->scene,p->output,&stamp);
+         if (result==VK_SUCCESS) p->flip_pending=false;
+      }
+      if (result==VK_SUCCESS) return result;
+      if (result!=VK_NOT_READY || os_time_get_nano()>=deadline) {
+         p->failed=true;return VK_ERROR_DEVICE_LOST;
+      }
+      os_time_sleep(100);
+   }
+}
+static VkResult submit(void *context,VkQueue queue,VkImage image,uint64_t *receipt)
+{
+   struct presenter *p=context;
+   if(p->failed) return VK_ERROR_DEVICE_LOST;
+   if(vk_queue_from_handle(queue)->base.device!=&nvk_device_from_handle(p->device)->vk ||
+      (p->queue && p->queue!=queue)) return VK_ERROR_INITIALIZATION_FAILED;
+   VkResult result;
+   if (!p->scene) {
+      result=aluminos_nvk_scene_create_on_device(p->device,queue,&p->scene);
+      if (result!=VK_SUCCESS) return result;
+      p->queue=queue;
+   }
+   result=wait_output(p);
+   if (result!=VK_SUCCESS) return result;
+   result=aluminos_nvk_scene_import_present(p->scene,image,&p->surface);
+   if(result!=VK_SUCCESS)return result;
+   result=aluminos_nvk_scene_begin_output(p->scene,p->output);
+   struct aluminos_nvk_scene_draw draw={.surface=p->surface,.width=p->extent.width,.height=p->extent.height,.color={1,1,1,1}};
+   if(result==VK_SUCCESS)result=aluminos_nvk_scene_submit(p->scene,&draw,1);
+   if(result!=VK_SUCCESS){p->failed=true;return result;}
+   p->flip_pending=true;
+   *receipt=++p->submitted;
+   return VK_SUCCESS;
+}
+static void disconnect(void *context)
+{
+   struct presenter *p=context;
+   if(p->scene)aluminos_nvk_scene_destroy(p->scene);
+   free(p);
+}
+VkResult aluminos_nvk_wsi_presenter(VkDevice device,uint32_t output,
+   const VkSwapchainCreateInfoKHR *info,struct aluminos_wsi_consumer *consumer)
+{
+   if(!device || !info || !consumer)return VK_ERROR_INITIALIZATION_FAILED;
+   *consumer=(struct aluminos_wsi_consumer){0};
+   struct aluminos_nvk_scanout_info mode;
+   VkResult result=aluminos_nvk_present_output_info(device,output,&mode);
+   if(result!=VK_SUCCESS)return result;
+   /* This adapter owns a complete output. Desktop window placement is a
+    * different owner contract; never silently stretch a window over a monitor. */
+   if(info->imageExtent.width!=mode.width || info->imageExtent.height!=mode.height)return VK_ERROR_OUT_OF_DATE_KHR;
+   struct presenter *p=calloc(1,sizeof(*p));
+   if(!p)return VK_ERROR_OUT_OF_HOST_MEMORY;
+   p->device=device;p->output=output;p->extent=info->imageExtent;
+   *consumer=(struct aluminos_wsi_consumer){p,submit,poll,disconnect};
+   return VK_SUCCESS;
+}
+
+/* Qualification shares the real application queue and optimal-tiled image
+ * path. Readback is confined to this test, never used by presentation. */
+bool aluminos_nvk_wsi_presenter_qualify(VkDevice device,VkQueue queue)
+{
+   struct vk_device_dispatch_table *vk=&nvk_device_from_handle(device)->vk.dispatch_table;
+   struct aluminos_nvk_scanout_info mode;
+   if(aluminos_nvk_present_output_info(device,0,&mode)!=VK_SUCCESS)return false;
+   struct aluminos_wsi_consumer consumer={0};
+   VkSwapchainCreateInfoKHR info={.sType=VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+      .imageExtent={mode.width,mode.height}};
+   if(aluminos_nvk_wsi_presenter(device,0,&info,&consumer)!=VK_SUCCESS)return false;
+   VkImage image=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;
+   VkCommandPool pool=VK_NULL_HANDLE;VkCommandBuffer command=VK_NULL_HANDLE;
+   unsigned char *pixels=NULL;
+   bool ok=false;
+#define CHECK(call) do {if((call)!=VK_SUCCESS)goto done;}while(0)
+   VkImageCreateInfo create={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
+      .format=VK_FORMAT_B8G8R8A8_UNORM,.extent={mode.width,mode.height,1},.mipLevels=1,.arrayLayers=1,
+      .samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,
+      .usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,.sharingMode=VK_SHARING_MODE_EXCLUSIVE};
+   CHECK(aluminos_nvk_swapchain_image_create(device,&create,&image,&memory));
+   VkCommandPoolCreateInfo pool_info={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,.queueFamilyIndex=0};
+   CHECK(vk->CreateCommandPool(device,&pool_info,NULL,&pool));
+   VkCommandBufferAllocateInfo allocation={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool=pool,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};
+   CHECK(vk->AllocateCommandBuffers(device,&allocation,&command));
+   size_t stride=(size_t)mode.width*4,bytes=stride*mode.height;
+   pixels=malloc(bytes);if(!pixels)goto done;
+   for(unsigned cycle=0;cycle<3;cycle++) {
+      CHECK(vk->ResetCommandBuffer(command,0));
+      VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      CHECK(vk->BeginCommandBuffer(command,&begin));
+      VkImageMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .oldLayout=cycle?VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:VK_IMAGE_LAYOUT_UNDEFINED,
+         .newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,.srcAccessMask=VK_ACCESS_MEMORY_READ_BIT,
+         .dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=image,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+      vk->CmdPipelineBarrier(command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&barrier);
+      VkClearColorValue color={.float32={cycle==0,cycle==1,cycle==2,1}};
+      vk->CmdClearColorImage(command,image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&color,1,&barrier.subresourceRange);
+      barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+      barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT;
+      vk->CmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,NULL,0,NULL,1,&barrier);
+      CHECK(vk->EndCommandBuffer(command));
+      VkSubmitInfo render={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&command};
+      CHECK(vk->QueueSubmit(queue,1,&render,VK_NULL_HANDLE));
+      uint64_t receipt=0;
+      CHECK(consumer.submit(consumer.context,queue,image,&receipt));
+      if(receipt!=cycle+1)goto done;
+      CHECK(wait_output(consumer.context));
+      CHECK(consumer.poll(consumer.context,receipt));
+      struct presenter *p=consumer.context;
+      CHECK(aluminos_nvk_scene_readback(p->scene,pixels,bytes,stride));
+      for(size_t i=0;i<bytes;i+=4)
+         if(pixels[i]!=(cycle==2?255:0) || pixels[i+1]!=(cycle==1?255:0) ||
+            pixels[i+2]!=(cycle==0?255:0) || pixels[i+3]!=255)goto done;
+   }
+   ok=true;
+done:
+   (void)vk->QueueWaitIdle(queue);
+   consumer.disconnect(consumer.context);
+   if(pool)vk->DestroyCommandPool(device,pool,NULL);
+   if(image)aluminos_nvk_swapchain_image_destroy(device,image,memory);
+   free(pixels);return ok;
+#undef CHECK
+}

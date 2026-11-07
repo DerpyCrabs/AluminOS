@@ -7,7 +7,8 @@ struct aluminos_wsi_chain;
  * a GPU image, never CPU pixels. submit must enqueue the semaphore waits even
  * when the frame becomes obsolete. poll succeeds only after ALL image readers
  * have retired, independently of when a copied scanout finishes displaying.
- * All callbacks are bounded/nonblocking; no owner lock may span them. */
+ * poll is nonblocking. submit can apply bounded FIFO backpressure on the
+ * externally synchronized presentation queue; no owner lock may span it. */
 struct aluminos_wsi_chain_ops {
    void *context;
    VkResult (*create)(void *, const VkImageCreateInfo *, VkImage *, VkDeviceMemory *);

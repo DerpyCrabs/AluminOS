@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native_scene.h"
+#include "nvk_native_wsi_present.h"
 #include "skia_native_context.h"
 #include <stdlib.h>
 
@@ -28,5 +29,5 @@ bool aluminos_nvk_scene_qualify_borrowed(struct aluminos_nvk_scene *owner)
       aluminos_nvk_scene_destroy(scene);
    }
    free(pixels);
-   return ok;
+   return ok && aluminos_nvk_wsi_presenter_qualify(context.device,context.queue);
 }

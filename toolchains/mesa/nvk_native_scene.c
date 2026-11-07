@@ -4,6 +4,7 @@
 #include "nvk_native_timestamps.h"
 #include "nvk_native_composite.h"
 #include "nvk_device.h"
+#include "nvk_image.h"
 #include "nvk_physical_device.h"
 #include "vk_queue.h"
 #include "vk_instance.h"
@@ -25,6 +26,7 @@ struct aluminos_nvk_surface {
    VkDescriptorSet set;
    void *external_owner;
    void (*external_release)(void *);
+   bool present_image, transitioned;
    bool uploaded; /* once per recording: staging cannot be overwritten twice */
 };
 struct aluminos_nvk_scene {
@@ -80,9 +82,9 @@ VkResult aluminos_nvk_scene_memory_usage(struct aluminos_nvk_scene *s, uint64_t 
 
 static void destroy_surface(struct aluminos_nvk_scene *s, struct aluminos_nvk_surface *p)
 {
-   if (p->external_release) {
+   if (p->external_release || p->present_image) {
       VK(s)->DestroyImageView(s->device,p->texture.view,NULL);
-      p->external_release(p->external_owner);
+      if (p->external_release) p->external_release(p->external_owner);
    } else aluminos_nvk_texture_destroy(s->device,&p->texture);
    free(p->damage);free(p);
 }
@@ -362,7 +364,7 @@ VkResult aluminos_nvk_scene_upload(struct aluminos_nvk_scene *s, struct aluminos
    const void *pixels, size_t bytes, size_t stride, uint64_t *copied)
 {
    *copied = 0;
-   if (!s->recording || s->failed || !owned(s, p) || p->uploaded || p->external_release) return VK_ERROR_UNKNOWN;
+   if (!s->recording || s->failed || !owned(s, p) || p->uploaded || p->external_release || p->present_image) return VK_ERROR_UNKNOWN;
    uint32_t w = p->texture.width, h = p->texture.height, count = 0;
    if (!pixels || stride < (size_t)w * 4 || stride > SIZE_MAX / h || bytes < (h - 1) * stride + (size_t)w * 4)
       return VK_ERROR_UNKNOWN;
@@ -406,7 +408,29 @@ VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene *s,
          .texture = d->surface ? d->surface->set : VK_NULL_HANDLE };
       memcpy(s->draws[i].color, d->color, sizeof(d->color));
    }
+   /* Present waits have already been enqueued on this same queue. Keep all
+    * layout transitions and sampling ordered after them, without a CPU wait. */
+   for (uint32_t i=0;i<count;i++) {
+      struct aluminos_nvk_surface *p=draws[i].surface;
+      if (!p || !p->present_image || p->transitioned) continue;
+      VkImageMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT,.dstAccessMask=VK_ACCESS_SHADER_READ_BIT,
+         .oldLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+         .image=p->texture.image,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+      VK(s)->CmdPipelineBarrier(s->cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,NULL,0,NULL,1,&barrier);
+      p->transitioned=true;
+   }
    CHECK(aluminos_nvk_compositor_record_target(s->device, s->cmd, &s->compositor, target(s), s->draws, count));
+   for (struct aluminos_nvk_surface *p=s->surfaces;p;p=p->next) if(p->transitioned) {
+      VkImageMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask=VK_ACCESS_SHADER_READ_BIT,.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT,
+         .oldLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+         .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+         .image=p->texture.image,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+      VK(s)->CmdPipelineBarrier(s->cmd,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,NULL,0,NULL,1,&barrier);
+      p->transitioned=false;
+   }
    if (s->timestamps) VK(s)->CmdWriteTimestamp(s->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->timestamps, 1);
    VkBufferImageCopy copy = { .bufferRowLength = s->outputs[s->current_output].scanout.info.pitch / 4,
       .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
@@ -427,6 +451,30 @@ fail:
    s->failed = true;
    return result;
 #undef CHECK
+}
+
+VkResult aluminos_nvk_scene_import_present(struct aluminos_nvk_scene *s, VkImage image,
+   struct aluminos_nvk_surface **out)
+{
+   if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+   *out=NULL;
+   if (!s || !image || s->failed || s->recording || s->pending) return VK_ERROR_INITIALIZATION_FAILED;
+   struct vk_image *source=&nvk_image_from_handle(image)->vk;
+   if (source->base.device!=&nvk_device_from_handle(s->device)->vk || source->image_type!=VK_IMAGE_TYPE_2D ||
+       source->samples!=VK_SAMPLE_COUNT_1_BIT || source->array_layers!=1 || source->mip_levels!=1 ||
+       !(source->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
+       (source->format!=VK_FORMAT_R8G8B8A8_UNORM && source->format!=VK_FORMAT_B8G8R8A8_UNORM)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   struct aluminos_nvk_surface *p=calloc(1,sizeof(*p));
+   if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   p->present_image=true;
+   p->texture.image=image;p->texture.width=source->extent.width;p->texture.height=source->extent.height;
+   p->texture.layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   VkImageViewCreateInfo view={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=image,
+      .viewType=VK_IMAGE_VIEW_TYPE_2D,.format=source->format,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+   VkResult result=VK(s)->CreateImageView(s->device,&view,NULL,&p->texture.view);
+   if (result==VK_SUCCESS) result=aluminos_nvk_compositor_bind(s->device,&s->compositor,&p->texture,&p->set);
+   if (result!=VK_SUCCESS) {if(p->texture.view)VK(s)->DestroyImageView(s->device,p->texture.view,NULL);free(p);return result;}
+   p->next=s->surfaces;s->surfaces=p;*out=p;return VK_SUCCESS;
 }
 
 VkResult aluminos_nvk_scene_render_ready(struct aluminos_nvk_scene *s)

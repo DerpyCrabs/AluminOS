@@ -212,6 +212,8 @@ def run(work, sdk, env):
     subprocess.run(['python3', str(headers / 'nv_push_class_dump_h.py'), '--classes', ' '.join(classes),
                     '--out-h', str(out / 'nv_push_class_dump.h')], env=env, check=True)
     xml = source / 'src/vulkan/registry/vk.xml'
+    from native_loader import generate as generate_loader
+    write_changed(out / 'nvk_native_loader.c', generate_loader(xml).encode())
     subprocess.run(['python3', str(source / 'src/vulkan/util/vk_entrypoints_gen.py'), '--xml', str(xml),
                     '--proto', '--weak', '--out-h', str(out / 'nvk_entrypoints.h'),
                     '--out-c', str(out / 'nvk_entrypoints.c'), '--prefix', 'nvk', '--beta', 'false'], env=env, check=True)
@@ -237,7 +239,7 @@ def run(work, sdk, env):
     sources = [out / n for n in files if n.endswith('.c')]
     sources.append(generate_bindings(work, entry,
                    nvk_command(entry, out / 'unused.o', out / 'unused.c'), includes, env))
-    sources += [Path(__file__).with_name('nvk_native_swapchain_dispatch.c'), Path(__file__).with_name('nvk_native_swapchain.c'), Path(__file__).with_name('nvk_native_swapchain_image.c'), Path(__file__).with_name('nvk_native_wsi.c'), Path(__file__).with_name('nvk_native_wsi_dispatch.c'), Path(__file__).with_name('nvk_native_video.c'), Path(__file__).with_name('nvk_native_scene.c'), Path(__file__).with_name('nvk_native_scene_qualify.c'), Path(__file__).with_name('nvk_native_composite.c'), Path(__file__).with_name('nvk_native_texture.c'), Path(__file__).with_name('nvk_native_owner.c'), Path(__file__).with_name('nvk_native_present.c'), Path(__file__).with_name('nvk_native_render.c'), Path(__file__).with_name('nvk_native_device.c'), Path(__file__).with_name('nvk_native.c'), Path(__file__).with_name('nvk_native_sync.c'), Path(__file__).with_name('nvk_native_memory.c'), out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
+    sources += [out / 'nvk_native_loader.c', Path(__file__).with_name('nvk_native_wsi_present.c'), Path(__file__).with_name('nvk_native_swapchain_dispatch.c'), Path(__file__).with_name('nvk_native_swapchain.c'), Path(__file__).with_name('nvk_native_swapchain_image.c'), Path(__file__).with_name('nvk_native_wsi.c'), Path(__file__).with_name('nvk_native_wsi_dispatch.c'), Path(__file__).with_name('nvk_native_video.c'), Path(__file__).with_name('nvk_native_scene.c'), Path(__file__).with_name('nvk_native_scene_qualify.c'), Path(__file__).with_name('nvk_native_composite.c'), Path(__file__).with_name('nvk_native_texture.c'), Path(__file__).with_name('nvk_native_owner.c'), Path(__file__).with_name('nvk_native_present.c'), Path(__file__).with_name('nvk_native_render.c'), Path(__file__).with_name('nvk_native_device.c'), Path(__file__).with_name('nvk_native.c'), Path(__file__).with_name('nvk_native_sync.c'), Path(__file__).with_name('nvk_native_memory.c'), out / 'nvk_entrypoints.c', out / 'nvk_drirc.c', out / 'nvkcl.cpp', headers / 'nv_push.c', *push_sources]
     mme = source / 'src/nouveau/mme'
     sources += [mme / n for n in file_list((mme / 'meson.build').read_text(), 'libnouveau_mme_files') if n.endswith('.c')]
     ninja = ['rule cc', '  command = $command', '  depfile = $out.d', '  deps = gcc',
