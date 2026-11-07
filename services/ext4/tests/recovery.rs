@@ -2948,7 +2948,7 @@ fn positioned_writes_create_and_extend_durable_file_without_append_flag(){
         assert_eq!(read_named(fresh_stable(state.borrow().stable.clone()),"/positioned"),expected);
     }
     let writes=state.borrow().writes;let length=expected.len() as u64;
-    for (offset,bytes) in [(length+1,&b"gap"[..]),(length-1,&b"cross"[..]),(u64::MAX,&b"overflow"[..])]{
+    for (offset,bytes) in [(length+1,&b"gap"[..]),(u64::MAX,&b"overflow"[..])]{
         assert_eq!(session.overwrite_at(file,offset,bytes,302,0),Err(Error::Unsupported));
     }
     assert_eq!(state.borrow().writes,writes);
@@ -2962,4 +2962,85 @@ fn positioned_writes_create_and_extend_durable_file_without_append_flag(){
     let path=save_image(&state.borrow(),"positioned-eof");
     let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();
     assert!(check.status.success(),"{:?}",check);
+}
+
+#[test]
+fn crossing_eof_updates_prefix_and_growth_in_one_durable_transaction(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for (length,offset,count) in [(137,17,200),(4096,0,5000),(5000,17,6000),(8192,4095,5000),(5000,4999,65536)]{
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.truncate(file,0,300,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{..}));
+        session.append(file,&vec![b'R';length as usize],300,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
+        session.open_inode(12).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("alias")};
+        session.read_at(alias,0,length as usize).unwrap();let SessionEvent::Read(mut expected)=session_event(&mut session)else{panic!("read")};
+        let input:Vec<_>=(0..count).map(|i|(i%251) as u8).collect();
+        expected.resize(offset as usize+count,0);expected[offset as usize..].copy_from_slice(&input);
+        session.overwrite_at(file,offset,&input,301,0).unwrap();
+        assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes,next,..} if bytes==count&&next==expected.len() as u64));
+        assert_eq!(session.len(alias),Ok(expected.len() as u64));
+        for begin in (0..expected.len()).step_by(65536){
+            let end=(begin+65536).min(expected.len());session.read_at(alias,begin as u64,end-begin).unwrap();
+            assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==expected[begin..end]));
+        }
+        assert!(state.borrow().volatile.is_empty());
+        for id in [file,alias]{session.close(id).unwrap();}assert!(session.release().is_ok());
+        assert_eq!(read_named(fresh_stable(state.borrow().stable.clone()),"/extent-probe"),expected);
+        let path=save_image(&state.borrow(),"crossing-eof");
+        let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+    }
+}
+#[test]
+fn crossing_eof_power_cuts_never_publish_only_the_overwritten_prefix(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.truncate(file,0,300,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{..}));
+    session.append(file,&[b'R';5000],300,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
+    let original=read_named(fresh_stable(state.borrow().stable.clone()),"/extent-probe");
+    let mut expected=original.clone();expected.resize(9017,0);expected[17..].fill(b'W');
+    session.overwrite_at(file,17,&[b'W';9000],301,0).unwrap();
+    let mut cuts=Vec::new();let mut finished=false;
+    for _ in 0..10000 {
+        let done=session.poll().unwrap();let ack=matches!(done,Some(SessionEvent::Written{..}));
+        assert!(done.is_none()||ack);let s=state.borrow();cuts.push((s.stable.clone(),ack));
+        let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));
+        if ack{finished=true;break}
+    }
+    assert!(finished);
+    for (stable,ack) in cuts {
+        let dirty=stable[&2][96]&4!=0;let disk=fresh_stable(stable);
+        let actual=read_named(if dirty{clear_orphans(disk)}else{disk},"/extent-probe");
+        assert!(actual==original||actual==expected);if ack{assert_eq!(actual,expected);}
+    }
+}
+#[test]
+fn crossing_eof_io_errors_never_acknowledge(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for flush in [false,true]{
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.truncate(file,0,300,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{..}));
+    session.append(file,&[b'R';5000],300,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
+        {let mut s=state.borrow_mut();s.fail_flush=flush;s.fail_write=!flush;}
+        session.overwrite_at(file,17,&[b'W';9000],301,0).unwrap();let mut failed=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed growth acknowledged")}}
+        assert!(failed);assert!(session.release().is_err());let stable=state.borrow().stable.clone();let dirty=stable[&2][96]&4!=0;let disk=fresh_stable(stable);
+        drop(if dirty{clear_orphans(disk)}else{disk});
+    }
+}
+
+#[test]
+fn crossing_eof_sparse_prefix_rejection_keeps_disk_and_session_unchanged(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.truncate(file,8192,300,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{..}));
+    session.read_at(file,0,8192).unwrap();let SessionEvent::Read(before)=session_event(&mut session)else{panic!("read")};
+    let writes=state.borrow().writes;session.overwrite_at(file,4095,&[b'W';5000],301,0).unwrap();
+    let mut rejected=false;
+    for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("unexpected result")}}
+    assert!(rejected);assert_eq!(state.borrow().writes,writes);assert_eq!(session.len(file),Ok(8192));
+    session.read_at(file,0,8192).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==before));
+    session.close(file).unwrap();assert!(session.release().is_ok());
 }

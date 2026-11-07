@@ -148,11 +148,11 @@ impl<D:BlockDevice> WriteSession<D> {
         if s.kind(id)?!=FileKind::Regular{return Err(Error::Unsupported);}
         if input.is_empty()||input.len()>65536||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
         let length=s.len(id)?;
-        let append=offset.is_none()||offset==Some(length);
-        let next=offset.unwrap_or(length).checked_add(input.len() as u64).ok_or(Error::Unsupported)?;
-        // A positioned write at EOF uses the same atomic growth transaction.
-        // Crossing EOF or creating a hole needs a separate transaction design.
-        if !append&&next>length{return Err(Error::Unsupported);}
+        let start=offset.unwrap_or(length);
+        let next=start.checked_add(input.len() as u64).ok_or(Error::Unsupported)?;
+        let append=next>length;
+        // Holes beyond EOF still require explicit sparse allocation support.
+        if start>length{return Err(Error::Unsupported);}
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else {unreachable!()};
         let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
         if append{s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});}
@@ -162,7 +162,7 @@ impl<D:BlockDevice> WriteSession<D> {
             let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
             State::Overwriting(op,number,input.len(),id,next)}
             else {
-                let op=handle.append(input,seconds,ns)?;
+                let op=handle.grow_at(start,input,seconds,ns)?;
                 let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
                 State::Appending(op,number,input.len(),id,next)};
         Ok(())
