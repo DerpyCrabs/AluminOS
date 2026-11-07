@@ -30,8 +30,15 @@ pub struct File<'c, 'h> { channel: &'c Channel<'h>, thread: &'c dyn Thread, slot
 impl<'c, 'h> File<'c, 'h> {
     pub(crate) fn belongs_to(&self,channel:&Channel<'h>)->bool{core::ptr::eq(self.channel,channel)}
     pub fn create_open(&self, name: &str, options: aluminos_ext4::CreateOptions) -> Result<Self, Error> {
+        self.create_open_authorized(name,options,None)
+    }
+    pub(crate) fn create_open_checked(&self,name:&str,options:aluminos_ext4::CreateOptions,access:aluminos_ext4::OpenAccess)->Result<Self,Error>{
+        self.create_open_authorized(name,options,Some(access))
+    }
+    fn create_open_authorized(&self,name:&str,options:aluminos_ext4::CreateOptions,access:Option<aluminos_ext4::OpenAccess>)->Result<Self,Error>{
         self.channel.own_open(self.thread, || {
-            let request={let _mask=Mask::new(self.channel.host);Request::CreateOpen{directory:self.id,name:entry_name(name)?,options}};
+            let request={let _mask=Mask::new(self.channel.host);let name=entry_name(name)?;
+                match access{Some(access)=>Request::CreateOpenChecked{directory:self.id,name,options,access},None=>Request::CreateOpen{directory:self.id,name,options}}};
             let result=self.channel.call(self.thread,request);
             let _mask=Mask::new(self.channel.host);
             match result?{SessionEvent::Opened(id)=>Ok(id),_=>Err(Error::Corrupt)}

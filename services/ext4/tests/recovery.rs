@@ -3390,3 +3390,25 @@ fn checked_open_rejects_uninterpreted_inline_acl_storage(){
     for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("xattrs silently ignored")}}
     assert!(rejected);assert_eq!(state.borrow().writes,writes);session.close(file).unwrap();assert!(session.release().is_ok());
 }
+
+#[test]
+fn checked_create_open_rechecks_parent_and_binds_creation_identity(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenAccess,owner::{Owner,Request}};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session=session.into_writable().ok().unwrap();session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    let mut owner=Owner::new(session).ok().unwrap();let writes=state.borrow().writes;
+    // requested=0 cannot bypass the required write+search check; a trusted
+    // identity also cannot create an inode assigned to a different principal.
+    for (uid,gid,options) in [(65537,70000,create_options()),(0,0,create_options())]{
+        owner.submit(Request::CreateOpenChecked{directory:root,name:"checked".into(),options,access:OpenAccess{uid,gid,requested:0}}).ok().unwrap();
+        assert!(owner.poll());assert!(matches!(owner.take().unwrap().1,Err(Error::Denied)));assert!(!owner.failed());assert_eq!(state.borrow().writes,writes);
+    }
+    let options=aluminos_ext4::CreateOptions{uid:0,gid:0,..create_options()};
+    owner.submit(Request::CreateOpenChecked{directory:root,name:"checked".into(),options,access:OpenAccess{uid:0,gid:0,requested:0}}).ok().unwrap();
+    let mut completed=false;for _ in 0..10000{if owner.poll(){completed=true;break}}assert!(completed);
+    let Ok(SessionEvent::Opened(created))=owner.take().unwrap().1 else{panic!("checked creation")};
+    let mut session=owner.into_session().ok().unwrap();assert_eq!(session.metadata(created).unwrap().uid,0);
+    session.overwrite_at(created,0,b"checked",301,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:7,..}));
+    for id in [old,root,created]{session.close(id).unwrap();}assert!(session.release().is_ok());
+    assert_eq!(read_named(fresh_stable(state.borrow().stable.clone()),"/checked"),b"checked");
+}

@@ -17,6 +17,12 @@ pub enum OpenKind { Regular, Directory,
 pub struct OpenAccess {pub uid:u32,pub gid:u32,pub requested:u8}
 impl OpenAccess {
     pub(crate) fn validate(self)->Result<(),Error>{if self.requested&!7!=0{Err(Error::Unsupported)}else{Ok(())}}
+    pub(crate) fn check(self,inode:&Inode)->Result<(),Error>{
+        self.validate()?;
+        let extra=usize::from(u16::from_le_bytes(inode.raw[128..130].try_into().unwrap()));
+        if inode.raw[104..108].iter().chain(&inode.raw[118..120]).any(|&b|b!=0)||inode.raw[128+extra..].iter().any(|&b|b!=0){return Err(Error::Unsupported)}
+        if self.permits(inode,self.requested){Ok(())}else{Err(Error::Denied)}
+    }
     fn permits(self,inode:&Inode,requested:u8)->bool{
         let shift=if self.uid==inode.metadata.uid{6}else if self.gid==inode.metadata.gid{3}else{0};
         ((inode.mode>>shift) as u8&requested)==requested
@@ -53,11 +59,8 @@ impl<D:BlockDevice> Resolve<D>{
                     let (device,s)=op.into_parts();
                     // This mode-bit policy cannot interpret ACLs. Reject any
                     // external or inline xattr storage rather than overgrant.
-                    if self.access.is_some(){
-                        let extra=usize::from(u16::from_le_bytes(inode.raw[128..130].try_into().unwrap()));
-                        if inode.raw[104..108].iter().chain(&inode.raw[118..120]).any(|&b|b!=0)||inode.raw[128+extra..].iter().any(|&b|b!=0){
-                            self.state=State::Idle(device,ranges);return Err(Error::Unsupported)
-                        }
+                    if let Some(access)=self.access{
+                        if let Err(error)=(OpenAccess{requested:0,..access}).check(&inode){self.state=State::Idle(device,ranges);return Err(error)}
                     }
                     if !at&&inode.mode&0xf000==0xa000&&(self.follow_final||!self.remaining.is_empty()){
                         if self.links==40{self.state=State::Idle(device,ranges);return Err(Error::SymlinkLoop)}self.links+=1;

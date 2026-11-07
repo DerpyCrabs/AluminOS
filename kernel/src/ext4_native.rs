@@ -13,6 +13,9 @@ pub fn metadata(source: aluminos_ext4::Metadata, storage: u64, permissions: Perm
         accessed: time(source.accessed)?, modified: time(source.modified)?, changed: time(source.changed)? })
 }
 
+// Per-boot inode generation source, not a persistent global identity.
+static NEXT_GENERATION:core::sync::atomic::AtomicU32=core::sync::atomic::AtomicU32::new(1);
+
 /// Trusted mount binding. The runtime supplies volume identity, caller identity
 /// and maximum grants; path resolution stays serialized in the volume owner.
 /// This does not install a mount or authorize arbitrary callers to choose IDs.
@@ -27,6 +30,29 @@ impl<'c,'h> Mount<'c,'h>{
         if options.truncate&&!options.access.writable()||options.access.readable()&&!self.maximum.read||options.access.writable()&&!self.maximum.write{return Err(Error::Denied)}
         Ok(aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:if options.access.readable(){4}else{0}|if options.access.writable(){2}else{0}})
     }
+    fn creation(&self,options:native::OpenOptions,now:Timestamp)->native::Result<aluminos_ext4::CreateOptions>{
+        self.access(options)?;
+        if !self.maximum.write{return Err(Error::Denied)}
+        if options.directory{return Err(Error::NotDirectory)}
+        let p=options.permissions;
+        if p.read&&!self.maximum.read||p.write&&!self.maximum.write||p.execute&&!self.maximum.execute||options.access.readable()&&!p.read||options.access.writable()&&!p.write{return Err(Error::Denied)}
+        let (seconds,nanoseconds)=mutation_time(now)?;
+        let generation=NEXT_GENERATION.fetch_update(core::sync::atomic::Ordering::Relaxed,core::sync::atomic::Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Exhausted)?;
+        // Native creation grants apply to this principal; do not silently grant
+        // the same rights to unrelated disk identities.
+        let mode=0x8000|if p.read{0o400}else{0}|if p.write{0o200}else{0}|if p.execute{0o100}else{0};
+        Ok(aluminos_ext4::CreateOptions{mode,uid:self.uid,gid:self.gid,generation,seconds,nanoseconds})
+    }
+    fn parent_name(path:&str,absolute:bool)->native::Result<(&str,&str)>{
+        if path.is_empty()||path.len()>4096||path.as_bytes().contains(&0)||path.starts_with('/')!=absolute{return Err(Error::Invalid)}
+        let (parent,name)=path.rsplit_once('/').unwrap_or((".",path));
+        if name.is_empty()||name.len()>255||matches!(name,"."|".."){return Err(Error::Invalid)}
+        Ok((if parent.is_empty(){"/"}else{parent},name))
+    }
+    fn create_in(&self,parent:crate::ext4_channel::File<'c,'h>,name:&str,options:native::OpenOptions,create:aluminos_ext4::CreateOptions)->native::Result<File<'c,'h>>{
+        let inner=parent.create_open_checked(name,create,aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3}).map_err(error)?;
+        File::adopt(inner,self.storage,options.access,options.permissions)
+    }
     fn finish(&self,result:Result<crate::ext4_channel::File<'c,'h>,aluminos_ext4::Error>,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
         let inner=match result{Ok(file)=>file,Err(aluminos_ext4::Error::NotFound) if options.create=>return Err(Error::Unsupported),Err(e)=>return Err(error(e))};
         let stat=inner.metadata().map_err(error)?;
@@ -35,15 +61,26 @@ impl<'c,'h> Mount<'c,'h>{
         File::open_existing(inner,self.storage,options,grants,now)
     }
     /// Existing inode open, including atomic path traversal and final DAC checks.
-    /// Missing O_CREAT is explicitly unsupported until owner-side path creation
-    /// can publish the new handle without a lookup/create race.
+    /// Exclusive creation returns the inode retained by the namespace owner.
+    /// Missing nonexclusive O_CREAT still requires owner-side open-or-create.
     pub fn open(&self,path:&str,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
         let access=self.access(options)?;
+        if options.create&&options.exclusive{
+            let create=self.creation(options,now)?;let (parent,name)=Self::parent_name(path,true)?;
+            let directory=self.channel.open_owned_checked(self.thread,parent,aluminos_ext4::OpenKind::Directory,true,aluminos_ext4::OpenAccess{requested:3,..access}).map_err(error)?;
+            return self.create_in(directory,name,options,create)
+        }
         self.finish(self.channel.open_owned_checked(self.thread,path,aluminos_ext4::OpenKind::Any,options.follow_links,access),options,now)
     }
     pub fn open_relative(&self,parent:&File<'c,'h>,path:&str,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
         if parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
         let access=self.access(options)?;parent.directory_authority(false)?;
+        if options.create&&options.exclusive{
+            parent.directory_authority(true)?;
+            let create=self.creation(options,now)?;let (prefix,name)=Self::parent_name(path,false)?;
+            let directory=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,aluminos_ext4::OpenAccess{requested:3,..access}).map_err(error)?;
+            return self.create_in(directory,name,options,create)
+        }
         self.finish(parent.inner.open_relative_checked(path,aluminos_ext4::OpenKind::Any,options.follow_links,access),options,now)
     }
 }

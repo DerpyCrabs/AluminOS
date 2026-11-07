@@ -26,6 +26,7 @@ pub enum Request {
     ReadDirectory { file: FileId, cursor: Option<DirectoryCursor> },
     ReadLink { directory: FileId, name: String },
     /// Exclusive regular-file creation and open without interleaved requests.
+    CreateOpenChecked { directory: FileId, name: String, options: CreateOptions, access: crate::OpenAccess },
     CreateOpen { directory: FileId, name: String, options: CreateOptions },
     Create { directory: FileId, name: String, options: CreateOptions },
     Symlink { directory: FileId, name: String, target: Vec<u8>, options: CreateOptions },
@@ -49,7 +50,7 @@ impl Request {
             Self::Read{length,..} => { if *length>65536{return Err(Error::Unsupported)} *length },
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
             Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
-            Self::Create{name,..}|Self::CreateOpen{name,..}|Self::Remove{name,..} => string(name,255)?,
+            Self::CreateOpenChecked{name,..}|Self::Create{name,..}|Self::CreateOpen{name,..}|Self::Remove{name,..} => string(name,255)?,
             Self::Symlink{name,target,..} => {
                 if target.len()>4095{return Err(Error::Unsupported)}
                 string(name,255)?.checked_add(target.capacity()).ok_or(Error::Io(aluminos_block::Error::Resources))?
@@ -153,6 +154,12 @@ impl<D:BlockDevice> Owner<D> {
             Request::Read{file,offset,length}=>s.read_at(file,offset,length)?,
             Request::ReadDirectory{file,cursor}=>s.read_directory(file,cursor)?,
             Request::ReadLink{directory,name}=>s.readlink(directory,&name)?,
+            Request::CreateOpenChecked{directory,name,options,access}=>{
+                if options.uid!=access.uid||options.gid!=access.gid{return Err(Error::Denied)}
+                s.authorize_directory(directory,crate::OpenAccess{requested:3,..access})?;
+                if options.mode&0xf000!=0x8000{return Err(Error::Unsupported)}
+                s.reserve_open_slot()?;s.create(directory,&name,options)?;self.create_open=Some(directory);
+            },
             Request::CreateOpen{directory,name,options}=>{
                 if options.mode&0xf000!=0x8000{return Err(Error::Unsupported)}
                 s.reserve_open_slot()?;

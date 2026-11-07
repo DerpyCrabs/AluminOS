@@ -274,6 +274,11 @@ impl<D:BlockDevice> ReadSession<D> {
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
         self.state=State::Stat(super::resolve::Resolve::start_at(device,ranges,number,path,false,self.journal.as_ref())?.for_metadata(follow));Ok(())
     }
+    pub(crate) fn authorize_directory(&self,id:FileId,access:crate::OpenAccess)->Result<(),Error>{
+        if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
+        if self.kind(id)?!=FileKind::Directory{return Err(Error::NotDirectory)}
+        access.check(&self.files[self.index(id)?].file.as_ref().ok_or(Error::State)?.inode)
+    }
     pub fn open_path(&mut self,path:&str)->Result<(),Error> {self.open_path_options(path,OpenKind::Regular,true)}
     /// Open a directory capability for namespace operations and synchronization.
     /// Raw directory blocks are not exposed through the regular-file read API.
