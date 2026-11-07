@@ -33,7 +33,7 @@ pub struct Truncate<D:BlockDevice> {
     device:Option<D>,inode:Inode,ranges:ReservedRanges,size:u64,sec:u64,ns:u32,capacity:u64,
     nodes:Vec<Node>,cursor:usize,stage:u8,expected:u64,blocks:Vec<JournalBlock>,
     allocations:Vec<(u64,u32)>,free:Vec<(u64,u32)>,next:usize,released:u32,tail:Option<u64>,
-    namespace:Option<(Vec<JournalBlock>,Inode)>,orphan:Option<Vec<u8>>,predecessor:Option<Inode>,journal:Option<(super::JournalLease,bool)>,
+    namespace_inodes:Vec<Inode>,namespace:Option<(Vec<JournalBlock>,Inode)>,orphan:Option<Vec<u8>>,predecessor:Option<Inode>,journal:Option<(super::JournalLease,bool)>,
     open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
 }
 fn push<T>(v:&mut Vec<T>,value:T)->Result<(),Error>{v.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;v.push(value);Ok(())}
@@ -61,8 +61,9 @@ impl<D:BlockDevice> Truncate<D> {
         let depth=u32::from(u16at(&inode.root,6));
         let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
         let mut nodes=Vec::new();if inode.mode&0xf000!=0xa000{push(&mut nodes,Node{block:None,up:0,depth,key:0,limit:1u64<<32,data:copy(&inode.root)?,changed:false})?;}
-        Ok(Truncate{device:Some(device),inode,ranges,size,sec,ns,capacity,nodes,cursor:0,stage:0,expected:0,blocks:Vec::new(),allocations:Vec::new(),free:Vec::new(),next:0,released:0,tail:None,namespace:None,orphan:None,predecessor:None,journal:None,open:None,commit:None})
+        Ok(Truncate{device:Some(device),inode,ranges,size,sec,ns,capacity,nodes,cursor:0,stage:0,expected:0,blocks:Vec::new(),allocations:Vec::new(),free:Vec::new(),next:0,released:0,tail:None,namespace_inodes:Vec::new(),namespace:None,orphan:None,predecessor:None,journal:None,open:None,commit:None})
     }
+    pub(super) fn namespace_inodes(mut self,inodes:Vec<Inode>)->Self{self.namespace_inodes=inodes;self}
     pub(super) fn reclaim(device:D,inode:Inode,ranges:ReservedRanges,pages:Vec<JournalBlock>,parent:Inode,sec:u64,ns:u32)->Result<Self,Error>{
         let mut op=Self::new(device,inode,ranges,0,sec,ns)?;op.namespace=Some((pages,parent));Ok(op)
     }
@@ -245,6 +246,12 @@ impl<D:BlockDevice> Truncate<D> {
                     }else{
                     status(unsafe{aluminos_ext4_namespace_touch((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,parent.number,(&mut (*pages.add(pi)).bytes)[parent.disk_offset..parent.disk_offset+256].as_mut_ptr().cast(),256,self.sec,self.ns,1)})?;
                     }
+                }
+                for inode in &self.namespace_inodes{
+                    let index=self.index(inode.disk_block).ok_or(Error::State)?;
+                    if self.blocks[index].bytes[inode.disk_offset..inode.disk_offset+256]!=inode.raw{return Err(Error::Corrupt)}
+                    // SAFETY: private validated table page, distinct from superblock; no allocation.
+                    status(unsafe{aluminos_ext4_namespace_touch((&(*pages).bytes)[1024..2048].as_ptr().cast(),1024,self.capacity,inode.number,(&mut (*pages.add(index)).bytes)[inode.disk_offset..inode.disk_offset+256].as_mut_ptr().cast(),256,self.sec,self.ns,i32::from(inode.mode&0xf000==0x4000))})?;
                 }
                 if let Some((journal,_))=&self.journal{
                     let mut dirty=[0u8;1024];status(unsafe{aluminos_ext4_recovery_update(journal.superblock.as_ptr().cast(),self.blocks[0].bytes[1024..2048].as_ptr().cast(),self.capacity,dirty.as_mut_ptr().cast())})?;
