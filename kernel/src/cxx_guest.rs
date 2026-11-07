@@ -410,7 +410,8 @@ pub unsafe fn run(
     #[cfg(feature="test-cxx-ext4")]
     {
         if let Err(error)=disk_running.stop(host,scheduler){with_console(|c|{writeln!(c,"AluminOS: EXT4 C program stop error={error}").ok();});fatal();}
-        with_console(|c|{writeln!(c,"AluminOS: EXT4 C program owner=stopped mount=clean").ok();});
+        // Foreign stderr may end mid-line; supervisor evidence has its own frame.
+        with_console(|c|{writeln!(c,"\nAluminOS: EXT4 C program owner=stopped mount=clean").ok();});
     }
     if unsafe { context::thread_pointer() } != original_tp || unsafe { context::Controls::read() } != original_fp { fatal(); }
     // SAFETY: joined, no foreign frame or task can access the TCB/name. Backing

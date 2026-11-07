@@ -550,7 +550,21 @@ fn current_browser_preflight(root: &Path, case: ImageCase) -> Result<()> {
     Ok(())
 }
 
-fn boot(
+// Git commands run in fresh guests against one exclusively created disposable
+// volume. A failed stage stops the sequence and retains that disk as evidence.
+fn boot(root:&Path,invocation:&Path,inputs:&Path,arch:Arch,fat:&Path,case:ImageCase,timeout:Duration)->Result<()> {
+    if case!=ImageCase::GitExt4{return boot_once(root,invocation,inputs,arch,fat,case,timeout,None)}
+    xtask::block::authenticate_sources_for_arch(root,arch)?;
+    let mut disk=xtask::block::TestDisk::create_ext4_program_kind(fat.parent().ok_or("Git disk directory")?,true)?;
+    for step in 0..3 {
+        disk.prepare_git_step(step)?;
+        boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk))?;
+        disk.retain_git_step()?;
+    }
+    Ok(())
+}
+
+fn boot_once(
     root: &Path,
     invocation: &Path,
     inputs: &Path,
@@ -558,6 +572,7 @@ fn boot(
     fat: &Path,
     case: ImageCase,
     timeout: Duration,
+    supplied_disk: Option<&mut xtask::block::TestDisk>,
 ) -> Result<()> {
     let negative=arch==Arch::X86_64 && case==ImageCase::SmpMemory
         && std::env::var("ALUMINOS_X86_SMP_NEGATIVE").ok().as_deref()==Some("1");
@@ -621,10 +636,11 @@ fn boot(
         let mode = fs::metadata(&vars_copy)?.permissions().mode();
         fs::set_permissions(&vars_copy, fs::Permissions::from_mode(mode | 0o200))?;
     }
-    let mut block_disk=if case.is_block(){
+    let mut fresh_disk=if case.is_block() && supplied_disk.is_none(){
         xtask::block::authenticate_sources_for_arch(root,arch)?;
         Some(if matches!(case,ImageCase::CxxExt4|ImageCase::GitExt4) {xtask::block::TestDisk::create_ext4_program_kind(fat.parent().ok_or("ext4 program disk parent")?,case==ImageCase::GitExt4)?} else if case==ImageCase::Ext4Namespace {xtask::block::TestDisk::create_ext4_namespace(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Replay {xtask::block::TestDisk::create_ext4_recovery(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Read {xtask::block::TestDisk::create_ext4(fat.parent().ok_or("ext4 disk parent")?)?} else {xtask::block::TestDisk::create(fat.parent().ok_or("block disk parent")?,case.block_read_only())?})
     }else{None};
+    let mut block_disk=supplied_disk.or(fresh_disk.as_mut());
     if let Some(disk)=&block_disk {
         let hash=Command::new("sha256sum").arg(disk.path()).output()?;
         if !hash.status.success(){return Err("initial test disk hash failed".into());}

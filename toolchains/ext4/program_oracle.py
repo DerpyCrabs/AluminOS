@@ -6,6 +6,7 @@ import subprocess
 import sys
 import os
 import tempfile
+import hashlib
 from namespace_oracle import prepare as prepare_journal
 
 
@@ -31,7 +32,36 @@ def prepare(image):
     fsck(image)
 
 
-def verify(before, after, git=False):
+def git_payload():
+    return b''.join(hashlib.sha256(str(i).encode()).digest() for i in range(2176))
+
+
+def git_object():
+    payload=git_payload()
+    return hashlib.sha1(b'blob '+str(len(payload)).encode()+b'\0'+payload).hexdigest()
+
+
+def git_command(step):
+    commands=[['/bin/git','init','--bare','--template=','--initial-branch=main','/native/repository'],
+              ['/bin/git','--git-dir=/native/repository','hash-object','-w','/native/git-payload'],
+              ['/bin/git','--git-dir=/native/repository','cat-file','blob',git_object()]]
+    if step not in range(len(commands)):raise ValueError('invalid Git step')
+    return b'\0'.join(a.encode() for a in commands[step])+b'\0'
+
+
+def prepare_git_command(image,step):
+    # Only harness control data changes between boots. Repository objects and
+    # metadata are carried unchanged from the previous native guest.
+    command=git_command(step)
+    for name,data in [('git-command',command),*([('git-payload',git_payload())] if step==0 else [])]:
+        source=image.parent/(name+'.bin');source.write_bytes(data)
+        if step:debugfs(image,'rm /native/'+name,True)
+        debugfs(image,'write '+str(source)+' /native/'+name,True)
+        if debugfs(image,'cat /native/'+name)!=data:raise ValueError('Git fixture write failed')
+    fsck(image)
+
+
+def verify(before, after, git=False, step=None):
     fsck(after)
     for name in ['/extent-probe', '/lost+found/nested', '/orphan-a', '/orphan-b']:
         if debugfs(before, 'cat '+name) != debugfs(after, 'cat '+name):
@@ -49,8 +79,11 @@ def verify(before, after, git=False):
         if debugfs(after, 'cat /native/repository/HEAD') != b'ref: refs/heads/main\n':
             raise ValueError('Git did not initialize the expected branch')
         entries = {line.split('/')[5] for line in debugfs(after, 'ls -p /native').decode().splitlines() if line.startswith('/')}
-        if entries != {'.', '..', 'repository'}:
+        if entries != {'.', '..', 'repository', *(['git-command','git-payload','git-output'] if step is not None else [])}:
             raise ValueError('unexpected Git workload namespace')
+        if step is not None:
+            if debugfs(after,'cat /native/git-command')!=git_command(step) or debugfs(after,'cat /native/git-payload')!=git_payload():
+                raise ValueError('Git modified harness inputs')
         extracted = Path(tempfile.mkdtemp(prefix='git-oracle-', dir=after.parent))
         debugfs(after, 'rdump /native/repository '+str(extracted))
         repo = extracted/'repository'
@@ -61,6 +94,13 @@ def verify(before, after, git=False):
         if result.returncode: raise ValueError('host Git rejected initialized repository')
         bare = subprocess.check_output(['git', 'config', '--no-includes', '--file', str(repo/'config'), '--get', 'core.bare'], env=env)
         if bare != b'true\n': raise ValueError('Git repository is not bare')
+        if step is not None and step>=1:
+            content=subprocess.check_output(['git','--git-dir='+str(repo),'cat-file','blob',git_object()],env=env)
+            if content!=git_payload():raise ValueError('Git object contents mismatch')
+            print('Native Git object independently decoded and compared byte for byte')
+        if step is not None and step>=1:
+            expected=git_payload() if step==2 else (git_object()+'\n').encode()
+            if debugfs(after,'cat /native/git-output')!=expected:raise ValueError('native Git command output mismatch')
         print('Independent host Git fsck and bare repository metadata verified')
     else:
         print('C workload namespace and allocation counts verified')
@@ -69,4 +109,5 @@ def verify(before, after, git=False):
 
 if __name__ == '__main__':
     if sys.argv[1] == '--prepare': prepare(Path(sys.argv[2]))
-    else: verify(Path(sys.argv[1]), Path(sys.argv[2]), git=sys.argv[3:]==["--git"])
+    elif sys.argv[1] == '--git-command': prepare_git_command(Path(sys.argv[2]),int(sys.argv[3]))
+    else: verify(Path(sys.argv[1]), Path(sys.argv[2]), git=sys.argv[3:4]==['--git'],step=int(sys.argv[4]) if len(sys.argv)>4 else None)

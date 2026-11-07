@@ -16,6 +16,7 @@ pub struct TestDisk {
     namespace: bool,
     program:bool,
     git_program:bool,
+    git_step:Option<u8>,
     replay: Option<usize>,
     finalization: Option<(usize,Vec<u8>,Vec<u8>)>,
     finish: bool,
@@ -56,7 +57,7 @@ impl TestDisk {
         file.sync_all().map_err(|e|e.to_string())?;
         let mut initial=Vec::new();file.read_to_end(&mut initial).map_err(|e|e.to_string())?;
         let m=file.metadata().map_err(|e|e.to_string())?;
-        Ok(Self{path,file,initial,readonly:true,namespace:false,program:false,git_program:false,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino()})
+        Ok(Self{path,file,initial,readonly:true,namespace:false,program:false,git_program:false,git_step:None,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino()})
     }
 
     pub fn create_ext4_program(directory:&Path)->Result<Self,String>{Self::create_ext4_program_kind(directory,false)}
@@ -68,6 +69,21 @@ impl TestDisk {
         if !output.status.success(){return Err("C program image preparation failed".into())}
         disk.file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;disk.initial.clear();disk.file.read_to_end(&mut disk.initial).map_err(|e|e.to_string())?;
         fs::write(disk.path.with_file_name("program-before.raw"),&disk.initial).map_err(|e|e.to_string())?;Ok(disk)
+    }
+    pub fn prepare_git_step(&mut self,step:u8)->Result<(),String>{
+        if !self.git_program || step>2 || self.git_step.map_or(step!=0,|old|step!=old+1){return Err("invalid Git stage transition".into())}
+        self.verify_identity()?;
+        let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/program_oracle.py");
+        let output=Command::new("python3").arg(script).arg("--git-command").arg(&self.path).arg(step.to_string()).output().map_err(|e|e.to_string())?;
+        fs::write(self.path.with_file_name(format!("git-step-{step}-prepare.log")),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
+        if !output.status.success(){return Err("Git command preparation failed".into())}
+        self.file.sync_all().map_err(|e|e.to_string())?;self.git_step=Some(step);Ok(())
+    }
+    pub fn retain_git_step(&self)->Result<(),String>{
+        self.verify_identity()?;
+        let step=self.git_step.ok_or("missing Git step")?;
+        fs::copy(&self.path,self.path.with_file_name(format!("git-step-{step}.raw"))).map_err(|e|e.to_string())?;
+        Ok(())
     }
     pub fn create_ext4_namespace(directory:&Path)->Result<Self,String>{
         let mut disk=Self::create_ext4(directory)?;disk.readonly=false;disk.namespace=true;
@@ -128,7 +144,7 @@ impl TestDisk {
             file,
             initial,
             readonly,
-            namespace:false,program:false,git_program:false,
+            namespace:false,program:false,git_program:false,git_step:None,
             replay: None,
             finalization:None,finish:false,overwrite:Vec::new(),
             device: m.dev(),
@@ -138,7 +154,7 @@ impl TestDisk {
     pub fn path(&self) -> &Path {
         &self.path
     }
-    pub fn verify(&mut self) -> Result<String, String> {
+    fn verify_identity(&self)->Result<(),String> {
         let m = fs::symlink_metadata(&self.path).map_err(|e| e.to_string())?;
         if !m.is_file()
             || m.dev() != self.device
@@ -147,10 +163,14 @@ impl TestDisk {
         {
             return Err("test disk identity/size changed".into());
         }
+        Ok(())
+    }
+    pub fn verify(&mut self) -> Result<String, String> {
+        self.verify_identity()?;
         if self.program{
             let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/program_oracle.py");
-            let output=Command::new("python3").arg(script).arg(self.path.with_file_name("program-before.raw")).arg(&self.path).args(if self.git_program{vec!["--git"]}else{vec![]}).output().map_err(|e|e.to_string())?;
-            fs::write(self.path.with_file_name("program-oracle.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
+            let output=Command::new("python3").arg(script).arg(self.path.with_file_name("program-before.raw")).arg(&self.path).args(if self.git_program{vec!["--git".to_owned()]}else{vec![]}).args(self.git_step.map(|n|n.to_string())).output().map_err(|e|e.to_string())?;
+            fs::write(self.path.with_file_name(self.git_step.map_or_else(||"program-oracle.log".to_owned(),|n|format!("git-step-{n}-oracle.log"))),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
             if !output.status.success(){return Err("C program filesystem oracle failed".into())}
             return Ok(if self.git_program { "Git repository/namespace/unrelated content verified; e2fsck clean\n" } else { "C program namespace/content/allocation counts verified; e2fsck clean\n" }.into())
         }

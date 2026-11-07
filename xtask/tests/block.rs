@@ -354,8 +354,27 @@ fn git_oracle_requires_real_repository_and_rejects_missing_head(){
     }
     let directory=directory();let mut disk=TestDisk::create_ext4_program_kind(&directory,true).unwrap();
     assert!(disk.verify().is_err());
+    assert!(disk.prepare_git_step(1).is_err());
+    disk.prepare_git_step(0).unwrap();
+    assert!(disk.prepare_git_step(0).is_err());
     let source=directory.join("git-source");
     let output=std::process::Command::new("git").args(["init","--bare","--template=","--initial-branch=main"]).arg(&source).output().unwrap();assert!(output.status.success(),"{output:?}");
-    populate(disk.path(),&source,"/native/repository");disk.verify().unwrap();
+    populate(disk.path(),&source,"/native/repository");
+    let captured=directory.join("git-output.bin");std::fs::write(&captured,b"Initialized\n").unwrap();
+    debug(disk.path(),format!("write {} /native/git-output",captured.display()));disk.verify().unwrap();
+    disk.prepare_git_step(1).unwrap();assert!(disk.verify().is_err(),"empty repository cannot pass object stage");
+    let output=std::process::Command::new("git").arg(format!("--git-dir={}",source.display())).args(["hash-object","-w"]).arg(directory.join("git-payload.bin")).output().unwrap();
+    assert!(output.status.success(),"{output:?}");
+    let oid=String::from_utf8(output.stdout).unwrap();let oid=oid.trim();
+    let object=source.join("objects").join(&oid[..2]).join(&oid[2..]);
+    debug(disk.path(),format!("mkdir /native/repository/objects/{}",&oid[..2]));
+    debug(disk.path(),format!("write {} /native/repository/objects/{}/{}",object.display(),&oid[..2],&oid[2..]));
+    std::fs::write(&captured,format!("{oid}\n")).unwrap();debug(disk.path(),"rm /native/git-output".into());
+    debug(disk.path(),format!("write {} /native/git-output",captured.display()));
+    disk.verify().unwrap();disk.retain_git_step().unwrap();
+    assert!(directory.join("git-step-1.raw").is_file());
+    disk.prepare_git_step(2).unwrap();assert!(disk.verify().is_err(),"hash output does not prove native object read");
+    debug(disk.path(),"rm /native/git-output".into());
+    debug(disk.path(),format!("write {} /native/git-output",directory.join("git-payload.bin").display()));disk.verify().unwrap();
     debug(disk.path(),"rm /native/repository/HEAD".into());assert!(disk.verify().is_err());
 }
