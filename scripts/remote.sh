@@ -37,7 +37,7 @@ fi
 if [[ ( "$action" == vfio || "$action" == vfio-setup ) && ( "$target" != x86_64 || -n "$image_case" ) ]]; then
     echo 'vfio requires --target x86_64, no --case, and --timeout <= 300 (seconds per cycle)' >&2; exit 2
 fi
-if [[ ( "$action" == git-build || "$action" == engine-build ) && ( "$target" != x86_64 || ( -n "$image_case" && !( "$action" == engine-build && ( "$image_case" == profile-ext4 || "$image_case" == browser-ext4 ) ) ) || ( -n "$runner_override" && "$runner_override" != spark-2 ) ) ]]; then
+if [[ ( "$action" == git-build || "$action" == engine-build ) && ( "$target" != x86_64 || ( -n "$image_case" && !( "$action" == engine-build && ( "$image_case" == profile-ext4 || "$image_case" == browser-ext4 || "$image_case" == browser-nvidia ) ) ) || ( -n "$runner_override" && "$runner_override" != spark-2 ) ) ]]; then
     echo "$action requires --target x86_64 without --case, using spark-2" >&2; exit 2
 fi
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
@@ -68,7 +68,7 @@ if [[ -n "$runner_override" ]]; then
     fi
 fi
 case "$image_case" in ""|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|smp-browser-shared|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|cxx-ext4|profile-ext4|browser-ext4|git-ext4|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp-single|browser-google-smp|browser-speedometer-smp|browser-speedometer-smp-single|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|ext4-namespace|ext4-read|ext4-replay|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
-if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) && ( "$target" != x86_64 || ( "$action" != build && "$action" != run && "$action" != host-test ) ) ]]; then
+if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia ) && ( "$target" != x86_64 || ( "$action" != build && "$action" != run && "$action" != host-test && !( "$action" == engine-build && "$image_case" == browser-nvidia ) ) ) ]]; then
     echo 'nvidia requires explicit x86_64 build, run or host-test' >&2; exit 2
 fi
 if [[ "$image_case" == browser-nvidia && "$action" == build && -z ${ALUMINOS_SHELL_ASSETS:-} ]]; then
@@ -181,6 +181,7 @@ if [[ "$2" == engine-build ]]; then
     engine_args=()
     if [[ "${5:-}" == profile-ext4 ]]; then engine_args+=(--storage); fi
     if [[ "${5:-}" == browser-ext4 ]]; then engine_args+=(--cpu-browser); fi
+    if [[ "${5:-}" == browser-nvidia ]]; then engine_args+=(--desktop); fi
     exec python3 toolchains/cxx/current/rebuild-engine.py "${engine_args[@]}"
 fi
 if [[ "$2" == git-build ]]; then

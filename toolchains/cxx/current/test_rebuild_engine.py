@@ -48,6 +48,17 @@ class Rebuild(unittest.TestCase):
         for option in ('--desktop','--gpu-page','--skia-build'): self.assertNotIn(option, cpu)
         self.assertEqual(gpu[gpu.index('--work')+1], cpu[cpu.index('--work')+1])
 
+    def test_desktop_build_restores_shell_after_cpu_fixture_without_new_tree(self):
+        self.values['ALUMINOS_CURRENT_DESKTOP'] = 'OFF'
+        self.write()
+        desktop = module.command(self.root, desktop=True)
+        self.assertIn('--desktop', desktop)
+        self.assertIn('--gpu-page', desktop)
+        self.assertEqual(desktop[desktop.index('--work')+1], str(self.cache.parent))
+        self.values['ALUMINOS_CURRENT_GPU_PAGE'] = 'OFF'
+        self.write()
+        with self.assertRaises(ValueError): module.command(self.root, desktop=True)
+
     def test_unknown_inputs_and_incomplete_configurations_fail_before_build(self):
         original = dict(self.values)
         for key,value in [('LADYBIRD_SOURCE_DIR','/other/ladybird'),('ALUMINOS_CURRENT_WEB','OFF'),
