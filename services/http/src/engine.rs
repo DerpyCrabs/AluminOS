@@ -14,7 +14,7 @@ pub enum Error { Pending, Capacity, Duplicate, Missing, Event, OutputBudget, Fai
 pub struct Diagnostics { pub retries: u64, pub tls_failures: u64 }
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Flushed { pub published: usize, pub blocked: bool }
-struct Entry { key: Key, request: Option<RequestId> }
+struct Entry { key: Key, request: Option<RequestId>, streamed: bool }
 /// The complete value must be destroyed if an owned operation fails. It cannot
 /// mint accepted keys; submissions come from the separately locked Supervisor.
 pub struct Engine {
@@ -58,7 +58,7 @@ impl Engine {
             return self.fail(Error::Capacity);
         }
         if self.entries.iter().any(|e| e.key == submission.key) { return self.fail(Error::Duplicate); }
-        let Submission { key, work } = submission;
+        let Submission { key, work, response_paused } = submission;
         let result = match work.destination {
             Destination::Resolved(route) => self.manager.start_queued(route, work.request, work.roots,
                 time, runtime, work.limits, now_ms),
@@ -66,11 +66,27 @@ impl Engine {
                 server_name, authority, port, dns_server, work.request, work.roots, time, runtime, work.limits, now_ms),
         };
         match result {
-            Ok(request) => self.entries.push(Entry { key, request: Some(request) }),
+            Ok(request) => {
+                if let Some(paused) = response_paused {
+                    if !self.manager.disable_session_resumption(request) || !self.manager.set_response_paused(request, paused) {
+                        return self.fail(Error::Event);
+                    }
+                }
+                self.entries.push(Entry { key, request: Some(request), streamed: response_paused.is_some() });
+            },
             Err(error) => {
-                self.entries.push(Entry { key, request: None });
+                self.entries.push(Entry { key, request: None, streamed: response_paused.is_some() });
                 self.pending.push_back(Completion { key, output: Output::Terminal(Terminal::Http(error)) });
             }
+        }
+        Ok(())
+    }
+    pub fn pause_response(&mut self, key: Key, paused: bool) -> Result<(), Error> {
+        self.checked()?;
+        // Completion/cancellation can retire the actual session before an
+        // already-published consumer credit update reaches this owner.
+        if let Some(id) = self.entries.iter().find(|e| e.key == key && e.streamed).and_then(|e| e.request) {
+            if !self.manager.set_response_paused(id, paused) { return self.fail(Error::Event); }
         }
         Ok(())
     }
@@ -92,7 +108,10 @@ impl Engine {
                 Event::Retrying { .. } => { self.diagnostics.retries = self.diagnostics.retries.saturating_add(1); continue; }
                 Event::TlsFailure { .. } => { self.diagnostics.tls_failures = self.diagnostics.tls_failures.saturating_add(1); continue; }
                 Event::Headers { status, headers, .. } => Output::Data(Data::Headers { status, fields: headers }),
-                Event::Body { bytes, .. } => Output::Data(Data::Body(bytes)),
+                Event::Body { bytes, .. } => {
+                    if self.entries[index].streamed { self.manager.set_response_paused(id, true); }
+                    Output::Data(Data::Body(bytes))
+                },
                 Event::Finish { result, .. } => {
                     // Manager::finish/cancel already released its session and
                     // connection/query before returning this owned event.

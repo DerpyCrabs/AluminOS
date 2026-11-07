@@ -39,7 +39,7 @@ fn header_bytes(fields: &Vec<Header>) -> usize {
     fields.iter().fold(fields.capacity().saturating_mul(core::mem::size_of::<Header>()),
         |n, h| n.saturating_add(h.name.capacity()).saturating_add(h.value.capacity()))
 }
-pub struct Submission { pub key: Key, pub work: Work }
+pub struct Submission { pub key: Key, pub work: Work, pub response_paused: Option<bool> }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Data {
     Headers { status: u16, fields: Vec<Header> },
@@ -64,7 +64,8 @@ pub enum Rejection { Closed, Capacity, Exhausted, Unknown, Finished, NotRunning,
 pub struct Rejected<T> { pub reason: Rejection, pub value: T }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase { Waiting, Running, Terminal }
-struct Entry { key: Key, phase: Phase, worker_live: bool, delivered: bool }
+struct Flow { paused: bool, bodies: usize, dirty: bool }
+struct Entry { key: Key, phase: Phase, worker_live: bool, delivered: bool, flow: Option<Flow> }
 struct InFlight { key: Key }
 /// Noncloneable owner delivery. Dropping without acknowledgment pins capacity;
 /// it never silently authorizes resource reuse or claims callback delivery.
@@ -130,6 +131,12 @@ impl Supervisor {
     pub fn pending(&self) -> usize { self.input.len() }
     pub fn has_output(&self) -> bool { !self.output.is_empty() }
     pub fn submit(&mut self, work: Work) -> Result<Key, Rejected<Work>> {
+        self.submit_response(work, false)
+    }
+    pub fn submit_streamed(&mut self, work: Work) -> Result<Key, Rejected<Work>> {
+        self.submit_response(work, true)
+    }
+    fn submit_response(&mut self, work: Work, streamed: bool) -> Result<Key, Rejected<Work>> {
         if self.closed { return Err(Rejected { reason: Rejection::Closed, value: work }); }
         if self.bounded && work.retained_bytes() > MAX_WORK_BYTES { return Err(Rejected { reason: Rejection::Oversized, value: work }); }
         // Grow metadata before accepting ownership/key. Each admitted operation
@@ -151,16 +158,40 @@ impl Supervisor {
             return Err(Rejected { reason: Rejection::Exhausted, value: work });
         };
         let key = Key(serial);
-        self.entries[index] = Some(Entry { key, phase: Phase::Waiting, worker_live: false, delivered: false });
-        self.input.push_back(Submission { key, work });
+        self.entries[index] = Some(Entry { key, phase: Phase::Waiting, worker_live: false, delivered: false, flow: streamed.then_some(Flow { paused: true, bodies: 0, dirty: false }) });
+        self.input.push_back(Submission { key, work, response_paused: streamed.then_some(true) });
         Ok(key)
     }
     pub fn take_work(&mut self) -> Option<Submission> {
-        let submission = self.input.pop_front()?;
+        let mut submission = self.input.pop_front()?;
         let index = self.index(submission.key).expect("queued accepted request");
         let entry = self.entries[index].as_mut().unwrap();
         entry.phase = Phase::Running; entry.worker_live = true;
+        if let Some(flow) = entry.flow.as_mut() {
+            submission.response_paused = Some(flow.paused || flow.bodies != 0);
+            flow.dirty = false;
+        }
         Some(submission)
+    }
+    /// Consumer credit changes are metadata only. The worker applies them to
+    /// its Manager after dropping the supervisor lock.
+    pub fn pause_response(&mut self, key: Key, paused: bool) -> bool {
+        let Some(index) = self.index(key) else { return false; };
+        let entry = self.entries[index].as_mut().unwrap();
+        if entry.phase == Phase::Terminal { return false; }
+        let Some(flow) = entry.flow.as_mut() else { return false; };
+        flow.paused = paused; flow.dirty = true;
+        true
+    }
+    pub fn take_response_control(&mut self) -> Option<(Key, bool)> {
+        for entry in self.entries.iter_mut().flatten() {
+            if entry.phase != Phase::Running { continue; }
+            if let Some(flow) = entry.flow.as_mut().filter(|flow| flow.dirty) {
+                flow.dirty = false;
+                return Some((entry.key, flow.paused || flow.bodies != 0));
+            }
+        }
+        None
     }
     fn index(&self, key: Key) -> Option<usize> {
         self.entries.iter().position(|entry| entry.as_ref().is_some_and(|entry| entry.key == key))
@@ -178,6 +209,12 @@ impl Supervisor {
             Some(Phase::Running) => None,
         };
         if let Some(reason) = reason { return Err(Rejected { reason, value: data }); }
+        if matches!(&data, Data::Body(_)) {
+            let index = self.index(key).unwrap();
+            if let Some(flow) = self.entries[index].as_mut().unwrap().flow.as_mut() {
+                flow.bodies += 1; flow.dirty = true;
+            }
+        }
         self.output.push_back(Completion { key, output: Output::Data(data) });
         self.data_count += 1; self.data_bytes += bytes;
         Ok(())
@@ -243,6 +280,13 @@ impl Supervisor {
         match &delivery.completion.output {
             Output::Data(data) => {
                 self.data_count -= 1; self.data_bytes -= data.retained_bytes();
+                if matches!(data, Data::Body(_)) {
+                    if let Some(index) = self.index(delivery.completion.key) {
+                        if let Some(flow) = self.entries[index].as_mut().unwrap().flow.as_mut() {
+                            flow.bodies -= 1; flow.dirty = true;
+                        }
+                    }
+                }
             }
             Output::Terminal(_) => {
                 let index = self.index(delivery.completion.key).expect("terminal accepted request");

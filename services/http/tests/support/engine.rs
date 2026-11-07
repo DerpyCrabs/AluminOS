@@ -60,15 +60,24 @@ fn engine_terminal_cannot_silently_retire_against_another_supervisor() {
     assert_eq!(accepted.active(), 0);
 }
 #[test]
-fn engine_real_chunked_tls_batch_survives_single_slot_backpressure_and_delayed_delivery() { chunked(false); }
+fn engine_real_chunked_tls_batch_survives_single_slot_backpressure_and_delayed_delivery() { chunked(false, false); }
 #[test]
-fn engine_cancel_drops_live_manager_session_and_unpublished_body_before_ack() { chunked(true); }
-fn chunked(cancel: bool) {
+fn engine_cancel_drops_live_manager_session_and_unpublished_body_before_ack() { chunked(true, false); }
+#[test]
+fn engine_streamed_response_uses_credit_and_retires_real_tls_session() { chunked(false, true); }
+#[test]
+fn engine_streamed_cancel_retires_paused_real_tls_session() { chunked(true, true); }
+fn chunked(cancel: bool, streamed: bool) {
     let (network, mut wire, mut peer, mut iface, mut sockets, handle) = setup();
     let (root, mut tls) = fixture();
     let mut engine = Engine::new(network);
     let mut supervisor = Supervisor::new(1, 1, 65_536).unwrap();
-    let key = admit(&mut supervisor, &mut engine, root);
+    let key = if streamed {
+        let key = supervisor.submit_streamed(work(root)).unwrap_or_else(|_| panic!("stream admission"));
+        engine.accept(supervisor.take_work().unwrap(), &CLOCK, &RUNTIME, 0).unwrap();
+        assert!(supervisor.pause_response(key, false));
+        key
+    } else { admit(&mut supervisor, &mut engine, root) };
     let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
     for _ in 0..512 { response.extend_from_slice(b"1\r\na\r\n"); }
     if !cancel { response.extend_from_slice(b"0\r\n\r\n"); }
@@ -76,6 +85,9 @@ fn chunked(cancel: bool) {
     let mut sent = false; let mut headers = 0; let mut bodies = Vec::new();
     let mut finished = false; let mut blocked = false; let mut delayed = false;
     for t in 0..10_000 {
+        while let Some((key, paused)) = supervisor.take_response_control() {
+            engine.pause_response(key, paused).unwrap();
+        }
         if engine.ready() { engine.poll(&mut wire, t).unwrap(); }
         let flush = engine.flush(&mut supervisor, 64).unwrap();
         blocked |= flush.blocked;

@@ -172,3 +172,36 @@ fn impossible_constructor_geometry_returns_resource_error() {
     assert!(matches!(Supervisor::new(1,usize::MAX,1),Err(Rejection::Capacity)));
     assert!(Supervisor::new(33,129,1).is_ok());
 }
+
+#[test]
+fn streamed_credit_waits_for_all_owned_body_leases_and_survives_cancellation() {
+    let mut s = Supervisor::new(2, 4, 1024).unwrap();
+    let key = s.submit_streamed(work()).unwrap_or_else(|_| panic!("stream admission"));
+    assert!(s.pause_response(key, false)); // Resume before worker admission.
+    assert_eq!(s.take_work().unwrap().response_paused, Some(false));
+    assert_eq!(s.take_response_control(), None);
+    for bytes in [vec![1], vec![2]] { assert!(s.publish(key, Data::Body(bytes)).is_ok()); }
+    assert_eq!(s.take_response_control(), Some((key, true)));
+    let first = s.take_completion().unwrap();
+    let second = s.take_completion().unwrap();
+    assert!(s.pause_response(key, false));
+    assert_eq!(s.take_response_control(), Some((key, true)));
+    assert!(s.complete_delivery(first).is_ok());
+    assert_eq!(s.take_response_control(), Some((key, true)));
+    assert!(s.pause_response(key, true));
+    assert!(s.complete_delivery(second).is_ok());
+    assert_eq!(s.take_response_control(), Some((key, true)));
+    assert!(s.pause_response(key, false));
+    assert_eq!(s.take_response_control(), Some((key, false)));
+    assert!(s.publish(key, Data::Body(vec![3])).is_ok());
+    let held = s.take_completion().unwrap();
+    assert!(s.cancel(key));
+    assert!(!s.pause_response(key, false));
+    assert_eq!(s.take_response_control(), None);
+    assert!(!s.worker_finished(key, Terminal::Cancelled));
+    let terminal = s.take_completion().unwrap();
+    assert!(s.complete_delivery(terminal).is_ok());
+    assert!(!s.retired());
+    assert!(s.complete_delivery(held).is_ok());
+    assert!(s.retired());
+}
