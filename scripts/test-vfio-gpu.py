@@ -81,6 +81,16 @@ class AssignmentTests(unittest.TestCase):
                     good.replace('backing=gpu', 'backing=cpu'), good.replace('pixels=verified', 'pixels=skipped')):
             with self.assertRaises(RuntimeError): v.validate_current_presentation(bad)
 
+    def test_failure_snapshot_captures_secondary_cpu_stacks(self):
+        qmp=Mock()
+        qmp.call.side_effect=['RSP=00004000 RBP=00005000','secondary stack','secondary frame']
+        state={'query-cpus-fast':[{'cpu-index':0},{'cpu-index':2}]}
+        v.capture_failure_stacks(qmp,state)
+        self.assertEqual(state['secondary-cpus']['2']['stack-rsp'],'secondary stack')
+        self.assertEqual(qmp.call.call_args_list[0].args,
+            ('human-monitor-command',{'command-line':'info registers','cpu-index':2}))
+        self.assertTrue(all(call.args[1]['cpu-index']==2 for call in qmp.call.call_args_list))
+
     def test_failure_stacks_use_numeric_register_addresses(self):
         qmp = Mock()
         qmp.call.return_value = 'saved stack words'
@@ -579,7 +589,7 @@ class AssignmentTests(unittest.TestCase):
         multi='AluminOS: MESA desktop-outputs count=1 rounds=12 overlap=0 upload-bytes=4096 textures=shared pixels=verified'
 
         video='AluminOS: MESA H264 decode=nvk-nvdec extent=128x128 planes=NV12 bytes=24576 pixels=verified'
-        good='\n'.join([scanout,split,topology,memory,identity,owner,execution,loss,deferred,sync,metadata,frontend[0],composite,texture,renders[0],presents[0],devices[0],video,resources[0],frontend[1],composite,texture,renders[1],presents[1],devices[1],resources[1],multi,*desktop,transient,handoff,queue,desktop_done,motion_fixture(),gpu,compiler,entry,'AluminOS: TEST PASS'])
+        good='AluminOS: SMP ONLINE cpus=4 mask=0xf\nAluminOS: CXX SMP workers-mask=0xe retired=6\n'+'\n'.join([scanout,split,topology,memory,identity,owner,execution,loss,deferred,sync,metadata,frontend[0],composite,texture,renders[0],presents[0],devices[0],video,resources[0],frontend[1],composite,texture,renders[1],presents[1],devices[1],resources[1],multi,*desktop,transient,handoff,queue,desktop_done,motion_fixture(),gpu,compiler,entry,'AluminOS: TEST PASS'])
         v.validate_mesa_result(33,good)
         for text in [good.replace(video,''),good+'\n'+video,good.replace('decode=nvk-nvdec','decode=cpu'),good.replace('bytes=24576','bytes=1'),good.replace(multi,''),good+'\n'+multi,good.replace('overlap=0','overlap=12'),good.replace('textures=shared','textures=duplicated'),good.replace(transient,''),good+'\n'+transient,good.replace('textures=3','textures=2'),good.replace(handoff,''),good+'\n'+handoff,good.replace('producer=independent','producer=borrowed'),good.replace(queue,''),good+'\n'+queue,good.replace('commands=retained','commands=released'),good.replace(deferred,''),good+'\n'+deferred,good.replace('binary-move=retained','binary-move=lost'),good.replace(execution,''),good+'\n'+execution,good.replace('receipts=stable','receipts=reused'),good.replace(split,''),good+'\n'+split,good.replace('pending-release=denied','pending-release=allowed'),good.replace(desktop[0],''),good.replace(desktop_done,''),good.replace('textures=0','textures=2'),good.replace('motion=zero-upload','motion=uploaded'),good.replace('stamp=7','stamp=6'),good.replace(composite,''),good+'\n'+composite,good.replace('alpha=verified','alpha=failed'),good.replace('pixels=2304','pixels=768'),good.replace(texture,''),good+'\n'+texture,good.replace('upload-bytes=1056','upload-bytes=3072'),good.replace(metadata,''),good+'\n'+metadata,good.replace('alias-copies=36','alias-copies=0'),good.replace('dependency=verified','dependency=failed'),good.replace(owner,''),good+'\n'+owner,good.replace('gpu-submissions=24','gpu-submissions=0'),good.replace(loss,''),good+'\n'+loss,good.replace('terminal=verified','terminal=failed'),good.replace(presents[0],''),good+'\n'+presents[1],good.replace('stamp=2','stamp=1'),good.replace('pitch=7680','pitch=7681'),good.replace('pixels=2073600','pixels=1'),good.replace('cpu-copy=0','cpu-copy=1'),good.replace(scanout,''),good+'\n'+scanout,good.replace('flip-retire=verified','flip-retire=failed'),good.replace(resources[0],''),good+'\n'+resources[1],good.replace('vram-restored=1','vram-restored=0'),good.replace(renders[0],''),good+'\n'+renders[1],good.replace('pixels=4096','pixels=1'),good.replace('extent=96x64','extent=64x64'),good.replace(sync,''),good+'\n'+sync,good.replace(devices[0],''),good+'\n'+devices[1],good.replace('verified=1','verified=0'),good.replace('fill-copy-bytes=65536','fill-copy-bytes=4'),good.replace('destroyed=true','destroyed=false'),good.replace(frontend[0],''),good+'\n'+frontend[1],good.replace('valid=1','valid=0'),good.replace('heaps=2','heaps=1'),good.replace('shared=49152','shared=0'),good.replace('generation=1','generation=0'),good.replace(memory,''),good+'\n'+memory,good.replace('heap=5368709120','heap=0'),
                      good.replace('free=4294967296','free=6442450944'),good.replace('mappable=6442450944','mappable=1'),good.replace('native-free=4294901760','native-free=5000000000'),
@@ -589,6 +599,15 @@ class AssignmentTests(unittest.TestCase):
                      good+'\nAluminOS: TEST FAIL','\n'.join([compiler,gpu,entry,'AluminOS: TEST PASS'])]:
             with self.subTest(text=text),self.assertRaises(RuntimeError):v.validate_mesa_result(33,text)
         with self.assertRaises(RuntimeError):v.validate_mesa_result(35,good)
+
+    def test_native_application_requires_actual_secondary_execution(self):
+        good='AluminOS: SMP ONLINE cpus=4 mask=0xf\nAluminOS: CXX SMP workers-mask=0xe retired=6'
+        v.validate_native_application_smp(good)
+        v.validate_native_application_smp(good.replace('workers-mask=0xe','workers-mask=0xf'))
+        for bad in ['', good+'\n'+good, good.replace('workers-mask=0xe','workers-mask=0x1'),
+                    good.replace('workers-mask=0xe','workers-mask=0x10'), good.replace('retired=6','retired=0'),
+                    good.replace('cpus=4 mask=0xf','cpus=1 mask=0x1')]:
+            with self.subTest(bad=bad),self.assertRaises(RuntimeError):v.validate_native_application_smp(bad)
 
     def test_vulkan_outputs_require_every_output_and_generation(self):
         total=lambda g:f'AluminOS: MESA Vulkan outputs=2 generation={g} readback=each-scanout verified=1'

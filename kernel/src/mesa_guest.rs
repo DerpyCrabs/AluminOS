@@ -1,8 +1,8 @@
 //! Initial single-task compiler qualification, after native libc/TLS activation.
 //! Only the NAK callback has an unwind-capable ABI; ordinary C service exports
 //! retain their fatal-on-unwind barrier. Never schedule during cleanup.
-#[cfg(any(feature="test-smp", feature="test-browser"))]
-compile_error!("Mesa compiler qualification requires the single-CPU x86 CXX image");
+#[cfg(feature="test-browser")]
+compile_error!("Mesa compiler qualification uses the native CXX entry");
 
 use aluminos_mesa_native_bindings as bindings;
 use alloc::boxed::Box;

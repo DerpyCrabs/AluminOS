@@ -26,6 +26,9 @@ mod child_threads {
     aluminos_libc_thread_runtime::export_threads!(THREADS,crate::personality_threads::Backend,early_fatal);
     unsafe fn register(tcb:*mut c_void,task:native::TaskId)->native::Result<()> {unsafe {RUNTIME.get().register_tcb(tcb,task)}}
     unsafe fn unregister(tcb:*mut c_void)->native::Result<()> {unsafe {RUNTIME.get().unregister_tcb(tcb)}}
+    static WORKER_HOMES:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+    static RETIRED:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
+    static CHILDREN:AtomicPtr<crate::personality_threads::Backend>=AtomicPtr::new(ptr::null_mut());
     static INITIAL: AtomicPtr<Initial> = AtomicPtr::new(ptr::null_mut());
     struct Initial { scheduler: &'static NativeScheduler, id: aluminos_scheduler::ThreadId,
         stack: &'static arch::memory::owned::OwnedMapping, tls: &'static arch::personality_tls::Owner<'static> }
@@ -36,9 +39,10 @@ mod child_threads {
     }
     fn mapping_stack()->Option<StackInfo> {
         if !context_ok(){return None;}
+        if let Some((base,size))=crate::smp_runtime::dispatcher_stack(){return Some(StackInfo{base,size});}
         // SAFETY: sole permanent publication before dispatch; no mutable access.
         let initial=unsafe {INITIAL.load(Ordering::Acquire).as_ref()}?;
-        if initial.scheduler.current_id()==initial.id && unsafe {context::thread_pointer()}==initial.tls.thread_pointer() {
+        if require(crate::smp_runtime::homes().current()).current_id()==initial.id && unsafe {context::thread_pointer()}==initial.tls.thread_pointer() {
             return Some(StackInfo {base:initial.stack.address() as usize,size:initial.stack.bytes() as usize});
         }
         THREADS.get().current_stack().ok()
@@ -54,7 +58,7 @@ mod child_threads {
         // only, after every child has departed. Never abandon a live worker
         // and then release its filesystem capabilities.
         let initial=unsafe {INITIAL.load(Ordering::Acquire).as_ref()}.unwrap_or_else(||fatal());
-        if initial.scheduler.current_id()!=initial.id || unsafe {context::thread_pointer()}!=initial.tls.thread_pointer(){fatal();}
+        if require(crate::smp_runtime::homes().current()).current_id()!=initial.id || unsafe {context::thread_pointer()}!=initial.tls.thread_pointer(){fatal();}
         quiescent();
         // SAFETY: sole remaining application task, no outstanding file calls.
         // This is the final libc boundary; _Exit must not run skipped fini.
@@ -63,18 +67,54 @@ mod child_threads {
         unsafe {initial.scheduler.exit(Exit(status as usize))}
     }
     // A poisoned Host cannot be consulted by the terminal thread-owner hook.
-    fn thread_fatal()->! {arch::halt()}
-    pub(super) unsafe fn install(host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler,
+    fn thread_fatal()->! {thread_fatal_reason("native-threads/fatal")}
+    fn thread_fatal_reason(reason:&str)->! {
+        // Diagnostic sink only: no Host, allocator, scheduler query or unwind.
+        with_console(|c| {
+            writeln!(c,"AluminOS: CXX thread fatal cpu={:?} boundary={reason}",arch::runtime::current_cpu_index()).ok();
+            writeln!(c,"AluminOS: TEST FAIL").ok();c.drain().ok();
+        });
+        arch::halt()
+    }
+    pub(super) unsafe fn install(host:&'static BootstrapHost,frames:&'static Frames,
         backend:&'static Backend,prepared:&'static arch::cxx_image::Prepared,id:aluminos_scheduler::ThreadId,
         stack:&'static arch::memory::owned::OwnedMapping,tls:&'static arch::personality_tls::Owner<'static>) {
         let children=Box::leak(Box::new(require(unsafe {crate::personality_threads::Backend::new(
-            host,frames,scheduler,backend,prepared.tls,prepared.initialized(),&aluminos_libc_tcb_layout_v1,&[],
+            host,frames,crate::smp_runtime::homes(),backend,prepared.tls,prepared.initialized(),&aluminos_libc_tcb_layout_v1,&[0],
             crate::personality_threads::Hooks {is_current_context:context_ok,entropy,register_tcb:register,
-                unregister_tcb:unregister,mapping_stack,terminate_component:terminate,fatal:thread_fatal,fatal_reason:|_|thread_fatal()})})));
+                unregister_tcb:unregister,mapping_stack,terminate_component:terminate,fatal:thread_fatal,fatal_reason:thread_fatal_reason})})));
         require(unsafe {children.register_initial(id,stack,tls)});
         require(THREADS.install(children));
+        CHILDREN.store(children as *const _ as *mut _,Ordering::Release);
     }
-    pub(super) fn quiescent() {require(THREADS.get().reap_quiescent_children());}
+    pub(super) fn drain_ready() {
+        // SAFETY: the immutable child owner is published before task creation.
+        if let Some(children)=unsafe{CHILDREN.load(Ordering::Acquire).as_ref()} {
+            if require(children.drain_ready())!=0 {WORKER_HOMES.fetch_or(1<<arch::runtime::current_cpu_index().unwrap(),Ordering::Release);}
+        }
+    }
+    pub(super) fn reap() {
+        // SAFETY: complete immutable publication, retained for application life.
+        if let Some(children)=unsafe{CHILDREN.load(Ordering::Acquire).as_ref()} {RETIRED.fetch_add(require(children.reap()) as u64,Ordering::Relaxed);}
+    }
+    pub(super) fn report() {
+        let homes=WORKER_HOMES.load(Ordering::Acquire);let retired=RETIRED.load(Ordering::Acquire);
+        with_console(|c|{writeln!(c,"AluminOS: CXX SMP workers-mask={homes:#x} retired={retired}").ok();});
+        #[cfg(feature="test-mesa-nvidia")]
+        assert!(homes & !1 != 0 && retired!=0,"Mesa workers must execute and retire on secondary CPUs");
+    }
+    pub(super) fn quiescent() {
+        let deadline=services().unwrap().host.now_ns().saturating_add(5_000_000_000);
+        loop {
+            // SAFETY: entry/finalizers returned or the initial task requested
+            // exit; callers must already have joined application producers.
+            match unsafe{THREADS.get().reap_stopped_children()} {
+                Ok(())=>return,
+                Err(aluminos_libc_thread_runtime::Error::Busy) if services().unwrap().host.now_ns()<deadline =>require(crate::smp_runtime::homes().current()).yield_now(),
+                Err(error)=>{with_console(|c|{writeln!(c,"AluminOS: CXX children error={error:?}").ok();});fatal();}
+            }
+        }
+    }
 }
 
 unsafe extern "C" {
@@ -120,10 +160,15 @@ fn services() -> Option<&'static Services> {
     unsafe { SERVICES.load(Ordering::Acquire).as_ref() }
 }
 fn context_ok() -> bool {
+    #[cfg(feature="test-cxx-threads")]
+    if arch::runtime::current_cpu_index().is_some_and(|cpu|cpu!=0) {
+        return crate::component_runtime::native_threads_allowed() && crate::smp_runtime::admitted();
+    }
     arch::interrupt::is_foreground_context()
         && services().is_some_and(|s| s.host.foreground_available())
 }
 fn with_console(f: impl FnOnce(&mut board::Console)) -> bool {
+    arch::runtime::with_local_interrupts_masked(|| {
     let Some(s) = services() else { return false; };
     if s.console_busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
         return false;
@@ -133,6 +178,7 @@ fn with_console(f: impl FnOnce(&mut board::Console)) -> bool {
     f(unsafe { &mut *s.console.get() });
     s.console_busy.store(false, Ordering::Release);
     true
+    })
 }
 fn fatal() -> ! {
     with_console(|c| {
@@ -146,12 +192,13 @@ extern "C" fn early_fatal() -> ! { fatal() }
 pub(crate) fn output(bytes: &[u8]) {
     if !context_ok() { fatal(); }
     let mut failed = false;
-    if !with_console(|c| {
+    while !with_console(|c| {
         for &b in bytes {
             if b == b'\n' && c.put(b'\r').is_err() { failed = true; break; }
             if c.put(b).is_err() { failed = true; break; }
         }
-    }) || failed { fatal(); }
+    }) {core::hint::spin_loop();}
+    if failed {fatal();}
 }
 fn stage(name: &str) {
     if !with_console(|c| { writeln!(c, "AluminOS: native-startup stage={name}").ok(); }) { fatal(); }
@@ -237,7 +284,23 @@ fn mapping_smoke(host: &'static BootstrapHost, frames: &'static Frames) {
 }
 
 /// # Safety
-/// Sole admitted foreground CPU, real permanent Host/Frames, initialized FP and
+#[cfg(feature="test-cxx-threads")]
+struct ApplicationHome;
+#[cfg(feature="test-cxx-threads")]
+impl crate::smp_runtime::HomeService for ApplicationHome {
+    fn before_run(&mut self) {child_threads::drain_ready();}
+    fn after_run(&mut self) {child_threads::reap();}
+}
+#[cfg(feature="test-cxx-threads")]
+fn application_hooks()->crate::smp_runtime::Hooks {
+    crate::smp_runtime::Hooks{service:|_,_|Box::new(ApplicationHome),log:|args|{with_console(|c|{writeln!(c,"{args}").ok();});}}
+}
+fn scheduler_access(scheduler:&'static NativeScheduler)->crate::personality_backend::NativeSchedulerAccess {
+    #[cfg(feature="test-cxx-threads")] {let _=scheduler;crate::smp_runtime::homes().into()}
+    #[cfg(not(feature="test-cxx-threads"))] {scheduler.into()}
+}
+
+/// Bootstrap foreground CPU, real permanent Host/Frames, initialized FP and
 /// completed component unwind smoke. Prepared comes from this exact boot ELF.
 /// No outer mask, callback, catch scope, prior C++/TLS initialization or scheduler.
 /// Config is authenticated v3 time input. Transfers the unique console forever.
@@ -249,6 +312,7 @@ pub unsafe fn run(
     console: board::Console, psci: aluminos_acpi::Psci,
     #[cfg(feature="test-mesa-nvidia")] gpu:crate::nvidia_probe::RetainedDisplay,
     #[cfg(feature="test-cxx-ext4")] disk:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
+    #[cfg(feature="test-cxx-threads")] smp_prepared:arch::smp::Prepared,
 ) -> ! {
     #[cfg(feature="test-cxx-ext4")]
     let disk_owner=crate::ext4_mount::mount(disk,host,65536).unwrap_or_else(|_|fatal());
@@ -267,12 +331,24 @@ pub unsafe fn run(
     let (preinit, init, fini) = unsafe {
         (require(prepared.preinit()), require(prepared.init()), require(prepared.fini()))
     };
+    #[cfg(feature="test-cxx-threads")]
+    let running={
+        drop(setup);
+        // SAFETY: authenticated MP/Host owners; no foreign tasks or mask yet.
+        unsafe{crate::smp_runtime::start(smp_prepared,host,application_hooks())}
+    };
+    #[cfg(feature="test-cxx-threads")]
+    let setup=Mask::new(host);
+    #[cfg(feature="test-cxx-threads")]
+    let scheduler=require(crate::smp_runtime::homes().current());
+    #[cfg(not(feature="test-cxx-threads"))]
     let scheduler = require(unsafe { Scheduler::new(ClockIrq::new(host), if cfg!(feature="test-cxx-threads") {64}else{1}) });
     // SAFETY: extracting the Box moves no Scheduler allocation. It is leaked
     // immediately and cannot subsequently move or be freed.
+    #[cfg(not(feature="test-cxx-threads"))]
     let scheduler: &'static NativeScheduler = Box::leak(unsafe { Pin::into_inner_unchecked(scheduler) });
     #[cfg(feature="test-cxx-ext4")]
-    let disk_running=crate::ext4_mount::Running::start(disk_owner,host,frames,scheduler).unwrap_or_else(|_|fatal());
+    let disk_running=crate::ext4_mount::Running::start_clients(disk_owner,host,frames,scheduler,Some(Box::leak(Box::new(scheduler_access(scheduler))))).unwrap_or_else(|_|fatal());
     #[cfg(feature="test-cxx-ext4")]
     let disk_channel=disk_running.service.channel();
     let identity = require(scheduler.prepare_thread());
@@ -314,14 +390,14 @@ pub unsafe fn run(
             let permissions = Permissions { read: true, write: true, execute: true };
             // SAFETY: the boot supervisor assigns its sole C++ component identity 1.
             // All callbacks below are permanent native calls, never C++ or scheduling.
-            let mut backend = require(unsafe { Backend::new(host, frames, scheduler,
+            let mut backend = require(unsafe { Backend::new(host, frames, scheduler_access(scheduler),
                 require(AssignedComponentId::new(1)), PermissionPolicy { root: permissions,
                     maximum_created: permissions, allow_create: true },
                     if cfg!(aluminos_current_resources) { 8 * 1024 * 1024 } else { 1024 * 1024 },
                 Hooks { is_current_context: context_ok, entropy, wall, output, diagnostic: output, fatal },
             ) });
             #[cfg(feature="test-cxx-ext4")]
-            require(backend.install_ext4(crate::ext4_native::Mount::new(disk_channel,scheduler,1,1000,1000,permissions)));
+            require(backend.install_ext4(crate::ext4_native::Mount::new(disk_channel,scheduler_access(scheduler),1,1000,1000,permissions)));
             #[cfg(aluminos_current_resources)]
             {
                 // The authenticated freezer's bytes are owned by the kernel image.
@@ -356,7 +432,7 @@ pub unsafe fn run(
             require(RUNTIME.install(runtime));
             #[cfg(feature="test-cxx-threads")]
             // SAFETY: same retained image/stack/TLS and native services as the initial task.
-            unsafe {child_threads::install(host,frames,scheduler,backend,prepared,initial_id,stack,tls);}
+            unsafe {child_threads::install(host,frames,backend,prepared,initial_id,stack,tls);}
             let assigned = require(unsafe { backend.register_task(initial_id, b"native-cxx", false) });
             require(unsafe { runtime.register_tcb(tcb as *mut c_void, assigned) });
             ACTIVE_BACKEND.store(backend as *const Backend as *mut Backend, Ordering::Release);
@@ -388,6 +464,7 @@ pub unsafe fn run(
     #[cfg(feature="test-cxx-ext4")]
     let component_start=host.now_ns();
     drop(setup);
+    let dispatch=move ||->core::convert::Infallible {
     stage("dispatch");
     #[cfg(not(feature="test-cxx-threads"))]
     {
@@ -400,15 +477,17 @@ pub unsafe fn run(
         // libc condition waits park their tasks. Bound the entire test lifetime.
         let deadline=host.now_ns().saturating_add(120_000_000_000);
         loop {
+            let observed=crate::smp_runtime::epoch();
+            child_threads::drain_ready();
             let result=require(scheduler.run(64));
+            child_threads::reap();
             if let Some(exit)=require(scheduler.try_join(&mut handle)) {
                 if exit!=Exit(0) {with_console(|c|{writeln!(c,"AluminOS: CXX returned error={}",exit.0).ok();});fatal();} break;
             }
             if host.now_ns()>=deadline {fatal();}
             require(host.dispatch());
             if let RunResult::Idle {next_deadline}=result {
-                if next_deadline.is_none() {fatal();}
-                if matches!(require(scheduler.idle_readiness()),aluminos_scheduler::IdleReadiness::Quiescent {..}) {host.stall_us(50);}
+                crate::smp_runtime::primary_idle(observed,Some(next_deadline.unwrap_or(deadline).min(deadline)),None);
             }
         }
     }
@@ -427,6 +506,12 @@ pub unsafe fn run(
         // Foreign stderr may end mid-line; supervisor evidence has its own frame.
         with_console(|c|{writeln!(c,"\nAluminOS: EXT4 C program owner=stopped mount=clean").ok();});
     }
+    #[cfg(feature="test-cxx-threads")]
+    {
+        crate::smp_runtime::stop_joined();
+        with_console(|c|require(running.finish(c)));
+        child_threads::report();
+    }
     if unsafe { context::thread_pointer() } != original_tp || unsafe { context::Controls::read() } != original_fp { fatal(); }
     // SAFETY: joined, no foreign frame or task can access the TCB/name. Backing
     // remains retained because this is the initial resident image, not unloading.
@@ -443,4 +528,7 @@ pub unsafe fn run(
     #[cfg(feature="test-mesa-nvidia")]
     board::exit(true,psci);
     arch::halt()
+    };
+    #[cfg(feature="test-cxx-threads")] crate::smp_runtime::enter_primary(dispatch);
+    #[cfg(not(feature="test-cxx-threads"))] match dispatch() {}
 }

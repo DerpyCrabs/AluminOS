@@ -706,7 +706,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         #[cfg(feature="test-smp-host")]
         // SAFETY: authentic retained owners, no MP release; Host takes ownership
         // next and no mapping mutation runs while secondaries later join.
-        let smp_prepared=unsafe{arch::smp::prepare(active,&runtime,&acpi,frames,if cfg!(any(feature="test-smp-foreign",feature="test-browser-smp")){4096}else{256})}.expect("Host SMP preparation");
+        let smp_prepared=unsafe{arch::smp::prepare(active,&runtime,&acpi,frames,if cfg!(any(feature="test-smp-foreign",feature="test-browser-smp",feature="test-cxx-threads")){4096}else{256})}.expect("Host SMP preparation");
         if DISPLAY_CASE && !cfg!(feature="test-gpu") {
             use aluminos_display::DisplayOutput;
             let output = active.claim_display().expect("exclusive display claim");
@@ -877,7 +877,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             let running=unsafe{smp_runtime::start(smp_prepared,host,hooks)};
             smp_runtime_probe::run(running,host,frames,console,summary.psci)
         }
-        #[cfg(all(feature="test-smp-host",not(any(feature="test-smp-foreign",feature="test-browser-smp",feature="test-smp-runtime",feature="test-ext4-namespace"))))]
+        #[cfg(all(feature="test-smp-host",not(any(feature="test-smp-foreign",feature="test-browser-smp",feature="test-smp-runtime",feature="test-ext4-namespace",feature="test-cxx-threads"))))]
         {
             writeln!(console,"AluminOS: SMP BEGIN cpus=4").expect("serial");
             let before=frames.availability();
@@ -1048,7 +1048,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 cxx_guest::run(host, frames, cxx_image,
                     launch.as_ref().expect("launch proof").https(), console, summary.psci,
                     #[cfg(feature="test-mesa-nvidia")] namespace.nvidia_display.take().expect("Mesa GPU owner"),
-                    #[cfg(feature="test-cxx-ext4")] namespace.block.take().expect("C program ext4 disk"));
+                    #[cfg(feature="test-cxx-ext4")] namespace.block.take().expect("C program ext4 disk"),
+                    #[cfg(feature="test-cxx-threads")] smp_prepared);
             }
             #[cfg(all(feature="test-gpu",not(feature="test-browser")))]
             {

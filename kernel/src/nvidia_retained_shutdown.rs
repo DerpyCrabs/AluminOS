@@ -103,6 +103,15 @@ impl RetainedDisplay {
     /// No backing is reclaimed until firmware unload, requester reset, fresh
     /// boot completion and removal of the old sysmem-flush pointer all succeed.
     pub fn shutdown(self)->Result<Evidence,Failure> {
+        #[cfg(feature="native-mesa")]
+        {
+            unsafe extern "C" {fn aluminos_nvk_dispatch_finish()->bool;}
+            // SAFETY: consuming device retirement, after renderer teardown.
+            // The native service rejects live leases before stopping any task.
+            if !unsafe{aluminos_nvk_dispatch_finish()} {
+                return Err(Failure{phase:Phase::Objects,source:HostError::Denied.into()});
+            }
+        }
         let mut phase=Phase::Presentation;
         self.shutdown_inner(&mut phase).map_err(|source|Failure {phase,source})
     }

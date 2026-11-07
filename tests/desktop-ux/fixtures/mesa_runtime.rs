@@ -18,9 +18,14 @@ pub mod panic {
     pub fn begin_panic(value:Box<dyn std::any::Any+Send>)->! {std::panic::resume_unwind(value)}
 }
 mod arch {
-    pub mod interrupt {pub fn is_foreground_context()->bool {true}}
-    pub mod runtime {pub fn host_mask_depth()->usize {0}}
+    pub mod interrupt {pub fn is_foreground_context()->bool {!cfg!(feature="native-smp")}}
+    pub mod runtime {
+        pub fn host_mask_depth()->usize {0}
+        pub fn current_cpu_index()->Option<usize>{Some(1)}
+        pub fn with_local_interrupts_masked<T>(f:impl FnOnce()->T)->T {f()}
+    }
 }
+mod smp_runtime {pub fn admitted()->bool {true}}
 mod component_runtime {pub fn fatal(reason:&str)->! {panic!("{reason}")}}
 mod cxx_guest {pub fn output(_: &[u8]) {}}
 mod thread_runtime {pub mod preemption {
@@ -42,6 +47,12 @@ unsafe extern "C-unwind" fn compile(raw:*mut c_void) {
     work.finished.wait();
 }
 unsafe extern "C-unwind" fn succeeds(_: *mut c_void) {assert!(!production::panicking());}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn aluminos_libc_v1_GetCurrentStackInfo(base:*mut *mut c_void,bytes:*mut usize)->i32 {
+    let sp=context::stack_pointer();
+    unsafe {*base=(sp-65536) as *mut c_void;*bytes=131072;}
+    0
+}
 #[test]
 fn parallel_compilers_isolate_unwind_and_reuse_admission() {
     let entered=Arc::new(Barrier::new(3));
@@ -58,8 +69,10 @@ fn parallel_compilers_isolate_unwind_and_reuse_admission() {
             if panics {work.failed.store(true,Ordering::Release);}
             production::clear_stack();
             // A completed panic cannot poison a later compilation on this task.
-            production::install_stack(sp-65536,sp+65536);
             assert!(unsafe{production::aluminos_mesa_compile_guard(succeeds,std::ptr::null_mut())});
+            // The automatically admitted worker stack was released on return.
+            // Explicit admission would reject overlap if the guard leaked it.
+            production::install_stack(sp-65536,sp+65536);
             production::clear_stack();
         })
     }).collect();

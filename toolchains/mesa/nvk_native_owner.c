@@ -1,53 +1,107 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native.h"
 #include "nvk_native_sync.h"
+#include "nvk_native_dispatch.h"
 #include "c11/threads.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include "util/os_time.h"
 
-/* One gate encloses the borrowed Rust owner, including physical-device budget
- * queries. The scheduler-backed mutex parks contenders; it is not a spin lock
- * held across firmware or GPU completion waits. Metadata locks in nvkmd are a
- * separate responsibility. Callbacks must not re-enter this owner. */
+/* All physical callbacks execute on the creating device home. Application
+ * workers on other homes park; callers already on that home execute inline.
+ * The shared gate serializes the borrowed Rust owner, including budget reads. */
 struct aluminos_nvk_owner {
-   mtx_t mutex;
+   struct aluminos_nvk_dispatch *dispatch;
    void *borrowed;
    struct aluminos_nvk_memory_ops ops;
 };
-#define SERIAL(name, params, args) \
+#define DECLARE(type, name) type name;
+#define COPY(type, name) request.name = name;
+#define ARG(type, name) , request->name
+#define SERIAL(name, params, fields) \
+struct request_##name { fields(DECLARE) }; \
+static int32_t invoke_##name(void *context, void *argument) { \
+   struct aluminos_nvk_owner *o = context; \
+   struct request_##name *request = argument; \
+   return o->ops.name(o->borrowed fields(ARG)); \
+} \
 static VkResult serial_##name params { \
    struct aluminos_nvk_owner *o = owner; \
    if (!o->ops.name) return VK_ERROR_FEATURE_NOT_PRESENT; \
-   if (mtx_lock(&o->mutex) != thrd_success) return VK_ERROR_DEVICE_LOST; \
-   VkResult result = o->ops.name args; \
-   if (mtx_unlock(&o->mutex) != thrd_success) return VK_ERROR_DEVICE_LOST; \
-   return result; \
+   struct request_##name request; fields(COPY) \
+   return aluminos_nvk_dispatch_call(o->dispatch, invoke_##name, &request); \
 }
-SERIAL(allocate, (void *owner, uint64_t size, uint64_t align, struct aluminos_nvk_memory *out), (o->borrowed,size,align,out))
-SERIAL(free, (void *owner, uint64_t id), (o->borrowed,id))
-SERIAL(execute, (void *owner, const struct aluminos_nvk_exec *exec, uint32_t count), (o->borrowed,exec,count))
-SERIAL(allocate_va, (void *owner, uint64_t size, uint64_t align, uint8_t kind, uint64_t fixed, struct aluminos_nvk_va *out), (o->borrowed,size,align,kind,fixed,out))
-SERIAL(bind_va, (void *owner, uint64_t id, uint64_t offset, uint64_t size, uint64_t mem, uint64_t at), (o->borrowed,id,offset,size,mem,at))
-SERIAL(free_va, (void *owner, uint64_t id), (o->borrowed,id))
-SERIAL(allocate_vram, (void *owner, uint64_t size, uint64_t align, struct aluminos_nvk_memory *out), (o->borrowed,size,align,out))
-SERIAL(sysmem_budget, (void *owner, uint64_t *total, uint64_t *free), (o->borrowed,total,free))
-SERIAL(memory_budget, (void *owner, uint64_t *total, uint64_t *free), (o->borrowed,total,free))
-SERIAL(scanout_info, (void *owner, struct aluminos_nvk_scanout_info *out), (o->borrowed,out))
-SERIAL(acquire_scanout, (void *owner, struct aluminos_nvk_memory *out), (o->borrowed,out))
-SERIAL(present_scanout, (void *owner, uint64_t id, uint64_t *stamp), (o->borrowed,id,stamp))
-SERIAL(begin_scanout, (void *owner, uint64_t id), (o->borrowed,id))
-SERIAL(poll_scanout, (void *owner, uint64_t id, uint64_t *stamp), (o->borrowed,id,stamp))
-SERIAL(execute_begin, (void *owner, const struct aluminos_nvk_exec *exec, uint32_t count, uint64_t *serial), (o->borrowed,exec,count,serial))
-SERIAL(execute_poll, (void *owner, uint64_t serial), (o->borrowed,serial))
-SERIAL(output_count, (void *owner, uint32_t *out), (o->borrowed,out))
-SERIAL(output_info, (void *owner, uint32_t index, struct aluminos_nvk_scanout_info *out), (o->borrowed,index,out))
-SERIAL(acquire_output, (void *owner, uint32_t index, struct aluminos_nvk_memory *out), (o->borrowed,index,out))
-SERIAL(video_class, (void *owner, uint32_t *out), (o->borrowed,out))
-SERIAL(video_begin, (void *owner, const struct aluminos_nvk_exec *exec, uint32_t count, uint64_t *serial), (o->borrowed,exec,count,serial))
-SERIAL(video_poll, (void *owner, uint64_t serial), (o->borrowed,serial))
+#define FIELDS_allocate(X) X(uint64_t, size) X(uint64_t, align) X(struct aluminos_nvk_memory *, out)
+SERIAL(allocate, (void *owner, uint64_t size, uint64_t align, struct aluminos_nvk_memory *out), FIELDS_allocate)
+#undef FIELDS_allocate
+#define FIELDS_free(X) X(uint64_t, id)
+SERIAL(free, (void *owner, uint64_t id), FIELDS_free)
+#undef FIELDS_free
+#define FIELDS_execute(X) X(const struct aluminos_nvk_exec *, exec) X(uint32_t, count)
+SERIAL(execute, (void *owner, const struct aluminos_nvk_exec *exec, uint32_t count), FIELDS_execute)
+#undef FIELDS_execute
+#define FIELDS_allocate_va(X) X(uint64_t, size) X(uint64_t, align) X(uint8_t, kind) X(uint64_t, fixed) X(struct aluminos_nvk_va *, out)
+SERIAL(allocate_va, (void *owner, uint64_t size, uint64_t align, uint8_t kind, uint64_t fixed, struct aluminos_nvk_va *out), FIELDS_allocate_va)
+#undef FIELDS_allocate_va
+#define FIELDS_bind_va(X) X(uint64_t, id) X(uint64_t, offset) X(uint64_t, size) X(uint64_t, mem) X(uint64_t, at)
+SERIAL(bind_va, (void *owner, uint64_t id, uint64_t offset, uint64_t size, uint64_t mem, uint64_t at), FIELDS_bind_va)
+#undef FIELDS_bind_va
+#define FIELDS_free_va(X) X(uint64_t, id)
+SERIAL(free_va, (void *owner, uint64_t id), FIELDS_free_va)
+#undef FIELDS_free_va
+#define FIELDS_allocate_vram(X) X(uint64_t, size) X(uint64_t, align) X(struct aluminos_nvk_memory *, out)
+SERIAL(allocate_vram, (void *owner, uint64_t size, uint64_t align, struct aluminos_nvk_memory *out), FIELDS_allocate_vram)
+#undef FIELDS_allocate_vram
+#define FIELDS_sysmem_budget(X) X(uint64_t *, total) X(uint64_t *, free)
+SERIAL(sysmem_budget, (void *owner, uint64_t *total, uint64_t *free), FIELDS_sysmem_budget)
+#undef FIELDS_sysmem_budget
+#define FIELDS_memory_budget(X) X(uint64_t *, total) X(uint64_t *, free)
+SERIAL(memory_budget, (void *owner, uint64_t *total, uint64_t *free), FIELDS_memory_budget)
+#undef FIELDS_memory_budget
+#define FIELDS_scanout_info(X) X(struct aluminos_nvk_scanout_info *, out)
+SERIAL(scanout_info, (void *owner, struct aluminos_nvk_scanout_info *out), FIELDS_scanout_info)
+#undef FIELDS_scanout_info
+#define FIELDS_acquire_scanout(X) X(struct aluminos_nvk_memory *, out)
+SERIAL(acquire_scanout, (void *owner, struct aluminos_nvk_memory *out), FIELDS_acquire_scanout)
+#undef FIELDS_acquire_scanout
+#define FIELDS_present_scanout(X) X(uint64_t, id) X(uint64_t *, stamp)
+SERIAL(present_scanout, (void *owner, uint64_t id, uint64_t *stamp), FIELDS_present_scanout)
+#undef FIELDS_present_scanout
+#define FIELDS_begin_scanout(X) X(uint64_t, id)
+SERIAL(begin_scanout, (void *owner, uint64_t id), FIELDS_begin_scanout)
+#undef FIELDS_begin_scanout
+#define FIELDS_poll_scanout(X) X(uint64_t, id) X(uint64_t *, stamp)
+SERIAL(poll_scanout, (void *owner, uint64_t id, uint64_t *stamp), FIELDS_poll_scanout)
+#undef FIELDS_poll_scanout
+#define FIELDS_execute_begin(X) X(const struct aluminos_nvk_exec *, exec) X(uint32_t, count) X(uint64_t *, serial)
+SERIAL(execute_begin, (void *owner, const struct aluminos_nvk_exec *exec, uint32_t count, uint64_t *serial), FIELDS_execute_begin)
+#undef FIELDS_execute_begin
+#define FIELDS_execute_poll(X) X(uint64_t, serial)
+SERIAL(execute_poll, (void *owner, uint64_t serial), FIELDS_execute_poll)
+#undef FIELDS_execute_poll
+#define FIELDS_output_count(X) X(uint32_t *, out)
+SERIAL(output_count, (void *owner, uint32_t *out), FIELDS_output_count)
+#undef FIELDS_output_count
+#define FIELDS_output_info(X) X(uint32_t, index) X(struct aluminos_nvk_scanout_info *, out)
+SERIAL(output_info, (void *owner, uint32_t index, struct aluminos_nvk_scanout_info *out), FIELDS_output_info)
+#undef FIELDS_output_info
+#define FIELDS_acquire_output(X) X(uint32_t, index) X(struct aluminos_nvk_memory *, out)
+SERIAL(acquire_output, (void *owner, uint32_t index, struct aluminos_nvk_memory *out), FIELDS_acquire_output)
+#undef FIELDS_acquire_output
+#define FIELDS_video_class(X) X(uint32_t *, out)
+SERIAL(video_class, (void *owner, uint32_t *out), FIELDS_video_class)
+#undef FIELDS_video_class
+#define FIELDS_video_begin(X) X(const struct aluminos_nvk_exec *, exec) X(uint32_t, count) X(uint64_t *, serial)
+SERIAL(video_begin, (void *owner, const struct aluminos_nvk_exec *exec, uint32_t count, uint64_t *serial), FIELDS_video_begin)
+#undef FIELDS_video_begin
+#define FIELDS_video_poll(X) X(uint64_t, serial)
+SERIAL(video_poll, (void *owner, uint64_t serial), FIELDS_video_poll)
+#undef FIELDS_video_poll
 #undef SERIAL
+#undef DECLARE
+#undef COPY
+#undef ARG
 static const struct aluminos_nvk_memory_ops serialized = {
    .allocate=serial_allocate, .free=serial_free, .execute=serial_execute,
    .allocate_va=serial_allocate_va, .bind_va=serial_bind_va, .free_va=serial_free_va,
@@ -66,20 +120,22 @@ struct aluminos_nvk_owner *aluminos_nvk_owner_create(void *borrowed, const struc
    struct aluminos_nvk_owner *owner = calloc(1, sizeof(*owner));
    if (!owner) return NULL;
    owner->borrowed = borrowed; owner->ops = *ops;
-   if (mtx_init(&owner->mutex, mtx_plain) != thrd_success) { free(owner); return NULL; }
+   owner->dispatch = aluminos_nvk_dispatch_create(owner);
+   if (!owner->dispatch) { free(owner); return NULL; }
    return owner;
 }
 const struct aluminos_nvk_memory_ops *aluminos_nvk_owner_callbacks(void) { return &serialized; }
 void aluminos_nvk_owner_destroy(struct aluminos_nvk_owner *owner)
 {
-   mtx_destroy(&owner->mutex); free(owner);
+   aluminos_nvk_dispatch_destroy(owner->dispatch); free(owner);
 }
 
-struct owner_worker { struct aluminos_nvk_owner *owner; unsigned index, completed; int *ready; };
+struct owner_worker { struct aluminos_nvk_owner *owner; unsigned index, completed; int *ready, *go; };
 static int exercise_owner(void *ptr)
 {
    struct owner_worker *w = ptr;
    p_atomic_inc(w->ready);
+   while (!p_atomic_read(w->go)) thrd_yield();
    for (unsigned i = 0; i < 8; i++) {
       struct aluminos_nvk_memory memory = {0};
       if (serialized.allocate(w->owner, 65536, 4096, &memory) != VK_SUCCESS) return 1;
@@ -149,20 +205,19 @@ bool aluminos_nvk_owned_qualification(void *borrowed, const struct aluminos_nvk_
 {
    struct aluminos_nvk_owner *owner = aluminos_nvk_owner_create(borrowed, ops);
    if (!owner) return false;
-   if (mtx_lock(&owner->mutex) != thrd_success) { aluminos_nvk_owner_destroy(owner); return false; }
-   int ready = 0;
+   int ready = 0, go = 0;
    thrd_t threads[3];
    struct owner_worker workers[3];
    unsigned started = 0;
    bool ok = true;
    for (; started < 3; started++) {
-      workers[started] = (struct owner_worker) {.owner=owner,.index=started,.ready=&ready};
+      workers[started] = (struct owner_worker) {.owner=owner,.index=started,.ready=&ready,.go=&go};
       if (thrd_create(&threads[started], exercise_owner, &workers[started]) != thrd_success) { ok=false; break; }
    }
    uint64_t deadline = os_time_get_nano() + UINT64_C(1000000000);
    while ((unsigned)p_atomic_read(&ready) < started && (uint64_t)os_time_get_nano() < deadline) thrd_yield();
    ok &= (unsigned)p_atomic_read(&ready) == started;
-   ok &= mtx_unlock(&owner->mutex) == thrd_success;
+   p_atomic_set(&go, 1);
    for (unsigned i = 0; i < started; i++) {
       int result = 1;
       // A failed join cannot prove that the worker stopped borrowing owner or

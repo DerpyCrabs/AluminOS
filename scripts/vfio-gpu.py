@@ -26,21 +26,35 @@ BROWSER_SLIRP = BROWSER_CODE.parents[1]/'lib/libslirp.so.0'
 BROWSER_ROMS = BROWSER_CODE.parents[1]/'roms'
 
 
-def capture_failure_stacks(qmp, failure):
+def capture_failure_stacks(qmp, failure, cpu=0):
     # HMP does not expose $rsp/$rbp on every QEMU build. Use the numeric
     # addresses from the same CPU's register snapshot, as the desktop runner does.
     registers = failure.get('human-monitor-command')
     if not isinstance(registers, str):
-        return
+        registers = ""
     for register in ('rsp', 'rbp'):
         match = re.search(r'\b' + register.upper() + r'=([0-9a-fA-F]+)\b', registers)
         if not match:
             continue
         try:
             failure['stack-' + register] = qmp.call('human-monitor-command',
-                {'command-line': 'x /192gx 0x' + match[1], 'cpu-index': 0})
+                {'command-line': 'x /192gx 0x' + match[1], 'cpu-index': cpu})
         except Exception as error:
             failure['stack-' + register] = {'error': str(error)}
+    cpus = failure.get('query-cpus-fast')
+    if cpu == 0 and isinstance(cpus, list):
+        secondary = failure['secondary-cpus'] = {}
+        for record in cpus:
+            index = record.get('cpu-index')
+            if type(index) is not int or not 0 < index < 64 or str(index) in secondary:
+                continue
+            state = secondary[str(index)] = {}
+            try:
+                state['human-monitor-command'] = qmp.call('human-monitor-command',
+                    {'command-line': 'info registers', 'cpu-index': index})
+            except Exception as error:
+                state['human-monitor-command'] = {'error': str(error)}
+            capture_failure_stacks(qmp, state, index)
 
 
 def run(*args, **kw):
@@ -947,7 +961,19 @@ def native_vm_status(proc, qmp):
         return None
 
 
+def validate_native_application_smp(serial):
+    online = re.findall(r'^AluminOS: SMP ONLINE cpus=([0-9]+) mask=(0x[0-9a-f]+)$', serial, re.M)
+    workers = re.findall(r'^AluminOS: CXX SMP workers-mask=(0x[0-9a-f]+) retired=([0-9]+)$', serial, re.M)
+    if len(online) != 1 or len(workers) != 1:
+        raise RuntimeError('Missing unique native application SMP execution evidence')
+    cpus, mask = int(online[0][0]), int(online[0][1], 16)
+    homes, retired = int(workers[0][0], 16), int(workers[0][1])
+    if not 2 <= cpus <= 64 or mask != (1 << cpus) - 1 or not (homes & ~1) or homes & ~mask or retired < homes.bit_count():
+        raise RuntimeError('Native application workers did not execute and retire on secondary CPUs')
+
+
 def validate_mesa_result(code, serial):
+    validate_native_application_smp(serial)
     lines = serial.splitlines()
     topology = [line for line in lines if re.fullmatch(r'AluminOS: MESA topology=gsp sm=[1-9][0-9]* tpc=[1-9][0-9]* mp-per-tpc=[1-9][0-9]* warps=[1-9][0-9]* gpc=[1-9][0-9]*', line)]
     if len(topology) != 1:
