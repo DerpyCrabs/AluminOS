@@ -810,8 +810,8 @@ version = 1
 
 "kernel/src/ext4_abi.rs" = 4 # Retained ABI activation, exact allocator header, caller-owned C buffers.
 
-# Native filesystem owner in the C program scheduler.
-"kernel/src/ext4_program.rs" = 0
+# Persistent filesystem lifecycle in the native scheduler.
+"kernel/src/ext4_mount.rs" = 0
 
 "services/ext4/src/owner_path.rs" = 0 # Serialized bounded reverse-directory lookup.
 

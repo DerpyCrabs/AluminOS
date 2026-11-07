@@ -30,8 +30,8 @@ mod ext4_libc;
 mod ext4_abi;
 #[cfg(feature="native-ext4")]
 mod ext4_channel;
-#[cfg(feature="test-cxx-ext4")]
-mod ext4_program;
+#[cfg(feature="native-ext4")]
+mod ext4_mount;
 #[cfg(feature="native-ext4")]
 mod ext4_native;
 #[cfg(feature="test-block-fault")]

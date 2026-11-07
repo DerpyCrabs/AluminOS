@@ -251,7 +251,7 @@ pub unsafe fn run(
     #[cfg(feature="test-cxx-ext4")] disk:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
 ) -> ! {
     #[cfg(feature="test-cxx-ext4")]
-    let disk_owner=crate::ext4_program::mount(disk,host).unwrap_or_else(|_|fatal());
+    let disk_owner=crate::ext4_mount::mount(disk,host,65536).unwrap_or_else(|_|fatal());
     let setup = Mask::new(host);
     let s = Box::leak(Box::new(Services { host, clock: require(board::network::Clock::new(require(config.unix_seconds(0)),host.now_ns()).ok_or(native::Error::TimedOut)), psci,
         console: UnsafeCell::new(console), console_busy: AtomicBool::new(false) }));
@@ -272,7 +272,7 @@ pub unsafe fn run(
     // immediately and cannot subsequently move or be freed.
     let scheduler: &'static NativeScheduler = Box::leak(unsafe { Pin::into_inner_unchecked(scheduler) });
     #[cfg(feature="test-cxx-ext4")]
-    let disk_running=crate::ext4_program::Running::start(disk_owner,host,frames,scheduler).unwrap_or_else(|_|fatal());
+    let disk_running=crate::ext4_mount::Running::start(disk_owner,host,frames,scheduler).unwrap_or_else(|_|fatal());
     #[cfg(feature="test-cxx-ext4")]
     let disk_channel=disk_running.service.channel();
     let identity = require(scheduler.prepare_thread());

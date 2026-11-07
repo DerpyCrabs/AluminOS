@@ -32,10 +32,13 @@ pub fn initial_bytes() -> Vec<u8> {
 impl TestDisk {
     /// No caller-supplied image: construct a fresh disposable ext4 volume.
     pub fn create_ext4(directory: &Path) -> Result<Self, String> {
+        Self::create_ext4_sized(directory,128*1024*1024)
+    }
+    fn create_ext4_sized(directory:&Path,bytes:u64)->Result<Self,String>{
         let directory=fs::canonicalize(directory).map_err(|e|e.to_string())?;
         let path=directory.join("block-test.raw");
         let mut file=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path).map_err(|e|e.to_string())?;
-        file.set_len(128*1024*1024).map_err(|e|e.to_string())?;
+        file.set_len(bytes).map_err(|e|e.to_string())?;
         let run=|command: &mut Command, name: &str| -> Result<(),String> {
             let output=command.output().map_err(|e|e.to_string())?;
             fs::write(directory.join(format!("ext4-{name}.stdout")),&output.stdout).map_err(|e|e.to_string())?;
@@ -62,7 +65,10 @@ impl TestDisk {
 
     pub fn create_ext4_program(directory:&Path)->Result<Self,String>{Self::create_ext4_program_kind(directory,false)}
     pub fn create_ext4_program_kind(directory:&Path,git:bool)->Result<Self,String>{
-        let mut disk=Self::create_ext4(directory)?;disk.readonly=false;disk.program=true;disk.git_program=git;
+        // Exercise a different valid geometry in C than in the Git/recovery
+        // profiles. No guest mount may infer capacity from a fixture constant.
+        let mut disk=Self::create_ext4_sized(directory,if git{128*1024*1024}else{96*1024*1024})?;
+        disk.readonly=false;disk.program=true;disk.git_program=git;
         let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/program_oracle.py");
         let output=Command::new("python3").arg(script).arg("--prepare").arg(&disk.path).output().map_err(|e|e.to_string())?;
         fs::write(disk.path.with_file_name("program-prepare.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;

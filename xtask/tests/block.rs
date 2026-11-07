@@ -331,6 +331,7 @@ fn namespace_profile_requires_all_native_operations(){
 fn c_program_oracle_rejects_unexpected_namespace_and_content() {
     let directory=directory();
     let mut disk=TestDisk::create_ext4_program(&directory).unwrap();
+    assert_eq!(std::fs::metadata(disk.path()).unwrap().len(),96*1024*1024);
     disk.verify().unwrap();
     let result=std::process::Command::new("debugfs").args(["-w","-R","mkdir /native/leaked"])
         .arg(disk.path()).output().unwrap();assert!(result.status.success());
