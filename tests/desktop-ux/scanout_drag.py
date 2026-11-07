@@ -9,12 +9,16 @@ def point_events(x,y,extent):
             for axis,value,size in [('x',x,width),('y',y,height)]]
 
 
+def ready(layout):
+    return layout is not None and layout['focused'] in layout['windows']
+
+
 class Drag:
     def __init__(self,layout,start_ns,duration_ns=6_000_000_000,rate=60,cycle_ns=2_000_000_000):
         if not (isinstance(rate,int) and 0<rate<=1000 and duration_ns>0 and cycle_ns>0):
             raise ValueError('invalid drag cadence')
         self.rate=rate;self.cycle_ns=cycle_ns
-        if layout is None or layout['focused'] not in layout['windows']:
+        if not ready(layout):
             raise ValueError('presented focused window required')
         self.view=layout['focused'];self.bounds=layout['windows'][self.view]
         self.layout_sequence=layout.get('sequence',0)

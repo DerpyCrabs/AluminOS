@@ -1,8 +1,13 @@
 import unittest
-from scanout_drag import Drag,point_events,inspect
+from scanout_drag import ready, Drag,point_events,inspect
 
 class DragTests(unittest.TestCase):
     def layout(self):return dict(focused=9,windows={9:(32,72,1856,1152)},output=(1920,1280))
+    def test_startup_layout_waits_for_a_focused_window(self):
+        self.assertFalse(ready(None))
+        self.assertFalse(ready(dict(focused=0,windows={},output=(1920,1280))))
+        self.assertFalse(ready(dict(focused=9,windows={8:(32,72,1856,1152)},output=(1920,1280))))
+        self.assertTrue(ready(self.layout()))
     def test_uses_actual_geometry_and_releases_at_origin(self):
         d=Drag(self.layout(),100)
         self.assertEqual(d.point,(52,90));self.assertEqual(d.view,9);self.assertEqual(d.begin()[-1]['data']['down'],True)

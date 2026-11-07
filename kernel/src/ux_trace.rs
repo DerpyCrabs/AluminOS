@@ -51,6 +51,18 @@ pub fn revision()->u64 {MODEL_REVISION.load(Ordering::Acquire)}
 pub fn enter_frame(revision:u64)->u64 {FRAME_REVISION.swap(revision,Ordering::Relaxed)}
 pub fn frame_revision()->u64 {FRAME_REVISION.load(Ordering::Relaxed)}
 static WRITER:AtomicBool=AtomicBool::new(false);
+/// Only the renderer's execution intervals are needed for paint CPU time.
+/// Tracing every SMP service switch floods the frame ring during startup.
+pub struct TaskObservation(AtomicU64);
+impl TaskObservation {
+    pub const fn new()->Self { Self(AtomicU64::new(0)) }
+    pub fn select(&self, task:u64)->Result<(),()> {
+        if task==0 {return Err(())}
+        self.0.compare_exchange(0,task,Ordering::Release,Ordering::Relaxed).map(|_|()).map_err(|_|())
+    }
+    pub fn contains(&self, task:u64)->bool {task!=0 && self.0.load(Ordering::Acquire)==task}
+}
+pub static PAINT_TASK:TaskObservation=TaskObservation::new();
 static SCANOUT_STARTED:AtomicBool=AtomicBool::new(false);
 pub fn scanout_started()->bool {SCANOUT_STARTED.load(Ordering::Relaxed)}
 pub fn record(ns:u64,kind:u64,view:u64,operation:u64,detail:u64) {
@@ -88,6 +100,16 @@ mod tests {
         let elapsed=start.elapsed();
         assert_eq!(buffer.sequence.load(Ordering::Relaxed),100_000);
         println!("trace append: {:.1} ns/event (100000 records, no clock read)",elapsed.as_nanos() as f64/100_000.0);
+    }
+    #[test]
+    fn paint_observation_excludes_service_switches_and_cannot_be_reassigned() {
+        let observation=TaskObservation::new();
+        assert!(!observation.contains(0));assert!(!observation.contains(7));
+        assert_eq!(observation.select(0),Err(()));
+        assert_eq!(observation.select(14),Ok(()));
+        for task in [0,7,8,18] {assert!(!observation.contains(task));}
+        assert!(observation.contains(14));assert_eq!(observation.select(7),Err(()));
+        assert!(observation.contains(14));
     }
     #[test]
     fn stable_layout_and_wrap_have_no_stale_committed_records() {

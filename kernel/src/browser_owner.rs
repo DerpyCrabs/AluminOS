@@ -1252,6 +1252,7 @@ pub extern "C" fn aluminos_compositor_v1_enter() {
     let id=owner.wake.current_id().unwrap_or_else(|_|owner.die()).get();
     if owner.wake.is_owner().unwrap_or_else(|_|owner.die())
         || owner.compositor.compare_exchange(0,id,Ordering::AcqRel,Ordering::Acquire).is_err() {owner.die();}
+    crate::ux_trace::PAINT_TASK.select(id).unwrap_or_else(|_|owner.die());
     let _mask=owner.irq_mask();
     owner.compositor_wait.call_once(||owner.wake.for_current().unwrap_or_else(|_|owner.die()));
     drop(_mask);
