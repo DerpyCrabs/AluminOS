@@ -1571,6 +1571,9 @@ fn run() -> Result<()> {
         if selected_case == Some(ImageCase::MesaNvidia) {
             checked(Command::new("cargo").args(["test", "-p", "aluminos-memory", "--test", "frames"]).current_dir(&root))?;
         }
+        if matches!(selected_case,Some(ImageCase::MesaNvidia|ImageCase::BrowserNvidia)) {
+            checked(Command::new("python3").arg("-B").arg(root.join("tests/desktop-ux/test_mesa_runtime.py")))?;
+        }
         checked(Command::new("cargo").args(["test", "-p", "aluminos-scene"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-desktop"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-display"]).current_dir(&root))?;
