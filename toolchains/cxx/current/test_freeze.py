@@ -57,6 +57,19 @@ class ClosureTests(unittest.TestCase):
     def test_authenticated_inputs(self):
         self.assertEqual(m.validate(self.manifest, self.write())['inputs'], self.records)
 
+    def test_profile_entry_requires_storage_archive_without_ram_resources(self):
+        self.write()
+        data = json.loads(self.manifest.read_text())
+        data['entry'] = 'ext4-profile'
+        def validate():
+            self.manifest.write_text(json.dumps(data))
+            return m.validate(self.manifest, m.sha(self.manifest))
+        with self.assertRaisesRegex(ValueError, 'storage entry'): validate()
+        data['inputs'][0]['name'] = 'libAluminOSCurrentStorageProbe.a'
+        self.assertEqual(validate()['entry'], 'ext4-profile')
+        data['resources'] = {}
+        with self.assertRaisesRegex(ValueError, 'storage entry'): validate()
+
     def test_replacement_prunes_retired_inputs_and_preserves_unchanged_files(self):
         output = self.root/'frozen'
         m.freeze(self.manifest, self.write(), output)

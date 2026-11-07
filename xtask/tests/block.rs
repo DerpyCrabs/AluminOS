@@ -480,3 +480,38 @@ fn program_measurements_require_retirement_and_enforce_resource_bounds(){
         assert!(block::program_metrics(&bad).is_err(),"accepted {bad}");
     }
 }
+
+#[test]
+fn upstream_profile_oracle_requires_contents_isolation_and_reclamation(){
+    let directory=directory();let mut disk=TestDisk::create_ext4_program(&directory).unwrap();
+    assert!(disk.prepare_profile_step(1).is_err());disk.prepare_profile_step(0).unwrap();
+    assert!(disk.prepare_sqlite_step(0).is_err());assert!(disk.verify().is_err());
+    let output=std::process::Command::new("python3").args(["-c",r#"
+import sqlite3,sys
+from pathlib import Path
+for name in ('profile-a','profile-b'):
+ with sqlite3.connect(Path(sys.argv[1])/(name+'.db')) as db:
+  db.executescript('CREATE TABLE WebStorage(storage_endpoint,storage_key,bottle_key,bottle_value); CREATE TABLE Cookies(name,value,domain,path,secure,http_only,persistent); CREATE TABLE HSTSPolicies(domain,include_sub_domains);')
+  if name=='profile-a':
+   db.execute("INSERT INTO WebStorage VALUES(2,'https://a.example','key','persistent-value')")
+   db.execute("INSERT INTO Cookies VALUES('token','owned','a.example','/',1,1,1)")
+   db.execute("INSERT INTO HSTSPolicies VALUES('a.example',1)")
+"#]).arg(&directory).output().unwrap();assert!(output.status.success(),"{output:?}");
+    let disk_path=disk.path().to_owned();
+    let debug=|command:String|{
+        let output=std::process::Command::new("debugfs").args(["-w","-R"]).arg(command).arg(&disk_path).output().unwrap();assert!(output.status.success(),"{output:?}");
+    };
+    for name in ["profile-a","profile-b"]{
+        debug(format!("mkdir /native/{name}"));
+        for (field,value) in [("uid","1000"),("gid","1000"),("mode","040700")]{debug(format!("set_inode_field /native/{name} {field} {value}"));}
+        debug(format!("write {} /native/{name}/Storage.db",directory.join(format!("{name}.db")).display()));
+    }
+    disk.verify().unwrap();disk.retain_profile_step().unwrap();
+    debug("set_inode_field /native/profile-a mode 040755".into());assert!(disk.verify().is_err());
+    debug("set_inode_field /native/profile-a mode 040700".into());
+    debug("rm /native/profile-b/Storage.db".into());
+    debug(format!("write {} /native/profile-b/Storage.db",directory.join("profile-a.db").display()));
+    assert!(disk.verify().is_err(),"sharing a valid DB does not prove profile isolation");
+    for name in ["profile-a","profile-b"]{debug(format!("rm /native/{name}/Storage.db"));debug(format!("rmdir /native/{name}"));}
+    disk.prepare_profile_step(1).unwrap();disk.verify().unwrap();assert!(disk.prepare_profile_step(2).is_err());
+}

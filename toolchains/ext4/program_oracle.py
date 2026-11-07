@@ -75,20 +75,41 @@ def prepare_git_command(image,step):
     fsck(image)
 
 
-def verify(before, after, git=False, step=None, sqlite_step=None):
+def verify(before, after, git=False, step=None, sqlite_step=None, profile_step=None):
     fsck(after)
     for name in ['/extent-probe', '/lost+found/nested', '/orphan-a', '/orphan-b']:
         if debugfs(before, 'cat '+name) != debugfs(after, 'cat '+name):
             raise ValueError('C workload modified unrelated file '+name)
-    for name in ['/', '/lost+found', *([] if git or sqlite_step in (0,1) else ['/native'])]:
+    for name in ['/', '/lost+found', *([] if git or sqlite_step in (0,1) or profile_step==0 else ['/native'])]:
         if debugfs(before, 'ls -p '+name) != debugfs(after, 'ls -p '+name):
             raise ValueError('C workload left namespace changes at '+name)
     with before.open('rb') as a, after.open('rb') as b:
         a.seek(1024); b.seek(1024); old, new = a.read(1024), b.read(1024)
-    if not git and sqlite_step not in (0,1) and old[12:20] != new[12:20]:
+    if not git and sqlite_step not in (0,1) and profile_step!=0 and old[12:20] != new[12:20]:
         raise ValueError('C workload leaked blocks or inodes')
     if struct.unpack_from('<I', new, 96)[0] & 4 or struct.unpack_from('<I', new, 232)[0]:
         raise ValueError('C workload left recovery or orphan state')
+    if profile_step==0:
+        entries=[line.split('/') for line in debugfs(after,'ls -p /native').decode().splitlines() if line.startswith('/')]
+        if {row[5] for row in entries}!={'.','..','profile-a','profile-b'}:raise ValueError('unexpected profile namespace')
+        for row in entries:
+            if row[5] in ('profile-a','profile-b') and (int(row[2],8)&0o177777!=0o40700 or row[3:5]!=['1000','1000']):
+                raise ValueError('profile directory privacy mismatch')
+        directory=Path(tempfile.mkdtemp(prefix='profile-oracle-',dir=after.parent))
+        for name in ('profile-a','profile-b'):
+            contents={line.split('/')[5] for line in debugfs(after,'ls -p /native/'+name).decode().splitlines() if line.startswith('/')}
+            if contents!={'.','..','Storage.db'}:raise ValueError('unexpected profile database files')
+            extracted=directory/(name+'.db');extracted.write_bytes(debugfs(after,'cat /native/'+name+'/Storage.db'))
+            with sqlite3.connect(extracted.as_uri()+'?mode=ro',uri=True) as db:
+                if db.execute('PRAGMA integrity_check').fetchall()!=[('ok',)]:raise ValueError('profile database integrity')
+                expected=name=='profile-a'
+                if db.execute('SELECT storage_endpoint,storage_key,bottle_key,bottle_value FROM WebStorage').fetchall()!=([(2,'https://a.example','key','persistent-value')] if expected else []):
+                    raise ValueError('profile localStorage contents/isolation')
+                if db.execute('SELECT name,value,domain,path,secure,http_only,persistent FROM Cookies').fetchall()!=([('token','owned','a.example','/',1,1,1)] if expected else []):
+                    raise ValueError('profile cookie contents/isolation')
+                if db.execute('SELECT domain,include_sub_domains FROM HSTSPolicies').fetchall()!=([('a.example',1)] if expected else []):
+                    raise ValueError('profile HSTS contents/isolation')
+        print('Upstream profile schemas, stored contents and profile separation independently verified')
     if sqlite_step in (0,1):
         entries={line.split('/')[5] for line in debugfs(after,'ls -p /native').decode().splitlines() if line.startswith('/')}
         if entries!={'.','..','profile.db', *(['profile.db-journal'] if sqlite_step==1 else [])}:raise ValueError('unexpected SQLite persistent namespace')
@@ -154,7 +175,7 @@ def verify(before, after, git=False, step=None, sqlite_step=None):
             if debugfs(after,'cat /native/checkout/tracked.bin')!=git_payload():raise ValueError('checkout content mismatch')
             print('Native Git index, tree and checked-out file independently verified')
         print('Independent host Git fsck and bare repository metadata verified')
-    elif sqlite_step not in (0,1):
+    elif sqlite_step not in (0,1) and profile_step!=0:
         print('C workload namespace and allocation counts verified')
     print('Unrelated content and clean mount verified')
 
@@ -162,4 +183,4 @@ def verify(before, after, git=False, step=None, sqlite_step=None):
 if __name__ == '__main__':
     if sys.argv[1] == '--prepare': prepare(Path(sys.argv[2]))
     elif sys.argv[1] == '--git-command': prepare_git_command(Path(sys.argv[2]),int(sys.argv[3]))
-    else: verify(Path(sys.argv[1]), Path(sys.argv[2]), git=sys.argv[3:4]==['--git'],step=int(sys.argv[4]) if sys.argv[3:4]==['--git'] and len(sys.argv)>4 else None,sqlite_step=int(sys.argv[4]) if sys.argv[3:4]==['--sqlite'] else None)
+    else: verify(Path(sys.argv[1]), Path(sys.argv[2]), git=sys.argv[3:4]==['--git'],step=int(sys.argv[4]) if sys.argv[3:4]==['--git'] and len(sys.argv)>4 else None,sqlite_step=int(sys.argv[4]) if sys.argv[3:4]==['--sqlite'] else None,profile_step=int(sys.argv[4]) if sys.argv[3:4]==['--profile'] else None)

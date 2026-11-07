@@ -19,6 +19,9 @@ distribution is not cleared by this private-use qualification.
   writers return BUSY, a spilled uncommitted transaction recovers in a fresh VM.
   Linux SQLite independently recovers a copy; e2fsck and content oracles check
   the disposable ext4 volume after every stage.
+- Upstream Ladybird cookies/localStorage/HSTS persist across two fresh guests,
+  using its real SQLite stores. Profile/origin isolation, private directories,
+  independent database contents and final allocation reclamation are checked.
 
 The supported image contract is enforced by mount/operation admission. The
 qualified images use 4 KiB blocks, 256-byte inodes, extents, metadata checksums
@@ -28,8 +31,9 @@ replays a dirty journal.
 
 ## Important limits
 
-- Browser cookies/localStorage/HSTS are **not yet wired to the persistent
-  volume**. The existing browser resource filesystem remains RAM-backed.
+- The ordinary browser deployment is **not yet wired to the persistent volume**.
+  Its storage factory is qualified separately; the browser resource filesystem
+  remains RAM-backed. The profile test does not exercise a page or browser UI.
 - Native paths currently require UTF-8. Full Git workflows involving child
   processes are not qualified. Shared file mmap and blocking record locks are
   unsupported. Private mmap does not write changes back to disk.
@@ -51,6 +55,8 @@ replays a dirty journal.
 Run executable checks remotely; the desktop only edits, syncs and commits.
 
 ```sh
+scripts/remote.sh engine-build --runner spark-2 --target x86_64 --case profile-ext4
+ALUMINOS_CURRENT_ENGINE=/absolute/printed/manifest.json@sha256 scripts/remote.sh run --runner spark-2 --target x86_64 --case profile-ext4 --timeout 30
 scripts/remote.sh ext4-check --runner spark-3 --target aarch64
 scripts/remote.sh host-test --runner spark-3 --target aarch64 --case ext4-read
 scripts/remote.sh host-test --target x86_64 --case block
@@ -61,9 +67,15 @@ ALUMINOS_CURRENT_ENGINE=/absolute/manifest.json@sha256 scripts/remote.sh run --r
 
 Known completed reports under ignored `target/remote-evidence/`:
 
-- `spark-3/run.6WFuYcMH`: 180 recovery/operation tests plus donor/interoperability
+- `spark-3/run.L17QAgSY`: 180 recovery/operation tests plus donor/interoperability
   and host C reference checks. Checksummed root-parent redirection and non-root
   self-parent entries are rejected before writes; valid parent walks still pass.
+  Existing mkdir targets under non-writable parents return EEXIST without writes;
+  missing targets still require parent write/search permission.
+- `spark-2/run.iAZSqN8A`: two native upstream-storage guests, both outcomes
+  verified; Linux SQLite content/isolation oracle, e2fsck and reclamation passed.
+  `spark-3/run.bLFceDLB` and `mind/run.yLaWBJOd` qualify the oracle, launch and
+  authenticated package admission.
 - `spark-3/run.xqE2kbjZ`: native ARM namespace/capability/lock qualification.
 - `spark-2/run.z6hmpMex`: three SQLite guests, including native hot-journal
   recovery and final allocation reclamation; all three outcomes verified.

@@ -18,6 +18,7 @@ pub struct TestDisk {
     git_program:bool,
     git_step:Option<u8>,
     sqlite_step:Option<u8>,
+    profile_step:Option<u8>,
     replay: Option<usize>,
     finalization: Option<(usize,Vec<u8>,Vec<u8>)>,
     finish: bool,
@@ -61,7 +62,7 @@ impl TestDisk {
         file.sync_all().map_err(|e|e.to_string())?;
         let mut initial=Vec::new();file.read_to_end(&mut initial).map_err(|e|e.to_string())?;
         let m=file.metadata().map_err(|e|e.to_string())?;
-        Ok(Self{path,file,initial,readonly:true,namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino()})
+        Ok(Self{path,file,initial,readonly:true,namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,profile_step:None,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino()})
     }
 
     pub fn create_ext4_program(directory:&Path)->Result<Self,String>{Self::create_ext4_program_kind(directory,false)}
@@ -77,8 +78,17 @@ impl TestDisk {
         disk.file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;disk.initial.clear();disk.file.read_to_end(&mut disk.initial).map_err(|e|e.to_string())?;
         fs::write(disk.path.with_file_name("program-before.raw"),&disk.initial).map_err(|e|e.to_string())?;Ok(disk)
     }
+    pub fn profile_phase(&self)->Option<u8>{self.profile_step}
+    pub fn prepare_profile_step(&mut self,step:u8)->Result<(),String>{
+        if !self.program||self.git_program||self.sqlite_step.is_some()||step>1||self.profile_step.map_or(step!=0,|old|step!=old+1){return Err("invalid profile stage transition".into())}
+        self.verify_identity()?;self.profile_step=Some(step);Ok(())
+    }
+    pub fn retain_profile_step(&self)->Result<(),String>{
+        self.verify_identity()?;let step=self.profile_step.ok_or("missing profile step")?;
+        fs::copy(&self.path,self.path.with_file_name(format!("profile-step-{step}.raw"))).map_err(|e|e.to_string())?;Ok(())
+    }
     pub fn prepare_sqlite_step(&mut self,step:u8)->Result<(),String>{
-        if !self.program || self.git_program || step>2 || self.sqlite_step.map_or(step!=0,|old|step!=old+1){return Err("invalid SQLite stage transition".into())}
+        if !self.program || self.git_program || self.profile_step.is_some() || step>2 || self.sqlite_step.map_or(step!=0,|old|step!=old+1){return Err("invalid SQLite stage transition".into())}
         self.verify_identity()?;self.sqlite_step=Some(step);Ok(())
     }
     pub fn retain_sqlite_step(&self)->Result<(),String>{
@@ -159,7 +169,7 @@ impl TestDisk {
             file,
             initial,
             readonly,
-            namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,
+            namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,profile_step:None,
             replay: None,
             finalization:None,finish:false,overwrite:Vec::new(),
             device: m.dev(),
@@ -184,10 +194,11 @@ impl TestDisk {
         self.verify_identity()?;
         if self.program{
             let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/program_oracle.py");
-            let output=Command::new("python3").arg(script).arg(self.path.with_file_name("program-before.raw")).arg(&self.path).args(if self.git_program{vec!["--git".to_owned()]}else{vec![]}).args(self.git_step.map(|n|n.to_string())).args(self.sqlite_step.map(|n|vec!["--sqlite".to_owned(),n.to_string()]).unwrap_or_default()).output().map_err(|e|e.to_string())?;
-            fs::write(self.path.with_file_name(self.git_step.map_or_else(||self.sqlite_step.map_or_else(||"program-oracle.log".to_owned(),|n|format!("sqlite-step-{n}-oracle.log")),|n|format!("git-step-{n}-oracle.log"))),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
+            let output=Command::new("python3").arg(script).arg(self.path.with_file_name("program-before.raw")).arg(&self.path).args(if self.git_program{vec!["--git".to_owned()]}else{vec![]}).args(self.git_step.map(|n|n.to_string())).args(self.sqlite_step.map(|n|vec!["--sqlite".to_owned(),n.to_string()]).unwrap_or_default()).args(self.profile_step.map(|n|vec!["--profile".to_owned(),n.to_string()]).unwrap_or_default()).output().map_err(|e|e.to_string())?;
+            let oracle_name=self.profile_step.map(|n|format!("profile-step-{n}-oracle.log"));
+            fs::write(self.path.with_file_name(oracle_name.unwrap_or_else(||self.git_step.map_or_else(||self.sqlite_step.map_or_else(||"program-oracle.log".to_owned(),|n|format!("sqlite-step-{n}-oracle.log")),|n|format!("git-step-{n}-oracle.log")))),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
             if !output.status.success(){return Err("C program filesystem oracle failed".into())}
-            return Ok(if self.git_program { "Git repository/namespace/unrelated content verified; e2fsck clean\n" } else if matches!(self.sqlite_step,Some(0|1)) { "SQLite committed rows and namespace independently verified (hot journal recovered on oracle copy when present); e2fsck clean\n" } else { "C program namespace/content/allocation counts verified; e2fsck clean\n" }.into())
+            return Ok(if self.git_program { "Git repository/namespace/unrelated content verified; e2fsck clean\n" } else if self.profile_step==Some(0) { "Upstream profile databases and isolation independently verified; e2fsck clean\n" } else if matches!(self.sqlite_step,Some(0|1)) { "SQLite committed rows and namespace independently verified (hot journal recovered on oracle copy when present); e2fsck clean\n" } else { "C program namespace/content/allocation counts verified; e2fsck clean\n" }.into())
         }
         if self.namespace{
             let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/namespace_oracle.py");

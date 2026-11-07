@@ -770,7 +770,11 @@ static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 he
 #endif
     auto status = post_views([shared = root->shared,id,width,height,displayed,url = move(url),html = move(html),capture = move(capture),bindings = move(bindings),descriptor](auto& views) mutable {
         RefPtr<NativeStorageProfile> storage;
-        if (descriptor.has_value()) storage = views.storage_profile(descriptor->identity);
+        if (descriptor.has_value()) {
+            auto selected = views.storage_profile(descriptor->identity);
+            if (selected.is_error()) { shared->stopping.store(true); return; }
+            storage = selected.release_value();
+        }
         auto created = views.create(id,{width,height},displayed,move(storage));
         if (created.is_error()) { shared->stopping.store(true); return; }
         auto* view = created.value();

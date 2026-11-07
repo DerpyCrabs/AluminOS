@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Incrementally rebuild the configured current engine through remote.sh.
 
-Preserve the existing CPU/GPU configuration and build tree. This does not package,
-deploy or start a VM; a new authenticated package is required after rebuilding.
+Preserve the existing CPU/GPU configuration and build tree. Storage qualification
+also produces an authenticated package; neither mode deploys or starts a VM.
 """
+import argparse
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import sys
 import time
 
 
-def command(root):
+def command(root, storage=False):
     work = root/'target/ladybird-upgrade'
     build = work/'build-web'
     values = {}
@@ -35,7 +36,7 @@ def command(root):
     argv = [sys.executable, str(root/'toolchains/cxx/current/build-engine.py'),
             '--sources', str(work/'prepared-current'), '--sdk', str(work/'current-sdk'),
             '--work', str(build), '--rust-work', str(work/'rust-recipe'),
-            '--target', 'AluminOSCurrentBrowserEntry', '--jobs', '4']
+            '--target', 'AluminOSCurrentStorageProbe' if storage else 'AluminOSCurrentBrowserEntry', '--jobs', '4']
     for key, flag in [('GRAPHICS', 'graphics'), ('WEB', 'web'), ('PAGE', 'page'),
                       ('GPU_PAGE', 'gpu-page'), ('BROWSER', 'browser'), ('DESKTOP', 'desktop')]:
         value = values.get('ALUMINOS_CURRENT_'+key)
@@ -52,7 +53,10 @@ def command(root):
 
 def main():
     root = Path(__file__).resolve().parents[3]
-    argv = command(root)  # Fail before modifying a source/build tree.
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--storage', action='store_true')
+    args = parser.parse_args()
+    argv = command(root, args.storage)  # Fail before modifying a source/build tree.
     invocation = root/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}'
     invocation.mkdir(parents=True, exist_ok=False)
     print('Invocation: '+str(invocation), flush=True)
@@ -61,6 +65,21 @@ def main():
         from prepare import prepare
         prepare(root/'target/ladybird-upgrade/prepared-current')
         subprocess.run(argv, check=True)
+        if args.storage:
+            package = invocation/'build/storage-package'
+            package.parent.mkdir(parents=True, exist_ok=True)
+            packaging = [sys.executable, str(root/'toolchains/cxx/current/package-engine.py'),
+                         '--build', str(root/'target/ladybird-upgrade/build-web'),
+                         '--sdk', str(root/'target/ladybird-upgrade/current-sdk'),
+                         '--entry', str(root.parent/'AluminOS-cxx-entry'),
+                         '--bridge', str(root.parent/'AluminOS-libc-runtime-0058/evidence/allocator-bridge.o'),
+                         '--output', str(package), '--probe', 'storage']
+            receipt['packaging'] = packaging
+            result = subprocess.run(packaging, capture_output=True)
+            (invocation/'engine-package.log').write_bytes(result.stdout+result.stderr)
+            result.check_returncode()
+            print(result.stdout.decode(), end='', flush=True)
+            receipt['scope'] = 'storage probe compilation and authenticated package; no guest acceptance'
         receipt['passed'] = True
     finally:
         (invocation/'engine-build.json').write_text(json.dumps(receipt, indent=2)+'\n')

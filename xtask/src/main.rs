@@ -45,7 +45,7 @@ fn native_float_target(arch:Arch,case:ImageCase,negative:bool)->Result<bool> {
     if negative && (arch != Arch::X86_64 || case != ImageCase::Cxx) {
         return Err("softfloat negative control requires the explicit x86 Cxx smoke".into());
     }
-    Ok(!negative && arch == Arch::X86_64 && (matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) || case.is_browser()))
+    Ok(!negative && arch == Arch::X86_64 && (matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) || case.is_browser()))
 }
 fn audio_platform_build_env(cmd:&mut Command,invocation:&Path,negative:bool) {
     cmd.env_remove("ALUMINOS_AUDIO_PLATFORM_OBJECT");
@@ -161,7 +161,7 @@ fn browser_fixture(arch: Arch, case: ImageCase, value: Option<&str>) -> Result<b
 }
 
 fn current_engine_profile(action: &str, target: &str, case: Option<ImageCase>) -> bool {
-    target == "x86_64" && (matches!(case, Some(ImageCase::Cxx | ImageCase::CxxExt4 | ImageCase::GitExt4 | ImageCase::MesaNvidia | ImageCase::Browser | ImageCase::BrowserGoogle))
+    target == "x86_64" && (matches!(case, Some(ImageCase::Cxx | ImageCase::ProfileExt4 | ImageCase::CxxExt4 | ImageCase::GitExt4 | ImageCase::MesaNvidia | ImageCase::Browser | ImageCase::BrowserGoogle))
         || (case == Some(ImageCase::BrowserNvidia) && action == "build"))
         && matches!(action, "build" | "run" | "test")
 }
@@ -328,7 +328,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     if case==ImageCase::MesaNvidia && env::var("ALUMINOS_SKIA_BUILD").as_deref()==Ok("1") {
         cmd.args(["--features","test-skia-nvidia"]);
     }
-    if matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) {
+    if matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) {
         if env::var("ALUMINOS_MESA_BUILD").as_deref() == Ok("1") {
             cmd.args(["--features", "test-mesa"])
                 .env("ALUMINOS_MESA_WORK", root.join("target/mesa"));
@@ -371,7 +371,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     if case == ImageCase::MesaNvidia || (case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1")) {
         checked(Command::new("python3").arg(root.join("toolchains/mesa/check_dispatch.py")).arg(&kernel))?;
     }
-    if matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) {
+    if matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) {
         let retained = invocation.join("cxx-kernel.elf");
         fs::copy(&kernel, &retained)?;
         let mut permissions = fs::metadata(&retained)?.permissions();
@@ -553,6 +553,16 @@ fn current_browser_preflight(root: &Path, case: ImageCase) -> Result<()> {
 // Git commands run in fresh guests against one exclusively created disposable
 // volume. A failed stage stops the sequence and retains that disk as evidence.
 fn boot(root:&Path,invocation:&Path,inputs:&Path,arch:Arch,fat:&Path,case:ImageCase,timeout:Duration)->Result<()> {
+    if case==ImageCase::ProfileExt4{
+        xtask::block::authenticate_sources_for_arch(root,arch)?;
+        let mut disk=xtask::block::TestDisk::create_ext4_program(fat.parent().ok_or("profile disk directory")?)?;
+        for step in 0..2{
+            disk.prepare_profile_step(step)?;
+            boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk))?;
+            disk.retain_profile_step()?;
+        }
+        return Ok(())
+    }
     if case==ImageCase::CxxExt4{
         xtask::block::authenticate_sources_for_arch(root,arch)?;
         let mut disk=xtask::block::TestDisk::create_ext4_program(fat.parent().ok_or("SQLite disk directory")?)?;
@@ -648,7 +658,7 @@ fn boot_once(
     }
     let mut fresh_disk=if case.is_block() && supplied_disk.is_none(){
         xtask::block::authenticate_sources_for_arch(root,arch)?;
-        Some(if matches!(case,ImageCase::CxxExt4|ImageCase::GitExt4) {xtask::block::TestDisk::create_ext4_program_kind(fat.parent().ok_or("ext4 program disk parent")?,case==ImageCase::GitExt4)?} else if case==ImageCase::Ext4Namespace {xtask::block::TestDisk::create_ext4_namespace(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Replay {xtask::block::TestDisk::create_ext4_recovery(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Read {xtask::block::TestDisk::create_ext4(fat.parent().ok_or("ext4 disk parent")?)?} else {xtask::block::TestDisk::create(fat.parent().ok_or("block disk parent")?,case.block_read_only())?})
+        Some(if matches!(case,ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4) {xtask::block::TestDisk::create_ext4_program_kind(fat.parent().ok_or("ext4 program disk parent")?,case==ImageCase::GitExt4)?} else if case==ImageCase::Ext4Namespace {xtask::block::TestDisk::create_ext4_namespace(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Replay {xtask::block::TestDisk::create_ext4_recovery(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Read {xtask::block::TestDisk::create_ext4(fat.parent().ok_or("ext4 disk parent")?)?} else {xtask::block::TestDisk::create(fat.parent().ok_or("block disk parent")?,case.block_read_only())?})
     }else{None};
     let mut block_disk=supplied_disk.or(fresh_disk.as_mut());
     if let Some(disk)=&block_disk {
@@ -955,7 +965,7 @@ fn boot_once(
         }
     }
     drop(https_fixture);
-    if matches!(case,ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) {
+    if matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia) {
         let mut parser = Command::new("python3");
         parser.arg(root.join("scripts/test-cxx.py")).arg(logs.join("serial.log"));
         if env::var("ALUMINOS_MESA_BUILD").as_deref() == Ok("1") { parser.arg("--mesa"); }
@@ -1023,7 +1033,12 @@ fn boot_once(
             .arg(fat.parent().unwrap().join("audio.wav")))?;
     }
     if case.is_block() && verdict.is_ok(){
-        if matches!(case,ImageCase::CxxExt4|ImageCase::GitExt4) {
+        if matches!(case,ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4) {
+            if case==ImageCase::ProfileExt4{
+                let phase=match block_disk.as_ref().and_then(|disk|disk.profile_phase()){Some(0)=>"persisted",Some(1)=>"reopened",_=>return Err("missing profile phase".into())};
+                let expected=format!("current-storage: cookies=verified local-storage=verified hsts=verified profile-isolation=verified origin-isolation=verified phase={phase}");
+                if serial.lines().filter(|line|*line==expected).count()!=1{return Err("missing native storage profile verification".into())}
+            }
             let metrics=xtask::block::program_metrics(&serial)?;
             fs::write(logs.join("ext4-workload.json"),serde_json::to_vec_pretty(&metrics)?)?;
         } else if case==ImageCase::Ext4Namespace {xtask::block::classify_ext4_namespace(&serial)?;} else if case==ImageCase::Ext4Replay {xtask::block::classify_ext4_replay(&serial)?;} else if case==ImageCase::Ext4Read {xtask::block::classify_ext4(&serial)?;} else if let Some(fault)=case.block_fault(){xtask::block::classify_fault(&serial,fault)?;}else{xtask::block::classify(&serial,case.block_read_only())?;}
@@ -1413,7 +1428,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::CxxExt4,ImageCase::GitExt4,ImageCase::MesaNvidia,ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Ext4Namespace,ImageCase::Ext4Replay,ImageCase::Ext4Read,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::ProfileExt4,ImageCase::CxxExt4,ImageCase::GitExt4,ImageCase::MesaNvidia,ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Ext4Namespace,ImageCase::Ext4Replay,ImageCase::Ext4Read,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -1494,9 +1509,9 @@ fn run() -> Result<()> {
         "all" => vec![Arch::Aarch64, Arch::X86_64],
         _ => return Err("invalid target".into()),
     };
-    if matches!(selected_case,Some(ImageCase::CxxExt4|ImageCase::GitExt4))&&action!="host-test"&&current_engine.is_none(){return Err("cxx-ext4 requires an authenticated native program manifest".into());}
-    if matches!(selected_case,Some(ImageCase::CxxExt4|ImageCase::GitExt4))&&env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1"){return Err("ext4 C workload cannot be replaced by Mesa qualification".into());}
-    if matches!(selected_case,Some(ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia)) && target != "x86_64" {
+    if matches!(selected_case,Some(ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4))&&action!="host-test"&&current_engine.is_none(){return Err("cxx-ext4 requires an authenticated native program manifest".into());}
+    if matches!(selected_case,Some(ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4))&&env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1"){return Err("ext4 C workload cannot be replaced by Mesa qualification".into());}
+    if matches!(selected_case,Some(ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia)) && target != "x86_64" {
         return Err("cxx requires explicit --target x86_64".into());
     }
     if selected_case.is_some_and(ImageCase::is_browser) && target == "all" {
@@ -1634,7 +1649,7 @@ fn run() -> Result<()> {
         permissions.set_readonly(true);
         fs::set_permissions(&frozen, permissions)?;
     }
-    if arches.contains(&Arch::X86_64) && (matches!(selected_case,Some(ImageCase::Cxx|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia)) || (selected_case.is_none() && action == "test")) {
+    if arches.contains(&Arch::X86_64) && (matches!(selected_case,Some(ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia)) || (selected_case.is_none() && action == "test")) {
         if let Some(selection) = &current_engine {
             let (manifest, digest) = selection.rsplit_once('@').ok_or("current engine requires manifest@sha256")?;
             if !Path::new(manifest).is_absolute() {return Err("current engine manifest must be absolute".into());}

@@ -34,6 +34,8 @@ class Rebuild(unittest.TestCase):
     def test_preserves_gpu_and_cpu_modes_in_same_build_directory(self):
         self.write()
         gpu = module.command(self.root)
+        storage = module.command(self.root, storage=True)
+        self.assertEqual(storage[storage.index('--target')+1], 'AluminOSCurrentStorageProbe')
         self.assertIn('--desktop', gpu)
         self.assertIn('--gpu-page', gpu)
         self.assertIn('--skia-build', gpu)

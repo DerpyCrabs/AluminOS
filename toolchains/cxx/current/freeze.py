@@ -29,8 +29,10 @@ def validate(manifest, expected):
         expected_names = ['libAluminOSFilesystemProgram.a', *(['libAluminOSGit.a', 'libz.a'] if entry == 'ext4-git' else ['libsqlite3.a']), 'libc++.a', 'libc++abi.a', 'libc.a', 'allocator-bridge.o']
         if entry not in ('ext4', 'ext4-git') or 'resources' in data or names != expected_names:
             raise ValueError('invalid native filesystem program closure')
-    elif entry not in ('browser', 'probe'):
+    elif entry not in ('browser', 'probe', 'ext4-profile'):
         raise ValueError('unsupported current engine entry')
+    if entry == 'ext4-profile' and ('resources' in data or 'libAluminOSCurrentStorageProbe.a' not in names):
+        raise ValueError('storage entry requires its archive and no RAM resources')
     if entry == 'browser' and ('resources' not in data or 'libAluminOSCurrentBrowserEntry.a' not in names):
         raise ValueError('browser entry requires its archive and resources')
     if entry == 'browser':

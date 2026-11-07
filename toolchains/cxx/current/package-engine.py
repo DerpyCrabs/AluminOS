@@ -32,7 +32,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('build', 'sdk', 'entry', 'bridge', 'output'):
         p.add_argument('--'+name, type=Path, required=True)
-    p.add_argument("--probe", choices=("full", "services", "loop", "video", "browser"), default="full")
+    p.add_argument("--probe", choices=("full", "services", "loop", "video", "storage", "browser"), default="full")
     p.add_argument('--resources', type=Path, help='Prepared current-source directory; package its authenticated resources')
     a = p.parse_args()
     if a.probe == 'browser' and not a.resources:
@@ -94,7 +94,7 @@ def main():
             HERE/'services/AllocatorPools.h', derived_allocator, derived_sysdeps,
             allocator_source, ROOT/'personality/libc/sysdeps/aluminos/sysdeps.cpp')
     }, indent=2)+'\n')
-    probe_archive = {'full': 'libAluminOSCurrentJSProbe.a', 'services': 'libAluminOSCurrentServiceProbe.a', 'loop': 'libAluminOSCurrentLoopProbe.a', 'video': 'libAluminOSCurrentVideoProbe.a', 'browser':'libAluminOSCurrentBrowserEntry.a'}[a.probe]
+    probe_archive = {'full': 'libAluminOSCurrentJSProbe.a', 'services': 'libAluminOSCurrentServiceProbe.a', 'loop': 'libAluminOSCurrentLoopProbe.a', 'video': 'libAluminOSCurrentVideoProbe.a', 'storage':'libAluminOSCurrentStorageProbe.a', 'browser':'libAluminOSCurrentBrowserEntry.a'}[a.probe]
     archives = [build/probe_archive, build/'libAluminOSNativeEventLoop.a', build/'AK/liblagom-ak.a']
     skia = [line.split('=', 1)[1] for line in (build/'CMakeCache.txt').read_text().splitlines()
             if line.startswith('ALUMINOS_CURRENT_SKIA_BUILD:')]
@@ -125,7 +125,7 @@ def main():
             ('libxml2.a','libsqlite3.a','libssl.a','libavcodec.a','libavutil.a','libswresample.a')]
     archives += [libc, old['allocator-bridge.o']]
     data={'schema':1,'kind':'aluminos-current-js-x86_64','inputs':[dict(name=p.name,source=str(p),sha256=sha(p)) for p in archives], 'allocator_proof':str(proof)}
-    data['entry'] = 'browser' if a.probe == 'browser' else 'probe'
+    data['entry'] = 'ext4-profile' if a.probe == 'storage' else 'browser' if a.probe == 'browser' else 'probe'
     if a.probe == 'browser':
         data['presentation'] = 'gpu' if desktop else 'cpu'
     if a.resources:

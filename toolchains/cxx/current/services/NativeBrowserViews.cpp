@@ -1,12 +1,27 @@
 // SPDX-License-Identifier: MIT
 #include "NativeBrowserViews.h"
+#include <stdlib.h>
 #include <LibWebView/CanonicalTraversable.h>
 namespace AluminOS {
+NativeBrowserViews::NativeBrowserViews()
+{
+    if (auto* root = getenv("ALUMINOS_PROFILE_ROOT")) m_profile_root = ByteString(root);
+}
+ErrorOr<ByteString> NativeBrowserViews::persistent_directory(StringView suffix) const
+{
+    if (!m_profile_root.has_value() || !m_profile_root->starts_with('/')) return Error::from_errno(EINVAL);
+    return ByteString::formatted("{}/{}", *m_profile_root, suffix);
+}
 NativeBrowserViews::~NativeBrowserViews() { clear(); }
-NonnullRefPtr<NativeStorageProfile> NativeBrowserViews::storage_profile(u64 identity)
+ErrorOr<NonnullRefPtr<NativeStorageProfile>> NativeBrowserViews::storage_profile(u64 identity)
 {
     VERIFY(m_owner.is_current_thread() && identity);
-    return m_profiles.ensure(identity, [] { return NativeStorageProfile::create(); });
+    if (auto found = m_profiles.find(identity); found != m_profiles.end()) return found->value;
+    auto profile = m_profile_root.has_value()
+        ? TRY(NativeStorageProfile::create_persistent(TRY(persistent_directory(ByteString::formatted("applications/{}", identity)))))
+        : NativeStorageProfile::create_transient();
+    m_profiles.set(identity, profile);
+    return profile;
 }
 ErrorOr<NativeBrowserView*> NativeBrowserViews::create(u64 id, Web::DevicePixelSize size, bool displayed, RefPtr<NativeStorageProfile> storage)
 {
@@ -14,6 +29,12 @@ ErrorOr<NativeBrowserView*> NativeBrowserViews::create(u64 id, Web::DevicePixelS
     if (!id || id <= m_last_id || size.is_empty()) return Error::from_errno(EINVAL);
     // Consume the identity before construction can start any component work.
     m_last_id = id;
+    if (!storage && m_profile_root.has_value()) {
+        // The ordinary browser and an application with identity 1 are distinct
+        // persistent namespaces, just as their transient sessions were.
+        if (!m_default_profile) m_default_profile = TRY(NativeStorageProfile::create_persistent(TRY(persistent_directory("browser"sv))));
+        storage = m_default_profile;
+    }
     auto view = make<NativeBrowserView>(id,size,displayed);
     if (storage) TRY(view->page().set_native_storage_profile(storage.release_nonnull()));
     auto& result = *view;
