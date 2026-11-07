@@ -1626,6 +1626,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").arg(root.join("toolchains/cxx/current/test_resources.py")))?;
         checked(Command::new("python3").arg(root.join("tests/native-contract/check.py")))
     } else if action == "host-test" && selected_case == Some(ImageCase::Block) {
+        checked(Command::new("python3").args(["-B", "-m", "unittest", "discover", "-s", "toolchains/boot"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-block", "-p", "aluminos-virtio", "--tests"]).current_dir(&root))
     } else if action == "test" || action == "host-test" {
         host_checks(&root)
