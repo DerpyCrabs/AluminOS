@@ -1,0 +1,58 @@
+--- a/meson.build
++++ b/meson.build
+@@ -358,7 +358,10 @@
+     import('fs').copyfile('Windows/SDL3/lib64/SDL3.dll')
+ endif
+ 
+-if build_machine.system() == 'darwin'
++if host_machine.system() == 'aluminos'
++    # The native image supplies Vulkan dispatch; use upstream's pinned headers.
++    vulkan_dep = declare_dependency(include_directories : include_directories('Windows/misc/include'))
++elif build_machine.system() == 'darwin'
+     # MoltenVK is linked directly by default. -Duse_vulkan_loader=enabled links the
+     # Vulkan loader instead, so the driver can be chosen with VK_DRIVER_FILES.
+     vulkan_dep = dependency('vulkan', version: '>=1.4.341', required : get_option('use_vulkan_loader'))
+@@ -479,6 +482,15 @@
+     'Quake/mimalloc',
+ ]
+ 
++if host_machine.system() == 'aluminos'
++    static_library(
++        'vkquake',
++        [srcs, shaders_c],
++        dependencies : deps,
++        include_directories : incdirs,
++        c_args : cflags + ['-Dmain=aluminos_vkquake_main'],
++        c_pch : 'Quake/quakedef.h')
++else
+ executable(
+     'vkquake',
+     [srcs, shaders_c],
+@@ -487,3 +499,5 @@
+     c_args : cflags,
+     c_pch : 'Quake/quakedef.h',
+     win_subsystem : 'windows')
++
++endif
+--- a/Quake/arch_def.h
++++ b/Quake/arch_def.h
+@@ -72,7 +72,7 @@
+ 
+ #else /* here goes the unix platforms */
+ 
+-#if defined(__unix) || defined(__unix__) || defined(unix) || defined(__linux__) || defined(__linux) || defined(__FreeBSD__) || defined(__DragonFly__) || \
++#if defined(__aluminos__) || defined(__unix) || defined(__unix__) || defined(unix) || defined(__linux__) || defined(__linux) || defined(__FreeBSD__) || defined(__DragonFly__) || \
+ 	defined(__FreeBSD_kernel__) /* Debian GNU/kFreeBSD */ || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__hpux) || defined(__hpux__) ||      \
+ 	defined(_hpux) || defined(__sun) || defined(sun) || defined(__sgi) || defined(sgi) || defined(__sgi__) || defined(__GNU__) /* GNU/Hurd */ ||         \
+ 	defined(__QNX__) || defined(__QNXNTO__)
+@@ -101,7 +101,9 @@
+ #endif
+ #endif /* PLATFORM_AMIGAOS3 (for convenience) */
+ 
+-#if defined(_WIN64)
++#if defined(__aluminos__)
++#define PLATFORM_STRING "AluminOS"
++#elif defined(_WIN64)
+ #define PLATFORM_STRING "Win64"
+ #elif defined(PLATFORM_WINDOWS)
+ #define PLATFORM_STRING "Windows"

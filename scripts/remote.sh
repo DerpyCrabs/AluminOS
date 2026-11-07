@@ -33,7 +33,7 @@ cpu_profile=false
 while IFS= read -r profile; do
     if [[ "$image_case" == "$profile" ]]; then cpu_profile=true; fi
 done < "$root/xtask/cpu-profiles.txt"
-case "$action" in engine-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|demo|build|run|test|host-test|arch-check) ;; *) echo 'Use engine-build, git-build, ext4-check, fs-bench, demo, build, run, test, host-test, arch-check, vfio or vfio-setup' >&2; exit 2 ;; esac
+case "$action" in quake-build|engine-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|demo|build|run|test|host-test|arch-check) ;; *) echo 'Use quake-build, engine-build, git-build, ext4-check, fs-bench, demo, build, run, test, host-test, arch-check, vfio or vfio-setup' >&2; exit 2 ;; esac
 if [[ "$action" == ext4-check && ( "$target" != aarch64 || -n "$image_case" ) ]]; then
     echo 'ext4-check requires --target aarch64 without --case' >&2; exit 2
 fi
@@ -43,7 +43,7 @@ fi
 if [[ ( "$action" == vfio || "$action" == vfio-setup ) && ( "$target" != x86_64 || -n "$image_case" ) ]]; then
     echo 'vfio requires --target x86_64, no --case, and --timeout <= 300 (seconds per cycle)' >&2; exit 2
 fi
-if [[ ( "$action" == git-build || "$action" == engine-build ) && ( "$target" != x86_64 || ( -n "$image_case" && !( "$action" == engine-build && ( "$image_case" == profile-ext4 || "$image_case" == browser-ext4 || "$image_case" == browser-nvidia ) ) ) || ( -n "$runner_override" && "$runner_override" != spark-2 ) ) ]]; then
+if [[ ( "$action" == quake-build || "$action" == git-build || "$action" == engine-build ) && ( "$target" != x86_64 || ( -n "$image_case" && !( "$action" == engine-build && ( "$image_case" == profile-ext4 || "$image_case" == browser-ext4 || "$image_case" == browser-nvidia ) ) ) || ( -n "$runner_override" && "$runner_override" != spark-2 ) ) ]]; then
     echo "$action requires --target x86_64 without --case, using spark-2" >&2; exit 2
 fi
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
@@ -65,7 +65,7 @@ fi
 case "${ALUMINOS_MESA_BUILD:-0}" in 0|1) ;; *) echo 'ALUMINOS_MESA_BUILD must be 0 or 1' >&2; exit 2 ;; esac
 if [[ -n "$runner_override" ]]; then
     if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$action" == git-build || "$action" == engine-build || "$action" == build ) ]]; then :
+    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$action" == quake-build || "$action" == git-build || "$action" == engine-build || "$action" == build ) ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == mind ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$cpu_profile" == true && "$action" == run ]]; then :
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
@@ -139,7 +139,7 @@ run_one() {
         x86_64)
             # Cross builds and catalogued CPU runs use Spark's pinned SDK/TCG.
             # Device/VFIO execution and x86 host checks use Mind.
-            if [[ "$action" == build || "$action" == git-build || "$action" == engine-build || ( "$action" == run && "$cpu_profile" == true ) ]]; then runner=spark-2; else runner=mind; fi ;;
+            if [[ "$action" == build || "$action" == quake-build || "$action" == git-build || "$action" == engine-build || ( "$action" == run && "$cpu_profile" == true ) ]]; then runner=spark-2; else runner=mind; fi ;;
     esac
     if [[ -n "$runner_override" ]]; then runner=$runner_override; fi
     if [[ "$runner" == spark-1 ]]; then jobs=2; fi
@@ -186,6 +186,9 @@ if [[ "$2" == engine-build ]]; then
     if [[ "${5:-}" == browser-ext4 ]]; then engine_args+=(--cpu-browser); fi
     if [[ "${5:-}" == browser-nvidia ]]; then engine_args+=(--desktop); fi
     exec python3 toolchains/cxx/current/rebuild-engine.py "${engine_args[@]}"
+fi
+if [[ "$2" == quake-build ]]; then
+    exec python3 toolchains/vkquake/build.py
 fi
 if [[ "$2" == git-build ]]; then
     exec python3 toolchains/git/build.py
