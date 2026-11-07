@@ -49,14 +49,31 @@ fn rejects_valid_crc_but_unsafe_ranges_or_identity(){
     let mut i=Image::new();i.backup[56]=8;seal(&mut i.backup);assert!(i.parse().is_err());
     let mut i=Image::new();put32(&mut i.primary,80,u32::MAX);seal(&mut i.primary);assert_eq!(i.parse(),Err(Error::Unsupported));
 }
+#[test]
+fn small_disk_rejects_oversized_array_before_followup_reads(){
+    let total=68u64;
+    let mut i=Image::new();
+    put32(&mut i.mbr,458,(total-1) as u32);
+    put64(&mut i.primary,32,total-1);
+    put64(&mut i.primary,40,258);put64(&mut i.primary,48,258);
+    put32(&mut i.primary,80,1024);seal(&mut i.primary);
+    assert_eq!(Table::parse(total,&i.mbr,&i.primary,&[],&i.backup,&[]),Err(Error::Bounds));
+    let mut bytes=vec![0;total as usize*512];
+    bytes[..512].copy_from_slice(&i.mbr);bytes[512..1024].copy_from_slice(&i.primary);
+    let mut reader=Discover::new(Device{bytes,pending:None,reads:Vec::new()}).unwrap();
+    assert!(reader.poll().unwrap().is_none()); // MBR read
+    assert!(reader.poll().unwrap().is_none()); // Primary header read
+    assert!(matches!(reader.poll(),Err(Error::Bounds))); // No backup/array read
+    assert!(matches!(reader.poll(),Err(Error::Device))); // Terminal failure
+}
 struct Device{bytes:Vec<u8>,pending:Option<Completion>,reads:Vec<(u64,u32)>}
 impl BlockDevice for Device{
-    fn geometry(&self)->Geometry{Geometry{sectors:TOTAL,read_only:false}}
+    fn geometry(&self)->Geometry{Geometry{sectors:(self.bytes.len()/512) as u64,read_only:false}}
     fn queue_depth(&self)->usize{8}
     fn max_transfer_sectors(&self)->u32{3}
     fn supports_flush(&self)->bool{true}
     fn try_read(&mut self,sector:u64,sectors:u32)->Result<(),Error>{
-        assert!(self.pending.is_none());assert!((1..=3).contains(&sectors));assert!(sector+u64::from(sectors)<=TOTAL);
+        assert!(self.pending.is_none());assert!((1..=3).contains(&sectors));assert!(sector+u64::from(sectors)<=self.geometry().sectors);
         self.reads.push((sector,sectors));let first=sector as usize*512;
         self.pending=Some(Completion::Read{sector,data:self.bytes[first..first+sectors as usize*512].to_vec()});Ok(())
     }

@@ -28,7 +28,8 @@ fn header(bytes:&[u8],total:u64,backup:bool)->Result<Header,Error>{
     let h=Header{id:bytes[56..72].try_into().unwrap(),first:u64_at(bytes,40),last:u64_at(bytes,48),array:u64_at(bytes,72),count,crc:u32_at(bytes,88)};
     let blocks=(count*128).div_ceil(SECTOR_BYTES) as u64;
     let end=h.array.checked_add(blocks).ok_or(Error::Bounds)?;
-    if h.id==[0;16]||h.first>h.last||h.first<2+blocks||h.last>=total-1-blocks{return Err(Error::Device)}
+    let backup_array=total.checked_sub(1+blocks).ok_or(Error::Bounds)?;
+    if h.id==[0;16]||h.first>h.last||h.first<2+blocks||h.last>=backup_array{return Err(Error::Device)}
     if (!backup&&(h.array<2||end>h.first)) || (backup&&(h.array<=h.last||end>total-1)){return Err(Error::Device)}
     Ok(h)
 }
