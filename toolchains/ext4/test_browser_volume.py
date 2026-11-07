@@ -3,6 +3,7 @@ import hashlib
 import io
 from pathlib import Path
 import subprocess
+import sqlite3
 import tarfile
 import tempfile
 import unittest
@@ -52,6 +53,27 @@ class BrowserVolume(unittest.TestCase):
         link.symlink_to(self.image)
         with self.assertRaises(FileExistsError): volume.create(self.bundle, digest, link)
         self.assertEqual(self.image.read_bytes(), b'valuable bytes')
+
+    def test_profile_oracle_requires_real_database_and_private_directory(self):
+        digest = self.archive([('res/a', b'x', tarfile.REGTYPE)])
+        volume.create(self.bundle, digest, self.image)
+        with self.assertRaisesRegex(ValueError, 'profile identity'):
+            volume.verify_profile(self.image)
+        for path in ('/home/browser/profiles', '/home/browser/profiles/browser'):
+            for command in ('mkdir '+path, 'set_inode_field '+path+' uid 1000',
+                            'set_inode_field '+path+' gid 1000', 'set_inode_field '+path+' mode 040700'):
+                volume.run(['debugfs', '-w', '-R', command, str(self.image)])
+        with self.assertRaisesRegex(ValueError, 'SQLite storage'):
+            volume.verify_profile(self.image)
+        database = self.root/'profile.db'
+        connection = sqlite3.connect(database)
+        connection.executescript('CREATE TABLE Cookies(name,value,domain,path); CREATE TABLE WebStorage(storage_endpoint,storage_key,bottle_key,bottle_value); CREATE TABLE HSTSPolicies(domain,include_sub_domains);')
+        connection.close()
+        volume.run(['debugfs', '-w', '-R', f'write {database} /home/browser/profiles/browser/Storage.db', str(self.image)])
+        volume.verify_profile(self.image)
+        volume.run(['debugfs', '-w', '-R', 'set_inode_field /home/browser/profiles/browser mode 040755', str(self.image)])
+        with self.assertRaisesRegex(ValueError, 'profile identity'):
+            volume.verify_profile(self.image)
 
     def test_rejects_untrusted_archive_before_creating_output(self):
         records = [[(name, b'x', tarfile.REGTYPE)] for name in

@@ -105,7 +105,7 @@ fn enforce_runner(action: &str, target: &str, case: Option<ImageCase>) -> Result
 }
 fn current_browser_runner_allowed(host:&str,action:&str,target:&str,case:Option<ImageCase>,current:bool)->bool {
     current && host=="lunarempire" && action=="run" && target=="x86_64"
-        && matches!(case,Some(ImageCase::Browser|ImageCase::BrowserGoogle))
+        && matches!(case,Some(ImageCase::BrowserExt4|ImageCase::Browser|ImageCase::BrowserGoogle))
 }
 
 fn limine(root: &Path, arch: Arch) -> Result<PathBuf> {
@@ -161,7 +161,7 @@ fn browser_fixture(arch: Arch, case: ImageCase, value: Option<&str>) -> Result<b
 }
 
 fn current_engine_profile(action: &str, target: &str, case: Option<ImageCase>) -> bool {
-    target == "x86_64" && (matches!(case, Some(ImageCase::Cxx | ImageCase::ProfileExt4 | ImageCase::CxxExt4 | ImageCase::GitExt4 | ImageCase::MesaNvidia | ImageCase::Browser | ImageCase::BrowserGoogle))
+    target == "x86_64" && (matches!(case, Some(ImageCase::Cxx | ImageCase::ProfileExt4 | ImageCase::CxxExt4 | ImageCase::GitExt4 | ImageCase::MesaNvidia | ImageCase::BrowserExt4 | ImageCase::Browser | ImageCase::BrowserGoogle))
         || (case == Some(ImageCase::BrowserNvidia) && action == "build"))
         && matches!(action, "build" | "run" | "test")
 }
@@ -658,7 +658,7 @@ fn boot_once(
     }
     let mut fresh_disk=if case.is_block() && supplied_disk.is_none(){
         xtask::block::authenticate_sources_for_arch(root,arch)?;
-        Some(if matches!(case,ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4) {xtask::block::TestDisk::create_ext4_program_kind(fat.parent().ok_or("ext4 program disk parent")?,case==ImageCase::GitExt4)?} else if case==ImageCase::Ext4Namespace {xtask::block::TestDisk::create_ext4_namespace(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Replay {xtask::block::TestDisk::create_ext4_recovery(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Read {xtask::block::TestDisk::create_ext4(fat.parent().ok_or("ext4 disk parent")?)?} else {xtask::block::TestDisk::create(fat.parent().ok_or("block disk parent")?,case.block_read_only())?})
+        Some(if case==ImageCase::BrowserExt4{xtask::block::TestDisk::create_browser(fat.parent().ok_or("browser disk parent")?,&fat.join("browser-resources.tar"),&browser_resource_hash(inputs)?)?} else if matches!(case,ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4) {xtask::block::TestDisk::create_ext4_program_kind(fat.parent().ok_or("ext4 program disk parent")?,case==ImageCase::GitExt4)?} else if case==ImageCase::Ext4Namespace {xtask::block::TestDisk::create_ext4_namespace(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Replay {xtask::block::TestDisk::create_ext4_recovery(fat.parent().ok_or("ext4 disk parent")?)?} else if case==ImageCase::Ext4Read {xtask::block::TestDisk::create_ext4(fat.parent().ok_or("ext4 disk parent")?)?} else {xtask::block::TestDisk::create(fat.parent().ok_or("block disk parent")?,case.block_read_only())?})
     }else{None};
     let mut block_disk=supplied_disk.or(fresh_disk.as_mut());
     if let Some(disk)=&block_disk {
@@ -1041,12 +1041,15 @@ fn boot_once(
             }
             let metrics=xtask::block::program_metrics(&serial)?;
             fs::write(logs.join("ext4-workload.json"),serde_json::to_vec_pretty(&metrics)?)?;
+        } else if case==ImageCase::BrowserExt4 {
+            if !serial.contains("AluminOS: EXT4 browser root=mounted profile=/home/browser/profiles"){return Err("persistent browser root was not installed".into())}
         } else if case==ImageCase::Ext4Namespace {xtask::block::classify_ext4_namespace(&serial)?;} else if case==ImageCase::Ext4Replay {xtask::block::classify_ext4_replay(&serial)?;} else if case==ImageCase::Ext4Read {xtask::block::classify_ext4(&serial)?;} else if let Some(fault)=case.block_fault(){xtask::block::classify_fault(&serial,fault)?;}else{xtask::block::classify(&serial,case.block_read_only())?;}
         let boot_check=Command::new("sha256sum").arg("--check").arg(logs.join("image.sha256")).current_dir(fat).output()?;
         fs::write(logs.join("block-boot-image-check.txt"),&boot_check.stdout)?;
         if !boot_check.status.success(){return Err("read-only firmware boot image changed".into());}
         let checked=block_disk.as_mut().ok_or("missing owned test disk")?.verify()?;
         fs::write(logs.join("block-host-image.txt"),checked)?;
+        if case==ImageCase::BrowserExt4{block_disk.as_ref().unwrap().verify_browser_profile()?;}
         let hash=Command::new("sha256sum").arg(block_disk.as_ref().unwrap().path()).output()?;
         if !hash.status.success(){return Err("final test disk hash failed".into());}
         fs::write(logs.join("block-after.sha256"),hash.stdout)?;
@@ -1428,7 +1431,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
                 selected_case = Some(
                     ImageCase::ALL
                         .into_iter()
-                        .chain([ImageCase::ProfileExt4,ImageCase::CxxExt4,ImageCase::GitExt4,ImageCase::MesaNvidia,ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Ext4Namespace,ImageCase::Ext4Replay,ImageCase::Ext4Read,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
+                        .chain([ImageCase::BrowserExt4,ImageCase::ProfileExt4,ImageCase::CxxExt4,ImageCase::GitExt4,ImageCase::MesaNvidia,ImageCase::Nvidia,ImageCase::NvidiaRetained,ImageCase::BrowserNvidia,ImageCase::MemoryPost,ImageCase::PrimaryIdle,ImageCase::BlockShortUsed,ImageCase::BlockBadId,ImageCase::BlockTimeout,ImageCase::Ext4Namespace,ImageCase::Ext4Replay,ImageCase::Ext4Read,ImageCase::Block,ImageCase::BlockReadOnly,ImageCase::BrowserDesktopMedia,ImageCase::BrowserAudio,ImageCase::BrowserVideo,ImageCase::Audio, ImageCase::Smp, ImageCase::SmpTopology, ImageCase::SmpRuntime, ImageCase::SmpDeadlines, ImageCase::SmpMemory, ImageCase::SmpScheduler, ImageCase::SmpPersonality, ImageCase::SmpHost, ImageCase::SmpForeign, ImageCase::SmpBrowserOwner, ImageCase::SmpHttpStress, ImageCase::SmpBrowserShared, ImageCase::BrowserSpeedometerSmpSingle, ImageCase::Browser, ImageCase::BrowserSmp, ImageCase::BrowserScanout, ImageCase::BrowserGpu, ImageCase::BrowserGpuSmp, ImageCase::BrowserGoogle, ImageCase::BrowserSpeedometer, ImageCase::BrowserGoogleSmp, ImageCase::BrowserGoogleSmpSingle, ImageCase::BrowserSpeedometerSmp, ImageCase::MappingBenchmark, ImageCase::MemoryCompare, ImageCase::OwnerLedger])
                         .find(|case| case.id() == id)
                         .ok_or("invalid image case")?,
                 );
@@ -1456,7 +1459,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
             return Err("x86 SMP profile has no retained Host adapter".into());
         }
     }
-    if selected_case.is_some_and(ImageCase::uses_large_browser_profile) && target != "aarch64" && !(target=="x86_64" && (matches!(selected_case,Some(ImageCase::BrowserNvidia|ImageCase::BrowserGpu|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia)) || (selected_case==Some(ImageCase::BrowserGoogle) && env::var_os("ALUMINOS_CURRENT_ENGINE").is_some()))) {
+    if selected_case.is_some_and(ImageCase::uses_large_browser_profile) && target != "aarch64" && !(target=="x86_64" && (matches!(selected_case,Some(ImageCase::BrowserNvidia|ImageCase::BrowserGpu|ImageCase::BrowserAudio|ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia)) || (matches!(selected_case,Some(ImageCase::BrowserExt4|ImageCase::BrowserGoogle)) && env::var_os("ALUMINOS_CURRENT_ENGINE").is_some()))) {
         return Err("diagnostic browser requires explicit --target aarch64".into());
     }
     if selected_case==Some(ImageCase::BrowserSmp)&&target!="x86_64"{return Err("preserved SMP browser requires explicit x86_64 profile".into());}
@@ -1624,7 +1627,7 @@ fn run() -> Result<()> {
         if action=="run" {String::from("Skipped: focused guest run; no host suite claimed\n")}else{format!("{host_result:?}\n")},
     )?;
     if current_engine.is_some() && matches!(action.as_str(),"run"|"test")
-        && matches!(selected_case,Some(ImageCase::Browser|ImageCase::BrowserGoogle)) {
+        && matches!(selected_case,Some(ImageCase::BrowserExt4|ImageCase::Browser|ImageCase::BrowserGoogle)) {
         current_browser_preflight(&root,selected_case.unwrap())?;
     }
     // Native inputs stay at stable paths across run/test/build and image cases.

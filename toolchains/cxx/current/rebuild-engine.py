@@ -13,7 +13,7 @@ import sys
 import time
 
 
-def command(root, storage=False):
+def command(root, storage=False, cpu_browser=False):
     work = root/'target/ladybird-upgrade'
     build = work/'build-web'
     values = {}
@@ -48,15 +48,18 @@ def command(root, storage=False):
         argv.extend(['--skia-build', str(work/'build-skia')])
     elif values['ALUMINOS_CURRENT_DESKTOP'] == 'ON':
         raise ValueError('desktop requires GPU configuration')
+    if cpu_browser and "--desktop" in argv: argv.remove("--desktop")
     return argv
 
 
 def main():
     root = Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--storage', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--storage', action='store_true')
+    mode.add_argument('--cpu-browser', action='store_true')
     args = parser.parse_args()
-    argv = command(root, args.storage)  # Fail before modifying a source/build tree.
+    argv = command(root, args.storage, args.cpu_browser)  # Fail before modifying a source/build tree.
     invocation = root/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}'
     invocation.mkdir(parents=True, exist_ok=False)
     print('Invocation: '+str(invocation), flush=True)
@@ -65,21 +68,22 @@ def main():
         from prepare import prepare
         prepare(root/'target/ladybird-upgrade/prepared-current')
         subprocess.run(argv, check=True)
-        if args.storage:
-            package = invocation/'build/storage-package'
+        if args.storage or args.cpu_browser:
+            package = invocation/('build/storage-package' if args.storage else 'build/browser-package')
             package.parent.mkdir(parents=True, exist_ok=True)
             packaging = [sys.executable, str(root/'toolchains/cxx/current/package-engine.py'),
                          '--build', str(root/'target/ladybird-upgrade/build-web'),
                          '--sdk', str(root/'target/ladybird-upgrade/current-sdk'),
                          '--entry', str(root.parent/'AluminOS-cxx-entry'),
                          '--bridge', str(root.parent/'AluminOS-libc-runtime-0058/evidence/allocator-bridge.o'),
-                         '--output', str(package), '--probe', 'storage']
+                         '--output', str(package), '--probe', 'storage' if args.storage else 'browser']
+            if args.cpu_browser: packaging += ['--resources', str(root/'target/ladybird-upgrade/prepared-current')]
             receipt['packaging'] = packaging
             result = subprocess.run(packaging, capture_output=True)
             (invocation/'engine-package.log').write_bytes(result.stdout+result.stderr)
             result.check_returncode()
             print(result.stdout.decode(), end='', flush=True)
-            receipt['scope'] = 'storage probe compilation and authenticated package; no guest acceptance'
+            receipt['scope'] = 'engine compilation and authenticated package; no guest acceptance'
         receipt['passed'] = True
     finally:
         (invocation/'engine-build.json').write_text(json.dumps(receipt, indent=2)+'\n')

@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sqlite3
 import subprocess
 import tarfile
 import tempfile
@@ -74,6 +75,31 @@ def verify(image, files):
             raise ValueError('root volume identity/mode mismatch: '+name)
 
 
+def verify_profile(image):
+    """Check actual frontend profile initialization, not persistence of page data."""
+    base = '/home/browser/profiles/browser'
+    stat = debug(image, 'stat '+base).decode()
+    if ('Type: directory' not in stat or not re.search(r'Mode:\s+0700\b', stat)
+            or not re.search(r'User:\s+1000\s+Group:\s+1000\b', stat)):
+        raise ValueError('browser profile identity/mode mismatch')
+    payload = debug(image, 'cat '+base+'/Storage.db')
+    if not payload.startswith(b'SQLite format 3\0'):
+        raise ValueError('browser did not create its SQLite storage database')
+    with tempfile.TemporaryDirectory(prefix='browser-profile-oracle-', dir=image.parent) as directory:
+        database = Path(directory)/'Storage.db'
+        database.write_bytes(payload)
+        connection = sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)
+        try:
+            if connection.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+                raise ValueError('browser profile SQLite integrity')
+            for query in ('SELECT name,value,domain,path FROM Cookies',
+                          'SELECT storage_endpoint,storage_key,bottle_key,bottle_value FROM WebStorage',
+                          'SELECT domain,include_sub_domains FROM HSTSPolicies'):
+                connection.execute(query).fetchall()
+        finally:
+            connection.close()
+
+
 def create(bundle, digest, output):
     files = resources(bundle, digest)  # Validate before creating output.
     # Never format an existing path (including symlinks or block devices).
@@ -113,8 +139,13 @@ def create(bundle, digest, output):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--verify', action='store_true')
+    parser.add_argument('--profile', action='store_true')
     parser.add_argument('bundle', type=Path)
     parser.add_argument('digest')
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
-    create(args.bundle, args.digest, args.output)
+    if args.profile and not args.verify: parser.error('--profile requires --verify')
+    if args.verify: verify(args.output, resources(args.bundle, args.digest))
+    else: create(args.bundle, args.digest, args.output)
+    if args.profile: verify_profile(args.output)

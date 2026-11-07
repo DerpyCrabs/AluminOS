@@ -944,7 +944,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 }
             }
         }
-        #[cfg(all(feature="test-block",not(feature="test-cxx-ext4")))]
+        #[cfg(all(feature="test-block",not(any(feature="test-cxx-ext4",feature="test-browser-ext4"))))]
         {
             #[cfg(not(any(feature="test-ext4-read",feature="test-ext4-replay")))]
             let result=block_guest::run(namespace.block.take().expect("modern test block"),frames,&mut console);
@@ -1023,6 +1023,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 // owners transfer once. No prior standalone TCP stack, foreign
                 // initialization, Host callback or mask spans this entry.
                 unsafe { browser_guest::run(host, frames, cxx_image, proof.https(),
+                    #[cfg(feature="test-browser-ext4")] namespace.block.take().expect("browser ext4 root"),
                     proof.resources(), namespace.network.take().expect("browser native network"),
                     namespace.inputs.take().expect("browser native inputs"),
                     board::network::route(u64::from_le_bytes(seed)), board::network::endpoint(),

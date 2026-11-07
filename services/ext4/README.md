@@ -31,9 +31,11 @@ replays a dirty journal.
 
 ## Important limits
 
-- The ordinary browser deployment is **not yet wired to the persistent volume**.
-  Its storage factory is qualified separately; the browser resource filesystem
-  remains RAM-backed. The profile test does not exercise a page or browser UI.
+- The single-home x86 CPU `browser-ext4` launch uses ext4 for resources and the
+  frontend/profile filesystem. Startup, a rendered Google page and its actual
+  SQLite profile have been inspected; page-driven persistence across browser
+  restarts is not yet qualified. The A2000/SMP deployment still uses RAM storage.
+  The separate `profile-ext4` test exercises upstream jars, not a browser page.
 - Native paths currently require UTF-8. Full Git workflows involving child
   processes are not qualified. Shared file mmap and blocking record locks are
   unsupported. Private mmap does not write changes back to disk.
@@ -55,6 +57,9 @@ replays a dirty journal.
 Run executable checks remotely; the desktop only edits, syncs and commits.
 
 ```sh
+scripts/remote.sh engine-build --runner spark-2 --target x86_64 --case browser-ext4
+# Use its printed manifest for the diagnostic CPU launch:
+ALUMINOS_CURRENT_ENGINE=/absolute/printed/manifest.json@sha256 scripts/remote.sh run --runner spark-2 --target x86_64 --case browser-ext4 --timeout 45
 scripts/remote.sh engine-build --runner spark-2 --target x86_64 --case profile-ext4
 ALUMINOS_CURRENT_ENGINE=/absolute/printed/manifest.json@sha256 scripts/remote.sh run --runner spark-2 --target x86_64 --case profile-ext4 --timeout 30
 scripts/remote.sh ext4-check --runner spark-3 --target aarch64
@@ -81,7 +86,15 @@ Known completed reports under ignored `target/remote-evidence/`:
   creates a new 128 MiB image from authenticated resources, checks their contents
   and permissions with e2fsprogs, and provisions `/home/browser` (1000:1000,
   0700) and `/tmp` (01777). It never mounts or formats an existing path. This
-  image builder is not yet connected to the ordinary browser launch.
+  image builder is used by `browser-ext4`.
+- `spark-2/run.eQTb7tJb`: CPU browser startup on an ext4 root, engine
+  `51ef0d743ceca25863847f8cea208c1c6f7031ce`. Final `browser-google-007.ppm`
+  shows the rendered Google page. Replaying `browser_volume.py --verify --profile`
+  on the retained volume passed resource/DAC, e2fsck and SQLite checks. The run's
+  overall outcome remains **unverified**: its Google diagnostic intentionally
+  does not certify search interaction. This is not browser-restart acceptance.
+  `spark-3/run.Jek4Reqi` and `mind/run.DHfnUbHY` cover volume/launch/oracle and
+  engine packaging regressions. Raw replay notes: `target/ext4-preflight/`.
 - `spark-3/run.xqE2kbjZ`: native ARM namespace/capability/lock qualification.
 - `spark-2/run.z6hmpMex`: three SQLite guests, including native hot-journal
   recovery and final allocation reclamation; all three outcomes verified.

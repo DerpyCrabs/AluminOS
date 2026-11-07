@@ -515,3 +515,19 @@ for name in ('profile-a','profile-b'):
     for name in ["profile-a","profile-b"]{debug(format!("rm /native/{name}/Storage.db"));debug(format!("rmdir /native/{name}"));}
     disk.prepare_profile_step(1).unwrap();disk.verify().unwrap();assert!(disk.prepare_profile_step(2).is_err());
 }
+
+#[test]
+fn browser_root_disk_retains_identity_and_rejects_replacement_and_resize(){
+    use std::process::Command;
+    let directory=directory();let bundle=directory.join("resources.tar");
+    let prepared=Command::new("python3").args(["-c", "import io,tarfile,sys,hashlib\np=sys.argv[1]\nwith tarfile.open(p,'w') as t:\n i=tarfile.TarInfo('res/example');i.size=4;t.addfile(i,io.BytesIO(b'data'))\nprint(hashlib.sha256(open(p,'rb').read()).hexdigest())"]).arg(&bundle).output().unwrap();
+    assert!(prepared.status.success());let digest=String::from_utf8(prepared.stdout).unwrap();
+    let mut disk=TestDisk::create_browser(&directory,&bundle,digest.trim()).unwrap();
+    assert!(disk.verify().unwrap().contains("profile contents require separate acceptance"));
+    assert!(TestDisk::create_browser(&directory,&bundle,digest.trim()).is_err());
+    fs::OpenOptions::new().write(true).open(disk.path()).unwrap().set_len(4096).unwrap();
+    assert!(disk.verify().unwrap_err().contains("identity/size"));
+    fs::rename(disk.path(),directory.join("retained.raw")).unwrap();
+    fs::write(disk.path(),b"replacement").unwrap();
+    assert!(disk.verify().unwrap_err().contains("identity/size"));
+}

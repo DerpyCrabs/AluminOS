@@ -441,9 +441,11 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
     capture = capture_frame(view,width,height);
 #endif
     auto frontend = NativeComponent::start([shared = root->shared, size = Web::DevicePixelSize(width,height), url = url.release_value(), capture = move(capture)]() mutable -> NativeComponent::InitResult {
-        char name[] = "Ladybird", profile[] = "--profile-path=/native-profile/browser";
-        char* argv[] = { name, profile };
-        StringView args[] = { {name,sizeof(name)-1}, {profile,sizeof(profile)-1} };
+        char name[] = "Ladybird";
+        auto* profile_root = getenv("ALUMINOS_PROFILE_ROOT");
+        auto profile = ByteString::formatted("--profile-path={}/browser", profile_root ? profile_root : "/native-profile");
+        char* argv[] = { name, const_cast<char*>(profile.characters()) };
+        StringView args[] = { {name,sizeof(name)-1}, profile.view() };
         auto app = TRY(NativeBrowser::create({2,argv,{args,2}},Core::EventLoop::current()));
         return make<Frontend>(move(shared),move(app),size,move(url),move(capture));
     },8*MiB);

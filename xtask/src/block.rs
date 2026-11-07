@@ -19,12 +19,14 @@ pub struct TestDisk {
     git_step:Option<u8>,
     sqlite_step:Option<u8>,
     profile_step:Option<u8>,
+    browser_bundle:Option<(PathBuf,String)>,
     replay: Option<usize>,
     finalization: Option<(usize,Vec<u8>,Vec<u8>)>,
     finish: bool,
     overwrite:Vec<(usize,Vec<u8>)>,
     device: u64,
     inode: u64,
+    bytes: u64,
 }
 pub fn initial_bytes() -> Vec<u8> {
     (0..BYTES)
@@ -62,7 +64,20 @@ impl TestDisk {
         file.sync_all().map_err(|e|e.to_string())?;
         let mut initial=Vec::new();file.read_to_end(&mut initial).map_err(|e|e.to_string())?;
         let m=file.metadata().map_err(|e|e.to_string())?;
-        Ok(Self{path,file,initial,readonly:true,namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,profile_step:None,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino()})
+        Ok(Self{path,file,initial,readonly:true,namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,profile_step:None,browser_bundle:None,replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino(),bytes:m.len()})
+    }
+
+    pub fn create_browser(directory:&Path,bundle:&Path,digest:&str)->Result<Self,String>{
+        let directory=fs::canonicalize(directory).map_err(|e|e.to_string())?;
+        let bundle=fs::canonicalize(bundle).map_err(|e|e.to_string())?;
+        let path=directory.join("block-test.raw");
+        let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/browser_volume.py");
+        let output=Command::new("python3").arg(script).arg(&bundle).arg(digest).arg(&path).output().map_err(|e|e.to_string())?;
+        fs::write(directory.join("browser-root-prepare.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
+        if !output.status.success(){return Err("browser root preparation failed".into())}
+        let file=OpenOptions::new().read(true).write(true).open(&path).map_err(|e|e.to_string())?;
+        let m=file.metadata().map_err(|e|e.to_string())?;
+        Ok(Self{path,file,initial:Vec::new(),readonly:false,namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,profile_step:None,browser_bundle:Some((bundle,digest.into())),replay:None,finalization:None,finish:false,overwrite:Vec::new(),device:m.dev(),inode:m.ino(),bytes:m.len()})
     }
 
     pub fn create_ext4_program(directory:&Path)->Result<Self,String>{Self::create_ext4_program_kind(directory,false)}
@@ -169,11 +184,11 @@ impl TestDisk {
             file,
             initial,
             readonly,
-            namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,profile_step:None,
+            namespace:false,program:false,git_program:false,git_step:None,sqlite_step:None,profile_step:None,browser_bundle:None,
             replay: None,
             finalization:None,finish:false,overwrite:Vec::new(),
             device: m.dev(),
-            inode: m.ino(),
+            inode: m.ino(),bytes:m.len(),
         })
     }
     pub fn path(&self) -> &Path {
@@ -184,14 +199,29 @@ impl TestDisk {
         if !m.is_file()
             || m.dev() != self.device
             || m.ino() != self.inode
-            || m.len() != self.initial.len() as u64
+            || m.len() != self.bytes
         {
             return Err("test disk identity/size changed".into());
         }
         Ok(())
     }
+    pub fn verify_browser_profile(&self)->Result<(),String>{
+        self.verify_identity()?;
+        let (bundle,digest)=self.browser_bundle.as_ref().ok_or("not a browser volume")?;
+        let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/browser_volume.py");
+        let output=Command::new("python3").arg(script).args(["--verify","--profile"]).arg(bundle).arg(digest).arg(&self.path).output().map_err(|e|e.to_string())?;
+        fs::write(self.path.with_file_name("browser-profile-oracle.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
+        if !output.status.success(){return Err("browser profile oracle failed".into())}Ok(())
+    }
     pub fn verify(&mut self) -> Result<String, String> {
         self.verify_identity()?;
+        if let Some((bundle,digest))=&self.browser_bundle{
+            let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/browser_volume.py");
+            let output=Command::new("python3").arg(script).arg("--verify").arg(bundle).arg(digest).arg(&self.path).output().map_err(|e|e.to_string())?;
+            fs::write(self.path.with_file_name("browser-root-oracle.log"),[output.stdout,output.stderr].concat()).map_err(|e|e.to_string())?;
+            if !output.status.success(){return Err("browser root oracle failed".into())}
+            return Ok("browser resources and volume identities verified; e2fsck clean; profile contents require separate acceptance\n".into())
+        }
         if self.program{
             let script=Path::new(env!("CARGO_MANIFEST_DIR")).join("../toolchains/ext4/program_oracle.py");
             let output=Command::new("python3").arg(script).arg(self.path.with_file_name("program-before.raw")).arg(&self.path).args(if self.git_program{vec!["--git".to_owned()]}else{vec![]}).args(self.git_step.map(|n|n.to_string())).args(self.sqlite_step.map(|n|vec!["--sqlite".to_owned(),n.to_string()]).unwrap_or_default()).args(self.profile_step.map(|n|vec!["--profile".to_owned(),n.to_string()]).unwrap_or_default()).output().map_err(|e|e.to_string())?;

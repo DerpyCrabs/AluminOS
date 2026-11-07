@@ -466,7 +466,10 @@ pub const INITIAL_URL: &str = if cfg!(feature="test-browser-fixture") {
 } else if cfg!(feature="test-browser-google") {
     "https://www.google.com/"
 } else { "https://aluminos.test/browser" };
+#[cfg(all(feature="test-browser-ext4",feature="test-browser-smp"))]
+compile_error!("persistent browser root requires the qualified single-home filesystem service");
 struct Boot {
+    #[cfg(feature="test-browser-ext4")] disk_channel: &'static crate::ext4_channel::Channel<'static>,
     host: &'static BootstrapHost, frames: &'static Frames,
     prepared: &'static arch::cxx_image::Prepared,
     resources: &'static [u8], roots: Vec<Vec<u8>>,
@@ -487,10 +490,10 @@ struct Started {
     owner: &'static BrowserOwner,
     #[cfg(feature="test-browser-smp")] running:arch::smp::Running,
 }
-// All allocations, temporary vectors and device moves finish here, under mask,
-// before any foreign callback or abandonable execution starts.
+// Finish native setup before any foreign callback or abandonable execution.
+// Persistent filesystem calls may wait; they protect their own short mutations.
 fn setup(boot: Boot) -> Started {
-    let Boot {host,frames,prepared,resources,roots,mut device,mut inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-mesa")] gpu,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running} = boot;
+    let Boot {#[cfg(feature="test-browser-ext4")] disk_channel,host,frames,prepared,resources,roots,mut device,mut inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-mesa")] gpu,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running} = boot;
     let _mask = Mask::new(host);
     if !current_stack_admitted() {
         native_failure(format_args!("startup-stack rejected bounds={:?} sp={:#x}", mapping_stack(), context::stack_pointer()));
@@ -517,27 +520,46 @@ fn setup(boot: Boot) -> Started {
         Hooks {is_current_context:context_ok,entropy,wall,output,diagnostic:output,fatal:backend_fatal})});
     require(unsafe {backend.configure_vm(crate::personality_backend::VmAdmission {
         current_stack:current_stack_admitted, anonymous:true})});
+    #[cfg(feature="test-browser-ext4")]
+    require(backend.install_ext4(crate::ext4_native::Mount::new(disk_channel,current_scheduler(),1,1000,1000,permissions)));
+    #[cfg(not(feature="test-browser-ext4"))]
+    {
     let entries = require(aluminos_filesystem::archive::parse(resources,resources.len()/512,isize::MAX as usize));
     let files:Vec<_> = entries.iter().map(|file| crate::personality_backend::ResourceFile {path:file.path().as_bytes(),data:file.bytes()}).collect();
     require(backend.install_resources(&files));
     drop(files); drop(entries);
+    }
+    // Persistent root lookup during Runtime construction can wait for its owner.
+    // Backend methods protect only their own allocator/registry mutations.
+    #[cfg(feature="test-browser-ext4")]
+    drop(_mask);
     let backend: &'static Backend = Box::leak(Box::new(backend));
     let (preinit,init,fini) = unsafe {(require(prepared.preinit()),require(prepared.init()),require(prepared.fini()))};
     let argument = Box::leak(Box::new(*b"/bin/Ladybird\0"));
     let argv = Box::leak(Box::new([argument.as_mut_ptr().cast::<c_char>(),ptr::null_mut()]));
+    #[cfg(not(feature="test-browser-ext4"))]
     let envp = Box::leak(Box::new([ptr::null_mut::<c_char>()]));
+    #[cfg(feature="test-browser-ext4")]
+    let envp = {
+        let root=Box::leak(Box::new(*b"ALUMINOS_PROFILE_ROOT=/home/browser/profiles\0"));
+        Box::leak(Box::new([root.as_mut_ptr().cast::<c_char>(),ptr::null_mut()]))
+    };
     let streams = [Some((require(backend.empty_input()),Access::Read)),
         Some((require(backend.diagnostic_sink()),Access::Write)),
         Some((require(backend.diagnostic_sink()),Access::Write))];
     let runtime: &'static Runtime = Box::leak(Box::new(require(unsafe {Runtime::new(backend,Config {
-        startup:Startup {argc:1,argv:argv.as_mut_ptr(),envc:0,envp:envp.as_mut_ptr()},cwd:b"/",fini,
+        startup:Startup {argc:1,argv:argv.as_mut_ptr(),envc:usize::from(cfg!(feature="test-browser-ext4")),envp:envp.as_mut_ptr()},cwd:b"/",fini,
         allocator:Allocator {allocate:aluminos_personality_path_allocate,free:aluminos_personality_path_free},
-        stat:StatPolicy {volumes: &[aluminos_libc_native_runtime::activation::StorageDevice { storage: 0, device: 1 }],principal:Principal {uid:0,gid:0},block_size:4096,
+        stat:StatPolicy {volumes: if cfg!(feature="test-browser-ext4") {
+            &[aluminos_libc_native_runtime::activation::StorageDevice{storage:0,device:1},aluminos_libc_native_runtime::activation::StorageDevice{storage:1,device:2}]
+        } else {&[aluminos_libc_native_runtime::activation::StorageDevice { storage: 0, device: 1 }]},principal:Principal {uid:if cfg!(feature="test-browser-ext4"){1000}else{0},gid:if cfg!(feature="test-browser-ext4"){1000}else{0}},block_size:4096,
             read_mode:0o400,write_mode:0o200,execute_mode:0o100,diagnostic_device:2},
     },streams)})));
     require(runtime.configure_browser(aluminos_libc_native_runtime::browser::BrowserConfig {
         executable_path:b"/bin/Ladybird",hostname:b"aluminos",clock_ticks_per_second:CLOCK_TICKS_PER_SECOND,physical_pages}));
     require(RUNTIME.install(runtime));
+    #[cfg(feature="test-browser-ext4")]
+    with_console(|c| {writeln!(c,"AluminOS: EXT4 browser root=mounted profile=/home/browser/profiles").ok();});
     // Initial task is already executing, but cannot invoke libc until registry
     // publication completes here; parent owns its actual identity and owners.
     let assigned = require(unsafe {backend.register_task(initial().id,b"Ladybird",true)});
@@ -790,7 +812,9 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
 /// it neither unloads nor calls fini with live children nor permits restart.
 pub unsafe fn run(
     host:&'static BootstrapHost,frames:&'static Frames,prepared:arch::cxx_image::Prepared,
-    config:&boot_https::Config,resources:&browser_resources::Verified,device:NativeNet,inputs:[crate::input_device::NativeInput;2],
+    config:&boot_https::Config,
+    #[cfg(feature="test-browser-ext4")] disk:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
+    resources:&browser_resources::Verified,device:NativeNet,inputs:[crate::input_device::NativeInput;2],
     route:aluminos_network::Config,endpoint:aluminos_network::Endpoint,physical_pages:u64,
     console:board::Console,psci:Psci, display: Box<dyn aluminos_display::Display>,
     #[cfg(feature="test-browser-mesa")] gpu:Box<crate::nvidia_probe::RetainedDisplay>,
@@ -815,6 +839,13 @@ pub unsafe fn run(
         console:UnsafeCell::new(console),console_busy:AtomicBool::new(false)}));
     if SERVICES.compare_exchange(ptr::null_mut(),services,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
     if !context_ok() {fatal();}
+    #[cfg(feature="test-browser-ext4")]
+    let disk_owner={
+        drop(setup_mask);
+        require(crate::ext4_mount::mount(disk,host,65536))
+    };
+    #[cfg(feature="test-browser-ext4")]
+    let setup_mask=Mask::new(host);
     let prepared = Box::leak(Box::new(prepared));
     // Bootstrap has the authenticated 1 MiB mapping stack and owns the mask.
     // No foreign pointers or running task can retain these temporary views.
@@ -851,6 +882,8 @@ pub unsafe fn run(
     let scheduler: &'static NativeScheduler = Box::leak(unsafe {Pin::into_inner_unchecked(scheduler)});
     #[cfg(not(feature="test-browser-smp"))]
     crate::thread_runtime::preemption::register(scheduler);
+    #[cfg(feature="test-browser-ext4")]
+    let disk_running=Box::leak(Box::new(require(crate::ext4_mount::Running::start(disk_owner,host,frames,scheduler))));
     let identity = require(scheduler.prepare_thread());
     // Google startup constructs the larger owned libc ledger in a measured
     // 3.56 MiB temporary frame; retain the 2 MiB mapping headroom underneath it.
@@ -866,7 +899,7 @@ pub unsafe fn run(
     let initial = Box::leak(Box::new(Initial {#[cfg(not(feature="test-browser-smp"))] scheduler,id:identity.id(),dispatcher:scheduler.current_id(),
         stack,tls}));
     if INITIAL.compare_exchange(ptr::null_mut(),initial,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
-    let boot = Boot {host,frames,prepared,resources:resources.bytes(),roots:alloc::vec![config.root_der().to_vec()],
+    let boot = Boot {#[cfg(feature="test-browser-ext4")] disk_channel:disk_running.service.channel(),host,frames,prepared,resources:resources.bytes(),roots:alloc::vec![config.root_der().to_vec()],
         device,inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-mesa")] gpu,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running};
     let task = unsafe {Task::foreign(Entry {boot:Some(boot)},enter)};
     // Retain initial handle; terminal Exit never joins/drops its task or owners.
