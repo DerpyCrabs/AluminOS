@@ -1,0 +1,137 @@
+/* SPDX-License-Identifier: MIT */
+#include "nvk_native_swapchain.h"
+#include <stdlib.h>
+#include <stdint.h>
+
+enum image_state {AVAILABLE, ACQUIRED, PRESENTED};
+struct chain_image {VkImage image; VkDeviceMemory memory; enum image_state state; uint64_t receipt;};
+struct aluminos_wsi_chain {
+   VkInstance instance;
+   VkSurfaceKHR surface;
+   VkExtent2D extent;
+   struct aluminos_wsi_chain_ops ops;
+   uint32_t count, next;
+   bool retired, failed;
+   uint64_t last_receipt;
+   struct chain_image images[];
+};
+
+VkResult aluminos_wsi_chain_create(VkInstance instance, const VkSwapchainCreateInfoKHR *info,
+   const struct aluminos_wsi_chain_ops *ops, struct aluminos_wsi_chain **out)
+{
+   if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+   *out=NULL;
+   if (!info || !ops || !ops->create || !ops->destroy || !ops->submit || !ops->poll || !ops->signal_acquire)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   VkSurfaceCapabilitiesKHR caps;
+   VkResult result = aluminos_wsi_surface_capabilities(instance, info->surface, &caps);
+   if (result != VK_SUCCESS) return result;
+   if (info->flags || info->pNext || info->imageArrayLayers != 1 || info->minImageCount < caps.minImageCount ||
+       info->imageSharingMode != VK_SHARING_MODE_EXCLUSIVE || info->presentMode != VK_PRESENT_MODE_FIFO_KHR ||
+       info->preTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR || info->compositeAlpha != VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ||
+       info->imageColorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR || !info->imageUsage ||
+       (info->imageUsage & ~caps.supportedUsageFlags)) return VK_ERROR_INITIALIZATION_FAILED;
+   if (info->imageFormat != VK_FORMAT_B8G8R8A8_UNORM && info->imageFormat != VK_FORMAT_R8G8B8A8_UNORM)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if (!info->imageExtent.width || !info->imageExtent.height ||
+       info->imageExtent.width != caps.currentExtent.width || info->imageExtent.height != caps.currentExtent.height)
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   size_t bytes;
+   if (__builtin_mul_overflow((size_t)info->minImageCount, sizeof(struct chain_image), &bytes) ||
+       __builtin_add_overflow(bytes, sizeof(struct aluminos_wsi_chain), &bytes)) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   struct aluminos_wsi_chain *chain=calloc(1,bytes);
+   if (!chain) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   chain->instance=instance; chain->surface=info->surface; chain->extent=info->imageExtent; chain->ops=*ops;
+   VkImageCreateInfo image = {.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType=VK_IMAGE_TYPE_2D,.format=info->imageFormat,
+      .extent={info->imageExtent.width,info->imageExtent.height,1},
+      .mipLevels=1,.arrayLayers=1,.samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,
+      .usage=info->imageUsage | VK_IMAGE_USAGE_SAMPLED_BIT,
+      .sharingMode=VK_SHARING_MODE_EXCLUSIVE,.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED};
+   for (uint32_t i=0;i<info->minImageCount;i++) {
+      result=ops->create(ops->context,&image,&chain->images[i].image,&chain->images[i].memory);
+      if (result != VK_SUCCESS) {
+         for (uint32_t j=0;j<i;j++) ops->destroy(ops->context,chain->images[j].image,chain->images[j].memory);
+         free(chain); return result;
+      }
+      chain->count++;
+   }
+   *out=chain;
+   return VK_SUCCESS;
+}
+
+VkResult aluminos_wsi_chain_images(struct aluminos_wsi_chain *chain, uint32_t *count, VkImage *images)
+{
+   if (!chain || !count) return VK_ERROR_INITIALIZATION_FAILED;
+   if (!images) {*count=chain->count; return VK_SUCCESS;}
+   uint32_t written=*count < chain->count ? *count : chain->count;
+   for (uint32_t i=0;i<written;i++) images[i]=chain->images[i].image;
+   *count=written;
+   return written < chain->count ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+VkResult aluminos_wsi_chain_poll(struct aluminos_wsi_chain *chain)
+{
+   if (chain->failed) return VK_ERROR_DEVICE_LOST;
+   bool pending=false;
+   for (uint32_t i=0;i<chain->count;i++) {
+      struct chain_image *image=&chain->images[i];
+      if (image->state != PRESENTED) continue;
+      VkResult result=chain->ops.poll(chain->ops.context,image->receipt);
+      if (result == VK_SUCCESS) image->state=AVAILABLE;
+      else if (result == VK_NOT_READY) pending=true;
+      else {chain->failed=true; return VK_ERROR_DEVICE_LOST;}
+   }
+   return pending ? VK_NOT_READY : VK_SUCCESS;
+}
+
+VkResult aluminos_wsi_chain_acquire(struct aluminos_wsi_chain *chain, VkSemaphore semaphore, VkFence fence, uint32_t *out)
+{
+   if (!out || (!semaphore && !fence)) return VK_ERROR_INITIALIZATION_FAILED;
+   if (chain->failed) return VK_ERROR_DEVICE_LOST;
+   if (chain->retired) return VK_ERROR_OUT_OF_DATE_KHR;
+   VkExtent2D extent;
+   VkResult result=aluminos_wsi_surface_extent(chain->instance,chain->surface,&extent);
+   if (result != VK_SUCCESS) return result;
+   if (extent.width != chain->extent.width || extent.height != chain->extent.height) return VK_ERROR_OUT_OF_DATE_KHR;
+   result=aluminos_wsi_chain_poll(chain);
+   if (result < 0) return result;
+   for (uint32_t n=0;n<chain->count;n++) {
+      uint32_t i=(chain->next+n)%chain->count;
+      if (chain->images[i].state != AVAILABLE) continue;
+      result=chain->ops.signal_acquire(chain->ops.context,semaphore,fence);
+      if (result != VK_SUCCESS) {chain->failed=true; return result;}
+      chain->images[i].state=ACQUIRED; chain->next=(i+1)%chain->count;
+      *out=i; return VK_SUCCESS;
+   }
+   return VK_NOT_READY;
+}
+
+VkResult aluminos_wsi_chain_present(struct aluminos_wsi_chain *chain, uint32_t index,
+                                   uint32_t wait_count, const VkSemaphore *waits)
+{
+   if (chain->failed) return VK_ERROR_DEVICE_LOST;
+   if (index>=chain->count || chain->images[index].state != ACQUIRED || (wait_count && !waits))
+      return VK_ERROR_INITIALIZATION_FAILED;
+   /* An acquired image from a retired chain may still be presented. The
+    * consumer must retire it normally, including its render-finished waits. */
+   uint64_t receipt=0;
+   VkResult result=chain->ops.submit(chain->ops.context,chain->images[index].image,wait_count,waits,&receipt);
+   if (result != VK_SUCCESS || receipt<=chain->last_receipt) {
+      chain->failed=true; return result < 0 ? result : VK_ERROR_DEVICE_LOST;
+   }
+   chain->last_receipt=receipt;
+   chain->images[index].receipt=receipt; chain->images[index].state=PRESENTED;
+   return VK_SUCCESS;
+}
+
+void aluminos_wsi_chain_retire(struct aluminos_wsi_chain *chain) {chain->retired=true;}
+
+VkResult aluminos_wsi_chain_destroy(struct aluminos_wsi_chain *chain)
+{
+   if (!chain) return VK_SUCCESS;
+   VkResult result=aluminos_wsi_chain_poll(chain);
+   if (result != VK_SUCCESS) return result;
+   for (uint32_t i=0;i<chain->count;i++) chain->ops.destroy(chain->ops.context,chain->images[i].image,chain->images[i].memory);
+   free(chain); return VK_SUCCESS;
+}
