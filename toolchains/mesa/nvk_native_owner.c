@@ -7,6 +7,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include "util/os_time.h"
+#include "nv_device_info.h"
+#include "nak.h"
+#include "fixtures/compute_store.h"
 
 /* All physical callbacks execute on the creating device home. Application
  * workers on other homes park; callers already on that home execute inline.
@@ -130,12 +133,24 @@ void aluminos_nvk_owner_destroy(struct aluminos_nvk_owner *owner)
    aluminos_nvk_dispatch_destroy(owner->dispatch); free(owner);
 }
 
-struct owner_worker { struct aluminos_nvk_owner *owner; unsigned index, completed; int *ready, *go; };
+struct owner_worker { struct aluminos_nvk_owner *owner; const struct aluminos_nvk_render_info *info; unsigned index, completed; int *ready, *go; };
 static int exercise_owner(void *ptr)
 {
    struct owner_worker *w = ptr;
    p_atomic_inc(w->ready);
    while (!p_atomic_read(w->go)) thrd_yield();
+   /* Real NAK compilation on ordinary admitted workers, including scope reuse.
+    * The fixture contains no shared memory or hardware submission; device
+    * generation and warp limits come from the retained GPU's description. */
+   struct nv_device_info device={.sm=w->info->sm,.max_warps_per_mp=w->info->max_warps_per_mp,
+                                .cls_compute=w->info->identity.classes[4]};
+   for(unsigned compile=0;compile<2;compile++) {
+      struct nak_shader_bin *binary=aluminos_mesa_compile_noop(&device);
+      if(!binary)return 1;
+      bool valid=binary->code && binary->code_size && !(binary->code_size%16) && binary->info.sm==device.sm;
+      nak_shader_bin_destroy(binary);
+      if(!valid)return 1;
+   }
    for (unsigned i = 0; i < 8; i++) {
       struct aluminos_nvk_memory memory = {0};
       if (serialized.allocate(w->owner, 65536, 4096, &memory) != VK_SUCCESS) return 1;
@@ -211,7 +226,7 @@ bool aluminos_nvk_owned_qualification(void *borrowed, const struct aluminos_nvk_
    unsigned started = 0;
    bool ok = true;
    for (; started < 3; started++) {
-      workers[started] = (struct owner_worker) {.owner=owner,.index=started,.ready=&ready,.go=&go};
+      workers[started] = (struct owner_worker) {.owner=owner,.info=info,.index=started,.ready=&ready,.go=&go};
       if (thrd_create(&threads[started], exercise_owner, &workers[started]) != thrd_success) { ok=false; break; }
    }
    uint64_t deadline = os_time_get_nano() + UINT64_C(1000000000);
@@ -226,6 +241,7 @@ bool aluminos_nvk_owned_qualification(void *borrowed, const struct aluminos_nvk_
       ok &= result == 0 && workers[i].completed == 8;
    }
    if (ok) fprintf(stderr, "AluminOS: MESA owner-concurrency workers=3 allocations=24 gpu-submissions=24 verified=1\n");
+   if (ok) fprintf(stderr, "AluminOS: MESA compiler-workers=3 compilations=6 stack-admission=automatic verified=1\n");
    if (ok) ok = qualify_async_execution(owner);
    if (ok) ok = aluminos_nvk_memory_qualification(owner, &serialized, info);
    if (ok) ok = aluminos_nvk_frontend_qualification(owner, &serialized, info);

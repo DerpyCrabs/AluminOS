@@ -11,8 +11,8 @@ struct Scope {
 impl Scope {
     const fn new()->Self {Self{bottom:AtomicUsize::new(0),top:AtomicUsize::new(0),active:AtomicBool::new(false),panicking:AtomicBool::new(false)}}
 }
-// Admission capacity, independent of CPU count. Native tasks currently have a
-// smaller thread limit; exhaustion rejects admission instead of sharing state.
+// Concurrent compiler admission capacity, independent of CPU count.
+// Exhaustion rejects admission instead of sharing another task's panic state.
 static SCOPES:[Scope;128]=[const{Scope::new()};128];
 static ADMISSION:spin::Mutex<()>=spin::Mutex::new(());
 fn current_scope()->Option<&'static Scope> {

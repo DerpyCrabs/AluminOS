@@ -1005,6 +1005,9 @@ def validate_mesa_result(code, serial):
     owner = 'AluminOS: MESA owner-concurrency workers=3 allocations=24 gpu-submissions=24 verified=1'
     if lines.count(owner) != 1 or not lines.index(identity[0]) < lines.index(owner) < lines.index(frontend[0]):
         raise RuntimeError('Missing concurrent native owner verification')
+    worker_compiler = 'AluminOS: MESA compiler-workers=3 compilations=6 stack-admission=automatic verified=1'
+    if lines.count(worker_compiler) != 1 or not lines.index(owner) < lines.index(worker_compiler) < lines.index(frontend[0]):
+        raise RuntimeError('Missing native worker shader compilation verification')
     execution = 'AluminOS: MESA execute=split submissions=4 pending-free=denied pending-bind=denied receipts=stable fence=deferred'
     if lines.count(execution) != 1 or not lines.index(owner) < lines.index(execution) < lines.index(frontend[0]):
         raise RuntimeError('Missing asynchronous execution ownership verification')
