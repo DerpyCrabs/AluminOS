@@ -803,3 +803,5 @@ version = 1
 "services/ext4/tests/recovery.rs" = 0
 
 "kernel/src/ext4_channel.rs" = 0
+
+"kernel/src/ext4_libc.rs" = 2 # Scoped descriptor qualification adapter and uninhabited page lease.

@@ -1,0 +1,115 @@
+//! Real ext4 qualification through libc's descriptor/cursor machinery.
+//! This scoped test adapter exposes only owned-file I/O; it is not an application
+//! mount or a replacement for the production platform/memory backend.
+use crate::{acpi_host::BootstrapHost, ext4_channel::Mask, ext4_native::{File, Directory}};
+use aluminos_native_services::{self as n, NativeServices};
+use core::{marker::PhantomData, ptr::NonNull, sync::atomic::AtomicI32};
+
+enum NoPages {}
+// SAFETY: uninhabited type; the adapter never allocates or fabricates a page lease.
+unsafe impl n::PageLease for NoPages {
+    fn base(&self)->NonNull<u8>{match *self{}}
+    fn bytes(&self)->usize{match *self{}}
+}
+struct Probe<'c,'h>{host:&'h BootstrapHost,now:n::Timestamp,cpu:usize,component:n::ComponentId,task:n::TaskId,_files:PhantomData<&'c ()>}
+// SAFETY: constructed and used only by the sole foreground qualification task.
+// Authentic host masks protect allocator access; file methods use the already
+// qualified channel, pin owners through waits, and never retain table locks.
+// No memory/namespace/futex capability is fabricated: unsupported calls fail.
+// This scoped probe is never published to IRQs, other CPUs or foreign code.
+unsafe impl<'c,'h:'c> NativeServices for Probe<'c,'h>{
+    type Mask<'a>=Mask<'a> where Self:'a;
+    fn mask(&self)->Mask<'_>{Mask::new(self.host)}
+    fn is_current_context(&self)->bool{crate::arch::runtime::current_cpu_index()==Some(self.cpu)}
+    type Pages=NoPages;
+    type Reservation=n::NoReservation;
+    type Mapping=n::UnavailableMapping;
+    type OwnedFile=File<'c,'h>;
+    type Directory=Directory<'h>;
+    fn allocate_pages(&self,_:usize)->n::Result<NoPages>{Err(n::Error::Unsupported)}
+    fn map_zeroed(&self,_:usize,_:n::MappingAccess)->n::Result<Self::Mapping>{Err(n::Error::Unsupported)}
+    fn map_file(&self,_:&Self::OwnedFile,_:u64,_:usize,_:n::MappingAccess,_:n::FileView)->n::Result<Self::Mapping>{Err(n::Error::Unsupported)}
+    fn protect_mapping(&self,m:&mut Self::Mapping,_:n::MappingAccess)->n::Result<()>{match *m{}}
+    fn release_mapping(&self,m:Self::Mapping)->n::Result<()>{match m{}}
+    fn open(&self,_:&[u8],_:n::OpenOptions)->n::Result<Self::OwnedFile>{Err(n::Error::Unsupported)}
+    fn relative_open(&self,_:&Self::OwnedFile,_:&[u8],_:n::OpenOptions)->n::Result<Self::OwnedFile>{Err(n::Error::Unsupported)}
+    fn snapshot_directory(&self,file:&Self::OwnedFile)->n::Result<Self::Directory>{file.snapshot_directory()}
+    fn read_at(&self,file:&Self::OwnedFile,offset:u64,out:&mut[u8])->n::Result<usize>{file.read_at(offset,out)}
+    fn write(&self,file:&Self::OwnedFile,at:n::WritePosition,data:&[u8])->n::Result<n::WriteResult>{file.write(at,data,self.now)}
+    fn truncate_file(&self,file:&Self::OwnedFile,size:u64)->n::Result<()>{file.truncate(size,self.now)}
+    fn sync_file(&self,file:&Self::OwnedFile,data_only:bool)->n::Result<()>{file.sync(data_only)}
+    fn metadata(&self,file:&Self::OwnedFile)->n::Result<n::Metadata>{file.metadata()}
+    fn path_metadata(&self,_:&[u8],_:bool)->n::Result<n::Metadata>{Err(n::Error::Unsupported)}
+    fn relative_metadata(&self,_:&Self::OwnedFile,_:&[u8],_:bool)->n::Result<n::Metadata>{Err(n::Error::Unsupported)}
+    fn file_path(&self,_:&Self::OwnedFile,_:&mut[u8])->n::Result<usize>{Err(n::Error::Unsupported)}
+    fn is_terminal(&self,_:&Self::OwnedFile)->n::Result<bool>{Ok(false)}
+    fn clock(&self,_:n::Clock)->n::Result<n::Timestamp>{Err(n::Error::Unsupported)}
+    fn entropy(&self,_:&mut[u8])->n::Result<()>{Err(n::Error::Unsupported)}
+    fn component_id(&self)->n::ComponentId{self.component}
+    fn task_id(&self)->n::TaskId{self.task}
+    fn task_name(&self,_:n::TaskId,_:&mut[u8])->n::Result<usize>{Err(n::Error::Unsupported)}
+    fn diagnostic(&self,_:&[u8]){self.fatal()}
+    fn fatal(&self)->!{crate::component_runtime::fatal("ext4 libc probe")}
+    fn compare_park(&self,_:&AtomicI32,_:i32,_:Option<n::Duration>)->n::Result<()>{Err(n::Error::Unsupported)}
+    fn wake(&self,_:&AtomicI32,_:n::Wake)->n::Result<()>{Err(n::Error::Unsupported)}
+    fn yield_now(&self){self.fatal()}
+    fn exit_task(&self)->!{self.fatal()}
+}
+
+struct Table<'c,'h:'c> { host:&'h BootstrapHost, fds:Option<aluminos_libc_native_runtime::descriptors::Descriptors<File<'c,'h>,8,Directory<'h>>> }
+impl Drop for Table<'_,'_> {fn drop(&mut self){let _mask=Mask::new(self.host);drop(self.fds.take());}}
+
+pub fn qualify<'c,'h:'c>(host:&'h BootstrapHost,file:File<'c,'h>,directory:File<'c,'h>,now:n::Timestamp)->n::Result<()> {
+    use aluminos_libc_native_runtime::descriptors::{Descriptors,SeekFrom};
+    let backend=Probe{host,now,cpu:crate::arch::runtime::current_cpu_index().ok_or(n::Error::Denied)?,component:n::ComponentId::assigned(1)?,task:n::TaskId::assigned(1)?,_files:PhantomData};
+    // One client owns this local table; each operation pins under the mask and
+    // performs real disk I/O after releasing it, like Runtime::file_io.
+    let mut table=Table{host,fds:Some(Descriptors::default())};
+    let fds=table.fds.as_mut().ok_or(n::Error::Io)?;
+    {let _mask=backend.mask();fds.adopt(3,file,n::Access::ReadWrite)?;fds.adopt(4,directory,n::Access::Read)?;fds.duplicate(3,5,false)?;}
+    let io={let _mask=backend.mask();fds.prepare_io(3)?};
+    let result=(||{
+        let mut first=[0;2];if io.read(&backend,&mut first)?!=2||first!=[3,20]{return Err(n::Error::Io)}
+        // dup shares a cursor. A positional read must not advance it.
+        let (alias,positional)={let _mask=backend.mask();(fds.prepare_io(5)?,fds.prepare_pread(3,0,2)?)};
+        let result=(||{
+            let mut bytes=[0;2];if alias.read(&backend,&mut bytes)?!=2||bytes!=[37,54]{return Err(n::Error::Io)}
+            if positional.read(&backend,&mut bytes)?!=2||bytes!=first{return Err(n::Error::Io)}
+            if alias.seek(&backend,0,SeekFrom::Current)?!=4{return Err(n::Error::Io)}
+            alias.seek(&backend,0,SeekFrom::Start)?;
+            if alias.write(&backend,b"IO")?!=2{return Err(n::Error::Io)}
+            alias.seek(&backend,0,SeekFrom::Start)?;
+            if alias.read(&backend,&mut bytes)?!=2||&bytes!=b"IO"{return Err(n::Error::Io)}
+            alias.seek(&backend,0,SeekFrom::Start)?;alias.write(&backend,&first)?;
+            Ok(())
+        })();
+        {let _mask=backend.mask();drop(alias);drop(positional);}result?;
+        // A pinned description remains usable after every descriptor closes.
+        {let _mask=backend.mask();fds.close(3)?;fds.close(5)?;}
+        if io.seek(&backend,0,SeekFrom::Start)?!=0{return Err(n::Error::Io)}
+        let mut bytes=[0;2];if io.read(&backend,&mut bytes)?!=2||bytes!=first{return Err(n::Error::Io)}
+        Ok(())
+    })();
+    {let _mask=backend.mask();drop(io);}result?;
+    let listing={let _mask=backend.mask();fds.prepare_io(4)?};
+    let result=(||{
+        let mut bytes=[0u8;1024];let length=listing.read_entries(&backend,&mut bytes)?;
+        if length==0{return Err(n::Error::Io)}
+        let mut offset=0;let mut seen=0u8;let mut count=0u64;
+        while offset<length {
+            let record=&bytes[offset..length];if record.len()<20{return Err(n::Error::Io)}
+            let size=usize::from(u16::from_le_bytes([record[16],record[17]]));
+            if size<24||size%8!=0||size>record.len(){return Err(n::Error::Io)}
+            let end=record[19..size].iter().position(|&b|b==0).ok_or(n::Error::Io)?;
+            let (bit,kind)=match &record[19..19+end]{b"."=>(1,4),b".."=>(2,4),b"renamed"=>(4,4),b"hard"=>(8,8),b"soft"=>(16,10),_=>return Err(n::Error::Io)};
+            count+=1;if seen&bit!=0||record[18]!=kind||u64::from_le_bytes(record[..8].try_into().map_err(|_|n::Error::Io)?)==0||u64::from_le_bytes(record[8..16].try_into().map_err(|_|n::Error::Io)?)!=count{return Err(n::Error::Io)}
+            seen|=bit;offset+=size;
+        }
+        if seen!=31||count!=5{return Err(n::Error::Io)}
+        if listing.read_entries(&backend,&mut bytes)?!=0{return Err(n::Error::Io)}
+        listing.seek(&backend,0,SeekFrom::Start)?;
+        if listing.read_entries(&backend,&mut bytes)?!=length{return Err(n::Error::Io)}
+        Ok(())
+    })();
+    {let _mask=backend.mask();drop(listing);}result
+}

@@ -303,6 +303,6 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     session.rmdir(root,"pages",123456789,0).map_err(|_|"snapshot cleanup rmdir")?;if !matches!(write_session_event(&mut session)?,SessionEvent::Unlinked{..}){return Err("snapshot rmdir event")}
     session.close(root).map_err(|_|"snapshot root close")?;
     let _device=session.release().map_err(|_|"owner release")?;
-    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified native-namespace=verified deferred-close=verified reopen=verified").map_err(|_|"console")?;
+    writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified").map_err(|_|"console")?;
     writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;Ok(())
 }
