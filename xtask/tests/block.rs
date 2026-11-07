@@ -412,3 +412,30 @@ fn git_oracle_requires_real_repository_and_rejects_missing_head(){
     assert!(disk.prepare_git_step(7).is_err());
     debug(disk.path(),"rm /native/repository/HEAD".into());assert!(disk.verify().is_err());
 }
+
+#[test]
+fn sqlite_oracle_requires_persistent_rows_and_final_reclamation(){
+    let directory=directory();let mut disk=TestDisk::create_ext4_program(&directory).unwrap();
+    assert!(disk.prepare_sqlite_step(1).is_err());disk.prepare_sqlite_step(0).unwrap();
+    assert!(disk.prepare_sqlite_step(0).is_err());assert!(disk.verify().is_err());
+    let source=directory.join("reference.db");
+    let output=std::process::Command::new("python3").args(["-c",r#"
+import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as db:
+ db.execute('CREATE TABLE profile(origin TEXT PRIMARY KEY,value BLOB NOT NULL)')
+ db.executemany('INSERT INTO profile VALUES(?,?)',[('https://a.example',bytes.fromhex('000102ff')),('https://b.example',bytes.fromhex('040506')),('https://c.example',bytes(131089))])
+"#]).arg(&source).output().unwrap();assert!(output.status.success(),"{output:?}");
+    let disk_path=disk.path().to_owned();
+    let debug=|command:String|{
+        let output=std::process::Command::new("debugfs").args(["-w","-R"]).arg(command).arg(&disk_path).output().unwrap();
+        assert!(output.status.success(),"{output:?}");
+    };
+    debug(format!("write {} /native/profile.db",source.display()));disk.verify().unwrap();
+    disk.retain_sqlite_step().unwrap();assert!(directory.join("sqlite-step-0.raw").is_file());
+    let output=std::process::Command::new("python3").args(["-c","import sqlite3,sys; d=sqlite3.connect(sys.argv[1]); d.execute(\"UPDATE profile SET value=x'cc' WHERE origin='https://a.example'\"); d.commit(); d.close()"])
+        .arg(&source).output().unwrap();assert!(output.status.success());
+    debug("rm /native/profile.db".into());debug(format!("write {} /native/profile.db",source.display()));
+    assert!(disk.verify().is_err(),"integrity alone cannot prove committed data");
+    debug("rm /native/profile.db".into());
+    disk.prepare_sqlite_step(1).unwrap();disk.verify().unwrap();assert!(disk.prepare_sqlite_step(2).is_err());
+}

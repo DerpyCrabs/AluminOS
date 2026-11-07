@@ -21,13 +21,14 @@ static int sql(sqlite3 *db,const char *text)
     if(rc!=SQLITE_OK) fprintf(stderr,"SQLite rc=%d extended=%d: %s: %s\n",rc,sqlite3_extended_errcode(db),text,error?error:sqlite3_errmsg(db));
     sqlite3_free(error);return rc;
 }
-static int database_program(const char *directory)
+static int database_program(const char *directory,int phase)
 {
     char path[4096];CHECK(snprintf(path,sizeof(path),"%s/profile.db",directory)>0);
     sqlite3 *db=NULL,*other=NULL;
+    sqlite3_stmt *statement=NULL;
+    if(phase!=1){
     CHECK(sqlite3_open(path,&db)==SQLITE_OK);
     CHECK(sql(db,"PRAGMA journal_mode=DELETE; PRAGMA synchronous=EXTRA; CREATE TABLE profile(origin TEXT PRIMARY KEY,value BLOB NOT NULL)")==SQLITE_OK);
-    sqlite3_stmt *statement=NULL;
     CHECK(sqlite3_prepare_v2(db,"PRAGMA journal_mode",-1,&statement,NULL)==SQLITE_OK);
     CHECK(sqlite3_step(statement)==SQLITE_ROW && strcmp((const char*)sqlite3_column_text(statement,0),"delete")==0);
     CHECK(sqlite3_finalize(statement)==SQLITE_OK);
@@ -42,7 +43,8 @@ static int database_program(const char *directory)
     CHECK(sql(db,"ROLLBACK")==SQLITE_OK);
     CHECK(sql(other,"BEGIN IMMEDIATE; INSERT INTO profile VALUES('https://b.example',x'040506'); INSERT INTO profile VALUES('https://c.example',zeroblob(131089)); COMMIT")==SQLITE_OK);
     CHECK(sqlite3_close(other)==SQLITE_OK && sqlite3_close(db)==SQLITE_OK);
-    CHECK(sqlite3_open(path,&db)==SQLITE_OK);
+    }
+    CHECK(sqlite3_open_v2(path,&db,SQLITE_OPEN_READWRITE,NULL)==SQLITE_OK);
     CHECK(sqlite3_prepare_v2(db,"SELECT origin,hex(value) FROM profile WHERE origin!='https://c.example' ORDER BY origin",-1,&statement,NULL)==SQLITE_OK);
     CHECK(sqlite3_step(statement)==SQLITE_ROW);
     CHECK(strcmp((const char*)sqlite3_column_text(statement,0),"https://a.example")==0);
@@ -60,7 +62,7 @@ static int database_program(const char *directory)
     CHECK(sqlite3_step(statement)==SQLITE_ROW && strcmp((const char*)sqlite3_column_text(statement,0),"ok")==0);
     CHECK(sqlite3_step(statement)==SQLITE_DONE && sqlite3_finalize(statement)==SQLITE_OK);
     CHECK(sqlite3_close(db)==SQLITE_OK);
-    CHECK(unlink(path)==0);
+    if(phase!=0) CHECK(unlink(path)==0);
     return 0;
 }
 static int filesystem_program(const char *path)
@@ -206,7 +208,9 @@ static int filesystem_program(const char *path)
     for(unsigned i=9;i<4096;++i) CHECK(retained[i]==0);
     CHECK(munmap(retained,4096)==0);
     CHECK(fsync(dir) == 0 && close(dir) == 0);
-    int database_result=database_program(path);if(database_result)return database_result;
+#ifdef ALUMINOS_HOST_REFERENCE
+    int database_result=database_program(path,-1);if(database_result)return database_result;
+#endif
     CHECK(rmdir(path) == 0);
     return 0;
 }
@@ -230,7 +234,11 @@ static void exit_finalizer(void)
 }
 uint32_t aluminos_native_entry_v1(void)
 {
-    uint32_t result=(uint32_t)filesystem_program("/native/c-program");
+    struct stat persisted;int present=stat("/native/profile.db",&persisted);
+    if(present!=0 && errno!=ENOENT)return 1;
+    uint32_t result=0;
+    if(present!=0) result=(uint32_t)filesystem_program("/native/c-program");
+    if(!result) result=(uint32_t)database_program("/native",present==0?1:0);
     if (result) return result;
     if (mkdir("/native/exit-finalizer",0700) != 0) return 1;
     exit_file=open("/native/exit-open",O_RDWR|O_CREAT|O_EXCL,0600);

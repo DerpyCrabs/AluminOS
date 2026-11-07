@@ -553,6 +553,16 @@ fn current_browser_preflight(root: &Path, case: ImageCase) -> Result<()> {
 // Git commands run in fresh guests against one exclusively created disposable
 // volume. A failed stage stops the sequence and retains that disk as evidence.
 fn boot(root:&Path,invocation:&Path,inputs:&Path,arch:Arch,fat:&Path,case:ImageCase,timeout:Duration)->Result<()> {
+    if case==ImageCase::CxxExt4{
+        xtask::block::authenticate_sources_for_arch(root,arch)?;
+        let mut disk=xtask::block::TestDisk::create_ext4_program(fat.parent().ok_or("SQLite disk directory")?)?;
+        for step in 0..2{
+            disk.prepare_sqlite_step(step)?;
+            boot_once(root,invocation,inputs,arch,fat,case,timeout,Some(&mut disk))?;
+            disk.retain_sqlite_step()?;
+        }
+        return Ok(())
+    }
     if case!=ImageCase::GitExt4{return boot_once(root,invocation,inputs,arch,fat,case,timeout,None)}
     xtask::block::authenticate_sources_for_arch(root,arch)?;
     let mut disk=xtask::block::TestDisk::create_ext4_program_kind(fat.parent().ok_or("Git disk directory")?,true)?;
