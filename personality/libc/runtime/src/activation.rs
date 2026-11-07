@@ -244,6 +244,19 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         if !self.backend.is_current_context() { self.backend.fatal(); }
         self.backend.current_cpu().unwrap_or_else(|| self.backend.fatal())
     }
+    /// Retire process filesystem capabilities after finalizers have completed.
+    /// Native file drops enqueue retirement; the supervisor must still drain
+    /// the filesystem owner before claiming a clean unmount.
+    ///
+    /// # Safety
+    /// All application tasks and file operations must be quiescent. After a
+    /// successful call no application may use this runtime's filesystem API.
+    pub unsafe fn retire_files(&self)->Result<()> {
+        self.state(|s|{
+            if s.lifecycle.state()!=crate::lifecycle::State::Finished{return Err(Error::Busy)}
+            s.fds.retire()?;s.cwd=None;Ok(())
+        })
+    }
     pub(crate) fn check(&self) {
         if !self.admission.is_idle(self.cpu()) { self.backend.fatal(); }
     }

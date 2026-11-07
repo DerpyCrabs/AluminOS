@@ -15,6 +15,16 @@ static int filesystem_program(const char *path)
     CHECK(mkdir(path, 0700) == 0);
     int dir = open(path, O_RDONLY | O_DIRECTORY);
     CHECK(dir >= 0);
+    char cwd[4096], moved[4096];
+    CHECK(snprintf(moved, sizeof(moved), "%s-moved", path) > 0);
+    CHECK(chdir(path) == 0);
+    CHECK(getcwd(cwd, sizeof(cwd)) == cwd && strcmp(cwd, path) == 0);
+    CHECK(rename(path, moved) == 0);
+    CHECK(getcwd(cwd, sizeof(cwd)) == cwd && strcmp(cwd, moved) == 0);
+    CHECK(rename(moved, path) == 0);
+    CHECK(chdir("/") == 0 && fchdir(dir) == 0);
+    CHECK(getcwd(cwd, sizeof(cwd)) == cwd && strcmp(cwd, path) == 0);
+    CHECK(chdir("/") == 0);
     int old = openat(dir, "index", O_RDWR | O_CREAT | O_EXCL, 0600);
     CHECK(old >= 0);
     CHECK(write(old, "old", 3) == 3);

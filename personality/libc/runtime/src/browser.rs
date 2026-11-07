@@ -287,16 +287,19 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         self.check();
         let result = (|| {
             valid(out, size)?;
-            self.state(|s| {
-                if size <= s.cwd_len {
-                    return Err(Error::NameTooLong);
+            let mut bytes=[0;PATH_MAX];
+            let (cwd,cached)=self.state(|s|{
+                if let Some(cwd)=&s.cwd{(Some(Arc::clone(cwd)),0)}else{
+                    bytes[..s.cwd_len].copy_from_slice(&s.cwd_path[..s.cwd_len]);(None,s.cwd_len)
                 }
-                unsafe {
-                    core::ptr::copy_nonoverlapping(s.cwd_path.as_ptr(), out.cast(), s.cwd_len);
-                    out.add(s.cwd_len).write(0);
-                }
-                Ok(())
-            })
+            });
+            let result=if let Some(cwd)=&cwd{self.backend.file_path(cwd,&mut bytes)}else{Ok(cached)};
+            {let _mask=self.backend.mask();drop(cwd);}
+            let n=result?;
+            if n==0||n>=PATH_MAX||bytes[0]!=b'/'||bytes[..n].contains(&0){return Err(Error::Io)}
+            if size<=n{return Err(Error::NameTooLong)}
+            unsafe{core::ptr::copy_nonoverlapping(bytes.as_ptr(),out.cast(),n);out.add(n).write(0);}
+            Ok(())
         })();
         match result {
             Err(Error::NameTooLong) => 34,
@@ -399,6 +402,16 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             };
             { let _mask = self.backend.mask(); drop(cwd); }
             result
+        })())
+    }
+    pub fn fchdir(&self,fd:i32)->i32{
+        self.check();code((||{
+            let cwd=self.state(|s|s.fds.pin(fd))?;
+            let mut bytes=[0;PATH_MAX];
+            match self.validate_directory(&cwd,&mut bytes){
+                Ok(n)=>self.state(|s|{s.cwd=Some(cwd);s.cwd_path=bytes;s.cwd_len=n;Ok(())}),
+                Err(error)=>{let _mask=self.backend.mask();drop(cwd);Err(error)},
+            }
         })())
     }
     pub unsafe fn chdir(&self, path: *const c_char) -> i32 {

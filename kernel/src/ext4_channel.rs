@@ -147,6 +147,12 @@ impl<'c, 'h> File<'c, 'h> {
         self.channel.path_metadata_checked(self.thread,Some(self.id),path,follow,access)
     }
     pub fn relative_metadata(&self, path: &str, follow: bool) -> Result<Metadata, Error> { self.channel.relative_metadata(self.thread, self.id, path, follow) }
+    /// Return required byte length. A short output is left unchanged.
+    pub fn directory_path(&self,output:&mut[u8])->Result<usize,Error>{
+        let result=self.channel.call(self.thread,Request::DirectoryPath(self.id));
+        let _mask=Mask::new(self.channel.host);
+        match result?{SessionEvent::Path(bytes)=>{if bytes.len()<=output.len(){output[..bytes.len()].copy_from_slice(&bytes);}Ok(bytes.len())},_=>Err(Error::Corrupt)}
+    }
     pub fn metadata(&self) -> Result<Metadata, Error> { self.channel.metadata(self.thread, self.id) }
     pub fn sync(&self, data_only: bool) -> Result<(), Error> { self.channel.sync(self.thread, self.id, data_only) }
     pub fn write(&self, offset: Option<u64>, input: &[u8], seconds: u64, nanos: u32) -> Result<(usize, u64), Error> { self.channel.write(self.thread, self.id, offset, input, seconds, nanos) }

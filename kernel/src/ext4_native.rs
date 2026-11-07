@@ -248,6 +248,10 @@ impl<'c, 'h> File<'c, 'h> {
         self.directory_authority(false)?; destination.directory_authority(true)?; let (seconds,nanos)=mutation_time(now)?;
         self.inner.link(old,&destination.inner,new,seconds,nanos).map_err(error)
     }
+    pub fn directory_path(&self,output:&mut[u8])->native::Result<usize>{
+        let n=self.inner.directory_path(output).map_err(error)?;
+        if n>output.len(){return Err(Error::NameTooLong)}Ok(n)
+    }
     pub fn metadata(&self) -> native::Result<Metadata> { metadata(self.inner.metadata().map_err(error)?, self.storage, self.permissions) }
     pub fn snapshot_directory(&self) -> native::Result<Directory<'h>> {
         if !self.access.readable() { return Err(Error::Denied) }

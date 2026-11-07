@@ -972,6 +972,7 @@ mod production {
             match directory.resource { Resource::File(i) => self.with_files(|s| s.relative(i, bytes)), _ => Err(Error::NotDirectory) }
         }
         fn file_path(&self, file: &OwnedFile, out: &mut [u8]) -> Result<usize> {
+            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.directory_path(out)}
             self.check(); let _mask = IrqMask::new(self.host); self.validate(file)?;
             match file.resource { Resource::File(i) => self.with_files(|s| copy_output(s.objects.get(i).ok_or(Error::BadHandle)?.path.as_bytes(), out)), _ => Err(Error::Missing) }
         }

@@ -3801,3 +3801,45 @@ fn same_inode_rename_succeeds_without_io_or_metadata_changes(){
         let path=save_image(&state.borrow(),&format!("rename-same-inode-{dirty}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{check:?}");
     }
 }
+
+#[test]
+fn owner_directory_path_tracks_reparenting_and_retains_fifo_without_writes(){
+    use aluminos_ext4::{ReadSession,SessionEvent,Error,owner::{Owner,Request}};
+    fn call(owner:&mut Owner<Disk>,request:Request)->Result<SessionEvent,Error>{
+        let id=owner.submit(request).ok().unwrap();
+        for _ in 0..100000{if owner.poll(){let (done,result)=owner.take().unwrap();assert_eq!(done,id);return result}}
+        panic!("directory path did not complete")
+    }
+    let (disk,state)=setup();let (session,regular)=ReadSession::from_handle(open_file(clean_disk(disk))).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    let mut options=create_options();options.mode=0x41c0;
+    session.create(root,"parent",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+    session.open_directory("/parent").unwrap();let SessionEvent::Opened(parent)=session_event(&mut session)else{panic!("parent")};
+    session.create(parent,"child",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+    session.open_directory("/parent/child").unwrap();let SessionEvent::Opened(child)=session_event(&mut session)else{panic!("child")};
+    let mut owner=Owner::new(session).ok().unwrap();
+    assert!(matches!(call(&mut owner,Request::DirectoryPath(root)),Ok(SessionEvent::Path(p)) if p==b"/"));
+    assert!(matches!(call(&mut owner,Request::DirectoryPath(regular)),Err(Error::NotDirectory)));
+    let writes=state.borrow().writes;let flushes=state.borrow().flushes;
+    for _ in 0..80{assert!(matches!(call(&mut owner,Request::DirectoryPath(child)),Ok(SessionEvent::Path(p)) if p==b"/parent/child"));}
+    assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().flushes,flushes);
+    // Only one free handle: the walk opens its first parent, then exhausts
+    // capacity while opening the next. Its temporary descriptor must retire.
+    let mut occupied=Vec::new();for _ in 0..59{
+        let Ok(SessionEvent::Opened(file))=call(&mut owner,Request::Open{path:"/".into(),kind:aluminos_ext4::OpenKind::Directory,follow:true})else{panic!("fill handles")};occupied.push(file);
+    }
+    for _ in 0..3{assert!(matches!(call(&mut owner,Request::DirectoryPath(child)),Err(Error::Io(aluminos_block::Error::Resources))));assert!(!owner.failed());}
+    for file in occupied{assert!(matches!(call(&mut owner,Request::Close(file)),Ok(SessionEvent::Closed(id)) if id==file));}
+    assert!(matches!(call(&mut owner,Request::DirectoryPath(child)),Ok(SessionEvent::Path(p)) if p==b"/parent/child"));
+    let first=owner.submit(Request::DirectoryPath(child)).ok().unwrap();
+    let rename=owner.submit(Request::RenameNoReplace{source:parent,old:"child".into(),destination:root,new:"moved".into(),seconds:123456790,nanos:0}).ok().unwrap();
+    let last=owner.submit(Request::DirectoryPath(child)).ok().unwrap();
+    let mut results=Vec::new();for _ in 0..100000{if owner.poll(){results.push(owner.take().unwrap());if results.len()==3{break}}}
+    assert_eq!(results.len(),3);assert_eq!(results[0].0,first);assert_eq!(results[1].0,rename);assert_eq!(results[2].0,last);
+    assert!(matches!(&results[0].1,Ok(SessionEvent::Path(p)) if p==b"/parent/child"));
+    assert!(matches!(&results[1].1,Ok(SessionEvent::Renamed{..})));
+    assert!(matches!(&results[2].1,Ok(SessionEvent::Path(p)) if p==b"/moved"));
+    assert!(!owner.failed());assert_eq!(owner.reserved_payload(),0);
+    let mut session=owner.into_session().ok().unwrap();for id in [regular,root,parent,child]{session.close(id).unwrap();}
+    assert!(session.release().is_ok());
+}

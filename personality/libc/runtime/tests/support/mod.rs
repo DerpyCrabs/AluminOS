@@ -61,6 +61,8 @@ pub struct Backend {
     pub created_directories: RefCell<Vec<(Vec<u8>, Permissions)>>,
     pub metadata_error: Cell<Option<Error>>,
     pub path_error: Cell<Option<Error>>,
+    pub path_override: RefCell<Option<Vec<u8>>>,
+    pub path_hook: Cell<Option<fn(&Backend)>>,
     pub deny_search: Cell<bool>,
     pub mapping_hook: Cell<Option<fn(&Backend)>>,
     pub mapped_file: RefCell<Option<Vec<u8>>>,
@@ -104,7 +106,7 @@ impl Backend {
             rename_hook:Cell::new(None),renamed:RefCell::new(Vec::new()),rename_result:Cell::new(Ok(())),
             remove_hook:Cell::new(None), removed:RefCell::new(Vec::new()), remove_result:Cell::new(Ok(())),
             mkdir_hook: Cell::new(None), created_directories: RefCell::new(Vec::new()),
-            metadata_error: Cell::new(None), path_error: Cell::new(None), deny_search: Cell::new(false),
+            metadata_error: Cell::new(None), path_error: Cell::new(None), path_override:RefCell::new(None),path_hook:Cell::new(None), deny_search: Cell::new(false),
             mapping_hook: Cell::new(None),
             mapped_file: RefCell::new(None),
             terminal_hook: Cell::new(None), terminal_file: RefCell::new(None),
@@ -359,12 +361,13 @@ unsafe impl NativeServices for Backend {
         self.path_metadata(path, follow)
     }
     fn file_path(&self, file: &File, out: &mut [u8]) -> Result<usize> {
+        if let Some(hook)=self.path_hook.take(){hook(self);}
         assert_eq!(self.depth.get(),0);
         if self.reenter_metadata.get() { if let Some(hook) = self.hook.get() { hook(); } }
         if let Some(error) = self.path_error.get() { return Err(error) }
-        if out.len() < file.path.len() { return Err(Error::NameTooLong); }
-        out[..file.path.len()].copy_from_slice(&file.path);
-        Ok(file.path.len())
+        let changed=self.path_override.borrow();let path=changed.as_deref().unwrap_or(&file.path);
+        if out.len()<path.len(){return Err(Error::NameTooLong)}
+        out[..path.len()].copy_from_slice(path);Ok(path.len())
     }
     fn is_terminal(&self, file: &File) -> Result<bool> {
         assert_eq!(self.depth.get(),0);

@@ -229,6 +229,11 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         });
         Ok(result)
     }
+    pub(crate) fn retire(&mut self)->Result<()> {
+        if self.reserved.iter().any(|reserved|*reserved){return Err(Error::Busy)}
+        for i in 0..N{if self.fds[i].is_some(){self.close(i32::try_from(i).map_err(|_|Error::Overflow)?)?;}}
+        Ok(())
+    }
     pub fn close(&mut self, fd: i32) -> Result<()> {
         let index = Self::index(fd)?;
         let descriptor = self.fds[index].take().ok_or(Error::BadHandle)?;

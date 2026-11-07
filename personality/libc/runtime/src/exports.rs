@@ -295,6 +295,11 @@ macro_rules! export_runtime {
         }
         #[unsafe(no_mangle)]
         #[allow(unused_unsafe)]
+        pub unsafe extern "C" fn aluminos_libc_v1_Fchdir(fd:i32)->i32{
+            unsafe{$slot.get().fchdir(fd)}
+        }
+        #[unsafe(no_mangle)]
+        #[allow(unused_unsafe)]
         pub unsafe extern "C" fn aluminos_libc_v1_Dup(fd: i32, flags: i32, out: *mut i32) -> i32 {
             unsafe { $slot.get().duplicate(fd, flags, out) }
         }

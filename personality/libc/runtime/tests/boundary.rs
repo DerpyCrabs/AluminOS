@@ -212,6 +212,7 @@ fn c_boundary_semantics() {
         b.reenter_metadata.set(false);
         r.initialize(&[], &[init]).unwrap();
         assert_eq!(r.initialize(&[], &[]), Err(Error::Busy));
+        assert_eq!(r.retire_files(),Err(Error::Busy));
         assert_eq!(CALLBACKS.load(Ordering::Relaxed), 1);
         assert_eq!(aluminos_libc_v1_GetPid(), 19);
         assert_eq!(aluminos_libc_v1_FutexTid(), 23);
@@ -586,11 +587,25 @@ fn c_boundary_semantics() {
         b.deny_search.set(false); b.metadata_error.set(Some(Error::Io));
         assert_eq!(aluminos_libc_v1_Chdir(c"/dir".as_ptr()), 5); assert_cwd(b"/other");
         b.metadata_error.set(None); b.path_error.set(Some(Error::Io));
-        assert_eq!(aluminos_libc_v1_Chdir(c"/dir".as_ptr()), 5); assert_cwd(b"/other");
-        b.path_error.set(None);
+        assert_eq!(aluminos_libc_v1_Chdir(c"/dir".as_ptr()), 5);
+        let mut cwd_bytes=[0x55 as c_char;128];
+        assert_eq!(aluminos_libc_v1_GetCwd(cwd_bytes.as_mut_ptr(),cwd_bytes.len()),5);
+        assert_eq!(cwd_bytes,[0x55 as c_char;128]);
+        b.path_error.set(None);assert_cwd(b"/other");
         assert_eq!(aluminos_libc_v1_Chdir(c"/dir".as_ptr()), 0);
         b.relative_open_hook.set(Some(cwd_io_reentry));
         assert_eq!(aluminos_libc_v1_Chdir(c"child".as_ptr()), 0); assert_cwd(b"/dir/child");
+        *b.path_override.borrow_mut()=Some(b"/renamed/child".to_vec());assert_cwd(b"/renamed/child");
+        let mut short=[0x55 as c_char;4];assert_eq!(aluminos_libc_v1_GetCwd(short.as_mut_ptr(),short.len()),34);assert_eq!(short,[0x55 as c_char;4]);
+        *b.path_override.borrow_mut()=None;
+        let drops=b.files.get();b.path_hook.set(Some(change_cwd_during_mkdir));assert_cwd(b"/dir/child");
+        assert_eq!(b.files.get(),drops+1);assert_cwd(b"/other");
+        assert_eq!(aluminos_libc_v1_Fchdir(-1),9);assert_cwd(b"/other");
+        assert_eq!(aluminos_libc_v1_Open(c"/file".as_ptr(),0,0,&mut mapping_fd),0);
+        assert_eq!(aluminos_libc_v1_Fchdir(mapping_fd),20);assert_cwd(b"/other");assert_eq!(aluminos_libc_v1_Close(mapping_fd),0);
+        assert_eq!(aluminos_libc_v1_Open(c"/dir".as_ptr(),0,0,&mut mapping_fd),0);
+        b.deny_search.set(true);assert_eq!(aluminos_libc_v1_Fchdir(mapping_fd),13);assert_cwd(b"/other");b.deny_search.set(false);
+        assert_eq!(aluminos_libc_v1_Fchdir(mapping_fd),0);assert_eq!(aluminos_libc_v1_Close(mapping_fd),0);assert_cwd(b"/dir");
         b.reenter_metadata.set(false);
         aluminos_libc_v1_Yield();
         aluminos_libc_v1_Fini();
@@ -601,6 +616,8 @@ fn c_boundary_semantics() {
         assert_eq!(aluminos_libc_v1_Close(fd), 0);
         assert_eq!(aluminos_libc_v1_Close(10), 0);
         assert_eq!(aluminos_libc_v1_Close(10), 9);
+        let drops=b.files.get();assert_eq!(r.retire_files(),Ok(()));assert!(b.files.get()>drops);
+        let drops=b.files.get();assert_eq!(r.retire_files(),Ok(()));assert_eq!(b.files.get(),drops);
     }
 }
 #[test]

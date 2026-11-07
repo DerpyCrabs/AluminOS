@@ -20,6 +20,7 @@ pub enum Request {
     OpenRelativeChecked { parent: FileId, path: String, kind: crate::OpenKind, follow: bool, access: crate::OpenAccess },
     OpenRelative { parent: FileId, path: String, kind: crate::OpenKind, follow: bool },
     Metadata(FileId),
+    DirectoryPath(FileId),
     PathMetadataChecked { path: String, follow: bool, access: crate::OpenAccess },
     RelativeMetadataChecked { parent: FileId, path: String, follow: bool, access: crate::OpenAccess },
     PathMetadata { path: String, follow: bool },
@@ -57,6 +58,7 @@ impl Request {
         let amount = match self {
             Self::OpenRelativeChecked{path,..}|Self::OpenChecked{path,..}|Self::Open{path,..}|Self::OpenRelative{path,..}|Self::PathMetadataChecked{path,..}|Self::RelativeMetadataChecked{path,..}|Self::PathMetadata{path,..}|Self::RelativeMetadata{path,..} => string(path,4096)?,
             Self::Read{length,..} => { if *length>65536{return Err(Error::Unsupported)} *length },
+            Self::DirectoryPath(..) => 4096+2048*4,
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
             Self::ReadLinkChecked{name,..}|Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
             Self::OpenOrCreateChecked{name,..}|Self::CreateOpenChecked{name,..}|Self::CreateChecked{name,..}|Self::Create{name,..}|Self::CreateOpen{name,..}|Self::RemoveChecked{name,..}|Self::Remove{name,..} => string(name,255)?,
@@ -95,6 +97,7 @@ pub struct Owner<D:BlockDevice> {
     missing_create: bool,
     lookup_remove: Option<PendingRemove>,
     lookup_rename: Option<PendingRename>,
+    directory_path: Option<crate::owner_path::Path>,
     identity: u64,
     next: u64,
     payload: usize,
@@ -104,7 +107,7 @@ impl<D:BlockDevice> Owner<D> {
     pub fn new(session: WriteSession<D>) -> Result<Self,WriteSession<D>> {
         if !session.idle(){return Err(session)}
         let Ok(identity)=NEXT_OWNER.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)) else{return Err(session)};
-        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,create_open:None,lookup_create:None,missing_create:false,lookup_remove:None,lookup_rename:None,identity,next:1,payload:0,failed:false})
+        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,create_open:None,lookup_create:None,missing_create:false,lookup_remove:None,lookup_rename:None,directory_path:None,identity,next:1,payload:0,failed:false})
     }
     pub fn outstanding(&self)->usize {self.queued.len()+self.finished.len()+usize::from(self.active.is_some())}
     pub fn reserved_payload(&self)->usize {self.payload}
@@ -127,6 +130,18 @@ impl<D:BlockDevice> Owner<D> {
             match self.session.poll(){
                 Ok(None)=>{self.active=Some((id,charge));false},
                 Ok(Some(event))=>{
+                    if let Some(mut path)=self.directory_path.take(){
+                        match path.advance(&mut self.session,event){
+                            Ok(None)=>{self.directory_path=Some(path);self.active=Some((id,charge));return false},
+                            result=>{
+                                let cleanup=path.release(&mut self.session);
+                                if cleanup.is_err(){self.failed=true;}
+                                let result=result.and_then(|bytes|bytes.ok_or(Error::State)).and_then(|bytes|cleanup.map(|()|SessionEvent::Path(bytes)));
+                                self.complete(id,charge,result);return true
+                            }
+                        }
+                    }
+
                     if let Some(mut pending)=self.lookup_rename.take(){
                         let result=match event{
                             SessionEvent::Metadata(stat)=>pending.authorize(stat).and_then(|()|{
@@ -195,6 +210,7 @@ impl<D:BlockDevice> Owner<D> {
         }else{false}
     }
     fn complete(&mut self,id:RequestId,charge:usize,result:Result<SessionEvent,Error>){
+        if let Some(path)=self.directory_path.take(){if path.release(&mut self.session).is_err(){self.failed=true;}}
         self.create_open=None;self.lookup_create=None;self.missing_create=false;self.lookup_remove=None;self.lookup_rename=None;
         if !self.session.idle(){self.failed=true;}
         self.finished.push_back(Finished{id,charge,result});
@@ -232,6 +248,11 @@ impl<D:BlockDevice> Owner<D> {
             Request::Open{path,kind,follow}=>s.open_path_options(&path,kind,follow)?,
             Request::OpenRelativeChecked{parent,path,kind,follow,access}=>s.open_relative_checked(parent,&path,kind,follow,access)?,
             Request::OpenRelative{parent,path,kind,follow}=>s.open_relative_options(parent,&path,kind,follow)?,
+            Request::DirectoryPath(file)=>{
+                let path=crate::owner_path::Path::start(s,file)?;
+                if path.root(){return Ok(Some(SessionEvent::Path(alloc::vec![b'/'])))}
+                self.directory_path=Some(path);
+            },
             Request::Metadata(id)=>return s.metadata(id).map(|m|Some(SessionEvent::Metadata(m))),
             Request::PathMetadataChecked{path,follow,access}=>s.path_metadata_checked(&path,follow,access)?,
             Request::RelativeMetadataChecked{parent,path,follow,access}=>s.relative_metadata_checked(parent,&path,follow,access)?,
