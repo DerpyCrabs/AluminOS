@@ -290,6 +290,8 @@ class BrowserVolume:
         (directory/'boot-disk-build.log').write_bytes(result.stdout+result.stderr)
         self.manifest=directory/'boot-disk.json'
         self.manifest.write_text(json.dumps(json.loads(result.stdout.splitlines()[-1]),indent=2))
+        owner=self.root.stat()
+        os.chown(path,owner.st_uid,owner.st_gid)
         self.boot_path=path
         self.boot_identity=self.boot_path.stat()
 

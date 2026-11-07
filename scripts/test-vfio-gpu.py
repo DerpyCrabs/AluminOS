@@ -461,6 +461,8 @@ class AssignmentTests(unittest.TestCase):
             with patch.object(v,'run',side_effect=prepare):volume.prepare_boot(esp,root)
             first=volume.arguments()
             self.assertIn('boot-disk.raw',first[1])
+            self.assertEqual(volume.boot_path.stat().st_uid,root.stat().st_uid)
+            self.assertEqual(volume.boot_path.stat().st_gid,root.stat().st_gid)
             self.assertNotIn('browser-root.raw',first[1])
             self.assertEqual(volume.arguments(),first)
             self.assertIn('cache=writeback',first[1])

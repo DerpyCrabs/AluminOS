@@ -33,3 +33,23 @@ Runtime mounting requires the boot root GUID; it has no raw-volume fallback.
 
 Native physical storage on Mind still requires a controller driver after
 ExitBootServices; passing VM gates does not establish physical boot support.
+
+## Verified VM scope
+
+- Same-disk, four-CPU boot/write/reboot/read: Spark2 report `run.DRcMJDE9`
+  (x86_64) and Spark3 `run.Z8QM3kwm` (aarch64).
+- Upstream profile databases through the production partition mount: Spark2
+  `run.YV68zsHy`, write and reopen with host oracle/e2fsck.
+- Ladybird/A2000 in Mind's four-CPU VFIO VM: `run.E31p9R5s`, invocation
+  `run-1794060831699169016-317222`. Both cycle outcomes verify profile write/read,
+  rendered success pixels, GPU retirement, clean ext4 shutdown and SMP retirement.
+  The outer report retains an artifact-transfer failure: root-owned GPT images
+  were unreadable to rsync. Their ownership was corrected and the complete same
+  invocation was recovered without another VM run. The runner fix is covered
+  by host report `run.y65i68md`; the original failed report is preserved.
+
+All report names resolve beneath `target/remote-evidence/<runner>/`. The inspected
+second-boot scanout is `target/ext4-preflight/gpt-profile-read.png`. These results
+verify virtual disk boot plus real GPU use, not bare-metal boot or physical
+monitor observation. Physical media/controller work is deferred by the user
+until a separate medium is selected; host disks and BootOrder remain untouched.
