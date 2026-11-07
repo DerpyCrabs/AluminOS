@@ -13,6 +13,41 @@ pub fn metadata(source: aluminos_ext4::Metadata, storage: u64, permissions: Perm
         accessed: time(source.accessed)?, modified: time(source.modified)?, changed: time(source.changed)? })
 }
 
+/// Trusted mount binding. The runtime supplies volume identity, caller identity
+/// and maximum grants; path resolution stays serialized in the volume owner.
+/// This does not install a mount or authorize arbitrary callers to choose IDs.
+pub struct Mount<'c,'h>{
+    channel:&'c crate::ext4_channel::Channel<'h>,thread:&'c dyn aluminos_scheduler::Thread,
+    storage:u64,uid:u32,gid:u32,maximum:Permissions,
+}
+impl<'c,'h> Mount<'c,'h>{
+    pub fn new(channel:&'c crate::ext4_channel::Channel<'h>,thread:&'c dyn aluminos_scheduler::Thread,
+        storage:u64,uid:u32,gid:u32,maximum:Permissions)->Self{Self{channel,thread,storage,uid,gid,maximum}}
+    fn access(&self,options:native::OpenOptions)->native::Result<aluminos_ext4::OpenAccess>{
+        if options.truncate&&!options.access.writable()||options.access.readable()&&!self.maximum.read||options.access.writable()&&!self.maximum.write{return Err(Error::Denied)}
+        Ok(aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:if options.access.readable(){4}else{0}|if options.access.writable(){2}else{0}})
+    }
+    fn finish(&self,result:Result<crate::ext4_channel::File<'c,'h>,aluminos_ext4::Error>,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
+        let inner=match result{Ok(file)=>file,Err(aluminos_ext4::Error::NotFound) if options.create=>return Err(Error::Unsupported),Err(e)=>return Err(error(e))};
+        let stat=inner.metadata().map_err(error)?;
+        let shift=if self.uid==stat.uid{6}else if self.gid==stat.gid{3}else{0};let mode=(stat.mode>>shift)&7;
+        let grants=Permissions{read:self.maximum.read&&mode&4!=0,write:self.maximum.write&&mode&2!=0,execute:self.maximum.execute&&mode&1!=0};
+        File::open_existing(inner,self.storage,options,grants,now)
+    }
+    /// Existing inode open, including atomic path traversal and final DAC checks.
+    /// Missing O_CREAT is explicitly unsupported until owner-side path creation
+    /// can publish the new handle without a lookup/create race.
+    pub fn open(&self,path:&str,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
+        let access=self.access(options)?;
+        self.finish(self.channel.open_owned_checked(self.thread,path,aluminos_ext4::OpenKind::Any,options.follow_links,access),options,now)
+    }
+    pub fn open_relative(&self,parent:&File<'c,'h>,path:&str,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
+        if parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
+        let access=self.access(options)?;parent.directory_authority(false)?;
+        self.finish(parent.inner.open_relative_checked(path,aluminos_ext4::OpenKind::Any,options.follow_links,access),options,now)
+    }
+}
+
 /// Native file capability. The mount authority supplies effective grants after
 /// checking traversal and access; adopting a channel file does not grant rights.
 /// The inner owner retains the bounded, non-waiting deferred-close protocol.

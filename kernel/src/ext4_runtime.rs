@@ -236,8 +236,7 @@ fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thr
     {
     let options=aluminos_native_services::OpenOptions{access:Access::ReadWrite,create:false,exclusive:false,truncate:false,directory:false,follow_links:true,permissions:Permissions{read:false,write:false,execute:false}};
     let open=|path:&str,options:aluminos_native_services::OpenOptions,permissions|{
-        let inner=channel.open_owned_kind(thread,path,aluminos_ext4::OpenKind::Any,options.follow_links).map_err(|_|aluminos_native_services::Error::Io)?;
-        crate::ext4_native::File::open_existing(inner,1,options,permissions,now)
+        crate::ext4_native::Mount::new(channel,thread,1,1000,1000,permissions).open(path,options,now)
     };
     use aluminos_native_services::Error as NativeError;
     for (request,permissions,expected) in [
@@ -252,7 +251,16 @@ fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thr
     if !matches!(open("/native/work",options,grants),Err(NativeError::IsDirectory)){return Err("native writable directory open")}
     let opened_dir=open("/native/work",aluminos_native_services::OpenOptions{access:Access::Read,..options},grants).map_err(|_|"native generic directory open")?;
     if opened_dir.metadata().map_err(|_|"native directory open stat")?.kind!=aluminos_native_services::FileKind::Directory{return Err("native directory open kind")}
-    drop(opened_dir);
+    let mount=crate::ext4_native::Mount::new(channel,thread,1,1000,1000,grants);
+    let relative=mount.open_relative(&opened_dir,"created",options,now).map_err(|_|"mount relative open")?;
+    if relative.metadata().map_err(|_|"mount relative stat")?.object!=inode{return Err("mount relative identity")}
+    let foreign=crate::ext4_native::Mount::new(channel,thread,2,1000,1000,grants);
+    if !matches!(foreign.open_relative(&opened_dir,"created",options,now),Err(NativeError::Denied)){return Err("mount storage isolation")}
+    let readonly=crate::ext4_native::Mount::new(channel,thread,1,1000,1000,Permissions{write:false,..grants});
+    if !matches!(readonly.open_relative(&opened_dir,"created",options,now),Err(NativeError::Denied)){return Err("mount relative grant limit")}
+    if !matches!(mount.open("/native/work/missing",aluminos_native_services::OpenOptions{create:true,..options},now),Err(NativeError::Unsupported)){return Err("mount missing creation")}
+    if !matches!(mount.open("/native/soft",aluminos_native_services::OpenOptions{follow_links:false,..options},now),Err(NativeError::SymlinkLoop)){return Err("mount nofollow")}
+    drop(relative);drop(opened_dir);
     let truncated=open("/native/work/created",aluminos_native_services::OpenOptions{truncate:true,..options},grants).map_err(|_|"native truncating open")?;
     if file.metadata().map_err(|_|"native truncate alias stat")?.length!=0{return Err("native open truncate alias")}
     let mut empty=[0;1];if file.read_at(0,&mut empty).map_err(|_|"native truncate alias read")?!=0{return Err("native open truncate data")}
