@@ -1,7 +1,0 @@
-{
-  "argv": [
-    "ldd",
-    "/home/aluminos/linux-comparison/build/bin/Ladybird"
-  ],
-  "cwd": "/home/aluminos/linux-comparison"
-}

@@ -61,7 +61,7 @@ if [[ -n "$runner_override" ]]; then
     if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$action" == git-build || "$action" == engine-build || "$action" == build ) ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == mind ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$image_case" == smp-runtime && "$action" == run ]]; then :
+    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$image_case" == smp-runtime || "$image_case" == ext4-namespace ) && "$action" == run ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$image_case" == cxx || "$image_case" == cxx-ext4 || "$image_case" == profile-ext4 || "$image_case" == git-ext4 ) && "$action" == run ]]; then :
     elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$image_case" == browser-ext4 || "$image_case" == browser || "$image_case" == browser-google ) && "$action" == run && -n ${ALUMINOS_CURRENT_ENGINE:-} ]]; then :
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
@@ -203,7 +203,7 @@ if [[ "$2" == vfio || "$2" == vfio-setup ]]; then
 fi
 cargo_command=(cargo +nightly-2026-10-26)
 export RUST_BACKTRACE=1
-if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) && !( "$2" == run && "${5:-}" == smp-runtime && "$(hostname)" == spark-a862 ) && !( "$2" == run && ( "${5:-}" == cxx || "${5:-}" == cxx-ext4 || "${5:-}" == profile-ext4 || "${5:-}" == git-ext4 ) && "$(hostname)" == spark-a862 ) && !( "$2" == run && ( "${5:-}" == browser-ext4 || "${5:-}" == browser || "${5:-}" == browser-google ) && "$(hostname)" == spark-a862 && -n ${ALUMINOS_CURRENT_ENGINE:-} ) ]]; then
+if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) && !( "$2" == run && ( "${5:-}" == smp-runtime || "${5:-}" == ext4-namespace ) && "$(hostname)" == spark-a862 ) && !( "$2" == run && ( "${5:-}" == cxx || "${5:-}" == cxx-ext4 || "${5:-}" == profile-ext4 || "${5:-}" == git-ext4 ) && "$(hostname)" == spark-a862 ) && !( "$2" == run && ( "${5:-}" == browser-ext4 || "${5:-}" == browser || "${5:-}" == browser-google ) && "$(hostname)" == spark-a862 && -n ${ALUMINOS_CURRENT_ENGINE:-} ) ]]; then
     [[ "$(uname -m)" == x86_64 && "$(hostname)" == lunarempire ]] || { echo 'x86 execution requires mind' >&2; exit 2; }
     export CARGO_HOME="$HOME/Projects/AluminOS-mind/target/cargo-home"
     unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH

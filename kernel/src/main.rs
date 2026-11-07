@@ -22,6 +22,8 @@ mod block_guest;
 mod ext4_guest;
 #[cfg(feature="test-ext4-namespace")]
 mod ext4_runtime;
+#[cfg(feature="test-ext4-namespace")]
+mod ext4_smp;
 #[cfg(feature="native-ext4")]
 mod ext4_service;
 #[cfg(feature="test-ext4-namespace")]
@@ -871,7 +873,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             let running=unsafe{smp_runtime::start(smp_prepared,host,hooks)};
             smp_runtime_probe::run(running,host,frames,console,summary.psci)
         }
-        #[cfg(all(feature="test-smp-host",not(any(feature="test-smp-foreign",feature="test-browser-smp",feature="test-smp-runtime"))))]
+        #[cfg(all(feature="test-smp-host",not(any(feature="test-smp-foreign",feature="test-browser-smp",feature="test-smp-runtime",feature="test-ext4-namespace"))))]
         {
             writeln!(console,"AluminOS: SMP BEGIN cpus=4").expect("serial");
             let before=frames.availability();
@@ -951,10 +953,13 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             #[cfg(all(not(feature="test-ext4-namespace"),any(feature="test-ext4-read",feature="test-ext4-replay")))]
             let result=ext4_guest::run(namespace.block.take().expect("modern ext4 test block"),&mut console);
             #[cfg(feature="test-ext4-namespace")]
-            let result=ext4_guest::run(namespace.block.take().expect("modern ext4 test block"),host,frames,&mut console);
+            ext4_smp::run(smp_prepared,namespace.block.take().expect("modern ext4 test block"),host,frames,console,summary.psci);
+            #[cfg(not(feature="test-ext4-namespace"))]
+            {
             if let Err(error)=result {writeln!(console,"AluminOS: BLOCK FAIL {error}").ok();}
             writeln!(console,"AluminOS: TEST {}",if result.is_ok(){"PASS"}else{"FAIL"}).ok();
             console.drain().ok();board::exit(result.is_ok(),summary.psci);
+            }
         }
         if DISPLAY_CASE {
             assert_eq!(namespace.input_functions, 2, "desktop input PCI capabilities");

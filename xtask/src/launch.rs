@@ -67,6 +67,9 @@ pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> R
             }else{base.extend_from_slice(&args[i..i+2]);}i+=2;
         }
         if disk!=1 || device!=1{return Err("exactly one modern test disk required");}
+        if case==ImageCase::Ext4Namespace && arch==Arch::X86_64 {
+            return validate_base_for_case(arch,ImageCase::SmpRuntime,&base);
+        }
         return validate_base(arch,&base);
     }
     if case==ImageCase::Audio {
@@ -94,6 +97,9 @@ pub fn validate_base_for_case(arch: Arch, case: ImageCase, args: &[String]) -> R
     } else { validate_base(arch, args) }
 }
 pub fn contract_for_case(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if case==ImageCase::Ext4Namespace && arch==Arch::X86_64 {
+        return include_bytes!("../../board/qemu-q35/ext4-smp-launch-contract.txt");
+    }
     if matches!(case,ImageCase::Nvidia|ImageCase::NvidiaRetained) {
         assert_eq!(arch, Arch::X86_64);
         return include_bytes!("../../board/qemu-q35/nvidia-launch-contract.txt");

@@ -1,9 +1,0 @@
-{
-  "changed_members": [
-    "CoreLoop.cpp.o",
-    "EventLoop.cpp.o"
-  ],
-  "original_archive_sha256": "1c4d88c4e3651bee626c3161c23b6746672a3ed8b101502de9e627c981bdcac6",
-  "replacement_archive_sha256": "e53e29a6b97dea7e1a54d1480c7642a5c9a76d9fa153c1c3f23356e46a0676d1",
-  "old_source_unchanged": true
-}

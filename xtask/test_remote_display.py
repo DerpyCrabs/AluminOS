@@ -71,7 +71,7 @@ if sys.argv[-2] == os.environ['FIXTURE_PROJECT'] + '/':
             self.assertNotIn('--case', log.read_text())
 
     def test_nvidia_build_requires_shell_assets_before_remote_work(self):
-        env=dict(os.environ)
+        env=dict(os.environ,ALUMINOS_CURRENT_ENGINE='/fixture/manifest.json@'+'a'*64)
         env.pop('ALUMINOS_SHELL_ASSETS',None)
         result=subprocess.run(['bash',str(Path(__file__).parents[1]/'scripts/remote.sh'),
             'build','--target','x86_64','--case','browser-nvidia'],env=env,capture_output=True,text=True)
@@ -108,7 +108,7 @@ else:
             rsync.write_text('#!/bin/sh\nexit 0\n')
             rsync.chmod(0o755)
             log = root/'calls'
-            env = dict(os.environ, PATH=str(binary)+':'+os.environ['PATH'], FIXTURE_LOG=str(log))
+            env = dict(os.environ, PATH=str(binary)+':'+os.environ['PATH'], FIXTURE_LOG=str(log), ALUMINOS_CURRENT_ENGINE='/fixture/manifest.json@'+'a'*64)
             import json
             def forwarded():
                 args = json.loads(log.read_text().splitlines()[-1])
@@ -134,6 +134,9 @@ else:
                 self.assertEqual(forwarded(), ['run','aarch64','120',case,'','','0'])
                 result = subprocess.run(['bash',str(script),'run','--target','x86_64','--case',case],env=env,capture_output=True)
                 self.assertEqual(result.returncode,0 if case=='smp-runtime' else 2)
+            result = subprocess.run(['bash',str(script),'run','--runner','spark-2','--target','x86_64','--case','ext4-namespace'],env=env,capture_output=True)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertEqual(forwarded(), ['run','x86_64','120','ext4-namespace','','','0'])
             negative_env = dict(env, ALUMINOS_X86_SMP_NEGATIVE='1')
             result = subprocess.run(['bash',str(script),'run','--target','x86_64','--case','smp-memory'],env=negative_env,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
@@ -149,20 +152,19 @@ else:
                            ALUMINOS_SHELL_ASSETS=f"/runner/assets with spaces/$(touch {marker})",
                            ALUMINOS_SHELL_COMPILE_COMMANDS="/runner/read-only 'compiler'/commands.json",
                            ALUMINOS_AUDIO_BROWSER_MEMORY='8192', ALUMINOS_AUDIO_PLATFORM='/runner/normal.o@'+'a'*64,
-                           ALUMINOS_ARM_TRIAL_STORE='/runner/trials', ALUMINOS_ARM_BROWSER_CANDIDATE='accepted@'+'b'*64,
                            ALUMINOS_PAGE_LOAD='1')
             result = subprocess.run(['bash',str(script),'run','--target','aarch64','--case','browser-gpu','--runner','spark-1'],env=profile,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
             args = json.loads(log.read_text().splitlines()[-1])
             self.assertIn('spark-1',args)
-            self.assertEqual(forwarded(), ['run','aarch64','120','browser-gpu',profile['ALUMINOS_ARM_BROWSER_CANDIDATE'],'','0'])
+            self.assertEqual(forwarded(), ['run','aarch64','120','browser-gpu','','','0'])
             remote_args = args[args.index('--')+1:]
             remote_args[0] = str(root)
             cargo = binary/'cargo'
             cargo.write_text('''#!/usr/bin/env python3
 import json, os
 from pathlib import Path
-keys=['CARGO_BUILD_JOBS','ALUMINOS_SHELL','ALUMINOS_DERP_ORIGIN','ALUMINOS_SHELL_ASSETS','ALUMINOS_SHELL_COMPILE_COMMANDS','ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE','ALUMINOS_PAGE_LOAD','ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS','ALUMINOS_NATIVE_IDLE_POLICY']
+keys=['CARGO_BUILD_JOBS','ALUMINOS_SHELL','ALUMINOS_DERP_ORIGIN','ALUMINOS_SHELL_ASSETS','ALUMINOS_SHELL_COMPILE_COMMANDS','ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_CURRENT_ENGINE','ALUMINOS_PAGE_LOAD','ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS','ALUMINOS_NATIVE_IDLE_POLICY']
 Path(os.environ['PROFILE_LOG']).write_text(json.dumps({key:os.environ.get(key) for key in keys}))
 ''')
             cargo.chmod(0o755)
@@ -178,7 +180,7 @@ Path(os.environ['PROFILE_LOG']).write_text(json.dumps({key:os.environ.get(key) f
             actual = json.loads((root/'profile.json').read_text())
             self.assertEqual(actual['CARGO_BUILD_JOBS'],'2')
             for name in ['ALUMINOS_SHELL','ALUMINOS_DERP_ORIGIN','ALUMINOS_SHELL_ASSETS','ALUMINOS_SHELL_COMPILE_COMMANDS',
-                         'ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_ARM_TRIAL_STORE','ALUMINOS_ARM_BROWSER_CANDIDATE','ALUMINOS_PAGE_LOAD']:
+                         'ALUMINOS_AUDIO_BROWSER_MEMORY','ALUMINOS_AUDIO_PLATFORM','ALUMINOS_CURRENT_ENGINE','ALUMINOS_PAGE_LOAD']:
                 self.assertEqual(actual[name],profile[name])
             self.assertFalse(marker.exists())
             for value in [None, '0', '1', f'invalid $(touch {marker})']:

@@ -1,8 +1,0 @@
-{
-  "original_sha256": "2e62b88d785f8ad98643edb295c4509d1e08845da5e5ac1faca74a423814684c",
-  "corrected_sha256": "d7126c392a205bbbf26ac7eb2d80208b7115d001172ad5c34d70ed05364c2b5c",
-  "max_workers": 4,
-  "socket_timeout_seconds": 10,
-  "pending_admission": 1,
-  "reason": "Queue one accepted connection behind bounded workers rather than close excess Linux concurrent TLS handshakes; official asset bytes unchanged."
-}

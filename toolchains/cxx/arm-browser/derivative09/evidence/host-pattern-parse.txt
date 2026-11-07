@@ -1,5 +1,0 @@
-b'sans-serif' 0 b'sans'
-b'sans\\-serif' 0 b'sans-serif'
-b'serif' 0 b'serif'
-b'monospace' 0 b'monospace'
-host Fontconfig version 21500

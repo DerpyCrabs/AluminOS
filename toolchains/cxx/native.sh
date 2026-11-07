@@ -6,7 +6,7 @@ work=${CXX_WORK:-$HOME/Projects/AluminOS-cxx-entry}
 jobs=${CXX_JOBS:-8}
 [[ "$work" = /* && "$work" != *[[:space:]]* && "$jobs" =~ ^[1-8]$ ]] || exit 2
 port="$here/../../personality/libc"
-stage=${1:?headers|runtimes|deps|archives}
+stage=${1:?headers|runtimes|deps}
 arch=${2:?aarch64|x86_64}
 case "$arch" in aarch64|x86_64) ;; *) exit 2;; esac
 unset ALUMINOS_BUILD_RUNTIME CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH LIBRARY_PATH CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CMAKE_PREFIX_PATH
@@ -54,13 +54,6 @@ deps)
         cmake --build "$work/build/$arch-$dep" --parallel "$jobs"
         DESTDIR="$ALUMINOS_SYSROOT" cmake --install "$work/build/$arch-$dep"
     done
-    ;;
-archives)
-    cmake --fresh -S "$work/native-source/ladybird/Meta/Lagom" -B "$work/build/$arch-native-lagom" "${common[@]}" \
-        -DCMAKE_PREFIX_PATH="$ALUMINOS_SYSROOT/usr" -DALUMINOS_ARCHIVES_ONLY=ON -DLAGOM_TOOLS_ONLY=ON \
-        -DBUILD_SHARED_LIBS=OFF -DENABLE_SWIFT=OFF -DENABLE_LTO_FOR_RELEASE=OFF -DBUILD_TESTING=OFF \
-        -DCMAKE_DISABLE_FIND_PACKAGE_Backtrace=ON -DCMAKE_DISABLE_FIND_PACKAGE_cpptrace=ON
-    cmake --build "$work/build/$arch-native-lagom" --target AK LibCoreMinimal --parallel "$jobs"
     ;;
 *) exit 2;;
 esac

@@ -1,8 +1,0 @@
-{
-  "argv": [
-    "/home/aluminos/linux-comparison/vcpkg/vcpkg",
-    "list",
-    "--x-install-root=/home/aluminos/linux-comparison/build/vcpkg_installed"
-  ],
-  "cwd": "/home/aluminos/linux-comparison"
-}

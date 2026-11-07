@@ -15,3 +15,8 @@ Native service and personality contracts are described in
 [the runtime ABI](../../personality/libc/RUNTIME-ABI.md).
 Historical compile-only results remain in retained evidence and Git history;
 they do not describe the current browser's capabilities or deployment state.
+
+Shared native dependencies are built by `toolchains/cxx/dependencies.sh`;
+engine sources and Skia adapters are built and packaged only by `current/`.
+Retired recipes and their raw evidence were moved to ignored
+`target/retired-january-engine/`; Git history also preserves their sources.

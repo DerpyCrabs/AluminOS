@@ -31,12 +31,18 @@ replays a dirty journal.
 
 ## Important limits
 
-- The single-home x86 CPU `browser-ext4` launch uses ext4 for resources and the
-  frontend/profile filesystem. A real page writes localStorage and cookies,
-  then reads them in a fresh VM without rewriting; the host checks both HTTP
-  cookies, success pixels, exact SQLite rows/HSTS, resources and e2fsck. The
-  A2000/SMP deployment still uses RAM storage. The separate `profile-ext4` test
-  exercises upstream jars, not a browser page.
+- Ordinary A2000/SMP desktop uses ext4 for persistent profile state. On Mind,
+  four CPUs run the actual browser through profile write, clean shutdown and a
+  fresh read-only verification visit. Both cycles verify cookies/localStorage/HSTS,
+  pixels, zero retained handles/requests/dirty state and Linux e2fsck.
+  Evidence: `target/remote-evidence/mind/run.nIv1Dq8G/summary.md`.
+- `ext4-namespace` runs the ordinary owner on CPU0 and clients on CPU1/CPU2,
+  checking lock conflict/handoff and concurrent write/sync/read, followed by the
+  native namespace/libc/backend suite. Both architectures require four delivered
+  CPU timers/interrupts and joined clients, plus independent disk verification.
+  Final reports: `spark-2/run.6mTD1TsC` and `spark-3/run.Gi7IJaYS`. Guest execution
+  took about 20 s under cross-ISA x86 TCG and 9.5 s under ARM virtualization;
+  the watchdog is a ceiling and does not delay successful completion.
 - Native paths currently require UTF-8. Full Git workflows involving child
   processes are not qualified. Shared file mmap and blocking record locks are
   unsupported. Private mmap does not write changes back to disk.
@@ -131,7 +137,8 @@ the initial research roadmap. Arbitrary byte filenames, full agent-project Git
 workflows, equivalent Linux performance comparisons and whole-OS CPU/memory
 accounting remain future work. The durable-I/O and recovery claims come from
 the fault models and native/oracle checks above; successful browser restart
-alone cannot establish them. Production A2000/SMP storage deployment is separate.
+alone cannot establish them. Ordinary A2000/SMP storage deployment is covered by
+the two-cycle Mind report above.
 
 `browser-ext4` shares a QMP pump with diagnostic browser cases but has mandatory
 page, pixel and database checks. Its final `outcome.json` is authoritative.

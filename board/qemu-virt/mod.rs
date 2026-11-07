@@ -47,7 +47,7 @@ pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("google-launch-contract.txt");
 #[cfg(feature="test-network")]
 pub mod network;
 
-#[cfg(all(feature="test-smp",not(feature="test-network"),not(feature="test-smp-topology")))]
+#[cfg(all(feature="test-smp",not(feature="test-block"),not(feature="test-network"),not(feature="test-smp-topology")))]
 #[cfg(not(feature="test-browser-gpu"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-launch-contract.txt");
 

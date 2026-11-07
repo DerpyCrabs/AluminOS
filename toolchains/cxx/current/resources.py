@@ -75,14 +75,13 @@ def build(work, output):
     expected, filename, _ = (HERE/'source.lock').read_text().split()
     files = upstream(work/filename, expected)
     # Reuse the already qualified distro fonts, independently of the old engine.
-    legacy = ROOT/'personality/libc/browser-entry'
-    records = json.loads((legacy/'resources.lock.json').read_text())
+    records = json.loads((HERE/'fonts.lock.json').read_text())
     fonts = [r for r in records if r['source'].startswith('/usr/share/')]
     if not fonts:
         raise ValueError('Missing pinned system fonts')
     for record in fonts:
         files[record['destination'].lstrip('/')] = checked(Path(record['source']), record['sha256'])
-    files['res/fonts.conf'] = (legacy/'fonts.conf').read_bytes()
+    files['res/fonts.conf'] = (HERE/'fonts.conf').read_bytes()
     for line in (HERE/'data.lock').read_text().splitlines():
         expected, filename, _ = line.split()
         if filename == 'font-licenses/OFL.txt':

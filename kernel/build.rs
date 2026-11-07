@@ -200,30 +200,10 @@ fn main() {
                 assert!(names.contains(&required), "current GPU qualification requires {required}");
             }
         }
-        if !current_count.exists() && (env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() || env::var_os("CARGO_FEATURE_TEST_BROWSER_SKIA").is_some()) {
-            let work=PathBuf::from(env::var_os("ALUMINOS_MESA_WORK").expect("Skia native work"));
-            let entry=if env::var_os("CARGO_FEATURE_TEST_BROWSER_SKIA").is_some() {"ladybird/NativeGpuWork.o"} else {"ladybird/skia_native_probe.o"};
-            for name in [entry,"ladybird/PaintingSurface.o","ladybird/NativeSkiaBackend.o","libskia.a"] {
-                let path=work.join("skia-vulkan").join(name);
-                assert!(path.is_file());
-                println!("cargo:rustc-link-arg={}",path.display());
-                println!("cargo:rerun-if-changed={}",path.display());
-            }
-        }
-
-        if !current_count.exists() && env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() {
-            let work=PathBuf::from(env::var_os("ALUMINOS_MESA_WORK").unwrap()).join("skia-vulkan/ladybird");
-            let list=work.join("libraries.txt");
-            for name in fs::read_to_string(&list).expect("Gfx GPU probe dependencies").lines() {
-                assert!(!name.contains('/') && name.starts_with("liblagom-") && name.ends_with(".a"));
-                let path=work.join(name);
-                println!("cargo:rustc-link-arg={}",path.display());
-                println!("cargo:rerun-if-changed={}",path.display());
-            }
-            println!("cargo:rerun-if-changed={}",list.display());
+        if env::var_os("CARGO_FEATURE_TEST_SKIA_NVIDIA").is_some() || env::var_os("CARGO_FEATURE_TEST_BROWSER_SKIA").is_some() {
+            assert!(current_count.exists(), "Skia requires the current engine package");
         }
         for name in &names[..archive_count] {
-            if env::var_os("CARGO_FEATURE_TEST_BROWSER_SKIA").is_some() && *name=="libskia-raster-fonts.a" {continue;}
             println!("cargo:rustc-link-arg={}", inputs.join(name).display());
         }
         println!("cargo:rustc-link-arg=--end-group");

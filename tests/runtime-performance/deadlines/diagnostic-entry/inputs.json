@@ -1,8 +1,0 @@
-{
-  "diagnostic_only": true,
-  "official_score": false,
-  "original_entry_sha256": "c23e8ef0372f7e959297027845030090d47416f58e23359c58f14454f18aa633",
-  "source_sha256": "ab349c7872d4473cd28874dd1e805fbf7b2b60e2516c2e63b6fce9a8efe27721",
-  "archive_sha256": "993a5f5a92f30770d3343a42b0164a0062319d7d98f1ebd5dbb2d75901d2ef85",
-  "compiler_sha256": "4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1"
-}

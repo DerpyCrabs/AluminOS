@@ -1,8 +1,0 @@
-{
-  "base": "/home/crab/Projects/AluminOS-cxx-arm/refresh-03/liblagom-webview.a",
-  "base_sha256": "1c7be6438e07eae512642fa1f214cbe516fd9b3a180ad8ce53ab6c664c6aed7a",
-  "sha256": "a4fdc34ce71c1087747e271ca61a1549da21d8666340fe0f1cfd90d2c6fad1f6",
-  "changed_members": [
-    "CoreLoop.cpp.o"
-  ]
-}

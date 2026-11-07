@@ -1,9 +1,0 @@
-[
-  "/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/llvm-ar",
-  "rDs",
-  "/home/crab/Projects/AluminOS-cxx-arm/refresh-03/liblagom-webview.a",
-  "/home/crab/Projects/AluminOS-cxx-arm/refresh-03/CoreLoop.cpp.o",
-  "/home/crab/Projects/AluminOS-cxx-arm/refresh-03/EventLoop.cpp.o",
-  "/home/crab/Projects/AluminOS-cxx-arm/refresh-03/NativeView.cpp.o",
-  "/home/crab/Projects/AluminOS-cxx-arm/refresh-03/Engine.cpp.o"
-]

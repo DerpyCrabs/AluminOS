@@ -547,7 +547,6 @@ version = 1
 
 "kernel/src/deadline_trace.rs" = 0 # Diagnostic phase accounting, safe only.
 
-"tests/runtime-performance/deadlines/trace_tests.rs" = 0 # Host-only accounting fixture.
 
 "drivers/virtio/src/gpu.rs" = 1 # ADR0121: certified original-Image DMA mapper contract.
 "drivers/virtio/tests/gpu.rs" = 2 # ADR0121: simulator mapping contract and simulated DMA address.
@@ -633,8 +632,6 @@ version = 1
 "tests/desktop-media/idle_counters.rs" = 0
 "xtask/src/x86_inputs.rs" = 0 # Explicit host input forwarding; payload pins unchanged.
 "xtask/tests/x86_inputs.rs" = 0
-"xtask/src/x86_candidate.rs" = 0 # Closed separately authenticated candidate selection.
-"xtask/tests/x86_candidate.rs" = 0
 "tests/shell-replay/fixtures/interaction-service.rs" = 3 # Test-only single-owner NativeServices and authentic C ABI exports.
 
 # Native-capacity actual-body host fixtures; no native/production unsafe.
@@ -736,7 +733,6 @@ version = 1
 
 "ui/desktop/tests/resizable_transaction.rs" = 0
 
-"toolchains/cxx/arm-browser/parser-abort/fixtures/native.rs" = 2 # Test-only owner/mask adapter and its exported initializer.
 "kernel/src/ux_trace.rs" = 0 # Bounded atomic observations, no unsafe memory access.
 "kernel/src/shell_frames.rs" = 0
 
@@ -826,3 +822,6 @@ version = 1
 "services/filesystem/tests/locks.rs" = 0
 
 "personality/libc/runtime/src/file_locks.rs" = 3 # Caller-owned flock input/output; no retained foreign pointer.
+
+"kernel/src/ext4_smp.rs" = 1 # ADR0136: transfer boot-owned MP lease into existing SMP runtime.
+"kernel/src/ext4_native.rs" = 0 # Safe native service adapter.

@@ -67,7 +67,7 @@ pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("gpu-launch-contract.txt");
 #[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-launch-contract.txt");
 
-#[cfg(all(feature="test-smp",not(feature="test-network")))]
+#[cfg(all(feature="test-smp",not(feature="test-block"),not(feature="test-network")))]
 #[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia")))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-launch-contract.txt");
 
@@ -131,7 +131,7 @@ pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-nvidia-launch-contract.t
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("ext4-read-launch-contract.txt");
 
 #[cfg(feature="test-ext4-replay")]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("ext4-replay-launch-contract.txt");
+pub const LAUNCH_CONTRACT:&[u8]=if cfg!(feature="test-ext4-namespace") {include_bytes!("ext4-smp-launch-contract.txt")} else {include_bytes!("ext4-replay-launch-contract.txt")};
 
 #[cfg(feature="test-cxx-ext4")]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("cxx-ext4-launch-contract.txt");

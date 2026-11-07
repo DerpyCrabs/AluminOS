@@ -1,3 +1,0 @@
-changed archives: ['libaluminos-browser-entry.a']
-original descriptor: d9314e4d8d6812fa186f252c0279e688d87534f815feaf4d85e6ba00693b235c
-bridge unchanged: True resources unchanged: True

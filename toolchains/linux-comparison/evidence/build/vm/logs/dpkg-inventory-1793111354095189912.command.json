@@ -1,7 +1,0 @@
-{
-  "argv": [
-    "dpkg-query",
-    "-W"
-  ],
-  "cwd": "/home/aluminos/linux-comparison"
-}

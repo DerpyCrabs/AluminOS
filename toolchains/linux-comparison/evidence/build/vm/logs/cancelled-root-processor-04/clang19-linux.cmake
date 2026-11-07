@@ -1,6 +1,0 @@
-set(CMAKE_C_COMPILER "/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang" CACHE FILEPATH "" FORCE)
-set(CMAKE_CXX_COMPILER "/home/aluminos/linux-comparison/tools/host/usr/lib/llvm-19/bin/clang++" CACHE FILEPATH "" FORCE)
-set(CMAKE_C_FLAGS_INIT "-march=armv8-a")
-set(CMAKE_CXX_FLAGS_INIT "-march=armv8-a")
-set(CMAKE_SYSTEM_PROCESSOR aarch64 CACHE STRING "")
-include("/home/aluminos/linux-comparison/vcpkg/scripts/toolchains/linux.cmake")

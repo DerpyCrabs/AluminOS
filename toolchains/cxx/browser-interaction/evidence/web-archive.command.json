@@ -1,7 +1,0 @@
-[
-  "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/llvm-ar",
-  "rD",
-  "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-interaction/liblagom-web.a",
-  "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-interaction/Document.cpp.o",
-  "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-browser-interaction/FormAssociatedElement.cpp.o"
-]

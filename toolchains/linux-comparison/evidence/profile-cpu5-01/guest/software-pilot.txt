@@ -1,2 +1,0 @@
-[ perf record: Woken up 1 times to write data ]
-[ perf record: Captured and wrote 0.034 MB /home/aluminos/linux-comparison/runtime/profile-cpu5-01/software-pilot.data (178 samples) ]

@@ -1,6 +1,0 @@
-[
-  "/home/crab/Projects/AluminOS-cxx-entry/host/usr/lib/llvm-19/bin/llvm-ar",
-  "rD",
-  "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-memory/restore/liblagom-core.a",
-  "/home/crab/Projects/AluminOS-cxx-entry/build/x86_64-native-memory/restore/AnonymousBuffer.cpp.o"
-]

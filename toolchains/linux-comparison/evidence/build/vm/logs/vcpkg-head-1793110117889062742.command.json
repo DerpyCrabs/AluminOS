@@ -1,8 +1,0 @@
-{
-  "argv": [
-    "git",
-    "rev-parse",
-    "HEAD"
-  ],
-  "cwd": "/home/aluminos/linux-comparison/vcpkg"
-}

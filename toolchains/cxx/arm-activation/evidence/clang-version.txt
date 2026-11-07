@@ -1,4 +1,0 @@
-Ubuntu clang version 19.1.1 (1ubuntu1~24.04.2)
-Target: aarch64-unknown-linux-gnu
-Thread model: posix
-InstalledDir: /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin

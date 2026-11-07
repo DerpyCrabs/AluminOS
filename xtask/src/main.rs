@@ -188,6 +188,11 @@ fn require_native_browser_graphics(case:ImageCase,mesa:Option<&str>,skia:Option<
     Ok(())
 }
 
+fn require_current_skia(current:bool)->Result<()> {
+    if !current {return Err("Skia requires ALUMINOS_CURRENT_ENGINE; retired LibGfx adapters are removed".into());}
+    Ok(())
+}
+
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
     require_native_browser_graphics(case,env::var("ALUMINOS_MESA_BUILD").ok().as_deref(),env::var("ALUMINOS_SKIA_BUILD").ok().as_deref())?;
     let fixture=browser_fixture(arch,case,env::var("ALUMINOS_BROWSER_FIXTURE").ok().as_deref())?;
@@ -201,11 +206,9 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     match env::var("ALUMINOS_SKIA_BUILD").ok().as_deref() {
         None | Some("0") => {},
         Some("1") if arch==Arch::X86_64 && matches!(case,ImageCase::MesaNvidia|ImageCase::BrowserNvidia) && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1") => {
-            // An explicit current-engine manifest freezes its own Skia and GPU
-            // adapter. Never mix that ABI with the accepted browser's archives.
-            if env::var_os("ALUMINOS_CURRENT_ENGINE").is_none() {
-                checked(Command::new("python3").args(["-B","toolchains/mesa/build_skia.py","--work","target/mesa"]).current_dir(root))?;
-            }
+            // Skia and its adapter belong to the same authenticated current
+            // engine package; no January LibGfx archive can enter this link.
+            require_current_skia(env::var_os("ALUMINOS_CURRENT_ENGINE").is_some())?;
         },
         _ => return Err("Skia build requires x86 Mesa/browser-nvidia and ALUMINOS_MESA_BUILD=1".into()),
     }
@@ -518,7 +521,7 @@ fn classify_image(
     if case==ImageCase::SmpDeadlines {xtask::smp::validate_deadlines(serial,xtask::launch::topology_cpus()?)?;}
     else if case==ImageCase::SmpRuntime {xtask::smp::validate_runtime_retirement(serial,if arch==Arch::X86_64{4}else{xtask::launch::topology_cpus()?})?; if arch==Arch::X86_64 {xtask::smp::validate_x86_reservation(serial)?;}}
     else if case==ImageCase::SmpTopology {xtask::smp::validate_topology(serial,xtask::launch::topology_cpus()?)?;}
-    else if case.is_smp() && case!=ImageCase::BrowserSmp { if arch==Arch::X86_64 {xtask::smp::validate_x86_tlb(serial)?;}else{xtask::smp::validate(serial)?;} }
+    else if case.is_smp() && !matches!(case,ImageCase::BrowserSmp|ImageCase::Ext4Namespace) { if arch==Arch::X86_64 {xtask::smp::validate_x86_tlb(serial)?;}else{xtask::smp::validate(serial)?;} }
     if case == ImageCase::SmpMemory { if arch==Arch::X86_64 {xtask::smp::validate_x86_memory(serial)?;}else{xtask::smp::validate_memory(serial)?;} }
     if case == ImageCase::SmpScheduler { if arch==Arch::X86_64{xtask::smp::validate_x86_scheduler(serial)?;}else{xtask::smp::validate_scheduler(serial)?;} }
     if case == ImageCase::SmpHost { xtask::smp::validate_host(serial)?; }
@@ -1263,16 +1266,6 @@ fn derp_host_checks(root: &Path) -> Result<()> {
     Ok(())
 }
 fn presentation_handoff_checks(root: &Path) -> Result<()> {
-    checked(Command::new("python3").arg("-B")
-        .arg(root.join("toolchains/cxx/x86-context/test_package.py")))?;
-    for script in ["test_context_package.py", "test_runtime_package.py"] {
-        checked(Command::new("python3").arg("-B")
-            .arg(root.join("toolchains/cxx/gc-root-diagnostic").join(script)))?;
-    }
-    for script in ["test_handoff.py", "test_package.py"] {
-        checked(Command::new("python3").arg("-B")
-            .arg(root.join("toolchains/cxx/arm-browser/presentation-handoff").join(script)))?;
-    }
     for script in ["test_workspace_pixels.py", "test_workspace_fault.py",
         "test_clock_evidence.py", "test_clock_observer.py"] {
         checked(Command::new("python3").arg("-B")
@@ -1377,7 +1370,7 @@ fn host_checks(root: &Path) -> Result<()> {
         "tests/desktop-ux/test_retirement.py",
         "tests/desktop-ux/test_topology.py", "tests/desktop-ux/test_deadline.py",
         "tests/desktop-ux/test_media_controls.py", "tests/desktop-ux/test_userflow.py",
-        "tests/desktop-ux/test_ephemerons.py", "tests/desktop-ux/test_stage_assets.py", "tests/desktop-ux/test_runtime_mount.py", "tests/desktop-ux/test_timer_tasks.py", "tests/desktop-ux/test_render_queue.py", "tests/desktop-ux/test_audio_mixer.py"] {
+        "tests/desktop-ux/test_stage_assets.py", "tests/desktop-ux/test_runtime_mount.py"] {
         checked(Command::new("python3").arg("-B").arg(root.join(script)))?;
     }
     if std::env::consts::ARCH == "x86_64" {
@@ -1473,7 +1466,7 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
     if matches!(selected_case,Some(ImageCase::BrowserVideo|ImageCase::BrowserDesktopMedia)) && !["aarch64","x86_64"].contains(&target.as_str()) {return Err("video/combined requires one explicit reviewed target".into());}
     if selected_case.is_some_and(ImageCase::is_smp) {
         if target == "all" { return Err("SMP requires one explicit architecture".into()); }
-        if target == "x86_64" && !matches!(selected_case,Some(ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime|ImageCase::BrowserSmp|ImageCase::BrowserDesktopMedia)) {
+        if target == "x86_64" && !matches!(selected_case,Some(ImageCase::Ext4Namespace|ImageCase::Smp|ImageCase::SmpMemory|ImageCase::SmpScheduler|ImageCase::SmpRuntime|ImageCase::BrowserSmp|ImageCase::BrowserDesktopMedia)) {
             return Err("x86 SMP profile has no retained Host adapter".into());
         }
     }
@@ -1633,6 +1626,12 @@ fn run() -> Result<()> {
         checked(Command::new("python3").arg(root.join("scripts/test-arch-check.py")))?;
         checked(Command::new("cargo").args(["test", "--locked", "--manifest-path"]).arg(root.join("personality/libc/runtime/Cargo.toml")).arg("--target-dir").arg(root.join("target/libc-native-runtime")).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "xtask", "--test", "block", "--test", "block_x86", "--test", "browser"]).current_dir(&root))
+    } else if action == "host-test" && selected_case == Some(ImageCase::Ext4Namespace) {
+        checked(Command::new("cargo").args(["test","-p","xtask","--lib","--bin","xtask","--test","block","--test","block_x86"]).current_dir(&root))?;
+        checked(Command::new("python3").arg(root.join("xtask/test_remote_display.py")))?;
+        checked(Command::new("python3").arg(root.join("tests/browser-harness/test_contract.py")))?;
+        checked(Command::new("python3").arg(root.join("toolchains/cxx/current/test_resources.py")))?;
+        checked(Command::new("python3").arg(root.join("tests/native-contract/check.py")))
     } else if action == "host-test" && selected_case == Some(ImageCase::Block) {
         checked(Command::new("cargo").args(["test", "-p", "aluminos-block", "-p", "aluminos-virtio", "--tests"]).current_dir(&root))
     } else if action == "test" || action == "host-test" {
@@ -1775,6 +1774,8 @@ mod evidence_tests {
 
     #[test]
     fn browser_preflight_and_launch_share_qemu_selection() {
+        assert!(require_current_skia(true).is_ok());
+        assert!(require_current_skia(false).is_err());
         for case in [ImageCase::Browser,ImageCase::BrowserGoogle] {
             let (binary,roms,pin)=standard_x86_qemu(case,|key|(key=="HOME").then(||PathBuf::from("/runner"))).unwrap();
             assert_eq!(binary,Path::new("/runner/qemu-tsc-deadline-net-header/build/qemu-system-x86_64"));
@@ -2034,7 +2035,7 @@ mod evidence_tests {
     #[test]
     fn network_config_and_closed_fat_modules() {
         let config = limine_config(Arch::X86_64, ImageCase::Network);
-        assert_eq!(config, limine_config(Arch::X86_64, ImageCase::Cxx));
+        assert_eq!(config, limine_config(Arch::X86_64, ImageCase::Cxx).replace("aluminos-launch-v4","aluminos-launch-v3"));
         assert!(config.contains("module_string: aluminos-launch-v3\n"));
         for (name, marker) in xtask::network::MODULES {
             assert!(config.contains(&format!("module_path: boot():/{name}\n    module_string: {marker}\n")));

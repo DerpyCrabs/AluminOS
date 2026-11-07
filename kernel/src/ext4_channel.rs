@@ -215,7 +215,7 @@ impl Drop for DirectorySnapshot<'_> {
 
 pub struct Channel<'a> {
     home: ThreadId,
-    clients: Option<&'static crate::personality_backend::NativeSchedulerAccess>,
+    clients: Option<&'static aluminos_scheduler::home::Homes<crate::thread_runtime::ClockIrq<'static>>>,
     sealed: AtomicBool,
     host: &'a BootstrapHost,
     mailbox: spin::Mutex<Mailbox>,
@@ -238,7 +238,7 @@ impl<'a> Channel<'a> {
     /// the same scheduler registry as the fixed device owner.
     pub fn share(&mut self,clients:&'static crate::personality_backend::NativeSchedulerAccess)->Result<(),Error>{
         if clients.current().map(|s|s.scheduler_id()).ok()!=Some(self.home){return Err(Error::State)}
-        self.clients=Some(clients);Ok(())
+        self.clients=match clients {aluminos_scheduler::home::Access::Homes(homes)=>Some(*homes),aluminos_scheduler::home::Access::Local(_)=>None};Ok(())
     }
     fn admits(&self,thread:&dyn Thread)->bool{
         match self.clients {

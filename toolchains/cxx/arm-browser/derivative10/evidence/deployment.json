@@ -1,9 +1,0 @@
-{
-  "base": "/home/crab/Projects/AluminOS-cxx-arm-activation/inputs-09",
-  "inputs": "/home/crab/Projects/AluminOS-cxx-arm-activation/inputs-10",
-  "changed_archives": [
-    "libaluminos-browser-entry.a"
-  ],
-  "archive_sha256": "8ec46aa647267c1add5de65cd8a8a94ac69dd29699f24c72dda16e5d0e8d0e53",
-  "unchanged_archives": 75
-}

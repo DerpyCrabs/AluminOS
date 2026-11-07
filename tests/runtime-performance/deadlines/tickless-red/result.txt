@@ -1,9 +1,0 @@
-case=SmpDeadlines
-expected=Pass
-exit=Some(0)
-timeout=false
-lifecycle=Lifecycle { shutdowns: ["host-signal"], rejected_event: false }
-display=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }
-input=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }
-text=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }
-result=Err("missing or conflicting serial result markers")

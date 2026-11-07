@@ -14,12 +14,28 @@ class Contract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)/'must-not-be-created'
             env = dict(os.environ, CXX_WORK=str(work))
-            for stage in ('js', 'gfx', 'media', 'native-browser', 'web-prerequisites', 'web-syntax', 'web-full-probe'):
-                result = subprocess.run(['bash', str(ROOT/'toolchains/cxx/browser.sh'), stage, 'x86_64'],
+            for stage in ('js', 'gfx', 'media', 'native-browser', 'web-prerequisites', 'web-syntax', 'web-full-probe', 'host-tools'):
+                result = subprocess.run(['bash', str(ROOT/'toolchains/cxx/dependencies.sh'), stage, 'x86_64'],
                                         env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn('Unknown dependency stage', result.stderr)
                 self.assertFalse(work.exists())
+
+    def test_sdk_has_no_retired_engine_and_dependency_sources_exist(self):
+        native = (ROOT/'toolchains/cxx/native-prepare.py').read_text()
+        self.assertNotIn("'ladybird'", native)
+        self.assertNotIn('ladybird.tar.gz', (ROOT/'toolchains/cxx/artifacts.lock').read_text())
+        for name in ('native.sh', 'entry.sh', 'dependencies.sh'):
+            source = (ROOT/'toolchains/cxx'/name).read_text()
+            self.assertNotIn('Meta/Lagom', source)
+            self.assertNotIn('197c851802f23cf956800d8dfe5083e18a424490', source)
+        import re
+        source = (ROOT/'toolchains/cxx/dependencies.sh').read_text()
+        includes = re.findall(r'source "\$here/([^"\n]+)"', source)
+        self.assertIn('image-dependencies.sh', includes)
+        for name in includes:
+            self.assertTrue((ROOT/'toolchains/cxx'/name).is_file(), name)
+        self.assertIn('build_webp()', (ROOT/'toolchains/cxx/image-dependencies.sh').read_text())
 
     def test_remote_shell_input_selector_is_forwarded_literally(self):
         # Exercise the real outer wrapper without opening SSH or running Cargo.
@@ -60,6 +76,7 @@ else:
         self.assertIn('toolchains/cxx/current/freeze.py', source)
         for retired in ('toolchains/cxx/browser-inputs.py', 'toolchains/cxx/arm-activation/browser-inputs.py'):
             self.assertNotIn(retired, source)
+            self.assertFalse((ROOT/retired).exists())
         self.assertLess(source.index('toolchains/cxx/current/freeze.py'), source.index('let fat = build(&source'))
         self.assertIn('invocation.join("browser-kernel.elf")', source)
         self.assertIn('image_files.push(fat.join("browser-resources.tar"))', source)

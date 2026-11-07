@@ -14,8 +14,8 @@ import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[2]
-PATCH = ROOT/'toolchains/cxx/arm-browser/derivative13/recipe/reactivation.patch'
-TEST = ROOT/'toolchains/cxx/arm-browser/derivative13/tests/reactivation.cpp'
+PATCH = ROOT/'toolchains/cxx/libc-frg/reactivation.patch'
+TEST = ROOT/'toolchains/cxx/libc-frg/reactivation.cpp'
 EVIDENCE = ROOT/'personality/libc/native-entry/evidence/sections-x86_64/04'
 BRIDGE_COMMAND = ROOT/'personality/libc/runtime/evidence/bridge-command.json'
 RECORDED = '/home/crab/Projects/AluminOS-cxx-entry'

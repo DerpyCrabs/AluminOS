@@ -27,7 +27,7 @@ for lock in ('artifacts.lock', 'native-artifacts.lock'):
 # compiler-rt is not needed to compile these archives; its unresolved helpers
 # remain in the symbol inventory. Do not build unrelated runtime components.
 trees = {
-    'ladybird': 'ladybird.tar.gz', 'mlibc': 'mlibc.tar.gz',
+    'mlibc': 'mlibc.tar.gz',
     'simdutf': 'simdutf.tar.gz', 'fastfloat': 'fastfloat.tar.gz',
     'llvm/cmake': 'cmake-19.1.1.src.tar.xz',
     'llvm/runtimes': 'runtimes-19.1.1.src.tar.xz',
@@ -63,7 +63,7 @@ for name, archive in trees.items():
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(Path(tmp) / top), dest)
     print(f'{archive}: SHA256 verified; tree {dest}', flush=True)
-for name in ('mlibc', 'ladybird', 'simdutf'):
+for name in ('mlibc', 'simdutf'):
     patch = port / 'patches' / (name + '.patch')
     cmd = ['patch', '--batch', '--fuzz=0', '-p1', '-i', str(patch)]
     cwd = work / 'native-source' / name
@@ -74,4 +74,4 @@ for name in ('mlibc', 'ladybird', 'simdutf'):
     else:
         raise SystemExit(f'{name}: source differs from pinned patch; refusing to overwrite')
 shutil.copytree(port / 'sysdeps/aluminos', work / 'native-source/mlibc/sysdeps/aluminos', dirs_exist_ok=True)
-print('Prepared. Run native.sh headers/runtimes/deps/archives for each architecture.')
+print('Prepared. Run native.sh headers/runtimes/deps for each architecture.')

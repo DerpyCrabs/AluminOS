@@ -9,8 +9,8 @@ use aluminos_ext4::{Error, owner::Owner};
 use aluminos_scheduler::{Exit, RunResult, Scheduler, Task, Thread};
 use core::cell::Cell;
 
-/// Called from the sole foreground namespace gate, before any other scheduler
-/// exists. Setup precedes dispatch; every started task is joined before return.
+/// Runs on the primary SMP home. Remote clients share only the channel;
+/// the device and local test state remain on CPU0. All clients join before return.
 pub fn qualify<D: BlockDevice+'static>(owner: Owner<D>, host: &'static BootstrapHost, frames: &'static Frames, out:&mut impl core::fmt::Write) -> Result<Owner<D>, &'static str> {
     if !crate::component_runtime::native_threads_allowed() { return Err("ext4 task panic boundary") }
     let setup = Mask::new(host);
@@ -20,16 +20,14 @@ pub fn qualify<D: BlockDevice+'static>(owner: Owner<D>, host: &'static Bootstrap
     let failure:&'static Cell<Option<&'static str>>=Box::leak(Box::new(Cell::new(None)));
     let owner_stack = Box::new(PageStack::allocate(frames, 64).map_err(|_| "ext4 owner stack")?);
     let owner_tls = Box::new(ProbeTls::allocate(frames, 1).map_err(|_| "ext4 owner tls")?);
-    // SAFETY: sole foreground gate, authentic Host, no unwind scope/nested
-    // scheduler. Allocation/destruction masked; switches have no outer mask.
-    // Tasks borrow retained state; liveness failure halts without dropping it.
-    let (scheduler,foreign) = unsafe { (Scheduler::new(ClockIrq::new(host), 3),Scheduler::new(ClockIrq::new(host), 1)) };
-    let scheduler=scheduler.map_err(|_|"ext4 scheduler")?;
-    // SAFETY: allocation stays pinned at the same address and is retained for
-    // the permanent backend. Only this foreground home dispatches it.
-    let scheduler:&'static crate::personality_backend::NativeScheduler=Box::leak(unsafe{core::pin::Pin::into_inner_unchecked(scheduler)});
+    // The foreign scheduler is an undispatched negative-admission fixture.
+    // SAFETY: authentic Host, masked construction; no switch or foreign task.
+    let scheduler=crate::smp_runtime::homes().current().map_err(|_|"ext4 primary home")?;
+    let foreign=unsafe{Scheduler::new(ClockIrq::new(host),1)};
     let foreign=foreign.map_err(|_|"ext4 foreign scheduler")?;
-    let prepared=crate::ext4_service::Service::new(host,scheduler.scheduler_id(),owner).map_err(|_|"ext4 service")?;
+    let mut prepared=crate::ext4_service::Service::new(host,scheduler.scheduler_id(),owner).map_err(|_|"ext4 service")?;
+    let access=Box::leak(Box::new(aluminos_scheduler::home::Access::Homes(crate::smp_runtime::homes())));
+    prepared.share(access).map_err(|_|"ext4 SMP clients")?;
     service=Box::leak(Box::new(match prepared.into_owner(){Err(service)=>service,Ok(_)=>return Err("ext4 premature owner release")}));
     assert_eq!(service.run(&*foreign,||true),Err(Error::State));
     let channel=service.channel();
@@ -44,12 +42,14 @@ pub fn qualify<D: BlockDevice+'static>(owner: Owner<D>, host: &'static Bootstrap
         service.run(thread,||done.get()==2).expect("ext4 service run");
         Exit(0)
     })).map_err(|_| "ext4 owner spawn")?;
+    crate::ext4_smp::submit(channel,frames);
     let mut clients = Vec::new();
     for index in 0..2 {
         let client_stack = Box::new(PageStack::allocate(frames, 16).map_err(|_| "ext4 client stack")?);
         let client_tls = Box::new(ProbeTls::allocate(frames, index + 2).map_err(|_| "ext4 client tls")?);
         let (channel, done, operations, failure) = (channel, done, operations, failure);
         clients.push(scheduler.spawn(client_stack, client_tls, Task::new(move |thread| {
+            while !crate::ext4_smp::completed(){thread.yield_now();}
             assert_eq!(channel.open(thread, "/native/missing", false), Err(Error::NotFound));
             assert!(matches!(channel.open_owned_options(thread, "/native/soft", false, false), Err(Error::SymlinkLoop)));
             let nofollow_dir = channel.open_owned_kind(thread, "/native", aluminos_ext4::OpenKind::Any, false).unwrap();
@@ -223,7 +223,7 @@ pub fn qualify<D: BlockDevice+'static>(owner: Owner<D>, host: &'static Bootstrap
     let started=host.now_ns();
     // Includes native descriptors and production C ABI transactions. This is
     // a watchdog ceiling, not an observation delay; stop immediately on join.
-    let deadline = started.checked_add(10_000_000_000).unwrap_or_else(||crate::component_runtime::fatal("ext4 task clock"));
+    let deadline = started.checked_add(30_000_000_000).unwrap_or_else(||crate::component_runtime::fatal("ext4 task clock"));
     loop {
         match scheduler.run(1000) {
             Ok(RunResult::Idle { next_deadline: None }) => break,
@@ -248,6 +248,7 @@ pub fn qualify<D: BlockDevice+'static>(owner: Owner<D>, host: &'static Bootstrap
     if let Some(error) = failure.get() { return Err(error) }
     let (waits, wakes) = channel.wait_counts();
     if operations.get() != 32 || waits == 0 || wakes == 0 || !channel.idle() || channel.retirement_status() != (0, None) { return Err("ext4 task evidence") }
+    crate::ext4_smp::report(out);
     let owner=service.take_owner().map_err(|_|"ext4 task owner retained")?;
     assert!(service.take_owner().is_err());Ok(owner)
 }

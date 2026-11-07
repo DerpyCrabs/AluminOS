@@ -1,9 +1,0 @@
-{
-  "source_archive_sha256": "8016ade99c0cc7890da3ca3243a99ce7040930a6664e5228c0522f5363b4ab24",
-  "source_commit": "197c851802f23cf956800d8dfe5083e18a424490",
-  "tool_compiler_sha256": "4060e277c6c20c389669d58a15505ba6e663c358020a0a32700a63b9169173c1",
-  "cmake_sha256": "91d94ab76eecaeb5deb9baa8ca6c5a20956c03c8058398a2af1d7a7d2aa759bf",
-  "ninja_sha256": "01fbbbcc6ec87b79a102cea87b8a7809a443132153ff74f6fb9e9725787fb617",
-  "files": 4449,
-  "compilation_started": false
-}

@@ -1,5 +1,0 @@
-#define FC_MAJOR	2
-#define FC_MINOR	15
-#define FC_REVISION	0
-82c60a33531ebcbc55bb09f6ceab408347c22298f4564d9412cbe0f883254ce7  /usr/lib/aarch64-linux-gnu/libfontconfig.so.1.12.1
-e8f00e06c1072a14ef298ef133f86940e7530deac31f9f090776478ebece73b6  /home/crab/Projects/AluminOS-cxx-arm/inputs-08/libfontconfig.a

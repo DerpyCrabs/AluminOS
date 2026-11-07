@@ -1,8 +1,0 @@
-[
-  "patch",
-  "--batch",
-  "--fuzz=0",
-  "-p1",
-  "-i",
-  "/home/crab/Projects/AluminOS-cxx-entry/recipe/toolchains/cxx/native-memory/anonymous-buffer.patch"
-]
