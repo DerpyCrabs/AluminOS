@@ -3652,12 +3652,12 @@ fn replacing_rename_preserves_open_victims_and_recovers_atomic_namespace(){
 }
 
 #[test]
-fn replacing_rename_rejects_directory_and_same_inode_without_writes(){
+fn replacing_rename_rejects_distinct_directory_without_writes(){
     use aluminos_ext4::{ReadSession,SessionEvent};
     let (disk,state)=setup();let (session,file)=ReadSession::from_handle(open_file(clean_disk(disk))).unwrap();let mut session=session.into_writable().ok().unwrap();
     session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
     session.link(root,"extent-probe",root,"alias",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Linked{..}));
-    for (old,new) in [("extent-probe","lost+found"),("lost+found","extent-probe"),("extent-probe","alias"),("extent-probe","extent-probe")]{
+    for (old,new) in [("extent-probe","lost+found"),("lost+found","extent-probe")]{
         let writes=state.borrow().writes;session.rename_to(root,old,root,new,123456790,0).unwrap();let mut rejected=false;
         for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},Err(e)=>panic!("unexpected error {e:?}"),Ok(Some(_))=>panic!("unexpected successful rename")}}assert!(rejected);assert_eq!(state.borrow().writes,writes);
     }
@@ -3774,4 +3774,30 @@ fn checked_rename_holds_fifo_and_payload_until_both_lookups_and_commit_finish(){
     owner.submit(Request::RenameChecked{source:root,old:"missing".into(),destination:root,new:"extent-probe".into(),seconds:123456791,nanos:0,access}).ok().unwrap();
     for _ in 0..10000{if owner.poll(){break}}assert!(matches!(owner.take().unwrap().1,Err(Error::NotFound)));assert!(!owner.failed());
     let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==file));session.close(root).unwrap();assert!(session.release().is_ok());
+}
+
+#[test]
+fn same_inode_rename_succeeds_without_io_or_metadata_changes(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for dirty in [false,true]{
+        let (disk,state)=setup();let (session,file)=ReadSession::from_handle(open_file(clean_disk(disk))).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+        session.open_directory("/lost+found").unwrap();let SessionEvent::Opened(dir)=session_event(&mut session)else{panic!("dir")};
+        session.link(root,"extent-probe",dir,"alias",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Linked{..}));
+        let orphan=if dirty{
+            session.open_path("/root-full").unwrap();let SessionEvent::Opened(orphan)=session_event(&mut session)else{panic!("orphan")};
+            session.unlink(root,"root-full",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));Some(orphan)
+        }else{None};
+        let before=state.borrow().stable.clone();let writes=state.borrow().writes;let flushes=state.borrow().flushes;let metadata=session.metadata(file).unwrap();
+        for (source,old,destination,new) in [(root,"extent-probe",root,"extent-probe"),(root,"extent-probe",dir,"alias"),(root,"lost+found",root,"lost+found")]{
+            session.rename_to(source,old,destination,new,123456791,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Renamed{directory} if directory==source));
+            assert_eq!(state.borrow().stable,before);assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().flushes,flushes);assert_eq!(session.metadata(file).unwrap(),metadata);
+        }
+        // The no-op must return ownership of an existing journal lease too.
+        session.overwrite_at(file,0,b"after-noop",123456792,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
+        if let Some(orphan)=orphan{session.close(orphan).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(id) if id==orphan));}
+        for id in [file,root,dir]{session.close(id).unwrap();}assert!(session.release().is_ok());
+        assert_eq!(directory_name_at(state.borrow().stable.clone(),11,b"alias"),Ok(12));
+        let path=save_image(&state.borrow(),&format!("rename-same-inode-{dirty}"));let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{check:?}");
+    }
 }

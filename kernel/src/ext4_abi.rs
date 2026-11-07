@@ -63,6 +63,8 @@ pub fn qualify(backend:&'static Backend,channel:&Channel<'_>,thread:&dyn Thread)
         link.fill(0);link[..12].copy_from_slice(b"/native/soft");
         checked!(aluminos_libc_v1_Readlink(link.as_ptr().cast(),link.as_mut_ptr().cast(),32,&mut link_length))?;
         if link_length!=15||&link[..15]!=b"renamed/payload"{return Err(n::Error::Io)}
+        checked!(aluminos_libc_v1_Rename(c"/native/hard".as_ptr(),c"/native/renamed/payload".as_ptr()))?;
+        checked!(aluminos_libc_v1_Renameat(parent,c"hard".as_ptr(),parent,c"hard".as_ptr()))?;
         checked!(aluminos_libc_v1_Close(parent))?;
         checked!(aluminos_libc_v1_Mkdir(c"/native/abi".as_ptr(),0o700))?;
         let mut directory=-1;checked!(aluminos_libc_v1_Open(c"/native/abi".as_ptr(),abi::O_DIRECTORY,0,&mut directory))?;

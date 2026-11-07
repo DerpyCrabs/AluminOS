@@ -11,7 +11,7 @@ use core::cell::Cell;
 
 /// Called from the sole foreground namespace gate, before any other scheduler
 /// exists. Setup precedes dispatch; every started task is joined before return.
-pub fn qualify<D: BlockDevice+'static>(owner: Owner<D>, host: &'static BootstrapHost, frames: &'static Frames) -> Result<Owner<D>, &'static str> {
+pub fn qualify<D: BlockDevice+'static>(owner: Owner<D>, host: &'static BootstrapHost, frames: &'static Frames, out:&mut impl core::fmt::Write) -> Result<Owner<D>, &'static str> {
     if !crate::component_runtime::native_threads_allowed() { return Err("ext4 task panic boundary") }
     let setup = Mask::new(host);
     let service:&'static crate::ext4_service::Service<'static,D>; // Outlives scheduler captures, including early-return cleanup.
@@ -200,12 +200,18 @@ pub fn qualify<D: BlockDevice+'static>(owner: Owner<D>, host: &'static Bootstrap
         })).map_err(|_| "ext4 client spawn")?);
     }
     drop(setup);
-    let deadline = host.now_ns().checked_add(5_000_000_000).unwrap_or_else(||crate::component_runtime::fatal("ext4 task clock"));
+    let started=host.now_ns();
+    // Includes native descriptors and production C ABI transactions. This is
+    // a watchdog ceiling, not an observation delay; stop immediately on join.
+    let deadline = started.checked_add(10_000_000_000).unwrap_or_else(||crate::component_runtime::fatal("ext4 task clock"));
     loop {
         match scheduler.run(1000) {
             Ok(RunResult::Idle { next_deadline: None }) => break,
             Ok(RunResult::Budget) if host.now_ns() < deadline => {},
-            _ => crate::component_runtime::fatal("ext4 task dispatch"),
+            result => {
+                writeln!(out,"AluminOS: EXT4 dispatch failure={result:?} elapsed-ns={} completed-clients={} operations={}",host.now_ns().saturating_sub(started),done.get(),operations.get()).ok();
+                crate::component_runtime::fatal("ext4 task dispatch")
+            },
         }
     }
     for client in &mut clients { if scheduler.try_join(client) != Ok(Some(Exit(0))) { crate::component_runtime::fatal("ext4 client join"); } }

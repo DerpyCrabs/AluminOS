@@ -99,8 +99,9 @@ impl<D:BlockDevice> WriteSession<D> {
     pub fn rename_to_noreplace(&mut self,directory:FileId,old:&str,destination:FileId,new:&str,seconds:u64,ns:u32)->Result<(),Error> {
         self.namespace_change(directory,old,destination,new,seconds,ns,Kind::Rename)
     }
-    /// Atomic regular-file/symlink replacement; directory and same-inode
-    /// replacements are rejected before writes. Open victims survive until close.
+    /// Atomic regular-file/symlink replacement; distinct directory replacement
+    /// is rejected before writes. Same-inode rename is a successful no-op.
+    /// Open victims survive until close.
     pub fn rename_to(&mut self,directory:FileId,old:&str,destination:FileId,new:&str,seconds:u64,ns:u32)->Result<(),Error>{
         self.namespace_change(directory,old,destination,new,seconds,ns,Kind::Replace)
     }
@@ -481,7 +482,12 @@ impl<D:BlockDevice> ReadSession<D> {
                 Err(error)=>{let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}Err(error)},
             },
             State::Renaming(mut op,parent,directory)=>match op.poll() {
-                Ok(None)=>{self.state=State::Renaming(op,parent,directory);Ok(None)},
+                Ok(None)=>{
+                    if op.noop(){
+                        self.journal=op.take_journal();let (device,ranges)=op.into_unmodified()?;
+                        self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Renamed{directory}))
+                    }else{self.state=State::Renaming(op,parent,directory);Ok(None)}
+                },
                 Ok(Some(done))=>{
                     if let Some(orphan)=op.retained(){self.orphans.push(orphan);}
                     let refresh=RefreshSet{numbers:[parent[0],op.target()?,if parent[1]!=parent[0]{parent[1]}else{0},op.victim()],next:0,event:SessionEvent::Renamed{directory}};

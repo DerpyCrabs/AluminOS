@@ -287,7 +287,7 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     let device=session.release().map_err(|_|"namespace release")?;
     let session=mount_namespace(device)?;
     let owner=aluminos_ext4::owner::Owner::new(session).map_err(|_|"owner start")?;
-    let owner=crate::ext4_runtime::qualify(owner,host,frames)?;
+    let owner=crate::ext4_runtime::qualify(owner,host,frames,out)?;
     use aluminos_ext4::owner::Request;
     let mut mailbox=aluminos_ext4::mailbox::Mailbox::new().map_err(|_|"mailbox start")?;
     let mut worker=aluminos_ext4::mailbox::Worker::new(owner).map_err(|_|"worker start")?;

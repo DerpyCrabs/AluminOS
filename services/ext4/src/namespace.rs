@@ -26,7 +26,7 @@ impl Kind {fn renames(self)->bool{matches!(self,Self::Rename|Self::Replace)} pub
 enum State<D:BlockDevice> {
     Open(InspectFile<D>),Scan(Reading<D>),Target(ReadInode<D>),Victim(ReadInode<D>,Inode),Validated(D,Inode),EmptyOpen(InspectFile<D>),EmptyScan(Reading<D>),
     DirectoryOpen(InspectFile<D>),DirectoryRead(Reading<D>),Walk(crate::InspectDirectory<D>),
-    Primary(D),Reclaim(crate::Truncate<D>),Inodes(D,usize),Journal(OpenJournal<D>),Commit(Commit<D>),Rejected(D),Terminal,
+    Primary(D),Reclaim(crate::Truncate<D>),Inodes(D,usize),Journal(OpenJournal<D>),Commit(Commit<D>),Noop(D),Rejected(D),Terminal,
 }
 struct Change<D:BlockDevice> {
     victim:Option<Inode>,destination:Option<(usize,u32)>,moved:Option<Inode>,dotdot:Option<JournalBlock>,ancestors:Vec<u32>,state:State<D>,journal:Option<super::JournalLease>,kind:Kind,open_inodes:Vec<u32>,reclaimed:bool,retain:Option<u32>,orphaned:bool,parents:[u32;2],destination_scan:bool,destination_start:usize,metadata:Vec<Inode>,old:Vec<u8>,new:Vec<u8>,pages:Vec<JournalBlock>,source:Option<(usize,u32)>,inodes:u32,seconds:u64,ns:u32,ranges:Option<ReservedRanges>,
@@ -104,7 +104,7 @@ impl<D:BlockDevice> Change<D> {
     }
     pub(crate) fn target(&self)->Result<u32,Error>{self.source.map(|(_,number)|number).ok_or(Error::State)}
     pub(crate) fn into_unmodified(self)->Result<(D,ReservedRanges),Error> {
-        let State::Rejected(device)=self.state else{return Err(Error::State);};
+        let (State::Rejected(device)|State::Noop(device))=self.state else{return Err(Error::State);};
         Ok((device,self.ranges.ok_or(Error::State)?))
     }
     fn walk(&mut self,device:D,number:u32)->Result<(),Error>{
@@ -172,7 +172,10 @@ impl<D:BlockDevice> Change<D> {
                     }
                     if let Some((_,number))=self.destination{
                         // Directory replacement requires its own emptiness/link protocol.
-                        if target.mode&0xf000==0x4000||target.number==number{self.state=State::Rejected(open.into_device());return Err(Error::Unsupported)}
+                        // POSIX: identical names and two hardlinks to one inode
+                        // succeed without touching timestamps, links or the journal.
+                        if target.number==number{self.state=State::Noop(open.into_device());return Ok(None)}
+                        if target.mode&0xf000==0x4000{self.state=State::Rejected(open.into_device());return Err(Error::Unsupported)}
                         let device=open.into_device();
                         self.state=State::Victim(if let Some(journal)=&self.journal{ReadInode::start_owned(device,number,&journal.superblock,false)?}else{ReadInode::start(device,number)?},target);
                     }else if self.kind==Kind::Rmdir{
@@ -328,7 +331,7 @@ impl<D:BlockDevice> Change<D> {
                 Err(error)=>{let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.ranges=Some(ranges);self.state=State::Rejected(device);}return Err(error)},
             },
             State::Commit(mut op)=>{let result=op.poll()?;if result.is_none(){self.state=State::Commit(op);}return Ok(result);},
-            State::Terminal|State::Rejected(_)=>return Err(Error::State),
+            State::Terminal|State::Noop(_)|State::Rejected(_)=>return Err(Error::State),
         }
         Ok(None)
     }
@@ -339,8 +342,9 @@ pub struct Rename<D:BlockDevice>{change:Change<D>}
 impl<D:BlockDevice> Rename<D> {
     /// Allow replacing a distinct regular file or symlink. Open victim inode
     /// identities must be supplied by the exclusive filesystem owner.
-    /// Replacing directories or an alias of the source is currently unsupported.
+    /// Replacing a distinct directory is currently unsupported.
     pub(crate) fn replacing(mut self,open_inodes:Vec<u32>)->Self{self.change.kind=Kind::Replace;self.change.open_inodes=open_inodes;self}
+    pub(crate) fn noop(&self)->bool{matches!(self.change.state,State::Noop(_))}
     pub(crate) fn victim(&self)->u32{if self.change.reclaimed{0}else{self.change.victim.as_ref().map_or(0,|i|i.number)}}
     pub(crate) fn retained(&self)->Option<(u32,u64,u32)>{if self.change.orphaned{self.change.retain.map(|n|(n,self.change.seconds,self.change.ns))}else{None}}
 
