@@ -68,6 +68,8 @@ pub enum Event {
         axis: Axis,
         position: u16,
     },
+    /// Signed device motion counts, independent of cursor position or display bounds.
+    Relative { axis: Axis, delta: i32 },
     /// Discrete wheel steps; positive moves content viewport right/down.
     Scroll { axis: Axis, steps: i32 },
     /// A batch was lost. Consumer must release its held keys/buttons and discard
@@ -78,6 +80,7 @@ pub enum Event {
 pub struct Capabilities {
     pub keyboard: bool,
     pub absolute_pointer: bool,
+    pub relative_pointer: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

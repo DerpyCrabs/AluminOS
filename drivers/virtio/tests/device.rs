@@ -390,3 +390,19 @@ fn input_msix_activation_failure_is_sticky_and_resynchronizes_once() {
     drop(d);assert!(!m.borrow().backend_dropped);
     assert!(m.borrow().regions.iter().all(|(_,storage)|!storage.borrow().dropped));
 }
+
+#[test]
+fn relative_only_mouse_is_admitted_and_reports_signed_unbounded_motion() {
+    let (b,m)=model();
+    {let mut m=m.borrow_mut();m.config.retain(|(s,_,_)|*s!=0x12 && *s!=0x11);
+     m.config.push((0x11,2,vec![3]));}
+    let mut d=Driver::<_,8>::initialize(b,4).unwrap();
+    assert!(d.capabilities().relative_pointer);
+    assert!(!d.capabilities().keyboard && !d.capabilities().absolute_pointer);
+    let mut sink=Sink::default();
+    for delta in [4000,4000,-9000,i32::MIN,i32::MAX] {
+        m.borrow_mut().event(2,0,delta);m.borrow_mut().event(2,1,-7);m.borrow_mut().event(0,0,0);
+        d.poll(8,&mut sink).unwrap();
+        assert_eq!(sink.0.last().unwrap(),&vec![Event::Relative{axis:Axis::X,delta},Event::Relative{axis:Axis::Y,delta:-7}]);
+    }
+}

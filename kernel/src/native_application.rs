@@ -20,7 +20,7 @@ impl Window {
 }
 struct State {gpu:Option<Box<RetainedDisplay>>,owner:*mut c_void,
  info:crate::nvidia_gsp_init::RenderInfo,leases:AtomicUsize,screens:Vec<Arc<Screen>>,windows:Vec<Arc<Window>>,next:u64,
- inputs:[crate::input_device::NativeInput;2],events:VecDeque<Input>,position:[u16;2],visible:Option<u64>}
+ inputs:[crate::input_device::NativeInput;2],events:VecDeque<Input>,position:[f32;2],visible:Option<u64>}
 static STATE:AtomicPtr<State>=AtomicPtr::new(core::ptr::null_mut());
 // Immutable identity is separate from the exclusively borrowed UI state.
 static UI_OWNER:spin::Once<aluminos_scheduler::ThreadId>=spin::Once::new();
@@ -53,7 +53,7 @@ pub(crate) fn start(mut gpu:Box<RetainedDisplay>,inputs:[crate::input_device::Na
  let owner=unsafe{aluminos_nvk_owner_create((&mut *gpu as *mut RetainedDisplay).cast(),&Operations::native())};assert!(!owner.is_null());
  assert!(UI_OWNER.get().is_none(),"native application already installed");
  UI_OWNER.call_once(current);
- let s=Box::new(State{gpu:Some(gpu),owner,info,leases:AtomicUsize::new(0),screens,windows:Vec::new(),next:1,inputs,events:VecDeque::new(),position:[0;2],visible:None});
+ let s=Box::new(State{gpu:Some(gpu),owner,info,leases:AtomicUsize::new(0),screens,windows:Vec::new(),next:1,inputs,events:VecDeque::new(),position:[0.0;2],visible:None});
  assert!(STATE.compare_exchange(core::ptr::null_mut(),Box::into_raw(s),Ordering::Release,Ordering::Relaxed).is_ok());
  crate::cxx_guest::output(b"AluminOS: native-application devices=ready graphics=vulkan input=virtio audio=hda\n");
 }
@@ -119,9 +119,14 @@ struct Batch(Vec<Event>);impl InputSink for Batch{fn batch(&mut self,e:&[Event])
  if let Some(w)=s.visible.and_then(|id|window(s,id)){let g=w.bounds();for event in batch.0 {let mut e=Input{window:w.id,..Default::default()};match event {
  Event::Key{key,state}=>{if state==KeyState::Repeat{continue;}e.kind=1;e.code=scancode(key);e.flags=u32::from(state==KeyState::Pressed);},
  Event::Button{button,pressed}=>{e.kind=3;e.code=match button{Button::Primary=>1,Button::Middle=>2,Button::Secondary=>3,Button::Back=>4,Button::Forward=>5,Button::Contact=>continue};e.flags=u32::from(pressed);},
- Event::Absolute{axis,position}=>{let i=if axis==Axis::X{0}else{1};let previous=s.position[i];s.position[i]=position;e.kind=2;let relative=w.relative.load(Ordering::Acquire);e.flags=u32::from(relative);
- if relative{let delta=(i32::from(position)-i32::from(previous)) as f32*(if i==0{g.width}else{g.height}) as f32/65535.0;if i==0{e.x=delta}else{e.y=delta}}
- else{e.x=f32::from(s.position[0])*g.width as f32/65535.0;e.y=f32::from(s.position[1])*g.height as f32/65535.0;}},
+ Event::Absolute{axis,position}=>{
+ if w.relative.load(Ordering::Acquire){continue;}
+ let i=if axis==Axis::X{0}else{1};s.position[i]=f32::from(position)*(if i==0{g.width}else{g.height}).saturating_sub(1) as f32/65535.0;
+ e.kind=2;e.x=s.position[0];e.y=s.position[1];},
+ Event::Relative{axis,delta}=>{
+ let i=if axis==Axis::X{0}else{1};e.kind=2;
+ if w.relative.load(Ordering::Acquire){e.flags=1;if i==0{e.x=delta as f32}else{e.y=delta as f32}}
+ else{s.position[i]=(s.position[i]+delta as f32).clamp(0.0,(if i==0{g.width}else{g.height}).saturating_sub(1) as f32);e.x=s.position[0];e.y=s.position[1];}},
  Event::Scroll{axis,steps}=>{e.kind=4;if axis==Axis::X{e.x=steps as f32}else{e.y=-(steps as f32)}},
  Event::Resynchronize=>{e.kind=5;e.flags=0;s.events.push_back(e);e.flags=1;},}
  s.events.push_back(e);}}}

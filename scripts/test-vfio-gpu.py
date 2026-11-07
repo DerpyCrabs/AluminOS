@@ -502,6 +502,9 @@ class AssignmentTests(unittest.TestCase):
             'virtio-keyboard-pci,disable-legacy=on,disable-modern=off',
             'virtio-tablet-pci,disable-legacy=on,disable-modern=off'])
         self.assertIn(f'if=pflash,format=raw,readonly=on,file={v.BROWSER_CODE}',args)
+        game=v.browser_arguments(base,relative_pointer=True)
+        self.assertIn('virtio-mouse-pci,disable-legacy=on,disable-modern=off',game)
+        self.assertNotIn('virtio-tablet-pci,disable-legacy=on,disable-modern=off',game)
 
     def test_browser_rejects_retained_probe_contract(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1079,6 +1079,14 @@ impl InputSink for Desktop {
                     );
                     moved = true;
                 }
+                Event::Relative { axis, delta } => {
+                    for (i,extent) in [self.width,self.height].into_iter().enumerate() {
+                        self.axes[i].get_or_insert((extent / 2) as i32);
+                    }
+                    let (i,extent)=match axis {Axis::X=>(0,self.width),Axis::Y=>(1,self.height)};
+                    self.axes[i]=Some(self.axes[i].unwrap().saturating_add(delta).clamp(0,(extent-1) as i32));
+                    moved=true;
+                }
                 Event::Button {
                     button: Button::Primary,
                     pressed,

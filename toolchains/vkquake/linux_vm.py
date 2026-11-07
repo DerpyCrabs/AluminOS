@@ -47,7 +47,7 @@ def run(vfio,selector,esp,directory,seconds,pinning):
         (directory/'lib').mkdir()
         shutil.copyfile(vfio.BROWSER_SLIRP,directory/'lib/libslirp.so.0')
         if digest(directory/'lib/libslirp.so.0')!=pins['libslirp-sha256']:raise ValueError('QEMU slirp snapshot changed')
-        args=vfio.browser_arguments(vfio.base_arguments(directory,socket))
+        args=vfio.browser_arguments(vfio.base_arguments(directory,socket),relative_pointer=True)
         # Same machine, CPU features, RAM, input, PCI placement and device pair.
         # Only the guest boot protocol differs: the Linux kernel boots directly.
         for i in range(len(args)-2,0,-1):
@@ -78,6 +78,8 @@ def run(vfio,selector,esp,directory,seconds,pinning):
                 serial=(directory/'serial.log').read_text(errors='replace')
                 measurement=timedemo(serial)
                 if measurement and not quit_sent:
+                    from input_check import exercise
+                    exercise(qmp,lambda:(directory/'serial.log').read_text(errors='replace'),directory)
                     for key in ('q','u','i','t','ret'):
                         for down in (True,False):
                             qmp.call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':key}}}]})
@@ -90,7 +92,7 @@ def run(vfio,selector,esp,directory,seconds,pinning):
                     timings=parse(serial)
                     if timings is None:raise RuntimeError('missing frame timing report')
                     (directory/'frame-timings.json').write_text(json.dumps(timings,indent=2))
-                    outcome.update(success=True,timedemo=measurement,frame_timing_verified=True,application_exit=0)
+                    outcome.update(success=True,timedemo=measurement,frame_timing_verified=True,application_exit=0,gameplay_input_verified=True)
                     qmp.call('quit');proc.wait(timeout=10)
                     if proc.returncode:raise RuntimeError('Linux QEMU shutdown failed')
                     return

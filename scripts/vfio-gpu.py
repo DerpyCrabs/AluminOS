@@ -258,7 +258,7 @@ def validate_native_esp(esp, root, browser=False, mesa=False):
     return {name: hashlib.sha256((esp/name).read_bytes()).hexdigest() for name in files}
 
 
-def browser_arguments(args):
+def browser_arguments(args, *, relative_pointer=False):
     """Extend only the fixed native launch; no caller-supplied device arguments."""
     args = args.copy()
     args[0] = str(BROWSER_QEMU)
@@ -268,7 +268,7 @@ def browser_arguments(args):
     args += ['-netdev', 'user,id=net0', '-device',
              'virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=',
              '-device', 'virtio-keyboard-pci,disable-legacy=on,disable-modern=off',
-             '-device', 'virtio-tablet-pci,disable-legacy=on,disable-modern=off']
+             '-device', ('virtio-mouse-pci' if relative_pointer else 'virtio-tablet-pci')+',disable-legacy=on,disable-modern=off']
     return args
 
 
@@ -1380,7 +1380,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         args += uart_args
     fixture = None
     if network:
-        args = browser_arguments(args)
+        args = browser_arguments(args, relative_pointer=game)
         args[args.index('-smp')+1] = '4'
         root = Path(__file__).resolve().parents[1]
         pins = dict(line.split('=',1) for line in (esp/'launch-contract').read_text().splitlines() if '=' in line)
@@ -1685,6 +1685,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 while proc.poll() is None and time.monotonic() < deadline:
                     game_serial=(directory/'serial.log').read_text(errors='replace')
                     if game and not game_quit and re.search(r'frames.*seconds.*fps',game_serial,re.I):
+                        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
+                        from input_check import exercise
+                        exercise(qmp,lambda:(directory/'serial.log').read_text(errors='replace'),directory)
                         # CL_StopPlayback leaves the disconnected console open.
                         # Toggling it here would close text input and route the
                         # command letters to menu/game key bindings instead.
@@ -1837,6 +1840,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
     finally:
         directory.mkdir(exist_ok=True)
         if native_probe=='game' and (directory/'serial.log').is_file():
+            outcome['gameplay_input_verified']=(directory/'gameplay-input.json').is_file()
             sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
             from timing import parse
             try:

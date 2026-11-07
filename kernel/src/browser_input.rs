@@ -365,7 +365,7 @@ impl Seat {
         self.reconcile_popup(desktop,window,out);
         let mut start=0;
         for (i,event) in events.iter().enumerate() {
-            if matches!(event,Event::Absolute{..}) {continue;}
+            if matches!(event,Event::Absolute{..}|Event::Relative{..}) {continue;}
             if start<i {self.apply(desktop,window,&events[start..i],out);self.pointer(desktop,window,None,out);}
             // Dismissal consumes the complete physical pair, so the click
             // cannot activate the window which was hidden behind the menu.

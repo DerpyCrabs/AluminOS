@@ -7,10 +7,40 @@ import unittest
 
 from linux_vm import timedemo
 from timing import parse
+from input_check import poses, validate, exercise
+from unittest.mock import patch
 from volume import create, debug
 
 
 class GameContract(unittest.TestCase):
+    def test_gameplay_requires_movement_and_repeated_relative_turns(self):
+        samples=[(0,0,0,0,90,0),(50,0,0,0,90,0),(50,0,0,0,2,0),(50,0,0,0,-86,0)]
+        self.assertTrue(validate(samples)['verified'])
+        self.assertEqual(poses('Viewpos: (50 0 0) 0 -86 0\n'),[samples[-1]])
+        for bad in (samples[:3],[samples[0],samples[0],*samples[2:]],samples[:3]+[samples[2]]):
+            with self.assertRaises(ValueError):validate(bad)
+
+    def test_gameplay_driver_uses_qmp_key_names(self):
+        class QMP:
+            serial='';line='';index=0
+            def call(self,command,args):
+                self_test.assertEqual(command,'input-send-event')
+                for event in args['events']:
+                    if event['type']=='rel':continue
+                    data=event['data'];name=data['key']['data']
+                    self_test.assertIn(name,set('abcdefghijklmnopqrstuvwxyz0123456789')|{'spc','ret','grave_accent'})
+                    if not data['down']:continue
+                    if name=='ret':
+                        if self.line=='viewpos':
+                            sample=[(0,0,0,0,90,0),(50,0,0,0,90,0),(50,0,0,0,2,0),(50,0,0,0,-86,0)][self.index]
+                            self.serial+='Viewpos: (%i %i %i) %i %i %i\n'%sample;self.index+=1
+                        self.line=''
+                    elif name=='grave_accent':self.line=''
+                    else:self.line+=' ' if name=='spc' else name
+        self_test=self;qmp=QMP()
+        with tempfile.TemporaryDirectory() as root,patch('input_check.time.sleep'):
+            self.assertTrue(exercise(qmp,lambda:qmp.serial,Path(root))['verified'])
+
     def test_frame_report_requires_complete_contiguous_intervals(self):
         report='timedemo-timing frames=2 samples=2 overflow=0 width=1280 height=720 vsync=0 msaa=4 seconds=0.030000000\n'
         report+='timedemo-frame 0 0.010000000\ntimedemo-frame 1 0.020000000\ntimedemo-timing-end\n'

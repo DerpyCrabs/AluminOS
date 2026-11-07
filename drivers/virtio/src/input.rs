@@ -64,10 +64,11 @@ impl Config {
             }
             let keyboard = (0..256).any(|code| bit(&keys, code) && key(code).is_some());
             let absolute_pointer = axes.iter().all(Option::is_some);
+            let relative_pointer = bit(&relative, 0) && bit(&relative, 1);
             if generation != t.generation()? {
                 continue;
             }
-            if !keyboard && !absolute_pointer {
+            if !keyboard && !absolute_pointer && !relative_pointer {
                 return Err(Error::Unsupported);
             }
             return Ok(Self {
@@ -78,6 +79,7 @@ impl Config {
                 capabilities: Capabilities {
                     keyboard,
                     absolute_pointer,
+                    relative_pointer,
                 },
                 generation,
             });
@@ -240,6 +242,7 @@ impl<T: Transport, const N: usize> Driver<T, N> {
             // Virtio input uses the evdev REL_HWHEEL / REL_WHEEL units.
             // High-resolution companion events are ignored to avoid duplication.
             match code {
+                0 | 1 => self.push(Event::Relative { axis: if code == 0 { Axis::X } else { Axis::Y }, delta: value as i32 }),
                 6 => self.push(Event::Scroll { axis: Axis::X, steps: value as i32 }),
                 8 => self.push(Event::Scroll { axis: Axis::Y, steps: (value as i32).saturating_neg() }),
                 _ => {}

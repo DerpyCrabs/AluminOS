@@ -62,3 +62,14 @@ fn damage_marks_only_intersecting_outputs_and_both_sides_of_a_move() {
         (vec![r(i32::MAX,0,u32::MAX,1)],[false,false]),
     ] {assert_eq!([layout.damaged(0,&damage),layout.damaged(1,&damage)],expected);}
 }
+
+#[test]
+fn relative_pointer_initializes_and_can_leave_screen_edges() {
+    let mut d=Desktop::new(1280,720).unwrap();
+    d.batch(&[Event::Relative{axis:Axis::X,delta:10},Event::Relative{axis:Axis::Y,delta:-20}]);
+    assert_eq!(d.pointer(),Some(Point{x:650,y:340}));
+    d.batch(&[Event::Relative{axis:Axis::X,delta:i32::MAX}]);
+    assert_eq!(d.pointer(),Some(Point{x:1279,y:340}));
+    d.batch(&[Event::Relative{axis:Axis::X,delta:-100}]);
+    assert_eq!(d.pointer(),Some(Point{x:1179,y:340}));
+}
