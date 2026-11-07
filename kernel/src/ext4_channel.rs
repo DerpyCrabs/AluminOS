@@ -81,6 +81,9 @@ impl<'c, 'h> File<'c, 'h> {
         match (link,result?) { (true,SessionEvent::Linked{directory}) if directory==destination.id => Ok(()),
             (false,SessionEvent::Renamed{directory}) if directory==self.id => Ok(()), _=>Err(Error::Corrupt) }
     }
+    pub fn open_relative_checked(&self,path:&str,kind:aluminos_ext4::OpenKind,follow:bool,access:aluminos_ext4::OpenAccess)->Result<File<'c,'h>,Error>{
+        self.channel.own_open(self.thread,||self.channel.open_relative_authorized(self.thread,self.id,path,kind,follow,Some(access)))
+    }
     pub fn open_relative_kind(&self, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<File<'c, 'h>, Error> { self.channel.own_open(self.thread, || self.channel.open_relative_kind(self.thread, self.id, path, kind, follow)) }
     pub fn open_relative_options(&self, path: &str, directory: bool, follow: bool) -> Result<File<'c, 'h>, Error> { self.channel.own_open(self.thread, || self.channel.open_relative_options(self.thread, self.id, path, directory, follow)) }
     pub fn open_relative(&self, path: &str, directory: bool) -> Result<File<'c, 'h>, Error> { self.channel.open_owned_relative(self.thread, self.id, path, directory) }
@@ -272,23 +275,34 @@ impl<'a> Channel<'a> {
 
     pub fn open(&self, thread: &dyn Thread, path: &str, directory: bool) -> Result<FileId, Error> { self.open_options(thread, path, directory, true) }
     pub fn open_options(&self, thread: &dyn Thread, path: &str, directory: bool, follow: bool) -> Result<FileId, Error> { self.open_kind(thread,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},follow) }
+    pub fn open_owned_checked<'c>(&'c self,thread:&'c dyn Thread,path:&str,kind:aluminos_ext4::OpenKind,follow:bool,access:aluminos_ext4::OpenAccess)->Result<File<'c,'a>,Error>{
+        self.own_open(thread,||self.open_authorized(thread,path,kind,follow,Some(access)))
+    }
     pub fn open_kind(&self, thread: &dyn Thread, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<FileId, Error> {
+        self.open_authorized(thread,path,kind,follow,None)
+    }
+    fn open_authorized(&self, thread: &dyn Thread, path: &str, kind: aluminos_ext4::OpenKind, follow: bool, access:Option<aluminos_ext4::OpenAccess>) -> Result<FileId, Error> {
         if path.len() > 4096 { return Err(Error::Unsupported) }
         let path = { let _mask = Mask::new(self.host); let mut owned = String::new();
             owned.try_reserve_exact(path.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
             owned.push_str(path); owned };
-        let result = self.call(thread, Request::Open { path, kind, follow });
+        let request=match access{Some(access)=>Request::OpenChecked{path,kind,follow,access},None=>Request::Open{path,kind,follow}};
+        let result = self.call(thread, request);
         let _mask = Mask::new(self.host);
         match result? { SessionEvent::Opened(file) => Ok(file), _ => Err(Error::Corrupt) }
     }
     pub fn open_relative(&self, thread: &dyn Thread, parent: FileId, path: &str, directory: bool) -> Result<FileId, Error> { self.open_relative_options(thread, parent, path, directory, true) }
     pub fn open_relative_options(&self, thread: &dyn Thread, parent: FileId, path: &str, directory: bool, follow: bool) -> Result<FileId, Error> { self.open_relative_kind(thread,parent,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},follow) }
     pub fn open_relative_kind(&self, thread: &dyn Thread, parent: FileId, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<FileId, Error> {
+        self.open_relative_authorized(thread,parent,path,kind,follow,None)
+    }
+    fn open_relative_authorized(&self, thread: &dyn Thread, parent: FileId, path: &str, kind: aluminos_ext4::OpenKind, follow: bool,access:Option<aluminos_ext4::OpenAccess>) -> Result<FileId, Error> {
         if path.len() > 4096 { return Err(Error::Unsupported) }
         let path = { let _mask = Mask::new(self.host); let mut owned = String::new();
             owned.try_reserve_exact(path.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
             owned.push_str(path); owned };
-        let result = self.call(thread, Request::OpenRelative { parent, path, kind, follow });
+        let request=match access{Some(access)=>Request::OpenRelativeChecked{parent,path,kind,follow,access},None=>Request::OpenRelative{parent,path,kind,follow}};
+        let result = self.call(thread, request);
         let _mask = Mask::new(self.host);
         match result? { SessionEvent::Opened(file) => Ok(file), _ => Err(Error::Corrupt) }
     }

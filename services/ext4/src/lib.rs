@@ -9,7 +9,7 @@ unsafe extern "C" {
     fn aluminos_ext4_probe(bytes: *const c_void, length: usize, device_bytes: u64, blocks: *mut u64) -> c_int;
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Error { Io(BlockError), Corrupt, Unsupported, State, NotFound, NotDirectory, NotEmpty, Exists, TooManyLinks, SymlinkLoop, NoSpace, RecoveryRequired }
+pub enum Error { Io(BlockError), Corrupt, Unsupported, State, Denied, NotFound, NotDirectory, NotEmpty, Exists, TooManyLinks, SymlinkLoop, NoSpace, RecoveryRequired }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Superblock { pub blocks: u64, pub block_bytes: u32 }
 
@@ -59,7 +59,7 @@ fn status(code: c_int) -> Result<(), Error> {
 mod layout;
 pub use layout::{InspectLayout,ReservedRanges};
 mod file;
-pub use file::resolve::OpenKind;
+pub use file::resolve::{OpenKind,OpenAccess};
 pub use file::{InspectFile,FileEvent,ReadHandle,ReadMount,ReadSession,WriteSession,FileId,FileKind,SessionEvent,Overwrite,Append,Truncate,Rename,Link,Unlink,Create,CreateOptions};
 
 mod listing;

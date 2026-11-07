@@ -10,19 +10,32 @@ pub enum OpenKind { Regular, Directory,
     /// Either supported file type; special inodes are never admitted.
     Any
 }
+/// Trusted mount identity and requested mode bits (read=4, write=2,
+/// execute=1). No implicit uid-0 bypass or supplementary-group/ACL emulation.
+/// Native capabilities must retain their separately authorized access limits.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct OpenAccess {pub uid:u32,pub gid:u32,pub requested:u8}
+impl OpenAccess {
+    pub(crate) fn validate(self)->Result<(),Error>{if self.requested&!7!=0{Err(Error::Unsupported)}else{Ok(())}}
+    fn permits(self,inode:&Inode,requested:u8)->bool{
+        let shift=if self.uid==inode.metadata.uid{6}else if self.gid==inode.metadata.gid{3}else{0};
+        ((inode.mode>>shift) as u8&requested)==requested
+    }
+}
 enum State<D:BlockDevice>{Inode(ReadInode<D>,ReservedRanges,bool),At(D,ReservedRanges,Inode,Vec<u8>),Lookup(InspectDirectory<D>,bool),Link(ReadLink<D>),Idle(D,ReservedRanges),Failed}
-pub(crate) struct Resolve<D:BlockDevice>{state:State<D>,remaining:Vec<u8>,parents:Vec<u32>,kind:OpenKind,links:u8,metadata:bool,follow_final:bool}
+pub(crate) struct Resolve<D:BlockDevice>{state:State<D>,remaining:Vec<u8>,parents:Vec<u32>,kind:OpenKind,links:u8,metadata:bool,follow_final:bool,access:Option<OpenAccess>}
 impl<D:BlockDevice> Resolve<D>{
     pub(crate) fn start(device:D,ranges:ReservedRanges,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>)->Result<Self,Error>{
         Self::start_at(device,ranges,2,path,directory,journal)
     }
     pub(crate) fn start_at(device:D,ranges:ReservedRanges,number:u32,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>)->Result<Self,Error>{
         let reader=Self::inode(device,number,journal)?;
-        Ok(Self{state:State::Inode(reader,ranges,true),remaining:path,parents:Vec::new(),kind:if directory{OpenKind::Directory}else{OpenKind::Regular},links:0,metadata:false,follow_final:true})
+        Ok(Self{state:State::Inode(reader,ranges,true),remaining:path,parents:Vec::new(),kind:if directory{OpenKind::Directory}else{OpenKind::Regular},links:0,metadata:false,follow_final:true,access:None})
     }
     pub(crate) fn from_root(device:D,ranges:ReservedRanges,inode:Inode,s:Vec<u8>,path:Vec<u8>)->Self{
-        Self{state:State::At(device,ranges,inode,s),remaining:path,parents:Vec::new(),kind:OpenKind::Regular,links:0,metadata:false,follow_final:true}
+        Self{state:State::At(device,ranges,inode,s),remaining:path,parents:Vec::new(),kind:OpenKind::Regular,links:0,metadata:false,follow_final:true,access:None}
     }
+    pub(crate) fn access(mut self,access:Option<OpenAccess>)->Self{self.access=access;self}
     pub(crate) fn kind(mut self,kind:OpenKind)->Self{self.kind=kind;self}
     pub(crate) fn follow_final(mut self,follow:bool)->Self{self.follow_final=follow;self}
     pub(crate) fn for_metadata(mut self,follow_final:bool)->Self{self.metadata=true;self.follow_final=follow_final;self}
@@ -38,11 +51,20 @@ impl<D:BlockDevice> Resolve<D>{
                 Err(e)=>Err(e),
                 Ok(Some(inode))=>{
                     let (device,s)=op.into_parts();
+                    // This mode-bit policy cannot interpret ACLs. Reject any
+                    // external or inline xattr storage rather than overgrant.
+                    if self.access.is_some(){
+                        let extra=usize::from(u16::from_le_bytes(inode.raw[128..130].try_into().unwrap()));
+                        if inode.raw[104..108].iter().chain(&inode.raw[118..120]).any(|&b|b!=0)||inode.raw[128+extra..].iter().any(|&b|b!=0){
+                            self.state=State::Idle(device,ranges);return Err(Error::Unsupported)
+                        }
+                    }
                     if !at&&inode.mode&0xf000==0xa000&&(self.follow_final||!self.remaining.is_empty()){
                         if self.links==40{self.state=State::Idle(device,ranges);return Err(Error::SymlinkLoop)}self.links+=1;
                         self.state=State::Link(ReadLink::from_inode(device,ranges,inode,s)?);return Ok(None)
                     }
                     if !at&&self.remaining.is_empty(){
+                        if self.access.is_some_and(|a|!a.permits(&inode,a.requested)){self.state=State::Idle(device,ranges);return Err(Error::Denied)}
                         if self.metadata{return Ok(Some((device,ranges,inode)))}
                         if inode.mode&0xf000==0xa000 {self.state=State::Idle(device,ranges);return Err(Error::SymlinkLoop)}
                         let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap());
@@ -64,6 +86,7 @@ impl<D:BlockDevice> Resolve<D>{
             State::At(device,ranges,inode,s)=>{
                 let start=self.remaining.iter().position(|&b|b!=b'/').unwrap_or(self.remaining.len());
                 if start==self.remaining.len(){
+                    if self.access.is_some_and(|a|!a.permits(&inode,a.requested)){self.state=State::Idle(device,ranges);return Err(Error::Denied)}
                     if self.metadata{return Ok(Some((device,ranges,inode)))}
 
                     if self.kind==OpenKind::Regular{self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
@@ -71,6 +94,7 @@ impl<D:BlockDevice> Resolve<D>{
                     if inode.size==0||inode.size%4096!=0{return Err(Error::Corrupt)}
                     return Ok(Some((device,ranges,inode)))
                 }
+                if self.access.is_some_and(|a|!a.permits(&inode,1)){self.state=State::Idle(device,ranges);return Err(Error::Denied)}
                 let end=self.remaining[start..].iter().position(|&b|b==b'/').map_or(self.remaining.len(),|n|n+start);
                 let name=&self.remaining[start..end];
                 if name==b"."||name==b".."{

@@ -54,10 +54,13 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
             assert!(matches!(channel.open_owned_options(thread, "/native/soft", false, false), Err(Error::SymlinkLoop)));
             let nofollow_dir = channel.open_owned_kind(thread, "/native", aluminos_ext4::OpenKind::Any, false).unwrap();
             assert!(matches!(nofollow_dir.open_relative_options("soft", false, false), Err(Error::SymlinkLoop)));
-            let direct = nofollow_dir.open_relative_kind("hard", aluminos_ext4::OpenKind::Any, false).unwrap();
+            let direct = nofollow_dir.open_relative_checked("hard", aluminos_ext4::OpenKind::Any, false,aluminos_ext4::OpenAccess{uid:2000,gid:2000,requested:4}).unwrap();
             let mut check = [0;2]; assert_eq!(direct.read_at(0,&mut check),Ok(2)); assert_eq!(check,[3,20]);
             drop(direct); drop(nofollow_dir);
-            let opened = channel.open_owned(thread, "/native/soft", false).expect("ext4 client open");
+            assert!(matches!(channel.open_owned_checked(thread,"/native/soft",aluminos_ext4::OpenKind::Regular,true,
+                aluminos_ext4::OpenAccess{uid:2000,gid:2000,requested:2}),Err(Error::Denied)));
+            let opened = channel.open_owned_checked(thread,"/native/soft",aluminos_ext4::OpenKind::Regular,true,
+                aluminos_ext4::OpenAccess{uid:1000,gid:1000,requested:6}).expect("ext4 checked client open");
             let stat = opened.metadata().expect("ext4 client stat");
             assert_eq!((stat.size, stat.links), (4096, 2));
             let reported = crate::ext4_native::metadata(stat, 1, aluminos_native_services::Permissions { read: true, write: true, execute: false }).unwrap();

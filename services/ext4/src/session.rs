@@ -281,18 +281,30 @@ impl<D:BlockDevice> ReadSession<D> {
     /// With follow=false a final symlink is rejected before reading its target.
     /// Intermediate symlinks still resolve; rejection preserves the idle owner.
     pub fn open_path_options(&mut self,path:&str,kind:OpenKind,follow:bool)->Result<(),Error> {
+        self.open_path_authorized(path,kind,follow,None)
+    }
+    pub fn open_path_checked(&mut self,path:&str,kind:OpenKind,follow:bool,access:crate::OpenAccess)->Result<(),Error>{
+        access.validate()?;self.open_path_authorized(path,kind,follow,Some(access))
+    }
+    fn open_path_authorized(&mut self,path:&str,kind:OpenKind,follow:bool,access:Option<crate::OpenAccess>)->Result<(),Error>{
         if !matches!(self.state,State::Idle(..)){return Err(Error::State);}
         let root=kind!=OpenKind::Regular&&path=="/";
         let path=if root{Vec::new()}else{crate::path::prepare(path)?};
         if self.files.len()>=64||self.next==u64::MAX{return Err(Error::Io(aluminos_block::Error::Resources));}
         self.files.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed) else {unreachable!()};
-        self.state=State::Resolving(super::resolve::Resolve::start(device,ranges,path,kind==OpenKind::Directory,self.journal.as_ref())?.kind(kind).follow_final(follow));Ok(())
+        self.state=State::Resolving(super::resolve::Resolve::start(device,ranges,path,kind==OpenKind::Directory,self.journal.as_ref())?.kind(kind).follow_final(follow).access(access));Ok(())
     }
     /// Resolve from the inode retained by an open directory, even after rename.
     /// The volume owner serializes resolution against namespace mutations.
     pub fn open_relative(&mut self,parent:FileId,path:&str,directory:bool)->Result<(),Error>{self.open_relative_options(parent,path,if directory{OpenKind::Directory}else{OpenKind::Regular},true)}
     pub fn open_relative_options(&mut self,parent:FileId,path:&str,kind:OpenKind,follow:bool)->Result<(),Error>{
+        self.open_relative_authorized(parent,path,kind,follow,None)
+    }
+    pub fn open_relative_checked(&mut self,parent:FileId,path:&str,kind:OpenKind,follow:bool,access:crate::OpenAccess)->Result<(),Error>{
+        access.validate()?;self.open_relative_authorized(parent,path,kind,follow,Some(access))
+    }
+    fn open_relative_authorized(&mut self,parent:FileId,path:&str,kind:OpenKind,follow:bool,access:Option<crate::OpenAccess>)->Result<(),Error>{
         if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
         if self.kind(parent)?!=FileKind::Directory{return Err(Error::NotDirectory)}
         let number=self.files[self.index(parent)?].file.as_ref().ok_or(Error::State)?.inode.number;
@@ -300,7 +312,7 @@ impl<D:BlockDevice> ReadSession<D> {
         if self.files.len()>=64||self.next==u64::MAX{return Err(Error::Io(aluminos_block::Error::Resources))}
         self.files.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
-        self.state=State::Resolving(super::resolve::Resolve::start_at(device,ranges,number,path,kind==OpenKind::Directory,self.journal.as_ref())?.kind(kind).follow_final(follow));Ok(())
+        self.state=State::Resolving(super::resolve::Resolve::start_at(device,ranges,number,path,kind==OpenKind::Directory,self.journal.as_ref())?.kind(kind).follow_final(follow).access(access));Ok(())
     }
     pub fn readlink(&mut self,directory:FileId,name:&str)->Result<(),Error>{
         super::namespace::validate_name(name.as_bytes())?;
@@ -489,7 +501,7 @@ impl<D:BlockDevice> ReadSession<D> {
             State::Stat(mut op)=>match op.poll(self.journal.as_ref()){
                 Ok(None)=>{self.state=State::Stat(op);Ok(None)},
                 Ok(Some((device,ranges,inode)))=>{self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Metadata(inode.metadata())))},
-                Err(e @ (Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{let (device,ranges)=op.into_idle()?;self.state=State::Idle(device,ranges);Err(e)},
+                Err(e @ (Error::Denied|Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{let (device,ranges)=op.into_idle()?;self.state=State::Idle(device,ranges);Err(e)},
                 Err(e)=>Err(e),
             },
             State::Resolving(mut op)=>match op.poll(self.journal.as_ref()){
@@ -500,7 +512,7 @@ impl<D:BlockDevice> ReadSession<D> {
                     self.files.push(Entry{id:id.id,file:Some(Parked{inode,depth,cache:Vec::new()})});
                     self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Opened(id)))
                 },
-                Err(e @ (Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{let (d,r)=op.into_idle()?;self.state=State::Idle(d,r);Err(e)},
+                Err(e @ (Error::Denied|Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{let (d,r)=op.into_idle()?;self.state=State::Idle(d,r);Err(e)},
                 Err(e)=>Err(e),
             },
             State::Opening(mut op,ranges)=>match op.poll() {

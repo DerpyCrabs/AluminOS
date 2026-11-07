@@ -3341,3 +3341,52 @@ fn second_hole_enospc_discards_first_allocation_and_all_staged_data(){
     session.overwrite_at(file,0,b"safe",302,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:4,..}));
     session.close(file).unwrap();assert!(session.release().is_ok());
 }
+
+#[test]
+fn checked_open_enforces_owner_group_other_without_root_bypass(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenKind,OpenAccess};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    patch_inode(&state,|raw|{raw[..2].copy_from_slice(&0x81a0u16.to_le_bytes());raw[2..4].copy_from_slice(&42u16.to_le_bytes());raw[24..26].copy_from_slice(&7u16.to_le_bytes());raw[120..124].fill(0);});
+    let (mut session,original)=ReadSession::from_handle(open_file(disk)).unwrap();let writes=state.borrow().writes;
+    for _ in 0..20{for (uid,gid,requested,allowed) in [(42,9,6,true),(8,7,4,true),(8,7,2,false),(8,9,4,false),(0,0,4,false),(42,7,1,false)]{
+        session.open_path_checked("/extent-probe",OpenKind::Regular,true,OpenAccess{uid,gid,requested}).unwrap();let mut completed=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Ok(Some(SessionEvent::Opened(file))) if allowed=>{session.close(file).unwrap();completed=true;break},Err(Error::Denied) if !allowed=>{completed=true;break},_=>panic!("incorrect access result")}}
+        assert!(completed);
+    }}
+    assert_eq!(state.borrow().writes,writes);session.close(original).unwrap();assert!(session.release().is_ok());
+}
+#[test]
+fn checked_open_checks_symlink_target_traversal_and_preserves_live_session(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenKind,OpenAccess};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    patch_named_inode(&state,"/lost+found",11,|raw|raw[..2].copy_from_slice(&0x4180u16.to_le_bytes())); // 0600, no search permission
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.symlink(root,"access-link",b"lost+found/missing",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+    session.open_directory("/lost+found").unwrap();let SessionEvent::Opened(restricted)=session_event(&mut session)else{panic!("restricted")};
+    let writes=state.borrow().writes;
+    for path in ["..",".","missing"]{
+        session.open_relative_checked(restricted,path,OpenKind::Any,true,OpenAccess{uid:0,gid:0,requested:4}).unwrap();let mut denied=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Denied)=>{denied=true;break},_=>panic!("relative traversal bypassed permissions")}}
+        assert!(denied);
+    }
+    session.close(restricted).unwrap();
+    for path in ["/lost+found/missing","/access-link"]{
+        session.open_path_checked(path,OpenKind::Any,true,OpenAccess{uid:0,gid:0,requested:4}).unwrap();let mut denied=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Denied)=>{denied=true;break},_=>panic!("traversal disclosed child")}}
+        assert!(denied);
+    }
+    session.open_path_checked("/extent-probe",OpenKind::Regular,true,OpenAccess{uid:0,gid:0,requested:4}).unwrap();let SessionEvent::Opened(opened)=session_event(&mut session)else{panic!("reopen")};
+    assert_eq!(state.borrow().writes,writes);for id in [file,root,opened]{session.close(id).unwrap();}assert!(session.release().is_ok());
+}
+
+#[test]
+fn checked_open_rejects_uninterpreted_inline_acl_storage(){
+    use aluminos_ext4::{ReadSession,OpenKind,OpenAccess};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    patch_inode(&state,|raw|{raw[128..130].copy_from_slice(&32u16.to_le_bytes());raw[160..164].copy_from_slice(&0xea020000u32.to_le_bytes());});
+    let (mut session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let writes=state.borrow().writes;
+    session.open_path_checked("/extent-probe",OpenKind::Regular,true,OpenAccess{uid:0,gid:0,requested:4}).unwrap();let mut rejected=false;
+    for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("xattrs silently ignored")}}
+    assert!(rejected);assert_eq!(state.borrow().writes,writes);session.close(file).unwrap();assert!(session.release().is_ok());
+}
