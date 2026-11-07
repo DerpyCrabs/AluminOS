@@ -64,6 +64,10 @@ fn read_cache_hits_subranges_and_invalidates_only_overlapping_writes(){
     assert_eq!(s.borrow().reads,1);write(&mut c,8,1,8);assert_eq!(read(&mut c,2,1),vec![0;512]);
     assert_eq!(s.borrow().writes,0);write(&mut c,1,1,9);assert_eq!(read(&mut c,1,1),vec![9;512]);
     assert_eq!(s.borrow().reads,2);assert_eq!(c.stats().read_hits,2);
+    let stats=c.stats();assert_eq!(stats.device_reads,2);assert_eq!(stats.device_read_bytes,2560);
+    assert_eq!(stats.cache_hit_bytes,1024);assert_eq!(stats.device_write_bytes,1024);
+    assert_eq!(stats.peak_clean_bytes,2048);
+    assert_eq!(c.try_read(32,1),Err(Error::Bounds));assert_eq!(c.stats(),stats);
 }
 #[test]
 fn errors_never_publish_a_flush_or_allow_further_io(){

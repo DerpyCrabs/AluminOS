@@ -1023,7 +1023,10 @@ fn boot_once(
             .arg(fat.parent().unwrap().join("audio.wav")))?;
     }
     if case.is_block() && verdict.is_ok(){
-        if matches!(case,ImageCase::CxxExt4|ImageCase::GitExt4) {if !serial.lines().any(|l|l=="AluminOS: EXT4 C program owner=stopped mount=clean"){return Err("missing ext4 C program shutdown".into())}} else if case==ImageCase::Ext4Namespace {xtask::block::classify_ext4_namespace(&serial)?;} else if case==ImageCase::Ext4Replay {xtask::block::classify_ext4_replay(&serial)?;} else if case==ImageCase::Ext4Read {xtask::block::classify_ext4(&serial)?;} else if let Some(fault)=case.block_fault(){xtask::block::classify_fault(&serial,fault)?;}else{xtask::block::classify(&serial,case.block_read_only())?;}
+        if matches!(case,ImageCase::CxxExt4|ImageCase::GitExt4) {
+            let metrics=xtask::block::program_metrics(&serial)?;
+            fs::write(logs.join("ext4-workload.json"),serde_json::to_vec_pretty(&metrics)?)?;
+        } else if case==ImageCase::Ext4Namespace {xtask::block::classify_ext4_namespace(&serial)?;} else if case==ImageCase::Ext4Replay {xtask::block::classify_ext4_replay(&serial)?;} else if case==ImageCase::Ext4Read {xtask::block::classify_ext4(&serial)?;} else if let Some(fault)=case.block_fault(){xtask::block::classify_fault(&serial,fault)?;}else{xtask::block::classify(&serial,case.block_read_only())?;}
         let boot_check=Command::new("sha256sum").arg("--check").arg(logs.join("image.sha256")).current_dir(fat).output()?;
         fs::write(logs.join("block-boot-image-check.txt"),&boot_check.stdout)?;
         if !boot_check.status.success(){return Err("read-only firmware boot image changed".into());}

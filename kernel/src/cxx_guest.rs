@@ -385,6 +385,8 @@ pub unsafe fn run(
             require(unsafe{runtime.retire_files()});
             Exit(result as usize)
         })));
+    #[cfg(feature="test-cxx-ext4")]
+    let component_start=host.now_ns();
     drop(setup);
     stage("dispatch");
     #[cfg(not(feature="test-cxx-threads"))]
@@ -412,8 +414,16 @@ pub unsafe fn run(
     }
     #[cfg(feature="test-cxx-ext4")]
     {
+        let component_end=host.now_ns();
         let stats=match disk_running.stop(host,scheduler){Ok(stats)=>stats,Err(error)=>{with_console(|c|{writeln!(c,"AluminOS: EXT4 C program stop error={error}").ok();});fatal();}};
         with_console(|c|{writeln!(c,"\nAluminOS: EXT4 cache {stats:?}").ok();});
+        let retirement_end=host.now_ns();
+        // Guest monotonic wall time, including component setup/constructors and
+        // finalizers. Device counters also include mount reads. This is neither
+        // CPU time nor a filesystem-only latency measurement.
+        let component_ns=component_end.checked_sub(component_start).unwrap_or_else(||fatal());
+        let retirement_ns=retirement_end.checked_sub(component_end).unwrap_or_else(||fatal());
+        with_console(|c|{writeln!(c,"AluminOS: EXT4 workload component_ns={component_ns} retirement_ns={retirement_ns} device_reads={} device_read_bytes={} device_writes={} device_write_bytes={} read_hits={} cache_hit_bytes={} flushes={} peak_clean_bytes={} peak_dirty_bytes={} peak_device_writes={}",stats.device_reads,stats.device_read_bytes,stats.device_writes,stats.device_write_bytes,stats.read_hits,stats.cache_hit_bytes,stats.flushes,stats.peak_clean_bytes,stats.peak_dirty_bytes,stats.peak_device_writes).ok();});
         // Foreign stderr may end mid-line; supervisor evidence has its own frame.
         with_console(|c|{writeln!(c,"\nAluminOS: EXT4 C program owner=stopped mount=clean").ok();});
     }

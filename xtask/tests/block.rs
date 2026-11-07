@@ -461,3 +461,22 @@ os._exit(0)
     debug("rm /native/profile.db-journal".into());debug("rm /native/profile.db".into());
     disk.prepare_sqlite_step(2).unwrap();disk.verify().unwrap();assert!(disk.prepare_sqlite_step(3).is_err());
 }
+
+#[test]
+fn program_measurements_require_retirement_and_enforce_resource_bounds(){
+    let good="AluminOS: EXT4 workload component_ns=1000 retirement_ns=10 device_reads=2 device_read_bytes=8192 device_writes=3 device_write_bytes=12288 read_hits=4 cache_hit_bytes=2048 flushes=1 peak_clean_bytes=65536 peak_dirty_bytes=4096 peak_device_writes=3\nAluminOS: EXT4 C program owner=stopped mount=clean\n";
+    let value=block::program_metrics(good).unwrap();
+    assert_eq!(value["measurements"]["component_ns"],1000);
+    for bad in [good.replace("owner=stopped","owner=running"),format!("{good}{good}"),
+        good.replace("peak_clean_bytes=65536","peak_clean_bytes=65537"),
+        good.replace("peak_dirty_bytes=4096","peak_dirty_bytes=65537"),
+        good.replace("peak_device_writes=3","peak_device_writes=65"),
+        good.replace("device_read_bytes=8192","device_read_bytes=513"),
+        good.replace("device_read_bytes=8192","device_read_bytes=512"),
+        good.replace("component_ns=1000","component_ns=0"),
+        good.replace("flushes=1","flushes=0"),
+        good.replace("read_hits=4","read_hits=4 read_hits=4"),
+        good.replace("retirement_ns=10 ",""),good.replace("retirement_ns=10","retirement_ns=invalid")]{
+        assert!(block::program_metrics(&bad).is_err(),"accepted {bad}");
+    }
+}

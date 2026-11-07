@@ -6,7 +6,9 @@ use crate::{BlockDevice,Completion,Error,Geometry,SECTOR_BYTES};
 pub const MAX_DIRTY_BYTES:usize=256*1024;
 pub const MAX_DIRTY_RANGES:usize=64;
 #[derive(Default,Clone,Copy,Debug,PartialEq,Eq)]
-pub struct Stats {pub read_hits:u64,pub coalesced:u64,pub device_writes:u64,pub flushes:u64,pub peak_dirty_bytes:usize,pub peak_device_writes:usize}
+/// Device counters count accepted submissions, not durable completions. Only
+/// `flushes` counts completed barriers; bytes include filesystem metadata.
+pub struct Stats {pub device_reads:u64,pub device_read_bytes:u64,pub device_write_bytes:u64,pub cache_hit_bytes:u64,pub peak_clean_bytes:usize,pub read_hits:u64,pub coalesced:u64,pub device_writes:u64,pub flushes:u64,pub peak_dirty_bytes:usize,pub peak_device_writes:usize}
 struct Write {sector:u64,bytes:Vec<u8>}
 enum Request {Write(Write),Read{sector:u64,sectors:u32},Flush,Ready(Completion)}
 #[derive(Clone,Copy)]
@@ -57,6 +59,7 @@ impl<D:BlockDevice> Cache<D> {
             }
             self.writes_in_flight+=1;
             self.stats.device_writes=self.stats.device_writes.saturating_add(1);
+            self.stats.device_write_bytes=self.stats.device_write_bytes.saturating_add(w.bytes.len() as u64);
             self.stats.peak_device_writes=self.stats.peak_device_writes.max(self.writes_in_flight);
         }
         Ok(())
@@ -77,7 +80,7 @@ impl<D:BlockDevice> Cache<D> {
                     while self.read_bytes+data.len()>self.limit || self.read.len()==MAX_DIRTY_RANGES {
                         let (_,old)=self.read.pop_front().ok_or(Error::Device)?;self.read_bytes-=old.len();
                     }
-                    if let Ok(bytes)=copy(&data){self.read_bytes+=bytes.len();self.read.push_back((sector,bytes));}
+                    if let Ok(bytes)=copy(&data){self.read_bytes+=bytes.len();self.stats.peak_clean_bytes=self.stats.peak_clean_bytes.max(self.read_bytes);self.read.push_back((sector,bytes));}
                     self.flight=None;self.active=None;return Ok(Some(Completion::Read{sector,data}))
                 },
                 (Flight::Flush,Completion::Flush)=>{
@@ -101,7 +104,7 @@ impl<D:BlockDevice> Cache<D> {
             },
             Request::Read{sector,sectors}=>{
                 self.active=Some(Request::Read{sector,sectors});
-                if !self.dirty.is_empty(){self.drain()?}else{self.device.try_read(sector,sectors)?;self.flight=Some(Flight::Read{sector,sectors});}
+                if !self.dirty.is_empty(){self.drain()?}else{self.device.try_read(sector,sectors)?;self.stats.device_reads=self.stats.device_reads.saturating_add(1);self.stats.device_read_bytes=self.stats.device_read_bytes.saturating_add(u64::from(sectors)*SECTOR_BYTES as u64);self.flight=Some(Flight::Read{sector,sectors});}
                 Ok(None)
             },
             Request::Flush=>{
@@ -123,7 +126,7 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
             let (start,bytes)=&self.read[index];let offset=(sector-*start) as usize*SECTOR_BYTES;
             let data=copy(&bytes[offset..offset+sectors as usize*SECTOR_BYTES])?;
             let cached=self.read.remove(index).unwrap();self.read.push_back(cached);
-            self.active=Some(Request::Ready(Completion::Read{sector,data}));self.stats.read_hits=self.stats.read_hits.saturating_add(1);return Ok(())
+            self.active=Some(Request::Ready(Completion::Read{sector,data}));self.stats.read_hits=self.stats.read_hits.saturating_add(1);self.stats.cache_hit_bytes=self.stats.cache_hit_bytes.saturating_add(u64::from(sectors)*SECTOR_BYTES as u64);return Ok(())
         }
         self.active=Some(Request::Read{sector,sectors});Ok(())
     }

@@ -402,3 +402,30 @@ pub fn classify_ext4_namespace(serial:&str)->Result<(),String>{
     let lines:Vec<_>=serial.lines().filter(|line|line.starts_with("AluminOS: EXT4 ")||line.starts_with("AluminOS: TEST ")||line.starts_with("AluminOS: BLOCK FAIL")).collect();
     if lines!=["AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified open-kind=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified","AluminOS: EXT4 PASS","AluminOS: TEST PASS"]{return Err("missing/conflicting ext4 namespace evidence".into())}Ok(())
 }
+
+/// Only collect measurements after the native component and volume owner have
+/// retired. Host disk/content verification remains a separate required gate.
+pub fn program_metrics(serial:&str)->Result<serde_json::Value,String>{
+    let prefix="AluminOS: EXT4 workload ";
+    let lines:Vec<_>=serial.lines().filter_map(|line|line.strip_prefix(prefix)).collect();
+    if lines.len()!=1 || serial.lines().filter(|line|*line=="AluminOS: EXT4 C program owner=stopped mount=clean").count()!=1{
+        return Err("missing or duplicate ext4 workload/retirement evidence".into())
+    }
+    let fields=["component_ns","retirement_ns","device_reads","device_read_bytes","device_writes","device_write_bytes","read_hits","cache_hit_bytes","flushes","peak_clean_bytes","peak_dirty_bytes","peak_device_writes"];
+    let mut values=std::collections::BTreeMap::new();
+    for word in lines[0].split_whitespace(){
+        let (key,value)=word.split_once('=').ok_or("malformed ext4 workload field")?;
+        if !fields.contains(&key) || values.insert(key,value.parse::<u64>().map_err(|_|"invalid ext4 workload number")?).is_some(){return Err("unknown or duplicate ext4 workload field".into())}
+    }
+    if values.len()!=fields.len(){return Err("incomplete ext4 workload measurements".into())}
+    if values["component_ns"]==0 || values["retirement_ns"]==0 || values["flushes"]==0
+        || values["peak_clean_bytes"]>65536 || values["peak_dirty_bytes"]>65536 || values["peak_device_writes"]>64{
+        return Err("ext4 workload exceeded configured bounds or did not retire".into())
+    }
+    for (count,bytes) in [("device_reads","device_read_bytes"),("device_writes","device_write_bytes"),("read_hits","cache_hit_bytes")]{
+        if values[bytes]%512!=0 || (values[count]==0)!=(values[bytes]==0) || values[count].checked_mul(512).is_none_or(|minimum|values[bytes]<minimum){return Err("inconsistent ext4 workload byte counts".into())}
+    }
+    Ok(serde_json::json!({"version":1,"measurements":values,
+        "scope":"guest monotonic wall time for component setup, constructors, workload (including captured stdout and fixture cleanup) and finalizers; separate owner retirement; device submissions include mount and metadata; completed FLUSH count; not CPU time, Linux parity or an application throughput benchmark",
+        "cache_payload_limit_bytes":131072,"cache_active_transfer_extra":true,"transport_dma_separately_bounded":true}))
+}

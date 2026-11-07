@@ -1,0 +1,81 @@
+# Native ext4 qualification
+
+This is a constrained Linux-derived ext4/JBD2 port, not the complete Linux VFS,
+page cache or filesystem feature set. `toolchains/ext4/prepare_*.py` extract
+pinned donor routines and check their source context; the Rust owner supplies
+bounded requests and native block I/O. Preserve donor notices. Combined-image
+distribution is not cleared by this private-use qualification.
+
+## Working boundary
+
+- Journaled regular files and directories, sparse data, truncate, hardlinks,
+  symlinks, rename, open-unlink, mode/ownership metadata and file/directory sync.
+- Recovery and orphan reclamation, explicit device FLUSH, terminal failure on
+  uncertain I/O, bounded native task channel and exclusive volume owner.
+- Native libc descriptors, directory-relative operations, private eager-copy
+  mmap, nonblocking POSIX record locks tied to inode/component identity.
+- Real Git init/object/index/tree/checkout/status across seven fresh guests.
+- Real SQLite Unix VFS in DELETE/EXTRA mode: committed rows persist, conflicting
+  writers return BUSY, a spilled uncommitted transaction recovers in a fresh VM.
+  Linux SQLite independently recovers a copy; e2fsck and content oracles check
+  the disposable ext4 volume after every stage.
+
+The supported image contract is enforced by mount/operation admission. The
+qualified images use 4 KiB blocks, 256-byte inodes, extents, metadata checksums
+and an internal journal. Unsupported features/layouts return errors; do not
+interpret `mke2fs` defaults as this contract. Read-only admission never silently
+replays a dirty journal.
+
+## Important limits
+
+- Browser cookies/localStorage/HSTS are **not yet wired to the persistent
+  volume**. The existing browser resource filesystem remains RAM-backed.
+- Native paths currently require UTF-8. Full Git workflows involving child
+  processes are not qualified. Shared file mmap and blocking record locks are
+  unsupported. Private mmap does not write changes back to disk.
+- No ACLs, supplementary groups or superuser DAC bypass; no general cross-volume
+  mount namespace. Replacing a distinct target directory during rename is not
+  implemented. Directory traversal and transaction sizes are bounded.
+- The owner admits 32 queued requests / 256 KiB of request payload. File I/O is
+  split into bounded transfers; this is not Linux writeback or parallel inode
+  mutation. Current writes synchronously journal and checkpoint.
+- Native mount cache: 64 KiB clean + 64 KiB dirty payload, plus one active
+  transfer and bounded slot overhead. Transport DMA is a separate bound.
+- QEMU process exit is not evidence of power-loss safety. Recovery model tests
+  separately lose volatile cache, interrupt commit/checkpoint, reorder/tear
+  writes and inject I/O/FLUSH failures. The SQLite hot-journal test establishes
+  application-interruption recovery, not the full power-loss matrix of SQLite.
+
+## Reproduction and retained evidence
+
+Run executable checks remotely; the desktop only edits, syncs and commits.
+
+```sh
+scripts/remote.sh ext4-check --runner spark-3 --target aarch64
+scripts/remote.sh host-test --runner spark-3 --target aarch64 --case ext4-read
+scripts/remote.sh host-test --target x86_64 --case block
+scripts/remote.sh run --runner spark-3 --target aarch64 --case ext4-namespace --timeout 45
+ALUMINOS_CURRENT_ENGINE=/absolute/manifest.json@sha256 scripts/remote.sh run --runner spark-2 --target x86_64 --case cxx-ext4 --timeout 30
+ALUMINOS_CURRENT_ENGINE=/absolute/manifest.json@sha256 scripts/remote.sh run --runner spark-2 --target x86_64 --case git-ext4 --timeout 30
+```
+
+Known completed reports under ignored `target/remote-evidence/`:
+
+- `spark-3/run.hdNlAa3M`: 179 recovery/operation tests plus donor/interoperability
+  and host C reference checks.
+- `spark-3/run.xqE2kbjZ`: native ARM namespace/capability/lock qualification.
+- `spark-2/run.z6hmpMex`: three SQLite guests, including native hot-journal
+  recovery and final allocation reclamation; all three outcomes verified.
+- `spark-2/run.8no33gRb`: seven Git guests with independent repository/content
+  verification and per-guest `ext4-workload.json`.
+- `spark-3/run.i0VV9aon`, `mind/run.fMafcT5J`: measurement admission and block
+  cache counter/bounds tests.
+
+The Git measurement is one small 69,632-byte-file workload under Spark TCG,
+not a Linux comparison or an agent-project benchmark. `component_ns` includes
+setup, constructors, captured stdout writes and finalizers; device counts also
+include mount metadata. In this run `init` completed 238 FLUSH operations, making
+transaction/barrier overhead an explicit optimization target. Cache clean/dirty
+peaks were 65,536 / 36,864 bytes and device write concurrency peaked at four.
+CPU time and whole-OS peak memory were not measured. Raw reports, disk snapshots
+and failed earlier runs remain in ignored local/remote invocation directories.
