@@ -132,6 +132,8 @@ mod pci_device;
 mod dma;
 #[cfg(not(feature = "test-memory"))]
 mod boot_launch;
+#[cfg(feature="native-ext4")]
+mod boot_root;
 #[cfg(feature = "test-nvidia")]
 mod nvidia_probe;
 #[cfg(feature = "test-nvidia")]

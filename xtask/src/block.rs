@@ -202,6 +202,16 @@ impl TestDisk {
             inode: m.ino(),bytes:m.len(),
         })
     }
+    /// Import only the verified root extent from a disposable GPT run. Keep
+    /// this original oracle volume's owned inode and expected contents intact.
+    pub fn import_root(&mut self,source:&Path)->Result<(),String>{
+        self.verify_identity()?;
+        let mut input=File::open(source).map_err(|e|e.to_string())?;
+        if input.metadata().map_err(|e|e.to_string())?.len()!=self.bytes{return Err("root extent size changed".into())}
+        self.file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
+        std::io::copy(&mut input,&mut self.file).map_err(|e|e.to_string())?;
+        self.file.sync_all().map_err(|e|e.to_string())?;Ok(())
+    }
     pub fn path(&self) -> &Path {
         &self.path
     }

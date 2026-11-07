@@ -114,7 +114,13 @@ def boot_files(fat, arch):
     return files
 
 
+def check_tools():
+    missing=[tool for tool in ('mkfs.fat','fsck.fat','mcopy','mmd') if shutil.which(tool) is None]
+    if missing: raise ValueError('missing GPT image tools: '+', '.join(missing))
+
+
 def create(fat, root, output, arch='BOOTX64.EFI'):
+    check_tools()
     files = boot_files(fat, arch)
     with open_regular(root) as data:
         size = os.fstat(data.fileno()).st_size
@@ -129,6 +135,8 @@ def create(fat, root, output, arch='BOOTX64.EFI'):
             identity += name + ':' + hashlib.sha256(value).hexdigest()+'\n'
         esp_size = round_up(max(64*1024*1024, sum(map(len,files.values()))*2+8*1024*1024), 1024*1024)
         regions, layout = tables(esp_size//SECTOR, size//SECTOR, identity)
+        files['root-volume'] = b'ALUMROOT' + uuid.UUID(layout['root']['guid']).bytes_le
+        files['limine.conf'] += b'\n    module_path: boot():/EFI/AluminOS/root-volume\n    module_string: aluminos-root-volume-v1\n'
         # Exclusive creation refuses existing files, symlinks and device nodes.
         fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'wb') as disk, tempfile.TemporaryDirectory(prefix='.gpt-', dir=output.parent) as tmp:
@@ -164,14 +172,50 @@ def create(fat, root, output, arch='BOOTX64.EFI'):
             shutil.copyfileobj(data, disk, 1024*1024)
             disk.flush()
             os.fsync(disk.fileno())
+    layout['protected_sha256'] = protected_digest(output, layout)
     return layout
+
+
+def protected_digest(path, layout):
+    digest = hashlib.sha256()
+    start = layout['root']['start']*SECTOR
+    end = start + layout['root']['sectors']*SECTOR
+    with open_regular(path) as stream:
+        total = os.fstat(stream.fileno()).st_size
+        if total != layout['sectors']*SECTOR:
+            raise ValueError('disk size changed')
+        for offset, length in [(0,start),(end,total-end)]:
+            stream.seek(offset)
+            while length:
+                data = stream.read(min(length,1024*1024))
+                if not data: raise ValueError('short protected disk read')
+                digest.update(data);length -= len(data)
+    return digest.hexdigest()
+
+
+def extract_root(image, layout, output):
+    if protected_digest(image,layout) != layout['protected_sha256']:
+        raise ValueError('GPT/ESP or space outside root partition changed')
+    with open_regular(image) as source, output.open('xb') as dest:
+        source.seek(layout['root']['start']*SECTOR)
+        remaining = layout['root']['sectors']*SECTOR
+        while remaining:
+            data=source.read(min(remaining,1024*1024))
+            if not data: raise ValueError('short root partition')
+            dest.write(data);remaining -= len(data)
+        dest.flush();os.fsync(dest.fileno())
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--fat', type=Path, required=True)
-    parser.add_argument('--root', type=Path, required=True)
-    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--check-tools', action='store_true')
+    parser.add_argument('--fat', type=Path)
+    parser.add_argument('--root', type=Path)
+    parser.add_argument('--output', type=Path)
     parser.add_argument('--arch', choices=['BOOTX64.EFI','BOOTAA64.EFI'], default='BOOTX64.EFI')
     args = parser.parse_args()
-    print(json.dumps(create(args.fat,args.root,args.output,args.arch),sort_keys=True))
+    if args.check_tools:
+        check_tools()
+    else:
+        if not all((args.fat,args.root,args.output)): parser.error('--fat, --root and --output are required')
+        print(json.dumps(create(args.fat,args.root,args.output,args.arch),sort_keys=True))

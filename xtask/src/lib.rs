@@ -474,3 +474,4 @@ pub fn qemu_args_for_case(
     }
     args
 }
+pub mod boot_disk;

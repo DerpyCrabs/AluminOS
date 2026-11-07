@@ -757,6 +757,11 @@ fn boot_once(
         args.extend(["-L".into(), roms.to_string_lossy().into_owned()]);
         binary
     };
+    let boot_disk=if case==ImageCase::Ext4Namespace {
+        let volume=block_disk.as_ref().ok_or("missing GPT root volume")?.path();
+        let disk=xtask::boot_disk::BootDisk::create(root,&logs,fat,volume,arch)?;
+        args=disk.arguments(arch,fat,volume,&args)?;Some(disk)
+    }else{None};
     let mut cmd = Command::new(&binary);
     if case.uses_browser_audio() || (arch==Arch::X86_64 && case==ImageCase::Audio) {
         let slirp=PathBuf::from(env::var_os("ALUMINOS_AUDIO_SLIRP").ok_or("audio slirp path")?);
@@ -1068,6 +1073,11 @@ fn boot_once(
         let boot_check=Command::new("sha256sum").arg("--check").arg(logs.join("image.sha256")).current_dir(fat).output()?;
         fs::write(logs.join("block-boot-image-check.txt"),&boot_check.stdout)?;
         if !boot_check.status.success(){return Err("read-only firmware boot image changed".into());}
+        if let Some(disk)=&boot_disk {
+            if serial.lines().filter(|line|*line=="AluminOS: GPT root identity=verified copies=consistent scope=partition").count()!=1{return Err("missing GPT root admission".into())}
+            let extracted=disk.extract(root)?;
+            block_disk.as_mut().ok_or("missing root oracle")?.import_root(&extracted)?;
+        }
         let checked=block_disk.as_mut().ok_or("missing owned test disk")?.verify()?;
         fs::write(logs.join("block-host-image.txt"),checked)?;
         if case==ImageCase::BrowserExt4{block_disk.as_ref().unwrap().verify_browser_profile(fs::read_to_string(fat.join("https-nonce"))?.trim())?;}
@@ -1536,6 +1546,7 @@ fn run() -> Result<()> {
     }
     enforce_runner(&action, &target, selected_case)?;
     let root = root();
+    if action=="run" && selected_case==Some(ImageCase::Ext4Namespace) {xtask::boot_disk::preflight(&root)?;}
     fs::create_dir_all(root.join("target/xtask"))?;
     let build_lock = fs::File::create(root.join("target/xtask/build.lock"))?;
     build_lock.lock()?;
@@ -1620,7 +1631,7 @@ fn run() -> Result<()> {
         for script in ["scripts/test-arch-check.py","personality/browser-shell/test_compile_inputs.py"] {
             checked(Command::new("python3").arg(root.join(script)))?;
         }
-        checked(Command::new("cargo").args(["test","-p","xtask","--lib","--bin","xtask","--test","block","--test","block_x86"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test","-p","xtask","--lib","--bin","xtask","--test","block","--test","block_x86","--test","boot_disk"]).current_dir(&root))?;
         checked(Command::new("python3").arg(root.join("xtask/test_remote_display.py")))?;
         checked(Command::new("python3").arg(root.join("tests/browser-harness/test_contract.py")))?;
         checked(Command::new("python3").arg(root.join("toolchains/cxx/current/test_resources.py")))?;

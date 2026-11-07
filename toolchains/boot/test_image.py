@@ -4,8 +4,9 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
-from image import boot_files, create, tables, SECTOR, ESP_TYPE, DATA_TYPE
+from image import check_tools, boot_files, create, tables, extract_root, SECTOR, ESP_TYPE, DATA_TYPE
 
 
 class ImageTests(unittest.TestCase):
@@ -23,6 +24,12 @@ class ImageTests(unittest.TestCase):
         data = bytearray(4096);data[1080:1082]=b'\x53\xef'
         self.root.write_bytes(data)
         self.output = self.work/'disk.raw'
+
+    def test_missing_tools_fail_before_image_creation(self):
+        with patch('image.shutil.which',return_value=None):
+            with self.assertRaisesRegex(ValueError,'missing GPT image tools'):
+                create(self.fat,self.root,self.output)
+        self.assertFalse(self.output.exists())
 
     def test_primary_backup_crc_and_nonoverlapping_partitions(self):
         regions, layout = tables(131072, 262144, 'fixture')
@@ -81,5 +88,16 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(read('EFI/BOOT/BOOTX64.EFI'),b'EFI test fixture')
         self.assertEqual(original,{p.relative_to(self.fat):p.read_bytes() for p in self.fat.rglob('*') if p.is_file()})
         self.assertEqual(os.stat(self.output).st_mode&0o777,0o600)
+        selector=read('EFI/AluminOS/root-volume')
+        self.assertEqual(len(selector),24);self.assertEqual(selector[:8],b'ALUMROOT')
+        self.assertIn(b'module_string: aluminos-root-volume-v1',config)
+        extracted=self.work/'extracted.raw'
+        extract_root(self.output,layout,extracted)
+        self.assertEqual(extracted.read_bytes(),self.root.read_bytes())
+        with self.output.open('r+b') as disk:
+            disk.seek(layout['esp']['start']*SECTOR+4096);disk.write(b'changed')
+        with self.assertRaisesRegex(ValueError,'outside root'):
+            extract_root(self.output,layout,self.work/'rejected.raw')
+        self.assertFalse((self.work/'rejected.raw').exists())
 
 if __name__=='__main__':unittest.main()

@@ -224,7 +224,7 @@ fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Ba
 }
 
 #[cfg(feature="test-ext4-replay")]
-fn write_session_event(session:&mut aluminos_ext4::WriteSession<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>)->Result<aluminos_ext4::SessionEvent,&'static str> {
+fn write_session_event<D:BlockDevice>(session:&mut aluminos_ext4::WriteSession<D>)->Result<aluminos_ext4::SessionEvent,&'static str> {
     for _ in 0..2_000_000 {if let Some(event)=session.poll().map_err(|_|"write session poll")?{return Ok(event);}core::hint::spin_loop();}
     Err("write session timeout")
 }
@@ -243,11 +243,14 @@ fn mount_namespace<D:BlockDevice>(device:D)->Result<aluminos_ext4::WriteSession<
 #[cfg(feature="test-ext4-namespace")]
 pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,host:&'static crate::acpi_host::BootstrapHost,frames:&'static crate::frame_owner::Frames,out:&mut impl Write)->Result<(),&'static str>{
     use aluminos_ext4::{SessionEvent,CreateOptions,Error};
+    use aluminos_acpi::host::Host;
+    let device=crate::boot_root::open(device,||host.now_ns())?;
+    writeln!(out,"AluminOS: GPT root identity=verified copies=consistent scope=partition").map_err(|_|"console")?;
     if device.geometry().sectors!=128*1024*1024/512||device.geometry().read_only{return Err("namespace geometry")}
     let mut session=mount_namespace(device)?;
     session.open_directory("/").map_err(|_|"namespace root")?;let SessionEvent::Opened(root)=write_session_event(&mut session)?else{return Err("namespace root event")};
     let mut operation=0u32;
-    let mut event=|session:&mut aluminos_ext4::WriteSession<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>|->Result<SessionEvent,&'static str>{operation+=1;for _ in 0..2_000_000{match session.poll(){Ok(Some(done))=>return Ok(done),Ok(None)=>core::hint::spin_loop(),Err(error)=>{writeln!(out,"AluminOS: EXT4 namespace operation={operation} error={error:?}").ok();return Err("namespace operation failed")}}}Err("namespace operation timeout")};
+    let mut event=|session:&mut aluminos_ext4::WriteSession<aluminos_block::partition::Partition<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>>|->Result<SessionEvent,&'static str>{operation+=1;for _ in 0..2_000_000{match session.poll(){Ok(Some(done))=>return Ok(done),Ok(None)=>core::hint::spin_loop(),Err(error)=>{writeln!(out,"AluminOS: EXT4 namespace operation={operation} error={error:?}").ok();return Err("namespace operation failed")}}}Err("namespace operation timeout")};
     let mut options=CreateOptions{mode:0x41ed,uid:1000,gid:1000,generation:1,seconds:123456789,nanoseconds:0};
     session.create(root,"native",options).map_err(|_|"namespace mkdir")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace mkdir event")}
     session.open_directory("/native").map_err(|_|"namespace native open")?;let SessionEvent::Opened(native)=event(&mut session)?else{return Err("namespace native event")};
