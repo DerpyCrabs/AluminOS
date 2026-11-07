@@ -5,17 +5,16 @@ use alloc::{boxed::Box, vec::Vec};
 use aluminos_acpi::host::Host;
 use crate::ext4_channel::{Channel, Mask};
 use aluminos_block::BlockDevice;
-use aluminos_ext4::{Error, mailbox::Worker, owner::Owner};
+use aluminos_ext4::{Error, owner::Owner};
 use aluminos_scheduler::{Exit, RunResult, Scheduler, Task, Thread};
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 
 /// Called from the sole foreground namespace gate, before any other scheduler
 /// exists. Setup precedes dispatch; every started task is joined before return.
 pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &Frames) -> Result<Owner<D>, &'static str> {
     if !crate::component_runtime::native_threads_allowed() { return Err("ext4 task panic boundary") }
     let setup = Mask::new(host);
-    let channel; // Outlives scheduler captures, including early-return cleanup.
-    let worker = RefCell::new(Some(Worker::new(owner).map_err(|_| "ext4 worker")?));
+    let service; // Outlives scheduler captures, including early-return cleanup.
     let done = Cell::new(0usize);
     let operations = Cell::new(0usize);
     let failure = Cell::new(None);
@@ -27,7 +26,10 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
     let (scheduler,foreign) = unsafe { (Scheduler::new(ClockIrq::new(host), 3),Scheduler::new(ClockIrq::new(host), 1)) };
     let scheduler=scheduler.map_err(|_|"ext4 scheduler")?;
     let foreign=foreign.map_err(|_|"ext4 foreign scheduler")?;
-    channel = Channel::new(host,scheduler.scheduler_id()).map_err(|_| "ext4 channel")?;
+    let prepared=crate::ext4_service::Service::new(host,scheduler.scheduler_id(),owner).map_err(|_|"ext4 service")?;
+    service=match prepared.into_owner(){Err(service)=>service,Ok(_)=>return Err("ext4 premature owner release")};
+    assert_eq!(service.run(&*foreign,||true),Err(Error::State));
+    let channel=service.channel();
     // No foreign task is dispatched: rejection must happen before any wait,
     // queue admission, descriptor reservation or device operation.
     assert!(matches!(channel.open_owned(&*foreign,"/native/soft",false),Err(Error::State)));
@@ -36,20 +38,14 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
     assert!(channel.idle());assert_eq!(channel.retirement_status(),(0,None));assert_eq!(channel.wait_counts(),(0,0));
     drop(foreign);
     let mut owner_task = scheduler.spawn(owner_stack, owner_tls, Task::new(|thread| {
-        loop {
-            channel.step(thread, worker.borrow_mut().as_mut().unwrap());
-            if channel.idle() {
-                if done.get() == 2 { channel.seal(thread).expect("ext4 seal after retirement"); break }
-                channel.wait_for_work(thread, &mut || done.get() == 2);
-            } else { thread.yield_now(); }
-        }
+        service.run(thread,||done.get()==2).expect("ext4 service run");
         Exit(0)
     })).map_err(|_| "ext4 owner spawn")?;
     let mut clients = Vec::new();
     for index in 0..2 {
         let client_stack = Box::new(PageStack::allocate(frames, 16).map_err(|_| "ext4 client stack")?);
         let client_tls = Box::new(ProbeTls::allocate(frames, index + 2).map_err(|_| "ext4 client tls")?);
-        let (channel, done, operations, failure) = (&channel, &done, &operations, &failure);
+        let (channel, done, operations, failure) = (channel, &done, &operations, &failure);
         clients.push(scheduler.spawn(client_stack, client_tls, Task::new(move |thread| {
             assert_eq!(channel.open(thread, "/native/missing", false), Err(Error::NotFound));
             assert!(matches!(channel.open_owned_options(thread, "/native/soft", false, false), Err(Error::SymlinkLoop)));
@@ -213,13 +209,14 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
     assert!(matches!(channel.open_owned(&*scheduler,"/native/soft",false),Err(Error::State)));
     let request={let _mask=Mask::new(host);aluminos_ext4::owner::Request::PathMetadata{path:alloc::string::String::from("/native/soft"),follow:true}};
     assert!(matches!(channel.call(&*scheduler,request),Err(Error::State)));
+    assert_eq!(service.run(&*scheduler,||true),Err(Error::State));
     let _cleanup = Mask::new(host);
     drop(scheduler);
     drop(clients);
     if let Some(error) = failure.get() { return Err(error) }
     let (waits, wakes) = channel.wait_counts();
     if operations.get() != 32 || waits == 0 || wakes == 0 || !channel.idle() || channel.retirement_status() != (0, None) { return Err("ext4 task evidence") }
-    worker.into_inner().unwrap().into_owner().map_err(|_| "ext4 task owner retained")
+    service.into_owner().map_err(|_| "ext4 task owner retained")
 }
 
 fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thread, now: aluminos_native_services::Timestamp) -> Result<(), &'static str> {

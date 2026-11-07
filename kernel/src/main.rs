@@ -23,6 +23,8 @@ mod ext4_guest;
 #[cfg(feature="test-ext4-namespace")]
 mod ext4_runtime;
 #[cfg(feature="test-ext4-namespace")]
+mod ext4_service;
+#[cfg(feature="test-ext4-namespace")]
 mod ext4_libc;
 #[cfg(feature="test-ext4-namespace")]
 mod ext4_channel;
