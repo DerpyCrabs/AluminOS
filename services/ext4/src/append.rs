@@ -28,7 +28,7 @@ extern "C" fn alloc_valid(owner:*mut c_void,block:u64,count:u32)->c_int {
 }
 pub struct Append<D:BlockDevice> {
     device:Option<D>,inode:Inode,ranges:ReservedRanges,input:Vec<u8>,seconds:u64,ns:u32,
-    stage:u8,expected:u64,capacity:u64,logical:u32,start:u64,target_size:u64,consumed:usize,tail:Option<u64>,root_depth:u32,depth:u32,parent:u32,limit:u64,
+    stage:u8,expected:u64,capacity:u64,logical:u32,start:u64,gap:bool,target_size:u64,consumed:usize,tail:Option<u64>,root_depth:u32,depth:u32,parent:u32,limit:u64,
     nodes:Vec<u64>,leaf:Vec<u8>,leaf_block:Option<u64>,superpage:Vec<u8>,descriptor:Vec<u8>,bitmap:Vec<u8>,
     group:u32,groups:u32,descriptor_block:Option<u64>,bitmap_block:u64,physical:u64,allocated:u32,fragmented:bool,
     journal:Option<(super::JournalLease,bool)>,blocks:Vec<JournalBlock>,open:Option<OpenJournal<D>>,commit:Option<Commit<D>>,
@@ -50,14 +50,15 @@ impl<D:BlockDevice> ReadHandle<D> {
         if self.failed||self.request.is_some()||self.reader.pending.is_some(){return Err(Error::State);}
         if input.is_empty()||input.len()>65536||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
         let target_size=offset.checked_add(input.len() as u64).ok_or(Error::Unsupported)?;
-        if offset>self.len()||target_size<=self.len(){return Err(Error::Unsupported);}
-        let logical=u32::try_from(offset/4096).map_err(|_|Error::Unsupported)?;
+        if target_size<=self.len()||target_size>u64::from(u32::MAX)*4096{return Err(Error::Unsupported);}
+        let gap=offset>self.len();
+        let logical=u32::try_from(if gap{self.len()/4096}else{offset/4096}).map_err(|_|Error::Unsupported)?;
         let r=self.reader;
         if r.device.geometry().read_only||!r.device.supports_flush(){return Err(Error::Unsupported);}
         let capacity=r.device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
         let mut blocks=Vec::new();blocks.try_reserve_exact(input.len().div_ceil(4096)+8).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let mut nodes=Vec::new();nodes.try_reserve_exact(5).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        Ok(Append{device:Some(r.device),inode:r.inode,ranges:r.ranges,input:owned(input)?,seconds,ns,stage:0,expected:0,capacity,logical,start:offset,target_size,consumed:0,tail:None,
+        Ok(Append{device:Some(r.device),inode:r.inode,ranges:r.ranges,input:owned(input)?,seconds,ns,stage:0,expected:0,capacity,logical,start:offset,gap,target_size,consumed:0,tail:None,
             root_depth:r.root_depth,depth:r.root_depth,parent:0,limit:1u64<<32,nodes,leaf:Vec::new(),leaf_block:None,
             superpage:Vec::new(),descriptor:Vec::new(),bitmap:Vec::new(),group:0,groups:0,descriptor_block:None,bitmap_block:0,physical:0,allocated:0,
             fragmented:false,journal:None,blocks,open:None,commit:None})
@@ -83,6 +84,18 @@ impl<D:BlockDevice> Append<D> {
         let kind=unsafe{aluminos_ext4_extent_step(data.as_ptr().cast(),data.len(),self.root_depth,self.depth,self.parent,logical,self.inode.seed,valid,(&self.ranges as *const ReservedRanges).cast_mut().cast(),output.as_mut_ptr())};
         if kind<0{return status(kind);}
         status(unsafe{aluminos_ext4_extent_limit(data.as_ptr().cast(),data.len(),self.limit)})?;
+        // During a gap write, walk the old right edge first. Existing
+        // preallocation beyond EOF needs conversion and must not be exposed.
+        if self.gap&&unsafe{aluminos_ext4_extent_limit(data.as_ptr().cast(),data.len(),self.inode.size.div_ceil(4096).max(1).min(self.limit))}!=0{return Err(Error::Unsupported)}
+        if self.gap&&kind!=2{
+            if kind==1&&self.inode.size%4096!=0{
+                self.leaf=data;self.leaf_block=self.nodes.last().copied();self.tail=Some(output[0]);return self.submit(output[0],11)
+            }
+            if kind!=0{return Err(Error::Unsupported)}
+            self.gap=false;self.logical=u32::try_from(self.start/4096).map_err(|_|Error::Unsupported)?;
+            self.depth=self.root_depth;self.parent=0;self.limit=1u64<<32;self.nodes.clear();
+            return self.map(owned(&self.inode.root)?);
+        }
         match kind {
             2=>{
                 if self.depth==0||self.nodes.contains(&output[0]){return Err(Error::Corrupt);}
@@ -92,7 +105,7 @@ impl<D:BlockDevice> Append<D> {
             0=>{
                 if u64::from(self.logical)*4096<self.inode.size/4096*4096{return Err(Error::Unsupported);}
                 self.leaf=data;self.leaf_block=self.nodes.last().copied();
-                if self.tail.is_none()&&self.inode.size%4096!=0 {
+                if (self.start+self.consumed as u64)%4096!=0 {
                     // A sparse EOF has no old bytes to read. The new extent
                     // includes its zero prefix; target_size is unchanged.
                     let mut padded=owned(&[0;4096][..((self.start+self.consumed as u64)%4096) as usize])?;
@@ -104,7 +117,7 @@ impl<D:BlockDevice> Append<D> {
             1 if u64::from(self.logical)*4096<self.inode.size/4096*4096=>{
                 self.submit(output[0],10)
             },
-            1 if self.tail.is_none()&&self.inode.size%4096!=0=>{
+            1 if self.tail.is_none()&&self.inode.size%4096!=0&&u64::from(self.logical)==self.inode.size/4096=>{
                 self.leaf=data;self.leaf_block=self.nodes.last().copied();self.tail=Some(output[0]);self.submit(output[0],9)
             },
             1|3=>Err(Error::Unsupported), // preallocation past EOF needs conversion
@@ -122,7 +135,7 @@ impl<D:BlockDevice> Append<D> {
     }
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
         let result=self.step();
-        if matches!(self.stage,0..=6|9|10)&&matches!(result,Err(Error::NoSpace|Error::Unsupported)) {
+        if matches!(self.stage,0..=6|9|10|11)&&matches!(result,Err(Error::NoSpace|Error::Unsupported)) {
             // All preparation reads have completed and no write was submitted.
             // Keep only the exclusive transport/ranges recoverable; staged inode,
             // bitmap and extent changes must never escape as admitted metadata.
@@ -251,6 +264,20 @@ impl<D:BlockDevice> Append<D> {
                 self.logical=self.logical.checked_add(1).ok_or(Error::Unsupported)?;
                 self.depth=self.root_depth;self.parent=0;self.limit=1u64<<32;self.nodes.clear();
                 self.map(owned(&self.inode.root)?)?;
+            },
+            11=>if let Some(mut data)=self.read()?{
+                data[(self.inode.size%4096) as usize..].fill(0);
+                if self.start/4096==u64::from(self.logical){
+                    let offset=(self.start%4096) as usize;let count=self.input.len().min(4096-offset);
+                    data[offset..offset+count].copy_from_slice(&self.input[..count]);self.consumed=count;
+                }
+                self.block(self.tail.ok_or(Error::State)?,&data)?;self.gap=false;
+                if self.consumed==self.input.len(){self.submit(self.inode.disk_block,6)?;}
+                else{
+                    self.logical=u32::try_from((self.start+self.consumed as u64)/4096).map_err(|_|Error::Unsupported)?;
+                    self.depth=self.root_depth;self.parent=0;self.limit=1u64<<32;self.nodes.clear();
+                    self.map(owned(&self.inode.root)?)?;
+                }
             },
             _=>return Err(Error::State),
         }

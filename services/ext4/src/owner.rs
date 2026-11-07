@@ -27,7 +27,7 @@ pub enum Request {
     CreateOpen { directory: FileId, name: String, options: CreateOptions },
     Create { directory: FileId, name: String, options: CreateOptions },
     Symlink { directory: FileId, name: String, target: Vec<u8>, options: CreateOptions },
-    /// None appends; Some writes existing bytes and may extend EOF, without creating a gap.
+    /// None appends; Some writes existing bytes or extends EOF, including a sparse gap.
     Write { file: FileId, offset: Option<u64>, bytes: Vec<u8>, seconds: u64, nanos: u32 },
     Truncate { file: FileId, size: u64, seconds: u64, nanos: u32 },
     RenameNoReplace { source: FileId, old: String, destination: FileId, new: String, seconds: u64, nanos: u32 },

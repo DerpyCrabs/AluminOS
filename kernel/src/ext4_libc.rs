@@ -109,12 +109,14 @@ pub fn qualify<'c,'h:'c>(host:&'h BootstrapHost,file:File<'c,'h>,directory:File<
                 Ok(())
             })();
             {let _mask=backend.mask();drop(append);fds.set_flags(3,0)?;}result?;
-            // A rejected gap write leaves the shared cursor and inode intact.
+            // A seek beyond EOF creates a zero gap and publishes its actual end.
             io.seek(&backend,1,SeekFrom::End)?;
-            if io.write(&backend,b"x")!=Err(n::Error::Unsupported)||io.seek(&backend,0,SeekFrom::Current)?!=length+7{return Err(n::Error::Io)}
-            if backend.metadata(&file)?.length!=length+6{return Err(n::Error::Io)}
+            if io.write(&backend,b"x")?!=1||io.seek(&backend,0,SeekFrom::Current)?!=length+8{return Err(n::Error::Io)}
+            if backend.metadata(&file)?.length!=length+8{return Err(n::Error::Io)}
+            io.seek(&backend,length as i64+6,SeekFrom::Start)?;
+            let mut gap=[0xff;2];if io.read(&backend,&mut gap)?!=2||gap!=[0,b'x']{return Err(n::Error::Io)}
             backend.truncate_file(&file,length)?;
-            if io.seek(&backend,0,SeekFrom::Current)?!=length+7{return Err(n::Error::Io)}
+            if io.seek(&backend,0,SeekFrom::Current)?!=length+8{return Err(n::Error::Io)}
             let mut byte=[0;1];if io.read(&backend,&mut byte)?!=0{return Err(n::Error::Io)}
             io.seek(&backend,length as i64-2,SeekFrom::Start)?;
             if io.write(&backend,&tail)?!=2{return Err(n::Error::Io)}

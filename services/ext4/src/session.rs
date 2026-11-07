@@ -151,8 +151,7 @@ impl<D:BlockDevice> WriteSession<D> {
         let start=offset.unwrap_or(length);
         let next=start.checked_add(input.len() as u64).ok_or(Error::Unsupported)?;
         let append=next>length;
-        // Holes beyond EOF still require explicit sparse allocation support.
-        if start>length{return Err(Error::Unsupported);}
+        if next>u64::from(u32::MAX)*4096{return Err(Error::Unsupported);}
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else {unreachable!()};
         let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
         if append{s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});}

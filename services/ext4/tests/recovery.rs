@@ -1043,7 +1043,7 @@ fn writable_session_preserves_handles_and_refreshes_duplicate_inode_caches() {
     session.overwrite_at(second,69633,b"updated",301,0).unwrap();
     assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:7,..}));tail[1..8].copy_from_slice(b"updated");
     session.read_at(first,69632,tail.len()).unwrap();let SessionEvent::Read(actual)=session_event(&mut session) else {panic!("read refreshed")};assert_eq!(actual,tail);
-    assert_eq!(session.overwrite_at(first,size+1,b"x",301,0),Err(Error::Unsupported));
+    assert_eq!(session.overwrite_at(first,u64::MAX,b"x",301,0),Err(Error::Unsupported));
     assert_eq!(session.append(first,&[],301,0),Err(Error::Unsupported));
     // Invalid request validation retains the session and its device owner.
     session.read_at(other,0,1).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(_)));
@@ -2947,10 +2947,8 @@ fn positioned_writes_create_and_extend_durable_file_without_append_flag(){
         assert!(state.borrow().volatile.is_empty());
         assert_eq!(read_named(fresh_stable(state.borrow().stable.clone()),"/positioned"),expected);
     }
-    let writes=state.borrow().writes;let length=expected.len() as u64;
-    for (offset,bytes) in [(length+1,&b"gap"[..]),(u64::MAX,&b"overflow"[..])]{
-        assert_eq!(session.overwrite_at(file,offset,bytes,302,0),Err(Error::Unsupported));
-    }
+    let writes=state.borrow().writes;
+    assert_eq!(session.overwrite_at(file,u64::MAX,b"overflow",302,0),Err(Error::Unsupported));
     assert_eq!(state.borrow().writes,writes);
     session.overwrite_at(alias,1,b"IX",302,0).unwrap();
     assert!(matches!(session_event(&mut session),SessionEvent::Written{next:3,bytes:2,..}));
@@ -3205,4 +3203,49 @@ fn sparse_growth_write_and_flush_errors_never_acknowledge(){
         for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Io(_))=>{failed=true;break},Ok(Some(SessionEvent::Truncated{..}))=>panic!("failed growth acknowledged"),_=>panic!("unexpected growth error")}}
         assert!(failed);assert!(session.release().is_err());
     }
+}
+
+#[test]
+fn writes_beyond_eof_allocate_only_payload_and_zero_every_gap_byte(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    for (size,offset) in [(0,17),(137,200),(137,4096),(137,8193),(4096,1_000_001),(5000,9000)]{
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        let mut shrink=open_file(disk).truncate(size,300,0).unwrap();let mut done=None;for _ in 0..10000{if let Some(d)=shrink.poll().unwrap(){done=Some(d);break}}
+        let disk=checkpoint(done.unwrap());
+        let before=read_contents(fresh_stable(state.borrow().stable.clone()));
+        let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        session.open_inode(12).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("alias")};
+        let blocks=session.metadata(file).unwrap().sectors;
+        session.overwrite_at(file,offset,b"gap-data",301,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:8,next,..} if next==offset+8));
+        assert_eq!(session.len(alias),Ok(offset+8));assert!(session.metadata(alias).unwrap().sectors<=blocks+16);
+        for id in [file,alias]{session.close(id).unwrap();}assert!(session.release().is_ok());
+        let mut expected=before;expected.resize(offset as usize,0);expected.extend_from_slice(b"gap-data");
+        assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())),expected);
+        let path=save_image(&state.borrow(),"gap-write");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+    }
+}
+#[test]
+fn gap_write_clears_physical_old_tail_atomically_across_power_cuts(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);patch_inode(&state,|raw|raw[4..8].copy_from_slice(&69600u32.to_le_bytes()));
+    let original=read_contents(fresh_stable(state.borrow().stable.clone()));let mut expected=original.clone();expected.resize(90001,0);expected.extend_from_slice(b"new");
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.overwrite_at(file,90001,b"new",301,0).unwrap();let mut cuts=Vec::new();let mut finished=false;
+    for _ in 0..10000{
+        let done=session.poll().unwrap();let ack=matches!(done,Some(SessionEvent::Written{..}));assert!(done.is_none()||ack);
+        let s=state.borrow();cuts.push((s.stable.clone(),ack));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));if ack{finished=true;break}
+    }
+    assert!(finished);
+    for (stable,ack) in cuts{let dirty=stable[&2][96]&4!=0;let disk=fresh_stable(stable);let actual=read_contents(if dirty{clear_orphans(disk)}else{disk});assert!(actual==original||actual==expected);if ack{assert_eq!(actual,expected);}}
+}
+#[test]
+fn gap_write_rejects_preallocation_without_exposing_or_changing_it(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);patch_inode(&state,|raw|raw[4..8].copy_from_slice(&137u32.to_le_bytes()));
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();let writes=state.borrow().writes;
+    session.overwrite_at(file,90000,b"bad",301,0).unwrap();let mut rejected=false;
+    for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("preallocation exposed")}}
+    assert!(rejected);assert_eq!(state.borrow().writes,writes);assert_eq!(session.len(file),Ok(137));
+    session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"RRRR"));
+    session.close(file).unwrap();assert!(session.release().is_ok());
 }

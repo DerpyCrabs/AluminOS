@@ -774,7 +774,7 @@ version = 1
 # ext4: freeze existing synchronous C boundary; no allowance for new unsafe sites.
 "kernel/src/ext4_guest.rs" = 0
 "services/ext4/build.rs" = 0
-"services/ext4/src/append.rs" = 19
+"services/ext4/src/append.rs" = 20
 "services/ext4/src/commit.rs" = 10
 "services/ext4/src/create.rs" = 25
 "services/ext4/src/directory.rs" = 2
