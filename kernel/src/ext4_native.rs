@@ -27,6 +27,22 @@ impl<'c, 'h> File<'c, 'h> {
         if access.readable() && !permissions.read || access.writable() && !permissions.write { return Err(Error::Denied) }
         Ok(Self { inner, storage, access, permissions })
     }
+    /// Complete an existing-inode open after the mount authority resolved the
+    /// path with options.follow_links and checked traversal/effective grants.
+    /// Missing-file creation belongs to the serialized namespace owner, never
+    /// a lookup/create retry here. Creation permissions do not change an
+    /// existing inode's grants. No mutation precedes access/type validation.
+    pub fn open_existing(inner: crate::ext4_channel::File<'c, 'h>, storage: u64,
+        options: native::OpenOptions, permissions: Permissions, now: Timestamp) -> native::Result<Self> {
+        if options.truncate && !options.access.writable() { return Err(Error::Denied) }
+        if options.create && options.exclusive { return Err(Error::AlreadyExists) }
+        let file=Self::adopt(inner,storage,options.access,permissions)?;
+        let kind=file.metadata()?.kind;
+        if options.directory && kind!=FileKind::Directory { return Err(Error::NotDirectory) }
+        if kind==FileKind::Directory && (options.access.writable() || options.truncate) { return Err(Error::IsDirectory) }
+        if options.truncate { file.truncate(0,now)?; }
+        Ok(file)
+    }
     fn directory_authority(&self, write: bool) -> native::Result<()> {
         if !self.permissions.execute || write && !self.permissions.write { return Err(Error::Denied) }
         if self.metadata()?.kind != FileKind::Directory { return Err(Error::NotDirectory) }

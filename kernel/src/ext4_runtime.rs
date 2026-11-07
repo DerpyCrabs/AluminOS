@@ -215,6 +215,35 @@ fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thr
     let file=crate::ext4_native::File::adopt(channel.open_owned(thread,"/native/work/created",false).map_err(|_|"native created open")?,1,Access::ReadWrite,grants).map_err(|_|"native created adopt")?;
     file.write(WritePosition::At(0),b"retain",now).map_err(|_|"native created write")?;
     file.write(WritePosition::At(4),b"ined",now).map_err(|_|"native sequential write")?;
+    // Native open flags operate on a resolved capability, before publishing it
+    // to libc. Rejections must preserve the existing file and other aliases.
+    {
+    let options=aluminos_native_services::OpenOptions{access:Access::ReadWrite,create:false,exclusive:false,truncate:false,directory:false,follow_links:true,permissions:Permissions{read:false,write:false,execute:false}};
+    let open=|path:&str,options:aluminos_native_services::OpenOptions,permissions|{
+        let inner=channel.open_owned_kind(thread,path,aluminos_ext4::OpenKind::Any,options.follow_links).map_err(|_|aluminos_native_services::Error::Io)?;
+        crate::ext4_native::File::open_existing(inner,1,options,permissions,now)
+    };
+    use aluminos_native_services::Error as NativeError;
+    for (request,permissions,expected) in [
+        (aluminos_native_services::OpenOptions{access:Access::Read,truncate:true,..options},grants,NativeError::Denied),
+        (aluminos_native_services::OpenOptions{create:true,exclusive:true,truncate:true,..options},grants,NativeError::AlreadyExists),
+        (aluminos_native_services::OpenOptions{directory:true,truncate:true,..options},grants,NativeError::NotDirectory),
+        (aluminos_native_services::OpenOptions{truncate:true,..options},Permissions{write:false,..grants},NativeError::Denied),
+    ]{
+        match open("/native/work/created",request,permissions){Err(error) if error==expected=>{},_=>return Err("native open rejection")}
+        if file.metadata().map_err(|_|"native rejected open stat")?.length!=8{return Err("native rejected open changed length")}
+    }
+    if !matches!(open("/native/work",options,grants),Err(NativeError::IsDirectory)){return Err("native writable directory open")}
+    let opened_dir=open("/native/work",aluminos_native_services::OpenOptions{access:Access::Read,..options},grants).map_err(|_|"native generic directory open")?;
+    if opened_dir.metadata().map_err(|_|"native directory open stat")?.kind!=aluminos_native_services::FileKind::Directory{return Err("native directory open kind")}
+    drop(opened_dir);
+    let truncated=open("/native/work/created",aluminos_native_services::OpenOptions{truncate:true,..options},grants).map_err(|_|"native truncating open")?;
+    if file.metadata().map_err(|_|"native truncate alias stat")?.length!=0{return Err("native open truncate alias")}
+    let mut empty=[0;1];if file.read_at(0,&mut empty).map_err(|_|"native truncate alias read")?!=0{return Err("native open truncate data")}
+    truncated.write(WritePosition::At(0),b"retained",now).map_err(|_|"native truncated write")?;
+    truncated.sync(false).map_err(|_|"native truncated sync")?;
+    drop(truncated);
+    }
     work.link("created",&directory,"alias",now).map_err(|_|"native hardlink")?;
     if !matches!(work.rename_noreplace("created",&directory,"alias",now),Err(Error::AlreadyExists)){return Err("native rename collision")}
     work.rename_noreplace("created",&directory,"moved",now).map_err(|_|"native move")?;
