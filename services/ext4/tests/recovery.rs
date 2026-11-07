@@ -554,13 +554,11 @@ fn positional_overwrite_preserves_neighbors_and_passes_linux_fsck() {
     assert!(stat.contains("075bcd15:eb79a2c4"),"{stat}");
 }
 #[test]
-fn overwrite_rejects_mixed_hole_tail_extension_busy_and_invalid_time_without_writes() {
-    for mode in 0..8 {
+fn overwrite_rejects_extension_busy_and_invalid_time_without_writes() {
+    for mode in 2..8 {
         let (disk,state)=setup();let disk=clean_disk(disk);let mut file=open_file(disk);
         let writes=state.borrow().writes;
         let (offset,length,seconds,ns)=match mode {
-            0=>(4090,5000,123,0), // data, hole, then more initialized data
-            1=>(4096,5000,123,0),
             2=>(file.len()-2,3,123,0),
             3=>(u64::MAX,2,123,0),
             4=>(0,1,123,1_000_000_000),
@@ -3252,16 +3250,16 @@ fn gap_write_rejects_preallocation_without_exposing_or_changing_it(){
 }
 
 #[test]
-fn unsupported_overwrite_preserves_session_aliases_and_discards_staged_prefix(){
+fn allocation_failure_preserves_session_aliases_and_discards_staged_prefix(){
     use aluminos_ext4::{ReadSession,SessionEvent};
-    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (disk,state)=setup();let disk=clean_disk(disk);alter_allocation_bitmap(&state,0);
     let original=read_contents(fresh_stable(state.borrow().stable.clone()));
     let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
     session.open_inode(12).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("alias")};
     let writes=state.borrow().writes;let before=state.borrow().stable.clone();
     for offset in [4096,4090,4096,4090]{
         session.overwrite_at(file,offset,&vec![b'X';5000],301,0).unwrap();let mut rejected=false;
-        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("unexpected overwrite completion")}}
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::NoSpace)=>{rejected=true;break},_=>panic!("unexpected overwrite completion")}}
         assert!(rejected);assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,before);
         for id in [file,alias]{
             assert_eq!(session.len(id),Ok(original.len() as u64));
@@ -3273,7 +3271,6 @@ fn unsupported_overwrite_preserves_session_aliases_and_discards_staged_prefix(){
     session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"safe"));
     for id in [file,alias]{session.close(id).unwrap();}assert!(session.release().is_ok());
     let mut expected=original;expected[..4].copy_from_slice(b"safe");assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())),expected);
-    let path=save_image(&state.borrow(),"overwrite-refusal");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
 }
 #[test]
 fn overwrite_io_failure_still_poison_session_without_acknowledgement(){
@@ -3291,7 +3288,7 @@ fn overwrite_io_failure_still_poison_session_without_acknowledgement(){
 #[test]
 fn sparse_overwrite_allocates_only_destination_and_preserves_size_and_neighbors(){
     use aluminos_ext4::{ReadSession,SessionEvent};
-    for (offset,len) in [(4096,1),(4101,511),(4090,20),(4096,4096),(8188,4),(69620,10)]{
+    for (offset,len) in [(4096,1),(4101,511),(4090,20),(4096,4096),(8188,4),(69620,10),(4090,5000),(4090,24000),(17,65536)]{
         let (disk,state)=setup();let disk=clean_disk(disk);
         let mut expected=read_contents(fresh_stable(state.borrow().stable.clone()));let original_len=expected.len();
         let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
@@ -3299,7 +3296,7 @@ fn sparse_overwrite_allocates_only_destination_and_preserves_size_and_neighbors(
         let sectors=session.metadata(file).unwrap().sectors;
         let input=vec![b'W';len];expected[offset as usize..offset as usize+len].copy_from_slice(&input);
         session.overwrite_at(file,offset,&input,301,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes,next,..} if bytes==len&&next==offset+len as u64));
-        assert_eq!(session.len(alias),Ok(original_len as u64));assert_eq!(session.metadata(alias).unwrap().sectors,sectors+if offset<8192{8}else{0});
+        assert_eq!(session.len(alias),Ok(original_len as u64));assert_eq!(session.metadata(alias).unwrap().sectors,sectors+(0..17).filter(|b|b%2==1&&(*b as u64)*4096<offset+len as u64&&((*b+1) as u64)*4096>offset).count() as u64*8);
         for id in [file,alias]{session.close(id).unwrap();}assert!(session.release().is_ok());
         assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())),expected);
         let path=save_image(&state.borrow(),"sparse-overwrite");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
@@ -3309,13 +3306,38 @@ fn sparse_overwrite_allocates_only_destination_and_preserves_size_and_neighbors(
 fn sparse_overwrite_recovers_allocation_and_prefix_atomically(){
     use aluminos_ext4::{ReadSession,SessionEvent};
     let (disk,state)=setup();let disk=clean_disk(disk);
-    let original=read_contents(fresh_stable(state.borrow().stable.clone()));let mut expected=original.clone();expected[4090..4130].fill(b'W');
+    let original=read_contents(fresh_stable(state.borrow().stable.clone()));let mut expected=original.clone();expected[4090..28090].fill(b'W');
     let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
-    session.overwrite_at(file,4090,&[b'W';40],301,0).unwrap();let mut cuts=Vec::new();let mut finished=false;
+    session.overwrite_at(file,4090,&[b'W';24000],301,0).unwrap();let mut cuts=Vec::new();let mut finished=false;
     for _ in 0..10000{
         let done=session.poll().unwrap();let ack=matches!(done,Some(SessionEvent::Written{..}));assert!(done.is_none()||ack);
         let s=state.borrow();cuts.push((s.stable.clone(),ack));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));if ack{finished=true;break}
     }
     assert!(finished);
     for (stable,ack) in cuts{let dirty=stable[&2][96]&4!=0;let disk=fresh_stable(stable);let actual=read_contents(if dirty{clear_orphans(disk)}else{disk});assert!(actual==original||actual==expected);if ack{assert_eq!(actual,expected);}}
+}
+
+#[test]
+fn mixed_write_reads_new_extent_nodes_before_commit(){
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let mut expected=read_named(fresh_stable(state.borrow().stable.clone()),"/root-full");
+    let input=vec![b'M';expected.len()-34];expected[17..17+input.len()].copy_from_slice(&input);
+    let mut op=open_named(disk,"/root-full").overwrite_at(17,&input,301,0).unwrap();let mut done=None;
+    for _ in 0..10000{if let Some(value)=op.poll().unwrap(){done=Some(value);break}}
+    let disk=checkpoint(done.expect("mixed root growth"));assert_eq!(read_named(disk,"/root-full"),expected);
+    let path=save_image(&state.borrow(),"mixed-root-growth");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+}
+#[test]
+fn second_hole_enospc_discards_first_allocation_and_all_staged_data(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);alter_allocation_bitmap(&state,3);
+    let before=state.borrow().stable.clone();let writes=state.borrow().writes;
+    let original=read_contents(fresh_stable(before.clone()));
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.overwrite_at(file,4090,&[b'M';13000],301,0).unwrap();let mut failed=false;
+    for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::NoSpace)=>{failed=true;break},_=>panic!("second hole unexpectedly committed")}}
+    assert!(failed);assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,before);
+    session.read_at(file,4090,13000).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==original[4090..17090]));
+    session.overwrite_at(file,0,b"safe",302,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:4,..}));
+    session.close(file).unwrap();assert!(session.release().is_ok());
 }

@@ -134,6 +134,13 @@ pub fn qualify<'c,'h:'c>(host:&'h BootstrapHost,file:File<'c,'h>,directory:File<
             io.seek(&backend,length as i64+510,SeekFrom::Start)?;
             let mut around=[0xff;8];
             if io.read(&backend,&mut around)?!=8||around!=[0,0,b'h',b'o',b'l',b'e',0,0]{return Err(n::Error::Io)}
+            // Initialize a later block, then cross data -> hole -> data.
+            io.seek(&backend,length as i64+8500,SeekFrom::Start)?;
+            if io.write(&backend,b"tail")?!=4{return Err(n::Error::Io)}
+            io.seek(&backend,length as i64+500,SeekFrom::Start)?;
+            let mixed=[b'M';8100];if io.write(&backend,&mixed)?!=mixed.len(){return Err(n::Error::Io)}
+            io.seek(&backend,length as i64+500,SeekFrom::Start)?;
+            let mut actual=[0;8100];if io.read(&backend,&mut actual)?!=actual.len()||actual!=mixed{return Err(n::Error::Io)}
             backend.sync_file(&file,true)?;
             backend.truncate_file(&file,length)?;
             backend.sync_file(&file,false)?;
