@@ -58,7 +58,8 @@ impl StatPolicy {
         Ok(())
     }
     pub fn convert(self, m: Metadata) -> Result<abi::Stat> {
-        if m.storage != self.storage {
+        let native_device = m.storage == 0 && matches!(m.kind, FileKind::Null | FileKind::Diagnostic);
+        if m.storage != self.storage && !native_device {
             return Err(Error::Unsupported);
         }
         let size = i64::try_from(m.length).map_err(|_| Error::Overflow)?;
@@ -74,7 +75,7 @@ impl StatPolicy {
         let kind = match m.kind {
             FileKind::Regular => 0o100000,
             FileKind::Directory => 0o040000,
-            FileKind::Diagnostic => 0o020000,
+            FileKind::Diagnostic | FileKind::Null => 0o020000,
             FileKind::Symlink => 0o120000,
         };
         let (mode, uid, gid, blocks) = if let Some(stored) = m.stored {
@@ -89,7 +90,7 @@ impl StatPolicy {
                 (m.length / 512 + u64::from(m.length % 512 != 0)) as i64)
         };
         Ok(abi::Stat {
-            device: self.device,
+            device: if native_device { 0 } else { self.device },
             inode: m.object,
             links: m.links.try_into().map_err(|_| Error::Overflow)?,
             mode: kind | mode,

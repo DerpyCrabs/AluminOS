@@ -13,6 +13,23 @@
 #define CHECK(expression) do { if (!(expression)) return __LINE__; } while (0)
 static int filesystem_program(const char *path)
 {
+    int nullfd = open("/dev/null", O_RDWR);
+    CHECK(nullfd >= 0);
+    char discard[4] = "abc";
+    struct stat nullstat;
+    CHECK(fstat(nullfd, &nullstat) == 0 && S_ISCHR(nullstat.st_mode));
+    CHECK(write(nullfd, discard, 3) == 3);
+    CHECK(read(nullfd, discard, 3) == 0 && memcmp(discard, "abc", 3) == 0);
+    CHECK(close(nullfd) == 0);
+    errno = 0;
+    CHECK(open("/dev/null", O_RDWR | O_CREAT | O_EXCL, 0600) == -1 && errno == EEXIST);
+    errno = 0;
+    CHECK(open("/dev/null", O_RDONLY | O_DIRECTORY) == -1 && errno == ENOTDIR);
+    nullfd = open("/dev/null", O_RDONLY);
+    CHECK(nullfd >= 0);
+    errno = 0;
+    CHECK(write(nullfd, discard, 3) == -1 && errno == EBADF);
+    CHECK(close(nullfd) == 0);
     CHECK(mkdir(path, 0700) == 0);
     int dir = open(path, O_RDONLY | O_DIRECTORY);
     CHECK(dir >= 0);

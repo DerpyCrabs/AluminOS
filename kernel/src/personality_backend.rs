@@ -461,7 +461,7 @@ mod production {
         if !(self.context)()||self.scheduler.current().map(|s|s.scheduler_id()).ok()!=Some(self.home){(self.fatal)()}
         // The inner file queues retirement on its authenticated home; no wait.
     }}
-    enum Resource { File(usize), EmptyInput(Metadata), Diagnostic(Metadata),
+    enum Resource { File(usize), EmptyInput(Metadata), Diagnostic(Metadata), Null(Metadata),
         #[cfg(feature="native-ext4")] Ext4(DiskFile),
     }
     enum Snapshot { Ram(DirectoryData), #[cfg(feature="native-ext4")] Ext4(crate::ext4_native::Directory<'static>) }
@@ -680,6 +680,17 @@ mod production {
                 resource: if diagnostic { Resource::Diagnostic(m) } else { Resource::EmptyInput(m) },
                 access: if diagnostic { Access::Write } else { Access::Read } })
         }
+        fn null_metadata(&self)->Result<Metadata>{
+            self.check();
+            Ok(metadata(u64::MAX-2,FileKind::Null,Permissions{read:true,write:true,execute:false},self.time()?))
+        }
+        fn null_file(&self,options:OpenOptions)->Result<OwnedFile>{
+            self.check();let _mask=IrqMask::new(self.host);
+            if options.directory{return Err(Error::NotDirectory)}
+            if options.create && options.exclusive{return Err(Error::AlreadyExists)}
+            Ok(OwnedFile{host:self.host,store:ManuallyDrop::new(Arc::clone(&self.files)),
+                resource:Resource::Null(self.null_metadata()?),access:options.access})
+        }
         pub fn diagnostic_sink(&self) -> Result<OwnedFile> { self.stream(true) }
         /// A finite zero-byte native input stream: reads genuinely reach EOF.
         pub fn empty_input(&self) -> Result<OwnedFile> { self.stream(false) }
@@ -894,6 +905,8 @@ mod production {
             }
         }
         fn open(&self, bytes: &[u8], options: OpenOptions) -> Result<OwnedFile> {
+            // Native device endpoint is independent of the mounted disk namespace.
+            if bytes==b"/dev/null"{return self.null_file(options)}
             #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{return mount.open(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,options,self.time()?).map(|f|self.own_disk(f,options.access))}
             self.check(); let _mask = IrqMask::new(self.host);
             let now = self.time()?;
@@ -906,7 +919,7 @@ mod production {
             if !file.access.readable() { return Err(Error::Denied); }
             match file.resource {
                 Resource::File(i) => { let now = self.time()?; self.with_files(|s| s.read(i, offset, out, now)) }
-                Resource::EmptyInput(_) => Ok(0), Resource::Diagnostic(_) => Err(Error::Denied),
+                Resource::EmptyInput(_) | Resource::Null(_) => Ok(0), Resource::Diagnostic(_) => Err(Error::Denied),
                 #[cfg(feature="native-ext4")] Resource::Ext4(_)=>Err(Error::BadHandle),
             }
         }
@@ -921,6 +934,7 @@ mod production {
                     let next = offset.checked_add(input.len() as u64).ok_or(Error::Overflow)?;
                     (self.hooks.output)(input); Ok(WriteResult { bytes: input.len(), next })
                 }
+                Resource::Null(_) => Ok(WriteResult{bytes:input.len(),next:0}),
                 Resource::EmptyInput(_) => Err(Error::Denied),
                 #[cfg(feature="native-ext4")] Resource::Ext4(_)=>Err(Error::BadHandle),
             }
@@ -960,9 +974,10 @@ mod production {
         fn metadata(&self, file: &OwnedFile) -> Result<Metadata> {
             #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.metadata()}
             self.check(); let _mask = IrqMask::new(self.host); self.validate(file)?;
-            match file.resource { Resource::File(i) => self.with_files(|s| s.metadata(i)), Resource::EmptyInput(m) | Resource::Diagnostic(m) => Ok(m), #[cfg(feature="native-ext4")] Resource::Ext4(_)=>Err(Error::BadHandle) }
+            match file.resource { Resource::File(i) => self.with_files(|s| s.metadata(i)), Resource::EmptyInput(m) | Resource::Diagnostic(m) | Resource::Null(m) => Ok(m), #[cfg(feature="native-ext4")] Resource::Ext4(_)=>Err(Error::BadHandle) }
         }
         fn path_metadata(&self, bytes: &[u8], _follow: bool) -> Result<Metadata> {
+            if bytes==b"/dev/null"{return self.null_metadata()}
             #[cfg(feature="native-ext4")] if let Some(mount)=self.disk()?{return mount.path_metadata(core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,_follow)}
             self.with_files(|s| { let p = s.resolve("/",bytes)?; s.fs.metadata(&p).map_err(fs_error)?; let i = s.index(&p)?; s.metadata(i) })
         }

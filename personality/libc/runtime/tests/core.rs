@@ -244,6 +244,11 @@ fn symlink_metadata_and_directory_records_preserve_the_link_kind() {
     // Following a link supplies target metadata and retains its real kind.
     let target=policy.convert(Metadata{kind:FileKind::Regular,..metadata}).unwrap();
     assert_eq!(target.mode,0o100777);
+    let device=Metadata{storage:0,kind:FileKind::Null,..metadata};
+    let stat=policy.convert(device).unwrap();
+    assert_eq!(stat.device,0);assert_eq!(stat.mode,0o020777);
+    assert_eq!(policy.convert(Metadata{kind:FileKind::Regular,..device}).err(),Some(Error::Unsupported));
+    assert_eq!(policy.convert(Metadata{storage:3,..device}).err(),Some(Error::Unsupported));
 }
 
 #[test]

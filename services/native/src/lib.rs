@@ -89,6 +89,8 @@ pub enum FileKind {
     Regular,
     Directory,
     Diagnostic,
+    /// Read-to-EOF, write-discard native character stream.
+    Null,
     Symlink,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +108,7 @@ pub struct StoredMetadata {
     pub mode: u16,
     pub allocated_sectors: u64,
 }
+/// Native synthetic devices report storage zero, separately from mounted files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metadata {
     pub object: u64,
