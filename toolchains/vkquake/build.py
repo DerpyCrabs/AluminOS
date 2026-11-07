@@ -94,8 +94,9 @@ def main():
         setup += ['--reconfigure']
     commands = [setup+[str(build), str(source), '--cross-file', str(cross),
                        '--wrap-mode=nodownload', '-Duse_sdl3=enabled'],
-                ['ninja', '-C', str(build), '-j8']]
-    receipt = dict(source=pin, patch_sha256=sha(patch), steps=[],
+                ['ninja', '-C', str(build), '-j8'],
+                [str(llvm/'clang'), *flags, '-O2', '-c', str(here/'entry.c'), '-o', str(work/'entry.o')]]
+    receipt = dict(source=pin, patch_sha256=sha(patch), entry_sha256=sha(here/'entry.c'), steps=[],
                    scope='native archive only; runtime and presentation not yet qualified')
     for index, command in enumerate(commands):
         log = invocation/f'build-{index}.log'
@@ -112,7 +113,7 @@ def main():
     pending = work/'libAluminOSVkQuake.pending.a'
     pending.unlink(missing_ok=True)
     subprocess.run([str(llvm/'llvm-ar'), '-M'], env=env, check=True, text=True,
-                   input=f'CREATE {pending}\nADDLIB {build / "libvkquake.a"}\nSAVE\nEND\n')
+                   input=f'CREATE {pending}\nADDLIB {build / "libvkquake.a"}\nADDMOD {work / "entry.o"}\nSAVE\nEND\n')
     pending.replace(published)
     receipt['archive'] = dict(path=str(published), sha256=sha(published))
     runtime = os.environ.get('ALUMINOS_CURRENT_ENGINE')
@@ -122,7 +123,7 @@ def main():
         if not separator:
             raise ValueError('current runtime requires manifest@sha256')
         packaged = package(Path(manifest), digest, published, sdl/'lib/libSDL3.a',
-                           invocation/'package', dict(source=pin, patch_sha256=sha(patch)))
+                           invocation/'package', dict(source=pin, patch_sha256=sha(patch), entry_sha256=sha(here/'entry.c')))
         receipt['package'] = dict(manifest=str(packaged), sha256=sha(packaged))
         print(json.dumps(receipt['package']), flush=True)
     (invocation/'result.json').write_text(json.dumps(receipt, indent=2)+'\n')
