@@ -76,6 +76,12 @@ Known completed reports under ignored `target/remote-evidence/`:
   verified; Linux SQLite content/isolation oracle, e2fsck and reclamation passed.
   `spark-3/run.bLFceDLB` and `mind/run.yLaWBJOd` qualify the oracle, launch and
   authenticated package admission.
+- `spark-3/run.wZFSIBkI`: disposable browser-root preparation and negative
+  tests. `toolchains/ext4/browser_volume.py bundle.tar sha256 new-root.raw`
+  creates a new 128 MiB image from authenticated resources, checks their contents
+  and permissions with e2fsprogs, and provisions `/home/browser` (1000:1000,
+  0700) and `/tmp` (01777). It never mounts or formats an existing path. This
+  image builder is not yet connected to the ordinary browser launch.
 - `spark-3/run.xqE2kbjZ`: native ARM namespace/capability/lock qualification.
 - `spark-2/run.z6hmpMex`: three SQLite guests, including native hot-journal
   recovery and final allocation reclamation; all three outcomes verified.

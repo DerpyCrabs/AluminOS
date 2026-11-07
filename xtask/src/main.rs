@@ -1591,6 +1591,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/current/test_rebuild_engine.py")))?;
         checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/current/test_freeze.py")))
     } else if action == "host-test" && selected_case == Some(ImageCase::Ext4Read) {
+        checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/ext4/test_browser_volume.py")))?;
         checked(Command::new("cargo").args(["test", "--locked", "-p", "aluminos-filesystem"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "--locked", "-p", "aluminos-scheduler"]).current_dir(&root))?;
         checked(Command::new("python3").arg(root.join("scripts/test-arch-check.py")))?;
