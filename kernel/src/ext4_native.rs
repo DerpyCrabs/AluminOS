@@ -35,7 +35,6 @@ impl<'c,'h> Mount<'c,'h>{
         self.access(options)?;
         if options.directory{return Err(Error::NotDirectory)}
         let p=options.permissions;
-        if options.access.readable()&&!p.owner.read||options.access.writable()&&!p.owner.write{return Err(Error::Denied)}
         self.creation_inode(p,0x8000,now)
     }
     fn creation_inode(&self,p:CreationPermissions,kind:u16,now:Timestamp)->native::Result<aluminos_ext4::CreateOptions>{
@@ -54,7 +53,9 @@ impl<'c,'h> Mount<'c,'h>{
     }
     fn create_in(&self,parent:crate::ext4_channel::File<'c,'h>,name:&str,options:native::OpenOptions,create:aluminos_ext4::CreateOptions)->native::Result<File<'c,'h>>{
         let inner=parent.create_open_checked(name,create,aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3}).map_err(error)?;
-        File::adopt(inner,self.storage,options.access,options.permissions.owner)
+        // Creation authorizes this initial handle independently of the new
+        // inode's mode. Future opens still undergo the owner's DAC checks.
+        File::adopt(inner,self.storage,options.access,opened_grants(options.permissions.owner,options.access))
     }
     fn open_or_create_in(&self,parent:crate::ext4_channel::File<'c,'h>,name:&str,options:native::OpenOptions,now:Timestamp,allow_create:bool)->native::Result<File<'c,'h>>{
         // Creation-only policy errors do not deny an existing file. The owner
@@ -163,7 +164,9 @@ impl<'c,'h> Mount<'c,'h>{
     fn finish(&self,result:Result<crate::ext4_channel::File<'c,'h>,aluminos_ext4::Error>,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
         let inner=result.map_err(error)?;
         let stat=inner.metadata().map_err(error)?;
-        let grants=self.grants(stat);
+        // The serialized owner already authorized this open: against inode
+        // DAC for an existing file, or parent creation authority for a new one.
+        let grants=opened_grants(self.grants(stat),options.access);
         File::open_existing(inner,self.storage,options,grants,now)
     }
     /// Existing inode open, including atomic path traversal and final DAC checks.
@@ -200,6 +203,12 @@ impl<'c,'h> Mount<'c,'h>{
         }
         self.finish(parent.inner.open_relative_checked(path,aluminos_ext4::OpenKind::Any,options.follow_links,access),options,now)
     }
+}
+
+// Only use after the mount maximum and serialized namespace owner authorized
+// the actual open. Stored inode mode remains unchanged and is reported in stat.
+fn opened_grants(mut grants:Permissions,access:native::Access)->Permissions {
+    grants.read|=access.readable();grants.write|=access.writable();grants
 }
 
 /// Native file capability. The mount authority supplies effective grants after

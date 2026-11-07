@@ -31,6 +31,19 @@ static int filesystem_program(const char *path)
     errno = 0;
     CHECK(write(nullfd, discard, 3) == -1 && errno == EBADF);
     CHECK(close(nullfd) == 0);
+    // Initial open authority is independent of the stored inode mode, for
+    // both exclusive and lookup-or-create paths. Reopening must enforce mode.
+    for (int exclusive=0;exclusive<2;++exclusive) {
+        int created=open(path,O_RDWR|O_CREAT|(exclusive?O_EXCL:0),0400);
+        CHECK(created>=0);
+        CHECK(write(created,"created",7)==7);
+        CHECK(fstat(created,&nullstat)==0 && (nullstat.st_mode&0777)==0400);
+        errno=0;CHECK(open(path,O_WRONLY|O_CREAT,0600)==-1 && errno==EACCES);
+        CHECK(close(created)==0);
+        int reopened=open(path,O_RDONLY);
+        char content[7];CHECK(reopened>=0 && read(reopened,content,7)==7 && memcmp(content,"created",7)==0);
+        CHECK(close(reopened)==0 && unlink(path)==0);
+    }
     mode_t previous_mask = umask(0027);
     CHECK(mkdir(path, 0777) == 0);
     CHECK(stat(path, &nullstat) == 0 && (nullstat.st_mode & 0777) == 0750);
