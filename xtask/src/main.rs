@@ -1013,7 +1013,7 @@ fn boot_once(
             }
         }
     }
-    if case.is_diagnostic_browser() {
+    if xtask::browser::needs_diagnostic_notice(case) {
         let message = if case.is_speedometer() {
             if logs.join("speedometer-result.json").is_file() {
                 "unverified\nNative Speedometer 2.0 result schema validated and original JSON retained; actual final rendering and benchmark acceptance require review.\n"

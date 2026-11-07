@@ -123,3 +123,17 @@ transaction/barrier overhead an explicit optimization target. Cache clean/dirty
 peaks were 65,536 / 36,864 bytes and device write concurrency peaked at four.
 CPU time and whole-OS peak memory were not measured. Raw reports, disk snapshots
 and failed earlier runs remain in ignored local/remote invocation directories.
+
+## Qualification boundary
+
+This qualifies the supported persistent-filesystem subset, not every item in
+the initial research roadmap. Arbitrary byte filenames, full agent-project Git
+workflows, equivalent Linux performance comparisons and whole-OS CPU/memory
+accounting remain future work. The durable-I/O and recovery claims come from
+the fault models and native/oracle checks above; successful browser restart
+alone cannot establish them. Production A2000/SMP storage deployment is separate.
+
+`browser-ext4` shares a QMP pump with diagnostic browser cases but has mandatory
+page, pixel and database checks. Its final `outcome.json` is authoritative.
+Earlier successful reports may also contain an unrelated, obsolete Google
+search diagnostic notice; the runner now omits that notice for this case.

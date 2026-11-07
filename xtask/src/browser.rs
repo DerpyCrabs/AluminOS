@@ -4,6 +4,12 @@ use serde_json::{json, Value};
 
 pub const REUSE: &str = "AluminOS: OWNED-VA cycles=16 address-reuse=verified guards=inspected";
 pub const READY: &str = "AluminOS: BROWSER entry-result=0 startup=ready";
+/// BrowserExt4 shares the diagnostic QMP pump, but has its own mandatory
+/// page, pixel and on-disk validators. Only outcome.json certifies that run;
+/// the unrelated Google-search diagnostic must not be attached to it.
+pub fn needs_diagnostic_notice(case: crate::ImageCase) -> bool {
+    case.is_diagnostic_browser() && case != crate::ImageCase::BrowserExt4
+}
 pub fn pinyin_presented(serial: &str) -> bool {
     serial.split_inclusive('\n').filter_map(|line|line.strip_suffix('\n'))
         .any(|line|line.trim_end_matches('\r')=="AluminOS: browser-native preedit=nihao presented")

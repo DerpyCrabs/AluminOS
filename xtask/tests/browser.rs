@@ -1,4 +1,14 @@
 use xtask::{browser::{self,Action,Sequence},display::DisplayEvidence,text::TextEvidence,input::InputEvidence,Arch,Lifecycle};
+#[test]
+fn persistent_profile_acceptance_is_not_a_google_diagnostic() {
+    use xtask::ImageCase;
+    assert!(ImageCase::BrowserExt4.is_diagnostic_browser()); // Shared QMP pump.
+    assert!(!browser::needs_diagnostic_notice(ImageCase::BrowserExt4));
+    for case in [ImageCase::BrowserGoogle, ImageCase::BrowserVideo,
+        ImageCase::BrowserDesktopMedia, ImageCase::BrowserSpeedometer] {
+        assert!(browser::needs_diagnostic_notice(case));
+    }
+}
 fn serial()->String {format!("{}\n{}\nAluminOS: browser-response id=1 headers=200 fields=5\nAluminOS: browser-response id=1 bytes=2123\nAluminOS: browser-response id=1 finish=0\nAluminOS: browser-native preedit=nihao presented\nAluminOS: browser-native url text=你好 presented\nAluminOS: browser-native url latin-edit=browserx presented\nAluminOS: browser-native url navigate=https://aluminos.test/browser accepted\nAluminOS: browser-response id=3 headers=200 fields=5\nAluminOS: browser-response id=3 bytes=2123\nAluminOS: browser-response id=3 finish=0\n",browser::REUSE,browser::READY)}
 #[test]
 fn arm_startup_scope_requires_real_response_raster_and_quit() {
