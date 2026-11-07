@@ -2,7 +2,7 @@
 use super::ClockIrq;
 use crate::{acpi_host::BootstrapHost, arch};
 use aluminos_acpi::host::Host;
-use aluminos_scheduler::Scheduler;
+use aluminos_scheduler::{Scheduler, Thread};
 use core::{ptr, sync::atomic::{AtomicPtr, AtomicU64, Ordering}};
 type Local = Scheduler<'static, ClockIrq<'static>>;
 const SLICE_NS:u64=5_000_000;
@@ -21,6 +21,8 @@ extern "C" fn prepare()->u32 {
     // Owned native operations keep their unwind boundary on this CPU. Their
     // bounded worker loop yields/rearms the slice after the operation ends.
     if !crate::component_runtime::native_threads_allowed() {return 0;}
+    #[cfg(feature="native-mesa")]
+    if crate::mesa_runtime::panicking() {return 0;}
     u32::from(current().is_some_and(|scheduler|scheduler.prepare_preemption()))
 }
 extern "C" fn suspend() {
@@ -51,4 +53,12 @@ pub(crate) fn task_running(host:&BootstrapHost,running:bool) {
     }
     let deadline=running.then(||host.now_ns().checked_add(SLICE_NS).expect("scheduler deadline"));
     host.scheduler_deadline(deadline).expect("scheduler timer ownership");
+}
+
+/// Cleanup has finished and the compiler exception has been consumed. A timer
+/// may have fired while unwinding was deliberately non-preemptible; yielding
+/// here renews the normal slice instead of losing preemption indefinitely.
+#[cfg(feature="native-mesa")]
+pub(crate) fn compiler_unwind_finished() {
+    if let Some(scheduler)=current() {scheduler.yield_now();}
 }

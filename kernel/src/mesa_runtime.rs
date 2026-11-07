@@ -58,6 +58,7 @@ pub(crate) unsafe extern "C" fn aluminos_mesa_compile_guard(
     drop(result);
     scope.panicking.store(false,Ordering::Release);
     scope.active.store(false,Ordering::Release);
+    if !success {crate::thread_runtime::preemption::compiler_unwind_finished();}
     success
 }
 
