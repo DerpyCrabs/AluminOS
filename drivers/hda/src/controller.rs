@@ -259,7 +259,9 @@ impl<T:crate::pcm::PlaybackTransport> Controller<T> {
             self.refill.as_mut().ok_or(Fault::Failed)?.publish(after.frames)?;
             Ok(true)
         })();
-        if result.is_err(){self.healthy=false;self.stop_output()?;}
+        // A PCM underrun invalidates this stream, not the independent CORB/RIRB
+        // command transport. Codec route disable must remain available on close.
+        if result.is_err(){self.stop_output()?;}
         result
     }
     pub fn output_position(&mut self)->Result<crate::pcm::Position,Fault>{
@@ -273,6 +275,6 @@ impl<T:crate::pcm::PlaybackTransport> Controller<T> {
             if let Some(refill)=&self.refill {refill.check(position.frames)?;}
             Ok(position)
         })();
-        if result.is_err(){self.healthy=false;self.stop_output()?;}result
+        if result.is_err(){self.stop_output()?;}result
     }
 }

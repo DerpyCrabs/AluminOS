@@ -164,6 +164,9 @@ fn underrun_invalidates_clock_but_keeps_stop_available() {
     c.start_output(1).unwrap();state.stream_fault.set(true);
     assert_eq!(c.output_position(),Err(Fault::Io));
     assert_eq!(c.output_position(),Err(Fault::Failed));
+    // Stream failure must not poison the separate command ring. Shutdown
+    // still needs codec verbs to detach its converter and HDMI/DP route.
+    assert_eq!(c.execute(Command::parameter(0,0,0).unwrap()),Ok(0x10de009f));
     assert!(c.stop().is_ok());
 }
 
