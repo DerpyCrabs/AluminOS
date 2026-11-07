@@ -33,6 +33,7 @@ pub enum Request {
     /// Exclusive regular-file creation and open without interleaved requests.
     CreateOpenChecked { directory: FileId, name: String, options: CreateOptions, access: crate::OpenAccess },
     CreateOpen { directory: FileId, name: String, options: CreateOptions },
+    CreateChecked { directory: FileId, name: String, options: CreateOptions, access: crate::OpenAccess },
     Create { directory: FileId, name: String, options: CreateOptions },
     Symlink { directory: FileId, name: String, target: Vec<u8>, options: CreateOptions },
     /// None appends; Some writes existing bytes or extends EOF, including a sparse gap.
@@ -56,7 +57,7 @@ impl Request {
             Self::Read{length,..} => { if *length>65536{return Err(Error::Unsupported)} *length },
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
             Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
-            Self::OpenOrCreateChecked{name,..}|Self::CreateOpenChecked{name,..}|Self::Create{name,..}|Self::CreateOpen{name,..}|Self::RemoveChecked{name,..}|Self::Remove{name,..} => string(name,255)?,
+            Self::OpenOrCreateChecked{name,..}|Self::CreateOpenChecked{name,..}|Self::CreateChecked{name,..}|Self::Create{name,..}|Self::CreateOpen{name,..}|Self::RemoveChecked{name,..}|Self::Remove{name,..} => string(name,255)?,
             Self::Symlink{name,target,..} => {
                 if target.len()>4095{return Err(Error::Unsupported)}
                 string(name,255)?.checked_add(target.capacity()).ok_or(Error::Io(aluminos_block::Error::Resources))?
@@ -215,6 +216,12 @@ impl<D:BlockDevice> Owner<D> {
                 s.reserve_open_slot()?;
                 s.create(directory,&name,options)?;
                 self.create_open=Some(directory);
+            },
+            Request::CreateChecked{directory,name,options,access}=>{
+                if options.uid!=access.uid||options.gid!=access.gid{return Err(Error::Denied)}
+                s.authorize_directory(directory,crate::OpenAccess{requested:3,..access})?;
+                if !matches!(options.mode&0xf000,0x4000|0x8000){return Err(Error::Unsupported)}
+                s.create(directory,&name,options)?;
             },
             Request::Create{directory,name,options}=>s.create(directory,&name,options)?,
             Request::Symlink{directory,name,target,options}=>s.symlink(directory,&name,&target,options)?,

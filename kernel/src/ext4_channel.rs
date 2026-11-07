@@ -51,6 +51,11 @@ impl<'c, 'h> File<'c, 'h> {
             match result?{SessionEvent::Opened(id)=>Ok(id),_=>Err(Error::Corrupt)}
         })
     }
+    pub fn create_checked(&self,name:&str,options:aluminos_ext4::CreateOptions,access:aluminos_ext4::OpenAccess)->Result<u32,Error>{
+        let request={let _mask=Mask::new(self.channel.host);Request::CreateChecked{directory:self.id,name:entry_name(name)?,options,access}};
+        let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
+        match result?{SessionEvent::Created{directory,inode} if directory==self.id=>Ok(inode),_=>Err(Error::Corrupt)}
+    }
     pub fn create(&self, name: &str, options: aluminos_ext4::CreateOptions) -> Result<u32, Error> {
         let request = { let _mask = Mask::new(self.channel.host); Request::Create { directory: self.id, name: entry_name(name)?, options } };
         let result = self.channel.call(self.thread, request);

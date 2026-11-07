@@ -38,6 +38,8 @@ unsafe impl<'c,'h:'c> NativeServices for Probe<'c,'h>{
     fn relative_open(&self,directory:&Self::OwnedFile,path:&[u8],options:n::OpenOptions)->n::Result<Self::OwnedFile>{
         self.mount.open_relative(directory,core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,options,self.now)
     }
+    fn create_directory(&self,path:&[u8],permissions:n::Permissions)->n::Result<()>{self.mount.create_directory(core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,permissions,self.now)}
+    fn relative_create_directory(&self,parent:&Self::OwnedFile,path:&[u8],permissions:n::Permissions)->n::Result<()>{self.mount.relative_create_directory(parent,core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,permissions,self.now)}
     fn remove(&self,path:&[u8],directory:bool)->n::Result<()>{self.mount.remove(core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,directory,self.now)}
     fn relative_remove(&self,parent:&Self::OwnedFile,path:&[u8],directory:bool)->n::Result<()>{self.mount.relative_remove(parent,core::str::from_utf8(path).map_err(|_|n::Error::Invalid)?,directory,self.now)}
     fn snapshot_directory(&self,file:&Self::OwnedFile)->n::Result<Self::Directory>{file.snapshot_directory()}
@@ -73,6 +75,15 @@ fn qualify_paths<'c,'h:'c>(backend:&Probe<'c,'h>,fds:&mut aluminos_libc_native_r
     // mutation; calls wait without holding an allocator mask or table lock.
     let parent={let _mask=backend.mask();if fds.next_fd(6)?!=6{return Err(n::Error::HandleLimit)}fds.pin(4)?};
     let result=(||{
+        let permissions=n::Permissions{read:true,write:true,execute:true};
+        backend.create_directory(b"/native/libc-directory",permissions)?;
+        if backend.relative_create_directory(&parent,b"libc-directory",permissions)!=Err(n::Error::AlreadyExists){return Err(n::Error::Io)}
+        backend.relative_create_directory(&parent,b"libc-directory/nested",permissions)?;
+        let stat=backend.path_metadata(b"/native/libc-directory/nested",true)?;
+        if stat.kind!=n::FileKind::Directory||stat.stored.ok_or(n::Error::Io)?.mode!=0o700{return Err(n::Error::Io)}
+        if backend.remove(b"/native/libc-directory",true)!=Err(n::Error::DirectoryNotEmpty){return Err(n::Error::Io)}
+        backend.relative_remove(&parent,b"libc-directory/nested",true)?;
+        backend.remove(b"/native/libc-directory",true)?;
         let target=backend.path_metadata(b"/native/soft",true)?;
         let link=backend.relative_metadata(&parent,b"soft",false)?;
         let relative=backend.relative_metadata(&parent,b"soft",true)?;

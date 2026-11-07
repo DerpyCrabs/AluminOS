@@ -3541,3 +3541,23 @@ fn checked_remove_enforces_parent_and_sticky_ownership_without_root_bypass(){
         session.close(root).unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
     }
 }
+
+#[test]
+fn checked_directory_creation_binds_identity_and_checks_parent_before_writes(){
+    use aluminos_ext4::{ReadSession,SessionEvent,OpenAccess,owner::{Owner,Request}};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    let mut owner=Owner::new(session).ok().unwrap();let writes=state.borrow().writes;
+    for (uid,owner_uid) in [(3000,3000),(0,3000)]{
+        owner.submit(Request::CreateChecked{directory:root,name:"checked-directory".into(),options:aluminos_ext4::CreateOptions{mode:0x41c0,uid:owner_uid,gid:0,..create_options()},access:OpenAccess{uid,gid:0,requested:0}}).ok().unwrap();
+        for _ in 0..10000{if owner.poll(){break}}
+        assert!(matches!(owner.take().unwrap().1,Err(Error::Denied)));assert_eq!(state.borrow().writes,writes);assert!(!owner.failed());
+    }
+    owner.submit(Request::CreateChecked{directory:root,name:"checked-directory".into(),options:aluminos_ext4::CreateOptions{mode:0x41c0,uid:0,gid:0,..create_options()},access:OpenAccess{uid:0,gid:0,requested:0}}).ok().unwrap();
+    for _ in 0..10000{if owner.poll(){break}}assert!(matches!(owner.take().unwrap().1,Ok(SessionEvent::Created{..})));
+    let mut session=owner.into_session().ok().unwrap();
+    session.path_metadata("/checked-directory",true).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Metadata(m) if m.mode==0x41c0&&m.uid==0&&m.gid==0&&m.links==2));
+    session.rmdir(root,"checked-directory",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+    session.close(root).unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+}

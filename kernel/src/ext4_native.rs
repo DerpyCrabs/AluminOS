@@ -32,15 +32,18 @@ impl<'c,'h> Mount<'c,'h>{
     }
     fn creation(&self,options:native::OpenOptions,now:Timestamp)->native::Result<aluminos_ext4::CreateOptions>{
         self.access(options)?;
-        if !self.maximum.write{return Err(Error::Denied)}
         if options.directory{return Err(Error::NotDirectory)}
         let p=options.permissions;
-        if p.read&&!self.maximum.read||p.write&&!self.maximum.write||p.execute&&!self.maximum.execute||options.access.readable()&&!p.read||options.access.writable()&&!p.write{return Err(Error::Denied)}
+        if options.access.readable()&&!p.read||options.access.writable()&&!p.write{return Err(Error::Denied)}
+        self.creation_inode(p,0x8000,now)
+    }
+    fn creation_inode(&self,p:Permissions,kind:u16,now:Timestamp)->native::Result<aluminos_ext4::CreateOptions>{
+        if !self.maximum.write||p.read&&!self.maximum.read||p.write&&!self.maximum.write||p.execute&&!self.maximum.execute{return Err(Error::Denied)}
         let (seconds,nanoseconds)=mutation_time(now)?;
         let generation=NEXT_GENERATION.fetch_update(core::sync::atomic::Ordering::Relaxed,core::sync::atomic::Ordering::Relaxed,|n|n.checked_add(1)).map_err(|_|Error::Exhausted)?;
         // Native creation grants apply to this principal; do not silently grant
         // the same rights to unrelated disk identities.
-        let mode=0x8000|if p.read{0o400}else{0}|if p.write{0o200}else{0}|if p.execute{0o100}else{0};
+        let mode=kind|if p.read{0o400}else{0}|if p.write{0o200}else{0}|if p.execute{0o100}else{0};
         Ok(aluminos_ext4::CreateOptions{mode,uid:self.uid,gid:self.gid,generation,seconds,nanoseconds})
     }
     fn parent_name(path:&str,absolute:bool)->native::Result<(&str,&str)>{
@@ -60,6 +63,21 @@ impl<'c,'h> Mount<'c,'h>{
             Error::Denied=>aluminos_ext4::Error::Denied,Error::NotDirectory=>aluminos_ext4::Error::NotDirectory,
             Error::Exhausted=>aluminos_ext4::Error::Io(aluminos_block::Error::Resources),_=>aluminos_ext4::Error::Unsupported});
         self.finish(parent.open_or_create_checked(name,create,self.access(options)?,options.follow_links),options,now)
+    }
+    pub fn create_directory(&self,path:&str,permissions:Permissions,now:Timestamp)->native::Result<()>{
+        let options=self.creation_inode(permissions,0x4000,now)?;
+        let (prefix,name)=Self::parent_name(path,true)?;
+        let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3};
+        let parent=self.channel.open_owned_checked(self.thread,prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
+        parent.create_checked(name,options,access).map(|_|()).map_err(error)
+    }
+    pub fn relative_create_directory(&self,parent:&File<'c,'h>,path:&str,permissions:Permissions,now:Timestamp)->native::Result<()>{
+        if parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
+        parent.directory_authority(false)?;
+        let options=self.creation_inode(permissions,0x4000,now)?;let (prefix,name)=Self::parent_name(path,false)?;
+        let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3};
+        let parent=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
+        parent.create_checked(name,options,access).map(|_|()).map_err(error)
     }
     pub fn remove(&self,path:&str,directory:bool,now:Timestamp)->native::Result<()>{
         if !self.maximum.write{return Err(Error::Denied)}
