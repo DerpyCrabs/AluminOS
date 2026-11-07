@@ -68,7 +68,7 @@ impl<'c,'h> Mount<'c,'h>{
     pub fn create_directory(&self,path:&str,permissions:CreationPermissions,now:Timestamp)->native::Result<()>{
         let options=self.creation_inode(permissions,0x4000,now)?;
         let (prefix,name)=Self::parent_name(path,true)?;
-        let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3};
+        let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:1};
         let parent=self.channel.open_owned_checked(self.thread,prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
         parent.create_checked(name,options,access).map(|_|()).map_err(error)
     }
@@ -76,7 +76,7 @@ impl<'c,'h> Mount<'c,'h>{
         if parent.storage!=self.storage||!parent.inner.belongs_to(self.channel){return Err(Error::Denied)}
         parent.directory_authority(false)?;
         let options=self.creation_inode(permissions,0x4000,now)?;let (prefix,name)=Self::parent_name(path,false)?;
-        let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:3};
+        let access=aluminos_ext4::OpenAccess{uid:self.uid,gid:self.gid,requested:1};
         let parent=parent.inner.open_relative_checked(prefix,aluminos_ext4::OpenKind::Directory,true,access).map_err(error)?;
         parent.create_checked(name,options,access).map(|_|()).map_err(error)
     }

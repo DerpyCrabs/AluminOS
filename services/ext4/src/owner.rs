@@ -82,6 +82,7 @@ impl PendingRename {
     }
 }
 struct PendingRemove {directory:FileId,name:String,directory_entry:bool,seconds:u64,nanos:u32,sticky_owner:Option<u32>,uid:u32}
+struct PendingExclusive {directory:FileId,name:String,options:CreateOptions,access:crate::OpenAccess}
 struct PendingCreate {directory:FileId,name:String,create:Result<CreateOptions,Error>,access:crate::OpenAccess}
 struct Queued { id: RequestId, charge: usize, request: Request }
 struct Finished { id: RequestId, charge: usize, result: Result<SessionEvent,Error> }
@@ -95,6 +96,7 @@ pub struct Owner<D:BlockDevice> {
     active: Option<(RequestId,usize)>,
     create_open: Option<FileId>,
     lookup_create: Option<PendingCreate>,
+    lookup_exclusive: Option<PendingExclusive>,
     missing_create: bool,
     lookup_remove: Option<PendingRemove>,
     lookup_rename: Option<PendingRename>,
@@ -108,7 +110,7 @@ impl<D:BlockDevice> Owner<D> {
     pub fn new(session: WriteSession<D>) -> Result<Self,WriteSession<D>> {
         if !session.idle(){return Err(session)}
         let Ok(identity)=NEXT_OWNER.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)) else{return Err(session)};
-        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,create_open:None,lookup_create:None,missing_create:false,lookup_remove:None,lookup_rename:None,directory_path:None,identity,next:1,payload:0,failed:false})
+        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,create_open:None,lookup_create:None,lookup_exclusive:None,missing_create:false,lookup_remove:None,lookup_rename:None,directory_path:None,identity,next:1,payload:0,failed:false})
     }
     pub fn outstanding(&self)->usize {self.queued.len()+self.finished.len()+usize::from(self.active.is_some())}
     pub fn reserved_payload(&self)->usize {self.payload}
@@ -167,6 +169,10 @@ impl<D:BlockDevice> Owner<D> {
                         match result{Ok(())=>{self.active=Some((id,charge));return false},Err(error)=>{self.complete(id,charge,Err(error));return true}}
                     }
 
+                    if self.lookup_exclusive.is_some(){
+                        let result=if matches!(event,SessionEvent::Metadata(_)){Err(Error::Exists)}else{Err(Error::Corrupt)};
+                        self.complete(id,charge,result);return true
+                    }
                     if let Some(parent)=self.create_open.take(){
                         match event{
                             SessionEvent::Created{directory,inode} if directory==parent=>{
@@ -186,6 +192,12 @@ impl<D:BlockDevice> Owner<D> {
                         Ok(())=>{self.active=Some((id,charge));false},
                         Err(error)=>{self.complete(id,charge,Err(error));true},
                     }
+                },
+                Err(Error::NotFound) if self.lookup_exclusive.is_some()=>{
+                    let pending=self.lookup_exclusive.take().unwrap();
+                    let result=Self::creation_options(&self.session,pending.directory,pending.options,pending.access)
+                        .and_then(|options|self.session.create(pending.directory,&pending.name,options));
+                    match result{Ok(())=>{self.active=Some((id,charge));false},Err(error)=>{self.complete(id,charge,Err(error));true}}
                 },
                 Err(Error::NotFound) if self.lookup_create.is_some()=>{
                     let pending=self.lookup_create.take().unwrap();
@@ -212,7 +224,7 @@ impl<D:BlockDevice> Owner<D> {
     }
     fn complete(&mut self,id:RequestId,charge:usize,result:Result<SessionEvent,Error>){
         if let Some(path)=self.directory_path.take(){if path.release(&mut self.session).is_err(){self.failed=true;}}
-        self.create_open=None;self.lookup_create=None;self.missing_create=false;self.lookup_remove=None;self.lookup_rename=None;
+        self.create_open=None;self.lookup_create=None;self.lookup_exclusive=None;self.missing_create=false;self.lookup_remove=None;self.lookup_rename=None;
         if !self.session.idle(){self.failed=true;}
         self.finished.push_back(Finished{id,charge,result});
     }
@@ -280,9 +292,12 @@ impl<D:BlockDevice> Owner<D> {
                 self.create_open=Some(directory);
             },
             Request::CreateChecked{directory,name,options,access}=>{
-                let options=Self::creation_options(s,directory,options,access)?;
+                crate::file::namespace::validate_name(name.as_bytes())?;
                 if !matches!(options.mode&0xf000,0x4000|0x8000){return Err(Error::Unsupported)}
-                s.create(directory,&name,options)?;
+                // Search first, without following a final symlink. Existing
+                // names need no parent write permission and remain untouched.
+                s.relative_metadata_checked(directory,&name,false,crate::OpenAccess{requested:0,..access})?;
+                self.lookup_exclusive=Some(PendingExclusive{directory,name,options,access});
             },
             Request::Create{directory,name,options}=>s.create(directory,&name,options)?,
             Request::Symlink{directory,name,target,options}=>s.symlink(directory,&name,&target,options)?,

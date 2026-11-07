@@ -3549,6 +3549,14 @@ fn checked_directory_creation_binds_identity_and_checks_parent_before_writes(){
     let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
     session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
     let mut owner=Owner::new(session).ok().unwrap();let writes=state.borrow().writes;
+    // Existing names under a searchable, non-writable parent return Exists.
+    // A final regular file is also a collision, not a directory to overwrite.
+    for name in ["lost+found", "extent-probe"] {
+        owner.submit(Request::CreateChecked{directory:root,name:name.into(),options:aluminos_ext4::CreateOptions{mode:0x41c0,uid:3000,gid:3000,..create_options()},access:OpenAccess{uid:3000,gid:3000,requested:0}}).ok().unwrap();
+        for _ in 0..10000{if owner.poll(){break}}
+        assert!(matches!(owner.take().unwrap().1,Err(Error::Exists)));
+        assert_eq!(state.borrow().writes,writes);assert!(!owner.failed());
+    }
     for (uid,owner_uid) in [(3000,3000),(0,3000)]{
         owner.submit(Request::CreateChecked{directory:root,name:"checked-directory".into(),options:aluminos_ext4::CreateOptions{mode:0x41c0,uid:owner_uid,gid:0,..create_options()},access:OpenAccess{uid,gid:0,requested:0}}).ok().unwrap();
         for _ in 0..10000{if owner.poll(){break}}
