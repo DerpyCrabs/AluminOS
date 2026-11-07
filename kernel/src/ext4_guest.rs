@@ -230,13 +230,21 @@ fn write_session_event(session:&mut aluminos_ext4::WriteSession<aluminos_virtio:
 }
 
 #[cfg(feature="test-ext4-namespace")]
+fn mount_namespace<D:BlockDevice>(device:D)->Result<aluminos_ext4::WriteSession<D>,&'static str>{
+    let mut mount=aluminos_ext4::ReadMount::start(device).map_err(|_|"namespace mount start")?;
+    for _ in 0..2_000_000{
+        if let Some(session)=mount.poll().map_err(|_|"namespace mount poll")?{
+            return session.into_writable().map_err(|_|"namespace mount writable");
+        }
+    }
+    Err("namespace mount timeout")
+}
+
+#[cfg(feature="test-ext4-namespace")]
 pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,host:&crate::acpi_host::BootstrapHost,frames:&crate::frame_owner::Frames,out:&mut impl Write)->Result<(),&'static str>{
-    use aluminos_ext4::{ReadSession,SessionEvent,CreateOptions,Error};
+    use aluminos_ext4::{SessionEvent,CreateOptions,Error};
     if device.geometry().sectors!=128*1024*1024/512||device.geometry().read_only{return Err("namespace geometry")}
-    let mut open=aluminos_ext4::OpenPath::start(device,"/extent-probe").map_err(|_|"namespace open")?;let mut handle=None;
-    for _ in 0..2_000_000{if let Some(done)=open.poll().map_err(|_|"namespace initial poll")?{handle=Some(done);break}}
-    let (session,initial)=ReadSession::from_handle(handle.ok_or("namespace initial timeout")?).map_err(|_|"namespace adopt")?;
-    let mut session=session.into_writable().map_err(|_|"namespace writable")?;
+    let mut session=mount_namespace(device)?;
     session.open_directory("/").map_err(|_|"namespace root")?;let SessionEvent::Opened(root)=write_session_event(&mut session)?else{return Err("namespace root event")};
     let mut operation=0u32;
     let mut event=|session:&mut aluminos_ext4::WriteSession<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>|->Result<SessionEvent,&'static str>{operation+=1;for _ in 0..2_000_000{match session.poll(){Ok(Some(done))=>return Ok(done),Ok(None)=>core::hint::spin_loop(),Err(error)=>{writeln!(out,"AluminOS: EXT4 namespace operation={operation} error={error:?}").ok();return Err("namespace operation failed")}}}Err("namespace operation timeout")};
@@ -275,19 +283,25 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     for index in 0..35u8 {let name=[b'f',b'0'+index/10,b'0'+index%10];let name=core::str::from_utf8(&name).map_err(|_|"snapshot name")?;
         session.create(pages,name,options).map_err(|_|"snapshot create")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("snapshot create event")}}
     session.close(pages).map_err(|_|"snapshot close")?;
-    for id in [file,staging,native,root,initial]{session.close(id).map_err(|_|"namespace close")?;}
+    for id in [file,staging,native,root]{session.close(id).map_err(|_|"namespace close")?;}
     let device=session.release().map_err(|_|"namespace release")?;
-    let mut reopen=aluminos_ext4::OpenPath::start(device,"/native/soft").map_err(|_|"namespace reopen")?;let mut handle=None;
-    for _ in 0..2_000_000{if let Some(done)=reopen.poll().map_err(|_|"namespace reopen poll")?{handle=Some(done);break}}
-    let mut handle=handle.ok_or("namespace reopen timeout")?;handle.read_at(0,4096).map_err(|_|"namespace reread")?;let mut verified=false;
-    for _ in 0..2_000_000{if let Some(bytes)=handle.poll_read().map_err(|_|"namespace reread poll")?{if bytes!=data{return Err("namespace reread content")}verified=true;break}}
-    if !verified{return Err("namespace reread timeout")}
-    let (session,id)=ReadSession::from_handle(handle).map_err(|_|"owner adopt")?;
-    let owner=aluminos_ext4::owner::Owner::new(session.into_writable().map_err(|_|"owner writable")?).map_err(|_|"owner start")?;
-    let owner=crate::ext4_runtime::qualify(owner,id,host,frames)?;
+    let session=mount_namespace(device)?;
+    let owner=aluminos_ext4::owner::Owner::new(session).map_err(|_|"owner start")?;
+    let owner=crate::ext4_runtime::qualify(owner,host,frames)?;
     use aluminos_ext4::owner::Request;
     let mut mailbox=aluminos_ext4::mailbox::Mailbox::new().map_err(|_|"mailbox start")?;
     let mut worker=aluminos_ext4::mailbox::Worker::new(owner).map_err(|_|"worker start")?;
+    let ticket=mailbox.submit(Request::Open{path:alloc::string::String::from("/native/soft"),kind:aluminos_ext4::OpenKind::Any,follow:true}).map_err(|_|"mailbox open submit")?;
+    worker.accept(mailbox.dispatch().ok_or("mailbox open dispatch")?).map_err(|_|"mailbox open accept")?;
+    let mut opened=None;
+    for _ in 0..2_000_000{
+        if let Some(reply)=worker.poll(){
+            if mailbox.publish(reply).map_err(|_|"mailbox open publish")?!=ticket{return Err("mailbox open identity")}
+            let result=mailbox.take(ticket).map_err(|_|"mailbox open take")?.ok_or("mailbox open pending")?.map_err(|_|"mailbox open failed")?;
+            let SessionEvent::Opened(id)=result else{return Err("mailbox open event")};opened=Some(id);break;
+        }
+    }
+    let id=opened.ok_or("mailbox open timeout")?;
     let mut ids=alloc::vec::Vec::new();
     for request in [Request::Read{file:id,offset:0,length:64},Request::Metadata(id),Request::Sync{file:id,data_only:false},Request::Close(id)]{ids.push(mailbox.submit(request).map_err(|_|"owner submit")?);}
     while let Some(submission)=mailbox.dispatch(){worker.accept(submission).map_err(|_|"worker capacity")?;}
@@ -302,7 +316,22 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     session.open_directory("/").map_err(|_|"snapshot cleanup root")?;let SessionEvent::Opened(root)=write_session_event(&mut session)?else{return Err("snapshot root event")};
     session.rmdir(root,"pages",123456789,0).map_err(|_|"snapshot cleanup rmdir")?;if !matches!(write_session_event(&mut session)?,SessionEvent::Unlinked{..}){return Err("snapshot rmdir event")}
     session.close(root).map_err(|_|"snapshot root close")?;
-    let _device=session.release().map_err(|_|"owner release")?;
+    let mut device=session.release().map_err(|_|"owner release")?;
+    // Fresh admission after owner/task teardown must use persisted metadata and
+    // data, not the old session's inode/cache or descriptor identities.
+    for _ in 0..3{
+        let mut mounted=mount_namespace(device)?;
+        if mounted.metadata(id)!=Err(Error::State){return Err("remount accepted stale descriptor")}
+        mounted.open_path("/native/soft").map_err(|_|"remount open")?;
+        let SessionEvent::Opened(reopened)=write_session_event(&mut mounted)?else{return Err("remount open event")};
+        let stat=mounted.metadata(reopened).map_err(|_|"remount stat")?;
+        if stat.size!=4096||stat.links!=2{return Err("remount metadata")}
+        mounted.read_at(reopened,0,4096).map_err(|_|"remount read")?;
+        if !matches!(write_session_event(&mut mounted)?,SessionEvent::Read(bytes) if bytes==data){return Err("remount content")}
+        mounted.close(reopened).map_err(|_|"remount close")?;
+        device=mounted.release().map_err(|_|"remount release")?;
+    }
+    drop(device);
     writeln!(out,"AluminOS: EXT4 namespace create=verified move=verified links=verified rmdir=verified cycles=rejected listing=verified stat=verified lstat=verified owner=fifo mailbox=verified task-wait=verified client-api=verified client-directory=verified client-relative=verified client-stat=verified native-stat=verified native-file=verified native-append=verified native-directory=verified nofollow=verified open-kind=verified native-namespace=verified libc-descriptors=verified deferred-close=verified reopen=verified").map_err(|_|"console")?;
     writeln!(out,"AluminOS: EXT4 PASS").map_err(|_|"console")?;Ok(())
 }

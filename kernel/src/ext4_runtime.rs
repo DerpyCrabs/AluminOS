@@ -5,13 +5,13 @@ use alloc::{boxed::Box, vec::Vec};
 use aluminos_acpi::host::Host;
 use crate::ext4_channel::{Channel, Mask};
 use aluminos_block::BlockDevice;
-use aluminos_ext4::{FileId, Error, mailbox::Worker, owner::Owner};
+use aluminos_ext4::{Error, mailbox::Worker, owner::Owner};
 use aluminos_scheduler::{Exit, RunResult, Scheduler, Task};
 use core::cell::{Cell, RefCell};
 
 /// Called from the sole foreground namespace gate, before any other scheduler
 /// exists. Setup precedes dispatch; every started task is joined before return.
-pub fn qualify<D: BlockDevice>(owner: Owner<D>, _file: FileId, host: &BootstrapHost, frames: &Frames) -> Result<Owner<D>, &'static str> {
+pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &Frames) -> Result<Owner<D>, &'static str> {
     if !crate::component_runtime::native_threads_allowed() { return Err("ext4 task panic boundary") }
     let setup = Mask::new(host);
     let channel = Channel::new(host).map_err(|_| "ext4 channel")?;
