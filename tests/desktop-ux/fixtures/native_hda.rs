@@ -21,6 +21,7 @@ mod hda_device {
   pub fn default_output(&self)->Option<u32>{Some(1)}
   pub fn begin(&mut self,output:u32)->Result<(),Fault>{assert_eq!(output,1);self.playing=true;Ok(())}
   pub fn end(&mut self)->Result<(),Fault>{self.playing=false;Ok(())}
+  pub fn position(&mut self)->Result<Position,Fault>{Ok(Position{frames:self.samples/2,observed_ns:100})}
   pub fn clock(&mut self)->Result<(Position,u64,bool),Fault>{Ok((Position{frames:self.samples/2,observed_ns:100},self.samples/2,true))}
   pub fn write(&mut self,samples:&[i16])->Result<bool,Fault>{assert!(self.playing);assert!(samples.iter().all(|s|*s==22));self.samples+=samples.len() as u64;Ok(true)}
  }

@@ -163,6 +163,8 @@ impl Device {
         Ok(())
     }
     pub(crate) fn write(&mut self,samples:&[i16])->Result<bool,Fault>{self.controller.try_write_period(samples)}
+    /// Final playback observation does not require room for another period copy.
+    pub(crate) fn position(&mut self)->Result<aluminos_hda::pcm::Position,Fault>{self.controller.output_position()}
     pub(crate) fn clock(&mut self)->Result<(aluminos_hda::pcm::Position,u64,bool),Fault>{self.controller.stream_clock()}
     /// Bounded silent streaming test: validates hardware link progress and stop,
     /// not audible output. The same route and stream owner will serve the mixer.

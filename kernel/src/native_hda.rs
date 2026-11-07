@@ -106,7 +106,7 @@ pub unsafe extern "C" fn aluminos_hda_v1_submit(token:u64,samples:*const i16,cou
 pub extern "C" fn aluminos_hda_v1_end(token:u64)->u32 {
     owned(token,|a|{
         if a.playing.get(){
-            if let Some(device)=a.device.borrow_mut().as_mut(){match device.clock(){Ok((position,_,_))=>a.played.set(position.frames),Err(_)=>a.failed.set(true)}}
+            if let Some(device)=a.device.borrow_mut().as_mut(){match device.position(){Ok(position)=>a.played.set(position.frames),Err(_)=>a.failed.set(true)}}
         }
         let result=a.device.borrow_mut().as_mut().ok_or(Fault::Failed).and_then(|d|d.end());
         if result.is_err(){return DEVICE;}a.playing.set(false);OK

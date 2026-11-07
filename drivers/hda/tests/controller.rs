@@ -207,3 +207,15 @@ fn priming_is_only_allowed_while_stopped_and_clock_exposes_next_period(){
     c.stop_output().unwrap();c.prime_output(&[0;2048]).unwrap();assert_eq!(state.copied.get(),9);
     assert!(c.stop().is_ok());
 }
+
+#[test]
+fn drained_playback_remains_valid_after_the_last_safe_refill_deadline() {
+    let state=Rc::new(Observe::default());let mut c=playback(state.clone());
+    c.start_stream(1).unwrap();
+    state.position.set(3500*4);state.elapsed.set(73_000_000);
+    assert_eq!(c.stream_clock(),Err(Fault::Io)); // Too late to start another period copy.
+    assert_eq!(c.output_position().unwrap().frames,3500); // Already submitted audio is still valid.
+    state.position.set(64);state.elapsed.set(86_000_000);
+    assert_eq!(c.output_position(),Err(Fault::Io)); // Real exhaustion is still rejected.
+    assert!(c.stop().is_ok());
+}
