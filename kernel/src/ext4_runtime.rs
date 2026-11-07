@@ -213,7 +213,8 @@ fn qualify_namespace(channel: &Channel<'_>, thread: &dyn aluminos_scheduler::Thr
     options.mode=0x81a4;options.generation=101;
     let inode=work.create("created",options).map_err(|_|"native create")?;
     let file=crate::ext4_native::File::adopt(channel.open_owned(thread,"/native/work/created",false).map_err(|_|"native created open")?,1,Access::ReadWrite,grants).map_err(|_|"native created adopt")?;
-    file.write(WritePosition::Append,b"retained",now).map_err(|_|"native created write")?;
+    file.write(WritePosition::At(0),b"retain",now).map_err(|_|"native created write")?;
+    file.write(WritePosition::At(6),b"ed",now).map_err(|_|"native sequential write")?;
     work.link("created",&directory,"alias",now).map_err(|_|"native hardlink")?;
     if !matches!(work.rename_noreplace("created",&directory,"alias",now),Err(Error::AlreadyExists)){return Err("native rename collision")}
     work.rename_noreplace("created",&directory,"moved",now).map_err(|_|"native move")?;

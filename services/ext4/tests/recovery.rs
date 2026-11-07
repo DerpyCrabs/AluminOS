@@ -1043,7 +1043,7 @@ fn writable_session_preserves_handles_and_refreshes_duplicate_inode_caches() {
     session.overwrite_at(second,69633,b"updated",301,0).unwrap();
     assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:7,..}));tail[1..8].copy_from_slice(b"updated");
     session.read_at(first,69632,tail.len()).unwrap();let SessionEvent::Read(actual)=session_event(&mut session) else {panic!("read refreshed")};assert_eq!(actual,tail);
-    assert_eq!(session.overwrite_at(first,size,b"x",301,0),Err(Error::Unsupported));
+    assert_eq!(session.overwrite_at(first,size+1,b"x",301,0),Err(Error::Unsupported));
     assert_eq!(session.append(first,&[],301,0),Err(Error::Unsupported));
     // Invalid request validation retains the session and its device owner.
     session.read_at(other,0,1).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(_)));
@@ -2921,4 +2921,45 @@ fn mounted_root_opens_regular_or_directory_without_a_separate_stat(){
         for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("wrong kind accepted")}}assert!(rejected);
     }
     session.close(root).unwrap();assert!(session.release().is_ok());assert_eq!(state.borrow().writes,writes);
+}
+
+
+#[test]
+fn positioned_writes_create_and_extend_durable_file_without_append_flag(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,original)=ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root)=session_event(&mut session)else{panic!("root")};
+    session.create(root,"positioned",create_options()).unwrap();
+    assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+    session.open_path("/positioned").unwrap();let SessionEvent::Opened(file)=session_event(&mut session)else{panic!("file")};
+    session.open_path("/positioned").unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("alias")};
+    let mut expected=Vec::new();
+    for (id,input) in [(file,&b"first"[..]),(alias,&[b'z';5000][..]),(file,&b"last"[..])]{
+        let offset=expected.len() as u64;expected.extend_from_slice(input);
+        session.overwrite_at(id,offset,input,301,0).unwrap();
+        assert!(matches!(session_event(&mut session),SessionEvent::Written{file:f,bytes,next}
+            if f==id&&bytes==input.len()&&next==expected.len() as u64));
+        assert_eq!(session.len(file),Ok(expected.len() as u64));assert_eq!(session.len(alias),session.len(file));
+        session.read_at(alias,0,expected.len()).unwrap();
+        assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==expected));
+        assert!(state.borrow().volatile.is_empty());
+        assert_eq!(read_named(fresh_stable(state.borrow().stable.clone()),"/positioned"),expected);
+    }
+    let writes=state.borrow().writes;let length=expected.len() as u64;
+    for (offset,bytes) in [(length+1,&b"gap"[..]),(length-1,&b"cross"[..]),(u64::MAX,&b"overflow"[..])]{
+        assert_eq!(session.overwrite_at(file,offset,bytes,302,0),Err(Error::Unsupported));
+    }
+    assert_eq!(state.borrow().writes,writes);
+    session.overwrite_at(alias,1,b"IX",302,0).unwrap();
+    assert!(matches!(session_event(&mut session),SessionEvent::Written{next:3,bytes:2,..}));
+    expected[1..3].copy_from_slice(b"IX");
+    session.read_at(file,0,expected.len()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==expected));
+    for id in [file,alias,root,original]{session.close(id).unwrap();}
+    assert!(session.release().is_ok());
+    assert_eq!(read_named(fresh_stable(state.borrow().stable.clone()),"/positioned"),expected);
+    let path=save_image(&state.borrow(),"positioned-eof");
+    let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();
+    assert!(check.status.success(),"{:?}",check);
 }

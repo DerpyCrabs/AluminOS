@@ -147,14 +147,18 @@ impl<D:BlockDevice> WriteSession<D> {
         let index=s.index(id)?;
         if s.kind(id)?!=FileKind::Regular{return Err(Error::Unsupported);}
         if input.is_empty()||input.len()>65536||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
-        if let Some(offset)=offset {if offset.checked_add(input.len() as u64).is_none_or(|end|end>s.len(id).unwrap_or(0)){return Err(Error::Unsupported);}}
-        let next=offset.unwrap_or(s.len(id)?).checked_add(input.len() as u64).ok_or(Error::Unsupported)?;
+        let length=s.len(id)?;
+        let append=offset.is_none()||offset==Some(length);
+        let next=offset.unwrap_or(length).checked_add(input.len() as u64).ok_or(Error::Unsupported)?;
+        // A positioned write at EOF uses the same atomic growth transaction.
+        // Crossing EOF or creating a hole needs a separate transaction design.
+        if !append&&next>length{return Err(Error::Unsupported);}
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else {unreachable!()};
         let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
-        if offset.is_none(){s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});}
+        if append{s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});}
         let handle=resume(device,ranges,file);
-        s.state=if let Some(offset)=offset {
-            let op=handle.overwrite_at(offset,input,seconds,ns)?;
+        s.state=if !append {
+            let op=handle.overwrite_at(offset.ok_or(Error::State)?,input,seconds,ns)?;
             let op=if let Some(journal)=s.journal.take(){op.with_journal(journal,s.orphans.iter().any(|&(n,_,_)|n==number))}else{op};
             State::Overwriting(op,number,input.len(),id,next)}
             else {
