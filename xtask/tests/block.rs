@@ -376,5 +376,31 @@ fn git_oracle_requires_real_repository_and_rejects_missing_head(){
     disk.prepare_git_step(2).unwrap();assert!(disk.verify().is_err(),"hash output does not prove native object read");
     debug(disk.path(),"rm /native/git-output".into());
     debug(disk.path(),format!("write {} /native/git-output",directory.join("git-payload.bin").display()));disk.verify().unwrap();
+    disk.prepare_git_step(3).unwrap();assert!(disk.verify().is_err(),"object is not an index");
+    let run_git=|args:&[&str]|{
+        let out=std::process::Command::new("git").arg(format!("--git-dir={}",source.display())).args(args).output().unwrap();
+        assert!(out.status.success(),"{out:?}");out.stdout
+    };
+    run_git(&["update-index","--add","--cacheinfo",&format!("100644,{oid},tracked.bin")]);
+    debug(disk.path(),format!("write {} /native/repository/index",source.join("index").display()));
+    std::fs::write(&captured,[]).unwrap();debug(disk.path(),"rm /native/git-output".into());
+    debug(disk.path(),format!("write {} /native/git-output",captured.display()));disk.verify().unwrap();
+    disk.prepare_git_step(4).unwrap();assert!(disk.verify().is_err(),"index is not a tree object");
+    let tree=String::from_utf8(run_git(&["write-tree"])).unwrap();let tree=tree.trim();
+    debug(disk.path(),format!("mkdir /native/repository/objects/{}",&tree[..2]));
+    debug(disk.path(),format!("write {} /native/repository/objects/{}/{}",source.join("objects").join(&tree[..2]).join(&tree[2..]).display(),&tree[..2],&tree[2..]));
+    std::fs::write(&captured,format!("{tree}\n")).unwrap();debug(disk.path(),"rm /native/git-output".into());
+    debug(disk.path(),format!("write {} /native/git-output",captured.display()));disk.verify().unwrap();
+    disk.prepare_git_step(5).unwrap();assert!(disk.verify().is_err(),"tree is not a checkout");
+    std::fs::write(&captured,[]).unwrap();debug(disk.path(),"rm /native/git-output".into());
+    debug(disk.path(),format!("write {} /native/git-output",captured.display()));
+    debug(disk.path(),"mkdir /native/checkout".into());
+    debug(disk.path(),format!("write {} /native/checkout/tracked.bin",captured.display()));
+    assert!(disk.verify().is_err(),"empty checkout cannot pass");
+    debug(disk.path(),"rm /native/checkout/tracked.bin".into());
+    debug(disk.path(),format!("write {} /native/checkout/tracked.bin",directory.join("git-payload.bin").display()));disk.verify().unwrap();
+    debug(disk.path(),"set_inode_field /native/checkout/tracked.bin mode 0100666".into());
+    assert!(disk.verify().is_err(),"wrong checkout permissions cannot pass");
+    debug(disk.path(),"set_inode_field /native/checkout/tracked.bin mode 0100644".into());disk.verify().unwrap();
     debug(disk.path(),"rm /native/repository/HEAD".into());assert!(disk.verify().is_err());
 }

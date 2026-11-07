@@ -41,10 +41,22 @@ def git_object():
     return hashlib.sha1(b'blob '+str(len(payload)).encode()+b'\0'+payload).hexdigest()
 
 
+def git_tree_data():
+    return b'100644 tracked.bin\0'+bytes.fromhex(git_object())
+
+
+def git_tree():
+    tree=git_tree_data()
+    return hashlib.sha1(b'tree '+str(len(tree)).encode()+b'\0'+tree).hexdigest()
+
+
 def git_command(step):
     commands=[['/bin/git','init','--bare','--template=','--initial-branch=main','/native/repository'],
               ['/bin/git','--git-dir=/native/repository','hash-object','-w','/native/git-payload'],
-              ['/bin/git','--git-dir=/native/repository','cat-file','blob',git_object()]]
+              ['/bin/git','--git-dir=/native/repository','cat-file','blob',git_object()],
+              ['/bin/git','--git-dir=/native/repository','update-index','--add','--cacheinfo','100644,'+git_object()+',tracked.bin'],
+              ['/bin/git','--git-dir=/native/repository','write-tree'],
+              ['/bin/git','--git-dir=/native/repository','--work-tree=/native','checkout-index','--all','--prefix=/native/checkout/']]
     if step not in range(len(commands)):raise ValueError('invalid Git step')
     return b'\0'.join(a.encode() for a in commands[step])+b'\0'
 
@@ -79,7 +91,7 @@ def verify(before, after, git=False, step=None):
         if debugfs(after, 'cat /native/repository/HEAD') != b'ref: refs/heads/main\n':
             raise ValueError('Git did not initialize the expected branch')
         entries = {line.split('/')[5] for line in debugfs(after, 'ls -p /native').decode().splitlines() if line.startswith('/')}
-        if entries != {'.', '..', 'repository', *(['git-command','git-payload','git-output'] if step is not None else [])}:
+        if entries != {'.', '..', 'repository', *(['git-command','git-payload','git-output'] if step is not None else []), *(['checkout'] if step is not None and step>=5 else [])}:
             raise ValueError('unexpected Git workload namespace')
         if step is not None:
             if debugfs(after,'cat /native/git-command')!=git_command(step) or debugfs(after,'cat /native/git-payload')!=git_payload():
@@ -99,8 +111,21 @@ def verify(before, after, git=False, step=None):
             if content!=git_payload():raise ValueError('Git object contents mismatch')
             print('Native Git object independently decoded and compared byte for byte')
         if step is not None and step>=1:
-            expected=git_payload() if step==2 else (git_object()+'\n').encode()
+            expected={1:(git_object()+'\n').encode(),2:git_payload(),3:b'',4:(git_tree()+'\n').encode(),5:b''}[step]
             if debugfs(after,'cat /native/git-output')!=expected:raise ValueError('native Git command output mismatch')
+        if step is not None and step>=3:
+            index=subprocess.check_output(['git','--git-dir='+str(repo),'ls-files','--stage'],env=env)
+            if index!=('100644 '+git_object()+' 0\ttracked.bin\n').encode():raise ValueError('native Git index mismatch')
+            if (repo/'index.lock').exists():raise ValueError('Git left index lock')
+        if step is not None and step>=4:
+            tree=subprocess.check_output(['git','--git-dir='+str(repo),'cat-file','tree',git_tree()],env=env)
+            if tree!=git_tree_data():raise ValueError('native Git tree mismatch')
+        if step is not None and step>=5:
+            files=[line.split('/') for line in debugfs(after,'ls -p /native/checkout').decode().splitlines() if line.startswith('/')]
+            if {r[5] for r in files}!={'.','..','tracked.bin'} or [r[2] for r in files if r[5]=='tracked.bin']!=['100644']:
+                raise ValueError('checkout names or mode mismatch')
+            if debugfs(after,'cat /native/checkout/tracked.bin')!=git_payload():raise ValueError('checkout content mismatch')
+            print('Native Git index, tree and checked-out file independently verified')
         print('Independent host Git fsck and bare repository metadata verified')
     else:
         print('C workload namespace and allocation counts verified')

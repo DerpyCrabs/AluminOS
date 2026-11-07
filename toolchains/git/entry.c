@@ -4,11 +4,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 extern void init_git(const char **argv);
 extern int cmd_main(int argc, const char **argv);
 extern int common_exit(const char *file, int line, int code);
 uint32_t aluminos_native_entry_v1(void)
 {
+    // Explicit caller policy: native components have no inherited shell mask.
+    umask(0022);
     // Test commands are NUL-separated, bounded inputs on the disposable disk.
     // Each VM starts a fresh upstream process; never reenter Git after exit.
     char command[4096];
