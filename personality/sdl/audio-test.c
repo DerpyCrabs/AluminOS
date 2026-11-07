@@ -1,0 +1,66 @@
+/* SPDX-License-Identifier: MIT */
+#include "SDL_internal.h"
+#include "SDL_sysaudio.h"
+#include "NativeAudioApi.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+extern AudioBootStrap ALUMINOSAUDIO_bootstrap;
+static bool worker, active, refuse_open, fail_begin, fail_submit, fail_clock;
+static uint64_t now, writable_at;
+static unsigned submitted, closed, logged;
+static int16_t received[2048];
+bool SDL_SetError(const char *format, ...) { (void)format; return false; }
+void SDL_LogError(int category, const char *format, ...) { (void)category; (void)format; logged++; }
+Uint64 SDL_GetTicksNS(void) { return now; }
+void SDL_DelayNS(Uint64 ns) { now += ns; }
+void SDL_UpdatedAudioDeviceFormat(SDL_AudioDevice *d) { d->buffer_size=d->sample_frames*d->spec.channels*2; }
+uint64_t aluminos_hda_v1_open(void) { assert(worker && !active); active=!refuse_open; return active ? 7 : 0; }
+uint32_t aluminos_hda_v1_begin(uint64_t token) { assert(worker && active && token==7); return fail_begin ? 2 : 0; }
+AluminOSAudioClock aluminos_hda_v1_clock(uint64_t token) {
+    assert(worker && active && token==7);
+    return (AluminOSAudioClock){.period_frames=1024, .buffer_frames=4096, .writable=now>=writable_at, .status=fail_clock ? 2 : 0};
+}
+uint32_t aluminos_hda_v1_submit(uint64_t token, const int16_t *samples, size_t count) {
+    assert(worker && active && token==7 && count==2048 && now>=writable_at);
+    if (fail_submit) return 2;
+    memcpy(received,samples,sizeof(received)); submitted++; writable_at=now+21000000; return 0;
+}
+uint32_t aluminos_hda_v1_end(uint64_t token) { assert(worker && active && token==7); return 0; }
+uint32_t aluminos_hda_v1_close(uint64_t token) { assert(worker && active && token==7); active=false; closed++; return 0; }
+
+static SDL_AudioDevice start(SDL_AudioDriverImpl *impl) {
+    SDL_AudioDevice d={0}; worker=false;
+    assert(impl->OpenDevice(&d)); assert(!active);
+    assert(d.spec.format==SDL_AUDIO_S16 && d.spec.freq==48000 && d.spec.channels==2);
+    worker=true; impl->ThreadInit(&d); return d;
+}
+static void finish(SDL_AudioDriverImpl *impl, SDL_AudioDevice *d) {
+    assert(worker); impl->ThreadDeinit(d); assert(!active);
+    worker=false; impl->CloseDevice(d); assert(!d->hidden);
+}
+int main(void) {
+    SDL_AudioDriverImpl impl={0}; assert(ALUMINOSAUDIO_bootstrap.init(&impl));
+    SDL_AudioDevice capture={.recording=true}; assert(!impl.OpenDevice(&capture));
+    SDL_AudioDevice d=start(&impl); int bytes=0;
+    Uint8 *buffer=impl.GetDeviceBuf(&d,&bytes); assert(bytes==4096);
+    for (int i=0;i<2048;i++) ((int16_t *)buffer)[i]=(int16_t)(i-1024);
+    assert(impl.PlayDevice(&d,buffer,bytes)); assert(submitted==1);
+    assert(!memcmp(buffer,received,bytes));
+    assert(impl.WaitDevice(&d)); assert(now==21000000 && submitted==1);
+    assert(impl.PlayDevice(&d,buffer,bytes)); assert(submitted==2);
+    d.shutdown.value=1; uint64_t before=now;
+    assert(impl.WaitDevice(&d)); assert(now==before); finish(&impl,&d);
+    refuse_open=true; d=start(&impl); assert(!impl.GetDeviceBuf(&d,&bytes));
+    assert(!impl.WaitDevice(&d)); finish(&impl,&d); refuse_open=false;
+    fail_begin=true; d=start(&impl); assert(!impl.GetDeviceBuf(&d,&bytes)); finish(&impl,&d); fail_begin=false;
+    writable_at=now; d=start(&impl); fail_submit=true;
+    buffer=impl.GetDeviceBuf(&d,&bytes); assert(!impl.PlayDevice(&d,buffer,bytes));
+    assert(submitted==2); finish(&impl,&d); fail_submit=false;
+    d=start(&impl); fail_clock=true; assert(!impl.WaitDevice(&d)); finish(&impl,&d); fail_clock=false;
+    d=start(&impl); writable_at=now+2000000000; before=now;
+    assert(!impl.WaitDevice(&d)); assert(now-before==1000000000); finish(&impl,&d);
+    assert(closed==5 && logged==0);
+    puts("SDL audio: ownership, PCM delivery, backpressure, shutdown and failure retirement verified");
+}

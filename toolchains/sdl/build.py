@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Build SDL's native platform library without changing the shared browser SDK."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+
+def build(root, sdk, invocation):
+    work = root/'target/sdl-port'
+    work.mkdir(parents=True, exist_ok=True)
+    lock = root/'toolchains/cxx/browser-artifacts.lock'
+    expected, archive_name, url = next(line.split() for line in lock.read_text().splitlines()
+                                      if ' sdl-' in line)
+    archive = work/archive_name
+    if not archive.exists():
+        cached = sdk/'downloads'/archive_name
+        if cached.exists():
+            shutil.copyfile(cached, archive)
+        else:
+            subprocess.run(['curl', '-fL', '--max-time', '120', url, '-o', str(archive)], check=True)
+    with archive.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
+            raise ValueError('SDL source checksum mismatch')
+    inputs = [root/'personality/libc/patches/sdl-aluminos.patch',
+              root/'toolchains/sdl/native-audio.patch',
+              root/'personality/sdl/SDL_aluminosaudio.c',
+              root/'toolchains/cxx/current/services/NativeAudioApi.h']
+    identity = hashlib.sha256(bytes.fromhex(expected))
+    for path in inputs:
+        identity.update(path.read_bytes())
+    source = work/('source-'+identity.hexdigest())
+    if not source.exists():
+        with tempfile.TemporaryDirectory(prefix='.source-', dir=work) as stage:
+            with tarfile.open(archive) as tar:
+                members = tar.getmembers()
+                roots = {m.name.split('/')[0] for m in members}
+                if len(roots) != 1:
+                    raise ValueError('unexpected SDL archive roots')
+                tar.extractall(stage, filter='data')
+            extracted = Path(stage)/roots.pop()
+            for patch in inputs[:2]:
+                subprocess.run(['patch', '--batch', '--silent', '-p1', '-i', str(patch)],
+                               cwd=extracted, check=True)
+            driver = extracted/'src/audio/aluminos'
+            driver.mkdir()
+            for path in inputs[2:]:
+                shutil.copyfile(path, driver/path.name)
+            extracted.rename(source)
+    llvm = sdk/'host/usr/lib/llvm-19/bin'
+    env = dict(os.environ, ALUMINOS_ARCH='x86_64', ALUMINOS_LLVM=str(llvm),
+               ALUMINOS_SYSROOT=str(sdk/'sysroots/x86_64'),
+               LD_LIBRARY_PATH=str(sdk/'host/usr/lib/aarch64-linux-gnu'))
+    for name in ('CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH',
+                 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS'):
+        env.pop(name, None)
+    install = work/'install'
+    options = dict(SDL_SHARED='OFF', SDL_STATIC='ON', SDL_TESTS='OFF', SDL_TEST_LIBRARY='OFF',
+                   SDL_EXAMPLES='OFF', SDL_X11='OFF', SDL_WAYLAND='OFF', SDL_KMSDRM='OFF',
+                   SDL_AUDIO='ON', SDL_DUMMYAUDIO='OFF', SDL_DISKAUDIO='OFF',
+                   SDL_VIDEO='OFF', SDL_RENDER='OFF', SDL_CAMERA='OFF', SDL_SENSOR='OFF',
+                   SDL_HAPTIC='OFF', SDL_OPENGL='OFF', SDL_OPENGLES='OFF', SDL_VULKAN='OFF',
+                   SDL_UNIX_CONSOLE_BUILD='ON', CMAKE_INSTALL_PREFIX=str(install),
+                   CMAKE_INSTALL_LIBDIR='lib', CMAKE_BUILD_TYPE='Release',
+                   CMAKE_TOOLCHAIN_FILE=str(root/'toolchains/cxx/cmake/aluminos.cmake'))
+    # CMake cannot reuse a cache with a different source directory. Select a
+    # stable per-source build directory; each one remains incrementally reusable.
+    build_dir = work/('build-'+identity.hexdigest())
+    commands = [ ['cmake', '-S', str(source), '-B', str(build_dir), '-G', 'Ninja',
+                 *['-D'+key+'='+value for key, value in options.items()]],
+                ['cmake', '--build', str(build_dir), '--parallel', '8'],
+                ['cmake', '--install', str(build_dir)] ]
+    receipt = dict(source_sha256=expected, inputs={str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in inputs}, steps=[])
+    for index, command in enumerate(commands):
+        log = invocation/f'sdl-{index}.log'
+        with log.open('w') as output:
+            status = subprocess.run(command, env=env, stdout=output, stderr=subprocess.STDOUT).returncode
+        receipt['steps'].append(dict(command=command, exit_code=status, log=str(log)))
+        (invocation/'sdl.json').write_text(json.dumps(receipt, indent=2)+'\n')
+        if status:
+            raise RuntimeError('SDL build failed: '+str(log))
+    return install

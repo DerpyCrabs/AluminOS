@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build the pinned game's native archive using the current AluminOS SDK."""
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -58,6 +59,10 @@ def main():
             if destination.read_bytes() != data:
                 destination.write_bytes(data)
     sdk = ROOT/'target/ladybird-upgrade/current-sdk'
+    spec = importlib.util.spec_from_file_location('native_sdl_build', ROOT/'toolchains/sdl/build.py')
+    native_sdl_build = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(native_sdl_build)
+    sdl = native_sdl_build.build(ROOT, sdk, invocation)
     llvm = sdk/'host/usr/lib/llvm-19/bin'
     sysroot = sdk/'sysroots/x86_64'
     env = dict(os.environ, PATH=str(sdk/'link-driver')+':'+os.environ['PATH'],
@@ -79,6 +84,7 @@ def main():
         'ar = '+repr(str(llvm/'llvm-ar')), "pkg-config = '/usr/bin/pkg-config'",
         '[host_machine]', "system = 'aluminos'", "cpu_family = 'x86_64'",
         "cpu = 'x86_64'", "endian = 'little'", '[properties]', 'needs_exe_wrapper = true',
+        'aluminos_sdl = '+repr(str(sdl)),
         '[built-in options]', "default_library = 'static'", 'b_staticpic = false',
         "c_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']",
     ])+'\n')

@@ -56,3 +56,19 @@
  #define PLATFORM_STRING "Win64"
  #elif defined(PLATFORM_WINDOWS)
  #define PLATFORM_STRING "Windows"
+--- a/meson.build
++++ b/meson.build
+@@ -89,7 +89,12 @@
+     use_sdl3 = true
+ else
+     if not use_sdl3_opt.disabled()
+-        sdl_dep = dependency('sdl3', required : use_sdl3_opt.enabled())
++        if host_machine.system() == 'aluminos'
++            native_sdl = meson.get_external_property('aluminos_sdl')
++            sdl_dep = declare_dependency(include_directories : include_directories(native_sdl / 'include'), link_args : [native_sdl / 'lib/libSDL3.a'])
++        else
++            sdl_dep = dependency('sdl3', required : use_sdl3_opt.enabled())
++        endif
+         use_sdl3 = sdl_dep.found()
+     endif
+ endif
