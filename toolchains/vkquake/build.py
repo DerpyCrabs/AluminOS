@@ -115,6 +115,16 @@ def main():
                    input=f'CREATE {pending}\nADDLIB {build / "libvkquake.a"}\nSAVE\nEND\n')
     pending.replace(published)
     receipt['archive'] = dict(path=str(published), sha256=sha(published))
+    runtime = os.environ.get('ALUMINOS_CURRENT_ENGINE')
+    if runtime:
+        from package import package
+        manifest, separator, digest = runtime.rpartition('@')
+        if not separator:
+            raise ValueError('current runtime requires manifest@sha256')
+        packaged = package(Path(manifest), digest, published, sdl/'lib/libSDL3.a',
+                           invocation/'package', dict(source=pin, patch_sha256=sha(patch)))
+        receipt['package'] = dict(manifest=str(packaged), sha256=sha(packaged))
+        print(json.dumps(receipt['package']), flush=True)
     (invocation/'result.json').write_text(json.dumps(receipt, indent=2)+'\n')
 
 
