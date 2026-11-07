@@ -6,7 +6,7 @@ use alloc::{string::String, vec::Vec};
 use aluminos_acpi::host::{Host, InterruptState};
 use aluminos_block::BlockDevice;
 use aluminos_ext4::{Error, FileId, Metadata, DirectoryCursor, DirectoryEntry, SessionEvent, mailbox::{Mailbox, Worker, Ticket}, owner::Request};
-use aluminos_scheduler::{Thread, WaitToken};
+use aluminos_scheduler::{Thread, ThreadId, WaitToken};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 pub(super) struct Mask<'a>(&'a BootstrapHost, Option<InterruptState>);
@@ -145,6 +145,7 @@ impl Drop for DirectorySnapshot<'_> {
 }
 
 pub struct Channel<'a> {
+    home: ThreadId,
     host: &'a BootstrapHost,
     mailbox: spin::Mutex<Mailbox>,
     retirement: spin::Mutex<Retirement>,
@@ -154,8 +155,8 @@ pub struct Channel<'a> {
     wakes: AtomicUsize,
 }
 impl<'a> Channel<'a> {
-    pub fn new(host: &'a BootstrapHost) -> Result<Self, Error> {
-        Ok(Self { host, mailbox: spin::Mutex::new(Mailbox::new()?),
+    pub fn new(host: &'a BootstrapHost, home: ThreadId) -> Result<Self, Error> {
+        Ok(Self { host, home, mailbox: spin::Mutex::new(Mailbox::new()?),
             retirement: spin::Mutex::new(Retirement { slots: [None; 64], error: None }),
             requests: WaitToken::new().map_err(|_| Error::State)?, replies: WaitToken::new().map_err(|_| Error::State)?,
             waits: AtomicUsize::new(0), wakes: AtomicUsize::new(0) })
@@ -165,6 +166,7 @@ impl<'a> Channel<'a> {
     pub fn call(&self, thread: &dyn Thread, request: Request) -> Result<SessionEvent, Error> {
         let ticket = {
             let _mask = Mask::new(self.host);
+            if thread.scheduler_id()!=self.home { drop(request); return Err(Error::State) }
             let admitted = { self.mailbox.lock().submit(request) };
             match admitted { Ok(ticket) => ticket, Err((error, request)) => { drop(request); return Err(error) } }
         };
@@ -180,6 +182,7 @@ impl<'a> Channel<'a> {
     }
     /// Sole device owner calls this outside all filesystem locks.
     pub fn step<D: BlockDevice>(&self, thread: &dyn Thread, worker: &mut Worker<D>) {
+        assert_eq!(thread.scheduler_id(),self.home);
         // Lock order is retirement then mailbox, never the reverse. Queue
         // pressure leaves Closing reserved; no close operation can be lost.
         {
@@ -237,6 +240,7 @@ impl<'a> Channel<'a> {
         self.own_open(thread, || self.open_relative(thread, parent, path, directory))
     }
     fn own_open<'c>(&'c self, thread: &'c dyn Thread, open: impl FnOnce() -> Result<FileId, Error>) -> Result<File<'c, 'a>, Error> {
+        if thread.scheduler_id()!=self.home { return Err(Error::State) }
         let slot = {
             let _mask = Mask::new(self.host); let mut retirement = self.retirement.lock();
             if let Some(error) = retirement.error { return Err(error) }
@@ -252,9 +256,10 @@ impl<'a> Channel<'a> {
         }
     }
     pub fn wait_for_work(&self, thread: &dyn Thread, stopping: &mut dyn FnMut() -> bool) {
+        assert_eq!(thread.scheduler_id(),self.home);
         thread.wait(&self.requests, None, &mut || !stopping() && !self.pending_closes() && self.mailbox.lock().outstanding() == 0);
     }
-    pub fn notify_owner(&self, thread: &dyn Thread) { thread.wake(&self.requests, false); }
+    pub fn notify_owner(&self, thread: &dyn Thread) { assert_eq!(thread.scheduler_id(),self.home); thread.wake(&self.requests, false); }
     pub fn wait_counts(&self) -> (usize, usize) { (self.waits.load(Ordering::Relaxed), self.wakes.load(Ordering::Relaxed)) }
 
     pub fn open(&self, thread: &dyn Thread, path: &str, directory: bool) -> Result<FileId, Error> { self.open_options(thread, path, directory, true) }

@@ -226,6 +226,8 @@ impl<'a> TaskTransfer<'a> {
 /// Direct calls from the running thread only. Condition closures must not
 /// reenter scheduler operations, yield, panic, or call foreign code.
 pub trait Thread {
+    /// Stable identity of the scheduler, independent of the current task.
+    fn scheduler_id(&self) -> ThreadId;
     fn id(&self) -> ThreadId;
     fn yield_now(&self);
     fn join(&self, handle: &mut JoinHandle) -> Result<Exit, Error>;
@@ -653,6 +655,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
     }
 }
 impl<H: Host> Thread for Scheduler<'_, H> {
+    fn scheduler_id(&self) -> ThreadId { self.owner }
     fn id(&self) -> ThreadId {
         self.current_id()
     }

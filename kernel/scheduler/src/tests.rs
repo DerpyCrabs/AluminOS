@@ -8,6 +8,8 @@ fn prepared_identity_is_scheduler_bound_and_survives_tls_setup() {
     };
     let first = make();
     let second = make();
+    assert_ne!(first.scheduler_id(),second.scheduler_id());
+    let home=first.scheduler_id();
     let prepared = first.prepare_thread().unwrap();
     let expected = prepared.id();
     let d = Rc::new(Cell::new(0));
@@ -20,6 +22,10 @@ fn prepared_identity_is_scheduler_bound_and_survives_tls_setup() {
     let expected = prepared.id();
     let handle = first.spawn_prepared(prepared, stack(), Box::new(Local), Task::new(|_| Exit(0))).unwrap();
     assert_eq!(handle.id(), expected);
+    first.locked(|c| c.current=Some(0));
+    assert_eq!(first.id(),expected);assert_ne!(first.id(),home);
+    assert_eq!(first.scheduler_id(),home);
+    first.locked(|c| c.current=None);
     first.locked(|c| c.slots[0].as_mut().unwrap().state = State::Exited(Exit(0)));
     let mut handle = handle;
     assert_eq!(first.try_join(&mut handle), Ok(Some(Exit(0))));

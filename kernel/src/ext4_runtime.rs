@@ -6,7 +6,7 @@ use aluminos_acpi::host::Host;
 use crate::ext4_channel::{Channel, Mask};
 use aluminos_block::BlockDevice;
 use aluminos_ext4::{Error, mailbox::Worker, owner::Owner};
-use aluminos_scheduler::{Exit, RunResult, Scheduler, Task};
+use aluminos_scheduler::{Exit, RunResult, Scheduler, Task, Thread};
 use core::cell::{Cell, RefCell};
 
 /// Called from the sole foreground namespace gate, before any other scheduler
@@ -14,7 +14,7 @@ use core::cell::{Cell, RefCell};
 pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &Frames) -> Result<Owner<D>, &'static str> {
     if !crate::component_runtime::native_threads_allowed() { return Err("ext4 task panic boundary") }
     let setup = Mask::new(host);
-    let channel = Channel::new(host).map_err(|_| "ext4 channel")?;
+    let channel; // Outlives scheduler captures, including early-return cleanup.
     let worker = RefCell::new(Some(Worker::new(owner).map_err(|_| "ext4 worker")?));
     let done = Cell::new(0usize);
     let operations = Cell::new(0usize);
@@ -24,7 +24,16 @@ pub fn qualify<D: BlockDevice>(owner: Owner<D>, host: &BootstrapHost, frames: &F
     // SAFETY: sole foreground gate, authentic Host, no unwind scope/nested
     // scheduler. Allocation/destruction masked; switches have no outer mask.
     // Tasks borrow retained state; liveness failure halts without dropping it.
-    let scheduler = unsafe { Scheduler::new(ClockIrq::new(host), 3) }.map_err(|_| "ext4 scheduler")?;
+    let (scheduler,foreign) = unsafe { (Scheduler::new(ClockIrq::new(host), 3),Scheduler::new(ClockIrq::new(host), 1)) };
+    let scheduler=scheduler.map_err(|_|"ext4 scheduler")?;
+    let foreign=foreign.map_err(|_|"ext4 foreign scheduler")?;
+    channel = Channel::new(host,scheduler.scheduler_id()).map_err(|_| "ext4 channel")?;
+    // No foreign task is dispatched: rejection must happen before any wait,
+    // queue admission, descriptor reservation or device operation.
+    assert!(matches!(channel.open_owned(&*foreign,"/native/soft",false),Err(Error::State)));
+    assert!(matches!(channel.call(&*foreign,aluminos_ext4::owner::Request::PathMetadata{path:alloc::string::String::from("/native/soft"),follow:true}),Err(Error::State)));
+    assert!(channel.idle());assert_eq!(channel.retirement_status(),(0,None));assert_eq!(channel.wait_counts(),(0,0));
+    drop(foreign);
     let mut owner_task = scheduler.spawn(owner_stack, owner_tls, Task::new(|thread| {
         loop {
             channel.step(thread, worker.borrow_mut().as_mut().unwrap());
