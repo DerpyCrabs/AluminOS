@@ -12,7 +12,7 @@ unsafe extern "C" {
     fn aluminos_ext4_live_inode_touch(s:*const c_void,n:usize,capacity:u64,number:u32,raw:*mut c_void,rlen:usize,seconds:u64,ns:u32,orphan:c_int)->c_int;
 }
 enum State<D:BlockDevice> {
-    Data(Reading<D>),Inode(D,Inode),Journal(OpenJournal<D>,Inode),Commit(Commit<D>),Terminal,
+    Data(Reading<D>),Inode(D,Inode),Journal(OpenJournal<D>,Inode),Commit(Commit<D>),Unmodified(D,super::ReservedRanges),Terminal,
 }
 pub struct Overwrite<D:BlockDevice> {
     state:State<D>,offset:u64,input:Vec<u8>,consumed:usize,blocks:Vec<JournalBlock>,seconds:u64,nanoseconds:u32,journal:Option<(super::JournalLease,bool)>,
@@ -45,9 +45,14 @@ impl<D:BlockDevice> ReadHandle<D> {
 impl<D:BlockDevice> Overwrite<D> {
     pub(crate) fn with_journal(mut self,journal:super::JournalLease,orphan:bool)->Self{self.journal=Some((journal,orphan));self}
 
+    pub(crate) fn take_journal(&mut self)->Option<super::JournalLease>{self.journal.take().map(|(j,_)|j)}
+    pub(crate) fn into_unmodified(self)->Result<(D,super::ReservedRanges),Self>{
+        match self.state{State::Unmodified(device,ranges)=>Ok((device,ranges)),_=>Err(self)}
+    }
+
     pub fn poll(&mut self)->Result<Option<Committed<D>>,Error> {
         let result=self.step();
-        if result.is_err()||matches!(result,Ok(Some(_))){self.state=State::Terminal;}
+        if (result.is_err()&&!matches!(self.state,State::Unmodified(..)))||matches!(result,Ok(Some(_))){self.state=State::Terminal;}
         result
     }
     fn step(&mut self)->Result<Option<Committed<D>>,Error> {
@@ -58,7 +63,15 @@ impl<D:BlockDevice> Overwrite<D> {
                     None=>{},
                     Some(FileEvent::End)=>return Err(Error::Corrupt),
                     Some(FileEvent::Chunk{offset,mut bytes})=>{
-                        let block=reader.last_data.ok_or(Error::Unsupported)?;
+                        let Some(block)=reader.last_data else {
+                            // A validated hole is a preparation refusal, not
+                            // uncertain I/O. Discard private staged data and
+                            // return the same exclusive transport to its owner.
+                            if reader.pending.is_some(){return Err(Error::State)}
+                            self.blocks.clear();self.input.clear();
+                            self.state=State::Unmodified(reader.device,reader.ranges);
+                            return Err(Error::Unsupported)
+                        };
                         if bytes.len()!=4096{return Err(Error::Corrupt);}
                         // Duplicate physical extents would silently alias two
                         // logical file ranges; do not journal such a mapping.
@@ -106,7 +119,7 @@ impl<D:BlockDevice> Overwrite<D> {
                 if done.is_none(){self.state=State::Commit(commit);}
                 return Ok(done);
             },
-            State::Terminal=>return Err(Error::State),
+            State::Unmodified(..)|State::Terminal=>return Err(Error::State),
         }
         Ok(None)
     }

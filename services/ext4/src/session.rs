@@ -154,7 +154,7 @@ impl<D:BlockDevice> WriteSession<D> {
         if next>u64::from(u32::MAX)*4096{return Err(Error::Unsupported);}
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else {unreachable!()};
         let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
-        if append{s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});}
+        s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});
         let handle=resume(device,ranges,file);
         s.state=if !append {
             let op=handle.overwrite_at(offset.ok_or(Error::State)?,input,seconds,ns)?;
@@ -433,9 +433,13 @@ impl<D:BlockDevice> ReadSession<D> {
                     Err(error)
                 },
             },
-            State::Overwriting(mut op,number,bytes,id,next)=>match op.poll()? {
-                None=>{self.state=State::Overwriting(op,number,bytes,id,next);Ok(None)},
-                Some(done)=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id,next));Ok(None)},
+            State::Overwriting(mut op,number,bytes,id,next)=>match op.poll() {
+                Ok(None)=>{self.state=State::Overwriting(op,number,bytes,id,next);Ok(None)},
+                Ok(Some(done))=>{self.state=State::Checkpoint(done.checkpoint()?,RefreshSet::write(number,bytes,id,next));Ok(None)},
+                Err(error)=>{
+                    let journal=op.take_journal();if let Ok((device,ranges))=op.into_unmodified(){self.journal=journal;self.state=State::Idle(device,ranges);}
+                    Err(error)
+                },
             },
             State::Unlinking(mut op,parent,directory)=>match op.poll() {
                 Ok(None)=>{self.state=State::Unlinking(op,parent,directory);Ok(None)},

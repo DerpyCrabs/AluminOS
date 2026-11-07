@@ -129,6 +129,11 @@ pub fn qualify<'c,'h:'c>(host:&'h BootstrapHost,file:File<'c,'h>,directory:File<
             if io.seek(&backend,0,SeekFrom::Current)?!=length{return Err(n::Error::Io)}
             let mut zeros=[0xff;512];
             if io.read(&backend,&mut zeros)?!=512||zeros!=[0;512]{return Err(n::Error::Io)}
+            // Unsupported hole allocation must leave this descriptor, its
+            // cursor and the session usable; no partial write is published.
+            if io.write(&backend,b"hole")!=Err(n::Error::Unsupported)||io.seek(&backend,0,SeekFrom::Current)?!=length+512{return Err(n::Error::Io)}
+            zeros.fill(0xff);
+            if io.read(&backend,&mut zeros)?!=512||zeros!=[0;512]{return Err(n::Error::Io)}
             backend.sync_file(&file,true)?;
             backend.truncate_file(&file,length)?;
             backend.sync_file(&file,false)?;

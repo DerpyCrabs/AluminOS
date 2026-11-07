@@ -3249,3 +3249,40 @@ fn gap_write_rejects_preallocation_without_exposing_or_changing_it(){
     session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"RRRR"));
     session.close(file).unwrap();assert!(session.release().is_ok());
 }
+
+#[test]
+fn unsupported_overwrite_preserves_session_aliases_and_discards_staged_prefix(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let original=read_contents(fresh_stable(state.borrow().stable.clone()));
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_inode(12).unwrap();let SessionEvent::Opened(alias)=session_event(&mut session)else{panic!("alias")};
+    let writes=state.borrow().writes;let before=state.borrow().stable.clone();
+    for offset in [4096,4090,4096,4090]{
+        session.overwrite_at(file,offset,b"unsupported hole write",301,0).unwrap();let mut rejected=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Unsupported)=>{rejected=true;break},_=>panic!("unexpected overwrite completion")}}
+        assert!(rejected);assert_eq!(state.borrow().writes,writes);assert_eq!(state.borrow().stable,before);
+        for id in [file,alias]{
+            assert_eq!(session.len(id),Ok(original.len() as u64));
+            session.read_at(id,4080,40).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==original[4080..4120]));
+        }
+    }
+    session.overwrite_at(alias,0,b"safe",302,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:4,..}));
+    session.fdatasync(file).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Synced(_)));
+    session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==b"safe"));
+    for id in [file,alias]{session.close(id).unwrap();}assert!(session.release().is_ok());
+    let mut expected=original;expected[..4].copy_from_slice(b"safe");assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())),expected);
+    let path=save_image(&state.borrow(),"overwrite-refusal");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
+}
+#[test]
+fn overwrite_io_failure_still_poison_session_without_acknowledgement(){
+    use aluminos_ext4::ReadSession;
+    for failure in 0..3{
+        let (disk,state)=setup();let disk=clean_disk(disk);
+        let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        match failure{0=>state.borrow_mut().fail_read=true,1=>state.borrow_mut().fail_write=true,_=>state.borrow_mut().fail_flush=true}
+        session.overwrite_at(file,0,b"never acknowledged",301,0).unwrap();let mut failed=false;
+        for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Io(Io::Device))=>{failed=true;break},_=>panic!("unexpected overwrite completion")}}
+        assert!(failed);assert_eq!(session.read_at(file,0,1),Err(Error::State));assert!(session.release().is_err());
+    }
+}
