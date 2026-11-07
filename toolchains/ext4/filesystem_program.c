@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: MIT
+// Identical workload for the host reference and the native mlibc entry.
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CHECK(expression) do { if (!(expression)) return __LINE__; } while (0)
+static int filesystem_program(const char *path)
+{
+    CHECK(mkdir(path, 0700) == 0);
+    int dir = open(path, O_RDONLY | O_DIRECTORY);
+    CHECK(dir >= 0);
+    int old = openat(dir, "index", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(old >= 0);
+    CHECK(write(old, "old", 3) == 3);
+    CHECK(fsync(old) == 0);
+    int next = openat(dir, "index.lock", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(next >= 0);
+    errno = 0;
+    CHECK(openat(dir, "index.lock", O_RDWR | O_CREAT | O_EXCL, 0600) == -1 && errno == EEXIST);
+    CHECK(write(next, "new-index", 9) == 9);
+    CHECK(fdatasync(next) == 0);
+    CHECK(renameat(dir, "index.lock", dir, "index") == 0);
+    CHECK(fsync(dir) == 0);
+    CHECK(renameat(dir, "index", dir, "index") == 0);
+    struct stat original, replacement;
+    CHECK(fstat(old, &original) == 0 && original.st_nlink == 0);
+    CHECK(fstat(next, &replacement) == 0 && replacement.st_nlink == 1);
+    CHECK(original.st_ino != replacement.st_ino);
+    char bytes[32] = {0};
+    CHECK(pread(old, bytes, sizeof(bytes), 0) == 3 && memcmp(bytes, "old", 3) == 0);
+    int published = openat(dir, "index", O_RDONLY);
+    CHECK(published >= 0);
+    CHECK(pread(published, bytes, sizeof(bytes), 0) == 9 && memcmp(bytes, "new-index", 9) == 0);
+    CHECK(pwrite(next, "tail", 4, 8192) == 4);
+    CHECK(fsync(next) == 0);
+    memset(bytes, 0xa5, sizeof(bytes));
+    CHECK(pread(published, bytes, sizeof(bytes), 4096) == sizeof(bytes));
+    for (unsigned i = 0; i < sizeof(bytes); ++i) CHECK(bytes[i] == 0);
+    CHECK(pread(published, bytes, sizeof(bytes), 8192) == 4 && memcmp(bytes, "tail", 4) == 0);
+    CHECK(ftruncate(next, 9) == 0 && fsync(next) == 0);
+    CHECK(unlinkat(dir, "index", 0) == 0);
+    errno = 0;
+    CHECK(openat(dir, "index", O_RDONLY) == -1 && errno == ENOENT);
+    CHECK(pread(published, bytes, sizeof(bytes), 0) == 9 && memcmp(bytes, "new-index", 9) == 0);
+    CHECK(close(published) == 0 && close(next) == 0 && close(old) == 0);
+    CHECK(fsync(dir) == 0 && close(dir) == 0);
+    CHECK(rmdir(path) == 0);
+    return 0;
+}
+#ifdef ALUMINOS_HOST_REFERENCE
+int main(int argc, char **argv)
+{
+    if (argc != 2) return 2;
+    int result = filesystem_program(argv[1]);
+    if (result) fprintf(stderr, "filesystem workload failed at line %d, errno=%d\n", result, errno);
+    return result ? 1 : 0;
+}
+#else
+uint32_t aluminos_native_entry_v1(void)
+{
+    return (uint32_t)filesystem_program("/native/c-program");
+}
+#endif
