@@ -40,6 +40,12 @@ class GamePackage(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'digest mismatch'):self.package()
         self.assertFalse((self.root/'output').exists())
 
+    def test_runtime_preflight_rejects_game_as_donor(self):
+        manifest=self.package()
+        with self.assertRaisesRegex(ValueError,'current runtime donor'):
+            m.runtime_inputs(manifest,m.sha(manifest))
+        self.assertEqual(len(m.runtime_inputs(self.manifest,m.sha(self.manifest))),len(m.RUNTIME))
+
     def test_game_closure_rejects_missing_sdl_or_browser_resources(self):
         manifest=self.package();data=json.loads(manifest.read_text())
         for changed in [dict(data,resources={}),dict(data,inputs=data['inputs'][1:])]:

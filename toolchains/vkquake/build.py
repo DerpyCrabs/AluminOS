@@ -10,7 +10,7 @@ import sys
 import time
 import tempfile
 
-from prepare import prepare, apply_benchmark, apply_lifecycle
+from prepare import prepare, apply_patches
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -22,6 +22,13 @@ def sha(path):
 
 def main():
     here = Path(__file__).parent
+    runtime = os.environ.get('ALUMINOS_CURRENT_ENGINE')
+    if runtime:
+        from package import runtime_inputs
+        manifest, separator, digest = runtime.rpartition('@')
+        if not separator:
+            raise ValueError('current runtime requires manifest@sha256')
+        runtime_inputs(manifest, digest)
     pin = json.loads((here/'source.json').read_text())
     work = ROOT/'target/vkquake-port'
     work.mkdir(parents=True, exist_ok=True)
@@ -58,8 +65,9 @@ def main():
             destination = source/name
             if destination.read_bytes() != data:
                 destination.write_bytes(data)
-    benchmark_sha=apply_benchmark(archive,source,pin)
-    lifecycle_sha=apply_lifecycle(archive,source,pin)
+    patches=apply_patches(archive,source,pin)
+    benchmark_sha=patches['benchmark_patch_sha256']
+    lifecycle_sha=patches['lifecycle_patch_sha256']
     sdk = ROOT/'target/ladybird-upgrade/current-sdk'
     spec = importlib.util.spec_from_file_location('native_sdl_build', ROOT/'toolchains/sdl/build.py')
     native_sdl_build = importlib.util.module_from_spec(spec)
@@ -118,7 +126,6 @@ def main():
                    input=f'CREATE {pending}\nADDLIB {build / "libvkquake.a"}\nADDMOD {work / "entry.o"}\nSAVE\nEND\n')
     pending.replace(published)
     receipt['archive'] = dict(path=str(published), sha256=sha(published))
-    runtime = os.environ.get('ALUMINOS_CURRENT_ENGINE')
     if runtime:
         from package import package
         manifest, separator, digest = runtime.rpartition('@')

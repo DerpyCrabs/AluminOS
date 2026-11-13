@@ -5,7 +5,8 @@ import tarfile
 import tempfile
 import unittest
 
-from prepare import prepare
+from prepare import prepare, _apply_patches
+import subprocess
 
 
 class SourceTests(unittest.TestCase):
@@ -59,6 +60,42 @@ class SourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'already exists'):
             prepare(self.archive, self.output, pin)
         self.assertEqual((self.output/'keep').read_text(), 'keep')
+
+
+class SharedPatchTests(unittest.TestCase):
+    def test_overlapping_patches_reconstruct_once_and_preserve_unchanged_mtime(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root/'source'
+            (source/'Quake').mkdir(parents=True)
+            destination = source/'Quake/shared.c'
+            destination.write_text('stale local adaptation\n')
+            keep = source/'Quake/native.c'
+            keep.write_text('platform adaptation\n')
+            archive = root/'source.tar'
+            with tarfile.open(archive, 'w') as tar:
+                entry = tarfile.TarInfo('vkQuake-abc/Quake/shared.c')
+                entry.size = 9
+                tar.addfile(entry, io.BytesIO(b'original\n'))
+            patches = []
+            for name, before, after in [('benchmark', 'original', 'timed'),
+                                        ('lifecycle', 'timed', 'timed and cleaned')]:
+                patch = root/(name+'.patch')
+                patch.write_text('--- a/Quake/shared.c\n+++ b/Quake/shared.c\n'
+                                 '@@ -1 +1 @@\n-'+before+'\n+'+after+'\n')
+                patches.append(patch)
+            hashes = _apply_patches(archive, source, {'revision': 'abc'}, patches)
+            self.assertEqual(destination.read_text(), 'timed and cleaned\n')
+            self.assertEqual(set(hashes), {'benchmark_patch_sha256', 'lifecycle_patch_sha256'})
+            before = destination.stat().st_mtime_ns
+            self.assertEqual(_apply_patches(archive, source, {'revision': 'abc'}, patches), hashes)
+            self.assertEqual(destination.stat().st_mtime_ns, before)
+            self.assertEqual(keep.read_text(), 'platform adaptation\n')
+            patches[1].write_text(patches[1].read_text().replace('-timed\n', '-missing\n'))
+            with self.assertRaises(subprocess.CalledProcessError):
+                _apply_patches(archive, source, {'revision': 'abc'}, patches)
+            self.assertEqual(destination.read_text(), 'timed and cleaned\n')
+            self.assertEqual(destination.stat().st_mtime_ns, before)
 
 
 if __name__ == '__main__':

@@ -69,9 +69,8 @@ def main():
                     tar.extractall(temporary, filter='data')
                 (Path(temporary)/roots.pop()).rename(source)
         sources[component] = source
-    from prepare import apply_benchmark, apply_lifecycle
-    result["lifecycle_patch_sha256"]=apply_lifecycle(work/"vkquake.tar.gz",sources["vkquake"],pins["vkquake"])
-    result["benchmark_patch_sha256"]=apply_benchmark(work/"vkquake.tar.gz",sources["vkquake"],pins["vkquake"])
+    from prepare import apply_patches
+    result.update(apply_patches(work/"vkquake.tar.gz", sources["vkquake"], pins["vkquake"]))
     venv = work/'python'
     requirements = 'Mako==1.3.10\nPyYAML==6.0.3\n'
     stamp = venv/'aluminos-requirements'

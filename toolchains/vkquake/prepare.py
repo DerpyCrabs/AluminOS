@@ -30,28 +30,40 @@ def prepare(archive, destination, pin):
                 source.rename(destination)
 
 
-def apply_benchmark(archive, source, pin):
-    """Both callers authenticate the archive before preparing this shared file."""
-    return apply_shared(archive, source, pin, "benchmark.patch", ("Quake/cl_demo.c", "Quake/gl_vidsdl.c"))
+def apply_patches(archive, source, pin):
+    """Reconstruct shared files once, in the same order for both platforms."""
+    return _apply_patches(archive, source, pin, tuple(
+        Path(__file__).with_name(name) for name in ('benchmark.patch', 'lifecycle.patch')))
 
 
-def apply_lifecycle(archive, source, pin):
-    return apply_shared(archive, source, pin, "lifecycle.patch", ("Quake/tasks.c", "Quake/tasks.h", "Quake/host.c"))
-
-
-def apply_shared(archive, source, pin, patch_name, files):
+def _apply_patches(archive, source, pin, patches):
     import subprocess
-    patch=Path(__file__).with_name(patch_name)
-    with tempfile.TemporaryDirectory(prefix='.benchmark-',dir=source.parent) as stage:
+    files = set()
+    for patch in patches:
+        for line in patch.read_text().splitlines():
+            if line.startswith('+++ b/'):
+                name = line[6:].split('\t')[0]
+                if not name.startswith('Quake/') or '..' in Path(name).parts:
+                    raise ValueError('invalid shared patch path')
+                files.add(name)
+    with tempfile.TemporaryDirectory(prefix='.shared-', dir=source.parent) as stage:
         with tarfile.open(archive) as tar:
-            for name in files:
-                target=Path(stage)/name;target.parent.mkdir(parents=True,exist_ok=True)
+            for name in sorted(files):
+                target = Path(stage)/name
+                target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(tar.extractfile('vkQuake-'+pin['revision']+'/'+name).read())
-        subprocess.run(['patch','--batch','--silent','-p1','--input='+str(patch)],cwd=stage,check=True)
-        for name in files:
-            target=Path(stage)/name;destination=source/name
-            if target.read_bytes()!=destination.read_bytes():destination.write_bytes(target.read_bytes())
-    return hashlib.sha256(patch.read_bytes()).hexdigest()
+        for patch in patches:
+            subprocess.run(['patch', '--batch', '--silent', '-p1', '--input='+str(patch.resolve())],
+                           cwd=stage, check=True)
+        # Publish only after every patch applies. Unchanged files keep their
+        # timestamps so incremental builds do not rebuild the entire renderer.
+        for name in sorted(files):
+            data = (Path(stage)/name).read_bytes()
+            destination = source/name
+            if destination.read_bytes() != data:
+                destination.write_bytes(data)
+    return {patch.stem+'_patch_sha256': hashlib.sha256(patch.read_bytes()).hexdigest()
+            for patch in patches}
 
 
 if __name__ == '__main__':

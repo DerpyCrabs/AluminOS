@@ -16,8 +16,8 @@ sha = freeze_module.sha
 RUNTIME = ('libc++.a', 'libc++abi.a', 'libc.a', 'allocator-bridge.o')
 
 
-def package(manifest, expected, game, sdl, output, provenance):
-    manifest, game, sdl, output = map(Path, (manifest, game, sdl, output))
+def runtime_inputs(manifest, expected):
+    manifest = Path(manifest)
     if not manifest.is_absolute() or sha(manifest) != expected:
         raise ValueError('current runtime manifest digest mismatch')
     donor = json.loads(manifest.read_text())
@@ -33,6 +33,12 @@ def package(manifest, expected, game, sdl, output, provenance):
         if not source.is_absolute() or not source.is_file() or sha(source) != record['sha256']:
             raise ValueError('runtime input digest mismatch: '+name)
         records.append(record)
+    return records
+
+
+def package(manifest, expected, game, sdl, output, provenance):
+    manifest, game, sdl, output = map(Path, (manifest, game, sdl, output))
+    records = runtime_inputs(manifest, expected)
     for path, name in ((game, 'libAluminOSVkQuake.a'), (sdl, 'libSDL3.a')):
         if not path.is_absolute() or not path.is_file():
             raise ValueError('missing built game/SDL archive: '+str(path))

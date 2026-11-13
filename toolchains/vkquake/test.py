@@ -8,7 +8,7 @@ import unittest
 
 from nvk_compression import configuration,authenticated_configuration,launch_environment,marker,require_compression
 from linux_vm import timedemo
-from timing import parse, parse_gpu, present_mode, gpu_timing_enabled, require_gpu
+from timing import parse, parse_gpu, present_mode, gpu_timing_enabled, require_gpu, parse_cpu_queue
 from screenshot import validate_png
 from input_check import poses, validate, exercise
 from unittest.mock import patch
@@ -78,6 +78,22 @@ class GameContract(unittest.TestCase):
         self_test=self;qmp=QMP()
         with tempfile.TemporaryDirectory() as root,patch('input_check.time.sleep'):
             self.assertTrue(exercise(qmp,lambda:qmp.serial,Path(root))['verified'])
+
+    def test_cpu_queue_report_coverage_and_api_boundaries(self):
+        report='timedemo-cpu-queue samples=2 overflow=0 scope=rendered-submissions mutex=excluded\n'
+        report+='timedemo-cpu-queue-frame 0 1 1 0.500000000 1.250000000\n'
+        report+='timedemo-cpu-queue-frame 1 1 0 0.750000000 0.000000000\ntimedemo-cpu-queue-end\n'
+        self.assertIsNone(parse_cpu_queue('older capture',2))
+        parsed=parse_cpu_queue(report,2)
+        self.assertEqual(parsed['submit_ms'],[.5,.75])
+        self.assertEqual(parsed['present_ms'],[1.25,0])
+        self.assertEqual(parsed['present_called'],[True,False])
+        for bad in (report+report,report.replace('samples=2','samples=3'),
+                    report.replace('overflow=0','overflow=1'),report.replace('frame 0 1','frame 0 0'),
+                    report.replace('frame 1 1 0','frame 1 1 1',1).replace('0.000000000','nan'),
+                    report.replace('1.250000000','-1.0'),report.replace('0.000000000','1.0'),
+                    report.replace('frame 1','frame 0'),report.replace('timedemo-cpu-queue-end','')):
+            with self.assertRaises(ValueError):parse_cpu_queue(bad,2)
 
     def test_gpu_timing_selector_and_required_report(self):
         self.assertFalse(gpu_timing_enabled('0'))

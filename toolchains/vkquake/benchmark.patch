@@ -63,7 +63,7 @@
  	cls.td_lastframe = -1; // get a new message this frame
 --- a/Quake/gl_vidsdl.c
 +++ b/Quake/gl_vidsdl.c
-@@ -145,6 +145,38 @@
+@@ -145,6 +145,41 @@
  static VkQueryPool		timestamp_query_pool;
  static qboolean			timestamps_written[DOUBLE_BUFFERED];
  static qboolean			frame_timing_enabled;
@@ -73,7 +73,10 @@
 +static qboolean td_gpu_enabled, td_gpu_active, td_gpu_overflow;
 +static uint32_t td_timestamp_bits, td_gpu_count;
 +static unsigned td_gpu_failures;
-+static struct { double gpu_ms, fence_ms; qboolean ready; } td_gpu_samples[65536];
++static struct {
++	double gpu_ms, fence_ms, submit_ms, present_ms;
++	qboolean ready, cpu_ready, present_called;
++} td_gpu_samples[65536];
 +static uint32_t td_gpu_slot[DOUBLE_BUFFERED];
 +#define TD_GPU_NO_SAMPLE UINT32_MAX
 +
@@ -102,7 +105,7 @@
  static VkSemaphore		image_aquired_semaphores[DOUBLE_BUFFERED];
  static VkSemaphore		draw_complete_semaphores[MAX_SWAP_CHAIN_IMAGES];
  static VkImage			swapchain_images[MAX_SWAP_CHAIN_IMAGES];
-@@ -1277,6 +1309,7 @@
+@@ -1277,6 +1312,7 @@
  		{
  			found_graphics_queue = true;
  			vulkan_globals.gfx_queue_family_index = i;
@@ -110,7 +113,7 @@
  			break;
  		}
  	}
-@@ -2983,9 +3016,10 @@
+@@ -2983,9 +3019,10 @@
  void GL_BeginRenderingTask (void *unused)
  {
  	VkResult err;
@@ -122,7 +125,7 @@
  
  	// Wait for this slot's previous GPU submission to finish before reusing
  	// its command buffers and frame allocations.
-@@ -2996,15 +3030,18 @@
+@@ -2996,15 +3033,18 @@
  		if (err != VK_SUCCESS)
  			Sys_Error ("vkWaitForFences failed with code %i", (int)err);
  		if (frame_timing_enabled)
@@ -144,7 +147,7 @@
  		(vulkan_globals.device_properties.limits.timestampPeriod > 0.0f))
  	{
  		ZEROED_STRUCT (VkQueryPoolCreateInfo, query_pool_create_info);
-@@ -3016,9 +3053,12 @@
+@@ -3016,9 +3056,12 @@
  			Sys_Error ("vkCreateQueryPool failed with code %i", (int)err);
  	}
  
@@ -158,7 +161,7 @@
  	{
  		uint64_t timestamps[2];
  		if (vkGetQueryPoolResults (
-@@ -3026,7 +3066,19 @@
+@@ -3026,7 +3069,20 @@
  				VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
  			rs_gputime_us = (uint32_t)((double)(timestamps[1] - timestamps[0]) * (double)vulkan_globals.device_properties.limits.timestampPeriod / 1000.0);
  	}
@@ -170,6 +173,7 @@
 +		{
 +			td_gpu_slot[current_cb_index] = td_gpu_count;
 +			td_gpu_samples[td_gpu_count].fence_ms = td_fence_ms;
++			td_gpu_samples[td_gpu_count].cpu_ready = false;
 +			td_gpu_samples[td_gpu_count++].ready = false;
 +		}
 +		else
@@ -178,7 +182,7 @@
  
  	R_CollectDynamicBufferGarbage ();
  	R_CollectMeshBufferGarbage ();
-@@ -3132,6 +3184,52 @@
+@@ -3132,6 +3188,59 @@
  		Task_Join (prev_end_rendering_task, TASK_TIMEOUT_INFINITE);
  		prev_end_rendering_task = INVALID_TASK_HANDLE;
  	}
@@ -228,10 +232,68 @@
 +		Con_Printf ("timedemo-gpu-frame %u %d %.9f %.9f\n", i, td_gpu_samples[i].ready,
 +			td_gpu_samples[i].gpu_ms, td_gpu_samples[i].fence_ms);
 +	Con_Printf ("timedemo-gpu-end\n");
++	/* Separate block preserves the existing strict GPU report protocol. Rows
++	 * share GPU submission ordinals, including warmup, not timedemo-frame IDs. */
++	Con_Printf ("timedemo-cpu-queue samples=%u overflow=%d scope=rendered-submissions mutex=excluded\n", td_gpu_count, td_gpu_overflow);
++	for (unsigned i = 0; i < td_gpu_count; ++i)
++		Con_Printf ("timedemo-cpu-queue-frame %u %d %d %.9f %.9f\n", i, td_gpu_samples[i].cpu_ready,
++			td_gpu_samples[i].present_called, td_gpu_samples[i].submit_ms, td_gpu_samples[i].present_ms);
++	Con_Printf ("timedemo-cpu-queue-end\n");
  }
  
  /*
-@@ -3961,6 +4059,10 @@
+@@ -3443,6 +3552,11 @@
+ 
+ 	VkResult err;
+ 	int		 cb_index = current_cb_index;
++	/* Same ordinal as the GPU sample; durations cover API calls only, excluding
++	 * queue-mutex acquisition. No printing or additional synchronization here. */
++	uint32_t td_sample = td_gpu_active ? td_gpu_slot[cb_index] : TD_GPU_NO_SAMPLE;
++	double td_submit_ms = 0.0, td_present_ms = 0.0;
++	qboolean td_present_called = false;
+ 
+ 	VkRect2D render_area;
+ 	render_area.offset.x = 0;
+@@ -3531,7 +3645,10 @@
+ 		submit_info.pWaitDstStageMask = &wait_dst_stage_mask;
+ 
+ 		SDL_LockMutex (vulkan_globals.queue_mutex);
++		double td_start = td_sample != TD_GPU_NO_SAMPLE ? Sys_DoubleTime () : 0.0;
+ 		err = vkQueueSubmit (vulkan_globals.queue, 1, &submit_info, command_buffer_fences[cb_index]);
++		if (td_sample != TD_GPU_NO_SAMPLE)
++			td_submit_ms = (Sys_DoubleTime () - td_start) * 1000.0;
+ 		SDL_UnlockMutex (vulkan_globals.queue_mutex);
+ 		if (err != VK_SUCCESS)
+ 			Sys_Error ("vkQueueSubmit failed with code %i", (int)err);
+@@ -3565,7 +3682,13 @@
+ 		}
+ #endif
+ 		SDL_LockMutex (vulkan_globals.queue_mutex);
++		double td_start = td_sample != TD_GPU_NO_SAMPLE ? Sys_DoubleTime () : 0.0;
+ 		err = fpQueuePresentKHR (vulkan_globals.queue, &present_info);
++		if (td_sample != TD_GPU_NO_SAMPLE)
++		{
++			td_present_ms = (Sys_DoubleTime () - td_start) * 1000.0;
++			td_present_called = true;
++		}
+ 		SDL_UnlockMutex (vulkan_globals.queue_mutex);
+ #if defined(VK_KHR_present_wait2)
+ 		if (swapchain_present_wait)
+@@ -3589,6 +3712,13 @@
+ 			num_images_acquired -= 1;
+ 	}
+ 
++	if (td_sample != TD_GPU_NO_SAMPLE)
++	{
++		td_gpu_samples[td_sample].submit_ms = td_submit_ms;
++		td_gpu_samples[td_sample].present_ms = td_present_ms;
++		td_gpu_samples[td_sample].present_called = td_present_called;
++		td_gpu_samples[td_sample].cpu_ready = true;
++	}
+ 	frame_submitted[cb_index] = true;
+ 	current_cb_index = (current_cb_index + 1) % DOUBLE_BUFFERED;
+ }
+@@ -3961,6 +4091,10 @@
  							   "vid_desktopfullscreen", "vid_fsaamode", "vid_fsaa",	  "vid_borderless"};
  #define num_readvars countof (read_vars)
  

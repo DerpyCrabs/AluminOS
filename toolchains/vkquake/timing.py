@@ -67,8 +67,11 @@ def parse_gpu(serial):
         if not all(math.isfinite(v) and v>=0 for v in (elapsed,wait)):
             raise ValueError('invalid GPU timing duration')
         gpu.append(elapsed);fence.append(wait)
-    return dict(samples=count,scope='rendered-submissions',valid_bits=bits,period_ns=period,
+    report=dict(samples=count,scope='rendered-submissions',valid_bits=bits,period_ns=period,
                 gpu_elapsed_ms=gpu,cpu_fence_wait_ms=fence)
+    queue=parse_cpu_queue(serial, count)
+    if queue is not None:report['cpu_queue']=queue
+    return report
 
 
 def gpu_timing_enabled(value):
@@ -80,3 +83,26 @@ def require_gpu(serial, required):
     report=parse_gpu(serial)
     if required and report is None:raise ValueError('missing requested GPU timing report')
     return report
+
+
+def parse_cpu_queue(serial, expected):
+    """Optional extension for older saved captures; API wall time excludes mutex acquisition."""
+    lines=serial.splitlines()
+    headers=[line for line in lines if line.startswith('timedemo-cpu-queue samples=')]
+    if not headers:return None
+    match=re.fullmatch(r'timedemo-cpu-queue samples=(\d+) overflow=0 scope=rendered-submissions mutex=excluded',headers[0])
+    if len(headers)!=1 or not match or int(match[1])!=expected or lines.count('timedemo-cpu-queue-end')!=1:
+        raise ValueError('incomplete CPU queue timing report')
+    start=lines.index(headers[0]);end=lines.index('timedemo-cpu-queue-end')
+    rows=[line for line in lines if line.startswith('timedemo-cpu-queue-frame ')]
+    if end-start-1!=expected or len(rows)!=expected or lines[start+1:end]!=rows:
+        raise ValueError('CPU queue timing coverage mismatch')
+    submit=[];present=[];called=[]
+    for ordinal,line in enumerate(rows):
+        row=re.fullmatch(r'timedemo-cpu-queue-frame (\d+) 1 ([01]) ([0-9.]+) ([0-9.]+)',line)
+        if not row or int(row[1])!=ordinal:raise ValueError('invalid CPU queue timing sample')
+        a,b=map(float,row.groups()[2:])
+        if not all(math.isfinite(v) and v>=0 for v in (a,b)) or (row[2]=='0' and b!=0):
+            raise ValueError('invalid CPU queue timing duration')
+        submit.append(a);present.append(b);called.append(row[2]=='1')
+    return dict(submit_ms=submit,present_ms=present,present_called=called,mutex='excluded')

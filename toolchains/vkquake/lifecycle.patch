@@ -1,24 +1,594 @@
+--- a/Quake/gl_heap.c
++++ b/Quake/gl_heap.c
+@@ -624,4 +624,6 @@
+ void GL_HeapDestroy (glheap_t *heap, atomic_uint32_t *num_allocations)
+ {
++	if (!heap)
++		return;
+ 	for (uint32_t mask_page_offset = 0; mask_page_offset < heap->num_segments; ++mask_page_offset)
+ 	{
+@@ -636,6 +638,8 @@
+ 			Mem_Free (segment->free_blocks_skip_bitfields[mask_page_index]);
+ 		}
++		Mem_Free (segment);
+ 	}
+ 	Mem_Free (heap->segments);
++	Mem_Free (heap);
+ }
+ 
+@@ -724,4 +728,6 @@
+ void GL_HeapFree (glheap_t *heap, glheapallocation_t *allocation, atomic_uint32_t *num_allocations)
+ {
++	if (!allocation)
++		return;
+ 	TRACE_LOG ("Freeing %" PRIu64 " bytes from segment %p offset %" PRIu64 "\n", allocation->size, allocation->segment, allocation->offset);
+ 
+--- a/Quake/gl_mesh.c
++++ b/Quake/gl_mesh.c
+@@ -301,6 +301,7 @@
+ 	for (aliashdr_t *hdr = mainhdr; hdr != NULL; hdr = hdr->nextsurface)
+ 	{
+-		if (!hdr || (hdr->vertex_buffer == VK_NULL_HANDLE))
+-			return;
++		if (hdr->vertex_buffer == VK_NULL_HANDLE && hdr->index_buffer == VK_NULL_HANDLE &&
++			hdr->skeleton_index_buffer == VK_NULL_HANDLE && hdr->joints_buffer == VK_NULL_HANDLE)
++			continue;
+ 
+ 		if (in_update_screen)
+@@ -842,4 +843,6 @@
+ 	if (e->blas_data->blas != VK_NULL_HANDLE)
+ 		AddBLASGarbage (e->blas_data->blas, e->blas_data->buffer, e->blas_data->allocation);
++	else if (e->blas_data->buffer || e->blas_data->allocation)
++		AddBufferGarbage (e->blas_data->buffer, VK_NULL_HANDLE, e->blas_data->allocation, VK_NULL_HANDLE, NULL);
+ 
+ 	Mem_Free (e->blas_data);
+@@ -1117,2 +1120,22 @@
+ 	R_EndDebugUtilsLabel (cbx);
+ }
++
++/* Final teardown: workers joined and device idle. Keep the heap alive until
++ * both the owning registry and all deferred entity/model allocations retire. */
++void GLMesh_Shutdown (void)
++{
++	if (!mesh_mutex)
++		return;
++	qboolean was_updating = in_update_screen;
++	in_update_screen = true;
++	R_FreeAllEntityBLASes ();
++	R_FreeEntityBLAS (&cl.viewent);
++	Mod_DeleteAllMeshBuffers ();
++	R_CollectMeshBufferGarbage ();
++	R_CollectMeshBufferGarbage ();
++	in_update_screen = was_updating;
++	GL_HeapDestroy (mesh_buffer_heap, &num_vulkan_mesh_allocations);
++	mesh_buffer_heap = NULL;
++	SDL_DestroyMutex (mesh_mutex);
++	mesh_mutex = NULL;
++}
+--- a/Quake/gl_model.c
++++ b/Quake/gl_model.c
+@@ -6232,2 +6232,15 @@
+ 	Con_Printf ("%i models\n", mod_numknown); // johnfitz -- print the total too
+ }
++
++/* Final GPU retirement walks the owning registry, as enhanced-model reload does. */
++void Mod_DeleteAllMeshBuffers (void)
++{
++	for (int i = 0; i < mod_numknown; ++i)
++	{
++		qmodel_t *mod = &mod_known[i];
++		if (mod->type != mod_alias)
++			continue;
++		for (int j = 0; j < PV_SIZE; ++j)
++			GLMesh_DeleteMeshBuffers ((aliashdr_t *)mod->extradata[j]);
++	}
++}
+--- a/Quake/gl_model.h
++++ b/Quake/gl_model.h
+@@ -747,3 +747,5 @@
+ qboolean Mod_LoadMapDescription (char *desc, size_t maxchars, const char *map);
+ 
++void Mod_DeleteAllMeshBuffers (void);
++
+ #endif // __MODEL__
+--- a/Quake/gl_rmisc.c
++++ b/Quake/gl_rmisc.c
+@@ -590,9 +590,10 @@
+ 	int i;
+ 
++	for (i = 0; i < NUM_STAGING_BUFFERS; ++i)
++	{
++		vkDestroyBuffer (vulkan_globals.device, staging_buffers[i].buffer, NULL);
++		staging_buffers[i].buffer = VK_NULL_HANDLE;
++	}
+ 	R_FreeVulkanMemory (&staging_memory, &num_vulkan_misc_allocations);
+-	for (i = 0; i < NUM_STAGING_BUFFERS; ++i)
+-	{
+-		vkDestroyBuffer (vulkan_globals.device, staging_buffers[i].buffer, NULL);
+-	}
+ }
+ 
+@@ -704,4 +705,6 @@
+ void R_SubmitStagingBuffers (void)
+ {
++	if (!staging_mutex)
++		return;
+ 	SDL_LockMutex (staging_mutex);
+ 
+@@ -1137,5 +1140,5 @@
+ void R_AddDynamicBufferGarbage (vulkan_memory_t memory, dynbuffer_t *buffers, int num_buffers, VkDescriptorSet *descriptor_sets)
+ {
+-	SDL_LockMutex (garbage_mutex);
++	if (garbage_mutex) SDL_LockMutex (garbage_mutex);
+ 
+ 	{
+@@ -1177,5 +1180,5 @@
+ 	}
+ 
+-	SDL_UnlockMutex (garbage_mutex);
++	if (garbage_mutex) SDL_UnlockMutex (garbage_mutex);
+ }
+ 
+@@ -4766,5 +4769,9 @@
+ void R_FreeDescriptorSet (VkDescriptorSet desc_set, vulkan_desc_set_layout_t *layout)
+ {
+-	vkFreeDescriptorSets (vulkan_globals.device, vulkan_globals.descriptor_pool, 1, &desc_set);
++	if (!desc_set)
++		return;
++	VkResult err = vkFreeDescriptorSets (vulkan_globals.device, vulkan_globals.descriptor_pool, 1, &desc_set);
++	if (err != VK_SUCCESS)
++		Sys_Error ("vkFreeDescriptorSets failed with code %i", (int)err);
+ 
+ 	Atomic_SubUInt32 (&num_vulkan_combined_image_samplers, layout->num_combined_image_samplers);
+@@ -5318,2 +5325,151 @@
+ 	Con_Printf ("Host %" SDL_PRIu64 " MiB total\n", Atomic_LoadUInt64 (&total_host_vulkan_allocation_size) / 1024 / 1024);
+ }
++
++/* Final teardown only: joined workers, successful device idle, and all external
++ * descriptor users/render resources already retired. Does not destroy pipelines. */
++void R_ShutdownRendererResources (void)
++{
++	/* Pipeline construction can fail before its normal module cleanup. */
++	R_DestroyShaderModules ();
++	R_AddDynamicBufferGarbage (dyn_vertex_buffer_memory, dyn_vertex_buffers, NUM_DYNAMIC_BUFFERS, NULL);
++	memset (&dyn_vertex_buffer_memory, 0, sizeof (dyn_vertex_buffer_memory));
++	memset (dyn_vertex_buffers, 0, sizeof (dyn_vertex_buffers));
++	R_AddDynamicBufferGarbage (dyn_index_buffer_memory, dyn_index_buffers, NUM_DYNAMIC_BUFFERS, NULL);
++	memset (&dyn_index_buffer_memory, 0, sizeof (dyn_index_buffer_memory));
++	memset (dyn_index_buffers, 0, sizeof (dyn_index_buffers));
++	R_AddDynamicBufferGarbage (dyn_uniform_buffer_memory, dyn_uniform_buffers, NUM_DYNAMIC_BUFFERS, ubo_descriptor_sets);
++	memset (&dyn_uniform_buffer_memory, 0, sizeof (dyn_uniform_buffer_memory));
++	memset (dyn_uniform_buffers, 0, sizeof (dyn_uniform_buffers));
++	R_AddDynamicBufferGarbage (dyn_storage_buffer_memory, dyn_storage_buffers, NUM_DYNAMIC_BUFFERS, NULL);
++	memset (&dyn_storage_buffer_memory, 0, sizeof (dyn_storage_buffer_memory));
++	memset (dyn_storage_buffers, 0, sizeof (dyn_storage_buffers));
++	memset (ubo_descriptor_sets, 0, sizeof (ubo_descriptor_sets));
++	for (int i = 0; i < GARBAGE_FRAME_COUNT; ++i)
++		R_CollectDynamicBufferGarbage ();
++	R_DestroyStagingBuffers ();
++	for (int i = 0; i < NUM_STAGING_BUFFERS; ++i)
++		vkDestroyFence (vulkan_globals.device, staging_buffers[i].fence, NULL);
++	memset (staging_buffers, 0, sizeof (staging_buffers));
++	vkDestroyCommandPool (vulkan_globals.device, staging_command_pool, NULL);
++	staging_command_pool = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.basic_pipeline_layout.handle, NULL);
++	vulkan_globals.basic_pipeline_layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.fte_particle_pipeline_layout.handle, NULL);
++	vulkan_globals.fte_particle_pipeline_layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.gui_pipeline_layout.handle, NULL);
++	vulkan_globals.gui_pipeline_layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.world_pipeline_layout.handle, NULL);
++	vulkan_globals.world_pipeline_layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.alias_pipelines[MAIN_RENDER_PASS_STANDARD][0].layout.handle, NULL);
++	vulkan_globals.alias_pipelines[MAIN_RENDER_PASS_STANDARD][0].layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.md5_pipelines[MAIN_RENDER_PASS_STANDARD][0].layout.handle, NULL);
++	vulkan_globals.md5_pipelines[MAIN_RENDER_PASS_STANDARD][0].layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.sky_pipeline_layout[0].handle, NULL);
++	vulkan_globals.sky_pipeline_layout[0].handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.sky_pipeline_layout[1].handle, NULL);
++	vulkan_globals.sky_pipeline_layout[1].handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.postprocess_pipeline.layout.handle, NULL);
++	vulkan_globals.postprocess_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, ssao_layout.handle, NULL);
++	ssao_layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, ssao_compute_layout.handle, NULL);
++	ssao_compute_layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, ssao_evaluate_pipelines[0].layout.handle, NULL);
++	ssao_evaluate_pipelines[0].layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, ssao_mip_pipeline.layout.handle, NULL);
++	ssao_mip_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.wboit_resolve_pipeline.layout.handle, NULL);
++	vulkan_globals.wboit_resolve_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.mboit_resolve_pipeline.layout.handle, NULL);
++	vulkan_globals.mboit_resolve_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.screen_effects_pipeline.layout.handle, NULL);
++	vulkan_globals.screen_effects_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.cs_tex_warp_pipeline.layout.handle, NULL);
++	vulkan_globals.cs_tex_warp_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.showtris_pipeline[MAIN_RENDER_PASS_STANDARD].layout.handle, NULL);
++	vulkan_globals.showtris_pipeline[MAIN_RENDER_PASS_STANDARD].layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.update_lightmap_pipeline.layout.handle, NULL);
++	vulkan_globals.update_lightmap_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.update_lightmap_rt_pipeline.layout.handle, NULL);
++	vulkan_globals.update_lightmap_rt_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.indirect_draw_pipeline.layout.handle, NULL);
++	vulkan_globals.indirect_draw_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.indirect_clear_pipeline.layout.handle, NULL);
++	vulkan_globals.indirect_clear_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.mesh_interpolate_pipeline.layout.handle, NULL);
++	vulkan_globals.mesh_interpolate_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.skinning_pipeline.layout.handle, NULL);
++	vulkan_globals.skinning_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.skinning_8_pipeline.layout.handle, NULL);
++	vulkan_globals.skinning_8_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyPipelineLayout (vulkan_globals.device, vulkan_globals.ray_debug_pipeline.layout.handle, NULL);
++	vulkan_globals.ray_debug_pipeline.layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.single_texture_set_layout.handle, NULL);
++	vulkan_globals.single_texture_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.gui_sampler_set_layout.handle, NULL);
++	vulkan_globals.gui_sampler_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.ubo_set_layout.handle, NULL);
++	vulkan_globals.ubo_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.joints_buffer_set_layout.handle, NULL);
++	vulkan_globals.joints_buffer_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.input_attachment_set_layout.handle, NULL);
++	vulkan_globals.input_attachment_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.oit_input_attachment_set_layout.handle, NULL);
++	vulkan_globals.oit_input_attachment_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.mboit_input_attachment_set_layout.handle, NULL);
++	vulkan_globals.mboit_input_attachment_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.screen_effects_set_layout.handle, NULL);
++	vulkan_globals.screen_effects_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.single_texture_cs_write_set_layout.handle, NULL);
++	vulkan_globals.single_texture_cs_write_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.lightmap_compute_set_layout.handle, NULL);
++	vulkan_globals.lightmap_compute_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.indirect_compute_set_layout.handle, NULL);
++	vulkan_globals.indirect_compute_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.bmodel_instances_set_layout.handle, NULL);
++	vulkan_globals.bmodel_instances_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.ray_query_push_set_layout.handle, NULL);
++	vulkan_globals.ray_query_push_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, vulkan_globals.ray_debug_set_layout.handle, NULL);
++	vulkan_globals.ray_debug_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, ssao_lookup_set_layout.handle, NULL);
++	ssao_lookup_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroyDescriptorSetLayout (vulkan_globals.device, ssao_mip_set_layout.handle, NULL);
++	ssao_mip_set_layout.handle = VK_NULL_HANDLE;
++	vkDestroySampler (vulkan_globals.device, vulkan_globals.point_sampler, NULL);
++	vulkan_globals.point_sampler = VK_NULL_HANDLE;
++	vkDestroySampler (vulkan_globals.device, vulkan_globals.gui_point_sampler, NULL);
++	vulkan_globals.gui_point_sampler = VK_NULL_HANDLE;
++	vkDestroySampler (vulkan_globals.device, vulkan_globals.point_aniso_sampler, NULL);
++	vulkan_globals.point_aniso_sampler = VK_NULL_HANDLE;
++	vkDestroySampler (vulkan_globals.device, vulkan_globals.linear_sampler, NULL);
++	vulkan_globals.linear_sampler = VK_NULL_HANDLE;
++	vkDestroySampler (vulkan_globals.device, vulkan_globals.gui_linear_sampler, NULL);
++	vulkan_globals.gui_linear_sampler = VK_NULL_HANDLE;
++	vkDestroySampler (vulkan_globals.device, vulkan_globals.linear_aniso_sampler, NULL);
++	vulkan_globals.linear_aniso_sampler = VK_NULL_HANDLE;
++	vkDestroySampler (vulkan_globals.device, vulkan_globals.point_sampler_lod_bias, NULL);
++	vulkan_globals.point_sampler_lod_bias = VK_NULL_HANDLE;
++	vkDestroySampler (vulkan_globals.device, vulkan_globals.point_aniso_sampler_lod_bias, NULL);
++	vulkan_globals.point_aniso_sampler_lod_bias = VK_NULL_HANDLE;
++	vkDestroySampler (vulkan_globals.device, vulkan_globals.linear_sampler_lod_bias, NULL);
++	vulkan_globals.linear_sampler_lod_bias = VK_NULL_HANDLE;
++	vkDestroySampler (vulkan_globals.device, vulkan_globals.linear_aniso_sampler_lod_bias, NULL);
++	vulkan_globals.linear_aniso_sampler_lod_bias = VK_NULL_HANDLE;
++	vkDestroyDescriptorPool (vulkan_globals.device, vulkan_globals.descriptor_pool, NULL);
++	vulkan_globals.descriptor_pool = VK_NULL_HANDLE;
++	if (vertex_allocate_mutex) SDL_DestroyMutex (vertex_allocate_mutex);
++	vertex_allocate_mutex = NULL;
++	if (index_allocate_mutex) SDL_DestroyMutex (index_allocate_mutex);
++	index_allocate_mutex = NULL;
++	if (uniform_allocate_mutex) SDL_DestroyMutex (uniform_allocate_mutex);
++	uniform_allocate_mutex = NULL;
++	if (storage_allocate_mutex) SDL_DestroyMutex (storage_allocate_mutex);
++	storage_allocate_mutex = NULL;
++	if (garbage_mutex) SDL_DestroyMutex (garbage_mutex);
++	garbage_mutex = NULL;
++	if (staging_mutex) SDL_DestroyMutex (staging_mutex);
++	staging_mutex = NULL;
++	if (staging_cond) SDL_DestroyCondition (staging_cond);
++	staging_cond = NULL;
++}
+--- a/Quake/gl_texmgr.c
++++ b/Quake/gl_texmgr.c
+@@ -58,5 +58,5 @@
+ #define MAX_MIPS 16
+ static int			numgltextures;
+-static gltexture_t *active_gltextures, *free_gltextures;
++static gltexture_t *active_gltextures, *free_gltextures, *texture_storage;
+ gltexture_t		   *notexture, *nulltexture, *whitetexture, *greytexture, *greylightmap, *bluenoisetexture;
+ 
+@@ -789,5 +789,5 @@
+ 
+ 	// init texture list
+-	free_gltextures = (gltexture_t *)Mem_Alloc (MAX_GLTEXTURES * sizeof (gltexture_t));
++	texture_storage = free_gltextures = (gltexture_t *)Mem_Alloc (MAX_GLTEXTURES * sizeof (gltexture_t));
+ 	active_gltextures = NULL;
+ 	for (i = 0; i < MAX_GLTEXTURES - 1; i++)
+@@ -1756,5 +1756,5 @@
+ 		R_FreeDescriptorSet (garbage->descriptor_set, &vulkan_globals.single_texture_set_layout);
+ 		if (garbage->storage_descriptor_set)
+-			R_FreeDescriptorSet (garbage->descriptor_set, &vulkan_globals.single_texture_cs_write_set_layout);
++			R_FreeDescriptorSet (garbage->storage_descriptor_set, &vulkan_globals.single_texture_cs_write_set_layout);
+ 
+ 		GL_HeapFree (texmgr_heap, garbage->allocation, &num_vulkan_tex_allocations);
+@@ -1826,2 +1826,32 @@
+ 	return stats;
+ }
++
++/* Workers must be joined and the device idle. Descriptor pool must still exist.
++ * Queue active objects through the existing garbage path, then drain both bins. */
++void TexMgr_Shutdown (void)
++{
++	if (!texmgr_mutex)
++		return;
++	qboolean was_updating = in_update_screen;
++	in_update_screen = true;
++	if (texmgr_mutex)
++		while (active_gltextures)
++		{
++			/* Drain before enqueueing so a full existing bin cannot overflow. */
++			TexMgr_CollectGarbage ();
++			TexMgr_CollectGarbage ();
++			TexMgr_FreeTexture (active_gltextures);
++		}
++	TexMgr_CollectGarbage ();
++	TexMgr_CollectGarbage ();
++	in_update_screen = was_updating;
++	GL_HeapDestroy (texmgr_heap, &num_vulkan_tex_allocations);
++	texmgr_heap = NULL;
++	Mem_Free (texture_storage);
++	texture_storage = active_gltextures = free_gltextures = NULL;
++	notexture = nulltexture = whitetexture = greytexture = greylightmap = bluenoisetexture = NULL;
++	numgltextures = 0;
++	if (texmgr_mutex)
++		SDL_DestroyMutex (texmgr_mutex);
++	texmgr_mutex = NULL;
++}
+--- a/Quake/gl_texmgr.h
++++ b/Quake/gl_texmgr.h
+@@ -130,3 +130,6 @@
+ glheapstats_t				 TexMgr_GetHeapStats (void);
+ 
++void TexMgr_Shutdown (void);
++
+ #endif /* _GL_TEXMAN_H */
++
+--- a/Quake/gl_vidsdl.c
++++ b/Quake/gl_vidsdl.c
+@@ -76,4 +76,5 @@
+ 
+ static qboolean vid_initialized = false;
++static qboolean vid_shutting_down = false;
+ static qboolean has_focus = true;
+ static uint32_t num_images_acquired = 0;
+@@ -207,4 +208,5 @@
+ static VkDescriptorSet	wboit_resolve_descriptor_set;
+ static VkBuffer			palette_colors_buffer;
++static vulkan_memory_t palette_memory;
+ static VkBufferView		palette_buffer_view;
+ static VkBuffer			palette_octree_buffer;
+@@ -3003,5 +3005,6 @@
+ 	}
+ 
+-	fpDestroySwapchainKHR (vulkan_globals.device, vulkan_swapchain, NULL);
++	if (vulkan_swapchain)
++		fpDestroySwapchainKHR (vulkan_globals.device, vulkan_swapchain, NULL);
+ 	vulkan_swapchain = VK_NULL_HANDLE;
+ 
+@@ -3761,4 +3764,7 @@
+ void GL_WaitForDeviceIdle (void)
+ {
++	/* Final teardown has joined tasks and checked idle already. */
++	if (vid_shutting_down && vulkan_globals.device_idle)
++		return;
+ 	assert (!Tasks_IsWorker ());
+ 	GL_SynchronizeEndRenderingTask ();
+@@ -3844,13 +3850,75 @@
+ void VID_Shutdown (void)
+ {
+-	if (vid_initialized)
+-	{
+-		assert (draw_context != NULL);
++	/* lifecycle.patch has joined all renderer workers before this call. */
++	if (vid_shutting_down) return;
++	vid_shutting_down = true;
++	if (vulkan_globals.device)
++	{
++		R_SubmitStagingBuffers ();
++		VkResult idle = vkDeviceWaitIdle (vulkan_globals.device);
++		if (idle != VK_SUCCESS)
++			Sys_Error ("VID_Shutdown: vkDeviceWaitIdle failed: %i", (int)idle);
++		vulkan_globals.device_idle = true;
++		GL_DestroyRenderResources ();
++		GLMesh_Shutdown ();
++		R_ShutdownBrushResources ();
++		vkDestroyBufferView (vulkan_globals.device, palette_buffer_view, NULL);
++		vkDestroyBuffer (vulkan_globals.device, palette_colors_buffer, NULL);
++		vkDestroyBuffer (vulkan_globals.device, palette_octree_buffer, NULL);
++		R_FreeVulkanMemory (&palette_memory, &num_vulkan_misc_allocations);
++		vkDestroyQueryPool (vulkan_globals.device, timestamp_query_pool, NULL);
++		for (int i = 0; i < DOUBLE_BUFFERED; ++i)
++			vkDestroyFence (vulkan_globals.device, command_buffer_fences[i], NULL);
++		for (int i = 0; i < PCBX_NUM; ++i)
++			vkDestroyCommandPool (vulkan_globals.device, primary_command_pools[i], NULL);
++		for (int i = 0; i < SCBX_NUM; ++i)
++		{
++			if (secondary_command_pools[i])
++				for (int j = 0; j < SECONDARY_CB_MULTIPLICITY[i]; ++j)
++					vkDestroyCommandPool (vulkan_globals.device, secondary_command_pools[i][j], NULL);
++			Mem_Free (secondary_command_pools[i]);
++			secondary_command_pools[i] = NULL;
++			for (int j = 0; j < DOUBLE_BUFFERED; ++j)
++			{
++				Mem_Free (secondary_command_buffers[i][j]);
++				secondary_command_buffers[i][j] = NULL;
++			}
++			Mem_Free (vulkan_globals.secondary_cb_contexts[i]);
++			vulkan_globals.secondary_cb_contexts[i] = NULL;
++		}
++		vkDestroyCommandPool (vulkan_globals.device, transient_command_pool, NULL);
++		TexMgr_Shutdown ();
++		R_ShutdownRendererResources ();
++		vkDestroyDevice (vulkan_globals.device, NULL);
++		vulkan_globals.device = VK_NULL_HANDLE;
++	}
++	if (vulkan_surface) fpDestroySurfaceKHR (vulkan_instance, vulkan_surface, NULL);
++
++#ifdef _DEBUG
++	if (debug_utils_messenger)
++	{
++		PFN_vkDestroyDebugUtilsMessengerEXT destroy_debug = (PFN_vkDestroyDebugUtilsMessengerEXT)
++			vkGetInstanceProcAddr (vulkan_instance, "vkDestroyDebugUtilsMessengerEXT");
++		if (destroy_debug) destroy_debug (vulkan_instance, debug_utils_messenger, NULL);
++	}
++	debug_utils_messenger = VK_NULL_HANDLE;
++#endif
++	if (vulkan_instance) vkDestroyInstance (vulkan_instance, NULL);
++	vulkan_surface = VK_NULL_HANDLE;
++	vulkan_instance = VK_NULL_HANDLE;
++	if (vulkan_globals.queue_mutex) SDL_DestroyMutex (vulkan_globals.queue_mutex);
++	vulkan_globals.queue_mutex = NULL;
++
++	if (SDL_WasInit (SDL_INIT_VIDEO))
++	{
+ 		VID_DestroyCursors ();
+-		SDL_DestroyWindow (draw_context);
++		if (draw_context)
++			SDL_DestroyWindow (draw_context);
+ 		draw_context = NULL;
+ 		SDL_QuitSubSystem (SDL_INIT_VIDEO);
+ 		PL_VID_Shutdown ();
+ 	}
++	vid_initialized = false;
++	vid_shutting_down = false;
+ }
+ 
+@@ -3994,7 +4062,6 @@
+ 	};
+ 
+-	vulkan_memory_t memory;
+ 	R_CreateBuffers (
+-		countof (buffer_create_infos), buffer_create_infos, &memory, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &num_vulkan_misc_allocations, "Palette");
++		countof (buffer_create_infos), buffer_create_infos, &palette_memory, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &num_vulkan_misc_allocations, "Palette");
+ 
+ 	{
+--- a/Quake/glquake.h
++++ b/Quake/glquake.h
+@@ -933,3 +933,8 @@
+ void GL_SetObjectName (uint64_t object, VkObjectType object_type, const char *name);
+ 
++void R_ShutdownRendererResources (void);
++void GLMesh_Shutdown (void);
++void R_ShutdownBrushResources (void);
++
+ #endif /* GLQUAKE_H */
++
+--- a/Quake/host.c
++++ b/Quake/host.c
+@@ -1501,4 +1501,8 @@
+ 
+ 	Host_ShutdownSave ();
++	// No worker may retain renderer or sound state during teardown.
++	if (cls.state != ca_dedicated)
++		GL_SynchronizeEndRenderingTask ();
++	Tasks_Shutdown ();
+ 	Host_WriteConfiguration ();
+ 
+--- a/Quake/r_brush.c
++++ b/Quake/r_brush.c
+@@ -2430,4 +2430,5 @@
+ 	R_FreeBuffer (bmodel_vertex_buffer, &bmodel_memory, &num_vulkan_bmodel_allocations);
+ 	R_FreeBuffer (vertex_submodels_buffer, &vertex_submodels_buffer_memory, &num_vulkan_bmodel_allocations);
++	bmodel_vertex_buffer = vertex_submodels_buffer = VK_NULL_HANDLE;
+ }
+ 
+@@ -2439,8 +2440,7 @@
+ void GL_DeleteBModelAccelerationStructures (void)
+ {
+-	if (bmodel_tlas == VK_NULL_HANDLE)
+-		return;
+-
+ 	GL_WaitForDeviceIdle ();
++	for (int i = 0; i < TLAS_GARBAGE_FRAME_COUNT; ++i)
++		R_CollectTLASGarbage ();
+ 	TEMP_ALLOC (VkBuffer, buffers, 1 + MAX_MODELS);
+ 	int num_buffers = 0;
+@@ -2462,5 +2462,6 @@
+ 	R_FreeBuffers (num_buffers, buffers, &bmodel_as_device_memory, &num_vulkan_bmodel_allocations);
+ 
+-	vulkan_globals.vk_destroy_acceleration_structure (vulkan_globals.device, bmodel_tlas, NULL);
++	if (bmodel_tlas)
++		vulkan_globals.vk_destroy_acceleration_structure (vulkan_globals.device, bmodel_tlas, NULL);
+ 	vkDestroyBuffer (vulkan_globals.device, bmodel_tlas_buffer, NULL);
+ 	R_FreeVulkanMemory (&bmodel_tlas_device_memory, &num_vulkan_bmodel_allocations);
+@@ -3876,2 +3877,47 @@
+ 	Atomic_AddUInt32 (&rs_dynamiclightmaps, num_uploads);
+ }
++
++void R_ShutdownBrushResources (void)
++{
++	GL_DeleteBModelAccelerationStructures ();
++	GL_DeleteBModelVertexBuffer ();
++	R_FreeASScratchBuffer ();
++	for (int i = 0; i < lightmap_count; ++i)
++	{
++		R_FreeDescriptorSet (lightmaps[i].descriptor_set, &vulkan_globals.lightmap_compute_set_layout);
++		vkDestroyBuffer (vulkan_globals.device, lightmaps[i].workgroup_bounds_buffer, NULL);
++		Mem_Free (lightmaps[i].data);
++		for (int j = 0; j < MAXLIGHTMAPS * 3 / 4; ++j)
++			Mem_Free (lightmaps[i].lightstyle_data[j]);
++		Mem_Free (lightmaps[i].surface_indices);
++		Mem_Free (lightmaps[i].workgroup_bounds);
++	}
++	Mem_Free (lightmaps);
++	lightmaps = NULL;
++	lightmap_count = 0;
++	R_FreeBuffer (surface_data_buffer, &surface_data_buffer_memory, &num_vulkan_bmodel_allocations);
++	surface_data_buffer = VK_NULL_HANDLE;
++	R_FreeBuffer (surface_submodels_buffer, &surface_submodels_buffer_memory, &num_vulkan_bmodel_allocations);
++	surface_submodels_buffer = VK_NULL_HANDLE;
++	R_FreeBuffer (indirect_buffer, &indirect_buffer_memory, &num_vulkan_bmodel_allocations);
++	indirect_buffer = VK_NULL_HANDLE;
++	R_FreeBuffer (indirect_index_buffer, &indirect_index_buffer_memory, &num_vulkan_bmodel_allocations);
++	indirect_index_buffer = VK_NULL_HANDLE;
++	R_FreeBuffer (dyn_visibility_buffer, &dyn_visibility_buffer_memory, &num_vulkan_bmodel_allocations);
++	dyn_visibility_buffer = VK_NULL_HANDLE;
++	vkDestroyBuffer (vulkan_globals.device, lightstyles_scales_buffer, NULL);
++	vkDestroyBuffer (vulkan_globals.device, lights_buffer, NULL);
++	vkDestroyBuffer (vulkan_globals.device, submodel_transforms_buffer, NULL);
++	vkDestroyBuffer (vulkan_globals.device, bmodel_instances_buffer, NULL);
++	lightstyles_scales_buffer = lights_buffer = submodel_transforms_buffer = bmodel_instances_buffer = VK_NULL_HANDLE;
++	lightstyles_scales_buffer_mapped = submodel_transforms_buffer_mapped = NULL;
++	lights_buffer_mapped = NULL;
++	bmodel_instances_buffer_mapped = NULL;
++	dyn_visibility_view = NULL;
++	R_FreeVulkanMemory (&frame_upload_buffers_memory, &num_vulkan_bmodel_allocations);
++	Mem_Free (brush_deps_data);
++	brush_deps_data = NULL;
++	used_deps_data = 0;
++	/* Shared allocations: destroy every bound buffer before releasing memory. */
++	R_FreeVulkanMemory (&workgroup_bounds_buffer_memory, &num_vulkan_bmodel_allocations);
++}
 --- a/Quake/tasks.c
 +++ b/Quake/tasks.c
-@@ -120,6 +120,7 @@
- 
+@@ -121,4 +121,5 @@
  static int pinned_workers_core_ids[TASKS_MAX_WORKERS];
  static int num_pinned_workers = 0;
 +static SDL_Thread *worker_threads[TASKS_MAX_WORKERS];
  
  /*
- ====================
-@@ -315,6 +316,8 @@
- 	while (true)
+@@ -316,4 +317,6 @@
  	{
  		uint32_t task_index = TaskQueuePop (executable_task_queue);
 +		if (task_index == UINT32_MAX)
 +			break;
  		task_t	*task = &tasks[task_index];
  		ANNOTATE_HAPPENS_AFTER (task);
- 
-@@ -450,8 +453,49 @@
- 	indexed_task_counters = Mem_Alloc (sizeof (task_counter_t) * num_workers * MAX_PENDING_TASKS);
+@@ -451,6 +454,47 @@
  	for (int i = 0; i < num_workers; ++i)
  	{
 -		SDL_DetachThread (SDL_CreateThread (Task_Worker, va ("Task_Worker_%d", i), (void *)(intptr_t)i));
@@ -68,28 +638,12 @@
 +	Sys_Printf ("Task workers joined\n");
  }
  
- /*
 --- a/Quake/tasks.h
 +++ b/Quake/tasks.h
-@@ -36,6 +36,8 @@
- typedef void (*task_indexed_func_t) (int, void *);
+@@ -37,4 +37,6 @@
  
  void		  Tasks_Init (void);
 +// Stop producers before calling; drains dependency graphs and joins workers.
 +void          Tasks_Shutdown (void);
  int			  Tasks_NumWorkers (void);
  qboolean	  Tasks_IsWorker (void);
- // The current worker's index. Only valid on a worker thread.
---- a/Quake/host.c
-+++ b/Quake/host.c
-@@ -1500,6 +1500,10 @@
- 	scr_disabled_for_loading = true;
- 
- 	Host_ShutdownSave ();
-+	// No worker may retain renderer or sound state during teardown.
-+	if (cls.state != ca_dedicated)
-+		GL_SynchronizeEndRenderingTask ();
-+	Tasks_Shutdown ();
- 	Host_WriteConfiguration ();
- 
- 	NET_Shutdown ();
