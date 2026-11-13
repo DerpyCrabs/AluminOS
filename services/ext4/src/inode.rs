@@ -17,7 +17,7 @@ unsafe extern "C" {
 #[derive(Clone,Debug)]
 pub struct Inode { pub(crate) metadata:crate::Metadata, pub number:u32, pub mode:u16, pub size:u64, pub(crate) root:[u8;60], pub(crate) seed:u32, pub(crate) flags:u32, pub(crate) disk_block:u64, pub(crate) disk_offset:usize, pub(crate) raw:[u8;256] }
 impl Inode {pub fn metadata(&self)->crate::Metadata{self.metadata}}
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,PartialEq,Eq)]
 enum Phase { Super, Group, Bitmap, Inode, Terminal }
 pub struct ReadInode<D:BlockDevice> {
     device:D, capacity:u64, number:u32, phase:Phase,
@@ -49,9 +49,18 @@ impl<D:BlockDevice> ReadInode<D> {
     }
     pub fn poll(&mut self)->Result<Option<Inode>,Error> {
         if matches!(self.phase,Phase::Terminal) {return Err(Error::State);}
-        let result=self.advance();
-        if result.is_err() || matches!(result,Ok(Some(_))) {self.phase=Phase::Terminal;}
-        result
+        // Consume immediately ready metadata stages in this invocation. There
+        // are only four stages; a pending device completion returns at once.
+        // Cached reads must not require an outer scheduler turn per stage.
+        for _ in 0..4 {
+            let phase=self.phase;
+            let result=self.advance();
+            if result.is_err() || matches!(result,Ok(Some(_))) {
+                self.phase=Phase::Terminal;return result
+            }
+            if self.phase==phase {return result}
+        }
+        Ok(None)
     }
     fn advance(&mut self)->Result<Option<Inode>,Error> {
         let Some(done)=self.device.poll().map_err(Error::Io)? else {return Ok(None);};

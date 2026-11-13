@@ -27,7 +27,8 @@ impl<D:BlockDevice> InspectPath<D> {
             },
         }
     }
-    /// Each call polls at most one device completion. Changing path components
+    /// Each call advances one path stage; inode reads can consume up to four
+    /// immediately ready metadata completions. Changing path components
     /// may submit the next inode request but never waits for its completion.
     pub fn poll(&mut self)->Result<Option<FileEvent>,Error> {
         match core::mem::replace(&mut self.state,State::Terminal) {

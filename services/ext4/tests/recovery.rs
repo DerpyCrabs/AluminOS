@@ -4,6 +4,9 @@ use std::{cell::RefCell,rc::Rc,collections::BTreeMap,fs::File,io::{Read,Seek,See
 #[derive(Default,Clone)]
 struct State {volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
 enum Request {Read(u64,u32),Write(u64,Vec<u8>),Flush}
+// Ready inode stages may consume a completion and poll the next read. The
+// delayed device still forces return before a second pending poll; mutation
+// write/flush boundaries are unchanged for the power-cut snapshots below.
 struct Disk {file:File,state:Rc<RefCell<State>>,queue:Vec<Request>,delay:bool,reads:usize,readonly:bool,flush:bool}
 fn crc(mut c:u32,bytes:&[u8])->u32 {for &b in bytes {c^=u32::from(b);for _ in 0..8 {c=(c>>1)^if c&1!=0 {0x82f63b78}else{0};}}c}
 // Keep overlapping completed writes coherent: a later whole-block write
@@ -368,7 +371,7 @@ fn commit_ack_requires_all_barriers_then_checkpoint_updates_home_block() {
     let header=state.borrow().header.unwrap().0*8;
     for _ in 0..100 {
         let polls=state.borrow().polls;let result=commit.poll().unwrap();
-        assert!(state.borrow().polls<=polls+1);
+        assert!(state.borrow().polls<=polls+2);
         let s=state.borrow();assert_eq!(s.stable[&target],vec![b'R';4096],"no early home write");
         if s.volatile.keys().any(|&sector|sector>header&&sector<=header+24) {
             assert_ne!(s.stable[&2][96]&4,0);
@@ -528,7 +531,7 @@ fn positional_overwrite_preserves_neighbors_and_passes_linux_fsck() {
         input.fill(b'Z');let mut committed=None;
         for _ in 0..10000 {
             let polls=state.borrow().polls;
-            let done=overwrite.poll().unwrap();assert!(state.borrow().polls<=polls+1);
+            let done=overwrite.poll().unwrap();assert!(state.borrow().polls<=polls+2);
             if done.is_some(){committed=done;break;}
         }
         assert!(matches!(overwrite.poll(),Err(Error::State)));
@@ -821,7 +824,7 @@ fn append_crash_recovery_keeps_size_bitmap_counters_and_data_in_one_transaction(
     let mut append=open_file(disk).append(&[b'V';4096],123456789,0).unwrap();let base=state.borrow().writes;
     let mut cuts=Vec::new();let mut committed=None;
     for _ in 0..10000 {
-        let polls=state.borrow().polls;let done=append.poll().unwrap();assert!(state.borrow().polls<=polls+1);
+        let polls=state.borrow().polls;let done=append.poll().unwrap();assert!(state.borrow().polls<=polls+2);
         let ack=done.is_some();
         if state.borrow().writes>base {
             cuts.push((state.borrow().stable.clone(),ack));
@@ -1407,7 +1410,7 @@ fn truncate_crash_recovery_keeps_size_bitmap_counters_and_data_in_one_transactio
     let mut append=open_file(disk).truncate(8192+137,123456789,0).unwrap();let base=state.borrow().writes;
     let mut cuts=Vec::new();let mut committed=None;
     for _ in 0..10000 {
-        let polls=state.borrow().polls;let done=append.poll().unwrap();assert!(state.borrow().polls<=polls+1);
+        let polls=state.borrow().polls;let done=append.poll().unwrap();assert!(state.borrow().polls<=polls+2);
         let ack=done.is_some();
         if state.borrow().writes>base {
             cuts.push((state.borrow().stable.clone(),ack));
@@ -1449,7 +1452,7 @@ fn truncate_sparse_files_prunes_trees_and_preserves_content_for_linux() {
     for (name,size) in [("/extent-probe",0),("/extent-probe",1),("/extent-probe",4097),("/extent-probe",8192+137),("/root-full",4096),("/leaf-full",4096),("/index-full",8192+17)] {
         let (disk,state)=setup();let disk=clean_disk(disk);let before=state.borrow().stable.clone();
         let original=read_named(fresh_stable(before),name);let mut op=open_named(disk,name).truncate(size,123456789,321).unwrap();let mut done=None;
-        for _ in 0..100000 {let polls=state.borrow().polls;let out=op.poll().unwrap();assert!(state.borrow().polls<=polls+1);if out.is_some(){done=out;break}}
+        for _ in 0..100000 {let polls=state.borrow().polls;let out=op.poll().unwrap();assert!(state.borrow().polls<=polls+2);if out.is_some(){done=out;break}}
         let disk=checkpoint(done.expect("truncate timeout"));assert!(matches!(op.poll(),Err(Error::State)));
         assert_eq!(read_named(disk,name),original[..size as usize]);
         let path=save_image(&state.borrow(),&format!("truncate-{}-{size}",name.trim_start_matches('/')));
@@ -2758,7 +2761,7 @@ fn owner_orders_requests_and_reserves_results_until_consumed(){
     assert_eq!((state.borrow().polls,state.borrow().writes),before,"admission performed I/O");let mut ids=vec![a,b,c];
     for _ in 3..MAX_REQUESTS{ids.push(owner.submit(Request::Metadata(file)).ok().unwrap());}
     assert!(matches!(owner.submit(Request::Metadata(file)),Err((Error::Io(Io::Resources),_))));
-    let mut completed=0;for _ in 0..10000{let polls=state.borrow().polls;if owner.poll(){completed+=1;}assert!(state.borrow().polls<=polls+1);if completed==MAX_REQUESTS{break}}
+    let mut completed=0;for _ in 0..10000{let polls=state.borrow().polls;if owner.poll(){completed+=1;}assert!(state.borrow().polls<=polls+2);if completed==MAX_REQUESTS{break}}
     assert_eq!(completed,MAX_REQUESTS);assert_eq!(owner.outstanding(),MAX_REQUESTS);assert!(matches!(owner.submit(Request::Metadata(file)),Err((Error::Io(Io::Resources),_))));
     for (index,id) in ids.into_iter().enumerate(){let (actual,event)=owner.take().unwrap();assert_eq!(actual,id);match (index,event.unwrap()){(0,SessionEvent::Written{bytes:5,..})=>{},(1,SessionEvent::Read(bytes))=>assert_eq!(bytes,b"owner"),(2,SessionEvent::Synced(found))=>assert_eq!(found,file),(3..,SessionEvent::Metadata(stat))=>assert_eq!(stat.inode,12),_=>panic!("wrong request completion")}}
     assert_eq!(owner.reserved_payload(),0);assert!(owner.take().is_none());assert!(!owner.failed());let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
@@ -3893,7 +3896,7 @@ fn chmod_power_cuts_preserve_acknowledged_mode_and_file_bytes(){
         let old=session.metadata(target).unwrap();session.chmod(target,old.uid,0o751,123456790,123).unwrap();
         let mut cuts=Vec::new();let mut finished=false;
         for _ in 0..10000{
-            let polls=state.borrow().polls;let done=session.poll().unwrap();assert!(state.borrow().polls<=polls+1);
+            let polls=state.borrow().polls;let done=session.poll().unwrap();assert!(state.borrow().polls<=polls+2);
             let ack=matches!(done,Some(SessionEvent::ModeChanged(id)) if id==target);assert!(done.is_none()||ack);
             let s=state.borrow();cuts.push((s.stable.clone(),ack));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));
             if ack{finished=true;break}

@@ -1,8 +1,10 @@
 use aluminos_block::{BlockDevice,Completion,Error as IoError,Geometry};
 use aluminos_ext4::{ReadInode,Error};
 use std::{cell::RefCell,rc::Rc,fs::File,io::{Read,Seek,SeekFrom}};
+// Disk delays every submitted read once. A bounded inode poll may consume a
+// ready stage and poll its successor, but returns on that first pending result.
 #[derive(Default)]
-struct Trace { requests:Vec<(u64,u32)>, polls:usize,fail:bool }
+struct Trace { requests:Vec<(u64,u32)>, polls:usize,fail:bool,immediate:bool }
 struct Disk {file:File,trace:Rc<RefCell<Trace>>,pending:Option<(u64,u32)>,delay:bool,corrupt_request:usize}
 impl BlockDevice for Disk {
     fn geometry(&self)->Geometry {Geometry {sectors:self.file.metadata().unwrap().len()/512,read_only:true}}
@@ -10,7 +12,7 @@ impl BlockDevice for Disk {
     fn max_transfer_sectors(&self)->u32 {128}
     fn supports_flush(&self)->bool {true}
     fn try_read(&mut self,sector:u64,count:u32)->Result<(),IoError> {
-        assert!(self.pending.is_none());self.pending=Some((sector,count));self.delay=true;
+        assert!(self.pending.is_none());self.pending=Some((sector,count));self.delay=!self.trace.borrow().immediate;
         self.trace.borrow_mut().requests.push((sector,count));Ok(())
     }
     fn try_write(&mut self,_:u64,_:&[u8])->Result<(),IoError> {panic!("read-only admission wrote")}
@@ -70,11 +72,12 @@ fn real_allocated_inode_is_read_through_four_asynchronous_stages() {
     for (number,kind,size) in [(2,0x4000,4096),(12,0x8000,69632)] {
         let (disk,trace)=setup(0);let mut op=ReadInode::start(disk,number).unwrap();
         let mut result=None;
-        for _ in 0..8 {
+        for expected_polls in [1,2,2,2,1] {
             let before=trace.borrow().polls;
             result=op.poll().unwrap();
-            assert_eq!(trace.borrow().polls,before+1);
-            if result.is_some() {break;}
+            // At most one pending poll per call: ready work can advance, but
+            // no pending device completion is immediately polled again.
+            assert_eq!(trace.borrow().polls,before+expected_polls);
         }
         let inode=result.unwrap();assert_eq!(inode.number,number);assert_eq!(inode.mode&0xf000,kind);assert_eq!(inode.size,size);
         assert_eq!(trace.borrow().requests.len(),4);
@@ -145,7 +148,7 @@ fn sparse_file_bytes_flow_through_native_io_without_repeated_metadata_reads() {
             Some(FileEvent::Chunk{offset,bytes:chunk})=>{assert_eq!(offset,bytes.len() as u64);bytes.extend(chunk);},
             Some(FileEvent::End)=>{ended=true;break;},None=>{},
         }
-        assert!(trace.borrow().polls<=polls+1);
+        assert!(trace.borrow().polls<=polls+2);
     }
     assert!(ended);assert_eq!(bytes.len(),17*4096);
     for block in 0..17 {assert_eq!(&bytes[block*4096..(block+1)*4096],&vec![if block%2==0 {65+block as u8} else {0};4096]);}
@@ -214,7 +217,7 @@ fn directory_lookup_uses_verified_inode_and_blocks_and_is_terminal() {
         let mut result=None;
         for _ in 0..100 {
             let before=trace.borrow().polls;
-            let poll=op.poll();assert!(trace.borrow().polls<=before+1);
+            let poll=op.poll();assert!(trace.borrow().polls<=before+2);
             match poll {Ok(None)=>{},Ok(Some(n))=>{result=Some(Ok(n));break;},Err(e)=>{result=Some(Err(e));break;}}
         }
         assert_eq!(result,Some(wanted));assert_eq!(op.poll(),Err(Error::State));
@@ -245,7 +248,7 @@ fn directory_match_opens_on_same_device_without_repeating_volume_admission() {
     let mut content=Vec::new();let mut ended=false;
     for _ in 0..200 {
         let before=trace.borrow().polls;
-        let event=file.poll().unwrap();assert!(trace.borrow().polls<=before+1);
+        let event=file.poll().unwrap();assert!(trace.borrow().polls<=before+2);
         match event {
             Some(FileEvent::Chunk{offset,bytes})=>{assert_eq!(offset,content.len() as u64);content.extend(bytes);},
             Some(FileEvent::End)=>{ended=true;break;},None=>{},
@@ -272,7 +275,7 @@ fn canonical_paths_traverse_multiple_directory_blocks_without_readmitting_volume
         let mut bytes=Vec::new();let mut ended=false;
         for _ in 0..300 {
             let before=trace.borrow().polls;let event=op.poll().unwrap();
-            assert!(trace.borrow().polls<=before+1);
+            assert!(trace.borrow().polls<=before+2);
             match event {Some(FileEvent::Chunk{offset,bytes:chunk})=>{assert_eq!(offset,bytes.len() as u64);bytes.extend(chunk);},Some(FileEvent::End)=>{ended=true;break;},None=>{}}
         }
         assert!(ended);assert_eq!(bytes.len(),17*4096);
@@ -304,7 +307,7 @@ fn dirty_journal_capture_preserves_marker_and_batches_native_reads() {
     for _ in 0..10000 {
         let before=trace.borrow().polls;
         if let Some(image)=op.poll().unwrap(){captured=Some(image);break;}
-        assert!(trace.borrow().polls<=before+1);
+        assert!(trace.borrow().polls<=before+2);
     }
     let image=captured.expect("bounded capture completed");
     let expected=std::fs::read(std::env::var_os("ALUMINOS_EXT4_RECOVERY_JOURNAL").unwrap()).unwrap();
@@ -343,7 +346,7 @@ fn open_handle()->(aluminos_ext4::ReadHandle<Disk>,Rc<RefCell<Trace>>) {
             assert!(matches!(op.poll(),Err(Error::State)));
             return (handle,trace);
         }
-        assert!(trace.borrow().polls<=before+1);
+        assert!(trace.borrow().polls<=before+2);
     }
     panic!("open did not terminate")
 }
@@ -352,7 +355,7 @@ fn handle_read(handle:&mut aluminos_ext4::ReadHandle<Disk>,trace:&Rc<RefCell<Tra
     for _ in 0..1000 {
         let before=trace.borrow().polls;
         let result=handle.poll_read().unwrap();
-        assert!(trace.borrow().polls<=before+1);
+        assert!(trace.borrow().polls<=before+2);
         if let Some(bytes)=result {return bytes;}
     }
     panic!("read did not terminate")
@@ -400,7 +403,7 @@ fn open_handle_rejects_busy_requests_and_poisoned_io_without_losing_ownership() 
 
 fn session_poll(session:&mut aluminos_ext4::ReadSession<Disk>,trace:&Rc<RefCell<Trace>>)->aluminos_ext4::SessionEvent {
     for _ in 0..1000 {
-        let before=trace.borrow().polls;let event=session.poll().unwrap();assert!(trace.borrow().polls<=before+1);
+        let before=trace.borrow().polls;let event=session.poll().unwrap();assert!(trace.borrow().polls<=before+2);
         if let Some(event)=event{return event;}
     }
     panic!("session did not complete")
@@ -556,4 +559,29 @@ fn read_mount_never_publishes_dirty_or_corrupt_admission() {
         match mount.poll(){Ok(None)=>{},Err(_)=>{rejected=true;break;},Ok(Some(_))=>panic!("dirty mount published")}
     }
     assert!(rejected);
+}
+
+#[test]
+fn ready_inode_stages_finish_without_intermediate_scheduler_turns() {
+    let (disk,trace)=setup(0);trace.borrow_mut().immediate=true;
+    let mut op=ReadInode::start(disk,12).unwrap();
+    let inode=op.poll().unwrap().expect("four ready stages complete in one call");
+    assert_eq!((inode.number,inode.size),(12,69632));
+    assert_eq!(trace.borrow().requests.len(),4);
+    assert_eq!(trace.borrow().polls,4);
+    assert!(matches!(op.poll(),Err(Error::State)));
+    assert_eq!(trace.borrow().polls,4);
+}
+
+#[test]
+fn immediate_corruption_stops_before_the_next_stage() {
+    for bad in 1..=4 {
+        let (disk,trace)=setup(bad);trace.borrow_mut().immediate=true;
+        let mut op=ReadInode::start(disk,12).unwrap();
+        assert!(matches!(op.poll(),Err(Error::Corrupt)));
+        assert_eq!(trace.borrow().requests.len(),bad);
+        assert_eq!(trace.borrow().polls,bad);
+        assert!(matches!(op.poll(),Err(Error::State)));
+        assert_eq!(trace.borrow().polls,bad);
+    }
 }
