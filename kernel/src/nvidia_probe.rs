@@ -1057,7 +1057,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                 };
                 return Ok(Started::Display(RetainedDisplay {audio:hda_device.take(),
                     #[cfg(feature="native-hda")] audio_retirement:None,
-                    shutdown,render:None,copy,outputs:retained_outputs,presentation:None,
+                    shutdown,render:None,render_bootstrap:None,copy,outputs:retained_outputs,presentation:None,
                     notifier:display_notifier,notify_context,_core:display_commands,
                     control:RetainedControl {queues,client,subdevice:subdevice_handle,sequence,tx:tx_head,rx:tail,demand:Default::default(),pending:None,failed:false},
                     _backing:backing,_rm_state:(device_handle,engine_handle,display_handle,vaspace_handle),
@@ -1865,23 +1865,33 @@ fn unset_external_root(device:&crate::pci_device::Device<'_>,host:&crate::acpi_h
 
 #[cfg(not(test))]
 fn clear_instance_backing(device:&crate::pci_device::Device<'_>,address:u64)->Result<(),Error> {
-    use aluminos_acpi::host::HostError;
-    if address&65535!=0 || address==0 || address.checked_add(8192).is_none_or(|end|end>1<<37) {
-        return Err(HostError::Invalid.into());
+    clear_owned_vram_backing(device,address,8192)
+}
+
+/// The caller owns and retains the entire extent. Initialization only: no live
+/// channel may reference it, and the firmware PRAMIN window is serialized.
+#[cfg(not(test))]
+fn clear_owned_vram_backing(device:&crate::pci_device::Device<'_>,address:u64,bytes:u64)->Result<(),Error> {
+    struct Io<'a,'p>(&'a crate::pci_device::Device<'p>);
+    impl crate::nvidia_gr::VramClearIo for Io<'_, '_> {
+        type Error=Error;
+        fn invalid()->Error {aluminos_acpi::host::HostError::Invalid.into()}
+        fn read_window(&mut self)->Result<u32,Error> {
+            Ok(self.0.bar_window(0,0x1000,4096)?.read32(0x700)?)
+        }
+        fn write_window(&mut self,value:u32)->Result<(),Error> {
+            Ok(self.0.bar_window(0,0x1000,4096)?.write32(0x700,value)?)
+        }
+        fn clear_window(&mut self,bytes:usize)->Result<(),Error> {
+            let mut aperture=self.0.bar_window(0,0x700000,bytes as u64)?;
+            for i in (0..bytes).step_by(4) {aperture.write32(i,0)?;}
+            for i in (0..bytes).step_by(4) {
+                if aperture.read32(i)?!=0 {return Err(aluminos_acpi::host::HostError::Mapping.into());}
+            }
+            Ok(())
+        }
     }
-    let mut bus=device.bar_window(0,0x1000,4096)?;let saved=bus.read32(0x700)?;
-    let window=(saved&0xfc000000)|((address>>16) as u32);
-    bus.write32(0x700,window)?;
-    if bus.read32(0x700)?!=window {return Err(HostError::Mapping.into());}drop(bus);
-    let result=(|| {
-        let mut aperture=device.bar_window(0,0x700000,8192)?;
-        for i in 0..2048 {aperture.write32(i*4,0)?;}
-        for i in 0..2048 {if aperture.read32(i*4)?!=0 {return Err(aluminos_acpi::host::HostError::Mapping.into());}}
-        Ok(())
-    })();
-    let mut bus=device.bar_window(0,0x1000,4096)?;bus.write32(0x700,saved)?;
-    if bus.read32(0x700)?!=saved {return Err(HostError::Mapping.into());}
-    result
+    crate::nvidia_gr::clear_vram_range(&mut Io(device),address,bytes)
 }
 
 #[cfg(not(test))]
@@ -2723,6 +2733,8 @@ pub struct RetainedDisplay {
     audio:Option<crate::hda_device::Device>,
     #[cfg(feature="native-hda")] audio_retirement:Option<crate::native_hda::Retirement>,
     render:Option<retained_render::Render>,
+    // Retained before registration; failed startup cannot recycle GPU backing.
+    render_bootstrap:Option<retained_render::RenderBacking>,
     shutdown:retained_shutdown::Metadata,
     presentation:Option<PendingPresentation>,
     copy:RetainedCopy,outputs:alloc::vec::Vec<RetainedOutput>,notifier:RetainedBuffer,notify_context:u32,

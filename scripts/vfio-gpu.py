@@ -1315,10 +1315,11 @@ def hold_browser_observation(directory, proc, fixture, qmp, motion=None, prepare
 
 
 class GameVolume(BrowserVolume):
-    def __init__(self,root,assets,directory,vsync=1):
+    def __init__(self,root,assets,directory,vsync=1,gpu_timing=False):
+        self.gpu_timing=gpu_timing
         self.root=root;self.boot_path=None;self.profile=False;self.nonce=None;self.phase=None
         self.path=directory/'game-root.raw'
-        run('python3',str(root/'toolchains/vkquake/volume.py'),str(assets),str(self.path),str(vsync))
+        run('python3',str(root/'toolchains/vkquake/volume.py'),str(assets),str(self.path),str(vsync),str(int(gpu_timing)))
         owner=root.stat()
         os.chown(self.path,owner.st_uid,owner.st_gid)
         self.identity=self._identity()
@@ -1729,9 +1730,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     if proc.returncode!=33 or 'Task workers joined' not in serial or 'AluminOS: native-application shutdown=verified' not in serial or not re.search(r'frames.*seconds.*fps',serial,re.I):
                         raise RuntimeError('vkQuake timedemo/shutdown incomplete')
                     sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
-                    from timing import parse
+                    from timing import parse, require_gpu
                     if parse(serial) is None:
                         raise RuntimeError('vkQuake frame timing report missing')
+                    require_gpu(serial,root_volume.gpu_timing if root_volume is not None else False)
                     (directory/'vkquake-result.json').write_text(json.dumps({'timedemo':re.findall(r'^.*frames.*seconds.*fps.*$',serial,re.M|re.I),'shutdown':True},indent=2))
                 elif mesa:
                     motion = validate_mesa_result(proc.returncode, serial)
@@ -1846,7 +1848,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         if native_probe=='game' and (directory/'serial.log').is_file():
             outcome['gameplay_input_verified']=(directory/'gameplay-input.json').is_file()
             sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
-            from timing import parse
+            from timing import parse, require_gpu
             if root_volume is not None and (directory/'game-screenshot.json').is_file():
                 try:
                     if not (directory/'game.png').is_file():
@@ -1862,7 +1864,12 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
                     outcome['game_screenshot_error']=str(error)
                     outcome['success']=False
             try:
-                timings=parse((directory/'serial.log').read_text(errors='replace'))
+                serial=(directory/'serial.log').read_text(errors='replace')
+                gpu=require_gpu(serial,root_volume.gpu_timing if root_volume is not None else False)
+                if gpu is not None:
+                    (directory/'gpu-timings.json').write_text(json.dumps(gpu,indent=2))
+                    outcome['gpu_timing_verified']=True
+                timings=parse(serial)
                 if timings is not None:
                     (directory/'frame-timings.json').write_text(json.dumps(timings,indent=2))
                     outcome['frame_timing_verified']=True
@@ -1904,6 +1911,7 @@ def main():
     p.add_argument('--game-assets', type=Path, help='native vkQuake with an owned ext4 game volume')
     p.add_argument('--browser', action='store_true', help='validate real shell startup on the retained NVIDIA display')
     p.add_argument('--game-vsync',type=int,choices=(0,1),default=1)
+    p.add_argument('--game-gpu-timing',type=int,choices=(0,1),default=0)
     p.add_argument('--linux-game',type=Path,help='authenticated owned Linux comparison image selector')
     opts = p.parse_args()
     try: cycles=browser_cycle_count(opts.browser,opts.browser_observe,opts.cycles)
@@ -1993,7 +2001,7 @@ def main():
                     run_linux(sys.modules[__name__],opts.linux_game,opts.esp,out/'cycle-1',opts.seconds,opts.pinning)
                     result['kind']='vkquake-linux-timedemo';result['cycles']=1
                     return
-                root_volume=GameVolume(root,opts.game_assets,out,opts.game_vsync) if opts.game_assets else BrowserVolume(root, opts.esp, out, profile=opts.browser_profile) if opts.browser else None
+                root_volume=GameVolume(root,opts.game_assets,out,opts.game_vsync,bool(opts.game_gpu_timing)) if opts.game_assets else BrowserVolume(root, opts.esp, out, profile=opts.browser_profile) if opts.browser else None
                 for i in range(cycles):
                     if root_volume is not None and root_volume.profile:root_volume.phase='write' if i==0 else 'read'
                     directory = out/f'cycle-{i+1}'

@@ -1,9 +1,12 @@
 --- a/Quake/cl_demo.c
 +++ b/Quake/cl_demo.c
-@@ -27,6 +27,12 @@
+@@ -27,6 +27,15 @@
  static void CL_FinishTimeDemo (void);
  
  static char name[MAX_OSPATH];
++
++void GL_TimeDemoGPUBegin (void);
++void GL_TimeDemoGPUEnd (void);
 +
 +/* Optional, identical measurement on every platform. Capture the engine's
 + * existing frame clock into bounded storage; serialize only after timedemo. */
@@ -13,7 +16,7 @@
  
  /*
  ==============================================================================
-@@ -111,6 +117,17 @@
+@@ -111,6 +120,17 @@
  			// so the bogus time on the first frame doesn't count
  			if (host_framecount == cls.td_startframe + 1)
  				cls.td_starttime = realtime;
@@ -31,10 +34,11 @@
  		}
  		else if (cls.demoseeking)
  		{
-@@ -759,6 +776,15 @@
+@@ -759,6 +779,16 @@
  	if (!time)
  		time = 1;
  	Con_Printf ("%i frames %5.1f seconds %5.1f fps\n", frames, time, frames / time);
++	GL_TimeDemoGPUEnd (); // timer captured above; workers/fences retire outside measurement
 +	if (td_capture)
 +	{
 +		Con_Printf ("timedemo-timing frames=%d samples=%u overflow=%d width=%d height=%d vsync=%g msaa=%g seconds=%.9f\n",
@@ -47,12 +51,194 @@
  }
  
  /*
-@@ -786,6 +812,8 @@
+@@ -786,6 +816,9 @@
  	// cls.td_starttime will be grabbed at the second frame of the demo, so
  	// all the loading time doesn't get counted
  
 +	td_capture = COM_CheckParm("-timedemo-frametimes") != 0;
 +	td_intervals_count = 0;td_started = false;td_overflow = false;
++	GL_TimeDemoGPUBegin ();
  	cls.timedemo = true;
  	cls.td_startframe = host_framecount;
  	cls.td_lastframe = -1; // get a new message this frame
+--- a/Quake/gl_vidsdl.c
++++ b/Quake/gl_vidsdl.c
+@@ -145,6 +145,38 @@
+ static VkQueryPool		timestamp_query_pool;
+ static qboolean			timestamps_written[DOUBLE_BUFFERED];
+ static qboolean			frame_timing_enabled;
++/* Immutable command-line choice, independent of scr_speeds/indirect rendering.
++ * Only the serial Begin/End rendering task chain mutates capture storage;
++ * main-thread Begin/End access it only after joining that chain. */
++static qboolean td_gpu_enabled, td_gpu_active, td_gpu_overflow;
++static uint32_t td_timestamp_bits, td_gpu_count;
++static unsigned td_gpu_failures;
++static struct { double gpu_ms, fence_ms; qboolean ready; } td_gpu_samples[65536];
++static uint32_t td_gpu_slot[DOUBLE_BUFFERED];
++#define TD_GPU_NO_SAMPLE UINT32_MAX
++
++static void GL_TimeDemoGPUCollect (uint32_t slot)
++{
++	uint64_t timestamps[2];
++	uint32_t sample = td_gpu_slot[slot];
++	td_gpu_slot[slot] = TD_GPU_NO_SAMPLE;
++	if (sample == TD_GPU_NO_SAMPLE)
++		return;
++	/* Caller has observed this slot's existing submission fence. No query wait. */
++	if (!frame_submitted[slot] || !timestamps_written[slot] || vkGetQueryPoolResults (vulkan_globals.device, timestamp_query_pool,
++		slot * 2, 2, sizeof (timestamps), timestamps, sizeof (uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
++	{
++		++td_gpu_failures;
++		return;
++	}
++	/* Vulkan counters have only timestampValidBits significant low bits. */
++	uint64_t ticks = timestamps[1] - timestamps[0];
++	if (td_timestamp_bits < 64)
++		ticks &= (UINT64_C(1) << td_timestamp_bits) - 1;
++	td_gpu_samples[sample].gpu_ms = (double)ticks * vulkan_globals.device_properties.limits.timestampPeriod / 1000000.0;
++	td_gpu_samples[sample].ready = true;
++}
++
+ static VkSemaphore		image_aquired_semaphores[DOUBLE_BUFFERED];
+ static VkSemaphore		draw_complete_semaphores[MAX_SWAP_CHAIN_IMAGES];
+ static VkImage			swapchain_images[MAX_SWAP_CHAIN_IMAGES];
+@@ -1277,6 +1309,7 @@
+ 		{
+ 			found_graphics_queue = true;
+ 			vulkan_globals.gfx_queue_family_index = i;
++			td_timestamp_bits = queue_family_properties[i].timestampValidBits;
+ 			break;
+ 		}
+ 	}
+@@ -2983,9 +3016,10 @@
+ void GL_BeginRenderingTask (void *unused)
+ {
+ 	VkResult err;
++	double td_fence_ms = 0.0;
+ 
+ 	// Keep the profiling decision stable until this frame has been submitted.
+-	frame_timing_enabled = scr_speeds.value != 0;
++	frame_timing_enabled = scr_speeds.value != 0 || td_gpu_enabled;
+ 
+ 	// Wait for this slot's previous GPU submission to finish before reusing
+ 	// its command buffers and frame allocations.
+@@ -2996,15 +3030,18 @@
+ 		if (err != VK_SUCCESS)
+ 			Sys_Error ("vkWaitForFences failed with code %i", (int)err);
+ 		if (frame_timing_enabled)
+-			rs_gpuwaitaccum_us += (uint32_t)((Sys_DoubleTime () - wait_start) * 1000000.0);
++		{
++			td_fence_ms = (Sys_DoubleTime () - wait_start) * 1000.0;
++			rs_gpuwaitaccum_us += (uint32_t)(td_fence_ms * 1000.0);
++		}
+ 	}
+ 
+ 	err = vkResetFences (vulkan_globals.device, 1, &command_buffer_fences[current_cb_index]);
+ 	if (err != VK_SUCCESS)
+ 		Sys_Error ("vkResetFences failed with code %i", (int)err);
+ 
+-	// Allocate GPU profiling resources only when scr_speeds is first enabled.
+-	if (frame_timing_enabled && (timestamp_query_pool == VK_NULL_HANDLE) && vulkan_globals.device_properties.limits.timestampComputeAndGraphics &&
++	// Allocate profiling resources without changing renderer settings.
++	if (frame_timing_enabled && td_timestamp_bits && (timestamp_query_pool == VK_NULL_HANDLE) && vulkan_globals.device_properties.limits.timestampComputeAndGraphics &&
+ 		(vulkan_globals.device_properties.limits.timestampPeriod > 0.0f))
+ 	{
+ 		ZEROED_STRUCT (VkQueryPoolCreateInfo, query_pool_create_info);
+@@ -3016,9 +3053,12 @@
+ 			Sys_Error ("vkCreateQueryPool failed with code %i", (int)err);
+ 	}
+ 
++	if (td_gpu_enabled)
++		GL_TimeDemoGPUCollect (current_cb_index);
++
+ 	// The fence wait above guarantees this slot's previous timestamps are available.
+ 	rs_gputime_us = 0;
+-	if (frame_timing_enabled && timestamps_written[current_cb_index])
++	if (scr_speeds.value != 0 && timestamps_written[current_cb_index])
+ 	{
+ 		uint64_t timestamps[2];
+ 		if (vkGetQueryPoolResults (
+@@ -3026,7 +3066,19 @@
+ 				VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+ 			rs_gputime_us = (uint32_t)((double)(timestamps[1] - timestamps[0]) * (double)vulkan_globals.device_properties.limits.timestampPeriod / 1000.0);
+ 	}
++	frame_submitted[current_cb_index] = false; // this slot no longer has an outstanding submission
+ 	timestamps_written[current_cb_index] = false;
++	if (td_gpu_active)
++	{
++		if (td_gpu_count < countof (td_gpu_samples))
++		{
++			td_gpu_slot[current_cb_index] = td_gpu_count;
++			td_gpu_samples[td_gpu_count].fence_ms = td_fence_ms;
++			td_gpu_samples[td_gpu_count++].ready = false;
++		}
++		else
++			td_gpu_overflow = true;
++	}
+ 
+ 	R_CollectDynamicBufferGarbage ();
+ 	R_CollectMeshBufferGarbage ();
+@@ -3132,6 +3184,52 @@
+ 		Task_Join (prev_end_rendering_task, TASK_TIMEOUT_INFINITE);
+ 		prev_end_rendering_task = INVALID_TASK_HANDLE;
+ 	}
++}
++
++/* Capture all rendered submissions during a demo, including warmup. GPU elapsed
++ * is TOP->BOTTOM queue timeline time, excluding WSI; it is not shader busy time.
++ * Fence milliseconds measure CPU slot-reuse waits, not total CPU frame time. */
++void GL_TimeDemoGPUBegin (void)
++{
++	if (!td_gpu_enabled)
++		return;
++	GL_SynchronizeEndRenderingTask ();
++	td_gpu_count = td_gpu_failures = 0;
++	td_gpu_overflow = false;
++	for (unsigned i = 0; i < DOUBLE_BUFFERED; ++i)
++		td_gpu_slot[i] = TD_GPU_NO_SAMPLE;
++	td_gpu_active = true;
++}
++
++void GL_TimeDemoGPUEnd (void)
++{
++	if (!td_gpu_enabled)
++		return;
++	GL_SynchronizeEndRenderingTask ();
++	td_gpu_active = false;
++	/* Timedemo has already saved its duration. Drain only outstanding captured
++	 * slots here, never add a wait to the measured rendering path. */
++	for (unsigned i = 0; i < DOUBLE_BUFFERED; ++i)
++	{
++		if (td_gpu_slot[i] == TD_GPU_NO_SAMPLE)
++			continue;
++		if (!frame_submitted[i])
++		{
++			GL_TimeDemoGPUCollect (i); // explicit unavailable sample, never wait on a reset fence
++			continue;
++		}
++		VkResult err = vkWaitForFences (vulkan_globals.device, 1, &command_buffer_fences[i], VK_TRUE, UINT64_MAX);
++		if (err != VK_SUCCESS)
++			Sys_Error ("timedemo GPU retirement failed: %i", (int)err);
++		GL_TimeDemoGPUCollect (i);
++	}
++	Con_Printf ("timedemo-gpu samples=%u overflow=%d failures=%u valid_bits=%u period_ns=%.9f scope=rendered-submissions\n",
++		td_gpu_count, td_gpu_overflow, td_gpu_failures, td_timestamp_bits,
++		(double)vulkan_globals.device_properties.limits.timestampPeriod);
++	for (unsigned i = 0; i < td_gpu_count; ++i)
++		Con_Printf ("timedemo-gpu-frame %u %d %.9f %.9f\n", i, td_gpu_samples[i].ready,
++			td_gpu_samples[i].gpu_ms, td_gpu_samples[i].fence_ms);
++	Con_Printf ("timedemo-gpu-end\n");
+ }
+ 
+ /*
+@@ -3961,6 +4059,10 @@
+ 							   "vid_desktopfullscreen", "vid_fsaamode", "vid_fsaa",	  "vid_borderless"};
+ #define num_readvars countof (read_vars)
+ 
++	td_gpu_enabled = COM_CheckParm ("-timedemo-gputimes") != 0;
++	for (unsigned i = 0; i < DOUBLE_BUFFERED; ++i)
++		td_gpu_slot[i] = TD_GPU_NO_SAMPLE;
++
+ 	Cvar_RegisterVariable (&vid_fullscreen); // johnfitz
+ 	Cvar_RegisterVariable (&r_width);
+ 	Cvar_RegisterVariable (&r_height);

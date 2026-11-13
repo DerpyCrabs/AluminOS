@@ -6,8 +6,9 @@ import zlib
 import tempfile
 import unittest
 
+from nvk_compression import configuration,authenticated_configuration,launch_environment,marker,require_compression
 from linux_vm import timedemo
-from timing import parse, present_mode
+from timing import parse, parse_gpu, present_mode, gpu_timing_enabled, require_gpu
 from screenshot import validate_png
 from input_check import poses, validate, exercise
 from unittest.mock import patch
@@ -15,6 +16,32 @@ from volume import create, debug
 
 
 class GameContract(unittest.TestCase):
+    def test_linux_compression_selector_is_strict_and_changes_only_game_environment(self):
+        for value,flag in [('1',''),('0','no_compression')]:
+            config=configuration(value)
+            self.assertEqual(authenticated_configuration(config),config)
+            self.assertEqual(launch_environment(config),"env NVK_DEBUG='"+flag+"' ")
+            self.assertEqual(config['nvk_compression'],value=='1')
+        for value in ['',None,0,1,False,True,'true','false','2','0 ','no_compression','1; echo bad']:
+            with self.assertRaises(ValueError):configuration(value)
+        for image in [{},{'nvk_compression':1,'nvk_debug':''},
+                      {'nvk_compression':False,'nvk_debug':''},
+                      {'nvk_compression':True,'nvk_debug':'no_compression'},
+                      {'nvk_compression':False,'nvk_debug':'no_compression,push_sync'}]:
+            with self.assertRaises(ValueError):authenticated_configuration(image)
+
+    def test_linux_compression_validator_requires_matching_premeasurement_marker(self):
+        for value in ['0','1']:
+            config=configuration(value);line=marker(config)
+            serial=line+'\nUsing IMMEDIATE present mode\ntimedemo-timing frames=969 msaa=4\n'
+            result=require_compression(config,serial)
+            self.assertTrue(result['nvk_compression_verified'])
+            self.assertEqual(result['nvk_compression'],value=='1')
+            for bad in [serial.replace(line,''),serial+line+'\n',
+                        serial.replace(line,marker(configuration('1' if value=='0' else '0'))),
+                        'timedemo-timing frames=969 msaa=4\n'+line+'\n']:
+                with self.assertRaises(ValueError):require_compression(config,bad)
+
     def test_screenshot_rejects_truncation_and_corrupt_payload(self):
         def chunk(kind,data):return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data))
         png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',3,2,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(b'\0'*20))+chunk(b'IEND',b'')
@@ -51,6 +78,31 @@ class GameContract(unittest.TestCase):
         self_test=self;qmp=QMP()
         with tempfile.TemporaryDirectory() as root,patch('input_check.time.sleep'):
             self.assertTrue(exercise(qmp,lambda:qmp.serial,Path(root))['verified'])
+
+    def test_gpu_timing_selector_and_required_report(self):
+        self.assertFalse(gpu_timing_enabled('0'))
+        self.assertTrue(gpu_timing_enabled('1'))
+        for value in ('', 'true', '2', None):
+            with self.assertRaises(ValueError):gpu_timing_enabled(value)
+        self.assertIsNone(require_gpu('ordinary run',False))
+        with self.assertRaises(ValueError):require_gpu('ordinary run',True)
+        with self.assertRaises(ValueError):create(None,None,gpu_timing=1)
+
+    def test_gpu_report_requires_complete_supported_submission_samples(self):
+        report='timedemo-gpu samples=2 overflow=0 failures=0 valid_bits=36 period_ns=1.000000000 scope=rendered-submissions\n'
+        report+='timedemo-gpu-frame 0 1 0.500000000 1.250000000\n'
+        report+='timedemo-gpu-frame 1 1 0.750000000 0.000000000\ntimedemo-gpu-end\n'
+        self.assertIsNone(parse_gpu('ordinary run'))
+        self.assertEqual(parse_gpu(report)['gpu_elapsed_ms'],[.5,.75])
+        self.assertEqual(parse_gpu(report)['cpu_fence_wait_ms'],[1.25,0])
+        for broken in (report+report,report.replace('samples=2','samples=3'),
+                       report.replace('overflow=0','overflow=1'),report.replace('failures=0','failures=1'),
+                       report.replace('valid_bits=36','valid_bits=0'),report.replace('valid_bits=36','valid_bits=65'),
+                       report.replace('period_ns=1.','period_ns=0.'),report.replace('frame 1 1','frame 2 1'),
+                       report.replace('frame 1 1','frame 1 0'),report.replace('0.750000000','nan'),
+                       report.replace('timedemo-gpu-end','unfinished'),
+                       report.replace('timedemo-gpu-end','timedemo-gpu-frame 2 1 1 0\ntimedemo-gpu-end')):
+            with self.assertRaises(ValueError):parse_gpu(broken)
 
     def test_frame_report_requires_complete_contiguous_intervals(self):
         report='timedemo-timing frames=2 samples=2 overflow=0 width=1280 height=720 vsync=0 msaa=4 seconds=0.030000000\n'

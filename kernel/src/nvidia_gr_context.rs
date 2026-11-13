@@ -27,7 +27,14 @@ impl Context {
     pub(super) fn prepare(domain:&'static crate::dma::Domain<'static,'static>,
         frames:&'static crate::frame_owner::Frames,info:&[u8],engine:usize,
         mappings:&[vm::Mapping],reserved:&[vm::Reservation],base:u64,limit:u64)->Result<Self,Error> {
+        Self::prepare_with_scratch(domain,frames,info,engine,mappings,reserved,base,limit,&[])
+    }
+    pub(super) fn prepare_with_scratch(domain:&'static crate::dma::Domain<'static,'static>,
+        frames:&'static crate::frame_owner::Frames,info:&[u8],engine:usize,
+        mappings:&[vm::Mapping],reserved:&[vm::Reservation],base:u64,limit:u64,
+        scratch:&[(u16,u64,u64)])->Result<Self,Error> {
         let layout=gr::context_layout(info,engine,base,limit).map_err(|_|HostError::Invalid)?;
+        if !scratch.is_empty() {gr::validate_scratch(&layout,scratch).map_err(|_|HostError::Invalid)?;}
         vm::table_bytes_reserved(mappings,reserved).map_err(|_|HostError::Invalid)?;
         if mappings.iter().any(|m|m.va<limit && m.va+m.bytes>base) {
             return Err(HostError::Invalid.into());
@@ -40,6 +47,11 @@ impl Context {
         let mut mappings=mappings.to_vec();
         for region in layout.into_iter().flatten() {
             let r=region.requirement;
+            if let gr::ContextPlacement::Vram(physical)=gr::context_placement(region.id,scratch) {
+                entries.push(gr::scratch_vram_entry(region.id,physical,region.va,r).map_err(|_|HostError::Invalid)?);
+                mappings.push(vm::Mapping {va:region.va,physical,bytes:r.allocation,aperture:vm::Aperture::Vram});
+                continue;
+            }
             let pages=frames.allocate(r.allocation/4096,r.alignment/4096).map_err(|_|HostError::NoMemory)?;
             let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1)
                 .map_err(|_|HostError::Denied)?;

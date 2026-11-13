@@ -37,3 +37,46 @@ def present_mode(serial, vsync):
     if vsync==0 and modes[-1]!='IMMEDIATE':
         raise ValueError('uncapped comparison requires actual IMMEDIATE presentation')
     return modes[-1]
+
+
+def parse_gpu(serial):
+    """GPU queue elapsed and CPU frame-slot fence waits, in submission order.
+
+    Scope includes demo startup/warmup submissions; do not join these ordinals
+    to timedemo-frame rows or infer shader utilization from queue elapsed.
+    """
+    lines=serial.splitlines()
+    headers=[line for line in lines if line.startswith('timedemo-gpu samples=')]
+    if not headers:return None
+    match=re.fullmatch(r'timedemo-gpu samples=(\d+) overflow=([01]) failures=(\d+) valid_bits=(\d+) period_ns=([0-9.]+) scope=rendered-submissions',headers[0])
+    if len(headers)!=1 or not match or lines.count('timedemo-gpu-end')!=1:
+        raise ValueError('incomplete or ambiguous GPU timing report')
+    count,overflow,failures,bits=map(int,match.groups()[:4]);period=float(match[5])
+    if not 0<count<=65536 or overflow or failures or not 1<=bits<=64 or not math.isfinite(period) or period<=0:
+        raise ValueError('GPU timing coverage or timestamp support failure')
+    start=lines.index(headers[0]);end=lines.index('timedemo-gpu-end')
+    rows=[line for line in lines if line.startswith('timedemo-gpu-frame ')]
+    if end-start-1!=count or len(rows)!=count or lines[start+1:end]!=rows:
+        raise ValueError('GPU timing coverage mismatch')
+    gpu=[];fence=[]
+    for ordinal,line in enumerate(rows):
+        row=re.fullmatch(r'timedemo-gpu-frame (\d+) 1 ([0-9.]+) ([0-9.]+)',line)
+        if not row or int(row[1])!=ordinal:
+            raise ValueError('invalid GPU timing sample')
+        elapsed,wait=map(float,row.groups()[1:])
+        if not all(math.isfinite(v) and v>=0 for v in (elapsed,wait)):
+            raise ValueError('invalid GPU timing duration')
+        gpu.append(elapsed);fence.append(wait)
+    return dict(samples=count,scope='rendered-submissions',valid_bits=bits,period_ns=period,
+                gpu_elapsed_ms=gpu,cpu_fence_wait_ms=fence)
+
+
+def gpu_timing_enabled(value):
+    if value not in ('0','1'):raise ValueError('GPU timing selector must be 0 or 1')
+    return value=='1'
+
+
+def require_gpu(serial, required):
+    report=parse_gpu(serial)
+    if required and report is None:raise ValueError('missing requested GPU timing report')
+    return report

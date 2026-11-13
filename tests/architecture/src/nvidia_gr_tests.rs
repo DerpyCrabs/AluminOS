@@ -274,3 +274,124 @@ fn render_wake_waits_for_each_participating_engine_before_notifying() {
     }
     assert!(gr::completion_wake((1<<40)-12,1,true,true).is_ok());
 }
+
+#[test]
+fn nvidia_gr_scratch_vram_preserves_initialization_policy_and_aperture() {
+    let r=gr::Requirement {size:8193,alignment:65536,allocation:12288};
+    for id in 3..=6 {
+        let p=gr::scratch_vram_entry(id,0x20000,1<<32,r).unwrap();
+        assert_eq!(u64::from_le_bytes(p[16..24].try_into().unwrap()),8193);
+        assert_eq!(&p[24..],[4,0,0,0,id as u8,0,0,0]);
+    }
+    for id in [0,1,2,7,8,9,10,11,12,13] {
+        assert!(gr::scratch_vram_entry(id,0x20000,1<<32,r).is_err());
+    }
+    for address in [0,0x21000,1<<37,(1<<37)-65536] {
+        let result=gr::scratch_vram_entry(3,address,1<<32,r);
+        if address==(1<<37)-65536 {assert!(result.is_ok());} else {assert!(result.is_err());}
+    }
+    let p=gr::promote_entry(2,0x20000,1<<32,r,true).unwrap();
+    assert_eq!(&p[24..],[5,0,0,0,2,0,1,0]);
+}
+
+#[path="../../../kernel/src/nvidia_gpu_vm.rs"]
+mod scratch_vm;
+
+#[test]
+fn nvidia_gr_scratch_placement_rejects_incomplete_aliasing_or_invalid_storage() {
+    let r=gr::Requirement {size:8193,alignment:65536,allocation:12288};
+    let mut layout:[Option<gr::ContextRegion>;8]=std::array::from_fn(|_|None);
+    for (slot,id) in [0,2,3,4,5,6,9,10].into_iter().enumerate() {
+        layout[slot]=Some(gr::ContextRegion {id,initialize:id==0 || id==2 || id==10,va:(1<<32)+(slot as u64)*65536,requirement:r});
+    }
+    let scratch=[(3,0x20000,65536),(4,0x30000,65536),(5,0x40000,65536),(6,0x50000,65536)];
+    assert_eq!(gr::validate_scratch(&layout,&scratch),Ok(()));
+    for region in layout.iter().flatten() {
+        match gr::context_placement(region.id,&scratch) {
+            gr::ContextPlacement::Vram(physical)=> {
+                assert!((3..=6).contains(&region.id));
+                let entry=gr::scratch_vram_entry(region.id,physical,region.va,r).unwrap();
+                assert_eq!(u64::from_le_bytes(entry[..8].try_into().unwrap()),physical);
+                assert_eq!(entry[24],4);
+                let page=scratch_vm::Page {physical,aperture:scratch_vm::Aperture::Vram,kind:0}.entry().unwrap();
+                assert_eq!(page, (physical>>4)|1);
+            },
+            gr::ContextPlacement::Ram=> {
+                assert!([0,2,9,10].contains(&region.id));
+                let page=scratch_vm::Page::coherent(0x80000).entry().unwrap();
+                assert_eq!(page,(0x80000>>4)|13);
+            },
+        }
+    }
+    assert!(gr::validate_scratch(&layout,&[]).is_err());
+    assert!(gr::validate_scratch(&layout,&scratch[..3]).is_err());
+    for bad in [(3,0x20000,65536),(10,0x60000,65536),(7,0x60000,65536)] {
+        let mut items=scratch.to_vec();items.push(bad);
+        assert!(gr::validate_scratch(&layout,&items).is_err());
+    }
+    for bad in [(3,0,65536),(3,0x21000,65536),(3,0x20000,4096),
+                (3,1<<37,65536),(3,0x30000,65536),(3,u64::MAX-65535,65536)] {
+        let mut items=scratch;items[0]=bad;
+        assert!(gr::validate_scratch(&layout,&items).is_err());
+    }
+    layout[2].as_mut().unwrap().requirement.alignment=262144;
+    assert!(gr::validate_scratch(&layout,&scratch).is_err());
+}
+
+#[test]
+fn nvidia_gr_pramin_window_clear_restores_after_partial_failure() {
+    #[derive(Debug,PartialEq,Eq)] enum E {Invalid,Injected}
+    struct Io {window:u32,operations:usize,fail:Option<usize>,corrupt:Option<usize>,writes:Vec<u32>,clears:Vec<(u32,usize)>}
+    impl Io {
+        fn step(&mut self)->Result<(),E> {
+            self.operations+=1;
+            if self.fail==Some(self.operations) {Err(E::Injected)}else{Ok(())}
+        }
+    }
+    impl gr::VramClearIo for Io {
+        type Error=E;
+        fn invalid()->E {E::Invalid}
+        fn read_window(&mut self)->Result<u32,E> {self.step()?;Ok(if self.corrupt==Some(self.operations) {self.window^1}else{self.window})}
+        fn write_window(&mut self,value:u32)->Result<(),E> {
+            self.writes.push(value);self.step()?;self.window=value;Ok(())
+        }
+        fn clear_window(&mut self,bytes:usize)->Result<(),E> {
+            assert!(bytes>0 && bytes<=65536 && bytes%4==0);
+            self.step()?;self.clears.push((self.window,bytes));Ok(())
+        }
+    }
+    let saved=0xa4000017;
+    let make=|fail|Io {window:saved,operations:0,fail,corrupt:None,writes:Vec::new(),clears:Vec::new()};
+    let mut io=make(None);
+    assert_eq!(gr::clear_vram_range(&mut io,0x20000,2*65536+12),Ok(()));
+    assert_eq!(io.clears,vec![(0xa4000002,65536),(0xa4000003,65536),(0xa4000004,12)]);
+    assert_eq!(io.writes,vec![0xa4000002,0xa4000003,0xa4000004,saved]);
+    assert_eq!(io.window,saved);
+    // Once the saved window is known, every selection/readback/clear error
+    // must attempt restoration. Inject failure once, allowing restoration.
+    for operation in 2..=10 {
+        let mut io=make(Some(operation));
+        assert_eq!(gr::clear_vram_range(&mut io,0x20000,2*65536+12),Err(E::Injected));
+        assert_eq!(io.writes.last(),Some(&saved));
+        assert_eq!(io.window,saved);
+    }
+    for operation in [11,12] { // restoration write/read failures propagate
+        let mut io=make(Some(operation));
+        assert_eq!(gr::clear_vram_range(&mut io,0x20000,2*65536+12),Err(E::Injected));
+        assert_eq!(io.writes.last(),Some(&saved));
+    }
+    for operation in [3,6,9,12] {
+        let mut io=make(None);io.corrupt=Some(operation);
+        assert_eq!(gr::clear_vram_range(&mut io,0x20000,2*65536+12),Err(E::Invalid));
+        assert_eq!(io.writes.last(),Some(&saved));
+        assert_eq!(io.window,saved);
+    }
+    let mut io=make(Some(1));
+    assert_eq!(gr::clear_vram_range(&mut io,0x20000,65536),Err(E::Injected));
+    assert!(io.writes.is_empty());
+    for (address,bytes) in [(0,65536),(0x21000,65536),(0x20000,0),(0x20000,3),((1<<37)-65536,65540)] {
+        let mut io=make(None);
+        assert_eq!(gr::clear_vram_range(&mut io,address,bytes),Err(E::Invalid));
+        assert_eq!(io.operations,0);
+    }
+}

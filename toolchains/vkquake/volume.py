@@ -14,7 +14,8 @@ sys.path.insert(0,str(ROOT/'toolchains/ext4'))
 from browser_volume import FEATURES,run,debug
 from namespace_oracle import prepare as prepare_journal
 
-def create(assets,output,vsync=1):
+def create(assets,output,vsync=1,gpu_timing=False):
+    if type(gpu_timing) is not bool:raise ValueError("gpu_timing must be boolean")
     if type(vsync) is not int or vsync not in (0,1):raise ValueError("vsync must be 0 or 1")
     assets=Path(assets);output=Path(output)
     sources={}
@@ -34,6 +35,7 @@ def create(assets,output,vsync=1):
             destination=root/'native/quake/id1'/name;shutil.copyfile(source,destination)
             hashes[name]=hashlib.sha256(destination.read_bytes()).hexdigest()
         argv=['vkquake','-basedir','/native/quake','-userdir','/native/quake-user','-current','-timedemo-frametimes','+vid_vsync',str(vsync),'+timedemo','demo1']
+        if gpu_timing:argv.insert(1,'-timedemo-gputimes')
         (root/'native/quake-command').write_bytes(b'\0'.join(a.encode() for a in argv)+b'\0')
         run(['mke2fs','-t','ext4','-F','-b4096','-I256','-O',FEATURES,'-E','lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0','-d',str(root),str(output)])
         commands=[]
@@ -47,8 +49,11 @@ def create(assets,output,vsync=1):
     prepare_journal(output);run(['e2fsck','-fn',str(output)])
     for name,digest in hashes.items():
         if hashlib.sha256(debug(output,'cat /native/quake/id1/'+name)).hexdigest()!=digest:raise ValueError('game payload mismatch')
-    manifest=dict(paks=hashes,argv=argv,bytes=output.stat().st_size)
+    manifest=dict(paks=hashes,argv=argv,gpu_timing=gpu_timing,bytes=output.stat().st_size)
     output.with_suffix('.json').write_text(json.dumps(manifest,indent=2)+'\n')
     return manifest
 
-if __name__=='__main__':create(Path(sys.argv[1]),Path(sys.argv[2]),int(sys.argv[3]) if len(sys.argv)>3 else 1)
+if __name__=='__main__':
+    from timing import gpu_timing_enabled
+    create(Path(sys.argv[1]),Path(sys.argv[2]),int(sys.argv[3]) if len(sys.argv)>3 else 1,
+           gpu_timing_enabled(sys.argv[4]) if len(sys.argv)>4 else False)

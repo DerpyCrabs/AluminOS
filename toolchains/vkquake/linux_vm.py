@@ -35,6 +35,8 @@ def run(vfio,selector,esp,directory,seconds,pinning):
         manifest=Path(selected['manifest'])
         if not manifest.is_file() or digest(manifest)!=selected['sha256']:raise ValueError('Linux image manifest changed')
         image=json.loads(manifest.read_text())
+        from nvk_compression import authenticated_configuration,require_compression
+        outcome.update(authenticated_configuration(image))
         for key in ('kernel','root'):
             path=Path(image[key])
             if not path.is_file() or path.is_symlink() or ',' in str(path) or digest(path)!=image[key+'_sha256']:
@@ -92,12 +94,17 @@ def run(vfio,selector,esp,directory,seconds,pinning):
                 exit_match=re.search(r'^Linux vkQuake comparison: exited status=(\d+)$',serial,re.M)
                 if exit_match:
                     if not measurement or exit_match[1]!='0' or 'Task workers joined' not in serial:raise RuntimeError('Linux vkQuake failed; see serial.log')
-                    from timing import parse
+                    outcome.update(require_compression(image,serial))
+                    from timing import parse, require_gpu
                     timings=parse(serial)
                     if timings is None:raise RuntimeError('missing frame timing report')
                     from timing import present_mode
                     outcome['present_mode']=present_mode(serial,image['vsync'])
                     (directory/'frame-timings.json').write_text(json.dumps(timings,indent=2))
+                    gpu=require_gpu(serial,image.get('gpu_timing',False))
+                    if gpu is not None:
+                        (directory/'gpu-timings.json').write_text(json.dumps(gpu,indent=2))
+                        outcome['gpu_timing_verified']=True
                     outcome.update(success=True,timedemo=measurement,frame_timing_verified=True,application_exit=0,gameplay_input_verified=True)
                     qmp.call('quit');proc.wait(timeout=10)
                     if proc.returncode:raise RuntimeError('Linux QEMU shutdown failed')

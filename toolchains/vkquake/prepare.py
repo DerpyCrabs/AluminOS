@@ -32,7 +32,7 @@ def prepare(archive, destination, pin):
 
 def apply_benchmark(archive, source, pin):
     """Both callers authenticate the archive before preparing this shared file."""
-    return apply_shared(archive, source, pin, "benchmark.patch", ("Quake/cl_demo.c",))
+    return apply_shared(archive, source, pin, "benchmark.patch", ("Quake/cl_demo.c", "Quake/gl_vidsdl.c"))
 
 
 def apply_lifecycle(archive, source, pin):

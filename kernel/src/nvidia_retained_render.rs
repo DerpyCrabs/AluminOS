@@ -3,7 +3,12 @@ use super::*;
 use aluminos_acpi::host::{Host,HostError};
 use crate::nvidia_gsp_init as wire;
 
-pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,pub(super) video:Option<super::video_channel::VideoQueue>,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scanout:alloc::vec::Vec<ScanoutLease>}
+pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,pub(super) video:Option<super::video_channel::VideoQueue>,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scratch_vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,scanout:alloc::vec::Vec<ScanoutLease>}
+pub(super) struct RenderBacking {
+    heap:crate::nvidia_gpu_vram::Arena,
+    registrations:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,
+    next_handle:u32,
+}
 struct ScanoutLease {id:u64,output:usize,slot:usize,presented:bool,pending:bool}
 pub(super) const VA:u32=0xc30090f1;
 const MEMORY:u32=0xc3000040;
@@ -59,7 +64,7 @@ impl RetainedDisplay {
         }
     }
     pub fn create_render_queue(&mut self)->Result<(),Error> {
-        if self.render.is_some() || self.presentation.is_some() {return Err(HostError::Denied.into());}
+        if self.render.is_some() || self.render_bootstrap.is_some() || self.presentation.is_some() {return Err(HostError::Denied.into());}
         self.control.finish(self.copy.device,self.copy.host)?;
         let result=self.prepare_render();
         if result.is_err() {self.control.failed=true;}
@@ -82,9 +87,10 @@ impl RetainedDisplay {
             *mask=wire::render_tpc_mask(gpc as u32,&reply).map_err(Error::GspInit)?;
         }
         let heap=crate::nvidia_gpu_vram::Arena::new(self._vram.take_remaining()).map_err(|_|HostError::NoMemory)?;
+        self.render_bootstrap=Some(RenderBacking {heap,registrations:alloc::vec::Vec::new(),next_handle:0xc7000000});
         let mut render_info=wire::render_info(&name,&topology,gpc_mask,&tpc_masks).map_err(Error::GspInit)?;
         render_info.memory=self.render_memory_info()?;
-        render_info.native_heap=heap.capacity().0;
+        render_info.native_heap=self.render_bootstrap.as_ref().unwrap().heap.capacity().0;
         let classes=self.render_control(device,0x800292,&[0;804])?;
         let address=self.copy.device.address();
         render_info.identity=wire::render_identity(self.shutdown.boot0,
@@ -114,8 +120,24 @@ impl RetainedDisplay {
         let count=self.render_control(subdevice,0x20801228,&query)?;
         if count[..8]!=query[..8] {return Err(HostError::Invalid.into());}
         crate::nvidia_gr::include_subcontext_headers(&mut info,&pdb,u32::from_le_bytes(count[8..12].try_into().unwrap()),0).map_err(|_|HostError::Invalid)?;
-        let mut channel=gr_channel::Channel::prepare(self.copy.device,self.copy.host,self.shutdown.domain,self.shutdown.frames,
-            &info,method_bytes,instance,crate::nvidia_gr::Class::Graphics)?;
+        let layout=crate::nvidia_gr::context_layout(&info,0,1<<32,1<<38).map_err(|_|HostError::Invalid)?;
+        let mut scratch=alloc::vec::Vec::new();
+        scratch.try_reserve(4).map_err(|_|HostError::NoMemory)?;
+        for region in layout.iter().flatten().filter(|r|(3..=6).contains(&r.id)) {
+            let backing=self.render_bootstrap.as_mut().unwrap();
+            backing.registrations.try_reserve(1).map_err(|_|HostError::NoMemory)?;
+            let handle=backing.next_handle;
+            if handle>=0xc8000000 {return Err(HostError::NoMemory.into());}
+            let lease=backing.heap.allocate(region.requirement.allocation,region.requirement.alignment).map_err(|_|HostError::NoMemory)?;
+            let physical=lease.address();let bytes=lease.bytes();
+            backing.next_handle+=1;
+            backing.registrations.push((handle,lease)); // ownership precedes RPC
+            self.render_request(wire::rm_scanout_memory(self.control.sequence,client,device,handle,physical,bytes).map_err(Error::GspInit)?)?;
+            clear_owned_vram_backing(self.copy.device,physical,bytes)?;
+            scratch.push((region.id,physical,bytes));
+        }
+        let mut channel=gr_channel::Channel::prepare_with_scratch(self.copy.device,self.copy.host,self.shutdown.domain,self.shutdown.frames,
+            &info,method_bytes,instance,crate::nvidia_gr::Class::Graphics,&scratch)?;
         bind_external_root(self.copy.device,self.copy.host,&mut self.control.queues,&mut self.control.tx,&mut self.control.rx,
             &mut self.control.sequence,client,device,VA,channel.root())?;
         let mut params=[0u8;28];params[8..12].copy_from_slice(&VA.to_le_bytes());params[12..16].copy_from_slice(&wire::ChannelEngine::Graphics.rm_type().to_le_bytes());
@@ -151,7 +173,8 @@ impl RetainedDisplay {
         self.copy.irq.enable_render(self.copy.device,vector)?;
         channel.enable_completion_wake()?;
         self.render_control(GROUP,0xa06c0101,&[1,0,0])?;
-        Ok(Render {channel,live:true,info:render_info,video:None,vram:alloc::vec::Vec::new(),heap,next_vram:0xc7000000,scanout:alloc::vec::Vec::new()})
+        let RenderBacking {heap,registrations,next_handle}=self.render_bootstrap.take().unwrap();
+        Ok(Render {channel,live:true,info:render_info,video:None,vram:alloc::vec::Vec::new(),heap,next_vram:next_handle,scratch_vram:registrations,scanout:alloc::vec::Vec::new()})
     }
     pub fn render_info(&self)->Result<wire::RenderInfo,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
@@ -604,6 +627,11 @@ impl RetainedDisplay {
             let render=self.render.as_mut().unwrap();
             let (_,lease)=render.vram.pop().unwrap();
             render.heap.release(&lease).map_err(|_|HostError::Invalid)?;
+        }
+        // Scratch stays reserved through reset, even after RM aliases retire.
+        for index in 0..self.render.as_ref().unwrap().scratch_vram.len() {
+            let handle=self.render.as_ref().unwrap().scratch_vram[index].0;
+            self.render_request(wire::rm_free(self.control.sequence,self.control.client,self._rm_state.0,handle).map_err(Error::GspInit)?)?;
         }
         for object in [MEMORY,VA] {self.render_request(wire::rm_free(self.control.sequence,self.control.client,self._rm_state.0,object).map_err(Error::GspInit)?)?;}
         self.render.as_mut().unwrap().live=false;Ok(())

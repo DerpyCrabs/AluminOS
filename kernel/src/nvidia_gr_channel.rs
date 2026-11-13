@@ -32,6 +32,12 @@ impl Channel {
         host:&'static crate::acpi_host::BootstrapHost,domain:&'static crate::dma::Domain<'static,'static>,
         frames:&'static crate::frame_owner::Frames,info:&[u8],method_bytes:usize,
         instance:u64,class:gr::Class)->Result<Self,Error> {
+        Self::prepare_with_scratch(device,host,domain,frames,info,method_bytes,instance,class,&[])
+    }
+    pub(super) fn prepare_with_scratch(device:&'static crate::pci_device::Device<'static>,
+        host:&'static crate::acpi_host::BootstrapHost,domain:&'static crate::dma::Domain<'static,'static>,
+        frames:&'static crate::frame_owner::Frames,info:&[u8],method_bytes:usize,
+        instance:u64,class:gr::Class,scratch:&[(u16,u64,u64)])->Result<Self,Error> {
         if method_bytes==0 || method_bytes>1<<20 || instance==0 || instance&65535!=0
             || instance.checked_add(8192).is_none_or(|end|end>1<<37) {return Err(HostError::Invalid.into());}
         let allocate=|bytes:usize|->Result<RetainedBuffer,Error> {
@@ -57,7 +63,7 @@ impl Channel {
         windows.validate().map_err(|_|HostError::Invalid)?;
         let reserved=[vm::Reservation {va:windows.shared,bytes:gr::ComputeWindows::BYTES},
             vm::Reservation {va:windows.local,bytes:gr::ComputeWindows::BYTES}];
-        let context=gr_context::Context::prepare(domain,frames,info,0,&mappings,&reserved,1<<32,1<<38)?;
+        let context=gr_context::Context::prepare_with_scratch(domain,frames,info,0,&mappings,&reserved,1<<32,1<<38,scratch)?;
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,compute_engine:None,copy_engine:None,token:None,
             entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),vram:alloc::vec::Vec::new(),views:alloc::vec::Vec::new(),retained_scanout:alloc::vec::Vec::new(),
             #[cfg(feature="test-nvidia-compute")] probe_alias:None,

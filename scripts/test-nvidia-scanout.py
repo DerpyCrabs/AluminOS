@@ -9,7 +9,7 @@ pending=source[source.index('enum PendingScanout {'):source.index('#[cfg(not(tes
 start=source.index('    fn poll_commit(')
 poll=source[start:source.index('    fn begin_image(',start)]
 display=(root/'kernel/src/nvidia_display.rs').read_text()
-a=display.index('pub fn presentation_progress(')
+a=display.rfind('#[derive',0,display.index('pub enum PresentMode'))
 progress=display[a:display.index('\n}',a)+2]
 fixture=r'''
 #![allow(dead_code)]
@@ -42,7 +42,7 @@ impl ScanoutDisplay {
  fn observe(&self,kind:u64,value:u64){self.observed.borrow_mut().push((kind,value));}
  fn submit_flip(&mut self,next:usize)->Result<(),Error>{
   self.submits+=1;self.failed=false;
-  self.pending=Some(PendingScanout::Flip{next,offset:1024,begun:false,
+  self.pending=Some(PendingScanout::Flip{next,offset:1024,begun:false,mode:nvidia_display::PresentMode::Fifo,
    completion:nvidia_ce::ValueCompletion::new(4,self.commands.host.0.get(),100,4)});Ok(())
  }
 '''+poll+r'''

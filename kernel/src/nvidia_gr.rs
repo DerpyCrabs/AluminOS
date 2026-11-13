@@ -249,3 +249,75 @@ pub fn fifo_batch(pushes:&[Push],completion:Push,put:u32,out:&mut [[u32;2]])->Re
     }
     Ok((put+out.len() as u32)%512)
 }
+
+/// GPU-only scratch has no CPU aliases after initialization. Physical access
+/// remains uncached, matching RM initialization policy; the GPU VA uses VRAM.
+pub fn scratch_vram_entry(id:u16,physical:u64,va:u64,r:Requirement)->Result<[u8;32],Error> {
+    if !(3..=6).contains(&id) || physical.checked_add(r.allocation).is_none_or(|end|end>1<<37) {
+        return Err(Error::Address);
+    }
+    let mut entry=promote_entry(id,physical,va,r,false)?;
+    entry[24..28].copy_from_slice(&4u32.to_le_bytes());
+    Ok(entry)
+}
+
+/// Validate a complete graphics scratch placement before constructing any PTE.
+/// Empty placement is reserved for callers explicitly choosing the RAM path.
+pub fn validate_scratch(layout:&[Option<ContextRegion>;8],scratch:&[(u16,u64,u64)])->Result<(),Error> {
+    for (i,&(id,physical,bytes)) in scratch.iter().enumerate() {
+        let region=layout.iter().flatten().find(|r|r.id==id).ok_or(Error::Address)?;
+        if !(3..=6).contains(&id) || scratch[..i].iter().any(|r|r.0==id)
+            || physical==0 || physical&65535!=0 || physical&(region.requirement.alignment-1)!=0
+            || bytes<region.requirement.allocation || bytes&65535!=0
+            || physical.checked_add(bytes).is_none_or(|end|end>1<<37) {
+            return Err(Error::Address);
+        }
+    }
+    if layout.iter().flatten().any(|r|(3..=6).contains(&r.id) && !scratch.iter().any(|s|s.0==r.id)) {
+        return Err(Error::Address);
+    }
+    // Distinct IDs cannot alias physical scratch allocations.
+    for (i,&(_,physical,bytes)) in scratch.iter().enumerate() {
+        if scratch[..i].iter().any(|&(_,at,len)|physical<at+len && at<physical+bytes) {return Err(Error::Address);}
+    }
+    Ok(())
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum ContextPlacement {Ram,Vram(u64)}
+pub fn context_placement(id:u16,scratch:&[(u16,u64,u64)])->ContextPlacement {
+    match scratch.iter().find(|s|s.0==id) {
+        Some(&(_,physical,_))=>ContextPlacement::Vram(physical),
+        None=>ContextPlacement::Ram,
+    }
+}
+
+/// Serialized PRAMIN initialization. Each clear operation is bounded by one
+/// 64 KiB aperture and must zero/read back exactly the requested byte count.
+pub trait VramClearIo {
+    type Error;
+    fn invalid()->Self::Error;
+    fn read_window(&mut self)->Result<u32,Self::Error>;
+    fn write_window(&mut self,value:u32)->Result<(),Self::Error>;
+    fn clear_window(&mut self,bytes:usize)->Result<(),Self::Error>;
+}
+pub fn clear_vram_range<T:VramClearIo>(io:&mut T,address:u64,bytes:u64)->Result<(),T::Error> {
+    if address==0 || address&65535!=0 || bytes==0 || bytes&3!=0
+        || address.checked_add(bytes).is_none_or(|end|end>1<<37) {return Err(T::invalid());}
+    let saved=io.read_window()?;
+    let result=(|| {
+        let mut offset=0;
+        while offset<bytes {
+            let window=(saved&0xfc000000)|(((address+offset)>>16) as u32);
+            io.write_window(window)?;
+            if io.read_window()?!=window {return Err(T::invalid());}
+            let count=(bytes-offset).min(65536) as usize;
+            io.clear_window(count)?;
+            offset+=count as u64;
+        }
+        Ok(())
+    })();
+    // A failed selection/readback/clear still restores the original mapping.
+    io.write_window(saved)?;
+    if io.read_window()?!=saved {return Err(T::invalid());}
+    result
+}
