@@ -22,13 +22,18 @@ def motion_fixture():
 
 class BrowserCycles(unittest.TestCase):
     def test_explicit_diagnostic_does_not_change_default_reset_gate(self):
-        self.assertEqual(v.browser_cycle_count(True,False,None),2)
-        self.assertEqual(v.browser_cycle_count(True,False,1),1)
-        self.assertEqual(v.browser_cycle_count(True,False,2),2)
-        self.assertEqual(v.browser_cycle_count(True,True,None),1)
-        self.assertEqual(v.browser_cycle_count(True,True,1),1)
+        self.assertEqual(v.gpu_cycle_count(True,False,None),2)
+        self.assertEqual(v.gpu_cycle_count(False,False,None,mesa=True),2)
+        self.assertEqual(v.gpu_cycle_count(False,False,1,mesa=True),1)
+        self.assertEqual(v.gpu_cycle_count(False,False,2,mesa=True),2)
+        for value in (0,3,True,"1"):
+            with self.assertRaises(ValueError):v.gpu_cycle_count(False,False,value,mesa=True)
+        self.assertEqual(v.gpu_cycle_count(True,False,1),1)
+        self.assertEqual(v.gpu_cycle_count(True,False,2),2)
+        self.assertEqual(v.gpu_cycle_count(True,True,None),1)
+        self.assertEqual(v.gpu_cycle_count(True,True,1),1)
         for args in [(False,False,1),(True,True,2),(True,False,0),(True,False,3),(True,False,True)]:
-            with self.subTest(args=args),self.assertRaises(ValueError):v.browser_cycle_count(*args)
+            with self.subTest(args=args),self.assertRaises(ValueError):v.gpu_cycle_count(*args)
 
 
 class AssignmentTests(unittest.TestCase):

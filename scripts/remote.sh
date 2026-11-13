@@ -99,8 +99,8 @@ if [[ ( "$action" == vfio || "$action" == vfio-setup || ( "$action" == run && ( 
     echo 'VFIO timeout must be 1..300 seconds per cycle' >&2; exit 2
 fi
 if [[ -n ${ALUMINOS_VFIO_CYCLES:-} ]]; then
-    if [[ "$action:$image_case" != run:browser-nvidia || ! "$ALUMINOS_VFIO_CYCLES" =~ ^[12]$ ]]; then
-        echo 'ALUMINOS_VFIO_CYCLES requires browser-nvidia run and 1 or 2' >&2; exit 2
+    if [[ "$action" != run || ( "$image_case" != browser-nvidia && "$image_case" != mesa-nvidia ) || ! "$ALUMINOS_VFIO_CYCLES" =~ ^[12]$ ]]; then
+        echo 'ALUMINOS_VFIO_CYCLES requires browser-nvidia or mesa-nvidia run and 1 or 2' >&2; exit 2
     fi
     if [[ ${ALUMINOS_VFIO_BROWSER_OBSERVE:-0} == 1 && "$ALUMINOS_VFIO_CYCLES" != 1 ]]; then
         echo 'Browser observation requires one cycle' >&2; exit 2
@@ -239,6 +239,7 @@ if [[ "$2" == run && "${5:-}" == vkquake ]]; then
 fi
 if [[ "$2" == run && "${5:-}" == mesa-nvidia ]]; then
     skia_args=()
+    if [[ -n ${ALUMINOS_VFIO_CYCLES:-} ]]; then skia_args+=(--cycles "$ALUMINOS_VFIO_CYCLES"); fi
     case "${ALUMINOS_SKIA_BUILD:-0}" in
         0) ;; 1) skia_args+=(--require-skia);; *) echo 'Invalid Skia selector' >&2; exit 2;;
     esac

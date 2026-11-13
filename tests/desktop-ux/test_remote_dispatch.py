@@ -10,6 +10,20 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class DispatchTests(unittest.TestCase):
+    def test_explicit_gpu_cycles_are_limited_to_supported_runs(self):
+        for profile in ('browser-nvidia', 'mesa-nvidia'):
+            for cycles in ('1', '2'):
+                _, calls = self.dispatch('run', '--target', 'x86_64', '--case', profile,
+                    overrides={'ALUMINOS_VFIO_ESP': '/frozen/fat', 'ALUMINOS_VFIO_CYCLES': cycles})
+                self.assertIn('mind', calls)
+        for action, profile, cycles in [('build', 'mesa-nvidia', '1'),
+                ('run', 'vkquake', '1'), ('run', 'mesa-nvidia', '0'),
+                ('run', 'mesa-nvidia', '3')]:
+            result, calls = self.dispatch(action, '--target', 'x86_64', '--case', profile,
+                overrides={'ALUMINOS_VFIO_CYCLES': cycles})
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(calls, [])
+
     def dispatch(self, *arguments, overrides=None):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
@@ -75,7 +89,8 @@ class DispatchTests(unittest.TestCase):
         self.assertIn('spark-2', calls)
 
     def test_x86_desktop_build_reaches_the_existing_sdk_runner(self):
-        result,calls=self.dispatch('build','--target','x86_64','--case','browser-desktop-media')
+        result,calls=self.dispatch('build','--target','x86_64','--case','browser-desktop-media',
+            overrides={'ALUMINOS_CURRENT_ENGINE': '/current/manifest.json@' + 'a' * 64})
         self.assertNotEqual(result.returncode,0)
         self.assertIn('spark-2',calls)
 

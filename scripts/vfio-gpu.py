@@ -1795,10 +1795,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             qmp_path.unlink(missing_ok=True)
 
 
-def browser_cycle_count(browser,observe,requested):
+def gpu_cycle_count(browser,observe,requested,mesa=False):
     if requested is not None:
-        if not browser or type(requested) is not int or requested not in (1,2):
-            raise ValueError('cycles requires browser mode and 1 or 2')
+        if not (browser or mesa) or type(requested) is not int or requested not in (1,2):
+            raise ValueError('cycles requires browser or Mesa mode and 1 or 2')
         if observe and requested!=1:
             raise ValueError('browser observation requires one cycle')
         return requested
@@ -1896,7 +1896,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--seconds', type=int, default=15)
-    p.add_argument('--cycles', type=int, choices=(1,2), help='explicit browser reset cycles; default 2, or 1 for observation')
+    p.add_argument('--cycles', type=int, choices=(1,2), help='explicit browser/Mesa reset cycles; default 2, or 1 for observation')
     p.add_argument('--browser-observe', nargs='?', const='motion', choices=('motion','audio'), default=False, help='hold qualified browser for motion or HDMI/DP audio observation until explicitly released')
     p.add_argument('--observation-video', type=Path, help='temporary user media for audio observation only; never a qualification fixture')
     p.add_argument('--browser-windows', action='store_true', help='resize, open an overlapping browser and close it through native chrome')
@@ -1920,7 +1920,7 @@ def main():
     p.add_argument('--game-gpu-timing',type=int,choices=(0,1),default=0)
     p.add_argument('--linux-game',type=Path,help='authenticated owned Linux comparison image selector')
     opts = p.parse_args()
-    try: cycles=browser_cycle_count(opts.browser,opts.browser_observe,opts.cycles)
+    try: cycles=gpu_cycle_count(opts.browser,opts.browser_observe,opts.cycles,mesa=opts.native_mesa)
     except ValueError as error:p.error(str(error))
     if opts.browser_profile and (not opts.browser or cycles!=2 or opts.browser_observe or opts.browser_video or opts.browser_scroll or opts.browser_windows or opts.browser_animation):p.error('browser-profile requires exclusive browser mode and exactly two cycles')
     if opts.require_skia and not opts.native_mesa:p.error('require-skia requires native-mesa')
