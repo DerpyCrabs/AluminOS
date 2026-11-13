@@ -58,7 +58,8 @@ class GameContract(unittest.TestCase):
 
     def test_gameplay_driver_uses_qmp_key_names(self):
         class QMP:
-            serial='';line='';index=0;shift=False;console_waiting=False
+            serial='';line='';index=0;shift=False;console_waiting=False;clock=0
+            def __init__(self):self.held={}
             def call(self,command,args):
                 self_test.assertEqual(command,'input-send-event')
                 for event in args['events']:
@@ -66,7 +67,10 @@ class GameContract(unittest.TestCase):
                     data=event['data'];name=data['key']['data']
                     self_test.assertIn(name,set('abcdefghijklmnopqrstuvwxyz0123456789')|{'spc','ret','grave_accent','f12','shift','minus'})
                     if name=='shift':self.shift=data['down'];continue
-                    if not data['down']:continue
+                    if not data['down']:
+                        self_test.assertGreaterEqual(self.clock-self.held.pop(name),.019, 'guest must observe a key hold')
+                        continue
+                    self.held[name]=self.clock
                     self_test.assertFalse(self.console_waiting, 'input before console transition settled')
                     if name=='ret':
                         if self.line=='viewpos':
@@ -78,6 +82,7 @@ class GameContract(unittest.TestCase):
                     else:self.line+=' ' if name=='spc' else '_' if name=='minus' and self.shift else name
         self_test=self;qmp=QMP()
         def advance(seconds):
+            qmp.clock+=seconds
             if seconds>=.2:qmp.console_waiting=False
         with tempfile.TemporaryDirectory() as root,patch('input_check.time.sleep',side_effect=advance):
             self.assertTrue(exercise(qmp,lambda:qmp.serial,Path(root))['verified'])

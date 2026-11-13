@@ -23,7 +23,12 @@ def exercise(qmp,read_serial,directory):
     def key(name,down):
         qmp.call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]})
     def tap(name):
-        key(name,True);key(name,False);time.sleep(.05)
+        # Let the guest observe the make before the break. Back-to-back QMP
+        # acknowledgements do not prove delivery to its keyboard event loop.
+        key(name,True)
+        try:time.sleep(.02)
+        finally:key(name,False)
+        time.sleep(.03)
     def toggle_console():
         tap('grave_accent');time.sleep(.2)
 
