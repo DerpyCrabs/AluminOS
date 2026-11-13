@@ -117,7 +117,8 @@ bool aluminos_nvk_wsi_presenter_qualify(VkDevice device,VkQueue queue)
    VkSwapchainCreateInfoKHR info={.sType=VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
       .imageExtent={mode.width,mode.height},.presentMode=VK_PRESENT_MODE_FIFO_KHR};
    if(aluminos_nvk_wsi_presenter(device,0,&info,&consumer)!=VK_SUCCESS)return false;
-   VkImage image=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;
+   VkImage images[2]={VK_NULL_HANDLE,VK_NULL_HANDLE};
+   VkDeviceMemory memories[2]={VK_NULL_HANDLE,VK_NULL_HANDLE};
    VkCommandPool pool=VK_NULL_HANDLE;VkCommandBuffer command=VK_NULL_HANDLE;
    unsigned char *pixels=NULL;
    bool ok=false;
@@ -125,8 +126,11 @@ bool aluminos_nvk_wsi_presenter_qualify(VkDevice device,VkQueue queue)
    VkImageCreateInfo create={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
       .format=VK_FORMAT_B8G8R8A8_UNORM,.extent={mode.width,mode.height,1},.mipLevels=1,.arrayLayers=1,
       .samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,
-      .usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,.sharingMode=VK_SHARING_MODE_EXCLUSIVE};
-   CHECK(aluminos_nvk_swapchain_image_create(device,&create,&image,&memory));
+      .usage=VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .sharingMode=VK_SHARING_MODE_EXCLUSIVE};
+   CHECK(aluminos_nvk_swapchain_image_create(device,&create,&images[0],&memories[0]));
+   create.format=VK_FORMAT_R8G8B8A8_UNORM;
+   CHECK(aluminos_nvk_swapchain_image_create(device,&create,&images[1],&memories[1]));
    VkCommandPoolCreateInfo pool_info={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
       .flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,.queueFamilyIndex=0};
    CHECK(vk->CreateCommandPool(device,&pool_info,NULL,&pool));
@@ -135,17 +139,19 @@ bool aluminos_nvk_wsi_presenter_qualify(VkDevice device,VkQueue queue)
    CHECK(vk->AllocateCommandBuffers(device,&allocation,&command));
    size_t stride=(size_t)mode.width*4,bytes=stride*mode.height;
    pixels=malloc(bytes);if(!pixels)goto done;
-   for(unsigned cycle=0;cycle<3;cycle++) {
+   /* BGRA exercises direct copy; RGBA exercises the conversion compositor. */
+   for(unsigned cycle=0;cycle<6;cycle++) {
+      VkImage image=images[cycle/3];unsigned color_index=cycle%3;
       CHECK(vk->ResetCommandBuffer(command,0));
       VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
       CHECK(vk->BeginCommandBuffer(command,&begin));
       VkImageMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-         .oldLayout=cycle?VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:VK_IMAGE_LAYOUT_UNDEFINED,
+         .oldLayout=color_index?VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:VK_IMAGE_LAYOUT_UNDEFINED,
          .newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,.srcAccessMask=VK_ACCESS_MEMORY_READ_BIT,
          .dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
          .dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.image=image,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
       vk->CmdPipelineBarrier(command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&barrier);
-      VkClearColorValue color={.float32={cycle==0,cycle==1,cycle==2,1}};
+      VkClearColorValue color={.float32={color_index==0,color_index==1,color_index==2,1}};
       vk->CmdClearColorImage(command,image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&color,1,&barrier.subresourceRange);
       barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
       barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT;
@@ -161,15 +167,15 @@ bool aluminos_nvk_wsi_presenter_qualify(VkDevice device,VkQueue queue)
       struct presenter *p=consumer.context;
       CHECK(aluminos_nvk_scene_readback(p->scene,pixels,bytes,stride));
       for(size_t i=0;i<bytes;i+=4)
-         if(pixels[i]!=(cycle==2?255:0) || pixels[i+1]!=(cycle==1?255:0) ||
-            pixels[i+2]!=(cycle==0?255:0) || pixels[i+3]!=255)goto done;
+         if(pixels[i]!=(color_index==2?255:0) || pixels[i+1]!=(color_index==1?255:0) ||
+            pixels[i+2]!=(color_index==0?255:0) || pixels[i+3]!=255)goto done;
    }
    ok=true;
 done:
    (void)vk->QueueWaitIdle(queue);
    consumer.disconnect(consumer.context);
    if(pool)vk->DestroyCommandPool(device,pool,NULL);
-   if(image)aluminos_nvk_swapchain_image_destroy(device,image,memory);
+   for(unsigned i=0;i<2;i++)if(images[i])aluminos_nvk_swapchain_image_destroy(device,images[i],memories[i]);
    free(pixels);return ok;
 #undef CHECK
 }

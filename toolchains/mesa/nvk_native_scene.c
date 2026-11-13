@@ -400,6 +400,43 @@ VkResult aluminos_nvk_scene_upload(struct aluminos_nvk_scene *s, struct aluminos
    return result;
 }
 
+static bool record_direct_present_copy(struct aluminos_nvk_scene *s,
+   const struct aluminos_nvk_scene_draw *draws,uint32_t count)
+{
+   bool direct = count == 1 && draws[0].surface && draws[0].surface->present_image &&
+      draws[0].x == 0 && draws[0].y == 0 &&
+      draws[0].width == target(s)->width && draws[0].height == target(s)->height &&
+      draws[0].source_x == 0 && draws[0].source_y == 0 &&
+      draws[0].surface->texture.width == target(s)->width &&
+      draws[0].surface->texture.height == target(s)->height &&
+      draws[0].color[0] == 1 && draws[0].color[1] == 1 &&
+      draws[0].color[2] == 1 && draws[0].color[3] == 1 &&
+      nvk_image_from_handle(draws[0].surface->texture.image)->vk.format == output_scanout(s,s->current_output)->info.format &&
+      (nvk_image_from_handle(draws[0].surface->texture.image)->vk.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   if (!direct) return false;
+   VkImageMemoryBarrier source={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+      .srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT,.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT,
+      .oldLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+      .image=draws[0].surface->texture.image,
+      .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+   VK(s)->CmdPipelineBarrier(s->cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+      0,0,NULL,0,NULL,1,&source);
+   if (s->timestamps) VK(s)->CmdWriteTimestamp(s->cmd,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,s->timestamps,1);
+   VkBufferImageCopy copy={.bufferRowLength=output_scanout(s,s->current_output)->info.pitch/4,
+      .imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},
+      .imageExtent={target(s)->width,target(s)->height,1}};
+   VK(s)->CmdCopyImageToBuffer(s->cmd,source.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      output_scanout(s,s->current_output)->buffer,1,&copy);
+   source.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+   source.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT;
+   source.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+   source.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+   VK(s)->CmdPipelineBarrier(s->cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      0,0,NULL,0,NULL,1,&source);
+   return true;
+}
+
 VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene *s,
    const struct aluminos_nvk_scene_draw *draws, uint32_t count)
 {
@@ -424,34 +461,36 @@ VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene *s,
          .texture = d->surface ? d->surface->set : VK_NULL_HANDLE };
       memcpy(s->draws[i].color, d->color, sizeof(d->color));
    }
-   /* Present waits have already been enqueued on this same queue. Keep all
-    * layout transitions and sampling ordered after them, without a CPU wait. */
-   for (uint32_t i=0;i<count;i++) {
-      struct aluminos_nvk_surface *p=draws[i].surface;
-      if (!p || !p->present_image || p->transitioned) continue;
-      VkImageMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-         .srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT,.dstAccessMask=VK_ACCESS_SHADER_READ_BIT,
-         .oldLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-         .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
-         .image=p->texture.image,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
-      VK(s)->CmdPipelineBarrier(s->cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,NULL,0,NULL,1,&barrier);
-      p->transitioned=true;
+   if (!record_direct_present_copy(s,draws,count)) {
+      /* Present waits have already been enqueued on this same queue. Keep all
+       * layout transitions and sampling ordered after them, without a CPU wait. */
+      for (uint32_t i=0;i<count;i++) {
+         struct aluminos_nvk_surface *p=draws[i].surface;
+         if (!p || !p->present_image || p->transitioned) continue;
+         VkImageMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT,.dstAccessMask=VK_ACCESS_SHADER_READ_BIT,
+            .oldLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+            .image=p->texture.image,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+         VK(s)->CmdPipelineBarrier(s->cmd,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,0,NULL,0,NULL,1,&barrier);
+         p->transitioned=true;
+      }
+      CHECK(aluminos_nvk_compositor_record_target(s->device, s->cmd, &s->compositor, target(s), s->draws, count));
+      for (struct aluminos_nvk_surface *p=s->surfaces;p;p=p->next) if(p->transitioned) {
+         VkImageMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask=VK_ACCESS_SHADER_READ_BIT,.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT,
+            .oldLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+            .image=p->texture.image,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+         VK(s)->CmdPipelineBarrier(s->cmd,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,NULL,0,NULL,1,&barrier);
+         p->transitioned=false;
+      }
+      if (s->timestamps) VK(s)->CmdWriteTimestamp(s->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->timestamps, 1);
+      VkBufferImageCopy copy = { .bufferRowLength = output_scanout(s,s->current_output)->info.pitch / 4,
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .imageExtent = {target(s)->width, target(s)->height, 1} };
+      VK(s)->CmdCopyImageToBuffer(s->cmd, target(s)->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output_scanout(s,s->current_output)->buffer, 1, &copy);
    }
-   CHECK(aluminos_nvk_compositor_record_target(s->device, s->cmd, &s->compositor, target(s), s->draws, count));
-   for (struct aluminos_nvk_surface *p=s->surfaces;p;p=p->next) if(p->transitioned) {
-      VkImageMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-         .srcAccessMask=VK_ACCESS_SHADER_READ_BIT,.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT,
-         .oldLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,.newLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-         .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
-         .image=p->texture.image,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
-      VK(s)->CmdPipelineBarrier(s->cmd,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,0,0,NULL,0,NULL,1,&barrier);
-      p->transitioned=false;
-   }
-   if (s->timestamps) VK(s)->CmdWriteTimestamp(s->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->timestamps, 1);
-   VkBufferImageCopy copy = { .bufferRowLength = output_scanout(s,s->current_output)->info.pitch / 4,
-      .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-      .imageExtent = {target(s)->width, target(s)->height, 1} };
-   VK(s)->CmdCopyImageToBuffer(s->cmd, target(s)->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output_scanout(s,s->current_output)->buffer, 1, &copy);
    VkMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT };
    VK(s)->CmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,

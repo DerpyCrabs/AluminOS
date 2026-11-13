@@ -65,7 +65,7 @@ VkResult aluminos_wsi_chain_create(VkInstance instance, const VkSwapchainCreateI
       .imageType=VK_IMAGE_TYPE_2D,.format=info->imageFormat,
       .extent={info->imageExtent.width,info->imageExtent.height,1},
       .mipLevels=1,.arrayLayers=1,.samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,
-      .usage=info->imageUsage | VK_IMAGE_USAGE_SAMPLED_BIT,
+      .usage=info->imageUsage | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
       .sharingMode=VK_SHARING_MODE_EXCLUSIVE,.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED};
    for (uint32_t i=0;i<info->minImageCount;i++) {
       result=ops->create(ops->context,&image,&chain->images[i].image,&chain->images[i].memory);
