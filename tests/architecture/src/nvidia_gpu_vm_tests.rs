@@ -331,3 +331,77 @@ fn leaf_batch_reuses_paths_but_checks_every_mapping_and_region_boundary() {
     let mut batch=vm::LeafBatch::new(&mut m,root).unwrap();
     assert_eq!(batch.is_unmapped(base),Err(vm::Error::Overlap));
 }
+
+#[test]
+fn gpu_vm_big_leaves_match_mit_dual_pde_vectors_and_keep_retired_tables_owned() {
+    use vm::Tables;
+    struct Model {pages:std::collections::BTreeMap<u64,[u64;512]>,next:u64,remaining:usize}
+    impl vm::Tables for Model {
+        fn read(&self,a:u64)->Result<u64,vm::Error> {
+            if a&7!=0 {return Err(vm::Error::Address);}
+            self.pages.get(&(a&!4095)).map(|p|p[((a&4095)/8) as usize]).ok_or(vm::Error::Bounds)
+        }
+        fn write(&mut self,a:u64,v:u64)->Result<(),vm::Error> {
+            if a&7!=0 {return Err(vm::Error::Address);}
+            self.pages.get_mut(&(a&!4095)).ok_or(vm::Error::Bounds)?[((a&4095)/8) as usize]=v;Ok(())
+        }
+        fn allocate(&mut self)->Result<u64,vm::Error> {
+            if self.remaining==0 {return Err(vm::Error::Bounds);}
+            self.remaining-=1;self.next+=4096;self.pages.insert(self.next,[0;512]);Ok(self.next)
+        }
+    }
+    let root=0x1000000;let va=0x400000;
+    let mut m=Model {pages:[(root,[0;512])].into(),next:root,remaining:32};
+    let first=vm::Page {physical:0x20000000,aperture:Aperture::Vram,kind:0};
+    let second=vm::Page {physical:0x20010000,..first};
+    {
+        let mut batch=vm::LeafBatch::with_size(&mut m,root,vm::LeafSize::Big64K).unwrap();
+        batch.replace(va,None,Some(first)).unwrap();
+        batch.replace(va+65536,None,Some(second)).unwrap();
+        assert!(batch.replace(va,None,Some(first)).is_err());
+        assert!(batch.replace(va+4096,None,Some(first)).is_err());
+    }
+    // Independent expected vectors from MIT gp100 dev_mmu.h and GA10X layout:
+    // PD0 dual BIG half0, SMALL half8; BIG system address shift8/fieldbit4;
+    // full4KiB table alignment permits same pointer numeric encoding as SMALL.
+    let pd0=root+3*4096;let big=root+4*4096;
+    assert_eq!(m.read(pd0+2*16),Ok(0x10040c));
+    assert_eq!(m.read(pd0+2*16+8),Ok(0));
+    assert_eq!(m.read(big),Ok(0x02000001));
+    assert_eq!(m.read(big+8),Ok(0x02001001));
+    assert_eq!(vm::walk_leaf_sized(&mut m,root,va+65536,false,vm::LeafSize::Big64K),Ok(Some(big+8)));
+    assert!(vm::grow_leaf(&mut m,root,va,true).is_err());
+    // A different PD0 span can retain small pages alongside the big mapping.
+    let small=vm::Page::coherent(0x30000000);
+    vm::LeafBatch::new(&mut m,root).unwrap().replace(va+(1<<21),None,Some(small)).unwrap();
+    assert_eq!(m.read(pd0+3*16),Ok(0));
+    assert_ne!(m.read(pd0+3*16+8),Ok(0));
+    {
+        let mut batch=vm::LeafBatch::with_size(&mut m,root,vm::LeafSize::Big64K).unwrap();
+        assert!(batch.replace(va,Some(second),None).is_err());
+        batch.replace(va,Some(first),None).unwrap();
+        batch.replace(va+65536,Some(second),None).unwrap();
+        for offset in (0..1<<21).step_by(65536) {assert!(batch.is_unmapped(va+offset).unwrap());}
+    }
+    let retained=m.pages.len();
+    // SameVA may change leaf granularity only after all big leaves disappear.
+    vm::LeafBatch::new(&mut m,root).unwrap().replace(va,None,Some(small)).unwrap();
+    assert_eq!(m.read(pd0+2*16),Ok(0));
+    assert_ne!(m.read(pd0+2*16+8),Ok(0));
+    assert_eq!(m.pages.len(),retained+1);assert!(m.pages.contains_key(&big));
+    assert!(vm::walk_leaf_sized(&mut m,root,va,false,vm::LeafSize::Big64K).is_err());
+    vm::LeafBatch::new(&mut m,root).unwrap().replace(va,Some(small),None).unwrap();
+    let retained=m.pages.len();
+    vm::LeafBatch::with_size(&mut m,root,vm::LeafSize::Big64K).unwrap().replace(va,None,Some(first)).unwrap();
+    assert_eq!(m.pages.len(),retained+1);
+    // Existing PDB invalidate carries system membar/global acknowledgement.
+    assert_eq!(vm::invalidate_pdb(root),Ok([0x10002,0,0x800000c1]));
+    let count=m.pages.len();
+    let misaligned=vm::Page {physical:0x20001000,..first};
+    assert!(vm::LeafBatch::with_size(&mut m,root,vm::LeafSize::Big64K).unwrap().replace(1<<38,None,Some(misaligned)).is_err());
+    assert_eq!(m.pages.len(),count); // validation before directory publication
+    m.remaining=0;
+    assert!(vm::walk_leaf_sized(&mut m,root,1<<38,true,vm::LeafSize::Big64K).is_err());
+    assert_eq!(m.pages.len(),count); // failed allocation never frees existing tables
+    for kind in [7,8,0x0d,255] {assert!(vm::Page {kind,..first}.entry_for(vm::LeafSize::Big64K).is_err());}
+}

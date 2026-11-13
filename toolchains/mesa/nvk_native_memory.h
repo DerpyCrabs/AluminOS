@@ -3,6 +3,7 @@
 #define ALUMINOS_NVK_NATIVE_MEMORY_H
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include "vulkan/vulkan_core.h"
 struct nvkmd_dev;
 struct nvkmd_pdev;
@@ -10,12 +11,25 @@ struct aluminos_nvk_identity {
    uint32_t chipset, device_id, revision, domain, bus, device, function;
    uint32_t classes[6];
 };
+/* Describes firmware policy only; no compressed-allocation capability yet. */
+struct aluminos_nvk_compression {
+   uint32_t mode, flags, page_size, page_shift, ltc_count, lts_per_ltc, ram_type, reserved;
+   uint64_t l2_cache_bytes;
+};
+#ifdef __cplusplus
+static_assert(sizeof(struct aluminos_nvk_compression)==40,"native compression ABI");
+static_assert(offsetof(struct aluminos_nvk_compression,l2_cache_bytes)==32,"native compression ABI offset");
+#else
+_Static_assert(sizeof(struct aluminos_nvk_compression)==40,"native compression ABI");
+_Static_assert(offsetof(struct aluminos_nvk_compression,l2_cache_bytes)==32,"native compression ABI offset");
+#endif
 struct aluminos_nvk_render_info {
    uint8_t name[64];
    uint32_t sm, tpc_count, mp_per_tpc, max_warps_per_mp, gpc_count;
    struct aluminos_nvk_identity identity;
    struct { uint64_t physical, heap, free, mappable; } memory;
    uint64_t native_heap;
+   struct aluminos_nvk_compression compression;
 };
 /* Synchronous borrowed owner. Callbacks must not unwind across C. CPU mappings
  * stay valid until free; command and host accesses obey Vulkan synchronization. */

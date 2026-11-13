@@ -192,3 +192,59 @@ fn copy_release_uses_nvk_subchannel_and_flushes_without_an_extra_transfer() {
         assert!(ce::release(class,sub,address,1).is_err());
     }
 }
+
+#[test]
+fn nvidia_ce_raw_scrub_uses_virtual_byte_zero_and_disables_plc() {
+    // Independent C7B5 method-address/field decoder, not encoder helper calls.
+    let destination=0x123456780000u64;
+    let words=ce::scrub_virtual(0x1c7b5,4,destination,65536).unwrap();
+    let mut regs=[0u32;0x710/4];
+    let mut cursor=0;
+    let mut methods=Vec::new();
+    while cursor<words.len() {
+        let h=words[cursor];cursor+=1;
+        assert_eq!(h>>29,1);
+        assert_eq!((h>>13)&7,4);
+        let count=((h>>16)&0x1fff) as usize;
+        let first=((h&0x1fff)*4) as usize;
+        assert!(count>0 && cursor+count<=words.len());
+        for i in 0..count {
+            let method=first+i*4;
+            regs[method/4]=words[cursor+i];methods.push(method);
+        }
+        cursor+=count;
+    }
+    assert_eq!(methods,[0x700,0x708,0x264,0x408,0x40c,0x418,0x300]);
+    assert_eq!(regs[0],0); // no SET_OBJECT in an already-bound stream
+    assert_eq!(regs[0x700/4],0); // constA zero
+    assert_eq!(regs[0x708/4],4); // DST_X constA; size1byte,count1
+    assert_eq!(regs[0x264/4]&3,0); // localFB
+    assert_eq!((u64::from(regs[0x408/4])<<32)|u64::from(regs[0x40c/4]),destination);
+    assert_eq!(regs[0x418/4],65536);
+    let launch=regs[0x300/4];
+    assert_eq!(launch&3,2); // nonpipelined
+    assert_eq!((launch>>7)&3,3); // pitchedsrc+dst
+    assert_eq!(launch&(1<<9),0); // single line
+    assert_ne!(launch&(1<<10),0); // remap
+    assert_eq!(launch&((1<<12)|(1<<13)),0); // virtual, no physical bypass
+    assert_ne!(launch&(1<<26),0); // DISABLE_PLC
+    assert_eq!(launch&(4|0x18|0x60),0); // completion owned by channel tail
+    let release=ce::release(0x1c7b5,4,0x8000,1).unwrap();
+    assert_eq!(release[7]&0x1f,12); // SYSflush + onewordrelease
+    assert_eq!(release[7]&(1<<25),0); // SYS not GL
+}
+
+#[test]
+fn nvidia_ce_raw_scrub_rejects_wrong_class_subchannel_and_outside_extents() {
+    for class in [0xc6b5,0xc8b5,0x1fc7b5] {assert!(ce::scrub_virtual(class,4,0x10000,65536).is_err());}
+    assert!(ce::scrub_virtual(0xc7b5,8,0x10000,65536).is_err());
+    for bytes in [0,1,65535,65537,0x1_0000_0000,u64::MAX] {
+        assert!(ce::scrub_virtual(0xc7b5,4,0x10000,bytes).is_err());
+    }
+    for address in [0,1,0x10001,1<<49,u64::MAX-65535] {
+        assert!(ce::scrub_virtual(0xc7b5,4,address,65536).is_err());
+    }
+    assert!(ce::scrub_virtual(0xc7b5,0,0x10000,0xffff0000).is_ok());
+    assert!(ce::scrub_virtual(0xc7b5,7,(1<<49)-65536,65536).is_ok());
+    assert!(ce::scrub_virtual(0xc7b5,7,(1<<49)-65536,131072).is_err());
+}

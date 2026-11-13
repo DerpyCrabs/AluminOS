@@ -3,6 +3,16 @@
 //! Callers retain admitted DMA backing and RM memory handles through quiescence.
 #![forbid(unsafe_code)]
 
+/// GA10X dual PD0: small[20:12] or big[20:16], MIT kern_gmmu_fmt_ga10x.c.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum LeafSize {Small4K,Big64K}
+impl LeafSize {
+    pub fn bytes(self)->u64 {match self {Self::Small4K=>4096,Self::Big64K=>65536}}
+    fn shift(self)->u32 {match self {Self::Small4K=>12,Self::Big64K=>16}}
+    fn half(self)->u64 {match self {Self::Small4K=>8,Self::Big64K=>0}}
+    fn count(self)->u64 {match self {Self::Small4K=>512,Self::Big64K=>32}}
+    fn opposite(self)->Self {match self {Self::Small4K=>Self::Big64K,Self::Big64K=>Self::Small4K}}
+}
 pub const TABLE_BYTES: usize = 5 * 4096;
 pub const VA_BASE: u64 = 0x200000;
 pub const VA_LIMIT: u64 = 1<<49;
@@ -138,9 +148,10 @@ pub fn leaf_offset(root:u64,bytes:usize,va:u64,mut read:impl FnMut(usize)->Resul
 pub struct Page {pub physical:u64,pub aperture:Aperture,pub kind:u8}
 impl Page {
     pub fn coherent(physical:u64)->Self {Self {physical,aperture:Aperture::CoherentRam,kind:0}}
-    pub fn entry(self)->Result<u64,Error> {
+    pub fn entry(self)->Result<u64,Error> {self.entry_for(LeafSize::Small4K)}
+    pub fn entry_for(self,size:LeafSize)->Result<u64,Error> {
         let (limit,flags)=match self.aperture {Aperture::Vram=>(1<<37,1),Aperture::CoherentRam=>(1<<40,13)};
-        if self.physical==0 || self.physical&4095!=0 || self.physical>=limit || self.kind>6 {
+        if self.physical==0 || self.physical&(size.bytes()-1)!=0 || self.physical.checked_add(size.bytes()).is_none_or(|end|end>limit) || self.kind>6 {
             return Err(Error::Address);
         }
         Ok((self.physical>>4)|flags|(u64::from(self.kind)<<56))
@@ -153,9 +164,12 @@ pub fn page_entry(physical:u64,aperture:Aperture)->Result<u64,Error> {
 /// Compare the complete old mapping, including aperture and image kind. An
 /// equal physical address alone does not authorize replacing a different leaf.
 pub fn leaf_transition(observed:u64,old:Option<Page>,new:Option<Page>)->Result<u64,Error> {
+    leaf_transition_sized(observed,old,new,LeafSize::Small4K)
+}
+pub fn leaf_transition_sized(observed:u64,old:Option<Page>,new:Option<Page>,size:LeafSize)->Result<u64,Error> {
     if old.is_none() && new.is_none() {return Err(Error::Address);}
-    let expected=old.map_or(Ok(0),Page::entry)?;
-    let value=new.map_or(Ok(0),Page::entry)?;
+    let expected=old.map_or(Ok(0),|p|p.entry_for(size))?;
+    let value=new.map_or(Ok(0),|p|p.entry_for(size))?;
     if observed!=expected {return Err(Error::Overlap);}
     Ok(value)
 }
@@ -188,20 +202,24 @@ pub trait Tables {
 pub struct LeafBatch<'a,T:Tables> {
     tables:&'a mut T,
     root:u64,
-    cached:Option<(u64,u64)>,
+    cached:Option<(u64,u64)>,size:LeafSize,
 }
 impl<'a,T:Tables> LeafBatch<'a,T> {
     pub fn new(tables:&'a mut T,root:u64)->Result<Self,Error> {
         if root==0 || root&4095!=0 || root>=1<<40 {return Err(Error::Address);}
-        Ok(Self {tables,root,cached:None})
+        Self::with_size(tables,root,LeafSize::Small4K)
+    }
+    pub fn with_size(tables:&'a mut T,root:u64,size:LeafSize)->Result<Self,Error> {
+        if root==0 || root&4095!=0 || root>=1<<40 {return Err(Error::Address);}
+        Ok(Self {tables,root,cached:None,size})
     }
     fn entry(&mut self,va:u64,create:bool)->Result<Option<(u64,u64)>,Error> {
-        if va<VA_BASE || va>=VA_LIMIT || va&4095!=0 {return Err(Error::Address);}
-        let region=va>>21;let offset=((va>>12)&511)*8;
+        if va<VA_BASE || va>=VA_LIMIT || va&(self.size.bytes()-1)!=0 {return Err(Error::Address);}
+        let region=va>>21;let offset=((va>>self.size.shift())&(self.size.count()-1))*8;
         let address=if let Some((_,base))=self.cached.filter(|(cached,_)|*cached==region) {
             base+offset
         }else {
-            let Some(address)=walk_leaf(self.tables,self.root,va,create)? else {return Ok(None)};
+            let Some(address)=walk_leaf_sized(self.tables,self.root,va,create,self.size)? else {return Ok(None)};
             self.cached=Some((region,address-offset));
             address
         };
@@ -210,9 +228,9 @@ impl<'a,T:Tables> LeafBatch<'a,T> {
         Ok(Some((address,self.tables.read(address)?)))
     }
     pub fn replace(&mut self,va:u64,old:Option<Page>,new:Option<Page>)->Result<(),Error> {
-        leaf_transition(old.map_or(Ok(0),Page::entry)?,old,new)?;
+        leaf_transition_sized(old.map_or(Ok(0),|p|p.entry_for(self.size))?,old,new,self.size)?;
         let (address,observed)=self.entry(va,old.is_none() && new.is_some())?.ok_or(Error::Address)?;
-        let value=leaf_transition(observed,old,new)?;
+        let value=leaf_transition_sized(observed,old,new,self.size)?;
         self.tables.write(address,value)
     }
     pub fn is_unmapped(&mut self,va:u64)->Result<bool,Error> {
@@ -232,9 +250,29 @@ pub fn lookup_leaf(tables:&mut impl Tables,root:u64,va:u64)->Result<Option<u64>,
     walk_leaf(tables,root,va,false)
 }
 fn walk_leaf(tables:&mut impl Tables,root:u64,va:u64,create:bool)->Result<Option<u64>,Error> {
-    if root==0 || root&4095!=0 || root>=1<<40 || va<VA_BASE || va>=VA_LIMIT || va&4095!=0 {return Err(Error::Address);}
+    walk_leaf_sized(tables,root,va,create,LeafSize::Small4K)
+}
+/// Change PD0 granularity only when every opposite leaf is absent. Directory
+/// storage remains owned even after its pointer is retired; caller invalidates
+/// this PDB before any queue resumes or address/backing can be reused.
+pub fn walk_leaf_sized(tables:&mut impl Tables,root:u64,va:u64,create:bool,size:LeafSize)->Result<Option<u64>,Error> {
+    if root==0 || root&4095!=0 || root>=1<<40 || va<VA_BASE || va>=VA_LIMIT || va&(size.bytes()-1)!=0 {return Err(Error::Address);}
     let mut table=root;let mut visited=[0u64;5];visited[0]=root;
     for (level,(shift,mask,stride,half)) in [(47,3,8,0),(38,511,8,0),(29,511,8,0),(21,255,16,8)].into_iter().enumerate() {
+        let half=if level==3 {size.half()}else{half};
+        if level==3 {
+            let other_at=table+((va>>21)&255)*16+size.opposite().half();
+            let other=tables.read(other_at)?;
+            if other!=0 {
+                if other&255!=12 || other>>36!=0 {return Err(Error::Address);}
+                let other_table=(other&!255)<<4;
+                if visited[..=level].contains(&other_table) {return Err(Error::Overlap);}
+                for index in 0..size.opposite().count() {
+                    if tables.read(other_table+index*8)?!=0 {return Err(Error::Overlap);}
+                }
+                if create {tables.write(other_at,0)?;}
+            }
+        }
         let at=table+((va>>shift)&mask)*stride+half;
         let entry=tables.read(at)?;
         let child=if entry==0 {
@@ -250,7 +288,7 @@ fn walk_leaf(tables:&mut impl Tables,root:u64,va:u64,create:bool)->Result<Option
         if visited[..=level].contains(&child) {return Err(Error::Overlap);}
         visited[level+1]=child;table=child;
     }
-    let leaf=table+((va>>12)&511)*8;
+    let leaf=table+((va>>size.shift())&(size.count()-1))*8;
     tables.read(leaf)?; // ownership of the final table is checked too
     Ok(Some(leaf))
 }

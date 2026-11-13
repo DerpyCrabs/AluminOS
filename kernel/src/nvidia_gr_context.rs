@@ -108,14 +108,20 @@ impl Context {
     /// retains that ownership through unmap and the following invalidation.
     pub(super) unsafe fn set_physical_binding(&mut self,lease:&crate::nvidia_gpu_va::Lease,
         offset:u64,bytes:u64,page:vm::Page,bind:bool)->Result<(),Error> {
+        // SAFETY: caller supplies the same owned extent and idle-VM contract.
+        unsafe {self.set_physical_binding_sized(lease,offset,bytes,page,bind,vm::LeafSize::Small4K)}
+    }
+    pub(super) unsafe fn set_physical_binding_sized(&mut self,lease:&crate::nvidia_gpu_va::Lease,
+        offset:u64,bytes:u64,page:vm::Page,bind:bool,size:vm::LeafSize)->Result<(),Error> {
         let range=self.addresses.subrange(lease,offset,bytes).map_err(|_|HostError::Denied)?;
+        if (range.start|bytes)&(size.bytes()-1)!=0 {return Err(HostError::Invalid.into());}
         let physical=page.physical;
-        page.entry().map_err(|_|HostError::Invalid)?;
-        vm::Page {physical:physical.checked_add(bytes-4096).ok_or(HostError::Invalid)?,..page}.entry().map_err(|_|HostError::Invalid)?;
+        page.entry_for(size).map_err(|_|HostError::Invalid)?;
+        vm::Page {physical:physical.checked_add(bytes-size.bytes()).ok_or(HostError::Invalid)?,..page}.entry_for(size).map_err(|_|HostError::Invalid)?;
         if self.reserved.iter().any(|r|range.start<r.va+r.bytes && r.va<range.end) {return Err(HostError::Denied.into());}
         let root=self.root();let mut idle=IdleTables(self);
-        let mut batch=vm::LeafBatch::new(&mut idle,root).map_err(|_|HostError::Invalid)?;
-        for va in (range.start..range.end).step_by(4096) {
+        let mut batch=vm::LeafBatch::with_size(&mut idle,root,size).map_err(|_|HostError::Invalid)?;
+        for va in (range.start..range.end).step_by(size.bytes() as usize) {
             let page=vm::Page {physical:physical+va-range.start,..page};
             batch.replace(va,if bind {None}else{Some(page)},if bind {Some(page)}else{None}).map_err(|_|HostError::Denied)?;
         }
@@ -124,10 +130,14 @@ impl Context {
     /// Caller has completed invalidation after every unmap. Verify no valid
     /// leaf remains before permitting address reuse, including partial binds.
     pub(super) unsafe fn release_va(&mut self,lease:&crate::nvidia_gpu_va::Lease)->Result<(),Error> {
+        // SAFETY: preserve default small-page lifetime contract.
+        unsafe {self.release_va_sized(lease,vm::LeafSize::Small4K)}
+    }
+    pub(super) unsafe fn release_va_sized(&mut self,lease:&crate::nvidia_gpu_va::Lease,size:vm::LeafSize)->Result<(),Error> {
         let range=self.addresses.subrange(lease,0,lease.bytes()).map_err(|_|HostError::Denied)?;
         let root=self.root();let mut idle=IdleTables(self);
-        let mut batch=vm::LeafBatch::new(&mut idle,root).map_err(|_|HostError::Invalid)?;
-        for va in (range.start..range.end).step_by(4096) {
+        let mut batch=vm::LeafBatch::with_size(&mut idle,root,size).map_err(|_|HostError::Invalid)?;
+        for va in (range.start..range.end).step_by(size.bytes() as usize) {
             if !batch.is_unmapped(va).map_err(|_|HostError::Invalid)? {return Err(HostError::Denied.into());}
         }
         self.addresses.release(lease).map_err(|_|HostError::Denied.into())

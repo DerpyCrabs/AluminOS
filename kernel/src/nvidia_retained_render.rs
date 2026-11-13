@@ -90,6 +90,11 @@ impl RetainedDisplay {
         self.render_bootstrap=Some(RenderBacking {heap,registrations:alloc::vec::Vec::new(),next_handle:0xc7000000});
         let mut render_info=wire::render_info(&name,&topology,gpc_mask,&tpc_masks).map_err(Error::GspInit)?;
         render_info.memory=self.render_memory_info()?;
+        let compression=self.render_control(subdevice,wire::MEMSYS_STATIC_CONFIG_COMMAND,&[0;wire::MEMSYS_STATIC_CONFIG_BYTES])?;
+        render_info.compression=wire::render_compression(&compression).map_err(Error::GspInit)?;
+        let c=render_info.compression;
+        crate::cxx_guest::output(alloc::format!("AluminOS: GPU memory-system mode={} flags={:#x} compression-page={} shift={} ltc={} lts={} l2={} ram={} compression-enabled=false\n",
+            c.mode,c.flags,c.page_size,c.page_shift,c.ltc_count,c.lts_per_ltc,c.l2_cache_bytes,c.ram_type).as_bytes());
         render_info.native_heap=self.render_bootstrap.as_ref().unwrap().heap.capacity().0;
         let classes=self.render_control(device,0x800292,&[0;804])?;
         let address=self.copy.device.address();
@@ -219,6 +224,11 @@ impl RetainedDisplay {
         self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.allocate_memory(bytes,alignment)
     }
     pub fn render_allocate_vram(&mut self,bytes:u64,alignment:u64)->Result<(u64,u64),Error> {
+        self.render_allocate_vram_sized(bytes,alignment,crate::nvidia_gpu_vm::LeafSize::Small4K)
+    }
+    /// Typed uncompressed VRAM foundation; compressed kinds remain unavailable.
+    pub(crate) fn render_allocate_vram_sized(&mut self,bytes:u64,alignment:u64,size:crate::nvidia_gpu_vm::LeafSize)->Result<(u64,u64),Error> {
+        if bytes==0 || bytes&(size.bytes()-1)!=0 || alignment<size.bytes() || !alignment.is_power_of_two() {return Err(HostError::Invalid.into());}
         // Synchronous RM allocation shares the queue with asynchronous display
         // demand. Retire that response before taking a sequence or heap lease.
         // This does not wait for another output to finish scanning out.
@@ -238,7 +248,7 @@ impl RetainedDisplay {
         self.control.failed=true;
         // SAFETY: this owner retains the RM handle through every mapping and
         // quarantines it until reset if attach/invalidate fails.
-        let result=unsafe {self.render.as_mut().unwrap().channel.attach_vram(physical,bytes,alignment,handle)}?;
+        let result=unsafe {self.render.as_mut().unwrap().channel.attach_vram_sized(physical,bytes,alignment,handle,size)}?;
         self.control.failed=false;Ok(result)
     }
     pub(super) fn render_scanout_acquired(&self)->bool {
@@ -548,34 +558,82 @@ impl RetainedDisplay {
         let before=self.render.as_ref().ok_or(HostError::Invalid)?.heap.capacity();
         let commands=self.render_allocate_memory(3*65536,65536)?;
         let (ram,cpu,_)=self.render_memory_map(commands)?;
-        for cycle in 0..3u32 {
-            let (memory,va)=self.render_allocate_vram(if cycle==1 {64<<20}else{65536},65536)?;
+        for cycle in 0..5u32 {
+            let big=cycle>=3;
+            let bytes=if cycle==1 {64<<20}else if cycle==4 {(2<<20)+65536}else{65536};
+            let (memory,va)=self.render_allocate_vram_sized(bytes,65536,
+                if big {crate::nvidia_gpu_vm::LeafSize::Big64K}else{crate::nvidia_gpu_vm::LeafSize::Small4K})?;
             if self.render_memory_map(memory).is_ok() {return Err(HostError::Invalid.into());}
             let (view,alias)=self.render_allocate_view(65536,65536,0,None)?;
-            unsafe {self.render_bind_view(view,0,65536,Some((memory,0)))?;}
-            if unsafe {self.render_free_memory(memory)}.is_ok() {return Err(HostError::Invalid.into());}
-            for i in 0..16384usize {
-                unsafe {cpu.add(65536).cast::<u32>().add(i).write_volatile((i as u32).wrapping_mul(0x1020305)^cycle);}
-                unsafe {cpu.add(131072).cast::<u32>().add(i).write_volatile(0xa5a5a5a5);}
+            let alias=if big {
+                // Big-page backing has no implicit small-page view aliases.
+                if unsafe {self.render_bind_view(view,0,65536,Some((memory,0)))}.is_ok() {return Err(HostError::Invalid.into());}
+                va
+            }else{
+                unsafe {self.render_bind_view(view,0,65536,Some((memory,0)))?;}
+                if unsafe {self.render_free_memory(memory)}.is_ok() {return Err(HostError::Invalid.into());}
+                alias
+            };
+            // Prefill and verify every 64-KiB block, including PD0 boundaries.
+            for offset in (0..bytes).step_by(65536) {
+                for i in 0..16384usize {
+                    unsafe {cpu.add(65536).cast::<u32>().add(i).write_volatile((i as u32).wrapping_mul(0x1020305)^cycle^(offset as u32));}
+                    unsafe {cpu.add(131072).cast::<u32>().add(i).write_volatile(0xa5a5a5a5);}
+                }
+                // Transfer every byte through real local memory, then fetch through
+                // an independent VA binding. No CPU BAR mapping participates.
+                for (source,destination) in [(ram+65536,va+offset),((if offset==0 {alias}else{va})+offset,ram+131072)] {
+                    let words=crate::nvidia_ce::copy_rect(0xc7b5,crate::nvidia_ce::CopyRect {
+                        source,destination,source_pitch:65536,destination_pitch:65536,row_bytes:65536,rows:1},None).map_err(|_|HostError::Invalid)?;
+                    for (i,&word) in words[2..].iter().enumerate() {
+                        let word=if [0,9,13].contains(&i) {word|(4<<13)}else{word};
+                        unsafe {cpu.cast::<u32>().add(i).write_volatile(word);}
+                    }
+                    unsafe {self.render_submit_memory(commands,0,60)?;}
+                }
+                for i in 0..16384usize {
+                    if unsafe {cpu.add(131072).cast::<u32>().add(i).read_volatile()} != (i as u32).wrapping_mul(0x1020305)^cycle^(offset as u32) {
+                        return Err(HostError::Invalid.into());
+                    }
+                }
             }
-            // Transfer every byte through real local memory, then fetch through
-            // an independent VA binding. No CPU BAR mapping participates.
-            for (source,destination) in [(ram+65536,va),(alias,ram+131072)] {
+            // Exercise RM-derived raw scrub on plain owned VRAM only. This
+            // does not qualify compressed tags or enable compressed images.
+            let mut offset=0;
+            while offset<bytes {
+                let chunk=(bytes-offset).min(crate::nvidia_ce::SCRUB_MAX_BYTES);
+                let words=crate::nvidia_ce::scrub_virtual(0xc7b5,4,va+offset,chunk)
+                    .map_err(|_|HostError::Invalid)?;
+                for (i,&word) in words.iter().enumerate() {
+                    unsafe {cpu.cast::<u32>().add(i).write_volatile(word);}
+                }
+                // Owned submission appends the CE SYS-flush release and waits
+                // all engine fences plus FIFO retirement before rewriting words.
+                unsafe {self.render_submit_memory(commands,0,words.len()*4)?;}
+                offset+=chunk;
+            }
+            for offset in (0..bytes).step_by(65536) {
+                for i in 0..16384usize {
+                    unsafe {cpu.add(131072).cast::<u32>().add(i).write_volatile(0xa5a5a5a5);}
+                }
                 let words=crate::nvidia_ce::copy_rect(0xc7b5,crate::nvidia_ce::CopyRect {
-                    source,destination,source_pitch:65536,destination_pitch:65536,row_bytes:65536,rows:1},None).map_err(|_|HostError::Invalid)?;
+                    source:va+offset,destination:ram+131072,source_pitch:65536,
+                    destination_pitch:65536,row_bytes:65536,rows:1},None)
+                    .map_err(|_|HostError::Invalid)?;
                 for (i,&word) in words[2..].iter().enumerate() {
                     let word=if [0,9,13].contains(&i) {word|(4<<13)}else{word};
                     unsafe {cpu.cast::<u32>().add(i).write_volatile(word);}
                 }
                 unsafe {self.render_submit_memory(commands,0,60)?;}
-            }
-            for i in 0..16384usize {
-                if unsafe {cpu.add(131072).cast::<u32>().add(i).read_volatile()} != (i as u32).wrapping_mul(0x1020305)^cycle {
-                    return Err(HostError::Invalid.into());
+                for i in 0..16384usize {
+                    if unsafe {cpu.add(131072).cast::<u32>().add(i).read_volatile()}!=0 {
+                        return Err(HostError::Invalid.into());
+                    }
                 }
             }
             unsafe {
-                self.render_bind_view(view,0,65536,None)?;self.render_free_view(view)?;
+                if !big {self.render_bind_view(view,0,65536,None)?;}
+                self.render_free_view(view)?;
                 self.render_free_memory(memory)?;
                 if self.render_free_memory(memory).is_ok() {return Err(HostError::Invalid.into());}
             }

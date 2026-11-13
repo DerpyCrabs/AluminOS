@@ -17,7 +17,7 @@ pub(super) struct Channel {
     #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
     put:u32,serial:u32,pending:Option<Pending>,external_busy:bool,wake_completion:bool,failed:bool,windows:gr::ComputeWindows,
 }
-struct Vram {lease:crate::nvidia_gpu_va::Lease,physical:u64,handle:u32}
+struct Vram {lease:crate::nvidia_gpu_va::Lease,physical:u64,handle:u32,bytes:u64,size:vm::LeafSize}
 struct View {lease:crate::nvidia_gpu_va::Lease,kind:u8,bindings:crate::nvidia_gpu_bindings::Bindings}
 struct Pending {next:u32,serial:u32,fenced:bool,completion:ce::ValueCompletion}
 impl Channel {
@@ -95,14 +95,21 @@ impl Channel {
     }
     /// RM owner retains handle even if page-table construction fails.
     pub(super) unsafe fn attach_vram(&mut self,physical:u64,bytes:u64,alignment:u64,handle:u32)->Result<(u64,u64),Error> {
+        // SAFETY: preserve the original retained owner contract and 4KiB default.
+        unsafe {self.attach_vram_sized(physical,bytes,alignment,handle,vm::LeafSize::Small4K)}
+    }
+    pub(super) unsafe fn attach_vram_sized(&mut self,physical:u64,bytes:u64,alignment:u64,handle:u32,size:vm::LeafSize)->Result<(u64,u64),Error> {
         if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
-        if handle==0 || bytes==0 || bytes&4095!=0 || physical&4095!=0 {return Err(HostError::Invalid.into());}
+        if handle==0 || bytes==0 || (bytes|physical)&(size.bytes()-1)!=0 || alignment<size.bytes() || !alignment.is_power_of_two() {return Err(HostError::Invalid.into());}
         self.vram.try_reserve(1).map_err(|_|HostError::NoMemory)?;
-        let lease=self.context.allocate_va(bytes,alignment,vm::VA_BASE..vm::VA_LIMIT,None)?;
-        let result=(lease.identity(),lease.address());self.vram.push(Vram {lease,physical,handle});
+        let (reserved,alignment)=if size==vm::LeafSize::Big64K {
+            (bytes.checked_add((1<<21)-1).ok_or(HostError::Invalid)?&!((1<<21)-1),alignment.max(1<<21))
+        }else{(bytes,alignment)};
+        let lease=self.context.allocate_va(reserved,alignment,vm::VA_BASE..vm::VA_LIMIT,None)?;
+        let result=(lease.identity(),lease.address());self.vram.push(Vram {lease,physical,handle,bytes,size});
         self.failed=true;
         let m=self.vram.last().unwrap();
-        unsafe {self.context.set_physical_binding(&m.lease,0,bytes,vm::Page {physical,aperture:vm::Aperture::Vram,kind:0},true)?;}
+        unsafe {self.context.set_physical_binding_sized(&m.lease,0,bytes,vm::Page {physical,aperture:vm::Aperture::Vram,kind:0},true,size)?;}
         self.invalidate_vm()?;self.failed=false;Ok(result)
     }
     pub(super) fn vram_handle(&self,id:u64)->Option<u32> {
@@ -112,7 +119,7 @@ impl Channel {
     /// but mint a fresh client identity; retired imports stay inaccessible.
     pub(super) unsafe fn acquire_scanout_mapping(&mut self,physical:u64,bytes:u64,handle:u32)->Result<(u64,u64),Error> {
         if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
-        let Some(index)=self.retained_scanout.iter().position(|m|m.physical==physical && m.lease.bytes()==bytes && m.handle==handle) else {
+        let Some(index)=self.retained_scanout.iter().position(|m|m.physical==physical && m.bytes==bytes && m.handle==handle && m.size==vm::LeafSize::Small4K) else {
             // SAFETY: caller retains this display backing until VM teardown.
             return unsafe {self.attach_vram(physical,bytes,4096,handle)};
         };
@@ -145,9 +152,9 @@ impl Channel {
         if self.failed || self.pending.is_some() || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
         let index=self.vram.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         self.failed=true;let m=&self.vram[index];
-        unsafe {self.context.set_physical_binding(&m.lease,0,m.lease.bytes(),vm::Page {physical:m.physical,aperture:vm::Aperture::Vram,kind:0},false)?;}
+        unsafe {self.context.set_physical_binding_sized(&m.lease,0,m.bytes,vm::Page {physical:m.physical,aperture:vm::Aperture::Vram,kind:0},false,m.size)?;}
         self.invalidate_vm()?;
-        unsafe {self.context.release_va(&self.vram[index].lease)?;}
+        unsafe {self.context.release_va_sized(&self.vram[index].lease,self.vram[index].size)?;}
         self.vram.swap_remove(index);self.failed=false;Ok(())
     }
     fn backing(&self,id:u64)->Result<(u64,u64,vm::Aperture),Error> {
@@ -155,7 +162,9 @@ impl Channel {
             return Ok((m.buffer.address().get(),m.lease.bytes(),vm::Aperture::CoherentRam));
         }
         let m=self.vram.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
-        Ok((m.physical,m.lease.bytes(),vm::Aperture::Vram))
+        // No 4KiB image-view aliases onto typed big-page backing.
+        if m.size!=vm::LeafSize::Small4K {return Err(HostError::Denied.into());}
+        Ok((m.physical,m.bytes,vm::Aperture::Vram))
     }
     pub(super) fn allocate_view(&mut self,bytes:u64,alignment:u64,kind:u8,fixed:Option<u64>)->Result<(u64,u64),Error> {
         if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
@@ -353,7 +362,7 @@ impl Channel {
                     .is_some_and(|end|end<=m.lease.bytes())) &&
                 !self.vram.iter().any(|m|push.address.checked_sub(m.lease.address())
                     .and_then(|offset|offset.checked_add(u64::from(push.bytes)))
-                    .is_some_and(|end|end<=m.lease.bytes())) &&
+                    .is_some_and(|end|end<=m.bytes)) &&
                 !self.views.iter().any(|v|v.kind==0 && push.address.checked_sub(v.lease.address())
                     .is_some_and(|offset|v.bindings.covers(offset,u64::from(push.bytes)))) {return Err(HostError::Invalid.into());}
         }

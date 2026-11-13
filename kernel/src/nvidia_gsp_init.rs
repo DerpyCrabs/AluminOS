@@ -659,7 +659,7 @@ pub fn render_identity(boot0:u32,pci_id:u32,revision:u32,address:[u32;4],classes
 pub struct RenderInfo {
     pub name:[u8;64],pub sm:u32,pub tpc_count:u32,pub mp_per_tpc:u32,
     pub max_warps_per_mp:u32,pub gpc_count:u32,pub identity:RenderIdentity,
-    pub memory:RenderMemory,pub native_heap:u64,
+    pub memory:RenderMemory,pub native_heap:u64,pub compression:RenderCompression,
 }
 /// FB_GET_INFO_V2 values converted from KiB. Free space is a query snapshot,
 /// never a promise that a later allocation will succeed.
@@ -724,7 +724,7 @@ pub fn render_info(name:&[u8],info:&[u8],gpc_mask:u32,tpc_masks:&[u32;32])->Resu
     let end=bytes.iter().position(|v|*v==0).ok_or(Error::Packet)?;
     if end==0 || !bytes[..end].iter().all(|v|(32..127).contains(v)) {return Err(Error::Packet);}
     let mut name=[0;64];name[..end].copy_from_slice(&bytes[..end]);
-    Ok(RenderInfo {name,sm:major*10+minor,tpc_count,mp_per_tpc:values[1],max_warps_per_mp:values[2],gpc_count,identity:RenderIdentity::default(),memory:RenderMemory::default(),native_heap:0})
+    Ok(RenderInfo {name,sm:major*10+minor,tpc_count,mp_per_tpc:values[1],max_warps_per_mp:values[2],gpc_count,identity:RenderIdentity::default(),memory:RenderMemory::default(),native_heap:0,compression:RenderCompression::default()})
 }
 
 /// R615 GPU_GET_ENGINE_PARTNERLIST for the GR0 runqueue of our channel class.
@@ -747,4 +747,32 @@ pub fn gr_copy_partner(channel_class:u32,reply:&[u8])->Result<Option<u32>> {
         }
     }
     Ok(selected)
+}
+
+/// Actual GSP memory-system policy, not permission to allocate compressed images.
+/// mode is the firmware policy mask:bit0 one-to-one,bit1 one-to-four,bit2 raw.
+/// flags:bit0 backing disabled,bit1 post-L2 disabled,bit2 ECC,bit3 prefill,bit4 FBPA.
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct RenderCompression {
+    pub mode:u32,pub flags:u32,pub page_size:u32,pub page_shift:u32,
+    pub ltc_count:u32,pub lts_per_ltc:u32,pub ram_type:u32,pub reserved:u32,
+    pub l2_cache_bytes:u64,
+}
+pub const MEMSYS_STATIC_CONFIG_COMMAND:u32=0x20800a1c;
+pub const MEMSYS_STATIC_CONFIG_BYTES:usize=40;
+pub fn render_compression(reply:&[u8])->Result<RenderCompression> {
+    if reply.len()!=MEMSYS_STATIC_CONFIG_BYTES {return Err(Error::Bounds);}
+    if [0,1,2,3,4,5,6,16].into_iter().any(|i|reply[i]>1) {return Err(Error::Packet);}
+    let mode=u32::from(reply[0])|(u32::from(reply[1])<<1)|(u32::from(reply[2])<<2);
+    let page_size=read32(reply,20);let page_shift=read32(reply,24);
+    if page_size==0 {
+        if mode!=0 || page_shift!=0 {return Err(Error::Packet);}
+    } else if !(12..=30).contains(&page_shift) || page_size!=1u32<<page_shift {return Err(Error::Packet);}
+    let ltc_count=read32(reply,32);let lts_per_ltc=read32(reply,36);
+    if ltc_count>256 || lts_per_ltc>256 || (mode!=0 && (ltc_count==0 || lts_per_ltc==0)) {return Err(Error::Packet);}
+    Ok(RenderCompression {mode,flags:u32::from(reply[3])|(u32::from(reply[4])<<1)|
+        (u32::from(reply[5])<<2)|(u32::from(reply[6])<<3)|(u32::from(reply[16])<<4),
+        page_size,page_shift,ltc_count,lts_per_ltc,ram_type:read32(reply,28),reserved:0,
+        l2_cache_bytes:u64::from_le_bytes(reply[8..16].try_into().unwrap())})
 }

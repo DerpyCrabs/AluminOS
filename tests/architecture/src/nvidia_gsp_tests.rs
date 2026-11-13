@@ -682,3 +682,33 @@ fn nvidia_video_channel_owns_a_distinct_ring_in_shared_vm() {
         assert!(init::rm_engine_channel_at(19,1,2,3,4,engine,0x10000,0x11000,0x40000,8192,fifo).is_err());
     }
 }
+
+#[test]
+fn nvidia_memsys_policy_decodes_pinned_abi_without_inventing_compression_support() {
+    assert_eq!(init::MEMSYS_STATIC_CONFIG_COMMAND,0x20800a1c);
+    assert_eq!(init::MEMSYS_STATIC_CONFIG_BYTES,40);
+    assert_eq!(core::mem::size_of::<init::RenderCompression>(),40);
+    assert_eq!(core::mem::offset_of!(init::RenderCompression,l2_cache_bytes),32);
+    let mut p=[0u8;40];p[2]=1;p[3]=1;p[4]=1;p[5]=1;p[6]=1;p[16]=1;
+    p[8..16].copy_from_slice(&3145728u64.to_le_bytes());
+    w(&mut p,20,65536);w(&mut p,24,16);w(&mut p,28,7);w(&mut p,32,3);w(&mut p,36,2);
+    for (index,mode) in [(0,1),(1,2),(2,4)] {
+        let mut q=p;q[..3].fill(0);q[index]=1;
+        let c=init::render_compression(&q).unwrap();
+        assert_eq!((c.mode,c.flags,c.page_size,c.page_shift),(mode,31,65536,16));
+        assert_eq!((c.ltc_count,c.lts_per_ltc,c.ram_type,c.reserved,c.l2_cache_bytes),(3,2,7,0,3145728));
+    }
+    assert_eq!(init::render_compression(&[0;40]).unwrap(),init::RenderCompression::default());
+    for size in [0,1,39] {assert!(init::render_compression(&p[..size]).is_err());}
+    assert!(init::render_compression(&[0;41]).is_err());
+    for index in [0,1,2,3,4,5,6,16] {
+        let mut bad=p;bad[index]=2;assert!(init::render_compression(&bad).is_err());
+    }
+    let mut combined=p;combined[0]=1;assert_eq!(init::render_compression(&combined).unwrap().mode,5);
+    for (offset,value) in [(20,0),(20,65535),(24,0),(24,31),(24,17),(32,0),(36,0),(32,257),(36,257)] {
+        let mut bad=p;w(&mut bad,offset,value);assert!(init::render_compression(&bad).is_err());
+    }
+    // ABI padding is not configuration; firmware need not initialize it.
+    let mut padded=p;for offset in [7,17,18,19] {padded[offset]=0xaa;}
+    assert_eq!(init::render_compression(&padded),init::render_compression(&p));
+}

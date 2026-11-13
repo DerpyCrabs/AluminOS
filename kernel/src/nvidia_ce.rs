@@ -55,6 +55,30 @@ pub fn copy_rect(class_engine:u32,rect:CopyRect,fence:Option<Fence>)->Result<[u3
         header(0x300,1),0x386|release])
 }
 
+/// Largest whole64KiB scrub fitting C7B5 LINE_LENGTH_IN (R615
+/// ce_utils_sizes.h CE_MAX_BYTES_PER_LINE=0xffffffff).
+pub const SCRUB_MAX_BYTES:u64=0xffff0000;
+/// Bounded raw-mode scrub candidate derived from R615 channelFillCePb and
+/// channelPushMethod. Destination remains virtual; caller owns the whole
+/// extent and must append release/flush and retain backing through retirement.
+/// DISABLE_PLC is intentional for scrub, not ordinary image clear/copy.
+/// This encoder alone does not qualify compressed metadata initialization.
+pub fn scrub_virtual(class_engine:u32,subchannel:u32,destination:u64,bytes:u64)->Result<[u32;13],Error> {
+    if class_engine&65535!=0xc7b5 || class_engine>>16>=31 || subchannel>7 {return Err(Error::Class);}
+    if bytes==0 || bytes&65535!=0 || bytes>SCRUB_MAX_BYTES {return Err(Error::Length);}
+    if destination==0 || destination&65535!=0 || destination.checked_add(bytes).is_none_or(|end|end>1<<49) {
+        return Err(Error::Address);
+    }
+    let sub=subchannel<<13;
+    // Method-only stream: owner must retain its queried CE binding.
+    Ok([header(0x700,1)|sub,0,
+        header(0x708,1)|sub,4,
+        header(0x264,1)|sub,0,
+        header(0x408,2)|sub,(destination>>32) as u32,destination as u32,
+        header(0x418,1)|sub,bytes as u32,
+        header(0x300,1)|sub,0x04000582])
+}
+
 /// Release all earlier copies on a selected subchannel without performing an
 /// extra data transfer. SYS flush makes the one-word fence visible to the CPU.
 pub fn release(class_engine:u32,subchannel:u32,address:u64,value:u32)->Result<[u32;8],Error> {

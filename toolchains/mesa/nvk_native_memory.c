@@ -11,6 +11,7 @@
 
 struct native_physical {
    struct nvkmd_pdev base;
+   struct aluminos_nvk_compression compression;
    void *owner;
    struct aluminos_nvk_memory_ops callbacks;
    atomic_bool active, lost;
@@ -721,6 +722,13 @@ struct nvkmd_pdev *aluminos_nvk_physical_device(void *owner, const struct alumin
    if (!info || !info->sm || info->sm > UINT8_MAX || !info->tpc_count || info->tpc_count > UINT16_MAX ||
        !info->mp_per_tpc || info->mp_per_tpc > UINT8_MAX || !info->max_warps_per_mp || info->max_warps_per_mp > UINT8_MAX ||
        !info->gpc_count || info->gpc_count > UINT8_MAX || !memchr(info->name, 0, sizeof(info->name))) return NULL;
+   const struct aluminos_nvk_compression *compression=&info->compression;
+   if (compression->mode>7 || compression->flags>31 || compression->reserved ||
+       compression->ltc_count>256 || compression->lts_per_ltc>256 ||
+       (compression->mode && (!compression->ltc_count || !compression->lts_per_ltc)) ||
+       (compression->page_size ? (compression->page_shift<12 || compression->page_shift>30 ||
+        compression->page_size!=(UINT32_C(1)<<compression->page_shift)) :
+        (compression->mode || compression->page_shift))) return NULL;
    const struct aluminos_nvk_identity *id = &info->identity;
    if (!info->memory.physical || !info->memory.heap || info->memory.heap > info->memory.physical ||
        info->memory.free > info->memory.heap || info->memory.mappable > info->memory.physical || !info->native_heap || info->native_heap > info->memory.physical) return NULL;
@@ -737,6 +745,9 @@ struct nvkmd_pdev *aluminos_nvk_physical_device(void *owner, const struct alumin
    if (!p) return NULL;
    atomic_init(&p->active, false); atomic_init(&p->lost, false);
    p->owner = owner; p->callbacks = *ops; p->base.ops = &physical_ops;
+   p->compression=info->compression;
+   /* Firmware policy alone cannot establish owned allocation/scrub/VM support. */
+   p->base.kmd_info.has_compression=false;
    p->base.kmd_info.has_get_vram_used = true;
    p->base.bind_align_B = 4096;
    p->base.dev_info.type = NV_DEVICE_TYPE_DIS;
