@@ -72,7 +72,7 @@ static VkResult submit(void *context,VkQueue queue,VkImage image,uint64_t *recei
    }
    result=wait_output(p);
    if (result!=VK_SUCCESS) return result;
-   result=aluminos_nvk_scene_import_present(p->scene,image,&p->surface);
+   result=aluminos_nvk_scene_import_present(p->scene,image,p->output,&p->surface);
    if(result!=VK_SUCCESS)return result;
    result=aluminos_nvk_scene_begin_output_mode(p->scene,p->output,p->mode);
    struct aluminos_nvk_scene_draw draw={.surface=p->surface,.width=p->extent.width,.height=p->extent.height,.color={1,1,1,1}};

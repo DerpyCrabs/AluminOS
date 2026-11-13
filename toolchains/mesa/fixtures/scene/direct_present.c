@@ -30,7 +30,7 @@ static struct nvk_image image = {{.format=7,.usage=VK_IMAGE_USAGE_TRANSFER_SRC_B
 static struct nvk_image *nvk_image_from_handle(VkImage handle)
 { assert(handle == 11); return &image; }
 struct aluminos_nvk_texture {VkImage image;unsigned width,height;};
-struct aluminos_nvk_surface {bool present_image;struct aluminos_nvk_texture texture;};
+struct aluminos_nvk_surface {bool present_image, direct_only; uint32_t direct_output;struct aluminos_nvk_texture texture;};
 struct aluminos_nvk_scene_draw {struct aluminos_nvk_surface *surface;
    unsigned x,y,width,height,source_x,source_y;float color[4];};
 struct aluminos_nvk_target {unsigned width,height;};
@@ -86,5 +86,10 @@ int main(void)
    d.color[3]=0.5f;assert(!record_direct_present_copy(&s,&d,1) && !call_count);d.color[3]=1;
    assert(!record_direct_present_copy(&s,&d,0) && !call_count);
    assert(!record_direct_present_copy(&s,&d,2) && !call_count);
+   surface.direct_only=true;surface.direct_output=1;
+   assert(!direct_present_eligible(&s,&d,1) && !call_count);
+   assert(!record_direct_present_copy(&s,&d,1) && !call_count);
+   surface.direct_output=0;
+   assert(direct_present_eligible(&s,&d,1));
    return 0;
 }

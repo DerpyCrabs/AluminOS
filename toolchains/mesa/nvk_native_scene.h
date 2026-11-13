@@ -21,7 +21,8 @@ bool aluminos_nvk_scene_qualify_borrowed(struct aluminos_nvk_scene *);
 /* Same-device swapchain image, retained by caller through scene release.
  * Producer's PRESENT_SRC transition and semaphore waits precede scene submission
  * on the same queue. The scene restores PRESENT_SRC before its fence signals. */
-VkResult aluminos_nvk_scene_import_present(struct aluminos_nvk_scene *, VkImage, struct aluminos_nvk_surface **);
+VkResult aluminos_nvk_scene_import_present(struct aluminos_nvk_scene *, VkImage, uint32_t output,
+   struct aluminos_nvk_surface **);
 void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *);
 VkResult aluminos_nvk_scene_begin(struct aluminos_nvk_scene *);
 VkResult aluminos_nvk_scene_begin_output(struct aluminos_nvk_scene *, uint32_t);

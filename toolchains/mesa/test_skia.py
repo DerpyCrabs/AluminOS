@@ -52,7 +52,7 @@ class NativeImageOwnership(unittest.TestCase):
         types=texture[texture.index('struct aluminos_nvk_texture {'):texture.index('VkResult aluminos_nvk_texture_create')]
         types+=source[source.index('struct aluminos_nvk_surface {'):source.index('struct aluminos_nvk_scene {')]
         production=source[source.index('static void destroy_surface('):source.index('void aluminos_nvk_scene_destroy(')]
-        production+=source[source.index('VkResult aluminos_nvk_scene_import('):source.index('static bool record_direct_present_copy(')]
+        production+=source[source.index('VkResult aluminos_nvk_scene_import('):source.index('static bool direct_present_eligible(')]
         fixture=(mesa/'fixtures/scene/import.c').read_text().replace('/* TYPES */',types).replace('/* PRODUCTION */',production)
         parent=root/'target/skia-image-tests';parent.mkdir(parents=True,exist_ok=True)
         out=Path(tempfile.mkdtemp(dir=parent));(out/'test.c').write_text(fixture)

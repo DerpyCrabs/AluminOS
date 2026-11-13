@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class DirectPresent(unittest.TestCase):
     def test_production_direct_copy(self):
         source = (ROOT / 'toolchains/mesa/nvk_native_scene.c').read_text()
-        production = source[source.index('static bool record_direct_present_copy('):
+        production = source[source.index('static bool direct_present_eligible('):
                             source.index('VkResult aluminos_nvk_scene_submit(')]
         fixture = (ROOT / 'toolchains/mesa/fixtures/scene/direct_present.c').read_text()
         fixture = fixture.replace('/* PRODUCTION */', production)

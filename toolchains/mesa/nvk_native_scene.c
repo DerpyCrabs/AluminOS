@@ -26,7 +26,8 @@ struct aluminos_nvk_surface {
    VkDescriptorSet set;
    void *external_owner;
    void (*external_release)(void *);
-   bool present_image, transitioned;
+   bool present_image, direct_only, transitioned;
+   uint32_t direct_output;
    bool uploaded; /* once per recording: staging cannot be overwritten twice */
 };
 struct aluminos_nvk_scene {
@@ -89,7 +90,7 @@ VkResult aluminos_nvk_scene_memory_usage(struct aluminos_nvk_scene *s, uint64_t 
 static void destroy_surface(struct aluminos_nvk_scene *s, struct aluminos_nvk_surface *p)
 {
    if (p->external_release || p->present_image) {
-      VK(s)->DestroyImageView(s->device,p->texture.view,NULL);
+      if (p->texture.view) VK(s)->DestroyImageView(s->device,p->texture.view,NULL);
       if (p->external_release) p->external_release(p->external_owner);
    } else aluminos_nvk_texture_destroy(s->device,&p->texture);
    free(p->damage);free(p);
@@ -115,7 +116,7 @@ void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
       while (s->surfaces) {
          struct aluminos_nvk_surface *surface = s->surfaces;
          s->surfaces = surface->next;
-         aluminos_nvk_compositor_unbind(s->device, &s->compositor, surface->set);
+         if (surface->set) aluminos_nvk_compositor_unbind(s->device, &s->compositor, surface->set);
          destroy_surface(s,surface);
       }
       aluminos_nvk_compositor_destroy(s->device, &s->compositor);
@@ -369,7 +370,7 @@ VkResult aluminos_nvk_scene_release(struct aluminos_nvk_scene *s, struct alumino
    struct aluminos_nvk_surface **link = &s->surfaces;
    while (*link && *link != p) link = &(*link)->next;
    if (!*link) return VK_ERROR_UNKNOWN;
-   VkResult result = aluminos_nvk_compositor_unbind(s->device, &s->compositor, p->set);
+   VkResult result = p->set ? aluminos_nvk_compositor_unbind(s->device, &s->compositor, p->set) : VK_SUCCESS;
    if (result != VK_SUCCESS) { s->failed = true; return result; }
    *link = p->next;
    destroy_surface(s,p);
@@ -400,10 +401,11 @@ VkResult aluminos_nvk_scene_upload(struct aluminos_nvk_scene *s, struct aluminos
    return result;
 }
 
-static bool record_direct_present_copy(struct aluminos_nvk_scene *s,
+static bool direct_present_eligible(struct aluminos_nvk_scene *s,
    const struct aluminos_nvk_scene_draw *draws,uint32_t count)
 {
-   bool direct = count == 1 && draws[0].surface && draws[0].surface->present_image &&
+   return count == 1 && draws[0].surface && draws[0].surface->present_image &&
+      (!draws[0].surface->direct_only || draws[0].surface->direct_output==s->current_output) &&
       draws[0].x == 0 && draws[0].y == 0 &&
       draws[0].width == target(s)->width && draws[0].height == target(s)->height &&
       draws[0].source_x == 0 && draws[0].source_y == 0 &&
@@ -413,7 +415,12 @@ static bool record_direct_present_copy(struct aluminos_nvk_scene *s,
       draws[0].color[2] == 1 && draws[0].color[3] == 1 &&
       nvk_image_from_handle(draws[0].surface->texture.image)->vk.format == output_scanout(s,s->current_output)->info.format &&
       (nvk_image_from_handle(draws[0].surface->texture.image)->vk.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-   if (!direct) return false;
+}
+
+static bool record_direct_present_copy(struct aluminos_nvk_scene *s,
+   const struct aluminos_nvk_scene_draw *draws,uint32_t count)
+{
+   if (!direct_present_eligible(s,draws,count)) return false;
    VkImageMemoryBarrier source={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
       .srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT,.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT,
       .oldLayout=VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -451,7 +458,8 @@ VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene *s,
    }
    for (uint32_t i = 0; i < count; i++) {
       const struct aluminos_nvk_scene_draw *d = &draws[i];
-      if (d->surface && (!owned(s, d->surface) || d->surface->texture.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
+      if (d->surface && (!owned(s, d->surface) || d->surface->texture.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+          (d->surface->direct_only && !direct_present_eligible(s,draws,count)))) {
          result = VK_ERROR_UNKNOWN; goto fail;
       }
       s->draws[i] = (struct aluminos_nvk_draw){ .x = d->x, .y = d->y, .width = d->width, .height = d->height,
@@ -512,11 +520,12 @@ fail:
 }
 
 VkResult aluminos_nvk_scene_import_present(struct aluminos_nvk_scene *s, VkImage image,
-   struct aluminos_nvk_surface **out)
+   uint32_t output, struct aluminos_nvk_surface **out)
 {
    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
    *out=NULL;
-   if (!s || !image || s->failed || s->recording || s->pending) return VK_ERROR_INITIALIZATION_FAILED;
+   if (!s || !image || s->failed || s->recording || s->pending || output>=s->output_count)
+      return VK_ERROR_INITIALIZATION_FAILED;
    struct vk_image *source=&nvk_image_from_handle(image)->vk;
    if (source->base.device!=&nvk_device_from_handle(s->device)->vk || source->image_type!=VK_IMAGE_TYPE_2D ||
        source->samples!=VK_SAMPLE_COUNT_1_BIT || source->array_layers!=1 || source->mip_levels!=1 ||
@@ -527,6 +536,16 @@ VkResult aluminos_nvk_scene_import_present(struct aluminos_nvk_scene *s, VkImage
    p->present_image=true;
    p->texture.image=image;p->texture.width=source->extent.width;p->texture.height=source->extent.height;
    p->texture.layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+   /* The WSI adapter owns this entire output. Matching transfer-capable images
+    * are copied directly and need no sampled view or descriptor allocation. */
+   const struct aluminos_nvk_target *output_target=output ? &s->outputs[output].target : &s->compositor.target;
+   p->direct_only=source->format==s->compositor.format &&
+      source->extent.width==output_target->width && source->extent.height==output_target->height &&
+      (source->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   p->direct_output=output;
+   if (p->direct_only) {
+      p->next=s->surfaces;s->surfaces=p;*out=p;return VK_SUCCESS;
+   }
    VkImageViewCreateInfo view={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=image,
       .viewType=VK_IMAGE_VIEW_TYPE_2D,.format=source->format,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
    VkResult result=VK(s)->CreateImageView(s->device,&view,NULL,&p->texture.view);
