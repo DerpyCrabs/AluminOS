@@ -196,7 +196,7 @@ fn park<D:BlockDevice>(handle:ReadHandle<D>)->Result<(D,ReservedRanges,Parked),E
 }
 fn resume<D:BlockDevice>(device:D,ranges:ReservedRanges,file:Parked)->ReadHandle<D> {
     ReadHandle{reader:Reading{device,ranges,inode:file.inode,root_depth:file.depth,
-        depth:file.depth,parent:0,logical:0,pending:None,last_data:None,full_blocks:false,cache:file.cache,limit:1u64<<32,
+        depth:file.depth,parent:0,logical:0,pending:None,last_data:None,full_blocks:false,batch_blocks:1,cache:file.cache,limit:1u64<<32,
         reserving:false,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()},
         request:None,failed:false}
 }

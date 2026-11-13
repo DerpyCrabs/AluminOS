@@ -1,12 +1,12 @@
 use aluminos_block::{cache::Cache,BlockDevice,Completion,Error,Geometry};
 use std::{cell::RefCell,rc::Rc,collections::VecDeque};
 #[derive(Default)]
-struct State {stable:Vec<u8>,volatile:Vec<u8>,writes:usize,reads:usize,flushes:usize,fail:Option<Error>,wrong:bool,readonly:bool,noflush:bool,depth:usize,reverse:bool,fail_submit:usize}
+struct State {stable:Vec<u8>,volatile:Vec<u8>,writes:usize,reads:usize,flushes:usize,fail:Option<Error>,wrong:bool,readonly:bool,noflush:bool,depth:usize,reverse:bool,fail_submit:usize,max_transfer:u32}
 struct Device {state:Rc<RefCell<State>>,pending:VecDeque<Completion>}
 impl BlockDevice for Device {
-    fn geometry(&self)->Geometry{Geometry{sectors:32,read_only:self.state.borrow().readonly}}
+    fn geometry(&self)->Geometry{Geometry{sectors:(self.state.borrow().volatile.len()/512) as u64,read_only:self.state.borrow().readonly}}
     fn queue_depth(&self)->usize{self.state.borrow().depth.max(1)}
-    fn max_transfer_sectors(&self)->u32{4}
+    fn max_transfer_sectors(&self)->u32{self.state.borrow().max_transfer.max(4)}
     fn supports_flush(&self)->bool{!self.state.borrow().noflush}
     fn try_read(&mut self,s:u64,n:u32)->Result<(),Error>{
         let mut state=self.state.borrow_mut();state.reads+=1;
@@ -173,4 +173,37 @@ fn unrelated_cache_miss_does_not_force_buffered_writes_to_device() {
     c.try_flush().unwrap();
     assert_eq!(complete(&mut c),Ok(Completion::Flush));
     assert_eq!(&s.borrow().stable[4096..4608],&[2;512]);
+}
+
+#[test]
+fn clean_metadata_survives_large_data_read_and_budget_eviction(){
+    let state=Rc::new(RefCell::new(State{stable:vec![0;512*512],volatile:vec![0;512*512],max_transfer:128,..State::default()}));
+    let device=Device{state:state.clone(),pending:VecDeque::new()};
+    let mut c=Cache::with_limits(device,65536,131072).ok().unwrap();
+    read(&mut c,0,8);                 // hot 4 KiB metadata
+    read(&mut c,128,128);             // 64 KiB data
+    read(&mut c,0,8);                 // still cached
+    assert_eq!(state.borrow().reads,2);
+    assert!(c.clean_bytes()<=131072);
+    read(&mut c,256,128);            // another large range, evicts oldest
+    assert!(c.clean_bytes()<=131072);
+    read(&mut c,384,128);            // fills budget, evicts metadata
+    read(&mut c,0,8);
+    assert_eq!(state.borrow().reads,5);
+    assert!(c.stats().peak_clean_bytes<=131072);
+}
+
+#[test]
+fn oversized_clean_admission_preserves_completion_and_overlap_invalidation(){
+    let state=Rc::new(RefCell::new(State{stable:vec![0;512*256],volatile:vec![0;512*256],max_transfer:128,..State::default()}));
+    let device=Device{state:state.clone(),pending:VecDeque::new()};
+    let mut c=Cache::with_limits(device,65536,4096).ok().unwrap();
+    assert_eq!(read(&mut c,128,128).len(),65536); // cannot fit clean budget
+    assert_eq!(c.clean_bytes(),0);
+    read(&mut c,0,8);
+    assert_eq!(c.clean_bytes(),4096);
+    write(&mut c,1,1,7);
+    assert_eq!(c.clean_bytes(),0); // overlapping cached metadata invalidated
+    assert_eq!(read(&mut c,1,1),vec![7;512]);
+    assert!(c.stats().peak_clean_bytes<=4096);
 }

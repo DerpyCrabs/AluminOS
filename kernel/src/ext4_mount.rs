@@ -14,7 +14,7 @@ type Owner=aluminos_ext4::owner::Owner<Device>;
 pub fn mount(device:Transport,host:&BootstrapHost,cache_bytes:usize)->Result<Owner,&'static str>{
     if device.geometry().read_only{return Err("ext4 read-only transport")}
     let device=crate::boot_root::open(device,||host.now_ns())?;
-    let device=Device::new(device,cache_bytes).map_err(|_|"ext4 block cache admission")?;
+    let device=Device::with_limits(device,cache_bytes,aluminos_block::cache::MAX_CLEAN_BYTES).map_err(|_|"ext4 block cache admission")?;
     let mut mount=aluminos_ext4::ReadMount::start(device).map_err(|_|"ext4 mount start")?;
     let deadline=host.now_ns().saturating_add(5_000_000_000);
     loop{

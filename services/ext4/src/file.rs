@@ -28,7 +28,7 @@ impl<D:BlockDevice> InspectFile<D> {
         if inode.mode&0xf000!=if directory{0x4000}else{0x8000}||inode.flags&0x80000==0||directory&&inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0||depth>5{return Err(Error::Unsupported)}
         if directory&&(inode.size==0||inode.size%4096!=0){return Err(Error::Corrupt)}
         let number=inode.number;let context=Some((inode.seed,inode.flags));
-        let reader=Reading{device,inode,ranges,root_depth:depth,depth,parent:0,logical:0,limit:1u64<<32,pending:None,last_data:None,full_blocks:false,cache:Vec::new(),reserving:false,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()};
+        let reader=Reading{device,inode,ranges,root_depth:depth,depth,parent:0,logical:0,limit:1u64<<32,pending:None,last_data:None,full_blocks:false,batch_blocks:1,cache:Vec::new(),reserving:false,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()};
         Ok(Self{state:State::Reading(reader),number,superblock,directory,context,owned:None})
     }
     pub fn start(device:D,number:u32)->Result<Self,Error> {Ok(Self{state:State::Layout(InspectLayout::start(device)?),number,superblock:Vec::new(),directory:false,context:None,owned:None})}
@@ -124,7 +124,7 @@ impl<D:BlockDevice> InspectFile<D> {
                     let limit=if reserving {inode.size/4096} else {1u64<<32};
                     let (device,superblock)=op.into_parts();
                     if self.superblock.is_empty(){self.superblock=superblock;}
-                    self.state=State::Reading(Reading{device,inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,last_data:None,full_blocks:false,cache:Vec::new(),reserving,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
+                    self.state=State::Reading(Reading{device,inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,last_data:None,full_blocks:false,batch_blocks:1,cache:Vec::new(),reserving,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
                 }
             },
             State::Reading(mut reader)=>{
@@ -157,10 +157,10 @@ impl<D:BlockDevice> InspectFile<D> {
     }
 }
 #[derive(Clone,Copy)]
-enum Pending {Node(u64),Data(u64)}
+enum Pending {Node(u64),Data(u64,u32)}
 struct Reading<D:BlockDevice> {
     device:D,inode:Inode,ranges:ReservedRanges,root_depth:u32,depth:u32,parent:u32,logical:u32,
-    pending:Option<Pending>,last_data:Option<u64>,full_blocks:bool,cache:Vec<(u64,Vec<u8>)>,
+    pending:Option<Pending>,last_data:Option<u64>,full_blocks:bool,batch_blocks:u32,cache:Vec<(u64,Vec<u8>)>,
     limit:u64,reserving:bool,journal_start:Option<u64>,reserved:Vec<(u64,u64)>,nodes:Vec<u64>,journal_map:Vec<(u64,u64,u64)>,
 }
 impl<D:BlockDevice> Reading<D> {
@@ -176,15 +176,15 @@ impl<D:BlockDevice> Reading<D> {
         if offset>=self.inode.size {return Ok(Some(FileEvent::End));}
         if let Some(pending)=self.pending {
             let Some(done)=self.device.poll().map_err(Error::Io)? else {return Ok(None);};
-            let block=match pending {Pending::Node(b)|Pending::Data(b)=>b};
+            let (block,blocks)=match pending {Pending::Node(b)=>(b,1),Pending::Data(b,n)=>(b,n)};
             let Completion::Read {sector,mut data}=done else {return Err(Error::Corrupt);};
-            if sector!=block*8 || data.len()!=4096 {return Err(Error::Corrupt);}
+            if sector!=block*8 || data.len()!=blocks as usize*4096 {return Err(Error::Corrupt);}
             self.pending=None;
             match pending {
-                Pending::Data(block)=>{
+                Pending::Data(block,blocks)=>{
                     self.last_data=Some(block);
-                    if !self.full_blocks {data.truncate((self.inode.size-offset).min(4096) as usize);}
-                    self.logical+=1;self.depth=self.root_depth;self.parent=0;self.limit=if self.reserving {self.inode.size/4096} else {1u64<<32};
+                    if !self.full_blocks {data.truncate((self.inode.size-offset).min(u64::from(blocks)*4096) as usize);}
+                    self.logical=self.logical.checked_add(blocks).ok_or(Error::Corrupt)?;self.depth=self.root_depth;self.parent=0;self.limit=if self.reserving {self.inode.size/4096} else {1u64<<32};
                     return Ok(Some(FileEvent::Chunk{offset,bytes:data}));
                 }
                 Pending::Node(block)=>{
@@ -232,7 +232,17 @@ impl<D:BlockDevice> Reading<D> {
                     self.logical=self.logical.checked_add(u32::try_from(remaining).map_err(|_|Error::Corrupt)?).ok_or(Error::Corrupt)?;
                     self.depth=self.root_depth;self.parent=0;self.limit=if self.reserving {self.inode.size/4096} else {1u64<<32};return Ok(None);
                 }
-                self.device.try_read(out[0]*8,8).map_err(Error::Io)?;self.pending=Some(Pending::Data(out[0]));Ok(None)
+                // The extent callback has validated this physical run. Never cross its
+                // logical boundary, EOF, the caller's bounded read, or device DMA limit.
+                let extent_end=out[1].checked_add(out[2]).ok_or(Error::Corrupt)?;
+                let remaining=extent_end.checked_sub(u64::from(self.logical)).ok_or(Error::Corrupt)?;
+                let file_blocks=self.inode.size.div_ceil(4096)-u64::from(self.logical);
+                let blocks=remaining.min(file_blocks).min(u64::from(self.batch_blocks))
+                    .min(u64::from(self.device.max_transfer_sectors()/8)).min(16);
+                if blocks==0 {return Err(Error::Corrupt);}
+                let sectors=u32::try_from(blocks*8).map_err(|_|Error::Corrupt)?;
+                self.device.try_read(out[0]*8,sectors).map_err(Error::Io)?;
+                self.pending=Some(Pending::Data(out[0],blocks as u32));Ok(None)
             }
             2=>{
                 if self.reserving && !self.nodes.contains(&out[0]) {
@@ -320,7 +330,7 @@ impl<D:BlockDevice> InspectJournal<D> {
                     let root_depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     if root_depth>5 {return Err(Error::Corrupt);}
                     let limit=inode.size/4096;
-                    self.state=JournalState::Map(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,last_data:None,full_blocks:false,cache:Vec::new(),reserving:true,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
+                    self.state=JournalState::Map(Reading{device:op.into_device(),inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,last_data:None,full_blocks:false,batch_blocks:1,cache:Vec::new(),reserving:true,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
                 },
             },
             JournalState::Map(mut reader)=>{
@@ -392,6 +402,9 @@ impl<D:BlockDevice> ReadHandle<D> {
     fn step_read(&mut self)->Result<Option<Vec<u8>>,Error> {
         let request=self.request.as_mut().ok_or(Error::State)?;
         if request.bytes.len()==request.length {return Ok(Some(self.request.take().ok_or(Error::State)?.bytes));}
+        let end=request.offset.checked_add(request.length as u64).ok_or(Error::Corrupt)?;
+        let unread=end.checked_sub(u64::from(self.reader.logical)*4096).ok_or(Error::Corrupt)?;
+        self.reader.batch_blocks=if self.reader.inode.mode&0xf000==0x8000 {unread.div_ceil(4096).min(16) as u32} else {1};
         match self.reader.poll()? {
             None=>Ok(None),
             Some(FileEvent::End)=>Err(Error::Corrupt),

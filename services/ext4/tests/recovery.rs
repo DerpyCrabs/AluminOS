@@ -2,7 +2,7 @@ use aluminos_block::{BlockDevice,Completion,Error as Io,Geometry};
 use aluminos_ext4::{InspectJournal,JournalImage,Error};
 use std::{cell::RefCell,rc::Rc,collections::BTreeMap,fs::File,io::{Read,Seek,SeekFrom}};
 #[derive(Default,Clone)]
-struct State {volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,header:Option<(u64,u32)>}
+struct State {volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
 enum Request {Read(u64,u32),Write(u64,Vec<u8>),Flush}
 struct Disk {file:File,state:Rc<RefCell<State>>,queue:Vec<Request>,delay:bool,reads:usize,readonly:bool,flush:bool}
 fn crc(mut c:u32,bytes:&[u8])->u32 {for &b in bytes {c^=u32::from(b);for _ in 0..8 {c=(c>>1)^if c&1!=0 {0x82f63b78}else{0};}}c}
@@ -24,7 +24,7 @@ impl BlockDevice for Disk {
     fn queue_depth(&self)->usize {4}
     fn max_transfer_sectors(&self)->u32 {128}
     fn supports_flush(&self)->bool {self.flush}
-    fn try_read(&mut self,sector:u64,count:u32)->Result<(),Io> {self.reads+=1;self.queue.push(Request::Read(sector,count));self.delay=true;Ok(())}
+    fn try_read(&mut self,sector:u64,count:u32)->Result<(),Io> {self.reads+=1;self.state.borrow_mut().read_counts.push(count);self.queue.push(Request::Read(sector,count));self.delay=true;Ok(())}
     fn try_write(&mut self,sector:u64,bytes:&[u8])->Result<(),Io> {
         assert!(!self.readonly);assert!(self.queue.len()<4);assert!(matches!(bytes.len(),1024|4096));
         self.state.borrow_mut().writes+=1;self.queue.push(Request::Write(sector,bytes.to_vec()));self.delay=true;Ok(())
@@ -88,7 +88,9 @@ impl BlockDevice for Disk {
                         let checksum=crc(seed,data);data[4092..4096].copy_from_slice(&checksum.to_be_bytes());
                     }
                 }}
-                Ok(Some(Completion::Read{sector,data:bytes}))
+                if count>8 && state.bad_read_length {bytes.pop();}
+                let actual_sector=sector+if count>8 && state.bad_read_identity {8} else {0};
+                Ok(Some(Completion::Read{sector:actual_sector,data:bytes}))
             },
             Request::Write(sector,bytes)=>{
                 let mut state=self.state.borrow_mut();if state.fail_write {return Err(Io::Device);}
@@ -4037,5 +4039,75 @@ fn parent_resolution_rejects_checksummed_root_redirection_and_self_parent(){
         // Metadata corruption poisons this mount instead of exposing a partial
         // namespace or allowing a writable owner to resume after the error.
         assert!(session.read_at(old,0,1).is_err());assert!(session.release().is_err());
+    }
+}
+
+fn contiguous_regular_file()->(Disk,Rc<RefCell<State>>,Vec<u8>) {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);
+    let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();
+    let SessionEvent::Opened(root)=session_event(&mut session) else {panic!("root")};
+    session.create(root,"batch-data",create_options()).unwrap();
+    assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+    session.open_path("/batch-data").unwrap();
+    let SessionEvent::Opened(file)=session_event(&mut session) else {panic!("file")};
+    let mut expected=vec![0u8;16384+77];
+    for (i,b) in expected.iter_mut().enumerate(){*b=(i%251) as u8;}
+    session.append(file,&expected,123456790,0).unwrap();
+    assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes,..} if bytes==expected.len()));
+    session.close(file).unwrap();
+    session.close(root).unwrap();
+    session.close(old).unwrap();
+    (session.release().ok().unwrap(),state,expected)
+}
+fn read_complete(file:&mut aluminos_ext4::ReadHandle<Disk>)->Vec<u8> {
+    for _ in 0..10000 {if let Some(bytes)=file.poll_read().unwrap(){return bytes;}}
+    panic!("read timeout")
+}
+#[test]
+fn regular_extent_batches_are_bounded_and_fail_closed() {
+    let (disk,state,expected)=contiguous_regular_file();
+    let mut file=open_named(disk,"/batch-data");
+    state.borrow_mut().read_counts.clear();
+    assert_eq!(file.read_at(0,16384),Ok(()));
+    let first=read_complete(&mut file);
+    assert_eq!(first.len(),16384);
+    assert_eq!(first.as_slice(),&expected[..16384]);
+    assert!(state.borrow().read_counts.iter().any(|&sectors|sectors>8));
+    assert!(state.borrow().read_counts.iter().all(|&sectors|sectors<=128));
+    assert_eq!(file.read_at(137,6000),Ok(()));
+    let unaligned=read_complete(&mut file);
+    assert_eq!(unaligned.len(),6000);
+    assert_eq!(unaligned.as_slice(),&expected[137..6137]);
+    assert_eq!(file.read_at(16370,100),Ok(()));
+    let tail=read_complete(&mut file);
+    assert_eq!(tail.len(),91);
+    assert_eq!(tail.as_slice(),&expected[16370..]);
+    for offset in [expected.len() as u64,expected.len() as u64+4096] {
+        assert_eq!(file.read_at(offset,4096),Ok(()));
+        assert!(read_complete(&mut file).is_empty());
+    }
+    assert_eq!(file.read_at(0,65537),Err(Error::Unsupported));
+    assert_eq!(file.read_at(0,16384),Ok(()));
+    state.borrow_mut().fail_read=true;
+    let mut failed=false;
+    for _ in 0..10000 {match file.poll_read(){Ok(None)=>{},Err(Error::Io(_))=>{failed=true;break},Err(error)=>panic!("unexpected read error: {error:?}"),Ok(Some(bytes))=>panic!("unexpected {} bytes",bytes.len())}}
+    assert!(failed);
+    assert_eq!(file.read_at(0,1),Err(Error::State));
+}
+
+#[test]
+fn regular_extent_rejects_malformed_batched_completion() {
+    for wrong_identity in [true,false] {
+        let (disk,state,_)=contiguous_regular_file();
+        let mut file=open_named(disk,"/batch-data");
+        {let mut s=state.borrow_mut();s.bad_read_identity=wrong_identity;s.bad_read_length=!wrong_identity;}
+        assert_eq!(file.read_at(0,16384),Ok(()));
+        let mut failed=false;
+        for _ in 0..10000 {match file.poll_read(){Ok(None)=>{},Err(Error::Corrupt)=>{failed=true;break},Err(error)=>panic!("unexpected read error: {error:?}"),Ok(Some(bytes))=>panic!("unexpected {} bytes",bytes.len())}}
+        assert!(failed);
+        assert_eq!(file.read_at(0,1),Err(Error::State));
     }
 }

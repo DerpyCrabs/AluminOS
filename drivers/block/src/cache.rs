@@ -4,6 +4,7 @@
 use alloc::{collections::VecDeque,vec::Vec};
 use crate::{BlockDevice,Completion,Error,Geometry,SECTOR_BYTES};
 pub const MAX_DIRTY_BYTES:usize=256*1024;
+pub const MAX_CLEAN_BYTES:usize=1024*1024;
 pub const MAX_DIRTY_RANGES:usize=64;
 #[derive(Default,Clone,Copy,Debug,PartialEq,Eq)]
 /// Device counters count accepted submissions, not durable completions. Only
@@ -14,7 +15,7 @@ enum Request {Write(Write),Read{sector:u64,sectors:u32},Flush,Ready(Completion)}
 #[derive(Clone,Copy)]
 enum Flight {Read{sector:u64,sectors:u32},Flush}
 pub struct Cache<D:BlockDevice> {
-    device:D,dirty:VecDeque<Write>,bytes:usize,limit:usize,
+    device:D,dirty:VecDeque<Write>,bytes:usize,limit:usize,clean_limit:usize,
     active:Option<Request>,flight:Option<Flight>,writes_in_flight:usize,read:VecDeque<(u64,Vec<u8>)>,read_bytes:usize,failure:Option<Error>,stats:Stats,
 }
 fn copy(bytes:&[u8])->Result<Vec<u8>,Error>{
@@ -23,16 +24,16 @@ fn copy(bytes:&[u8])->Result<Vec<u8>,Error>{
     output.extend_from_slice(bytes);Ok(output)
 }
 impl<D:BlockDevice> Cache<D> {
-    /// The caller transfers exclusive access. Unsupported barriers are rejected
-    /// before accepting any writes. Cache-owned payload memory is bounded by two limits
-    /// (dirty and clean ranges) plus one maximum active transfer, plus slots.
-    /// The underlying transport retains its independently bounded DMA budget.
-    pub fn new(device:D,limit:usize)->Result<Self,D>{
+    /// Preserve the historical equal-budget policy for small callers and tests.
+    pub fn new(device:D,limit:usize)->Result<Self,D>{Self::with_limits(device,limit,limit)}
+    /// The caller transfers exclusive access. Dirty and clean payloads have
+    /// independent byte budgets; the active transfer and transport DMA are separate.
+    pub fn with_limits(device:D,limit:usize,clean_limit:usize)->Result<Self,D>{
         let Some(transfer)=(device.max_transfer_sectors() as usize).checked_mul(SECTOR_BYTES) else{return Err(device)};
-        if transfer==0 || limit<transfer || limit>MAX_DIRTY_BYTES || !device.supports_flush() || device.queue_depth()==0{return Err(device)}
+        if transfer==0 || limit<transfer || limit>MAX_DIRTY_BYTES || clean_limit==0 || clean_limit>MAX_CLEAN_BYTES || !device.supports_flush() || device.queue_depth()==0{return Err(device)}
         let mut dirty=VecDeque::new();if dirty.try_reserve_exact(MAX_DIRTY_RANGES).is_err(){return Err(device)}
         let mut read=VecDeque::new();if read.try_reserve_exact(MAX_DIRTY_RANGES).is_err(){return Err(device)}
-        Ok(Self{device,dirty,bytes:0,limit,active:None,flight:None,writes_in_flight:0,read,read_bytes:0,failure:None,stats:Stats::default()})
+        Ok(Self{device,dirty,bytes:0,limit,clean_limit,active:None,flight:None,writes_in_flight:0,read,read_bytes:0,failure:None,stats:Stats::default()})
     }
     pub fn stats(&self)->Stats{self.stats}
     pub fn dirty_bytes(&self)->usize{self.bytes}
@@ -77,10 +78,16 @@ impl<D:BlockDevice> Cache<D> {
             match (flight,done) {
                 (Flight::Read{sector,sectors},Completion::Read{sector:s,data}) if sector==s&&data.len()==sectors as usize*SECTOR_BYTES=>{
                     // A cache allocation failure must not discard successful I/O.
-                    while self.read_bytes+data.len()>self.limit || self.read.len()==MAX_DIRTY_RANGES {
-                        let (_,old)=self.read.pop_front().ok_or(Error::Device)?;self.read_bytes-=old.len();
+                    // Keep the completed I/O even if admission or allocation fails.
+                    // Allocate before evicting: OOM must retain existing hot metadata.
+                    if data.len()<=self.clean_limit {
+                        if let Ok(bytes)=copy(&data){
+                            while self.read_bytes+bytes.len()>self.clean_limit || self.read.len()==MAX_DIRTY_RANGES {
+                                let (_,old)=self.read.pop_front().ok_or(Error::Device)?;self.read_bytes-=old.len();
+                            }
+                            self.read_bytes+=bytes.len();self.stats.peak_clean_bytes=self.stats.peak_clean_bytes.max(self.read_bytes);self.read.push_back((sector,bytes));
+                        }
                     }
-                    if let Ok(bytes)=copy(&data){self.read_bytes+=bytes.len();self.stats.peak_clean_bytes=self.stats.peak_clean_bytes.max(self.read_bytes);self.read.push_back((sector,bytes));}
                     self.flight=None;self.active=None;return Ok(Some(Completion::Read{sector,data}))
                 },
                 (Flight::Flush,Completion::Flush)=>{
