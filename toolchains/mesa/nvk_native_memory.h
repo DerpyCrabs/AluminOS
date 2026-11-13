@@ -63,7 +63,11 @@ struct aluminos_nvk_memory_ops {
    VkResult (*begin_scanout)(void *, uint64_t);
    VkResult (*poll_scanout)(void *, uint64_t, uint64_t *);
    /* Commands/resources retained through successful poll; VK_NOT_READY does
-    * not authorize reuse. Receipts are monotonic, never recycled by the owner. */
+    * not authorize reuse. Receipts are monotonic, never recycled by the owner.
+    * execute_begin may return VK_NOT_READY for capacity pressure: output receipt
+    * must be zero, no work is enqueued and the caller retains all ownership.
+    * Accepted GR receipts complete in submission order; up to eight may be live.
+    * NVDEC and GR/NVDEC transitions remain drained by the adapter. */
    VkResult (*execute_begin)(void *, const struct aluminos_nvk_exec *, uint32_t, uint64_t *);
    VkResult (*execute_poll)(void *, uint64_t);
    VkResult (*output_count)(void *, uint32_t *);
@@ -89,7 +93,8 @@ VkResult aluminos_nvk_begin_scanout_mode(struct nvkmd_mem *, VkPresentModeKHR);
 VkResult aluminos_nvk_poll_scanout(struct nvkmd_mem *, uint64_t *);
 /* Memory portion of nvkmd only; this does not create a Vulkan physical device. */
 VkResult aluminos_nvk_enable_async(struct nvkmd_dev *);
-/* Observation only; never polls or retires hardware. For lifetime qualification. */
+/* Observation only: newest live serial and sum of references for all live
+ * submissions. Never polls or retires hardware. For lifetime qualification. */
 VkResult aluminos_nvk_pending_submission(struct nvkmd_dev *, uint64_t *, uint64_t *);
 struct nvkmd_dev *aluminos_nvk_memory_device(void *, const struct aluminos_nvk_memory_ops *, const struct aluminos_nvk_render_info *);
 /* Physical description outlives every logical device. The borrowed native

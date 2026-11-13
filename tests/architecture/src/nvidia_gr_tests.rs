@@ -395,3 +395,57 @@ fn nvidia_gr_pramin_window_clear_restores_after_partial_failure() {
         assert_eq!(io.operations,0);
     }
 }
+
+#[test]
+fn nvidia_gr_bounded_fifo_accounts_for_unretired_entries_across_wrap() {
+    for retired in [0,1,509,510,511,512,1023,u64::MAX-1024] {
+        for used in [0,1,7,8,255,510,511] {
+            let produced=retired+used;
+            for entries in [1,2,8,255,510,511] {
+                assert_eq!(gr::fifo_capacity(produced,retired,entries).unwrap(),
+                    entries as u64+used<=511);
+            }
+        }
+    }
+    assert!(gr::fifo_capacity(0,1,1).is_err());
+    assert!(gr::fifo_capacity(512,0,1).is_err());
+    assert!(gr::fifo_capacity(0,0,0).is_err());
+    assert!(gr::fifo_capacity(0,0,512).is_err());
+}
+
+#[test]
+fn nvidia_gr_retirement_accepts_get_past_multiple_boundaries() {
+    // Four batches straddle the physical ring boundary. One observation can
+    // retire every earlier descriptor boundary without equality to each one.
+    let retired=508;let produced=520;
+    for get_absolute in retired..=produced {
+        for end in [509,512,517,520] {
+            assert_eq!(gr::fifo_passed(produced,retired,end,(get_absolute%512) as u32),
+                Ok(get_absolute>=end));
+        }
+    }
+    assert_eq!(gr::fifo_passed(520,508,512,8),Ok(true));
+    // A stale/backward observation cannot silently free the current interval.
+    assert!(gr::fifo_passed(520,512,517,511).is_err());
+    assert!(gr::fifo_passed(520,508,521,8).is_err());
+    assert!(gr::fifo_passed(520,508,507,8).is_err());
+    assert!(gr::fifo_passed(520,508,512,512).is_err());
+    assert!(gr::fifo_passed(1024,508,512,0).is_err());
+}
+
+#[test]
+fn nvidia_gr_slot_fences_keep_all_engine_gates_independent() {
+    for slot in 0..8 {
+        let address=0x222000+slot*16;
+        let serial=1+slot as u32;
+        let wake=gr::completion_wake(address,serial,true,true).unwrap();
+        let w=wake.words();assert_eq!(w.len(),17);
+        for (i,offset) in [0,4,8].into_iter().enumerate() {
+            let base=i*5;
+            assert_eq!((u64::from(w[base+1])<<32)|u64::from(w[base+2]),address+offset);
+            assert_eq!(w[base+3],serial);
+            assert_eq!(w[base+4],1); // PFIFO acquire, before next submission.
+        }
+        assert_eq!(w[15]&0xfff,0x20>>2); // IRQ follows every acquire.
+    }
+}

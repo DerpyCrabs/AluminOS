@@ -197,6 +197,14 @@ unsafe fn begin_engine(owner:*mut c_void,execs:*const Execute,count:u32,serial:*
     }
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
     let _mask=gpu.render_mask();
+    // Admission and publication share the serialized owner. A busy queue has
+    // published nothing and retains no caller references.
+    unsafe {serial.write(0)};
+    if !video {
+        match gpu.render_commands_capacity(pushes.len()) {
+            Ok(true)=>{},Ok(false)=>return 1,Err(error)=>return status(error),
+        }
+    }
     let result=if video {
         unsafe {gpu.video_begin_commands(&pushes)}.and_then(|()|gpu.video_pending_serial().ok_or(aluminos_acpi::host::HostError::Invalid.into()))
     }else{unsafe {gpu.render_begin_commands(&pushes)}};

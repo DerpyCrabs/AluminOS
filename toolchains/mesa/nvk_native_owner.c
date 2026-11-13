@@ -199,8 +199,10 @@ static bool qualify_async_execution(struct aluminos_nvk_owner *owner)
       // Even a physically fast completion must be observed before mutation.
       ok &= serialized.free(owner, memory.id) != VK_SUCCESS;
       ok &= serialized.bind_va(owner, alias.id, 0, 4096, memory.id, 0) != VK_SUCCESS;
-      uint64_t denied = 0;
-      ok &= serialized.execute_begin(owner, &exec, 1, &denied) != VK_SUCCESS;
+      uint64_t first = receipt, second = 0;
+      VkResult admission = serialized.execute_begin(owner, &exec, 1, &second);
+      ok &= admission == VK_SUCCESS && second > first;
+      if (admission == VK_SUCCESS) receipt = second;
       ok &= serialized.execute_poll(owner, receipt + 1) != VK_SUCCESS;
       VkResult result = aluminos_nvk_sync_defer(fence, 0, owner, serialized.execute_poll, receipt);
       ok &= result == VK_SUCCESS;
@@ -210,6 +212,7 @@ static bool qualify_async_execution(struct aluminos_nvk_owner *owner)
       ok &= result == VK_SUCCESS;
       ok &= vk_sync_reset(NULL, fence) == VK_SUCCESS;
       ok &= serialized.execute_poll(owner, receipt) == VK_SUCCESS;
+      ok &= serialized.execute_poll(owner, first) == VK_SUCCESS;
       if (previous) ok &= serialized.execute_poll(owner, previous) == VK_SUCCESS;
       ok &= *(volatile uint32_t *)memory.cpu == 0x80000040;
       previous = receipt;
@@ -217,7 +220,7 @@ static bool qualify_async_execution(struct aluminos_nvk_owner *owner)
    if (fence) {vk_sync_finish(NULL, fence); free(fence);}
    if (alias.id) ok &= serialized.free_va(owner, alias.id) == VK_SUCCESS;
    ok &= serialized.free(owner, memory.id) == VK_SUCCESS;
-   if (ok) fprintf(stderr, "AluminOS: MESA execute=split submissions=4 pending-free=denied pending-bind=denied receipts=stable fence=deferred\n");
+   if (ok) fprintf(stderr, "AluminOS: MESA execute=queued submissions=8 pending-free=denied pending-bind=denied receipts=stable fence=deferred\n");
    return ok;
 }
 

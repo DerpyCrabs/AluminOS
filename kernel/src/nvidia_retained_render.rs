@@ -457,6 +457,10 @@ impl RetainedDisplay {
     /// FIFO drain. Until poll returns true the caller must retain all referenced
     /// resources and exclude CPU/GPU writes to its command bytes. On error after
     /// publication, backing remains quarantined until device reset.
+    pub fn render_commands_capacity(&self,count:usize)->Result<bool,Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.can_begin(count)
+    }
     pub unsafe fn render_begin_commands(&mut self,pushes:&[crate::nvidia_gr::Push])->Result<u32,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;

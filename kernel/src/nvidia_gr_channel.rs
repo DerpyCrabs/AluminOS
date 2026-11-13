@@ -15,11 +15,11 @@ pub(super) struct Channel {
     #[cfg(feature="test-nvidia-compute")] probe_alias:Option<crate::nvidia_gpu_va::Lease>,
     instance:u64,class:gr::Class,class_engine:u32,compute_engine:Option<u32>,copy_engine:Option<u32>,token:Option<u32>,
     #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
-    put:u32,serial:u32,pending:Option<Pending>,external_busy:bool,wake_completion:bool,failed:bool,windows:gr::ComputeWindows,
+    put:u32,serial:u32,issued:u32,produced:u64,retired:u64,pending:[Option<Pending>;8],pending_head:usize,pending_len:usize,external_busy:bool,wake_completion:bool,failed:bool,windows:gr::ComputeWindows,
 }
 struct Vram {lease:crate::nvidia_gpu_va::Lease,physical:u64,handle:u32,bytes:u64,size:vm::LeafSize,kind:u8}
 struct View {lease:crate::nvidia_gpu_va::Lease,kind:u8,bindings:crate::nvidia_gpu_bindings::Bindings}
-struct Pending {next:u32,serial:u32,fenced:bool,completion:ce::ValueCompletion}
+struct Pending {next:u32,end:u64,serial:u32,fenced:bool,completion:ce::ValueCompletion}
 impl Channel {
     pub(super) fn memory_budget(&self)->(u64,u64) { self.context.memory_budget() }
     #[cfg(feature="test-mesa-nvidia")]
@@ -28,6 +28,8 @@ impl Channel {
             self.memory.iter().map(|m|m.buffer.len() as u64).sum())
     }
     const FENCE:u64=0x222000;
+    const COMPLETION_STRIDE:usize=256;
+    const FENCE_STRIDE:usize=16;
     pub(super) fn prepare(device:&'static crate::pci_device::Device<'static>,
         host:&'static crate::acpi_host::BootstrapHost,domain:&'static crate::dma::Domain<'static,'static>,
         frames:&'static crate::frame_owner::Frames,info:&[u8],method_bytes:usize,
@@ -67,7 +69,7 @@ impl Channel {
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,compute_engine:None,copy_engine:None,token:None,
             entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),vram:alloc::vec::Vec::new(),views:alloc::vec::Vec::new(),retained_scanout:alloc::vec::Vec::new(),
             #[cfg(feature="test-nvidia-compute")] probe_alias:None,
-            put:0,serial:0,pending:None,external_busy:false,wake_completion:false,failed:false,windows,
+            put:0,serial:0,issued:0,produced:0,retired:0,pending:core::array::from_fn(|_|None),pending_head:0,pending_len:0,external_busy:false,wake_completion:false,failed:false,windows,
             #[cfg(feature="test-nvidia-compute")] compute})
     }
     pub(super) fn graphics_storage(&self)->(usize,u64) {
@@ -76,7 +78,7 @@ impl Channel {
         (count+2+self.memory.len(),bytes+self.commands.len() as u64+self.methods.len() as u64+self.memory.iter().map(|m|m.buffer.len() as u64).sum::<u64>())
     }
     pub(super) fn allocate_memory(&mut self,bytes:u64,alignment:u64)->Result<u64,Error> {
-        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
         self.memory.try_reserve(1).map_err(|_|HostError::NoMemory)?;
         let memory=self.context.allocate_memory(bytes,alignment)?;
         let id=memory.lease.identity();self.memory.push(memory);
@@ -89,7 +91,7 @@ impl Channel {
     /// CPU pointer is stable until free_memory or channel teardown. Its user
     /// must synchronize host access against GPU commands, like Vulkan mappings.
     pub(super) fn memory_map(&self,id:u64)->Result<(u64,*mut u8,usize),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
         let memory=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         Ok((memory.lease.address(),memory.cpu as *mut u8,memory.buffer.len()))
     }
@@ -99,7 +101,7 @@ impl Channel {
         unsafe {self.attach_vram_sized(physical,bytes,alignment,handle,vm::LeafSize::Small4K)}
     }
     pub(super) unsafe fn attach_vram_sized(&mut self,physical:u64,bytes:u64,alignment:u64,handle:u32,size:vm::LeafSize)->Result<(u64,u64),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
         if handle==0 || bytes==0 || (bytes|physical)&(size.bytes()-1)!=0 || alignment<size.bytes() || !alignment.is_power_of_two() {return Err(HostError::Invalid.into());}
         self.vram.try_reserve(1).map_err(|_|HostError::NoMemory)?;
         let (reserved,alignment)=if size==vm::LeafSize::Big64K {
@@ -118,7 +120,7 @@ impl Channel {
     /// The retained owner has revoked all users and owns scrub/tag policy.
     /// Never publish plain and compressed aliases simultaneously.
     pub(super) unsafe fn retag_vram(&mut self,id:u64,kind:u8)->Result<(),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
         if kind!=0 && !matches!(kind,8|0xa..=0xe) {return Err(HostError::Invalid.into());}
         let index=self.vram.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         if self.vram[index].size!=vm::LeafSize::Big64K || self.vram[index].kind==kind {return Err(HostError::Invalid.into());}
@@ -143,7 +145,7 @@ impl Channel {
     /// Display-owned backing outlives the render VM. Reuse its translation,
     /// but mint a fresh client identity; retired imports stay inaccessible.
     pub(super) unsafe fn acquire_scanout_mapping(&mut self,physical:u64,bytes:u64,handle:u32)->Result<(u64,u64),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
         let Some(index)=self.retained_scanout.iter().position(|m|m.physical==physical && m.bytes==bytes && m.handle==handle && m.size==vm::LeafSize::Small4K) else {
             // SAFETY: caller retains this display backing until VM teardown.
             return unsafe {self.attach_vram(physical,bytes,4096,handle)};
@@ -158,7 +160,7 @@ impl Channel {
     /// Caller excludes future GPU references; aliases and pending commands
     /// prevent retirement. Cached translations die with the external VM root.
     pub(super) unsafe fn retain_scanout_mapping(&mut self,id:u64)->Result<(),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
         let index=self.vram.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         self.retained_scanout.try_reserve(1).map_err(|_|HostError::NoMemory)?;
         self.retained_scanout.push(self.vram.swap_remove(index));Ok(())
@@ -174,7 +176,7 @@ impl Channel {
     }
     /// RM must free physical backing only after this succeeds.
     pub(super) unsafe fn detach_vram(&mut self,id:u64)->Result<(),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
         let index=self.vram.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         self.failed=true;let m=&self.vram[index];
         unsafe {self.context.set_physical_binding_sized(&m.lease,0,m.bytes,vm::Page {physical:m.physical,aperture:vm::Aperture::Vram,kind:m.kind,raw_compressed:m.kind!=0},false,m.size)?;}
@@ -192,7 +194,7 @@ impl Channel {
         Ok((m.physical,m.bytes,vm::Aperture::Vram))
     }
     pub(super) fn allocate_view(&mut self,bytes:u64,alignment:u64,kind:u8,fixed:Option<u64>)->Result<(u64,u64),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
         if kind>6 {return Err(HostError::Invalid.into());}
         let bindings=crate::nvidia_gpu_bindings::Bindings::new(bytes).map_err(|_|HostError::Invalid)?;
         self.views.try_reserve(1).map_err(|_|HostError::NoMemory)?;
@@ -202,7 +204,7 @@ impl Channel {
     /// The caller excludes all concurrent/future users of the affected range.
     /// Existing submissions have drained; both old/new backing stays owned.
     pub(super) unsafe fn bind_view(&mut self,id:u64,offset:u64,bytes:u64,memory:Option<(u64,u64)>)->Result<(),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
         let index=self.views.iter().position(|v|v.lease.identity()==id).ok_or(HostError::Invalid)?;
         let new=if let Some((id,at))=memory {
             Some((id,at,self.backing(id)?.1))
@@ -224,7 +226,7 @@ impl Channel {
         self.views[index].bindings.commit(plan);self.failed=false;Ok(())
     }
     pub(super) unsafe fn free_view(&mut self,id:u64)->Result<(),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
         let index=self.views.iter().position(|v|v.lease.identity()==id).ok_or(HostError::Invalid)?;
         if !self.views[index].bindings.entries().is_empty() {return Err(HostError::Denied.into());}
         self.failed=true;
@@ -234,7 +236,7 @@ impl Channel {
     }
     /// Caller has released all command references that could be submitted later.
     pub(super) unsafe fn free_memory(&mut self,id:u64)->Result<(),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
         if self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
         let index=self.memory.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         self.failed=true;
@@ -269,7 +271,7 @@ impl Channel {
         self.class_engine=class_engine;self.token=Some(token);Ok(())
     }
     pub(super) fn enable_completion_wake(&mut self)->Result<(),Error> {
-        if self.class!=gr::Class::Graphics || self.serial!=0 || self.pending.is_some() || self.failed || self.wake_completion {return Err(HostError::Invalid.into());}
+        if self.class!=gr::Class::Graphics || self.serial!=0 || self.pending_len!=0 || self.failed || self.wake_completion {return Err(HostError::Invalid.into());}
         self.wake_completion=true;Ok(())
     }
     fn userd(&self,offset:usize,write:Option<u32>)->Result<u32,Error> {
@@ -293,12 +295,12 @@ impl Channel {
     }
     #[cfg(feature="test-nvidia-compute")]
     pub(super) fn verify_probe(&self,completed:usize)->Result<(),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
         self.compute.as_ref().ok_or(HostError::Invalid)?.verify(completed)
     }
     #[cfg(feature="test-nvidia-compute")]
     pub(super) fn rebind_probe(&mut self)->Result<(),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy || self.serial==0 {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy || self.serial==0 {return Err(HostError::Denied.into());}
         let (va,old,new)=self.compute.as_mut().ok_or(HostError::Invalid)?.replacement()?;
         self.failed=true;
         // SAFETY: this owner has one drained channel, retains both allocations,
@@ -331,7 +333,7 @@ impl Channel {
     }
     #[cfg(feature="test-nvidia-compute")]
     pub(super) fn recycle_probe_alias(&mut self)->Result<(),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
         self.failed=true;
         let lease=self.probe_alias.as_ref().ok_or(HostError::Invalid)?;
         let address=lease.address();
@@ -372,7 +374,7 @@ impl Channel {
         self.begin_stream(pushes)
     }
     pub(super) fn begin_external_stream(&mut self,pushes:&[gr::Push])->Result<(),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
+        if self.failed || self.pending_len!=0 || self.external_busy {return Err(HostError::Denied.into());}
         if !pushes.is_empty() {self.validate_owned_stream(pushes)?;}
         self.external_busy=true;Ok(())
     }
@@ -394,6 +396,8 @@ impl Channel {
         Ok(())
     }
     pub(super) fn begin_memory(&mut self,id:u64,offset:usize,bytes:usize)->Result<(),Error> {
+        // Synchronous initializer/scrub callers expect this submission alone.
+        if self.pending_len!=0 {return Err(HostError::Denied.into());}
         let memory=self.memory.iter().find(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         if bytes==0 || (offset|bytes)&3!=0 || offset.checked_add(bytes).is_none_or(|end|end>memory.buffer.len()) {
             return Err(HostError::Invalid.into());
@@ -408,48 +412,69 @@ impl Channel {
         if self.serial==0 {return Err(HostError::Invalid.into());}
         self.begin(pushes)
     }
+    /// Capacity is checked under the same serialized owner as begin. False is
+    /// recoverable busy: no bytes, references, serial or poison state change.
+    pub(super) fn can_begin(&self,push_count:usize)->Result<bool,Error> {
+        if self.failed {return Err(HostError::Denied.into());}
+        if push_count>510 || self.issued==u32::MAX {return Err(HostError::Invalid.into());}
+        // PFIFO acquires in completion_wake join all engines before the next
+        // submission. Without that gate preserve the single-flight contract.
+        if self.external_busy || self.pending_len==self.pending.len() ||
+            (self.pending_len!=0 && (self.class!=gr::Class::Graphics || !self.wake_completion)) {return Ok(false);}
+        gr::fifo_capacity(self.produced,self.retired,push_count+1).map_err(|_|HostError::Invalid.into())
+    }
     fn begin(&mut self,pushes:&[gr::Push])->Result<(),Error> {
-        if self.failed || self.pending.is_some() || self.external_busy {return Err(HostError::Denied.into());}
-        if pushes.len()>510 {return Err(HostError::Invalid.into());}
+        if !self.can_begin(pushes.len())? {return Err(HostError::Denied.into());}
+        let slot=(self.pending_head+self.pending_len)%self.pending.len();
+        let command_base=slot*Self::COMPLETION_STRIDE;
+        let fence=Self::FENCE+(slot*Self::FENCE_STRIDE) as u64;
         let token=self.token.ok_or(HostError::Invalid)?;
-        let serial=self.serial.checked_add(1).ok_or(HostError::Invalid)?;
+        let serial=self.issued.checked_add(1).ok_or(HostError::Invalid)?;
         let compute;let graphics;
         let mut combined=[0u32;42];
         let words=match self.class {
             gr::Class::Compute=>{
-                compute=gr::compute_batch(self.class_engine,if self.serial==0 {Some(self.windows)}else{None},
-                    None,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;
+                compute=gr::compute_batch(self.class_engine,if self.issued==0 {Some(self.windows)}else{None},
+                    None,fence,serial).map_err(|_|HostError::Invalid)?;
                 compute.words()
             },
             gr::Class::Graphics=>{
-                graphics=gr::release(self.class,self.class_engine,Self::FENCE,serial).map_err(|_|HostError::Invalid)?;
+                graphics=gr::release(self.class,self.class_engine,fence,serial).map_err(|_|HostError::Invalid)?;
                 let mut length=0;
                 if let Some(engine)=self.copy_engine {
-                    combined[..8].copy_from_slice(&ce::release(engine,4,Self::FENCE+8,serial).map_err(|_|HostError::Invalid)?);length=8;
+                    combined[..8].copy_from_slice(&ce::release(engine,4,fence+8,serial).map_err(|_|HostError::Invalid)?);length=8;
                 }
                 if let Some(engine)=self.compute_engine {
-                    let release=gr::release(gr::Class::Compute,engine,Self::FENCE+4,serial).map_err(|_|HostError::Invalid)?;
+                    let release=gr::release(gr::Class::Compute,engine,fence+4,serial).map_err(|_|HostError::Invalid)?;
                     combined[length..length+8].copy_from_slice(release.words());length+=8;
                 }
                 combined[length..length+7].copy_from_slice(graphics.words());length+=7;
                 if self.wake_completion {
-                    let wake=gr::completion_wake(Self::FENCE,serial,self.compute_engine.is_some(),self.copy_engine.is_some()).map_err(|_|HostError::Invalid)?;
+                    let wake=gr::completion_wake(fence,serial,self.compute_engine.is_some(),self.copy_engine.is_some()).map_err(|_|HostError::Invalid)?;
                     combined[length..length+wake.words().len()].copy_from_slice(wake.words());length+=wake.words().len();
                 }
                 &combined[..length]
             },
         };
-        let completion=gr::Push {address:ce::PUSH,bytes:(words.len()*4) as u32,incomplete:false,no_prefetch:false};
+        let completion=gr::Push {address:ce::PUSH+command_base as u64,bytes:(words.len()*4) as u32,incomplete:false,no_prefetch:false};
         // Reuse descriptor scratch storage; submission never allocates it.
         let count=pushes.len()+1;
         let next=gr::fifo_batch(pushes,completion,self.put,&mut self.entries[..count]).map_err(|_|HostError::Invalid)?;
+        let end=self.produced.checked_add(count as u64).ok_or(HostError::Invalid)?;
         self.failed=true;
-        if self.userd(0x88,None)?!=self.put {return Err(HostError::Denied.into());}
-        let slices=core::iter::once((0,words)).chain(self.entries[..count].iter().enumerate().map(|(i,entry)|
+        // A new observation may pass several queued boundaries. Reject GET
+        // outside our live interval; never require it to equal producer PUT.
+        gr::fifo_passed(self.produced,self.retired,self.retired,self.userd(0x88,None)?)
+            .map_err(|_|HostError::Invalid)?;
+        // Never clear a retired slot's fence. Its older value cannot satisfy
+        // the new serial. Keeping it intact also lets a prefetched previous
+        // completion_wake acquire finish; the new GPU release occurs only
+        // after that acquire has allowed the FIFO to issue this submission.
+        let slices=core::iter::once((command_base,words)).chain(self.entries[..count].iter().enumerate().map(|(i,entry)|
             (4096+((self.put as usize+i)%512)*8,&entry[..])));
         for (base,values) in slices {
             for (i,&word) in values.iter().enumerate() {
-                // SAFETY: first submission, or previous fence AND FIFO drain.
+                // SAFETY: distinct completion slot and reserved free FIFO range.
                 // No new descriptor has been published while writing this slot.
                 unsafe {self.commands.write_u16(base+i*4,word as u16).map_err(|_|HostError::Denied)?;
                     self.commands.write_u16(base+i*4+2,(word>>16) as u16).map_err(|_|HostError::Denied)?;}
@@ -458,16 +483,19 @@ impl Channel {
         self.commands.before_doorbell();
         if self.userd(0x8c,Some(next))?!=next {return Err(HostError::Mapping.into());}
         let mut doorbell=self.device.bar_window(0,0xbb0000,4096)?;doorbell.write32(0x90,token)?;drop(doorbell);
-        self.pending=Some(Pending {next,serial,fenced:false,
+        self.pending[slot]=Some(Pending {next,end,serial,fenced:false,
             completion:ce::ValueCompletion::new(serial,self.host.now_ns(),2_000_000_000,10_000_000)});
+        self.pending_len+=1;self.produced=end;self.put=next;self.issued=serial;
         self.failed=false;Ok(())
     }
     pub(super) fn poll(&mut self)->Result<bool,Error> {
         if self.failed {return Err(HostError::Denied.into());}
-        let Some(mut pending)=self.pending.take() else {return Err(HostError::Invalid.into());};
+        let slot=self.pending_head;
+        let Some(mut pending)=self.pending[slot].take() else {return Err(HostError::Invalid.into());};
         self.failed=true;
         if !pending.fenced {
-            let fences=[super::read_display_notifier(&self.commands,8192)?,super::read_display_notifier(&self.commands,8196)?,super::read_display_notifier(&self.commands,8200)?];
+            let base=8192+slot*Self::FENCE_STRIDE;
+            let fences=[super::read_display_notifier(&self.commands,base)?,super::read_display_notifier(&self.commands,base+4)?,super::read_display_notifier(&self.commands,base+8)?];
             let mut value=fences[0];
             // GR and compute can complete independently. A drained FIFO or a
             // graphics release alone does not release compute-owned buffers.
@@ -475,26 +503,34 @@ impl Channel {
             if self.copy_engine.is_some() && fences[2]!=pending.serial {value=0;}
             let now=self.host.now_ns();
             if !pending.completion.poll(value,now).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:false,value,fences,get:self.userd(0x88,None).unwrap_or(u32::MAX),next:pending.next,source})? {
-                self.pending=Some(pending);self.failed=false;return Ok(false);
+                self.pending[slot]=Some(pending);self.failed=false;return Ok(false);
             }
             pending.fenced=true;
-            pending.completion=ce::ValueCompletion::new(pending.next,now,2_000_000_000,10_000_000);
+            pending.completion=ce::ValueCompletion::new(1,now,2_000_000_000,10_000_000);
         }
         let get=self.userd(0x88,None)?;
-        if !pending.completion.poll(get,self.host.now_ns()).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:true,value:get,fences:[pending.serial;3],get,next:pending.next,source})? {
-            self.pending=Some(pending);self.failed=false;return Ok(false);
+        let passed=gr::fifo_passed(self.produced,self.retired,pending.end,get).map_err(|_|HostError::Invalid)?;
+        if !pending.completion.poll(u32::from(passed),self.host.now_ns()).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:true,value:get,fences:[pending.serial;3],get,next:pending.next,source})? {
+            self.pending[slot]=Some(pending);self.failed=false;return Ok(false);
         }
-        self.put=pending.next;self.serial=pending.serial;self.failed=false;Ok(true)
+        self.retired=pending.end;self.serial=pending.serial;
+        self.pending_head=(slot+1)%self.pending.len();self.pending_len-=1;
+        self.failed=false;Ok(true)
     }
-    pub(super) fn pending_serial(&self)->Option<u32> {self.pending.as_ref().map(|p|p.serial)}
+    pub(super) fn pending_serial(&self)->Option<u32> {(self.pending_len!=0).then_some(self.issued)}
     /// Stable completion receipt. A completed serial remains observable; a
     /// future/unissued serial never causes a poll of another submission.
     pub(super) fn poll_serial(&mut self,serial:u32)->Result<bool,Error> {
         if self.failed {return Err(HostError::Denied.into());}
         if serial==0 {return Err(HostError::Invalid.into());}
         if serial<=self.serial {return Ok(true);}
-        if self.pending_serial()!=Some(serial) {return Err(HostError::Invalid.into());}
-        self.poll()
+        if serial>self.issued {return Err(HostError::Invalid.into());}
+        // At most eight receipts, all checked in order. Return only the target's
+        // stable completion, never just the result for some older batch.
+        while self.serial<serial {
+            if !self.poll()? {return Ok(false);}
+        }
+        Ok(true)
     }
     pub(super) fn completed(&self)->u32 {self.serial}
     /// Caller has revoked every RM/firmware/channel reference by final reset.

@@ -1009,9 +1009,14 @@ def validate_mesa_result(code, serial):
     worker_compiler = 'AluminOS: MESA compiler-workers=3 compilations=6 stack-admission=automatic verified=1'
     if lines.count(worker_compiler) != 1 or not lines.index(owner) < lines.index(worker_compiler) < lines.index(frontend[0]):
         raise RuntimeError('Missing native worker shader compilation verification')
-    execution = 'AluminOS: MESA execute=split submissions=4 pending-free=denied pending-bind=denied receipts=stable fence=deferred'
+    execution = 'AluminOS: MESA execute=queued submissions=8 pending-free=denied pending-bind=denied receipts=stable fence=deferred'
     if lines.count(execution) != 1 or not lines.index(owner) < lines.index(execution) < lines.index(frontend[0]):
         raise RuntimeError('Missing asynchronous execution ownership verification')
+    queued = 'AluminOS: MESA queued-hardware batches=32 inflight=8 pushes=32 descriptors=1056 wrap=verified gr=verified compute=verified ce=verified backpressure=verified refs=baseline'
+    callbacks = 'AluminOS: MESA queued-callbacks capacity=8 prefix=verified backpressure=retry engine-switch=drained refs=retired loss=terminal'
+    for check in (queued, callbacks):
+        if lines.count(check) != 1 or not lines.index(execution) < lines.index(check) < lines.index(frontend[0]):
+            raise RuntimeError('Missing bounded GPU queue verification')
     loss = 'AluminOS: MESA context-loss=wait-device-lost,wait-timeout,partial-signal terminal=verified'
     if lines.count(loss) != 1 or not lines.index(identity[0]) < lines.index(loss) < lines.index(frontend[0]):
         raise RuntimeError('Missing terminal native context-loss verification')
@@ -1725,6 +1730,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     capture_failure_stacks(qmp, failure)
                     (directory/'failure-state.json').write_text(json.dumps(failure, indent=2))
                     raise RuntimeError('Native guest stopped: '+terminal_failure if terminal_failure else 'Native A2000 probe timed out')
+                (directory/'vm-exit.json').write_text(json.dumps({'returncode':proc.returncode}))
                 serial = (directory/'serial.log').read_text()
                 if game:
                     if proc.returncode!=33 or 'Task workers joined' not in serial or 'AluminOS: native-application shutdown=verified' not in serial or not re.search(r'frames.*seconds.*fps',serial,re.I):

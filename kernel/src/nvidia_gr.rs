@@ -321,3 +321,23 @@ pub fn clear_vram_range<T:VramClearIo>(io:&mut T,address:u64,bytes:u64)->Result<
     if io.read_window()?!=saved {return Err(T::invalid());}
     result
 }
+
+/// Software retains descriptors until completion; one of 512 entries stays
+/// unused. Absolute cursors never wrap, unlike the hardware's nine-bit GET.
+pub fn fifo_capacity(produced:u64,retired:u64,entries:usize)->Result<bool,Error> {
+    if entries==0 || entries>511 || retired>produced || produced-retired>511 {
+        return Err(Error::Address);
+    }
+    Ok(entries as u64<=511-(produced-retired))
+}
+/// GET is a fresh ordered MMIO observation, sampled after this retirement
+/// cursor was established. At most 511 unretired entries disambiguate wrap.
+/// A boundary already passed is complete even if GET is no longer equal to it.
+pub fn fifo_passed(produced:u64,retired:u64,boundary:u64,get:u32)->Result<bool,Error> {
+    if get>=512 || retired>boundary || boundary>produced || produced-retired>511 {
+        return Err(Error::Address);
+    }
+    let distance=(u64::from(get)+512-retired%512)%512;
+    if distance>produced-retired {return Err(Error::Address);}
+    Ok(distance>=boundary-retired)
+}
