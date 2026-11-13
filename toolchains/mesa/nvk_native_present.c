@@ -4,6 +4,7 @@
 #include "nvk_device_memory.h"
 #include "nvk_physical_device.h"
 #include "nvkmd/nvkmd.h"
+#include <stdlib.h>
 
 VkResult aluminos_nvk_present_info(VkDevice device, struct aluminos_nvk_scanout_info *out)
 {
@@ -27,7 +28,7 @@ VkResult aluminos_nvk_present_acquire(VkDevice device, struct aluminos_nvk_scano
 {
    return aluminos_nvk_present_output_acquire(device, 0, out);
 }
-VkResult aluminos_nvk_present_output_acquire(VkDevice device, uint32_t index, struct aluminos_nvk_scanout *out)
+static VkResult import_output_slot(VkDevice device, uint32_t index,uint64_t pool,uint32_t slot,struct aluminos_nvk_scanout *out)
 {
    *out = (struct aluminos_nvk_scanout) {0};
    struct nvk_device *dev = nvk_device_from_handle(device);
@@ -50,7 +51,7 @@ VkResult aluminos_nvk_present_output_acquire(VkDevice device, uint32_t index, st
    }
    if (type == pdev->mem_type_count) { result = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
    struct nvkmd_mem *backing = NULL;
-   result = aluminos_nvk_acquire_output(dev->nvkmd, index, &backing);
+   result = pool ? aluminos_nvk_pool_import(dev->nvkmd,pool,slot,&backing) : aluminos_nvk_acquire_output(dev->nvkmd, index, &backing);
    if (result != VK_SUCCESS) goto fail;
    if (backing->size_B != out->info.size || backing->size_B < requirements.size ||
        backing->va->addr % requirements.alignment) {
@@ -104,4 +105,64 @@ void aluminos_nvk_present_release(VkDevice device, struct aluminos_nvk_scanout *
    if (surface->buffer) vk->DestroyBuffer(device, surface->buffer, NULL);
    if (surface->memory) vk->FreeMemory(device, surface->memory, NULL);
    *surface = (struct aluminos_nvk_scanout) {0};
+}
+
+VkResult aluminos_nvk_present_output_acquire(VkDevice device,uint32_t index,struct aluminos_nvk_scanout *out)
+{
+   return import_output_slot(device,index,0,0,out);
+}
+VkResult aluminos_nvk_present_pool_open(VkDevice device,uint32_t output,struct aluminos_nvk_scanout_pool *pool)
+{
+   *pool=(struct aluminos_nvk_scanout_pool){0};
+   struct nvkmd_dev *dev=nvk_device_from_handle(device)->nvkmd;
+   VkResult result=aluminos_nvk_pool_open(dev,output,&pool->token,&pool->count);
+   if (result!=VK_SUCCESS) return result;
+   if (!pool->token || pool->count<2) {
+      result=VK_ERROR_INITIALIZATION_FAILED;goto fail;
+   }
+   pool->slots=calloc(pool->count,sizeof(*pool->slots));
+   if (!pool->slots) {result=VK_ERROR_OUT_OF_HOST_MEMORY;goto fail;}
+   for (uint32_t i=0;i<pool->count;i++) {
+      result=import_output_slot(device,output,pool->token,i,&pool->slots[i]);
+      if (result!=VK_SUCCESS) goto fail;
+   }
+   return VK_SUCCESS;
+fail:
+   aluminos_nvk_present_pool_destroy(device,pool);return result;
+}
+VkResult aluminos_nvk_present_pool_acquire(VkDevice device,struct aluminos_nvk_scanout_pool *pool)
+{
+   if (!pool->token || !pool->slots || pool->lease || pool->pending) return VK_ERROR_UNKNOWN;
+   uint64_t lease=0;uint32_t slot=UINT32_MAX;
+   struct nvkmd_dev *dev=nvk_device_from_handle(device)->nvkmd;
+   VkResult result=aluminos_nvk_pool_acquire(dev,pool->token,&lease,&slot);
+   if (result!=VK_SUCCESS) return result;
+   if (!lease || slot>=pool->count) {
+      if (lease) (void)aluminos_nvk_pool_cancel(dev,lease);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+   pool->lease=lease;pool->slot=slot;return VK_SUCCESS;
+}
+VkResult aluminos_nvk_present_pool_begin(VkDevice device,struct aluminos_nvk_scanout_pool *pool,VkPresentModeKHR mode)
+{
+   if (!pool->lease || pool->pending) return VK_ERROR_UNKNOWN;
+   /* Publication failure cannot turn into a cancelable checkout. */
+   pool->writing=false;pool->pending=true;
+   return aluminos_nvk_pool_begin(nvk_device_from_handle(device)->nvkmd,pool->lease,mode);
+}
+VkResult aluminos_nvk_present_pool_poll(VkDevice device,struct aluminos_nvk_scanout_pool *pool,uint64_t *stamp)
+{
+   if (!pool->lease || !pool->pending) return VK_ERROR_UNKNOWN;
+   VkResult result=aluminos_nvk_pool_poll(nvk_device_from_handle(device)->nvkmd,pool->lease,stamp);
+   if (result==VK_SUCCESS) {pool->lease=0;pool->pending=false;}
+   return result;
+}
+void aluminos_nvk_present_pool_destroy(VkDevice device,struct aluminos_nvk_scanout_pool *pool)
+{
+   struct nvkmd_dev *dev=nvk_device_from_handle(device)->nvkmd;
+   if (pool->lease && !pool->pending && !pool->writing) (void)aluminos_nvk_pool_cancel(dev,pool->lease);
+   if (pool->slots) for (uint32_t i=0;i<pool->count;i++) aluminos_nvk_present_release(device,&pool->slots[i]);
+   free(pool->slots);
+   if (pool->token) (void)aluminos_nvk_pool_close(dev,pool->token);
+   *pool=(struct aluminos_nvk_scanout_pool){0};
 }

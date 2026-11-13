@@ -36,8 +36,15 @@ pub(crate) struct Operations {
     video_poll:unsafe extern "C" fn(*mut c_void,u64)->i32,
     begin_scanout_mode:unsafe extern "C" fn(*mut c_void,u64,u32)->i32,
     allocate_tiled:unsafe extern "C" fn(*mut c_void,u64,u64,u8,u16,*mut Memory)->i32,
+    pool_open:unsafe extern "C" fn(*mut c_void,u32,*mut u64,*mut u32)->i32,
+    pool_import:unsafe extern "C" fn(*mut c_void,u64,u32,*mut Memory)->i32,
+    pool_acquire:unsafe extern "C" fn(*mut c_void,u64,*mut u64,*mut u32)->i32,
+    pool_begin:unsafe extern "C" fn(*mut c_void,u64,u32)->i32,
+    pool_poll:unsafe extern "C" fn(*mut c_void,u64,*mut u64)->i32,
+    pool_cancel:unsafe extern "C" fn(*mut c_void,u64)->i32,
+    pool_close:unsafe extern "C" fn(*mut c_void,u64)->i32,
 }
-impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled}}}
+impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled,pool_open,pool_import,pool_acquire,pool_begin,pool_poll,pool_cancel,pool_close}}}
 #[track_caller]
 fn status(error:Error)->i32 {
     let at=core::panic::Location::caller();
@@ -338,4 +345,46 @@ unsafe extern "C" fn allocate_tiled(owner:*mut c_void,bytes:u64,alignment:u64,ki
         Ok((id,va))=>{unsafe {out.write(Memory {id,va,size:bytes,cpu:core::ptr::null_mut()});}0},
         Err(e)=>if gpu.render_vram_capacity().is_ok() {status(e)}else{-4},
     }
+}
+
+unsafe extern "C" fn pool_open(owner:*mut c_void,index:u32,token:*mut u64,slots:*mut u32)->i32 {
+    if token.is_null() || slots.is_null() {return -13;}
+    unsafe {token.write(0);slots.write(0);}
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
+    match gpu.render_pool_open(index as usize) {
+        Ok((id,count))=>{unsafe {token.write(id);slots.write(count);}0},Err(e)=>status(e),
+    }
+}
+unsafe extern "C" fn pool_import(owner:*mut c_void,token:u64,slot:u32,out:*mut Memory)->i32 {
+    if out.is_null() {return -13;}
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
+    match gpu.render_pool_import(token,slot) {
+        Ok((id,va,size))=>{unsafe {out.write(Memory {id,va,size,cpu:core::ptr::null_mut()});}0},Err(e)=>status(e),
+    }
+}
+unsafe extern "C" fn pool_acquire(owner:*mut c_void,token:u64,lease:*mut u64,slot:*mut u32)->i32 {
+    if lease.is_null() || slot.is_null() {return -13;}
+    unsafe {lease.write(0);slot.write(u32::MAX);}
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
+    match gpu.render_pool_acquire(token) {
+        Ok(Some((id,index)))=>{unsafe {lease.write(id);slot.write(index);}0},Ok(None)=>1,Err(e)=>status(e),
+    }
+}
+unsafe extern "C" fn pool_begin(owner:*mut c_void,lease:u64,mode:u32)->i32 {
+    let mode=match mode {0=>crate::nvidia_display::PresentMode::Immediate,2=>crate::nvidia_display::PresentMode::Fifo,_=>return -3};
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
+    match unsafe {gpu.render_pool_begin(lease,mode)} {Ok(())=>0,Err(e)=>status(e)}
+}
+unsafe extern "C" fn pool_poll(owner:*mut c_void,lease:u64,stamp:*mut u64)->i32 {
+    if stamp.is_null() {return -13;}
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
+    match gpu.render_pool_poll(lease) {Ok(Some(value))=>{unsafe {stamp.write(value);}0},Ok(None)=>1,Err(e)=>status(e)}
+}
+unsafe extern "C" fn pool_cancel(owner:*mut c_void,lease:u64)->i32 {
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
+    match gpu.render_pool_cancel(lease) {Ok(())=>0,Err(e)=>status(e)}
+}
+unsafe extern "C" fn pool_close(owner:*mut c_void,token:u64)->i32 {
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
+    match gpu.render_pool_close(token) {Ok(())=>0,Err(e)=>status(e)}
 }

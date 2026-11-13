@@ -353,6 +353,101 @@ VkResult aluminos_nvk_acquire_output(struct nvkmd_dev *dev, uint32_t index, stru
    *out = &m->base;
    return VK_SUCCESS;
 }
+/* Persistent scanout mappings mutate the VM only during pool setup/teardown.
+ * Frame leases are generation-tagged display ownership, never mapping IDs. */
+VkResult aluminos_nvk_pool_open(struct nvkmd_dev *dev,uint32_t output,uint64_t *pool,uint32_t *slots)
+{
+   struct native_device *d=device(dev);
+   *pool=0;*slots=0;
+   if (!d->callbacks.pool_open || !d->callbacks.pool_import || !d->callbacks.pool_acquire ||
+       !d->callbacks.pool_begin || !d->callbacks.pool_poll || !d->callbacks.pool_cancel ||
+       !d->callbacks.pool_close) return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result=enter_idle(d);
+   if (result!=VK_SUCCESS) return result;
+   result=d->callbacks.pool_open(d->owner,output,pool,slots);
+   if (result==VK_ERROR_DEVICE_LOST) d->lost=true;
+   unlock_queue(d);return result;
+}
+VkResult aluminos_nvk_pool_import(struct nvkmd_dev *dev,uint64_t pool,uint32_t slot,struct nvkmd_mem **out)
+{
+   struct native_device *d=device(dev);
+   *out=NULL;
+   if (!d->callbacks.pool_import) return VK_ERROR_FEATURE_NOT_PRESENT;
+   struct native_memory *m=calloc(1,sizeof(*m));
+   if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   VkResult result=enter_idle(d);
+   if (result!=VK_SUCCESS) {free(m);return result;}
+   result=d->callbacks.pool_import(d->owner,pool,slot,&m->allocation);
+   if (result!=VK_SUCCESS) {
+      if (result==VK_ERROR_DEVICE_LOST) d->lost=true;
+      unlock_queue(d);free(m);return result;
+   }
+   if (!m->allocation.id || !m->allocation.va || !m->allocation.size || m->allocation.cpu ||
+       ((m->allocation.va|m->allocation.size)&4095)) {
+      if (m->allocation.id) d->callbacks.free(d->owner,m->allocation.id);
+      d->lost=true;unlock_queue(d);free(m);return VK_ERROR_DEVICE_LOST;
+   }
+   nvkmd_mem_init(dev,&m->base,&memory_ops,NVKMD_MEM_VRAM,m->allocation.size,4096);
+   m->address=(struct nvkmd_va){.dev=dev,.addr=m->allocation.va,.size_B=m->allocation.size};
+   m->base.va=&m->address;m->scanout=true;
+   simple_mtx_lock(&dev->mems_mutex);
+   list_addtail(&m->base.link,&dev->mems);
+   simple_mtx_unlock(&dev->mems_mutex);
+   *out=&m->base;
+   unlock_queue(d);return VK_SUCCESS;
+}
+VkResult aluminos_nvk_pool_acquire(struct nvkmd_dev *dev,uint64_t pool,uint64_t *lease,uint32_t *slot)
+{
+   struct native_device *d=device(dev);
+   *lease=0;*slot=UINT32_MAX;
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (!d->callbacks.pool_acquire) return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result=d->callbacks.pool_acquire(d->owner,pool,lease,slot);
+   if (result==VK_ERROR_DEVICE_LOST) d->lost=true;
+   return result;
+}
+VkResult aluminos_nvk_pool_begin(struct nvkmd_dev *dev,uint64_t lease,uint32_t mode)
+{
+   struct native_device *d=device(dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (!d->callbacks.pool_begin) return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result=d->callbacks.pool_begin(d->owner,lease,mode);
+   if (result!=VK_SUCCESS) {d->lost=true;return VK_ERROR_DEVICE_LOST;}
+   return result;
+}
+VkResult aluminos_nvk_pool_poll(struct nvkmd_dev *dev,uint64_t lease,uint64_t *stamp)
+{
+   struct native_device *d=device(dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (!d->callbacks.pool_poll) return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result=d->callbacks.pool_poll(d->owner,lease,stamp);
+   if (result!=VK_SUCCESS && result!=VK_NOT_READY) {d->lost=true;return VK_ERROR_DEVICE_LOST;}
+   return result;
+}
+VkResult aluminos_nvk_pool_cancel(struct nvkmd_dev *dev,uint64_t lease)
+{
+   struct native_device *d=device(dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (!d->callbacks.pool_cancel) return VK_ERROR_FEATURE_NOT_PRESENT;
+   /* Cancellation is teardown, not frame acquisition. Exclude still-running
+    * producers before revoking their write permission. */
+   VkResult result=enter_idle(d);
+   if (result!=VK_SUCCESS) return result;
+   result=d->callbacks.pool_cancel(d->owner,lease);
+   if (result!=VK_SUCCESS) {d->lost=true;result=VK_ERROR_DEVICE_LOST;}
+   unlock_queue(d);return result;
+}
+VkResult aluminos_nvk_pool_close(struct nvkmd_dev *dev,uint64_t pool)
+{
+   struct native_device *d=device(dev);
+   if (!d->callbacks.pool_close) return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result=enter_idle(d);
+   if (result!=VK_SUCCESS) return result;
+   result=d->callbacks.pool_close(d->owner,pool);
+   if (result!=VK_SUCCESS) {d->lost=true;result=VK_ERROR_DEVICE_LOST;}
+   unlock_queue(d);return result;
+}
+
 VkResult aluminos_nvk_present_scanout(struct nvkmd_mem *mem, uint64_t *stamp)
 {
    struct native_device *d = device(mem->dev);

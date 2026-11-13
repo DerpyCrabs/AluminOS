@@ -449,3 +449,66 @@ fn nvidia_gr_slot_fences_keep_all_engine_gates_independent() {
         assert_eq!(w[15]&0xfff,0x20>>2); // IRQ follows every acquire.
     }
 }
+
+#[path="../../../kernel/src/nvidia_scanout_pool.rs"]
+mod scanout_pool;
+
+fn imported_scanout_pool()->scanout_pool::Pool {
+    let mut pool=scanout_pool::Pool::new(1,0).unwrap();
+    pool.install(0,scanout_pool::Import {id:11,address:0x1000,bytes:0x1000}).unwrap();
+    pool.install(1,scanout_pool::Import {id:12,address:0x2000,bytes:0x1000}).unwrap();
+    pool
+}
+
+#[test]
+fn nvidia_scanout_pool_reuses_imports_with_new_write_generations() {
+    let mut pool=imported_scanout_pool();let imports=pool.imports;
+    assert_eq!(pool.acquire(0,100),Ok(Some(1)));
+    assert_eq!(pool.acquire(0,101),Ok(None));
+    assert_eq!(pool.begin(100),Ok(1));
+    assert!(pool.cancel(100).is_err());
+    assert_eq!(pool.acquire(1,101),Ok(None));
+    pool.retire(100).unwrap();
+    assert!(pool.begin(100).is_err());assert!(pool.cancel(100).is_err());
+    assert!(pool.retire(100).is_err());
+    assert_eq!(pool.acquire(1,101),Ok(Some(0)));
+    assert!(pool.begin(100).is_err());
+    pool.cancel(101).unwrap();
+    assert_eq!(pool.acquire(1,102),Ok(Some(0)));
+    assert!(pool.begin(101).is_err());
+    assert_eq!(pool.imports,imports); // Neither import is recreated per frame.
+}
+
+#[test]
+fn nvidia_scanout_pool_cannot_close_or_retire_imports_while_leased() {
+    let mut pool=imported_scanout_pool();
+    assert!(pool.can_close().is_err());
+    assert_eq!(pool.acquire(0,100),Ok(Some(1)));
+    for slot in 0..2 {assert!(pool.can_forget(slot,pool.imports[slot].unwrap().id).is_err());}
+    pool.begin(100).unwrap();
+    assert!(pool.can_close().is_err());assert!(pool.cancel(100).is_err());
+    pool.retire(100).unwrap();
+    for slot in 0..2 {
+        let id=pool.imports[slot].unwrap().id;pool.can_forget(slot,id).unwrap();
+        pool.imports[slot]=None;
+        assert!(pool.can_forget(slot,id).is_err());
+    }
+    pool.can_close().unwrap();
+}
+
+#[test]
+fn nvidia_scanout_pool_requires_real_imported_inactive_slots() {
+    assert!(scanout_pool::Pool::new(0,0).is_err());
+    let mut pool=scanout_pool::Pool::new(1,0).unwrap();
+    assert!(pool.acquire(0,100).is_err());
+    let import=scanout_pool::Import {id:11,address:0x1000,bytes:0x1000};
+    assert!(pool.install(2,import).is_err());pool.install(0,import).unwrap();
+    assert!(pool.acquire(0,100).is_err());
+    assert!(pool.install(0,import).is_err());assert!(pool.install(1,import).is_err());
+    pool.install(1,scanout_pool::Import {id:12,..import}).unwrap();
+    assert!(pool.acquire(2,100).is_err());assert!(pool.acquire(0,0).is_err());
+    assert_eq!(pool.acquire(0,100),Ok(Some(1)));
+    assert!(pool.begin(99).is_err());assert!(pool.cancel(99).is_err());
+    pool.cancel(100).unwrap();
+    assert_eq!(pool.acquire(1,101),Ok(Some(0)));
+}

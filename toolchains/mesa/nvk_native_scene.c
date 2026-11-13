@@ -15,7 +15,7 @@
 
 struct scene_output {
    struct aluminos_nvk_target target;
-   struct aluminos_nvk_scanout scanout;
+   struct aluminos_nvk_scanout_pool scanouts;
    bool pending, timing_valid;
    uint64_t gpu_render_ns, gpu_copy_ns;
 };
@@ -54,6 +54,11 @@ struct aluminos_nvk_scene {
    uint32_t draw_capacity;
    bool recording, pending, rendering, failed, borrowed_device;
 };
+static struct aluminos_nvk_scanout *output_scanout(struct aluminos_nvk_scene *s,uint32_t index)
+{
+   struct aluminos_nvk_scanout_pool *pool=&s->outputs[index].scanouts;
+   return pool->slots ? &pool->slots[pool->slot] : NULL;
+}
 static struct aluminos_nvk_target *target(struct aluminos_nvk_scene *s)
 {
    return s->current_output ? &s->outputs[s->current_output].target : &s->compositor.target;
@@ -104,7 +109,7 @@ void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
       if (s->fence) VK(s)->DestroyFence(s->device, s->fence, NULL);
       if (s->timestamps) VK(s)->DestroyQueryPool(s->device, s->timestamps, NULL);
       for (uint32_t i=0;i<s->output_count;i++) {
-         aluminos_nvk_present_release(s->device,&s->outputs[i].scanout);
+         aluminos_nvk_present_pool_destroy(s->device,&s->outputs[i].scanouts);
          if (i) aluminos_nvk_target_destroy(s->device,&s->outputs[i].target);
       }
       while (s->surfaces) {
@@ -279,9 +284,14 @@ VkResult aluminos_nvk_scene_begin_output_mode(struct aluminos_nvk_scene *s, uint
    if (ready!=VK_SUCCESS) return ready;
    if (s->outputs[index].pending) return VK_NOT_READY;
    s->current_output=index;s->present_mode=mode;
-   aluminos_nvk_present_release(s->device, &s->outputs[s->current_output].scanout);
-   VkResult result = VK(s)->ResetCommandBuffer(s->cmd, 0);
-   if (result == VK_SUCCESS) result = aluminos_nvk_present_output_acquire(s->device, s->current_output, &s->outputs[s->current_output].scanout);
+   struct aluminos_nvk_scanout_pool *pool=&s->outputs[index].scanouts;
+   VkResult result=VK_SUCCESS;
+   /* Import all advertised slots once. Subsequent frames only acquire display
+    * write permission; no Vulkan object churn or render-VM mutation occurs. */
+   if (!pool->token) result=aluminos_nvk_present_pool_open(s->device,index,pool);
+   if (result==VK_SUCCESS) result=VK(s)->ResetCommandBuffer(s->cmd,0);
+   if (result==VK_SUCCESS) result=aluminos_nvk_present_pool_acquire(s->device,pool);
+   if (result==VK_NOT_READY) return result;
    VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
    if (result == VK_SUCCESS) result = VK(s)->BeginCommandBuffer(s->cmd, &begin);
@@ -438,10 +448,10 @@ VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene *s,
       p->transitioned=false;
    }
    if (s->timestamps) VK(s)->CmdWriteTimestamp(s->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s->timestamps, 1);
-   VkBufferImageCopy copy = { .bufferRowLength = s->outputs[s->current_output].scanout.info.pitch / 4,
+   VkBufferImageCopy copy = { .bufferRowLength = output_scanout(s,s->current_output)->info.pitch / 4,
       .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
       .imageExtent = {target(s)->width, target(s)->height, 1} };
-   VK(s)->CmdCopyImageToBuffer(s->cmd, target(s)->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->outputs[s->current_output].scanout.buffer, 1, &copy);
+   VK(s)->CmdCopyImageToBuffer(s->cmd, target(s)->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, output_scanout(s,s->current_output)->buffer, 1, &copy);
    VkMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT };
    VK(s)->CmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -450,6 +460,9 @@ VkResult aluminos_nvk_scene_submit(struct aluminos_nvk_scene *s,
    CHECK(VK(s)->EndCommandBuffer(s->cmd));
    CHECK(VK(s)->ResetFences(s->device, 1, &s->fence));
    VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &s->cmd };
+   /* A failed publication is quarantined, never canceled as an unsubmitted
+    * checkout while GPU writes may still reference the scanout. */
+   s->outputs[s->current_output].scanouts.writing=true;
    CHECK(VK(s)->QueueSubmit(s->queue, 1, &submit, s->fence));
    s->recording = false; s->pending = true; s->rendering = true; s->outputs[s->current_output].pending=true;
    return VK_SUCCESS;
@@ -504,7 +517,7 @@ VkResult aluminos_nvk_scene_render_ready(struct aluminos_nvk_scene *s)
             else s->timing_valid = true;
          }
       }
-      if (result == VK_SUCCESS) result = aluminos_nvk_present_begin_mode(s->device, &s->outputs[s->current_output].scanout,s->present_mode);
+      if (result == VK_SUCCESS) result = aluminos_nvk_present_pool_begin(s->device,&s->outputs[s->current_output].scanouts,s->present_mode);
       if (result != VK_SUCCESS) {s->failed = true; return result;}
       s->outputs[s->current_output].timing_valid=s->timing_valid;
       s->outputs[s->current_output].gpu_render_ns=s->gpu_render_ns;
@@ -524,7 +537,7 @@ VkResult aluminos_nvk_scene_poll_output(struct aluminos_nvk_scene *s, uint32_t i
       VkResult result=aluminos_nvk_scene_render_ready(s);
       if (result!=VK_SUCCESS) return result;
    }
-   VkResult result = aluminos_nvk_present_poll(s->device, &s->outputs[index].scanout, stamp);
+   VkResult result = aluminos_nvk_present_pool_poll(s->device,&s->outputs[index].scanouts,stamp);
    if (result == VK_SUCCESS) {s->outputs[index].pending=false;s->completed_output=index;}
    else if (result != VK_NOT_READY) s->failed = true;
    return result;
@@ -557,7 +570,7 @@ VkResult aluminos_nvk_scene_pending_submission(struct aluminos_nvk_scene *s, uin
  * composition never maps or reads back final pixels. */
 VkResult aluminos_nvk_scene_readback(struct aluminos_nvk_scene *s, void *out, size_t bytes, size_t stride)
 {
-   if (s->recording || s->pending || s->outputs[s->current_output].pending || s->failed || !s->outputs[s->current_output].scanout.buffer || !out || stride < target(s)->width * 4 ||
+   if (s->recording || s->pending || s->outputs[s->current_output].pending || s->failed || !output_scanout(s,s->current_output) || !output_scanout(s,s->current_output)->buffer || !out || stride < target(s)->width * 4 ||
        stride > SIZE_MAX / target(s)->height || bytes < stride * target(s)->height) return VK_ERROR_UNKNOWN;
    VkBuffer buffer = VK_NULL_HANDLE;
    VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -565,7 +578,7 @@ VkResult aluminos_nvk_scene_readback(struct aluminos_nvk_scene *s, void *out, si
    VkResult result;
 #define CHECK(call) do { result = (call); if (result != VK_SUCCESS) goto finish; } while (0)
    VkBufferCreateInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-      .size = s->outputs[s->current_output].scanout.info.size, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+      .size = output_scanout(s,s->current_output)->info.size, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
    CHECK(VK(s)->CreateBuffer(s->device, &info, NULL, &buffer));
    VkMemoryRequirements requirements;
    VK(s)->GetBufferMemoryRequirements(s->device, buffer, &requirements);
@@ -589,7 +602,7 @@ VkResult aluminos_nvk_scene_readback(struct aluminos_nvk_scene *s, void *out, si
    VK(s)->CmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
       0, 1, &barrier, 0, NULL, 0, NULL);
    VkBufferCopy copy = {.size = info.size};
-   VK(s)->CmdCopyBuffer(s->cmd, s->outputs[s->current_output].scanout.buffer, buffer, 1, &copy);
+   VK(s)->CmdCopyBuffer(s->cmd, output_scanout(s,s->current_output)->buffer, buffer, 1, &copy);
    barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
    VK(s)->CmdPipelineBarrier(s->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
       0, 1, &barrier, 0, NULL, 0, NULL);
@@ -599,7 +612,7 @@ VkResult aluminos_nvk_scene_readback(struct aluminos_nvk_scene *s, void *out, si
    CHECK(VK(s)->QueueSubmit(s->queue, 1, &submit, s->fence));
    CHECK(VK(s)->WaitForFences(s->device, 1, &s->fence, VK_TRUE, 2000000000ull));
    for (uint32_t y = 0; y < target(s)->height; y++)
-      memcpy((char *)out + y * stride, (char *)mapped + y * s->outputs[s->current_output].scanout.info.pitch, target(s)->width * 4);
+      memcpy((char *)out + y * stride, (char *)mapped + y * output_scanout(s,s->current_output)->info.pitch, target(s)->width * 4);
 finish:
    if (result != VK_SUCCESS) s->failed = true;
    if (mapped) VK(s)->UnmapMemory(s->device, memory);

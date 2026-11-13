@@ -107,11 +107,40 @@ SERIAL(video_begin, (void *owner, const struct aluminos_nvk_exec *exec, uint32_t
 #define FIELDS_video_poll(X) X(uint64_t, serial)
 SERIAL(video_poll, (void *owner, uint64_t serial), FIELDS_video_poll)
 #undef FIELDS_video_poll
+#define FIELDS_pool_open(X) X(uint32_t, output) X(uint64_t *, pool) X(uint32_t *, slots)
+SERIAL(pool_open, (void *owner, uint32_t output, uint64_t * pool, uint32_t * slots), FIELDS_pool_open)
+#undef FIELDS_pool_open
+#define FIELDS_pool_import(X) X(uint64_t, pool) X(uint32_t, slot) X(struct aluminos_nvk_memory *, out)
+SERIAL(pool_import, (void *owner, uint64_t pool, uint32_t slot, struct aluminos_nvk_memory * out), FIELDS_pool_import)
+#undef FIELDS_pool_import
+#define FIELDS_pool_acquire(X) X(uint64_t, pool) X(uint64_t *, lease) X(uint32_t *, slot)
+SERIAL(pool_acquire, (void *owner, uint64_t pool, uint64_t * lease, uint32_t * slot), FIELDS_pool_acquire)
+#undef FIELDS_pool_acquire
+#define FIELDS_pool_begin(X) X(uint64_t, lease) X(uint32_t, mode)
+SERIAL(pool_begin, (void *owner, uint64_t lease, uint32_t mode), FIELDS_pool_begin)
+#undef FIELDS_pool_begin
+#define FIELDS_pool_poll(X) X(uint64_t, lease) X(uint64_t *, stamp)
+SERIAL(pool_poll, (void *owner, uint64_t lease, uint64_t * stamp), FIELDS_pool_poll)
+#undef FIELDS_pool_poll
+#define FIELDS_pool_cancel(X) X(uint64_t, lease)
+SERIAL(pool_cancel, (void *owner, uint64_t lease), FIELDS_pool_cancel)
+#undef FIELDS_pool_cancel
+#define FIELDS_pool_close(X) X(uint64_t, pool)
+SERIAL(pool_close, (void *owner, uint64_t pool), FIELDS_pool_close)
+#undef FIELDS_pool_close
 #undef SERIAL
 #undef DECLARE
 #undef COPY
 #undef ARG
 static const struct aluminos_nvk_memory_ops serialized = {
+   .pool_open=serial_pool_open,
+   .pool_import=serial_pool_import,
+   .pool_acquire=serial_pool_acquire,
+   .pool_begin=serial_pool_begin,
+   .pool_poll=serial_pool_poll,
+   .pool_cancel=serial_pool_cancel,
+   .pool_close=serial_pool_close,
+
    .allocate=serial_allocate, .free=serial_free, .execute=serial_execute,
    .allocate_va=serial_allocate_va, .bind_va=serial_bind_va, .free_va=serial_free_va,
    .allocate_vram=serial_allocate_vram, .allocate_tiled=serial_allocate_tiled, .sysmem_budget=serial_sysmem_budget,

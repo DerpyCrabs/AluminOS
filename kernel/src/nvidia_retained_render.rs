@@ -2,8 +2,13 @@
 use super::*;
 use aluminos_acpi::host::{Host,HostError};
 use crate::nvidia_gsp_init as wire;
+#[path="nvidia_scanout_pool.rs"]
+mod scanout_pool;
+fn pool_error(error:scanout_pool::Error)->Error {
+    (match error {scanout_pool::Error::Invalid=>HostError::Invalid,scanout_pool::Error::Busy=>HostError::Denied}).into()
+}
 
-pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,pub(super) video:Option<super::video_channel::VideoQueue>,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scratch_vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,scanout:alloc::vec::Vec<ScanoutLease>,scrub_commands:Option<u64>}
+pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,pub(super) video:Option<super::video_channel::VideoQueue>,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scratch_vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,scanout:alloc::vec::Vec<ScanoutLease>,pools:alloc::vec::Vec<scanout_pool::Pool>,next_pool:u64,next_pool_lease:u64,scrub_commands:Option<u64>}
 pub(super) struct RenderBacking {
     heap:crate::nvidia_gpu_vram::Arena,
     registrations:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,
@@ -179,7 +184,7 @@ impl RetainedDisplay {
         channel.enable_completion_wake()?;
         self.render_control(GROUP,0xa06c0101,&[1,0,0])?;
         let RenderBacking {heap,registrations,next_handle}=self.render_bootstrap.take().unwrap();
-        Ok(Render {channel,live:true,info:render_info,video:None,vram:alloc::vec::Vec::new(),heap,next_vram:next_handle,scratch_vram:registrations,scanout:alloc::vec::Vec::new(),scrub_commands:None})
+        Ok(Render {channel,live:true,info:render_info,video:None,vram:alloc::vec::Vec::new(),heap,next_vram:next_handle,scratch_vram:registrations,scanout:alloc::vec::Vec::new(),pools:alloc::vec::Vec::new(),next_pool:1,next_pool_lease:1,scrub_commands:None})
     }
     pub fn render_info(&self)->Result<wire::RenderInfo,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
@@ -296,7 +301,7 @@ impl RetainedDisplay {
         self.control.failed=false;Ok(result)
     }
     pub(super) fn render_scanout_acquired(&self)->bool {
-        self.render.as_ref().is_some_and(|r|!r.scanout.is_empty())
+        self.render.as_ref().is_some_and(|r|!r.scanout.is_empty() || !r.pools.is_empty())
     }
     pub fn render_output_count(&self)->usize {self.outputs.len()}
     pub fn render_scanout_surface(&self)->Result<crate::nvidia_display::Surface,Error> {self.render_output_surface(0)}
@@ -317,7 +322,7 @@ impl RetainedDisplay {
     /// Acquire one output independently of leases and pending flips on others.
     pub fn render_acquire_output(&mut self,index:usize)->Result<(u64,u64),Error> {
         if self.control.failed || self.presentation.is_some()
-            || self.render.as_ref().is_some_and(|r|r.scanout.iter().any(|s|s.output==index)) {
+            || self.render.as_ref().is_some_and(|r|r.scanout.iter().any(|s|s.output==index) || r.pools.iter().any(|p|p.output==index)) {
             return Err(HostError::Denied.into());
         }
         let output=self.outputs.get(index).ok_or(HostError::Invalid)?;
@@ -390,6 +395,122 @@ impl RetainedDisplay {
             Err(error)=>{self.control.failed=true;Err(error)},
         }
     }
+    /// Claim one output exclusively. The returned count describes its actual
+    /// retained extents, not a caller-selected or fabricated swapchain size.
+    pub fn render_pool_open(&mut self,index:usize)->Result<(u64,u32),Error> {
+        if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
+        let output=self.outputs.get(index).ok_or(HostError::Invalid)?;
+        if output.failed || output.pending.is_some() {return Err(HostError::Denied.into());}
+        let count=u32::try_from(output.extents.len()).map_err(|_|HostError::Invalid)?;
+        let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        if render.scanout.iter().any(|s|s.output==index) || render.pools.iter().any(|p|p.output==index) {
+            return Err(HostError::Denied.into());
+        }
+        let token=render.next_pool;
+        let next=token.checked_add(1).ok_or(HostError::Invalid)?;
+        let pool=scanout_pool::Pool::new(token,index).map_err(pool_error)?;
+        if pool.imports.len()!=count as usize {return Err(HostError::Unsupported.into());}
+        render.pools.try_reserve(1).map_err(|_|HostError::NoMemory)?;
+        render.pools.push(pool);render.next_pool=next;Ok((token,count))
+    }
+    /// Stable addressability only, including the current slot. Importing does
+    /// not grant permission to write: only a successful pool acquire does.
+    /// Initial import and final import retirement require a drained GR channel.
+    pub fn render_pool_import(&mut self,token:u64,slot:u32)->Result<(u64,u64,u64),Error> {
+        if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
+        let render=self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        let p=render.pools.iter().position(|p|p.token==token).ok_or(HostError::Invalid)?;
+        let pool=&render.pools[p];let slot=slot as usize;
+        if render.channel.pending_serial().is_some() {return Err(HostError::Denied.into());}
+        if slot>=pool.imports.len() || pool.imports[slot].is_some() || pool.lease.is_some() {return Err(HostError::Invalid.into());}
+        let output=&self.outputs[pool.output];
+        if output.failed || output.pending.is_some() {return Err(HostError::Denied.into());}
+        let (physical,bytes)=output.extents[slot];let handle=output.memory_handles[slot];
+        // Ownership is published before the potentially fallible VM operation;
+        // an uncertain mapping result quarantines the whole retained device.
+        self.control.failed=true;
+        let render=self.render.as_mut().unwrap();
+        let (id,address)=unsafe {render.channel.acquire_scanout_mapping(physical,bytes,handle)}?;
+        render.pools[p].install(slot,scanout_pool::Import {id,address,bytes}).map_err(pool_error)?;
+        self.control.failed=false;Ok((id,address,bytes))
+    }
+    /// None is recoverable busy and changes no ownership. The write grant is
+    /// the lease token, separate from the persistent import's memory identity.
+    /// Unrelated GR submissions may remain in flight on this retained device.
+    pub fn render_pool_acquire(&mut self,token:u64)->Result<Option<(u64,u32)>,Error> {
+        if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
+        let render=self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        let p=render.pools.iter().position(|p|p.token==token).ok_or(HostError::Invalid)?;
+        let output=&self.outputs[render.pools[p].output];
+        if output.failed {return Err(HostError::Denied.into());}
+        if output.pending.is_some() {return Ok(None);}
+        let current=output.current;
+        let render=self.render.as_mut().unwrap();
+        let lease=render.next_pool_lease;
+        let next=lease.checked_add(1).ok_or(HostError::Invalid)?;
+        let Some(slot)=render.pools[p].acquire(current,lease).map_err(pool_error)? else {return Ok(None);};
+        render.next_pool_lease=next;Ok(Some((lease,slot as u32)))
+    }
+    /// # Safety
+    /// Every producer write to this checkout is complete. No future command
+    /// may write this slot until a new acquire grants it after display retirement.
+    pub unsafe fn render_pool_begin(&mut self,token:u64,mode:crate::nvidia_display::PresentMode)->Result<(),Error> {
+        if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
+        let render=self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        let p=render.pools.iter().position(|p|p.lease.is_some_and(|l|l.token==token)).ok_or(HostError::Invalid)?;
+        let pool=&render.pools[p];let lease=pool.lease.unwrap();let output=pool.output;
+        if lease.pending {return Err(HostError::Invalid.into());}
+        if self.outputs[output].failed || self.outputs[output].pending.is_some() || self.outputs[output].current==lease.slot {
+            return Err(HostError::Denied.into());
+        }
+        self.control.active(self.copy.device,self.copy.host)?;
+        // Consume checkout before UPDATE. Any uncertain submission stays
+        // pending and cannot be canceled, freed, reacquired or retried.
+        let slot=self.render.as_mut().unwrap().pools[p].begin(token).map_err(pool_error)?;
+        let result=self.with_output(output,|view|view.submit_flip_mode(slot,mode));
+        if result.is_err() {self.control.failed=true;}
+        result
+    }
+    /// Retire the generation token only after the actual output notifier. A
+    /// stale token cannot cancel, replay or poll a later checkout of this slot.
+    pub fn render_pool_poll(&mut self,token:u64)->Result<Option<u64>,Error> {
+        if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
+        let render=self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        let p=render.pools.iter().position(|p|p.lease.is_some_and(|l|l.token==token && l.pending)).ok_or(HostError::Invalid)?;
+        let output=render.pools[p].output;
+        let result=(|| {
+            let stamp=self.with_output(output,|view|->Result<Option<u64>,Error> {Ok(view.poll_commit()?.then_some(view.stamp))})?;
+            if stamp.is_some() {
+                self.control.poll_finish(self.copy.device,self.copy.host)?;
+                self.render.as_mut().unwrap().pools[p].retire(token).map_err(pool_error)?;
+            }
+            Ok(stamp)
+        })();
+        if result.is_err() {self.control.failed=true;}
+        result
+    }
+    /// Cancel only an unpublished checkout. Caller first revokes all producer
+    /// references to its write grant; cancellation never cancels a display flip.
+    pub fn render_pool_cancel(&mut self,token:u64)->Result<(),Error> {
+        if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
+        let render=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        // A canceled write grant cannot outlive a still-executing producer.
+        // This teardown path is conservative across unrelated GR submissions.
+        if render.channel.pending_serial().is_some() {return Err(HostError::Denied.into());}
+        let pool=render.pools.iter_mut().find(|p|p.lease.is_some_and(|l|l.token==token)).ok_or(HostError::Invalid)?;
+        pool.cancel(token).map_err(pool_error)
+    }
+    /// Every import must first be retired through render_free_memory, which
+    /// keeps display backing owned while revoking the render memory identity.
+    pub fn render_pool_close(&mut self,token:u64)->Result<(),Error> {
+        if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
+        let render=self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        let p=render.pools.iter().position(|p|p.token==token).ok_or(HostError::Invalid)?;
+        render.pools[p].can_close().map_err(pool_error)?;
+        let output=&self.outputs[render.pools[p].output];
+        if output.failed || output.pending.is_some() {return Err(HostError::Denied.into());}
+        self.render.as_mut().unwrap().pools.swap_remove(p);Ok(())
+    }
     pub fn render_memory_map(&self,id:u64)->Result<(u64,*mut u8,usize),Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.memory_map(id)
@@ -397,6 +518,15 @@ impl RetainedDisplay {
     /// Caller revokes future command and CPU references before freeing memory.
     pub unsafe fn render_free_memory(&mut self,id:u64)->Result<(),Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
+        if let Some((pool,slot))=self.render.as_ref().and_then(|r|r.pools.iter().enumerate().find_map(|(p,pool)|
+            pool.imports.iter().position(|i|i.is_some_and(|i|i.id==id)).map(|slot|(p,slot)))) {
+            self.render.as_ref().unwrap().pools[pool].can_forget(slot,id).map_err(pool_error)?;
+            // Caller has revoked every future command reference. The channel
+            // enforces a drained VM before revoking this import's identity.
+            unsafe {self.render.as_mut().unwrap().channel.retain_scanout_mapping(id)?;}
+            self.render.as_mut().unwrap().pools[pool].imports[slot]=None;
+            return Ok(());
+        }
         if let Some(index)=self.render.as_ref().and_then(|r|r.scanout.iter().position(|s|s.id==id)) {
             if self.render.as_ref().unwrap().scanout[index].pending {return Err(HostError::Denied.into());}
             // Revoke this import's identity, retaining the display-owned
@@ -773,6 +903,9 @@ impl RetainedDisplay {
     }
     pub(super) fn close_render(&mut self)->Result<(),Error> {
         if self.render.is_none() {return Ok(());}
+        // Open pools retain output exclusivity even after their imports retire.
+        // No firmware/channel teardown may silently abandon that ownership.
+        if self.render_scanout_acquired() {return Err(HostError::Denied.into());}
         self.close_video_queue()?;
         self.render_control(GROUP,0xa06c0101,&[0,0,0])?;
         for (parent,object) in [(CHANNEL,COPY),(CHANNEL,COMPUTE),(CHANNEL,OBJECT),(GROUP,CHANNEL),(GROUP,CONTEXT),(self._rm_state.0,GROUP)] {

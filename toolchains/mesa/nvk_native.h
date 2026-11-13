@@ -11,6 +11,18 @@ struct aluminos_nvk_scanout {
    VkBuffer buffer;
    VkDeviceMemory memory;
 };
+/* Slot mappings live until pool destroy; lease is a distinct write token. */
+struct aluminos_nvk_scanout_pool {
+   uint64_t token, lease;
+   uint32_t count, slot;
+   bool pending, writing;
+   struct aluminos_nvk_scanout *slots;
+};
+VkResult aluminos_nvk_present_pool_open(VkDevice,uint32_t,struct aluminos_nvk_scanout_pool *);
+VkResult aluminos_nvk_present_pool_acquire(VkDevice,struct aluminos_nvk_scanout_pool *);
+VkResult aluminos_nvk_present_pool_begin(VkDevice,struct aluminos_nvk_scanout_pool *,VkPresentModeKHR);
+VkResult aluminos_nvk_present_pool_poll(VkDevice,struct aluminos_nvk_scanout_pool *,uint64_t *);
+void aluminos_nvk_present_pool_destroy(VkDevice,struct aluminos_nvk_scanout_pool *);
 VkResult aluminos_nvk_present_output_info(VkDevice, uint32_t, struct aluminos_nvk_scanout_info *);
 VkResult aluminos_nvk_present_output_acquire(VkDevice, uint32_t, struct aluminos_nvk_scanout *);
 VkResult aluminos_nvk_present_info(VkDevice, struct aluminos_nvk_scanout_info *);

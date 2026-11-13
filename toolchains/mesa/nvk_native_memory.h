@@ -79,8 +79,28 @@ struct aluminos_nvk_memory_ops {
    VkResult (*video_poll)(void *, uint64_t);
    VkResult (*begin_scanout_mode)(void *, uint64_t, uint32_t);
    VkResult (*allocate_tiled)(void *, uint64_t, uint64_t, uint8_t, uint16_t, struct aluminos_nvk_memory *);
+   /* Persistent mappings and exclusive generation-tagged producer leases.
+    * pool_open advertises slot count; import/free/close require idle VM.
+    * acquire/begin/poll never mutate VM mappings or drain GR work.
+    * Cancellation drains producers before revoking their write permission.
+    * Importing an active slot grants no producer write permission. */
+   VkResult (*pool_open)(void *, uint32_t, uint64_t *, uint32_t *);
+   VkResult (*pool_import)(void *, uint64_t, uint32_t, struct aluminos_nvk_memory *);
+   VkResult (*pool_acquire)(void *, uint64_t, uint64_t *, uint32_t *);
+   VkResult (*pool_begin)(void *, uint64_t, uint32_t);
+   VkResult (*pool_poll)(void *, uint64_t, uint64_t *);
+   VkResult (*pool_cancel)(void *, uint64_t);
+   VkResult (*pool_close)(void *, uint64_t);
 };
 struct nvkmd_mem;
+VkResult aluminos_nvk_pool_open(struct nvkmd_dev *,uint32_t,uint64_t *,uint32_t *);
+VkResult aluminos_nvk_pool_import(struct nvkmd_dev *,uint64_t,uint32_t,struct nvkmd_mem **);
+VkResult aluminos_nvk_pool_acquire(struct nvkmd_dev *,uint64_t,uint64_t *,uint32_t *);
+VkResult aluminos_nvk_pool_begin(struct nvkmd_dev *,uint64_t,uint32_t);
+VkResult aluminos_nvk_pool_poll(struct nvkmd_dev *,uint64_t,uint64_t *);
+VkResult aluminos_nvk_pool_cancel(struct nvkmd_dev *,uint64_t);
+VkResult aluminos_nvk_pool_close(struct nvkmd_dev *,uint64_t);
+
 VkResult aluminos_nvk_video_class(struct nvkmd_dev *, uint32_t *);
 VkResult aluminos_nvk_output_count(struct nvkmd_dev *, uint32_t *);
 VkResult aluminos_nvk_output_info(struct nvkmd_dev *, uint32_t, struct aluminos_nvk_scanout_info *);
