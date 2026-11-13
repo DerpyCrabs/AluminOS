@@ -38,10 +38,13 @@ class NativeNvkSources(unittest.TestCase):
     def test_video_queue_binds_the_native_allocated_object(self):
         source = ('// SPDX-License-Identifier: MIT\n#include "nvk_queue.h"\n'
                   '      result = nvk_push_video_decode_state_init(queue, p);')
+        source += (Path(__file__).parent / 'fixtures/nvk_queue_submit.txt').read_text()
         result = adapt('nvk_queue.c', source)
         self.assertIn('aluminos_nvk_video_class(dev->nvkmd, &object)', result)
         self.assertIn('const uint32_t bind[] = {0x20018000, object}', result)
         self.assertNotIn('nvk_push_video_decode_state_init', result)
+        self.assertIn('nvk_native_exec_batch_flush(&batch', result)
+        self.assertNotIn('STACK_ARRAY(struct nvkmd_ctx_exec', result)
         with self.assertRaises(ValueError):
             adapt('nvk_queue.c', source.replace('queue, p', 'queue, changed'))
 

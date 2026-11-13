@@ -104,7 +104,11 @@ def adapt(name, text):
             text = text[:start] + '   return aluminos_nvk_sysmem(pdev->vk.instance, true);' + text[end:]
     elif name == 'nvk_queue.c':
         text = replace_once(text, '#include "nvk_queue.h"',
-                            '#include "nvk_queue.h"\n#include "nvk_native_memory.h"')
+                            '#include "nvk_queue.h"\n#include "nvk_native_memory.h"\n#include "nvk_native_exec_batch.h"')
+
+        # Coalesce only inside one already dependency-ordered Vulkan submit.
+        text = replace_once(text, 'static VkResult\nnvk_queue_submit_exec(', 'static VkResult\nnvk_queue_native_emit(void *data, uint32_t count,\n                      const struct nvkmd_ctx_exec *execs)\n{\n   struct nvk_queue *queue = data;\n   return nvkmd_ctx_exec(queue->exec_ctx, &queue->vk.base, count, execs);\n}\n\nstatic VkResult\nnvk_queue_submit_exec(')
+        text = replace_once(text, '   for (unsigned i = 0; i < submit->command_buffer_count; i++) {\n      struct nvk_cmd_buffer *cmd =\n         container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);\n      result = nvk_queue_exec_cmd_buffer(queue, cmd);\n      if (result != VK_SUCCESS)\n         return result;\n   }\n\n', '   /* Validate all method chains before publishing any part of this submit. */\n   for (unsigned i = 0; i < submit->command_buffer_count; i++) {\n      struct nvk_cmd_buffer *cmd =\n         container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);\n      uint32_t chain = 0;\n      util_dynarray_foreach(&cmd->pushes, struct nvk_cmd_push, push) {\n         if (!push->range) continue;\n         if (++chain > NVK_NATIVE_EXEC_LIMIT) {\n            result = VK_ERROR_UNKNOWN;\n            return result;\n         }\n         if (!push->incomplete) chain = 0;\n      }\n      if (chain) { result = VK_ERROR_UNKNOWN; return result; }\n   }\n\n   struct nvk_native_exec_batch batch = {0};\n   for (unsigned i = 0; i < submit->command_buffer_count; i++) {\n      struct nvk_cmd_buffer *cmd =\n         container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);\n      util_dynarray_foreach(&cmd->pushes, struct nvk_cmd_push, push) {\n         if (!push->range) continue;\n         struct nvkmd_ctx_exec exec = {\n            .addr = push->addr, .size_B = push->range,\n            .incomplete = push->incomplete, .no_prefetch = push->no_prefetch,\n         };\n         result = nvk_native_exec_batch_add(&batch, exec,\n                                            nvk_queue_native_emit, queue);\n         if (result != VK_SUCCESS) return result;\n      }\n   }\n   result = nvk_native_exec_batch_flush(&batch, nvk_queue_native_emit, queue);\n   if (result != VK_SUCCESS) return result;\n\n')
         # Native RM returns the actual allocated class and engine. Linux's
         # software object lookup (ENGINE_SW) does not exist in our channel.
         text = replace_once(text, '      result = nvk_push_video_decode_state_init(queue, p);',
@@ -187,6 +191,7 @@ def run(work, sdk, env):
                   (work / 'target-nak-c/nil.h').read_bytes())
     generate_header(work)
     write_changed(out / 'nvk_native_memory.h', Path(__file__).with_name('nvk_native_memory.h').read_bytes())
+    write_changed(out / 'nvk_native_exec_batch.h', Path(__file__).with_name('nvk_native_exec_batch.h').read_bytes())
     write_changed(out / 'nvk_native.h', Path(__file__).with_name('nvk_native.h').read_bytes())
     build_id = native_build_id(Path(__file__).parent)
     write_changed(out / 'nvk_native_build_id.h',

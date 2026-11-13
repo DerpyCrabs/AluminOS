@@ -1,0 +1,11 @@
+/* SPDX-License-Identifier: MIT; Mesa 27 pinned submit fragment. */
+static VkResult
+nvk_queue_submit_exec(
+   for (unsigned i = 0; i < submit->command_buffer_count; i++) {
+      struct nvk_cmd_buffer *cmd =
+         container_of(submit->command_buffers[i], struct nvk_cmd_buffer, vk);
+      result = nvk_queue_exec_cmd_buffer(queue, cmd);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
