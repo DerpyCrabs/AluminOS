@@ -24,6 +24,9 @@ def exercise(qmp,read_serial,directory):
         qmp.call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]})
     def tap(name):
         key(name,True);key(name,False);time.sleep(.05)
+    def toggle_console():
+        tap('grave_accent');time.sleep(.2)
+
     def command(text):
         for ch in text:
             if ch=='_':
@@ -41,24 +44,24 @@ def exercise(qmp,read_serial,directory):
         raise RuntimeError('game did not report connected player state')
     # Timedemo ends in the disconnected console. Load the stock start map,
     # then reopen its console after the map's automatic transition to gameplay.
-    command('map start');time.sleep(1.0);tap('grave_accent');time.sleep(.2)
+    command('map start');time.sleep(1.0);toggle_console()
     command('sensitivity 1')
     samples=[sample()]
-    tap('grave_accent');time.sleep(.2)
+    toggle_console()
     key('w',True)
     try:time.sleep(.4)
     finally:key('w',False)
-    tap('grave_accent');samples.append(sample())
+    toggle_console();samples.append(sample())
     for _ in range(2):
-        tap('grave_accent');time.sleep(.2)
+        toggle_console()
         for _ in range(20):
             qmp.call('input-send-event',{'events':[{'type':'rel','data':{'axis':'x','value':200}}]})
             time.sleep(.02)
-        time.sleep(.2);tap('grave_accent');samples.append(sample())
+        time.sleep(.2);toggle_console();samples.append(sample())
     report=validate(samples)
     (directory/'gameplay-input.json').write_text(json.dumps(report,indent=2))
     command('bind f12 screenshot');command('scr_conspeed 100000')
-    tap('grave_accent');time.sleep(.2);tap('f12')
+    toggle_console();tap('f12')
     deadline=time.monotonic()+10
     while time.monotonic()<deadline:
         names=re.findall(r'Wrote (vkQuake[^\r\n/]*\.png)',read_serial())
@@ -69,5 +72,5 @@ def exercise(qmp,read_serial,directory):
             break
         time.sleep(.05)
     else:raise RuntimeError('game did not acknowledge screenshot')
-    tap('grave_accent')
+    toggle_console()
     return report

@@ -58,7 +58,7 @@ class GameContract(unittest.TestCase):
 
     def test_gameplay_driver_uses_qmp_key_names(self):
         class QMP:
-            serial='';line='';index=0;shift=False
+            serial='';line='';index=0;shift=False;console_waiting=False
             def call(self,command,args):
                 self_test.assertEqual(command,'input-send-event')
                 for event in args['events']:
@@ -67,16 +67,19 @@ class GameContract(unittest.TestCase):
                     self_test.assertIn(name,set('abcdefghijklmnopqrstuvwxyz0123456789')|{'spc','ret','grave_accent','f12','shift','minus'})
                     if name=='shift':self.shift=data['down'];continue
                     if not data['down']:continue
+                    self_test.assertFalse(self.console_waiting, 'input before console transition settled')
                     if name=='ret':
                         if self.line=='viewpos':
                             sample=[(0,0,0,0,90,0),(50,0,0,0,90,0),(50,0,0,0,2,0),(50,0,0,0,-86,0)][self.index]
                             self.serial+='Viewpos: (%i %i %i) %i %i %i\n'%sample;self.index+=1
                         self.line=''
                     elif name=='f12':self.serial+='Wrote vkQuake-test.png\n'
-                    elif name=='grave_accent':self.line=''
+                    elif name=='grave_accent':self.line='';self.console_waiting=True
                     else:self.line+=' ' if name=='spc' else '_' if name=='minus' and self.shift else name
         self_test=self;qmp=QMP()
-        with tempfile.TemporaryDirectory() as root,patch('input_check.time.sleep'):
+        def advance(seconds):
+            if seconds>=.2:qmp.console_waiting=False
+        with tempfile.TemporaryDirectory() as root,patch('input_check.time.sleep',side_effect=advance):
             self.assertTrue(exercise(qmp,lambda:qmp.serial,Path(root))['verified'])
 
     def test_cpu_queue_report_coverage_and_api_boundaries(self):
