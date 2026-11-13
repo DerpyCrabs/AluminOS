@@ -29,6 +29,7 @@ pub struct Format {
     normal: u8,
     device: u8,
     framebuffer: Option<u8>,
+    device_wc: bool,
     stable_ad: bool,
 }
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +46,16 @@ impl Format {
             return Err(TableError::Geometry);
         }
         format.framebuffer = Some(5);
+        format.device_wc = true;
+        Ok(format)
+    }
+    /// Enable distinct tagged WC device leaves only after PAT5 is proven WC.
+    pub fn new_with_device_wc(s: Snapshot) -> Result<Self, TableError> {
+        let mut format = Self::new(s)?;
+        if s.normal_slot == 5 || s.device_slot == 5 || (s.pat >> 40) & 255 != 1 {
+            return Err(TableError::Geometry);
+        }
+        format.device_wc = true;
         Ok(format)
     }
     pub fn new(s: Snapshot) -> Result<Self, TableError> {
@@ -71,6 +82,7 @@ impl Format {
             normal: s.normal_slot,
             device: s.device_slot,
             framebuffer: None,
+            device_wc: false,
             stable_ad: false,
         })
     }
@@ -139,6 +151,7 @@ impl TableEncoder for Format {
     fn encode_leaf(&self, pa: PhysAddr, p: Permissions, k: MemoryKind) -> Result<u64, TableError> {
         self.validate_physical(pa)?;
         let slot = match k {
+            MemoryKind::DeviceWriteCombining if !p.executable() && self.device_wc => 5,
             MemoryKind::Normal => self.normal,
             MemoryKind::BootFramebuffer if !p.executable() => {
                 self.framebuffer.ok_or(TableError::Descriptor)?
@@ -151,6 +164,7 @@ impl TableEncoder for Format {
             | if p.writable() { 2 } else { 0 }
             | if p.executable() { 0 } else { 1 << 63 }
             | Self::slot_bits(slot)
+            | if k == MemoryKind::DeviceWriteCombining { 1 << 9 } else { 0 }
             | if self.stable_ad {0x60} else {0})
     }
     fn decode(&self, level: usize, raw: u64, c: Context) -> Result<Decoded<Context>, TableError> {
@@ -166,7 +180,7 @@ impl TableEncoder for Format {
             | if level < 3 {
                 0x27 | (1 << 63)
             } else {
-                0xff | (1 << 63)
+                0x2ff | (1 << 63)
             };
         if raw & 1 == 0 || raw & !allowed != 0 {
             return Err(TableError::Descriptor);
@@ -181,7 +195,13 @@ impl TableEncoder for Format {
             return Ok(Decoded::Table { address, context });
         }
         let slot = (((raw >> 3) & 3) | ((raw >> 5) & 4)) as u8;
-        let kind = if slot == self.normal {
+        let wc_tag = raw & (1 << 9) != 0;
+        let kind = if wc_tag {
+            if slot != 5 || !self.device_wc || raw & (1 << 63) == 0 {
+                return Err(TableError::Descriptor);
+            }
+            MemoryKind::DeviceWriteCombining
+        } else if slot == self.normal {
             MemoryKind::Normal
         } else if Some(slot) == self.framebuffer {
             // Even a restrictive ancestor cannot excuse an executable scanout leaf.

@@ -444,7 +444,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let mut head=0;let mut tail=0;let mut resuming=false;
     let mut header=[0u32;8];let mut first=[0u32;36];
     let mut response=Err(crate::nvidia_gsp_init::Error::Timeout);
-    let mut static_bytes=0;let mut hs_count=0;
+    let mut static_bytes=0;let mut hs_count=0;let mut bar1_root=None;
     for _ in 0..16 {
         let mut core=Falcon {bar:device.bar_window(0,0x110000,4096)?,host};
         let start=aluminos_acpi::host::Host::now_ns(host);let mut previous=start;
@@ -487,7 +487,11 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
             resuming=true;hs_count+=1;
             continue;
         }
-        response=crate::nvidia_gsp_init::response(&packet,0x10001,1).map(|reply|{static_bytes=reply.payload.len();reply.status});
+        response=crate::nvidia_gsp_init::response(&packet,0x10001,1).and_then(|reply|{
+            static_bytes=reply.payload.len();
+            if reply.status==0 {bar1_root=crate::nvidia_gsp_init::bar1_root(reply.payload,layout.fb)?;}
+            Ok(reply.status)
+        });
         break;
     }
     // Failed initialization quarantines every firmware-visible allocation.
@@ -1057,7 +1061,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                 };
                 return Ok(Started::Display(RetainedDisplay {audio:hda_device.take(),
                     #[cfg(feature="native-hda")] audio_retirement:None,
-                    shutdown,render:None,render_bootstrap:None,copy,outputs:retained_outputs,presentation:None,
+                    shutdown,bar1_root,cpu_vram:None,framebuffer_bytes:layout.fb,render:None,render_bootstrap:None,copy,outputs:retained_outputs,presentation:None,
                     notifier:display_notifier,notify_context,_core:display_commands,
                     control:RetainedControl {queues,client,subdevice:subdevice_handle,sequence,tx:tx_head,rx:tail,demand:Default::default(),pending:None,failed:false},
                     _backing:backing,_rm_state:(device_handle,engine_handle,display_handle,vaspace_handle),
@@ -1866,6 +1870,29 @@ fn unset_external_root(device:&crate::pci_device::Device<'_>,host:&crate::acpi_h
 #[cfg(not(test))]
 fn clear_instance_backing(device:&crate::pci_device::Device<'_>,address:u64)->Result<(),Error> {
     clear_owned_vram_backing(device,address,8192)
+}
+
+/// Initialization-only snapshot of GSP-provided VRAM table storage; serialized
+/// with other PRAMIN operations before publishing the render channel.
+#[cfg(not(test))]
+fn read_vram_words(device:&crate::pci_device::Device<'_>,address:u64,out:&mut [u32])->Result<(),Error> {
+    struct Io<'a,'p>(&'a crate::pci_device::Device<'p>);
+    impl crate::nvidia_gr::VramReadIo for Io<'_, '_> {
+        type Error=Error;
+        fn invalid()->Error {aluminos_acpi::host::HostError::Invalid.into()}
+        fn read_window(&mut self)->Result<u32,Error> {
+            Ok(self.0.bar_window(0,0x1000,4096)?.read32(0x700)?)
+        }
+        fn write_window(&mut self,value:u32)->Result<(),Error> {
+            Ok(self.0.bar_window(0,0x1000,4096)?.write32(0x700,value)?)
+        }
+        fn read_words(&mut self,offset:usize,out:&mut [u32])->Result<(),Error> {
+            let mut aperture=self.0.bar_window(0,0x700000,65536)?;
+            for (i,word) in out.iter_mut().enumerate() {*word=aperture.read32(offset+i*4)?;}
+            Ok(())
+        }
+    }
+    crate::nvidia_gr::read_vram_words(&mut Io(device),address,out)
 }
 
 /// The caller owns and retains the entire extent. Initialization only: no live
@@ -2732,6 +2759,9 @@ enum PendingPresentation {
 pub struct RetainedDisplay {
     audio:Option<crate::hda_device::Device>,
     #[cfg(feature="native-hda")] audio_retirement:Option<crate::native_hda::Retirement>,
+    bar1_root:Option<u64>,
+    cpu_vram:Option<retained_render::CpuVram>,
+    framebuffer_bytes:u64,
     render:Option<retained_render::Render>,
     // Retained before registration; failed startup cannot recycle GPU backing.
     render_bootstrap:Option<retained_render::RenderBacking>,

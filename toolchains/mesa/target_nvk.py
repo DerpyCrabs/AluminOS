@@ -53,9 +53,18 @@ def adapt(name, text):
         raise ValueError('expected MIT NVK source: ' + name)
     if name == 'nvkmd/nvkmd.c':
         text = replace_once(text, '#include "nouveau/nvkmd_nouveau.h"\n', '')
+        text = replace_once(text, '   if (util_has_cache_ops()) {\n      void *map = client_map ? mem->client_map : mem->map;\n      util_flush_range(map + offset_B, range_B);',
+                            '   if (mem->ops->sync_to_gpu != NULL) {\n      mem->ops->sync_to_gpu(mem, offset_B, range_B);\n   } else if (util_has_cache_ops()) {\n      void *map = client_map ? mem->client_map : mem->map;\n      util_flush_range(map + offset_B, range_B);')
+        text = replace_once(text, '   if (util_has_cache_ops()) {\n      void *map = client_map ? mem->client_map : mem->map;\n      util_flush_inval_range(map + offset_B, range_B);',
+                            '   if (mem->ops->sync_from_gpu != NULL) {\n      mem->ops->sync_from_gpu(mem, offset_B, range_B);\n   } else if (util_has_cache_ops()) {\n      void *map = client_map ? mem->client_map : mem->map;\n      util_flush_inval_range(map + offset_B, range_B);')
         start = text.index('VkResult\nnvkmd_try_create_pdev_for_drm(')
         end = text.index('VkResult MUST_CHECK\nnvkmd_dev_alloc_mem(', start)
         text = text[:start] + text[end:]
+    elif name == 'nvk_mem_arena.h':
+        text = replace_once(text, '#include "nvkmd/nvkmd.h"',
+                            '#include "nvkmd/nvkmd.h"\n#include "nvk_native_cache.h"')
+        text = replace_once(text, '   return p_atomic_set(&arena->map_dirty, 1);',
+                            '   aluminos_nvk_wc_store_fence();\n   return p_atomic_set(&arena->map_dirty, 1);')
     elif name in ('nvk_physical_device.c', 'nvk_physical_device.h'):
         text = replace_once(text, 'nvk_create_drm_physical_device(', 'nvk_create_native_physical_device(')
         text = replace_once(text, 'struct _drmDevice *drm_device,', 'struct nvkmd_pdev *nvkmd,')
@@ -190,6 +199,7 @@ def run(work, sdk, env):
     write_changed(out / 'nil.h', b'#include "drm-uapi/drm_fourcc.h"\n' +
                   (work / 'target-nak-c/nil.h').read_bytes())
     generate_header(work)
+    write_changed(out / 'nvk_native_cache.h', Path(__file__).with_name('nvk_native_cache.h').read_bytes())
     write_changed(out / 'nvk_native_memory.h', Path(__file__).with_name('nvk_native_memory.h').read_bytes())
     write_changed(out / 'nvk_native_exec_batch.h', Path(__file__).with_name('nvk_native_exec_batch.h').read_bytes())
     write_changed(out / 'nvk_native.h', Path(__file__).with_name('nvk_native.h').read_bytes())

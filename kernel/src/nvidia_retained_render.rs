@@ -4,6 +4,10 @@ use aluminos_acpi::host::{Host,HostError};
 use crate::nvidia_gsp_init as wire;
 #[path="nvidia_scanout_pool.rs"]
 mod scanout_pool;
+#[path="nvidia_bar1.rs"]
+mod cpu_vram;
+pub(super) struct CpuVram {root:u64,pd0:u64,plan:crate::nvidia_bar1_plan::Plan,cpu:crate::pci_device::WcBar<'static>,physical:u64,handle:u32,published:usize,live:bool,space:crate::nvidia_gpu_va::Space,allocations:alloc::vec::Vec<CpuVramAllocation>}
+struct CpuVramAllocation {id:u64,lease:crate::nvidia_gpu_va::Lease}
 fn pool_error(error:scanout_pool::Error)->Error {
     (match error {scanout_pool::Error::Invalid=>HostError::Invalid,scanout_pool::Error::Busy=>HostError::Denied}).into()
 }
@@ -73,7 +77,8 @@ impl RetainedDisplay {
         self.control.finish(self.copy.device,self.copy.host)?;
         let result=self.prepare_render();
         if result.is_err() {self.control.failed=true;}
-        self.render=Some(result?);Ok(())
+        self.render=Some(result?);
+        Ok(())
     }
     fn prepare_render(&mut self)->Result<Render,Error> {
         let client=self.control.client;let device=self._rm_state.0;let subdevice=self.control.subdevice;
@@ -100,6 +105,7 @@ impl RetainedDisplay {
         let c=render_info.compression;
         crate::cxx_guest::output(alloc::format!("AluminOS: GPU memory-system mode={} flags={:#x} compression-page={} shift={} ltc={} lts={} l2={} ram={} compression-policy=queried\n",
             c.mode,c.flags,c.page_size,c.page_shift,c.ltc_count,c.lts_per_ltc,c.l2_cache_bytes,c.ram_type).as_bytes());
+        self.prepare_cpu_vram()?;
         render_info.native_heap=self.render_bootstrap.as_ref().unwrap().heap.capacity().0;
         let classes=self.render_control(device,0x800292,&[0;804])?;
         let address=self.copy.device.address();
@@ -518,6 +524,7 @@ impl RetainedDisplay {
     /// Caller revokes future command and CPU references before freeing memory.
     pub unsafe fn render_free_memory(&mut self,id:u64)->Result<(),Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
+        if unsafe {self.free_cpu_vram(id)?} {return Ok(());}
         if let Some((pool,slot))=self.render.as_ref().and_then(|r|r.pools.iter().enumerate().find_map(|(p,pool)|
             pool.imports.iter().position(|i|i.is_some_and(|i|i.id==id)).map(|slot|(p,slot)))) {
             self.render.as_ref().unwrap().pools[pool].can_forget(slot,id).map_err(pool_error)?;
@@ -905,7 +912,7 @@ impl RetainedDisplay {
         if self.render.is_none() {return Ok(());}
         // Open pools retain output exclusivity even after their imports retire.
         // No firmware/channel teardown may silently abandon that ownership.
-        if self.render_scanout_acquired() {return Err(HostError::Denied.into());}
+        if self.render_scanout_acquired() || self.cpu_vram.as_ref().is_some_and(|p|!p.allocations.is_empty()) {return Err(HostError::Denied.into());}
         self.close_video_queue()?;
         self.render_control(GROUP,0xa06c0101,&[0,0,0])?;
         for (parent,object) in [(CHANNEL,COPY),(CHANNEL,COMPUTE),(CHANNEL,OBJECT),(GROUP,CHANNEL),(GROUP,CONTEXT),(self._rm_state.0,GROUP)] {
@@ -919,6 +926,7 @@ impl RetainedDisplay {
             let (_,lease)=render.vram.pop().unwrap();
             render.heap.release(&lease).map_err(|_|HostError::Invalid)?;
         }
+        self.close_cpu_vram()?;
         // Scratch stays reserved through reset, even after RM aliases retire.
         for index in 0..self.render.as_ref().unwrap().scratch_vram.len() {
             let handle=self.render.as_ref().unwrap().scratch_vram[index].0;

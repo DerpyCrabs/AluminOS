@@ -248,3 +248,15 @@ fn nvidia_ce_raw_scrub_rejects_wrong_class_subchannel_and_outside_extents() {
     assert!(ce::scrub_virtual(0xc7b5,7,(1<<49)-65536,65536).is_ok());
     assert!(ce::scrub_virtual(0xc7b5,7,(1<<49)-65536,131072).is_err());
 }
+#[test]
+fn copy_methods_preserve_existing_object_and_use_selected_subchannel() {
+    let rect=ce::CopyRect {source:0x200000,destination:0x400000,source_pitch:131072,
+        destination_pitch:131072,row_bytes:131072,rows:1};
+    let full=ce::copy_rect(0xc7b5,rect,None).unwrap();
+    for sub in 0..8 {
+        let words=ce::copy_methods(sub,rect).unwrap();
+        for i in 0..15 {assert_eq!(words[i],full[i+2]|if [0,9,13].contains(&i) {sub<<13}else{0});}
+        assert_eq!((words[0]&0x1fff)*4,0x400);
+    }
+    assert!(ce::copy_methods(8,rect).is_err());
+}

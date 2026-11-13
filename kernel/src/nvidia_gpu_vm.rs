@@ -19,6 +19,16 @@ pub const VA_LIMIT: u64 = 1<<49;
 pub const VA_BYTES: u64 = VA_LIMIT-VA_BASE;
 #[derive(Debug,PartialEq,Eq)]
 pub enum Error { Bounds, Address, Overlap }
+/// Decode a non-leaf v2 directory in firmware-owned VRAM. Numeric decoding
+/// supplies no write authority; unsupported apertures/large leaves fail closed.
+pub fn vram_directory(raw:u64,framebuffer_bytes:u64)->Result<Option<u64>,Error> {
+    if raw==0 {return Ok(None);}
+    let mask=((1u64<<33)-1)&!255;
+    if raw&! (mask|0xa)!=0 || raw&6!=2 {return Err(Error::Address);}
+    let address=(raw&mask)<<4;
+    if address==0 || address.checked_add(4096).is_none_or(|end|end>framebuffer_bytes) {return Err(Error::Bounds);}
+    Ok(Some(address))
+}
 #[derive(Clone,Copy,Debug)]
 pub enum Aperture { Vram, CoherentRam }
 #[derive(Clone,Copy,Debug)]

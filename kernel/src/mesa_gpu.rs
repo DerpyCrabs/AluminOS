@@ -43,8 +43,9 @@ pub(crate) struct Operations {
     pool_poll:unsafe extern "C" fn(*mut c_void,u64,*mut u64)->i32,
     pool_cancel:unsafe extern "C" fn(*mut c_void,u64)->i32,
     pool_close:unsafe extern "C" fn(*mut c_void,u64)->i32,
+    allocate_cpu_vram:unsafe extern "C" fn(*mut c_void,u64,u64,*mut Memory)->i32,
 }
-impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled,pool_open,pool_import,pool_acquire,pool_begin,pool_poll,pool_cancel,pool_close}}}
+impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled,pool_open,pool_import,pool_acquire,pool_begin,pool_poll,pool_cancel,pool_close,allocate_cpu_vram}}}
 #[track_caller]
 fn status(error:Error)->i32 {
     let at=core::panic::Location::caller();
@@ -106,6 +107,17 @@ unsafe extern "C" fn allocate_vram(owner:*mut c_void,bytes:u64,alignment:u64,out
         Ok((id,va))=>{unsafe {out.write(Memory {id,va,size:bytes,cpu:core::ptr::null_mut()});}0},
         // RM/page-table failure may have retained a partially created object.
         // Keep admission stopped rather than treating it as a retryable OOM.
+        Err(e)=>if gpu.render_vram_capacity().is_ok() {status(e)}else{-4},
+    }
+}
+unsafe extern "C" fn allocate_cpu_vram(owner:*mut c_void,bytes:u64,alignment:u64,out:*mut Memory)->i32 {
+    // SAFETY: the serialized owner callback borrows both arguments exclusively.
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match gpu.render_allocate_cpu_vram(bytes,alignment) {
+        Ok((id,va,cpu))=>{unsafe {out.write(Memory {id,va,size:bytes,cpu});}0},
+        // A failed mapping publication quarantines the owner. Only clean
+        // capacity exhaustion may permit the caller to choose system memory.
         Err(e)=>if gpu.render_vram_capacity().is_ok() {status(e)}else{-4},
     }
 }

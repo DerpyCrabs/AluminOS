@@ -463,6 +463,8 @@ pub(crate) fn admit_bus_master(c: &mut impl Configuration) -> Result<()> {
 #[cfg(not(test))]
 pub use native::{Bar, Device, claim, claim_diagnosed};
 #[cfg(not(test))]
+pub(crate) use native::WcBar;
+#[cfg(not(test))]
 pub(crate) use native::claim_handoff;
 #[cfg(all(not(test),feature="test-nvidia"))]
 pub(crate) use native::{claim_nvidia, claim_nvidia_audio};
@@ -600,6 +602,13 @@ mod native {
             self.host.device_bar_window(&self.id,index,offset,length)?;
             Ok(Bar {host:self.host,id:&self.id,index,offset,length,release:true,_borrow:PhantomData})
         }
+        /// Stable WC virtual mapping of an exclusively borrowed prefetchable
+        /// PCI memory aperture. This does not create device-side translations.
+        pub(crate) fn wc_window(&self,index:u8,offset:u64,length:u64)->Result<WcBar<'_>> {
+            let (lease,pointer)=self.host.device_wc_window(&self.id,index,offset,length)?;
+            Ok(WcBar {host:self.host,id:&self.id,index,lease,pointer,length})
+        }
+        pub(crate) fn bar_bytes(&self,index:u8)->Result<u64> {self.host.device_bar_bytes(&self.id,index)}
         pub fn bar(&self, index: u8) -> Result<Bar<'_>> {
             let length = self.host.device_bar_length(&self.id, index)?;
             Ok(Bar {
@@ -612,6 +621,26 @@ mod native {
                 _borrow: PhantomData,
             })
         }
+    }
+    /// Retains a CPU mapping, not GPU allocation ownership. Drivers must keep
+    /// GPU translations/backing stable throughout every access, and drain WC
+    /// writes before publishing work. No Rust references to device memory.
+    pub(crate) struct WcBar<'d> {
+        host:&'d BootstrapHost,
+        id:&'d FunctionToken,
+        index:u8,
+        lease:core::num::NonZeroUsize,
+        pointer:usize,
+        length:u64,
+    }
+    impl WcBar<'_> {
+        pub(crate) fn address(&self,offset:u64,bytes:u64)->Result<usize> {
+            if bytes==0 || offset.checked_add(bytes).is_none_or(|end|end>self.length) {return Err(HostError::Invalid);}
+            self.pointer.checked_add(usize::try_from(offset).map_err(|_|HostError::Invalid)?).ok_or(HostError::Invalid)
+        }
+    }
+    impl Drop for WcBar<'_> {
+        fn drop(&mut self) {self.host.device_release_wc(self.id,self.index,self.lease);}
     }
     /// Bounded MMIO: Host admits one live top-level handle per disjoint BAR.
     /// Shared Device borrow permits a DMA Domain to retain authentic identity;

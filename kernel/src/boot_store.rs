@@ -235,6 +235,13 @@ pub(crate) fn extension_allowed_bounded<const W: usize>(
                 return Err("device overlaps retained RAM or framebuffer");
             }
         }
+        MemoryKind::DeviceWriteCombining => {
+            // Numeric alias check only. The unsafe architecture caller must prove
+            // PCI MMIO ownership and exclude all RAM, including unmapped RAM.
+            if retained.iter().any(|m| m.physical_range().overlaps(range)) {
+                return Err("WC device overlaps retained resource");
+            }
+        }
         MemoryKind::BootFramebuffer => return Err("framebuffer extension unsupported"),
     }
     Ok(())

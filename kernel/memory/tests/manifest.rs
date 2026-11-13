@@ -166,3 +166,13 @@ fn read_only_physical_storage_cannot_have_a_writable_alias() {
         assert_eq!(manifest.len(), 1);
     }
 }
+
+#[test]
+fn wc_device_rejects_every_incompatible_physical_alias() {
+    for prior in [MemoryKind::Normal, MemoryKind::Device, MemoryKind::BootFramebuffer] {
+        let mut manifest = Manifest::<2>::new();
+        manifest.insert(mapping(0x1000, 0x8000, 0x1000, Permissions::ReadWrite, prior)).unwrap();
+        assert_eq!(manifest.insert(mapping(0x2000, 0x8000, 0x1000, Permissions::ReadWrite, MemoryKind::DeviceWriteCombining)), Err(aluminos_memory::ManifestError::CacheAlias));
+    }
+    assert!(Mapping::new(VirtRange::new(VirtAddr::new(0x1000),4096).unwrap(), PhysRange::new(PhysAddr::new(0x8000),4096).unwrap(), Permissions::ReadExecute, MemoryKind::DeviceWriteCombining).is_err());
+}

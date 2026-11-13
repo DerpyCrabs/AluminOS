@@ -1,6 +1,16 @@
 #[path="../../../kernel/src/nvidia_gpu_vm.rs"]
 mod vm;
 use vm::{Aperture,Mapping};
+#[test]
+fn firmware_vram_directory_rejects_leaf_aperture_reserved_bits_and_bounds() {
+    assert_eq!(vm::vram_directory(0,1<<33),Ok(None));
+    assert_eq!(vm::vram_directory(0x175a2b02,1<<33),Ok(Some(0x175a2b000)));
+    assert_eq!(vm::vram_directory(0x175a2b0a,1<<33),Ok(Some(0x175a2b000)));
+    for raw in [2,0x175a2b03,0x175a2b04,0x175a2b06,0x175a2b12,(1u64<<33)|2] {
+        assert!(vm::vram_directory(raw,1<<37).is_err());
+    }
+    assert!(vm::vram_directory(0x175a2b02,0x175a2bfff).is_err());
+}
 fn read(bytes:&[u8],at:usize)->u64 {u64::from_le_bytes(bytes[at..at+8].try_into().unwrap())}
 
 #[test]

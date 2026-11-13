@@ -937,7 +937,7 @@ def validate_current_presentation(serial):
 
 def native_guest_failure(serial):
     for line in serial.splitlines():
-        if line.startswith(('VERIFICATION FAILED:', 'UNEXPECTED ERROR:')) or line == 'AluminOS: TEST FAIL':
+        if line.startswith(('VERIFICATION FAILED:', 'UNEXPECTED ERROR:', 'AluminOS: MESA GPU initialization failed:')) or line == 'AluminOS: TEST FAIL':
             return line
     return None
 
@@ -976,6 +976,9 @@ def validate_native_application_smp(serial):
 def validate_mesa_result(code, serial):
     validate_native_application_smp(serial)
     lines = serial.splitlines()
+    bar1 = 'AluminOS: GPU BAR1 CPU-to-CE/CE-to-CPU bytes=131072 pages=2 verified=1'
+    if lines.count(bar1) != 1:
+        raise RuntimeError('Missing bidirectional BAR1 CPU/GPU verification')
     topology = [line for line in lines if re.fullmatch(r'AluminOS: MESA topology=gsp sm=[1-9][0-9]* tpc=[1-9][0-9]* mp-per-tpc=[1-9][0-9]* warps=[1-9][0-9]* gpc=[1-9][0-9]*', line)]
     if len(topology) != 1:
         raise RuntimeError('Missing native GSP topology')
@@ -1835,6 +1838,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         outcome['nak_compute_verified'] = native_probe == 'compute'
         gpu_browser=native_probe=='browser' and (directory/'gpu-startup-scanout.json').is_file()
         outcome['gpu_video_decode_verified'] = native_probe == 'mesa'
+        outcome['gpu_bar1_cpu_verified'] = native_probe == 'mesa'
         outcome['gpu_rendering_verified'] = native_probe == 'mesa' or gpu_browser
         outcome['gpu_presentation_verified'] = native_probe == 'mesa' or gpu_browser
         if gpu_browser:

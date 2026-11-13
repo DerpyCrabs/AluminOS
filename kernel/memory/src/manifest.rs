@@ -8,6 +8,8 @@ use crate::{PhysRange, VirtRange};
 pub enum MemoryKind {
     Normal,
     Device,
+    /// MMIO with a separately authenticated WC cache policy; never RAM ownership.
+    DeviceWriteCombining,
     /// Only usable when the backend has validated the boot framebuffer attribute.
     BootFramebuffer,
 }

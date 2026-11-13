@@ -272,6 +272,40 @@ pub fn response(packet: &[u8], command: u32, sequence: u64) -> Result<Response<'
     Ok(Response { status: read32(packet, 40), payload: &packet[64..total] })
 }
 
+/// Read BAR1's firmware-owned root from the R615 GMC static-config NVKV stream.
+/// This reports an address, not authority to replace the root or its mappings.
+/// Wire layout: NVIDIA MIT nvkv.h and gmcapi_gsp_config.h, NVGMC_SC_BAR1_PDE_BASE.
+pub fn bar1_root(payload:&[u8],framebuffer_bytes:u64)->Result<Option<u64>> {
+    if payload.len()%8!=0 {return Err(Error::Bounds);}
+    let mut offset=0usize;let mut root=None;
+    while offset<payload.len() {
+        let instruction=u64::from_le_bytes(payload[offset..offset+8].try_into().unwrap());
+        offset+=8;
+        let opcode=(instruction>>28)&15;
+        let key=(instruction&0xffff) as u32;
+        let index=(instruction>>16)&0xfff;
+        let count=(instruction>>32) as usize;
+        let width=match opcode {0=>0,1|4=>4,2|5=>8,3=>1,_=>return Err(Error::Packet)};
+        if opcode!=0 && count==0 {return Err(Error::Packet);}
+        let bytes=count.checked_mul(width).ok_or(Error::Bounds)?;
+        let padded=bytes.checked_add(7).ok_or(Error::Bounds)?&!7;
+        let end=offset.checked_add(padded).filter(|end|*end<=payload.len()).ok_or(Error::Bounds)?;
+        let keys=if opcode==1 || opcode==2 {count}else{1};
+        if keys>65536 || key as usize+keys>65536 {return Err(Error::Packet);}
+        if key<=0x1020 && 0x1020<(key as usize+keys) as u32 {
+            if opcode!=2 || index!=0 || root.is_some() {return Err(Error::Packet);}
+            let value_offset=offset+(0x1020-key) as usize*8;
+            let value=u64::from_le_bytes(payload[value_offset..value_offset+8].try_into().unwrap());
+            if value==0 || value&4095!=0 || value.checked_add(4096).is_none_or(|v|v>framebuffer_bytes) {
+                return Err(Error::Bounds);
+            }
+            root=Some(value);
+        }
+        offset=end;
+    }
+    Ok(root)
+}
+
 /// Firmware owns the status header until it publishes compatible geometry.
 /// Both elapsed time and read count are bounded, including a stalled clock.
 pub fn wait_status_header(

@@ -414,6 +414,37 @@ fn nvidia_gr_bounded_fifo_accounts_for_unretired_entries_across_wrap() {
 }
 
 #[test]
+fn nvidia_pramin_read_crosses_windows_and_restores_on_failures() {
+    struct Io {window:u32,reads:usize,fail:bool,writes:Vec<u32>}
+    impl gr::VramReadIo for Io {
+        type Error=();
+        fn invalid() {}
+        fn read_window(&mut self)->Result<u32,()> {Ok(self.window)}
+        fn write_window(&mut self,value:u32)->Result<(),()> {self.window=value;self.writes.push(value);Ok(())}
+        fn read_words(&mut self,offset:usize,out:&mut [u32])->Result<(),()> {
+            self.reads+=1;
+            assert!(offset+out.len()*4<=65536);
+            if self.fail && self.reads==2 {return Err(());}
+            for (i,word) in out.iter_mut().enumerate() {*word=((self.window&0x3ffffff)<<16)+offset as u32+i as u32*4;}
+            Ok(())
+        }
+    }
+    for fail in [false,true] {
+        let mut io=Io {window:0xa4000017,reads:0,fail,writes:Vec::new()};
+        let mut out=[0;4];
+        assert_eq!(gr::read_vram_words(&mut io,0x2fff8,&mut out),if fail {Err(())} else {Ok(())});
+        assert_eq!(io.window,0xa4000017);
+        assert_eq!(io.writes,vec![0xa4000002,0xa4000003,0xa4000017]);
+        if !fail {assert_eq!(out,[0x2fff8,0x2fffc,0x30000,0x30004]);}
+    }
+    for address in [0,1,(1<<37)-4] {
+        let mut io=Io {window:0,reads:0,fail:false,writes:Vec::new()};
+        assert!(gr::read_vram_words(&mut io,address,&mut [0;2]).is_err());
+        assert!(io.writes.is_empty());
+    }
+}
+
+#[test]
 fn nvidia_gr_retirement_accepts_get_past_multiple_boundaries() {
     // Four batches straddle the physical ring boundary. One observation can
     // retire every earlier descriptor boundary without equality to each one.

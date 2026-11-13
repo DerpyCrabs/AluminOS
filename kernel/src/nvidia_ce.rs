@@ -54,6 +54,14 @@ pub fn copy_rect(class_engine:u32,rect:CopyRect,fence:Option<Fence>)->Result<[u3
         header(0x240,3),(address>>32) as u32,address as u32,value,
         header(0x300,1),0x386|release])
 }
+/// Copy through an already-bound CE subchannel without changing its object.
+pub fn copy_methods(subchannel:u32,rect:CopyRect)->Result<[u32;15],Error> {
+    if subchannel>7 {return Err(Error::Class);}
+    let encoded=copy_rect(0xc7b5,rect,None)?;
+    let mut words=[0;15];words.copy_from_slice(&encoded[2..]);
+    for index in [0,9,13] {words[index]|=subchannel<<13;}
+    Ok(words)
+}
 
 /// Largest whole64KiB scrub fitting C7B5 LINE_LENGTH_IN (R615
 /// ce_utils_sizes.h CE_MAX_BYTES_PER_LINE=0xffffffff).

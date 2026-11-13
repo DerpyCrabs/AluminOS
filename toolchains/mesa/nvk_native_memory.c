@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native_memory.h"
 #include "nvk_native_sync.h"
+#include "nvk_native_cache.h"
 #include "nvkmd/nvkmd.h"
 #include "util/os_time.h"
 #include "vk_object.h"
@@ -205,9 +206,20 @@ static VkResult overmap_memory(struct nvkmd_mem *m, struct vk_object_base *log,
 static VkResult export_memory(struct nvkmd_mem *m, struct vk_object_base *log, int *fd)
 { return VK_ERROR_FEATURE_NOT_PRESENT; }
 static uint32_t log_handle(struct nvkmd_mem *m) { return (uint32_t)memory(m)->allocation.id; }
+/* WC MMIO needs a drain on its writer CPU, never a cache-line flush. */
+static void sync_to_gpu(struct nvkmd_mem *m, uint64_t offset_B, uint64_t range_B)
+{
+   aluminos_nvk_wc_store_fence();
+}
+static void sync_from_gpu(struct nvkmd_mem *m, uint64_t offset_B, uint64_t range_B)
+{
+   aluminos_nvk_wc_load_fence();
+}
 static const struct nvkmd_mem_ops memory_ops = {
    .free = free_memory, .map = map_memory, .unmap = unmap_memory,
-   .overmap = overmap_memory, .export_dma_buf = export_memory, .log_handle = log_handle,
+   .overmap = overmap_memory, .sync_to_gpu = sync_to_gpu,
+   .sync_from_gpu = sync_from_gpu, .export_dma_buf = export_memory,
+   .log_handle = log_handle,
 };
 static VkResult allocate_memory_idle(struct nvkmd_dev *dev, struct vk_object_base *log,
                                uint64_t size, uint64_t alignment, enum nvkmd_mem_flags flags,
@@ -218,30 +230,41 @@ static VkResult allocate_memory_idle(struct nvkmd_dev *dev, struct vk_object_bas
    if (d->lost) return VK_ERROR_DEVICE_LOST;
    if (flags & ~(NVKMD_MEM_LOCAL | NVKMD_MEM_GART | NVKMD_MEM_VRAM | NVKMD_MEM_CAN_MAP | NVKMD_MEM_COHERENT))
       return VK_ERROR_FEATURE_NOT_PRESENT;
-   /* Mappable LOCAL uses coherent sysmem until native BAR mappings exist.
-    * An explicit VRAM placement must never silently become system memory. */
    if ((flags & NVKMD_MEM_VRAM) && (flags & (NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP | NVKMD_MEM_COHERENT)))
       return VK_ERROR_FEATURE_NOT_PRESENT;
-   bool vram = (flags & NVKMD_MEM_VRAM) ||
-               ((flags & NVKMD_MEM_LOCAL) && !(flags & (NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP | NVKMD_MEM_COHERENT)));
+   bool cpu_vram = (flags & NVKMD_MEM_CAN_MAP) && !(flags & (NVKMD_MEM_GART | NVKMD_MEM_COHERENT)) &&
+                   (flags & NVKMD_MEM_LOCAL);
+   bool vram = !cpu_vram && ((flags & NVKMD_MEM_VRAM) ||
+               ((flags & NVKMD_MEM_LOCAL) && !(flags & (NVKMD_MEM_GART | NVKMD_MEM_CAN_MAP | NVKMD_MEM_COHERENT))));
    if (!size || size > UINT64_MAX - 4095 || (alignment && (alignment & (alignment - 1))))
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    size = (size + 4095) & ~UINT64_C(4095);
    if (alignment < 4096) alignment = 4096;
    struct native_memory *m = calloc(1, sizeof(*m));
    if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
-   VkResult result = (vram ? d->callbacks.allocate_vram : d->callbacks.allocate)(d->owner, size, alignment, &m->allocation);
+   bool use_cpu_vram = cpu_vram && d->callbacks.allocate_cpu_vram;
+   VkResult result = (use_cpu_vram ? d->callbacks.allocate_cpu_vram :
+                      vram ? d->callbacks.allocate_vram : d->callbacks.allocate)(d->owner, size, alignment, &m->allocation);
+   /* LOCAL is a preference; a lost device is terminal. */
+   if (use_cpu_vram &&
+       (result == VK_ERROR_FEATURE_NOT_PRESENT || result == VK_ERROR_OUT_OF_DEVICE_MEMORY)) {
+      use_cpu_vram = false;
+      result = d->callbacks.allocate(d->owner, size, alignment, &m->allocation);
+   }
    if (result != VK_SUCCESS) { if (result == VK_ERROR_DEVICE_LOST) d->lost = true; free(m); return result; }
-   if (!m->allocation.id || (vram ? m->allocation.cpu != NULL : m->allocation.cpu == NULL) || m->allocation.size != size ||
-       !m->allocation.va || m->allocation.va % alignment) {
-      d->callbacks.free(d->owner, m->allocation.id);
+   if (!m->allocation.id || (vram ? m->allocation.cpu != NULL : m->allocation.cpu == NULL) ||
+       m->allocation.size != size || !m->allocation.va || m->allocation.va % alignment ||
+       m->allocation.va < dev->va_start || m->allocation.va >= dev->va_end ||
+       size > dev->va_end - m->allocation.va) {
+      if (m->allocation.id) d->callbacks.free(d->owner, m->allocation.id);
       free(m); d->lost = true; return VK_ERROR_DEVICE_LOST;
    }
    nvkmd_mem_init(dev, &m->base, &memory_ops,
-                 vram ? NVKMD_MEM_VRAM : (flags & NVKMD_MEM_CAN_MAP) | NVKMD_MEM_GART | NVKMD_MEM_COHERENT, size, 4096);
+                 vram ? NVKMD_MEM_VRAM : use_cpu_vram ? NVKMD_MEM_VRAM | NVKMD_MEM_CAN_MAP :
+                 (flags & NVKMD_MEM_CAN_MAP) | NVKMD_MEM_GART | NVKMD_MEM_COHERENT, size, 4096);
    /* Implicit address belongs to this allocation; only free_memory releases it. */
    m->address = (struct nvkmd_va) { .dev = dev, .addr = m->allocation.va, .size_B = size,
-                                  .flags = vram ? 0 : NVKMD_VA_GART };
+                                  .flags = (vram || use_cpu_vram) ? 0 : NVKMD_VA_GART };
    m->base.va = &m->address;
    *out = &m->base;
    return VK_SUCCESS;
@@ -1052,9 +1075,20 @@ static bool qualify_vram(struct nvkmd_dev *dev, struct nvkmd_ctx *ctx)
       for (unsigned i = 0; i < 128; i++) if (words[512+i] != words[256+i]) goto finish;
       nvkmd_va_free(va); va = NULL;
    }
-   /* LOCAL with CPU mapping must report its actual coherent RAM placement. */
+   /* LOCAL mapping must report its actual placement and coherence contract. */
    if (nvkmd_dev_alloc_mapped_mem(dev, NULL, 4096, 4096, NVKMD_MEM_LOCAL, NVKMD_MEM_MAP_RDWR, &local) != VK_SUCCESS) goto finish;
-   ok = (local->flags & NVKMD_MEM_PLACEMENT_FLAGS) == NVKMD_MEM_GART && local->map != NULL;
+   ok = local->map != NULL &&
+      ((local->flags == (NVKMD_MEM_VRAM|NVKMD_MEM_CAN_MAP)) ||
+       (local->flags == (NVKMD_MEM_GART|NVKMD_MEM_CAN_MAP|NVKMD_MEM_COHERENT)));
+   if (ok) {
+      volatile uint32_t *mapped = local->map;
+      mapped[0] = 0x80000040;
+      mapped[1] = 0x2b719a43;
+      nvkmd_mem_sync_map_to_gpu(local, 0, local->size_B);
+      struct nvkmd_ctx_exec exec = { .addr=local->va->addr, .size_B=4 };
+      ok = nvkmd_ctx_exec(ctx,NULL,1,&exec)==VK_SUCCESS &&
+           alias_copy(ctx,commands,commands->va->addr,local->va->addr+4,0x2b719a43);
+   }
    nvkmd_mem_unmap(local, 0);
 finish:
    if (va) nvkmd_va_free(va);
@@ -1150,6 +1184,69 @@ static bool qualify_tiled_callback(void)
    mtx_destroy(&d->queue_mutex);return ok;
 }
 
+/* Fake owner checks selection, fallback, malformed output and lifetime. */
+struct cpu_vram_fixture {
+   struct native_device device;
+   unsigned cpu_calls, gart_calls, vram_calls, frees;
+   VkResult cpu_result;
+   bool malformed;
+   uint8_t storage[4096];
+};
+static VkResult fixture_cpu_vram(void *owner, uint64_t size, uint64_t align, struct aluminos_nvk_memory *out)
+{
+   struct cpu_vram_fixture *f=owner; f->cpu_calls++;
+   if (f->cpu_result != VK_SUCCESS) return f->cpu_result;
+   *out=(struct aluminos_nvk_memory){.id=11,.va=f->malformed ? 0x200001 : 0x200000,
+      .size=size,.cpu=f->storage};
+   return VK_SUCCESS;
+}
+static VkResult fixture_cpu_gart(void *owner, uint64_t size, uint64_t align, struct aluminos_nvk_memory *out)
+{
+   struct cpu_vram_fixture *f=owner; f->gart_calls++;
+   *out=(struct aluminos_nvk_memory){.id=12,.va=0x300000,.size=size,.cpu=f->storage};
+   return VK_SUCCESS;
+}
+static VkResult fixture_cpu_unmapped(void *owner, uint64_t size, uint64_t align, struct aluminos_nvk_memory *out)
+{
+   struct cpu_vram_fixture *f=owner; f->vram_calls++;
+   *out=(struct aluminos_nvk_memory){.id=13,.va=0x400000,.size=size};
+   return VK_SUCCESS;
+}
+static VkResult fixture_cpu_free(void *owner, uint64_t id)
+{
+   struct cpu_vram_fixture *f=owner;
+   if (id < 11 || id > 13) return VK_ERROR_UNKNOWN;
+   f->frees++; return VK_SUCCESS;
+}
+static bool qualify_cpu_vram_callback(void)
+{
+   struct cpu_vram_fixture f={0}; struct native_device *d=&f.device;
+   d->base.va_start=0x100000; d->base.va_end=0x800000; d->owner=&f;
+   d->callbacks.allocate_cpu_vram=fixture_cpu_vram;
+   d->callbacks.allocate=fixture_cpu_gart;
+   d->callbacks.allocate_vram=fixture_cpu_unmapped;
+   d->callbacks.free=fixture_cpu_free;
+   if (mtx_init(&d->queue_mutex,mtx_plain)!=thrd_success) return false;
+   struct nvkmd_mem *m=NULL; void *map=NULL;
+   bool ok=allocate_memory_idle(&d->base,NULL,4096,4096,NVKMD_MEM_LOCAL|NVKMD_MEM_CAN_MAP,&m)==VK_SUCCESS;
+   ok &= m && m->flags==(NVKMD_MEM_VRAM|NVKMD_MEM_CAN_MAP) &&
+      !(m->va->flags & NVKMD_VA_GART) && f.cpu_calls==1 && !f.gart_calls;
+   if (m) {ok &= map_memory(m,NULL,NVKMD_MEM_MAP_RDWR,NULL,&map)==VK_SUCCESS && map==f.storage;
+      free_memory(m); m=NULL;}
+   ok &= f.frees==1;
+   f.cpu_result=VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   ok &= allocate_memory_idle(&d->base,NULL,4096,4096,NVKMD_MEM_LOCAL|NVKMD_MEM_CAN_MAP,&m)==VK_SUCCESS;
+   ok &= m && m->flags==(NVKMD_MEM_GART|NVKMD_MEM_CAN_MAP|NVKMD_MEM_COHERENT) && f.gart_calls==1;
+   if (m) {free_memory(m);m=NULL;}
+   ok &= allocate_memory_idle(&d->base,NULL,4096,4096,NVKMD_MEM_VRAM|NVKMD_MEM_CAN_MAP,&m)==VK_ERROR_FEATURE_NOT_PRESENT && !m && f.gart_calls==1;
+   f.cpu_result=VK_ERROR_DEVICE_LOST;
+   ok &= allocate_memory_idle(&d->base,NULL,4096,4096,NVKMD_MEM_LOCAL|NVKMD_MEM_CAN_MAP,&m)==VK_ERROR_DEVICE_LOST && !m && d->lost && f.gart_calls==1;
+   d->lost=false;
+   f.cpu_result=VK_SUCCESS; f.malformed=true;
+   ok &= allocate_memory_idle(&d->base,NULL,4096,4096,NVKMD_MEM_LOCAL|NVKMD_MEM_CAN_MAP,&m)==VK_ERROR_DEVICE_LOST && !m && d->lost && f.frees==3;
+   mtx_destroy(&d->queue_mutex);
+   return ok;
+}
 static bool qualify_map_failure(void)
 {
    static const struct nvkmd_dev_ops ops = { .alloc_mem = fixture_allocate };
@@ -1686,6 +1783,7 @@ bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_me
 {
    if (!qualify_queued_callbacks()) {fprintf(stderr,"AluminOS: MESA qualification failed: queued-callbacks\n");return false;}
    if (!qualify_tiled_callback()) {fprintf(stderr, "AluminOS: MESA qualification failed: tiled-allocation contract\n"); return false;}
+   if (!qualify_cpu_vram_callback()) {fprintf(stderr, "AluminOS: MESA qualification failed: cpu-vram allocation contract\n"); return false;}
    if (!qualify_map_failure()) {fprintf(stderr, "AluminOS: MESA qualification failed: mapping-failure cleanup\n"); return false;}
    if (!qualify_physical(owner, ops, info)) {fprintf(stderr, "AluminOS: MESA qualification failed: physical-device ownership\n"); return false;}
    if (!qualify_context_loss(owner, ops, info)) {fprintf(stderr, "AluminOS: MESA qualification failed: context-loss propagation\n"); return false;}

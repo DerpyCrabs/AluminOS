@@ -733,3 +733,31 @@ fn compressed_layout_admits_nil_2d_and_3d_but_rejects_reserved_fields() {
     }
     for kind in [0,6,7,9,15,255] {assert!(!init::compressed_layout(kind,0));}
 }
+
+#[test]
+fn nvidia_bar1_root_decodes_nvkv_sequences_and_skips_arrays() {
+    let mut data=vec![0;56];
+    q(&mut data,0,(37u64<<32)|0x0050); // unrelated immediate
+    q(&mut data,8,(3u64<<32)|(3<<28)|0x2000); // byte array plus padding
+    data[16..19].copy_from_slice(b"GPU");
+    q(&mut data,24,(2u64<<32)|(2<<28)|0x101f); // BAR1 at second sequential key
+    q(&mut data,32,0xdeadbeef);q(&mut data,40,0x3000);
+    q(&mut data,48,(99u64<<32)|0x0010);
+    assert_eq!(init::bar1_root(&data,0x10000),Ok(Some(0x3000)));
+    assert_eq!(init::bar1_root(&data[..24],0x10000),Ok(None));
+    for n in 25..48 {assert!(init::bar1_root(&data[..n],0x10000).is_err());}
+}
+#[test]
+fn nvidia_bar1_root_rejects_ambiguous_or_out_of_bounds_config() {
+    let mut data=vec![0;16];q(&mut data,0,(1u64<<32)|(2<<28)|0x1020);q(&mut data,8,0x3000);
+    let mut duplicate=data.clone();duplicate.extend_from_slice(&data);
+    assert!(init::bar1_root(&duplicate,0x10000).is_err());
+    for root in [0,1,0x3001,0x10000,u64::MAX&!4095] {
+        q(&mut data,8,root);assert!(init::bar1_root(&data,0x10000).is_err());
+    }
+    q(&mut data,8,0x3000);
+    for header in [(1u64<<32)|(2<<28)|(1<<16)|0x1020,(1u64<<32)|(5<<28)|0x1020,
+        (1u64<<32)|(7<<28)|0x0050,(2u64<<32)|(2<<28)|0xffff,(2<<28)|0x0050] {
+        q(&mut data,0,header);assert!(init::bar1_root(&data,0x10000).is_err());
+    }
+}

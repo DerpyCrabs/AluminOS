@@ -211,6 +211,9 @@ impl Active {
         if self._final_tables.is_none() {
             return Err("ARM mapping owner poisoned");
         }
+        if mapping.kind() == MemoryKind::DeviceWriteCombining {
+            return Err("ARM WC device mapping unsupported".into());
+        }
         boot_store::extension_allowed_bounded::<W>(&self.retained, mapping)?;
         let before = capture_runtime(self.mapping_state);
         if !before.same_controls(self.mapping_state) || before.daif != 0x3c0 {

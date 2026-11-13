@@ -181,6 +181,12 @@ impl Active {
                 .mtrrs
                 .verify(&[range])
                 .map_err(|e| Error::State(e.into()))?;
+        } else if mapping.kind() == MemoryKind::DeviceWriteCombining {
+            if (before.snapshot.pat >> 40) & 255 != 1 {
+                return Err("x86 WC device requires PAT5 WC".into());
+            }
+            before.mtrrs.verify_framebuffer(&[range])
+                .map_err(|e| Error::State(e.into()))?;
         } else {
             device_cache(&before.mtrrs, before.snapshot.pat, range)?;
         }
@@ -245,6 +251,8 @@ impl Active {
         }
         let constructor = if self.display.is_some() {
             Format::new_with_framebuffer
+        } else if (now.pat >> 40) & 255 == 1 {
+            Format::new_with_device_wc
         } else {
             Format::new
         };
@@ -598,6 +606,8 @@ fn prepare_display(
     .map_err(Error::State)?;
     let constructor = if display.is_some() {
         Format::new_with_framebuffer
+    } else if (validated.snapshot().pat >> 40) & 255 == 1 {
+        Format::new_with_device_wc
     } else {
         Format::new
     };

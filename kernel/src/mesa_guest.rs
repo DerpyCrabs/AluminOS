@@ -68,6 +68,7 @@ pub(crate) fn run(scheduler: &'static NativeScheduler,
     #[cfg(feature="test-mesa-nvidia")]
     {
         for serial in 2..=514 {assert_eq!(gpu.render_completion().expect("Mesa GR completion"),serial);}
+        {let _mask=gpu.render_mask();gpu.qualify_cpu_vram().expect("Mesa BAR1 CPU/GPU roundtrip");}
         gpu.qualify_render_memory().expect("Mesa native memory resources");
         gpu.qualify_render_views().expect("Mesa GPU VA aliases");
         if let Err(error)=gpu.qualify_render_vram() {

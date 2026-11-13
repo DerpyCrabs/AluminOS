@@ -300,6 +300,39 @@ pub trait VramClearIo {
     fn write_window(&mut self,value:u32)->Result<(),Self::Error>;
     fn clear_window(&mut self,bytes:usize)->Result<(),Self::Error>;
 }
+
+/// Serialized read access to firmware-provided table storage. Reading an
+/// address does not grant authority to modify its contents or GPU mappings.
+pub trait VramReadIo {
+    type Error;
+    fn invalid()->Self::Error;
+    fn read_window(&mut self)->Result<u32,Self::Error>;
+    fn write_window(&mut self,value:u32)->Result<(),Self::Error>;
+    fn read_words(&mut self,offset:usize,out:&mut [u32])->Result<(),Self::Error>;
+}
+pub fn read_vram_words<T:VramReadIo>(io:&mut T,address:u64,out:&mut [u32])->Result<(),T::Error> {
+    let bytes=(out.len() as u64).checked_mul(4).ok_or_else(T::invalid)?;
+    if address==0 || address&3!=0 || bytes==0
+        || address.checked_add(bytes).is_none_or(|end|end>1<<37) {return Err(T::invalid());}
+    let saved=io.read_window()?;
+    let result=(|| {
+        let mut done=0;
+        while done<out.len() {
+            let current=address+done as u64*4;
+            let window=(saved&0xfc000000)|((current>>16) as u32);
+            io.write_window(window)?;
+            if io.read_window()?!=window {return Err(T::invalid());}
+            let within=(current&65535) as usize;
+            let count=(out.len()-done).min((65536-within)/4);
+            io.read_words(within,&mut out[done..done+count])?;
+            done+=count;
+        }
+        Ok(())
+    })();
+    io.write_window(saved)?;
+    if io.read_window()?!=saved {return Err(T::invalid());}
+    result
+}
 pub fn clear_vram_range<T:VramClearIo>(io:&mut T,address:u64,bytes:u64)->Result<(),T::Error> {
     if address==0 || address&65535!=0 || bytes==0 || bytes&3!=0
         || address.checked_add(bytes).is_none_or(|end|end>1<<37) {return Err(T::invalid());}

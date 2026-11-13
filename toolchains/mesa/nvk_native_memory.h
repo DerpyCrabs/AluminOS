@@ -91,6 +91,8 @@ struct aluminos_nvk_memory_ops {
    VkResult (*pool_poll)(void *, uint64_t, uint64_t *);
    VkResult (*pool_cancel)(void *, uint64_t);
    VkResult (*pool_close)(void *, uint64_t);
+   /* Optional noncoherent CPU-visible VRAM allocation. Freed by free. */
+   VkResult (*allocate_cpu_vram)(void *, uint64_t, uint64_t, struct aluminos_nvk_memory *);
 };
 struct nvkmd_mem;
 VkResult aluminos_nvk_pool_open(struct nvkmd_dev *,uint32_t,uint64_t *,uint32_t *);

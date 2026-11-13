@@ -56,6 +56,9 @@ SERIAL(free_va, (void *owner, uint64_t id), FIELDS_free_va)
 #define FIELDS_allocate_vram(X) X(uint64_t, size) X(uint64_t, align) X(struct aluminos_nvk_memory *, out)
 SERIAL(allocate_vram, (void *owner, uint64_t size, uint64_t align, struct aluminos_nvk_memory *out), FIELDS_allocate_vram)
 #undef FIELDS_allocate_vram
+#define FIELDS_allocate_cpu_vram(X) X(uint64_t, size) X(uint64_t, align) X(struct aluminos_nvk_memory *, out)
+SERIAL(allocate_cpu_vram, (void *owner, uint64_t size, uint64_t align, struct aluminos_nvk_memory *out), FIELDS_allocate_cpu_vram)
+#undef FIELDS_allocate_cpu_vram
 #define FIELDS_allocate_tiled(X) X(uint64_t, size) X(uint64_t, align) X(uint8_t, kind) X(uint16_t, tile_mode) X(struct aluminos_nvk_memory *, out)
 SERIAL(allocate_tiled, (void *owner, uint64_t size, uint64_t align, uint8_t kind, uint16_t tile_mode, struct aluminos_nvk_memory *out), FIELDS_allocate_tiled)
 #undef FIELDS_allocate_tiled
@@ -143,7 +146,8 @@ static const struct aluminos_nvk_memory_ops serialized = {
 
    .allocate=serial_allocate, .free=serial_free, .execute=serial_execute,
    .allocate_va=serial_allocate_va, .bind_va=serial_bind_va, .free_va=serial_free_va,
-   .allocate_vram=serial_allocate_vram, .allocate_tiled=serial_allocate_tiled, .sysmem_budget=serial_sysmem_budget,
+   .allocate_vram=serial_allocate_vram, .allocate_cpu_vram=serial_allocate_cpu_vram,
+   .allocate_tiled=serial_allocate_tiled, .sysmem_budget=serial_sysmem_budget,
    .memory_budget=serial_memory_budget, .scanout_info=serial_scanout_info,
    .acquire_scanout=serial_acquire_scanout, .present_scanout=serial_present_scanout,
    .begin_scanout=serial_begin_scanout, .begin_scanout_mode=serial_begin_scanout_mode, .poll_scanout=serial_poll_scanout,

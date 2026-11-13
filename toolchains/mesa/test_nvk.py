@@ -53,10 +53,47 @@ class NativeNvkSources(unittest.TestCase):
                   'VkResult\nnvkmd_try_create_pdev_for_drm(void) {}\n'
                   'VkResult MUST_CHECK\nnvkmd_dev_alloc_mem(void);\n'
                   '         if (result == VK_SUCCESS)\n            mem->map = map;\n'
-                  '      if (result == VK_SUCCESS)\n         mem->map_cnt++;\n')
+                  '      if (result == VK_SUCCESS)\n         mem->map_cnt++;\n'
+                  '   if (util_has_cache_ops()) {\n      void *map = client_map ? mem->client_map : mem->map;\n      util_flush_range(map + offset_B, range_B);\n   }\n'
+                  '   if (util_has_cache_ops()) {\n      void *map = client_map ? mem->client_map : mem->map;\n      util_flush_inval_range(map + offset_B, range_B);\n   }\n')
         result = adapt('nvkmd/nvkmd.c', source)
         self.assertNotIn('mem->map_cnt--', result)
         self.assertIn('if (result == VK_SUCCESS)\n         mem->map_cnt++', result)
+
+    def test_native_sync_hooks_take_precedence_without_cache_flush(self):
+        source = ('// SPDX-License-Identifier: MIT\n#include "nouveau/nvkmd_nouveau.h"\n'
+                  'VkResult\nnvkmd_try_create_pdev_for_drm(void) {}\n'
+                  'VkResult MUST_CHECK\nnvkmd_dev_alloc_mem(void);\n'
+                  '   if (util_has_cache_ops()) {\n      void *map = client_map ? mem->client_map : mem->map;\n      util_flush_range(map + offset_B, range_B);\n   }\n'
+                  '   if (util_has_cache_ops()) {\n      void *map = client_map ? mem->client_map : mem->map;\n      util_flush_inval_range(map + offset_B, range_B);\n   }\n')
+        result = adapt('nvkmd/nvkmd.c', source)
+        self.assertIn('if (mem->ops->sync_to_gpu != NULL) {\n      mem->ops->sync_to_gpu(mem, offset_B, range_B);\n   } else if (util_has_cache_ops())', result)
+        self.assertIn('if (mem->ops->sync_from_gpu != NULL) {\n      mem->ops->sync_from_gpu(mem, offset_B, range_B);\n   } else if (util_has_cache_ops())', result)
+        self.assertEqual(result.count('util_flush_range(map + offset_B, range_B)'), 1)
+        self.assertEqual(result.count('util_flush_inval_range(map + offset_B, range_B)'), 1)
+
+    def test_arena_writer_fence_precedes_dirty_publication(self):
+        import re
+        import subprocess
+        from tempfile import TemporaryDirectory
+        upstream = (Path(__file__).parent / 'fixtures/nvk_mem_arena_dirty.h').read_text()
+        adapted = adapt('nvk_mem_arena.h', upstream)
+        body = re.search(r'static inline void\s+nvk_mem_arena_set_map_dirty\(.*?\n}', adapted, re.S)
+        self.assertIsNotNone(body)
+        harness = ("#include <assert.h>\n#include <stdint.h>\n"
+                   "struct nvk_mem_arena { uint32_t map_dirty; };\n"
+                   "static int phase;\n"
+                   "static void test_fence(void) { assert(phase == 1); phase = 2; }\n"
+                   "static void test_publish(uint32_t *p, uint32_t v) { assert(phase == 2); *p = v; phase = 3; }\n"
+                   "#define aluminos_nvk_wc_store_fence test_fence\n"
+                   "#define p_atomic_set test_publish\n" + body.group(0) + "\n"
+                   "int main(void) { struct nvk_mem_arena a = {0}; phase = 1; "
+                   "nvk_mem_arena_set_map_dirty(&a); assert(phase == 3 && a.map_dirty == 1); }\n")
+        with TemporaryDirectory() as tmp:
+            source, binary = Path(tmp) / 'fence.c', Path(tmp) / 'fence'
+            source.write_text(harness)
+            subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', str(source), '-o', str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
 
     def test_strict_pinned_edits(self):
         self.assertEqual(replace_once('abc', 'b', 'd'), 'adc')

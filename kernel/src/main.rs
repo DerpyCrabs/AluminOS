@@ -154,6 +154,8 @@ mod nvidia_gsp;
 mod nvidia_gsp_init;
 #[cfg(feature = "test-nvidia")]
 mod nvidia_gpu_vm;
+#[cfg(feature="test-nvidia")]
+mod nvidia_bar1_plan;
 #[cfg(feature = "test-nvidia")]
 mod nvidia_gpu_va;
 #[cfg(feature = "test-nvidia")]

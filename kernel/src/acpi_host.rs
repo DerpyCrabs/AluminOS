@@ -720,6 +720,15 @@ pub(crate) fn require_healthy_host(poisoned: bool) {
 pub(crate) struct DeviceBar {
     pub(crate) physical: Span,
     pub(crate) lease: Option<NonZeroUsize>,
+    pub(crate) prefetchable: bool,
+}
+impl DeviceBar {
+    pub(crate) fn wc_span(self,offset:u64,bytes:u64)->Result<Span> {
+        if !self.prefetchable || (self.physical.start|offset|bytes)&4095!=0 {
+            return Err(HostError::Denied);
+        }
+        bar_window_span(self.physical,offset,bytes,u64::MAX/4096)
+    }
 }
 /// One-way runtime authority. The caller authenticates CPU identity; no integer
 /// supplied by a driver can move a published home. Poison never reopens.
@@ -850,6 +859,7 @@ mod native {
     struct CachedMap {
         physical: Span,
         virtual_start: u64,
+        kind: MemoryKind,
     }
     #[derive(Clone, Copy)]
     struct Lease {
@@ -1582,6 +1592,9 @@ mod native {
             self.map_with_window(active, physical, bytes, None)
         }
         fn map_with_window(&mut self, active: &crate::arch::memory::host::HostMappings, physical: u64, bytes: usize, window: Option<Span>) -> Result<NonZeroUsize> {
+            self.map_with_kind(active,physical,bytes,window,MemoryKind::Device)
+        }
+        fn map_with_kind(&mut self, active: &crate::arch::memory::host::HostMappings, physical: u64, bytes: usize, window: Option<Span>, kind:MemoryKind) -> Result<NonZeroUsize> {
             self.leases.available()?;
             let requested = Span::new(physical, bytes as u64)?;
             let pages = authorize_pages(
@@ -1600,6 +1613,7 @@ mod native {
                 .find(|m| m.physical.contains(pages))
                 .copied();
             let map = if let Some(m) = existing {
+                if m.kind!=kind {return Err(HostError::Denied);}
                 m
             } else {
                 if self
@@ -1619,13 +1633,18 @@ mod native {
                 if va.end > self.config.aperture.end().get() {
                     return Err(HostError::NoMemory);
                 }
+                let mut offset=0;
+                while offset<pages.bytes() {
+                let bytes=if kind==MemoryKind::DeviceWriteCombining {
+                    (pages.bytes()-offset).min((crate::boot_store::EXTENSION_WRITES-4) as u64*4096)
+                } else {pages.bytes()};
                 let mapping = Mapping::new(
-                    VirtRange::new(VirtAddr::new(va.start), va.bytes())
+                    VirtRange::new(VirtAddr::new(va.start+offset), bytes)
                         .map_err(|_| HostError::Invalid)?,
-                    PhysRange::new(PhysAddr::new(pages.start), pages.bytes())
+                    PhysRange::new(PhysAddr::new(pages.start+offset), bytes)
                         .map_err(|_| HostError::Invalid)?,
                     Permissions::ReadWrite,
-                    MemoryKind::Device,
+                    kind,
                 )
                 .map_err(|_| HostError::Invalid)?;
                 let result=unsafe { active.extend(mapping) };
@@ -1633,9 +1652,12 @@ mod native {
                     self.poisoned = true;
                     return Err(HostError::Mapping);
                 }
+                offset+=bytes;
+                }
                 let m = CachedMap {
                     physical: pages,
                     virtual_start: va.start,
+                    kind,
                 };
                 self.maps[slot] = Some(m);
                 self.next_va = va.end;
@@ -2166,6 +2188,7 @@ mod native {
                         s.devices.get_mut(id)?.bars[i] = Some(DeviceBar {
                             physical,
                             lease: None,
+                            prefetchable: f.bars[i]&8!=0,
                         });
                         windows[i] = Some(allowed);
                     }
@@ -2341,6 +2364,12 @@ mod native {
                 Ok(resource.min(mapped))
             })
         }
+        pub(crate) fn device_bar_bytes(&self,token:&FunctionToken,index:u8)->Result<u64> {
+            self.with(|s| {
+                s.device_config(token.0)?;
+                Ok(s.devices.get(token.0)?.bars.get(index as usize).copied().flatten().ok_or(HostError::Invalid)?.physical.bytes())
+            })
+        }
         /// One live BAR borrow excludes window replacement. Existing mappings
         /// remain retained, while their expired lease grants no further access.
         pub(crate) fn device_bar_window(&self, token:&FunctionToken, index:u8, offset:u64, bytes:u64) -> Result<()> {
@@ -2368,6 +2397,31 @@ mod native {
                     .get_mut(id)
                     .expect("retained function claim")
                     .release_bar(index)
+            });
+        }
+        /// Cache attributes and VA stay retained for the Host lifetime. The
+        /// affine lease excludes all other users of this BAR until released.
+        pub(crate) fn device_wc_window(&self,token:&FunctionToken,index:u8,offset:u64,bytes:u64)->Result<(NonZeroUsize,usize)> {
+            self.with(|s| {
+                let id=token.0;s.device_config(id)?;
+                let d=s.devices.get(id)?;
+                if !d.memory_enabled || index>=6 || d.borrowed_bars&(1<<index)!=0 {return Err(HostError::Denied);}
+                let bar=d.bars[index as usize].ok_or(HostError::Invalid)?;
+                let requested=bar.wc_span(offset,bytes)?;
+                let lease=s.map_with_kind(&self.active,requested.start,
+                    usize::try_from(bytes).map_err(|_|HostError::Invalid)?,Some(bar.physical.pages()?),MemoryKind::DeviceWriteCombining)?;
+                let pointer=s.leases.get(lease)?.pointer;
+                s.devices.get_mut(id)?.borrow_bar(index)?;
+                Ok((lease,pointer))
+            })
+        }
+        pub(crate) fn device_release_wc(&self,token:&FunctionToken,index:u8,lease:NonZeroUsize) {
+            self.with(|s| {
+                let bar=s.devices.get(token.0).expect("retained WC device").accessible_bar(index).expect("owned WC BAR");
+                let span=s.leases.get(lease).expect("retained WC lease").physical;
+                assert!(bar.physical.contains(span));
+                s.leases.remove(lease).expect("owned WC lease");
+                s.devices.get_mut(token.0).expect("retained WC device").release_bar(index);
             });
         }
         pub(crate) fn device_access(

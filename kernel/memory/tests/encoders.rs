@@ -490,3 +490,37 @@ fn reject_every_unowned_bit_and_propagate_user_restrictions() {
         }
     }
 }
+
+#[test]
+fn x86_wc_device_uses_distinct_tagged_pat5_and_arm_rejects_it() {
+    let mut snapshot = x86::Snapshot {
+        physical_bits: 48, pat: 6 | (1 << 40), normal_slot: 0, device_slot: 1,
+        nx: true, pat_supported: true, cr0: (1 << 31) | (1 << 16) | 1,
+        cr4: 1 << 5, efer: (1 << 8) | (1 << 10) | (1 << 11),
+        uniform_wb_mtrrs: true,
+    };
+    assert!(x86::Format::new(snapshot).unwrap().encode_leaf(PhysAddr::new(4096), P::ReadWrite, K::DeviceWriteCombining).is_err());
+    let format = x86::Format::new_with_device_wc(snapshot).unwrap();
+    let raw = format.encode_leaf(PhysAddr::new(4096), P::ReadWrite, K::DeviceWriteCombining).unwrap();
+    assert_eq!(raw & ((1 << 63) | (1 << 9) | (1 << 7) | (1 << 3)), (1 << 63) | (1 << 9) | (1 << 7) | (1 << 3));
+    assert!(matches!(format.decode(3, raw, format.root_context(0)).unwrap(), Decoded::Leaf { kind: K::DeviceWriteCombining, .. }));
+    assert!(format.decode(3, raw & !(1 << 7), format.root_context(0)).is_err());
+    // The software tag may only accompany PAT5 and an NX leaf.
+    assert!(format.decode(3, raw & !(1 << 63), format.root_context(0)).is_err());
+    assert!(format.decode(3, (raw & !((1 << 7) | (1 << 3))) | (1 << 9), format.root_context(0)).is_err());
+    let normal = format.encode_leaf(PhysAddr::new(4096), P::ReadWrite, K::Normal).unwrap();
+    assert!(format.decode(3, normal | (1 << 9), format.root_context(0)).is_err());
+    let fb = x86::Format::new_with_framebuffer(snapshot).unwrap();
+    let fb_raw = fb.encode_leaf(PhysAddr::new(4096), P::ReadWrite, K::BootFramebuffer).unwrap();
+    assert_eq!(fb_raw & (1 << 9), 0);
+    assert!(matches!(fb.decode(3, fb_raw, fb.root_context(0)).unwrap(),
+        Decoded::Leaf { kind: K::BootFramebuffer, .. }));
+    let tagged = fb.encode_leaf(PhysAddr::new(4096), P::ReadWrite, K::DeviceWriteCombining).unwrap();
+    assert!(matches!(fb.decode(3, tagged, fb.root_context(0)).unwrap(),
+        Decoded::Leaf { kind: K::DeviceWriteCombining, .. }));
+
+    assert!(format.encode_leaf(PhysAddr::new(4096), P::ReadExecute, K::DeviceWriteCombining).is_err());
+    assert!(arm().encode_leaf(PhysAddr::new(4096), P::ReadWrite, K::DeviceWriteCombining).is_err());
+    snapshot.pat = 6;
+    assert!(x86::Format::new_with_device_wc(snapshot).is_err());
+}

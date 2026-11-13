@@ -216,7 +216,7 @@ fn pci_device_claim_blocks_ecam_bar_and_unknown_extents_on_failure() {
         healthy: true, runtime_transferred: false, memory_enabled: false,
         borrowed_bars: 0,
     };
-    claim.bars[0] = Some(DeviceBar {
+    claim.bars[0] = Some(DeviceBar { prefetchable:false,
         physical: Span::new(0x80000000, 4096).unwrap(),
         lease: None,
     });
@@ -358,7 +358,7 @@ fn pci_device_live_a_revoked_when_b_decode_cleanup_is_unverified() {
             lease:core::num::NonZeroUsize::new(1).unwrap(),
             bars:[None;6], quarantine_windows:[None;16],healthy:true,runtime_transferred:false, memory_enabled:false,borrowed_bars:0,
         };
-        a.bars[0]=Some(DeviceBar{physical:Span::new(0x80000000,4096).unwrap(),lease:None});
+        a.bars[0]=Some(DeviceBar{prefetchable:false,physical:Span::new(0x80000000,4096).unwrap(),lease:None});
         // A already holds its live BAR before B enters failed-claim cleanup.
         assert_eq!(a.borrow_bar(0),Ok(4096));
         let mut poisoned=false;
@@ -403,7 +403,7 @@ fn transferred_claim_keeps_bar_reservations_and_alias_exclusion() {
         parent: None,
         config: Span::new(0x100000, 4096).unwrap(),
         lease: core::num::NonZeroUsize::new(1).unwrap(),
-        bars: [Some(DeviceBar { physical: extent, lease: None }), None, None, None, None, None],
+        bars: [Some(DeviceBar { prefetchable:false, physical: extent, lease: None }), None, None, None, None, None],
         quarantine_windows: [None; 16], healthy: true,
         runtime_transferred: false, memory_enabled: false, borrowed_bars: 0,
     };
@@ -417,13 +417,25 @@ fn transferred_claim_keeps_bar_reservations_and_alias_exclusion() {
 }
 
 #[test]
+fn wc_bar_window_requires_prefetchable_aligned_owned_extent() {
+    use host_policy::{DeviceBar,Span};
+    let bar=DeviceBar {physical:Span::new(0x4810000000,256<<20).unwrap(),lease:None,prefetchable:true};
+    let span=bar.wc_span(2<<20,32<<20).unwrap();
+    assert_eq!(span,Span::new(0x4810200000,32<<20).unwrap());
+    for (offset,bytes) in [(0,0),(1,4096),(0,4097),(256<<20,4096),(0,257<<20),(u64::MAX-4095,4096)] {
+        assert!(bar.wc_span(offset,bytes).is_err());
+    }
+    assert!(DeviceBar {prefetchable:false,..bar}.wc_span(0,4096).is_err());
+}
+
+#[test]
 fn bar_access_requires_verified_decode_and_live_exclusive_claim() {
     use host_policy::{DeviceBar, FunctionClaim, Span};
     let span = Span::new(0x10000, 4096).unwrap();
     let mut claim = FunctionClaim {
         parent: None,
         config: span, lease: core::num::NonZeroUsize::new(1).unwrap(),
-        bars: [Some(DeviceBar { physical: span, lease: core::num::NonZeroUsize::new(2) }), None, None, None, None, None],
+        bars: [Some(DeviceBar { prefetchable:false, physical: span, lease: core::num::NonZeroUsize::new(2) }), None, None, None, None, None],
         quarantine_windows: [None; 16], healthy: true, runtime_transferred: false,
         memory_enabled: false, borrowed_bars: 1,
     };

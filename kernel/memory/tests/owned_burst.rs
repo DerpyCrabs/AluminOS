@@ -1,4 +1,5 @@
 //! X86 owned-view batching: real encoder, arena publication and whole-tree checks.
+mod board { pub const CXX_LARGE_BOOT_ARENA: bool = false; }
 #[path = "../../src/boot_memory.rs"] mod boot_memory;
 #[path = "../../src/boot_store.rs"] mod boot_store;
 #[path = "../../../arch/x86_64/paging.rs"] mod x86;
@@ -182,4 +183,31 @@ fn independent_multi_terabyte_cages_fit_with_alignment_guards_and_reuse() {
     assert!(primitive.end()<owned_bounds::WINDOW_END && owned_bounds::WINDOW_END<(1<<47));
     arena.release(primitive).unwrap();
     assert_eq!(arena.reserve_aligned(4096*GIB+32*GIB,4096).unwrap(),primitive);
+}
+
+#[test]
+fn wc_extension_admission_rejects_retained_aliases_and_keeps_page_bound() {
+    fn resource(va: u64, pa: u64, kind: MemoryKind) -> Mapping {
+        Mapping::new(VirtRange::new(VirtAddr::new(va), 4096).unwrap(),
+            PhysRange::new(PhysAddr::new(pa), 4096).unwrap(),
+            Permissions::ReadWrite, kind).unwrap()
+    }
+    let wc = resource(0x40_0000, 0x80_0000, MemoryKind::DeviceWriteCombining);
+    let mut empty = boot_memory::BootManifest::new();
+    assert!(boot_store::extension_allowed_bounded::<1>(&empty, wc).is_ok());
+    assert!(boot_store::extension_allowed_bounded::<0>(&empty, wc).is_err());
+    assert!(boot_store::extension_allowed_bounded::<1>(&empty,
+        Mapping::new(VirtRange::new(VirtAddr::new(0x40_0000),8192).unwrap(),
+            PhysRange::new(PhysAddr::new(0x80_0000),8192).unwrap(),
+            Permissions::ReadWrite, MemoryKind::DeviceWriteCombining).unwrap()).is_err());
+    for kind in [MemoryKind::Normal, MemoryKind::Device,
+                 MemoryKind::BootFramebuffer, MemoryKind::DeviceWriteCombining] {
+        empty.insert(resource(0x50_0000, 0x80_0000, kind)).unwrap();
+        assert!(boot_store::extension_allowed_bounded::<64>(&empty, wc).is_err());
+        empty = boot_memory::BootManifest::new();
+    }
+    empty.insert(resource(0x50_0000, 0x80_1000, MemoryKind::Device)).unwrap();
+    assert!(boot_store::extension_allowed_bounded::<64>(&empty, wc).is_ok());
+    assert!(boot_store::extension_allowed_bounded::<64>(&empty,
+        resource(0x60_0000, 0x90_0000, MemoryKind::BootFramebuffer)).is_err());
 }
