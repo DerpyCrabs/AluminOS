@@ -5,14 +5,15 @@
 
 static VkResult allocate(VkDevice device, const VkPhysicalDeviceMemoryProperties *heaps,
                          VkMemoryRequirements requirements, VkMemoryPropertyFlags flags,
-                         VkDeviceMemory *out)
+                         VkImage dedicated_image, VkDeviceMemory *out)
 {
    struct vk_device_dispatch_table *vk = &nvk_device_from_handle(device)->vk.dispatch_table;
    for (uint32_t i = 0; i < heaps->memoryTypeCount; i++) {
       if (!(requirements.memoryTypeBits & (1u << i)) ||
           (heaps->memoryTypes[i].propertyFlags & flags) != flags) continue;
+      VkMemoryDedicatedAllocateInfo dedicated={.sType=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,.image=dedicated_image};
       VkMemoryAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-         .allocationSize = requirements.size, .memoryTypeIndex = i };
+         .pNext=dedicated_image?&dedicated:NULL, .allocationSize = requirements.size, .memoryTypeIndex = i };
       return vk->AllocateMemory(device, &info, NULL, out);
    }
    return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -50,7 +51,7 @@ VkResult aluminos_nvk_texture_create(VkDevice device, const VkPhysicalDeviceMemo
    CHECK(vk->CreateImage(device, &image, NULL, &t.image));
    VkMemoryRequirements requirements;
    vk->GetImageMemoryRequirements(device, t.image, &requirements);
-   CHECK(allocate(device, heaps, requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &t.memory));
+   CHECK(allocate(device, heaps, requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, t.image, &t.memory));
    CHECK(vk->BindImageMemory(device, t.image, t.memory, 0));
    VkImageViewCreateInfo view = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = t.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
@@ -62,7 +63,7 @@ VkResult aluminos_nvk_texture_create(VkDevice device, const VkPhysicalDeviceMemo
    CHECK(vk->CreateBuffer(device, &buffer, NULL, &t.staging));
    vk->GetBufferMemoryRequirements(device, t.staging, &requirements);
    CHECK(allocate(device, heaps, requirements,
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &t.staging_memory));
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_NULL_HANDLE, &t.staging_memory));
    CHECK(vk->BindBufferMemory(device, t.staging, t.staging_memory, 0));
    CHECK(vk->MapMemory(device, t.staging_memory, 0, buffer.size, 0, &t.mapped));
    *out = t;

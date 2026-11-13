@@ -540,34 +540,34 @@ pub fn presentation_progress_mode(word:u32,mode:PresentMode)->Result<u32,Error> 
 /// delegated by GSP are usable. Allocations remain reserved until GPU teardown;
 /// neither unregistering an RM alias nor flipping away makes them reusable.
 #[derive(Debug)]
-pub struct VramPool {ranges:[(u64,u64);16]}
+pub struct VramPool {ranges:[(u64,u64,bool);16]}
 impl VramPool {
     /// Transfer the unallocated tails to the render allocator. Existing display
     /// extents stay reserved; this bootstrap arena cannot allocate them again.
-    pub fn take_remaining(&mut self)->[(u64,u64);16] {core::mem::take(&mut self.ranges)}
+    pub fn take_remaining(&mut self)->[(u64,u64,bool);16] {core::mem::take(&mut self.ranges)}
     pub fn from_regions(bytes:&[u8],firmware_boundary:u64)->Result<Self,Error> {
         if bytes.len()!=904 {return Err(Error::Length);}
         let count=word(bytes,0) as usize;
         if count==0 || count>16 {return Err(Error::Resources);}
-        let mut ranges=[(0,0);16];
+        let mut ranges=[(0,0,false);16];
         for i in 0..count {
             let b=&bytes[8+i*56..8+(i+1)*56];
             let base=u64::from_le_bytes(b[..8].try_into().unwrap());
             let end=u64::from_le_bytes(b[8..16].try_into().unwrap()).checked_add(1).ok_or(Error::Resources)?;
             let reserved=u64::from_le_bytes(b[16..24].try_into().unwrap());
-            if base>=end || reserved>end-base || b[29]>1 || b[30]>1 {return Err(Error::Resources);}
+            if base>=end || reserved>end-base || b[28]>1 || b[29]>1 || b[30]>1 {return Err(Error::Resources);}
             if word(b,52)!=0 || reserved!=0 || b[29]!=1 || b[30]!=0 {continue;}
             if end>firmware_boundary || base&65535!=0 || end&65535!=0 {return Err(Error::Resources);}
-            if ranges[..i].iter().any(|&(lo,hi)|base<hi && lo<end) {return Err(Error::Resources);}
-            ranges[i]=(base,end);
+            if ranges[..i].iter().any(|&(lo,hi,_)|base<hi && lo<end) {return Err(Error::Resources);}
+            ranges[i]=(base,end,b[28]==1);
         }
-        if ranges.iter().all(|&(lo,hi)|lo==hi) {return Err(Error::Resources);}
+        if ranges.iter().all(|&(lo,hi,_)|lo==hi) {return Err(Error::Resources);}
         Ok(Self {ranges})
     }
     pub fn allocate(&mut self,bytes:u64)->Result<(u64,u64),Error> {
         let size=bytes.checked_add(65535).ok_or(Error::Resources)?&!65535;
         if size==0 {return Err(Error::Resources);}
-        for (next,end) in &mut self.ranges {
+        for (next,end,_) in &mut self.ranges {
             if *end-*next>=size {let base=*next;*next+=size;return Ok((base,size));}
         }
         Err(Error::Resources)

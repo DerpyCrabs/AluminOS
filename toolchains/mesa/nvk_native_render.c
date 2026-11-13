@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native.h"
 #include "nvk_device.h"
+#include "nvk_image.h"
+#include "nvk_device_memory.h"
 #include "nvk_native_triangle.h"
 #include <stdio.h>
 #include <string.h>
@@ -8,13 +10,14 @@
 static VkResult allocate_for(struct vk_device_dispatch_table *vk, VkDevice device,
                              const VkPhysicalDeviceMemoryProperties *heaps,
                              const VkMemoryRequirements *requirements,
-                             VkMemoryPropertyFlags flags, VkDeviceMemory *out)
+                             VkMemoryPropertyFlags flags, VkImage dedicated_image, VkDeviceMemory *out)
 {
    for (unsigned i = 0; i < heaps->memoryTypeCount; i++) {
       if (!(requirements->memoryTypeBits & (1u << i)) ||
           (heaps->memoryTypes[i].propertyFlags & flags) != flags) continue;
+      VkMemoryDedicatedAllocateInfo dedicated={.sType=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,.image=dedicated_image};
       VkMemoryAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-         .allocationSize = requirements->size, .memoryTypeIndex = i };
+         .pNext=dedicated_image?&dedicated:NULL, .allocationSize = requirements->size, .memoryTypeIndex = i };
       return vk->AllocateMemory(device, &info, NULL, out);
    }
    return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -72,8 +75,14 @@ static bool render_qualification(VkDevice device, VkQueue queue,
    CHECK(vk->CreateImage(device, &image_info, NULL, &image));
    VkMemoryRequirements requirements;
    vk->GetImageMemoryRequirements(device, image, &requirements);
-   CHECK(allocate_for(vk, device, heaps, &requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &image_memory));
+   CHECK(allocate_for(vk, device, heaps, &requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, image, &image_memory));
    CHECK(vk->BindImageMemory(device, image, image_memory, 0));
+   bool compressed=nvk_image_from_handle(image)->is_compressed;
+   struct nvkmd_mem *allocation=nvk_device_memory_from_handle(image_memory)->mem;
+   if (nvk_device_from_handle(device)->nvkmd->pdev->kmd_info.has_compression &&
+       (!compressed || !allocation->va || allocation->va->pte_kind!=8)) goto finish;
+   fprintf(stderr,"NVK render: compressed-kind=%u implicit-kind=%u extent=%ux%u\n",
+      compressed,allocation->va?allocation->va->pte_kind:0,width,height);
    VkImageViewCreateInfo view_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = image_info.format,
       .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
@@ -83,7 +92,7 @@ static bool render_qualification(VkDevice device, VkQueue queue,
    CHECK(vk->CreateBuffer(device, &buffer_info, NULL, &readback));
    vk->GetBufferMemoryRequirements(device, readback, &requirements);
    CHECK(allocate_for(vk, device, heaps, &requirements,
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &host_memory));
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_NULL_HANDLE, &host_memory));
    CHECK(vk->BindBufferMemory(device, readback, host_memory, 0));
    CHECK(vk->MapMemory(device, host_memory, 0, bytes, 0, &mapped));
    memset(mapped, 0x5a, bytes);

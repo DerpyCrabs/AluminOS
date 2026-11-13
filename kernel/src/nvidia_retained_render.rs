@@ -3,7 +3,7 @@ use super::*;
 use aluminos_acpi::host::{Host,HostError};
 use crate::nvidia_gsp_init as wire;
 
-pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,pub(super) video:Option<super::video_channel::VideoQueue>,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scratch_vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,scanout:alloc::vec::Vec<ScanoutLease>}
+pub(super) struct Render {pub channel:gr_channel::Channel,pub live:bool,pub info:wire::RenderInfo,pub(super) video:Option<super::video_channel::VideoQueue>,vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,heap:crate::nvidia_gpu_vram::Arena,next_vram:u32,scratch_vram:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,scanout:alloc::vec::Vec<ScanoutLease>,scrub_commands:Option<u64>}
 pub(super) struct RenderBacking {
     heap:crate::nvidia_gpu_vram::Arena,
     registrations:alloc::vec::Vec<(u32,crate::nvidia_gpu_va::Lease)>,
@@ -93,7 +93,7 @@ impl RetainedDisplay {
         let compression=self.render_control(subdevice,wire::MEMSYS_STATIC_CONFIG_COMMAND,&[0;wire::MEMSYS_STATIC_CONFIG_BYTES])?;
         render_info.compression=wire::render_compression(&compression).map_err(Error::GspInit)?;
         let c=render_info.compression;
-        crate::cxx_guest::output(alloc::format!("AluminOS: GPU memory-system mode={} flags={:#x} compression-page={} shift={} ltc={} lts={} l2={} ram={} compression-enabled=false\n",
+        crate::cxx_guest::output(alloc::format!("AluminOS: GPU memory-system mode={} flags={:#x} compression-page={} shift={} ltc={} lts={} l2={} ram={} compression-policy=queried\n",
             c.mode,c.flags,c.page_size,c.page_shift,c.ltc_count,c.lts_per_ltc,c.l2_cache_bytes,c.ram_type).as_bytes());
         render_info.native_heap=self.render_bootstrap.as_ref().unwrap().heap.capacity().0;
         let classes=self.render_control(device,0x800292,&[0;804])?;
@@ -179,7 +179,7 @@ impl RetainedDisplay {
         channel.enable_completion_wake()?;
         self.render_control(GROUP,0xa06c0101,&[1,0,0])?;
         let RenderBacking {heap,registrations,next_handle}=self.render_bootstrap.take().unwrap();
-        Ok(Render {channel,live:true,info:render_info,video:None,vram:alloc::vec::Vec::new(),heap,next_vram:next_handle,scratch_vram:registrations,scanout:alloc::vec::Vec::new()})
+        Ok(Render {channel,live:true,info:render_info,video:None,vram:alloc::vec::Vec::new(),heap,next_vram:next_handle,scratch_vram:registrations,scanout:alloc::vec::Vec::new(),scrub_commands:None})
     }
     pub fn render_info(&self)->Result<wire::RenderInfo,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
@@ -226,8 +226,52 @@ impl RetainedDisplay {
     pub fn render_allocate_vram(&mut self,bytes:u64,alignment:u64)->Result<(u64,u64),Error> {
         self.render_allocate_vram_sized(bytes,alignment,crate::nvidia_gpu_vm::LeafSize::Small4K)
     }
-    /// Typed uncompressed VRAM foundation; compressed kinds remain unavailable.
+    /// Dedicated raw-compressed storage. Firmware policy and physical-region
+    /// ownership are checked before allocating or registering anything.
+    pub fn render_allocate_tiled_vram(&mut self,bytes:u64,alignment:u64,kind:u8,tile_mode:u16)->Result<(u64,u64),Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        if !wire::compressed_layout(kind,tile_mode) {return Err(HostError::Unsupported.into());}
+        let c=self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?.info.compression;
+        if c.mode!=4 || c.flags&3!=0 || c.page_size!=65536 || c.page_shift!=16 {return Err(HostError::Unsupported.into());}
+        let (id,va)=self.render_allocate_vram_backing(bytes,alignment,crate::nvidia_gpu_vm::LeafSize::Big64K,kind)?;
+        let result=(|| {
+            self.scrub_render_vram(id)?;
+            // SAFETY: new private allocation has never been returned to a client.
+            unsafe {self.render.as_mut().unwrap().channel.retag_vram(id,kind)?;}
+            Ok((id,va))
+        })();
+        if result.is_err() {self.control.failed=true;}
+        result
+    }
+    /// Scrub only the private plain alias. The command buffer is retained and
+    /// reused by this serialized owner, never allocated per frame or exported.
+    fn scrub_render_vram(&mut self,id:u64)->Result<(),Error> {
+        let (va,bytes,kind)=self.render.as_ref().ok_or(HostError::Invalid)?.channel.vram_extent(id).ok_or(HostError::Invalid)?;
+        if kind!=0 {return Err(HostError::Denied.into());}
+        let commands=match self.render.as_ref().unwrap().scrub_commands {
+            Some(id)=>id,
+            None=>{
+                let commands=self.render_allocate_memory(4096,4096)?;
+                self.render.as_mut().unwrap().scrub_commands=Some(commands);commands
+            },
+        };
+        let (_,cpu,_)=self.render_memory_map(commands)?;
+        let mut offset=0;
+        while offset<bytes {
+            let chunk=(bytes-offset).min(crate::nvidia_ce::SCRUB_MAX_BYTES);
+            let words=crate::nvidia_ce::scrub_virtual(0xc7b5,4,va+offset,chunk).map_err(|_|HostError::Invalid)?;
+            for (i,word) in words.into_iter().enumerate() {unsafe {cpu.cast::<u32>().add(i).write_volatile(word);}}
+            // SYS release, every engine fence and FIFO retirement precede reuse.
+            unsafe {self.render_submit_memory(commands,0,52)?;}
+            offset+=chunk;
+        }
+        Ok(())
+    }
+    /// Ordinary allocations keep their original uncompressed mapping.
     pub(crate) fn render_allocate_vram_sized(&mut self,bytes:u64,alignment:u64,size:crate::nvidia_gpu_vm::LeafSize)->Result<(u64,u64),Error> {
+        self.render_allocate_vram_backing(bytes,alignment,size,0)
+    }
+    fn render_allocate_vram_backing(&mut self,bytes:u64,alignment:u64,size:crate::nvidia_gpu_vm::LeafSize,kind:u8)->Result<(u64,u64),Error> {
         if bytes==0 || bytes&(size.bytes()-1)!=0 || alignment<size.bytes() || !alignment.is_power_of_two() {return Err(HostError::Invalid.into());}
         // Synchronous RM allocation shares the queue with asynchronous display
         // demand. Retire that response before taking a sequence or heap lease.
@@ -237,14 +281,14 @@ impl RetainedDisplay {
         render.vram.try_reserve(1).map_err(|_|HostError::NoMemory)?;
         let handle=render.next_vram;
         if handle>=0xc8000000 {return Err(HostError::NoMemory.into());}
-        let lease=render.heap.allocate(bytes,alignment).map_err(|_|HostError::NoMemory)?;
+        let lease=if kind==0 {render.heap.allocate(bytes,alignment)}else{render.heap.allocate_compression_capable(bytes,alignment)}.map_err(|_|HostError::NoMemory)?;
         let physical=lease.address();let allocation_bytes=lease.bytes();
         render.next_vram+=1;
         // c7 is reserved for render memory registrations. Retain physical
         // ownership before RPC, including uncertain or failed replies.
         render.vram.push((handle,lease));
-        self.render_request(wire::rm_scanout_memory(self.control.sequence,self.control.client,self._rm_state.0,
-            handle,physical,allocation_bytes).map_err(Error::GspInit)?)?;
+        self.render_request(wire::rm_vram_memory(self.control.sequence,self.control.client,self._rm_state.0,
+            handle,physical,allocation_bytes,kind).map_err(Error::GspInit)?)?;
         self.control.failed=true;
         // SAFETY: this owner retains the RM handle through every mapping and
         // quarantines it until reset if attach/invalidate fails.
@@ -362,6 +406,15 @@ impl RetainedDisplay {
         }
         if let Some(handle)=self.render.as_ref().filter(|r|r.live).and_then(|r|r.channel.vram_handle(id)) {
             self.control.finish(self.copy.device,self.copy.host)?;
+            if self.render.as_ref().unwrap().channel.vram_extent(id).is_some_and(|(_,_,kind)|kind!=0) {
+                let result=(|| {
+                    // SAFETY: caller revoked all references; queues are idle.
+                    unsafe {self.render.as_mut().unwrap().channel.retag_vram(id,0)?;}
+                    self.scrub_render_vram(id)
+                })();
+                if result.is_err() {self.control.failed=true;}
+                result?;
+            }
             unsafe {self.render.as_mut().unwrap().channel.detach_vram(id)?;}
             self.render_request(wire::rm_free(self.control.sequence,self.control.client,self._rm_state.0,handle).map_err(Error::GspInit)?)?;
             let render=self.render.as_mut().unwrap();
@@ -650,6 +703,49 @@ impl RetainedDisplay {
             crate::cxx_guest::output(alloc::format!("AluminOS: MESA VRAM accounting before={before:?} after={after:?}\n").as_bytes());
             return Err(HostError::Invalid.into());
         }
+        Ok(())
+    }
+    #[cfg(feature="test-nvidia-retained")]
+    pub fn qualify_render_compressed(&mut self)->Result<(),Error> {
+        let before=self.render_vram_capacity()?;
+        let commands=self.render_allocate_memory(3*65536,65536)?;
+        let (ram,cpu,_)=self.render_memory_map(commands)?;
+        let mut previous=None;
+        for cycle in 0..2u32 {
+            let (memory,va)=self.render_allocate_tiled_vram(3*65536,65536,8,0)?;
+            let physical={let r=self.render.as_ref().unwrap();let handle=r.channel.vram_handle(memory).ok_or(HostError::Invalid)?;
+                r.vram.iter().find(|(h,_)|*h==handle).ok_or(HostError::Invalid)?.1.address()};
+            if previous.is_some_and(|old|old!=physical) {return Err(HostError::Invalid.into());}
+            previous=Some(physical);
+            for offset in (0..3*65536u64).step_by(65536) {
+                // First observe initialization through the compressed mapping,
+                // then write and read every logical byte. Raw BAR is never read.
+                for phase in 0..2 {
+                    for i in 0..16384usize {
+                        unsafe {cpu.add(65536).cast::<u32>().add(i).write_volatile((i as u32).wrapping_mul(0x1020305)^cycle^(offset as u32));}
+                        unsafe {cpu.add(131072).cast::<u32>().add(i).write_volatile(0xa5a5a5a5);}
+                    }
+                    let transfers=[(ram+65536,va+offset),(va+offset,ram+131072)];
+                    for &(source,destination) in &transfers[if phase==0 {1}else{0}..] {
+                        let words=crate::nvidia_ce::copy_rect(0xc7b5,crate::nvidia_ce::CopyRect {
+                            source,destination,source_pitch:65536,destination_pitch:65536,row_bytes:65536,rows:1},None).map_err(|_|HostError::Invalid)?;
+                        for (i,&word) in words[2..].iter().enumerate() {
+                            let word=if [0,9,13].contains(&i) {word|(4<<13)}else{word};
+                            unsafe {cpu.cast::<u32>().add(i).write_volatile(word);}
+                        }
+                        unsafe {self.render_submit_memory(commands,0,60)?;}
+                    }
+                    for i in 0..16384usize {
+                        let expected=if phase==0 {0}else{(i as u32).wrapping_mul(0x1020305)^cycle^(offset as u32)};
+                        if unsafe {cpu.add(131072).cast::<u32>().add(i).read_volatile()}!=expected {return Err(HostError::Invalid.into());}
+                    }
+                }
+            }
+            unsafe {self.render_free_memory(memory)?;}
+        }
+        unsafe {self.render_free_memory(commands)?;}
+        if self.render_vram_capacity()?!=before {return Err(HostError::Invalid.into());}
+        crate::cxx_guest::output(b"AluminOS: MESA raw-compressed allocation kind=8 page=65536 tag=1 logical-copy=verified physical-reuse=verified scrub=verified compression-ratio=unmeasured\n");
         Ok(())
     }
     #[cfg(feature="test-nvidia-retained")]

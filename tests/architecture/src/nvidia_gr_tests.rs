@@ -313,7 +313,7 @@ fn nvidia_gr_scratch_placement_rejects_incomplete_aliasing_or_invalid_storage() 
                 let entry=gr::scratch_vram_entry(region.id,physical,region.va,r).unwrap();
                 assert_eq!(u64::from_le_bytes(entry[..8].try_into().unwrap()),physical);
                 assert_eq!(entry[24],4);
-                let page=scratch_vm::Page {physical,aperture:scratch_vm::Aperture::Vram,kind:0}.entry().unwrap();
+                let page=scratch_vm::Page {physical,aperture:scratch_vm::Aperture::Vram,kind:0,raw_compressed:false}.entry().unwrap();
                 assert_eq!(page, (physical>>4)|1);
             },
             gr::ContextPlacement::Ram=> {

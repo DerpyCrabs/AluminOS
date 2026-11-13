@@ -688,3 +688,26 @@ fn nvidia_immediate_flip_preserves_retirement_and_has_no_refresh_interval() {
     assert!(display::presentation_progress(0x40000200).is_err());
     assert!(display::presentation_progress_mode(0x80000000,display::PresentMode::Immediate).is_err());
 }
+
+#[test]
+fn firmware_compression_bool_and_tail_transfer() {
+    let mut b=[0u8;904];b[..4].copy_from_slice(&2u32.to_le_bytes());
+    for (i,compressed) in [0u8,1].into_iter().enumerate() {
+        let at=8+i*56;let base=0x200000u64+i as u64*0x200000;
+        b[at..at+8].copy_from_slice(&base.to_le_bytes());
+        b[at+8..at+16].copy_from_slice(&(base+0x1fffff).to_le_bytes());
+        b[at+28]=compressed;b[at+29]=1;
+    }
+    let mut pool=display::VramPool::from_regions(&b,0x600000).unwrap();
+    pool.allocate(65536).unwrap();let tails=pool.take_remaining();
+    assert_eq!(tails[0],(0x210000,0x400000,false));
+    assert_eq!(tails[1],(0x400000,0x600000,true));
+    assert!(pool.allocate(65536).is_err());
+    assert_eq!(pool.take_remaining(),[(0,0,false);16]);
+    for value in [2,255] {
+        let mut bad=b;bad[8+28]=value;
+        assert!(display::VramPool::from_regions(&bad,0x600000).is_err());
+        bad[8+30]=1; // invalid bool must also fail in excluded regions
+        assert!(display::VramPool::from_regions(&bad,0x600000).is_err());
+    }
+}

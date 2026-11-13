@@ -74,6 +74,7 @@ pub(crate) fn run(scheduler: &'static NativeScheduler,
             crate::cxx_guest::output(alloc::format!("AluminOS: MESA VRAM qualification failed: {error:?}\n").as_bytes());
             panic!("Mesa native VRAM roundtrip");
         }
+        gpu.qualify_render_compressed().expect("Mesa raw-compressed VRAM ownership");
         crate::mesa_gpu::qualify(&mut gpu);
         crate::mesa_gpu::qualify_desktop(&mut gpu);
         let stopped=gpu.shutdown().expect("Mesa GPU shutdown");

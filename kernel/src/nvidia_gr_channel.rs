@@ -17,7 +17,7 @@ pub(super) struct Channel {
     #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
     put:u32,serial:u32,pending:Option<Pending>,external_busy:bool,wake_completion:bool,failed:bool,windows:gr::ComputeWindows,
 }
-struct Vram {lease:crate::nvidia_gpu_va::Lease,physical:u64,handle:u32,bytes:u64,size:vm::LeafSize}
+struct Vram {lease:crate::nvidia_gpu_va::Lease,physical:u64,handle:u32,bytes:u64,size:vm::LeafSize,kind:u8}
 struct View {lease:crate::nvidia_gpu_va::Lease,kind:u8,bindings:crate::nvidia_gpu_bindings::Bindings}
 struct Pending {next:u32,serial:u32,fenced:bool,completion:ce::ValueCompletion}
 impl Channel {
@@ -106,11 +106,36 @@ impl Channel {
             (bytes.checked_add((1<<21)-1).ok_or(HostError::Invalid)?&!((1<<21)-1),alignment.max(1<<21))
         }else{(bytes,alignment)};
         let lease=self.context.allocate_va(reserved,alignment,vm::VA_BASE..vm::VA_LIMIT,None)?;
-        let result=(lease.identity(),lease.address());self.vram.push(Vram {lease,physical,handle,bytes,size});
+        let result=(lease.identity(),lease.address());self.vram.push(Vram {lease,physical,handle,bytes,size,kind:0});
         self.failed=true;
         let m=self.vram.last().unwrap();
-        unsafe {self.context.set_physical_binding_sized(&m.lease,0,bytes,vm::Page {physical,aperture:vm::Aperture::Vram,kind:0},true,size)?;}
+        unsafe {self.context.set_physical_binding_sized(&m.lease,0,bytes,vm::Page {physical,aperture:vm::Aperture::Vram,kind:0,raw_compressed:false},true,size)?;}
         self.invalidate_vm()?;self.failed=false;Ok(result)
+    }
+    pub(super) fn vram_extent(&self,id:u64)->Option<(u64,u64,u8)> {
+        self.vram.iter().find(|m|m.lease.identity()==id).map(|m|(m.lease.address(),m.bytes,m.kind))
+    }
+    /// The retained owner has revoked all users and owns scrub/tag policy.
+    /// Never publish plain and compressed aliases simultaneously.
+    pub(super) unsafe fn retag_vram(&mut self,id:u64,kind:u8)->Result<(),Error> {
+        if self.failed || self.pending.is_some() || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
+        if kind!=0 && !matches!(kind,8|0xa..=0xe) {return Err(HostError::Invalid.into());}
+        let index=self.vram.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
+        if self.vram[index].size!=vm::LeafSize::Big64K || self.vram[index].kind==kind {return Err(HostError::Invalid.into());}
+        self.failed=true;
+        {
+            let m=&self.vram[index];
+            let page=vm::Page {physical:m.physical,aperture:vm::Aperture::Vram,kind:m.kind,raw_compressed:m.kind!=0};
+            unsafe {self.context.set_physical_binding_sized(&m.lease,0,m.bytes,page,false,m.size)?;}
+        }
+        self.invalidate_vm()?;
+        {
+            let m=&self.vram[index];
+            let page=vm::Page {physical:m.physical,aperture:vm::Aperture::Vram,kind,raw_compressed:kind!=0};
+            unsafe {self.context.set_physical_binding_sized(&m.lease,0,m.bytes,page,true,m.size)?;}
+        }
+        self.invalidate_vm()?;
+        self.vram[index].kind=kind;self.failed=false;Ok(())
     }
     pub(super) fn vram_handle(&self,id:u64)->Option<u32> {
         self.vram.iter().find(|m|m.lease.identity()==id).map(|m|m.handle)
@@ -152,7 +177,7 @@ impl Channel {
         if self.failed || self.pending.is_some() || self.external_busy || self.views.iter().any(|v|v.bindings.references(id)) {return Err(HostError::Denied.into());}
         let index=self.vram.iter().position(|m|m.lease.identity()==id).ok_or(HostError::Invalid)?;
         self.failed=true;let m=&self.vram[index];
-        unsafe {self.context.set_physical_binding_sized(&m.lease,0,m.bytes,vm::Page {physical:m.physical,aperture:vm::Aperture::Vram,kind:0},false,m.size)?;}
+        unsafe {self.context.set_physical_binding_sized(&m.lease,0,m.bytes,vm::Page {physical:m.physical,aperture:vm::Aperture::Vram,kind:m.kind,raw_compressed:m.kind!=0},false,m.size)?;}
         self.invalidate_vm()?;
         unsafe {self.context.release_va_sized(&self.vram[index].lease,self.vram[index].size)?;}
         self.vram.swap_remove(index);self.failed=false;Ok(())
@@ -189,11 +214,11 @@ impl Channel {
         for old in &plan.removed {
             let (physical,_,aperture)=self.backing(old.memory)?;
             // SAFETY: idle VM, live ledger/backing retained through invalidation.
-            unsafe {self.context.set_physical_binding(&view.lease,old.offset,old.bytes,vm::Page {physical:physical+old.memory_offset,aperture,kind:view.kind},false)?;}
+            unsafe {self.context.set_physical_binding(&view.lease,old.offset,old.bytes,vm::Page {physical:physical+old.memory_offset,aperture,kind:view.kind,raw_compressed:false},false)?;}
         }
         if let Some((id,at,_))=new {
             let (physical,_,aperture)=self.backing(id)?;
-            unsafe {self.context.set_physical_binding(&view.lease,offset,bytes,vm::Page {physical:physical+at,aperture,kind:view.kind},true)?;}
+            unsafe {self.context.set_physical_binding(&view.lease,offset,bytes,vm::Page {physical:physical+at,aperture,kind:view.kind,raw_compressed:false},true)?;}
         }
         self.invalidate_vm()?;
         self.views[index].bindings.commit(plan);self.failed=false;Ok(())

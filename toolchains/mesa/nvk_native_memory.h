@@ -74,6 +74,7 @@ struct aluminos_nvk_memory_ops {
    VkResult (*video_begin)(void *, const struct aluminos_nvk_exec *, uint32_t, uint64_t *);
    VkResult (*video_poll)(void *, uint64_t);
    VkResult (*begin_scanout_mode)(void *, uint64_t, uint32_t);
+   VkResult (*allocate_tiled)(void *, uint64_t, uint64_t, uint8_t, uint16_t, struct aluminos_nvk_memory *);
 };
 struct nvkmd_mem;
 VkResult aluminos_nvk_video_class(struct nvkmd_dev *, uint32_t *);

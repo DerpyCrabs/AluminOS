@@ -36,7 +36,7 @@ struct native_memory {
    struct nvkmd_mem base;
    struct nvkmd_va address;
    struct aluminos_nvk_memory allocation;
-   bool scanout;
+   bool scanout, tiled;
 };
 struct native_binding {
    uint64_t offset, size, memory_offset;
@@ -146,7 +146,7 @@ static VkResult map_memory(struct nvkmd_mem *m, struct vk_object_base *log,
                           enum nvkmd_mem_map_flags flags, void *fixed, void **out)
 {
    if (device(m->dev)->lost) return VK_ERROR_DEVICE_LOST;
-   if (!(m->flags & NVKMD_MEM_CAN_MAP) || fixed || (flags & NVKMD_MEM_MAP_FIXED))
+   if (memory(m)->tiled || !(m->flags & NVKMD_MEM_CAN_MAP) || fixed || (flags & NVKMD_MEM_MAP_FIXED))
       return VK_ERROR_MEMORY_MAP_FAILED;
    *out = memory(m)->allocation.cpu;
    return VK_SUCCESS;
@@ -201,6 +201,50 @@ static VkResult allocate_memory_idle(struct nvkmd_dev *dev, struct vk_object_bas
                                   .flags = vram ? 0 : NVKMD_VA_GART };
    m->base.va = &m->address;
    *out = &m->base;
+   return VK_SUCCESS;
+}
+/* Dedicated image allocation: the owner creates the typed implicit VA.
+ * No ordinary allocation or later kind relabel is permitted. */
+static VkResult allocate_tiled_memory(struct nvkmd_dev *dev, struct vk_object_base *log,
+   uint64_t size, uint64_t alignment, uint8_t kind, uint16_t tile_mode,
+   enum nvkmd_mem_flags flags, struct nvkmd_mem **out)
+{
+   struct native_device *d = device(dev);
+   *out = NULL;
+   if (!d->callbacks.allocate_tiled || !(flags & NVKMD_MEM_VRAM) ||
+       (flags & ~(NVKMD_MEM_VRAM | NVKMD_MEM_LOCAL)) ||
+       !(kind == 8 || (kind >= 10 && kind <= 14)) ||
+       (tile_mode & ~0x770u) || ((tile_mode >> 4)&7) > 5 || (tile_mode >> 8) > 5)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (!size || size > UINT64_MAX - 65535 ||
+       (alignment && (alignment & (alignment - 1))))
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   uint64_t physical = (size + 65535) & ~UINT64_C(65535);
+   if (alignment < 65536) alignment = 65536;
+   struct native_memory *m = calloc(1, sizeof(*m));
+   if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
+   VkResult result = enter_idle(d);
+   if (result != VK_SUCCESS) { free(m); return result; }
+   result = d->callbacks.allocate_tiled(d->owner, physical, alignment, kind, tile_mode, &m->allocation);
+   if (result != VK_SUCCESS) {
+      if (result == VK_ERROR_DEVICE_LOST) d->lost = true;
+      unlock_queue(d); free(m); return result;
+   }
+   if (!m->allocation.id || !m->allocation.va || m->allocation.cpu ||
+       m->allocation.size != physical || m->allocation.va % alignment ||
+       m->allocation.va < dev->va_start || m->allocation.va > dev->va_end ||
+       physical > dev->va_end - m->allocation.va) {
+      /* Native owner quarantines on failed cleanup; never publish malformed VA. */
+      if (m->allocation.id) d->callbacks.free(d->owner, m->allocation.id);
+      d->lost = true; unlock_queue(d); free(m); return VK_ERROR_DEVICE_LOST;
+   }
+   nvkmd_mem_init(dev, &m->base, &memory_ops, NVKMD_MEM_VRAM, size, 65536);
+   m->tiled = true;
+   m->address = (struct nvkmd_va){ .dev=dev, .pte_kind=kind,
+      .addr=m->allocation.va, .size_B=size };
+   m->base.va = &m->address;
+   *out = &m->base;
+   unlock_queue(d);
    return VK_SUCCESS;
 }
 static VkResult allocate_memory(struct nvkmd_dev *dev, struct vk_object_base *log,
@@ -313,7 +357,7 @@ static bool valid_bind(struct nvkmd_dev *dev, struct nvkmd_va *va, uint64_t offs
    if (!va || va->dev != dev || va->ops != &address_ops || !size ||
        (offset | size | at) & 4095 || offset > va->size_B || size > va->size_B - offset)
       return false;
-   return !mem || (mem->dev == dev && mem->ops == &memory_ops && at <= mem->size_B && size <= mem->size_B - at);
+   return !mem || (mem->dev == dev && mem->ops == &memory_ops && !memory(mem)->tiled && at <= mem->size_B && size <= mem->size_B - at);
 }
 static void drop_bindings(struct native_binding *bindings, size_t count)
 {
@@ -679,7 +723,7 @@ static void destroy_device(struct nvkmd_dev *dev)
    mtx_destroy(&device(dev)->address_mutex);
    simple_mtx_destroy(&dev->mems_mutex); free(device(dev));
 }
-static const struct nvkmd_dev_ops device_ops = { .destroy = destroy_device, .alloc_mem = allocate_memory, .alloc_va = allocate_address, .create_ctx = create_context };
+static const struct nvkmd_dev_ops device_ops = { .destroy = destroy_device, .alloc_mem = allocate_memory, .alloc_tiled_mem = allocate_tiled_memory, .alloc_va = allocate_address, .create_ctx = create_context };
 static VkResult create_device(struct nvkmd_pdev *pdev, struct vk_object_base *log, struct nvkmd_dev **out)
 {
    *out = NULL; struct native_physical *p = (struct native_physical *)pdev;
@@ -746,8 +790,9 @@ struct nvkmd_pdev *aluminos_nvk_physical_device(void *owner, const struct alumin
    atomic_init(&p->active, false); atomic_init(&p->lost, false);
    p->owner = owner; p->callbacks = *ops; p->base.ops = &physical_ops;
    p->compression=info->compression;
-   /* Firmware policy alone cannot establish owned allocation/scrub/VM support. */
-   p->base.kmd_info.has_compression=false;
+   /* Native callback implements owned raw-tag 64KiB allocation and scrub. */
+   p->base.kmd_info.has_compression=ops->allocate_tiled && compression->mode==4 &&
+      !(compression->flags&3) && compression->page_size==65536 && compression->page_shift==16;
    p->base.kmd_info.has_get_vram_used = true;
    p->base.bind_align_B = 4096;
    p->base.dev_info.type = NV_DEVICE_TYPE_DIS;
@@ -888,6 +933,58 @@ static VkResult fixture_allocate(struct nvkmd_dev *dev, struct vk_object_base *l
    f->va = (struct nvkmd_va) { .addr = 0x10000, .size_B = size };
    f->mem.va = &f->va; *out = &f->mem; return VK_SUCCESS;
 }
+struct tiled_fixture {
+   struct native_device device;
+   unsigned calls, frees;
+   bool malformed, reject;
+   uint64_t size, alignment;
+   uint8_t kind;
+   uint16_t tile_mode;
+};
+static VkResult fixture_tiled_allocate(void *owner, uint64_t size, uint64_t alignment,
+   uint8_t kind, uint16_t tile_mode, struct aluminos_nvk_memory *out)
+{
+   struct tiled_fixture *f=owner;
+   f->calls++; f->size=size; f->alignment=alignment; f->kind=kind; f->tile_mode=tile_mode;
+   if (f->reject) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   *out=(struct aluminos_nvk_memory){.id=7,.va=0x200000,.size=size-(f->malformed?1:0)};
+   return VK_SUCCESS;
+}
+static VkResult fixture_tiled_free(void *owner, uint64_t id)
+{
+   struct tiled_fixture *f=owner;
+   if (id!=7) return VK_ERROR_UNKNOWN;
+   f->frees++;return VK_SUCCESS;
+}
+static bool qualify_tiled_callback(void)
+{
+   struct tiled_fixture f={0};
+   struct native_device *d=&f.device;
+   d->base.va_start=0x200000;d->base.va_end=UINT64_C(1)<<49;
+   d->owner=&f;d->callbacks.allocate_tiled=fixture_tiled_allocate;d->callbacks.free=fixture_tiled_free;
+   if (mtx_init(&d->queue_mutex,mtx_plain)!=thrd_success) return false;
+   struct nvkmd_mem *m=NULL;
+   bool ok=allocate_tiled_memory(&d->base,NULL,65537,4096,8,0x550,NVKMD_MEM_VRAM,&m)==VK_SUCCESS;
+   ok &= m && f.calls==1 && f.size==131072 && f.alignment==65536 && f.kind==8 && f.tile_mode==0x550;
+   if (m) {
+      void *cpu=NULL;
+      struct nvkmd_va alias={.ops=&address_ops,.dev=&d->base,.addr=0x400000,.size_B=65536};
+      ok &= m->size_B==65537 && m->va->pte_kind==8 && m->va->size_B==65537;
+      ok &= map_memory(m,NULL,NVKMD_MEM_MAP_RDWR,NULL,&cpu)==VK_ERROR_MEMORY_MAP_FAILED;
+      ok &= !valid_bind(&d->base,&alias,0,m,0,4096);
+      free_memory(m);m=NULL;
+   }
+   ok &= f.frees==1;
+   ok &= allocate_tiled_memory(&d->base,NULL,65536,65536,8,0,NVKMD_MEM_GART,&m)==VK_ERROR_FEATURE_NOT_PRESENT && !m && f.calls==1;
+   ok &= allocate_tiled_memory(&d->base,NULL,UINT64_MAX,65536,8,0,NVKMD_MEM_VRAM,&m)==VK_ERROR_OUT_OF_DEVICE_MEMORY && !m && f.calls==1;
+   ok &= allocate_tiled_memory(&d->base,NULL,65536,65536,7,0,NVKMD_MEM_VRAM,&m)==VK_ERROR_FEATURE_NOT_PRESENT && !m && f.calls==1;
+   f.reject=true;
+   ok &= allocate_tiled_memory(&d->base,NULL,65536,65536,8,0,NVKMD_MEM_VRAM,&m)==VK_ERROR_OUT_OF_DEVICE_MEMORY && !m && f.calls==2 && f.frees==1 && !d->lost;
+   f.reject=false;f.malformed=true;
+   ok &= allocate_tiled_memory(&d->base,NULL,65536,65536,8,0,NVKMD_MEM_VRAM,&m)==VK_ERROR_DEVICE_LOST && !m && f.calls==3 && f.frees==2 && d->lost;
+   mtx_destroy(&d->queue_mutex);return ok;
+}
+
 static bool qualify_map_failure(void)
 {
    static const struct nvkmd_dev_ops ops = { .alloc_mem = fixture_allocate };
@@ -1245,6 +1342,7 @@ finish:
 
 bool aluminos_nvk_memory_qualification(void *owner, const struct aluminos_nvk_memory_ops *ops, const struct aluminos_nvk_render_info *info)
 {
+   if (!qualify_tiled_callback()) {fprintf(stderr, "AluminOS: MESA qualification failed: tiled-allocation contract\n"); return false;}
    if (!qualify_map_failure()) {fprintf(stderr, "AluminOS: MESA qualification failed: mapping-failure cleanup\n"); return false;}
    if (!qualify_physical(owner, ops, info)) {fprintf(stderr, "AluminOS: MESA qualification failed: physical-device ownership\n"); return false;}
    if (!qualify_context_loss(owner, ops, info)) {fprintf(stderr, "AluminOS: MESA qualification failed: context-loss propagation\n"); return false;}

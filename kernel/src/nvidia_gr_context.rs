@@ -100,7 +100,7 @@ impl Context {
             return Err(HostError::Invalid.into());
         }
         let physical=buffer.address().get().checked_add(memory_offset).ok_or(HostError::Invalid)?;
-        let page=vm::Page {physical,aperture:vm::Aperture::CoherentRam,kind};
+        let page=vm::Page {physical,aperture:vm::Aperture::CoherentRam,kind,raw_compressed:false};
         // SAFETY: retained RAM extent checked above; caller holds the idle VM.
         unsafe {self.set_physical_binding(lease,offset,bytes,page,bind)}
     }

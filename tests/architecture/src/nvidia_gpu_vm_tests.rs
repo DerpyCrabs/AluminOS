@@ -233,7 +233,7 @@ fn image_leaf_kind_does_not_alias_physical_address_or_aperture() {
     for (aperture,limit,flags) in [(Aperture::Vram,1u64<<37,1),(Aperture::CoherentRam,1u64<<40,13)] {
         for physical in [4096,limit-4096] {
             for kind in 0..=6 {
-                let page=vm::Page {physical,aperture,kind};
+                let page=vm::Page {physical,aperture,kind,raw_compressed:false};
                 let entry=page.entry().unwrap();
                 assert_eq!(entry>>56,u64::from(kind));
                 assert_eq!((entry&0x0000_000f_ffff_ff00)<<4,physical);
@@ -248,7 +248,7 @@ fn image_leaf_kind_does_not_alias_physical_address_or_aperture() {
             }
         }
         for kind in 7..=255 {
-            let page=vm::Page {physical:4096,aperture,kind};
+            let page=vm::Page {physical:4096,aperture,kind,raw_compressed:false};
             assert_eq!(vm::leaf_transition(0,None,Some(page)),Err(vm::Error::Address));
         }
     }
@@ -274,9 +274,9 @@ fn image_leaf_matches_nvidia_ver2_wire_fields() {
     // MIT NVIDIA TU102 dev_mmu.h: VER2_VALID=0, APERTURE=2:1,
     // VOL=3, ADDRESS_SYS=53:8 (physical>>12), KIND=63:56.
     // Literal wire vectors catch confusing legacy PTE_KIND=43:36 with v2.
-    assert_eq!(vm::Page {physical:0x12345000,aperture:Aperture::Vram,kind:2}.entry(),
+    assert_eq!(vm::Page {physical:0x12345000,aperture:Aperture::Vram,kind:2,raw_compressed:false}.entry(),
         Ok(0x0200_0000_0123_4501));
-    assert_eq!(vm::Page {physical:0x12345000,aperture:Aperture::CoherentRam,kind:6}.entry(),
+    assert_eq!(vm::Page {physical:0x12345000,aperture:Aperture::CoherentRam,kind:6,raw_compressed:false}.entry(),
         Ok(0x0600_0000_0123_450d));
 }
 
@@ -352,7 +352,7 @@ fn gpu_vm_big_leaves_match_mit_dual_pde_vectors_and_keep_retired_tables_owned() 
     }
     let root=0x1000000;let va=0x400000;
     let mut m=Model {pages:[(root,[0;512])].into(),next:root,remaining:32};
-    let first=vm::Page {physical:0x20000000,aperture:Aperture::Vram,kind:0};
+    let first=vm::Page {physical:0x20000000,aperture:Aperture::Vram,kind:0,raw_compressed:false};
     let second=vm::Page {physical:0x20010000,..first};
     {
         let mut batch=vm::LeafBatch::with_size(&mut m,root,vm::LeafSize::Big64K).unwrap();
@@ -404,4 +404,21 @@ fn gpu_vm_big_leaves_match_mit_dual_pde_vectors_and_keep_retired_tables_owned() 
     assert!(vm::walk_leaf_sized(&mut m,root,1<<38,true,vm::LeafSize::Big64K).is_err());
     assert_eq!(m.pages.len(),count); // failed allocation never frees existing tables
     for kind in [7,8,0x0d,255] {assert!(vm::Page {kind,..first}.entry_for(vm::LeafSize::Big64K).is_err());}
+}
+
+#[test]
+fn raw_compressed_pages_require_explicit_vram_big_leaf_and_encode_hardware_tag() {
+    for kind in [8,10,11,12,13,14] {
+        let p=vm::Page {physical:0x12340000,aperture:Aperture::Vram,kind,raw_compressed:true};
+        assert_eq!(p.entry_for(vm::LeafSize::Big64K).unwrap(),
+            (u64::from(kind)<<56)|(1u64<<36)|0x01234001);
+        assert!(p.entry().is_err());
+        assert!(vm::Page {aperture:Aperture::CoherentRam,..p}.entry_for(vm::LeafSize::Big64K).is_err());
+        assert!(vm::Page {raw_compressed:false,..p}.entry_for(vm::LeafSize::Big64K).is_err());
+        let observed=p.entry_for(vm::LeafSize::Big64K).unwrap();
+        assert!(vm::leaf_transition_sized(observed,Some(vm::Page {kind:0,raw_compressed:false,..p}),None,vm::LeafSize::Big64K).is_err());
+    }
+    for kind in [0,1,6,7,9,15,255] {
+        assert!(vm::Page {physical:0x200000,aperture:Aperture::Vram,kind,raw_compressed:true}.entry_for(vm::LeafSize::Big64K).is_err());
+    }
 }

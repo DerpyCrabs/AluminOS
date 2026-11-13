@@ -35,8 +35,9 @@ pub(crate) struct Operations {
     video_begin:unsafe extern "C" fn(*mut c_void,*const Execute,u32,*mut u64)->i32,
     video_poll:unsafe extern "C" fn(*mut c_void,u64)->i32,
     begin_scanout_mode:unsafe extern "C" fn(*mut c_void,u64,u32)->i32,
+    allocate_tiled:unsafe extern "C" fn(*mut c_void,u64,u64,u8,u16,*mut Memory)->i32,
 }
-impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode}}}
+impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled}}}
 #[track_caller]
 fn status(error:Error)->i32 {
     let at=core::panic::Location::caller();
@@ -321,3 +322,12 @@ pub(crate) use scene::OwnedRenderer;
 
 #[cfg(feature="test-browser-skia")]
 pub(crate) use scene::PublishedGpuImage;
+
+unsafe extern "C" fn allocate_tiled(owner:*mut c_void,bytes:u64,alignment:u64,kind:u8,tile_mode:u16,out:*mut Memory)->i32 {
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match gpu.render_allocate_tiled_vram(bytes,alignment,kind,tile_mode) {
+        Ok((id,va))=>{unsafe {out.write(Memory {id,va,size:bytes,cpu:core::ptr::null_mut()});}0},
+        Err(e)=>if gpu.render_vram_capacity().is_ok() {status(e)}else{-4},
+    }
+}

@@ -9,11 +9,12 @@
 
 static VkResult video_memory(struct vk_device_dispatch_table *vk, VkDevice dev,
    const VkPhysicalDeviceMemoryProperties *heaps, const VkMemoryRequirements *req,
-   VkMemoryPropertyFlags flags, VkDeviceMemory *out)
+   VkMemoryPropertyFlags flags, VkImage dedicated_image, VkDeviceMemory *out)
 {
    for (uint32_t i=0;i<heaps->memoryTypeCount;i++) {
       if (!(req->memoryTypeBits & (1u<<i)) || (heaps->memoryTypes[i].propertyFlags & flags)!=flags) continue;
-      VkMemoryAllocateInfo a={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=req->size,.memoryTypeIndex=i};
+      VkMemoryDedicatedAllocateInfo dedicated={.sType=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,.image=dedicated_image};
+      VkMemoryAllocateInfo a={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.pNext=dedicated_image?&dedicated:NULL,.allocationSize=req->size,.memoryTypeIndex=i};
       return vk->AllocateMemory(dev,&a,NULL,out);
    }
    return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -130,7 +131,7 @@ static bool video_qualification(VkPhysicalDevice physical,
    for (uint32_t i=0;i<memory_count;i++) reqs[i]=(VkVideoSessionMemoryRequirementsKHR){.sType=VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR};
    CHECK(vk->GetVideoSessionMemoryRequirementsKHR(dev,session,&memory_count,reqs));
    for (uint32_t i=0;i<memory_count;i++) {
-      CHECK(video_memory(vk,dev,heaps,&reqs[i].memoryRequirements,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,&session_memory[i]));
+      CHECK(video_memory(vk,dev,heaps,&reqs[i].memoryRequirements,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,VK_NULL_HANDLE,&session_memory[i]));
       bindings[i]=(VkBindVideoSessionMemoryInfoKHR){.sType=VK_STRUCTURE_TYPE_BIND_VIDEO_SESSION_MEMORY_INFO_KHR,
          .memoryBindIndex=reqs[i].memoryBindIndex,.memory=session_memory[i],.memorySize=reqs[i].memoryRequirements.size};
    }
@@ -155,7 +156,7 @@ static bool video_qualification(VkPhysicalDevice physical,
          .size=i?24576:stream_size,.usage=i?VK_BUFFER_USAGE_TRANSFER_DST_BIT:VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR};
       CHECK(vk->CreateBuffer(dev,&bc,NULL,&buffers[i]));
       VkMemoryRequirements mr;vk->GetBufferMemoryRequirements(dev,buffers[i],&mr);
-      CHECK(video_memory(vk,dev,heaps,&mr,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,&buffer_memory[i]));
+      CHECK(video_memory(vk,dev,heaps,&mr,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,VK_NULL_HANDLE,&buffer_memory[i]));
       CHECK(vk->BindBufferMemory(dev,buffers[i],buffer_memory[i],0));
       CHECK(vk->MapMemory(dev,buffer_memory[i],0,VK_WHOLE_SIZE,0,&maps[i]));
       memset(maps[i],0,i?24576:stream_size);
@@ -169,7 +170,7 @@ static bool video_qualification(VkPhysicalDevice physical,
    CHECK(vk->CreateImage(dev,&ic,NULL,&image));
    VkMemoryRequirements mr;vk->GetImageMemoryRequirements(dev,image,&mr);
    image_allocation_size=mr.size;
-   CHECK(video_memory(vk,dev,heaps,&mr,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,&image_memory));
+   CHECK(video_memory(vk,dev,heaps,&mr,VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,image,&image_memory));
    CHECK(vk->BindImageMemory(dev,image,image_memory,0));
    VkImageViewCreateInfo vc={.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,.image=image,.viewType=VK_IMAGE_VIEW_TYPE_2D,
       .format=ic.format,.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};

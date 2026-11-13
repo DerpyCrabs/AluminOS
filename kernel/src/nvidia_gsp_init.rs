@@ -329,9 +329,15 @@ pub fn rm_display_memory(sequence:u32,client:u32,device:u32,memory:u32,address_:
 }
 /// Register host-owned contiguous VRAM with GSP; this does not allocate from its private heap.
 pub fn rm_scanout_memory(sequence:u32,client:u32,device:u32,memory:u32,base:u64,bytes:u64)->Result<[u8;PAGE]> {
+    rm_vram_memory(sequence,client,device,memory,base,bytes,0)
+}
+/// ALLOC_MEMORY v13_01 format is the memory descriptor's PTE kind (R615 rpc.c).
+pub fn rm_vram_memory(sequence:u32,client:u32,device:u32,memory:u32,base:u64,bytes:u64,kind:u8)->Result<[u8;PAGE]> {
+    if kind!=0 && !matches!(kind,8|0xa..=0xe) {return Err(Error::Bounds);}
     if base&65535!=0 || bytes==0 || bytes&65535!=0 || base.checked_add(bytes).is_none_or(|end|end>1<<40) {return Err(Error::Bounds);}
     let mut p=[0;64];
     for (o,v) in [(0,client),(4,device),(8,memory),(12,0x82),(16,0x10200),(40,1),(48,1<<16)] {put32(&mut p,o,v);}
+    put32(&mut p,24,u32::from(kind));
     put64(&mut p,32,bytes);put64(&mut p,56,base>>12);
     rm_request(4,sequence,&p)
 }
@@ -775,4 +781,10 @@ pub fn render_compression(reply:&[u8])->Result<RenderCompression> {
         (u32::from(reply[5])<<2)|(u32::from(reply[6])<<3)|(u32::from(reply[16])<<4),
         page_size,page_shift,ltc_count,lts_per_ltc,ram_type:read32(reply,28),reserved:0,
         l2_cache_bytes:u64::from_le_bytes(reply[8..16].try_into().unwrap())})
+}
+
+/// NIL block-linear mode packs y_log2 at 4 and z_log2 at 8; each is 0..5.
+/// Layout is consumed by image commands, while allocation owns kind/tag policy.
+pub fn compressed_layout(kind:u8,tile_mode:u16)->bool {
+    matches!(kind,8|0xa..=0xe) && tile_mode&!0x770==0 && ((tile_mode>>4)&7)<=5 && (tile_mode>>8)<=5
 }

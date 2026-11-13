@@ -31,8 +31,9 @@ VkResult aluminos_nvk_swapchain_image_create(VkDevice device, const VkImageCreat
       if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {type=i; break;}
    }
    if (type==UINT32_MAX) {result=VK_ERROR_FEATURE_NOT_PRESENT; goto fail;}
+   VkMemoryDedicatedAllocateInfo dedicated={.sType=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,.image=image};
    VkMemoryAllocateInfo allocation={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                                    .allocationSize=requirements.size,.memoryTypeIndex=type};
+                                    .pNext=&dedicated,.allocationSize=requirements.size,.memoryTypeIndex=type};
    result=vk->AllocateMemory(device,&allocation,NULL,&memory);
    if (result != VK_SUCCESS) goto fail;
    result=vk->BindImageMemory(device,image,memory,0);

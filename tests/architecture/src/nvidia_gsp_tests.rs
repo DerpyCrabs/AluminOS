@@ -712,3 +712,24 @@ fn nvidia_memsys_policy_decodes_pinned_abi_without_inventing_compression_support
     let mut padded=p;for offset in [7,17,18,19] {padded[offset]=0xaa;}
     assert_eq!(init::render_compression(&padded),init::render_compression(&p));
 }
+
+#[test]
+fn compressed_vram_registration_carries_kind_without_changing_owned_extent() {
+    let plain=init::rm_scanout_memory(20,1,2,3,0x1900000,0x30000).unwrap();
+    for kind in [8,10,11,12,13,14] {
+        let mut request=init::rm_vram_memory(20,1,2,3,0x1900000,0x30000,kind).unwrap();
+        assert_eq!(u32::from_le_bytes(request[80..84].try_into().unwrap()),u32::from(kind));
+        request[80..84].fill(0);
+        assert_eq!(request,plain);
+    }
+    for kind in [1,6,7,9,15,255] {assert!(init::rm_vram_memory(20,1,2,3,0x1900000,0x30000,kind).is_err());}
+}
+
+#[test]
+fn compressed_layout_admits_nil_2d_and_3d_but_rejects_reserved_fields() {
+    for kind in [8,10,11,12,13,14] {
+        for mode in [0,0x10,0x50,0x100,0x510,0x550] {assert!(init::compressed_layout(kind,mode));}
+        for mode in [1,0x60,0x80,0x600,0x800,0x1000,0xffff] {assert!(!init::compressed_layout(kind,mode));}
+    }
+    for kind in [0,6,7,9,15,255] {assert!(!init::compressed_layout(kind,0));}
+}

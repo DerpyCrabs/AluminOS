@@ -143,22 +143,24 @@ pub fn leaf_offset(root:u64,bytes:usize,va:u64,mut read:impl FnMut(usize)->Resul
 /// A leaf description, not a capability: the VM owner must retain its backing.
 /// Kind values follow NVIDIA MIT TU102 dev_mmu.h. This owner emits
 /// NV_MMU_VER2_PTE: KIND is bits 56..63, not the legacy PTE field at 36..43.
-/// Compressed kinds require additional ownership/metadata and are not admitted.
+/// Raw-compressed leaves require a separately validated firmware policy and
+/// retained compression-capable, scrubbed VRAM; the page is not that authority.
 #[derive(Clone,Copy,Debug)]
-pub struct Page {pub physical:u64,pub aperture:Aperture,pub kind:u8}
+pub struct Page {pub physical:u64,pub aperture:Aperture,pub kind:u8,pub raw_compressed:bool}
 impl Page {
-    pub fn coherent(physical:u64)->Self {Self {physical,aperture:Aperture::CoherentRam,kind:0}}
+    pub fn coherent(physical:u64)->Self {Self {physical,aperture:Aperture::CoherentRam,kind:0,raw_compressed:false}}
     pub fn entry(self)->Result<u64,Error> {self.entry_for(LeafSize::Small4K)}
     pub fn entry_for(self,size:LeafSize)->Result<u64,Error> {
         let (limit,flags)=match self.aperture {Aperture::Vram=>(1<<37,1),Aperture::CoherentRam=>(1<<40,13)};
-        if self.physical==0 || self.physical&(size.bytes()-1)!=0 || self.physical.checked_add(size.bytes()).is_none_or(|end|end>limit) || self.kind>6 {
+        if self.physical==0 || self.physical&(size.bytes()-1)!=0 || self.physical.checked_add(size.bytes()).is_none_or(|end|end>limit) || if self.raw_compressed {size!=LeafSize::Big64K || !matches!(self.aperture,Aperture::Vram) || !matches!(self.kind,8|0xa..=0xe)}else{self.kind>6} {
             return Err(Error::Address);
         }
-        Ok((self.physical>>4)|flags|(u64::from(self.kind)<<56))
+        // R615 kern_gmmu.c: physical-based raw mode uses hardware-managed tag 1.
+        Ok((self.physical>>4)|flags|(u64::from(self.kind)<<56)|if self.raw_compressed {1<<36}else{0})
     }
 }
 pub fn page_entry(physical:u64,aperture:Aperture)->Result<u64,Error> {
-    Page {physical,aperture,kind:0}.entry()
+    Page {physical,aperture,kind:0,raw_compressed:false}.entry()
 }
 
 /// Compare the complete old mapping, including aperture and image kind. An

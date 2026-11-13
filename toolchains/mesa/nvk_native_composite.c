@@ -6,13 +6,14 @@
 static VkResult allocate_for(struct vk_device_dispatch_table *vk, VkDevice device,
                              const VkPhysicalDeviceMemoryProperties *heaps,
                              const VkMemoryRequirements *requirements,
-                             VkMemoryPropertyFlags flags, VkDeviceMemory *out)
+                             VkMemoryPropertyFlags flags, VkImage dedicated_image, VkDeviceMemory *out)
 {
    for (unsigned i = 0; i < heaps->memoryTypeCount; i++) {
       if (!(requirements->memoryTypeBits & (1u << i)) ||
           (heaps->memoryTypes[i].propertyFlags & flags) != flags) continue;
+      VkMemoryDedicatedAllocateInfo dedicated={.sType=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,.image=dedicated_image};
       VkMemoryAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-         .allocationSize = requirements->size, .memoryTypeIndex = i };
+         .pNext=dedicated_image?&dedicated:NULL, .allocationSize = requirements->size, .memoryTypeIndex = i };
       return vk->AllocateMemory(device, &info, NULL, out);
    }
    return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -45,7 +46,7 @@ VkResult aluminos_nvk_target_create(VkDevice device, const VkPhysicalDeviceMemor
    CHECK(vk->CreateImage(device, &image_info, NULL, &t.image));
    VkMemoryRequirements requirements;
    vk->GetImageMemoryRequirements(device, t.image, &requirements);
-   CHECK(allocate_for(vk, device, heaps, &requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &t.image_memory));
+   CHECK(allocate_for(vk, device, heaps, &requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, t.image, &t.image_memory));
    CHECK(vk->BindImageMemory(device, t.image, t.image_memory, 0));
    VkImageViewCreateInfo view_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
       .image = t.image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = image_info.format,
