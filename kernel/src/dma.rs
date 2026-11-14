@@ -381,21 +381,21 @@ mod native {
         pub unsafe fn read_owned_payload(&self,offset:usize,output:&mut [u8])->Result<(),Error>{
             self.payload_bounds(offset,output.len())?;
             crate::arch::dma::acquire();
-            for (i,word) in output.chunks_exact_mut(4).enumerate(){
-                // SAFETY: complete aligned range and exclusive protocol ownership above.
-                let value=unsafe{self.base.add(offset+i*4).cast::<u32>().read_volatile()};
-                word.copy_from_slice(&value.to_ne_bytes());
-            }Ok(())
+            // SAFETY: acquired exclusive Normal WB RAM, checked complete range,
+            // and nonaliasing live output. The acquire barrier also clobbers
+            // compiler memory; ring/status observations remain volatile.
+            unsafe{core::ptr::copy_nonoverlapping(self.base.add(offset),output.as_mut_ptr(),output.len());}
+            Ok(())
         }
         /// # Safety
         /// Exclusive protocol ownership as for read_owned_payload; input must
         /// not alias this allocation. Publish the descriptor only after return.
         pub unsafe fn write_owned_payload(&mut self,offset:usize,input:&[u8])->Result<(),Error>{
             self.payload_bounds(offset,input.len())?;
-            for (i,word) in input.chunks_exact(4).enumerate(){
-                // SAFETY: checked aligned whole range, exclusive ownership.
-                unsafe{self.base.add(offset+i*4).cast::<u32>().write_volatile(u32::from_ne_bytes(word.try_into().unwrap()));}
-            }crate::arch::dma::publish();Ok(())
+            // SAFETY: exclusive unpublished Normal WB RAM and nonaliasing
+            // source, both covering the checked range. Publish orders the copy.
+            unsafe{core::ptr::copy_nonoverlapping(input.as_ptr(),self.base.add(offset),input.len());}
+            crate::arch::dma::publish();Ok(())
         }
         /// # Safety
         /// Exclusive protocol ownership as for write_owned_payload.

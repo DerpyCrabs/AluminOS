@@ -4,6 +4,7 @@ use aluminos_virtio::{Error, Transport, Width, block::Driver};
 use std::{cell::RefCell, rc::Rc};
 use support::*;
 struct State {
+    config_reads: usize,
     disk: Vec<u8>,
     capacity: u64,
     flush: bool,
@@ -32,6 +33,7 @@ unsafe impl Transport for BlockBackend {
         self.base.bar_len(b)
     }
     fn bar_read(&mut self, b: u8, o: u64, w: Width) -> Result<u64, Error> {
+        self.state.borrow_mut().config_reads+=1;
         if b == 0 && o == 4 && read(&self.base.0.borrow().common, 0, Width::U32) == 0 {
             return Ok((if self.state.borrow().read_only {
                 1 << 5
@@ -73,6 +75,7 @@ fn setup() -> (BlockBackend, Rc<RefCell<Model>>, Rc<RefCell<State>>) {
     }
     let disk: Vec<u8> = (0..8 * 512).map(|i| (i % 251) as u8).collect();
     let state = Rc::new(RefCell::new(State {
+        config_reads: 0,
         stable: disk.clone(),
         disk,
         flush: true,
@@ -415,14 +418,14 @@ fn range_io_checks_entire_extent_and_preserves_neighbors() {
 fn maximum_range_and_short_range_completion() {
     for short in [false,true] {
         let (b, _, s) = setup();
-        s.borrow_mut().capacity = 128;
-        s.borrow_mut().disk.resize(128*512, 0x59);
+        s.borrow_mut().capacity = 2048;
+        s.borrow_mut().disk.resize(2048*512, 0x59);
         let mut d = Driver::initialize(b,8).unwrap();
         if short { s.borrow_mut().used_len = Some(513); }
         d.try_read(0,d.max_transfer_sectors()).unwrap();
         let result = d.wait_completion(8);
         if short { assert_eq!(result,Err(BlockError::Device)); }
-        else { assert!(matches!(result,Ok(Completion::Read{data,..}) if data.len()==65536 && data[65535]==0x59)); }
+        else { assert!(matches!(result,Ok(Completion::Read{data,..}) if data.len()==1048576 && data[1048575]==0x59)); }
     }
 }
 
@@ -472,4 +475,37 @@ fn overlapping_ranges_remain_busy_until_completion_is_acquired() {
     d.try_read(5,1).unwrap();
     d.wait_completion(8).unwrap();
     d.try_write(2,&[1;512]).unwrap();
+}
+
+#[test]
+fn pending_reads_observe_memory_ring_and_bound_device_health_checks() {
+    let (b,m,s)=setup();
+    let mut d=Driver::initialize(b,8).unwrap();
+    s.borrow_mut().hold=true;
+    d.try_read(0,1).unwrap();
+    let before=s.borrow().config_reads;
+    for _ in 0..63 {assert_eq!(d.poll(),Ok(None));}
+    assert_eq!(s.borrow().config_reads,before);
+    m.borrow_mut().generation=1;
+    assert_eq!(d.poll(),Err(BlockError::Device));
+    assert_eq!(d.try_read(1,1),Err(BlockError::Device));
+}
+#[test]
+fn completion_rechecks_health_without_waiting_for_periodic_poll() {
+    let (b,m,s)=setup();let mut d=Driver::initialize(b,8).unwrap();
+    s.borrow_mut().hold=true;d.try_read(0,1).unwrap();
+    assert_eq!(d.poll(),Ok(None));
+    complete(&m,&s);m.borrow_mut().generation=1;
+    assert_eq!(d.poll(),Err(BlockError::Device));
+}
+#[test]
+fn read_submission_initializes_status_without_filling_device_output() {
+    let (b,m,s)=setup();let mut d=Driver::initialize(b,8).unwrap();
+    s.borrow_mut().hold=true;d.try_read(0,1).unwrap();
+    {let m=m.borrow();let(layout,storage)=&m.regions[0];let storage=storage.borrow();
+     let tail=layout.buffers+layout.stride;
+     assert!(storage.bytes[tail..tail+512].iter().all(|&b|b==0));
+     assert_eq!(storage.bytes[tail+512],255);}
+    complete(&m,&s);
+    assert!(matches!(d.poll(),Ok(Some(Completion::Read{data,..})) if data==s.borrow().disk[..512]));
 }

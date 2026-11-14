@@ -4,7 +4,10 @@
 //! retains transport and DMA through the existing quarantined queue owners.
 extern crate alloc;
 use alloc::vec::Vec;
-const MAX_SECTORS: u32 = 128;
+// Bounded payload per queue slot; large filesystem reads need not become
+// a serial chain of 64 KiB device round trips.
+const MAX_SECTORS: u32 = 2048;
+const HEALTH_POLL_INTERVAL: u32 = 64;
 use crate::{
     Error, Transport, Width,
     pci::{DeviceKind, Modern},
@@ -27,6 +30,7 @@ pub struct Driver<T: Transport> {
     generation: u8,
     pending: [Option<Pending>; 4],
     failed: bool,
+    empty_polls: u32,
 }
 impl<T: Transport> Driver<T> {
     pub fn initialize(backend: T, reset_attempts: usize) -> Result<Self, Error> {
@@ -68,6 +72,7 @@ impl<T: Transport> Driver<T> {
                 generation,
                 pending: core::array::from_fn(|_| None),
                 failed: false,
+                empty_polls: 0,
             }),
             Err(error) => {
                 transport.fail();
@@ -139,7 +144,9 @@ impl<T: Transport> Driver<T> {
                 // Only the low byte of the last word is device-visible status.
                 // Padding stays driver-owned; aligned scalar access adds no raw
                 // byte DMA escape to the shared adapter.
-                self.queue.fill_payload(tail,0,bytes+4,u32::MAX)?;
+                // The device overwrites the data. Only status needs a sentinel;
+                // exact used length is checked before any payload is exposed.
+                self.queue.write_buffer(tail,bytes,Width::U32,u32::MAX as u64)?;
                 (16, (bytes + 1) as u32)
             };
             self.queue.submit_request(head, request_len, tail, response_len)?;
@@ -201,10 +208,20 @@ impl<T: Transport> BlockDevice for Driver<T> {
             return Err(BlockError::Device);
         }
         let result = (|| {
-            self.healthy()?;
             let Some(done) = self.queue.pop_used()? else {
+                // The used ring is coherent memory. Avoid PCI MMIO on every
+                // empty observation (VM exits), but still detect reset/loss
+                // within a bounded number of polls without a completion.
+                self.empty_polls += 1;
+                if self.empty_polls == HEALTH_POLL_INTERVAL {
+                    self.empty_polls = 0;
+                    self.healthy()?;
+                }
                 return Ok(None);
             };
+            // No completed payload is accepted from a changed/reset device.
+            self.healthy()?;
+            self.empty_polls = 0;
             if done.id % 2 != 0 { return Err(Error::Queue); }
             let slot = usize::from(done.id / 2);
             let mut pending = self.pending.get_mut(slot).and_then(Option::take).ok_or(Error::Queue)?;

@@ -72,6 +72,16 @@ fn run_normal(mut d: Driver<Backend>, out: &mut impl Write) -> Result<(), &'stat
         _ => return Err("range identity"),
     }
     writeln!(out, "AluminOS: BLOCK range sectors=8 bytes=4096 verified=true").map_err(|_| "console")?;
+    // Exercise the native owned-DMA bulk copy across many pages, including
+    // bytes beyond the first cache line/page; the host fixture stays unchanged.
+    let sectors=(geometry.sectors.min(u64::from(d.max_transfer_sectors()))) as u32;
+    d.try_read(0,sectors).map_err(|_|"bulk range submit")?;
+    match d.wait_completion(100_000).map_err(|_|"bulk range completion")? {
+        Completion::Read{sector:0,data} if data.len()==sectors as usize*512 => {
+            if data.iter().enumerate().any(|(i,&b)|b!=initial((i/512) as u64,i%512)){return Err("bulk range content")}
+        },_=>return Err("bulk range identity"),
+    }
+    writeln!(out,"AluminOS: BLOCK bulk range verified=true").map_err(|_|"console")?;
     let depth = d.queue_depth();
     for sector in 0..depth { d.try_read(sector as u64, 1).map_err(|_| "queue submit")?; }
     if d.try_read(depth as u64, 1) != Err(Error::Busy) { return Err("queue bound"); }
