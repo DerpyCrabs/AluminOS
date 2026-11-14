@@ -114,7 +114,8 @@ class GameContract(unittest.TestCase):
                             sample=[(0,0,0,0,90,0),(50,0,0,0,90,0),(50,0,0,0,2,0),(50,0,0,0,-86,0)][self.index]
                             self.serial+='Viewpos: (%i %i %i) %i %i %i\n'%sample;self.index+=1
                         self.line=''
-                    elif name=='f12':self.serial+='Wrote vkQuake-test.png\n'
+                    elif name=='f12':
+                        if self.screenshot:self.serial+='Wrote vkQuake-test.png\n'
                     elif name=='grave_accent':self.line='';self.console_waiting=True
                     else:self.line+=' ' if name=='spc' else '_' if name=='minus' and self.shift else name
         self_test=self;qmp=QMP()
@@ -123,8 +124,18 @@ class GameContract(unittest.TestCase):
             if qmp.ready_at is not None and qmp.clock>=qmp.ready_at and not qmp.ready:
                 qmp.ready=True;qmp.serial+='player entered the game\n'
             if seconds>=.2:qmp.console_waiting=False
-        with tempfile.TemporaryDirectory() as root,patch('input_check.time.sleep',side_effect=advance),patch('input_check.time.monotonic',side_effect=lambda:qmp.clock):
-            self.assertTrue(exercise(qmp,lambda:qmp.serial,Path(root))['verified'])
+        for screenshot in (True,False):
+            qmp=QMP();qmp.screenshot=screenshot
+            with tempfile.TemporaryDirectory() as root,patch('input_check.time.sleep',side_effect=advance),patch('input_check.time.monotonic',side_effect=lambda:qmp.clock):
+                self.assertTrue(exercise(qmp,lambda:qmp.serial,Path(root))['verified'])
+                receipt=json.loads((Path(root)/'game-screenshot.json').read_text())
+                self.assertEqual('error' in receipt,not screenshot)
+                self.assertFalse(qmp.console_waiting)
+                self.assertFalse(qmp.held)
+                if not screenshot:
+                    from screenshot import extract
+                    with self.assertRaisesRegex(RuntimeError,'did not acknowledge'):
+                        extract(None,'/unused',Path(root))
 
     def test_timedemo_overrides_inherited_frame_limiter_before_start(self):
         for vsync in (0,1):

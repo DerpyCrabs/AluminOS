@@ -29,7 +29,9 @@ def validate_png(data):
 
 
 def extract(root,game_directory,directory):
-    receipt=json.loads((directory/'game-screenshot.json').read_text());name=receipt['filename']
+    receipt=json.loads((directory/'game-screenshot.json').read_text())
+    if receipt.get('error'):raise RuntimeError(receipt['error'])
+    name=receipt['filename']
     if not re.fullmatch(r'[A-Za-z0-9_.-]+\.png',name):raise ValueError('unsafe screenshot name')
     result=subprocess.run(['debugfs','-R','cat '+game_directory+'/'+name,str(root)],check=True,capture_output=True)
     width,height=validate_png(result.stdout)

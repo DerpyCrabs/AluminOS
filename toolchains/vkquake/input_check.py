@@ -91,6 +91,9 @@ def exercise(qmp,read_serial,directory):
             (directory/'game-screenshot.json').write_text(json.dumps(dict(filename=name,physical_image_verified=False)))
             break
         time.sleep(.05)
-    else:raise RuntimeError('game did not acknowledge screenshot')
+    else:
+        # Keep the failed screenshot explicit, but restore console input so the
+        # shared runner can quit normally and verify filesystem/GPU retirement.
+        (directory/'game-screenshot.json').write_text(json.dumps(dict(error='game did not acknowledge screenshot',physical_image_verified=False)))
     console()
     return report
