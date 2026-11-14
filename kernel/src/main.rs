@@ -13,10 +13,14 @@ mod mesa_runtime;
 mod mesa_guest;
 #[cfg(any(feature="test-mesa-nvidia",feature="test-browser-mesa",feature="test-vkquake"))]
 mod mesa_gpu;
+#[cfg(any(feature="test-mesa-nvidia",feature="test-browser-mesa",feature="test-vkquake"))]
+mod completion_event_abi;
 #[cfg(feature="test-vkquake")]
 mod native_application;
 #[cfg(feature="test-browser-mesa")]
 mod browser_gpu;
+#[cfg(feature="native-smp")]
+mod completion_event;
 mod boot_memory;
 #[cfg(feature="test-block")]
 mod block_guest;

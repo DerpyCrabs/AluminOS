@@ -8,6 +8,20 @@ extern const struct vk_sync_type aluminos_nvk_sync_type;
  * it retains GPU resources independently until hardware retirement. Never
  * invoked under a sync mutex. Binary deferred payload follows sync move; timeline payloads are bounded and ordered. */
 typedef VkResult (*aluminos_nvk_completion_poll)(void *, uint64_t);
+/* The callback table is immutable and lives at least as long as every lease.
+ * The event is owned by the producer. retain/release pin it across unlocked waits.
+ * snapshot returns an epoch; wait must park only while that epoch is current.
+ * All callbacks run without the sync mutex. wait uses an absolute monotonic ns deadline. */
+struct aluminos_nvk_completion_event {
+   void (*retain)(void *);
+   void (*release)(void *);
+   uint64_t (*snapshot)(void *);
+   void (*wait)(void *, uint64_t observed, uint64_t deadline);
+   void (*notify)(void *);
+};
+VkResult aluminos_nvk_sync_defer_event(struct vk_sync *, uint64_t, void *,
+   aluminos_nvk_completion_poll, uint64_t, void *,
+   const struct aluminos_nvk_completion_event *);
 VkResult aluminos_nvk_sync_defer(struct vk_sync *, uint64_t, void *,
    aluminos_nvk_completion_poll, uint64_t);
 /* Return an already published receipt in this backend's globally ordered

@@ -83,6 +83,15 @@ impl IrqObservations {
         *slot = Some(observation);
         true
     }
+    /// Merge without replacing an earlier observation of the same source.
+    /// False means capacity was insufficient; the caller must not enter idle.
+    pub fn merge(&mut self, other: Self) -> bool {
+        for observation in other.entries.into_iter().flatten() {
+            if self.entries.iter().flatten().any(|old|old.id==observation.id){continue;}
+            if !self.add(observation){return false;}
+        }
+        true
+    }
     pub fn is_current(&self) -> bool {
         self.entries.iter().flatten().all(IrqObservation::is_current)
     }
@@ -115,6 +124,15 @@ mod observation_tests {
         }
         assert!(!observations.add(Binding { id: 16368 }.observe()));
         assert!(observations.is_current());
+    }
+    #[test]
+    fn merging_idle_sources_preserves_older_epochs_and_reports_capacity() {
+        let mut first=IrqObservations::default();
+        for id in 16340..16348 {IRQ_COUNTS[id].store(0,Ordering::Release);assert!(first.add(Binding{id:id as u32}.observe()));}
+        IRQ_COUNTS[16340].store(1,Ordering::Release);
+        let duplicate=Some(Binding{id:16340}.observe()).into();
+        assert!(first.merge(duplicate));assert!(!first.is_current());
+        assert!(!first.merge(Some(Binding{id:16348}.observe()).into()));
     }
     #[test]
     fn source_receipt_observes_new_deliveries_without_owning_the_route() {

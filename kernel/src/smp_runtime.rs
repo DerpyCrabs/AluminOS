@@ -65,11 +65,13 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
     let mut service = (s.hooks.service)(scheduler, frames);
     while !STOP.load(Ordering::Acquire){
         let observed=s.domain.epoch(cpu);
-        let irq_observed=service.irq_observations();
+        let mut irq_observed=service.irq_observations();
+        let observed_all=irq_observed.merge(crate::completion_event::observations(cpu));
+        crate::completion_event::service(cpu);
         service.before_run();
         let result=require(scheduler.run(1));
         service.after_run();
-        if let RunResult::Idle{next_deadline}=result{require(arch::smp::idle(host,&s.domain,observed,next_deadline,irq_observed));}
+        if let RunResult::Idle{next_deadline}=result && observed_all {require(arch::smp::idle(host,&s.domain,observed,next_deadline,irq_observed));}
     }
     FINISHED.fetch_or(1<<cpu,Ordering::Release);
     arch::smp::notify_cpu(0);
@@ -111,9 +113,12 @@ pub(crate) fn stop_joined(){
     }
 }
 
-pub(crate) fn epoch()->u64{state().domain.epoch(0)}
+pub(crate) fn epoch()->u64{crate::completion_event::service(0);state().domain.epoch(0)}
 pub(crate) fn primary_idle(observed:u64,deadline:Option<u64>,irq_observed:impl Into<aluminos_platform::IrqObservations>){
     let s=state();let wake=(*s.primary.lock()).expect("primary wake publication");
+    let mut irq_observed=irq_observed.into();
+    if !irq_observed.merge(crate::completion_event::observations(0)){return;}
+    crate::completion_event::service(0);
     require(arch::smp::primary_idle(s.host,&s.domain,observed,deadline,wake,irq_observed));
 }
 

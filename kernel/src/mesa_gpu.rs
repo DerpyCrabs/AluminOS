@@ -50,8 +50,9 @@ pub(crate) struct Operations {
     direct_begin:unsafe extern "C" fn(*mut c_void,u32,u32,u32)->i32,
     direct_poll:unsafe extern "C" fn(*mut c_void,u32,*mut u64)->i32,
     direct_unregister:unsafe extern "C" fn(*mut c_void,u32)->i32,
+    completion_event:unsafe extern "C" fn(*mut c_void,*mut crate::completion_event_abi::Handle)->i32,
 }
-impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled,pool_open,pool_import,pool_acquire,pool_begin,pool_poll,pool_cancel,pool_close,allocate_cpu_vram,direct_register,direct_begin,direct_poll,direct_unregister}}}
+impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled,pool_open,pool_import,pool_acquire,pool_begin,pool_poll,pool_cancel,pool_close,allocate_cpu_vram,direct_register,direct_begin,direct_poll,direct_unregister,completion_event}}}
 #[track_caller]
 fn status(error:Error)->i32 {
     let at=core::panic::Location::caller();
@@ -64,6 +65,7 @@ fn status(error:Error)->i32 {
 /// external NVK command streams. This is startup only; each native observation
 /// is masked individually, so the wait never monopolizes the browser CPU.
 pub(crate) fn initialize(gpu:&mut RetainedDisplay)->Result<(),i32> {
+    gpu.completion_event().ok_or(-2)?;
     let serial={
         let _mask=gpu.render_mask();
         gpu.create_render_queue().map_err(|error|status(error))?;
@@ -433,4 +435,13 @@ unsafe extern "C" fn direct_poll(owner:*mut c_void,index:u32,stamp:*mut u64)->i3
 unsafe extern "C" fn direct_unregister(owner:*mut c_void,context:u32)->i32 {
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
     match gpu.render_unregister_direct(context) {Ok(())=>0,Err(e)=>status(e)}
+}
+
+unsafe extern "C" fn completion_event(owner:*mut c_void,out:*mut crate::completion_event_abi::Handle)->i32 {
+    if owner.is_null() || out.is_null(){return -13;}
+    // SAFETY: serialized synchronous owner callback; output is C-owned storage.
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let Some(event)=gpu.completion_event() else{return -2;};
+    // SAFETY: transfer one independent Arc lease into the authenticated output.
+    unsafe {out.write(crate::completion_event_abi::Handle::new(event));}0
 }

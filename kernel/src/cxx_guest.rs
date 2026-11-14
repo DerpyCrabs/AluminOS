@@ -487,7 +487,9 @@ pub unsafe fn run(
         loop {
             let observed=crate::smp_runtime::epoch();
             child_threads::drain_ready();
-            let result=require(scheduler.run(64));
+            // Return to foreground IRQ delivery between tasks, as the browser
+            // dispatcher does; a batch must not postpone completion wakeups.
+            let result=require(scheduler.run(1));
             child_threads::reap();
             if let Some(exit)=require(scheduler.try_join(&mut handle)) {
                 if exit!=Exit(0) {with_console(|c|{writeln!(c,"AluminOS: CXX returned error={}",exit.0).ok();});fatal();} break;

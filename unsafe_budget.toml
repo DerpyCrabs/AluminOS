@@ -88,6 +88,8 @@ version = 1
 "kernel/src/thread_affinity.rs" = 0
 "kernel/src/smp_runtime.rs" = 6 # ADR0115: extracted generic runtime, no unsafe growth
 "kernel/src/smp_runtime_probe.rs" = 0
+"kernel/src/completion_event.rs" = 0
+"kernel/src/completion_event_abi.rs" = 15 # ADR0139: five callback types/functions and five Arc lease accesses.
 "kernel/src/browser_smp.rs" = 0 # Safe application composition over smp_runtime
 "kernel/src/browser_smp_probe.rs" = 7 # ADR0117: genuine pthread/executor probe
 "arch/x86_64/unwind.rs" = 2
@@ -910,7 +912,7 @@ version = 1
 # ADR0137: native GPU, current Rust platform and qualification boundaries.
 "kernel/src/browser_gpu.rs" = 7
 "kernel/src/browser_gpu_stop.rs" = 6
-"kernel/src/mesa_gpu.rs" = 165 # Serialized present-mode ABI callback.
+"kernel/src/mesa_gpu.rs" = 169 # ADR0139: event lease callback signature, function and two checked ABI accesses.
 "kernel/src/mesa_guest.rs" = 10
 "kernel/src/mesa_runtime.rs" = 9
 "kernel/src/mesa_scene.rs" = 44

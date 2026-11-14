@@ -12,10 +12,19 @@ struct native_completion {
    void *owner;
    aluminos_nvk_completion_poll poll;
    uint64_t receipt, value;
+   void *event_owner;
+   const struct aluminos_nvk_completion_event *event_ops;
 };
 static void unref_completion(struct native_completion *c)
 {
-   if (c && atomic_fetch_sub(&c->references, 1) == 1) free(c);
+   if (c && atomic_fetch_sub(&c->references, 1) == 1) {
+      if (c->event_ops) c->event_ops->release(c->event_owner);
+      free(c);
+   }
+}
+static void notify_completion(struct native_completion *c)
+{
+   if (c && c->event_ops) c->event_ops->notify(c->event_owner);
 }
 #define NATIVE_TIMELINE_CAPACITY 8
 struct native_sync {
@@ -68,14 +77,15 @@ static VkResult progress(struct native_sync *s)
    VkResult result = c->poll(c->owner, c->receipt);
    if (mtx_lock(&s->mutex) != thrd_success) { unref_completion(c); return VK_ERROR_UNKNOWN; }
    bool current = timeline ? (s->length && pending_at(s, 0) == c) : s->completion == c;
-   if (current && result == VK_SUCCESS) {
+   bool detached = current && result == VK_SUCCESS;
+   if (detached) {
       if (c->value > s->value) s->value = c->value;
       if (timeline) { s->pending[s->head] = NULL; s->head = (s->head + 1) % NATIVE_TIMELINE_CAPACITY; s->length--; }
       else s->completion = NULL;
-      unref_completion(c);
       if (u_cnd_monotonic_broadcast(&s->changed) != thrd_success) result = VK_ERROR_UNKNOWN;
    }
    mtx_unlock(&s->mutex);
+   if (detached) { notify_completion(c); unref_completion(c); }
    unref_completion(c);
    return result;
 }
@@ -91,9 +101,13 @@ static VkResult progress_through(struct native_sync *s, uint64_t target)
    }
    return VK_SUCCESS;
 }
-VkResult aluminos_nvk_sync_defer(struct vk_sync *sync, uint64_t value, void *owner,
-   aluminos_nvk_completion_poll poll, uint64_t receipt)
+static void notify_events(struct native_sync *s);
+VkResult aluminos_nvk_sync_defer_event(struct vk_sync *sync, uint64_t value, void *owner,
+   aluminos_nvk_completion_poll poll, uint64_t receipt, void *event_owner,
+   const struct aluminos_nvk_completion_event *ops)
 {
+   if ((ops && (!event_owner || !ops->retain || !ops->release || !ops->snapshot ||
+                !ops->wait || !ops->notify)) || (!ops && event_owner)) return VK_ERROR_UNKNOWN;
    if (!sync || sync->type != &aluminos_nvk_sync_type || !owner || !poll || !receipt ||
        (!(sync->flags & VK_SYNC_IS_TIMELINE) && value)) return VK_ERROR_UNKNOWN;
    struct native_sync *s = event(sync);
@@ -107,6 +121,8 @@ VkResult aluminos_nvk_sync_defer(struct vk_sync *sync, uint64_t value, void *own
    if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
    atomic_init(&c->references, 1);
    c->owner = owner; c->poll = poll; c->receipt = receipt;
+   c->event_owner = event_owner; c->event_ops = ops;
+   if (ops) ops->retain(event_owner);
    c->value = sync->flags & VK_SYNC_IS_TIMELINE ? value : 1;
    if (mtx_lock(&s->mutex) != thrd_success) { unref_completion(c); return VK_ERROR_UNKNOWN; }
    if (sync->flags & VK_SYNC_IS_TIMELINE) {
@@ -122,7 +138,13 @@ VkResult aluminos_nvk_sync_defer(struct vk_sync *sync, uint64_t value, void *own
    }
    int ret = u_cnd_monotonic_broadcast(&s->changed);
    mtx_unlock(&s->mutex);
+   notify_events(s);
    return ret == thrd_success ? VK_SUCCESS : VK_ERROR_UNKNOWN;
+}
+VkResult aluminos_nvk_sync_defer(struct vk_sync *sync, uint64_t value, void *owner,
+   aluminos_nvk_completion_poll poll, uint64_t receipt)
+{
+   return aluminos_nvk_sync_defer_event(sync, value, owner, poll, receipt, NULL, NULL);
 }
 VkResult aluminos_nvk_sync_ordered_receipt(struct vk_sync *sync,uint64_t value,void *owner,
    aluminos_nvk_completion_poll poll,bool consume_binary,uint64_t *receipt)
@@ -145,13 +167,32 @@ VkResult aluminos_nvk_sync_ordered_receipt(struct vk_sync *sync,uint64_t value,v
    } else if (s->completion && s->completion->owner==owner && s->completion->poll==poll) {
       *receipt=s->completion->receipt;result=VK_SUCCESS;
    }
+   struct native_completion *detached=NULL;
    if (result==VK_SUCCESS && consume_binary && !(sync->flags & VK_SYNC_IS_TIMELINE)) {
-      struct native_completion *c=s->completion;
+      detached=s->completion;
       s->completion=NULL;s->value=0;
-      unref_completion(c);
+      u_cnd_monotonic_broadcast(&s->changed);
    }
    mtx_unlock(&s->mutex);
+   notify_completion(detached);unref_completion(detached);
    return result;
+}
+static void notify_events(struct native_sync *s)
+{
+   struct native_completion *held[NATIVE_TIMELINE_CAPACITY];
+   unsigned count = 0;
+   if (mtx_lock(&s->mutex)!=thrd_success) abort();
+   if (s->completion && s->completion->event_ops) held[count++] = s->completion;
+   for (unsigned i = 0; i < s->length; i++) {
+      struct native_completion *c = pending_at(s, i);
+      if (c->event_ops) held[count++] = c;
+   }
+   for (unsigned i = 0; i < count; i++) atomic_fetch_add(&held[i]->references, 1);
+   mtx_unlock(&s->mutex);
+   for (unsigned i = 0; i < count; i++) {
+      held[i]->event_ops->notify(held[i]->event_owner);
+      unref_completion(held[i]);
+   }
 }
 static VkResult signal_event(struct vk_device *dev, struct vk_sync *sync, uint64_t value)
 {
@@ -165,6 +206,7 @@ static VkResult signal_event(struct vk_device *dev, struct vk_sync *sync, uint64
    } else s->value = 1;
    int ret = u_cnd_monotonic_broadcast(&s->changed);
    mtx_unlock(&s->mutex);
+   notify_events(s);
    return ret == thrd_success ? VK_SUCCESS : VK_ERROR_UNKNOWN;
 }
 static VkResult get_value(struct vk_device *dev, struct vk_sync *sync, uint64_t *value)
@@ -199,9 +241,13 @@ static VkResult move(struct vk_device *dev, struct vk_sync *dst, struct vk_sync 
    if (a->completion) { mtx_unlock(&second->mutex); mtx_unlock(&first->mutex); return VK_ERROR_UNKNOWN; }
    a->value = b->value; b->value = 0;
    a->completion = b->completion; b->completion = NULL;
+   struct native_completion *moved=a->completion;
+   if (moved) atomic_fetch_add(&moved->references,1);
    int ret = u_cnd_monotonic_broadcast(&a->changed);
+   int source_ret = u_cnd_monotonic_broadcast(&b->changed);
    mtx_unlock(&second->mutex); mtx_unlock(&first->mutex);
-   return ret == thrd_success ? VK_SUCCESS : VK_ERROR_UNKNOWN;
+   notify_completion(moved);unref_completion(moved);
+   return ret == thrd_success && source_ret == thrd_success ? VK_SUCCESS : VK_ERROR_UNKNOWN;
 }
 static VkResult wait_event(struct vk_device *dev, struct vk_sync *sync, uint64_t value,
                            enum vk_sync_wait_flags flags, uint64_t deadline)
@@ -218,18 +264,38 @@ static VkResult wait_event(struct vk_device *dev, struct vk_sync *sync, uint64_t
          mtx_unlock(&s->mutex);
          if (pending) return VK_SUCCESS;
       }
-      VkResult result = progress_through(s, target);
-      if (result != VK_SUCCESS && result != VK_NOT_READY) return result;
+      struct native_completion *captured = NULL;
       if (mtx_lock(&s->mutex) != thrd_success) return VK_ERROR_UNKNOWN;
+      captured = (sync->flags & VK_SYNC_IS_TIMELINE) ?
+         (s->length ? pending_at(s, 0) : NULL) : s->completion;
+      if (captured && captured->event_ops) atomic_fetch_add(&captured->references, 1);
+      else captured = NULL;
+      mtx_unlock(&s->mutex);
+      uint64_t epoch = captured ? captured->event_ops->snapshot(captured->event_owner) : 0;
+      VkResult result = progress_through(s, target);
+      if (result != VK_SUCCESS && result != VK_NOT_READY) { unref_completion(captured); return result; }
+      if (mtx_lock(&s->mutex) != thrd_success) { unref_completion(captured); return VK_ERROR_UNKNOWN; }
       if (s->value >= target || ((flags & VK_SYNC_WAIT_PENDING) && (sync->flags & VK_SYNC_IS_TIMELINE ?
             (s->length && pending_at(s, s->length - 1)->value >= target) : s->completion != NULL))) {
-         mtx_unlock(&s->mutex); return VK_SUCCESS;
+         mtx_unlock(&s->mutex); unref_completion(captured); return VK_SUCCESS;
       }
       uint64_t now = os_time_get_nano();
-      if (now >= deadline) { mtx_unlock(&s->mutex); return VK_TIMEOUT; }
+      if (now >= deadline) { mtx_unlock(&s->mutex); unref_completion(captured); return VK_TIMEOUT; }
       // Native GPU dependencies get bounded observations; ordinary host events
       // retain condition wakeups and bounded device-loss detection. Polling
       // never holds the sync mutex while it enters the GPU owner.
+      bool current = captured && ((sync->flags & VK_SYNC_IS_TIMELINE) ?
+         (s->length && pending_at(s, 0) == captured) : s->completion == captured);
+      if (current) {
+         mtx_unlock(&s->mutex);
+         uint64_t check = now > UINT64_MAX - UINT64_C(100000000) ? UINT64_MAX : now + UINT64_C(100000000);
+         captured->event_ops->wait(captured->event_owner, epoch, MIN2(deadline, check));
+         unref_completion(captured);
+         continue;
+      }
+      if (captured) {
+         mtx_unlock(&s->mutex);unref_completion(captured);continue;
+      }
       uint64_t interval = (s->completion || s->length) ? UINT64_C(1000000) : UINT64_C(100000000);
       uint64_t check = now > UINT64_MAX - interval ? UINT64_MAX : now + interval;
       struct timespec timeout;
@@ -415,9 +481,78 @@ static bool qualify_timeline_queue(void)
    return ok;
 }
 
+
+/* Deterministic notification races use the real sync state machine. Each
+ * callback proves that neither participating sync mutex is held. */
+struct event_probe {
+   struct native_sync *sync,*other;
+   unsigned refs,waits,notifications,mode;
+   uint64_t epoch;
+   bool ok,ready,injected;
+};
+static void event_probe_unlocked(struct event_probe *p)
+{
+   if (mtx_trylock(&p->sync->mutex)!=thrd_success) {p->ok=false;return;}
+   mtx_unlock(&p->sync->mutex);
+   if (p->other) {
+      if (mtx_trylock(&p->other->mutex)!=thrd_success) {p->ok=false;return;}
+      mtx_unlock(&p->other->mutex);
+   }
+}
+static void event_probe_retain(void *owner) {struct event_probe *p=owner;event_probe_unlocked(p);p->refs++;}
+static void event_probe_release(void *owner) {struct event_probe *p=owner;event_probe_unlocked(p);if (!p->refs)p->ok=false;else p->refs--;}
+static uint64_t event_probe_snapshot(void *owner) {struct event_probe *p=owner;event_probe_unlocked(p);return p->epoch;}
+static void event_probe_notify(void *owner) {struct event_probe *p=owner;event_probe_unlocked(p);p->epoch++;p->notifications++;}
+static VkResult event_probe_poll(void *owner,uint64_t receipt)
+{
+   struct event_probe *p=owner;event_probe_unlocked(p);
+   if (receipt!=7) return VK_ERROR_UNKNOWN;
+   if (p->mode==0 && !p->injected) {
+      /* Completion races with the original NOT_READY observation. */
+      p->injected=true;p->ready=true;event_probe_notify(p);return VK_NOT_READY;
+   }
+   return p->ready ? VK_SUCCESS : VK_NOT_READY;
+}
+static void event_probe_wait(void *owner,uint64_t epoch,uint64_t deadline)
+{
+   struct event_probe *p=owner;event_probe_unlocked(p);p->waits++;
+   if (p->waits>2 || deadline<(uint64_t)os_time_get_nano()) {p->ok=false;p->ready=true;return;}
+   if (epoch!=p->epoch) return; /* Never park after a raced notification. */
+   if (p->mode==1) {
+      p->ok &= signal_event(NULL,&p->sync->base,9)==VK_SUCCESS;
+   } else if (p->mode==2) {
+      p->ok &= move(NULL,&p->other->base,&p->sync->base)==VK_SUCCESS;
+      p->ok &= signal_event(NULL,&p->sync->base,0)==VK_SUCCESS;
+   } else {p->ok=false;p->ready=true;}
+}
+static const struct aluminos_nvk_completion_event event_probe_ops={
+   event_probe_retain,event_probe_release,event_probe_snapshot,event_probe_wait,event_probe_notify
+};
+static bool qualify_notifications(void)
+{
+   bool ok=true;
+   for (unsigned mode=0;mode<3;mode++) {
+      struct native_sync a,b;
+      if (vk_sync_init(NULL,&a.base,&aluminos_nvk_sync_type,mode==1 ? VK_SYNC_IS_TIMELINE : 0,0)!=VK_SUCCESS) return false;
+      if (vk_sync_init(NULL,&b.base,&aluminos_nvk_sync_type,0,0)!=VK_SUCCESS) {vk_sync_finish(NULL,&a.base);return false;}
+      struct event_probe p={.sync=&a,.other=&b,.ok=true,.mode=mode};
+      ok &= aluminos_nvk_sync_defer_event(&a.base,mode==1 ? 9 : 0,&p,event_probe_poll,7,&p,&event_probe_ops)==VK_SUCCESS;
+      ok &= p.refs==1;
+      ok &= wait_event(NULL,&a.base,mode==1 ? 9 : 0,VK_SYNC_WAIT_COMPLETE,
+                      os_time_get_nano()+UINT64_C(1000000000))==VK_SUCCESS;
+      ok &= p.ok && p.waits==1 && p.notifications>=1;
+      /* Destruction has no active waiters. Probe callbacks must still be
+       * allowed to enter both mutexes before either mutex is destroyed. */
+      if (mode==2) {p.sync=&b;p.other=NULL;vk_sync_finish(NULL,&a.base);vk_sync_finish(NULL,&b.base);}
+      else {p.other=NULL;vk_sync_finish(NULL,&a.base);vk_sync_finish(NULL,&b.base);}
+      ok &= p.ok && p.refs==0;
+   }
+   return ok;
+}
+
 bool aluminos_nvk_sync_qualification(void)
 {
-   if (!qualify_timeline() || !qualify_deferred() || !qualify_timeline_queue()) return false;
+   if (!qualify_timeline() || !qualify_deferred() || !qualify_timeline_queue() || !qualify_notifications()) return false;
    struct native_sync a, b;
    if (vk_sync_init(NULL, &a.base, &aluminos_nvk_sync_type, 0, 0) != VK_SUCCESS) return false;
    if (vk_sync_init(NULL, &b.base, &aluminos_nvk_sync_type, 0, 0) != VK_SUCCESS) {

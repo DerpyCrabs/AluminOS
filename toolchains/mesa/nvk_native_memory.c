@@ -25,6 +25,7 @@ struct native_pending {
    size_t count;
 };
 struct native_device {
+   struct aluminos_nvk_event_handle event;
    struct nvkmd_dev base;
    bool owns_physical;
    void *owner;
@@ -740,14 +741,14 @@ static VkResult context_signal(struct nvkmd_ctx *ctx, struct vk_object_base *log
    uint64_t serial = d->asynchronous ? ((struct native_context *)ctx)->last_serial : 0;
    unlock_queue(d);
    for (uint32_t i = 0; i < count; i++) {
-      VkResult result = serial ? aluminos_nvk_sync_defer(signals[i].sync, signals[i].signal_value, d, poll_submission, serial) :
+      VkResult result = serial ? aluminos_nvk_sync_defer_event(signals[i].sync, signals[i].signal_value, d, poll_submission, serial, d->event.owner, d->event.ops) :
          vk_sync_signal(log ? log->device : NULL, signals[i].sync, signals[i].signal_value);
       /* A full timeline payload queue is the exceptional backpressure path.
        * The shared drain completes published work before retrying admission. */
       if (result==VK_NOT_READY && (signals[i].sync->flags & VK_SYNC_IS_TIMELINE)) {
          result=context_sync(ctx,log);
          if (result==VK_SUCCESS)
-            result=aluminos_nvk_sync_defer(signals[i].sync,signals[i].signal_value,d,poll_submission,serial);
+            result=aluminos_nvk_sync_defer_event(signals[i].sync,signals[i].signal_value,d,poll_submission,serial,d->event.owner,d->event.ops);
       }
       // Submission is already published and earlier signals may be visible. A
       // failed completion publication cannot be retried as a fresh batch.
@@ -946,6 +947,7 @@ static void destroy_device(struct nvkmd_dev *dev)
    if (device(dev)->lost) p->lost = true;
    p->active = false;
    if (device(dev)->owns_physical) free(p);
+   if (device(dev)->event.ops) device(dev)->event.ops->release(device(dev)->event.owner);
    mtx_destroy(&device(dev)->queue_mutex);
    mtx_destroy(&device(dev)->address_mutex);
    simple_mtx_destroy(&dev->mems_mutex); free(device(dev));
@@ -972,6 +974,14 @@ static VkResult create_device(struct nvkmd_pdev *pdev, struct vk_object_base *lo
    d->base.va_start = 0x200000; d->base.va_end = UINT64_C(1) << 49;
    d->owner = p->owner; d->callbacks = p->callbacks;
    list_inithead(&d->views); list_inithead(&d->base.mems); simple_mtx_init(&d->base.mems_mutex, mtx_plain);
+   if (d->callbacks.completion_event) {
+      VkResult result=d->callbacks.completion_event(d->owner,&d->event);
+      if (result!=VK_SUCCESS && result!=VK_ERROR_FEATURE_NOT_PRESENT) {
+         simple_mtx_destroy(&d->base.mems_mutex);mtx_destroy(&d->queue_mutex);
+         mtx_destroy(&d->address_mutex);free(d);p->active=false;return result;
+      }
+      if (result==VK_SUCCESS && (!d->event.owner || !d->event.ops)) abort();
+   }
    *out = &d->base; return VK_SUCCESS;
 }
 static void destroy_physical(struct nvkmd_pdev *pdev)

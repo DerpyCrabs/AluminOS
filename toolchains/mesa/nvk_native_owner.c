@@ -143,11 +143,15 @@ SERIAL(direct_poll, (void *owner, uint32_t output, uint64_t * stamp), FIELDS_dir
 #define FIELDS_direct_unregister(X) X(uint32_t, context)
 SERIAL(direct_unregister, (void *owner, uint32_t context), FIELDS_direct_unregister)
 #undef FIELDS_direct_unregister
+#define FIELDS_completion_event(X) X(struct aluminos_nvk_event_handle *, out)
+SERIAL(completion_event, (void *owner, struct aluminos_nvk_event_handle *out), FIELDS_completion_event)
+#undef FIELDS_completion_event
 #undef SERIAL
 #undef DECLARE
 #undef COPY
 #undef ARG
 static const struct aluminos_nvk_memory_ops serialized = {
+   .completion_event=serial_completion_event,
    .direct_register=serial_direct_register,.direct_begin=serial_direct_begin,
    .direct_poll=serial_direct_poll,.direct_unregister=serial_direct_unregister,
    .pool_open=serial_pool_open,

@@ -1066,6 +1066,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                     }).collect::<Result<alloc::vec::Vec<_>,Error>>()?,
                 };
                 return Ok(Started::Display(RetainedDisplay {audio:hda_device.take(),
+                    #[cfg(feature="native-mesa")] completion_event:None,
                     #[cfg(feature="native-hda")] audio_retirement:None,
                     shutdown,display_instance,display_table,direct_images:alloc::vec::Vec::new(),next_direct_context:0xc9000000,bar1_root,cpu_vram:None,framebuffer_bytes:layout.fb,render:None,render_bootstrap:None,copy,outputs:retained_outputs,presentation:None,
                     notifier:display_notifier,notify_context,_core:display_commands,
@@ -2770,6 +2771,7 @@ enum PendingPresentation {
 #[cfg(not(test))]
 pub struct RetainedDisplay {
     audio:Option<crate::hda_device::Device>,
+    #[cfg(feature="native-mesa")] completion_event:Option<crate::completion_event::Registration>,
     #[cfg(feature="native-hda")] audio_retirement:Option<crate::native_hda::Retirement>,
     bar1_root:Option<u64>,
     cpu_vram:Option<retained_render::CpuVram>,
@@ -2791,6 +2793,13 @@ pub struct RetainedDisplay {
 }
 #[cfg(not(test))]
 impl RetainedDisplay {
+    #[cfg(feature="native-mesa")]
+    pub(crate) fn completion_event(&mut self)->Option<alloc::sync::Arc<crate::completion_event::Event>> {
+        if self.completion_event.is_none() {
+            self.completion_event=Some(crate::completion_event::Registration::new(0,self.copy.irq.route.binding.source())?);
+        }
+        Some(self.completion_event.as_ref()?.event())
+    }
     #[cfg(feature="native-hda")]
     pub(crate) fn install_audio(&mut self,admission:crate::native_hda::Admission,report:crate::native_hda::Report)->Result<(),Error>{
         let audio=self.audio.take().ok_or(aluminos_acpi::host::HostError::Invalid)?;

@@ -49,6 +49,8 @@ struct aluminos_nvk_exec {
    uint32_t bytes;
    uint8_t incomplete, no_prefetch;
 };
+struct aluminos_nvk_completion_event;
+struct aluminos_nvk_event_handle {void *owner;const struct aluminos_nvk_completion_event *ops;};
 struct aluminos_nvk_memory_ops {
    VkResult (*allocate)(void *, uint64_t, uint64_t, struct aluminos_nvk_memory *);
    VkResult (*free)(void *, uint64_t);
@@ -99,6 +101,7 @@ struct aluminos_nvk_memory_ops {
    VkResult (*direct_begin)(void *,uint32_t,uint32_t,uint32_t);
    VkResult (*direct_poll)(void *,uint32_t,uint64_t *);
    VkResult (*direct_unregister)(void *,uint32_t);
+   VkResult (*completion_event)(void *,struct aluminos_nvk_event_handle *);
 };
 struct nvkmd_mem;
 /* Caller retains memory until successful unregister, completes producers before
