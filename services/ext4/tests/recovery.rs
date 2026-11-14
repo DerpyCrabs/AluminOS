@@ -1015,6 +1015,7 @@ fn partial_append_is_atomic_through_commit_checkpoint_and_finish() {
     }
 }
 
+#[track_caller]
 fn session_event(session:&mut aluminos_ext4::WriteSession<Disk>)->aluminos_ext4::SessionEvent {
     for _ in 0..10000 {if let Some(event)=session.poll().unwrap(){return event;}}
     panic!("writable session timeout")
@@ -2607,6 +2608,8 @@ fn directory_moves_update_parents_preserve_handles_and_reject_cycles(){
         let mut options=create_options();options.mode=0x41ed;session.create(root,"destination",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
         session.open_directory("/destination").unwrap();let SessionEvent::Opened(dest,_)=session_event(&mut session)else{panic!("dest")};
         if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        session.relative_metadata(moving,"..",true).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Metadata(stat) if stat.inode==2));
+        lookup_stat(&mut session,"/lost+found/nested").unwrap();
         session.rename_to_noreplace(root,"lost+found",dest,"moved",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Renamed{..}));
         session.symlink(moving,"up",b"../moved/nested",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
         session.open_path("/destination/moved/up").unwrap();let SessionEvent::Opened(file,_)=session_event(&mut session)else{panic!("file")};session.read_at(file,0,4).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==expected[..4]));session.close(file).unwrap();
@@ -2649,6 +2652,8 @@ fn directory_move_power_cuts_preserve_name_dotdot_links_and_contents(){
         session.open_directory("/").unwrap();let SessionEvent::Opened(root,_)=session_event(&mut session)else{panic!("root")};
         let mut options=create_options();options.mode=0x41ed;session.create(root,"destination",options).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));session.open_directory("/destination").unwrap();let SessionEvent::Opened(dest,_)=session_event(&mut session)else{panic!("dest")};
         if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
+        session.relative_metadata(root,"lost+found/..",true).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Metadata(stat) if stat.inode==2));
+        lookup_stat(&mut session,"/lost+found/nested").unwrap();
         session.rename_to_noreplace(root,"lost+found",dest,"moved",123456790,0).unwrap();let mut cuts=Vec::new();let mut finished=false;
         for _ in 0..10000{let done=session.poll().unwrap();let ack=matches!(done,Some(SessionEvent::Renamed{..}));assert!(done.is_none()||ack);let s=state.borrow();cuts.push((s.stable.clone(),ack));let mut early=s.stable.clone();merge_writes(&mut early,s.volatile.clone());cuts.push((early,ack));if ack{finished=true;break}}assert!(finished);cuts.dedup();
         for (index,(stable,ack)) in cuts.into_iter().enumerate(){
@@ -2721,7 +2726,7 @@ fn path_stat_and_lstat_share_resolution_without_following_final_links_when_disab
         for (name,target) in [("target","lost+found/nested"),("dir-link","lost+found"),("dangling","missing"),("loop","loop"),("root-link","/")]{session.symlink(root,name,target.as_bytes(),create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));}
         if orphan{session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));}
         let writes=state.borrow().writes;let stable=state.borrow().stable.clone();
-        for follow in [false,true]{
+        for follow in [false,true,false,true]{
             for path in ["/lost+found/nested","/dir-link/nested"]{session.path_metadata(path,follow).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("stat")};assert_eq!((stat.inode,stat.mode&0xf000,stat.size),(13,0x8000,69632));}
             session.path_metadata("/",follow).unwrap();let SessionEvent::Metadata(stat)=session_event(&mut session)else{panic!("root stat")};assert_eq!(stat,session.metadata(root).unwrap());
         }
@@ -3667,6 +3672,8 @@ fn replacing_rename_preserves_open_victims_and_recovers_atomic_namespace(){
         session.append(file,b"new committed content",123456790,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
         if !retained{session.close(victim).unwrap();}
         let before=state.borrow().stable.clone();let old=read_contents(fresh_stable(before.clone()));
+        lookup_stat(&mut session,"/extent-probe").unwrap();
+        lookup_stat(&mut session,if cross{"/lost+found/replacement"}else{"/replacement"}).unwrap();
         session.rename_to(source,"replacement",root,"extent-probe",123456791,0).unwrap();let mut cuts=Vec::new();let mut finished=false;
         for _ in 0..10000{
             let event=session.poll().unwrap();let ack=event.is_some();let s=state.borrow();
@@ -3896,9 +3903,11 @@ fn chmod_preserves_contents_refreshes_aliases_and_rejects_unauthorized_changes()
     assert_eq!(session.chmod(file,before.uid,0o4755,300,1),Err(Error::Unsupported));
     assert_eq!(state.borrow().writes,writes);assert_eq!(session.metadata(alias).unwrap(),before);
     for mode in [0,0o640,0o755]{
+        assert_eq!(lookup_stat(&mut session,"/extent-probe").unwrap(),session.metadata(file).unwrap());
         session.chmod(file,before.uid,mode,300,123).unwrap();
         assert!(matches!(session_event(&mut session),SessionEvent::ModeChanged(id) if id==file));
         let after=session.metadata(alias).unwrap();assert_eq!(after.mode,0x8000|mode);
+        assert_eq!(lookup_stat(&mut session,"/extent-probe").unwrap(),after);
         assert_eq!(after.modified,before.modified);assert_eq!(after.size,before.size);assert_eq!(after.sectors,before.sectors);
         assert_eq!(after.changed,aluminos_ext4::Timestamp{seconds:300,nanoseconds:123});
         assert!(state.borrow().volatile.is_empty());
@@ -3952,11 +3961,13 @@ fn chmod_io_failure_never_acknowledges_or_reuses_uncertain_session(){
     use aluminos_ext4::ReadSession;
     for read_error in [false,true]{
         let (disk,state)=setup();let disk=clean_disk(disk);let (session,id)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+        lookup_stat(&mut session,"/extent-probe").unwrap();
         let uid=session.metadata(id).unwrap().uid;let writes=state.borrow().writes;
         session.chmod(id,uid,0o600,300,0).unwrap();
         if read_error{state.borrow_mut().fail_read=true}else{state.borrow_mut().fail_flush=true}
         let mut failed=false;for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(_)=>{failed=true;break},Ok(Some(_))=>panic!("failed chmod acknowledged")}}
         assert!(failed);if read_error{assert_eq!(state.borrow().writes,writes)}
+        assert_eq!(session.path_metadata("/extent-probe",true),Err(Error::State));
         assert_eq!(session.read_at(id,0,1),Err(Error::State));assert!(session.release().is_err());
     }
 }
@@ -4281,4 +4292,36 @@ fn parallel_final_completion_is_returned_in_the_device_completion_turn(){
         }
     }
     panic!("device never completed")
+}
+
+
+// Resolve through the public session interface so these checks exercise real
+// directory blocks and inode decoding, including cached absence.
+fn lookup_stat(session:&mut aluminos_ext4::WriteSession<Disk>,path:&str)->Result<aluminos_ext4::Metadata,Error>{
+    session.path_metadata(path,true)?;
+    for _ in 0..10000{match session.poll(){Ok(None)=>{},Ok(Some(aluminos_ext4::SessionEvent::Metadata(stat)))=>return Ok(stat),Err(e)=>return Err(e),_=>panic!("unexpected lookup event")}}
+    panic!("lookup did not complete")
+}
+
+#[test]
+fn warm_lookup_reduces_io_and_tracks_create_unlink_recreate(){
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (disk,state)=setup();let disk=clean_disk(disk);let (session,old)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_directory("/").unwrap();let SessionEvent::Opened(root,_)=session_event(&mut session)else{panic!("root")};
+    for path in ["/lost+found/nested","/cache-new"]{
+        let before=state.borrow().read_counts.len();let cold=lookup_stat(&mut session,path);let cold_reads=state.borrow().read_counts.len()-before;
+        let before=state.borrow().read_counts.len();assert_eq!(lookup_stat(&mut session,path),cold);let warm_reads=state.borrow().read_counts.len()-before;
+        assert!(warm_reads<cold_reads,"{path}: cold={cold_reads}, warm={warm_reads}");
+    }
+    for round in 0..2{
+        session.create(root,"cache-new",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
+        let stat=lookup_stat(&mut session,"/cache-new").unwrap();assert_eq!(stat.size,0);assert_eq!(lookup_stat(&mut session,"/cache-new").unwrap(),stat);
+        session.open_path("/cache-new").unwrap();let SessionEvent::Opened(file,_)=session_event(&mut session)else{panic!("file")};
+        session.append(file,b"cached content",300,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));assert_eq!(lookup_stat(&mut session,"/cache-new").unwrap().size,14);
+        session.truncate(file,3,301,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{..}));assert_eq!(lookup_stat(&mut session,"/cache-new").unwrap().size,3);
+        session.unlink(root,"cache-new",123456792,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));assert_eq!(lookup_stat(&mut session,"/cache-new"),Err(Error::NotFound));
+        assert_eq!(session.metadata(file).unwrap().links,0);session.read_at(file,0,3).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==b"cac"));
+        session.close(file).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(_)));assert_eq!(lookup_stat(&mut session,"/cache-new"),Err(Error::NotFound),"round {round}");
+    }
+    session.close(root).unwrap();session.close(old).unwrap();assert!(session.release().is_ok());
 }

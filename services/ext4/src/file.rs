@@ -490,6 +490,8 @@ mod readlink;
 
 #[path="resolve.rs"]
 pub(crate) mod resolve;
+#[path="lookup_cache.rs"]
+pub(crate) mod lookup_cache;
 
 #[cfg(test)]
 mod read_capacity_tests {

@@ -36,7 +36,7 @@ impl<D:BlockDevice> InspectPath<D> {
                 if let Some((d,r,inode,s))=mount.poll_resolve_root()?{self.state=State::Resolve(Resolve::from_root(d,r,inode,s,core::mem::take(&mut self.path)));}else{self.state=State::Mount(mount);}Ok(None)
             },
             State::Resolve(mut resolve)=>{
-                if let Some((d,r,inode))=resolve.poll(None)?{self.state=State::File(InspectFile::resolved(d,r,inode,Vec::new(),false)?);}else{self.state=State::Resolve(resolve);}Ok(None)
+                if let Some((d,r,inode))=resolve.poll(None,&mut crate::file::lookup_cache::LookupCache::default())?{self.state=State::File(InspectFile::resolved(d,r,inode,Vec::new(),false)?);}else{self.state=State::Resolve(resolve);}Ok(None)
             },
             State::File(mut file)=>{
                 let event=file.poll()?;
