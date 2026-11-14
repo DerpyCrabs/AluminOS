@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Derive a libc archive with the verified mlibc large-read correction."""
+"""Derive a libc archive with the mlibc large-read and large-write corrections."""
 import hashlib
 import json
 import os

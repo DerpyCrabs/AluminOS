@@ -32,6 +32,8 @@ struct abstract_file {
     std::vector<size_t> reads;
     size_t position=0, cap=65536, seeks=0, writes=0;
     int failure=0;
+    size_t write_cap=65536, fail_write=0;
+    std::vector<size_t> write_requests;
     explicit abstract_file(size_t size=200000):data(size) {
         for(size_t i=0;i<size;++i)data[i]=char(i%251);
     }
@@ -45,7 +47,9 @@ struct abstract_file {
         memcpy(out,data.data()+position,*actual);position+=*actual;return 0;
     }
     int io_write(const char *in,size_t length,size_t *actual){
-        ++writes;data.resize(std::max(data.size(),position+length));
+        ++writes;write_requests.push_back(length);
+        if(fail_write==writes)return EIO;
+        length=std::min(length,write_cap);data.resize(std::max(data.size(),position+length));
         memcpy(data.data()+position,in,length);position+=length;*actual=length;return 0;
     }
     int io_seek(off_t offset,int whence,off_t *actual){
@@ -77,6 +81,28 @@ int main(int argc,char **argv){
         abstract_file f;f.failure=EIO;CHECK(f.unget('Z')=='Z');char out[9000];
         CHECK(read_all(f,out,sizeof(out))==1&&out[0]=='Z');
         CHECK(f.__status_bits&__MLIBC_ERROR_BIT);return 0;
+    }
+    if(argc==2&&!strcmp(argv[1],"write")){
+        abstract_file f(0);std::vector<char> data(9000,'W');size_t n;off_t at;
+        CHECK(f.write("abc",3,&n)==0&&n==3);
+        CHECK(f.write(data.data(),9000,&n)==0&&n==9000);
+        CHECK(f.tell(&at)==0&&at==9003);
+        CHECK(f.write_requests.size()==2&&f.write_requests[1]==9000);
+        CHECK(!memcmp(f.data.data(),"abc",3));
+        CHECK(std::equal(data.begin(),data.end(),f.data.begin()+3));
+        abstract_file r;char c;CHECK(r.read(&c,1,&n)==0);
+        CHECK(r.write(data.data(),9000,&n)==0&&n==9000);
+        CHECK(r.tell(&at)==0&&at==9001);
+        CHECK(std::equal(data.begin(),data.end(),r.data.begin()+1));
+        abstract_file e(0);e.write_cap=5000;
+        CHECK(e.write(data.data(),9000,&n)==0&&n==5000);
+        e.fail_write=2;n=0;CHECK(e.write(data.data(),9000,&n)==EIO&&n==0);
+        CHECK(e.__status_bits&__MLIBC_ERROR_BIT);
+        CHECK(e.tell(&at)==0&&at==5000);
+        abstract_file line(0);line._bufmode=buffer_mode::line_buffer;
+        CHECK(line.write("abc\ndef",7,&n)==0&&n==4&&line.position==4);
+        CHECK(line.write(data.data(),9000,&n)==0&&n==4092&&line.writes==1);
+        return 0;
     }
     bool bulk=argc==2&&!strcmp(argv[1],"bulk");
     if(bulk){

@@ -49,3 +49,39 @@
  
  	// Clear the buffer, then buffer new data.
  	if(__offset == __valid_limit) {
+@@ -206,6 +233,35 @@
+ 		return 0;
+ 	}
+ 
++	// Large fully buffered writes bypass the staging buffer. Flush old dirty
++	// bytes first, then restore the logical position (including read-ahead).
++	if(_bufmode == buffer_mode::full_buffer && max_size >= __buffer_size) {
++		if(int e = _write_back(); e)
++			return e;
++		if(__offset != __io_offset) {
++			off_t new_offset;
++			if(int e = io_seek(off_t(__offset) - off_t(__io_offset), SEEK_CUR, &new_offset); e) {
++				__status_bits |= __MLIBC_ERROR_BIT;
++				return e;
++			}
++		}
++		if(int e = _reset(); e)
++			return e;
++		__io_mode = 1;
++		size_t io_size;
++		if(int e = io_write(buffer, max_size, &io_size); e) {
++			__status_bits |= __MLIBC_ERROR_BIT;
++			return e;
++		}
++		// fwrite retries short writes; zero progress must not spin forever.
++		if(!io_size) {
++			__status_bits |= __MLIBC_ERROR_BIT;
++			return EIO;
++		}
++		*actual_size = io_size;
++		return 0;
++	}
++
+ 	// Flush the buffer if necessary.
+ 	if(__offset == __buffer_size) {
+ 		if(int e = _write_back(); e)

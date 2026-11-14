@@ -34,11 +34,11 @@ def main():
         translation.write_text(template.replace('// ACTUAL_MLIBC_METHODS', methods(source)))
         binary = a.output / version
         subprocess.run([a.compiler, '-std=c++20', '-O2', str(translation), '-o', str(binary)], check=True)
-        for mode in ('semantics', 'bulk', 'unget-eof', 'unget-error'):
+        for mode in ('semantics', 'bulk', 'unget-eof', 'unget-error', 'write'):
             run = subprocess.run([str(binary.resolve()), mode], capture_output=True, text=True, timeout=10)
             # The old method is semantically valid in these cases but cannot
             # satisfy the direct-read contract. Reject an ineffective patch.
-            expected = 1 if version == 'control' and mode in ('bulk', 'unget-eof', 'unget-error') else 0
+            expected = 1 if version == 'control' and mode in ('bulk', 'unget-eof', 'unget-error', 'write') else 0
             results.append(dict(version=version, mode=mode, status=run.returncode,
                                 expected=expected, stdout=run.stdout, stderr=run.stderr))
             (a.output / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
