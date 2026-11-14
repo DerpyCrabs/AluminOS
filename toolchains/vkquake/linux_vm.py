@@ -42,7 +42,7 @@ def run(vfio,selector,esp,directory,seconds,pinning):
             if not path.is_file() or path.is_symlink() or ',' in str(path) or digest(path)!=image[key+'_sha256']:
                 raise ValueError('Linux '+key+' changed or is not a regular owned file')
         (directory/'image-manifest.json').write_text(json.dumps(image,indent=2))
-        vfio.validate_native_esp(esp,root,mesa=True)
+        vfio.validate_native_esp(esp,root,browser=True)
         pins=dict(line.split('=',1) for line in (esp/'launch-contract').read_text().splitlines() if '=' in line)
         vfio.run('python3',str(root/'toolchains/qemu/slirp/rom-snapshot.py'),str(vfio.BROWSER_ROMS),str(directory/'roms'),str(directory/'roms.json'))
         if digest(directory/'roms.json')!=pins['qemu-rom-manifest-sha256']:raise ValueError('QEMU ROM snapshot changed')

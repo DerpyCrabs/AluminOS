@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Runner-side regressions for game input and benchmark admission."""
 from pathlib import Path
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 import struct
 import zlib
 import tempfile
@@ -15,6 +18,25 @@ from unittest.mock import patch
 
 
 class GameContract(unittest.TestCase):
+    def test_linux_uses_complete_system_contract_before_launch(self):
+        from linux_vm import run, digest
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);esp=root/'esp';esp.mkdir()
+            image=configuration('1')
+            for name in ('kernel','root'):
+                item=root/name;item.write_bytes(b'authenticated input')
+                image[name]=str(item);image[name+'_sha256']=digest(item)
+            manifest=root/'manifest.json';manifest.write_text(json.dumps(image))
+            selector=root/'image.json';selector.write_text(json.dumps(dict(manifest=str(manifest),sha256=digest(manifest))))
+            validate=Mock(side_effect=RuntimeError('admission sentinel'))
+            vfio=SimpleNamespace(__file__=str(root/'scripts/vfio-gpu.py'),validate_native_esp=validate)
+            with self.assertRaisesRegex(RuntimeError,'admission sentinel'):
+                run(vfio,selector,esp,root/'cycle',30,None)
+            validate.assert_called_once_with(esp,root,browser=True)
+            outcome=json.loads((root/'cycle/outcome.json').read_text())
+            self.assertFalse(outcome['success'])
+            self.assertEqual(outcome['error'],'admission sentinel')
+
     def test_linux_compression_selector_is_strict_and_changes_only_game_environment(self):
         for value,flag in [('1',''),('0','no_compression')]:
             config=configuration(value)
