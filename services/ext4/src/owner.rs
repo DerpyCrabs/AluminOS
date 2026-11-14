@@ -10,6 +10,8 @@ use crate::{CreateOptions, DirectoryCursor, Error, FileId, SessionEvent, WriteSe
 
 pub const MAX_REQUESTS: usize = 32;
 pub const MAX_PAYLOAD_BYTES: usize = 4 * crate::MAX_READ_BYTES;
+#[derive(Default,Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ReadStats {pub started:u64,pub peak_active:usize}
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId { owner: u64, sequence: u64 }
@@ -86,7 +88,8 @@ struct PendingExclusive {directory:FileId,name:String,options:CreateOptions,acce
 struct PendingCreate {directory:FileId,name:String,create:Result<CreateOptions,Error>,access:crate::OpenAccess}
 struct Queued { id: RequestId, charge: usize, request: Request }
 struct Finished { id: RequestId, charge: usize, result: Result<SessionEvent,Error> }
-/// FIFO admission, execution and delivery. Uncollected results count against
+/// FIFO admission with bounded independent read completion. Mutations and
+/// metadata operations are barriers. Uncollected results count against
 /// both limits, so slow clients cannot grow a hidden completion queue. Drop is
 /// not cancellation: transport ownership/quarantine rules still apply.
 pub struct Owner<D:BlockDevice> {
@@ -94,6 +97,8 @@ pub struct Owner<D:BlockDevice> {
     queued: VecDeque<Queued>,
     finished: VecDeque<Finished>,
     active: Option<(RequestId,usize)>,
+    reads: Vec<(RequestId,usize)>,
+    read_stats: ReadStats,
     create_open: Option<FileId>,
     lookup_create: Option<PendingCreate>,
     lookup_exclusive: Option<PendingExclusive>,
@@ -110,11 +115,12 @@ impl<D:BlockDevice> Owner<D> {
     pub fn new(session: WriteSession<D>) -> Result<Self,WriteSession<D>> {
         if !session.idle(){return Err(session)}
         let Ok(identity)=NEXT_OWNER.try_update(Ordering::Relaxed,Ordering::Relaxed,|n|n.checked_add(1)) else{return Err(session)};
-        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,create_open:None,lookup_create:None,lookup_exclusive:None,missing_create:false,lookup_remove:None,lookup_rename:None,directory_path:None,identity,next:1,payload:0,failed:false})
+        Ok(Self{session,queued:VecDeque::new(),finished:VecDeque::new(),active:None,reads:Vec::new(),read_stats:ReadStats::default(),create_open:None,lookup_create:None,lookup_exclusive:None,missing_create:false,lookup_remove:None,lookup_rename:None,directory_path:None,identity,next:1,payload:0,failed:false})
     }
-    pub fn outstanding(&self)->usize {self.queued.len()+self.finished.len()+usize::from(self.active.is_some())}
+    pub fn outstanding(&self)->usize {self.queued.len()+self.finished.len()+self.reads.len()+usize::from(self.active.is_some())}
     pub fn reserved_payload(&self)->usize {self.payload}
     pub fn failed(&self)->bool {self.failed}
+    pub fn read_stats(&self)->ReadStats{self.read_stats}
     /// No I/O. Failure returns the original request and allocates no ID.
     pub fn submit(&mut self,request:Request)->Result<RequestId,(Error,Request)> {
         let charge=match request.charge(){Ok(n)=>n,Err(e)=>return Err((e,request))};
@@ -129,6 +135,8 @@ impl<D:BlockDevice> Owner<D> {
     /// new completion is available, not that all outstanding work is finished.
     /// The runtime calls this outside any mailbox/global filesystem lock.
     pub fn poll(&mut self)->bool {
+        if !self.failed&&self.active.is_none()&&(!self.reads.is_empty()||matches!(self.queued.front().map(|q|&q.request),Some(Request::Read{..}))){return self.poll_reads()}
+
         if let Some((id,charge))=self.active.take(){
             match self.session.poll(){
                 Ok(None)=>{self.active=Some((id,charge));false},
@@ -223,6 +231,38 @@ impl<D:BlockDevice> Owner<D> {
                 Err(error)=>{self.complete(id,charge,Err(error));true},
             }
         }else{false}
+    }
+    fn poll_reads(&mut self)->bool{
+        // Only the consecutive read prefix may overlap. Every other request is
+        // an ordering barrier, including close, permissions and namespace work.
+        while self.reads.len()<crate::MAX_PARALLEL_READS {
+            let Some(Queued{id,charge,request:Request::Read{file,offset,length}})=self.queued.front()else{break};
+            let (id,charge,file,offset,length)=(*id,*charge,*file,*offset,*length);
+            if self.reads.try_reserve(1).is_err(){
+                self.queued.pop_front();self.finished.push_back(Finished{id,charge,result:Err(Error::Io(aluminos_block::Error::Resources))});return true
+            }
+            match self.session.begin_read_lane(id.sequence,file,offset,length){
+                Ok(())=>{self.queued.pop_front();self.reads.push((id,charge));self.read_stats.started=self.read_stats.started.saturating_add(1);self.read_stats.peak_active=self.read_stats.peak_active.max(self.reads.len());},
+                Err(Error::Io(aluminos_block::Error::Busy))=>break,
+                Err(e)=>{self.queued.pop_front();self.finished.push_back(Finished{id,charge,result:Err(e)});return true},
+            }
+        }
+        if self.reads.is_empty(){return false}
+        match self.session.poll_read_lanes(){
+            Ok(None)=>false,
+            Ok(Some((token,bytes)))=>{
+                let index=self.reads.iter().position(|(id,_)|id.sequence==token).expect("owned read lane");
+                let (id,charge)=self.reads.remove(index);
+                self.finished.push_back(Finished{id,charge,result:Ok(SessionEvent::Read(bytes))});true
+            },
+            Err(e)=>{
+                // The session retains all unresolved transport ownership.
+                // Publish failures but never reuse or extract that device.
+                self.failed=true;
+                for (id,charge) in self.reads.drain(..){self.finished.push_back(Finished{id,charge,result:Err(e)});}
+                true
+            },
+        }
     }
     fn complete(&mut self,id:RequestId,charge:usize,result:Result<SessionEvent,Error>){
         if let Some(path)=self.directory_path.take(){if path.release(&mut self.session).is_err(){self.failed=true;}}

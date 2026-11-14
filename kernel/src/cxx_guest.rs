@@ -515,7 +515,7 @@ pub unsafe fn run(
         // CPU time nor a filesystem-only latency measurement.
         let component_ns=component_end.checked_sub(component_start).unwrap_or_else(||fatal());
         let retirement_ns=retirement_end.checked_sub(component_end).unwrap_or_else(||fatal());
-        with_console(|c|{writeln!(c,"AluminOS: EXT4 workload component_ns={component_ns} retirement_ns={retirement_ns} device_reads={} device_read_bytes={} device_writes={} device_write_bytes={} read_hits={} cache_hit_bytes={} flushes={} peak_clean_bytes={} peak_dirty_bytes={} peak_device_writes={}",stats.device_reads,stats.device_read_bytes,stats.device_writes,stats.device_write_bytes,stats.read_hits,stats.cache_hit_bytes,stats.flushes,stats.peak_clean_bytes,stats.peak_dirty_bytes,stats.peak_device_writes).ok();});
+        with_console(|c|{writeln!(c,"AluminOS: EXT4 workload component_ns={component_ns} retirement_ns={retirement_ns} device_reads={} device_read_bytes={} device_writes={} device_write_bytes={} read_hits={} cache_hit_bytes={} flushes={} peak_clean_bytes={} peak_dirty_bytes={} peak_device_writes={} peak_device_reads={} cache_shared_bytes={} cache_assembly_bytes={} cache_adopted_bytes={}",stats.device_reads,stats.device_read_bytes,stats.device_writes,stats.device_write_bytes,stats.read_hits,stats.cache_hit_bytes,stats.flushes,stats.peak_clean_bytes,stats.peak_dirty_bytes,stats.peak_device_writes,stats.peak_device_reads,stats.cache_shared_bytes,stats.cache_assembly_bytes,stats.cache_adopted_bytes).ok();});
         // Foreign stderr may end mid-line; supervisor evidence has its own frame.
         with_console(|c|{writeln!(c,"\nAluminOS: EXT4 C program owner=stopped mount=clean").ok();});
     }

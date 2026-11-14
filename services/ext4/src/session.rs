@@ -2,6 +2,8 @@
 //! Single device owner and bounded open-inode table. No lock or I/O wait.
 //! Canonical path lookup and explicitly enabled synchronous durable mutations.
 extern crate alloc;
+#[path="parallel_read.rs"]
+mod parallel_read;
 use super::{ReadHandle,Reading};
 use super::namespace::Kind;
 use crate::{OpenKind,Error,Inode,ReadInode,ReservedRanges,InspectDirectory,InspectFile};
@@ -14,6 +16,13 @@ pub struct FileId {session:u64,id:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum FileKind {Regular,Directory}
 struct Parked {inode:Inode,depth:u32,cache:Vec<(u64,aluminos_block::ReadBuffer)>}
+impl Parked {
+    fn read_snapshot(&mut self)->Result<Self,Error>{
+        let mut cache=Vec::new();cache.try_reserve_exact(self.cache.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        for (block,bytes) in &mut self.cache{cache.push((*block,bytes.share().map_err(Error::Io)?));}
+        Ok(Self{inode:self.inode.clone(),depth:self.depth,cache})
+    }
+}
 struct Entry {id:u64,file:Option<Parked>}
 struct RefreshSet {numbers:[u32;4],next:usize,event:SessionEvent}
 impl RefreshSet {
@@ -22,6 +31,7 @@ impl RefreshSet {
 enum State<D:BlockDevice> {
     Sync(D,ReservedRanges,FileId,bool),
     Reclaiming(crate::ReclaimOrphan<D>,FileId),DirtyFinishing(crate::FinishCheckpoint<D>,RefreshSet),
+    Parallel(parallel_read::Batch<D>),
     Idle(D,ReservedRanges),Opening(ReadInode<D>,ReservedRanges),
     Creating(crate::Create<D>,u32,FileId),
     LinkLookup(InspectDirectory<D>),LinkRead(super::readlink::ReadLink<D>),
@@ -202,6 +212,41 @@ fn resume<D:BlockDevice>(device:D,ranges:ReservedRanges,file:Parked)->ReadHandle
 }
 impl<D:BlockDevice> ReadSession<D> {
     pub(crate) fn idle(&self)->bool{matches!(self.state,State::Idle(..))}
+    pub(crate) fn begin_read_lane(&mut self,token:u64,id:FileId,offset:u64,length:usize)->Result<(),Error>{
+        if !matches!(self.state,State::Idle(..)|State::Parallel(..)){return Err(Error::State)}
+        let index=self.index(id)?;
+        let file=self.files[index].file.as_ref().ok_or(Error::State)?;
+        if file.inode.mode&0xf000!=0x8000||length>crate::MAX_READ_BYTES{return Err(Error::Unsupported)}
+        // Validate the offset before transferring any ownership.
+        if offset<file.inode.size&&length!=0&&offset/4096>u64::from(u32::MAX){return Err(Error::Unsupported)}
+        if matches!(self.state,State::Idle(..)){
+            let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
+            self.state=State::Parallel(parallel_read::Batch::new(device,ranges));
+        }
+        let result=(||{
+            let State::Parallel(batch)=&mut self.state else{unreachable!()};
+            let ranges=batch.prepare()?;
+            let file=self.files[index].file.as_mut().ok_or(Error::State)?.read_snapshot()?;
+            batch.insert(token,index,file,ranges,offset,length)
+        })();
+        self.finish_read_batch();result
+    }
+    fn finish_read_batch(&mut self){
+        if matches!(&self.state,State::Parallel(batch) if batch.empty()){
+            let State::Parallel(batch)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
+            self.state=State::Idle(batch.device,batch.ranges);
+        }
+    }
+    pub(crate) fn poll_read_lanes(&mut self)->Result<Option<(u64,aluminos_block::ReadBuffer)>,Error>{
+        let State::Parallel(batch)=&mut self.state else{return Err(Error::State)};
+        let result=batch.poll()?;
+        let result=result.map(|(token,index,file,bytes)|{
+            self.files[index].file=Some(file);
+            (token,bytes)
+        });
+        self.finish_read_batch();Ok(result)
+    }
+
     /// Upgrade only an idle session whose transport can honor durability.
     /// Rejection returns the intact read session, including all open handles.
     pub fn into_writable(self)->Result<WriteSession<D>,Self> {
@@ -600,6 +645,7 @@ impl<D:BlockDevice> ReadSession<D> {
                 },
             },
             State::Idle(device,ranges)=>{self.state=State::Idle(device,ranges);Err(Error::State)},
+            State::Parallel(batch)=>{self.state=State::Parallel(batch);Err(Error::State)},
             State::Failed=>Err(Error::State),
         }
     }

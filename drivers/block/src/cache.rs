@@ -8,17 +8,19 @@ pub const MAX_CLEAN_BYTES:usize=64*1024*1024;
 pub const DEFAULT_CLEAN_BYTES:usize=32*1024*1024;
 const MAX_CLEAN_RANGES:usize=16384;
 pub const MAX_DIRTY_RANGES:usize=64;
+pub const MAX_READ_REQUESTS:usize=32;
 #[derive(Default,Clone,Copy,Debug,PartialEq,Eq)]
 /// Device counters count accepted submissions, not durable completions. Only
 /// `flushes` counts completed barriers; bytes include filesystem metadata.
-pub struct Stats {pub cache_shared_bytes:u64,pub cache_assembly_bytes:u64,pub cache_adopted_bytes:u64,pub device_reads:u64,pub device_read_bytes:u64,pub device_write_bytes:u64,pub cache_hit_bytes:u64,pub peak_clean_bytes:usize,pub read_hits:u64,pub coalesced:u64,pub device_writes:u64,pub flushes:u64,pub peak_dirty_bytes:usize,pub peak_device_writes:usize}
+pub struct Stats {pub peak_device_reads:usize,pub cache_shared_bytes:u64,pub cache_assembly_bytes:u64,pub cache_adopted_bytes:u64,pub device_reads:u64,pub device_read_bytes:u64,pub device_write_bytes:u64,pub cache_hit_bytes:u64,pub peak_clean_bytes:usize,pub read_hits:u64,pub coalesced:u64,pub device_writes:u64,pub flushes:u64,pub peak_dirty_bytes:usize,pub peak_device_writes:usize}
 struct Write {sector:u64,bytes:Vec<u8>}
-enum Request {Write(Write),Read{sector:u64,sectors:u32},Flush,Ready(Completion)}
+enum Request {Write(Write),Read{sector:u64,sectors:u32},Flush}
+struct Read {sector:u64,sectors:u32,submitted:bool,ready:Option<ReadBuffer>}
 #[derive(Clone,Copy)]
 enum Flight {Read{sector:u64,sectors:u32},Flush}
 pub struct Cache<D:BlockDevice> {
     device:D,dirty:VecDeque<Write>,bytes:usize,limit:usize,
-    active:Option<Request>,flight:Option<Flight>,writes_in_flight:usize,read:Clean,failure:Option<Error>,stats:Stats,
+    reads:VecDeque<Read>,active:Option<Request>,flight:Option<Flight>,writes_in_flight:usize,read:Clean,failure:Option<Error>,stats:Stats,
 }
 fn copy(bytes:&[u8])->Result<Vec<u8>,Error>{
     let mut output=Vec::new();output.try_reserve_exact(bytes.len()).map_err(|_|Error::Resources)?;
@@ -100,14 +102,14 @@ impl<D:BlockDevice> Cache<D> {
         if transfer==0 || limit<transfer || limit>MAX_DIRTY_BYTES || clean_limit==0 || clean_limit>MAX_CLEAN_BYTES || !device.supports_flush() || device.queue_depth()==0{return Err(device)}
         let mut dirty=VecDeque::new();if dirty.try_reserve_exact(MAX_DIRTY_RANGES).is_err(){return Err(device)}
         let read=match Clean::new(clean_limit){Ok(read)=>read,Err(_)=>return Err(device)};
-        Ok(Self{device,dirty,bytes:0,limit,active:None,flight:None,writes_in_flight:0,read,failure:None,stats:Stats::default()})
+        Ok(Self{device,dirty,bytes:0,limit,reads:VecDeque::new(),active:None,flight:None,writes_in_flight:0,read,failure:None,stats:Stats::default()})
     }
 
     pub fn stats(&self)->Stats{Stats{cache_shared_bytes:self.read.shared,cache_assembly_bytes:self.read.assembled,cache_adopted_bytes:self.read.adopted,..self.stats}}
     pub fn dirty_bytes(&self)->usize{self.bytes}
     pub fn clean_bytes(&self)->usize{self.read.bytes}
     pub fn into_inner(self)->Result<D,Self>{
-        if self.active.is_some()||self.flight.is_some()||!self.dirty.is_empty()||self.failure.is_some(){Err(self)}else{Ok(self.device)}
+        if !self.reads.is_empty()||self.active.is_some()||self.flight.is_some()||!self.dirty.is_empty()||self.failure.is_some(){Err(self)}else{Ok(self.device)}
     }
     fn admit(&self,sector:u64,sectors:u32)->Result<(),Error>{
         if let Some(e)=self.failure{return Err(e)}
@@ -132,6 +134,35 @@ impl<D:BlockDevice> Cache<D> {
             self.stats.peak_device_writes=self.stats.peak_device_writes.max(self.writes_in_flight);
         }
         Ok(())
+    }
+    fn advance_reads(&mut self)->Result<Option<Completion>,Error>{
+        // Publish bounded independent reads before observing completion. One
+        // transport poll per owner turn; a cached reply need not wait for I/O.
+        for r in &mut self.reads {
+            if r.submitted||r.ready.is_some(){continue}
+            match self.device.try_read(r.sector,r.sectors){
+                Ok(())=>r.submitted=true,
+                Err(Error::Busy)=>break,
+                Err(e)=>return Err(e),
+            }
+            self.stats.device_reads=self.stats.device_reads.saturating_add(1);
+            self.stats.device_read_bytes=self.stats.device_read_bytes.saturating_add(u64::from(r.sectors)*SECTOR_BYTES as u64);
+        }
+        let in_flight=self.reads.iter().filter(|r|r.submitted&&r.ready.is_none()).count();
+        self.stats.peak_device_reads=self.stats.peak_device_reads.max(in_flight);
+        if in_flight!=0 {
+            if let Some(done)=self.device.poll()? {
+                let Completion::Read{sector,mut data}=done else{return Err(Error::Device)};
+                let r=self.reads.iter_mut().find(|r|r.submitted&&r.ready.is_none()&&r.sector==sector).ok_or(Error::Device)?;
+                if data.len()!=r.sectors as usize*SECTOR_BYTES{return Err(Error::Device)}
+                self.read.insert(sector,&mut data);
+                self.stats.peak_clean_bytes=self.stats.peak_clean_bytes.max(self.read.bytes);
+                r.ready=Some(data);
+            }
+        }
+        let Some(index)=self.reads.iter().position(|r|r.ready.is_some())else{return Ok(None)};
+        let r=self.reads.remove(index).ok_or(Error::Device)?;
+        Ok(Some(Completion::Read{sector:r.sector,data:r.ready.ok_or(Error::Device)?}))
     }
     fn advance(&mut self)->Result<Option<Completion>,Error>{
         if self.writes_in_flight>0 {
@@ -159,7 +190,6 @@ impl<D:BlockDevice> Cache<D> {
         }
         let Some(request)=self.active.take() else{return Ok(None)};
         match request {
-            Request::Ready(done)=>Ok(Some(done)),
             Request::Write(w)=>{
                 let sector=w.sector;let sectors=(w.bytes.len()/SECTOR_BYTES) as u32;
                 // Only coalesce with the newest pending write. An intervening
@@ -191,18 +221,30 @@ impl<D:BlockDevice> Cache<D> {
 impl<D:BlockDevice> BlockDevice for Cache<D> {
     fn geometry(&self)->Geometry{self.device.geometry()}
     fn queue_depth(&self)->usize{1}
+    fn read_queue_depth(&self)->usize{self.device.read_queue_depth().clamp(1,MAX_READ_REQUESTS)}
     fn max_transfer_sectors(&self)->u32{self.device.max_transfer_sectors()}
     fn supports_flush(&self)->bool{self.device.supports_flush()}
     fn try_read(&mut self,sector:u64,sectors:u32)->Result<(),Error>{
         self.admit(sector,sectors)?;
-        if let Some(data)=self.read.get(sector,sectors)? {
-            self.active=Some(Request::Ready(Completion::Read{sector,data}));self.stats.read_hits=self.stats.read_hits.saturating_add(1);self.stats.cache_hit_bytes=self.stats.cache_hit_bytes.saturating_add(u64::from(sectors)*SECTOR_BYTES as u64);return Ok(())
+        if self.reads.len()>=self.read_queue_depth(){return Err(Error::Busy)}
+        let end=sector+u64::from(sectors);
+        if self.reads.iter().any(|r|r.sector<end&&sector<r.sector+u64::from(r.sectors)){return Err(Error::Busy)}
+        let dirty_overlap=self.dirty.iter().any(|w|w.sector<end&&sector<w.sector+(w.bytes.len()/SECTOR_BYTES) as u64);
+        if dirty_overlap {
+            // Writeback remains exclusive. A dependent read cannot begin until
+            // earlier accepted reads retire, nor can writes overtake readers.
+            if !self.reads.is_empty(){return Err(Error::Busy)}
+            self.active=Some(Request::Read{sector,sectors});return Ok(())
         }
-        self.active=Some(Request::Read{sector,sectors});Ok(())
+        self.reads.try_reserve(1).map_err(|_|Error::Resources)?;
+        let ready=self.read.get(sector,sectors)?;
+        if ready.is_some(){self.stats.read_hits=self.stats.read_hits.saturating_add(1);self.stats.cache_hit_bytes=self.stats.cache_hit_bytes.saturating_add(u64::from(sectors)*SECTOR_BYTES as u64);}
+        self.reads.push_back(Read{sector,sectors,submitted:false,ready});Ok(())
     }
     fn try_write(&mut self,sector:u64,data:&[u8])->Result<(),Error>{
         let sectors=u32::try_from(data.len()/SECTOR_BYTES).map_err(|_|Error::Bounds)?;
         self.admit(sector,sectors)?;
+        if !self.reads.is_empty(){return Err(Error::Busy)}
         if self.geometry().read_only{return Err(Error::ReadOnly)}
         if data.len()%SECTOR_BYTES!=0{return Err(Error::Bounds)}
         let bytes=copy(data)?;
@@ -211,11 +253,14 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
     }
     fn try_flush(&mut self)->Result<(),Error>{
         if let Some(e)=self.failure{return Err(e)}
-        if self.active.is_some(){return Err(Error::Busy)}
+        if self.active.is_some()||!self.reads.is_empty(){return Err(Error::Busy)}
         self.active=Some(Request::Flush);Ok(())
     }
     fn poll(&mut self)->Result<Option<Completion>,Error>{
         if let Some(e)=self.failure{return Err(e)}
+        if !self.reads.is_empty(){
+            let result=self.advance_reads();if let Err(e)=result{self.failure=Some(e)}return result
+        }
         let had_flight=self.flight.is_some();
         let mut result=self.advance();
         // A newly submitted read may already be complete. Observe it once in

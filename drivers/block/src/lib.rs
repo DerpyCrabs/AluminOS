@@ -43,6 +43,10 @@ pub enum Completion {
 pub trait BlockDevice {
     fn geometry(&self) -> Geometry;
     fn queue_depth(&self) -> usize;
+    /// Read-only admission capacity. Some caches can overlap independent reads
+    /// while preserving a single ordered write/flush admission path. Callers
+    /// must retire all reads before issuing writes or barriers.
+    fn read_queue_depth(&self) -> usize { self.queue_depth() }
     fn max_transfer_sectors(&self) -> u32;
     /// Nonempty range, validated without overflow before device publication.
     fn try_read(&mut self, sector: u64, sectors: u32) -> Result<(), Error>;

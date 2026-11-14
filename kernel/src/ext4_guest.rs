@@ -306,6 +306,9 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     let session=mount_namespace(device)?;
     let owner=aluminos_ext4::owner::Owner::new(session).map_err(|_|"owner start")?;
     let owner=crate::ext4_runtime::qualify(owner,host,frames,out)?;
+    let session=crate::ext4_parallel_guest::qualify(owner.into_session().map_err(|_|"parallel admission")?)?;
+    let owner=aluminos_ext4::owner::Owner::new(session).map_err(|_|"parallel returned owner")?;
+    writeln!(out,"AluminOS: EXT4 parallel reads=4 payloads=verified close-barrier=verified").map_err(|_|"console")?;
     use aluminos_ext4::owner::Request;
     let mut mailbox=aluminos_ext4::mailbox::Mailbox::new().map_err(|_|"mailbox start")?;
     let mut worker=aluminos_ext4::mailbox::Worker::new(owner).map_err(|_|"worker start")?;

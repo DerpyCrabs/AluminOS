@@ -1,7 +1,7 @@
 use aluminos_block::{cache::Cache,BlockDevice,Completion,Error,Geometry};
 use std::{cell::RefCell,rc::Rc,collections::VecDeque};
 #[derive(Default)]
-struct State {polls:usize,delay:usize,stable:Vec<u8>,volatile:Vec<u8>,writes:usize,reads:usize,flushes:usize,fail:Option<Error>,wrong:bool,readonly:bool,noflush:bool,depth:usize,reverse:bool,fail_submit:usize,max_transfer:u32,read_capacity:usize}
+struct State {polls:usize,delay:usize,stable:Vec<u8>,volatile:Vec<u8>,writes:usize,reads:usize,flushes:usize,fail:Option<Error>,wrong:bool,readonly:bool,noflush:bool,depth:usize,reverse:bool,fail_submit:usize,max_transfer:u32,read_capacity:usize,fail_read_submit:usize}
 struct Device {state:Rc<RefCell<State>>,pending:VecDeque<Completion>}
 impl BlockDevice for Device {
     fn geometry(&self)->Geometry{Geometry{sectors:(self.state.borrow().volatile.len()/512) as u64,read_only:self.state.borrow().readonly}}
@@ -9,7 +9,9 @@ impl BlockDevice for Device {
     fn max_transfer_sectors(&self)->u32{self.state.borrow().max_transfer.max(4)}
     fn supports_flush(&self)->bool{!self.state.borrow().noflush}
     fn try_read(&mut self,s:u64,n:u32)->Result<(),Error>{
-        let mut state=self.state.borrow_mut();state.reads+=1;
+        let mut state=self.state.borrow_mut();
+        if state.fail_read_submit==state.reads+1{return Err(Error::Device)}
+        assert!(self.pending.len()<state.depth.max(1));state.reads+=1;
         let mut data=Vec::with_capacity(state.read_capacity.max(n as usize*512));
         data.extend_from_slice(&state.volatile[s as usize*512..(s+n as u64) as usize*512]);
         self.pending.push_back(Completion::Read{sector:s,data:data.into()});Ok(())
@@ -287,4 +289,46 @@ fn cache_charges_capacity_and_rejects_oversized_backing_without_losing_read(){
     assert_eq!(c.clean_bytes(),2048);
     retained_read(&mut c,4,1);assert_eq!(s.borrow().reads,3);
     assert_eq!(retained_read(&mut c,0,1).as_ptr(),bytes.as_ptr());
+}
+
+#[test]
+fn independent_reads_fill_the_queue_and_retire_out_of_order(){
+    let (mut c,s)=setup();s.borrow_mut().depth=4;s.borrow_mut().reverse=true;s.borrow_mut().delay=1;
+    assert_eq!(c.queue_depth(),1);assert_eq!(c.read_queue_depth(),4);
+    for sector in 0..4 {s.borrow_mut().volatile[sector*512..(sector+1)*512].fill(sector as u8);c.try_read(sector as u64,1).unwrap();}
+    assert_eq!(c.try_read(8,1),Err(Error::Busy));assert_eq!(c.try_write(8,&[1;512]),Err(Error::Busy));assert_eq!(c.try_flush(),Err(Error::Busy));
+    assert_eq!(c.poll(),Ok(None));assert_eq!(s.borrow().reads,4);assert_eq!(c.stats().peak_device_reads,4);
+    for sector in (0..4).rev(){let Completion::Read{sector:found,data}=complete(&mut c).unwrap()else{panic!()};assert_eq!(found,sector);assert_eq!(data,vec![sector as u8;512]);}
+    assert_eq!(s.borrow().polls,5);
+    c.try_flush().unwrap();assert_eq!(complete(&mut c),Ok(Completion::Flush));assert!(c.into_inner().is_ok());
+}
+#[test]
+fn pending_miss_does_not_block_an_independent_cached_hit(){
+    let (mut c,s)=setup();s.borrow_mut().depth=4;
+    read(&mut c,8,1);let polls=s.borrow().polls;
+    s.borrow_mut().delay=2;c.try_read(0,1).unwrap();c.try_read(8,1).unwrap();
+    let Completion::Read{sector,data}=c.poll().unwrap().unwrap()else{panic!()};assert_eq!(sector,8);assert_eq!(data,vec![0;512]);
+    assert_eq!(s.borrow().polls,polls+1);assert_eq!(c.try_write(8,&[1;512]),Err(Error::Busy));
+    assert!(matches!(complete(&mut c),Ok(Completion::Read{sector:0,..})));
+}
+#[test]
+fn overlap_and_dependent_writeback_wait_for_all_accepted_reads(){
+    let (mut c,s)=setup();s.borrow_mut().depth=4;
+    write(&mut c,8,1,7);c.try_read(0,2).unwrap();
+    assert_eq!(c.try_read(1,2),Err(Error::Busy));assert_eq!(c.try_read(8,1),Err(Error::Busy));
+    c.try_read(4,1).unwrap();
+    complete(&mut c).unwrap();assert_eq!(c.try_read(8,1),Err(Error::Busy));
+    complete(&mut c).unwrap();assert_eq!(s.borrow().writes,0);
+    assert_eq!(read(&mut c,8,1),vec![7;512]);assert_eq!(s.borrow().writes,1);
+}
+#[test]
+fn partial_read_submission_and_bad_completion_quarantine_the_owner(){
+    for submission in [true,false]{
+        let (mut c,s)=setup();s.borrow_mut().depth=4;
+        if submission{s.borrow_mut().fail_read_submit=3}else{s.borrow_mut().wrong=true}
+        for sector in 0..4{c.try_read(sector,1).unwrap();}
+        assert_eq!(c.poll(),Err(Error::Device));let polls=s.borrow().polls;
+        assert_eq!(c.poll(),Err(Error::Device));assert_eq!(s.borrow().polls,polls);
+        assert_eq!(c.try_read(8,1),Err(Error::Device));assert_eq!(c.try_write(8,&[1;512]),Err(Error::Device));assert!(c.into_inner().is_err());
+    }
 }

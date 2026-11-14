@@ -284,8 +284,12 @@ impl<'a> Channel<'a> {
                 if let Ok(ticket) = self.mailbox.lock().submit(Request::Close(file)) { *slot = Some(Lease::Submitted(file, ticket)); }
             }
         }
-        let submission = { let _mask = Mask::new(self.host); self.mailbox.lock().dispatch() };
-        if let Some(submission) = submission {
+        // Admit a bounded prefix before polling so independent readers can
+        // reach the device together instead of paying one scheduler turn each.
+        // FIFO/barrier decisions stay in the owner, outside the mailbox lock.
+        for _ in 0..aluminos_ext4::MAX_PARALLEL_READS {
+            let submission = { let _mask = Mask::new(self.host); self.mailbox.lock().dispatch() };
+            let Some(submission)=submission else{break};
             let _mask = Mask::new(self.host);
             if worker.accept(submission).is_err() { crate::component_runtime::fatal("ext4 worker admission"); }
         }

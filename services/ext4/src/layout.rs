@@ -1,5 +1,5 @@
 extern crate alloc;
-use alloc::vec::Vec;
+use alloc::{vec::Vec,sync::Arc};
 use aluminos_block::{BlockDevice,Completion};
 use core::ffi::{c_int,c_void};
 use crate::{Error,status};
@@ -11,19 +11,25 @@ unsafe extern "C" {
 /// Journal inode extents must be added by mount admission before publishing a
 /// volume. This does not replace inode ownership or bitmap allocation checks.
 #[derive(Debug)]
-pub struct ReservedRanges { pub(crate) journal:u32, pub(crate) inodes:u32, blocks:u64, ranges:Vec<(u64,u64)> }
+pub struct ReservedRanges { pub(crate) journal:u32, pub(crate) inodes:u32, blocks:u64, ranges:Arc<Vec<(u64,u64)>> }
 impl ReservedRanges {
     pub(crate) fn try_copy(&self)->Result<Self,Error>{
-        let mut ranges=Vec::new();ranges.try_reserve_exact(self.ranges.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        ranges.extend_from_slice(&self.ranges);Ok(Self{journal:self.journal,inodes:self.inodes,blocks:self.blocks,ranges})
+        Ok(Self{journal:self.journal,inodes:self.inodes,blocks:self.blocks,ranges:self.ranges.clone()})
     }
     pub(crate) fn include_journal(mut self,extra:&[(u64,u64)])->Result<Self,Error> {
         if extra.is_empty() {return Err(Error::Corrupt);}
-        self.ranges.try_reserve(extra.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        self.ranges.extend_from_slice(extra);self.ranges.sort_unstable();
-        if self.ranges.windows(2).any(|w|w[0].1>w[1].0) {return Err(Error::Corrupt);}
-        Ok(self)
+        // Admission builds a new immutable map. Existing read snapshots must
+        // never observe in-place additions or lose their protected ranges.
+        let mut ranges=match Arc::try_unwrap(self.ranges){
+            Ok(ranges)=>ranges,
+            Err(shared)=>{let mut ranges=Vec::new();ranges.try_reserve_exact(shared.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;ranges.extend_from_slice(&shared);ranges},
+        };
+        ranges.try_reserve(extra.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        ranges.extend_from_slice(extra);ranges.sort_unstable();
+        if ranges.windows(2).any(|w|w[0].1>w[1].0) {return Err(Error::Corrupt);}
+        self.ranges=Arc::try_new(ranges).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;Ok(self)
     }
+
     pub fn permits_data(&self,first:u64,count:u32)->bool {
         if first==0 || count==0 {return false;}
         let Some(end)=first.checked_add(u64::from(count)) else {return false;};
@@ -87,6 +93,20 @@ impl<D:BlockDevice> InspectLayout<D> {
         if self.next<self.groups {self.request_page()?;return Ok(None);}
         self.ranges.sort_unstable();
         if self.ranges.windows(2).any(|w|w[0].1>w[1].0) {return Err(Error::Corrupt);}
-        Ok(Some(ReservedRanges{journal:self.journal,inodes:u32::from_le_bytes(self.superblock[..4].try_into().unwrap()),blocks:self.blocks,ranges:core::mem::take(&mut self.ranges)}))
+        Ok(Some(ReservedRanges{journal:self.journal,inodes:u32::from_le_bytes(self.superblock[..4].try_into().unwrap()),blocks:self.blocks,ranges:Arc::try_new(core::mem::take(&mut self.ranges)).map_err(|_|Error::Io(aluminos_block::Error::Resources))?}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn read_snapshots_share_protection_map_and_admission_cannot_mutate_them(){
+        let original=ReservedRanges{journal:8,inodes:128,blocks:1024,ranges:Arc::new(alloc::vec![(1,10),(100,120)])};
+        let snapshot=original.try_copy().unwrap();assert!(Arc::ptr_eq(&original.ranges,&snapshot.ranges));
+        let extended=original.include_journal(&[(200,220)]).unwrap();
+        assert!(snapshot.permits_data(200,20));assert!(!extended.permits_data(200,20));
+        assert!(!snapshot.permits_data(5,1));assert!(!extended.permits_data(5,1));
+        drop(extended);assert!(!snapshot.permits_data(110,1));
     }
 }

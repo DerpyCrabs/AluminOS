@@ -969,3 +969,7 @@ version = 1
 "kernel/src/nvidia_direct_scanout.rs" = 3
 "kernel/src/nvidia_scanout_pool.rs" = 0
 "tests/architecture/src/nvidia_bar1_tests.rs" = 0
+
+"services/ext4/src/parallel_read.rs" = 0
+
+"kernel/src/ext4_parallel_guest.rs" = 0

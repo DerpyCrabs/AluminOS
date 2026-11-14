@@ -2,7 +2,7 @@ use aluminos_block::{BlockDevice,Completion,Error as Io,Geometry};
 use aluminos_ext4::{InspectJournal,JournalImage,Error};
 use std::{cell::RefCell,rc::Rc,collections::BTreeMap,fs::File,io::{Read,Seek,SeekFrom}};
 #[derive(Default,Clone)]
-struct State {large_transfers:bool,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
+struct State {peak_reads:usize,large_transfers:bool,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
 enum Request {Read(u64,u32),Write(u64,Vec<u8>),Flush}
 // Ready inode stages may consume a completion and poll the next read. The
 // delayed device still forces return before a second pending poll; mutation
@@ -27,7 +27,7 @@ impl BlockDevice for Disk {
     fn queue_depth(&self)->usize {4}
     fn max_transfer_sectors(&self)->u32 {if self.state.borrow().large_transfers{2048}else{128}}
     fn supports_flush(&self)->bool {self.flush}
-    fn try_read(&mut self,sector:u64,count:u32)->Result<(),Io> {self.reads+=1;self.state.borrow_mut().read_counts.push(count);self.queue.push(Request::Read(sector,count));self.delay=true;Ok(())}
+    fn try_read(&mut self,sector:u64,count:u32)->Result<(),Io> {assert!(self.queue.iter().all(|r|match r{Request::Read(s,n)=>*s>=sector+u64::from(count)||sector>=*s+u64::from(*n),_=>false}),"overlapping or mixed transport read");self.reads+=1;self.state.borrow_mut().read_counts.push(count);self.queue.push(Request::Read(sector,count));let count=self.queue.iter().filter(|r|matches!(r,Request::Read(..))).count();assert!(count<=4);let mut state=self.state.borrow_mut();state.peak_reads=state.peak_reads.max(count);drop(state);self.delay=true;Ok(())}
     fn try_write(&mut self,sector:u64,bytes:&[u8])->Result<(),Io> {
         assert!(!self.readonly);assert!(self.queue.len()<4);assert!(matches!(bytes.len(),1024|4096));
         self.state.borrow_mut().writes+=1;self.queue.push(Request::Write(sector,bytes.to_vec()));self.delay=true;Ok(())
@@ -2807,7 +2807,10 @@ fn mailbox_keeps_capacity_until_client_consumes_and_rejects_foreign_tickets(){
     assert_eq!(mailbox.ready(tickets[0]),Ok(false));assert!(mailbox.take(tickets[0]).unwrap().is_none());assert!(matches!(foreign.take(tickets[0]),Err(Error::State)));
     while let Some(request)=mailbox.dispatch(){assert!(worker.accept(request).is_ok());}
     assert_eq!(mailbox.outstanding(),MAX_REQUESTS);assert_eq!(mailbox.reserved_payload(),MAX_REQUESTS*4);assert!(mailbox.submit(Request::Metadata(file)).is_err());
-    let mut count=0;for _ in 0..10000{if let Some(reply)=worker.poll(){assert_eq!(reply.ticket(),tickets[count]);let reply=foreign.publish(reply).err().unwrap();assert!(mailbox.publish(reply).is_ok());count+=1;if count==MAX_REQUESTS{break}}}assert_eq!(count,MAX_REQUESTS);
+    // Independent reads may retire out of order, but every live ticket must
+    // be delivered exactly once and keep its charge until the client takes it.
+    let mut seen=vec![false;MAX_REQUESTS];let mut count=0;
+    for _ in 0..10000{if let Some(reply)=worker.poll(){let index=tickets.iter().position(|&t|t==reply.ticket()).expect("admitted ticket");assert!(!seen[index]);seen[index]=true;let reply=foreign.publish(reply).err().unwrap();assert!(mailbox.publish(reply).is_ok());count+=1;if count==MAX_REQUESTS{break}}}assert_eq!(count,MAX_REQUESTS);assert!(seen.iter().all(|&v|v));
     assert!(mailbox.submit(Request::Metadata(file)).is_err());
     for ticket in tickets.into_iter().rev(){assert_eq!(mailbox.ready(ticket),Ok(true));assert!(matches!(mailbox.take(ticket),Ok(Some(Ok(aluminos_ext4::SessionEvent::Read(bytes)))) if bytes==b"RRRR"));assert!(matches!(mailbox.take(ticket),Err(Error::State)));assert_eq!(mailbox.ready(ticket),Err(Error::State));}
     assert_eq!(mailbox.reserved_payload(),0);let mut session=worker.into_owner().ok().unwrap().into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
@@ -4165,4 +4168,69 @@ fn large_read_request_preserves_device_bounds_and_unaligned_eof() {
         assert!(state.read_counts.iter().all(|&sectors|sectors<=if large_transfers{2048}else{128}));
     }
     }
+}
+
+#[test]
+fn owner_parallel_reads_complete_out_of_order_and_mutations_are_barriers(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    for single_handle in [false,true]{
+    let (disk,state,expected)=contiguous_regular_file_size(16384);
+    let (session,first)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
+    let mut session=session.into_writable().ok().unwrap();let mut files=vec![first];
+    for _ in 1..4 {session.open_path("/batch-data").unwrap();let SessionEvent::Opened(file,_)=session_event(&mut session)else{panic!()};files.push(file);}
+    state.borrow_mut().peak_reads=0;
+    let mut owner=Owner::new(session).ok().unwrap();let mut tickets=Vec::new();
+    for (i,&file) in files.iter().enumerate(){let file=if single_handle{first}else{file};tickets.push(owner.submit(Request::Read{file,offset:i as u64*4096,length:4096}).ok().unwrap());}
+    let write=owner.submit(Request::Write{file:first,offset:Some(0),bytes:b"changed".to_vec(),seconds:123456790,nanos:0}).ok().unwrap();
+    let after=owner.submit(Request::Read{file:files[1],offset:0,length:7}).ok().unwrap();
+    let mut order=Vec::new();
+    for _ in 0..10000{
+        owner.poll();while let Some((id,result))=owner.take(){
+            if let Some(index)=tickets.iter().position(|t|*t==id){let SessionEvent::Read(bytes)=result.unwrap()else{panic!()};assert_eq!(bytes,&expected[index*4096..(index+1)*4096]);}
+            else if id==write {assert_eq!(order.len(),4);assert!(matches!(result,Ok(SessionEvent::Written{bytes:7,..})));}
+            else {assert_eq!(id,after);assert_eq!(order.len(),5);assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==b"changed"));}
+            order.push(id);
+        }
+        if order.len()==6{break}
+    }
+    assert_eq!(order.len(),6);assert_ne!(order[0],tickets[0]);assert_eq!(state.borrow().peak_reads,4);assert_eq!(owner.read_stats().peak_active,4);assert_eq!(owner.read_stats().started,5);
+    let mut session=owner.into_session().ok().unwrap();for file in files{session.close(file).unwrap();}assert!(session.release().is_ok());
+}
+}
+
+#[test]
+fn parallel_read_failure_keeps_device_quarantined_and_fails_queued_close(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state,_)=contiguous_regular_file_size(16384);
+    let (session,first)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();let mut session=session.into_writable().ok().unwrap();
+    session.open_path("/batch-data").unwrap();let SessionEvent::Opened(second,_)=session_event(&mut session)else{panic!()};
+    let mut owner=Owner::new(session).ok().unwrap();state.borrow_mut().fail_read=true;
+    for (file,offset) in [(first,0),(second,4096)]{owner.submit(Request::Read{file,offset,length:4096}).ok().unwrap();}
+    owner.submit(Request::Close(first)).ok().unwrap();let mut completed=0;
+    for _ in 0..100 {owner.poll();while let Some((_,result))=owner.take(){assert!(result.is_err());completed+=1;}if completed==3{break}}
+    assert_eq!(completed,3);assert!(owner.failed());assert!(owner.into_session().is_err());
+}
+
+#[test]
+fn read_lane_limit_alias_overlap_and_close_preserve_admission_order(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state,expected)=contiguous_regular_file_size(16384);
+    let (session,first)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();let mut session=session.into_writable().ok().unwrap();let mut files=vec![first];
+    for _ in 1..6 {session.open_path("/batch-data").unwrap();let SessionEvent::Opened(file,_)=session_event(&mut session)else{panic!()};files.push(file);}
+    let mut owner=Owner::new(session).ok().unwrap();state.borrow_mut().peak_reads=0;
+    let mut requests=Vec::new();
+    for &file in &files{requests.push(owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap());}
+    let closed=owner.submit(Request::Close(first)).ok().unwrap();
+    let stale=owner.submit(Request::Read{file:first,offset:0,length:1}).ok().unwrap();
+    let eof=owner.submit(Request::Read{file:files[1],offset:16384,length:4096}).ok().unwrap();
+    let mut finished=Vec::new();
+    for _ in 0..10000{owner.poll();while let Some((id,result))=owner.take(){
+        if requests.contains(&id){assert!(!finished.contains(&id));assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[..4096]));}
+        else if id==closed {assert_eq!(finished.len(),6);assert!(matches!(result,Ok(SessionEvent::Closed(f)) if f==first));}
+        else if id==stale {assert!(matches!(result,Err(Error::State)));}
+        else {assert_eq!(id,eof);assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes.is_empty()));}
+        finished.push(id);
+    }if finished.len()==9{break}}
+    assert_eq!(finished.len(),9);assert_eq!(owner.read_stats().peak_active,4);assert_eq!(state.borrow().peak_reads,1);
+    let mut session=owner.into_session().ok().unwrap();for &file in &files[1..]{session.close(file).unwrap();}assert!(session.release().is_ok());
 }

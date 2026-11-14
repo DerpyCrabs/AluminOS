@@ -1,4 +1,5 @@
 #![no_std]
+#![feature(allocator_ext)]
 //! Native I/O ownership for the Linux ext4 port. Superblock admission is not
 //! mounting: group tables, reserved ranges, inode identity and recovery must be
 //! admitted before a filesystem handle can be published.
@@ -48,6 +49,8 @@ impl<D: BlockDevice> Probe<D> {
     }
 }
 
+/// Bounded cooperative regular-file reads; all mutation requests are barriers.
+pub const MAX_PARALLEL_READS:usize=4;
 pub mod owner;
 mod owner_path;
 mod metadata;

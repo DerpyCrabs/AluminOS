@@ -27,6 +27,8 @@ mod block_guest;
 #[cfg(any(feature="test-ext4-read",feature="test-ext4-replay"))]
 mod ext4_guest;
 #[cfg(feature="test-ext4-namespace")]
+mod ext4_parallel_guest;
+#[cfg(feature="test-ext4-namespace")]
 mod ext4_runtime;
 #[cfg(feature="test-ext4-namespace")]
 mod ext4_smp;
