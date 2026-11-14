@@ -126,6 +126,20 @@ impl<M: QueueMemory, const N: usize> SplitQueue<M, N> {
         let o = self.buffer_offset(id, offset, width)?;
         self.memory.write(o, width, value)
     }
+    fn payload_offset(&self,id:u16,offset:usize,length:usize)->Result<usize,Error>{
+        if self.poisoned||id>=self.layout.size||self.live[usize::from(id)]{return Err(Error::Bounds)}
+        crate::payload_bounds(offset,length,self.layout.stride)?;
+        Ok(self.layout.buffers+usize::from(id)*self.layout.stride+offset)
+    }
+    pub fn read_payload(&mut self,id:u16,offset:usize,output:&mut [u8])->Result<(),Error>{
+        let at=self.payload_offset(id,offset,output.len())?;self.memory.read_payload(at,output)
+    }
+    pub fn write_payload(&mut self,id:u16,offset:usize,input:&[u8])->Result<(),Error>{
+        let at=self.payload_offset(id,offset,input.len())?;self.memory.write_payload(at,input)
+    }
+    pub fn fill_payload(&mut self,id:u16,offset:usize,length:usize,value:u32)->Result<(),Error>{
+        let at=self.payload_offset(id,offset,length)?;self.memory.fill_payload(at,length,value)
+    }
     pub fn submit(&mut self, id: u16, len: u32, writable: bool) -> Result<(), Error> {
         if self.poisoned
             || id >= self.layout.size

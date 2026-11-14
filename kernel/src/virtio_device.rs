@@ -370,7 +370,7 @@ mod native {
         }
     }
     // SAFETY: exclusively owned native published DeviceBuffer retains actual
-    // Pages forever. Only scalar volatile accesses escape, under core protocol
+    // Pages forever. Only bounded volatile accesses occur, under core protocol
     // ownership; U32 used fields are read only after observed used.idx + acquire.
     // No reclaim, raw pointers, byte references or fabricated DMA addresses.
     unsafe impl QueueMemory for Memory {
@@ -401,6 +401,19 @@ mod native {
                 // sequence; whole scalar bounds/alignment checked before writing.
                 unsafe { self.buffer.write_u16(o, v) }.map_err(|_| Error::Backend)
             })
+        }
+        fn read_payload(&mut self,offset:usize,output:&mut [u8])->Result<(),Error>{
+            // SAFETY: SplitQueue admits only completed/non-live payload ranges;
+            // no storage reference escapes, and output is separately owned.
+            unsafe{self.buffer.read_owned_payload(offset,output)}.map_err(|_|Error::Backend)
+        }
+        fn write_payload(&mut self,offset:usize,input:&[u8])->Result<(),Error>{
+            // SAFETY: SplitQueue rejects live ranges before this bounded copy.
+            unsafe{self.buffer.write_owned_payload(offset,input)}.map_err(|_|Error::Backend)
+        }
+        fn fill_payload(&mut self,offset:usize,length:usize,value:u32)->Result<(),Error>{
+            // SAFETY: same exclusive unpublished payload contract.
+            unsafe{self.buffer.fill_owned_payload(offset,length,value)}.map_err(|_|Error::Backend)
         }
         fn publish(&mut self) {
             crate::arch::dma::publish();

@@ -158,7 +158,7 @@ version = 1
 
 "tests/architecture/src/pci_device_tests.rs" = 0
 
-"kernel/src/dma.rs" = 14 # Two admitted addresses; u16/u64 accessors, output PCM copy and reclamation (function + block).
+"kernel/src/dma.rs" = 20 # Admitted addresses, scalar/PCM access, three owned payload copies (function + block), reclamation.
 
 "tests/architecture/src/dma_owner_tests.rs" = 0
 
@@ -243,7 +243,7 @@ version = 1
 "tests/text-guest/src/lib.rs" = 0
 
 # Reviewed in audits/2026-10-26-native-text-source.md.
-"kernel/src/virtio_device.rs" = 5
+"kernel/src/virtio_device.rs" = 8 # Three bounded payload copies retain SplitQueue ownership checks.
 "kernel/src/net_device.rs" = 1 # ADR0118: narrow initialized FixedNet Send
 "tests/net-device/handoff.rs" = 0
 "tests/net-device/packet_adapter.rs" = 1

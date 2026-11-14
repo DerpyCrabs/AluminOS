@@ -373,6 +373,42 @@ mod native {
             }
             crate::arch::dma::publish();Ok(())
         }
+        /// Copy completed payload without exposing a reference into DMA memory.
+        /// # Safety
+        /// The protocol has returned exclusive ownership of the entire range;
+        /// hardware and other CPUs cannot access it until republished. Output
+        /// must not alias this allocation. This is not a ring observation API.
+        pub unsafe fn read_owned_payload(&self,offset:usize,output:&mut [u8])->Result<(),Error>{
+            self.payload_bounds(offset,output.len())?;
+            crate::arch::dma::acquire();
+            for (i,word) in output.chunks_exact_mut(4).enumerate(){
+                // SAFETY: complete aligned range and exclusive protocol ownership above.
+                let value=unsafe{self.base.add(offset+i*4).cast::<u32>().read_volatile()};
+                word.copy_from_slice(&value.to_ne_bytes());
+            }Ok(())
+        }
+        /// # Safety
+        /// Exclusive protocol ownership as for read_owned_payload; input must
+        /// not alias this allocation. Publish the descriptor only after return.
+        pub unsafe fn write_owned_payload(&mut self,offset:usize,input:&[u8])->Result<(),Error>{
+            self.payload_bounds(offset,input.len())?;
+            for (i,word) in input.chunks_exact(4).enumerate(){
+                // SAFETY: checked aligned whole range, exclusive ownership.
+                unsafe{self.base.add(offset+i*4).cast::<u32>().write_volatile(u32::from_ne_bytes(word.try_into().unwrap()));}
+            }crate::arch::dma::publish();Ok(())
+        }
+        /// # Safety
+        /// Exclusive protocol ownership as for write_owned_payload.
+        pub unsafe fn fill_owned_payload(&mut self,offset:usize,length:usize,value:u32)->Result<(),Error>{
+            self.payload_bounds(offset,length)?;
+            for at in (offset..offset+length).step_by(4){
+                // SAFETY: checked aligned whole range, exclusive ownership.
+                unsafe{self.base.add(at).cast::<u32>().write_volatile(value.to_le());}
+            }crate::arch::dma::publish();Ok(())
+        }
+        fn payload_bounds(&self,offset:usize,length:usize)->Result<(),Error>{
+            if offset%4!=0||length%4!=0||offset.checked_add(length).is_none_or(|end|end>self.length){Err(Error::Bounds)}else{Ok(())}
+        }
         /// Orders queue availability before MMIO notification. Call after the
         /// driver's volatile availability store and before its doorbell write.
         pub fn before_doorbell(&self) {

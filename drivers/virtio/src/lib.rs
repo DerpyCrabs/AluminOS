@@ -43,7 +43,8 @@ impl Width {
 /// Retain the authentic DeviceBuffer, backing pages and immutable admitted domain
 /// for this requester. `address` must come from DeviceBuffer::address AFTER
 /// CpuBuffer::publish, never a pointer cast, physical number or fabricated mapping.
-/// No aliases or references into device-visible bytes may escape. Scalar accesses
+/// No aliases or references into device-visible bytes may escape. Payload copies
+/// require exclusive protocol ownership and retain publication/acquisition ordering. Scalar accesses
 /// are volatile, bounded and aligned, converting little endian to/from host values.
 /// Each returned allocation is disjoint. Ordering hooks perform the platform's DMA
 /// publication/acquisition/MMIO barriers, not merely compiler fences. Drop must
@@ -53,6 +54,21 @@ pub unsafe trait QueueMemory {
     fn address(&self) -> u64;
     fn read(&mut self, offset: usize, width: Width) -> Result<u64, Error>;
     fn write(&mut self, offset: usize, width: Width, value: u64) -> Result<(), Error>;
+    /// Copy protocol-owned payload, never ring fields or live descriptors.
+    /// Whole ranges must be validated before access; no DMA reference escapes.
+    /// Word alignment keeps all adapters on the same bounded access contract.
+    fn read_payload(&mut self, offset:usize, output:&mut [u8])->Result<(),Error> {
+        payload_bounds(offset,output.len(),self.len())?;
+        for (i,word) in output.chunks_exact_mut(4).enumerate(){word.copy_from_slice(&(self.read(offset+i*4,Width::U32)? as u32).to_le_bytes());}Ok(())
+    }
+    fn write_payload(&mut self, offset:usize, input:&[u8])->Result<(),Error> {
+        payload_bounds(offset,input.len(),self.len())?;
+        for (i,word) in input.chunks_exact(4).enumerate(){self.write(offset+i*4,Width::U32,u32::from_le_bytes(word.try_into().unwrap()) as u64)?;}Ok(())
+    }
+    fn fill_payload(&mut self,offset:usize,length:usize,value:u32)->Result<(),Error>{
+        payload_bounds(offset,length,self.len())?;
+        for at in (offset..offset+length).step_by(4){self.write(at,Width::U32,value as u64)?;}Ok(())
+    }
     fn publish(&mut self);
     fn acquire(&mut self);
     fn before_doorbell(&mut self);
@@ -96,4 +112,8 @@ pub trait InterruptSetup: Transport {
     type Route;
     fn prepare_interrupts(&mut self, route: &Self::Route) -> Result<u16, Error>;
     fn activate_interrupts(&mut self) -> Result<(), Error>;
+}
+
+pub(crate) fn payload_bounds(offset:usize,length:usize,capacity:usize)->Result<(),Error>{
+    if offset%4!=0||length%4!=0||offset.checked_add(length).is_none_or(|end|end>capacity){Err(Error::Bounds)}else{Ok(())}
 }

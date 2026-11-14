@@ -258,3 +258,39 @@ fn completed_chain_descriptors_can_be_reused_independently() {
     used(&s, l, 3, 0, 0);
     assert_eq!(q.pop_used().unwrap().unwrap().id, 0);
 }
+
+#[test]
+fn payload_copy_is_bounded_and_requires_returned_ownership() {
+    let (mut q,s,l)=queue();
+    q.write_payload(0,0,&[1,2,3,4,5,6,7,8]).unwrap();
+    let mut bytes=[0;8];q.read_payload(0,0,&mut bytes).unwrap();
+    assert_eq!(bytes,[1,2,3,4,5,6,7,8]);
+    q.fill_payload(1,0,8,0x12345678).unwrap();
+    q.read_payload(1,0,&mut bytes).unwrap();
+    assert_eq!(bytes,[0x78,0x56,0x34,0x12,0x78,0x56,0x34,0x12]);
+    for (id,offset,len) in [(4,0,4),(0,1,4),(0,0,3),(0,4,8),(0,usize::MAX-3,8)] {
+        let before=s.borrow().bytes.clone();let calls=s.borrow().log.len();
+        assert_eq!(q.read_payload(id,offset,&mut vec![0;len]),Err(Error::Bounds));
+        assert_eq!(q.write_payload(id,offset,&vec![0;len]),Err(Error::Bounds));
+        assert_eq!(q.fill_payload(id,offset,len,0),Err(Error::Bounds));
+        assert_eq!(s.borrow().bytes,before);assert_eq!(s.borrow().log.len(),calls);
+    }
+    q.submit_request(0,8,1,8).unwrap();
+    for id in [0,1] {
+        assert_eq!(q.read_payload(id,0,&mut bytes),Err(Error::Bounds));
+        assert_eq!(q.write_payload(id,0,&bytes),Err(Error::Bounds));
+        assert_eq!(q.fill_payload(id,0,8,0),Err(Error::Bounds));
+    }
+    used(&s,l,1,0,8);q.pop_used().unwrap().unwrap();
+    q.read_payload(1,0,&mut bytes).unwrap();
+    assert_eq!(bytes,[0x78,0x56,0x34,0x12,0x78,0x56,0x34,0x12]);
+}
+
+#[test]
+fn payload_backend_errors_propagate() {
+    let (mut q,s,_)=queue();s.borrow_mut().fail_read=true;
+    assert_eq!(q.read_payload(0,0,&mut [0;8]),Err(Error::Backend));
+    s.borrow_mut().fail_write=true;
+    assert_eq!(q.write_payload(0,0,&[0;8]),Err(Error::Backend));
+    assert_eq!(q.fill_payload(0,0,8,0),Err(Error::Backend));
+}

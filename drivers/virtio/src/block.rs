@@ -132,24 +132,14 @@ impl<T: Transport> Driver<T> {
                 self.queue.write_buffer(tail, 0, Width::U32, u32::MAX as u64)?;
                 (16, 1)
             } else if let Some(data) = data {
-                for (index, chunk) in data.chunks_exact(4).enumerate() {
-                    self.queue.write_buffer(
-                        head,
-                        16 + index * 4,
-                        Width::U32,
-                        u32::from_le_bytes(chunk.try_into().unwrap()) as u64,
-                    )?;
-                }
+                self.queue.write_payload(head,16,data)?;
                 self.queue.write_buffer(tail, 0, Width::U32, u32::MAX as u64)?;
                 ((16 + bytes) as u32, 1)
             } else {
                 // Only the low byte of the last word is device-visible status.
                 // Padding stays driver-owned; aligned scalar access adds no raw
                 // byte DMA escape to the shared adapter.
-                for offset in (0..bytes + 4).step_by(4) {
-                    self.queue
-                        .write_buffer(tail, offset, Width::U32, u32::MAX as u64)?;
-                }
+                self.queue.fill_payload(tail,0,bytes+4,u32::MAX)?;
                 (16, (bytes + 1) as u32)
             };
             self.queue.submit_request(head, request_len, tail, response_len)?;
@@ -236,11 +226,7 @@ impl<T: Transport> BlockDevice for Driver<T> {
                 }
             } else {
                 let data = &mut pending.readback;
-                for (index, chunk) in data.chunks_exact_mut(4).enumerate() {
-                    chunk.copy_from_slice(
-                        &(self.queue.read_buffer(tail, index * 4, Width::U32)? as u32).to_le_bytes(),
-                    );
-                }
+                self.queue.read_payload(tail,0,data)?;
                 Completion::Read {
                     sector: pending.sector,
                     data: core::mem::take(data),
