@@ -13,12 +13,25 @@ Atomic<bool> owned, running;
 Atomic<unsigned> submissions, closes, begins, stops, callbacks;
 Atomic<i64> expected_at;
 Atomic<u64> last_data_end, stopped_at;
-pthread_t owner;
+pthread_t owner, service;
+size_t creation_placement = 19;
+unsigned placements, restorations;
+int32_t home() { return 3; }
+int creation_home(size_t value, size_t* previous)
+{
+    VERIFY(pthread_equal(pthread_self(), service));
+    *previous = creation_placement;
+    creation_placement = value;
+    if (value == 3) ++placements;
+    else { VERIFY(value == 19); ++restorations; }
+    return 0;
+}
 u64 anchor, next_frame;
 constexpr u32 period = 48, capacity = 192;
 void assert_owner() { VERIFY(owned.load() && pthread_equal(pthread_self(), owner)); }
 u64 open_device()
 {
+    VERIFY(!pthread_equal(pthread_self(), service));
     if (owned.exchange(true)) return 0;
     owner = pthread_self();
     return 7;
@@ -80,8 +93,11 @@ bool control(NonnullRefPtr<Core::ThreadedPromise<void>> promise)
 }
 u32 current_native_audio_probe()
 {
-    static AluminOS::NativeAudioBackend const api { open_device, begin, clock, submit, end, close };
+    static AluminOS::NativeAudioBackend const api { home, creation_home, open_device, begin, clock, submit, end, close };
+    service = pthread_self();
     AluminOS::install_native_audio_backend(&api);
+    VERIFY(!AluminOS::native_audio_devices().outputs.is_empty());
+    VERIFY(!owned.load() && closes.load() == 0 && placements == 0);
     for (unsigned lifetime = 0; lifetime < 2; ++lifetime) {
         RefPtr<Audio::PlaybackStream> stream;
         bool failed = false;
@@ -112,6 +128,7 @@ u32 current_native_audio_probe()
         stream = nullptr; created = nullptr;
         if (owned.load() || running.load()) return 277;
     }
+    VERIFY(creation_placement == 19 && placements == 4 && restorations == placements);
     AluminOS::install_native_audio_backend(nullptr);
     if (closes.load() != 8 || begins.load() != stops.load() || !submissions.load()) return 278;
     fprintf(stderr, "current-audio: native-worker=verified timestamp=link-clock pcm=clamped drain=retired discard=stopped busy=rejected close=joined lifetimes=2\n");

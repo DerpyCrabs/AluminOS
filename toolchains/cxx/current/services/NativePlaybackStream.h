@@ -6,6 +6,9 @@ namespace AluminOS {
 // Installed before starting browser components; immutable until all have joined.
 // Separate from the kernel exports so CPU integration fixtures can supply a device.
 struct NativeAudioBackend {
+    // Metadata only: discovery never acquires hardware authority.
+    int32_t (*home)();
+    int (*creation_home)(size_t, size_t*);
     uint64_t (*open)();
     uint32_t (*begin)(uint64_t);
     AluminOSAudioClock (*clock)(uint64_t);

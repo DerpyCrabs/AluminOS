@@ -414,6 +414,7 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
     attempted = true;
 #ifdef ALUMINOS_CURRENT_DESKTOP
     static AluminOS::NativeAudioBackend const audio_backend {
+        aluminos_hda_v1_home, aluminos_thread_v1_creation_home,
         aluminos_hda_v1_open, aluminos_hda_v1_begin, aluminos_hda_v1_clock,
         aluminos_hda_v1_submit, aluminos_hda_v1_end, aluminos_hda_v1_close
     };

@@ -3,6 +3,7 @@
 #include <AK/ConditionVariable.h>
 #include <AK/Math.h>
 #include <AK/Mutex.h>
+#include <AK/ScopeGuard.h>
 #include <AK/Vector.h>
 #include <AudioServer/PlatformAudio.h>
 #include <LibCore/EventLoop.h>
@@ -15,10 +16,7 @@ Audio::AudioDeviceEnumeration native_audio_devices()
 {
     Audio::AudioDeviceEnumeration devices;
     if (!backend) return devices;
-    auto token = backend->open();
-    if (!token) return devices;
-    auto clock = backend->clock(token);
-    if (backend->close(token) || clock.status != 1) return devices;
+    if (backend->home() < 0) return devices;
     devices.outputs.append({ "native-display-audio", "Display audio", "native-display-audio", 48000, 2, true });
     return devices;
 }
@@ -41,9 +39,18 @@ public:
     }
     bool start(Audio::OutputState initial)
     {
-        m_playing = initial == Audio::OutputState::Playing;
-        m_thread = Threading::Thread::construct("HDMI Audio"sv, [this] { return run(); });
-        m_thread->start();
+        auto home = m_api.home();
+        size_t previous;
+        if (home < 0 || m_api.creation_home(static_cast<size_t>(home), &previous)) return false;
+        {
+            ScopeGuard restore_creation = [&] {
+                size_t ignored;
+                VERIFY(m_api.creation_home(previous, &ignored) == 0);
+            };
+            m_playing = initial == Audio::OutputState::Playing;
+            m_thread = Threading::Thread::construct("HDMI Audio"sv, [this] { return run(); });
+            m_thread->start();
+        }
         MutexLocker lock(m_mutex);
         while (!m_ready) m_wake.wait();
         return !m_failed;
