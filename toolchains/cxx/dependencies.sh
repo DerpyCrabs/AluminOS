@@ -3,12 +3,12 @@
 set -euo pipefail
 stage=${1:?stage} arch=${2:-host}
 case "$stage" in
-    ffmpeg|image-deps|webp|sdl|gperf-host|font-deps|gn-host|skia-core|skia-fonts|web-deps|cxx-localization|simple-deps|openssl|icu|icu-host|host-deps) ;;
+    libpsl|ffmpeg|image-deps|webp|sdl|gperf-host|font-deps|gn-host|skia-core|skia-fonts|web-deps|cxx-localization|simple-deps|openssl|icu|icu-host|host-deps) ;;
     *) echo "Unknown dependency stage: $stage; browser builds use toolchains/cxx/current" >&2; exit 2;;
 esac
-[[ $(hostname -s) == spark-a862 ]] || { echo 'Use Spark 2 only' >&2; exit 2; }
+[[ $(hostname -s) == lunarempire ]] || { echo 'Build on Mind only' >&2; exit 2; }
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-work=${CXX_WORK:-$HOME/Projects/AluminOS-cxx-entry}
+work=${CXX_WORK:-$(realpath "$here/../../target/current-sdk")}
 jobs=${CXX_JOBS:-8}
 [[ "$work" = /* && "$work" != *[[:space:]]* && "$jobs" =~ ^[1-8]$ ]] || exit 2
 case "$arch" in host|aarch64|x86_64) ;; *) exit 2;; esac
@@ -20,7 +20,7 @@ case "$ALUMINOS_ARM_ISA" in
 esac
 unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH LIBRARY_PATH CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CMAKE_PREFIX_PATH ALUMINOS_BUILD_RUNTIME
 export ALUMINOS_LLVM="$work/host/usr/lib/llvm-19/bin"
-export LD_LIBRARY_PATH="$work/host/usr/lib/aarch64-linux-gnu" PYTHONPATH="$work/host/python"
+export LD_LIBRARY_PATH="$work/host/usr/lib/$(uname -m)-linux-gnu" PYTHONPATH="$work/host/python"
 export PATH="$work/host-browser/bin:$work/link-driver:$work/host/python/bin:$ALUMINOS_LLVM:/usr/bin:/bin"
 mkdir -p "$work/logs/browser/$arch" "$work/host-browser" "$work/build"
 exec > >(tee "$work/logs/browser/$arch/$stage.log") 2>&1
@@ -55,6 +55,21 @@ meson_setup() {
     python3 -m mesonbuild.mesonmain setup "${refresh[@]}" "$build_dir" "$@"
 }
 case "$stage" in
+libpsl)
+    [[ "$arch" != host ]] || exit 2
+    export BROWSER_TARGET_CFLAGS="$target_flags" BROWSER_TARGET_CXXFLAGS="$target_cxx_flags"
+    python3 "$here/meson-browser-cross.py" "$arch"
+    meson_setup "$work/build/$arch-libpsl" "$src/libpsl" \
+        --cross-file "$work/build/$arch-browser.ini" --wrap-mode=nodownload --prefix=/usr --libdir=lib \
+        -Ddefault_library=static -Druntime=libicu -Dtests=false -Ddocs=false
+    # Only the library belongs in the SDK; the upstream CLI needs a process runtime.
+    ninja -C "$work/build/$arch-libpsl" -j "$jobs" src/libpsl.a
+    install -C -Dm644 "$work/build/$arch-libpsl/src/libpsl.a" "$prefix/lib/libpsl.a"
+    install -C -Dm644 "$work/build/$arch-libpsl/include/libpsl.h" "$prefix/include/libpsl.h"
+    install -C -Dm644 "$work/build/$arch-libpsl/meson-private/libpsl.pc" "$prefix/lib/pkgconfig/libpsl.pc"
+    install -C -Dm644 "$src/libpsl/COPYING" "$prefix/share/licenses/libpsl/COPYING"
+    install -C -Dm644 "$src/libpsl/list/public_suffix_list.dat" "$prefix/share/licenses/libpsl/public_suffix_list.dat"
+    ;;
 ffmpeg)
     source "$here/ffmpeg-native.sh"
     ;;
@@ -135,9 +150,10 @@ web-deps)
     [[ "$arch" != host ]] || exit 2
     cmake -S "$src/zlib" -B "$work/build/$arch-zlib" "${common[@]}" -DZLIB_BUILD_EXAMPLES=OFF
     cmake --build "$work/build/$arch-zlib" --target zlibstatic --parallel "$jobs"
-    install -m644 "$work/build/$arch-zlib/libz.a" "$prefix/lib/libz.a"
-    install -m644 "$src/zlib/zlib.h" "$work/build/$arch-zlib/zconf.h" "$prefix/include/"
-    install -m644 "$work/build/$arch-zlib/zlib.pc" "$prefix/lib/pkgconfig/"
+    # Preserve unchanged SDK inputs so downstream Ninja dependencies stay clean.
+    install -C -m644 "$work/build/$arch-zlib/libz.a" "$prefix/lib/libz.a"
+    install -C -m644 "$src/zlib/zlib.h" "$work/build/$arch-zlib/zconf.h" "$prefix/include/"
+    install -C -m644 "$work/build/$arch-zlib/zlib.pc" "$prefix/lib/pkgconfig/"
     cmake -S "$src/libxml2" -B "$work/build/$arch-libxml2" "${common[@]}" \
         -DCMAKE_INSTALL_LIBDIR=lib -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_TESTS=OFF \
         -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_LZMA=OFF -DLIBXML2_WITH_ICONV=OFF -DLIBXML2_WITH_ICU=ON
@@ -165,7 +181,7 @@ openssl)
     mkdir -p "$work/build/$arch-openssl"
     cd "$work/build/$arch-openssl"
     CC="$ALUMINOS_LLVM/clang $target_flags" AR="$ALUMINOS_LLVM/llvm-ar" RANLIB="$ALUMINOS_LLVM/llvm-ranlib" \
-        perl "$src/openssl/Configure" --config="$here/openssl-aluminos.conf" aluminos64 \
+        python3 "$here/openssl-configure.py" "$src/openssl" "$here/openssl-aluminos.conf" aluminos64 \
         --prefix=/usr --libdir=lib --openssldir=/etc/ssl no-shared no-dso no-module no-tests no-apps \
         no-asm no-afalgeng no-async --with-rand-seed=getrandom
     make -j "$jobs" build_libs
@@ -178,7 +194,7 @@ icu)
     python3 "$here/icu-capabilities.py" "$arch"
     CC="$ALUMINOS_LLVM/clang $target_flags" CXX="$ALUMINOS_LLVM/clang++ $target_cxx_flags" AR="$ALUMINOS_LLVM/llvm-ar" RANLIB="$ALUMINOS_LLVM/llvm-ranlib" \
     CFLAGS="-O2" CXXFLAGS="-O2" LDFLAGS="-fuse-ld=lld -nostdlib -static -Wl,-e,main" \
-    "$src/icu/source/configure" --cache-file=libc-capabilities.cache --host="$arch-unknown-aluminos" --build=aarch64-unknown-linux-gnu \
+    "$src/icu/source/configure" --cache-file=libc-capabilities.cache --host="$arch-unknown-aluminos" --build="$(uname -m)-unknown-linux-gnu" \
         --prefix=/usr --with-cross-build="$work/build/host-icu" --disable-shared --enable-static \
         --disable-tests --disable-samples --disable-tools --disable-extras --disable-icuio --with-data-packaging=static
     make -j "$jobs"

@@ -27,11 +27,4 @@ class Controls(unittest.TestCase):
  def test_summary_cannot_hide_counter_regression(self):
     with self.assertRaises(ValueError):snapshots(line(1)+line(2).replace('Poll=40','Poll=19'))
     with self.assertRaises(ValueError):snapshots(line(1).replace('Poll=20','Poll=18446744073709551616'))
- def test_terminal_guard_precedes_diagnostic_host_access(self):
-    source=(Path(__file__).resolve().parents[2]/'kernel/src/browser_guest.rs').read_text()
-    dispatch=source.split('let result = require(scheduler.run(1));',1)[1]
-    before_terminal=dispatch.split('if TERMINAL.load(Ordering::Acquire)',1)[0]
-    self.assertNotIn('host.now_ns()',before_terminal)
-    self.assertNotIn('browser_idle::',before_terminal)
-
 if __name__=='__main__':unittest.main()

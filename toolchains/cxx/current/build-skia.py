@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Build pinned current Skia Ganesh/Vulkan with the existing native ABI profile."""
 import argparse
-import ast
 import hashlib
 import importlib.util
 import json
 import os
+import platform
 from pathlib import Path
 import socket
 import subprocess
@@ -14,7 +14,6 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / 'mesa'))
-from build_skia import profile
 from build_target import verify_machines
 spec = importlib.util.spec_from_file_location('native_rust_build', HERE/'build-rust.py')
 native_rust_build = importlib.util.module_from_spec(spec)
@@ -22,44 +21,64 @@ spec.loader.exec_module(native_rust_build)
 write_generated = native_rust_build.write_generated
 
 
-def compiler_arguments(path):
-    assignments = [node for node in ast.parse(path.read_text()).body
-                   if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'a' for t in node.targets)]
-    if len(assignments) != 1:
-        raise ValueError('Expected one literal compiler argument vector')
-    args = ast.literal_eval(assignments[0].value)
-    if not isinstance(args, list) or not all(isinstance(v, str) for v in args):
-        raise ValueError('Invalid compiler arguments')
-    return args
+def configuration(sdk, work):
+    """Complete native Ganesh profile, independent of prior build directories."""
+    llvm = sdk/'host/usr/lib/llvm-19/bin'
+    sysroot = sdk/'sysroots/x86_64'
+    values = dict(target_os='aluminos', target_cpu='x64', is_official_build=True,
+                  is_component_build=False, is_trivial_abi=False, ar=str(llvm/'llvm-ar'),
+                  extra_cflags=['-DSK_BUILD_FOR_UNIX','-Wno-error','-fno-pic','-fno-pie'])
+    for option in ('enable_tools','enable_gpu_debug_layers','enable_graphite','enable_pdf',
+                   'enable_skottie','enable_svg','enable_precompile','use_gl','use_metal','use_dawn',
+                   'use_expat','use_piex','use_libjpeg_turbo_decode','use_libjpeg_turbo_encode',
+                   'use_libpng_decode','use_libpng_encode','use_libwebp_decode','use_libwebp_encode',
+                   'use_wuffs','use_dng_sdk','use_zlib','use_xps','use_partition_alloc'):
+        values['skia_'+option] = False
+    for option in ('enable_ganesh','use_vulkan','use_freetype','use_fontconfig','use_harfbuzz','use_icu',
+                   'use_system_freetype2','use_system_harfbuzz','use_system_icu'):
+        values['skia_'+option] = True
+    for option in ('jpeg','png','webp'):
+        values['skia_use_no_'+option+'_encode'] = True
+    values['skia_system_freetype2_include_path'] = str(sysroot/'usr/include/freetype2')
+    flags = ['--target=x86_64-unknown-aluminos','--sysroot='+str(sysroot),
+             '-D__aluminos__=1','-D_GNU_SOURCE=1','-ffreestanding','-fno-stack-protector',
+             '-mno-red-zone','-mcmodel=kernel','-march=x86-64','-fno-pic','-fno-pie',
+             '-ftls-model=local-exec']
+    for key, name in (('cc','clang'),('cxx','clang++')):
+        compiler = [str(llvm/name), *flags]
+        if key == 'cxx':
+            compiler += ['-nostdinc++','-isystem',str(sysroot/'usr/include/c++/v1'),'-fno-exceptions']
+        wrapper = work/(key+'-driver')
+        # The pinned HarfBuzz GN target hardcodes /usr/include/harfbuzz.
+        # A compiler sysroot does not relocate absolute -I/-isystem arguments.
+        write_generated(wrapper, '#!/usr/bin/python3\nimport os,sys\na='+repr(compiler)+'\n'
+                        'root='+repr(str(sysroot))+'\n'
+                        'args=[]\n'
+                        'for arg in sys.argv[1:]:\n'
+                        '    for prefix in ("", "-I", "-isystem"):\n'
+                        '        path=arg[len(prefix):] if arg.startswith(prefix) else ""\n'
+                        '        if path == "/usr/include" or path.startswith("/usr/include/"):\n'
+                        '            arg=prefix+root+path\n'
+                        '            break\n'
+                        '    args.append(arg)\n'
+                        'os.execv(a[0],a+args)\n',0o755)
+        values[key] = str(wrapper)
+    return values
 
 
 def main():
-    if socket.gethostname().split('.')[0] != 'spark-a862':
-        raise SystemExit('Build on Spark 2')
+    if socket.gethostname().split('.')[0] != 'lunarempire':
+        raise RuntimeError('Build on Mind only')
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('sources', 'sdk', 'baseline-sdk', 'work'):
+    for name in ('sources', 'sdk', 'work'):
         parser.add_argument('--' + name, type=Path, required=True)
     args = parser.parse_args()
-    source, sdk, baseline, work = (getattr(args, key).resolve() for key in ('sources', 'sdk', 'baseline_sdk', 'work'))
+    source, sdk, work = (getattr(args, key).resolve() for key in ('sources', 'sdk', 'work'))
     source = source / 'skia'
     work.mkdir(parents=True, exist_ok=True)
-    original = baseline / 'build/x86_64-skia-fonts/args.gn'
-    values = profile(original.read_text())
-    def relocate(value):
-        if isinstance(value, str): return value.replace(str(baseline), str(sdk))
-        if isinstance(value, list): return [relocate(v) for v in value]
-        return value
-    values = {key: relocate(value) for key, value in values.items()}
-    for key in ('cc', 'cxx'):
-        compiler = compiler_arguments(baseline / 'build/x86_64-skia-fonts' / ('c-driver' if key == 'cc' else 'cxx-driver'))
-        compiler = relocate(compiler)
-        wrapper = work / (key + '-driver')
-        text = '#!/usr/bin/python3\nimport os,sys\na=' + repr(compiler) + '\nos.execv(a[0],a+sys.argv[1:])\n'
-        write_generated(wrapper, text, 0o755)
-        values[key] = str(wrapper)
-    values['skia_use_partition_alloc'] = False
+    values = configuration(sdk, work)
     write_generated(work / 'args.gn', ''.join(f'{key} = {json.dumps(value)}\n' for key, value in values.items()))
-    env = dict(os.environ, LD_LIBRARY_PATH=str(sdk/'host/usr/lib/aarch64-linux-gnu'), PYTHONPATH=str(sdk/'host/python'))
+    env = dict(os.environ, LD_LIBRARY_PATH=str(sdk/('host/usr/lib/' + platform.machine() + '-linux-gnu')), PYTHONPATH=str(sdk/'host/python'))
     env['PATH'] = str(sdk/'host/python/bin') + ':' + env.get('PATH', '')
     for key in ('CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS'):
         env.pop(key, None)

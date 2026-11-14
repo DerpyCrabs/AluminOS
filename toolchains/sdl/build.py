@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
 import subprocess
@@ -69,14 +70,20 @@ def build(root, sdk, invocation):
     llvm = sdk/'host/usr/lib/llvm-19/bin'
     env = dict(os.environ, ALUMINOS_ARCH='x86_64', ALUMINOS_LLVM=str(llvm),
                ALUMINOS_SYSROOT=str(sdk/'sysroots/x86_64'),
-               LD_LIBRARY_PATH=str(sdk/'host/usr/lib/aarch64-linux-gnu'))
+               LD_LIBRARY_PATH=str(sdk / ('host/usr/lib/' + platform.machine() + '-linux-gnu')))
     for name in ('CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH',
                  'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS'):
         env.pop(name, None)
+    sysroot = sdk/'sysroots/x86_64'
+    env.update(PKG_CONFIG_SYSROOT_DIR=str(sysroot),
+               PKG_CONFIG_LIBDIR=str(sysroot/'usr/lib/pkgconfig')+':'+str(sysroot/'usr/share/pkgconfig'),
+               PKG_CONFIG_PATH='')
     install = work/'install'
     options = dict(SDL_SHARED='OFF', SDL_STATIC='ON', SDL_TESTS='OFF', SDL_TEST_LIBRARY='OFF',
                    SDL_EXAMPLES='OFF', SDL_X11='OFF', SDL_WAYLAND='OFF', SDL_KMSDRM='OFF',
                    SDL_AUDIO='ON', SDL_DUMMYAUDIO='OFF', SDL_DISKAUDIO='OFF',
+                   SDL_ALSA='OFF', SDL_PULSEAUDIO='OFF', SDL_PIPEWIRE='OFF',
+                   SDL_JACK='OFF', SDL_SNDIO='OFF', SDL_DBUS='OFF', SDL_LIBUDEV='OFF',
                    SDL_VIDEO='ON', SDL_DUMMYVIDEO='OFF', SDL_OFFSCREEN='OFF', SDL_RENDER='OFF', SDL_CAMERA='OFF', SDL_SENSOR='OFF',
                    SDL_HAPTIC='OFF', SDL_OPENGL='OFF', SDL_OPENGLES='OFF', SDL_VULKAN='ON',
                    # Headers describe libc syntax, not native process/signal

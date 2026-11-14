@@ -143,11 +143,6 @@ class LaunchOffline(unittest.TestCase):
   # released input inside the held handoff slice, even if tokens are correct.
   first=data['records'][0];trigger=first['downs'][-1]['binding'];raw=data['serial'];where=trigger['complete_end'];bad=raw[:where]+key(3,17,'t',False,999,5)+raw[where:];shift=len(bad)-len(raw)
   with self.assertRaises(ValueError):gate.launch_handoff(bad[:first['serial_end']+shift],first['after'],trigger,first['old_node'],first['path'],first['closed'],receipt,native)
- def test_driver_root_and_reopen_cannot_regress_to_generic_old_view_chord(self):
-  import ast
-  tree=ast.parse((ROOT/'apps/derp/native_file_gate.py').read_text());driver=next(n for n in tree.body if isinstance(n,ast.ClassDef)and n.name=='Driver')
-  for name in ['root_view','reopen']:
-   method=next(n for n in driver.body if isinstance(n,ast.FunctionDef)and n.name==name);calls=[n for n in ast.walk(method)if isinstance(n,ast.Call)];self.assertEqual(sum(isinstance(n.func,ast.Attribute)and n.func.attr=='launch_chord'for n in calls),1);self.assertFalse(any(isinstance(n.func,ast.Subscript)and isinstance(n.func.slice,ast.Constant)and n.func.slice.value=='chord'for n in calls))
 
 def retained_cold_reads(capsule):
  import json

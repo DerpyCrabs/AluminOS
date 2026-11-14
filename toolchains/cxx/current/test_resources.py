@@ -44,6 +44,17 @@ class Resources(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'digest mismatch'):
             r.upstream(archive, digest)
 
+    def test_fonts_and_license_come_from_archive(self):
+        fonts={f'Liberation{family}-{style}.ttf':f'{family}/{style}'.encode()
+               for family in ('Mono','Sans','Serif')
+               for style in ('Regular','Bold','Italic','BoldItalic')}
+        files=r.liberation_fonts(*self.archive(dict(fonts,LICENSE=b'font license')))
+        self.assertEqual(files['licenses/Liberation.OFL.txt'],b'font license')
+        for name,data in fonts.items():
+            self.assertEqual(files['res/fonts/'+name],data)
+        with self.assertRaisesRegex(ValueError,'Incomplete'):
+            r.liberation_fonts(*self.archive(fonts))
+
     def test_parent_path_rejected(self):
         args = self.archive({'LICENSE': b'license', 'Base/res/../../escape': b'bad'})
         with self.assertRaisesRegex(ValueError, 'Invalid upstream'):

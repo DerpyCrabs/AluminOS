@@ -71,21 +71,37 @@ def write_bundle(files, output):
     return manifest
 
 
+def liberation_fonts(archive, expected):
+    names={f'Liberation{family}-{style}.ttf'
+           for family in ('Mono','Sans','Serif')
+           for style in ('Regular','Bold','Italic','BoldItalic')}
+    names.add('LICENSE')
+    files={}
+    with tarfile.open(fileobj=io.BytesIO(checked(archive,expected))) as source:
+        for member in source:
+            parts=PurePosixPath(member.name).parts
+            if len(parts)!=2 or parts[1] not in names:
+                continue
+            name=parts[1]
+            destination='licenses/Liberation.OFL.txt' if name=='LICENSE' else 'res/fonts/'+name
+            if not member.isfile() or destination in files:
+                raise ValueError('Invalid Liberation font resource')
+            files[destination]=source.extractfile(member).read()
+    if len(files)!=len(names):
+        raise ValueError('Incomplete Liberation font archive')
+    return files
+
+
 def build(work, output):
     expected, filename, _ = (HERE/'source.lock').read_text().split()
     files = upstream(work/filename, expected)
-    # Reuse the already qualified distro fonts, independently of the old engine.
-    records = json.loads((HERE/'fonts.lock.json').read_text())
-    fonts = [r for r in records if r['source'].startswith('/usr/share/')]
-    if not fonts:
-        raise ValueError('Missing pinned system fonts')
-    for record in fonts:
-        files[record['destination'].lstrip('/')] = checked(Path(record['source']), record['sha256'])
     files['res/fonts.conf'] = (HERE/'fonts.conf').read_bytes()
     for line in (HERE/'data.lock').read_text().splitlines():
         expected, filename, _ = line.split()
         if filename == 'font-licenses/OFL.txt':
             files['licenses/NotoEmoji.OFL.txt'] = checked(work/filename, expected)
+        elif filename == 'liberation-fonts.tar.gz':
+            files.update(liberation_fonts(work/filename,expected))
     if 'licenses/NotoEmoji.OFL.txt' not in files:
         raise ValueError('Missing Noto Emoji license')
     return write_bundle(files, output)

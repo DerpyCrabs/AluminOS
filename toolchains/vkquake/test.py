@@ -18,6 +18,23 @@ from unittest.mock import patch
 
 
 class GameContract(unittest.TestCase):
+    def test_shared_archive_reuses_existing_download_and_rejects_corruption(self):
+        from prepare import source_archive
+        import hashlib
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            old=root/'target/vkquake-linux/vkquake.tar.gz'
+            old.parent.mkdir(parents=True)
+            old.write_bytes(b'upstream archive fixture')
+            pin=dict(sha256=hashlib.sha256(old.read_bytes()).hexdigest())
+            shared=source_archive(root,pin)
+            self.assertFalse(old.exists())
+            self.assertEqual(shared.read_bytes(),b'upstream archive fixture')
+            self.assertEqual(source_archive(root,pin),shared)
+            shared.write_bytes(b'corrupt')
+            with self.assertRaisesRegex(ValueError,'SHA256 mismatch'):
+                source_archive(root,pin)
+
     def test_linux_uses_complete_system_contract_before_launch(self):
         from linux_vm import run, digest
         with tempfile.TemporaryDirectory() as temporary:
@@ -31,7 +48,7 @@ class GameContract(unittest.TestCase):
             validate=Mock(side_effect=RuntimeError('admission sentinel'))
             vfio=SimpleNamespace(__file__=str(root/'scripts/vfio-gpu.py'),validate_native_esp=validate)
             with self.assertRaisesRegex(RuntimeError,'admission sentinel'):
-                run(vfio,selector,esp,root/'cycle',30,None)
+                run(vfio,selector,esp,root/'cycle',30,None,0,False)
             validate.assert_called_once_with(esp,root,browser=True)
             outcome=json.loads((root/'cycle/outcome.json').read_text())
             self.assertFalse(outcome['success'])
@@ -100,7 +117,7 @@ class GameContract(unittest.TestCase):
                 for event in args['events']:
                     if event['type']=='rel':continue
                     data=event['data'];name=data['key']['data']
-                    self_test.assertIn(name,set('abcdefghijklmnopqrstuvwxyz0123456789')|{'spc','ret','grave_accent','f12','shift','minus'})
+                    self_test.assertIn(name,set('abcdefghijklmnopqrstuvwxyz0123456789')|{'spc','ret','grave_accent','f11','f12','shift','minus'})
                     if name=='shift':self.shift=data['down'];continue
                     if not data['down']:
                         self_test.assertGreaterEqual(self.clock-self.held.pop(name),.019, 'guest must observe a key hold')
@@ -109,14 +126,16 @@ class GameContract(unittest.TestCase):
                     self_test.assertFalse(self.console_waiting, 'input before console transition settled')
                     if name=='ret':
                         if self.line=='map start':self.ready_at=self.clock+1.6
-                        if self.line=='viewpos':
-                            self_test.assertTrue(self.ready, 'viewpos before map finished loading')
-                            sample=[(0,0,0,0,90,0),(50,0,0,0,90,0),(50,0,0,0,2,0),(50,0,0,0,-86,0)][self.index]
-                            self.serial+='Viewpos: (%i %i %i) %i %i %i\n'%sample;self.index+=1
                         self.line=''
+                    elif name=='f11':
+                        self_test.assertTrue(self.ready, 'viewpos before map finished loading')
+                        sample=[(0,0,0,0,90,0),(50,0,0,0,90,0),(50,0,0,0,2,0),(50,0,0,0,-86,0)][self.index]
+                        self.serial+='Viewpos: (%i %i %i) %i %i %i\n'%sample;self.index+=1
                     elif name=='f12':
                         if self.screenshot:self.serial+='Wrote vkQuake-test.png\n'
-                    elif name=='grave_accent':self.line='';self.console_waiting=True
+                    elif name=='grave_accent':
+                        self_test.assertFalse(0<self.index<4, 'sampling must preserve relative mouse mode')
+                        self.line='';self.console_waiting=True
                     else:self.line+=' ' if name=='spc' else '_' if name=='minus' and self.shift else name
         self_test=self;qmp=QMP()
         def advance(seconds):
@@ -159,6 +178,19 @@ class GameContract(unittest.TestCase):
         for bad in (report+report,report.replace('count=1','count=2'),report.replace('complete=1','complete=0'),
                     report.replace('total_ms=3.0','total_ms=4.0'),report.replace('attempt=0','attempt=1'),
                     report.replace('file_ms=1.0','file_ms=nan')):
+            with self.assertRaises(ValueError):parse_progs_phases(bad)
+
+    def test_progs_file_stages_are_optional_complete_and_bounded(self):
+        report='timedemo-progs-phases count=1 capacity=3 frame_slot=0 units=ms\n'
+        report+='timedemo-progs-phase attempt=0 filename=csprogs.dat bytes=0 success=0 complete=1 total_ms=0.6 file_ms=0.6 checksum_ms=0.0 vmprep_ms=0.0 file_complete=1 open_ms=0.6 alloc_ms=0.0 read_ms=0.0 close_ms=0.0\n'
+        report+='timedemo-progs-phases-end\n'
+        self.assertEqual(parse_progs_phases(report)[0]['load_file_ms'],dict(open=0.6,alloc=0.0,read=0.0,close=0.0))
+        loaded=report.replace('filename=csprogs.dat bytes=0 success=0','filename=progs.dat bytes=123 success=1').replace('open_ms=0.6 alloc_ms=0.0 read_ms=0.0 close_ms=0.0','open_ms=0.1 alloc_ms=0.1 read_ms=0.3 close_ms=0.1')
+        self.assertEqual(parse_progs_phases(loaded)[0]['load_file_ms']['read'],0.3)
+        for bad in (report.replace('file_complete=1','file_complete=0'),
+                    report.replace('open_ms=0.6','open_ms=0.7'),
+                    report.replace('read_ms=0.0','read_ms=nan'),
+                    report.replace(' close_ms=0.0','')):
             with self.assertRaises(ValueError):parse_progs_phases(bad)
 
     def test_cpu_phase_identity_coverage_and_nested_durations(self):
@@ -224,6 +256,23 @@ class GameContract(unittest.TestCase):
                        report.replace('timedemo-timing-end','unfinished')):
             with self.assertRaises(ValueError):parse(broken)
 
+    def test_frame_statistics_preserve_first_and_use_nearest_rank(self):
+        # First is deliberately the slowest; temporal order must survive sorting.
+        values=[100]+list(range(1,100))
+        seconds=sum(values)/1000
+        report=f'timedemo-timing frames=100 samples=100 overflow=0 width=1280 height=720 vsync=0 msaa=4 seconds={seconds:.9f}\n'
+        report+=''.join(f'timedemo-frame {i} {v/1000:.9f}\n' for i,v in enumerate(values))
+        report+='timedemo-timing-end\n'
+        result=parse(report)
+        self.assertEqual(result['first_frame_ms'],100)
+        self.assertEqual(result['percentile_method'],'nearest-rank')
+        self.assertEqual(result['frame_ms'],dict(min=1,median=50.5,p95=95,p99=99,max=100))
+        self.assertAlmostEqual(result['fps'],100/seconds)
+        self.assertEqual(result['steady_start_ordinal'],1)
+        self.assertEqual(result['steady_frames'],99)
+        self.assertEqual(result['steady_frame_ms'],dict(min=1,median=50,p95=95,p99=99,max=99))
+        self.assertAlmostEqual(result['steady_fps'],99/(seconds-.1))
+
     def test_uncapped_requires_actual_mode_before_measurement(self):
         report='Using FIFO present mode\nUsing IMMEDIATE present mode\ntimedemo-timing frames=969\nUsing FIFO present mode\n'
         self.assertEqual(present_mode(report,0),'IMMEDIATE')
@@ -240,6 +289,24 @@ class GameContract(unittest.TestCase):
         for text in ('0 frames 1 seconds 1 fps','969 frames 0 seconds 60 fps',
                      '969 frames 16.1 seconds 600 fps'):
             with self.assertRaises(ValueError):timedemo(text)
+
+
+class HostBoundaryTests(unittest.TestCase):
+    def test_host_boundaries(self):
+        import timing
+        capture = ('timedemo-host-bounds count=2 clock=Sys_DoubleTime units=seconds\n'
+                   'timedemo-host-bound 0 host_frame=7 begin=1.000000000 end=1.002000000\n'
+                   'timedemo-host-bound 1 host_frame=8 begin=1.003000000 end=1.004000000\n'
+                   'timedemo-host-bounds-end\n')
+        rows = timing.parse_host_bounds(capture)
+        assert rows[0]['outer_gap_ms'] is None
+        assert abs(rows[1]['outer_gap_ms'] - 1) < 1e-9
+        try:
+            timing.parse_host_bounds(capture.replace('begin=1.003000000', 'begin=1.001000000'))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('overlapping host iterations accepted')
 
 
 if __name__=='__main__':unittest.main()

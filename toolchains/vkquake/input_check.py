@@ -51,7 +51,7 @@ def exercise(qmp,read_serial,directory):
     console=lambda:toggle_console(qmp)
     command=lambda text:send_command(qmp,text)
     def sample():
-        before=len(poses(read_serial()));command('viewpos');deadline=time.monotonic()+10
+        before=len(poses(read_serial()));tap('f11');deadline=time.monotonic()+10
         while time.monotonic()<deadline:
             rows=poses(read_serial())
             if len(rows)>before:return rows[-1]
@@ -65,19 +65,22 @@ def exercise(qmp,read_serial,directory):
         if time.monotonic()>=deadline:raise RuntimeError('start map did not finish loading')
         time.sleep(.05)
     console()
-    command('sensitivity 1')
-    samples=[sample()]
+    command('sensitivity 1');command('bind f11 viewpos')
+    # Query through a gameplay binding: opening the console would disable
+    # relative mode and discard queued mouse motion between samples.
     console()
+    samples=[sample()]
     key('w',True)
     try:time.sleep(.4)
     finally:key('w',False)
-    console();samples.append(sample())
+    samples.append(sample())
     for _ in range(2):
-        console()
         for _ in range(20):
             qmp.call('input-send-event',{'events':[{'type':'rel','data':{'axis':'x','value':200}}]})
             time.sleep(.02)
-        time.sleep(.2);console();samples.append(sample())
+        time.sleep(.2);samples.append(sample())
+    console()
+    (directory/'gameplay-samples.json').write_text(json.dumps(samples))
     report=validate(samples)
     (directory/'gameplay-input.json').write_text(json.dumps(report,indent=2))
     command('bind f12 screenshot');command('scr_conspeed 100000')

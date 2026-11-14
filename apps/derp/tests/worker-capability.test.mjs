@@ -5,7 +5,6 @@ import vm from 'node:vm';
 import {test} from 'node:test';
 const fixture = fs.readFileSync(new URL('./fixtures/unmodified-worker-startup.js', import.meta.url), 'utf8')
   .replaceAll('import.meta.url', '"https://aluminos.test/assets/index-DD3JqQWI.js"');
-const installer = fs.readFileSync(new URL('../../../personality/derp-desktop/Bindings.cpp', import.meta.url), 'utf8');
 
 function application(sharedWorker) {
   let starts=0, stops=0, mounts=0;
@@ -47,10 +46,7 @@ test('exposed native rejecting constructor aborts actual client startup before m
   assert.equal(result.mounts,0);
 });
 
-test('native Derp installer advertises no SharedWorker and existing client reaches mount',()=>{
-  const start=installer.indexOf('void install_bindings(');
-  const body=installer.slice(start,installer.indexOf('\n}',start));
-  assert.match(body,/global\.define_direct_property\(key\("SharedWorker"sv\), JS::js_undefined\(\), JS::default_attributes\)/);
+test('client without SharedWorker reaches mount and releases its lifetime',()=>{
   const result=application(undefined);
   assert.equal(result.error,undefined);
   assert.equal(result.starts,1);

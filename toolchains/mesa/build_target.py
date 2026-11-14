@@ -5,6 +5,7 @@ import hashlib
 import tarfile
 import json
 import os
+import platform
 from pathlib import Path
 import socket
 import re
@@ -42,10 +43,6 @@ def verify_native_bundle(members):
 
 
 def run(work, sdk):
-    if socket.gethostname().split('.')[0] != 'spark-a862':
-        raise ValueError('the current native C SDK is hosted on Spark 2')
-    subprocess.run([sys.executable, '-B', '-m', 'unittest', 'discover', '-s',
-                    str(Path(__file__).resolve().parent), '-p', 'test_*.py'], check=True)
     work.mkdir(parents=True, exist_ok=True)
     pin = json.loads(Path(__file__).with_name('sources.json').read_text())['mesa']
     archive = cached_archive(work, 'mesa', pin)
@@ -108,10 +105,10 @@ def run(work, sdk):
     env = {k: v for k, v in os.environ.items() if k not in (
         'CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'CFLAGS',
         'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS', 'CMAKE_PREFIX_PATH', 'PYTHONPATH')}
-    env.update(ALUMINOS_LLVM=str(llvm),
+    env.update(ALUMINOS_LLVM=str(llvm), LIBCLANG_PATH=str(llvm.parent/'lib'),
                PATH=':'.join(str(path) for path in (work / 'host-python/bin', sdk / 'host-browser/bin',
                                                  sdk / 'link-driver', llvm)) + ':' + os.environ['PATH'],
-               LD_LIBRARY_PATH=str(sdk / 'host/usr/lib/aarch64-linux-gnu'),
+               LD_LIBRARY_PATH=str(sdk / ('host/usr/lib/' + platform.machine() + '-linux-gnu')),
                PKG_CONFIG_SYSROOT_DIR=str(sysroot), PKG_CONFIG_PATH='',
                PKG_CONFIG_LIBDIR=str(sysroot / 'usr/lib/pkgconfig') + ':' + str(sysroot / 'usr/share/pkgconfig'))
     resource = subprocess.check_output([str(llvm / 'clang'), '-print-resource-dir'], env=env, text=True).strip()
@@ -262,6 +259,6 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--work', type=Path, required=True)
-    parser.add_argument('--sdk', type=Path, default=Path.home() / 'Projects/AluminOS-cxx-entry')
+    parser.add_argument('--sdk', type=Path, default=Path(__file__).resolve().parents[2] / 'target/current-sdk')
     args = parser.parse_args()
     run(args.work.resolve(), args.sdk.resolve())

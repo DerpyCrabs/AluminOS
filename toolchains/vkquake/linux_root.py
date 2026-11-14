@@ -20,10 +20,6 @@ def digest(path):
 def prepare(work, invocation):
     from nvk_compression import configuration,launch_environment,marker
     compression=configuration(os.environ.get('ALUMINOS_VKQUAKE_LINUX_COMPRESSION','1'))
-    from timing import gpu_timing_enabled, benchmark_arguments
-    gpu_timing=gpu_timing_enabled(os.environ.get("ALUMINOS_VKQUAKE_GPU_TIMING","0"))
-    vsync=int(os.environ.get("ALUMINOS_VKQUAKE_VSYNC","1"))
-    if vsync not in (0,1):raise ValueError("vsync must be 0 or 1")
     build = json.loads((work/'build.json').read_text())
     if not build['passed']: raise ValueError('Linux build is incomplete')
     prefix = Path(build['prefix'])
@@ -187,7 +183,8 @@ for connector in /sys/class/drm/card*-*/status; do
     echo "DRM connector: $connector"
     cat "$connector"
 done
-'''+"echo '"+marker(compression)+"'\n"+launch_environment(compression)+'stdbuf -oL -eL '+str(build['executable'])+''' -basedir /opt/quake -userdir /var/lib/quake '''+' '.join(benchmark_arguments(vsync,gpu_timing))+'''
+mapfile -t benchmark_args < /etc/quake-benchmark.args || exit 1
+'''+"echo '"+marker(compression)+"'\n"+launch_environment(compression)+'stdbuf -oL -eL '+str(build['executable'])+''' -basedir /opt/quake -userdir /var/lib/quake "${benchmark_args[@]}"
 status=$?
 sync
 echo "Linux vkQuake comparison: exited status=$status"
@@ -202,7 +199,7 @@ while :; do sleep 1; done
             subprocess.run(['debugfs','-w',str(disk)],input='cd /dev\nmknod console c 5 1\nmknod null c 1 3\n',text=True,stdout=stream,stderr=subprocess.STDOUT,check=True)
             subprocess.run(['e2fsck','-fn',str(disk)],stdout=stream,stderr=subprocess.STDOUT,check=True)
     kernel=output/'vmlinuz';shutil.copyfile(modules/'vmlinuz',kernel)
-    manifest=dict(**compression,gpu_timing=gpu_timing,video_backend='x11',compositor=False,benchmark_patch_sha256=build.get("benchmark_patch_sha256"),vsync=vsync,kernel_release=kernel_release,inputs=inputs,build_sources=build['sources'],
+    manifest=dict(**compression,benchmark_arguments_file='/etc/quake-benchmark.args',video_backend='x11',compositor=False,benchmark_patch_sha256=build.get("benchmark_patch_sha256"),kernel_release=kernel_release,inputs=inputs,build_sources=build['sources'],
                   kernel=str(kernel),kernel_sha256=digest(kernel),root=str(disk),root_sha256=digest(disk))
     path=output/'manifest.json';path.write_text(json.dumps(manifest,indent=2)+'\n')
     (work/'image.json').write_text(json.dumps(dict(manifest=str(path),sha256=digest(path)),indent=2)+'\n')

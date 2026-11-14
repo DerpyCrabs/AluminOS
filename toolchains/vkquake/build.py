@@ -4,13 +4,14 @@ import hashlib
 import importlib.util
 import json
 import os
+import platform
 from pathlib import Path
 import subprocess
 import sys
 import time
 import tempfile
 
-from prepare import reconcile
+from prepare import reconcile, source_archive
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -35,15 +36,7 @@ def main():
     invocation = ROOT/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}'
     invocation.mkdir(parents=True)
     print('Invocation: '+str(invocation), flush=True)
-    archive = work/'vkquake.tar.gz'
-    if not archive.exists():
-        download = archive.with_suffix('.download')
-        subprocess.run(['curl', '-fL', '--max-time', '120', pin['url'], '-o', str(download)], check=True)
-        if sha(download) != pin['sha256']:
-            raise ValueError('vkQuake download checksum mismatch')
-        download.replace(archive)
-    if sha(archive) != pin['sha256']:
-        raise ValueError('vkQuake archive checksum mismatch')
+    archive = source_archive(ROOT, pin)
     source = work/pin['revision']
     patch=here/'native-build.patch'
     patches=reconcile(archive,source,pin,[patch,here/'benchmark.patch',here/'lifecycle.patch'])
@@ -58,7 +51,7 @@ def main():
     llvm = sdk/'host/usr/lib/llvm-19/bin'
     sysroot = sdk/'sysroots/x86_64'
     env = dict(os.environ, PATH=str(sdk/'link-driver')+':'+os.environ['PATH'],
-               ALUMINOS_LLVM=str(llvm), LD_LIBRARY_PATH=str(sdk/'host/usr/lib/aarch64-linux-gnu'),
+               ALUMINOS_LLVM=str(llvm), LD_LIBRARY_PATH=str(sdk/('host/usr/lib/' + platform.machine() + '-linux-gnu')),
                PYTHONPATH=str(sdk/'host/python'), PKG_CONFIG_SYSROOT_DIR=str(sysroot),
                PKG_CONFIG_LIBDIR=str(sysroot/'usr/lib/pkgconfig'), PKG_CONFIG_PATH='')
     for key in ('CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH',

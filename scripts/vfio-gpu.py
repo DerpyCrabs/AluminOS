@@ -381,7 +381,7 @@ class SystemVolume:
                     {name:data for name,data in self.files.items() if name not in payloads},directory)
                 self.path=installed
             from timing import benchmark_arguments
-            self.argv=['vkquake','-basedir','/native/quake','-userdir','/native/quake-user']+benchmark_arguments(vsync,gpu_timing)
+            self.argv=['vkquake','-basedir','/native/quake','-userdir','/native/quake-benchmark']+benchmark_arguments(vsync,gpu_timing)
         self.identity=self._identity()
         self.verified=False
 
@@ -405,6 +405,9 @@ class SystemVolume:
             from system_root_store import stage_command
             root_input=directory/'runtime-root.raw'
             stage_command(self.path,root_input,self.argv,directory)
+            from browser_volume import debug
+            from quake_benchmark_profile import install
+            install(root_input,debug,run)
         if self.read_diagnostic:
             from browser_volume import debug
             from ext4_read_diagnostic import install
@@ -451,7 +454,7 @@ class SystemVolume:
         if self.game:
             sys.path.insert(0,str(self.root/'toolchains/vkquake'))
             from screenshot import extract
-            extract(extracted,'/native/quake-user/id1',directory)
+            extract(extracted,'/native/quake-benchmark/id1',directory)
             (directory/'game-volume-verified.json').write_text(json.dumps(dict(
                 paks={name.rsplit('/',1)[-1]:hashlib.sha256(data).hexdigest()
                       for name,data in self.files.items() if name.endswith('.pak')},
@@ -460,6 +463,10 @@ class SystemVolume:
             from browser_volume import debug
             from ext4_read_diagnostic import retire,validate
             validate((directory/'serial.log').read_text(errors='replace'))
+            retire(extracted,debug,run)
+        if self.game:
+            from browser_volume import debug
+            from quake_benchmark_profile import retire
             retire(extracted,debug,run)
         retire_command(extracted)
         verify(extracted,self.files)
@@ -1347,6 +1354,20 @@ def normalize_owned_qemu_scheduler(proc,qmp,directory):
     normalize_scheduler(proc.pid,os.getpid(),proc.args[0],directory/'host-scheduling.json')
 
 
+def admit_owned_qemu(proc,qmp,pinning,directory,*,benchmark=False):
+    """Shared stopped-VM host placement policy for native and Linux guests."""
+    slirp=directory/'lib/libslirp.so.0'
+    if slirp.is_file():
+        mappings=Path(f'/proc/{proc.pid}/maps').read_text()
+        (directory/'qemu-maps.txt').write_text(mappings)
+        if not any(line.endswith(str(slirp)) for line in mappings.splitlines()):
+            raise RuntimeError('QEMU did not load the selected libslirp snapshot')
+    if pinning is not None:
+        pin_owned_qemu(proc,qmp,pinning,directory)
+    if benchmark:
+        normalize_owned_qemu_scheduler(proc,qmp,directory)
+
+
 def pin_owned_qemu(proc,qmp,pinning,directory,record_name='host-affinity.json'):
     if not re.fullmatch(r'[0-9]+(?:,[0-9]+)*:[0-9]+',pinning):
         raise ValueError('invalid vCPU:emulator placement')
@@ -1584,7 +1605,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     with (directory/'qemu.stderr.log').open('w') as err, (directory/'qmp.jsonl').open('w') as log:
         proc = None
         try:
-            if network:
+            if network and not game:
                 fixture_log = (fixture_path/'server.stderr.log').open('w')
                 try:
                     fixture_environment=dict(os.environ)
@@ -1607,13 +1628,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     raise RuntimeError(f'QEMU did not open QMP; see {directory}')
                 time.sleep(.1)
             qmp = QMP(qmp_path, log)
-            if network:
-                mappings=Path(f'/proc/{proc.pid}/maps').read_text()
-                (directory/'qemu-maps.txt').write_text(mappings)
-                if not any(line.endswith(str(directory/'lib/libslirp.so.0')) for line in mappings.splitlines()):
-                    raise RuntimeError('QEMU did not load the authenticated libslirp snapshot')
-            if pinning is not None: pin_owned_qemu(proc,qmp,pinning,directory)
-            if game: normalize_owned_qemu_scheduler(proc,qmp,directory)
+            admit_owned_qemu(proc,qmp,pinning,directory,benchmark=game)
             qmp.call('cont')
             deadline = time.monotonic()+seconds
             if browser:
@@ -1856,6 +1871,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     game_serial=(directory/'serial.log').read_text(errors='replace')
                     if game and not game_quit and 'timedemo-timing-end' in game_serial:
                         verify_scheduler(proc.pid,directory/'host-scheduling.json')
+                        from timing import parse
+                        (directory/'frame-timings.json').write_text(json.dumps(parse(game_serial),indent=2))
                         from input_check import exercise, send_command
                         exercise(qmp,lambda:(directory/'serial.log').read_text(errors='replace'),directory)
                         if root_volume.observe:
@@ -2053,7 +2070,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
                             extracted=Path(temporary)/'root.raw'
                             run('python3',str(root_volume.root/'toolchains/boot/extract.py'),str(root_volume.boot_path),str(root_volume.manifest),str(extracted))
                             from screenshot import extract
-                            extract(extracted,'/native/quake-user/id1',directory)
+                            extract(extracted,'/native/quake-benchmark/id1',directory)
                     outcome['game_screenshot']=json.loads((directory/'game-screenshot.json').read_text())
                 except Exception as error:
                     outcome['game_screenshot_error']=str(error)
@@ -2197,7 +2214,7 @@ def main():
                 if opts.linux_game:
                     sys.path.insert(0,str(root/'toolchains/vkquake'))
                     from linux_vm import run as run_linux
-                    run_linux(sys.modules[__name__],opts.linux_game,opts.esp,out/'cycle-1',opts.seconds,opts.pinning)
+                    run_linux(sys.modules[__name__],opts.linux_game,opts.esp,out/'cycle-1',opts.seconds,opts.pinning,opts.game_vsync,bool(opts.game_gpu_timing))
                     result['kind']='vkquake-linux-timedemo';result['cycles']=1
                     return
                 root_volume=SystemVolume(root,opts.esp,out,profile=opts.browser_profile,assets=opts.game_assets,vsync=opts.game_vsync,gpu_timing=bool(opts.game_gpu_timing),read_diagnostic=opts.ext4_read_diagnostic) if opts.game_assets or opts.browser else None

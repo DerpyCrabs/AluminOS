@@ -1,0 +1,7 @@
+73881ccf065c35ca67752c2d4b6dd0157140330eef318fb80f1a62681145cf7c source clang-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/clang-19.1.1.src.tar.xz
+2f732bf1244497638dd7cc98e32b56bc61122021dd5c98253597b9fce35437f5 source lld-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/lld-19.1.1.src.tar.xz
+4dec993f90644609060e75c27d6742366822c35b8e8975c4ce5fb996d72df20b source libunwind-19.1.1.src.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.1/libunwind-19.1.1.src.tar.xz
+938087829fcbcc8fd87835ee301dd522c7637685 git gn https://gn.googlesource.com/gn
+42030a771244ba67f86b1c1c76a6493f873c5f91 git skcms https://skia.googlesource.com/skcms
+db049e551e2f0562b3b225ac760888ee38b8ade62d74213f3611420e6b22f36d wheel cmake-3.30.5-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl https://files.pythonhosted.org/packages/4b/87/3b01bc707c7a021f3c2c2d133af405618b1580613e22a9ead4a9d9d49903/cmake-3.30.5-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+84502ec98f02a037a169c4b0d5d86075eaf6afc55e1879003d6cab51ced2ea4b wheel ninja-1.11.1.1-py2.py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl https://files.pythonhosted.org/packages/6d/92/8d7aebd4430ab5ff65df2bfee6d5745f95c004284db2d8ca76dcbfd9de47/ninja-1.11.1.1-py2.py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl

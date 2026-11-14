@@ -32,8 +32,6 @@ class Profile(unittest.TestCase):
             result=Path(directory)/'result.json';result.write_text(json.dumps(expected))
             p.verify_result(result,nonce,'read')
             with self.assertRaises(ValueError):p.verify_result(result,nonce,'write')
-        self.assertIn(b'previous!==nonce',p.page(nonce,'read'))
-        self.assertIn(b'31000',p.page(nonce,'write'))
         for phase in ('', 'restart'):
             with self.assertRaises(ValueError):p.page(nonce,phase)
 

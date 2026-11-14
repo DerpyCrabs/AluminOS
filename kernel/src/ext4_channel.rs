@@ -9,6 +9,14 @@ use aluminos_ext4::{Error, FileId, Metadata, DirectoryCursor, DirectoryEntry, Se
 use aluminos_scheduler::{Thread, ThreadId, WaitToken};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+// First reads only: operation IDs contain no inode, path, offset or data.
+// ux_trace's dropped counter must be checked before interpreting missing edges.
+static READ_OBSERVATIONS: AtomicUsize = AtomicUsize::new(0);
+fn read_observation() -> Option<u64> {
+    READ_OBSERVATIONS.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+        |n| (n < 64).then_some(n + 1)).ok().map(|n| n as u64 + 1)
+}
+
 pub(super) struct Mask<'a>(&'a BootstrapHost, Option<InterruptState>);
 impl<'a> Mask<'a> { pub(super) fn new(host: &'a BootstrapHost) -> Self { Self(host, Some(host.disable_interrupts())) } }
 impl Drop for Mask<'_> { fn drop(&mut self) { self.0.restore_interrupts(self.1.take().unwrap()); } }
@@ -409,13 +417,20 @@ impl<'a> Channel<'a> {
     pub fn read_at(&self, thread: &dyn Thread, file: FileId, offset: u64, output: &mut [u8]) -> Result<usize, Error> {
         // One bounded transfer; native callers may retry a short read. An empty
         // read still validates its handle through the owner.
+        let observation = read_observation();
+        if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 80, 0, id, 0); }
         let result = self.call(thread, Request::Read { file, offset, length: output.len().min(aluminos_ext4::MAX_READ_BYTES) });
+        if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 81, 0, id, 0); }
         let _mask = Mask::new(self.host);
-        match result? {
-            SessionEvent::Read(bytes) if bytes.len() <= output.len() => { output[..bytes.len()].copy_from_slice(&bytes); Ok(bytes.len()) },
+        let result = match result {
+            Ok(SessionEvent::Read(bytes)) if bytes.len() <= output.len() => { output[..bytes.len()].copy_from_slice(&bytes); Ok(bytes.len()) },
+            Err(error) => Err(error),
             _ => Err(Error::Corrupt),
-        }
+        };
+        if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 82, 0, id, u64::from(result.is_ok())); }
+        result
     }
+
     pub fn overwrite(&self, thread: &dyn Thread, file: FileId, offset: u64, input: &[u8], seconds: u64, nanos: u32) -> Result<usize, Error> {
         self.write(thread, file, Some(offset), input, seconds, nanos).map(|(bytes, _)| bytes)
     }

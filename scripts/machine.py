@@ -32,6 +32,7 @@ def write_json(path,value):
     pending.write_text(json.dumps(value,indent=2)+'\n');pending.replace(path)
 
 def build():
+    run(['python3','toolchains/cxx/current/bootstrap_sdk.py'])
     # Source and artifact identities make unchanged frontend work incremental.
     shell=ROOT/'ui/shell-web';assets=ROOT/'target/shell-web/dist'
     receipt=ROOT/'target/shell-web/build.json'
@@ -45,11 +46,21 @@ def build():
     environment=dict(os.environ)
     # Private component interfaces; users select the machine, not its parts.
     environment.update(ALUMINOS_CURRENT_ENGINE=selector,
-        ALUMINOS_SHELL_ASSETS=str(assets),
-        ALUMINOS_SHELL_COMPILE_COMMANDS=str(ROOT.parent/'AluminOS-cxx-entry/build/x86_64-browser/compile_commands.json'))
+        ALUMINOS_SHELL_ASSETS=str(assets))
     output=run(['cargo','+nightly-2026-10-26','xtask','build','--machine','mind'],environment)
     fat=Path(next(line.removeprefix('FAT directory: ') for line in reversed(output.splitlines()) if line.startswith('FAT directory: ')))
-    write_json(ROOT/'target/system/mind/build.json',dict(fat=str(fat),files=digest_tree(fat)))
+    receipt=dict(fat=str(fat),files=digest_tree(fat))
+    write_json(ROOT/'target/system/mind/build.json',receipt)
+    publish_build(fat,receipt)
+
+def publish_build(fat,receipt):
+    # Same-filesystem rename: no network relay or second FAT payload copy.
+    stage=ROOT/'target/system/mind'/('incoming-'+str(time.time_ns()))
+    stage.mkdir(parents=True)
+    fat.rename(stage/'fat')
+    write_json(stage/'build.json',receipt)
+    publish(stage)
+
 
 def publish(stage):
     stage=stage.resolve();destination=ROOT/'target/system/mind';destination.mkdir(parents=True,exist_ok=True)

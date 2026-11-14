@@ -15,6 +15,18 @@ def digest(path):
         return hashlib.file_digest(stream,'sha256').hexdigest()
 
 
+def install_benchmark_arguments(image, directory, vsync, gpu_timing, run):
+    from timing import benchmark_arguments
+    arguments = benchmark_arguments(vsync, gpu_timing)
+    argument_file = directory/'benchmark-arguments.txt'
+    argument_file.write_text('\n'.join(arguments)+'\n')
+    run('debugfs','-w','-R','write '+str(argument_file)+' /etc/quake-benchmark.args',str(image),capture_output=True)
+    installed = run('debugfs','-R','cat /etc/quake-benchmark.args',str(image),capture_output=True)
+    if installed.stdout != argument_file.read_bytes():
+        raise ValueError('Linux runtime arguments were not installed')
+    return arguments
+
+
 def timedemo(serial):
     rows=re.findall(r'^\s*(\d+) frames\s+([0-9]+(?:\.[0-9]+)?) seconds\s+([0-9]+(?:\.[0-9]+)?) fps\s*$',serial,re.M)
     if not rows:return None
@@ -24,7 +36,7 @@ def timedemo(serial):
     return dict(frames=int(frames),seconds=seconds,fps=fps)
 
 
-def run(vfio,selector,esp,directory,seconds,pinning):
+def run(vfio,selector,esp,directory,seconds,pinning,vsync,gpu_timing):
     directory.mkdir()
     outcome=dict(success=False,kind='vkquake-linux-timedemo',physical_image_verified=False,physical_audio_verified=False)
     proc=qmp=None
@@ -52,6 +64,9 @@ def run(vfio,selector,esp,directory,seconds,pinning):
         writable=directory/'linux-root.raw'
         subprocess.run(['cp','--reflink=auto','--sparse=always','--',image['root'],str(writable)],check=True)
         writable.chmod(0o644)
+        if image.get('benchmark_arguments_file') != '/etc/quake-benchmark.args':
+            raise ValueError('Linux root must be rebuilt for shared runtime benchmark arguments')
+        outcome['benchmark_arguments'] = install_benchmark_arguments(writable,directory,vsync,gpu_timing,vfio.run)
         outcome['retained_root']=str(writable)
         args=vfio.browser_arguments(vfio.base_arguments(directory,socket),relative_pointer=True)
         # Same machine, CPU features, RAM, input, PCI placement and device pair.
@@ -73,8 +88,7 @@ def run(vfio,selector,esp,directory,seconds,pinning):
                 if proc.poll() is not None or time.monotonic()>deadline:raise RuntimeError('Linux QEMU did not open QMP')
                 time.sleep(.05)
             qmp=vfio.QMP(socket,log)
-            if pinning:vfio.pin_owned_qemu(proc,qmp,pinning,directory)
-            vfio.normalize_owned_qemu_scheduler(proc,qmp,directory)
+            vfio.admit_owned_qemu(proc,qmp,pinning,directory,benchmark=True)
             qmp.call('cont')
             deadline=time.monotonic()+seconds
             quit_sent=False
@@ -84,6 +98,8 @@ def run(vfio,selector,esp,directory,seconds,pinning):
                 measurement=timedemo(serial)
                 if measurement and 'timedemo-timing-end' in serial and not quit_sent:
                     vfio.verify_scheduler(proc.pid,directory/'host-scheduling.json')
+                    from timing import parse
+                    (directory/'frame-timings.json').write_text(json.dumps(parse(serial),indent=2))
                     from input_check import exercise
                     exercise(qmp,lambda:(directory/'serial.log').read_text(errors='replace'),directory)
                     for key in ('q','u','i','t','ret'):
@@ -99,9 +115,9 @@ def run(vfio,selector,esp,directory,seconds,pinning):
                     timings=parse(serial)
                     if timings is None:raise RuntimeError('missing frame timing report')
                     from timing import present_mode
-                    outcome['present_mode']=present_mode(serial,image['vsync'])
+                    outcome['present_mode']=present_mode(serial,vsync)
                     (directory/'frame-timings.json').write_text(json.dumps(timings,indent=2))
-                    gpu=require_gpu(serial,image.get('gpu_timing',False))
+                    gpu=require_gpu(serial,gpu_timing)
                     if gpu is not None:
                         (directory/'gpu-timings.json').write_text(json.dumps(gpu,indent=2))
                         outcome['gpu_timing_verified']=True

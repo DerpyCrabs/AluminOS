@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 """Package the current JS probe and real native dependencies for scripts/remote.sh."""
 import argparse
-import importlib.util
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
-import socket
 import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent))
-from frg_reactivation import apply, flags
+from frg_reactivation import derive, flags, recipe
 sys.path.insert(0, str(HERE))
 from freeze import sha
 from mlibc_bulk_read import derive as derive_bulk_read
@@ -29,35 +28,34 @@ def desktop_configuration(build):
 
 
 def main():
-    if socket.gethostname().split('.')[0] != 'spark-a862':
-        raise SystemExit('Build only on Spark2')
     p = argparse.ArgumentParser(description=__doc__)
-    for name in ('build', 'sdk', 'entry', 'bridge', 'output'):
+    for name in ('build', 'sdk', 'output'):
         p.add_argument('--'+name, type=Path, required=True)
     p.add_argument("--probe", choices=("full", "services", "loop", "video", "storage", "browser"), default="full")
     p.add_argument('--resources', type=Path, help='Prepared current-source directory; package its authenticated resources')
     a = p.parse_args()
     if a.probe == 'browser' and not a.resources:
         p.error('browser entry requires authenticated resources')
-    build, sdk, entry, bridge, output = (getattr(a, n).resolve() for n in ('build','sdk','entry','bridge','output'))
+    build, sdk, output = (getattr(a, n).resolve() for n in ('build','sdk','output'))
+    entry = sdk
     desktop = desktop_configuration(build) if a.probe == 'browser' else False
     output.mkdir(parents=True, exist_ok=False)
-    spec = importlib.util.spec_from_file_location('native_inputs', HERE.parent/'native-inputs.py')
-    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-    records, _ = module.inputs(entry, bridge)
-    records, proof = apply(records, entry)
-    old = {r['name']: Path(r['source']) for r in records}
     llvm = sdk/'host/usr/lib/llvm-19/bin'
-    env = dict(os.environ, LD_LIBRARY_PATH=str(sdk/'host/usr/lib/aarch64-linux-gnu'))
+    env = dict(os.environ, LD_LIBRARY_PATH=str(sdk/('host/usr/lib/' + platform.machine() + '-linux-gnu')))
+    for key in ('CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH'):
+        env.pop(key, None)
     def run(label, command, cwd=None):
         (output/(label+'.command.json')).write_text(json.dumps(dict(argv=list(map(str,command)),cwd=str(cwd)),indent=2)+'\n')
         with (output/(label+'.log')).open('w') as log:
             subprocess.run(list(map(str,command)), cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
-    # Retain the verified allocator correction and rebuild our actual native
-    # glue against the same mlibc internals, including new Rust host services.
-    libc = output/'libc.a'; shutil.copyfile(old['libc.a'], libc)
-    recorded = json.loads((ROOT/'personality/libc/native-entry/evidence/sections-x86_64/04/compile-sysdeps_aluminos_glue.cpp.o.command.json').read_text())
-    options = flags([s.replace('/home/crab/Projects/AluminOS-cxx-entry',str(entry)) for s in recorded['argv']])
+    # Build the ABI bridge from the current allocator recipe and current source.
+    bridge = output/'base-allocator-bridge.o'
+    options = flags(recipe(entry, 'options_internal_generic_allocator.cpp.o'))
+    run('base-bridge', [llvm/'clang++', *options, '-c',
+        ROOT/'personality/libc/runtime/bridge/allocator.cpp', '-o', bridge], entry/'build/x86_64-libc')
+    base, corrected_bridge, proof = derive(entry, entry/'build/x86_64-libc/libc.a', bridge, output/'frg')
+    libc = output/'libc.a'; shutil.copyfile(base, libc)
+    options = flags(recipe(entry, 'sysdeps_aluminos_glue.cpp.o'))
     obj = output/'sysdeps_aluminos_glue.cpp.o'
     run('glue', [llvm/'clang++','-I'+str(ROOT/'personality/libc/include'),'-I'+str(proof.parent/'include'),*options,
         '-c',ROOT/'personality/libc/sysdeps/aluminos/glue.cpp','-o',obj],entry/'build/x86_64-libc')
@@ -84,14 +82,7 @@ def main():
     for name, source in [('options_internal_generic_allocator.cpp.o', derived_allocator),
                          ('options_internal_generic_threads.cpp.o', derived_threads),
                          ('sysdeps_aluminos_sysdeps.cpp.o', derived_sysdeps)]:
-        command_file = ROOT/'personality/libc/native-entry/evidence/sections-x86_64/04'/('compile-'+name+'.command.json')
-        if command_file.exists():
-            command = json.loads(command_file.read_text())['argv']
-        else:
-            rows = json.loads((entry/'build/x86_64-libc/compile_commands.json').read_text())
-            import shlex
-            command = shlex.split(next(row['command'] for row in rows if row['output'] == 'libc.a.p/'+name))
-        compile_options = flags([part.replace('/home/crab/Projects/AluminOS-cxx-entry', str(entry)) for part in command])
+        compile_options = flags(recipe(entry, name))
         compiled = output/name
         run('native-'+name, [llvm/'clang++', '-I'+str(HERE/'services'), '-I'+str(proof.parent/'include'),
             '-I'+str(ROOT/'personality/libc/include'), *compile_options, '-c', source, '-o', compiled], entry/'build/x86_64-libc')
@@ -132,7 +123,7 @@ def main():
     if (build/'Libraries/LibWeb/liblagom-web.a').exists():
         archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in
             ('libxml2.a','libsqlite3.a','libssl.a','libavcodec.a','libavutil.a','libswresample.a')]
-    archives += [libc, old['allocator-bridge.o']]
+    archives += [libc, corrected_bridge]
     data={'schema':1,'kind':'aluminos-current-js-x86_64','inputs':[dict(name=p.name,source=str(p),sha256=sha(p)) for p in archives], 'allocator_proof':str(proof), 'bulk_read_proof':dict(source=str(bulk_proof), sha256=sha(bulk_proof), archive_sha256=sha(libc))}
     data['entry'] = 'ext4-profile' if a.probe == 'storage' else 'browser' if a.probe == 'browser' else 'probe'
     if a.probe == 'browser':

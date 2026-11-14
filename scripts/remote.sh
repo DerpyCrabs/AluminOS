@@ -53,8 +53,8 @@ fi
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
 if [[ -n "$runner_override" ]]; then
     if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && ( "$action" == git-build || "$action" == build ) ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == mind && "$action" != build && "$action" != git-build ]]; then :
+    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$action" == git-build ]]; then :
+    elif [[ "$target" == x86_64 && "$runner_override" == mind && "$action" != git-build ]]; then :
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
@@ -94,9 +94,8 @@ run_one() (
     case "$arch" in
         aarch64) runner=spark-3 ;;
         x86_64)
-            # Cross builds use Spark's pinned SDK.
-            # Device/VFIO execution and x86 host checks use Mind.
-            if [[ "$action" == build || "$action" == git-build ]]; then runner=spark-2; else runner=mind; fi ;;
+            # Mind owns its build tree, publication and device execution.
+            if [[ "$action" == git-build ]]; then runner=spark-2; else runner=mind; fi ;;
     esac
     if [[ -n "$runner_override" ]]; then runner=$runner_override; fi
     if [[ "$runner" == spark-1 ]]; then jobs=2; fi
@@ -153,8 +152,7 @@ if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/
 vfio_pinning=()
 if [[ -n "${6:-}" ]]; then vfio_pinning=(--pinning "$6"); fi
 if [[ "$2" == quake-linux ]]; then
-    python3 toolchains/vkquake/linux_root.py
-    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='vkQuake Linux comparison' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --linux-game target/vkquake-linux/image.json
+    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='vkQuake Linux comparison' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --linux-game target/vkquake-linux/image.json --game-vsync "${ALUMINOS_VKQUAKE_VSYNC:-1}" --game-gpu-timing "${ALUMINOS_VKQUAKE_GPU_TIMING:-0}"
 fi
 if [[ "$2" == quake-linux-build ]]; then
     exec python3 toolchains/vkquake/linux.py
@@ -228,29 +226,6 @@ fi
 "${cargo_command[@]}" xtask "$2" --target "$3" --timeout "$4" "${case_args[@]}"
 REMOTE
     span_record remote_execution "$span_start" "$status"
-    if [[ "$action" == build && "$status" == 0 ]]; then
-        # Keep one incremental relay cache. Checksums ignore regenerated mtimes;
-        # Mind uses its canonical FAT as the delta basis, never prior histories.
-        # Publish the build just produced, never a guessed latest directory.
-        local deploy="$root/target/system/mind/transfer" fat stage deploy_lock
-        mkdir -p "$deploy"
-        exec {deploy_lock}>"$root/target/remote-locks/mind.lock"
-        flock "$deploy_lock"
-        rsync -a "$runner:$remote/target/system/mind/build.json" "$deploy/build.json" || status=1
-        if [[ "$status" == 0 ]]; then
-            fat=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["fat"])' "$deploy/build.json")
-            rsync -ac --delete --stats "$runner:$fat/" "$deploy/fat/" || status=1
-        fi
-        stage="$remote/target/system/mind/incoming-${evidence##*/}"
-        if [[ "$status" == 0 ]]; then
-            ssh "${ssh_options[@]}" mind "mkdir -p '$stage' '$remote/scripts'" &&
-            rsync -a "$deploy/build.json" "mind:$stage/build.json" &&
-            rsync -ac --delete --stats --copy-dest="$remote/target/system/mind/fat" "$deploy/fat/" "mind:$stage/fat/" &&
-            rsync -a "$root/scripts/machine.py" "mind:$remote/scripts/machine.py" &&
-            ssh "${ssh_options[@]}" mind "python3 '$remote/scripts/machine.py' publish '$stage'" || status=1
-        fi
-        exec {deploy_lock}>&-
-    fi
     span_start=$(span_now)
     local collection_status=0
     # Fetch only this invocation's results, never the accumulated run history.

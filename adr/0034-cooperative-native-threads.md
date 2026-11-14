@@ -181,9 +181,9 @@ signatures, impls, blocks and tests (not comments/strings):
 | tests/architecture/src/context_tests.rs | 1 |
 
 Parent owns policy approval/update. The adapter adds no panic authority and no
-permission bypass. `source_gates.py` checks actual main/feature wiring, the real
-three-global query, its use before the Host mask, backend selection, and setup
-mask release before dispatch. These are source checks, not runtime proof.
+permission bypass. The former source-substring checks were removed: they did not
+execute the adapter or establish runtime ordering. Scheduler behavior is checked
+by executable model and integration tests.
 
 ## Evidence
 

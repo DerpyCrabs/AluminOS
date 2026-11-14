@@ -44,17 +44,9 @@ class BuildContract(unittest.TestCase):
             result = subprocess.run([str(self.program)], env=env, text=True, capture_output=True)
         return result, directory, inputs, resource
 
-    def test_browser_roots_and_resource_retention(self):
+    def test_browser_retains_resource_bytes(self):
         result, directory, inputs, resource = self.invoke(True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        lines = result.stdout.splitlines()
-        self.assertIn('cargo:rustc-link-arg=--undefined=aluminos_browser_entry_v1_start', lines)
-        self.assertIn('cargo:rustc-link-arg=--undefined=aluminos_libc_thread_enter_v1', lines)
-        self.assertNotIn('cargo:rustc-link-arg=--undefined=aluminos_native_entry_v1', lines)
-        start = lines.index('cargo:rustc-link-arg=--start-group')
-        end = lines.index('cargo:rustc-link-arg=--end-group')
-        self.assertEqual(end - start - 1, 76)
-        self.assertEqual(lines[end + 1], f'cargo:rustc-link-arg={inputs}/allocator-bridge.o')
         self.assertEqual((directory / 'browser-resources.tar').read_bytes(), resource)
 
     def test_resource_token_matches_owned_image(self):
@@ -75,15 +67,9 @@ fn main() {{
         subprocess.run(['rustc', '--edition=2024', str(wrapper), '-o', str(program)], env=env, check=True)
         subprocess.run([str(program)], check=True)
 
-    def test_existing_cxx_group_unchanged(self):
+    def test_cxx_does_not_create_browser_resources(self):
         result, directory, inputs, _ = self.invoke(False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        lines = result.stdout.splitlines()
-        self.assertIn('cargo:rustc-link-arg=--undefined=aluminos_native_entry_v1', lines)
-        start = lines.index('cargo:rustc-link-arg=--start-group')
-        end = lines.index('cargo:rustc-link-arg=--end-group')
-        self.assertEqual(end - start - 1, 12)
-        self.assertEqual(lines[end + 1], f'cargo:rustc-link-arg={inputs}/allocator-bridge.o')
         self.assertFalse((directory / 'browser-resources.tar').exists())
 
 

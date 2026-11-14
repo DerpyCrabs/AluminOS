@@ -4,6 +4,13 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <threads.h>
+#include <time.h>
+extern void aluminos_nvk_dispatch_profile_begin(void);
+extern void aluminos_nvk_dispatch_profile_end(void);
+static atomic_uint clock_reads;
+int mock_profile_clock(clockid_t id,struct timespec *out) {
+ assert(id==CLOCK_MONOTONIC);out->tv_sec=0;out->tv_nsec=atomic_fetch_add(&clock_reads,1)+1;return 0;
+}
 #include "nvk_native_dispatch.h"
 static _Thread_local size_t current_home, creation_home = SIZE_MAX;
 static atomic_int live_threads, inside, calls;
@@ -37,7 +44,9 @@ static int client(void *p) {
  }
  return 0;
 }
-int main(void) {
+int main(int argc,char **argv) {
+ (void)argv;
+ if(argc>1)aluminos_nvk_dispatch_profile_begin();
  creation_home=3;fail_create=1;assert(!aluminos_nvk_dispatch_create((void*)42));assert(creation_home==3);fail_create=0;
  for(int round=0;round<4;round++) {
   struct aluminos_nvk_dispatch *d=aluminos_nvk_dispatch_create((void*)42);assert(d);assert(creation_home==3);
@@ -49,6 +58,8 @@ int main(void) {
   assert(!aluminos_nvk_dispatch_finish());
   aluminos_nvk_dispatch_destroy(d);
  }
+ if(argc>1){aluminos_nvk_dispatch_profile_end();assert(atomic_load(&clock_reads)>0);}
+ else assert(!atomic_load(&clock_reads));
  assert(atomic_load(&calls)==1204);
  assert(created_threads==13); /* one service plus twelve clients */
  assert(aluminos_nvk_dispatch_finish());assert(!atomic_load(&live_threads));

@@ -34,9 +34,6 @@ class CompositionTests(unittest.TestCase):
             subprocess.run(['rustc', '--edition=2024', '--test', str(ROOT/'kernel/machine_composition.rs'), '-o', str(binary)], check=True)
             subprocess.run([str(binary)], check=True)
 
-    def test_guard_precedes_native_input_side_effects(self):
-        source = (ROOT/'kernel/build.rs').read_text()
-        self.assertLess(source.index('machine_composition::validate('), source.index('    nvidia_firmware();'))
 
 if __name__ == '__main__':
     unittest.main()

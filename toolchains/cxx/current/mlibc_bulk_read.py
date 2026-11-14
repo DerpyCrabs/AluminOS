@@ -3,13 +3,13 @@
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import shlex
 import shutil
 import subprocess
 
 HERE = Path(__file__).resolve().parent
-RECORDED = '/home/crab/Projects/AluminOS-cxx-entry'
 MEMBER = 'options_ansi_generic_file-io.cpp.o'
 SOURCE = 'native-source/mlibc/options/ansi/generic/file-io.cpp'
 PATCH = HERE/'mlibc-bulk-read.patch'
@@ -24,18 +24,17 @@ def derive(archive, entry, output, frg_include):
     rows = [r for r in json.loads(database.read_text()) if r['output'] == 'libc.a.p/'+MEMBER]
     if len(rows) != 1:
         raise ValueError('missing or ambiguous mlibc compile recipe')
-    recipe = HERE.parents[2]/'personality/libc/native-entry/evidence/sections-x86_64/04'/('compile-'+MEMBER+'.command.json')
-    argv = json.loads(recipe.read_text())['argv']
+    from frg_reactivation import recipe
+    argv = recipe(entry, MEMBER)
     frg_include = Path(frg_include).resolve()
     if not argv or Path(argv[argv.index('-c')+1]).name != 'file-io.cpp':
         raise ValueError('unexpected mlibc source recipe')
-    argv = [v.replace(RECORDED, str(entry)) for v in argv]
     compiler = entry/'host/usr/lib/llvm-19/bin/clang++'
     ar = compiler.with_name('llvm-ar')
     objcopy = compiler.with_name('llvm-objcopy')
     if Path(argv[0]) != compiler or '--target=x86_64-unknown-aluminos' not in argv or '-mcmodel=kernel' not in argv:
         raise ValueError('unexpected mlibc compiler')
-    identity = {str(p):sha(p) for p in (archive, source, database, recipe, compiler, ar, objcopy, PATCH, Path(__file__), HERE/'test_mlibc_bulk_read.py', HERE/'test-mlibc-bulk-read.cpp')}
+    identity = {str(p):sha(p) for p in (archive, source, database, compiler, ar, objcopy, PATCH, Path(__file__), HERE/'test_mlibc_bulk_read.py', HERE/'test-mlibc-bulk-read.cpp')}
     identity['frg_include'] = str(frg_include)
     manifest = output/'mlibc-bulk-read.json'
     if manifest.exists():
@@ -43,7 +42,7 @@ def derive(archive, entry, output, frg_include):
         if previous['identity'] == identity and sha(output/'libc.a') == previous['archive_sha256'] and all(Path(p).is_file() and sha(p)==h for p,h in previous.get('dependencies',{}).items()):
             return output/'libc.a', manifest
     output.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, LD_LIBRARY_PATH=str(entry/'host/usr/lib/aarch64-linux-gnu'))
+    env = dict(os.environ, LD_LIBRARY_PATH=str(entry/('host/usr/lib/' + platform.machine() + '-linux-gnu')))
     for key in ('CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH'):
         env.pop(key, None)
     cwd = database.parent

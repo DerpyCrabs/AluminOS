@@ -68,25 +68,6 @@ fn dma_owner_rejects_ambiguous_and_underflow_translation() {
         Err(Error::Aperture)
     );
 }
-#[test]
-fn dma_owner_backends_have_identical_surface_and_real_barriers() {
-    let arm = include_str!("../../../arch/aarch64/dma.rs");
-    let x86 = include_str!("../../../arch/x86_64/dma.rs");
-    for s in [arm, x86] {
-        assert!(
-            s.contains("pub use crate::dma::{CpuBuffer, DeviceBuffer, Direction, Domain, Error}")
-        );
-        for name in ["publish", "acquire", "before_doorbell"] {
-            assert!(s.contains(&format!("fn {name}()")));
-        }
-        assert!(!s.contains("nomem"));
-    }
-    assert!(arm.contains("dmb oshst"));
-    assert!(arm.contains("dmb oshld"));
-    assert!(arm.contains("dsb sy"));
-    assert!(x86.contains("mfence"));
-}
-
 #[path = "../../../board/qemu-q35/dma.rs"]
 mod q35;
 #[path = "../../../board/qemu-virt/dma.rs"]

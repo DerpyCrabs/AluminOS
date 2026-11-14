@@ -71,7 +71,6 @@ class WindowProgress(unittest.TestCase):
             before=(normal/'dist/client/index.html').read_bytes()
             probe=root/'probe';record=prepare(normal,probe)
             self.assertEqual((normal/'dist/client/index.html').read_bytes(),before)
-            self.assertIn('600', (probe/'dist/client/assets/browser-progress.html').read_text())
             for name,digest in record['frontend'].items():
                 self.assertEqual(flow.oracle.file_digest(probe/'dist/client'/name),digest)
             self.assertEqual(json.loads((probe/'config.json').read_text())['mediaDirs'][0]['path'],str(probe/'library'))

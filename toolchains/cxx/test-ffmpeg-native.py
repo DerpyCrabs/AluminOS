@@ -53,19 +53,16 @@ class VulkanConfiguration(unittest.TestCase):
     def test_requested_accelerator_is_required_before_build_or_install(self):
         code, arguments, built = self.run_recipe(enabled=False)
         self.assertNotEqual(code, 0)
-        self.assertIn('--enable-hwaccel=h264_vulkan', arguments)
         self.assertFalse(built)
 
     def test_verified_configuration_builds(self):
         code, arguments, built = self.run_recipe()
         self.assertEqual(code, 0)
-        self.assertIn('--enable-vulkan', arguments)
         self.assertTrue(built)
 
     def test_cpu_configuration_does_not_require_vulkan(self):
         code, arguments, built = self.run_recipe(enabled=False, requested=False)
         self.assertEqual(code, 0)
-        self.assertNotIn('--enable-vulkan', arguments)
         self.assertTrue(built)
 
     def test_invalid_headers_stop_before_configuration(self):

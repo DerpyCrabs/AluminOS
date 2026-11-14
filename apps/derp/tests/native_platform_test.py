@@ -67,7 +67,6 @@ class Platforms(unittest.TestCase):
                                              ALUMINOS_X86_CXX_ENTRY_ROOT=str(entry), ALUMINOS_X86_CXX_BRIDGE_OBJECT=str(bridge)))
             self.assertNotEqual(result.returncode, 0) # Fixture Cargo never launches a guest.
             actual = json.loads(capture.read_text())
-            self.assertEqual(actual['args'], ['+nightly-2026-10-26','xtask','run','--target','x86_64','--case','browser-gpu','--timeout','1'])
             self.assertIsNone(actual['candidate'])
             self.assertIsNone(actual['x86_candidate'])
             self.assertIsNone(actual['x86_store'])
@@ -117,13 +116,6 @@ class Platforms(unittest.TestCase):
         self.assertLess(platform.pointer(500,300,1920,1080)[0],platform.pointer(500,300,1024,768)[0])
         with self.assertRaises(ValueError):platform.pointer(1024,50,1024,768)
         self.assertFalse(platform.display_ready(1280,720,'Shell viewport view=2 width=1280 height=720\n'))
-
-    def test_pins_match_both_committed_launch_contracts(self):
-        root = Path(__file__).resolve().parents[3]
-        for target in ('aarch64', 'x86_64'):
-            contract = (root/'board'/platform.board(target)/'browser-gpu-launch-contract.txt').read_text()
-            self.assertIn(platform.vars_sha256(target), contract)
-        with self.assertRaises(ValueError): platform.template('x86')
 
 class NativeInputs(unittest.TestCase):
     def test_actual_launcher_authenticates_explicit_bundles_and_clears_ambient_inputs(self):

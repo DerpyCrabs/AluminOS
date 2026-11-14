@@ -3,9 +3,11 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -34,6 +36,9 @@ def main():
     environment = dict(os.environ)
     for key in ('CPATH','C_INCLUDE_PATH','CPLUS_INCLUDE_PATH','LIBRARY_PATH','CFLAGS','CXXFLAGS','CPPFLAGS','LDFLAGS','PKG_CONFIG_SYSROOT_DIR','PKG_CONFIG_LIBDIR','LD_LIBRARY_PATH'):
         environment.pop(key, None)
+    llvm = ROOT/'target/current-sdk/host/usr/lib/llvm-19/bin'
+    environment.update(CC=str(llvm/'clang'), CXX=str(llvm/'clang++'), AR=str(llvm/'llvm-ar'))
+    result['compiler'] = subprocess.check_output([str(llvm/'clang'),'--version'],text=True).strip()
     prefix = work/'install'
     environment['PKG_CONFIG_PATH'] = str(prefix/'lib/pkgconfig')
     environment['PATH'] = str(Path.home()/'.cargo/bin')+':'+environment['PATH']
@@ -49,9 +54,12 @@ def main():
             print('\n'.join(log.read_text(errors='replace').splitlines()[-30:]), flush=True)
             raise RuntimeError('Linux build failed: '+str(log))
 
+    from prepare import reconcile, source_archive
     sources = {}
+    archives = {}
     for component, pin in pins.items():
-        archive = work/(component+'.tar.gz')
+        archive = source_archive(ROOT, pin) if component == 'vkquake' else work/(component+'.tar.gz')
+        archives[component] = archive
         if not archive.exists():
             pending = archive.with_suffix('.download')
             run(['curl','-fL','--max-time','180',pin['url'],'-o',pending], 190)
@@ -69,9 +77,9 @@ def main():
                     tar.extractall(temporary, filter='data')
                 (Path(temporary)/roots.pop()).rename(source)
         sources[component] = source
-    from prepare import reconcile
-    result.update(reconcile(work/"vkquake.tar.gz", sources["vkquake"], pins["vkquake"],
+    result.update(reconcile(archives["vkquake"], sources["vkquake"], pins["vkquake"],
         [ROOT/"toolchains/vkquake/benchmark.patch",ROOT/"toolchains/vkquake/lifecycle.patch"]))
+    run([sys.executable, ROOT/'toolchains/vkquake/test_measurement_boundary.py', sources['vkquake'], invocation/'measurement-boundary'])
     venv = work/'python'
     requirements = 'Mako==1.3.10\nPyYAML==6.0.3\n'
     stamp = venv/'aluminos-requirements'
@@ -83,7 +91,16 @@ def main():
     environment['PYTHONPATH'] = subprocess.check_output([
         str(venv/'bin/python'),'-c','import sysconfig; print(sysconfig.get_path("purelib"))'],text=True).strip()
     sdl_build = work/'sdl-build'
-    run(['cmake','-S',sources['sdl'],'-B',sdl_build,'-G','Ninja',
+    cmake_setup = ['cmake']
+    cache=sdl_build/'CMakeCache.txt'
+    if cache.exists():
+        previous=dict(re.findall(r'^CMAKE_(C|CXX)_COMPILER:[^=]+=(.+)$',cache.read_text(),re.M))
+        if previous.get('C')!=environment['CC'] or previous.get('CXX')!=environment['CXX']:
+            # CMake's automatic compiler-change reset drops the supplied profile.
+            # Clear that old cache first, then apply the complete profile once.
+            cmake_setup.append('--fresh')
+    run(cmake_setup+['-S',sources['sdl'],'-B',sdl_build,'-G','Ninja',
+         '-DCMAKE_C_COMPILER='+environment['CC'],'-DCMAKE_CXX_COMPILER='+environment['CXX'],
          '-DCMAKE_BUILD_TYPE=Release','-DCMAKE_INSTALL_PREFIX='+str(prefix),'-DCMAKE_INSTALL_LIBDIR=lib',
          '-DSDL_SHARED=ON','-DSDL_STATIC=OFF','-DSDL_TESTS=OFF','-DSDL_TEST_LIBRARY=OFF',
          '-DSDL_X11=ON','-DSDL_WAYLAND=OFF','-DSDL_KMSDRM=ON','-DSDL_VULKAN=ON',
@@ -105,7 +122,13 @@ def main():
             environment['PATH'] = str(tools/'bin')+':'+environment['PATH']
         build = work/(component+'-build')
         setup = ['meson','setup']
-        if (build/'meson-private/coredata.dat').exists(): setup.append('--reconfigure')
+        if (build/'meson-private/coredata.dat').exists():
+            compilers = json.loads((build/'meson-info/intro-compilers.json').read_text())['host']
+            # Meson retains its compiler across reconfigure; replace the cache
+            # once when migrating the same build directory to the shared SDK.
+            same = all(compilers.get(language,{}).get('exelist') == [environment[key]]
+                       for language,key in (('c','CC'),('cpp','CXX')) if language in compilers)
+            setup.append('--reconfigure' if same else '--wipe')
         run(setup+[build,sources[component],'--prefix',prefix,'--libdir','lib','--buildtype=release',*options])
         run(['ninja','-C',build,'-j4'])
         if component == 'mesa': run(['meson','install','-C',build])
@@ -113,6 +136,8 @@ def main():
     (invocation/'result.json').write_text(json.dumps(result,indent=2)+'\n')
     (work/'build.json').write_text(json.dumps(result,indent=2)+'\n')
     print('Linux comparison build: '+str(work/'build.json'), flush=True)
+    from linux_root import prepare
+    prepare(work, invocation)
 
 if __name__ == '__main__':
     main()

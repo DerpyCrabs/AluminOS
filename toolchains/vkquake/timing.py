@@ -5,6 +5,14 @@ import re
 import statistics
 
 
+def frame_distribution(intervals):
+    ordered=sorted(intervals)
+    count=len(ordered)
+    return dict(min=ordered[0]*1000,median=statistics.median(ordered)*1000,
+                p95=ordered[math.ceil(count*.95)-1]*1000,
+                p99=ordered[math.ceil(count*.99)-1]*1000,max=ordered[-1]*1000)
+
+
 def parse(serial):
     headers=re.findall(r'^timedemo-timing frames=(\d+) samples=(\d+) overflow=([01]) width=(\d+) height=(\d+) vsync=([01]) msaa=(\d+) seconds=([0-9.]+)$',serial,re.M)
     if not headers:return None
@@ -21,10 +29,14 @@ def parse(serial):
         intervals.append(sample)
     if not math.isfinite(seconds) or seconds<=0 or not math.isclose(sum(intervals),seconds,rel_tol=1e-7,abs_tol=count*1e-9):
         raise ValueError('frame intervals do not cover the measured duration')
-    ordered=sorted(intervals)
-    return dict(frames=frames,seconds=seconds,fps=frames/seconds,width=width,height=height,vsync=vsync,msaa=msaa,
-                frame_ms=dict(min=ordered[0]*1000,median=statistics.median(ordered)*1000,
-                              p95=ordered[math.ceil(count*.95)-1]*1000,p99=ordered[math.ceil(count*.99)-1]*1000,max=ordered[-1]*1000),
+    # Keep the first captured interval explicit. The steady reporting window
+    # is precisely ordinals 1..N-1, with no additional trimming or warmup.
+    steady=intervals[1:]
+    return dict(first_frame_ms=intervals[0]*1000, percentile_method='nearest-rank', frames=frames,seconds=seconds,fps=frames/seconds,width=width,height=height,vsync=vsync,msaa=msaa,
+                frame_ms=frame_distribution(intervals),
+                steady_start_ordinal=1,steady_frames=len(steady),
+                steady_frame_ms=frame_distribution(steady) if steady else None,
+                steady_fps=len(steady)/sum(steady) if steady and sum(steady)>0 else None,
                 intervals_seconds=intervals)
 
 
@@ -75,6 +87,8 @@ def parse_gpu(serial):
     if phases is not None:report['cpu_phases']=phases
     progs=parse_progs_phases(serial)
     if progs is not None:report['progs_phases']=progs
+    bounds=parse_host_bounds(serial)
+    if bounds is not None:report['host_bounds']=bounds
     return report
 
 
@@ -165,10 +179,39 @@ def parse_progs_phases(serial):
     start=lines.index(headers[0]);end=lines.index('timedemo-progs-phases-end');count=int(m[1]);rows=[]
     if end-start-1!=count:raise ValueError('progs phase coverage mismatch')
     for i,line in enumerate(lines[start+1:end]):
-        m=re.fullmatch(r'timedemo-progs-phase attempt=(\d+) filename=([A-Za-z0-9_./-]+) bytes=(\d+) success=([01]) complete=1 total_ms=([0-9.]+) file_ms=([0-9.]+) checksum_ms=([0-9.]+) vmprep_ms=([0-9.]+)',line)
+        m=re.fullmatch(r'timedemo-progs-phase attempt=(\d+) filename=([A-Za-z0-9_./-]+) bytes=(\d+) success=([01]) complete=1 total_ms=([0-9.]+) file_ms=([0-9.]+) checksum_ms=([0-9.]+) vmprep_ms=([0-9.]+)(?: file_complete=1 open_ms=([0-9.]+) alloc_ms=([0-9.]+) read_ms=([0-9.]+) close_ms=([0-9.]+))?',line)
         if not m or int(m[1])!=i:raise ValueError('invalid or incomplete progs phase')
-        values=list(map(float,m.groups()[4:]))
+        values=list(map(float,m.groups()[4:8]))
         if not all(math.isfinite(v) and v>=0 for v in values) or abs(values[0]-sum(values[1:]))>0.000002:
             raise ValueError('inconsistent progs phase duration')
         rows.append(dict(filename=m[2],bytes=int(m[3]),success=m[4]=='1',**dict(zip(('total_ms','file_ms','checksum_ms','vmprep_ms'),values))))
+        if m[9] is not None:
+            stages=list(map(float,m.groups()[8:12]))
+            if not all(math.isfinite(v) and v>=0 for v in stages) or sum(stages)>values[1]+0.000003:
+                raise ValueError('inconsistent COM_LoadFile phase duration')
+            rows[-1]['load_file_ms']=dict(zip(('open','alloc','read','close'),stages))
+    return rows
+
+
+def parse_host_bounds(serial):
+    """Absolute process-clock boundaries; never join GPU ordinals by position."""
+    lines=serial.splitlines()
+    headers=[x for x in lines if x.startswith('timedemo-host-bounds count=')]
+    if not headers:return None
+    m=re.fullmatch(r'timedemo-host-bounds count=(\d+) clock=Sys_DoubleTime units=seconds',headers[0])
+    if len(headers)!=1 or not m or lines.count('timedemo-host-bounds-end')!=1:
+        raise ValueError('invalid host boundary report')
+    count=int(m[1]);start=lines.index(headers[0]);end=lines.index('timedemo-host-bounds-end')
+    if not 0<count<=65536 or end-start-1!=count:raise ValueError('host boundary coverage mismatch')
+    rows=[]
+    for i,line in enumerate(lines[start+1:end]):
+        m=re.fullmatch(r'timedemo-host-bound (\d+) host_frame=(\d+) begin=([0-9.]+) end=([0-9.]+)',line)
+        if not m or int(m[1])!=i:raise ValueError('invalid host boundary row')
+        begin,finish=map(float,m.groups()[2:])
+        if not all(math.isfinite(x) for x in (begin,finish)) or finish<begin:
+            raise ValueError('invalid host boundary clock')
+        if rows and (int(m[2])!=rows[-1]['host_frame']+1 or begin<rows[-1]['end_seconds']):
+            raise ValueError('nonmonotonic host boundaries')
+        rows.append(dict(host_frame=int(m[2]),begin_seconds=begin,end_seconds=finish,
+                         outer_gap_ms=None if not rows else (begin-rows[-1]['end_seconds'])*1000))
     return rows

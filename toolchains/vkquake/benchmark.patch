@@ -1,10 +1,12 @@
 --- a/Quake/cl_demo.c
 +++ b/Quake/cl_demo.c
-@@ -27,6 +27,15 @@
+@@ -27,6 +27,17 @@
  static void CL_FinishTimeDemo (void);
  
  static char name[MAX_OSPATH];
 +
++void Host_BeginCPUPhases (void);
++void Host_PrintCPUPhases (void);
 +void GL_TimeDemoGPUBegin (void);
 +void GL_TimeDemoGPUEnd (void);
 +
@@ -16,7 +18,7 @@
  
  /*
  ==============================================================================
-@@ -111,6 +120,17 @@
+@@ -111,6 +122,17 @@
  			// so the bogus time on the first frame doesn't count
  			if (host_framecount == cls.td_startframe + 1)
  				cls.td_starttime = realtime;
@@ -34,16 +36,18 @@
  		}
  		else if (cls.demoseeking)
  		{
-@@ -759,6 +779,16 @@
+@@ -759,6 +781,18 @@
  	if (!time)
  		time = 1;
++	const double measured_seconds = realtime - cls.td_starttime;
++	GL_TimeDemoGPUEnd (); // stop capture before any report output; timer already saved
  	Con_Printf ("%i frames %5.1f seconds %5.1f fps\n", frames, time, frames / time);
-+	GL_TimeDemoGPUEnd (); // timer captured above; workers/fences retire outside measurement
++	Host_PrintCPUPhases ();
 +	if (td_capture)
 +	{
 +		Con_Printf ("timedemo-timing frames=%d samples=%u overflow=%d width=%d height=%d vsync=%g msaa=%g seconds=%.9f\n",
 +			frames, td_intervals_count, td_overflow, vid.width, vid.height,
-+			Cvar_VariableValue("vid_vsync"), Cvar_VariableValue("vid_fsaa"), realtime - cls.td_starttime);
++			Cvar_VariableValue("vid_vsync"), Cvar_VariableValue("vid_fsaa"), measured_seconds);
 +		for (unsigned i = 0; i < td_intervals_count; ++i)
 +			Con_Printf ("timedemo-frame %u %.9f\n", i, td_intervals[i]);
 +		Con_Printf ("timedemo-timing-end\n");
@@ -51,12 +55,13 @@
  }
  
  /*
-@@ -786,6 +816,9 @@
+@@ -786,6 +819,10 @@
  	// cls.td_starttime will be grabbed at the second frame of the demo, so
  	// all the loading time doesn't get counted
  
 +	td_capture = COM_CheckParm("-timedemo-frametimes") != 0;
 +	td_intervals_count = 0;td_started = false;td_overflow = false;
++	Host_BeginCPUPhases ();
 +	GL_TimeDemoGPUBegin ();
  	cls.timedemo = true;
  	cls.td_startframe = host_framecount;
@@ -182,7 +187,7 @@
  
  	R_CollectDynamicBufferGarbage ();
  	R_CollectMeshBufferGarbage ();
-@@ -3132,6 +3188,59 @@
+@@ -3132,6 +3188,63 @@
  		Task_Join (prev_end_rendering_task, TASK_TIMEOUT_INFINITE);
  		prev_end_rendering_task = INVALID_TASK_HANDLE;
  	}
@@ -191,6 +196,8 @@
 +/* Capture all rendered submissions during a demo, including warmup. GPU elapsed
 + * is TOP->BOTTOM queue timeline time, excluding WSI; it is not shader busy time.
 + * Fence milliseconds measure CPU slot-reuse waits, not total CPU frame time. */
++extern void aluminos_nvk_dispatch_profile_begin (void) __attribute__((weak));
++extern void aluminos_nvk_dispatch_profile_end (void) __attribute__((weak));
 +void GL_TimeDemoGPUBegin (void)
 +{
 +	if (!td_gpu_enabled)
@@ -200,6 +207,7 @@
 +	td_gpu_overflow = false;
 +	for (unsigned i = 0; i < DOUBLE_BUFFERED; ++i)
 +		td_gpu_slot[i] = TD_GPU_NO_SAMPLE;
++	if (COM_CheckParm ("-timedemo-dispatch-latency") && aluminos_nvk_dispatch_profile_begin) aluminos_nvk_dispatch_profile_begin ();
 +	td_gpu_active = true;
 +}
 +
@@ -209,6 +217,7 @@
 +		return;
 +	GL_SynchronizeEndRenderingTask ();
 +	td_gpu_active = false;
++	if (COM_CheckParm ("-timedemo-dispatch-latency") && aluminos_nvk_dispatch_profile_end) aluminos_nvk_dispatch_profile_end ();
 +	/* Timedemo has already saved its duration. Drain only outstanding captured
 +	 * slots here, never add a wait to the measured rendering path. */
 +	for (unsigned i = 0; i < DOUBLE_BUFFERED; ++i)
@@ -304,3 +313,305 @@
  	Cvar_RegisterVariable (&vid_fullscreen); // johnfitz
  	Cvar_RegisterVariable (&r_width);
  	Cvar_RegisterVariable (&r_height);
+--- a/Quake/host.c
++++ b/Quake/host.c
+@@ -52,6 +52,96 @@
+ double oldrealtime;		  // last frame run
+ 
+ int host_framecount;
++
++/* Diagnostic only: all completed measured timedemo intervals; never print in-frame. */
++static struct {double begin, end, pre, key_input, cbuf, net, csprogs, input_cmd, server, csqc, demo, screen, post, draw_wait; int host_frame;} phase[65536];
++static int phase_slot = -1;
++static unsigned phase_count;
++static qboolean phase_enabled;
++/* Main-thread PR_LoadProgs diagnostics; bounded to first measured frame. */
++static struct { char filename[MAX_QPATH]; double start, mark, file, checksum, total, file_mark, open, alloc, read, close; int bytes, success, complete, file_complete; } progs_phase[3];
++static unsigned progs_phase_count;
++int Host_ProgsPhaseBegin (const char *filename)
++{
++    if (!phase_enabled || phase_slot != 0 || progs_phase_count >= 3) return -1;
++    int slot = progs_phase_count++;
++    q_strlcpy (progs_phase[slot].filename, filename, sizeof progs_phase[slot].filename);
++    progs_phase[slot].start = Sys_DoubleTime ();
++    return slot;
++}
++void Host_ProgsPhaseMark (int slot, int stage, int bytes)
++{
++    if (slot < 0) return;
++    double now = Sys_DoubleTime ();
++    if (stage == 0) progs_phase[slot].mark = now;
++    if (stage == 1) { progs_phase[slot].file = now - progs_phase[slot].mark; progs_phase[slot].bytes = bytes; }
++    if (stage == 2) progs_phase[slot].mark = now;
++    if (stage == 3) progs_phase[slot].checksum = now - progs_phase[slot].mark;
++}
++/* COM_LoadFile records only the currently measured PR_LoadProgs request.
++ * Keep samples in memory: console output would perturb this frame. */
++int Host_ProgsFileBegin (const char *filename)
++{
++    if (!phase_enabled || phase_slot != 0 || !progs_phase_count) return -1;
++    int slot = progs_phase_count - 1;
++    if (progs_phase[slot].complete || strcmp (filename, progs_phase[slot].filename)) return -1;
++    progs_phase[slot].file_mark = Sys_DoubleTime ();
++    return slot;
++}
++void Host_ProgsFileMark (int slot, int stage, int missing)
++{
++    if (slot < 0) return;
++    double now = Sys_DoubleTime ();
++    double elapsed = now - progs_phase[slot].file_mark;
++    if (stage == 0) progs_phase[slot].open = elapsed;
++    if (stage == 1) progs_phase[slot].alloc = elapsed;
++    if (stage == 2) progs_phase[slot].read = elapsed;
++    if (stage == 3) progs_phase[slot].close = elapsed;
++    progs_phase[slot].file_mark = now;
++    if (missing || stage == 3) progs_phase[slot].file_complete = 1;
++}
++void Host_ProgsPhaseEnd (int slot, int success)
++{
++    if (slot < 0) return;
++    progs_phase[slot].total = Sys_DoubleTime () - progs_phase[slot].start;
++    progs_phase[slot].success = success;
++    progs_phase[slot].complete = 1;
++}
++void Host_BeginCPUPhases (void) { phase_enabled = COM_CheckParm ("-timedemo-gputimes") != 0; phase_count = 0; phase_slot = -1; progs_phase_count = 0; memset (progs_phase, 0, sizeof progs_phase); }
++int Host_PhaseActive (void) { return phase_slot >= 0; }
++void Host_PhaseWait (double elapsed)
++{
++    if (phase_slot >= 0)
++    {
++        phase[phase_slot].draw_wait += elapsed;
++    }
++}
++void Host_PrintCPUPhases (void)
++{
++    if (!phase_enabled) return;
++    Con_Printf ("timedemo-progs-phases count=%u capacity=3 frame_slot=0 units=ms\n", progs_phase_count);
++    for (unsigned i = 0; i < progs_phase_count; ++i)
++        Con_Printf ("timedemo-progs-phase attempt=%u filename=%s bytes=%d success=%d complete=%d total_ms=%.6f file_ms=%.6f checksum_ms=%.6f vmprep_ms=%.6f file_complete=%d open_ms=%.6f alloc_ms=%.6f read_ms=%.6f close_ms=%.6f\n",
++            i, progs_phase[i].filename, progs_phase[i].bytes, progs_phase[i].success, progs_phase[i].complete,
++            progs_phase[i].total * 1000, progs_phase[i].file * 1000, progs_phase[i].checksum * 1000,
++            progs_phase[i].complete ? (progs_phase[i].total - progs_phase[i].file - progs_phase[i].checksum) * 1000 : 0,
++            progs_phase[i].file_complete, progs_phase[i].open * 1000, progs_phase[i].alloc * 1000,
++            progs_phase[i].read * 1000, progs_phase[i].close * 1000);
++    Con_Printf ("timedemo-progs-phases-end\n");
++    Con_Printf ("timedemo-cpu-phases count=%u capacity=65536 scope=completed-host-iterations\n", phase_count);
++    for (unsigned i = 0; i < phase_count; ++i)
++        Con_Printf ("timedemo-cpu-phase %u host_frame=%d td_startframe=%d pre=%.6f key_input=%.6f cbuf=%.6f net=%.6f csprogs=%.6f input_cmd=%.6f server=%.6f csqc=%.6f demo=%.6f screen=%.6f post=%.6f draw_wait=%.6f\n",
++            i, phase[i].host_frame, cls.td_startframe, phase[i].pre * 1000, phase[i].key_input * 1000, phase[i].cbuf * 1000,
++            phase[i].net * 1000, phase[i].csprogs * 1000, phase[i].input_cmd * 1000,
++            phase[i].server * 1000, phase[i].csqc * 1000, phase[i].demo * 1000, phase[i].screen * 1000,
++            phase[i].post * 1000, phase[i].draw_wait * 1000);
++    Con_Printf ("timedemo-cpu-phases-end\n");
++    Con_Printf ("timedemo-host-bounds count=%u clock=Sys_DoubleTime units=seconds\n", phase_count);
++    for (unsigned i = 0; i < phase_count; ++i)
++        Con_Printf ("timedemo-host-bound %u host_frame=%d begin=%.9f end=%.9f\n", i, phase[i].host_frame, phase[i].begin, phase[i].end);
++    Con_Printf ("timedemo-host-bounds-end\n");
++}
++
+ 
+ int minimum_memory;
+ 
+@@ -1179,8 +1241,12 @@
+ 	static double time3 = 0;
+ 	double		  pass1, pass2, pass3;
+ 
++
+ 	if (setjmp (host_abortserver))
+-		return; // something bad happened, or the server disconnected
++	{
++        phase_slot = -1;
++		return;
++    } // something bad happened, or the server disconnected
+ 
+ 	// keep the random time dependent
+ 	COM_Rand ();
+@@ -1189,6 +1255,13 @@
+ 	accumtime += host_netinterval ? CLAMP (0, time, 0.2) : 0; // for renderer/server isolation
+ 	if (!Host_FilterTime (time))
+ 		return; // don't run too fast, or packets will flood out
++    phase_slot = phase_enabled && cls.timedemo && host_framecount >= cls.td_startframe + 1 &&
++        host_framecount - cls.td_startframe - 1 < 65536 ? host_framecount - cls.td_startframe - 1 : -1;
++    if (phase_slot >= 0) { memset (&phase[phase_slot], 0, sizeof phase[phase_slot]); phase[phase_slot].host_frame = host_framecount; }
++    double phase_start = phase_slot >= 0 ? Sys_DoubleTime () : 0;
++    if (phase_slot >= 0) phase[phase_slot].begin = phase_start;
++    double phase_mark = phase_start;
++
+ 
+ 	if (host_speeds.value)
+ 		time3 = Sys_DoubleTime ();
+@@ -1211,15 +1283,19 @@
+ 	Host_GetConsoleCommands ();
+ 
+ 	// process console commands
++    if (phase_slot >= 0) { double now = Sys_DoubleTime (); phase[phase_slot].key_input = now - phase_mark; phase_mark = now; }
+ 	Cbuf_Execute ();
+ 	if (host_framecount == 0)
+ 		SCR_EndStartupLoadingPlaque ();
+ 
++    if (phase_slot >= 0) { double now = Sys_DoubleTime (); phase[phase_slot].cbuf = now - phase_mark; phase_mark = now; }
+ 	NET_Poll ();
+ 
++    if (phase_slot >= 0) { double now = Sys_DoubleTime (); phase[phase_slot].net = now - phase_mark; phase_mark = now; }
+ 	if (cl.sendprespawn)
+ 	{
+ 		CL_LoadCSProgs ();
++
+ 
+ 		cl.sendprespawn = false;
+ 		MSG_WriteByte (&cls.message, clc_stringcmd);
+@@ -1227,10 +1303,12 @@
+ 		vid.recalc_refdef = true;
+ 	}
+ 
++    if (phase_slot >= 0) { double now = Sys_DoubleTime (); phase[phase_slot].csprogs = now - phase_mark; phase_mark = now; }
+ 	CL_AccumulateCmd ();
+ 	M_UpdateMouse ();
+ 
+ 	// Run the server+networking (client->server->client), at a different rate from everyt
++    if (phase_slot >= 0) { double now = Sys_DoubleTime (); phase[phase_slot].input_cmd = now - phase_mark; phase_mark = now; }
+ 	while ((host_netinterval == 0) || (accumtime >= host_netinterval))
+ 	{
+ 		double realframetime = host_frametime;
+@@ -1274,6 +1352,7 @@
+ 			break;
+ 	}
+ 
++    if (phase_slot >= 0) { double now = Sys_DoubleTime (); phase[phase_slot].server = now - phase_mark; phase_mark = now; }
+ 	if (cl.qcvm.progs)
+ 	{
+ 		PR_SwitchQCVM (&cl.qcvm);
+@@ -1283,14 +1362,24 @@
+ 	}
+ 
+ 	// fetch results from server
++    if (phase_slot >= 0) {
++        double now = Sys_DoubleTime ();
++        phase[phase_slot].csqc = now - phase_mark;
++        phase[phase_slot].pre = now - phase_start;
++        phase_mark = now;
++    }
+ 	if (cls.state == ca_connected)
+ 		CL_ReadFromServer ();
++    if (phase_slot >= 0) { double now = Sys_DoubleTime (); phase[phase_slot].demo = now - phase_mark; phase_mark = now; }
++
+ 
+ 	// update video
+ 	if (host_speeds.value)
+ 		time1 = Sys_DoubleTime ();
+ 
+ 	SCR_UpdateScreen (true);
++    if (phase_slot >= 0) { double now = Sys_DoubleTime (); phase[phase_slot].screen = now - phase_mark; phase_mark = now; }
++
+ 
+ 	CL_RunParticles (); // johnfitz -- seperated from rendering
+ 
+@@ -1320,6 +1409,9 @@
+ 		Con_Printf ("%5.2f tot %5.2f server %5.2f gfx %5.2f snd\n", pass1 + pass2 + pass3, pass1, pass2, pass3);
+ 	}
+ 
++    if (phase_slot >= 0) phase[phase_slot].post = Sys_DoubleTime () - phase_mark;
++    if (phase_slot >= 0) { phase[phase_slot].end = Sys_DoubleTime (); phase_count = phase_slot + 1; }
++    phase_slot = -1;
+ 	host_framecount++;
+ }
+ 
+--- a/Quake/gl_screen.c
++++ b/Quake/gl_screen.c
+@@ -1743,8 +1743,12 @@
+ 		task_handle_t tasks[] = {begin_rendering_task, setup_frame_task, draw_done_task, draw_gui_task, end_rendering_task};
+ 		Tasks_Submit (sizeof (tasks) / sizeof (task_handle_t), tasks);
+ 
++		extern int Host_PhaseActive (void);
++		extern void Host_PhaseWait (double elapsed);
++		double phase_wait_start = Host_PhaseActive () ? Sys_DoubleTime () : 0;
+ 		while (!Task_Join (draw_done_task, 10))
+ 			S_ExtraUpdate ();
++		if (Host_PhaseActive ()) Host_PhaseWait (Sys_DoubleTime () - phase_wait_start);
+ 		prev_end_rendering_task = end_rendering_task;
+ 	}
+ 	else
+--- a/Quake/pr_edict.c
++++ b/Quake/pr_edict.c
+@@ -2097,21 +2097,29 @@
+ PR_LoadProgs
+ ===============
+ */
+-qboolean PR_LoadProgs (const char *filename, qboolean fatal, unsigned int needcrc, const builtin_t *builtins, size_t numbuiltins)
++extern int Host_ProgsPhaseBegin (const char *filename);
++extern void Host_ProgsPhaseMark (int slot, int stage, int bytes);
++extern void Host_ProgsPhaseEnd (int slot, int success);
++static qboolean PR_LoadProgsMeasured (const char *filename, qboolean fatal, unsigned int needcrc, const builtin_t *builtins, size_t numbuiltins, int phase_token)
+ {
+ 	int i;
+ 
+ 	PR_ClearProgs (qcvm); // just in case.
+ 
++	Host_ProgsPhaseMark (phase_token, 0, 0);
+ 	qcvm->progs = (dprograms_t *)COM_LoadFile (filename, NULL);
++	Host_ProgsPhaseMark (phase_token, 1, qcvm->progs ? com_filesize : 0);
+ 	if (!qcvm->progs)
+ 		return false;
+ 
+ 	qcvm->progssize = com_filesize;
++	Host_ProgsPhaseMark (phase_token, 2, 0);
+ 	CRC_Init (&qcvm->progscrc);
+ 	for (i = 0; i < com_filesize; i++)
+ 		CRC_ProcessByte (&qcvm->progscrc, ((byte *)qcvm->progs)[i]);
+ 	qcvm->progshash = Com_BlockChecksum (qcvm->progs, com_filesize);
++
++	Host_ProgsPhaseMark (phase_token, 3, 0);
+ 
+ 	// byte swap the header
+ 	for (i = 0; i < (int)sizeof (*qcvm->progs) / 4; i++)
+@@ -2274,6 +2282,15 @@
+ 	return true;
+ }
+ 
++qboolean PR_LoadProgs (const char *filename, qboolean fatal, unsigned int needcrc, const builtin_t *builtins, size_t numbuiltins)
++{
++    int token = Host_ProgsPhaseBegin (filename);
++    qboolean success = PR_LoadProgsMeasured (filename, fatal, needcrc, builtins, numbuiltins, token);
++    Host_ProgsPhaseEnd (token, success);
++    return success;
++}
++
++
+ /*
+ ===============
+ ED_Nomonsters_f
+--- a/Quake/common.c
++++ b/Quake/common.c
+@@ -2599,16 +2599,20 @@
+ Allways appends a 0 byte.
+ ============
+ */
++extern int Host_ProgsFileBegin (const char *filename);
++extern void Host_ProgsFileMark (int slot, int stage, int missing);
+ byte *COM_LoadFile (const char *path, unsigned int *path_id)
+ {
+ 	int			h;
+ 	byte	   *buf;
+ 	qfilesize_t len;
++	int phase_token = Host_ProgsFileBegin (path);
+ 
+ 	buf = NULL; // quiet compiler warning
+ 
+ 	// look for it in the filesystem or pack files
+ 	len = COM_OpenFile (path, &h, path_id);
++	Host_ProgsFileMark (phase_token, 0, h == -1);
+ 	if (h == -1)
+ 		return NULL;
+ 
+@@ -2619,8 +2623,11 @@
+ 
+ 	((byte *)buf)[len] = 0;
+ 
++	Host_ProgsFileMark (phase_token, 1, 0);
+ 	Sys_FileRead (h, buf, len);
++	Host_ProgsFileMark (phase_token, 2, 0);
+ 	COM_CloseFile (h);
++	Host_ProgsFileMark (phase_token, 3, 0);
+ 
+ 	return buf;
+ }

@@ -59,7 +59,7 @@ def run(work, sdk, env):
                     '--rust-edition', '2021', '--experimental', '--wrap-static-fns',
                     '--wrap-static-fns-path', str(out / 'bindings.c'), *options, '--', *args],
                    [bindings / 'lib.rs', out / 'bindings.c'],
-                   cwd=entry['directory'], env=dict(env, LIBCLANG_PATH='/usr/lib/llvm-18/lib'))
+                   cwd=entry['directory'], env=env)
     text = (bindings / 'lib.rs').read_text()
     if 'DRM_IOCTL' in text or 'pub fn drm' in text or 'nouveau_ws_' in text:
         raise ValueError('kernel winsys leaked into NIL bindings')

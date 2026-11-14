@@ -9,11 +9,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-if socket.gethostname().split('.')[0] not in ('spark-a862', 'spark-acb5'):
-    raise SystemExit('Use Spark 2/3 only')
+if socket.gethostname().split('.')[0] not in ('spark-a862', 'spark-acb5', 'lunarempire'):
+    raise SystemExit('Use an admitted build runner')
 here = Path(__file__).resolve().parent
 port = here.parents[1] / 'personality/libc'
-work = Path(os.environ.get('CXX_WORK', str(Path.home() / 'Projects/AluminOS-cxx-entry')))
+work = Path(os.environ.get('CXX_WORK', str(Path(__file__).resolve().parents[2] / 'target/current-sdk')))
 subprocess.run([sys.executable, str(here / 'native-prepare.py')], check=True)
 entries = []
 for line in (here / 'runtime-artifacts.lock').read_text().splitlines():

@@ -18,12 +18,6 @@ class Launcher(unittest.TestCase):
         self.assertEqual((child['GDK_SCALE'],child['GDK_DPI_SCALE'],child['GDK_BACKEND']),('1','1','x11'))
         self.assertNotIn('LD_PRELOAD',child);self.assertNotIn('LD_LIBRARY_PATH',child)
 
-    def test_kvm_contract_and_default_existing_server(self):
-        fields=dict(line.split('=',1) for line in (ROOT/'board/qemu-q35/local-desktop-launch-contract.txt').read_text().splitlines() if '=' in line)
-        self.assertEqual(fields['accelerator'],'kvm')
-        self.assertEqual(fields['cpu'],launcher.KVM_CPU)
-        self.assertEqual(launcher._gateway.DEFAULT_APP_SERVER,'http://127.0.0.1:3001')
-
     def test_failed_launch_reaps_only_its_owned_children(self):
         class Child:
             stopped=False

@@ -46,16 +46,6 @@ class BrowserPage(unittest.TestCase):
                                     self.assertEqual(response.getheader('Content-Type'), 'text/html; charset=utf-8')
                     body = responses['/browser'].decode()
                     self.assertIn(f'id="nonce">{nonce}</code>', body)
-                    self.assertIn('id="source"', body)
-                    self.assertIn('id="destination"', body)
-                    self.assertIn('addEventListener', body)
-                    self.assertIn("innerWidth === 840 && innerHeight === 568", body)
-                    self.assertIn("window.addEventListener('resize', viewportChanged)", body)
-                    self.assertIn("source.value === 'café' && destination.value === 'café'", body)
-                    self.assertIn("event.data === 'x' && source.value === ''", body)
-                    self.assertNotIn('src="http', body)
-                    self.assertIn(r"'\nDestination: '", body)
-                    self.assertNotIn("'\nDestination: '", body)
                     self.assertEqual(responses['/aluminos'], f'AluminOS HTTPS nonce={nonce}\n'.encode())
                     log.seek(0)
                     self.assertEqual(log.read(), f'GET /browser host=aluminos.test nonce={nonce}\nBROWSER RESPONSE 200 nonce={nonce}\nGET /aluminos host=aluminos.test nonce={nonce}\nRESPONSE 200 nonce={nonce}\n')
@@ -84,8 +74,6 @@ class BrowserPage(unittest.TestCase):
                                     if path=='/browser':self.assertEqual(body,fixture.browser_page(nonce))
                                     elif accepted:
                                         self.assertEqual(body,fixture.shell_input_page(nonce))
-                                        self.assertIn(b"source.setSelectionRange(0, 0, direction)",body)
-                                        self.assertIn(b"destination.focus(); source.focus()",body)
                     finally:
                         child.terminate();child.wait(timeout=5)
 

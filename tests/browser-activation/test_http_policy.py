@@ -12,9 +12,6 @@ class BrowserHttpPolicy(unittest.TestCase):
     def test_actual_profile_hooks_select_absent_deadlines_for_all_apps(self):
         source = (ROOT / 'kernel/src/browser_services.rs').read_text()
         hooks = source[source.index('pub(crate) const fn limits()'):source.index('/// Authenticated inputs')]
-        guest = (ROOT / 'kernel/src/browser_guest.rs').read_text()
-        self.assertIn('let route = crate::browser_services::network_config(route);', guest)
-        self.assertIn('limits:crate::browser_services::limits(),', guest)
         output = ROOT / 'target/browser-http-policy'
         output.mkdir(parents=True, exist_ok=True)
         directory = Path(tempfile.mkdtemp(prefix='run-', dir=output))

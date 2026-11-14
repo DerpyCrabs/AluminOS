@@ -73,6 +73,6 @@ def generate_bindings(work, entry, command, includes, env):
                '--rust-target', 'nightly', '--rust-edition', '2021',
                '--', *args, *['-I' + str(p) for p in includes]]
     generate_files(command, [bindings, wrapper], cwd=entry['directory'],
-                   env=dict(env, LIBCLANG_PATH='/usr/lib/llvm-18/lib'))
+                   env=env)
     prepare_sources(work)
     return wrapper

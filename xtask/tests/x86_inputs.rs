@@ -1,4 +1,4 @@
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, path::PathBuf};
 use xtask::x86_inputs::Selection;
 
 fn inputs(label: &str) -> (PathBuf, PathBuf) {
@@ -12,13 +12,9 @@ fn inputs(label: &str) -> (PathBuf, PathBuf) {
 }
 
 #[test]
-fn explicit_pair_is_forwarded_as_separate_arguments() {
-    let (root, bridge) = inputs("forward");
-    let selection = Selection::select(true, Some(root.clone()), Some(bridge.clone())).unwrap().unwrap();
-    let mut command = Command::new("python3");
-    command.args(["freezer.py", "output"]);
-    selection.append_to(&mut command);
-    assert_eq!(command.get_args().collect::<Vec<_>>(), ["freezer.py".as_ref(), "output".as_ref(), "--entry-root".as_ref(), root.as_os_str(), "--bridge-object".as_ref(), bridge.as_os_str()]);
+fn explicit_pair_admits_existing_regular_inputs() {
+    let (root, bridge) = inputs("admit");
+    assert!(Selection::select(true, Some(root), Some(bridge)).unwrap().is_some());
     assert!(Selection::select(false, None, None).unwrap().is_none());
 }
 

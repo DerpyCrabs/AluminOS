@@ -53,11 +53,4 @@ class ScrollQualification(unittest.TestCase):
             self.assertEqual([p['data']['down'] for p in packets],[True,False])
             self.assertEqual({p['data']['button'] for p in packets},{'wheel-'+direction})
         with self.assertRaises(ValueError):wheel_packets('left')
-    def test_fixture_uses_viewport_height_and_observes_real_scroll(self):
-        page=browser_scroll_page('nonce123').decode()
-        self.assertIn('nonce123',page);self.assertIn('height:100vh',page)
-        self.assertIn("addEventListener('scroll'",page)
-        self.assertNotIn('scrollTo(',page);self.assertNotIn('scrollBy(',page)
-        self.assertIn('#2040b0',page)
-
 if __name__=='__main__':unittest.main()

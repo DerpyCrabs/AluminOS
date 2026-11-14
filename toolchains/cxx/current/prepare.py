@@ -2,6 +2,7 @@
 """Prepare the pinned Ladybird source and native-port patches."""
 import argparse
 import hashlib
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -11,9 +12,26 @@ import tempfile
 from patch_tree import apply_patches
 
 
+def prepare_skia_external(skia, name):
+    relative = 'third_party/externals/' + name
+    match = re.search(r'"' + re.escape(relative) + r'"\s*:\s*"([^"@]+)@([0-9a-f]{40})"',
+                      (skia / 'DEPS').read_text())
+    if not match:
+        raise ValueError('Missing pinned Skia dependency: ' + name)
+    url, revision = match.groups()
+    destination = skia / relative
+    destination.mkdir(parents=True, exist_ok=True)
+    if not (destination / '.git').is_dir():
+        if any(destination.iterdir()):
+            raise ValueError('Untracked Skia dependency: ' + str(destination))
+        subprocess.run(['git', 'init', '-q', str(destination)], check=True)
+    head = subprocess.run(['git', '-C', str(destination), 'rev-parse', 'HEAD'], capture_output=True, text=True)
+    if head.returncode or head.stdout.strip() != revision:
+        subprocess.run(['git', '-C', str(destination), 'fetch', '--depth=1', url, revision], check=True)
+        subprocess.run(['git', '-C', str(destination), 'checkout', '--detach', revision], check=True)
+
+
 def prepare(work):
-    if socket.gethostname().split('.')[0] != 'spark-a862':
-        raise RuntimeError('Prepare and build on Spark 2')
     recipe = Path(__file__).resolve().parent
     work.mkdir(parents=True, exist_ok=True)
     for lock in ('source.lock', 'dependencies.lock', 'data.lock'):
@@ -64,6 +82,7 @@ def prepare(work):
     for header in (recipe / 'runtime').glob('*.h'):
         shutil.copy2(header, tree / 'Libraries/AluminOSNativeRuntime' / header.name)
     apply_patches(work / 'skia.tar.gz', work / 'skia', [recipe / 'skia-platform.patch'])
+    prepare_skia_external(work / 'skia', 'vulkanmemoryallocator')
     icu_patch = recipe.parents[2] / "personality/libc/patches/icu-aluminos.patch"
     command = ['patch', '--batch', '--force', '--fuzz=0', '-p1', '-i', str(icu_patch)]
     if subprocess.run(command + ['--dry-run', '--reverse'], cwd=work/'icu', capture_output=True).returncode:

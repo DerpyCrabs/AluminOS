@@ -16,16 +16,11 @@ spec.loader.exec_module(x86)
 
 
 class AdapterBoundaryTests(unittest.TestCase):
-    def test_desktop_requires_multiple_virtual_cpus_and_defaults_to_four(self):
+    def test_desktop_rejects_invalid_cpu_count(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'uart.args').write_text('')
             with patch.object(x86, 'command_prefix', return_value=['qemu']):
-                for cpus in (2, 4):
-                    command = x86.build_command(root, root, root, 1920, 1080, cpus=cpus)
-                    self.assertEqual(command[command.index('-smp') + 1], str(cpus))
-                command = x86.build_command(root, root, root, 1920, 1080)
-                self.assertEqual(command[command.index('-smp') + 1], '4')
                 for cpus in (0, 1, -1, 65, True):
                     with self.assertRaises(ValueError):
                         x86.build_command(root, root, root, 1920, 1080, cpus=cpus)

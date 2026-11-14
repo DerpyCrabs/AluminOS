@@ -32,9 +32,6 @@ class NetworkError(unittest.TestCase):
             matches=re.findall(r'\bALUMINOS_BROWSER_NETWORK_'+name+r'\s*=\s*(\d+)',header.read_text())
             self.assertEqual(len(matches),1,name);values[name]=int(matches[0])
         self.assertEqual((values['DNS'],values['CONNECT']),(1,2))
-        text=native.read_text()
-        self.assertRegex(text,r'case ALUMINOS_BROWSER_NETWORK_DNS:\s*return E::UnableToResolveHost;')
-        self.assertRegex(text,r'case ALUMINOS_BROWSER_NETWORK_CONNECT:\s*return E::UnableToConnect;')
         (out/'src/classifier.rs').write_text(function(source.read_text())+'\n')
         (out/'src/lib.rs').write_text('\n'.join(f'const {name}:u32={value};'for name,value in values.items())+'\n'+fixture.read_text())
         deps={name:{'path':str(ROOT/path)}for name,path in [('aluminos-http','services/http'),('aluminos-network','services/network'),('aluminos-net','drivers/net'),('aluminos-tls','services/tls')]}

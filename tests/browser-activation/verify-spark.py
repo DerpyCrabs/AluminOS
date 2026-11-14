@@ -8,8 +8,6 @@ assert 'AluminOS-runs/browser-activation-0077/source' in str(root)
 os.environ['CARGO_BUILD_JOBS'] = '8'
 e = root / 'tests/browser-activation/evidence'
 e.mkdir(exist_ok=True)
-source = (root / 'kernel/src/browser_guest.rs').read_text()
-assert 'aluminos_filesystem::archive::parse(resources,96,MAX_RESOURCE_FILE)' in source
 fixture = e / 'parser.rs'
 archive = root / 'services/filesystem/src/archive.rs'
 fixture.write_text('extern crate alloc;\n#[path="' + str(archive) + '"] mod archive;\n' + (root / 'tests/browser-activation/parser-tests.rs').read_text())

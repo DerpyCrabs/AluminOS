@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Guest ISA and compiler authentication regressions."""
+"""Guest ISA and current SDK input regressions."""
 import sys
 sys.dont_write_bytecode=True
-import json
 from pathlib import Path
-import shlex
 import tempfile
 import unittest
 from compile_inputs import target,authenticate
@@ -20,9 +18,16 @@ class Inputs(unittest.TestCase):
   for flags,expected in [(arm,'x86_64'),(x86,'aarch64'),(x86[1:],None),(arm+x86,None),(['--target=x86_64-linux-gnu'],None),(x86[:-1],None)]:
    with self.subTest(flags=flags):
     with self.assertRaises(ValueError):target(flags,expected)
- def test_changed_compiler_is_rejected_before_execution(self):
-  compiler=self.directory()/'host/usr/lib/llvm-19/bin/clang++';compiler.parent.mkdir(parents=True);compiler.write_bytes(b'wrong compiler')
-  (compiler.parents[2]/'aarch64-linux-gnu').mkdir()
+ def test_current_sdk_compiler_and_optional_libraries(self):
+  import platform
+  sdk=self.directory();compiler=sdk/'host/usr/lib/llvm-19/bin/clang++';compiler.parent.mkdir(parents=True);compiler.write_bytes(b'compiler fixture')
+  self.assertEqual(authenticate([str(compiler)]),(compiler,None))
+  libraries=sdk/'host/usr/lib'/f'{platform.machine()}-linux-gnu';libraries.mkdir()
+  self.assertEqual(authenticate([str(compiler)]),(compiler,libraries))
+  real=compiler.with_name('clang');compiler.rename(real);compiler.symlink_to('clang')
+  self.assertEqual(authenticate([str(compiler)]),(compiler,libraries))
+ def test_missing_compiler_is_rejected(self):
+  compiler=self.directory()/'host/usr/lib/llvm-19/bin/clang++'
   with self.assertRaises(ValueError):authenticate([str(compiler)])
 
 if __name__=='__main__':unittest.main()

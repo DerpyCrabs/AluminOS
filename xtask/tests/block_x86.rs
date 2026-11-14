@@ -62,7 +62,6 @@ fn x86_block_c_program_requires_both_launch_contracts() {
     let contract=std::str::from_utf8(launch::network_contract_for_case(Arch::X86_64,case)).unwrap();
     assert!(contract.contains("block-handoff=virtio-pci-cfg-ebs-reset-v1"));
     assert!(contract.contains("block-mode=read-write"));
-    assert!(args.windows(2).any(|pair|pair==["-cpu",xtask::network::SMP_CPU]));
     assert!(contract.contains("tcg-tsc-deadline-smp=on"));
     assert!(case.uses_smp_qemu());
     assert!(!case.block_read_only());

@@ -16,42 +16,16 @@ import time
 def command(root, storage=False, cpu_browser=False, desktop=False, loop=False):
     work = root/'target/ladybird-upgrade'
     build = work/'build-web'
-    values = {}
-    for line in (build/'CMakeCache.txt').read_text().splitlines():
-        if not line or line.startswith(('#', '//')) or '=' not in line or ':' not in line.split('=', 1)[0]:
-            continue
-        key, value = line.split('=', 1)
-        key = key.split(':', 1)[0]
-        if key in values: raise ValueError('duplicate engine cache key: '+key)
-        values[key] = value
-    for key, path in {
-        'LADYBIRD_SOURCE_DIR': work/'prepared-current/ladybird',
-        'ALUMINOS_CURRENT_DEPS': work/'prepared-current',
-        'ALUMINOS_CURRENT_SDK': work/'current-sdk',
-        'ALUMINOS_RUST_WORK': work/'rust-recipe',
-        'CMAKE_TOOLCHAIN_FILE': root/'toolchains/cxx/cmake/aluminos.cmake',
-    }.items():
-        if values.get(key) != str(path): raise ValueError('unrecognized engine input: '+key)
-    if values.get('CMAKE_BUILD_TYPE') != 'Release': raise ValueError('engine must use Release configuration')
+    # The source recipe owns configuration, never a previous machine's cache.
+    # CMake reconciles this same profile on first and incremental builds.
     argv = [sys.executable, str(root/'toolchains/cxx/current/build-engine.py'),
             '--sources', str(work/'prepared-current'), '--sdk', str(work/'current-sdk'),
             '--work', str(build), '--rust-work', str(work/'rust-recipe'),
-            '--target', 'AluminOSCurrentLoopProbe' if loop else 'AluminOSCurrentStorageProbe' if storage else 'AluminOSCurrentBrowserEntry', '--jobs', '4']
-    for key, flag in [('GRAPHICS', 'graphics'), ('WEB', 'web'), ('PAGE', 'page'),
-                      ('GPU_PAGE', 'gpu-page'), ('BROWSER', 'browser'), ('DESKTOP', 'desktop')]:
-        value = values.get('ALUMINOS_CURRENT_'+key)
-        if value not in ('ON', 'OFF'): raise ValueError('missing engine configuration: '+key)
-        if key in ('GRAPHICS', 'WEB', 'PAGE', 'BROWSER') and value != 'ON': raise ValueError('configured tree is not a browser build')
-        if value == 'ON': argv.append('--'+flag)
-    if values['ALUMINOS_CURRENT_GPU_PAGE'] == 'ON':
-        if values.get('ALUMINOS_CURRENT_SKIA_BUILD') != str(work/'build-skia'): raise ValueError('unrecognized Skia input')
-        argv.extend(['--skia-build', str(work/'build-skia')])
-    elif values['ALUMINOS_CURRENT_DESKTOP'] == 'ON':
-        raise ValueError('desktop requires GPU configuration')
-    if desktop:
-        if values["ALUMINOS_CURRENT_GPU_PAGE"] != "ON": raise ValueError("desktop requires the configured GPU renderer")
-        if "--desktop" not in argv: argv.append("--desktop")
-    if cpu_browser and "--desktop" in argv: argv.remove("--desktop")
+            '--target', 'AluminOSCurrentLoopProbe' if loop else 'AluminOSCurrentStorageProbe' if storage else 'AluminOSCurrentBrowserEntry',
+            '--jobs', '8', '--graphics', '--web', '--page', '--gpu-page', '--browser',
+            '--skia-build', str(work/'build-skia')]
+    if not cpu_browser:
+        argv.append('--desktop')
     return argv
 
 
@@ -93,6 +67,10 @@ def main():
     try:
         from prepare import prepare
         prepare(root/'target/ladybird-upgrade/prepared-current')
+        subprocess.run([sys.executable, str(root/'toolchains/cxx/current/build-skia.py'),
+                        '--sources', str(root/'target/ladybird-upgrade/prepared-current'),
+                        '--sdk', str(root/'target/ladybird-upgrade/current-sdk'),
+                        '--work', str(root/'target/ladybird-upgrade/build-skia')], check=True)
         subprocess.run(argv, check=True)
         if args.storage or args.cpu_browser or args.desktop or args.loop:
             package = invocation/('build/loop-package' if args.loop else 'build/storage-package' if args.storage else 'build/browser-package')
@@ -100,8 +78,6 @@ def main():
             packaging = [sys.executable, str(root/'toolchains/cxx/current/package-engine.py'),
                          '--build', str(root/'target/ladybird-upgrade/build-web'),
                          '--sdk', str(root/'target/ladybird-upgrade/current-sdk'),
-                         '--entry', str(root.parent/'AluminOS-cxx-entry'),
-                         '--bridge', str(root.parent/'AluminOS-libc-runtime-0058/evidence/allocator-bridge.o'),
                          '--output', str(package), '--probe', 'loop' if args.loop else 'storage' if args.storage else 'browser']
             if args.cpu_browser or args.desktop: packaging += ['--resources', str(root/'target/ladybird-upgrade/prepared-current')]
             receipt['packaging'] = packaging

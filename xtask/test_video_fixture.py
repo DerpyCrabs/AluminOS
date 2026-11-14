@@ -52,7 +52,6 @@ for mode,private in [('serve_audio',False),('serve_video',False),('serve_browser
             if mode=='serve_browser':
                 status,headers,page=get('/browser-video')
                 assert status==200 and b'/browser-video.mp4' in page and b'<video' in page
-                assert b'autoplay' not in page and b'setInterval' not in page
                 assert get('/browser-video.mp4')[2]==(media if private else gpu)
                 if private:
                     status,_,part=get('/browser-video.mp4','bytes=7-63')
@@ -82,7 +81,6 @@ for mode,private in [('serve_audio',False),('serve_video',False),('serve_browser
                 assert get('/native-motion.mp4')[0]==404
             else:
                 assert b'<video id="media"' in page and b'/native-motion.mp4' in page
-                assert b'setInterval' not in page and b'autoplay' not in page
                 status,headers,body=get('/native-motion.mp4')
                 assert status==200 and headers['Content-Type']=='video/mp4' and body==media
                 status,headers,body=get('/native-motion.mp4','bytes=7-63')

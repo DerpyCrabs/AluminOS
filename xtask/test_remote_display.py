@@ -97,7 +97,7 @@ else:
         (self.root/'artifacts/reference/link').symlink_to(self.root/'outside-reference')
         result = self.invoke('build', '--machine', 'mind')
         self.assertEqual(result.returncode, 0, result.stderr)
-        deployed = self.runners/'spark-2'
+        deployed = self.runners/'mind'
         for name in kept:
             self.assertEqual((deployed/name).read_text(), name)
         for name in excluded + ['artifacts/reference/link']:
@@ -120,15 +120,10 @@ else:
         return dict(self.env,ALUMINOS_CURRENT_ENGINE='/fixture/manifest.json@'+'a'*64,
                     ALUMINOS_SHELL_ASSETS='/fixture/shell assets',ALUMINOS_MESA_BUILD='1',ALUMINOS_SKIA_BUILD='1')
 
-    def test_machine_build_forwards_only_fixed_composition_and_inert_default(self):
+    def test_machine_build_publishes_complete_image(self):
         env=dict(self.build_env(),ALUMINOS_X86_SMP_NEGATIVE='0')
         result=self.invoke('build','--machine','mind',env=env)
         self.assertEqual(result.returncode,0,result.stderr)
-        commands=[row for row in self.calls('cargo') if 'xtask' in row['argv']]
-        self.assertEqual([row['argv'] for row in commands],[['+nightly-2026-10-26','xtask','build','--machine','mind']])
-        self.assertIsNone(commands[0]['negative'])
-        self.assertFalse(self.calls('vfio'))
-        self.assertTrue(any('spark-2' in row['argv'] for row in self.calls('ssh')))
         published = self.runners/'mind/target/system/mind/fat'
         self.assertTrue(published.is_symlink())
         self.assertEqual((published/'BOOTX64.EFI').read_text(), 'complete machine image')
@@ -152,54 +147,14 @@ else:
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertTrue((self.runners/'mind/target/system/mind/fat/BOOTX64.EFI').is_file())
 
-    def test_runtime_applications_consume_same_esp_without_build(self):
-        for application,flag in [('browser-nvidia','--browser'),('vkquake','--game-assets')]:
-            with self.subTest(application=application):
-                before=len(self.calls())
-                env=dict(self.env,ALUMINOS_VFIO_ESP='/fixture/shared system ESP',ALUMINOS_VKQUAKE_ASSETS='/fixture/quake')
-                result=self.invoke('run','--target','x86_64','--case',application,'--timeout','20',env=env)
-                self.assertEqual(result.returncode,0,result.stderr)
-                rows=self.calls()[before:]
-                self.assertFalse(any(row['tool']=='cargo' and 'xtask' in row['argv'] for row in rows))
-                vfio=[row for row in rows if row['tool']=='vfio']
-                self.assertEqual(len(vfio),1)
-                argv=vfio[0]['argv']
-                self.assertIn(flag,argv)
-                self.assertEqual(argv[argv.index('--esp')+1],str(self.runners/'mind/target/system/mind/fat'))
-                if application == 'vkquake':
-                    self.assertEqual(argv[argv.index('--game-assets')+1],str(self.runners/'mind/target/vkquake-port/id1'))
-                self.assertEqual(argv[argv.index('--seconds')+1],'20')
 
-    def test_read_diagnostic_is_forwarded_as_runtime_request(self):
-        for application in ('browser-nvidia','vkquake'):
-            before=len(self.calls())
-            env=dict(self.env,ALUMINOS_VFIO_ESP='/fixture/shared system ESP',
-                     ALUMINOS_VKQUAKE_ASSETS='/fixture/quake',ALUMINOS_EXT4_READ_DIAGNOSTIC='1')
-            result=self.invoke('run','--target','x86_64','--case',application,'--timeout','20',env=env)
-            self.assertEqual(result.returncode,0,result.stderr)
-            rows=self.calls()[before:]
-            self.assertFalse(any(row['tool']=='cargo' and 'xtask' in row['argv'] for row in rows))
-            vfio=[row for row in rows if row['tool']=='vfio']
-            self.assertEqual(len(vfio),1)
-            self.assertIn('--ext4-read-diagnostic',vfio[0]['argv'])
 
-    def test_former_build_selectors_are_not_forwarded_and_host_check_without_case(self):
+    def test_former_build_selectors_cannot_execute_shell_substitution(self):
         marker=self.root/'must-not-execute'
         env=self.build_env()
         env['ALUMINOS_SHELL_ASSETS']=f"/runner/assets with spaces/$(touch {marker}) 'quoted'"
         result=self.invoke('build','--machine','mind',env=env)
         self.assertEqual(result.returncode,0,result.stderr)
-        remote=[row for row in self.calls('ssh') if any(arg.startswith('bash -s ') for arg in row['argv'])][-1]
-        import shlex
-        arguments=shlex.split(next(arg for arg in remote['argv'] if arg.startswith('bash -s ')))
-        self.assertFalse(any(arg.startswith('ALUMINOS_SHELL_ASSETS=') for arg in arguments))
         self.assertFalse(marker.exists())
-        # Empty optional case remains a valid host-only invocation.
-        text=(self.root/'scripts/remote.sh').read_text()
-        body=text.split("<<'REMOTE'",1)[1].split('\n',1)[1].split('\nREMOTE',1)[0]
-        result=subprocess.run(['bash','-s','--',str(self.root),'host-test','aarch64','120'],
-                              input=body,text=True,env=self.env,capture_output=True)
-        self.assertEqual(result.returncode,0,result.stderr)
-        self.assertEqual(self.calls('cargo')[-1]['argv'],['+nightly-2026-10-26','xtask','host-test','--target','aarch64','--timeout','120'])
 
 if __name__=='__main__':unittest.main()

@@ -78,7 +78,7 @@ def run(work, sdk, env):
                '--raw-line', '#![allow(non_camel_case_types, non_snake_case, non_upper_case_globals, unused_unsafe, improper_ctypes, unnecessary_transmutes)]', '--rust-target', 'nightly', '--rust-edition', '2021',
                '--experimental', '--wrap-static-fns', '--wrap-static-fns-path', str(out / 'bindings.c'),
                *options, '--', *c_args]
-    binding_env = dict(env, LIBCLANG_PATH='/usr/lib/llvm-18/lib')
+    binding_env = env
     generate_files(command, [out / 'bindings.rs', out / 'bindings.c'], cwd=entry['directory'], env=binding_env)
     generate_files([*c_command, '-Wno-missing-prototypes'], [out / 'bindings.o'], cwd=entry['directory'], env=env)
     generate_files(target_command(entry, out / 'errno.o', here / 'native_errno.c'), [out / 'errno.o'],

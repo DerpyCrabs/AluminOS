@@ -5,6 +5,7 @@ import filecmp
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shlex
@@ -43,8 +44,8 @@ def write_generated(path, text, mode=0o644):
 
 
 def build(args):
-    if socket.gethostname().split(".")[0] != "spark-a862":
-        raise RuntimeError("Build on Spark 2")
+    if socket.gethostname().split(".")[0] != "lunarempire":
+        raise RuntimeError("Build on Mind only")
     recipe = Path(__file__).resolve().parent
     root = recipe.parents[2]
     source, sdk, work = (p.resolve() for p in (args.source, args.sdk, args.work))
@@ -53,8 +54,11 @@ def build(args):
     expected = (recipe / "source.lock").read_text().split()[0]
     if (source / ".aluminos-source-sha256").read_text().strip() != expected:
         raise ValueError("Use the source tree from current/prepare.py")
-    rustup = Path.home() / ".cargo/bin/rustup"
+    rustup = shutil.which("rustup")
+    if rustup is None:
+        raise RuntimeError("rustup is required to select the pinned Rust toolchain")
     rustc = Path(subprocess.check_output([rustup, "which", "--toolchain", TOOLCHAIN, "rustc"], text=True).strip())
+    cargo = subprocess.check_output([rustup, "which", "--toolchain", TOOLCHAIN, "cargo"], text=True).strip()
     original = rustc.parent.parent
     digest = hashlib.sha256()
     for path in sorted((recipe / "rust-platform").glob("*")):
@@ -91,8 +95,8 @@ def build(args):
         RUSTC=str(wrapper), CARGO_TARGET_DIR=str(directory / "target"),
         CC_x86_64_aluminos=str(llvm / "clang"), CXX_x86_64_aluminos=str(llvm / "clang++"),
         CFLAGS_x86_64_aluminos=flags, CXXFLAGS_x86_64_aluminos=flags + f" -nostdinc++ -isystem {sdk}/sysroots/x86_64/usr/include/c++/v1",
-        AR_x86_64_aluminos=str(llvm / "llvm-ar"), LD_LIBRARY_PATH=str(sdk / "host/usr/lib/aarch64-linux-gnu"))
-    command = [str(Path.home() / ".cargo/bin/cargo"), "build", "--locked", "--release", "--lib", "-p", args.package,
+        AR_x86_64_aluminos=str(llvm / "llvm-ar"), LD_LIBRARY_PATH=str(sdk / ('host/usr/lib/' + platform.machine() + '-linux-gnu')))
+    command = [cargo, "build", "--locked", "--release", "--lib", "-p", args.package,
         "--no-default-features", "--message-format=json-render-diagnostics", "-Zbuild-std=std,panic_abort", "-Zbuild-std-features=", "-Zjson-target-spec", "--target", str(spec)]
     if args.features: command += ["--features", args.features]
     log = directory / f"{args.package}-{time.time_ns()}.log"

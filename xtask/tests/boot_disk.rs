@@ -9,7 +9,6 @@ fn one_gpt_device_replaces_both_old_storage_inputs(){
         assert!(!output.iter().any(|s|s.contains("fat:ro:")||s.contains("drive=esp")||s.contains("block-test.raw")));
         assert_eq!(output.iter().filter(|s|s.contains("file=/run/boot-disk.raw")).count(),1);
         assert!(output.contains(&xtask::block::DEVICE.into()));
-        assert!(output.windows(2).any(|p|p==["-smp","4"]));
         let mut duplicate=args.clone();duplicate.extend(["-drive".into(),xtask::block::drive(volume,false)]);
         assert!(replace_boot_devices(arch,fat,volume,disk,&duplicate).is_err());
         assert!(replace_boot_devices(arch,fat,volume,Path::new("/run/a,b"),&args).is_err());

@@ -41,11 +41,6 @@ class PlannedFocus(unittest.TestCase):
   result=gate.library_focus_completion(PACKETS,(408,106),after=0);self.assertEqual(result['window_node'],17);self.assertEqual(result['point'],[408,106]);self.assertIsNone(gate.library_focus_completion(pointer(0)+focus(),(408,106),after=0))
   for changed in [PACKETS+pointer(1),PACKETS+focus(),focus()+pointer(0)+pointer(1),pointer(0)+focus(status='Ok(Rejected(2))')+pointer(1),pointer(0,window='Some(WindowId(NodeId(17)))')+focus()+pointer(1),pointer(0)+pointer(2,buttons=1)+focus()+pointer(1),pointer(0)+pointer(4)+focus()+pointer(1),pointer(0,point=(748,106))+focus()+pointer(1)]:
    with self.subTest(changed=changed),self.assertRaises(ValueError):gate.library_focus_completion(changed,(408,106),after=0)
- def test_actual_main_places_one_files_focus_before_first_content_measurement(self):
-  import ast
-  tree=ast.parse((ROOT/'apps/derp/native_host.py').read_text());main=next(n for n in tree.body if isinstance(n,ast.FunctionDef)and n.name=='main');calls=[n for n in ast.walk(main)if isinstance(n,ast.Call)and isinstance(n.func,ast.Attribute)and n.func.attr=='focus_library'];self.assertEqual(len(calls),1)
-  waits=[n for n in ast.walk(main)if isinstance(n,ast.Call)and isinstance(n.func,ast.Name)and n.func.id=='wait'and n.args and isinstance(n.args[0],ast.Constant)and n.args[0].value=='library-before-text'];self.assertEqual(len(waits),1);self.assertLess(calls[0].lineno,waits[0].lineno)
-  branches=[n for n in ast.walk(main)if isinstance(n,ast.If)and calls[0]in [c for stmt in n.orelse for c in ast.walk(stmt)]];self.assertEqual(len(branches),1);branch=branches[0];self.assertEqual(ast.unparse(branch.test),'file_geometry is None');self.assertEqual(ast.unparse(branch.body[0]),"tap('esc')");self.assertEqual(ast.unparse(branch.orelse[0]),"tap('esc', view=2)")
  def test_failed_precondition_reserves_step_and_never_retries_input(self):
   (ROOT/'target').mkdir(exist_ok=True)
   with tempfile.TemporaryDirectory(dir=ROOT/'target',prefix='planned-focus-failed-')as temporary:

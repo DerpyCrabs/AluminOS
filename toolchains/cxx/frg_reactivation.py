@@ -8,6 +8,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import shlex
 import shutil
@@ -16,9 +17,17 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 PATCH = ROOT/'toolchains/cxx/libc-frg/reactivation.patch'
 TEST = ROOT/'toolchains/cxx/libc-frg/reactivation.cpp'
-EVIDENCE = ROOT/'personality/libc/native-entry/evidence/sections-x86_64/04'
-BRIDGE_COMMAND = ROOT/'personality/libc/runtime/evidence/bridge-command.json'
-RECORDED = '/home/crab/Projects/AluminOS-cxx-entry'
+def recipe(entry, member):
+    database = Path(entry)/'build/x86_64-libc/compile_commands.json'
+    rows = [r for r in json.loads(database.read_text())
+            if r.get('output') == 'libc.a.p/'+member]
+    if len(rows) != 1:
+        raise ValueError('missing or ambiguous current libc recipe: '+member)
+    row = rows[0]
+    if Path(row['directory']).resolve() != database.parent.resolve():
+        raise ValueError('unexpected libc build directory')
+    return row.get('arguments') or shlex.split(row['command'])
+
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -39,7 +48,7 @@ def derive(entry, archive, bridge, work):
     original=frg/'frg/sharded_slab.hpp'
     compiler=entry/'host/usr/lib/llvm-19/bin/clang++'
     ar=compiler.with_name('llvm-ar');objcopy=compiler.with_name('llvm-objcopy')
-    tracked=[Path(__file__),PATCH,TEST,database,compiler,ar,objcopy,archive,bridge,BRIDGE_COMMAND,*EVIDENCE.glob('compile-*.command.json')]
+    tracked=[Path(__file__),PATCH,TEST,database,compiler,ar,objcopy,archive,bridge]
     identity={str(p):sha(p) for p in tracked}
     manifest=work/'manifest.json'
     if manifest.is_file():
@@ -49,7 +58,7 @@ def derive(entry, archive, bridge, work):
     work.mkdir(parents=True,exist_ok=True)
     overlay=work/'include/frg';overlay.mkdir(parents=True,exist_ok=True)
     shutil.copyfile(original,overlay/'sharded_slab.hpp')
-    env=dict(os.environ,LD_LIBRARY_PATH=str(entry/'host/usr/lib/aarch64-linux-gnu'))
+    env=dict(os.environ,LD_LIBRARY_PATH=str(entry/('host/usr/lib/'+platform.machine()+'-linux-gnu')))
     for key in ('CPATH','C_INCLUDE_PATH','CPLUS_INCLUDE_PATH','LIBRARY_PATH'):env.pop(key,None)
     def run(label,args,directory=cwd):
         args=list(map(str,args))
@@ -71,19 +80,15 @@ def derive(entry, archive, bridge, work):
             results.append(dict(version=version,mode=mode,status=r.returncode,expected=expected,stdout=r.stdout,stderr=r.stderr))
             (work/'regressions.json').write_text(json.dumps(results,indent=2)+'\n')
             if r.returncode!=expected:raise RuntimeError('frg reactivation regression failed')
-    overrides={p.name.removeprefix('compile-').removesuffix('.command.json'):json.loads(p.read_text()) for p in EVIDENCE.glob('compile-*.command.json')}
     plans=[]
     for row in json.loads(database.read_text()):
         if not row['output'].startswith('libc.a.p/'):continue
         name=Path(row['output']).name
-        recorded=overrides.get(name)
-        argv=recorded['argv'] if recorded else shlex.split(row['command'])
-        argv=[s.replace(RECORDED,str(entry)) for s in argv]
+        argv=recipe(entry, name)
         source=Path(argv[argv.index('-c')+1])
         plans.append((name,argv[0],flags(argv),source))
-    bridge_row=json.loads(BRIDGE_COMMAND.read_text())
-    argv=[s.replace(RECORDED,str(entry)) for s in bridge_row['argv']]
-    bridge_source=Path(argv[argv.index('-c')+1])
+    bridge_source=ROOT/'personality/libc/runtime/bridge/allocator.cpp'
+    argv=recipe(entry, 'options_internal_generic_allocator.cpp.o')
     plans.append(('allocator-bridge.o',argv[0],flags(argv),bridge_source))
     def dependencies(path):
         text=path.read_text().replace('\\\n',' ')

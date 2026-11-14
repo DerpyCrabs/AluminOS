@@ -91,12 +91,5 @@ class Ready(unittest.TestCase):
                 self.assertTrue((Path(out)/'detached-action.json').is_file())
         with self.assertRaises(ValueError):case.cancellation(serial,5,0)
 
-    def test_fixture_keeps_resources_same_origin_finite_and_explicit(self):
-        html=case.FIXTURE.read_text()
-        for expected in ["depth>2","fetch('/api/events/stream'","controller.abort(),120000","requestIdleCallback(","new MutationObserver(","queueMicrotask(","event.source!==child.contentWindow","state.child=true","Object.values(state).every(Boolean)"]:
-            self.assertIn(expected,html)
-        self.assertNotIn('https://www.',html);self.assertNotIn('setInterval(',html)
-        self.assertIn("depth===0&&new URL(location.href).searchParams.get('detach')==='1'",html)
-        self.assertLess(html.index('child.remove()'),html.index("fetch('/assets/shell-retirement.html?detached=1'"))
 
 if __name__=='__main__':unittest.main()

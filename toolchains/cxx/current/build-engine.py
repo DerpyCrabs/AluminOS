@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import platform
 from pathlib import Path
 import socket
 import subprocess
@@ -26,15 +27,13 @@ if __name__ == "__main__":
         parser.error("--desktop requires --browser and --gpu-page")
     if args.gpu_page and not (args.skia_build and args.page and args.web and args.graphics):
         parser.error("--gpu-page requires --graphics --web --page --skia-build")
-    if socket.gethostname().split(".")[0] != "spark-a862":
-        raise SystemExit("Build on Spark 2")
     recipe = Path(__file__).resolve().parent
     sources, sdk, work, rust_work = (p.resolve() for p in (args.sources, args.sdk, args.work, args.rust_work))
     work.mkdir(parents=True, exist_ok=True)
     llvm = sdk / "host/usr/lib/llvm-19/bin"
     sysroot = sdk / "sysroots/x86_64"
     env = dict(os.environ, ALUMINOS_ARCH="x86_64", ALUMINOS_SYSROOT=str(sysroot), ALUMINOS_LLVM=str(llvm),
-        PYTHONPATH=str(sdk / "host/python"), LD_LIBRARY_PATH=str(sdk / "host/usr/lib/aarch64-linux-gnu"),
+        PYTHONPATH=str(sdk / "host/python"), LD_LIBRARY_PATH=str(sdk / ('host/usr/lib/' + platform.machine() + '-linux-gnu')),
         PKG_CONFIG_SYSROOT_DIR=str(sysroot), PKG_CONFIG_LIBDIR=str(sysroot / "usr/lib/pkgconfig"), PKG_CONFIG_PATH="")
     for key in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS"):
         env.pop(key, None)

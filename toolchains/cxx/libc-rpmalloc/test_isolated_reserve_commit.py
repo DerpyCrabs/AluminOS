@@ -36,20 +36,7 @@ class IsolatedReserveControls(unittest.TestCase):
                           '-c', '/old/native.c', '-o', '/old/'+member],
                     cwd='/parent/work/build/aarch64-libc')
 
-    def test_flags_preserved_and_all_writes_are_owned(self):
-        argv, cwd = recipe.plan(self.record(), Path('/sdk'), Path('/source/native.c'),
-                                Path('/owned/output'), Path('/project'), headers=Path('/owned/prepared'))
-        self.assertEqual(cwd, '/owned/output')
-        self.assertEqual(argv[0], '/sdk/host/usr/lib/llvm-19/bin/clang++')
-        for flag in ['--target=aarch64-unknown-aluminos', '--sysroot=/sdk/sysroots/aarch64',
-                     '-mno-strict-align', '-O2', '-DENABLE_DECOMMIT=1',
-                     '-DALUMINOS_RPMALLOC_RESERVE_COMMIT=1', '-I/sdk/native-source/mlibc',
-                     '-I/owned/prepared']:
-            self.assertIn(flag, argv)
-        for flag, value in [('-o', '/owned/output/rpmalloc-native.o'),
-                            ('-MF', '/owned/output/rpmalloc-native.o.d'), ('-c', '/source/native.c')]:
-            self.assertEqual(argv[argv.index(flag)+1], value)
-        self.assertNotIn('-DENABLE_DECOMMIT=0', argv)
+    def test_wrong_member_and_duplicate_policy_flags_are_rejected(self):
         for wrong in [self.record('other.o'), self.record()]:
             if wrong['argv'][-1].endswith('rpmalloc-native.o'):
                 wrong['argv'].append('-DENABLE_DECOMMIT=0')

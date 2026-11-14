@@ -33,7 +33,7 @@ static VkResult serial_##name params { \
    struct aluminos_nvk_owner *o = owner; \
    if (!o->ops.name) return VK_ERROR_FEATURE_NOT_PRESENT; \
    struct request_##name request; fields(COPY) \
-   return aluminos_nvk_dispatch_call(o->dispatch, invoke_##name, &request); \
+   return aluminos_nvk_dispatch_call_named(o->dispatch, #name, invoke_##name, &request); \
 }
 #define FIELDS_allocate(X) X(uint64_t, size) X(uint64_t, align) X(struct aluminos_nvk_memory *, out)
 SERIAL(allocate, (void *owner, uint64_t size, uint64_t align, struct aluminos_nvk_memory *out), FIELDS_allocate)

@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
 import socket
@@ -11,8 +12,8 @@ import time
 from freeze import sha
 
 if __name__ == '__main__':
-    if socket.gethostname().split('.')[0] != 'spark-a862':
-        raise SystemExit('Build only on Spark 2')
+    if socket.gethostname().split('.')[0] != 'lunarempire':
+        raise SystemExit('Build on Mind only')
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('source','sdk','work'):p.add_argument('--'+name,type=Path,required=True)
     a=p.parse_args();source,sdk,work=(getattr(a,n).resolve() for n in ('source','sdk','work'))
@@ -20,7 +21,7 @@ if __name__ == '__main__':
     if (source/'.aluminos-source-sha256').read_text().strip()!=expected:raise ValueError('unverified libpsl source')
     work.mkdir(parents=True,exist_ok=True)
     llvm=sdk/'host/usr/lib/llvm-19/bin';sysroot=sdk/'sysroots/x86_64'
-    env=dict(os.environ,ALUMINOS_LLVM=str(llvm),PATH=str(sdk/'link-driver')+':'+str(llvm)+':/usr/bin:/bin',PYTHONPATH=str(sdk/'host/python'),LD_LIBRARY_PATH=str(sdk/'host/usr/lib/aarch64-linux-gnu'),
+    env=dict(os.environ,ALUMINOS_LLVM=str(llvm),PATH=str(sdk/'link-driver')+':'+str(llvm)+':/usr/bin:/bin',PYTHONPATH=str(sdk/'host/python'),LD_LIBRARY_PATH=str(sdk/('host/usr/lib/' + platform.machine() + '-linux-gnu')),
         PKG_CONFIG_SYSROOT_DIR=str(sysroot),PKG_CONFIG_LIBDIR=str(sysroot/'usr/lib/pkgconfig'),PKG_CONFIG_PATH='')
     for key in ('CPATH','C_INCLUDE_PATH','CPLUS_INCLUDE_PATH','LIBRARY_PATH','CFLAGS','CXXFLAGS','CPPFLAGS','LDFLAGS'):env.pop(key,None)
     flags=['--target=x86_64-unknown-aluminos','--sysroot='+str(sysroot),'-D__aluminos__=1','-D_GNU_SOURCE=1',

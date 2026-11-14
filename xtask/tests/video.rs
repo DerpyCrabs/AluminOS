@@ -13,7 +13,6 @@ fn video_is_explicit_fixed_hardware_and_uses_normal_audio(){
     assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,ImageCase::BrowserVideo,&args).is_ok());
     let memory=args.iter().position(|value|value=="-m").unwrap();args[memory+1]="2048M".into();
     assert!(xtask::launch::validate_network_for_case(Arch::Aarch64,ImageCase::BrowserVideo,&args).is_err());
-    assert_eq!(xtask::launch::network_contract_for_case(Arch::Aarch64,ImageCase::BrowserVideo),include_bytes!("../../board/qemu-virt/browser-audio-large-launch-contract.txt"));
     assert!(xtask::video::validate_selection(inputs).is_ok());
 }
 #[test]

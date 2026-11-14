@@ -5,10 +5,10 @@ imports intentionally prevent complete links. Verify real archive definitions.
 """
 import json, os, socket, subprocess, sys
 from pathlib import Path
-if socket.gethostname().split('.')[0] != 'spark-a862': raise SystemExit('Spark 2 only')
+if socket.gethostname().split('.')[0] not in ('spark-a862','lunarempire'): raise SystemExit('Use an admitted build runner')
 arch=sys.argv[1]
 if arch not in ('aarch64','x86_64'): raise SystemExit('Bad architecture')
-w=Path(os.environ.get('CXX_WORK',str(Path.home()/'Projects/AluminOS-cxx-entry')))
+w=Path(os.environ.get('CXX_WORK',str(Path(__file__).resolve().parents[2]/'target/current-sdk')))
 nm=subprocess.check_output([str(w/'host/usr/lib/llvm-19/bin/llvm-nm'),'--defined-only','--format=posix',str(w/f'sysroots/{arch}/usr/lib/libc.a')],text=True)
 defined={s.split()[0] for s in nm.splitlines() if len(s.split())>=3}
 checks={'ac_cv_func_gettimeofday':'gettimeofday','ac_cv_func_nl_langinfo':'nl_langinfo',

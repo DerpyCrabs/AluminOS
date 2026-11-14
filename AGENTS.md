@@ -54,13 +54,13 @@
   Retain previous run artifacts as evidence; migrate the production entry and
   remove obsolete build paths as part of the replacement.
 
-- Desktop: edit, sync and Git only. Run all builds, executable tests and VMs on
-  Mind or Spark; do not launch local test binaries.
+- Desktop: edit, sync and Git only. For the current Mind/A2000 goal, run builds,
+  executable tests and VMs on Mind only; do not use Spark or local test binaries.
 - Build and publish the complete Mind system with
   `scripts/remote.sh build --machine mind`. The runner builds shell assets,
   current engine, Mesa/Skia, applications and kernel incrementally and publishes
   the resulting image to Mind. No component flags, manifest paths or manual FAT
-  transfers are needed. Spark-2 is the build runner, not another OS composition.
+  transfers are needed. Mind is the build and execution runner; publication stays on Mind without a desktop relay.
 - Run `scripts/remote.sh run --machine mind --case browser-nvidia` or
   `--case vkquake`. Both consume the published `target/system/mind/fat` and
   persistent root; cases select runtime workloads from the same ELF.

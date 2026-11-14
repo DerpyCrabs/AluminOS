@@ -9,11 +9,11 @@ import subprocess
 import tarfile
 import tempfile
 
-if socket.gethostname().split('.')[0] not in ('spark-a862', 'spark-acb5'):
-    raise SystemExit('Use Spark 2/3 only')
+if socket.gethostname().split('.')[0] not in ('spark-a862', 'spark-acb5', 'lunarempire'):
+    raise SystemExit('Use an admitted build runner')
 here = Path(__file__).resolve().parent
 port = here.parents[1] / 'personality/libc'
-work = Path(os.environ.get('CXX_WORK', str(Path.home() / 'Projects/AluminOS-cxx-entry')))
+work = Path(os.environ.get('CXX_WORK', str(Path(__file__).resolve().parents[2] / 'target/current-sdk')))
 if not work.is_absolute() or any(c.isspace() for c in str(work)):
     raise SystemExit('CXX_WORK must be an absolute path without whitespace')
 inputs = {}
@@ -63,8 +63,9 @@ for name, archive in trees.items():
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(Path(tmp) / top), dest)
     print(f'{archive}: SHA256 verified; tree {dest}', flush=True)
-for name in ('mlibc', 'simdutf'):
-    patch = port / 'patches' / (name + '.patch')
+for name, filename in [('mlibc','mlibc.patch'), ('simdutf','simdutf.patch'),
+                       ('llvm/libcxx','libcxx-aluminos-locale.patch')]:
+    patch = port / 'patches' / filename
     cmd = ['patch', '--batch', '--fuzz=0', '-p1', '-i', str(patch)]
     cwd = work / 'native-source' / name
     if subprocess.run(cmd + ['--dry-run', '--forward'], cwd=cwd, capture_output=True).returncode == 0:

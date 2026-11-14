@@ -32,6 +32,18 @@ class Publication(unittest.TestCase):
             self.assertFalse((current.parent/'generations').exists())
             self.assertEqual((current/'kernel').read_bytes(),b'same')
             self.assertEqual(json.loads((current.parent/'build.json').read_text()),receipt)
+    def test_local_build_publication_moves_payload_without_copy(self):
+        with tempfile.TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)):
+            root=Path(temporary);fat=root/'target/system/mind/build/fat';fat.mkdir(parents=True)
+            kernel=fat/'kernel';kernel.write_bytes(b'new image')
+            inode=kernel.stat().st_ino
+            receipt=dict(fat=str(fat),files=m.digest_tree(fat))
+            m.publish_build(fat,receipt)
+            self.assertFalse(fat.exists())
+            published=root/'target/system/mind/fat/kernel'
+            self.assertEqual(published.stat().st_ino,inode)
+            self.assertEqual(published.read_bytes(),b'new image')
+
     def test_incomplete_transfer_keeps_current(self):
         with tempfile.TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)):
             root=Path(temporary);current=root/'target/system/mind/fat';current.mkdir(parents=True)

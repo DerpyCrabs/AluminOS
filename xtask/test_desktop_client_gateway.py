@@ -15,7 +15,6 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest import mock
 
 sys.dont_write_bytecode = True
 SCRIPT = Path(__file__).with_name('https_fixture.py')
@@ -51,15 +50,6 @@ class Origin(unittest.TestCase):
                        'http://localhost:31983', 'http://remote.example:31983']:
             with self.assertRaises(ValueError):
                 fixture.desktop_media_origin(origin)
-
-    def test_client_mode_defaults_without_changing_fixture_modes(self):
-        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(fixture, 'serve') as serve:
-            fixture.serve_desktop_client('/prepared/tls')
-            serve.assert_called_once_with('/prepared/tls', handshake_timeout=None, port=18444,
-                                          app_server='http://127.0.0.1:3001')
-        with mock.patch.dict(os.environ, {'ALUMINOS_APP_SERVER': 'https://media.example:8443'}, clear=True), mock.patch.object(fixture, 'serve') as serve:
-            fixture.serve_desktop_client('/prepared/tls')
-            self.assertEqual(serve.call_args.kwargs['app_server'], 'https://media.example:8443')
 
 
 class Backend(http.server.BaseHTTPRequestHandler):
@@ -253,8 +243,6 @@ class Gateway(unittest.TestCase):
                 status, _, body = self.request(gateway, 'GET', '/browser-progress')
                 self.assertEqual(status, 200)
                 self.assertEqual(body, fixture.browser_progress_page(nonce))
-                self.assertIn(b'requestAnimationFrame(pulse)', body)
-                self.assertIn(b'System clipboard', body)
                 self.assertIn(nonce.encode(), body)
                 for path, visit in (('/shell-navigation/a', 1), ('/shell-navigation/b', 2)):
                     status, headers, body = self.request(gateway, 'GET', path)

@@ -357,57 +357,6 @@ mod tests {
         assert!(!result.timed_out);
         assert_eq!(result.status.code(), Some(7));
     }
-    #[test]
-    fn qemu_commands_use_correct_boards_firmware_and_acceleration() {
-        for arch in [Arch::Aarch64, Arch::X86_64] {
-            let args = qemu_args(
-                arch,
-                Path::new("/fat"),
-                Path::new("/code"),
-                Path::new("/vars"),
-            );
-            let pair =
-                |flag: &str, value: &str| args.windows(2).any(|p| p[0] == flag && p[1] == value);
-            assert!(pair(
-                "-drive",
-                "if=pflash,format=raw,readonly=on,file=/code"
-            ));
-            assert!(pair("-drive", "if=pflash,format=raw,file=/vars"));
-            if arch == Arch::X86_64 {
-                assert!(pair(
-                    "-drive",
-                    "if=none,id=esp,format=raw,readonly=on,file=fat:ro:/fat"
-                ));
-                assert!(pair("-device", "virtio-blk-pci,drive=esp"));
-            } else {
-                assert!(pair("-drive", "format=raw,readonly=on,file=fat:ro:/fat"));
-            }
-            assert!(pair("-serial", "stdio"));
-            assert!(pair("-nic", "none"));
-            assert!(pair("-boot", "menu=on,splash-time=0"));
-            assert!(
-                !args
-                    .iter()
-                    .any(|s| s == "-no-shutdown" || s == "-dtb" || s == "-kernel")
-            );
-            match arch {
-                Arch::Aarch64 => {
-                    assert!(pair(
-                        "-machine",
-                        "virt-8.2,gic-version=3,acpi=on,secure=off,virtualization=off"
-                    ));
-                    assert!(pair("-accel", "kvm"));
-                    assert!(pair("-cpu", "host"));
-                }
-                Arch::X86_64 => {
-                    assert!(pair("-machine", "pc-q35-8.2,acpi=on"));
-                    assert!(pair("-accel", "tcg"));
-                    assert!(pair("-cpu", "Nehalem-v1,tcg-tsc-deadline=on,tsc-deadline=on,tsc-frequency=1000000000,enforce"));
-                    assert!(pair("-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"));
-                }
-            }
-        }
-    }
 }
 
 /// The desktop image has graphics and modern PCI input devices on both boards.

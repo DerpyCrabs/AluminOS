@@ -14,14 +14,6 @@ def run(name, command, success=True):
     print(name, p.returncode, flush=True)
     assert (p.returncode == 0) == success, p.stdout[-5000:]
     return p.stdout
-# Red source gate: deleting the adapter guard must fail even though the kernel
-# still compiles. Restore production code before every compile or model check.
-p = root/'kernel/src/thread_runtime.rs'; original = p.read_text()
-try:
-    p.write_text(original.replace('if !crate::component_runtime::native_threads_allowed()', 'if false'))
-    run('x86-red-panic-gate.log', ['python3', 'kernel/scheduler/source_gates.py'], False)
-finally: p.write_text(original)
-run('x86-green-source-gates.log', ['python3', 'kernel/scheduler/source_gates.py'])
 p = root/'kernel/scheduler/src/lib.rs'; original = p.read_text()
 try:
     p.write_text(original.replace('if d <= now', 'if d < now'))

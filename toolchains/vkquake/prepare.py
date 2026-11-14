@@ -8,6 +8,29 @@ import tarfile
 import tempfile
 
 
+def source_archive(root, pin):
+    """Share the immutable upstream archive between native and Linux builds."""
+    import subprocess
+    archive = root/'target/sources'/('vkquake-'+pin['sha256']+'.tar.gz')
+    def checked(path):
+        with path.open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != pin['sha256']:
+                raise ValueError('vkQuake archive SHA256 mismatch: '+str(path))
+        return path
+    if archive.exists():
+        return checked(archive)
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    for directory in ('vkquake-linux', 'vkquake-port'):
+        cached = root/'target'/directory/'vkquake.tar.gz'
+        if cached.exists():
+            checked(cached).replace(archive)
+            return archive
+    pending = archive.with_suffix('.download')
+    subprocess.run(['curl', '-fL', '--max-time', '180', pin['url'], '-o', str(pending)], check=True)
+    checked(pending).replace(archive)
+    return archive
+
+
 def prepare(archive, destination, pin):
     if destination.exists():
         raise ValueError(f'destination already exists: {destination}')

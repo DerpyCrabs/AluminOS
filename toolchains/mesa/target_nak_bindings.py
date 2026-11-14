@@ -32,7 +32,7 @@ def run(work, env):
                     '--blocklist-type', 'pipe_format.*', '--no-prepend-enum-name',
                     '--with-derive-default', '--rust-target', 'nightly', '--rust-edition', '2021',
                     *options, '--', *arguments], [out / 'lib.rs'], cwd=entry['directory'],
-                   env=dict(env, LIBCLANG_PATH='/usr/lib/llvm-18/lib'))
+                   env=env)
     # The native binding header contains only compiler/device-layout declarations.
     text = (out / 'lib.rs').read_text()
     if 'nouveau_ws_' in text or 'pub fn drm' in text or 'DRM_IOCTL' in text:
