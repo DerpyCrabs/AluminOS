@@ -1,4 +1,5 @@
 """Exercise remote.sh with real rsync and a local stand-in for SSH."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,30 +11,41 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class RemoteTests(unittest.TestCase):
-    def test_browser_selection_rejects_old_engine_before_contacting_runner(self):
+    def test_fixed_mind_composition_and_runtime_selection(self):
         with tempfile.TemporaryDirectory() as directory:
-            base=Path(directory);binary=base/'bin';binary.mkdir()
-            marker=base/'contacted'
-            ssh=binary/'ssh'
-            ssh.write_text('#!/bin/sh\ntouch "$TEST_CONTACT"\nexit 99\n');ssh.chmod(0o755)
-            clean={k:v for k,v in os.environ.items() if not k.startswith('ALUMINOS_')}
-            clean.update(PATH=str(binary)+':'+clean['PATH'],TEST_CONTACT=str(marker))
-            def run(case,extra):
+            base = Path(directory)
+            binary = base/'bin'
+            binary.mkdir()
+            marker = base/'contacted'
+            ssh = binary/'ssh'
+            ssh.write_text('#!/bin/sh\ntouch "$TEST_CONTACT"\nexit 99\n')
+            ssh.chmod(0o755)
+            env = {k:v for k,v in os.environ.items() if not k.startswith('ALUMINOS_')}
+            env.update(PATH=str(binary)+':'+env['PATH'], TEST_CONTACT=str(marker))
+            def run(arguments):
                 marker.unlink(missing_ok=True)
-                result=subprocess.run(['bash',str(ROOT/'scripts/remote.sh'),'build','--target','x86_64','--case',case],
-                                      env=dict(clean,**extra),capture_output=True,text=True)
-                return result,marker.exists()
-            result,contacted=run('browser',{})
-            self.assertEqual(result.returncode,2);self.assertFalse(contacted)
-            self.assertIn('ALUMINOS_CURRENT_ENGINE',result.stderr)
-            current={'ALUMINOS_CURRENT_ENGINE':'/absolute/manifest.json@'+'a'*64}
-            for key in ('ALUMINOS_ARM_BROWSER_CANDIDATE','ALUMINOS_X86_BROWSER_CANDIDATE','ALUMINOS_X86_CXX_ENTRY_ROOT'):
-                result,contacted=run('browser',dict(current,**{key:'retired'}))
-                self.assertEqual(result.returncode,2);self.assertFalse(contacted)
-                self.assertIn('Retired browser',result.stderr)
-            result,contacted=run('browser',current)
-            self.assertTrue(contacted,result.stdout+result.stderr)
-            self.assertNotEqual(result.returncode,0)
+                result = subprocess.run(['bash', str(ROOT/'scripts/remote.sh'), *arguments],
+                                        env=env, capture_output=True, text=True)
+                return result, marker.exists()
+            for arguments in (
+                ['build'],
+                ['build', '--machine', 'mind', '--case', 'vkquake'],
+                ['build', '--machine', 'mind', '--target', 'x86_64'],
+                ['run', '--machine', 'mind', '--case', 'pass'],
+            ):
+                with self.subTest(arguments=arguments):
+                    result, contacted = run(arguments)
+                    self.assertEqual(result.returncode, 2, result.stdout+result.stderr)
+                    self.assertFalse(contacted)
+            for arguments in (
+                ['build', '--machine', 'mind'],
+                ['run', '--machine', 'mind', '--case', 'browser-nvidia'],
+                ['run', '--machine', 'mind', '--case', 'vkquake'],
+            ):
+                with self.subTest(arguments=arguments):
+                    result, contacted = run(arguments)
+                    self.assertTrue(contacted, result.stdout+result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
 
     def test_incremental_sync_deletions_cache_and_current_results(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -41,6 +53,7 @@ class RemoteTests(unittest.TestCase):
             project, remote, binary = (base/name for name in ('project', 'remote', 'bin'))
             for path in (project/'scripts', project/'xtask', remote, binary): path.mkdir(parents=True)
             shutil.copyfile(ROOT/'scripts/remote.sh', project/'scripts/remote.sh')
+            shutil.copyfile(ROOT/'scripts/runner-spans.py', project/'scripts/runner-spans.py')
             shutil.copyfile(ROOT/'xtask/report.py', project/'xtask/report.py')
             (project/'keep').write_text('same bytes')
             (project/'remove').write_text('obsolete source')
@@ -51,7 +64,21 @@ class RemoteTests(unittest.TestCase):
                 (logs/run).mkdir(parents=True)
                 (logs/run/'result.txt').write_text(run)
                 (logs/run/'source').symlink_to('/runner-only/checkout')
-                (logs/run/'qemu-system-aarch64').write_text('large reusable input')
+                (logs/run/'qemu-system-x86_64').write_text('large reusable input')
+            cycle = logs/'run-2-2/cycle-1'
+            cycle.mkdir()
+            disks = ('system-root.raw', 'boot-disk.raw', 'runtime-root.raw',
+                     'root-after.raw', 'block-test.raw', 'ext4-after-oracle.raw')
+            for name in disks:
+                (cycle/name).write_bytes(b'retained disk evidence')
+            (logs/'run-2-2/system-root.raw').write_bytes(b'invocation disk evidence')
+            retained = {'game.png': b'extracted screenshot',
+                        'serial.log': b'AluminOS: TEST FAIL\n',
+                        'outcome.json': b'{"success":false,"error":"retained failure"}',
+                        'boot-disk.json': b'{"partitions":[]}',
+                        'raw-measurements.json': b'{"samples":[]}' }
+            for name, data in retained.items():
+                (cycle/name).write_bytes(data)
             (binary/'ssh').write_text('''#!/usr/bin/env python3
 import sys
 if 'realpath' in sys.argv[-1]: print('/home/crab/Projects/AluminOS-build')
@@ -61,14 +88,14 @@ else:
 ''')
             (binary/'rsync').write_text('''#!/usr/bin/env python3
 import os, subprocess, sys
-args = [arg.replace('spark-3:/home/crab/Projects/AluminOS-build', os.environ['TEST_REMOTE']) for arg in sys.argv[1:]]
+args = [arg.replace('mind:/home/crab/Projects/AluminOS-build', os.environ['TEST_REMOTE']) for arg in sys.argv[1:]]
 sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
 ''')
             for path in binary.iterdir(): path.chmod(0o755)
             env = {k:v for k,v in os.environ.items() if not k.startswith('ALUMINOS_')}
             env.update(PATH=str(binary)+':'+env['PATH'], TEST_REMOTE=str(remote), REAL_RSYNC=shutil.which('rsync'))
             def run():
-                result = subprocess.run(['bash',str(project/'scripts/remote.sh'),'run','--target','aarch64','--case','pass'],env=env,capture_output=True,text=True)
+                result = subprocess.run(['bash',str(project/'scripts/remote.sh'),'run','--machine','mind','--case','vkquake'],env=env,capture_output=True,text=True)
                 self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             run()
             mtime = (remote/'keep').stat().st_mtime_ns
@@ -79,15 +106,30 @@ sys.exit(subprocess.run([os.environ['REAL_RSYNC'], *args]).returncode)
             self.assertEqual((remote/'new').read_text(),'new source')
             self.assertEqual((remote/'keep').stat().st_mtime_ns,mtime)
             self.assertEqual((remote/'target/cargo-cache').read_text(),'compiled dependency')
-            evidence = list((project/'target/remote-evidence/spark-3').glob('run.*'))
+            evidence = list((project/'target/remote-evidence/mind').glob('run.*'))
             self.assertEqual(len(evidence),2)
-            self.assertTrue((project/'target/remote-evidence/spark-3/latest.json').is_file())
+            self.assertTrue((project/'target/remote-evidence/mind/latest.json').is_file())
             for output in evidence:
                 self.assertTrue((output/'summary.json').is_file())
                 self.assertEqual([p.name for p in (output/'logs').iterdir()],['run-2-2'])
                 self.assertEqual((output/'logs/run-2-2/result.txt').read_text(),'run-2-2')
-                self.assertFalse((output/'logs/run-2-2/qemu-system-aarch64').exists())
+                self.assertFalse((output/'logs/run-2-2/qemu-system-x86_64').exists())
                 self.assertFalse((output/'logs/run-2-2/source').is_symlink())
+                collected = output/'logs/run-2-2'
+                self.assertEqual(list(collected.rglob('*.raw')), [])
+                for name, data in retained.items():
+                    self.assertEqual((collected/'cycle-1'/name).read_bytes(), data)
+                summary = json.loads((output/'summary.json').read_text())
+                invocation = summary['invocations'][0]
+                remote_invocation = '/home/crab/Projects/AluminOS-build/target/xtask/logs/run-2-2'
+                self.assertEqual(invocation['remote_directory'], remote_invocation)
+                guest = invocation['guests'][0]
+                self.assertEqual(guest['remote_directory'], remote_invocation+'/cycle-1')
+                self.assertFalse(guest['verification_complete'])
+                self.assertEqual(guest['outcome']['error'], 'retained failure')
+            for name in disks:
+                self.assertEqual((cycle/name).read_bytes(), b'retained disk evidence')
+            self.assertEqual((logs/'run-2-2/system-root.raw').read_bytes(), b'invocation disk evidence')
 
 
 if __name__ == '__main__': unittest.main()
