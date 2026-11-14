@@ -228,9 +228,8 @@ static VkResult poll_submission(void *owner,uint64_t serial)
       else {
          /* Always service full retirement, including already-signaled fences.
           * Engine readiness cannot release a slot or its command references. */
-         if (!observed && !d->lost &&
-             ((!d->pending_length && d->gr_issued) ||
-              (d->pending_length && !d->pending[d->pending_head].video)))
+         if (!observed && !d->lost && d->pending_length &&
+             !d->pending[d->pending_head].video)
             refresh_gr_locked(d);
          observed=true;
          result=poll_queue_locked(d,&retired,false);
@@ -1915,10 +1914,13 @@ static bool qualify_progress_transition(void)
    bool ok=thrd_join(thread,&joined)==thrd_success && !joined &&
       transition==VK_SUCCESS && observer.result==VK_SUCCESS && f.progress_locked && !d->lost;
    ok &= poll_submission(d,2)==VK_SUCCESS && !d->pending_length;
+   unsigned polls=f.polls;
+   ok &= poll_submission(d,1)==VK_SUCCESS && poll_submission(d,2)==VK_SUCCESS;
+   ok &= f.polls==polls; /* Retired receipts never dispatch back to the owner. */
    mtx_destroy(&d->queue_mutex);
    return ok;
 }
-/* Empty queues still reject corrupt or regressing authoritative watermarks. */
+/* Pending work rejects corrupt or regressing authoritative watermarks. */
 static bool qualify_progress_bounds(void)
 {
    bool ok=true;
@@ -1928,6 +1930,8 @@ static bool qualify_progress_bounds(void)
       if (mtx_init(&d->queue_mutex,mtx_plain)!=thrd_success) return false;
       d->owner=&f;d->callbacks.execute_progress=queued_progress;
       d->last_serial=d->ready_serial=1;
+      d->pending_length=1;
+      d->pending[0]=(struct native_pending){.serial=1,.cookie=8};
       d->gr_issued=10;d->gr_ready=8;d->gr_retired=6;
       f.accepted=10;f.engine_ready=8;f.ready=6;f.separate_ready=true;
       if (fault==0) f.ready=9; /* retired > ready */
