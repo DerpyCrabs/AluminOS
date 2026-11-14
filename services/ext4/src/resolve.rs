@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use aluminos_block::BlockDevice;
 use crate::{Error,Inode,ReadInode,ReservedRanges,InspectDirectory,InspectFile};
 use super::{JournalLease,readlink::ReadLink};
+use crate::directory::LookupStep;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum OpenKind { Regular, Directory,
     /// Either supported file type; special inodes are never admitted.
@@ -28,6 +29,7 @@ impl OpenAccess {
         ((inode.mode>>shift) as u8&requested)==requested
     }
 }
+enum Advance<D> { Pending, Progress, Complete((D,ReservedRanges,Inode)) }
 enum State<D:BlockDevice>{Inode(ReadInode<D>,ReservedRanges,bool),At(D,ReservedRanges,Inode,Vec<u8>),Lookup(InspectDirectory<D>,Option<u32>),Link(ReadLink<D>),Idle(D,ReservedRanges),Failed}
 pub(crate) struct Resolve<D:BlockDevice>{state:State<D>,remaining:Vec<u8>,parents:Vec<u32>,kind:OpenKind,links:u8,metadata:bool,follow_final:bool,access:Option<OpenAccess>}
 impl<D:BlockDevice> Resolve<D>{
@@ -50,22 +52,21 @@ impl<D:BlockDevice> Resolve<D>{
     }
     pub(crate) fn into_idle(self)->Result<(D,ReservedRanges),Error>{if let State::Idle(d,r)=self.state{Ok((d,r))}else{Err(Error::State)}}
     pub(crate) fn poll(&mut self,journal:Option<&JournalLease>)->Result<Option<(D,ReservedRanges,Inode)>,Error>{
-        // Consume ready phase transitions in one bounded turn. An unchanged
-        // phase means the nested operation still needs progress: return rather
-        // than polling that pending I/O repeatedly. Each nested inode poll is
-        // independently bounded to four device completion observations.
+        // Each turn consumes at most eight ready steps. Pending I/O ends the
+        // turn immediately; scanning a delivered directory chunk is progress.
         for _ in 0..8 {
-            let before=core::mem::discriminant(&self.state);
-            let result=self.advance(journal)?;
-            if result.is_some(){return Ok(result)}
-            if core::mem::discriminant(&self.state)==before{return Ok(None)}
+            match self.advance(journal)? {
+                Advance::Pending => return Ok(None),
+                Advance::Progress => (),
+                Advance::Complete(result) => return Ok(Some(result)),
+            }
         }
         Ok(None)
     }
-    fn advance(&mut self,journal:Option<&JournalLease>)->Result<Option<(D,ReservedRanges,Inode)>,Error>{
+    fn advance(&mut self,journal:Option<&JournalLease>)->Result<Advance<D>,Error>{
         match core::mem::replace(&mut self.state,State::Failed){
             State::Inode(mut op,ranges,at)=>match op.poll(){
-                Ok(None)=>{self.state=State::Inode(op,ranges,at);Ok(None)},
+                Ok(None)=>{self.state=State::Inode(op,ranges,at);Ok(Advance::Pending)},
                 Err(Error::NotFound)=>{self.state=State::Idle(op.into_device(),ranges);Err(Error::NotFound)},
                 Err(e)=>Err(e),
                 Ok(Some(inode))=>{
@@ -77,11 +78,11 @@ impl<D:BlockDevice> Resolve<D>{
                     }
                     if !at&&inode.mode&0xf000==0xa000&&(self.follow_final||!self.remaining.is_empty()){
                         if self.links==40{self.state=State::Idle(device,ranges);return Err(Error::SymlinkLoop)}self.links+=1;
-                        self.state=State::Link(ReadLink::from_inode(device,ranges,inode,s)?);return Ok(None)
+                        self.state=State::Link(ReadLink::from_inode(device,ranges,inode,s)?);return Ok(Advance::Progress)
                     }
                     if !at&&self.remaining.is_empty(){
                         if self.access.is_some_and(|a|!a.permits(&inode,a.requested)){self.state=State::Idle(device,ranges);return Err(Error::Denied)}
-                        if self.metadata{return Ok(Some((device,ranges,inode)))}
+                        if self.metadata{return Ok(Advance::Complete((device,ranges,inode)))}
                         if inode.mode&0xf000==0xa000 {self.state=State::Idle(device,ranges);return Err(Error::SymlinkLoop)}
                         let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap());
                         let directory=inode.mode&0xf000==0x4000;
@@ -91,24 +92,24 @@ impl<D:BlockDevice> Resolve<D>{
                             self.state=State::Idle(device,ranges);return Err(Error::Unsupported)
                         }
                         if directory&&(inode.size==0||inode.size%4096!=0){return Err(Error::Corrupt)}
-                        return Ok(Some((device,ranges,inode)))
+                        return Ok(Advance::Complete((device,ranges,inode)))
                     }
                     if inode.mode&0xf000!=0x4000{self.state=State::Idle(device,ranges);return Err(Error::NotDirectory)}
                     if inode.flags&0x80000==0||inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0||u16::from_le_bytes(inode.root[6..8].try_into().unwrap())>5||inode.size.div_ceil(4096)>u64::from(u32::MAX){self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
                     if inode.size==0||inode.size%4096!=0{return Err(Error::Corrupt)}
-                    self.state=State::At(device,ranges,inode,s);Ok(None)
+                    self.state=State::At(device,ranges,inode,s);Ok(Advance::Progress)
                 }
             },
             State::At(device,ranges,inode,s)=>{
                 let start=self.remaining.iter().position(|&b|b!=b'/').unwrap_or(self.remaining.len());
                 if start==self.remaining.len(){
                     if self.access.is_some_and(|a|!a.permits(&inode,a.requested)){self.state=State::Idle(device,ranges);return Err(Error::Denied)}
-                    if self.metadata{return Ok(Some((device,ranges,inode)))}
+                    if self.metadata{return Ok(Advance::Complete((device,ranges,inode)))}
 
                     if self.kind==OpenKind::Regular{self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
                     if inode.flags&0x80000==0||inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0||u16::from_le_bytes(inode.root[6..8].try_into().unwrap())>5||inode.size.div_ceil(4096)>u64::from(u32::MAX){self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
                     if inode.size==0||inode.size%4096!=0{return Err(Error::Corrupt)}
-                    return Ok(Some((device,ranges,inode)))
+                    return Ok(Advance::Complete((device,ranges,inode)))
                 }
                 if self.access.is_some_and(|a|!a.permits(&inode,1)){self.state=State::Idle(device,ranges);return Err(Error::Denied)}
                 let end=self.remaining[start..].iter().position(|&b|b==b'/').map_or(self.remaining.len(),|n|n+start);
@@ -124,7 +125,7 @@ impl<D:BlockDevice> Resolve<D>{
                             let reader=InspectFile::from_inode(device,ranges,inode,s)?;
                             self.state=State::Lookup(InspectDirectory::with_reader(reader,b"..")?,Some(child));
                         }
-                    }else{self.state=State::At(device,ranges,inode,s);}return Ok(None)
+                    }else{self.state=State::At(device,ranges,inode,s);}return Ok(Advance::Progress)
                 }
                 if name.len()>255||name.contains(&0){self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
                 // Push the containing directory only when consuming an actual
@@ -132,28 +133,29 @@ impl<D:BlockDevice> Resolve<D>{
                 if self.parents.len()>=2048{self.state=State::Idle(device,ranges);return Err(Error::Unsupported)}
                 self.parents.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;self.parents.push(inode.number);
                 let reader=InspectFile::from_inode(device,ranges,inode,s)?;
-                let lookup=InspectDirectory::with_reader(reader,name)?;self.remaining.drain(..end);self.state=State::Lookup(lookup,None);Ok(None)
+                let lookup=InspectDirectory::with_reader(reader,name)?;self.remaining.drain(..end);self.state=State::Lookup(lookup,None);Ok(Advance::Progress)
             },
-            State::Lookup(mut lookup,at)=>match lookup.poll(){
-                Ok(None)=>{self.state=State::Lookup(lookup,at);Ok(None)},
-                Ok(Some(number))=>{
+            State::Lookup(mut lookup,at)=>match lookup.poll_step(){
+                Ok(LookupStep::Pending)=>{self.state=State::Lookup(lookup,at);Ok(Advance::Pending)},
+                Ok(LookupStep::Progress)=>{self.state=State::Lookup(lookup,at);Ok(Advance::Progress)},
+                Ok(LookupStep::Complete(number))=>{
                     let (d,r)=lookup.into_admitted()?;
                     // A checksummed dirent is not proof of a valid parent.
                     // Root must remain root; no other directory can parent
                     // itself. Reject before opening or mutating that target.
                     if number==r.journal||at.is_some_and(|child|if child==2{number!=2}else{number==child}){return Err(Error::Corrupt)}
-                    self.state=State::Inode(Self::inode(d,number,journal)?,r,at.is_some());Ok(None)
+                    self.state=State::Inode(Self::inode(d,number,journal)?,r,at.is_some());Ok(Advance::Progress)
                 },
                 Err(e @ (Error::NotFound|Error::Unsupported))=>{let (d,r)=lookup.into_admitted()?;self.state=State::Idle(d,r);Err(e)},
                 Err(e)=>Err(e),
             },
             State::Link(mut op)=>match op.poll()?{
-                None=>{self.state=State::Link(op);Ok(None)},
+                None=>{self.state=State::Link(op);Ok(Advance::Pending)},
                 Some(mut target)=>{
                     let (d,r)=op.into_parts()?;let parent=self.parents.pop().ok_or(Error::Corrupt)?;
                     if target.len()+self.remaining.len()>4096{self.state=State::Idle(d,r);return Err(Error::Unsupported)}
                     let absolute=target[0]==b'/';target.try_reserve(self.remaining.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;target.extend_from_slice(&self.remaining);self.remaining=target;
-                    let number=if absolute{self.parents.clear();2}else{parent};self.state=State::Inode(Self::inode(d,number,journal)?,r,true);Ok(None)
+                    let number=if absolute{self.parents.clear();2}else{parent};self.state=State::Inode(Self::inode(d,number,journal)?,r,true);Ok(Advance::Progress)
                 }
             },
             _=>Err(Error::State),

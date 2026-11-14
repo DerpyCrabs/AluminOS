@@ -637,3 +637,19 @@ fn path_resolution_returns_on_first_pending_device_poll() {
     let polls=trace.borrow().polls;assert!(session.poll().unwrap().is_none());
     assert_eq!(trace.borrow().polls,polls+1);
 }
+
+#[test]
+fn cached_directory_miss_consumes_ready_end_without_extra_owner_turn() {
+    use aluminos_ext4::ReadSession;
+    let (handle,trace)=open_handle();
+    let (mut session,_)=ReadSession::from_handle(handle).unwrap();
+    trace.borrow_mut().immediate=true;
+    session.open_path("/missing").unwrap();
+    assert!(matches!(session.poll(),Err(Error::NotFound)));
+    // A delayed backend still gets exactly one observation in one owner turn.
+    trace.borrow_mut().immediate=false;
+    session.open_path("/missing").unwrap();
+    let before=trace.borrow().polls;
+    assert!(session.poll().unwrap().is_none());
+    assert_eq!(trace.borrow().polls,before+1);
+}

@@ -7,6 +7,8 @@ use crate::{Error,FileEvent,InspectFile,ReservedRanges};
 unsafe extern "C" {
     fn aluminos_ext4_directory_find(data:*const c_void,length:usize,seed:u32,inodes:u32,flags:u32,name:*const c_void,name_len:usize,result:*mut u32)->c_int;
 }
+#[derive(Clone,Copy)]
+pub(crate) enum LookupStep { Pending, Progress, Complete(u32) }
 pub struct InspectDirectory<D:BlockDevice> {reader:InspectFile<D>,name:Vec<u8>,found:Option<u32>,terminal:bool,successful:bool}
 impl<D:BlockDevice> InspectDirectory<D> {
     pub fn start(device:D,number:u32,name:&[u8])->Result<Self,Error> {
@@ -30,16 +32,22 @@ impl<D:BlockDevice> InspectDirectory<D> {
         self.reader.next_file(self.found.ok_or(Error::State)?)
     }
     pub fn poll(&mut self)->Result<Option<u32>,Error> {
+        match self.poll_step()? {
+            LookupStep::Pending|LookupStep::Progress=>Ok(None),
+            LookupStep::Complete(number)=>Ok(Some(number)),
+        }
+    }
+    pub(crate) fn poll_step(&mut self)->Result<LookupStep,Error> {
         if self.terminal {return Err(Error::State);}
         let result=self.step();
-        if matches!(result,Ok(Some(_))) {self.successful=true;}
-        if !matches!(result,Ok(None)) {self.terminal=true;}
+        if matches!(result,Ok(LookupStep::Complete(_))) {self.successful=true;}
+        if !matches!(result,Ok(LookupStep::Pending|LookupStep::Progress)) {self.terminal=true;}
         result
     }
-    fn step(&mut self)->Result<Option<u32>,Error> {
+    fn step(&mut self)->Result<LookupStep,Error> {
         match self.reader.poll()? {
-            None=>Ok(None),
-            Some(FileEvent::End)=>self.found.map(Some).ok_or(Error::NotFound),
+            None=>Ok(LookupStep::Pending),
+            Some(FileEvent::End)=>self.found.map(LookupStep::Complete).ok_or(Error::NotFound),
             Some(FileEvent::Chunk{bytes,..})=>{
                 let (seed,flags,inodes)=self.reader.directory_context()?;
                 let mut number=0;
@@ -49,7 +57,7 @@ impl<D:BlockDevice> InspectDirectory<D> {
                 if status==0 {
                     if self.found.replace(number).is_some(){return Err(Error::Corrupt);}
                 } else if status != -2 {crate::status(status)?;}
-                Ok(None)
+                Ok(LookupStep::Progress)
             }
         }
     }
