@@ -1036,6 +1036,13 @@ def validate_mesa_result(code, serial):
         raise RuntimeError('Missing native timeline or Vulkan device execution')
     if not lines.index(frontend[0]) < lines.index(devices[0]) < lines.index(frontend[1]) < lines.index(devices[1]) < lines.index(marker):
         raise RuntimeError('Vulkan logical-device lifecycle order mismatch')
+    direct = 'AluminOS: MESA direct-scanout frames=4 logical-pixels=1 restored=1 physical-visual=unverified'
+    direct_indices = [i for i,line in enumerate(lines) if line.startswith('AluminOS: MESA direct-scanout ')]
+    if len(direct_indices)!=2 or any(lines[i]!=direct for i in direct_indices):
+        raise RuntimeError('Missing tiled direct-scanout pixel and retirement verification')
+    for generation,index in enumerate(direct_indices):
+        if not lines.index(frontend[generation]) < index < lines.index(devices[generation]):
+            raise RuntimeError('Direct-scanout/device lifetime order mismatch')
     renders = [line for line in lines if line.startswith('AluminOS: MESA Vulkan render ')]
     expected_renders = [f'AluminOS: MESA Vulkan render generation={i} extent={64 + 32*i}x64 pixels={(64 + 32*i)*64} verified=1' for i in range(2)]
     if renders != expected_renders:
@@ -1841,6 +1848,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         outcome['gpu_bar1_cpu_verified'] = native_probe == 'mesa'
         outcome['gpu_rendering_verified'] = native_probe == 'mesa' or gpu_browser
         outcome['gpu_presentation_verified'] = native_probe == 'mesa' or gpu_browser
+        outcome['gpu_direct_scanout_verified'] = native_probe == 'mesa'
         if gpu_browser:
             outcome['gpu_browser_compositing_verified']=True
             outcome['browser_video_hardware_verified']=browser_video and (directory/'browser-video-hardware.json').is_file()
@@ -1889,7 +1897,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2))
         (directory/'diagnostic-outcome.txt').write_text(
             'Acceptance scope: native vkQuake timedemo completion, application GPU shutdown and disposable ext4 volume consistency. Rendered pixels, physical audio, interactive control and comparative performance still require separate verification.\n' if native_probe == 'game' else
-            'Acceptance scope: native NVK Vulkan instance/device lifecycle, H264 hardware decode with exact NV12 pixel comparison, timeline64 sync, GPU buffer fill/copy, two optimal-tiled image extents and vertex/fragment pipelines with full pixel readback comparison, native display import and two Vulkan frames at the selected monitor mode with hardware retirement timestamps and full scanout pixel verification after presentation, four recreated compositor sessions with 1200 immutable-window motion frames, zero motion uploads, final pixel comparisons, released payload allocations and a measured process-pool plateau, and orderly shutdown. compositor-motion.json reports capacity under busy polling, not a 60-fps acceptance or production CPU-efficiency claim. See outcome.json for actual success. Browser integration is not tested.\n' if native_probe == 'mesa' else
+            'Acceptance scope: native NVK Vulkan instance/device lifecycle, H264 hardware decode with exact NV12 pixel comparison, timeline64 sync, GPU buffer fill/copy, two optimal-tiled image extents and vertex/fragment pipelines with full pixel readback comparison, four direct tiled flips per device generation with full logical image readback and restoration of the previous pitch surface (physical visual correctness unverified), native display import and two Vulkan frames at the selected monitor mode with hardware retirement timestamps and full scanout pixel verification after presentation, four recreated compositor sessions with 1200 immutable-window motion frames, zero motion uploads, final pixel comparisons, released payload allocations and a measured process-pool plateau, and orderly shutdown. compositor-motion.json reports capacity under busy polling, not a 60-fps acceptance or production CPU-efficiency claim. See outcome.json for actual success. Browser integration is not tested.\n' if native_probe == 'mesa' else
             'Acceptance scope: base native DMA/GR lifecycle plus host-compiled NAK exit-only and two store shaders, QMD 3 launch, guarded result verification and final teardown. See outcome.json for actual success; Vulkan rendering and guest-side compilation are not tested by this profile.\n' if native_probe == 'compute' else
             'Acceptance scope: real browser/shell startup, composed shell pixels, completed Display presentation, successful initial browser response, normalized tablet motion and Shift press/release dispatched to the UI, and repeated window movement with return to its original geometry. Physical visual correctness, broader application interactions and FPS/input latency remain unverified. GPU shutdown is verified only when outcome.json explicitly sets gpu_browser_shutdown_verified=true.\n' if native_probe == 'browser' else
             'Acceptance scope: retained Display after prepare returns, independent C797 VASpace/queue with 1026 interleaved completions, 1026 source-released full-image CE uploads and VRAM readbacks through two GPFIFO wraps, plus independent per-output render leases and fast-output reacquisition while peers remain pending. Also checks orderly firmware unload, requester reset and DMA backing reclamation; see outcome.json for pass/fail. UI, input and FPS are not tested.\n' if native_probe == 'retained' else

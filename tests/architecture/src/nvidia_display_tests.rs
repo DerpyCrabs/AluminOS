@@ -742,3 +742,38 @@ fn nvidia_blocklinear_surface_matches_context_and_padded_extent() {
             || bytes>512u64<<block);
     }
 }
+
+#[test]
+fn nvidia_instance_append_preserves_live_entries_and_rejects_duplicates() {
+    use display::{Binding,Memory,Layout};
+    let mut table=vec![0;display::INSTANCE_BYTES];
+    let a=Binding {client:1,handle:1,channel:1,address:0x100000,bytes:65536,memory:Memory::VideoRam,layout:Layout::Pitch};
+    let first=display::instance_entry(&table,a).unwrap();first.apply(&mut table).unwrap();
+    let before=table.clone();
+    assert!(display::instance_entry(&table,a).is_err());assert_eq!(table,before);
+    // Handles 1 and 1024 collide in the hardware hash; append must probe.
+    let b=Binding {handle:1024,address:0x200000,layout:Layout::BlockLinear,..a};
+    let second=display::instance_entry(&table,b).unwrap();
+    assert_ne!(first.hash_offset,second.hash_offset);
+    assert_eq!(second.object[0],0x100005);second.apply(&mut table).unwrap();
+    for i in 0..table.len() {
+        if (second.object_offset..second.object_offset+32).contains(&i)
+            || (second.hash_offset..second.hash_offset+8).contains(&i) {continue;}
+        assert_eq!(table[i],before[i],"existing byte {i}");
+    }
+    // Retired entries may be reused without moving any still-live entry.
+    table[first.hash_offset..first.hash_offset+8].fill(0);
+    table[first.object_offset..first.object_offset+32].fill(0);
+    let third=display::instance_entry(&table,Binding {handle:2,..a}).unwrap();
+    assert_eq!(third.object_offset,first.object_offset);
+    assert_eq!(&table[second.object_offset..second.object_offset+4],&0x100005u32.to_le_bytes());
+}
+#[test]
+fn nvidia_tiled_flip_preserves_notifier_and_present_mode_contract() {
+    let surface=display::BlockLinearSurface::new(1280,720,5120,4,3932160).unwrap();
+    let words=display::present_blocklinear_mode(surface,2,3,1024,1,display::PresentMode::Immediate).unwrap();
+    assert_eq!(words[4],4);assert_eq!(words[6],80);assert_eq!(words[14],16);
+    assert_eq!(words[16],3);assert_eq!(words[18],1024);assert_eq!(words[22],2);
+    assert!(display::present_blocklinear_mode(surface,2,3,1025,1,display::PresentMode::Fifo).is_err());
+    assert!(display::present_blocklinear_mode(surface,2,0,1024,1,display::PresentMode::Fifo).is_err());
+}

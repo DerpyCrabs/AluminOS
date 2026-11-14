@@ -7,6 +7,8 @@
 #include "vulkan/vulkan_core.h"
 struct nvkmd_dev;
 struct nvkmd_pdev;
+struct nvkmd_mem;
+struct aluminos_nvk_direct_info {uint32_t width,height,row_bytes,block_height;uint64_t size;};
 struct aluminos_nvk_identity {
    uint32_t chipset, device_id, revision, domain, bus, device, function;
    uint32_t classes[6];
@@ -93,8 +95,18 @@ struct aluminos_nvk_memory_ops {
    VkResult (*pool_close)(void *, uint64_t);
    /* Optional noncoherent CPU-visible VRAM allocation. Freed by free. */
    VkResult (*allocate_cpu_vram)(void *, uint64_t, uint64_t, struct aluminos_nvk_memory *);
+   VkResult (*direct_register)(void *,uint32_t,uint64_t,const struct aluminos_nvk_direct_info *,uint32_t *);
+   VkResult (*direct_begin)(void *,uint32_t,uint32_t,uint32_t);
+   VkResult (*direct_poll)(void *,uint32_t,uint64_t *);
+   VkResult (*direct_unregister)(void *,uint32_t);
 };
 struct nvkmd_mem;
+/* Caller retains memory until successful unregister, completes producers before
+ * begin, and excludes writes until a later flip has retired the displayed image. */
+VkResult aluminos_nvk_direct_register(struct nvkmd_mem *,uint32_t,const struct aluminos_nvk_direct_info *,uint32_t *);
+VkResult aluminos_nvk_direct_begin(struct nvkmd_dev *,uint32_t,uint32_t,VkPresentModeKHR);
+VkResult aluminos_nvk_direct_poll(struct nvkmd_dev *,uint32_t,uint64_t *);
+VkResult aluminos_nvk_direct_unregister(struct nvkmd_dev *,uint32_t);
 VkResult aluminos_nvk_pool_open(struct nvkmd_dev *,uint32_t,uint64_t *,uint32_t *);
 VkResult aluminos_nvk_pool_import(struct nvkmd_dev *,uint64_t,uint32_t,struct nvkmd_mem **);
 VkResult aluminos_nvk_pool_acquire(struct nvkmd_dev *,uint64_t,uint64_t *,uint32_t *);

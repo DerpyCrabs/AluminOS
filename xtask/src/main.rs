@@ -1595,6 +1595,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-copy.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-copy-irq.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-scanout.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-nvidia-direct.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-batch.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/cxx/current/test_gpu_maintenance.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-stop.py"]).current_dir(&root))?;

@@ -212,7 +212,7 @@ impl RetainedDisplay {
         if device.config_read(4,aluminos_acpi::host::Width::U16)?&7!=2 {return Err(HostError::Denied.into());}
         *phase=Phase::Reclaim;
         let mut buffers=self._backing;
-        buffers.extend([restore,unload_image,self.control.queues,self.notifier,self._core.push,
+        buffers.extend([restore,unload_image,self.control.queues,self.notifier,self.display_instance,self._core.push,
             self.copy.commands,self.copy._methods,self.copy._tables]);
         buffers.extend(self.copy.data);buffers.extend(self.copy.readback);
         buffers.extend(self.outputs.into_iter().map(|output|output.commands.push));

@@ -131,11 +131,25 @@ SERIAL(pool_cancel, (void *owner, uint64_t lease), FIELDS_pool_cancel)
 #define FIELDS_pool_close(X) X(uint64_t, pool)
 SERIAL(pool_close, (void *owner, uint64_t pool), FIELDS_pool_close)
 #undef FIELDS_pool_close
+#define FIELDS_direct_register(X) X(uint32_t, output) X(uint64_t, memory) X(const struct aluminos_nvk_direct_info *, info) X(uint32_t *, context)
+SERIAL(direct_register, (void *owner, uint32_t output, uint64_t memory, const struct aluminos_nvk_direct_info * info, uint32_t * context), FIELDS_direct_register)
+#undef FIELDS_direct_register
+#define FIELDS_direct_begin(X) X(uint32_t, output) X(uint32_t, context) X(uint32_t, mode)
+SERIAL(direct_begin, (void *owner, uint32_t output, uint32_t context, uint32_t mode), FIELDS_direct_begin)
+#undef FIELDS_direct_begin
+#define FIELDS_direct_poll(X) X(uint32_t, output) X(uint64_t *, stamp)
+SERIAL(direct_poll, (void *owner, uint32_t output, uint64_t * stamp), FIELDS_direct_poll)
+#undef FIELDS_direct_poll
+#define FIELDS_direct_unregister(X) X(uint32_t, context)
+SERIAL(direct_unregister, (void *owner, uint32_t context), FIELDS_direct_unregister)
+#undef FIELDS_direct_unregister
 #undef SERIAL
 #undef DECLARE
 #undef COPY
 #undef ARG
 static const struct aluminos_nvk_memory_ops serialized = {
+   .direct_register=serial_direct_register,.direct_begin=serial_direct_begin,
+   .direct_poll=serial_direct_poll,.direct_unregister=serial_direct_unregister,
    .pool_open=serial_pool_open,
    .pool_import=serial_pool_import,
    .pool_acquire=serial_pool_acquire,

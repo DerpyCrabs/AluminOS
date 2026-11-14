@@ -3,6 +3,8 @@
 #include "nvk_native_texture.h"
 #include "nvk_native_composite.h"
 #include "nvk_device.h"
+#include "nvk_native_swapchain.h"
+#include "util/os_time.h"
 #include "nvk_entrypoints.h"
 #include <stdio.h>
 #include <string.h>
@@ -141,6 +143,126 @@ finish:
    return ok;
 }
 
+/* Dedicated hardware qualification, before any scene opens an output pool.
+ * Readback checks the complete logical image; physical visual correctness is
+ * separate. The timedemo never executes this upload/readback workload. */
+static VkResult wait_direct(struct nvkmd_dev *dev,uint64_t *stamp)
+{
+   int64_t deadline=os_time_get_nano()+INT64_C(2000000000);
+   for (;;) {
+      VkResult result=aluminos_nvk_direct_poll(dev,0,stamp);
+      if (result!=VK_NOT_READY) return result;
+      if (os_time_get_nano()>=deadline) return VK_TIMEOUT;
+      os_time_sleep(100);
+   }
+}
+static bool direct_qualification(VkDevice device,VkQueue queue,const VkPhysicalDeviceMemoryProperties *heaps)
+{
+   struct nvk_device *dev=nvk_device_from_handle(device);
+   struct vk_device_dispatch_table *vk=&dev->vk.dispatch_table;
+   struct aluminos_nvk_scanout_info mode;
+   if (aluminos_nvk_present_info(device,&mode)!=VK_SUCCESS) return false;
+   VkImage image[2]={0};VkDeviceMemory image_memory[2]={0};uint32_t context[2]={0};
+   VkBuffer buffer=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;
+   VkCommandPool pool=VK_NULL_HANDLE;VkCommandBuffer command=VK_NULL_HANDLE;VkFence fence=VK_NULL_HANDLE;
+   void *mapped=NULL;bool ok=false,display_used=false,display_uncertain=false;
+   VkDeviceSize bytes=(VkDeviceSize)mode.width*mode.height*4;
+   uint64_t previous=0,stamp=0;
+   VkResult result=VK_SUCCESS;
+#define DIRECT_CHECK(call) do {result=(call);if(result!=VK_SUCCESS){fprintf(stderr,"NVK direct " #call " failed: %d\n",result);goto done;}}while(0)
+   VkImageCreateInfo create={.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,.imageType=VK_IMAGE_TYPE_2D,
+      .format=VK_FORMAT_B8G8R8A8_UNORM,.extent={mode.width,mode.height,1},.mipLevels=1,.arrayLayers=1,
+      .samples=VK_SAMPLE_COUNT_1_BIT,.tiling=VK_IMAGE_TILING_OPTIMAL,
+      .usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      .sharingMode=VK_SHARING_MODE_EXCLUSIVE};
+   for (unsigned i=0;i<2;i++) {
+      DIRECT_CHECK(aluminos_nvk_swapchain_image_create_scanout(device,&create,&image[i],&image_memory[i]));
+      DIRECT_CHECK(aluminos_nvk_swapchain_image_direct(device,image[i],image_memory[i],0,&context[i]));
+   }
+   VkBufferCreateInfo buffer_info={.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,.size=bytes*2,
+      .usage=VK_BUFFER_USAGE_TRANSFER_SRC_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT,.sharingMode=VK_SHARING_MODE_EXCLUSIVE};
+   DIRECT_CHECK(vk->CreateBuffer(device,&buffer_info,NULL,&buffer));
+   VkMemoryRequirements requirements;vk->GetBufferMemoryRequirements(device,buffer,&requirements);
+   uint32_t type=UINT32_MAX;
+   for (uint32_t i=0;i<heaps->memoryTypeCount;i++)
+      if ((requirements.memoryTypeBits&(1u<<i)) &&
+          (heaps->memoryTypes[i].propertyFlags&(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))==
+          (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {type=i;break;}
+   if(type==UINT32_MAX)goto done;
+   VkMemoryAllocateInfo allocation={.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,.allocationSize=requirements.size,.memoryTypeIndex=type};
+   DIRECT_CHECK(vk->AllocateMemory(device,&allocation,NULL,&memory));
+   DIRECT_CHECK(vk->BindBufferMemory(device,buffer,memory,0));
+   DIRECT_CHECK(vk->MapMemory(device,memory,0,bytes*2,0,&mapped));
+   VkCommandPoolCreateInfo pool_info={.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,.queueFamilyIndex=0,.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
+   DIRECT_CHECK(vk->CreateCommandPool(device,&pool_info,NULL,&pool));
+   VkCommandBufferAllocateInfo commands={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,.commandPool=pool,.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY,.commandBufferCount=1};
+   DIRECT_CHECK(vk->AllocateCommandBuffers(device,&commands,&command));
+   VkFenceCreateInfo fence_info={.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+   DIRECT_CHECK(vk->CreateFence(device,&fence_info,NULL,&fence));
+   for(unsigned frame=0;frame<4;frame++) {
+      unsigned slot=frame%2;
+      uint32_t *source=mapped;
+      for(uint32_t y=0;y<mode.height;y++)for(uint32_t x=0;x<mode.width;x++)
+         source[(size_t)y*mode.width+x]=0xff000000u|(((x+frame*53)&255)<<16)|(((y+frame*71)&255)<<8)|((x^y^frame)&255);
+      memset((char *)mapped+bytes,0,bytes);
+      DIRECT_CHECK(vk->ResetCommandBuffer(command,0));
+      VkCommandBufferBeginInfo begin={.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      DIRECT_CHECK(vk->BeginCommandBuffer(command,&begin));
+      VkImageMemoryBarrier barrier={.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .oldLayout=frame<2?VK_IMAGE_LAYOUT_UNDEFINED:VK_IMAGE_LAYOUT_GENERAL,.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .srcAccessMask=VK_ACCESS_MEMORY_READ_BIT,.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,
+         .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+         .image=image[slot],.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1}};
+      vk->CmdPipelineBarrier(command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&barrier);
+      VkBufferImageCopy copy={.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1},.imageExtent={mode.width,mode.height,1}};
+      vk->CmdCopyBufferToImage(command,buffer,image[slot],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&copy);
+      barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+      vk->CmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,0,NULL,1,&barrier);
+      copy.bufferOffset=bytes;
+      vk->CmdCopyImageToBuffer(command,image[slot],VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,buffer,1,&copy);
+      barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;barrier.newLayout=VK_IMAGE_LAYOUT_GENERAL;
+      barrier.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;barrier.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT;
+      VkMemoryBarrier host={.sType=VK_STRUCTURE_TYPE_MEMORY_BARRIER,.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT,.dstAccessMask=VK_ACCESS_HOST_READ_BIT};
+      vk->CmdPipelineBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,NULL,1,&barrier);
+      DIRECT_CHECK(vk->EndCommandBuffer(command));
+      DIRECT_CHECK(vk->ResetFences(device,1,&fence));
+      VkSubmitInfo submit={.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO,.commandBufferCount=1,.pCommandBuffers=&command};
+      DIRECT_CHECK(vk->QueueSubmit(queue,1,&submit,fence));
+      DIRECT_CHECK(vk->WaitForFences(device,1,&fence,VK_TRUE,UINT64_C(2000000000)));
+      const volatile uint32_t *readback=(const volatile uint32_t *)((char *)mapped+bytes);
+      for(size_t i=0;i<bytes/4;i++)if(readback[i]!=source[i]) {fprintf(stderr,"NVK direct pixel mismatch frame=%u word=%zu\n",frame,i);goto done;}
+      display_uncertain=true;
+      DIRECT_CHECK(aluminos_nvk_direct_begin(dev->nvkmd,0,context[slot],VK_PRESENT_MODE_IMMEDIATE_KHR));
+      DIRECT_CHECK(wait_direct(dev->nvkmd,&stamp));
+      display_uncertain=false;display_used=true;
+      if(stamp<=previous)goto done;
+      previous=stamp;
+   }
+   ok=true;
+done:
+   if(display_used && !display_uncertain) {
+      result=aluminos_nvk_direct_begin(dev->nvkmd,0,0,VK_PRESENT_MODE_FIFO_KHR);
+      if(result==VK_SUCCESS)result=wait_direct(dev->nvkmd,&stamp);
+      if(result!=VK_SUCCESS)display_uncertain=true;
+   }
+   if(display_uncertain || vk->QueueWaitIdle(queue)!=VK_SUCCESS) {
+      vk_device_set_lost(&dev->vk,"direct scanout qualification could not retire readers");return false;
+   }
+   for(unsigned i=0;i<2;i++)if(context[i] && aluminos_nvk_direct_unregister(dev->nvkmd,context[i])!=VK_SUCCESS) {
+      vk_device_set_lost(&dev->vk,"direct scanout qualification could not unregister image");return false;
+   }
+   if(fence)vk->DestroyFence(device,fence,NULL);
+   if(pool)vk->DestroyCommandPool(device,pool,NULL);
+   if(mapped)vk->UnmapMemory(device,memory);
+   if(buffer)vk->DestroyBuffer(device,buffer,NULL);
+   if(memory)vk->FreeMemory(device,memory,NULL);
+   for(unsigned i=0;i<2;i++)aluminos_nvk_swapchain_image_destroy(device,image[i],image_memory[i]);
+   fprintf(stderr,"AluminOS: MESA direct-scanout frames=4 logical-pixels=%u restored=%u physical-visual=unverified\n",ok,ok);
+   return ok;
+#undef DIRECT_CHECK
+}
+
 bool aluminos_nvk_device_qualification(VkPhysicalDevice physical,
                                       const VkPhysicalDeviceMemoryProperties *heaps,
                                       unsigned generation)
@@ -230,6 +352,7 @@ bool aluminos_nvk_device_qualification(VkPhysicalDevice physical,
          ok = false; break;
       }
    }
+   if (ok) ok = direct_qualification(device,queue,heaps);
    if (ok) ok = texture_qualification(device, queue, heaps, pool, buffers[1], mapped);
    if (ok) ok = aluminos_nvk_render_qualification(device, queue, heaps, generation);
 finish:

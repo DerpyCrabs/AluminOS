@@ -6,6 +6,8 @@ struct Memory {id:u64,va:u64,size:u64,cpu:*mut u8}
 #[repr(C)]
 struct ScanoutInfo {width:u32,height:u32,pitch:u32,format:u32,size:u64}
 #[repr(C)]
+struct DirectInfo {width:u32,height:u32,row_bytes:u32,block_height:u32,size:u64}
+#[repr(C)]
 struct Address {id:u64,address:u64}
 #[repr(C)]
 struct Execute {address:u64,bytes:u32,incomplete:u8,no_prefetch:u8}
@@ -44,8 +46,12 @@ pub(crate) struct Operations {
     pool_cancel:unsafe extern "C" fn(*mut c_void,u64)->i32,
     pool_close:unsafe extern "C" fn(*mut c_void,u64)->i32,
     allocate_cpu_vram:unsafe extern "C" fn(*mut c_void,u64,u64,*mut Memory)->i32,
+    direct_register:unsafe extern "C" fn(*mut c_void,u32,u64,*const DirectInfo,*mut u32)->i32,
+    direct_begin:unsafe extern "C" fn(*mut c_void,u32,u32,u32)->i32,
+    direct_poll:unsafe extern "C" fn(*mut c_void,u32,*mut u64)->i32,
+    direct_unregister:unsafe extern "C" fn(*mut c_void,u32)->i32,
 }
-impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled,pool_open,pool_import,pool_acquire,pool_begin,pool_poll,pool_cancel,pool_close,allocate_cpu_vram}}}
+impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled,pool_open,pool_import,pool_acquire,pool_begin,pool_poll,pool_cancel,pool_close,allocate_cpu_vram,direct_register,direct_begin,direct_poll,direct_unregister}}}
 #[track_caller]
 fn status(error:Error)->i32 {
     let at=core::panic::Location::caller();
@@ -399,4 +405,32 @@ unsafe extern "C" fn pool_cancel(owner:*mut c_void,lease:u64)->i32 {
 unsafe extern "C" fn pool_close(owner:*mut c_void,token:u64)->i32 {
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
     match gpu.render_pool_close(token) {Ok(())=>0,Err(e)=>status(e)}
+}
+
+unsafe extern "C" fn direct_register(owner:*mut c_void,index:u32,memory:u64,info:*const DirectInfo,out:*mut u32)->i32 {
+    if info.is_null() || out.is_null() {return -13;}
+    // SAFETY: serialized callback borrows owner and caller's fixed-size ABI records.
+    let info=unsafe {&*info};let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let Ok(block)=u8::try_from(info.block_height) else {return -3;};
+    unsafe {out.write(0);}
+    let _mask=gpu.render_mask();
+    match gpu.render_register_direct(index as usize,memory,info.width,info.height,info.row_bytes,block,info.size) {
+        Ok(context)=>{unsafe {out.write(context);}0},Err(e)=>status(e),
+    }
+}
+unsafe extern "C" fn direct_begin(owner:*mut c_void,index:u32,context:u32,mode:u32)->i32 {
+    let mode=match mode {0=>crate::nvidia_display::PresentMode::Immediate,2=>crate::nvidia_display::PresentMode::Fifo,_=>return -3};
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
+    // SAFETY: the presenter has completed the producer fence and retains the
+    // image without writes through retirement by a later display flip.
+    match unsafe {gpu.render_begin_direct(index as usize,context,mode)} {Ok(())=>0,Err(e)=>status(e)}
+}
+unsafe extern "C" fn direct_poll(owner:*mut c_void,index:u32,stamp:*mut u64)->i32 {
+    if stamp.is_null() {return -13;}
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
+    match gpu.render_poll_direct(index as usize) {Ok(Some(value))=>{unsafe {stamp.write(value);}0},Ok(None)=>1,Err(e)=>status(e)}
+}
+unsafe extern "C" fn direct_unregister(owner:*mut c_void,context:u32)->i32 {
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
+    match gpu.render_unregister_direct(context) {Ok(())=>0,Err(e)=>status(e)}
 }

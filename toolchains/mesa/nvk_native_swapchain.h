@@ -32,3 +32,7 @@ VkResult aluminos_wsi_chain_destroy(struct aluminos_wsi_chain *);
 /* GPU-only image backing. No persistent CPU mapping or upload buffer. */
 VkResult aluminos_nvk_swapchain_image_create(VkDevice, const VkImageCreateInfo *, VkImage *, VkDeviceMemory *);
 void aluminos_nvk_swapchain_image_destroy(VkDevice, VkImage, VkDeviceMemory);
+
+VkResult aluminos_nvk_swapchain_image_direct(VkDevice,VkImage,VkDeviceMemory,uint32_t,uint32_t *);
+
+VkResult aluminos_nvk_swapchain_image_create_scanout(VkDevice,const VkImageCreateInfo *,VkImage *,VkDeviceMemory *);

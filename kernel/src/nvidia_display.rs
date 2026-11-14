@@ -262,28 +262,49 @@ pub enum Memory {CoherentRam,VideoRam}
 /// C67D context-DMA layout, independent of its physical memory target.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Layout {Pitch,BlockLinear}
+/// A previously unused object and hash slot. Publish object words before hash
+/// words; do not submit commands using the new handle until both are visible.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct InstanceEntry {pub object_offset:usize,pub object:[u32;8],pub hash_offset:usize,pub hash:[u32;2]}
+impl InstanceEntry {
+    pub fn apply(self,out:&mut [u8])->Result<(),Error> {
+        if out.len()!=INSTANCE_BYTES {return Err(Error::Length);}
+        for (base,words) in [(self.object_offset,self.object.as_slice()),(self.hash_offset,self.hash.as_slice())] {
+            if base.checked_add(words.len()*4).is_none_or(|end|end>out.len()) {return Err(Error::Resources);}
+            for (i,value) in words.iter().enumerate() {out[base+i*4..base+i*4+4].copy_from_slice(&value.to_le_bytes());}
+        }
+        Ok(())
+    }
+}
+/// Plan an insertion without touching any live entry. The owner serializes
+/// planning and publication and retains the backing through display retirement.
+pub fn instance_entry(table:&[u8],b:Binding)->Result<InstanceEntry,Error> {
+    if table.len()!=INSTANCE_BYTES {return Err(Error::Length);}
+    if b.handle==0 || b.channel>=128 || b.address==0 || b.address&4095!=0 || b.bytes==0 || b.bytes%4096!=0
+        || b.address.checked_add(b.bytes as u64).is_none_or(|end|end>1<<40) {return Err(Error::Resources);}
+    for i in 0..1024 {
+        let data=word(table,i*8+4);
+        if word(table,i*8)==b.handle && data&0x3fff==b.client&0x3fff && data>>25==u32::from(b.channel) {
+            return Err(Error::Identity);
+        }
+    }
+    let hash=((b.handle&1023)^((b.handle>>10)&1023)^((b.handle>>20)&1023)
+        ^((b.client&255)<<2 | b.handle>>30)^((u32::from(b.channel)&15)<<6 | (b.client>>8)&63)
+        ^(u32::from(b.channel)>>4)) as usize;
+    let slot=(0..1024).map(|j|(hash+j)&1023).find(|j|word(table,j*8)==0).ok_or(Error::Resources)?;
+    let offset=(0x2000..INSTANCE_BYTES).step_by(32).find(|&o|table[o..o+32].iter().all(|&v|v==0)).ok_or(Error::Resources)?;
+    let limit=b.address+b.bytes as u64-1;
+    let flags=(match b.memory {Memory::CoherentRam=>7,Memory::VideoRam=>5}) | if b.layout==Layout::BlockLinear {1<<20} else {0};
+    Ok(InstanceEntry {object_offset:offset,object:[flags,(b.address>>8) as u32,(b.address>>40) as u32,
+        (limit>>8) as u32,(limit>>40) as u32,0,0,0],hash_offset:slot*8,
+        hash:[b.handle,(b.client&0x3fff)|(((offset>>5) as u32)<<14)|(u32::from(b.channel)<<25)]})
+}
 /// Build the C67D hardware hash/object table before publishing its owned RAM.
 /// Values are hardware descriptors, independent of the RM object's namespace.
 pub fn instance_table(out:&mut [u8],bindings:&[Binding])->Result<(),Error> {
     if out.len()!=INSTANCE_BYTES || bindings.len()>1024 {return Err(Error::Length);}
     out.fill(0);
-    for (i,b) in bindings.iter().enumerate() {
-        if b.handle==0 || b.channel>=128 || b.address==0 || b.address&4095!=0 || b.bytes==0 || b.bytes%4096!=0
-            || b.address.checked_add(b.bytes as u64).is_none_or(|end|end>1<<40) {return Err(Error::Resources);}
-        if bindings[..i].iter().any(|a|a.client&0x3fff==b.client&0x3fff && a.handle==b.handle && a.channel==b.channel) {return Err(Error::Identity);}
-        let hash=((b.handle&1023)^((b.handle>>10)&1023)^((b.handle>>20)&1023)
-            ^((b.client&255)<<2 | b.handle>>30)^((u32::from(b.channel)&15)<<6 | (b.client>>8)&63)
-            ^(u32::from(b.channel)>>4)) as usize;
-        let slot=(0..1024).map(|j|(hash+j)&1023).find(|j|word(out,j*8)==0).ok_or(Error::Resources)?;
-        let offset=0x2000+i*32;
-        for (n,v) in [(match b.memory {Memory::CoherentRam=>7,Memory::VideoRam=>5}) | if b.layout==Layout::BlockLinear {1<<20} else {0},(b.address>>8) as u32,(b.address>>40) as u32,
-            ((b.address+b.bytes as u64-1)>>8) as u32,((b.address+b.bytes as u64-1)>>40) as u32].iter().enumerate() {
-            out[offset+n*4..offset+n*4+4].copy_from_slice(&v.to_le_bytes());
-        }
-        out[slot*8..slot*8+4].copy_from_slice(&b.handle.to_le_bytes());
-        let data=(b.client&0x3fff)|(((offset>>5) as u32)<<14)|(u32::from(b.channel)<<25);
-        out[slot*8+4..slot*8+8].copy_from_slice(&data.to_le_bytes());
-    }
+    for &binding in bindings {instance_entry(out,binding)?.apply(out)?;}
     Ok(())
 }
 pub fn instance_memory(address:u64)->Result<[u8;24],Error> {
@@ -634,8 +655,15 @@ pub fn present_window(surface:Surface,context:u32,notifier:u32,offset:u32,window
 pub fn present_window_mode(surface:Surface,context:u32,notifier:u32,offset:u32,window:u32,mode:PresentMode)->Result<[u32;25],Error> {
     if Surface::new(surface.width,surface.height)?!=surface || context==0 || notifier==0
         || window>=32 || offset&15!=0 || offset>4096-16 {return Err(Error::Resources);}
+    present_surface_methods(surface.methods(context)?,notifier,offset,window,mode)
+}
+pub fn present_blocklinear_mode(surface:BlockLinearSurface,context:u32,notifier:u32,offset:u32,window:u32,mode:PresentMode)->Result<[u32;25],Error> {
+    present_surface_methods(surface.methods(context)?,notifier,offset,window,mode)
+}
+fn present_surface_methods(methods:[(u32,u32);7],notifier:u32,offset:u32,window:u32,mode:PresentMode)->Result<[u32;25],Error> {
+    if notifier==0 || window>=32 || offset&15!=0 || offset>4096-16 {return Err(Error::Resources);}
     let mut words=[0;25];words[0]=0x60000001;
-    for (i,(method,value)) in surface.methods(context)?.into_iter().enumerate() {
+    for (i,(method,value)) in methods.into_iter().enumerate() {
         words[1+i*2]=(1<<18)|method;
         // C37E SET_PRESENT_CONTROL: interval[3:0], begin mode[6:4].
         // Immediate changes the scanout at once; it still requires a real

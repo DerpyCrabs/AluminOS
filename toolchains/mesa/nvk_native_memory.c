@@ -378,6 +378,47 @@ VkResult aluminos_nvk_acquire_output(struct nvkmd_dev *dev, uint32_t index, stru
 }
 /* Persistent scanout mappings mutate the VM only during pool setup/teardown.
  * Frame leases are generation-tagged display ownership, never mapping IDs. */
+VkResult aluminos_nvk_direct_register(struct nvkmd_mem *base,uint32_t output,const struct aluminos_nvk_direct_info *info,uint32_t *context)
+{
+   struct native_device *d=device(base->dev);
+   struct native_memory *m=memory(base);
+   if (!context || !info || m->scanout || m->tiled || m->allocation.cpu || info->size>base->size_B)
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   *context=0;
+   if (!d->callbacks.direct_register) return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result=enter_idle(d);
+   if (result!=VK_SUCCESS) return result;
+   result=d->callbacks.direct_register(d->owner,output,m->allocation.id,info,context);
+   if (result==VK_ERROR_DEVICE_LOST) d->lost=true;
+   unlock_queue(d);return result;
+}
+VkResult aluminos_nvk_direct_begin(struct nvkmd_dev *dev,uint32_t output,uint32_t context,VkPresentModeKHR mode)
+{
+   struct native_device *d=device(dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (!d->callbacks.direct_begin) return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result=d->callbacks.direct_begin(d->owner,output,context,mode);
+   if (result==VK_ERROR_DEVICE_LOST) d->lost=true;
+   return result;
+}
+VkResult aluminos_nvk_direct_poll(struct nvkmd_dev *dev,uint32_t output,uint64_t *stamp)
+{
+   struct native_device *d=device(dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (!d->callbacks.direct_poll) return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result=d->callbacks.direct_poll(d->owner,output,stamp);
+   if (result==VK_ERROR_DEVICE_LOST) d->lost=true;
+   return result;
+}
+VkResult aluminos_nvk_direct_unregister(struct nvkmd_dev *dev,uint32_t context)
+{
+   struct native_device *d=device(dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (!d->callbacks.direct_unregister) return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result=d->callbacks.direct_unregister(d->owner,context);
+   if (result==VK_ERROR_DEVICE_LOST) d->lost=true;
+   return result;
+}
 VkResult aluminos_nvk_pool_open(struct nvkmd_dev *dev,uint32_t output,uint64_t *pool,uint32_t *slots)
 {
    struct native_device *d=device(dev);

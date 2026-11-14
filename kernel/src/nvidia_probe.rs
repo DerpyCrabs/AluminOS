@@ -9,6 +9,9 @@ mod retained_shutdown;
 #[path="nvidia_retained_render.rs"]
 mod retained_render;
 #[cfg(not(test))]
+#[path="nvidia_direct_scanout.rs"]
+mod direct_scanout;
+#[cfg(not(test))]
 #[path="nvidia_gr_context.rs"]
 mod gr_context;
 #[cfg(not(test))]
@@ -55,6 +58,7 @@ pub enum Error {
     DisplayLink {display:u32,training:[u32;7],status:[u8;6]},
     DisplayRing {bar:u64,put:usize,get:u32,wrap:bool},
     IndependentFlip {window:u32,iteration:u32,put:usize,get:u32,state:u32,status:u32},
+    DirectFlip {window:u32,iteration:u32,put:usize,get:u32,state:u32,notifier:[u32;4],exception:[u32;3],surface:[u32;4]},
     DisplayEdid {display:u32,source:aluminos_display::edid::Error},
     FaultRecovery {events:u32},
     CopyIrq {count:u64,leaf:[u32;8],top:u32},
@@ -1039,14 +1043,16 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                     let staging=alloc::vec::Vec::new();
                     retained_outputs.push(RetainedOutput {commands,surface,extents,
                         contexts:[0xc2000000+window,0xc2000000+window+256],memory_handles:[0xc6000000+window,0xc6000000+window+256],window,
-                        current:0,serial:0,stamp:presentations[i][0],failed:false,pending:None,staging,
+                        current:0,serial:0,stamp:presentations[i][0],failed:false,pending:None,direct_current:None,direct_pending:None,staging,
                         _handles:(channel,context,memory)});
                 }
                 let copy=RetainedCopy::prepare(device,host,domain,frames,&mut queues,&mut tx_head,&mut tail,&mut sequence,
                     client,device_handle,subdevice_handle,vaspace_handle,memory_extent.0+65536,
                     retained_outputs[0].surface,retained_outputs[0].extents)?;
                 let mut backing=alloc::vec![image,flush_page,gsp_image,loader_image,signature_image,
-                    metadata_image,args_image,load_image,ucodes_image,monitor,rm_image,display_instance];
+                    metadata_image,args_image,load_image,ucodes_image,monitor,rm_image];
+                let mut display_table=alloc::vec![0;crate::nvidia_display::INSTANCE_BYTES];
+                crate::nvidia_display::instance_table(&mut display_table,&bindings).map_err(Error::DisplayCaps)?;
                 backing.extend(logs);
                 let shutdown=retained_shutdown::Metadata {
                     domain,frames,boot0,non_wpr:layout.non_wpr,descriptor:fwsec.descriptor.to_vec(),image:fwsec.image.to_vec(),
@@ -1061,7 +1067,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                 };
                 return Ok(Started::Display(RetainedDisplay {audio:hda_device.take(),
                     #[cfg(feature="native-hda")] audio_retirement:None,
-                    shutdown,bar1_root,cpu_vram:None,framebuffer_bytes:layout.fb,render:None,render_bootstrap:None,copy,outputs:retained_outputs,presentation:None,
+                    shutdown,display_instance,display_table,direct_images:alloc::vec::Vec::new(),next_direct_context:0xc9000000,bar1_root,cpu_vram:None,framebuffer_bytes:layout.fb,render:None,render_bootstrap:None,copy,outputs:retained_outputs,presentation:None,
                     notifier:display_notifier,notify_context,_core:display_commands,
                     control:RetainedControl {queues,client,subdevice:subdevice_handle,sequence,tx:tx_head,rx:tail,demand:Default::default(),pending:None,failed:false},
                     _backing:backing,_rm_state:(device_handle,engine_handle,display_handle,vaspace_handle),
@@ -2273,6 +2279,9 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
         self.submit_flip_mode(next,crate::nvidia_display::PresentMode::Fifo)
     }
     fn submit_flip_mode(&mut self,next:usize,mode:crate::nvidia_display::PresentMode)->Result<(),Error> {
+        self.submit_surface_mode(next,None,mode)
+    }
+    fn submit_surface_mode(&mut self,next:usize,tiled:Option<(crate::nvidia_display::BlockLinearSurface,u32)>,mode:crate::nvidia_display::PresentMode)->Result<(),Error> {
         use aluminos_acpi::host::{Host,HostError};
         if let Some(copy)=self.copy.as_deref() {
             for (i,ns) in copy.timings.iter().enumerate() {self.observe(30+i as u64,*ns);}
@@ -2283,8 +2292,10 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
             unsafe {self.notifier.write_u16(at,0)}.map_err(|_|HostError::Denied)?;
         }
         self.notifier.before_doorbell();
-        let mut words=crate::nvidia_display::present_window_mode(self.surface,self.contexts[next],
-            self.notify_context,offset,self.window,mode).map_err(Error::DisplayCaps)?;
+        let mut words=match tiled {
+            Some((surface,context))=>crate::nvidia_display::present_blocklinear_mode(surface,context,self.notify_context,offset,self.window,mode),
+            None=>crate::nvidia_display::present_window_mode(self.surface,self.contexts[next],self.notify_context,offset,self.window,mode),
+        }.map_err(Error::DisplayCaps)?;
         if self.copy.is_some() {words[18]|=1;}
         self.commands.submit(&words)?;
         self.observe(28,0);
@@ -2389,7 +2400,8 @@ struct RetainedOutput {
     commands:DisplayCommands<'static,'static,'static,'static>,
     surface:crate::nvidia_display::Surface,
     extents:[(u64,u64);2],contexts:[u32;2],memory_handles:[u32;2],window:u32,
-    current:usize,serial:u64,stamp:u64,failed:bool,pending:Option<PendingScanout>,staging:alloc::vec::Vec<u8>,
+    current:usize,serial:u64,stamp:u64,failed:bool,pending:Option<PendingScanout>,
+    direct_current:Option<u32>,direct_pending:Option<u32>,staging:alloc::vec::Vec<u8>,
     _handles:(u32,u32,u32),
 }
 /// Shared MSI route for owned copy and display completion sources.
@@ -2762,6 +2774,8 @@ pub struct RetainedDisplay {
     bar1_root:Option<u64>,
     cpu_vram:Option<retained_render::CpuVram>,
     framebuffer_bytes:u64,
+    display_instance:RetainedBuffer,display_table:alloc::vec::Vec<u8>,
+    direct_images:alloc::vec::Vec<direct_scanout::Image>,next_direct_context:u32,
     render:Option<retained_render::Render>,
     // Retained before registration; failed startup cannot recycle GPU backing.
     render_bootstrap:Option<retained_render::RenderBacking>,

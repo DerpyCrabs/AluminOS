@@ -306,8 +306,20 @@ impl RetainedDisplay {
         let result=unsafe {self.render.as_mut().unwrap().channel.attach_vram_sized(physical,bytes,alignment,handle,size)}?;
         self.control.failed=false;Ok(result)
     }
+    pub(super) fn render_legacy_output_acquired(&self,index:usize)->bool {
+        self.render.as_ref().is_some_and(|r|r.scanout.iter().any(|s|s.output==index) || r.pools.iter().any(|p|p.output==index))
+    }
+    pub(super) fn render_direct_allocation(&self,id:u64)->Result<(u64,u64),Error> {
+        let render=self.render.as_ref().filter(|r|r.live).ok_or(HostError::Invalid)?;
+        if render.channel.pending_serial().is_some() {return Err(HostError::Denied.into());}
+        let handle=render.channel.vram_handle(id).ok_or(HostError::Invalid)?;
+        if !render.vram.iter().any(|(h,_)|*h==handle) {return Err(HostError::Invalid.into());}
+        let (_,bytes,kind)=render.channel.vram_extent(id).ok_or(HostError::Invalid)?;
+        if kind!=0 {return Err(HostError::Invalid.into());}
+        Ok((render.channel.vram_physical(id)?,bytes))
+    }
     pub(super) fn render_scanout_acquired(&self)->bool {
-        self.render.as_ref().is_some_and(|r|!r.scanout.is_empty() || !r.pools.is_empty())
+        !self.direct_images.is_empty() || self.render.as_ref().is_some_and(|r|!r.scanout.is_empty() || !r.pools.is_empty())
     }
     pub fn render_output_count(&self)->usize {self.outputs.len()}
     pub fn render_scanout_surface(&self)->Result<crate::nvidia_display::Surface,Error> {self.render_output_surface(0)}
@@ -327,6 +339,7 @@ impl RetainedDisplay {
     pub fn render_acquire_scanout(&mut self)->Result<(u64,u64),Error> {self.render_acquire_output(0)}
     /// Acquire one output independently of leases and pending flips on others.
     pub fn render_acquire_output(&mut self,index:usize)->Result<(u64,u64),Error> {
+        if self.direct_images.iter().any(|image|image.output==index) {return Err(HostError::Denied.into());}
         if self.control.failed || self.presentation.is_some()
             || self.render.as_ref().is_some_and(|r|r.scanout.iter().any(|s|s.output==index) || r.pools.iter().any(|p|p.output==index)) {
             return Err(HostError::Denied.into());
@@ -404,6 +417,7 @@ impl RetainedDisplay {
     /// Claim one output exclusively. The returned count describes its actual
     /// retained extents, not a caller-selected or fabricated swapchain size.
     pub fn render_pool_open(&mut self,index:usize)->Result<(u64,u32),Error> {
+        if self.direct_images.iter().any(|image|image.output==index) {return Err(HostError::Denied.into());}
         if self.control.failed || self.presentation.is_some() {return Err(HostError::Denied.into());}
         let output=self.outputs.get(index).ok_or(HostError::Invalid)?;
         if output.failed || output.pending.is_some() {return Err(HostError::Denied.into());}
@@ -523,6 +537,7 @@ impl RetainedDisplay {
     }
     /// Caller revokes future command and CPU references before freeing memory.
     pub unsafe fn render_free_memory(&mut self,id:u64)->Result<(),Error> {
+        if self.direct_images.iter().any(|image|image.memory==id) {return Err(HostError::Denied.into());}
         if self.control.failed {return Err(HostError::Denied.into());}
         if unsafe {self.free_cpu_vram(id)?} {return Ok(());}
         if let Some((pool,slot))=self.render.as_ref().and_then(|r|r.pools.iter().enumerate().find_map(|(p,pool)|
