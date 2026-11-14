@@ -15,6 +15,7 @@ import tempfile
 import re
 import sys
 
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'xtask'))
 from qemu_affinity import apply as apply_affinity, verify as verify_affinity
 
@@ -1336,10 +1337,8 @@ def hold_vm_observation(directory, proc, fixture, qmp, motion=None, prepare=None
 
 def hold_game_observation(directory, proc, qmp):
     # Input qualification ends with the console open on the start map.
-    def toggle():
-        for down in (True,False):
-            qmp.call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':'grave_accent'}}}]})
-            time.sleep(.03)
+    from input_check import toggle_console
+    toggle=lambda:toggle_console(qmp)
     toggle()
     hold_vm_observation(directory,proc,None,qmp,resume=False,
         motion=lambda:[{'type':'rel','data':{'axis':'x','value':1}}])
@@ -1722,8 +1721,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 while proc.poll() is None and time.monotonic() < deadline:
                     game_serial=(directory/'serial.log').read_text(errors='replace')
                     if game and not game_quit and 'timedemo-timing-end' in game_serial:
-                        sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
-                        from input_check import exercise
+                        from input_check import exercise, send_command
                         exercise(qmp,lambda:(directory/'serial.log').read_text(errors='replace'),directory)
                         if root_volume.observe:
                             hold_game_observation(directory,proc,qmp)
@@ -1731,11 +1729,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         # CL_StopPlayback leaves the disconnected console open.
                         # Toggling it here would close text input and route the
                         # command letters to menu/game key bindings instead.
-                        for key in ['q','u','i','t','ret']:
-                            qmp.call('input-send-event',{'events':[
-                                {'type':'key','data':{'down':down,'key':{'type':'qcode','data':key}}}
-                                for down in (True,False)]})
-                            time.sleep(.15)
+                        send_command(qmp,'quit')
                         game_quit=True
                     terminal_failure = native_guest_failure(game_serial)
                     if terminal_failure:

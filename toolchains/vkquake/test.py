@@ -10,7 +10,7 @@ from nvk_compression import configuration,authenticated_configuration,launch_env
 from linux_vm import timedemo
 from timing import parse, parse_gpu, present_mode, gpu_timing_enabled, require_gpu, parse_cpu_queue
 from screenshot import validate_png
-from input_check import poses, validate, exercise
+from input_check import poses, validate, exercise, send_command
 from unittest.mock import patch
 from volume import create, debug
 
@@ -55,6 +55,20 @@ class GameContract(unittest.TestCase):
         self.assertEqual(poses('Viewpos: (50 0 0) 0 -86 0\n'),[samples[-1]])
         for bad in (samples[:3],[samples[0],samples[0],*samples[2:]],samples[:3]+[samples[2]]):
             with self.assertRaises(ValueError):validate(bad)
+
+    def test_quit_command_keeps_key_transitions_separate(self):
+        events=[];clock=[0];held={}
+        class QMP:
+            def call(qmp,name,args):
+                self.assertEqual(name,'input-send-event');self.assertEqual(len(args['events']),1)
+                data=args['events'][0]['data'];key=data['key']['data']
+                events.append((key,data['down']))
+                if data['down']:held[key]=clock[0]
+                else:self.assertGreaterEqual(clock[0]-held.pop(key),.019)
+        with patch('input_check.time.sleep',side_effect=lambda seconds:clock.__setitem__(0,clock[0]+seconds)):
+            send_command(QMP(),'quit')
+        self.assertEqual(events,[(key,down) for key in ['q','u','i','t','ret'] for down in (True,False)])
+        self.assertFalse(held)
 
     def test_gameplay_driver_uses_qmp_key_names(self):
         class QMP:

@@ -19,27 +19,37 @@ def validate(samples):
                 motion_counts_per_turn=4000,physical_image_verified=False)
 
 
-def exercise(qmp,read_serial,directory):
-    def key(name,down):
-        qmp.call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]})
-    def tap(name):
-        # Let the guest observe the make before the break. Back-to-back QMP
-        # acknowledgements do not prove delivery to its keyboard event loop.
-        key(name,True)
-        try:time.sleep(.02)
-        finally:key(name,False)
-        time.sleep(.03)
-    def toggle_console():
-        tap('grave_accent');time.sleep(.2)
+def key_event(qmp,name,down):
+    qmp.call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':name}}}]})
 
-    def command(text):
-        for ch in text:
-            if ch=='_':
-                key('shift',True)
-                try:tap('minus')
-                finally:key('shift',False)
-            else:tap('spc' if ch==' ' else ch)
-        tap('ret')
+
+def tap_key(qmp,name):
+    # Separate make/break deliveries, as required by real guest input polling.
+    key_event(qmp,name,True)
+    try:time.sleep(.02)
+    finally:key_event(qmp,name,False)
+    time.sleep(.03)
+
+
+def toggle_console(qmp):
+    tap_key(qmp,'grave_accent');time.sleep(.2)
+
+
+def send_command(qmp,text):
+    for ch in text:
+        if ch=='_':
+            key_event(qmp,'shift',True)
+            try:tap_key(qmp,'minus')
+            finally:key_event(qmp,'shift',False)
+        else:tap_key(qmp,'spc' if ch==' ' else ch)
+    tap_key(qmp,'ret')
+
+
+def exercise(qmp,read_serial,directory):
+    key=lambda name,down:key_event(qmp,name,down)
+    tap=lambda name:tap_key(qmp,name)
+    console=lambda:toggle_console(qmp)
+    command=lambda text:send_command(qmp,text)
     def sample():
         before=len(poses(read_serial()));command('viewpos');deadline=time.monotonic()+10
         while time.monotonic()<deadline:
@@ -49,24 +59,24 @@ def exercise(qmp,read_serial,directory):
         raise RuntimeError('game did not report connected player state')
     # Timedemo ends in the disconnected console. Load the stock start map,
     # then reopen its console after the map's automatic transition to gameplay.
-    command('map start');time.sleep(1.0);toggle_console()
+    command('map start');time.sleep(1.0);console()
     command('sensitivity 1')
     samples=[sample()]
-    toggle_console()
+    console()
     key('w',True)
     try:time.sleep(.4)
     finally:key('w',False)
-    toggle_console();samples.append(sample())
+    console();samples.append(sample())
     for _ in range(2):
-        toggle_console()
+        console()
         for _ in range(20):
             qmp.call('input-send-event',{'events':[{'type':'rel','data':{'axis':'x','value':200}}]})
             time.sleep(.02)
-        time.sleep(.2);toggle_console();samples.append(sample())
+        time.sleep(.2);console();samples.append(sample())
     report=validate(samples)
     (directory/'gameplay-input.json').write_text(json.dumps(report,indent=2))
     command('bind f12 screenshot');command('scr_conspeed 100000')
-    toggle_console();tap('f12')
+    console();tap('f12')
     deadline=time.monotonic()+10
     while time.monotonic()<deadline:
         names=re.findall(r'Wrote (vkQuake[^\r\n/]*\.png)',read_serial())
@@ -77,5 +87,5 @@ def exercise(qmp,read_serial,directory):
             break
         time.sleep(.05)
     else:raise RuntimeError('game did not acknowledge screenshot')
-    toggle_console()
+    console()
     return report
