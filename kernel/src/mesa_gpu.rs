@@ -53,8 +53,9 @@ pub(crate) struct Operations {
     completion_event:unsafe extern "C" fn(*mut c_void,u32,*mut crate::completion_event_abi::Handle)->i32,
     service_irq:unsafe extern "C" fn(*mut c_void,*mut u32)->i32,
     execute_ready:unsafe extern "C" fn(*mut c_void,u64)->i32,
+    execute_progress:unsafe extern "C" fn(*mut c_void,*mut u64,*mut u64,*mut u64)->i32,
 }
-impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled,pool_open,pool_import,pool_acquire,pool_begin,pool_poll,pool_cancel,pool_close,allocate_cpu_vram,direct_register,direct_begin,direct_poll,direct_unregister,completion_event,service_irq,execute_ready}}}
+impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled,pool_open,pool_import,pool_acquire,pool_begin,pool_poll,pool_cancel,pool_close,allocate_cpu_vram,direct_register,direct_begin,direct_poll,direct_unregister,completion_event,service_irq,execute_ready,execute_progress}}}
 #[track_caller]
 fn status(error:Error)->i32 {
     let at=core::panic::Location::caller();
@@ -249,6 +250,15 @@ unsafe extern "C" fn execute_poll(owner:*mut c_void,serial:u64)->i32 {
     }
 }
 // The serialized C owner retains this display until all queue users are joined.
+unsafe extern "C" fn execute_progress(owner:*mut c_void,issued:*mut u64,ready:*mut u64,retired:*mut u64)->i32 {
+    if issued.is_null() || ready.is_null() || retired.is_null() {return -13;}
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match gpu.render_progress() {
+        Ok((i,r,t))=>{unsafe {issued.write(u64::from(i));ready.write(u64::from(r));retired.write(u64::from(t));}0},
+        Err(e)=>status(e),
+    }
+}
 unsafe extern "C" fn execute_ready(owner:*mut c_void,serial:u64)->i32 {
     let Ok(serial)=u32::try_from(serial) else{return -13;};
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};

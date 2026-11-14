@@ -571,6 +571,15 @@ impl Channel {
         }
         Ok(true)
     }
+    /// Observe the bounded engine prefix and retire only fully drained FIFO slots.
+    pub(super) fn progress(&mut self)->Result<(u32,u32,u32),Error> {
+        if self.failed {return Err(HostError::Denied.into());}
+        if self.pending_len!=0 {let _=self.poll_engine_serial(self.issued)?;}
+        for _ in 0..self.pending.len() {
+            if self.pending_len==0 || !self.poll()? {break;}
+        }
+        Ok((self.issued,self.engine_serial.max(self.serial),self.serial))
+    }
     pub(super) fn completed(&self)->u32 {self.serial}
     /// Caller has revoked every RM/firmware/channel reference by final reset.
     pub(super) unsafe fn reclaim_quiesced(self) {

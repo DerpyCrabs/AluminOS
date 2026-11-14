@@ -916,7 +916,7 @@ version = 1
 
 # ADR0137: native GPU, current Rust platform and qualification boundaries.
 "kernel/src/browser_gpu.rs" = 7
-"kernel/src/mesa_gpu.rs" = 176 # Adds readiness ABI type/function and serialized retained-owner borrow; no memory release on engine readiness.
+"kernel/src/mesa_gpu.rs" = 180 # Progress ABI type/function, serialized retained-owner borrow and three exclusive live output pointers; retirement still owns release.
 "kernel/src/mesa_guest.rs" = 10
 "kernel/src/mesa_runtime.rs" = 9
 "kernel/src/mesa_scene.rs" = 44

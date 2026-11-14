@@ -643,6 +643,14 @@ impl RetainedDisplay {
         if result.is_err() {self.report_engine_fault()?;}
         result
     }
+    pub fn render_progress(&mut self)->Result<(u32,u32,u32),Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        self.copy.irq.acknowledge_render(self.copy.device)?;
+        let result=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.progress();
+        #[cfg(feature="test-browser-skia")]
+        if result.is_err() {self.report_engine_fault()?;}
+        result
+    }
     pub fn render_poll_engine_commands(&mut self,serial:u32)->Result<bool,Error> {
         if self.control.failed {return Err(HostError::Denied.into());}
         // Clear before observing completion: a later hardware notification

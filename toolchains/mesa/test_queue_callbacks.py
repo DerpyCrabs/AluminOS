@@ -55,6 +55,7 @@ struct aluminos_nvk_memory_ops {
  VkResult (*video_begin)(void *,const struct aluminos_nvk_exec *,uint32_t,uint64_t *);
  VkResult (*execute_poll)(void *,uint64_t);
  VkResult (*execute_ready)(void *,uint64_t);
+ VkResult (*execute_progress)(void *,uint64_t *,uint64_t *,uint64_t *);
  VkResult (*video_poll)(void *,uint64_t);
  VkResult (*execute)(void *,const struct aluminos_nvk_exec *,uint32_t);
 };

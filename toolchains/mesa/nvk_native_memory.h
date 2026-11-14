@@ -108,6 +108,9 @@ struct aluminos_nvk_memory_ops {
    VkResult (*service_irq)(void *,uint32_t *);
    /* Engine completion only; execute_poll still owns FIFO retirement. */
    VkResult (*execute_ready)(void *,uint64_t);
+   /* Coherent kernel-cookie watermarks: retired <= ready <= issued. Shared
+    * owner submissions may advance issued beyond this device's own cookies. */
+   VkResult (*execute_progress)(void *,uint64_t *,uint64_t *,uint64_t *);
 };
 struct nvkmd_mem;
 /* Caller retains memory until successful unregister, completes producers before
