@@ -314,7 +314,15 @@ impl<T: Transport> Modern<T> {
     /// the function mask until its table entry and interrupt consumer are ready.
     /// Virtio 1.2 §4.1.5.1.2 requires readback for every event assignment.
     pub(crate) fn route_pair_interrupts(&mut self, vector: u16) -> Result<(), Error> {
-        if !matches!(self.kind,DeviceKind::Network|DeviceKind::Input) || !self.ready || self.status()? != 15 {
+        if !matches!(self.kind,DeviceKind::Network|DeviceKind::Input) { return Err(Error::Status); }
+        self.route_queue_interrupts(vector, 2)
+    }
+    pub(crate) fn route_block_interrupts(&mut self, vector: u16) -> Result<(), Error> {
+        if self.kind != DeviceKind::Block { return Err(Error::Status); }
+        self.route_queue_interrupts(vector, 1)
+    }
+    fn route_queue_interrupts(&mut self, vector: u16, queues: u16) -> Result<(), Error> {
+        if !self.ready || self.status()? != 15 {
             return Err(Error::Status);
         }
         if self.backend.config_read(6, Width::U16)? & 0x10 == 0 {
@@ -341,20 +349,20 @@ impl<T: Transport> Modern<T> {
         if control & 0xc000 != 0xc000 || u64::from(vector) > control & 0x7ff {
             return Err(Error::Capability);
         }
-        // No partially replaced route: preflight both queues and config before
+        // No partially replaced route: preflight all queues and config before
         // assigning any event. A failure thereafter must quarantine the driver.
         if self.common.read(&mut *self.backend, 16, Width::U16)? != 0xffff {
             return Err(Error::Status);
         }
-        for queue in 0..2 {
-            self.common.write(&mut *self.backend, 22, Width::U16, queue)?;
+        for queue in 0..queues {
+            self.common.write(&mut *self.backend, 22, Width::U16, u64::from(queue))?;
             if self.common.read(&mut *self.backend, 28, Width::U16)? != 1
                 || self.common.read(&mut *self.backend, 26, Width::U16)? != 0xffff {
                 return Err(Error::Queue);
             }
         }
-        for queue in 0..2 {
-            self.common.write(&mut *self.backend, 22, Width::U16, queue)?;
+        for queue in 0..queues {
+            self.common.write(&mut *self.backend, 22, Width::U16, u64::from(queue))?;
             self.common.write(&mut *self.backend, 26, Width::U16, u64::from(vector))?;
             if self.common.read(&mut *self.backend, 26, Width::U16)? != u64::from(vector) {
                 return Err(Error::Queue);

@@ -31,6 +31,23 @@ pub struct Driver<T: Transport> {
     pending: [Option<Pending>; 4],
     failed: bool,
     empty_polls: u32,
+    interrupts: bool,
+}
+impl<T: crate::InterruptSetup> Driver<T> {
+    /// Bootstrap-only: publish the queue and configuration vector while the
+    /// authenticated PCI function remains masked, then activate its route.
+    pub fn enable_interrupts(&mut self, route: &T::Route) -> Result<(), BlockError> {
+        let result = (|| {
+            if self.failed || self.interrupts { return Err(Error::Status); }
+            self.healthy()?;
+            let vector = self.transport.prepare_interrupts(route)?;
+            self.transport.route_block_interrupts(vector)?;
+            self.transport.activate_interrupts()?;
+            self.interrupts = true;
+            Ok(())
+        })();
+        result.map_err(|_| self.fault())
+    }
 }
 impl<T: Transport> Driver<T> {
     pub fn initialize(backend: T, reset_attempts: usize) -> Result<Self, Error> {
@@ -73,6 +90,7 @@ impl<T: Transport> Driver<T> {
                 pending: core::array::from_fn(|_| None),
                 failed: false,
                 empty_polls: 0,
+                interrupts: false,
             }),
             Err(error) => {
                 transport.fail();
@@ -84,6 +102,18 @@ impl<T: Transport> Driver<T> {
         self.failed = true;
         self.transport.fail();
         BlockError::Device
+    }
+    /// Arm completion notifications and recheck the used ring without taking
+    /// ownership of a completion. The caller must also recheck its routed IRQ
+    /// epoch before parking and retain a device-health deadline.
+    /// No route means no permission to park (reported as Unsupported).
+    pub fn prepare_wait(&mut self) -> Result<bool, BlockError> {
+        if !self.interrupts { return Err(BlockError::Unsupported); }
+        let result = (|| {
+            self.healthy()?;
+            self.queue.arm_notifications()
+        })();
+        result.map_err(|_| self.fault())
     }
     fn healthy(&mut self) -> Result<(), Error> {
         if self.failed

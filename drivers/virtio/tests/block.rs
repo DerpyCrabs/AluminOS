@@ -509,3 +509,47 @@ fn read_submission_initializes_status_without_filling_device_output() {
     complete(&m,&s);
     assert!(matches!(d.poll(),Ok(Some(Completion::Read{data,..})) if data==s.borrow().disk[..512]));
 }
+
+impl aluminos_virtio::InterruptSetup for BlockBackend {
+    type Route = ();
+    fn prepare_interrupts(&mut self, _: &()) -> Result<u16, Error> {
+        let mut m=self.base.0.borrow_mut();
+        m.cfg[0x89]=0xa0;m.cfg[0xa0]=0x11;
+        write(&mut m.cfg,0xa2,Width::U16,0xc000);
+        m.vector_writes.clear();m.log.borrow_mut().push("msix-prepare");Ok(0)
+    }
+    fn activate_interrupts(&mut self)->Result<(),Error>{
+        let mut m=self.base.0.borrow_mut();
+        assert_eq!(m.vector_writes,[(0,0),(u16::MAX,0)]);
+        m.log.borrow_mut().push("msix-activate");
+        write(&mut m.cfg,0xa2,Width::U16,0x8000);Ok(())
+    }
+}
+#[test]
+fn completion_route_is_single_queue_and_activation_requires_readbacks() {
+    for reject in [None,Some(0),Some(u16::MAX)] {
+        let (b,m,_)=setup();let mut d=Driver::initialize(b,4).unwrap();
+        m.borrow_mut().reject_vector=reject;
+        assert_eq!(d.enable_interrupts(&()).is_ok(),reject.is_none());
+        assert_eq!(m.borrow().log.borrow().contains(&"msix-activate"),reject.is_none());
+        let attempts=m.borrow().log.borrow().iter().filter(|&&s|s=="msix-prepare").count();
+        assert!(d.enable_interrupts(&()).is_err());
+        assert_eq!(m.borrow().log.borrow().iter().filter(|&&s|s=="msix-prepare").count(),attempts);
+    }
+}
+#[test]
+fn block_wait_rechecks_completion_without_consuming_it() {
+    let (b,m,s)=setup();let mut d=Driver::initialize(b,4).unwrap();
+    assert_eq!(d.prepare_wait(),Err(BlockError::Unsupported));
+    d.enable_interrupts(&()).unwrap();s.borrow_mut().hold=true;
+    d.try_read(0,1).unwrap();assert!(!d.prepare_wait().unwrap());
+    complete(&m,&s);
+    assert!(d.prepare_wait().unwrap());assert!(d.prepare_wait().unwrap());
+    match d.poll().unwrap().unwrap() {Completion::Read{sector,data}=>{
+        assert_eq!(sector,0);assert_eq!(&data[..],&s.borrow().disk[..512]);
+    },_=>panic!("expected read")}
+    assert!(!d.prepare_wait().unwrap());
+    m.borrow_mut().generation=1;
+    assert_eq!(d.prepare_wait(),Err(BlockError::Device));
+    assert!(d.try_read(0,1).is_err());
+}
