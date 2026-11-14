@@ -1,1 +1,0 @@
-run.QAItiDOj stalls at fatal halt during owned smoke, before browser startup. Two-second actual guest-PC profile retained, all sampled PCs resolve to fatal halt. No performance claim. Next run adds explicit neighboring-style diagnostic reporting.

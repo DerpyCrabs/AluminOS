@@ -1247,8 +1247,6 @@ fn host_checks(root: &Path) -> Result<()> {
     checked(Command::new("python3").arg(root.join("xtask/test_audio_fixture.py")))?;
     checked(Command::new("python3").arg(root.join("xtask/test_video_fixture.py")))?;
     checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/current/test_freeze.py")))?;
-    checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/libc-rpmalloc/test_public_reserve_commit.py")))?;
-    checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/libc-rpmalloc/test_public_runtime.py")))?;
     checked(Command::new("python3").args(["-B"]).arg(root.join("toolchains/cxx/cpu-video/test_fallback_reference.py")))?;
     checked(Command::new("python3").arg(root.join("tests/browser-page/test_fixture.py")))?;
     for script in ["tests/desktop-ux/test_display.py", "tests/desktop-ux/test_arm.py", "tests/desktop-ux/test_sampling.py",

@@ -1,9 +1,0 @@
-memcpy=0xf1437f211b80 library=/lib/aarch64-linux-gnu/libc.so.6 symbol=IFUNC
-memmove=0xf1437f211c80 library=/lib/aarch64-linux-gnu/libc.so.6 symbol=IFUNC
-scalar small PASS sizes=0..256 alignments=16x16 overlap=all-displacements
-scalar exact start/end guards PASS through 16MiB; overlap delta=1
-short small PASS sizes=0..256 alignments=16x16 overlap=all-displacements
-short exact start/end guards PASS through 16MiB; overlap delta=1
-glibc small PASS sizes=0..256 alignments=16x16 overlap=all-displacements
-glibc exact start/end guards PASS through 16MiB; overlap delta=1
-matrix PASS

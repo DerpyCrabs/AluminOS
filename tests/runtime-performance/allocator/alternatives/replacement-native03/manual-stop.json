@@ -1,6 +1,0 @@
-{
-  "pid": 445486,
-  "cmdline_sha256": "ee1e133e2abc6abea45b7fbb0ca539476ef0b2b669e0b6edc8dade444e68e355",
-  "reason": "468 allocation samples and API/debug/cross-free PASS; actual Google search and scroll inspected",
-  "time_ns": 1793146305468406125
-}

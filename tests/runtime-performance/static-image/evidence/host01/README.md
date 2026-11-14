@@ -1,1 +1,0 @@
-Focused Spark2 verification: 7static-block+16table tests; 6canonical-run,6extension,5owned-table,2removal tests; threeARM C++ parser tests with each of two real linked4KiB/2MiB fixtures; x86 linker fixture. Allpass. Sourcepolicy passed before the final pureARM parser alignment correction; not a runtime audit. Pinned Clang/linker hashes inx86-layout.log. No localbuild/test.

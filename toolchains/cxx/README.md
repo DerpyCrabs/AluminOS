@@ -3,14 +3,15 @@
 Use [the current Ladybird recipe](current/README.md) for source pins, dependency
 licenses, SDK preparation, engine builds and measured runtime coverage. The
 production entry uses that engine; earlier compile-only milestones are retired.
-Builds and executable tests run on Mind/Spark, with deployment through
-`scripts/remote.sh` as described in [AGENTS.md](../../AGENTS.md).
+Build and publish the complete system on Mind with:
 
-The current SDK reuses generic native libc/compiler inputs from the isolated
-Spark workspace. These inputs are not an alternate Ladybird engine. Keep their
-source locks, license notices and reproducible build inputs; do not bootstrap
-over an edited workspace. The current recipe specifies the exact package
-manifest and hash consumed by a browser build.
+```sh
+scripts/remote.sh build --machine mind
+```
+
+The runner prepares the SDK, current engine and applications incrementally and
+publishes on Mind. No component flags, manifest paths or manual transfers are
+required. Desktop use is limited to editing, sync and Git.
 
 The libc personality's ABI is documented in
 [RUNTIME-ABI.md](../../personality/libc/RUNTIME-ABI.md). The capacity-aware frg

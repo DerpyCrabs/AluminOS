@@ -1,1 +1,0 @@
-["./configure", "--with-jemalloc-prefix=aluminos_je_", "--with-private-namespace=aluminos_je_private_", "--disable-shared", "--disable-cxx", "--disable-stats", "--disable-prof", "--disable-libdl", "--disable-cache-oblivious"]

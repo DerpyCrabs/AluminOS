@@ -1,1 +1,0 @@
-run.CL59Zza7 reports block smoke exact geometry/report failure. Test incorrectly expected three blocks despite the earlier small view retaining its empty L3 table. Production correctly preserves that table. Corrected expectation is512 fallback pages plus two blocks and one trailing page. No mapping implementation relaxed.

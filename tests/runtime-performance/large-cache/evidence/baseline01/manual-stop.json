@@ -1,6 +1,0 @@
-{
-  "pid": 3368239,
-  "cmdline_sha256": "43bcbf18604a195ce39ccc8db23caa13b31113f4624d037a09b416ee28fb6fbc",
-  "reason": "Native baseline large allocation smoke BEGIN + 18 samples + PASS verified; no browser interaction acceptance claimed",
-  "signal": "SIGTERM"
-}

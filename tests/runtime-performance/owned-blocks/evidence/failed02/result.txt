@@ -1,9 +1,0 @@
-case=Display
-expected=Pass
-exit=Some(0)
-timeout=false
-lifecycle=Lifecycle { shutdowns: ["guest-shutdown"], rejected_event: true }
-display=DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }
-input=InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }
-text=TextEvidence { input: InputEvidence { baseline_checked: false, commands_acknowledged: 0, final_checked: false }, preedit_checked: false, pinyin_checked: false }
-result=Err("display requires exact serial markers, checked scanout and clean acknowledged host quit: exit=Some(0) timeout=false Lifecycle { shutdowns: [\"guest-shutdown\"], rejected_event: true } DisplayEvidence { screenshot_checked: false, quit_requested: false, quit_acknowledged: false }")

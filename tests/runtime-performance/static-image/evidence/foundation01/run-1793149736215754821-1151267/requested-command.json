@@ -1,9 +1,0 @@
-[
-  "run",
-  "--target",
-  "aarch64",
-  "--timeout",
-  "120",
-  "--case",
-  "pass"
-]

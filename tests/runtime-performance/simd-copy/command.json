@@ -1,7 +1,0 @@
-{
-  "build": "export LD_LIBRARY_PATH=/home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/aarch64-linux-gnu; cd /tmp/aluminos-simd-copy.OIeZCyvT; /home/crab/Projects/AluminOS-cxx-arm/browser-base/host/usr/lib/llvm-19/bin/clang -std=c17 -O3 -fno-builtin -Wall -Wextra -Werror matrix.c candidate.s simd-copy-candidate.s -ldl -o matrix",
-  "run": "cd /tmp/aluminos-simd-copy.OIeZCyvT; taskset -c 5 ./matrix > raw.csv 2> check.txt",
-  "source_sha256": "6a3da4735cbf4e46d15fd9023ca3a3a417ab91cc19c5df10564a2abfb9a0f79f",
-  "host": "Spark1",
-  "jobs": 1
-}

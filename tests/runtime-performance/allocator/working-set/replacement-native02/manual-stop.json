@@ -1,6 +1,0 @@
-{
-  "pid": 633449,
-  "cmdline_sha256": "20c4c121360561342eb6a95c274b9c7df994d0753738248774e423a35a8d0d73",
-  "reason": "controlled working set 32cells96samples/checksum pass; stop after diagnostic",
-  "time_ns": 1793147134675780023
-}

@@ -1,1 +1,0 @@
-run.ujP8utBK passes actual ARM/KVM display case including corrected owned smoke:512 retained-L3 pages, two2MiB blocks, one tail page; RW/RO/RW, backing and full retirement counts verified. Display scanout and acknowledged quit pass.

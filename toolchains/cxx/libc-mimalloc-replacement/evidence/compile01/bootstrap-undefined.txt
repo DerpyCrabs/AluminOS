@@ -1,7 +1,0 @@
-                 U mlibc::thread_key_set(unsigned long, void const*)
-                 U mlibc::thread_key_create(unsigned long*, void (*)(void*))
-                 U mlibc::thread_key_delete(unsigned long)
-                 U mlibc::thread_mutex_lock(__mlibc_mutex*)
-                 U mlibc::thread_mutex_unlock(__mlibc_mutex*)
-                 U mlibc::thread_mutex_destroy(__mlibc_mutex*)
-                 U mlibc::thread_mutex_trylock(__mlibc_mutex*)

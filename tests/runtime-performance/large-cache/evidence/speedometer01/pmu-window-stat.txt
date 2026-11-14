@@ -1,8 +1,0 @@
-# started on Tue Oct 27 22:27:42 2026
-
-74512363631;;armv8_pmuv3_1/cpu_cycles/G;19993520144;100.00;;
-93495611473;;armv8_pmuv3_1/inst_retired/G;19993520144;100.00;;
-10833582;;armv8_pmuv3_1/dtlb_walk/G;19993520144;100.00;;
-2317102;;armv8_pmuv3_1/itlb_walk/G;19993520144;100.00;;
-352896967;;armv8_pmuv3_1/l1d_cache_refill/G;19993520144;100.00;;
-53213221087;;armv8_pmuv3_1/stall_backend/G;19993520144;100.00;;

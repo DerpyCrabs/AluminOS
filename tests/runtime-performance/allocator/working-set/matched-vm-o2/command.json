@@ -1,5 +1,0 @@
-{
-  "command": "cd /home/aluminos/linux-comparison/runtime/matched-control-o2 && sha256sum matched-control && cat /proc/meminfo && timeout 120s ./matched-control",
-  "time_ns": 1793143708226234713,
-  "browser_stopped": true
-}

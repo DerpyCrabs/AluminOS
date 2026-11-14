@@ -1,3 +1,0 @@
-mimalloc []
-snmalloc []
-rpmalloc []

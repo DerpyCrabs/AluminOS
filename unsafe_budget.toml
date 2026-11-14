@@ -452,7 +452,6 @@ version = 1
 "tests/heap/index/tests.rs" = 0
 "tests/time-performance/main.rs" = 0
 
-"tests/runtime-performance/composition/baseline-renderer.rs" = 0
 
 # ADR0115 stage-one host evidence parser; no unsafe authority.
 "xtask/src/smp.rs" = 0
