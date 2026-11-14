@@ -37,7 +37,7 @@ impl<D:BlockDevice> Resolve<D>{
         Self::start_at(device,ranges,2,path,directory,journal)
     }
     pub(crate) fn start_at(device:D,ranges:ReservedRanges,number:u32,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>)->Result<Self,Error>{
-        let reader=Self::inode(device,number,journal)?;
+        let reader=if let Some(j)=journal{ReadInode::start_owned(device,number,&j.superblock,false)?}else{ReadInode::start(device,number)?};
         Ok(Self{state:State::Inode(reader,ranges,true),remaining:path,parents:Vec::new(),kind:if directory{OpenKind::Directory}else{OpenKind::Regular},links:0,metadata:false,follow_final:true,access:None})
     }
     pub(crate) fn from_root(device:D,ranges:ReservedRanges,inode:Inode,s:Vec<u8>,path:Vec<u8>)->Self{
@@ -48,7 +48,7 @@ impl<D:BlockDevice> Resolve<D>{
     pub(crate) fn follow_final(mut self,follow:bool)->Self{self.follow_final=follow;self}
     pub(crate) fn for_metadata(mut self,follow_final:bool)->Self{self.metadata=true;self.follow_final=follow_final;self}
     fn inode(device:D,number:u32,journal:Option<&JournalLease>)->Result<ReadInode<D>,Error>{
-        if let Some(j)=journal{ReadInode::start_owned(device,number,&j.superblock,false)}else{ReadInode::start(device,number)}
+        if let Some(j)=journal{ReadInode::start_admitted(device,number,&j.superblock,false)}else{ReadInode::start(device,number)}
     }
     pub(crate) fn into_idle(self)->Result<(D,ReservedRanges),Error>{if let State::Idle(d,r)=self.state{Ok((d,r))}else{Err(Error::State)}}
     pub(crate) fn poll(&mut self,journal:Option<&JournalLease>)->Result<Option<(D,ReservedRanges,Inode)>,Error>{
