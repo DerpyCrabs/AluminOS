@@ -38,8 +38,8 @@ fi
 if [[ ( "$action" == quake-linux-build || "$action" == quake-linux ) && ( "$target" != x86_64 || -n "$image_case" || ( -n "$runner_override" && "$runner_override" != mind ) ) ]]; then
     echo 'quake-linux-build requires --target x86_64 on mind, without --case' >&2; exit 2
 fi
-if [[ "$action" == ext4-check && ( "$target" != aarch64 || -n "$image_case" ) ]]; then
-    echo 'ext4-check requires --target aarch64 without --case' >&2; exit 2
+if [[ "$action" == ext4-check && ( ( "$target" != aarch64 && "$target" != x86_64 ) || -n "$image_case" ) ]]; then
+    echo 'ext4-check requires one explicit --target without --case' >&2; exit 2
 fi
 if [[ "$action" == fs-bench && ( "$target" != aarch64 || -n "$image_case" || ( -n "$runner_override" && "$runner_override" != spark-3 ) ) ]]; then
     echo 'fs-bench requires --target aarch64 on spark-3, without --case' >&2; exit 2

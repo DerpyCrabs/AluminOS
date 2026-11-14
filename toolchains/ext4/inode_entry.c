@@ -728,7 +728,8 @@ static int native_inode_new(const void *super,size_t slen,uint64_t capacity,uint
     if(es.s_min_extra_isize>extra)extra=es.s_min_extra_isize;
     if(es.s_want_extra_isize>extra)extra=es.s_want_extra_isize;
     if(extra>128||extra%4)return -EOPNOTSUPP;
-    union {struct ext4_inode raw;unsigned char bytes[256];} storage={0};
+    union {struct ext4_inode raw;unsigned char bytes[256];} storage;
+    __builtin_memset(storage.bytes,0,sizeof(storage.bytes));
     struct ext4_inode *raw=&storage.raw;
     native_inode_identity(raw,mode,uid,gid,generation);
     raw->i_extra_isize=cpu_to_le16(extra);

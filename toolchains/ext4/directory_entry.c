@@ -13,7 +13,8 @@ _Static_assert(sizeof(struct ext4_dir_entry_tail)==12,"directory tail layout");
 int aluminos_ext4_directory_new(void *data,size_t length,u32 seed,u32 inodes,u32 number,u32 parent)
 {
     if(!data||length!=4096||!inodes||!number||number>inodes||!parent||parent>inodes)return -EINVAL;
-    union {uint64_t align;unsigned char bytes[4096];} copy={0};
+    union {uint64_t align;unsigned char bytes[4096];} copy;
+    __builtin_memset(copy.bytes,0,sizeof(copy.bytes));
     struct ext4_super_block es={inodes};struct ext4_sb_info info={&es};
     struct super_block sb={4096,&info};
     struct inode dir={.i_sb=&sb,.native={seed},.i_ino=number,.i_mode=S_IFDIR};
@@ -27,7 +28,8 @@ int aluminos_ext4_directory_new(void *data,size_t length,u32 seed,u32 inodes,u32
 int aluminos_ext4_directory_empty(void *data,size_t length,u32 seed)
 {
     if(!data||length!=4096)return -EINVAL;
-    union {uint64_t align;unsigned char bytes[4096];} copy={0};
+    union {uint64_t align;unsigned char bytes[4096];} copy;
+    __builtin_memset(copy.bytes,0,sizeof(copy.bytes));
     struct ext4_super_block es={0};struct ext4_sb_info info={&es};
     struct super_block sb={4096,&info};struct inode dir={.i_sb=&sb,.native={seed}};
     struct buffer_head bh={(char *)copy.bytes,0};

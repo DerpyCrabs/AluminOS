@@ -30,8 +30,9 @@ fn main() {
         let mut compiler = Command::new("clang");
         if target == "x86_64-unknown-none" { compiler.args(["-mno-red-zone", "-mcmodel=kernel", "-mgeneral-regs-only"]); }
         if target == "aarch64-unknown-none" { compiler.arg("-mgeneral-regs-only"); }
+        compiler.arg(if env::var("CARGO_CFG_TARGET_OS").as_deref()==Ok("none") {"-fno-pic"} else {"-fPIC"});
         let status = compiler.arg(format!("--target={clang_target}"))
-            .args(["-std=c11", "-O2", "-ffreestanding", "-fno-stack-protector", "-fno-pic", "-Wall", "-Wextra", "-Werror"])
+            .args(["-std=c11", "-O2", "-ffreestanding", "-fno-stack-protector", "-Wall", "-Wextra", "-Werror"])
             .arg("-I").arg(&native).arg("-I").arg(&work)
             .arg("-c").arg(&source).arg("-o").arg(&object).status().unwrap();
         assert!(status.success(), "ext4 native compilation failed");

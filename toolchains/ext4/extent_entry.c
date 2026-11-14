@@ -291,7 +291,8 @@ int aluminos_ext4_extent_reset_root(void *bytes,size_t size) {
  * imported ext4_ext_tree_init header initialization. */
 int aluminos_ext4_extent_new_root(void *bytes,size_t size) {
     if(!bytes||size!=60)return -EINVAL;
-    union {uint64_t align;unsigned char bytes[60];} storage={0};
+    union {uint64_t align;unsigned char bytes[60];} storage;
+    __builtin_memset(storage.bytes,0,sizeof(storage.bytes));
     native_init_root((struct ext4_extent_header *)storage.bytes);
     __builtin_memcpy(bytes,storage.bytes,60);return 0;
 }

@@ -35,7 +35,8 @@ int aluminos_jbd2_encode(u32 features,u32 sequence,const unsigned char *uuid,
         u32 flags=i?JBD2_FLAG_SAME_UUID:0;
         if(first==cpu_to_be32(JBD2_MAGIC_NUMBER)) {__builtin_memset(payload,0,4);flags|=JBD2_FLAG_ESCAPE;}
         if(i==count-1)flags|=JBD2_FLAG_LAST_TAG;
-        union {journal_block_tag_t v2;journal_block_tag3_t v3;} tag_storage={0};
+        union {journal_block_tag_t v2;journal_block_tag3_t v3;} tag_storage;
+        __builtin_memset(&tag_storage,0,sizeof(tag_storage));
         journal_block_tag_t *tag=&tag_storage.v2;
         write_tag_block(&j,tag,blocks[i].block);tag->t_flags=cpu_to_be16(flags);
         struct buffer_head data={payload,4096};
