@@ -913,7 +913,6 @@ version = 1
 
 # ADR0137: native GPU, current Rust platform and qualification boundaries.
 "kernel/src/browser_gpu.rs" = 7
-"kernel/src/browser_gpu_stop.rs" = 6
 "kernel/src/mesa_gpu.rs" = 173 # IRQ service callback type/function and two accesses: serialized owner, checked C output, worker joined before lease release.
 "kernel/src/mesa_guest.rs" = 10
 "kernel/src/mesa_runtime.rs" = 9
@@ -927,7 +926,6 @@ version = 1
 "kernel/src/nvidia_retained_shutdown.rs" = 4
 "kernel/src/nvidia_video_channel.rs" = 8
 "personality/browser-runtime/tests/deadline_abi.rs" = 6
-"services/executor/tests/browser_gpu_stop.rs" = 1
 "toolchains/cxx/current/native-runtime/src/wasm_probe.rs" = 1
 "toolchains/cxx/current/rust-platform/alloc.rs" = 10
 "toolchains/cxx/current/rust-platform/error.rs" = 2

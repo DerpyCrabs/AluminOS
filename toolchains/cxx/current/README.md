@@ -316,12 +316,12 @@ writes and barrier counts on a runner.
 
 ## Browser video qualification
 
-Build the current browser package with `ALUMINOS_MESA_STOP=1` in addition to the
-GPU desktop inputs above. Run its frozen ESP with
+Use the ordinary GPU desktop inputs above. Run its frozen ESP with
 `ALUMINOS_VFIO_BROWSER_VIDEO=1 ALUMINOS_VFIO_DRAG_SECONDS=1
 ALUMINOS_VFIO_ESP=/absolute/fat scripts/remote.sh run --target x86_64
 --case browser-nvidia --timeout 120`. The timeout is a ceiling; each cycle exits
-when playback and the image's ordered shutdown qualification complete.
+when playback and ordinary system shutdown complete. The host sends
+Ctrl+Alt+Delete after playback; there is no self-stopping kernel variant.
 
 For a diagnostic iteration, `ALUMINOS_VFIO_CYCLES=1` runs one browser cycle
 through the same validators and records that choice in `requested-command.json`.

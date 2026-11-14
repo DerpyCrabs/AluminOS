@@ -759,11 +759,6 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
     crate::shell_native::start();
     stage("pump");
     let mut next_copy_profile = 0u64;
-    // Explicit lifecycle qualification only; ordinary desktop builds never
-    // stop themselves. Keep the engine alive to observe compositor retirement.
-    #[cfg(feature="test-browser-mesa-stop")]
-    started.owner.schedule_compositor_stop_qualification();
-
     #[cfg(all(feature="test-browser-google",aluminos_entry_observer))]
     let (observation, mut next_observation, mut observed_done) = {
         let _mask=Mask::new(services().unwrap_or_else(||fatal()).host);
@@ -809,15 +804,8 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
             native_failure(format_args!("system-shutdown completed"));
             arch::halt();
         }
-        #[cfg(feature="test-browser-mesa-stop")]
-        if started.owner.compositor_stopped() {
-            started.owner.dispatch_after_browser_shutdown();
-            continue;
-        }
         let before = services().unwrap_or_else(||fatal()).host.now_ns();
         let result = unsafe {aluminos_browser_entry_v1_pump(1)};
-        #[cfg(feature="test-browser-mesa-stop")]
-        if started.owner.compositor_stopped() {continue;}
         #[cfg(feature="test-browser-shell")]
         crate::shell_native::tick();
         let elapsed = services().unwrap_or_else(||fatal()).host.now_ns().saturating_sub(before);

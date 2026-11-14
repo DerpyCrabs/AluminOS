@@ -27,6 +27,20 @@ def validate_shutdown(serial):
     return dict(verified=True,scope='Browser producers closed, GPU retired, ext4 owner joined and clean device released before host VM stop')
 
 
+def shutdown(qmp, trace, directory, limit):
+    """Exercise the ordinary system command; no special kernel or boot timer."""
+    qmp.call('input-send-event', {'events': shutdown_events()})
+    deadline = min(limit, time.monotonic() + 25)
+    while True:
+        serial = (directory/'serial.log').read_text()
+        if 'AluminOS: browser-native system-shutdown completed' in serial.splitlines():
+            return validate_shutdown(serial)
+        if time.monotonic() >= deadline:
+            raise ValueError('orderly system shutdown did not complete')
+        trace.collect()
+        time.sleep(.02)
+
+
 def verify_pixels(data,descriptor,bounds):
     x,y,w,h=bounds
     if descriptor['format']!='BGRA8' or len(data)!=descriptor['bytes'] or w<80 or h<80:
@@ -55,14 +69,7 @@ def run(qmp,trace,directory,nonce,phase,interaction,limit):
         if time.monotonic()>=deadline:raise ValueError('persistent profile page did not complete: '+phase)
         trace.collect();time.sleep(.02)
     ext4_profile.verify_result(result,nonce,phase)
-    qmp.call('input-send-event',{'events':shutdown_events()})
-    deadline=min(limit,time.monotonic()+25)
-    while True:
-        serial=(directory/'serial.log').read_text()
-        if 'AluminOS: browser-native system-shutdown completed' in serial.splitlines():break
-        if time.monotonic()>=deadline:raise ValueError('orderly profile shutdown did not complete')
-        trace.collect();time.sleep(.02)
-    lifecycle=validate_shutdown(serial)
+    lifecycle=shutdown(qmp,trace,directory,limit)
     trace.collect()
     descriptor=final_snapshot_descriptor(serial,trace.events)
     snapshot=directory/'profile-final-scanout.bin'

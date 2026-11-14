@@ -82,7 +82,8 @@
   shortest bound suitable for the affected check; do not lengthen unrelated
   checks to match an observation session.
 
-- For short GPU shutdown qualification, build with `ALUMINOS_MESA_STOP=1` and
-  an explicit `ALUMINOS_MESA_STOP_MS` (e.g. `25000` for the short video gate).
-  It is measured after browser startup; the VM timeout must also cover boot
-  and up to 10 seconds of retirement. Ordinary desktop images do not stop.
+- One complete OS image per computer. Application or test selection must not
+  change kernel composition or replace its runtime. Use ordinary runtime commands
+  for diagnostics and shutdown; do not build self-stopping image variants.
+- GPU shutdown qualification uses the ordinary Ctrl+Alt+Delete system command
+  and verifies joined producers, GPU retirement and clean filesystem shutdown.

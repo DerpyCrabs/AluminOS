@@ -168,7 +168,6 @@ impl Backend {
         // the hot path. Preserve startup and sparse liveness observations.
         let log=verified!=0 || ns.saturating_sub(self.last_log[index])>=1_000_000_000;
         if log {self.last_log[index]=ns;}
-        #[cfg(feature="test-browser-mesa-stop")]
         if log && index==0 {
             let (sysmem,vram)=self.renderer.as_ref().ok_or(-13)?.allocated_memory_bytes()?;
             crate::browser_guest::native_failure(format_args!("video-memory ns={ns} heap={} mapped={} sysmem={sysmem} vram={vram}",crate::HEAP.used_bytes(),crate::browser_guest::mapped_memory_bytes()));

@@ -1566,7 +1566,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         if browser_animation and drag.finished and not animation_stop_sent:
                             from browser_animation import stop as stop_animation
                             stop_animation(qmp,drag.summary(),lambda:(directory/'serial.log').read_text(),lambda:trace.collect(defer=True));animation_stop_sent=True
-                    if browser_animation and animation_stop_sent and 'AluminOS: browser-native gpu-stop-qualification completed owner=alive' in (directory/'serial.log').read_text().splitlines():
+                    if browser_animation and animation_stop_sent:
+                        if not browser_observe:
+                            from browser_profile import shutdown
+                            shutdown(qmp,trace,directory,deadline)
                         break
                     if not browser_animation and not browser_windows and not browser_scroll and not browser_video and drag is not None and drag.finished:
                         trace.collect(force=True)
@@ -1587,7 +1590,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             from importlib import import_module
                             video_run=import_module('browser_video_stability' if video_stability else 'browser_video').run
                             video_result=video_run(qmp,trace,drag.summary(),directory,deadline)
-                        if video_result is not None and 'AluminOS: browser-native gpu-stop-qualification completed owner=alive' in (directory/'serial.log').read_text().splitlines():
+                        if video_result is not None:
+                            if not browser_observe:
+                                from browser_profile import shutdown
+                                shutdown(qmp,trace,directory,deadline)
                             break
                     if browser_windows and drag is not None and drag.finished and window_result is None:
                         trace.collect(force=True)

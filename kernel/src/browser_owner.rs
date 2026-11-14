@@ -15,9 +15,6 @@ use core::{
     cell::RefCell,
     sync::atomic::{AtomicU64, Ordering},
 };
-#[cfg(feature="test-browser-mesa-stop")]
-#[path="browser_gpu_stop.rs"]
-mod gpu_stop_qualification;
 #[cfg(feature="test-browser-shell")]
 #[path="compositor_deadline.rs"]
 mod compositor_deadline;
@@ -417,22 +414,6 @@ impl BrowserOwner {
         // access, and no State/seat/IRQ lock is held across Mesa calls. Capture
         // destruction may enter the independent metadata registry.
         run(unsafe {&mut *self.gpu.get()})
-    }
-    #[cfg(feature="test-browser-mesa-stop")]
-    pub(crate) fn schedule_compositor_stop_qualification(&self) {
-        self.assert_owner();
-        let delay_ms=option_env!("ALUMINOS_MESA_STOP_MS").unwrap_or("60000").parse::<u64>().expect("validated qualification delay");
-        gpu_stop_qualification::schedule(self.runtime.get(), self.immortal(),
-            delay_ms*1_000_000, 10_000_000_000);
-        crate::browser_guest::native_failure(format_args!("gpu-stop-deadline delay-ms={delay_ms}"));
-        crate::browser_guest::native_failure(format_args!("gpu-stop-qualification enabled"));
-    }
-    #[cfg(feature="test-browser-mesa-stop")]
-    pub(crate) fn dispatch_after_browser_shutdown(&self) {
-        // Keep the native owner alive for the qualification deadline, without
-        // re-entering a closed WebContent/frontend or submitting new UI work.
-        self.assert_owner();
-        self.runtime.get().dispatch_one();
     }
     #[cfg(feature="test-browser-mesa")]
     pub(crate) fn request_compositor_stop(&self) {
@@ -1413,26 +1394,4 @@ pub unsafe extern "C" fn aluminos_gpu_v1_publish(id:u64,revision:u64,image:*cons
     let image=unsafe {image.read()};
     owner.with_gpu(|gpu|gpu.accept_painting(image,capture,revision)).unwrap_or_else(|_|owner.die());
     1
-}
-
-#[cfg(feature="test-browser-mesa-stop")]
-impl gpu_stop_qualification::Owner for BrowserOwner {
-    fn request_stop(&self) {
-        self.assert_owner();
-        crate::browser_guest::native_failure(format_args!("gpu-stop-qualification requested"));
-        // The browser owns the producers. Join them before the consuming GPU
-        // shutdown; stopping the device alone leaves live presentation leases.
-        unsafe extern "C" {fn aluminos_browser_entry_v1_close()->u32;}
-        // SAFETY: this executor callback runs on the authenticated browser owner;
-        // close joins foreign producers without retaining a Rust state borrow.
-        if unsafe {aluminos_browser_entry_v1_close()}!=0 {self.die();}
-    }
-    fn verify_stop(&self) {
-        self.assert_owner();
-        if !self.compositor_stopped() {
-            crate::browser_guest::native_failure(format_args!("gpu-stop-qualification drain-timeout"));
-            self.die();
-        }
-        crate::browser_guest::native_failure(format_args!("gpu-stop-qualification completed owner=alive"));
-    }
 }

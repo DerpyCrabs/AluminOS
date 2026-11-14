@@ -177,11 +177,11 @@ fn require_browser_engine(action:&str,case:Option<ImageCase>,current:bool,retire
     Ok(())
 }
 
-fn browser_stop_delay(enabled:bool,value:Option<&str>)->Result<u64> {
-    if value.is_some() && !enabled {return Err("ALUMINOS_MESA_STOP_MS requires ALUMINOS_MESA_STOP=1".into());}
-    let ms=value.unwrap_or("60000").parse::<u64>().map_err(|_|"invalid ALUMINOS_MESA_STOP_MS")?;
-    if !(1000..=240000).contains(&ms) {return Err("ALUMINOS_MESA_STOP_MS must be 1000..240000".into());}
-    Ok(ms)
+fn reject_shutdown_image(stop:Option<&str>,delay:Option<&str>)->Result<()> {
+    if stop.is_some() || delay.is_some() {
+        return Err("shutdown is a runtime operation: send Ctrl+Alt+Delete to the ordinary system; ALUMINOS_MESA_STOP and ALUMINOS_MESA_STOP_MS no longer select an image".into());
+    }
+    Ok(())
 }
 
 fn require_native_browser_graphics(case:ImageCase,mesa:Option<&str>,skia:Option<&str>)->Result<()> {
@@ -197,6 +197,8 @@ fn require_current_skia(current:bool)->Result<()> {
 }
 
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
+    reject_shutdown_image(env::var("ALUMINOS_MESA_STOP").ok().as_deref(),
+        env::var("ALUMINOS_MESA_STOP_MS").ok().as_deref())?;
     require_native_browser_graphics(case,env::var("ALUMINOS_MESA_BUILD").ok().as_deref(),env::var("ALUMINOS_SKIA_BUILD").ok().as_deref())?;
     let fixture=browser_fixture(arch,case,env::var("ALUMINOS_BROWSER_FIXTURE").ok().as_deref())?;
     match env::var("ALUMINOS_MESA_BUILD").ok().as_deref() {
@@ -215,12 +217,6 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         },
         _ => return Err("Skia build requires x86 Mesa/browser-nvidia and ALUMINOS_MESA_BUILD=1".into()),
     }
-    let mesa_stop=match env::var("ALUMINOS_MESA_STOP").ok().as_deref() {
-        None | Some("0")=>false,
-        Some("1") if arch==Arch::X86_64 && case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1")=>true,
-        _=>return Err("ALUMINOS_MESA_STOP=1 requires the x86 browser-nvidia Mesa build".into()),
-    };
-    let stop_delay=browser_stop_delay(mesa_stop,env::var("ALUMINOS_MESA_STOP_MS").ok().as_deref())?;
     if matches!(case,ImageCase::MesaNvidia|ImageCase::VkQuake) && env::var("ALUMINOS_MESA_BUILD").as_deref()!=Ok("1") {return Err("mesa-nvidia requires ALUMINOS_MESA_BUILD=1".into());}
     let nak_probe=match env::var("ALUMINOS_NAK_PROBE").ok().as_deref() {
         None | Some("0")=>false,
@@ -345,8 +341,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
         cmd.env("ALUMINOS_CXX_INPUTS", inputs.join("cxx-inputs"));
     }
     if case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1") {
-        if mesa_stop {cmd.env("ALUMINOS_MESA_STOP_MS",stop_delay.to_string());}
-        cmd.args(["--features",if mesa_stop {"test-browser-mesa-stop"} else {"test-browser-mesa"}]).env("ALUMINOS_MESA_WORK",root.join("target/mesa"));
+        cmd.args(["--features","test-browser-mesa"]).env("ALUMINOS_MESA_WORK",root.join("target/mesa"));
         if env::var("ALUMINOS_SKIA_BUILD").as_deref()==Ok("1") {cmd.args(["--features","test-browser-skia"]);}
     }
     if fixture {cmd.args(["--features","test-browser-fixture"]);}
@@ -1612,7 +1607,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "toolchains/mesa/test_timestamps.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/mesa/test_native_dispatch.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "xtask/test_qemu_affinity.py"]).current_dir(&root))?;
-        checked(Command::new("python3").args(["-B", "-m", "unittest", "test_trace_reader", "test_scanout_samples", "test_gpu_samples", "test_gpu_paint_samples", "test_scanout_capture", "test_scanout_drag", "test_compositor_input", "test_window_lifecycle", "test_shell_refresh", "test_shell_viewport", "test_input_samples", "test_browser_animation", "test_page_scanouts", "test_browser_scroll"]).current_dir(root.join("tests/desktop-ux")))?;
+        checked(Command::new("python3").args(["-B", "-m", "unittest", "test_trace_reader", "test_scanout_samples", "test_gpu_samples", "test_gpu_paint_samples", "test_scanout_capture", "test_scanout_drag", "test_compositor_input", "test_window_lifecycle", "test_shell_refresh", "test_shell_viewport", "test_input_samples", "test_browser_animation", "test_page_scanouts", "test_browser_scroll", "test_browser_profile"]).current_dir(root.join("tests/desktop-ux")))?;
         if selected_case==Some(ImageCase::BrowserNvidia) {
             checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-input/Cargo.toml", "--target-dir"])
                 .arg(root.join("target/browser-input")).current_dir(&root))?;
@@ -1795,11 +1790,11 @@ fn run() -> Result<()> {
 mod evidence_tests {
     use super::*;
     #[test]
-    fn browser_stop_delay_is_explicit_and_bounded() {
-        assert_eq!(super::browser_stop_delay(true,Some("25000")).unwrap(),25000);
-        assert_eq!(super::browser_stop_delay(true,None).unwrap(),60000);
-        for value in ["0","999","240001","bad"] {assert!(super::browser_stop_delay(true,Some(value)).is_err());}
-        assert!(super::browser_stop_delay(false,Some("25000")).is_err());
+    fn nvidia_shutdown_does_not_select_a_kernel_variant() {
+        assert!(super::reject_shutdown_image(None,None).is_ok());
+        for (stop,delay) in [(Some("1"),None),(Some("0"),None),(None,Some("25000")),(Some("1"),Some("25000"))] {
+            assert!(super::reject_shutdown_image(stop,delay).is_err());
+        }
     }
     #[test]
     fn native_browser_graphics_rejects_missing_renderer_before_build() {

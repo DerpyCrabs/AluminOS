@@ -7,9 +7,9 @@ or Spark; the personal desktop is for editing, syncing and Git only.
 The A2000 entry is `scripts/remote.sh run --target x86_64 --case browser-nvidia`.
 It consumes an authenticated `ALUMINOS_VFIO_ESP`, not a build-time engine selector.
 Use `ALUMINOS_VFIO_DRAG_SECONDS=6` for the short startup and movement check.
-The timeout bounds missing evidence; it is not an observation delay. Images built
-with `ALUMINOS_MESA_STOP=1` currently schedule shutdown 60 seconds after browser
-startup and allow 10 seconds to drain, so their launch bound must also include boot.
+The timeout bounds missing evidence; it is not an observation delay. Shutdown
+checks send the ordinary Ctrl+Alt+Delete command after the interaction and verify
+producer, GPU and filesystem retirement on the same running system.
 
 ## What the checks establish
 

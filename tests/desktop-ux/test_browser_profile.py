@@ -30,6 +30,23 @@ class ProfileQualification(unittest.TestCase):
         events=shutdown_events()
         self.assertEqual([(e['data']['key']['data'],e['data']['down']) for e in events],
                          [('ctrl',True),('alt',True),('delete',True),('delete',False),('alt',False),('ctrl',False)])
+    def test_runtime_shutdown_sends_once_and_waits_for_all_owners(self):
+        qmp=Mock();trace=Mock();directory=Mock();log=Mock()
+        directory.__truediv__=Mock(return_value=log)
+        log.read_text.side_effect=['\n'.join(self.lines()[:2]),'\n'.join(self.lines())]
+        with patch.object(browser_profile.time,'monotonic',return_value=1),patch.object(browser_profile.time,'sleep'):
+            result=browser_profile.shutdown(qmp,trace,directory,100)
+        self.assertTrue(result['verified'])
+        qmp.call.assert_called_once_with('input-send-event',{'events':shutdown_events()})
+        trace.collect.assert_called_once()
+
+    def test_runtime_shutdown_cannot_accept_gpu_stop_or_expired_deadline(self):
+        qmp=Mock();directory=Mock();log=Mock();directory.__truediv__=Mock(return_value=log)
+        log.read_text.return_value='\n'.join(self.lines()[:2])
+        with patch.object(browser_profile.time,'monotonic',return_value=10):
+            with self.assertRaisesRegex(ValueError,'did not complete'):
+                browser_profile.shutdown(qmp,Mock(),directory,5)
+
     def test_page_success_requires_scanout_pixels_inside_actual_window(self):
         descriptor=dict(format='BGRA8',width=120,height=120,pitch=480,bytes=57600)
         pixels=bytes((0x40,0x80,0,0xff))*14400
