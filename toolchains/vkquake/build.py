@@ -47,6 +47,7 @@ def main():
     source = work/pin['revision']
     patch=here/'native-build.patch'
     patches=reconcile(archive,source,pin,[patch,here/'benchmark.patch',here/'lifecycle.patch'])
+    subprocess.run(['python3',str(here/'test_screenshot_request.py'),str(source),str(invocation/'screenshot-request')],check=True)
     benchmark_sha=patches['benchmark_patch_sha256']
     lifecycle_sha=patches['lifecycle_patch_sha256']
     sdk = ROOT/'target/ladybird-upgrade/current-sdk'

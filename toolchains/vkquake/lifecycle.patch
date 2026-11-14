@@ -647,3 +647,13 @@
 +void          Tasks_Shutdown (void);
  int			  Tasks_NumWorkers (void);
  qboolean	  Tasks_IsWorker (void);
+--- a/Quake/gl_vidsdl.c
++++ b/Quake/gl_vidsdl.c
+@@ -4976,3 +4976,7 @@
+ void SCR_ScreenShot_f (void)
+ {
++	// The previous render task consumes and clears this shared request state.
++	// Join it before publishing a new filename or request for the next frame.
++	GL_SynchronizeEndRenderingTask ();
++
+ 	if ((vulkan_globals.swap_chain_format != VK_FORMAT_B8G8R8A8_UNORM) && (vulkan_globals.swap_chain_format != VK_FORMAT_B8G8R8A8_SRGB) &&
