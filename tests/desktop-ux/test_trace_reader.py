@@ -7,6 +7,17 @@ import unittest
 import trace_reader as trace
 
 class Ring(unittest.TestCase):
+    def test_file_read_boundaries_preserve_request_identity(self):
+        data=self.image(3)
+        for i,kind in enumerate((80,81,82)):
+            struct.pack_into('<7Q',data,48+i*56,i+1,900+i,kind,0,42,int(kind==82),i+1)
+        rows=trace.decode(data)['events']
+        self.assertEqual([r['kind'] for r in rows],['file-read-start','file-read-reply','file-read-copied'])
+        self.assertEqual([r['operation'] for r in rows],[42]*3)
+        self.assertEqual([r['detail'] for r in rows],[0,0,1])
+        struct.pack_into('<Q',data,48+16,999)
+        with self.assertRaisesRegex(ValueError,'unknown trace kind 999'):trace.decode(data)
+
     def image(self,sequence=1,capacity=4096):
         data=bytearray(48+capacity*56);struct.pack_into('<6Q',data,0,trace.MAGIC,1,capacity,56,sequence,0)
         return data
