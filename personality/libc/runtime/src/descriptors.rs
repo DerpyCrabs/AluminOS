@@ -1,7 +1,7 @@
 //! POSIX descriptor ownership is confined here; backend files are owned objects.
 extern crate alloc;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use spin::Mutex;
 use crate::native::*;
 #[derive(Clone, Copy)]
@@ -11,11 +11,36 @@ struct Descriptor {
 }
 struct Description<F, D> {
     file: Arc<F>,
+    kind: Arc<KindCache>,
     position: Arc<SharedPosition<D>>,
     access: Access,
     append: bool,
     references: usize,
 }
+// Only the immutable type is shared. Publishing a scalar never waits for a
+// preempted initializer; concurrent first observations may duplicate metadata.
+struct KindCache(AtomicU8);
+impl KindCache {
+    fn get(&self) -> Option<FileKind> {
+        match self.0.load(Ordering::Relaxed) {
+            1 => Some(FileKind::Regular), 2 => Some(FileKind::Directory),
+            3 => Some(FileKind::Diagnostic), 4 => Some(FileKind::Null),
+            5 => Some(FileKind::Symlink), _ => None,
+        }
+    }
+    fn observe(&self, kind: FileKind) -> FileKind {
+        self.0.store(match kind {
+            FileKind::Regular => 1, FileKind::Directory => 2,
+            FileKind::Diagnostic => 3, FileKind::Null => 4, FileKind::Symlink => 5,
+        }, Ordering::Relaxed);
+        kind
+    }
+}
+fn immutable_kind<B: NativeServices<OwnedFile = F>, F>(kind: &KindCache, backend: &B, file: &F) -> Result<FileKind> {
+    if let Some(kind) = kind.get() { return Ok(kind) }
+    Ok(kind.observe(backend.metadata(file)?.kind))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeekFrom {
     Start,
@@ -51,6 +76,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
             .ok_or(Error::HandleLimit)?;
         self.descriptions[index] = Some(Description {
             file: Arc::new(file),
+            kind: Arc::new(KindCache(AtomicU8::new(0))),
             position: Arc::new(SharedPosition::new()),
             access,
             append: false,
@@ -70,7 +96,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         follow: bool,
     ) -> Result<Metadata> {
         let d = self.description(fd)?;
-        if b.metadata(&d.file)?.kind != FileKind::Directory {
+        if immutable_kind(&d.kind, b, &d.file)? != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
         b.relative_metadata(&d.file, path, follow)
@@ -165,7 +191,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         if offset < 0 || length > isize::MAX as usize { return Err(Error::Invalid) }
         let description = self.description(fd)?;
         if !description.access.readable() { return Err(Error::BadHandle) }
-        Ok(PinnedRead { file: Arc::clone(&description.file), offset: offset as u64, length })
+        Ok(PinnedRead { file: Arc::clone(&description.file), kind: Arc::clone(&description.kind), offset: offset as u64, length })
     }
     pub fn pread<B: NativeServices<OwnedFile = F>>(&self, b: &B, fd: i32, offset: i64, out: &mut [u8]) -> Result<usize> {
         self.prepare_pread(fd, offset, out.len())?.read(b, out)
@@ -175,7 +201,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         if (offset as u64).checked_add(length as u64).is_none_or(|end| end > i64::MAX as u64) { return Err(Error::Overflow) }
         let description = self.description(fd)?;
         if !description.access.writable() { return Err(Error::BadHandle) }
-        Ok(PinnedWrite { file: Arc::clone(&description.file), offset: offset as u64, length })
+        Ok(PinnedWrite { file: Arc::clone(&description.file), kind: Arc::clone(&description.kind), offset: offset as u64, length })
     }
     fn index(fd: i32) -> Result<usize> {
         let index = usize::try_from(fd).map_err(|_| Error::BadHandle)?;
@@ -219,6 +245,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
         let file = b.open(path, options)?;
         self.descriptions[index] = Some(Description {
             file: Arc::new(file),
+            kind: Arc::new(KindCache(AtomicU8::new(0))),
             position: Arc::new(SharedPosition::new()),
             access: options.access,
             append,
@@ -288,7 +315,7 @@ impl<F, const N: usize, D> Descriptors<F, N, D> {
     }
     pub fn prepare_io(&self, fd: i32) -> Result<PinnedIo<F, D>> {
         let d = self.description(fd)?;
-        Ok(PinnedIo { file: Arc::clone(&d.file), position: Arc::clone(&d.position), access: d.access, append: d.append })
+        Ok(PinnedIo { file: Arc::clone(&d.file), kind: Arc::clone(&d.kind), position: Arc::clone(&d.position), access: d.access, append: d.append })
     }
     pub fn read<B: NativeServices<OwnedFile = F>>(&mut self, b: &B, fd: i32, output: &mut [u8]) -> Result<usize> {
         self.prepare_io(fd)?.read(b, output)
@@ -325,11 +352,11 @@ impl<F, const N: usize, D: DirectorySnapshot> Descriptors<F, N, D> {
 
 /// Keep this owner alive across the native operation, then drop under the
 /// backend's resource-destruction mask. No descriptor-table lock is required.
-pub struct PinnedRead<F> { file: Arc<F>, offset: u64, length: usize }
+pub struct PinnedRead<F> { file: Arc<F>, kind: Arc<KindCache>, offset: u64, length: usize }
 impl<F> PinnedRead<F> {
     pub fn read<B: NativeServices<OwnedFile = F>>(&self, backend: &B, out: &mut [u8]) -> Result<usize> {
         if out.len() != self.length { return Err(Error::Invalid) }
-        if backend.metadata(&self.file)?.kind != FileKind::Regular { return Err(Error::NotSeekable) }
+        if immutable_kind(&self.kind, backend, &self.file)? != FileKind::Regular { return Err(Error::NotSeekable) }
         let count = backend.read_at(&self.file, self.offset, out)?;
         if count > out.len() { return Err(Error::Io) }
         Ok(count)
@@ -339,11 +366,11 @@ impl<F> PinnedRead<F> {
 /// Positional writes retain the owner but never acquire or modify its cursor.
 /// O_APPEND affects ordinary write only; pwrite uses the supplied offset.
 /// Destroy the pin under the backend resource mask after the operation.
-pub struct PinnedWrite<F> { file: Arc<F>, offset: u64, length: usize }
+pub struct PinnedWrite<F> { file: Arc<F>, kind: Arc<KindCache>, offset: u64, length: usize }
 impl<F> PinnedWrite<F> {
     pub fn write<B: NativeServices<OwnedFile = F>>(&self, backend: &B, input: &[u8]) -> Result<usize> {
         if input.len() != self.length { return Err(Error::Invalid) }
-        if backend.metadata(&self.file)?.kind != FileKind::Regular { return Err(Error::NotSeekable) }
+        if immutable_kind(&self.kind, backend, &self.file)? != FileKind::Regular { return Err(Error::NotSeekable) }
         let result = backend.write(&self.file, WritePosition::At(self.offset), input)?;
         if result.bytes > input.len() || self.offset.checked_add(result.bytes as u64) != Some(result.next) { return Err(Error::Io) }
         Ok(result.bytes)
@@ -387,7 +414,7 @@ impl<B: NativeServices, D> Drop for PositionGuard<'_, B, D> {
 
 /// Pin before releasing table admission; execute and wait only outside it.
 /// As with PinnedRead, destroy the final owner under the backend resource mask.
-pub struct PinnedIo<F, D> { file: Arc<F>, position: Arc<SharedPosition<D>>, access: Access, append: bool }
+pub struct PinnedIo<F, D> { file: Arc<F>, kind: Arc<KindCache>, position: Arc<SharedPosition<D>>, access: Access, append: bool }
 impl<F, D> PinnedIo<F, D> {
     pub fn read<B: NativeServices<OwnedFile = F>>(
         &self,
@@ -453,8 +480,12 @@ impl<F, D> PinnedIo<F, D> {
     {
         let mut guard = self.position.acquire(b)?;
         let d = guard.state.as_mut().ok_or(Error::Io)?;
-        let metadata = b.metadata(&self.file)?;
-        if metadata.kind == FileKind::Directory {
+        let metadata = if origin == SeekFrom::End { Some(b.metadata(&self.file)?) } else { None };
+        let kind = match metadata {
+            Some(metadata) => self.kind.observe(metadata.kind),
+            None => immutable_kind(&self.kind, b, &self.file)?,
+        };
+        if kind == FileKind::Directory {
             if d.directory.is_none() {
                 d.directory = Some(b.snapshot_directory(&self.file)?);
             }
@@ -471,13 +502,13 @@ impl<F, D> PinnedIo<F, D> {
             d.cursor = next as u64;
             return Ok(d.cursor);
         }
-        if metadata.kind != FileKind::Regular {
+        if kind != FileKind::Regular {
             return Err(Error::NotSeekable);
         }
         let base = match origin {
             SeekFrom::Start => 0,
             SeekFrom::Current => d.cursor,
-            SeekFrom::End => metadata.length,
+            SeekFrom::End => metadata.ok_or(Error::Io)?.length,
         };
         let next = i128::from(base) + i128::from(offset);
         if next < 0 {

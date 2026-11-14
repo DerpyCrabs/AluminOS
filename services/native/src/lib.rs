@@ -373,6 +373,9 @@ pub unsafe trait NativeServices {
     fn query_file_lock(&self,_file:&Self::OwnedFile,_start:u64,_length:u64,_kind:FileLockKind)->Result<Option<FileLock>>{Err(Error::Unsupported)}
     fn set_file_lock(&self,_file:&Self::OwnedFile,_start:u64,_length:u64,_kind:Option<FileLockKind>)->Result<()>{Err(Error::Unsupported)}
 
+    /// The kind of one admitted OwnedFile is immutable for its lifetime, including
+    /// after rename or unlink. Other fields, especially length and grants, are
+    /// live snapshots; callers must query again when those values matter.
     fn metadata(&self, file: &Self::OwnedFile) -> Result<Metadata>;
     fn path_metadata(&self, path: &[u8], follow_links: bool) -> Result<Metadata>;
     /// Resolve relative to this owned directory, without synthesizing a path.

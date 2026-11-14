@@ -436,3 +436,23 @@ fn flock_layout_and_signed_ranges(){
     assert_eq!(lock_range(i64::MAX as u64,1,-1),Err(Error::Overflow));
     assert_eq!(lock_range(0,i64::MAX,1),Ok((i64::MAX as u64,1)));
 }
+
+#[test]
+fn immutable_kind_is_cached_but_seek_end_and_stat_observe_live_size() {
+    let backend=Backend::new();let mut table=Descriptors::<File,4>::default();
+    let fd=table.open(&backend,b"file",options(),false,false).unwrap();
+    assert_eq!(backend.metadata_calls.get(),0); // Opening adds no metadata RPC.
+    assert_eq!(table.seek(&backend,fd,2,SeekFrom::Start),Ok(2));
+    assert_eq!(backend.metadata_calls.get(),1);
+    table.dup2(fd,3,false, |_|{}).unwrap();
+    assert_eq!(table.seek(&backend,3,1,SeekFrom::Current),Ok(3));
+    assert_eq!(table.seek(&backend,fd,0,SeekFrom::Start),Ok(0));
+    let mut out=[0;2];assert_eq!(table.pread(&backend,3,0,&mut out),Ok(2));
+    assert_eq!(table.prepare_pwrite(fd,1,2).unwrap().write(&backend,b"XY"),Ok(2));
+    assert_eq!(backend.metadata_calls.get(),1);
+    backend.data.borrow_mut().resize(9,0);
+    assert_eq!(table.seek(&backend,fd,0,SeekFrom::End),Ok(9));
+    assert_eq!(backend.metadata_calls.get(),2);
+    assert_eq!(table.metadata(&backend,fd).unwrap().length,9);
+    assert_eq!(backend.metadata_calls.get(),3);
+}

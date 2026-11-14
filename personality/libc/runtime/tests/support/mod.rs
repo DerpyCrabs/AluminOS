@@ -61,6 +61,7 @@ pub struct Backend {
     pub mkdir_hook: Cell<Option<fn(&Backend)>>,
     pub created_directories: RefCell<Vec<(Vec<u8>, CreationPermissions)>>,
     pub metadata_error: Cell<Option<Error>>,
+    pub metadata_calls: Cell<usize>,
     pub path_error: Cell<Option<Error>>,
     pub path_override: RefCell<Option<Vec<u8>>>,
     pub path_hook: Cell<Option<fn(&Backend)>>,
@@ -114,7 +115,7 @@ impl Backend {
             rename_hook:Cell::new(None),renamed:RefCell::new(Vec::new()),rename_result:Cell::new(Ok(())),
             remove_hook:Cell::new(None), removed:RefCell::new(Vec::new()), remove_result:Cell::new(Ok(())),
             mkdir_hook: Cell::new(None), created_directories: RefCell::new(Vec::new()),
-            metadata_error: Cell::new(None), path_error: Cell::new(None), path_override:RefCell::new(None),path_hook:Cell::new(None), deny_search: Cell::new(false),
+            metadata_error: Cell::new(None), metadata_calls: Cell::new(0), path_error: Cell::new(None), path_override:RefCell::new(None),path_hook:Cell::new(None), deny_search: Cell::new(false),
             mapping_hook: Cell::new(None),
             mapped_file: RefCell::new(None),
             terminal_hook: Cell::new(None), terminal_file: RefCell::new(None),
@@ -346,6 +347,7 @@ unsafe impl NativeServices for Backend {
     }
     fn metadata(&self, file: &File) -> Result<Metadata> {
         assert_eq!(self.depth.get(),0);
+        self.metadata_calls.set(self.metadata_calls.get()+1);
         let mut m = self.path_metadata(&file.path, true)?;
         m.kind = file.kind;
         if m.kind == FileKind::Directory { m.permissions.execute = !self.deny_search.get(); }
