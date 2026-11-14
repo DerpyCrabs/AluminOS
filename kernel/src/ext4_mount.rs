@@ -94,3 +94,38 @@ impl Running{
         self.release(host)
     }
 }
+
+/// Single system root mount, admitted before selecting the initial application.
+/// The opaque owner can be transferred once into the admitted native scheduler.
+pub struct MountedRoot(Owner);
+impl MountedRoot {
+    pub fn mount(device:Transport,host:&BootstrapHost)->Result<Self,&'static str> {
+        mount(device,host,65536).map(Self)
+    }
+    /// Called under the bootstrap mask, after the application's scheduler homes
+    /// have been admitted. Keep those homes alive until this root has stopped.
+    pub fn start(self,host:&'static BootstrapHost,frames:&'static Frames,
+        scheduler:&'static NativeScheduler,clients:crate::personality_backend::NativeSchedulerAccess)
+        ->Result<NativeRoot,&'static str> {
+        let clients=&*Box::leak(Box::new(clients));
+        let running=Running::start_clients(self.0,host,frames,scheduler,Some(clients))?;
+        Ok(NativeRoot{running,clients})
+    }
+}
+/// System filesystem service and its permanent client routing capabilities.
+/// Applications receive bindings, while this owner retains the join/stop token.
+pub struct NativeRoot {
+    running:Running,
+    clients:&'static crate::personality_backend::NativeSchedulerAccess,
+}
+impl NativeRoot {
+    pub fn binding(&self,maximum:aluminos_native_services::Permissions)->crate::ext4_native::Mount<'static,'static> {
+        crate::ext4_native::Mount::new(self.running.service.channel(),self.clients,1,1000,1000,maximum)
+    }
+    pub fn stop_from_thread(self,host:&BootstrapHost,thread:&dyn Thread)->Result<aluminos_block::cache::Stats,&'static str> {
+        self.running.stop_from_thread(host,thread)
+    }
+    pub fn stop(self,host:&BootstrapHost,scheduler:&NativeScheduler)->Result<aluminos_block::cache::Stats,&'static str> {
+        self.running.stop(host,scheduler)
+    }
+}

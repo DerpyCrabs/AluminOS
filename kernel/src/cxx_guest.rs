@@ -1,29 +1,25 @@
 //! First real C++ image activation. Initial image resources remain permanent.
-use crate::{acpi_host::BootstrapHost, arch, board, boot_https, frame_owner::Frames,
+use crate::{acpi_host::BootstrapHost, arch, board, frame_owner::Frames,
     personality_backend::{AssignedComponentId, Backend, Hooks, NativeScheduler, PermissionPolicy},
     thread_runtime::ClockIrq};
 use alloc::boxed::Box;
 use aluminos_acpi::host::{Host, InterruptState};
-use aluminos_libc_native_runtime::activation::{self, Allocator, Config, Principal, Startup, StatPolicy};
+use aluminos_libc_native_runtime::activation::{Allocator, Config, Principal, Startup, StatPolicy};
 use aluminos_native_services::{self as native, Access, Permissions, Timestamp};
 use aluminos_scheduler::{context, Exit, RunResult, Scheduler, Stack, Task, Tls};
-use core::{cell::UnsafeCell, ffi::{c_char, c_void}, fmt::Write, pin::Pin, ptr,
-    sync::atomic::{AtomicBool, AtomicPtr, Ordering}};
+use core::{ffi::{c_char, c_void}, fmt::Write, pin::Pin, ptr,
+    sync::atomic::{AtomicPtr, Ordering}};
 
 static ACTIVE_BACKEND: AtomicPtr<Backend> = AtomicPtr::new(ptr::null_mut());
 
-// Current-engine component tests create real browser documents. Match the
-// production browser ledger rather than the tiny standalone C++ probe budget.
-const ANONYMOUS_ALLOCATIONS: usize = if cfg!(aluminos_current_resources) || cfg!(feature="test-vkquake") {8192} else {256};
-type Runtime = activation::Runtime<Backend, 64, ANONYMOUS_ALLOCATIONS, 32>;
-aluminos_libc_native_runtime::export_runtime!(RUNTIME, Backend, 64, ANONYMOUS_ALLOCATIONS, 32, early_fatal);
+use crate::application_runtime::{Runtime,RUNTIME,services,with_console,aluminos_libc_v1_Fini};
 
 #[cfg(feature="test-cxx-threads")]
 mod child_threads {
     use super::*;
     use aluminos_scheduler::Thread;
     use aluminos_libc_thread_runtime::{NativeServices,StackInfo};
-    aluminos_libc_thread_runtime::export_threads!(THREADS,crate::personality_threads::Backend,early_fatal);
+    use crate::application_runtime::THREADS;
     unsafe fn register(tcb:*mut c_void,task:native::TaskId)->native::Result<()> {unsafe {RUNTIME.get().register_tcb(tcb,task)}}
     unsafe fn unregister(tcb:*mut c_void)->native::Result<()> {unsafe {RUNTIME.get().unregister_tcb(tcb)}}
     static WORKER_HOMES:core::sync::atomic::AtomicU64=core::sync::atomic::AtomicU64::new(0);
@@ -118,48 +114,6 @@ mod child_threads {
     }
 }
 
-unsafe extern "C" {
-    static __tls_start: u8;
-    static __tls_file_end: u8;
-    static __tls_end: u8;
-    static __tls_alignment: u8;
-    static __rela_start: u8;
-    static __rela_end: u8;
-    static __preinit_array_start: u8;
-    static __preinit_array_end: u8;
-    static __init_array_start: u8;
-    static __init_array_end: u8;
-    static __fini_array_start: u8;
-    static __fini_array_end: u8;
-}
-/// Copy bounded startup metadata while the authentic Limine file is still mapped.
-pub fn capture(file: &[u8], image: crate::boot_memory::Image, sections: [u64; 5])
-    -> Result<arch::cxx_image::Prepared, arch::cxx_image::Error>
-{
-    use core::hint::black_box as address;
-    arch::cxx_image::prepare(file, image, arch::cxx_image::Symbols {
-        sections,
-        tls: [address(&raw const __tls_start as u64), address(&raw const __tls_file_end as u64),
-            address(&raw const __tls_end as u64), address(&raw const __tls_alignment as u64)],
-        rela: [address(&raw const __rela_start as u64), address(&raw const __rela_end as u64)],
-        callbacks: [[address(&raw const __preinit_array_start as u64), address(&raw const __preinit_array_end as u64)],
-            [address(&raw const __init_array_start as u64), address(&raw const __init_array_end as u64)],
-            [address(&raw const __fini_array_start as u64), address(&raw const __fini_array_end as u64)]],
-    })
-}
-
-struct Services {
-    host: &'static BootstrapHost,
-    clock: board::network::Clock,
-    psci: aluminos_acpi::Psci,
-    console: UnsafeCell<board::Console>,
-    console_busy: AtomicBool,
-}
-static SERVICES: AtomicPtr<Services> = AtomicPtr::new(ptr::null_mut());
-fn services() -> Option<&'static Services> {
-    // SAFETY: published only once from Box::leak; never removed or freed.
-    unsafe { SERVICES.load(Ordering::Acquire).as_ref() }
-}
 fn context_ok() -> bool {
     #[cfg(feature="test-cxx-threads")]
     if arch::runtime::current_cpu_index().is_some_and(|cpu|cpu!=0) {
@@ -168,19 +122,7 @@ fn context_ok() -> bool {
     arch::interrupt::is_foreground_context()
         && services().is_some_and(|s| s.host.foreground_available())
 }
-fn with_console(f: impl FnOnce(&mut board::Console)) -> bool {
-    arch::runtime::with_local_interrupts_masked(|| {
-    let Some(s) = services() else { return false; };
-    if s.console_busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        return false;
-    }
-    // SAFETY: sole retained console owner; this atomic excludes every mutable
-    // access. No C++ callback or scheduler operation occurs in these closures.
-    f(unsafe { &mut *s.console.get() });
-    s.console_busy.store(false, Ordering::Release);
-    true
-    })
-}
+
 fn fatal() -> ! {
     with_console(|c| {
         writeln!(c, "AluminOS: CXX failure").ok();
@@ -189,7 +131,6 @@ fn fatal() -> ! {
     });
     match services() { Some(s) => board::exit(false, s.psci), None => arch::halt() }
 }
-extern "C" fn early_fatal() -> ! { fatal() }
 pub(crate) fn output(bytes: &[u8]) {
     if !context_ok() { fatal(); }
     let mut failed = false;
@@ -242,7 +183,10 @@ unsafe impl Tls for RetainedTls { fn thread_pointer(&self) -> usize { self.0.thr
 unsafe extern "C" {
     static aluminos_libc_tcb_layout_v1: arch::personality_tls::TcbLayoutV1;
     fn aluminos_libc_publish_initial_tls_v1(tcb: *mut c_void, canary: usize) -> i32;
+    #[cfg(not(feature="test-vkquake"))]
     fn aluminos_native_entry_v1() -> u32;
+    #[cfg(feature="test-vkquake")]
+    fn aluminos_vkquake_entry_v1() -> u32;
     fn aluminos_personality_path_allocate(bytes: usize) -> *mut c_void;
     fn aluminos_personality_path_free(pointer: *mut c_void);
 }
@@ -304,24 +248,18 @@ fn scheduler_access(scheduler:&'static NativeScheduler)->crate::personality_back
 /// Bootstrap foreground CPU, real permanent Host/Frames, initialized FP and
 /// completed component unwind smoke. Prepared comes from this exact boot ELF.
 /// No outer mask, callback, catch scope, prior C++/TLS initialization or scheduler.
-/// Config is authenticated v3 time input. Transfers the unique console forever.
+/// Shared boot services must be installed before entering application startup.
 /// The initial C++ image remains resident after fini; its guarded virtual
 /// stack and TLS are retained, not advertised as a general thread lifecycle.
 pub unsafe fn run(
     host: &'static BootstrapHost, frames: &'static Frames,
-    prepared: arch::cxx_image::Prepared, config: &boot_https::Config,
-    console: board::Console, psci: aluminos_acpi::Psci,
+    prepared: arch::cxx_image::Prepared,
     #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))] gpu:crate::nvidia_probe::RetainedDisplay,
-    #[cfg(feature="test-cxx-ext4")] disk:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
+    #[cfg(feature="test-cxx-ext4")] disk:crate::ext4_mount::MountedRoot,
     #[cfg(feature="test-cxx-threads")] smp_prepared:arch::smp::Prepared,
     #[cfg(feature="test-vkquake")] inputs:[crate::input_device::NativeInput;2],
 ) -> ! {
-    #[cfg(feature="test-cxx-ext4")]
-    let disk_owner=crate::ext4_mount::mount(disk,host,65536).unwrap_or_else(|_|fatal());
     let setup = Mask::new(host);
-    let s = Box::leak(Box::new(Services { host, clock: require(board::network::Clock::new(require(config.unix_seconds(0)),host.now_ns()).ok_or(native::Error::TimedOut)), psci,
-        console: UnsafeCell::new(console), console_busy: AtomicBool::new(false) }));
-    if SERVICES.compare_exchange(ptr::null_mut(), s, Ordering::Release, Ordering::Relaxed).is_err() { fatal(); }
     if !context_ok() || !crate::component_runtime::native_threads_allowed() { fatal(); }
     mapping_smoke(host, frames);
     stage("relocations");
@@ -350,16 +288,14 @@ pub unsafe fn run(
     #[cfg(not(feature="test-cxx-threads"))]
     let scheduler: &'static NativeScheduler = Box::leak(unsafe { Pin::into_inner_unchecked(scheduler) });
     #[cfg(feature="test-cxx-ext4")]
-    let disk_clients=&*Box::leak(Box::new(scheduler_access(scheduler)));
+    let disk_running=require(disk.start(host,frames,scheduler,scheduler_access(scheduler)));
     #[cfg(feature="test-cxx-ext4")]
-    let disk_running=crate::ext4_mount::Running::start_clients(disk_owner,host,frames,scheduler,Some(disk_clients)).unwrap_or_else(|_|fatal());
-    #[cfg(feature="test-cxx-ext4")]
-    let disk_channel=disk_running.service.channel();
+    let disk_binding=disk_running.binding(Permissions{read:true,write:true,execute:true});
     let identity = require(scheduler.prepare_thread());
     let tid = require(i32::try_from(identity.id().get()));
     // Match full current-browser startup: the larger owned libc ledger has a
     // multi-MiB construction frame, in addition to normal mapping headroom.
-    let owner_stack_pages = if cfg!(aluminos_current_resources) || cfg!(feature="test-vkquake") {4096} else if cfg!(feature="test-cxx-threads") {1024} else {256};
+    let owner_stack_pages=crate::application_runtime::INITIAL_STACK_PAGES;
     let stack: &'static arch::memory::owned::OwnedMapping = Box::leak(Box::new(require(host.map_owned(
         require(frames.allocate(owner_stack_pages, 1)), arch::memory::owned::Layout::Guarded))));
     let (bottom, top) = RetainedStack(stack).bounds();
@@ -401,8 +337,8 @@ pub unsafe fn run(
                 Hooks { is_current_context: context_ok, entropy, wall, output, diagnostic: output, fatal },
             ) });
             #[cfg(feature="test-cxx-ext4")]
-            require(backend.install_ext4(crate::ext4_native::Mount::new(disk_channel,disk_clients,1,1000,1000,permissions)));
-            #[cfg(aluminos_current_resources)]
+            require(backend.install_ext4(disk_binding));
+            #[cfg(all(aluminos_current_resources,not(feature="test-cxx-ext4")))]
             {
                 // The authenticated freezer's bytes are owned by the kernel image.
                 let resources = include_bytes!(concat!(env!("OUT_DIR"), "/current-resources.tar"));
@@ -450,8 +386,10 @@ pub unsafe fn run(
             // Mesa qualification is a complete GPU/compiler profile. Running
             // the full browser fixture afterward changes its memory/workload
             // contract and belongs to the separate current-engine profiles.
-            #[cfg(not(feature="test-mesa"))]
+            #[cfg(all(not(feature="test-mesa"),not(feature="test-vkquake")))]
             let result = unsafe { aluminos_native_entry_v1() };
+            #[cfg(feature="test-vkquake")]
+            let result = unsafe { aluminos_vkquake_entry_v1() };
             #[cfg(feature="test-mesa")]
             let result = 0;
             #[cfg(feature="test-vkquake")] crate::native_application::stop();
@@ -539,7 +477,7 @@ pub unsafe fn run(
         c.drain().ok();
     }) { fatal(); }
     #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))]
-    board::exit(true,psci);
+    board::exit(true,services().unwrap_or_else(||fatal()).psci);
     arch::halt()
     };
     #[cfg(feature="test-cxx-threads")] crate::smp_runtime::enter_primary(dispatch);

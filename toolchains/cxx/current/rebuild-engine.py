@@ -55,6 +55,27 @@ def command(root, storage=False, cpu_browser=False, desktop=False, loop=False):
     return argv
 
 
+def complete_desktop(root, invocation, selector):
+    """Every desktop rebuild publishes the complete application closure."""
+    environment = dict(os.environ, ALUMINOS_CURRENT_ENGINE=selector)
+    result = subprocess.run([sys.executable, str(root/'toolchains/vkquake/build.py')],
+                            env=environment, capture_output=True)
+    (invocation/'system-applications.log').write_bytes(result.stdout+result.stderr)
+    result.check_returncode()
+    packages = []
+    for line in result.stdout.decode().splitlines():
+        if not line.startswith('{'): continue
+        record = json.loads(line)
+        if 'manifest' in record and 'sha256' in record: packages.append(record)
+    if len(packages) != 1:
+        raise ValueError('system application builder did not publish exactly one package')
+    record = packages[0]
+    if not Path(record['manifest']).is_absolute() or len(record['sha256']) != 64 \
+            or any(c not in '0123456789abcdef' for c in record['sha256']):
+        raise ValueError('invalid system package identity')
+    return record
+
+
 def main():
     root = Path(__file__).resolve().parents[3]
     parser = argparse.ArgumentParser(description=__doc__)
@@ -87,7 +108,13 @@ def main():
             result = subprocess.run(packaging, capture_output=True)
             (invocation/'engine-package.log').write_bytes(result.stdout+result.stderr)
             result.check_returncode()
-            print(result.stdout.decode(), end='', flush=True)
+            if args.desktop:
+                selector=result.stdout.decode().strip()
+                receipt['system_package']=complete_desktop(root,invocation,selector)
+                package=receipt['system_package']
+                print(package['manifest']+'@'+package['sha256'],flush=True)
+            else:
+                print(result.stdout.decode(), end='', flush=True)
             receipt['scope'] = 'engine compilation and authenticated package; no guest acceptance'
         receipt['passed'] = True
     finally:

@@ -30,12 +30,12 @@ int aluminos_vkquake_main(int argc,char **argv) {
 }
 int main(void) {
  static const char valid[]="vkquake\0-basedir\0/native/quake\0-current";
- input=valid;bytes=sizeof(valid);assert(aluminos_native_entry_v1()==7 && calls==1);
- bytes--;assert(aluminos_native_entry_v1()==253 && calls==1);
- input="";bytes=1;assert(aluminos_native_entry_v1()==253 && calls==1);
- input=NULL;assert(aluminos_native_entry_v1()==253 && calls==1);
+ input=valid;bytes=sizeof(valid);assert(aluminos_vkquake_entry_v1()==7 && calls==1);
+ bytes--;assert(aluminos_vkquake_entry_v1()==253 && calls==1);
+ input="";bytes=1;assert(aluminos_vkquake_entry_v1()==253 && calls==1);
+ input=NULL;assert(aluminos_vkquake_entry_v1()==253 && calls==1);
  static char large[4096];memset(large,'a',sizeof(large));large[4095]=0;
- input=large;bytes=sizeof(large);assert(aluminos_native_entry_v1()==253 && calls==1);
+ input=large;bytes=sizeof(large);assert(aluminos_vkquake_entry_v1()==253 && calls==1);
 }
 '''.replace('ENTRY',str(source))
         with tempfile.TemporaryDirectory(dir=parent) as directory:

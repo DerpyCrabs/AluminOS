@@ -58,8 +58,7 @@ impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,alloc
 fn status(error:Error)->i32 {
     let at=core::panic::Location::caller();
     let message=alloc::format!("AluminOS: MESA native-error at={}:{} error={:?}\n",at.file(),at.line(),error);
-    #[cfg(feature="test-browser")] crate::browser_guest::mesa_output(message.as_bytes());
-    #[cfg(not(feature="test-browser"))] crate::cxx_guest::output(message.as_bytes());
+    crate::application_runtime::output(message.as_bytes());
     match error {Error::Host(aluminos_acpi::host::HostError::NoMemory)=>-2,_=>-4}
 }
 /// Initialize engine bindings and retire their first fence before accepting

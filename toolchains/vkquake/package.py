@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Freeze the game, native SDL and authenticated current libc runtime.
+"""Add the game to the complete desktop closure, with one native SDL and libc.
 
 Game assets are deliberately outside this link closure and never packaged here.
 """
@@ -47,12 +47,23 @@ def runtime_inputs(manifest, expected):
 
 def package(manifest, expected, game, sdl, output, provenance):
     manifest, game, sdl, output = map(Path, (manifest, game, sdl, output))
-    records = runtime_inputs(manifest, expected)
-    for path, name in ((game, 'libAluminOSVkQuake.a'), (sdl, 'libSDL3.a')):
+    runtime_inputs(manifest, expected)
+    donor = freeze_module.validate(manifest, expected)
+    if donor.get('entry') != 'browser' or donor.get('presentation') != 'gpu':
+        raise ValueError('system requires the complete GPU desktop package')
+    if 'libAluminOSVkQuake.a' in [r['name'] for r in donor['inputs']]:
+        raise ValueError('game already belongs to this system package')
+    for path in (game, sdl):
         if not path.is_absolute() or not path.is_file():
             raise ValueError('missing built game/SDL archive: '+str(path))
-    records = [dict(name='libAluminOSVkQuake.a',source=str(game),sha256=sha(game)),
-               dict(name='libSDL3.a',source=str(sdl),sha256=sha(sdl)), *records]
+    # Native SDL includes both the browser audio backend and application video.
+    # Replace the SDK audio-only archive rather than linking two SDL runtimes.
+    records = [dict(r) for r in donor['inputs']]
+    replacements = [i for i, r in enumerate(records) if r['name'] == 'libSDL3.a']
+    if len(replacements) != 1:
+        raise ValueError('desktop must contain exactly one SDL library')
+    records[replacements[0]] = dict(name='libSDL3.a', source=str(sdl), sha256=sha(sdl))
+    records.insert(0, dict(name='libAluminOSVkQuake.a',source=str(game),sha256=sha(game)))
     output.mkdir(parents=True, exist_ok=False)
     frozen = []
     for record in records:
@@ -62,8 +73,16 @@ def package(manifest, expected, game, sdl, output, provenance):
             raise ValueError('input changed during copy: '+record['name'])
         destination.chmod(0o444)
         frozen.append(dict(record, source=str(destination)))
-    data = dict(schema=1, kind='aluminos-native-x86_64', entry='vkquake', inputs=frozen,
+    data = dict(donor, inputs=frozen, applications=['ladybird', 'vkquake'],
                 donor=dict(manifest=str(manifest), sha256=expected), game=provenance)
+    for field, filename in [('resources','resources.tar'), ('bulk_read_proof','bulk-read-proof.json')]:
+        record = data[field]
+        destination = output/filename
+        shutil.copyfile(record['source'], destination)
+        if sha(destination) != record['sha256']:
+            raise ValueError('input changed during copy: '+field)
+        destination.chmod(0o444)
+        data[field] = dict(record, source=str(destination))
     result = output/'manifest.json'
     result.write_text(json.dumps(data, indent=2)+'\n')
     freeze_module.validate(result, sha(result))

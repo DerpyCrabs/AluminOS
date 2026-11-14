@@ -475,3 +475,6 @@ pub fn qemu_args_for_case(
     args
 }
 pub mod boot_disk;
+
+#[path="../../kernel/src/application.rs"]
+pub mod application;

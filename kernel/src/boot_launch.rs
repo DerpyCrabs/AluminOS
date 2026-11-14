@@ -9,8 +9,11 @@ static MODULES: ModulesRequest = ModulesRequest::new();
 /// This private token cannot be constructed by application components.
 pub struct Verified {
     input_handoff: bool,
+    application:crate::application::Application,
     #[cfg(feature = "test-browser")]
     resources: crate::browser_resources::Verified,
+    #[cfg(feature="test-browser")]
+    browser_url: crate::application::BrowserUrl,
     #[cfg(feature = "test-network")]
     https: crate::boot_https::Config,
 }
@@ -29,6 +32,25 @@ pub fn capture() -> Option<Verified> {
         Some(file.data())
     };
     if unique(marker)?!=crate::board::LAUNCH_CONTRACT {return None;}
+    let mut requests=modules.iter().filter(|m|m.cmdline()=="aluminos-application-v1");
+    let application=match requests.next() {
+        Some(request)=>crate::application::Application::parse(request.data())?,
+        None=>crate::application::Application::Browser,
+    };
+    if requests.next().is_some(){return None;}
+    if application==crate::application::Application::VkQuake && !cfg!(feature="test-vkquake"){return None;}
+    #[cfg(feature="test-browser")]
+    let browser_url={
+        let mut urls=modules.iter().filter(|m|m.cmdline()=="aluminos-browser-url-v1");
+        let value=match urls.next() {
+            Some(module)=>crate::application::BrowserUrl::parse(module.data())?,
+            None=>crate::application::BrowserUrl::parse(b"https://www.google.com/")?,
+        };
+        if urls.next().is_some(){return None;}
+        value
+    };
+
+
     #[cfg(feature = "test-network")]
     let https={
         if !version_three && !version_four && !version_five && !version_six {return None;}
@@ -40,8 +62,11 @@ pub fn capture() -> Option<Verified> {
     #[cfg(feature="native-ext4")]
     crate::boot_root::capture(unique("aluminos-root-volume-v1")?)?;
     Some(Verified {
+        application,
         #[cfg(feature = "test-browser")]
         resources,
+        #[cfg(feature="test-browser")]
+        browser_url,
         input_handoff: (version_two || version_three || version_four || version_five || version_six) && crate::board::LAUNCH_CONTRACT
         .split(|&b|b==b'\n').any(|line|line==b"input-handoff=virtio-pci-cfg-idle-v1"),
         #[cfg(feature = "test-network")]
@@ -49,6 +74,11 @@ pub fn capture() -> Option<Verified> {
     })
 }
 impl Verified {
+    #[cfg(feature="test-browser")]
+    pub fn browser_url(&self)->&str {self.browser_url.as_str()}
+
+    pub fn application(&self)->crate::application::Application {self.application}
+
     #[cfg(feature="test-nvidia")]
     pub fn nvidia_handoff(&self) -> Option<VerifiedNvidiaHandoff> {
         crate::board::LAUNCH_CONTRACT.split(|&b| b == b'\n')

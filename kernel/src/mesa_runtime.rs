@@ -48,8 +48,7 @@ pub(crate) fn panic_if_active() {
 unsafe extern "C" fn aluminos_mesa_log(bytes:*const u8,length:usize) {
     // Trusted compiler passes a live formatting buffer for this synchronous call.
     let bytes=unsafe {core::slice::from_raw_parts(bytes,length)};
-    #[cfg(feature="test-browser")] crate::browser_guest::mesa_output(bytes);
-    #[cfg(not(feature="test-browser"))] crate::cxx_guest::output(bytes);
+    crate::application_runtime::output(bytes);
 }
 
 #[unsafe(no_mangle)]

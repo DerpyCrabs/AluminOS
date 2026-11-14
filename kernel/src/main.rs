@@ -22,6 +22,7 @@ mod browser_gpu;
 #[cfg(feature="native-smp")]
 mod completion_event;
 mod boot_memory;
+mod application;
 #[cfg(feature="test-block")]
 mod block_guest;
 #[cfg(any(feature="test-ext4-read",feature="test-ext4-replay"))]
@@ -63,7 +64,9 @@ mod component_runtime;
 mod thread_runtime;
 #[cfg(any(feature = "test-cxx", feature = "test-smp-memory",feature="test-ext4-namespace"))]
 mod personality_backend;
-#[cfg(all(feature = "test-cxx", not(feature = "test-browser")))]
+#[cfg(feature="test-cxx")]
+mod application_runtime;
+#[cfg(feature="test-cxx")]
 mod cxx_guest;
 #[cfg(feature = "test-browser")]
 mod browser_guest;
@@ -98,10 +101,8 @@ mod memory_fill;
 mod browser_input;
 #[cfg(feature="test-browser")]
 mod browser_chrome;
-#[cfg(all(feature = "test-cxx", not(feature = "test-browser")))]
-use cxx_guest as foreign_image;
-#[cfg(feature = "test-browser")]
-use browser_guest as foreign_image;
+#[cfg(feature="test-cxx")]
+use application_runtime as foreign_image;
 #[cfg(feature = "test-threads")]
 mod thread_smoke;
 #[cfg(feature="native-primary-idle")]
@@ -1006,6 +1007,23 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     writeln!(console,"AluminOS: TEST FAIL").ok();console.drain().ok();board::exit(false,summary.psci);
                 }
             }
+            #[cfg(any(feature="test-browser",feature="test-cxx"))]
+            crate::application_runtime::install(host,frames,
+                launch.as_ref().expect("launch proof").https(),console,summary.psci)
+                .unwrap_or_else(|reason|crate::application_runtime::fatal(reason));
+            #[cfg(any(all(feature="test-browser",feature="native-browser-storage"),all(feature="test-cxx",feature="test-cxx-ext4")))]
+            let system_root=ext4_mount::MountedRoot::mount(
+                namespace.block.take().expect("system root transport"),host)
+                .unwrap_or_else(|reason|application_runtime::fatal(reason));
+            #[cfg(all(feature="test-browser",feature="test-vkquake"))]
+            if launch.as_ref().expect("launch proof").application()==application::Application::VkQuake {
+                // One boot ELF and one native ABI. The session request chooses
+                // its initial application after the same device admission.
+                unsafe {cxx_guest::run(host,frames,cxx_image,
+                    namespace.nvidia_display.take().expect("system GPU"),
+                    system_root,smp_prepared,
+                    namespace.inputs.take().expect("system input"))}
+            }
             #[cfg(feature="test-browser")]
             {
                 let mut seed = [0u8; 8];
@@ -1038,27 +1056,26 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 #[cfg(not(feature="test-gpu"))]
                 let display: alloc::boxed::Box<dyn aluminos_display::Display> = alloc::boxed::Box::new(acpi_host::HostDisplay::new(host).expect("browser display"));
                 // SAFETY: authentic retained Host/Frames, ELF capture, v3 launch
-                // and image-owned resource token; the actual network and console
-                // owners transfer once. No prior standalone TCP stack, foreign
+                // and image-owned resource token; the actual network
+                // owner transfers once. Shared boot services are already installed. No prior standalone TCP stack, foreign
                 // initialization, Host callback or mask spans this entry.
-                unsafe { browser_guest::run(host, frames, cxx_image, proof.https(),
-                    #[cfg(feature="native-browser-storage")] namespace.block.take().expect("browser ext4 root"),
+                unsafe { browser_guest::run(host, frames, cxx_image, proof.https(), proof.browser_url(),
+                    #[cfg(feature="native-browser-storage")] system_root,
                     proof.resources(), namespace.network.take().expect("browser native network"),
                     namespace.inputs.take().expect("browser native inputs"),
                     board::network::route(u64::from_le_bytes(seed)), board::network::endpoint(),
-                    physical_pages, console, summary.psci, display,
+                    physical_pages, display,
                     #[cfg(feature="test-browser-mesa")] gpu,
                     #[cfg(feature="test-browser-audio")] namespace.audio.take().expect("browser sound"),
                     #[cfg(feature="test-browser-smp")] smp_prepared) }
             }
             #[cfg(all(feature="test-cxx", not(feature="test-browser")))]
             unsafe {
-                // This transfers the sole console and runs after authenticated
+                // This runs after authenticated
                 // HTTPS, outside Host callbacks/catch scopes and all masks.
                 cxx_guest::run(host, frames, cxx_image,
-                    launch.as_ref().expect("launch proof").https(), console, summary.psci,
                     #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))] namespace.nvidia_display.take().expect("Mesa GPU owner"),
-                    #[cfg(feature="test-cxx-ext4")] namespace.block.take().expect("C program ext4 disk"),
+                    #[cfg(feature="test-cxx-ext4")] system_root,
                     #[cfg(feature="test-cxx-threads")] smp_prepared,
                     #[cfg(feature="test-vkquake")] namespace.inputs.take().expect("application inputs"));
             }

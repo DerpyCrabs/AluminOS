@@ -61,7 +61,9 @@ def verify(image, files):
         if debug(image, 'cat /'+name) != payload:
             raise ValueError('resource content mismatch: '+name)
     identities = {'/': (0, 0, '0755'), '/home': (0, 0, '0755'),
-                  '/home/browser': (1000, 1000, '0700'), '/tmp': (0, 0, '01777')}
+                  '/home/browser': (1000, 1000, '0700'), '/tmp': (0, 0, '01777'),
+                  '/native': (0, 0, '0555'),
+                  '/native/quake-user': (1000, 1000, '0700')}
     for name in files:
         identities['/'+name] = (0, 0, '0444')
         for parent in PurePosixPath(name).parents:
@@ -110,8 +112,15 @@ def verify_profile(image, nonce=None):
             connection.close()
 
 
-def create(bundle, digest, output):
+def create(bundle, digest, output, *, installed_files=None):
     files = resources(bundle, digest)  # Validate before creating output.
+    installed_files = installed_files or {}
+    allowed = {'native/quake/id1/pak0.pak', 'native/quake/id1/pak1.pak', 'native/quake-command'}
+    if (set(installed_files) - allowed or any(not isinstance(data, bytes) for data in installed_files.values())
+            or sum(map(len, installed_files.values())) > 97 * 1024 * 1024
+            or any(name.split('/')[0] == 'native' for name in files)):
+        raise ValueError('invalid installed application data')
+    files.update(installed_files)
     # Never format an existing path (including symlinks or block devices).
     with os.fdopen(os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), 'wb') as image:
         image.truncate(128 * 1024 * 1024)
@@ -126,15 +135,16 @@ def create(bundle, digest, output):
             path.write_bytes(payload)
         (root/'home/browser').mkdir(parents=True)
         (root/'tmp').mkdir()
+        (root/'native/quake-user').mkdir(parents=True)
         run(['mke2fs', '-t', 'ext4', '-F', '-b4096', '-I256', '-O', FEATURES,
              '-E', 'lazy_itable_init=0,lazy_journal_init=0,root_owner=0:0', '-d', str(root), str(output)])
         commands = []
         for path in sorted(root.rglob('*')):
             name = '/'+path.relative_to(root).as_posix()
-            uid = 1000 if name == '/home/browser' else 0
+            uid = 1000 if name in ('/home/browser', '/native/quake-user') else 0
             mode = '0100444' if path.is_file() else '040555'
             if name == '/home': mode = '040755'
-            if name == '/home/browser': mode = '040700'
+            if name in ('/home/browser', '/native/quake-user'): mode = '040700'
             if name == '/tmp': mode = '041777'
             commands.extend(f'set_inode_field {name} {field} {value}' for field, value in [('uid', uid), ('gid', uid), ('mode', mode)])
         commands.append('set_inode_field / mode 040755')

@@ -1,4 +1,6 @@
 import importlib.util
+import io
+import tarfile
 from pathlib import Path
 import unittest
 import subprocess
@@ -21,6 +23,20 @@ def motion_fixture():
     return '\n'.join(rows)
 
 class BrowserCycles(unittest.TestCase):
+    def test_successful_game_publishes_without_full_gpu_coverage_claim(self):
+        volume=Mock()
+        outcomes=[dict(success=True,gpu_rendering_verified=False,gpu_presentation_verified=False)]
+        self.assertFalse(v.gpu_cycles_verified(outcomes,expected=1))
+        v.publish_verified_root(volume,outcomes,1)
+        volume.commit.assert_called_once_with()
+
+    def test_failed_or_missing_cycle_never_publishes(self):
+        for outcomes in ([],[dict(success=False)],[dict(success=True),dict(success=False)]):
+            volume=Mock()
+            with self.assertRaisesRegex(RuntimeError,'validators incomplete'):
+                v.publish_verified_root(volume,outcomes,1)
+            volume.commit.assert_not_called()
+
     def test_explicit_diagnostic_does_not_change_default_reset_gate(self):
         self.assertEqual(v.gpu_cycle_count(True,False,None),2)
         self.assertEqual(v.gpu_cycle_count(False,False,None,mesa=True),2)
@@ -512,12 +528,14 @@ class AssignmentTests(unittest.TestCase):
     def test_browser_volume_reuses_one_owned_disk_and_rejects_substitution(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);esp=root/'esp';esp.mkdir()
-            (esp/'browser-resources.tar').write_bytes(b'resources')
+            with tarfile.open(esp/'browser-resources.tar','w') as archive:
+                item=tarfile.TarInfo('res/a');item.size=1
+                archive.addfile(item,io.BytesIO(b'x'))
             def create(*args):
                 with Path(args[-1]).open('xb') as file:file.truncate(134217728)
             with patch.object(v,'run',side_effect=create) as launch:
-                volume=v.BrowserVolume(root,esp,root)
-            self.assertEqual(launch.call_count,1)
+                volume=v.SystemVolume(Path(v.__file__).resolve().parents[1],esp,root)
+            self.assertEqual(launch.call_count,0)
             with self.assertRaises(RuntimeError):volume.arguments()
             def prepare(*args,**kwargs):
                 image=Path(args[-1]);image.write_bytes(b'GPT image')
@@ -673,6 +691,22 @@ class AssignmentTests(unittest.TestCase):
         self.assertIsNone(v.validate_game_direct('',969))
         for bad in [row(1000,999),row(10,10),good.replace('image-copies=0','image-copies=1'),good.replace('teardown=verified','teardown=failed')]:
             with self.subTest(bad=bad),self.assertRaises(RuntimeError):v.validate_game_direct(bad,969)
+
+    def test_runtime_application_request_never_replaces_kernel_or_resources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            esp=Path(tmp)
+            (esp/'kernel').write_bytes(b'one complete system')
+            (esp/'browser-resources.tar').write_bytes(b'resources for both sessions')
+            base='timeout: 0\n/AluminOS\n    path: boot():/kernel\n'
+            (esp/'limine.conf').write_text(base)
+            with self.assertRaises(ValueError):v.stage_application_request(esp,'other')
+            self.assertFalse((esp/'application-request').exists())
+            v.stage_application_request(esp,'vkquake')
+            self.assertEqual((esp/'kernel').read_bytes(),b'one complete system')
+            self.assertEqual((esp/'browser-resources.tar').read_bytes(),b'resources for both sessions')
+            self.assertEqual((esp/'application-request').read_bytes(),b'vkquake\n')
+            self.assertEqual((esp/'limine.conf').read_text(),base+v.APPLICATION_MODULE)
+            with self.assertRaises(ValueError):v.stage_application_request(esp,'browser')
 
     def test_native_application_requires_actual_secondary_execution(self):
         good='AluminOS: SMP ONLINE cpus=4 mask=0xf\nAluminOS: CXX SMP workers-mask=0xe retired=6'
@@ -1049,6 +1083,24 @@ class AssignmentTests(unittest.TestCase):
         self.assertIn('if [[ "$2" == vfio || "$2" == vfio-setup ]]; then', text)
         self.assertNotIn('vfio-pci', Path(__file__).parents[1].joinpath('xtask/src/lib.rs').read_text())
 
+
+class RuntimeBrowserUrl(unittest.TestCase):
+    def test_url_changes_launch_request_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/'limine.conf').write_text('boot\n')
+            (root/'kernel').write_bytes(b'one system kernel')
+            v.stage_browser_url(root,'https://aluminos.test/browser')
+            self.assertEqual((root/'kernel').read_bytes(),b'one system kernel')
+            self.assertEqual((root/'browser-url').read_bytes(),b'https://aluminos.test/browser')
+            self.assertTrue((root/'limine.conf').read_text().endswith(v.BROWSER_URL_MODULE))
+            with self.assertRaises(ValueError):v.stage_browser_url(root,'https://example.com/')
+    def test_malformed_url_never_creates_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/'limine.conf').write_text('boot\n')
+            for url in ['', 'file:///etc/passwd', 'https://a/\n', 'https://a/\0', 'https://a/'+'a'*2048]:
+                with self.assertRaises(ValueError):v.stage_browser_url(root,url)
+                self.assertFalse((root/'browser-url').exists())
+            self.assertEqual((root/'limine.conf').read_text(),'boot\n')
 
 if __name__ == '__main__':
     unittest.main()

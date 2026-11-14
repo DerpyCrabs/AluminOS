@@ -17,7 +17,7 @@ version = 1
 "firmware/acpi/src/interrupts.rs" = 0
 "firmware/acpi/tests/interrupts.rs" = 0
 "kernel/build.rs" = 0
-"kernel/src/main.rs" = 39 # ADR0115: generic runtime focused admission
+"kernel/src/main.rs" = 40 # Runtime session transfers the same admitted owners into one non-returning entry.
 "kernel/src/frame_owner.rs" = 4
 "tests/architecture/src/frame_owner_tests.rs" = 0
 "xtask/src/lib.rs" = 0
@@ -303,7 +303,7 @@ version = 1
 "personality/libc/runtime/tests/core.rs" = 7
 "personality/libc/runtime/tests/aligned_allocation.rs" = 10
 "personality/libc/runtime/tests/support/mod.rs" = 4
-"kernel/src/cxx_guest.rs" = 50 # SMP admission, immutable child publication and joined-task retirement.
+"kernel/src/cxx_guest.rs" = 48 # SMP admission, immutable child publication and joined-task retirement.
 "arch/x86_64/cxx_image.rs" = 16 # Native startup checks actual math ABI before IFUNCs.
 "tests/cxx-image/src/lib.rs" = 0
 
@@ -339,7 +339,7 @@ version = 1
 
 # Browser activation/capability reviews; register exact RSP observation relocation
 # under arch/x86_64, not generic kernel assembly. Narrow relocation review pending.
-"kernel/src/browser_guest.rs" = 49 # ADR0137: current native boundary inventory.
+"kernel/src/browser_guest.rs" = 46 # ADR0137: current native boundary inventory.
 "personality/libc/runtime/src/browser.rs" = 56 # Exact recount includes unsafe method declarations; pwrite adds three.
 "personality/libc/runtime/src/directory.rs" = 0
 "services/filesystem/src/archive.rs" = 0
@@ -971,3 +971,6 @@ version = 1
 "services/ext4/src/parallel_read.rs" = 0
 
 "kernel/src/ext4_parallel_guest.rs" = 0
+
+"kernel/src/application_runtime.rs" = 4 # Retained shared services publication, console exclusion and ELF symbols.
+"kernel/src/application.rs" = 0

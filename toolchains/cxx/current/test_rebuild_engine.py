@@ -3,6 +3,8 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+import subprocess
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('rebuild_engine', Path(__file__).with_name('rebuild-engine.py'))
 module = importlib.util.module_from_spec(spec)
@@ -30,6 +32,19 @@ class Rebuild(unittest.TestCase):
 
     def write(self):
         self.cache.write_text(''.join(f'{key}:STRING={value}\n' for key,value in self.values.items()))
+
+    def test_desktop_publishes_both_applications_using_the_same_runtime(self):
+        invocation=self.root/'invocation';invocation.mkdir()
+        record=b'{"manifest":"/system/manifest.json","sha256":"'+b'a'*64+b'"}\n'
+        result=subprocess.CompletedProcess([],0,stdout=record,stderr=b'')
+        with patch.object(module.subprocess,'run',return_value=result) as run:
+            package=module.complete_desktop(self.root,invocation,'/browser/manifest.json@'+'b'*64)
+        self.assertEqual(package['manifest'],'/system/manifest.json')
+        self.assertEqual(run.call_args.kwargs['env']['ALUMINOS_CURRENT_ENGINE'],'/browser/manifest.json@'+'b'*64)
+        self.assertEqual(run.call_args.args[0][-1],str(self.root/'toolchains/vkquake/build.py'))
+        for output in (b'',record+record,b'{"manifest":"relative","sha256":"bad"}\n'):
+            with patch.object(module.subprocess,'run',return_value=subprocess.CompletedProcess([],0,stdout=output,stderr=b'')):
+                with self.assertRaises(ValueError):module.complete_desktop(self.root,invocation,'input')
 
     def test_preserves_gpu_and_cpu_modes_in_same_build_directory(self):
         self.write()

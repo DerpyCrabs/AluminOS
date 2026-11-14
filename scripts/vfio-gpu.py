@@ -225,7 +225,39 @@ def dma_environment():
     return state
 
 
-def validate_native_esp(esp, root, browser=False, mesa=False):
+APPLICATION_MODULE = ('    module_path: boot():/application-request\n'
+                      '    module_string: aluminos-application-v1\n')
+
+def stage_application_request(esp, application):
+    """Runtime selection in the owned launch copy; kernel and libraries stay fixed."""
+    if application not in ('browser', 'vkquake'):
+        raise ValueError('unknown system application')
+    config = esp/'limine.conf'
+    text = config.read_text()
+    request = esp/'application-request'
+    if request.exists() or 'aluminos-application-v1' in text or 'application-request' in text:
+        raise ValueError('application request already installed')
+    request.write_bytes((application+'\n').encode())
+    config.write_text(text+APPLICATION_MODULE)
+
+
+
+BROWSER_URL_MODULE = ('    module_path: boot():/browser-url\n'
+                      '    module_string: aluminos-browser-url-v1\n')
+
+def stage_browser_url(esp, url):
+    payload=url.encode('utf-8')
+    if (not 1 <= len(payload) <= 2048 or not url.startswith(('https://','http://'))
+            or any(byte <= 32 or byte == 127 for byte in payload)):
+        raise ValueError('invalid browser launch URL')
+    config=esp/'limine.conf'
+    text=config.read_text()
+    if (esp/'browser-url').exists() or 'browser-url' in text:
+        raise ValueError('browser URL already installed')
+    (esp/'browser-url').write_bytes(payload)
+    config.write_text(text+BROWSER_URL_MODULE)
+
+def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None):
     """Only the isolated A2000 may receive the dedicated VFIO DMA contract."""
     network = browser or mesa
     contract = (root/'board/qemu-q35'/('browser-nvidia-launch-contract.txt' if network else 'nvidia-launch-contract.txt')).read_bytes()
@@ -242,6 +274,19 @@ def validate_native_esp(esp, root, browser=False, mesa=False):
             expected += f'    module_path: boot():/{name}\n    module_string: {marker}\n'
             files_expected.append(name)
         expected += '    resolution: 1024x768x32\n'
+    if application is not None:
+        if not browser or application not in ('browser','vkquake'):
+            raise RuntimeError('Unsupported system application request')
+        expected += APPLICATION_MODULE
+        files_expected.append('application-request')
+        if (esp/'application-request').read_bytes() != (application+'\n').encode():
+            raise RuntimeError('Application request mismatch')
+    if browser_url is not None:
+        if application != 'browser':raise RuntimeError('URL requires browser application')
+        expected += BROWSER_URL_MODULE
+        files_expected.append('browser-url')
+        if (esp/'browser-url').read_bytes() != browser_url.encode('utf-8'):
+            raise RuntimeError('Browser URL request mismatch')
     if (esp/'limine.conf').read_text() != expected:
         raise RuntimeError('Unexpected native probe boot configuration')
     pins = dict(line.split('=', 1) for line in contract.decode().splitlines() if '=' in line)
@@ -275,35 +320,88 @@ def browser_arguments(args, *, relative_pointer=False):
     return args
 
 
-class BrowserVolume:
-    """One owned disposable filesystem, retained across every cycle of a run."""
-    def __init__(self, root, esp, directory, profile=False):
-        self.root=root
-        self.boot_path=None
-        self.profile=profile
-        self.nonce=secrets.token_hex(16) if profile else None
-        self.phase=None
-        self.tool = root/'toolchains/ext4/browser_volume.py'
-        self.bundle = esp/'browser-resources.tar'
-        self.digest = hashlib.sha256(self.bundle.read_bytes()).hexdigest()
-        self.path = directory/'browser-root.raw'
-        run('python3', str(self.tool), str(self.bundle), self.digest, str(self.path))
-        owner=root.stat()
-        os.chown(self.path,owner.st_uid,owner.st_gid)
-        self.identity = self._identity()
+def publish_verified_root(volume,outcomes,expected):
+    # GPU rendering coverage is a diagnostic scope flag, not cycle acceptance.
+    if len(outcomes)!=expected or not all(row.get('success') is True for row in outcomes):
+        raise RuntimeError('system root not published: cycle validators incomplete')
+    volume.commit()
+
+
+class SystemVolume:
+    """One deployment root, with uncommitted state retained in invocation evidence."""
+    def __init__(self,root,esp,directory,profile=False,assets=None,vsync=1,gpu_timing=False):
+        sys.path.insert(0,str(root/'toolchains/ext4'))
+        from browser_volume import resources,create,verify,debug
+        from system_root_store import SystemRootStore,copy_owned,install_paks,identity,previous_resources,update_resources
+        self.root=root;self.boot_path=None;self.profile=profile
+        self.nonce=secrets.token_hex(16) if profile else None;self.phase=None
+        self.game=assets is not None;self.gpu_timing=gpu_timing;self.observe=False
+        self.tool=root/'toolchains/ext4/browser_volume.py'
+        self.bundle=esp/'browser-resources.tar'
+        self.digest=hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+        self.files=resources(self.bundle,self.digest)
+        new_resources=self.files.copy()
+        self.store=SystemRootStore(esp.parent)
+        self.path=directory/'system-root.raw'
+        if self.store.receipt.exists() or self.store.receipt.is_symlink():
+            active,receipt=self.store.active()
+            self.files=previous_resources(active,receipt,new_resources,self.digest)
+            for name,digest in receipt['installed_sha256'].items():
+                from system_root_store import PAKS
+                if name not in PAKS:raise RuntimeError('unsupported installed system data')
+                payload=debug(active,'cat /'+name)
+                if hashlib.sha256(payload).hexdigest()!=digest:raise RuntimeError('installed asset mismatch')
+                self.files[name]=payload
+            verify(active,self.files)
+            if receipt['resources_sha256']!=self.digest:
+                self.files=update_resources(active,self.path,
+                    {name:data for name,data in self.files.items() if name not in receipt['installed_sha256']},
+                    new_resources,{name:self.files[name] for name in receipt['installed_sha256']},directory)
+            else:
+                copy_owned(active,self.path)
+        else:
+            # Initial creation is uncommitted too: a failed first run installs nothing.
+            create(self.bundle,self.digest,self.path)
+            owner=root.stat();os.chown(self.path,owner.st_uid,owner.st_gid)
+        if self.game:
+            from system_root_store import private_paks
+            payloads=private_paks(assets)
+            if any(self.files.get(name)!=data for name,data in payloads.items()):
+                installed=directory/'system-root-installed.raw'
+                # A copied-root install changes only fixed game paths; existing
+                # browser profiles and game saves carry through unchanged.
+                self.files=install_paks(self.path,installed,payloads,
+                    {name:data for name,data in self.files.items() if name not in payloads},directory)
+                self.path=installed
+            self.argv=['vkquake','-basedir','/native/quake','-userdir','/native/quake-user',
+                '-current','-timedemo-frametimes','+vid_vsync',str(vsync),'+timedemo','demo1']
+            if gpu_timing:self.argv.insert(1,'-timedemo-gputimes')
+        self.identity=self._identity()
+        self.verified=False
+
+    def commit(self):
+        if not self.verified:raise RuntimeError('cannot publish unverified system root')
+        self.check_identity()
+        self.store.publish(self.path,self.files,self.digest,secrets.token_hex(16))
 
     def _identity(self):
         import stat
         info = self.path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size != 134217728:
             raise RuntimeError('invalid owned browser root volume')
-        return info.st_dev, info.st_ino, info.st_size
+        return info.st_dev, info.st_ino, info.st_size, info.st_uid, info.st_gid, info.st_mode
 
     def prepare_boot(self,esp,directory):
         self.check_identity()
+        self.verified=False
+        root_input=self.path
+        if self.game:
+            from system_root_store import stage_command
+            root_input=directory/'runtime-root.raw'
+            stage_command(self.path,root_input,self.argv,directory)
         path=directory/'boot-disk.raw'
         result=run('python3',str(self.root/'toolchains/boot/image.py'),
-                   '--fat',str(esp),'--root',str(self.path),'--output',str(path),capture_output=True)
+                   '--fat',str(esp),'--root',str(root_input),'--output',str(path),capture_output=True)
         (directory/'boot-disk-build.log').write_bytes(result.stdout+result.stderr)
         self.manifest=directory/'boot-disk.json'
         self.manifest.write_text(json.dumps(json.loads(result.stdout.splitlines()[-1]),indent=2))
@@ -333,18 +431,28 @@ class BrowserVolume:
         result=run('python3',str(self.root/'toolchains/boot/extract.py'),str(self.boot_path),str(self.manifest),str(extracted),capture_output=True)
         (directory/'boot-disk-verify.log').write_bytes(result.stdout+result.stderr)
         if extracted.stat().st_size!=self.identity[2]:raise RuntimeError('GPT root size changed')
+        from browser_volume import verify,verify_profile
+        from system_root_store import retire_command
+        verify(extracted,self.files)
+        if self.profile:verify_profile(extracted,self.nonce)
+        if self.game:
+            sys.path.insert(0,str(self.root/'toolchains/vkquake'))
+            from screenshot import extract
+            extract(extracted,'/native/quake-user/id1',directory)
+            (directory/'game-volume-verified.json').write_text(json.dumps(dict(
+                paks={name.rsplit('/',1)[-1]:hashlib.sha256(data).hexdigest()
+                      for name,data in self.files.items() if name.endswith('.pak')},
+                filesystem_consistent=True),indent=2))
+        retire_command(extracted)
+        verify(extracted,self.files)
         import shutil
         with extracted.open('rb') as source,self.path.open('r+b') as target:
             shutil.copyfileobj(source,target);target.flush();os.fsync(target.fileno())
         self.check_identity()
-        arguments=['python3', str(self.tool), '--verify', str(self.bundle), self.digest, str(self.path)]
-        if self.profile:arguments+=['--profile','--nonce',self.nonce]
-        result = subprocess.run(arguments, capture_output=True)
-        (directory/'ext4-volume-check.log').write_bytes(result.stdout+result.stderr)
-        result.check_returncode()
-        with self.path.open('rb') as source: digest=hashlib.file_digest(source,'sha256').hexdigest()
+        with self.path.open('rb') as source:digest=hashlib.file_digest(source,'sha256').hexdigest()
         (directory/'ext4-volume.json').write_text(json.dumps(dict(
-            path=str(self.path), identity=self.identity, verified=True, sha256=digest),indent=2))
+            path=str(self.path),identity=self.identity,verified=True,sha256=digest),indent=2))
+        self.verified=True
 
 
 def gpu_composition_complete(line):
@@ -1353,31 +1461,6 @@ def hold_game_observation(directory, proc, qmp):
     toggle() # Restore console input for the normal checked quit sequence.
 
 
-class GameVolume(BrowserVolume):
-    def __init__(self,root,assets,directory,vsync=1,gpu_timing=False):
-        self.gpu_timing=gpu_timing;self.observe=False
-        self.root=root;self.boot_path=None;self.profile=False;self.nonce=None;self.phase=None
-        self.path=directory/'game-root.raw'
-        run('python3',str(root/'toolchains/vkquake/volume.py'),str(assets),str(self.path),str(vsync),str(int(gpu_timing)))
-        owner=root.stat()
-        os.chown(self.path,owner.st_uid,owner.st_gid)
-        self.identity=self._identity()
-    def verify(self,directory):
-        self.arguments()
-        extracted=directory/'root-after.raw'
-        result=run('python3',str(self.root/'toolchains/boot/extract.py'),str(self.boot_path),str(self.manifest),str(extracted),capture_output=True)
-        (directory/'boot-disk-verify.log').write_bytes(result.stdout+result.stderr)
-        run('e2fsck','-fn',str(extracted))
-        manifest=json.loads(self.path.with_suffix('.json').read_text())
-        for name,digest in manifest['paks'].items():
-            payload=run('debugfs','-R','cat /native/quake/id1/'+name,str(extracted),capture_output=True)
-            if hashlib.sha256(payload.stdout).hexdigest()!=digest:
-                raise RuntimeError('game modified immutable asset: '+name)
-        (directory/'game-volume-verified.json').write_text(json.dumps({'paks':manifest['paks'],'filesystem_consistent':True},indent=2))
-        sys.path.insert(0,str(self.root/'toolchains/vkquake'))
-        from screenshot import extract
-        extract(extracted,'/native/quake-user/id1',directory)
-
 
 def base_arguments(directory,qmp_path):
     args = ['/usr/bin/qemu-system-x86_64', '-machine', 'q35', '-accel', 'kvm', '-cpu', 'host',
@@ -1413,7 +1496,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         if browser: args += ['-no-shutdown']
         frozen = directory/'esp'
         shutil.copytree(esp, frozen)
-        manifest = validate_native_esp(frozen, Path(__file__).resolve().parents[1], browser, mesa or game)
+        manifest = validate_native_esp(frozen, Path(__file__).resolve().parents[1], browser or game, mesa)
         (directory/'image-manifest.json').write_text(json.dumps(manifest, indent=2))
         esp = frozen
         run('python3', str(Path(__file__).resolve().parents[1]/'board/qemu-q35/spcr.py'), str(directory))
@@ -1451,12 +1534,19 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             shutil.copyfile(fixture_path/name, esp/name)
         (esp/'boot-time').write_bytes(int(time.time()).to_bytes(8, 'little'))
         # Record the actual immutable boot inputs, including this invocation's TLS roots.
-        manifest = validate_native_esp(esp, Path(__file__).resolve().parents[1], browser, mesa or game)
+        manifest = validate_native_esp(esp, Path(__file__).resolve().parents[1], browser or game, mesa)
         (directory/'image-manifest.json').write_text(json.dumps(manifest, indent=2))
     if esp is not None and not (browser or game):
         args += ['-drive', f'if=none,id=esp,format=raw,readonly=on,file=fat:ro:{esp}',
                  '-device', 'virtio-blk-pci,drive=esp']
     if browser or game:
+        application='vkquake' if game else 'browser'
+        stage_application_request(esp,application)
+        browser_url=('https://aluminos.test/ext4-profile' if root_volume is not None and root_volume.profile else 'https://aluminos.test/browser') if browser else None
+        if browser_url is not None:stage_browser_url(esp,browser_url)
+        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url)
+        (directory/'image-manifest.json').write_text(json.dumps(manifest,indent=2))
+        (directory/'application.json').write_text(json.dumps({'application':application,'kernel_sha256':manifest['kernel']},indent=2))
         if root_volume is None: raise RuntimeError('browser requires its owned persistent root volume')
         root_volume.prepare_boot(esp,directory)
         args += root_volume.arguments()
@@ -2067,15 +2157,19 @@ def main():
                     run_linux(sys.modules[__name__],opts.linux_game,opts.esp,out/'cycle-1',opts.seconds,opts.pinning)
                     result['kind']='vkquake-linux-timedemo';result['cycles']=1
                     return
-                root_volume=GameVolume(root,opts.game_assets,out,opts.game_vsync,bool(opts.game_gpu_timing)) if opts.game_assets else BrowserVolume(root, opts.esp, out, profile=opts.browser_profile) if opts.browser else None
+                root_volume=SystemVolume(root,opts.esp,out,profile=opts.browser_profile,assets=opts.game_assets,vsync=opts.game_vsync,gpu_timing=bool(opts.game_gpu_timing)) if opts.game_assets or opts.browser else None
                 if opts.game_assets:root_volume.observe=opts.game_observe
                 for i in range(cycles):
                     if root_volume is not None and root_volume.profile:root_volume.phase='write' if i==0 else 'read'
                     directory = out/f'cycle-{i+1}'
                     run_cycle(directory, opts.seconds, opts.esp, opts.native_probe, opts.pinning, drag_seconds, opts.browser_animation, opts.browser_windows, opts.browser_observe if i==0 else False, require_skia=opts.require_skia, browser_scroll=opts.browser_scroll, browser_video=opts.browser_video, video_stability=opts.video_stability, root_volume=root_volume)
                     result['cycles'] += 1
-            checks()
-            result['gpu_rendering_tested'] = gpu_cycles_verified([json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(cycles)],expected=cycles)
+                return root_volume
+            root_volume=checks()
+            outcomes=[json.loads((out/f'cycle-{i+1}'/'outcome.json').read_text()) for i in range(cycles)]
+            result['gpu_rendering_tested'] = gpu_cycles_verified(outcomes,expected=cycles)
+            if root_volume is not None:
+                publish_verified_root(root_volume,outcomes,cycles)
             result['passed'] = True
         except Exception as e:
             result['error'] = str(e)

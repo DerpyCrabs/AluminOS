@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runner-side regressions for game input volumes and benchmark admission."""
+"""Runner-side regressions for game input and benchmark admission."""
 from pathlib import Path
 import struct
 import zlib
@@ -12,7 +12,6 @@ from timing import parse, parse_gpu, present_mode, gpu_timing_enabled, require_g
 from screenshot import validate_png
 from input_check import poses, validate, exercise, send_command
 from unittest.mock import patch
-from volume import create, debug
 
 
 class GameContract(unittest.TestCase):
@@ -124,7 +123,6 @@ class GameContract(unittest.TestCase):
             with self.assertRaises(ValueError):gpu_timing_enabled(value)
         self.assertIsNone(require_gpu('ordinary run',False))
         with self.assertRaises(ValueError):require_gpu('ordinary run',True)
-        with self.assertRaises(ValueError):create(None,None,gpu_timing=1)
 
     def test_gpu_report_requires_complete_supported_submission_samples(self):
         report='timedemo-gpu samples=2 overflow=0 failures=0 valid_bits=36 period_ns=1.000000000 scope=rendered-submissions\n'
@@ -168,27 +166,6 @@ class GameContract(unittest.TestCase):
         for text in ('0 frames 1 seconds 1 fps','969 frames 0 seconds 60 fps',
                      '969 frames 16.1 seconds 600 fps'):
             with self.assertRaises(ValueError):timedemo(text)
-
-    def test_owned_volume_preserves_assets_and_writable_user_directory(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root=Path(temporary);assets=root/'id1';assets.mkdir()
-            pak=b'PACK'+struct.pack('<II',12,0)
-            for name in ('PAK0.PAK','pak1.pak'):(assets/name).write_bytes(pak)
-            disk=root/'game.raw'
-            result=create(assets,disk)
-            for name in ('pak0.pak','pak1.pak'):
-                self.assertEqual(debug(disk,'cat /native/quake/id1/'+name),pak)
-            self.assertEqual(debug(disk,'cat /native/quake-command'),
-                             b'\0'.join(s.encode() for s in result['argv'])+b'\0')
-            user=debug(disk,'stat /native/quake-user').decode()
-            self.assertRegex(user,r'User:\s+1000')
-            with self.assertRaises(FileExistsError):create(assets,disk)
-            self.assertEqual(debug(disk,'cat /native/quake/id1/pak0.pak'),pak)
-            link=root/'link.raw';link.symlink_to(disk)
-            with self.assertRaises(FileExistsError):create(assets,link)
-            (assets/'pak0.pak').write_bytes(pak)
-            with self.assertRaisesRegex(ValueError,'ambiguous'):create(assets,root/'ambiguous.raw')
-            self.assertFalse((root/'ambiguous.raw').exists())
 
 
 if __name__=='__main__':unittest.main()

@@ -13,14 +13,16 @@ class GamePackage(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name)
         self.records=[]
-        for name in (*m.RUNTIME,'libAluminOSCurrentBrowserEntry.a'):
+        for name in ('libAluminOSCurrentBrowserEntry.a','libAluminOSCurrentGPU.a','libSDL3.a',*m.RUNTIME):
             p=self.root/name;p.write_bytes(name.encode())
             self.records.append(dict(name=name,source=str(p),sha256=m.sha(p)))
         self.manifest=self.root/'runtime.json'
         self.proof=self.root/'bulk.json'
         digest=m.sha(self.root/'libc.a')
         self.proof.write_text(json.dumps(dict(schema=1,member='options_ansi_generic_file-io.cpp.o',archive_sha256=digest)))
-        self.manifest.write_text(json.dumps(dict(schema=1,kind='aluminos-current-js-x86_64',inputs=self.records,
+        self.resources=self.root/'resources.tar';self.resources.write_bytes(b'authenticated browser resources')
+        self.manifest.write_text(json.dumps(dict(schema=1,kind='aluminos-current-js-x86_64',entry='browser',presentation='gpu',inputs=self.records,
+            resources=dict(source=str(self.resources),sha256=m.sha(self.resources)),
             bulk_read_proof=dict(source=str(self.proof),sha256=m.sha(self.proof),archive_sha256=digest))))
         self.game=self.root/'game.a';self.game.write_bytes(b'game')
         self.sdl=self.root/'sdl.a';self.sdl.write_bytes(b'sdl')
@@ -29,15 +31,20 @@ class GamePackage(unittest.TestCase):
     def package(self):
         return m.package(self.manifest,m.sha(self.manifest),self.game,self.sdl,self.root/'output',dict(revision='test'))
 
-    def test_exact_native_closure_and_frozen_copies(self):
+    def test_system_keeps_browser_and_game_with_one_runtime(self):
         manifest=self.package();data=json.loads(manifest.read_text())
-        expected=['libAluminOSVkQuake.a','libSDL3.a',*m.RUNTIME]
+        expected=['libAluminOSVkQuake.a',*[r['name'] for r in self.records]]
         self.assertEqual([r['name'] for r in data['inputs']],expected)
-        self.assertEqual(set(p.name for p in manifest.parent.iterdir()),set(expected)|{'manifest.json'})
-        self.game.write_bytes(b'rebuilt')
+        self.assertEqual(data['applications'],['ladybird','vkquake'])
+        self.assertEqual(data['entry'],'browser')
+        self.assertEqual(sum(r['name']=='libSDL3.a' for r in data['inputs']),1)
+        self.assertEqual((manifest.parent/'libSDL3.a').read_bytes(),b'sdl')
+        self.assertFalse((manifest.parent/'PAK0.PAK').exists())
+        self.game.write_bytes(b'rebuilt');self.resources.unlink();self.proof.unlink()
         m.freeze_module.validate(manifest,m.sha(manifest))
         m.freeze_module.freeze(manifest,m.sha(manifest),self.root/'frozen')
-        self.assertEqual((self.root/'frozen/current-engine-entry.txt').read_text(),'vkquake\n')
+        self.assertEqual((self.root/'frozen/current-engine-entry.txt').read_text(),'browser\n')
+        self.assertEqual((self.root/'frozen/resources.tar').read_bytes(),b'authenticated browser resources')
 
     def test_donor_tampering_rejected_before_output(self):
         (self.root/'libc.a').write_bytes(b'wrong runtime')
@@ -57,17 +64,19 @@ class GamePackage(unittest.TestCase):
         self.manifest.write_text(json.dumps(original))
         self.assertEqual(len(m.runtime_inputs(self.manifest,m.sha(self.manifest))),len(m.RUNTIME))
 
-    def test_runtime_preflight_rejects_game_as_donor(self):
-        manifest=self.package()
-        with self.assertRaisesRegex(ValueError,'current runtime donor'):
-            m.runtime_inputs(manifest,m.sha(manifest))
-        self.assertEqual(len(m.runtime_inputs(self.manifest,m.sha(self.manifest))),len(m.RUNTIME))
+    def test_packaging_cannot_replace_a_complete_system_with_game_only(self):
+        data=json.loads(self.manifest.read_text());data['entry']='probe'
+        self.manifest.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError,'complete GPU desktop'):
+            self.package()
+        self.assertFalse((self.root/'output').exists())
 
-    def test_game_closure_rejects_missing_sdl_or_browser_resources(self):
+    def test_system_closure_rejects_missing_application_or_resources(self):
         manifest=self.package();data=json.loads(manifest.read_text())
-        for changed in [dict(data,resources={}),dict(data,inputs=data['inputs'][1:])]:
+        for changed in [dict(data,resources={}),dict(data,inputs=data['inputs'][1:]),dict(data,applications=['vkquake'])]:
             bad=self.root/'bad.json';bad.write_text(json.dumps(changed))
-            with self.assertRaises(ValueError):m.freeze_module.validate(bad,m.sha(bad))
+            with self.assertRaises((ValueError,KeyError)):m.freeze_module.validate(bad,m.sha(bad))
+
 
 
 if __name__=='__main__':unittest.main()

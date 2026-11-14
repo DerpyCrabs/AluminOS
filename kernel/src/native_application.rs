@@ -63,7 +63,7 @@ fn state()->&'static mut State {
 fn window(s:&State,id:u64)->Option<Arc<Window>> {s.windows.iter().find(|w|w.id==id && !w.closed.load(Ordering::Acquire)).cloned()}
 pub(crate) fn start(mut gpu:Box<RetainedDisplay>,inputs:[crate::input_device::NativeInput;2]) {
  crate::mesa_gpu::initialize(&mut gpu).expect("application GPU initialization");
- gpu.install_audio(||Some(current()),|args|crate::cxx_guest::output(alloc::format!("AluminOS: HDA {args}\n").as_bytes())).expect("application audio");
+ gpu.install_audio(||Some(current()),|args|crate::application_runtime::output(alloc::format!("AluminOS: HDA {args}\n").as_bytes())).expect("application audio");
  let mut screens=Vec::new();let mut x=0i32;
  for i in 0..gpu.render_output_count(){let surface=gpu.render_output_surface(i).unwrap();let (_,_,timing)=gpu.render_output_mode(i).unwrap();
   screens.push(Arc::new(Screen{index:i as u32,mode:Output{geometry:Geometry{x,y:0,width:surface.width,height:surface.height},refresh:timing.refresh_millihz().unwrap()},claim:spin::Mutex::new(ScreenClaim::default())}));x=x.checked_add(surface.width as i32).unwrap();}
@@ -73,7 +73,7 @@ pub(crate) fn start(mut gpu:Box<RetainedDisplay>,inputs:[crate::input_device::Na
  UI_OWNER.call_once(current);
  let s=Box::new(State{gpu:Some(gpu),owner,info,leases:AtomicUsize::new(0),screens,windows:Vec::new(),next:1,inputs,events:VecDeque::new(),position:[0.0;2],visible:None});
  assert!(STATE.compare_exchange(core::ptr::null_mut(),Box::into_raw(s),Ordering::Release,Ordering::Relaxed).is_ok());
- crate::cxx_guest::output(b"AluminOS: native-application devices=ready graphics=vulkan input=virtio audio=hda\n");
+ crate::application_runtime::output(b"AluminOS: native-application devices=ready graphics=vulkan input=virtio audio=hda\n");
 }
 pub(crate) fn stop(){
  if STATE.load(Ordering::Acquire).is_null(){return;}
@@ -82,7 +82,7 @@ pub(crate) fn stop(){
  assert!(s.screens.iter().all(|o|!o.claimed()),"application swapchains still alive");
  unsafe{aluminos_nvk_owner_destroy(s.owner)};s.owner=core::ptr::null_mut();
  s.gpu.take().unwrap().shutdown().expect("application GPU shutdown");
- crate::cxx_guest::output(b"AluminOS: native-application shutdown=verified\n");
+ crate::application_runtime::output(b"AluminOS: native-application shutdown=verified\n");
 }
 unsafe extern "C" fn release_gpu(_: *mut c_void){let s=state();assert_eq!(s.leases.fetch_sub(1,Ordering::AcqRel),1);}
 #[unsafe(no_mangle)] unsafe extern "C" fn aluminos_window_v1_gpu_acquire(out:*mut ApplicationGpu)->i32 {

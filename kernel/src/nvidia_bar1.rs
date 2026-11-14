@@ -86,7 +86,7 @@ impl RetainedDisplay {
         if reused==mapped || reused_cpu!=cpu.cast::<u8>() {return Err(HostError::Invalid.into());}
         unsafe {self.render_free_memory(reused)?;self.render_free_memory(neighbor)?;
             self.render_free_memory(commands)?;self.render_free_memory(ram)?;}
-        crate::cxx_guest::output(b"AluminOS: GPU BAR1 CPU-to-CE/CE-to-CPU bytes=131072 pages=2 verified=1\n");
+        render_output(b"AluminOS: GPU BAR1 CPU-to-CE/CE-to-CPU bytes=131072 pages=2 verified=1\n");
         Ok(())
     }
     fn bar1_backing(&mut self,bytes:u64)->Result<(u32,u64,u64),Error> {
@@ -148,7 +148,7 @@ impl RetainedDisplay {
         }
         invalidate_bar1(device,self.copy.host,root)?;
         pool.live=true;
-        crate::cxx_guest::output(alloc::format!("AluminOS: GPU BAR1 mapped va={:#x} bytes={} tables={} cpu-wc=1\n",pool.plan.va,pool.plan.bytes,pool.published).as_bytes());
+        render_output(alloc::format!("AluminOS: GPU BAR1 mapped va={:#x} bytes={} tables={} cpu-wc=1\n",pool.plan.va,pool.plan.bytes,pool.published).as_bytes());
         self.control.failed=false;Ok(())
     }
     pub(super) fn close_cpu_vram(&mut self)->Result<(),Error> {

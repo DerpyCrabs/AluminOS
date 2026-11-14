@@ -143,7 +143,7 @@ pub unsafe extern "C" fn aluminos_shell_regions_v1(view:u64,revision:u64,regions
 pub struct Bytes {pub data:*const u8,pub length:usize}
 #[unsafe(no_mangle)]
 pub extern "C" fn aluminos_shell_initial_url_v1()->Bytes {
- let url=crate::browser_guest::INITIAL_URL.as_bytes();Bytes{data:url.as_ptr(),length:url.len()}
+ let url=crate::browser_guest::initial_url().as_bytes();Bytes{data:url.as_ptr(),length:url.len()}
 }
 /// # Safety
 /// Always consumes one valid static owner-task capture from the C++ embedding.

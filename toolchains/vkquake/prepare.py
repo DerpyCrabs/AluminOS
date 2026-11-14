@@ -30,40 +30,39 @@ def prepare(archive, destination, pin):
                 source.rename(destination)
 
 
-def apply_patches(archive, source, pin):
-    """Reconstruct shared files once, in the same order for both platforms."""
-    return _apply_patches(archive, source, pin, tuple(
-        Path(__file__).with_name(name) for name in ('benchmark.patch', 'lifecycle.patch')))
+def reconcile(archive, source, pin, patches):
+    """Publish exactly the pinned source plus ordered patches, incrementally.
 
-
-def _apply_patches(archive, source, pin, patches):
+    Reconstruct before touching the cache. Unlisted cached instrumentation must
+    not survive merely because the current patches no longer mention its file.
+    """
     import subprocess
-    files = set()
-    for patch in patches:
-        for line in patch.read_text().splitlines():
-            if line.startswith('+++ b/'):
-                name = line[6:].split('\t')[0]
-                if not name.startswith('Quake/') or '..' in Path(name).parts:
-                    raise ValueError('invalid shared patch path')
-                files.add(name)
-    with tempfile.TemporaryDirectory(prefix='.shared-', dir=source.parent) as stage:
-        with tarfile.open(archive) as tar:
-            for name in sorted(files):
-                target = Path(stage)/name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(tar.extractfile('vkQuake-'+pin['revision']+'/'+name).read())
+    import shutil
+    source.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.reconcile-', dir=source.parent) as temporary:
+        staged = Path(temporary)/'source'
+        prepare(archive, staged, pin)
         for patch in patches:
             subprocess.run(['patch', '--batch', '--silent', '-p1', '--input='+str(patch.resolve())],
-                           cwd=stage, check=True)
-        # Publish only after every patch applies. Unchanged files keep their
-        # timestamps so incremental builds do not rebuild the entire renderer.
+                           cwd=staged, check=True)
+        # Both trees are private generated source caches, not user checkouts.
+        # Reject links before publication so a stale cache cannot redirect writes.
+        for tree in (staged, source):
+            if tree.is_symlink() or any(p.is_symlink() for p in tree.rglob('*')):
+                raise ValueError('source cache contains symbolic links')
+        files = {p.relative_to(staged) for p in staged.rglob('*') if p.is_file()}
+        source.mkdir(exist_ok=True)
         for name in sorted(files):
-            data = (Path(stage)/name).read_bytes()
-            destination = source/name
-            if destination.read_bytes() != data:
-                destination.write_bytes(data)
+            incoming, destination = staged/name, source/name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if not destination.exists() or destination.read_bytes() != incoming.read_bytes():
+                shutil.copyfile(incoming, destination)
+        for path in source.rglob('*'):
+            if path.is_file() and path.relative_to(source) not in files:
+                path.unlink()
     return {patch.stem+'_patch_sha256': hashlib.sha256(patch.read_bytes()).hexdigest()
             for patch in patches}
+
 
 
 if __name__ == '__main__':

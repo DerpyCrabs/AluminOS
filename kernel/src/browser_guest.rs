@@ -4,67 +4,17 @@ use crate::{acpi_host::BootstrapHost, arch, board, boot_https, frame_owner::Fram
     thread_runtime::ClockIrq};
 use alloc::{boxed::Box, vec::Vec};
 use crate::{browser_resources, browser_owner::{BrowserOwner, OwnerRuntime}, net_device::NativeNet, personality_threads};
-use aluminos_acpi::Psci;
 use aluminos_libc_thread_runtime::{NativeServices as ThreadServices, StackInfo};
 use aluminos_scheduler::{Thread, ThreadId};
 use aluminos_acpi::host::{Host, InterruptState};
-use aluminos_libc_native_runtime::activation::{self, Allocator, Config, Principal, Startup, StatPolicy};
+use aluminos_libc_native_runtime::activation::{Allocator, Config, Principal, Startup, StatPolicy};
 use aluminos_native_services::{self as native, Access, Permissions, Timestamp};
 use aluminos_scheduler::{context, Exit, RunResult, Scheduler, Stack, Task, Tls};
-use core::{cell::UnsafeCell, ffi::{c_char, c_void}, fmt::Write, pin::Pin, ptr,
+use core::{ffi::{c_char, c_void}, fmt::Write, pin::Pin, ptr,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicI32, AtomicU64, Ordering}};
 
-#[cfg(feature = "test-browser-google")]
-const ANONYMOUS_ALLOCATIONS: usize = if cfg!(feature="test-browser-speedometer") {4096} else {8192};
-#[cfg(not(feature = "test-browser-google"))]
-const ANONYMOUS_ALLOCATIONS: usize = 1024;
-type Runtime = activation::Runtime<Backend, 128, ANONYMOUS_ALLOCATIONS, 64>;
-aluminos_libc_thread_runtime::export_threads!(THREADS, personality_threads::Backend, early_thread_fatal);
-aluminos_libc_native_runtime::export_runtime!(RUNTIME, Backend, 128, ANONYMOUS_ALLOCATIONS, 64, early_runtime_fatal);
+use crate::application_runtime::{Runtime,RUNTIME,THREADS,services};
 
-unsafe extern "C" {
-    static __tls_start: u8;
-    static __tls_file_end: u8;
-    static __tls_end: u8;
-    static __tls_alignment: u8;
-    static __rela_start: u8;
-    static __rela_end: u8;
-    static __preinit_array_start: u8;
-    static __preinit_array_end: u8;
-    static __init_array_start: u8;
-    static __init_array_end: u8;
-    static __fini_array_start: u8;
-    static __fini_array_end: u8;
-}
-/// Copy bounded startup metadata while the authentic Limine file is still mapped.
-pub fn capture(file: &[u8], image: crate::boot_memory::Image, sections: [u64; 5])
-    -> Result<arch::cxx_image::Prepared, arch::cxx_image::Error>
-{
-    use core::hint::black_box as address;
-    arch::cxx_image::prepare(file, image, arch::cxx_image::Symbols {
-        sections,
-        tls: [address(&raw const __tls_start as u64), address(&raw const __tls_file_end as u64),
-            address(&raw const __tls_end as u64), address(&raw const __tls_alignment as u64)],
-        rela: [address(&raw const __rela_start as u64), address(&raw const __rela_end as u64)],
-        callbacks: [[address(&raw const __preinit_array_start as u64), address(&raw const __preinit_array_end as u64)],
-            [address(&raw const __init_array_start as u64), address(&raw const __init_array_end as u64)],
-            [address(&raw const __fini_array_start as u64), address(&raw const __fini_array_end as u64)]],
-    })
-}
-
-struct Services {
-    host: &'static BootstrapHost,
-    #[cfg(not(feature="native-x86-kvm-wall-clock"))] clock: board::network::Clock,
-    #[cfg(feature="native-x86-kvm-wall-clock")] clock: board::network::FreshClock,
-    psci: aluminos_acpi::Psci,
-    console: UnsafeCell<board::Console>,
-    console_busy: AtomicBool,
-}
-static SERVICES: AtomicPtr<Services> = AtomicPtr::new(ptr::null_mut());
-fn services() -> Option<&'static Services> {
-    // SAFETY: published only once from Box::leak; never removed or freed.
-    unsafe { SERVICES.load(Ordering::Acquire).as_ref() }
-}
 #[cfg(any(feature="test-browser-audio",feature="test-browser-nvidia"))]
 pub(crate) fn audio_thread_identity()->Option<(ThreadId,bool)> {
     if !context_ok() || arch::runtime::current_cpu_index()!=Some(0){return None;}
@@ -82,25 +32,16 @@ fn context_ok() -> bool {
         && services().is_some_and(|s| s.host.foreground_available())
 }
 
-fn with_console(f: impl FnOnce(&mut board::Console)) -> bool {
-    // A local successor must never spin behind a preempted serial writer.
-    arch::runtime::with_local_interrupts_masked(|| {
-    let Some(s) = services() else { return false; };
-    if s.console_busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        #[cfg(feature="test-worker-panic")]
-        if RESPONSE_CONSOLE_ACTIVE.load(Ordering::Acquire)
-            && arch::runtime::current_cpu_index()==Some(0) {
-            RESPONSE_CONSOLE_CONTENDED.store(true,Ordering::Release);
-        }
-        return false;
+fn with_console(f:impl FnOnce(&mut board::Console))->bool {
+    let written=crate::application_runtime::with_console(f);
+    #[cfg(feature="test-worker-panic")]
+    if !written && RESPONSE_CONSOLE_ACTIVE.load(Ordering::Acquire)
+        && arch::runtime::current_cpu_index()==Some(0) {
+        RESPONSE_CONSOLE_CONTENDED.store(true,Ordering::Release);
     }
-    // SAFETY: sole retained console owner; this atomic excludes every mutable
-    // access. No C++ callback or scheduler operation occurs in these closures.
-    f(unsafe { &mut *s.console.get() });
-    s.console_busy.store(false, Ordering::Release);
-    true
-    })
+    written
 }
+
 fn fatal() -> ! {
     with_console(|c| {
         writeln!(c, "AluminOS: BROWSER fatal (acceptance unavailable)").ok();
@@ -139,14 +80,6 @@ pub(crate) fn latency_record(args: core::fmt::Arguments<'_>) {
 #[cfg(feature="test-browser-nvidia")]
 pub(crate) fn audio_record(args: core::fmt::Arguments<'_>) {
     foreground_console(|c| {writeln!(c,"AluminOS: AUDIO HDA {args}").expect("audio evidence serial");});
-}
-extern "C" fn early_thread_fatal() -> ! {
-    #[cfg(feature="test-smp-foreign")] { crate::smp_foreign::fatal(); }
-    boundary_fatal("thread-exports")
-}
-extern "C" fn early_runtime_fatal() -> ! {
-    #[cfg(feature="test-smp-foreign")] { crate::smp_foreign::fatal(); }
-    boundary_fatal("libc-exports")
 }
 fn backend_fatal() -> ! { boundary_fatal("native-services") }
 fn thread_fatal() -> ! { boundary_fatal("native-threads") }
@@ -466,36 +399,13 @@ static TLS_CLOCK:TlsClock = TlsClock;
 static TLS_ENTROPY:TlsEntropy = TlsEntropy;
 static TLS_RUNTIME:aluminos_tls::Runtime = aluminos_tls::Runtime::new(&TLS_ENTROPY);
 
-pub const INITIAL_URL: &str = if cfg!(feature="test-browser-ext4") {
-    "https://aluminos.test/ext4-profile"
-} else if cfg!(feature="test-browser-fixture") {
-    "https://aluminos.test/browser"
-} else if cfg!(feature="test-browser-desktop-media") {
-    "https://aluminos.test/desktop"
-} else if cfg!(feature="test-browser-shell-input") {
-    "https://aluminos.test/shell-input"
-} else if cfg!(feature="test-browser-audio") {
-    "https://aluminos.test/native-audio"
-} else if cfg!(feature="test-browser-derp-root") {
-    "https://aluminos.test/"
-} else if cfg!(feature="test-browser-derp") {
-    "https://aluminos.test/desktop"
-} else if cfg!(feature="test-input-latency") {
-    "https://aluminos.test/input-latency"
-} else if cfg!(feature="test-page-load") {
-    "https://aluminos.test/page-load-blank"
-} else if cfg!(feature="test-browser-speedometer") {
-    "https://aluminos.test/speedometer/"
-} else if cfg!(feature="test-browser-google") {
-    "https://www.google.com/"
-} else { "https://aluminos.test/browser" };
+static INITIAL_URL:spin::Once<alloc::string::String>=spin::Once::new();
+pub(crate) fn initial_url()->&'static str {INITIAL_URL.get().expect("runtime browser URL installed").as_str()}
 static SHUTDOWN_REQUESTED:AtomicBool=AtomicBool::new(false);
 pub(crate) fn request_shutdown(){SHUTDOWN_REQUESTED.store(true,Ordering::Release);}
 
 struct Boot {
-    #[cfg(feature="native-browser-storage")] disk_running:crate::ext4_mount::Running,
-    #[cfg(feature="native-browser-storage")] disk_channel: &'static crate::ext4_channel::Channel<'static>,
-    #[cfg(feature="native-browser-storage")] disk_clients: &'static crate::personality_backend::NativeSchedulerAccess,
+    #[cfg(feature="native-browser-storage")] disk_running:crate::ext4_mount::NativeRoot,
     host: &'static BootstrapHost, frames: &'static Frames,
     prepared: &'static arch::cxx_image::Prepared,
     resources: &'static [u8], roots: Vec<Vec<u8>>,
@@ -508,7 +418,7 @@ struct Boot {
 }
 struct Entry { boot: Option<Boot> }
 struct Started {
-    #[cfg(feature="native-browser-storage")] disk_running:crate::ext4_mount::Running,
+    #[cfg(feature="native-browser-storage")] disk_running:crate::ext4_mount::NativeRoot,
     #[cfg(feature="test-mapping-benchmark")]
     backend: &'static Backend,
     runtime: &'static Runtime,
@@ -520,7 +430,7 @@ struct Started {
 // Finish native setup before any foreign callback or abandonable execution.
 // Persistent filesystem calls may wait; they protect their own short mutations.
 fn setup(boot: Boot) -> Started {
-    let Boot {#[cfg(feature="native-browser-storage")] disk_running,#[cfg(feature="native-browser-storage")] disk_channel,#[cfg(feature="native-browser-storage")] disk_clients,host,frames,prepared,resources,roots,mut device,mut inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-mesa")] gpu,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running} = boot;
+    let Boot {#[cfg(feature="native-browser-storage")] disk_running,host,frames,prepared,resources,roots,mut device,mut inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-mesa")] gpu,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running} = boot;
     let _mask = Mask::new(host);
     if !current_stack_admitted() {
         native_failure(format_args!("startup-stack rejected bounds={:?} sp={:#x}", mapping_stack(), context::stack_pointer()));
@@ -548,7 +458,7 @@ fn setup(boot: Boot) -> Started {
     require(unsafe {backend.configure_vm(crate::personality_backend::VmAdmission {
         current_stack:current_stack_admitted, anonymous:true})});
     #[cfg(feature="native-browser-storage")]
-    require(backend.install_ext4(crate::ext4_native::Mount::new(disk_channel,disk_clients,1,1000,1000,permissions)));
+    require(backend.install_ext4(disk_running.binding(permissions)));
     #[cfg(not(feature="native-browser-storage"))]
     {
     let entries = require(aluminos_filesystem::archive::parse(resources,resources.len()/512,isize::MAX as usize));
@@ -747,7 +657,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
     }
     stage("entry");
     crate::copy_profile::enable();
-    let url = INITIAL_URL.as_bytes();
+    let url = initial_url().as_bytes();
     #[cfg(feature="test-browser-mesa")]
     let (width,height)=require(started.owner.state(|state|state.initial_viewport()));
     #[cfg(not(feature="test-browser-mesa"))]
@@ -862,33 +772,21 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
 /// it neither unloads nor calls fini with live children nor permits restart.
 pub unsafe fn run(
     host:&'static BootstrapHost,frames:&'static Frames,prepared:arch::cxx_image::Prepared,
-    config:&boot_https::Config,
-    #[cfg(feature="native-browser-storage")] disk:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
+    config:&boot_https::Config,start_url:&str,
+    #[cfg(feature="native-browser-storage")] disk:crate::ext4_mount::MountedRoot,
     resources:&browser_resources::Verified,device:NativeNet,inputs:[crate::input_device::NativeInput;2],
     route:aluminos_network::Config,endpoint:aluminos_network::Endpoint,physical_pages:u64,
-    console:board::Console,psci:Psci, display: Box<dyn aluminos_display::Display>,
+    display: Box<dyn aluminos_display::Display>,
     #[cfg(feature="test-browser-mesa")] gpu:Box<crate::nvidia_probe::RetainedDisplay>,
     #[cfg(feature="test-browser-audio")] audio:aluminos_virtio::sound::Driver<crate::virtio_device::Backend>,
     #[cfg(feature="test-browser-smp")] smp_prepared:arch::smp::Prepared,
 ) -> ! {
+    assert!(INITIAL_URL.get().is_none(),"browser URL already installed");
+    INITIAL_URL.call_once(||alloc::string::String::from(start_url));
     let setup_mask = Mask::new(host);
     #[cfg(feature="test-smp-browser-owner")]
     crate::browser_http_probe::configure(config.nonce());
-    #[cfg(feature="native-x86-kvm-wall-clock")]
-    let clock=require(board::network::FreshClock::with_kvm(require(config.unix_seconds(0)),host,frames).ok_or(native::Error::TimedOut));
-    #[cfg(not(feature="native-x86-kvm-wall-clock"))]
-    let clock=require(board::network::Clock::new(require(config.unix_seconds(0)),host.now_ns()).ok_or(native::Error::TimedOut));
-    let services = Box::leak(Box::new(Services {host,clock,psci,
-        console:UnsafeCell::new(console),console_busy:AtomicBool::new(false)}));
-    if SERVICES.compare_exchange(ptr::null_mut(),services,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
     if !context_ok() {fatal();}
-    #[cfg(feature="native-browser-storage")]
-    let disk_owner={
-        drop(setup_mask);
-        require(crate::ext4_mount::mount(disk,host,65536))
-    };
-    #[cfg(feature="native-browser-storage")]
-    let setup_mask=Mask::new(host);
     let prepared = Box::leak(Box::new(prepared));
     // Bootstrap has the authenticated 1 MiB mapping stack and owns the mask.
     // No foreign pointers or running task can retain these temporary views.
@@ -926,18 +824,16 @@ pub unsafe fn run(
     #[cfg(not(feature="test-browser-smp"))]
     crate::thread_runtime::preemption::register(scheduler);
     #[cfg(feature="native-browser-storage")]
-    let disk_clients=Box::leak(Box::new({
+    let disk_clients={
         #[cfg(feature="test-browser-smp")] {crate::personality_backend::NativeSchedulerAccess::from(crate::browser_smp::homes())}
         #[cfg(not(feature="test-browser-smp"))] {crate::personality_backend::NativeSchedulerAccess::from(scheduler)}
-    }));
+    };
     #[cfg(feature="native-browser-storage")]
-    let disk_running=require(crate::ext4_mount::Running::start_clients(disk_owner,host,frames,scheduler,Some(disk_clients)));
+    let disk_running=require(disk.start(host,frames,scheduler,disk_clients));
     let identity = require(scheduler.prepare_thread());
     // Google startup constructs the larger owned libc ledger in a measured
     // 3.56 MiB temporary frame; retain the 2 MiB mapping headroom underneath it.
-    let owner_stack_pages = if cfg!(all(feature="test-browser-google",not(feature="test-browser-speedometer"))) {
-        4096
-    } else if cfg!(feature="test-browser-google") {2048} else {1024};
+    let owner_stack_pages=crate::application_runtime::INITIAL_STACK_PAGES;
     let stack = Box::leak(Box::new(require(host.map_owned(require(frames.allocate(owner_stack_pages,1)),arch::memory::owned::Layout::Guarded))));
     let (bottom,top) = RetainedStack(stack).bounds();
     let mut random=[0u8;8];require(entropy(&mut random));
@@ -947,7 +843,7 @@ pub unsafe fn run(
     let initial = Box::leak(Box::new(Initial {#[cfg(not(feature="test-browser-smp"))] scheduler,id:identity.id(),dispatcher:scheduler.current_id(),
         stack,tls}));
     if INITIAL.compare_exchange(ptr::null_mut(),initial,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
-    let boot = Boot {#[cfg(feature="native-browser-storage")] disk_channel:disk_running.service.channel(),#[cfg(feature="native-browser-storage")] disk_running,#[cfg(feature="native-browser-storage")] disk_clients,host,frames,prepared,resources:resources.bytes(),roots:alloc::vec![config.root_der().to_vec()],
+    let boot = Boot {#[cfg(feature="native-browser-storage")] disk_running,host,frames,prepared,resources:resources.bytes(),roots:alloc::vec![config.root_der().to_vec()],
         device,inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-mesa")] gpu,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running};
     let task = unsafe {Task::foreign(Entry {boot:Some(boot)},enter)};
     // Retain initial handle; terminal Exit never joins/drops its task or owners.

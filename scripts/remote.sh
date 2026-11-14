@@ -7,6 +7,7 @@ if (($#)); then shift; fi
 target=all
 timeout=120
 image_case=
+machine=
 qemu_pinning=
 browser_candidate=${ALUMINOS_ARM_BROWSER_CANDIDATE:-}
 runner_override=
@@ -18,6 +19,7 @@ if [[ "$action" == demo ]]; then
 fi
 while (($#)); do
     case "$1" in
+        --machine) machine=${2:?missing machine}; shift 2 ;;
         --target) target=${2:?missing target}; shift 2 ;;
         --case) image_case=${2:?missing case}; shift 2 ;;
         --timeout) timeout=${2:?missing timeout}; shift 2 ;;
@@ -27,6 +29,17 @@ while (($#)); do
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+# Refuse image variants before SSH/source sync. Only Mind has a migrated
+# machine closure. VFIO workloads continue to consume an authenticated ESP.
+if [[ "$action" == build ]]; then
+    [[ "$machine" == mind && -z "$image_case" && "$target" == all ]] || { echo 'build requires --machine mind without --case/--target' >&2; exit 2; }
+    target=x86_64
+    image_case=browser-nvidia # fixed resource/launch ABI, not workload selection
+elif [[ -n "$machine" ]]; then
+    echo '--machine is currently supported only for build' >&2; exit 2
+elif [[ "$action" == demo || "$action" == test || ( "$action" == run && "$image_case" != browser-nvidia && "$image_case" != vkquake ) ]]; then
+    echo 'case-built images removed; runtime diagnostic migration required' >&2; exit 2
+fi
 # Shared with xtask admission: these x86 CPU profiles require Spark's pinned
 # TCG installation. GPU/VFIO execution remains on Mind.
 cpu_profile=false
@@ -50,6 +63,9 @@ if [[ ( "$action" == quake-build || "$action" == git-build || "$action" == engin
     echo "$action requires --target x86_64 without --case, using spark-2" >&2; exit 2
 fi
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
+if [[ -v ALUMINOS_BROWSER_FIXTURE ]]; then
+    echo "ALUMINOS_BROWSER_FIXTURE removed; use the runtime initial URL" >&2; exit 2
+fi
 # Browser builds have one engine closure. Frozen VFIO runs consume their ESP.
 if [[ -n "$browser_candidate" ]]; then
     echo 'Retired browser candidates are unsupported; use ALUMINOS_CURRENT_ENGINE' >&2; exit 2
@@ -274,16 +290,8 @@ if [[ "$2" == run && "${5:-}" == browser-nvidia ]]; then
     if [[ -n ${ALUMINOS_VFIO_DRAG_SECONDS:-} ]]; then browser_args+=(--drag-seconds "$ALUMINOS_VFIO_DRAG_SECONDS"); fi
     exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS A2000 browser startup' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --browser "${browser_args[@]}"
 fi
-if [[ "$2" == run && ( "${5:-}" == nvidia || "${5:-}" == nvidia-retained ) ]]; then
-    mkdir -p target/nvidia
-    build_log=$(mktemp target/nvidia/build.XXXXXXXX.log)
-    "${cargo_command[@]}" xtask build --target x86_64 --case "$5" 2>&1 | tee "$build_log"
-    esp=$(sed -n 's/^FAT directory: //p' "$build_log")
-    [[ -d "$esp" ]] || { echo 'Missing unique built NVIDIA ESP'; exit 1; }
-    native_mode=--native-probe
-    if [[ "${ALUMINOS_NAK_PROBE:-0}" == 1 ]]; then native_mode=--native-compute; fi
-    if [[ "$5" == nvidia-retained ]]; then native_mode=--native-retained; fi
-    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS A2000 native probe' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$esp" "$native_mode"
+if [[ "$2" == build ]]; then
+    exec "${cargo_command[@]}" xtask build --machine mind
 fi
 "${cargo_command[@]}" xtask "$2" --target "$3" --timeout "$4" "${case_args[@]}"
 REMOTE

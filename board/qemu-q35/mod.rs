@@ -121,10 +121,7 @@ pub const LAUNCH_CONTRACT:&[u8]=if cfg!(feature="test-browser-local-desktop") {
 #[cfg(not(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-kvm-clock-launch-contract.txt");
 
-#[cfg(feature="test-browser-nvidia")]
-pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-nvidia-launch-contract.txt");
-
-#[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))]
+#[cfg(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-nvidia-launch-contract.txt");
 
 #[cfg(feature="test-ext4-read")]

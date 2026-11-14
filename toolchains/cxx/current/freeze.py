@@ -43,6 +43,10 @@ def validate(manifest, expected):
             raise ValueError('browser entry requires explicit presentation')
         if (data['presentation'] == 'gpu') != ('libAluminOSCurrentGPU.a' in names):
             raise ValueError('browser presentation/GPU archive mismatch')
+    if 'applications' in data or 'libAluminOSVkQuake.a' in names and entry == 'browser':
+        if data.get('applications') != ['ladybird', 'vkquake'] or entry != 'browser' or data.get('presentation') != 'gpu' \
+                or 'libAluminOSVkQuake.a' not in names or 'libSDL3.a' not in names:
+            raise ValueError('incomplete system application closure')
     if len(set(names)) != len(names) or names[-1] != 'allocator-bridge.o':
         raise ValueError('current engine duplicate names or missing bridge')
     for i, r in enumerate(records):

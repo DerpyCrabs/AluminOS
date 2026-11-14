@@ -5,7 +5,7 @@ import tarfile
 import tempfile
 import unittest
 
-from prepare import prepare, _apply_patches
+from prepare import prepare, reconcile
 import subprocess
 
 
@@ -77,6 +77,11 @@ class SharedPatchTests(unittest.TestCase):
                 entry = tarfile.TarInfo('vkQuake-abc/Quake/shared.c')
                 entry.size = 9
                 tar.addfile(entry, io.BytesIO(b'original\n'))
+                for name, data in {'meson.build':b'build\n','Quake/main_sdl.c':b'main\n','Quake/native.c':b'platform adaptation\n'}.items():
+                    entry=tarfile.TarInfo('vkQuake-abc/'+name);entry.size=len(data)
+                    tar.addfile(entry,io.BytesIO(data))
+            pin={'revision':'abc','sha256':hashlib.sha256(archive.read_bytes()).hexdigest()}
+
             patches = []
             for name, before, after in [('benchmark', 'original', 'timed'),
                                         ('lifecycle', 'timed', 'timed and cleaned')]:
@@ -84,18 +89,45 @@ class SharedPatchTests(unittest.TestCase):
                 patch.write_text('--- a/Quake/shared.c\n+++ b/Quake/shared.c\n'
                                  '@@ -1 +1 @@\n-'+before+'\n+'+after+'\n')
                 patches.append(patch)
-            hashes = _apply_patches(archive, source, {'revision': 'abc'}, patches)
+            hashes = reconcile(archive, source, pin, patches)
             self.assertEqual(destination.read_text(), 'timed and cleaned\n')
             self.assertEqual(set(hashes), {'benchmark_patch_sha256', 'lifecycle_patch_sha256'})
             before = destination.stat().st_mtime_ns
-            self.assertEqual(_apply_patches(archive, source, {'revision': 'abc'}, patches), hashes)
+            self.assertEqual(reconcile(archive, source, pin, patches), hashes)
             self.assertEqual(destination.stat().st_mtime_ns, before)
             self.assertEqual(keep.read_text(), 'platform adaptation\n')
             patches[1].write_text(patches[1].read_text().replace('-timed\n', '-missing\n'))
             with self.assertRaises(subprocess.CalledProcessError):
-                _apply_patches(archive, source, {'revision': 'abc'}, patches)
+                reconcile(archive, source, pin, patches)
             self.assertEqual(destination.read_text(), 'timed and cleaned\n')
             self.assertEqual(destination.stat().st_mtime_ns, before)
+
+
+class ReconcileTests(unittest.TestCase):
+    def test_stale_unpatched_instrumentation_is_removed_without_rebuilding_unchanged_files(self):
+        from prepare import reconcile
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);archive=root/'source.tar';source=root/'source'
+            contents={'meson.build':b'build\n','Quake/main_sdl.c':b'main\n',
+                      'Quake/host.c':b'original\n','Quake/common.c':b'clean\n'}
+            with tarfile.open(archive,'w') as tar:
+                for name,data in contents.items():
+                    entry=tarfile.TarInfo('vkQuake-abc/'+name);entry.size=len(data)
+                    tar.addfile(entry,io.BytesIO(data))
+            pin={'revision':'abc','sha256':hashlib.sha256(archive.read_bytes()).hexdigest()}
+            patch=root/'benchmark.patch'
+            patch.write_text('--- a/Quake/host.c\n+++ b/Quake/host.c\n@@ -1 +1 @@\n-original\n+measured\n')
+            reconcile(archive,source,pin,[patch])
+            kept=(source/'Quake/host.c').stat().st_mtime_ns
+            (source/'Quake/common.c').write_text('calls removed Host_FilePart\n')
+            (source/'obsolete.c').write_text('untracked experiment')
+            reconcile(archive,source,pin,[patch])
+            self.assertEqual((source/'Quake/common.c').read_bytes(),b'clean\n')
+            self.assertFalse((source/'obsolete.c').exists())
+            self.assertEqual((source/'Quake/host.c').stat().st_mtime_ns,kept)
+            patch.write_text(patch.read_text().replace('-original','-missing'))
+            with self.assertRaises(subprocess.CalledProcessError):reconcile(archive,source,pin,[patch])
+            self.assertEqual((source/'Quake/host.c').read_bytes(),b'measured\n')
 
 
 if __name__ == '__main__':

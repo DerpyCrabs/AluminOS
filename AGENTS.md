@@ -56,18 +56,22 @@
 
 - Desktop: edit, sync and Git only. Run all builds, executable tests and VMs on
   Mind or Spark; do not launch local test binaries.
-- Current-engine CPU integration uses the pinned Spark TCG QEMU installation:
-  `ALUMINOS_CURRENT_ENGINE=/absolute/manifest.json@sha256 scripts/remote.sh run
-  --runner spark-2 --target x86_64 --case browser-google --timeout 45`.
-  This selects the real Google page with an explicit 8 GiB launch contract.
-  The legacy `browser` profile has only 512 MiB; do not use it as the full
-  current-engine startup gate. These are CPU integration
-  profiles, not deployment to A2000; never claim that they updated Mind's screen.
-- Current `browser-nvidia` builds require both `ALUMINOS_MESA_BUILD=1` and
-  `ALUMINOS_SKIA_BUILD=1`; the desktop waits for the native Skia renderer.
-- A2000 uses Mind's separate VFIO launch contract with `--case browser-nvidia`
-  and an authenticated `ALUMINOS_VFIO_ESP`. Do not substitute its native QEMU
-  binary into a Spark TCG profile or bypass executable/ROM pins.
+- Build the complete Mind system with `scripts/remote.sh build --machine mind`
+  and authenticated `ALUMINOS_CURRENT_ENGINE`, `ALUMINOS_MESA_BUILD=1`,
+  `ALUMINOS_SKIA_BUILD=1` and the ordinary shell inputs. The package contains
+  Ladybird and vkQuake with one libc/SDL runtime. Spark-2 is a build runner,
+  not a different application image.
+- Run Mind's authenticated `ALUMINOS_VFIO_ESP` with `--case browser-nvidia` or
+  `--case vkquake`: these select runtime workloads from the same ELF. Initial
+  application and browser URL are trusted boot requests, not Cargo features.
+  A2000 keeps its pinned VFIO/QEMU/ROM contract; do not bypass those pins.
+- Case-specific image builds and the suite of guest images are removed from
+  the runner. Other guest-machine compositions and remaining diagnostic
+  commands still require migration; do not restore old routes to run a check.
+- The deployment owns one persistent root selected by `system-root.json`.
+  Runs operate on transaction copies; only successful host validation publishes
+  new state. Keep profiles, saves and installed assets across applications.
+  Retained generations and failed candidates are evidence, not image variants.
 - Check the engine revision in guest startup evidence, not the newest build
   directory. A component test, packaged archive or successful link does not
   establish that the displayed browser uses that engine.

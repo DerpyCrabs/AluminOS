@@ -6,7 +6,7 @@
 #include <sys/stat.h>
 
 extern int aluminos_vkquake_main(int, char **);
-uint32_t aluminos_native_entry_v1(void)
+uint32_t aluminos_vkquake_entry_v1(void)
 {
     /* Launch policy lives on the mounted volume, separate from the executable
      * and copyrighted assets. The runner writes bounded NUL-separated argv. */

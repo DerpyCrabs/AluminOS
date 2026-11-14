@@ -99,11 +99,11 @@ fn stack_admitted()->bool{
 }
 unsafe fn register_tcb(tcb:*mut c_void,task:native::TaskId)->native::Result<()>{
     // SAFETY: adapter supplies authentic retained task/TCB before runnable publication.
-    unsafe{crate::browser_guest::RUNTIME.get().register_tcb(tcb,task)}
+    unsafe{crate::application_runtime::RUNTIME.get().register_tcb(tcb,task)}
 }
 unsafe fn unregister_tcb(tcb:*mut c_void)->native::Result<()>{
     // SAFETY: home adapter has joined the actual departed native task off-stack.
-    unsafe{crate::browser_guest::RUNTIME.get().unregister_tcb(tcb)}
+    unsafe{crate::application_runtime::RUNTIME.get().unregister_tcb(tcb)}
 }
 fn terminate(_status:i32)->!{fatal()}
 struct RetainedStack(&'static arch::memory::owned::OwnedMapping);
@@ -144,7 +144,7 @@ fn setup()->(&'static Runtime,&'static [unsafe extern "C" fn()],&'static [unsafe
         allocator:Allocator{allocate:aluminos_personality_path_allocate,free:aluminos_personality_path_free},
         stat:StatPolicy{volumes: &[aluminos_libc_native_runtime::activation::StorageDevice { storage: 0, device: 1 }],principal:Principal{uid:0,gid:0},block_size:4096,read_mode:0o400,write_mode:0o200,execute_mode:0o100,diagnostic_device:2},
     },streams)})));
-    require(crate::browser_guest::RUNTIME.install(runtime));
+    require(crate::application_runtime::RUNTIME.install(runtime));
     // SAFETY: current initial task has authentic retained stack/TLS. Children
     // install matching registrations before publication and remove only on join.
     let children=unsafe{
@@ -155,7 +155,7 @@ fn setup()->(&'static Runtime,&'static [unsafe extern "C" fn()],&'static [unsafe
         require(children.register_initial(i.id,i.stack,i.tls));children
     };
     CHILDREN.store(children,Ordering::Release);
-    require(crate::browser_guest::THREADS.install(children));
+    require(crate::application_runtime::THREADS.install(children));
     (runtime,preinit,init)
 }
 fn owner()->Exit{

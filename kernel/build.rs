@@ -140,6 +140,10 @@ fn main() {
         }
         assert!(names[..archive_count].iter().all(|name| name.ends_with(".a")));
         assert_eq!(names[archive_count], "allocator-bridge.o");
+        if env::var_os("CARGO_FEATURE_TEST_VKQUAKE").is_some() {
+            assert!(names.contains(&"libAluminOSVkQuake.a"),"system package must contain vkQuake");
+            println!("cargo:rustc-link-arg=--undefined=aluminos_vkquake_entry_v1");
+        }
         if browser {
             for symbol in ["aluminos_browser_entry_v1_start", "aluminos_browser_entry_v1_navigate",
                 "aluminos_browser_entry_v1_resize", "aluminos_browser_entry_v1_pump",
@@ -162,7 +166,7 @@ fn main() {
             fs::copy(&resource, &retained)
                 .expect("retain browser resources in owned kernel image");
             println!("cargo:rerun-if-changed={}", resource.display());
-        } else {
+        } else if env::var_os("CARGO_FEATURE_TEST_VKQUAKE").is_none() {
             println!("cargo:rustc-link-arg=--undefined=aluminos_native_entry_v1");
         }
         for symbol in ["aluminos_libc_tcb_layout_v1", "aluminos_libc_construct_tcb_v1", "aluminos_libc_publish_initial_tls_v1", "_ZN5mlibc9init_libcEv"] {

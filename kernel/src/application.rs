@@ -1,0 +1,66 @@
+//! Bounded runtime session request, independent of the kernel build.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Application { Browser, VkQuake }
+impl Application {
+    pub fn parse(bytes:&[u8])->Option<Self> {
+        match bytes {b"browser\n"=>Some(Self::Browser),b"vkquake\n"=>Some(Self::VkQuake),_=>None}
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn session_request_is_exact_and_never_falls_back() {
+        assert_eq!(Application::parse(b"browser\n"),Some(Application::Browser));
+        assert_eq!(Application::parse(b"vkquake\n"),Some(Application::VkQuake));
+        for bad in [b"".as_slice(),b"vkquake",b"browser\nvkquake\n",b"vkquake\0\n",b"other\n"] {
+            assert_eq!(Application::parse(bad),None);
+        }
+    }
+}
+
+/// Owned early-boot URL, captured before the heap and module teardown.
+pub struct BrowserUrl { bytes:[u8;2048], len:usize }
+impl BrowserUrl {
+    pub fn parse(bytes:&[u8])->Option<Self> {
+        if bytes.is_empty() || bytes.len()>2048 {return None;}
+        let text=core::str::from_utf8(bytes).ok()?;
+        if text.chars().any(|c|c.is_control() || c.is_whitespace()) || text.contains('\\') {return None;}
+        let rest=text.strip_prefix("https://").or_else(||text.strip_prefix("http://"))?;
+        let authority=rest.split(['/', '?', '#']).next()?;
+        if authority.is_empty() || authority.contains('@') {return None;}
+        // Keep launch authority unambiguous. IPv6 literals use brackets;
+        // an optional explicit port must fit the transport's u16 port type.
+        let (host,port)=if authority.starts_with('[') {
+            let end=authority.find(']')?;
+            let host=&authority[1..end];
+            if !host.contains(':') || !host.bytes().all(|b|b.is_ascii_hexdigit() || b==b':' || b==b'.') {return None;}
+            let tail=&authority[end+1..];
+            (host,if tail.is_empty(){None}else{Some(tail.strip_prefix(':')?)})
+        }else{
+            let mut parts=authority.split(':');
+            let host=parts.next()?;let port=parts.next();
+            if parts.next().is_some() || !host.chars().all(|c|c.is_alphanumeric() || c=='.' || c=='-') {return None;}
+            (host,port)
+        };
+        if host.is_empty(){return None;}
+        if let Some(port)=port {if port.is_empty() || !port.bytes().all(|b|b.is_ascii_digit()) || port.parse::<u16>().is_err(){return None;}}
+        let mut owned=[0;2048];owned[..bytes.len()].copy_from_slice(bytes);
+        Some(Self{bytes:owned,len:bytes.len()})
+    }
+    pub fn as_str(&self)->&str {core::str::from_utf8(&self.bytes[..self.len]).expect("validated URL")}
+}
+#[cfg(test)]
+mod browser_url_tests {
+    use super::*;
+    #[test]
+    fn runtime_url_is_bounded_owned_http_input() {
+        for good in ["https://www.google.com/","https://aluminos.test/browser","http://127.0.0.1:8080/path?q=1#x"] {
+            let bytes=good.as_bytes().to_vec();let value=BrowserUrl::parse(&bytes).unwrap();drop(bytes);assert_eq!(value.as_str(),good);
+        }
+        for bad in [b"".as_slice(),b"https://",b"https:///path",b"https://a/\n",b"https://a/\0",b"https://a/\r",b"https://a/ b",b"https://a/\xff",b"file:///a",b"https://a:bad/",b"https://a:65536/",b"https://a/\nhttps://b/"] {
+            assert!(BrowserUrl::parse(bad).is_none());
+        }
+        assert!(BrowserUrl::parse(&[b'a';2049]).is_none());
+    }
+}

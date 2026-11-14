@@ -10,7 +10,7 @@ import sys
 import time
 import tempfile
 
-from prepare import prepare, apply_patches
+from prepare import reconcile
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -45,27 +45,8 @@ def main():
     if sha(archive) != pin['sha256']:
         raise ValueError('vkQuake archive checksum mismatch')
     source = work/pin['revision']
-    if not source.exists():
-        prepare(archive, source, pin)
-    # Restore adapted files from the authenticated archive before applying the
-    # current platform patch. Preserve mtimes of unchanged files for Ninja.
-    import tarfile
-    patch = here/'native-build.patch'
-    adapted_files = ('meson.build', 'Quake/arch_def.h', 'Quake/sys_sdl_unix.c')
-    with tempfile.TemporaryDirectory(prefix='.patch-', dir=work) as stage:
-        with tarfile.open(archive) as tar:
-            for name in adapted_files:
-                destination = Path(stage)/name
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(tar.extractfile('vkQuake-'+pin['revision']+'/'+name).read())
-        subprocess.run(['patch', '--batch', '--silent', '-p1', '--input='+str(patch)],
-                       cwd=stage, check=True)
-        for name in adapted_files:
-            data = (Path(stage)/name).read_bytes()
-            destination = source/name
-            if destination.read_bytes() != data:
-                destination.write_bytes(data)
-    patches=apply_patches(archive,source,pin)
+    patch=here/'native-build.patch'
+    patches=reconcile(archive,source,pin,[patch,here/'benchmark.patch',here/'lifecycle.patch'])
     benchmark_sha=patches['benchmark_patch_sha256']
     lifecycle_sha=patches['lifecycle_patch_sha256']
     sdk = ROOT/'target/ladybird-upgrade/current-sdk'

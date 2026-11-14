@@ -2,6 +2,18 @@
 use super::*;
 use aluminos_acpi::host::{Host,HostError};
 use crate::nvidia_gsp_init as wire;
+// Use the console owned by the active runtime; the retained driver is shared
+// by browser, native applications and the standalone device qualification.
+fn render_output(bytes:&[u8]) {
+    #[cfg(feature="test-cxx")] crate::application_runtime::output(bytes);
+    #[cfg(not(feature="test-cxx"))] let _=bytes;
+}
+#[cfg(feature="test-cxx")]
+fn render_diagnostic(args:core::fmt::Arguments<'_>) {
+    crate::application_runtime::diagnostic(args);
+}
+
+
 #[path="nvidia_scanout_pool.rs"]
 mod scanout_pool;
 #[path="nvidia_bar1.rs"]
@@ -61,7 +73,7 @@ impl RetainedDisplay {
                 if let Some(saved)=self.saved.take() {self.host.restore_interrupts(saved);}
                 #[cfg(feature="test-browser-nvidia")]
                 if elapsed>=2_000_000 {
-                    crate::browser_guest::native_failure(format_args!("gpu-native-critical ns={elapsed} at={}:{}",self.caller.file(),self.caller.line()));
+                    render_diagnostic(format_args!("gpu-native-critical ns={elapsed} at={}:{}",self.caller.file(),self.caller.line()));
                 }
             }
         }
@@ -103,7 +115,7 @@ impl RetainedDisplay {
         let compression=self.render_control(subdevice,wire::MEMSYS_STATIC_CONFIG_COMMAND,&[0;wire::MEMSYS_STATIC_CONFIG_BYTES])?;
         render_info.compression=wire::render_compression(&compression).map_err(Error::GspInit)?;
         let c=render_info.compression;
-        crate::cxx_guest::output(alloc::format!("AluminOS: GPU memory-system mode={} flags={:#x} compression-page={} shift={} ltc={} lts={} l2={} ram={} compression-policy=queried\n",
+        render_output(alloc::format!("AluminOS: GPU memory-system mode={} flags={:#x} compression-page={} shift={} ltc={} lts={} l2={} ram={} compression-policy=queried\n",
             c.mode,c.flags,c.page_size,c.page_shift,c.ltc_count,c.lts_per_ltc,c.l2_cache_bytes,c.ram_type).as_bytes());
         self.prepare_cpu_vram()?;
         render_info.native_heap=self.render_bootstrap.as_ref().unwrap().heap.capacity().0;
@@ -213,7 +225,7 @@ impl RetainedDisplay {
         let reply=self.render_control(self.control.subdevice,0x20801303,&wire::render_memory_request())?;
         let result=wire::render_memory(&reply).map_err(Error::GspInit);
         #[cfg(feature="test-mesa")]
-        if result.is_err() {crate::cxx_guest::output(alloc::format!("AluminOS: MESA invalid FB info: {:02x?}\n",&reply[..reply.len().min(36)]).as_bytes());}
+        if result.is_err() {render_output(alloc::format!("AluminOS: MESA invalid FB info: {:02x?}\n",&reply[..reply.len().min(36)]).as_bytes());}
         result
     }
     pub fn render_allocate_view(&mut self,bytes:u64,alignment:u64,kind:u8,fixed:Option<u64>)->Result<(u64,u64),Error> {
@@ -641,10 +653,10 @@ impl RetainedDisplay {
             Ok(Some(packet))=>{
                 let mut words=[0u32;24];
                 for (word,bytes) in words.iter_mut().zip(packet.chunks_exact(4)) {*word=u32::from_le_bytes(bytes.try_into().unwrap());}
-                crate::browser_guest::native_failure(format_args!("gpu-fault firmware={words:x?}"));
+                render_diagnostic(format_args!("gpu-fault firmware={words:x?}"));
             },
-            Ok(None)=>crate::browser_guest::native_failure(format_args!("gpu-fault firmware=empty")),
-            Err(error)=>crate::browser_guest::native_failure(format_args!("gpu-fault firmware-error={error:?}")),
+            Ok(None)=>render_diagnostic(format_args!("gpu-fault firmware=empty")),
+            Err(error)=>render_diagnostic(format_args!("gpu-fault firmware-error={error:?}")),
         }
         Ok(())
     }
@@ -856,7 +868,7 @@ impl RetainedDisplay {
         // its existence; do not advertise physical capacity as allocatable heap.
         if before.0!=after.0 || before.1.checked_sub(after.1)!=Some(65536) {
             #[cfg(feature="test-mesa")]
-            crate::cxx_guest::output(alloc::format!("AluminOS: MESA VRAM accounting before={before:?} after={after:?}\n").as_bytes());
+            render_output(alloc::format!("AluminOS: MESA VRAM accounting before={before:?} after={after:?}\n").as_bytes());
             return Err(HostError::Invalid.into());
         }
         Ok(())
@@ -901,7 +913,7 @@ impl RetainedDisplay {
         }
         unsafe {self.render_free_memory(commands)?;}
         if self.render_vram_capacity()?!=before {return Err(HostError::Invalid.into());}
-        crate::cxx_guest::output(b"AluminOS: MESA raw-compressed allocation kind=8 page=65536 tag=1 logical-copy=verified physical-reuse=verified scrub=verified compression-ratio=unmeasured\n");
+        render_output(b"AluminOS: MESA raw-compressed allocation kind=8 page=65536 tag=1 logical-copy=verified physical-reuse=verified scrub=verified compression-ratio=unmeasured\n");
         Ok(())
     }
     #[cfg(feature="test-nvidia-retained")]

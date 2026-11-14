@@ -284,7 +284,7 @@ impl State {
             output_damage: Vec::new(),
             display: i.display,
             preedit:None, font:Some(aluminos_font::Font::embedded().map_err(|_|())?),
-            chrome:crate::browser_chrome::Chrome::new(crate::browser_guest::INITIAL_URL),chrome_dirty:false,handoff:None,
+            chrome:crate::browser_chrome::Chrome::new(crate::browser_guest::initial_url()),chrome_dirty:false,handoff:None,
         };
         state.window_registry.adopt(&state.desktop,aluminos_desktop::shell::WindowRole::Browser,state.window,
             aluminos_desktop::shell::ViewId(state.view_id),aluminos_scene::Color::rgba(244,246,251,255)).map_err(|_|())?;
