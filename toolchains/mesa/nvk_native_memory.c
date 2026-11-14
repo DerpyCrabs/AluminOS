@@ -25,8 +25,8 @@ struct native_pending {
    size_t count;
 };
 struct native_device {
-   struct aluminos_nvk_event_handle event;
    struct nvkmd_dev base;
+   struct aluminos_nvk_event_handle event;
    bool owns_physical;
    void *owner;
    struct aluminos_nvk_memory_ops callbacks;
@@ -57,6 +57,12 @@ struct native_va {
    struct native_binding *bindings;
    size_t count;
 };
+/* nvkmd exposes pointers to base; every native downcast depends on offset 0. */
+_Static_assert(offsetof(struct native_physical,base)==0,"physical base must be first");
+_Static_assert(offsetof(struct native_device,base)==0,"device base must be first");
+_Static_assert(offsetof(struct native_context,base)==0,"context base must be first");
+_Static_assert(offsetof(struct native_memory,base)==0,"memory base must be first");
+_Static_assert(offsetof(struct native_va,base)==0,"address base must be first");
 static const struct nvkmd_va_ops address_ops;
 static struct native_device *device(struct nvkmd_dev *d) { return (struct native_device *)d; }
 VkResult aluminos_nvk_video_class(struct nvkmd_dev *dev, uint32_t *out)
