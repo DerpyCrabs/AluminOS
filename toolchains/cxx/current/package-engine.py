@@ -83,10 +83,13 @@ def main():
         with (output/(label+'.log')).open('w') as log:
             subprocess.run(list(map(str,command)), cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
     base, corrected_bridge, proof = allocator_inputs(entry, output, run)
+    # Use the same include spelling as the cached archive's compilation:
+    # assert/__FILE__ strings are part of the object, not only debug metadata.
+    frg_include = entry/'build/current-allocator/frg/include'
     libc = output/'libc.a'; shutil.copyfile(base, libc)
     options = flags(recipe(entry, 'sysdeps_aluminos_glue.cpp.o'))
     obj = output/'sysdeps_aluminos_glue.cpp.o'
-    run('glue', [llvm/'clang++','-I'+str(ROOT/'personality/libc/include'),'-I'+str(proof.parent/'include'),*options,
+    run('glue', [llvm/'clang++','-I'+str(ROOT/'personality/libc/include'),'-I'+str(frg_include),*options,
         '-c',ROOT/'personality/libc/sysdeps/aluminos/glue.cpp','-o',obj],entry/'build/x86_64-libc')
     # Stable allocator owners survive TCB reclamation and are reused by later
     # threads. Keep the frozen SDK immutable and replace only these two members.
@@ -113,11 +116,11 @@ def main():
                          ('sysdeps_aluminos_sysdeps.cpp.o', derived_sysdeps)]:
         compile_options = flags(recipe(entry, name))
         compiled = output/name
-        run('native-'+name, [llvm/'clang++', '-I'+str(HERE/'services'), '-I'+str(proof.parent/'include'),
+        run('native-'+name, [llvm/'clang++', '-I'+str(HERE/'services'), '-I'+str(frg_include),
             '-I'+str(ROOT/'personality/libc/include'), *compile_options, '-c', source, '-o', compiled], entry/'build/x86_64-libc')
         replacement_objects.append(compiled)
     run('archive', [llvm/'llvm-ar','rDs',libc,*replacement_objects])
-    libc, bulk_proof = derive_bulk_read(libc, entry, output/'bulk-read', proof.parent/'include')
+    libc, bulk_proof = derive_bulk_read(libc, entry, output/'bulk-read', frg_include)
     (output/'allocator-pools-inputs.json').write_text(json.dumps({
         str(path): sha(path) for path in (Path(__file__), HERE/'allocator-pools.inc',
             HERE/'services/AllocatorPools.h', derived_allocator, derived_sysdeps,
