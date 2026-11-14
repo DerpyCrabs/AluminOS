@@ -163,7 +163,7 @@ impl<'c,'h> Mount<'c,'h>{
     }
     fn finish(&self,result:Result<crate::ext4_channel::File<'c,'h>,aluminos_ext4::Error>,options:native::OpenOptions,now:Timestamp)->native::Result<File<'c,'h>>{
         let inner=result.map_err(error)?;
-        let stat=inner.metadata().map_err(error)?;
+        let stat=inner.opened_metadata();
         // The serialized owner already authorized this open: against inode
         // DAC for an existing file, or parent creation authority for a new one.
         let grants=opened_grants(self.grants(stat),options.access);
@@ -284,7 +284,7 @@ impl<'c, 'h> File<'c, 'h> {
     }
     fn directory_authority(&self, write: bool) -> native::Result<()> {
         if !self.permissions.execute || write && !self.permissions.write { return Err(Error::Denied) }
-        if self.metadata()?.kind != FileKind::Directory { return Err(Error::NotDirectory) }
+        if self.kind != FileKind::Directory { return Err(Error::NotDirectory) }
         Ok(())
     }
     /// Exclusive creation; mount authority supplies identity and effective grants.
@@ -324,7 +324,7 @@ impl<'c, 'h> File<'c, 'h> {
     pub fn metadata(&self) -> native::Result<Metadata> { metadata(self.inner.metadata().map_err(error)?, self.storage, self.permissions) }
     pub fn snapshot_directory(&self) -> native::Result<Directory<'h>> {
         if !self.access.readable() { return Err(Error::Denied) }
-        if self.metadata()?.kind != FileKind::Directory { return Err(Error::NotDirectory) }
+        if self.kind != FileKind::Directory { return Err(Error::NotDirectory) }
         let snapshot = self.inner.snapshot_directory().map_err(error)?;
         for index in 0..snapshot.len() {
             directory_kind(snapshot.entry(index).ok_or(Error::Io)?.file_type)?;

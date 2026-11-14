@@ -1,7 +1,7 @@
 use aluminos_block::{cache::Cache,BlockDevice,Completion,Error,Geometry};
 use std::{cell::RefCell,rc::Rc,collections::VecDeque};
 #[derive(Default)]
-struct State {stable:Vec<u8>,volatile:Vec<u8>,writes:usize,reads:usize,flushes:usize,fail:Option<Error>,wrong:bool,readonly:bool,noflush:bool,depth:usize,reverse:bool,fail_submit:usize,max_transfer:u32}
+struct State {polls:usize,delay:usize,stable:Vec<u8>,volatile:Vec<u8>,writes:usize,reads:usize,flushes:usize,fail:Option<Error>,wrong:bool,readonly:bool,noflush:bool,depth:usize,reverse:bool,fail_submit:usize,max_transfer:u32}
 struct Device {state:Rc<RefCell<State>>,pending:VecDeque<Completion>}
 impl BlockDevice for Device {
     fn geometry(&self)->Geometry{Geometry{sectors:(self.state.borrow().volatile.len()/512) as u64,read_only:self.state.borrow().readonly}}
@@ -28,7 +28,8 @@ impl BlockDevice for Device {
         self.pending.push_back(Completion::Flush);Ok(())
     }
     fn poll(&mut self)->Result<Option<Completion>,Error>{
-        let state=self.state.borrow();
+        let mut state=self.state.borrow_mut();state.polls+=1;
+        if state.delay>0{state.delay-=1;return Ok(None)}
         if let Some(e)=state.fail{return Err(e)}
         if state.wrong&&!self.pending.is_empty(){return Ok(Some(Completion::Flush))}
         Ok(if state.reverse{self.pending.pop_back()}else{self.pending.pop_front()})
@@ -206,4 +207,39 @@ fn oversized_clean_admission_preserves_completion_and_overlap_invalidation(){
     assert_eq!(c.clean_bytes(),0); // overlapping cached metadata invalidated
     assert_eq!(read(&mut c,1,1),vec![7;512]);
     assert!(c.stats().peak_clean_bytes<=4096);
+}
+
+#[test]
+fn newly_submitted_read_observes_ready_completion_without_extra_turn() {
+    let (mut cache,state)=setup();
+    cache.try_read(0,1).unwrap();
+    assert!(matches!(cache.poll().unwrap(),Some(Completion::Read{sector:0,data}) if data==vec![0;512]));
+    assert_eq!(state.borrow().reads,1);assert_eq!(state.borrow().polls,1);
+}
+#[test]
+fn pending_read_is_observed_only_once_per_poll() {
+    let (mut cache,state)=setup();state.borrow_mut().delay=2;
+    cache.try_read(0,1).unwrap();
+    for expected in 1..=2 {assert_eq!(cache.poll().unwrap(),None);assert_eq!(state.borrow().polls,expected);}
+    assert!(matches!(cache.poll().unwrap(),Some(Completion::Read{..})));
+    assert_eq!(state.borrow().reads,1);assert_eq!(state.borrow().polls,3);
+}
+
+#[test]
+fn clean_range_capacity_is_independent_of_dirty_queue_depth() {
+    let state=Rc::new(RefCell::new(State{stable:vec![0;512*2048],volatile:vec![0;512*2048],max_transfer:128,..State::default()}));
+    let device=Device{state:state.clone(),pending:VecDeque::new()};
+    let mut cache=Cache::with_limits(device,65536,1024*1024).ok().unwrap();
+    for sector in (0..1024).step_by(8) {read(&mut cache,sector,8);}
+    assert_eq!(state.borrow().reads,128);
+    // Sixteen separately fetched pages satisfy one larger read, including the
+    // oldest page after more than 64 distinct cached ranges.
+    assert_eq!(read(&mut cache,0,128),vec![0;65536]);
+    assert_eq!(state.borrow().reads,128);
+    write(&mut cache,7,2,9);
+    let data=read(&mut cache,0,128);
+    assert_eq!(&data[7*512..9*512],&vec![9;1024]);
+    assert_eq!(state.borrow().reads,129);
+    assert_eq!(read(&mut cache,0,128),data);assert_eq!(state.borrow().reads,129);
+    assert!(cache.clean_bytes()<=1024*1024);
 }

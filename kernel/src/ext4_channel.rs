@@ -26,8 +26,10 @@ struct Retirement { slots: [Option<Lease>; 64], error: Option<Error> }
 /// Owns one open description. Drop queues close without allocation or waiting.
 /// The scheduler reference names the fixed home, not the task that opened it.
 /// A channel and its running owner must outlive every file.
-pub struct File<'c, 'h> { channel: &'c Channel<'h>, thread: &'c dyn Thread, slot: usize, id: FileId }
+pub struct File<'c, 'h> { channel: &'c Channel<'h>, thread: &'c dyn Thread, slot: usize, id: FileId, opened_metadata: Metadata }
 impl<'c, 'h> File<'c, 'h> {
+    /// Snapshot from the authorized open, never a replacement for fresh stat.
+    pub(crate) fn opened_metadata(&self)->Metadata { self.opened_metadata }
     pub fn scheduler_id(&self)->ThreadId { self.thread.scheduler_id() }
     pub(super) fn with_locks<T>(&self,operation:impl FnOnce(&mut aluminos_filesystem::locks::Table<128>)->aluminos_native_services::Result<T>)->aluminos_native_services::Result<T>{
         let _mask=Mask::new(self.channel.host);
@@ -47,7 +49,7 @@ impl<'c, 'h> File<'c, 'h> {
         self.channel.own_open(self.thread,||{
             let request={let _mask=Mask::new(self.channel.host);Request::OpenOrCreateChecked{directory:self.id,name:entry_name(name)?,create,access,follow}};
             let result=self.channel.call(self.thread,request);let _mask=Mask::new(self.channel.host);
-            match result?{SessionEvent::Opened(id)=>Ok(id),_=>Err(Error::Corrupt)}
+            match result?{SessionEvent::Opened(id,stat)=>Ok((id,stat)),_=>Err(Error::Corrupt)}
         })
     }
     fn create_open_authorized(&self,name:&str,options:aluminos_ext4::CreateOptions,access:Option<aluminos_ext4::OpenAccess>)->Result<Self,Error>{
@@ -56,7 +58,7 @@ impl<'c, 'h> File<'c, 'h> {
                 match access{Some(access)=>Request::CreateOpenChecked{directory:self.id,name,options,access},None=>Request::CreateOpen{directory:self.id,name,options}}};
             let result=self.channel.call(self.thread,request);
             let _mask=Mask::new(self.channel.host);
-            match result?{SessionEvent::Opened(id)=>Ok(id),_=>Err(Error::Corrupt)}
+            match result?{SessionEvent::Opened(id,stat)=>Ok((id,stat)),_=>Err(Error::Corrupt)}
         })
     }
     pub fn create_checked(&self,name:&str,options:aluminos_ext4::CreateOptions,access:aluminos_ext4::OpenAccess)->Result<u32,Error>{
@@ -128,8 +130,8 @@ impl<'c, 'h> File<'c, 'h> {
     pub fn open_relative_checked(&self,path:&str,kind:aluminos_ext4::OpenKind,follow:bool,access:aluminos_ext4::OpenAccess)->Result<File<'c,'h>,Error>{
         self.channel.own_open(self.thread,||self.channel.open_relative_authorized(self.thread,self.id,path,kind,follow,Some(access)))
     }
-    pub fn open_relative_kind(&self, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<File<'c, 'h>, Error> { self.channel.own_open(self.thread, || self.channel.open_relative_kind(self.thread, self.id, path, kind, follow)) }
-    pub fn open_relative_options(&self, path: &str, directory: bool, follow: bool) -> Result<File<'c, 'h>, Error> { self.channel.own_open(self.thread, || self.channel.open_relative_options(self.thread, self.id, path, directory, follow)) }
+    pub fn open_relative_kind(&self, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<File<'c, 'h>, Error> { self.channel.own_open(self.thread, || self.channel.open_relative_authorized(self.thread,self.id,path,kind,follow,None)) }
+    pub fn open_relative_options(&self, path: &str, directory: bool, follow: bool) -> Result<File<'c, 'h>, Error> { self.channel.own_open(self.thread, || self.channel.open_relative_authorized(self.thread,self.id,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},follow,None)) }
     pub fn open_relative(&self, path: &str, directory: bool) -> Result<File<'c, 'h>, Error> { self.channel.open_owned_relative(self.thread, self.id, path, directory) }
     pub fn snapshot_directory(&self) -> Result<DirectorySnapshot<'h>, Error> {
         let mut snapshot = DirectorySnapshot { host: self.channel.host, pages: Some(Vec::new()), length: 0 };
@@ -332,18 +334,18 @@ impl<'a> Channel<'a> {
         (retirement.slots.iter().flatten().count(), retirement.error)
     }
     pub fn open_owned_kind<'c>(&'c self, thread: &'c dyn Thread, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<File<'c, 'a>, Error> {
-        self.own_open(thread, || self.open_kind(thread, path, kind, follow))
+        self.own_open(thread, || self.open_authorized(thread,path,kind,follow,None))
     }
     pub fn open_owned_options<'c>(&'c self, thread: &'c dyn Thread, path: &str, directory: bool, follow: bool) -> Result<File<'c, 'a>, Error> {
-        self.own_open(thread, || self.open_options(thread, path, directory, follow))
+        self.own_open(thread, || self.open_authorized(thread,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},follow,None))
     }
     pub fn open_owned<'c>(&'c self, thread: &'c dyn Thread, path: &str, directory: bool) -> Result<File<'c, 'a>, Error> {
-        self.own_open(thread, || self.open(thread, path, directory))
+        self.own_open(thread, || self.open_authorized(thread,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},true,None))
     }
     pub fn open_owned_relative<'c>(&'c self, thread: &'c dyn Thread, parent: FileId, path: &str, directory: bool) -> Result<File<'c, 'a>, Error> {
-        self.own_open(thread, || self.open_relative(thread, parent, path, directory))
+        self.own_open(thread, || self.open_relative_authorized(thread,parent,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},true,None))
     }
-    fn own_open<'c>(&'c self, thread: &'c dyn Thread, open: impl FnOnce() -> Result<FileId, Error>) -> Result<File<'c, 'a>, Error> {
+    fn own_open<'c>(&'c self, thread: &'c dyn Thread, open: impl FnOnce() -> Result<(FileId,Metadata), Error>) -> Result<File<'c, 'a>, Error> {
         if !self.admits(thread) { return Err(Error::State) }
         let slot = {
             let _mask = Mask::new(self.host); let mut retirement = self.retirement.lock();
@@ -356,7 +358,7 @@ impl<'a> Channel<'a> {
         let _mask = Mask::new(self.host);
         let mut retirement = self.retirement.lock();
         match result {
-            Ok(id) => { retirement.slots[slot] = Some(Lease::Live(id)); Ok(File { channel: self, thread, slot, id }) },
+            Ok((id,opened_metadata)) => { retirement.slots[slot] = Some(Lease::Live(id)); Ok(File { channel: self, thread, slot, id, opened_metadata }) },
             Err(error) => { retirement.slots[slot] = None; Err(error) },
         }
     }
@@ -373,9 +375,9 @@ impl<'a> Channel<'a> {
         self.own_open(thread,||self.open_authorized(thread,path,kind,follow,Some(access)))
     }
     pub fn open_kind(&self, thread: &dyn Thread, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<FileId, Error> {
-        self.open_authorized(thread,path,kind,follow,None)
+        self.open_authorized(thread,path,kind,follow,None).map(|(id,_)|id)
     }
-    fn open_authorized(&self, thread: &dyn Thread, path: &str, kind: aluminos_ext4::OpenKind, follow: bool, access:Option<aluminos_ext4::OpenAccess>) -> Result<FileId, Error> {
+    fn open_authorized(&self, thread: &dyn Thread, path: &str, kind: aluminos_ext4::OpenKind, follow: bool, access:Option<aluminos_ext4::OpenAccess>) -> Result<(FileId,Metadata), Error> {
         if path.len() > 4096 { return Err(Error::Unsupported) }
         let path = { let _mask = Mask::new(self.host); let mut owned = String::new();
             owned.try_reserve_exact(path.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
@@ -383,14 +385,14 @@ impl<'a> Channel<'a> {
         let request=match access{Some(access)=>Request::OpenChecked{path,kind,follow,access},None=>Request::Open{path,kind,follow}};
         let result = self.call(thread, request);
         let _mask = Mask::new(self.host);
-        match result? { SessionEvent::Opened(file) => Ok(file), _ => Err(Error::Corrupt) }
+        match result? { SessionEvent::Opened(file,stat) => Ok((file,stat)), _ => Err(Error::Corrupt) }
     }
     pub fn open_relative(&self, thread: &dyn Thread, parent: FileId, path: &str, directory: bool) -> Result<FileId, Error> { self.open_relative_options(thread, parent, path, directory, true) }
     pub fn open_relative_options(&self, thread: &dyn Thread, parent: FileId, path: &str, directory: bool, follow: bool) -> Result<FileId, Error> { self.open_relative_kind(thread,parent,path,if directory{aluminos_ext4::OpenKind::Directory}else{aluminos_ext4::OpenKind::Regular},follow) }
     pub fn open_relative_kind(&self, thread: &dyn Thread, parent: FileId, path: &str, kind: aluminos_ext4::OpenKind, follow: bool) -> Result<FileId, Error> {
-        self.open_relative_authorized(thread,parent,path,kind,follow,None)
+        self.open_relative_authorized(thread,parent,path,kind,follow,None).map(|(id,_)|id)
     }
-    fn open_relative_authorized(&self, thread: &dyn Thread, parent: FileId, path: &str, kind: aluminos_ext4::OpenKind, follow: bool,access:Option<aluminos_ext4::OpenAccess>) -> Result<FileId, Error> {
+    fn open_relative_authorized(&self, thread: &dyn Thread, parent: FileId, path: &str, kind: aluminos_ext4::OpenKind, follow: bool,access:Option<aluminos_ext4::OpenAccess>) -> Result<(FileId,Metadata), Error> {
         if path.len() > 4096 { return Err(Error::Unsupported) }
         let path = { let _mask = Mask::new(self.host); let mut owned = String::new();
             owned.try_reserve_exact(path.len()).map_err(|_| Error::Io(aluminos_block::Error::Resources))?;
@@ -398,12 +400,12 @@ impl<'a> Channel<'a> {
         let request=match access{Some(access)=>Request::OpenRelativeChecked{parent,path,kind,follow,access},None=>Request::OpenRelative{parent,path,kind,follow}};
         let result = self.call(thread, request);
         let _mask = Mask::new(self.host);
-        match result? { SessionEvent::Opened(file) => Ok(file), _ => Err(Error::Corrupt) }
+        match result? { SessionEvent::Opened(file,stat) => Ok((file,stat)), _ => Err(Error::Corrupt) }
     }
     pub fn read_at(&self, thread: &dyn Thread, file: FileId, offset: u64, output: &mut [u8]) -> Result<usize, Error> {
         // One bounded transfer; native callers may retry a short read. An empty
         // read still validates its handle through the owner.
-        let result = self.call(thread, Request::Read { file, offset, length: output.len().min(65536) });
+        let result = self.call(thread, Request::Read { file, offset, length: output.len().min(aluminos_ext4::MAX_READ_BYTES) });
         let _mask = Mask::new(self.host);
         match result? {
             SessionEvent::Read(bytes) if bytes.len() <= output.len() => { output[..bytes.len()].copy_from_slice(&bytes); Ok(bytes.len()) },

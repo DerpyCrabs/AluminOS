@@ -9,7 +9,7 @@ use aluminos_block::BlockDevice;
 use crate::{CreateOptions, DirectoryCursor, Error, FileId, SessionEvent, WriteSession};
 
 pub const MAX_REQUESTS: usize = 32;
-pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+pub const MAX_PAYLOAD_BYTES: usize = 4 * crate::MAX_READ_BYTES;
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestId { owner: u64, sequence: u64 }
@@ -58,7 +58,7 @@ impl Request {
         let pair = |a: &String, b: &String| string(a,255)?.checked_add(string(b,255)?).ok_or(Error::Io(aluminos_block::Error::Resources));
         let amount = match self {
             Self::OpenRelativeChecked{path,..}|Self::OpenChecked{path,..}|Self::Open{path,..}|Self::OpenRelative{path,..}|Self::PathMetadataChecked{path,..}|Self::RelativeMetadataChecked{path,..}|Self::PathMetadata{path,..}|Self::RelativeMetadata{path,..} => string(path,4096)?,
-            Self::Read{length,..} => { if *length>65536{return Err(Error::Unsupported)} *length },
+            Self::Read{length,..} => { if *length>crate::MAX_READ_BYTES{return Err(Error::Unsupported)} *length },
             Self::DirectoryPath(..) => 4096+2048*4,
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
             Self::ReadLinkChecked{name,..}|Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,
@@ -125,7 +125,7 @@ impl<D:BlockDevice> Owner<D> {
         let id=RequestId{owner:self.identity,sequence:self.next};self.next=self.next.checked_add(1).unwrap_or(0);
         self.queued.push_back(Queued{id,charge,request});self.payload+=charge;Ok(id)
     }
-    /// Advance at most one filesystem poll or start one request. True means a
+    /// Start at most one request and advance at most one filesystem poll. True means a
     /// new completion is available, not that all outstanding work is finished.
     /// The runtime calls this outside any mailbox/global filesystem lock.
     pub fn poll(&mut self)->bool {
@@ -216,7 +216,9 @@ impl<D:BlockDevice> Owner<D> {
         }else if let Some(Queued{id,charge,request})=self.queued.pop_front(){
             if self.failed{self.complete(id,charge,Err(Error::State));return true}
             match self.start(request){
-                Ok(None)=>{self.active=Some((id,charge));false},
+                // Admission itself performs no session poll. Observe ready work
+                // now rather than requiring an otherwise empty scheduler turn.
+                Ok(None)=>{self.active=Some((id,charge));self.poll()},
                 Ok(Some(event))=>{self.complete(id,charge,Ok(event));true},
                 Err(error)=>{self.complete(id,charge,Err(error));true},
             }

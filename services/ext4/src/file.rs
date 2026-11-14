@@ -251,7 +251,7 @@ impl<D:BlockDevice> Reading<D> {
                 let remaining=extent_end.checked_sub(u64::from(self.logical)).ok_or(Error::Corrupt)?;
                 let file_blocks=self.inode.size.div_ceil(4096)-u64::from(self.logical);
                 let blocks=remaining.min(file_blocks).min(u64::from(self.batch_blocks))
-                    .min(u64::from(self.device.max_transfer_sectors()/8)).min(16);
+                    .min(u64::from(self.device.max_transfer_sectors()/8)).min((MAX_READ_BYTES/4096) as u64);
                 if blocks==0 {return Err(Error::Corrupt);}
                 let sectors=u32::try_from(blocks*8).map_err(|_|Error::Corrupt)?;
                 self.device.try_read(out[0]*8,sectors).map_err(Error::Io)?;
@@ -383,6 +383,9 @@ impl<D:BlockDevice> InspectJournal<D> {
     }
 }
 
+/// Maximum owned read result; independent of the device DMA transfer limit.
+pub const MAX_READ_BYTES: usize = 1024 * 1024;
+
 /// Exclusive open inode with bounded async positional reads. No inode lookup,
 /// journal admission, or whole-file copy is repeated for successive reads.
 /// The device remains owned until close/drop; write sharing is not enabled.
@@ -392,12 +395,13 @@ impl<D:BlockDevice> ReadHandle<D> {
     pub fn inode_number(&self)->u32 {self.reader.inode.number}
     pub fn len(&self)->u64 {self.reader.inode.size}
     pub fn is_empty(&self)->bool {self.len()==0}
-    /// At most 64 KiB per operation. Busy/oversized requests preserve the
+    /// At most MAX_READ_BYTES per operation, with independently bounded DMA.
+    /// Busy/oversized requests preserve the
     /// current operation. No submitted DMA buffer is borrowed from a caller.
     pub fn read_at(&mut self,offset:u64,length:usize)->Result<(),Error> {
         if self.failed || self.request.is_some(){return Err(Error::State);}
-        if length>65536 {return Err(Error::Unsupported);}
-        let length=length.min(self.len().saturating_sub(offset).min(65536) as usize);
+        if length>MAX_READ_BYTES {return Err(Error::Unsupported);}
+        let length=length.min(self.len().saturating_sub(offset).min(MAX_READ_BYTES as u64) as usize);
         let mut bytes=Vec::new();bytes.try_reserve_exact(length).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         if length!=0 {
             self.reader.logical=u32::try_from(offset/4096).map_err(|_|Error::Unsupported)?;
@@ -417,7 +421,7 @@ impl<D:BlockDevice> ReadHandle<D> {
         if request.bytes.len()==request.length {return Ok(Some(self.request.take().ok_or(Error::State)?.bytes));}
         let end=request.offset.checked_add(request.length as u64).ok_or(Error::Corrupt)?;
         let unread=end.checked_sub(u64::from(self.reader.logical)*4096).ok_or(Error::Corrupt)?;
-        self.reader.batch_blocks=if self.reader.inode.mode&0xf000==0x8000 {unread.div_ceil(4096).min(16) as u32} else {1};
+        self.reader.batch_blocks=if self.reader.inode.mode&0xf000==0x8000 {unread.div_ceil(4096).min((MAX_READ_BYTES/4096) as u64) as u32} else {1};
         match self.reader.poll()? {
             None=>Ok(None),
             Some(FileEvent::End)=>Err(Error::Corrupt),

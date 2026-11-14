@@ -365,7 +365,7 @@ fn open_inode_supports_positional_sparse_reads_without_repeating_admission() {
     let (mut handle,trace)=open_handle();assert_eq!(handle.inode_number(),12);assert_eq!(handle.len(),69632);
     let expected:Vec<u8>=(0..17).flat_map(|i|vec![if i%2==0 {65+i}else{0};4096]).collect();
     let after_open=trace.borrow().requests.len();
-    for (offset,length) in [(4090,20),(16380,8192),(0,13),(65536,8192),(8192,65536),(1,65536)] {
+    for (offset,length) in [(4090,20),(16380,8192),(0,13),(65536,8192),(8192,65536),(1,65536),(0,aluminos_ext4::MAX_READ_BYTES),(137,aluminos_ext4::MAX_READ_BYTES)] {
         let end=(offset+length).min(expected.len());
         assert_eq!(handle_read(&mut handle,&trace,offset as u64,length),expected[offset..end]);
     }
@@ -385,7 +385,7 @@ fn open_inode_supports_positional_sparse_reads_without_repeating_admission() {
 #[test]
 fn open_handle_rejects_busy_requests_and_poisoned_io_without_losing_ownership() {
     let (mut handle,trace)=open_handle();
-    assert!(matches!(handle.read_at(0,65537),Err(Error::Unsupported)));
+    assert!(matches!(handle.read_at(0,aluminos_ext4::MAX_READ_BYTES+1),Err(Error::Unsupported)));
     assert!(matches!(handle.poll_read(),Err(Error::State)));
     handle.read_at(0,10).unwrap();
     assert!(matches!(handle.read_at(8192,3),Err(Error::State)));
@@ -416,7 +416,8 @@ fn multiple_inode_handles_share_one_device_and_keep_separate_extent_caches() {
     let mut session=session;
     let before=trace.borrow().requests.len();
     session.open_inode(13).unwrap();
-    let SessionEvent::Opened(second)=session_poll(&mut session,&trace) else {panic!("open event")};
+    let SessionEvent::Opened(second,opened)=session_poll(&mut session,&trace) else {panic!("open event")};
+    assert_eq!(opened,session.metadata(second).unwrap());
     // A new inode requires four metadata reads, not another journal/layout scan.
     assert_eq!(trace.borrow().requests.len()-before,4);
     assert_ne!(first,second);assert_eq!(session.len(first).unwrap(),69632);assert_eq!(session.len(second).unwrap(),69632);
@@ -437,7 +438,7 @@ fn multiple_inode_handles_share_one_device_and_keep_separate_extent_caches() {
     }
     assert_eq!(trace.borrow().requests.len()-before,2);
     session.close(first).unwrap();assert!(session.len(first).is_err());
-    session.open_inode(12).unwrap();let SessionEvent::Opened(reopened)=session_poll(&mut session,&trace) else {panic!("open event")};
+    session.open_inode(12).unwrap();let SessionEvent::Opened(reopened,_)=session_poll(&mut session,&trace) else {panic!("open event")};
     assert_ne!(reopened,first);assert!(session.read_at(first,0,1).is_err());
     session.close(second).unwrap();session.close(reopened).unwrap();
     assert!(session.release().is_ok());
@@ -469,14 +470,14 @@ fn session_handle_capacity_is_bounded_and_closed_slots_are_reusable() {
     let mut ids=vec![first];
     for _ in 1..64 {
         session.open_inode(12).unwrap();
-        let SessionEvent::Opened(id)=session_poll(&mut session,&trace) else {panic!("open")};ids.push(id);
+        let SessionEvent::Opened(id,_)=session_poll(&mut session,&trace) else {panic!("open")};ids.push(id);
     }
     let reads=trace.borrow().requests.len();
     assert!(matches!(session.open_inode(12),Err(Error::Io(IoError::Resources))));
     assert_eq!(trace.borrow().requests.len(),reads);
     let stale=ids.pop().unwrap();session.close(stale).unwrap();
     session.open_inode(12).unwrap();
-    let SessionEvent::Opened(new)=session_poll(&mut session,&trace) else {panic!("open")};
+    let SessionEvent::Opened(new,_)=session_poll(&mut session,&trace) else {panic!("open")};
     assert_ne!(new,stale);assert!(session.len(stale).is_err());
     for id in ids {session.close(id).unwrap();}
     session.close(new).unwrap();assert!(session.release().is_ok());
@@ -488,7 +489,7 @@ fn session_path_lookup_reuses_admission_and_keeps_existing_handles_after_misses(
     let (handle,trace)=open_handle();let (mut session,first)=ReadSession::from_handle(handle).unwrap();
     let before=trace.borrow().requests.len();
     session.open_path("/lost+found/nested").unwrap();
-    let SessionEvent::Opened(nested)=session_poll(&mut session,&trace) else {panic!("open path")};
+    let SessionEvent::Opened(nested,_)=session_poll(&mut session,&trace) else {panic!("open path")};
     // Three inodes (root, lost+found, file), four reads each; directory blocks
     // add data reads, but there must be no journal-inode/header admission.
     let super_reads=trace.borrow().requests[before..].iter().filter(|&&(sector,count)|sector==2&&count==2).count();
@@ -531,7 +532,7 @@ fn clean_volume_mount_publishes_empty_session_then_opens_paths() {
     let mut session=session.unwrap();let mut ids=Vec::new();
     for path in ["/extent-probe","/lost+found/nested"] {
         session.open_path(path).unwrap();
-        let SessionEvent::Opened(id)=session_poll(&mut session,&trace) else {panic!("open")};
+        let SessionEvent::Opened(id,_)=session_poll(&mut session,&trace) else {panic!("open")};
         ids.push(id);
         session.read_at(id,0,5).unwrap();
         let SessionEvent::Read(bytes)=session_poll(&mut session,&trace) else {panic!("read")};
@@ -609,4 +610,30 @@ fn pending_file_data_is_not_busy_polled() {
     let result=handle.poll_read().unwrap();
     assert!(trace.borrow().polls<=before+2);
     if result.is_none() {assert_eq!(handle.poll_read().unwrap(),Some(vec![b'A';4096]));}
+}
+
+#[test]
+fn ready_path_resolution_consumes_phase_transitions_without_empty_turns() {
+    use aluminos_ext4::{ReadSession,SessionEvent};
+    let (handle,trace)=open_handle();let (mut session,first)=ReadSession::from_handle(handle).unwrap();
+    trace.borrow_mut().immediate=true;
+    session.open_path("/lost+found/nested").unwrap();
+    let mut opened=None;
+    // One root block and four lost+found blocks still each get a bounded
+    // scan turn; phase transitions must not add further empty turns.
+    for _ in 0..6 {
+        let polls=trace.borrow().polls;let result=session.poll().unwrap();
+        assert!(trace.borrow().polls<=polls+32);
+        if let Some(SessionEvent::Opened(file,_))=result {opened=Some(file);break}
+    }
+    session.close(opened.expect("ready nested lookup must not yield for phase changes")).unwrap();
+    session.close(first).unwrap();
+}
+#[test]
+fn path_resolution_returns_on_first_pending_device_poll() {
+    use aluminos_ext4::ReadSession;
+    let (handle,trace)=open_handle();let (mut session,_)=ReadSession::from_handle(handle).unwrap();
+    session.open_path("/lost+found/nested").unwrap();
+    let polls=trace.borrow().polls;assert!(session.poll().unwrap().is_none());
+    assert_eq!(trace.borrow().polls,polls+1);
 }

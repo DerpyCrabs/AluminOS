@@ -36,7 +36,7 @@ enum State<D:BlockDevice> {
     Stat(super::resolve::Resolve<D>),
     Reading(ReadHandle<D>,usize),Resolving(super::resolve::Resolve<D>),Failed,
 }
-pub enum SessionEvent {ModeChanged(FileId),Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId),Read(Vec<u8>),Written{file:FileId,bytes:usize,next:u64},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
+pub enum SessionEvent {ModeChanged(FileId),Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId,crate::Metadata),Read(Vec<u8>),Written{file:FileId,bytes:usize,next:u64},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
 pub struct ReadSession<D:BlockDevice> {directory_cache:Option<(u32,u64,Vec<u8>)>,version:u64,state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
@@ -387,7 +387,7 @@ impl<D:BlockDevice> ReadSession<D> {
         if !matches!(self.state,State::Idle(..)){return Err(Error::State);}
         let index=self.index(id)?;
         if self.kind(id)?!=FileKind::Regular{return Err(Error::Unsupported);}
-        if length>65536{return Err(Error::Unsupported);}
+        if length>crate::MAX_READ_BYTES{return Err(Error::Unsupported);}
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed) else {unreachable!()};
         let file=self.files[index].file.take().ok_or(Error::State)?;
         let mut handle=resume(device,ranges,file);
@@ -556,8 +556,9 @@ impl<D:BlockDevice> ReadSession<D> {
                 Ok(Some((device,ranges,inode)))=>{
                     let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     let id=FileId{session:self.identity,id:self.next};self.next+=1;
+                    let metadata=inode.metadata();
                     self.files.push(Entry{id:id.id,file:Some(Parked{inode,depth,cache:Vec::new()})});
-                    self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Opened(id)))
+                    self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Opened(id,metadata)))
                 },
                 Err(e @ (Error::Denied|Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{let (d,r)=op.into_idle()?;self.state=State::Idle(d,r);Err(e)},
                 Err(e)=>Err(e),
@@ -571,8 +572,9 @@ impl<D:BlockDevice> ReadSession<D> {
                         self.state=State::Idle(device,ranges);return Err(Error::Unsupported);
                     }
                     let id=FileId{session:self.identity,id:self.next};self.next+=1;
+                    let metadata=inode.metadata();
                     self.files.push(Entry{id:id.id,file:Some(Parked{inode,depth,cache:Vec::new()})});
-                    self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Opened(id)))
+                    self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Opened(id,metadata)))
                 },
                 Err(Error::NotFound)=>{self.state=State::Idle(op.into_device(),ranges);Err(Error::NotFound)},
                 Err(error)=>Err(error),

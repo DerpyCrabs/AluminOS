@@ -86,7 +86,7 @@ fn finish_recovery(done:aluminos_ext4::ReplayDurable<aluminos_virtio::block::Dri
     let mut first=None;
     for _ in 0..2_000_000 {
         if let Some(event)=session.poll().map_err(|_|"ext4 open first")? {
-            let aluminos_ext4::SessionEvent::Opened(id)=event else {return Err("ext4 open event");};
+            let aluminos_ext4::SessionEvent::Opened(id,_)=event else {return Err("ext4 open event");};
             first=Some(id);break;
         }
     }
@@ -113,7 +113,7 @@ fn finish_recovery(done:aluminos_ext4::ReplayDurable<aluminos_virtio::block::Dri
     let mut second=None;
     for _ in 0..2_000_000 {
         if let Some(event)=session.poll().map_err(|_|"ext4 second open")? {
-            let aluminos_ext4::SessionEvent::Opened(id)=event else {return Err("ext4 open event");};
+            let aluminos_ext4::SessionEvent::Opened(id,_)=event else {return Err("ext4 open event");};
             second=Some(id);break;
         }
     }
@@ -147,7 +147,7 @@ fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Ba
     let (session,first)=aluminos_ext4::ReadSession::from_handle(file.ok_or("overwrite open timeout")?).map_err(|_|"session adopt")?;
     let mut session=session.into_writable().map_err(|_|"session writable")?;
     session.open_inode(12).map_err(|_|"session alias start")?;
-    let aluminos_ext4::SessionEvent::Opened(second)=write_session_event(&mut session)? else {return Err("session alias event");};
+    let aluminos_ext4::SessionEvent::Opened(second,_)=write_session_event(&mut session)? else {return Err("session alias event");};
     session.overwrite_at(first,113,&[b'X';2711],123456789,987654321).map_err(|_|"overwrite start")?;
     match write_session_event(&mut session)? {
         aluminos_ext4::SessionEvent::Written{file,bytes,..} if file==first&&bytes==2711=>{},
@@ -186,7 +186,7 @@ fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Ba
     session.fdatasync(second).map_err(|_|"session fdatasync start")?;
     if !matches!(write_session_event(&mut session)?,aluminos_ext4::SessionEvent::Synced(id) if id==second){return Err("session fdatasync event");}
     session.open_directory("/").map_err(|_|"session directory start")?;
-    let aluminos_ext4::SessionEvent::Opened(directory)=write_session_event(&mut session)? else {return Err("session directory event");};
+    let aluminos_ext4::SessionEvent::Opened(directory,_)=write_session_event(&mut session)? else {return Err("session directory event");};
     if session.kind(directory)!=Ok(aluminos_ext4::FileKind::Directory){return Err("session directory kind");}
     if session.append(directory,b"bad",123456789,0)!=Err(aluminos_ext4::Error::Unsupported){return Err("session directory write accepted");}
     session.fsync(directory).map_err(|_|"session directory fsync start")?;
@@ -201,11 +201,11 @@ fn overwrite_file(device:aluminos_virtio::block::Driver<crate::virtio_device::Ba
     let (session,a)=aluminos_ext4::ReadSession::from_handle(handle.ok_or("orphan timeout")?).map_err(|_|"orphan adopt")?;
     let mut session=session.into_writable().map_err(|_|"orphan writable")?;
     session.open_path("/orphan-b").map_err(|_|"orphan b open")?;
-    let aluminos_ext4::SessionEvent::Opened(b)=write_session_event(&mut session)? else{return Err("orphan b event")};
+    let aluminos_ext4::SessionEvent::Opened(b,_)=write_session_event(&mut session)? else{return Err("orphan b event")};
     session.open_inode(15).map_err(|_|"orphan alias open")?;
-    let aluminos_ext4::SessionEvent::Opened(alias)=write_session_event(&mut session)? else{return Err("orphan alias event")};
+    let aluminos_ext4::SessionEvent::Opened(alias,_)=write_session_event(&mut session)? else{return Err("orphan alias event")};
     session.open_directory("/").map_err(|_|"orphan root open")?;
-    let aluminos_ext4::SessionEvent::Opened(root)=write_session_event(&mut session)? else{return Err("orphan root event")};
+    let aluminos_ext4::SessionEvent::Opened(root,_)=write_session_event(&mut session)? else{return Err("orphan root event")};
     for name in ["orphan-a","orphan-b"]{
         session.unlink(root,name,123456789,0).map_err(|_|"orphan unlink")?;
         if !matches!(write_session_event(&mut session)?,aluminos_ext4::SessionEvent::Unlinked{..}){return Err("orphan unlink event")}
@@ -248,7 +248,7 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     writeln!(out,"AluminOS: GPT root identity=verified copies=consistent scope=partition").map_err(|_|"console")?;
     if device.geometry().sectors!=128*1024*1024/512||device.geometry().read_only{return Err("namespace geometry")}
     let mut session=mount_namespace(device)?;
-    session.open_directory("/").map_err(|_|"namespace root")?;let SessionEvent::Opened(root)=write_session_event(&mut session)?else{return Err("namespace root event")};
+    session.open_directory("/").map_err(|_|"namespace root")?;let SessionEvent::Opened(root,_)=write_session_event(&mut session)?else{return Err("namespace root event")};
     let mut operation=0u32;
     let mut event=|session:&mut aluminos_ext4::WriteSession<aluminos_block::partition::Partition<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>>|->Result<SessionEvent,&'static str>{operation+=1;for _ in 0..2_000_000{match session.poll(){Ok(Some(done))=>return Ok(done),Ok(None)=>core::hint::spin_loop(),Err(error)=>{writeln!(out,"AluminOS: EXT4 namespace operation={operation} error={error:?}").ok();return Err("namespace operation failed")}}}Err("namespace operation timeout")};
     session.read_directory(root,None).map_err(|_|"boot root listing")?;
@@ -259,19 +259,19 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     let mut options=CreateOptions{mode:0x41ed,uid:1000,gid:1000,generation:1,seconds:123456789,nanoseconds:0};
     let (native,staging,file)=if persisted {
         session.open_directory("/native").map_err(|_|"persisted native")?;
-        let SessionEvent::Opened(native)=event(&mut session)?else{return Err("persisted native event")};
+        let SessionEvent::Opened(native,_)=event(&mut session)?else{return Err("persisted native event")};
         session.open_directory("/native/renamed").map_err(|_|"persisted renamed")?;
-        let SessionEvent::Opened(staging)=event(&mut session)?else{return Err("persisted renamed event")};
+        let SessionEvent::Opened(staging,_)=event(&mut session)?else{return Err("persisted renamed event")};
         session.open_path("/native/soft").map_err(|_|"persisted payload")?;
-        let SessionEvent::Opened(file)=event(&mut session)?else{return Err("persisted payload event")};
+        let SessionEvent::Opened(file,_)=event(&mut session)?else{return Err("persisted payload event")};
         (native,staging,file)
     }else{
     session.create(root,"native",options).map_err(|_|"namespace mkdir")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace mkdir event")}
-    session.open_directory("/native").map_err(|_|"namespace native open")?;let SessionEvent::Opened(native)=event(&mut session)?else{return Err("namespace native event")};
+    session.open_directory("/native").map_err(|_|"namespace native open")?;let SessionEvent::Opened(native,_)=event(&mut session)?else{return Err("namespace native event")};
     options.generation=2;session.create(root,"staging",options).map_err(|_|"namespace staging mkdir")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace staging event")}
-    session.open_directory("/staging").map_err(|_|"namespace staging open")?;let SessionEvent::Opened(staging)=event(&mut session)?else{return Err("namespace staging open event")};
+    session.open_directory("/staging").map_err(|_|"namespace staging open")?;let SessionEvent::Opened(staging,_)=event(&mut session)?else{return Err("namespace staging open event")};
     options.mode=0x81a4;options.generation=3;session.create(staging,"payload",options).map_err(|_|"namespace create")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("namespace create event")}
-    session.open_path("/staging/payload").map_err(|_|"namespace payload open")?;let SessionEvent::Opened(file)=event(&mut session)?else{return Err("namespace payload event")};
+    session.open_path("/staging/payload").map_err(|_|"namespace payload open")?;let SessionEvent::Opened(file,_)=event(&mut session)?else{return Err("namespace payload event")};
     session.append(file,&data,123456789,0).map_err(|_|"namespace append")?;if !matches!(event(&mut session)?,SessionEvent::Written{bytes:4096,..}){return Err("namespace append event")}
     session.rename_to_noreplace(root,"staging",native,"renamed",123456789,0).map_err(|_|"namespace move")?;if !matches!(event(&mut session)?,SessionEvent::Renamed{..}){return Err("namespace move event")}
     session.rename_to_noreplace(root,"native",staging,"cycle",123456789,0).map_err(|_|"namespace cycle start")?;let mut rejected=false;
@@ -296,7 +296,7 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     session.fsync(native).map_err(|_|"namespace fsync")?;if !matches!(event(&mut session)?,SessionEvent::Synced(id) if id==native){return Err("namespace fsync event")}
     options.mode=0x41ed;options.generation=6;
     session.create(root,"pages",options).map_err(|_|"snapshot mkdir")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("snapshot mkdir event")}
-    session.open_directory("/pages").map_err(|_|"snapshot open")?;let SessionEvent::Opened(pages)=event(&mut session)?else{return Err("snapshot open event")};
+    session.open_directory("/pages").map_err(|_|"snapshot open")?;let SessionEvent::Opened(pages,_)=event(&mut session)?else{return Err("snapshot open event")};
     options.mode=0x81a4;
     for index in 0..35u8 {let name=[b'f',b'0'+index/10,b'0'+index%10];let name=core::str::from_utf8(&name).map_err(|_|"snapshot name")?;
         session.create(pages,name,options).map_err(|_|"snapshot create")?;if !matches!(event(&mut session)?,SessionEvent::Created{..}){return Err("snapshot create event")}}
@@ -316,7 +316,7 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
         if let Some(reply)=worker.poll(){
             if mailbox.publish(reply).map_err(|_|"mailbox open publish")?!=ticket{return Err("mailbox open identity")}
             let result=mailbox.take(ticket).map_err(|_|"mailbox open take")?.ok_or("mailbox open pending")?.map_err(|_|"mailbox open failed")?;
-            let SessionEvent::Opened(id)=result else{return Err("mailbox open event")};opened=Some(id);break;
+            let SessionEvent::Opened(id,_)=result else{return Err("mailbox open event")};opened=Some(id);break;
         }
     }
     let id=opened.ok_or("mailbox open timeout")?;
@@ -327,11 +327,11 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
     for _ in 0..2_000_000{if let Some(reply)=worker.poll(){let ticket=mailbox.publish(reply).map_err(|_|"mailbox publish")?;let result=mailbox.take(ticket).map_err(|_|"mailbox ticket")?.ok_or("mailbox pending")?;if ticket!=ids[completed]{return Err("owner ordering")}match(completed,result.map_err(|_|"owner request")?){(0,SessionEvent::Read(bytes)) if bytes==data[..64]=>{},(1,SessionEvent::Metadata(stat)) if stat.size==4096&&stat.links==2=>{},(2,SessionEvent::Synced(file)) if file==id=>{},(3,SessionEvent::Closed(file)) if file==id=>{},_=>return Err("owner completion")};completed+=1;if completed==4{break}}}
     if completed!=4{return Err("owner timeout")}
     let mut session=worker.into_owner().map_err(|_|"worker outstanding")?.into_session().map_err(|_|"owner outstanding")?;
-    session.open_directory("/pages").map_err(|_|"snapshot cleanup open")?;let SessionEvent::Opened(pages)=write_session_event(&mut session)?else{return Err("snapshot cleanup event")};
+    session.open_directory("/pages").map_err(|_|"snapshot cleanup open")?;let SessionEvent::Opened(pages,_)=write_session_event(&mut session)?else{return Err("snapshot cleanup event")};
     for index in 0..35u8 {let name=[b'f',b'0'+index/10,b'0'+index%10];let name=core::str::from_utf8(&name).map_err(|_|"snapshot cleanup name")?;
         session.unlink(pages,name,123456789,0).map_err(|_|"snapshot cleanup unlink")?;if !matches!(write_session_event(&mut session)?,SessionEvent::Unlinked{..}){return Err("snapshot unlink event")}}
     session.close(pages).map_err(|_|"snapshot cleanup close")?;
-    session.open_directory("/").map_err(|_|"snapshot cleanup root")?;let SessionEvent::Opened(root)=write_session_event(&mut session)?else{return Err("snapshot root event")};
+    session.open_directory("/").map_err(|_|"snapshot cleanup root")?;let SessionEvent::Opened(root,_)=write_session_event(&mut session)?else{return Err("snapshot root event")};
     session.rmdir(root,"pages",123456789,0).map_err(|_|"snapshot cleanup rmdir")?;if !matches!(write_session_event(&mut session)?,SessionEvent::Unlinked{..}){return Err("snapshot rmdir event")}
     session.close(root).map_err(|_|"snapshot root close")?;
     let mut device=session.release().map_err(|_|"owner release")?;
@@ -341,7 +341,7 @@ pub fn run(device:aluminos_virtio::block::Driver<crate::virtio_device::Backend>,
         let mut mounted=mount_namespace(device)?;
         if mounted.metadata(id)!=Err(Error::State){return Err("remount accepted stale descriptor")}
         mounted.open_path("/native/soft").map_err(|_|"remount open")?;
-        let SessionEvent::Opened(reopened)=write_session_event(&mut mounted)?else{return Err("remount open event")};
+        let SessionEvent::Opened(reopened,_)=write_session_event(&mut mounted)?else{return Err("remount open event")};
         let stat=mounted.metadata(reopened).map_err(|_|"remount stat")?;
         if stat.size!=4096||stat.links!=2{return Err("remount metadata")}
         mounted.read_at(reopened,0,4096).map_err(|_|"remount read")?;

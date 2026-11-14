@@ -50,6 +50,19 @@ impl<D:BlockDevice> Resolve<D>{
     }
     pub(crate) fn into_idle(self)->Result<(D,ReservedRanges),Error>{if let State::Idle(d,r)=self.state{Ok((d,r))}else{Err(Error::State)}}
     pub(crate) fn poll(&mut self,journal:Option<&JournalLease>)->Result<Option<(D,ReservedRanges,Inode)>,Error>{
+        // Consume ready phase transitions in one bounded turn. An unchanged
+        // phase means the nested operation still needs progress: return rather
+        // than polling that pending I/O repeatedly. Each nested inode poll is
+        // independently bounded to four device completion observations.
+        for _ in 0..8 {
+            let before=core::mem::discriminant(&self.state);
+            let result=self.advance(journal)?;
+            if result.is_some(){return Ok(result)}
+            if core::mem::discriminant(&self.state)==before{return Ok(None)}
+        }
+        Ok(None)
+    }
+    fn advance(&mut self,journal:Option<&JournalLease>)->Result<Option<(D,ReservedRanges,Inode)>,Error>{
         match core::mem::replace(&mut self.state,State::Failed){
             State::Inode(mut op,ranges,at)=>match op.poll(){
                 Ok(None)=>{self.state=State::Inode(op,ranges,at);Ok(None)},

@@ -28,7 +28,7 @@ impl Path {
     pub fn root(&self)->bool{self.child==2}
     pub fn advance<D:BlockDevice>(&mut self,session:&mut WriteSession<D>,event:SessionEvent)->Result<Option<Vec<u8>>,Error>{
         match event {
-            SessionEvent::Opened(parent) if self.parent.is_none()=>{
+            SessionEvent::Opened(parent,_) if self.parent.is_none()=>{
                 self.parent=Some(parent);
                 let stat=session.metadata(parent)?;
                 if stat.mode&0xf000!=0x4000||stat.links==0||self.seen.contains(&stat.inode){return Err(Error::Corrupt)}
