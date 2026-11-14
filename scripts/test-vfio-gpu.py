@@ -384,6 +384,21 @@ class AssignmentTests(unittest.TestCase):
             with self.assertRaises(ValueError):v.pin_owned_qemu(SimpleNamespace(pid=55),Qmp(),'invalid',Path('/tmp/run'))
             apply.assert_not_called()
 
+    def test_scheduler_admission_requires_paused_owned_child(self):
+        from types import SimpleNamespace
+        proc=SimpleNamespace(pid=55,args=['/pinned/qemu-system-x86_64'])
+        class Qmp:
+            def __init__(self,running):self.running=running
+            def call(self,name):
+                assert name=='query-status'
+                return {'running':self.running,'status':'running' if self.running else 'prelaunch'}
+        with patch.object(v,'normalize_scheduler') as apply:
+            with self.assertRaises(RuntimeError):
+                v.normalize_owned_qemu_scheduler(proc,Qmp(True),Path('/tmp/run'))
+            apply.assert_not_called()
+            v.normalize_owned_qemu_scheduler(proc,Qmp(False),Path('/tmp/run'))
+            apply.assert_called_once_with(55,v.os.getpid(),proc.args[0],Path('/tmp/run/host-scheduling.json'))
+
     def test_browser_network_requires_initial_response_headers_body_and_success(self):
         prefix='AluminOS: browser-response id=1 '
         good='\n'.join(prefix+v for v in ['headers=200 fields=12','bytes=100','bytes=200','finish=0'])

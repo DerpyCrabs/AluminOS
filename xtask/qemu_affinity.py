@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pin only an owned, stopped QEMU from authenticated QMP thread identities."""
+"""Admit CPU placement and scheduling only for an authenticated owned QEMU."""
 import hashlib
 import json
 import os
@@ -104,6 +104,87 @@ def verify(pid,record):
         final['error']=repr(error);raise
     finally:
         result['final']=final;record.write_text(json.dumps(result,indent=2)+'\n')
+
+
+
+
+def _scheduler_identity(pid):
+    proc = Path('/proc') / str(pid)
+    status = dict(line.split(':', 1) for line in (proc / 'status').read_text().splitlines())
+    return dict(parent_pid=int(status['PPid']), executable=str((proc / 'exe').resolve()),
+                starttime=(proc / 'stat').read_text().split(') ', 1)[1].split()[19])
+
+
+def _scheduler_threads(pid):
+    proc = Path('/proc') / str(pid)
+    return {int(t.name): dict(policy=os.sched_getscheduler(int(t.name)),
+                              priority=os.sched_getparam(int(t.name)).sched_priority,
+                              nice=os.getpriority(os.PRIO_PROCESS, int(t.name)))
+            for t in (proc / 'task').iterdir()}
+
+
+def normalize_scheduler(pid, parent_pid, executable, record):
+    """Remove inherited idle policy, retaining the host-assigned nice priority.
+
+    Caller must hold QEMU stopped via QMP and terminate it on admission failure.
+    No unrelated process or persistent host policy is modified.
+    """
+    record = Path(record)
+    if record.exists():
+        raise ValueError('scheduler evidence already exists')
+    expected = str(Path(executable).resolve())
+    identity = _scheduler_identity(pid)
+    if identity['parent_pid'] != parent_pid or identity['executable'] != expected:
+        raise ValueError('QEMU scheduler identity is not the requesting runner child')
+    before = _scheduler_threads(pid)
+    if pid not in before:
+        raise ValueError('QEMU main thread is absent')
+    result = dict(schema=1, pid=pid, identity=identity, time_ns=time.time_ns(),
+                  before=before, nice=before[pid]['nice'], status='pending', phase='before-cont')
+    record.write_text(json.dumps(result, indent=2) + '\n')
+    try:
+        # Main first so any helpers created after this point inherit normal policy.
+        for tid in [pid] + sorted(t for t in before if t != pid):
+            os.sched_setscheduler(tid, os.SCHED_OTHER, os.sched_param(0))
+            os.setpriority(os.PRIO_PROCESS, tid, result['nice'])
+        after = _scheduler_threads(pid)
+        if _scheduler_identity(pid) != identity or not before.keys() <= after.keys():
+            raise ValueError('QEMU scheduler identity or thread set changed')
+        if any(row != dict(policy=os.SCHED_OTHER, priority=0, nice=result['nice'])
+               for row in after.values()):
+            raise ValueError('QEMU scheduler normalization failed')
+        result.update(status='applied', after=after)
+    except Exception as error:
+        result.update(status='failed', error=repr(error))
+        raise
+    finally:
+        record.write_text(json.dumps(result, indent=2) + '\n')
+
+
+def verify_scheduler(pid, record):
+    """After measurement, check identity and every current or new helper TID."""
+    record = Path(record)
+    result = json.loads(record.read_text())
+    if result['status'] != 'applied' or result['pid'] != pid:
+        raise ValueError('no applied scheduler evidence for owned QEMU')
+    final = dict(time_ns=time.time_ns(), status='failed')
+    try:
+        if _scheduler_identity(pid) != result['identity']:
+            raise ValueError('QEMU scheduler identity changed')
+        rows = _scheduler_threads(pid)
+        final['threads'] = rows
+        if pid not in rows or any(
+            row != dict(policy=os.SCHED_OTHER, priority=0, nice=result['nice'])
+            for row in rows.values()
+        ):
+            raise ValueError('QEMU scheduler policy changed during run')
+        final['status'] = 'verified'
+    except Exception as error:
+        final['error'] = repr(error)
+        raise
+    finally:
+        result['final'] = final
+        record.write_text(json.dumps(result, indent=2) + '\n')
 
 
 if __name__ == '__main__':

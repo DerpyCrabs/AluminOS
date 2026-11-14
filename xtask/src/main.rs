@@ -1567,6 +1567,7 @@ fn run() -> Result<()> {
         return architecture_check(&root);
     }
     let host_result = if action == "host-test" && selected_case==Some(ImageCase::VkQuake) {
+        checked(Command::new("python3").args(["-B", "xtask/test_qemu_affinity.py"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-virtio", "-p", "aluminos-desktop", "-p", "aluminos-hda"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-input/Cargo.toml", "--target-dir"])
             .arg(root.join("target/browser-input")).current_dir(&root))?;

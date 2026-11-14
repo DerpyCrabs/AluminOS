@@ -18,6 +18,7 @@ import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'xtask'))
 from qemu_affinity import apply as apply_affinity, verify as verify_affinity
+from qemu_affinity import normalize_scheduler, verify_scheduler
 
 GPU = '0000:04:00.0'
 AUDIO = '0000:04:00.1'
@@ -1213,6 +1214,13 @@ def validate_retained_result(code, serial):
 
 
 
+def normalize_owned_qemu_scheduler(proc,qmp,directory):
+    status=qmp.call('query-status')
+    if status.get('running') is not False or status.get('status') not in ('prelaunch','paused'):
+        raise RuntimeError('scheduler admission requires stopped owned QEMU')
+    normalize_scheduler(proc.pid,os.getpid(),proc.args[0],directory/'host-scheduling.json')
+
+
 def pin_owned_qemu(proc,qmp,pinning,directory,record_name='host-affinity.json'):
     if not re.fullmatch(r'[0-9]+(?:,[0-9]+)*:[0-9]+',pinning):
         raise ValueError('invalid vCPU:emulator placement')
@@ -1486,6 +1494,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 if not any(line.endswith(str(directory/'lib/libslirp.so.0')) for line in mappings.splitlines()):
                     raise RuntimeError('QEMU did not load the authenticated libslirp snapshot')
             if pinning is not None: pin_owned_qemu(proc,qmp,pinning,directory)
+            if game: normalize_owned_qemu_scheduler(proc,qmp,directory)
             qmp.call('cont')
             deadline = time.monotonic()+seconds
             if browser:
@@ -1721,6 +1730,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 while proc.poll() is None and time.monotonic() < deadline:
                     game_serial=(directory/'serial.log').read_text(errors='replace')
                     if game and not game_quit and 'timedemo-timing-end' in game_serial:
+                        verify_scheduler(proc.pid,directory/'host-scheduling.json')
                         from input_check import exercise, send_command
                         exercise(qmp,lambda:(directory/'serial.log').read_text(errors='replace'),directory)
                         if root_volume.observe:

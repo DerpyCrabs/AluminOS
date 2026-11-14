@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -81,5 +82,71 @@ class Placement(unittest.TestCase):
         with self.assertRaises(OSError):self.apply(setter=fail_once)
         self.assertEqual(self.masks,{100:[0,1,2],101:[0,1,2],102:[0,1,2]})
         self.assertEqual(json.loads((self.root/'result.json').read_text())['status'],'failed')
+
+
+
+class Scheduler(Placement):
+    def setUp(self):
+        super().setUp()
+        self.policies = {t: os.SCHED_IDLE for t in [100, 101, 102]}
+        self.priorities = {t: 0 for t in [100, 101, 102]}
+        self.nices = {t: 5 for t in [100, 101, 102]}
+        self.scheduler_calls = []
+
+    def scheduler_mocks(self):
+        from contextlib import ExitStack
+        stack = ExitStack()
+        stack.enter_context(patch.object(affinity, 'Path', side_effect=self.path))
+        stack.enter_context(patch.object(affinity.os, 'sched_getscheduler', side_effect=lambda t: self.policies[t]))
+        stack.enter_context(patch.object(affinity.os, 'sched_getparam', side_effect=lambda t: affinity.os.sched_param(self.priorities[t])))
+        stack.enter_context(patch.object(affinity.os, 'getpriority', side_effect=lambda which, t: self.nices[t]))
+        def set_scheduler(tid, policy, param):
+            self.scheduler_calls.append(('policy', tid))
+            self.policies[tid] = policy
+            self.priorities[tid] = param.sched_priority
+        def set_nice(which, tid, nice):
+            self.scheduler_calls.append(('nice', tid))
+            self.nices[tid] = nice
+        stack.enter_context(patch.object(affinity.os, 'sched_setscheduler', side_effect=set_scheduler))
+        stack.enter_context(patch.object(affinity.os, 'setpriority', side_effect=set_nice))
+        return stack
+
+    def normalize(self, parent=200, exe=None, record=None):
+        with self.scheduler_mocks():
+            affinity.normalize_scheduler(100, parent, exe or self.root/'qemu-system-x86_64',
+                                         record or self.root/'scheduler.json')
+
+    def test_foreign_parent_or_executable_rejected_before_mutation(self):
+        for parent, exe in [(201, self.root/'qemu-system-x86_64'),
+                            (200, self.root/'other-qemu-system-x86_64')]:
+            with self.assertRaises(ValueError): self.normalize(parent, exe)
+            self.assertEqual(self.scheduler_calls, [])
+            self.assertFalse((self.root/'scheduler.json').exists())
+
+    def test_idle_main_and_helpers_become_normal(self):
+        self.normalize()
+        self.assertEqual(self.scheduler_calls[:2], [('policy', 100), ('nice', 100)])
+        self.assertTrue(all(p == os.SCHED_OTHER for p in self.policies.values()))
+        self.assertTrue(all(n == 5 for n in self.nices.values()))
+        result = json.loads((self.root/'scheduler.json').read_text())
+        self.assertEqual(result['status'], 'applied')
+        self.assertEqual(result['before']['100']['policy'], os.SCHED_IDLE)
+        with self.scheduler_mocks():
+            affinity.verify_scheduler(100, self.root/'scheduler.json')
+        self.assertEqual(json.loads((self.root/'scheduler.json').read_text())['final']['status'], 'verified')
+
+    def test_verification_detects_changed_policy_and_new_helper(self):
+        self.normalize()
+        self.policies[101] = os.SCHED_IDLE
+        with self.scheduler_mocks(), self.assertRaises(ValueError):
+            affinity.verify_scheduler(100, self.root/'scheduler.json')
+        self.policies[101] = os.SCHED_OTHER
+        (self.root/'proc/100/task/103').mkdir()
+        self.policies[103] = os.SCHED_IDLE
+        self.priorities[103] = 0
+        self.nices[103] = 0
+        with self.scheduler_mocks(), self.assertRaises(ValueError):
+            affinity.verify_scheduler(100, self.root/'scheduler.json')
+        self.assertEqual(json.loads((self.root/'scheduler.json').read_text())['final']['status'], 'failed')
 
 if __name__=='__main__':unittest.main()

@@ -76,6 +76,7 @@ def run(vfio,selector,esp,directory,seconds,pinning):
                 time.sleep(.05)
             qmp=vfio.QMP(socket,log)
             if pinning:vfio.pin_owned_qemu(proc,qmp,pinning,directory)
+            vfio.normalize_owned_qemu_scheduler(proc,qmp,directory)
             qmp.call('cont')
             deadline=time.monotonic()+seconds
             quit_sent=False
@@ -84,6 +85,7 @@ def run(vfio,selector,esp,directory,seconds,pinning):
                 serial=(directory/'serial.log').read_text(errors='replace')
                 measurement=timedemo(serial)
                 if measurement and 'timedemo-timing-end' in serial and not quit_sent:
+                    vfio.verify_scheduler(proc.pid,directory/'host-scheduling.json')
                     from input_check import exercise
                     exercise(qmp,lambda:(directory/'serial.log').read_text(errors='replace'),directory)
                     for key in ('q','u','i','t','ret'):
