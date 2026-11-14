@@ -71,9 +71,82 @@ static void qualify_reclaim_pressure(void)
       unlock_queue(d);mtx_destroy(&d->queue_mutex);
    }
 }
+static VkResult slab_allocate_oom(void *owner,uint64_t size,uint64_t alignment,struct aluminos_nvk_memory *out)
+{
+   struct reclaim_fixture *f=owner;f->calls++;
+   if (size>4096) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   *out=(struct aluminos_nvk_memory){.id=1,.size=size,.va=0x100000,.cpu=(void *)(uintptr_t)0x200000};
+   return VK_SUCCESS;
+}
+static void qualify_slab_allocation(void)
+{
+   struct native_device d={0};
+   assert(mtx_init(&d.queue_mutex,mtx_plain)==thrd_success);
+   list_inithead(&d.base.mems);
+   struct native_slab *s=&d.slabs[0];
+   s->allocation=(struct aluminos_nvk_memory){.id=7,.va=0x100000,.size=NATIVE_SLAB_PAGES*4096ull,.cpu=(void *)(uintptr_t)0x200000};
+   s->flags=s->request=NVKMD_MEM_GART|NVKMD_MEM_CAN_MAP;
+   d.pending_length=1; /* No progress callback: a hit must not poll/drain. */
+   struct nvkmd_mem *a=NULL,*b=NULL;
+   assert(allocate_memory(&d.base,NULL,4097,8192,s->request,&a)==VK_SUCCESS);
+   assert(allocate_memory(&d.base,NULL,4096,16384,s->request,&b)==VK_SUCCESS);
+   list_addtail(&a->link,&d.base.mems);list_addtail(&b->link,&d.base.mems);
+   assert(a->va->addr%8192==0 && b->va->addr%16384==0);
+   assert(a->va->addr+a->size_B<=b->va->addr);
+   assert(memory(b)->allocation.id==7 && memory(b)->slab_offset==b->va->addr-s->allocation.va);
+   assert((uintptr_t)memory(b)->allocation.cpu==(uintptr_t)s->allocation.cpu+memory(b)->slab_offset);
+   nvkmd_mem_ref(a);nvkmd_mem_unref(a);assert(!d.garbage);
+   nvkmd_mem_unref(a);nvkmd_mem_unref(b);
+   assert(d.garbage_count==2 && s->used[0]);
+   d.pending_length=0;lock_queue(&d);assert(reclaim_locked(&d)==VK_SUCCESS);unlock_queue(&d);
+   assert(!s->used[0]);
+   assert(allocate_memory(&d.base,NULL,4096,4096,s->request,&a)==VK_SUCCESS);
+   assert(a->va->addr==s->allocation.va);
+   list_addtail(&a->link,&d.base.mems);nvkmd_mem_unref(a);
+   d.lost=true;lock_queue(&d);assert(reclaim_locked(&d)==VK_ERROR_DEVICE_LOST);unlock_queue(&d);
+   assert(s->used[0]); /* Loss cannot publish reusable storage. */
+   lock_queue(&d);release_slabs_locked(&d);unlock_queue(&d);
+   assert(!s->allocation.id);
+   assert(allocate_memory(&d.base,NULL,4096,3,s->request,&a)==VK_ERROR_OUT_OF_DEVICE_MEMORY && !a);
+   assert(allocate_memory(&d.base,NULL,4096,4096,s->request,&a)==VK_ERROR_DEVICE_LOST && !a);
+   mtx_destroy(&d.queue_mutex);
+   struct reclaim_fixture f={0};
+   struct native_device *q=&f.queue.device;
+   assert(mtx_init(&q->queue_mutex,mtx_plain)==thrd_success);list_inithead(&q->base.mems);
+   q->owner=&f;q->base.va_start=4096;q->base.va_end=UINT64_MAX;
+   q->callbacks.allocate=slab_allocate_oom;q->callbacks.free=reclaim_free;
+   assert(allocate_memory(&q->base,NULL,4096,4096,NVKMD_MEM_GART,&a)==VK_SUCCESS);
+   assert(f.calls==2 && !memory(a)->slab); /* Large reserve failure permits small allocation. */
+   list_addtail(&a->link,&q->base.mems);f.calls=0;nvkmd_mem_unref(a);assert(f.calls==1);
+   q->slabs[0].allocation.id=2;
+   lock_queue(q);release_slabs_locked(q);release_slabs_locked(q);unlock_queue(q);
+   assert(f.calls==2 && f.ids[2]);mtx_destroy(&q->queue_mutex);
+}
 static void qualify_deferred_reclaim(void)
 {
    qualify_reclaim_pressure();
+   qualify_slab_allocation();
+   /* A child can lose its last direct reference while indirect GPU readers
+    * remain. Only the existing global idle reclaim publishes its range. */
+   {
+      struct reclaim_fixture f={0};
+      struct native_device *d=&f.queue.device;
+      assert(mtx_init(&d->queue_mutex,mtx_plain)==thrd_success);
+      list_inithead(&d->base.mems);d->owner=&f;d->irq_started=true;
+      static const struct aluminos_nvk_completion_event wake={
+         .snapshot=queued_epoch,.wait=queued_wait,.notify=queued_notify};
+      d->irq_event=(struct aluminos_nvk_event_handle){&f,&wake};
+      struct nvkmd_mem *child=reclaim_memory(d,1);
+      memory(child)->slab=&d->slabs[0];
+      d->slabs[0].used[0]=true;
+      nvkmd_mem_unref(child);
+      assert(d->slabs[0].used[0] && d->garbage_count==1 && !f.calls);
+      lock_queue(d);
+      assert(reclaim_locked(d)==VK_SUCCESS);
+      assert(!d->slabs[0].used[0] && !f.calls);
+      unlock_queue(d);mtx_destroy(&d->queue_mutex);
+   }
+
    static const struct aluminos_nvk_completion_event event={
       .snapshot=queued_epoch,.wait=queued_wait,.notify=queued_notify};
    /* Retirement, failed physical free, and loss while references remain. */

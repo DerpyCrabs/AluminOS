@@ -26,6 +26,15 @@ struct native_pending {
    struct nvkmd_mem **refs;
    size_t count;
 };
+/* Fixed global budget: four fully mapped 4 MiB backings, page-granular children.
+ * Occupancy includes garbage until authoritative VM-idle retirement. */
+#define NATIVE_SLAB_PAGES 1024
+#define NATIVE_SLAB_COUNT 4
+struct native_slab {
+   struct aluminos_nvk_memory allocation;
+   unsigned flags, request;
+   bool used[NATIVE_SLAB_PAGES];
+};
 struct native_device {
    struct nvkmd_dev base;
    struct aluminos_nvk_event_handle event,irq_event;
@@ -46,6 +55,7 @@ struct native_device {
    struct native_pending pending[NATIVE_PENDING_CAPACITY];
    unsigned pending_head, pending_length;
    struct list_head views;
+   struct native_slab slabs[NATIVE_SLAB_COUNT];
    struct native_memory *garbage;
    size_t garbage_count;
    uint64_t garbage_bytes;
@@ -55,6 +65,8 @@ struct native_memory {
    struct nvkmd_mem base;
    struct nvkmd_va address;
    struct aluminos_nvk_memory allocation;
+   struct native_slab *slab;
+   uint64_t slab_offset;
    bool scanout, tiled;
    struct native_memory *garbage_next;
 };
@@ -111,7 +123,15 @@ static VkResult reclaim_locked(struct native_device *d)
    assert(!d->pending_length);
    while (d->garbage) {
       struct native_memory *m=d->garbage;
-      if (!d->lost && d->callbacks.free(d->owner,m->allocation.id)!=VK_SUCCESS)
+      if (m->slab && !d->lost) {
+         unsigned first=m->slab_offset/4096, pages=m->allocation.size/4096;
+         assert(first<=NATIVE_SLAB_PAGES && pages<=NATIVE_SLAB_PAGES-first);
+         for (unsigned i=0;i<pages;i++) {
+            assert(m->slab->used[first+i]);
+            m->slab->used[first+i]=false;
+         }
+      }
+      if (!m->slab && !d->lost && d->callbacks.free(d->owner,m->allocation.id)!=VK_SUCCESS)
          d->lost=true;
       d->garbage=m->garbage_next;
       assert(d->garbage_count && d->garbage_bytes>=m->allocation.size);
@@ -120,6 +140,18 @@ static VkResult reclaim_locked(struct native_device *d)
       free(m);
    }
    return d->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+}
+static void release_slabs_locked(struct native_device *d)
+{
+   assert(!d->pending_length && !d->garbage);
+   for (unsigned i=0;i<NATIVE_SLAB_COUNT;i++) {
+      struct native_slab *s=&d->slabs[i];
+      if (s->allocation.id && !d->lost) {
+         for (unsigned p=0;p<NATIVE_SLAB_PAGES;p++) assert(!s->used[p]);
+         if (d->callbacks.free(d->owner,s->allocation.id)!=VK_SUCCESS) d->lost=true;
+      }
+      s->allocation.id=0; /* A lost Rust owner retains quarantined backing. */
+   }
 }
 static bool reclaim_pressure(struct native_device *d)
 {
@@ -307,7 +339,7 @@ VkResult aluminos_nvk_pending_submission(struct nvkmd_dev *dev, uint64_t *serial
 static void free_memory(struct nvkmd_mem *m)
 {
    struct native_device *d = device(m->dev);
-   if (!d->irq_started) {
+   if (!d->irq_started && !memory(m)->slab) {
       /* Synchronous component users have no independently retained worker. */
       if (enter_idle(d)==VK_SUCCESS) {
          if (d->callbacks.free(d->owner,memory(m)->allocation.id)!=VK_SUCCESS) d->lost=true;
@@ -324,7 +356,7 @@ static void free_memory(struct nvkmd_mem *m)
    /* Retained worker is also woken when there will be no further submission.
     * Submission pressure closes admission; allocations already enter_idle.
     * Concurrent final-unrefs consume only already-admitted backing/objects. */
-   d->irq_event.ops->notify(d->irq_event.owner);
+   if (d->irq_event.ops) d->irq_event.ops->notify(d->irq_event.owner);
 }
 static VkResult map_memory(struct nvkmd_mem *m, struct vk_object_base *log,
                           enum nvkmd_mem_map_flags flags, void *fixed, void **out)
@@ -453,14 +485,81 @@ static VkResult allocate_tiled_memory(struct nvkmd_dev *dev, struct vk_object_ba
    unlock_queue(d);
    return VK_SUCCESS;
 }
+/* queue_mutex only: a hit neither observes hardware nor invokes the owner. */
+static VkResult slab_child(struct native_device *d, uint64_t size,
+   uint64_t alignment, enum nvkmd_mem_flags flags, struct nvkmd_mem **out)
+{
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   for (unsigned n=0;n<NATIVE_SLAB_COUNT;n++) {
+      struct native_slab *s=&d->slabs[n];
+      if (!s->allocation.id || s->request!=flags) continue;
+      for (unsigned first=0;first+size/4096<=NATIVE_SLAB_PAGES;first++) {
+         if ((s->allocation.va+first*4096ull)%alignment) continue;
+         unsigned pages=size/4096, i=0;
+         while (i<pages && !s->used[first+i]) i++;
+         if (i!=pages) {first+=i;continue;}
+         struct native_memory *m=calloc(1,sizeof(*m));
+         if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
+         m->slab=s;m->slab_offset=first*4096ull;
+         m->allocation=s->allocation;
+         m->allocation.va+=m->slab_offset;m->allocation.size=size;
+         if (m->allocation.cpu)
+            m->allocation.cpu=(char *)m->allocation.cpu+m->slab_offset;
+         nvkmd_mem_init(&d->base,&m->base,&memory_ops,s->flags,size,4096);
+         m->address=(struct nvkmd_va){.dev=&d->base,.addr=m->allocation.va,
+            .size_B=size,.flags=(s->flags&NVKMD_MEM_GART) ? NVKMD_VA_GART : 0};
+         m->base.va=&m->address;
+         for (i=0;i<pages;i++) s->used[first+i]=true;
+         *out=&m->base;return VK_SUCCESS;
+      }
+   }
+   return VK_NOT_READY;
+}
 static VkResult allocate_memory(struct nvkmd_dev *dev, struct vk_object_base *log,
    uint64_t size, uint64_t alignment, enum nvkmd_mem_flags flags, struct nvkmd_mem **out)
 {
-   VkResult result = enter_idle(device(dev));
-   if (result != VK_SUCCESS) { *out = NULL; return result; }
-   result = allocate_memory_idle(dev, log, size, alignment, flags, out);
-   unlock_queue(device(dev));
-   return result;
+   struct native_device *d=device(dev);
+   *out=NULL;
+   if (!size || size>UINT64_MAX-4095 || (alignment && (alignment&(alignment-1))))
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   /* CPU-addressable storage cannot be registered as a direct display surface.
+    * Keep unmapped image/device-local allocations individually owned. */
+   bool eligible=(flags&(NVKMD_MEM_CAN_MAP|NVKMD_MEM_GART|NVKMD_MEM_COHERENT)) && size<=NATIVE_SLAB_PAGES*4096ull &&
+      (!alignment || !(alignment&(alignment-1))) &&
+      alignment<=NATIVE_SLAB_PAGES*4096ull &&
+      !(flags&~(NVKMD_MEM_LOCAL|NVKMD_MEM_GART|NVKMD_MEM_VRAM|NVKMD_MEM_CAN_MAP|NVKMD_MEM_COHERENT)) &&
+      !((flags&NVKMD_MEM_VRAM) && (flags&(NVKMD_MEM_GART|NVKMD_MEM_CAN_MAP|NVKMD_MEM_COHERENT)));
+   uint64_t rounded=(size+4095)&~UINT64_C(4095);
+   if (alignment<4096) alignment=4096;
+   if (eligible) {
+      lock_queue(d);
+      VkResult hit=slab_child(d,rounded,alignment,flags,out);
+      unlock_queue(d);
+      if (hit!=VK_NOT_READY) return hit;
+   }
+   VkResult result=enter_idle(d);
+   if (result!=VK_SUCCESS) return result;
+   if (eligible) {
+      result=slab_child(d,rounded,alignment,flags,out);
+      if (result!=VK_NOT_READY) {unlock_queue(d);return result;}
+      for (unsigned i=0;i<NATIVE_SLAB_COUNT;i++) {
+         struct native_slab *s=&d->slabs[i];
+         if (s->allocation.id) continue;
+         struct nvkmd_mem *backing=NULL;
+         result=allocate_memory_idle(dev,log,NATIVE_SLAB_PAGES*4096ull,alignment,flags,&backing);
+         if (result==VK_SUCCESS) {
+            struct native_memory *m=memory(backing);
+            s->allocation=m->allocation;s->flags=m->base.flags;s->request=flags;
+            /* This helper has not entered the generic registry. */
+            simple_mtx_destroy(&m->base.map_mutex);free(m);
+            result=slab_child(d,rounded,alignment,flags,out);
+         }
+         if (result==VK_ERROR_OUT_OF_DEVICE_MEMORY || result==VK_ERROR_FEATURE_NOT_PRESENT) break;
+         unlock_queue(d);return result;
+      }
+   }
+   result=allocate_memory_idle(dev,log,size,alignment,flags,out);
+   unlock_queue(d);return result;
 }
 VkResult aluminos_nvk_output_count(struct nvkmd_dev *dev, uint32_t *out)
 {
@@ -522,7 +621,7 @@ VkResult aluminos_nvk_direct_register(struct nvkmd_mem *base,uint32_t output,con
 {
    struct native_device *d=device(base->dev);
    struct native_memory *m=memory(base);
-   if (!context || !info || m->scanout || m->tiled || m->allocation.cpu || info->size>base->size_B)
+   if (!context || !info || m->slab || m->scanout || m->tiled || m->allocation.cpu || info->size>base->size_B)
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    *context=0;
    if (!d->callbacks.direct_register) return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -736,7 +835,7 @@ static VkResult replace_binding_locked(struct nvkmd_va *va, uint64_t offset,
    for (size_t i = 0; i < count; i++) nvkmd_mem_ref(next[i].mem);
    VkResult result = enter_idle(d);
    if (result == VK_SUCCESS) {
-      result = d->callbacks.bind_va(d->owner, v->id, offset, size, mem ? memory(mem)->allocation.id : 0, at);
+      result = d->callbacks.bind_va(d->owner, v->id, offset, size, mem ? memory(mem)->allocation.id : 0, at + (mem ? memory(mem)->slab_offset : 0));
       unlock_queue(d);
    }
    if (result != VK_SUCCESS) {
@@ -1140,6 +1239,9 @@ static void destroy_device(struct nvkmd_dev *dev)
    fprintf(stderr,"AluminOS: GPU queue notifications waits=%llu watchdogs=%llu\n",
       (unsigned long long)atomic_load(&device(dev)->notification_waits),
       (unsigned long long)atomic_load(&device(dev)->notification_watchdogs));
+   lock_queue(device(dev));
+   release_slabs_locked(device(dev));
+   unlock_queue(device(dev));
    if (device(dev)->lost) p->lost = true;
    p->active = false;
    if (device(dev)->owns_physical) free(p);
