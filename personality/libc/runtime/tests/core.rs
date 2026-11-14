@@ -28,6 +28,9 @@ fn exact_free_and_zero_fill() {
     assert_eq!(b.pages.get(), 0);
     assert_eq!(ledger.outstanding(), 1);
     unsafe { ledger.free(p, 4097) }.unwrap();
+    assert_eq!(b.pages.get(), 0); // Unpublished backing is retained separately.
+    assert_eq!(ledger.outstanding(), 0);
+    drop(ledger.retire_cached());
     assert_eq!(b.pages.get(), 1);
     assert_eq!(unsafe { ledger.free(p, 4097) }, Err(Error::Invalid));
 }
@@ -443,16 +446,17 @@ fn immutable_kind_is_cached_but_seek_end_and_stat_observe_live_size() {
     let fd=table.open(&backend,b"file",options(),false,false).unwrap();
     assert_eq!(backend.metadata_calls.get(),0); // Opening adds no metadata RPC.
     assert_eq!(table.seek(&backend,fd,2,SeekFrom::Start),Ok(2));
-    assert_eq!(backend.metadata_calls.get(),1);
+    assert_eq!(backend.metadata_calls.get(),0);
     table.dup2(fd,3,false, |_|{}).unwrap();
     assert_eq!(table.seek(&backend,3,1,SeekFrom::Current),Ok(3));
     assert_eq!(table.seek(&backend,fd,0,SeekFrom::Start),Ok(0));
     let mut out=[0;2];assert_eq!(table.pread(&backend,3,0,&mut out),Ok(2));
     assert_eq!(table.prepare_pwrite(fd,1,2).unwrap().write(&backend,b"XY"),Ok(2));
-    assert_eq!(backend.metadata_calls.get(),1);
+    assert_eq!(backend.metadata_calls.get(),0);
+    assert_eq!(backend.kind_calls.get(),1); // Aliases share immutable type.
     backend.data.borrow_mut().resize(9,0);
     assert_eq!(table.seek(&backend,fd,0,SeekFrom::End),Ok(9));
-    assert_eq!(backend.metadata_calls.get(),2);
+    assert_eq!(backend.metadata_calls.get(),1);
     assert_eq!(table.metadata(&backend,fd).unwrap().length,9);
-    assert_eq!(backend.metadata_calls.get(),3);
+    assert_eq!(backend.metadata_calls.get(),2);
 }

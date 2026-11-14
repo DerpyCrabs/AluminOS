@@ -167,7 +167,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         let result = (|| {
             if let Some(file) = &file {
                 if path.is_empty() { return self.backend.metadata(file) }
-                if self.backend.metadata(file)?.kind != FileKind::Directory { return Err(Error::NotDirectory) }
+                if self.backend.file_kind(file)? != FileKind::Directory { return Err(Error::NotDirectory) }
                 self.backend.relative_metadata(file, path, follow)
             } else { self.backend.path_metadata(&scratch[..length], follow) }
         })();
@@ -348,7 +348,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             })?;
             let result=(||{
                 if let Some(parent)=&parent{
-                    if self.backend.metadata(parent)?.kind!=FileKind::Directory{return Err(Error::NotDirectory)}
+                    if self.backend.file_kind(parent)?!=FileKind::Directory{return Err(Error::NotDirectory)}
                     self.backend.relative_readlink(parent,path,output)
                 }else{self.backend.readlink(if count==0{path}else{&scratch[..count]},output)}
             })();
@@ -378,7 +378,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             })?;
             let result=(||{
                 for parent in [source.as_ref(),destination.as_ref()].into_iter().flatten(){
-                    if self.backend.metadata(parent)?.kind!=FileKind::Directory{return Err(Error::NotDirectory)}
+                    if self.backend.file_kind(parent)?!=FileKind::Directory{return Err(Error::NotDirectory)}
                 }
                 self.backend.rename(source.as_deref(),if old_len==0{old}else{&old_scratch[..old_len]},destination.as_deref(),if new_len==0{new}else{&new_scratch[..new_len]})
             })();
@@ -401,7 +401,7 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             })?;
             let result=(||{
                 if let Some(parent)=&parent{
-                    if self.backend.metadata(parent)?.kind!=FileKind::Directory{return Err(Error::NotDirectory)}
+                    if self.backend.file_kind(parent)?!=FileKind::Directory{return Err(Error::NotDirectory)}
                     self.backend.relative_remove(parent,path,flags==0x200)
                 }else{self.backend.remove(if length==0{path}else{&scratch[..length]},flags==0x200)}
             })();

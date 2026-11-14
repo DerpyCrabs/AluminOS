@@ -38,7 +38,7 @@ impl KindCache {
 }
 fn immutable_kind<B: NativeServices<OwnedFile = F>, F>(kind: &KindCache, backend: &B, file: &F) -> Result<FileKind> {
     if let Some(kind) = kind.get() { return Ok(kind) }
-    Ok(kind.observe(backend.metadata(file)?.kind))
+    Ok(kind.observe(backend.file_kind(file)?))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

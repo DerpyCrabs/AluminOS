@@ -89,6 +89,14 @@ def parse_gpu(serial):
     if progs is not None:report['progs_phases']=progs
     bounds=parse_host_bounds(serial)
     if bounds is not None:report['host_bounds']=bounds
+    origins=parse_gpu_hosts(serial, count)
+    tasks=parse_render_tasks(serial)
+    joins=parse_render_joins(serial, bounds)
+    if any(x is not None for x in (origins,tasks,joins)):
+        if any(x is None for x in (origins,tasks,joins)):
+            raise ValueError('incomplete render correlation capture')
+        report.update(gpu_host_frames=origins,render_tasks=tasks,render_joins=joins)
+        if queue is not None:queue['host_frames']=origins
     return report
 
 
@@ -215,3 +223,78 @@ def parse_host_bounds(serial):
         rows.append(dict(host_frame=int(m[2]),begin_seconds=begin,end_seconds=finish,
                          outer_gap_ms=None if not rows else (begin-rows[-1]['end_seconds'])*1000))
     return rows
+
+
+def _correlation_block(serial, name, header_pattern, limit):
+    lines=serial.splitlines();prefix='timedemo-'+name
+    headers=[x for x in lines if x.startswith(prefix+' ')]
+    terminator=prefix+'-end'
+    row_prefix={'gpu-hosts':'timedemo-gpu-host ', 'render-tasks':'timedemo-render-task ', 'render-joins':'timedemo-render-join '}[name]
+    related=any(x.startswith(prefix) or x.startswith(row_prefix) for x in lines)
+    if not headers:
+        if related:raise ValueError('orphan '+name+' rows')
+        return None
+    m=re.fullmatch(header_pattern,headers[0])
+    if len(headers)!=1 or not m or lines.count(terminator)!=1:
+        raise ValueError('invalid '+name+' report')
+    count=int(m[1]);a=lines.index(headers[0]);b=lines.index(terminator)
+    if not 0<=count<=limit or b-a-1!=count or sum(x.startswith(row_prefix) for x in lines)!=count:
+        raise ValueError(name+' coverage mismatch')
+    return lines[a+1:b]
+
+
+def parse_gpu_hosts(serial, expected):
+    """Explicit origin identity, including warmup/finish submissions without host rows."""
+    rows=_correlation_block(serial,'gpu-hosts',r'timedemo-gpu-hosts samples=(\d+)',65536)
+    if rows is None:return None
+    if len(rows)!=expected:raise ValueError('GPU host coverage mismatch')
+    frames=[]
+    for i,line in enumerate(rows):
+        m=re.fullmatch(r'timedemo-gpu-host (\d+) host_frame=(\d+)',line)
+        if not m or int(m[1])!=i:raise ValueError('invalid GPU host identity')
+        frame=int(m[2])
+        if frames and frame<frames[-1]:raise ValueError('nonmonotonic GPU origins')
+        frames.append(frame)
+    return frames
+
+
+def parse_render_tasks(serial):
+    """Queue-to-start includes worker availability and OS wake/scheduling, not runnable state."""
+    rows=_correlation_block(serial,'render-tasks',
+        r'timedemo-render-tasks count=(\d+) overflow=0 clock=Sys_DoubleTime units=seconds',65536*5)
+    if rows is None:return None
+    result=[];seen=set()
+    for i,line in enumerate(rows):
+        m=re.fullmatch(r'timedemo-render-task (\d+) host_frame=(\d+) task=(begin|setup|draw_done|gui|end) worker=(\d+)'+
+                       ''.join(' '+n+r'=([0-9.]+)' for n in ('assigned','ready','enqueued','start','finish')),line)
+        if not m or int(m[1])!=i:raise ValueError('invalid render task identity')
+        frame=int(m[2]);name=m[3];worker=int(m[4]);v=list(map(float,m.groups()[4:]))
+        if (frame,name) in seen or not all(math.isfinite(x) and x>0 for x in v) or v!=sorted(v):
+            raise ValueError('invalid render task lifecycle')
+        seen.add((frame,name))
+        row=dict(host_frame=frame,task=name,worker=worker)
+        row.update(zip(('assigned_seconds','ready_seconds','enqueued_seconds','start_seconds','finish_seconds'),v))
+        row.update(dependency_ms=(v[1]-v[0])*1000,enqueue_ms=(v[2]-v[1])*1000,
+                   queue_to_start_ms=(v[3]-v[2])*1000,body_ms=(v[4]-v[3])*1000)
+        result.append(row)
+    return result
+
+
+def parse_render_joins(serial, bounds=None):
+    rows=_correlation_block(serial,'render-joins',
+        r'timedemo-render-joins count=(\d+) clock=Sys_DoubleTime units=seconds',65536)
+    if rows is None:return None
+    result=[]
+    for i,line in enumerate(rows):
+        m=re.fullmatch(r'timedemo-render-join (\d+) host_frame=(\d+) begin=([0-9.]+) end=([0-9.]+)',line)
+        if not m or int(m[1])!=i:raise ValueError('invalid render join identity')
+        frame=int(m[2]);a,b=map(float,m.groups()[2:])
+        if not all(math.isfinite(x) for x in (a,b)) or b<a or (a==0)!=(b==0):
+            raise ValueError('invalid render join lifecycle')
+        if result and frame!=result[-1]['host_frame']+1:raise ValueError('render join host coverage')
+        if bounds is not None:
+            if len(bounds)!=len(rows) or frame!=bounds[i]['host_frame'] or (a and
+                (a<bounds[i]['begin_seconds'] or b>bounds[i]['end_seconds'])):
+                raise ValueError('render join outside originating host')
+        result.append(dict(host_frame=frame,begin_seconds=a,end_seconds=b,wait_ms=(b-a)*1000))
+    return result

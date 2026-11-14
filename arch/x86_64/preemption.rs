@@ -21,7 +21,8 @@ pub fn clobber_probe_registers() {
 pub struct Hooks {
     pub prepare: extern "C" fn() -> u32,
     pub suspend: extern "C" fn(),
-    pub finish: extern "C" fn(),
+    /// Return nonzero to retry on the same saved frame before restoring IRQs.
+    pub finish: extern "C" fn() -> u32,
 }
 #[unsafe(no_mangle)]
 static ALUMINOS_PREEMPT_HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(core::ptr::null_mut());
@@ -104,13 +105,17 @@ aluminos_preempt_tail_x86:
     ldmxcsr [rip+aluminos_preempt_mxcsr]
     cld
     mov r13,[rip+ALUMINOS_PREEMPT_HOOKS]
-    call qword ptr [r13]
+2:  call qword ptr [r13]
     test eax,eax
     jz 1f
     sti
     call qword ptr [r13+8]
     cli
     call qword ptr [r13+16]
+    // A coalesced request received while this tail was excluded retries on
+    // this same full-state frame, with IRQs masked and no recursive tail.
+    test eax,eax
+    jnz 2b
 1:  fxrstor64 [rsp]
     mov rsp,r12
     pop r15

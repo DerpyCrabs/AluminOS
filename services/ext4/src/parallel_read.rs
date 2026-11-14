@@ -50,6 +50,7 @@ impl<D:BlockDevice> Batch<D>{
         let Some((sector,sectors))=lane.handle.reader.device.request else{return false};
         !self.lanes.iter().any(|other|other.submitted&&other.handle.reader.device.request.is_some_and(|(s,n)|s<sector+u64::from(sectors)&&sector<s+u64::from(n)))
     }
+    pub fn only_background_reads(&self)->bool{!self.lanes.is_empty()&&self.lanes.iter().all(|l|l.token==0)}
     pub fn has_background_reads(&self)->bool{self.lanes.iter().any(|l|l.token==0)}
     pub fn cancel_background_reads(&mut self){
         self.lanes.retain_mut(|lane|{
@@ -129,6 +130,8 @@ impl<D:BlockDevice> Batch<D>{
         let Some(bytes)=self.lanes[index].handle.poll_read()? else{return Ok(None)};
         let lane=self.lanes.remove(index);let (_,_,mut file)=park(lane.handle)?;
         self.cursor=if self.lanes.is_empty(){0}else{index%self.lanes.len()};
+        // Detached speculation never publishes a descriptor index: ordinary
+        // close may already have removed/swapped that table entry.
         if lane.token==0 {return Ok(None)}
         if let Some((offset,length))=lane.ahead {
             if length!=0&&length<=128*1024&&!self.has_background_reads()&&self.lanes.try_reserve(1).is_ok() {

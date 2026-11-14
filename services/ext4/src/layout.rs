@@ -13,6 +13,11 @@ unsafe extern "C" {
 #[derive(Debug)]
 pub struct ReservedRanges { pub(crate) journal:u32, pub(crate) inodes:u32, blocks:u64, ranges:Arc<Vec<(u64,u64)>> }
 impl ReservedRanges {
+    #[cfg(test)]
+    pub(crate) fn lookup_fixture()->Self {
+        Self{journal:8,inodes:128,blocks:1024,ranges:Arc::new(Vec::new())}
+    }
+
     pub(crate) fn try_copy(&self)->Result<Self,Error>{
         Ok(Self{journal:self.journal,inodes:self.inodes,blocks:self.blocks,ranges:self.ranges.clone()})
     }

@@ -137,7 +137,12 @@ impl<D:BlockDevice> Owner<D> {
     pub fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
         if !self.finished.is_empty(){return Ok(crate::ProgressState::Ready)}
         if self.failed{return Err(Error::State)}
-        if self.active.is_none()&&self.reads.is_empty()&&!self.has_background_reads(){return Ok(crate::ProgressState::Ready)}
+        if self.active.is_none()&&self.reads.is_empty(){
+            if !self.has_background_reads(){return Ok(crate::ProgressState::Ready)}
+            if let Some(Queued{request:Request::Close(file),..})=self.queued.front(){
+                if self.session.can_close_while_background(*file)!=Ok(false){return Ok(crate::ProgressState::Ready)}
+            }
+        }
         self.session.prepare_progress()
     }
     /// Arm pending reads without consuming their completion. True keeps the
@@ -250,7 +255,7 @@ impl<D:BlockDevice> Owner<D> {
     }
     fn poll_reads(&mut self)->bool{
         // Only the consecutive read prefix may overlap. Every other request is
-        // an ordering barrier, including close, permissions and namespace work.
+        // an ordering barrier for demand reads, including close and mutations.
         while self.reads.len()<crate::MAX_PARALLEL_READS {
             let Some(Queued{id,charge,request:Request::Read{file,offset,length}})=self.queued.front()else{break};
             let (id,charge,file,offset,length)=(*id,*charge,*file,*offset,*length);
@@ -261,6 +266,20 @@ impl<D:BlockDevice> Owner<D> {
                 Ok(())=>{self.queued.pop_front();self.reads.push((id,charge));self.read_stats.started=self.read_stats.started.saturating_add(1);self.read_stats.peak_active=self.read_stats.peak_active.max(self.reads.len());},
                 Err(Error::Io(aluminos_block::Error::Busy))=>break,
                 Err(e)=>{self.queued.pop_front();self.finished.push_back(Finished{id,charge,result:Err(e)});return true},
+            }
+        }
+        // A speculative lane owns its snapshot, not the descriptor table.
+        // Once all demand indices have retired, ordinary close can acknowledge
+        // without cancelling that work. Reclaiming an orphan remains a barrier.
+        if self.reads.is_empty(){
+            if let Some(Queued{id,charge,request:Request::Close(file)})=self.queued.front(){
+                let (id,charge,file)=(*id,*charge,*file);
+                let result=self.session.close_while_background(file);
+                if !matches!(result,Ok(false)){
+                    self.queued.pop_front();
+                    self.finished.push_back(Finished{id,charge,result:result.map(|_|SessionEvent::Closed(file))});
+                    return true
+                }
             }
         }
         if self.queued.front().is_some_and(|q|!matches!(q.request,Request::Read{..})){

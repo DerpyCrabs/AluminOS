@@ -19,7 +19,8 @@ pub fn clobber_probe_registers() {
 pub struct Hooks {
     pub prepare:extern "C" fn()->u32,
     pub suspend:extern "C" fn(),
-    pub finish:extern "C" fn(),
+    /// Nonzero retries on the same saved frame while IRQs remain masked.
+    pub finish:extern "C" fn()->u32,
 }
 #[unsafe(no_mangle)]
 static ALUMINOS_PREEMPT_HOOKS:AtomicPtr<Hooks>=AtomicPtr::new(core::ptr::null_mut());
@@ -120,7 +121,7 @@ aluminos_preempt_tail_arm:
     adrp x19,ALUMINOS_PREEMPT_HOOKS
     add x19,x19,:lo12:ALUMINOS_PREEMPT_HOOKS
     ldar x19,[x19]
-    ldr x0,[x19]
+2:  ldr x0,[x19]
     blr x0
     cbz w0,1f
     msr daifclr,#2
@@ -129,6 +130,7 @@ aluminos_preempt_tail_arm:
     msr daifset,#2
     ldr x0,[x19,#16]
     blr x0
+    cbnz w0,2b
 1:  add x2,sp,#768
     ldp x0,x1,[x2]
     msr fpcr,x0

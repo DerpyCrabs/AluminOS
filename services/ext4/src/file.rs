@@ -20,25 +20,25 @@ enum State<D:BlockDevice> { Layout(InspectLayout<D>), Inode(ReadInode<D>,Reserve
 /// journal format/recovery and directory resolution are still separate gates.
 /// The same device owner moves through every stage; callers cannot mix a layout
 /// from one volume with an inode from another.
-pub struct InspectFile<D:BlockDevice> {state:State<D>,number:u32,superblock:Vec<u8>,directory:bool,context:Option<(u32,u32)>,owned:Option<Vec<u8>>}
+pub struct InspectFile<D:BlockDevice> {state:State<D>,number:u32,superblock:ReadBuffer,directory:bool,context:Option<(u32,u32)>,owned:Option<Vec<u8>>}
 impl<D:BlockDevice> InspectFile<D> {
-    pub(crate) fn from_inode(device:D,ranges:ReservedRanges,inode:Inode,superblock:Vec<u8>)->Result<Self,Error>{Self::resolved(device,ranges,inode,superblock,true)}
-    pub(crate) fn resolved(device:D,ranges:ReservedRanges,inode:Inode,superblock:Vec<u8>,directory:bool)->Result<Self,Error>{
+    pub(crate) fn from_inode(device:D,ranges:ReservedRanges,inode:Inode,superblock:impl Into<ReadBuffer>)->Result<Self,Error>{Self::resolved(device,ranges,inode,superblock,true)}
+    pub(crate) fn resolved(device:D,ranges:ReservedRanges,inode:Inode,superblock:impl Into<ReadBuffer>,directory:bool)->Result<Self,Error>{
         let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
         if inode.mode&0xf000!=if directory{0x4000}else{0x8000}||inode.flags&0x80000==0||directory&&inode.flags&(0x1000|0x800|0x40000000|0x10000000)!=0||depth>5{return Err(Error::Unsupported)}
         if directory&&(inode.size==0||inode.size%4096!=0){return Err(Error::Corrupt)}
         let number=inode.number;let context=Some((inode.seed,inode.flags));
         let reader=Reading{device,inode,ranges,root_depth:depth,depth,parent:0,logical:0,limit:1u64<<32,pending:None,last_data:None,full_blocks:false,batch_blocks:1,cache:Vec::new(),reserving:false,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()};
-        Ok(Self{state:State::Reading(reader),number,superblock,directory,context,owned:None})
+        Ok(Self{state:State::Reading(reader),number,superblock:superblock.into(),directory,context,owned:None})
     }
-    pub fn start(device:D,number:u32)->Result<Self,Error> {Ok(Self{state:State::Layout(InspectLayout::start(device)?),number,superblock:Vec::new(),directory:false,context:None,owned:None})}
+    pub fn start(device:D,number:u32)->Result<Self,Error> {Ok(Self{state:State::Layout(InspectLayout::start(device)?),number,superblock:Vec::new().into(),directory:false,context:None,owned:None})}
     pub(crate) fn directory(device:D,number:u32)->Result<Self,Error> {
         let mut reader=Self::start(device,number)?;reader.directory=true;Ok(reader)
     }
     pub(crate) fn admitted_directory(device:D,ranges:ReservedRanges,number:u32)->Result<Self,Error> {
         if number==ranges.journal{return Err(Error::Unsupported);}
         Ok(Self{state:State::Inode(ReadInode::start(device,number)?,ranges,false),number,
-            superblock:Vec::new(),directory:true,context:None,owned:None})
+            superblock:Vec::new().into(),directory:true,context:None,owned:None})
     }
     /// Read namespace metadata under the session's durable journal authority.
     /// No dirty image is admitted by the public clean mount entry points.
@@ -46,7 +46,7 @@ impl<D:BlockDevice> InspectFile<D> {
         if number==ranges.journal{return Err(Error::Unsupported)}
         let mut actual=Vec::new();actual.try_reserve_exact(journal.superblock.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;actual.extend_from_slice(&journal.superblock);
         let reader=ReadInode::start_owned(device,number,&actual,false)?;
-        Ok(Self{state:State::Inode(reader,ranges,false),number,superblock:Vec::new(),directory:true,context:None,owned:Some(actual)})
+        Ok(Self{state:State::Inode(reader,ranges,false),number,superblock:Vec::new().into(),directory:true,context:None,owned:Some(actual)})
     }
     pub(crate) fn into_admitted(self)->Result<(D,ReservedRanges),Error> {
         let State::Finished(device,ranges)=self.state else {return Err(Error::State);};
@@ -66,11 +66,11 @@ impl<D:BlockDevice> InspectFile<D> {
         let reader=if let Some(actual)=&self.owned{ReadInode::start_owned(device,number,actual,false)?}else{ReadInode::start(device,number)?};
         Ok(Self{state:State::Inode(reader,ranges,false),number,superblock:self.superblock,directory,context:None,owned:self.owned})
     }
-    pub(crate) fn poll_resolve_root(&mut self)->Result<Option<(D,ReservedRanges,Inode,Vec<u8>)>,Error>{
+    pub(crate) fn poll_resolve_root(&mut self)->Result<Option<(D,ReservedRanges,Inode,ReadBuffer)>,Error>{
         if !self.directory{return Err(Error::State)}
         if matches!(&self.state,State::Reading(reader) if !reader.reserving){
             let State::Reading(reader)=core::mem::replace(&mut self.state,State::Terminal)else{unreachable!()};
-            return Ok(Some((reader.device,reader.ranges,reader.inode,core::mem::take(&mut self.superblock))))
+            return Ok(Some((reader.device,reader.ranges,reader.inode,core::mem::replace(&mut self.superblock,Vec::new().into()))))
         }
         if self.poll()?.is_some(){return Err(Error::State)}Ok(None)
     }
@@ -110,7 +110,7 @@ impl<D:BlockDevice> InspectFile<D> {
                 None=>{self.state=State::Layout(op);Ok(None)},
                 Some(ranges)=>{
                     if self.number==ranges.journal {return Err(Error::Unsupported);}
-                    let (device,superblock)=op.into_parts();self.superblock=superblock;
+                    let (device,superblock)=op.into_parts();self.superblock=superblock.into();
                     self.state=State::Inode(ReadInode::start(device,ranges.journal)?,ranges,true);Ok(None)
                 },
             },
@@ -133,7 +133,7 @@ impl<D:BlockDevice> InspectFile<D> {
                     if directory {self.context=Some((inode.seed,inode.flags));}
                     let limit=if reserving {inode.size/4096} else {1u64<<32};
                     let (device,superblock)=op.into_parts();
-                    if self.superblock.is_empty(){self.superblock=superblock;}
+                    if self.superblock.is_empty(){self.superblock=superblock.into();}
                     self.state=State::Reading(Reading{device,inode,ranges,root_depth,depth:root_depth,parent:0,logical:0,limit,pending:None,last_data:None,full_blocks:false,batch_blocks:1,cache:Vec::new(),reserving,journal_start:None,reserved:Vec::new(),nodes:Vec::new(),journal_map:Vec::new()});Ok(None)
                 }
             },

@@ -491,20 +491,35 @@ impl<D:BlockDevice> ReadSession<D> {
         }
         self.state=State::Reading(handle,index);Ok(())
     }
+    fn final_orphan(&self,index:usize)->Option<(u32,u64,u32)>{
+        let number=self.files[index].file.as_ref()?.inode.number;
+        let orphan=self.orphans.iter().find(|&&(n,_,_)|n==number).copied()?;
+        if self.files.iter().enumerate().any(|(i,e)|i!=index&&e.file.as_ref().is_some_and(|p|p.inode.number==number)){return None}
+        Some(orphan)
+    }
+    /// Speculation owns its inode/ranges snapshot independently of descriptor
+    /// lifetime. With no demand indices live, ordinary close can retire a file
+    /// while those reads continue. Final orphan close still needs the device.
+    pub(crate) fn can_close_while_background(&self,id:FileId)->Result<bool,Error>{
+        if !matches!(&self.state,State::Parallel(batch) if batch.only_background_reads()){return Ok(false)}
+        Ok(self.final_orphan(self.index(id)?).is_none())
+    }
+    pub(crate) fn close_while_background(&mut self,id:FileId)->Result<bool,Error>{
+        if !self.can_close_while_background(id)?{return Ok(false)}
+        let index=self.index(id)?;
+        self.files.swap_remove(index);Ok(true)
+    }
     /// Ordinary closes complete immediately. Closing the final orphan alias
     /// starts journaled reclamation; poll until Closed before releasing the
     /// session. Errors poison the owner and never publish clean completion.
     pub fn close(&mut self,id:FileId)->Result<(),Error> {
         if !matches!(self.state,State::Idle(..)){return Err(Error::State);}
         let index=self.index(id)?;
-        if let Some(&(number,seconds,ns))=self.orphans.iter().find(|&&(n,_,_)|self.files[index].file.as_ref().is_some_and(|p|p.inode.number==n)) {
-            if self.files[index].file.as_ref().is_some_and(|p|p.inode.number==number)&&
-               !self.files.iter().enumerate().any(|(i,e)|i!=index&&e.file.as_ref().is_some_and(|p|p.inode.number==number)) {
-                self.invalidate_read_state();
-                let State::Idle(device,_)=core::mem::replace(&mut self.state,State::Failed) else{unreachable!()};
-                let owner=self.journal.take().ok_or(Error::State)?.bind(device);
-                self.state=State::Reclaiming(crate::ReclaimOrphan::selected(owner,number,64,seconds,ns)?,id);return Ok(())
-            }
+        if let Some((number,seconds,ns))=self.final_orphan(index){
+            self.invalidate_read_state();
+            let State::Idle(device,_)=core::mem::replace(&mut self.state,State::Failed) else{unreachable!()};
+            let owner=self.journal.take().ok_or(Error::State)?.bind(device);
+            self.state=State::Reclaiming(crate::ReclaimOrphan::selected(owner,number,64,seconds,ns)?,id);return Ok(())
         }
         self.files.swap_remove(index);Ok(())
     }

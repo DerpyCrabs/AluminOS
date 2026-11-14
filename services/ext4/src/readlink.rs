@@ -19,8 +19,8 @@ impl<D:BlockDevice> ReadLink<D>{
         let reader=if let Some(j)=journal{ReadInode::start_owned(device,number,&j.superblock,false)?}else{ReadInode::start(device,number)?};
         Ok(Self{reader:Some(reader),device:None,ranges:Some(ranges),physical:0,length:0,done:false,inline:None})
     }
-    pub(crate) fn from_inode(device:D,ranges:ReservedRanges,inode:crate::Inode,s:Vec<u8>)->Result<Self,Error>{
-        let mut op=Self{reader:None,device:Some(device),ranges:Some(ranges),physical:0,length:0,done:false,inline:None};op.admit(inode,&s)?;Ok(op)
+    pub(crate) fn from_inode(device:D,ranges:ReservedRanges,inode:crate::Inode,s:&[u8])->Result<Self,Error>{
+        let mut op=Self{reader:None,device:Some(device),ranges:Some(ranges),physical:0,length:0,done:false,inline:None};op.admit(inode,s)?;Ok(op)
     }
     fn admit(&mut self,inode:crate::Inode,s:&[u8])->Result<(),Error>{
         if inode.mode&0xf000!=0xa000{self.done=true;return Err(Error::NotSymlink)}

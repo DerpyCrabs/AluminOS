@@ -11,7 +11,7 @@ use core::{
     marker::PhantomPinned,
     num::NonZeroU64,
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 include!(concat!(env!("OUT_DIR"), "/backend.rs"));
 
@@ -292,6 +292,7 @@ pub struct Scheduler<'a, H: Host> {
     running: Cell<bool>,
     dispatched: Cell<bool>,
     task_active: Cell<bool>,
+    deferred_preemption: AtomicBool,
     shared: Option<(Arc<wait::WaitDomain>, usize)>,
     _pin: PhantomPinned,
 }
@@ -348,6 +349,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
             running: Cell::new(false),
             dispatched: Cell::new(false),
             task_active: Cell::new(false),
+            deferred_preemption: AtomicBool::new(false),
             shared,
             core: UnsafeCell::new(Core {
                 slots,
@@ -600,6 +602,9 @@ impl<'a, H: Host> Scheduler<'a, H> {
             s.state = state;
             (&mut s.context as *mut _, &c.dispatcher as *const _)
         });
+        // This transition already dispatches peers; it satisfies every
+        // reschedule request retained before the switch, including exclusions.
+        self.take_deferred_preemption();
         self.leaving_task();
         unsafe {
             (*self.core.get()).transfer = Some(mask);
@@ -611,6 +616,17 @@ impl<'a, H: Host> Scheduler<'a, H> {
         self.task_active.set(false);
         self.host.task_running(false);
     }
+    /// Retain a reschedule rejected by a temporary native-operation exclusion.
+    pub fn defer_preemption(&self) {
+        // Exclusion callbacks cannot enter Host::disable while an owned native
+        // operation is active. Recording a coalesced request needs no Core borrow.
+        self.deferred_preemption.store(true,Ordering::Release);
+    }
+    /// Consume at an explicit safe operation exit, before a normal yield, or
+    /// after the architecture tail has removed its recursive-entry exclusion.
+    pub fn take_deferred_preemption(&self) -> bool {
+        self.deferred_preemption.swap(false,Ordering::AcqRel)
+    }
     /// Admit a reschedule tail on the interrupted task's own stack, after IRQ
     /// acknowledgement and full architectural register preservation. The tail
     /// calls this with raw local IRQs masked and no Host mask token outstanding.
@@ -620,7 +636,9 @@ impl<'a, H: Host> Scheduler<'a, H> {
         self.locked(|c| {
             if !self.task_active.get() { return false; }
             let slot=c.slots[c.current.expect("active task")].as_mut().unwrap();
-            if !matches!(slot.state,State::Running) || slot.preemption_tail { return false; }
+            if !matches!(slot.state,State::Running) { return false; }
+            if slot.preemption_tail {self.defer_preemption();return false;}
+            self.take_deferred_preemption();
             slot.preemption_tail=true;
             true
         })
@@ -637,13 +655,16 @@ impl<'a, H: Host> Scheduler<'a, H> {
     /// Called after the same tail resumes and masks raw IRQs, immediately before
     /// restoring the interrupted register/flags image. The flag belongs to the
     /// task, so another task remains preemptible while this one is suspended.
-    pub fn finish_preemption(&self) {
+    /// True requests another prepare/suspend cycle on the same saved frame;
+    /// the caller must keep raw IRQs masked between finish and retry.
+    pub fn finish_preemption(&self) -> bool {
         self.locked(|c| {
             assert!(self.task_active.get(),"preemption return on dispatcher");
             let slot=c.slots[c.current.unwrap()].as_mut().unwrap();
             assert!(slot.preemption_tail,"unprepared preemption return");
             slot.preemption_tail=false;
         });
+        self.take_deferred_preemption()
     }
     extern "C" fn entry(pointer: usize) -> ! {
         // C ABI is a hard no-unwind boundary. Foreign exceptions prohibited.

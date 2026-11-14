@@ -14,7 +14,8 @@ fn aligned_allocation_preserves_exact_size_zeroing_and_pins() {
     let pin=l.pin(p.as_ptr() as usize,4097).unwrap().unwrap();
     assert_eq!(unsafe {l.free(p,4097)},Err(Error::Busy));
     l.unpin(pin).unwrap();unsafe {l.free(p,4097)}.unwrap();
-    assert_eq!(b.pages.get(),1);assert_eq!(l.outstanding(),0);
+    assert_eq!(b.pages.get(),0);assert_eq!(l.outstanding(),0);
+    drop(l.retire_cached());assert_eq!(b.pages.get(),1);
     assert_eq!(unsafe {l.free(p,4097)},Err(Error::Invalid));
 }
 #[test]
@@ -60,5 +61,67 @@ fn pinned_owner_keeps_slot_across_other_owner_retirement_and_reuse() {
     assert_eq!(l.pin(kept.as_ptr() as usize+4096,2),Err(Error::Invalid));
     l.unpin(pin).unwrap();
     for p in pointers {unsafe{l.free(p,4097)}.unwrap();}
-    assert_eq!(l.outstanding(),0);assert_eq!(b.pages.get(),255);
+    assert_eq!(l.outstanding(),0);assert_eq!(b.pages.get(),223);
+    drop(l.retire_cached());assert_eq!(b.pages.get(),239);
+}
+
+#[test]
+fn retired_backing_reuses_exact_pages_and_alignment_with_full_zeroing() {
+    let b=Backend::new();let mut l=Ledger::<Pages,1>::default();
+    let p=l.allocate_aligned(&b,4097,262144).unwrap();
+    unsafe { p.as_ptr().write_bytes(0xa5,8192); l.free(p,4097).unwrap(); }
+    assert_eq!(l.outstanding(),0);assert_eq!(b.pages.get(),0);
+    assert_eq!(unsafe {l.free(p,4097)},Err(Error::Invalid));
+    // Force any native preparation to fail: a successful identical geometry
+    // allocation must reuse its retained owner, not merely reuse a VA number.
+    b.fail.set(true);
+    assert_eq!(l.allocate_aligned(&b,4096,262144),Err(Error::Exhausted));
+    assert_eq!(l.allocate_aligned(&b,8192,4096),Err(Error::Exhausted));
+    for requested in [8191,4097,8192] {
+        let q=l.allocate_aligned(&b,requested,262144).unwrap();
+        assert_eq!(q,p);assert_eq!(l.outstanding(),1);
+        assert!(unsafe {std::slice::from_raw_parts(q.as_ptr(),8192)}.iter().all(|v|*v==0));
+        assert_eq!(l.allocate_aligned(&b,requested,262144),Err(Error::Exhausted));
+        let pin=l.pin(q.as_ptr() as usize,requested).unwrap().unwrap();
+        assert_eq!(unsafe {l.free(q,requested)},Err(Error::Busy));
+        l.unpin(pin).unwrap();
+        unsafe {q.as_ptr().write_bytes(0xff,8192);l.free(q,requested).unwrap();}
+    }
+    drop(l.retire_cached());assert_eq!(b.pages.get(),1);
+    drop(l.retire_cached());assert_eq!(b.pages.get(),1);
+    assert_eq!(l.allocate_aligned(&b,8192,262144),Err(Error::Exhausted));
+}
+
+#[test]
+fn entry_bound_evicts_oldest_without_consuming_live_capacity_or_aliasing() {
+    let b=Backend::new();let mut l=Ledger::<Pages,32>::default();
+    let pointers=(0..CACHE_ENTRIES+1).map(|_|l.allocate(&b,PAGE_BYTES).unwrap()).collect::<Vec<_>>();
+    for p in &pointers {unsafe {l.free(*p,PAGE_BYTES).unwrap();}}
+    assert_eq!(l.outstanding(),0);assert_eq!(b.pages.get(),1);
+    b.fail.set(true);
+    let live=(0..CACHE_ENTRIES).map(|_|l.allocate(&b,PAGE_BYTES).unwrap()).collect::<Vec<_>>();
+    assert_eq!(live,pointers[1..]); // FIFO retention, not reuse of the evicted owner.
+    for (i,p) in live.iter().enumerate() {assert!(!live[..i].contains(p));}
+    assert_eq!(l.allocate(&b,PAGE_BYTES),Err(Error::Exhausted));
+    drop(l.retire_cached());assert_eq!(b.pages.get(),1); // Live owners are untouched.
+    for p in live {unsafe {l.free(p,PAGE_BYTES).unwrap();}}
+    drop(l.retire_cached());assert_eq!(b.pages.get(),CACHE_ENTRIES+1);
+}
+
+#[test]
+fn byte_bound_and_oversized_owner_retire_while_live_pins_survive_cache_drain() {
+    let b=Backend::new();let mut l=Ledger::<Pages,4>::default();
+    let bytes=CACHE_BYTES/2+PAGE_BYTES;
+    let first=l.allocate(&b,bytes).unwrap();let second=l.allocate(&b,bytes).unwrap();
+    unsafe {l.free(first,bytes).unwrap();l.free(second,bytes).unwrap();}
+    assert_eq!(b.pages.get(),1); // Two entries fit; their aggregate bytes do not.
+    let large=l.allocate(&b,CACHE_BYTES+PAGE_BYTES).unwrap();
+    unsafe {l.free(large,CACHE_BYTES+PAGE_BYTES).unwrap();}
+    assert_eq!(b.pages.get(),2); // Oversized owners never enter the cache.
+    let pinned=l.allocate(&b,1).unwrap();let pin=l.pin(pinned.as_ptr() as usize,1).unwrap().unwrap();
+    drop(l.retire_cached());assert_eq!(b.pages.get(),3);assert_eq!(l.outstanding(),1);
+    unsafe {pinned.as_ptr().write(9);assert_eq!(pinned.as_ptr().read(),9);}
+    assert_eq!(unsafe {l.free(pinned,1)},Err(Error::Busy));l.unpin(pin).unwrap();
+    unsafe {l.free(pinned,1).unwrap();}
+    drop(l.retire_cached());assert_eq!(b.pages.get(),4);
 }

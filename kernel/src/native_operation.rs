@@ -2,7 +2,7 @@
 //! No scheduling, foreign calls or borrowed mutable service recovery in a scope.
 #![forbid(unsafe_code)]
 use alloc::boxed::Box;
-use aluminos_scheduler::Scheduler;
+use aluminos_scheduler::{Scheduler,Thread};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use crate::arch;
 
@@ -54,6 +54,11 @@ where F: FnOnce() -> T + Send + 'static, T: Send + 'static {
     b.panicking.store(false, Ordering::Release);
     b.task.store(0, Ordering::Release);
     assert_eq!(scheduler.current_id(), id, "native operation task changed");
+    // The operation and panic-payload destructors have returned, and the scope
+    // no longer excludes task switches. No borrowed operation state or mask
+    // crosses this explicit scheduling boundary.
+    assert_eq!(arch::runtime::host_mask_depth(),0,"native operation exit masked");
+    if scheduler.take_deferred_preemption(){scheduler.yield_now();}
     result
 }
 /// Called before the legacy global panic state is touched. Any failure outside

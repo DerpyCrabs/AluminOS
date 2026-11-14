@@ -1,4 +1,5 @@
 import os
+import fcntl
 from pathlib import Path
 import struct
 import subprocess
@@ -6,7 +7,33 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import zlib
-from image import check_tools, boot_files, create, tables, extract_root, SECTOR, ESP_TYPE, DATA_TYPE
+from image import (check_tools, boot_files, create, tables, extract_root, SECTOR, ESP_TYPE, DATA_TYPE,
+                   configure_raw_image, filesystem_magic, file_flags, BTRFS_SUPER_MAGIC,
+                   FS_COMPR_FL, FS_NOCOMP_FL, FS_NOCOW_FL)
+
+
+def mapped_extent_flags(fd):
+    """Read FIEMAP after sync; retained images themselves are never modified."""
+    start = 0
+    length = os.fstat(fd).st_size
+    flags = []
+    while start < length:
+        mapping = bytearray(32 + 64 * 56)
+        struct.pack_into('=QQIIII', mapping, 0, start, length-start, 1, 0, 64, 0)
+        fcntl.ioctl(fd, 0xc020660b, mapping, True)  # FS_IOC_FIEMAP, FIEMAP_FLAG_SYNC
+        count = struct.unpack_from('=I', mapping, 20)[0]
+        if not count:
+            break
+        for index in range(count):
+            logical, _, size, _, _, attributes, _, _, _ = struct.unpack_from('=QQQQQIIII', mapping, 32+index*56)
+            flags.append(attributes)
+        following = logical + size
+        if following <= start:
+            raise AssertionError('FIEMAP did not advance')
+        start = following
+        if attributes & 1:  # FIEMAP_EXTENT_LAST
+            break
+    return flags
 
 
 class ImageTests(unittest.TestCase):
@@ -30,6 +57,67 @@ class ImageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'missing GPT image tools'):
                 create(self.fat,self.root,self.output)
         self.assertFalse(self.output.exists())
+
+    def test_other_filesystems_preserve_storage_defaults_without_inode_ioctls(self):
+        with self.output.open('xb') as stream:
+            with patch('image.filesystem_magic', return_value=0xef53), patch('image.file_flags') as flags:
+                policy = configure_raw_image(stream.fileno())
+            flags.assert_not_called()
+            self.assertEqual(policy['compression'], 'unchanged-non-btrfs')
+            self.assertEqual(stream.tell(), 0)
+
+    def test_btrfs_policy_failure_aborts_image_before_any_bytes_are_written(self):
+        with patch('image.filesystem_magic', return_value=BTRFS_SUPER_MAGIC), \
+             patch('image.file_flags', side_effect=PermissionError('inode flags denied')):
+            with self.assertRaisesRegex(RuntimeError, 'Btrfs compression'):
+                create(self.fat, self.root, self.output)
+        self.assertTrue(self.output.exists())
+        self.assertEqual(self.output.stat().st_size, 0)
+        self.assertEqual(self.output.stat().st_blocks, 0)
+
+    def test_storage_policy_refuses_existing_nonempty_raw_images(self):
+        self.output.write_bytes(b'existing retained evidence')
+        with self.output.open('r+b') as stream:
+            with self.assertRaisesRegex(ValueError, 'empty regular file'):
+                configure_raw_image(stream.fileno())
+        self.assertEqual(self.output.read_bytes(), b'existing retained evidence')
+
+    def test_btrfs_image_has_no_compressed_extents_and_retains_cow_and_checksums(self):
+        directory = os.open(self.work, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if filesystem_magic(directory) != BTRFS_SUPER_MAGIC:
+                self.skipTest('real compression regression requires Btrfs')
+            inherited = file_flags(directory)
+            if inherited & FS_NOCOW_FL:
+                self.skipTest('test directory disables CoW; cannot qualify compressed CoW storage')
+            file_flags(directory, (inherited & ~FS_NOCOMP_FL) | FS_COMPR_FL)
+        finally:
+            os.close(directory)
+        # Establish that this actual host compresses newly inherited files.
+        # Otherwise absence of encoded extents would not exercise the defect.
+        with (self.work/'compressed-control.raw').open('xb') as stream:
+            self.assertTrue(file_flags(stream.fileno()) & FS_COMPR_FL)
+            stream.write(b'compressible raw-image fixture\n' * 65536)
+            stream.flush();os.fsync(stream.fileno())
+            control = mapped_extent_flags(stream.fileno())
+        self.assertTrue(any(flags & 8 for flags in control), 'control must contain FIEMAP_EXTENT_ENCODED')
+        layout = create(self.fat, self.root, self.output)
+        self.assertEqual(layout['host_image_policy']['compression'], 'disabled')
+        with self.output.open('rb') as stream:
+            flags = file_flags(stream.fileno())
+            self.assertTrue(flags & FS_NOCOMP_FL)
+            self.assertFalse(flags & (FS_COMPR_FL | FS_NOCOW_FL))
+            extents = mapped_extent_flags(stream.fileno())
+            self.assertTrue(extents)
+            self.assertFalse(any(flags & 8 for flags in extents), 'raw image must not contain encoded extents')
+            stream.seek(layout['root']['start'] * SECTOR)
+            self.assertEqual(stream.read(self.root.stat().st_size), self.root.read_bytes())
+        extracted = self.work/'extracted-uncompressed.raw'
+        extract_root(self.output, layout, extracted)
+        self.assertEqual(extracted.read_bytes(), self.root.read_bytes())
+        with extracted.open('rb') as stream:
+            self.assertTrue(file_flags(stream.fileno()) & FS_NOCOMP_FL)
+            self.assertFalse(any(flags & 8 for flags in mapped_extent_flags(stream.fileno())))
 
     def test_primary_backup_crc_and_nonoverlapping_partitions(self):
         regions, layout = tables(131072, 262144, 'fixture')

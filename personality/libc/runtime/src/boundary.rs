@@ -104,7 +104,11 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         self.check();
         code((|| {
             let p = NonNull::new(p.cast()).ok_or(Error::Invalid)?;
-            self.memory(|s| unsafe { s.memory.free(p, size) })
+            // Native unmap/frame retirement may schedule; detach under the
+            // ledger lock and release evicted backing after leaving it.
+            let retired = self.memory(|s| unsafe { s.memory.retire(p, size) })?;
+            drop(retired);
+            Ok(())
         })())
     }
     pub unsafe fn open(&self, path: *const c_char, flags: i32, mode: u32, out: *mut i32) -> i32 {

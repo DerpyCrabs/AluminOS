@@ -4253,10 +4253,21 @@ fn owner_parallel_reads_complete_out_of_order_and_mutations_are_barriers(){
 // Return after the demand reply, while its speculative successor still belongs
 // to the owner. Tests below must drive that work without another client read.
 fn owner_with_pending_readahead()->(aluminos_ext4::owner::Owner<Disk>,aluminos_ext4::FileId,Rc<RefCell<State>>,Vec<u8>){
+    owner_with_pending_readahead_orphan(false)
+}
+fn owner_with_pending_readahead_orphan(orphan:bool)->(aluminos_ext4::owner::Owner<Disk>,aluminos_ext4::FileId,Rc<RefCell<State>>,Vec<u8>){
     use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
     let (disk,state,expected)=contiguous_regular_file_size(16384);
     let (session,file)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
-    let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+    let mut session=session.into_writable().ok().unwrap();
+    if orphan{
+        session.open_directory("/").unwrap();
+        let SessionEvent::Opened(root,_)=session_event(&mut session)else{panic!("root")};
+        session.unlink(root,"batch-data",123456791,0).unwrap();
+        assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+        session.close(root).unwrap();
+    }
+    let mut owner=Owner::new(session).ok().unwrap();
     let ticket=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
     for _ in 0..10000{
         owner.poll();
@@ -4289,7 +4300,7 @@ fn owner_readahead_progresses_after_last_demand_reply_without_client_requests(){
 }
 
 #[test]
-fn owner_readahead_is_cancelled_or_drained_before_close_and_mutation(){
+fn owner_readahead_survives_ordinary_close_but_mutations_cancel_and_drain(){
     use aluminos_ext4::{SessionEvent,owner::Request};
     for submitted in [false,true]{for mutate in [false,true]{
         let (mut owner,file,state,_)=owner_with_pending_readahead();
@@ -4304,8 +4315,9 @@ fn owner_readahead_is_cancelled_or_drained_before_close_and_mutation(){
         }
         let request=if mutate{Request::Write{file,offset:Some(4096),bytes:b"fresh".to_vec(),seconds:123456791,nanos:0}}else{Request::Close(file)};
         let ticket=owner.submit(request).ok().unwrap();
+        if !mutate{assert_eq!(owner.prepare_progress(),Ok(aluminos_ext4::ProgressState::Ready),"detached close is software work even while IO is pending");}
         let reads=state.borrow().read_counts.len();let writes=state.borrow().writes;
-        if submitted{
+        if submitted&&mutate{
             for _ in 0..8{assert!(!owner.poll());assert!(owner.take().is_none());}
             assert!(owner.has_background_reads(),"submitted IO remains owned until completion");
             assert_eq!(state.borrow().writes,writes,"mutation cannot overtake retained IO");
@@ -4321,8 +4333,22 @@ fn owner_readahead_is_cancelled_or_drained_before_close_and_mutation(){
                 done=true;break
             }
         }
-        assert!(done);assert!(!owner.has_background_reads());assert!(!owner.failed());
-        if !mutate{assert_eq!(state.borrow().read_counts.len(),reads,"close must discard unsent speculation");}
+        assert!(done);assert!(!owner.failed());
+        if mutate{assert!(!owner.has_background_reads());}
+        else{
+            assert!(owner.has_background_reads(),"ordinary close must leave detached speculation alive");
+            assert_eq!(state.borrow().read_counts.len(),reads,"close must not force premature submission");
+            assert_eq!(state.borrow().writes,writes);
+            assert_eq!(owner.outstanding(),0);
+            let completions=state.borrow().read_completions;
+            state.borrow_mut().hold_reads=false;
+            for _ in 0..10000{
+                assert!(!owner.poll());assert!(owner.take().is_none());
+                if !owner.has_background_reads(){break}
+            }
+            assert!(!owner.has_background_reads());
+            assert!(state.borrow().read_completions>completions,"speculation progresses after its descriptor is gone");
+        }
         let mut session=owner.into_session().ok().unwrap();
         if mutate{
             session.read_at(file,4096,5).unwrap();
@@ -4331,6 +4357,38 @@ fn owner_readahead_is_cancelled_or_drained_before_close_and_mutation(){
         }
         assert!(session.release().is_ok());
     }}
+}
+
+#[test]
+fn final_orphan_close_still_cancels_and_drains_readahead_before_reclaim(){
+    use aluminos_ext4::{SessionEvent,owner::Request};
+    for submitted in [false,true]{
+        let (mut owner,file,state,_)=owner_with_pending_readahead_orphan(true);
+        if submitted{
+            state.borrow_mut().hold_reads=true;
+            let before=state.borrow().read_counts.len();
+            for _ in 0..100{assert!(!owner.poll());if state.borrow().read_counts.len()>before{break}}
+            assert!(state.borrow().read_counts.len()>before);
+        }
+        let ticket=owner.submit(Request::Close(file)).ok().unwrap();
+        if submitted{
+            let writes=state.borrow().writes;
+            for _ in 0..8{assert!(!owner.poll());assert!(owner.take().is_none());}
+            assert!(owner.has_background_reads());
+            assert_eq!(state.borrow().writes,writes,"reclaim cannot overtake detached DMA");
+            state.borrow_mut().hold_reads=false;
+        }
+        let mut done=false;
+        for _ in 0..10000{
+            owner.poll();
+            if let Some((id,result))=owner.take(){
+                assert_eq!(id,ticket);assert!(matches!(result,Ok(SessionEvent::Closed(id)) if id==file));
+                done=true;break
+            }
+        }
+        assert!(done);assert!(!owner.has_background_reads());assert!(!owner.failed());
+        assert!(owner.into_session().ok().unwrap().release().is_ok());
+    }
 }
 
 #[test]
@@ -4442,6 +4500,14 @@ fn read_lane_limit_alias_overlap_and_close_preserve_admission_order(){
         finished.push(id);
     }if finished.len()==9{break}}
     assert_eq!(finished.len(),9);assert_eq!(owner.read_stats().peak_active,4);assert_eq!(state.borrow().peak_reads,1);
+    assert_eq!(owner.outstanding(),0);
+    for _ in 0..10000{
+        if !owner.has_background_reads(){break}
+        assert!(!owner.poll(),"detached speculation cannot publish another client result");
+        assert!(owner.take().is_none());
+    }
+    assert!(!owner.has_background_reads(),"detached speculation must retire before extraction");
+    assert!(!owner.failed());assert_eq!(owner.outstanding(),0);
     let mut session=owner.into_session().ok().unwrap();for &file in &files[1..]{session.close(file).unwrap();}assert!(session.release().is_ok());
 }
 
@@ -4617,7 +4683,18 @@ fn progress_pending_read_is_not_overridden_by_queued_mutation_barrier(){
             }else{
                 assert_eq!(id,close);assert!(matches!(result,Ok(SessionEvent::Closed(actual)) if actual==file));
             }
-            completed+=1;if completed==2 {assert!(owner.into_session().is_ok());return}
+            completed+=1;if completed==2 {
+                assert_eq!(owner.outstanding(),0);
+                for _ in 0..10000{
+                    if !owner.has_background_reads(){break}
+                    assert!(!owner.poll(),"close has already acknowledged; speculation has no reply");
+                    assert!(owner.take().is_none());
+                }
+                assert!(!owner.has_background_reads(),"autonomous background retirement must finish");
+                assert!(!owner.failed());assert_eq!(owner.outstanding(),0);
+                let session=owner.into_session().ok().unwrap();
+                assert!(session.release().is_ok());return
+            }
         }
     }
     panic!("pending read and close did not resume")

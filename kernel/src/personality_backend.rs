@@ -1029,6 +1029,10 @@ mod production {
             #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(parent)?{return self.disk()?.ok_or(Error::BadHandle)?.relative_remove(file,core::str::from_utf8(bytes).map_err(|_|Error::Invalid)?,directory,self.time()?)}
             let _=(parent,bytes,directory);Err(Error::Unsupported)
         }
+        fn file_kind(&self, file: &OwnedFile) -> Result<FileKind> {
+            #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return Ok(file.kind())}
+            Ok(self.metadata(file)?.kind)
+        }
         fn metadata(&self, file: &OwnedFile) -> Result<Metadata> {
             #[cfg(feature="native-ext4")] if let Some(file)=self.disk_file(file)?{return file.metadata()}
             self.check(); let _mask = IrqMask::new(self.host); self.validate(file)?;

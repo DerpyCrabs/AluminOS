@@ -377,6 +377,12 @@ pub unsafe trait NativeServices {
     /// after rename or unlink. Other fields, especially length and grants, are
     /// live snapshots; callers must query again when those values matter.
     fn metadata(&self, file: &Self::OwnedFile) -> Result<Metadata>;
+    /// Immutable admitted file type, without requiring a live metadata snapshot.
+    /// Providers retaining the type should override this to avoid I/O or RPC.
+    /// The default preserves providers that expose only metadata. This does not
+    /// authorize traversal; relative operations still check directory authority.
+    fn file_kind(&self, file: &Self::OwnedFile) -> Result<FileKind> { Ok(self.metadata(file)?.kind) }
+
     fn path_metadata(&self, path: &[u8], follow_links: bool) -> Result<Metadata>;
     /// Resolve relative to this owned directory, without synthesizing a path.
     fn relative_metadata(

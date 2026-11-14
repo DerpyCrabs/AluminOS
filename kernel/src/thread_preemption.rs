@@ -19,10 +19,16 @@ fn current()->Option<&'static Local> {
 }
 extern "C" fn prepare()->u32 {
     // Owned native operations keep their unwind boundary on this CPU. Their
-    // bounded worker loop yields/rearms the slice after the operation ends.
-    if !crate::component_runtime::native_threads_allowed() {return 0;}
+    // explicit operation exit consumes a retained request after cleanup.
+    if !crate::component_runtime::native_threads_allowed() {
+        if let Some(scheduler)=current(){scheduler.defer_preemption();}
+        return 0;
+    }
     #[cfg(feature="native-mesa")]
-    if crate::mesa_runtime::panicking() {return 0;}
+    if crate::mesa_runtime::panicking() {
+        if let Some(scheduler)=current(){scheduler.defer_preemption();}
+        return 0;
+    }
     u32::from(current().is_some_and(|scheduler|scheduler.prepare_preemption()))
 }
 extern "C" fn suspend() {
@@ -30,7 +36,7 @@ extern "C" fn suspend() {
     PREEMPTIONS[cpu].fetch_add(1,Ordering::Relaxed);
     current().expect("prepared home").preempt_prepared();
 }
-extern "C" fn finish() {current().expect("returning home").finish_preemption();}
+extern "C" fn finish()->u32 {u32::from(current().expect("returning home").finish_preemption())}
 
 /// Register only after pinning/retaining the scheduler, on its dispatcher.
 pub(crate) fn register(scheduler:&'static Local) {

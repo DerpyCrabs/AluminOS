@@ -252,20 +252,22 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
         if !self.backend.is_current_context() { self.backend.fatal(); }
         self.backend.current_cpu().unwrap_or_else(|| self.backend.fatal())
     }
-    /// Retire process filesystem capabilities after finalizers have completed.
+    /// Retire process filesystem capabilities and cached anonymous backing after finalizers.
     /// Native file drops enqueue retirement; the supervisor must still drain
     /// the filesystem owner before claiming a clean unmount.
     ///
     /// # Safety
     /// All application tasks and file operations must be quiescent. After a
-    /// successful call no application may use this runtime's filesystem API.
+    /// successful call no application may use this runtime again.
     pub unsafe fn retire_files(&self)->Result<()> {
         self.state(|s|{
             if s.lifecycle.state()!=crate::lifecycle::State::Finished{return Err(Error::Busy)}
             s.fds.retire(|file|self.backend.descriptor_closed(file))?;s.cwd=None;Ok(())
-        })
+        })?;
+        drop(self.memory(|state| state.memory.retire_cached()));
+        Ok(())
     }
-    /// Close native filesystem capabilities at the final libc Exit boundary.
+    /// Close filesystem capabilities and cached anonymous backing at libc Exit.
     /// Normal exit has already run callbacks; _Exit/quick_exit deliberately
     /// skip some or all callbacks. This never invokes application code.
     /// Deferred native closes still require the filesystem owner to drain.
@@ -275,7 +277,9 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
     /// calling task must immediately terminate and no application or finalizer
     /// may ever reenter this runtime after success (including skipped fini).
     pub unsafe fn retire_files_on_exit(&self)->Result<()> {
-        self.state(|s|{s.fds.retire(|file|self.backend.descriptor_closed(file))?;s.cwd=None;Ok(())})
+        self.state(|s|->Result<()>{s.fds.retire(|file|self.backend.descriptor_closed(file))?;s.cwd=None;Ok(())})?;
+        drop(self.memory(|state| state.memory.retire_cached()));
+        Ok(())
     }
     pub(crate) fn check(&self) {
         if !self.admission.is_idle(self.cpu()) { self.backend.fatal(); }
@@ -310,7 +314,14 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             self.backend.diagnostic(b"AluminOS: libc anonymous allocation ledger full\n");
             error
         })?;
-        let owner = plan.prepare(self.backend)?;
+        let owner = match self.memory(|state| state.memory.take_cached(plan)) {
+            Some(owner) => {
+                // Potentially large zeroing happens with no metadata lock/mask;
+                // this affine owner has neither a live index entry nor pins.
+                owner.into_zeroed()
+            },
+            None => plan.prepare(self.backend)?,
+        };
         Ok(reservation.publish(|state| state.memory.publish(self.backend, owner, plan)))
     }
     /// Pins span the backend operation, but metadata locks and masks do not.

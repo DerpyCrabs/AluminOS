@@ -309,4 +309,113 @@ class HostBoundaryTests(unittest.TestCase):
             raise AssertionError('overlapping host iterations accepted')
 
 
+class TaskQueueProfileTests(unittest.TestCase):
+    def test_actual_push_probe_handles_shutdown_sentinel_and_task_bounds(self):
+        import re
+        import subprocess
+        # Compile the actual added probe, rather than a Python translation of
+        # its guard. UBSan makes any out-of-range task lookup fail the test.
+        source=Path(__file__).with_name('benchmark.patch').read_text()
+        probe=re.search(r'^\+\tif \(queue == executable_task_queue[^\n]*\n\+\t\ttasks\[task_index\]\.profile->enqueued = Sys_DoubleTime \(\);$',source,re.M)
+        self.assertIsNotNone(probe,'missing production queue-publication probe')
+        body='\n'.join(line[1:] for line in probe[0].splitlines())
+        harness = r'''#include <assert.h>
+#include <stdint.h>
+#define MAX_PENDING_TASKS 256u
+struct profile { double enqueued; };
+struct task { struct profile *profile; };
+static struct task tasks[MAX_PENDING_TASKS];
+static int executable_queue, free_queue;
+static void *executable_task_queue = &executable_queue;
+static unsigned clocks;
+static double Sys_DoubleTime(void) { ++clocks; return 42.0; }
+static void probe(void *queue, uint32_t task_index) {
+''' + body + r'''
+}
+int main(void) {
+    struct profile first = {0}, last = {0};
+    tasks[0].profile = &first;
+    tasks[MAX_PENDING_TASKS - 1].profile = &last;
+    /* Shutdown's wakeup token is not an index, on either queue. */
+    probe(executable_task_queue, UINT32_MAX);
+    probe(executable_task_queue, MAX_PENDING_TASKS);
+    probe(&free_queue, UINT32_MAX);
+    probe(&free_queue, 0);
+    probe(executable_task_queue, 1); /* diagnostics inactive for this task */
+    assert(clocks == 0 && first.enqueued == 0 && last.enqueued == 0);
+    probe(executable_task_queue, 0);
+    probe(executable_task_queue, MAX_PENDING_TASKS - 1);
+    assert(clocks == 2 && first.enqueued == 42.0 && last.enqueued == 42.0);
+    tasks[0].profile = 0; /* completed/free task must not read the clock */
+    probe(executable_task_queue, 0);
+    assert(clocks == 2);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);c=root/'probe.c';binary=root/'probe'
+            c.write_text(harness)
+            built=subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror',
+                                  '-fsanitize=undefined','-fno-sanitize-recover=all',
+                                  str(c),'-o',str(binary)],capture_output=True,text=True)
+            self.assertEqual(built.returncode,0,built.stdout+built.stderr)
+            ran=subprocess.run([str(binary)],capture_output=True,text=True)
+            self.assertEqual(ran.returncode,0,ran.stdout+ran.stderr)
+
+
+class RenderCorrelationTests(unittest.TestCase):
+    def capture(self):
+        # Three submissions for two completed host rows: a warmup submission
+        # deliberately prevents deriving origins from ordinal positions.
+        text = ('timedemo-gpu samples=3 overflow=0 failures=0 valid_bits=64 period_ns=1.000000000 scope=rendered-submissions\n'
+                'timedemo-gpu-frame 0 1 1.0 0.1\n'
+                'timedemo-gpu-frame 1 1 1.1 0.2\n'
+                'timedemo-gpu-frame 2 1 1.2 0.3\ntimedemo-gpu-end\n'
+                'timedemo-gpu-hosts samples=3\n'
+                'timedemo-gpu-host 0 host_frame=6\n'
+                'timedemo-gpu-host 1 host_frame=7\n'
+                'timedemo-gpu-host 2 host_frame=8\ntimedemo-gpu-hosts-end\n'
+                'timedemo-host-bounds count=2 clock=Sys_DoubleTime units=seconds\n'
+                'timedemo-host-bound 0 host_frame=7 begin=10.000000000 end=10.010000000\n'
+                'timedemo-host-bound 1 host_frame=8 begin=10.011000000 end=10.020000000\n'
+                'timedemo-host-bounds-end\n'
+                'timedemo-render-joins count=2 clock=Sys_DoubleTime units=seconds\n'
+                'timedemo-render-join 0 host_frame=7 begin=10.001000000 end=10.009000000\n'
+                'timedemo-render-join 1 host_frame=8 begin=0.000000000 end=0.000000000\n'
+                'timedemo-render-joins-end\n'
+                'timedemo-render-tasks count=1 overflow=0 clock=Sys_DoubleTime units=seconds\n'
+                'timedemo-render-task 0 host_frame=7 task=begin worker=2 assigned=10.000000000 ready=10.002000000 enqueued=10.003000000 start=10.007000000 finish=10.008000000\n'
+                'timedemo-render-tasks-end\n')
+        return text
+
+    def test_origin_and_task_delays_are_explicit_not_ordinal(self):
+        result=parse_gpu(self.capture())
+        self.assertEqual(result['gpu_host_frames'],[6,7,8])
+        self.assertEqual([r['host_frame'] for r in result['host_bounds']],[7,8])
+        row=result['render_tasks'][0]
+        self.assertEqual((row['host_frame'],row['worker'],row['task']),(7,2,'begin'))
+        for name,value in [('dependency_ms',2),('enqueue_ms',1),('queue_to_start_ms',4),('body_ms',1)]:
+            self.assertAlmostEqual(row[name],value)
+        self.assertAlmostEqual(result['render_joins'][0]['wait_ms'],8)
+        self.assertEqual(result['render_joins'][1]['wait_ms'],0)
+
+    def test_incomplete_and_impossible_correlations_fail_closed(self):
+        text=self.capture()
+        for old,new in [
+            ('gpu-hosts samples=3','gpu-hosts samples=2'),
+            ('gpu-host 1 host_frame=7','gpu-host 0 host_frame=7'),
+            ('gpu-host 2 host_frame=8','gpu-host 2 host_frame=5'),
+            ('overflow=0 clock=Sys_DoubleTime','overflow=1 clock=Sys_DoubleTime'),
+            ('ready=10.002000000','ready=10.009000000'),
+            ('finish=10.008000000','finish=0.000000000'),
+            ('worker=2','worker=-1'),
+            ('render-join 0 host_frame=7','render-join 0 host_frame=8'),
+            ('end=10.009000000','end=10.019000000'),
+            ('timedemo-render-tasks-end','unfinished'),
+        ]:
+            with self.subTest(old=old),self.assertRaises(ValueError):parse_gpu(text.replace(old,new))
+        without_tasks=text[:text.index('timedemo-render-tasks count=')]
+        with self.assertRaises(ValueError):parse_gpu(without_tasks)
+
+
 if __name__=='__main__':unittest.main()

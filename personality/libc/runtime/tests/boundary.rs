@@ -339,10 +339,19 @@ fn c_boundary_semantics() {
         assert_eq!(entry_bytes, 0);
         assert_eq!(aluminos_libc_v1_Seek(dir, 0, 0, &mut pos), 0);
         b.reenter_metadata.set(false);
+        let metadata_calls = b.metadata_calls.get();
+        let kind_calls = b.kind_calls.get();
         assert_eq!(
             aluminos_libc_v1_Stat(3, dir, c"child".as_ptr(), 0, &mut stat),
             0
         );
+        assert_eq!(b.metadata_calls.get(), metadata_calls);
+        assert_eq!(b.kind_calls.get(), kind_calls + 1);
+        b.deny_search.set(true);
+        assert_eq!(aluminos_libc_v1_Stat(3, dir, c"child".as_ptr(), 0, &mut stat), 13);
+        b.deny_search.set(false);
+
+
         assert_eq!(
             aluminos_libc_v1_Stat(3, -100, c"child".as_ptr(), 0, &mut stat),
             0
@@ -810,5 +819,39 @@ fn fcntl_reports_conflict_owner_and_normalized_range(){
         assert_eq!(r.fcntl(fd,5,(&mut lock as *mut abi::Flock) as usize,&mut out),22);
         assert_eq!(lock,before);assert_eq!(out,99);
         assert_eq!(r.close(fd),0);
+    }
+}
+
+#[test]
+fn anonymous_backing_cache_is_reused_and_drained_at_both_shutdown_boundaries() {
+    use std::alloc::{dealloc,Layout};
+    for normal_fini in [false,true] {
+        unsafe {
+            let b=Box::leak(Box::new(Backend::new()));
+            // This instance is independent of the exported ACTIVE runtime.
+            let mut settings=config();settings.fini=&[];
+            let r=Runtime::<_,8,4,8>::new(b,settings,[None,None,None]).unwrap();
+            r.initialize(&[],&[]).unwrap();
+            let mut cached=ptr::null_mut();let mut live=ptr::null_mut();
+            assert_eq!(r.anon_allocate(4097,&mut cached),0);
+            assert_eq!(r.anon_allocate(1,&mut live),0);
+            (cached as *mut u8).write_bytes(0xa5,8192);
+            assert_eq!(r.anon_free(cached,4097),0);assert_eq!(b.pages.get(),0);
+            assert_eq!(r.retire_files(),Err(Error::Busy)); // Failed retirement preserves the cache.
+            b.fail.set(true);
+            let mut reused=ptr::null_mut();assert_eq!(r.anon_allocate(8191,&mut reused),0);
+            assert_eq!(reused,cached);
+            assert!(std::slice::from_raw_parts(reused as *const u8,8192).iter().all(|x|*x==0));
+            assert_eq!(r.anon_free(reused,8191),0);
+            b.fail.set(false);
+            if normal_fini {r.finalize();assert_eq!(r.retire_files(),Ok(()));}
+            else {assert_eq!(r.retire_files_on_exit(),Ok(()));}
+            assert_eq!(b.pages.get(),1); // Only unpublished backing was released.
+            if normal_fini {assert_eq!(r.retire_files(),Ok(()));}
+            else {assert_eq!(r.retire_files_on_exit(),Ok(()));}
+            assert_eq!(b.pages.get(),1);
+            drop(r);assert_eq!(b.pages.get(),1); // Outstanding C storage remains quarantined.
+            dealloc(live.cast(),Layout::from_size_align(4096,4096).unwrap());
+        }
     }
 }

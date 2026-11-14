@@ -106,6 +106,38 @@ fn preemption_admission_is_task_local_and_excludes_dispatcher_and_nested_tail() 
     assert!(!scheduler.prepare_preemption());
 }
 #[test]
+fn deferred_preemption_coalesces_until_native_exit_and_stays_home_local() {
+    let first=unsafe {Scheduler::new(TestHost {depth:Rc::new(Cell::new(0))},1).unwrap()};
+    let other=unsafe {Scheduler::new(TestHost {depth:Rc::new(Cell::new(0))},1).unwrap()};
+    // Native-operation exclusion cannot acquire Host masks or Core borrows.
+    // Retaining the request must therefore also work inside a live Core borrow.
+    first.locked(|_|{for _ in 0..8{first.defer_preemption();}});
+    assert!(!other.take_deferred_preemption(),"another home cannot consume the request");
+    assert!(first.take_deferred_preemption(),"safe operation exit schedules once");
+    assert!(!first.take_deferred_preemption(),"coalesced interrupts cannot cause repeated yields");
+    first.defer_preemption();
+    assert!(first.take_deferred_preemption(),"a later interrupt must survive the previous consumption");
+}
+
+#[test]
+fn nested_tail_request_retries_only_after_outer_tail_finishes() {
+    let scheduler=unsafe {Scheduler::new(TestHost {depth:Rc::new(Cell::new(0))},1).unwrap()};
+    let drops=Rc::new(Cell::new(0));
+    scheduler.locked(|c|{c.slots[0]=slot(State::Running,&drops);c.current=Some(0);});
+    scheduler.task_active.set(true);
+    assert!(scheduler.prepare_preemption());
+    for _ in 0..8{assert!(!scheduler.prepare_preemption(),"never admit a recursive tail");}
+    assert!(scheduler.finish_preemption(),"safe tail exit must retain a retry");
+    assert!(scheduler.prepare_preemption(),"retry reuses the outer saved register frame");
+    assert!(!scheduler.finish_preemption(),"one retry consumes all excluded interrupts");
+    scheduler.defer_preemption();
+    assert!(scheduler.prepare_preemption(),"an ordinary preemption also satisfies deferred work");
+    assert!(!scheduler.finish_preemption(),"do not replay an already serviced request");
+    scheduler.task_active.set(false);
+    scheduler.locked(|c|{c.slots[0].as_mut().unwrap().state=State::Exited(Exit(0));c.current=None;});
+}
+
+#[test]
 fn round_robin_skips_waiters_and_zombies() {
     let d = Rc::new(Cell::new(0));
     let token = identity().unwrap();

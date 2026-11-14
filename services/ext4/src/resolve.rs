@@ -2,7 +2,7 @@
 //! Bounded asynchronous symlink resolution under one volume owner.
 extern crate alloc;
 use alloc::vec::Vec;
-use aluminos_block::BlockDevice;
+use aluminos_block::{BlockDevice,ReadBuffer};
 use crate::{Error,Inode,ReadInode,ReservedRanges,InspectDirectory,InspectFile};
 use super::{JournalLease,readlink::ReadLink};
 use crate::directory::LookupStep;
@@ -30,7 +30,7 @@ impl OpenAccess {
     }
 }
 enum Advance<D> { Pending, Progress, Complete((D,ReservedRanges,Inode)) }
-enum State<D:BlockDevice>{Ready(D,ReservedRanges,Inode,Vec<u8>,bool),Inode(ReadInode<D>,ReservedRanges,bool),At(D,ReservedRanges,Inode,Vec<u8>),Lookup(InspectDirectory<D>,Option<u32>),Link(ReadLink<D>),Idle(D,ReservedRanges),Failed}
+enum State<D:BlockDevice>{Ready(D,ReservedRanges,Inode,ReadBuffer,bool),Inode(ReadInode<D>,ReservedRanges,bool),At(D,ReservedRanges,Inode,ReadBuffer),Lookup(InspectDirectory<D>,Option<u32>),Link(ReadLink<D>),Idle(D,ReservedRanges),Failed}
 pub(crate) struct Resolve<D:BlockDevice>{state:State<D>,remaining:Vec<u8>,parents:Vec<u32>,kind:OpenKind,links:u8,metadata:bool,follow_final:bool,access:Option<OpenAccess>,lookup:Option<(u32,Vec<u8>)>}
 impl<D:BlockDevice> Resolve<D>{
     pub(crate) fn start(device:D,ranges:ReservedRanges,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>,cache:&super::lookup_cache::LookupCache)->Result<Self,Error>{
@@ -43,17 +43,14 @@ impl<D:BlockDevice> Resolve<D>{
         // disk read, and mutation entry clears the snapshots and authority
         // before any writes. External writers must not modify a mounted volume.
         let state=if let Some((inode,authority))=cache.initial(number) {
-            let mut bytes=Vec::new();
-            bytes.try_reserve_exact(authority.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-            bytes.extend_from_slice(&authority);
-            State::Ready(device,ranges,inode,bytes,true)
+            State::Ready(device,ranges,inode,authority,true)
         } else {
             let reader=if let Some(j)=journal{ReadInode::start_owned(device,number,&j.superblock,false)?}else{ReadInode::start(device,number)?};
             State::Inode(reader,ranges,true)
         };
         Ok(Self{state,remaining:path,parents:Vec::new(),kind:if directory{OpenKind::Directory}else{OpenKind::Regular},links:0,metadata:false,follow_final:true,access:None,lookup:None})
     }
-    pub(crate) fn from_root(device:D,ranges:ReservedRanges,inode:Inode,s:Vec<u8>,path:Vec<u8>)->Self{
+    pub(crate) fn from_root(device:D,ranges:ReservedRanges,inode:Inode,s:ReadBuffer,path:Vec<u8>)->Self{
         Self{state:State::At(device,ranges,inode,s),remaining:path,parents:Vec::new(),kind:OpenKind::Regular,links:0,metadata:false,follow_final:true,access:None,lookup:None}
     }
     pub(crate) fn access(mut self,access:Option<OpenAccess>)->Self{self.access=access;self}
@@ -62,6 +59,10 @@ impl<D:BlockDevice> Resolve<D>{
     pub(crate) fn for_metadata(mut self,follow_final:bool)->Self{self.metadata=true;self.follow_final=follow_final;self}
     fn inode(device:D,number:u32,journal:Option<&JournalLease>)->Result<ReadInode<D>,Error>{
         if let Some(j)=journal{ReadInode::start_admitted(device,number,&j.superblock,false)}else{ReadInode::start(device,number)}
+    }
+    fn component(device:D,ranges:ReservedRanges,number:u32,journal:Option<&JournalLease>,cache:&super::lookup_cache::LookupCache,at:bool)->Result<State<D>,Error>{
+        if let Some((inode,authority))=cache.initial(number){Ok(State::Ready(device,ranges,inode,authority,at))}
+        else{Ok(State::Inode(Self::inode(device,number,journal)?,ranges,at))}
     }
     pub(crate) fn into_idle(self)->Result<(D,ReservedRanges),Error>{if let State::Idle(d,r)=self.state{Ok((d,r))}else{Err(Error::State)}}
     pub(crate) fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
@@ -95,7 +96,7 @@ impl<D:BlockDevice> Resolve<D>{
                     let (device,s)=op.into_parts();
                     cache.authority(&s)?;
                     cache.remember(&inode);
-                    self.state=State::Ready(device,ranges,inode,s,at);Ok(Advance::Progress)
+                    self.state=State::Ready(device,ranges,inode,s.into(),at);Ok(Advance::Progress)
                 }
             },
             State::Ready(device,ranges,inode,s,at)=>{
@@ -106,7 +107,7 @@ impl<D:BlockDevice> Resolve<D>{
                     }
                     if !at&&inode.mode&0xf000==0xa000&&(self.follow_final||!self.remaining.is_empty()){
                         if self.links==40{self.state=State::Idle(device,ranges);return Err(Error::SymlinkLoop)}self.links+=1;
-                        self.state=State::Link(ReadLink::from_inode(device,ranges,inode,s)?);return Ok(Advance::Progress)
+                        self.state=State::Link(ReadLink::from_inode(device,ranges,inode,&s)?);return Ok(Advance::Progress)
                     }
                     if !at&&self.remaining.is_empty(){
                         if self.access.is_some_and(|a|!a.permits(&inode,a.requested)){self.state=State::Idle(device,ranges);return Err(Error::Denied)}
@@ -144,7 +145,7 @@ impl<D:BlockDevice> Resolve<D>{
                 if name==b"."||name==b".."{
                     let up=name==b"..";self.remaining.drain(..end);
                     if up {
-                        if let Some(number)=self.parents.pop(){self.state=State::Inode(Self::inode(device,number,journal)?,ranges,true);}
+                        if let Some(number)=self.parents.pop(){self.state=Self::component(device,ranges,number,journal,cache,true)?;}
                         else {
                             // An open directory may have been renamed. Its checked
                             // on-disk dotdot is authoritative, never a cached path.
@@ -179,7 +180,7 @@ impl<D:BlockDevice> Resolve<D>{
                     // itself. Reject before opening or mutating that target.
                     if number==r.journal||at.is_some_and(|child|if child==2{number!=2}else{number==child}){return Err(Error::Corrupt)}
                     if let Some((parent,name))=self.lookup.take(){cache.insert(parent,&name,Some(number));}
-                    self.state=State::Inode(Self::inode(d,number,journal)?,r,at.is_some());Ok(Advance::Progress)
+                    self.state=Self::component(d,r,number,journal,cache,at.is_some())?;Ok(Advance::Progress)
                 },
                 Err(e @ (Error::NotFound|Error::Unsupported))=>{if let Some((parent,name))=self.lookup.take(){if e==Error::NotFound{cache.insert(parent,&name,None);}}let (d,r)=lookup.into_admitted()?;self.state=State::Idle(d,r);Err(e)},
                 Err(e)=>Err(e),
@@ -190,10 +191,49 @@ impl<D:BlockDevice> Resolve<D>{
                     let (d,r)=op.into_parts()?;let parent=self.parents.pop().ok_or(Error::Corrupt)?;
                     if target.len()+self.remaining.len()>4096{self.state=State::Idle(d,r);return Err(Error::Unsupported)}
                     let absolute=target[0]==b'/';target.try_reserve(self.remaining.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;target.extend_from_slice(&self.remaining);self.remaining=target;
-                    let number=if absolute{self.parents.clear();2}else{parent};self.state=State::Inode(Self::inode(d,number,journal)?,r,true);Ok(Advance::Progress)
+                    let number=if absolute{self.parents.clear();2}else{parent};self.state=Self::component(d,r,number,journal,cache,true)?;Ok(Advance::Progress)
                 }
             },
             _=>Err(Error::State),
         }
+    }
+}
+
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+    struct NoIo;
+    impl BlockDevice for NoIo {
+        fn geometry(&self)->aluminos_block::Geometry{panic!("warm lookup geometry")}
+        fn queue_depth(&self)->usize{1}
+        fn max_transfer_sectors(&self)->u32{8}
+        fn supports_flush(&self)->bool{false}
+        fn try_read(&mut self,_:u64,_:u32)->Result<(),aluminos_block::Error>{panic!("warm lookup read")}
+        fn try_write(&mut self,_:u64,_:&[u8])->Result<(),aluminos_block::Error>{panic!("warm lookup write")}
+        fn try_flush(&mut self)->Result<(),aluminos_block::Error>{panic!("warm lookup flush")}
+        fn poll(&mut self)->Result<Option<aluminos_block::Completion>,aluminos_block::Error>{panic!("warm lookup poll")}
+    }
+    fn directory(number:u32)->Inode {
+        Inode{metadata:crate::metadata::from_values(number,[0;16]),number,mode:0x4000|0o755,size:4096,root:[0;60],seed:0,flags:0x80000,disk_block:0,disk_offset:0,raw:[0;256]}
+    }
+    #[test]
+    fn warm_walk_retains_shared_authority_across_cached_components() {
+        let mut cache=super::super::lookup_cache::LookupCache::default();
+        cache.authority(b"checked immutable authority").unwrap();
+        cache.remember(&directory(2));cache.remember(&directory(12));
+        cache.insert(2,b"child",Some(12));cache.insert(12,b"missing",None);
+        let (_,snapshot)=cache.initial(2).unwrap();let backing=snapshot.as_ptr();
+        let mut walk=Resolve::start(NoIo,ReservedRanges::lookup_fixture(),Vec::from(&b"/child/../child/missing"[..]),false,None,&cache).unwrap();
+        for _ in 0..7 {
+            let authority=match &walk.state{State::Ready(_,_,_,s,_)|State::At(_,_,_,s)=>s,_=>panic!("cached component lost authority")};
+            assert_eq!(authority.as_ptr(),backing);
+            assert!(matches!(walk.advance(None,&mut cache),Ok(Advance::Progress)));
+        }
+        let State::At(_,_,_,authority)=&walk.state else{panic!("cached child directory")};
+        assert_eq!(authority.as_ptr(),backing);
+        assert!(matches!(walk.advance(None,&mut cache),Err(Error::NotFound)));
+        cache.clear();
+        assert_eq!(snapshot.as_ref(),b"checked immutable authority");
+        assert!(cache.initial(2).is_none());
     }
 }

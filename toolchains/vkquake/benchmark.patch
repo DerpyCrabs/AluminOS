@@ -36,7 +36,8 @@
  		}
  		else if (cls.demoseeking)
  		{
-@@ -759,6 +781,18 @@
+@@ -758,7 +780,19 @@
+ 	time = realtime - cls.td_starttime;
  	if (!time)
  		time = 1;
 +	const double measured_seconds = realtime - cls.td_starttime;
@@ -55,7 +56,7 @@
  }
  
  /*
-@@ -786,6 +819,10 @@
+@@ -786,6 +820,10 @@
  	// cls.td_starttime will be grabbed at the second frame of the demo, so
  	// all the loading time doesn't get counted
  
@@ -68,7 +69,7 @@
  	cls.td_lastframe = -1; // get a new message this frame
 --- a/Quake/gl_vidsdl.c
 +++ b/Quake/gl_vidsdl.c
-@@ -145,6 +145,41 @@
+@@ -145,6 +145,42 @@
  static VkQueryPool		timestamp_query_pool;
  static qboolean			timestamps_written[DOUBLE_BUFFERED];
  static qboolean			frame_timing_enabled;
@@ -80,6 +81,7 @@
 +static unsigned td_gpu_failures;
 +static struct {
 +	double gpu_ms, fence_ms, submit_ms, present_ms;
++	int host_frame;
 +	qboolean ready, cpu_ready, present_called;
 +} td_gpu_samples[65536];
 +static uint32_t td_gpu_slot[DOUBLE_BUFFERED];
@@ -110,7 +112,7 @@
  static VkSemaphore		image_aquired_semaphores[DOUBLE_BUFFERED];
  static VkSemaphore		draw_complete_semaphores[MAX_SWAP_CHAIN_IMAGES];
  static VkImage			swapchain_images[MAX_SWAP_CHAIN_IMAGES];
-@@ -1277,6 +1312,7 @@
+@@ -1277,6 +1313,7 @@
  		{
  			found_graphics_queue = true;
  			vulkan_globals.gfx_queue_family_index = i;
@@ -118,8 +120,12 @@
  			break;
  		}
  	}
-@@ -2983,9 +3019,10 @@
- void GL_BeginRenderingTask (void *unused)
+@@ -2980,12 +3017,13 @@
+ GL_BeginRenderingTask
+ =================
+ */
+-void GL_BeginRenderingTask (void *unused)
++void GL_BeginRenderingTask (void *payload)
  {
  	VkResult err;
 +	double td_fence_ms = 0.0;
@@ -130,7 +136,7 @@
  
  	// Wait for this slot's previous GPU submission to finish before reusing
  	// its command buffers and frame allocations.
-@@ -2996,15 +3033,18 @@
+@@ -2996,15 +3034,18 @@
  		if (err != VK_SUCCESS)
  			Sys_Error ("vkWaitForFences failed with code %i", (int)err);
  		if (frame_timing_enabled)
@@ -152,7 +158,7 @@
  		(vulkan_globals.device_properties.limits.timestampPeriod > 0.0f))
  	{
  		ZEROED_STRUCT (VkQueryPoolCreateInfo, query_pool_create_info);
-@@ -3016,9 +3056,12 @@
+@@ -3016,9 +3057,12 @@
  			Sys_Error ("vkCreateQueryPool failed with code %i", (int)err);
  	}
  
@@ -166,7 +172,7 @@
  	{
  		uint64_t timestamps[2];
  		if (vkGetQueryPoolResults (
-@@ -3026,7 +3069,20 @@
+@@ -3026,7 +3070,21 @@
  				VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
  			rs_gputime_us = (uint32_t)((double)(timestamps[1] - timestamps[0]) * (double)vulkan_globals.device_properties.limits.timestampPeriod / 1000.0);
  	}
@@ -177,6 +183,7 @@
 +		if (td_gpu_count < countof (td_gpu_samples))
 +		{
 +			td_gpu_slot[current_cb_index] = td_gpu_count;
++			td_gpu_samples[td_gpu_count].host_frame = *(const int *)payload;
 +			td_gpu_samples[td_gpu_count].fence_ms = td_fence_ms;
 +			td_gpu_samples[td_gpu_count].cpu_ready = false;
 +			td_gpu_samples[td_gpu_count++].ready = false;
@@ -187,7 +194,7 @@
  
  	R_CollectDynamicBufferGarbage ();
  	R_CollectMeshBufferGarbage ();
-@@ -3132,6 +3188,63 @@
+@@ -3132,6 +3190,71 @@
  		Task_Join (prev_end_rendering_task, TASK_TIMEOUT_INFINITE);
  		prev_end_rendering_task = INVALID_TASK_HANDLE;
  	}
@@ -208,6 +215,7 @@
 +	for (unsigned i = 0; i < DOUBLE_BUFFERED; ++i)
 +		td_gpu_slot[i] = TD_GPU_NO_SAMPLE;
 +	if (COM_CheckParm ("-timedemo-dispatch-latency") && aluminos_nvk_dispatch_profile_begin) aluminos_nvk_dispatch_profile_begin ();
++	Task_ProfileBegin ();
 +	td_gpu_active = true;
 +}
 +
@@ -248,10 +256,33 @@
 +		Con_Printf ("timedemo-cpu-queue-frame %u %d %d %.9f %.9f\n", i, td_gpu_samples[i].cpu_ready,
 +			td_gpu_samples[i].present_called, td_gpu_samples[i].submit_ms, td_gpu_samples[i].present_ms);
 +	Con_Printf ("timedemo-cpu-queue-end\n");
++	Con_Printf ("timedemo-gpu-hosts samples=%u\n", td_gpu_count);
++	for (unsigned i = 0; i < td_gpu_count; ++i)
++		Con_Printf ("timedemo-gpu-host %u host_frame=%d\n", i, td_gpu_samples[i].host_frame);
++	Con_Printf ("timedemo-gpu-hosts-end\n");
++	/* End rendering depends on all traced tasks. The synchronization above
++	 * joins the final chain before any worker-owned record is inspected. */
++	Task_ProfileEnd ();
  }
  
  /*
-@@ -3443,6 +3552,11 @@
+@@ -3203,10 +3326,13 @@
+ 	*width = vid.width;
+ 	*height = vid.height;
+ 
++	/* Copy the origin on the main thread. Workers must never read the later
++	 * mutable host_framecount; task payload storage survives until execution. */
++	const int td_origin = td_gpu_enabled ? host_framecount : -1;
+ 	if (use_tasks)
+-		*begin_rendering_task = Task_AllocateAndAssignFunc (GL_BeginRenderingTask, NULL, 0);
++		*begin_rendering_task = Task_AllocateAndAssignFunc (GL_BeginRenderingTask, (void *)&td_origin, sizeof td_origin);
+ 	else
+-		GL_BeginRenderingTask (NULL);
++		GL_BeginRenderingTask ((void *)&td_origin);
+ 
+ 	return true;
+ }
+@@ -3443,6 +3569,11 @@
  
  	VkResult err;
  	int		 cb_index = current_cb_index;
@@ -263,7 +294,7 @@
  
  	VkRect2D render_area;
  	render_area.offset.x = 0;
-@@ -3531,7 +3645,10 @@
+@@ -3531,7 +3662,10 @@
  		submit_info.pWaitDstStageMask = &wait_dst_stage_mask;
  
  		SDL_LockMutex (vulkan_globals.queue_mutex);
@@ -274,7 +305,7 @@
  		SDL_UnlockMutex (vulkan_globals.queue_mutex);
  		if (err != VK_SUCCESS)
  			Sys_Error ("vkQueueSubmit failed with code %i", (int)err);
-@@ -3565,7 +3682,13 @@
+@@ -3565,7 +3699,13 @@
  		}
  #endif
  		SDL_LockMutex (vulkan_globals.queue_mutex);
@@ -288,7 +319,7 @@
  		SDL_UnlockMutex (vulkan_globals.queue_mutex);
  #if defined(VK_KHR_present_wait2)
  		if (swapchain_present_wait)
-@@ -3589,6 +3712,13 @@
+@@ -3589,6 +3729,13 @@
  			num_images_acquired -= 1;
  	}
  
@@ -302,7 +333,7 @@
  	frame_submitted[cb_index] = true;
  	current_cb_index = (current_cb_index + 1) % DOUBLE_BUFFERED;
  }
-@@ -3961,6 +4091,10 @@
+@@ -3961,6 +4108,10 @@
  							   "vid_desktopfullscreen", "vid_fsaamode", "vid_fsaa",	  "vid_borderless"};
  #define num_readvars countof (read_vars)
  
@@ -315,13 +346,13 @@
  	Cvar_RegisterVariable (&r_height);
 --- a/Quake/host.c
 +++ b/Quake/host.c
-@@ -52,6 +52,96 @@
+@@ -52,6 +52,102 @@
  double oldrealtime;		  // last frame run
  
  int host_framecount;
 +
 +/* Diagnostic only: all completed measured timedemo intervals; never print in-frame. */
-+static struct {double begin, end, pre, key_input, cbuf, net, csprogs, input_cmd, server, csqc, demo, screen, post, draw_wait; int host_frame;} phase[65536];
++static struct {double begin, end, pre, key_input, cbuf, net, csprogs, input_cmd, server, csqc, demo, screen, post, draw_wait, join_begin, join_end; int host_frame;} phase[65536];
 +static int phase_slot = -1;
 +static unsigned phase_count;
 +static qboolean phase_enabled;
@@ -376,11 +407,13 @@
 +}
 +void Host_BeginCPUPhases (void) { phase_enabled = COM_CheckParm ("-timedemo-gputimes") != 0; phase_count = 0; phase_slot = -1; progs_phase_count = 0; memset (progs_phase, 0, sizeof progs_phase); }
 +int Host_PhaseActive (void) { return phase_slot >= 0; }
-+void Host_PhaseWait (double elapsed)
++void Host_PhaseWait (double begin, double end)
 +{
 +    if (phase_slot >= 0)
 +    {
-+        phase[phase_slot].draw_wait += elapsed;
++        phase[phase_slot].draw_wait += end - begin;
++        phase[phase_slot].join_begin = begin;
++        phase[phase_slot].join_end = end;
 +    }
 +}
 +void Host_PrintCPUPhases (void)
@@ -407,12 +440,16 @@
 +    for (unsigned i = 0; i < phase_count; ++i)
 +        Con_Printf ("timedemo-host-bound %u host_frame=%d begin=%.9f end=%.9f\n", i, phase[i].host_frame, phase[i].begin, phase[i].end);
 +    Con_Printf ("timedemo-host-bounds-end\n");
++    Con_Printf ("timedemo-render-joins count=%u clock=Sys_DoubleTime units=seconds\n", phase_count);
++    for (unsigned i = 0; i < phase_count; ++i)
++        Con_Printf ("timedemo-render-join %u host_frame=%d begin=%.9f end=%.9f\n", i, phase[i].host_frame, phase[i].join_begin, phase[i].join_end);
++    Con_Printf ("timedemo-render-joins-end\n");
 +}
 +
  
  int minimum_memory;
  
-@@ -1179,8 +1241,12 @@
+@@ -1179,8 +1275,12 @@
  	static double time3 = 0;
  	double		  pass1, pass2, pass3;
  
@@ -426,7 +463,7 @@
  
  	// keep the random time dependent
  	COM_Rand ();
-@@ -1189,6 +1255,13 @@
+@@ -1189,6 +1289,13 @@
  	accumtime += host_netinterval ? CLAMP (0, time, 0.2) : 0; // for renderer/server isolation
  	if (!Host_FilterTime (time))
  		return; // don't run too fast, or packets will flood out
@@ -440,7 +477,7 @@
  
  	if (host_speeds.value)
  		time3 = Sys_DoubleTime ();
-@@ -1211,15 +1283,19 @@
+@@ -1211,15 +1318,19 @@
  	Host_GetConsoleCommands ();
  
  	// process console commands
@@ -460,7 +497,7 @@
  
  		cl.sendprespawn = false;
  		MSG_WriteByte (&cls.message, clc_stringcmd);
-@@ -1227,10 +1303,12 @@
+@@ -1227,10 +1338,12 @@
  		vid.recalc_refdef = true;
  	}
  
@@ -473,7 +510,7 @@
  	while ((host_netinterval == 0) || (accumtime >= host_netinterval))
  	{
  		double realframetime = host_frametime;
-@@ -1274,6 +1352,7 @@
+@@ -1274,6 +1387,7 @@
  			break;
  	}
  
@@ -481,7 +518,7 @@
  	if (cl.qcvm.progs)
  	{
  		PR_SwitchQCVM (&cl.qcvm);
-@@ -1283,14 +1362,24 @@
+@@ -1283,14 +1397,24 @@
  	}
  
  	// fetch results from server
@@ -506,7 +543,7 @@
  
  	CL_RunParticles (); // johnfitz -- seperated from rendering
  
-@@ -1320,6 +1409,9 @@
+@@ -1320,6 +1444,9 @@
  		Con_Printf ("%5.2f tot %5.2f server %5.2f gfx %5.2f snd\n", pass1 + pass2 + pass3, pass1, pass2, pass3);
  	}
  
@@ -518,16 +555,22 @@
  
 --- a/Quake/gl_screen.c
 +++ b/Quake/gl_screen.c
-@@ -1743,8 +1743,12 @@
+@@ -1741,10 +1741,18 @@
+ 		Task_AddDependency (draw_done_task, end_rendering_task);
+ 
  		task_handle_t tasks[] = {begin_rendering_task, setup_frame_task, draw_done_task, draw_gui_task, end_rendering_task};
++		/* Every identity is copied while main owns these unsubmitted tasks. */
++		const char *task_names[] = {"begin", "setup", "draw_done", "gui", "end"};
++		for (unsigned i = 0; i < sizeof (tasks) / sizeof (tasks[0]); ++i)
++			Task_ProfileAttach (tasks[i], host_framecount, task_names[i]);
  		Tasks_Submit (sizeof (tasks) / sizeof (task_handle_t), tasks);
  
 +		extern int Host_PhaseActive (void);
-+		extern void Host_PhaseWait (double elapsed);
++		extern void Host_PhaseWait (double begin, double end);
 +		double phase_wait_start = Host_PhaseActive () ? Sys_DoubleTime () : 0;
  		while (!Task_Join (draw_done_task, 10))
  			S_ExtraUpdate ();
-+		if (Host_PhaseActive ()) Host_PhaseWait (Sys_DoubleTime () - phase_wait_start);
++		if (Host_PhaseActive ()) Host_PhaseWait (phase_wait_start, Sys_DoubleTime ());
  		prev_end_rendering_task = end_rendering_task;
  	}
  	else
@@ -615,3 +658,135 @@
  
  	return buf;
  }
+--- a/Quake/tasks.c
++++ b/Quake/tasks.c
+@@ -65,8 +65,24 @@
+ 	TASK_TYPE_INDEXED,
+ } task_type_t;
+ 
++/* Immutable identity is assigned by main before submission. Scalar task
++ * dependency/queue publication orders each subsequent writer; End reads only
++ * after the render chain is joined. Queue delay includes worker availability
++ * and OS wake/scheduling, and is not an OS runnable-state measurement. */
++typedef struct {
++	int host_frame, worker;
++	task_handle_t handle;
++	const char *name;
++	double assigned, ready, enqueued, start, finish;
++} task_profile_t;
++#define TASK_PROFILE_CAPACITY (65536u * 5u)
++static task_profile_t *task_profiles;
++static unsigned task_profile_count;
++static qboolean task_profile_active, task_profile_overflow;
++
+ typedef struct
+ {
++	task_profile_t *profile;
+ 	task_type_t		task_type;
+ 	int				num_dependents;
+ 	int				indexed_limit;
+@@ -166,6 +182,48 @@
+ ShuffleIndex
+ ====================
+ */
++void Task_ProfileBegin (void)
++{
++	assert (!task_profile_active && !task_profiles);
++	/* Allocate only for an explicitly requested GPU timing capture. */
++	task_profiles = Mem_Alloc (sizeof (*task_profiles) * TASK_PROFILE_CAPACITY);
++	task_profile_count = 0;
++	task_profile_overflow = false;
++	task_profile_active = true;
++}
++void Task_ProfileAttach (task_handle_t handle, int host_frame, const char *name)
++{
++	if (!task_profile_active) return;
++	if (task_profile_count == TASK_PROFILE_CAPACITY) { task_profile_overflow = true; return; }
++	task_t *task = &tasks[IndexFromTaskHandle (handle)];
++	assert (task->epoch == EpochFromTaskHandle (handle) && task->task_type == TASK_TYPE_SCALAR);
++	task_profile_t *p = &task_profiles[task_profile_count++];
++	memset (p, 0, sizeof *p);
++	p->host_frame = host_frame; p->name = name; p->worker = -1; p->handle = handle;
++	p->assigned = Sys_DoubleTime ();
++	task->profile = p;
++}
++void Task_ProfileEnd (void)
++{
++	task_profile_active = false;
++	/* GPU End already joined the last end-rendering task. Also join each
++	 * immutable traced handle directly: no producer may retain record storage
++	 * when it is inspected or freed, including the last end task itself.
++	 * Worker finish/store and pointer clearing precede epoch publication. */
++	for (unsigned i = 0; i < task_profile_count; ++i)
++		Task_Join (task_profiles[i].handle, TASK_TIMEOUT_INFINITE);
++	Con_Printf ("timedemo-render-tasks count=%u overflow=%d clock=Sys_DoubleTime units=seconds\n", task_profile_count, task_profile_overflow);
++	for (unsigned i = 0; i < task_profile_count; ++i) {
++		const task_profile_t *p = &task_profiles[i];
++		Con_Printf ("timedemo-render-task %u host_frame=%d task=%s worker=%d assigned=%.9f ready=%.9f enqueued=%.9f start=%.9f finish=%.9f\n",
++			i, p->host_frame, p->name, p->worker, p->assigned, p->ready, p->enqueued, p->start, p->finish);
++	}
++	Con_Printf ("timedemo-render-tasks-end\n");
++	Mem_Free (task_profiles);
++	task_profiles = NULL;
++	task_profile_count = 0;
++}
++
+ static uint32_t ShuffleIndex (uint32_t i)
+ {
+ 	// Swap bits 0-3 and 4-7 to avoid false sharing
+@@ -241,6 +299,8 @@
+ 		CPUPause ();
+ 
+ 	slot->task_index = task_index;
++	if (queue == executable_task_queue && task_index < MAX_PENDING_TASKS && tasks[task_index].profile)
++		tasks[task_index].profile->enqueued = Sys_DoubleTime ();
+ 	ANNOTATE_HAPPENS_BEFORE (slot);
+ 	Atomic_StoreUInt64 (&slot->sequence, ticket + 1);
+ 	SDL_SignalSemaphore (queue->pop_semaphore);
+@@ -317,6 +377,8 @@
+ 		uint32_t task_index = TaskQueuePop (executable_task_queue);
+ 		task_t	*task = &tasks[task_index];
+ 		ANNOTATE_HAPPENS_AFTER (task);
++		task_profile_t *profile = task->profile;
++		if (profile) { profile->worker = worker_index; profile->start = Sys_DoubleTime (); }
+ 
+ 		if (task->task_type == TASK_TYPE_SCALAR)
+ 		{
+@@ -327,6 +389,7 @@
+ 			Task_ExecuteIndexed (worker_index, task, task_index);
+ 		}
+ 
++		if (profile) { profile->finish = Sys_DoubleTime (); task->profile = NULL; }
+ #if defined(USE_HELGRIND)
+ 		ANNOTATE_HAPPENS_BEFORE (task);
+ 		qboolean indexed_task = task->task_type == TASK_TYPE_INDEXED;
+@@ -493,6 +556,7 @@
+ 	uint32_t task_index = TaskQueuePop (free_task_queue);
+ 	task_t	*task = &tasks[task_index];
+ 	Atomic_StoreUInt32 (&task->remaining_dependencies, 1);
++	task->profile = NULL;
+ 	task->task_type = TASK_TYPE_NONE;
+ 	task->num_dependents = 0;
+ 	task->indexed_limit = 0;
+@@ -555,6 +619,7 @@
+ 	ANNOTATE_HAPPENS_BEFORE (task);
+ 	if (Atomic_DecrementUInt32 (&task->remaining_dependencies) == 1)
+ 	{
++		if (task->profile) task->profile->ready = Sys_DoubleTime ();
+ 		const int num_task_workers = (task->task_type == TASK_TYPE_INDEXED) ? q_min (task->indexed_limit, num_workers) : 1;
+ 		Atomic_StoreUInt32 (&task->remaining_workers, num_task_workers);
+ 		for (int i = 0; i < num_task_workers; ++i)
+--- a/Quake/tasks.h
++++ b/Quake/tasks.h
+@@ -43,6 +43,11 @@
+ // Reserves a task, waiting if none are free. Without a function, the task simply
+ // waits for its dependencies and then finishes.
+ task_handle_t Task_Allocate (void);
++/* Optional timedemo capture. Attach only unsubmitted scalar tasks from main.
++ * Begin/End require the caller to join every previously attached task. */
++void Task_ProfileBegin (void);
++void Task_ProfileAttach (task_handle_t handle, int host_frame, const char *name);
++void Task_ProfileEnd (void);
+ // Sets the function to run and copies its input data (up to 128 bytes).
+ // The function receives the copy. Anything it points to must stay alive until
+ // the function finishes. This does not start the task.

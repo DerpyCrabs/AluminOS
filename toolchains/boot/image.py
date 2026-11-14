@@ -7,6 +7,9 @@ https://uefi.org/specs/UEFI/2.10/05_GUID_Partition_Table_Format.html
 under EFI/AluminOS. EFI/BOOT is populated only in this newly created image.
 """
 import argparse
+import array
+import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -24,6 +27,55 @@ ALIGN = 2048
 ESP_TYPE = uuid.UUID('c12a7328-f81f-11d2-ba4b-00a0c93ec93b')
 DATA_TYPE = uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4')
 NAMESPACE = uuid.UUID('e63dbd62-dc45-47d9-bdaf-a561529f97ce')
+
+
+# Linux inode flags: NOCOMPRESS does not disable Btrfs CoW or data checksums.
+# NOCOW would also disable checksums and is deliberately never introduced here.
+BTRFS_SUPER_MAGIC = 0x9123683e
+FS_COMPR_FL = 0x00000004
+FS_NOCOMP_FL = 0x00000400
+FS_NOCOW_FL = 0x00800000
+FS_IOC_GETFLAGS = 0x80000000 | (struct.calcsize('@l') << 16) | (ord('f') << 8) | 1
+FS_IOC_SETFLAGS = 0x40000000 | (struct.calcsize('@l') << 16) | (ord('f') << 8) | 2
+
+
+def filesystem_magic(fd):
+    # Linux statfs starts with native-long f_type. The remaining ABI fields
+    # fit in this oversized buffer on both supported 32/64-bit Linux hosts.
+    result = ctypes.create_string_buffer(256)
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.fstatfs(ctypes.c_int(fd), ctypes.byref(result)) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    return struct.unpack_from('@l', result)[0] & 0xffffffff
+
+
+def file_flags(fd, value=None):
+    flags = array.array('l', [0 if value is None else value])
+    fcntl.ioctl(fd, FS_IOC_GETFLAGS if value is None else FS_IOC_SETFLAGS, flags, True)
+    return flags[0]
+
+
+def configure_raw_image(fd):
+    """Set storage policy only on a newly created, empty owned raw image."""
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_size != 0 or info.st_blocks != 0:
+        raise ValueError('raw image storage policy requires an empty regular file')
+    magic = filesystem_magic(fd)
+    policy = dict(filesystem_magic=hex(magic), compression='unchanged-non-btrfs')
+    if magic != BTRFS_SUPER_MAGIC:
+        return policy
+    try:
+        before = file_flags(fd)
+        desired = (before & ~FS_COMPR_FL) | FS_NOCOMP_FL
+        file_flags(fd, desired)
+        if file_flags(fd) != desired:
+            raise OSError('raw image inode flags did not retain NOCOMPRESS policy')
+    except OSError as error:
+        raise RuntimeError('cannot disable inherited Btrfs compression for raw image') from error
+    policy.update(compression='disabled', inode_flags=desired,
+                  copy_on_write='preserved', data_checksums='preserved')
+    return policy
 
 
 def round_up(value, alignment):
@@ -140,6 +192,7 @@ def create(fat, root, output, arch='BOOTX64.EFI'):
         # Exclusive creation refuses existing files, symlinks and device nodes.
         fd = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'wb') as disk, tempfile.TemporaryDirectory(prefix='.gpt-', dir=output.parent) as tmp:
+            layout['host_image_policy'] = configure_raw_image(disk.fileno())
             tmp = Path(tmp)
             esp = tmp/'esp.raw'
             with esp.open('xb') as stream:
@@ -197,6 +250,7 @@ def extract_root(image, layout, output):
     if protected_digest(image,layout) != layout['protected_sha256']:
         raise ValueError('GPT/ESP or space outside root partition changed')
     with open_regular(image) as source, output.open('xb') as dest:
+        configure_raw_image(dest.fileno())
         source.seek(layout['root']['start']*SECTOR)
         remaining = layout['root']['sectors']*SECTOR
         while remaining:
