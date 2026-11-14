@@ -150,6 +150,46 @@ fn deadline_equality_and_wake_wins_once_published() {
 struct TestHost {
     depth: Rc<Cell<usize>>,
 }
+
+#[test]
+fn pending_external_completion_is_published_under_mask_before_dispatch_scan() {
+    struct Notify;
+    impl wait::Notify for Notify { fn notify(&self, _: usize) {} }
+    struct CompletionHost {
+        mask: TestHost,
+        domain: Arc<wait::WaitDomain>,
+        token: WaitToken,
+        published: Rc<Cell<bool>>,
+    }
+    // SAFETY: hosted state model only, balanced LIFO masks, fixed clock/home.
+    unsafe impl Host for CompletionHost {
+        type Mask=usize;
+        fn disable(&self)->usize {self.mask.disable()}
+        fn restore(&self,mask:usize) {self.mask.restore(mask)}
+        fn now_ns(&self)->u64 {
+            assert!(self.published.get(),"selection must see external completion first");0
+        }
+        fn service_pending(&self) {
+            assert!(self.mask.depth.get()>0,"notification-to-selection gap must stay masked");
+            if !self.published.replace(true) {assert_eq!(self.domain.wake(&self.token,true),1);}
+        }
+    }
+    let domain=wait::WaitDomain::new(1,1,Arc::new(Notify)).unwrap();
+    let id=ThreadId(identity().unwrap());let token=WaitToken::new().unwrap();
+    domain.register(id,0).unwrap();
+    domain.park(id,&token,None,0,&mut ||true).unwrap();
+    let depth=Rc::new(Cell::new(0));let published=Rc::new(Cell::new(false));
+    // The pending completion belongs to another retained waiter; no model
+    // context switch is needed to exercise the real dispatcher boundary.
+    let scheduler=unsafe {Scheduler::new(CompletionHost {
+        mask:TestHost{depth:depth.clone()},domain:domain.clone(),token,published:published.clone(),
+    },1)}.unwrap();
+    assert_eq!(domain.result(id,0),None);
+    assert_eq!(scheduler.run(1),Ok(RunResult::Idle{next_deadline:None}));
+    assert_eq!(domain.result(id,0),Some(WaitResult::Woken));
+    assert_eq!(depth.get(),0);
+    domain.unregister(id);
+}
 unsafe impl Host for TestHost {
     type Mask = usize;
     fn disable(&self) -> usize {

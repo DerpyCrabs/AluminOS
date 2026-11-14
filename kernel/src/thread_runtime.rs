@@ -40,6 +40,10 @@ unsafe impl Host for ClockIrq<'_> {
         self.check_home();
         self.host.now_ns()
     }
+    fn service_pending(&self) {
+        self.check_home();
+        crate::completion_event::service(self.cpu);
+    }
     fn task_running(&self,running:bool) {
         #[cfg(feature="native-mesa")]
         if crate::mesa_runtime::panicking() { crate::component_runtime::fatal("mesa-unwind-schedule"); }

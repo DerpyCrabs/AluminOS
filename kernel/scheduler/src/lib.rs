@@ -107,6 +107,12 @@ pub unsafe trait Host {
     fn disable(&self) -> Self::Mask;
     fn restore(&self, mask: Self::Mask);
     fn now_ns(&self) -> u64;
+    /// Translate retained external notifications into wait outcomes before
+    /// selecting a task. Called on the dispatcher with local IRQs masked and
+    /// no Core/Slot borrow. May wake waiters; must not dispatch, allocate,
+    /// unwind, or enable interrupts. Events arriving after this hook remain
+    /// masked until task entry and use the interrupt-return scheduling path.
+    fn service_pending(&self) {}
     /// Called with local IRQs masked, outside Core/Slot borrows, immediately
     /// before a task/dispatcher transition. The host owns the timer compare;
     /// this hook must not allocate, dispatch, or enable interrupts.
@@ -523,6 +529,7 @@ impl<'a, H: Host> Scheduler<'a, H> {
         let _run = Enter(&self.running);
         for _ in 0..budget {
             let mask = self.host.disable();
+            self.host.service_pending();
             let choice = self.locked(|c| {
                 let now = self.host.now_ns();
                 if let Some((domain, _)) = &self.shared {

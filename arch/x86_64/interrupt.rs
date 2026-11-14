@@ -185,8 +185,16 @@ aluminos_irq_common:
     jmp 2f
 4:  mov rdx,qword ptr [rip+IRQ_LAPIC]
     mov dword ptr [rdx+0xb0],0
-2:  cmp dword ptr [rsp+24],240
-    jne 8f
+2:  // Primary-device MSI uses the retained Runtime IDT, not the AP
+    // service stubs. Schedule its owner through the same post-IRET tail.
+    mov eax,dword ptr [rsp+24]
+    cmp eax,240
+    je 7f
+    cmp eax,160
+    jb 8f
+    cmp eax,224
+    jae 8f
+7:
     lea rdx,[rsp+32]
     call aluminos_preempt_redirect_x86
 8:  pop rdx

@@ -332,7 +332,12 @@ x86_smp_service:
     jmp 9f
 8:  mov rdx,qword ptr gs:[40]
     mov dword ptr [rdx+0xb0],0
-9:  pop rdx
+9:  // The completion counter is visible before scheduling, and EOI must
+    // precede the interrupt-return tail. As for timer/IPI, keep the complete
+    // interrupted state on its task stack; no Rust runs on this IRQ stack.
+    lea rdx,[rsp+24]
+    call aluminos_preempt_redirect_x86
+    pop rdx
     pop rcx
     pop rax
     iretq

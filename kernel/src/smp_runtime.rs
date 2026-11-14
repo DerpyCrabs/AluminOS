@@ -67,7 +67,6 @@ fn home(cpu:usize,host:&'static BootstrapHost,frames:&'static Frames){
         let observed=s.domain.epoch(cpu);
         let mut irq_observed=service.irq_observations();
         let observed_all=irq_observed.merge(crate::completion_event::observations(cpu));
-        crate::completion_event::service(cpu);
         service.before_run();
         let result=require(scheduler.run(1));
         service.after_run();
@@ -113,7 +112,7 @@ pub(crate) fn stop_joined(){
     }
 }
 
-pub(crate) fn epoch()->u64{crate::completion_event::service(0);state().domain.epoch(0)}
+pub(crate) fn epoch()->u64{state().domain.epoch(0)}
 pub(crate) fn primary_idle(observed:u64,deadline:Option<u64>,irq_observed:impl Into<aluminos_platform::IrqObservations>){
     let s=state();let wake=(*s.primary.lock()).expect("primary wake publication");
     let mut irq_observed=irq_observed.into();
