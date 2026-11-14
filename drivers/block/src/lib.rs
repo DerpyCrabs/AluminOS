@@ -1,8 +1,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
+#![feature(allocator_ext)]
 //! Single-owner native sector I/O. No filesystem, descriptors or raw DMA API.
 extern crate alloc;
-use alloc::vec::Vec;
+mod read_buffer;
+pub use read_buffer::ReadBuffer;
 pub const SECTOR_BYTES: usize = 512;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Geometry {
@@ -26,7 +28,7 @@ pub enum Completion {
     Flush,
     Read {
         sector: u64,
-        data: Vec<u8>,
+        data: ReadBuffer,
     },
     Write {
         sector: u64,

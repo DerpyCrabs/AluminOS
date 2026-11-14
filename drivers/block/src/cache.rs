@@ -2,7 +2,7 @@
 //! FLUSH drains every accepted write and then awaits the real device barrier.
 //! No locks, background threads, filesystem format or implicit durable claims.
 use alloc::{collections::VecDeque,vec::Vec};
-use crate::{BlockDevice,Completion,Error,Geometry,SECTOR_BYTES};
+use crate::{BlockDevice,Completion,Error,Geometry,ReadBuffer,SECTOR_BYTES};
 pub const MAX_DIRTY_BYTES:usize=1024*1024;
 pub const MAX_CLEAN_BYTES:usize=64*1024*1024;
 pub const DEFAULT_CLEAN_BYTES:usize=32*1024*1024;
@@ -11,7 +11,7 @@ pub const MAX_DIRTY_RANGES:usize=64;
 #[derive(Default,Clone,Copy,Debug,PartialEq,Eq)]
 /// Device counters count accepted submissions, not durable completions. Only
 /// `flushes` counts completed barriers; bytes include filesystem metadata.
-pub struct Stats {pub device_reads:u64,pub device_read_bytes:u64,pub device_write_bytes:u64,pub cache_hit_bytes:u64,pub peak_clean_bytes:usize,pub read_hits:u64,pub coalesced:u64,pub device_writes:u64,pub flushes:u64,pub peak_dirty_bytes:usize,pub peak_device_writes:usize}
+pub struct Stats {pub cache_shared_bytes:u64,pub cache_assembly_bytes:u64,pub cache_adopted_bytes:u64,pub device_reads:u64,pub device_read_bytes:u64,pub device_write_bytes:u64,pub cache_hit_bytes:u64,pub peak_clean_bytes:usize,pub read_hits:u64,pub coalesced:u64,pub device_writes:u64,pub flushes:u64,pub peak_dirty_bytes:usize,pub peak_device_writes:usize}
 struct Write {sector:u64,bytes:Vec<u8>}
 enum Request {Write(Write),Read{sector:u64,sectors:u32},Flush,Ready(Completion)}
 #[derive(Clone,Copy)]
@@ -25,19 +25,19 @@ fn copy(bytes:&[u8])->Result<Vec<u8>,Error>{
     if output.capacity()>bytes.len(){return Err(Error::Resources)}
     output.extend_from_slice(bytes);Ok(output)
 }
-struct CleanEntry { sector:u64, bytes:Vec<u8>, used:u64 }
-struct Clean { entries:Vec<CleanEntry>, bytes:usize, limit:usize, slots:usize, clock:u64 }
+struct CleanEntry { sector:u64, bytes:ReadBuffer, used:u64 }
+struct Clean { entries:Vec<CleanEntry>, bytes:usize, limit:usize, slots:usize, clock:u64, shared:u64, assembled:u64, adopted:u64 }
 impl Clean {
     fn new(limit:usize)->Result<Self,Error>{
         let slots=(limit/SECTOR_BYTES).clamp(1,MAX_CLEAN_RANGES);
         let mut entries=Vec::new();entries.try_reserve_exact(slots).map_err(|_|Error::Resources)?;
-        Ok(Self{entries,bytes:0,limit,slots,clock:0})
+        Ok(Self{entries,bytes:0,limit,slots,clock:0,shared:0,assembled:0,adopted:0})
     }
     fn tick(&mut self)->u64 {
         if self.clock==u64::MAX {self.entries.clear();self.bytes=0;self.clock=0;}
         self.clock+=1;self.clock
     }
-    fn get(&mut self,sector:u64,sectors:u32)->Result<Option<Vec<u8>>,Error>{
+    fn get(&mut self,sector:u64,sectors:u32)->Result<Option<ReadBuffer>,Error>{
         let used=self.tick();let end=sector+u64::from(sectors);
         let first=self.entries.partition_point(|e|e.sector<=sector);
         if first==0{return Ok(None)}
@@ -50,6 +50,12 @@ impl Clean {
             cursor=next.min(end);count+=1;if cursor==end{break}
         }
         if cursor!=end{return Ok(None)}
+        if count==1 {
+            let entry=&mut self.entries[first-1];entry.used=used;
+            let offset=(sector-entry.sector) as usize*SECTOR_BYTES;
+            let data=entry.bytes.slice(offset..offset+sectors as usize*SECTOR_BYTES)?;
+            self.shared=self.shared.saturating_add(data.len() as u64);return Ok(Some(data));
+        }
         let mut data=Vec::new();data.try_reserve_exact(sectors as usize*SECTOR_BYTES).map_err(|_|Error::Resources)?;
         if data.capacity()>sectors as usize*SECTOR_BYTES{return Err(Error::Resources)}
         cursor=sector;
@@ -58,30 +64,30 @@ impl Clean {
             let bytes=(entry.bytes.len()-offset).min((end-cursor) as usize*SECTOR_BYTES);
             data.extend_from_slice(&entry.bytes[offset..offset+bytes]);entry.used=used;cursor+= (bytes/SECTOR_BYTES) as u64;
         }
-        Ok(Some(data))
+        self.assembled=self.assembled.saturating_add(data.len() as u64);
+        Ok(Some(data.into()))
     }
-    fn remove(&mut self,index:usize){self.bytes-=self.entries.remove(index).bytes.len();}
+    fn remove(&mut self,index:usize){self.bytes-=self.entries.remove(index).bytes.capacity();}
     fn invalidate(&mut self,start:u64,end:u64){
         let mut first=self.entries.partition_point(|e|e.sector<start);
         if first>0 {let e=&self.entries[first-1];if e.sector+(e.bytes.len()/SECTOR_BYTES) as u64>start{first-=1;}}
         while first<self.entries.len()&&self.entries[first].sector<end{self.remove(first);}
     }
-    fn insert(&mut self,sector:u64,data:&[u8]) {
-        if data.len()>self.limit{return}
-        // One owned extent per completed transfer. Lookup can span extents or
-        // read a subset, so subdividing it into page allocations only adds work.
-        // Allocation happens before invalidation/eviction; OOM keeps hot data.
-        if let Ok(bytes)=copy(data){self.insert_range(sector,bytes);}
+    fn insert(&mut self,sector:u64,data:&mut ReadBuffer) {
+        if data.capacity()>self.limit{return}
+        // Share immutable completed backing; metadata allocation failure keeps
+        // the successful transport completion and the existing cache untouched.
+        if let Ok(bytes)=data.share(){self.adopted=self.adopted.saturating_add(bytes.len() as u64);self.insert_range(sector,bytes);}
     }
-    fn insert_range(&mut self,sector:u64,bytes:Vec<u8>){
+    fn insert_range(&mut self,sector:u64,bytes:ReadBuffer){
         let used=self.tick();
         self.invalidate(sector,sector+(bytes.len()/SECTOR_BYTES) as u64);
-        while self.bytes+bytes.len()>self.limit||self.entries.len()==self.slots {
+        while self.bytes+bytes.capacity()>self.limit||self.entries.len()==self.slots {
             let oldest=self.entries.iter().enumerate().min_by_key(|(_,e)|e.used).unwrap().0;
             self.remove(oldest);
         }
         let index=self.entries.partition_point(|e|e.sector<sector);
-        self.bytes+=bytes.len();self.entries.insert(index,CleanEntry{sector,bytes,used});
+        self.bytes+=bytes.capacity();self.entries.insert(index,CleanEntry{sector,bytes,used});
     }
 }
 impl<D:BlockDevice> Cache<D> {
@@ -97,7 +103,7 @@ impl<D:BlockDevice> Cache<D> {
         Ok(Self{device,dirty,bytes:0,limit,active:None,flight:None,writes_in_flight:0,read,failure:None,stats:Stats::default()})
     }
 
-    pub fn stats(&self)->Stats{self.stats}
+    pub fn stats(&self)->Stats{Stats{cache_shared_bytes:self.read.shared,cache_assembly_bytes:self.read.assembled,cache_adopted_bytes:self.read.adopted,..self.stats}}
     pub fn dirty_bytes(&self)->usize{self.bytes}
     pub fn clean_bytes(&self)->usize{self.read.bytes}
     pub fn into_inner(self)->Result<D,Self>{
@@ -138,11 +144,11 @@ impl<D:BlockDevice> Cache<D> {
         if let Some(flight)=self.flight {
             let Some(done)=self.device.poll()? else{return Ok(None)};
             match (flight,done) {
-                (Flight::Read{sector,sectors},Completion::Read{sector:s,data}) if sector==s&&data.len()==sectors as usize*SECTOR_BYTES=>{
+                (Flight::Read{sector,sectors},Completion::Read{sector:s,mut data}) if sector==s&&data.len()==sectors as usize*SECTOR_BYTES=>{
                     // A cache allocation failure must not discard successful I/O.
                     // Keep the completed I/O even if admission or allocation fails.
                     // Allocate before evicting: OOM must retain existing hot metadata.
-                    self.read.insert(sector,&data);
+                    self.read.insert(sector,&mut data);
                     self.stats.peak_clean_bytes=self.stats.peak_clean_bytes.max(self.read.bytes);
                     self.flight=None;self.active=None;return Ok(Some(Completion::Read{sector,data}))
                 },

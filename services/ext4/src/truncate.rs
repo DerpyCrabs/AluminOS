@@ -80,7 +80,7 @@ impl<D:BlockDevice> Truncate<D> {
     fn read(&mut self)->Result<Option<Vec<u8>>,Error>{
         let Some(done)=self.device.as_mut().ok_or(Error::State)?.poll().map_err(Error::Io)? else{return Ok(None)};
         let Completion::Read{sector,data}=done else{return Err(Error::Corrupt)};
-        if sector!=self.expected||data.len()!=4096{return Err(Error::Corrupt)}Ok(Some(data))
+        if sector!=self.expected||data.len()!=4096{return Err(Error::Corrupt)}Ok(Some(data.into_vec().map_err(Error::Io)?))
     }
     fn index(&self,block:u64)->Option<usize>{self.blocks.iter().position(|p|p.block==block)}
     fn stage_block(&mut self,block:u64,data:&[u8])->Result<(),Error>{

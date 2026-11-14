@@ -20,7 +20,7 @@ impl BlockDevice for Device {
         let mut data=self.bytes.clone();
         if self.fault==2 { data.pop(); }
         if self.fault==4 { data[100]^=1; }
-        Ok(Some(Completion::Read {sector:if self.fault==3 {3} else {2},data}))
+        Ok(Some(Completion::Read {sector:if self.fault==3 {3} else {2},data:data.into()}))
     }
 }
 fn fixture()->Vec<u8> {

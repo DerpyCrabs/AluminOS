@@ -1,6 +1,6 @@
 extern crate alloc;
 use alloc::vec::Vec;
-use aluminos_block::{BlockDevice,Completion};
+use aluminos_block::{BlockDevice,Completion,ReadBuffer};
 use core::ffi::{c_int,c_void};
 use crate::{InspectLayout,ReservedRanges,ReadInode,Inode,Error};
 unsafe extern "C" {
@@ -13,7 +13,7 @@ extern "C" fn valid(owner:*mut c_void,block:u64,count:u32)->c_int {
     i32::from(unsafe {&*owner.cast::<ReservedRanges>()}.permits_data(block,count))
 }
 #[derive(Debug)]
-pub enum FileEvent { Chunk {offset:u64,bytes:Vec<u8>}, End }
+pub enum FileEvent { Chunk {offset:u64,bytes:ReadBuffer}, End }
 enum State<D:BlockDevice> { Layout(InspectLayout<D>), Inode(ReadInode<D>,ReservedRanges,bool), Reading(Reading<D>), Header(D,ReservedRanges,u64,u32), Finished(D,ReservedRanges), Terminal }
 /// Read-only qualification path for connecting Linux algorithms to native I/O.
 /// This is NOT a mounted filesystem or a public NativeServices file capability:
@@ -160,7 +160,7 @@ impl<D:BlockDevice> InspectFile<D> {
 enum Pending {Node(u64),Data(u64,u32)}
 struct Reading<D:BlockDevice> {
     device:D,inode:Inode,ranges:ReservedRanges,root_depth:u32,depth:u32,parent:u32,logical:u32,
-    pending:Option<Pending>,last_data:Option<u64>,full_blocks:bool,batch_blocks:u32,cache:Vec<(u64,Vec<u8>)>,
+    pending:Option<Pending>,last_data:Option<u64>,full_blocks:bool,batch_blocks:u32,cache:Vec<(u64,ReadBuffer)>,
     limit:u64,reserving:bool,journal_start:Option<u64>,reserved:Vec<(u64,u64)>,nodes:Vec<u64>,journal_map:Vec<(u64,u64,u64)>,
 }
 impl<D:BlockDevice> Reading<D> {
@@ -232,7 +232,7 @@ impl<D:BlockDevice> Reading<D> {
                 let len=(self.inode.size-offset).min(4096) as usize;
                 let mut bytes=Vec::new();bytes.try_reserve_exact(len).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;bytes.resize(len,0);
                 self.logical+=1;self.depth=self.root_depth;self.parent=0;self.limit=if self.reserving {self.inode.size/4096} else {1u64<<32};
-                Ok(Some(FileEvent::Chunk{offset,bytes}))
+                Ok(Some(FileEvent::Chunk{offset,bytes:bytes.into()}))
             }
             1=>{
                 if self.reserving {
@@ -363,7 +363,7 @@ impl<D:BlockDevice> InspectJournal<D> {
                     // SAFETY: exact owned buffers and exclusive seven-u64 output.
                     let admit=if self.clean {aluminos_ext4_journal_writer}else{aluminos_ext4_journal_recovery};
                     crate::status(unsafe {admit(image.superblock.as_ptr().cast(),image.superblock.len(),capacity,data.as_ptr().cast(),data.len(),image.inode_blocks,image.parameters.as_mut_ptr())})?;
-                    if self.clean {image.bytes=data;return Ok(Some(image));}
+                    if self.clean {image.bytes=data.into_vec().map_err(Error::Io)?;return Ok(Some(image));}
                     if !(1024..=16384).contains(&image.parameters[1]) {return Err(Error::Unsupported);}
                     image.bytes.try_reserve_exact(image.parameters[1] as usize*4096).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
                 }
@@ -409,41 +409,41 @@ impl<D:BlockDevice> ReadHandle<D> {
         }
         self.request=Some(ReadRequest{offset,length,bytes});Ok(())
     }
-    pub fn poll_read(&mut self)->Result<Option<Vec<u8>>,Error> {
+    pub fn poll_read(&mut self)->Result<Option<ReadBuffer>,Error> {
         if self.failed{return Err(Error::State);}
         if self.request.is_none(){return Err(Error::State);}
         let result=self.step_read();
         if result.is_err(){self.failed=true;self.request.take();}
         result
     }
-    fn step_read(&mut self)->Result<Option<Vec<u8>>,Error> {
+    fn step_read(&mut self)->Result<Option<ReadBuffer>,Error> {
         let request=self.request.as_mut().ok_or(Error::State)?;
-        if request.bytes.len()==request.length {return Ok(Some(self.request.take().ok_or(Error::State)?.bytes));}
+        if request.bytes.len()==request.length {return Ok(Some(self.request.take().ok_or(Error::State)?.bytes.into()));}
         let end=request.offset.checked_add(request.length as u64).ok_or(Error::Corrupt)?;
         let unread=end.checked_sub(u64::from(self.reader.logical)*4096).ok_or(Error::Corrupt)?;
         self.reader.batch_blocks=if self.reader.inode.mode&0xf000==0x8000 {unread.div_ceil(4096).min((MAX_READ_BYTES/4096) as u64) as u32} else {1};
         match self.reader.poll()? {
             None=>Ok(None),
             Some(FileEvent::End)=>Err(Error::Corrupt),
-            Some(FileEvent::Chunk{offset,mut bytes})=>{
+            Some(FileEvent::Chunk{offset,bytes})=>{
                 let wanted=request.offset.checked_add(request.bytes.len() as u64).ok_or(Error::Corrupt)?;
                 let start=usize::try_from(wanted.checked_sub(offset).ok_or(Error::Corrupt)?).map_err(|_|Error::Corrupt)?;
                 if start>=bytes.len(){return Err(Error::Corrupt);}
                 let count=(bytes.len()-start).min(request.length-request.bytes.len());
-                // A single owned completion often covers the entire request.
-                // Transfer its allocation instead of allocating and copying a
+                // A single immutable completion often covers the entire request.
+                // Transfer its owned/shared view instead of allocating and copying a
                 // second response. Retained capacity must fit the request
                 // payload charge; short slices keep the bounded copy path.
                 if request.bytes.is_empty() && count==request.length && bytes.capacity()<=request.length {
-                    if start!=0 {bytes.copy_within(start..start+count,0);}
-                    bytes.truncate(count);
+                    let bytes=bytes.view(start..start+count).map_err(Error::Io)?;
                     self.request.take();
                     return Ok(Some(bytes));
                 }
                 request.bytes.try_reserve_exact(request.length-request.bytes.len())
                     .map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+                if request.bytes.capacity()>request.length{return Err(Error::Io(aluminos_block::Error::Resources));}
                 request.bytes.extend_from_slice(&bytes[start..start+count]);
-                if request.bytes.len()==request.length {Ok(Some(self.request.take().ok_or(Error::State)?.bytes))} else {Ok(None)}
+                if request.bytes.len()==request.length {Ok(Some(self.request.take().ok_or(Error::State)?.bytes.into()))} else {Ok(None)}
             },
         }
     }

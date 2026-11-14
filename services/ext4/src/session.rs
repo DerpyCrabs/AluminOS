@@ -13,7 +13,7 @@ static NEXT_SESSION:AtomicU64=AtomicU64::new(1);
 pub struct FileId {session:u64,id:u64}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum FileKind {Regular,Directory}
-struct Parked {inode:Inode,depth:u32,cache:Vec<(u64,Vec<u8>)>}
+struct Parked {inode:Inode,depth:u32,cache:Vec<(u64,aluminos_block::ReadBuffer)>}
 struct Entry {id:u64,file:Option<Parked>}
 struct RefreshSet {numbers:[u32;4],next:usize,event:SessionEvent}
 impl RefreshSet {
@@ -36,8 +36,8 @@ enum State<D:BlockDevice> {
     Stat(super::resolve::Resolve<D>),
     Reading(ReadHandle<D>,usize),Resolving(super::resolve::Resolve<D>),Failed,
 }
-pub enum SessionEvent {ModeChanged(FileId),Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId,crate::Metadata),Read(Vec<u8>),Written{file:FileId,bytes:usize,next:u64},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
-pub struct ReadSession<D:BlockDevice> {directory_cache:Option<(u32,u64,Vec<u8>)>,version:u64,state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
+pub enum SessionEvent {ModeChanged(FileId),Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId,crate::Metadata),Read(aluminos_block::ReadBuffer),Written{file:FileId,bytes:usize,next:u64},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
+pub struct ReadSession<D:BlockDevice> {directory_cache:Option<(u32,u64,aluminos_block::ReadBuffer)>,version:u64,state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
 /// checkpoint barriers and checksum-validated inode refresh. Retained unlink

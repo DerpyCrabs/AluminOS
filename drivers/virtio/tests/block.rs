@@ -190,7 +190,7 @@ fn native_read_write_completion_reread_and_owned_bytes() {
         d.wait_completion(8).unwrap(),
         Completion::Read {
             sector: 7,
-            data: vec![0x6d; 512]
+            data: vec![0x6d; 512].into()
         }
     );
     assert_eq!(first, original);
@@ -410,7 +410,7 @@ fn range_io_checks_entire_extent_and_preserves_neighbors() {
     d.try_write(1, &payload).unwrap();
     assert_eq!(d.wait_completion(8).unwrap(), Completion::Write { sector:1, sectors:6 });
     d.try_read(1,6).unwrap();
-    assert_eq!(d.wait_completion(8).unwrap(), Completion::Read { sector:1, data:payload });
+    assert_eq!(d.wait_completion(8).unwrap(), Completion::Read { sector:1, data:payload.into() });
     assert_eq!(&s.borrow().disk[..512], &before[..512]);
     assert_eq!(&s.borrow().disk[7*512..], &before[7*512..]);
 }
@@ -460,7 +460,7 @@ fn queue_backpressure_reverse_completion_and_flush_fence() {
         for sector in 0..4 { d.try_read(sector,1).unwrap(); }
         for sector in 0..4 {
             complete(&m,&s);
-            assert_eq!(d.poll().unwrap(),Some(Completion::Read {sector,data:vec![sector as u8+70;512]}));
+            assert_eq!(d.poll().unwrap(),Some(Completion::Read {sector,data:vec![sector as u8+70;512].into()}));
         }
     }
 }

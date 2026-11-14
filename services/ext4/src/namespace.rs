@@ -206,7 +206,8 @@ impl<D:BlockDevice> Change<D> {
             },
             State::DirectoryRead(mut reader)=>match reader.poll()?{
                 None=>self.state=State::DirectoryRead(reader),
-                Some(FileEvent::Chunk{offset:0,mut bytes})=>{
+                Some(FileEvent::Chunk{offset:0,bytes})=>{
+                    let mut bytes=bytes.into_vec().map_err(Error::Io)?;
                     let physical=reader.last_data.ok_or(Error::Corrupt)?;
                     if bytes.len()!=4096||self.pages.iter().any(|p|p.block==physical)||self.metadata.iter().any(|i|i.disk_block==physical){return Err(Error::Corrupt)}
                     status(unsafe{aluminos_ext4_directory_reparent(bytes.as_mut_ptr().cast(),bytes.len(),reader.inode.seed,self.inodes,reader.inode.flags,reader.inode.number,self.parents[0],self.parents[1])})?;

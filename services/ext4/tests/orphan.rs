@@ -30,7 +30,7 @@ impl BlockDevice for Disk {
         let mut data=self.bytes(begin,count as usize*512);
         for (&address,patch) in &self.patches {let a=begin.max(address);let b=end.min(address+patch.len()as u64);if a<b{data[(a-begin)as usize..(b-begin)as usize].copy_from_slice(&patch[(a-address)as usize..(b-address)as usize]);}}
         if self.trace.borrow().reads==self.corrupt{data.fill(0)}
-        Ok(Some(Completion::Read{sector:if self.trace.borrow().wrong{sector+1}else{sector},data}))
+        Ok(Some(Completion::Read{sector:if self.trace.borrow().wrong{sector+1}else{sector},data:data.into()}))
     }
 }
 fn setup(clean:bool)->(Disk,Rc<RefCell<Trace>>){

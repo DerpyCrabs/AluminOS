@@ -75,7 +75,7 @@ impl BlockDevice for Device{
     fn try_read(&mut self,sector:u64,sectors:u32)->Result<(),Error>{
         assert!(self.pending.is_none());assert!((1..=3).contains(&sectors));assert!(sector+u64::from(sectors)<=self.geometry().sectors);
         self.reads.push((sector,sectors));let first=sector as usize*512;
-        self.pending=Some(Completion::Read{sector,data:self.bytes[first..first+sectors as usize*512].to_vec()});Ok(())
+        self.pending=Some(Completion::Read{sector,data:self.bytes[first..first+sectors as usize*512].to_vec().into()});Ok(())
     }
     fn try_write(&mut self,_:u64,_:&[u8])->Result<(),Error>{panic!("GPT discovery must not write")}
     fn try_flush(&mut self)->Result<(),Error>{panic!("GPT discovery must not flush")}

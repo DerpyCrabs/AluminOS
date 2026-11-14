@@ -82,7 +82,7 @@ impl<D:BlockDevice> Append<D> {
         let Some(done)=self.device.as_mut().ok_or(Error::State)?.poll().map_err(Error::Io)? else{return Ok(None);};
         let Completion::Read{sector,data}=done else{return Err(Error::Corrupt);};
         if sector!=self.expected||data.len()!=4096{return Err(Error::Corrupt);}
-        Ok(Some(data))
+        Ok(Some(data.into_vec().map_err(Error::Io)?))
     }
     fn map(&mut self,data:Vec<u8>)->Result<(),Error> {
         let mut output=[0;3];let logical=self.logical;

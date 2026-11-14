@@ -61,8 +61,9 @@ impl<D:BlockDevice> InspectLayout<D> {
     }
     fn advance(&mut self)->Result<Option<ReservedRanges>,Error> {
         let Some(done)=self.device.poll().map_err(Error::Io)? else {return Ok(None);};
-        let Completion::Read{sector,mut data}=done else {return Err(Error::Corrupt);};
+        let Completion::Read{sector,data}=done else {return Err(Error::Corrupt);};
         if self.superblock.is_empty() {
+            let mut data=data.into_vec().map_err(Error::Io)?;
             if sector!=2 || data.len()!=1024 {return Err(Error::Corrupt);}
             if self.recovery {self.original=data;data=crate::recovery::inspection_view(&self.original,self.capacity)?;}
             let mut out=[0;3];

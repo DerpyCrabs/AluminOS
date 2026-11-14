@@ -10,7 +10,7 @@ impl BlockDevice for Device {
     fn supports_flush(&self)->bool{true}
     fn try_read(&mut self,s:u64,n:u32)->Result<(),Error>{
         let mut state=self.0.borrow_mut();if state.reject{return Err(Error::Busy)}
-        state.requests.push((s,n));state.done.push_front(Completion::Read{sector:s,data:vec![s as u8;n as usize*512]});Ok(())
+        state.requests.push((s,n));state.done.push_front(Completion::Read{sector:s,data:vec![s as u8;n as usize*512].into()});Ok(())
     }
     fn try_write(&mut self,s:u64,data:&[u8])->Result<(),Error>{
         let mut state=self.0.borrow_mut();if state.reject{return Err(Error::Busy)}
@@ -41,7 +41,7 @@ fn preserves_parallel_out_of_order_io_and_flush_boundary(){
     p.try_read(0,2).unwrap();p.try_write(15,&[3;512]).unwrap();
     assert_eq!(p.try_write(1,&[0;512]),Err(Error::Busy));assert_eq!(p.try_flush(),Err(Error::Busy));
     assert_eq!(p.poll(),Ok(Some(Completion::Write{sector:15,sectors:1})));
-    assert_eq!(p.poll(),Ok(Some(Completion::Read{sector:0,data:vec![20;1024]})));
+    assert_eq!(p.poll(),Ok(Some(Completion::Read{sector:0,data:vec![20;1024].into()})));
     assert_eq!(s.borrow().requests,[(20,2),(35,1)]);
     p.try_flush().unwrap();assert_eq!(p.try_read(0,1),Err(Error::Busy));
     assert_eq!(p.poll(),Ok(Some(Completion::Flush)));assert!(p.into_inner().is_ok());
@@ -53,12 +53,12 @@ fn rejected_submission_does_not_consume_slots(){
     s.borrow_mut().reject=false;
     for sector in 0..4{p.try_read(sector,1).unwrap();}
     assert_eq!(p.try_read(4,1),Err(Error::Busy));
-    for sector in (0..4).rev(){assert_eq!(p.poll(),Ok(Some(Completion::Read{sector,data:vec![20+sector as u8;512]})));}
+    for sector in (0..4).rev(){assert_eq!(p.poll(),Ok(Some(Completion::Read{sector,data:vec![20+sector as u8;512].into()})));}
     assert!(p.into_inner().is_ok());
 }
 #[test]
 fn malformed_or_unrequested_completion_quarantines_the_transport(){
-    for bad in [Completion::Read{sector:20,data:vec![0;511]},Completion::Read{sector:19,data:vec![0;512]},Completion::Write{sector:20,sectors:1},Completion::Flush]{
+    for bad in [Completion::Read{sector:20,data:vec![0;511].into()},Completion::Read{sector:19,data:vec![0;512].into()},Completion::Write{sector:20,sectors:1},Completion::Flush]{
         let (mut p,s)=setup();p.try_read(0,1).unwrap();
         s.borrow_mut().done.clear();s.borrow_mut().done.push_back(bad);
         assert_eq!(p.poll(),Err(Error::Device));assert_eq!(p.try_read(1,1),Err(Error::Device));

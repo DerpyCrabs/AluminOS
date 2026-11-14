@@ -63,13 +63,14 @@ impl<D:BlockDevice> ReadInode<D> {
     }
     fn advance(&mut self)->Result<Option<Inode>,Error> {
         let Some(done)=self.device.poll().map_err(Error::Io)? else {return Ok(None);};
-        let Completion::Read {sector,mut data}=done else {return Err(Error::Corrupt);};
+        let Completion::Read {sector,data}=done else {return Err(Error::Corrupt);};
         if (sector,data.len())!=self.expected {return Err(Error::Corrupt);}
         // SAFETY for these calls: all input pointers reference owned buffers
         // alive throughout the call, descriptor and inode slices have exact
         // lengths, output arrays are exclusive; C retains no pointers.
         match self.phase {
             Phase::Super=>{
+                let mut data=data.into_vec().map_err(Error::Io)?;
                 if let Some((actual,_))=&self.owned {if &data!=actual{return Err(Error::Corrupt)}data=crate::recovery::inspection_view(actual,self.capacity)?;}
                 if self.recovery {data=crate::recovery::inspection_view(&data,self.capacity)?;}
                 let mut out=[0;3];

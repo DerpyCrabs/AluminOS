@@ -1,7 +1,7 @@
 use aluminos_block::{cache::Cache,BlockDevice,Completion,Error,Geometry};
 use std::{cell::RefCell,rc::Rc,collections::VecDeque};
 #[derive(Default)]
-struct State {polls:usize,delay:usize,stable:Vec<u8>,volatile:Vec<u8>,writes:usize,reads:usize,flushes:usize,fail:Option<Error>,wrong:bool,readonly:bool,noflush:bool,depth:usize,reverse:bool,fail_submit:usize,max_transfer:u32}
+struct State {polls:usize,delay:usize,stable:Vec<u8>,volatile:Vec<u8>,writes:usize,reads:usize,flushes:usize,fail:Option<Error>,wrong:bool,readonly:bool,noflush:bool,depth:usize,reverse:bool,fail_submit:usize,max_transfer:u32,read_capacity:usize}
 struct Device {state:Rc<RefCell<State>>,pending:VecDeque<Completion>}
 impl BlockDevice for Device {
     fn geometry(&self)->Geometry{Geometry{sectors:(self.state.borrow().volatile.len()/512) as u64,read_only:self.state.borrow().readonly}}
@@ -10,7 +10,9 @@ impl BlockDevice for Device {
     fn supports_flush(&self)->bool{!self.state.borrow().noflush}
     fn try_read(&mut self,s:u64,n:u32)->Result<(),Error>{
         let mut state=self.state.borrow_mut();state.reads+=1;
-        self.pending.push_back(Completion::Read{sector:s,data:state.volatile[s as usize*512..(s+n as u64) as usize*512].to_vec()});Ok(())
+        let mut data=Vec::with_capacity(state.read_capacity.max(n as usize*512));
+        data.extend_from_slice(&state.volatile[s as usize*512..(s+n as u64) as usize*512]);
+        self.pending.push_back(Completion::Read{sector:s,data:data.into()});Ok(())
     }
     fn try_write(&mut self,s:u64,b:&[u8])->Result<(),Error>{
         assert!(self.pending.len()<self.queue_depth());
@@ -41,7 +43,37 @@ fn setup()->(Cache<Device>,Rc<RefCell<State>>){
 }
 fn complete(c:&mut Cache<Device>)->Result<Completion,Error>{for _ in 0..100{if let Some(done)=c.poll()?{return Ok(done)}}panic!("unbounded cache operation")}
 fn write(c:&mut Cache<Device>,s:u64,n:usize,value:u8){c.try_write(s,&vec![value;n*512]).unwrap();assert_eq!(complete(c),Ok(Completion::Write{sector:s,sectors:n as u32}));}
-fn read(c:&mut Cache<Device>,s:u64,n:u32)->Vec<u8>{c.try_read(s,n).unwrap();let Completion::Read{sector,data}=complete(c).unwrap() else{panic!()};assert_eq!(sector,s);data}
+fn read(c:&mut Cache<Device>,s:u64,n:u32)->Vec<u8>{c.try_read(s,n).unwrap();let Completion::Read{sector,data}=complete(c).unwrap() else{panic!()};assert_eq!(sector,s);data.into_vec().unwrap()}
+fn retained_read(c:&mut Cache<Device>,s:u64,n:u32)->aluminos_block::ReadBuffer{
+    c.try_read(s,n).unwrap();let Completion::Read{sector,data}=complete(c).unwrap() else{panic!()};assert_eq!(sector,s);data
+}
+#[test]
+fn shared_hits_survive_invalidation_eviction_and_private_mutation(){
+    let (mut c,s)=setup();s.borrow_mut().volatile[..2048].fill(5);
+    let original=retained_read(&mut c,0,4);
+    let hit=retained_read(&mut c,1,1);
+    assert_eq!(hit.as_ptr(),original.as_ptr().wrapping_add(512));
+    assert_eq!(hit.capacity(),2048);assert_eq!(c.clean_bytes(),2048);
+    let mut private=hit.into_vec().unwrap();private.fill(9);
+    assert_eq!(retained_read(&mut c,1,1).as_ref(),&[5;512]);
+    write(&mut c,1,1,7);assert_eq!(c.clean_bytes(),0);
+    assert_eq!(original.as_ref(),&[5;2048]);
+    assert_eq!(read(&mut c,1,1),vec![7;512]);
+    let retained=retained_read(&mut c,1,1);
+    for sector in [8,12,16,20]{read(&mut c,sector,1);}
+    assert_eq!(retained.as_ref(),&[7;512]);
+    assert_eq!(c.stats().cache_assembly_bytes,0);
+    assert!(c.stats().cache_shared_bytes>=1536);
+}
+#[test]
+fn adjacent_cached_extents_assemble_only_the_requested_bytes(){
+    let (mut c,s)=setup();s.borrow_mut().volatile[..512].fill(1);s.borrow_mut().volatile[512..1024].fill(2);
+    let a=retained_read(&mut c,0,1);let b=retained_read(&mut c,1,1);
+    let combined=retained_read(&mut c,0,2);
+    assert_eq!(&combined[..512],a.as_ref());assert_eq!(&combined[512..],b.as_ref());
+    assert_eq!(s.borrow().reads,2);assert_eq!(c.stats().cache_assembly_bytes,1024);
+    assert_eq!(c.stats().cache_adopted_bytes,1024);
+}
 #[test]
 fn volatile_completion_coalesces_but_only_flush_proves_durability(){
     let (mut c,s)=setup();write(&mut c,1,1,1);write(&mut c,1,1,2);
@@ -242,4 +274,17 @@ fn clean_range_capacity_is_independent_of_dirty_queue_depth() {
     assert_eq!(state.borrow().reads,129);
     assert_eq!(read(&mut cache,0,128),data);assert_eq!(state.borrow().reads,129);
     assert!(cache.clean_bytes()<=1024*1024);
+}
+
+#[test]
+fn cache_charges_capacity_and_rejects_oversized_backing_without_losing_read(){
+    let (mut c,s)=setup();s.borrow_mut().read_capacity=2048;
+    let bytes=retained_read(&mut c,0,1);
+    assert_eq!(bytes.len(),512);assert_eq!(c.clean_bytes(),2048);
+    assert_eq!(retained_read(&mut c,0,1).as_ptr(),bytes.as_ptr());
+    s.borrow_mut().read_capacity=4096;
+    let oversized=retained_read(&mut c,4,1);assert_eq!(oversized.len(),512);
+    assert_eq!(c.clean_bytes(),2048);
+    retained_read(&mut c,4,1);assert_eq!(s.borrow().reads,3);
+    assert_eq!(retained_read(&mut c,0,1).as_ptr(),bytes.as_ptr());
 }

@@ -63,7 +63,7 @@ impl<D:BlockDevice> InspectOrphans<D> {
         match self.phase {
             Phase::Super=>{
                 status(unsafe{aluminos_ext4_orphan_metadata(data.as_ptr().cast(),data.len(),self.capacity,self.view.as_mut_ptr().cast())})?;
-                self.number=u32::from_le_bytes(data[232..236].try_into().unwrap());self.original=data;self.phase=Phase::Locate;
+                self.number=u32::from_le_bytes(data[232..236].try_into().unwrap());self.original=data.into_vec().map_err(Error::Io)?;self.phase=Phase::Locate;
             },
             Phase::Group=>{
                 let offset=(self.group as usize%64)*64;self.descriptor.copy_from_slice(&data[offset..offset+64]);

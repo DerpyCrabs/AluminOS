@@ -246,7 +246,7 @@ impl<T: Transport> BlockDevice for Driver<T> {
                 self.queue.read_payload(tail,0,data)?;
                 Completion::Read {
                     sector: pending.sector,
-                    data: core::mem::take(data),
+                    data: core::mem::take(data).into(),
                 }
             };
             Ok(Some(completion))

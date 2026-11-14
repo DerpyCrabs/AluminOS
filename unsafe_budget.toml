@@ -609,6 +609,8 @@ version = 1
 "xtask/tests/video.rs" = 0 # Closed candidate, unchanged hardware and normal audio controls.
 
 "drivers/block/src/lib.rs" = 0
+"drivers/block/src/read_buffer.rs" = 0
+"drivers/block/tests/read_buffer.rs" = 0
 "drivers/virtio/src/block.rs" = 0
 "drivers/virtio/tests/block.rs" = 1 # Native model Transport delegates retained in-memory owners.
 

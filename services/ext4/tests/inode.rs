@@ -58,7 +58,7 @@ impl BlockDevice for Disk {
                 "forged fixture must pass inode checksum validation before testing journal exclusion");
         }
         self.trace.borrow_mut().last_buffer=data.as_ptr() as usize;
-        Ok(Some(Completion::Read {sector,data}))
+        Ok(Some(Completion::Read {sector,data:data.into()}))
     }
 }
 fn setup(corrupt_request:usize)->(Disk,Rc<RefCell<Trace>>) {
@@ -146,7 +146,7 @@ fn sparse_file_bytes_flow_through_native_io_without_repeated_metadata_reads() {
     for _ in 0..100 {
         let polls=trace.borrow().polls;
         match op.poll().unwrap() {
-            Some(FileEvent::Chunk{offset,bytes:chunk})=>{assert_eq!(offset,bytes.len() as u64);bytes.extend(chunk);},
+            Some(FileEvent::Chunk{offset,bytes:chunk})=>{assert_eq!(offset,bytes.len() as u64);bytes.extend_from_slice(&chunk);},
             Some(FileEvent::End)=>{ended=true;break;},None=>{},
         }
         assert!(trace.borrow().polls<=polls+2);
@@ -251,7 +251,7 @@ fn directory_match_opens_on_same_device_without_repeating_volume_admission() {
         let before=trace.borrow().polls;
         let event=file.poll().unwrap();assert!(trace.borrow().polls<=before+2);
         match event {
-            Some(FileEvent::Chunk{offset,bytes})=>{assert_eq!(offset,content.len() as u64);content.extend(bytes);},
+            Some(FileEvent::Chunk{offset,bytes})=>{assert_eq!(offset,content.len() as u64);content.extend_from_slice(&bytes);},
             Some(FileEvent::End)=>{ended=true;break;},None=>{},
         }
     }
@@ -277,7 +277,7 @@ fn canonical_paths_traverse_multiple_directory_blocks_without_readmitting_volume
         for _ in 0..300 {
             let before=trace.borrow().polls;let event=op.poll().unwrap();
             assert!(trace.borrow().polls<=before+2);
-            match event {Some(FileEvent::Chunk{offset,bytes:chunk})=>{assert_eq!(offset,bytes.len() as u64);bytes.extend(chunk);},Some(FileEvent::End)=>{ended=true;break;},None=>{}}
+            match event {Some(FileEvent::Chunk{offset,bytes:chunk})=>{assert_eq!(offset,bytes.len() as u64);bytes.extend_from_slice(&chunk);},Some(FileEvent::End)=>{ended=true;break;},None=>{}}
         }
         assert!(ended);assert_eq!(bytes.len(),17*4096);
         for (i,b) in bytes.into_iter().enumerate(){let block=i/4096;assert_eq!(b,if block%2==0 {65+block as u8} else {0});}
@@ -357,7 +357,7 @@ fn handle_read(handle:&mut aluminos_ext4::ReadHandle<Disk>,trace:&Rc<RefCell<Tra
         let before=trace.borrow().polls;
         let result=handle.poll_read().unwrap();
         assert!(trace.borrow().polls<=before+2);
-        if let Some(bytes)=result {return bytes;}
+        if let Some(bytes)=result {return bytes.into_vec().unwrap();}
     }
     panic!("read did not terminate")
 }
@@ -594,7 +594,7 @@ fn ready_file_data_completes_without_artificial_scheduler_turn() {
     trace.borrow_mut().immediate=true;
     handle.read_at(0,4096).unwrap();
     let before=trace.borrow().polls;
-    assert_eq!(handle.poll_read().unwrap(),Some(vec![b'A';4096]));
+    assert_eq!(handle.poll_read().unwrap(),Some(vec![b'A';4096].into()));
     // At most the external extent leaf and its data, both immediately ready.
     assert!(trace.borrow().polls<=before+2);
 }
@@ -610,7 +610,7 @@ fn pending_file_data_is_not_busy_polled() {
     let before=trace.borrow().polls;
     let result=handle.poll_read().unwrap();
     assert!(trace.borrow().polls<=before+2);
-    if result.is_none() {assert_eq!(handle.poll_read().unwrap(),Some(vec![b'A';4096]));}
+    if result.is_none() {assert_eq!(handle.poll_read().unwrap(),Some(vec![b'A';4096].into()));}
 }
 
 #[test]
@@ -668,4 +668,26 @@ fn single_completion_transfers_owned_read_buffer() {
         assert_eq!(bytes.len(),length);
         assert!(bytes.iter().all(|b|*b==if offset>=8192{b'C'}else{b'A'}));
     }
+}
+
+#[test]
+fn cached_file_reads_share_payload_but_short_replies_remain_bounded() {
+    let (disk,trace)=setup(0);
+    let cache=aluminos_block::cache::Cache::with_limits(disk,65536,1024*1024).ok().unwrap();
+    let mut op=aluminos_ext4::OpenPath::start(cache,"/extent-probe").unwrap();
+    let mut handle=(0..10000).find_map(|_|op.poll().unwrap()).expect("open");
+    handle.read_at(0,4096).unwrap();
+    let first=(0..10000).find_map(|_|handle.poll_read().unwrap()).expect("first read");
+    let requests=trace.borrow().requests.len();
+    handle.read_at(0,4096).unwrap();
+    let second=(0..10000).find_map(|_|handle.poll_read().unwrap()).expect("cache hit");
+    assert_eq!(first.as_ptr(),second.as_ptr());
+    assert_eq!(trace.borrow().requests.len(),requests);
+    handle.read_at(17,100).unwrap();
+    let short=(0..10000).find_map(|_|handle.poll_read().unwrap()).expect("short hit");
+    assert_eq!(short.as_ref(),&[b'A';100]);assert!(short.capacity()<=100);
+    let mut private=second.into_vec().unwrap();private.fill(0);
+    assert_eq!(first.as_ref(),&[b'A';4096]);
+    drop(handle);drop(op);
+    assert_eq!(first.as_ref(),&[b'A';4096]);
 }

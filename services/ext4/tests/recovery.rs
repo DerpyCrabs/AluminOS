@@ -93,7 +93,7 @@ impl BlockDevice for Disk {
                 }}
                 if count>8 && state.bad_read_length {bytes.pop();}
                 let actual_sector=sector+if count>8 && state.bad_read_identity {8} else {0};
-                Ok(Some(Completion::Read{sector:actual_sector,data:bytes}))
+                Ok(Some(Completion::Read{sector:actual_sector,data:bytes.into()}))
             },
             Request::Write(sector,bytes)=>{
                 let mut state=self.state.borrow_mut();if state.fail_write {return Err(Io::Device);}
@@ -184,7 +184,7 @@ fn read_recovered_pair(disk:Disk,first:u8,second:u8) {
     let mut content=Vec::new();
     for _ in 0..10000 {
         match reader.poll().unwrap() {
-            Some(aluminos_ext4::FileEvent::Chunk{offset,bytes})=>{assert_eq!(offset,content.len() as u64);content.extend(bytes);},
+            Some(aluminos_ext4::FileEvent::Chunk{offset,bytes})=>{assert_eq!(offset,content.len() as u64);content.extend_from_slice(&bytes);},
             Some(aluminos_ext4::FileEvent::End)=>{
                 let mut expected:Vec<u8>=(0..17).flat_map(|i|vec![if i%2==0 {65+i}else{0};4096]).collect();
                 expected[..4096].fill(first);expected[8192..12288].fill(second);assert!(content==expected,"whole recovered file mismatch (first byte {:?}, expected {first})",content.first());return;
@@ -504,7 +504,7 @@ fn read_named(disk:Disk,path:&str)->Vec<u8> {
     while (bytes.len() as u64)<size {
         file.read_at(bytes.len() as u64,65536).unwrap();let mut chunk=None;
         for _ in 0..10000 {if let Some(done)=file.poll_read().unwrap(){chunk=Some(done);break;}}
-        bytes.extend(chunk.expect("read timeout"));
+        bytes.extend_from_slice(&chunk.expect("read timeout"));
     }
     bytes
 }
@@ -2974,7 +2974,7 @@ fn crossing_eof_updates_prefix_and_growth_in_one_durable_transaction(){
         session.truncate(file,0,300,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Truncated{..}));
         session.append(file,&vec![b'R';length as usize],300,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Written{..}));
         session.open_inode(12).unwrap();let SessionEvent::Opened(alias,_)=session_event(&mut session)else{panic!("alias")};
-        session.read_at(alias,0,length as usize).unwrap();let SessionEvent::Read(mut expected)=session_event(&mut session)else{panic!("read")};
+        session.read_at(alias,0,length as usize).unwrap();let SessionEvent::Read(expected)=session_event(&mut session)else{panic!("read")};let mut expected=expected.into_vec().unwrap();
         let input:Vec<_>=(0..count).map(|i|(i%251) as u8).collect();
         expected.resize(offset as usize+count,0);expected[offset as usize..].copy_from_slice(&input);
         session.overwrite_at(file,offset,&input,301,0).unwrap();
@@ -3041,7 +3041,7 @@ fn crossing_eof_sparse_prefix_allocates_hole_and_extension_together(){
     session.overwrite_at(file,4095,&[b'W';5000],301,0).unwrap();
     assert!(matches!(session_event(&mut session),SessionEvent::Written{bytes:5000,next:9095,..}));
     assert_eq!(session.len(file),Ok(9095));
-    let mut expected=before;expected.resize(9095,0);expected[4095..].fill(b'W');
+    let mut expected=before.into_vec().unwrap();expected.resize(9095,0);expected[4095..].fill(b'W');
     session.read_at(file,0,9095).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Read(b) if b==expected));
     session.close(file).unwrap();assert!(session.release().is_ok());
     assert_eq!(read_contents(fresh_stable(state.borrow().stable.clone())),expected);
@@ -3156,11 +3156,11 @@ fn sparse_truncate_growth_preserves_prefix_and_allocation_across_aliases(){
             assert_eq!(session.len(alias),Ok(size));assert_eq!(session.metadata(alias).unwrap().sectors,sectors);
             for begin in (0..size as usize).step_by(65536){
                 session.read_at(alias,begin as u64,65536).unwrap();let SessionEvent::Read(bytes)=session_event(&mut session)else{panic!("zero read")};
-                for (i,b) in bytes.into_iter().enumerate(){assert_eq!(b,prefix.get(begin+i).copied().unwrap_or(0));}
+                for (i,b) in bytes.iter().copied().enumerate(){assert_eq!(b,prefix.get(begin+i).copied().unwrap_or(0));}
             }
         }
         for id in [file,alias]{session.close(id).unwrap();}assert!(session.release().is_ok());
-        let bytes=read_named(fresh_stable(state.borrow().stable.clone()),"/extent-probe");assert_eq!(&bytes[..prefix.len()],prefix);assert!(bytes[prefix.len()..].iter().all(|&b|b==0));
+        let bytes=read_named(fresh_stable(state.borrow().stable.clone()),"/extent-probe");assert_eq!(&bytes[..prefix.len()],prefix.as_ref());assert!(bytes[prefix.len()..].iter().all(|&b|b==0));
         let path=save_image(&state.borrow(),"sparse-truncate-growth");let check=std::process::Command::new("e2fsck").arg("-fn").arg(path).output().unwrap();assert!(check.status.success(),"{:?}",check);
     }
 }
@@ -4069,7 +4069,7 @@ fn contiguous_regular_file_size(size:usize)->(Disk,Rc<RefCell<State>>,Vec<u8>) {
     (session.release().ok().unwrap(),state,expected)
 }
 fn read_complete(file:&mut aluminos_ext4::ReadHandle<Disk>)->Vec<u8> {
-    for _ in 0..10000 {if let Some(bytes)=file.poll_read().unwrap(){return bytes;}}
+    for _ in 0..10000 {if let Some(bytes)=file.poll_read().unwrap(){return bytes.into_vec().unwrap();}}
     panic!("read timeout")
 }
 #[test]
