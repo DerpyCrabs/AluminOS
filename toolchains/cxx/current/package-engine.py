@@ -27,6 +27,40 @@ def desktop_configuration(build):
     return values[0] == 'ON'
 
 
+def allocator_inputs(entry, output, run):
+    """Reuse SDK-owned derivations, then snapshot mutable cache files for packaging."""
+    work = entry/'build/current-allocator'
+    work.mkdir(parents=True, exist_ok=True)
+    bridge = work/'base-allocator-bridge.o'
+    depfile = work/'base-allocator-bridge.d'
+    receipt = work/'base-allocator-bridge.json'
+    compiler = entry/'host/usr/lib/llvm-19/bin/clang++'
+    source = ROOT/'personality/libc/runtime/bridge/allocator.cpp'
+    options = flags(recipe(entry, 'options_internal_generic_allocator.cpp.o'))
+    identity = dict(compiler=sha(compiler), source=sha(source), options=options)
+    old = json.loads(receipt.read_text()) if receipt.is_file() else {}
+    if not (old.get('identity') == identity and bridge.is_file()
+            and old.get('output') == sha(bridge)
+            and all(Path(p).is_file() and sha(Path(p)) == h
+                    for p, h in old.get('dependencies', {}).items())):
+        run('base-bridge', [compiler, *options, '-MD', '-MF', depfile, '-c',
+            source, '-o', bridge], entry/'build/x86_64-libc')
+        import shlex
+        dependencies = shlex.split(depfile.read_text().replace('\\\n', ' ').split(':', 1)[1])
+        receipt.write_text(json.dumps(dict(identity=identity, output=sha(bridge),
+            dependencies={str((entry/'build/x86_64-libc'/p).resolve()):
+                sha((entry/'build/x86_64-libc'/p).resolve()) for p in dependencies}), indent=2)+'\n')
+    base, corrected, proof = derive(entry, entry/'build/x86_64-libc/libc.a', bridge, work/'frg')
+    # Copies, never hardlinks: the next invalidation overwrites cache outputs.
+    snapshot = output/'frg'
+    snapshot.mkdir(exist_ok=True)
+    for name in ('libc.a', 'allocator-bridge.o', 'manifest.json'):
+        shutil.copyfile(proof.parent/name, snapshot/name)
+    shutil.copytree(proof.parent/'include', snapshot/'include', dirs_exist_ok=True)
+    shutil.copyfile(receipt, snapshot/'base-allocator-bridge.json')
+    return snapshot/'libc.a', snapshot/'allocator-bridge.o', snapshot/'manifest.json'
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ('build', 'sdk', 'output'):
@@ -48,12 +82,7 @@ def main():
         (output/(label+'.command.json')).write_text(json.dumps(dict(argv=list(map(str,command)),cwd=str(cwd)),indent=2)+'\n')
         with (output/(label+'.log')).open('w') as log:
             subprocess.run(list(map(str,command)), cwd=cwd, env=env, stdout=log, stderr=subprocess.STDOUT, check=True)
-    # Build the ABI bridge from the current allocator recipe and current source.
-    bridge = output/'base-allocator-bridge.o'
-    options = flags(recipe(entry, 'options_internal_generic_allocator.cpp.o'))
-    run('base-bridge', [llvm/'clang++', *options, '-c',
-        ROOT/'personality/libc/runtime/bridge/allocator.cpp', '-o', bridge], entry/'build/x86_64-libc')
-    base, corrected_bridge, proof = derive(entry, entry/'build/x86_64-libc/libc.a', bridge, output/'frg')
+    base, corrected_bridge, proof = allocator_inputs(entry, output, run)
     libc = output/'libc.a'; shutil.copyfile(base, libc)
     options = flags(recipe(entry, 'sysdeps_aluminos_glue.cpp.o'))
     obj = output/'sysdeps_aluminos_glue.cpp.o'
