@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "nvk_native_scene.h"
+#include "nvk_native_sync.h"
 #include "skia_native_context.h"
 #include "nvk_native_timestamps.h"
 #include "nvk_native_composite.h"
@@ -9,6 +10,7 @@
 #include "vk_queue.h"
 #include "vk_instance.h"
 #include "nvk_entrypoints.h"
+#include "util/os_time.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -87,6 +89,46 @@ VkResult aluminos_nvk_scene_memory_usage(struct aluminos_nvk_scene *s, uint64_t 
    return VK_SUCCESS;
 }
 
+/* Exclusive scene owner; never retain a queue or browser lock while parked.
+ * A notification only prompts another authoritative GPU/flip observation. */
+static VkResult wait_scene(struct aluminos_nvk_scene *s,int32_t output,uint64_t *stamp)
+{
+   if (s->failed) return VK_ERROR_DEVICE_LOST;
+   bool pending=false;
+   for (uint32_t i=0;i<s->output_count;i++)
+      if ((output<0 || i==(uint32_t)output) && s->outputs[i].pending) pending=true;
+   if (!pending) return s->rendering?VK_ERROR_DEVICE_LOST:VK_SUCCESS;
+   struct aluminos_nvk_event_handle event={0};
+   VkResult result=aluminos_nvk_completion_acquire(nvk_device_from_handle(s->device)->nvkmd,&event);
+   if (result!=VK_SUCCESS) {s->failed=true;return result;}
+   uint64_t start=os_time_get_nano(),deadline=start+UINT64_C(2000000000);
+   for (;;) {
+      uint64_t epoch=event.ops->snapshot(event.owner);
+      pending=false;
+      for (uint32_t i=0;i<s->output_count;i++) {
+         if ((output>=0 && i!=(uint32_t)output) || !s->outputs[i].pending) continue;
+         uint64_t completed=0;
+         result=aluminos_nvk_scene_poll_output(s,i,&completed);
+         if (result==VK_SUCCESS) {if(stamp)*stamp=completed;}
+         else if (result==VK_NOT_READY) pending=true;
+         else goto done;
+      }
+      if (!pending) {result=VK_SUCCESS;break;}
+      uint64_t now=os_time_get_nano();
+      if (now<start || now>=deadline) {result=VK_ERROR_DEVICE_LOST;break;}
+      uint64_t check=now+UINT64_C(100000000);
+      event.ops->wait(event.owner,epoch,check<deadline?check:deadline);
+   }
+done:
+   event.ops->release(event.owner);
+   if (result!=VK_SUCCESS) s->failed=true;
+   return result;
+}
+VkResult aluminos_nvk_scene_retire(struct aluminos_nvk_scene *s)
+{
+   return s?wait_scene(s,-1,NULL):VK_SUCCESS;
+}
+
 static void destroy_surface(struct aluminos_nvk_scene *s, struct aluminos_nvk_surface *p)
 {
    if (p->external_release || p->present_image) {
@@ -96,13 +138,13 @@ static void destroy_surface(struct aluminos_nvk_scene *s, struct aluminos_nvk_su
    free(p->damage);free(p);
 }
 
-void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
+VkResult aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
 {
-   if (!s) return;
-   if (!s->failed) for (uint32_t i=0;i<s->output_count;i++) if (s->outputs[i].pending) {
-      uint64_t stamp;
-      while (aluminos_nvk_scene_poll_output(s, i, &stamp) == VK_NOT_READY) { }
-   }
+   if (!s) return VK_SUCCESS;
+   /* Unknown completion quarantines the entire scene, including imported
+    * surface owners. Device reset, not a timeout, revokes hardware readers. */
+   VkResult retired=aluminos_nvk_scene_retire(s);
+   if (retired!=VK_SUCCESS) return retired;
    if (s->device) {
       /* Pending execution was retired above; failed native execution quarantines
        * its backing. Unsubmitted command storage has no GPU readers. */
@@ -125,6 +167,7 @@ void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *s)
    if (s->instance && !s->borrowed_device) nvk_DestroyInstance(s->instance, NULL);
    if (s->owner) aluminos_nvk_owner_destroy(s->owner);
    free(s->outputs); free(s->draws); free(s);
+   return VK_SUCCESS;
 }
 
 /* Rendering resources belong to this scene; the Vulkan device may belong to
@@ -614,8 +657,7 @@ VkResult aluminos_nvk_scene_present(struct aluminos_nvk_scene *s,
 {
    VkResult result = aluminos_nvk_scene_submit(s, draws, count);
    if (result != VK_SUCCESS) return result;
-   do { result = aluminos_nvk_scene_poll(s, stamp); } while (result == VK_NOT_READY);
-   return result;
+   return wait_scene(s,0,stamp);
 }
 
 VkResult aluminos_nvk_scene_pending_submission(struct aluminos_nvk_scene *s, uint64_t *serial, uint64_t *refs)

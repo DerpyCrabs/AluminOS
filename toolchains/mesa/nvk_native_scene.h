@@ -23,7 +23,9 @@ bool aluminos_nvk_scene_qualify_borrowed(struct aluminos_nvk_scene *);
  * on the same queue. The scene restores PRESENT_SRC before its fence signals. */
 VkResult aluminos_nvk_scene_import_present(struct aluminos_nvk_scene *, VkImage, uint32_t output,
    struct aluminos_nvk_surface **);
-void aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *);
+/* Await all GPU producers and output notifiers; failure retains ownership. */
+VkResult aluminos_nvk_scene_retire(struct aluminos_nvk_scene *);
+VkResult aluminos_nvk_scene_destroy(struct aluminos_nvk_scene *);
 VkResult aluminos_nvk_scene_begin(struct aluminos_nvk_scene *);
 VkResult aluminos_nvk_scene_begin_output(struct aluminos_nvk_scene *, uint32_t);
 VkResult aluminos_nvk_scene_begin_output_mode(struct aluminos_nvk_scene *, uint32_t, VkPresentModeKHR);

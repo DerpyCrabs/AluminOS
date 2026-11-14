@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class PresentWait(unittest.TestCase):
     def test_notification_order_and_timeout(self):
         source = (ROOT / 'toolchains/mesa/nvk_native_wsi_present.c').read_text()
-        production = source[source.index('static VkResult wait_output('):
+        production = source[source.index('static VkResult wait_retired('):
                             source.index('static VkResult submit(')]
         fixture = (ROOT / 'toolchains/mesa/fixtures/scene/present_wait.c').read_text()
         fixture = fixture.replace('/* PRODUCTION */', production)

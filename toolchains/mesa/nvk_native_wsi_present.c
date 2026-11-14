@@ -40,6 +40,38 @@ static VkResult poll(void *context,uint64_t receipt)
    if (result<0) return result;
    return receipt<=p->completed ? VK_SUCCESS : VK_NOT_READY;
 }
+static VkResult wait_retired(void *context,uint64_t receipt,uint64_t timeout)
+{
+   struct presenter *p=context;
+   if (!receipt || receipt>p->submitted) return VK_ERROR_INITIALIZATION_FAILED;
+   uint64_t start=os_time_get_nano();
+   uint64_t bound=timeout<UINT64_C(2000000000)?timeout:UINT64_C(2000000000);
+   uint64_t deadline=start+bound;
+   for (;;) {
+      uint64_t epoch=p->event.ops->snapshot(p->event.owner);
+      VkResult result=retire_reader(p);
+      if (result<0) return result;
+      if (receipt<=p->completed) return VK_SUCCESS;
+      if (!timeout) return VK_NOT_READY;
+      uint64_t now=os_time_get_nano();
+      if (now>=deadline) {
+         if (bound==UINT64_C(2000000000)) {p->failed=true;return VK_ERROR_DEVICE_LOST;}
+         return VK_TIMEOUT;
+      }
+      p->event.ops->wait(p->event.owner,epoch,deadline);
+   }
+}
+static VkResult prepare_destroy(void *context)
+{
+   struct presenter *p=context;
+   if (p->failed) return VK_ERROR_DEVICE_LOST;
+   VkResult result=p->scene?aluminos_nvk_scene_retire(p->scene):VK_SUCCESS;
+   if (result!=VK_SUCCESS) {p->failed=true;return result;}
+   result=retire_reader(p);
+   if (result!=VK_SUCCESS) {p->failed=true;return result;}
+   p->completed=p->submitted;p->flip_pending=false;
+   return VK_SUCCESS;
+}
 static VkResult wait_output(struct presenter *p)
 {
    /* One scene command buffer and two native scanout buffers. Keep the wait
@@ -91,7 +123,12 @@ static VkResult submit(void *context,VkQueue queue,VkImage image,uint64_t *recei
 static VkResult disconnect(void *context)
 {
    struct presenter *p=context;
-   if(p->scene)aluminos_nvk_scene_destroy(p->scene);
+   VkResult result=prepare_destroy(p);
+   if(result!=VK_SUCCESS)return result; /* Retain presenter and native claim. */
+   if(p->scene) {
+      result=aluminos_nvk_scene_destroy(p->scene);
+      if(result!=VK_SUCCESS){p->failed=true;return result;}
+   }
    p->event.ops->release(p->event.owner);
    free(p);return VK_SUCCESS;
 }
@@ -113,7 +150,7 @@ VkResult aluminos_nvk_wsi_presenter(VkDevice device,uint32_t output,
    result=aluminos_nvk_completion_acquire(nvk_device_from_handle(device)->nvkmd,&p->event);
    if(result!=VK_SUCCESS){free(p);return result;}
    p->device=device;p->output=output;p->extent=info->imageExtent;p->mode=info->presentMode;
-   *consumer=(struct aluminos_wsi_consumer){.context=p,.submit=submit,.poll=poll,.disconnect=disconnect};
+   *consumer=(struct aluminos_wsi_consumer){.context=p,.submit=submit,.poll=poll,.disconnect=disconnect,.wait_retired=wait_retired,.prepare_destroy=prepare_destroy};
    return VK_SUCCESS;
 }
 

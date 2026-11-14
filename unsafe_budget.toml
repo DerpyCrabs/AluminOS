@@ -979,3 +979,5 @@ version = 1
 "kernel/src/application.rs" = 0
 
 "tests/architecture/tests/ext4_read_work.rs" = 0
+
+"toolchains/mesa/fixtures/scene/retirement_owner.rs" = 0 # Safe destructor-result model; actual Drop body is extracted by the test.

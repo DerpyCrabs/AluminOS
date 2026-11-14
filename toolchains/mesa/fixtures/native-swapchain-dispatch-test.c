@@ -18,7 +18,7 @@ static VkResult VKAPI_CALL submit(VkQueue q,uint32_t count,const VkSubmitInfo *i
    assert(q && count==1 && !fence && !info->commandBufferCount && info->waitSemaphoreCount==1);
    assert(info->pWaitDstStageMask[0]==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);wait_batches++;return submit_result;
 }
-struct owner {unsigned leases,submitted; uint64_t completed; bool fail,owned,prepared;};
+struct owner {unsigned leases,submitted,waits; uint64_t completed,last_wait_receipt; VkResult wait_result; bool fail,owned,prepared;};
 static VkResult retain(void *p) {((struct owner *)p)->leases++;return VK_SUCCESS;}
 static void release(void *p) {assert(((struct owner *)p)->leases--);}
 static VkResult snapshot(void *p,VkExtent2D *e) {(void)p;*e=(VkExtent2D){1280,720};return VK_SUCCESS;}
@@ -39,7 +39,10 @@ static void owned_destroy(void *p,VkImage image,VkDeviceMemory memory) {
 }
 static VkResult prepare_destroy(void *p) {((struct owner *)p)->prepared=true;prepared++;return VK_SUCCESS;}
 static VkResult wait_retired(void *p,uint64_t receipt,uint64_t timeout) {
-   assert(((struct owner *)p)->owned && receipt && timeout);wait_calls++;return VK_NOT_READY;
+   struct owner *o=p;
+   assert(receipt && receipt<=o->submitted && timeout);wait_calls++;o->waits++;o->last_wait_receipt=receipt;
+   if(o->wait_result==VK_SUCCESS)o->completed=receipt;
+   return o->wait_result;
 }
 static VkResult connect(void *p,VkDevice device,const VkSwapchainCreateInfoKHR *info,struct aluminos_wsi_consumer *out) {
    assert(device && info->minImageCount==2);connections++;
@@ -54,7 +57,7 @@ int main(void) {
    struct vk_queue queue={.base={&device.vk}};VkQueue q=(VkQueue)&queue;
    struct vk_semaphore semaphore={.base={&device.vk},.type=VK_SEMAPHORE_TYPE_BINARY};
    VkSemaphore sem=(VkSemaphore)(uintptr_t)&semaphore;
-   struct owner owners[2]={{.owned=true},{0}};VkSurfaceKHR surfaces[2];VkSwapchainKHR chains[2];uint32_t indices[2];
+   struct owner owners[2]={{.owned=true,.wait_result=VK_NOT_READY},{0}};VkSurfaceKHR surfaces[2];VkSwapchainKHR chains[2];uint32_t indices[2];
    for(unsigned i=0;i<2;i++) {
       struct aluminos_wsi_window w={&owners[i],retain,release,snapshot,connect,0};
       assert(aluminos_wsi_surface_create((VkInstance)&instance,&w,(VkExtent2D){8192,8192},NULL,&surfaces[i])==VK_SUCCESS);
@@ -85,13 +88,36 @@ int main(void) {
    assert(nvk_AcquireNextImageKHR(d,chains[0],100000,sem,VK_NULL_HANDLE,&index)==VK_TIMEOUT);
    owners[0].completed=1;
    assert(nvk_AcquireNextImageKHR(d,chains[0],0,sem,VK_NULL_HANDLE,&index)==VK_SUCCESS);
+   /* A normal consumer without notifications can still poll, but cannot
+    * service a blocking acquire once all producer slots are occupied. */
+   assert(nvk_AcquireNextImageKHR(d,chains[1],0,sem,VK_NULL_HANDLE,&index)==VK_SUCCESS);
+   index=99;
+   assert(nvk_AcquireNextImageKHR(d,chains[1],0,sem,VK_NULL_HANDLE,&index)==VK_NOT_READY && index==99);
+   assert(nvk_AcquireNextImageKHR(d,chains[1],UINT64_MAX,sem,VK_NULL_HANDLE,&index)==VK_ERROR_FEATURE_NOT_PRESENT && index==99);
+   assert(!owners[1].waits && !device.vk.lost);
    submit_result=VK_ERROR_DEVICE_LOST;
    assert(nvk_QueuePresentKHR(q,&present)==VK_ERROR_DEVICE_LOST && results[0]==VK_ERROR_DEVICE_LOST && owners[0].submitted==1);
-   for(unsigned i=0;i<2;i++) {
-      owners[i].completed=owners[i].submitted;
-      nvk_DestroySwapchainKHR(d,chains[i],NULL);
-      aluminos_wsi_surface_destroy((VkInstance)&instance,surfaces[i]);assert(!owners[i].leases);
-   }
+   /* Missing or failed retirement notification must quarantine the complete
+    * chain. A later successful notification retires the exact pending receipt. */
+   unsigned live_images=images,live_allocations=allocations;
+   nvk_DestroySwapchainKHR(d,chains[1],NULL);
+   assert(device.vk.lost && images==live_images && allocations==live_allocations && connections==2);
+   assert(owners[1].leases && !owners[1].completed && !owners[1].waits);
+   swapchain(chains[1])->consumer.wait_retired=wait_retired;
+   owners[1].wait_result=VK_ERROR_DEVICE_LOST;
+   device.vk.lost=false;
+   nvk_DestroySwapchainKHR(d,chains[1],NULL);
+   assert(device.vk.lost && images==live_images && allocations==live_allocations && connections==2);
+   assert(owners[1].leases && !owners[1].completed && owners[1].waits==1 && owners[1].last_wait_receipt==1);
+   device.vk.lost=false;
+   owners[1].wait_result=VK_SUCCESS;
+   nvk_DestroySwapchainKHR(d,chains[1],NULL);
+   assert(!device.vk.lost && owners[1].completed==1 && owners[1].waits==2 && owners[1].last_wait_receipt==1);
+   assert(images==live_images-2 && allocations<live_allocations && connections==1);
+   aluminos_wsi_surface_destroy((VkInstance)&instance,surfaces[1]);assert(!owners[1].leases);
+   owners[0].completed=owners[0].submitted;
+   nvk_DestroySwapchainKHR(d,chains[0],NULL);
+   aluminos_wsi_surface_destroy((VkInstance)&instance,surfaces[0]);assert(!owners[0].leases);
    assert(!images && !connections && !allocations && owned_created==3 && owned_destroyed==3 && prepared==1 && wait_calls>0);
-   puts("Native WSI dispatch: batch waits, independent results, acquire timeout and complete teardown verified");
+   puts("Native WSI dispatch: batch waits, independent results, acquire notification requirements and retained teardown verified");
 }

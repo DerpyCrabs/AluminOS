@@ -84,7 +84,7 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_CreateSwapchainKHR(VkDevice device,const VkSw
    if (!s->consumer.context || !s->consumer.submit || !s->consumer.poll || !s->consumer.disconnect) {
       result=VK_ERROR_INITIALIZATION_FAILED; goto disconnect;
    }
-   if((s->consumer.create_image || s->consumer.destroy_image || s->consumer.prepare_destroy) &&
+   if((s->consumer.create_image || s->consumer.destroy_image) &&
       (!s->consumer.create_image || !s->consumer.destroy_image || !s->consumer.prepare_destroy)) {
       result=VK_ERROR_INITIALIZATION_FAILED;goto disconnect;
    }
@@ -100,11 +100,7 @@ fail:
    mtx_destroy(&s->mutex); vk_free(alloc,s); return result;
 }
 
-static void yield_ns(uint64_t ns)
-{
-   struct timespec duration={.tv_sec=ns/1000000000ull,.tv_nsec=ns%1000000000ull};
-   thrd_sleep(&duration,NULL);
-}
+static uint64_t monotonic_ns(void);
 
 VKAPI_ATTR void VKAPI_CALL nvk_DestroySwapchainKHR(VkDevice device,VkSwapchainKHR handle,const VkAllocationCallbacks *allocator)
 {
@@ -115,8 +111,10 @@ VKAPI_ATTR void VKAPI_CALL nvk_DestroySwapchainKHR(VkDevice device,VkSwapchainKH
    if(s->consumer.prepare_destroy && s->consumer.prepare_destroy(s->consumer.context)!=VK_SUCCESS) {
       vk_device_set_lost(&nvk_device_from_handle(device)->vk,"direct scanout teardown failed");return;
    }
+   uint64_t deadline=monotonic_ns()+UINT64_C(2000000000);
    for (;;) {
       mtx_lock(&s->mutex);
+      uint64_t receipt=aluminos_wsi_chain_wait_target(s->chain);
       VkResult result=aluminos_wsi_chain_destroy(s->chain);
       mtx_unlock(&s->mutex);
       if (result==VK_SUCCESS) break;
@@ -126,7 +124,12 @@ VKAPI_ATTR void VKAPI_CALL nvk_DestroySwapchainKHR(VkDevice device,VkSwapchainKH
           * underneath an active engine. Device recovery must quiesce it. */
          return;
       }
-      yield_ns(1000000);
+      uint64_t now=monotonic_ns();
+      if (!receipt || !s->consumer.wait_retired || now>=deadline ||
+          s->consumer.wait_retired(s->consumer.context,receipt,deadline-now)<0) {
+         vk_device_set_lost(&nvk_device_from_handle(device)->vk,"native retirement notification failed");
+         return;
+      }
    }
    if(s->consumer.disconnect(s->consumer.context)!=VK_SUCCESS) {
       vk_device_set_lost(&nvk_device_from_handle(device)->vk,"native output claim remains quarantined");return;
@@ -170,7 +173,7 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_AcquireNextImageKHR(VkDevice device,VkSwapcha
       if(wait_receipt && s->consumer.wait_retired) {
          result=s->consumer.wait_retired(s->consumer.context,wait_receipt,remaining);
          if(result<0)return result;
-      } else yield_ns(remaining<1000000 ? remaining : 1000000);
+      } else return VK_ERROR_FEATURE_NOT_PRESENT;
    }
 }
 VKAPI_ATTR VkResult VKAPI_CALL nvk_AcquireNextImage2KHR(VkDevice device,const VkAcquireNextImageInfoKHR *info,uint32_t *index)

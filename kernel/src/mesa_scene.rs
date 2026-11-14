@@ -19,7 +19,7 @@ pub(crate) struct PublishedGpuImage {
 unsafe extern "C" {
     fn aluminos_nvk_scene_import(scene:*mut c_void,image:*const PublishedGpuImage,out:*mut *mut c_void)->i32;
     fn aluminos_nvk_scene_create(owner:*mut c_void,ops:*const Operations,info:*const crate::nvidia_gsp_init::RenderInfo,out:*mut *mut c_void)->i32;
-    fn aluminos_nvk_scene_destroy(scene:*mut c_void);
+    fn aluminos_nvk_scene_destroy(scene:*mut c_void)->i32;
     fn aluminos_nvk_scene_begin_output(scene:*mut c_void,index:u32)->i32;
     fn aluminos_nvk_scene_render_ready(scene:*mut c_void)->i32;
     fn aluminos_nvk_scene_surface(scene:*mut c_void,width:u32,height:u32,format:u32,out:*mut *mut c_void)->i32;
@@ -191,7 +191,13 @@ impl<'a> SceneRenderer<'a> {
     }
 }
 impl Drop for SceneRenderer<'_> {
-    fn drop(&mut self) {unsafe {aluminos_nvk_scene_destroy(self.native.as_ptr())};}
+    fn drop(&mut self) {
+        // A failed C teardown still borrows the native owner. Never unwind or
+        // return that borrow: even quarantined DMA needs its callback address.
+        if unsafe {aluminos_nvk_scene_destroy(self.native.as_ptr())}!=0 {
+            crate::application_runtime::fatal("gpu-scene-retirement-failed");
+        }
+    }
 }
 
 #[cfg(feature="test-mesa-nvidia")]

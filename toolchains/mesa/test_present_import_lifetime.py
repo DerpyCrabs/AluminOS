@@ -11,7 +11,7 @@ class PresentImportLifetime(unittest.TestCase):
     def test_direct_import_avoids_views_and_descriptors(self):
         source = (ROOT / 'toolchains/mesa/nvk_native_scene.c').read_text()
         production = source[source.index('static void destroy_surface('):
-                            source.index('void aluminos_nvk_scene_destroy(')]
+                            source.index('VkResult aluminos_nvk_scene_destroy(')]
         production += source[source.index('VkResult aluminos_nvk_scene_release('):
                              source.index('VkResult aluminos_nvk_scene_upload(')]
         production += source[source.index('VkResult aluminos_nvk_scene_import_present('):
