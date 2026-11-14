@@ -91,6 +91,7 @@ class Scheduler(Placement):
         self.policies = {t: os.SCHED_IDLE for t in [100, 101, 102]}
         self.priorities = {t: 0 for t in [100, 101, 102]}
         self.nices = {t: 5 for t in [100, 101, 102]}
+        self.io_priorities = {100: [2, 7], 101: [3, 0], 102: [3, 0]}
         self.scheduler_calls = []
 
     def scheduler_mocks(self):
@@ -107,6 +108,8 @@ class Scheduler(Placement):
         def set_nice(which, tid, nice):
             self.scheduler_calls.append(('nice', tid))
             self.nices[tid] = nice
+        stack.enter_context(patch.object(affinity, '_io_priority', side_effect=lambda t: self.io_priorities[t]))
+        stack.enter_context(patch.object(affinity, '_set_io_priority', side_effect=lambda t, p: self.io_priorities.__setitem__(t, p)))
         stack.enter_context(patch.object(affinity.os, 'sched_setscheduler', side_effect=set_scheduler))
         stack.enter_context(patch.object(affinity.os, 'setpriority', side_effect=set_nice))
         return stack
@@ -135,6 +138,26 @@ class Scheduler(Placement):
             affinity.verify_scheduler(100, self.root/'scheduler.json')
         self.assertEqual(json.loads((self.root/'scheduler.json').read_text())['final']['status'], 'verified')
 
+    def test_io_policy_propagation_and_drift(self):
+        self.normalize()
+        self.assertEqual(self.io_priorities, {t: [2, 7] for t in (100, 101, 102)})
+        self.io_priorities[101] = [3, 0]
+        with self.scheduler_mocks(), self.assertRaises(ValueError):
+            affinity.verify_scheduler(100, self.root/'scheduler.json')
+
+    def test_idle_main_uses_ordinary_io_priority(self):
+        self.io_priorities[100] = [3, 0]
+        self.normalize()
+        self.assertTrue(all(p == [2, 4] for p in self.io_priorities.values()))
+
+    def test_io_priority_parser(self):
+        for value, expected in [('idle', [3, 0]), ('best-effort: prio 7', [2, 7]),
+                                ('none: prio 0', [0, 0]), ('realtime: prio 2', [1, 2])]:
+            with patch.object(affinity.subprocess, 'check_output', return_value=value):
+                self.assertEqual(affinity._io_priority(100), expected)
+        with patch.object(affinity.subprocess, 'check_output', return_value='unexpected'):
+            with self.assertRaises(ValueError): affinity._io_priority(100)
+
     def test_verification_detects_changed_policy_and_new_helper(self):
         self.normalize()
         self.policies[101] = os.SCHED_IDLE
@@ -145,6 +168,7 @@ class Scheduler(Placement):
         self.policies[103] = os.SCHED_IDLE
         self.priorities[103] = 0
         self.nices[103] = 0
+        self.io_priorities[103] = [3, 0]
         with self.scheduler_mocks(), self.assertRaises(ValueError):
             affinity.verify_scheduler(100, self.root/'scheduler.json')
         self.assertEqual(json.loads((self.root/'scheduler.json').read_text())['final']['status'], 'failed')

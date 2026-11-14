@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
+import re
 import sys
 import time
 
@@ -115,16 +117,38 @@ def _scheduler_identity(pid):
                 starttime=(proc / 'stat').read_text().split(') ', 1)[1].split()[19])
 
 
+def _io_priority(tid):
+    value = subprocess.check_output(['ionice', '-p', str(tid)],
+                                    env={**os.environ, 'LC_ALL': 'C'}, text=True).strip()
+    if value == 'idle':
+        return [3, 0]
+    match = re.fullmatch(r'(none|best-effort|realtime): prio ([0-7])', value)
+    if not match:
+        raise ValueError('unrecognized ionice result: ' + value)
+    return [{'none': 0, 'realtime': 1, 'best-effort': 2}[match[1]], int(match[2])]
+
+
+def _set_io_priority(tid, policy):
+    cls, level = policy
+    command = ['ionice', '-c', str(cls)]
+    if cls in (1, 2):
+        command += ['-n', str(level)]
+    subprocess.run(command + ['-p', str(tid)], check=True)
+
+
 def _scheduler_threads(pid):
     proc = Path('/proc') / str(pid)
     return {int(t.name): dict(policy=os.sched_getscheduler(int(t.name)),
                               priority=os.sched_getparam(int(t.name)).sched_priority,
-                              nice=os.getpriority(os.PRIO_PROCESS, int(t.name)))
+                              nice=os.getpriority(os.PRIO_PROCESS, int(t.name)),
+                              io_priority=_io_priority(int(t.name)))
             for t in (proc / 'task').iterdir()}
 
 
 def normalize_scheduler(pid, parent_pid, executable, record):
-    """Remove inherited idle policy, retaining the host-assigned nice priority.
+    """Remove inherited CPU/I/O idle policy from the owned VM threads.
+
+    Retain main-thread nice and I/O policy; an idle main uses best-effort 4.
 
     Caller must hold QEMU stopped via QMP and terminate it on admission failure.
     No unrelated process or persistent host policy is modified.
@@ -140,17 +164,21 @@ def normalize_scheduler(pid, parent_pid, executable, record):
     if pid not in before:
         raise ValueError('QEMU main thread is absent')
     result = dict(schema=1, pid=pid, identity=identity, time_ns=time.time_ns(),
-                  before=before, nice=before[pid]['nice'], status='pending', phase='before-cont')
+                  before=before, nice=before[pid]['nice'],
+                  io_priority=([2, 4] if before[pid]['io_priority'][0] == 3
+                               else before[pid]['io_priority']), status='pending', phase='before-cont')
     record.write_text(json.dumps(result, indent=2) + '\n')
     try:
         # Main first so any helpers created after this point inherit normal policy.
         for tid in [pid] + sorted(t for t in before if t != pid):
             os.sched_setscheduler(tid, os.SCHED_OTHER, os.sched_param(0))
             os.setpriority(os.PRIO_PROCESS, tid, result['nice'])
+            _set_io_priority(tid, result['io_priority'])
         after = _scheduler_threads(pid)
         if _scheduler_identity(pid) != identity or not before.keys() <= after.keys():
             raise ValueError('QEMU scheduler identity or thread set changed')
-        if any(row != dict(policy=os.SCHED_OTHER, priority=0, nice=result['nice'])
+        if any(row != dict(policy=os.SCHED_OTHER, priority=0, nice=result['nice'],
+                        io_priority=result['io_priority'])
                for row in after.values()):
             raise ValueError('QEMU scheduler normalization failed')
         result.update(status='applied', after=after)
@@ -174,7 +202,8 @@ def verify_scheduler(pid, record):
         rows = _scheduler_threads(pid)
         final['threads'] = rows
         if pid not in rows or any(
-            row != dict(policy=os.SCHED_OTHER, priority=0, nice=result['nice'])
+            row != dict(policy=os.SCHED_OTHER, priority=0, nice=result['nice'],
+                        io_priority=result['io_priority'])
             for row in rows.values()
         ):
             raise ValueError('QEMU scheduler policy changed during run')
