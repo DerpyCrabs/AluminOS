@@ -11,7 +11,7 @@ import unittest
 
 from nvk_compression import configuration,authenticated_configuration,launch_environment,marker,require_compression
 from linux_vm import timedemo
-from timing import parse, parse_gpu, present_mode, gpu_timing_enabled, require_gpu, parse_cpu_queue
+from timing import parse, parse_gpu, present_mode, gpu_timing_enabled, require_gpu, parse_cpu_queue, parse_cpu_phases, benchmark_arguments, parse_progs_phases
 from screenshot import validate_png
 from input_check import poses, validate, exercise, send_command
 from unittest.mock import patch
@@ -94,7 +94,7 @@ class GameContract(unittest.TestCase):
     def test_gameplay_driver_uses_qmp_key_names(self):
         class QMP:
             serial='';line='';index=0;shift=False;console_waiting=False;clock=0
-            def __init__(self):self.held={}
+            def __init__(self):self.held={};self.ready_at=None;self.ready=False
             def call(self,command,args):
                 self_test.assertEqual(command,'input-send-event')
                 for event in args['events']:
@@ -108,7 +108,9 @@ class GameContract(unittest.TestCase):
                     self.held[name]=self.clock
                     self_test.assertFalse(self.console_waiting, 'input before console transition settled')
                     if name=='ret':
+                        if self.line=='map start':self.ready_at=self.clock+1.6
                         if self.line=='viewpos':
+                            self_test.assertTrue(self.ready, 'viewpos before map finished loading')
                             sample=[(0,0,0,0,90,0),(50,0,0,0,90,0),(50,0,0,0,2,0),(50,0,0,0,-86,0)][self.index]
                             self.serial+='Viewpos: (%i %i %i) %i %i %i\n'%sample;self.index+=1
                         self.line=''
@@ -118,9 +120,48 @@ class GameContract(unittest.TestCase):
         self_test=self;qmp=QMP()
         def advance(seconds):
             qmp.clock+=seconds
+            if qmp.ready_at is not None and qmp.clock>=qmp.ready_at and not qmp.ready:
+                qmp.ready=True;qmp.serial+='player entered the game\n'
             if seconds>=.2:qmp.console_waiting=False
-        with tempfile.TemporaryDirectory() as root,patch('input_check.time.sleep',side_effect=advance):
+        with tempfile.TemporaryDirectory() as root,patch('input_check.time.sleep',side_effect=advance),patch('input_check.time.monotonic',side_effect=lambda:qmp.clock):
             self.assertTrue(exercise(qmp,lambda:qmp.serial,Path(root))['verified'])
+
+    def test_timedemo_overrides_inherited_frame_limiter_before_start(self):
+        for vsync in (0,1):
+            for gpu in (False,True):
+                args=benchmark_arguments(vsync,gpu)
+                settings={'host_maxfps':'200'}
+                for i,arg in enumerate(args):
+                    if arg.startswith('+'):
+                        if arg=='+timedemo':self.assertEqual(settings['host_maxfps'],'0')
+                        settings[arg[1:]]=args[i+1]
+                self.assertEqual(settings['vid_vsync'],str(vsync))
+                self.assertEqual(settings['timedemo'],'demo1')
+                self.assertEqual('-timedemo-gputimes' in args,gpu)
+
+    def test_progs_phases_reject_incomplete_or_inconsistent_capture(self):
+        report='timedemo-progs-phases count=1 capacity=3 frame_slot=0 units=ms\n'
+        report+='timedemo-progs-phase attempt=0 filename=progs.dat bytes=123 success=1 complete=1 total_ms=3.0 file_ms=1.0 checksum_ms=1.5 vmprep_ms=0.5\n'
+        report+='timedemo-progs-phases-end\n'
+        self.assertEqual(parse_progs_phases(report)[0]['file_ms'],1.0)
+        self.assertIsNone(parse_progs_phases('old capture'))
+        for bad in (report+report,report.replace('count=1','count=2'),report.replace('complete=1','complete=0'),
+                    report.replace('total_ms=3.0','total_ms=4.0'),report.replace('attempt=0','attempt=1'),
+                    report.replace('file_ms=1.0','file_ms=nan')):
+            with self.assertRaises(ValueError):parse_progs_phases(bad)
+
+    def test_cpu_phase_identity_coverage_and_nested_durations(self):
+        report='timedemo-cpu-phases count=1 capacity=65536 scope=completed-host-iterations\n'
+        report+='timedemo-cpu-phase 0 host_frame=11 td_startframe=10 pre=0.7 key_input=0.1 cbuf=0.1 net=0.1 csprogs=0.1 input_cmd=0.1 server=0.1 csqc=0.1 demo=0.2 screen=2.0 post=0.3 draw_wait=1.9\n'
+        report+='timedemo-cpu-phases-end\n'
+        self.assertIsNone(parse_cpu_phases('old capture'))
+        self.assertEqual(parse_cpu_phases(report)['rows_ms'][0]['draw_wait'],1.9)
+        self.assertEqual(parse_cpu_phases(report.replace('timedemo-cpu-phases-end','ALSA: underrun\ntimedemo-cpu-phases-end')),parse_cpu_phases(report))
+        for bad in (report+report,report.replace('count=1','count=2'),report.replace('host_frame=11','host_frame=12'),
+                    report.replace('phase 0','phase 1'),report.replace('pre=0.7','pre=0.8'),
+                    report.replace('draw_wait=1.9','draw_wait=2.1'),report.replace('demo=0.2','demo=nan'),
+                    report.replace('timedemo-cpu-phases-end','')):
+            with self.assertRaises(ValueError):parse_cpu_phases(bad)
 
     def test_cpu_queue_report_coverage_and_api_boundaries(self):
         report='timedemo-cpu-queue samples=2 overflow=0 scope=rendered-submissions mutex=excluded\n'

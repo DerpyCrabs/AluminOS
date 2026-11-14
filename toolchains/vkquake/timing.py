@@ -71,6 +71,10 @@ def parse_gpu(serial):
                 gpu_elapsed_ms=gpu,cpu_fence_wait_ms=fence)
     queue=parse_cpu_queue(serial, count)
     if queue is not None:report['cpu_queue']=queue
+    phases=parse_cpu_phases(serial)
+    if phases is not None:report['cpu_phases']=phases
+    progs=parse_progs_phases(serial)
+    if progs is not None:report['progs_phases']=progs
     return report
 
 
@@ -106,3 +110,65 @@ def parse_cpu_queue(serial, expected):
             raise ValueError('invalid CPU queue timing duration')
         submit.append(a);present.append(b);called.append(row[2]=='1')
     return dict(submit_ms=submit,present_ms=present,present_called=called,mutex='excluded')
+
+
+def parse_cpu_phases(serial):
+    """Main-thread host work; draw_wait is included in screen, pre sums its subphases.
+
+    Ordinal zero is host td_startframe+1. GPU submission ordinals are separate.
+    The unmeasured outer-loop gap must not be attributed to any phase.
+    """
+    lines=serial.splitlines()
+    headers=[x for x in lines if x.startswith('timedemo-cpu-phases count=')]
+    if not headers:return None
+    m=re.fullmatch(r'timedemo-cpu-phases count=(\d+) capacity=65536 scope=completed-host-iterations',headers[0])
+    if len(headers)!=1 or not m or lines.count('timedemo-cpu-phases-end')!=1:
+        raise ValueError('invalid CPU phase report')
+    count=int(m[1]);start=lines.index(headers[0]);end=lines.index('timedemo-cpu-phases-end')
+    captured=[line for line in lines[start+1:end] if line.startswith('timedemo-cpu-phase ')]
+    if not 0<count<=65536 or len(captured)!=count:raise ValueError('CPU phase coverage mismatch')
+    names='pre key_input cbuf net csprogs input_cmd server csqc demo screen post draw_wait'.split()
+    rows=[];base=None
+    for ordinal,line in enumerate(captured):
+        pattern=r'timedemo-cpu-phase (\d+) host_frame=(\d+) td_startframe=(\d+)'+''.join(' '+n+r'=([0-9.]+)' for n in names)
+        m=re.fullmatch(pattern,line)
+        if not m or int(m[1])!=ordinal:raise ValueError('invalid CPU phase row')
+        frame,td=map(int,m.groups()[1:3]);values=list(map(float,m.groups()[3:]))
+        if base is None:base=td
+        if td!=base or frame!=td+ordinal+1 or not all(math.isfinite(v) and v>=0 for v in values):
+            raise ValueError('invalid CPU phase identity or duration')
+        row=dict(zip(names,values));row['host_frame']=frame
+        if abs(row['pre']-sum(row[n] for n in names[1:8]))>0.00001 or row['draw_wait']>row['screen']+0.000001:
+            raise ValueError('inconsistent CPU phase nesting')
+        rows.append(row)
+    return dict(scope='completed-host-iterations',td_startframe=base,rows_ms=rows)
+
+
+def benchmark_arguments(vsync, gpu_timing):
+    """Shared workload policy: timedemo bypasses frame rejection, not its sleep.
+
+    Override the saved host_maxfps before timedemo so neither guest inherits
+    an accidental delay from a user profile. No rendering settings are reduced.
+    """
+    if vsync not in (0,1) or not isinstance(gpu_timing,bool):
+        raise ValueError('invalid benchmark arguments')
+    return (['-current','-timedemo-frametimes'] + (['-timedemo-gputimes'] if gpu_timing else []) +
+            ['+vid_vsync',str(vsync),'+host_maxfps','0','+timedemo','demo1'])
+
+
+def parse_progs_phases(serial):
+    """First measured host frame only; VM preparation is inclusive remainder."""
+    lines=serial.splitlines();headers=[x for x in lines if x.startswith('timedemo-progs-phases count=')]
+    if not headers:return None
+    m=re.fullmatch(r'timedemo-progs-phases count=([0-3]) capacity=3 frame_slot=0 units=ms',headers[0])
+    if len(headers)!=1 or not m or lines.count('timedemo-progs-phases-end')!=1:raise ValueError('invalid progs phase report')
+    start=lines.index(headers[0]);end=lines.index('timedemo-progs-phases-end');count=int(m[1]);rows=[]
+    if end-start-1!=count:raise ValueError('progs phase coverage mismatch')
+    for i,line in enumerate(lines[start+1:end]):
+        m=re.fullmatch(r'timedemo-progs-phase attempt=(\d+) filename=([A-Za-z0-9_./-]+) bytes=(\d+) success=([01]) complete=1 total_ms=([0-9.]+) file_ms=([0-9.]+) checksum_ms=([0-9.]+) vmprep_ms=([0-9.]+)',line)
+        if not m or int(m[1])!=i:raise ValueError('invalid or incomplete progs phase')
+        values=list(map(float,m.groups()[4:]))
+        if not all(math.isfinite(v) and v>=0 for v in values) or abs(values[0]-sum(values[1:]))>0.000002:
+            raise ValueError('inconsistent progs phase duration')
+        rows.append(dict(filename=m[2],bytes=int(m[3]),success=m[4]=='1',**dict(zip(('total_ms','file_ms','checksum_ms','vmprep_ms'),values))))
+    return rows

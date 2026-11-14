@@ -20,9 +20,8 @@ def digest(path):
 def prepare(work, invocation):
     from nvk_compression import configuration,launch_environment,marker
     compression=configuration(os.environ.get('ALUMINOS_VKQUAKE_LINUX_COMPRESSION','1'))
-    from timing import gpu_timing_enabled
+    from timing import gpu_timing_enabled, benchmark_arguments
     gpu_timing=gpu_timing_enabled(os.environ.get("ALUMINOS_VKQUAKE_GPU_TIMING","0"))
-    gpu_option=" -timedemo-gputimes" if gpu_timing else ""
     vsync=int(os.environ.get("ALUMINOS_VKQUAKE_VSYNC","1"))
     if vsync not in (0,1):raise ValueError("vsync must be 0 or 1")
     build = json.loads((work/'build.json').read_text())
@@ -188,7 +187,7 @@ for connector in /sys/class/drm/card*-*/status; do
     echo "DRM connector: $connector"
     cat "$connector"
 done
-'''+"echo '"+marker(compression)+"'\n"+launch_environment(compression)+'stdbuf -oL -eL '+str(build['executable'])+''' -basedir /opt/quake -userdir /var/lib/quake -current -timedemo-frametimes'''+gpu_option+''' +vid_vsync '''+str(vsync)+''' +timedemo demo1
+'''+"echo '"+marker(compression)+"'\n"+launch_environment(compression)+'stdbuf -oL -eL '+str(build['executable'])+''' -basedir /opt/quake -userdir /var/lib/quake '''+' '.join(benchmark_arguments(vsync,gpu_timing))+'''
 status=$?
 sync
 echo "Linux vkQuake comparison: exited status=$status"

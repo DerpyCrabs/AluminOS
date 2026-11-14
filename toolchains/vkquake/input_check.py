@@ -59,7 +59,12 @@ def exercise(qmp,read_serial,directory):
         raise RuntimeError('game did not report connected player state')
     # Timedemo ends in the disconnected console. Load the stock start map,
     # then reopen its console after the map's automatic transition to gameplay.
-    command('map start');time.sleep(1.0);console()
+    before=read_serial().count('player entered the game')
+    command('map start');deadline=time.monotonic()+20
+    while read_serial().count('player entered the game')<=before:
+        if time.monotonic()>=deadline:raise RuntimeError('start map did not finish loading')
+        time.sleep(.05)
+    console()
     command('sensitivity 1')
     samples=[sample()]
     console()

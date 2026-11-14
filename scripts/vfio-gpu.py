@@ -380,9 +380,8 @@ class SystemVolume:
                 self.files=install_paks(self.path,installed,payloads,
                     {name:data for name,data in self.files.items() if name not in payloads},directory)
                 self.path=installed
-            self.argv=['vkquake','-basedir','/native/quake','-userdir','/native/quake-user',
-                '-current','-timedemo-frametimes','+vid_vsync',str(vsync),'+timedemo','demo1']
-            if gpu_timing:self.argv.insert(1,'-timedemo-gputimes')
+            from timing import benchmark_arguments
+            self.argv=['vkquake','-basedir','/native/quake','-userdir','/native/quake-user']+benchmark_arguments(vsync,gpu_timing)
         self.identity=self._identity()
         self.verified=False
 
