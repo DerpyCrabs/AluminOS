@@ -105,12 +105,29 @@ static VkResult poll_queue_locked(struct native_device *d, struct retired_refs *
    d->pending_length--;
    return result;
 }
+/* Device lifetime pins this immutable event lease across queue waits. Capture
+ * before the authoritative receipt poll; wait rechecks the epoch before
+ * parking. No queue/address mutex or retired references survive the wait.
+ * The timeout is a device-loss watchdog, not normal completion polling.
+ * NVDEC still needs its own completion producer before it can use this event. */
+static uint64_t queue_epoch(struct native_device *d)
+{ return d->event.ops ? d->event.ops->snapshot(d->event.owner) : 0; }
+static void wait_queue_progress(struct native_device *d,uint64_t epoch,bool notified)
+{
+   if (notified) {
+      uint64_t now=os_time_get_nano();
+      uint64_t deadline=now>UINT64_MAX-UINT64_C(100000000) ? UINT64_MAX : now+UINT64_C(100000000);
+      d->event.ops->wait(d->event.owner,epoch,deadline);
+   } else thrd_yield();
+}
 /* Success returns holding queue_mutex. Destruction runs outside this lock:
  * the last memory reference may itself enter_idle before freeing its backing. */
 static VkResult enter_idle(struct native_device *d)
 {
    for (;;) {
+      uint64_t epoch=queue_epoch(d);
       lock_queue(d);
+      bool notified=d->event.ops && d->pending_length && !d->pending[d->pending_head].video;
       struct retired_refs retired={0};
       VkResult result=poll_queue_locked(d,&retired);
       bool empty=!d->pending_length;
@@ -118,7 +135,7 @@ static VkResult enter_idle(struct native_device *d)
       unlock_queue(d);
       release_refs(retired);
       if (result!=VK_SUCCESS && result!=VK_NOT_READY && empty) return result;
-      if (result==VK_NOT_READY) thrd_yield();
+      if (result==VK_NOT_READY) wait_queue_progress(d,epoch,notified);
    }
 }
 /* GR executions may queue while capacity remains. NVDEC stays single-flight;
@@ -126,17 +143,19 @@ static VkResult enter_idle(struct native_device *d)
 static VkResult enter_execution(struct native_device *d,bool video)
 {
    for (;;) {
+      uint64_t epoch=queue_epoch(d);
       lock_queue(d);
       if (!d->lost && d->pending_length<NATIVE_PENDING_CAPACITY &&
           (!d->pending_length || (!video && !d->pending[d->pending_head].video)))
          return VK_SUCCESS;
+      bool notified=d->event.ops && d->pending_length && !d->pending[d->pending_head].video;
       struct retired_refs retired={0};
       VkResult result=poll_queue_locked(d,&retired);
       bool empty=!d->pending_length;
       unlock_queue(d);
       release_refs(retired);
       if (result!=VK_SUCCESS && result!=VK_NOT_READY && empty) return result;
-      if (result==VK_NOT_READY) thrd_yield();
+      if (result==VK_NOT_READY) wait_queue_progress(d,epoch,notified);
    }
 }
 static VkResult poll_submission(void *owner,uint64_t serial)
@@ -1666,6 +1685,9 @@ struct queued_fixture {
    uint64_t accepted, ready;
    unsigned rejected, polls, frees;
    bool reject_once, fail_poll, free_unlocked;
+   uint64_t epoch;
+   unsigned waits;
+   bool notify_during_poll, wait_unlocked, raced_wait;
 };
 static VkResult queued_begin(void *owner,const struct aluminos_nvk_exec *execs,uint32_t count,uint64_t *receipt)
 {
@@ -1684,7 +1706,23 @@ static VkResult queued_poll(void *owner,uint64_t receipt)
    f->polls++;
    if (!receipt || receipt>f->accepted) return VK_ERROR_UNKNOWN;
    if (f->fail_poll) return VK_ERROR_DEVICE_LOST;
+   if (f->notify_during_poll) {
+      f->notify_during_poll=false;f->ready=f->accepted;f->epoch++;
+      return VK_NOT_READY;
+   }
    return receipt<=f->ready ? VK_SUCCESS : VK_NOT_READY;
+}
+static uint64_t queued_epoch(void *owner) {return ((struct queued_fixture *)owner)->epoch;}
+static void queued_wait(void *owner,uint64_t epoch,uint64_t deadline)
+{
+   struct queued_fixture *f=owner;
+   f->waits++;
+   f->raced_wait |= epoch!=f->epoch;
+   if (mtx_trylock(&f->device.queue_mutex)==thrd_success) {
+      f->wait_unlocked=true;mtx_unlock(&f->device.queue_mutex);
+   }
+   if (deadline<(uint64_t)os_time_get_nano())f->wait_unlocked=false;
+   f->ready=f->accepted;f->epoch++;
 }
 static void queued_free(struct nvkmd_mem *mem)
 {
@@ -1736,6 +1774,15 @@ static bool qualify_queued_callbacks(void)
    ok &= context_exec(&gr.base,NULL,1,&exec)==VK_SUCCESS && d->pending_length==1 && !d->pending[d->pending_head].video;
    f.ready=f.accepted;
    ok &= context_sync(&gr.base,NULL)==VK_SUCCESS && !d->pending_length && f.commands.refcnt==1;
+   /* Capacity and explicit drains park without locks. An IRQ between the
+    * snapshot and NOT_READY observation must reach wait with the old epoch. */
+   static const struct aluminos_nvk_completion_event event_ops={.snapshot=queued_epoch,.wait=queued_wait};
+   d->event=(struct aluminos_nvk_event_handle){.owner=&f,.ops=&event_ops};
+   for (unsigned i=0;i<NATIVE_PENDING_CAPACITY;i++) ok &= context_exec(&gr.base,NULL,1,&exec)==VK_SUCCESS;
+   ok &= context_exec(&gr.base,NULL,1,&exec)==VK_SUCCESS && f.waits==1 && f.wait_unlocked;
+   f.notify_during_poll=true;
+   ok &= context_sync(&gr.base,NULL)==VK_SUCCESS && f.waits==2 && f.raced_wait && f.wait_unlocked;
+   d->event=(struct aluminos_nvk_event_handle){0};
    /* Loss releases every batch once, without reporting uncompleted success. */
    for (unsigned i=0;i<3;i++) ok &= context_exec(&gr.base,NULL,1,&exec)==VK_SUCCESS;
    nvkmd_mem_unref(&f.commands); /* Only in-flight batches now own it. */
