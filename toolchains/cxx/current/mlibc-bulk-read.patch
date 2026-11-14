@@ -1,0 +1,51 @@
+--- a/options/ansi/generic/file-io.cpp
++++ b/options/ansi/generic/file-io.cpp
+@@ -119,10 +119,10 @@
+ 		buffer += unget_length;
+ 		max_size -= unget_length;
+ 
+-		if (max_size == 0) {
+-			*actual_size = unget_length;
+-			return 0;
+-		}
++		// Publish pushback before any I/O that could fail or reach EOF.
++		// fread() continues with the remaining request on its next iteration.
++		*actual_size = unget_length;
++		return 0;
+ 	}
+ 
+ 	if(globallyDisableBuffering || _bufmode == buffer_mode::no_buffer) {
+@@ -138,6 +138,33 @@
+ 	}
+ 
+ 	__io_mode = 0;
++
++	// Consume read-ahead first. In particular, never discard it on a pipe.
++	if(__offset < __valid_limit) {
++		auto chunk = frg::min(size_t(__valid_limit - __offset), max_size);
++		memcpy(buffer, __buffer_ptr + __offset, chunk);
++		__offset += chunk;
++		*actual_size = chunk + unget_length;
++		return 0;
++	}
++
++	// fread() repeats this method after short reads. Bypass read-ahead for
++	// large requests so the backend receives the full remaining length.
++	if(max_size >= __buffer_size) {
++		if(int e = _write_back(); e)
++			return e;
++		if(int e = _reset(); e)
++			return e;
++		size_t io_size;
++		if(int e = io_read(buffer, max_size, &io_size); e) {
++			__status_bits |= __MLIBC_ERROR_BIT;
++			return e;
++		}
++		if(!io_size)
++			__status_bits |= __MLIBC_EOF_BIT;
++		*actual_size = io_size + unget_length;
++		return 0;
++	}
+ 
+ 	// Clear the buffer, then buffer new data.
+ 	if(__offset == __valid_limit) {

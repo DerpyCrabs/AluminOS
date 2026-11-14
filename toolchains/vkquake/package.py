@@ -23,6 +23,13 @@ def runtime_inputs(manifest, expected):
     donor = json.loads(manifest.read_text())
     if donor.get('schema') != 1 or donor.get('kind') != 'aluminos-current-js-x86_64':
         raise ValueError('expected authenticated current runtime donor')
+    bulk = donor.get('bulk_read_proof')
+    if not isinstance(bulk, dict) or not Path(bulk.get('source', '')).is_absolute() \
+            or not Path(bulk['source']).is_file() or sha(Path(bulk['source'])) != bulk.get('sha256'):
+        raise ValueError('current runtime donor lacks verified bulk fread')
+    proof = json.loads(Path(bulk['source']).read_text())
+    if proof.get('schema') != 1 or proof.get('member') != 'options_ansi_generic_file-io.cpp.o' or proof.get('archive_sha256') != bulk.get('archive_sha256'):
+        raise ValueError('bulk fread proof mismatch')
     records = []
     for name in RUNTIME:
         selected = [r for r in donor['inputs'] if r['name'] == name]
@@ -32,6 +39,8 @@ def runtime_inputs(manifest, expected):
         source = Path(record['source'])
         if not source.is_absolute() or not source.is_file() or sha(source) != record['sha256']:
             raise ValueError('runtime input digest mismatch: '+name)
+        if name == 'libc.a' and record['sha256'] != bulk['archive_sha256']:
+            raise ValueError('bulk fread archive digest mismatch')
         records.append(record)
     return records
 

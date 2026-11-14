@@ -17,7 +17,11 @@ class GamePackage(unittest.TestCase):
             p=self.root/name;p.write_bytes(name.encode())
             self.records.append(dict(name=name,source=str(p),sha256=m.sha(p)))
         self.manifest=self.root/'runtime.json'
-        self.manifest.write_text(json.dumps(dict(schema=1,kind='aluminos-current-js-x86_64',inputs=self.records)))
+        self.proof=self.root/'bulk.json'
+        digest=m.sha(self.root/'libc.a')
+        self.proof.write_text(json.dumps(dict(schema=1,member='options_ansi_generic_file-io.cpp.o',archive_sha256=digest)))
+        self.manifest.write_text(json.dumps(dict(schema=1,kind='aluminos-current-js-x86_64',inputs=self.records,
+            bulk_read_proof=dict(source=str(self.proof),sha256=m.sha(self.proof),archive_sha256=digest))))
         self.game=self.root/'game.a';self.game.write_bytes(b'game')
         self.sdl=self.root/'sdl.a';self.sdl.write_bytes(b'sdl')
         (self.root/'PAK0.PAK').write_bytes(b'private assets excluded')
@@ -39,6 +43,19 @@ class GamePackage(unittest.TestCase):
         (self.root/'libc.a').write_bytes(b'wrong runtime')
         with self.assertRaisesRegex(ValueError,'digest mismatch'):self.package()
         self.assertFalse((self.root/'output').exists())
+
+    def test_bulk_proof_must_bind_the_actual_runtime(self):
+        original=json.loads(self.manifest.read_text())
+        for change in ('missing','tampered','mismatched'):
+            data=json.loads(json.dumps(original))
+            if change=='missing':del data['bulk_read_proof']
+            elif change=='tampered':data['bulk_read_proof']['sha256']='0'*64
+            else:data['bulk_read_proof']['archive_sha256']='0'*64
+            self.manifest.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError,'bulk fread'):
+                m.runtime_inputs(self.manifest,m.sha(self.manifest))
+        self.manifest.write_text(json.dumps(original))
+        self.assertEqual(len(m.runtime_inputs(self.manifest,m.sha(self.manifest))),len(m.RUNTIME))
 
     def test_runtime_preflight_rejects_game_as_donor(self):
         manifest=self.package()

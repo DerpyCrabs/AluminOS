@@ -1572,6 +1572,7 @@ fn run() -> Result<()> {
             .arg(root.join("target/browser-input")).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-vfio-gpu.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/vkquake/test_prepare.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "toolchains/vkquake/test_package.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/vkquake/test.py"]).current_dir(&root))
     } else if action == "host-test" && matches!(selected_case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::VkQuake|ImageCase::BrowserNvidia)) {
         if selected_case == Some(ImageCase::BrowserNvidia) {clock_protocol_checks(&root)?;}

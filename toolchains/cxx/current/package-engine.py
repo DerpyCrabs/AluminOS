@@ -16,6 +16,7 @@ sys.path.insert(0, str(HERE.parent))
 from frg_reactivation import apply, flags
 sys.path.insert(0, str(HERE))
 from freeze import sha
+from mlibc_bulk_read import derive as derive_bulk_read
 
 
 def desktop_configuration(build):
@@ -89,6 +90,7 @@ def main():
             '-I'+str(ROOT/'personality/libc/include'), *compile_options, '-c', source, '-o', compiled], entry/'build/x86_64-libc')
         replacement_objects.append(compiled)
     run('archive', [llvm/'llvm-ar','rDs',libc,*replacement_objects])
+    libc, bulk_proof = derive_bulk_read(libc, entry, output/'bulk-read', proof.parent/'include')
     (output/'allocator-pools-inputs.json').write_text(json.dumps({
         str(path): sha(path) for path in (Path(__file__), HERE/'allocator-pools.inc',
             HERE/'services/AllocatorPools.h', derived_allocator, derived_sysdeps,
@@ -124,7 +126,7 @@ def main():
         archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in
             ('libxml2.a','libsqlite3.a','libssl.a','libavcodec.a','libavutil.a','libswresample.a')]
     archives += [libc, old['allocator-bridge.o']]
-    data={'schema':1,'kind':'aluminos-current-js-x86_64','inputs':[dict(name=p.name,source=str(p),sha256=sha(p)) for p in archives], 'allocator_proof':str(proof)}
+    data={'schema':1,'kind':'aluminos-current-js-x86_64','inputs':[dict(name=p.name,source=str(p),sha256=sha(p)) for p in archives], 'allocator_proof':str(proof), 'bulk_read_proof':dict(source=str(bulk_proof), sha256=sha(bulk_proof), archive_sha256=sha(libc))}
     data['entry'] = 'ext4-profile' if a.probe == 'storage' else 'browser' if a.probe == 'browser' else 'probe'
     if a.probe == 'browser':
         data['presentation'] = 'gpu' if desktop else 'cpu'
