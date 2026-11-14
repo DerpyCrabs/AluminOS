@@ -848,3 +848,26 @@ int aluminos_ext4_inode_stat(const void *super,size_t slen,uint64_t capacity,uin
     for(unsigned i=0;i<4;i++){if(times[i].tv_nsec<0||times[i].tv_nsec>=1000000000)return -EINVAL;values[7+i*2]=(uint64_t)times[i].tv_sec;values[8+i*2]=(uint64_t)times[i].tv_nsec;}
     __builtin_memcpy(output,values,sizeof(values));return 0;
 }
+
+/* One validated live-inode snapshot. Inputs remain caller-owned and unchanged
+ * for this call. Standalone stat/view/tree entry points retain their checks.
+ * Publish all outputs only after validation, including namespace liveness. */
+int aluminos_ext4_inode_snapshot(const void *super,size_t slen,uint64_t capacity,
+                                uint32_t number,const void *data,size_t length,
+                                uint64_t metadata[16],uint32_t tree[2],unsigned char root[60]) {
+    if(!metadata||!tree||!root)return -EINVAL;
+    uint64_t values[16];
+    int error=aluminos_ext4_inode_stat(super,slen,capacity,number,data,length,values);
+    if(error)return error;
+    struct ext4_inode raw;__builtin_memcpy(&raw,data,sizeof(raw));
+    if(!raw.i_links_count||raw.i_dtime)return -EINVAL;
+    /* stat already checked this exact superblock, inode checksum and number. */
+    struct ext4_super_block es;__builtin_memcpy(&es,super,sizeof(es));
+    uint32_t seed=ext4_chksum(~0U,es.s_uuid,16);
+    seed=ext4_chksum(seed,&number,4);
+    uint32_t shape[2]={ext4_chksum(seed,&raw.i_generation,4),raw.i_flags};
+    __builtin_memcpy(metadata,values,sizeof(values));
+    __builtin_memcpy(tree,shape,sizeof(shape));
+    __builtin_memcpy(root,raw.i_block,60);
+    return 0;
+}

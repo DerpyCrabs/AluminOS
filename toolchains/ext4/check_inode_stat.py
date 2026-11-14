@@ -7,6 +7,10 @@ import struct
 def check(lib,image,crc):
     fn=C.CDLL(str(lib)).aluminos_ext4_inode_stat
     fn.argtypes=[C.c_void_p,C.c_size_t,C.c_uint64,C.c_uint32,C.c_void_p,C.c_size_t,C.POINTER(C.c_uint64)]
+    snapshot=C.CDLL(str(lib)).aluminos_ext4_inode_snapshot
+    snapshot.argtypes=fn.argtypes+[C.POINTER(C.c_uint32),C.c_void_p]
+    tree_fn=C.CDLL(str(lib)).aluminos_ext4_inode_tree
+    tree_fn.argtypes=fn.argtypes[:-1]+[C.POINTER(C.c_uint32),C.c_void_p]
     with image.open('rb') as disk:
         disk.seek(1024);sb=disk.read(1024);disk.seek(4096);gd=disk.read(64)
         table=struct.unpack_from('<I',gd,8)[0]|struct.unpack_from('<I',gd,40)[0]<<32
@@ -18,6 +22,16 @@ def check(lib,image,crc):
         rc=fn(s,len(s),image.stat().st_size,2,bytes(raw),len(raw),out);cases+=1
         assert (rc==0)==accept,(rc,accept)
         if rc:assert list(out)==[0xfeed]*16
+        combined=(C.c_uint64*16)(*[0xfeed]*16);shape=(C.c_uint32*2)(0xfeed,0xfeed);root=(C.c_ubyte*60)(*[0xa5]*60)
+        combined_rc=snapshot(s,len(s),image.stat().st_size,2,bytes(raw),len(raw),combined,shape,root)
+        live=rc==0 and struct.unpack_from('<H',raw,26)[0]!=0 and struct.unpack_from('<I',raw,20)[0]==0
+        assert (combined_rc==0)==live
+        if live:
+            old_shape=(C.c_uint32*2)();old_root=(C.c_ubyte*60)()
+            assert tree_fn(s,len(s),image.stat().st_size,2,bytes(raw),len(raw),old_shape,old_root)==0
+            assert list(combined)==list(out) and list(shape)==list(old_shape) and bytes(root)==bytes(old_root)
+        else:
+            assert list(combined)==[0xfeed]*16 and list(shape)==[0xfeed]*2 and bytes(root)==bytes([0xa5]*60)
         return list(out)
     values=invoke();assert values[:5]==[0x41ed,0,0,3,4096] and values[5]==8
     def checksum(raw):
