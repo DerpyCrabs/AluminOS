@@ -50,9 +50,10 @@ pub(crate) struct Operations {
     direct_begin:unsafe extern "C" fn(*mut c_void,u32,u32,u32)->i32,
     direct_poll:unsafe extern "C" fn(*mut c_void,u32,*mut u64)->i32,
     direct_unregister:unsafe extern "C" fn(*mut c_void,u32)->i32,
-    completion_event:unsafe extern "C" fn(*mut c_void,*mut crate::completion_event_abi::Handle)->i32,
+    completion_event:unsafe extern "C" fn(*mut c_void,u32,*mut crate::completion_event_abi::Handle)->i32,
+    service_irq:unsafe extern "C" fn(*mut c_void,*mut u32)->i32,
 }
-impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled,pool_open,pool_import,pool_acquire,pool_begin,pool_poll,pool_cancel,pool_close,allocate_cpu_vram,direct_register,direct_begin,direct_poll,direct_unregister,completion_event}}}
+impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled,pool_open,pool_import,pool_acquire,pool_begin,pool_poll,pool_cancel,pool_close,allocate_cpu_vram,direct_register,direct_begin,direct_poll,direct_unregister,completion_event,service_irq}}}
 #[track_caller]
 fn status(error:Error)->i32 {
     let at=core::panic::Location::caller();
@@ -437,11 +438,23 @@ unsafe extern "C" fn direct_unregister(owner:*mut c_void,context:u32)->i32 {
     match gpu.render_unregister_direct(context) {Ok(())=>0,Err(e)=>status(e)}
 }
 
-unsafe extern "C" fn completion_event(owner:*mut c_void,out:*mut crate::completion_event_abi::Handle)->i32 {
+unsafe extern "C" fn completion_event(owner:*mut c_void,kind:u32,out:*mut crate::completion_event_abi::Handle)->i32 {
     if owner.is_null() || out.is_null(){return -13;}
     // SAFETY: serialized synchronous owner callback; output is C-owned storage.
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
-    let Some(event)=gpu.completion_event() else{return -2;};
+    let Some(event)=(match kind {0=>gpu.completion_event(),1=>gpu.interrupt_event(),_=>return -13}) else{return -2;};
     // SAFETY: transfer one independent Arc lease into the authenticated output.
     unsafe {out.write(crate::completion_event_abi::Handle::new(event));}0
+}
+
+unsafe extern "C" fn service_irq(owner:*mut c_void,out:*mut u32)->i32 {
+    if owner.is_null() || out.is_null(){return -13;}
+    // SAFETY: the dispatcher serializes this owner borrow; the joined device
+    // worker cannot outlive the C owner lease. No borrow crosses a suspension.
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};let _mask=gpu.render_mask();
+    match gpu.service_completion_interrupts() {
+        Ok(flags)=>{ // SAFETY: caller supplies live exclusive u32 output storage.
+            unsafe {out.write(flags);}0
+        },Err(error)=>status(error),
+    }
 }

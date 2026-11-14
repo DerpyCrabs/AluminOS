@@ -1599,7 +1599,10 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-direct.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-native-output-claim.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-completion-event.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-thread-records.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/mesa/test_sync.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "toolchains/mesa/test_present_wait.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "toolchains/mesa/test_irq_worker.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-batch.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/cxx/current/test_gpu_maintenance.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-stop.py"]).current_dir(&root))?;

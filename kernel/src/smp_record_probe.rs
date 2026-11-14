@@ -33,12 +33,12 @@ fn exercise(id:usize,ticks:fn()->u64,frequency:u64)->Result<(), &'static str>{
         let mut lease=RECORDS.edit(|v|v.0==id).ok_or("record edit")?;
         if *lease.value()!=round{return Err("record owner changed");}
         *lease.value()+=1;
+        if lease.take()!=Some(round+1){return Err("record owned retirement");}
         barrier(id,phase+4,ticks,frequency)?;
         if RECORDS.reserve().is_some()||!RECORDS.views().contains(&Some((id,round))){return Err("edit capacity/identity");}
         barrier(id,phase+5,ticks,frequency)?;
         drop(lease);
-        let index=RECORDS.views().iter().position(|v|*v==Some((id,round))).ok_or("record index")?;
-        if RECORDS.remove(index)!=Some(round+1){return Err("record retirement");}
+        if RECORDS.views().contains(&Some((id,round))){return Err("record retirement publication");}
         barrier(id,phase+6,ticks,frequency)?;
     }
     Ok(())

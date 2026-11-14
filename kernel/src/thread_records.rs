@@ -49,6 +49,9 @@ impl<T, V: Copy, const N: usize> Records<T, V, N> {
     pub fn find(&self, matches: impl Fn(V) -> bool) -> Option<V> {
         self.slots.lock().slice().iter().filter_map(|s| s.view).find(|v| matches(*v))
     }
+    pub fn leased(&self, matches: impl Fn(V) -> bool) -> bool {
+        self.slots.lock().slice().iter().any(|s|s.reserved && s.view.is_some_and(&matches))
+    }
     /// Snapshot only: the caller must exclude future owner construction/use.
     /// Reservations without published metadata are also active ownership.
     pub fn all_unleased(&self, idle: impl Fn(V)->bool)->bool {
@@ -64,6 +67,9 @@ impl<T, V: Copy, const N: usize> Records<T, V, N> {
     }
 }
 impl<T, V: Copy, const N: usize> Lease<'_, T, V, N> {
+    /// Keep the slot reserved and its published view until this lease drops.
+    /// The caller can destroy the taken owner before publishing removal.
+    pub fn take(&mut self) -> Option<T> { self.view=None;self.value.take() }
     pub fn value(&mut self) -> &mut T { self.value.as_mut().expect("published owner") }
     pub fn set(&mut self, value: T, view: V) {
         assert!(self.value.is_none(), "reserved slot already owns a value");
@@ -88,6 +94,21 @@ impl<T, V: Copy, const N: usize> Drop for Lease<'_, T, V, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn destruction_finishes_before_removal_is_published() {
+        let records=Records::<usize,bool,1>::new();
+        let mut lease=records.reserve().unwrap();lease.set(7,true);drop(lease);
+        let mut lease=records.edit(|v|v).unwrap();
+        assert!(records.leased(|v|v));
+        assert_eq!(lease.take(),Some(7));
+        assert_eq!(records.find(|v|v),Some(true));
+        assert!(records.reserve().is_none());
+        assert!(records.remove(0).is_none());
+        drop(lease);
+        assert!(!records.leased(|v|v));
+        assert!(records.find(|v|v).is_none());
+        assert!(records.reserve().is_some());
+    }
     #[test]
     fn quiescence_rejects_unpublished_and_edited_owners() {
         let records=Records::<usize,bool,1>::new();

@@ -17,6 +17,7 @@ from frg_reactivation import apply, flags
 sys.path.insert(0, str(HERE))
 from freeze import sha
 from mlibc_bulk_read import derive as derive_bulk_read
+from mlibc_join import prepare as prepare_join
 
 
 def desktop_configuration(build):
@@ -74,8 +75,14 @@ def main():
     sysdeps_text = sysdeps_text.replace('    aluminos_libc_v1_ThreadExit();',
         '    aluminos_retire_allocator_pool();\n    aluminos_libc_v1_ThreadExit();')
     derived_sysdeps.write_text(sysdeps_text)
+    threads_source = entry/'native-source/mlibc/options/internal/generic/threads.cpp'
+    derived_threads = output/'threads.cpp'
+    derived_threads.write_text(prepare_join(threads_source.read_text()))
+    run('join-lifecycle', [sys.executable, HERE/'test_mlibc_join.py', '--source', threads_source,
+        '--output', output/'join-tests'])
     replacement_objects = [obj]
     for name, source in [('options_internal_generic_allocator.cpp.o', derived_allocator),
+                         ('options_internal_generic_threads.cpp.o', derived_threads),
                          ('sysdeps_aluminos_sysdeps.cpp.o', derived_sysdeps)]:
         command_file = ROOT/'personality/libc/native-entry/evidence/sections-x86_64/04'/('compile-'+name+'.command.json')
         if command_file.exists():
@@ -94,7 +101,7 @@ def main():
     (output/'allocator-pools-inputs.json').write_text(json.dumps({
         str(path): sha(path) for path in (Path(__file__), HERE/'allocator-pools.inc',
             HERE/'services/AllocatorPools.h', derived_allocator, derived_sysdeps,
-            allocator_source, ROOT/'personality/libc/sysdeps/aluminos/sysdeps.cpp')
+            allocator_source, threads_source, derived_threads, HERE/'mlibc_join.py', ROOT/'personality/libc/sysdeps/aluminos/sysdeps.cpp')
     }, indent=2)+'\n')
     probe_archive = {'full': 'libAluminOSCurrentJSProbe.a', 'services': 'libAluminOSCurrentServiceProbe.a', 'loop': 'libAluminOSCurrentLoopProbe.a', 'video': 'libAluminOSCurrentVideoProbe.a', 'storage':'libAluminOSCurrentStorageProbe.a', 'browser':'libAluminOSCurrentBrowserEntry.a'}[a.probe]
     archives = [build/probe_archive, build/'libAluminOSNativeEventLoop.a', build/'AK/liblagom-ak.a']

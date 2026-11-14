@@ -2,6 +2,8 @@
 #include "nvk_native_wsi_present.h"
 #include "nvk_native_swapchain.h"
 #include "nvk_native_scene.h"
+#include "nvk_native_memory.h"
+#include "nvk_native_sync.h"
 #include "nvk_device.h"
 #include "vk_queue.h"
 #include "util/os_time.h"
@@ -17,6 +19,7 @@ struct presenter {
    struct aluminos_nvk_surface *surface;
    uint64_t submitted,completed;
    bool flip_pending,failed;
+   struct aluminos_nvk_event_handle event;
 };
 static VkResult retire_reader(struct presenter *p)
 {
@@ -44,6 +47,7 @@ static VkResult wait_output(struct presenter *p)
     * GPU-read completion and display retirement remain separate events. */
    int64_t deadline=os_time_get_nano()+INT64_C(2000000000);
    for (;;) {
+      uint64_t epoch=p->event.ops->snapshot(p->event.owner);
       VkResult result=retire_reader(p);
       if (result<0) return result;
       if (result==VK_SUCCESS && p->flip_pending) {
@@ -55,7 +59,9 @@ static VkResult wait_output(struct presenter *p)
       if (result!=VK_NOT_READY || os_time_get_nano()>=deadline) {
          p->failed=true;return VK_ERROR_DEVICE_LOST;
       }
-      os_time_sleep(100);
+      uint64_t now=os_time_get_nano();
+      uint64_t check=now+UINT64_C(100000000);
+      p->event.ops->wait(p->event.owner,epoch,check<(uint64_t)deadline?check:(uint64_t)deadline);
    }
 }
 static VkResult submit(void *context,VkQueue queue,VkImage image,uint64_t *receipt)
@@ -86,6 +92,7 @@ static VkResult disconnect(void *context)
 {
    struct presenter *p=context;
    if(p->scene)aluminos_nvk_scene_destroy(p->scene);
+   p->event.ops->release(p->event.owner);
    free(p);return VK_SUCCESS;
 }
 VkResult aluminos_nvk_wsi_presenter(VkDevice device,uint32_t output,
@@ -103,6 +110,8 @@ VkResult aluminos_nvk_wsi_presenter(VkDevice device,uint32_t output,
       return aluminos_nvk_wsi_direct(device,output,info,consumer);
    struct presenter *p=calloc(1,sizeof(*p));
    if(!p)return VK_ERROR_OUT_OF_HOST_MEMORY;
+   result=aluminos_nvk_completion_acquire(nvk_device_from_handle(device)->nvkmd,&p->event);
+   if(result!=VK_SUCCESS){free(p);return result;}
    p->device=device;p->output=output;p->extent=info->imageExtent;p->mode=info->presentMode;
    *consumer=(struct aluminos_wsi_consumer){.context=p,.submit=submit,.poll=poll,.disconnect=disconnect};
    return VK_SUCCESS;

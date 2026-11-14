@@ -26,8 +26,12 @@ struct native_pending {
 };
 struct native_device {
    struct nvkmd_dev base;
-   struct aluminos_nvk_event_handle event;
+   struct aluminos_nvk_event_handle event,irq_event;
    bool owns_physical;
+   thrd_t irq_worker;
+   atomic_bool irq_stop;
+   bool irq_started;
+   uint64_t irq_calls,irq_drains;
    void *owner;
    struct aluminos_nvk_memory_ops callbacks;
    atomic_bool lost;
@@ -80,8 +84,11 @@ static struct native_memory *memory(struct nvkmd_mem *m) { return (struct native
 static void lock_views(struct native_device *d) { if (mtx_lock(&d->address_mutex) != thrd_success) abort(); }
 static void unlock_views(struct native_device *d) { if (mtx_unlock(&d->address_mutex) != thrd_success) abort(); }
 struct retired_refs {struct nvkmd_mem **items; size_t count;};
-static void release_refs(struct retired_refs refs)
+static void release_refs(struct native_device *d,struct retired_refs refs)
 {
+   // Any observer may retire hardware work before its IRQ is delivered.
+   // Publish freed capacity outside queue_mutex before destructors can reenter.
+   if (refs.items && d->event.ops) d->event.ops->notify(d->event.owner);
    for (size_t i = 0; i < refs.count; i++) nvkmd_mem_unref(refs.items[i]);
    free(refs.items);
 }
@@ -107,9 +114,19 @@ static VkResult poll_queue_locked(struct native_device *d, struct retired_refs *
 }
 /* Device lifetime pins this immutable event lease across queue waits. Capture
  * before the authoritative receipt poll; wait rechecks the epoch before
- * parking. No queue/address mutex or retired references survive the wait.
+ * parking. No queue mutex or retired references survive the wait.
  * The timeout is a device-loss watchdog, not normal completion polling.
  * NVDEC still needs its own completion producer before it can use this event. */
+VkResult aluminos_nvk_completion_acquire(struct nvkmd_dev *dev,struct aluminos_nvk_event_handle *out)
+{
+   if (!out) return VK_ERROR_INITIALIZATION_FAILED;
+   *out=(struct aluminos_nvk_event_handle){0};
+   struct native_device *d=device(dev);
+   if (d->lost) return VK_ERROR_DEVICE_LOST;
+   if (!d->event.ops || !d->event.owner) return VK_ERROR_FEATURE_NOT_PRESENT;
+   d->event.ops->retain(d->event.owner);*out=d->event;
+   return VK_SUCCESS;
+}
 static uint64_t queue_epoch(struct native_device *d)
 { return d->event.ops ? d->event.ops->snapshot(d->event.owner) : 0; }
 static void wait_queue_progress(struct native_device *d,uint64_t epoch,bool notified)
@@ -133,7 +150,7 @@ static VkResult enter_idle(struct native_device *d)
       bool empty=!d->pending_length;
       if (result==VK_SUCCESS && empty && !retired.items) return VK_SUCCESS;
       unlock_queue(d);
-      release_refs(retired);
+      release_refs(d,retired);
       if (result!=VK_SUCCESS && result!=VK_NOT_READY && empty) return result;
       if (result==VK_NOT_READY) wait_queue_progress(d,epoch,notified);
    }
@@ -153,7 +170,7 @@ static VkResult enter_execution(struct native_device *d,bool video)
       VkResult result=poll_queue_locked(d,&retired);
       bool empty=!d->pending_length;
       unlock_queue(d);
-      release_refs(retired);
+      release_refs(d,retired);
       if (result!=VK_SUCCESS && result!=VK_NOT_READY && empty) return result;
       if (result==VK_NOT_READY) wait_queue_progress(d,epoch,notified);
    }
@@ -175,7 +192,7 @@ static VkResult poll_submission(void *owner,uint64_t serial)
       }
       bool lost_pending=d->lost && d->pending_length;
       unlock_queue(d);
-      release_refs(retired);
+      release_refs(d,retired);
       if (result==VK_INCOMPLETE || lost_pending) continue;
       return result;
    }
@@ -964,14 +981,44 @@ static VkResult create_context(struct nvkmd_dev *dev, struct vk_object_base *log
    ((struct native_context *)ctx)->video = video;
    device(dev)->contexts++; *out = ctx; return VK_SUCCESS;
 }
+/* The worker owns no queue/address lock. It drains late source latches even
+ * when clients have already observed completion and stopped polling receipts.
+ * All MMIO still runs through the serialized creating-home owner callback. */
+static int service_interrupts(void *context)
+{
+   struct native_device *d=context;
+   for (;;) {
+      uint64_t epoch=d->irq_event.ops->snapshot(d->irq_event.owner);
+      if (atomic_load(&d->irq_stop)) return 0;
+      uint32_t flags=0;
+      d->irq_calls++;
+      VkResult result=d->callbacks.service_irq(d->owner,&flags);
+      if (result!=VK_SUCCESS) {
+         atomic_store(&d->lost,true);d->event.ops->notify(d->event.owner);return 0;
+      }
+      if (flags){d->irq_drains++;d->event.ops->notify(d->event.owner);}
+      d->irq_event.ops->wait(d->irq_event.owner,epoch,UINT64_MAX);
+   }
+}
+static void stop_interrupts(struct native_device *d)
+{
+   if (!d->irq_started)return;
+   atomic_store(&d->irq_stop,true);d->irq_event.ops->notify(d->irq_event.owner);
+   int result;if(thrd_join(d->irq_worker,&result)!=thrd_success || result)abort();
+   d->irq_started=false;
+   fprintf(stderr,"AluminOS: IRQ owner calls=%llu drains=%llu joined=1\n",
+      (unsigned long long)d->irq_calls,(unsigned long long)d->irq_drains);
+}
 static void destroy_device(struct nvkmd_dev *dev)
 {
    if (enter_idle(device(dev)) == VK_SUCCESS) unlock_queue(device(dev));
    assert(list_is_empty(&dev->mems) && list_is_empty(&device(dev)->views) && device(dev)->contexts == 0);
    struct native_physical *p = (struct native_physical *)dev->pdev;
+   stop_interrupts(device(dev));
    if (device(dev)->lost) p->lost = true;
    p->active = false;
    if (device(dev)->owns_physical) free(p);
+   if (device(dev)->irq_event.ops) device(dev)->irq_event.ops->release(device(dev)->irq_event.owner);
    if (device(dev)->event.ops) device(dev)->event.ops->release(device(dev)->event.owner);
    mtx_destroy(&device(dev)->queue_mutex);
    mtx_destroy(&device(dev)->address_mutex);
@@ -1000,12 +1047,29 @@ static VkResult create_device(struct nvkmd_pdev *pdev, struct vk_object_base *lo
    d->owner = p->owner; d->callbacks = p->callbacks;
    list_inithead(&d->views); list_inithead(&d->base.mems); simple_mtx_init(&d->base.mems_mutex, mtx_plain);
    if (d->callbacks.completion_event) {
-      VkResult result=d->callbacks.completion_event(d->owner,&d->event);
+      VkResult result=d->callbacks.completion_event(d->owner,0,&d->event);
       if (result!=VK_SUCCESS && result!=VK_ERROR_FEATURE_NOT_PRESENT) {
          simple_mtx_destroy(&d->base.mems_mutex);mtx_destroy(&d->queue_mutex);
          mtx_destroy(&d->address_mutex);free(d);p->active=false;return result;
       }
       if (result==VK_SUCCESS && (!d->event.owner || !d->event.ops)) abort();
+   }
+   atomic_init(&d->irq_stop,false);
+   if (d->event.ops && d->callbacks.service_irq) {
+      VkResult result=d->callbacks.completion_event(d->owner,1,&d->irq_event);
+      if (result!=VK_SUCCESS) {
+         d->event.ops->release(d->event.owner);
+         simple_mtx_destroy(&d->base.mems_mutex);mtx_destroy(&d->queue_mutex);
+         mtx_destroy(&d->address_mutex);free(d);p->active=false;return result;
+      }
+      if (!d->irq_event.owner || !d->irq_event.ops)abort();
+      if (thrd_create(&d->irq_worker,service_interrupts,d)!=thrd_success) {
+         d->irq_event.ops->release(d->irq_event.owner);
+         d->event.ops->release(d->event.owner);
+         simple_mtx_destroy(&d->base.mems_mutex);mtx_destroy(&d->queue_mutex);
+         mtx_destroy(&d->address_mutex);free(d);p->active=false;return VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+      d->irq_started=true;
    }
    *out = &d->base; return VK_SUCCESS;
 }
@@ -1712,6 +1776,7 @@ static VkResult queued_poll(void *owner,uint64_t receipt)
    }
    return receipt<=f->ready ? VK_SUCCESS : VK_NOT_READY;
 }
+static void queued_notify(void *owner){((struct queued_fixture *)owner)->epoch++;}
 static uint64_t queued_epoch(void *owner) {return ((struct queued_fixture *)owner)->epoch;}
 static void queued_wait(void *owner,uint64_t epoch,uint64_t deadline)
 {
@@ -1776,12 +1841,18 @@ static bool qualify_queued_callbacks(void)
    ok &= context_sync(&gr.base,NULL)==VK_SUCCESS && !d->pending_length && f.commands.refcnt==1;
    /* Capacity and explicit drains park without locks. An IRQ between the
     * snapshot and NOT_READY observation must reach wait with the old epoch. */
-   static const struct aluminos_nvk_completion_event event_ops={.snapshot=queued_epoch,.wait=queued_wait};
+   static const struct aluminos_nvk_completion_event event_ops={.snapshot=queued_epoch,.wait=queued_wait,.notify=queued_notify};
    d->event=(struct aluminos_nvk_event_handle){.owner=&f,.ops=&event_ops};
    for (unsigned i=0;i<NATIVE_PENDING_CAPACITY;i++) ok &= context_exec(&gr.base,NULL,1,&exec)==VK_SUCCESS;
    ok &= context_exec(&gr.base,NULL,1,&exec)==VK_SUCCESS && f.waits==1 && f.wait_unlocked;
    f.notify_during_poll=true;
    ok &= context_sync(&gr.base,NULL)==VK_SUCCESS && f.waits==2 && f.raced_wait && f.wait_unlocked;
+   /* A different observer can retire a receipt before the IRQ service runs.
+    * Capacity waiters must see this software transition without another IRQ. */
+   ok &= context_exec(&gr.base,NULL,1,&exec)==VK_SUCCESS;
+   f.ready=f.accepted;
+   uint64_t before_retire=f.epoch;
+   ok &= poll_submission(d,d->last_serial)==VK_SUCCESS && f.epoch>before_retire && !d->pending_length;
    d->event=(struct aluminos_nvk_event_handle){0};
    /* Loss releases every batch once, without reporting uncompleted success. */
    for (unsigned i=0;i<3;i++) ok &= context_exec(&gr.base,NULL,1,&exec)==VK_SUCCESS;

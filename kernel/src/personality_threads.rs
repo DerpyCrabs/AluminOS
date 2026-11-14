@@ -12,8 +12,8 @@ use crate::{acpi_host::BootstrapHost, arch, frame_owner::Frames, personality_bac
 use aluminos_acpi::host::{Host, InterruptState};
 use arch::{memory::owned::{OwnedMapping, Layout}, personality_tls::{Owner, InitialThread, TcbLayoutV1, TlsMetadata}};
 
-// Child TLS/TCBs remain quarantined after off-stack reap. Metadata grows with
-// actual allocations; only component-wide quiescence permits TLS reclamation.
+// Child TLS remains owned until both libc releases its joined TCB and the
+// scheduler retires its saved context. Unreleased handles stay quarantined.
 pub struct Hooks {
     pub is_current_context:fn()->bool,
     pub entropy:fn(&mut [u8])->RuntimeResult<()>,
@@ -63,8 +63,8 @@ impl Drop for OwnedStack {
     }
 }
 struct RetainedTls(usize);
-// SAFETY: backend permanently retains the corresponding Owner until every task
-// is joined and the parent explicitly proves component-wide quiescence.
+// SAFETY: backend retains the corresponding Owner until scheduler retirement
+// and libc joiner release (or final component-wide quiescence).
 unsafe impl Tls for RetainedTls { fn thread_pointer(&self)->usize { self.0 } }
 #[derive(Clone,Copy)]
 struct Entry { entry:usize, argument:usize, tcb:usize }
@@ -78,18 +78,18 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread)->! {
     unsafe { aluminos_libc_thread_enter_v1(entry as *mut c_void,argument as *mut c_void,tcb as *mut c_void) }
 }
 struct Record {
-    id:ThreadId, home:usize, creation:crate::thread_affinity::Creation, published:bool, tls:Owner<'static>, stack:Option<OwnedStack>, info:StackInfo,
+    id:ThreadId, home:usize, creation:crate::thread_affinity::Creation, published:bool, released:bool, tls:Owner<'static>, stack:Option<OwnedStack>, info:StackInfo,
     prepared:Option<PreparedThread>, entry:Option<Entry>, handle:Option<JoinHandle>,
 }
 #[derive(Clone,Copy)]
-struct View { id:ThreadId, home:usize, tcb:usize, tp:usize, info:StackInfo, live:bool, prepared:bool, has_handle:bool, creation:crate::thread_affinity::Creation }
-impl Record { fn view(&self)->View { View { id:self.id, home:self.home, tcb:self.tls.tcb_pointer(), tp:self.tls.thread_pointer(), info:self.info, live:self.published, prepared:self.prepared.is_some(), has_handle:self.handle.is_some(), creation:self.creation } } }
+struct View { id:ThreadId, home:usize, tcb:usize, tp:usize, info:StackInfo, live:bool, prepared:bool, has_handle:bool, released:bool, creation:crate::thread_affinity::Creation }
+impl Record { fn view(&self)->View { View { id:self.id, home:self.home, tcb:self.tls.tcb_pointer(), tp:self.tls.thread_pointer(), info:self.info, live:self.published, released:self.released, prepared:self.prepared.is_some(), has_handle:self.handle.is_some(), creation:self.creation } } }
 #[derive(Clone,Copy)]
 struct Initial { id:ThreadId, creation:crate::thread_affinity::Creation, stack:&'static OwnedMapping, tls:&'static Owner<'static> }
 pub struct Backend {
     host:&'static BootstrapHost, frames:&'static Frames, scheduler:NativeSchedulerAccess,
     services:&'static Services, image:TlsMetadata, initialized:&'static [u8], descriptor:&'static TcbLayoutV1,
-    next_worker:AtomicUsize, placement:crate::thread_affinity::Placement, hooks:Hooks, records:Records<Record,View,0>, initial:spin::Mutex<Option<Initial>>,
+    reclaimed:aluminos_scheduler::WaitToken, next_worker:AtomicUsize, placement:crate::thread_affinity::Placement, hooks:Hooks, records:Records<Record,View,0>, initial:spin::Mutex<Option<Initial>>,
 }
 impl Backend {
     /// # Safety
@@ -116,7 +116,7 @@ impl Backend {
         let placement=crate::thread_affinity::Placement::excluding(cpus,reserved_workers,owner).ok_or(Error::Unsupported)?;
         arch::personality_tls::Layout::calculate(image,descriptor).map_err(|_|Error::Invalid)?;
         if image.file_size as usize != initialized.len(){return Err(Error::Invalid);}
-        Ok(Self{host,frames,scheduler,services,image,initialized,descriptor,hooks,placement,next_worker:AtomicUsize::new(0),records:Records::memory_backed(),initial:spin::Mutex::new(None)})
+        Ok(Self{host,frames,scheduler,services,image,initialized,descriptor,hooks,placement,reclaimed:aluminos_scheduler::WaitToken::new().map_err(|_|Error::Exhausted)?,next_worker:AtomicUsize::new(0),records:Records::memory_backed(),initial:spin::Mutex::new(None)})
     }
     fn scheduler(&self)->&'static NativeScheduler {
         self.scheduler.current().unwrap_or_else(|_|(self.hooks.fatal_reason)("native-threads/scheduler"))
@@ -228,7 +228,7 @@ impl Backend {
     }
     /// Nonblocking supervisor reap; never runs destructors itself. try_join only
     /// drops the departed scheduler stack after upstream ThreadExit switched out.
-    /// TLS remains quarantined even after scheduler handle retirement.
+    /// TLS is reclaimed only after the independent libc joiner release.
     pub fn reap(&self)->Result<usize> {
         self.check("native-threads/reap/context");admit_mapping(self.hooks.mapping_stack)?;
         let _mask=Mask::new(self.host);
@@ -240,7 +240,8 @@ impl Backend {
             // Only the home owns handle mutation after installation.
             let tcb=self.records.view(index).filter(|v|v.home==home && v.has_handle).map(|r|r.tcb);
             let Some(tcb)=tcb else{continue;};
-            self.with_record(tcb,|r|{
+            let Some(mut lease)=self.records.edit(|v|v.tcb==tcb) else{continue;};
+            { let r=lease.value();
                 if let Some(handle)=r.handle.as_mut() {
                     if self.scheduler().try_join(handle).map_err(|_|Error::Invalid)?.is_some() {
                         unsafe {
@@ -250,8 +251,22 @@ impl Backend {
                         r.handle=None;r.published=false;count+=1;
                     }
                 }
-                Ok(())
-            })?;
+            }
+            let view=lease.value().view();lease.update(view);drop(lease);
+            self.scheduler().wake(&self.reclaimed,true);
+        }
+        // A joiner can release before or after scheduler retirement. Consume
+        // the exclusive record only on its home, after both conditions hold.
+        let home=self.scheduler().target().cpu().unwrap_or(0);
+        for index in 0..self.records.len() {
+            let Some(v)=self.records.view(index).filter(|v|v.home==home && v.released && !v.live && !v.prepared && !v.has_handle) else{continue;};
+            let Some(mut lease)=self.records.edit(|current|current.id==v.id) else{continue;};
+            let r=lease.take().ok_or(Error::Invalid)?;
+            // SAFETY: libc relinquished its last joiner access; try_join above
+            // removed every saved context and registry reference. Mask held.
+            unsafe{r.tls.reclaim();}drop(r.stack);
+            drop(lease); // Publish removal only after backing was released.
+            self.scheduler().wake(&self.reclaimed,true);
         }
         Ok(count)
     }
@@ -363,12 +378,38 @@ unsafe impl NativeServices for Backend {
             self.tcb_diagnostic("tls",false,format_args!("error={error:?}"));Error::Exhausted
         })?;
         let pointer=tls.tcb_pointer();
-        let record=Record{id,home,creation:Default::default(),published:false,tls,stack:Some(stack),info,prepared:Some(prepared),entry:None,handle:None};
+        let record=Record{id,home,creation:Default::default(),published:false,released:false,tls,stack:Some(stack),info,prepared:Some(prepared),entry:None,handle:None};
         let view=record.view();
         reservation.set(record,view);
         drop(reservation);
         self.tcb_diagnostic("new-tcb",true,format_args!("id={} tcb={pointer:#x}",id.get()));
         Ok(pointer)
+    }
+    unsafe fn release_joined_tcb(&self,tcb:usize)->Result<()> {
+        self.check("native-threads/release-joined/context");admit_mapping(self.hooks.mapping_stack)?;
+        let current=self.scheduler().current_id();
+        let deadline=self.host.now_ns().saturating_add(5_000_000_000);
+        let (id,home)=loop {
+          let released={
+            let _mask=Mask::new(self.host);
+            self.with_record(tcb,|r|{
+                if r.id==current || r.prepared.is_some() || r.released {return Err(Error::Denied);}
+                r.released=true;Ok((r.id,r.home))
+            })
+          };
+          match released {
+            Ok(value)=>break value,
+            Err(Error::Busy) if self.host.now_ns()<deadline=>{self.scheduler().wait(&self.reclaimed,Some(deadline),&mut ||self.records.leased(|r|r.tcb==tcb));},
+            Err(error)=>return Err(error),
+          }
+        };
+        if matches!(self.scheduler,aluminos_scheduler::home::Access::Homes(_)){crate::smp_runtime::notify_home(home);}
+        loop {
+            self.reap()?;
+            if self.records.find(|r|r.id==id).is_none(){return Ok(());}
+            if self.host.now_ns()>=deadline{return Err(Error::Busy);}
+            self.scheduler().wait(&self.reclaimed,Some(deadline),&mut ||self.records.find(|r|r.id==id).is_some());
+        }
     }
     fn prepare_stack(&self,tcb:usize,entry:usize,argument:usize,request:StackRequest)->Result<PreparedStack> {
         self.check("native-threads/prepare_stack/context");admit_mapping(self.hooks.mapping_stack)?;

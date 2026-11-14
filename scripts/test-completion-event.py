@@ -35,9 +35,13 @@ code+='\n#[path='+repr(str(root/'kernel/src/completion_event.rs')).replace("'",'
 code+=r'''
 #[test]fn owned_irq_notification_lifecycle(){
  use completion_event::*;
- let r=Registration::new(0,IrqSource(0)).unwrap();let e=r.event();let before=e.snapshot();
+ let r=Registration::new(0,IrqSource(0)).unwrap();let e=r.event();
+ let irq=r.interrupt_event();let irq_before=irq.snapshot();
+ e.notify();assert_eq!(irq.snapshot(),irq_before);
+ let before=e.snapshot();
  let observed=observations(0);IRQS[0].fetch_add(1,Ordering::Release);assert!(!observed.is_current());
  service(1);assert_eq!(e.snapshot(),before);service(0);assert_ne!(e.snapshot(),before);
+ assert_ne!(irq.snapshot(),irq_before);
  let delivered=e.snapshot();service(0);assert_eq!(e.snapshot(),delivered);
  // Completion arrives between receipt check and waiter registration: no park.
  let parks=PARKED.load(Ordering::Acquire);e.wait(before,u64::MAX);assert_eq!(PARKED.load(Ordering::Acquire),parks);
@@ -52,7 +56,11 @@ code+=r'''
  let at=e.snapshot();let parks=PARKED.load(Ordering::Acquire);let c=e.clone();
  let t=std::thread::spawn(move||c.wait(at,u64::MAX));
  while PARKED.load(Ordering::Acquire)==parks{std::thread::yield_now();}
- drop(r);t.join().unwrap();let closed=e.snapshot();IRQS[0].fetch_add(1,Ordering::Release);service(0);assert_eq!(e.snapshot(),closed);
+ let irq_at=irq.snapshot();let irq_parks=PARKED.load(Ordering::Acquire);let irq_waiter=irq.clone();
+ let ti=std::thread::spawn(move||irq_waiter.wait(irq_at,u64::MAX));
+ while PARKED.load(Ordering::Acquire)==irq_parks{std::thread::yield_now();}
+ drop(r);t.join().unwrap();ti.join().unwrap();assert_ne!(irq.snapshot(),irq_at);
+ let closed=e.snapshot();IRQS[0].fetch_add(1,Ordering::Release);service(0);assert_eq!(e.snapshot(),closed);
  e.wait(closed,u64::MAX);drop(shared);assert!(observations(0).is_current());
  // Capacity and release are explicit; no unbounded IRQ work allocation.
  let mut all=Vec::new();for _ in 0..8{all.push(Registration::new(0,IrqSource(1)).unwrap());}

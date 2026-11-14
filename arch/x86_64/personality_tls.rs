@@ -247,7 +247,7 @@ mod owned {
         pub fn canary(&self) -> usize { self.canary }
 
         /// # Safety
-        /// Component stopped: no CPU/saved context can install this TP, no live
+        /// This TLS owner is quiescent: no CPU/saved context can install this TP, no live
         /// C++ frame, destructor, TLS pointer, joiner or other reference remains.
         /// All required C++ teardown has completed. Authentic same-CPU allocator
         /// exclusion/interrupt masking must cover release, just as construction.

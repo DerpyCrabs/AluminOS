@@ -2,6 +2,7 @@
 #include "nvk_native_wsi_present.h"
 #include "nvk_native_swapchain.h"
 #include "nvk_native_memory.h"
+#include "nvk_native_sync.h"
 #include "nvk_device.h"
 #include "vk_queue.h"
 #include "util/os_time.h"
@@ -33,6 +34,9 @@ struct direct_output {
    struct direct_image *head,*tail,*current,*flipping;
    bool restoring,failed;
    uint64_t flip_started;
+   struct aluminos_nvk_event_handle event;
+   uint64_t progress_calls,event_waits,unchanged_wakes;
+   uint64_t gpu_watchdogs,display_watchdogs;
 };
 struct direct_presenter {
    struct direct_output *output;
@@ -51,6 +55,7 @@ static struct vk_device_dispatch_table *dispatch(struct direct_output *o)
 {return &nvk_device_from_handle(o->device)->vk.dispatch_table;}
 static VkResult fail(struct direct_output *o)
 {
+   o->event.ops->notify(o->event.owner);
    o->failed=true;cnd_broadcast(&o->wake);cnd_broadcast(&o->changed);
    vk_device_set_lost(&nvk_device_from_handle(o->device)->vk,"direct display ownership could not retire");
    return VK_ERROR_DEVICE_LOST;
@@ -65,6 +70,7 @@ static void retired(struct direct_image *image)
  * call this concurrently with rendering on the application's queue. */
 static VkResult progress(struct direct_output *o)
 {
+   o->progress_calls++;
    if(o->failed)return VK_ERROR_DEVICE_LOST;
    struct nvkmd_dev *dev=nvk_device_from_handle(o->device)->nvkmd;
    if(o->flipping || o->restoring) {
@@ -76,6 +82,9 @@ static VkResult progress(struct direct_output *o)
       }
       if(r!=VK_SUCCESS)return fail(o);
       retired(o->current);o->current=o->flipping;o->flipping=NULL;o->restoring=false;
+      /* Acquire may observe and acknowledge the notifier before its IRQ is
+       * delivered. Publish that software progress to an already parked worker. */
+      o->event.ops->notify(o->event.owner);
    }
    struct direct_image *image=o->head;
    if(!image)return VK_SUCCESS;
@@ -92,6 +101,24 @@ static VkResult progress(struct direct_output *o)
    r=aluminos_nvk_direct_begin(dev,o->index,image->context,image->owner->mode);
    return r==VK_SUCCESS?VK_NOT_READY:fail(o);
 }
+/* Called with output lock. The retained notification is independent of GPU
+ * owner storage. Snapshot precedes progress; epoch recheck closes an IRQ race.
+ * All locks are released while parked. A bounded watchdog observes device loss
+ * even if the device stops generating interrupts. */
+static void wait_progress(struct direct_output *o,uint64_t epoch)
+{
+   uint64_t deadline=(uint64_t)os_time_get_nano()+UINT64_C(100000000);
+   bool display_pending=o->flipping || o->restoring;
+   o->event_waits++;
+   mtx_unlock(&o->mutex);
+   o->event.ops->wait(o->event.owner,epoch,deadline);
+   uint64_t after=o->event.ops->snapshot(o->event.owner);
+   mtx_lock(&o->mutex);
+   if(after==epoch)o->unchanged_wakes++;
+   if(after==epoch && (uint64_t)os_time_get_nano()>=deadline) {
+      if(display_pending)o->display_watchdogs++;else o->gpu_watchdogs++;
+   }
+}
 /* Display progress must not depend on a future Acquire/Present call. The
  * output task observes producer fences and flip notifiers; it never submits
  * Vulkan queue commands or retains a borrow of a swapchain mutex. */
@@ -104,9 +131,8 @@ static int output_worker(void *context)
          if(cnd_wait(&o->wake,&o->mutex)!=thrd_success)fail(o);
          continue;
       }
-      if(progress(o)==VK_NOT_READY) {
-         mtx_unlock(&o->mutex);os_time_sleep(100);mtx_lock(&o->mutex);
-      }
+      uint64_t epoch=o->event.ops->snapshot(o->event.owner);
+      if(progress(o)==VK_NOT_READY) wait_progress(o,epoch);
    }
    mtx_unlock(&o->mutex);return 0;
 }
@@ -114,10 +140,11 @@ static VkResult drain(struct direct_output *o)
 {
    int64_t deadline=os_time_get_nano()+INT64_C(2000000000);
    for(;;) {
+      uint64_t epoch=o->event.ops->snapshot(o->event.owner);
       VkResult r=progress(o);
       if(r!=VK_NOT_READY)return r;
       if(os_time_get_nano()>=deadline)return fail(o);
-      os_time_sleep(100);
+      wait_progress(o,epoch);
    }
 }
 static VkResult create_image(void *context,const VkImageCreateInfo *info,VkImage *image,VkDeviceMemory *memory)
@@ -235,7 +262,12 @@ static VkResult disconnect(void *context)
    if(--o->users==0) {
       struct direct_output **link=&outputs;while(*link!=o)link=&(*link)->next;*link=o->next;
       mtx_lock(&o->mutex);o->stop=true;cnd_signal(&o->wake);mtx_unlock(&o->mutex);
-      thrd_join(o->worker,NULL);cnd_destroy(&o->changed);cnd_destroy(&o->wake);mtx_destroy(&o->mutex);free(o);
+      thrd_join(o->worker,NULL);
+      fprintf(stderr,"AluminOS: WSI completion-notify polls=%llu waits=%llu unchanged-wakes=%llu gpu-watchdogs=%llu display-watchdogs=%llu\n",
+         (unsigned long long)o->progress_calls,(unsigned long long)o->event_waits,(unsigned long long)o->unchanged_wakes,
+         (unsigned long long)o->gpu_watchdogs,(unsigned long long)o->display_watchdogs);
+      o->event.ops->release(o->event.owner);
+      cnd_destroy(&o->changed);cnd_destroy(&o->wake);mtx_destroy(&o->mutex);free(o);
    }
    mtx_unlock(&registry_mutex);
    fprintf(stderr,"AluminOS: WSI direct-scanout submitted=%llu retired=%llu image-copies=0 teardown=verified\n",
@@ -261,7 +293,9 @@ VkResult aluminos_nvk_wsi_direct(VkDevice device,uint32_t output,const VkSwapcha
       o->device=device;o->index=output;
       if(cnd_init(&o->wake)!=thrd_success) {mtx_destroy(&o->mutex);free(o);free(p);mtx_unlock(&registry_mutex);return VK_ERROR_OUT_OF_HOST_MEMORY;}
       if(cnd_init(&o->changed)!=thrd_success) {cnd_destroy(&o->wake);mtx_destroy(&o->mutex);free(o);free(p);mtx_unlock(&registry_mutex);return VK_ERROR_OUT_OF_HOST_MEMORY;}
-      if(thrd_create(&o->worker,output_worker,o)!=thrd_success) {cnd_destroy(&o->changed);cnd_destroy(&o->wake);mtx_destroy(&o->mutex);free(o);free(p);mtx_unlock(&registry_mutex);return VK_ERROR_OUT_OF_HOST_MEMORY;}
+      result=aluminos_nvk_completion_acquire(nvk_device_from_handle(device)->nvkmd,&o->event);
+      if(result!=VK_SUCCESS) {cnd_destroy(&o->changed);cnd_destroy(&o->wake);mtx_destroy(&o->mutex);free(o);free(p);mtx_unlock(&registry_mutex);return result;}
+      if(thrd_create(&o->worker,output_worker,o)!=thrd_success) {o->event.ops->release(o->event.owner);cnd_destroy(&o->changed);cnd_destroy(&o->wake);mtx_destroy(&o->mutex);free(o);free(p);mtx_unlock(&registry_mutex);return VK_ERROR_OUT_OF_HOST_MEMORY;}
       o->next=outputs;outputs=o;
    }
    o->users++;p->output=o;p->mode=info->presentMode;

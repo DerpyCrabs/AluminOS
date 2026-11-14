@@ -13,7 +13,7 @@ import sys
 import time
 
 
-def command(root, storage=False, cpu_browser=False, desktop=False):
+def command(root, storage=False, cpu_browser=False, desktop=False, loop=False):
     work = root/'target/ladybird-upgrade'
     build = work/'build-web'
     values = {}
@@ -36,7 +36,7 @@ def command(root, storage=False, cpu_browser=False, desktop=False):
     argv = [sys.executable, str(root/'toolchains/cxx/current/build-engine.py'),
             '--sources', str(work/'prepared-current'), '--sdk', str(work/'current-sdk'),
             '--work', str(build), '--rust-work', str(work/'rust-recipe'),
-            '--target', 'AluminOSCurrentStorageProbe' if storage else 'AluminOSCurrentBrowserEntry', '--jobs', '4']
+            '--target', 'AluminOSCurrentLoopProbe' if loop else 'AluminOSCurrentStorageProbe' if storage else 'AluminOSCurrentBrowserEntry', '--jobs', '4']
     for key, flag in [('GRAPHICS', 'graphics'), ('WEB', 'web'), ('PAGE', 'page'),
                       ('GPU_PAGE', 'gpu-page'), ('BROWSER', 'browser'), ('DESKTOP', 'desktop')]:
         value = values.get('ALUMINOS_CURRENT_'+key)
@@ -60,10 +60,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--storage', action='store_true')
+    mode.add_argument('--loop', action='store_true')
     mode.add_argument('--cpu-browser', action='store_true')
     mode.add_argument('--desktop', action='store_true')
     args = parser.parse_args()
-    argv = command(root, args.storage, args.cpu_browser, args.desktop)  # Fail before modifying a source/build tree.
+    argv = command(root, args.storage, args.cpu_browser, args.desktop, args.loop)  # Fail before modifying a source/build tree.
     invocation = root/'target/xtask/logs'/f'run-{time.time_ns()}-{os.getpid()}'
     invocation.mkdir(parents=True, exist_ok=False)
     print('Invocation: '+str(invocation), flush=True)
@@ -72,15 +73,15 @@ def main():
         from prepare import prepare
         prepare(root/'target/ladybird-upgrade/prepared-current')
         subprocess.run(argv, check=True)
-        if args.storage or args.cpu_browser or args.desktop:
-            package = invocation/('build/storage-package' if args.storage else 'build/browser-package')
+        if args.storage or args.cpu_browser or args.desktop or args.loop:
+            package = invocation/('build/loop-package' if args.loop else 'build/storage-package' if args.storage else 'build/browser-package')
             package.parent.mkdir(parents=True, exist_ok=True)
             packaging = [sys.executable, str(root/'toolchains/cxx/current/package-engine.py'),
                          '--build', str(root/'target/ladybird-upgrade/build-web'),
                          '--sdk', str(root/'target/ladybird-upgrade/current-sdk'),
                          '--entry', str(root.parent/'AluminOS-cxx-entry'),
                          '--bridge', str(root.parent/'AluminOS-libc-runtime-0058/evidence/allocator-bridge.o'),
-                         '--output', str(package), '--probe', 'storage' if args.storage else 'browser']
+                         '--output', str(package), '--probe', 'loop' if args.loop else 'storage' if args.storage else 'browser']
             if args.cpu_browser or args.desktop: packaging += ['--resources', str(root/'target/ladybird-upgrade/prepared-current')]
             receipt['packaging'] = packaging
             result = subprocess.run(packaging, capture_output=True)

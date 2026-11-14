@@ -18,31 +18,34 @@ impl Event {
         // WaitDomain rechecks under its registration lock, closing the race
         // with an IRQ or host signal between the original poll and parking.
         crate::smp_runtime::homes().current().expect("event waiter home")
-            .wait(&self.token,Some(deadline),&mut ||
+            .wait(&self.token,(deadline!=u64::MAX).then_some(deadline),&mut ||
                 !self.closed.load(Ordering::Acquire) && self.snapshot()==observed);
     }
     fn close(&self) {self.closed.store(true,Ordering::Release);self.notify();}
 }
-struct Entry {event:Weak<Event>,home:usize,source:IrqSource,seen:IrqObservation}
+struct Entry {event:Weak<Event>,interrupt:Weak<Event>,home:usize,source:IrqSource,seen:IrqObservation}
 static EVENTS:spin::Mutex<[Option<Entry>;8]>=spin::Mutex::new([const{None};8]);
 /// The device owns registration; waiters own only an independent notification.
 /// Dropping registration removes the producer and wakes retained waiters before
 /// device storage can disappear. No raw device pointer reaches a waiter.
-pub(crate) struct Registration {event:Arc<Event>}
+pub(crate) struct Registration {event:Arc<Event>,interrupt:Arc<Event>}
 impl Registration {
     pub(crate) fn new(home:usize,source:IrqSource)->Option<Self> {
         if !crate::smp_runtime::admitted() || home>=crate::smp_runtime::homes().cpu_count(){return None;}
         let event=Arc::new(Event {epoch:AtomicU64::new(0),closed:AtomicBool::new(false),token:WaitToken::new().ok()?});
+        let interrupt=Arc::new(Event {epoch:AtomicU64::new(0),closed:AtomicBool::new(false),token:WaitToken::new().ok()?});
         let installed=crate::arch::runtime::with_local_interrupts_masked(||{
             let mut entries=EVENTS.lock();
             let Some(slot)=entries.iter_mut().find(|slot|slot.is_none()) else{return false;};
-            *slot=Some(Entry {event:Arc::downgrade(&event),home,source,seen:source.observe()});true
+            *slot=Some(Entry {event:Arc::downgrade(&event),interrupt:Arc::downgrade(&interrupt),home,source,seen:source.observe()});true
         });
         if !installed{return None;}
         crate::smp_runtime::notify_home(home);
-        Some(Self {event})
+        Some(Self {event,interrupt})
     }
     pub(crate) fn event(&self)->Arc<Event> {self.event.clone()}
+    /// Source-only event: client/software notifications cannot wake the IRQ worker.
+    pub(crate) fn interrupt_event(&self)->Arc<Event> {self.interrupt.clone()}
 }
 impl Drop for Registration {
     fn drop(&mut self) {
@@ -52,7 +55,7 @@ impl Drop for Registration {
                 if slot.as_ref().is_some_and(|entry|entry.event.as_ptr()==Arc::as_ptr(&self.event)){*slot=None;break;}
             }
         });
-        self.event.close();
+        self.interrupt.close();self.event.close();
     }
 }
 /// Capture before servicing; the idle boundary rechecks these observations.
@@ -68,15 +71,15 @@ pub(crate) fn observations(home:usize)->IrqObservations {
 }
 pub(crate) fn service(home:usize) {
     let pending=crate::arch::runtime::with_local_interrupts_masked(||{
-        let mut entries=EVENTS.lock();let mut pending:[Option<Arc<Event>>;8]=[const{None};8];
+        let mut entries=EVENTS.lock();let mut pending:[Option<(Arc<Event>,Arc<Event>)>;8]=[const{None};8];
         for (index,entry) in entries.iter_mut().flatten().filter(|entry|entry.home==home).enumerate() {
             let now=entry.source.observe();
-            if !entry.seen.is_current(){pending[index]=entry.event.upgrade();}
+            if !entry.seen.is_current(){pending[index]=entry.event.upgrade().zip(entry.interrupt.upgrade());}
             // Capture before checking the old value: a later IRQ remains pending.
             entry.seen=now;
         }
         pending
     });
     // Scheduler wakeups run after releasing the registry and local mask.
-    for event in pending.into_iter().flatten(){event.notify();}
+    for (event,interrupt) in pending.into_iter().flatten(){interrupt.notify();event.notify();}
 }

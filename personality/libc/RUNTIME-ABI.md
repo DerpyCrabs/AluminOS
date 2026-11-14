@@ -57,6 +57,7 @@ upstream caller. No Rust panic/C++ exception may unwind across this C boundary.
 | TcbSet(tcb) | Install this upstream TCB for the current thread, converting its address into the architecture's TP register value below. Input is **TCB address**, not raw TP. |
 | Startup(&argc, &argv, &envp) | Supply real component startup vectors: argc >= 0, argv has argc entries plus null, envp is null terminated; strings/vectors have image lifetime and are writable where libc requires. A legitimate empty environment is allowed. No ELF process stack parsing. No allocation through uninitialized libc; fatal failure because this API has no error result. |
 | AllocateTcb() | Return a fully constructed TCB, keys, DTV and copied static TLS image for a new thread, or fail fatally. The upstream caller does not accept null. Use the construction helper below. No thread is started here. |
+| aluminos_thread_v1_release_joined(tcb) | Additive native join handoff after libc copies the return value and relinquishes every TCB access. The backend waits for off-stack scheduler retirement and unregisters the task before reclaiming TLS. `didExit` alone never authorizes reclamation. Detached or unreleased handles remain quarantined until component quiescence. |
 | PrepareStack | Preserve entry, argument and TCB in an adapter-owned trampoline record, honor caller-supplied stack or allocate a real guarded stack, and return stack pointer/base/size/guard outputs. No fake stack and no synchronous execution. |
 | Clone | Create an independently schedulable native thread using that prepared state, entering aluminos_libc_thread_enter_v1(entry, argument, tcb). Publish real positive pid_out only on success. Roll back adapter-owned state on failure; leave caller-owned stacks alone. The port now propagates Clone errors instead of discarding them. |
 | ThreadExit | Terminate the calling component thread, never return; do not shut down the kernel. Upstream mlibc performs exit bookkeeping first. Reclamation must wait until no running stack/reference needs the storage. |
@@ -139,10 +140,11 @@ The seed must come from real secure entropy, not an invented boot constant.
 
 Child entry sets TP through TcbSet, waits for the parent's TID publication using
 the upstream futex protocol, calls Tcb::invokeThreadFunc and then upstream
-thread_exit. Upstream join currently has a TCB-free FIXME: parent integration
-must finish the thread/stack/keys/TLS reclamation lifecycle before claiming a
-working reusable thread runtime. Allocation/Clone failure rollback likewise
-needs runtime tests; static compilation cannot establish it.
+thread_exit. Current packaging replaces upstream join's TCB-free FIXME with
+the explicit joined-TCB handoff above. The native owner keeps the registry slot
+visible while reclaiming backing and wakes the joiner after publishing removal.
+Detached threads and failed construction still require component quiescence;
+this handoff does not establish their reclamation or failure rollback.
 
 ## Constructors, shutdown and executable boundary
 

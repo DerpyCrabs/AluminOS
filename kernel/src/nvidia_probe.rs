@@ -2800,6 +2800,41 @@ impl RetainedDisplay {
         }
         Some(self.completion_event.as_ref()?.event())
     }
+    #[cfg(feature="native-mesa")]
+    pub(crate) fn interrupt_event(&mut self)->Option<alloc::sync::Arc<crate::completion_event::Event>> {
+        self.completion_event()?;
+        Some(self.completion_event.as_ref()?.interrupt_event())
+    }
+    /// Drain owned interrupt latches independently of receipt polling. A late
+    /// IRQ must not remain asserted after its request has already retired.
+    #[cfg(feature="native-mesa")]
+    pub(crate) fn service_completion_interrupts(&mut self)->Result<u32,Error> {
+        let result=(|| {
+            let mut windows=0u32;
+            for output in &self.outputs {
+                if output.window>=32 {return Err(aluminos_acpi::host::HostError::Invalid.into());}
+                windows|=1<<output.window;
+            }
+            let irq=&self.copy.irq;
+            let mut flags=0;
+            let mut display=self.copy.device.bar_window(0,0x611000,4096)?;
+            let awakened=display.read32(0x858)?&windows;
+            if awakened!=0 {display.write32(0x858,awakened)?;let _=display.read32(0x858)?;flags|=4;}
+            drop(display);
+            let mut regs=self.copy.device.bar_window(0,0xb81000,4096)?;
+            for (vector,flag) in [(Some(irq.vector),2),(irq.render_vector,1),
+                (Some(irq.display_vector),4)] {
+                let Some(vector)=vector else{continue;};
+                let bank=vector as usize/32;let bit=1u32<<(vector%32);
+                if regs.read32(bank*4)?&bit!=0 {
+                    regs.write32(bank*4,bit)?;let _=regs.read32(bank*4)?;flags|=flag;
+                }
+            }
+            Ok(flags)
+        })();
+        if result.is_err(){self.control.failed=true;}
+        result
+    }
     #[cfg(feature="native-hda")]
     pub(crate) fn install_audio(&mut self,admission:crate::native_hda::Admission,report:crate::native_hda::Report)->Result<(),Error>{
         let audio=self.audio.take().ok_or(aluminos_acpi::host::HostError::Invalid)?;
