@@ -106,6 +106,8 @@ struct aluminos_nvk_memory_ops {
    VkResult (*direct_unregister)(void *,uint32_t);
    VkResult (*completion_event)(void *,uint32_t,struct aluminos_nvk_event_handle *);
    VkResult (*service_irq)(void *,uint32_t *);
+   /* Engine completion only; execute_poll still owns FIFO retirement. */
+   VkResult (*execute_ready)(void *,uint64_t);
 };
 struct nvkmd_mem;
 /* Caller retains memory until successful unregister, completes producers before

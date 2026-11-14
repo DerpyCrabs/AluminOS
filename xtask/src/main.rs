@@ -1553,6 +1553,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-shutdown.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-ux-trace-preemption.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-copy.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-nvidia-engine-ready.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-copy-irq.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-scanout.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-direct.py"]).current_dir(&root))?;
@@ -1562,6 +1563,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "toolchains/mesa/test_sync.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/mesa/test_present_wait.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/mesa/test_irq_worker.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "toolchains/mesa/test_queue_callbacks.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-batch.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/cxx/current/test_gpu_maintenance.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-compositor-stop.py"]).current_dir(&root))?;

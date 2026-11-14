@@ -52,8 +52,9 @@ pub(crate) struct Operations {
     direct_unregister:unsafe extern "C" fn(*mut c_void,u32)->i32,
     completion_event:unsafe extern "C" fn(*mut c_void,u32,*mut crate::completion_event_abi::Handle)->i32,
     service_irq:unsafe extern "C" fn(*mut c_void,*mut u32)->i32,
+    execute_ready:unsafe extern "C" fn(*mut c_void,u64)->i32,
 }
-impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled,pool_open,pool_import,pool_acquire,pool_begin,pool_poll,pool_cancel,pool_close,allocate_cpu_vram,direct_register,direct_begin,direct_poll,direct_unregister,completion_event,service_irq}}}
+impl Operations {pub(crate) fn native()->Self {Self {allocate,free,execute,allocate_va,bind_va,free_va,allocate_vram,sysmem_budget,memory_budget,scanout_info,acquire_scanout,present_scanout,begin_scanout,poll_scanout,execute_begin,execute_poll,output_count,output_info,acquire_output,video_class,video_begin,video_poll,begin_scanout_mode,allocate_tiled,pool_open,pool_import,pool_acquire,pool_begin,pool_poll,pool_cancel,pool_close,allocate_cpu_vram,direct_register,direct_begin,direct_poll,direct_unregister,completion_event,service_irq,execute_ready}}}
 #[track_caller]
 fn status(error:Error)->i32 {
     let at=core::panic::Location::caller();
@@ -244,6 +245,15 @@ unsafe extern "C" fn execute_poll(owner:*mut c_void,serial:u64)->i32 {
     let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
     let _mask=gpu.render_mask();
     match unsafe {gpu.render_poll_commands(serial)} {
+        Ok(true)=>0,Ok(false)=>1,Err(e)=>status(e),
+    }
+}
+// The serialized C owner retains this display until all queue users are joined.
+unsafe extern "C" fn execute_ready(owner:*mut c_void,serial:u64)->i32 {
+    let Ok(serial)=u32::try_from(serial) else{return -13;};
+    let gpu=unsafe {&mut *owner.cast::<RetainedDisplay>()};
+    let _mask=gpu.render_mask();
+    match gpu.render_poll_engine_commands(serial) {
         Ok(true)=>0,Ok(false)=>1,Err(e)=>status(e),
     }
 }

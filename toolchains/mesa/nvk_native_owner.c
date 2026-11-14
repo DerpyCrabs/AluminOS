@@ -149,12 +149,16 @@ SERIAL(completion_event, (void *owner, uint32_t kind, struct aluminos_nvk_event_
 #define FIELDS_service_irq(X) X(uint32_t *, flags)
 SERIAL(service_irq, (void *owner, uint32_t *flags), FIELDS_service_irq)
 #undef FIELDS_service_irq
+#define FIELDS_execute_ready(X) X(uint64_t, serial)
+SERIAL(execute_ready, (void *owner, uint64_t serial), FIELDS_execute_ready)
+#undef FIELDS_execute_ready
 #undef SERIAL
 #undef DECLARE
 #undef COPY
 #undef ARG
 static const struct aluminos_nvk_memory_ops serialized = {
    .completion_event=serial_completion_event,.service_irq=serial_service_irq,
+   .execute_ready=serial_execute_ready,
    .direct_register=serial_direct_register,.direct_begin=serial_direct_begin,
    .direct_poll=serial_direct_poll,.direct_unregister=serial_direct_unregister,
    .pool_open=serial_pool_open,

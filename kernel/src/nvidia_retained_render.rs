@@ -643,6 +643,16 @@ impl RetainedDisplay {
         if result.is_err() {self.report_engine_fault()?;}
         result
     }
+    pub fn render_poll_engine_commands(&mut self,serial:u32)->Result<bool,Error> {
+        if self.control.failed {return Err(HostError::Denied.into());}
+        // Clear before observing completion: a later hardware notification
+        // remains pending and can wake the owner after this bounded poll.
+        self.copy.irq.acknowledge_render(self.copy.device)?;
+        let result=self.render.as_mut().filter(|r|r.live).ok_or(HostError::Invalid)?.channel.poll_engine_serial(serial);
+        #[cfg(feature="test-browser-skia")]
+        if result.is_err() {self.report_engine_fault()?;}
+        result
+    }
     #[cfg(feature="test-browser-skia")]
     pub(super) fn report_engine_fault(&mut self)->Result<(),Error> {
         // The channel is already quarantined. Observe any queued firmware

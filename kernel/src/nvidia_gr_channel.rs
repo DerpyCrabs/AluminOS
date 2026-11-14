@@ -15,7 +15,7 @@ pub(super) struct Channel {
     #[cfg(feature="test-nvidia-compute")] probe_alias:Option<crate::nvidia_gpu_va::Lease>,
     instance:u64,class:gr::Class,class_engine:u32,compute_engine:Option<u32>,copy_engine:Option<u32>,token:Option<u32>,
     #[cfg(feature="test-nvidia-compute")] compute:Option<super::compute_memory::ComputeMemory>,
-    put:u32,serial:u32,issued:u32,produced:u64,retired:u64,pending:[Option<Pending>;8],pending_head:usize,pending_len:usize,external_busy:bool,wake_completion:bool,failed:bool,windows:gr::ComputeWindows,
+    put:u32,serial:u32,engine_serial:u32,issued:u32,produced:u64,retired:u64,pending:[Option<Pending>;8],pending_head:usize,pending_len:usize,external_busy:bool,wake_completion:bool,failed:bool,windows:gr::ComputeWindows,
 }
 struct Vram {lease:crate::nvidia_gpu_va::Lease,physical:u64,handle:u32,bytes:u64,size:vm::LeafSize,kind:u8}
 struct View {lease:crate::nvidia_gpu_va::Lease,kind:u8,bindings:crate::nvidia_gpu_bindings::Bindings}
@@ -69,7 +69,7 @@ impl Channel {
         Ok(Self {device,host,commands,methods,context,instance,class,class_engine:0,compute_engine:None,copy_engine:None,token:None,
             entries:alloc::vec![[0;2];511],memory:alloc::vec::Vec::new(),vram:alloc::vec::Vec::new(),views:alloc::vec::Vec::new(),retained_scanout:alloc::vec::Vec::new(),
             #[cfg(feature="test-nvidia-compute")] probe_alias:None,
-            put:0,serial:0,issued:0,produced:0,retired:0,pending:core::array::from_fn(|_|None),pending_head:0,pending_len:0,external_busy:false,wake_completion:false,failed:false,windows,
+            put:0,serial:0,engine_serial:0,issued:0,produced:0,retired:0,pending:core::array::from_fn(|_|None),pending_head:0,pending_len:0,external_busy:false,wake_completion:false,failed:false,windows,
             #[cfg(feature="test-nvidia-compute")] compute})
     }
     pub(super) fn graphics_storage(&self)->(usize,u64) {
@@ -493,6 +493,30 @@ impl Channel {
         let slot=self.pending_head;
         let Some(mut pending)=self.pending[slot].take() else {return Err(HostError::Invalid.into());};
         self.failed=true;
+        let result=(|| {
+            if !self.observe_engine(slot,&mut pending)? {return Ok(false);}
+            let get=self.userd(0x88,None)?;
+            let passed=gr::fifo_passed(self.produced,self.retired,pending.end,get).map_err(|_|HostError::Invalid)?;
+            pending.completion.poll(u32::from(passed),self.host.now_ns()).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:true,value:get,fences:[pending.serial;3],get,next:pending.next,source})
+        })();
+        match result {
+            Ok(true)=>{
+                self.retired=pending.end;self.serial=pending.serial;
+                self.pending_head=(slot+1)%self.pending.len();self.pending_len-=1;
+                self.failed=false;Ok(true)
+            },
+            other=>{
+                // Both incomplete and failed receipts retain their command slot.
+                // Failure remains quarantined until requester reset.
+                self.pending[slot]=Some(pending);
+                if other.is_ok() {self.failed=false;}
+                other
+            },
+        }
+    }
+    // This observes fences only. Pending storage and FIFO accounting remain owned
+    // by poll(), including the independent FIFO-drain timeout.
+    fn observe_engine(&mut self,slot:usize,pending:&mut Pending)->Result<bool,Error> {
         if !pending.fenced {
             let base=8192+slot*Self::FENCE_STRIDE;
             let fences=[super::read_display_notifier(&self.commands,base)?,super::read_display_notifier(&self.commands,base+4)?,super::read_display_notifier(&self.commands,base+8)?];
@@ -503,19 +527,34 @@ impl Channel {
             if self.copy_engine.is_some() && fences[2]!=pending.serial {value=0;}
             let now=self.host.now_ns();
             if !pending.completion.poll(value,now).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:false,value,fences,get:self.userd(0x88,None).unwrap_or(u32::MAX),next:pending.next,source})? {
-                self.pending[slot]=Some(pending);self.failed=false;return Ok(false);
+                return Ok(false);
             }
             pending.fenced=true;
             pending.completion=ce::ValueCompletion::new(1,now,2_000_000_000,10_000_000);
         }
-        let get=self.userd(0x88,None)?;
-        let passed=gr::fifo_passed(self.produced,self.retired,pending.end,get).map_err(|_|HostError::Invalid)?;
-        if !pending.completion.poll(u32::from(passed),self.host.now_ns()).map_err(|source|Error::GrQueue {class:self.class.id(),serial:pending.serial,draining:true,value:get,fences:[pending.serial;3],get,next:pending.next,source})? {
-            self.pending[slot]=Some(pending);self.failed=false;return Ok(false);
+        Ok(true)
+    }
+    /// Engine readiness never authorizes freeing command storage or VM mutation.
+    pub(super) fn poll_engine_serial(&mut self,serial:u32)->Result<bool,Error> {
+        if self.failed {return Err(HostError::Denied.into());}
+        if serial==0 || serial>self.issued {return Err(HostError::Invalid.into());}
+        if serial<=self.engine_serial.max(self.serial) {return Ok(true);}
+        for offset in 0..self.pending_len {
+            let slot=(self.pending_head+offset)%self.pending.len();
+            let Some(mut pending)=self.pending[slot].take() else {self.failed=true;return Err(HostError::Invalid.into());};
+            self.failed=true;
+            let result=self.observe_engine(slot,&mut pending);
+            let observed=pending.serial;
+            // Keep even failed records quarantined until final reset.
+            self.pending[slot]=Some(pending);
+            match result {
+                Err(error)=>return Err(error),
+                Ok(false)=>{self.failed=false;return Ok(false);},
+                Ok(true)=>{self.engine_serial=self.engine_serial.max(observed);self.failed=false;},
+            }
+            if self.engine_serial>=serial {return Ok(true);}
         }
-        self.retired=pending.end;self.serial=pending.serial;
-        self.pending_head=(slot+1)%self.pending.len();self.pending_len-=1;
-        self.failed=false;Ok(true)
+        self.failed=true;Err(HostError::Invalid.into())
     }
     pub(super) fn pending_serial(&self)->Option<u32> {(self.pending_len!=0).then_some(self.issued)}
     /// Stable completion receipt. A completed serial remains observable; a
