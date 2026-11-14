@@ -51,6 +51,15 @@ impl<D:BlockDevice> Resolve<D>{
         if let Some(j)=journal{ReadInode::start_admitted(device,number,&j.superblock,false)}else{ReadInode::start(device,number)}
     }
     pub(crate) fn into_idle(self)->Result<(D,ReservedRanges),Error>{if let State::Idle(d,r)=self.state{Ok((d,r))}else{Err(Error::State)}}
+    pub(crate) fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
+        match &mut self.state {
+            State::Ready(..)|State::At(..)=>Ok(crate::ProgressState::Ready),
+            State::Inode(reader,_,_)=>reader.prepare_progress(),
+            State::Lookup(reader,_)=>reader.prepare_progress(),
+            State::Link(reader)=>reader.prepare_progress(),
+            State::Idle(..)|State::Failed=>Err(Error::State),
+        }
+    }
     pub(crate) fn poll(&mut self,journal:Option<&JournalLease>,cache:&mut super::lookup_cache::LookupCache)->Result<Option<(D,ReservedRanges,Inode)>,Error>{
         // Each turn consumes at most eight ready steps. Pending I/O ends the
         // turn immediately; scanning a delivered directory chunk is progress.

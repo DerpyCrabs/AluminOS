@@ -75,6 +75,11 @@ impl<D:BlockDevice> ReadInode<D> {
         self.superblock=data;
         self.submit(out[1],Phase::Group)
     }
+    /// Arm the current metadata request without consuming its completion.
+    pub fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
+        if self.phase==Phase::Terminal{return Err(Error::State)}
+        crate::prepare_device_progress(&mut self.device)
+    }
     pub fn poll(&mut self)->Result<Option<Inode>,Error> {
         if matches!(self.phase,Phase::Terminal) {return Err(Error::State);}
         // Consume immediately ready metadata stages in this invocation. There

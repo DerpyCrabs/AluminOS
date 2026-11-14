@@ -244,6 +244,22 @@ impl<D:BlockDevice> ReadSession<D> {
             self.state=State::Idle(batch.device,batch.ranges);
         }
     }
+    /// Classify only states whose next poll has known software or I/O work.
+    /// Mutating operations without a readiness contract remain cooperative.
+    pub fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
+        use crate::ProgressState::{Ready,Cooperative};
+        match &mut self.state {
+            State::Idle(..)|State::DirectoryReady(..)=>Ok(Ready),
+            State::Parallel(batch)=>batch.prepare_progress(),
+            State::Reading(handle,_)|State::DirectoryRead(handle,..)=>crate::ProgressState::from_read_wait(handle.prepare_read_wait()),
+            State::Opening(op,_)|State::Refresh(op,..)=>op.prepare_progress(),
+            State::LinkLookup(op)=>op.prepare_progress(),
+            State::LinkRead(op)=>op.prepare_progress(),
+            State::Stat(op)|State::Resolving(op)=>op.prepare_progress(),
+            State::Failed=>Err(Error::State),
+            _=>Ok(Cooperative),
+        }
+    }
     pub fn prepare_read_wait(&mut self)->Result<bool,Error>{
         match &mut self.state {
             State::Parallel(batch)=>batch.prepare_read_wait(),

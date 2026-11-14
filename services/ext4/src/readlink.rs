@@ -30,6 +30,12 @@ impl<D:BlockDevice> ReadLink<D>{
         self.length=inode.size as usize;
         if self.physical==0{self.inline=Some(target(&inode.root[..self.length])?);}else{self.device.as_mut().ok_or(Error::State)?.try_read(self.physical*8,8).map_err(Error::Io)?;}Ok(())
     }
+    pub(crate) fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
+        if self.done{return Err(Error::State)}
+        if self.inline.is_some(){return Ok(crate::ProgressState::Ready)}
+        if let Some(reader)=&mut self.reader{return reader.prepare_progress()}
+        crate::prepare_device_progress(self.device.as_mut().ok_or(Error::State)?)
+    }
     pub(crate) fn poll(&mut self)->Result<Option<Vec<u8>>,Error>{
         if self.done{return Err(Error::State)}
         if let Some(bytes)=self.inline.take(){self.done=true;return Ok(Some(bytes))}
@@ -46,5 +52,30 @@ impl<D:BlockDevice> ReadLink<D>{
     }
     pub(crate) fn into_parts(mut self)->Result<(D,ReservedRanges),Error>{
         if !self.done{return Err(Error::State)}Ok((self.device.take().ok_or(Error::State)?,self.ranges.take().ok_or(Error::State)?))
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    struct Device;
+    impl BlockDevice for Device {
+        fn geometry(&self)->aluminos_block::Geometry{panic!("inline link accessed device")}
+        fn queue_depth(&self)->usize{1}
+        fn max_transfer_sectors(&self)->u32{8}
+        fn supports_flush(&self)->bool{false}
+        fn try_read(&mut self,_:u64,_:u32)->Result<(),aluminos_block::Error>{panic!("inline read")}
+        fn try_write(&mut self,_:u64,_:&[u8])->Result<(),aluminos_block::Error>{panic!("write")}
+        fn try_flush(&mut self)->Result<(),aluminos_block::Error>{panic!("flush")}
+        fn poll(&mut self)->Result<Option<Completion>,aluminos_block::Error>{panic!("inline poll")}
+        fn prepare_wait(&mut self)->Result<bool,aluminos_block::Error>{panic!("inline arm")}
+    }
+    #[test]
+    fn inline_target_is_ready_and_readiness_does_not_take_it(){
+        let mut link=ReadLink{reader:None,device:Some(Device),ranges:None,physical:0,length:3,done:false,inline:Some(Vec::from(&b"foo"[..]))};
+        assert_eq!(link.prepare_progress(),Ok(crate::ProgressState::Ready));
+        assert_eq!(link.prepare_progress(),Ok(crate::ProgressState::Ready));
+        assert_eq!(link.poll(),Ok(Some(Vec::from(&b"foo"[..]))));
+        assert_eq!(link.prepare_progress(),Err(Error::State));
     }
 }

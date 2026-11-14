@@ -131,6 +131,14 @@ impl<D:BlockDevice> Owner<D> {
         let id=RequestId{owner:self.identity,sequence:self.next};self.next=self.next.checked_add(1).unwrap_or(0);
         self.queued.push_back(Queued{id,charge,request});self.payload+=charge;Ok(id)
     }
+    /// A queued barrier cannot run until its active predecessor finishes.
+    /// Conservatively classify queued read admission through the live session.
+    pub fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
+        if !self.finished.is_empty(){return Ok(crate::ProgressState::Ready)}
+        if self.failed{return Err(Error::State)}
+        if self.active.is_none()&&self.reads.is_empty(){return Ok(crate::ProgressState::Ready)}
+        self.session.prepare_progress()
+    }
     /// Arm pending reads without consuming their completion. True keeps the
     /// owner runnable while software work or a completed result remains.
     pub fn prepare_read_wait(&mut self)->Result<bool,Error>{

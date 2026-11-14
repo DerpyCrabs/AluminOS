@@ -31,6 +31,10 @@ impl<D:BlockDevice> InspectDirectory<D> {
         if !self.successful {return Err(Error::State);}
         self.reader.next_file(self.found.ok_or(Error::State)?)
     }
+    pub fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
+        if self.terminal{return Err(Error::State)}
+        self.reader.prepare_progress()
+    }
     pub fn poll(&mut self)->Result<Option<u32>,Error> {
         match self.poll_step()? {
             LookupStep::Pending|LookupStep::Progress=>Ok(None),

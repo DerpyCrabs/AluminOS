@@ -53,6 +53,11 @@ impl<D:BlockDevice> InspectLayout<D> {
         Ok(Self{device,capacity,superblock:Vec::new(),blocks:0,groups:0,next:0,journal:0,ranges:Vec::new(),terminal:false,recovery:false,original:Vec::new()})
     }
     pub(crate) fn start_recovery(device:D)->Result<Self,Error> {let mut op=Self::start(device)?;op.recovery=true;Ok(op)}
+    /// Each live layout phase owns a submitted superblock or descriptor read.
+    pub fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
+        if self.terminal{return Err(Error::State)}
+        crate::prepare_device_progress(&mut self.device)
+    }
     pub fn poll(&mut self)->Result<Option<ReservedRanges>,Error> {
         if self.terminal {return Err(Error::State);}
         let result=self.advance();

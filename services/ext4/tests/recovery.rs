@@ -4417,3 +4417,82 @@ fn parallel_ready_lane_prevents_parking_while_another_read_is_pending(){
     }
     panic!("parallel reads did not complete")
 }
+
+#[test]
+fn progress_pending_read_is_not_overridden_by_queued_mutation_barrier(){
+    use aluminos_ext4::{ProgressState,ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state,expected)=contiguous_regular_file_size(8192);
+    let (session,file)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
+    let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+    let read=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
+    let close=owner.submit(Request::Close(file)).ok().unwrap();
+    state.borrow_mut().hold_reads=true;
+    let mut blocked=false;
+    for _ in 0..100 {
+        assert!(!owner.poll());
+        if owner.prepare_progress()==Ok(ProgressState::Pending){blocked=true;break}
+    }
+    assert!(blocked,"queued close must not hide the pending predecessor");
+    assert_eq!(owner.outstanding(),2);
+    state.borrow_mut().hold_reads=false;
+    let mut completed=0;
+    for _ in 0..200 {
+        if owner.poll(){
+            assert_eq!(owner.prepare_progress(),Ok(ProgressState::Ready));
+            let (id,result)=owner.take().unwrap();
+            if completed==0 {
+                assert_eq!(id,read);
+                assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[..4096]));
+            }else{
+                assert_eq!(id,close);assert!(matches!(result,Ok(SessionEvent::Closed(actual)) if actual==file));
+            }
+            completed+=1;if completed==2 {assert!(owner.into_session().is_ok());return}
+        }
+    }
+    panic!("pending read and close did not resume")
+}
+
+#[test]
+fn owner_metadata_progress_arms_pending_lookup_and_resumes(){
+    use aluminos_ext4::{ProgressState,ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state,_)=contiguous_regular_file_size(8192);
+    let (session,_file)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
+    let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+    let ticket=owner.submit(Request::PathMetadata{path:"/batch-data".into(),follow:true}).ok().unwrap();
+    state.borrow_mut().hold_reads=true;
+    let mut blocked=false;
+    for _ in 0..100 {
+        assert!(!owner.poll());
+        if owner.prepare_progress()==Ok(ProgressState::Pending){blocked=true;break}
+    }
+    assert!(blocked,"metadata lookup must expose the armed device read");
+    assert!(state.borrow().wait_arms>0);
+    state.borrow_mut().hold_reads=false;
+    for _ in 0..10000 {
+        if owner.poll(){
+            assert_eq!(owner.prepare_progress(),Ok(ProgressState::Ready));
+            let (id,result)=owner.take().unwrap();assert_eq!(id,ticket);
+            assert!(matches!(result,Ok(SessionEvent::Metadata(stat)) if stat.size==8192));
+            return
+        }
+        assert!(matches!(owner.prepare_progress(),Ok(ProgressState::Ready|ProgressState::Pending)));
+    }
+    panic!("metadata lookup did not resume")
+}
+
+#[test]
+fn published_mailbox_reply_does_not_keep_idle_worker_ready(){
+    use aluminos_ext4::{ProgressState,ReadSession,owner::{Owner,Request},mailbox::{Mailbox,Worker},service_progress::{ReadyBurst,Action}};
+    let (disk,_)=setup();let disk=clean_disk(disk);
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();
+    let owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+    let mut worker=Worker::new(owner).ok().unwrap();let mut mailbox=Mailbox::new().unwrap();
+    let ticket=mailbox.submit(Request::Metadata(file)).ok().unwrap();
+    assert!(worker.accept(mailbox.dispatch().unwrap()).is_ok());
+    let reply=worker.poll().expect("cached metadata reply");
+    assert!(mailbox.publish(reply).is_ok());
+    assert_eq!(mailbox.outstanding(),1);assert_eq!(mailbox.ready(ticket),Ok(true));
+    let progress=worker.prepare_progress().unwrap();assert_eq!(progress,ProgressState::Cooperative);
+    assert_eq!(ReadyBurst::default().after_step(progress,false),Action::Yield);
+    assert!(mailbox.take(ticket).unwrap().unwrap().is_ok());
+}

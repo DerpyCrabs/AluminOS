@@ -11,6 +11,30 @@ unsafe extern "C" {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error { Io(BlockError), Corrupt, Unsupported, State, Denied, NotFound, NotDirectory, NotSymlink, NotEmpty, Exists, TooManyLinks, SymlinkLoop, NoSpace, RecoveryRequired }
+/// Nonconsuming scheduling decision for one asynchronous operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressState {
+    /// Software work or a device completion can be processed immediately.
+    Ready,
+    /// A real outstanding request has an armed completion notification.
+    Pending,
+    /// Readiness cannot be classified; revisit through cooperative scheduling.
+    Cooperative,
+}
+impl ProgressState {
+    pub(crate) fn from_read_wait(result:Result<bool,Error>)->Result<Self,Error>{
+        match result {
+            Ok(true)=>Ok(Self::Ready),
+            Ok(false)=>Ok(Self::Pending),
+            Err(Error::Io(BlockError::Unsupported))=>Ok(Self::Cooperative),
+            Err(error)=>Err(error),
+        }
+    }
+}
+pub(crate) fn prepare_device_progress<D:BlockDevice>(device:&mut D)->Result<ProgressState,Error>{
+    ProgressState::from_read_wait(device.prepare_wait().map_err(Error::Io))
+}
+pub mod service_progress;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Superblock { pub blocks: u64, pub block_bytes: u32 }
 
@@ -86,3 +110,42 @@ mod orphan;
 pub use orphan::{InspectOrphans,OrphanChain,ReclaimOrphan};
 
 pub mod mailbox;
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+    struct Device {ready:Result<bool,BlockError>,submitted:usize,armed:usize}
+    impl BlockDevice for Device {
+        fn geometry(&self)->aluminos_block::Geometry{aluminos_block::Geometry{sectors:8192,read_only:true}}
+        fn queue_depth(&self)->usize{1}
+        fn max_transfer_sectors(&self)->u32{8}
+        fn supports_flush(&self)->bool{false}
+        fn try_read(&mut self,_:u64,_:u32)->Result<(),BlockError>{self.submitted+=1;Ok(())}
+        fn try_write(&mut self,_:u64,_:&[u8])->Result<(),BlockError>{panic!("unexpected write")}
+        fn try_flush(&mut self)->Result<(),BlockError>{panic!("unexpected flush")}
+        fn poll(&mut self)->Result<Option<Completion>,BlockError>{panic!("readiness consumed a completion")}
+        fn prepare_wait(&mut self)->Result<bool,BlockError>{self.armed+=1;self.ready}
+    }
+    fn device(ready:Result<bool,BlockError>)->Device{Device{ready,submitted:0,armed:0}}
+    #[test]
+    fn metadata_readiness_arms_without_polling_and_preserves_errors(){
+        for (ready,expected) in [
+            (Ok(true),Ok(ProgressState::Ready)),
+            (Ok(false),Ok(ProgressState::Pending)),
+            (Err(BlockError::Unsupported),Ok(ProgressState::Cooperative)),
+            (Err(BlockError::Device),Err(Error::Io(BlockError::Device))),
+        ] {
+            let mut inode=ReadInode::start(device(ready),2).unwrap();
+            assert_eq!(inode.prepare_progress(),expected);
+            assert_eq!(inode.prepare_progress(),expected);
+            let disk=inode.into_device();assert_eq!((disk.submitted,disk.armed),(1,2));
+            let mut layout=InspectLayout::start(device(ready)).unwrap();
+            assert_eq!(layout.prepare_progress(),expected);
+            let (disk,_)=layout.into_parts();assert_eq!((disk.submitted,disk.armed),(1,1));
+            let mut file=InspectFile::start(device(ready),2).unwrap();
+            assert_eq!(file.prepare_progress(),expected);
+            let mut directory=InspectDirectory::start(device(ready),2,b"entry").unwrap();
+            assert_eq!(directory.prepare_progress(),expected);
+        }
+    }
+}

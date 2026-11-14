@@ -282,7 +282,7 @@ impl<'a> Channel<'a> {
         }
     }
     /// Sole device owner calls this outside all filesystem locks.
-    pub fn step<D: BlockDevice>(&self, thread: &dyn Thread, worker: &mut Worker<D>) {
+    pub fn step<D: BlockDevice>(&self, thread: &dyn Thread, worker: &mut Worker<D>) -> bool {
         assert_eq!(thread.scheduler_id(),self.home);
         // Lock order is retirement then mailbox, never the reverse. Queue
         // pressure leaves Closing reserved; no close operation can be lost.
@@ -325,7 +325,9 @@ impl<'a> Channel<'a> {
                 }
             }
             self.wakes.fetch_add(thread.wake(&self.replies, true), Ordering::Relaxed);
+            return true
         }
+        false
     }
     fn pending_closes(&self) -> bool { self.retirement.lock().slots.iter().any(|s| matches!(s, Some(Lease::Closing(_) | Lease::Submitted(..)))) }
     pub fn idle(&self) -> bool { let _mask = Mask::new(self.host); !self.pending_closes() && self.mailbox.lock().outstanding() == 0 }

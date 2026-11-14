@@ -93,6 +93,16 @@ impl<D:BlockDevice> InspectFile<D> {
         if self.poll()?.is_some() {return Err(Error::State);}
         Ok(None)
     }
+    /// Classify the next step without polling or consuming a completion.
+    pub fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
+        match &mut self.state {
+            State::Layout(reader)=>reader.prepare_progress(),
+            State::Inode(reader,_,_)=>reader.prepare_progress(),
+            State::Reading(reader)=>reader.prepare_progress(),
+            State::Header(device,_,_,_)=>crate::prepare_device_progress(device),
+            State::Finished(..)|State::Terminal=>Err(Error::State),
+        }
+    }
     pub fn poll(&mut self)->Result<Option<FileEvent>,Error> {
         let state=core::mem::replace(&mut self.state,State::Terminal);
         match state {
@@ -164,6 +174,13 @@ struct Reading<D:BlockDevice> {
     limit:u64,reserving:bool,journal_start:Option<u64>,reserved:Vec<(u64,u64)>,nodes:Vec<u64>,journal_map:Vec<(u64,u64,u64)>,
 }
 impl<D:BlockDevice> Reading<D> {
+    fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
+        if u64::from(self.logical)*4096>=self.inode.size || self.pending.is_none(){
+            return Ok(crate::ProgressState::Ready)
+        }
+        crate::prepare_device_progress(&mut self.device)
+    }
+
     fn reserve(&mut self,first:u64,count:u64)->Result<(),Error> {
         if self.reserved.len()>=65536 {return Err(Error::Unsupported);}
         let end=first.checked_add(count).ok_or(Error::Corrupt)?;

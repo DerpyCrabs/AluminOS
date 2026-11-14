@@ -4,7 +4,7 @@
 use crate::{acpi_host::BootstrapHost, ext4_channel::Channel};
 use aluminos_block::BlockDevice;
 use aluminos_acpi::host::Host;
-use aluminos_ext4::{Error, mailbox::Worker, owner::Owner};
+use aluminos_ext4::{Error, ProgressState, mailbox::Worker, owner::Owner, service_progress::{Action, ReadyBurst}};
 use aluminos_scheduler::{Thread, ThreadId};
 use core::cell::{Cell, RefCell};
 
@@ -45,33 +45,50 @@ impl<'h,D:BlockDevice> Service<'h,D> {
         if thread.scheduler_id()!=self.home||self.phase.get()!=Phase::Ready{return Err(Error::State)}
         self.phase.set(Phase::Running);
         let mut blocked_since=None;
+        let mut burst=ReadyBurst::default();
         loop {
             let observed=self.channel.completion_event().map(|event|event.snapshot());
             // step never switches tasks; no RefCell borrow survives a wait.
-            self.channel.step(thread,self.worker.borrow_mut().as_mut().ok_or(Error::State)?);
+            let published=self.channel.step(thread,self.worker.borrow_mut().as_mut().ok_or(Error::State)?);
+            if published {
+                // A woken client must get a turn even if more work is ready.
+                if burst.after_step(ProgressState::Ready,true)==Action::Yield {
+                    blocked_since=None;thread.yield_now();continue
+                }
+            }
             if self.channel.idle(){
-                blocked_since=None;
+                burst.reset();blocked_since=None;
                 if stopping()&&self.channel.retirement_status().0==0{
                     self.channel.seal(thread)?;
                     self.phase.set(Phase::Stopped);return Ok(())
                 }
                 self.channel.wait_for_work(thread,&mut ||stopping()&&self.channel.retirement_status().0==0);
-            }else if let (Some(event),Some(observed))=(self.channel.completion_event(),observed){
+            }else{
+                // Without a completion event there is no arming contract.
+                // Preserve cooperative polling rather than poisoning a native
+                // transport whose notification route was never configured.
+                let (Some(event),Some(observed))=(self.channel.completion_event(),observed) else {
+                    burst.reset();blocked_since=None;thread.yield_now();continue
+                };
                 let ready={
                     let _mask=crate::ext4_channel::Mask::new(self.host);
-                    self.worker.borrow_mut().as_mut().ok_or(Error::State)?.prepare_read_wait()
+                    self.worker.borrow_mut().as_mut().ok_or(Error::State)?.prepare_progress()
                 };
                 // A native arming error poisons the transport. Let the next
                 // owner poll publish its normal errors to admitted callers;
                 // returning here would strand clients on the reply token.
-                let ready=match ready{Ok(ready)=>ready,Err(_)=>{blocked_since=None;thread.yield_now();continue}};
-                if ready {blocked_since=None;thread.yield_now();continue}
+                let progress=match ready{Ok(progress)=>progress,Err(_)=>{burst.reset();blocked_since=None;thread.yield_now();continue}};
+                match burst.after_step(progress,false) {
+                    Action::Continue=>{blocked_since=None;continue},
+                    Action::Yield=>{blocked_since=None;thread.yield_now();continue},
+                    Action::Wait=>{},
+                }
                 // The producer arms/rechecks before parking. Software requests
                 // share this event, and queued work is inspected without moving it.
                 let deadline=*blocked_since.get_or_insert_with(||self.host.now_ns().saturating_add(5_000_000_000));
                 if self.host.now_ns()>=deadline{crate::component_runtime::fatal("ext4 device completion timeout")}
                 if !self.channel.queued_work()&&!stopping(){self.io_waits.set(self.io_waits.get().saturating_add(1));event.wait(observed,deadline)}else{thread.yield_now();}
-            }else{thread.yield_now();}
+            }
         }
     }
     /// A permanent service allocation may return its device after shutdown;
