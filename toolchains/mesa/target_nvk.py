@@ -8,6 +8,7 @@ import shlex
 import struct
 import subprocess
 
+from generated import generate_files
 from target_bindings import target_command, meson_strings
 from target_nak_c import write_changed, ninja_path
 from target_nvk_rust import generate_header, generate_bindings
@@ -238,31 +239,35 @@ def run(work, sdk, env):
         original = headers / ('nvidia/classes/' + cls + '.h')
         prev = ['--prev-in-h', str(previous[cls[-2:]])] if cls[-2:] in previous else []
         generated = out / ('nv_push_' + cls)
-        subprocess.run(['python3', str(headers / 'class_parser.py'), '--in-h', str(original), *prev,
-                        '--out-h', str(generated) + '.h', '--out-c', str(generated) + '.c'], env=env, check=True)
+        generate_files(['python3', str(headers / 'class_parser.py'), '--in-h', str(original), *prev,
+                        '--out-h', str(generated) + '.h', '--out-c', str(generated) + '.c'],
+                       [Path(str(generated) + '.h'), Path(str(generated) + '.c')], env=env)
         push_sources.append(Path(str(generated) + '.c'))
         previous[cls[-2:]] = original
-    subprocess.run(['python3', str(headers / 'nv_push_class_dump_h.py'), '--classes', ' '.join(classes),
-                    '--out-h', str(out / 'nv_push_class_dump.h')], env=env, check=True)
+    generate_files(['python3', str(headers / 'nv_push_class_dump_h.py'), '--classes', ' '.join(classes),
+                    '--out-h', str(out / 'nv_push_class_dump.h')], [out / 'nv_push_class_dump.h'], env=env)
     xml = source / 'src/vulkan/registry/vk.xml'
     from native_loader import generate as generate_loader
     write_changed(out / 'nvk_native_loader.c', generate_loader(xml).encode())
-    subprocess.run(['python3', str(source / 'src/vulkan/util/vk_entrypoints_gen.py'), '--xml', str(xml),
+    generate_files(['python3', str(source / 'src/vulkan/util/vk_entrypoints_gen.py'), '--xml', str(xml),
                     '--proto', '--weak', '--out-h', str(out / 'nvk_entrypoints.h'),
-                    '--out-c', str(out / 'nvk_entrypoints.c'), '--prefix', 'nvk', '--beta', 'false'], env=env, check=True)
-    subprocess.run(['python3', str(upstream / 'nvk_drirc_gen.py'), '--import-path', str(source / 'src/util'),
+                    '--out-c', str(out / 'nvk_entrypoints.c'), '--prefix', 'nvk', '--beta', 'false'],
+                   [out / 'nvk_entrypoints.h', out / 'nvk_entrypoints.c'], env=env)
+    generate_files(['python3', str(upstream / 'nvk_drirc_gen.py'), '--import-path', str(source / 'src/util'),
                     '--drirc-src', str(out / 'nvk_drirc.c'), '--drirc-hdr', str(out / 'nvk_drirc.h'),
-                    '--validate', str(upstream / '00-nvk-defaults.conf')], env=env, check=True)
+                    '--validate', str(upstream / '00-nvk-defaults.conf')],
+                   [out / 'nvk_drirc.c', out / 'nvk_drirc.h'], env=env)
     host = work / 'host-build/src/compiler'
     cl = [upstream / n for n in file_list((upstream / 'meson.build').read_text(), 'nvkcl_files')]
     includes = [out, upstream, headers, headers / 'nvidia/classes', source / 'src']
-    subprocess.run([str(host / 'clc/mesa_clc'), '-o', str(out / 'nvkcl.spv'), *map(str, cl), '--',
+    generate_files([str(host / 'clc/mesa_clc'), '-o', str(out / 'nvkcl.spv'), *map(str, cl), '--',
                     *['-I' + str(p) for p in includes], '-I' + str(source / 'src/compiler/libcl'), '-cl-std=cl2.0', '-D__OPENCL_VERSION__=200',
                     '-DHAVE___BUILTIN_FFS', '-DHAVE___BUILTIN_CLZ', '-DNDEBUG',
-                    '-fmacro-prefix-map=' + str(source) + '/='], env=env, check=True)
+                    '-fmacro-prefix-map=' + str(source) + '/='], [out / 'nvkcl.spv'], env=env)
     subprocess.run(['spirv-val', str(out / 'nvkcl.spv')], check=True)
-    subprocess.run([str(host / 'spirv/vtn_bindgen2'), str(out / 'nvkcl.spv'),
-                    str(out / 'nvkcl.cpp'), str(out / 'nvkcl.h')], env=env, check=True)
+    generate_files([str(host / 'spirv/vtn_bindgen2'), str(out / 'nvkcl.spv'),
+                    str(out / 'nvkcl.cpp'), str(out / 'nvkcl.h')],
+                   [out / 'nvkcl.cpp', out / 'nvkcl.h'], env=env)
     entries = json.loads((work / 'target-build/compile_commands.json').read_text())
     entry = next(e for e in entries if e['file'].endswith('/vk_device.c'))
     cpp_entry = next(e for e in entries if e['file'].endswith('/u_qsort.cpp'))
