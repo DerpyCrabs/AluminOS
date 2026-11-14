@@ -386,11 +386,19 @@ impl<D:BlockDevice> InspectJournal<D> {
 /// Maximum owned read result; independent of the device DMA transfer limit.
 pub const MAX_READ_BYTES: usize = 1024 * 1024;
 
+// Reserve the complete block span a single completion may retain, capped by
+// the existing per-read DMA/result limit. Larger cached backing must be copied.
+// Use the caller's original request even when EOF shortens the result.
+pub(crate) fn read_capacity(offset:u64,length:usize)->usize {
+    if length==0 {return 0}
+    ((offset%4096) as usize+length).div_ceil(4096).saturating_mul(4096).min(MAX_READ_BYTES)
+}
+
 /// Exclusive open inode with bounded async positional reads. No inode lookup,
 /// journal admission, or whole-file copy is repeated for successive reads.
 /// The device remains owned until close/drop; write sharing is not enabled.
 pub struct ReadHandle<D:BlockDevice> {reader:Reading<D>,request:Option<ReadRequest>,failed:bool}
-struct ReadRequest {offset:u64,length:usize,bytes:Vec<u8>}
+struct ReadRequest {offset:u64,length:usize,capacity:usize,bytes:Vec<u8>}
 impl<D:BlockDevice> ReadHandle<D> {
     pub fn inode_number(&self)->u32 {self.reader.inode.number}
     pub fn len(&self)->u64 {self.reader.inode.size}
@@ -401,13 +409,14 @@ impl<D:BlockDevice> ReadHandle<D> {
     pub fn read_at(&mut self,offset:u64,length:usize)->Result<(),Error> {
         if self.failed || self.request.is_some(){return Err(Error::State);}
         if length>MAX_READ_BYTES {return Err(Error::Unsupported);}
+        let capacity=read_capacity(offset,length);
         let length=length.min(self.len().saturating_sub(offset).min(MAX_READ_BYTES as u64) as usize);
         let bytes=Vec::new();
         if length!=0 {
             self.reader.logical=u32::try_from(offset/4096).map_err(|_|Error::Unsupported)?;
             self.reader.depth=self.reader.root_depth;self.reader.parent=0;self.reader.limit=1u64<<32;
         }
-        self.request=Some(ReadRequest{offset,length,bytes});Ok(())
+        self.request=Some(ReadRequest{offset,length,capacity,bytes});Ok(())
     }
     pub fn poll_read(&mut self)->Result<Option<ReadBuffer>,Error> {
         if self.failed{return Err(Error::State);}
@@ -433,8 +442,8 @@ impl<D:BlockDevice> ReadHandle<D> {
                 // A single immutable completion often covers the entire request.
                 // Transfer its owned/shared view instead of allocating and copying a
                 // second response. Retained capacity must fit the request
-                // payload charge; short slices keep the bounded copy path.
-                if request.bytes.is_empty() && count==request.length && bytes.capacity()<=request.length {
+                // backing-capacity charge; larger cached slices keep the copy path.
+                if request.bytes.is_empty() && count==request.length && bytes.capacity()<=request.capacity {
                     let bytes=bytes.view(start..start+count).map_err(Error::Io)?;
                     self.request.take();
                     return Ok(Some(bytes));
@@ -481,3 +490,15 @@ mod readlink;
 
 #[path="resolve.rs"]
 pub(crate) mod resolve;
+
+#[cfg(test)]
+mod read_capacity_tests {
+    #[test]
+    fn backing_reservations_are_block_spans_with_existing_per_read_limit(){
+        use super::{read_capacity,MAX_READ_BYTES};
+        for (offset,length,expected) in [(0,0,0),(0,1,4096),(4095,2,8192),
+            (0,413116,413696),(u64::MAX,1,4096),(1,MAX_READ_BYTES,MAX_READ_BYTES)] {
+            assert_eq!(read_capacity(offset,length),expected);
+        }
+    }
+}

@@ -60,7 +60,7 @@ impl Request {
         let pair = |a: &String, b: &String| string(a,255)?.checked_add(string(b,255)?).ok_or(Error::Io(aluminos_block::Error::Resources));
         let amount = match self {
             Self::OpenRelativeChecked{path,..}|Self::OpenChecked{path,..}|Self::Open{path,..}|Self::OpenRelative{path,..}|Self::PathMetadataChecked{path,..}|Self::RelativeMetadataChecked{path,..}|Self::PathMetadata{path,..}|Self::RelativeMetadata{path,..} => string(path,4096)?,
-            Self::Read{length,..} => { if *length>crate::MAX_READ_BYTES{return Err(Error::Unsupported)} *length },
+            Self::Read{offset,length,..} => { if *length>crate::MAX_READ_BYTES{return Err(Error::Unsupported)} crate::file::read_capacity(*offset,*length) },
             Self::DirectoryPath(..) => 4096+2048*4,
             Self::ReadDirectory{..} => 32*(core::mem::size_of::<crate::DirectoryEntry>()+255),
             Self::ReadLinkChecked{name,..}|Self::ReadLink{name,..} => string(name,255)?.checked_add(4095).ok_or(Error::Io(aluminos_block::Error::Resources))?,

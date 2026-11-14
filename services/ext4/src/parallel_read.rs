@@ -47,11 +47,7 @@ impl<D:BlockDevice> Batch<D>{
         let count=self.lanes.len();
         for step in 0..count {
             let index=(self.cursor+step)%count;
-            if let Some(bytes)=self.lanes[index].handle.poll_read()?{
-                let lane=self.lanes.remove(index);let (_,_,file)=park(lane.handle)?;
-                self.cursor=if self.lanes.is_empty(){0}else{index%self.lanes.len()};
-                return Ok(Some((lane.token,lane.index,file,bytes)))
-            }
+            if let Some(done)=self.finish_lane(index)? {return Ok(Some(done))}
         }
         // Overlapping physical reads wait locally: sector identity alone is
         // sufficient to route completions only while ranges are disjoint.
@@ -72,11 +68,23 @@ impl<D:BlockDevice> Batch<D>{
         if in_flight!=0{
             if let Some(done)=self.device.poll().map_err(Error::Io)?{
                 let Completion::Read{sector,ref data}=done else{return Err(Error::Corrupt)};
-                let lane=self.lanes.iter_mut().find(|l|l.submitted&&l.handle.reader.device.request.is_some_and(|(s,_)|s==sector)).ok_or(Error::Corrupt)?;
+                let index=self.lanes.iter().position(|l|l.submitted&&l.handle.reader.device.request.is_some_and(|(s,_)|s==sector)).ok_or(Error::Corrupt)?;
+                let lane=&mut self.lanes[index];
                 if data.len()!=lane.handle.reader.device.request.unwrap().1 as usize*512{return Err(Error::Corrupt)}
                 lane.submitted=false;lane.handle.reader.device.completion=Some(done);
+                // Consume the completion already in hand. This does not poll
+                // the real device again or spin on pending I/O; a finished
+                // response can reach its caller in this same owner turn.
+                return self.finish_lane(index);
             }
         }
         Ok(None)
     }
+    fn finish_lane(&mut self,index:usize)->Result<Option<(u64,usize,Parked,ReadBuffer)>,Error>{
+        let Some(bytes)=self.lanes[index].handle.poll_read()? else{return Ok(None)};
+        let lane=self.lanes.remove(index);let (_,_,file)=park(lane.handle)?;
+        self.cursor=if self.lanes.is_empty(){0}else{index%self.lanes.len()};
+        Ok(Some((lane.token,lane.index,file,bytes)))
+    }
+
 }

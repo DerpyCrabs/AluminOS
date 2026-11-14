@@ -4,7 +4,7 @@ use std::{cell::RefCell,rc::Rc,fs::File,io::{Read,Seek,SeekFrom}};
 // Disk delays every submitted read once. A bounded inode poll may consume a
 // ready stage and poll its successor, but returns on that first pending result.
 #[derive(Default)]
-struct Trace { requests:Vec<(u64,u32)>, polls:usize,last_buffer:usize,fail:bool,immediate:bool }
+struct Trace { requests:Vec<(u64,u32)>, polls:usize,last_buffer:usize,fail:bool,immediate:bool,excess_capacity:bool }
 struct Disk {file:File,trace:Rc<RefCell<Trace>>,pending:Option<(u64,u32)>,delay:bool,corrupt_request:usize}
 impl BlockDevice for Disk {
     fn geometry(&self)->Geometry {Geometry {sectors:self.file.metadata().unwrap().len()/512,read_only:true}}
@@ -22,7 +22,8 @@ impl BlockDevice for Disk {
         if self.trace.borrow().fail {return Err(IoError::Device);}
         if self.delay {self.delay=false;return Ok(None);}
         let (sector,count)=self.pending.take().unwrap();
-        let mut data=vec![0;count as usize*512];
+        let length=count as usize*512;
+        let mut data=Vec::with_capacity(length+if self.trace.borrow().excess_capacity{4096}else{0});data.resize(length,0);
         self.file.seek(SeekFrom::Start(sector*512)).unwrap();self.file.read_exact(&mut data).unwrap();
         if self.trace.borrow().requests.len()==self.corrupt_request {data.fill(0);}
         if self.corrupt_request==usize::MAX-1 && self.trace.borrow().requests.len()==7 {
@@ -658,15 +659,15 @@ fn cached_directory_miss_consumes_ready_end_without_extra_owner_turn() {
 #[test]
 fn single_completion_transfers_owned_read_buffer() {
     let (mut handle,trace)=open_handle();
-    for (offset,length) in [(0,4096),(17,100),(0,1),(8192,4096)] {
-        let bytes=handle_read(&mut handle,&trace,offset,length);
-        if length==4096 {
-            assert_eq!(bytes.as_ptr() as usize,trace.borrow().last_buffer,
-                "whole completion must retain its owned allocation");
-        }
-        assert!(bytes.capacity()<=length,"response must fit admitted payload charge");
-        assert_eq!(bytes.len(),length);
-        assert!(bytes.iter().all(|b|*b==if offset>=8192{b'C'}else{b'A'}));
+    for (offset,length) in [(0,4096),(17,100),(0,1),(8192,4096),(0,4095),(65537,8192)] {
+        handle.read_at(offset,length).unwrap();
+        let bytes=(0..1000).find_map(|_|handle.poll_read().unwrap()).expect("read");
+        assert_eq!(bytes.as_ptr() as usize,trace.borrow().last_buffer+offset as usize%4096,
+            "partial completion must retain its owned allocation");
+        assert!(bytes.capacity()<=(offset as usize%4096+length).div_ceil(4096)*4096,
+            "response must fit admitted backing charge");
+        assert_eq!(bytes.len(),length.min((handle.len()-offset) as usize));
+        assert!(bytes.iter().all(|b|*b==if offset>=65536{b'Q'}else if offset>=8192{b'C'}else{b'A'}));
     }
 }
 
@@ -685,9 +686,19 @@ fn cached_file_reads_share_payload_but_short_replies_remain_bounded() {
     assert_eq!(trace.borrow().requests.len(),requests);
     handle.read_at(17,100).unwrap();
     let short=(0..10000).find_map(|_|handle.poll_read().unwrap()).expect("short hit");
-    assert_eq!(short.as_ref(),&[b'A';100]);assert!(short.capacity()<=100);
+    assert_eq!(short.as_ref(),&[b'A';100]);assert_eq!(short.capacity(),4096);
+    assert_eq!(short.as_ptr(),first.as_ptr().wrapping_add(17));
     let mut private=second.into_vec().unwrap();private.fill(0);
     assert_eq!(first.as_ref(),&[b'A';4096]);
     drop(handle);drop(op);
     assert_eq!(first.as_ref(),&[b'A';4096]);
+}
+
+#[test]
+fn small_read_does_not_retain_oversized_completion_backing(){
+    let (mut handle,trace)=open_handle();trace.borrow_mut().excess_capacity=true;
+    handle.read_at(0,1).unwrap();
+    let bytes=(0..1000).find_map(|_|handle.poll_read().unwrap()).expect("read");
+    assert_eq!(bytes.as_ref(),b"A");assert!(bytes.capacity()<=4096);
+    assert_ne!(bytes.as_ptr() as usize,trace.borrow().last_buffer);
 }

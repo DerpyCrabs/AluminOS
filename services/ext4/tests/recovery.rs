@@ -2,7 +2,7 @@ use aluminos_block::{BlockDevice,Completion,Error as Io,Geometry};
 use aluminos_ext4::{InspectJournal,JournalImage,Error};
 use std::{cell::RefCell,rc::Rc,collections::BTreeMap,fs::File,io::{Read,Seek,SeekFrom}};
 #[derive(Default,Clone)]
-struct State {peak_reads:usize,large_transfers:bool,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
+struct State {read_completions:usize,peak_reads:usize,large_transfers:bool,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
 enum Request {Read(u64,u32),Write(u64,Vec<u8>),Flush}
 // Ready inode stages may consume a completion and poll the next read. The
 // delayed device still forces return before a second pending poll; mutation
@@ -41,7 +41,7 @@ impl BlockDevice for Disk {
             Request::Read(sector,count)=>{
                 if self.state.borrow().fail_read {return Err(Io::Device);}
                 let mut bytes=vec![0;count as usize*512];self.file.seek(SeekFrom::Start(sector*512)).unwrap();self.file.read_exact(&mut bytes).unwrap();
-                let mut state=self.state.borrow_mut();
+                let mut state=self.state.borrow_mut();state.read_completions+=1;
                 // A reboot sees stable writes; a live reader sees volatile writes
                 // too. Overlay intersections, including the 1024-byte superblock.
                 for (&start,data) in state.stable.iter().chain(state.volatile.iter()) {
@@ -2779,13 +2779,38 @@ fn owner_payload_budget_counts_capacities_and_unconsumed_reads(){
     while owner.take().is_some(){}for _ in 0..1000{if owner.poll(){break}}assert!(owner.take().unwrap().1.is_ok());let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
 #[test]
+fn partial_read_backing_reservations_survive_completion_and_release_on_take(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,_)=setup();let disk=clean_disk(disk);
+    let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();
+    let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+    // Partial data, EOF, then a stale-handle error all use the same reservation
+    // lifecycle. Accepted operations cannot be cancelled by dropping a ticket.
+    for (offset,length,expected) in [(0,4095,Some(4095)),(u64::MAX,1,Some(0))] {
+        owner.submit(Request::Read{file,offset,length}).ok().unwrap();
+        assert_eq!(owner.reserved_payload(),4096);
+        for _ in 0..10000{if owner.poll(){break}}
+        assert_eq!(owner.reserved_payload(),4096);
+        let (_,result)=owner.take().expect("read completion");
+        let Ok(SessionEvent::Read(bytes))=result else{panic!("read result")};
+        assert_eq!(Some(bytes.len()),expected);assert!(bytes.capacity()<=4096);
+        assert_eq!(owner.reserved_payload(),0);
+    }
+    owner.submit(Request::Close(file)).ok().unwrap();
+    for _ in 0..10000{if owner.poll(){break}}assert!(owner.take().unwrap().1.is_ok());
+    owner.submit(Request::Read{file,offset:0,length:4095}).ok().unwrap();
+    assert_eq!(owner.reserved_payload(),4096);
+    for _ in 0..10000{if owner.poll(){break}}
+    assert!(owner.take().unwrap().1.is_err());assert_eq!(owner.reserved_payload(),0);
+}
+#[test]
 fn owner_uncertain_write_failure_poisoning_drains_every_accepted_request_once(){
     use aluminos_ext4::{ReadSession,owner::{Owner,Request}};
     for flush in [false,true]{
         let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
         if flush{state.borrow_mut().fail_flush=true}else{state.borrow_mut().fail_write=true}
         let first=owner.submit(Request::Write{file,offset:Some(0),bytes:b"bad".to_vec(),seconds:123456789,nanos:0}).ok().unwrap();let second=owner.submit(Request::Read{file,offset:0,length:3}).ok().unwrap();
-        let mut completed=0;for _ in 0..10000{if owner.poll(){completed+=1}if completed==2{break}}assert_eq!(completed,2);let (id,result)=owner.take().unwrap();assert_eq!(id,first);assert!(matches!(result,Err(Error::Io(_))));let (id,result)=owner.take().unwrap();assert_eq!(id,second);assert!(matches!(result,Err(Error::State)));assert!(owner.take().is_none());assert!(owner.failed());assert!(matches!(owner.submit(Request::Close(file)),Err((Error::State,_))));assert!(owner.into_session().is_err());
+        let mut completed=0;for _ in 0..10000{if owner.poll(){completed+=1}if completed==2{break}}assert_eq!(completed,2);let (id,result)=owner.take().unwrap();assert_eq!(id,first);assert!(matches!(result,Err(Error::Io(_))));let (id,result)=owner.take().unwrap();assert_eq!(id,second);assert!(matches!(result,Err(Error::State)));assert!(owner.take().is_none());assert_eq!(owner.reserved_payload(),0);assert!(owner.failed());assert!(matches!(owner.submit(Request::Close(file)),Err((Error::State,_))));assert!(owner.into_session().is_err());
     }
 }
 #[test]
@@ -2806,7 +2831,7 @@ fn mailbox_keeps_capacity_until_client_consumes_and_rejects_foreign_tickets(){
     for _ in 0..MAX_REQUESTS{tickets.push(mailbox.submit(Request::Read{file,offset:0,length:4}).ok().unwrap());}
     assert_eq!(mailbox.ready(tickets[0]),Ok(false));assert!(mailbox.take(tickets[0]).unwrap().is_none());assert!(matches!(foreign.take(tickets[0]),Err(Error::State)));
     while let Some(request)=mailbox.dispatch(){assert!(worker.accept(request).is_ok());}
-    assert_eq!(mailbox.outstanding(),MAX_REQUESTS);assert_eq!(mailbox.reserved_payload(),MAX_REQUESTS*4);assert!(mailbox.submit(Request::Metadata(file)).is_err());
+    assert_eq!(mailbox.outstanding(),MAX_REQUESTS);assert_eq!(mailbox.reserved_payload(),MAX_REQUESTS*4096);assert!(mailbox.submit(Request::Metadata(file)).is_err());
     // Independent reads may retire out of order, but every live ticket must
     // be delivered exactly once and keep its charge until the client takes it.
     let mut seen=vec![false;MAX_REQUESTS];let mut count=0;
@@ -4233,4 +4258,27 @@ fn read_lane_limit_alias_overlap_and_close_preserve_admission_order(){
     }if finished.len()==9{break}}
     assert_eq!(finished.len(),9);assert_eq!(owner.read_stats().peak_active,4);assert_eq!(state.borrow().peak_reads,1);
     let mut session=owner.into_session().ok().unwrap();for &file in &files[1..]{session.close(file).unwrap();}assert!(session.release().is_ok());
+}
+
+#[test]
+fn parallel_final_completion_is_returned_in_the_device_completion_turn(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state,expected)=contiguous_regular_file_size(8192);
+    let (session,file)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
+    let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+    owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
+    let before=state.borrow().read_completions;
+    for _ in 0..20 {
+        let polls=state.borrow().polls;
+        let ready=owner.poll();
+        assert!(state.borrow().polls<=polls+1,"one transport poll per owner turn");
+        if state.borrow().read_completions!=before {
+            assert!(ready,"ready bytes must not wait for another scheduler turn");
+            let SessionEvent::Read(bytes)=owner.take().unwrap().1.unwrap()else{panic!("read response")};
+            assert_eq!(bytes,&expected[..4096]);
+            let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();
+            assert!(session.release().is_ok());return
+        }
+    }
+    panic!("device never completed")
 }
