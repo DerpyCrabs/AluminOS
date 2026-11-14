@@ -256,6 +256,15 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
         if self.active.is_some()||!self.reads.is_empty(){return Err(Error::Busy)}
         self.active=Some(Request::Flush);Ok(())
     }
+    fn prepare_wait(&mut self)->Result<bool,Error>{
+        if let Some(e)=self.failure{return Err(e)}
+        // Writes and barriers still use cooperative polling. An unsubmitted
+        // read needs another software turn even if transport admission is busy.
+        if self.active.is_some() || self.flight.is_some() || !self.dirty.is_empty()
+            || self.writes_in_flight!=0 || self.reads.is_empty()
+            || self.reads.iter().any(|r|r.ready.is_some() || !r.submitted) {return Ok(true)}
+        self.device.prepare_wait()
+    }
     fn poll(&mut self)->Result<Option<Completion>,Error>{
         if let Some(e)=self.failure{return Err(e)}
         if !self.reads.is_empty(){

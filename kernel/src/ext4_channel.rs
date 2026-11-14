@@ -232,6 +232,7 @@ pub struct Channel<'a> {
     retirement: spin::Mutex<Retirement>,
     locks: spin::Mutex<aluminos_filesystem::locks::Table<128>>,
     requests: WaitToken,
+    completion:Option<alloc::sync::Arc<crate::completion_event::Event>>,
     replies: WaitToken,
     waits: AtomicUsize,
     wakes: AtomicUsize,
@@ -241,6 +242,7 @@ impl<'a> Channel<'a> {
         Ok(Self { host, home, clients:None, sealed: AtomicBool::new(false), mailbox: spin::Mutex::new(Mailbox::new()?),
             retirement: spin::Mutex::new(Retirement { slots: [None; 64], error: None }),
             locks: spin::Mutex::new(Default::default()),
+            completion:None,
             requests: WaitToken::new().map_err(|_| Error::State)?, replies: WaitToken::new().map_err(|_| Error::State)?,
             waits: AtomicUsize::new(0), wakes: AtomicUsize::new(0) })
     }
@@ -269,7 +271,7 @@ impl<'a> Channel<'a> {
             };
             match admitted { Ok(ticket) => ticket, Err((error, request)) => { drop(request); return Err(error) } }
         };
-        thread.wake(&self.requests, false);
+        self.notify_owner(thread);
         loop {
             let result = { let _mask = Mask::new(self.host); self.mailbox.lock().take(ticket)? };
             if let Some(result) = result { return result }
@@ -378,7 +380,16 @@ impl<'a> Channel<'a> {
         assert_eq!(thread.scheduler_id(),self.home);
         thread.wait(&self.requests, None, &mut || !stopping() && !self.pending_closes() && self.mailbox.lock().outstanding() == 0);
     }
-    pub fn notify_owner(&self, thread: &dyn Thread) { assert!(self.admits(thread)); thread.wake(&self.requests, false); }
+    pub(crate) fn set_completion_event(&mut self,event:alloc::sync::Arc<crate::completion_event::Event>){self.completion=Some(event);}
+    pub(crate) fn completion_event(&self)->Option<&alloc::sync::Arc<crate::completion_event::Event>>{self.completion.as_ref()}
+    pub(crate) fn queued_work(&self)->bool{
+        let _mask=Mask::new(self.host);
+        self.retirement.lock().slots.iter().any(|s|matches!(s,Some(Lease::Closing(_)))) || self.mailbox.lock().queued()
+    }
+    pub fn notify_owner(&self, thread: &dyn Thread) {
+        assert!(self.admits(thread));thread.wake(&self.requests,false);
+        if let Some(event)=&self.completion{event.notify();}
+    }
     pub fn wait_counts(&self) -> (usize, usize) { (self.waits.load(Ordering::Relaxed), self.wakes.load(Ordering::Relaxed)) }
 
     pub fn open(&self, thread: &dyn Thread, path: &str, directory: bool) -> Result<FileId, Error> { self.open_options(thread, path, directory, true) }

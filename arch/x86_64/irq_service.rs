@@ -61,8 +61,9 @@ pub(crate) fn prepare_service_irq(
     _: &'static Frames,
 ) -> Result<super::ServiceRoute, Error> {
     let home = target.home();
-    HOME.compare_exchange(usize::MAX, home, Ordering::AcqRel, Ordering::Acquire)
-        .map_err(|_| Error::ChangedState)?;
+    match HOME.compare_exchange(usize::MAX,home,Ordering::AcqRel,Ordering::Acquire){
+        Ok(_)=>(),Err(existing) if existing==home=>(),Err(_)=>return Err(Error::ChangedState),
+    }
     route(host, source, target)
 }
 pub(crate) fn add_service_irq(

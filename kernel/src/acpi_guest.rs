@@ -6,7 +6,7 @@ use crate::{acpi_host::{BootstrapHost,Config,Span}, acpi_resources::{fixed_resou
     arch::{memory::Active,runtime::Runtime}, boot_memory::Image,heap::BootstrapHeap};
 #[derive(Debug)]
 pub enum Error { Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error), Device(crate::device_smoke::Error), Input(aluminos_virtio::Error), #[cfg(feature="test-nvidia")] Nvidia(crate::nvidia_probe::Error, crate::pci_device::ClaimStage) }
-pub struct Evidence {#[cfg(feature="test-nvidia-retained")] pub nvidia_display:Option<crate::nvidia_probe::RetainedDisplay>,#[cfg(feature="test-nvidia")] pub nvidia:Option<crate::nvidia_probe::Evidence>,#[cfg(feature="test-block")] pub block:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-audio")] pub audio:Option<aluminos_virtio::sound::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-gpu")] pub gpu:Option<aluminos_virtio::gpu::RetainedDisplay<crate::virtio_device::Backend>>,#[cfg(feature="test-network")] pub network:Option<crate::net_device::NativeNet>,pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary,pub input_functions:usize,pub dma_nodes:u32,pub dma_definitions:u32,pub dma_coherent:usize,pub devices:usize, #[cfg(feature="test-input")] pub inputs:Option<[crate::input_device::NativeInput;2]>}
+pub struct Evidence {#[cfg(feature="native-ext4")] pub block_source:Option<crate::arch::irq_boot::ServiceSource>,#[cfg(feature="test-nvidia-retained")] pub nvidia_display:Option<crate::nvidia_probe::RetainedDisplay>,#[cfg(feature="test-nvidia")] pub nvidia:Option<crate::nvidia_probe::Evidence>,#[cfg(feature="test-block")] pub block:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-audio")] pub audio:Option<aluminos_virtio::sound::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-gpu")] pub gpu:Option<aluminos_virtio::gpu::RetainedDisplay<crate::virtio_device::Backend>>,#[cfg(feature="test-network")] pub network:Option<crate::net_device::NativeNet>,pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary,pub input_functions:usize,pub dma_nodes:u32,pub dma_definitions:u32,pub dma_coherent:usize,pub devices:usize, #[cfg(feature="test-input")] pub inputs:Option<[crate::input_device::NativeInput;2]>}
 fn span(start:u64,bytes:u64)->Result<Span,Error> {Span::new(start,bytes).map_err(Error::Native)}
 /// # Safety
 /// Permanent unique owners, authentic complete boot entries and firmware/image
@@ -83,7 +83,7 @@ pub unsafe fn start(
         let irq=host.disable_interrupts();
         let interpreter:&'static aluminos_acpi::pci::Interpreter<'static>=Box::leak(Box::new(interpreter));
         host.restore_interrupts(irq);
-        let mut evidence=Evidence {#[cfg(feature="test-nvidia-retained")] nvidia_display:None,#[cfg(feature="test-nvidia")] nvidia:None,#[cfg(feature="test-block")] block:None,#[cfg(feature="test-audio")] audio:None,#[cfg(feature="test-gpu")] gpu:None,#[cfg(feature="test-network")] network:None,roots:0,memory_windows:0,bus_windows:0,pci_reads:0,inventory:aluminos_pci::Summary::default(),input_functions:0,dma_nodes:0,dma_definitions:0,dma_coherent:0,devices:0, #[cfg(feature="test-input")] inputs:None};
+        let mut evidence=Evidence {#[cfg(feature="native-ext4")] block_source:None,#[cfg(feature="test-nvidia-retained")] nvidia_display:None,#[cfg(feature="test-nvidia")] nvidia:None,#[cfg(feature="test-block")] block:None,#[cfg(feature="test-audio")] audio:None,#[cfg(feature="test-gpu")] gpu:None,#[cfg(feature="test-network")] network:None,roots:0,memory_windows:0,bus_windows:0,pci_reads:0,inventory:aluminos_pci::Summary::default(),input_functions:0,dma_nodes:0,dma_definitions:0,dma_coherent:0,devices:0, #[cfg(feature="test-input")] inputs:None};
         for root in roots.iter() {
             let dma=root.namespace_dma();
             evidence.dma_nodes+=dma.examined_nodes();
@@ -197,6 +197,8 @@ pub unsafe fn start(
                     crate::input_handoff::FirmwareHandoff::Block(&proof),&mut stage)
                     .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage,source}))?;
                 let backend=crate::virtio_device::prepare(host,device,frames,interpreter,launch).map_err(Error::Input)?;
+                #[cfg(feature="native-ext4")]
+                {evidence.block_source=Some(backend.service_source().map_err(Error::Input)?);}
                 evidence.block=Some(aluminos_virtio::block::Driver::initialize(backend,100_000).map_err(Error::Input)?);
             }
             if evidence.block.is_none(){return Err(Error::MissingDevice);}

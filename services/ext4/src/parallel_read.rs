@@ -24,6 +24,13 @@ struct Lane {token:u64,index:usize,handle:ReadHandle<Port>,submitted:bool}
 pub(super) struct Batch<D:BlockDevice>{pub device:D,pub ranges:ReservedRanges,lanes:Vec<Lane>,failed:Option<Error>,cursor:usize}
 impl<D:BlockDevice> Batch<D>{
     pub fn new(device:D,ranges:ReservedRanges)->Self{Self{device,ranges,lanes:Vec::new(),failed:None,cursor:0}}
+    pub fn prepare_read_wait(&mut self)->Result<bool,Error>{
+        if let Some(e)=self.failed{return Err(e)}
+        if self.lanes.is_empty() || self.lanes.iter().any(|l| !l.submitted
+            || l.handle.reader.pending.is_none()
+            || l.handle.reader.device.completion.is_some()) {return Ok(true)}
+        self.device.prepare_wait().map_err(Error::Io)
+    }
     pub fn empty(&self)->bool{self.lanes.is_empty()}
     pub fn prepare(&mut self)->Result<ReservedRanges,Error>{
         if self.failed.is_some(){return Err(Error::State)}

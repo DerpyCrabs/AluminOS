@@ -131,6 +131,13 @@ impl<D:BlockDevice> Owner<D> {
         let id=RequestId{owner:self.identity,sequence:self.next};self.next=self.next.checked_add(1).unwrap_or(0);
         self.queued.push_back(Queued{id,charge,request});self.payload+=charge;Ok(id)
     }
+    /// Arm pending reads without consuming their completion. True keeps the
+    /// owner runnable while software work or a completed result remains.
+    pub fn prepare_read_wait(&mut self)->Result<bool,Error>{
+        if self.failed{return Err(Error::State)}
+        if !self.finished.is_empty() || !self.queued.is_empty(){return Ok(true)}
+        self.session.prepare_read_wait()
+    }
     /// Start at most one request and advance at most one filesystem poll. True means a
     /// new completion is available, not that all outstanding work is finished.
     /// The runtime calls this outside any mailbox/global filesystem lock.

@@ -812,6 +812,7 @@ version = 1
 
 # Persistent filesystem lifecycle in the native scheduler.
 "kernel/src/ext4_mount.rs" = 0
+"kernel/src/block_device.rs" = 0 # Retained native block/IRQ owner; safe transport delegation.
 "kernel/src/ext4_read_contract.rs" = 0
 "kernel/src/ext4_read_diagnostic.rs" = 7 # Pinned pthread ABI; one retained Arc per admitted child, joined before release.
 "kernel/machine_composition.rs" = 0
@@ -981,3 +982,5 @@ version = 1
 "tests/architecture/tests/ext4_read_work.rs" = 0
 
 "toolchains/mesa/fixtures/scene/retirement_owner.rs" = 0 # Safe destructor-result model; actual Drop body is extracted by the test.
+
+"services/ext4/src/lookup_cache.rs" = 0 # Bounded session-local snapshots; safe Rust only.

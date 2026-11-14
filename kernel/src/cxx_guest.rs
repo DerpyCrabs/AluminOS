@@ -288,7 +288,7 @@ pub unsafe fn run(
     #[cfg(not(feature="test-cxx-threads"))]
     let scheduler: &'static NativeScheduler = Box::leak(unsafe { Pin::into_inner_unchecked(scheduler) });
     #[cfg(feature="test-cxx-ext4")]
-    let disk_running=require(disk.start(host,frames,scheduler,scheduler_access(scheduler)));
+    let disk_running=require(disk.start(host,frames,scheduler,scheduler_access(scheduler),require(running.service_destination(2))));
     #[cfg(feature="test-cxx-ext4")]
     let disk_diagnostic=disk_running.read_diagnostic();
     #[cfg(feature="test-cxx-ext4")]

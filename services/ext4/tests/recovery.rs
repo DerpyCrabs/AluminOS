@@ -2,7 +2,7 @@ use aluminos_block::{BlockDevice,Completion,Error as Io,Geometry};
 use aluminos_ext4::{InspectJournal,JournalImage,Error};
 use std::{cell::RefCell,rc::Rc,collections::BTreeMap,fs::File,io::{Read,Seek,SeekFrom}};
 #[derive(Default,Clone)]
-struct State {read_completions:usize,peak_reads:usize,large_transfers:bool,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
+struct State {wait_arms:usize,wait_ready:bool,wait_fail:bool,hold_reads:bool,read_completions:usize,peak_reads:usize,large_transfers:bool,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
 enum Request {Read(u64,u32),Write(u64,Vec<u8>),Flush}
 // Ready inode stages may consume a completion and poll the next read. The
 // delayed device still forces return before a second pending poll; mutation
@@ -23,6 +23,11 @@ fn merge_writes(map:&mut BTreeMap<u64,Vec<u8>>,writes:BTreeMap<u64,Vec<u8>>) {
     for (sector,bytes) in writes {persist(map,sector,bytes);}
 }
 impl BlockDevice for Disk {
+    fn prepare_wait(&mut self)->Result<bool,Io> {
+        let mut state=self.state.borrow_mut();state.wait_arms+=1;
+        if state.wait_fail{return Err(Io::Device)}
+        Ok(state.wait_ready || self.queue.is_empty())
+    }
     fn geometry(&self)->Geometry {Geometry{sectors:self.file.metadata().unwrap().len()/512,read_only:self.readonly}}
     fn queue_depth(&self)->usize {4}
     fn max_transfer_sectors(&self)->u32 {if self.state.borrow().large_transfers{2048}else{128}}
@@ -35,6 +40,7 @@ impl BlockDevice for Disk {
     fn try_flush(&mut self)->Result<(),Io> {assert!(self.flush);assert!(self.queue.is_empty());self.state.borrow_mut().flushes+=1;self.queue.push(Request::Flush);self.delay=true;Ok(())}
     fn poll(&mut self)->Result<Option<Completion>,Io> {
         self.state.borrow_mut().polls+=1;
+        if self.state.borrow().hold_reads && self.queue.iter().any(|r|matches!(r,Request::Read(..))){return Ok(None)}
         if self.delay {self.delay=false;return Ok(None);}
         let Some(request)=self.queue.pop() else {return Ok(None);};
         match request {
@@ -4324,4 +4330,88 @@ fn warm_lookup_reduces_io_and_tracks_create_unlink_recreate(){
         session.close(file).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Closed(_)));assert_eq!(lookup_stat(&mut session,"/cache-new"),Err(Error::NotFound),"round {round}");
     }
     session.close(root).unwrap();session.close(old).unwrap();assert!(session.release().is_ok());
+}
+
+
+#[test]
+fn read_wait_preserves_admitted_read_across_arm_failure_and_completion_race(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state,expected)=contiguous_regular_file_size(8192);
+    let (session,file)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
+    let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+    let ticket=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
+    assert_eq!(owner.prepare_read_wait(),Ok(true));
+    assert_eq!(state.borrow().wait_arms,0,"queued software work must run");
+    state.borrow_mut().hold_reads=true;
+    let mut blocked=false;
+    for _ in 0..100 {
+        assert!(!owner.poll());
+        if !owner.prepare_read_wait().unwrap(){blocked=true;break}
+    }
+    assert!(blocked,"submitted read must arm before parking");
+    assert!(state.borrow().wait_arms>0);
+    state.borrow_mut().wait_fail=true;
+    assert_eq!(owner.prepare_read_wait(),Err(Error::Io(Io::Device)));
+    assert_eq!(owner.outstanding(),1,"arm failure retains admitted ownership");
+    {let mut s=state.borrow_mut();s.wait_fail=false;s.wait_ready=true;}
+    assert_eq!(owner.prepare_read_wait(),Ok(true),"completion racing with arm must recheck ready");
+    state.borrow_mut().hold_reads=false;
+    for _ in 0..100 {
+        if owner.poll(){
+            let arms=state.borrow().wait_arms;
+            assert_eq!(owner.prepare_read_wait(),Ok(true));
+            assert_eq!(state.borrow().wait_arms,arms,"finished result cannot park");
+            let (id,result)=owner.take().unwrap();assert_eq!(id,ticket);
+            assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[..4096]));
+            assert_eq!(owner.outstanding(),0);return
+        }
+    }
+    panic!("read ownership lost after arm failure")
+}
+
+#[test]
+fn read_handle_ready_and_cached_steps_do_not_arm_transport(){
+    let (disk,state,expected)=contiguous_regular_file_size(8192);
+    let mut handle=open_named(disk,"/batch-data");
+    for _ in 0..2 {
+        handle.read_at(0,4096).unwrap();
+        let arms=state.borrow().wait_arms;
+        assert_eq!(handle.prepare_read_wait(),Ok(true));
+        assert_eq!(state.borrow().wait_arms,arms);
+        let mut done=false;
+        for _ in 0..100 {if let Some(bytes)=handle.poll_read().unwrap(){assert_eq!(bytes,expected[..4096]);done=true;break}}
+        assert!(done);
+    }
+}
+
+#[test]
+fn parallel_ready_lane_prevents_parking_while_another_read_is_pending(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state,expected)=contiguous_regular_file_size(8192);
+    let (session,first)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
+    let mut session=session.into_writable().ok().unwrap();
+    session.open_path("/batch-data").unwrap();
+    let SessionEvent::Opened(second,_)=session_event(&mut session)else{panic!()};
+    let mut owner=Owner::new(session).ok().unwrap();
+    let a=owner.submit(Request::Read{file:first,offset:0,length:4096}).ok().unwrap();
+    let b=owner.submit(Request::Read{file:second,offset:4096,length:4096}).ok().unwrap();
+    state.borrow_mut().hold_reads=true;
+    let mut blocked=false;
+    for _ in 0..100 {assert!(!owner.poll());if !owner.prepare_read_wait().unwrap(){blocked=true;break}}
+    assert!(blocked);assert_eq!(state.borrow().peak_reads,2);
+    state.borrow_mut().hold_reads=false;
+    for _ in 0..100 {
+        if owner.poll(){
+            assert_eq!(owner.outstanding(),2);
+            let arms=state.borrow().wait_arms;
+            assert_eq!(owner.prepare_read_wait(),Ok(true));
+            assert_eq!(state.borrow().wait_arms,arms,"ready lane must win over pending lane");
+            let (id,result)=owner.take().unwrap();
+            let offset=if id==a{0}else{assert_eq!(id,b);4096};
+            assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[offset..offset+4096]));
+            for _ in 0..100 {if owner.poll(){let (other,result)=owner.take().unwrap();assert_ne!(id,other);assert!(matches!(result,Ok(SessionEvent::Read(_))));return}}
+            panic!("remaining lane did not complete")
+        }
+    }
+    panic!("parallel reads did not complete")
 }

@@ -4,6 +4,11 @@ use std::{cell::RefCell,rc::Rc,collections::VecDeque};
 struct State {polls:usize,delay:usize,stable:Vec<u8>,volatile:Vec<u8>,writes:usize,reads:usize,flushes:usize,fail:Option<Error>,wrong:bool,readonly:bool,noflush:bool,depth:usize,reverse:bool,fail_submit:usize,max_transfer:u32,read_capacity:usize,fail_read_submit:usize}
 struct Device {state:Rc<RefCell<State>>,pending:VecDeque<Completion>}
 impl BlockDevice for Device {
+    fn prepare_wait(&mut self)->Result<bool,Error>{
+        let state=self.state.borrow();
+        if let Some(e)=state.fail{return Err(e)}
+        Ok(state.delay==0 && !self.pending.is_empty())
+    }
     fn geometry(&self)->Geometry{Geometry{sectors:(self.state.borrow().volatile.len()/512) as u64,read_only:self.state.borrow().readonly}}
     fn queue_depth(&self)->usize{self.state.borrow().depth.max(1)}
     fn max_transfer_sectors(&self)->u32{self.state.borrow().max_transfer.max(4)}
@@ -331,4 +336,24 @@ fn partial_read_submission_and_bad_completion_quarantine_the_owner(){
         assert_eq!(c.poll(),Err(Error::Device));assert_eq!(s.borrow().polls,polls);
         assert_eq!(c.try_read(8,1),Err(Error::Device));assert_eq!(c.try_write(8,&[1;512]),Err(Error::Device));assert!(c.into_inner().is_err());
     }
+}
+
+#[test]
+fn arm_recheck_preserves_software_and_cached_progress(){
+    let (mut c,s)=setup();
+    c.try_read(0,1).unwrap();
+    assert_eq!(c.prepare_wait(),Ok(true)); // not submitted
+    s.borrow_mut().delay=2;
+    assert_eq!(c.poll(),Ok(None));
+    assert_eq!(c.prepare_wait(),Ok(false)); // actual transport wait
+    s.borrow_mut().delay=0; // completion races with arm
+    assert_eq!(c.prepare_wait(),Ok(true));
+    assert!(matches!(c.poll(),Ok(Some(Completion::Read{..}))));
+    c.try_read(0,1).unwrap();
+    assert_eq!(c.prepare_wait(),Ok(true)); // cached, no interrupt
+    assert!(matches!(c.poll(),Ok(Some(Completion::Read{..}))));
+    c.try_read(2,1).unwrap();s.borrow_mut().delay=1;
+    assert_eq!(c.poll(),Ok(None));
+    s.borrow_mut().fail=Some(Error::Device);
+    assert_eq!(c.prepare_wait(),Err(Error::Device));
 }

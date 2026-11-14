@@ -3,6 +3,7 @@
 //! clients borrow only the channel, never the worker or its mounted session.
 use crate::{acpi_host::BootstrapHost, ext4_channel::Channel};
 use aluminos_block::BlockDevice;
+use aluminos_acpi::host::Host;
 use aluminos_ext4::{Error, mailbox::Worker, owner::Owner};
 use aluminos_scheduler::{Thread, ThreadId};
 use core::cell::{Cell, RefCell};
@@ -16,8 +17,10 @@ enum Phase { Ready, Running, Stopped }
 pub struct Service<'h,D:BlockDevice> {
     channel:Channel<'h>,
     home:ThreadId,
+    host:&'h BootstrapHost,
     worker:RefCell<Option<Worker<D>>>,
     phase:Cell<Phase>,
+    io_waits:Cell<u64>,
 }
 impl<'h,D:BlockDevice> Service<'h,D> {
     /// Construction is performed under the caller's allocator mask. A failed
@@ -25,8 +28,10 @@ impl<'h,D:BlockDevice> Service<'h,D> {
     pub fn new(host:&'h BootstrapHost,home:ThreadId,owner:Owner<D>)->Result<Self,(Error,Owner<D>)>{
         let channel=match Channel::new(host,home){Ok(channel)=>channel,Err(error)=>return Err((error,owner))};
         let worker=Worker::new(owner).map_err(|owner|(Error::State,owner))?;
-        Ok(Self{channel,home,worker:RefCell::new(Some(worker)),phase:Cell::new(Phase::Ready)})
+        Ok(Self{channel,home,host,worker:RefCell::new(Some(worker)),phase:Cell::new(Phase::Ready),io_waits:Cell::new(0)})
     }
+    pub(crate) fn set_completion_event(&mut self,event:alloc::sync::Arc<crate::completion_event::Event>){self.channel.set_completion_event(event);}
+    pub fn io_waits(&self)->u64{self.io_waits.get()}
     pub fn channel(&self)->&Channel<'h>{&self.channel}
     pub fn share(&mut self,clients:&'static crate::personality_backend::NativeSchedulerAccess)->Result<(),Error>{
         if self.phase.get()!=Phase::Ready{return Err(Error::State)}
@@ -39,15 +44,33 @@ impl<'h,D:BlockDevice> Service<'h,D> {
     pub fn run(&self,thread:&dyn Thread,mut stopping:impl FnMut()->bool)->Result<(),Error>{
         if thread.scheduler_id()!=self.home||self.phase.get()!=Phase::Ready{return Err(Error::State)}
         self.phase.set(Phase::Running);
+        let mut blocked_since=None;
         loop {
+            let observed=self.channel.completion_event().map(|event|event.snapshot());
             // step never switches tasks; no RefCell borrow survives a wait.
             self.channel.step(thread,self.worker.borrow_mut().as_mut().ok_or(Error::State)?);
             if self.channel.idle(){
+                blocked_since=None;
                 if stopping()&&self.channel.retirement_status().0==0{
                     self.channel.seal(thread)?;
                     self.phase.set(Phase::Stopped);return Ok(())
                 }
                 self.channel.wait_for_work(thread,&mut ||stopping()&&self.channel.retirement_status().0==0);
+            }else if let (Some(event),Some(observed))=(self.channel.completion_event(),observed){
+                let ready={
+                    let _mask=crate::ext4_channel::Mask::new(self.host);
+                    self.worker.borrow_mut().as_mut().ok_or(Error::State)?.prepare_read_wait()
+                };
+                // A native arming error poisons the transport. Let the next
+                // owner poll publish its normal errors to admitted callers;
+                // returning here would strand clients on the reply token.
+                let ready=match ready{Ok(ready)=>ready,Err(_)=>{blocked_since=None;thread.yield_now();continue}};
+                if ready {blocked_since=None;thread.yield_now();continue}
+                // The producer arms/rechecks before parking. Software requests
+                // share this event, and queued work is inspected without moving it.
+                let deadline=*blocked_since.get_or_insert_with(||self.host.now_ns().saturating_add(5_000_000_000));
+                if self.host.now_ns()>=deadline{crate::component_runtime::fatal("ext4 device completion timeout")}
+                if !self.channel.queued_work()&&!stopping(){self.io_waits.set(self.io_waits.get().saturating_add(1));event.wait(observed,deadline)}else{thread.yield_now();}
             }else{thread.yield_now();}
         }
     }

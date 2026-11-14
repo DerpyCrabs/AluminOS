@@ -8,6 +8,9 @@ use aluminos_scheduler::{Thread,WaitToken};
 
 pub(crate) struct Event {epoch:AtomicU64,closed:AtomicBool,token:WaitToken}
 impl Event {
+    pub(crate) fn new()->Option<Arc<Self>> {
+        Some(Arc::new(Self {epoch:AtomicU64::new(0),closed:AtomicBool::new(false),token:WaitToken::new().ok()?}))
+    }
     pub(crate) fn snapshot(&self)->u64 {self.epoch.load(Ordering::Acquire)}
     pub(crate) fn notify(&self) {
         self.epoch.fetch_add(1,Ordering::Release);
@@ -31,9 +34,11 @@ static EVENTS:spin::Mutex<[Option<Entry>;8]>=spin::Mutex::new([const{None};8]);
 pub(crate) struct Registration {event:Arc<Event>,interrupt:Arc<Event>}
 impl Registration {
     pub(crate) fn new(home:usize,source:IrqSource)->Option<Self> {
+        Self::with_event(home,source,Event::new()?)
+    }
+    pub(crate) fn with_event(home:usize,source:IrqSource,event:Arc<Event>)->Option<Self> {
         if !crate::smp_runtime::admitted() || home>=crate::smp_runtime::homes().cpu_count(){return None;}
-        let event=Arc::new(Event {epoch:AtomicU64::new(0),closed:AtomicBool::new(false),token:WaitToken::new().ok()?});
-        let interrupt=Arc::new(Event {epoch:AtomicU64::new(0),closed:AtomicBool::new(false),token:WaitToken::new().ok()?});
+        let interrupt=Event::new()?;
         let installed=crate::arch::runtime::with_local_interrupts_masked(||{
             let mut entries=EVENTS.lock();
             let Some(slot)=entries.iter_mut().find(|slot|slot.is_none()) else{return false;};

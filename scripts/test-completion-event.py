@@ -68,6 +68,21 @@ code+=r'''
  assert!(Registration::new(4,IrqSource(0)).is_none());
 }
 '''
+code+=r'''
+#[test]fn software_requests_and_irq_share_the_retained_event(){
+ use completion_event::*;
+ let e=Event::new().unwrap();let before=e.snapshot();e.notify();
+ let r=Registration::with_event(0,IrqSource(0),e.clone()).unwrap();
+ assert_eq!(r.event().snapshot(),before+1);
+ let parks=PARKED.load(Ordering::Acquire);e.wait(before,u64::MAX);
+ assert_eq!(PARKED.load(Ordering::Acquire),parks);
+ let at=e.snapshot();let c=e.clone();let t=std::thread::spawn(move||c.wait(at,u64::MAX));
+ while PARKED.load(Ordering::Acquire)==parks{std::thread::yield_now();}
+ e.notify();t.join().unwrap(); // A new client request wakes the same owner.
+ let at=e.snapshot();IRQS[0].fetch_add(1,Ordering::Release);service(0);
+ assert_ne!(e.snapshot(),at);e.wait(at,u64::MAX);drop(r);
+}
+'''
 abi=(root/'kernel/src/completion_event_abi.rs').read_text()
 abi='\n'.join(line for line in abi.splitlines() if not line.startswith('//!'))
 code+='\nmod completion_event_abi {\n'+abi+r'''

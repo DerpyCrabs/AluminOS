@@ -244,6 +244,14 @@ impl<D:BlockDevice> ReadSession<D> {
             self.state=State::Idle(batch.device,batch.ranges);
         }
     }
+    pub fn prepare_read_wait(&mut self)->Result<bool,Error>{
+        match &mut self.state {
+            State::Parallel(batch)=>batch.prepare_read_wait(),
+            State::Reading(handle,_)=>handle.prepare_read_wait(),
+            State::Failed=>Err(Error::State),
+            _=>Ok(true),
+        }
+    }
     pub(crate) fn poll_read_lanes(&mut self)->Result<Option<(u64,aluminos_block::ReadBuffer)>,Error>{
         let State::Parallel(batch)=&mut self.state else{return Err(Error::State)};
         let result=batch.poll()?;

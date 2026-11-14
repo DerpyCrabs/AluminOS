@@ -54,6 +54,11 @@ impl<D:BlockDevice> Partition<D> {
     }
 }
 impl<D:BlockDevice> BlockDevice for Partition<D> {
+    fn prepare_wait(&mut self)->Result<bool,Error>{
+        if let Some(e)=self.failed{return Err(e)}
+        if self.pending.is_empty(){return Ok(true)}
+        self.device.prepare_wait()
+    }
     fn geometry(&self)->Geometry {Geometry{sectors:self.sectors,read_only:self.device.geometry().read_only}}
     fn queue_depth(&self)->usize {self.depth}
     fn max_transfer_sectors(&self)->u32 {self.device.max_transfer_sectors()}

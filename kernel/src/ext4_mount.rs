@@ -9,13 +9,13 @@ use aluminos_scheduler::{Exit,RunResult,Task,Thread,WaitToken};
 use aluminos_block::BlockDevice;
 use crate::{acpi_host::BootstrapHost,frame_owner::Frames,personality_backend::NativeScheduler,thread_runtime::{PageStack,ProbeTls}};
 type Transport=aluminos_virtio::block::Driver<crate::virtio_device::Backend>;
-type Device=aluminos_block::cache::Cache<aluminos_block::partition::Partition<Transport>>;
-type Owner=aluminos_ext4::owner::Owner<Device>;
-pub fn mount(device:Transport,host:&BootstrapHost,cache_bytes:usize)->Result<Owner,&'static str>{
+type Device<T=Transport>=aluminos_block::cache::Cache<aluminos_block::partition::Partition<T>>;
+type Owner<T=Transport>=aluminos_ext4::owner::Owner<Device<T>>;
+pub fn mount<T:BlockDevice>(device:T,host:&BootstrapHost,cache_bytes:usize)->Result<Owner<T>,&'static str>{
     if device.geometry().read_only{return Err("ext4 read-only transport")}
     let device=crate::boot_root::open(device,||host.now_ns())?;
     let transfer_bytes=device.max_transfer_sectors() as usize*aluminos_block::SECTOR_BYTES;
-    let device=Device::with_limits(device,cache_bytes.max(transfer_bytes),aluminos_block::cache::DEFAULT_CLEAN_BYTES).map_err(|_|"ext4 block cache admission")?;
+    let device=Device::<T>::with_limits(device,cache_bytes.max(transfer_bytes),aluminos_block::cache::DEFAULT_CLEAN_BYTES).map_err(|_|"ext4 block cache admission")?;
     let mut mount=aluminos_ext4::ReadMount::start(device).map_err(|_|"ext4 mount start")?;
     let deadline=host.now_ns().saturating_add(5_000_000_000);
     loop{
@@ -25,23 +25,28 @@ pub fn mount(device:Transport,host:&BootstrapHost,cache_bytes:usize)->Result<Own
         if host.now_ns()>=deadline{return Err("ext4 mount timeout")}
     }
 }
-pub struct Running {
-    pub service:&'static crate::ext4_service::Service<'static,Device>,
+pub struct Running<T:BlockDevice+'static=Transport> {
+    pub service:&'static crate::ext4_service::Service<'static,Device<T>>,
     stop:Rc<Cell<bool>>,
     finished:Rc<Cell<bool>>,
     completion:Rc<WaitToken>,
     task:aluminos_scheduler::JoinHandle,
 }
-impl Running{
+impl<T:BlockDevice+'static> Running<T>{
     /// Called under the bootstrap mask; only allocates and queues a task.
-    pub fn start(owner:Owner,host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler)->Result<Self,&'static str>{
+    pub fn start(owner:Owner<T>,host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler)->Result<Self,&'static str>{
         Self::start_clients(owner,host,frames,scheduler,None)
     }
-    pub fn start_clients(owner:Owner,host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler,
+    pub fn start_clients(owner:Owner<T>,host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler,
         clients:Option<&'static crate::personality_backend::NativeSchedulerAccess>)->Result<Self,&'static str>{
+        Self::start_with_event(owner,host,frames,scheduler,clients,None)
+    }
+    fn start_with_event(owner:Owner<T>,host:&'static BootstrapHost,frames:&'static Frames,scheduler:&'static NativeScheduler,
+        clients:Option<&'static crate::personality_backend::NativeSchedulerAccess>,event:Option<alloc::sync::Arc<crate::completion_event::Event>>)->Result<Self,&'static str>{
         // Retain all owners normally until the scheduler has accepted the task.
         // No task can run while this caller holds the bootstrap allocation mask.
         let mut service=Box::new(crate::ext4_service::Service::new(host,scheduler.scheduler_id(),owner).map_err(|_|"ext4 service")?);
+        if let Some(event)=event{service.set_completion_event(event);}
         if let Some(clients)=clients{service.share(clients).map_err(|_|"ext4 client scheduler registry")?;}
         let stop=Rc::new(Cell::new(false));
         let finished=Rc::new(Cell::new(false));
@@ -72,6 +77,8 @@ impl Running{
     }
     fn release(self,host:&BootstrapHost)->Result<aluminos_block::cache::Stats,&'static str>{
         let _mask=crate::ext4_channel::Mask::new(host);
+        #[cfg(feature="test-cxx")]
+        crate::application_runtime::diagnostic(format_args!("ext4-owner io-waits={}",self.service.io_waits()));
         let owner=self.service.take_owner().map_err(|_|"ext4 sealed owner")?;
         #[cfg(feature="test-cxx")]
         let reads=owner.read_stats();
@@ -105,25 +112,28 @@ impl Running{
 
 /// Single system root mount, admitted before selecting the initial application.
 /// The opaque owner can be transferred once into the admitted native scheduler.
-pub struct MountedRoot(Owner);
+pub struct MountedRoot(Owner<crate::block_device::NativeBlock>,crate::block_device::Wake);
 impl MountedRoot {
-    pub fn mount(device:Transport,host:&BootstrapHost)->Result<Self,&'static str> {
-        mount(device,host,65536).map(Self)
+    pub fn mount(device:Transport,source:crate::arch::irq_boot::ServiceSource,host:&'static BootstrapHost)->Result<Self,&'static str> {
+        let (device,wake)=crate::block_device::NativeBlock::new(device,source,host);
+        mount(device,host,65536).map(|owner|Self(owner,wake))
     }
     /// Called under the bootstrap mask, after the application's scheduler homes
     /// have been admitted. Keep those homes alive until this root has stopped.
     pub fn start(self,host:&'static BootstrapHost,frames:&'static Frames,
-        scheduler:&'static NativeScheduler,clients:crate::personality_backend::NativeSchedulerAccess)
+        scheduler:&'static NativeScheduler,clients:crate::personality_backend::NativeSchedulerAccess,target:crate::arch::smp::ServiceDestination)
         ->Result<NativeRoot,&'static str> {
         let clients=&*Box::leak(Box::new(clients));
-        let running=Running::start_clients(self.0,host,frames,scheduler,Some(clients))?;
+        let event=crate::completion_event::Event::new().ok_or("ext4 owner event")?;
+        crate::block_device::configure(&self.1,event.clone(),target,frames);
+        let running=Running::start_with_event(self.0,host,frames,scheduler,Some(clients),Some(event))?;
         Ok(NativeRoot{running,clients})
     }
 }
 /// System filesystem service and its permanent client routing capabilities.
 /// Applications receive bindings, while this owner retains the join/stop token.
 pub struct NativeRoot {
-    running:Running,
+    running:Running<crate::block_device::NativeBlock>,
     clients:&'static crate::personality_backend::NativeSchedulerAccess,
 }
 impl NativeRoot {

@@ -41,6 +41,10 @@ pub enum Completion {
 /// Busy/bounds/read-only errors do not mutate the pending request or device.
 /// Completion alone makes no general power-loss durability guarantee.
 pub trait BlockDevice {
+    /// Nonconsuming arm/recheck. False guarantees notification is armed and no
+    /// completion or software work is runnable. Unsupported must never park.
+    fn prepare_wait(&mut self) -> Result<bool, Error> { Err(Error::Unsupported) }
+
     fn geometry(&self) -> Geometry;
     fn queue_depth(&self) -> usize;
     /// Read-only admission capacity. Some caches can overlap independent reads

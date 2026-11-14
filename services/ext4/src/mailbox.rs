@@ -30,6 +30,7 @@ impl Mailbox {
         let identity = NEXT_MAILBOX.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).map_err(|_| Error::State)?;
         Ok(Self { identity, next: 1, payload: 0, slots: core::array::from_fn(|_| None) })
     }
+    pub fn queued(&self)->bool {self.slots.iter().flatten().any(|s|matches!(s.state,State::Queued(_)))}
     pub fn outstanding(&self) -> usize { self.slots.iter().flatten().count() }
     pub fn reserved_payload(&self) -> usize { self.payload }
     pub fn submit(&mut self, request: Request) -> Result<Ticket, (Error, Request)> {
@@ -93,6 +94,10 @@ impl<D: BlockDevice> Worker<D> {
             Err((error, _request)) => Work::Ready(Reply { ticket, result: Err(error) }),
         });
         Ok(())
+    }
+    pub fn prepare_read_wait(&mut self) -> Result<bool, Error> {
+        if self.work.iter().any(|w| matches!(w, Some(Work::Ready(_)))) { return Ok(true) }
+        self.owner.prepare_read_wait()
     }
     pub fn poll(&mut self) -> Option<Reply> {
         if let Some(slot) = self.work.iter_mut().find(|s| matches!(s, Some(Work::Ready(_)))) {

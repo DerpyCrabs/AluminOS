@@ -400,6 +400,12 @@ pub(crate) fn read_capacity(offset:u64,length:usize)->usize {
 pub struct ReadHandle<D:BlockDevice> {reader:Reading<D>,request:Option<ReadRequest>,failed:bool}
 struct ReadRequest {offset:u64,length:usize,capacity:usize,bytes:Vec<u8>}
 impl<D:BlockDevice> ReadHandle<D> {
+    /// Arm only a real outstanding read; chunk assembly needs a software turn.
+    pub fn prepare_read_wait(&mut self)->Result<bool,Error>{
+        if self.failed || self.request.is_none(){return Err(Error::State)}
+        if self.reader.pending.is_none(){return Ok(true)}
+        self.reader.device.prepare_wait().map_err(Error::Io)
+    }
     pub fn inode_number(&self)->u32 {self.reader.inode.number}
     pub fn len(&self)->u64 {self.reader.inode.size}
     pub fn is_empty(&self)->bool {self.len()==0}

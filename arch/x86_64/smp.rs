@@ -1183,6 +1183,7 @@ pub(crate) struct ServiceIrq {
 }
 #[cfg(feature = "test-smp-host")]
 impl ServiceIrq {
+    pub(crate) fn source(&self)->aluminos_platform::IrqSource {self.binding.source()}
     pub(crate) fn home(self) -> usize {
         self.home
     }

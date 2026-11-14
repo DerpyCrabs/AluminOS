@@ -51,6 +51,7 @@ pub(crate) fn cpu_count() -> usize {CPU_COUNT.load(Ordering::Acquire)}
 #[derive(Clone, Copy)]
 pub(crate) struct ServiceIrq { home: usize, slot: usize, binding: &'static aluminos_platform::Binding }
 impl ServiceIrq {
+    pub(crate) fn source(&self)->aluminos_platform::IrqSource {self.binding.source()}
     pub(crate) fn home(&self) -> usize { self.home }
     pub(crate) fn id(&self) -> u32 { self.binding.id() }
     pub(crate) fn count(&self) -> u64 { self.binding.count() }
@@ -610,6 +611,7 @@ pub struct Running {boot:Boot,primary_sgi:&'static aluminos_platform::Binding,pr
 pub(crate) struct StartedRedistributor { home: usize, affinity: u64, address: usize }
 #[cfg(feature="test-smp-host")]
 impl StartedRedistributor {
+    pub(crate) fn home(&self)->usize {self.home}
     pub(crate) fn into_parts(self) -> Result<(usize, u64, usize), &'static str> {
         // A receipt may have been held across shutdown; validate at consumption.
         if super::runtime::current_cpu_index() != Some(0)

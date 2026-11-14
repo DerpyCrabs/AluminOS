@@ -44,6 +44,8 @@ mod ext4_channel;
 #[cfg(feature="native-ext4")]
 mod ext4_mount;
 #[cfg(feature="native-ext4")]
+mod block_device;
+#[cfg(feature="native-ext4")]
 mod ext4_read_contract;
 #[cfg(all(feature="native-ext4",any(feature="test-cxx-threads",feature="test-browser")))]
 mod ext4_read_diagnostic;
@@ -1017,7 +1019,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 .unwrap_or_else(|reason|crate::application_runtime::fatal(reason));
             #[cfg(any(all(feature="test-browser",feature="native-browser-storage"),all(feature="test-cxx",feature="test-cxx-ext4")))]
             let system_root=ext4_mount::MountedRoot::mount(
-                namespace.block.take().expect("system root transport"),host)
+                namespace.block.take().expect("system root transport"),namespace.block_source.take().expect("system root IRQ source"),host)
                 .unwrap_or_else(|reason|application_runtime::fatal(reason));
             #[cfg(all(feature="test-browser",feature="test-vkquake"))]
             if launch.as_ref().expect("launch proof").application()==application::Application::VkQuake {
