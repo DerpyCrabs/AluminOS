@@ -4,7 +4,7 @@ use std::{cell::RefCell,rc::Rc,fs::File,io::{Read,Seek,SeekFrom}};
 // Disk delays every submitted read once. A bounded inode poll may consume a
 // ready stage and poll its successor, but returns on that first pending result.
 #[derive(Default)]
-struct Trace { requests:Vec<(u64,u32)>, polls:usize,fail:bool,immediate:bool }
+struct Trace { requests:Vec<(u64,u32)>, polls:usize,last_buffer:usize,fail:bool,immediate:bool }
 struct Disk {file:File,trace:Rc<RefCell<Trace>>,pending:Option<(u64,u32)>,delay:bool,corrupt_request:usize}
 impl BlockDevice for Disk {
     fn geometry(&self)->Geometry {Geometry {sectors:self.file.metadata().unwrap().len()/512,read_only:true}}
@@ -57,6 +57,7 @@ impl BlockDevice for Disk {
             assert_eq!(unsafe {aluminos_ext4_inode_view(superblock.as_ptr(),1024,self.file.metadata().unwrap().len(),12,data[file..file+256].as_ptr(),256,output.as_mut_ptr())},0,
                 "forged fixture must pass inode checksum validation before testing journal exclusion");
         }
+        self.trace.borrow_mut().last_buffer=data.as_ptr() as usize;
         Ok(Some(Completion::Read {sector,data}))
     }
 }
@@ -652,4 +653,19 @@ fn cached_directory_miss_consumes_ready_end_without_extra_owner_turn() {
     let before=trace.borrow().polls;
     assert!(session.poll().unwrap().is_none());
     assert_eq!(trace.borrow().polls,before+1);
+}
+
+#[test]
+fn single_completion_transfers_owned_read_buffer() {
+    let (mut handle,trace)=open_handle();
+    for (offset,length) in [(0,4096),(17,100),(0,1),(8192,4096)] {
+        let bytes=handle_read(&mut handle,&trace,offset,length);
+        if length==4096 {
+            assert_eq!(bytes.as_ptr() as usize,trace.borrow().last_buffer,
+                "whole completion must retain its owned allocation");
+        }
+        assert!(bytes.capacity()<=length,"response must fit admitted payload charge");
+        assert_eq!(bytes.len(),length);
+        assert!(bytes.iter().all(|b|*b==if offset>=8192{b'C'}else{b'A'}));
+    }
 }

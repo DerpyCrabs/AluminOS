@@ -402,7 +402,7 @@ impl<D:BlockDevice> ReadHandle<D> {
         if self.failed || self.request.is_some(){return Err(Error::State);}
         if length>MAX_READ_BYTES {return Err(Error::Unsupported);}
         let length=length.min(self.len().saturating_sub(offset).min(MAX_READ_BYTES as u64) as usize);
-        let mut bytes=Vec::new();bytes.try_reserve_exact(length).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+        let bytes=Vec::new();
         if length!=0 {
             self.reader.logical=u32::try_from(offset/4096).map_err(|_|Error::Unsupported)?;
             self.reader.depth=self.reader.root_depth;self.reader.parent=0;self.reader.limit=1u64<<32;
@@ -425,11 +425,23 @@ impl<D:BlockDevice> ReadHandle<D> {
         match self.reader.poll()? {
             None=>Ok(None),
             Some(FileEvent::End)=>Err(Error::Corrupt),
-            Some(FileEvent::Chunk{offset,bytes})=>{
+            Some(FileEvent::Chunk{offset,mut bytes})=>{
                 let wanted=request.offset.checked_add(request.bytes.len() as u64).ok_or(Error::Corrupt)?;
                 let start=usize::try_from(wanted.checked_sub(offset).ok_or(Error::Corrupt)?).map_err(|_|Error::Corrupt)?;
                 if start>=bytes.len(){return Err(Error::Corrupt);}
                 let count=(bytes.len()-start).min(request.length-request.bytes.len());
+                // A single owned completion often covers the entire request.
+                // Transfer its allocation instead of allocating and copying a
+                // second response. Retained capacity must fit the request
+                // payload charge; short slices keep the bounded copy path.
+                if request.bytes.is_empty() && count==request.length && bytes.capacity()<=request.length {
+                    if start!=0 {bytes.copy_within(start..start+count,0);}
+                    bytes.truncate(count);
+                    self.request.take();
+                    return Ok(Some(bytes));
+                }
+                request.bytes.try_reserve_exact(request.length-request.bytes.len())
+                    .map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
                 request.bytes.extend_from_slice(&bytes[start..start+count]);
                 if request.bytes.len()==request.length {Ok(Some(self.request.take().ok_or(Error::State)?.bytes))} else {Ok(None)}
             },
