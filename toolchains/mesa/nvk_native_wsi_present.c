@@ -82,11 +82,11 @@ static VkResult submit(void *context,VkQueue queue,VkImage image,uint64_t *recei
    *receipt=++p->submitted;
    return VK_SUCCESS;
 }
-static void disconnect(void *context)
+static VkResult disconnect(void *context)
 {
    struct presenter *p=context;
    if(p->scene)aluminos_nvk_scene_destroy(p->scene);
-   free(p);
+   free(p);return VK_SUCCESS;
 }
 VkResult aluminos_nvk_wsi_presenter(VkDevice device,uint32_t output,
    const VkSwapchainCreateInfoKHR *info,struct aluminos_wsi_consumer *consumer)
@@ -99,10 +99,12 @@ VkResult aluminos_nvk_wsi_presenter(VkDevice device,uint32_t output,
    /* This adapter owns a complete output. Desktop window placement is a
     * different owner contract; never silently stretch a window over a monitor. */
    if(info->imageExtent.width!=mode.width || info->imageExtent.height!=mode.height)return VK_ERROR_OUT_OF_DATE_KHR;
+   if(info->imageFormat==VK_FORMAT_B8G8R8A8_UNORM)
+      return aluminos_nvk_wsi_direct(device,output,info,consumer);
    struct presenter *p=calloc(1,sizeof(*p));
    if(!p)return VK_ERROR_OUT_OF_HOST_MEMORY;
    p->device=device;p->output=output;p->extent=info->imageExtent;p->mode=info->presentMode;
-   *consumer=(struct aluminos_wsi_consumer){p,submit,poll,disconnect};
+   *consumer=(struct aluminos_wsi_consumer){.context=p,.submit=submit,.poll=poll,.disconnect=disconnect};
    return VK_SUCCESS;
 }
 

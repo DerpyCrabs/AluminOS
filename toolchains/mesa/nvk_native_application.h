@@ -18,8 +18,9 @@ VkResult aluminos_nvk_application_instance(const struct aluminos_nvk_application
  * last-device selection is performed by the Vulkan loader. */
 VkResult aluminos_window_v1_gpu_acquire(struct aluminos_nvk_application_gpu *);
 PFN_vkVoidFunction aluminos_window_v1_vulkan_proc(VkInstance, const char *);
-/* Resolve the application's live window token on its UI task. The owner stays
- * valid during this synchronous call; surface_create obtains its own retain. */
+/* Resolve the application's live window token on its UI task. Success transfers
+ * one temporary window lease to the C bridge. The bridge releases it on every
+ * return path, after surface_create obtains its own persistent retain. */
 VkResult aluminos_window_v1_surface_owner(uint64_t, struct aluminos_wsi_window *);
 VkResult aluminos_window_v1_vulkan_surface(uint64_t, VkInstance, const VkAllocationCallbacks *, VkSurfaceKHR *);
 VkBool32 aluminos_window_v1_vulkan_support(VkInstance, VkPhysicalDevice, uint32_t);

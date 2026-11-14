@@ -10,7 +10,21 @@ pub struct Geometry {x:i32,y:i32,width:u32,height:u32}
 pub struct Output {geometry:Geometry,refresh:u32}
 #[repr(C)] #[derive(Clone,Copy,Default)]
 pub struct Input {window:u64,time:u64,kind:u32,code:u32,flags:u32,x:f32,y:f32,geometry:Geometry}
-struct Screen {index:u32,mode:Output,claimed:AtomicBool}
+#[derive(Default)]
+struct ScreenClaim {window:u64,device:usize,users:usize}
+impl ScreenClaim {
+ fn acquire(&mut self,window:u64,device:usize)->bool {
+  if window==0 || device==0 || self.users==usize::MAX || (self.users!=0 && (self.window!=window || self.device!=device)){return false;}
+  self.window=window;self.device=device;self.users+=1;true
+ }
+ fn release(&mut self){assert!(self.users>0);self.users-=1;if self.users==0{self.window=0;self.device=0;}}
+}
+struct Screen {index:u32,mode:Output,claim:spin::Mutex<ScreenClaim>}
+impl Screen {
+ fn claimed(&self)->bool {crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().users!=0)}
+ fn acquire(&self,window:u64,device:usize)->bool {crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().acquire(window,device))}
+ fn release(&self){crate::arch::runtime::with_local_interrupts_masked(||self.claim.lock().release());}
+}
 struct Window {id:u64,screen:spin::Mutex<Arc<Screen>>,geometry:spin::Mutex<Geometry>,closed:AtomicBool,relative:AtomicBool}
 impl Window {
  fn bounds(&self)->Geometry{crate::arch::runtime::with_local_interrupts_masked(||*self.geometry.lock())}
@@ -26,7 +40,11 @@ static STATE:AtomicPtr<State>=AtomicPtr::new(core::ptr::null_mut());
 static UI_OWNER:spin::Once<aluminos_scheduler::ThreadId>=spin::Once::new();
 #[repr(C)] struct ApplicationGpu {owner:*mut c_void,ops:Operations,info:crate::nvidia_gsp_init::RenderInfo,release:unsafe extern "C" fn(*mut c_void)}
 #[repr(C)] struct Extent {width:u32,height:u32}
-#[repr(C)] struct Consumer {context:*mut c_void,submit:unsafe extern "C" fn(*mut c_void,*mut c_void,u64,*mut u64)->i32,poll:unsafe extern "C" fn(*mut c_void,u64)->i32,disconnect:unsafe extern "C" fn(*mut c_void)}
+#[repr(C)] struct Consumer {context:*mut c_void,submit:unsafe extern "C" fn(*mut c_void,*mut c_void,u64,*mut u64)->i32,poll:unsafe extern "C" fn(*mut c_void,u64)->i32,disconnect:unsafe extern "C" fn(*mut c_void)->i32,
+ create_image:Option<unsafe extern "C" fn(*mut c_void,*const c_void,*mut u64,*mut u64)->i32>,
+ destroy_image:Option<unsafe extern "C" fn(*mut c_void,u64,u64)>,prepare_destroy:Option<unsafe extern "C" fn(*mut c_void)->i32>,
+ wait_retired:Option<unsafe extern "C" fn(*mut c_void,u64,u64)->i32>}
+const _:()=assert!(core::mem::size_of::<Consumer>()==8*core::mem::size_of::<usize>());
 #[repr(C)] struct SurfaceOwner {owner:*mut c_void,retain:unsafe extern "C" fn(*mut c_void)->i32,release:unsafe extern "C" fn(*mut c_void),snapshot:unsafe extern "C" fn(*mut c_void,*mut Extent)->i32,connect:unsafe extern "C" fn(*mut c_void,*mut c_void,*const c_void,*mut Consumer)->i32,immediate_present:u32}
 unsafe extern "C" {
  fn aluminos_nvk_owner_create(owner:*mut c_void,ops:*const Operations)->*mut c_void;
@@ -48,7 +66,7 @@ pub(crate) fn start(mut gpu:Box<RetainedDisplay>,inputs:[crate::input_device::Na
  gpu.install_audio(||Some(current()),|args|crate::cxx_guest::output(alloc::format!("AluminOS: HDA {args}\n").as_bytes())).expect("application audio");
  let mut screens=Vec::new();let mut x=0i32;
  for i in 0..gpu.render_output_count(){let surface=gpu.render_output_surface(i).unwrap();let (_,_,timing)=gpu.render_output_mode(i).unwrap();
-  screens.push(Arc::new(Screen{index:i as u32,mode:Output{geometry:Geometry{x,y:0,width:surface.width,height:surface.height},refresh:timing.refresh_millihz().unwrap()},claimed:AtomicBool::new(false)}));x=x.checked_add(surface.width as i32).unwrap();}
+  screens.push(Arc::new(Screen{index:i as u32,mode:Output{geometry:Geometry{x,y:0,width:surface.width,height:surface.height},refresh:timing.refresh_millihz().unwrap()},claim:spin::Mutex::new(ScreenClaim::default())}));x=x.checked_add(surface.width as i32).unwrap();}
  let info=gpu.render_info().expect("application GPU identity");
  let owner=unsafe{aluminos_nvk_owner_create((&mut *gpu as *mut RetainedDisplay).cast(),&Operations::native())};assert!(!owner.is_null());
  assert!(UI_OWNER.get().is_none(),"native application already installed");
@@ -61,7 +79,7 @@ pub(crate) fn stop(){
  if STATE.load(Ordering::Acquire).is_null(){return;}
  let s=state();if s.gpu.is_none(){return;}
  assert_eq!(s.leases.load(Ordering::Acquire),0,"application Vulkan instances still alive");
- assert!(s.screens.iter().all(|o|!o.claimed.load(Ordering::Acquire)),"application swapchains still alive");
+ assert!(s.screens.iter().all(|o|!o.claimed()),"application swapchains still alive");
  unsafe{aluminos_nvk_owner_destroy(s.owner)};s.owner=core::ptr::null_mut();
  s.gpu.take().unwrap().shutdown().expect("application GPU shutdown");
  crate::cxx_guest::output(b"AluminOS: native-application shutdown=verified\n");
@@ -81,7 +99,7 @@ unsafe extern "C" fn release_gpu(_: *mut c_void){let s=state();assert_eq!(s.leas
 #[unsafe(no_mangle)] unsafe extern "C" fn aluminos_window_v1_fullscreen(id:u64,output:u32,enabled:i32,g:*mut Geometry)->i32 {
  let s=state();let Some(w)=window(s,id)else{return 0;};let Some(screen)=s.screens.get(output as usize).cloned()else{return 0;};
  if enabled==0{unsafe{g.write(w.bounds())};return 1;}
- if w.output().claimed.load(Ordering::Acquire){return 0;}
+ if w.output().claimed(){return 0;}
  let geometry=screen.mode.geometry;w.set_output(screen);w.set_bounds(geometry);unsafe{g.write(geometry)};1
 }
 #[unsafe(no_mangle)] extern "C" fn aluminos_window_v1_visible(id:u64,visible:i32)->i32 {
@@ -95,19 +113,37 @@ unsafe extern "C" fn retain(p:*mut c_void)->i32 {unsafe{Arc::increment_strong_co
 unsafe extern "C" fn release(p:*mut c_void){unsafe{Arc::decrement_strong_count(p.cast::<Window>())};}
 unsafe extern "C" fn snapshot(p:*mut c_void,e:*mut Extent)->i32 {let w=unsafe{&*p.cast::<Window>()};if w.closed.load(Ordering::Acquire){return -1000000000;}let g=w.bounds();unsafe{e.write(Extent{width:g.width,height:g.height})};0}
 struct Connection{inner:Consumer,screen:Arc<Screen>}
-unsafe extern "C" fn submit(p:*mut c_void,q:*mut c_void,i:u64,r:*mut u64)->i32 {let c=unsafe{&mut *p.cast::<Connection>()};unsafe{(c.inner.submit)(c.inner.context,q,i,r)}}
-unsafe extern "C" fn poll(p:*mut c_void,r:u64)->i32 {let c=unsafe{&mut *p.cast::<Connection>()};unsafe{(c.inner.poll)(c.inner.context,r)}}
-unsafe extern "C" fn disconnect(p:*mut c_void){let c=unsafe{Box::from_raw(p.cast::<Connection>())};unsafe{(c.inner.disconnect)(c.inner.context)};c.screen.claimed.store(false,Ordering::Release);}
+unsafe extern "C" fn submit(p:*mut c_void,q:*mut c_void,i:u64,r:*mut u64)->i32 {let c=unsafe{&*p.cast::<Connection>()};unsafe{(c.inner.submit)(c.inner.context,q,i,r)}}
+unsafe extern "C" fn poll(p:*mut c_void,r:u64)->i32 {let c=unsafe{&*p.cast::<Connection>()};unsafe{(c.inner.poll)(c.inner.context,r)}}
+unsafe extern "C" fn disconnect(p:*mut c_void)->i32 {
+ let c=unsafe{&*p.cast::<Connection>()};let result=unsafe{(c.inner.disconnect)(c.inner.context)};
+ if result!=0{return result;} // Quarantine the connection and screen with its GPU backing.
+ let c=unsafe{Box::from_raw(p.cast::<Connection>())};c.screen.release();0
+}
+unsafe extern "C" fn create_image(p:*mut c_void,i:*const c_void,image:*mut u64,memory:*mut u64)->i32 {let c=unsafe{&*p.cast::<Connection>()};unsafe{(c.inner.create_image.unwrap())(c.inner.context,i,image,memory)}}
+unsafe extern "C" fn destroy_image(p:*mut c_void,image:u64,memory:u64){let c=unsafe{&*p.cast::<Connection>()};unsafe{(c.inner.destroy_image.unwrap())(c.inner.context,image,memory)}}
+unsafe extern "C" fn prepare_destroy(p:*mut c_void)->i32 {let c=unsafe{&*p.cast::<Connection>()};unsafe{(c.inner.prepare_destroy.unwrap())(c.inner.context)}}
+unsafe extern "C" fn wait_retired(p:*mut c_void,receipt:u64,timeout:u64)->i32 {let c=unsafe{&*p.cast::<Connection>()};unsafe{(c.inner.wait_retired.unwrap())(c.inner.context,receipt,timeout)}}
 unsafe extern "C" fn connect(p:*mut c_void,d:*mut c_void,info:*const c_void,out:*mut Consumer)->i32 {
  let w=unsafe{&*p.cast::<Window>()};if w.closed.load(Ordering::Acquire){return -1000000000;}
  let screen=w.output();let g=w.bounds();if g.width!=screen.mode.geometry.width || g.height!=screen.mode.geometry.height{return -3;}
- if screen.claimed.swap(true,Ordering::AcqRel){return -1000000001;}
+ if !screen.acquire(w.id,d as usize){return -1000000001;}
  let index=screen.index;
  let mut inner=core::mem::MaybeUninit::uninit();let result=unsafe{aluminos_nvk_wsi_presenter(d,index,info,inner.as_mut_ptr())};
- if result!=0{screen.claimed.store(false,Ordering::Release);return result;}
- let c=Box::new(Connection{inner:unsafe{inner.assume_init()},screen});unsafe{out.write(Consumer{context:Box::into_raw(c).cast(),submit,poll,disconnect})};0
+ if result!=0{screen.release();return result;}
+ let inner=unsafe{inner.assume_init()};
+ let create_image=inner.create_image.map(|_|create_image as unsafe extern "C" fn(*mut c_void,*const c_void,*mut u64,*mut u64)->i32);
+ let destroy_image=inner.destroy_image.map(|_|destroy_image as unsafe extern "C" fn(*mut c_void,u64,u64));
+ let prepare_destroy=inner.prepare_destroy.map(|_|prepare_destroy as unsafe extern "C" fn(*mut c_void)->i32);
+ let wait_retired=inner.wait_retired.map(|_|wait_retired as unsafe extern "C" fn(*mut c_void,u64,u64)->i32);
+ let c=Box::new(Connection{inner,screen});unsafe{out.write(Consumer{context:Box::into_raw(c).cast(),submit,poll,disconnect,create_image,destroy_image,prepare_destroy,wait_retired})};0
 }
-#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_window_v1_surface_owner(id:u64,out:*mut SurfaceOwner)->i32 {let Some(w)=window(state(),id)else{return -1000000000;};unsafe{out.write(SurfaceOwner{owner:Arc::as_ptr(&w) as *mut c_void,retain,release,snapshot,connect,immediate_present:1})};0}
+#[unsafe(no_mangle)] unsafe extern "C" fn aluminos_window_v1_surface_owner(id:u64,out:*mut SurfaceOwner)->i32 {
+ let Some(w)=window(state(),id)else{return -1000000000;};
+ // Transfer one strong reference to the C bridge. It releases this temporary
+ // lease after the surface acquires its own reference, including error paths.
+ unsafe{out.write(SurfaceOwner{owner:Arc::into_raw(w).cast_mut().cast(),retain,release,snapshot,connect,immediate_present:1})};0
+}
 fn scancode(key:Key)->u32 {match key {
  Key::Us(c)=>match c.to_ascii_lowercase(){'a'..='z'=>4+c.to_ascii_lowercase() as u32-'a' as u32,'1'..='9'=>30+c as u32-'1' as u32,'0'=>39,' '=>44,'-'=>45,'='=>46,'['=>47,']'=>48,'\\'=>49,';'=>51,'\''=>52,'`'=>53,','=>54,'.'=>55,'/'=>56,_=>0},
  Key::Enter=>40,Key::Escape=>41,Key::Backspace=>42,Key::Tab=>43,Key::CapsLock=>57,Key::Function(n) if (1..=12).contains(&n)=>57+n as u32,

@@ -35,14 +35,19 @@ static void driver_function(void){}
 static unsigned surface_refs,enumerations;
 static VkResult enumeration=VK_SUCCESS;
 static VkResult enumerate(VkInstance i,uint32_t *count,VkPhysicalDevice *out){
- assert(i==(VkInstance)(uintptr_t)7 && *count==1);enumerations++;
+ assert(i==(VkInstance)(uintptr_t)7 && *count==1 && surface_refs==1);enumerations++;
  *count=1;*out=(VkPhysicalDevice)(uintptr_t)8;return enumeration;
 }
 static VkResult retain(void *p){assert(p==(void*)43);surface_refs++;return VK_SUCCESS;}
 static void drop_window(void *p){assert(p==(void*)43 && surface_refs);surface_refs--;}
-static VkResult snapshot(void *p,VkExtent2D *out){assert(p==(void*)43);*out=(VkExtent2D){80,60};return VK_SUCCESS;}
+static VkResult snapshot(void *p,VkExtent2D *out){assert(p==(void*)43 && surface_refs>=2);*out=(VkExtent2D){80,60};return VK_SUCCESS;}
+static void *custom_alloc(void *user,size_t size,size_t align,VkSystemAllocationScope scope){
+ (void)user;(void)align;(void)scope;assert(surface_refs==1);return malloc(size);
+}
+static void custom_free(void *user,void *p){(void)user;free(p);}
 VkResult aluminos_window_v1_surface_owner(uint64_t token,struct aluminos_wsi_window *out){
  if(token!=123)return VK_ERROR_SURFACE_LOST_KHR;
+ surface_refs++; /* The bridge receives one owned temporary lease. */
  *out=(struct aluminos_wsi_window){.owner=(void*)43,.retain=retain,.release=drop_window,.snapshot=snapshot};return VK_SUCCESS;
 }
 VkResult aluminos_nvk_surface_create(VkPhysicalDevice p,const struct aluminos_wsi_window *w,const VkAllocationCallbacks *a,VkSurfaceKHR *out){
@@ -75,7 +80,8 @@ int main(void){
  enumeration=VK_ERROR_DEVICE_LOST;
  assert(aluminos_window_v1_vulkan_surface(123,instance,NULL,&surface)==VK_ERROR_DEVICE_LOST && !surface && !surface_refs);
  enumeration=VK_SUCCESS;
- assert(aluminos_window_v1_vulkan_surface(123,instance,NULL,&surface)==VK_SUCCESS && surface && surface_refs==1);
+ VkAllocationCallbacks custom={.pfnAllocation=custom_alloc,.pfnFree=custom_free};
+ assert(aluminos_window_v1_vulkan_surface(123,instance,&custom,&surface)==VK_SUCCESS && surface && surface_refs==1);
  assert(aluminos_window_v1_vulkan_support(instance,(VkPhysicalDevice)(uintptr_t)8,0));
  assert(!aluminos_window_v1_vulkan_support(instance,(VkPhysicalDevice)(uintptr_t)8,1));
  assert(!aluminos_window_v1_vulkan_support(NULL,(VkPhysicalDevice)(uintptr_t)8,0));

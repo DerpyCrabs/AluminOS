@@ -41,7 +41,7 @@ int main(void) {
    VkInstance instance=(VkInstance)(uintptr_t)1; VkSurfaceKHR surface;
    struct aluminos_wsi_window window={.owner=&t,.retain=retain,.release=release,.snapshot=snapshot};
    assert(aluminos_wsi_surface_create(instance,&window,(VkExtent2D){8192,8192},NULL,&surface)==VK_SUCCESS);
-   struct aluminos_wsi_chain_ops ops={&t,create,destroy,submit,poll,signal_acquire};
+   struct aluminos_wsi_chain_ops ops={&t,0,create,destroy,submit,poll,signal_acquire};
    VkSwapchainCreateInfoKHR info={.sType=VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,.surface=surface,
       .minImageCount=2,.imageFormat=VK_FORMAT_B8G8R8A8_UNORM,.imageColorSpace=VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
       .imageExtent={1280,720},.imageArrayLayers=1,.imageUsage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
@@ -88,6 +88,15 @@ int main(void) {
    assert(aluminos_wsi_surface_create(instance,&window,(VkExtent2D){8192,8192},NULL,&surface)==VK_SUCCESS);
    info.surface=surface;info.presentMode=VK_PRESENT_MODE_IMMEDIATE_KHR;
    assert(aluminos_wsi_chain_create(instance,&info,&ops,&allocator,&chain)==VK_SUCCESS && t.live==2);
+   assert(aluminos_wsi_chain_destroy(chain)==VK_SUCCESS && !t.live);
+   ops.preferred_images=3;
+   assert(info.minImageCount==2);
+   assert(aluminos_wsi_chain_create(instance,&info,&ops,&allocator,&chain)==VK_SUCCESS && t.live==3);
+   count=0;assert(aluminos_wsi_chain_images(chain,&count,NULL)==VK_SUCCESS && count==3);
+   uint32_t slots[3];
+   for(unsigned n=0;n<3;n++)assert(aluminos_wsi_chain_acquire(chain,semaphore,VK_NULL_HANDLE,&slots[n])==VK_SUCCESS);
+   assert(slots[0]!=slots[1] && slots[1]!=slots[2] && slots[0]!=slots[2]);
+   assert(aluminos_wsi_chain_acquire(chain,semaphore,VK_NULL_HANDLE,&index)==VK_NOT_READY);
    assert(aluminos_wsi_chain_destroy(chain)==VK_SUCCESS && !t.live);
    aluminos_wsi_surface_destroy(instance,surface);assert(!t.leases);
    puts("Native swapchain: allocation rollback, GPU-reader retirement, semaphore handoff and resize verified");

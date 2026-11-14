@@ -11,6 +11,9 @@ struct aluminos_wsi_chain;
  * externally synchronized presentation queue; no owner lock may span it. */
 struct aluminos_wsi_chain_ops {
    void *context;
+   /* Preferred backing count, still bounded by surface capabilities. A direct
+    * consumer retains a scanned image independently of GPU producer work. */
+   uint32_t preferred_images;
    VkResult (*create)(void *, const VkImageCreateInfo *, VkImage *, VkDeviceMemory *);
    void (*destroy)(void *, VkImage, VkDeviceMemory);
    VkResult (*submit)(void *, VkQueue, VkImage, uint32_t, const VkSemaphore *, uint64_t *);
@@ -25,6 +28,8 @@ VkResult aluminos_wsi_chain_images(struct aluminos_wsi_chain *, uint32_t *, VkIm
 VkResult aluminos_wsi_chain_acquire(struct aluminos_wsi_chain *, VkSemaphore, VkFence, uint32_t *);
 VkResult aluminos_wsi_chain_present(struct aluminos_wsi_chain *, VkQueue, uint32_t, uint32_t, const VkSemaphore *);
 VkResult aluminos_wsi_chain_poll(struct aluminos_wsi_chain *);
+/* Earliest display/GPU reader receipt that can make another image available. */
+uint64_t aluminos_wsi_chain_wait_target(const struct aluminos_wsi_chain *);
 void aluminos_wsi_chain_retire(struct aluminos_wsi_chain *);
 /* Caller first completes application GPU accesses, as required by Vulkan.
  * Returns NOT_READY rather than freeing memory still read by the consumer. */

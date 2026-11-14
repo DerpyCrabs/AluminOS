@@ -1747,10 +1747,11 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         raise RuntimeError('vkQuake timedemo/shutdown incomplete')
                     sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
                     from timing import parse, require_gpu
-                    if parse(serial) is None:
+                    frame_timing=parse(serial)
+                    if frame_timing is None:
                         raise RuntimeError('vkQuake frame timing report missing')
                     require_gpu(serial,root_volume.gpu_timing if root_volume is not None else False)
-                    (directory/'vkquake-result.json').write_text(json.dumps({'timedemo':re.findall(r'^.*frames.*seconds.*fps.*$',serial,re.M|re.I),'shutdown':True},indent=2))
+                    (directory/'vkquake-result.json').write_text(json.dumps({'timedemo':re.findall(r'^.*frames.*seconds.*fps.*$',serial,re.M|re.I),'shutdown':True,'direct_scanout':validate_game_direct(serial,frame_timing['frames'])},indent=2))
                 elif mesa:
                     motion = validate_mesa_result(proc.returncode, serial)
                     (directory/'compositor-motion.json').write_text(json.dumps(motion, indent=2))
@@ -1820,6 +1821,21 @@ def gpu_cycles_verified(outcomes,expected=2):
                                    and o.get('gpu_presentation_verified') is True for o in outcomes)
 
 
+def validate_game_direct(serial, frames):
+    rows=[line.strip() for line in serial.splitlines() if line.startswith('AluminOS: WSI direct-scanout ')]
+    if not rows:
+        return None  # Older images remain valid comparison inputs, without this claim.
+    submitted=retired=0
+    for row in rows:
+        match=re.fullmatch(r'AluminOS: WSI direct-scanout submitted=(\d+) retired=(\d+) image-copies=0 teardown=verified',row)
+        if not match or int(match[1])!=int(match[2]):
+            raise RuntimeError('Incomplete direct WSI retirement')
+        submitted+=int(match[1]);retired+=int(match[2])
+    if submitted<frames:
+        raise RuntimeError('Direct WSI receipts do not cover the timedemo frame count')
+    return {'connections':len(rows),'submitted':submitted,'retired':retired,'image_copies':0}
+
+
 def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, require_skia=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None):
     outcome = {'success': False, 'kind': 'vkquake-timedemo' if native_probe == 'game' else 'nvidia-mesa-runtime' if native_probe == 'mesa' else 'nvidia-browser-startup' if native_probe == 'browser' else 'nvidia-retained-display' if native_probe == 'retained' else 'nvidia-native-dma' if native_probe else 'vfio-assignment-only'}
     try:
@@ -1848,7 +1864,7 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         outcome['gpu_bar1_cpu_verified'] = native_probe == 'mesa'
         outcome['gpu_rendering_verified'] = native_probe == 'mesa' or gpu_browser
         outcome['gpu_presentation_verified'] = native_probe == 'mesa' or gpu_browser
-        outcome['gpu_direct_scanout_verified'] = native_probe == 'mesa'
+        outcome['gpu_direct_scanout_verified'] = native_probe == 'mesa' or (native_probe=='game' and outcome['vkquake_timedemo'].get('direct_scanout') is not None)
         if gpu_browser:
             outcome['gpu_browser_compositing_verified']=True
             outcome['browser_video_hardware_verified']=browser_video and (directory/'browser-video-hardware.json').is_file()

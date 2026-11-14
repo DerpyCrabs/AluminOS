@@ -14,11 +14,13 @@ def main():
     output.mkdir(parents=True)
     stubs = output/'mesa-runtime'
     (stubs/'c11').mkdir(parents=True)
+    (stubs/'util').mkdir()
+    (stubs/'util/os_time.h').write_text('#include <stdint.h>\nint64_t os_time_get_nano(void);\nvoid os_time_sleep(int64_t);\n')
     for header in ['nvk_device.h', 'nvk_physical_device.h', 'nvk_entrypoints.h', 'vk_instance.h',
                    'vk_queue.h', 'vk_fence.h', 'vk_semaphore.h', 'vk_sync.h', 'c11/threads.h']:
         (stubs/header).write_text('#include "runtime.h"\n')
     for name, extra in [('native-wsi-test', []), ('native-swapchain-test', ['nvk_native_swapchain.c']),
-                        ('native-swapchain-dispatch-test', ['nvk_native_swapchain.c'])]:
+                        ('native-swapchain-dispatch-test', ['nvk_native_swapchain.c']), ('native-direct-present-test', [])]:
         subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-g',
                         '-D_POSIX_C_SOURCE=200809L', '-I'+str(args.headers),'-I'+str(root/'toolchains/mesa'),
                         '-I'+str(stubs), '-I'+str(root/'toolchains/mesa/fixtures/wsi-dispatch'),

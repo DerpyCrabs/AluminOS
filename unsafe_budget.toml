@@ -910,16 +910,16 @@ version = 1
 # ADR0137: native GPU, current Rust platform and qualification boundaries.
 "kernel/src/browser_gpu.rs" = 7
 "kernel/src/browser_gpu_stop.rs" = 6
-"kernel/src/mesa_gpu.rs" = 111 # Serialized present-mode ABI callback.
+"kernel/src/mesa_gpu.rs" = 165 # Serialized present-mode ABI callback.
 "kernel/src/mesa_guest.rs" = 10
 "kernel/src/mesa_runtime.rs" = 9
 "kernel/src/mesa_scene.rs" = 44
 "kernel/src/mesa_scene_benchmark.rs" = 4
 "kernel/src/nvidia_compute_memory.rs" = 4
-"kernel/src/nvidia_gr_channel.rs" = 31
-"kernel/src/nvidia_gr_context.rs" = 11
+"kernel/src/nvidia_gr_channel.rs" = 36
+"kernel/src/nvidia_gr_context.rs" = 15
 "kernel/src/nvidia_probe.rs" = 43
-"kernel/src/nvidia_retained_render.rs" = 51 # Explicit mode preserves the scanout producer/retirement contract.
+"kernel/src/nvidia_retained_render.rs" = 73 # Explicit mode preserves the scanout producer/retirement contract.
 "kernel/src/nvidia_retained_shutdown.rs" = 4
 "kernel/src/nvidia_video_channel.rs" = 8
 "personality/browser-runtime/tests/deadline_abi.rs" = 6
@@ -957,4 +957,11 @@ version = 1
 
 # Native application ABI: authenticated UI owner, retained Arc window/consumer
 # handles, trusted C arguments, and serialized GPU callbacks.
-"kernel/src/native_application.rs" = 60
+"kernel/src/native_application.rs" = 81
+
+# ADR0138: retained VRAM and direct presentation ownership, exact reviewed counts.
+"kernel/src/nvidia_bar1.rs" = 11
+"kernel/src/nvidia_bar1_plan.rs" = 0
+"kernel/src/nvidia_direct_scanout.rs" = 3
+"kernel/src/nvidia_scanout_pool.rs" = 0
+"tests/architecture/src/nvidia_bar1_tests.rs" = 0

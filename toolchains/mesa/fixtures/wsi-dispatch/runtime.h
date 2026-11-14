@@ -8,13 +8,21 @@
 #include <string.h>
 #include <threads.h>
 struct vk_instance {unsigned unused;};
+struct vk_device_dispatch_table {
+   PFN_vkQueueSubmit QueueSubmit;
+   PFN_vkCreateFence CreateFence;
+   PFN_vkDestroyFence DestroyFence;
+   PFN_vkGetFenceStatus GetFenceStatus;
+   PFN_vkResetFences ResetFences;
+};
+struct nvkmd_dev {unsigned unused;};
 struct vk_device {
    VkAllocationCallbacks alloc;
-   struct {PFN_vkQueueSubmit QueueSubmit;} dispatch_table;
+   struct vk_device_dispatch_table dispatch_table;
    bool lost;
 };
 struct nvk_physical_device {struct {struct vk_instance *instance;} vk;};
-struct nvk_device {struct vk_device vk; struct nvk_physical_device physical;};
+struct nvk_device {struct vk_device vk; struct nvk_physical_device physical; struct nvkmd_dev *nvkmd;};
 struct vk_queue {struct {struct vk_device *device;} base;};
 struct vk_sync {unsigned signals;};
 struct vk_semaphore {struct {struct vk_device *device;} base; VkSemaphoreType type; struct vk_sync sync;};

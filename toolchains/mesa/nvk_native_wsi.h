@@ -9,7 +9,16 @@ struct aluminos_wsi_consumer {
     * On success the receipt is nonzero and monotonic for this connection. */
    VkResult (*submit)(void *, VkQueue, VkImage, uint64_t *);
    VkResult (*poll)(void *, uint64_t);
-   void (*disconnect)(void *);
+   /* Failure retains context and its output claim together for device reset. */
+   VkResult (*disconnect)(void *);
+   /* Optional output-owned image backing. Supply all three together. Teardown
+    * retires the last displayed image before the chain frees any allocation. */
+   VkResult (*create_image)(void *,const VkImageCreateInfo *,VkImage *,VkDeviceMemory *);
+   void (*destroy_image)(void *,VkImage,VkDeviceMemory);
+   VkResult (*prepare_destroy)(void *);
+   /* Recheck the receipt under the completion producer's lock before parking.
+    * NOT_READY is a bounded observation timeout; the caller owns its deadline. */
+   VkResult (*wait_retired)(void *,uint64_t,uint64_t);
 };
 
 /* The window owner grants a retained lease, not a borrowed SDL_Window pointer.

@@ -618,6 +618,15 @@ class AssignmentTests(unittest.TestCase):
             with self.subTest(text=text),self.assertRaises(RuntimeError):v.validate_mesa_result(33,text)
         with self.assertRaises(RuntimeError):v.validate_mesa_result(35,good)
 
+    def test_direct_game_requires_complete_receipt_retirement(self):
+        row=lambda sent,retired:f'AluminOS: WSI direct-scanout submitted={sent} retired={retired} image-copies=0 teardown=verified'
+        good=row(1,1)+'\n'+row(1000,1000)
+        result=v.validate_game_direct(good,969)
+        self.assertEqual(result,{'connections':2,'submitted':1001,'retired':1001,'image_copies':0})
+        self.assertIsNone(v.validate_game_direct('',969))
+        for bad in [row(1000,999),row(10,10),good.replace('image-copies=0','image-copies=1'),good.replace('teardown=verified','teardown=failed')]:
+            with self.subTest(bad=bad),self.assertRaises(RuntimeError):v.validate_game_direct(bad,969)
+
     def test_native_application_requires_actual_secondary_execution(self):
         good='AluminOS: SMP ONLINE cpus=4 mask=0xf\nAluminOS: CXX SMP workers-mask=0xe retired=6'
         v.validate_native_application_smp(good)

@@ -22,11 +22,15 @@ struct native_swapchain {
 static struct native_swapchain *swapchain(VkSwapchainKHR handle) {return (void *)(uintptr_t)handle;}
 static VkResult create_image(void *context,const VkImageCreateInfo *info,VkImage *image,VkDeviceMemory *memory)
 {
-   return aluminos_nvk_swapchain_image_create(((struct native_swapchain *)context)->device,info,image,memory);
+   struct native_swapchain *s=context;
+   return s->consumer.create_image ? s->consumer.create_image(s->consumer.context,info,image,memory)
+      : aluminos_nvk_swapchain_image_create(s->device,info,image,memory);
 }
 static void destroy_image(void *context,VkImage image,VkDeviceMemory memory)
 {
-   aluminos_nvk_swapchain_image_destroy(((struct native_swapchain *)context)->device,image,memory);
+   struct native_swapchain *s=context;
+   if(s->consumer.destroy_image)s->consumer.destroy_image(s->consumer.context,image,memory);
+   else aluminos_nvk_swapchain_image_destroy(s->device,image,memory);
 }
 static VkResult submit_image(void *context,VkQueue queue,VkImage image,uint32_t count,const VkSemaphore *waits,uint64_t *receipt)
 {
@@ -80,7 +84,13 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_CreateSwapchainKHR(VkDevice device,const VkSw
    if (!s->consumer.context || !s->consumer.submit || !s->consumer.poll || !s->consumer.disconnect) {
       result=VK_ERROR_INITIALIZATION_FAILED; goto disconnect;
    }
-   struct aluminos_wsi_chain_ops ops={s,create_image,destroy_image,submit_image,poll_image,signal_acquire};
+   if((s->consumer.create_image || s->consumer.destroy_image || s->consumer.prepare_destroy) &&
+      (!s->consumer.create_image || !s->consumer.destroy_image || !s->consumer.prepare_destroy)) {
+      result=VK_ERROR_INITIALIZATION_FAILED;goto disconnect;
+   }
+   /* One scanned image plus two producer slots preserves CPU/GPU overlap.
+    * minImageCount is a lower bound; enumeration reports the actual backing. */
+   struct aluminos_wsi_chain_ops ops={s,s->consumer.create_image ? 3 : 0,create_image,destroy_image,submit_image,poll_image,signal_acquire};
    result=aluminos_wsi_chain_create(instance,info,&ops,alloc,&s->chain);
    if (result!=VK_SUCCESS) goto disconnect;
    *output=(VkSwapchainKHR)(uintptr_t)s; return VK_SUCCESS;
@@ -102,6 +112,9 @@ VKAPI_ATTR void VKAPI_CALL nvk_DestroySwapchainKHR(VkDevice device,VkSwapchainKH
    if (!handle) return;
    struct native_swapchain *s=swapchain(handle);
    if (s->device!=device) return;
+   if(s->consumer.prepare_destroy && s->consumer.prepare_destroy(s->consumer.context)!=VK_SUCCESS) {
+      vk_device_set_lost(&nvk_device_from_handle(device)->vk,"direct scanout teardown failed");return;
+   }
    for (;;) {
       mtx_lock(&s->mutex);
       VkResult result=aluminos_wsi_chain_destroy(s->chain);
@@ -115,7 +128,9 @@ VKAPI_ATTR void VKAPI_CALL nvk_DestroySwapchainKHR(VkDevice device,VkSwapchainKH
       }
       yield_ns(1000000);
    }
-   s->consumer.disconnect(s->consumer.context);
+   if(s->consumer.disconnect(s->consumer.context)!=VK_SUCCESS) {
+      vk_device_set_lost(&nvk_device_from_handle(device)->vk,"native output claim remains quarantined");return;
+   }
    mtx_destroy(&s->mutex);
    VkAllocationCallbacks alloc=s->allocator; vk_free(&alloc,s);
 }
@@ -146,12 +161,16 @@ VKAPI_ATTR VkResult VKAPI_CALL nvk_AcquireNextImageKHR(VkDevice device,VkSwapcha
       if (vk_device_is_lost(&nvk_device_from_handle(device)->vk)) return VK_ERROR_DEVICE_LOST;
       mtx_lock(&s->mutex);
       VkResult result=aluminos_wsi_chain_acquire(s->chain,semaphore,fence,index);
+      uint64_t wait_receipt=result==VK_NOT_READY?aluminos_wsi_chain_wait_target(s->chain):0;
       mtx_unlock(&s->mutex);
       if (result!=VK_NOT_READY || !timeout) return result;
       uint64_t now=monotonic_ns();
       if (now>=deadline) return VK_TIMEOUT;
       uint64_t remaining=deadline-now;
-      yield_ns(remaining<1000000 ? remaining : 1000000);
+      if(wait_receipt && s->consumer.wait_retired) {
+         result=s->consumer.wait_retired(s->consumer.context,wait_receipt,remaining);
+         if(result<0)return result;
+      } else yield_ns(remaining<1000000 ? remaining : 1000000);
    }
 }
 VKAPI_ATTR VkResult VKAPI_CALL nvk_AcquireNextImage2KHR(VkDevice device,const VkAcquireNextImageInfoKHR *info,uint32_t *index)

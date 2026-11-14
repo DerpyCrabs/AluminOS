@@ -34,12 +34,17 @@ VkResult aluminos_window_v1_vulkan_surface(uint64_t token, VkInstance instance,
     * global last device, a monitor index as a handle, or another instance. */
    PFN_vkEnumeratePhysicalDevices enumerate=(PFN_vkEnumeratePhysicalDevices)
       aluminos_nvk_instance_proc(instance,"vkEnumeratePhysicalDevices");
-   if(!enumerate)return VK_ERROR_INITIALIZATION_FAILED;
-   VkPhysicalDevice physical=VK_NULL_HANDLE;uint32_t count=1;
-   result=enumerate(instance,&count,&physical);
-   if(result<0)return result;
-   if(result!=VK_SUCCESS || count!=1 || !physical)return VK_ERROR_INITIALIZATION_FAILED;
-   return aluminos_nvk_surface_create(physical,&window,allocator,output);
+   if(!enumerate)result=VK_ERROR_INITIALIZATION_FAILED;
+   else {
+      VkPhysicalDevice physical=VK_NULL_HANDLE;uint32_t count=1;
+      result=enumerate(instance,&count,&physical);
+      if(result>=0) {
+         if(result!=VK_SUCCESS || count!=1 || !physical)result=VK_ERROR_INITIALIZATION_FAILED;
+         else result=aluminos_nvk_surface_create(physical,&window,allocator,output);
+      }
+   }
+   window.release(window.owner);
+   return result;
 }
 
 VkBool32 aluminos_window_v1_vulkan_support(VkInstance instance,VkPhysicalDevice physical,uint32_t family)
