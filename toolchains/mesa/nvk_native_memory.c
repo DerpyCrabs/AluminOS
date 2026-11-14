@@ -742,10 +742,8 @@ static VkResult context_signal(struct nvkmd_ctx *ctx, struct vk_object_base *log
    for (uint32_t i = 0; i < count; i++) {
       VkResult result = serial ? aluminos_nvk_sync_defer(signals[i].sync, signals[i].signal_value, d, poll_submission, serial) :
          vk_sync_signal(log ? log->device : NULL, signals[i].sync, signals[i].signal_value);
-      /* The sync adapter has one deferred timeline payload. Preserve earlier
-       * host-observer semantics by draining before replacing that payload;
-       * binary semaphore reuse remains an error. A future payload FIFO can
-       * remove this compatibility drain without delaying earlier host waits. */
+      /* A full timeline payload queue is the exceptional backpressure path.
+       * The shared drain completes published work before retrying admission. */
       if (result==VK_NOT_READY && (signals[i].sync->flags & VK_SYNC_IS_TIMELINE)) {
          result=context_sync(ctx,log);
          if (result==VK_SUCCESS)
