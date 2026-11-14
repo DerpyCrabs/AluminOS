@@ -589,6 +589,8 @@ fn initialize_libc(started:&Started){
         || unsafe {aluminos_libc_publish_initial_tls_v1(tls.tcb_pointer() as *mut c_void,tls.canary())} != 0 {fatal();}
     stage("constructors");
     require(unsafe {started.runtime.initialize(started.preinit,started.init)});
+    #[cfg(feature="native-browser-storage")]
+    crate::ext4_read_diagnostic::run(started.disk_running.read_diagnostic());
 }
 unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
     // Move all owned startup inputs out of scheduler-retained storage. setup

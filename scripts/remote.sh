@@ -182,7 +182,7 @@ run_one() {
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$browser_candidate" "$qemu_pinning" "$x86_smp_negative" "$jobs"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_VKQUAKE_ASSETS ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_CURRENT_ENGINE ALUMINOS_DISPLAY_MODES ALUMINOS_BROWSER_FIXTURE ALUMINOS_SKIA_BUILD ALUMINOS_NAK_PROBE ALUMINOS_MESA_BUILD ALUMINOS_MESA_STOP ALUMINOS_MESA_STOP_MS ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS ALUMINOS_VFIO_ESP CLANG LLVM_AR ALUMINOS_LOCAL_DESKTOP ALUMINOS_X86_BROWSER_CANDIDATE ALUMINOS_X86_TRIAL_STORE ALUMINOS_LIMINE_ARCHIVE ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_INPUT ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_VKQUAKE_ASSETS ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_CURRENT_ENGINE ALUMINOS_DISPLAY_MODES ALUMINOS_BROWSER_FIXTURE ALUMINOS_SKIA_BUILD ALUMINOS_NAK_PROBE ALUMINOS_MESA_BUILD ALUMINOS_MESA_STOP ALUMINOS_MESA_STOP_MS ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS ALUMINOS_VFIO_ESP CLANG LLVM_AR ALUMINOS_LOCAL_DESKTOP ALUMINOS_X86_BROWSER_CANDIDATE ALUMINOS_X86_TRIAL_STORE ALUMINOS_LIMINE_ARCHIVE ALUMINOS_ARM_TRIAL_STORE ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_SHELL ALUMINOS_SHELL_INPUT ALUMINOS_SHELL_COMPILE_COMMANDS ALUMINOS_SHELL_ASSETS ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument
@@ -249,12 +249,18 @@ fi
 "${cargo_command[@]}" --version
 case_args=()
 if [[ -n "${5:-}" ]]; then case_args=(--case "$5"); fi
+read_diagnostic_args=()
+case "${ALUMINOS_EXT4_READ_DIAGNOSTIC:-0}" in
+    0) ;;
+    1) [[ "$2" == run && ( "${5:-}" == vkquake || "${5:-}" == browser-nvidia ) ]] || { echo "Read diagnostic requires a system workload" >&2; exit 2; }; read_diagnostic_args=(--ext4-read-diagnostic) ;;
+    *) echo "ALUMINOS_EXT4_READ_DIAGNOSTIC must be 0 or 1" >&2; exit 2 ;;
+esac
 if [[ "$2" == run && "${5:-}" == vkquake ]]; then
     [[ -n ${ALUMINOS_VFIO_ESP:-} && -n ${ALUMINOS_VKQUAKE_ASSETS:-} ]] || { echo 'vkquake requires built ESP and runner-local assets'; exit 2; }
     [[ -z ${ALUMINOS_CURRENT_ENGINE:-} ]] || { echo 'VFIO consumes the built ESP, not build selectors'; exit 2; }
     game_observe_args=()
     case "${ALUMINOS_VKQUAKE_OBSERVE:-0}" in 0) ;; 1) game_observe_args=(--game-observe) ;; *) echo 'ALUMINOS_VKQUAKE_OBSERVE must be 0 or 1' >&2; exit 2 ;; esac
-    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS vkQuake' python3 scripts/vfio-gpu.py "${game_observe_args[@]}" --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --game-assets "$ALUMINOS_VKQUAKE_ASSETS" --game-vsync "${ALUMINOS_VKQUAKE_VSYNC:-1}" --game-gpu-timing "${ALUMINOS_VKQUAKE_GPU_TIMING:-0}"
+    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS vkQuake' python3 scripts/vfio-gpu.py "${game_observe_args[@]}" "${read_diagnostic_args[@]}" --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --game-assets "$ALUMINOS_VKQUAKE_ASSETS" --game-vsync "${ALUMINOS_VKQUAKE_VSYNC:-1}" --game-gpu-timing "${ALUMINOS_VKQUAKE_GPU_TIMING:-0}"
 fi
 if [[ "$2" == run && "${5:-}" == mesa-nvidia ]]; then
     skia_args=()
@@ -265,7 +271,7 @@ if [[ "$2" == run && "${5:-}" == mesa-nvidia ]]; then
     exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS native Mesa GPU owner' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --native-mesa "${skia_args[@]}"
 fi
 if [[ "$2" == run && "${5:-}" == browser-nvidia ]]; then
-    browser_args=()
+    browser_args=("${read_diagnostic_args[@]}")
     if [[ -n ${ALUMINOS_VFIO_OBSERVATION_VIDEO:-} ]]; then browser_args+=(--observation-video "$ALUMINOS_VFIO_OBSERVATION_VIDEO"); fi
     if [[ -n ${ALUMINOS_VFIO_CYCLES:-} ]]; then browser_args+=(--cycles "$ALUMINOS_VFIO_CYCLES"); fi
     if [[ -n ${ALUMINOS_VFIO_VIDEO_STABILITY:-} ]]; then browser_args+=(--video-stability "$ALUMINOS_VFIO_VIDEO_STABILITY"); fi

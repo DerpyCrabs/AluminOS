@@ -71,6 +71,7 @@ def run(qmp,trace,directory,nonce,phase,interaction,limit):
     ext4_profile.verify_result(result,nonce,phase)
     lifecycle=shutdown(qmp,trace,directory,limit)
     trace.collect()
+    serial=(directory/'serial.log').read_text()
     descriptor=final_snapshot_descriptor(serial,trace.events)
     snapshot=directory/'profile-final-scanout.bin'
     qmp.call('memsave',capture_arguments(descriptor,str(snapshot.resolve())))

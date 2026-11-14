@@ -1,5 +1,11 @@
 use std::{env, fs, path::PathBuf};
+mod machine_composition;
+
 fn main() {
+    machine_composition::validate(
+        &env::var("TARGET").expect("Cargo target"),
+        env::vars().filter_map(|(name, _)| name.strip_prefix("CARGO_FEATURE_").map(str::to_owned)),
+    ).unwrap_or_else(|error| panic!("{error}"));
     nvidia_firmware();
     println!("cargo:rerun-if-env-changed=ALUMINOS_NAK_IMAGE");
     if env::var_os("CARGO_FEATURE_TEST_NVIDIA_COMPUTE").is_some() {

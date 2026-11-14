@@ -290,6 +290,8 @@ pub unsafe fn run(
     #[cfg(feature="test-cxx-ext4")]
     let disk_running=require(disk.start(host,frames,scheduler,scheduler_access(scheduler)));
     #[cfg(feature="test-cxx-ext4")]
+    let disk_diagnostic=disk_running.read_diagnostic();
+    #[cfg(feature="test-cxx-ext4")]
     let disk_binding=disk_running.binding(Permissions{read:true,write:true,execute:true});
     let identity = require(scheduler.prepare_thread());
     let tid = require(i32::try_from(identity.id().get()));
@@ -378,6 +380,8 @@ pub unsafe fn run(
             ACTIVE_BACKEND.store(backend as *const Backend as *mut Backend, Ordering::Release);
             stage("constructors");
             require(unsafe { runtime.initialize(preinit, init) });
+            #[cfg(feature="test-cxx-ext4")]
+            crate::ext4_read_diagnostic::run(disk_diagnostic);
             #[cfg(feature="test-mesa")]
             crate::mesa_guest::run(scheduler,
                 #[cfg(feature="test-mesa-nvidia")] gpu);

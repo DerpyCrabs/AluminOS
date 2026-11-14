@@ -1,4 +1,8 @@
 //! Host-only integration of production architectural predicates and boot contracts.
+extern crate alloc;
+#[cfg(test)]
+#[path = "../../../kernel/src/ext4_read_contract.rs"]
+mod ext4_read_contract;
 #[cfg(test)]
 #[path = "../../../arch/aarch64/host_tests.rs"]
 mod arm;

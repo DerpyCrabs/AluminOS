@@ -158,6 +158,19 @@ if sys.argv[-2] == os.environ['FIXTURE_PROJECT'] + '/':
                 self.assertEqual(argv[argv.index('--esp')+1],env['ALUMINOS_VFIO_ESP'])
                 self.assertEqual(argv[argv.index('--seconds')+1],'20')
 
+    def test_read_diagnostic_is_forwarded_as_runtime_request(self):
+        for application in ('browser-nvidia','vkquake'):
+            before=len(self.calls())
+            env=dict(self.env,ALUMINOS_VFIO_ESP='/fixture/shared system ESP',
+                     ALUMINOS_VKQUAKE_ASSETS='/fixture/quake',ALUMINOS_EXT4_READ_DIAGNOSTIC='1')
+            result=self.invoke('run','--target','x86_64','--case',application,'--timeout','20',env=env)
+            self.assertEqual(result.returncode,0,result.stderr)
+            rows=self.calls()[before:]
+            self.assertFalse(any(row['tool']=='cargo' and 'xtask' in row['argv'] for row in rows))
+            vfio=[row for row in rows if row['tool']=='vfio']
+            self.assertEqual(len(vfio),1)
+            self.assertIn('--ext4-read-diagnostic',vfio[0]['argv'])
+
     def test_literal_forwarded_assets_and_host_check_without_case(self):
         marker=self.root/'must-not-execute'
         env=self.build_env()

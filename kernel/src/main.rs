@@ -44,6 +44,10 @@ mod ext4_channel;
 #[cfg(feature="native-ext4")]
 mod ext4_mount;
 #[cfg(feature="native-ext4")]
+mod ext4_read_contract;
+#[cfg(all(feature="native-ext4",any(feature="test-cxx-threads",feature="test-browser")))]
+mod ext4_read_diagnostic;
+#[cfg(feature="native-ext4")]
 mod service_publication;
 #[cfg(feature="native-ext4")]
 mod ext4_native;

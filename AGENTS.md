@@ -89,5 +89,11 @@
 - One complete OS image per computer. Application or test selection must not
   change kernel composition or replace its runtime. Use ordinary runtime commands
   for diagnostics and shutdown; do not build self-stopping image variants.
+- `ALUMINOS_EXT4_READ_DIAGNOSTIC=1` runs two shared-root clients on admitted
+  SMP homes before the selected application, using the same machine image.
+  The runner installs/removes its deterministic file only in the root transaction.
+  Check both the client result and final root verification; lifecycle counters in
+  `architecture-metrics.json` distinguish owner concurrency, cache assembly and
+  emergency GPU/display watchdog wakes. Missing counters are not zero activity.
 - GPU shutdown qualification uses the ordinary Ctrl+Alt+Delete system command
   and verifies joined producers, GPU retirement and clean filesystem shutdown.

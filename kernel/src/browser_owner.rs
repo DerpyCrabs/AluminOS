@@ -431,6 +431,9 @@ impl BrowserOwner {
         if let Some((index,..))=self.with_gpu(|gpu|gpu.poll()).unwrap_or_else(|_|self.die()) {
             self.state(|s|s.complete_gpu_frame(index,self.host.now_ns()).unwrap_or_else(|_|self.die()));
         }
+        // Ordinary input progress deliberately does not wait for other outputs.
+        // Terminal retirement must instead finish every submitted GPU frame.
+        if !self.with_gpu(|gpu|gpu.retirement_ready()).unwrap_or_else(|_|self.die()) {return false;}
         // State carries the matching publication/input acknowledgement. Do not
         // claim stopped while its submitted layout still awaits retirement.
         if !self.state(|s|s.poll_pending_output().unwrap_or_else(|_|self.die())) {return false;}

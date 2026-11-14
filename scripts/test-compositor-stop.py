@@ -14,20 +14,21 @@ use std::{cell::RefCell,sync::atomic::{AtomicU64,Ordering}};
 thread_local!{static EVENTS:RefCell<Vec<&'static str>>=const{RefCell::new(Vec::new())};}
 fn note(s:&'static str){EVENTS.with(|e|e.borrow_mut().push(s));}
 fn events()->Vec<&'static str>{EVENTS.with(|e|std::mem::take(&mut *e.borrow_mut()))}
-struct Gpu{pending:bool,ready:bool,failed:bool,stopped:bool}
+struct Gpu{pending:bool,extra_pending:bool,ready:bool,failed:bool,stopped:bool}
 impl Gpu {
  fn poll(&mut self)->Result<Option<(usize,)>,()>{
   note("poll");if self.failed{return Err(());}
-  if self.pending && self.ready {self.pending=false;Ok(Some((0,)))}else{Ok(None)}
+  if self.pending && self.ready {self.pending=false;Ok(Some((0,)))}else if self.extra_pending && self.ready {self.extra_pending=false;Ok(Some((1,)))}else{Ok(None)}
  }
+ fn retirement_ready(&mut self)->Result<bool,()>{Ok(!self.pending && !self.extra_pending)}
  fn shutdown(&mut self)->Result<(usize,u64),()>{
   assert!(!self.pending && !self.stopped);self.stopped=true;note("shutdown");Ok((8,4096))
  }
 }
-struct State{pending:bool}
+struct State{pending:bool,extra_pending:bool}
 impl State{
- fn complete_gpu_frame(&mut self,_:usize,_:u64)->Result<(),()>{assert!(self.pending);self.pending=false;note("ack");Ok(())}
- fn poll_pending_output(&mut self)->Result<bool,()>{Ok(!self.pending)}
+ fn complete_gpu_frame(&mut self,index:usize,_:u64)->Result<(),()>{let pending=if index==0{&mut self.pending}else{&mut self.extra_pending};assert!(*pending);*pending=false;note("ack");Ok(())}
+ fn poll_pending_output(&mut self)->Result<bool,()>{Ok(true)}
 }
 struct Host;impl Host{fn now_ns(&self)->u64{100}}
 struct Id;impl Id{fn get(self)->u64{9}}
@@ -49,7 +50,7 @@ impl Owner {
 '''+methods+r'''
 }
 fn owner(pending:bool)->Owner{Owner{compositor_stop:AtomicU64::new(0),compositor:AtomicU64::new(9),compositor_epoch:AtomicU64::new(0),compositor_deadline:AtomicU64::new(0),
- compositor_wait:Wait,wake:Wake,host:Host,gpu:RefCell::new(Gpu{pending,ready:false,failed:false,stopped:false}),state:RefCell::new(State{pending})}}
+ compositor_wait:Wait,wake:Wake,host:Host,gpu:RefCell::new(Gpu{pending,extra_pending:false,ready:false,failed:false,stopped:false}),state:RefCell::new(State{pending,extra_pending:false})}}
 thread_local!{static OWNER:Owner=owner(true);}
 struct Services;impl Services{fn get(&self)->&'static Owner{OWNER.with(|o|unsafe{&*(o as *const Owner)})}}
 static SERVICES:Services=Services;
@@ -67,6 +68,11 @@ fn main(){
  o.request_compositor_stop();events();assert!(o.compositor_stopped());
  let empty=owner(false);empty.request_compositor_stop();events();assert!(empty.retire_compositor());
  assert_eq!(events(),["poll","shutdown","proof","compiler-release"]);
+ let dual=owner(true);dual.gpu.borrow_mut().extra_pending=true;dual.state.borrow_mut().extra_pending=true;
+ dual.gpu.borrow_mut().ready=true;dual.request_compositor_stop();events();
+ assert!(!dual.retire_compositor());assert!(!dual.gpu.borrow().stopped);
+ assert_eq!(events(),["poll","ack"]);assert!(dual.state.borrow().extra_pending);
+ assert!(dual.retire_compositor());assert_eq!(events(),["poll","ack","shutdown","proof","compiler-release"]);
  let failed=owner(true);failed.gpu.borrow_mut().failed=true;failed.request_compositor_stop();events();
  assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(||failed.retire_compositor())).is_err());
  assert_eq!(events(),["poll"]);assert!(!failed.compositor_stopped());assert!(failed.state.borrow().pending);
@@ -92,9 +98,12 @@ fn events()->Vec<&'static str>{EVENTS.with(|e|std::mem::take(&mut *e.borrow_mut(
 struct Session;impl Drop for Session{fn drop(&mut self){note("session");}}
 struct RetainedDisplay;impl Drop for RetainedDisplay{fn drop(&mut self){note("device");}}
 struct Evidence{reclaimed_buffers:usize,reclaimed_bytes:u64}
+static HOST_MASKED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+struct HostMask;
+impl Drop for HostMask {fn drop(&mut self){HOST_MASKED.store(false,std::sync::atomic::Ordering::Release);}}
 impl RetainedDisplay{
- fn render_mask(&self){}
- fn shutdown(self)->Result<Evidence,()>{note("shutdown");Ok(Evidence{reclaimed_buffers:3,reclaimed_bytes:4096})}
+ fn render_mask(&self)->HostMask {assert!(!HOST_MASKED.swap(true,std::sync::atomic::Ordering::AcqRel));HostMask}
+ fn shutdown(self)->Result<Evidence,()>{assert!(!HOST_MASKED.load(std::sync::atomic::Ordering::Acquire),"dispatch worker joins require scheduling");note("shutdown");Ok(Evidence{reclaimed_buffers:3,reclaimed_bytes:4096})}
 }
 mod browser_guest {pub fn native_failure(_:std::fmt::Arguments<'_>) {}}
 struct OwnedRenderer{renderer:Option<Session>,gpu:Option<Box<RetainedDisplay>>}

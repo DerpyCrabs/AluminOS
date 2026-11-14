@@ -32,6 +32,12 @@ pub fn capture() -> Option<Verified> {
         Some(file.data())
     };
     if unique(marker)?!=crate::board::LAUNCH_CONTRACT {return None;}
+    #[cfg(all(feature="native-ext4",any(feature="test-cxx-threads",feature="test-browser")))]
+    {
+        let mut diagnostic=modules.iter().filter(|m|m.cmdline()=="aluminos-ext4-read-diagnostic-v1");
+        crate::ext4_read_diagnostic::capture(diagnostic.next().map(|m|m.data()))?;
+        if diagnostic.next().is_some(){return None;}
+    }
     let mut requests=modules.iter().filter(|m|m.cmdline()=="aluminos-application-v1");
     let application=match requests.next() {
         Some(request)=>crate::application::Application::parse(request.data())?,

@@ -27,7 +27,7 @@ mod arch {
 }
 mod smp_runtime {pub fn admitted()->bool {true}}
 mod component_runtime {pub fn fatal(reason:&str)->! {panic!("{reason}")}}
-mod cxx_guest {pub fn output(_: &[u8]) {}}
+mod application_runtime {pub fn output(_: &[u8]) {}}
 mod thread_runtime {pub mod preemption {
     pub fn compiler_unwind_finished() {
         assert!(!crate::production::panicking());std::thread::yield_now();

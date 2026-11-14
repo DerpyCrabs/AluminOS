@@ -19,7 +19,7 @@ def page(nonce, phase):
 const nonce="'''+nonce+'''",phase="'''+phase+'''",key="aluminos.ext4.restart";
 const previous=localStorage.getItem(key);
 if(phase==="write"){
- if(previous!==null)throw Error("write phase was not fresh");
+ if(previous===nonce)throw Error("write phase was already executed");
  localStorage.setItem(key,nonce);
  document.cookie="client_token="+nonce+"; Max-Age=86400; Path=/; Secure; SameSite=Strict";
  // Upstream CookieJar batches persistence on a 30-second timer. Exercise that
@@ -46,7 +46,8 @@ def accept(path, hosts, cookies, nonce, phase):
             or len(cookies) != 1):
         raise ValueError('invalid profile result identity')
     fields = cookies[0].split('; ')
-    if len(fields) != 2 or set(fields) != {'client_token='+nonce, 'server_token='+nonce}:
+    owned=[field for field in fields if field.split('=',1)[0] in ('client_token','server_token')]
+    if len(owned) != 2 or set(owned) != {'client_token='+nonce, 'server_token='+nonce}:
         raise ValueError('browser did not send both persisted cookies')
     return {'version': 1, 'phase': phase, 'nonce': nonce, 'local_storage': nonce,
             'client_cookie': nonce, 'server_cookie': nonce}

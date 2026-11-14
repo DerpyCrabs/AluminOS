@@ -1,6 +1,7 @@
 import sys
 from pathlib import Path
 import unittest
+import tempfile
 from unittest.mock import Mock,patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'xtask'))
 import browser_profile
@@ -30,6 +31,31 @@ class ProfileQualification(unittest.TestCase):
         events=shutdown_events()
         self.assertEqual([(e['data']['key']['data'],e['data']['down']) for e in events],
                          [('ctrl',True),('alt',True),('delete',True),('delete',False),('alt',False),('ctrl',False)])
+    def test_final_capture_reads_serial_after_shutdown(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory=Path(temporary)
+            (directory/'https').mkdir()
+            (directory/'https/ext4-profile-result.json').write_text('{}')
+            (directory/'serial.log').write_text('before shutdown')
+            def stop(*args):
+                (directory/'serial.log').write_text('final shutdown snapshot')
+                return {'verified':True}
+            def command(name,args=None):
+                if name=='memsave':
+                    (directory/'profile-final-scanout.bin').write_bytes(b'pixels')
+            qmp=Mock();qmp.call.side_effect=command
+            trace=Mock();trace.events=[]
+            with patch.object(browser_profile,'navigate'), \
+                 patch.object(browser_profile.ext4_profile,'verify_result'), \
+                 patch.object(browser_profile,'shutdown',side_effect=stop), \
+                 patch.object(browser_profile,'final_snapshot_descriptor',return_value={}) as descriptor, \
+                 patch.object(browser_profile,'capture_arguments',return_value={}), \
+                 patch.object(browser_profile,'verify_snapshot'), \
+                 patch.object(browser_profile,'verify_pixels',return_value={'verified':True}):
+                result=browser_profile.run(qmp,trace,directory,'a'*32,'write',{'bounds':(0,0,100,100)},100)
+            descriptor.assert_called_once_with('final shutdown snapshot',[])
+            self.assertTrue(result['pixels']['verified'])
+            self.assertTrue((directory/'browser-profile.json').is_file())
     def test_runtime_shutdown_sends_once_and_waits_for_all_owners(self):
         qmp=Mock();trace=Mock();directory=Mock();log=Mock()
         directory.__truediv__=Mock(return_value=log)

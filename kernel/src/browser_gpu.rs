@@ -176,6 +176,10 @@ impl Backend {
     }
     /// No submitted frame may be abandoned. The compositor polls and accounts
     /// for its retirement before entering this consuming native shutdown.
+    pub(crate) fn retirement_ready(&mut self)->Result<bool,i32> {
+        if self.pending.iter().any(|pending|*pending) {return Ok(false);}
+        self.renderer.as_mut().ok_or(-13)?.render_ready()
+    }
     pub(crate) fn shutdown(&mut self)->Result<(usize,u64),i32> {
         if self.pending.iter().any(|p|*p) {return Err(-13);}
         #[cfg(feature="test-browser-skia")]
@@ -202,7 +206,8 @@ impl Backend {
         for expected in &mut self.expected {*expected=None;}
         // The host captures this immutable CPU-only qualification snapshot
         // after shutdown. It owns no GPU resource and must remain readable.
-        let _mask=device.render_mask();
+        // Consuming shutdown joins the native dispatch workers. Like the
+        // application owner, enter without a host mask so those workers can run.
         let result=(*device).shutdown().map_err(|_|-4)?;
         Ok((result.reclaimed_buffers,result.reclaimed_bytes))
     }

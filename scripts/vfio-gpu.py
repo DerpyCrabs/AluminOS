@@ -257,7 +257,7 @@ def stage_browser_url(esp, url):
     (esp/'browser-url').write_bytes(payload)
     config.write_text(text+BROWSER_URL_MODULE)
 
-def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None):
+def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False):
     """Only the isolated A2000 may receive the dedicated VFIO DMA contract."""
     network = browser or mesa
     contract = (root/'board/qemu-q35'/('browser-nvidia-launch-contract.txt' if network else 'nvidia-launch-contract.txt')).read_bytes()
@@ -287,6 +287,12 @@ def validate_native_esp(esp, root, browser=False, mesa=False, application=None, 
         files_expected.append('browser-url')
         if (esp/'browser-url').read_bytes() != browser_url.encode('utf-8'):
             raise RuntimeError('Browser URL request mismatch')
+    if read_diagnostic:
+        if application not in ('browser','vkquake'):raise RuntimeError('Read diagnostic requires system application')
+        from ext4_read_diagnostic import MODULE
+        expected += MODULE
+        files_expected.append('ext4-read-diagnostic')
+        if (esp/'ext4-read-diagnostic').read_bytes()!=b'pattern-v1\n':raise RuntimeError('Read diagnostic request mismatch')
     if (esp/'limine.conf').read_text() != expected:
         raise RuntimeError('Unexpected native probe boot configuration')
     pins = dict(line.split('=', 1) for line in contract.decode().splitlines() if '=' in line)
@@ -329,7 +335,8 @@ def publish_verified_root(volume,outcomes,expected):
 
 class SystemVolume:
     """One deployment root, with uncommitted state retained in invocation evidence."""
-    def __init__(self,root,esp,directory,profile=False,assets=None,vsync=1,gpu_timing=False):
+    def __init__(self,root,esp,directory,profile=False,assets=None,vsync=1,gpu_timing=False,read_diagnostic=False):
+        self.read_diagnostic=read_diagnostic
         sys.path.insert(0,str(root/'toolchains/ext4'))
         from browser_volume import resources,create,verify,debug
         from system_root_store import SystemRootStore,copy_owned,install_paks,identity,previous_resources,update_resources
@@ -399,6 +406,14 @@ class SystemVolume:
             from system_root_store import stage_command
             root_input=directory/'runtime-root.raw'
             stage_command(self.path,root_input,self.argv,directory)
+        if self.read_diagnostic:
+            from browser_volume import debug
+            from ext4_read_diagnostic import install
+            from system_root_store import copy_owned
+            if root_input==self.path:
+                root_input=directory/'runtime-root.raw'
+                copy_owned(self.path,root_input)
+            install(root_input,directory,debug,run)
         path=directory/'boot-disk.raw'
         result=run('python3',str(self.root/'toolchains/boot/image.py'),
                    '--fat',str(esp),'--root',str(root_input),'--output',str(path),capture_output=True)
@@ -443,6 +458,11 @@ class SystemVolume:
                 paks={name.rsplit('/',1)[-1]:hashlib.sha256(data).hexdigest()
                       for name,data in self.files.items() if name.endswith('.pak')},
                 filesystem_consistent=True),indent=2))
+        if self.read_diagnostic:
+            from browser_volume import debug
+            from ext4_read_diagnostic import retire,validate
+            validate((directory/'serial.log').read_text(errors='replace'))
+            retire(extracted,debug,run)
         retire_command(extracted)
         verify(extracted,self.files)
         import shutil
@@ -1542,9 +1562,13 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     if browser or game:
         application='vkquake' if game else 'browser'
         stage_application_request(esp,application)
-        browser_url=('https://aluminos.test/ext4-profile' if root_volume is not None and root_volume.profile else 'https://aluminos.test/browser') if browser else None
+        browser_url='https://aluminos.test/browser' if browser else None
         if browser_url is not None:stage_browser_url(esp,browser_url)
-        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url)
+        read_diagnostic=bool(root_volume is not None and root_volume.read_diagnostic)
+        if read_diagnostic:
+            from ext4_read_diagnostic import stage_request
+            stage_request(esp)
+        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic)
         (directory/'image-manifest.json').write_text(json.dumps(manifest,indent=2))
         (directory/'application.json').write_text(json.dumps({'application':application,'kernel_sha256':manifest['kernel']},indent=2))
         if root_volume is None: raise RuntimeError('browser requires its owned persistent root volume')
@@ -1963,6 +1987,8 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         if native_probe in ('browser','game'):
             root_volume.verify(directory)
             outcome['ext4_volume_verified'] = True
+            if root_volume.read_diagnostic:
+                outcome['ext4_smp_clients_verified'] = True
             if root_volume.profile:
                 profile=json.loads((directory/'browser-profile.json').read_text())
                 outcome['ext4_profile_verified']=profile['phase']
@@ -1999,6 +2025,16 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
         raise
     finally:
         directory.mkdir(exist_ok=True)
+        if (directory/'serial.log').is_file():
+            sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests/desktop-ux'))
+            from architecture_metrics import collect as collect_architecture_metrics
+            try:
+                metrics=collect_architecture_metrics((directory/'serial.log').read_text(errors='replace'))
+                (directory/'architecture-metrics.json').write_text(json.dumps(metrics,indent=2))
+                outcome['architecture_metrics']='architecture-metrics.json'
+            except ValueError as error:
+                outcome['architecture_metrics_error']=str(error)
+                outcome['success']=False
         if native_probe=='game' and (directory/'serial.log').is_file():
             outcome['gameplay_input_verified']=(directory/'gameplay-input.json').is_file()
             sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
@@ -2048,6 +2084,7 @@ def main():
     p.add_argument('--browser-observe', nargs='?', const='motion', choices=('motion','audio'), default=False, help='hold qualified browser for motion or HDMI/DP audio observation until explicitly released')
     p.add_argument('--observation-video', type=Path, help='temporary user media for audio observation only; never a qualification fixture')
     p.add_argument('--browser-windows', action='store_true', help='resize, open an overlapping browser and close it through native chrome')
+    p.add_argument('--ext4-read-diagnostic', action='store_true', help='qualify concurrent shared-root clients before application entry')
     p.add_argument('--browser-profile', action='store_true', help='write/read persistent ext4 profile across two orderly desktop shutdowns')
     p.add_argument('--browser-video', action='store_true', help='play real H264 and verify final GPU pixels; requires shutdown qualification image')
     p.add_argument('--video-stability', type=Path, help='authenticated 180-second fixture manifest; requires browser-video and one cycle')
@@ -2069,6 +2106,7 @@ def main():
     p.add_argument('--game-gpu-timing',type=int,choices=(0,1),default=0)
     p.add_argument('--linux-game',type=Path,help='authenticated owned Linux comparison image selector')
     opts = p.parse_args()
+    if opts.ext4_read_diagnostic and not (opts.browser or opts.game_assets):p.error("ext4-read-diagnostic requires the ordinary browser or game system root")
     try: cycles=gpu_cycle_count(opts.browser,opts.browser_observe,opts.cycles,mesa=opts.native_mesa)
     except ValueError as error:p.error(str(error))
     if opts.browser_profile and (not opts.browser or cycles!=2 or opts.browser_observe or opts.browser_video or opts.browser_scroll or opts.browser_windows or opts.browser_animation):p.error('browser-profile requires exclusive browser mode and exactly two cycles')
@@ -2157,7 +2195,7 @@ def main():
                     run_linux(sys.modules[__name__],opts.linux_game,opts.esp,out/'cycle-1',opts.seconds,opts.pinning)
                     result['kind']='vkquake-linux-timedemo';result['cycles']=1
                     return
-                root_volume=SystemVolume(root,opts.esp,out,profile=opts.browser_profile,assets=opts.game_assets,vsync=opts.game_vsync,gpu_timing=bool(opts.game_gpu_timing)) if opts.game_assets or opts.browser else None
+                root_volume=SystemVolume(root,opts.esp,out,profile=opts.browser_profile,assets=opts.game_assets,vsync=opts.game_vsync,gpu_timing=bool(opts.game_gpu_timing),read_diagnostic=opts.ext4_read_diagnostic) if opts.game_assets or opts.browser else None
                 if opts.game_assets:root_volume.observe=opts.game_observe
                 for i in range(cycles):
                     if root_volume is not None and root_volume.profile:root_volume.phase='write' if i==0 else 'read'

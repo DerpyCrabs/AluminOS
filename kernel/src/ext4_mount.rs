@@ -73,11 +73,19 @@ impl Running{
     fn release(self,host:&BootstrapHost)->Result<aluminos_block::cache::Stats,&'static str>{
         let _mask=crate::ext4_channel::Mask::new(host);
         let owner=self.service.take_owner().map_err(|_|"ext4 sealed owner")?;
+        #[cfg(feature="test-cxx")]
+        let reads=owner.read_stats();
         let session=owner.into_session().map_err(|_|"ext4 final session")?;
         let device=session.release().map_err(|_|"ext4 dirty final mount")?;
         let stats=device.stats();
         let device=device.into_inner().map_err(|_|"ext4 dirty block cache")?;
-        drop(device);Ok(stats)
+        drop(device);
+        #[cfg(feature="test-cxx")]
+        crate::application_runtime::diagnostic(format_args!(
+            "ext4-read-progress started={} peak-active={} cache-shared-bytes={} cache-assembly-bytes={} cache-adopted-bytes={} device-read-bytes={} peak-device-reads={}",
+            reads.started,reads.peak_active,stats.cache_shared_bytes,stats.cache_assembly_bytes,
+            stats.cache_adopted_bytes,stats.device_read_bytes,stats.peak_device_reads));
+        Ok(stats)
     }
     pub fn stop(mut self,host:&BootstrapHost,scheduler:&NativeScheduler)->Result<aluminos_block::cache::Stats,&'static str>{
         self.stop.set(true);self.service.channel().notify_owner(scheduler);
@@ -119,6 +127,10 @@ pub struct NativeRoot {
     clients:&'static crate::personality_backend::NativeSchedulerAccess,
 }
 impl NativeRoot {
+    #[cfg(any(feature="test-cxx-threads",feature="test-browser"))]
+    pub fn read_diagnostic(&self)->crate::ext4_read_diagnostic::Binding {
+        crate::ext4_read_diagnostic::Binding{channel:self.running.service.channel(),clients:self.clients}
+    }
     pub fn binding(&self,maximum:aluminos_native_services::Permissions)->crate::ext4_native::Mount<'static,'static> {
         crate::ext4_native::Mount::new(self.running.service.channel(),self.clients,1,1000,1000,maximum)
     }

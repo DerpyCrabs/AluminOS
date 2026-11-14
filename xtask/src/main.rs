@@ -194,6 +194,9 @@ fn require_current_skia(current:bool)->Result<()> {
 }
 
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
+    if arch != Arch::X86_64 || case != ImageCase::BrowserNvidia {
+        return Err("no migrated machine composition for this request".into());
+    }
     reject_shutdown_image(env::var("ALUMINOS_MESA_STOP").ok().as_deref(),
         env::var("ALUMINOS_MESA_STOP_MS").ok().as_deref())?;
     require_native_browser_graphics(case,env::var("ALUMINOS_MESA_BUILD").ok().as_deref(),env::var("ALUMINOS_SKIA_BUILD").ok().as_deref())?;
@@ -222,9 +225,6 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     };
     if nak_probe {
         checked(Command::new("python3").args(["-B","toolchains/mesa/check_nak.py","--work","target/mesa","--export-store"]).current_dir(root))?;
-    }
-    if arch != Arch::X86_64 || case != ImageCase::BrowserNvidia {
-        return Err("no migrated machine composition for this request".into());
     }
     for name in ["ALUMINOS_DERP_ORIGIN","ALUMINOS_DERP_ROOT","ALUMINOS_SHELL_INPUT","ALUMINOS_INPUT_LATENCY","ALUMINOS_PAGE_LOAD","ALUMINOS_DEADLINE_TRACE","ALUMINOS_X86_SMP_NEGATIVE","ALUMINOS_NAK_PROBE","ALUMINOS_BROWSER_FIXTURE","ALUMINOS_X86_SOFTFLOAT_NEGATIVE","ALUMINOS_AUDIO_NEGATIVE","ALUMINOS_NATIVE_IDLE_POLICY","ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS"] {
         if env::var_os(name).is_some_and(|value| !(value == "0" && matches!(name,"ALUMINOS_DERP_ROOT"|"ALUMINOS_SHELL_INPUT"|"ALUMINOS_INPUT_LATENCY"|"ALUMINOS_PAGE_LOAD"|"ALUMINOS_DEADLINE_TRACE"|"ALUMINOS_X86_SMP_NEGATIVE"|"ALUMINOS_NAK_PROBE"|"ALUMINOS_BROWSER_FIXTURE"|"ALUMINOS_X86_SOFTFLOAT_NEGATIVE"|"ALUMINOS_AUDIO_NEGATIVE"|"ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS"))) { return Err(format!("{name} may not alter a machine image; migrate it to runtime diagnostics").into()); }
@@ -1514,6 +1514,12 @@ fn run() -> Result<()> {
         return architecture_check(&root);
     }
     let host_result = if action == "host-test" && selected_case==Some(ImageCase::VkQuake) {
+        checked(Command::new("python3").arg("-B").arg(root.join("tests/build-pipeline/test_composition.py")))?;
+        checked(Command::new("python3").arg("-B").arg(root.join("scripts/test_ext4_read_diagnostic.py")))?;
+        checked(Command::new("python3").args(["-B", "-m", "unittest", "test_ext4_profile.Profile.test_request_binds_nonce_phase_and_both_cookies"]).current_dir(root.join("xtask")))?;
+        checked(Command::new("cargo").args(["test", "--manifest-path", "tests/architecture/Cargo.toml", "ext4_read_contract"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "--manifest-path", "tests/architecture/Cargo.toml", "--test", "ext4_read_work"]).current_dir(&root))?;
+        checked(Command::new("python3").arg("-B").arg(root.join("tests/desktop-ux/test_architecture_metrics.py")))?;
         checked(Command::new("python3").args(["-B", "xtask/test_qemu_affinity.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "xtask/test_remote_display.py"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-virtio", "-p", "aluminos-desktop", "-p", "aluminos-hda"]).current_dir(&root))?;
@@ -1565,7 +1571,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "toolchains/mesa/test_timestamps.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/mesa/test_native_dispatch.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "xtask/test_qemu_affinity.py"]).current_dir(&root))?;
-        checked(Command::new("python3").args(["-B", "-m", "unittest", "test_trace_reader", "test_scanout_samples", "test_gpu_samples", "test_gpu_paint_samples", "test_scanout_capture", "test_scanout_drag", "test_compositor_input", "test_window_lifecycle", "test_shell_refresh", "test_shell_viewport", "test_input_samples", "test_browser_animation", "test_page_scanouts", "test_browser_scroll", "test_browser_profile"]).current_dir(root.join("tests/desktop-ux")))?;
+        checked(Command::new("python3").args(["-B", "-m", "unittest", "test_trace_reader", "test_scanout_samples", "test_gpu_samples", "test_gpu_paint_samples", "test_scanout_capture", "test_scanout_drag", "test_compositor_input", "test_window_lifecycle", "test_shell_refresh", "test_shell_viewport", "test_input_samples", "test_browser_animation", "test_page_scanouts", "test_browser_scroll", "test_browser_profile", "test_architecture_metrics"]).current_dir(root.join("tests/desktop-ux")))?;
         if selected_case==Some(ImageCase::BrowserNvidia) {
             checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-input/Cargo.toml", "--target-dir"])
                 .arg(root.join("target/browser-input")).current_dir(&root))?;
@@ -1730,6 +1736,14 @@ fn run() -> Result<()> {
 
 #[cfg(test)]
 mod evidence_tests {
+    #[test]
+    fn internal_build_rejects_other_compositions_before_inputs_or_tools() {
+        let absent=Path::new("/nonexistent/aluminos-rejected-composition");
+        for (arch,case) in [(Arch::X86_64,ImageCase::VkQuake),(Arch::Aarch64,ImageCase::BrowserNvidia)] {
+            let error=build(absent,absent,absent,arch,case).unwrap_err();
+            assert_eq!(error.to_string(),"no migrated machine composition for this request");
+        }
+    }
     #[test]
     fn machine_build_admission_rejects_workload_composition() {
         assert!(machine_request(&["build", "--machine", "mind"]).is_ok());

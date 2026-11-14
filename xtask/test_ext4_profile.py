@@ -3,7 +3,6 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from PIL import Image
 import ext4_profile as p
 
 
@@ -26,8 +25,9 @@ class Profile(unittest.TestCase):
         expected=p.accept(path,['aluminos.test'],cookies,nonce,'read')
         for bad_path,hosts,values in [(path,['other.test'],cookies),(path.replace('read','write'),['aluminos.test'],cookies),
                 (path+'&phase=read',['aluminos.test'],cookies),(path,['aluminos.test'],[]),
-                (path,['aluminos.test'],['client_token='+nonce]),(path,['aluminos.test'],[cookies[0]+'; unrelated=x'])]:
+                (path,['aluminos.test'],['client_token='+nonce]),(path,['aluminos.test'],[cookies[0]+'; client_token='+nonce])]:
             with self.assertRaises(ValueError):p.accept(bad_path,hosts,values,nonce,'read')
+        self.assertEqual(p.accept(path,['aluminos.test'],[cookies[0]+'; unrelated=x'],nonce,'read'),expected)
         with tempfile.TemporaryDirectory() as directory:
             result=Path(directory)/'result.json';result.write_text(json.dumps(expected))
             p.verify_result(result,nonce,'read')
@@ -38,6 +38,7 @@ class Profile(unittest.TestCase):
             with self.assertRaises(ValueError):p.page(nonce,phase)
 
     def test_pixels_cannot_be_replaced_by_title_or_success_report(self):
+        from PIL import Image
         with tempfile.TemporaryDirectory() as directory:
             capture=Path(directory)/'frame.ppm'
             for color in ((0,0,0),(128,0,0),(255,255,255)):

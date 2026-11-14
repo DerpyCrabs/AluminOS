@@ -812,6 +812,9 @@ version = 1
 
 # Persistent filesystem lifecycle in the native scheduler.
 "kernel/src/ext4_mount.rs" = 0
+"kernel/src/ext4_read_contract.rs" = 0
+"kernel/src/ext4_read_diagnostic.rs" = 7 # Pinned pthread ABI; one retained Arc per admitted child, joined before release.
+"kernel/machine_composition.rs" = 0
 
 "services/ext4/src/owner_path.rs" = 0 # Serialized bounded reverse-directory lookup.
 
@@ -974,3 +977,5 @@ version = 1
 
 "kernel/src/application_runtime.rs" = 4 # Retained shared services publication, console exclusion and ELF symbols.
 "kernel/src/application.rs" = 0
+
+"tests/architecture/tests/ext4_read_work.rs" = 0

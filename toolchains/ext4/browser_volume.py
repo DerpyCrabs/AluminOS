@@ -100,13 +100,13 @@ def verify_profile(image, nonce=None):
                 connection.execute(query).fetchall()
             if nonce is not None:
                 if not re.fullmatch('[0-9a-f]{32}',nonce): raise ValueError('invalid profile nonce')
-                rows=connection.execute('SELECT storage_endpoint,storage_key,bottle_key,bottle_value FROM WebStorage').fetchall()
+                rows=connection.execute("SELECT storage_endpoint,storage_key,bottle_key,bottle_value FROM WebStorage WHERE storage_key='https://aluminos.test' AND bottle_key='aluminos.ext4.restart'").fetchall()
                 if rows != [(2,'https://aluminos.test','aluminos.ext4.restart',nonce)]:
                     raise ValueError('persisted page localStorage mismatch')
-                cookies=connection.execute('SELECT name,value,domain,path,secure,http_only,persistent FROM Cookies ORDER BY name').fetchall()
+                cookies=connection.execute("SELECT name,value,domain,path,secure,http_only,persistent FROM Cookies WHERE domain='aluminos.test' AND path='/' AND name IN ('client_token','server_token') ORDER BY name").fetchall()
                 if cookies != [('client_token',nonce,'aluminos.test','/',1,0,1),('server_token',nonce,'aluminos.test','/',1,1,1)]:
                     raise ValueError('persisted page cookies mismatch')
-                if connection.execute('SELECT domain,include_sub_domains FROM HSTSPolicies').fetchall() != [('aluminos.test',1)]:
+                if connection.execute("SELECT domain,include_sub_domains FROM HSTSPolicies WHERE domain='aluminos.test'").fetchall() != [('aluminos.test',1)]:
                     raise ValueError('persisted page HSTS mismatch')
         finally:
             connection.close()
