@@ -218,7 +218,7 @@ version = 1
 # ADR0115: fixed-CPU constructor and typed Send foreign-task constructor.
 "kernel/scheduler/src/lib.rs" = 25
 "kernel/scheduler/src/model_context.rs" = 2
-"kernel/scheduler/src/tests.rs" = 19
+"kernel/scheduler/src/tests.rs" = 21 # Hosted CompletionHost with balanced masks; retained waiter outlives Scheduler::run.
 "arch/x86_64/context.rs" = 15
 "arch/x86_64/preemption.rs" = 6 # Tail admission plus ABI-preserving finite register qualification.
 "arch/aarch64/preemption.rs" = 6 # Tail admission plus ABI-preserving finite register qualification.
@@ -983,3 +983,7 @@ version = 1
 "toolchains/mesa/fixtures/scene/retirement_owner.rs" = 0 # Safe destructor-result model; actual Drop body is extracted by the test.
 
 "services/ext4/src/lookup_cache.rs" = 0 # Bounded session-local snapshots; safe Rust only.
+
+"services/ext4/src/readahead.rs" = 0
+"services/ext4/src/service_progress.rs" = 0
+"services/ext4/tests/service_progress.rs" = 0

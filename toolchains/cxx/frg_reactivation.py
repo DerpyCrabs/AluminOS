@@ -13,6 +13,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+from current import native_allocator
 
 ROOT = Path(__file__).resolve().parents[2]
 PATCH = ROOT/'toolchains/cxx/libc-frg/reactivation.patch'
@@ -48,7 +49,7 @@ def derive(entry, archive, bridge, work):
     original=frg/'frg/sharded_slab.hpp'
     compiler=entry/'host/usr/lib/llvm-19/bin/clang++'
     ar=compiler.with_name('llvm-ar');objcopy=compiler.with_name('llvm-objcopy')
-    tracked=[Path(__file__),PATCH,TEST,database,compiler,ar,objcopy,archive,bridge]
+    tracked=[Path(__file__),Path(native_allocator.__file__),PATCH,TEST,database,compiler,ar,objcopy,archive,bridge]
     identity={str(p):sha(p) for p in tracked}
     manifest=work/'manifest.json'
     if manifest.is_file():
@@ -58,6 +59,13 @@ def derive(entry, archive, bridge, work):
     work.mkdir(parents=True,exist_ok=True)
     overlay=work/'include/frg';overlay.mkdir(parents=True,exist_ok=True)
     shutil.copyfile(original,overlay/'sharded_slab.hpp')
+    allocator_header=entry/'native-source/mlibc/options/internal/include/mlibc/allocator.hpp'
+    header_overlay=work/'include/mlibc/allocator.hpp'
+    header_overlay.parent.mkdir(exist_ok=True)
+    header_overlay.write_text(native_allocator.header(allocator_header.read_text()))
+    allocator_source=entry/'native-source/mlibc/options/internal/generic/allocator.cpp'
+    aligned_source=work/'allocator.cpp'
+    aligned_source.write_text(native_allocator.source(allocator_source.read_text()))
     env=dict(os.environ,LD_LIBRARY_PATH=str(entry/('host/usr/lib/'+platform.machine()+'-linux-gnu')))
     for key in ('CPATH','C_INCLUDE_PATH','CPLUS_INCLUDE_PATH','LIBRARY_PATH'):env.pop(key,None)
     def run(label,args,directory=cwd):
@@ -115,7 +123,7 @@ def derive(entry, archive, bridge, work):
         for path in (control,base):run('strip-'+path.name,[objcopy,'--strip-debug',path,str(path)+'.stripped'])
         if Path(str(control)+'.stripped').read_bytes()!=Path(str(base)+'.stripped').read_bytes():
             raise RuntimeError('unpatched compiler control differs from frozen member: '+name)
-        run('corrected-'+name,[cc,'-I'+str(work/'include'),*options,'-MD','-MF',work/(name+'.d'),'-c',source,'-o',candidate])
+        run('corrected-'+name,[cc,'-I'+str(work/'include'),*options,'-MD','-MF',work/(name+'.d'),'-c',aligned_source if name=='options_internal_generic_allocator.cpp.o' else source,'-o',candidate])
         return candidate
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool: objects=list(pool.map(compile_one,selected))
     destination=work/'libc.a';shutil.copyfile(archive,destination);destination.chmod(0o644)
@@ -130,7 +138,7 @@ def derive(entry, archive, bridge, work):
             after=subprocess.check_output([str(ar),'p',str(destination),name.decode()],env=env)
             if before!=after:raise RuntimeError('unselected archive member changed')
     deps={str(p):sha(p) for _,paths,_ in scans for p in paths}
-    outputs={n:sha(work/n) for n in ('libc.a','allocator-bridge.o')}
+    outputs={n:sha(work/n) for n in ('libc.a','allocator-bridge.o','include/mlibc/allocator.hpp','include/frg/sharded_slab.hpp')}
     manifest.write_text(json.dumps(dict(identity=identity,dependencies=deps,outputs=outputs,consumers=[p[0] for p in selected]),indent=2)+'\n')
     return destination,work/'allocator-bridge.o',manifest
 

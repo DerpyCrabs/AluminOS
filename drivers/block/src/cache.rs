@@ -15,7 +15,7 @@ pub const MAX_READ_REQUESTS:usize=32;
 pub struct Stats {pub peak_device_reads:usize,pub cache_shared_bytes:u64,pub cache_assembly_bytes:u64,pub cache_adopted_bytes:u64,pub device_reads:u64,pub device_read_bytes:u64,pub device_write_bytes:u64,pub cache_hit_bytes:u64,pub peak_clean_bytes:usize,pub read_hits:u64,pub coalesced:u64,pub device_writes:u64,pub flushes:u64,pub peak_dirty_bytes:usize,pub peak_device_writes:usize}
 struct Write {sector:u64,bytes:Vec<u8>}
 enum Request {Write(Write),Read{sector:u64,sectors:u32},Flush}
-struct Read {sector:u64,sectors:u32,submitted:bool,ready:Option<ReadBuffer>}
+struct Read {sector:u64,sectors:u32,submitted:bool,ready:Option<ReadBuffer>,io_sector:u64,io_sectors:u32,assembly:Option<Vec<u8>>}
 #[derive(Clone,Copy)]
 enum Flight {Read{sector:u64,sectors:u32},Flush}
 pub struct Cache<D:BlockDevice> {
@@ -68,6 +68,33 @@ impl Clean {
         }
         self.assembled=self.assembled.saturating_add(data.len() as u64);
         Ok(Some(data.into()))
+    }
+    // Snapshot cached boundary bytes before admission: eviction by another
+    // completion cannot invalidate this request's assembly. Interior holes are
+    // bounded by one transport request, preserving the existing DMA bound.
+    fn partial(&mut self,sector:u64,sectors:u32)->Result<(u64,u32,Option<Vec<u8>>),Error>{
+        let end=sector+u64::from(sectors);
+        let mut start=sector;
+        for e in &self.entries {
+            if e.sector>start {break}
+            start=start.max((e.sector+(e.bytes.len()/SECTOR_BYTES) as u64).min(end));
+        }
+        let mut stop=end;
+        for e in self.entries.iter().rev() {
+            let next=e.sector+(e.bytes.len()/SECTOR_BYTES) as u64;
+            if next<stop {break}
+            if e.sector<stop {stop=e.sector.max(start);}
+        }
+        if start==sector&&stop==end{return Ok((sector,sectors,None))}
+        let mut data=Vec::new();let len=sectors as usize*SECTOR_BYTES;
+        data.try_reserve_exact(len).map_err(|_|Error::Resources)?;
+        if data.capacity()>len{return Err(Error::Resources)}
+        data.resize(len,0);
+        for e in &self.entries {
+            let a=e.sector.max(sector);let b=(e.sector+(e.bytes.len()/SECTOR_BYTES) as u64).min(end);
+            if a<b {data[(a-sector) as usize*SECTOR_BYTES..(b-sector) as usize*SECTOR_BYTES].copy_from_slice(&e.bytes[(a-e.sector) as usize*SECTOR_BYTES..(b-e.sector) as usize*SECTOR_BYTES]);}
+        }
+        Ok((start,(stop-start) as u32,Some(data)))
     }
     fn remove(&mut self,index:usize){self.bytes-=self.entries.remove(index).bytes.capacity();}
     fn invalidate(&mut self,start:u64,end:u64){
@@ -140,24 +167,29 @@ impl<D:BlockDevice> Cache<D> {
         // transport poll per owner turn; a cached reply need not wait for I/O.
         for r in &mut self.reads {
             if r.submitted||r.ready.is_some(){continue}
-            match self.device.try_read(r.sector,r.sectors){
+            match self.device.try_read(r.io_sector,r.io_sectors){
                 Ok(())=>r.submitted=true,
                 Err(Error::Busy)=>break,
                 Err(e)=>return Err(e),
             }
             self.stats.device_reads=self.stats.device_reads.saturating_add(1);
-            self.stats.device_read_bytes=self.stats.device_read_bytes.saturating_add(u64::from(r.sectors)*SECTOR_BYTES as u64);
+            self.stats.device_read_bytes=self.stats.device_read_bytes.saturating_add(u64::from(r.io_sectors)*SECTOR_BYTES as u64);
         }
         let in_flight=self.reads.iter().filter(|r|r.submitted&&r.ready.is_none()).count();
         self.stats.peak_device_reads=self.stats.peak_device_reads.max(in_flight);
         if in_flight!=0 {
             if let Some(done)=self.device.poll()? {
                 let Completion::Read{sector,mut data}=done else{return Err(Error::Device)};
-                let r=self.reads.iter_mut().find(|r|r.submitted&&r.ready.is_none()&&r.sector==sector).ok_or(Error::Device)?;
-                if data.len()!=r.sectors as usize*SECTOR_BYTES{return Err(Error::Device)}
+                let r=self.reads.iter_mut().find(|r|r.submitted&&r.ready.is_none()&&r.io_sector==sector).ok_or(Error::Device)?;
+                if data.len()!=r.io_sectors as usize*SECTOR_BYTES{return Err(Error::Device)}
                 self.read.insert(sector,&mut data);
                 self.stats.peak_clean_bytes=self.stats.peak_clean_bytes.max(self.read.bytes);
-                r.ready=Some(data);
+                if let Some(mut assembly)=r.assembly.take(){
+                    let offset=(sector-r.sector) as usize*SECTOR_BYTES;
+                    assembly[offset..offset+data.len()].copy_from_slice(&data);
+                    self.read.assembled=self.read.assembled.saturating_add(assembly.len() as u64);
+                    r.ready=Some(assembly.into());
+                }else{r.ready=Some(data);}
             }
         }
         let Some(index)=self.reads.iter().position(|r|r.ready.is_some())else{return Ok(None)};
@@ -239,7 +271,8 @@ impl<D:BlockDevice> BlockDevice for Cache<D> {
         self.reads.try_reserve(1).map_err(|_|Error::Resources)?;
         let ready=self.read.get(sector,sectors)?;
         if ready.is_some(){self.stats.read_hits=self.stats.read_hits.saturating_add(1);self.stats.cache_hit_bytes=self.stats.cache_hit_bytes.saturating_add(u64::from(sectors)*SECTOR_BYTES as u64);}
-        self.reads.push_back(Read{sector,sectors,submitted:false,ready});Ok(())
+        let (io_sector,io_sectors,assembly)=if ready.is_none(){self.read.partial(sector,sectors)?}else{(sector,sectors,None)};
+        self.reads.push_back(Read{sector,sectors,submitted:false,ready,io_sector,io_sectors,assembly});Ok(())
     }
     fn try_write(&mut self,sector:u64,data:&[u8])->Result<(),Error>{
         let sectors=u32::try_from(data.len()/SECTOR_BYTES).map_err(|_|Error::Bounds)?;

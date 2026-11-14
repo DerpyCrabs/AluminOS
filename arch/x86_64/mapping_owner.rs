@@ -137,7 +137,7 @@ impl Active {
         for offset in (0..length).step_by((CHUNK_PAGES * PAGE_SIZE) as usize) {
             // SAFETY: genuine consumed Pages; no alias access escapes. Entire
             // exclusive reservation was vacant; Runtime owns execution boundary.
-            unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(owner.mapping(offset, Access::ReadWrite)?) }?;
+            unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(owner.mapping(offset, Access::ReadWrite)?, true) }?;
         }
         owner.healthy = true;
         Ok(owner)

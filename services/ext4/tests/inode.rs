@@ -648,12 +648,12 @@ fn cached_directory_miss_consumes_ready_end_without_extra_owner_turn() {
     trace.borrow_mut().immediate=true;
     session.open_path("/missing").unwrap();
     assert!(matches!(session.poll(),Err(Error::NotFound)));
-    // A delayed backend still gets exactly one observation in one owner turn.
+    // A warm negative lookup needs no device observation, even on a delayed backend.
     trace.borrow_mut().immediate=false;
     session.open_path("/missing").unwrap();
     let before=trace.borrow().polls;
-    assert!(session.poll().unwrap().is_none());
-    assert_eq!(trace.borrow().polls,before+1);
+    assert!(matches!(session.poll(),Err(Error::NotFound)));
+    assert_eq!(trace.borrow().polls,before);
 }
 
 #[test]

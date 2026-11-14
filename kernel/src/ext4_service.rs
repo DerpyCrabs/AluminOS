@@ -56,7 +56,13 @@ impl<'h,D:BlockDevice> Service<'h,D> {
                     blocked_since=None;thread.yield_now();continue
                 }
             }
-            if self.channel.idle(){
+            let background={
+                let worker=self.worker.borrow();
+                let worker=worker.as_ref().ok_or(Error::State)?;
+                if worker.failed(){return Err(Error::State)}
+                worker.has_background_reads()
+            };
+            if self.channel.idle()&&!background{
                 burst.reset();blocked_since=None;
                 if stopping()&&self.channel.retirement_status().0==0{
                     self.channel.seal(thread)?;

@@ -119,6 +119,7 @@ impl<D:BlockDevice> Owner<D> {
     }
     pub fn outstanding(&self)->usize {self.queued.len()+self.finished.len()+self.reads.len()+usize::from(self.active.is_some())}
     pub fn reserved_payload(&self)->usize {self.payload}
+    pub fn has_background_reads(&self)->bool{self.session.has_background_reads()}
     pub fn failed(&self)->bool {self.failed}
     pub fn read_stats(&self)->ReadStats{self.read_stats}
     /// No I/O. Failure returns the original request and allocates no ID.
@@ -136,7 +137,7 @@ impl<D:BlockDevice> Owner<D> {
     pub fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
         if !self.finished.is_empty(){return Ok(crate::ProgressState::Ready)}
         if self.failed{return Err(Error::State)}
-        if self.active.is_none()&&self.reads.is_empty(){return Ok(crate::ProgressState::Ready)}
+        if self.active.is_none()&&self.reads.is_empty()&&!self.has_background_reads(){return Ok(crate::ProgressState::Ready)}
         self.session.prepare_progress()
     }
     /// Arm pending reads without consuming their completion. True keeps the
@@ -150,7 +151,7 @@ impl<D:BlockDevice> Owner<D> {
     /// new completion is available, not that all outstanding work is finished.
     /// The runtime calls this outside any mailbox/global filesystem lock.
     pub fn poll(&mut self)->bool {
-        if !self.failed&&self.active.is_none()&&(!self.reads.is_empty()||matches!(self.queued.front().map(|q|&q.request),Some(Request::Read{..}))){return self.poll_reads()}
+        if !self.failed&&self.active.is_none()&&(self.has_background_reads()||!self.reads.is_empty()||matches!(self.queued.front().map(|q|&q.request),Some(Request::Read{..}))){return self.poll_reads()}
 
         if let Some((id,charge))=self.active.take(){
             match self.session.poll(){
@@ -262,7 +263,10 @@ impl<D:BlockDevice> Owner<D> {
                 Err(e)=>{self.queued.pop_front();self.finished.push_back(Finished{id,charge,result:Err(e)});return true},
             }
         }
-        if self.reads.is_empty(){return false}
+        if self.queued.front().is_some_and(|q|!matches!(q.request,Request::Read{..})){
+            self.session.cancel_background_reads();
+        }
+        if self.reads.is_empty()&&!self.has_background_reads(){return false}
         match self.session.poll_read_lanes(){
             Ok(None)=>false,
             Ok(Some((token,bytes)))=>{

@@ -95,11 +95,13 @@ impl<D: BlockDevice> Worker<D> {
         });
         Ok(())
     }
+    pub fn has_background_reads(&self)->bool{self.owner.has_background_reads()}
+    pub fn failed(&self)->bool{self.owner.failed()&&self.work.iter().all(Option::is_none)}
     pub fn prepare_progress(&mut self) -> Result<crate::ProgressState, Error> {
         if self.work.iter().any(|w| matches!(w, Some(Work::Ready(_)))) { return Ok(crate::ProgressState::Ready) }
         // Published replies belong to clients. Without live owner work, give
         // them a scheduler turn instead of bursting on an idle session.
-        if self.work.iter().all(Option::is_none) { return Ok(crate::ProgressState::Cooperative) }
+        if self.work.iter().all(Option::is_none)&&!self.has_background_reads() { return Ok(crate::ProgressState::Cooperative) }
         self.owner.prepare_progress()
     }
     pub fn prepare_read_wait(&mut self) -> Result<bool, Error> {

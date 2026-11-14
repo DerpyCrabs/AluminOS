@@ -1862,14 +1862,17 @@ fn live_orphan_owner_resolves_other_paths_and_deleted_name_stays_absent(){
     for id in opened{session.close(id).unwrap();}session.close(root).unwrap();assert!(session.release().is_ok());
 }
 #[test]
-fn live_path_open_detects_a_changed_superblock_without_publishing_a_handle(){
+fn fresh_inode_admission_detects_changed_disk_authority_without_publishing_a_handle(){
     use aluminos_ext4::{ReadSession,SessionEvent};
     let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
     session.open_directory("/").unwrap();let SessionEvent::Opened(root,_)=session_event(&mut session)else{panic!("root")};
     session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
     session.path_metadata("/lost+found/nested",true).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Metadata(_)));
     let stable=state.borrow().stable.clone();let writes=state.borrow().writes;let mut sb=stable[&2].clone();sb[48]^=1;let sum=crc(!0,&sb[..1020]);sb[1020..].copy_from_slice(&sum.to_le_bytes());persist(&mut state.borrow_mut().stable,2,sb);
-    session.open_path("/lost+found/nested").unwrap();let mut failed=false;
+    // External writes violate exclusive mounted ownership. A warm namespace
+    // snapshot cannot observe them; explicit fresh admission must still reject
+    // disk authority that disagrees with the retained journal before writes.
+    session.open_inode(2).unwrap();let mut failed=false;
     for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Corrupt)=>{failed=true;break},_=>panic!("stale journal authority accepted")}}assert!(failed);assert_eq!(state.borrow().writes,writes);assert!(session.release().is_err());
     drop(clear_orphans(fresh_stable(stable)));
 }
@@ -2850,6 +2853,8 @@ fn mailbox_keeps_capacity_until_client_consumes_and_rejects_foreign_tickets(){
     for _ in 0..10000{if let Some(reply)=worker.poll(){let index=tickets.iter().position(|&t|t==reply.ticket()).expect("admitted ticket");assert!(!seen[index]);seen[index]=true;let reply=foreign.publish(reply).err().unwrap();assert!(mailbox.publish(reply).is_ok());count+=1;if count==MAX_REQUESTS{break}}}assert_eq!(count,MAX_REQUESTS);assert!(seen.iter().all(|&v|v));
     assert!(mailbox.submit(Request::Metadata(file)).is_err());
     for ticket in tickets.into_iter().rev(){assert_eq!(mailbox.ready(ticket),Ok(true));assert!(matches!(mailbox.take(ticket),Ok(Some(Ok(aluminos_ext4::SessionEvent::Read(bytes)))) if bytes==b"RRRR"));assert!(matches!(mailbox.take(ticket),Err(Error::State)));assert_eq!(mailbox.ready(ticket),Err(Error::State));}
+    for _ in 0..10000{if !worker.has_background_reads(){break}assert!(worker.poll().is_none());}
+    assert!(!worker.has_background_reads());
     assert_eq!(mailbox.reserved_payload(),0);let mut session=worker.into_owner().ok().unwrap().into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
 #[test]
@@ -3165,6 +3170,8 @@ fn exclusive_create_open_reserves_descriptor_capacity_before_disk_mutation(){
     owner.submit(Request::CreateOpen{directory:root,name:"must-not-exist".into(),options:create_options()}).ok().unwrap();
     assert!(owner.poll());assert!(matches!(owner.take().unwrap().1,Err(Error::Io(Io::Resources))));assert!(!owner.failed());
     assert_eq!(state.borrow().writes,writes);
+    for _ in 0..10000{if !owner.has_background_reads(){break}assert!(!owner.poll());}
+    assert!(!owner.has_background_reads());
     let mut session=owner.into_session().ok().unwrap();for file in files{session.close(file).unwrap();}assert!(session.release().is_ok());
 }
 #[test]
@@ -4237,8 +4244,168 @@ fn owner_parallel_reads_complete_out_of_order_and_mutations_are_barriers(){
         if order.len()==6{break}
     }
     assert_eq!(order.len(),6);assert_ne!(order[0],tickets[0]);assert_eq!(state.borrow().peak_reads,4);assert_eq!(owner.read_stats().peak_active,4);assert_eq!(owner.read_stats().started,5);
+    for _ in 0..10000{if !owner.has_background_reads(){break}assert!(!owner.poll());}
+    assert!(!owner.has_background_reads());
     let mut session=owner.into_session().ok().unwrap();for file in files{session.close(file).unwrap();}assert!(session.release().is_ok());
 }
+}
+
+// Return after the demand reply, while its speculative successor still belongs
+// to the owner. Tests below must drive that work without another client read.
+fn owner_with_pending_readahead()->(aluminos_ext4::owner::Owner<Disk>,aluminos_ext4::FileId,Rc<RefCell<State>>,Vec<u8>){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state,expected)=contiguous_regular_file_size(16384);
+    let (session,file)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
+    let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+    let ticket=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
+    for _ in 0..10000{
+        owner.poll();
+        if let Some((id,result))=owner.take(){
+            assert_eq!(id,ticket);
+            assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[..4096]));
+            assert!(owner.has_background_reads());
+            assert_eq!(owner.outstanding(),0);
+            assert_eq!(owner.reserved_payload(),0);
+            return (owner,file,state,expected)
+        }
+    }
+    panic!("demand read did not complete")
+}
+
+#[test]
+fn owner_readahead_progresses_after_last_demand_reply_without_client_requests(){
+    let (mut owner,file,state,_)=owner_with_pending_readahead();
+    let before=state.borrow().read_completions;
+    for _ in 0..10000{
+        assert!(!owner.poll(),"speculation must not publish a client reply");
+        assert!(owner.take().is_none());
+        if !owner.has_background_reads(){break}
+    }
+    assert!(!owner.has_background_reads(),"idle owner must finish speculative IO");
+    assert!(state.borrow().read_completions>before,"background work must reach the device");
+    assert!(!owner.failed());
+    let mut session=owner.into_session().ok().unwrap();
+    session.close(file).unwrap();assert!(session.release().is_ok());
+}
+
+#[test]
+fn owner_readahead_is_cancelled_or_drained_before_close_and_mutation(){
+    use aluminos_ext4::{SessionEvent,owner::Request};
+    for submitted in [false,true]{for mutate in [false,true]{
+        let (mut owner,file,state,_)=owner_with_pending_readahead();
+        if submitted{
+            state.borrow_mut().hold_reads=true;
+            let before=state.borrow().read_counts.len();
+            for _ in 0..100{
+                assert!(!owner.poll());
+                if state.borrow().read_counts.len()>before{break}
+            }
+            assert!(state.borrow().read_counts.len()>before,"background request submitted");
+        }
+        let request=if mutate{Request::Write{file,offset:Some(4096),bytes:b"fresh".to_vec(),seconds:123456791,nanos:0}}else{Request::Close(file)};
+        let ticket=owner.submit(request).ok().unwrap();
+        let reads=state.borrow().read_counts.len();let writes=state.borrow().writes;
+        if submitted{
+            for _ in 0..8{assert!(!owner.poll());assert!(owner.take().is_none());}
+            assert!(owner.has_background_reads(),"submitted IO remains owned until completion");
+            assert_eq!(state.borrow().writes,writes,"mutation cannot overtake retained IO");
+            state.borrow_mut().hold_reads=false;
+        }
+        let mut done=false;
+        for _ in 0..10000{
+            owner.poll();
+            if let Some((id,result))=owner.take(){
+                assert_eq!(id,ticket);
+                if mutate{assert!(matches!(result,Ok(SessionEvent::Written{bytes:5,..})));}
+                else{assert!(matches!(result,Ok(SessionEvent::Closed(id)) if id==file));}
+                done=true;break
+            }
+        }
+        assert!(done);assert!(!owner.has_background_reads());assert!(!owner.failed());
+        if !mutate{assert_eq!(state.borrow().read_counts.len(),reads,"close must discard unsent speculation");}
+        let mut session=owner.into_session().ok().unwrap();
+        if mutate{
+            session.read_at(file,4096,5).unwrap();
+            assert!(matches!(session_event(&mut session),SessionEvent::Read(bytes) if bytes==b"fresh"));
+            session.close(file).unwrap();
+        }
+        assert!(session.release().is_ok());
+    }}
+}
+
+#[test]
+fn demand_overlapping_pending_readahead_arms_device_wait_instead_of_spinning(){
+    use aluminos_ext4::{ProgressState,SessionEvent,owner::Request};
+    let (mut owner,file,state,expected)=owner_with_pending_readahead();
+    state.borrow_mut().hold_reads=true;
+    let before=state.borrow().read_counts.len();
+    for _ in 0..100{
+        assert!(!owner.poll());
+        if state.borrow().read_counts.len()>before{break}
+    }
+    assert_eq!(state.borrow().read_counts.len(),before+1,"speculative read submitted");
+    let ticket=owner.submit(Request::Read{file,offset:4096,length:4096}).ok().unwrap();
+    // Admission creates software work until the extent walker has prepared its
+    // request. Once that request is blocked by speculation, only IO can help.
+    assert!(!owner.poll());
+    let reads=state.borrow().read_counts.len();let arms=state.borrow().wait_arms;
+    for _ in 0..4{
+        assert_eq!(owner.prepare_progress(),Ok(ProgressState::Pending));
+        assert!(!owner.poll());assert!(owner.take().is_none());
+    }
+    assert_eq!(state.borrow().read_counts.len(),reads,"overlapping demand stays unsent");
+    assert_eq!(state.borrow().wait_arms,arms+4,"each pending classification arms transport");
+    state.borrow_mut().hold_reads=false;
+    let mut done=false;
+    for _ in 0..10000{
+        owner.poll();
+        if let Some((id,result))=owner.take(){
+            assert_eq!(id,ticket);
+            assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[4096..8192]));
+            assert!(!done);done=true;
+        }
+        if done&&!owner.has_background_reads(){break}
+    }
+    assert!(done);assert!(!owner.has_background_reads());assert!(!owner.failed());
+    let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+}
+
+#[test]
+fn owner_background_read_failure_retains_device_without_duplicate_demand_reply(){
+    use aluminos_ext4::owner::Request;
+    let (mut owner,file,state,_)=owner_with_pending_readahead();
+    state.borrow_mut().fail_read=true;
+    for _ in 0..10000{owner.poll();if owner.failed(){break}}
+    assert!(owner.failed());assert!(owner.take().is_none(),"completed demand cannot be failed again");
+    assert!(owner.has_background_reads(),"failed transport ownership must remain quarantined");
+    let polls=state.borrow().polls;
+    for _ in 0..8{assert!(!owner.poll());}
+    assert_eq!(state.borrow().polls,polls,"failed device cannot be polled or reused");
+    assert!(matches!(owner.submit(Request::Close(file)),Err((Error::State,_))));
+    assert!(owner.into_session().is_err());
+}
+
+#[test]
+fn queued_demand_is_submitted_before_unsent_readahead(){
+    use aluminos_ext4::{SessionEvent,owner::Request};
+    let (mut owner,file,state,expected)=owner_with_pending_readahead();
+    state.borrow_mut().hold_reads=true;
+    let before=state.borrow().read_counts.len();
+    let ticket=owner.submit(Request::Read{file,offset:8192,length:8192}).ok().unwrap();
+    assert!(!owner.poll());
+    assert_eq!(state.borrow().read_counts.len(),before+1,"only demand may submit while demand is waiting for admission");
+    assert_eq!(state.borrow().read_counts.last(),Some(&16),"the admitted request must be the 8 KiB demand, not 4 KiB speculation");
+    state.borrow_mut().hold_reads=false;
+    let mut done=false;
+    for _ in 0..10000{
+        owner.poll();
+        if let Some((id,result))=owner.take(){
+            assert_eq!(id,ticket);assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[8192..]));done=true;
+        }
+        if done&&!owner.has_background_reads(){break}
+    }
+    assert!(done);assert!(!owner.has_background_reads());assert!(owner.take().is_none());
+    let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
 
 #[test]
@@ -4294,6 +4461,10 @@ fn parallel_final_completion_is_returned_in_the_device_completion_turn(){
             assert!(ready,"ready bytes must not wait for another scheduler turn");
             let SessionEvent::Read(bytes)=owner.take().unwrap().1.unwrap()else{panic!("read response")};
             assert_eq!(bytes,&expected[..4096]);
+            // The response is immediate even though speculative ownership
+            // still needs independent scheduler turns before extraction.
+            for _ in 0..10000{if !owner.has_background_reads(){break}assert!(!owner.poll());}
+            assert!(!owner.has_background_reads());assert!(owner.take().is_none());
             let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();
             assert!(session.release().is_ok());return
         }
@@ -4319,7 +4490,7 @@ fn warm_lookup_reduces_io_and_tracks_create_unlink_recreate(){
         let before=state.borrow().read_counts.len();let cold=lookup_stat(&mut session,path);let cold_reads=state.borrow().read_counts.len()-before;
         let before=state.borrow().read_counts.len();assert_eq!(lookup_stat(&mut session,path),cold);let warm_reads=state.borrow().read_counts.len()-before;
         assert!(warm_reads<cold_reads,"{path}: cold={cold_reads}, warm={warm_reads}");
-        assert_eq!(warm_reads,1,"warm lookup must read only the current superblock authority");
+        assert_eq!(warm_reads,0,"warm owned lookup reuses admitted mount authority");
     }
     for round in 0..2{
         session.create(root,"cache-new",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));

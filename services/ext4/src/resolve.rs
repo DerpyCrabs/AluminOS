@@ -37,8 +37,21 @@ impl<D:BlockDevice> Resolve<D>{
         Self::start_at(device,ranges,2,path,directory,journal,cache)
     }
     pub(crate) fn start_at(device:D,ranges:ReservedRanges,number:u32,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>,cache:&super::lookup_cache::LookupCache)->Result<Self,Error>{
-        let reader=if let Some(j)=journal{ReadInode::start_owned(device,number,&j.superblock,false)?}else{ReadInode::start(device,number)?}.with_cached(cache.initial(number));
-        Ok(Self{state:State::Inode(reader,ranges,true),remaining:path,parents:Vec::new(),kind:if directory{OpenKind::Directory}else{OpenKind::Regular},links:0,metadata:false,follow_final:true,access:None,lookup:None})
+        // ReadSession owns the device and ranges even without a journal lease.
+        // Only that owner retains this cache across resolutions; InspectPath
+        // uses from_root and a disposable cache. Admission follows a checked
+        // disk read, and mutation entry clears the snapshots and authority
+        // before any writes. External writers must not modify a mounted volume.
+        let state=if let Some((inode,authority))=cache.initial(number) {
+            let mut bytes=Vec::new();
+            bytes.try_reserve_exact(authority.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
+            bytes.extend_from_slice(&authority);
+            State::Ready(device,ranges,inode,bytes,true)
+        } else {
+            let reader=if let Some(j)=journal{ReadInode::start_owned(device,number,&j.superblock,false)?}else{ReadInode::start(device,number)?};
+            State::Inode(reader,ranges,true)
+        };
+        Ok(Self{state,remaining:path,parents:Vec::new(),kind:if directory{OpenKind::Directory}else{OpenKind::Regular},links:0,metadata:false,follow_final:true,access:None,lookup:None})
     }
     pub(crate) fn from_root(device:D,ranges:ReservedRanges,inode:Inode,s:Vec<u8>,path:Vec<u8>)->Self{
         Self{state:State::At(device,ranges,inode,s),remaining:path,parents:Vec::new(),kind:OpenKind::Regular,links:0,metadata:false,follow_final:true,access:None,lookup:None}

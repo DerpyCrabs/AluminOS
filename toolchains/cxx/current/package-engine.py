@@ -17,6 +17,7 @@ sys.path.insert(0, str(HERE))
 from freeze import sha
 from mlibc_bulk_read import derive as derive_bulk_read
 from mlibc_join import prepare as prepare_join
+import native_allocator
 
 
 def desktop_configuration(build):
@@ -98,7 +99,7 @@ def main():
     start = allocator_text.index('struct MemoryPoolPackage {')
     end = allocator_text.index('constinit mlibc::lazy_eternal<MemoryAllocator>', start)
     derived_allocator = output/'allocator.cpp'
-    derived_allocator.write_text(allocator_text[:start] + (HERE/'allocator-pools.inc').read_text() + '\n' + allocator_text[end:])
+    derived_allocator.write_text(native_allocator.source(allocator_text[:start] + (HERE/'allocator-pools.inc').read_text() + '\n' + allocator_text[end:]))
     derived_sysdeps = output/'sysdeps.cpp'
     sysdeps_text = (ROOT/'personality/libc/sysdeps/aluminos/sysdeps.cpp').read_text()
     sysdeps_text = 'extern "C" void aluminos_retire_allocator_pool();\n' + sysdeps_text
@@ -123,7 +124,7 @@ def main():
     libc, bulk_proof = derive_bulk_read(libc, entry, output/'bulk-read', frg_include)
     (output/'allocator-pools-inputs.json').write_text(json.dumps({
         str(path): sha(path) for path in (Path(__file__), HERE/'allocator-pools.inc',
-            HERE/'services/AllocatorPools.h', derived_allocator, derived_sysdeps,
+            HERE/'services/AllocatorPools.h', Path(native_allocator.__file__), derived_allocator, derived_sysdeps,
             allocator_source, threads_source, derived_threads, HERE/'mlibc_join.py', ROOT/'personality/libc/sysdeps/aluminos/sysdeps.cpp')
     }, indent=2)+'\n')
     probe_archive = {'full': 'libAluminOSCurrentJSProbe.a', 'services': 'libAluminOSCurrentServiceProbe.a', 'loop': 'libAluminOSCurrentLoopProbe.a', 'video': 'libAluminOSCurrentVideoProbe.a', 'storage':'libAluminOSCurrentStorageProbe.a', 'browser':'libAluminOSCurrentBrowserEntry.a'}[a.probe]

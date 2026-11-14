@@ -127,7 +127,7 @@ impl Active {
             // SAFETY: prepared disjoint subrange of this authentic reservation;
             // retained initialized Pages and exclusive table publication guard.
             unsafe { self.extend_mapping_inner::<{ boot_store::OWNED_EXTENSION_WRITES }>(
-                chunk.mapping(owner.address(), at)?) }.map_err(|_| "reservation commit publication failed")?;
+                chunk.mapping(owner.address(), at)?, true) }.map_err(|_| "reservation commit publication failed")?;
         }
         owner.healthy = true;
         Ok(())

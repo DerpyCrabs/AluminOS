@@ -161,10 +161,10 @@ impl Active {
         }
         // SAFETY: same caller contract; the native owned path separately owns
         // its whole reserved window and calls this private shared implementation.
-        unsafe { self.extend_mapping_inner::<{ boot_store::EXTENSION_WRITES }>(mapping) }
+        unsafe { self.extend_mapping_inner::<{ boot_store::EXTENSION_WRITES }>(mapping, false) }
     }
     #[inline(never)]
-    unsafe fn extend_mapping_inner<const W: usize>(&mut self, mapping: Mapping) -> Result<InspectionReport, Error> {
+    unsafe fn extend_mapping_inner<const W: usize>(&mut self, mapping: Mapping, retired_absence: bool) -> Result<InspectionReport, Error> {
         if self._tables.is_none() {
             return Err("x86 mapping owner poisoned".into());
         }
@@ -198,16 +198,23 @@ impl Active {
         // prevent hardware value changes; the shared owner excludes all software
         // writers. The callback changes only the exact listed entries.
         let published = unsafe { plan.publish(|writes| {
-            // SAFETY: masked exclusive owner, coherent WB arena, PGE/PCIDE=0.
-            // New mappings remain private until the whole journal is published
-            // and retirement completes. SMP Release epoch publishes descriptor
-            // writes to every Acquire observer; ACKs precede metadata/VA escape.
-            // Sole-CPU MOV CR3 serializes and flushes TLB/PSC. No nomem escape.
-            {
-                let result = self.publication.publish_bounded::<W>(writes, allocated);
+            // Publication validates the entire journal as zero-to-present,
+            // leaves existing ancestors unchanged, and initializes new table
+            // storage before making it reachable. Owned VA holes are fresh or
+            // returned only after successful all-home removal/retirement.
+            // x86 caches no non-present translation (Intel SDM 4.10.4.3).
+            // Complete stores before the mapping capability can escape through
+            // the mapping owner's release and the caller's cross-CPU handoff.
+            // Other extension callers retain the conservative invalidation.
+            let result = self.publication.publish_bounded::<W>(writes, allocated);
+            if result.is_ok() && retired_absence {
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            } else {
+                // Error publication is quarantined; retain full maintenance even
+                // if a future publisher can fail after some descriptor stores.
                 invalidate(self.root);
-                result
             }
+            result
         }) };
         let report=match published {
             Ok(report)=>report,

@@ -1,22 +1,35 @@
-//! Session-private structural snapshots. FIFO eviction bounds retained allocation.
+//! Session-private structural snapshots under exclusive volume ownership.
+//! A journal lease permits dirty-volume reads; it is not the cache ownership
+//! boundary. Cold sessions validate disk authority, and mutations clear the
+//! admitted epoch before I/O. FIFO eviction bounds retained allocation.
 extern crate alloc;
 use alloc::vec::Vec;
+use aluminos_block::ReadBuffer;
 use crate::Inode;
 const LIMIT:usize=128;
 #[derive(Default)]
-pub(crate) struct LookupCache { entries:Vec<(u32,Vec<u8>,Option<u32>)>, inodes:Vec<Inode>, authority:Vec<u8> }
+pub(crate) struct LookupCache { entries:Vec<(u32,Vec<u8>,Option<u32>)>, inodes:Vec<Inode>, authority:Option<ReadBuffer> }
 impl LookupCache {
-    pub fn clear(&mut self){self.entries.clear();self.inodes.clear();self.authority.clear();}
+    pub fn clear(&mut self){self.entries.clear();self.inodes.clear();self.authority=None;}
     pub fn authority(&mut self,superblock:&[u8])->Result<(),crate::Error>{
-        if !self.authority.is_empty() && self.authority!=superblock{return Err(crate::Error::Corrupt)}
-        if self.authority.is_empty() && self.authority.try_reserve_exact(superblock.len()).is_ok(){self.authority.extend_from_slice(superblock);}
+        if let Some(authority)=&self.authority {
+            if authority.as_ref()!=superblock{return Err(crate::Error::Corrupt)}
+        } else {
+            // Optional cache ownership uses the same fallible immutable backing
+            // as completed reads. Failure leaves ordinary disk lookup available.
+            let mut bytes=Vec::new();
+            if bytes.try_reserve_exact(superblock.len()).is_ok(){
+                bytes.extend_from_slice(superblock);
+                let mut owner=ReadBuffer::from(bytes);
+                if let Ok(shared)=owner.share(){self.authority=Some(shared);}
+            }
+        }
         Ok(())
     }
-    pub fn initial(&self,number:u32)->Option<(Inode,Vec<u8>)>{
-        if self.authority.is_empty(){return None}
+    pub fn initial(&self,number:u32)->Option<(Inode,ReadBuffer)>{
+        let authority=self.authority.as_ref()?;
         let inode=self.inode(number)?;
-        let mut authority=Vec::new();authority.try_reserve_exact(self.authority.len()).ok()?;authority.extend_from_slice(&self.authority);
-        Some((inode,authority))
+        Some((inode,authority.clone()))
     }
     pub fn get(&self,parent:u32,name:&[u8])->Option<Option<u32>>{self.entries.iter().find(|e|e.0==parent&&e.1==name).map(|e|e.2)}
     pub fn insert(&mut self,parent:u32,name:&[u8],target:Option<u32>){
@@ -46,6 +59,33 @@ mod tests {
         c.clear();c.insert(2,b"foo",Some(9));
         assert_eq!(c.get(2,b"foo"),Some(Some(9)));
         c.clear();assert_eq!(c.get(2,b"foo"),None);
+    }
+    #[test]
+    fn authority_snapshot_survives_invalidation_without_becoming_current(){
+        let mut c=LookupCache::default();
+        c.authority(b"admitted").unwrap();
+        let old=c.authority.as_ref().unwrap().clone();
+        assert_eq!(c.authority(b"changed"),Err(crate::Error::Corrupt));
+        c.clear();
+        c.authority(b"new owner epoch").unwrap();
+        assert_eq!(old.as_ref(),b"admitted");
+        assert_eq!(c.authority.as_ref().unwrap().as_ref(),b"new owner epoch");
+    }
+    #[test]
+    fn cold_remount_and_failed_mutation_require_readmission(){
+        let mut c=LookupCache::default();
+        assert!(c.initial(2).is_none());
+        c.authority(b"checked mount").unwrap();
+        c.insert(2,b"missing",None);
+        // Mutation invalidation precedes I/O, so even failed writes cannot
+        // preserve a negative lookup or the previous admission authority.
+        c.clear();
+        assert!(c.authority.is_none());
+        assert_eq!(c.get(2,b"missing"),None);
+        assert!(c.initial(2).is_none());
+        c.authority(b"remounted volume").unwrap();
+        assert_eq!(c.authority(b"corrupt replacement"),Err(crate::Error::Corrupt));
+        assert_eq!(c.authority.as_ref().unwrap().as_ref(),b"remounted volume");
     }
     #[test]
     fn bounded_fifo_eviction(){

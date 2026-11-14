@@ -357,3 +357,17 @@ fn arm_recheck_preserves_software_and_cached_progress(){
     s.borrow_mut().fail=Some(Error::Device);
     assert_eq!(c.prepare_wait(),Err(Error::Device));
 }
+
+#[test]
+fn partial_demand_reads_only_missing_boundary_span(){
+    let (mut c,s)=setup();
+    for (i,b) in s.borrow_mut().volatile.iter_mut().enumerate(){*b=(i/512) as u8;}
+    read(&mut c,0,1);read(&mut c,3,1);
+    let before=c.stats().device_read_bytes;
+    let data=read(&mut c,0,4);
+    for sector in 0..4 {assert_eq!(&data[sector*512..(sector+1)*512],vec![sector as u8;512]);}
+    assert_eq!(c.stats().device_read_bytes-before,1024);
+    assert!(c.clean_bytes()<=2048);
+    write(&mut c,0,1,99);
+    assert_eq!(read(&mut c,0,4)[..512],vec![99;512]);
+}

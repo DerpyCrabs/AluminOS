@@ -4,6 +4,8 @@
 extern crate alloc;
 #[path="parallel_read.rs"]
 mod parallel_read;
+#[path="readahead.rs"]
+mod readahead;
 use super::{ReadHandle,Reading};
 use super::namespace::Kind;
 use crate::{OpenKind,Error,Inode,ReadInode,ReservedRanges,InspectDirectory,InspectFile};
@@ -23,7 +25,7 @@ impl Parked {
         Ok(Self{inode:self.inode.clone(),depth:self.depth,cache})
     }
 }
-struct Entry {id:u64,file:Option<Parked>}
+struct Entry {id:u64,file:Option<Parked>,sequential:readahead::Sequential}
 struct RefreshSet {numbers:[u32;4],next:usize,event:SessionEvent}
 impl RefreshSet {
     fn write(number:u32,bytes:usize,file:FileId,next:u64)->Self {Self{numbers:[number,0,0,0],next:0,event:SessionEvent::Written{file,bytes,next}}}
@@ -74,7 +76,7 @@ impl<D:BlockDevice> WriteSession<D> {
         if !matches!(s.state,State::Idle(..)){return Err(Error::State)}
         let inode=s.files[s.index(id)?].file.as_ref().ok_or(Error::State)?.inode.clone();
         super::chmod::validate(&inode,uid,mode,seconds,ns)?;
-        s.lookup_cache.clear();
+        s.invalidate_read_state();
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed)else{unreachable!()};
         let number=inode.number;
         s.state=State::ChangingMode(super::chmod::Chmod::new(device,inode,ranges,s.journal.take(),uid,mode,seconds,ns),number,id);Ok(())
@@ -85,7 +87,7 @@ impl<D:BlockDevice> WriteSession<D> {
         if s.kind(id)?!=FileKind::Regular||size>u64::from(u32::MAX)*4096||seconds>0x7fffffff||ns>=1_000_000_000{return Err(Error::Unsupported);}
         let index=s.index(id)?;let file=s.files[index].file.as_ref().ok_or(Error::State)?;
         if file.inode.raw[104..108]!=[0;4]||file.inode.raw[118..120]!=[0;2]{return Err(Error::Unsupported);}
-        s.lookup_cache.clear();
+        s.invalidate_read_state();
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else{unreachable!()};
         let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
         s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});
@@ -99,7 +101,7 @@ impl<D:BlockDevice> WriteSession<D> {
         if !matches!(s.state,State::Idle(..)){return Err(Error::State)}
         if s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported)}
         let number=s.files[s.index(directory)?].file.as_ref().ok_or(Error::State)?.inode.number;
-        s.lookup_cache.clear();
+        s.invalidate_read_state();
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed)else{unreachable!()};
         s.state=State::Creating(crate::Create::admitted(device,ranges,number,name.as_bytes(),options,s.journal.take())?,number,directory);Ok(())
     }
@@ -109,7 +111,7 @@ impl<D:BlockDevice> WriteSession<D> {
         if !matches!(s.state,State::Idle(..)){return Err(Error::State)}
         if s.kind(directory)?!=FileKind::Directory{return Err(Error::Unsupported)}
         let number=s.files[s.index(directory)?].file.as_ref().ok_or(Error::State)?.inode.number;
-        s.lookup_cache.clear();
+        s.invalidate_read_state();
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed)else{unreachable!()};
         s.state=State::Creating(crate::Create::symlink_admitted(device,ranges,number,name.as_bytes(),options,s.journal.take(),target)?,number,directory);Ok(())
     }
@@ -153,7 +155,7 @@ impl<D:BlockDevice> WriteSession<D> {
             open_inodes.try_reserve_exact(s.files.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
             for entry in &s.files{open_inodes.push(entry.file.as_ref().ok_or(Error::State)?.inode.number);}
         }
-        s.lookup_cache.clear();
+        s.invalidate_read_state();
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else{unreachable!()};
         s.state=match kind {
             Kind::Link=>State::Linking(if let Some(journal)=s.journal.take(){crate::Link::owned(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns,journal)?}else{crate::Link::admitted(device,ranges,parents,old.as_bytes(),new.as_bytes(),seconds,ns)?},parents,destination),
@@ -167,7 +169,7 @@ impl<D:BlockDevice> WriteSession<D> {
         let s=&mut self.session;
         if !matches!(s.state,State::Idle(..)){return Err(Error::State);}
         s.index(id)?;
-        s.lookup_cache.clear();
+        s.invalidate_read_state();
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else {unreachable!()};
         s.state=State::Sync(device,ranges,id,false);Ok(())
     }
@@ -184,7 +186,7 @@ impl<D:BlockDevice> WriteSession<D> {
         let start=offset.unwrap_or(length);
         let next=start.checked_add(input.len() as u64).ok_or(Error::Unsupported)?;
         if next>u64::from(u32::MAX)*4096{return Err(Error::Unsupported);}
-        s.lookup_cache.clear();
+        s.invalidate_read_state();
         let State::Idle(device,ranges)=core::mem::replace(&mut s.state,State::Failed) else {unreachable!()};
         let file=s.files[index].file.take().ok_or(Error::State)?;let number=file.inode.number;
         s.files[index].file=Some(Parked{inode:file.inode.clone(),depth:file.depth,cache:Vec::new()});
@@ -234,7 +236,11 @@ impl<D:BlockDevice> ReadSession<D> {
             let State::Parallel(batch)=&mut self.state else{unreachable!()};
             let ranges=batch.prepare()?;
             let file=self.files[index].file.as_mut().ok_or(Error::State)?.read_snapshot()?;
-            batch.insert(token,index,file,ranges,offset,length)
+            let mut sequential=self.files[index].sequential;
+            let ahead=sequential.admit(offset,length,file.inode.size);
+            batch.insert(token,index,file,ranges,offset,length,ahead)?;
+            self.files[index].sequential=sequential;
+            Ok(())
         })();
         self.finish_read_batch();result
     }
@@ -268,13 +274,25 @@ impl<D:BlockDevice> ReadSession<D> {
             _=>Ok(true),
         }
     }
+    // Mutations invalidate both namespace snapshots and sequential predictions.
+    // The owner has drained speculative DMA before entering any mutation.
+    fn invalidate_read_state(&mut self){
+        self.lookup_cache.clear();
+        for entry in &mut self.files{entry.sequential=readahead::Sequential::default();}
+    }
+    pub fn has_background_reads(&self)->bool{matches!(&self.state,State::Parallel(batch) if batch.has_background_reads())}
+    pub fn cancel_background_reads(&mut self){
+        if let State::Parallel(batch)=&mut self.state{batch.cancel_background_reads();}
+        self.finish_read_batch();
+    }
     pub(crate) fn poll_read_lanes(&mut self)->Result<Option<(u64,aluminos_block::ReadBuffer)>,Error>{
         let State::Parallel(batch)=&mut self.state else{return Err(Error::State)};
         let result=batch.poll()?;
-        let result=result.map(|(token,index,file,bytes)|{
-            self.files[index].file=Some(file);
-            (token,bytes)
-        });
+        let result=if let Some((token,index,file,bytes))=result{
+            let entry=self.files.get_mut(index).ok_or(Error::Corrupt)?;
+            entry.file=Some(file);
+            Some((token,bytes))
+        }else{None};
         self.finish_read_batch();Ok(result)
     }
 
@@ -293,7 +311,7 @@ impl<D:BlockDevice> ReadSession<D> {
         let mut session=Self::empty(device,ranges)?;
         let id=FileId{session:session.identity,id:session.next};session.next+=1;
         session.files.try_reserve_exact(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
-        session.files.push(Entry{id:id.id,file:Some(file)});
+        session.files.push(Entry{id:id.id,sequential:readahead::Sequential::default(),file:Some(file)});
         Ok((session,id))
     }
     fn empty(device:D,ranges:ReservedRanges)->Result<Self,Error> {
@@ -482,7 +500,7 @@ impl<D:BlockDevice> ReadSession<D> {
         if let Some(&(number,seconds,ns))=self.orphans.iter().find(|&&(n,_,_)|self.files[index].file.as_ref().is_some_and(|p|p.inode.number==n)) {
             if self.files[index].file.as_ref().is_some_and(|p|p.inode.number==number)&&
                !self.files.iter().enumerate().any(|(i,e)|i!=index&&e.file.as_ref().is_some_and(|p|p.inode.number==number)) {
-                self.lookup_cache.clear();
+                self.invalidate_read_state();
                 let State::Idle(device,_)=core::mem::replace(&mut self.state,State::Failed) else{unreachable!()};
                 let owner=self.journal.take().ok_or(Error::State)?.bind(device);
                 self.state=State::Reclaiming(crate::ReclaimOrphan::selected(owner,number,64,seconds,ns)?,id);return Ok(())
@@ -634,7 +652,7 @@ impl<D:BlockDevice> ReadSession<D> {
                     let depth=u16::from_le_bytes(inode.root[6..8].try_into().unwrap()) as u32;
                     let id=FileId{session:self.identity,id:self.next};self.next+=1;
                     let metadata=inode.metadata();
-                    self.files.push(Entry{id:id.id,file:Some(Parked{inode,depth,cache:Vec::new()})});
+                    self.files.push(Entry{id:id.id,sequential:readahead::Sequential::default(),file:Some(Parked{inode,depth,cache:Vec::new()})});
                     self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Opened(id,metadata)))
                 },
                 Err(e @ (Error::Denied|Error::NotFound|Error::NotDirectory|Error::Unsupported|Error::SymlinkLoop))=>{let (d,r)=op.into_idle()?;self.state=State::Idle(d,r);Err(e)},
@@ -650,7 +668,7 @@ impl<D:BlockDevice> ReadSession<D> {
                     }
                     let id=FileId{session:self.identity,id:self.next};self.next+=1;
                     let metadata=inode.metadata();
-                    self.files.push(Entry{id:id.id,file:Some(Parked{inode,depth,cache:Vec::new()})});
+                    self.files.push(Entry{id:id.id,sequential:readahead::Sequential::default(),file:Some(Parked{inode,depth,cache:Vec::new()})});
                     self.state=State::Idle(device,ranges);Ok(Some(SessionEvent::Opened(id,metadata)))
                 },
                 Err(Error::NotFound)=>{self.state=State::Idle(op.into_device(),ranges);Err(Error::NotFound)},
