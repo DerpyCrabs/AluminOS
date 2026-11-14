@@ -260,3 +260,35 @@ fn copy_methods_preserve_existing_object_and_use_selected_subchannel() {
     }
     assert!(ce::copy_methods(8,rect).is_err());
 }
+
+#[test]
+fn physical_scratch_scrub_keeps_bound_object_and_returns_to_virtual_uploads() {
+    let physical=ce::scrub_physical(0x1c7b5,0,0x200000,0x30000).unwrap();
+    let virtual_copy=ce::copy_rect(0x1c7b5,ce::CopyRect {
+        source:0x400000,destination:0x10000000,source_pitch:256,destination_pitch:256,row_bytes:256,rows:1,
+    },Some(ce::Fence {address:0x222000,value:9,interrupt:true})).unwrap();
+    let mut regs=[0u32;0x710/4];let mut launches=Vec::new();
+    for (stream,allow_object) in [(&physical[..],false),(&virtual_copy[..],true)] {
+        let mut cursor=0;
+        while cursor<stream.len() {
+            let header=stream[cursor];cursor+=1;
+            let first=(header&0xfff) as usize;let count=((header>>16)&0x1fff) as usize;
+            assert!(allow_object || first!=0,"scrub must retain the queried CE binding");
+            for i in 0..count {
+                regs[first+i]=stream[cursor+i];
+                if (first+i)*4==0x300 {launches.push(regs[0x300/4]);}
+            }
+            cursor+=count;
+        }
+    }
+    assert_ne!(launches[0]&(1<<13),0);assert_eq!(launches[0]&(1<<12),0);
+    assert_eq!(physical[5],0,"LOCAL_FB physical target");
+    assert_eq!((physical[7],physical[8],physical[10]),(0,0x200000,0x30000));
+    assert_eq!(launches[1]&0x3000,0,"later ordinary uploads remain virtual");
+    assert_eq!(regs[0x244/4],0x222000);assert_eq!(regs[0x248/4],9);
+    for (address,bytes) in [(0,65536),(1,65536),(65536,1),(65536,0),
+        ((1<<37)-65536,131072),(u64::MAX-65535,65536),(65536,ce::SCRUB_MAX_BYTES+65536)] {
+        assert!(ce::scrub_physical(0xc7b5,0,address,bytes).is_err(),"{address:x} {bytes:x}");
+    }
+    assert!(ce::scrub_physical(0xc7b5,0,(1<<37)-65536,65536).is_ok());
+}

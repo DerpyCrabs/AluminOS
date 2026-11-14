@@ -14,9 +14,10 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent))
 from frg_reactivation import derive, flags, recipe
 sys.path.insert(0, str(HERE))
-from freeze import sha
+from input_cache import digest as sha
 from mlibc_bulk_read import derive as derive_bulk_read
 from mlibc_join import prepare as prepare_join
+from native_rust_boundary import derive as derive_native_rust_boundary
 import native_allocator
 
 
@@ -147,7 +148,13 @@ def main():
     if data.get('exit_code') != 0:raise ValueError('native Rust closure build failed')
     outputs=[Path(p) for p in data['artifacts']['aluminos_native_runtime'] if p.endswith('.a')]
     if len(outputs)!=1:raise ValueError('missing or ambiguous native Rust closure')
-    archives.extend(outputs)
+    native_runtime, native_runtime_proof = derive_native_rust_boundary(
+        outputs[0], build/'native-runtime-boundary', llvm, env)
+    # Freeze the derived archive alongside this package's other immutable inputs.
+    native_snapshot = output/native_runtime.name
+    shutil.copyfile(native_runtime, native_snapshot)
+    shutil.copyfile(native_runtime_proof, output/native_runtime_proof.name)
+    archives.append(native_snapshot)
     archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in ('libicui18n.a','libicuuc.a','libicudata.a','libcrypto.a','libtommath.a','libc++.a','libc++abi.a')]
     if (build/'Libraries/LibGfx/liblagom-gfx.a').exists():
         archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in ('libpsl.a','libpng16.a','libjpeg.a','libz.a',
@@ -158,6 +165,8 @@ def main():
             ('libxml2.a','libsqlite3.a','libssl.a','libavcodec.a','libavutil.a','libswresample.a')]
     archives += [libc, corrected_bridge]
     data={'schema':1,'kind':'aluminos-current-js-x86_64','inputs':[dict(name=p.name,source=str(p),sha256=sha(p)) for p in archives], 'allocator_proof':str(proof), 'bulk_read_proof':dict(source=str(bulk_proof), sha256=sha(bulk_proof), archive_sha256=sha(libc))}
+    data['native_rust_boundary_proof'] = dict(source=str(output/native_runtime_proof.name),
+        sha256=sha(output/native_runtime_proof.name), archive_sha256=sha(native_snapshot))
     data['entry'] = 'ext4-profile' if a.probe == 'storage' else 'browser' if a.probe == 'browser' else 'probe'
     if a.probe == 'browser':
         data['presentation'] = 'gpu' if desktop else 'cpu'

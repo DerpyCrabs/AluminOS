@@ -254,6 +254,23 @@ pub fn completion_progress(word:u32)->Result<u32,Error> {
     match word>>30 {0|1=>Ok(0),2=>Ok(4),_=>Err(Error::Resources)}
 }
 
+/// NVIDIA nvkms-sync.c guarantees the hardware never writes low timestamp 1.
+/// TIME_1_NSEC is 28:0: NVIDIA published ampere/ga100/dev_vm.h
+/// NV_VIRTUAL_FUNCTION_TIME_1_NSEC and volta/gv100/dev_usermode.h
+/// NV_USERMODE_TIME_1_NSEC. Thus
+/// 0xffffffff is outside the 61-bit GPU nanosecond timer's high-word domain.
+/// Unlike the upstream practical high=0 sentinel, this works during early boot.
+pub const WINDOW_NOTIFIER_PENDING:[u32;4]=[0,0,1,u32::MAX];
+/// Status may precede the two independent 4-byte timestamp writes. Call only
+/// after BEGUN/FINISHED, and only for a slot armed with WINDOW_NOTIFIER_PENDING.
+/// Both limbs must replace their sentinels; re-reading rejects torn snapshots.
+pub fn window_timestamp<E>(mut read:impl FnMut(usize)->Result<u32,E>)->Result<Option<u64>,E> {
+    let low=read(8)?;let high=read(12)?;
+    if low==WINDOW_NOTIFIER_PENDING[2] || high>0x1fffffff {return Ok(None);}
+    if low!=read(8)? || high!=read(12)? {return Ok(None);}
+    Ok(Some(u64::from(low)|(u64::from(high)<<32)))
+}
+
 pub const INSTANCE_BYTES:usize=65536;
 #[derive(Clone,Copy,Debug)]
 pub struct Binding {pub client:u32,pub handle:u32,pub channel:u8,pub address:u64,pub bytes:usize,pub memory:Memory,pub layout:Layout}

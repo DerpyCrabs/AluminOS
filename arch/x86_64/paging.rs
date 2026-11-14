@@ -4,7 +4,7 @@
 pub const OWNED_JOURNAL_WRITES: usize = 256;
 
 use aluminos_memory::tables::{Decoded, LeafAccess, Location, TableEncoder, TableError};
-use aluminos_memory::{MemoryKind, Permissions, PhysAddr, VirtAddr};
+use aluminos_memory::{MemoryKind, Permissions, PhysAddr, PhysRange, VirtAddr, VirtRange};
 
 /// Untrusted software report, not a register read or activation capability.
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +31,8 @@ pub struct Format {
     framebuffer: Option<u8>,
     device_wc: bool,
     stable_ad: bool,
+    static_blocks: bool,
+    canonical_runs: bool,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Context {
@@ -39,6 +41,11 @@ pub struct Context {
     user: bool,
 }
 impl Format {
+    /// Fresh bootstrap Normal blocks only; runtime block admission stays disabled.
+    /// Existing lower-level tables are never promoted by this policy.
+    pub fn with_static_blocks(mut self) -> Self { self.static_blocks = true; self }
+    /// Fresh exact-word L3 inspection recipes; every actual word is still read.
+    pub fn with_canonical_leaf_runs(mut self) -> Self { self.canonical_runs = true; self }
     /// Opt in to the pinned loader's distinct framebuffer slot; no hardware writes.
     pub fn new_with_framebuffer(s: Snapshot) -> Result<Self, TableError> {
         let mut format = Self::new(s)?;
@@ -84,6 +91,8 @@ impl Format {
             framebuffer: None,
             device_wc: false,
             stable_ad: false,
+            static_blocks: false,
+            canonical_runs: false,
         })
     }
     /// Prevent hardware descriptor-value mutation in an exclusively owned tree.
@@ -97,6 +106,56 @@ impl Format {
 }
 impl TableEncoder for Format {
     type Context = Context;
+    fn canonical_leaf_runs(&self) -> bool {
+        self.canonical_runs
+    }
+    fn canonical_leaf_run(
+        &self,
+        virtual_range: VirtRange,
+        physical_range: PhysRange,
+        permissions: Permissions,
+        kind: MemoryKind,
+        context: Context,
+    ) -> Result<Option<u64>, TableError> {
+        if !self.canonical_runs || kind != MemoryKind::Normal {
+            return Ok(None);
+        }
+        self.validate_span(virtual_range, physical_range)?;
+        let first = self.encode_leaf(physical_range.start(), permissions, kind)?;
+        let last_pa = physical_range
+            .page(physical_range.page_count() - 1)
+            .ok_or(TableError::Geometry)?;
+        let delta = (physical_range.page_count() - 1)
+            .checked_mul(4096)
+            .ok_or(TableError::Geometry)?;
+        let last = first.checked_add(delta).ok_or(TableError::Geometry)?;
+        // PA bits form one contiguous aligned field. The fully validated
+        // monotonic span's last word must retain EVERY non-PA bit; therefore
+        // no interior stride can carry into descriptor attributes either.
+        if first & self.mask != physical_range.start().get()
+            || last & self.mask != last_pa.get()
+            || last & !self.mask != first & !self.mask
+        {
+            return Err(TableError::Descriptor);
+        }
+        match self.decode(3, first, context)? {
+            Decoded::Leaf {
+                address,
+                access,
+                kind: actual_kind,
+            } if address == physical_range.start()
+                && actual_kind == kind
+                && access.readable
+                && !access.user
+                && access.writable == permissions.writable()
+                && access.executable == permissions.executable() =>
+            {
+                Ok(Some(first))
+            }
+            _ => Err(TableError::Mismatch),
+        }
+    }
+
     fn root_count(&self) -> usize {
         1
     }
@@ -141,6 +200,49 @@ impl TableEncoder for Format {
             Ok(())
         }
     }
+    fn validate_span(&self, virtual_range: VirtRange, physical_range: PhysRange) -> Result<(), TableError> {
+        if virtual_range.page_count() != physical_range.page_count() { return Err(TableError::Geometry); }
+        let roundtrip = |va| -> Result<(), TableError> {
+            let location = self.locate(va)?;
+            let offset = location.indices.into_iter().fold(0u64, |n, i| (n << 9) | i as u64) << 12;
+            if self.virtual_address(location.root, offset)? != va { return Err(TableError::Geometry); }
+            Ok(())
+        };
+        if !self.static_blocks && !self.canonical_runs {
+            for index in 0..virtual_range.page_count() {
+                roundtrip(virtual_range.page(index).ok_or(TableError::Geometry)?)?;
+                self.validate_physical(physical_range.page(index).ok_or(TableError::Geometry)?)?;
+            }
+            return Ok(());
+        }
+        // A canonical half is a contiguous affine 47-bit interval. Valid aligned
+        // endpoints in the SAME half prove every interior location; unlike ARM,
+        // both halves use one root, so root equality alone cannot exclude its hole.
+        let first = virtual_range.start();
+        let last = VirtAddr::new(virtual_range.end().get() - 4096);
+        roundtrip(first)?; roundtrip(last)?;
+        if first.get() >> 47 != last.get() >> 47 { return Err(TableError::Geometry); }
+        // The contiguous PA mask proves the entire span, including final bytes.
+        self.validate_physical(physical_range.start())?;
+        self.validate_physical(PhysAddr::new(physical_range.end().get() - 4096))
+    }
+    fn bootstrap_block_pages(&self, p: Permissions, k: MemoryKind) -> Option<u64> {
+        (self.static_blocks && k == MemoryKind::Normal
+            && matches!(p, Permissions::ReadOnly | Permissions::ReadWrite | Permissions::ReadExecute)).then_some(512)
+    }
+    fn encode_block(&self, level: usize, pa: PhysAddr, p: Permissions, k: MemoryKind) -> Result<u64, TableError> {
+        if level != 2 || self.bootstrap_block_pages(p, k) != Some(512) { return Err(TableError::Descriptor); }
+        if pa.get() & ((1 << 21) - 1) != 0 { return Err(TableError::Geometry); }
+        self.validate_physical(pa)?;
+        self.validate_physical(pa.checked_add((1 << 21) - 4096).ok_or(TableError::Geometry)?)?;
+        // Intel SDM 253668-085US Table5-18: PS=bit7, PAT=bit12,
+        // PA[M-1:21], reserved[20:13]. CR4.PSE is irrelevant in long mode.
+        let page = self.encode_leaf(pa, p, k)?;
+        Ok((page & !(1 << 7)) | (1 << 7) | ((page & (1 << 7)) << 5))
+    }
+    fn leaf_pages(&self, level: usize) -> Option<u64> {
+        match level { 2 if self.static_blocks => Some(512), 3 => Some(1), _ => None }
+    }
     fn encode_table(&self, level: usize, pa: PhysAddr) -> Result<u64, TableError> {
         if level >= 3 {
             return Err(TableError::Descriptor);
@@ -174,10 +276,14 @@ impl TableEncoder for Format {
         if raw == 0 {
             return Ok(Decoded::Invalid);
         }
-        let stable = if level<3 {0x20} else {0x60};
+        let block = self.static_blocks && level == 2 && raw & (1 << 7) != 0;
+        let address_mask = if block { self.mask & !((1 << 21) - 1) } else { self.mask };
+        let stable = if level<3 && !block {0x20} else {0x60};
         if self.stable_ad && raw&stable!=stable {return Err(TableError::Descriptor);}
-        let allowed = self.mask
-            | if level < 3 {
+        let allowed = address_mask
+            | if block {
+                0x10ff | (1 << 63)
+            } else if level < 3 {
                 0x27 | (1 << 63)
             } else {
                 0x2ff | (1 << 63)
@@ -185,16 +291,21 @@ impl TableEncoder for Format {
         if raw & 1 == 0 || raw & !allowed != 0 {
             return Err(TableError::Descriptor);
         }
-        let address = PhysAddr::new(raw & self.mask);
+        let address = PhysAddr::new(raw & address_mask);
         let context = Context {
             writable: c.writable && raw & 2 != 0,
             executable: c.executable && raw & (1 << 63) == 0,
             user: c.user && raw & 4 != 0,
         };
-        if level < 3 {
+        if level < 3 && !block {
             return Ok(Decoded::Table { address, context });
         }
-        let slot = (((raw >> 3) & 3) | ((raw >> 5) & 4)) as u8;
+        let pat_shift = if block { 10 } else { 5 };
+        let slot = (((raw >> 3) & 3) | ((raw >> pat_shift) & 4)) as u8;
+        if block {
+            self.validate_physical(address.checked_add((1 << 21) - 4096).ok_or(TableError::Descriptor)?)?;
+            if slot != self.normal { return Err(TableError::Descriptor); }
+        }
         let wc_tag = raw & (1 << 9) != 0;
         let kind = if wc_tag {
             if slot != 5 || !self.device_wc || raw & (1 << 63) == 0 {

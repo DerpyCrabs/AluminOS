@@ -7,6 +7,8 @@ from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import input_cache
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]/'scripts'))
+from build_stage import stage
 
 
 def sha(path):
@@ -64,7 +66,7 @@ def validate(manifest, expected):
     return data
 
 
-def freeze(manifest, expected, output):
+def _freeze(manifest, expected, output):
     data = validate(manifest, expected)
     input_cache.prepare(output)
     for r in data['inputs']:
@@ -103,6 +105,32 @@ def freeze(manifest, expected, output):
     for p in output.iterdir():
         p.chmod(0o444)
     output.chmod(0o555)
+
+
+def freeze(manifest, expected, output):
+    # The frozen closure and its authenticated original inputs are owned build
+    # artifacts. Reuse only while both retain their full local file identities;
+    # a changed source, destination or recipe runs strict digest admission again.
+    output = Path(output)
+    data = json.loads(Path(manifest).read_text())
+    records = data['inputs']
+    if not 2 <= len(records) <= 128:
+        raise ValueError('current engine input count')
+    sources = [Path(r['source']) for r in records]
+    if 'resources' in data: sources.append(Path(data['resources']['source']))
+    if any(not path.is_absolute() or not path.is_file() for path in sources):
+        raise ValueError('regular absolute current engine inputs required')
+    receipt = output.with_name(output.name+'.freeze-stage.json')
+    def produce():
+        _freeze(manifest, expected, output)
+        return 'ready'
+    def artifacts(_):
+        if output.is_symlink() or any(path.is_symlink() for path in output.rglob('*')):
+            raise ValueError('nonregular cached input')
+        return [output]
+    stage(receipt, [manifest, *sources, Path(__file__), Path(input_cache.__file__),
+                    Path(__file__).resolve().parents[3]/'scripts/build_stage.py'],
+          produce, artifacts, dependency=expected)
 
 
 if __name__ == '__main__':

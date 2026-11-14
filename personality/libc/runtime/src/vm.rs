@@ -1,4 +1,6 @@
 //! Finite whole-allocation VM. All flags, descriptors and range checks stay here.
+extern crate alloc;
+use alloc::{boxed::Box, vec::Vec};
 use crate::{activation::Runtime, boundary::{code,valid}, native::*};
 use crate::range_index::RangeIndex;
 use core::{ffi::c_void, mem::ManuallyDrop};
@@ -14,9 +16,16 @@ fn rounded(size:usize)->Result<usize>{
 fn access(prot:i32)->Result<MappingAccess>{match prot{1=>Ok(MappingAccess::ReadOnly),3=>Ok(MappingAccess::ReadWrite),0|2|4..=7=>Err(Error::Unsupported),_=>Err(Error::Invalid)}}
 struct Entry<P>{owner:ManuallyDrop<P>,pins:usize,immutable:bool,healthy:bool}
 /// Dropping the table deliberately retains live foreign mappings.
-pub(crate) struct Mappings<P:MappingLease,const N:usize>{slots:[Option<Entry<P>>;N],index:RangeIndex<N>,pending:usize}
+pub(crate) struct Mappings<P:MappingLease,const N:usize>{slots:Box<[Option<Entry<P>>]>,index:RangeIndex<N>,pending:usize}
 impl<P:MappingLease,const N:usize> Mappings<P,N>{
-    pub fn new()->Self{Self{slots:core::array::from_fn(|_|None),index:RangeIndex::new(),pending:0}}
+    #[cfg(test)]
+    pub fn new()->Self{Self::try_new().expect("mapping metadata allocation")}
+    pub fn try_new()->Result<Self>{
+        let mut slots=Vec::new();
+        slots.try_reserve_exact(N).map_err(|_|Error::Exhausted)?;
+        slots.resize_with(N,||None);
+        Ok(Self{slots:slots.into_boxed_slice(),index:RangeIndex::try_new()?,pending:0})
+    }
     pub(crate) fn reserve(&mut self)->Result<()> {
         if self.index.len()+self.pending>=N{return Err(Error::Exhausted);}
         self.pending+=1;Ok(())

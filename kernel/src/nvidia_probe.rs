@@ -189,32 +189,34 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     if boot0 != bar.read32(0)? || (boot0 >> 20) & 0x1ff != 0x176 {
         return Err(HostError::Denied.into());
     }
-    // Exercise denied accesses in the actual native Host, not only a mock.
-    if bar.read32(4096) != Err(HostError::Invalid)
-        || !matches!(device.bar(1), Err(HostError::Denied))
-        || !matches!(device.bar(5), Err(HostError::Invalid)) {
-        return Err(HostError::Denied.into());
-    }
     let register_bytes=bar.len();
-    if !matches!(device.bar_window(0,0x1000,4096),Err(HostError::Denied)) {
-        return Err(HostError::Denied.into());
-    }
-    drop(bar);
-    // Exercise relocation to the PBUS and GSP pages needed by bring-up. These
-    // reads have no boot/reset side effects; no firmware has been started yet.
-    let mut bus=device.bar_window(0,0x1000,4096)?;
-    let _window=bus.read32(0x700)?;
-    if bus.read32(4096)!=Err(HostError::Invalid) {return Err(HostError::Denied.into());}
-    drop(bus);
-    let mut gsp=device.bar_window(0,0x110000,4096)?;
-    let _mailbox=gsp.read32(0x40)?;
-    drop(gsp);
-    if !matches!(device.bar_window(0,0x1000000,4096),Err(HostError::Invalid)) {
-        return Err(HostError::Denied.into());
-    }
-    if !matches!(device.bar_window(0,0,0x1000000),Err(HostError::Unsupported)) {
-        return Err(HostError::Denied.into());
-    }
+    if !retain {
+        // Exercise denied accesses in the actual native Host, not only a mock.
+        if bar.read32(4096) != Err(HostError::Invalid)
+            || !matches!(device.bar(1), Err(HostError::Denied))
+            || !matches!(device.bar(5), Err(HostError::Invalid)) {
+            return Err(HostError::Denied.into());
+        }
+        if !matches!(device.bar_window(0,0x1000,4096),Err(HostError::Denied)) {
+            return Err(HostError::Denied.into());
+        }
+        drop(bar);
+        // Exercise relocation to the PBUS and GSP pages needed by bring-up. These
+        // reads have no boot/reset side effects; no firmware has been started yet.
+        let mut bus=device.bar_window(0,0x1000,4096)?;
+        let _window=bus.read32(0x700)?;
+        if bus.read32(4096)!=Err(HostError::Invalid) {return Err(HostError::Denied.into());}
+        drop(bus);
+        let mut gsp=device.bar_window(0,0x110000,4096)?;
+        let _mailbox=gsp.read32(0x40)?;
+        drop(gsp);
+        if !matches!(device.bar_window(0,0x1000000,4096),Err(HostError::Invalid)) {
+            return Err(HostError::Denied.into());
+        }
+        if !matches!(device.bar_window(0,0,0x1000000),Err(HostError::Unsupported)) {
+            return Err(HostError::Denied.into());
+        }
+    } else {drop(bar);}
     let mut pmc=device.bar_window(0,0,4096)?;
     if pmc.read32(0)?!=boot0 {return Err(HostError::Denied.into());}
     *stage=crate::pci_device::ClaimStage::DmaAdmission;
@@ -230,91 +232,96 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     cpu.as_bytes_mut().fill(0);
     let flush_page=cpu.publish();
     program_sysmem_flush(&device,host,flush_page.address().get())?;
-    let pmc=device.bar_window(0,0,4096)?;
-    let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
-    let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
-    for (i,word) in cpu.as_bytes_mut().chunks_exact_mut(4).enumerate() {
-        word.copy_from_slice(&pattern(i as u32).to_le_bytes());
+    // Destructive DMA and upload qualification belongs to the explicit probe.
+    // Device admission already completed FLR for retained production startup.
+    if !retain {
+        let pmc=device.bar_window(0,0,4096)?;
+        let pages=frames.allocate(1,1).map_err(|_|HostError::NoMemory)?;
+        let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+        for (i,word) in cpu.as_bytes_mut().chunks_exact_mut(4).enumerate() {
+            word.copy_from_slice(&pattern(i as u32).to_le_bytes());
+        }
+        let buffer=cpu.publish();
+        let dma_address=buffer.address().get();
+        domain.enable_bus_master().map_err(|_|HostError::Denied)?;
+        drop(pmc);
+        let mut falcon=prepare_falcon(&device,host,0x840000)?;
+        *stage=crate::pci_device::ClaimStage::DmaRead;
+        crate::nvidia_falcon::transfer(&mut falcon,buffer.address().get(),false)?;
+        for i in 0..64 {
+            falcon.bar.write32(0x1c0,(i*4) as u32)?;
+            let observed=falcon.bar.read32(0x1c4)?;let expected=pattern(i as u32);
+            if observed!=expected {return Err(Error::Data {address:buffer.address().get(),word:i,expected,observed});}
+        }
+        *stage=crate::pci_device::ClaimStage::DmaWrite;
+        for i in 0..64 {
+            falcon.bar.write32(0x1c0,(i*4) as u32)?;
+            falcon.bar.write32(0x1c4,!pattern(i as u32))?;
+        }
+        crate::nvidia_falcon::transfer(&mut falcon,buffer.address().get(),true)?;
+        drop(falcon);
+        *stage=crate::pci_device::ClaimStage::DmaReset;
+        device.nvidia_reset()?;
+        // SAFETY: this exact exclusively claimed requester just completed FLR and
+        // DMA-off validation. No address is resubmitted after reset. On any earlier
+        // error DeviceBuffer permanently quarantines the allocation instead.
+        let cpu=unsafe {buffer.reclaim_quiesced()};
+        *stage=crate::pci_device::ClaimStage::DmaVerify;
+        for (i,word) in cpu.as_bytes().chunks_exact(4).enumerate() {
+            let observed=u32::from_le_bytes(word.try_into().unwrap());
+            let expected=if i<64 {!pattern(i as u32)} else {pattern(i as u32)};
+            if observed!=expected {return Err(Error::Data {address:dma_address,word:i,expected,observed});}
+        }
+        drop(cpu);
+        device.enable_memory()?;
+        program_sysmem_flush(&device,host,flush_page.address().get())?;
+        *stage=crate::pci_device::ClaimStage::FirmwarePrepare;
+        let firmware=crate::nvidia_firmware::embedded().map_err(Error::Firmware)?;
+        let mut fuses=device.bar_window(0,0x824000,4096)?;
+        let fuse_bits=fuses.read32(0x140+4*(firmware.ucode_id as usize-1))?;
+        drop(fuses);
+        let pages=frames.allocate((firmware.image.len() as u64).div_ceil(4096),1).map_err(|_|HostError::NoMemory)?;
+        let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
+        firmware.prepare(cpu.as_bytes_mut(),fuse_bits).map_err(Error::Firmware)?;
+        let patched=firmware.signature(fuse_bits).map_err(Error::Firmware)?;
+        let image=cpu.publish();
+        let control=device.bar_window(0,0,4096)?;
+        domain.enable_bus_master().map_err(|_|HostError::Denied)?;
+        drop(control);
+        let mut falcon=prepare_falcon(&device,host,0x840000)?;
+        *stage=crate::pci_device::ClaimStage::FirmwareUpload;
+        for offset in (0..firmware.code_bytes).step_by(256) {
+            crate::nvidia_falcon::transfer_block(&mut falcon,image.address().get(),
+                (firmware.code_offset+offset) as u32,offset as u32,crate::nvidia_falcon::Transfer::SecureInstruction)?;
+        }
+        for offset in (0..firmware.data_bytes).step_by(256) {
+            crate::nvidia_falcon::transfer_block(&mut falcon,image.address().get(),
+                (firmware.data_offset+offset) as u32,offset as u32,crate::nvidia_falcon::Transfer::ReadData)?;
+        }
+        *stage=crate::pci_device::ClaimStage::FirmwareVerify;
+        for offset in (0..firmware.data_bytes).step_by(4) {
+            falcon.bar.write32(0x1c0,offset as u32)?;
+            let observed=falcon.bar.read32(0x1c4)?;
+            let source=firmware.data_offset+offset;
+            let bytes=if (firmware.signature_offset..firmware.signature_offset+384).contains(&source) {
+                &patched[source-firmware.signature_offset..source-firmware.signature_offset+4]
+            } else {&firmware.image[source..source+4]};
+            let expected=u32::from_le_bytes(bytes.try_into().unwrap());
+            if observed!=expected {return Err(Error::Data {address:image.address().get(),word:offset/4,expected,observed});}
+        }
+        drop(falcon);
+        device.nvidia_reset()?;
+        // SAFETY: exact requester FLR completed; firmware CPU was never started,
+        // and all DMA completed before reset. No stored address is resubmitted.
+        drop(unsafe {image.reclaim_quiesced()});
+        device.enable_memory()?;
+        program_sysmem_flush(&device,host,flush_page.address().get())?;
     }
-    let buffer=cpu.publish();
-    let dma_address=buffer.address().get();
-    domain.enable_bus_master().map_err(|_|HostError::Denied)?;
-    drop(pmc);
-    let mut falcon=prepare_falcon(&device,host,0x840000)?;
-    *stage=crate::pci_device::ClaimStage::DmaRead;
-    crate::nvidia_falcon::transfer(&mut falcon,buffer.address().get(),false)?;
-    for i in 0..64 {
-        falcon.bar.write32(0x1c0,(i*4) as u32)?;
-        let observed=falcon.bar.read32(0x1c4)?;let expected=pattern(i as u32);
-        if observed!=expected {return Err(Error::Data {address:buffer.address().get(),word:i,expected,observed});}
-    }
-    *stage=crate::pci_device::ClaimStage::DmaWrite;
-    for i in 0..64 {
-        falcon.bar.write32(0x1c0,(i*4) as u32)?;
-        falcon.bar.write32(0x1c4,!pattern(i as u32))?;
-    }
-    crate::nvidia_falcon::transfer(&mut falcon,buffer.address().get(),true)?;
-    drop(falcon);
-    *stage=crate::pci_device::ClaimStage::DmaReset;
-    device.nvidia_reset()?;
-    // SAFETY: this exact exclusively claimed requester just completed FLR and
-    // DMA-off validation. No address is resubmitted after reset. On any earlier
-    // error DeviceBuffer permanently quarantines the allocation instead.
-    let cpu=unsafe {buffer.reclaim_quiesced()};
-    *stage=crate::pci_device::ClaimStage::DmaVerify;
-    for (i,word) in cpu.as_bytes().chunks_exact(4).enumerate() {
-        let observed=u32::from_le_bytes(word.try_into().unwrap());
-        let expected=if i<64 {!pattern(i as u32)} else {pattern(i as u32)};
-        if observed!=expected {return Err(Error::Data {address:dma_address,word:i,expected,observed});}
-    }
-    drop(cpu);
-    device.enable_memory()?;
-    program_sysmem_flush(&device,host,flush_page.address().get())?;
-    *stage=crate::pci_device::ClaimStage::FirmwarePrepare;
-    let firmware=crate::nvidia_firmware::embedded().map_err(Error::Firmware)?;
-    let mut fuses=device.bar_window(0,0x824000,4096)?;
-    let fuse_bits=fuses.read32(0x140+4*(firmware.ucode_id as usize-1))?;
-    drop(fuses);
-    let pages=frames.allocate((firmware.image.len() as u64).div_ceil(4096),1).map_err(|_|HostError::NoMemory)?;
-    let mut cpu=domain.map_owned(pages,crate::dma::Direction::ToDevice,(1<<40)-1).map_err(|_|HostError::Denied)?;
-    firmware.prepare(cpu.as_bytes_mut(),fuse_bits).map_err(Error::Firmware)?;
-    let patched=firmware.signature(fuse_bits).map_err(Error::Firmware)?;
-    let image=cpu.publish();
-    let control=device.bar_window(0,0,4096)?;
-    domain.enable_bus_master().map_err(|_|HostError::Denied)?;
-    drop(control);
-    let mut falcon=prepare_falcon(&device,host,0x840000)?;
-    *stage=crate::pci_device::ClaimStage::FirmwareUpload;
-    for offset in (0..firmware.code_bytes).step_by(256) {
-        crate::nvidia_falcon::transfer_block(&mut falcon,image.address().get(),
-            (firmware.code_offset+offset) as u32,offset as u32,crate::nvidia_falcon::Transfer::SecureInstruction)?;
-    }
-    for offset in (0..firmware.data_bytes).step_by(256) {
-        crate::nvidia_falcon::transfer_block(&mut falcon,image.address().get(),
-            (firmware.data_offset+offset) as u32,offset as u32,crate::nvidia_falcon::Transfer::ReadData)?;
-    }
-    *stage=crate::pci_device::ClaimStage::FirmwareVerify;
-    for offset in (0..firmware.data_bytes).step_by(4) {
-        falcon.bar.write32(0x1c0,offset as u32)?;
-        let observed=falcon.bar.read32(0x1c4)?;
-        let source=firmware.data_offset+offset;
-        let bytes=if (firmware.signature_offset..firmware.signature_offset+384).contains(&source) {
-            &patched[source-firmware.signature_offset..source-firmware.signature_offset+4]
-        } else {&firmware.image[source..source+4]};
-        let expected=u32::from_le_bytes(bytes.try_into().unwrap());
-        if observed!=expected {return Err(Error::Data {address:image.address().get(),word:offset/4,expected,observed});}
-    }
-    drop(falcon);
-    device.nvidia_reset()?;
-    // SAFETY: exact requester FLR completed; firmware CPU was never started,
-    // and all DMA completed before reset. No stored address is resubmitted.
-    drop(unsafe {image.reclaim_quiesced()});
-    device.enable_memory()?;
-    program_sysmem_flush(&device,host,flush_page.address().get())?;
     let mut pmc=device.bar_window(0,0,4096)?;
     if pmc.read32(0)?!=boot0 {return Err(HostError::Denied.into());}
     drop(pmc);
     *stage=crate::pci_device::ClaimStage::VbiosRead;
+    let startup_prom=aluminos_acpi::host::Host::now_ns(host);
     // PROM is read-only here. Keep each lease below the native mapping journal limit.
     let mut rom=alloc::vec![0u8;0x100000];
     for offset in (0..rom.len()).step_by(0x10000) {
@@ -323,6 +330,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
             rom[offset+i..offset+i+4].copy_from_slice(&window.read32(i)?.to_le_bytes());
         }
     }
+    let startup_firmware=aluminos_acpi::host::Host::now_ns(host);
     *stage=crate::pci_device::ClaimStage::VbiosParse;
     let vbios=crate::nvidia_vbios::Vbios::parse(&rom).map_err(Error::Vbios)?;
     let fwsec=vbios.fwsec().map_err(Error::Vbios)?;
@@ -518,6 +526,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     // Consume the matched init response before entering the RM object lifecycle.
     tail=tail.wrapping_add(1);
     let mut tx_head=1;
+    let startup_display=aluminos_acpi::host::Host::now_ns(host);
     let client=0xc1000001u32;
     let mut parameters=[0u8;120];
     parameters[..4].copy_from_slice(&client.to_le_bytes());
@@ -554,7 +563,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
             let p=crate::nvidia_gsp_init::rm_response(&reply,103,sequence).map_err(Error::GspInit)?.payload;
             if p.len()!=160 {return Err(Error::GspInit(crate::nvidia_gsp_init::Error::Bounds));}
             memory_extent=crate::nvidia_gsp_init::vram_extent(&p[32..],layout.non_wpr,131072).map_err(Error::GspInit)?;
-            verify_vram(&device,memory_extent.0,memory_extent.1)?;
+            if !retain {verify_vram(&device,memory_extent.0,memory_extent.1)?;}
         }
         sequence+=1;
     }
@@ -820,20 +829,23 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
         }
         drop(assembly);
         let surface=crate::nvidia_display::Surface::new(raster.timing.width,raster.timing.height).map_err(Error::DisplayCaps)?;
-        let pages=frames.allocate((surface.bytes/4096) as u64,1).map_err(|_|HostError::NoMemory)?;
-        let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
+        let mut diagnostic_staging=if retain {None} else {
+            let pages=frames.allocate((surface.bytes/4096) as u64,1).map_err(|_|HostError::NoMemory)?;
+            Some(domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?)
+        };
         let frame_context=0xc2000000+window;
         for frame in 0..2u32 {
-            if retain {cpu.as_bytes_mut().fill(0);} else {surface.paint_frame(cpu.as_bytes_mut(),frame!=0).map_err(Error::DisplayCaps)?;}
+            if let Some(cpu)=diagnostic_staging.as_mut() {surface.paint_frame(cpu.as_bytes_mut(),frame!=0).map_err(Error::DisplayCaps)?;}
             let vram_handle=0xc6000000+window+frame*256;
             let extent=scanout_pool.allocate(surface.bytes as u64).map_err(Error::DisplayCaps)?;
             let request=crate::nvidia_gsp_init::rm_scanout_memory(sequence,client,device_handle,vram_handle,extent.0,extent.1).map_err(Error::GspInit)?;
             let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
-            upload_scanout_vram(&device,extent,cpu.as_bytes_mut())?;scanout_vram.push(vram_handle);
+            if let Some(cpu)=diagnostic_staging.as_mut() {upload_scanout_vram(&device,extent,cpu.as_bytes_mut())?;}
+            scanout_vram.push(vram_handle);
             bindings.push(crate::nvidia_display::Binding {client,handle:frame_context+frame*256,channel:(window+1) as u8,
                 address:extent.0,bytes:surface.bytes,memory:crate::nvidia_display::Memory::VideoRam,layout:crate::nvidia_display::Layout::Pitch});
         }
-        drop(cpu); // CPU staging was never published to the GPU.
+        drop(diagnostic_staging); // CPU staging was never published to the GPU.
         bindings.push(crate::nvidia_display::Binding {client,handle:notify_context,channel:(window+1) as u8,address:display_notifier.address().get(),bytes:4096,memory:crate::nvidia_display::Memory::CoherentRam,layout:crate::nvidia_display::Layout::Pitch});
         let mut table=alloc::vec![0u8;crate::nvidia_display::INSTANCE_BYTES];
         crate::nvidia_display::instance_table(&mut table,&bindings).map_err(Error::DisplayCaps)?;
@@ -898,12 +910,30 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let mut display_commands=DisplayCommands {device:&device,host,push:display_push,put,bar:0x680000};
     // Exercise wrap/reuse before modesetting; only NOPs enter these batches.
     // The subsequent real UPDATEs must still complete on the same channels.
-    for _ in 0..80 {
+    for _ in 0..if retain {0}else{80} {
         display_commands.submit(&[0;32])?;
         for (_,_,_,_,commands) in &mut window_channels {
             commands.submit(&[0;32])?;
         }
     }
+    // Initialize every retained scanout through the same admitted CE channel
+    // used for later uploads. Both buffers must retire before any head UPDATE
+    // can expose them; PRAMIN per-pixel reads remain a diagnostic operation.
+    let mut retained_copy=if retain {
+        let mut targets=alloc::vec::Vec::new();
+        for (_,window,surface) in &windows {
+            let mut extents=[(0,0);2];
+            for (frame,extent) in extents.iter_mut().enumerate() {
+                let binding=bindings.iter().find(|b|b.handle==0xc2000000+*window+frame as u32*256).ok_or(HostError::Invalid)?;
+                *extent=(binding.address,binding.bytes as u64);
+            }
+            targets.push((*surface,extents));
+        }
+        let mut copy=RetainedCopy::prepare(device,host,domain,frames,&mut queues,&mut tx_head,&mut tail,&mut sequence,
+            client,device_handle,subdevice_handle,vaspace_handle,memory_extent.0+65536,&targets)?;
+        copy.initialize_scanouts()?;
+        Some(copy)
+    } else {None};
     // Establish window ownership while the armed windows are still disabled,
     // then enable the heads, present two frames, blank their windows, and
     // only after blanking completes disable the physical outputs.
@@ -964,6 +994,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                 }
                 if phase==4 {for plane in 0..6 {words.extend_from_slice(&[(1<<18)|0x240+plane*4,0]);}}
                 let notify_slot=256+*window*64+(phase-2)*16;
+                arm_window_notifier(&mut display_notifier,notify_slot as usize)?;
                 words.extend_from_slice(&[(1<<18)|0x21c,notify_context,(1<<18)|0x220,notify_slot]);
                 words.extend_from_slice(&crate::nvidia_display::window_update(used_windows));
                 commands.submit(&words)?;
@@ -988,12 +1019,8 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                 crate::nvidia_display::drain(||crate::nvidia_display::presentation_progress(read_display_notifier(&display_notifier,offset)?).map_err(|_|HostError::Invalid),
                     ||aluminos_acpi::host::Host::now_ns(host),4,2_000_000_000,20_000_000)
                     .map_err(|_|Error::DisplayCommit {phase,step:4,observed:read_display_notifier(&display_notifier,offset).unwrap_or(u32::MAX),expected:0x40000000})?;
-                // Firmware writes timestamp words separately; wait for publication.
-                crate::nvidia_display::drain(||Ok::<u32,HostError>(if read_display_notifier(&display_notifier,offset+12)?!=0 {4} else {0}),
-                    ||aluminos_acpi::host::Host::now_ns(host),4,1_000_000_000,10_000_000)
-                    .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;
-                let stamp=u64::from(read_display_notifier(&display_notifier,offset+8)?)|(u64::from(read_display_notifier(&display_notifier,offset+12)?)<<32);
-                if phase>2 && stamp<=presentations[i][(phase-3) as usize] {return Err(HostError::Invalid.into());}
+                let previous=if phase>2 {presentations[i][(phase-3) as usize]} else {0};
+                let stamp=wait_window_stamp(&display_notifier,host,offset,previous)?;
                 presentations[i][(phase-2) as usize]=stamp;
             }}
             let mut armed=device.bar_window(0,0x688000,4096)?;
@@ -1046,9 +1073,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                         current:0,serial:0,stamp:presentations[i][0],failed:false,pending:None,direct_current:None,direct_pending:None,staging,
                         _handles:(channel,context,memory)});
                 }
-                let copy=RetainedCopy::prepare(device,host,domain,frames,&mut queues,&mut tx_head,&mut tail,&mut sequence,
-                    client,device_handle,subdevice_handle,vaspace_handle,memory_extent.0+65536,
-                    retained_outputs[0].surface,retained_outputs[0].extents)?;
+                let copy=retained_copy.take().ok_or(HostError::Invalid)?;
                 let mut backing=alloc::vec![image,flush_page,gsp_image,loader_image,signature_image,
                     metadata_image,args_image,load_image,ucodes_image,monitor,rm_image];
                 let mut display_table=alloc::vec![0;crate::nvidia_display::INSTANCE_BYTES];
@@ -1065,7 +1090,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                         Ok((*id,*head,sor,protocol,hdmi))
                     }).collect::<Result<alloc::vec::Vec<_>,Error>>()?,
                 };
-                return Ok(Started::Display(RetainedDisplay {audio:hda_device.take(),
+                return Ok(Started::Display(RetainedDisplay {startup:([startup_firmware-startup_prom,startup_display-startup_firmware,aluminos_acpi::host::Host::now_ns(host)-startup_display],vbios.bytes.len()),audio:hda_device.take(),
                     #[cfg(feature="native-mesa")] completion_event:None,
                     #[cfg(feature="native-hda")] audio_retirement:None,
                     shutdown,display_instance,display_table,direct_images:alloc::vec::Vec::new(),next_direct_context:0xc9000000,bar1_root,cpu_vram:None,framebuffer_bytes:layout.fb,render:None,render_bootstrap:None,copy,outputs:retained_outputs,presentation:None,
@@ -1126,10 +1151,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                         let offset=1024+*window*32+((iteration+1)%2)*16;
                         // Previous BEGUN and timestamp publication have completed;
                         // no new update references this slot until submit below.
-                        for at in (offset as usize..offset as usize+16).step_by(2) {
-                            unsafe {display_notifier.write_u16(at,0)}.map_err(|_|HostError::Denied)?;
-                        }
-                        display_notifier.before_doorbell();
+                        arm_window_notifier(&mut display_notifier,offset as usize)?;
                         commands.submit(&crate::nvidia_display::present_window(surface,
                             0xc2000000+*window+256,notify_context,offset,*window).map_err(Error::DisplayCaps)?)?;
                         crate::nvidia_display::drain(||crate::nvidia_display::presentation_progress(
@@ -1141,12 +1163,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
                                 Error::IndependentFlip {window:*window,iteration,put:commands.put,get,state,
                                     status:read_display_notifier(&display_notifier,offset as usize).unwrap_or(u32::MAX)}
                             })?;
-                        crate::nvidia_display::drain(||Ok::<u32,HostError>(if read_display_notifier(&display_notifier,offset as usize+12)?!=0 {4} else {0}),
-                            ||aluminos_acpi::host::Host::now_ns(host),4,1_000_000_000,10_000_000)
-                            .map_err(|_|Error::DisplayCaps(crate::nvidia_display::Error::Resources))?;
-                        let stamp=u64::from(read_display_notifier(&display_notifier,offset as usize+8)?)
-                            |(u64::from(read_display_notifier(&display_notifier,offset as usize+12)?)<<32);
-                        if stamp<=previous {return Err(HostError::Invalid.into());}
+                        let stamp=wait_window_stamp(&display_notifier,host,offset as usize,previous)?;
                         intervals[iteration as usize]=stamp-previous;previous=stamp;
                     }
                     let display=windows.iter().find(|w|w.1==*window).ok_or(HostError::Invalid)?.0;
@@ -1917,7 +1934,11 @@ fn clear_owned_vram_backing(device:&crate::pci_device::Device<'_>,address:u64,by
             Ok(self.0.bar_window(0,0x1000,4096)?.write32(0x700,value)?)
         }
         fn clear_window(&mut self,bytes:usize)->Result<(),Error> {
-            let mut aperture=self.0.bar_window(0,0x700000,bytes as u64)?;
+            // PRAMIN is one 64 KiB hardware aperture. Map that complete window
+            // even when clearing a smaller owned extent: later table reads must
+            // reuse this mapping, not request an overlapping larger Host lease.
+            // Only the caller-validated owned byte range is written below.
+            let mut aperture=self.0.bar_window(0,0x700000,65536)?;
             for i in (0..bytes).step_by(4) {aperture.write32(i,0)?;}
             for i in (0..bytes).step_by(4) {
                 if aperture.read32(i)?!=0 {return Err(aluminos_acpi::host::HostError::Mapping.into());}
@@ -2208,6 +2229,35 @@ fn submit(&mut self,words:&[u32])->Result<(),Error> {
 }
 
 #[cfg(not(test))]
+fn arm_window_notifier(buffer:&mut crate::dma::DeviceBuffer<'_, '_, '_, '_>,slot:usize)->Result<(),Error> {
+    use aluminos_acpi::host::HostError;
+    for (i,word) in crate::nvidia_display::WINDOW_NOTIFIER_PENDING.into_iter().enumerate() {
+        // SAFETY: the exclusively owned slot is new or its preceding timestamp
+        // and display completion retired before this rearm; publish before PUT.
+        unsafe {buffer.write_u16(slot+i*4,word as u16).map_err(|_|HostError::Denied)?;
+            buffer.write_u16(slot+i*4+2,(word>>16) as u16).map_err(|_|HostError::Denied)?;}
+    }
+    buffer.before_doorbell();Ok(())
+}
+#[cfg(not(test))]
+fn read_window_stamp(buffer:&crate::dma::DeviceBuffer<'_, '_, '_, '_>,slot:usize,previous:u64)
+    ->Result<Option<u64>,Error> {
+    let stamp=crate::nvidia_display::window_timestamp(|offset|read_display_notifier(buffer,slot+offset))?;
+    if stamp.is_some_and(|stamp|stamp<=previous) {return Err(aluminos_acpi::host::HostError::Invalid.into());}
+    Ok(stamp)
+}
+#[cfg(not(test))]
+fn wait_window_stamp(buffer:&crate::dma::DeviceBuffer<'_, '_, '_, '_>,host:&crate::acpi_host::BootstrapHost,slot:usize,previous:u64)
+    ->Result<u64,Error> {
+    use aluminos_acpi::host::{Host,HostError};
+    let mut stamp=None;
+    crate::nvidia_display::drain(|| {
+        stamp=read_window_stamp(buffer,slot,previous)?;
+        Ok::<u32,Error>(if stamp.is_some() {4}else{0})
+    },||host.now_ns(),4,1_000_000_000,10_000_000).map_err(|_|HostError::Internal)?;
+    stamp.ok_or_else(||HostError::Internal.into())
+}
+#[cfg(not(test))]
 fn read_display_notifier(buffer:&crate::dma::DeviceBuffer<'_, '_, '_, '_>,offset:usize)
     ->Result<u32,aluminos_acpi::host::HostError> {
     use aluminos_acpi::host::HostError;
@@ -2289,10 +2339,7 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
         }
         self.observe(27,self.surface.bytes as u64);
         let offset=1024+self.window*32+(self.serial%2) as u32*16;
-        for at in (offset as usize..offset as usize+16).step_by(2) {
-            unsafe {self.notifier.write_u16(at,0)}.map_err(|_|HostError::Denied)?;
-        }
-        self.notifier.before_doorbell();
+        arm_window_notifier(self.notifier,offset as usize)?;
         let mut words=match tiled {
             Some((surface,context))=>crate::nvidia_display::present_blocklinear_mode(surface,context,self.notify_context,offset,self.window,mode),
             None=>crate::nvidia_display::present_window_mode(self.surface,self.contexts[next],self.notify_context,offset,self.window,mode),
@@ -2328,12 +2375,11 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
                     begun=true;
                     completion=crate::nvidia_ce::ValueCompletion::new(1,self.commands.host.now_ns(),1_000_000_000,10_000_000);
                 }
-                let high=read_display_notifier(self.notifier,offset as usize+12)?;
-                if !completion.poll(u32::from(high!=0),self.commands.host.now_ns()).map_err(|_|HostError::Internal)? {
+                let stamp=read_window_stamp(self.notifier,offset as usize,self.stamp)?;
+                if !completion.poll(u32::from(stamp.is_some()),self.commands.host.now_ns()).map_err(|_|HostError::Internal)? {
                     self.pending=Some(PendingScanout::Flip {next,offset,begun,mode,completion});self.failed=false;return Ok(false);
                 }
-                let stamp=u64::from(read_display_notifier(self.notifier,offset as usize+8)?)|(u64::from(high)<<32);
-                if stamp<=self.stamp {return Err(HostError::Invalid.into());}
+                let stamp=stamp.ok_or(HostError::Internal)?;
                 if let Some(copy)=self.copy.as_deref_mut() {copy.irq.acknowledge_display(self.commands.device,self.window)?;}
                 self.observe(29,stamp);
                 self.stamp=stamp;self.current=next;self.serial+=1;self.failed=false;
@@ -2353,7 +2399,7 @@ impl ScanoutDisplay<'_,'_,'_,'_,'_> {
         #[cfg(feature="test-browser")]
         self.observe(25,crate::ux_trace::frame_revision());
         let mut result=if let Some(copy)=self.copy.as_deref_mut() {
-            let surface=self.surface;copy.stage(|bytes|surface.stage_image(bytes,&image))?
+            let surface=self.surface;copy.stage(surface,|bytes|surface.stage_image(bytes,&image))?
         } else {self.surface.stage_image(&mut self.staging,&image)?};
         self.observe(26,0);
         self.describe_source();
@@ -2378,7 +2424,7 @@ impl aluminos_display::Display for ScanoutDisplay<'_,'_,'_,'_,'_> {
         if self.failed || self.pending.is_some() {return Err(aluminos_display::Error::Device);}
         #[cfg(feature="test-browser")]
         self.observe(25,crate::ux_trace::frame_revision());
-        if let Some(copy)=self.copy.as_deref_mut() {let surface=self.surface;copy.stage(|bytes|surface.stage_frame(bytes,frame))?;}
+        if let Some(copy)=self.copy.as_deref_mut() {let surface=self.surface;copy.stage(surface,|bytes|surface.stage_frame(bytes,frame))?;}
         else {self.surface.stage_frame(&mut self.staging,frame)?;}
         self.observe(26,0);
         self.describe_source();
@@ -2516,11 +2562,12 @@ struct RetainedCopy {
     _methods:RetainedBuffer,_tables:RetainedBuffer,irq:RetainedOutputIrq,
     rm_handles:[u32;4],
     instance:u64,token:u32,class_engine:u32,put:u32,serial:u32,failed:bool,verified:u32,total_ns:u64,max_ns:u64,timings:[u64;4],pending:Option<PendingCopy>,
-    surface:crate::nvidia_display::Surface,extents:[(u64,u64);2],
+    surface:crate::nvidia_display::Surface,
+    scanouts:alloc::vec::Vec<(crate::nvidia_display::Surface,(u64,u64),u64)>,
 }
 #[cfg(not(test))]
 struct PendingCopy {
-    start:u64,submitted:u64,fenced:Option<u64>,next:u32,serial:u32,verify:bool,
+    start:u64,submitted:u64,fenced:Option<u64>,next:u32,serial:u32,verify:bool,bytes:usize,
     completion:crate::nvidia_ce::ValueCompletion,
 }
 #[cfg(not(test))]
@@ -2529,11 +2576,30 @@ impl RetainedCopy {
     const READBACK:u64=0x8000000;
     const DEST:[u64;2]=[0x10000000,0x18000000];
     const FENCE:u64=0x222000;
+    fn scanout_targets(targets:&[(crate::nvidia_display::Surface,[(u64,u64);2])])
+        ->Result<alloc::vec::Vec<(crate::nvidia_display::Surface,(u64,u64),u64)>,Error> {
+        use aluminos_acpi::host::HostError;
+        if targets.is_empty() || targets.len()>32 {return Err(HostError::Invalid.into());}
+        let mut scanouts:alloc::vec::Vec<(crate::nvidia_display::Surface,(u64,u64),u64)>=alloc::vec::Vec::new();
+        for (surface,extents) in targets {
+            for &extent in extents {
+                if extent.0==0 || (extent.0|extent.1)&4095!=0 || extent.1<surface.bytes as u64
+                    || extent.1>Self::DEST[1]-Self::DEST[0]
+                    || extent.0.checked_add(extent.1).is_none_or(|end|end>1<<37)
+                    || scanouts.iter().any(|&(_,other,_)| {
+                        extent.0<other.0+other.1 && other.0<extent.0+extent.1
+                    }) {return Err(HostError::Invalid.into());}
+                let va=Self::DEST[0]+scanouts.len() as u64*(Self::DEST[1]-Self::DEST[0]);
+                scanouts.push((*surface,extent,va));
+            }
+        }
+        Ok(scanouts)
+    }
     fn prepare(device:&'static crate::pci_device::Device<'static>,host:&'static crate::acpi_host::BootstrapHost,
         domain:&'static crate::dma::Domain<'static,'static>,frames:&'static crate::frame_owner::Frames,
         queues:&mut RetainedBuffer,tx:&mut u32,rx:&mut u32,sequence:&mut u32,
         client:u32,rm_device:u32,subdevice:u32,vaspace:u32,instance:u64,
-        surface:crate::nvidia_display::Surface,extents:[(u64,u64);2])->Result<Self,Error> {
+        targets:&[(crate::nvidia_display::Surface,[(u64,u64);2])])->Result<Self,Error> {
         use aluminos_acpi::host::HostError;
         use crate::{nvidia_gsp_init as wire,nvidia_gpu_vm as vm};
         macro_rules! call {($request:expr)=>{{
@@ -2541,9 +2607,11 @@ impl RetainedCopy {
             let reply=queue_exchange(device,host,queues,tx,rx,&request)?;
             check_rm_reply(&reply,&request)?;*sequence+=1;reply
         }}}
+        let &(surface,_)=targets.first().ok_or(HostError::Invalid)?;
+        let staging_bytes=targets.iter().map(|(s,_)|s.bytes).max().ok_or(HostError::Invalid)?;
         let reply=call!(wire::rm_control(*sequence,client,subdevice,0x20802a08,&[0;4]));
         let method_bytes=u32::from_le_bytes(reply[96..100].try_into().unwrap()) as usize;
-        if method_bytes==0 || method_bytes>1<<20 || surface.bytes as u64>Self::READBACK-Self::INPUT {
+        if method_bytes==0 || method_bytes>1<<20 || staging_bytes as u64>Self::READBACK-Self::INPUT {
             return Err(HostError::Invalid.into());
         }
         let allocate=|bytes:usize|->Result<RetainedBuffer,Error> {
@@ -2552,16 +2620,18 @@ impl RetainedCopy {
             cpu.as_bytes_mut().fill(0);Ok(cpu.publish())
         };
         let methods=allocate(method_bytes)?;let commands=allocate(3*4096)?;
-        let data=allocate(surface.bytes)?;let readback=allocate(surface.bytes)?;
-        let mappings=[
+        let data=allocate(staging_bytes)?;let readback=allocate(staging_bytes)?;
+        let mut mappings=alloc::vec![
             vm::Mapping {va:crate::nvidia_ce::FIFO,physical:commands.address().get()+4096,bytes:4096,aperture:vm::Aperture::CoherentRam},
             vm::Mapping {va:crate::nvidia_ce::PUSH,physical:commands.address().get(),bytes:4096,aperture:vm::Aperture::CoherentRam},
             vm::Mapping {va:Self::FENCE,physical:commands.address().get()+8192,bytes:4096,aperture:vm::Aperture::CoherentRam},
             vm::Mapping {va:Self::INPUT,physical:data.address().get(),bytes:data.len() as u64,aperture:vm::Aperture::CoherentRam},
             vm::Mapping {va:Self::READBACK,physical:readback.address().get(),bytes:readback.len() as u64,aperture:vm::Aperture::CoherentRam},
-            vm::Mapping {va:Self::DEST[0],physical:extents[0].0,bytes:extents[0].1,aperture:vm::Aperture::Vram},
-            vm::Mapping {va:Self::DEST[1],physical:extents[1].0,bytes:extents[1].1,aperture:vm::Aperture::Vram},
         ];
+        let scanouts=Self::scanout_targets(targets)?;
+        for &(_,extent,va) in &scanouts {
+            mappings.push(vm::Mapping {va,physical:extent.0,bytes:extent.1,aperture:vm::Aperture::Vram});
+        }
         let bytes=vm::table_bytes(&mappings).map_err(|_|HostError::Invalid)?;
         let pages=frames.allocate((bytes/4096) as u64,1).map_err(|_|HostError::NoMemory)?;
         let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
@@ -2574,7 +2644,7 @@ impl RetainedCopy {
         call!(wire::rm_alloc(*sequence,client,rm_device,group,0xa06c,&params));
         let mut params=[0;12];params[..4].copy_from_slice(&vaspace.to_le_bytes());
         call!(wire::rm_alloc(*sequence,client,group,context,0x9067,&params));
-        call!(wire::rm_channel(*sequence,client,group,channel,context,instance,instance+4096,methods.address().get(),method_bytes));
+        call!(wire::rm_owned_copy_channel(*sequence,client,group,channel,context,instance,instance+4096,methods.address().get(),method_bytes));
         let mut params=[0;8];params[..4].copy_from_slice(&1u32.to_le_bytes());params[4..].copy_from_slice(&11u32.to_le_bytes());
         call!(wire::rm_alloc(*sequence,client,channel,copy,0xc7b5,&params));
         let reply=call!(wire::rm_control(*sequence,client,channel,0xc36f0108,&[0;4]));
@@ -2599,7 +2669,7 @@ impl RetainedCopy {
         })?;
         let irq=RetainedOutputIrq::prepare(device,domain,vector,display_vector)?;
         Ok(Self {device,host,commands,data:Some(data),readback:Some(readback),_methods:methods,_tables:tables,irq,rm_handles:[group,context,channel,copy],
-            instance,token,class_engine,put:0,serial:0,failed:false,verified:0,total_ns:0,max_ns:0,timings:[0;4],pending:None,surface,extents})
+            instance,token,class_engine,put:0,serial:0,failed:false,verified:0,total_ns:0,max_ns:0,timings:[0;4],pending:None,surface,scanouts})
     }
     fn userd(&self,offset:usize,write:Option<u32>)->Result<u32,Error> {
         let mut bus=self.device.bar_window(0,0x1000,4096)?;let saved=bus.read32(0x700)?;
@@ -2612,8 +2682,9 @@ impl RetainedCopy {
         let mut bus=self.device.bar_window(0,0x1000,4096)?;bus.write32(0x700,saved)?;
         result
     }
-    fn stage<T>(&mut self,fill:impl FnOnce(&mut [u8])->Result<T,aluminos_display::Error>)->Result<T,aluminos_display::Error> {
-        if self.failed || self.pending.is_some() {return Err(aluminos_display::Error::Device);}
+    fn stage<T>(&mut self,surface:crate::nvidia_display::Surface,fill:impl FnOnce(&mut [u8])->Result<T,aluminos_display::Error>)->Result<T,aluminos_display::Error> {
+        if self.failed || self.pending.is_some() || !self.scanouts.iter().any(|(s,_,_)|*s==surface) {return Err(aluminos_display::Error::Device);}
+        self.surface=surface;
         // SAFETY: initial empty channel or previous fence + empty GPFIFO.
         // Staging publishes no commands; this allocation cannot be read again
         // until upload rings the doorbell after this CPU borrow has ended.
@@ -2621,19 +2692,56 @@ impl RetainedCopy {
         let result=fill(&mut cpu.as_bytes_mut()[..self.surface.bytes]);
         self.data=Some(cpu.publish());result
     }
+    fn initialize_scanouts(&mut self)->Result<(),Error> {
+        // prepare() published zeroed staging; no CPU borrow or new allocation
+        // is needed between destinations. Fence plus empty GPFIFO proves each
+        // initialization has retired before display ownership is enabled.
+        for index in 0..self.scanouts.len() {
+            let (surface,extent,_)=self.scanouts[index];
+            self.begin_upload_surface(surface,extent,false)?;
+            while !self.poll_upload()? {core::hint::spin_loop();}
+        }
+        Ok(())
+    }
+    /// The retained registration is established by prepare_render before this
+    /// private call. No GR channel has been constructed from the lease yet.
+    fn clear_owned_physical(&mut self,lease:&crate::nvidia_gpu_va::Lease,limit:u64)->Result<(),Error> {
+        use aluminos_acpi::host::{Host,HostError};
+        use crate::nvidia_ce as ce;
+        let physical=lease.address();let bytes=lease.bytes();
+        if self.failed || self.pending.is_some() || physical==0 || (physical|bytes)&65535!=0
+            || bytes==0 || limit>1<<37 || physical.checked_add(bytes).is_none_or(|end|end>limit) {
+            return Err(HostError::Invalid.into());
+        }
+        let mut offset=0;
+        while offset<bytes {
+            let start=self.host.now_ns();
+            self.failed=true;
+            let serial=self.serial.checked_add(1).ok_or(HostError::Invalid)?;
+            let chunk=(bytes-offset).min(ce::SCRUB_MAX_BYTES);
+            let mut words=[0u32;19];
+            words[..13].copy_from_slice(&ce::scrub_physical(self.class_engine,0,physical+offset,chunk).map_err(|_|HostError::Invalid)?);
+            words[13..].copy_from_slice(&ce::release(self.class_engine,0,Self::FENCE,serial).map_err(|_|HostError::Invalid)?[2..]);
+            self.submit_words(&words,start,serial,false,0)?;
+            while !self.poll_upload()? {core::hint::spin_loop();}
+            offset+=chunk;
+        }
+        Ok(())
+    }
     fn begin_upload(&mut self,extent:(u64,u64))->Result<(),Error> {
+        self.begin_upload_surface(self.surface,extent,self.verified==0 || !cfg!(feature="test-browser-nvidia"))
+    }
+    fn begin_upload_surface(&mut self,surface:crate::nvidia_display::Surface,extent:(u64,u64),verify:bool)->Result<(),Error> {
         use aluminos_acpi::host::{Host,HostError};
         use crate::nvidia_ce as ce;
         let start=self.host.now_ns();
         if self.failed || self.pending.is_some() {return Err(HostError::Invalid.into());}
-        let frame=self.extents.iter().position(|&e|e==extent).ok_or(HostError::Invalid)?;
+        let destination=self.scanouts.iter().find(|(s,e,_)|*e==extent && *s==surface).ok_or(HostError::Invalid)?.2;
         self.failed=true;
         let serial=self.serial.checked_add(1).ok_or(HostError::Invalid)?;
-        if self.userd(0x88,None)?!=self.put {return Err(HostError::Denied.into());}
-        let verify=self.serial==0 || !cfg!(feature="test-browser-nvidia");
         let fence=ce::Fence {address:Self::FENCE,value:serial,interrupt:true};
-        let rect=ce::CopyRect {source:Self::INPUT,destination:Self::DEST[frame],source_pitch:self.surface.pitch,
-            destination_pitch:self.surface.pitch,row_bytes:self.surface.pitch,rows:self.surface.height};
+        let rect=ce::CopyRect {source:Self::INPUT,destination,source_pitch:surface.pitch,
+            destination_pitch:surface.pitch,row_bytes:surface.pitch,rows:surface.height};
         let mut words=[0u32;32];
         words[..17].copy_from_slice(&ce::copy_rect(self.class_engine,rect,if verify {None}else{Some(fence)}).map_err(|_|HostError::Invalid)?);
         if verify {
@@ -2641,6 +2749,16 @@ impl RetainedCopy {
             words[17..].copy_from_slice(&copy[2..]);
         }
         let words=&words[..if verify {32}else{17}];
+        self.submit_words(words,start,serial,verify,surface.pitch as usize*surface.height as usize)
+    }
+    // Sole command publication path for virtual uploads and physical scratch
+    // initialization. Errors retain backing in the poisoned owner; completion
+    // requires both the matching SYS fence and an empty GPFIFO.
+    fn submit_words(&mut self,words:&[u32],start:u64,serial:u32,verify:bool,bytes:usize)->Result<(),Error> {
+        use aluminos_acpi::host::{Host,HostError};
+        use crate::nvidia_ce as ce;
+        if self.pending.is_some() || words.is_empty() || words.len()>1024 {return Err(HostError::Invalid.into());}
+        if self.userd(0x88,None)?!=self.put {return Err(HostError::Denied.into());}
         let entry=ce::entry(ce::PUSH,words.len()).map_err(|_|HostError::Invalid)?;
         for (base,values) in [(0,words),(4096+self.put as usize*8,&entry[..]),(8192,&[0u32][..])] {
             for (i,&word) in values.iter().enumerate() {
@@ -2653,7 +2771,7 @@ impl RetainedCopy {
         if self.userd(0x8c,Some(next))?!=next {return Err(HostError::Mapping.into());}
         let mut doorbell=self.device.bar_window(0,0xbb0000,4096)?;doorbell.write32(0x90,self.token)?;drop(doorbell);
         let submitted=self.host.now_ns();
-        self.pending=Some(PendingCopy {start,submitted,fenced:None,next,serial,verify,
+        self.pending=Some(PendingCopy {start,submitted,fenced:None,next,serial,verify,bytes,
             completion:ce::ValueCompletion::new(serial,submitted,2_000_000_000,10_000_000)});
         self.failed=false;Ok(())
     }
@@ -2679,13 +2797,12 @@ impl RetainedCopy {
             self.pending=Some(pending);self.failed=false;return Ok(false);
         }
         self.irq.acknowledge(self.device)?;
-        let PendingCopy {start,submitted,fenced,next,serial,verify,..}=pending;
+        let PendingCopy {start,submitted,fenced,next,serial,verify,bytes:count,..}=pending;
         let fenced=fenced.ok_or(HostError::Internal)?;
         if verify {
             // SAFETY: matching completion follows VRAM->RAM and system flush;
             // no further operation can access readback until next submission.
             let readback=unsafe {self.readback.take().ok_or(HostError::Denied)?.reclaim_quiesced()};
-            let count=self.surface.pitch as usize*self.surface.height as usize;
             let input=unsafe {self.data.take().ok_or(HostError::Denied)?.reclaim_quiesced()};
             let valid=readback.as_bytes()[..count]==input.as_bytes()[..count];
             self.data=Some(input.publish());
@@ -2787,6 +2904,7 @@ enum PendingPresentation {
 /// presentation and revokes hardware access before reclaiming DMA backing.
 #[cfg(not(test))]
 pub struct RetainedDisplay {
+    startup:([u64;3],usize),
     audio:Option<crate::hda_device::Device>,
     #[cfg(feature="native-mesa")] completion_event:Option<crate::completion_event::Registration>,
     #[cfg(feature="native-hda")] audio_retirement:Option<crate::native_hda::Retirement>,
@@ -2863,6 +2981,7 @@ impl RetainedDisplay {
         for _ in 0..2 {audio.probe_pcm(display).map_err(Error::Hda)?;}
         Ok(())
     }
+    pub fn startup_timing(&self)->([u64;3],usize) {self.startup}
     pub fn copy_evidence(&self)->(u32,u32,u64,u64) {
         (self.copy.serial,self.copy.verified,self.copy.total_ns,self.copy.max_ns)
     }

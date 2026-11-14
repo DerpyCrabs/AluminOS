@@ -9,7 +9,9 @@ import shutil
 import socket
 import subprocess
 import time
-from freeze import sha
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from input_cache import digest as sha
 
 if __name__ == '__main__':
     if socket.gethostname().split('.')[0] != 'lunarempire':

@@ -618,8 +618,14 @@ fn prepare_display(
     } else {
         Format::new
     };
-    let format =
-        constructor(validated.snapshot()).map_err(|_| "unsupported x86 descriptor state")?.with_stable_ad();
+    // transition validated effective WB MTRRs over every full Normal interval.
+    // Bootstrap blocks preserve those exact intervals/permissions; devices and
+    // scanout remain 4 KiB. Runtime-owned block admission remains disabled.
+    let format = constructor(validated.snapshot())
+        .map_err(|_| "unsupported x86 descriptor state")?
+        .with_stable_ad()
+        .with_static_blocks()
+        .with_canonical_leaf_runs();
     #[cfg(feature = "test-memory")]
     for (start, end, permissions) in super::memory_probe::image_extents() {
         if !covered(&manifest, start, end, permissions) {

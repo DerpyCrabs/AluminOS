@@ -1,4 +1,5 @@
 import os
+import errno
 import fcntl
 from pathlib import Path
 import struct
@@ -9,7 +10,7 @@ from unittest.mock import patch
 import zlib
 from image import (check_tools, boot_files, create, tables, extract_root, SECTOR, ESP_TYPE, DATA_TYPE,
                    configure_raw_image, filesystem_magic, file_flags, BTRFS_SUPER_MAGIC,
-                   FS_COMPR_FL, FS_NOCOMP_FL, FS_NOCOW_FL)
+                   FS_COMPR_FL, FS_NOCOMP_FL, FS_NOCOW_FL, copy_extent)
 
 
 def mapped_extent_flags(fd):
@@ -37,6 +38,23 @@ def mapped_extent_flags(fd):
 
 
 class ImageTests(unittest.TestCase):
+    def test_range_copy_preserves_surroundings_and_source(self):
+        for fallback in (False,True):
+            with tempfile.TemporaryDirectory() as temporary:
+                root=Path(temporary);source=root/'source';dest=root/'destination'
+                source.write_bytes(b'A'*4096+b'B'*4096+b'C'*4096)
+                dest.write_bytes(b'X'*16384)
+                with source.open('rb') as before,dest.open('r+b') as after:
+                    before.seek(4096);after.seek(8192)
+                    if fallback:
+                        with patch('image.fcntl.ioctl',side_effect=OSError(errno.EOPNOTSUPP,'unsupported')):
+                            copy_extent(before,after,4096)
+                    else:copy_extent(before,after,4096)
+                    self.assertEqual(before.tell(),8192);self.assertEqual(after.tell(),12288)
+                    after.seek(8192);after.write(b'Z')
+                self.assertEqual(source.read_bytes(),b'A'*4096+b'B'*4096+b'C'*4096)
+                self.assertEqual(dest.read_bytes(),b'X'*8192+b'Z'+b'B'*4095+b'X'*4096)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[2]/'target')
         self.addCleanup(self.tmp.cleanup)

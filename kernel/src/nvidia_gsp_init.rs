@@ -446,6 +446,18 @@ pub fn rm_channel(sequence:u32,client:u32,group:u32,channel:u32,context:u32,
         instance,userd,methods,method_bytes)
 }
 
+/// Private retained kernel COPY2 owner also initializes registered GR scratch.
+/// alloc_channel.h CHANNEL_DENY_PHYSICAL_MODE_CE bit7 forces unprivileged CE
+/// even for a kernel owner. Clear it only here; ordinary GR/video allocations
+/// continue to deny physical access. Internal kernel privilege remains 0x16.
+pub fn rm_owned_copy_channel(sequence:u32,client:u32,group:u32,channel:u32,context:u32,
+    instance:u64,userd:u64,methods:u64,method_bytes:usize)->Result<[u8;PAGE]> {
+    let mut request=rm_channel(sequence,client,group,channel,context,instance,userd,methods,method_bytes)?;
+    let offset=88+20;let flags=read32(&request,offset);
+    put32(&mut request,offset,flags&!(1<<7));
+    Ok(request)
+}
+
 /// Graphics and compute share the GR engine; their objects select the method
 /// class. Backing must stay owned until RM has freed the channel.
 pub fn rm_engine_channel(sequence:u32,client:u32,group:u32,channel:u32,context:u32,

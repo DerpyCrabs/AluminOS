@@ -77,6 +77,7 @@ def run(vfio,selector,esp,directory,seconds,pinning,vsync,gpu_timing):
         args+=['-L',str(directory/'roms'),'-kernel',image['kernel'],'-append',
                'root=/dev/vda rootwait rw init=/init console=ttyS0,115200 panic=-1']
         args += vfio.root_disk_arguments(writable)
+        args = vfio.qemu_launch_command(args,benchmark=True)
         (directory/'command.json').write_text(json.dumps(args,indent=2))
         environment=dict(os.environ)
         for key in ('LD_PRELOAD','LD_AUDIT','LD_LIBRARY_PATH'):environment.pop(key,None)

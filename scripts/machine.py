@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from build_stage import content_digest, stage
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -20,11 +21,15 @@ def run(argv, env=None):
     return ''.join(lines)
 
 def digest_tree(directory):
-    def digest(path):
-        with path.open('rb') as stream:
-            return hashlib.file_digest(stream,'sha256').hexdigest()
-    return {str(p.relative_to(directory)):digest(p)
+    # Reuse file contents across FAT renames and publications. Metadata is local
+    # build state (as with Cargo/Ninja), while the published manifest stays SHA256.
+    cache_path=ROOT/'target/system/mind/content-digests.json'
+    cache=json.loads(cache_path.read_text()) if cache_path.exists() else {}
+    before=len(cache)
+    result={str(p.relative_to(directory)):content_digest(p,cache)
             for p in sorted(directory.rglob('*')) if p.is_file()}
+    if len(cache)!=before:write_json(cache_path,cache)
+    return result
 
 def write_json(path,value):
     path.parent.mkdir(parents=True,exist_ok=True)
@@ -32,7 +37,25 @@ def write_json(path,value):
     pending.write_text(json.dumps(value,indent=2)+'\n');pending.replace(path)
 
 def build():
-    run(['python3','toolchains/cxx/current/bootstrap_sdk.py'])
+    cache=ROOT/'target/system/mind/stages'
+    cxx=ROOT/'toolchains/cxx'
+    sdk=ROOT/'target/current-sdk'
+    sdk_sources=[cxx/name for name in (
+        'artifacts.lock','native-artifacts.lock','native.sh','native-prepare.py',
+        'runtime.sh','runtime-prepare.py','current/bootstrap_sdk.py',
+        'current/sdk_dependencies.py','current/host-sources.lock',
+        'current/dependencies.lock')]
+    # Recipes outside current/ also contain SDK patches and compiler drivers.
+    sdk_sources += [p for p in cxx.iterdir()
+                    if p.name not in ('current','__pycache__') and p not in sdk_sources]
+    sdk_sources += [ROOT/'personality/libc/include', ROOT/'personality/libc/sysdeps',
+                    ROOT/'personality/libc/patches']
+    sdk_command=['python3','toolchains/cxx/current/bootstrap_sdk.py']
+    stage(cache/'sdk.json', sdk_sources,
+          lambda: run(sdk_command) and 'ready',
+          lambda _: [sdk/'bootstrap-runtime.complete',sdk/'sysroots',
+                     sdk/'host',sdk/'host-browser',sdk/'link-driver',
+                     sdk/'build/x86_64-libc/libc.a'], dependency=sdk_command)
     # Source and artifact identities make unchanged frontend work incremental.
     shell=ROOT/'ui/shell-web';assets=ROOT/'target/shell-web/dist'
     receipt=ROOT/'target/shell-web/build.json'
@@ -41,8 +64,21 @@ def build():
     if previous.get('inputs')!=inputs or not assets.is_dir() or previous.get('outputs')!=digest_tree(assets):
         run(['python3',str(shell/'build.py')])
         write_json(receipt,dict(inputs=inputs,outputs=digest_tree(assets)))
-    output=run(['python3','toolchains/cxx/current/rebuild-engine.py','--desktop'])
-    selector=next(line for line in reversed(output.splitlines()) if '/manifest.json@' in line)
+    application_command=['python3','toolchains/cxx/current/rebuild-engine.py','--desktop']
+    def applications():
+        output=run(application_command)
+        return next(line for line in reversed(output.splitlines()) if '/manifest.json@' in line)
+    selector=stage(cache/'applications.json',
+        [cxx,ROOT/'toolchains/sdl',ROOT/'toolchains/vkquake',
+         ROOT/'personality/libc/bridge',ROOT/'personality/libc/runtime/bridge',
+         ROOT/'personality/libc/include',ROOT/'personality/libc/sysdeps',
+         ROOT/'personality/browser-shell',ROOT/'scripts/build_stage.py'],
+        applications,lambda value: [Path(value.rsplit('@',1)[0]).parent],
+        dependency=dict(command=application_command,
+            sdk=hashlib.sha256((cache/'sdk.json').read_bytes()).hexdigest()),
+        # Freezing admits the built closure for the kernel; it does not produce
+        # C++ archives. Its own stage tracks these consumer-only recipes.
+        ignored_sources=[cxx/'current/freeze.py',cxx/'current/test_freeze.py'])
     environment=dict(os.environ)
     # Private component interfaces; users select the machine, not its parts.
     environment.update(ALUMINOS_CURRENT_ENGINE=selector,

@@ -27,7 +27,9 @@ uint32_t aluminos_vkquake_entry_v1(void)
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
     umask(0022);
-    if (setenv("HOME", "/native", 1)) return 254;
+    /* The application runs as the desktop user. /native contains read-only
+     * installed assets; user preferences/caches need the writable home. */
+    if (setenv("HOME", "/home/browser", 1)) return 254;
     printf("AluminOS: vkQuake native entry argc=%d\n", argc);
     fflush(stdout);
     return (uint32_t)aluminos_vkquake_main(argc, argv);

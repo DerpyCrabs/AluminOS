@@ -9,8 +9,13 @@ panic = "unwind"
 
 [profile.release]
 panic = "unwind"
-lto = true
-codegen-units = 1
+# Keep local ThinLTO; cross-crate imports invalidate the kernel's cached codegen
+# when a dependency changes, despite otherwise incremental compilation.
+lto = false
+# Small incremental codegen units keep a local kernel edit from optimizing
+# unrelated driver modules again. This is the ordinary optimized OS profile.
+codegen-units = 256
+incremental = true
 opt-level = 2
 
 [patch.crates-io]

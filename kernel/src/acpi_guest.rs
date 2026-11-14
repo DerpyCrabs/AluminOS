@@ -1,5 +1,6 @@
 //! Permanent native firmware service installation and first real PCI-root use.
 use alloc::{boxed::Box, vec::Vec};
+use core::fmt::Write;
 use aluminos_acpi::{Acpi, AddressSpace, SharedFirmware, host::{Host, HostError, PciAddress, Width}, pci::ResourceKind};
 use aluminos_memory::{VirtAddr,VirtRange};
 use crate::{acpi_host::{BootstrapHost,Config,Span}, acpi_resources::{fixed_resources,Space},
@@ -8,6 +9,12 @@ use crate::{acpi_host::{BootstrapHost,Config,Span}, acpi_resources::{fixed_resou
 pub enum Error { Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error), Device(crate::device_smoke::Error), Input(aluminos_virtio::Error), #[cfg(feature="test-nvidia")] Nvidia(crate::nvidia_probe::Error, crate::pci_device::ClaimStage) }
 pub struct Evidence {#[cfg(feature="native-ext4")] pub block_source:Option<crate::arch::irq_boot::ServiceSource>,#[cfg(feature="test-nvidia-retained")] pub nvidia_display:Option<crate::nvidia_probe::RetainedDisplay>,#[cfg(feature="test-nvidia")] pub nvidia:Option<crate::nvidia_probe::Evidence>,#[cfg(feature="test-block")] pub block:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-audio")] pub audio:Option<aluminos_virtio::sound::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-gpu")] pub gpu:Option<aluminos_virtio::gpu::RetainedDisplay<crate::virtio_device::Backend>>,#[cfg(feature="test-network")] pub network:Option<crate::net_device::NativeNet>,pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary,pub input_functions:usize,pub dma_nodes:u32,pub dma_definitions:u32,pub dma_coherent:usize,pub devices:usize, #[cfg(feature="test-input")] pub inputs:Option<[crate::input_device::NativeInput;2]>}
 fn span(start:u64,bytes:u64)->Result<Span,Error> {Span::new(start,bytes).map_err(Error::Native)}
+fn stage(console:&mut crate::board::Console,host:&BootstrapHost,previous:&mut u64,name:&str) {
+    let ns=host.now_ns();
+    let elapsed_ns=ns.saturating_sub(*previous);
+    writeln!(console,"AluminOS: boot-startup stage={name} ns={ns} elapsed_ns={elapsed_ns}").ok();
+    *previous=ns;
+}
 /// # Safety
 /// Permanent unique owners, authentic complete boot entries and firmware/image
 /// reservations. Sole CPU, no callbacks/concurrent users. Runtime smoke finished
@@ -71,13 +78,18 @@ pub unsafe fn start(
     display:Option<aluminos_display::ValidatedBootDisplay>,
     frames:&'static crate::frame_owner::Frames,launch:&crate::boot_launch::Verified,probe_devices:bool,
     handoff:Option<&crate::boot_launch::VerifiedInputHandoff>,
+    console:&mut crate::board::Console,
 )->Result<(&'static BootstrapHost,Evidence),Error> {
+    let mut previous=runtime.now_ns().expect("boot stage clock");
     // SAFETY: same permanent boot ownership contract as this entry. Keep the
     // large construction frame out of the interpreter/mapping call chain.
     let host=unsafe {install_host(heap,active,runtime,acpi,shared,image,entries,display)?};
+    stage(console,host,&mut previous,"host-installed");
     unsafe {
         let mut interpreter=acpi.start_interpreter().map_err(|error| Error::Start(error, host.allocation_failure()))?;
+        stage(console,host,&mut previous,"interpreter-ready");
         let roots=interpreter.pci_roots().map_err(|error| Error::Roots(error, host.allocation_failure()))?;
+        stage(console,host,&mut previous,"roots-ready");
         // The interpreter is a permanent system service; Domain borrows must
         // retain actual firmware storage, never lifetime-cast a stack view.
         let irq=host.disable_interrupts();
@@ -105,6 +117,7 @@ pub unsafe fn start(
         if evidence.roots==0 {return Err(Error::EmptyRoot);}
         let inventory=crate::pci_guest::run(host,interpreter.acpi(),&roots).map_err(Error::Inventory)?;
         evidence.inventory=inventory.summary();
+        stage(console,host,&mut previous,"pci-inventory-ready");
         #[cfg(feature="test-nvidia")]
         {
             let proof=launch.nvidia_handoff().ok_or(Error::Native(HostError::Denied))?;
@@ -114,9 +127,16 @@ pub unsafe fn start(
             { evidence.nvidia=Some(crate::nvidia_probe::initialize(host,root,&inventory,&proof,launch,interpreter,frames,&mut stage)
                 .map_err(|e|Error::Nvidia(e,stage))?); }
             #[cfg(feature="test-nvidia-retained")]
-            { evidence.nvidia_display=Some(crate::nvidia_probe::prepare(host,root,&inventory,&proof,launch,interpreter,frames,&mut stage)
-                .map_err(|e|Error::Nvidia(e,stage))?); }
+            { let display=crate::nvidia_probe::prepare(host,root,&inventory,&proof,launch,interpreter,frames,&mut stage)
+                .map_err(|e|Error::Nvidia(e,stage))?;
+                let ([prom_ns,firmware_ns,display_ns],rom_bytes)=display.startup_timing();
+                evidence.nvidia_display=Some(display);
+                let total_ns=aluminos_acpi::host::Host::now_ns(host).saturating_sub(previous);
+                writeln!(console,"AluminOS: NVIDIA startup total_ns={total_ns} prom_ns={prom_ns} firmware_ns={firmware_ns} display_ns={display_ns} rom_bytes={rom_bytes}").ok();
+            }
         }
+        #[cfg(feature="test-nvidia")]
+        stage(console,host,&mut previous,"nvidia-ready");
         if inventory.functions().is_empty() {return Err(Error::MissingDevice);}
         evidence.input_functions=inventory.functions().iter().filter(|f| {
             if f.vendor_id!=0x1af4 || f.device_id!=0x1052 {return false;}
@@ -149,6 +169,8 @@ pub unsafe fn start(
             evidence.inputs=Some([a.ok_or(Error::MissingDevice)?,b.ok_or(Error::MissingDevice)?]);
             evidence.devices=count;
         }
+        #[cfg(feature="test-input")]
+        stage(console,host,&mut previous,"input-ready");
         #[cfg(feature="test-network")]
         {
             let proof=launch.network_handoff();
@@ -163,6 +185,8 @@ pub unsafe fn start(
             }
             if evidence.network.is_none() {return Err(Error::MissingDevice);}
         }
+        #[cfg(feature="test-network")]
+        stage(console,host,&mut previous,"network-ready");
         #[cfg(all(feature="test-gpu",not(feature="test-browser-nvidia")))]
         {
             let proof = launch.gpu_handoff().ok_or(Error::Native(HostError::Denied))?;
@@ -203,6 +227,8 @@ pub unsafe fn start(
             }
             if evidence.block.is_none(){return Err(Error::MissingDevice);}
         }
+        #[cfg(feature="test-block")]
+        stage(console,host,&mut previous,"block-ready");
         #[cfg(feature="test-audio")]
         {
             for (index,function) in inventory.functions().iter().enumerate() {

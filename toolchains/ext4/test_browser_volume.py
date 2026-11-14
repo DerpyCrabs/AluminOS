@@ -7,6 +7,7 @@ import sqlite3
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import browser_volume as volume
 
 
@@ -26,6 +27,22 @@ class BrowserVolume(unittest.TestCase):
                 info.size = len(data) if kind == tarfile.REGTYPE else 0
                 archive.addfile(info, io.BytesIO(data))
         return hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+
+    def test_batched_metadata_matches_independent_replies_and_rejects_missing_path(self):
+        digest=self.archive([('res/a',b'data',tarfile.REGTYPE)])
+        volume.create(self.bundle,digest,self.image)
+        names=['/','/home/browser','/res/a']
+        with patch.object(volume,'run',wraps=volume.run) as calls:
+            observed=volume.metadata(self.image,names)
+            self.assertEqual(calls.call_count,1)
+        for name in names:
+            self.assertEqual(observed[name].strip(),volume.debug(self.image,'stat '+name).decode().strip())
+        self.assertNotIn('Inode:',volume.metadata(self.image,['/missing'])['/missing'])
+        with self.assertRaisesRegex(ValueError,'unsafe'):
+            volume.metadata(self.image,['/res/a\nrm /res/a'])
+        with patch.object(volume,'run',return_value=b'debugfs: stat /wrong\n'):
+            with self.assertRaisesRegex(ValueError,'mismatch'):
+                volume.metadata(self.image,['/res/a'])
 
     def test_real_ext4_resources_private_profile_and_independent_validation(self):
         digest = self.archive([('res/html/default.css', b'body{color:blue}', tarfile.REGTYPE),

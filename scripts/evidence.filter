@@ -1,0 +1,21 @@
+# Results only. Boot inputs remain in the retained invocation on the runner.
+- esp/***
+- roms/***
+- qemu-roms/***
+- lib/***
+- build/***
+- source
+- browser-inputs/***
+- cxx-inputs/***
+- desktop-media-inputs/***
++ */
++ *.json
++ *.jsonl
++ *.log
++ *.txt
++ *.trace
++ *.png
++ *.csv
++ *.tsv
++ *.args
+- *

@@ -4,6 +4,8 @@ One active root is selected by system-root.json. Older generation images and all
 failed candidates remain evidence. No application-specific OS is constructed.
 """
 import hashlib
+import errno
+import fcntl
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -28,7 +30,13 @@ def copy_owned(source, destination):
     identity(source)
     info=source.stat()
     with source.open('rb') as before, os.fdopen(os.open(destination,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),'wb') as after:
-        shutil.copyfileobj(before,after)
+        try:
+            fcntl.ioctl(after.fileno(),0x40049409,before.fileno())  # Linux FICLONE
+        except OSError as error:
+            if error.errno not in (errno.EOPNOTSUPP,errno.EXDEV,errno.EINVAL,errno.ENOTTY):
+                raise
+            after.truncate(0);after.seek(0);before.seek(0)
+            shutil.copyfileobj(before,after,1024*1024)
         os.fchown(after.fileno(),info.st_uid,info.st_gid)
         after.flush();os.fsync(after.fileno())
 

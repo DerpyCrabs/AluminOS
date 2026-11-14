@@ -261,4 +261,21 @@ if __name__ == '__main__':
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--sdk', type=Path, default=Path(__file__).resolve().parents[2] / 'target/current-sdk')
     args = parser.parse_args()
-    run(args.work.resolve(), args.sdk.resolve())
+    root=Path(__file__).resolve().parents[2]
+    sys.path.insert(0,str(root/'scripts'))
+    from build_stage import stage, outputs
+    work=args.work.resolve();sdk=args.sdk.resolve()
+    # Unchanged Mesa must not reconfigure Meson, unpack sources, regenerate
+    # bindings or enumerate every archive symbol during a kernel-only edit.
+    directories={'target-build','target-nvk','target-dispatch','target-nak-c'}
+    # The same manifests consumed by native/build.rs own the generated Rust
+    # roots; adding a crate cannot silently omit its outputs from invalidation.
+    directories.update(path.read_text().strip()
+                       for path in (root/'toolchains/mesa/native').glob('*/source.txt'))
+    stage(work/'build-stage.json',
+          [root/'toolchains/mesa',root/'scripts/build_stage.py',
+           root/'arch/x86_64/x86_64-unknown-none.json',root/'rust-toolchain.toml',
+           root/'Cargo.toml',root/'Cargo.lock',root/'.cargo'],
+          lambda: run(work,sdk),
+          lambda _: [work/name for name in sorted(directories)]+[work/'target-compiler-result.json'],
+          dependency=outputs([sdk/'sysroots',sdk/'host/usr/lib/llvm-19/bin']))

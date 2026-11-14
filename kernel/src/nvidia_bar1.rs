@@ -102,29 +102,33 @@ impl RetainedDisplay {
         Ok((handle,physical,bytes))
     }
     pub(super) fn prepare_cpu_vram(&mut self)->Result<(),Error> {
+        let context=|stage:&str,error:Error| {
+            render_output(alloc::format!("AluminOS: GPU BAR1 failure stage={stage} error={error:?}\n").as_bytes());
+            error
+        };
         if self.cpu_vram.is_some() {return Err(HostError::Denied.into());}
         let root=self.bar1_root.ok_or(HostError::Unsupported)?;
         let device=self.copy.device;
-        let aperture=device.bar_bytes(1)?;
+        let aperture=device.bar_bytes(1).map_err(|e|context("aperture",e.into()))?;
         if aperture>1<<29 || aperture<8<<20 {return Err(HostError::Unsupported.into());}
         let mut pd0=root;let mut seen=[0;3];
         for level in 0..3 {
             seen[level]=pd0;
-            let mut words=[0u32;2];read_vram_words(device,pd0,&mut words)?;
+            let mut words=[0u32;2];read_vram_words(device,pd0,&mut words).map_err(|e|context("root-read",e))?;
             let raw=u64::from(words[0])|(u64::from(words[1])<<32);
             pd0=crate::nvidia_gpu_vm::vram_directory(raw,self.framebuffer_bytes)
                 .map_err(|_|HostError::Invalid)?.ok_or(HostError::Unsupported)?;
             if seen[..=level].contains(&pd0) {return Err(HostError::Invalid.into());}
         }
         let count=aperture.div_ceil(2<<20) as usize;
-        let mut words=alloc::vec![0u32;count*4];read_vram_words(device,pd0,&mut words)?;
+        let mut words=alloc::vec![0u32;count*4];read_vram_words(device,pd0,&mut words).map_err(|e|context("pd0-read",e))?;
         let entries:alloc::vec::Vec<_>=words.chunks_exact(4).map(|w|plan::Pd0 {
             big:u64::from(w[0])|(u64::from(w[1])<<32),small:u64::from(w[2])|(u64::from(w[3])<<32),
         }).collect();
         // Policy budget, bounded by actual BAR size; never consumes its guard.
         let bytes=(aperture/4).min(64<<20)&!((2<<20)-1);
-        let (handle,physical,_)=self.bar1_backing(bytes)?;
-        let (_,tables,table_bytes)=self.bar1_backing(bytes/(2<<20)*4096)?;
+        let (handle,physical,_)=self.bar1_backing(bytes).map_err(|e|context("pool-backing",e))?;
+        let (_,tables,table_bytes)=self.bar1_backing(bytes/(2<<20)*4096).map_err(|e|context("table-backing",e))?;
         let plan=plan::plan(&entries,aperture,bytes,2<<20,tables,physical,self.framebuffer_bytes)
             .map_err(|_|HostError::NoMemory)?;
         let mut image=alloc::vec![0u8;table_bytes as usize];
@@ -132,21 +136,24 @@ impl RetainedDisplay {
             let offset=(leaf.table-tables) as usize;
             image[offset..offset+4096].copy_from_slice(&plan::leaf_table(leaf).map_err(|_|HostError::Invalid)?);
         }
-        upload_scanout_vram(device,(tables,table_bytes),&image)?;
-        let cpu=device.wc_window(1,plan.va,plan.bytes)?;
+        upload_scanout_vram(device,(tables,table_bytes),&image).map_err(|e|context("table-upload",e))?;
+        let cpu=device.wc_window(1,plan.va,plan.bytes).map_err(|e|context("wc-window",e.into()))?;
         // Retain every capability before the first shared PDE becomes valid.
         let space=crate::nvidia_gpu_va::Space::new(physical..physical+bytes,core::iter::empty()).map_err(|_|HostError::Invalid)?;
         self.cpu_vram=Some(CpuVram {root,pd0,plan,cpu,physical,handle,published:0,live:false,space,allocations:alloc::vec::Vec::new()});
         self.control.failed=true;
         let pool=self.cpu_vram.as_mut().unwrap();
         for write in &pool.plan.writes {
-            let mut observed=[0;4];read_vram_words(device,pd0+write.index as u64*16,&mut observed)?;
-            if observed!=[0;4] {return Err(HostError::Denied.into());}
+            let mut observed=[0;4];read_vram_words(device,pd0+write.index as u64*16,&mut observed).map_err(|e|context("pde-read",e))?;
+            if observed!=[0;4] {
+                render_output(alloc::format!("AluminOS: GPU BAR1 failure stage=pde-vacancy index={} expected=[0, 0, 0, 0] observed={observed:x?}\n",write.index).as_bytes());
+                return Err(HostError::Denied.into());
+            }
             // Increment before publication: uncertain writes remain quarantined.
             pool.published+=1;
-            replace_pde(device,pd0+write.index as u64*16,0,write.new_big)?;
+            replace_pde(device,pd0+write.index as u64*16,0,write.new_big).map_err(|e|context("pde-publish",e))?;
         }
-        invalidate_bar1(device,self.copy.host,root)?;
+        invalidate_bar1(device,self.copy.host,root).map_err(|e|context("invalidate",e))?;
         pool.live=true;
         render_output(alloc::format!("AluminOS: GPU BAR1 mapped va={:#x} bytes={} tables={} cpu-wc=1\n",pool.plan.va,pool.plan.bytes,pool.published).as_bytes());
         self.control.failed=false;Ok(())

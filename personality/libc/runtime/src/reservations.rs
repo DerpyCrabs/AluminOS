@@ -1,13 +1,22 @@
 //! Reserved VA is not accessible backing. Pins require committed coverage.
+extern crate alloc;
+use alloc::{boxed::Box, vec::Vec};
 use crate::{activation::{Runtime, MemoryKind}, boundary::{code, valid}, native::*, range_index::RangeIndex};
 use core::{ffi::c_void, mem::ManuallyDrop};
 
 struct Entry<R> { owner: ManuallyDrop<R>, pins: usize, preparing: bool, healthy: bool }
 pub(crate) struct Reservations<R: ReservationLease, const N: usize> {
-    entries: [Option<Entry<R>>; N], index: RangeIndex<N>, pending: usize,
+    entries: Box<[Option<Entry<R>>]>, index: RangeIndex<N>, pending: usize,
 }
 impl<R: ReservationLease, const N: usize> Reservations<R,N> {
-    pub fn new() -> Self { Self { entries: core::array::from_fn(|_| None), index: RangeIndex::new(), pending: 0 } }
+    #[cfg(test)]
+    pub fn new() -> Self { Self::try_new().expect("reservation metadata allocation") }
+    pub fn try_new() -> Result<Self> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(N).map_err(|_| Error::Exhausted)?;
+        entries.resize_with(N, || None);
+        Ok(Self { entries: entries.into_boxed_slice(), index: RangeIndex::try_new()?, pending: 0 })
+    }
     pub fn reserve(&mut self) -> Result<()> {
         if self.index.len() + self.pending >= N { return Err(Error::Exhausted); }
         self.pending += 1; Ok(())

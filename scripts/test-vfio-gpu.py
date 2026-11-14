@@ -23,6 +23,41 @@ def motion_fixture():
     return '\n'.join(rows)
 
 class BrowserCycles(unittest.TestCase):
+    def test_serial_chronology_records_only_first_milestones_and_preserves_text(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory=Path(temporary)
+            chronology=v.SerialChronology(directory)
+            chronology.mark('qmp-cont-requested')
+            prefix='firmware noise\nAluminOS: BOOT-STATE v1 arch=x86_64\n'
+            (directory/'serial.log').write_text(prefix)
+            self.assertEqual(chronology.read(),prefix)
+            chronology.read()
+            tail='AluminOS: OWNED-MEMORY roots=1\nCreating pipelines\ntimedemo-timing-end\nAluminOS: native-application shutdown=verified\n'
+            (directory/'serial.log').write_text(prefix+tail)
+            self.assertEqual(chronology.read(),prefix+tail)
+            chronology.read();chronology.mark('qmp-cont-requested')
+            records=[json.loads(line) for line in (directory/'serial-events.jsonl').read_text().splitlines()]
+            self.assertEqual([row['event'] for row in records],
+                             ['qmp-cont-requested','kernel-entry','kernel-takeover',
+                              'game-pipelines','timedemo-complete','application-shutdown'])
+            self.assertEqual([row['elapsed_ns'] for row in records],
+                             sorted(row['elapsed_ns'] for row in records))
+            self.assertTrue(all(row['unix_ns']>0 and 'serial' not in row for row in records))
+
+    def test_timedemo_quits_without_interactive_work(self):
+        qmp=Mock();read=Mock();hold=Mock()
+        with patch('input_check.exercise') as exercise,patch('input_check.send_command') as command:
+            v.finish_game(qmp,read,Path('/unused'),False,hold)
+            exercise.assert_not_called();hold.assert_not_called();read.assert_not_called()
+            command.assert_called_once_with(qmp,'quit')
+
+    def test_failed_interactive_check_still_requests_shutdown(self):
+        qmp=Mock();hold=Mock()
+        with patch('input_check.exercise',side_effect=RuntimeError('input failed')),patch('input_check.send_command') as command:
+            with self.assertRaisesRegex(RuntimeError,'input failed'):
+                v.finish_game(qmp,Mock(),Path('/unused'),True,hold)
+            hold.assert_not_called();command.assert_called_once_with(qmp,'quit')
+
     def test_successful_game_publishes_without_full_gpu_coverage_claim(self):
         volume=Mock()
         outcomes=[dict(success=True,gpu_rendering_verified=False,gpu_presentation_verified=False)]
@@ -412,6 +447,37 @@ class AssignmentTests(unittest.TestCase):
                 v.normalize_owned_qemu_scheduler(proc,Qmp(True),Path('/tmp/run'))
             apply.assert_not_called()
 
+    def test_benchmark_starts_normal_scheduler_before_qemu_threads(self):
+        from types import SimpleNamespace
+        args=['/pinned/qemu-system-x86_64','-S','-machine','q35']
+        launch=v.qemu_launch_command(args,benchmark=True)
+        self.assertEqual(launch,['/usr/bin/chrt','--other','0',*args])
+        self.assertEqual(args,['/pinned/qemu-system-x86_64','-S','-machine','q35'])
+        self.assertEqual(v.qemu_launch_command(args),args)
+        proc=SimpleNamespace(pid=55,args=launch)
+        class Qmp:
+            def call(self,name):
+                assert name=='query-status'
+                return {'running':False,'status':'prelaunch'}
+        with patch.object(v,'normalize_scheduler') as apply:
+            v.normalize_owned_qemu_scheduler(proc,Qmp(),Path('/tmp/run'))
+            apply.assert_called_once_with(55,v.os.getpid(),args[0],Path('/tmp/run/host-scheduling.json'))
+
+    def test_shared_native_linux_ram_preallocation_preserves_machine_contract(self):
+        base=v.base_arguments(Path('/tmp/run'),Path('/tmp/qmp.sock'))
+        for relative in (False,True):
+            args=v.browser_arguments(base,relative_pointer=relative)
+            self.assertEqual(args.count('-mem-prealloc'),1)
+            self.assertEqual(args[args.index('-m')+1],'8192')
+            for option in ('-machine','-cpu','-smp'):
+                self.assertEqual(args[args.index(option)+1],base[base.index(option)+1])
+            for device in (v.GPU,v.AUDIO):
+                self.assertEqual([a for a in args if 'host='+device in a],
+                                 [a for a in base if 'host='+device in a])
+            self.assertNotIn('-mem-path',args)
+            self.assertFalse(any('memory-backend' in a for a in args))
+        self.assertNotIn('-mem-prealloc',base)
+
     def test_browser_network_requires_initial_response_headers_body_and_success(self):
         prefix='AluminOS: browser-response id=1 '
         good='\n'.join(prefix+v for v in ['headers=200 fields=12','bytes=100','bytes=200','finish=0'])
@@ -522,6 +588,34 @@ class AssignmentTests(unittest.TestCase):
                     '\n'.join([*markers[:3],markers[4],release,markers[5]])]:
             with self.subTest(serial=bad),self.assertRaises(RuntimeError):v.validate_browser_gpu_stop(bad)
 
+    def test_verified_root_adoption_preserves_original_and_publication_identity(self):
+        from types import SimpleNamespace
+        v.sys.path.insert(0,str(Path(v.__file__).resolve().parents[1]/'toolchains/ext4'))
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);original=root/'before.raw';extracted=root/'root-after.raw'
+            for path,payload in ((original,b'before'),(extracted,b'after!')):
+                with path.open('wb') as stream:
+                    stream.write(payload);stream.truncate(134217728)
+            volume=v.SystemVolume.__new__(v.SystemVolume)
+            volume.path=original;volume.identity=volume._identity()
+            volume.root=Path(v.__file__).resolve().parents[1]
+            volume.boot_path=root/'disk';volume.manifest=root/'manifest'
+            volume.profile=volume.game=volume.read_diagnostic=False
+            volume.files={};volume.digest='digest';volume.verified=False
+            volume.arguments=lambda:None
+            with patch.object(v,'run',return_value=SimpleNamespace(stdout=b'',stderr=b'')), \
+                 patch('browser_volume.verify'),patch('system_root_store.retire_command'):
+                volume.verify(root)
+            self.assertTrue(volume.verified)
+            self.assertEqual(volume.path,extracted)
+            with original.open('rb') as stream:self.assertEqual(stream.read(6),b'before')
+            with extracted.open('rb') as stream:self.assertEqual(stream.read(6),b'after!')
+            volume.store=SimpleNamespace(publish=unittest.mock.Mock())
+            volume.commit()
+            self.assertEqual(volume.store.publish.call_args.args[0],extracted)
+            extracted.unlink();extracted.symlink_to(original)
+            with self.assertRaises(RuntimeError):volume.commit()
+
     def test_browser_volume_reuses_one_owned_disk_and_rejects_substitution(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);esp=root/'esp';esp.mkdir()
@@ -564,6 +658,8 @@ class AssignmentTests(unittest.TestCase):
 
     def test_browser_esp_authenticates_the_closed_boot_file_set(self):
         import hashlib
+        import os
+        from build_stage import content_digest
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp); esp=root/'esp'; (esp/'EFI/BOOT').mkdir(parents=True)
             (root/'board/qemu-q35').mkdir(parents=True)
@@ -585,13 +681,28 @@ class AssignmentTests(unittest.TestCase):
             (esp/'limine.conf').write_text(config+'    resolution: 1024x768x32\n')
             (esp/'kernel').write_bytes(b'kernel')
             (esp/'EFI/BOOT/BOOTX64.EFI').write_bytes(b'pinned-test-artifact')
-            original=Path.read_bytes
             host_paths={v.BROWSER_QEMU,v.BROWSER_SLIRP,Path('/usr/bin/qemu-system-x86_64'),Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd'),v.BROWSER_CODE}
-            def read(path):
-                return b'pinned-test-artifact' if path in host_paths else original(path)
-            with patch.object(Path,'read_bytes',read):
-                manifest=v.validate_native_esp(esp,root,True)
+            # Real files exercise stat/open hashing without depending on the
+            # runner's installed QEMU and firmware paths.
+            host_fixtures={}
+            for index,path in enumerate(sorted(host_paths)):
+                fixture=root/f'host-artifact-{index}'
+                fixture.write_bytes(b'pinned-test-artifact')
+                host_fixtures[path]=fixture
+            def digest_file(path,cache):
+                return content_digest(host_fixtures.get(path,path),cache)
+            with patch.object(v,'content_digest',side_effect=digest_file):
+                cache={}
+                manifest=v.validate_native_esp(esp,root,True,digest_cache=cache)
                 self.assertEqual(len(manifest),8)
+                with patch('build_stage.hashlib.file_digest',side_effect=AssertionError('unchanged artifact rehashed')):
+                    self.assertEqual(v.validate_native_esp(esp,root,True,digest_cache=cache),manifest)
+                kernel=esp/'kernel';before=kernel.stat()
+                kernel.write_bytes(b'edited')
+                os.utime(kernel,ns=(before.st_atime_ns,before.st_mtime_ns))
+                changed=v.validate_native_esp(esp,root,True,digest_cache=cache)
+                self.assertEqual(changed['kernel'],hashlib.sha256(b'edited').hexdigest())
+                self.assertNotEqual(changed['kernel'],manifest['kernel'])
                 (esp/'unreviewed').write_text('extra')
                 with self.assertRaisesRegex(RuntimeError,'ESP contents'): v.validate_native_esp(esp,root,True)
                 (esp/'unreviewed').unlink()
@@ -606,8 +717,11 @@ class AssignmentTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'boot configuration'):v.validate_native_esp(esp,root,True)
                 (esp/'browser-resources.tar').write_bytes(b'fixture')
                 (esp/'limine.conf').write_text(config+'    resolution: 1024x768x32\n')
-                (esp/'EFI/BOOT/BOOTX64.EFI').write_bytes(b'changed')
-                with self.assertRaisesRegex(RuntimeError,'artifact changed'): v.validate_native_esp(esp,root,True)
+                pinned=esp/'EFI/BOOT/BOOTX64.EFI';before=pinned.stat()
+                pinned.write_bytes(b'edited-test-artifact')
+                os.utime(pinned,ns=(before.st_atime_ns,before.st_mtime_ns))
+                with self.assertRaisesRegex(RuntimeError,'artifact changed'):
+                    v.validate_native_esp(esp,root,True,digest_cache=cache)
 
     def test_mesa_runtime_requires_gpu_owner_compiler_tls_and_orderly_completion(self):
         gpu='AluminOS: MESA-GPU owner=retained tls=active gr=514 memory=12 nvkmd=pdev-budget-recreate exec=batch-split-wrap-readback engines=gr-compute-copy va=nvkmd-alias-rebind-reuse vram=nvkmd-roundtrip-fetch-release sync=binary-timeout-wake-reset shutdown=verified vulkan=scanout'

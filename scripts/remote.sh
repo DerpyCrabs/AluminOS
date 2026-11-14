@@ -99,6 +99,9 @@ run_one() (
     esac
     if [[ -n "$runner_override" ]]; then runner=$runner_override; fi
     if [[ "$runner" == spark-1 ]]; then jobs=2; fi
+    # Mind is the dedicated full-system builder; use its admitted CPU set rather
+    # than the small shared ARM-runner worker limit.
+    if [[ "$runner" == mind ]]; then jobs=auto; fi
     mkdir -p "$root/target/remote-evidence/$runner" || return $?
     evidence=$(mktemp -d "$root/target/remote-evidence/$runner/run.XXXXXXXX") || return $?
     local span_clock="$root/scripts/runner-spans.py" span_start span_result
@@ -121,7 +124,7 @@ run_one() (
     remote=$(span_run ssh_discovery ssh "${ssh_options[@]}" "$runner" 'mkdir -p "$HOME/Projects/AluminOS-build"; realpath "$HOME/Projects/AluminOS-build"') || return $?
     [[ "$remote" == /home/crab/Projects/AluminOS-build ]] || { echo 'Unexpected remote directory' >&2; return 1; }
     echo "Runner: $runner; checkout: $remote"
-    span_run source_rsync rsync -a --delete --stats --exclude=/.git --exclude=target/ --exclude=/artifacts/ --exclude=/.cache/ --exclude=/.venv --exclude=node_modules/ --exclude=/__pycache__ --exclude='*.pyc' --exclude=/tests/virtio-gpu/evidence "$root/" "$runner:$remote/" || return $?
+    span_run source_rsync rsync -a --delete --stats --exclude=/.git --exclude=target/ --exclude=/artifacts/ --exclude=/.cache/ --exclude=/.venv --exclude=node_modules/ --exclude=__pycache__/ --exclude='*.pyc' --exclude=/tests/virtio-gpu/evidence "$root/" "$runner:$remote/" || return $?
     if [[ -n "${ALUMINOS_NETWORK_CODE:-}" ]]; then
         span_run firmware_rsync rsync -a --protect-args -- "$ALUMINOS_NETWORK_CODE" "$runner:$remote/network-firmware.fd" || return $?
     fi
@@ -142,7 +145,12 @@ run_one() (
 set -euo pipefail
 cd "$1"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-export CARGO_BUILD_JOBS=${7:-4}
+if [[ "${7:-4}" == auto ]]; then
+    [[ "$(hostname)" == lunarempire ]] || { echo 'automatic build parallelism requires mind' >&2; exit 2; }
+    export CARGO_BUILD_JOBS=$(nproc)
+else
+    export CARGO_BUILD_JOBS=${7:-4}
+fi
 unset ALUMINOS_X86_SMP_NEGATIVE
 for setting in "${@:8}"; do export "$setting"; done
 export ALUMINOS_VFIO_ESP="$PWD/target/system/mind/fat"
@@ -236,7 +244,7 @@ REMOTE
     while IFS= read -r invocation; do
         [[ "$invocation" =~ ^run-[0-9]+-[0-9]+$ ]] || continue
         mkdir -p "$evidence/logs/$invocation"
-        rsync -a --exclude='*.raw' --exclude=VARS.fd --exclude=CODE.fd --exclude=build/ --exclude=source --exclude=browser-inputs/ --exclude=cxx-inputs/ --exclude=desktop-media-inputs/ --exclude=browser-kernel.elf --exclude=cxx-kernel.elf --exclude=network-firmware.fd --exclude=audio-platform.o --exclude='qemu-system-*' --exclude=qemu-roms/ "$runner:$remote/target/xtask/logs/$invocation/" "$evidence/logs/$invocation/" || { status=1; collection_status=1; }
+        rsync -am --filter="merge $root/scripts/evidence.filter" "$runner:$remote/target/xtask/logs/$invocation/" "$evidence/logs/$invocation/" || { status=1; collection_status=1; }
     done < <(sed -n "s|^Invocation: $remote/target/xtask/logs/||p" "$evidence/session.log")
     span_record artifact_collection "$span_start" "$collection_status"
     span_run report_generation python3 "$root/xtask/report.py" "$evidence" --runner "$runner" --remote "$remote" --exit-code "$status" || status=1

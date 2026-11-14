@@ -197,6 +197,8 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
     /// and allocator bridge are authentic, image-lifetime, nonpanic/nonthrowing.
     /// Backend belongs to this image and its explicitly admitted CPUs. The Runtime must become immortal before
     /// any export runs. Failed construction consumes/drops transferred streams.
+    // Metadata uses the enclosing Rust allocator before libc ABI publication;
+    // this must be independent of this runtime's own foreign allocation ledger.
     pub unsafe fn new(
         backend: &'static B,
         config: Config,
@@ -233,8 +235,8 @@ impl<B: NativeServices, const F: usize, const M: usize, const T: usize> Runtime<
             admission: crate::admission::Admission::new(),
             memory_admission: crate::admission::Admission::new(),
             memory: spin::Mutex::new(MemoryState {
-                memory: Ledger::default(), mappings: crate::vm::Mappings::new(),
-                reservations: crate::reservations::Reservations::new(),
+                memory: Ledger::try_new()?, mappings: crate::vm::Mappings::try_new()?,
+                reservations: crate::reservations::Reservations::try_new()?,
             }),
             threads: crate::threads::Registry::new(),
             state: spin::Mutex::new(State {

@@ -777,3 +777,30 @@ fn nvidia_tiled_flip_preserves_notifier_and_present_mode_contract() {
     assert!(display::present_blocklinear_mode(surface,2,3,1025,1,display::PresentMode::Fifo).is_err());
     assert!(display::present_blocklinear_mode(surface,2,0,1024,1,display::PresentMode::Fifo).is_err());
 }
+
+#[test]
+fn window_timestamp_accepts_early_boot_and_waits_for_both_limb_writes() {
+    let decode=|words:[u32;4]|display::window_timestamp(|offset|Ok::<u32,()>(words[offset/4])).unwrap();
+    assert_eq!(decode(display::WINDOW_NOTIFIER_PENDING),None);
+    // Status is already BEGUN; neither publication ordering may expose a limb
+    // left over from rearm. High zero is a valid fully published early timer.
+    assert_eq!(decode([1<<30,0,17,u32::MAX]),None);
+    assert_eq!(decode([1<<30,0,1,0]),None);
+    assert_eq!(decode([1<<30,0,17,0]),Some(17));
+    assert_eq!(decode([1<<30,0,0,0]),Some(0));
+    assert_eq!(decode([1<<30,0,0,1]),Some(1<<32));
+    assert_eq!(decode([1<<30,0,17,0x20000000]),None);
+}
+
+#[test]
+fn window_timestamp_rejects_torn_snapshots_and_propagates_read_failure() {
+    for changed in [8,12] {
+        let mut reads=[0usize;4];
+        let stamp=display::window_timestamp(|offset| {
+            reads[offset/4]+=1;
+            Ok::<u32,()>(if offset==changed && reads[offset/4]>1 {9}else if offset==8 {5}else{0})
+        }).unwrap();
+        assert_eq!(stamp,None);
+    }
+    assert_eq!(display::window_timestamp(|_|Err::<u32,_>("DMA read failed")),Err("DMA read failed"));
+}

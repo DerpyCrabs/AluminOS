@@ -1,0 +1,159 @@
+--- a/Quake/gl_rmisc.c
++++ b/Quake/gl_rmisc.c
+@@ -27,6 +27,99 @@
+ #include "r_ssao.h"
+ #include "gl_heap.h"
+ #include <float.h>
++
++#include <sys/stat.h>
++#include <unistd.h>
++#define PIPELINE_CACHE_LIMIT (64u * 1024u * 1024u)
++static VkPipelineCache pipeline_cache;
++static SDL_Mutex *pipeline_cache_mutex;
++static char pipeline_cache_path[4096];
++static qboolean PipelineCacheValid (const void *data, size_t size)
++{
++ uint32_t h[4];
++ if (size < 32) return false;
++ memcpy(h, data, sizeof(h));
++ return h[0] >= 32 && h[0] <= size && h[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
++ h[2] == vulkan_globals.device_properties.vendorID && h[3] == vulkan_globals.device_properties.deviceID &&
++ !memcmp((const char *)data + 16, vulkan_globals.device_properties.pipelineCacheUUID, VK_UUID_SIZE);
++}
++static void PipelineCacheInit (void)
++{
++ if (pipeline_cache_mutex) return;
++ pipeline_cache_path[0] = 0;
++ pipeline_cache_mutex = SDL_CreateMutex();
++ if (!pipeline_cache_mutex) return;
++ const char *base = getenv("XDG_CACHE_HOME");
++ char dir[4096];
++ if (base && base[0] == '/') {
++  if (snprintf(dir, sizeof(dir), "%s", base) >= sizeof(dir)) return;
++ } else {
++  base = getenv("HOME");
++  if (!base || base[0] != '/' || snprintf(dir, sizeof(dir), "%s/.cache", base) >= sizeof(dir)) return;
++ }
++ mkdir(dir, 0700);
++ if (snprintf(pipeline_cache_path, sizeof(pipeline_cache_path), "%s/vkquake", dir) >= sizeof(pipeline_cache_path)) {
++  pipeline_cache_path[0] = 0; return;
++ }
++ mkdir(pipeline_cache_path, 0700);
++ if (snprintf(pipeline_cache_path, sizeof(pipeline_cache_path), "%s/vkquake/pipeline.cache", dir) >= sizeof(pipeline_cache_path)) {
++  pipeline_cache_path[0] = 0; return;
++ }
++}
++static void PipelineCacheCreate (void)
++{
++ VkPipelineCacheCreateInfo ci = {0};
++ ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
++ void *data = NULL;
++ FILE *f = pipeline_cache_path[0] ? fopen(pipeline_cache_path, "rb") : NULL;
++ if (f) {
++  if (!fseek(f, 0, SEEK_END)) {
++   long n = ftell(f);
++   if (n >= 32 && n <= PIPELINE_CACHE_LIMIT && !fseek(f, 0, SEEK_SET)) {
++    data = malloc(n);
++    if (data && fread(data, 1, n, f) == (size_t)n && PipelineCacheValid(data, n)) {
++     ci.initialDataSize = n; ci.pInitialData = data;
++    }
++   }
++  }
++  fclose(f);
++ }
++ if (vkCreatePipelineCache(vulkan_globals.device, &ci, NULL, &pipeline_cache) != VK_SUCCESS) {
++  ci.initialDataSize = 0; ci.pInitialData = NULL;
++  vkCreatePipelineCache(vulkan_globals.device, &ci, NULL, &pipeline_cache);
++ }
++ free(data);
++}
++/* Called only after lifecycle.patch joins workers and idles the device. */
++void R_ShutdownPipelineCache (void)
++{
++ if (pipeline_cache) {
++  size_t n = 0;
++  if (pipeline_cache_path[0] && vkGetPipelineCacheData(vulkan_globals.device, pipeline_cache, &n, NULL) == VK_SUCCESS && n >= 32 && n <= PIPELINE_CACHE_LIMIT) {
++   void *data = malloc(n);
++   if (data && vkGetPipelineCacheData(vulkan_globals.device, pipeline_cache, &n, data) == VK_SUCCESS && PipelineCacheValid(data, n)) {
++    char tmp[4200];
++    snprintf(tmp, sizeof(tmp), "%s.XXXXXX", pipeline_cache_path);
++    int fd = mkstemp(tmp);
++    if (fd >= 0) {
++     FILE *f = fdopen(fd, "wb");
++     if (f) {
++      qboolean ok = fwrite(data, 1, n, f) == n;
++      if (fclose(f)) ok = false;
++      if (ok) rename(tmp, pipeline_cache_path);
++     } else close(fd);
++     unlink(tmp);
++    }
++   }
++   free(data);
++  }
++  vkDestroyPipelineCache(vulkan_globals.device, pipeline_cache, NULL);
++  pipeline_cache = VK_NULL_HANDLE;
++ }
++ if (pipeline_cache_mutex) SDL_DestroyMutex(pipeline_cache_mutex);
++ pipeline_cache_mutex = NULL;
++}
++
+ 
+ cvar_t r_lodbias = {"r_lodbias", "1", CVAR_ARCHIVE};
+ cvar_t gl_lodbias = {"gl_lodbias", "0", CVAR_ARCHIVE};
+@@ -3044,7 +3136,9 @@
+ 		depth_stencil.back = depth_stencil.front;
+ 	}
+ 	infos->graphics_pipeline.pDepthStencilState = &depth_stencil;
+-	const VkResult err = vkCreateGraphicsPipelines (vulkan_globals.device, VK_NULL_HANDLE, 1, &infos->graphics_pipeline, NULL, &pipeline->handle);
++	if (pipeline_cache_mutex) SDL_LockMutex(pipeline_cache_mutex);
++	const VkResult err = vkCreateGraphicsPipelines (vulkan_globals.device, pipeline_cache, 1, &infos->graphics_pipeline, NULL, &pipeline->handle);
++	if (pipeline_cache_mutex) SDL_UnlockMutex(pipeline_cache_mutex);
+ 	if (err != VK_SUCCESS)
+ 		Sys_Error ("vkCreateGraphicsPipelines failed (%s) with code %i", name, (int)err);
+ 	pipeline->layout = layout;
+@@ -3063,7 +3157,9 @@
+ 		VkGraphicsPipelineCreateInfo create_info = infos->graphics_pipeline;
+ 		create_info.renderPass = binding->render_pass[MAIN_RENDER_PASS_STENCIL_CLEAR];
+ 		create_info.subpass = binding->subpass;
+-		const VkResult instance_err = vkCreateGraphicsPipelines (vulkan_globals.device, VK_NULL_HANDLE, 1, &create_info, NULL, &instance->handle);
++	if (pipeline_cache_mutex) SDL_LockMutex(pipeline_cache_mutex);
++		const VkResult instance_err = vkCreateGraphicsPipelines (vulkan_globals.device, pipeline_cache, 1, &create_info, NULL, &instance->handle);
++	if (pipeline_cache_mutex) SDL_UnlockMutex(pipeline_cache_mutex);
+ 		if (instance_err != VK_SUCCESS)
+ 			Sys_Error ("vkCreateGraphicsPipelines failed (%s instance) with code %i", name, (int)instance_err);
+ 		instance->binding = *binding;
+@@ -3100,7 +3196,9 @@
+ 	create_info.stage.pSpecializationInfo = specialization_info;
+ 	create_info.layout = pipeline->layout.handle;
+ 
+-	const VkResult err = vkCreateComputePipelines (vulkan_globals.device, VK_NULL_HANDLE, 1, &create_info, NULL, &pipeline->handle);
++	if (pipeline_cache_mutex) SDL_LockMutex(pipeline_cache_mutex);
++	const VkResult err = vkCreateComputePipelines (vulkan_globals.device, pipeline_cache, 1, &create_info, NULL, &pipeline->handle);
++	if (pipeline_cache_mutex) SDL_UnlockMutex(pipeline_cache_mutex);
+ 	if (err != VK_SUCCESS)
+ 	{
+ 		pipeline->handle = VK_NULL_HANDLE;
+@@ -4384,6 +4482,8 @@
+ */
+ void R_CreatePipelines ()
+ {
++ PipelineCacheInit();
++ if (!pipeline_cache && pipeline_cache_mutex) PipelineCacheCreate();
+ 	Sys_Printf ("Creating pipelines\n");
+ 
+ 	R_CreateShaderModules ();
+--- a/Quake/glquake.h
++++ b/Quake/glquake.h
+@@ -935,3 +935,4 @@
+ void R_ShutdownRendererResources (void);
++void R_ShutdownPipelineCache (void);
+ void GLMesh_Shutdown (void);
+ void R_ShutdownBrushResources (void);
+--- a/Quake/gl_vidsdl.c
++++ b/Quake/gl_vidsdl.c
+@@ -3939,4 +3939,5 @@
+ 		TexMgr_Shutdown ();
+ 		R_ShutdownRendererResources ();
++		R_ShutdownPipelineCache ();
+ 		vkDestroyDevice (vulkan_globals.device, NULL);
+ 		vulkan_globals.device = VK_NULL_HANDLE;

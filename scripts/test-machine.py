@@ -3,9 +3,31 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import subprocess
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('machine',Path(__file__).with_name('machine.py'))
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+
+class RemoteJobs(unittest.TestCase):
+    def resolve(self,host,jobs):
+        remote=Path(__file__).with_name('remote.sh').read_text()
+        block=remote.split('if [[ "${7:-4}" == auto ]]; then',1)[1].split('unset ALUMINOS_X86_SMP_NEGATIVE',1)[0]
+        script=('hostname() { printf "%s" "$1"; }; nproc() { printf 13; };\n'
+                'if [[ "${7:-4}" == auto ]]; then'+block+
+                '\nprintf "%s" "$CARGO_BUILD_JOBS"')
+        # Substitute only the hostname stub; execute the production admission
+        # and worker selection block unchanged with its actual argument slots.
+        script=script.replace('printf "%s" "$1"','printf "%s" '+host,1)
+        return subprocess.run(['bash','-c',script,'jobs',*['unused']*6,jobs],capture_output=True,text=True)
+
+    def test_mind_uses_available_cpus_and_other_runner_keeps_fixed_limit(self):
+        mind=self.resolve('lunarempire','auto')
+        self.assertEqual((mind.returncode,mind.stdout),(0,'13'))
+        shared=self.resolve('spark','4')
+        self.assertEqual((shared.returncode,shared.stdout),(0,'4'))
+        rejected=self.resolve('spark','auto')
+        self.assertEqual(rejected.returncode,2)
+        self.assertIn('requires mind',rejected.stderr)
 
 class Publication(unittest.TestCase):
     def test_complete_generation_replaces_current_and_retains_previous(self):

@@ -761,3 +761,19 @@ fn nvidia_bar1_root_rejects_ambiguous_or_out_of_bounds_config() {
         q(&mut data,0,header);assert!(init::bar1_root(&data,0x10000).is_err());
     }
 }
+
+#[test]
+fn only_owned_kernel_copy_channel_allows_physical_initialization() {
+    let ordinary=init::rm_channel(19,1,2,3,4,0x10000,0x30000,0x40000,8192).unwrap();
+    let physical=init::rm_owned_copy_channel(19,1,2,3,4,0x10000,0x30000,0x40000,8192).unwrap();
+    for offset in 0..ordinary.len() {
+        if offset==108 {assert_eq!(ordinary[offset]^physical[offset],128);}
+        else {assert_eq!(ordinary[offset],physical[offset],"wire offset {offset}");}
+    }
+    for engine in [init::ChannelEngine::Graphics,init::ChannelEngine::VideoDecode(0),init::ChannelEngine::Copy2] {
+        let packet=init::rm_engine_channel(19,1,2,3,4,engine,0x10000,0x30000,0x40000,8192).unwrap();
+        assert_ne!(u32::from_le_bytes(packet[108..112].try_into().unwrap())&128,0);
+    }
+    assert_eq!(u32::from_le_bytes(physical[340..344].try_into().unwrap()),0x16);
+    assert!(init::rm_owned_copy_channel(19,1,2,3,4,0x10001,0x30000,0x40000,8192).is_err());
+}

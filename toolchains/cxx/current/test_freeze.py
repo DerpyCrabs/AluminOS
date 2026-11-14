@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import os
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('freeze', Path(__file__).with_name('freeze.py'))
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
@@ -56,6 +58,31 @@ class ClosureTests(unittest.TestCase):
 
     def test_authenticated_inputs(self):
         self.assertEqual(m.validate(self.manifest, self.write())['inputs'], self.records)
+
+    def test_freeze_reuses_hashes_and_rejects_restored_mtime_source_edits(self):
+        output=self.root/'frozen';digest=self.write()
+        m.freeze(self.manifest,digest,output)
+        with patch('build_stage.hashlib.file_digest',side_effect=AssertionError('unchanged closure rehashed')):
+            m.freeze(self.manifest,digest,output)
+        source=Path(self.records[0]['source']);before=source.stat()
+        source.write_bytes(b'x'*before.st_size)
+        os.utime(source,ns=(before.st_atime_ns,before.st_mtime_ns))
+        with self.assertRaisesRegex(ValueError,'input digest mismatch'):
+            m.freeze(self.manifest,digest,output)
+        self.assertFalse(output.with_name(output.name+'.freeze-stage.json').exists())
+
+    def test_freeze_repairs_changed_destination_and_rejects_symlink_substitution(self):
+        output=self.root/'frozen';digest=self.write()
+        m.freeze(self.manifest,digest,output)
+        target=output/self.records[0]['name'];before=target.stat()
+        target.chmod(0o644);target.write_bytes(b'x'*before.st_size)
+        os.utime(target,ns=(before.st_atime_ns,before.st_mtime_ns))
+        m.freeze(self.manifest,digest,output)
+        self.assertEqual(target.read_bytes(),Path(self.records[0]['source']).read_bytes())
+        output.chmod(0o755)
+        moved=output/'moved';target.rename(moved);target.symlink_to(moved)
+        with self.assertRaisesRegex(ValueError,'nonregular cached input'):
+            m.freeze(self.manifest,digest,output)
 
     def test_profile_entry_requires_storage_archive_without_ram_resources(self):
         self.write()

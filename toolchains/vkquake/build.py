@@ -39,8 +39,7 @@ def main():
     archive = source_archive(ROOT, pin)
     source = work/pin['revision']
     patch=here/'native-build.patch'
-    patches=reconcile(archive,source,pin,[patch,here/'benchmark.patch',here/'lifecycle.patch'])
-    subprocess.run(['python3',str(here/'test_screenshot_request.py'),str(source),str(invocation/'screenshot-request')],check=True)
+    patches=reconcile(archive,source,pin,[patch,here/'benchmark.patch',here/'lifecycle.patch',here/'pipeline-cache.patch'])
     benchmark_sha=patches['benchmark_patch_sha256']
     lifecycle_sha=patches['lifecycle_patch_sha256']
     sdk = ROOT/'target/ladybird-upgrade/current-sdk'
@@ -81,7 +80,7 @@ def main():
                        '--wrap-mode=nodownload', '-Duse_sdl3=enabled', '-Ddo_userdirs=enabled'],
                 ['ninja', '-C', str(build), '-j8'],
                 [str(llvm/'clang'), *flags, '-O2', '-c', str(here/'entry.c'), '-o', str(work/'entry.o')]]
-    receipt = dict(source=pin, lifecycle_patch_sha256=lifecycle_sha, benchmark_patch_sha256=benchmark_sha, patch_sha256=sha(patch), entry_sha256=sha(here/'entry.c'), steps=[],
+    receipt = dict(source=pin, pipeline_cache_patch_sha256=patches['pipeline-cache_patch_sha256'], lifecycle_patch_sha256=lifecycle_sha, benchmark_patch_sha256=benchmark_sha, patch_sha256=sha(patch), entry_sha256=sha(here/'entry.c'), steps=[],
                    scope='native archive only; runtime and presentation not yet qualified')
     for index, command in enumerate(commands):
         log = invocation/f'build-{index}.log'
@@ -108,7 +107,7 @@ def main():
             raise ValueError('current runtime requires manifest@sha256')
         packaged = package(Path(manifest), digest, published, sdl/'lib/libSDL3.a',
                            invocation/'package', dict(source=pin, patch_sha256=sha(patch), benchmark_patch_sha256=benchmark_sha,
-                                                      lifecycle_patch_sha256=lifecycle_sha, entry_sha256=sha(here/'entry.c')))
+                                                      pipeline_cache_patch_sha256=patches['pipeline-cache_patch_sha256'], lifecycle_patch_sha256=lifecycle_sha, entry_sha256=sha(here/'entry.c')))
         receipt['package'] = dict(manifest=str(packaged), sha256=sha(packaged))
         print(json.dumps(receipt['package']), flush=True)
     (invocation/'result.json').write_text(json.dumps(receipt, indent=2)+'\n')

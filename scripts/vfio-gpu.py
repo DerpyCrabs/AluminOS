@@ -14,6 +14,7 @@ import secrets
 import tempfile
 import re
 import sys
+from build_stage import content_digest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'xtask'))
@@ -27,6 +28,61 @@ BROWSER_CODE = Path('/home/crab/Projects/AluminOS-mind/target/qemu-bundle/firmwa
 BROWSER_QEMU = BROWSER_CODE.parents[1]/'bin/qemu-system-x86_64'
 BROWSER_SLIRP = BROWSER_CODE.parents[1]/'lib/libslirp.so.0'
 BROWSER_ROMS = BROWSER_CODE.parents[1]/'roms'
+
+
+class SerialChronology:
+    """Bounded first host observations; timestamps include polling latency."""
+    MARKERS = (
+        ('firmware-boot', 'BdsDxe: starting Boot'),
+        ('kernel-entry', 'AluminOS: BOOT-STATE v1'),
+        ('kernel-takeover', 'AluminOS: OWNED-MEMORY '),
+        ('kernel-runtime', 'AluminOS: RUNTIME '),
+        ('boot-host-installed', 'AluminOS: boot-startup stage=host-installed '),
+        ('boot-interpreter-ready', 'AluminOS: boot-startup stage=interpreter-ready '),
+        ('boot-roots-ready', 'AluminOS: boot-startup stage=roots-ready '),
+        ('boot-pci-inventory-ready', 'AluminOS: boot-startup stage=pci-inventory-ready '),
+        ('boot-nvidia-ready', 'AluminOS: boot-startup stage=nvidia-ready '),
+        ('boot-input-ready', 'AluminOS: boot-startup stage=input-ready '),
+        ('boot-network-ready', 'AluminOS: boot-startup stage=network-ready '),
+        ('boot-block-ready', 'AluminOS: boot-startup stage=block-ready '),
+        ('native-relocations', 'AluminOS: native-startup stage=relocations'),
+        ('smp-online', 'AluminOS: SMP ONLINE '),
+        ('native-tls', 'AluminOS: native-startup stage=publish-tls'),
+        ('native-constructors', 'AluminOS: native-startup stage=constructors'),
+        ('application-devices', 'AluminOS: native-application devices=ready'),
+        ('native-entry', 'AluminOS: native-startup stage=entry'),
+        ('game-entry', 'AluminOS: vkQuake native entry '),
+        ('game-pipelines', 'Creating pipelines'),
+        ('game-initialized', '========= Quake Initialized ========='),
+        ('game-config', 'execing quake.rc'),
+        ('timedemo-complete', 'timedemo-timing-end'),
+        ('application-shutdown', 'AluminOS: native-application shutdown=verified'),
+        ('filesystem-retirement', 'AluminOS: EXT4 workload '),
+        ('guest-complete', 'AluminOS: TEST PASS'),
+    )
+
+    def __init__(self, directory):
+        self.directory = directory
+        self.started = time.monotonic_ns()
+        self.seen = set()
+
+    def mark(self, event):
+        if event in self.seen: return
+        self.seen.add(event)
+        now = time.monotonic_ns()
+        record = dict(event=event, monotonic_ns=now, elapsed_ns=now-self.started,
+                      unix_ns=time.time_ns(), observation='first-host-observation')
+        with (self.directory/'serial-events.jsonl').open('a') as stream:
+            stream.write(json.dumps(record)+'\n')
+
+    def observe(self, serial):
+        # Retain original serial text and emit each known milestone at most once.
+        for event, marker in self.MARKERS:
+            if event not in self.seen and marker in serial: self.mark(event)
+        return serial
+
+    def read(self):
+        return self.observe((self.directory/'serial.log').read_text(errors='replace'))
 
 
 def capture_failure_stacks(qmp, failure, cpu=0):
@@ -257,9 +313,12 @@ def stage_browser_url(esp, url):
     (esp/'browser-url').write_bytes(payload)
     config.write_text(text+BROWSER_URL_MODULE)
 
-def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False):
+def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False, digest_cache=None):
     """Only the isolated A2000 may receive the dedicated VFIO DMA contract."""
     network = browser or mesa
+    # Repeated admission after invocation-owned TLS/runtime edits must still
+    # check every pin, but need not reread the unchanged kernel and QEMU binary.
+    digest_cache = {} if digest_cache is None else digest_cache
     contract = (root/'board/qemu-q35'/('browser-nvidia-launch-contract.txt' if network else 'nvidia-launch-contract.txt')).read_bytes()
     if (esp/'launch-contract').read_bytes() != contract:
         raise RuntimeError('Native probe requires the exact NVIDIA launch contract')
@@ -302,14 +361,14 @@ def validate_native_esp(esp, root, browser=False, mesa=False, application=None, 
              'limine-efi-sha256': esp/'EFI/BOOT/BOOTX64.EFI'}
     if network: paths['libslirp-sha256'] = BROWSER_SLIRP
     for key, path in paths.items():
-        if hashlib.sha256(path.read_bytes()).hexdigest() != pins[key]:
+        if content_digest(path, digest_cache) != pins[key]:
             raise RuntimeError(f'Native probe artifact changed: {key}')
     files = sorted(p.relative_to(esp).as_posix() for p in esp.rglob('*') if p.is_file())
     if files != sorted(files_expected):
         raise RuntimeError('Unexpected native probe ESP contents')
     if any(p.is_symlink() for p in esp.rglob('*')):
         raise RuntimeError('Native probe ESP contains symlinks')
-    return {name: hashlib.sha256((esp/name).read_bytes()).hexdigest() for name in files}
+    return {name: content_digest(esp/name, digest_cache) for name in files}
 
 
 def browser_arguments(args, *, relative_pointer=False):
@@ -317,6 +376,9 @@ def browser_arguments(args, *, relative_pointer=False):
     args = args.copy()
     args[0] = str(BROWSER_QEMU)
     args[args.index('-m')+1] = '8192'
+    # Populate the same anonymous RAM with the existing SMP worker count before
+    # VFIO's synchronous DMA mapping faults it in on one initialization thread.
+    args += ['-mem-prealloc']
     code = args.index('if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd')
     args[code] = f'if=pflash,format=raw,readonly=on,file={BROWSER_CODE}'
     args += ['-netdev', 'user,id=net0', '-device',
@@ -452,9 +514,10 @@ class SystemVolume:
         verify(extracted,self.files)
         if self.profile:verify_profile(extracted,self.nonce)
         if self.game:
-            sys.path.insert(0,str(self.root/'toolchains/vkquake'))
-            from screenshot import extract
-            extract(extracted,'/native/quake-benchmark/id1',directory)
+            if (directory/'game-screenshot.json').is_file():
+                sys.path.insert(0,str(self.root/'toolchains/vkquake'))
+                from screenshot import extract
+                extract(extracted,'/native/quake-benchmark/id1',directory)
             (directory/'game-volume-verified.json').write_text(json.dumps(dict(
                 paks={name.rsplit('/',1)[-1]:hashlib.sha256(data).hexdigest()
                       for name,data in self.files.items() if name.endswith('.pak')},
@@ -470,10 +533,16 @@ class SystemVolume:
             retire(extracted,debug,run)
         retire_command(extracted)
         verify(extracted,self.files)
-        import shutil
-        with extracted.open('rb') as source,self.path.open('r+b') as target:
-            shutil.copyfileobj(source,target);target.flush();os.fsync(target.fileno())
+        # The extracted, independently verified transaction is already ours.
+        # Adopt it instead of copying 128 MiB back over the original candidate;
+        # the original remains useful pre-run evidence.
         self.check_identity()
+        with extracted.open('r+b') as source:
+            os.fchown(source.fileno(),self.identity[3],self.identity[4])
+            os.fchmod(source.fileno(),self.identity[5]&0o7777)
+            os.fsync(source.fileno())
+        self.path=extracted
+        self.identity=self._identity()
         with self.path.open('rb') as source:digest=hashlib.file_digest(source,'sha256').hexdigest()
         (directory/'ext4-volume.json').write_text(json.dumps(dict(
             path=str(self.path),identity=self.identity,verified=True,sha256=digest),indent=2))
@@ -1347,11 +1416,19 @@ def validate_retained_result(code, serial):
 
 
 
+def qemu_launch_command(args, *, benchmark=False):
+    # chrt execs the same owned PID before QEMU creates any helper threads.
+    # Keep the runner's own inherited scheduling policy unchanged.
+    return ['/usr/bin/chrt','--other','0',*args] if benchmark else list(args)
+
+
 def normalize_owned_qemu_scheduler(proc,qmp,directory):
     status=qmp.call('query-status')
     if status.get('running') is not False or status.get('status') not in ('prelaunch','paused'):
         raise RuntimeError('scheduler admission requires stopped owned QEMU')
-    normalize_scheduler(proc.pid,os.getpid(),proc.args[0],directory/'host-scheduling.json')
+    command=proc.args
+    executable=command[3] if command[:3]==['/usr/bin/chrt','--other','0'] else command[0]
+    normalize_scheduler(proc.pid,os.getpid(),executable,directory/'host-scheduling.json')
 
 
 def admit_owned_qemu(proc,qmp,pinning,directory,*,benchmark=False):
@@ -1542,9 +1619,23 @@ def qemu_block_trace_arguments(directory, root_volume):
     return ['-msg', 'timestamp=on', '-trace', f'events={events},file={directory}/qemu-block.trace']
 
 
+def finish_game(qmp, read_serial, directory, observe, hold):
+    """Timedemo finishes directly; interactive qualification is explicitly observed."""
+    from input_check import exercise, send_command
+    try:
+        if observe:
+            exercise(qmp, read_serial, directory)
+            hold()
+    finally:
+        # Attempt orderly application teardown even if interactive checks fail.
+        send_command(qmp,'quit')
+
+
 def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None):
     import shutil
     directory.mkdir()
+    chronology = SerialChronology(directory)
+    chronology.mark('cycle-start')
     shutil.copyfile('/usr/share/edk2/x64/OVMF_VARS.4m.fd', directory/'VARS.fd')
     # A short socket path avoids AF_UNIX's 108-byte limit.
     qmp_path = Path(f'/run/aluminos-vfio-{os.getpid()}.sock')
@@ -1553,14 +1644,17 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     mesa = native_probe == 'mesa'
     game = native_probe == 'game'
     network = browser or mesa or game
+    admission_digests = {}
     if native_probe:
         (directory/'dma-host.json').write_text(json.dumps(dma_environment(), indent=2))
         # Native probes require the real isa-debug-exit process status.
         # -no-shutdown keeps recent QEMU alive after that shutdown request.
         if browser: args += ['-no-shutdown']
         frozen = directory/'esp'
-        shutil.copytree(esp, frozen)
-        manifest = validate_native_esp(frozen, Path(__file__).resolve().parents[1], browser or game, mesa)
+        # Independent CoW snapshot: no writable alias to the published image,
+        # and no repeated userspace copy of the 300+ MiB kernel on Btrfs.
+        run('cp','-a','--reflink=auto',str(esp)+'/.' ,str(frozen))
+        manifest = validate_native_esp(frozen, Path(__file__).resolve().parents[1], browser or game, mesa, digest_cache=admission_digests)
         (directory/'image-manifest.json').write_text(json.dumps(manifest, indent=2))
         esp = frozen
         args = uart_arguments(args, directory)
@@ -1592,7 +1686,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             shutil.copyfile(fixture_path/name, esp/name)
         (esp/'boot-time').write_bytes(int(time.time()).to_bytes(8, 'little'))
         # Record the actual immutable boot inputs, including this invocation's TLS roots.
-        manifest = validate_native_esp(esp, Path(__file__).resolve().parents[1], browser or game, mesa)
+        manifest = validate_native_esp(esp, Path(__file__).resolve().parents[1], browser or game, mesa, digest_cache=admission_digests)
         (directory/'image-manifest.json').write_text(json.dumps(manifest, indent=2))
     if esp is not None and not (browser or game):
         args += ['-drive', f'if=none,id=esp,format=raw,readonly=on,file=fat:ro:{esp}',
@@ -1606,13 +1700,14 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         if read_diagnostic:
             from ext4_read_diagnostic import stage_request
             stage_request(esp)
-        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic)
+        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic,digest_cache=admission_digests)
         (directory/'image-manifest.json').write_text(json.dumps(manifest,indent=2))
         (directory/'application.json').write_text(json.dumps({'application':application,'kernel_sha256':manifest['kernel']},indent=2))
         if root_volume is None: raise RuntimeError('browser requires its owned persistent root volume')
         root_volume.prepare_boot(esp,directory)
         args += root_volume.arguments()
     args += qemu_block_trace_arguments(directory, root_volume)
+    args = qemu_launch_command(args,benchmark=game)
     (directory/'command.json').write_text(json.dumps(args, indent=2))
     qmp = None
     with (directory/'qemu.stderr.log').open('w') as err, (directory/'qmp.jsonl').open('w') as log:
@@ -1635,6 +1730,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             for name in ['LD_PRELOAD','LD_AUDIT','LD_LIBRARY_PATH']: environment.pop(name,None)
             if network: environment['LD_LIBRARY_PATH']=str(directory/'lib')
             proc = subprocess.Popen(args, stdout=err, stderr=err,env=environment)
+            chronology.mark('qemu-started')
             deadline = time.monotonic()+15
             while not qmp_path.exists():
                 if proc.poll() is not None or time.monotonic() > deadline:
@@ -1642,7 +1738,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 time.sleep(.1)
             qmp = QMP(qmp_path, log)
             admit_owned_qemu(proc,qmp,pinning,directory,benchmark=game)
+            chronology.mark('qmp-cont-requested')
             qmp.call('cont')
+            chronology.mark('qmp-cont-completed')
             deadline = time.monotonic()+seconds
             if browser:
                 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests/desktop-ux'))
@@ -1881,20 +1979,19 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 game_quit=False
                 next_status = time.monotonic()
                 while proc.poll() is None and time.monotonic() < deadline:
-                    game_serial=(directory/'serial.log').read_text(errors='replace')
+                    game_serial=chronology.read()
                     if game and not game_quit and 'timedemo-timing-end' in game_serial:
                         verify_scheduler(proc.pid,directory/'host-scheduling.json')
                         from timing import parse
                         (directory/'frame-timings.json').write_text(json.dumps(parse(game_serial),indent=2))
-                        from input_check import exercise, send_command
-                        exercise(qmp,lambda:(directory/'serial.log').read_text(errors='replace'),directory)
-                        if root_volume.observe:
-                            hold_game_observation(directory,proc,qmp)
-                            deadline=time.monotonic()+15
                         # CL_StopPlayback leaves the disconnected console open.
                         # Toggling it here would close text input and route the
                         # command letters to menu/game key bindings instead.
-                        send_command(qmp,'quit')
+                        chronology.mark('game-quit-requested')
+                        finish_game(qmp,chronology.read,
+                                    directory,root_volume.observe,
+                                    lambda:hold_game_observation(directory,proc,qmp))
+                        if root_volume.observe:deadline=time.monotonic()+15
                         game_quit=True
                     terminal_failure = native_guest_failure(game_serial)
                     if terminal_failure:
@@ -1920,7 +2017,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     (directory/'failure-state.json').write_text(json.dumps(failure, indent=2))
                     raise RuntimeError('Native guest stopped: '+terminal_failure if terminal_failure else 'Native A2000 probe timed out')
                 (directory/'vm-exit.json').write_text(json.dumps({'returncode':proc.returncode}))
-                serial = (directory/'serial.log').read_text()
+                chronology.mark('qemu-exited')
+                serial = chronology.read()
                 if game:
                     if proc.returncode!=33 or 'Task workers joined' not in serial or 'AluminOS: native-application shutdown=verified' not in serial or not re.search(r'frames.*seconds.*fps',serial,re.I):
                         raise RuntimeError('vkQuake timedemo/shutdown incomplete')

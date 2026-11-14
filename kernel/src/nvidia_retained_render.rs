@@ -161,7 +161,10 @@ impl RetainedDisplay {
             backing.next_handle+=1;
             backing.registrations.push((handle,lease)); // ownership precedes RPC
             self.render_request(wire::rm_scanout_memory(self.control.sequence,client,device,handle,physical,bytes).map_err(Error::GspInit)?)?;
-            clear_owned_vram_backing(self.copy.device,physical,bytes)?;
+            // The registration and lease remain owned on every failure. Retire
+            // CE's SYS fence and FIFO before GR can acquire this scratch.
+            let lease=&self.render_bootstrap.as_ref().unwrap().registrations.last().ok_or(HostError::Internal)?.1;
+            self.copy.clear_owned_physical(lease,self.shutdown.non_wpr)?;
             scratch.push((region.id,physical,bytes));
         }
         let mut channel=gr_channel::Channel::prepare_with_scratch(self.copy.device,self.copy.host,self.shutdown.domain,self.shutdown.frames,

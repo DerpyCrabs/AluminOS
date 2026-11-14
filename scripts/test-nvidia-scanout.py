@@ -11,6 +11,8 @@ poll=source[start:source.index('    fn begin_image(',start)]
 display=(root/'kernel/src/nvidia_display.rs').read_text()
 a=display.rfind('#[derive',0,display.index('pub enum PresentMode'))
 progress=display[a:display.index('\n}',a)+2]
+a=display.index('pub const WINDOW_NOTIFIER_PENDING:')
+timestamp=display[a:display.index('pub const INSTANCE_BYTES:',a)]
 fixture=r'''
 #![allow(dead_code)]
 use std::cell::{Cell,RefCell};
@@ -20,7 +22,7 @@ mod aluminos_acpi {pub mod host {
 }}
 #[path="'''+str(root/'kernel/src/nvidia_ce.rs')+r'''"] mod nvidia_ce;
 mod nvidia_display {#[derive(Debug)] pub enum Error {Resources}
-'''+progress+r'''
+'''+progress+timestamp+r'''
 }
 #[derive(Debug)] enum Error {Host,DisplayCaps(nvidia_display::Error)}
 impl From<aluminos_acpi::host::HostError> for Error {fn from(_:aluminos_acpi::host::HostError)->Self{Self::Host}}
@@ -33,6 +35,10 @@ struct Copy {complete:bool,fail:bool,irq:Irq}
 impl Copy {fn poll_upload(&mut self)->Result<bool,Error>{if self.fail {Err(Error::Host)}else{Ok(self.complete)}}}
 struct Notifier {words:[u32;4],reads:Cell<u32>}
 fn read_display_notifier(n:&Notifier,offset:usize)->Result<u32,Error>{n.reads.set(n.reads.get()+1);Ok(n.words[(offset-1024)/4])}
+fn read_window_stamp(n:&Notifier,offset:usize,previous:u64)->Result<Option<u64>,Error>{
+ let stamp=nvidia_display::window_timestamp(|at|read_display_notifier(n,offset+at))?;
+ if stamp.is_some_and(|s|s<=previous) {return Err(Error::Host)}Ok(stamp)
+}
 '''+pending+r'''
 struct ScanoutDisplay {
  window:u32,pending:Option<PendingScanout>,failed:bool,copy:Option<Box<Copy>>,commands:Commands,
@@ -49,7 +55,7 @@ impl ScanoutDisplay {
 }
 fn fresh()->ScanoutDisplay {ScanoutDisplay {
  window:3,pending:Some(PendingScanout::Copy{next:1}),failed:false,copy:Some(Box::new(Copy{complete:false,fail:false,irq:Irq{acks:0,fail:false}})),
- commands:Commands{host:Host(Cell::new(10)),device:()},notifier:Box::leak(Box::new(Notifier{words:[0;4],reads:Cell::new(0)})),
+ commands:Commands{host:Host(Cell::new(10)),device:()},notifier:Box::leak(Box::new(Notifier{words:[0,0,1,u32::MAX],reads:Cell::new(0)})),
  stamp:1<<32,current:0,serial:7,observed:RefCell::new(vec![]),submits:0,
 }}
 fn unchanged(d:&ScanoutDisplay){assert_eq!(d.copy.as_ref().unwrap().irq.acks,0);assert_eq!((d.current,d.serial,d.stamp),(0,7,1<<32));assert!(d.observed.borrow().is_empty());}
@@ -66,6 +72,13 @@ fn main(){
  assert_eq!(d.copy.as_ref().unwrap().irq.acks,1);
  assert_eq!(*d.observed.borrow(),[(29,(1<<32)+5)]);assert!(d.pending.is_none());
  assert!(d.poll_commit().is_err());assert_eq!(d.observed.borrow().len(),1);
+ // Early boot must retire with a fully published high word of zero.
+ let mut early=fresh();early.stamp=0;early.copy.as_mut().unwrap().complete=true;
+ assert!(!early.poll_commit().unwrap());
+ early.notifier.words=[1<<30,0,1,0];assert!(!early.poll_commit().unwrap());
+ assert_eq!(early.current,0);assert_eq!(early.copy.as_ref().unwrap().irq.acks,0);
+ early.notifier.words[2]=17;assert!(early.poll_commit().unwrap());
+ assert_eq!((early.current,early.stamp),(1,17));
  for fault in 0..5 {
   let mut d=fresh();d.copy.as_mut().unwrap().complete=true;assert!(!d.poll_commit().unwrap());
   match fault {

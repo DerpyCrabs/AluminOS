@@ -742,7 +742,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
         let acpi=alloc::boxed::Box::leak(alloc::boxed::Box::new(acpi));
         let (host, mut namespace) = match unsafe {
             acpi_guest::start(&HEAP, active, runtime, acpi, shared_firmware,
-                owned_image, memory.entries(), display_boot, frames, launch.as_ref().expect("launch proof"), DISPLAY_CASE, handoff.as_ref())
+                owned_image, memory.entries(), display_boot, frames, launch.as_ref().expect("launch proof"), DISPLAY_CASE, handoff.as_ref(), &mut console)
         } {
             Ok(result) => result,
             Err(error) => {

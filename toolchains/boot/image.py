@@ -9,6 +9,7 @@ under EFI/AluminOS. EFI/BOOT is populated only in this newly created image.
 import argparse
 import array
 import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -130,6 +131,31 @@ def open_regular(path):
     return os.fdopen(fd, 'rb')
 
 
+def copy_extent(source, destination, length):
+    """Copy an owned byte range, using independent CoW extents when supported."""
+    if length < 0:
+        raise ValueError('negative copy range')
+    if length == 0:return
+    start=source.tell();target=destination.tell()
+    if start+length > os.fstat(source.fileno()).st_size:
+        raise ValueError('short copy range')
+    destination.flush()
+    try:
+        # FICLONERANGE uses offsets, not the descriptors' current positions.
+        fcntl.ioctl(destination.fileno(),0x4020940d,
+                    struct.pack('=qQQQ',source.fileno(),start,length,target))
+    except OSError as error:
+        if error.errno not in (errno.EOPNOTSUPP,errno.EXDEV,errno.EINVAL,errno.ENOTTY):
+            raise
+        remaining=length
+        while remaining:
+            data=source.read(min(remaining,1024*1024))
+            if not data:raise ValueError('short copy range')
+            destination.write(data);remaining-=len(data)
+    else:
+        source.seek(start+length);destination.seek(target+length)
+
+
 def boot_files(fat, arch):
     if fat.is_symlink() or not fat.is_dir():
         raise ValueError('owned FAT input directory required')
@@ -196,6 +222,7 @@ def create(fat, root, output, arch='BOOTX64.EFI'):
             tmp = Path(tmp)
             esp = tmp/'esp.raw'
             with esp.open('xb') as stream:
+                configure_raw_image(stream.fileno())
                 stream.truncate(esp_size)
             subprocess.run(['mkfs.fat', '--invariant', '-F', '32', '-n', 'ALUMINOS', str(esp)], check=True)
             env = dict(os.environ, TZ='UTC', MTOOLS_SKIP_CHECK='0')
@@ -219,10 +246,10 @@ def create(fat, root, output, arch='BOOTX64.EFI'):
                 disk.write(content)
             disk.seek(layout['esp']['start']*SECTOR)
             with esp.open('rb') as stream:
-                shutil.copyfileobj(stream, disk, 1024*1024)
+                copy_extent(stream,disk,esp_size)
             data.seek(0)
             disk.seek(layout['root']['start']*SECTOR)
-            shutil.copyfileobj(data, disk, 1024*1024)
+            copy_extent(data,disk,size)
             disk.flush()
             os.fsync(disk.fileno())
     layout['protected_sha256'] = protected_digest(output, layout)
@@ -252,11 +279,7 @@ def extract_root(image, layout, output):
     with open_regular(image) as source, output.open('xb') as dest:
         configure_raw_image(dest.fileno())
         source.seek(layout['root']['start']*SECTOR)
-        remaining = layout['root']['sectors']*SECTOR
-        while remaining:
-            data=source.read(min(remaining,1024*1024))
-            if not data: raise ValueError('short root partition')
-            dest.write(data);remaining -= len(data)
+        copy_extent(source,dest,layout['root']['sectors']*SECTOR)
         dest.flush();os.fsync(dest.fileno())
 
 

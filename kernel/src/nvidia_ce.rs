@@ -87,6 +87,17 @@ pub fn scrub_virtual(class_engine:u32,subchannel:u32,destination:u64,bytes:u64)-
         header(0x300,1)|sub,0x04000582])
 }
 
+/// Kernel-owned plain VRAM initialization only. Physical mode bypasses GPU
+/// VA translation: the caller must retain an admitted, registered local lease
+/// and append SYS release plus FIFO retirement before publishing any consumer.
+/// NVIDIA clc7b5.h: SET_DST_PHYS_MODE LOCAL_FB=0, LAUNCH_DMA DST_TYPE bit13.
+pub fn scrub_physical(class_engine:u32,subchannel:u32,destination:u64,bytes:u64)->Result<[u32;13],Error> {
+    if destination.checked_add(bytes).is_none_or(|end|end>1<<37) {return Err(Error::Address);}
+    let mut words=scrub_virtual(class_engine,subchannel,destination,bytes)?;
+    words[12]|=1<<13;
+    Ok(words)
+}
+
 /// Release all earlier copies on a selected subchannel without performing an
 /// extra data transfer. SYS flush makes the one-word fence visible to the CPU.
 pub fn release(class_engine:u32,subchannel:u32,address:u64,value:u32)->Result<[u32;8],Error> {

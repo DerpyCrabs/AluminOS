@@ -1,7 +1,10 @@
-//! Allocation-free address index; numeric ranges are not ownership authority.
+//! Address index with fixed heap metadata allocated once at construction.
+//! Later operations allocate nothing; numeric ranges are not ownership authority.
 //! AVL links follow kernel/memory/src/frames.rs. Slots never move during rotations
 //! or removal: outstanding pin tokens continue to identify the same owner.
 #![forbid(unsafe_code)]
+extern crate alloc;
+use alloc::{boxed::Box, vec::Vec};
 use crate::native::{Error, Result};
 type Index = u32;
 const NONE: Index = u32::MAX;
@@ -9,12 +12,19 @@ const NONE: Index = u32::MAX;
 struct Entry { start: usize, end: usize, left: Index, right: Index, height: u8 }
 impl Entry { const EMPTY: Self = Self { start: 0, end: 0, left: NONE, right: NONE, height: 0 }; }
 pub(crate) struct RangeIndex<const N: usize> {
-    entries: [Entry; N], root: Index, unused: Index, admitted: usize, len: usize,
+    entries: Box<[Entry]>, root: Index, unused: Index, admitted: usize, len: usize,
 }
 impl<const N: usize> RangeIndex<N> {
+    #[cfg(test)]
     pub fn new() -> Self {
-        assert!(N < NONE as usize);
-        Self { entries: [Entry::EMPTY; N], root: NONE, unused: NONE, admitted: 0, len: 0 }
+        Self::try_new().expect("range-index metadata allocation")
+    }
+    pub fn try_new() -> Result<Self> {
+        if N >= NONE as usize { return Err(Error::Exhausted); }
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(N).map_err(|_| Error::Exhausted)?;
+        entries.resize_with(N, || Entry::EMPTY);
+        Ok(Self { entries: entries.into_boxed_slice(), root: NONE, unused: NONE, admitted: 0, len: 0 })
     }
     pub fn len(&self) -> usize { self.len }
     pub fn vacant(&self) -> Result<usize> {

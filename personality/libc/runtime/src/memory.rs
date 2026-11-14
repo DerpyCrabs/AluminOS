@@ -1,3 +1,5 @@
+extern crate alloc;
+use alloc::{boxed::Box, vec::Vec};
 use crate::range_index::RangeIndex;
 use crate::native::{Error, NativeServices, PageLease, Result};
 use core::{mem::ManuallyDrop, ptr::NonNull};
@@ -53,13 +55,14 @@ impl<P> Retired<P> {
     fn push(&mut self, lease: P) { self.leases[self.count] = Some(lease); self.count += 1; }
 }
 
-/// Fixed-capacity, allocation-free owner ledger. Dropping it deliberately leaks
+/// Fixed-capacity owner ledger; metadata is allocated once at construction.
+/// Later operations never grow metadata. Dropping it deliberately leaks
 /// outstanding leases: live C pointers must never be reclaimed by Rust teardown.
 /// Exact free ends foreign ownership; bounded cached backing is released by
 /// explicit retire_cached before native mapping/frame-owner shutdown. Without
 /// that shutdown boundary, cached owners also remain deliberately retained.
 pub struct Ledger<P: PageLease, const N: usize> {
-    slots: [Option<Allocation<P>>; N],
+    slots: Box<[Option<Allocation<P>>]>,
     index: RangeIndex<N>,
     pending: usize,
     cached: [Option<Cached<P>>; CACHE_ENTRIES],
@@ -68,15 +71,18 @@ pub struct Ledger<P: PageLease, const N: usize> {
 }
 impl<P: PageLease, const N: usize> Default for Ledger<P, N> {
     fn default() -> Self {
-        Self {
-            slots: core::array::from_fn(|_| None),
-            index: RangeIndex::new(),
-            pending: 0,
-            cached: core::array::from_fn(|_| None), cached_len: 0, cached_bytes: 0,
-        }
+        Self::try_new().expect("owner-ledger metadata allocation")
     }
 }
 impl<P: PageLease, const N: usize> Ledger<P, N> {
+    /// Allocate the bounded metadata before any foreign allocation is published.
+    pub fn try_new() -> Result<Self> {
+        let mut slots = Vec::new();
+        slots.try_reserve_exact(N).map_err(|_| Error::Exhausted)?;
+        slots.resize_with(N, || None);
+        Ok(Self { slots: slots.into_boxed_slice(), index: RangeIndex::try_new()?, pending: 0,
+            cached: core::array::from_fn(|_| None), cached_len: 0, cached_bytes: 0 })
+    }
     /// Runtime's affine reservation guard owns each increment until publication
     /// or rollback. Prepared owners have not escaped to foreign callers.
     pub(crate) fn reserve(&mut self) -> Result<()> {

@@ -44,8 +44,8 @@ def resources(bundle, digest):
     return files
 
 
-def run(argv):
-    result = subprocess.run(argv, capture_output=True)
+def run(argv, *, input=None):
+    result = subprocess.run(argv, capture_output=True, input=input)
     if result.returncode:
         raise ValueError('command failed: '+str(argv)+'\n'+(result.stdout+result.stderr).decode(errors='replace'))
     return result.stdout
@@ -53,6 +53,24 @@ def run(argv):
 
 def debug(image, command):
     return run(['debugfs', '-R', command, str(image)])
+
+
+def metadata(image, names):
+    """One read-only debugfs process, with an explicit boundary per stat reply."""
+    names=list(names)
+    if any(not re.fullmatch(r'/[A-Za-z0-9_.+/-]*',name) for name in names):
+        raise ValueError('unsafe root metadata path')
+    output=run(['debugfs','-f','-',str(image)],
+               input=''.join('stat '+name+'\n' for name in names).encode())
+    rows=output.split(b'debugfs: stat ')
+    if rows[0].strip() or len(rows)!=len(names)+1:
+        raise ValueError('incomplete root metadata replies')
+    result={}
+    for name,row in zip(names,rows[1:]):
+        prefix=(name+'\n').encode()
+        if not row.startswith(prefix):raise ValueError('root metadata reply mismatch')
+        result[name]=row[len(prefix):].decode()
+    return result
 
 
 def verify(image, files):
@@ -68,8 +86,9 @@ def verify(image, files):
         identities['/'+name] = (0, 0, '0444')
         for parent in PurePosixPath(name).parents:
             if str(parent) != '.': identities['/'+str(parent)] = (0, 0, '0555')
+    stats=metadata(image,identities)
     for name, (uid, gid, mode) in identities.items():
-        stat = debug(image, 'stat '+name).decode()
+        stat = stats[name]
         kind = 'regular' if name[1:] in files else 'directory'
         if (not re.search(r'User:\s+'+str(uid)+r'\s+Group:\s+'+str(gid)+r'\b', stat)
                 or not re.search(r'Mode:\s+0*'+mode.lstrip('0')+r'\b', stat)

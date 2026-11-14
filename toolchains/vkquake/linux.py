@@ -78,7 +78,7 @@ def main():
                 (Path(temporary)/roots.pop()).rename(source)
         sources[component] = source
     result.update(reconcile(archives["vkquake"], sources["vkquake"], pins["vkquake"],
-        [ROOT/"toolchains/vkquake/benchmark.patch",ROOT/"toolchains/vkquake/lifecycle.patch"]))
+        [ROOT/"toolchains/vkquake/benchmark.patch",ROOT/"toolchains/vkquake/lifecycle.patch",ROOT/"toolchains/vkquake/pipeline-cache.patch"]))
     run([sys.executable, ROOT/'toolchains/vkquake/test_measurement_boundary.py', sources['vkquake'], invocation/'measurement-boundary'])
     venv = work/'python'
     requirements = 'Mako==1.3.10\nPyYAML==6.0.3\n'

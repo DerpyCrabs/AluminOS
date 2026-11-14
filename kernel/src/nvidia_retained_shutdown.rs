@@ -73,6 +73,7 @@ impl RetainedDisplay {
             let mut words=alloc::vec![0x60000001];
             for plane in 0..6 {words.extend_from_slice(&[(1<<18)|0x240+plane*4,0]);}
             let slot=288+output.window*64;
+            arm_window_notifier(&mut self.notifier,slot as usize)?;
             words.extend_from_slice(&[(1<<18)|0x21c,self.notify_context,(1<<18)|0x220,slot]);
             words.extend_from_slice(&crate::nvidia_display::window_update(mask));
             output.commands.submit(&words)?;
@@ -234,10 +235,6 @@ impl RetainedDisplay {
 }
 
 fn wait_blank_stamp(notifier:&RetainedBuffer,host:&crate::acpi_host::BootstrapHost,slot:usize,previous:u64)->Result<(),Error> {
-    // drain uses an aligned progress domain: 0 = pending, 4 = complete.
-    crate::nvidia_display::drain(||Ok::<u32,HostError>(if read_display_notifier(notifier,slot+12)?!=0 {4} else {0}),
-        ||host.now_ns(),4,1_000_000_000,10_000_000).map_err(|_|HostError::Internal)?;
-    let stamp=u64::from(read_display_notifier(notifier,slot+8)?)|(u64::from(read_display_notifier(notifier,slot+12)?)<<32);
-    if stamp<=previous {return Err(HostError::Invalid.into());}
+    wait_window_stamp(notifier,host,slot,previous)?;
     Ok(())
 }
