@@ -256,9 +256,12 @@ pub fn completion_progress(word:u32)->Result<u32,Error> {
 
 pub const INSTANCE_BYTES:usize=65536;
 #[derive(Clone,Copy,Debug)]
-pub struct Binding {pub client:u32,pub handle:u32,pub channel:u8,pub address:u64,pub bytes:usize,pub memory:Memory}
+pub struct Binding {pub client:u32,pub handle:u32,pub channel:u8,pub address:u64,pub bytes:usize,pub memory:Memory,pub layout:Layout}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Memory {CoherentRam,VideoRam}
+/// C67D context-DMA layout, independent of its physical memory target.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Layout {Pitch,BlockLinear}
 /// Build the C67D hardware hash/object table before publishing its owned RAM.
 /// Values are hardware descriptors, independent of the RM object's namespace.
 pub fn instance_table(out:&mut [u8],bindings:&[Binding])->Result<(),Error> {
@@ -273,7 +276,7 @@ pub fn instance_table(out:&mut [u8],bindings:&[Binding])->Result<(),Error> {
             ^(u32::from(b.channel)>>4)) as usize;
         let slot=(0..1024).map(|j|(hash+j)&1023).find(|j|word(out,j*8)==0).ok_or(Error::Resources)?;
         let offset=0x2000+i*32;
-        for (n,v) in [match b.memory {Memory::CoherentRam=>7,Memory::VideoRam=>5},(b.address>>8) as u32,(b.address>>40) as u32,
+        for (n,v) in [(match b.memory {Memory::CoherentRam=>7,Memory::VideoRam=>5}) | if b.layout==Layout::BlockLinear {1<<20} else {0},(b.address>>8) as u32,(b.address>>40) as u32,
             ((b.address+b.bytes as u64-1)>>8) as u32,((b.address+b.bytes as u64-1)>>40) as u32].iter().enumerate() {
             out[offset+n*4..offset+n*4+4].copy_from_slice(&v.to_le_bytes());
         }
@@ -389,6 +392,34 @@ impl Surface {
             (0x22c,0xcf),(0x240,context),(0x260,0),(0x308,0)])
     }
 }
+/// Uncompressed, single-sample BGRA8 TuringColor2D layout supplied by NIL.
+/// This validates numeric geometry only; it grants no allocation or scanout lease.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct BlockLinearSurface {width:u32,height:u32,row_bytes:u32,block_height:u8,bytes:u64}
+impl BlockLinearSurface {
+    pub fn new(width:u32,height:u32,row_bytes:u32,block_height:u8,bytes:u64)->Result<Self,Error> {
+        if width==0 || height==0 || width>8192 || height>8192 || block_height>5
+            || row_bytes<width*4 || row_bytes&63!=0 || row_bytes/64>8191 {
+            return Err(Error::Resources);
+        }
+        // TuringColor2D GOBs are 64 bytes by 8 rows, with no X/Z blocks.
+        let rows=8u64<<block_height;
+        let padded_rows=(u64::from(height)+rows-1)&!(rows-1);
+        let alignment=4096u64.max(512u64<<block_height);
+        let minimum=(u64::from(row_bytes)*padded_rows+alignment-1)&!(alignment-1);
+        if bytes<minimum || bytes%alignment!=0 {return Err(Error::Resources);}
+        Ok(Self {width,height,row_bytes,block_height,bytes})
+    }
+    pub fn bytes(self)->u64 {self.bytes}
+    pub fn methods(self,context:u32)->Result<[(u32,u32);7],Error> {
+        if context==0 {return Err(Error::Identity);}
+        // C67E has no SET_STORAGE layout bit: the context DMA selects it.
+        // Pitch is a count of 64-byte-wide blocks, not bytes per block row.
+        Ok([(0x224,self.width|(self.height<<16)),(0x228,u32::from(self.block_height)),
+            (0x230,self.row_bytes/64),(0x22c,0xcf),(0x240,context),(0x260,0),(0x308,0)])
+    }
+}
+
 pub fn window_channel(context:u32,window:u32)->Result<[u8;40],Error> {
     if window>=32 {return Err(Error::Resources);}
     let mut p=core_channel(context)?;p[..4].copy_from_slice(&window.to_le_bytes());Ok(p)

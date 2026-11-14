@@ -708,7 +708,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     let pages=frames.allocate(16,16).map_err(|_|HostError::NoMemory)?;
     let mut cpu=domain.map_owned(pages,crate::dma::Direction::Bidirectional,(1<<40)-1).map_err(|_|HostError::Denied)?;
     crate::nvidia_display::instance_table(cpu.as_bytes_mut(),&[crate::nvidia_display::Binding {
-        client,handle:notify_context,channel:0,address:display_notifier.address().get(),bytes:4096,memory:crate::nvidia_display::Memory::CoherentRam,
+        client,handle:notify_context,channel:0,address:display_notifier.address().get(),bytes:4096,memory:crate::nvidia_display::Memory::CoherentRam,layout:crate::nvidia_display::Layout::Pitch,
     }]).map_err(Error::DisplayCaps)?;
     let mut display_instance=cpu.publish();
     let params=crate::nvidia_display::instance_memory(display_instance.address().get()).map_err(Error::DisplayCaps)?;
@@ -760,7 +760,7 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
     drop(caps);
     let mut retired_pushes=alloc::vec::Vec::new();let mut scanout_vram=alloc::vec::Vec::new();
     let mut windows=alloc::vec::Vec::new();let mut window_channels=alloc::vec::Vec::new();let mut used_windows=0u32;
-    let mut bindings=alloc::vec![crate::nvidia_display::Binding {client,handle:notify_context,channel:0,address:display_notifier.address().get(),bytes:4096,memory:crate::nvidia_display::Memory::CoherentRam}];
+    let mut bindings=alloc::vec![crate::nvidia_display::Binding {client,handle:notify_context,channel:0,address:display_notifier.address().get(),bytes:4096,memory:crate::nvidia_display::Memory::CoherentRam,layout:crate::nvidia_display::Layout::Pitch}];
     // Select only inactive heads from the hardware's currently armed SOR owners.
     let mut armed=device.bar_window(0,0x688000,4096)?;let mut used_heads=0u32;
     for sor in 0..4 {used_heads|=armed.read32(0x300+sor*0x20)?&255;}drop(armed);
@@ -827,10 +827,10 @@ fn start(host: &'static crate::acpi_host::BootstrapHost,
             let reply=queue_exchange(&device,host,&mut queues,&mut tx_head,&mut tail,&request)?;check_rm_reply(&reply,&request)?;sequence+=1;
             upload_scanout_vram(&device,extent,cpu.as_bytes_mut())?;scanout_vram.push(vram_handle);
             bindings.push(crate::nvidia_display::Binding {client,handle:frame_context+frame*256,channel:(window+1) as u8,
-                address:extent.0,bytes:surface.bytes,memory:crate::nvidia_display::Memory::VideoRam});
+                address:extent.0,bytes:surface.bytes,memory:crate::nvidia_display::Memory::VideoRam,layout:crate::nvidia_display::Layout::Pitch});
         }
         drop(cpu); // CPU staging was never published to the GPU.
-        bindings.push(crate::nvidia_display::Binding {client,handle:notify_context,channel:(window+1) as u8,address:display_notifier.address().get(),bytes:4096,memory:crate::nvidia_display::Memory::CoherentRam});
+        bindings.push(crate::nvidia_display::Binding {client,handle:notify_context,channel:(window+1) as u8,address:display_notifier.address().get(),bytes:4096,memory:crate::nvidia_display::Memory::CoherentRam,layout:crate::nvidia_display::Layout::Pitch});
         let mut table=alloc::vec![0u8;crate::nvidia_display::INSTANCE_BYTES];
         crate::nvidia_display::instance_table(&mut table,&bindings).map_err(Error::DisplayCaps)?;
         // All existing channels are drained; no UPDATE is in flight. Publish

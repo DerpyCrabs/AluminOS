@@ -183,9 +183,9 @@ fn nvidia_display_update_notifier_is_ordered_and_slot_bounded() {
 #[test]
 fn nvidia_display_instance_routes_collisions_to_bounded_dma_descriptors() {
     use display::Binding;
-    let bindings=[Binding {client:0x101,handle:1,channel:0,address:0x12345000,bytes:4096,memory:display::Memory::CoherentRam},
-        Binding {client:0x101,handle:1024,channel:0,address:0x23456000,bytes:8192,memory:display::Memory::CoherentRam},
-        Binding {client:0x102,handle:1,channel:2,address:0xfffff000,bytes:4096,memory:display::Memory::CoherentRam}];
+    let bindings=[Binding {client:0x101,handle:1,channel:0,address:0x12345000,bytes:4096,memory:display::Memory::CoherentRam,layout:display::Layout::Pitch},
+        Binding {client:0x101,handle:1024,channel:0,address:0x23456000,bytes:8192,memory:display::Memory::CoherentRam,layout:display::Layout::Pitch},
+        Binding {client:0x102,handle:1,channel:2,address:0xfffff000,bytes:4096,memory:display::Memory::CoherentRam,layout:display::Layout::Pitch}];
     let mut bytes=vec![0xa5;display::INSTANCE_BYTES];
     display::instance_table(&mut bytes,&bindings).unwrap();
     let read=|at:usize|u32::from_le_bytes(bytes[at..at+4].try_into().unwrap());
@@ -359,10 +359,10 @@ fn nvidia_display_interlocked_commit_routes_only_selected_resources() {
 #[test]
 fn nvidia_display_vram_descriptors_and_frame_notifiers_are_distinct_from_ram_and_core() {
     let mut table=vec![0;display::INSTANCE_BYTES];
-    let binding=display::Binding {client:1,handle:2,channel:1,address:0x12340000,bytes:65536,memory:display::Memory::VideoRam};
+    let binding=display::Binding {client:1,handle:2,channel:1,address:0x12340000,bytes:65536,memory:display::Memory::VideoRam,layout:display::Layout::Pitch};
     display::instance_table(&mut table,&[binding]).unwrap();
     assert_eq!(u32::from_le_bytes(table[0x2000..0x2004].try_into().unwrap()),5);
-    display::instance_table(&mut table,&[display::Binding {memory:display::Memory::CoherentRam,..binding}]).unwrap();
+    display::instance_table(&mut table,&[display::Binding {memory:display::Memory::CoherentRam,layout:display::Layout::Pitch,..binding}]).unwrap();
     assert_eq!(u32::from_le_bytes(table[0x2000..0x2004].try_into().unwrap()),7);
     assert_eq!(display::presentation_progress(0),Ok(0));
     assert_eq!(display::presentation_progress(0x40000003),Ok(4));
@@ -709,5 +709,36 @@ fn firmware_compression_bool_and_tail_transfer() {
         assert!(display::VramPool::from_regions(&bad,0x600000).is_err());
         bad[8+30]=1; // invalid bool must also fail in excluded regions
         assert!(display::VramPool::from_regions(&bad,0x600000).is_err());
+    }
+}
+
+#[test]
+fn nvidia_blocklinear_surface_matches_context_and_padded_extent() {
+    use display::{Binding,Layout,Memory,BlockLinearSurface};
+    let mut table=vec![0;display::INSTANCE_BYTES];
+    let binding=Binding {client:1,handle:2,channel:1,address:0x12340000,bytes:8847360,
+        memory:Memory::VideoRam,layout:Layout::BlockLinear};
+    display::instance_table(&mut table,&[binding]).unwrap();
+    assert_eq!(u32::from_le_bytes(table[0x2000..0x2004].try_into().unwrap()),0x00100005);
+    let surface=BlockLinearSurface::new(1920,1080,7680,4,8847360).unwrap();
+    assert_eq!(surface.bytes(),8847360);
+    let methods=surface.methods(2).unwrap();
+    assert_eq!(methods[1],(0x228,4));
+    assert_eq!(methods[2],(0x230,120));
+    assert_eq!(methods[3],(0x22c,0xcf));
+    assert!(surface.methods(0).is_err());
+    // Visible rows fit, but the final hardware block does not.
+    assert!(BlockLinearSurface::new(1920,1080,7680,4,8294400).is_err());
+    for (w,h,p,b,n) in [(0,1,64,0,4096),(1,0,64,0,4096),
+        (17,1,64,0,4096),(1,1,65,0,4096),(1,1,64,6,32768),
+        (1,1,64,0,4095),(1,1,8192*64,0,4194304)] {
+        assert!(BlockLinearSurface::new(w,h,p,b,n).is_err());
+    }
+    for block in 0..=5 {
+        let rows=8u64<<block;
+        let bytes=4096u64.max(512u64<<block);
+        assert!(BlockLinearSurface::new(1,rows as u32,64,block,bytes).is_ok());
+        assert!(BlockLinearSurface::new(1,rows as u32+1,64,block,bytes).is_err()
+            || bytes>512u64<<block);
     }
 }
