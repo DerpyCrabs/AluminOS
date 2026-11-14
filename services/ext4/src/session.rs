@@ -347,7 +347,7 @@ impl<D:BlockDevice> ReadSession<D> {
         if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
         let path=if path=="/"{Vec::new()}else{crate::path::prepare(path)?};
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
-        self.state=State::Stat(super::resolve::Resolve::start(device,ranges,path,false,self.journal.as_ref())?.for_metadata(follow).access(access));Ok(())
+        self.state=State::Stat(super::resolve::Resolve::start(device,ranges,path,false,self.journal.as_ref(),&self.lookup_cache)?.for_metadata(follow).access(access));Ok(())
     }
     /// Stat/lstat relative to a retained directory inode; no open slot is used.
     pub fn relative_metadata(&mut self,parent:FileId,path:&str,follow:bool)->Result<(),Error>{
@@ -363,7 +363,7 @@ impl<D:BlockDevice> ReadSession<D> {
         let number=self.files[self.index(parent)?].file.as_ref().ok_or(Error::State)?.inode.number;
         let path=crate::path::prepare_relative(path)?;
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
-        self.state=State::Stat(super::resolve::Resolve::start_at(device,ranges,number,path,false,self.journal.as_ref())?.for_metadata(follow).access(access));Ok(())
+        self.state=State::Stat(super::resolve::Resolve::start_at(device,ranges,number,path,false,self.journal.as_ref(),&self.lookup_cache)?.for_metadata(follow).access(access));Ok(())
     }
     pub(crate) fn authorize_directory(&self,id:FileId,access:crate::OpenAccess)->Result<(),Error>{
         if !matches!(self.state,State::Idle(..)){return Err(Error::State)}
@@ -389,7 +389,7 @@ impl<D:BlockDevice> ReadSession<D> {
         if self.files.len()>=64||self.next==u64::MAX{return Err(Error::Io(aluminos_block::Error::Resources));}
         self.files.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed) else {unreachable!()};
-        self.state=State::Resolving(super::resolve::Resolve::start(device,ranges,path,kind==OpenKind::Directory,self.journal.as_ref())?.kind(kind).follow_final(follow).access(access));Ok(())
+        self.state=State::Resolving(super::resolve::Resolve::start(device,ranges,path,kind==OpenKind::Directory,self.journal.as_ref(),&self.lookup_cache)?.kind(kind).follow_final(follow).access(access));Ok(())
     }
     /// Resolve from the inode retained by an open directory, even after rename.
     /// The volume owner serializes resolution against namespace mutations.
@@ -408,7 +408,7 @@ impl<D:BlockDevice> ReadSession<D> {
         if self.files.len()>=64||self.next==u64::MAX{return Err(Error::Io(aluminos_block::Error::Resources))}
         self.files.try_reserve(1).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;
         let State::Idle(device,ranges)=core::mem::replace(&mut self.state,State::Failed)else{unreachable!()};
-        self.state=State::Resolving(super::resolve::Resolve::start_at(device,ranges,number,path,kind==OpenKind::Directory,self.journal.as_ref())?.kind(kind).follow_final(follow).access(access));Ok(())
+        self.state=State::Resolving(super::resolve::Resolve::start_at(device,ranges,number,path,kind==OpenKind::Directory,self.journal.as_ref(),&self.lookup_cache)?.kind(kind).follow_final(follow).access(access));Ok(())
     }
     pub fn readlink(&mut self,directory:FileId,name:&str)->Result<(),Error>{
         super::namespace::validate_name(name.as_bytes())?;

@@ -4,9 +4,20 @@ use alloc::vec::Vec;
 use crate::Inode;
 const LIMIT:usize=128;
 #[derive(Default)]
-pub(crate) struct LookupCache { entries:Vec<(u32,Vec<u8>,Option<u32>)>, inodes:Vec<Inode> }
+pub(crate) struct LookupCache { entries:Vec<(u32,Vec<u8>,Option<u32>)>, inodes:Vec<Inode>, authority:Vec<u8> }
 impl LookupCache {
-    pub fn clear(&mut self){self.entries.clear();self.inodes.clear();}
+    pub fn clear(&mut self){self.entries.clear();self.inodes.clear();self.authority.clear();}
+    pub fn authority(&mut self,superblock:&[u8])->Result<(),crate::Error>{
+        if !self.authority.is_empty() && self.authority!=superblock{return Err(crate::Error::Corrupt)}
+        if self.authority.is_empty() && self.authority.try_reserve_exact(superblock.len()).is_ok(){self.authority.extend_from_slice(superblock);}
+        Ok(())
+    }
+    pub fn initial(&self,number:u32)->Option<(Inode,Vec<u8>)>{
+        if self.authority.is_empty(){return None}
+        let inode=self.inode(number)?;
+        let mut authority=Vec::new();authority.try_reserve_exact(self.authority.len()).ok()?;authority.extend_from_slice(&self.authority);
+        Some((inode,authority))
+    }
     pub fn get(&self,parent:u32,name:&[u8])->Option<Option<u32>>{self.entries.iter().find(|e|e.0==parent&&e.1==name).map(|e|e.2)}
     pub fn insert(&mut self,parent:u32,name:&[u8],target:Option<u32>){
         if name.len()>255||self.get(parent,name).is_some(){return}

@@ -33,11 +33,11 @@ enum Advance<D> { Pending, Progress, Complete((D,ReservedRanges,Inode)) }
 enum State<D:BlockDevice>{Ready(D,ReservedRanges,Inode,Vec<u8>,bool),Inode(ReadInode<D>,ReservedRanges,bool),At(D,ReservedRanges,Inode,Vec<u8>),Lookup(InspectDirectory<D>,Option<u32>),Link(ReadLink<D>),Idle(D,ReservedRanges),Failed}
 pub(crate) struct Resolve<D:BlockDevice>{state:State<D>,remaining:Vec<u8>,parents:Vec<u32>,kind:OpenKind,links:u8,metadata:bool,follow_final:bool,access:Option<OpenAccess>,lookup:Option<(u32,Vec<u8>)>}
 impl<D:BlockDevice> Resolve<D>{
-    pub(crate) fn start(device:D,ranges:ReservedRanges,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>)->Result<Self,Error>{
-        Self::start_at(device,ranges,2,path,directory,journal)
+    pub(crate) fn start(device:D,ranges:ReservedRanges,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>,cache:&super::lookup_cache::LookupCache)->Result<Self,Error>{
+        Self::start_at(device,ranges,2,path,directory,journal,cache)
     }
-    pub(crate) fn start_at(device:D,ranges:ReservedRanges,number:u32,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>)->Result<Self,Error>{
-        let reader=if let Some(j)=journal{ReadInode::start_owned(device,number,&j.superblock,false)?}else{ReadInode::start(device,number)?};
+    pub(crate) fn start_at(device:D,ranges:ReservedRanges,number:u32,path:Vec<u8>,directory:bool,journal:Option<&JournalLease>,cache:&super::lookup_cache::LookupCache)->Result<Self,Error>{
+        let reader=if let Some(j)=journal{ReadInode::start_owned(device,number,&j.superblock,false)?}else{ReadInode::start(device,number)?}.with_cached(cache.initial(number));
         Ok(Self{state:State::Inode(reader,ranges,true),remaining:path,parents:Vec::new(),kind:if directory{OpenKind::Directory}else{OpenKind::Regular},links:0,metadata:false,follow_final:true,access:None,lookup:None})
     }
     pub(crate) fn from_root(device:D,ranges:ReservedRanges,inode:Inode,s:Vec<u8>,path:Vec<u8>)->Self{
@@ -71,6 +71,7 @@ impl<D:BlockDevice> Resolve<D>{
                 Err(e)=>Err(e),
                 Ok(Some(inode))=>{
                     let (device,s)=op.into_parts();
+                    cache.authority(&s)?;
                     cache.remember(&inode);
                     self.state=State::Ready(device,ranges,inode,s,at);Ok(Advance::Progress)
                 }

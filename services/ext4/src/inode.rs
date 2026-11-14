@@ -21,7 +21,7 @@ enum Phase { Super, Group, Bitmap, Inode, Terminal }
 pub struct ReadInode<D:BlockDevice> {
     device:D, capacity:u64, number:u32, phase:Phase,
     expected:(u64,usize), superblock:Vec<u8>, descriptor:[u8;64],
-    group:u32, index:u32, inode_block:u64,recovery:bool,owned:Option<(Vec<u8>,bool)>,
+    group:u32, index:u32, inode_block:u64,recovery:bool,owned:Option<(Vec<u8>,bool)>,cached:Option<(Inode,Vec<u8>)>,
 }
 impl<D:BlockDevice> ReadInode<D> {
     pub fn start(mut device:D,number:u32)->Result<Self,Error> {
@@ -30,12 +30,18 @@ impl<D:BlockDevice> ReadInode<D> {
         let capacity=device.geometry().sectors.checked_mul(512).ok_or(Error::Corrupt)?;
         if capacity<2048 { return Err(Error::Corrupt); }
         device.try_read(2,2).map_err(Error::Io)?;
-        Ok(Self {device,capacity,number,phase:Phase::Super,expected:(2,1024),superblock:Vec::new(),descriptor:[0;64],group:0,index:0,inode_block:0,recovery:false,owned:None})
+        Ok(Self {device,capacity,number,phase:Phase::Super,expected:(2,1024),superblock:Vec::new(),descriptor:[0;64],group:0,index:0,inode_block:0,recovery:false,owned:None,cached:None})
     }
     pub(crate) fn start_recovery(device:D,number:u32)->Result<Self,Error> {let mut op=Self::start(device,number)?;op.recovery=true;Ok(op)}
     pub(crate) fn start_owned(device:D,number:u32,superblock:&[u8],orphan:bool)->Result<Self,Error>{
         let mut original=Vec::new();original.try_reserve_exact(superblock.len()).map_err(|_|Error::Io(aluminos_block::Error::Resources))?;original.extend_from_slice(superblock);
         let mut op=Self::start(device,number)?;op.owned=Some((original,orphan));Ok(op)
+    }
+    /// A session snapshot may bypass repeated inode decoding only after the
+    /// ordinary on-disk superblock authority check. Mutations clear this cache.
+    pub(crate) fn with_cached(mut self,inode:Option<(Inode,Vec<u8>)>)->Self{
+        self.cached=inode.filter(|(i,_)|i.number==self.number);
+        self
     }
     /// Only subsequent path components in the same serialized resolution.
     /// The first inode must use start_owned to validate current disk authority.
@@ -48,7 +54,7 @@ impl<D:BlockDevice> ReadInode<D> {
         // Resolution holds the session against mutations; its first inode
         // already compared the retained superblock with the disk.
         let view=crate::recovery::inspection_view(&original,capacity)?;
-        let mut op=Self{device,capacity,number,phase:Phase::Super,expected:(0,0),superblock:Vec::new(),descriptor:[0;64],group:0,index:0,inode_block:0,recovery:false,owned:Some((original,orphan))};
+        let mut op=Self{device,capacity,number,phase:Phase::Super,expected:(0,0),superblock:Vec::new(),descriptor:[0;64],group:0,index:0,inode_block:0,recovery:false,owned:Some((original,orphan)),cached:None};
         op.start_group(view)?;Ok(op)
     }
     pub(crate) fn metadata(&self)->(&[u8],u64){(&self.superblock,self.capacity)}
@@ -96,6 +102,7 @@ impl<D:BlockDevice> ReadInode<D> {
                 let mut data=data.into_vec().map_err(Error::Io)?;
                 if let Some((actual,_))=&self.owned {if &data!=actual{return Err(Error::Corrupt)}data=crate::recovery::inspection_view(actual,self.capacity)?;}
                 if self.recovery {data=crate::recovery::inspection_view(&data,self.capacity)?;}
+                if let Some((inode,authority))=self.cached.take(){if data!=authority{return Err(Error::Corrupt)}self.superblock=data;return Ok(Some(inode))}
                 self.start_group(data)?;
             }
             Phase::Group=>{

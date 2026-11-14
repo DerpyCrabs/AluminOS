@@ -1867,6 +1867,7 @@ fn live_path_open_detects_a_changed_superblock_without_publishing_a_handle(){
     let (disk,state)=setup();let disk=clean_disk(disk);let (session,file)=ReadSession::from_handle(open_file(disk)).unwrap();let mut session=session.into_writable().ok().unwrap();
     session.open_directory("/").unwrap();let SessionEvent::Opened(root,_)=session_event(&mut session)else{panic!("root")};
     session.unlink(root,"extent-probe",123456789,0).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
+    session.path_metadata("/lost+found/nested",true).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Metadata(_)));
     let stable=state.borrow().stable.clone();let writes=state.borrow().writes;let mut sb=stable[&2].clone();sb[48]^=1;let sum=crc(!0,&sb[..1020]);sb[1020..].copy_from_slice(&sum.to_le_bytes());persist(&mut state.borrow_mut().stable,2,sb);
     session.open_path("/lost+found/nested").unwrap();let mut failed=false;
     for _ in 0..10000{match session.poll(){Ok(None)=>{},Err(Error::Corrupt)=>{failed=true;break},_=>panic!("stale journal authority accepted")}}assert!(failed);assert_eq!(state.borrow().writes,writes);assert!(session.release().is_err());
@@ -4318,6 +4319,7 @@ fn warm_lookup_reduces_io_and_tracks_create_unlink_recreate(){
         let before=state.borrow().read_counts.len();let cold=lookup_stat(&mut session,path);let cold_reads=state.borrow().read_counts.len()-before;
         let before=state.borrow().read_counts.len();assert_eq!(lookup_stat(&mut session,path),cold);let warm_reads=state.borrow().read_counts.len()-before;
         assert!(warm_reads<cold_reads,"{path}: cold={cold_reads}, warm={warm_reads}");
+        assert_eq!(warm_reads,1,"warm lookup must read only the current superblock authority");
     }
     for round in 0..2{
         session.create(root,"cache-new",create_options()).unwrap();assert!(matches!(session_event(&mut session),SessionEvent::Created{..}));
