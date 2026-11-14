@@ -1288,7 +1288,7 @@ def prepare_observation_motion(qmp,trace,outputs,directory):
     return observation_motion(layout,outputs)
 
 
-def hold_browser_observation(directory, proc, fixture, qmp, motion=None, prepare=None):
+def hold_vm_observation(directory, proc, fixture, qmp, motion=None, prepare=None, *, resume=True):
     """Keep a qualified VM alive until its operator explicitly releases it.
 
     A release records only the end of observation, never visual acceptance.
@@ -1298,25 +1298,25 @@ def hold_browser_observation(directory, proc, fixture, qmp, motion=None, prepare
     ready = directory/'observation-ready.json'
     if release.exists():
         raise RuntimeError('Observation release exists before readiness')
-    if proc.poll() is not None or fixture.poll() is not None:
-        raise RuntimeError('Browser VM or HTTPS fixture exited before observation')
+    if proc.poll() is not None or (fixture is not None and fixture.poll() is not None):
+        raise RuntimeError('VM or fixture exited before observation')
     # The immutable diagnostic capture pauses the VM before validation.
-    qmp.call('cont')
+    if resume:qmp.call('cont')
     if not qmp.call('query-status').get('running'):
-        raise RuntimeError('Browser VM is not running before observation')
+        raise RuntimeError('VM is not running before observation')
     if prepare is not None:motion=prepare()
     ready.write_text(json.dumps({'qemu_pid':proc.pid, 'release_path':str(release),
                                 'physical_visual_verified':False},indent=2))
-    print(f'Browser observation ready: {ready}; waiting for {release}',flush=True)
+    print(f'VM observation ready: {ready}; waiting for {release}',flush=True)
     next_status=0
     try:
         while not release.exists():
-            if proc.poll() is not None or fixture.poll() is not None:
-                raise RuntimeError('Browser VM or HTTPS fixture exited during observation')
+            if proc.poll() is not None or (fixture is not None and fixture.poll() is not None):
+                raise RuntimeError('VM or fixture exited during observation')
             if time.monotonic()>=next_status:
                 status=qmp.call('query-status')
                 if not status.get('running'):
-                    raise RuntimeError(f'Browser VM stopped during observation: {status}')
+                    raise RuntimeError(f'VM stopped during observation: {status}')
                 next_status=time.monotonic()+1
             if motion is not None:
                 events=motion()
@@ -1324,14 +1324,31 @@ def hold_browser_observation(directory, proc, fixture, qmp, motion=None, prepare
             time.sleep(.01 if motion is not None else 1)
     finally:
         if motion is not None and proc.poll() is None:
-            qmp.call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':False}}]})
+            failed = sys.exc_info()[0] is not None
+            try:
+                qmp.call('input-send-event',{'events':[{'type':'btn','data':{'button':'left','down':False}}]})
+            except OSError:
+                # A closing QMP socket must not hide the observation failure.
+                if not failed:raise
     (directory/'observation-ended.json').write_text(json.dumps({'released':True,
         'physical_visual_verified':False},indent=2))
 
 
+def hold_game_observation(directory, proc, qmp):
+    # Input qualification ends with the console open on the start map.
+    def toggle():
+        for down in (True,False):
+            qmp.call('input-send-event',{'events':[{'type':'key','data':{'down':down,'key':{'type':'qcode','data':'grave_accent'}}}]})
+            time.sleep(.03)
+    toggle()
+    hold_vm_observation(directory,proc,None,qmp,resume=False,
+        motion=lambda:[{'type':'rel','data':{'axis':'x','value':1}}])
+    toggle() # Restore console input for the normal checked quit sequence.
+
+
 class GameVolume(BrowserVolume):
     def __init__(self,root,assets,directory,vsync=1,gpu_timing=False):
-        self.gpu_timing=gpu_timing
+        self.gpu_timing=gpu_timing;self.observe=False
         self.root=root;self.boot_path=None;self.profile=False;self.nonce=None;self.phase=None
         self.path=directory/'game-root.raw'
         run('python3',str(root/'toolchains/vkquake/volume.py'),str(assets),str(self.path),str(vsync),str(int(gpu_timing)))
@@ -1689,7 +1706,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         from browser_audio_observation import prepare
                         observation_prepare=lambda:prepare(qmp,trace,directory)
                     else:observation_prepare=lambda:prepare_observation_motion(qmp,trace,outputs,directory)
-                    hold_browser_observation(directory,proc,fixture,qmp,prepare=observation_prepare)
+                    hold_vm_observation(directory,proc,fixture,qmp,prepare=observation_prepare)
                 if root_volume.profile:
                     from browser_profile import run as profile_run
                     profile_run(qmp,trace,directory,root_volume.nonce,root_volume.phase,drag.summary(),deadline)
@@ -1708,6 +1725,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'toolchains/vkquake'))
                         from input_check import exercise
                         exercise(qmp,lambda:(directory/'serial.log').read_text(errors='replace'),directory)
+                        if root_volume.observe:
+                            hold_game_observation(directory,proc,qmp)
+                            deadline=time.monotonic()+15
                         # CL_StopPlayback leaves the disconnected console open.
                         # Toggling it here would close text input and route the
                         # command letters to menu/game key bindings instead.
@@ -1944,6 +1964,7 @@ def main():
     p.add_argument('--native-retained', action='store_true', help='validate retained NVIDIA display ownership')
     p.add_argument('--game-assets', type=Path, help='native vkQuake with an owned ext4 game volume')
     p.add_argument('--browser', action='store_true', help='validate real shell startup on the retained NVIDIA display')
+    p.add_argument('--game-observe',action='store_true',help='hold the running game until observation-release; no automatic visual acceptance')
     p.add_argument('--game-vsync',type=int,choices=(0,1),default=1)
     p.add_argument('--game-gpu-timing',type=int,choices=(0,1),default=0)
     p.add_argument('--linux-game',type=Path,help='authenticated owned Linux comparison image selector')
@@ -1984,6 +2005,7 @@ def main():
     if opts.linux_game:
         if opts.native_probe or opts.browser or opts.native_mesa or opts.game_assets or opts.reserve or opts.esp is None:p.error('Linux comparison requires only its image and paired ESP')
         cycles=1
+    if opts.game_observe and not opts.game_assets:p.error('game observation requires native game assets')
     if opts.game_assets:
         if opts.native_probe or opts.browser or opts.native_mesa:p.error('choose one native application')
         opts.native_probe='game'
@@ -2036,6 +2058,7 @@ def main():
                     result['kind']='vkquake-linux-timedemo';result['cycles']=1
                     return
                 root_volume=GameVolume(root,opts.game_assets,out,opts.game_vsync,bool(opts.game_gpu_timing)) if opts.game_assets else BrowserVolume(root, opts.esp, out, profile=opts.browser_profile) if opts.browser else None
+                if opts.game_assets:root_volume.observe=opts.game_observe
                 for i in range(cycles):
                     if root_volume is not None and root_volume.profile:root_volume.phase='write' if i==0 else 'read'
                     directory = out/f'cycle-{i+1}'

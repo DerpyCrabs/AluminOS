@@ -479,9 +479,11 @@ pub unsafe fn run(
     }
     #[cfg(feature="test-cxx-threads")]
     {
-        // Qualification dispatcher: service native timer/futex wakeups while
-        // libc condition waits park their tasks. Bound the entire test lifetime.
-        let deadline=host.now_ns().saturating_add(120_000_000_000);
+        // Service native timer/futex wakeups while libc waits park tasks.
+        // Qualification has a deadline; an interactive application owns its
+        // lifetime and exits through the normal joined-thread path.
+        let deadline=if cfg!(feature="test-vkquake") {None}
+            else {Some(host.now_ns().saturating_add(120_000_000_000))};
         loop {
             let observed=crate::smp_runtime::epoch();
             child_threads::drain_ready();
@@ -490,10 +492,13 @@ pub unsafe fn run(
             if let Some(exit)=require(scheduler.try_join(&mut handle)) {
                 if exit!=Exit(0) {with_console(|c|{writeln!(c,"AluminOS: CXX returned error={}",exit.0).ok();});fatal();} break;
             }
-            if host.now_ns()>=deadline {fatal();}
+            if deadline.is_some_and(|end|host.now_ns()>=end) {fatal();}
             require(host.dispatch());
             if let RunResult::Idle {next_deadline}=result {
-                crate::smp_runtime::primary_idle(observed,Some(next_deadline.unwrap_or(deadline).min(deadline)),None);
+                let idle_deadline=match (next_deadline,deadline) {
+                    (Some(a),Some(b))=>Some(a.min(b)),(a,b)=>a.or(b),
+                };
+                crate::smp_runtime::primary_idle(observed,idle_deadline,None);
             }
         }
     }

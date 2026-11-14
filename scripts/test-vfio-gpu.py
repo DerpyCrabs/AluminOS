@@ -298,7 +298,7 @@ class AssignmentTests(unittest.TestCase):
             ticks.append(1)
             if len(ticks)==3:(out/'observation-release').touch()
         with patch.object(v.time,'sleep',side_effect=tick):
-            v.hold_browser_observation(out,live,live,qmp)
+            v.hold_vm_observation(out,live,live,qmp)
         self.assertEqual(len(ticks),3)
         out=directory();calls=[]
         def moving_call(command,args=None):
@@ -306,28 +306,60 @@ class AssignmentTests(unittest.TestCase):
             if command=='input-send-event':(out/'observation-release').touch()
             return {'running':True}
         with patch.object(v.time,'sleep'):
-            v.hold_browser_observation(out,live,live,SimpleNamespace(call=moving_call),lambda:[{'type':'abs'}])
+            v.hold_vm_observation(out,live,live,SimpleNamespace(call=moving_call),lambda:[{'type':'abs'}])
         self.assertEqual(calls[0][0],'cont')
         self.assertEqual(calls[-1][1]['events'][0]['data'],{'button':'left','down':False})
         self.assertFalse(json.loads((out/'observation-ended.json').read_text())['physical_visual_verified'])
         out=directory();(out/'observation-release').touch()
-        with self.assertRaisesRegex(RuntimeError,'before readiness'):v.hold_browser_observation(out,live,live,qmp)
+        with self.assertRaisesRegex(RuntimeError,'before readiness'):v.hold_vm_observation(out,live,live,qmp)
         for proc,fixture in [(dead,live),(live,dead)]:
             out=directory()
-            with self.assertRaisesRegex(RuntimeError,'exited before'):v.hold_browser_observation(out,proc,fixture,qmp)
+            with self.assertRaisesRegex(RuntimeError,'exited before'):v.hold_vm_observation(out,proc,fixture,qmp)
             self.assertFalse((out/'observation-ready.json').exists())
         out=directory();polls=iter([None,None,1])
         dying=SimpleNamespace(pid=123,poll=lambda:next(polls))
         with patch.object(v.time,'sleep'),self.assertRaisesRegex(RuntimeError,'exited during'):
-            v.hold_browser_observation(out,dying,live,qmp)
+            v.hold_vm_observation(out,dying,live,qmp)
         self.assertFalse((out/'observation-ended.json').exists())
         out=directory();stopped=SimpleNamespace(call=lambda command:{'running':False})
-        with self.assertRaisesRegex(RuntimeError,'not running'):v.hold_browser_observation(out,live,live,stopped)
+        with self.assertRaisesRegex(RuntimeError,'not running'):v.hold_vm_observation(out,live,live,stopped)
         self.assertFalse((out/'observation-ready.json').exists())
         out=directory();states=iter([{'running':True},{'running':False}])
         stopping=SimpleNamespace(call=lambda command:next(states) if command=='query-status' else {})
-        with self.assertRaisesRegex(RuntimeError,'stopped during'):v.hold_browser_observation(out,live,live,stopping)
+        with self.assertRaisesRegex(RuntimeError,'stopped during'):v.hold_vm_observation(out,live,live,stopping)
         self.assertFalse((out/'observation-ended.json').exists())
+
+    def test_observation_cleanup_preserves_original_failure(self):
+        from types import SimpleNamespace
+        parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests'
+        parent.mkdir(parents=True,exist_ok=True)
+        out=Path(tempfile.mkdtemp(dir=parent));states=iter([True,False])
+        def call(command,args=None):
+            if command=='query-status':return {'running':next(states)}
+            if command=='input-send-event':raise BrokenPipeError('cleanup socket closed')
+            return {}
+        with self.assertRaisesRegex(RuntimeError,'stopped during'):
+            v.hold_vm_observation(out,SimpleNamespace(pid=123,poll=lambda:None),None,
+                                  SimpleNamespace(call=call),lambda:[])
+        self.assertFalse((out/'observation-ended.json').exists())
+
+    def test_game_observation_keeps_vm_running_and_restores_console(self):
+        from types import SimpleNamespace
+        parent=Path(__file__).resolve().parents[1]/'target/vfio-host-tests'
+        parent.mkdir(parents=True,exist_ok=True)
+        out=Path(tempfile.mkdtemp(dir=parent));calls=[]
+        def call(command,args=None):
+            calls.append((command,args))
+            if command=='input-send-event' and args['events'][0]['type']=='rel':
+                self.assertTrue((out/'observation-ready.json').exists())
+                (out/'observation-release').touch()
+            return {'running':True}
+        with patch.object(v.time,'sleep'):
+            v.hold_game_observation(out,SimpleNamespace(pid=123,poll=lambda:None),SimpleNamespace(call=call))
+        self.assertFalse(any(c in ('quit','cont','stop') for c,_ in calls))
+        keys=[a['events'][0]['data']['down'] for c,a in calls if c=='input-send-event' and a['events'][0]['type']=='key']
+        self.assertEqual(keys,[True,False,True,False])
+        self.assertFalse(json.loads((out/'observation-ended.json').read_text())['physical_visual_verified'])
 
     def test_affinity_uses_stopped_owned_qmp_identities(self):
         from types import SimpleNamespace
