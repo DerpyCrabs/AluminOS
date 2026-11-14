@@ -585,3 +585,28 @@ fn immediate_corruption_stops_before_the_next_stage() {
         assert_eq!(trace.borrow().polls,bad);
     }
 }
+
+#[test]
+fn ready_file_data_completes_without_artificial_scheduler_turn() {
+    let (mut handle,trace)=open_handle();
+    trace.borrow_mut().immediate=true;
+    handle.read_at(0,4096).unwrap();
+    let before=trace.borrow().polls;
+    assert_eq!(handle.poll_read().unwrap(),Some(vec![b'A';4096]));
+    // At most the external extent leaf and its data, both immediately ready.
+    assert!(trace.borrow().polls<=before+2);
+}
+
+#[test]
+fn pending_file_data_is_not_busy_polled() {
+    let (mut handle,trace)=open_handle();
+    handle.read_at(0,4096).unwrap();
+    let before=trace.borrow().polls;
+    assert!(handle.poll_read().unwrap().is_none());
+    assert_eq!(trace.borrow().polls,before+1);
+    // Completing a node can submit data, but stops on its first pending poll.
+    let before=trace.borrow().polls;
+    let result=handle.poll_read().unwrap();
+    assert!(trace.borrow().polls<=before+2);
+    if result.is_none() {assert_eq!(handle.poll_read().unwrap(),Some(vec![b'A';4096]));}
+}

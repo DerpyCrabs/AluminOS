@@ -156,7 +156,7 @@ impl<D:BlockDevice> InspectFile<D> {
         }
     }
 }
-#[derive(Clone,Copy)]
+#[derive(Clone,Copy,PartialEq,Eq)]
 enum Pending {Node(u64),Data(u64,u32)}
 struct Reading<D:BlockDevice> {
     device:D,inode:Inode,ranges:ReservedRanges,root_depth:u32,depth:u32,parent:u32,logical:u32,
@@ -172,6 +172,19 @@ impl<D:BlockDevice> Reading<D> {
         self.reserved.push((first,end));Ok(())
     }
     fn poll(&mut self)->Result<Option<FileEvent>,Error> {
+        // A submitted read may already be in the block cache. Advance its
+        // completion without forcing a scheduler turn, but never poll an
+        // unchanged pending operation twice. Five extent levels plus data
+        // bound the work; a returned chunk still yields to the caller.
+        for _ in 0..7 {
+            let before=(self.pending,self.depth,self.logical);
+            let result=self.advance()?;
+            if result.is_some() {return Ok(result)}
+            if before==(self.pending,self.depth,self.logical) {return Ok(None)}
+        }
+        Ok(None)
+    }
+    fn advance(&mut self)->Result<Option<FileEvent>,Error> {
         let offset=u64::from(self.logical)*4096;
         if offset>=self.inode.size {return Ok(Some(FileEvent::End));}
         if let Some(pending)=self.pending {
