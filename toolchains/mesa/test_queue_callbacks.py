@@ -50,7 +50,9 @@ struct nvkmd_ctx_exec {uint64_t addr,size_B;bool incomplete,no_prefetch;};
 struct vk_object_base {int unused;};
 struct aluminos_nvk_exec {uint64_t address,bytes;bool incomplete,no_prefetch;};
 struct aluminos_nvk_event_handle {void *owner;const struct aluminos_nvk_completion_event *ops;};
+struct aluminos_nvk_memory {uint64_t id,size;};
 struct aluminos_nvk_memory_ops {
+ VkResult (*free)(void *,uint64_t);
  VkResult (*execute_begin)(void *,const struct aluminos_nvk_exec *,uint32_t,uint64_t *);
  VkResult (*video_begin)(void *,const struct aluminos_nvk_exec *,uint32_t,uint64_t *);
  VkResult (*execute_poll)(void *,uint64_t);
@@ -84,12 +86,13 @@ def production_source(source):
     def section(start, end):
         return source[source.index(start):source.index(end)]
     return '\n'.join([
-        section('#define NATIVE_PENDING_CAPACITY', 'struct native_memory {'),
+        section('#define NATIVE_PENDING_CAPACITY', 'struct native_binding {'),
         section('struct native_binding {', '/* nvkmd exposes pointers'),
         section('static struct native_device *device(', 'VkResult aluminos_nvk_video_class('),
-        section('static void lock_views(', 'VkResult aluminos_nvk_completion_acquire('),
+        section('static struct native_memory *memory(', 'VkResult aluminos_nvk_completion_acquire('),
         section('static uint64_t queue_epoch(', 'VkResult aluminos_nvk_enable_async('),
-        section('VkResult aluminos_nvk_pending_submission(', 'static void free_memory('),
+        section('VkResult aluminos_nvk_pending_submission(', 'static VkResult map_memory('),
+        section('static bool service_retirement(', '/* The worker owns no queue/address lock.'),
         section('static VkResult context_sync(', 'static VkResult context_wait('),
         section('struct native_references {', 'static void context_destroy('),
         section('struct queued_fixture {', '/* Exercise eight immutable GR/compute/CE'),
@@ -113,7 +116,8 @@ class QueueCallbacks(unittest.TestCase):
         for name in ['vk_sync.h', 'vk_device.h', 'util/cnd_monotonic.h', 'util/timespec.h']:
             (out / name).write_text('#include "runtime.h"\n')
         (out / 'test.c').write_text(SHIM + production_source(source) +
-            '\nint main(void) {return qualify_queued_callbacks(false) && qualify_queued_callbacks(true) ? 0 : 1;}\n')
+            (ROOT / 'toolchains/mesa/fixtures/scene/deferred_reclaim.c').read_text() +
+            '\nint main(void) {qualify_deferred_reclaim();return qualify_queued_callbacks(false) && qualify_queued_callbacks(true) ? 0 : 1;}\n')
         with (out / 'build.log').open('w') as log:
             subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
                             '-Wno-unused-parameter', '-pthread', '-D_POSIX_C_SOURCE=200809L',

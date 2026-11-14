@@ -18,6 +18,8 @@ struct native_physical {
    atomic_bool active, lost;
 };
 #define NATIVE_PENDING_CAPACITY 8
+#define NATIVE_GARBAGE_COUNT 64
+#define NATIVE_GARBAGE_BYTES (UINT64_C(16) * 1024 * 1024)
 struct native_pending {
    uint64_t serial, cookie;
    bool video;
@@ -44,6 +46,9 @@ struct native_device {
    struct native_pending pending[NATIVE_PENDING_CAPACITY];
    unsigned pending_head, pending_length;
    struct list_head views;
+   struct native_memory *garbage;
+   size_t garbage_count;
+   uint64_t garbage_bytes;
 };
 struct native_context {struct nvkmd_ctx base; uint64_t last_serial; bool video;};
 struct native_memory {
@@ -51,6 +56,7 @@ struct native_memory {
    struct nvkmd_va address;
    struct aluminos_nvk_memory allocation;
    bool scanout, tiled;
+   struct native_memory *garbage_next;
 };
 struct native_binding {
    uint64_t offset, size, memory_offset;
@@ -96,6 +102,29 @@ static void release_refs(struct native_device *d,struct retired_refs refs)
 }
 static void lock_queue(struct native_device *d) {if (mtx_lock(&d->queue_mutex) != thrd_success) abort();}
 static void unlock_queue(struct native_device *d) {if (mtx_unlock(&d->queue_mutex) != thrd_success) abort();}
+/* Final unref revokes client identity, but the owner keeps VA/backing until
+ * this serialized VM-idle boundary. The intrusive list needs no allocation.
+ * Lost devices quarantine physical storage in the Rust owner; only dead host
+ * wrappers may be released here. Never publish free capacity on a failed free. */
+static VkResult reclaim_locked(struct native_device *d)
+{
+   assert(!d->pending_length);
+   while (d->garbage) {
+      struct native_memory *m=d->garbage;
+      if (!d->lost && d->callbacks.free(d->owner,m->allocation.id)!=VK_SUCCESS)
+         d->lost=true;
+      d->garbage=m->garbage_next;
+      assert(d->garbage_count && d->garbage_bytes>=m->allocation.size);
+      d->garbage_count--; d->garbage_bytes-=m->allocation.size;
+      simple_mtx_destroy(&m->base.map_mutex);
+      free(m);
+   }
+   return d->lost ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+}
+static bool reclaim_pressure(struct native_device *d)
+{
+   return d->garbage_count>=NATIVE_GARBAGE_COUNT || d->garbage_bytes>=NATIVE_GARBAGE_BYTES;
+}
 /* queue_mutex covers engine selection, observation and cookie-to-Mesa mapping.
  * Cache one authoritative observation across retirement of its entire prefix. */
 static VkResult refresh_gr_locked(struct native_device *d)
@@ -171,8 +200,8 @@ static void wait_queue_progress(struct native_device *d,uint64_t epoch,bool noti
          atomic_fetch_add(&d->notification_watchdogs,1);
    } else thrd_yield();
 }
-/* Success returns holding queue_mutex. Destruction runs outside this lock:
- * the last memory reference may itself enter_idle before freeing its backing. */
+/* Success returns holding queue_mutex. Reference destructors run outside it;
+ * their final unref transfers backing into the retirement list. */
 static VkResult enter_idle(struct native_device *d)
 {
    for (;;) {
@@ -183,12 +212,16 @@ static VkResult enter_idle(struct native_device *d)
       struct retired_refs retired={0};
       VkResult result=poll_queue_locked(d,&retired,true);
       bool empty=!d->pending_length;
-      if (result==VK_SUCCESS && empty && !retired.items) return VK_SUCCESS;
+      if (empty && !retired.items) {
+         VkResult reclaimed=reclaim_locked(d);
+         if (result==VK_SUCCESS && reclaimed==VK_SUCCESS) return VK_SUCCESS;
+         unlock_queue(d);return VK_ERROR_DEVICE_LOST;
+      }
       bool ready_advanced=d->ready_serial!=old_ready;
       unlock_queue(d);
       if (ready_advanced && d->event.ops) d->event.ops->notify(d->event.owner);
       release_refs(d,retired);
-      if (result!=VK_SUCCESS && result!=VK_NOT_READY && empty) return result;
+      /* On loss, drain remaining host refs and quarantined wrappers as well. */
       if (result==VK_NOT_READY) wait_queue_progress(d,epoch,notified);
    }
 }
@@ -199,7 +232,8 @@ static VkResult enter_execution(struct native_device *d,bool video)
    for (;;) {
       uint64_t epoch=queue_epoch(d);
       lock_queue(d);
-      if (!d->lost && d->pending_length<NATIVE_PENDING_CAPACITY &&
+      if (!d->pending_length) reclaim_locked(d);
+      if (!d->lost && !reclaim_pressure(d) && d->pending_length<NATIVE_PENDING_CAPACITY &&
           (!d->pending_length || (!video && !d->pending[d->pending_head].video)))
          return VK_SUCCESS;
       bool notified=d->event.ops && d->pending_length;
@@ -273,12 +307,24 @@ VkResult aluminos_nvk_pending_submission(struct nvkmd_dev *dev, uint64_t *serial
 static void free_memory(struct nvkmd_mem *m)
 {
    struct native_device *d = device(m->dev);
-   if (enter_idle(d) == VK_SUCCESS) {
-      if (d->callbacks.free(d->owner, memory(m)->allocation.id) != VK_SUCCESS) d->lost = true;
-      unlock_queue(d);
-   } /* Failed GPU backing remains quarantined by its native owner. */
-   simple_mtx_destroy(&m->map_mutex);
-   free(memory(m));
+   if (!d->irq_started) {
+      /* Synchronous component users have no independently retained worker. */
+      if (enter_idle(d)==VK_SUCCESS) {
+         if (d->callbacks.free(d->owner,memory(m)->allocation.id)!=VK_SUCCESS) d->lost=true;
+         unlock_queue(d);
+      }
+      simple_mtx_destroy(&m->map_mutex);free(memory(m));return;
+   }
+   lock_queue(d);
+   struct native_memory *dead=memory(m);
+   assert(UINT64_MAX-d->garbage_bytes>=dead->allocation.size);
+   dead->garbage_next=d->garbage;d->garbage=dead;
+   d->garbage_count++;d->garbage_bytes+=dead->allocation.size;
+   unlock_queue(d);
+   /* Retained worker is also woken when there will be no further submission.
+    * Submission pressure closes admission; allocations already enter_idle.
+    * Concurrent final-unrefs consume only already-admitted backing/objects. */
+   d->irq_event.ops->notify(d->irq_event.owner);
 }
 static VkResult map_memory(struct nvkmd_mem *m, struct vk_object_base *log,
                           enum nvkmd_mem_map_flags flags, void *fixed, void **out)
@@ -1032,6 +1078,25 @@ static VkResult create_context(struct nvkmd_dev *dev, struct vk_object_base *log
    ((struct native_context *)ctx)->video = video;
    device(dev)->contexts++; *out = ctx; return VK_SUCCESS;
 }
+/* Observe FIFO retirement independently of clients. Unrefs are outside the
+ * queue lock, and may enqueue more garbage; loop again before deciding idle. */
+static bool service_retirement(struct native_device *d)
+{
+   for (unsigned i=0;i<=NATIVE_PENDING_CAPACITY;i++) {
+      struct retired_refs refs={0};
+      lock_queue(d);
+      uint64_t ready=d->ready_serial;
+      (void)poll_queue_locked(d,&refs,true);
+      bool pending=d->pending_length!=0;
+      bool advanced=d->ready_serial!=ready;
+      if (!pending && !refs.items) reclaim_locked(d);
+      unlock_queue(d);
+      if (advanced && d->event.ops) d->event.ops->notify(d->event.owner);
+      release_refs(d,refs);
+      if (!refs.items) return pending;
+   }
+   return true;
+}
 /* The worker owns no queue/address lock. It drains late source latches even
  * when clients have already observed completion and stopped polling receipts.
  * All MMIO still runs through the serialized creating-home owner callback. */
@@ -1048,7 +1113,10 @@ static int service_interrupts(void *context)
          atomic_store(&d->lost,true);d->event.ops->notify(d->event.owner);return 0;
       }
       if (flags){d->irq_drains++;d->event.ops->notify(d->event.owner);}
-      d->irq_event.ops->wait(d->irq_event.owner,epoch,UINT64_MAX);
+      bool pending=service_retirement(d);
+      uint64_t now=os_time_get_nano();
+      uint64_t deadline=pending && now<=UINT64_MAX-UINT64_C(100000000) ? now+UINT64_C(100000000) : UINT64_MAX;
+      d->irq_event.ops->wait(d->irq_event.owner,epoch,deadline);
    }
 }
 static void stop_interrupts(struct native_device *d)
@@ -1063,9 +1131,12 @@ static void stop_interrupts(struct native_device *d)
 static void destroy_device(struct nvkmd_dev *dev)
 {
    if (enter_idle(device(dev)) == VK_SUCCESS) unlock_queue(device(dev));
-   assert(list_is_empty(&dev->mems) && list_is_empty(&device(dev)->views) && device(dev)->contexts == 0);
    struct native_physical *p = (struct native_physical *)dev->pdev;
    stop_interrupts(device(dev));
+   /* Joining the producer closes the final enqueue/reclaim race. */
+   if (enter_idle(device(dev))==VK_SUCCESS) unlock_queue(device(dev));
+   assert(list_is_empty(&dev->mems) && list_is_empty(&device(dev)->views) && device(dev)->contexts == 0);
+   assert(!device(dev)->garbage && !device(dev)->garbage_count && !device(dev)->garbage_bytes);
    fprintf(stderr,"AluminOS: GPU queue notifications waits=%llu watchdogs=%llu\n",
       (unsigned long long)atomic_load(&device(dev)->notification_waits),
       (unsigned long long)atomic_load(&device(dev)->notification_watchdogs));
