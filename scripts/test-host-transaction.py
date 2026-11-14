@@ -65,7 +65,7 @@ fn main(){
         parent=ROOT/'target/host-transaction-tests';parent.mkdir(parents=True,exist_ok=True)
         with tempfile.TemporaryDirectory(dir=parent) as directory:
             out=Path(directory);(out/'main.rs').write_text(program)
-            subprocess.run([os.environ.get('RUSTC',str(Path.home()/'.cargo/bin/rustc')),'--edition=2024',str(out/'main.rs'),'-o',str(out/'test')],check=True)
+            subprocess.run([os.environ.get('RUSTC') or 'rustc','--edition=2024',str(out/'main.rs'),'-o',str(out/'test')],check=True)
             subprocess.run([str(out/'test')],check=True)
 
 if __name__=='__main__':unittest.main()

@@ -1,7 +1,7 @@
 import unittest
 import tempfile
 from pathlib import Path
-from target_nvk import adapt, file_list, replace_once, native_fourcc, nvk_command, verify_no_kernel_winsys, native_build_id
+from target_nvk import adapt, file_list, replace_once, native_fourcc, nvk_command, verify_no_kernel_winsys, native_build_id, native_cache_header
 
 
 class NativeNvkSources(unittest.TestCase):
@@ -30,6 +30,20 @@ class NativeNvkSources(unittest.TestCase):
             self.assertNotEqual(before_header, native_build_id(a))
             (a / 'sources.json').write_text('{"sha": "updated"}')
             self.assertNotEqual(original, native_build_id(a))
+
+    def test_architecture_fence_is_selected_explicitly_and_part_of_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            header = native_cache_header(root, 'x86_64')
+            header.parent.mkdir(parents=True)
+            header.write_text('first fence')
+            source = root / 'toolchains/mesa'
+            source.mkdir(parents=True)
+            before = native_build_id(source, header)
+            header.write_text('changed fence')
+            self.assertNotEqual(before, native_build_id(source, header))
+            with self.assertRaisesRegex(ValueError, 'not qualified'):
+                native_cache_header(root, 'aarch64')
 
     def test_instance_owns_native_context(self):
         result = adapt('nvk_instance.h', '// SPDX-License-Identifier: MIT\nstruct x {\n   struct vk_instance vk;\n};')

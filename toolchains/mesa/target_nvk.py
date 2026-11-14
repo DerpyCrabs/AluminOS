@@ -19,7 +19,15 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def native_build_id(root):
+def native_cache_header(repository, target):
+    # Native NVK currently has an x86_64 SDK/ELF contract. Do not silently
+    # compile a weaker generic fence for an unqualified architecture.
+    if target != 'x86_64':
+        raise ValueError('native NVK cache ordering is not qualified for ' + target)
+    return repository / 'arch/x86_64/nvk_native_cache.h'
+
+
+def native_build_id(root, cache_header=None):
     # Include pinned dependencies and all native adapters, in stable path order.
     digest = hashlib.sha256()
     paths = list(root.iterdir()) + list((root / "native").rglob("*.rs")) + list((root / "fixtures").rglob("*"))
@@ -29,6 +37,11 @@ def native_build_id(root):
             digest.update(path.relative_to(root).as_posix().encode() + b'\0')
             digest.update(len(data).to_bytes(8, 'little'))
             digest.update(data)
+    cache_header = cache_header or native_cache_header(Path(__file__).resolve().parents[2], 'x86_64')
+    data = cache_header.read_bytes()
+    digest.update(b'arch/x86_64/nvk_native_cache.h\0')
+    digest.update(len(data).to_bytes(8, 'little'))
+    digest.update(data)
     return digest.digest()
 
 
@@ -199,11 +212,12 @@ def run(work, sdk, env):
     write_changed(out / 'nil.h', b'#include "drm-uapi/drm_fourcc.h"\n' +
                   (work / 'target-nak-c/nil.h').read_bytes())
     generate_header(work)
-    write_changed(out / 'nvk_native_cache.h', Path(__file__).with_name('nvk_native_cache.h').read_bytes())
+    cache_header = native_cache_header(Path(__file__).resolve().parents[2], 'x86_64')
+    write_changed(out / 'nvk_native_cache.h', cache_header.read_bytes())
     write_changed(out / 'nvk_native_memory.h', Path(__file__).with_name('nvk_native_memory.h').read_bytes())
     write_changed(out / 'nvk_native_exec_batch.h', Path(__file__).with_name('nvk_native_exec_batch.h').read_bytes())
     write_changed(out / 'nvk_native.h', Path(__file__).with_name('nvk_native.h').read_bytes())
-    build_id = native_build_id(Path(__file__).parent)
+    build_id = native_build_id(Path(__file__).parent, cache_header)
     write_changed(out / 'nvk_native_build_id.h',
                   ('static const uint8_t native_build_id[] = {' + ','.join(map(str, build_id)) + '};\n').encode())
     shader_header = '#include <stdint.h>\n'

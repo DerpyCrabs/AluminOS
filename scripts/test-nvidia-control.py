@@ -10,7 +10,9 @@ demand=(ROOT/'kernel/src/nvidia_display.rs').read_text().split('#[derive(Default
 shutdown=(ROOT/'kernel/src/nvidia_retained_shutdown.rs').read_text()
 shutdown=shutdown[shutdown.index('impl RetainedControl {'):shutdown.index('impl RetainedDisplay {')]
 render=(ROOT/'kernel/src/nvidia_retained_render.rs').read_text()
-poll=render[render.index('    pub fn render_poll_scanout('):render.index('    pub fn render_memory_map(')]
+poll=render[render.index('    pub fn render_poll_scanout('):render.index('    pub fn render_pool_open(')]
+# Keep the tested method only, excluding the following method's documentation.
+poll=poll[:poll.rindex('\n    }')+6]
 render=render[render.index('fn render_control('):render.index('    /// Native device callbacks')]
 fixture=r'''
 #![allow(dead_code)]
