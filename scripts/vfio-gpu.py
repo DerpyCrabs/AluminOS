@@ -1530,6 +1530,18 @@ def root_disk_arguments(path):
             '-device', 'virtio-blk-pci,disable-legacy=on,disable-modern=off,drive=rootfs']
 
 
+def qemu_block_trace_arguments(directory, root_volume):
+    """Host block-request evidence only for the existing vkQuake timing mode."""
+    if root_volume is None or not (root_volume.game and root_volume.gpu_timing):
+        return []
+    events = directory/'qemu-block-events'
+    events.write_text('virtio_blk_handle_read\nvirtio_blk_rw_complete\nvirtio_blk_req_complete\n')
+    # QEMU owns the backend output; retain it beside command.json and serial.log.
+    # The pinned QEMU log trace backend adds request timestamps only when
+    # message_with_timestamp is enabled; event order alone cannot time I/O.
+    return ['-msg', 'timestamp=on', '-trace', f'events={events},file={directory}/qemu-block.trace']
+
+
 def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None):
     import shutil
     directory.mkdir()
@@ -1600,6 +1612,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         if root_volume is None: raise RuntimeError('browser requires its owned persistent root volume')
         root_volume.prepare_boot(esp,directory)
         args += root_volume.arguments()
+    args += qemu_block_trace_arguments(directory, root_volume)
     (directory/'command.json').write_text(json.dumps(args, indent=2))
     qmp = None
     with (directory/'qemu.stderr.log').open('w') as err, (directory/'qmp.jsonl').open('w') as log:

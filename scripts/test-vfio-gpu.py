@@ -52,6 +52,29 @@ class BrowserCycles(unittest.TestCase):
             with self.subTest(args=args),self.assertRaises(ValueError):v.gpu_cycle_count(*args)
 
 
+class BlockTraceArguments(unittest.TestCase):
+    def test_only_native_game_timing_selects_block_tracing(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temp:
+            directory=Path(temp)
+            for volume in [None, SimpleNamespace(game=False,gpu_timing=False),
+                           SimpleNamespace(game=False,gpu_timing=True),
+                           SimpleNamespace(game=True,gpu_timing=False)]:
+                with self.subTest(volume=volume):
+                    self.assertEqual(v.qemu_block_trace_arguments(directory,volume),[])
+                    self.assertEqual(list(directory.iterdir()),[])
+
+    def test_diagnostic_writes_exact_events_and_invocation_paths(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temp:
+            directory=Path(temp)/'cycle-1';directory.mkdir()
+            args=v.qemu_block_trace_arguments(directory,SimpleNamespace(game=True,gpu_timing=True))
+            self.assertEqual(args,['-msg','timestamp=on','-trace',f'events={directory}/qemu-block-events,file={directory}/qemu-block.trace'])
+            self.assertEqual((directory/'qemu-block-events').read_text().splitlines(),
+                ['virtio_blk_handle_read','virtio_blk_rw_complete','virtio_blk_req_complete'])
+            self.assertEqual(list(directory.iterdir()),[directory/'qemu-block-events'])
+
+
 class AssignmentTests(unittest.TestCase):
     def test_basic_browser_exits_only_after_motion_input_and_optional_shutdown(self):
         import sys
