@@ -2409,7 +2409,7 @@ struct RetainedOutput {
 /// Hardware completion remains independently validated before reuse.
 #[cfg(not(test))]
 struct RetainedOutputIrq {
-    route:crate::pci_device::MsiRoute,vector:u32,display_vector:u32,render_vector:Option<u32>,render_logged:bool,logged:bool,display_logged:bool,
+    route:crate::pci_device::MsiRoute,vector:u32,display_vector:u32,render_vector:Option<u32>,video_vector:Option<u32>,render_logged:bool,logged:bool,display_logged:bool,
     _saved_top:u32,_saved_leaf:[u32;8],
 }
 #[cfg(not(test))]
@@ -2430,7 +2430,7 @@ impl RetainedOutputIrq {
         }
         let route=device.enable_msi(domain)?;
         regs.write32(0x608,(1u32<<(vector/64))|(1u32<<(display_vector/64)))?;
-        Ok(Self {route,vector,display_vector,render_vector:None,render_logged:false,logged:false,display_logged:false,_saved_top:top,_saved_leaf:saved})
+        Ok(Self {route,vector,display_vector,render_vector:None,video_vector:None,render_logged:false,logged:false,display_logged:false,_saved_top:top,_saved_leaf:saved})
     }
     fn enable_render(&mut self,device:&crate::pci_device::Device<'_>,vector:u32)->Result<(),Error> {
         use aluminos_acpi::host::HostError;
@@ -2441,6 +2441,23 @@ impl RetainedOutputIrq {
         regs.write32(bank*4,bit)?;regs.write32(0x200+bank*4,bit)?;
         regs.write32(0x608,top|(1u32<<(vector/64)))?;
         self.render_vector=Some(vector);Ok(())
+    }
+    fn enable_video(&mut self,device:&crate::pci_device::Device<'_>,vector:u32)->Result<(),Error> {
+        use aluminos_acpi::host::HostError;
+        if vector>=256 || vector==self.vector || vector==self.display_vector || self.render_vector==Some(vector) || self.video_vector.is_some() {return Err(HostError::Invalid.into());}
+        let bank=vector as usize/32;let bit=1u32<<(vector%32);
+        let mut regs=device.bar_window(0,0xb81000,4096)?;
+        let top=regs.read32(0x608)?;
+        regs.write32(bank*4,bit)?;regs.write32(0x200+bank*4,bit)?;
+        regs.write32(0x608,top|(1u32<<(vector/64)))?;
+        self.video_vector=Some(vector);Ok(())
+    }
+    fn acknowledge_video(&self,device:&crate::pci_device::Device<'_>)->Result<(),Error> {
+        let Some(vector)=self.video_vector else{return Ok(());};
+        let bank=vector as usize/32;let bit=1u32<<(vector%32);
+        let mut regs=device.bar_window(0,0xb81000,4096)?;
+        if regs.read32(bank*4)?&bit!=0 {regs.write32(bank*4,bit)?;let _=regs.read32(bank*4)?;}
+        Ok(())
     }
     fn acknowledge_render(&mut self,device:&crate::pci_device::Device<'_>)->Result<(),Error> {
         let Some(vector)=self.render_vector else {return Ok(());};
@@ -2823,7 +2840,7 @@ impl RetainedDisplay {
             drop(display);
             let mut regs=self.copy.device.bar_window(0,0xb81000,4096)?;
             for (vector,flag) in [(Some(irq.vector),2),(irq.render_vector,1),
-                (Some(irq.display_vector),4)] {
+                (Some(irq.display_vector),4),(irq.video_vector,8)] {
                 let Some(vector)=vector else{continue;};
                 let bank=vector as usize/32;let bit=1u32<<(vector%32);
                 if regs.read32(bank*4)?&bit!=0 {

@@ -17,7 +17,9 @@ Both direct and scene presentation snapshot the event before checking GPU and
 display progress. Normal pending work parks; the bounded timeout is a watchdog.
 An observer that retires work publishes progress outside queue locks, so another
 waiter does not depend on a later hardware interrupt for an already observed
-transition. NVDEC still requires a separate completion producer.
+transition. NVDEC appends a host semaphore acquire and non-stall IRQ after its
+release; firmware supplies the decoder runlist's notification vector. Its
+fence and FIFO retirement remain independently authoritative.
 
 The retained device owns a bounded registration. Its event contains only an
 atomic epoch, a closed flag and a scheduler wait token. Foreground IRQ service
@@ -67,6 +69,11 @@ failure is preserved under `run.Zqii7Gtu/`; no plateau threshold was relaxed.
 Rebuild the matching probe runtime with `scripts/remote.sh engine-build --runner
 spark-2 --target x86_64 --case mesa-nvidia`, then use its printed manifest for
 the normal Mesa build and VFIO run.
+
+NVDEC notification integration passed the H.264 exact NV12 readback, mixed
+GR/NVDEC ordering, compositor lifecycle and shutdown gates in
+`target/remote-evidence/mind/run.1YO0s4hx/`. Queue notification watchdogs did not
+fire in that run; this does not replace the browser video regression.
 
 The independent focused review covered the seven added unsafe blocks and their
 live-lease/serialized-callback contracts. The lexical inventory additionally

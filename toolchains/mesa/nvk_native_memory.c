@@ -32,6 +32,7 @@ struct native_device {
    atomic_bool irq_stop;
    bool irq_started;
    uint64_t irq_calls,irq_drains;
+   atomic_uint_fast64_t notification_waits,notification_watchdogs;
    void *owner;
    struct aluminos_nvk_memory_ops callbacks;
    atomic_bool lost;
@@ -116,7 +117,7 @@ static VkResult poll_queue_locked(struct native_device *d, struct retired_refs *
  * before the authoritative receipt poll; wait rechecks the epoch before
  * parking. No queue mutex or retired references survive the wait.
  * The timeout is a device-loss watchdog, not normal completion polling.
- * NVDEC still needs its own completion producer before it can use this event. */
+ * GR and NVDEC both publish ordered host non-stall notifications. */
 VkResult aluminos_nvk_completion_acquire(struct nvkmd_dev *dev,struct aluminos_nvk_event_handle *out)
 {
    if (!out) return VK_ERROR_INITIALIZATION_FAILED;
@@ -134,7 +135,10 @@ static void wait_queue_progress(struct native_device *d,uint64_t epoch,bool noti
    if (notified) {
       uint64_t now=os_time_get_nano();
       uint64_t deadline=now>UINT64_MAX-UINT64_C(100000000) ? UINT64_MAX : now+UINT64_C(100000000);
+      atomic_fetch_add(&d->notification_waits,1);
       d->event.ops->wait(d->event.owner,epoch,deadline);
+      if(d->event.ops->snapshot(d->event.owner)==epoch && (uint64_t)os_time_get_nano()>=deadline)
+         atomic_fetch_add(&d->notification_watchdogs,1);
    } else thrd_yield();
 }
 /* Success returns holding queue_mutex. Destruction runs outside this lock:
@@ -144,7 +148,7 @@ static VkResult enter_idle(struct native_device *d)
    for (;;) {
       uint64_t epoch=queue_epoch(d);
       lock_queue(d);
-      bool notified=d->event.ops && d->pending_length && !d->pending[d->pending_head].video;
+      bool notified=d->event.ops && d->pending_length;
       struct retired_refs retired={0};
       VkResult result=poll_queue_locked(d,&retired);
       bool empty=!d->pending_length;
@@ -165,7 +169,7 @@ static VkResult enter_execution(struct native_device *d,bool video)
       if (!d->lost && d->pending_length<NATIVE_PENDING_CAPACITY &&
           (!d->pending_length || (!video && !d->pending[d->pending_head].video)))
          return VK_SUCCESS;
-      bool notified=d->event.ops && d->pending_length && !d->pending[d->pending_head].video;
+      bool notified=d->event.ops && d->pending_length;
       struct retired_refs retired={0};
       VkResult result=poll_queue_locked(d,&retired);
       bool empty=!d->pending_length;
@@ -1015,6 +1019,9 @@ static void destroy_device(struct nvkmd_dev *dev)
    assert(list_is_empty(&dev->mems) && list_is_empty(&device(dev)->views) && device(dev)->contexts == 0);
    struct native_physical *p = (struct native_physical *)dev->pdev;
    stop_interrupts(device(dev));
+   fprintf(stderr,"AluminOS: GPU queue notifications waits=%llu watchdogs=%llu\n",
+      (unsigned long long)atomic_load(&device(dev)->notification_waits),
+      (unsigned long long)atomic_load(&device(dev)->notification_watchdogs));
    if (device(dev)->lost) p->lost = true;
    p->active = false;
    if (device(dev)->owns_physical) free(p);
@@ -1055,6 +1062,7 @@ static VkResult create_device(struct nvkmd_pdev *pdev, struct vk_object_base *lo
       if (result==VK_SUCCESS && (!d->event.owner || !d->event.ops)) abort();
    }
    atomic_init(&d->irq_stop,false);
+   atomic_init(&d->notification_waits,0);atomic_init(&d->notification_watchdogs,0);
    if (d->event.ops && d->callbacks.service_irq) {
       VkResult result=d->callbacks.completion_event(d->owner,1,&d->irq_event);
       if (result!=VK_SUCCESS) {

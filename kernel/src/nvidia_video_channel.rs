@@ -72,6 +72,11 @@ impl RetainedDisplay {
         crate::nvidia_video::release(class_engine,va+8192,1).map_err(|_|HostError::Invalid)?;
         let reply=self.render_control(CHANNEL,0xc36f0108,&[0;4])?;
         let token=u32::from_le_bytes(reply[..4].try_into().unwrap());
+        // RAMFC non-stall routing follows the runlist engine, as for GR.
+        // MC_ENGINE_IDX_NVDEC0 is 65; obtain its actual vector from firmware.
+        let interrupts=self.render_control(self.control.subdevice,0x20800a5c,&[0;2112])?;
+        let vector=wire::notification_vector(&interrupts,65).map_err(Error::GspInit)?;
+        self.copy.irq.enable_video(self.copy.device,vector)?;
         // Publish ownership before enabling the runlist. Every failure retains backing.
         self.render.as_mut().unwrap().video=Some(VideoQueue {memory,va,cpu:cpu as usize,instance,
             class_engine,token,pending:None,fenced:false,failed:false,serial:0,put:0,next:0,entries:alloc::vec![[0;2];511]});
@@ -90,7 +95,7 @@ impl RetainedDisplay {
         let q=render.video.as_mut().ok_or(HostError::Invalid)?;
         if q.failed || q.pending.is_some() {return Err(HostError::Denied.into());}
         let serial=q.serial.checked_add(1).ok_or(HostError::Invalid)?;
-        let words=crate::nvidia_video::release(q.class_engine,q.va+8192,serial).map_err(|_|HostError::Invalid)?;
+        let words=crate::nvidia_video::completion(q.class_engine,q.va+8192,serial).map_err(|_|HostError::Invalid)?;
         let completion=crate::nvidia_gr::Push {address:q.va,bytes:(words.len()*4) as u32,incomplete:false,no_prefetch:false};
         if pushes.len()>510 {return Err(HostError::Invalid.into());}
         let count=pushes.len()+1;
@@ -155,6 +160,7 @@ impl RetainedDisplay {
         result
     }
     fn poll_video_queue(&mut self)->Result<bool,Error> {
+        self.copy.irq.acknowledge_video(self.copy.device)?;
         let q=self.render.as_mut().and_then(|r|r.video.as_mut()).ok_or(HostError::Invalid)?;
         if q.failed {return Err(HostError::Denied.into());}
         let mut pending=q.pending.take().ok_or(HostError::Invalid)?;

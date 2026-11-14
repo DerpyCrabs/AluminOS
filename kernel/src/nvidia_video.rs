@@ -21,6 +21,18 @@ pub fn release(class_engine:u32,address:u64,value:u32)->Result<[u32;8],Error> {
         0,(1<<20)|1])
 }
 
+/// Acquire the released value before issuing the C56F host non-stall IRQ.
+/// The interrupt is a hint; callers still acquire the fence and FIFO GET.
+pub fn completion(class_engine:u32,address:u64,value:u32)->Result<[u32;15],Error> {
+    if value==0{return Err(Error::Address);}
+    let released=release(class_engine,address,value)?;
+    let mut words=[0;15];words[..8].copy_from_slice(&released);
+    words[8..].copy_from_slice(&[(1<<29)|(4<<16)|(0x10>>2),
+        (address>>32) as u32,address as u32,value,1,
+        (1<<29)|(1<<16)|(0x20>>2),0]);
+    Ok(words)
+}
+
 fn u32_at(bytes:&[u8],offset:usize)->u32 {u32::from_le_bytes(bytes[offset..offset+4].try_into().unwrap())}
 
 /// R615 FIFO device table: return the engine descriptor and next page index.
