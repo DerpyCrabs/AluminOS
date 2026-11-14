@@ -58,12 +58,10 @@ def run(vfio,selector,esp,directory,seconds,pinning):
         # Only the guest boot protocol differs: the Linux kernel boots directly.
         for i in range(len(args)-2,0,-1):
             if args[i]=='-drive' and args[i+1].startswith('if=pflash,'):del args[i:i+2]
-        args[args.index('-smp')+1]='4'
-        args[args.index('-cpu')+1]='host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce'
+        args=vfio.uart_arguments(args,directory)
         args+=['-L',str(directory/'roms'),'-kernel',image['kernel'],'-append',
-               'root=/dev/vda rootwait rw init=/init console=ttyS0,115200 panic=-1',
-               '-drive',f'if=none,id=root,format=raw,file={writable}',
-               '-device','virtio-blk-pci,drive=root','-no-reboot']
+               'root=/dev/vda rootwait rw init=/init console=ttyS0,115200 panic=-1']
+        args += vfio.root_disk_arguments(writable)
         (directory/'command.json').write_text(json.dumps(args,indent=2))
         environment=dict(os.environ)
         for key in ('LD_PRELOAD','LD_AUDIT','LD_LIBRARY_PATH'):environment.pop(key,None)

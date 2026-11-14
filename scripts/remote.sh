@@ -212,6 +212,7 @@ if [[ -n "${7:-}" ]]; then export ALUMINOS_QEMU_PINNING="$7"; else unset ALUMINO
 if [[ -n "${6:-}" ]]; then export ALUMINOS_ARM_BROWSER_CANDIDATE="$6"; else unset ALUMINOS_ARM_BROWSER_CANDIDATE; fi
 if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/network-firmware.fd"; fi
 vfio_pinning=()
+if [[ -n "${7:-}" ]]; then vfio_pinning=(--pinning "$7"); fi
 if [[ "$2" == engine-build ]]; then
     engine_args=()
     if [[ "${5:-}" == mesa-nvidia ]]; then engine_args+=(--loop); fi
@@ -223,7 +224,7 @@ fi
 if [[ "$2" == quake-linux ]]; then
     [[ -n ${ALUMINOS_VFIO_ESP:-} ]] || { echo 'Linux comparison requires the paired AluminOS ESP launch contract'; exit 2; }
     python3 toolchains/vkquake/linux_root.py
-    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='vkQuake Linux comparison' python3 scripts/vfio-gpu.py --seconds "$4" --esp "$ALUMINOS_VFIO_ESP" --linux-game target/vkquake-linux/image.json
+    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='vkQuake Linux comparison' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --linux-game target/vkquake-linux/image.json
 fi
 if [[ "$2" == quake-linux-build ]]; then
     exec python3 toolchains/vkquake/linux.py
@@ -240,7 +241,6 @@ fi
 if [[ "$2" == fs-bench ]]; then
     exec python3 toolchains/fs-bench/run.py --timeout "$4"
 fi
-if [[ -n "${7:-}" ]]; then vfio_pinning=(--pinning "$7"); fi
 # Installation is intentionally explicit, not performed by the harness.
 if [[ "$2" == vfio || "$2" == vfio-setup ]]; then
     vfio_args=()

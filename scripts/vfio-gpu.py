@@ -436,8 +436,7 @@ class SystemVolume:
         if (info.st_dev,info.st_ino,info.st_size,info.st_mode)!=(old.st_dev,old.st_ino,old.st_size,old.st_mode):
             raise RuntimeError('browser GPT image replaced or resized')
         if ',' in str(self.boot_path):raise RuntimeError('invalid GPT path')
-        return ['-drive', f'if=none,id=rootfs,format=raw,cache=writeback,file={self.boot_path}',
-                '-device', 'virtio-blk-pci,disable-legacy=on,disable-modern=off,drive=rootfs']
+        return root_disk_arguments(self.boot_path)
 
     def verify(self, directory):
         self.arguments()
@@ -1482,16 +1481,32 @@ def hold_game_observation(directory, proc, qmp):
 
 
 def base_arguments(directory,qmp_path):
-    args = ['/usr/bin/qemu-system-x86_64', '-machine', 'q35', '-accel', 'kvm', '-cpu', 'host',
-            '-m', '1024', '-smp', '2', '-display', 'none', '-nic', 'none', '-S',
+    args = ['/usr/bin/qemu-system-x86_64', '-machine', 'q35', '-accel', 'kvm', '-cpu', 'host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce',
+            '-m', '1024', '-smp', '4', '-display', 'none', '-nic', 'none', '-S',
             '-drive', 'if=pflash,format=raw,readonly=on,file=/usr/share/edk2/x64/OVMF_CODE.4m.fd',
             '-drive', f'if=pflash,format=raw,file={directory}/VARS.fd',
             '-device', 'pcie-root-port,id=gpuport,bus=pcie.0,addr=0x2,chassis=1',
             '-device', f'vfio-pci,host={GPU},bus=gpuport,addr=0x0,multifunction=on,rombar=0',
             '-device', f'vfio-pci,host={AUDIO},bus=gpuport,addr=0x0.1',
             '-qmp', f'unix:{qmp_path},server=on,wait=off',
-            '-serial', f'file:{directory}/serial.log', '-monitor', 'none']
+            '-serial', f'file:{directory}/serial.log', '-monitor', 'none',
+            '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-no-reboot']
     return args
+
+
+def uart_arguments(args, directory):
+    run('python3', str(Path(__file__).resolve().parents[1]/'board/qemu-q35/spcr.py'), str(directory))
+    args = args.copy()
+    serial_index = args.index('-serial')
+    del args[serial_index:serial_index+2]
+    uart = (directory/'uart.args').read_text().splitlines()
+    uart[uart.index('stdio,id=uart')] = f'file,id=uart,path={directory}/serial.log'
+    return args + uart
+
+
+def root_disk_arguments(path):
+    return ['-drive', f'if=none,id=rootfs,format=raw,cache=writeback,file={path}',
+            '-device', 'virtio-blk-pci,disable-legacy=on,disable-modern=off,drive=rootfs']
 
 
 def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seconds=30, browser_animation=False, browser_windows=False, browser_observe=False, browser_scroll=False, browser_video=False, video_stability=None, root_volume=None):
@@ -1507,27 +1522,18 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     network = browser or mesa or game
     if native_probe:
         (directory/'dma-host.json').write_text(json.dumps(dma_environment(), indent=2))
-        args[args.index('-smp') + 1] = '4'
-        args[args.index('-cpu') + 1] = 'host,migratable=off,invtsc=on,vmware-cpuid-freq=on,tsc-deadline=on,enforce'
         # Native probes require the real isa-debug-exit process status.
         # -no-shutdown keeps recent QEMU alive after that shutdown request.
-        args += ['-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04', '-no-reboot']
         if browser: args += ['-no-shutdown']
         frozen = directory/'esp'
         shutil.copytree(esp, frozen)
         manifest = validate_native_esp(frozen, Path(__file__).resolve().parents[1], browser or game, mesa)
         (directory/'image-manifest.json').write_text(json.dumps(manifest, indent=2))
         esp = frozen
-        run('python3', str(Path(__file__).resolve().parents[1]/'board/qemu-q35/spcr.py'), str(directory))
-        serial_index = args.index('-serial')
-        del args[serial_index:serial_index+2]
-        uart_args = (directory/'uart.args').read_text().splitlines()
-        uart_args[uart_args.index('stdio,id=uart')] = f'file,id=uart,path={directory}/serial.log'
-        args += uart_args
+        args = uart_arguments(args, directory)
     fixture = None
     if network:
         args = browser_arguments(args, relative_pointer=game)
-        args[args.index('-smp')+1] = '4'
         root = Path(__file__).resolve().parents[1]
         pins = dict(line.split('=',1) for line in (esp/'launch-contract').read_text().splitlines() if '=' in line)
         run('python3',str(root/'toolchains/qemu/slirp/rom-snapshot.py'),str(BROWSER_ROMS),str(directory/'roms'),str(directory/'roms.json'))

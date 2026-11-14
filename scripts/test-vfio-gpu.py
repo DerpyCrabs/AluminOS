@@ -1051,6 +1051,22 @@ class AssignmentTests(unittest.TestCase):
             v.require_reserved({'drivers': {v.GPU: 'vfio-pci', v.AUDIO: 'snd_hda_intel'}})
         v.require_reserved({'drivers': {v.GPU: 'vfio-pci', v.AUDIO: 'vfio-pci'}})
 
+    def test_linux_remote_forwards_optional_pinning(self):
+        # Execute the actual remote dispatch with inert commands, never SSH/QEMU.
+        text = Path(__file__).with_name('remote.sh').read_text()
+        dispatch = text[text.index('vfio_pinning=()'):text.index('if [[ "$2" == quake-linux-build ]]')]
+        fixture = ('python3() { :; }; sudo() { printf "%s\\n" "$@"; }; '
+                   'export ALUMINOS_VFIO_ESP=/fixture/esp; ' + dispatch.replace('exec sudo', 'sudo'))
+        for pin in ('', '2,3,4,5:6'):
+            result = subprocess.run(['bash', '-c', fixture, 'fixture', '/unused',
+                                     'quake-linux', 'x86_64', '30', '', '', pin],
+                                    capture_output=True, text=True, check=True)
+            args = result.stdout.splitlines()
+            self.assertIn('--linux-game', args)
+            self.assertEqual(args.count('--pinning'), int(bool(pin)))
+            if pin:
+                self.assertEqual(args[args.index('--pinning') + 1], pin)
+
     def test_remote_rejects_unsupported_modes_before_ssh(self):
         script = str(Path(__file__).with_name('remote.sh'))
         for args in [[], ['--target', 'aarch64'],
