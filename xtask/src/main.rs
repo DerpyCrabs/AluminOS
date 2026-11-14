@@ -1513,6 +1513,9 @@ fn run() -> Result<()> {
     if action == "arch-check" {
         return architecture_check(&root);
     }
+    if action == "host-test" {
+        checked(Command::new("python3").arg("-B").arg(root.join("scripts/test-runner-spans.py")))?;
+    }
     let host_result = if action == "host-test" && selected_case==Some(ImageCase::VkQuake) {
         checked(Command::new("python3").arg("-B").arg(root.join("tests/build-pipeline/test_composition.py")))?;
         checked(Command::new("python3").arg("-B").arg(root.join("scripts/test_ext4_read_diagnostic.py")))?;

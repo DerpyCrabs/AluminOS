@@ -149,7 +149,7 @@ fi
 if [[ "$x86_smp_negative" != 0 && !( "$x86_smp_negative" == 1 && "$target" == x86_64 && "$image_case" == smp-memory ) ]]; then
     echo 'Negative shootdown requires explicit x86 smp-memory'; exit 2
 fi
-run_one() {
+run_one() (
     local arch=$1 runner remote status=0 evidence jobs=4
     local ssh_options=(-o BatchMode=yes -o ControlMaster=auto -o ControlPersist=60 -o "ControlPath=$HOME/.ssh/aluminos-%C")
     export RSYNC_RSH="ssh -o BatchMode=yes -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=$HOME/.ssh/aluminos-%C"
@@ -162,20 +162,32 @@ run_one() {
     esac
     if [[ -n "$runner_override" ]]; then runner=$runner_override; fi
     if [[ "$runner" == spark-1 ]]; then jobs=2; fi
+    mkdir -p "$root/target/remote-evidence/$runner" || return $?
+    evidence=$(mktemp -d "$root/target/remote-evidence/$runner/run.XXXXXXXX") || return $?
+    local span_clock="$root/scripts/runner-spans.py" span_start span_result
+    span_now() { python3 "$span_clock" now; }
+    span_record() { python3 "$span_clock" record "$evidence/spans.jsonl" "$1" "$2" "$3" || :; }
+    span_run() {
+        local stage=$1 started result=0
+        shift
+        started=$(span_now)
+        "$@" || result=$?
+        span_record "$stage" "$started" "$result"
+        return "$result"
+    }
+    # EXIT runs for early discovery/sync failures too; never replace their status.
+    trap 'span_result=$?; printf "%s\n" "$span_result" > "$evidence/exit-status"' EXIT
     mkdir -p "$root/target/remote-locks" || return $?
     local lock_fd
     exec {lock_fd}>"$root/target/remote-locks/$runner.lock"
-    flock "$lock_fd" || return $?
-    remote=$(ssh "${ssh_options[@]}" "$runner" 'mkdir -p "$HOME/Projects/AluminOS-build"; realpath "$HOME/Projects/AluminOS-build"') || return $?
+    span_run local_lock_wait flock "$lock_fd" || return $?
+    remote=$(span_run ssh_discovery ssh "${ssh_options[@]}" "$runner" 'mkdir -p "$HOME/Projects/AluminOS-build"; realpath "$HOME/Projects/AluminOS-build"') || return $?
     [[ "$remote" == /home/crab/Projects/AluminOS-build ]] || { echo 'Unexpected remote directory' >&2; return 1; }
     echo "Runner: $runner; checkout: $remote"
-    rsync -a --delete --stats --exclude=/.git --exclude=target/ --exclude=/artifacts/ --exclude=/.cache/ --exclude=/.venv --exclude=/__pycache__ --exclude='*.pyc' --exclude=/tests/virtio-gpu/evidence "$root/" "$runner:$remote/" || return $?
+    span_run source_rsync rsync -a --delete --stats --exclude=/.git --exclude=target/ --exclude=/artifacts/ --exclude=/.cache/ --exclude=/.venv --exclude=/__pycache__ --exclude='*.pyc' --exclude=/tests/virtio-gpu/evidence "$root/" "$runner:$remote/" || return $?
     if [[ -n "${ALUMINOS_NETWORK_CODE:-}" ]]; then
-        rsync -a --protect-args -- "$ALUMINOS_NETWORK_CODE" "$runner:$remote/network-firmware.fd" || return $?
+        span_run firmware_rsync rsync -a --protect-args -- "$ALUMINOS_NETWORK_CODE" "$runner:$remote/network-firmware.fd" || return $?
     fi
-    mkdir -p "$root/target/remote-evidence/$runner" || return $?
-    evidence=$(mktemp -d "$root/target/remote-evidence/$runner/run.XXXXXXXX")
-    mkdir -p "$evidence" || return $?
     # SSH joins command arguments into a remote shell string. Quote every slot,
     # including empty optional fields, so pinning cannot shift into candidate.
     local remote_command name argument
@@ -188,6 +200,7 @@ run_one() {
             remote_command+=$argument
         fi
     done
+    span_start=$(span_now)
     ssh "${ssh_options[@]}" "$runner" "$remote_command" <<'REMOTE' 2>&1 | tee "$evidence/session.log" || status=$?
 set -euo pipefail
 cd "$1"
@@ -301,18 +314,22 @@ if [[ "$2" == build ]]; then
 fi
 "${cargo_command[@]}" xtask "$2" --target "$3" --timeout "$4" "${case_args[@]}"
 REMOTE
+    span_record remote_execution "$span_start" "$status"
+    span_start=$(span_now)
+    local collection_status=0
     # Fetch only this invocation's results, never the accumulated run history.
     local invocation
     while IFS= read -r invocation; do
         [[ "$invocation" =~ ^run-[0-9]+-[0-9]+$ ]] || continue
         mkdir -p "$evidence/logs/$invocation"
-        rsync -a --exclude=linux-root.raw --exclude=VARS.fd --exclude=CODE.fd --exclude=build/ --exclude=source --exclude=browser-inputs/ --exclude=cxx-inputs/ --exclude=desktop-media-inputs/ --exclude=browser-kernel.elf --exclude=cxx-kernel.elf --exclude=network-firmware.fd --exclude=audio-platform.o --exclude='qemu-system-*' --exclude=qemu-roms/ "$runner:$remote/target/xtask/logs/$invocation/" "$evidence/logs/$invocation/" || status=1
+        rsync -a --exclude=linux-root.raw --exclude=VARS.fd --exclude=CODE.fd --exclude=build/ --exclude=source --exclude=browser-inputs/ --exclude=cxx-inputs/ --exclude=desktop-media-inputs/ --exclude=browser-kernel.elf --exclude=cxx-kernel.elf --exclude=network-firmware.fd --exclude=audio-platform.o --exclude='qemu-system-*' --exclude=qemu-roms/ "$runner:$remote/target/xtask/logs/$invocation/" "$evidence/logs/$invocation/" || { status=1; collection_status=1; }
     done < <(sed -n "s|^Invocation: $remote/target/xtask/logs/||p" "$evidence/session.log")
-    python3 "$root/xtask/report.py" "$evidence" --runner "$runner" --remote "$remote" --exit-code "$status" || status=1
+    span_record artifact_collection "$span_start" "$collection_status"
+    span_run report_generation python3 "$root/xtask/report.py" "$evidence" --runner "$runner" --remote "$remote" --exit-code "$status" || status=1
     echo "Evidence: $evidence (build tree: $remote)"
     exec {lock_fd}>&-
     return "$status"
-}
+)
 status=0
 if [[ "$target" == all ]]; then
     run_one aarch64 || status=1
