@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from snapshot import snapshot, verify, record
+from snapshot import verify, record
 
 
 class SnapshotTests(unittest.TestCase):
@@ -98,35 +98,23 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(source, manifest)
 
-    def test_exact_frozen_bytes_and_isolated_invocations(self):
+    def test_record_does_not_create_source_or_build_copies(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            source = root / 'project'
+            source = root/'project'
             source.mkdir()
-            (source / 'Cargo.lock').write_text('locked bytes')
-            (source / 'target').mkdir()
-            (source / 'target' / 'stale').write_text('excluded')
-            (source / '.cargo').mkdir()
-            (source / '.cargo' / 'config.toml').write_text('config bytes')
-            (source / 'kernel' / 'src' / 'target').mkdir(parents=True)
-            (source / 'kernel' / 'src' / 'target' / 'stale').write_text('excluded cargo output')
-            snapshot(source, root / 'one', root / 'one.json')
-            (source / 'Cargo.lock').write_text('changed during another invocation')
-            snapshot(source, root / 'two', root / 'two.json')
-            first = json.loads((root / 'one.json').read_text())['files']
-            self.assertEqual(first, {name: hashlib.sha256((root / 'one' / name).read_bytes()).hexdigest()
-                                     for name in ['Cargo.lock', '.cargo/config.toml']})
-            self.assertEqual((root / 'one' / 'Cargo.lock').read_text(), 'locked bytes')
-            self.assertNotEqual(first, json.loads((root / 'two.json').read_text())['files'])
-            self.assertEqual((root / 'one' / 'Cargo.lock').stat().st_mode & 0o222, 0)
-            verify(root / 'one', root / 'one.json')
-            changed = root / 'one' / 'Cargo.lock'
-            changed.chmod(0o600)
-            changed.write_text('unexpected mutation')
-            with self.assertRaises(ValueError):
-                verify(root / 'one', root / 'one.json')
-            with self.assertRaises(FileExistsError):
-                snapshot(source, root / 'one', root / 'one.json')
+            (source/'main.rs').write_text('source')
+            output = source/'target/debug/dependency'
+            output.parent.mkdir(parents=True)
+            output.write_text('reusable compiled dependency')
+            before = output.stat()
+            for name in ('one.json', 'two.json'):
+                record(source, root/name)
+                verify(source, root/name)
+            self.assertEqual(set(root.iterdir()), {source, root/'one.json', root/'two.json'})
+            self.assertEqual(output.stat().st_ino, before.st_ino)
+            self.assertEqual(output.stat().st_mtime_ns, before.st_mtime_ns)
+            self.assertEqual(set(json.loads((root/'one.json').read_text())['files']), {'main.rs'})
 
     def test_ignored_cache_roots_and_nested_outputs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -142,15 +130,15 @@ class SnapshotTests(unittest.TestCase):
                 fixture = source / path
                 fixture.parent.mkdir(parents=True, exist_ok=True)
                 fixture.write_text('deterministic fixture')
-            snapshot(source, root / 'copy', root / 'manifest.json')
+            record(source, root / 'manifest.json')
             files = json.loads((root / 'manifest.json').read_text())['files']
             self.assertEqual(set(files), {'tests/fixtures/artifacts/input', 'tests/fixtures/.cache/input'})
-            verify(root / 'copy', root / 'manifest.json')
+            verify(source, root / 'manifest.json')
             # Verification must reject symlinks in retained fixture inputs too.
-            path = root / 'copy/tests/fixtures/artifacts/input'
+            path = source / 'tests/fixtures/artifacts/input'
             path.unlink()
             path.symlink_to('/etc/passwd')
-            with self.assertRaises(ValueError): verify(root / 'copy', root / 'manifest.json')
+            with self.assertRaises(ValueError): verify(source, root / 'manifest.json')
 
     def test_rejects_external_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -159,7 +147,7 @@ class SnapshotTests(unittest.TestCase):
             source.mkdir()
             (source / 'outside').symlink_to('/etc/passwd')
             with self.assertRaises(ValueError):
-                snapshot(source, root / 'copy', root / 'manifest.json')
+                record(source, root / 'manifest.json')
 
 
 if __name__ == '__main__':

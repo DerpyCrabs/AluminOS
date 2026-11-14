@@ -1059,7 +1059,7 @@ class AssignmentTests(unittest.TestCase):
                    'export ALUMINOS_VFIO_ESP=/fixture/esp; ' + dispatch.replace('exec sudo', 'sudo'))
         for pin in ('', '2,3,4,5:6'):
             result = subprocess.run(['bash', '-c', fixture, 'fixture', '/unused',
-                                     'quake-linux', 'x86_64', '30', '', '', pin],
+                                     'quake-linux', 'x86_64', '30', '', pin],
                                     capture_output=True, text=True, check=True)
             args = result.stdout.splitlines()
             self.assertIn('--linux-game', args)

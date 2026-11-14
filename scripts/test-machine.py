@@ -1,0 +1,44 @@
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+spec=importlib.util.spec_from_file_location('machine',Path(__file__).with_name('machine.py'))
+m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+
+class Publication(unittest.TestCase):
+    def test_complete_generation_replaces_current_and_retains_previous(self):
+        with tempfile.TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)):
+            root=Path(temporary);current=root/'target/system/mind/fat';current.mkdir(parents=True)
+            (current/'kernel').write_bytes(b'old')
+            for data in (b'new',b'newer'):
+                stage=root/'stage';(stage/'fat').mkdir(parents=True)
+                (stage/'fat/kernel').write_bytes(data)
+                m.write_json(stage/'build.json',dict(files=m.digest_tree(stage/'fat')))
+                m.publish(stage)
+                self.assertTrue(current.is_symlink());self.assertEqual((current/'kernel').read_bytes(),data)
+            self.assertEqual(sorted(p.read_bytes() for p in (root/'target/system/mind/generations').rglob('kernel')),[b'new',b'newer',b'old'])
+    def test_identical_image_keeps_current_without_duplicate_generation(self):
+        with tempfile.TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)):
+            root=Path(temporary);current=root/'target/system/mind/fat';current.mkdir(parents=True)
+            (current/'kernel').write_bytes(b'same')
+            stage=root/'stage';(stage/'fat').mkdir(parents=True)
+            (stage/'fat/kernel').write_bytes(b'same')
+            receipt=dict(fat='/build/fat',files=m.digest_tree(stage/'fat'))
+            m.write_json(stage/'build.json',receipt)
+            m.publish(stage)
+            self.assertFalse(stage.exists())
+            self.assertFalse((current.parent/'generations').exists())
+            self.assertEqual((current/'kernel').read_bytes(),b'same')
+            self.assertEqual(json.loads((current.parent/'build.json').read_text()),receipt)
+    def test_incomplete_transfer_keeps_current(self):
+        with tempfile.TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)):
+            root=Path(temporary);current=root/'target/system/mind/fat';current.mkdir(parents=True)
+            (current/'kernel').write_bytes(b'old')
+            stage=root/'stage';(stage/'fat').mkdir(parents=True)
+            m.write_json(stage/'build.json',dict(files={'kernel':'missing'}))
+            with self.assertRaises(ValueError):m.publish(stage)
+            self.assertEqual((current/'kernel').read_bytes(),b'old')
+
+if __name__=='__main__':unittest.main()

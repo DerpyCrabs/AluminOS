@@ -56,14 +56,14 @@
 
 - Desktop: edit, sync and Git only. Run all builds, executable tests and VMs on
   Mind or Spark; do not launch local test binaries.
-- Build the complete Mind system with `scripts/remote.sh build --machine mind`
-  and authenticated `ALUMINOS_CURRENT_ENGINE`, `ALUMINOS_MESA_BUILD=1`,
-  `ALUMINOS_SKIA_BUILD=1` and the ordinary shell inputs. The package contains
-  Ladybird and vkQuake with one libc/SDL runtime. Spark-2 is a build runner,
-  not a different application image.
-- Run Mind's authenticated `ALUMINOS_VFIO_ESP` with `--case browser-nvidia` or
-  `--case vkquake`: these select runtime workloads from the same ELF. Initial
-  application and browser URL are trusted boot requests, not Cargo features.
+- Build and publish the complete Mind system with
+  `scripts/remote.sh build --machine mind`. The runner builds shell assets,
+  current engine, Mesa/Skia, applications and kernel incrementally and publishes
+  the resulting image to Mind. No component flags, manifest paths or manual FAT
+  transfers are needed. Spark-2 is the build runner, not another OS composition.
+- Run `scripts/remote.sh run --machine mind --case browser-nvidia` or
+  `--case vkquake`. Both consume the published `target/system/mind/fat` and
+  persistent root; cases select runtime workloads from the same ELF.
   A2000 keeps its pinned VFIO/QEMU/ROM contract; do not bypass those pins.
 - Case-specific image builds and the suite of guest images are removed from
   the runner. Other guest-machine compositions and remaining diagnostic
@@ -78,9 +78,6 @@
 - Fix recurring launch mistakes in the shared runner with regression coverage;
   do not accumulate handwritten alternative launch scripts. QEMU preflight
   must reject missing or mismatched inputs before rebuilding the browser.
-- `ALUMINOS_CURRENT_ENGINE` selects inputs at build time. A VFIO run consumes
-  the already-built `ALUMINOS_VFIO_ESP` unchanged; do not pass both selectors
-  to `run` or infer its engine revision from the build environment.
 - VFIO `--timeout` is a maximum per cycle (1..300 seconds), not a required
   observation delay. An explicit drag duration must be shorter. Choose the
   shortest bound suitable for the affected check; do not lengthen unrelated

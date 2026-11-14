@@ -181,16 +181,10 @@ fn reject_shutdown_image(stop:Option<&str>,delay:Option<&str>)->Result<()> {
     Ok(())
 }
 
-fn require_native_browser_graphics(case:ImageCase,mesa:Option<&str>,skia:Option<&str>)->Result<()> {
-    if case==ImageCase::BrowserNvidia && (mesa!=Some("1") || skia!=Some("1")) {
-        return Err("current browser-nvidia requires ALUMINOS_MESA_BUILD=1 and ALUMINOS_SKIA_BUILD=1; its compositor waits for the native Skia renderer".into());
-    }
-    Ok(())
-}
-
-fn require_current_skia(current:bool)->Result<()> {
-    if !current {return Err("Skia requires ALUMINOS_CURRENT_ENGINE; retired LibGfx adapters are removed".into());}
-    Ok(())
+fn mind_build_env(cmd: &mut Command, root: &Path, inputs: &Path) {
+    cmd.args(["--features", "machine-mind"])
+        .env("ALUMINOS_MESA_WORK", root.join("target/mesa"))
+        .env("ALUMINOS_BROWSER_INPUTS", inputs.join("browser-inputs"));
 }
 
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
@@ -199,55 +193,13 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     }
     reject_shutdown_image(env::var("ALUMINOS_MESA_STOP").ok().as_deref(),
         env::var("ALUMINOS_MESA_STOP_MS").ok().as_deref())?;
-    require_native_browser_graphics(case,env::var("ALUMINOS_MESA_BUILD").ok().as_deref(),env::var("ALUMINOS_SKIA_BUILD").ok().as_deref())?;
-    reject_fixture_image(env::var("ALUMINOS_BROWSER_FIXTURE").ok().as_deref())?;
-    match env::var("ALUMINOS_MESA_BUILD").ok().as_deref() {
-        None | Some("0") => {},
-        Some("1") if arch == Arch::X86_64 && matches!(case, ImageCase::Nvidia | ImageCase::Cxx | ImageCase::MesaNvidia | ImageCase::VkQuake | ImageCase::BrowserNvidia) => {
-            checked(Command::new("python3").args(["-B", "toolchains/mesa/build_target.py", "--work", "target/mesa"]).current_dir(root))?;
-        },
-        _ => return Err("Mesa target build requires explicit x86_64 nvidia or cxx build and selector 0 or 1".into()),
-    }
-    match env::var("ALUMINOS_SKIA_BUILD").ok().as_deref() {
-        None | Some("0") => {},
-        Some("1") if arch==Arch::X86_64 && matches!(case,ImageCase::MesaNvidia|ImageCase::BrowserNvidia) && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1") => {
-            // Skia and its adapter belong to the same authenticated current
-            // engine package; no January LibGfx archive can enter this link.
-            require_current_skia(env::var_os("ALUMINOS_CURRENT_ENGINE").is_some())?;
-        },
-        _ => return Err("Skia build requires x86 Mesa/browser-nvidia and ALUMINOS_MESA_BUILD=1".into()),
-    }
-    if matches!(case,ImageCase::MesaNvidia|ImageCase::VkQuake) && env::var("ALUMINOS_MESA_BUILD").as_deref()!=Ok("1") {return Err("mesa-nvidia requires ALUMINOS_MESA_BUILD=1".into());}
-    let nak_probe=match env::var("ALUMINOS_NAK_PROBE").ok().as_deref() {
-        None | Some("0")=>false,
-        Some("1") if arch==Arch::X86_64 && case==ImageCase::Nvidia=>true,
-        _=>return Err("NAK hardware probe requires explicit x86_64 nvidia image and selector 0 or 1".into()),
-    };
-    if nak_probe {
-        checked(Command::new("python3").args(["-B","toolchains/mesa/check_nak.py","--work","target/mesa","--export-store"]).current_dir(root))?;
-    }
-    for name in ["ALUMINOS_DERP_ORIGIN","ALUMINOS_DERP_ROOT","ALUMINOS_SHELL_INPUT","ALUMINOS_INPUT_LATENCY","ALUMINOS_PAGE_LOAD","ALUMINOS_DEADLINE_TRACE","ALUMINOS_X86_SMP_NEGATIVE","ALUMINOS_NAK_PROBE","ALUMINOS_BROWSER_FIXTURE","ALUMINOS_X86_SOFTFLOAT_NEGATIVE","ALUMINOS_AUDIO_NEGATIVE","ALUMINOS_NATIVE_IDLE_POLICY","ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS"] {
-        if env::var_os(name).is_some_and(|value| !(value == "0" && matches!(name,"ALUMINOS_DERP_ROOT"|"ALUMINOS_SHELL_INPUT"|"ALUMINOS_INPUT_LATENCY"|"ALUMINOS_PAGE_LOAD"|"ALUMINOS_DEADLINE_TRACE"|"ALUMINOS_X86_SMP_NEGATIVE"|"ALUMINOS_NAK_PROBE"|"ALUMINOS_BROWSER_FIXTURE"|"ALUMINOS_X86_SOFTFLOAT_NEGATIVE"|"ALUMINOS_AUDIO_NEGATIVE"|"ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS"))) { return Err(format!("{name} may not alter a machine image; migrate it to runtime diagnostics").into()); }
-    }
-    let variant = "mind";
-    let output = invocation.join("build").join(arch.name()).join(variant);
+    checked(Command::new("python3").args(["-B", "toolchains/mesa/build_target.py", "--work", "target/mesa"]).current_dir(root))?;
+    let output = root.join("target/system/mind/build");
     let fat = output.join("fat");
-    fs::create_dir_all(fat.join("EFI/BOOT"))?;
-    if nak_probe {
-        fs::copy(root.join("target/mesa/nak-no-std-host/compute-image.bin"),output.join("compute-image.bin"))?;
-        checked(Command::new("sha256sum").arg(output.join("compute-image.bin")))?;
-    }
-
     let efi = limine(root, arch)?;
     let mut cmd = Command::new("rustup");
-    // C/C++ uses the SysV SSE floating-point ABI. The upstream bare-metal
-    // softfloat target also exports libm names, with an incompatible ABI.
-    // Keep the existing non-native images on their original target.
-    let native_x86 = native_float_target(arch,case,
-        env::var("ALUMINOS_X86_SOFTFLOAT_NEGATIVE").ok().as_deref()==Some("1"))?;
-    let build_target = if native_x86 {
-        root.join("arch/x86_64/x86_64-unknown-none.json")
-    } else { PathBuf::from(arch.triple()) };
+    let native_x86 = true;
+    let build_target = root.join("arch/x86_64/x86_64-unknown-none.json");
     cmd.args(["run", TOOLCHAIN, "cargo"]);
     cmd.current_dir(root)
         .args([
@@ -266,27 +218,16 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     if case.uses_browser_audio() {
         audio_platform_build_env(&mut cmd,inputs,env::var("ALUMINOS_AUDIO_NEGATIVE").as_deref()==Ok("1"));
     }
-    if case==ImageCase::BrowserDesktopMedia {
-        let inputs=inputs.join("desktop-media-inputs");
-        let metadata:serde_json::Value=serde_json::from_slice(&fs::read(inputs.join("inputs.json"))?)?;
-        cmd.env("ALUMINOS_SHELL_COMPILE_COMMANDS",inputs.join("compile_commands.json"))
-            .env("ALUMINOS_SHELL_ASSETS",inputs.join("assets"))
-            .env("LD_LIBRARY_PATH",metadata["compiler_libraries"].as_str().ok_or("desktop compiler library path")?);
-    }
     if native_x86 { cmd.arg("-Zjson-target-spec"); }
     // Cargo fingerprints include target, features, flags and compiler version.
     // Keep one target directory so every check reuses unchanged dependencies.
     let cargo_target = root.join("target");
     cmd.arg("--target-dir").arg(&cargo_target);
     // Full Mind composition, independent of runtime workload selection.
-    cmd.args(["--features", "machine-mind"])
-        .env("ALUMINOS_MESA_WORK",root.join("target/mesa"));
-    if case.is_browser() {
-        cmd.env("ALUMINOS_BROWSER_INPUTS", inputs.join("browser-inputs"));
-    }
+    mind_build_env(&mut cmd, root, inputs);
     // kernel/build.rs owns architecture linker scripts and linker settings.
     fs::write(
-        output.join("build-command.txt"),
+        invocation.join("build-command.txt"),
         format!("case={case:?}\n{cmd:?}\n"),
     )?;
     checked(&mut cmd)?;
@@ -305,35 +246,28 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
             .arg(root.join("scripts/test-kernel-layout.py"))
             .arg(&kernel),
     )?;
-    if matches!(case,ImageCase::MesaNvidia|ImageCase::VkQuake) || (case==ImageCase::BrowserNvidia && env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1")) {
-        checked(Command::new("python3").arg(root.join("toolchains/mesa/check_dispatch.py")).arg(&kernel))?;
-    }
-    if matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia|ImageCase::VkQuake) {
-        let retained = invocation.join("cxx-kernel.elf");
-        fs::copy(&kernel, &retained)?;
-        let mut permissions = fs::metadata(&retained)?.permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&retained, permissions)?;
-    }
+    checked(Command::new("python3").arg(root.join("toolchains/mesa/check_dispatch.py")).arg(&kernel))?;
+    // Reuse one assembly directory. Invocation evidence retains manifests and
+    // hashes; the machine publisher owns the bootable deployment generation.
+    if output.exists() { fs::remove_dir_all(&output)?; }
+    fs::create_dir_all(fat.join("EFI/BOOT"))?;
     if case.is_browser() {
-        let retained = invocation.join("browser-kernel.elf");
-        fs::copy(&kernel, &retained)?;
-        let mut permissions = fs::metadata(&retained)?.permissions();
-        permissions.set_readonly(true);
-        fs::set_permissions(&retained, permissions)?;
-        let hashes = Command::new("sha256sum").arg(&retained).output()?;
+        let hashes = Command::new("sha256sum").arg(&kernel).output()?;
         if !hashes.status.success() { return Err("browser kernel hashing failed".into()); }
         fs::write(invocation.join("browser-kernel.sha256"), hashes.stdout)?;
         copy_browser_resources(inputs, &fat)?;
     }
     fs::copy(&kernel, fat.join("kernel"))?;
+    if case.is_browser() {
+        // Preserve the exact ELF for debugging without another physical copy.
+        // Future builds unlink assembly files before replacing them, so this
+        // immutable evidence inode remains valid after publication/rebuild.
+        fs::hard_link(fat.join("kernel"), invocation.join("browser-kernel.elf"))?;
+    }
     fs::copy(&efi, fat.join("EFI/BOOT").join(efi.file_name().unwrap()))?;
     fs::write(fat.join("limine.conf"), limine_config(arch, case))?;
-    fs::write(fat.join("launch-contract"), if env::var("ALUMINOS_X86_WALL_CLOCK").as_deref()==Ok(xtask::x86_wall_clock::SELECTOR) {
-        xtask::x86_wall_clock::CONTRACT
-    } else if env::var("ALUMINOS_LOCAL_DESKTOP").as_deref()==Ok("1") {
-        include_bytes!("../../board/qemu-q35/local-desktop-launch-contract.txt").as_slice()
-    } else if case.uses_network() { xtask::launch::network_contract_for_case(arch, case) } else { xtask::launch::contract_for_case(arch, case) })?;
+    fs::write(fat.join("launch-contract"),
+        include_bytes!("../../board/qemu-q35/browser-nvidia-launch-contract.txt"))?;
     if case.uses_network() {
         let fixture = output.join("https");
         xtask::network::prepare(&fixture)?;
@@ -345,7 +279,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
             fs::set_permissions(path, permissions)?;
         }
     }
-    // These paths belong to this invocation only; never modify a boot image.
+    // Assembly is separate from the published boot image.
     for path in [
         fat.join("kernel"),
         fat.join("launch-contract"),
@@ -936,7 +870,7 @@ fn boot_once(
     if matches!(case,ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia|ImageCase::VkQuake) {
         let mut parser = Command::new("python3");
         parser.arg(root.join("scripts/test-cxx.py")).arg(logs.join("serial.log"));
-        if env::var("ALUMINOS_MESA_BUILD").as_deref() == Ok("1") { parser.arg("--mesa"); }
+        parser.arg("--mesa");
         let result = parser.output()?;
         fs::write(logs.join("cxx-parser.stdout"), &result.stdout)?;
         fs::write(logs.join("cxx-parser.stderr"), &result.stderr)?;
@@ -1497,7 +1431,6 @@ fn run() -> Result<()> {
         _ => return Err("invalid target".into()),
     };
     if matches!(selected_case,Some(ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4))&&action!="host-test"&&current_engine.is_none(){return Err("cxx-ext4 requires an authenticated native program manifest".into());}
-    if matches!(selected_case,Some(ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4))&&env::var("ALUMINOS_MESA_BUILD").as_deref()==Ok("1"){return Err("ext4 C workload cannot be replaced by Mesa qualification".into());}
     if matches!(selected_case,Some(ImageCase::Cxx|ImageCase::ProfileExt4|ImageCase::CxxExt4|ImageCase::GitExt4|ImageCase::MesaNvidia|ImageCase::VkQuake)) && target != "x86_64" {
         return Err("cxx requires explicit --target x86_64".into());
     }
@@ -1530,6 +1463,7 @@ fn run() -> Result<()> {
             .arg(root.join("target/browser-input")).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-vfio-gpu.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/vkquake/test_prepare.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-machine.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/cxx/current/test_rebuild_engine.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/ext4/test_browser_volume.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/vkquake/test_package.py"]).current_dir(&root))?;
@@ -1766,13 +1700,13 @@ mod evidence_tests {
         }
     }
     #[test]
-    fn native_browser_graphics_rejects_missing_renderer_before_build() {
-        use super::{require_native_browser_graphics as check,ImageCase};
-        assert!(check(ImageCase::BrowserNvidia,Some("1"),Some("1")).is_ok());
-        for (mesa,skia) in [(None,None),(Some("1"),None),(Some("1"),Some("0")),(None,Some("1"))] {
-            assert!(check(ImageCase::BrowserNvidia,mesa,skia).is_err());
+    fn mind_composition_is_unconditional() {
+        let mut cmd = Command::new("cargo");
+        mind_build_env(&mut cmd, Path::new("/source"), Path::new("/inputs"));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--features", "machine-mind"]);
+        for (key, value) in [("ALUMINOS_MESA_WORK", "/source/target/mesa"), ("ALUMINOS_BROWSER_INPUTS", "/inputs/browser-inputs")] {
+            assert_eq!(cmd.get_envs().find(|(name, _)| *name == key).unwrap().1, Some(std::ffi::OsStr::new(value)));
         }
-        assert!(check(ImageCase::MesaNvidia,Some("1"),None).is_ok());
     }
 
     #[test]
@@ -1783,8 +1717,6 @@ mod evidence_tests {
             assert_eq!(pin,"qemu_smp_binary");
             assert!(standard_x86_qemu(case,|key|(key=="QEMU_NETWORK_ROOT").then(||PathBuf::from("/old"))).is_err());
         }
-        assert!(require_current_skia(true).is_ok());
-        assert!(require_current_skia(false).is_err());
         for case in [ImageCase::Browser,ImageCase::BrowserGoogle] {
             let (binary,roms,pin)=standard_x86_qemu(case,|key|(key=="HOME").then(||PathBuf::from("/runner"))).unwrap();
             assert_eq!(binary,Path::new("/runner/qemu-tsc-deadline-net-header/build/qemu-system-x86_64"));

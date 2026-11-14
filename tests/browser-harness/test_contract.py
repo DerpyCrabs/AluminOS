@@ -79,8 +79,10 @@ else:
         for retired in ('toolchains/cxx/browser-inputs.py', 'toolchains/cxx/arm-activation/browser-inputs.py'):
             self.assertNotIn(retired, source)
             self.assertFalse((ROOT/retired).exists())
-        self.assertLess(source.index('toolchains/cxx/current/freeze.py'), source.index('let fat = build(&source'))
-        self.assertIn('invocation.join("browser-kernel.elf")', source)
+        self.assertLess(source.index('toolchains/cxx/current/freeze.py'), source.index('let _fat=build(&source'))
+        self.assertIn('fs::hard_link(fat.join("kernel"), invocation.join("browser-kernel.elf"))', source)
+        self.assertIn('root.join("target/system/mind/build")', source)
+        self.assertIn('invocation.join("browser-kernel.sha256")', source)
         self.assertIn('image_files.push(fat.join("browser-resources.tar"))', source)
 
     def test_bootstrap_records_use_explicit_browser_boundary(self):
