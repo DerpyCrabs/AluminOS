@@ -23,7 +23,7 @@
  	}
  
  	if(globallyDisableBuffering || _bufmode == buffer_mode::no_buffer) {
-@@ -138,6 +140,33 @@
+@@ -138,6 +140,37 @@
  	}
  
  	__io_mode = 0;
@@ -37,15 +37,19 @@
 +		return 0;
 +	}
 +
-+	// fread() repeats this method after short reads. Bypass read-ahead for
-+	// large requests so the backend receives the full remaining length.
++	// Like glibc _IO_file_xsgetn, transfer whole buffer blocks directly.
++	// The trailing partial block takes the normal refill path on fread's
++	// next iteration, preserving useful read-ahead for subsequent reads.
 +	if(max_size >= __buffer_size) {
 +		if(int e = _write_back(); e)
 +			return e;
 +		if(int e = _reset(); e)
 +			return e;
 +		size_t io_size;
-+		if(int e = io_read(buffer, max_size, &io_size); e) {
++		size_t direct_size = max_size;
++		if(__buffer_size >= 128)
++			direct_size -= max_size % __buffer_size;
++		if(int e = io_read(buffer, direct_size, &io_size); e) {
 +			__status_bits |= __MLIBC_ERROR_BIT;
 +			return e;
 +		}

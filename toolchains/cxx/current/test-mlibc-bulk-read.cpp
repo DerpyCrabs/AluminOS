@@ -175,8 +175,14 @@ int main(int argc,char **argv){
         abstract_file f;std::vector<char> out(130000);
         CHECK(read_all(f,out.data(),out.size())==out.size());
         CHECK(std::equal(out.begin(),out.end(),f.data.begin()));
-        CHECK(f.reads.size()<=3&&f.reads.front()==out.size());
-        CHECK(f.seeks==0);return 0;
+        CHECK(f.reads==std::vector<size_t>({126976,61440,4096}));
+        CHECK(f.__valid_limit-f.__offset==4096-(130000-126976));
+        size_t calls=f.reads.size();char next[64];
+        CHECK(read_all(f,next,sizeof(next))==sizeof(next));
+        CHECK(std::equal(next,next+sizeof(next),f.data.begin()+out.size()));
+        CHECK(f.reads.size()==calls);
+        CHECK(f.seeks==0);
+        off_t at;CHECK(f.tell(&at)==0&&at==130064);return 0;
     }
     for(bool pipe:{false,true}){
         abstract_file f;if(pipe)f._type=stream_type::pipe_like;
