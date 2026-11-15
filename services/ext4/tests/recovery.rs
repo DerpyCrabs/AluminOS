@@ -2,7 +2,7 @@ use aluminos_block::{BlockDevice,Completion,Error as Io,Geometry};
 use aluminos_ext4::{InspectJournal,JournalImage,Error};
 use std::{cell::RefCell,rc::Rc,collections::BTreeMap,fs::File,io::{Read,Seek,SeekFrom}};
 #[derive(Default,Clone)]
-struct State {wait_arms:usize,wait_ready:bool,wait_fail:bool,hold_reads:bool,read_completions:usize,peak_reads:usize,large_transfers:bool,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
+struct State {read_depth:usize,wait_arms:usize,wait_ready:bool,wait_fail:bool,hold_reads:bool,read_completions:usize,peak_reads:usize,large_transfers:bool,volatile:BTreeMap<u64,Vec<u8>>,stable:BTreeMap<u64,Vec<u8>>,writes:usize,flushes:usize,polls:usize,fail_read:bool,fail_write:bool,fail_flush:bool,wrong_identity:bool,self_target:bool,primary:u8,two_blocks:bool,completed:Vec<u64>,read_counts:Vec<u32>,bad_read_identity:bool,bad_read_length:bool,header:Option<(u64,u32)>}
 enum Request {Read(u64,u32),Write(u64,Vec<u8>),Flush}
 // Ready inode stages may consume a completion and poll the next read. The
 // delayed device still forces return before a second pending poll; mutation
@@ -29,7 +29,7 @@ impl BlockDevice for Disk {
         Ok(state.wait_ready || self.queue.is_empty())
     }
     fn geometry(&self)->Geometry {Geometry{sectors:self.file.metadata().unwrap().len()/512,read_only:self.readonly}}
-    fn queue_depth(&self)->usize {4}
+    fn queue_depth(&self)->usize {let n=self.state.borrow().read_depth;if n==0{4}else{n}}
     fn max_transfer_sectors(&self)->u32 {if self.state.borrow().large_transfers{2048}else{128}}
     fn supports_flush(&self)->bool {self.flush}
     fn try_read(&mut self,sector:u64,count:u32)->Result<(),Io> {assert!(self.queue.iter().all(|r|match r{Request::Read(s,n)=>*s>=sector+u64::from(count)||sector>=*s+u64::from(*n),_=>false}),"overlapping or mixed transport read");self.reads+=1;self.state.borrow_mut().read_counts.push(count);self.queue.push(Request::Read(sector,count));let count=self.queue.iter().filter(|r|matches!(r,Request::Read(..))).count();assert!(count<=4);let mut state=self.state.borrow_mut();state.peak_reads=state.peak_reads.max(count);drop(state);self.delay=true;Ok(())}
@@ -4261,7 +4261,7 @@ fn owner_with_pending_readahead()->(aluminos_ext4::owner::Owner<Disk>,aluminos_e
 fn readahead_completed_window_survives_reopen_but_not_mutation(){
     use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
     for mutate in [false,true] {
-        let (disk,_,expected)=contiguous_regular_file_size(128*1024);
+        let (disk,state,expected)=contiguous_regular_file_size(128*1024);
         let (session,file)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
         let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
         owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
@@ -4284,19 +4284,20 @@ fn readahead_completed_window_survives_reopen_but_not_mutation(){
         session.close(file).unwrap();session.open_path("/batch-data").unwrap();
         let SessionEvent::Opened(file,_)=session_event(&mut session)else{panic!("reopen")};
         let mut owner=Owner::new(session).ok().unwrap();
+        state.borrow_mut().read_counts.clear();
         owner.submit(Request::Read{file,offset:8192,length:4096}).ok().unwrap();
         let mut replied=false;
         for _ in 0..10000 {
             owner.poll();
             if let Some((_,result))=owner.take(){
                 assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[8192..12288]));
-                assert_eq!(owner.has_background_reads(),!mutate,"only completed, uninvalidated inode history can extend a reopened stream");
                 replied=true;break
             }
         }
         assert!(replied);
         for _ in 0..10000 {if !owner.has_background_reads(){break}assert!(!owner.poll());assert!(owner.take().is_none());}
         assert!(!owner.has_background_reads());assert!(!owner.failed());
+        assert_eq!(state.borrow().read_counts.contains(&64),!mutate,"only completed, uninvalidated inode history can extend a reopened stream");
         let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
     }
 }
@@ -4312,6 +4313,8 @@ fn owner_with_pending_readahead_orphan(orphan:bool)->(aluminos_ext4::owner::Owne
         assert!(matches!(session_event(&mut session),SessionEvent::Unlinked{..}));
         session.close(root).unwrap();
     }
+    // Keep the successor queued until the demand reply for lifecycle tests.
+    state.borrow_mut().read_depth=1;
     let mut owner=Owner::new(session).ok().unwrap();
     let ticket=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
     for _ in 0..10000{
@@ -4834,4 +4837,54 @@ fn worker_quiescence_requires_background_dma_retirement(){
         assert!(worker.poll().is_none(),"speculation cannot create a client reply");
     }
     panic!("background read did not retire");
+}
+
+#[test]
+fn readahead_is_submitted_while_demand_is_still_in_flight(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state,expected)=contiguous_regular_file_size(128*1024);
+    let (session,file)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
+    let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+    state.borrow_mut().hold_reads=true;
+    state.borrow_mut().read_counts.clear();
+    let ticket=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
+    for _ in 0..100 {owner.poll();assert!(owner.take().is_none());if state.borrow().read_counts.len()==2{break}}
+    assert_eq!(state.borrow().read_counts,vec![8,32],"demand must submit first, followed by its independent successor before completion");
+    for _ in 0..20{owner.poll();assert!(owner.take().is_none());}
+    assert_eq!(state.borrow().read_counts.len(),2,"speculation remains bounded");
+    state.borrow_mut().hold_reads=false;
+    let mut replied=false;
+    for _ in 0..10000{
+        owner.poll();if let Some((id,result))=owner.take(){assert_eq!(id,ticket);assert!(!replied);replied=true;assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[..4096]));}
+        if replied&&!owner.has_background_reads(){break}
+    }
+    assert!(replied);assert!(!owner.has_background_reads());assert!(!owner.failed());
+    let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+}
+
+#[test]
+fn readahead_retains_successor_while_previous_window_owns_dma(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state,expected)=contiguous_regular_file_size(128*1024);
+    let (session,file)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
+    let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+    state.borrow_mut().hold_reads=true;state.borrow_mut().read_counts.clear();
+    let first=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
+    for _ in 0..100{owner.poll();assert!(owner.take().is_none());if state.borrow().read_counts.len()==2{break}}
+    assert_eq!(state.borrow().read_counts,vec![8,32]);
+    let second=owner.submit(Request::Read{file,offset:4096,length:4096}).ok().unwrap();
+    for _ in 0..100{owner.poll();assert!(owner.take().is_none());}
+    assert_eq!(state.borrow().read_counts.len(),2,"overlapping demand and successor must wait for retained DMA");
+    state.borrow_mut().hold_reads=false;
+    let mut replies=Vec::new();
+    for _ in 0..10000{
+        owner.poll();while let Some((id,result))=owner.take(){
+            assert!(!replies.contains(&id));let offset=if id==first{0}else{assert_eq!(id,second);4096};
+            assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[offset..offset+4096]));replies.push(id);
+        }
+        if replies.len()==2&&!owner.has_background_reads(){break}
+    }
+    assert_eq!(replies.len(),2);assert!(!owner.has_background_reads());assert!(!owner.failed());
+    assert!(state.borrow().read_counts.contains(&64),"busy predecessor must not discard the growing successor");
+    let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }

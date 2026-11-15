@@ -48,6 +48,7 @@ impl<D:BlockDevice> Batch<D>{
     fn can_submit(&self,index:usize,unsent_demand:bool)->bool{
         let lane=&self.lanes[index];
         if lane.submitted||lane.cancelled||lane.handle.reader.device.completion.is_some()||(lane.token==0&&unsent_demand){return false}
+        if lane.token==0&&self.lanes.iter().any(|other|other.token==0&&other.submitted){return false}
         let Some((sector,sectors))=lane.handle.reader.device.request else{return false};
         !self.lanes.iter().any(|other|other.submitted&&other.handle.reader.device.request.is_some_and(|(s,n)|s<sector+u64::from(sectors)&&sector<s+u64::from(n)))
     }
@@ -67,12 +68,32 @@ impl<D:BlockDevice> Batch<D>{
         self.lanes.try_reserve(1).map_err(|_|Error::Io(Io::Resources))?;
         self.ranges.try_copy()
     }
-    pub fn insert(&mut self,token:u64,index:usize,file:Parked,ranges:ReservedRanges,offset:u64,length:usize,ahead:Option<(u64,usize)>)->Result<(),Error>{
+    pub fn insert(&mut self,token:u64,index:usize,mut file:Parked,ranges:ReservedRanges,offset:u64,length:usize,ahead:Option<(u64,usize)>)->Result<(),Error>{
         if token==0{return Err(Error::State)}
+        // Prepare an independently owned snapshot before moving the demand
+        // handle. Speculation never borrows the caller or its descriptor.
+        let speculative=ahead.and_then(|(start,len)|{
+            if len==0||len>128*1024{return None}
+            Some((file.read_snapshot().ok()?,self.ranges.try_copy().ok()?,start,len))
+        });
         let port=Port{geometry:self.device.geometry(),max:self.device.max_transfer_sectors(),request:None,completion:None};
         let mut handle=resume(port,ranges,file);
         handle.read_at(offset,length)?;
-        self.lanes.push(Lane{token,index,handle,submitted:false,cancelled:false,ahead});Ok(())
+        self.lanes.push(Lane{token,index,handle,submitted:false,cancelled:false,ahead:None});
+        if let Some((snapshot,ranges,start,len))=speculative {
+            // One active speculative reader plus one waiting successor. A new
+            // hint may replace only unsubmitted work, never an owned DMA read.
+            let waiting=self.lanes.iter().position(|l|l.token==0&&!l.submitted);
+            if waiting.is_some()||self.lanes.try_reserve(1).is_ok(){
+                let port=Port{geometry:self.device.geometry(),max:self.device.max_transfer_sectors(),request:None,completion:None};
+                let mut handle=resume(port,ranges,snapshot);
+                if handle.read_at(start,len).is_ok(){
+                    let lane=Lane{token:0,index,handle,submitted:false,cancelled:false,ahead:Some((start,len))};
+                    if let Some(i)=waiting{self.lanes[i]=lane;}else{self.lanes.push(lane);}
+                }
+            }
+        }
+        Ok(())
     }
     pub fn poll(&mut self)->Result<Option<(u64,usize,Parked,ReadBuffer)>,Error>{
         if let Some(e)=self.failed{return Err(e)}
@@ -129,24 +150,13 @@ impl<D:BlockDevice> Batch<D>{
     }
     fn finish_lane(&mut self,index:usize)->Result<Option<(u64,usize,Parked,ReadBuffer)>,Error>{
         let Some(bytes)=self.lanes[index].handle.poll_read()? else{return Ok(None)};
-        let lane=self.lanes.remove(index);let (_,_,mut file)=park(lane.handle)?;
+        let lane=self.lanes.remove(index);let (_,_,file)=park(lane.handle)?;
         self.cursor=if self.lanes.is_empty(){0}else{index%self.lanes.len()};
         // Detached speculation never publishes a descriptor index: ordinary
         // close may already have removed/swapped that table entry.
         if lane.token==0 {
             if let Some((offset,length))=lane.ahead {self.completed_ahead=Some((file.inode.number,offset,length));}
             return Ok(None)
-        }
-        if let Some((offset,length))=lane.ahead {
-            if length!=0&&length<=128*1024&&!self.has_background_reads()&&self.lanes.try_reserve(1).is_ok() {
-                if let (Ok(snapshot),Ok(ranges))=(file.read_snapshot(),self.ranges.try_copy()) {
-                    let port=Port{geometry:self.device.geometry(),max:self.device.max_transfer_sectors(),request:None,completion:None};
-                    let mut handle=resume(port,ranges,snapshot);
-                    if handle.read_at(offset,length).is_ok() {
-                        self.lanes.push(Lane{token:0,index:lane.index,handle,submitted:false,cancelled:false,ahead:Some((offset,length))});
-                    }
-                }
-            }
         }
         Ok(Some((lane.token,lane.index,file,bytes)))
     }
