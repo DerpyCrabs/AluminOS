@@ -7,6 +7,15 @@ import unittest
 import trace_reader as trace
 
 class Ring(unittest.TestCase):
+    def test_block_read_phases_preserve_sector_and_payload_size(self):
+        data=self.image(5)
+        for i in range(5):
+            struct.pack_into('<7Q',data,48+i*56,i+1,900+i,87,i+1,123456,131072,i+1)
+        rows=trace.decode(data)['events']
+        self.assertEqual([r['kind'] for r in rows],['block-read-phase']*5)
+        self.assertEqual([r['view'] for r in rows],list(range(1,6)))
+        self.assertEqual([r['operation'] for r in rows],[123456]*5)
+        self.assertEqual([r['detail'] for r in rows],[131072]*5)
     def test_metadata_boundaries_keep_operation_and_completion_mode(self):
         data=self.image(4)
         for i,kind in enumerate((83,84,85,86)):

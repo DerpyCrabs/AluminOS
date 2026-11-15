@@ -8,6 +8,9 @@ use alloc::vec::Vec;
 // a serial chain of 64 KiB device round trips.
 const MAX_SECTORS: u32 = 2048;
 const HEALTH_POLL_INTERVAL: u32 = 64;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[repr(u8)]
+pub enum ReadPhase { Allocate=1, Allocated=2, Submitted=3, Completed=4, Copied=5 }
 use crate::{
     Error, Transport, Width,
     pci::{DeviceKind, Modern},
@@ -150,8 +153,10 @@ impl<T: Transport> Driver<T> {
         let tail = head + 1;
         let mut readback = Vec::new();
         if operation == Operation::Read {
+            self.transport.observe_block_read(ReadPhase::Allocate,sector,bytes);
             readback.try_reserve_exact(bytes).map_err(|_| BlockError::Resources)?;
             readback.resize(bytes, 0);
+            self.transport.observe_block_read(ReadPhase::Allocated,sector,bytes);
         }
         let result = (|| {
             self.healthy()?;
@@ -186,6 +191,7 @@ impl<T: Transport> Driver<T> {
         if result.is_err() {
             return Err(self.fault());
         }
+        if operation == Operation::Read { self.transport.observe_block_read(ReadPhase::Submitted,sector,bytes); }
         self.pending[slot] = Some(Pending {
             sector,
             operation,
@@ -272,8 +278,10 @@ impl<T: Transport> BlockDevice for Driver<T> {
                     sectors: (pending.bytes / SECTOR_BYTES) as u32,
                 }
             } else {
+                self.transport.observe_block_read(ReadPhase::Completed,pending.sector,pending.bytes);
                 let data = &mut pending.readback;
                 self.queue.read_payload(tail,0,data)?;
+                self.transport.observe_block_read(ReadPhase::Copied,pending.sector,pending.bytes);
                 Completion::Read {
                     sector: pending.sector,
                     data: core::mem::take(data).into(),

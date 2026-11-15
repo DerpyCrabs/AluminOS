@@ -84,6 +84,9 @@ impl<T: crate::InterruptSetup> Modern<T> {
     }
 }
 impl<T: Transport> Modern<T> {
+    pub(crate) fn observe_block_read(&self, phase:crate::block::ReadPhase, sector:u64, bytes:usize) {
+        self.backend.observe_block_read(phase,sector,bytes);
+    }
     pub fn discover(backend: T) -> Result<Self, Error> {
         Self::discover_device(backend, DeviceKind::Input)
     }

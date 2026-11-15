@@ -276,6 +276,11 @@ mod native {
     // and core exclusively controls configuration/queues. All allocation is IRQ
     // masked on the sole boot thread. No raw address confers authority here.
     unsafe impl Transport for Backend {
+        fn observe_block_read(&self, phase:aluminos_virtio::block::ReadPhase, sector:u64, bytes:usize) {
+            // Fixed ring, no allocation/serial output. Small metadata reads
+            // cannot flood out the payload observations between snapshots.
+            if bytes>=64*1024 { crate::ux_trace::record(self.host.now_ns(),87,phase as u64,sector,bytes as u64); }
+        }
         type Memory = Memory;
         fn config_read(&mut self, offset: usize, width: Width) -> Result<u64, Error> {
             if self.runtime().is_some() { return Err(Error::Backend); }

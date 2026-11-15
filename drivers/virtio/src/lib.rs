@@ -96,6 +96,8 @@ pub unsafe trait QueueMemory {
 /// Backend errors must preserve owners. No IRQ success is implied by this trait.
 pub unsafe trait Transport {
     type Memory: QueueMemory;
+    /// Optional bounded observation; must not change device or queue state.
+    fn observe_block_read(&self, _phase:block::ReadPhase, _sector:u64, _bytes:usize) {}
     fn config_read(&mut self, offset: usize, width: Width) -> Result<u64, Error>;
     fn bar_len(&self, bar: u8) -> Option<u64>;
     fn bar_read(&mut self, bar: u8, offset: u64, width: Width) -> Result<u64, Error>;
