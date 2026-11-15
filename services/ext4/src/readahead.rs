@@ -37,7 +37,7 @@ impl Sequential {
     }
 }
 
-/// Completed speculative windows survive descriptor close. Like inode page
+/// Retained speculative windows survive descriptor close. Like inode page
 /// cache context in Linux, this lets a reopened stream continue read-ahead.
 /// Eviction can make a hint stale, but it can only cause bounded extra I/O:
 /// every demand and speculative read still goes through the authoritative cache.
@@ -47,15 +47,22 @@ impl History {
     pub fn clear(&mut self){self.windows.clear();}
     pub fn remember(&mut self,inode:u32,start:u64,length:usize){
         if length==0||length>MAX{return}
+        if self.windows.contains(&(inode,start,length)){return}
         if self.windows.len()==64{self.windows.remove(0);}
         if self.windows.try_reserve(1).is_ok(){self.windows.push((inode,start,length));}
+    }
+    /// Commit consumption only after the successor owns a retained lane.
+    pub fn consume(&mut self,inode:u32,offset:u64,length:usize,size:u64){
+        let demand_end=end(offset,length,size);
+        if let Some(index)=self.windows.iter().position(|&(number,start,len)|number==inode
+            && offset<start.saturating_add(len as u64)&&demand_end>start){self.windows.remove(index);}
     }
     pub fn admit(&mut self,inode:u32,offset:u64,length:usize,size:u64)->Option<(u64,usize)>{
         if length==0||offset>=size{return None}
         let demand_end=end(offset,length,size);
         let index=self.windows.iter().position(|&(number,start,len)|number==inode
             && offset<start.saturating_add(len as u64)&&demand_end>start)?;
-        let (_,start,len)=self.windows.remove(index);
+        let (_,start,len)=self.windows[index];
         let next=start.saturating_add(len as u64).div_ceil(PAGE).saturating_mul(PAGE).max(demand_end);
         tail(next,len.saturating_mul(2).min(MAX),size)
     }
@@ -86,9 +93,29 @@ mod tests {
         let mut h=History::default();h.remember(7,4096,16384);
         assert_eq!(h.admit(8,4096,4096,1<<20),None);
         assert_eq!(h.admit(7,4096,4096,1<<20),Some((20480,32768)));
+        h.consume(7,4096,4096,1<<20);
         assert_eq!(h.admit(7,4096,4096,1<<20),None);
         h.remember(7,4096,16384);h.clear();
         assert_eq!(h.admit(7,4096,4096,1<<20),None);
+    }
+    #[test]
+    fn rejected_successor_preserves_pending_trigger_and_completion_cannot_rearm_it(){
+        let mut h=History::default();
+        h.remember(7,4096,16384);
+        let successor=h.admit(7,4096,4096,1<<20);
+        // No commit: a full waiting slot or failed snapshot retains the marker.
+        assert_eq!(h.admit(7,4096,4096,1<<20),successor);
+        h.consume(7,4096,4096,1<<20);
+        let (start,len)=successor.unwrap();h.remember(7,start,len);
+        assert_eq!(h.admit(7,4096,4096,1<<20),None);
+        assert_eq!(h.admit(7,start,4096,1<<20),Some((53248,65536)));
+    }
+    #[test]
+    fn duplicate_retention_does_not_evict_other_inode_triggers(){
+        let mut h=History::default();h.remember(8,4096,4096);
+        for _ in 0..100{h.remember(7,4096,16384);}
+        assert_eq!(h.windows.len(),2);
+        assert_eq!(h.admit(8,4096,4096,1<<20),Some((8192,8192)));
     }
     #[test]
     fn bounds_history_and_handles_demand_past_window(){

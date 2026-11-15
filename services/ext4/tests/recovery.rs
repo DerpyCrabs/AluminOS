@@ -4888,3 +4888,33 @@ fn readahead_retains_successor_while_previous_window_owns_dma(){
     assert!(state.borrow().read_counts.contains(&64),"busy predecessor must not discard the growing successor");
     let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
 }
+
+#[test]
+fn readahead_pending_marker_is_shared_by_independent_open_descriptions(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    let (disk,state,expected)=contiguous_regular_file_size(128*1024);
+    let (session,file)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
+    let mut session=session.into_writable().ok().unwrap();
+    session.open_path("/batch-data").unwrap();
+    let SessionEvent::Opened(other,_)=session_event(&mut session)else{panic!("second open")};
+    let mut owner=Owner::new(session).ok().unwrap();
+    state.borrow_mut().hold_reads=true;state.borrow_mut().read_counts.clear();
+    let first=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
+    for _ in 0..100{owner.poll();assert!(owner.take().is_none());if state.borrow().read_counts.len()==2{break}}
+    assert_eq!(state.borrow().read_counts,vec![8,32]);
+    let second=owner.submit(Request::Read{file:other,offset:4096,length:4096}).ok().unwrap();
+    for _ in 0..100{owner.poll();assert!(owner.take().is_none());}
+    assert_eq!(state.borrow().read_counts.len(),2,"overlapping demand and successor must wait for retained DMA");
+    state.borrow_mut().hold_reads=false;
+    let mut replies=Vec::new();
+    for _ in 0..10000{
+        owner.poll();while let Some((id,result))=owner.take(){
+            assert!(!replies.contains(&id));let offset=if id==first{0}else{assert_eq!(id,second);4096};
+            assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[offset..offset+4096]));replies.push(id);
+        }
+        if replies.len()==2&&!owner.has_background_reads(){break}
+    }
+    assert_eq!(replies.len(),2);assert!(!owner.has_background_reads());assert!(!owner.failed());
+    assert!(state.borrow().read_counts.contains(&64),"busy predecessor must not discard the growing successor");
+    let mut session=owner.into_session().ok().unwrap();session.close(other).unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+}

@@ -21,10 +21,9 @@ impl BlockDevice for Port {
     }
 }
 struct Lane {token:u64,index:usize,handle:ReadHandle<Port>,submitted:bool,cancelled:bool,ahead:Option<(u64,usize)>}
-pub(super) struct Batch<D:BlockDevice>{pub device:D,pub ranges:ReservedRanges,lanes:Vec<Lane>,failed:Option<Error>,cursor:usize,completed_ahead:Option<(u32,u64,usize)>}
+pub(super) struct Batch<D:BlockDevice>{pub device:D,pub ranges:ReservedRanges,lanes:Vec<Lane>,failed:Option<Error>,cursor:usize}
 impl<D:BlockDevice> Batch<D>{
-    pub fn new(device:D,ranges:ReservedRanges)->Self{Self{device,ranges,lanes:Vec::new(),failed:None,cursor:0,completed_ahead:None}}
-    pub fn take_completed_ahead(&mut self)->Option<(u32,u64,usize)>{self.completed_ahead.take()}
+    pub fn new(device:D,ranges:ReservedRanges)->Self{Self{device,ranges,lanes:Vec::new(),failed:None,cursor:0}}
     pub fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
         crate::ProgressState::from_read_wait(self.prepare_read_wait())
     }
@@ -68,10 +67,11 @@ impl<D:BlockDevice> Batch<D>{
         self.lanes.try_reserve(1).map_err(|_|Error::Io(Io::Resources))?;
         self.ranges.try_copy()
     }
-    pub fn insert(&mut self,token:u64,index:usize,mut file:Parked,ranges:ReservedRanges,offset:u64,length:usize,ahead:Option<(u64,usize)>)->Result<(),Error>{
+    pub fn insert(&mut self,token:u64,index:usize,mut file:Parked,ranges:ReservedRanges,offset:u64,length:usize,ahead:Option<(u64,usize)>)->Result<bool,Error>{
         if token==0{return Err(Error::State)}
         // Prepare an independently owned snapshot before moving the demand
         // handle. Speculation never borrows the caller or its descriptor.
+        let inode=file.inode.number;
         let speculative=ahead.and_then(|(start,len)|{
             if len==0||len>128*1024{return None}
             Some((file.read_snapshot().ok()?,self.ranges.try_copy().ok()?,start,len))
@@ -80,20 +80,27 @@ impl<D:BlockDevice> Batch<D>{
         let mut handle=resume(port,ranges,file);
         handle.read_at(offset,length)?;
         self.lanes.push(Lane{token,index,handle,submitted:false,cancelled:false,ahead:None});
+        let mut retained=false;
         if let Some((snapshot,ranges,start,len))=speculative {
+            // Reuse retained coverage without creating another transport lane.
+            if self.lanes.iter().any(|lane|lane.token==0&&!lane.cancelled
+                &&lane.handle.inode_number()==inode&&lane.ahead.is_some_and(|(s,n)|
+                    s<=start&&s.saturating_add(n as u64)>=start.saturating_add(len as u64))) {
+                return Ok(true)
+            }
             // One active speculative reader plus one waiting successor. A new
-            // hint may replace only unsubmitted work, never an owned DMA read.
+            // hint waits for capacity; retained triggers must never be displaced.
             let waiting=self.lanes.iter().position(|l|l.token==0&&!l.submitted);
-            if waiting.is_some()||self.lanes.try_reserve(1).is_ok(){
+            if waiting.is_none()&&self.lanes.try_reserve(1).is_ok(){
                 let port=Port{geometry:self.device.geometry(),max:self.device.max_transfer_sectors(),request:None,completion:None};
                 let mut handle=resume(port,ranges,snapshot);
                 if handle.read_at(start,len).is_ok(){
                     let lane=Lane{token:0,index,handle,submitted:false,cancelled:false,ahead:Some((start,len))};
-                    if let Some(i)=waiting{self.lanes[i]=lane;}else{self.lanes.push(lane);}
+                    self.lanes.push(lane);retained=true;
                 }
             }
         }
-        Ok(())
+        Ok(retained)
     }
     pub fn poll(&mut self)->Result<Option<(u64,usize,Parked,ReadBuffer)>,Error>{
         if let Some(e)=self.failed{return Err(e)}
@@ -155,7 +162,6 @@ impl<D:BlockDevice> Batch<D>{
         // Detached speculation never publishes a descriptor index: ordinary
         // close may already have removed/swapped that table entry.
         if lane.token==0 {
-            if let Some((offset,length))=lane.ahead {self.completed_ahead=Some((file.inode.number,offset,length));}
             return Ok(None)
         }
         Ok(Some((lane.token,lane.index,file,bytes)))

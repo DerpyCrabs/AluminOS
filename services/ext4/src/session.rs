@@ -239,7 +239,12 @@ impl<D:BlockDevice> ReadSession<D> {
             let mut sequential=self.files[index].sequential;
             let stream=sequential.admit(offset,length,file.inode.size);
             let ahead=self.read_ahead.admit(file.inode.number,offset,length,file.inode.size).or(stream);
-            batch.insert(token,index,file,ranges,offset,length,ahead)?;
+            let inode=file.inode.number;
+            let size=file.inode.size;
+            if batch.insert(token,index,file,ranges,offset,length,ahead)? {
+                self.read_ahead.consume(inode,offset,length,size);
+                if let Some((start,len))=ahead{self.read_ahead.remember(inode,start,len);}
+            }
             self.files[index].sequential=sequential;
             Ok(())
         })();
@@ -290,7 +295,6 @@ impl<D:BlockDevice> ReadSession<D> {
     pub(crate) fn poll_read_lanes(&mut self)->Result<Option<(u64,aluminos_block::ReadBuffer)>,Error>{
         let State::Parallel(batch)=&mut self.state else{return Err(Error::State)};
         let result=batch.poll()?;
-        if let Some((inode,offset,length))=batch.take_completed_ahead(){self.read_ahead.remember(inode,offset,length);}
         let result=if let Some((token,index,file,bytes))=result{
             let entry=self.files.get_mut(index).ok_or(Error::Corrupt)?;
             entry.file=Some(file);
