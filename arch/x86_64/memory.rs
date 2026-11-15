@@ -240,16 +240,18 @@ impl Active {
     fn check_mapping_state(&self, state: &MappingState) -> Result<(), Error> {
         let base = self.mapping_snapshot;
         let now = state.snapshot;
-        // FP setup legitimately clears CR0.EM/TS and sets CR4.OSFXSR. These bits
-        // do not affect paging. All other changes, especially PGE/PCIDE, fail.
+        // FP setup clears CR0.EM/TS. The shared controls contract permits
+        // monotonic OSFXSR/FSGSBASE enablement; paging controls stay frozen.
         let fp0 = (1 << 2) | (1 << 3);
-        let fp4 = 1 << 9;
+        #[cfg(feature="test-smp-host")]
+        let cr4_preserved=aluminos_scheduler::context::controls_preserved(base.cr4,now.cr4);
+        #[cfg(not(feature="test-smp-host"))]
+        let cr4_preserved=base.cr4 & !(1<<9)==now.cr4 & !(1<<9) && base.cr4 & (1<<9) & !now.cr4==0;
         if state.root != self.root
             || state.flags & (1 << 9) != 0
             || now.cr0 & !fp0 != base.cr0 & !fp0
             || now.cr0 & fp0 & !base.cr0 != 0
-            || now.cr4 & !fp4 != base.cr4 & !fp4
-            || base.cr4 & fp4 & !now.cr4 != 0
+            || !cr4_preserved
             || now.efer != base.efer
             || now.pat != base.pat
             || state.mtrrs != self.mapping_mtrrs

@@ -130,7 +130,7 @@ version = 1
 "arch/aarch64/runtime.rs" = 25 # Primary idle: read-only EL1/compare admission, owned masked WFI, affine restore.
 "kernel/src/primary_idle.rs" = 0
 "kernel/src/primary_idle_probe.rs" = 1 # Authentic local scheduler construction, finite off-stack join.
-"arch/x86_64/runtime.rs" = 22
+"arch/x86_64/runtime.rs" = 23
 "tests/architecture/src/runtime_tests.rs" = 0
 "kernel/platform/src/work.rs" = 0
 "kernel/platform/tests/work.rs" = 0
@@ -219,7 +219,7 @@ version = 1
 "kernel/scheduler/src/lib.rs" = 25
 "kernel/scheduler/src/model_context.rs" = 2
 "kernel/scheduler/src/tests.rs" = 24 # Hosted fixed-home schedulers with balanced masks; retained waiters and model slots outlive calls.
-"arch/x86_64/context.rs" = 15
+"arch/x86_64/context.rs" = 21
 "arch/x86_64/preemption.rs" = 6 # Tail admission plus ABI-preserving finite register qualification.
 "arch/aarch64/preemption.rs" = 6 # Tail admission plus ABI-preserving finite register qualification.
 "arch/aarch64/context.rs" = 11
@@ -561,7 +561,7 @@ version = 1
 "arch/x86_64/smp_topology.rs" = 0
 "arch/x86_64/shootdown.rs" = 0
 
-"arch/x86_64/smp.rs" = 55 # Native scheduler slice programs the AP-owned compare under its Host mask.
+"arch/x86_64/smp.rs" = 56 # Native scheduler slice programs the AP-owned compare under its Host mask.
 
 "kernel/src/shared_mappings.rs" = 12 # ADR0116 common owner, exclusive transaction and host models.
 
@@ -571,7 +571,7 @@ version = 1
 "arch/x86_64/irq_local.rs" = 6 # ADR0116 CPU-local LIFO token admission and IF restoration.
 "arch/x86_64/smp_scheduler.rs" = 10 # ADR0115 fixed Homes, context/TLS owners and STI-HLT idle.
 
-"arch/x86_64/smp_host.rs" = 15 # ADR0115 retained Host join, private stacks, masked context/idle.
+"arch/x86_64/smp_host.rs" = 16 # ADR0115 retained Host join, private stacks, masked context/idle.
 "arch/x86_64/smp_retirement.rs" = 3 # All-CPU retirement, live neighbor and zeroed recommit probes.
 
 "arch/x86_64/irq_service.rs" = 0 # ADR0116 sealed PCI source and real LAPIC MSI route adapter.

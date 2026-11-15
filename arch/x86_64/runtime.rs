@@ -122,6 +122,25 @@ mod hardware {
                 evidence,
             ))
         }
+        /// Admit the primary's non-paging base-read control through its sole
+        /// Runtime owner. Captured IRQ/fatal boundaries move together; no other
+        /// architectural state is accepted as part of this transition.
+        #[cfg(feature="test-smp-host")]
+        pub(crate) fn admit_base_reads(&mut self) -> Result<bool, Error> {
+            let _mask = LocalMask::new();
+            self.check()?;
+            let before = capture();
+            // SAFETY: the primary is in its final owned root, serialized by
+            // Host before shared execution; subsequent restoration is forbidden.
+            let enabled = unsafe { aluminos_scheduler::context::admit_base_reads() };
+            let after = capture();
+            let mut expected = before;
+            if enabled {expected.cr4 |= aluminos_scheduler::context::FSGSBASE;}
+            if after != expected {self.poisoned=true;return Err(Error::ChangedState)}
+            self.boundary.irq.cr4=after.cr4;
+            self.boundary.fatal.cr4=after.cr4;
+            Ok(enabled)
+        }
         fn check(&self) -> Result<(), Error> {
             if self.poisoned {
                 return Err(Error::Poisoned);

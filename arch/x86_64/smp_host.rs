@@ -213,7 +213,23 @@ impl Prepared {
         }
         // Every root holder now has NMI retirement, private local IRQ resources
         // and the same coherent roots. Release precedes any AP Host service.
+        // Primary Runtime retains exact control snapshots. Update through its
+        // owner only after all bootstrap allocations and IRQ proofs, immediately
+        // before shared mapping admission (which retires old MappingContexts).
+        super::super::runtime::with_local_interrupts_masked(|| -> Result<(), &'static str> {
+        let mask=HostMask(host,Some(host.disable_interrupts()));
+        let enabled=host.with_service_runtime(|runtime|runtime.admit_base_reads())
+            .map_err(|_|"primary base-read admission")?;
+        CPUS[0].base_reads.store(enabled,Ordering::Release);
+        // SAFETY: every CPU has completed its final transition and local readback.
+        unsafe {aluminos_scheduler::context::publish_base_reads(aluminos_scheduler::context::all_base_reads_admitted(
+            CPUS[..boot.count].iter().map(|cpu|(cpu.ready.load(Ordering::Acquire)!=0,cpu.base_reads.load(Ordering::Acquire)))));}
+        // Return the bootstrap token before switching to per-CPU token stacks.
+        // The outer raw mask keeps this transition indivisible with respect to IRQs.
+        drop(mask);
         ALL_ADMITTED.store(true, Ordering::Release);
+        Ok(())
+        })?;
         WORK.store(true, Ordering::Release);
         Ok(Running {
             boot,
@@ -318,12 +334,10 @@ pub(crate) fn dispatcher_stack() -> Option<(usize, usize)> {
     let top = X86_SMP_STACKS[cpu].load(Ordering::Acquire);
     (tp == 0 && bottom != 0 && sp >= bottom && sp < top).then_some((bottom, top - bottom))
 }
-#[cfg(feature = "native-smp")]
 struct HostMask<'a>(
     &'a BootstrapHost,
     Option<aluminos_acpi::host::InterruptState>,
 );
-#[cfg(feature = "native-smp")]
 impl Drop for HostMask<'_> {
     fn drop(&mut self) {
         self.0.restore_interrupts(self.1.take().unwrap());

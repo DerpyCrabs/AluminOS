@@ -57,6 +57,7 @@ struct Cpu {
     irq_base: AtomicU64,
     work_done: AtomicU64,
     service_delivered: [AtomicU64; 64],
+    base_reads: AtomicBool,
 }
 impl Cpu {
     const fn new() -> Self {
@@ -86,6 +87,7 @@ impl Cpu {
             irq_base: AtomicU64::new(0),
             work_done: AtomicU64::new(0),
             service_delivered: [const { AtomicU64::new(0) }; 64],
+            base_reads: AtomicBool::new(false),
         }
     }
 }
@@ -478,6 +480,9 @@ unsafe fn local_start(cpu: usize, boot: &Boot) -> Result<(), &'static str> {
             }
             local_write(cpu, 0x80, 0);
         }
+        // SAFETY: local_start follows the final root transition on each CPU.
+        #[cfg(feature="test-smp-host")]
+        if cpu!=0 {CPUS[cpu].base_reads.store(aluminos_scheduler::context::admit_base_reads(), Ordering::Release);}
         // No SWAPGS: all admitted execution is CPL0, no GS-based foreign TLS.
         // Never repurpose FS; ADR0059 retains it for mlibc TCB/context switches.
         if super::interrupt::read_msr(0xc0000100) != 0
@@ -967,6 +972,9 @@ pub(crate) fn current_cpu_index() -> Option<usize> {
         return Some(0);
     }
     // SAFETY: admitted CPL0 MSR; only compare numeric addresses, no dereference.
+    #[cfg(feature="test-smp-host")]
+    let address = unsafe { aluminos_scheduler::context::base_read::<true>() as u64 };
+    #[cfg(not(feature="test-smp-host"))]
     let address = unsafe { super::interrupt::read_msr(0xc0000101) };
     CPUS.iter().position(|cpu| {
         cpu as *const Cpu as u64 == address && cpu.ready.load(Ordering::Acquire) != 0

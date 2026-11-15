@@ -109,17 +109,75 @@ pub unsafe fn install_thread_pointer(pointer: usize) {
     }
 }
 
+// Published only after every CPU has completed its final root transition.
+static FAST_BASE_READS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub const FSGSBASE: u64 = 1 << 16;
+
+/// Non-paging controls owned by FP setup and base-read admission. Existing
+/// enabled controls cannot be cleared; every other bit remains immutable.
+pub fn controls_preserved(before: u64, after: u64) -> bool {
+    let owned = (1 << 9) | FSGSBASE;
+    before & !owned == after & !owned && before & owned & !after == 0
+}
+
+/// # Safety
+/// CPL0, final root transition complete; no subsequent CR4 restoration.
+#[cfg(target_arch="x86_64")]
+pub unsafe fn admit_base_reads() -> bool {
+    // SAFETY: CPUID is available on the admitted x86-64 CPU; query leaf only
+    // when supported. CR4 changes only the explicitly owned non-paging bit.
+    unsafe {
+        if core::arch::x86_64::__cpuid(0).eax < 7
+            || core::arch::x86_64::__cpuid_count(7, 0).ebx & 1 == 0 { return false; }
+        let mut control: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) control, options(nomem, nostack, preserves_flags));
+        control |= FSGSBASE;
+        core::arch::asm!("mov cr4, {}", in(reg) control, options(nostack, preserves_flags));
+        core::arch::asm!("mov {}, cr4", out(reg) control, options(nomem, nostack, preserves_flags));
+        control & FSGSBASE != 0
+    }
+}
+
+pub fn all_base_reads_admitted(cpus:impl Iterator<Item=(bool,bool)>)->bool {
+    let mut any=false;
+    for (ready,enabled) in cpus {if !ready||!enabled{return false}any=true;}
+    any
+}
+
+/// # Safety
+/// all_enabled certifies permanent CPUID/CR4 admission on every executable CPU.
+pub unsafe fn publish_base_reads(all_enabled: bool) {
+    if all_enabled { FAST_BASE_READS.store(true, core::sync::atomic::Ordering::Release); }
+}
+
+/// # Safety
+/// CPL0 with the baseline FS/GS MSRs available. Admission is permanent.
+#[cfg(target_arch="x86_64")]
+pub unsafe fn base_read<const GS: bool>() -> usize {
+    if FAST_BASE_READS.load(core::sync::atomic::Ordering::Acquire) {
+        let value: usize;
+        // SAFETY: publication covers all executable CPUs after CPUID + CR4.
+        unsafe {
+            if GS { core::arch::asm!("rdgsbase {}", out(reg) value, options(nomem, nostack, preserves_flags)); }
+            else { core::arch::asm!("rdfsbase {}", out(reg) value, options(nomem, nostack, preserves_flags)); }
+        }
+        value
+    } else {
+        let (low, high): (u32, u32);
+        // SAFETY: baseline architectural MSRs, actual numeric hardware value.
+        unsafe { core::arch::asm!("rdmsr", in("ecx") if GS { 0xc0000101u32 } else { 0xc0000100u32 },
+            out("eax") low, out("edx") high, options(nostack)); }
+        ((high as u64) << 32 | low as u64) as usize
+    }
+}
+
 /// Current hardware TLS base; ring 0 only, never a synthetic thread identity.
 /// # Safety
 /// The FS-base MSR must be available at CPL0 on the current CPU.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn thread_pointer() -> usize {
-    let (low, high): (u32, u32);
-    unsafe {
-        core::arch::asm!("rdmsr", in("ecx") 0xc0000100u32,
-            out("eax") low, out("edx") high, options(nostack));
-    }
-    ((high as u64) << 32 | low as u64) as usize
+    // SAFETY: caller supplies CPL0/MSR preconditions.
+    unsafe { base_read::<false>() }
 }
 
 /// ABI-preserved floating-point controls, distinct from caller-saved FP data.
@@ -196,4 +254,25 @@ pub fn stack_pointer() -> usize {
     // SAFETY: read-only architectural register observation, no memory or flags changed.
     unsafe { core::arch::asm!("mov {}, rsp", out(reg) pointer, options(nomem, nostack, preserves_flags)); }
     pointer
+}
+
+#[cfg(test)]
+mod base_policy_tests {
+    #[test]
+    fn fast_reads_require_a_complete_nonempty_cpu_set() {
+        use super::all_base_reads_admitted as admitted;
+        assert!(!admitted([].into_iter()));
+        assert!(!admitted([(true,true),(false,true)].into_iter()));
+        assert!(!admitted([(true,true),(true,false)].into_iter()));
+        assert!(admitted([(true,true),(true,true)].into_iter()));
+    }
+    #[test]
+    fn owned_controls_only_and_monotonic() {
+        use super::*;
+        assert!(controls_preserved(0x20, 0x20 | FSGSBASE | (1 << 9)));
+        assert!(!controls_preserved(0x20 | FSGSBASE, 0x20));
+        for bit in [7, 12, 17, 20, 21, 22, 23, 24, 27] {
+            assert!(!controls_preserved(0x20, 0x20 | (1 << bit)));
+        }
+    }
 }
