@@ -96,6 +96,10 @@ impl<D: BlockDevice> Worker<D> {
         Ok(())
     }
     pub fn has_background_reads(&self)->bool{self.owner.has_background_reads()}
+    /// No accepted request or speculative DMA remains to be serviced.
+    pub fn quiescent(&self)->bool{
+        !self.owner.failed()&&self.work.iter().all(Option::is_none)&&self.owner.outstanding()==0&&!self.has_background_reads()
+    }
     pub fn failed(&self)->bool{self.owner.failed()&&self.work.iter().all(Option::is_none)}
     pub fn prepare_progress(&mut self) -> Result<crate::ProgressState, Error> {
         if self.work.iter().any(|w| matches!(w, Some(Work::Ready(_)))) { return Ok(crate::ProgressState::Ready) }

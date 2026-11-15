@@ -118,6 +118,14 @@ impl<'h,D:BlockDevice> Service<'h,D> {
 }
 
 impl<D:BlockDevice> crate::ext4_channel::LocalProgress for Service<'_,D> {
+    fn quiescent(&self,thread:&dyn Thread)->bool {
+        if thread.scheduler_id()!=self.home{return false}
+        let _mask=crate::ext4_channel::Mask::new(self.host);
+        if self.phase.get()!=Phase::Running{return false}
+        let Ok(borrowed)=self.worker.try_borrow() else{return false};
+        let Some(worker)=borrowed.as_ref() else{return false};
+        self.channel.idle()&&worker.quiescent()
+    }
     fn ready_step(&self,thread:&dyn Thread)->bool {
         if thread.scheduler_id()!=self.home{return false}
         let _mask=crate::ext4_channel::Mask::new(self.host);

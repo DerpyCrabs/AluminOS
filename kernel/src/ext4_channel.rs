@@ -17,6 +17,28 @@ fn read_observation() -> Option<u64> {
         |n| (n < 64).then_some(n + 1)).ok().map(|n| n as u64 + 1)
 }
 
+static METADATA_OBSERVATIONS:AtomicUsize=AtomicUsize::new(0);
+struct MetadataObservation<'a>{host:&'a BootstrapHost,id:u64,kind:u64,completion:u64}
+impl<'a> MetadataObservation<'a>{
+    fn new(host:&'a BootstrapHost,request:&Request,same_home:bool)->Option<Self>{
+        let kind=match request{
+            Request::Open{..}|Request::OpenChecked{..}|Request::OpenRelative{..}|Request::OpenRelativeChecked{..}=>1,
+            Request::PathMetadata{..}|Request::PathMetadataChecked{..}|Request::RelativeMetadata{..}|Request::RelativeMetadataChecked{..}=>2,
+            Request::Metadata(_)=>3,
+            _=>return None,
+        };
+        // The fixed observation ring bounds storage. Startup shader-cache
+        // probes must not exhaust a quota before the measured workload starts.
+        let id=METADATA_OBSERVATIONS.fetch_add(1,Ordering::Relaxed) as u64+1;
+        crate::ux_trace::record(host.now_ns(),83,kind,id,u64::from(same_home));
+        Some(Self{host,id,kind,completion:0})
+    }
+    fn edge(&self,kind:u64){crate::ux_trace::record(self.host.now_ns(),kind,self.kind,self.id,0);}
+}
+impl Drop for MetadataObservation<'_>{
+    fn drop(&mut self){crate::ux_trace::record(self.host.now_ns(),86,self.kind,self.id,self.completion);}
+}
+
 pub(super) struct Mask<'a>(&'a BootstrapHost, Option<InterruptState>);
 impl<'a> Mask<'a> { pub(super) fn new(host: &'a BootstrapHost) -> Self { Self(host, Some(host.disable_interrupts())) } }
 impl Drop for Mask<'_> { fn drop(&mut self) { self.0.restore_interrupts(self.1.take().unwrap()); } }
@@ -223,7 +245,10 @@ impl Drop for DirectorySnapshot<'_> {
     fn drop(&mut self) { let _mask = Mask::new(self.host); drop(self.pages.take()); }
 }
 
-pub(super) trait LocalProgress {fn ready_step(&self,thread:&dyn Thread)->bool;}
+pub(super) trait LocalProgress {
+    fn ready_step(&self,thread:&dyn Thread)->bool;
+    fn quiescent(&self,thread:&dyn Thread)->bool;
+}
 
 pub struct Channel<'a> {
     local_progress:spin::Once<&'a dyn LocalProgress>,
@@ -268,6 +293,7 @@ impl<'a> Channel<'a> {
     /// Admission errors have no effect. Once admitted, wait for the terminal
     /// result: a timeout must not silently discard a possibly committed write.
     pub fn call(&self, thread: &dyn Thread, request: Request) -> Result<SessionEvent, Error> {
+        let mut observation=MetadataObservation::new(self.host,&request,thread.scheduler_id()==self.home);
         let ticket = {
             let _mask = Mask::new(self.host);
             if !self.admits(thread) { drop(request); return Err(Error::State) }
@@ -278,16 +304,32 @@ impl<'a> Channel<'a> {
             };
             match admitted { Ok(ticket) => ticket, Err((error, request)) => { drop(request); return Err(error) } }
         };
-        self.notify_owner(thread);
+        if let Some(observation)=&observation{observation.edge(84);}
+        let mut completed=false;
         if let Some(owner)=self.local_progress.get(){
-            let completed=aluminos_ext4::service_progress::inline_ready(thread.scheduler_id()==self.home,
+            completed=aluminos_ext4::service_progress::inline_ready(thread.scheduler_id()==self.home,
                 ||{let _mask=Mask::new(self.host);self.mailbox.lock().ready(ticket).expect("ext4 live ticket")},
                 ||{let progressed=owner.ready_step(thread);if progressed{self.local_steps.fetch_add(1,Ordering::Relaxed);}progressed});
             if completed{self.local_replies.fetch_add(1,Ordering::Relaxed);}
+            if completed{if let Some(observation)=&mut observation{observation.completion=2;}}
         }
+        if let Some(observation)=&observation{observation.edge(85);}
+        // Waking first can preempt this caller and perform the entire request
+        // on the service task before inline progress even gets a chance.
+        if !completed{self.notify_owner(thread);}
         loop {
             let result = { let _mask = Mask::new(self.host); self.mailbox.lock().take(ticket)? };
-            if let Some(result) = result { return result }
+            if let Some(result) = result {
+                // Take the reply before testing quiescence: our own completed
+                // ticket is no longer outstanding. Other clients notify on
+                // admission; background reads/deferred closes still need the
+                // owner task even when this caller needed no handoff.
+                if completed&&!self.local_progress.get().is_some_and(|owner|owner.quiescent(thread)){
+                    self.notify_owner(thread);
+                }
+                if let Some(observation)=&mut observation{if observation.completion==0{observation.completion=1;}}
+                return result
+            }
             self.waits.fetch_add(1, Ordering::Relaxed);
             // wait() masks compare+registration. Never consume a result in the
             // predicate; an early publication makes the condition false.

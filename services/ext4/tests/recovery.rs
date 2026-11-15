@@ -2893,6 +2893,7 @@ fn mailbox_delivers_io_failure_to_each_waiting_client(){
     assert!(matches!(mailbox.take(first),Ok(Some(Err(Error::Io(_))))));assert!(matches!(mailbox.take(second),Ok(Some(Err(Error::State)))));
     // A request accepted after poisoning still receives a terminal reply.
     let third=mailbox.submit(Request::Metadata(file)).ok().unwrap();assert!(worker.accept(mailbox.dispatch().unwrap()).is_ok());assert!(mailbox.publish(worker.poll().unwrap()).is_ok());assert!(matches!(mailbox.take(third),Ok(Some(Err(Error::State)))));assert_eq!(mailbox.outstanding(),0);
+    assert!(!worker.quiescent(),"failed owner still needs terminal service handling");
 }
 
 #[test]
@@ -4805,11 +4806,32 @@ fn published_mailbox_reply_does_not_keep_idle_worker_ready(){
     let owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
     let mut worker=Worker::new(owner).ok().unwrap();let mut mailbox=Mailbox::new().unwrap();
     let ticket=mailbox.submit(Request::Metadata(file)).ok().unwrap();
+    assert!(worker.quiescent());
     assert!(worker.accept(mailbox.dispatch().unwrap()).is_ok());
+    assert!(!worker.quiescent(),"accepted metadata still needs progress");
     let reply=worker.poll().expect("cached metadata reply");
     assert!(mailbox.publish(reply).is_ok());
     assert_eq!(mailbox.outstanding(),1);assert_eq!(mailbox.ready(ticket),Ok(true));
     let progress=worker.prepare_progress().unwrap();assert_eq!(progress,ProgressState::Cooperative);
     assert_eq!(ReadyBurst::default().after_step(progress,false),Action::Yield);
     assert!(mailbox.take(ticket).unwrap().unwrap().is_ok());
+    assert!(worker.quiescent());
+}
+
+#[test]
+fn worker_quiescence_requires_background_dma_retirement(){
+    use aluminos_ext4::mailbox::Worker;
+    let (owner,_,state,_)=owner_with_pending_readahead();
+    let mut worker=Worker::new(owner).ok().unwrap();
+    state.borrow_mut().hold_reads=true;
+    for _ in 0..8 {
+        assert!(!worker.quiescent(),"no client reply does not mean no DMA");
+        assert!(worker.poll().is_none());
+    }
+    state.borrow_mut().hold_reads=false;
+    for _ in 0..10000 {
+        if worker.quiescent(){return}
+        assert!(worker.poll().is_none(),"speculation cannot create a client reply");
+    }
+    panic!("background read did not retire");
 }

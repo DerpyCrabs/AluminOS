@@ -7,6 +7,15 @@ import unittest
 import trace_reader as trace
 
 class Ring(unittest.TestCase):
+    def test_metadata_boundaries_keep_operation_and_completion_mode(self):
+        data=self.image(4)
+        for i,kind in enumerate((83,84,85,86)):
+            struct.pack_into('<7Q',data,48+i*56,i+1,900+i,kind,2,73,2 if kind==86 else 0,i+1)
+        rows=trace.decode(data)['events']
+        self.assertEqual([r['kind'] for r in rows],['file-metadata-start','file-metadata-admitted','file-metadata-inline-end','file-metadata-reply'])
+        self.assertEqual([r['operation'] for r in rows],[73]*4)
+        self.assertEqual([r['detail'] for r in rows],[0,0,0,2])
+
     def test_file_read_boundaries_preserve_request_identity(self):
         data=self.image(3)
         for i,kind in enumerate((80,81,82)):

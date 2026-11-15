@@ -1742,13 +1742,14 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             qmp.call('cont')
             chronology.mark('qmp-cont-completed')
             deadline = time.monotonic()+seconds
-            if browser:
+            if browser or game:
                 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests/desktop-ux'))
                 from trace_reader import Collector
                 class TraceSession:
                     def serial(self): return (directory/'serial.log').read_text()
                     def call(self,command,arguments): return qmp.call(command,arguments)
                 trace=Collector(TraceSession(),directory/'trace')
+            if browser:
                 injected_at = None
                 drag=None
                 animation_navigated=False
@@ -1984,6 +1985,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         verify_scheduler(proc.pid,directory/'host-scheduling.json')
                         from timing import parse
                         (directory/'frame-timings.json').write_text(json.dumps(parse(game_serial),indent=2))
+                        # Read once after timing has ended. No QMP memory reads
+                        # compete with the measured application frames.
+                        trace.collect(force=True)
                         # CL_StopPlayback leaves the disconnected console open.
                         # Toggling it here would close text input and route the
                         # command letters to menu/game key bindings instead.
