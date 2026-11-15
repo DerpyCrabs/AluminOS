@@ -30,6 +30,30 @@ class RemoteJobs(unittest.TestCase):
         self.assertIn('requires mind',rejected.stderr)
 
 class Publication(unittest.TestCase):
+    def test_stream_archive_update_does_not_repeat_toolchain_bootstrap(self):
+        class StopAfterSdk(Exception):pass
+        with tempfile.TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)):
+            root=Path(temporary);(root/'toolchains/cxx').mkdir(parents=True)
+            sdk=root/'target/current-sdk'
+            files=['bootstrap-runtime.complete','host/compiler','host-browser/tool','link-driver/link',
+                   'sysroots/x86_64/usr/include/stdio.h','sysroots/x86_64/usr/lib/libc.a',
+                   'build/x86_64-libc/libc.a']
+            for name in files:
+                p=sdk/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text('original')
+            original_stage=m.stage;calls=[]
+            def sdk_only(receipt,inputs,produce,artifacts,**kwargs):
+                def bootstrap():calls.append(1);return 'ready'
+                original_stage(receipt,inputs,bootstrap,artifacts,**kwargs)
+                for name in ('sysroots/x86_64/usr/lib/libc.a','build/x86_64-libc/libc.a'):
+                    (sdk/name).write_text('new stream ABI')
+                original_stage(receipt,inputs,bootstrap,artifacts,**kwargs)
+                self.assertEqual(len(calls),1)
+                (sdk/'host/compiler').write_text('replacement compiler')
+                original_stage(receipt,inputs,bootstrap,artifacts,**kwargs)
+                self.assertEqual(len(calls),2)
+                raise StopAfterSdk
+            with patch.object(m,'stage',sdk_only),self.assertRaises(StopAfterSdk):m.build()
+
     def test_complete_generation_replaces_current_and_retains_previous(self):
         with tempfile.TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)):
             root=Path(temporary);current=root/'target/system/mind/fat';current.mkdir(parents=True)

@@ -14,6 +14,9 @@ if socket.gethostname().split('.')[0] not in ('spark-a862', 'spark-acb5', 'lunar
 here = Path(__file__).resolve().parent
 port = here.parents[1] / 'personality/libc'
 work = Path(os.environ.get('CXX_WORK', str(Path(__file__).resolve().parents[2] / 'target/current-sdk')))
+sys.path.insert(0,str(here/'current'))
+from mlibc_bulk_read import remove_prepared, prepare_stream
+remove_prepared(work)
 subprocess.run([sys.executable, str(here / 'native-prepare.py')], check=True)
 entries = []
 for line in (here / 'runtime-artifacts.lock').read_text().splitlines():
@@ -56,3 +59,6 @@ shutil.copytree(port / 'include', mlibc / 'sysdeps/aluminos/include', dirs_exist
 for arch in ('aarch64', 'x86_64'):
     shutil.copytree(port / 'include', work / 'sysroots' / arch / 'usr/include', dirs_exist_ok=True)
 print('Runtime port ready; no runtime definitions or Linux loader installed.')
+# Apply before Meson builds libc: file-io.hpp changes the abstract_file vtable,
+# so the normal dependency graph must rebuild every consumer.
+prepare_stream(work)

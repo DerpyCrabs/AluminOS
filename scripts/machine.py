@@ -51,11 +51,17 @@ def build():
     sdk_sources += [ROOT/'personality/libc/include', ROOT/'personality/libc/sysdeps',
                     ROOT/'personality/libc/patches']
     sdk_command=['python3','toolchains/cxx/current/bootstrap_sdk.py']
+    def sdk_artifacts(_):
+        # The stream stage owns libc.a. Updating it must not invalidate the
+        # independent LLVM/ICU/dependency bootstrap on the next build.
+        public=[p for p in (sdk/'sysroots').rglob('*') if p.is_file() and p.name!='libc.a']
+        return [sdk/'bootstrap-runtime.complete',sdk/'host',sdk/'host-browser',sdk/'link-driver',*public]
     stage(cache/'sdk.json', sdk_sources,
           lambda: run(sdk_command) and 'ready',
-          lambda _: [sdk/'bootstrap-runtime.complete',sdk/'sysroots',
-                     sdk/'host',sdk/'host-browser',sdk/'link-driver',
-                     sdk/'build/x86_64-libc/libc.a'], dependency=sdk_command)
+          sdk_artifacts, dependency=sdk_command)
+    sys.path.insert(0,str(cxx/'current'))
+    from mlibc_bulk_read import ensure_sdk
+    ensure_sdk(sdk)
     # Source and artifact identities make unchanged frontend work incremental.
     shell=ROOT/'ui/shell-web';assets=ROOT/'target/shell-web/dist'
     receipt=ROOT/'target/shell-web/build.json'
@@ -75,7 +81,8 @@ def build():
          ROOT/'personality/browser-shell',ROOT/'scripts/build_stage.py'],
         applications,lambda value: [Path(value.rsplit('@',1)[0]).parent],
         dependency=dict(command=application_command,
-            sdk=hashlib.sha256((cache/'sdk.json').read_bytes()).hexdigest()),
+            sdk=hashlib.sha256((cache/'sdk.json').read_bytes()).hexdigest(),
+            streams=hashlib.sha256((sdk/'build/mlibc-stream.json').read_bytes()).hexdigest()),
         # Freezing admits the built closure for the kernel; it does not produce
         # C++ archives. Its own stage tracks these consumer-only recipes.
         ignored_sources=[cxx/'current/freeze.py',cxx/'current/test_freeze.py'])

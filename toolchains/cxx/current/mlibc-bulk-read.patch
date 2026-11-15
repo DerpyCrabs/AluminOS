@@ -1,6 +1,14 @@
 --- a/options/ansi/generic/file-io.cpp
 +++ b/options/ansi/generic/file-io.cpp
-@@ -119,10 +119,10 @@
+@@ -1,5 +1,7 @@
+ 
+ #include <errno.h>
++#include <fcntl.h>
++#include <sys/stat.h>
+ #include <stdlib.h>
+ #include <stdint.h>
+ #include <string.h>
+@@ -119,10 +121,10 @@
  		buffer += unget_length;
  		max_size -= unget_length;
  
@@ -15,7 +23,7 @@
  	}
  
  	if(globallyDisableBuffering || _bufmode == buffer_mode::no_buffer) {
-@@ -138,6 +138,33 @@
+@@ -138,6 +140,33 @@
  	}
  
  	__io_mode = 0;
@@ -49,10 +57,15 @@
  
  	// Clear the buffer, then buffer new data.
  	if(__offset == __valid_limit) {
-@@ -206,6 +233,35 @@
- 		return 0;
- 	}
- 
+@@ -187,6 +216,35 @@
+ 		if(int e = io_write(buffer, max_size, &io_size); e) {
+ 			__status_bits |= __MLIBC_ERROR_BIT;
+ 			return e;
++		}
++		*actual_size = io_size;
++		return 0;
++	}
++
 +	// Large fully buffered writes bypass the staging buffer. Flush old dirty
 +	// bytes first, then restore the logical position (including read-ahead).
 +	if(_bufmode == buffer_mode::full_buffer && max_size >= __buffer_size) {
@@ -77,11 +90,90 @@
 +		if(!io_size) {
 +			__status_bits |= __MLIBC_ERROR_BIT;
 +			return EIO;
+ 		}
+ 		*actual_size = io_size;
+ 		return 0;
+@@ -303,6 +361,48 @@
+ }
+ 
+ int abstract_file::seek(off_t offset, int whence) {
++	// Speculative input is permitted only by an explicitly capable backend.
++	if(whence == SEEK_SET && offset >= 0 && !globallyDisableBuffering
++			&& allows_seek_refill() && !_init_bufmode()
++			&& _bufmode != buffer_mode::no_buffer && __io_mode == 0
++			&& __dirty_begin == __dirty_end) {
++		_ensure_allocation();
++		if(__buffer_size) {
++			off_t position;
++			if(__valid_limit && !io_seek(0, SEEK_CUR, &position)
++					&& position >= off_t(__io_offset)) {
++				auto base = position - off_t(__io_offset);
++				if(offset >= base && offset - base <= off_t(__valid_limit)) {
++					__offset = size_t(offset - base);
++					__unget_ptr = __buffer_ptr;
++					__status_bits &= ~__MLIBC_EOF_BIT;
++					return 0;
++				}
++			}
++			auto remainder = size_t(offset % __buffer_size);
++			auto base = offset - off_t(remainder);
++			if(!io_seek(base, SEEK_SET, &position)) {
++				size_t actual = 0;
++				int error = io_read(__buffer_ptr, __buffer_size, &actual);
++				if(!error && actual >= remainder) {
++					purge();
++					__offset = remainder;
++					__io_offset = __valid_limit = actual;
++					__status_bits &= ~__MLIBC_EOF_BIT;
++					return 0;
++				}
++				// A short refill or read error must still implement ordinary
++				// positioning, including successful seeks beyond EOF.
++				int restore = io_seek(offset, SEEK_SET, &position);
++				purge();
++				if(restore)
++					return restore;
++				__status_bits &= ~__MLIBC_EOF_BIT;
++				return 0;
++			}
 +		}
-+		*actual_size = io_size;
-+		return 0;
 +	}
 +
- 	// Flush the buffer if necessary.
- 	if(__offset == __buffer_size) {
- 		if(int e = _write_back(); e)
+ 	if(int e = _write_back(); e)
+ 		return e;
+ 
+@@ -569,6 +669,16 @@
+ 	return 0;
+ }
+ 
++bool fd_file::allows_seek_refill() {
++	int saved_errno = errno;
++	struct stat st;
++	int flags = fcntl(_fd, F_GETFL);
++	bool eligible = flags >= 0 && (flags & O_ACCMODE) != O_WRONLY
++			&& !fstat(_fd, &st) && S_ISREG(st.st_mode);
++	errno = saved_errno;
++	return eligible;
++}
++
+ int fd_file::determine_type(stream_type *type) {
+ 	off_t offset;
+ 	int e = mlibc::sysdep<Seek>(_fd, 0, SEEK_CUR, &offset);
+--- a/options/ansi/include/mlibc/file-io.hpp
++++ b/options/ansi/include/mlibc/file-io.hpp
+@@ -83,6 +83,7 @@
+ 	bool check_orientation(stream_orientation orientation);
+ 
+ protected:
++	virtual bool allows_seek_refill() { return false; }
+ 	virtual int determine_type(stream_type *type) = 0;
+ 	virtual int determine_bufmode(buffer_mode *mode) = 0;
+ 	virtual int io_read(char *buffer, size_t max_size, size_t *actual_size) = 0;
+@@ -130,6 +131,7 @@
+ 	static int parse_modestring(const char *mode);
+ 
+ protected:
++	bool allows_seek_refill() override;
+ 	int determine_type(stream_type *type) override;
+ 	int determine_bufmode(buffer_mode *mode) override;
+ 

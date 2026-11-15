@@ -9,6 +9,9 @@
 #include <limits>
 #include <vector>
 #include <sys/types.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 // mlibc exposes the C memchr signature to its implementation; glibc's C++
 // overload adds const qualification. Match the implementation header contract.
 static void *mlibc_memchr(const void *p,int c,size_t n){return const_cast<void *>(std::memchr(p,c,n));}
@@ -37,14 +40,16 @@ struct abstract_file {
     explicit abstract_file(size_t size=200000):data(size) {
         for(size_t i=0;i<size;++i)data[i]=char(i%251);
     }
+    bool eligible=true;
+    bool allows_seek_refill(){return eligible&&_type==stream_type::file_like;}
     int _init_bufmode(){return 0;}
     int _init_type(){return 0;}
     void _ensure_allocation(){}
     int io_read(char *out,size_t length,size_t *actual){
         reads.push_back(length);
         if(failure)return failure;
-        *actual=std::min({length,cap,data.size()-position});
-        memcpy(out,data.data()+position,*actual);position+=*actual;return 0;
+        *actual=std::min({length,cap,(position < data.size() ? data.size()-position : 0)});
+        if(*actual)memcpy(out,data.data()+position,*actual);position+=*actual;return 0;
     }
     int io_write(const char *in,size_t length,size_t *actual){
         ++writes;write_requests.push_back(length);
@@ -54,16 +59,22 @@ struct abstract_file {
     }
     int io_seek(off_t offset,int whence,off_t *actual){
         ++seeks;if(_type==stream_type::pipe_like)return ESPIPE;
-        assert(whence==SEEK_CUR);assert(off_t(position)+offset>=0);
+        if(whence==SEEK_SET)position=0;
+        else if(whence==SEEK_END)position=data.size();
+        else assert(whence==SEEK_CUR);
+        if(off_t(position)+offset<0)return EINVAL;
         position=off_t(position)+offset;*actual=position;return 0;
     }
     int read(char*,size_t,size_t*);
     int write(const char*,size_t,size_t*);
     int unget(char);
     int tell(off_t*);
+    int seek(off_t,int);
+    void purge();
     int _write_back();
     int _reset();
 };
+struct fd_file {int _fd;bool allows_seek_refill();};
 // ACTUAL_MLIBC_METHODS
 static size_t read_all(abstract_file &file,char *out,size_t length){
     size_t total=0;
@@ -103,6 +114,61 @@ int main(int argc,char **argv){
         CHECK(line.write("abc\ndef",7,&n)==0&&n==4&&line.position==4);
         CHECK(line.write(data.data(),9000,&n)==0&&n==4092&&line.writes==1);
         return 0;
+    }
+    if(argc==2&&!strcmp(argv[1],"seek")){
+        abstract_file f;char c;size_t n;off_t at;
+        CHECK(f.read(&c,1,&n)==0);CHECK(f.unget('Z')=='Z');
+        f.__status_bits |= __MLIBC_EOF_BIT;
+        CHECK(f.seek(200,SEEK_SET)==0);
+        CHECK(!(f.__status_bits&__MLIBC_EOF_BIT));
+        CHECK(f.tell(&at)==0&&at==200);
+        CHECK(f.read(&c,1,&n)==0&&c==f.data[200]);
+        CHECK(f.reads.size()==1);
+        CHECK(f.seek(4096,SEEK_SET)==0&&f.tell(&at)==0&&at==4096);
+        CHECK(f.seek(9001,SEEK_SET)==0&&f.tell(&at)==0&&at==9001);
+        f.failure=EIO;CHECK(f.seek(16001,SEEK_SET)==0);
+        CHECK(f.read(&c,1,&n)==EIO);
+        abstract_file shortfile(12);CHECK(shortfile.read(&c,1,&n)==0);
+        CHECK(shortfile.seek(11,SEEK_SET)==0);
+        CHECK(shortfile.read(&c,1,&n)==0&&c==shortfile.data[11]);
+        abstract_file pipe;pipe._type=stream_type::pipe_like;
+        CHECK(pipe.read(&c,1,&n)==0);CHECK(pipe.seek(0,SEEK_SET)==ESPIPE);
+        CHECK(pipe.read(&c,1,&n)==0&&c==pipe.data[1]);
+        abstract_file w;CHECK(w.write("abc",3,&n)==0);
+        CHECK(w.seek(0,SEEK_SET)==0&&w.writes==1);
+        return 0;
+    }
+    if(argc==2&&!strcmp(argv[1],"seek-refill")){
+        abstract_file f;char c;size_t n;off_t at;
+        CHECK(f.seek(9001,SEEK_SET)==0&&f.tell(&at)==0&&at==9001);
+        CHECK(f.reads.size()==1&&f.position==12288);
+        CHECK(f.read(&c,1,&n)==0&&c==f.data[9001]&&f.reads.size()==1);
+        abstract_file disabled;disabled.eligible=false;
+        CHECK(disabled.seek(9001,SEEK_SET)==0&&disabled.reads.empty()&&disabled.position==9001);
+        abstract_file unbuffered;unbuffered._bufmode=buffer_mode::no_buffer;
+        CHECK(unbuffered.seek(9001,SEEK_SET)==0&&unbuffered.reads.empty());
+        abstract_file shortfile(9002);shortfile.cap=2;
+        CHECK(shortfile.seek(9001,SEEK_SET)==0&&shortfile.tell(&at)==0&&at==9001);
+        CHECK(shortfile.read(&c,1,&n)==0&&n==1&&c==shortfile.data[9001]);
+        CHECK(shortfile.seek(12000,SEEK_SET)==0&&shortfile.tell(&at)==0&&at==12000);
+        CHECK(shortfile.read(&c,1,&n)==0&&n==0);
+        abstract_file failed;failed.failure=EIO;
+        CHECK(failed.seek(9001,SEEK_SET)==0&&failed.tell(&at)==0&&at==9001);
+        CHECK(!(failed.__status_bits&__MLIBC_ERROR_BIT));
+        abstract_file update;CHECK(update.write("abc",3,&n)==0);
+        CHECK(update.seek(9001,SEEK_SET)==0&&update.reads.empty());
+        CHECK(update.read(&c,1,&n)==0&&c==update.data[9001]);
+        return 0;
+    }
+    if(argc==2&&!strcmp(argv[1],"seek-capability")){
+        char path[]="/tmp/aluminos-stream-XXXXXX";int rw=mkstemp(path);CHECK(rw>=0);
+        int ro=open(path,O_RDONLY),wo=open(path,O_WRONLY);unlink(path);CHECK(ro>=0&&wo>=0);
+        errno=EDOM;CHECK(fd_file{rw}.allows_seek_refill()&&errno==EDOM);
+        CHECK(fd_file{ro}.allows_seek_refill());CHECK(!fd_file{wo}.allows_seek_refill());
+        int pipes[2];CHECK(pipe(pipes)==0);CHECK(!fd_file{pipes[0]}.allows_seek_refill());
+        int directory=open("/tmp",O_RDONLY|O_DIRECTORY);CHECK(directory>=0&&!fd_file{directory}.allows_seek_refill());
+        close(directory);close(pipes[0]);close(pipes[1]);close(ro);close(wo);close(rw);
+        CHECK(!fd_file{-1}.allows_seek_refill());return 0;
     }
     bool bulk=argc==2&&!strcmp(argv[1],"bulk");
     if(bulk){

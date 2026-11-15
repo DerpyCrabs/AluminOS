@@ -21,9 +21,10 @@ impl BlockDevice for Port {
     }
 }
 struct Lane {token:u64,index:usize,handle:ReadHandle<Port>,submitted:bool,cancelled:bool,ahead:Option<(u64,usize)>}
-pub(super) struct Batch<D:BlockDevice>{pub device:D,pub ranges:ReservedRanges,lanes:Vec<Lane>,failed:Option<Error>,cursor:usize}
+pub(super) struct Batch<D:BlockDevice>{pub device:D,pub ranges:ReservedRanges,lanes:Vec<Lane>,failed:Option<Error>,cursor:usize,completed_ahead:Option<(u32,u64,usize)>}
 impl<D:BlockDevice> Batch<D>{
-    pub fn new(device:D,ranges:ReservedRanges)->Self{Self{device,ranges,lanes:Vec::new(),failed:None,cursor:0}}
+    pub fn new(device:D,ranges:ReservedRanges)->Self{Self{device,ranges,lanes:Vec::new(),failed:None,cursor:0,completed_ahead:None}}
+    pub fn take_completed_ahead(&mut self)->Option<(u32,u64,usize)>{self.completed_ahead.take()}
     pub fn prepare_progress(&mut self)->Result<crate::ProgressState,Error>{
         crate::ProgressState::from_read_wait(self.prepare_read_wait())
     }
@@ -132,14 +133,17 @@ impl<D:BlockDevice> Batch<D>{
         self.cursor=if self.lanes.is_empty(){0}else{index%self.lanes.len()};
         // Detached speculation never publishes a descriptor index: ordinary
         // close may already have removed/swapped that table entry.
-        if lane.token==0 {return Ok(None)}
+        if lane.token==0 {
+            if let Some((offset,length))=lane.ahead {self.completed_ahead=Some((file.inode.number,offset,length));}
+            return Ok(None)
+        }
         if let Some((offset,length))=lane.ahead {
             if length!=0&&length<=128*1024&&!self.has_background_reads()&&self.lanes.try_reserve(1).is_ok() {
                 if let (Ok(snapshot),Ok(ranges))=(file.read_snapshot(),self.ranges.try_copy()) {
                     let port=Port{geometry:self.device.geometry(),max:self.device.max_transfer_sectors(),request:None,completion:None};
                     let mut handle=resume(port,ranges,snapshot);
                     if handle.read_at(offset,length).is_ok() {
-                        self.lanes.push(Lane{token:0,index:lane.index,handle,submitted:false,cancelled:false,ahead:None});
+                        self.lanes.push(Lane{token:0,index:lane.index,handle,submitted:false,cancelled:false,ahead:Some((offset,length))});
                     }
                 }
             }

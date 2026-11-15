@@ -4255,6 +4255,50 @@ fn owner_parallel_reads_complete_out_of_order_and_mutations_are_barriers(){
 fn owner_with_pending_readahead()->(aluminos_ext4::owner::Owner<Disk>,aluminos_ext4::FileId,Rc<RefCell<State>>,Vec<u8>){
     owner_with_pending_readahead_orphan(false)
 }
+
+#[test]
+fn readahead_completed_window_survives_reopen_but_not_mutation(){
+    use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
+    for mutate in [false,true] {
+        let (disk,_,expected)=contiguous_regular_file_size(128*1024);
+        let (session,file)=ReadSession::from_handle(open_named(disk,"/batch-data")).unwrap();
+        let mut owner=Owner::new(session.into_writable().ok().unwrap()).ok().unwrap();
+        owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
+        let mut replied=false;
+        for _ in 0..10000 {
+            owner.poll();
+            if let Some((_,result))=owner.take(){
+                assert!(!replied);replied=true;
+                assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[..4096]));
+            }
+            if replied&&!owner.has_background_reads(){break}
+        }
+        assert!(replied);assert!(!owner.has_background_reads());
+        let mut session=owner.into_session().ok().unwrap();
+        if mutate {
+            let uid=session.metadata(file).unwrap().uid;
+            session.chmod(file,uid,0o600,123456791,0).unwrap();
+            assert!(matches!(session_event(&mut session),SessionEvent::ModeChanged(_)));
+        }
+        session.close(file).unwrap();session.open_path("/batch-data").unwrap();
+        let SessionEvent::Opened(file,_)=session_event(&mut session)else{panic!("reopen")};
+        let mut owner=Owner::new(session).ok().unwrap();
+        owner.submit(Request::Read{file,offset:8192,length:4096}).ok().unwrap();
+        let mut replied=false;
+        for _ in 0..10000 {
+            owner.poll();
+            if let Some((_,result))=owner.take(){
+                assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[8192..12288]));
+                assert_eq!(owner.has_background_reads(),!mutate,"only completed, uninvalidated inode history can extend a reopened stream");
+                replied=true;break
+            }
+        }
+        assert!(replied);
+        for _ in 0..10000 {if !owner.has_background_reads(){break}assert!(!owner.poll());assert!(owner.take().is_none());}
+        assert!(!owner.has_background_reads());assert!(!owner.failed());
+        let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();assert!(session.release().is_ok());
+    }
+}
 fn owner_with_pending_readahead_orphan(orphan:bool)->(aluminos_ext4::owner::Owner<Disk>,aluminos_ext4::FileId,Rc<RefCell<State>>,Vec<u8>){
     use aluminos_ext4::{ReadSession,SessionEvent,owner::{Owner,Request}};
     let (disk,state,expected)=contiguous_regular_file_size(16384);
@@ -4297,6 +4341,31 @@ fn owner_readahead_progresses_after_last_demand_reply_without_client_requests(){
     assert!(!owner.failed());
     let mut session=owner.into_session().ok().unwrap();
     session.close(file).unwrap();assert!(session.release().is_ok());
+}
+
+#[test]
+fn readahead_is_not_cancelled_by_open_or_metadata(){
+    use aluminos_ext4::{SessionEvent,OpenKind,owner::Request};
+    for open in [false,true] {
+        let (mut owner,file,state,_)=owner_with_pending_readahead();
+        let before=state.borrow().read_completions;
+        let request=if open {Request::Open{path:"/batch-data".into(),kind:OpenKind::Regular,follow:true}}
+                    else {Request::Metadata(file)};
+        owner.submit(request).ok().unwrap();
+        let mut completed=false;let mut second=None;
+        for _ in 0..10000 {
+            owner.poll();
+            if let Some((_,result))=owner.take(){
+                assert!(state.borrow().read_completions>before,"read-only request cancelled unsent read-ahead");
+                match result.unwrap(){SessionEvent::Opened(id,_)=>second=Some(id),SessionEvent::Metadata(_)=>{},_=>panic!("read-only response")}
+                completed=true;break
+            }
+        }
+        assert!(completed);assert!(!owner.has_background_reads());assert!(!owner.failed());
+        let mut session=owner.into_session().ok().unwrap();session.close(file).unwrap();
+        if let Some(id)=second{session.close(id).unwrap();}
+        assert!(session.release().is_ok());
+    }
 }
 
 #[test]

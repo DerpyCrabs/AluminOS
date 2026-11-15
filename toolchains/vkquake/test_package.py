@@ -19,7 +19,7 @@ class GamePackage(unittest.TestCase):
         self.manifest=self.root/'runtime.json'
         self.proof=self.root/'bulk.json'
         digest=m.sha(self.root/'libc.a')
-        self.proof.write_text(json.dumps(dict(schema=1,member='options_ansi_generic_file-io.cpp.o',archive_sha256=digest)))
+        self.proof.write_text(json.dumps(dict(schema=2,integration='SDK source preparation; all libc consumers',archive_sha256=digest)))
         self.resources=self.root/'resources.tar';self.resources.write_bytes(b'authenticated browser resources')
         self.manifest.write_text(json.dumps(dict(schema=1,kind='aluminos-current-js-x86_64',entry='browser',presentation='gpu',inputs=self.records,
             resources=dict(source=str(self.resources),sha256=m.sha(self.resources)),

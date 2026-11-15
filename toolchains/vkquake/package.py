@@ -28,7 +28,7 @@ def runtime_inputs(manifest, expected):
             or not Path(bulk['source']).is_file() or sha(Path(bulk['source'])) != bulk.get('sha256'):
         raise ValueError('current runtime donor lacks verified bulk fread')
     proof = json.loads(Path(bulk['source']).read_text())
-    if proof.get('schema') != 1 or proof.get('member') != 'options_ansi_generic_file-io.cpp.o' or proof.get('archive_sha256') != bulk.get('archive_sha256'):
+    if proof.get('schema') != 2 or proof.get('integration') != 'SDK source preparation; all libc consumers' or proof.get('archive_sha256') != bulk.get('archive_sha256'):
         raise ValueError('bulk fread proof mismatch')
     records = []
     for name in RUNTIME:

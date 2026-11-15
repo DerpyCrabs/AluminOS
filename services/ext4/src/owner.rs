@@ -53,6 +53,16 @@ pub enum Request {
     Close(FileId),
 }
 impl Request {
+    // Read-only metadata work still waits for the serialized device owner,
+    // but must not discard useful read-ahead merely because a file is opened
+    // or inspected. Mutation barriers and orphan close retain cancellation.
+    fn cancels_readahead(&self)->bool {
+        !matches!(self,Self::Read{..}|Self::OpenChecked{..}|Self::Open{..}
+            |Self::OpenRelativeChecked{..}|Self::OpenRelative{..}|Self::Metadata(_)
+            |Self::DirectoryPath(_)|Self::PathMetadataChecked{..}|Self::RelativeMetadataChecked{..}
+            |Self::PathMetadata{..}|Self::RelativeMetadata{..}|Self::ReadDirectory{..}
+            |Self::ReadLinkChecked{..}|Self::ReadLink{..})
+    }
     // Bound retained capacities, not only lengths. Result storage is reserved
     // until the client takes completion; the session working set is separate.
     pub(crate) fn charge(&self) -> Result<usize, Error> {
@@ -282,7 +292,7 @@ impl<D:BlockDevice> Owner<D> {
                 }
             }
         }
-        if self.queued.front().is_some_and(|q|!matches!(q.request,Request::Read{..})){
+        if self.queued.front().is_some_and(|q|q.request.cancels_readahead()){
             self.session.cancel_background_reads();
         }
         if self.reads.is_empty()&&!self.has_background_reads(){return false}

@@ -49,7 +49,7 @@ enum State<D:BlockDevice> {
     Reading(ReadHandle<D>,usize),Resolving(super::resolve::Resolve<D>),Failed,
 }
 pub enum SessionEvent {ModeChanged(FileId),Path(alloc::vec::Vec<u8>),Metadata(crate::Metadata),Directory{file:FileId,entries:Vec<crate::DirectoryEntry>,next:Option<crate::DirectoryCursor>},ReadLink(Vec<u8>),Created{directory:FileId,inode:u32},Closed(FileId),Truncated{file:FileId,size:u64},Opened(FileId,crate::Metadata),Read(aluminos_block::ReadBuffer),Written{file:FileId,bytes:usize,next:u64},Synced(FileId),Renamed{directory:FileId},Linked{directory:FileId},Unlinked{directory:FileId}}
-pub struct ReadSession<D:BlockDevice> {lookup_cache:super::lookup_cache::LookupCache,directory_cache:Option<(u32,u64,aluminos_block::ReadBuffer)>,version:u64,state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
+pub struct ReadSession<D:BlockDevice> {read_ahead:readahead::History,lookup_cache:super::lookup_cache::LookupCache,directory_cache:Option<(u32,u64,aluminos_block::ReadBuffer)>,version:u64,state:State<D>,files:Vec<Entry>,identity:u64,next:u64,journal:Option<super::JournalLease>,orphans:Vec<(u32,u64,u32)>}
 /// Explicit write capability over the same bounded open-handle table. One
 /// operation owns the device at a time; Written is published only after commit,
 /// checkpoint barriers and checksum-validated inode refresh. Retained unlink
@@ -237,7 +237,8 @@ impl<D:BlockDevice> ReadSession<D> {
             let ranges=batch.prepare()?;
             let file=self.files[index].file.as_mut().ok_or(Error::State)?.read_snapshot()?;
             let mut sequential=self.files[index].sequential;
-            let ahead=sequential.admit(offset,length,file.inode.size);
+            let stream=sequential.admit(offset,length,file.inode.size);
+            let ahead=self.read_ahead.admit(file.inode.number,offset,length,file.inode.size).or(stream);
             batch.insert(token,index,file,ranges,offset,length,ahead)?;
             self.files[index].sequential=sequential;
             Ok(())
@@ -278,6 +279,7 @@ impl<D:BlockDevice> ReadSession<D> {
     // The owner has drained speculative DMA before entering any mutation.
     fn invalidate_read_state(&mut self){
         self.lookup_cache.clear();
+        self.read_ahead.clear();
         for entry in &mut self.files{entry.sequential=readahead::Sequential::default();}
     }
     pub fn has_background_reads(&self)->bool{matches!(&self.state,State::Parallel(batch) if batch.has_background_reads())}
@@ -288,6 +290,7 @@ impl<D:BlockDevice> ReadSession<D> {
     pub(crate) fn poll_read_lanes(&mut self)->Result<Option<(u64,aluminos_block::ReadBuffer)>,Error>{
         let State::Parallel(batch)=&mut self.state else{return Err(Error::State)};
         let result=batch.poll()?;
+        if let Some((inode,offset,length))=batch.take_completed_ahead(){self.read_ahead.remember(inode,offset,length);}
         let result=if let Some((token,index,file,bytes))=result{
             let entry=self.files.get_mut(index).ok_or(Error::Corrupt)?;
             entry.file=Some(file);
@@ -316,7 +319,7 @@ impl<D:BlockDevice> ReadSession<D> {
     }
     fn empty(device:D,ranges:ReservedRanges)->Result<Self,Error> {
         let identity=NEXT_SESSION.try_update(Ordering::Relaxed,Ordering::Relaxed,|id|id.checked_add(1)).map_err(|_|Error::State)?;
-        Ok(Self{lookup_cache:Default::default(),directory_cache:None,version:0,state:State::Idle(device,ranges),files:Vec::new(),identity,next:1,journal:None,orphans:Vec::new()})
+        Ok(Self{read_ahead:Default::default(),lookup_cache:Default::default(),directory_cache:None,version:0,state:State::Idle(device,ranges),files:Vec::new(),identity,next:1,journal:None,orphans:Vec::new()})
     }
     /// Return the device only when every handle is closed and no I/O is owned.
     /// On rejection the caller gets the intact session back.
