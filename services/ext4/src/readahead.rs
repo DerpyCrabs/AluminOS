@@ -1,128 +1,152 @@
-//! Bounded page-based read-ahead hints. Data authority stays in the normal
-//! extent reader and block cache; hints never satisfy a read themselves.
+//! Policy windows include demand; only their speculative tails own lanes.
 extern crate alloc;
 use alloc::vec::Vec;
 const PAGE:u64=4096;
-const MAX:usize=128*1024;
-fn end(offset:u64,length:usize,size:u64)->u64 {
-    offset.saturating_add(length as u64).min(size).div_ceil(PAGE).saturating_mul(PAGE)
+pub(super) fn maximum(sectors:u32)->usize {
+    // Linux blk_apply_bdi_limits scales the policy horizon to two I/Os.
+    // Keep that growth horizon separate from our retained lane's byte bound:
+    // a speculative ReadHandle still never owns more than MAX_READ_BYTES.
+    (u64::from(sectors)*1024).clamp(256*1024,2*crate::MAX_READ_BYTES as u64) as usize/PAGE as usize*PAGE as usize
 }
-fn initial(bytes:usize)->usize {
-    // Linux mm/readahead.c get_init_ra_size: round the demand to a power of
-    // two, then grow within the admitted maximum (32 pages here).
-    let pages=bytes.div_ceil(PAGE as usize).clamp(1,MAX/PAGE as usize).next_power_of_two();
-    let max=MAX/PAGE as usize;
-    (if pages<=max/32{pages*4}else if pages<=max/4{pages*2}else{max})*PAGE as usize
+fn initial(bytes:usize,max:usize)->usize {
+    let pages=bytes.div_ceil(PAGE as usize).max(1).next_power_of_two();
+    let limit=max/PAGE as usize;
+    ((if pages<=limit/32{pages*4}else if pages<=limit/4{pages*2}else{limit})*PAGE as usize).min(crate::MAX_READ_BYTES)
 }
-fn tail(start:u64,bytes:usize,size:u64)->Option<(u64,usize)> {
-    let length=size.saturating_sub(start).min(bytes as u64) as usize;
-    (length!=0).then_some((start,length))
+fn next(span:usize,max:usize)->usize {
+    (if span<max/16{span*4}else if span<=max/2{span*2}else{max}).min(crate::MAX_READ_BYTES)
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct Window {start:u64,total:usize,marker:u64}
+impl Window {
+    fn end(self)->u64{self.start.saturating_add(self.total as u64)}
+    // A large demand can cross several async markers in one RPC. Linux's
+    // page-cache walk advances at each such marker; skip already demanded
+    // windows here without issuing duplicate speculative reads for them.
+    fn after_demand(mut self,demand_end:u64,max:usize)->Self{
+        while self.end()<=demand_end {
+            self.start=self.end();
+            self.total=next(self.total,max).min(max);
+        }
+        self.marker=self.start.max(demand_end);
+        self
+    }
+    pub fn tail(self,offset:u64,length:usize,size:u64)->Option<(u64,usize)>{
+        let demand_end=offset.saturating_add(length as u64).min(size).div_ceil(PAGE)*PAGE;
+        let start=self.start.max(demand_end);
+        let end=self.end().min(size);
+        (start<end).then_some((start,end.saturating_sub(start) as usize))
+    }
 }
 #[derive(Clone,Copy,Default)]
-pub(super) struct Sequential {end:Option<u64>,window:usize}
+pub(super) struct Sequential {end:Option<u64>}
 impl Sequential {
-    pub fn admit(&mut self,offset:u64,length:usize,size:u64)->Option<(u64,usize)>{
+    pub fn admit(&mut self,offset:u64,length:usize,size:u64,max:usize)->Option<Window>{
         if length==0||offset>=size{return None}
-        let next=end(offset,length,size);
-        let page=offset/PAGE;
-        // Reads in the same or following page continue a stream. Stdio can
-        // consume an unaligned prefix separately from its following bulk read.
-        let sequential=self.end.is_some_and(|old|page>=old.saturating_sub(1)/PAGE && page<=old/PAGE);
-        let demand=(next-offset/PAGE*PAGE).min(MAX as u64) as usize;
-        self.window=if sequential {
-            initial(demand).max(self.window.saturating_mul(2)).min(MAX)
-        }else if offset==0{initial(demand)}else{0};
-        self.end=Some(offset.saturating_add(length as u64).min(size));
-        tail(next,self.window,size)
+        let end=offset.saturating_add(length as u64).min(size);
+        let sequential=self.end.is_some_and(|old|offset==old && end.div_ceil(PAGE)>old.div_ceil(PAGE));
+        self.end=Some(end);
+        if offset!=0&&!sequential{return None}
+        let start=offset/PAGE*PAGE;
+        let total=initial((end.div_ceil(PAGE)*PAGE-start).min(max as u64) as usize,max);
+        Some(Window{start,total,marker:0}.after_demand(end.div_ceil(PAGE)*PAGE,max))
     }
 }
-
-/// Retained speculative windows survive descriptor close. Like inode page
-/// cache context in Linux, this lets a reopened stream continue read-ahead.
-/// Eviction can make a hint stale, but it can only cause bounded extra I/O:
-/// every demand and speculative read still goes through the authoritative cache.
+/// Inode markers survive close and are removed only after lane admission.
 #[derive(Default)]
-pub(super) struct History {windows:Vec<(u32,u64,usize)>}
+pub(super) struct History {windows:Vec<(u32,Window)>}
 impl History {
     pub fn clear(&mut self){self.windows.clear();}
-    pub fn remember(&mut self,inode:u32,start:u64,length:usize){
-        if length==0||length>MAX{return}
-        if self.windows.contains(&(inode,start,length)){return}
+    pub fn remember(&mut self,inode:u32,window:Window){
+        if self.windows.contains(&(inode,window)){return}
         if self.windows.len()==64{self.windows.remove(0);}
-        if self.windows.try_reserve(1).is_ok(){self.windows.push((inode,start,length));}
+        if self.windows.try_reserve(1).is_ok(){self.windows.push((inode,window));}
     }
-    /// Commit consumption only after the successor owns a retained lane.
-    pub fn consume(&mut self,inode:u32,offset:u64,length:usize,size:u64){
-        let demand_end=end(offset,length,size);
-        if let Some(index)=self.windows.iter().position(|&(number,start,len)|number==inode
-            && offset<start.saturating_add(len as u64)&&demand_end>start){self.windows.remove(index);}
+    fn trigger(&self,inode:u32,offset:u64,length:usize)->Option<usize>{
+        self.windows.iter().position(|&(number,w)|number==inode&&offset/PAGE<=w.marker/PAGE
+            &&offset.saturating_add(length as u64)>w.marker)
     }
-    pub fn admit(&mut self,inode:u32,offset:u64,length:usize,size:u64)->Option<(u64,usize)>{
+    pub fn consume(&mut self,inode:u32,offset:u64,length:usize){
+        if let Some(i)=self.trigger(inode,offset,length){self.windows.remove(i);}
+    }
+    pub fn admit(&self,inode:u32,offset:u64,length:usize,size:u64,max:usize)->Option<Window>{
         if length==0||offset>=size{return None}
-        let demand_end=end(offset,length,size);
-        let index=self.windows.iter().position(|&(number,start,len)|number==inode
-            && offset<start.saturating_add(len as u64)&&demand_end>start)?;
-        let (_,start,len)=self.windows[index];
-        let next=start.saturating_add(len as u64).div_ceil(PAGE).saturating_mul(PAGE).max(demand_end);
-        tail(next,len.saturating_mul(2).min(MAX),size)
+        let (_,old)=self.windows[self.trigger(inode,offset,length)?];
+        let start=old.end();
+        let total=next(old.total,max).min(max);
+        let demand_end=offset.saturating_add(length as u64).min(size).div_ceil(PAGE)*PAGE;
+        let window=Window{start,total,marker:0}.after_demand(demand_end,max);
+        window.tail(offset,length,size).map(|_|window)
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn aligns_speculation_and_recognizes_stdio_page_continuation(){
-        let mut s=Sequential::default();
-        assert_eq!(s.admit(0,12,1<<20),Some((4096,16384)));
-        assert_eq!(s.admit(100000,100,1<<20),None);
-        assert!(s.admit(100100,20000,1<<20).is_some());
-        let (start,len)=s.admit(120100,8192,1<<20).unwrap();
-        assert_eq!(start%PAGE,0);assert!(start>=128292);assert!(len<=MAX);
-        assert_eq!(s.admit(7,100,1<<20),None);
+    fn sequential_and_reopened_marker(){
+        let max=maximum(0);let mut s=Sequential::default();let mut h=History::default();
+        let w=s.admit(0,4096,1<<20,max).unwrap();
+        assert_eq!(w.total,16384);assert_eq!(w.tail(0,4096,1<<20),Some((4096,12288)));
+        h.remember(1,w);
+        let successor=h.admit(1,4096,16384,1<<20,max).unwrap();
+        assert_eq!(successor.start,16384);assert_eq!(successor.total,32768);
+        assert_eq!(successor.tail(4096,16384,1<<20),Some((20480,28672)));
+        // Failed admission leaves the one-shot marker available to another open.
+        assert_eq!(h.admit(1,4096,16384,1<<20,max),Some(successor));
+        h.consume(1,4096,16384);h.remember(1,successor);
+        assert!(h.admit(1,4096,4096,1<<20,max).is_none());
+        assert!(h.admit(1,20480,4096,1<<20,max).is_some());
+        assert!(s.admit(0,4096,1<<20,max).is_some());
+        assert!(s.admit(0,4096,1<<20,max).is_some());
     }
     #[test]
-    fn clamps_eof_and_ignores_empty(){
-        let mut s=Sequential::default();
-        assert_eq!(s.admit(0,4096,5000),Some((4096,904)));
-        assert_eq!(s.admit(4096,904,5000),None);
-        assert_eq!(s.admit(0,0,5000),None);
-        assert_eq!(s.admit(u64::MAX,10,5000),None);
+    fn eof_and_bounds(){
+        let max=maximum(u32::MAX);assert_eq!(max,2*crate::MAX_READ_BYTES);
+        assert_eq!(maximum(0),256*1024);
+        let mut s=Sequential::default();let w=s.admit(0,4096,5000,max).unwrap();
+        assert_eq!(w.tail(0,4096,5000),Some((4096,904)));
+        assert!(w.tail(4096,904,5000).is_none());
+        for pages in 1..=256{assert!(initial(pages*4096,max)<=max);assert!(next(pages*4096,max)<=max);}
+        assert!(s.admit(5000,4096,5000,max).is_none());
     }
     #[test]
-    fn reopened_stream_consumes_only_its_inode_hint_once(){
-        let mut h=History::default();h.remember(7,4096,16384);
-        assert_eq!(h.admit(8,4096,4096,1<<20),None);
-        assert_eq!(h.admit(7,4096,4096,1<<20),Some((20480,32768)));
-        h.consume(7,4096,4096,1<<20);
-        assert_eq!(h.admit(7,4096,4096,1<<20),None);
-        h.remember(7,4096,16384);h.clear();
-        assert_eq!(h.admit(7,4096,4096,1<<20),None);
+    fn large_demand_crosses_markers_without_duplicate_io(){
+        let max=maximum(2048);let size=4*max as u64;let demand=crate::MAX_READ_BYTES;
+        let mut s=Sequential::default();let mut h=History::default();
+        let first=s.admit(0,4096,size,max).unwrap();h.remember(7,first);
+        let w=h.admit(7,4096,demand,size,max).unwrap();
+        let (start,len)=w.tail(4096,demand,size).unwrap();
+        assert!(start>=4096+demand as u64);assert!(len<=demand);
+        assert!(h.admit(8,4096,demand,size,max).is_none());
+        h.consume(7,4096,demand);h.remember(7,w);
+        assert!(h.admit(7,4096,demand,size,max).is_none());
+        let w=s.admit(0,demand,size,max).unwrap();
+        assert_eq!(w.tail(0,demand,size),Some((demand as u64,demand)));
     }
     #[test]
-    fn rejected_successor_preserves_pending_trigger_and_completion_cannot_rearm_it(){
-        let mut h=History::default();
-        h.remember(7,4096,16384);
-        let successor=h.admit(7,4096,4096,1<<20);
-        // No commit: a full waiting slot or failed snapshot retains the marker.
-        assert_eq!(h.admit(7,4096,4096,1<<20),successor);
-        h.consume(7,4096,4096,1<<20);
-        let (start,len)=successor.unwrap();h.remember(7,start,len);
-        assert_eq!(h.admit(7,4096,4096,1<<20),None);
-        assert_eq!(h.admit(7,start,4096,1<<20),Some((53248,65536)));
-    }
-    #[test]
-    fn duplicate_retention_does_not_evict_other_inode_triggers(){
-        let mut h=History::default();h.remember(8,4096,4096);
-        for _ in 0..100{h.remember(7,4096,16384);}
-        assert_eq!(h.windows.len(),2);
-        assert_eq!(h.admit(8,4096,4096,1<<20),Some((8192,8192)));
-    }
-    #[test]
-    fn bounds_history_and_handles_demand_past_window(){
-        let mut h=History::default();
-        for i in 0..100{h.remember(i,4096,MAX);}
+    fn history_is_bounded_and_only_marker_page_triggers(){
+        let mut s=Sequential::default();let mut h=History::default();let max=maximum(0);
+        let w=s.admit(0,4096,1<<20,max).unwrap();
+        for i in 0..100 {h.remember(i,w);}
         assert_eq!(h.windows.len(),64);
-        assert_eq!(h.admit(0,4096,4096,1<<20),None);
-        assert_eq!(h.admit(99,4096,200000,210000),Some((204800,5200)));
+        assert!(h.admit(0,4096,1,1<<20,max).is_none());
+        assert!(h.admit(99,8192,4096,1<<20,max).is_none());
+        assert!(h.admit(99,4100,1,1<<20,max).is_some());
+        h.clear();assert!(h.admit(99,4096,4096,1<<20,max).is_none());
+    }
+    #[test]
+    fn device_horizon_grows_total_windows_without_growing_lane_budget(){
+        let max=maximum(2048);let size=8<<20;let mut s=Sequential::default();
+        assert!(s.admit(16*PAGE,4096,size,max).is_none());
+        let w=s.admit(17*PAGE,4*4096,size,max).unwrap();
+        assert_eq!(w.total,16*4096);
+        assert_eq!(w.tail(17*PAGE,4*4096,size),Some((21*PAGE,12*4096)));
+        let mut h=History::default();h.remember(1,w);
+        let w=h.admit(1,21*PAGE,4096,size,max).unwrap();
+        assert_eq!(w.tail(21*PAGE,4096,size),Some((33*PAGE,64*4096)));
+        for pages in 1..=512 {
+            assert!(initial(pages*4096,max)<=crate::MAX_READ_BYTES);
+            assert!(next(pages*4096,max)<=crate::MAX_READ_BYTES);
+        }
     }
 }

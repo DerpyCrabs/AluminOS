@@ -4285,12 +4285,12 @@ fn readahead_completed_window_survives_reopen_but_not_mutation(){
         let SessionEvent::Opened(file,_)=session_event(&mut session)else{panic!("reopen")};
         let mut owner=Owner::new(session).ok().unwrap();
         state.borrow_mut().read_counts.clear();
-        owner.submit(Request::Read{file,offset:8192,length:4096}).ok().unwrap();
+        owner.submit(Request::Read{file,offset:4096,length:4096}).ok().unwrap();
         let mut replied=false;
         for _ in 0..10000 {
             owner.poll();
             if let Some((_,result))=owner.take(){
-                assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[8192..12288]));
+                assert!(matches!(result,Ok(SessionEvent::Read(bytes)) if bytes==expected[4096..8192]));
                 replied=true;break
             }
         }
@@ -4849,7 +4849,7 @@ fn readahead_is_submitted_while_demand_is_still_in_flight(){
     state.borrow_mut().read_counts.clear();
     let ticket=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
     for _ in 0..100 {owner.poll();assert!(owner.take().is_none());if state.borrow().read_counts.len()==2{break}}
-    assert_eq!(state.borrow().read_counts,vec![8,32],"demand must submit first, followed by its independent successor before completion");
+    assert_eq!(state.borrow().read_counts,vec![8,24],"demand must submit first, followed by its independent successor before completion");
     for _ in 0..20{owner.poll();assert!(owner.take().is_none());}
     assert_eq!(state.borrow().read_counts.len(),2,"speculation remains bounded");
     state.borrow_mut().hold_reads=false;
@@ -4871,7 +4871,7 @@ fn readahead_retains_successor_while_previous_window_owns_dma(){
     state.borrow_mut().hold_reads=true;state.borrow_mut().read_counts.clear();
     let first=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
     for _ in 0..100{owner.poll();assert!(owner.take().is_none());if state.borrow().read_counts.len()==2{break}}
-    assert_eq!(state.borrow().read_counts,vec![8,32]);
+    assert_eq!(state.borrow().read_counts,vec![8,24]);
     let second=owner.submit(Request::Read{file,offset:4096,length:4096}).ok().unwrap();
     for _ in 0..100{owner.poll();assert!(owner.take().is_none());}
     assert_eq!(state.borrow().read_counts.len(),2,"overlapping demand and successor must wait for retained DMA");
@@ -4901,7 +4901,7 @@ fn readahead_pending_marker_is_shared_by_independent_open_descriptions(){
     state.borrow_mut().hold_reads=true;state.borrow_mut().read_counts.clear();
     let first=owner.submit(Request::Read{file,offset:0,length:4096}).ok().unwrap();
     for _ in 0..100{owner.poll();assert!(owner.take().is_none());if state.borrow().read_counts.len()==2{break}}
-    assert_eq!(state.borrow().read_counts,vec![8,32]);
+    assert_eq!(state.borrow().read_counts,vec![8,24]);
     let second=owner.submit(Request::Read{file:other,offset:4096,length:4096}).ok().unwrap();
     for _ in 0..100{owner.poll();assert!(owner.take().is_none());}
     assert_eq!(state.borrow().read_counts.len(),2,"overlapping demand and successor must wait for retained DMA");

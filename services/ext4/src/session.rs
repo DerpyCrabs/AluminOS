@@ -237,13 +237,14 @@ impl<D:BlockDevice> ReadSession<D> {
             let ranges=batch.prepare()?;
             let file=self.files[index].file.as_mut().ok_or(Error::State)?.read_snapshot()?;
             let mut sequential=self.files[index].sequential;
-            let stream=sequential.admit(offset,length,file.inode.size);
-            let ahead=self.read_ahead.admit(file.inode.number,offset,length,file.inode.size).or(stream);
+            let max=readahead::maximum(batch.device.max_transfer_sectors());
+            let stream=sequential.admit(offset,length,file.inode.size,max);
+            let ahead=self.read_ahead.admit(file.inode.number,offset,length,file.inode.size,max).or(stream);
             let inode=file.inode.number;
             let size=file.inode.size;
-            if batch.insert(token,index,file,ranges,offset,length,ahead)? {
-                self.read_ahead.consume(inode,offset,length,size);
-                if let Some((start,len))=ahead{self.read_ahead.remember(inode,start,len);}
+            if batch.insert(token,index,file,ranges,offset,length,ahead.and_then(|w|w.tail(offset,length,size)))? {
+                self.read_ahead.consume(inode,offset,length);
+                if let Some(window)=ahead{self.read_ahead.remember(inode,window);}
             }
             self.files[index].sequential=sequential;
             Ok(())

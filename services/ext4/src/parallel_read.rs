@@ -73,7 +73,7 @@ impl<D:BlockDevice> Batch<D>{
         // handle. Speculation never borrows the caller or its descriptor.
         let inode=file.inode.number;
         let speculative=ahead.and_then(|(start,len)|{
-            if len==0||len>128*1024{return None}
+            if len==0||len>crate::MAX_READ_BYTES{return None}
             Some((file.read_snapshot().ok()?,self.ranges.try_copy().ok()?,start,len))
         });
         let port=Port{geometry:self.device.geometry(),max:self.device.max_transfer_sectors(),request:None,completion:None};
