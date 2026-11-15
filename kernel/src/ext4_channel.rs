@@ -9,12 +9,12 @@ use aluminos_ext4::{Error, FileId, Metadata, DirectoryCursor, DirectoryEntry, Se
 use aluminos_scheduler::{Thread, ThreadId, WaitToken};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-// First reads only: operation IDs contain no inode, path, offset or data.
+// Bounded read envelopes: request ID, file offset and byte count, never file data.
 // ux_trace's dropped counter must be checked before interpreting missing edges.
 static READ_OBSERVATIONS: AtomicUsize = AtomicUsize::new(0);
 fn read_observation() -> Option<u64> {
     READ_OBSERVATIONS.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
-        |n| (n < 64).then_some(n + 1)).ok().map(|n| n as u64 + 1)
+        |n| (n < 1024).then_some(n + 1)).ok().map(|n| n as u64 + 1)
 }
 
 static METADATA_OBSERVATIONS:AtomicUsize=AtomicUsize::new(0);
@@ -498,16 +498,16 @@ impl<'a> Channel<'a> {
         // One bounded transfer; native callers may retry a short read. An empty
         // read still validates its handle through the owner.
         let observation = read_observation();
-        if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 80, 0, id, 0); }
+        if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 80, offset, id, output.len().min(aluminos_ext4::MAX_READ_BYTES) as u64); }
         let result = self.call(thread, Request::Read { file, offset, length: output.len().min(aluminos_ext4::MAX_READ_BYTES) });
-        if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 81, 0, id, 0); }
+        if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 81, offset, id, 0); }
         let _mask = Mask::new(self.host);
         let result = match result {
             Ok(SessionEvent::Read(bytes)) if bytes.len() <= output.len() => { output[..bytes.len()].copy_from_slice(&bytes); Ok(bytes.len()) },
             Err(error) => Err(error),
             _ => Err(Error::Corrupt),
         };
-        if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 82, 0, id, u64::from(result.is_ok())); }
+        if let Some(id) = observation { crate::ux_trace::record(self.host.now_ns(), 82, offset, id, u64::from(result.is_ok())); }
         result
     }
 

@@ -99,9 +99,8 @@ run_one() (
     esac
     if [[ -n "$runner_override" ]]; then runner=$runner_override; fi
     if [[ "$runner" == spark-1 ]]; then jobs=2; fi
-    # Mind is the dedicated full-system builder; use its admitted CPU set rather
-    # than the small shared ARM-runner worker limit.
-    if [[ "$runner" == mind ]]; then jobs=auto; fi
+    # Bound build concurrency while investigating abrupt Mind host power loss.
+    if [[ "$runner" == mind ]]; then jobs=4; fi
     mkdir -p "$root/target/remote-evidence/$runner" || return $?
     evidence=$(mktemp -d "$root/target/remote-evidence/$runner/run.XXXXXXXX") || return $?
     local span_clock="$root/scripts/runner-spans.py" span_start span_result
@@ -134,7 +133,7 @@ run_one() (
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument
@@ -145,12 +144,7 @@ run_one() (
 set -euo pipefail
 cd "$1"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-if [[ "${7:-4}" == auto ]]; then
-    [[ "$(hostname)" == lunarempire ]] || { echo 'automatic build parallelism requires mind' >&2; exit 2; }
-    export CARGO_BUILD_JOBS=$(nproc)
-else
-    export CARGO_BUILD_JOBS=${7:-4}
-fi
+export CARGO_BUILD_JOBS=${7:-4}
 unset ALUMINOS_X86_SMP_NEGATIVE
 for setting in "${@:8}"; do export "$setting"; done
 export ALUMINOS_VFIO_ESP="$PWD/target/system/mind/fat"
@@ -160,7 +154,7 @@ if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/
 vfio_pinning=()
 if [[ -n "${6:-}" ]]; then vfio_pinning=(--pinning "$6"); fi
 if [[ "$2" == quake-linux ]]; then
-    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='vkQuake Linux comparison' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --linux-game target/vkquake-linux/image.json --game-vsync "${ALUMINOS_VKQUAKE_VSYNC:-1}" --game-gpu-timing "${ALUMINOS_VKQUAKE_GPU_TIMING:-0}"
+    exec sudo -n env ALUMINOS_VKQUAKE_FILE_TRACE="${ALUMINOS_VKQUAKE_FILE_TRACE:-0}" systemd-inhibit --what=sleep --mode=block --why='vkQuake Linux comparison' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --linux-game target/vkquake-linux/image.json --game-vsync "${ALUMINOS_VKQUAKE_VSYNC:-1}" --game-gpu-timing "${ALUMINOS_VKQUAKE_GPU_TIMING:-0}"
 fi
 if [[ "$2" == quake-linux-build ]]; then
     exec python3 toolchains/vkquake/linux.py

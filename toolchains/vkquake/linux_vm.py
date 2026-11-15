@@ -27,6 +27,32 @@ def install_benchmark_arguments(image, directory, vsync, gpu_timing, run):
     return arguments
 
 
+def traced_init(text):
+    command="stdbuf -oL -eL "
+    if text.count(command)!=1:raise ValueError('Linux game launch is not unique')
+    return text.replace(command,"/usr/bin/strace -f -ttt -T -yy -e trace=%file,read,pread64,lseek,close -e raw=read,pread64 -o /var/log/quake-file.trace "+command)
+
+
+def install_file_trace(image,directory,run):
+    executable=Path('/usr/bin/strace')
+    linked=subprocess.run(['ldd',str(executable)],text=True,capture_output=True,check=True)
+    if 'not found' in linked.stdout:raise ValueError('strace dependency missing')
+    inputs={executable}
+    for line in linked.stdout.splitlines():
+        match=re.search(r'(?:=>\s+)?(/\S+)\s+\(',line)
+        if match:inputs.add(Path(match[1]))
+    for source in sorted(inputs):
+        stat=run('debugfs','-R','stat '+str(source),str(image),capture_output=True)
+        if b'Inode:' in stat.stdout:continue
+        run('debugfs','-w','-R','write '+str(source)+' '+str(source),str(image),capture_output=True)
+        run('debugfs','-w','-R','set_inode_field '+str(source)+' mode 0100755',str(image),capture_output=True)
+    original=run('debugfs','-R','cat /init',str(image),capture_output=True).stdout.decode()
+    path=directory/'traced-init';path.write_text(traced_init(original))
+    run('debugfs','-w','-R','rm /init',str(image),capture_output=True)
+    run('debugfs','-w','-R','write '+str(path)+' /init',str(image),capture_output=True)
+    run('debugfs','-w','-R','set_inode_field /init mode 0100755',str(image),capture_output=True)
+
+
 def timedemo(serial):
     rows=re.findall(r'^\s*(\d+) frames\s+([0-9]+(?:\.[0-9]+)?) seconds\s+([0-9]+(?:\.[0-9]+)?) fps\s*$',serial,re.M)
     if not rows:return None
@@ -40,6 +66,9 @@ def run(vfio,selector,esp,directory,seconds,pinning,vsync,gpu_timing):
     directory.mkdir()
     outcome=dict(success=False,kind='vkquake-linux-timedemo',physical_image_verified=False,physical_audio_verified=False)
     proc=qmp=None
+    file_trace=os.environ.get('ALUMINOS_VKQUAKE_FILE_TRACE','0')=='1'
+    outcome['file_trace']=file_trace
+    outcome['performance_comparable']=not file_trace
     socket=Path(f'/run/aluminos-vfio-{os.getpid()}.sock')
     try:
         root=Path(vfio.__file__).resolve().parents[1]
@@ -68,6 +97,7 @@ def run(vfio,selector,esp,directory,seconds,pinning,vsync,gpu_timing):
             raise ValueError('Linux root must be rebuilt for shared runtime benchmark arguments')
         outcome['benchmark_arguments'] = install_benchmark_arguments(writable,directory,vsync,gpu_timing,vfio.run)
         outcome['retained_root']=str(writable)
+        if file_trace:install_file_trace(writable,directory,vfio.run)
         args=vfio.browser_arguments(vfio.base_arguments(directory,socket),relative_pointer=True)
         # Same machine, CPU features, RAM, input, PCI placement and device pair.
         # Only the guest boot protocol differs: the Linux kernel boots directly.
@@ -77,6 +107,7 @@ def run(vfio,selector,esp,directory,seconds,pinning,vsync,gpu_timing):
         args+=['-L',str(directory/'roms'),'-kernel',image['kernel'],'-append',
                'root=/dev/vda rootwait rw init=/init console=ttyS0,115200 panic=-1']
         args += vfio.root_disk_arguments(writable)
+        args += vfio.qemu_block_trace_arguments(directory,enabled=gpu_timing or file_trace)
         args = vfio.qemu_launch_command(args,benchmark=True)
         (directory/'command.json').write_text(json.dumps(args,indent=2))
         environment=dict(os.environ)
@@ -125,6 +156,9 @@ def run(vfio,selector,esp,directory,seconds,pinning,vsync,gpu_timing):
                     outcome.update(success=True,timedemo=measurement,frame_timing_verified=True,application_exit=0,gameplay_input_verified=True)
                     qmp.call('quit');proc.wait(timeout=10)
                     if proc.returncode:raise RuntimeError('Linux QEMU shutdown failed')
+                    if file_trace:
+                        vfio.run('debugfs','-R','dump /var/log/quake-file.trace '+str(directory/'quake-file.trace'),str(writable),capture_output=True)
+                        if not (directory/'quake-file.trace').is_file():raise ValueError('missing Linux syscall trace')
                     from screenshot import extract
                     extract(writable,'/var/lib/quake/id1',directory)
                     return

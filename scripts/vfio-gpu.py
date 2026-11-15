@@ -1607,9 +1607,9 @@ def root_disk_arguments(path):
             '-device', 'virtio-blk-pci,disable-legacy=on,disable-modern=off,drive=rootfs']
 
 
-def qemu_block_trace_arguments(directory, root_volume):
+def qemu_block_trace_arguments(directory, root_volume=None, *, enabled=False):
     """Host block-request evidence only for the existing vkQuake timing mode."""
-    if root_volume is None or not (root_volume.game and root_volume.gpu_timing):
+    if not enabled and (root_volume is None or not (root_volume.game and root_volume.gpu_timing)):
         return []
     events = directory/'qemu-block-events'
     events.write_text('virtio_blk_handle_read\nvirtio_blk_rw_complete\nvirtio_blk_req_complete\n')

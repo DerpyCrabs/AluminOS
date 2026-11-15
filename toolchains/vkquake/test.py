@@ -18,6 +18,15 @@ from unittest.mock import patch
 
 
 class GameContract(unittest.TestCase):
+    def test_linux_file_trace_wraps_only_game_and_rejects_ambiguous_launch(self):
+        from linux_vm import traced_init
+        original='before\nenv NVK_DEBUG= stdbuf -oL -eL /game "${benchmark_args[@]}"\nafter\n'
+        traced=traced_init(original)
+        self.assertIn('env NVK_DEBUG= /usr/bin/strace ',traced)
+        self.assertTrue(traced.endswith('stdbuf -oL -eL /game "${benchmark_args[@]}"\nafter\n'))
+        for bad in ['',original+original]:
+            with self.assertRaises(ValueError):traced_init(bad)
+
     def test_shared_archive_reuses_existing_download_and_rejects_corruption(self):
         from prepare import source_archive
         import hashlib
