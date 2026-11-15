@@ -61,6 +61,7 @@ impl<T:BlockDevice+'static> Running<T>{
                 task_finished.set(true);thread.wake(&task_completion,true);exit
             })).map_err(|_|"ext4 service task")
         })?;
+        service.enable_local_progress();
         Ok(Self{service,stop,finished,completion,task})
     }
     /// Shutdown from a native client task. Park on owner completion; never run
@@ -79,6 +80,11 @@ impl<T:BlockDevice+'static> Running<T>{
         let _mask=crate::ext4_channel::Mask::new(host);
         #[cfg(feature="test-cxx")]
         crate::application_runtime::diagnostic(format_args!("ext4-owner io-waits={}",self.service.io_waits()));
+        #[cfg(feature="test-cxx")]
+        {
+            let (steps,replies)=self.service.channel().local_counts();
+            crate::application_runtime::diagnostic(format_args!("ext4-inline steps={steps} replies={replies}"));
+        }
         let owner=self.service.take_owner().map_err(|_|"ext4 sealed owner")?;
         #[cfg(feature="test-cxx")]
         let reads=owner.read_stats();

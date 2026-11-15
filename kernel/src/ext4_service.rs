@@ -33,6 +33,9 @@ impl<'h,D:BlockDevice> Service<'h,D> {
     pub(crate) fn set_completion_event(&mut self,event:alloc::sync::Arc<crate::completion_event::Event>){self.channel.set_completion_event(event);}
     pub fn io_waits(&self)->u64{self.io_waits.get()}
     pub fn channel(&self)->&Channel<'h>{&self.channel}
+    /// Installed only after retained publication. Moving/dropping this owner
+    /// while its channel can invoke it is prevented by the borrow lifetime.
+    pub(crate) fn enable_local_progress(&'h self) where D:'h {self.channel.set_local_progress(self);}
     pub fn share(&mut self,clients:&'static crate::personality_backend::NativeSchedulerAccess)->Result<(),Error>{
         if self.phase.get()!=Phase::Ready{return Err(Error::State)}
         self.channel.share(clients)
@@ -111,5 +114,17 @@ impl<'h,D:BlockDevice> Service<'h,D> {
         if self.phase.get()!=Phase::Stopped||!self.channel.idle()||self.channel.retirement_status()!=(0,None){return Err(self)}
         let Some(worker)=self.worker.borrow_mut().take()else{return Err(self)};
         match worker.into_owner(){Ok(owner)=>Ok(owner),Err(worker)=>{*self.worker.borrow_mut()=Some(worker);Err(self)}}
+    }
+}
+
+impl<D:BlockDevice> crate::ext4_channel::LocalProgress for Service<'_,D> {
+    fn ready_step(&self,thread:&dyn Thread)->bool {
+        if thread.scheduler_id()!=self.home{return false}
+        let _mask=crate::ext4_channel::Mask::new(self.host);
+        if self.phase.get()!=Phase::Running{return false}
+        let Ok(mut borrowed)=self.worker.try_borrow_mut() else{return false};
+        let Some(worker)=borrowed.as_mut() else{return false};
+        if worker.failed(){return false}
+        self.channel.ready_step(thread,worker)
     }
 }

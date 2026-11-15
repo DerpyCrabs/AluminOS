@@ -1,6 +1,28 @@
 use aluminos_ext4::{ProgressState, service_progress::{Action, ReadyBurst, MAX_READY_STEPS}};
 
 #[test]
+fn inline_reply_needs_no_handoff_and_pending_io_never_spins(){
+    use aluminos_ext4::service_progress::inline_ready;
+    use std::cell::Cell;
+    let steps=Cell::new(0);
+    assert!(inline_ready(true,||steps.get()==3,||{steps.set(steps.get()+1);true}));
+    assert_eq!(steps.get(),3);
+    steps.set(0);
+    assert!(!inline_ready(true,||false,||{steps.set(steps.get()+1);false}));
+    assert_eq!(steps.get(),1,"pending or borrowed owner must return to its normal task");
+    steps.set(0);
+    assert!(!inline_ready(true,||false,||{steps.set(steps.get()+1);true}));
+    assert_eq!(steps.get(),MAX_READY_STEPS);
+}
+
+#[test]
+fn inline_never_inspects_foreign_owner_and_stops_at_its_own_reply(){
+    use aluminos_ext4::service_progress::inline_ready;
+    assert!(!inline_ready(false,||panic!("foreign mailbox"),||panic!("foreign owner")));
+    assert!(inline_ready(true,||true,||panic!("work after reply")));
+}
+
+#[test]
 fn ready_software_work_has_a_bounded_scheduler_turn() {
     let mut burst = ReadyBurst::default();
     for _ in 1..MAX_READY_STEPS {

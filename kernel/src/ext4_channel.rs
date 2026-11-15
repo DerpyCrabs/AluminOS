@@ -223,7 +223,12 @@ impl Drop for DirectorySnapshot<'_> {
     fn drop(&mut self) { let _mask = Mask::new(self.host); drop(self.pages.take()); }
 }
 
+pub(super) trait LocalProgress {fn ready_step(&self,thread:&dyn Thread)->bool;}
+
 pub struct Channel<'a> {
+    local_progress:spin::Once<&'a dyn LocalProgress>,
+    local_steps:AtomicUsize,
+    local_replies:AtomicUsize,
     home: ThreadId,
     clients: Option<&'static aluminos_scheduler::home::Homes<crate::thread_runtime::ClockIrq<'static>>>,
     sealed: AtomicBool,
@@ -239,13 +244,15 @@ pub struct Channel<'a> {
 }
 impl<'a> Channel<'a> {
     pub fn new(host: &'a BootstrapHost, home: ThreadId) -> Result<Self, Error> {
-        Ok(Self { host, home, clients:None, sealed: AtomicBool::new(false), mailbox: spin::Mutex::new(Mailbox::new()?),
+        Ok(Self { local_progress:spin::Once::new(),local_steps:AtomicUsize::new(0),local_replies:AtomicUsize::new(0),host, home, clients:None, sealed: AtomicBool::new(false), mailbox: spin::Mutex::new(Mailbox::new()?),
             retirement: spin::Mutex::new(Retirement { slots: [None; 64], error: None }),
             locks: spin::Mutex::new(Default::default()),
             completion:None,
             requests: WaitToken::new().map_err(|_| Error::State)?, replies: WaitToken::new().map_err(|_| Error::State)?,
             waits: AtomicUsize::new(0), wakes: AtomicUsize::new(0) })
     }
+    pub(super) fn set_local_progress(&self,owner:&'a dyn LocalProgress){self.local_progress.call_once(||owner);}
+    pub(crate) fn local_counts(&self)->(usize,usize){(self.local_steps.load(Ordering::Relaxed),self.local_replies.load(Ordering::Relaxed))}
     /// Configure before publication. All clients must resolve their own CPU in
     /// the same scheduler registry as the fixed device owner.
     pub fn share(&mut self,clients:&'static crate::personality_backend::NativeSchedulerAccess)->Result<(),Error>{
@@ -272,6 +279,12 @@ impl<'a> Channel<'a> {
             match admitted { Ok(ticket) => ticket, Err((error, request)) => { drop(request); return Err(error) } }
         };
         self.notify_owner(thread);
+        if let Some(owner)=self.local_progress.get(){
+            let completed=aluminos_ext4::service_progress::inline_ready(thread.scheduler_id()==self.home,
+                ||{let _mask=Mask::new(self.host);self.mailbox.lock().ready(ticket).expect("ext4 live ticket")},
+                ||{let progressed=owner.ready_step(thread);if progressed{self.local_steps.fetch_add(1,Ordering::Relaxed);}progressed});
+            if completed{self.local_replies.fetch_add(1,Ordering::Relaxed);}
+        }
         loop {
             let result = { let _mask = Mask::new(self.host); self.mailbox.lock().take(ticket)? };
             if let Some(result) = result { return result }
@@ -283,6 +296,16 @@ impl<'a> Channel<'a> {
     }
     /// Sole device owner calls this outside all filesystem locks.
     pub fn step<D: BlockDevice>(&self, thread: &dyn Thread, worker: &mut Worker<D>) -> bool {
+        self.admit_requests(thread,worker);
+        self.poll_owner(thread,worker)
+    }
+    pub(super) fn ready_step<D:BlockDevice>(&self,thread:&dyn Thread,worker:&mut Worker<D>)->bool {
+        self.admit_requests(thread,worker);
+        if worker.prepare_progress()!=Ok(aluminos_ext4::ProgressState::Ready){return false}
+        self.poll_owner(thread,worker);
+        true
+    }
+    fn admit_requests<D:BlockDevice>(&self,thread:&dyn Thread,worker:&mut Worker<D>){
         assert_eq!(thread.scheduler_id(),self.home);
         // Lock order is retirement then mailbox, never the reverse. Queue
         // pressure leaves Closing reserved; no close operation can be lost.
@@ -303,6 +326,8 @@ impl<'a> Channel<'a> {
             let _mask = Mask::new(self.host);
             if worker.accept(submission).is_err() { crate::component_runtime::fatal("ext4 worker admission"); }
         }
+    }
+    fn poll_owner<D:BlockDevice>(&self,thread:&dyn Thread,worker:&mut Worker<D>)->bool {
         let reply = {
             let _mask = Mask::new(self.host);
             // No mailbox guard is held by this owner. A remote client may
