@@ -96,7 +96,10 @@ pub fn timeout(value: Timespec) -> Result<Duration> {
 pub fn clock(id: i32) -> Result<Clock> {
     match id {
         0 => Ok(Clock::Wall),
-        1 => Ok(Clock::Monotonic),
+        // Native monotonic time uses the admitted immutable counter frequency;
+        // it is not slewed by wall-clock/NTP adjustments. RAW reads therefore
+        // share that clock. This decoder is only used by clock_gettime.
+        1 | 4 => Ok(Clock::Monotonic),
         _ => Err(Error::Invalid),
     }
 }

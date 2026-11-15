@@ -167,6 +167,9 @@ fn abi_validation_and_identity() {
         }),
         Err(Error::Invalid)
     );
+    assert_eq!(abi::clock(0), Ok(Clock::Wall));
+    assert_eq!(abi::clock(1), Ok(Clock::Monotonic));
+    assert_eq!(abi::clock(4), Ok(Clock::Monotonic));
     assert_eq!(abi::clock(999), Err(Error::Invalid));
     assert_eq!(abi::dup_flags(1), Err(Error::Invalid));
     assert_eq!(TaskId::assigned(0), Err(Error::Invalid));
@@ -186,6 +189,21 @@ fn lifecycle_reentry_and_once_only() {
     life.complete_fini().unwrap();
     assert_eq!(life.begin_fini(), Ok(false));
     assert_eq!(life.begin_start(), Err(Error::Busy));
+}
+#[test]
+fn raw_monotonic_reads_preserve_nanoseconds_and_backend_errors() {
+    use aluminos_libc_native_runtime::services::Services;
+    let b = Backend::new();
+    let services = Services(&b);
+    b.time.set(Some(Timestamp { seconds: 17, nanos: 123_456_789 }));
+    let raw = services.clock(4).unwrap();
+    let monotonic = services.clock(1).unwrap();
+    assert_eq!((raw.seconds, raw.nanos), (17, 123_456_789));
+    assert_eq!((raw.seconds, raw.nanos), (monotonic.seconds, monotonic.nanos));
+    b.time.set(None);
+    assert!(matches!(services.clock(4), Err(Error::Unsupported)));
+    b.time.set(Some(Timestamp { seconds: 17, nanos: 1_000_000_000 }));
+    assert!(matches!(services.clock(4), Err(Error::Io)));
 }
 #[test]
 fn scheduling_forwarding_errors_and_real_ids() {
