@@ -1,0 +1,129 @@
+--- a/Quake/mem.c
++++ b/Quake/mem.c
+@@ -23,7 +23,7 @@
+ #include "mem.h"
+ 
+ #if !defined(USE_CRT_MALLOC) && !defined(USE_MI_MALLOC) && !defined(USE_SDL_MALLOC)
+-#if defined(USE_HELGRIND) || (!defined(__APPLE__) && !defined(__linux__) && !defined(_WIN32))
++#if defined(USE_HELGRIND) || (!defined(__APPLE__) && !defined(__linux__) && !defined(_WIN32) && !defined(__aluminos__))
+ #define USE_CRT_MALLOC
+ #else
+ #define USE_MI_MALLOC
+--- a/Quake/mimalloc/prim/unix/prim.c
++++ b/Quake/mimalloc/prim/unix/prim.c
+@@ -126,6 +126,9 @@
+ // init
+ //---------------------------------------------
+ 
++#if defined(__aluminos__)
++#include "../aluminos/prim.c"
++#else
+ static bool unix_detect_overcommit(void) {
+   bool os_overcommit = true;
+   #if defined(__linux__)
+@@ -737,6 +740,8 @@
+ 
+ #endif
+ 
++#endif
++
+ // ----------------------------------------------------------------
+ // Clock
+ // ----------------------------------------------------------------
+--- a/Quake/mimalloc/prim/prim.c
++++ b/Quake/mimalloc/prim/prim.c
+@@ -24,6 +24,11 @@
+ #else
+ #include "unix/prim.c"     // mmap() (Linux, macOSX, BSD, Illumnos, Haiku, DragonFly, etc.)
+ 
++#endif
++
++// Native entry explicitly attaches and registers detach before game startup.
++#if defined(__aluminos__)
++#define MI_PRIM_HAS_PROCESS_ATTACH 1
+ #endif
+ 
+ // Generic process initialization
+--- a/Quake/main_sdl.c
++++ b/Quake/main_sdl.c
+@@ -78,6 +78,10 @@
+ int main (int argc, char *argv[])
+ {
++#if defined(__aluminos__)
++	extern void aluminos_vkquake_allocator_init(void);
++	aluminos_vkquake_allocator_init();
++#endif
+ 	double time, oldtime, newtime;
+ 
+ 	host_parms = &parms;
+ 	parms.basedir = ".";
+--- a/Quake/mimalloc/prim/aluminos/prim.c
++++ b/Quake/mimalloc/prim/aluminos/prim.c
+@@ -0,0 +1,49 @@
++/* Eager, whole-allocation port, as in upstream's non-reserving platforms.
++ * The reservation ABI requires vacant commits; mimalloc permits overlapping
++ * commits, so it cannot use that ABI directly. Existing Rust page ownership
++ * supplies aligned zeroed backing and exact release instead. */
++#include <aluminos/runtime-v1.h>
++#include <errno.h>
++
++void _mi_prim_mem_init(mi_os_mem_config_t* c) {
++  c->page_size = c->alloc_granularity = 4096;
++  c->large_page_size = 0;
++  c->has_overcommit = false;
++  c->has_partial_free = false;
++  c->has_virtual_reserve = false;
++  c->has_transparent_huge_pages = false;
++  c->virtual_address_bits = 47;
++}
++int _mi_prim_free(void* p, size_t n) {
++  int e = aluminos_libc_v1_AnonFree(p,n);
++  if (e) aluminos_libc_v1_LibcPanic();
++  return e;
++}
++int _mi_prim_alloc(void* hint, size_t n, size_t alignment, bool commit,
++                   bool large, bool* is_large, bool* is_zero, void** out) {
++  (void)hint; (void)large; (void)commit;
++  *out = NULL; *is_large = false; *is_zero = false;
++  if (alignment < 4096) alignment = 4096;
++  int e = aluminos_libc_v1_AnonAllocateAligned(n,alignment,out);
++  if (!e) *is_zero = true;
++  return e;
++}
++int _mi_prim_commit(void* p, size_t n, bool* zero) {
++  /* Backing is already accessible; overlapping commits preserve live bytes. */
++  (void)p; (void)n; *zero = false; return 0;
++}
++int _mi_prim_decommit(void* p, size_t n, bool* recommit) {
++  /* Advisory purge retains whole backing until _mi_prim_free, like WASI.
++   * Never advertise freshly zeroed storage on its subsequent reuse. */
++  (void)p; (void)n; *recommit = false; return 0;
++}
++int _mi_prim_reuse(void* p, size_t n) { (void)p; (void)n; return 0; }
++int _mi_prim_reset(void* p, size_t n) { (void)p; (void)n; return 0; }
++int _mi_prim_protect(void* p, size_t n, bool protect) {
++  (void)p; (void)n; (void)protect; return ENOSYS;
++}
++int _mi_prim_alloc_huge_os_pages(void* hint, size_t n, int node, bool* zero, void** out) {
++  (void)hint; (void)n; (void)node; *zero = false; *out = NULL; return ENOSYS;
++}
++size_t _mi_prim_numa_node(void) { return 0; }
++size_t _mi_prim_numa_node_count(void) { return 1; }
+--- a/Quake/mem.c
++++ b/Quake/mem.c
+@@ -49,6 +49,15 @@
+ #include <stdlib.h>
+ #endif
+ 
++#if defined(__aluminos__)
++void aluminos_vkquake_allocator_init(void)
++{
++	mi_option_set(mi_option_destroy_on_exit, 1);
++	_mi_auto_process_init();
++	if (atexit(_mi_auto_process_done) != 0) abort();
++}
++#endif
++
+ #ifndef _WIN32
+ #include <pthread.h>
+ #endif

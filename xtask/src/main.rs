@@ -1464,6 +1464,7 @@ fn run() -> Result<()> {
         checked(Command::new("python3").args(["-B", "toolchains/ext4/test_browser_volume.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/vkquake/test_package.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/vkquake/test_entry.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "toolchains/vkquake/test_mimalloc_native.py"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "xtask", "application::"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "xtask", "evidence_tests::"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/vkquake/test.py"]).current_dir(&root))
