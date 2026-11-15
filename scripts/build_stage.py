@@ -9,11 +9,18 @@ import json
 import os
 from pathlib import Path
 
+_filesystem_ids = {}
+
 
 def file_identity(path):
     """Local build cache identity, including replacement and restored-mtime edits."""
     stat = path.stat()
-    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
+    # Btrfs assigns anonymous st_dev numbers again at mount time. Those numbers
+    # invalidate the entire SDK after reboot despite unchanged files. statfs's
+    # filesystem identity survives remounts and still separates filesystems.
+    if stat.st_dev not in _filesystem_ids:
+        _filesystem_ids[stat.st_dev] = os.statvfs(path).f_fsid
+    return ['fsid:'+str(_filesystem_ids[stat.st_dev]), stat.st_ino, stat.st_size, stat.st_mtime_ns,
             stat.st_ctime_ns, stat.st_mode]
 
 

@@ -5,10 +5,28 @@ import os
 import json
 from pathlib import Path
 from unittest.mock import patch
+from types import SimpleNamespace
 from build_stage import content_digest, outputs, stage
 
 
 class BuildStage(unittest.TestCase):
+    def test_remount_keeps_identity_but_another_filesystem_does_not(self):
+        from build_stage import file_identity, _filesystem_ids
+        class File:
+            device=100
+            def stat(self):
+                return SimpleNamespace(st_dev=self.device,st_ino=7,st_size=12,
+                    st_mtime_ns=30,st_ctime_ns=40,st_mode=0o100644)
+        file=File()
+        with patch.dict(_filesystem_ids,{},clear=True):
+            with patch('build_stage.os.statvfs',return_value=SimpleNamespace(f_fsid=123)):
+                before=file_identity(file)
+                file.device=101
+                self.assertEqual(file_identity(file),before)
+            file.device=102
+            with patch('build_stage.os.statvfs',return_value=SimpleNamespace(f_fsid=456)):
+                self.assertNotEqual(file_identity(file),before)
+
     def test_digest_reuses_renamed_files_and_detects_restored_mtime_edits(self):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary);tree=root/'tree';tree.mkdir();source=tree/'source';source.write_bytes(b'one')
