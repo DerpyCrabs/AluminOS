@@ -1,3 +1,22 @@
+# Current upstream overlay baseline
+
+The compatibility copy now starts at the revision in `overlays/manifest.json`.
+Create a fresh dedicated source copy at that revision before running `build.py`;
+old staged copies are rejected rather than fuzzily upgraded. The manifest pins
+all stage preimages/postimages, patch bytes and installed helpers. Application
+is idempotent and modifies only that dedicated copy.
+
+Four overlays remain: resolved native opens, native shortcuts, native clipboard
+paste, and the native shared admin feed. SharedWorker fallback and connected
+explorer focus are upstream; the read-only paste correction is folded into the
+paste overlay. `overlay.py` validates inputs before applying any changes.
+
+The records below describe historical integration runs on earlier baselines;
+they are not acceptance evidence for this rebase. For this rebase, the overlay guard tests (3), native adapter and upstream
+regression tests (43), and production frontend build passed on spark-3 ARM in
+`artifacts/derp/upstream-review-748eaf8` of the dedicated remote checkout.
+Fresh full-system validation on both architectures is still required.
+
 # Derp integration (in progress)
 
 ARM host tests on spark-3:
@@ -564,7 +583,7 @@ request even when public activeElement is a detached old row. It uses the SAME
 requestAnimationFrame callback and public connected-row/container focus. Live
 connected focus and dialogs/menus are preserved; disposed/disconnected bindings
 cannot perform this focus-on-load handoff. No engine focus rule, native session,
-Window listener, bridge method or timer is changed. `apply_explorer_focus.py`
+Window listener, bridge method or timer is changed. the historical explorer-focus adapter
 requires the exact94c299… preimage or6a6137… postimage in an owned artifacts copy;
 `build.py` consumes the reviewable patch and registers the actual-function test.
 ARM old-source tests fail2, then all4 pass(16 assertions), including connected

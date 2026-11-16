@@ -1,12 +1,14 @@
---- a/src/lib/api/sse-shared-worker-client.ts
-+++ b/src/lib/api/sse-shared-worker-client.ts
+diff --git i/src/lib/api/sse-shared-worker-client.ts w/src/lib/api/sse-shared-worker-client.ts
+index e598773..99e108a 100644
+--- i/src/lib/api/sse-shared-worker-client.ts
++++ w/src/lib/api/sse-shared-worker-client.ts
 @@ -1,3 +1,5 @@
 +import { createNativeAdminFeed, feedCapability } from './aluminos-native-feed'
 +import { createNativeAdminStream } from './aluminos-native-stream'
  import { createAdminStream } from '@/lib/api/sse-reconnect'
  
  import { Schema } from 'effect'
-@@ -93,9 +95,31 @@
+@@ -122,9 +124,32 @@ function updateFallbackVisibility() {
    }
  }
  
@@ -25,6 +27,7 @@
 +  return nativeFeed
 +}
 +
++
  export function subscribeSseAdmin(onData: (data: SseEventPayload) => void): () => void {
    adminListeners.add(onData)
    let active = true
@@ -36,5 +39,5 @@
 +    }
 +  }catch(error){adminListeners.delete(onData);throw error}
  
-   let port: MessagePort | undefined
-   if (sharedWorkerAvailable) {
+   adminRef++
+   const port = ensureSharedWorkerPort()

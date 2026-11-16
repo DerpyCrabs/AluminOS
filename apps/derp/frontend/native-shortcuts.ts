@@ -18,7 +18,7 @@ export function registerDesktopShortcuts(bridge: DesktopBridge | undefined, targ
     if (!action) return
     event.preventDefault()
     event.stopPropagation()
-    runDesktopOperation(() => Promise.resolve(action()))
+    runDesktopOperation(() => Promise.resolve(action()), target)
   }
   target.addEventListener('keydown', listener, true)
   return () => target.removeEventListener('keydown', listener, true)
