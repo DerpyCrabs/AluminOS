@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
-"""The complete Mind build and its single published boot image."""
+"""Shared system build and publication for the selected hardware configuration."""
+import argparse
 import hashlib
 import json
 import os
+import platform
 import shutil
 from pathlib import Path
 import subprocess
 import sys
 import time
 from build_stage import content_digest, stage
+from machine_config import configuration
 
 ROOT = Path(__file__).resolve().parents[1]
+MACHINE = os.environ.get('ALUMINOS_MACHINE', 'mind')
+
+def system_path():
+    return ROOT/'target/system'/MACHINE
+
 
 def run(argv, env=None):
     lines=[]
@@ -23,7 +31,7 @@ def run(argv, env=None):
 def digest_tree(directory):
     # Reuse file contents across FAT renames and publications. Metadata is local
     # build state (as with Cargo/Ninja), while the published manifest stays SHA256.
-    cache_path=ROOT/'target/system/mind/content-digests.json'
+    cache_path=system_path()/'content-digests.json'
     cache=json.loads(cache_path.read_text()) if cache_path.exists() else {}
     before=len(cache)
     result={str(p.relative_to(directory)):content_digest(p,cache)
@@ -36,15 +44,37 @@ def write_json(path,value):
     pending=path.with_suffix('.pending')
     pending.write_text(json.dumps(value,indent=2)+'\n');pending.replace(path)
 
+def preflight(config):
+    from system_vm import pinned_inputs, vfio_helpers
+    if config['graphics'] == 'virtio':
+        pinned_inputs(ROOT)
+        return
+    devices = vfio_helpers(ROOT)
+    devices.preflight()
+    contract = ROOT/'board/qemu-q35/browser-nvidia-launch-contract.txt'
+    pins = dict(line.split('=', 1) for line in contract.read_text().splitlines() if '=' in line)
+    inputs = {'qemu-sha256': devices.BROWSER_QEMU, 'ovmf-code-sha256': devices.BROWSER_CODE,
+              'libslirp-sha256': devices.BROWSER_SLIRP,
+              'ovmf-pristine-vars-sha256': Path('/usr/share/edk2/x64/OVMF_VARS.4m.fd')}
+    for key, path in inputs.items():
+        with path.open('rb') as stream:
+            if hashlib.file_digest(stream, 'sha256').hexdigest() != pins[key]:
+                raise ValueError('VM input checksum mismatch: '+str(path))
+
 def build():
-    cache=ROOT/'target/system/mind/stages'
+    config = configuration(MACHINE)
+    if config['arch'] != platform.machine():
+        raise ValueError('system builds require a runner with the selected native CPU architecture')
+    preflight(config)
+    os.environ.update(ALUMINOS_MACHINE=MACHINE, ALUMINOS_ARCH=config['arch'], ALUMINOS_GRAPHICS=config['graphics'])
+    cache=system_path()/'stages'
     cxx=ROOT/'toolchains/cxx'
     sdk=ROOT/'target/current-sdk'
     sdk_sources=[cxx/name for name in (
         'artifacts.lock','native-artifacts.lock','native.sh','native-prepare.py',
         'runtime.sh','runtime-prepare.py','current/bootstrap_sdk.py',
         'current/sdk_dependencies.py','current/host-sources.lock',
-        'current/dependencies.lock')]
+        'current/dependencies.lock','current/target.py')]
     # Recipes outside current/ also contain SDK patches and compiler drivers.
     sdk_sources += [p for p in cxx.iterdir()
                     if p.name not in ('current','__pycache__') and p not in sdk_sources]
@@ -58,7 +88,7 @@ def build():
         return [sdk/'bootstrap-runtime.complete',sdk/'host',sdk/'host-browser',sdk/'link-driver',*public]
     stage(cache/'sdk.json', sdk_sources,
           lambda: run(sdk_command) and 'ready',
-          sdk_artifacts, dependency=sdk_command)
+          sdk_artifacts, dependency=dict(command=sdk_command, arch=config['arch']))
     sys.path.insert(0,str(cxx/'current'))
     from mlibc_bulk_read import ensure_sdk
     ensure_sdk(sdk)
@@ -80,7 +110,7 @@ def build():
          ROOT/'personality/libc/include',ROOT/'personality/libc/sysdeps',
          ROOT/'personality/browser-shell',ROOT/'scripts/build_stage.py'],
         applications,lambda value: [Path(value.rsplit('@',1)[0]).parent],
-        dependency=dict(command=application_command,
+        dependency=dict(command=application_command, arch=config['arch'], graphics=config['graphics'],
             sdk=hashlib.sha256((cache/'sdk.json').read_bytes()).hexdigest(),
             streams=hashlib.sha256((sdk/'build/mlibc-stream.json').read_bytes()).hexdigest()),
         # Freezing admits the built closure for the kernel; it does not produce
@@ -90,15 +120,15 @@ def build():
     # Private component interfaces; users select the machine, not its parts.
     environment.update(ALUMINOS_CURRENT_ENGINE=selector,
         ALUMINOS_SHELL_ASSETS=str(assets))
-    output=run(['cargo','+nightly-2026-10-26','xtask','build','--machine','mind'],environment)
+    output=run(['cargo','+nightly-2026-10-26','xtask','build','--machine',MACHINE],environment)
     fat=Path(next(line.removeprefix('FAT directory: ') for line in reversed(output.splitlines()) if line.startswith('FAT directory: ')))
-    receipt=dict(fat=str(fat),files=digest_tree(fat))
-    write_json(ROOT/'target/system/mind/build.json',receipt)
+    receipt=dict(fat=str(fat),files=digest_tree(fat),engine=selector,hardware=config)
+    write_json(system_path()/'build.json',receipt)
     publish_build(fat,receipt)
 
 def publish_build(fat,receipt):
     # Same-filesystem rename: no network relay or second FAT payload copy.
-    stage=ROOT/'target/system/mind'/('incoming-'+str(time.time_ns()))
+    stage=system_path()/('incoming-'+str(time.time_ns()))
     stage.mkdir(parents=True)
     fat.rename(stage/'fat')
     write_json(stage/'build.json',receipt)
@@ -106,7 +136,7 @@ def publish_build(fat,receipt):
 
 
 def publish(stage):
-    stage=stage.resolve();destination=ROOT/'target/system/mind';destination.mkdir(parents=True,exist_ok=True)
+    stage=stage.resolve();destination=system_path();destination.mkdir(parents=True,exist_ok=True)
     receipt=json.loads((stage/'build.json').read_text())
     if digest_tree(stage/'fat')!=receipt['files']:raise ValueError('incomplete transferred machine image')
     current=destination/'fat'
@@ -114,7 +144,7 @@ def publish(stage):
         # Keep the authenticated receipt but do not retain a duplicate image.
         write_json(destination/'build.json',receipt)
         shutil.rmtree(stage)
-        print('Mind image unchanged: '+str(current),flush=True)
+        print('System image unchanged: '+str(current),flush=True)
         return
     generation=destination/'generations'/str(time.time_ns())
     generation.parent.mkdir(parents=True,exist_ok=True)
@@ -123,9 +153,57 @@ def publish(stage):
         current.rename(destination/'generations'/('previous-'+str(time.time_ns())))
     link=destination/'fat.pending';link.unlink(missing_ok=True)
     link.symlink_to(generation/'fat',target_is_directory=True);link.replace(current)
-    print('Published Mind image: '+str(current),flush=True)
+    print('Published system image: '+str(current),flush=True)
+
+def run_system(config, application, timeout):
+    if config['graphics'] == 'virtio':
+        from system_vm import run as run_virtual
+        return run_virtual(ROOT, config, application, timeout)
+    command = ['sudo', '-n', 'systemd-inhibit', '--what=sleep', '--mode=block',
+               '--why=AluminOS system verification', sys.executable, str(ROOT/'scripts/vfio-gpu.py'),
+               '--seconds', str(timeout), '--esp', str(system_path()/'fat')]
+    if os.environ.get('ALUMINOS_QEMU_PINNING'): command += ['--pinning', os.environ['ALUMINOS_QEMU_PINNING']]
+    if os.environ.get('ALUMINOS_EXT4_READ_DIAGNOSTIC', '0') == '1': command.append('--ext4-read-diagnostic')
+    if application == 'vkquake':
+        command += ['--game-assets', str(ROOT/'target/vkquake-port/id1'),
+                    '--game-vsync', os.environ.get('ALUMINOS_VKQUAKE_VSYNC', '1'),
+                    '--game-gpu-timing', os.environ.get('ALUMINOS_VKQUAKE_GPU_TIMING', '0')]
+        if os.environ.get('ALUMINOS_VKQUAKE_OBSERVE', '0') == '1': command.append('--game-observe')
+    else:
+        command.append('--browser')
+        for suffix, option in [('PROFILE','--browser-profile'), ('VIDEO','--browser-video'),
+                              ('SCROLL','--browser-scroll'), ('ANIMATION','--browser-animation'),
+                              ('WINDOWS','--browser-windows')]:
+            value = os.environ.get('ALUMINOS_VFIO_BROWSER_'+suffix, '0')
+            if value not in ('0', '1'): raise ValueError('invalid browser '+suffix.lower())
+            if value == '1': command.append(option)
+        observation = os.environ.get('ALUMINOS_VFIO_BROWSER_OBSERVE', '0')
+        if observation not in ('0', '1', 'audio'): raise ValueError('invalid browser observation')
+        if observation != '0':
+            command.append('--browser-observe')
+            if observation == 'audio': command.append('audio')
+        for variable, option in [('ALUMINOS_VFIO_OBSERVATION_VIDEO','--observation-video'),
+                                 ('ALUMINOS_VFIO_CYCLES','--cycles'),
+                                 ('ALUMINOS_VFIO_VIDEO_STABILITY','--video-stability'),
+                                 ('ALUMINOS_VFIO_DRAG_SECONDS','--drag-seconds')]:
+            if os.environ.get(variable): command += [option, os.environ[variable]]
+    subprocess.run(command, cwd=ROOT, check=True)
+
 
 if __name__=='__main__':
-    if sys.argv[1:]==['build']:build()
-    elif len(sys.argv)==3 and sys.argv[1]=='publish':publish(Path(sys.argv[2]))
-    else:raise SystemExit('machine.py build | publish STAGED_DIRECTORY')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('build', 'publish', 'run'))
+    parser.add_argument('directory', nargs='?', type=Path)
+    parser.add_argument('--machine', required=True)
+    parser.add_argument('--application', default='browser', choices=('browser', 'vkquake'))
+    parser.add_argument('--timeout', type=int, default=120)
+    args = parser.parse_args()
+    MACHINE = args.machine
+    config = configuration(MACHINE)
+    os.environ.update(ALUMINOS_MACHINE=MACHINE, ALUMINOS_ARCH=config['arch'], ALUMINOS_GRAPHICS=config['graphics'])
+    if args.action == 'build': build()
+    elif args.action == 'publish':
+        if args.directory is None: parser.error('publish requires a staged directory')
+        publish(args.directory)
+    else:
+        run_system(config, args.application, args.timeout)

@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $(hostname -s) == lunarempire ]] || { echo 'Build on Mind only' >&2; exit 2; }
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 work=${CXX_WORK:-$(realpath "$here/../../target/current-sdk")}
 stage=${1:?libc|builtins} arch=${2:?aarch64|x86_64}
@@ -25,8 +24,8 @@ unset CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH CFLAGS CXXFLAGS CPPFL
 export ALUMINOS_ARCH="$arch" ALUMINOS_SYSROOT="$work/sysroots/$arch" ALUMINOS_LLVM="$work/host/usr/lib/llvm-19/bin"
 export LD_LIBRARY_PATH="$work/host/usr/lib/$(uname -m)-linux-gnu" PYTHONPATH="$work/host/python"
 mkdir -p "$work/link-driver"
-install -C -m755 "$here/aluminos-gcc-link.py" "$work/link-driver/x86_64-unknown-aluminos-gcc"
-install -C -m755 "$here/aluminos-gcc-link.py" "$work/link-driver/x86_64-unknown-aluminos-g++"
+install -C -m755 "$here/aluminos-gcc-link.py" "$work/link-driver/$arch-unknown-aluminos-gcc"
+install -C -m755 "$here/aluminos-gcc-link.py" "$work/link-driver/$arch-unknown-aluminos-g++"
 export PATH="$work/link-driver:$work/host/python/bin:$ALUMINOS_LLVM:/usr/bin:/bin"
 export PKG_CONFIG_LIBDIR="$ALUMINOS_SYSROOT/usr/lib/pkgconfig" PKG_CONFIG_SYSROOT_DIR="$ALUMINOS_SYSROOT" PKG_CONFIG_PATH=
 mkdir -p "$work/logs/runtime/$arch" "$work/build" "$ALUMINOS_SYSROOT/usr/lib/pkgconfig"

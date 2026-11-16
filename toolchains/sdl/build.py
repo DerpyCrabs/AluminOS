@@ -9,6 +9,9 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"cxx/current"))
+from target import architecture
 
 
 def build(root, sdk, invocation):
@@ -68,13 +71,15 @@ def build(root, sdk, invocation):
                 extracted.rename(source)
             source_stamp.write_text(identity.hexdigest()+'\n')
     llvm = sdk/'host/usr/lib/llvm-19/bin'
-    env = dict(os.environ, ALUMINOS_ARCH='x86_64', ALUMINOS_LLVM=str(llvm),
-               ALUMINOS_SYSROOT=str(sdk/'sysroots/x86_64'),
+    env = dict(os.environ, ALUMINOS_ARCH=architecture(), ALUMINOS_LLVM=str(llvm),
+               PATH=str(sdk/'host/python/bin')+os.pathsep+os.environ.get('PATH', ''),
+               PYTHONPATH=str(sdk/'host/python'),
+               ALUMINOS_SYSROOT=str(sdk/f'sysroots/{architecture()}'),
                LD_LIBRARY_PATH=str(sdk / ('host/usr/lib/' + platform.machine() + '-linux-gnu')))
     for name in ('CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH',
                  'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS'):
         env.pop(name, None)
-    sysroot = sdk/'sysroots/x86_64'
+    sysroot = sdk/f'sysroots/{architecture()}'
     env.update(PKG_CONFIG_SYSROOT_DIR=str(sysroot),
                PKG_CONFIG_LIBDIR=str(sysroot/'usr/lib/pkgconfig')+':'+str(sysroot/'usr/share/pkgconfig'),
                PKG_CONFIG_PATH='')

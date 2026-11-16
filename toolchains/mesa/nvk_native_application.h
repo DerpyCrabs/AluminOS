@@ -17,10 +17,10 @@ VkResult aluminos_nvk_application_instance(const struct aluminos_nvk_application
 /* Implemented by the application owner. No implicit PCI discovery or global
  * last-device selection is performed by the Vulkan loader. */
 VkResult aluminos_window_v1_gpu_acquire(struct aluminos_nvk_application_gpu *);
-PFN_vkVoidFunction aluminos_window_v1_vulkan_proc(VkInstance, const char *);
+PFN_vkVoidFunction aluminos_nvk_application_proc(VkInstance, const char *);
 /* Resolve the application's live window token on its UI task. Success transfers
  * one temporary window lease to the C bridge. The bridge releases it on every
  * return path, after surface_create obtains its own persistent retain. */
 VkResult aluminos_window_v1_surface_owner(uint64_t, struct aluminos_wsi_window *);
-VkResult aluminos_window_v1_vulkan_surface(uint64_t, VkInstance, const VkAllocationCallbacks *, VkSurfaceKHR *);
-VkBool32 aluminos_window_v1_vulkan_support(VkInstance, VkPhysicalDevice, uint32_t);
+VkResult aluminos_nvk_application_surface(uint64_t, VkInstance, const VkAllocationCallbacks *, VkSurfaceKHR *);
+VkBool32 aluminos_nvk_application_support(VkInstance, VkPhysicalDevice, uint32_t);

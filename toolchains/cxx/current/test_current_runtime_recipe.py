@@ -7,20 +7,21 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from frg_reactivation import recipe, flags
+from target import architecture
 
 
 class CurrentRecipeTests(unittest.TestCase):
     def test_current_arguments_and_duplicate_rejection(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            build = root/'build/x86_64-libc'
+            build = root/f'build/{architecture()}-libc'
             build.mkdir(parents=True)
             database = build/'compile_commands.json'
-            argv = ['clang++', '--target=x86_64-unknown-aluminos', '-c', 'fresh.cpp', '-o', 'fresh.o']
+            argv = ['clang++', f'--target={architecture()}-unknown-aluminos', '-c', 'fresh.cpp', '-o', 'fresh.o']
             row = dict(directory=str(build), output='libc.a.p/fresh.o', arguments=argv)
             database.write_text(json.dumps([row]))
             self.assertEqual(recipe(root, 'fresh.o'), argv)
-            self.assertEqual(flags(argv), ['--target=x86_64-unknown-aluminos'])
+            self.assertEqual(flags(argv), [f'--target={architecture()}-unknown-aluminos'])
             database.write_text(json.dumps([row, row]))
             with self.assertRaises(ValueError):
                 recipe(root, 'fresh.o')
@@ -28,7 +29,7 @@ class CurrentRecipeTests(unittest.TestCase):
     def test_shell_command_recipe(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            build = root/'build/x86_64-libc'
+            build = root/f'build/{architecture()}-libc'
             build.mkdir(parents=True)
             (build/'compile_commands.json').write_text(json.dumps([dict(
                 directory=str(build), output='libc.a.p/a.o',

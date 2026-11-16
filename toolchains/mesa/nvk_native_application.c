@@ -13,17 +13,17 @@ static VkResult VKAPI_CALL create_instance(const VkInstanceCreateInfo *info,
    return aluminos_nvk_application_instance(&lease,info,allocator,output);
 }
 
-PFN_vkVoidFunction aluminos_window_v1_vulkan_proc(VkInstance instance,const char *name)
+PFN_vkVoidFunction aluminos_nvk_application_proc(VkInstance instance,const char *name)
 {
    if(!name)return NULL;
    /* Returning the raw driver's CreateInstance would bypass native admission.
     * Preserve this binding even when an app resolves GIPA through GIPA. */
-   if(strcmp(name,"vkGetInstanceProcAddr")==0)return (PFN_vkVoidFunction)aluminos_window_v1_vulkan_proc;
+   if(strcmp(name,"vkGetInstanceProcAddr")==0)return (PFN_vkVoidFunction)aluminos_nvk_application_proc;
    if(strcmp(name,"vkCreateInstance")==0)return (PFN_vkVoidFunction)create_instance;
    return aluminos_nvk_instance_proc(instance,name);
 }
 
-VkResult aluminos_window_v1_vulkan_surface(uint64_t token, VkInstance instance,
+VkResult aluminos_nvk_application_surface(uint64_t token, VkInstance instance,
    const VkAllocationCallbacks *allocator, VkSurfaceKHR *output)
 {
    *output=VK_NULL_HANDLE;
@@ -47,7 +47,7 @@ VkResult aluminos_window_v1_vulkan_surface(uint64_t token, VkInstance instance,
    return result;
 }
 
-VkBool32 aluminos_window_v1_vulkan_support(VkInstance instance,VkPhysicalDevice physical,uint32_t family)
+VkBool32 aluminos_nvk_application_support(VkInstance instance,VkPhysicalDevice physical,uint32_t family)
 {
    if(!instance || !physical)return VK_FALSE;
    return aluminos_nvk_presentation_support(instance,physical,family);

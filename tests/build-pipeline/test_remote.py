@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class RemoteTests(unittest.TestCase):
-    def test_fixed_mind_composition_and_runtime_selection(self):
+    def test_shared_machine_composition_and_runtime_selection(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             binary = base/'bin'
@@ -32,6 +32,7 @@ class RemoteTests(unittest.TestCase):
                 ['build', '--machine', 'mind', '--case', 'vkquake'],
                 ['build', '--machine', 'mind', '--target', 'x86_64'],
                 ['run', '--machine', 'mind', '--case', 'pass'],
+                ['git-build', '--target', 'x86_64', '--runner', 'spark-2'],
             ):
                 with self.subTest(arguments=arguments):
                     result, contacted = run(arguments)
@@ -39,8 +40,14 @@ class RemoteTests(unittest.TestCase):
                     self.assertFalse(contacted)
             for arguments in (
                 ['build', '--machine', 'mind'],
+                ['build', '--machine', 'spark-1'],
+                ['build', '--machine', 'spark-2'],
+                ['build', '--machine', 'spark-3'],
+                ['run', '--machine', 'spark-3', '--case', 'browser'],
                 ['run', '--machine', 'mind', '--case', 'browser-nvidia'],
                 ['run', '--machine', 'mind', '--case', 'vkquake'],
+                ['git-build', '--machine', 'mind'],
+                ['git-build', '--machine', 'spark-2'],
             ):
                 with self.subTest(arguments=arguments):
                     result, contacted = run(arguments)
@@ -52,7 +59,8 @@ class RemoteTests(unittest.TestCase):
             base = Path(directory)
             project, remote, binary = (base/name for name in ('project', 'remote', 'bin'))
             for path in (project/'scripts', project/'xtask', remote, binary): path.mkdir(parents=True)
-            shutil.copyfile(ROOT/'scripts/remote.sh', project/'scripts/remote.sh')
+            for name in ('remote.sh', 'machine_config.py', 'machines.json', 'evidence.filter'):
+                shutil.copyfile(ROOT/'scripts'/name, project/'scripts'/name)
             shutil.copyfile(ROOT/'scripts/runner-spans.py', project/'scripts/runner-spans.py')
             shutil.copyfile(ROOT/'xtask/report.py', project/'xtask/report.py')
             (project/'keep').write_text('same bytes')

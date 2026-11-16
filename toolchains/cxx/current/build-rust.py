@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
-import socket
+from target import architecture, abi_flags, rust_flags
 import subprocess
 import time
 import tempfile
@@ -44,8 +44,7 @@ def write_generated(path, text, mode=0o644):
 
 
 def build(args):
-    if socket.gethostname().split(".")[0] != "lunarempire":
-        raise RuntimeError("Build on Mind only")
+    arch = architecture()
     recipe = Path(__file__).resolve().parent
     root = recipe.parents[2]
     source, sdk, work = (p.resolve() for p in (args.source, args.sdk, args.work))
@@ -64,7 +63,10 @@ def build(args):
     for path in sorted((recipe / "rust-platform").glob("*")):
         if path.is_file():
             digest.update(path.name.encode()); digest.update(path.read_bytes())
-    target = json.loads((root / "arch/x86_64/x86_64-unknown-none.json").read_text())
+    if arch == "x86_64":
+        target = json.loads((root / "arch/x86_64/x86_64-unknown-none.json").read_text())
+    else:
+        target = json.loads(subprocess.check_output([rustc, "-Zunstable-options", "--print", "target-spec-json", "--target", "aarch64-unknown-none"], text=True))
     target.update(os="aluminos", **{"has-thread-local": True})
     target_bytes = (json.dumps(target, sort_keys=True, indent=2) + "\n").encode()
     digest.update(target_bytes)
@@ -87,15 +89,18 @@ def build(args):
         staging.rename(sysroot)
     wrapper = directory / "rustc"
     write_generated(wrapper, "#!/bin/sh\nexec " + shlex.quote(str(rustc)) + " --sysroot " + shlex.quote(str(sysroot)) + ' "$@"\n', 0o755)
-    spec = directory / "x86_64-aluminos.json"; write_generated(spec, target_bytes.decode())
+    spec = directory / f"{arch}-aluminos.json"; write_generated(spec, target_bytes.decode())
     llvm = sdk / "host/usr/lib/llvm-19/bin"
-    flags = f"--target=x86_64-unknown-aluminos --sysroot={sdk}/sysroots/x86_64 -D__aluminos__=1 -mno-red-zone -mcmodel=kernel -fno-pic -fno-pie -ftls-model=local-exec"
+    flags = f"--target={arch}-unknown-aluminos --sysroot={sdk}/sysroots/{arch} -D__aluminos__=1 " + ' '.join(abi_flags()) + " -fno-pic -fno-pie -ftls-model=local-exec"
+    rustflags = rust_flags()
     env = dict(os.environ, LADYBIRD_LINKS_AK="1", RUSTUP_TOOLCHAIN=TOOLCHAIN,
-        CARGO_TARGET_X86_64_ALUMINOS_RUSTFLAGS='--cfg getrandom_backend="custom" -Ztls-model=local-exec -Crelocation-model=static',
         RUSTC=str(wrapper), CARGO_TARGET_DIR=str(directory / "target"),
-        CC_x86_64_aluminos=str(llvm / "clang"), CXX_x86_64_aluminos=str(llvm / "clang++"),
-        CFLAGS_x86_64_aluminos=flags, CXXFLAGS_x86_64_aluminos=flags + f" -nostdinc++ -isystem {sdk}/sysroots/x86_64/usr/include/c++/v1",
-        AR_x86_64_aluminos=str(llvm / "llvm-ar"), LD_LIBRARY_PATH=str(sdk / ('host/usr/lib/' + platform.machine() + '-linux-gnu')))
+        LD_LIBRARY_PATH=str(sdk / ('host/usr/lib/' + platform.machine() + '-linux-gnu')))
+    env.update({f'CARGO_TARGET_{arch.upper()}_ALUMINOS_RUSTFLAGS': rustflags,
+        f'CC_{arch}_aluminos': str(llvm/'clang'), f'CXX_{arch}_aluminos': str(llvm/'clang++'),
+        f'CFLAGS_{arch}_aluminos': flags,
+        f'CXXFLAGS_{arch}_aluminos': flags + f' -nostdinc++ -isystem {sdk}/sysroots/{arch}/usr/include/c++/v1',
+        f'AR_{arch}_aluminos': str(llvm/'llvm-ar')})
     command = [cargo, "build", "--locked", "--release", "--lib", "-p", args.package,
         "--no-default-features", "--message-format=json-render-diagnostics", "-Zbuild-std=std,panic_abort", "-Zbuild-std-features=", "-Zjson-target-spec", "--target", str(spec)]
     if args.features: command += ["--features", args.features]

@@ -20,14 +20,14 @@ def validate(manifest, expected):
     if len(expected) != 64 or sha(manifest) != expected:
         raise ValueError('current engine manifest digest mismatch')
     data = json.loads(manifest.read_text())
-    if data.get('schema') != 1 or data.get('kind') not in ('aluminos-current-js-x86_64', 'aluminos-native-x86_64'):
+    if data.get('schema') != 1 or data.get('kind') not in tuple(f'aluminos-{kind}-{arch}' for kind in ('current-js', 'native') for arch in ('x86_64', 'aarch64')):
         raise ValueError('unsupported current engine manifest')
     records = data['inputs']
     if not 2 <= len(records) <= 128:
         raise ValueError('current engine input count')
     names = [r['name'] for r in records]
     entry = data.get('entry', 'probe')
-    if data['kind'] == 'aluminos-native-x86_64':
+    if data['kind'].startswith('aluminos-native-'):
         application = {'ext4': ['libAluminOSFilesystemProgram.a', 'libsqlite3.a'],
                        'ext4-git': ['libAluminOSFilesystemProgram.a', 'libAluminOSGit.a', 'libz.a'],
                        'vkquake': ['libAluminOSVkQuake.a', 'libSDL3.a']}.get(entry)
@@ -46,7 +46,7 @@ def validate(manifest, expected):
         if (data['presentation'] == 'gpu') != ('libAluminOSCurrentGPU.a' in names):
             raise ValueError('browser presentation/GPU archive mismatch')
     if 'applications' in data or 'libAluminOSVkQuake.a' in names and entry == 'browser':
-        if data.get('applications') != ['ladybird', 'vkquake'] or entry != 'browser' or data.get('presentation') != 'gpu' \
+        if data.get('applications') != ['ladybird', 'vkquake'] or entry != 'browser' or data.get('presentation') not in ('cpu', 'gpu') \
                 or 'libAluminOSVkQuake.a' not in names or 'libSDL3.a' not in names:
             raise ValueError('incomplete system application closure')
     if len(set(names)) != len(names) or names[-1] != 'allocator-bridge.o':
@@ -82,6 +82,7 @@ def _freeze(manifest, expected, output):
         input_cache.copy(Path(data['resources']['source']), output/'resources.tar', data['resources']['sha256'])
     else:
         (output/'resources.tar').unlink(missing_ok=True)
+    input_cache.write(output/'current-engine-arch.txt', data['kind'].rsplit('-', 1)[1]+'\n')
     input_cache.write(output/'current-engine-entry.txt', data.get('entry', 'probe')+'\n')
     input_cache.write(output/'current-engine-presentation.txt', data.get('presentation', 'probe')+'\n')
     input_cache.write(output/'link-inputs.txt', ''.join(r['name']+'\n' for r in data['inputs']))
@@ -89,7 +90,7 @@ def _freeze(manifest, expected, output):
     input_cache.write(output/'inputs-manifest.json', json.dumps(data, indent=2)+'\n')
     input_cache.write(output/'provenance.json', json.dumps({'manifest':str(manifest),'sha256':expected})+'\n')
     retained = {r['name'] for r in data['inputs']} | {
-        'current-engine-entry.txt', 'current-engine-presentation.txt',
+        'current-engine-arch.txt', 'current-engine-entry.txt', 'current-engine-presentation.txt',
         'link-inputs.txt', 'current-engine-count.txt', 'inputs-manifest.json', 'provenance.json'}
     if 'resources' in data:
         retained.add('browser-resources.tar')

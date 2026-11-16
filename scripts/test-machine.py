@@ -4,30 +4,46 @@ from pathlib import Path
 import tempfile
 import unittest
 import subprocess
+import os
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('machine',Path(__file__).with_name('machine.py'))
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
-class RemoteJobs(unittest.TestCase):
-    def resolve(self,host,jobs):
-        remote=Path(__file__).with_name('remote.sh').read_text()
-        block=remote.split('if [[ "${7:-4}" == auto ]]; then',1)[1].split('unset ALUMINOS_X86_SMP_NEGATIVE',1)[0]
-        script=('hostname() { printf "%s" "$1"; }; nproc() { printf 13; };\n'
-                'if [[ "${7:-4}" == auto ]]; then'+block+
-                '\nprintf "%s" "$CARGO_BUILD_JOBS"')
-        # Substitute only the hostname stub; execute the production admission
-        # and worker selection block unchanged with its actual argument slots.
-        script=script.replace('printf "%s" "$1"','printf "%s" '+host,1)
-        return subprocess.run(['bash','-c',script,'jobs',*['unused']*6,jobs],capture_output=True,text=True)
+class MachineConfiguration(unittest.TestCase):
+    def test_bad_vm_inputs_fail_before_any_build_stage(self):
+        with patch.object(m, 'preflight', side_effect=ValueError('bad VM pin')), patch.object(m, 'stage') as stage:
+            with self.assertRaisesRegex(ValueError, 'bad VM pin'): m.build()
+            stage.assert_not_called()
 
-    def test_mind_uses_available_cpus_and_other_runner_keeps_fixed_limit(self):
-        mind=self.resolve('lunarempire','auto')
-        self.assertEqual((mind.returncode,mind.stdout),(0,'13'))
-        shared=self.resolve('spark','4')
-        self.assertEqual((shared.returncode,shared.stdout),(0,'4'))
-        rejected=self.resolve('spark','auto')
-        self.assertEqual(rejected.returncode,2)
-        self.assertIn('requires mind',rejected.stderr)
+    def test_virtual_run_uses_shared_published_system(self):
+        from machine_config import configuration
+        with patch('system_vm.run') as run_virtual, patch.object(m.subprocess, 'run') as physical:
+            config = configuration('spark-3')
+            m.run_system(config, 'browser', 45)
+            run_virtual.assert_called_once_with(m.ROOT, config, 'browser', 45)
+            physical.assert_not_called()
+
+    def test_physical_run_preserves_device_contract_and_runtime_selection(self):
+        from machine_config import configuration
+        with patch.dict(os.environ, {}, clear=True), patch.object(m, 'MACHINE', 'mind'), patch.object(m.subprocess, 'run') as launch:
+            m.run_system(configuration('mind'), 'browser', 45)
+            argv = launch.call_args.args[0]
+            self.assertIn('--browser', argv)
+            self.assertEqual(argv[argv.index('--esp')+1], str(m.ROOT/'target/system/mind/fat'))
+            self.assertEqual(argv[argv.index('--seconds')+1], '45')
+            m.run_system(configuration('mind'), 'vkquake', 60)
+            argv = launch.call_args.args[0]
+            self.assertNotIn('--browser', argv)
+            self.assertIn('--game-assets', argv)
+
+    def test_architecture_and_graphics_are_inventory_data(self):
+        from machine_config import configuration
+        self.assertEqual(configuration('mind')['arch'], 'x86_64')
+        self.assertEqual(configuration('mind')['graphics'], 'nvidia')
+        for name in ('spark-1', 'spark-2', 'spark-3'):
+            self.assertEqual(configuration(name)['arch'], 'aarch64')
+            self.assertEqual(configuration(name)['graphics'], 'virtio')
+        with self.assertRaises(ValueError): configuration('../mind')
 
 class Publication(unittest.TestCase):
     def test_stream_archive_update_does_not_repeat_toolchain_bootstrap(self):
@@ -52,11 +68,11 @@ class Publication(unittest.TestCase):
                 original_stage(receipt,inputs,bootstrap,artifacts,**kwargs)
                 self.assertEqual(len(calls),2)
                 raise StopAfterSdk
-            with patch.object(m,'stage',sdk_only),self.assertRaises(StopAfterSdk):m.build()
+            with patch.object(m,'preflight'),patch.object(m,'stage',sdk_only),self.assertRaises(StopAfterSdk):m.build()
 
     def test_complete_generation_replaces_current_and_retains_previous(self):
         with tempfile.TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)):
-            root=Path(temporary);current=root/'target/system/mind/fat';current.mkdir(parents=True)
+            root=Path(temporary);current=root/f'target/system/{m.MACHINE}/fat';current.mkdir(parents=True)
             (current/'kernel').write_bytes(b'old')
             for data in (b'new',b'newer'):
                 stage=root/'stage';(stage/'fat').mkdir(parents=True)
@@ -64,10 +80,10 @@ class Publication(unittest.TestCase):
                 m.write_json(stage/'build.json',dict(files=m.digest_tree(stage/'fat')))
                 m.publish(stage)
                 self.assertTrue(current.is_symlink());self.assertEqual((current/'kernel').read_bytes(),data)
-            self.assertEqual(sorted(p.read_bytes() for p in (root/'target/system/mind/generations').rglob('kernel')),[b'new',b'newer',b'old'])
+            self.assertEqual(sorted(p.read_bytes() for p in (root/f'target/system/{m.MACHINE}/generations').rglob('kernel')),[b'new',b'newer',b'old'])
     def test_identical_image_keeps_current_without_duplicate_generation(self):
         with tempfile.TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)):
-            root=Path(temporary);current=root/'target/system/mind/fat';current.mkdir(parents=True)
+            root=Path(temporary);current=root/f'target/system/{m.MACHINE}/fat';current.mkdir(parents=True)
             (current/'kernel').write_bytes(b'same')
             stage=root/'stage';(stage/'fat').mkdir(parents=True)
             (stage/'fat/kernel').write_bytes(b'same')
@@ -80,19 +96,19 @@ class Publication(unittest.TestCase):
             self.assertEqual(json.loads((current.parent/'build.json').read_text()),receipt)
     def test_local_build_publication_moves_payload_without_copy(self):
         with tempfile.TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)):
-            root=Path(temporary);fat=root/'target/system/mind/build/fat';fat.mkdir(parents=True)
+            root=Path(temporary);fat=root/f'target/system/{m.MACHINE}/build/fat';fat.mkdir(parents=True)
             kernel=fat/'kernel';kernel.write_bytes(b'new image')
             inode=kernel.stat().st_ino
             receipt=dict(fat=str(fat),files=m.digest_tree(fat))
             m.publish_build(fat,receipt)
             self.assertFalse(fat.exists())
-            published=root/'target/system/mind/fat/kernel'
+            published=root/f'target/system/{m.MACHINE}/fat/kernel'
             self.assertEqual(published.stat().st_ino,inode)
             self.assertEqual(published.read_bytes(),b'new image')
 
     def test_incomplete_transfer_keeps_current(self):
         with tempfile.TemporaryDirectory() as temporary,patch.object(m,'ROOT',Path(temporary)):
-            root=Path(temporary);current=root/'target/system/mind/fat';current.mkdir(parents=True)
+            root=Path(temporary);current=root/f'target/system/{m.MACHINE}/fat';current.mkdir(parents=True)
             (current/'kernel').write_bytes(b'old')
             stage=root/'stage';(stage/'fat').mkdir(parents=True)
             m.write_json(stage/'build.json',dict(files={'kernel':'missing'}))

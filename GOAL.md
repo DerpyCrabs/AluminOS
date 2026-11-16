@@ -53,8 +53,10 @@ Development constraints:
 
 - Builds, executable tests and VMs run on Mind or the Sparks. The desktop hosts
   source editing, review, synchronization and Git commits only.
-- Mind owns the A2000; Spark 2 cross-builds and runs short x86/TCG qualifications.
-  Preserve personal services, Wi-Fi configuration and failed-run evidence.
+- Mind tests x86_64 with the A2000; the Sparks test aarch64 with a virtual GPU.
+  Use the shared runner and preserve personal services and failed-run evidence.
+- Completion requires full verification of the affected workflow on both
+  architectures from the same changed sources; one-platform results are partial.
 - Use `scripts/remote.sh`, existing build caches and bounded checks appropriate
   to the change. Read the latest linked report before another guest run.
 - Driver code must be MIT; permissive BSD/Apache libraries are allowed. Preserve

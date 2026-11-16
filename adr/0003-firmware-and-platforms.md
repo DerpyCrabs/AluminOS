@@ -3,10 +3,9 @@
 Status: ACCEPTED for M0 bootstrap only — see `audits/2026-10-26-bootstrap-final.md`.
 
 Use Limine on aarch64 and x86_64 and discover ACPI exclusively through uACPI.
-The primary development path is aarch64 QEMU virt with KVM on spark-3; secondary
-is x86_64 q35 with TCG on spark-2. Spark-1 is also authorized for development,
-builds and tests in isolated work directories. These explicit current
-constraints supersede GOAL.md's older x86-only/KVM-first platform wording.
+Both architectures are development platforms: aarch64 QEMU virt/KVM on the
+Sparks and x86_64 q35/KVM with NVIDIA passthrough on Mind. The shared runner
+selects hardware from its inventory; neither architecture is an optional check.
 Architecture code belongs in arch/aarch64 or arch/x86_64; board behavior belongs
 in board/. Host build/runner tools may select architectures. Do not introduce a
 second hardware-discovery path through hardcoded UART addresses or device trees.

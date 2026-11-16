@@ -23,10 +23,11 @@ from build_host import run as build_host
 from target_nvk import run as build_nvk, native_fourcc
 
 
-def verify_machines(output, count):
+def verify_machines(output, count, arch="x86_64"):
+    expected = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}[arch]
     machines = re.findall(r'^\s*Machine:\s*(.+)$', output, re.MULTILINE)
-    if count < 1 or len(machines) != count or any(machine != 'Advanced Micro Devices X86-64' for machine in machines):
-        raise ValueError('target archive contains missing or non-x86_64 ELF members')
+    if count < 1 or len(machines) != count or any(machine != expected for machine in machines):
+        raise ValueError(f'target archive contains missing or non-{arch} ELF members')
 
 
 def verify_symbols(output, required):

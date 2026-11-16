@@ -14,6 +14,8 @@ import tempfile
 from prepare import reconcile, source_archive
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT/"toolchains/cxx/current"))
+from target import architecture, abi_flags
 
 
 def sha(path):
@@ -48,26 +50,28 @@ def main():
     spec.loader.exec_module(native_sdl_build)
     sdl = native_sdl_build.build(ROOT, sdk, invocation)
     llvm = sdk/'host/usr/lib/llvm-19/bin'
-    sysroot = sdk/'sysroots/x86_64'
-    env = dict(os.environ, PATH=str(sdk/'link-driver')+':'+os.environ['PATH'],
+    sysroot = sdk/f'sysroots/{architecture()}'
+    env = dict(os.environ, PATH=os.pathsep.join((str(sdk/'link-driver'), str(sdk/'host/python/bin'), os.environ.get('PATH', ''))),
                ALUMINOS_LLVM=str(llvm), LD_LIBRARY_PATH=str(sdk/('host/usr/lib/' + platform.machine() + '-linux-gnu')),
                PYTHONPATH=str(sdk/'host/python'), PKG_CONFIG_SYSROOT_DIR=str(sysroot),
                PKG_CONFIG_LIBDIR=str(sysroot/'usr/lib/pkgconfig'), PKG_CONFIG_PATH='')
     for key in ('CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH',
                 'CFLAGS', 'CPPFLAGS', 'CXXFLAGS', 'LDFLAGS', 'CC', 'CXX'):
         env.pop(key, None)
+    from host_tools import environment as shader_environment
+    env = shader_environment(ROOT, env)
     resource = subprocess.check_output([str(llvm/'clang'), '-print-resource-dir'], env=env, text=True).strip()
-    flags = ['--target=x86_64-unknown-aluminos', '--sysroot='+str(sysroot),
+    flags = [f'--target={architecture()}-unknown-aluminos', '--sysroot='+str(sysroot),
              '-ffreestanding', '-fno-stack-protector', '-fno-pic', '-fno-pie',
              '-funwind-tables', '-ftls-model=local-exec', '-D__aluminos__=1', '-D_GNU_SOURCE=1',
              '-nostdinc', '-isystem', str(sysroot/'usr/include'), '-isystem', resource+'/include',
-             '-mno-red-zone', '-mcmodel=kernel', '-march=x86-64']
+             *abi_flags()]
     cross = work/'native.ini'
     cross.write_text('\n'.join([
         '[binaries]', 'c = '+repr([str(llvm/'clang'), *flags]),
         'ar = '+repr(str(llvm/'llvm-ar')), "pkg-config = '/usr/bin/pkg-config'",
-        '[host_machine]', "system = 'aluminos'", "cpu_family = 'x86_64'",
-        "cpu = 'x86_64'", "endian = 'little'", '[properties]', 'needs_exe_wrapper = true',
+        '[host_machine]', "system = 'aluminos'", f"cpu_family = '{architecture()}'",
+        f"cpu = '{architecture()}'", "endian = 'little'", '[properties]', 'needs_exe_wrapper = true',
         'aluminos_sdl = '+repr(str(sdl)),
         '[built-in options]', "default_library = 'static'", 'b_staticpic = false',
         "c_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']",

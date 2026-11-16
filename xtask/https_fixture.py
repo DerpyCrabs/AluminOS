@@ -217,6 +217,17 @@ output{position:absolute;left:32px;top:390px;white-space:pre-wrap}</style>
     return payload,color
 
 
+def system_runner_page(nonce):
+    if not re.fullmatch('[0-9a-f]{32}', nonce): raise ValueError('invalid system nonce')
+    return ("""<!doctype html><meta charset="utf-8"><title>System runner</title>
+<style>body{margin:32px;background:#f5f5f5;font:24px sans-serif}
+button{width:240px;height:100px;background:rgb(41,91,137);color:white;border:0;font:24px sans-serif}</style>
+<h1>AluminOS system interaction</h1><button id="check">Pointer, then Space</button>
+<script>let clicks=0;const button=document.getElementById('check');
+button.onclick=()=>{++clicks;button.style.backgroundColor=clicks===1?'rgb(47,151,89)':'rgb(131,61,157)';
+fetch('/system-runner-result?nonce="""+nonce+"""&clicks='+clicks)};</script>""").encode()
+
+
 def browser_page(nonce):
     if len(nonce) != 32 or any(c not in '0123456789abcdef' for c in nonce):
         raise ValueError('invalid browser nonce')
@@ -512,6 +523,25 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             # gateway and every other app request retain ordinary proxy routing.
             controlled_shell = shell_input and self.path in (
                 '/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/shell-navigation/pending', '/browser-progress', '/browser-scroll', '/browser-video', '/browser-video-close', '/browser-video.mp4', '/browser-video-stability', '/browser-video-stability.mp4', '/browser-audio-observation')
+            if shell_input and self.path.startswith('/system-runner'):
+                if self.headers.get_all('Host') != ['aluminos.test']:
+                    self.send_error(400); return
+                if self.path == '/system-runner':
+                    payload = system_runner_page(nonce)
+                else:
+                    match = re.fullmatch(r'/system-runner-result\?nonce=([0-9a-f]{32})&clicks=([12])', self.path)
+                    if not match or match[1] != nonce:
+                        self.send_error(400); return
+                    result = dict(nonce=nonce, clicks=int(match[2]))
+                    pending = directory/'system-runner-result.pending'
+                    pending.write_text(json.dumps(result)+'\n')
+                    pending.replace(directory/'system-runner-result.json')
+                    payload = b'accepted'
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Content-Length', str(len(payload)))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers(); self.wfile.write(payload); return
             if not controlled_shell and self.derp_proxy(): return
             if self.path.startswith('/ext4-profile'):
                 if profile_phase is None or self.headers.get_all('Host')!=['aluminos.test']:

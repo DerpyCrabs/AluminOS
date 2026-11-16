@@ -76,8 +76,7 @@ class Extraction(unittest.TestCase):
 class RunnerAdmission(unittest.TestCase):
     def test_wrong_target_case_or_host_rejected_before_ssh(self):
         script = Path(__file__).resolve().parents[2]/'scripts/remote.sh'
-        for args in [('--target', 'aarch64'), ('--target', 'x86_64', '--case', 'cxx'),
-                     ('--target', 'x86_64', '--runner', 'mind')]:
+        for args in [(), ('--target', 'x86_64', '--case', 'cxx')]:
             with self.subTest(args=args):
                 result = subprocess.run(['bash', str(script), 'git-build', *args], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 2)

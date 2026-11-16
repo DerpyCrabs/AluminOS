@@ -1,4 +1,4 @@
-"""Pinned source preparation and incremental dependency continuation for Mind SDK."""
+"""Pinned source preparation and incremental dependency continuation for the native SDK."""
 import hashlib
 import json
 import os
@@ -8,6 +8,8 @@ import subprocess
 import tarfile
 import tempfile
 import zipfile
+import platform
+from target import architecture
 
 
 def prepare(here, sdk, run):
@@ -91,7 +93,7 @@ def prepare_vulkan_headers(here, sdk, run):
         partial = archive.with_suffix('.download')
         run('curl','-fsSL','--retry','3','--proto','=https','--proto-redir','=https','-o',partial,pin['url'])
         partial.rename(archive)
-    include = sdk/'sysroots/x86_64/usr/include'
+    include = sdk/f'sysroots/{architecture()}/usr/include'
     include.mkdir(parents=True, exist_ok=True)
     stamp = include/'.mesa-headers-revision'
     if stamp.exists() and stamp.read_text().strip()==pin['revision']:
@@ -126,10 +128,12 @@ def prepare_git(here, sdk, name, run):
 
 def prepare_host_tools(here, sdk, run):
     destination=sdk/'host/python'
-    for line in (here/'current/host-sources.lock').read_text().splitlines():
+    locks = (here/'current/host-sources.lock').read_text() + '\n' + (here/'artifacts.lock').read_text()
+    for line in locks.splitlines():
         fields=line.split()
         if len(fields)!=4 or fields[1]!='wheel':continue
         digest,_,name,url=fields
+        if platform.machine() not in name: continue
         archive=sdk/'downloads'/name
         if not archive.exists():
             partial=archive.with_suffix('.partial')
@@ -152,10 +156,10 @@ def prepare_host_tools(here, sdk, run):
 
 def build(here, sdk, run):
     prepare(here, sdk, run)
-    os.environ['ALUMINOS_FFMPEG_VULKAN_HEADERS'] = str(sdk/'sysroots/x86_64/usr/include')
-    for stage, arch in [('gperf-host', 'host'), ('gn-host', 'host'), ('icu-host', 'host'), ('icu', 'x86_64'),
-                        ('simple-deps', 'x86_64'), ('openssl', 'x86_64'),
-                        ('web-deps', 'x86_64'), ('font-deps', 'x86_64'),
-                        ('image-deps', 'x86_64'), ('libpsl', 'x86_64'),
-                        ('sdl', 'x86_64'), ('ffmpeg', 'x86_64')]:
+    os.environ['ALUMINOS_FFMPEG_VULKAN_HEADERS'] = str(sdk/f'sysroots/{architecture()}/usr/include')
+    for stage, arch in [('gperf-host', 'host'), ('gn-host', 'host'), ('icu-host', 'host'), ('icu', architecture()),
+                        ('simple-deps', architecture()), ('openssl', architecture()),
+                        ('web-deps', architecture()), ('font-deps', architecture()),
+                        ('image-deps', architecture()), ('libpsl', architecture()),
+                        ('sdl', architecture()), ('ffmpeg', architecture())]:
         run('bash', here / 'dependencies.sh', stage, arch)

@@ -8,23 +8,25 @@
 #include "NativeInputEvents.h"
 #include "BrowserServices.h"
 #include "KernelHttpBackend.h"
+#include "OwnerHttpBackend.h"
 #ifdef ALUMINOS_CURRENT_DESKTOP
 #include "NativePlaybackStream.h"
 #include "KernelGpuRenderer.h"
-#include "OwnerHttpBackend.h"
-#include "NativeDisplayLayout.h"
 #include <pthread.h>
 #include <aluminos/compositor-loop-v1.h>
-#include <aluminos/display-v1.h>
-#include <aluminos/shell-state-v1.h>
-extern "C" u64 aluminos_shell_frame_v1_capture(u64,u32,u32);
-extern "C" void aluminos_shell_frame_v1_release(u64);
-extern "C" u64 aluminos_ux_trace_v1_revision();
 extern "C" int aluminos_thread_v1_current_home(size_t*);
 extern "C" int aluminos_thread_v1_creation_home(size_t,size_t*);
-extern "C" u32 aluminos_shell_fullscreen_v1(u64,u32);
-extern "C" u32 aluminos_shell_fullscreen_state_v1(u64);
 #endif
+#include "NativeDisplayLayout.h"
+#include <aluminos/display-v1.h>
+#include <aluminos/shell-state-v1.h>
+// Layout captures belong to every presentation backend, including virtio scanout.
+extern "C" u64 aluminos_shell_frame_v1_capture(u64,u32,u32);
+extern "C" void aluminos_shell_frame_v1_release(u64);
+extern "C" u32 aluminos_shell_fullscreen_state_v1(u64);
+extern "C" u32 aluminos_shell_fullscreen_v1(u64,u32);
+extern "C" u64 aluminos_ux_trace_v1_revision();
+extern "C" u64 aluminos_shell_frame_v1_enter(u64);
 #include "NativeResources.h"
 #include "../runtime/BrowserEventLoop.h"
 #include <aluminos/browser-entry-v1.h>
@@ -64,7 +66,7 @@ struct Shared final : AtomicRefCounted<Shared> {
 };
 class CpuPresentation final : public NativePresentation {
 public:
-    explicit CpuPresentation(u64 view) : m_view(view) { }
+    CpuPresentation(u64 view, NonnullRefPtr<Core::WeakEventLoopReference> owner) : m_view(view), m_owner(move(owner)) { }
     void allocate(Web::CompositorContextId context, Vector<i32> ids, Vector<NonnullRefPtr<Gfx::PaintingSurface>>&& surfaces) override
     {
         VERIFY(ids.size() == surfaces.size());
@@ -80,23 +82,35 @@ public:
     }
     void unbind(Web::CompositorContextId context) override { m_surfaces.remove(context); }
     void shutdown() override { m_surfaces.clear(); }
-    void present(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect, i32 id, double) override
+    void present(Web::CompositorContextId context, Gfx::IntRect content, Gfx::IntRect damage, i32 id, double scale) override
     {
-        aluminos_browser_v1_assert_owner_thread();
+        present_with_capture(context,content,damage,id,scale,{});
+    }
+    void present_with_capture(Web::CompositorContextId context, Gfx::IntRect content,
+        Gfx::IntRect, i32 id, double, RefPtr<NativeFrameCapture> capture) override
+    {
         auto surface = m_surfaces.find(context)->value.get(id).value();
         VERIFY(Gfx::IntRect({},surface->size()).contains(content));
         auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, surface->size()));
         surface->read_into_bitmap(*bitmap);
-        auto* retained = new NonnullRefPtr<Gfx::Bitmap>(move(bitmap));
-        aluminos_browser_v1_present({ m_view,
-            reinterpret_cast<uint8_t const*>((*retained)->scanline(content.y())) + content.x() * 4,
-            static_cast<u32>(content.width()), static_cast<u32>(content.height()), (*retained)->pitch(),
-            ALUMINOS_BROWSER_BGRA8888, ALUMINOS_BROWSER_PREMULTIPLIED, retained,
-            [](void* value) { delete static_cast<NonnullRefPtr<Gfx::Bitmap>*>(value); } });
-        release_buffer(context, id);
+        // Copy on the compositor owner, then hand immutable pixels and the
+        // retained layout capture to the OS owner for scanout publication.
+        if (auto loop = m_owner->take()) loop->deferred_invoke([view=m_view,content,bitmap=move(bitmap),capture=move(capture)]() mutable {
+            aluminos_browser_v1_assert_owner_thread();
+            auto previous = aluminos_shell_frame_v1_enter(capture ? capture->id : 0);
+            ScopeGuard restore = [&] { aluminos_shell_frame_v1_enter(previous); };
+            auto* retained = new NonnullRefPtr<Gfx::Bitmap>(move(bitmap));
+            aluminos_browser_v1_present({ capture ? capture->view : view,
+                reinterpret_cast<uint8_t const*>((*retained)->scanline(content.y())) + content.x() * 4,
+                static_cast<u32>(content.width()), static_cast<u32>(content.height()), (*retained)->pitch(),
+                ALUMINOS_BROWSER_BGRA8888, ALUMINOS_BROWSER_PREMULTIPLIED, retained,
+                [](void* value) { delete static_cast<NonnullRefPtr<Gfx::Bitmap>*>(value); } });
+        });
+        release_buffer(context,id);
     }
 private:
     u64 m_view;
+    NonnullRefPtr<Core::WeakEventLoopReference> m_owner;
     HashMap<Web::CompositorContextId, HashMap<i32, NonnullRefPtr<Gfx::PaintingSurface>>> m_surfaces;
 };
 void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64 id)
@@ -115,7 +129,6 @@ void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64
     view.on_loading_state_change = [publish](bool) { publish(); };
     view.on_top_level_navigation_commit = [publish] { publish(); };
     view.on_browser_history_traversal_complete = [publish] { publish(); };
-#ifdef ALUMINOS_CURRENT_DESKTOP
     auto fullscreen = [shared,id](bool enabled) {
         if (shared->stopping.load()) return;
         MutexLocker lock(shared->metadata_mutex);
@@ -123,7 +136,6 @@ void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64
     };
     view.on_fullscreen_window = [fullscreen] { fullscreen(true); };
     view.on_exit_fullscreen_window = [fullscreen] { fullscreen(false); };
-#endif
     auto& history_changed = view.traversable().on_session_history_changed;
     history_changed = [publish, upstream = move(history_changed)] {
         if (upstream) upstream();
@@ -163,6 +175,12 @@ struct Root {
     KernelHttpBackend http { create_kernel_http_backend() };
     NonnullRefPtr<Shared> shared { adopt_ref(*new Shared) };
     OwnPtr<NativeComponent> frontend;
+#ifndef ALUMINOS_CURRENT_DESKTOP
+    OwnPtr<NativeComponent> cpu_services;
+    Atomic<bool> cpu_ready { false };
+    RefPtr<Core::WeakEventLoopReference> cpu_loop;
+    NativeHttpBackend* cpu_http { nullptr };
+#endif
     NativeShellDocuments documents;
     struct DocumentGrant { AluminOSShell::InstallBindings installer; URL::URL url; };
     HashMap<u64, DocumentGrant> shell_installers;
@@ -178,15 +196,14 @@ struct Root {
     OwnPtr<NativeComponent> network;
     RefPtr<Core::WeakEventLoopReference> network_loop;
     NativeHttpBackend* network_http { nullptr };
+#endif
     Optional<u64> display_revision;
     Vector<AluminosDisplayOutput> display_outputs;
     HashMap<u64, Gfx::IntRect> display_windows;
-#endif
     bool closed { false };
 };
 Root* root;
 bool attempted;
-#ifdef ALUMINOS_CURRENT_DESKTOP
 NonnullRefPtr<NativeFrameCapture> capture_frame(u64 view, u32 width, u32 height)
 {
     aluminos_browser_v1_assert_owner_thread();
@@ -203,6 +220,7 @@ bool wait_for(Function<bool()> predicate, AK::Duration bound)
     deadline->stop(); poll->stop();
     return !expired;
 }
+#ifdef ALUMINOS_CURRENT_DESKTOP
 void* compositor_main(void*)
 {
     aluminos_compositor_v1_enter();
@@ -287,6 +305,42 @@ ErrorOr<void> start_desktop_services(Gfx::SystemFontProvider& fonts)
         kernel_gpu_renderer_presentation, root->network_http, root->network_loop, os_loop));
     return {};
 }
+#else
+class CpuServices final : public ComponentService {
+public:
+    explicit CpuServices(NonnullOwnPtr<OwnerHttpBackend> value) : backend(move(value)) { }
+    void shutdown() override { backend.clear(); }
+    OwnPtr<OwnerHttpBackend> backend;
+};
+ErrorOr<void> stop_desktop_services()
+{
+    if (!root->cpu_services) return {};
+    root->cpu_services->request_stop();
+    if (!wait_for([] { return root->cpu_services->finished(); },AK::Duration::from_seconds(5)))
+        return Error::from_errno(ETIMEDOUT);
+    auto result = TRY(root->cpu_services->join(AK::Duration::from_seconds(2)));
+    root->cpu_services.clear(); root->cpu_loop.clear(); root->cpu_http = nullptr;
+    if (result) return Error::from_errno(EIO);
+    return {};
+}
+ErrorOr<void> start_desktop_services(Gfx::SystemFontProvider& fonts)
+{
+    auto os_loop = Core::EventLoop::current_weak();
+    root->cpu_services = TRY(NativeComponent::start([os_loop]() -> NativeComponent::InitResult {
+        auto service = make<CpuServices>(TRY(OwnerHttpBackend::create(os_loop,root->http)));
+        root->cpu_http = service->backend.ptr();
+        root->cpu_loop = Core::EventLoop::current_weak();
+        root->cpu_ready.store(true,AK::MemoryOrder::memory_order_release);
+        return service;
+    },8*MiB));
+    if (!wait_for([] { return root->cpu_ready.load(AK::MemoryOrder::memory_order_acquire) || root->cpu_services->finished(); },AK::Duration::from_seconds(5))
+        || !root->cpu_ready.load()) return Error::from_errno(EIO);
+    WebView::Process::set_native_factory(browser_service_factory(fonts,*root->cpu_loop,
+        []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return nullptr; },
+        [os_loop](u64 view) -> NonnullOwnPtr<NativePresentation> { return make<CpuPresentation>(view,os_loop); },
+        root->cpu_http,root->cpu_loop,os_loop));
+    return {};
+}
 #endif
 bool dimensions(u32 width, u32 height) { return width && height && width <= INT_MAX && height <= INT_MAX; }
 ErrorOr<URL::URL> parse_url(uint8_t const* bytes, size_t size)
@@ -318,7 +372,6 @@ u32 post_views(Function<void(NativeBrowserViews&)> command)
     });
     return 0;
 }
-#ifdef ALUMINOS_CURRENT_DESKTOP
 void synchronize_displays()
 {
     auto snapshot = aluminos_shell_snapshot_v1();
@@ -380,7 +433,6 @@ void synchronize_displays()
     root->display_outputs = move(outputs);
     root->display_windows = move(windows);
 }
-#endif
 u32 post_view(u64 id, Function<void(NativeBrowserView&)> command)
 {
     aluminos_browser_v1_assert_owner_thread();
@@ -441,22 +493,13 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
     auto fonts = AluminOS::initialize_native_resources();
     if (fonts.is_error()) { root->closed = true; return ALUMINOS_BROWSER_ENTRY_RESOURCE; }
     auto& catalog = Gfx::FontDatabase::the().install_system_font_provider(fonts.release_value());
-#ifdef ALUMINOS_CURRENT_DESKTOP
     if (auto status = start_desktop_services(catalog); status.is_error()) {
         root->closed = true;
         auto cleanup = stop_desktop_services();
         return cleanup.is_error() ? ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR : ALUMINOS_BROWSER_ENTRY_ENGINE;
     }
-#else
-    WebView::Process::set_native_factory(AluminOS::browser_service_factory(catalog,Core::EventLoop::current_weak(),
-        []() -> ErrorOr<RefPtr<Gfx::SkiaBackendContext>> { return nullptr; },
-        [view](u64) -> NonnullOwnPtr<AluminOS::NativePresentation> { return make<CpuPresentation>(view); },
-        &root->http,Core::EventLoop::current_weak()));
-#endif
     RefPtr<NativeFrameCapture> capture;
-#ifdef ALUMINOS_CURRENT_DESKTOP
     capture = capture_frame(view,width,height);
-#endif
     auto frontend = NativeComponent::start([shared = root->shared, size = Web::DevicePixelSize(width,height), url = url.release_value(), capture = move(capture)]() mutable -> NativeComponent::InitResult {
         char name[] = "Ladybird";
         auto* profile_root = getenv("ALUMINOS_PROFILE_ROOT");
@@ -469,14 +512,11 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
     if (frontend.is_error()) {
         root->closed = true;
         WebView::Process::set_native_factory({});
-#ifdef ALUMINOS_CURRENT_DESKTOP
         if (stop_desktop_services().is_error()) return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
-#endif
         return ALUMINOS_BROWSER_ENTRY_ENGINE;
     }
     root->frontend = frontend.release_value();
     root->frontend->on_exit([](int status) { root->shared->stopping.store(true);fprintf(stderr,"AluminOS: current-browser frontend-exit=%d\n",status); });
-#ifdef ALUMINOS_CURRENT_DESKTOP
     // The OS starts its shell immediately after this entry returns. Publish a
     // usable UI command target first; the wait keeps hosted WebContent alive.
     if (!wait_for([] { return root->shared->ready.load(AK::MemoryOrder::memory_order_acquire) || root->frontend->finished(); },AK::Duration::from_seconds(5))
@@ -484,9 +524,10 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
         auto stopped = aluminos_browser_entry_v1_close();
         return stopped ? ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR : ALUMINOS_BROWSER_ENTRY_ENGINE;
     }
+#ifdef ALUMINOS_CURRENT_DESKTOP
     fprintf(stderr,"AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=gpu web-owner=os\n");
 #else
-    fprintf(stderr,"AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=cpu\n");
+    fprintf(stderr,"AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=cpu web-owner=os\n");
 #endif
     return 0;
 }
@@ -496,7 +537,6 @@ extern "C" uint32_t aluminos_browser_entry_v1_pump(u32 count)
     if (!root || root->closed || count > 64) return ALUMINOS_BROWSER_ENTRY_STATE;
     for (u32 i=0;i<count;++i) {
         if (aluminos_browser_v1_quit_requested() || root->shared->stopping.load()) return ALUMINOS_BROWSER_ENTRY_STATE;
-#ifdef ALUMINOS_CURRENT_DESKTOP
         synchronize_displays();
         HashMap<u64,bool> fullscreen;
         { MutexLocker lock(root->shared->metadata_mutex);fullscreen = move(root->shared->fullscreen_requests); }
@@ -508,7 +548,6 @@ extern "C" uint32_t aluminos_browser_entry_v1_pump(u32 count)
                 if (!root->shared->fullscreen_requests.contains(request.key)) root->shared->fullscreen_requests.set(request.key,request.value);
             }
         }
-#endif
         // Configure notifications have no rejection return. Retain one per
         // window until admitted, and capture the latest accepted OS layout.
         Vector<u64> admitted;
@@ -532,14 +571,11 @@ extern "C" u32 aluminos_shell_v1_resize(u64 id,u32 width,u32 height)
     aluminos_browser_v1_assert_owner_thread();
     if (!root || root->closed || !root->sizes.contains(id) || root->hidden_views.contains(id)) return ALUMINOS_BROWSER_ENTRY_STATE;
     if(!dimensions(width,height))return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
-#ifdef ALUMINOS_CURRENT_DESKTOP
     auto mode = aluminos_shell_fullscreen_state_v1(id) ? Web::ViewportIsFullscreen::Yes : Web::ViewportIsFullscreen::No;
     auto status = post_view(id,[capture = capture_frame(id,width,height),mode](auto& view) {
         MUST(view.configure_frame(capture,mode));
     });
-#else
-    auto status = post_view(id,[width,height](auto& view) {view.resize({width,height});});
-#endif
+
     if (!status) root->sizes.set(id,{width,height});
     return status == ALUMINOS_BROWSER_ENTRY_QUEUE_FULL ? ALUMINOS_INTERACTION_BUSY : status;
 }
@@ -568,10 +604,8 @@ extern "C" uint32_t aluminos_browser_entry_v1_close()
     if(expired)return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
     auto result=root->frontend->join(AK::Duration::from_seconds(2));
     WebView::Process::set_native_factory({});
-#ifdef ALUMINOS_CURRENT_DESKTOP
     if (result.is_error()) return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
     if (stop_desktop_services().is_error()) return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
-#endif
     if (result.is_error() || result.value()!=0) return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
     // All WebContent heaps and their producers are retired. The shared GC
     // decommit worker belongs to this browser lifetime, not to any one page.
@@ -686,9 +720,7 @@ extern "C" u32 aluminos_shell_v1_create(u64 id, u32 width, u32 height,
     auto html = String::from_utf8({reinterpret_cast<char const*>(bytes),length});
     if (html.is_error()) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
     RefPtr<NativeFrameCapture> capture;
-#ifdef ALUMINOS_CURRENT_DESKTOP
     capture = capture_frame(id,width,height);
-#endif
     auto bindings = NativeDocumentBindings::create(id,install_shell_document);
     auto status = post_views([shared = root->shared, id, width, height, html = html.release_value(), bindings = move(bindings), capture = move(capture)](auto& views) mutable {
         auto created = views.create(id,{width,height});
@@ -788,9 +820,7 @@ static AluminosShellOpenResult open_application_document(u64 id,u32 width,u32 he
     if (installer) bindings = MUST(NativeDocumentBindings::create_for_url(id,install_shell_document,url));
     auto authorized_url = url;
     RefPtr<NativeFrameCapture> capture;
-#ifdef ALUMINOS_CURRENT_DESKTOP
     if (displayed) capture = capture_frame(id,width,height);
-#endif
     auto status = post_views([shared = root->shared,id,width,height,displayed,url = move(url),html = move(html),capture = move(capture),bindings = move(bindings),descriptor](auto& views) mutable {
         RefPtr<NativeStorageProfile> storage;
         if (descriptor.has_value()) {

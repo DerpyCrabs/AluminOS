@@ -37,69 +37,89 @@ pub fn exit(_passed: bool, psci: Psci) -> ! {
 #[cfg(not(feature="test-audio"))]
 #[cfg(not(feature="test-block"))]
 #[cfg(not(feature="test-browser-gpu"))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("launch-contract.txt");
 #[cfg(all(feature="test-network", not(feature="test-browser-google"), not(feature="test-smp")))]
 #[cfg(not(feature="test-browser-gpu"))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("network-launch-contract.txt");
 #[cfg(all(feature="test-browser-google",not(feature="test-smp")))]
 #[cfg(not(feature="test-browser-gpu"))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("google-launch-contract.txt");
 #[cfg(feature="test-network")]
 pub mod network;
 
 #[cfg(all(feature="test-smp",not(feature="test-block"),not(feature="test-network"),not(feature="test-smp-topology")))]
 #[cfg(not(feature="test-browser-gpu"))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-launch-contract.txt");
 
 #[cfg(any(feature="test-smp-foreign",feature="test-browser-smp"))]
 #[cfg(not(feature="test-browser-gpu"))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-network-launch-contract.txt");
 
 #[cfg(feature="test-smp-topology")]
 #[cfg(not(feature="test-browser-gpu"))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("smp-topology-launch-contract.txt");
 
 
 #[cfg(all(feature="test-gpu",not(feature="test-browser-gpu")))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("gpu-launch-contract.txt");
 
 #[cfg(all(feature="test-browser-gpu",not(feature="test-browser-gpu-smp"),not(feature="test-browser-audio")))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-launch-contract.txt");
 
 #[cfg(all(feature="test-browser-gpu-smp",not(feature="test-browser-desktop-media")))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("browser-gpu-smp-launch-contract.txt");
 
 /// Finite focused native-runtime gate budget; TCG is protocol evidence only.
 pub(crate) const SMP_RUNTIME_TEST_BUDGET_NS:u64=15_000_000_000;
 
 #[cfg(all(feature="test-audio",not(feature="test-browser-audio")))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("audio-launch-contract.txt");
 
 #[cfg(all(feature="test-browser-audio",not(feature="test-browser-audio-large")))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-audio-launch-contract.txt");
 
 #[cfg(all(feature="test-browser-audio-large",not(feature="test-browser-desktop-media")))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-audio-large-launch-contract.txt");
 
 #[cfg(feature="test-browser-desktop-media")]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("browser-desktop-media-launch-contract.txt");
 
 #[cfg(all(feature="test-block",not(feature="test-block-ro"),not(feature="test-ext4-replay")))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-launch-contract.txt");
 #[cfg(all(feature="test-block-ro",not(feature="test-block-fault"),not(feature="test-ext4-read")))]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-ro-launch-contract.txt");
 
 #[cfg(feature="test-block-short-used")]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-short-used-launch-contract.txt");
 #[cfg(feature="test-block-bad-used-id")]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-bad-used-id-launch-contract.txt");
 #[cfg(feature="test-block-timeout")]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("block-timeout-launch-contract.txt");
 
 #[cfg(feature="test-ext4-read")]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("ext4-read-launch-contract.txt");
 
 #[cfg(feature="test-ext4-replay")]
+#[cfg(not(feature="system"))]
 pub const LAUNCH_CONTRACT:&[u8]=include_bytes!("ext4-replay-launch-contract.txt");
 
 // Match this board's standalone CXX RAM launch contract.
@@ -107,3 +127,6 @@ pub const CXX_LARGE_BOOT_ARENA: bool = false;
 
 #[cfg(feature="test-mesa")]
 compile_error!("Mesa compiler qualification requires the x86 CXX board");
+
+#[cfg(feature="system")]
+pub const LAUNCH_CONTRACT: &[u8] = include_bytes!("system-launch-contract.txt");

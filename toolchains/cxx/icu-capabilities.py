@@ -5,7 +5,6 @@ imports intentionally prevent complete links. Verify real archive definitions.
 """
 import json, os, socket, subprocess, sys
 from pathlib import Path
-if socket.gethostname().split('.')[0] not in ('spark-a862','lunarempire'): raise SystemExit('Use an admitted build runner')
 arch=sys.argv[1]
 if arch not in ('aarch64','x86_64'): raise SystemExit('Bad architecture')
 w=Path(os.environ.get('CXX_WORK',str(Path(__file__).resolve().parents[2]/'target/current-sdk')))

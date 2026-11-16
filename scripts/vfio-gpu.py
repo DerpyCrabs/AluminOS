@@ -459,7 +459,7 @@ class SystemVolume:
             raise RuntimeError('invalid owned browser root volume')
         return info.st_dev, info.st_ino, info.st_size, info.st_uid, info.st_gid, info.st_mode
 
-    def prepare_boot(self,esp,directory):
+    def prepare_boot(self,esp,directory,boot_arch="BOOTX64.EFI"):
         self.check_identity()
         self.verified=False
         root_input=self.path
@@ -480,7 +480,7 @@ class SystemVolume:
             install(root_input,directory,debug,run)
         path=directory/'boot-disk.raw'
         result=run('python3',str(self.root/'toolchains/boot/image.py'),
-                   '--fat',str(esp),'--root',str(root_input),'--output',str(path),capture_output=True)
+                   '--fat',str(esp),'--root',str(root_input),'--output',str(path),'--arch',boot_arch,capture_output=True)
         (directory/'boot-disk-build.log').write_bytes(result.stdout+result.stderr)
         self.manifest=directory/'boot-disk.json'
         self.manifest.write_text(json.dumps(json.loads(result.stdout.splitlines()[-1]),indent=2))
@@ -630,6 +630,24 @@ def browser_input_events():
             {'type':'key','data':{'down':False,'key':{'type':'qcode','data':'shift'}}}]
 
 
+def inject_browser_input(proc,qmp,pinning,directory,serial_offset):
+    # Boot can create helpers from a vCPU thread. Finish their placement before
+    # sending any input; never stop the VM with unacknowledged input in flight.
+    if pinning is not None:
+        qmp.call('stop')
+        pin_owned_qemu(proc,qmp,pinning,directory,'host-affinity-workload.json')
+        qmp.call('cont')
+    events=browser_input_events()
+    (directory/'input-injection.json').write_text(json.dumps({'serial_offset':serial_offset,'events':events},indent=2))
+    for packet in (events[:2],events[2:3],events[3:]):
+        qmp.call('input-send-event',{'events':packet})
+
+
+def validate_browser_drag_ready(serial,injected_at):
+    validate_browser_network(serial)
+    validate_browser_input(serial[injected_at:])
+
+
 def validate_browser_input(serial):
     lines=serial.splitlines()
     completed=[(i,line) for i,line in enumerate(lines) if line.startswith('AluminOS: browser-native input-dispatch command=')
@@ -637,7 +655,10 @@ def validate_browser_input(serial):
     pointer=any(re.search(r'command=(?:View|Surface)?Pointer \{ .*kind: 2,',line) for _,line in completed)
     pressed=next((i for i,line in completed if 'key: LeftShift, state: Pressed,' in line),None)
     released=next((i for i,line in completed if 'key: LeftShift, state: Released,' in line),None)
-    presented=any(gpu_composition_complete(line) or re.fullmatch(r'AluminOS: browser-native surface-composition damage-rectangles=[1-9][0-9]* scanout-copy-bytes=[1-9][0-9]*',line) for i,line in enumerate(lines) if released is not None and i>released)
+    presented=any(gpu_composition_complete(line)
+                  or re.fullmatch(r'AluminOS: browser-native gpu-output-composition output=[1-9][0-9]* stamp=[1-9][0-9]* upload-bytes=[0-9]+ textures=[0-9]+ draws=[1-9][0-9]* cpu-compose=0',line)
+                  or re.fullmatch(r'AluminOS: browser-native surface-composition damage-rectangles=[1-9][0-9]* scanout-copy-bytes=[1-9][0-9]*',line)
+                  for i,line in enumerate(lines) if released is not None and i>released)
     if not pointer or pressed is None or released is None or pressed>=released or not presented:
         raise RuntimeError('Missing completed tablet/key input and subsequent UI presentation')
 
@@ -1769,14 +1790,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             pass
                         else:
                             injected_at=len(serial)
-                            events=browser_input_events()
-                            (directory/'input-injection.json').write_text(json.dumps({'serial_offset':injected_at,'events':events},indent=2))
-                            qmp.call('input-send-event',{'events':events[:2]})
-                            qmp.call('input-send-event',{'events':events[2:3]})
-                            qmp.call('input-send-event',{'events':events[3:]})
+                            inject_browser_input(proc,qmp,pinning,directory,injected_at)
                     from scanout_drag import ready as drag_ready
                     if drag is None and injected_at is not None and drag_ready(trace.layouts.current):
-                        try: validate_browser_network((directory/'serial.log').read_text())
+                        try: validate_browser_drag_ready((directory/'serial.log').read_text(),injected_at)
                         except RuntimeError: pass
                         else:
                             if browser_animation:
@@ -1794,13 +1811,6 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                                     place_on_output(qmp,trace,(directory/'serial.log').read_text(),directory)
                                     animation_placed=True
                             from scanout_drag import Drag
-                            if pinning is not None:
-                                # Boot may create helpers from the vCPU thread.
-                                # Admit their placement while stopped, before
-                                # starting the measured interaction interval.
-                                qmp.call('stop')
-                                pin_owned_qemu(proc,qmp,pinning,directory,'host-affinity-workload.json')
-                                qmp.call('cont')
                             drag=Drag(trace.layouts.current,time.monotonic_ns(),
                                       duration_ns=drag_seconds*1_000_000_000,rate=120,cycle_ns=1_000_000_000)
                             qmp.call('input-send-event',{'events':drag.begin()})

@@ -82,6 +82,9 @@ pub(crate) struct WidgetEvidence {pub widget:aluminos_hda::codec::Widget,pub con
 
 pub(crate) struct Device {controller:Controller<Native>,evidence:Evidence,host:&'static crate::acpi_host::BootstrapHost,route:Option<aluminos_hda::route::Route>,playable:alloc::vec::Vec<u32>}
 
+// This constructor admits the passed-through NVIDIA audio function. The HDA
+// service ABI and stream lifecycle do not require that particular device.
+#[cfg(feature="test-nvidia")]
 pub(crate) fn start(gpu:&crate::pci_device::Device<'static>,
     inventory:&crate::pci_guest::Inventory<'static>,host:&'static crate::acpi_host::BootstrapHost,
     interpreter:&'static aluminos_acpi::pci::Interpreter<'static>,frames:&'static crate::frame_owner::Frames,

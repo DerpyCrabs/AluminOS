@@ -19,6 +19,7 @@ from mlibc_bulk_read import derive as derive_bulk_read
 from mlibc_join import prepare as prepare_join
 from native_rust_boundary import derive as derive_native_rust_boundary
 import native_allocator
+from target import architecture
 
 
 def desktop_configuration(build):
@@ -46,13 +47,13 @@ def allocator_inputs(entry, output, run):
             and all(Path(p).is_file() and sha(Path(p)) == h
                     for p, h in old.get('dependencies', {}).items())):
         run('base-bridge', [compiler, *options, '-MD', '-MF', depfile, '-c',
-            source, '-o', bridge], entry/'build/x86_64-libc')
+            source, '-o', bridge], entry/f'build/{architecture()}-libc')
         import shlex
         dependencies = shlex.split(depfile.read_text().replace('\\\n', ' ').split(':', 1)[1])
         receipt.write_text(json.dumps(dict(identity=identity, output=sha(bridge),
-            dependencies={str((entry/'build/x86_64-libc'/p).resolve()):
-                sha((entry/'build/x86_64-libc'/p).resolve()) for p in dependencies}), indent=2)+'\n')
-    base, corrected, proof = derive(entry, entry/'build/x86_64-libc/libc.a', bridge, work/'frg')
+            dependencies={str((entry/f'build/{architecture()}-libc'/p).resolve()):
+                sha((entry/f'build/{architecture()}-libc'/p).resolve()) for p in dependencies}), indent=2)+'\n')
+    base, corrected, proof = derive(entry, entry/f'build/{architecture()}-libc/libc.a', bridge, work/'frg')
     # Copies, never hardlinks: the next invalidation overwrites cache outputs.
     snapshot = output/'frg'
     snapshot.mkdir(exist_ok=True)
@@ -92,7 +93,7 @@ def main():
     options = flags(recipe(entry, 'sysdeps_aluminos_glue.cpp.o'))
     obj = output/'sysdeps_aluminos_glue.cpp.o'
     run('glue', [llvm/'clang++','-I'+str(ROOT/'personality/libc/include'),'-I'+str(frg_include),*options,
-        '-c',ROOT/'personality/libc/sysdeps/aluminos/glue.cpp','-o',obj],entry/'build/x86_64-libc')
+        '-c',ROOT/'personality/libc/sysdeps/aluminos/glue.cpp','-o',obj],entry/f'build/{architecture()}-libc')
     # Stable allocator owners survive TCB reclamation and are reused by later
     # threads. Keep the frozen SDK immutable and replace only these two members.
     allocator_source = entry/'native-source/mlibc/options/internal/generic/allocator.cpp'
@@ -119,7 +120,7 @@ def main():
         compile_options = flags(recipe(entry, name))
         compiled = output/name
         run('native-'+name, [llvm/'clang++', '-I'+str(HERE/'services'), '-I'+str(frg_include),
-            '-I'+str(ROOT/'personality/libc/include'), *compile_options, '-c', source, '-o', compiled], entry/'build/x86_64-libc')
+            '-I'+str(ROOT/'personality/libc/include'), *compile_options, '-c', source, '-o', compiled], entry/f'build/{architecture()}-libc')
         replacement_objects.append(compiled)
     run('archive', [llvm/'llvm-ar','rDs',libc,*replacement_objects])
     libc, bulk_proof = derive_bulk_read(libc, entry, output/'bulk-read', frg_include)
@@ -140,7 +141,7 @@ def main():
             archives.append(build/'libAluminOSCurrentGPU.a')
     if 'ALUMINOS_CURRENT_BROWSER:UNINITIALIZED=ON' in (build/'CMakeCache.txt').read_text() or 'ALUMINOS_CURRENT_BROWSER:BOOL=ON' in (build/'CMakeCache.txt').read_text():
         archives += [build/'libAluminOSCurrentWebContent.a',build/'libAluminOSCurrentImageDecoders.a']
-        archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in ('libavif.a','libdav1d.a','libwebp.a','libwebpdecoder.a','libwebpdemux.a','libwebpmux.a','libsharpyuv.a','libSDL3.a')]
+        archives += [sdk/f'sysroots/{architecture()}/usr/lib'/n for n in ('libavif.a','libdav1d.a','libwebp.a','libwebpdecoder.a','libwebpdemux.a','libwebpmux.a','libsharpyuv.a','libSDL3.a')]
     archives += sorted(build.glob('Libraries/*/liblagom-*.a'))
     archives += [build/'deps/simdutf/src/libsimdutf.a',build/'deps/zmij/libzmij.a']
     receipt=build/'native-runtime.json'
@@ -155,16 +156,16 @@ def main():
     shutil.copyfile(native_runtime, native_snapshot)
     shutil.copyfile(native_runtime_proof, output/native_runtime_proof.name)
     archives.append(native_snapshot)
-    archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in ('libicui18n.a','libicuuc.a','libicudata.a','libcrypto.a','libtommath.a','libc++.a','libc++abi.a')]
+    archives += [sdk/f'sysroots/{architecture()}/usr/lib'/n for n in ('libicui18n.a','libicuuc.a','libicudata.a','libcrypto.a','libtommath.a','libc++.a','libc++abi.a')]
     if (build/'Libraries/LibGfx/liblagom-gfx.a').exists():
-        archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in ('libpsl.a','libpng16.a','libjpeg.a','libz.a',
+        archives += [sdk/f'sysroots/{architecture()}/usr/lib'/n for n in ('libpsl.a','libpng16.a','libjpeg.a','libz.a',
             'libharfbuzz.a','libwoff2dec.a','libwoff2common.a','libbrotlidec.a','libbrotlicommon.a',
             'libfontconfig.a','libfreetype.a','libexpat.a')]
     if (build/'Libraries/LibWeb/liblagom-web.a').exists():
-        archives += [sdk/'sysroots/x86_64/usr/lib'/n for n in
+        archives += [sdk/f'sysroots/{architecture()}/usr/lib'/n for n in
             ('libxml2.a','libsqlite3.a','libssl.a','libavcodec.a','libavutil.a','libswresample.a')]
     archives += [libc, corrected_bridge]
-    data={'schema':1,'kind':'aluminos-current-js-x86_64','inputs':[dict(name=p.name,source=str(p),sha256=sha(p)) for p in archives], 'allocator_proof':str(proof), 'bulk_read_proof':dict(source=str(bulk_proof), sha256=sha(bulk_proof), archive_sha256=sha(libc))}
+    data={'schema':1,'kind':f'aluminos-current-js-{architecture()}','inputs':[dict(name=p.name,source=str(p),sha256=sha(p)) for p in archives], 'allocator_proof':str(proof), 'bulk_read_proof':dict(source=str(bulk_proof), sha256=sha(bulk_proof), archive_sha256=sha(libc))}
     data['native_rust_boundary_proof'] = dict(source=str(output/native_runtime_proof.name),
         sha256=sha(output/native_runtime_proof.name), archive_sha256=sha(native_snapshot))
     data['entry'] = 'ext4-profile' if a.probe == 'storage' else 'browser' if a.probe == 'browser' else 'probe'

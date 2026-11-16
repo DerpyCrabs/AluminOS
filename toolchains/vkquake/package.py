@@ -21,7 +21,7 @@ def runtime_inputs(manifest, expected):
     if not manifest.is_absolute() or sha(manifest) != expected:
         raise ValueError('current runtime manifest digest mismatch')
     donor = json.loads(manifest.read_text())
-    if donor.get('schema') != 1 or donor.get('kind') != 'aluminos-current-js-x86_64':
+    if donor.get('schema') != 1 or donor.get('kind') not in ('aluminos-current-js-x86_64', 'aluminos-current-js-aarch64'):
         raise ValueError('expected authenticated current runtime donor')
     bulk = donor.get('bulk_read_proof')
     if not isinstance(bulk, dict) or not Path(bulk.get('source', '')).is_absolute() \
@@ -49,8 +49,8 @@ def package(manifest, expected, game, sdl, output, provenance):
     manifest, game, sdl, output = map(Path, (manifest, game, sdl, output))
     runtime_inputs(manifest, expected)
     donor = freeze_module.validate(manifest, expected)
-    if donor.get('entry') != 'browser' or donor.get('presentation') != 'gpu':
-        raise ValueError('system requires the complete GPU desktop package')
+    if donor.get('entry') != 'browser' or donor.get('presentation') not in ('cpu', 'gpu'):
+        raise ValueError('system requires the complete desktop package')
     if 'libAluminOSVkQuake.a' in [r['name'] for r in donor['inputs']]:
         raise ValueError('game already belongs to this system package')
     for path in (game, sdl):

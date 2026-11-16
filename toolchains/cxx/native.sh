@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $(hostname -s) == lunarempire ]] || { echo 'Build on Mind only' >&2; exit 2; }
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 work=${CXX_WORK:-$(realpath "$here/../../target/current-sdk")}
 jobs=${CXX_JOBS:-8}

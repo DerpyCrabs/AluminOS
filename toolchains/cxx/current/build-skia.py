@@ -7,7 +7,7 @@ import json
 import os
 import platform
 from pathlib import Path
-import socket
+from target import architecture, abi_flags
 import subprocess
 import sys
 import time
@@ -24,8 +24,8 @@ write_generated = native_rust_build.write_generated
 def configuration(sdk, work):
     """Complete native Ganesh profile, independent of prior build directories."""
     llvm = sdk/'host/usr/lib/llvm-19/bin'
-    sysroot = sdk/'sysroots/x86_64'
-    values = dict(target_os='aluminos', target_cpu='x64', is_official_build=True,
+    sysroot = sdk/f'sysroots/{architecture()}'
+    values = dict(target_os='aluminos', target_cpu={'x86_64': 'x64', 'aarch64': 'arm64'}[architecture()], is_official_build=True,
                   is_component_build=False, is_trivial_abi=False, ar=str(llvm/'llvm-ar'),
                   extra_cflags=['-DSK_BUILD_FOR_UNIX','-Wno-error','-fno-pic','-fno-pie'])
     for option in ('enable_tools','enable_gpu_debug_layers','enable_graphite','enable_pdf',
@@ -40,9 +40,9 @@ def configuration(sdk, work):
     for option in ('jpeg','png','webp'):
         values['skia_use_no_'+option+'_encode'] = True
     values['skia_system_freetype2_include_path'] = str(sysroot/'usr/include/freetype2')
-    flags = ['--target=x86_64-unknown-aluminos','--sysroot='+str(sysroot),
+    flags = [f'--target={architecture()}-unknown-aluminos','--sysroot='+str(sysroot),
              '-D__aluminos__=1','-D_GNU_SOURCE=1','-ffreestanding','-fno-stack-protector',
-             '-mno-red-zone','-mcmodel=kernel','-march=x86-64','-fno-pic','-fno-pie',
+             *abi_flags(),'-fno-pic','-fno-pie',
              '-ftls-model=local-exec']
     for key, name in (('cc','clang'),('cxx','clang++')):
         compiler = [str(llvm/name), *flags]
@@ -67,8 +67,6 @@ def configuration(sdk, work):
 
 
 def main():
-    if socket.gethostname().split('.')[0] != 'lunarempire':
-        raise RuntimeError('Build on Mind only')
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('sources', 'sdk', 'work'):
         parser.add_argument('--' + name, type=Path, required=True)
@@ -98,7 +96,7 @@ def main():
         llvm = sdk/'host/usr/lib/llvm-19/bin'
         def output(*command): return subprocess.check_output(list(map(str, command)), env=env, text=True)
         members = output(llvm/'llvm-ar', 't', archive).splitlines()
-        verify_machines(output(llvm/'llvm-readelf', '-h', archive), len(members))
+        verify_machines(output(llvm/'llvm-readelf', '-h', archive), len(members), architecture())
         if 'GrDirectContexts::MakeVulkan(' not in output(llvm/'llvm-nm', '--defined-only', '--demangle', archive):
             raise ValueError('Missing actual Ganesh Vulkan implementation')
         receipt.update(archive=str(archive), archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(), members=len(members))

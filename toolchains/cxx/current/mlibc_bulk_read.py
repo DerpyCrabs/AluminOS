@@ -6,6 +6,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import platform
+from target import architecture
 
 HERE = Path(__file__).resolve().parent
 PATCH = HERE / 'mlibc-bulk-read.patch'
@@ -43,12 +45,13 @@ def ensure_sdk(entry):
     """Update the ordinary SDK dependency graph, including every vtable user."""
     entry=Path(entry).resolve(); prepare_stream(entry)
     env=dict(os.environ,PYTHONPATH=str(entry/'host/python'))
+    env['PATH']=str(entry/'host/python/bin')+os.pathsep+env.get('PATH', '')
     compiler=entry/'host/usr/lib/llvm-19/bin/clang++'
-    env['LD_LIBRARY_PATH']=str(entry/'host/usr/lib/x86_64-linux-gnu')
-    subprocess.run(['ninja','-C',str(entry/'build/x86_64-libc'),'-j','8','libc.a'],env=env,check=True)
+    env['LD_LIBRARY_PATH']=str(entry/f'host/usr/lib/{platform.machine()}-linux-gnu')
+    subprocess.run(['ninja','-C',str(entry/f'build/{architecture()}-libc'),'-j','8','libc.a'],env=env,check=True)
     files=[PATCH,entry/'native-source/mlibc/options/ansi/generic/file-io.cpp',
            entry/'native-source/mlibc/options/ansi/include/mlibc/file-io.hpp',
-           entry/'build/x86_64-libc/libc.a',HERE/'test_mlibc_bulk_read.py',HERE/'test-mlibc-bulk-read.cpp']
+           entry/f'build/{architecture()}-libc/libc.a',HERE/'test_mlibc_bulk_read.py',HERE/'test-mlibc-bulk-read.cpp']
     identity={str(p):sha(p) for p in files}
     receipt=entry/'build/mlibc-stream.json'
     old=json.loads(receipt.read_text()) if receipt.exists() else {}
@@ -57,7 +60,7 @@ def ensure_sdk(entry):
         subprocess.run([sys.executable,str(HERE/'test_mlibc_bulk_read.py'),
             '--source',str(entry/'build/mlibc-stream-control.cpp'),'--corrected',str(files[1]),
             '--output',str(entry/'build/mlibc-stream-tests'),'--compiler',str(compiler)],env=env,check=True)
-        shutil.copyfile(files[3],entry/'sysroots/x86_64/usr/lib/libc.a')
+        shutil.copyfile(files[3],entry/f'sysroots/{architecture()}/usr/lib/libc.a')
         receipt.write_text(json.dumps(identity,indent=2)+'\n')
 
 def derive(archive, entry, output, frg_include):

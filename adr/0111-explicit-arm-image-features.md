@@ -16,8 +16,9 @@ other values stop in the existing early halt loop. Before entering Rust or any
 C++ initialization, it also executes LDADDAL on its own aligned, zeroed stack
 storage under the existing stackless fatal vectors and verifies old/new values.
 No shared memory, MMIO, new SIMD state, process permission or mutable feature
-mask is introduced. The permanent sole-CPU contract remains; migration/SMP
-would require checking every admitted execution CPU.
+mask is introduced. CPU-feature admission must cover every admitted execution CPU; the system
+runtime supports SMP. This historical experiment does not restrict the runner
+or the shared system composition.
 
 The build policy bounds ALUMINOS_ARM_ISA to armv8-a or armv8-a+lse and records it.
 C/C++ compilation, direct adapter compilation and the artifact descriptor must

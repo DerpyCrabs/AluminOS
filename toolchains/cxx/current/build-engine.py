@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Configure/build the current native engine; never execute target code on Spark."""
+"""Configure/build the current native engine; target architecture is independent of the build host."""
 import argparse
 import json
 import os
 import platform
 from pathlib import Path
-import socket
+from target import architecture
 import subprocess
 import time
 
@@ -31,8 +31,9 @@ if __name__ == "__main__":
     sources, sdk, work, rust_work = (p.resolve() for p in (args.sources, args.sdk, args.work, args.rust_work))
     work.mkdir(parents=True, exist_ok=True)
     llvm = sdk / "host/usr/lib/llvm-19/bin"
-    sysroot = sdk / "sysroots/x86_64"
-    env = dict(os.environ, ALUMINOS_ARCH="x86_64", ALUMINOS_SYSROOT=str(sysroot), ALUMINOS_LLVM=str(llvm),
+    sysroot = sdk / f"sysroots/{architecture()}"
+    env = dict(os.environ, ALUMINOS_ARCH=architecture(), ALUMINOS_SYSROOT=str(sysroot), ALUMINOS_LLVM=str(llvm),
+        PATH=str(sdk / 'host/python/bin') + os.pathsep + os.environ.get('PATH', ''),
         PYTHONPATH=str(sdk / "host/python"), LD_LIBRARY_PATH=str(sdk / ('host/usr/lib/' + platform.machine() + '-linux-gnu')),
         PKG_CONFIG_SYSROOT_DIR=str(sysroot), PKG_CONFIG_LIBDIR=str(sysroot / "usr/lib/pkgconfig"), PKG_CONFIG_PATH="")
     for key in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS"):

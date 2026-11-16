@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from target import architecture
 
 
 def command(root, storage=False, cpu_browser=False, desktop=False, loop=False):
@@ -24,7 +25,7 @@ def command(root, storage=False, cpu_browser=False, desktop=False, loop=False):
             '--target', 'AluminOSCurrentLoopProbe' if loop else 'AluminOSCurrentStorageProbe' if storage else 'AluminOSCurrentBrowserEntry',
             '--jobs', '8', '--graphics', '--web', '--page', '--gpu-page', '--browser',
             '--skia-build', str(work/'build-skia')]
-    if not cpu_browser:
+    if not cpu_browser and os.environ.get('ALUMINOS_GRAPHICS', 'nvidia') == 'nvidia':
         argv.append('--desktop')
     return argv
 
@@ -81,15 +82,15 @@ def desktop_browser_package(root, produce, command_identity):
     from build_stage import outputs, stage
     sdk=root/'target/current-sdk'
     dependency=outputs([sdk/'bootstrap-runtime.complete',sdk/'sysroots',sdk/'host',
-                        sdk/'host-browser',sdk/'link-driver',sdk/'build/x86_64-libc/libc.a'])
+                        sdk/'host-browser',sdk/'link-driver',sdk/f'build/{architecture()}-libc/libc.a'])
     if dependency is None: raise RuntimeError('desktop browser SDK is incomplete')
-    return stage(root/'target/system/mind/stages/browser.json',
+    return stage(root/'target/system'/os.environ.get('ALUMINOS_MACHINE', 'mind')/'stages/browser.json',
         [root/'toolchains/cxx',root/'personality/libc/bridge',
          root/'personality/libc/runtime/bridge',root/'personality/libc/include',
          root/'personality/libc/sysdeps',root/'personality/browser-shell',
          root/'scripts/build_stage.py'], produce,
         lambda value: [Path(value.rsplit('@',1)[0]).parent],
-        dependency=dict(command=command_identity,sdk=dependency),
+        dependency=dict(command=command_identity, arch=architecture(), sdk=dependency),
         ignored_sources=[root/'toolchains/cxx/current/freeze.py',
                          root/'toolchains/cxx/current/test_freeze.py'])
 

@@ -1,6 +1,7 @@
 # A2000 on Mind: operation and verification
 
-Mind owns the physical RTX A2000. Spark 2 cross-builds native dependencies;
+Mind owns the physical RTX A2000 and runs the x86 system. The Sparks run ARM
+with a virtual GPU through the same runner.
 Git changes and commits are made on the desktop. Do not run desktop test binaries
 or VMs as part of this workflow.
 
@@ -39,16 +40,12 @@ linked report. Inspect serial/QMP logs, timeout state and retained captures befo
 repeating a diagnostic. A guest `TEST PASS` or `result.txt` is insufficient:
 `outcome.json` must cover the final host validators.
 
-The explicitly selected hardware cases are `nvidia`, `nvidia-retained`,
-`mesa-nvidia` and `browser-nvidia`. Other normal test cases use virtual devices.
-The two browser/Mesa cases require `ALUMINOS_VFIO_ESP` to name the authenticated
-cross-build FAT directory on Mind. Use the matching build recipe and archive;
-do not mix a new kernel with older native libraries or reuse an earlier report
-as evidence for a changed image.
+Build the system once, then choose the runtime application. The inventory selects
+NVIDIA passthrough for Mind; applications do not select a separate kernel or FAT.
 
 ```sh
-ALUMINOS_VFIO_ESP=/absolute/mind/path/to/fat \
-  scripts/remote.sh run --target x86_64 --case browser-nvidia --timeout "$seconds"
+scripts/remote.sh build --machine mind
+scripts/remote.sh run --machine mind --case browser --timeout 60
 ```
 
 The bounded VFIO cycle accepts 1..300 seconds. Select a duration appropriate to

@@ -625,6 +625,9 @@ impl BrowserOwner {
     fn dispatch_input(&self,command:crate::browser_input::Command)->Result<crate::browser_input::Dispatch,u32> {
         use crate::browser_input::{Command,Dispatch};
         use crate::browser_services::ChromeHandoff;
+        // Once system shutdown starts, drain physical releases without
+        // entering DOM objects whose producers are already being joined.
+        if crate::browser_guest::shutdown_requested() {return Ok(Dispatch::Rejected(2));}
         if crate::browser_input::requests_shutdown(command) {
             crate::browser_guest::request_shutdown();
             return Ok(Dispatch::Completed);
@@ -723,8 +726,10 @@ impl BrowserOwner {
         if let Err(status)=result {
             crate::browser_guest::native_failure(format_args!("input status={status}"));self.die()
         }
-        self.flush_chrome();
-        self.refresh_input_overlay();
+        if !crate::browser_guest::shutdown_requested() {
+            self.flush_chrome();
+            self.refresh_input_overlay();
+        }
     }
     #[cfg(feature="test-browser-shell")]
     pub(crate) fn active_input_view(&self)->Option<u64> {
@@ -870,7 +875,9 @@ unsafe impl NativeServices for BrowserOwner {
         #[cfg(feature="test-browser-smp")]
         self.poll_http();
         let network_done=if cfg!(feature="test-browser-google") { self.host.now_ns() } else {0};
-        #[cfg(not(feature="test-browser-shell"))]
+        // Only the device-backed compositor moves input service off this
+        // owner. A CPU-rendered shell still drains its physical input here.
+        #[cfg(not(feature="test-browser-mesa"))]
         self.poll_input();
         if cfg!(feature="test-browser-google") {
             static COUNT: AtomicU64=AtomicU64::new(0);

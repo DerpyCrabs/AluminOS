@@ -59,6 +59,14 @@ impl LocalMapping<'_> {
             unsafe { active.commit_owned_inner(owner, offset, pages) }
         })
     }
+    pub(crate) fn decommit(&mut self, owner: &mut OwnedReservation, offset: u64, bytes: u64) -> Result<RetiredReservation, &'static str> {
+        let retired = owner.prepare_decommit(offset, bytes)?;
+        self.transaction(|active| {
+            // SAFETY: authenticated table transaction; backing partitions and
+            // retirement metadata are prepared before publication locks.
+            unsafe { active.decommit_owned_inner(owner, offset, bytes, retired) }
+        })
+    }
     pub(crate) fn retire(&mut self, owner: OwnedReservation) -> Result<RetiredReservation, &'static str> {
         self.transaction(|active| {
             // SAFETY: affine owner consumed within the same local/table boundary

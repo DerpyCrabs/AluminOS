@@ -2,6 +2,7 @@ import sys
 from pathlib import Path
 import unittest
 import tempfile
+import json
 from unittest.mock import Mock,patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'xtask'))
 import browser_profile
@@ -37,6 +38,9 @@ class ProfileQualification(unittest.TestCase):
             (directory/'https').mkdir()
             (directory/'https/ext4-profile-result.json').write_text('{}')
             (directory/'serial.log').write_text('before shutdown')
+            (directory/'trace').mkdir()
+            retained=[{'sequence':1,'kind':'gpu-capture-start'},{'sequence':2,'kind':'gpu-presented'}]
+            (directory/'trace/events.jsonl').write_text('\n'.join(json.dumps(row) for row in retained))
             def stop(*args):
                 (directory/'serial.log').write_text('final shutdown snapshot')
                 return {'verified':True}
@@ -44,16 +48,19 @@ class ProfileQualification(unittest.TestCase):
                 if name=='memsave':
                     (directory/'profile-final-scanout.bin').write_bytes(b'pixels')
             qmp=Mock();qmp.call.side_effect=command
-            trace=Mock();trace.events=[]
+            trace=Mock();trace.events=retained[1:] # The ring has overwritten the frame's beginning.
             with patch.object(browser_profile,'navigate'), \
+                 patch.object(browser_profile,'wait_for_result'), \
                  patch.object(browser_profile.ext4_profile,'verify_result'), \
                  patch.object(browser_profile,'shutdown',side_effect=stop), \
                  patch.object(browser_profile,'final_snapshot_descriptor',return_value={}) as descriptor, \
                  patch.object(browser_profile,'capture_arguments',return_value={}), \
                  patch.object(browser_profile,'verify_snapshot'), \
                  patch.object(browser_profile,'verify_pixels',return_value={'verified':True}):
-                result=browser_profile.run(qmp,trace,directory,'a'*32,'write',{'bounds':(0,0,100,100)},100)
-            descriptor.assert_called_once_with('final shutdown snapshot',[])
+                result=browser_profile.run(qmp,trace,directory,'a'*32,'write',{'view':1,'bounds':(0,0,100,100)},100)
+            descriptor.assert_called_once_with('final shutdown snapshot',retained)
+            self.assertEqual(trace.collect.call_count,2)
+            self.assertTrue(all(call.kwargs=={'force':True} for call in trace.collect.call_args_list))
             self.assertTrue(result['pixels']['verified'])
             self.assertTrue((directory/'browser-profile.json').is_file())
     def test_runtime_shutdown_sends_once_and_waits_for_all_owners(self):
@@ -65,6 +72,26 @@ class ProfileQualification(unittest.TestCase):
         self.assertTrue(result['verified'])
         qmp.call.assert_called_once_with('input-send-event',{'events':shutdown_events()})
         trace.collect.assert_called_once()
+
+    def test_http_success_waits_for_page_image_in_completed_gpu_frame(self):
+        rows=[dict(sequence=11,kind='gpu-paint-image',view=7,operation=2,detail=42),
+              dict(sequence=12,kind='gpu-source-image',view=0,operation=3,detail=42),
+              dict(sequence=13,kind='gpu-presented',view=0,operation=3,detail=100)]
+        self.assertFalse(browser_profile.page_presented(rows[:2],7,10))
+        self.assertFalse(browser_profile.page_presented(rows,8,10))
+        self.assertFalse(browser_profile.page_presented(rows,7,11))
+        self.assertTrue(browser_profile.page_presented(rows,7,10))
+        with tempfile.TemporaryDirectory() as temporary:
+            directory=Path(temporary);(directory/'https').mkdir()
+            (directory/'https/ext4-profile-result.json').write_text('{}')
+            (directory/'serial.log').write_text('AluminOS: current-browser title=EXT4 profile read verified\n')
+            trace=Mock();trace.sequence=10
+            def collect():
+                trace.events=rows[:trace.collect.call_count+1]
+            trace.collect.side_effect=collect
+            with patch.object(browser_profile.ext4_profile,'verify_result'),patch.object(browser_profile.time,'monotonic',return_value=1),patch.object(browser_profile.time,'sleep'):
+                browser_profile.wait_for_result(trace,directory,'a'*32,'read',7,100,10)
+            self.assertEqual(trace.collect.call_count,2)
 
     def test_runtime_shutdown_cannot_accept_gpu_stop_or_expired_deadline(self):
         qmp=Mock();directory=Mock();log=Mock();directory.__truediv__=Mock(return_value=log)

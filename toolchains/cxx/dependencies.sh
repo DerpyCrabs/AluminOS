@@ -6,7 +6,6 @@ case "$stage" in
     libpsl|ffmpeg|image-deps|webp|sdl|gperf-host|font-deps|gn-host|skia-core|skia-fonts|web-deps|cxx-localization|simple-deps|openssl|icu|icu-host|host-deps) ;;
     *) echo "Unknown dependency stage: $stage; browser builds use toolchains/cxx/current" >&2; exit 2;;
 esac
-[[ $(hostname -s) == lunarempire ]] || { echo 'Build on Mind only' >&2; exit 2; }
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 work=${CXX_WORK:-$(realpath "$here/../../target/current-sdk")}
 jobs=${CXX_JOBS:-8}

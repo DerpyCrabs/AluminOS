@@ -86,31 +86,16 @@ fn root() -> PathBuf {
 fn runner_allowed(host: &str) -> bool {
     ["spark-13c3", "spark-a862", "spark-acb5"].contains(&host)
 }
-fn host_runner_allowed(host: &str, action: &str, target: &str) -> bool {
-    runner_allowed(host) || (host == "lunarempire" && target == "x86_64"
-        && matches!(action, "host-test" | "arch-check"))
+fn host_runner_allowed(host: &str, _action: &str, _target: &str) -> bool {
+    runner_allowed(host) || host == "lunarempire"
 }
-
-fn enforce_runner(action: &str, target: &str, case: Option<ImageCase>) -> Result<()> {
+fn enforce_runner(action: &str, target: &str, _case: Option<ImageCase>) -> Result<()> {
     let hostname = String::from_utf8(Command::new("hostname").output()?.stdout)?;
-    let host = hostname.trim();
-    if action=="run" && target=="x86_64" && case.is_some_and(|case|include_str!("../cpu-profiles.txt").lines().any(|profile|profile==case.id())) && host!="spark-a862" {
-        return Err("x86 CPU profile requires spark-2; Mind is the GPU/VFIO runner".into());
-    }
-    if !host_runner_allowed(host, action, target)
-        && !current_browser_runner_allowed(host,action,target,case,env::var_os("ALUMINOS_CURRENT_ENGINE").is_some())
-        && !(host == "lunarempire" && action == "build" && target == "x86_64" && matches!(case,Some(ImageCase::Nvidia|ImageCase::NvidiaRetained|ImageCase::MesaNvidia|ImageCase::VkQuake|ImageCase::BrowserNvidia))) {
-        return Err(
-            format!("unsupported runner {host}; build/test require an authorized Spark").into(),
-        );
+    if !host_runner_allowed(hostname.trim(), action, target) {
+        return Err(format!("run builds and tests through scripts/remote.sh on a configured runner: {}", hostname.trim()).into());
     }
     Ok(())
 }
-fn current_browser_runner_allowed(host:&str,action:&str,target:&str,case:Option<ImageCase>,current:bool)->bool {
-    current && host=="spark-a862" && action=="run" && target=="x86_64"
-        && matches!(case,Some(ImageCase::BrowserExt4|ImageCase::Browser|ImageCase::BrowserGoogle))
-}
-
 fn limine(root: &Path, arch: Arch) -> Result<PathBuf> {
     let cache = root.join("target/xtask/deps/limine-12.9.4");
     fs::create_dir_all(&cache)?;
@@ -161,8 +146,8 @@ fn reject_fixture_image(value:Option<&str>)->Result<()> {
 }
 
 fn current_engine_profile(action: &str, target: &str, case: Option<ImageCase>) -> bool {
-    target == "x86_64" && (matches!(case, Some(ImageCase::Cxx | ImageCase::ProfileExt4 | ImageCase::CxxExt4 | ImageCase::GitExt4 | ImageCase::MesaNvidia | ImageCase::VkQuake | ImageCase::BrowserExt4 | ImageCase::Browser | ImageCase::BrowserGoogle))
-        || (case == Some(ImageCase::BrowserNvidia) && action == "build"))
+    ["x86_64", "aarch64"].contains(&target) && (matches!(case, Some(ImageCase::Cxx | ImageCase::ProfileExt4 | ImageCase::CxxExt4 | ImageCase::GitExt4 | ImageCase::MesaNvidia | ImageCase::VkQuake | ImageCase::BrowserExt4 | ImageCase::Browser | ImageCase::BrowserGoogle))
+        || (matches!(case, Some(ImageCase::BrowserNvidia | ImageCase::BrowserGpuSmp)) && matches!(action, "build" | "run")))
         && matches!(action, "build" | "run" | "test")
 }
 
@@ -181,25 +166,52 @@ fn reject_shutdown_image(stop:Option<&str>,delay:Option<&str>)->Result<()> {
     Ok(())
 }
 
-fn mind_build_env(cmd: &mut Command, root: &Path, inputs: &Path) {
-    cmd.args(["--features", "machine-mind"])
+fn machine_name() -> String {
+    env::args().collect::<Vec<_>>().windows(2)
+        .find(|pair| pair[0] == "--machine").map(|pair| pair[1].clone())
+        .or_else(|| env::var("ALUMINOS_MACHINE").ok()).unwrap_or_else(|| "mind".into())
+}
+fn machine_hardware(name: &str) -> Result<(Arch, String)> {
+    let inventory: serde_json::Value = serde_json::from_str(include_str!("../../scripts/machines.json"))?;
+    let machine = inventory.get(name).ok_or("unknown machine")?;
+    let arch = match machine["arch"].as_str() {
+        Some("aarch64") => Arch::Aarch64, Some("x86_64") => Arch::X86_64,
+        _ => return Err("unsupported machine ABI".into()),
+    };
+    let graphics = machine["graphics"].as_str().ok_or("missing graphics backend")?;
+    if !["nvidia", "virtio"].contains(&graphics) { return Err("unsupported graphics backend".into()); }
+    Ok((arch, graphics.to_owned()))
+}
+fn system_contract(arch: Arch, case: ImageCase) -> &'static [u8] {
+    if case == ImageCase::BrowserGpuSmp {
+        include_bytes!("../../board/qemu-virt/system-launch-contract.txt")
+    } else { xtask::launch::network_contract_for_case(arch, case) }
+}
+fn system_features(arch: Arch, graphics: &str) -> String {
+    let mut features = format!("system,graphics-{graphics}");
+    if arch == Arch::X86_64 { features.push_str(",native-x86-kvm-wall-clock"); }
+    features
+}
+fn system_build_env(cmd: &mut Command, root: &Path, inputs: &Path, arch: Arch, graphics: &str) {
+    cmd.args(["--features", &system_features(arch, graphics)])
         .env("ALUMINOS_MESA_WORK", root.join("target/mesa"))
         .env("ALUMINOS_BROWSER_INPUTS", inputs.join("browser-inputs"));
 }
 
 fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageCase) -> Result<PathBuf> {
-    if arch != Arch::X86_64 || case != ImageCase::BrowserNvidia {
-        return Err("no migrated machine composition for this request".into());
+    let (expected_arch, graphics) = machine_hardware(&machine_name())?;
+    if arch != expected_arch || case != if graphics == "nvidia" {ImageCase::BrowserNvidia} else {ImageCase::BrowserGpuSmp} {
+        return Err("build does not match selected machine hardware".into());
     }
     reject_shutdown_image(env::var("ALUMINOS_MESA_STOP").ok().as_deref(),
         env::var("ALUMINOS_MESA_STOP_MS").ok().as_deref())?;
-    checked(Command::new("python3").args(["-B", "toolchains/mesa/build_target.py", "--work", "target/mesa"]).current_dir(root))?;
-    let output = root.join("target/system/mind/build");
+    if graphics == "nvidia" { checked(Command::new("python3").args(["-B", "toolchains/mesa/build_target.py", "--work", "target/mesa"]).current_dir(root))?; }
+    let output = root.join("target/system").join(machine_name()).join("build");
     let fat = output.join("fat");
     let efi = limine(root, arch)?;
     let mut cmd = Command::new("rustup");
-    let native_x86 = true;
-    let build_target = root.join("arch/x86_64/x86_64-unknown-none.json");
+    let native_x86 = arch == Arch::X86_64;
+    let build_target = if native_x86 { root.join("arch/x86_64/x86_64-unknown-none.json") } else { PathBuf::from(arch.triple()) };
     cmd.args(["run", TOOLCHAIN, "cargo"]);
     cmd.current_dir(root)
         .args([
@@ -223,8 +235,8 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     // Keep one target directory so every check reuses unchanged dependencies.
     let cargo_target = root.join("target");
     cmd.arg("--target-dir").arg(&cargo_target);
-    // Full Mind composition, independent of runtime workload selection.
-    mind_build_env(&mut cmd, root, inputs);
+    // Shared services plus the selected device backend; no workload feature.
+    system_build_env(&mut cmd, root, inputs, arch, &graphics);
     // kernel/build.rs owns architecture linker scripts and linker settings.
     fs::write(
         invocation.join("build-command.txt"),
@@ -246,7 +258,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
             .arg(root.join("scripts/test-kernel-layout.py"))
             .arg(&kernel),
     )?;
-    checked(Command::new("python3").arg(root.join("toolchains/mesa/check_dispatch.py")).arg(&kernel))?;
+    if graphics == "nvidia" { checked(Command::new("python3").arg(root.join("toolchains/mesa/check_dispatch.py")).arg(&kernel))?; }
     // Reuse one assembly directory. Invocation evidence retains manifests and
     // hashes; the machine publisher owns the bootable deployment generation.
     if output.exists() { fs::remove_dir_all(&output)?; }
@@ -267,7 +279,7 @@ fn build(root: &Path, invocation: &Path, inputs: &Path, arch: Arch, case: ImageC
     fs::copy(&efi, fat.join("EFI/BOOT").join(efi.file_name().unwrap()))?;
     fs::write(fat.join("limine.conf"), limine_config(arch, case))?;
     fs::write(fat.join("launch-contract"),
-        include_bytes!("../../board/qemu-q35/browser-nvidia-launch-contract.txt"))?;
+        system_contract(arch, case))?;
     if case.uses_network() {
         let fixture = output.join("https");
         xtask::network::prepare(&fixture)?;
@@ -1378,16 +1390,24 @@ fn parse_options(mut args: impl Iterator<Item = String>) -> Result<(String, Stri
 // identities only and may never enter the image composition path.
 fn machine_request(args: &[&str]) -> Result<Option<Vec<String>>> {
     let Some(action) = args.first().copied() else { return Ok(None) };
-    if !matches!(action,"build"|"run"|"test"|"demo") { return Ok(None); }
-    if action != "build" {
-        return Err("case-built guest runs are removed; use the authenticated machine ESP and runtime commands; diagnostic migration is incomplete".into());
+    if !matches!(action, "build" | "run" | "test" | "demo") { return Ok(None); }
+    if !matches!(action, "build" | "run") || args.get(1) != Some(&"--machine") {
+        return Err("use build/run --machine NAME; select applications at runtime".into());
     }
-    if args != ["build", "--machine", "mind"] {
-        return Err("build requires exactly --machine mind; other machine compositions are not yet migrated; application/test selectors are forbidden".into());
+    let name = args.get(2).ok_or("missing machine name")?;
+    let (arch, graphics) = machine_hardware(name)?;
+    let case = if graphics == "nvidia" {"browser-nvidia"} else {"browser-gpu-smp"};
+    let mut admitted: Vec<String> = [action, "--target", arch.name(), "--case", case].into_iter().map(str::to_owned).collect();
+    if action == "build" && args.len() != 3 { return Err("build selects hardware only".into()); }
+    for pair in args[3..].chunks(2) {
+        if pair.len() != 2 { return Err("missing runtime option value".into()); }
+        match pair[0] {
+            "--timeout" => admitted.extend(pair.iter().map(|value| (*value).to_owned())),
+            "--application" if ["browser", "vkquake"].contains(&pair[1]) => {},
+            _ => return Err("unknown runtime option".into()),
+        }
     }
-    // The internal profile supplies existing boot/resource ABI only. It is fixed
-    // here and is never inferred from a requested application or diagnostic.
-    Ok(Some(["build","--target","x86_64","--case","browser-nvidia"].into_iter().map(str::to_owned).collect()))
+    Ok(Some(admitted))
 }
 fn run() -> Result<()> {
     let requested: Vec<String> = env::args().skip(1).collect();
@@ -1399,11 +1419,18 @@ fn run() -> Result<()> {
     }
     let admitted = machine_request(&requested.iter().map(String::as_str).collect::<Vec<_>>())?;
     let (action, target, timeout, selected_case) = parse_options(admitted.as_ref().unwrap_or(&requested).iter().cloned())?;
+    if action == "run" {
+        enforce_runner(&action, &target, selected_case)?;
+        let mut command = Command::new("python3");
+        command.arg(root().join("scripts/machine.py")).args(&requested);
+        return checked(&mut command);
+    }
+
     let _local_desktop=local_desktop_build(&action,&target,selected_case,env::var("ALUMINOS_LOCAL_DESKTOP").ok().as_deref())?;
     xtask::x86_wall_clock::select(&action,if target=="x86_64"{Arch::X86_64}else{Arch::Aarch64},selected_case,env::var("ALUMINOS_X86_WALL_CLOCK").ok().as_deref(),env::var("ALUMINOS_SHELL").as_deref()==Ok("1"),env::var("ALUMINOS_SHELL_INPUT").as_deref()==Ok("1"),env::var_os("ALUMINOS_LOCAL_DESKTOP").is_some())?;
     let current_engine = env::var("ALUMINOS_CURRENT_ENGINE").ok();
     if current_engine.is_some() && !current_engine_profile(&action, &target, selected_case) {
-        return Err("current engine requires a native x86 qualification profile or browser-nvidia build (VFIO runs use frozen ESP)".into());
+        return Err("current engine requires a supported native system or qualification profile".into());
     }
     require_browser_engine(&action,selected_case,current_engine.is_some(),
         ["ALUMINOS_X86_CXX_ENTRY_ROOT","ALUMINOS_X86_CXX_BRIDGE_OBJECT","ALUMINOS_X86_BROWSER_CANDIDATE",
@@ -1655,12 +1682,16 @@ fn run() -> Result<()> {
     fs::write(invocation.join("build-inputs.txt"), format!("{}\n", inputs.display()))?;
     record_provenance(&invocation)?;
     timings.finish("prepare-inputs")?;
-    // Admission guarantees exactly one machine image, never a suite of images.
-    if action != "build" || target != "x86_64" || selected_case != Some(ImageCase::BrowserNvidia) {
-        return Err("unmigrated guest execution route".into());
-    }
-    let _fat=build(&source,&invocation,&inputs,Arch::X86_64,ImageCase::BrowserNvidia)?;
-    timings.finish("build-mind")?;
+    let (arch, _) = machine_hardware(&machine_name())?;
+    let case = selected_case.ok_or("missing machine launch configuration")?;
+    if action == "build" {
+        build(&source,&invocation,&inputs,arch,case)?;
+        timings.finish("build-system")?;
+    } else if action == "run" {
+        let fat = root.join("target/system").join(machine_name()).join("fat");
+        boot(&source, &invocation, &inputs, arch, &fat, case, timeout)?;
+        timings.finish("run-system")?;
+    } else { return Err("unsupported system operation".into()); }
     host_result
 }
 
@@ -1671,17 +1702,28 @@ mod evidence_tests {
         let absent=Path::new("/nonexistent/aluminos-rejected-composition");
         for (arch,case) in [(Arch::X86_64,ImageCase::VkQuake),(Arch::Aarch64,ImageCase::BrowserNvidia)] {
             let error=build(absent,absent,absent,arch,case).unwrap_err();
-            assert_eq!(error.to_string(),"no migrated machine composition for this request");
+            assert_eq!(error.to_string(),"build does not match selected machine hardware");
         }
     }
     #[test]
     fn machine_build_admission_rejects_workload_composition() {
-        assert!(machine_request(&["build", "--machine", "mind"]).is_ok());
-        for request in [vec!["build", "--case", "vkquake"], vec!["build", "--machine", "mind", "--case", "browser-nvidia"],vec!["test"],vec!["run", "--case", "pass"],vec!["build", "--machine", "spark-3"]] {
+        for name in ["mind", "spark-1", "spark-2", "spark-3"] {
+            let build = machine_request(&["build", "--machine", name]).unwrap().unwrap();
+            assert_eq!(build[2], machine_hardware(name).unwrap().0.name());
+            assert!(machine_request(&["run", "--machine", name, "--application", "browser"]).is_ok());
+        }
+        for request in [vec!["build", "--case", "vkquake"], vec!["build", "--machine", "mind", "--case", "browser-nvidia"],vec!["test"],vec!["run", "--case", "pass"],vec!["build", "--machine", "unknown"]] {
             assert!(machine_request(&request).is_err());
         }
     }
     use super::*;
+    #[test]
+    fn hardware_clock_selection_is_independent_of_graphics() {
+        for graphics in ["virtio", "nvidia"] {
+            assert!(system_features(Arch::X86_64, graphics).contains("native-x86-kvm-wall-clock"));
+            assert!(!system_features(Arch::Aarch64, graphics).contains("native-x86-kvm-wall-clock"));
+        }
+    }
     #[test]
     fn nvidia_shutdown_does_not_select_a_kernel_variant() {
         assert!(super::reject_shutdown_image(None,None).is_ok());
@@ -1722,16 +1764,12 @@ mod evidence_tests {
     }
     #[test]
     fn current_engine_is_scoped_to_native_qualification() {
-        assert!(current_browser_runner_allowed("spark-a862","run","x86_64",Some(ImageCase::Browser),true));
-        assert!(!current_browser_runner_allowed("spark-a862","run","x86_64",Some(ImageCase::Browser),false));
-        assert!(!current_browser_runner_allowed("desktop","run","x86_64",Some(ImageCase::Browser),true));
-        assert!(!current_browser_runner_allowed("spark-a862","run","x86_64",Some(ImageCase::BrowserNvidia),true));
         for action in ["build", "run", "test"] {
             for case in [ImageCase::Cxx, ImageCase::MesaNvidia, ImageCase::Browser, ImageCase::BrowserGoogle] {
                 assert!(current_engine_profile(action, "x86_64", Some(case)));
-                assert!(!current_engine_profile(action, "aarch64", Some(case)));
+                assert!(current_engine_profile(action, "aarch64", Some(case)));
             }
-            assert_eq!(current_engine_profile(action, "x86_64", Some(ImageCase::BrowserNvidia)), action == "build");
+            assert_eq!(current_engine_profile(action, "x86_64", Some(ImageCase::BrowserNvidia)), matches!(action, "build" | "run"));
             for case in [None, Some(ImageCase::Nvidia)] {
                 assert!(!current_engine_profile(action, "x86_64", case));
             }
@@ -2050,14 +2088,15 @@ mod x86_smp_config_tests {
 #[cfg(test)]
 mod runner_regression {
     #[test]
-    fn mind_host_checks_use_the_native_lane_without_admitting_spark_guest_launches() {
-        for action in ["host-test", "arch-check"] {
-            assert!(super::host_runner_allowed("lunarempire", action, "x86_64"));
-            assert!(!super::host_runner_allowed("lunarempire", action, "aarch64"));
+    fn configured_hosts_do_not_discriminate_by_target_abi() {
+        for host in ["lunarempire", "spark-13c3", "spark-a862", "spark-acb5"] {
+            for arch in ["x86_64", "aarch64"] {
+                for action in ["build", "run", "host-test", "arch-check"] {
+                    assert!(super::host_runner_allowed(host, action, arch));
+                }
+            }
         }
-        for action in ["run", "test", "build"] {
-            assert!(!super::host_runner_allowed("lunarempire", action, "x86_64"));
-        }
+        assert!(!super::host_runner_allowed("desktop", "build", "aarch64"));
     }
     #[test]
     fn authorized_sparks_only() {

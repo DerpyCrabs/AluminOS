@@ -9,19 +9,14 @@ pub const PREFERRED_ALIGNMENT_PAGES: u64 = 512;
 pub const RESERVATIONS_SUPPORTED: bool = true;
 /// Bounded owned journal including ancestors and base-page fallback.
 pub const JOURNAL_WRITES: usize = super::super::paging::OWNED_JOURNAL_WRITES;
-pub(super) const WINDOW_START: u64 = 0x0000_0400_0000_0000;
-pub(super) const WINDOW_END: u64 = 0x0000_0500_0000_0000;
+#[path = "owned_bounds.rs"]
+mod bounds;
+pub(super) use bounds::{WINDOW_START, WINDOW_END};
+pub use bounds::MAX_PAGES;
 pub(super) fn overlaps_window(range: VirtRange) -> bool {
     range.start().get() < WINDOW_END && WINDOW_START < range.end().get()
 }
-// Leave eight entries for ancestors across page-table boundaries. Larger
-// bounded chunks avoid exhausting intentions merely by splitting one owner.
 const CHUNK_PAGES: u64 = 512;
-// A whole owner is not limited by one publication journal. Each operation
-// uses CHUNK_PAGES; the retained table store supplies the resource upper bound.
-// Ancestors and other mappings consume this same store, so admission can still
-// fail below this bound. No extra tables or unbounded stack journal are created.
-pub const MAX_PAGES: u64 = boot_store::TABLE_PAGES as u64 * 512;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     ReadOnly,
@@ -250,6 +245,7 @@ impl Active {
         }
         format_display(before, self.display.is_some())?;
         let tables = self._final_tables.as_mut().ok_or("ARM mapping owner poisoned")?;
+        tables.isolate_owned_intention(original).map_err(|_| "owned subrange identity mismatch")?;
         let allocated = tables.report().table_pages;
         let plan = tables.prepare_change::<{ boot_store::OWNED_EXTENSION_WRITES }>(original, access)
             .map_err(|_| "ARM owned change preflight rejected")?;

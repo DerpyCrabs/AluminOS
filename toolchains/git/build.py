@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""Cross-compile upstream Git for the native x86 runtime through remote.sh.
+"""Build upstream Git for the runner's native runtime through remote.sh.
 This produces archives only; compilation is not filesystem qualification.
 """
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import shlex
 import subprocess
@@ -13,6 +14,8 @@ import time
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT/'toolchains/cxx/current'))
+from target import architecture, abi_flags
 VERSION = '2.56.0'
 SHA256 = '26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3'
 
@@ -73,16 +76,16 @@ def main():
     extract(archive, work, source.name)
     sdk = ROOT/'target/ladybird-upgrade/current-sdk'
     llvm = sdk/'host/usr/lib/llvm-19/bin'
-    sysroot = sdk/'sysroots/x86_64'
-    env = dict(os.environ, LD_LIBRARY_PATH=str(sdk/'host/usr/lib/aarch64-linux-gnu'))
+    sysroot = sdk/f'sysroots/{architecture()}'
+    env = dict(os.environ, LD_LIBRARY_PATH=str(sdk/f'host/usr/lib/{platform.machine()}-linux-gnu'))
     for name in ('CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH'):
         env.pop(name, None)
     resource = subprocess.check_output([str(llvm/'clang'), '-print-resource-dir'], env=env, text=True).strip()
-    cc = shlex.join([str(llvm/'clang'), '--target=x86_64-unknown-aluminos', '--sysroot='+str(sysroot)])
+    cc = shlex.join([str(llvm/'clang'), f'--target={architecture()}-unknown-aluminos', '--sysroot='+str(sysroot)])
     cflags = shlex.join(['-O2', '-g', '-ffreestanding', '-fno-stack-protector', '-fno-pic', '-fno-pie',
         '-funwind-tables', '-ftls-model=local-exec', '-D__aluminos__=1', '-D_GNU_SOURCE=1',
         '-nostdinc', '-isystem', str(sysroot/'usr/include'), '-isystem', resource+'/include',
-        '-mno-red-zone', '-mcmodel=kernel', '-march=x86-64'])
+        *abi_flags()])
     makefile = source/'aluminos.mk'
     recipe = ('include Makefile\n.PHONY: aluminos-native\naluminos-native: libAluminOSGit.a\n'
         'libAluminOSGit.a: $(LIB_OBJS) $(BUILTIN_OBJS) git.o common-init.o aluminos.mk\n'
@@ -90,7 +93,7 @@ def main():
     if not makefile.exists() or makefile.read_text() != recipe:
         makefile.write_text(recipe)
     command = ['make', '-f', str(makefile), '-j8', 'aluminos-native', 'CC='+cc, 'AR='+str(llvm/'llvm-ar'),
-        'CFLAGS='+cflags, 'uname_S=AluminOS', 'uname_M=x86_64', 'NO_CURL=YesPlease',
+        'CFLAGS='+cflags, 'uname_S=AluminOS', 'uname_M='+architecture(), 'NO_CURL=YesPlease',
         'NO_GETTEXT=YesPlease', 'NO_TCLTK=YesPlease', 'NO_OPENSSL=YesPlease',
         'NO_RUST=YesPlease', 'CSPRNG_METHOD=getentropy', 'NO_ICONV=YesPlease', 'NO_PTHREADS=YesPlease',
         'NO_REGEX=YesPlease', 'NO_UNIX_SOCKETS=YesPlease', 'NO_PERL=YesPlease', 'NO_PYTHON=YesPlease']

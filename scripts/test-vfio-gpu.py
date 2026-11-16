@@ -506,6 +506,10 @@ class AssignmentTests(unittest.TestCase):
         present='AluminOS: browser-native surface-composition damage-rectangles=1 scanout-copy-bytes=9830400'
         good='\n'.join([pointer,pressed,released,present])
         v.validate_browser_input(good)
+        second_output='AluminOS: browser-native gpu-output-composition output=1 stamp=6852219648 upload-bytes=1536 textures=4 draws=4 cpu-compose=0'
+        v.validate_browser_input(good.replace(present,second_output))
+        with self.assertRaises(RuntimeError):
+            v.validate_browser_input('\n'.join([second_output,pointer,pressed,released]))
         for bad in [good.replace(pointer,''),good.replace(pressed,''),good.replace(released,''),good.replace(present,''),
                     good.replace('Ok(Completed)','Ok(Busy)'), '\n'.join([pointer,released,pressed,present]), '\n'.join([present,pointer,pressed,released])]:
             with self.assertRaises(RuntimeError): v.validate_browser_input(bad)
@@ -513,6 +517,26 @@ class AssignmentTests(unittest.TestCase):
         self.assertEqual([e['data']['axis'] for e in events[:2]],['x','y'])
         self.assertTrue(all(0<=e['data']['value']<=32767 for e in events[:2]))
         self.assertEqual([e['data']['down'] for e in events[2:]],[True,False])
+
+    def test_browser_placement_finishes_before_first_input(self):
+        for pinning in (None,'0,2,4,6:8'):
+            calls=[]
+            qmp=Mock()
+            qmp.call.side_effect=lambda command,*args:calls.append(command)
+            with tempfile.TemporaryDirectory() as temporary, patch.object(v,'pin_owned_qemu',side_effect=lambda *args:calls.append('affinity')):
+                directory=Path(temporary)
+                v.inject_browser_input(Mock(),qmp,pinning,directory,123)
+                self.assertEqual(calls,(['stop','affinity','cont'] if pinning else [])+['input-send-event']*3)
+                self.assertEqual(json.loads((directory/'input-injection.json').read_text())['serial_offset'],123)
+
+    def test_drag_waits_for_processed_input_after_injection(self):
+        with patch.object(v,'validate_browser_network') as network, patch.object(v,'validate_browser_input') as inputs:
+            v.validate_browser_drag_ready('old\nnew',4)
+            network.assert_called_once_with('old\nnew')
+            inputs.assert_called_once_with('new')
+            inputs.side_effect=RuntimeError('input pending')
+            with self.assertRaisesRegex(RuntimeError,'input pending'):
+                v.validate_browser_drag_ready('old\nnew',4)
 
     def test_browser_requires_shell_pixels_and_subsequent_presentation(self):
         proof='AluminOS: browser-native shell-overlay view=2 source=1234567890abcdef output=1234567890abcdef samples=512 nonuniform=true regions=[(0, 0, 640, 480)]'
@@ -629,7 +653,8 @@ class AssignmentTests(unittest.TestCase):
             self.assertEqual(launch.call_count,0)
             with self.assertRaises(RuntimeError):volume.arguments()
             def prepare(*args,**kwargs):
-                image=Path(args[-1]);image.write_bytes(b'GPT image')
+                image=Path(args[args.index('--output')+1]);image.write_bytes(b'GPT image')
+                self.assertEqual(args[args.index('--arch')+1],'BOOTX64.EFI')
                 return type('Result',(),dict(stdout=b'{}',stderr=b''))()
             with patch.object(v,'run',side_effect=prepare):volume.prepare_boot(esp,root)
             first=volume.arguments()

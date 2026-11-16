@@ -21,7 +21,7 @@ class Rebuild(unittest.TestCase):
     def test_game_edit_reuses_browser_but_recipe_sdk_and_output_edits_rebuild(self):
         sdk=self.root/'target/current-sdk'
         for name in ('bootstrap-runtime.complete','sysroots','host','host-browser',
-                     'link-driver','build/x86_64-libc/libc.a'):
+                     'link-driver',f'build/{module.architecture()}-libc/libc.a'):
             path=sdk/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(name)
         recipe=self.root/'toolchains/cxx/recipe.py'
         recipe.parent.mkdir(parents=True);recipe.write_text('browser recipe')

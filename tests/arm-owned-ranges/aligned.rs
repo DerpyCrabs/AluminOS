@@ -121,3 +121,22 @@ fn mixed_size_alignment_churn_never_overlaps_and_fully_coalesces() {
     }
     assert_eq!(arena.reserve(32 * PAGE).unwrap().start(), PAGE);
 }
+
+#[path = "../../arch/aarch64/owned_bounds.rs"]
+mod bounds;
+#[test]
+fn browser_gc_and_wasm_reserve_virtual_space_without_backing() {
+    let mut arena = arm::Arena::<8>::new(bounds::WINDOW_START, bounds::WINDOW_END);
+    let gc_bytes = 32u64 << 30;
+    assert!(gc_bytes / PAGE <= bounds::MAX_PAGES);
+    let gc = arena.reserve_aligned(gc_bytes, gc_bytes).unwrap();
+    let wasm_bytes = 4u64 << 40;
+    assert!(wasm_bytes / PAGE <= bounds::MAX_PAGES);
+    let wasm = arena.reserve_aligned(wasm_bytes, PAGE).unwrap();
+    assert_eq!(gc.start() % gc_bytes, 0);
+    assert_eq!(gc.end() - gc.start(), gc_bytes);
+    assert!(wasm.start() >= gc.end());
+    assert!(arena.release(gc).unwrap());
+    assert!(arena.release(wasm).unwrap());
+    assert_eq!(arena.reserve_aligned(gc_bytes, gc_bytes).unwrap().start(), bounds::WINDOW_START);
+}

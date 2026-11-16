@@ -402,7 +402,7 @@ version = 1
 # owned-view evidence); exact ceilings, no reserve and no runtime exemption.
 "arch/aarch64/cxx_image.rs" = 11
 "arch/aarch64/mapping_owner.rs" = 8
-"arch/aarch64/reserved_mapping.rs" = 4
+"arch/aarch64/reserved_mapping.rs" = 6
 "arch/aarch64/owned_ranges.rs" = 0
 "arch/aarch64/personality_tls.rs" = 7
 "kernel/src/owned_view_smoke.rs" = 5
@@ -467,7 +467,7 @@ version = 1
 "kernel/src/smp_frames.rs" = 0
 
 # ADR0116: shared table owner and authenticated CPU-local execution boundary.
-"arch/aarch64/shared_mapping.rs" = 16
+"arch/aarch64/shared_mapping.rs" = 17
 
 # ADR0116: finite architecture-owned probes and authentic shared-view workload.
 "arch/aarch64/smp_probe.rs" = 3
@@ -989,3 +989,7 @@ version = 1
 "services/ext4/src/readahead.rs" = 0
 "services/ext4/src/service_progress.rs" = 0
 "services/ext4/tests/service_progress.rs" = 0
+
+# Native window ABI forwards only immutable registered callbacks.
+"kernel/src/native_window.rs" = 32
+"arch/aarch64/owned_bounds.rs" = 0

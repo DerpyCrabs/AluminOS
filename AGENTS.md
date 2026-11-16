@@ -29,6 +29,19 @@
 - Repeat passing checks only after relevant changes or new evidence. Diagnose
   runs that substantially exceed their normal duration.
 
+## Completion requires both architectures
+
+- No goal, milestone or implementation task may be marked complete until the
+  complete affected system workflow has passed on both x86_64 and aarch64:
+  Mind with NVIDIA passthrough and a Spark with a virtual GPU.
+- Use the same changed source revision on both. Build and boot the actual system,
+  exercise the requested behavior end to end, and complete host validation and
+  normal shutdown. Compilation, component tests and historical runs alone do
+  not satisfy this requirement.
+- If either architecture fails or cannot be checked, keep the goal unfinished
+  and report the failure or missing verification explicitly. Do not redefine
+  completion as one-architecture success or disable the feature on the other.
+
 ## Build and VM diagnostics
 
 - Use the normal `scripts/remote.sh` process; it reuses runner build outputs.
@@ -47,27 +60,25 @@
   validator on saved evidence before booting again. Rebuild/retest when relevant
   inputs change; a previous successful report is not evidence for a new image.
 
-## Current Ladybird deployment
+## System builds and deployment
 
 - The current Ladybird port replaces the January port. Do not maintain a legacy
   engine variant, restore old-engine builds, or add fallback to old archives.
   Retain previous run artifacts as evidence; migrate the production entry and
   remove obsolete build paths as part of the replacement.
 
-- Desktop: edit, sync and Git only. For the current Mind/A2000 goal, run builds,
-  executable tests and VMs on Mind only; do not use Spark or local test binaries.
-- Build and publish the complete Mind system with
-  `scripts/remote.sh build --machine mind`. The runner builds shell assets,
-  current engine, Mesa/Skia, applications and kernel incrementally and publishes
-  the resulting image to Mind. No component flags, manifest paths or manual FAT
-  transfers are needed. Mind is the build and execution runner; publication stays on Mind without a desktop relay.
-- Run `scripts/remote.sh run --machine mind --case browser-nvidia` or
-  `--case vkquake`. Both consume the published `target/system/mind/fat` and
-  persistent root; cases select runtime workloads from the same ELF.
-  A2000 keeps its pinned VFIO/QEMU/ROM contract; do not bypass those pins.
-- Case-specific image builds and the suite of guest images are removed from
-  the runner. Other guest-machine compositions and remaining diagnostic
-  commands still require migration; do not restore old routes to run a check.
+- Desktop: edit, sync and Git only. Use the shared `scripts/remote.sh` runner
+  for builds, executable tests and VMs on Mind and the Sparks.
+- Mind tests x86_64 with the passed-through NVIDIA GPU; the Sparks test aarch64
+  with a virtual GPU. These are hardware configurations of the same system,
+  not separate products or application-specific build pipelines.
+- Keep architecture, host selection and device configuration separate. Shared
+  application/runtime capabilities must not be gated by a machine name or an
+  unrelated CPU architecture. Hardware-specific drivers may require the actual
+  device and its documented firmware/DMA/interrupt contract.
+- Preserve incremental build caches and publish images on their execution runner.
+  Application and diagnostic selection is a runtime operation.
+- Preserve the A2000 VFIO/QEMU/ROM pins when exercising that physical device.
 - The deployment owns one persistent root selected by `system-root.json`.
   Runs operate on transaction copies; only successful host validation publishes
   new state. Keep profiles, saves and installed assets across applications.

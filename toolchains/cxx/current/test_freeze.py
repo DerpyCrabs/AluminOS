@@ -59,6 +59,27 @@ class ClosureTests(unittest.TestCase):
     def test_authenticated_inputs(self):
         self.assertEqual(m.validate(self.manifest, self.write())['inputs'], self.records)
 
+    def test_complete_applications_freeze_for_both_architectures_and_presentations(self):
+        resource = self.root/'resources.tar'; resource.write_bytes(b'resources')
+        for arch in ('x86_64', 'aarch64'):
+            for presentation in ('cpu', 'gpu'):
+                names = ['libAluminOSCurrentBrowserEntry.a', 'libAluminOSVkQuake.a', 'libSDL3.a']
+                if presentation == 'gpu': names.append('libAluminOSCurrentGPU.a')
+                names.append('allocator-bridge.o')
+                records = []
+                for name in names:
+                    path = self.root/name; path.write_bytes(name.encode())
+                    records.append(dict(name=name, source=str(path), sha256=m.sha(path)))
+                data = dict(schema=1, kind=f'aluminos-current-js-{arch}', entry='browser',
+                            presentation=presentation, applications=['ladybird', 'vkquake'],
+                            inputs=records, resources=dict(source=str(resource), sha256=m.sha(resource)))
+                self.manifest.write_text(json.dumps(data))
+                output = self.root/f'frozen-{arch}-{presentation}'
+                m.freeze(self.manifest, m.sha(self.manifest), output)
+                self.assertEqual((output/'current-engine-arch.txt').read_text(), arch+'\n')
+                self.assertTrue((output/'libAluminOSVkQuake.a').is_file())
+                output.chmod(0o755)
+
     def test_freeze_reuses_hashes_and_rejects_restored_mtime_source_edits(self):
         output=self.root/'frozen';digest=self.write()
         m.freeze(self.manifest,digest,output)

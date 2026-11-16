@@ -21,20 +21,21 @@ while (($#)); do
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
-# Refuse image variants before SSH/source sync. Only Mind has a migrated
-# machine closure. VFIO workloads continue to consume an authenticated ESP.
-if [[ "$action" == build ]]; then
-    [[ "$machine" == mind && -z "$image_case" && "$target" == all ]] || { echo 'build requires --machine mind without --case/--target' >&2; exit 2; }
-    target=x86_64
-    image_case=browser-nvidia # fixed resource/launch ABI, not workload selection
+# Machine inventory supplies hardware; the same dispatcher handles every runner.
+if [[ "$action" == build || "$action" == run ]]; then
+    [[ -n "$machine" && "$target" == all && -z "$runner_override" ]] || { echo 'build/run require --machine; architecture and runner come from inventory' >&2; exit 2; }
+    target=$(python3 "$root/scripts/machine_config.py" "$machine" arch)
+    runner_override=$(python3 "$root/scripts/machine_config.py" "$machine" runner)
+    graphics=$(python3 "$root/scripts/machine_config.py" "$machine" graphics)
+    if [[ "$action" == build && -n "$image_case" ]]; then echo 'select applications at runtime, not during build' >&2; exit 2; fi
+    if [[ "$action" == run ]]; then
+        case "$image_case" in ""|browser|browser-nvidia) image_case=browser ;; vkquake) ;; *) echo 'unknown runtime application' >&2; exit 2 ;; esac
+    fi
 elif [[ -n "$machine" ]]; then
-    [[ "$machine" == mind && "$target" == all && ( "$action" == run || "$action" == quake-linux || "$action" == quake-linux-build ) ]] || { echo 'unsupported machine command' >&2; exit 2; }
-    target=x86_64
+    target=$(python3 "$root/scripts/machine_config.py" "$machine" arch)
+    runner_override=$(python3 "$root/scripts/machine_config.py" "$machine" runner)
 fi
-case "$action" in quake-linux|quake-linux-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|build|run|host-test|arch-check) ;; *) echo 'Use build --machine mind, run, host-test, arch-check, git-build, ext4-check, fs-bench, quake-linux, quake-linux-build, vfio or vfio-setup' >&2; exit 2 ;; esac
-if [[ "$action" == run && ( "$target" != x86_64 || ( "$image_case" != browser-nvidia && "$image_case" != vkquake ) ) ]]; then
-    echo 'run requires Mind and --case browser-nvidia or vkquake' >&2; exit 2
-fi
+case "$action" in system-check|quake-linux|quake-linux-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|build|run|host-test|arch-check) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
 if [[ ( "$action" == quake-linux-build || "$action" == quake-linux ) && ( "$target" != x86_64 || -n "$image_case" || ( -n "$runner_override" && "$runner_override" != mind ) ) ]]; then
     echo 'quake-linux-build requires --target x86_64 on mind, without --case' >&2; exit 2
 fi
@@ -47,19 +48,18 @@ fi
 if [[ ( "$action" == vfio || "$action" == vfio-setup ) && ( "$target" != x86_64 || -n "$image_case" ) ]]; then
     echo 'vfio requires --target x86_64, no --case, and --timeout <= 300 (seconds per cycle)' >&2; exit 2
 fi
-if [[ "$action" == git-build && ( "$target" != x86_64 || -n "$image_case" || ( -n "$runner_override" && "$runner_override" != spark-2 ) ) ]]; then
-    echo 'git-build requires --target x86_64 without --case, using spark-2' >&2; exit 2
+if [[ "$action" == git-build && ( "$target" == all || -n "$image_case" ) ]]; then
+    echo 'git-build requires one native machine without --case' >&2; exit 2
 fi
 case "$target" in aarch64|x86_64|all) ;; *) echo 'Invalid target' >&2; exit 2 ;; esac
 if [[ -n "$runner_override" ]]; then
     if [[ "$target" == aarch64 && "$runner_override" =~ ^spark-[123]$ ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == spark-2 && "$action" == git-build ]]; then :
-    elif [[ "$target" == x86_64 && "$runner_override" == mind && "$action" != git-build ]]; then :
+    elif [[ "$target" == x86_64 && "$runner_override" == mind ]]; then :
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
 case "$image_case" in ""|vkquake|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|cxx-ext4|profile-ext4|browser-ext4|git-ext4|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp|browser-speedometer-smp|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|ext4-namespace|ext4-read|ext4-replay|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
-if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia || "$image_case" == vkquake ) && ( "$target" != x86_64 || ( "$action" != build && "$action" != run && "$action" != host-test ) ) ]]; then
+if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia || "$image_case" == vkquake ) && ( "$action" != build && "$action" != run && "$action" != host-test ) ]]; then
     echo 'nvidia requires explicit x86_64 build, run or host-test' >&2; exit 2
 fi
 case "$image_case:$target" in
@@ -68,18 +68,18 @@ case "$image_case:$target" in
     audio:all|browser-audio:all|browser-gpu:all|browser-desktop-media:all|block:all|block-ro:all|block-short-used:all|block-bad-used-id:all|block-timeout:all) echo 'Selected profile requires one explicit architecture' >&2; exit 2 ;;
 esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid timeout' >&2; exit 2; }
-if [[ ( "$action" == vfio || "$action" == vfio-setup || ( "$action" == run && ( "$image_case" == browser-nvidia || "$image_case" == vkquake ) ) ) && ( ${#timeout} -gt 3 || "$timeout" -gt 300 ) ]]; then
+if [[ ( "$action" == vfio || "$action" == vfio-setup || ( "$action" == run && ( "$image_case" == browser || "$image_case" == vkquake ) ) ) && ( ${#timeout} -gt 3 || "$timeout" -gt 300 ) ]]; then
     echo 'VFIO timeout must be 1..300 seconds per cycle' >&2; exit 2
 fi
 if [[ -n ${ALUMINOS_VFIO_CYCLES:-} ]]; then
-    if [[ "$action" != run || "$image_case" != browser-nvidia || ! "$ALUMINOS_VFIO_CYCLES" =~ ^[12]$ ]]; then
+    if [[ "$action" != run || "$image_case" != browser || ! "$ALUMINOS_VFIO_CYCLES" =~ ^[12]$ ]]; then
         echo 'ALUMINOS_VFIO_CYCLES requires browser-nvidia run and 1 or 2' >&2; exit 2
     fi
     if [[ ${ALUMINOS_VFIO_BROWSER_OBSERVE:-0} == 1 && "$ALUMINOS_VFIO_CYCLES" != 1 ]]; then
         echo 'Browser observation requires one cycle' >&2; exit 2
     fi
 fi
-if [[ "$action" == run && "$image_case" == browser-nvidia && -n ${ALUMINOS_VFIO_DRAG_SECONDS:-} ]]; then
+if [[ "$action" == run && "$image_case" == browser && -n ${ALUMINOS_VFIO_DRAG_SECONDS:-} ]]; then
     drag_seconds=$ALUMINOS_VFIO_DRAG_SECONDS
     if [[ ! "$drag_seconds" =~ ^[1-9][0-9]*$ || ${#drag_seconds} -gt 3 ]] || (( drag_seconds >= timeout )); then
         echo 'VFIO drag-seconds must be positive and less than --timeout' >&2; exit 2
@@ -93,9 +93,7 @@ run_one() (
     export RSYNC_RSH="ssh -o BatchMode=yes -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=$HOME/.ssh/aluminos-%C"
     case "$arch" in
         aarch64) runner=spark-3 ;;
-        x86_64)
-            # Mind owns its build tree, publication and device execution.
-            if [[ "$action" == git-build ]]; then runner=spark-2; else runner=mind; fi ;;
+        x86_64) runner=mind ;;
     esac
     if [[ -n "$runner_override" ]]; then runner=$runner_override; fi
     if [[ "$runner" == spark-1 ]]; then jobs=2; fi
@@ -130,7 +128,7 @@ run_one() (
     # SSH joins command arguments into a remote shell string. Quote every slot,
     # including optional fields, so settings retain their positions.
     local remote_command name argument
-    printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs"
+    printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs" "$machine"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
     for name in ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
@@ -146,8 +144,14 @@ cd "$1"
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 export CARGO_BUILD_JOBS=${7:-4}
 unset ALUMINOS_X86_SMP_NEGATIVE
-for setting in "${@:8}"; do export "$setting"; done
-export ALUMINOS_VFIO_ESP="$PWD/target/system/mind/fat"
+for setting in "${@:9}"; do export "$setting"; done
+machine=${8:-}
+if [[ -n "$machine" ]]; then
+    export ALUMINOS_MACHINE="$machine"
+    export ALUMINOS_ARCH=$(python3 scripts/machine_config.py "$machine" arch)
+    export ALUMINOS_GRAPHICS=$(python3 scripts/machine_config.py "$machine" graphics)
+fi
+export ALUMINOS_VFIO_ESP="$PWD/target/system/${machine:-mind}/fat"
 export ALUMINOS_VKQUAKE_ASSETS="$PWD/target/vkquake-port/id1"
 if [[ -n "${6:-}" ]]; then export ALUMINOS_QEMU_PINNING="$6"; else unset ALUMINOS_QEMU_PINNING; fi
 if [[ -f "$PWD/network-firmware.fd" ]]; then export ALUMINOS_NETWORK_CODE="$PWD/network-firmware.fd"; fi
@@ -175,10 +179,23 @@ if [[ "$2" == vfio || "$2" == vfio-setup ]]; then
     if [[ -n ${ALUMINOS_VFIO_ESP:-} ]]; then vfio_args+=(--esp "$ALUMINOS_VFIO_ESP"); fi
     exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS VFIO diagnostic' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" "${vfio_args[@]}"
 fi
+if [[ "$2" == system-check ]]; then
+    python3 -B scripts/test-machine.py
+    python3 -B -m unittest discover -s tests/build-pipeline
+    python3 -B scripts/test-system-vm.py
+    python3 -B scripts/test-vfio-gpu.py
+    python3 -B tests/desktop-ux/test_browser_profile.py
+    python3 -B toolchains/cxx/current/test_current_runtime_recipe.py
+    python3 -B toolchains/cxx/current/test_rebuild_engine.py
+    python3 -B toolchains/cxx/current/test_freeze.py
+    python3 -B toolchains/git/test_build.py
+    cargo +nightly-2026-10-26 test -p aluminos-memory --test owned_tables partial_retirement_preserves_neighbors_and_translation_identity
+    cargo +nightly-2026-10-26 test -p xtask --bin xtask
+    exit
+fi
 cargo_command=(cargo +nightly-2026-10-26)
 export RUST_BACKTRACE=1
-if [[ "$3" == x86_64 && ( "$2" != build || "$(hostname)" == lunarempire ) ]]; then
-    [[ "$(uname -m)" == x86_64 && "$(hostname)" == lunarempire ]] || { echo 'x86 execution requires mind' >&2; exit 2; }
+if [[ "$3" == x86_64 && "$(hostname)" == lunarempire ]]; then
     export CARGO_HOME="$HOME/Projects/AluminOS-mind/target/cargo-home"
     unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH
 fi
@@ -188,42 +205,14 @@ if [[ -n "${5:-}" ]]; then case_args=(--case "$5"); fi
 read_diagnostic_args=()
 case "${ALUMINOS_EXT4_READ_DIAGNOSTIC:-0}" in
     0) ;;
-    1) [[ "$2" == run && ( "${5:-}" == vkquake || "${5:-}" == browser-nvidia ) ]] || { echo "Read diagnostic requires a system workload" >&2; exit 2; }; read_diagnostic_args=(--ext4-read-diagnostic) ;;
+    1) [[ "$2" == run && ( "${5:-}" == vkquake || "${5:-}" == browser ) ]] || { echo "Read diagnostic requires a system workload" >&2; exit 2; }; read_diagnostic_args=(--ext4-read-diagnostic) ;;
     *) echo "ALUMINOS_EXT4_READ_DIAGNOSTIC must be 0 or 1" >&2; exit 2 ;;
 esac
-if [[ "$2" == run && "${5:-}" == vkquake ]]; then
-    game_observe_args=()
-    case "${ALUMINOS_VKQUAKE_OBSERVE:-0}" in 0) ;; 1) game_observe_args=(--game-observe) ;; *) echo 'ALUMINOS_VKQUAKE_OBSERVE must be 0 or 1' >&2; exit 2 ;; esac
-    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS vkQuake' python3 scripts/vfio-gpu.py "${game_observe_args[@]}" "${read_diagnostic_args[@]}" --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --game-assets "$ALUMINOS_VKQUAKE_ASSETS" --game-vsync "${ALUMINOS_VKQUAKE_VSYNC:-1}" --game-gpu-timing "${ALUMINOS_VKQUAKE_GPU_TIMING:-0}"
-fi
-if [[ "$2" == run && "${5:-}" == browser-nvidia ]]; then
-    browser_args=("${read_diagnostic_args[@]}")
-    if [[ -n ${ALUMINOS_VFIO_OBSERVATION_VIDEO:-} ]]; then browser_args+=(--observation-video "$ALUMINOS_VFIO_OBSERVATION_VIDEO"); fi
-    if [[ -n ${ALUMINOS_VFIO_CYCLES:-} ]]; then browser_args+=(--cycles "$ALUMINOS_VFIO_CYCLES"); fi
-    if [[ -n ${ALUMINOS_VFIO_VIDEO_STABILITY:-} ]]; then browser_args+=(--video-stability "$ALUMINOS_VFIO_VIDEO_STABILITY"); fi
-    case "${ALUMINOS_VFIO_BROWSER_PROFILE:-0}" in
-        0) ;; 1) browser_args+=(--browser-profile) ;; *) echo 'Invalid VFIO browser profile selector' >&2; exit 2 ;;
-    esac
-    case "${ALUMINOS_VFIO_BROWSER_VIDEO:-0}" in
-        0) ;; 1) browser_args+=(--browser-video) ;; *) echo 'Invalid VFIO browser video selector' >&2; exit 2 ;;
-    esac
-    case "${ALUMINOS_VFIO_BROWSER_SCROLL:-0}" in
-        0) ;; 1) browser_args+=(--browser-scroll) ;; *) echo 'Invalid VFIO browser scroll selector' >&2; exit 2 ;;
-    esac
-    case "${ALUMINOS_VFIO_BROWSER_ANIMATION:-0}" in
-        0) ;; 1) browser_args+=(--browser-animation) ;; *) echo 'Invalid VFIO browser animation selector' >&2; exit 2 ;;
-    esac
-    case "${ALUMINOS_VFIO_BROWSER_WINDOWS:-0}" in
-        0) ;; 1) browser_args+=(--browser-windows);; *) echo 'Invalid browser windows selector' >&2; exit 2;;
-    esac
-    case "${ALUMINOS_VFIO_BROWSER_OBSERVE:-0}" in
-        0) ;; 1) browser_args+=(--browser-observe);; audio) browser_args+=(--browser-observe audio);; *) echo 'Invalid browser observation selector' >&2; exit 2;;
-    esac
-    if [[ -n ${ALUMINOS_VFIO_DRAG_SECONDS:-} ]]; then browser_args+=(--drag-seconds "$ALUMINOS_VFIO_DRAG_SECONDS"); fi
-    exec sudo -n systemd-inhibit --what=sleep --mode=block --why='AluminOS A2000 browser startup' python3 scripts/vfio-gpu.py --seconds "$4" "${vfio_pinning[@]}" --esp "$ALUMINOS_VFIO_ESP" --browser "${browser_args[@]}"
+if [[ "$2" == run ]]; then
+    exec python3 scripts/machine.py run --machine "$machine" --application "${5:-browser}" --timeout "$4"
 fi
 if [[ "$2" == build ]]; then
-    exec python3 scripts/machine.py build
+    exec python3 scripts/machine.py build --machine "$machine"
 fi
 "${cargo_command[@]}" xtask "$2" --target "$3" --timeout "$4" "${case_args[@]}"
 REMOTE
@@ -243,7 +232,7 @@ REMOTE
     span_record artifact_collection "$span_start" "$collection_status"
     span_run report_generation python3 "$root/xtask/report.py" "$evidence" --runner "$runner" --remote "$remote" --exit-code "$status" || status=1
     echo "Evidence: $evidence (build tree: $remote)"
-    exec {lock_fd}>&-
+    # run_one is a subshell; returning closes its lock descriptor on every path.
     return "$status"
 )
 status=0

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import json, os, re, shlex, socket, subprocess, sys
 from pathlib import Path
-if socket.gethostname().split('.')[0] not in ('spark-a862','lunarempire'): raise SystemExit('Use an admitted build runner')
 a=sys.argv[1]
 if a not in ('aarch64','x86_64'): raise SystemExit('Bad arch')
 w=Path(os.environ.get('CXX_WORK',str(Path(__file__).resolve().parents[2]/'target/current-sdk')))

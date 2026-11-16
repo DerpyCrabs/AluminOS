@@ -403,6 +403,7 @@ static INITIAL_URL:spin::Once<alloc::string::String>=spin::Once::new();
 pub(crate) fn initial_url()->&'static str {INITIAL_URL.get().expect("runtime browser URL installed").as_str()}
 static SHUTDOWN_REQUESTED:AtomicBool=AtomicBool::new(false);
 pub(crate) fn request_shutdown(){SHUTDOWN_REQUESTED.store(true,Ordering::Release);}
+pub(crate) fn shutdown_requested()->bool {SHUTDOWN_REQUESTED.load(Ordering::Acquire)}
 
 struct Boot {
     #[cfg(feature="native-browser-storage")] disk_running:crate::ext4_mount::NativeRoot,

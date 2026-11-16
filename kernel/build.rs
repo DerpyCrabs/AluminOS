@@ -1,6 +1,13 @@
 use std::{env, fs, path::PathBuf};
 mod machine_composition;
 
+pub(crate) fn optional_input_watch(path: &std::path::Path) -> &std::path::Path {
+    // Cargo treats a missing watched file as dirty on every invocation. Watch
+    // its existing parent until the optional marker appears instead.
+    if path.exists() { path } else { path.parent().expect("input parent") }
+}
+
+
 fn main() {
     machine_composition::validate(
         &env::var("TARGET").expect("Cargo target"),
@@ -78,7 +85,7 @@ fn main() {
     // The pinned ARM entry exports the legacy diagnostic observer; the
     // original x86 entry does not. Functional shell metadata is independent.
     println!("cargo:rustc-check-cfg=cfg(aluminos_entry_observer)");
-    if browser && target == "aarch64-unknown-none" {
+    if browser && target == "aarch64-unknown-none" && env::var_os("CARGO_FEATURE_SYSTEM").is_none() {
         println!("cargo:rustc-cfg=aluminos_entry_observer");
     }
     println!("cargo:rustc-check-cfg=cfg(aluminos_arm_cxx_lse)");
@@ -90,7 +97,7 @@ fn main() {
         // Emitted only by the authenticated input freezer. Historical bundles
         // predate feature requirements and retain their ARMv8-A baseline.
         let isa_file = inputs.join("arm-isa.txt");
-        println!("cargo:rerun-if-changed={}", isa_file.display());
+        println!("cargo:rerun-if-changed={}", optional_input_watch(&isa_file).display());
         match fs::read_to_string(&isa_file) {
             Ok(isa) => {
                 assert_eq!(target, "aarch64-unknown-none", "ARM ISA requirement on another target");
@@ -119,7 +126,10 @@ fn main() {
         }
         assert!(!browser || current_count.exists(), "browser requires authenticated current-engine inputs");
         let archive_count = if current_count.exists() {
-            assert_eq!(target, "x86_64-unknown-none", "current engine requires x86");
+            let architecture = inputs.join("current-engine-arch.txt");
+            println!("cargo:rerun-if-changed={}", architecture.display());
+            assert_eq!(fs::read_to_string(architecture).expect("current engine target ABI").trim(),
+                       target.strip_suffix("-unknown-none").expect("bare-metal ABI"), "engine/kernel ABI mismatch");
             let entry=inputs.join("current-engine-entry.txt");
             println!("cargo:rerun-if-changed={}",entry.display());
             let entry=fs::read_to_string(entry).expect("current entry kind");
@@ -128,7 +138,7 @@ fn main() {
                 let presentation=inputs.join("current-engine-presentation.txt");
                 println!("cargo:rerun-if-changed={}",presentation.display());
                 let presentation=fs::read_to_string(presentation).expect("current presentation kind");
-                let gpu=env::var_os("CARGO_FEATURE_TEST_BROWSER_SHELL").is_some();
+                let gpu=env::var_os("CARGO_FEATURE_TEST_BROWSER_MESA").is_some();
                 assert_eq!(presentation,if gpu {"gpu\n"} else {"cpu\n"},"current presentation/image mismatch");
             }
             let count: usize = fs::read_to_string(&current_count).expect("current engine count").trim().parse().expect("numeric archive count");

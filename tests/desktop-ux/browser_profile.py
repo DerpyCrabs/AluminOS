@@ -58,21 +58,55 @@ def verify_pixels(data,descriptor,bounds):
     return dict(verified=True,points=points,expected_bgra=[0x40,0x80,0,0xff])
 
 
+def page_presented(events,page,after):
+    images=set();frames=set()
+    for row in events:
+        if row['sequence']<=after:continue
+        kind=row['kind'];key=(row['view'],row['operation'])
+        if kind=='gpu-paint-image' and row['view']==page:
+            images.add(row['detail'])
+        elif kind=='gpu-source-image' and row['detail'] in images:
+            frames.add(key)
+        elif kind=='gpu-presented' and key in frames:
+            return True
+    return False
+
+
+def wait_for_result(trace,directory,nonce,phase,page,limit,before_success):
+    result=directory/'https/ext4-profile-result.json'
+    # Retain the last trace boundary observed before the success title. The
+    # HTTP result and requestAnimationFrame callbacks can precede GPU painting.
+    title='AluminOS: current-browser title=EXT4 profile '+phase+' verified'
+    while True:
+        trace.collect()
+        if title not in (directory/'serial.log').read_text().splitlines():
+            before_success=trace.sequence
+        elif result.exists():
+            ext4_profile.verify_result(result,nonce,phase)
+            if page_presented(trace.events,page,before_success):return
+        if time.monotonic()>=limit:
+            raise ValueError('persistent profile page did not reach completed scanout: '+phase)
+        time.sleep(.02)
+
+
 def run(qmp,trace,directory,nonce,phase,interaction,limit):
     ext4_profile.identity(nonce,phase)
-    result=directory/'https/ext4-profile-result.json'
     # The preceding scanout oracle paused QEMU for an immutable capture.
     qmp.call('cont')
+    trace.collect(force=True)
+    # Preserve the pre-navigation boundary even if navigation finishes quickly.
+    before_navigation=trace.sequence
     navigate(qmp,trace.collect,url='https://aluminos.test/ext4-profile')
     deadline=min(limit,time.monotonic()+(50 if phase=='write' else 20))
-    while not result.exists():
-        if time.monotonic()>=deadline:raise ValueError('persistent profile page did not complete: '+phase)
-        trace.collect();time.sleep(.02)
-    ext4_profile.verify_result(result,nonce,phase)
+    wait_for_result(trace,directory,nonce,phase,interaction['view'],deadline,before_navigation)
     lifecycle=shutdown(qmp,trace,directory,limit)
-    trace.collect()
+    trace.collect(force=True)
     serial=(directory/'serial.log').read_text()
-    descriptor=final_snapshot_descriptor(serial,trace.events)
+    # The last ring snapshot can start in the middle of an older frame. Use
+    # retained captures so wraparound does not masquerade as unfinished GPU work.
+    events=[json.loads(line) for line in (directory/'trace/events.jsonl').read_text().splitlines()]
+    events.sort(key=lambda row:row['sequence'])
+    descriptor=final_snapshot_descriptor(serial,events)
     snapshot=directory/'profile-final-scanout.bin'
     qmp.call('memsave',capture_arguments(descriptor,str(snapshot.resolve())))
     pixels=snapshot.read_bytes();verify_snapshot(pixels,descriptor)

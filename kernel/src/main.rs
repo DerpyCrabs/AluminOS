@@ -17,6 +17,8 @@ mod mesa_gpu;
 mod completion_event_abi;
 #[cfg(feature="test-vkquake")]
 mod native_application;
+#[cfg(feature="system")]
+mod native_window;
 #[cfg(feature="test-browser-mesa")]
 mod browser_gpu;
 #[cfg(feature="native-smp")]
@@ -151,7 +153,7 @@ mod boot_launch;
 mod boot_root;
 #[cfg(feature = "test-nvidia")]
 mod nvidia_probe;
-#[cfg(feature = "test-nvidia")]
+#[cfg(any(feature = "test-nvidia", feature = "native-hda"))]
 mod hda_device;
 #[cfg(feature="test-nvidia")]
 mod nvidia_falcon;

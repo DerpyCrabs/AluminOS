@@ -1,4 +1,4 @@
-"""Rebuild the pinned x86 libc/bridge with the existing capacity-aware frg fix.
+"""Rebuild the pinned native libc/bridge with the existing capacity-aware frg fix.
 
 Original SDK archives and headers remain immutable. Every compiler-selected
 consumer is rebuilt; an unpatched control must reproduce its original code.
@@ -14,12 +14,13 @@ import shlex
 import shutil
 import subprocess
 from current import native_allocator
+from current.target import architecture
 
 ROOT = Path(__file__).resolve().parents[2]
 PATCH = ROOT/'toolchains/cxx/libc-frg/reactivation.patch'
 TEST = ROOT/'toolchains/cxx/libc-frg/reactivation.cpp'
 def recipe(entry, member):
-    database = Path(entry)/'build/x86_64-libc/compile_commands.json'
+    database = Path(entry)/f'build/{architecture()}-libc/compile_commands.json'
     rows = [r for r in json.loads(database.read_text())
             if r.get('output') == 'libc.a.p/'+member]
     if len(rows) != 1:
@@ -43,7 +44,7 @@ def flags(argv):
 
 def derive(entry, archive, bridge, work):
     entry,archive,bridge,work=map(lambda p:Path(p).resolve(),(entry,archive,bridge,work))
-    database=entry/'build/x86_64-libc/compile_commands.json'
+    database=entry/f'build/{architecture()}-libc/compile_commands.json'
     cwd=database.parent
     frg=entry/'native-source/mlibc/subprojects/frigg/include'
     original=frg/'frg/sharded_slab.hpp'
@@ -113,7 +114,7 @@ def derive(entry, archive, bridge, work):
     (work/'consumers.json').write_text(json.dumps([p[0] for p in selected],indent=2)+'\n')
     def compile_one(plan):
         name,cc,options,source=plan
-        if '--target=x86_64-unknown-aluminos' not in options or '-mcmodel=kernel' not in options:raise RuntimeError('non-native compiler recipe')
+        if f'--target={architecture()}-unknown-aluminos' not in options:raise RuntimeError('non-native compiler recipe')
         control=work/(name+'.control'); candidate=work/name
         run('control-'+name,[cc,*options,'-c',source,'-o',control])
         base=work/(name+'.original')
