@@ -7,7 +7,7 @@ use crate::{acpi_host::{BootstrapHost,Config,Span}, acpi_resources::{fixed_resou
     arch::{memory::Active,runtime::Runtime}, boot_memory::Image,heap::BootstrapHeap};
 #[derive(Debug)]
 pub enum Error { Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error), Device(crate::device_smoke::Error), Input(aluminos_virtio::Error), Usb(aluminos_usb::Error), Nvme(aluminos_nvme::Error), #[cfg(feature="test-nvidia")] Nvidia(crate::nvidia_probe::Error, crate::pci_device::ClaimStage) }
-pub struct Evidence {pub nvme:Vec<crate::nvme_device::NativeNvme>,#[cfg(feature="native-ext4")] pub block_source:Option<crate::arch::irq_boot::ServiceSource>,#[cfg(feature="test-nvidia-retained")] pub nvidia_display:Option<crate::nvidia_probe::RetainedDisplay>,#[cfg(feature="test-nvidia")] pub nvidia:Option<crate::nvidia_probe::Evidence>,#[cfg(feature="test-block")] pub block:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-audio")] pub audio:Option<aluminos_virtio::sound::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-gpu")] pub gpu:Option<aluminos_virtio::gpu::RetainedDisplay<crate::virtio_device::Backend>>,#[cfg(feature="test-network")] pub network:Option<crate::net_device::NativeNet>,pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary,pub input_functions:usize,pub dma_nodes:u32,pub dma_definitions:u32,pub dma_coherent:usize,pub devices:usize, #[cfg(feature="test-input")] pub inputs:Option<alloc::vec::Vec<crate::input_device::NativeInput>>}
+pub struct Evidence {pub intel:Option<crate::intel_memory::Retained>,pub nvme:Vec<crate::nvme_device::NativeNvme>,#[cfg(feature="native-ext4")] pub block_source:Option<crate::arch::irq_boot::ServiceSource>,#[cfg(feature="test-nvidia-retained")] pub nvidia_display:Option<crate::nvidia_probe::RetainedDisplay>,#[cfg(feature="test-nvidia")] pub nvidia:Option<crate::nvidia_probe::Evidence>,#[cfg(feature="test-block")] pub block:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-audio")] pub audio:Option<aluminos_virtio::sound::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-gpu")] pub gpu:Option<aluminos_virtio::gpu::RetainedDisplay<crate::virtio_device::Backend>>,#[cfg(feature="test-network")] pub network:Option<crate::net_device::NativeNet>,pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary,pub input_functions:usize,pub dma_nodes:u32,pub dma_definitions:u32,pub dma_coherent:usize,pub devices:usize, #[cfg(feature="test-input")] pub inputs:Option<alloc::vec::Vec<crate::input_device::NativeInput>>}
 fn span(start:u64,bytes:u64)->Result<Span,Error> {Span::new(start,bytes).map_err(Error::Native)}
 fn stage(console:&mut crate::board::Console,host:&BootstrapHost,previous:&mut u64,name:&str) {
     let ns=host.now_ns();
@@ -95,7 +95,7 @@ pub unsafe fn start(
         let irq=host.disable_interrupts();
         let interpreter:&'static aluminos_acpi::pci::Interpreter<'static>=Box::leak(Box::new(interpreter));
         host.restore_interrupts(irq);
-        let mut evidence=Evidence {nvme:Vec::new(),#[cfg(feature="native-ext4")] block_source:None,#[cfg(feature="test-nvidia-retained")] nvidia_display:None,#[cfg(feature="test-nvidia")] nvidia:None,#[cfg(feature="test-block")] block:None,#[cfg(feature="test-audio")] audio:None,#[cfg(feature="test-gpu")] gpu:None,#[cfg(feature="test-network")] network:None,roots:0,memory_windows:0,bus_windows:0,pci_reads:0,inventory:aluminos_pci::Summary::default(),input_functions:0,dma_nodes:0,dma_definitions:0,dma_coherent:0,devices:0, #[cfg(feature="test-input")] inputs:None};
+        let mut evidence=Evidence {intel:None,nvme:Vec::new(),#[cfg(feature="native-ext4")] block_source:None,#[cfg(feature="test-nvidia-retained")] nvidia_display:None,#[cfg(feature="test-nvidia")] nvidia:None,#[cfg(feature="test-block")] block:None,#[cfg(feature="test-audio")] audio:None,#[cfg(feature="test-gpu")] gpu:None,#[cfg(feature="test-network")] network:None,roots:0,memory_windows:0,bus_windows:0,pci_reads:0,inventory:aluminos_pci::Summary::default(),input_functions:0,dma_nodes:0,dma_definitions:0,dma_coherent:0,devices:0, #[cfg(feature="test-input")] inputs:None};
         for root in roots.iter() {
             let dma=root.namespace_dma();
             evidence.dma_nodes+=dma.examined_nodes();
@@ -118,6 +118,104 @@ pub unsafe fn start(
         let inventory=crate::pci_guest::run(host,interpreter.acpi(),&roots).map_err(Error::Inventory)?;
         evidence.inventory=inventory.summary();
         stage(console,host,&mut previous,"pci-inventory-ready");
+        if let Some(proof)=launch.intel_gpu() {
+            let root=roots.iter().find(|r|r.segment()==0 && r.base_bus()==0).ok_or(Error::EmptyRoot)?;
+            let mut claim_stage=crate::pci_device::ClaimStage::Inventory;
+            let device=crate::pci_device::claim_intel_gpu(host,root,&inventory,&proof,&mut claim_stage)
+                .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage:claim_stage,source}))?;
+            let bytes=device.bar_bytes(0).map_err(Error::Native)?;
+            let command=device.config_read(4,aluminos_acpi::host::Width::U16).map_err(Error::Native)?;
+            if bytes!=16*1024*1024 || command&7!=0 {return Err(Error::Native(HostError::Denied));}
+            // The host permanently owns the function and reserved BARs. Retain
+            // this affine handle for the upcoming GT/GuC owner; DMA stays off.
+            let device=Box::leak(Box::new(device));
+            writeln!(console,"AluminOS: Intel PCI ownership=flr id=8086:7d51 bdf=00:06.0 bar0-bytes={bytes} command={}",command&7).ok();
+            match crate::intel_gt::inspect_owned(device,host) {
+                Ok(snapshot)=>{writeln!(console,"AluminOS: Intel GT forcewake=verified released=1 registers={snapshot:?}").ok();}
+                Err(error)=>{writeln!(console,"AluminOS: Intel GT failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+            }
+            match crate::intel_memory::prepare(device,host,interpreter,frames,&proof) {
+                Ok(mut memory)=>{
+                    writeln!(console,"AluminOS: Intel GGTT initialized table-bytes={} address-bytes={} readback=verified bme=admitted",
+                        memory.geometry.table_bytes(),memory.geometry.address_bytes()).ok();
+                    writeln!(console,"AluminOS: Intel GGTT pending-reads={}",memory.ggtt_pending_reads).ok();
+                    writeln!(console,"AluminOS: Intel GuC backing version=70.53.0 firmware-bytes={} signature-bytes={} ggtt=02000000,02100000 upload=not-started",
+                        memory.firmware.len(),memory.signature.len()).ok();
+                    writeln!(console,"AluminOS: Intel GuC discovery ads-bytes={} log-bytes={} params=verified engines=1 upload=not-started",
+                        memory.ads.len(),memory.log.len()).ok();
+                    match crate::intel_memory::boot(&memory,device,host){
+                        Ok(status)=>{writeln!(console,"AluminOS: Intel GuC firmware=ready version=70.53.0 status={status:#x} submissions=0").ok();}
+                        Err(error)=>{writeln!(console,"AluminOS: Intel GuC boot failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                    }
+                    match crate::intel_memory::read_hwconfig(&mut memory,device,host){
+                        Ok(summary)=>{writeln!(console,"AluminOS: Intel GuC HWCONFIG bytes={} data={summary:?} response=verified",
+                            memory.hwconfig_copy.as_ref().map_or(0,|bytes|bytes.len())).ok();
+                            if let Some(bytes)=memory.hwconfig_copy.as_ref(){
+                                write!(console,"AluminOS: Intel GuC HWCONFIG raw=").ok();
+                                for byte in bytes{write!(console,"{byte:02x}").ok();}
+                                writeln!(console).ok();
+                            }
+                        }
+                        Err(error)=>{writeln!(console,"AluminOS: Intel GuC MMIO failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                    }
+                    if let Some(topology)=memory.topology.as_ref(){writeln!(console,"AluminOS: Intel topology={topology:?}").ok();}
+                    writeln!(console,"AluminOS: Intel PPGTT root={:#x} bytes={} completion-dma={:#x} completion-gpu=0x100000 active=0",
+                        memory.ppgtt.address().get(),memory.ppgtt.len(),memory.completion.address().get()).ok();
+                    writeln!(console,"AluminOS: Intel RCS context-bytes={} ring-bytes={} lrca={:#x} registered=0",
+                        memory.context.len(),memory.ring.len(),memory.lrca).ok();
+                    match crate::intel_memory::enable_ct(&mut memory,device,host){
+                        Ok(())=>{writeln!(console,"AluminOS: Intel GuC CTB enabled bytes={} pat=3 submissions=0",memory.ct.len()).ok();}
+                        Err(error)=>{writeln!(console,"AluminOS: Intel GuC CTB failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                    }
+                    match crate::intel_memory::probe_ct(&mut memory,device,host){
+                        Ok(reply)=>{writeln!(console,"AluminOS: Intel GuC CTB response={reply:?} gpu-commands=0").ok();
+                            if reply.kind!=crate::intel_guc_transport::ReplyKind::Failure{return Err(Error::Native(HostError::Denied));}
+                        }
+                        Err(error)=>{writeln!(console,"AluminOS: Intel GuC CTB exchange failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                    }
+                    match crate::intel_memory::register_rcs(&mut memory,device,host){
+                        Ok(reply)=>{writeln!(console,"AluminOS: Intel RCS registration={reply:?} context=1 scheduled=0").ok();
+                            if reply.kind!=crate::intel_guc_transport::ReplyKind::Success || reply.data!=0{return Err(Error::Native(HostError::Denied));}
+                        }
+                        Err(error)=>{writeln!(console,"AluminOS: Intel RCS registration failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                    }
+                    match crate::intel_memory::execute_rcs(&mut memory,device,host){
+                        Ok(result)=>{writeln!(console,"AluminOS: Intel RCS scheduled={:?} context=1 completion={:#x} high={} gpu-commands=1 log-pending={}",result.scheduled,result.low,result.high,result.log_pending).ok();
+                            writeln!(console,"AluminOS: Intel RCS IRQ count={} identity={:#x} msi=disabled source=masked",result.irq_count,result.irq_identity).ok();
+                            writeln!(console,"AluminOS: Intel RCS fence-gpu=0x07400000 space=ggtt batch-space=ppgtt").ok();
+                            writeln!(console,"AluminOS: Intel RCS batch=1 value={:#x} gpu=0x101000 ppgtt=read-only",result.first_batch).ok();
+                            for (index,receipt) in result.repeated.iter().enumerate(){
+                                if let Some((sequence,reply))=receipt.tlb {
+                                    writeln!(console,"AluminOS: Intel RCS tlb-before={} sequence={} reply={reply:?} mode=heavy cache-flush=1",index+2,sequence).ok();
+                                }
+                                if let (Some(disabled),Some(resumed))=(receipt.disabled,receipt.resumed) {
+                                    writeln!(console,"AluminOS: Intel RCS remap={} old-value={:#x} disabled={disabled:?} resumed={resumed:?} ppgtt=cleaned backing=retained",index+2,receipt.old_value).ok();
+                                }
+                                writeln!(console,"AluminOS: Intel RCS repeat={} completion={:#x} high={} irq-count={} identity={:#x} tail={} context=1",index+2,receipt.value,receipt.high,receipt.irq_count,receipt.identity,receipt.tail).ok();
+                                writeln!(console,"AluminOS: Intel RCS batch={} value={:#x} gpu={:#x} ppgtt=read-only",index+2,receipt.batch_value,0x101000+(index+1)*64).ok();
+                            }
+                            writeln!(console,"AluminOS: Intel RCS stream count={} sequence={:#x} tail={} wraps={} fence-bits=64 irq=each batch-value=0xba7c0003",result.stream.count,result.stream.sequence,result.stream.tail,result.stream.wraps).ok();
+                        }
+                        Err(error)=>{writeln!(console,"AluminOS: Intel RCS execution failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                    }
+                    match crate::intel_memory::owner::qualify(&mut memory,device,host){
+                        Ok(())=>{writeln!(console,"AluminOS: Intel ANV provider allocations=3 released=3 submissions=3 zero-bytes=8589934592 zero-ends=verified fallback=verified rebind=verified fence-irq=verified c-owner=not-started").ok();}
+                        Err(error)=>{writeln!(console,"AluminOS: Intel ANV provider failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                    }
+                    if launch.application()==crate::application::Application::IntelOffscreen {
+                        evidence.intel=Some(crate::intel_memory::Retained{memory,device,host});
+                    }else{
+                    match crate::intel_memory::retire_rcs(&mut memory,device,host){
+                        Ok(replies)=>{writeln!(console,"AluminOS: Intel RCS disabled={:?} deregistered={:?} context=1 backing=retained",replies[0],replies[1]).ok();}
+                        Err(error)=>{writeln!(console,"AluminOS: Intel RCS retirement failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+                    }
+                    let _owner=Box::leak(Box::new(memory));
+                    }
+
+                }
+                Err(error)=>{writeln!(console,"AluminOS: Intel GGTT failure={error:?}").ok();return Err(Error::Native(HostError::Denied));}
+            }
+        }
         if probe_devices {
             for (index,function) in inventory.functions().iter().enumerate() {
                 if function.class!=1 || function.subclass!=8 || function.programming_interface!=2 {continue;}
@@ -138,7 +236,7 @@ pub unsafe fn start(
         }
 
         #[cfg(feature="test-nvidia")]
-        {
+        if evidence.intel.is_none() {
             let proof=launch.nvidia_handoff().ok_or(Error::Native(HostError::Denied))?;
             let root=roots.iter().find(|r|r.segment()==0 && r.base_bus()==0).ok_or(Error::MissingDevice)?;
             let mut stage=crate::pci_device::ClaimStage::Inventory;

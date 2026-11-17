@@ -63,7 +63,9 @@ class Collector:
         # descriptor; the final immediate collection revalidates serial identity.
         if not defer or self.descriptor is None:
             serial=self.session.serial()
-            matches=re.findall(r'^AluminOS: UX-TRACE v=1 physical=(0x[0-9a-f]+) bytes=(\d+)\r?$',serial,re.M)
+            # Serial is a live file: end-of-file can split the decimal size.
+            # Only a newline publishes the complete descriptor.
+            matches=re.findall(r'^AluminOS: UX-TRACE v=1 physical=(0x[0-9a-f]+) bytes=(\d+)\r?\n',serial,re.M)
             if not matches:
                 if self.descriptor is not None:raise ValueError('guest trace descriptor disappeared')
                 return

@@ -1,0 +1,198 @@
+"""Intel physical GPU selection in the ordinary AluminOS system runner."""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import re
+import struct
+import intel_gpu_probe as ownership
+
+_active = None
+REQUEST = b'AluminOS Intel GPU v1\npci=0000:00:06.0\nid=8086:7d51\nmode=offscreen\n'
+PERMISSION = 'intel-gpu=8086:7d51@0000:00:06.0-flr-headless-v1'
+QEMU = Path('/usr/bin/qemu-system-x86_64')
+
+def contract_path(root):return root/'board/qemu-q35/intel-launch-contract.txt'
+
+def preflight():
+    pins=dict(line.split('=',1) for line in contract_path(ownership.ROOT).read_text().splitlines() if '=' in line)
+    if ownership.digest(QEMU)!=pins['qemu-sha256']:raise ValueError('Intel QEMU pin mismatch')
+
+def stage_contract(esp, root):
+    if not enabled():return
+    original=(root/'board/qemu-q35/browser-nvidia-launch-contract.txt').read_bytes()
+    if (esp/'launch-contract').read_bytes()!=original:raise ValueError('unexpected source launch contract')
+    (esp/'launch-contract').write_bytes(contract_path(root).read_bytes())
+MODULE = '    module_path: boot():/intel-gpu-request\n    module_string: aluminos-intel-gpu-v1\n'
+
+def enabled():
+    value=os.environ.get('ALUMINOS_INTEL_GPU','0')
+    if value not in ('0','1'):raise ValueError('ALUMINOS_INTEL_GPU must be 0 or 1')
+    return value=='1'
+
+@contextmanager
+def assignment(out, seconds):
+    """Called inside the normal runner's exclusive VFIO lock, before any VM."""
+    global _active
+    if not enabled():
+        yield
+        return
+    if _active is not None:raise RuntimeError('nested Intel assignment')
+    preflight()
+    directory=out/'intel';directory.mkdir()
+    with ownership.assigned(directory,seconds):
+        _active=directory
+        try:yield
+        finally:_active=None
+
+def arguments():
+    if not enabled():return []
+    if _active is None:raise RuntimeError('Intel arguments require active ownership')
+    return ['-device',f'vfio-pci,host={ownership.DEVICE},bus=pcie.0,addr=0x6,x-igd-opregion=off,rombar=0,ats=off']
+
+def stage_request(esp):
+    if not enabled():return
+    if PERMISSION not in (esp/'launch-contract').read_text().splitlines():
+        raise ValueError('image lacks Intel launch permission')
+    config=esp/'limine.conf';text=config.read_text();path=esp/'intel-gpu-request'
+    if path.exists() or 'aluminos-intel-gpu-v1' in text:raise ValueError('duplicate Intel runtime request')
+    path.write_bytes(REQUEST);config.write_text(text+MODULE)
+
+def started(process):
+    if not enabled():return
+    if _active is None:raise RuntimeError('Intel QEMU requires active ownership')
+    stat=Path(f'/proc/{process.pid}/stat')
+    if not stat.exists() and process.poll() is not None:return
+    ownership.write_json(_active/'qemu-owner.json',dict(pid=process.pid,start=stat.read_text().split()[21]))
+
+def reaped(process):
+    if not enabled():return
+    if process.poll() is None:raise RuntimeError('cannot release live Intel QEMU owner')
+    if _active is None:raise RuntimeError('Intel owner disappeared before QEMU exit')
+    (_active/'qemu-owner.json').unlink(missing_ok=True)
+
+def verify(serial):
+    if not enabled():return dict(enabled=False)
+    matches=re.findall(r'^AluminOS: Intel PCI ownership=flr id=8086:7d51 bdf=00:06.0 bar0-bytes=(\d+) command=(\d+)$',serial,re.M)
+    if matches!=[('16777216','0')]:raise ValueError('missing unique Intel PCI claim with DMA/decode disabled')
+    ggtt=re.findall(r'^AluminOS: Intel GGTT initialized table-bytes=(\d+) address-bytes=(\d+) readback=verified bme=admitted$',serial,re.M)
+    if ggtt!=[('8388608','4294967296')]:raise ValueError('missing unique verified Intel GGTT initialization')
+    backing=re.findall(r'^AluminOS: Intel GuC backing version=70.53.0 firmware-bytes=(\d+) signature-bytes=(\d+) ggtt=02000000,02100000 upload=not-started$',serial,re.M)
+    if backing!=[('323584','4096')]:raise ValueError('missing unique pinned GuC backing')
+    discovery=re.findall(r'^AluminOS: Intel GuC discovery ads-bytes=(\d+) log-bytes=(\d+) params=verified engines=1 upload=not-started$',serial,re.M)
+    if discovery!=[('8417280','16384')]:raise ValueError('missing unique GuC discovery buffers')
+    ready=re.findall(r'^AluminOS: Intel GuC firmware=ready version=70.53.0 status=(0x[0-9a-f]+) submissions=0$',serial,re.M)
+    if len(ready)!=1:raise ValueError('missing unique GuC READY status')
+    status=int(ready[0],16)
+    if status>0xffffffff or status&1 or (status>>8)&255!=0xf0 or status>>30!=2:
+        raise ValueError('GuC is not running authenticated firmware')
+    config=verify_hwconfig(serial)
+    verify_topology(serial,config[3],config[4])
+    ct=re.findall(r'^AluminOS: Intel GuC CTB enabled bytes=(\d+) pat=(\d+) submissions=0$',serial,re.M)
+    if ct!=[('24576','3')]:raise ValueError('missing unique coherent CTB registration')
+    reply=re.findall(r'^AluminOS: Intel GuC CTB response=Reply \{ fence: 1, kind: Failure, data: (\d+), words: 2, next_head: 2 \} gpu-commands=0$',serial,re.M)
+    if len(reply)!=1 or not 0<int(reply[0])<=0x0fffffff:raise ValueError('missing unique fenced CTB rejection')
+    registered=re.findall(r'^AluminOS: Intel RCS registration=Reply \{ fence: 2, kind: Success, data: 0, words: 2, next_head: 4 \} context=1 scheduled=0$',serial,re.M)
+    if len(registered)!=1:raise ValueError('missing unique RCS registration acknowledgement')
+    completed=re.findall(r'^AluminOS: Intel RCS scheduled=Reply \{ fence: (\d+), kind: Event, data: 4098, words: 4, next_head: (\d+) \} context=1 completion=0x51c0ffee high=0 gpu-commands=1 log-pending=(true|false)$',serial,re.M)
+    if len(completed)!=1:raise ValueError('missing unique GPU PPGTT completion and scheduling event')
+    fence,head,pending=completed[0]
+    if int(fence)>65535 or not 0<=int(head)<4096:
+        raise ValueError('invalid scheduling event CTB position')
+    irq=re.findall(r'^AluminOS: Intel RCS IRQ count=(\d+) identity=0x80000001 msi=disabled source=masked$',serial,re.M)
+    if irq!=['1']:raise ValueError('missing unique RCS user interrupt and MSI teardown')
+    spaces=re.findall(r'^AluminOS: Intel RCS fence-gpu=0x07400000 space=ggtt batch-space=ppgtt$',serial,re.M)
+    if len(spaces)!=1:raise ValueError('missing unique kernel fence and batch address spaces')
+    repeated=re.findall(r'^AluminOS: Intel RCS repeat=(\d+) completion=(0x[0-9a-f]+) high=0 irq-count=1 identity=0x80000001 tail=(\d+) context=1$',serial,re.M)
+    expected_repeated=[(str(i),hex(0x51c0ffee+i-1),str(i*136)) for i in (2,3)]
+    if repeated!=expected_repeated:raise ValueError('missing ordered fresh repeated RCS completions')
+    tlb=re.findall(r'^AluminOS: Intel RCS tlb-before=(\d+) sequence=(\d+) reply=Reply \{ fence: (\d+), kind: Event, data: 28673, words: 3, next_head: (\d+) \} mode=heavy cache-flush=1$',serial,re.M)
+    if [(before,sequence) for before,sequence,_,_ in tlb]!=[('2','5'),('3','8')]:
+        raise ValueError('missing unique sequenced heavy TLB invalidations')
+    if any(int(fence)>65535 or int(head)>=4096 for _,_,fence,head in tlb):
+        raise ValueError('invalid TLB completion CTB position')
+    remap=re.findall(r'^AluminOS: Intel RCS remap=(\d+) old-value=(0x[0-9a-f]+) disabled=Reply \{ fence: (\d+), kind: Event, data: 4098, words: 4, next_head: (\d+) \} resumed=Reply \{ fence: (\d+), kind: Event, data: 4098, words: 4, next_head: (\d+) \} ppgtt=cleaned backing=retained$',serial,re.M)
+    if [(index,old) for index,old,*_ in remap]!=[('2','0xba7c0001'),('3','0xba7c0002')]:
+        raise ValueError('missing unique PPGTT remaps with unchanged old targets')
+    if any(max(int(df),int(rf))>65535 or max(int(dh),int(rh))>=4096 for _,_,df,dh,rf,rh in remap):
+        raise ValueError('invalid remap scheduling CTB position')
+    batches=re.findall(r'^AluminOS: Intel RCS batch=(\d+) value=(0x[0-9a-f]+) gpu=(0x[0-9a-f]+) ppgtt=read-only$',serial,re.M)
+    expected_batches=[(str(i),hex(0xba7c0000+i),hex(0x101000+(i-1)*64)) for i in (1,2,3)]
+    if batches!=expected_batches:raise ValueError('missing ordered independent PPGTT batch readbacks')
+    stream=re.findall(r'^AluminOS: Intel RCS stream count=(\d+) sequence=(0x[0-9a-f]+) tail=(\d+) wraps=(\d+) fence-bits=64 irq=each batch-value=0xba7c0003$',serial,re.M)
+    if stream!=[('40','0x100000028','1768','1')]:raise ValueError('missing bounded RCS stream, ring wrap and 64-bit completion')
+    provider=re.findall(r'^AluminOS: Intel ANV provider allocations=3 released=3 submissions=3 zero-bytes=8589934592 zero-ends=verified fallback=verified rebind=verified fence-irq=verified c-owner=not-started$',serial,re.M)
+    if len(provider)!=1:raise ValueError('missing unique native ANV provider allocation, zero fallback and execution qualification')
+    retired=re.findall(r'^AluminOS: Intel RCS disabled=Reply \{ fence: (\d+), kind: Event, data: 4098, words: 4, next_head: (\d+) \} deregistered=Reply \{ fence: (\d+), kind: Event, data: 17920, words: 3, next_head: (\d+) \} context=1 backing=retained$',serial,re.M)
+    if len(retired)!=1:raise ValueError('missing unique RCS disable and deregistration events')
+    disable_fence,disable_head,retire_fence,retire_head=map(int,retired[0])
+    if max(disable_fence,retire_fence)>65535 or max(disable_head,retire_head)>=4096:
+        raise ValueError('invalid retirement event CTB position')
+    return dict(enabled=True,pci_claim=True,ggtt_readback=True,firmware_backing=True,guc_ready=True,hwconfig_readback=True,topology_readback=True,ctb_registered=True,ctb_exchange=True,rcs_registered=True,gpu_commands=True,rcs_irq=True,rcs_retired=True,rcs_batches=3,rcs_tlb=2,rcs_remaps=2,rcs_stream=40,rcs_wraps=1,anv_provider=True)
+
+def verify_topology(serial,max_dss,max_eus):
+    rows=re.findall(r'^AluminOS: Intel topology=Topology \{ raw: Raw \{ gmd: (\d+), geometry: (\d+), compute: (\d+), eu: (\d+) \}, arch: (\d+), release: (\d+), step: (\d+), geometry_dss: (\d+), compute_dss: (\d+), eu_mask: (\d+), total_eus: (\d+) \}$',serial,re.M)
+    if len(rows)!=1:raise ValueError('missing unique Intel topology')
+    gmd,geometry,compute,eu,*observed=map(int,rows[0])
+    if any(n>=0xffffffff for n in (gmd,geometry,compute,eu)) or not geometry or not compute or not eu&255:
+        raise ValueError('invalid topology fuse read')
+    mask=sum(3<<(2*bit) for bit in range(8) if eu&(1<<bit))
+    count=(geometry|compute).bit_count()
+    expected=[gmd>>22,(gmd>>14)&255,gmd&63,geometry.bit_count(),compute.bit_count(),mask,count*mask.bit_count()]
+    if expected!=observed or expected[0]!=12 or count>max_dss or mask.bit_count()>max_eus:
+        raise ValueError('Intel topology disagrees with raw fuses or capacities')
+
+def verify_hwconfig(serial):
+    summaries=re.findall(r'^AluminOS: Intel GuC HWCONFIG bytes=(\d+) data=Summary \{ entries: (\d+), max_slices: (\d+), max_dss: (\d+), max_eus_per_dss: (\d+) \} response=verified$',serial,re.M)
+    raw=re.findall(r'^AluminOS: Intel GuC HWCONFIG raw=([0-9a-f]+)$',serial,re.M)
+    if len(summaries)!=1 or len(raw)!=1:raise ValueError('missing unique hardware configuration snapshot')
+    expected=tuple(map(int,summaries[0]))
+    if not 0<expected[0]<=65536 or len(raw[0])!=expected[0]*2 or expected[0]%4:
+        raise ValueError('hardware configuration byte count')
+    words=struct.unpack('<'+'I'*(expected[0]//4),bytes.fromhex(raw[0]))
+    at=entries=0;capacity={}
+    while at<len(words):
+        if len(words)-at<2:raise ValueError('truncated hardware configuration header')
+        key,length=words[at:at+2];at+=2
+        if not key or not length or at+length>len(words):raise ValueError('invalid hardware configuration entry')
+        if key in (1,2,3):
+            if key in capacity or length!=1 or not words[at]:raise ValueError('ambiguous hardware capacity')
+            capacity[key]=words[at]
+        entries+=1;at+=length
+    observed=(expected[0],entries,capacity.get(1),capacity.get(2),capacity.get(3))
+    if observed!=expected:raise ValueError('hardware configuration summary disagrees with raw bytes')
+    return observed
+
+
+def request_shutdown(qmp):
+    keys=('ctrl','alt','delete')
+    for down,group in ((True,keys),(False,reversed(keys))):
+        qmp.call('input-send-event',{'events':[
+            {'type':'key','data':{'down':down,'key':{'type':'qcode','data':key}}}
+            for key in group]})
+
+
+def verify_runtime(returncode,serial):
+    if returncode!=33:raise ValueError('Intel runtime did not exit through ordinary system shutdown')
+    markers=[
+        'AluminOS: Intel ANV render generation=0 extent=64x64 pixels=4096 verified=1',
+        'AluminOS: Intel ANV render generation=1 extent=96x64 pixels=6144 verified=1',
+        'AluminOS: Intel ANV instance=verified physical-devices=1 properties=verified logical-device=verified queue=verified destroyed=true',
+        'AluminOS: Intel offscreen runtime=ready c-owner=verified gpu-value=0xc0a11c01 allocations=released triangle=verified',
+        'AluminOS: Intel offscreen shutdown-command=ctrl-alt-delete',
+        'AluminOS: Intel offscreen shutdown=verified context=retired input=joined',
+        'AluminOS: EXT4 C program owner=stopped mount=clean',
+    ]
+    positions=[]
+    for marker in markers:
+        if serial.splitlines().count(marker)!=1:raise ValueError('missing unique Intel runtime stage: '+marker)
+        positions.append(serial.index(marker))
+    if positions!=sorted(positions):raise ValueError('Intel runtime shutdown order changed')
+    returned=re.findall(r'^AluminOS: CXX entry=0 constructors=\d+ tls=\d+ thread=\d+ returned=true$',serial,re.M)
+    if len(returned)!=1 or serial.index(returned[0])<positions[-1]:raise ValueError('native task did not retire after filesystem shutdown')
+    if serial.splitlines().count('AluminOS: TEST PASS')!=1 or 'AluminOS: TEST FAIL' in serial:
+        raise ValueError('Intel runtime failed final lifecycle validation')
+    if serial.index('AluminOS: TEST PASS')<serial.index(returned[0]):raise ValueError('premature Intel runtime success')
+    hardware=verify(serial)
+    if not hardware.get('enabled'):raise ValueError('Intel runtime lacks device admission')
+    return dict(anv_instance=True,anv_device=True,anv_queue=True,c_owner=True,gpu_callback=True,shutdown_command=True,context_retired=True,
+                filesystem_shutdown=True,task_retired=True,triangle=True,hardware=hardware)

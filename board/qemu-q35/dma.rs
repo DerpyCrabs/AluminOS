@@ -21,6 +21,7 @@ mod native {
     pub struct Platform<'a> {
         tables: DmaTables<'a>,
         vfio_a2000: bool,
+        vfio_intel: bool,
     }
     impl<'a> Platform<'a> {
         /// # Safety
@@ -58,7 +59,7 @@ mod native {
             }
             if cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) && !crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n')
                 .any(|line|line==b"emulated-dma=direct-coherent-root-pci-v2") {return Err(Error::Platform);}
-            Ok(Self { tables, vfio_a2000: false })
+            Ok(Self { tables, vfio_a2000: false, vfio_intel: false })
         }
         /// The sealed launch proof binds QEMU's direct guest-physical DMA path
         /// to the isolated A2000 group under the host IOMMU. No guest remapper,
@@ -71,7 +72,16 @@ mod native {
             if !super::supported_inventory(tables.iort.is_some(),tables.dmar.is_some(),tables.viot.is_some(),ivrs) {
                 return Err(Error::Platform);
             }
-            Ok(Self {tables,vfio_a2000:true})
+            Ok(Self {tables,vfio_a2000:true,vfio_intel:false})
+        }
+        pub(crate) fn from_intel_contract(interpreter: &'a Interpreter<'_>,
+            _: &crate::boot_launch::VerifiedIntelGpu) -> Result<Self,Error> {
+            let tables=interpreter.dma_tables().map_err(|_|Error::Firmware)?;
+            let ivrs=interpreter.has_table(b"IVRS").map_err(|_|Error::Firmware)?;
+            if !super::supported_inventory(tables.iort.is_some(),tables.dmar.is_some(),tables.viot.is_some(),ivrs) {
+                return Err(Error::Platform);
+            }
+            Ok(Self {tables,vfio_a2000:false,vfio_intel:true})
         }
         pub(crate) fn validate_device(
             &self,
@@ -89,7 +99,11 @@ mod native {
             {
                 return Err(Error::Platform);
             }
-            if !self.vfio_a2000 && cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) {
+            if self.vfio_intel && !super::intel_endpoint(address.bus,address.device(),address.function(),
+                device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Device)?) {
+                return Err(Error::Platform);
+            }
+            if !self.vfio_a2000 && !self.vfio_intel && cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) {
                 let id=device.config_read(0,aluminos_acpi::host::Width::U32).map_err(|_|Error::Platform)?;
                 if !super::ui_emulated_endpoint(address.bus,id) {return Err(Error::Platform);}
             }
@@ -134,4 +148,9 @@ pub(crate) fn ui_emulated_endpoint(bus:u8,id:u32)->bool {
 /// Both functions are authenticated members of the pinned VFIO group.
 pub(crate) fn vfio_endpoint(device:u8,function:u8,id:u32)->bool {
     device==0 && matches!((function,id),(0,0x253110de)|(1,0x228e10de))
+}
+
+/// Separate sealed Intel proof cannot admit the A2000 or an emulated endpoint.
+pub(crate) fn intel_endpoint(bus:u8,device:u8,function:u8,id:u32)->bool {
+    bus==0 && device==6 && function==0 && id==0x7d518086
 }

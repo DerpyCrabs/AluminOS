@@ -18,6 +18,16 @@ pub enum Direction {
     Bidirectional,
 }
 
+/// Numeric bounds for cleaning complete, exclusively owned normal-RAM pages.
+/// The range never rounds outward into an allocation owned by another client.
+pub(crate) fn clean_range(base:usize,bytes:usize,line:usize)->Result<core::ops::Range<usize>,Error>{
+    if base==0 || base%4096!=0 || bytes==0 || bytes%4096!=0
+        || !line.is_power_of_two() || !(4..=4096).contains(&line) {
+        return Err(Error::Bounds);
+    }
+    Ok(base..base.checked_add(bytes).ok_or(Error::Bounds)?)
+}
+
 /// Numeric validation only. Never constructs a device address or RAM authority.
 /// Namespace windows translate bus -> CPU; mapping applies the inverse once.
 pub(crate) fn mapped_extent(
@@ -318,6 +328,14 @@ mod native {
         pub fn as_bytes_mut(&mut self) -> &mut [u8] {
             self.pages.as_bytes_mut()
         }
+        /// Publish initial backing for an explicitly nonsnooping device mapping.
+        /// Only CPU-owned pages can be cleaned here; no device accesses or live
+        /// shared references are allowed before this ownership transition.
+        /// Completion/reuse still needs the separate device retirement contract.
+        pub fn publish_nonsnooping(mut self) -> Result<DeviceBuffer<'b,'d,'h,'p>,Error> {
+            crate::arch::dma::clean_owned_pages(self.pages.as_bytes_mut())?;
+            Ok(self.publish())
+        }
         pub fn publish(mut self) -> DeviceBuffer<'b, 'd, 'h, 'p> {
             let base = self.pages.as_bytes_mut().as_mut_ptr();
             let length = self.pages.as_bytes().len();
@@ -387,6 +405,21 @@ mod native {
             unsafe{core::ptr::copy_nonoverlapping(self.base.add(offset),output.as_mut_ptr(),output.len());}
             Ok(())
         }
+        /// Copy completed output from an explicitly nonsnooping mapping.
+        /// # Safety
+        /// The device protocol has returned the ENTIRE allocation exclusively
+        /// to this CPU. No CPU has dirtied it since publication; hardware cannot
+        /// access it until republished. Output must not alias this allocation.
+        pub unsafe fn read_owned_nonsnooping(&mut self,offset:usize,output:&mut[u8])->Result<(),Error>{
+            self.payload_bounds(offset,output.len())?;
+            // SAFETY: exclusive ownership of the retained full allocation is
+            // required above. The temporary reference cannot escape this call.
+            let pages=unsafe{core::slice::from_raw_parts_mut(self.base,self.length)};
+            crate::arch::dma::invalidate_owned_pages(pages)?;
+            // SAFETY: same exclusive completion/nonaliasing contract above;
+            // cache invalidation and completion barriers precede the copy.
+            unsafe{self.read_owned_payload(offset,output)}
+        }
         /// # Safety
         /// Exclusive protocol ownership as for read_owned_payload; input must
         /// not alias this allocation. Publish the descriptor only after return.
@@ -396,6 +429,21 @@ mod native {
             // source, both covering the checked range. Publish orders the copy.
             unsafe{core::ptr::copy_nonoverlapping(input.as_ptr(),self.base.add(offset),input.len());}
             crate::arch::dma::publish();Ok(())
+        }
+        /// Republish changed contents to an explicitly nonsnooping consumer.
+        /// # Safety
+        /// The protocol has returned the ENTIRE retained allocation exclusively
+        /// to this CPU. No hardware or other CPU may access it until this call
+        /// completes; input must not alias it. This cache operation does not
+        /// establish device quiescence or invalidate device address translations.
+        pub unsafe fn write_owned_nonsnooping(&mut self,offset:usize,input:&[u8])->Result<(),Error>{
+            // SAFETY: the caller supplies exclusive ownership and nonaliasing
+            // input; write_owned_payload checks alignment and bounds.
+            unsafe{self.write_owned_payload(offset,input)}?;
+            // SAFETY: exclusive full-allocation ownership is required above.
+            // The reference is temporary and never escapes cache maintenance.
+            let pages=unsafe{core::slice::from_raw_parts_mut(self.base,self.length)};
+            crate::arch::dma::clean_owned_pages(pages)
         }
         /// # Safety
         /// Exclusive protocol ownership as for write_owned_payload.
@@ -439,6 +487,16 @@ mod native {
             let value = unsafe { self.base.add(offset).cast::<u32>().read_volatile() };
             crate::arch::dma::acquire();
             Ok(u32::from_le(value))
+        }
+        /// # Safety
+        /// The driver owns this aligned field. Concurrent device observation
+        /// is permitted only when the protocol defines this atomic publication
+        /// field; device writes and other CPU writers must be excluded.
+        pub unsafe fn write_u32(&mut self,offset:usize,value:u32)->Result<(),Error>{
+            self.check(offset,4)?;
+            crate::arch::dma::publish();
+            unsafe{self.base.add(offset).cast::<u32>().write_volatile(value.to_le());}
+            Ok(())
         }
         /// # Safety
         /// Driver exclusively owns this queue field under the device protocol;

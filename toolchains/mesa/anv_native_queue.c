@@ -1,0 +1,136 @@
+/* SPDX-License-Identifier: MIT */
+#include "anv_private.h"
+#include "anv_native_memory.h"
+#include "anv_native_queue.h"
+#include "util/os_time.h"
+
+static VkResult lost(struct anv_device *device, const char *reason)
+{
+   aluminos_anv_owner_mark_lost(device->physical->instance->native_owner);
+   return vk_device_set_lost(&device->vk, "%s", reason);
+}
+
+static bool can_signal(const struct vk_sync_signal *signal)
+{
+   return signal->sync && (signal->sync->type->features & VK_SYNC_FEATURE_CPU_SIGNAL) &&
+          (!!(signal->sync->flags & VK_SYNC_IS_TIMELINE) == !!signal->signal_value);
+}
+
+static VkResult validate_syncs(struct anv_queue *queue, uint32_t wait_count,
+   const struct vk_sync_wait *waits, uint32_t signal_count, const struct vk_sync_signal *signals)
+{
+   if ((wait_count && !waits) || (signal_count && !signals))
+      return VK_ERROR_UNKNOWN;
+   for (uint32_t i = 0; i < wait_count; i++)
+      if (!waits[i].sync || !(waits[i].sync->type->features & VK_SYNC_FEATURE_CPU_WAIT) ||
+          (!(waits[i].sync->flags & VK_SYNC_IS_TIMELINE) && waits[i].wait_value))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+   for (uint32_t i = 0; i < signal_count; i++)
+      if (!can_signal(&signals[i]))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (queue->sync && (!(queue->sync->type->features & VK_SYNC_FEATURE_CPU_SIGNAL) ||
+                       (queue->sync->flags & VK_SYNC_IS_TIMELINE)))
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   return VK_SUCCESS;
+}
+
+static VkResult execute_and_signal(struct anv_queue *queue, struct anv_bo *root, uint64_t bytes,
+   uint32_t signal_count, const struct vk_sync_signal *signals, const struct vk_sync_signal *internal)
+{
+   struct anv_device *device = queue->device;
+   VkResult result;
+   enum anv_native_status status = aluminos_anv_execute(
+      device->physical->instance->native_owner, root->offset, bytes);
+   if (status == ANV_NATIVE_NOMEM || status == ANV_NATIVE_BUSY)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   if (status != ANV_NATIVE_OK) return lost(device, "native Intel submission failed");
+   /* execute returns only after GPU cache retirement, fence and RCS IRQ.
+    * Never publish Vulkan completion on a mere command enqueue. */
+   for (uint32_t i = 0; i < signal_count; i++) {
+      result = vk_sync_signal(&device->vk, signals[i].sync, signals[i].signal_value);
+      if (result != VK_SUCCESS) return lost(device, "native Intel completion signal failed");
+   }
+   if (internal && internal->sync) {
+      result = vk_sync_signal(&device->vk, internal->sync, internal->signal_value);
+      if (result != VK_SUCCESS) return lost(device, "native Intel internal signal failed");
+   }
+   if (queue->sync) {
+      result = vk_sync_signal(&device->vk, queue->sync, 0);
+      if (result != VK_SUCCESS) return lost(device, "native Intel queue signal failed");
+   }
+   return VK_SUCCESS;
+}
+
+
+VkResult
+aluminos_anv_queue_exec_locked(struct anv_queue *queue, uint32_t wait_count,
+   const struct vk_sync_wait *waits, uint32_t cmd_count,
+   struct anv_cmd_buffer **cmds, uint32_t signal_count,
+   const struct vk_sync_signal *signals, struct anv_query_pool *perf,
+   uint32_t perf_pass, struct anv_utrace_submit *utrace)
+{
+   struct anv_device *device = queue->device;
+   (void)perf_pass;
+   /* One native RCS queue; no companion engine, perf stream or tracing batch.
+    * Reject unsupported work before changing chains or publishing GPU work. */
+   if (!queue->family || queue->family->engine_class != INTEL_ENGINE_CLASS_RENDER ||
+       perf || utrace || device->physical->memory.need_flush)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (cmd_count && !cmds) return VK_ERROR_UNKNOWN;
+   VkResult result = validate_syncs(queue, wait_count, waits, signal_count, signals);
+   if (result != VK_SUCCESS) return result;
+   for (uint32_t i = 0; i < cmd_count; i++) {
+      if (!cmds[i] || cmds[i]->device != device || cmds[i]->companion_rcs_cmd_buffer ||
+          cmds[i]->is_companion_rcs_cmd_buffer ||
+          (cmd_count > 1 && !anv_cmd_buffer_is_chainable(cmds[i])))
+         return VK_ERROR_FEATURE_NOT_PRESENT;
+      if (list_is_empty(&cmds[i]->batch_bos)) return VK_ERROR_UNKNOWN;
+      list_for_each_entry(struct anv_batch_bo, bbo, &cmds[i]->batch_bos, link)
+         if (!bbo->bo || !bbo->length || (bbo->length & 3) || bbo->length > bbo->bo->size)
+            return VK_ERROR_UNKNOWN;
+   }
+   struct anv_bo *root = device->trivial_batch_bo;
+   uint64_t bytes = 8; /* Upstream trivial batch: MI_BATCH_BUFFER_END, MI_NOOP. */
+   if (cmd_count) {
+      struct anv_batch_bo *bbo = list_first_entry(&cmds[0]->batch_bos, struct anv_batch_bo, link);
+      root = bbo->bo;
+      bytes = bbo->length;
+   }
+   if (!root || root->size < bytes) return VK_ERROR_UNKNOWN;
+   result = vk_sync_wait_many(&device->vk, wait_count, waits,
+      VK_SYNC_WAIT_COMPLETE, os_time_get_absolute_timeout(UINT64_C(1000000000)));
+   if (result != VK_SUCCESS) return lost(device, "native Intel dependency wait failed");
+   if (cmd_count) anv_cmd_buffer_chain_command_buffers(cmds, cmd_count);
+   return execute_and_signal(queue, root, bytes, signal_count, signals, NULL);
+}
+
+/* Mesa's asynchronous internal-submit interface is allowed to complete
+ * synchronously. Its owned sync still reports real GPU retirement. */
+VkResult
+aluminos_anv_queue_exec_async(struct anv_async_submit *submit, uint32_t wait_count,
+   const struct vk_sync_wait *waits, uint32_t signal_count, const struct vk_sync_signal *signals)
+{
+   struct anv_queue *queue = submit->queue;
+   struct anv_device *device = queue->device;
+   if (submit->use_companion_rcs || !queue->family ||
+       queue->family->engine_class != INTEL_ENGINE_CLASS_RENDER || device->physical->memory.need_flush)
+      return VK_ERROR_FEATURE_NOT_PRESENT;
+   VkResult result = validate_syncs(queue, wait_count, waits, signal_count, signals);
+   if (result != VK_SUCCESS) return result;
+   if (submit->signal.sync && !can_signal(&submit->signal)) return VK_ERROR_FEATURE_NOT_PRESENT;
+   if (submit->batch.status != VK_SUCCESS) return submit->batch.status;
+   unsigned count = util_dynarray_num_elements(&submit->batch_bos, struct anv_bo *);
+   if (!count) return VK_ERROR_UNKNOWN;
+   util_dynarray_foreach(&submit->batch_bos, struct anv_bo *, bo)
+      if (!*bo || !(*bo)->map || !(*bo)->size || ((*bo)->size & 3)) return VK_ERROR_UNKNOWN;
+   struct anv_bo *first = *util_dynarray_element(&submit->batch_bos, struct anv_bo *, 0);
+   struct anv_bo *last = *util_dynarray_element(&submit->batch_bos, struct anv_bo *, count - 1);
+   uintptr_t start = (uintptr_t)submit->batch.start, next = (uintptr_t)submit->batch.next;
+   if (start != (uintptr_t)last->map || next <= start || next - start > last->size || ((next - start) & 3))
+      return VK_ERROR_UNKNOWN;
+   result = vk_sync_wait_many(&device->vk, wait_count, waits, VK_SYNC_WAIT_COMPLETE,
+                              os_time_get_absolute_timeout(UINT64_C(1000000000)));
+   if (result != VK_SUCCESS) return lost(device, "native Intel internal dependency wait failed");
+   return execute_and_signal(queue, first, count == 1 ? next - start : first->size,
+                              signal_count, signals, &submit->signal);
+}

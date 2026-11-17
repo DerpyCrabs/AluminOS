@@ -41,6 +41,12 @@ mod native {
         acpi: &'a aluminos_acpi::Acpi,
     }
     impl<'a> Platform<'a> {
+        /// This board's launch contract admits emulated endpoints only. An
+        /// Intel VFIO domain requires its own reviewed hardware/DMA contract.
+        pub(crate) fn from_intel_contract(_: &'a Interpreter<'_>,
+            _: &crate::boot_launch::VerifiedIntelGpu) -> Result<Self, Error> {
+            Err(Error::Platform)
+        }
         /// # Safety
         /// Caller validated the trusted bootloader-delivered harness module against
         /// this exact board/QEMU executable+version and complete immutable launch

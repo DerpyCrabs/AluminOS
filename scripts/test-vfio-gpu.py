@@ -22,6 +22,14 @@ def motion_fixture():
     rows.append('AluminOS: MESA motion-done rounds=4 frames=300 extent=1920x1080 upload-bytes=0 final-pixels=verified close=reclaimed vram-restored=1 sysmem=payload-reclaimed pool=plateau polling=busy')
     return '\n'.join(rows)
 
+class RuntimeKind(unittest.TestCase):
+    def test_runtime_reports_preserve_device_and_application_identity(self):
+        for mode,expected in [('intel','intel-offscreen-runtime'),('game','vkquake-timedemo'),
+                              ('mesa','nvidia-mesa-runtime'),('browser','nvidia-browser-startup'),
+                              ('retained','nvidia-retained-display'),('compute','nvidia-native-dma'),
+                              (True,'nvidia-native-dma'),(False,'vfio-assignment-only')]:
+            self.assertEqual(v.native_probe_kind(mode),expected)
+
 class DeviceShutdown(unittest.TestCase):
     def test_nvme_uses_normal_shutdown_once_and_profile_owns_its_shutdown(self):
         v.sys.path.insert(0,str(Path(v.__file__).resolve().parents[1]/'tests/desktop-ux'))
@@ -206,6 +214,22 @@ class BlockTraceArguments(unittest.TestCase):
 
 
 class AssignmentTests(unittest.TestCase):
+    def test_physical_gpu_selection_never_assigns_intel_and_nvidia_together(self):
+        import os
+        import intel_gpu_fixture
+        for selection in ('0','1'):
+            with patch.dict(os.environ,ALUMINOS_INTEL_GPU=selection),patch.object(intel_gpu_fixture,'_active',Path('/owned')):
+                args=v.base_arguments(Path('/run/test'),Path('/run/test/qmp'))
+                devices=[args[i+1] for i,a in enumerate(args[:-1]) if a=='-device']
+                physical=[d for d in devices if d.startswith('vfio-pci,')]
+                if selection=='1':
+                    self.assertEqual(physical,intel_gpu_fixture.arguments()[1:])
+                    self.assertFalse(any('gpuport' in d for d in devices))
+                else:
+                    self.assertEqual(len(physical),2)
+                    self.assertIn('host='+v.GPU+',',physical[0]);self.assertIn('host='+v.AUDIO+',',physical[1])
+                    self.assertFalse(any('host=0000:00:02.0,' in d for d in physical))
+
     def test_basic_browser_exits_only_after_motion_input_and_optional_shutdown(self):
         import sys
         sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests/desktop-ux'))
@@ -658,6 +682,11 @@ class AssignmentTests(unittest.TestCase):
 
     def test_gpu_cycle_summary_uses_verified_outcomes_not_profile_name(self):
         good=dict(success=True,gpu_rendering_verified=True,gpu_presentation_verified=True)
+        offscreen=dict(good,gpu_presentation_verified=False)
+        self.assertTrue(v.gpu_cycles_verified([offscreen,offscreen],presentation=False))
+        self.assertFalse(v.gpu_cycles_verified([offscreen,dict(offscreen,success=False)],presentation=False))
+        self.assertFalse(v.gpu_cycles_verified([offscreen,dict(offscreen,gpu_rendering_verified=False)],presentation=False))
+        self.assertFalse(v.gpu_cycles_verified([offscreen],presentation=False))
         self.assertTrue(v.gpu_cycles_verified([good,good]))
         self.assertTrue(v.gpu_cycles_verified([good],expected=1))
         self.assertFalse(v.gpu_cycles_verified([],expected=1))
@@ -800,6 +829,11 @@ class AssignmentTests(unittest.TestCase):
                 if line.startswith(('qemu-sha256=','ovmf-code-sha256=','ovmf-pristine-vars-sha256=','limine-efi-sha256=','libslirp-sha256=')):
                     contract=contract.replace(line,line.split('=')[0]+'='+digest)
             (root/'board/qemu-q35/browser-nvidia-launch-contract.txt').write_text(contract)
+            intel_contract=(real_root/'board/qemu-q35/intel-launch-contract.txt').read_text()
+            for line in intel_contract.splitlines():
+                if line.startswith(('qemu-sha256=','ovmf-code-sha256=','ovmf-pristine-vars-sha256=','limine-efi-sha256=','libslirp-sha256=')):
+                    intel_contract=intel_contract.replace(line,line.split('=')[0]+'='+digest)
+            (root/'board/qemu-q35/intel-launch-contract.txt').write_text(intel_contract)
             (esp/'launch-contract').write_text(contract)
             config='timeout: 0\n\n/AluminOS\n    protocol: limine\n    path: boot():/kernel\n'
             modules=[('launch-contract','aluminos-launch-v3'),('boot-time','aluminos-time-v1'),
@@ -843,6 +877,19 @@ class AssignmentTests(unittest.TestCase):
                             v.validate_native_esp(esp,root,True,application='browser',nvme_request=b'wrong request')
                         (esp/'nvme-write-request').unlink();(esp/'application-request').unlink()
                         (esp/'limine.conf').write_text(base)
+                import intel_gpu_fixture
+                with patch.dict(os.environ,ALUMINOS_INTEL_GPU='1'):
+                    v.stage_application_request(esp,'browser');intel_gpu_fixture.stage_contract(esp,root);intel_gpu_fixture.stage_request(esp)
+                    admitted=v.validate_native_esp(esp,root,True,application='browser',intel_request=True)
+                    self.assertEqual(admitted['intel-gpu-request'],hashlib.sha256(intel_gpu_fixture.REQUEST).hexdigest())
+                    with self.assertRaisesRegex(RuntimeError,'launch contract'):
+                        v.validate_native_esp(esp,root,True,application='browser')
+                    (esp/'intel-gpu-request').write_bytes(b'wrong request')
+                    with self.assertRaisesRegex(RuntimeError,'Intel runtime request mismatch'):
+                        v.validate_native_esp(esp,root,True,application='browser',intel_request=True)
+                    (esp/'intel-gpu-request').unlink();(esp/'application-request').unlink()
+                    (esp/'launch-contract').write_text(contract)
+                    (esp/'limine.conf').write_text(base)
                 kernel=esp/'kernel';before=kernel.stat()
                 kernel.write_bytes(b'edited')
                 os.utime(kernel,ns=(before.st_atime_ns,before.st_mtime_ns))

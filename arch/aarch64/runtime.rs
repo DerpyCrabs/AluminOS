@@ -166,7 +166,6 @@ mod hardware {
     impl Runtime {
         /// The current GIC bootstrap exposes no primary MSI allocator. Keep
         /// admission in the platform boundary, not architecture branches in PCI.
-        #[cfg(feature="test-nvidia")]
         pub(crate) fn allocate_primary_msi(&mut self)->Result<(aluminos_platform::Binding,aluminos_platform::MsiMessage),Error>{
             Err(Error::Unsupported)
         }

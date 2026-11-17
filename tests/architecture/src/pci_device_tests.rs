@@ -537,6 +537,16 @@ fn nvidia_flr_accepts_legacy_endpoint() {
     let mut c=FlrConfig::new(); c.inner.put(0x40,0x00120010);let clock=c.clock.clone();
     function_reset(&mut c,||{let t=clock.get()+100_000_000;clock.set(t);Ok(t)}).unwrap();
 }
+#[test]
+fn flr_admits_integrated_intel_endpoint_but_no_bridge_or_event_collector() {
+    for kind in 0..16 {
+        let mut c=FlrConfig::new();c.inner.put(0,0x7d518086);
+        c.inner.put(0x40,(kind<<20)|0x00020010);let clock=c.clock.clone();
+        let result=function_reset(&mut c,||{let t=clock.get()+100_000_000;clock.set(t);Ok(t)});
+        assert_eq!(result.is_ok(),matches!(kind,0|1|9),"PCIe type {kind}");
+        if !matches!(kind,0|1|9) {assert!(c.inner.writes.is_empty());}
+    }
+}
 struct ExtendedConfig([u32;1024]);
 impl Configuration for ExtendedConfig {
     fn read(&mut self,o:usize,short:bool)->Result<u32>{
@@ -553,11 +563,24 @@ fn nvidia_extended_list_accepts_backwards_links_rejects_cycles_and_translation()
     c.0[0x128/4]=0x10010004;assert!(translation_off(&mut c).is_err());
     for (id,enabled) in [(0xf,1<<31),(0x13,1),(0x1b,1<<16)] {
         c.0[0x128/4]=0x00010000|id;c.0[0x12c/4]=enabled;
+        assert_eq!(active_translation(&mut c),Ok(Some(ActiveTranslation{offset:0x128,capability:id as u16,control:enabled})));
         assert_eq!(translation_off(&mut c),Err(HostError::Denied));
         c.0[0x12c/4]=0;translation_off(&mut c).unwrap();
     }
     for link in [0x80,0x102,0x100] {
         c.0[0x100/4]=(link<<20)|1;assert!(translation_off(&mut c).is_err());
+    }
+}
+
+#[test]
+fn translation_diagnostic_rejects_truncated_controls_without_out_of_bounds_read() {
+    for id in [0xf,0x13,0x1b] {
+        let mut c=ExtendedConfig([0;1024]);
+        c.0[0x100/4]=(0xffc<<20)|1;c.0[0xffc/4]=0x10000|id;
+        assert_eq!(active_translation(&mut c),Err(HostError::Invalid));
+        c.0[0x100/4]=(0xff8<<20)|1;c.0[0xff8/4]=0x10000|id;
+        c.0[0xffc/4]=0;
+        assert_eq!(active_translation(&mut c),Ok(None));
     }
 }
 

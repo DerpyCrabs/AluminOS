@@ -9,6 +9,7 @@ static MODULES: ModulesRequest = ModulesRequest::new();
 /// This private token cannot be constructed by application components.
 pub struct Verified {
     input_handoff: bool,
+    intel_gpu: bool,
     application:crate::application::Application,
     #[cfg(feature = "test-browser")]
     resources: crate::browser_resources::Verified,
@@ -31,7 +32,10 @@ pub fn capture() -> Option<Verified> {
         if matches.next().is_some() {return None;}
         Some(file.data())
     };
-    if unique(marker)?!=crate::board::LAUNCH_CONTRACT {return None;}
+    let mut intel_requests=modules.iter().filter(|m|m.cmdline()=="aluminos-intel-gpu-v1");
+    let intel_gpu=crate::intel_gpu::authenticate(crate::board::LAUNCH_CONTRACT,unique(marker)?,
+        intel_requests.next().map(|m|m.data()))?;
+    if intel_requests.next().is_some(){return None;}
     #[cfg(feature="native-smp")]
     {
         let mut requests=modules.iter().filter(|m|m.cmdline()=="aluminos-nvme-write-v1");
@@ -56,6 +60,7 @@ pub fn capture() -> Option<Verified> {
         None=>crate::application::Application::Browser,
     };
     if requests.next().is_some(){return None;}
+    if application==crate::application::Application::IntelOffscreen && (!intel_gpu || !cfg!(feature="test-vkquake")){return None;}
     if application==crate::application::Application::VkQuake && !cfg!(feature="test-vkquake"){return None;}
     #[cfg(feature="test-browser")]
     let browser_url={
@@ -81,6 +86,7 @@ pub fn capture() -> Option<Verified> {
     crate::boot_root::capture(unique("aluminos-root-volume-v1")?)?;
     Some(Verified {
         application,
+        intel_gpu,
         #[cfg(feature = "test-browser")]
         resources,
         #[cfg(feature="test-browser")]
@@ -92,6 +98,9 @@ pub fn capture() -> Option<Verified> {
     })
 }
 impl Verified {
+    pub(crate) fn intel_gpu(&self) -> Option<VerifiedIntelGpu> {
+        self.intel_gpu.then_some(VerifiedIntelGpu(()))
+    }
     #[cfg(feature="test-browser")]
     pub fn browser_url(&self)->&str {self.browser_url.as_str()}
 
@@ -99,12 +108,14 @@ impl Verified {
 
     #[cfg(feature="test-nvidia")]
     pub fn nvidia_handoff(&self) -> Option<VerifiedNvidiaHandoff> {
+        if self.intel_gpu {return None;}
         crate::board::LAUNCH_CONTRACT.split(|&b| b == b'\n')
             .any(|line| line == b"native-device-access=flr-memory-only")
             .then_some(VerifiedNvidiaHandoff(()))
     }
     #[cfg(feature="test-nvidia")]
     pub fn nvidia_dma(&self)->Option<VerifiedNvidiaDma> {
+        if self.intel_gpu {return None;}
         crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n')
             .any(|line|line==b"native-dma=vfio-iommu-direct-coherent-v1")
             .then_some(VerifiedNvidiaDma(()))
@@ -150,6 +161,10 @@ impl Verified {
         unsafe {crate::board::dma::Platform::from_boot_contract(interpreter)}
     }
 }
+
+/// Sealed proof from the exact trusted launch contract and unique runtime
+/// module. It admits only the fixed Intel endpoint, never an arbitrary VFIO ID.
+pub(crate) struct VerifiedIntelGpu(());
 
 /// Exact reviewed firmware input-handoff premise. No constructor is exposed;
 /// minting follows early exact v2 launch validation and its reviewed premise.

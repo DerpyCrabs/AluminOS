@@ -1,0 +1,200 @@
+/* SPDX-License-Identifier: MIT */
+#include "anv_private.h"
+#include "anv_native.h"
+#include "anv_native_triangle.h"
+#include "native_triangle_pixels.h"
+#include <stdio.h>
+#include <string.h>
+
+static VkResult allocate_for(struct vk_device_dispatch_table *vk, VkDevice device,
+                             const VkPhysicalDeviceMemoryProperties *heaps,
+                             const VkMemoryRequirements *requirements,
+                             VkMemoryPropertyFlags flags, VkDeviceMemory *out)
+{
+   /* The admitted Vulkan 1.0 device exposes no dedicated-allocation extension.
+    * Ordinary allocation satisfies these offscreen image/buffer requirements. */
+   for (unsigned i = 0; i < heaps->memoryTypeCount; i++) {
+      if (!(requirements->memoryTypeBits & (1u << i)) ||
+          (heaps->memoryTypes[i].propertyFlags & flags) != flags) continue;
+      VkMemoryAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = requirements->size, .memoryTypeIndex = i };
+      return vk->AllocateMemory(device, &info, NULL, out);
+   }
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+bool aluminos_anv_render_qualification(VkDevice device, VkQueue queue,
+                                      const VkPhysicalDeviceMemoryProperties *heaps,
+                                      unsigned generation)
+{
+   struct vk_device_dispatch_table *vk = &anv_device_from_handle(device)->vk.dispatch_table;
+   const uint32_t width = 64 + 32 * generation, height = 64;
+   const uint32_t pitch = width * 4;
+   const uint64_t bytes = (uint64_t)pitch * height;
+   VkImage image = VK_NULL_HANDLE;
+   VkImageView view = VK_NULL_HANDLE;
+   VkDeviceMemory image_memory = VK_NULL_HANDLE, host_memory = VK_NULL_HANDLE;
+   VkBuffer readback = VK_NULL_HANDLE;
+   VkRenderPass pass = VK_NULL_HANDLE;
+   VkFramebuffer framebuffer = VK_NULL_HANDLE;
+   VkShaderModule shaders[2] = {0};
+   VkPipelineLayout layout = VK_NULL_HANDLE;
+   VkPipeline pipeline = VK_NULL_HANDLE;
+   VkCommandPool pool = VK_NULL_HANDLE;
+   VkCommandBuffer cmd = VK_NULL_HANDLE;
+   VkFence fence = VK_NULL_HANDLE;
+   void *mapped = NULL;
+   bool ok = false;
+   VkResult result;
+#define NEED(name) if (!vk->name) { fprintf(stderr, "ANV render missing " #name "\n"); goto finish; }
+   NEED(CreateImage); NEED(DestroyImage); NEED(GetImageMemoryRequirements); NEED(BindImageMemory);
+   NEED(CreateImageView); NEED(DestroyImageView); NEED(CreateRenderPass); NEED(DestroyRenderPass);
+   NEED(CreateFramebuffer); NEED(DestroyFramebuffer); NEED(CreateShaderModule); NEED(DestroyShaderModule);
+   NEED(CreatePipelineLayout); NEED(DestroyPipelineLayout); NEED(CreateGraphicsPipelines); NEED(DestroyPipeline);
+   NEED(CmdBeginRenderPass); NEED(CmdEndRenderPass); NEED(CmdBindPipeline); NEED(CmdPushConstants); NEED(CmdDraw);
+   NEED(CmdCopyImageToBuffer); NEED(CmdPipelineBarrier);
+   NEED(AllocateMemory); NEED(FreeMemory); NEED(CreateBuffer); NEED(DestroyBuffer);
+   NEED(GetBufferMemoryRequirements); NEED(BindBufferMemory); NEED(MapMemory); NEED(UnmapMemory);
+   NEED(CreateCommandPool); NEED(DestroyCommandPool); NEED(AllocateCommandBuffers);
+   NEED(BeginCommandBuffer); NEED(EndCommandBuffer); NEED(CreateFence); NEED(DestroyFence);
+   NEED(QueueSubmit); NEED(WaitForFences);
+#undef NEED
+#define CHECK(call) do { result = (call); if (result != VK_SUCCESS) { fprintf(stderr, "ANV render " #call " failed: %d\n", result); goto finish; } } while (0)
+   fprintf(stderr, "ANV render: resources %ux%u\n", width, height);
+   VkImageCreateInfo image_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
+   CHECK(vk->CreateImage(device, &image_info, NULL, &image));
+   VkMemoryRequirements requirements;
+   vk->GetImageMemoryRequirements(device, image, &requirements);
+   CHECK(allocate_for(vk, device, heaps, &requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &image_memory));
+   CHECK(vk->BindImageMemory(device, image, image_memory, 0));
+   VkImageViewCreateInfo view_info = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = image_info.format,
+      .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
+   CHECK(vk->CreateImageView(device, &view_info, NULL, &view));
+   VkBufferCreateInfo buffer_info = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = bytes, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+   CHECK(vk->CreateBuffer(device, &buffer_info, NULL, &readback));
+   vk->GetBufferMemoryRequirements(device, readback, &requirements);
+   CHECK(allocate_for(vk, device, heaps, &requirements,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &host_memory));
+   CHECK(vk->BindBufferMemory(device, readback, host_memory, 0));
+   CHECK(vk->MapMemory(device, host_memory, 0, bytes, 0, &mapped));
+   memset(mapped, 0x5a, bytes);
+   VkAttachmentDescription attachment = { .format = image_info.format, .samples = VK_SAMPLE_COUNT_1_BIT,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL };
+   VkAttachmentReference color = { .attachment = 0, .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+   VkSubpassDescription subpass = { .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
+      .colorAttachmentCount = 1, .pColorAttachments = &color };
+   VkSubpassDependency dependencies[2] = {
+      { .srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
+        .srcStageMask = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT },
+      { .srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, .dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT },
+   };
+   VkRenderPassCreateInfo pass_info = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+      .attachmentCount = 1, .pAttachments = &attachment, .subpassCount = 1, .pSubpasses = &subpass,
+      .dependencyCount = 2, .pDependencies = dependencies };
+   CHECK(vk->CreateRenderPass(device, &pass_info, NULL, &pass));
+   VkFramebufferCreateInfo framebuffer_info = { .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+      .renderPass = pass, .attachmentCount = 1, .pAttachments = &view, .width = width, .height = height, .layers = 1 };
+   CHECK(vk->CreateFramebuffer(device, &framebuffer_info, NULL, &framebuffer));
+   VkShaderModuleCreateInfo shader = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(triangle_vert), .pCode = triangle_vert };
+   CHECK(vk->CreateShaderModule(device, &shader, NULL, &shaders[0]));
+   shader.codeSize = sizeof(triangle_frag); shader.pCode = triangle_frag;
+   CHECK(vk->CreateShaderModule(device, &shader, NULL, &shaders[1]));
+   VkPushConstantRange constants = { .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT, .size = 16 };
+   VkPipelineLayoutCreateInfo layout_info = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .pushConstantRangeCount = 1, .pPushConstantRanges = &constants };
+   CHECK(vk->CreatePipelineLayout(device, &layout_info, NULL, &layout));
+   VkPipelineShaderStageCreateInfo stages[2] = {
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = shaders[0], .pName = "main" },
+      { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = shaders[1], .pName = "main" },
+   };
+   VkPipelineVertexInputStateCreateInfo vertices = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+   VkPipelineInputAssemblyStateCreateInfo assembly = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST };
+   VkViewport viewport = { .width = width, .height = height, .minDepth = 0, .maxDepth = 1 };
+   VkRect2D scissor = { .extent = {width, height} };
+   VkPipelineViewportStateCreateInfo viewport_info = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1, .pViewports = &viewport, .scissorCount = 1, .pScissors = &scissor };
+   VkPipelineRasterizationStateCreateInfo raster = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE, .lineWidth = 1 };
+   VkPipelineMultisampleStateCreateInfo samples = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT };
+   VkPipelineColorBlendAttachmentState blend_attachment = { .colorWriteMask =
+      VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT };
+   VkPipelineColorBlendStateCreateInfo blend = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1, .pAttachments = &blend_attachment };
+   VkGraphicsPipelineCreateInfo pipeline_info = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .stageCount = 2, .pStages = stages, .pVertexInputState = &vertices, .pInputAssemblyState = &assembly,
+      .pViewportState = &viewport_info, .pRasterizationState = &raster, .pMultisampleState = &samples,
+      .pColorBlendState = &blend, .layout = layout, .renderPass = pass };
+   fprintf(stderr, "ANV render: graphics pipeline\n");
+   CHECK(vk->CreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_info, NULL, &pipeline));
+   VkCommandPoolCreateInfo pool_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = 0 };
+   CHECK(vk->CreateCommandPool(device, &pool_info, NULL, &pool));
+   VkCommandBufferAllocateInfo command_info = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+   CHECK(vk->AllocateCommandBuffers(device, &command_info, &cmd));
+   VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+   CHECK(vk->BeginCommandBuffer(cmd, &begin));
+   VkClearValue clear = { .color = { .float32 = {0, 0, 0, 1} } };
+   VkRenderPassBeginInfo render = { .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+      .renderPass = pass, .framebuffer = framebuffer, .renderArea = scissor, .clearValueCount = 1, .pClearValues = &clear };
+   vk->CmdBeginRenderPass(cmd, &render, VK_SUBPASS_CONTENTS_INLINE);
+   vk->CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+   const float rgba[4] = { generation == 0 ? 1 : 0, generation == 0 ? 0 : 1, 0, 1 };
+   vk->CmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(rgba), rgba);
+   vk->CmdDraw(cmd, 3, 1, 0, 0);
+   vk->CmdEndRenderPass(cmd);
+   VkBufferImageCopy region = { .bufferRowLength = pitch / 4, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {width, height, 1} };
+   vk->CmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &region);
+   VkMemoryBarrier barrier = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_HOST_READ_BIT };
+   vk->CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
+   CHECK(vk->EndCommandBuffer(cmd));
+   VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+   CHECK(vk->CreateFence(device, &fence_info, NULL, &fence));
+   VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd };
+   fprintf(stderr, "ANV render: submit\n");
+   CHECK(vk->QueueSubmit(queue, 1, &submit, fence));
+   CHECK(vk->WaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(2000000000)));
+   fprintf(stderr, "ANV render: GPU completed\n");
+   struct native_triangle_mismatch mismatch;
+   ok = native_triangle_pixels(mapped, width, height, pitch, generation, &mismatch);
+   if (!ok)
+      fprintf(stderr, "ANV render mismatch x=%u y=%u channel=%u expected=%u observed=%u\n",
+              mismatch.x, mismatch.y, mismatch.channel, mismatch.expected, mismatch.observed);
+
+finish:
+   if (fence) vk->DestroyFence(device, fence, NULL);
+   if (pool) vk->DestroyCommandPool(device, pool, NULL);
+   if (pipeline) vk->DestroyPipeline(device, pipeline, NULL);
+   if (layout) vk->DestroyPipelineLayout(device, layout, NULL);
+   for (unsigned i = 0; i < 2; i++) if (shaders[i]) vk->DestroyShaderModule(device, shaders[i], NULL);
+   if (framebuffer) vk->DestroyFramebuffer(device, framebuffer, NULL);
+   if (pass) vk->DestroyRenderPass(device, pass, NULL);
+   if (view) vk->DestroyImageView(device, view, NULL);
+   if (image) vk->DestroyImage(device, image, NULL);
+   if (image_memory) vk->FreeMemory(device, image_memory, NULL);
+   if (mapped) vk->UnmapMemory(device, host_memory);
+   if (readback) vk->DestroyBuffer(device, readback, NULL);
+   if (host_memory) vk->FreeMemory(device, host_memory, NULL);
+   fprintf(stderr, "AluminOS: Intel ANV render generation=%u extent=%ux%u pixels=%u verified=%u\n",
+           generation, width, height, width * height, ok);
+   return ok;
+#undef CHECK
+}

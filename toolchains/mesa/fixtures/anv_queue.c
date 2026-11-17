@@ -1,0 +1,180 @@
+/* SPDX-License-Identifier: MIT */
+#include "anv_private.h"
+#include "anv_native_queue.h"
+#include "anv_native_memory.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+
+static unsigned waits, chains, executions, losses, signals, signal_failure;
+static VkResult wait_result;
+static enum anv_native_status execute_result;
+static bool stale;
+static uint64_t expected_address, expected_bytes;
+uint64_t os_time_get_absolute_timeout(uint64_t ns)
+{
+   assert(ns == 1000000000);
+   return 12345678900ull;
+}
+VkResult vk_device_set_lost(struct vk_device *device, const char *fmt, ...)
+{ (void)device; (void)fmt; losses++; return VK_ERROR_DEVICE_LOST; }
+VkResult vk_sync_wait_many(struct vk_device *device, uint32_t count,
+                          const struct vk_sync_wait *items, unsigned flags, uint64_t timeout)
+{
+   (void)device;
+   assert(!chains && !executions && !signals && flags == VK_SYNC_WAIT_COMPLETE);
+   assert(timeout == 12345678900ull);
+   if (count) assert(items && items[0].wait_value == 17);
+   waits++;
+   return wait_result;
+}
+void anv_cmd_buffer_chain_command_buffers(struct anv_cmd_buffer **cmds, uint32_t count)
+{ assert(waits == 1 && !executions && !signals && count && cmds); chains++; }
+VkResult vk_sync_signal(struct vk_device *device, struct vk_sync *sync, uint64_t value)
+{
+   (void)device;
+   assert(executions == 1 && execute_result == ANV_NATIVE_OK && !stale);
+   signals++;
+   if (signals == signal_failure) return VK_ERROR_UNKNOWN;
+   sync->signals++; sync->value = value;
+   return VK_SUCCESS;
+}
+static enum anv_native_status allocate(void *ctx, uint64_t size, struct anv_native_allocation *out)
+{
+   (void)ctx;
+   void *cpu = aligned_alloc(4096, size);
+   assert(cpu); memset(cpu, 0, size);
+   *out = (struct anv_native_allocation){(uintptr_t)cpu, size, cpu};
+   return ANV_NATIVE_OK;
+}
+static enum anv_native_status release(void *ctx, uint64_t token)
+{ (void)ctx; free((void *)(uintptr_t)token); return ANV_NATIVE_OK; }
+static enum anv_native_status bind(void *ctx, uint64_t token, uint64_t addr, uint64_t size, uint8_t pat)
+{ (void)ctx; assert(token && addr && size && pat == 3); return ANV_NATIVE_OK; }
+static enum anv_native_status unbind(void *ctx, uint64_t token, uint64_t addr, uint64_t size)
+{ (void)ctx; assert(token && addr && size); return ANV_NATIVE_OK; }
+static enum anv_native_status execute(void *ctx, uint64_t addr, uint64_t size,
+                                      uint64_t sequence, struct anv_native_completion *out)
+{
+   (void)ctx;
+   assert(waits == 1 && !signals && addr == expected_address && size == expected_bytes);
+   executions++;
+   if (execute_result == ANV_NATIVE_OK)
+      *out = (struct anv_native_completion){sequence - stale, 0x80000001};
+   return execute_result;
+}
+int main(void)
+{
+   const struct anv_native_memory_ops ops = {allocate, release, bind, unbind, execute, NULL};
+   const struct vk_sync_type sync_type = {VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL};
+   const struct vk_sync_type unsupported_type = {0};
+   for (unsigned test = 0; test < 35; test++) {
+      waits = chains = executions = losses = signals = signal_failure = 0;
+      wait_result = VK_SUCCESS; execute_result = ANV_NATIVE_OK; stale = false;
+      struct anv_instance instance = {aluminos_anv_owner_create(&waits, &ops)};
+      assert(instance.native_owner && aluminos_anv_owner_claim(instance.native_owner) == ANV_NATIVE_OK);
+      uint32_t handle; uint64_t actual;
+      assert(aluminos_anv_memory_allocate(instance.native_owner, 4096, &handle, &actual) == ANV_NATIVE_OK);
+      assert(aluminos_anv_memory_bind(instance.native_owner, handle, 0x100000) == ANV_NATIVE_OK);
+      void *map = NULL;
+      assert(aluminos_anv_memory_map(instance.native_owner, handle, 0, actual, &map) == ANV_NATIVE_OK);
+      struct anv_bo bo = {.offset = 0x100000, .size = actual, .map = map};
+      struct anv_physical_device physical = {.instance = &instance};
+      struct anv_device device = {.physical = &physical, .trivial_batch_bo = &bo};
+      struct anv_queue_family family = {INTEL_ENGINE_CLASS_RENDER};
+      struct vk_sync dependency = {.type = &sync_type, .flags = VK_SYNC_IS_TIMELINE},
+                     done = {.type = &sync_type, .flags = VK_SYNC_IS_TIMELINE}, debug = {.type = &sync_type};
+      struct anv_queue queue = {&device, &family, &debug};
+      struct vk_sync_wait wait = {&dependency, 17};
+      struct vk_sync_signal signal = {&done, 29};
+      struct anv_cmd_buffer cmd = {.device = &device, .chainable = true};
+      struct anv_batch_bo batch = {.bo = &bo, .length = 24};
+      cmd.batch_bos.next = cmd.batch_bos.prev = &batch.link;
+      batch.link.next = batch.link.prev = &cmd.batch_bos;
+      struct anv_cmd_buffer cmd2 = {.device = &device, .chainable = true};
+      struct anv_batch_bo batch2 = {.bo = &bo, .length = 24};
+      cmd2.batch_bos.next = cmd2.batch_bos.prev = &batch2.link;
+      batch2.link.next = batch2.link.prev = &cmd2.batch_bos;
+      struct anv_cmd_buffer *cmds[] = {&cmd, &cmd2};
+      uint32_t count = test == 1 ? 0 : test >= 18 ? 2 : 1;
+      expected_address = bo.offset; expected_bytes = count ? 24 : 8;
+      if (test == 2) wait_result = VK_TIMEOUT;
+      if (test == 3) execute_result = ANV_NATIVE_LOST;
+      if (test == 4) stale = true;
+      if (test == 5) signal_failure = 1;
+      if (test == 6) family.engine_class = 1;
+      if (test == 7) cmd.companion_rcs_cmd_buffer = &cmd;
+      if (test == 8) done.type = &unsupported_type;
+      if (test == 9) batch.length = 4100;
+      if (test == 10) physical.memory.need_flush = true;
+      if (test == 11) execute_result = ANV_NATIVE_BUSY;
+      if (test == 12) signal_failure = 2;
+      if (test == 13) dependency.type = &unsupported_type;
+      if (test == 14) dependency.flags = 0;
+      if (test == 15) done.flags = 0;
+      if (test == 16) signal.signal_value = 0;
+      if (test == 17) cmd.device = NULL;
+      if (test == 19) cmd2.chainable = false;
+      VkResult result;
+      struct vk_sync internal = {.type = &sync_type};
+      if (test < 20) {
+         result = aluminos_anv_queue_exec_locked(&queue, 1, &wait, count,
+                                                 cmds, 1, &signal, NULL, 0, NULL);
+      } else {
+         struct anv_bo *bos[] = {&bo, &bo};
+         struct anv_async_submit submit = {
+            .queue = &queue, .signal = {.sync = &internal},
+            .batch = {.status = VK_SUCCESS, .start = map, .next = (char *)map + 24},
+            .batch_bos = {.data = bos, .size = sizeof(bos[0])},
+         };
+         expected_bytes = 24;
+         if (test == 21) { submit.batch_bos.size = sizeof(bos); expected_bytes = actual; }
+         if (test == 22) submit.use_companion_rcs = true;
+         if (test == 23) submit.batch.status = VK_ERROR_UNKNOWN;
+         if (test == 24) submit.batch_bos.size = 0;
+         if (test == 25) bo.map = NULL;
+         if (test == 26) submit.batch.next = (char *)map + actual + 4;
+         if (test == 27) submit.batch.next = map;
+         if (test == 28) internal.type = &unsupported_type;
+         if (test == 29) execute_result = ANV_NATIVE_LOST;
+         if (test == 30) stale = true;
+         if (test == 31) signal_failure = 2;
+         if (test == 32) wait_result = VK_TIMEOUT;
+         if (test == 33) submit.batch.next = (char *)map + 3;
+         if (test == 34) execute_result = ANV_NATIVE_BUSY;
+         result = aluminos_anv_queue_exec_async(&submit, 1, &wait, 1, &signal);
+         if (test == 20 || test == 21) {
+            assert(result == VK_SUCCESS && executions == 1 && waits == 1 && !chains);
+            assert(done.signals == 1 && internal.signals == 1 && debug.signals == 1);
+         } else if (test >= 29 && test <= 32) {
+            assert(result == VK_ERROR_DEVICE_LOST && losses == 1 && !internal.signals && !debug.signals);
+            assert(done.signals == (test == 31));
+            assert(aluminos_anv_memory_release(instance.native_owner, handle) == ANV_NATIVE_LOST);
+            continue;
+         } else if (test == 34) {
+            assert(result == VK_ERROR_OUT_OF_DEVICE_MEMORY && executions == 1 && !signals);
+         } else {
+            assert(result != VK_SUCCESS && !waits && !executions && !signals);
+         }
+      }
+      if (test < 2 || test == 18) {
+         assert(result == VK_SUCCESS && waits == 1 && executions == 1 && chains == !!count);
+         assert(done.signals == 1 && done.value == 29 && debug.signals == 1 && debug.value == 0);
+      } else if ((test >= 2 && test <= 5) || test == 12) {
+         assert(result == VK_ERROR_DEVICE_LOST && losses == 1);
+         assert(executions == (test != 2));
+         assert(done.signals == (test == 12) && !debug.signals);
+         assert(aluminos_anv_memory_unbind(instance.native_owner, handle) == ANV_NATIVE_LOST);
+         continue; /* Quarantine remains until process exit. */
+      } else if (test == 11) {
+         assert(result == VK_ERROR_OUT_OF_DEVICE_MEMORY && executions == 1 && !signals);
+      } else if (test < 20) {
+         assert(result != VK_SUCCESS && !waits && !chains && !executions && !signals);
+      }
+      assert(aluminos_anv_memory_unbind(instance.native_owner, handle) == ANV_NATIVE_OK);
+      assert(aluminos_anv_memory_release(instance.native_owner, handle) == ANV_NATIVE_OK);
+      assert(aluminos_anv_owner_unclaim(instance.native_owner) == ANV_NATIVE_OK);
+      assert(aluminos_anv_owner_destroy(instance.native_owner) == ANV_NATIVE_OK);
+   }
+   return 0;
+}

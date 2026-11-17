@@ -8,14 +8,15 @@ use aluminos_acpi::{
 /// Last claim operation attempted; diagnostics confer no device authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimStage {
+    TranslationEnabled { offset: usize, capability: u16, control: u32 },
     Inventory, Header, RootConfig, ParentBridge, ConfigExclusivity, ConfigMap, Identity, FunctionReset,
     UsbWindow, UsbReset, NvmeWindow, NvmeReset, DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, BlockReset, SoundReset, NetworkReset, GpuReset, BusMasterClear, BarSizing, BarTranslation,
     BarExclusions, BarMap, DmaAdmission, DmaRead, DmaWrite, DmaReset, DmaVerify, FirmwarePrepare, FirmwareUpload, FirmwareVerify, VbiosRead, VbiosParse, FwsecPrepare, FwsecUpload, FwsecExecute, FwsecRestore, GspPrepare, GspBoot, FwsecUnload, FwsecReset,
 }
 
-/// Protocol reset for a BAR0-based controller before sizing its resources.
-#[derive(Clone, Copy)]
-pub(crate) enum ProtocolReset { Xhci, Nvme }
+/// Reset before sizing resources: BAR0 protocol reset or PCIe FLR.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProtocolReset { Xhci, Nvme, PcieFlr }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SizedBar {
@@ -169,7 +170,7 @@ pub(crate) fn disable_msi(c:&mut impl Configuration,l:&MsiLayout)->Result<()> {
     }
     checked_write(c,l.capability+2,true,l.control)
 }
-#[cfg(all(not(test),feature="test-nvidia"))]
+#[cfg(not(test))]
 pub(crate) struct MsiRoute {
     pub(crate) source:usize,
     pub(crate) layout:MsiLayout,
@@ -388,8 +389,10 @@ pub(crate) fn function_reset(c: &mut impl Configuration, mut now_ns: impl FnMut(
         seen[next] = true;
         let header = c.read(next, false)?;
         if header & 255 == 0x10 {
-            // Endpoint PCIe capability, with the complete Device Control/Status.
-            if next > 0xf4 || (header >> 20) & 15 > 1 || pcie.replace(next).is_some() {
+            // Endpoint, legacy endpoint or root-complex integrated endpoint
+            // (the qualified Intel iGPU). Bridges and event collectors are not
+            // function-reset endpoints for this owner.
+            if next > 0xf4 || !matches!((header >> 20) & 15,0|1|9) || pcie.replace(next).is_some() {
                 return Err(HostError::Unsupported);
             }
         }
@@ -514,6 +517,8 @@ pub use native::{Bar, Device, claim, claim_diagnosed};
 pub(crate) use native::WcBar;
 #[cfg(not(test))]
 pub(crate) use native::{claim_handoff,claim_xhci,claim_nvme};
+#[cfg(not(test))]
+pub(crate) use native::claim_intel_gpu;
 #[cfg(all(not(test),feature="test-nvidia"))]
 pub(crate) use native::{claim_nvidia, claim_nvidia_audio};
 #[cfg(not(test))]
@@ -572,6 +577,14 @@ mod native {
         let id=host.claim_nvme_function(root,function,stage)?;
         Ok(Device{host,id,root:*root,address:function.address,_cpu:PhantomData})
     }
+    pub(crate) fn claim_intel_gpu<'h>(host: &'h BootstrapHost, root: &PciRoot,
+        inventory: &Inventory<'h>, proof: &crate::boot_launch::VerifiedIntelGpu,
+        stage: &mut ClaimStage) -> Result<Device<'h>> {
+        if !inventory.belongs_to(host) { return Err(HostError::Denied); }
+        let function=crate::intel_gpu::discover(inventory.functions()).ok_or(HostError::Denied)?;
+        let id=host.claim_intel_gpu_function(root,&function,proof,stage)?;
+        Ok(Device {host,id,root:*root,address:function.address,_cpu:PhantomData})
+    }
     /// Same claim transaction, with its last attempted stage on error.
     pub fn claim_diagnosed<'h>(
         host: &'h BootstrapHost,
@@ -617,7 +630,6 @@ mod native {
         pub(crate) fn prepare_msix(&self) -> Result<MsixLayout> { self.host.device_prepare_msix(&self.id) }
         #[cfg(feature="test-smp-host")]
         pub(crate) fn activate_msix(&self, layout: &MsixLayout) -> Result<()> { self.host.device_activate_msix(&self.id, layout) }
-        #[cfg(feature="test-nvidia")]
         pub(crate) fn enable_msi(&self,domain:&crate::dma::Domain<'_, '_>)->Result<MsiRoute> {
             if !domain.belongs_to(self) || !matches!(domain.evidence().topology,
                 aluminos_acpi::dma::Topology::NoRemappingTableReported) || self.address.segment!=0 {
@@ -625,7 +637,6 @@ mod native {
             }
             self.host.device_enable_msi(&self.id)
         }
-        #[cfg(feature="test-nvidia")]
         pub(crate) fn disable_msi(&self,route:MsiRoute)->Result<()> {
             self.host.device_disable_msi(&self.id,&route)
         }
@@ -789,6 +800,15 @@ mod native {
 /// Walk the bounded extended list by links, not by address order. Real devices
 /// may link backwards; visited offsets distinguish that from a malformed cycle.
 pub(crate) fn translation_off(c: &mut impl Configuration) -> Result<()> {
+    if active_translation(c)?.is_some() { Err(HostError::Denied) } else { Ok(()) }
+}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) struct ActiveTranslation { pub offset:usize, pub capability:u16, pub control:u32 }
+
+/// Return the exact enabled control for diagnostics; never disable translation
+/// or treat an unparseable capability chain as proof of DMA isolation.
+pub(crate) fn active_translation(c: &mut impl Configuration) -> Result<Option<ActiveTranslation>> {
     let mut offset=0x100;
     let mut seen=[false;1024];
     for _ in 0..960 {
@@ -797,16 +817,20 @@ pub(crate) fn translation_off(c: &mut impl Configuration) -> Result<()> {
         }
         seen[offset/4]=true;
         let h=c.read(offset,false)?;
-        if h==0 || h==u32::MAX {return Ok(());}
-        let enabled=match h & 0xffff {
-            0x0f=>c.read(offset+4,false)? & (1<<31)!=0,
-            0x13=>c.read(offset+4,false)? & 1!=0,
-            0x1b=>c.read(offset+4,false)? & (1<<16)!=0,
-            _=>false,
+        if h==0 || h==u32::MAX {return Ok(None);}
+        let mask=match h & 0xffff {
+            0x0f=>1<<31,
+            0x13=>1,
+            0x1b=>1<<16,
+            _=>0,
         };
-        if enabled {return Err(HostError::Denied);}
+        if mask!=0 {
+            if offset>0xff8 {return Err(HostError::Invalid);}
+            let control=c.read(offset+4,false)?;
+            if control&mask!=0 {return Ok(Some(ActiveTranslation {offset,capability:h as u16,control}));}
+        }
         offset=(h>>20) as usize;
-        if offset==0 {return Ok(());}
+        if offset==0 {return Ok(None);}
     }
     Err(HostError::Unsupported)
 }

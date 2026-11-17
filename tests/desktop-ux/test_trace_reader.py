@@ -126,6 +126,20 @@ class DeferredCollection(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'identity changed'):collector.collect(force=True)
         with patch.object(session,'serial',return_value=''):
             with self.assertRaisesRegex(ValueError,'disappeared'):collector.collect(force=True)
+    def test_live_serial_requires_complete_descriptor_line(self):
+        for ending in ['\n','\r\n']:
+            session=self.Session(self.snapshots());collector=trace.Collector(session,self.directory())
+            line=session.serial().rstrip('\n')+ending
+            for split in range(len(line)):
+                with patch.object(session,'serial',return_value=line[:split]):
+                    collector.collect(force=True)
+                self.assertIsNone(collector.descriptor)
+                self.assertEqual(collector.index,0)
+            with patch.object(session,'serial',return_value=line):collector.collect(force=True)
+            self.assertEqual(collector.index,1)
+            self.assertEqual(collector.descriptor,(4096,48+4096*56))
+            with patch.object(session,'serial',return_value=line.replace('bytes=229424','bytes=229')):
+                with self.assertRaisesRegex(ValueError,'invalid guest trace extent'):collector.collect(force=True)
     def test_replay_preserves_wrap_gaps_torn_records_and_drop_counters(self):
         wrapped=Ring().image(4097)
         struct.pack_into('<Q',wrapped,40,7)

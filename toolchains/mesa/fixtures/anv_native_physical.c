@@ -1,0 +1,138 @@
+/* SPDX-License-Identifier: MIT */
+/* Execute the real factory with allocation/runtime/compiler API doubles.
+ * Compilation against the actual pinned Mesa headers is a separate build gate. */
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+typedef int VkResult;
+enum { VK_SUCCESS, VK_ERROR_INCOMPATIBLE_DRIVER, VK_ERROR_OUT_OF_HOST_MEMORY,
+       VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE, INTEL_KMD_TYPE_ALUMINOS,
+       ISL_FORMAT_ASTC_LDR_2D_4X4_FLT16, VK_API_VERSION_1_0 };
+enum { VK_MEMORY_HEAP_DEVICE_LOCAL_BIT = 1, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 1,
+       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 2, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 4,
+       VK_MEMORY_PROPERTY_HOST_CACHED_BIT = 8, VK_QUEUE_GRAPHICS_BIT = 1,
+       VK_QUEUE_COMPUTE_BIT = 2, VK_QUEUE_TRANSFER_BIT = 4, INTEL_ENGINE_CLASS_RENDER = 0 };
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+struct list_head { struct list_head *next, *prev; };
+static void list_addtail(struct list_head *node, struct list_head *head)
+{ node->prev = head->prev; node->next = head; head->prev->next = node; head->prev = node; }
+struct vk_instance { int alloc; struct {struct list_head list;} physical_devices; };
+struct intel_device_info {
+   int kmd_type, verx10; uint64_t gtt_size; bool no_jay;
+   struct {struct {int mem; struct {uint64_t size, free;} mappable;} sram;} mem;
+};
+struct anv_instance { struct vk_instance vk; void *native_owner; struct intel_device_info native_info; };
+struct vk_properties { unsigned apiVersion; };
+struct vk_sync_type { int unused; };
+struct vk_physical_device {
+   struct list_head link; const struct vk_sync_type **supported_sync_types;
+   const void *pipeline_cache_import_ops; struct vk_properties properties;
+   unsigned supported_features, supported_extensions;
+};
+struct vk_physical_device_dispatch_table { int initialized; };
+struct anv_memory_heap { uint64_t size; unsigned flags; };
+struct anv_memory_type { unsigned propertyFlags, heapIndex; bool dynamic_visible; };
+struct anv_queue_family { unsigned queueFlags, queueCount, engine_class; };
+struct compiler { void (*shader_debug_log)(void), (*shader_perf_log)(void); unsigned spilling_rate; bool limit_trig_input_range; };
+struct isl_device { bool buffer_length_in_aux_addr, sampler_route_to_lsc, l1_storage_wt, requires_padding; };
+struct anv_physical_device {
+   struct vk_physical_device vk; struct anv_instance *instance; struct intel_device_info info;
+   int local_fd, master_fd; uint64_t gtt_size, page_size;
+   bool uses_relocs, has_scratch_page, indirect_descriptors, rt_change_needs_flush, always_flush_cache, has_astc_ldr;
+   struct {struct {bool force_indirect_descriptors, always_flush_cache, limit_trig_input_range,
+                        sampler_route_to_lsc, storage_l1_wt; unsigned shader_spilling_rate;} debug;
+           struct {bool disable_jay;} perf;} drirc;
+   struct {const int *region; uint64_t size, available;} sys;
+   struct {unsigned heap_count, type_count, default_buffer_mem_types, dynamic_visible_mem_types;
+           struct anv_memory_heap heaps[1]; struct anv_memory_type types[2]; int *heaps_budget;} memory;
+   const struct vk_sync_type *sync_types[2];
+   struct {unsigned family_count; struct anv_queue_family families[1];} queue;
+   struct compiler *compiler; struct isl_device isl_dev;
+};
+static const int anv_physical_device_entrypoints;
+static const void *anv_cache_import_ops = &anv_physical_device_entrypoints;
+static const struct vk_sync_type aluminos_nvk_sync_type;
+static unsigned failure, allocations, live, bases, drircs, layouts, properties, generations;
+static void *test_calloc(size_t count, size_t size)
+{
+   allocations++;
+   if ((failure == 1 && allocations == 1) || (failure == 4 && allocations == 2) ||
+       (failure == 5 && allocations == 3)) return NULL;
+   void *p = calloc(count, size); assert(p); live++; return p;
+}
+static void test_free(void *p) { if (p) { assert(live); live--; free(p); } }
+static void *vk_zalloc(void *alloc, size_t size, unsigned align, unsigned scope)
+{ (void)alloc; assert(align == 8 && scope == VK_SYSTEM_ALLOCATION_SCOPE_INSTANCE); return test_calloc(1, size); }
+static void vk_free(void *alloc, void *p) { (void)alloc; test_free(p); }
+static void vk_physical_device_dispatch_table_from_entrypoints(struct vk_physical_device_dispatch_table *d,
+                                                               const void *entry, bool overwrite)
+{ assert(entry && overwrite); d->initialized = 1; }
+static VkResult vk_physical_device_init(struct vk_physical_device *d, struct vk_instance *i,
+                                       void *a, void *b, void *c, struct vk_physical_device_dispatch_table *table)
+{ (void)d; (void)i; assert(!a && !b && !c && table->initialized); if (failure == 2) return -1; bases++; return VK_SUCCESS; }
+static void vk_physical_device_finish(struct vk_physical_device *d) { (void)d; assert(bases); bases--; }
+static VkResult anv_physical_device_init_drirc(struct anv_physical_device *d)
+{ (void)d; if (failure == 3) return -1; drircs++; return VK_SUCCESS; }
+static void anv_physical_device_finish_drirc(struct anv_physical_device *d) { (void)d; assert(drircs); drircs--; }
+static bool intel_has_extended_bindless(const struct intel_device_info *i) { (void)i; return true; }
+static bool isl_format_supports_sampling(const struct intel_device_info *i, int f)
+{ (void)i; assert(f == ISL_FORMAT_ASTC_LDR_2D_4X4_FLT16); return false; }
+static struct compiler *brw_compiler_create(void *parent, const struct intel_device_info *i)
+{ assert(!parent && i->kmd_type == INTEL_KMD_TYPE_ALUMINOS); return test_calloc(1, sizeof(struct compiler)); }
+static void compiler_debug_log(void) {}
+static void compiler_perf_log(void) {}
+static void ralloc_free(void *p) { test_free(p); }
+static void isl_device_init(struct isl_device *d, const struct intel_device_info *i) { (void)d; assert(i->verx10 == 125); }
+static bool intel_needs_workaround(const struct intel_device_info *i, uint64_t id) { (void)i; assert(id == 14019708328); return true; }
+static void anv_physical_device_init_va_ranges(struct anv_physical_device *d)
+{ assert(d->gtt_size == (1ull << 48) && d->page_size == 4096); layouts++; }
+static VkResult anv_physical_device_init_uuids(struct anv_physical_device *d)
+{ (void)d; return failure == 6 ? -1 : VK_SUCCESS; }
+static void get_properties(const struct anv_physical_device *d, struct vk_properties *p)
+{ assert(d->compiler && layouts); p->apiVersion = 999; properties++; }
+static void gfx125_init_physical_device_state(struct anv_physical_device *d) { (void)d; generations++; }
+static void gfx125_init_instructions(struct anv_physical_device *d) { (void)d; generations++; }
+#define calloc(count, size) test_calloc(count, size)
+#define free(pointer) test_free(pointer)
+#include "../anv_native_physical.c"
+#undef calloc
+#undef free
+int main(void)
+{
+   for (failure = 0; failure < 10; failure++) {
+      allocations = live = bases = drircs = layouts = properties = generations = 0;
+      struct anv_instance instance = {.native_owner = &failure, .native_info = {
+         .kmd_type = INTEL_KMD_TYPE_ALUMINOS, .verx10 = 125, .gtt_size = 1ull << 48,
+         .mem.sram.mappable = {.size = 1ull << 30, .free = 1ull << 29},
+      }};
+      struct list_head *head = &instance.vk.physical_devices.list;
+      head->next = head->prev = head;
+      if (failure == 7) instance.native_owner = NULL;
+      if (failure == 8) instance.native_info.kmd_type = -1;
+      if (failure == 9) instance.native_info.verx10 = 200;
+      VkResult result = aluminos_anv_enumerate(&instance.vk);
+      if (failure) {
+         assert(result != VK_SUCCESS && head->next == head && head->prev == head);
+         assert(!live && !bases && !drircs && !properties && !generations);
+         if (failure >= 7) assert(!allocations);
+         continue;
+      }
+      assert(result == VK_SUCCESS && live == 3 && bases == 1 && drircs == 1 && generations == 2);
+      struct anv_physical_device *d = container_of(head->next, struct anv_physical_device, vk.link);
+      assert(head->next == head->prev && d->instance == &instance && d->local_fd == -1 && d->master_fd == -1);
+      assert(d->memory.heap_count == 1 && d->memory.heaps[0].size == (1ull << 30));
+      assert(d->memory.type_count == 2 && d->memory.types[0].propertyFlags == 15);
+      assert(!d->memory.types[0].dynamic_visible && d->memory.types[1].dynamic_visible);
+      assert(d->memory.default_buffer_mem_types == 1 && d->memory.dynamic_visible_mem_types == 2);
+      assert(d->queue.family_count == 1 && d->queue.families[0].queueCount == 1 && d->queue.families[0].queueFlags == 7);
+      assert(d->vk.supported_sync_types[0] == &aluminos_nvk_sync_type && !d->vk.supported_sync_types[1]);
+      assert(d->vk.properties.apiVersion == VK_API_VERSION_1_0 && !d->vk.supported_features && !d->vk.supported_extensions);
+      assert(!d->uses_relocs && d->rt_change_needs_flush && d->isl_dev.requires_padding && !d->has_scratch_page);
+      head->next = head->prev = head; /* Mesa instance unlinks before destroy. */
+      anv_physical_device_destroy(&d->vk);
+      assert(!live && !bases && !drircs);
+   }
+   return 0;
+}

@@ -156,6 +156,11 @@ def publish(stage):
     print('Published system image: '+str(current),flush=True)
 
 def run_system(config, application, timeout):
+    import intel_gpu_fixture
+    if intel_gpu_fixture.enabled() and (config['graphics']!='nvidia' or application not in ('browser','intel-offscreen')):
+        raise ValueError('Intel physical qualification requires the NVIDIA browser system runner')
+    if application=='intel-offscreen' and not intel_gpu_fixture.enabled():
+        raise ValueError('Intel offscreen requires an admitted Intel GPU')
     if config['graphics'] == 'virtio':
         from system_vm import run as run_virtual
         return run_virtual(ROOT, config, application, timeout)
@@ -171,6 +176,7 @@ def run_system(config, application, timeout):
     nvme_fixture.enabled()  # Validate runtime selection before privilege transition.
     if command[2]!='env': command.insert(2,'env')
     command.insert(3,'ALUMINOS_NVME='+os.environ.get('ALUMINOS_NVME','0'))
+    command.insert(4,'ALUMINOS_INTEL_GPU='+os.environ.get('ALUMINOS_INTEL_GPU','0'))
     if os.environ.get('ALUMINOS_QEMU_PINNING'): command += ['--pinning', os.environ['ALUMINOS_QEMU_PINNING']]
     if os.environ.get('ALUMINOS_EXT4_READ_DIAGNOSTIC', '0') == '1': command.append('--ext4-read-diagnostic')
     if application == 'vkquake':
@@ -178,6 +184,9 @@ def run_system(config, application, timeout):
                     '--game-vsync', os.environ.get('ALUMINOS_VKQUAKE_VSYNC', '1'),
                     '--game-gpu-timing', os.environ.get('ALUMINOS_VKQUAKE_GPU_TIMING', '0')]
         if os.environ.get('ALUMINOS_VKQUAKE_OBSERVE', '0') == '1': command.append('--game-observe')
+    elif application=='intel-offscreen':
+        command.append('--intel-offscreen')
+        if os.environ.get('ALUMINOS_VFIO_CYCLES'):command += ['--cycles',os.environ['ALUMINOS_VFIO_CYCLES']]
     else:
         command.append('--browser')
         for suffix, option in [('PROFILE','--browser-profile'), ('VIDEO','--browser-video'),
@@ -204,7 +213,7 @@ if __name__=='__main__':
     parser.add_argument('action', choices=('build', 'publish', 'run'))
     parser.add_argument('directory', nargs='?', type=Path)
     parser.add_argument('--machine', required=True)
-    parser.add_argument('--application', default='browser', choices=('browser', 'vkquake'))
+    parser.add_argument('--application', default='browser', choices=('browser', 'vkquake','intel-offscreen'))
     parser.add_argument('--timeout', type=int, default=120)
     args = parser.parse_args()
     MACHINE = args.machine

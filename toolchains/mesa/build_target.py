@@ -21,6 +21,8 @@ from target_nak_rust import run as build_nak_rust
 from target_nil import run as build_nil
 from build_host import run as build_host
 from target_nvk import run as build_nvk, native_fourcc
+from target_intel_device import run as build_intel_device
+from target_anv import run as build_anv, native_address_header
 
 
 def verify_machines(output, count, arch="x86_64"):
@@ -43,6 +45,64 @@ def verify_native_bundle(members):
         raise ValueError('native Cargo NAK artifact lacks bundled compiler C objects')
 
 
+INTEL_ARCHIVES = (
+    'src/intel/compiler/brw/libintel_compiler.a',
+    'src/intel/compiler/jay/libintel_compiler_jay.a',
+    'src/intel/compiler/gen/libintel_compiler_gen.a',
+    'src/intel/compiler/libintel_compiler_nir.a',
+    'src/intel/isl/libisl.a',
+    # Meson link_with does not merge these helpers into the static ISL archive.
+    *(f'src/intel/isl/libisl_per_hw_ver{version}.a'
+      for version in (40, 50, 60, 70, 75, 80, 90, 110, 120, 125, 200, 300, 350)),
+    'src/intel/isl/libisl_tiled_memcpy.a',
+    'src/intel/isl/libisl_tiled_memcpy_sse41.a',
+    'src/intel/mda/libmda.a',
+    'src/intel/decoder/libintel_decoder.a',
+    'src/intel/decoder/libintel_decoder_gen.a',
+    'src/intel/blorp/libblorp.a',
+    'src/intel/shaders/libintel_shaders.a',
+)
+
+
+def enable_intel_compiler(meson):
+    anchor = 'with_any_intel = [\n'
+    if meson.count(anchor) != 1:
+        raise ValueError('Mesa Intel compiler admission changed')
+    return meson.replace(anchor, anchor + "  host_machine.system() == 'aluminos',\n")
+
+
+def enable_intel_native_shaders(text):
+    # Native ANV uses Mesa's real BLORP and internal CL/NIR kernels. This does
+    # not enable the Linux Vulkan driver or its winsys.
+    for condition, directory in (
+        ('with_intel_hasvk or with_intel_vk or with_gallium_crocus or with_gallium_iris', 'blorp'),
+        ('with_intel_vk or with_gallium_iris', 'shaders'),
+    ):
+        anchor = "if " + condition + "\n  subdir('" + directory + "')"
+        if text.count(anchor) != 1:
+            raise ValueError('Intel shader subdirectory admission changed')
+        text = text.replace(anchor, "if host_machine.system() == 'aluminos' or " + condition +
+                            "\n  subdir('" + directory + "')")
+    return text
+
+
+def native_isl_drm(text, drm):
+    # ISL uses only the legacy tiling enum values, not the i915 ioctl ABI.
+    anchor = '#include "drm-uapi/i915_drm.h"'
+    if text.count(anchor) != 1:
+        raise ValueError('ISL DRM include changed')
+    names = set(re.findall(r'\bI915_TILING_[A-Z0-9_]+\b', text))
+    if names != {'I915_TILING_NONE', 'I915_TILING_X', 'I915_TILING_Y'}:
+        raise ValueError('ISL tiling contract changed')
+    constants = []
+    for name in sorted(names):
+        values = re.findall(r'^#define\s+' + name + r'\s+(\d+)\s*$', drm, re.MULTILINE)
+        if len(values) != 1:
+            raise ValueError('missing or ambiguous i915 tiling constant: ' + name)
+        constants.append('#define ' + name + ' ' + values[0])
+    return text.replace(anchor, '\n'.join(constants))
+
+
 def run(work, sdk):
     work.mkdir(parents=True, exist_ok=True)
     pin = json.loads(Path(__file__).with_name('sources.json').read_text())['mesa']
@@ -59,12 +119,25 @@ def run(work, sdk):
         stream.seek(0)
         with tarfile.open(fileobj=stream, mode='r:*') as tar:
             meson = tar.extractfile(archive_root(pin) + '/meson.build').read().decode()
+            intel_meson = tar.extractfile(archive_root(pin) + '/src/intel/meson.build').read().decode()
+            intel_gem = tar.extractfile(archive_root(pin) + '/src/intel/common/intel_gem.h').read().decode()
+            intel_decoder = tar.extractfile(archive_root(pin) + '/src/intel/decoder/intel_batch_decoder.c').read().decode()
             image_sources = {n: tar.extractfile(archive_root(pin) + '/src/vulkan/runtime/' + n).read().decode()
                              for n in ('vk_image.c', 'vk_image.h')}
             fourcc = tar.extractfile(archive_root(pin) + '/include/drm-uapi/drm_fourcc.h').read().decode()
+            isl_drm = tar.extractfile(archive_root(pin) + '/src/intel/isl/isl_drm.c').read().decode()
+            i915_drm = tar.extractfile(archive_root(pin) + '/include/drm-uapi/i915_drm.h').read().decode()
             log = tar.extractfile(archive_root(pin) + '/src/util/log.c').read().decode()
             native_sources = {name: tar.extractfile(archive_root(pin) + '/src/util/' + name).read().decode()
                               for name in ('os_time.c', 'os_misc.c')}
+    write_changed(source / 'src/intel/common/intel_native_address.h', native_address_header(intel_gem).encode())
+    decoder_header = '#include "intel/common/intel_gem.h"'
+    if intel_decoder.count(decoder_header) != 1:
+        raise ValueError('Intel batch decoder address include changed')
+    write_changed(source / 'src/intel/decoder/intel_batch_decoder.c',
+                  intel_decoder.replace(decoder_header, '#include "intel/common/intel_native_address.h"').encode())
+    write_changed(source / 'src/intel/meson.build', enable_intel_native_shaders(intel_meson).encode())
+    write_changed(source / 'src/intel/isl/isl_drm.c', native_isl_drm(isl_drm, i915_drm).encode())
     for name, text in image_sources.items():
         text = text.replace('#if DETECT_OS_LINUX || DETECT_OS_BSD',
                             '#if DETECT_OS_LINUX || DETECT_OS_BSD || defined(__aluminos__)')
@@ -98,6 +171,7 @@ def run(work, sdk):
     meson = meson.replace(old, "# check for dl support\ndep_dl = null_dep\nif not ['windows', 'aluminos'].contains(host_machine.system())")
     meson = meson.replace('with_any_vk = _vulkan_drivers.length() != 0',
                           "with_any_vk = _vulkan_drivers.length() != 0 or host_machine.system() == 'aluminos'")
+    meson = enable_intel_compiler(meson)
     meson = meson.replace('with_gfx_compute = [\n', "with_gfx_compute = [\n  host_machine.system() == 'aluminos',\n")
     if (source / 'meson.build').read_text() != meson:
         (source / 'meson.build').write_text(meson)
@@ -107,7 +181,8 @@ def run(work, sdk):
         'CPATH', 'C_INCLUDE_PATH', 'CPLUS_INCLUDE_PATH', 'LIBRARY_PATH', 'CFLAGS',
         'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS', 'CMAKE_PREFIX_PATH', 'PYTHONPATH')}
     env.update(ALUMINOS_LLVM=str(llvm), LIBCLANG_PATH=str(llvm.parent/'lib'),
-               PATH=':'.join(str(path) for path in (work / 'host-python/bin', sdk / 'host-browser/bin',
+               PATH=':'.join(str(path) for path in (work / 'host-python/bin', work / 'host-build/src/compiler/clc',
+                                                 work / 'host-build/src/compiler/spirv', sdk / 'host-browser/bin',
                                                  sdk / 'link-driver', llvm)) + ':' + os.environ['PATH'],
                LD_LIBRARY_PATH=str(sdk / ('host/usr/lib/' + platform.machine() + '-linux-gnu')),
                PKG_CONFIG_SYSROOT_DIR=str(sysroot), PKG_CONFIG_PATH='',
@@ -160,9 +235,9 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
                         '-Dgallium-drivers=', '-Dvulkan-drivers=', '-Dplatforms=',
                         '-Dglx=disabled', '-Degl=disabled', '-Dopengl=false', '-Dgles1=disabled',
                         '-Dgles2=disabled', '-Dgbm=disabled', '-Dbuild-tests=false',
-                        '-Dmesa-clc=auto', '-Dllvm=disabled', '-Dshader-cache=disabled'], env=env, check=True)
+                        '-Dmesa-clc=system', '-Dllvm=disabled', '-Dshader-cache=disabled'], env=env, check=True)
     subprocess.run(['python3', '-m', 'mesonbuild.mesonmain', 'configure', str(build),
-                    '-Dxmlconfig=disabled', '-Dvideo-codecs=h264dec'], env=env, check=True)
+                    '-Dxmlconfig=disabled', '-Dvideo-codecs=h264dec', '-Dintel-elk=false', '-Dmesa-clc=system'], env=env, check=True)
     subprocess.run(['ninja', '-C', str(build), '-j4', 'src/compiler/nir/libnir.a',
                     'src/compiler/spirv/libvtn.a', 'src/util/libxmlconfig.a', 'src/util/blake3/libblake3.a',
                     'src/compiler/libcompiler.a', 'src/util/libmesa_util.a',
@@ -171,6 +246,11 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
                     'src/vulkan/util/libvulkan_util.a', 'src/vulkan/runtime/libvulkan_lite_runtime.a',
                     'src/vulkan/runtime/libvulkan_runtime.a', 'src/vulkan/runtime/libvulkan_instance.a',
                     'src/vulkan/wsi/libvulkan_wsi.a', 'src/git_sha1.h'], env=env, check=True)
+    # Compile the modern Intel backend against the same freestanding SDK and
+    # pinned Mesa revision as NVK. Linux KMD/device opening is not linked here.
+    subprocess.run(['ninja', '-C', str(build), '-j4', *INTEL_ARCHIVES], env=env, check=True)
+    build_intel_device(work, sdk, env)
+    build_anv(work, sdk, env)
     build_bindings(work, sdk, env)
     build_nak_c(work, sdk, env)
     build_nvk(work, sdk, env)
@@ -180,10 +260,13 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
     dispatch = work / 'target-dispatch'
     dispatch.mkdir(exist_ok=True)
     for relative in ('target-nvk/libnvk.a',
+                     'target-intel-device/libintel_native_device.a',
+                     'target-anv/libanv_native_frontend.a',
                      'target-build/src/vulkan/runtime/libvulkan_lite_runtime.a',
                      'target-build/src/vulkan/runtime/libvulkan_instance.a',
                      'target-build/src/vulkan/runtime/libvulkan_runtime.a',
-                     'target-build/src/vulkan/util/libvulkan_util.a'):
+                     'target-build/src/vulkan/util/libvulkan_util.a',
+                     *('target-build/' + name for name in INTEL_ARCHIVES)):
         original = work / relative
         destination = dispatch / original.name
         temporary = destination.with_suffix('.tmp.a')
@@ -197,6 +280,32 @@ cpp_link_args = ['-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-e,main']
             raise ValueError('dispatch archive must own its object bytes')
         write_changed(destination, data)
         temporary.unlink()
+    # Admit actual compiler implementations, not empty/stub archives or host
+    # objects. These are build artifacts; no GPU execution is claimed here.
+    intel_receipt = {}
+    for relative in (*INTEL_ARCHIVES, 'libintel_native_device.a', 'libanv_native_frontend.a'):
+        archive = dispatch / Path(relative).name
+        members = subprocess.check_output([str(llvm / 'llvm-ar'), 't', str(archive)], env=env, text=True).splitlines()
+        headers = subprocess.check_output([str(llvm / 'llvm-readelf'), '-h', str(archive)], env=env, text=True)
+        verify_machines(headers, len(members))
+        intel_receipt[archive.name] = dict(objects=len(members), sha256=hashlib.sha256(archive.read_bytes()).hexdigest())
+    for name, required in {
+        'libintel_compiler.a': ['brw_compile_vs', 'brw_compile_fs', 'brw_compiler_create'],
+        'libintel_compiler_jay.a': ['jay_compile'],
+        'libintel_compiler_nir.a': ['intel_nir_lower_printf'],
+        'libisl.a': ['isl_surf_init_s'],
+        'libintel_native_device.a': ['aluminos_intel_device_info'],
+        'libanv_native_frontend.a': ['aluminos_anv_create_instance', 'anv_CreateBuffer',
+                                    'anv_CreateImage', 'anv_shader_create', 'gfx125_init_device_state',
+                                    'aluminos_anv_enumerate', 'anv_physical_device_destroy',
+                                    'aluminos_anv_queue_exec_locked', 'aluminos_anv_queue_exec_async',
+                                    'anv_cmd_buffer_chain_command_buffers'],
+    }.items():
+        symbols = subprocess.check_output([str(llvm / 'llvm-nm'), '--format=posix', str(dispatch / name)], env=env, text=True)
+        verify_symbols(symbols, required)
+    write_changed(work / 'target-intel-compiler.json',
+                  (json.dumps(dict(revision=pin['revision'], target='x86_64-unknown-aluminos',
+                                   archives=intel_receipt, gpu_execution=False), indent=2) + '\n').encode())
     build_nak_bindings(work, env)
     build_nak_rust(work, env)
     build_nil(work, sdk, env)
@@ -268,7 +377,7 @@ if __name__ == '__main__':
     work=args.work.resolve();sdk=args.sdk.resolve()
     # Unchanged Mesa must not reconfigure Meson, unpack sources, regenerate
     # bindings or enumerate every archive symbol during a kernel-only edit.
-    directories={'target-build','target-nvk','target-dispatch','target-nak-c'}
+    directories={'target-build','target-nvk','target-dispatch','target-nak-c','target-intel-device','target-anv'}
     # The same manifests consumed by native/build.rs own the generated Rust
     # roots; adding a crate cannot silently omit its outputs from invalidation.
     directories.update(path.read_text().strip()
@@ -278,5 +387,5 @@ if __name__ == '__main__':
            root/'arch/x86_64/x86_64-unknown-none.json',root/'rust-toolchain.toml',
            root/'Cargo.toml',root/'Cargo.lock',root/'.cargo'],
           lambda: run(work,sdk),
-          lambda _: [work/name for name in sorted(directories)]+[work/'target-compiler-result.json'],
+          lambda _: [work/name for name in sorted(directories)]+[work/'target-compiler-result.json',work/'target-intel-compiler.json'],
           dependency=outputs([sdk/'sysroots',sdk/'host/usr/lib/llvm-19/bin']))

@@ -177,6 +177,26 @@ mod nvidia_gpu_va;
 mod nvidia_gpu_vram;
 #[cfg(feature = "test-nvidia")]
 mod nvidia_gpu_bindings;
+mod intel_gpu;
+mod intel_gt;
+mod intel_irq;
+mod intel_ggtt;
+mod intel_memory;
+mod shutdown_chord;
+#[cfg(feature="test-vkquake")]
+mod intel_application;
+mod intel_guc_firmware;
+mod intel_guc_boot;
+mod intel_guc_mmio;
+mod intel_guc_ct_setup;
+mod intel_guc_ct;
+mod intel_hwconfig;
+mod intel_topology;
+mod intel_ppgtt;
+mod intel_lrc;
+mod intel_rcs;
+mod intel_guc_transport;
+mod intel_guc_upload;
 mod nvidia_ce;
 mod nvidia_gr;
 mod nvidia_video;
@@ -1048,11 +1068,18 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 namespace.block.take().expect("system root transport"),namespace.block_source.take().expect("system root IRQ source"),host)
                 .unwrap_or_else(|reason|application_runtime::fatal(reason));
             #[cfg(all(feature="test-browser",feature="test-vkquake"))]
+            if launch.as_ref().expect("launch proof").application()==application::Application::IntelOffscreen {
+                unsafe {cxx_guest::run(host,frames,cxx_image,
+                    cxx_guest::Graphics::Intel(namespace.intel.take().expect("selected Intel owner")),
+                    system_root,smp_prepared,namespace.inputs.take().expect("system input"),
+                    core::mem::take(&mut namespace.nvme))}
+            }
+            #[cfg(all(feature="test-browser",feature="test-vkquake"))]
             if launch.as_ref().expect("launch proof").application()==application::Application::VkQuake {
                 // One boot ELF and one native ABI. The session request chooses
                 // its initial application after the same device admission.
                 unsafe {cxx_guest::run(host,frames,cxx_image,
-                    namespace.nvidia_display.take().expect("system GPU"),
+                    namespace.nvidia_display.take().expect("system GPU").into(),
                     system_root,smp_prepared,
                     namespace.inputs.take().expect("system input"),core::mem::take(&mut namespace.nvme))}
             }
@@ -1109,7 +1136,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 // This runs after authenticated
                 // HTTPS, outside Host callbacks/catch scopes and all masks.
                 cxx_guest::run(host, frames, cxx_image,
-                    #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))] namespace.nvidia_display.take().expect("Mesa GPU owner"),
+                    #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))] namespace.nvidia_display.take().expect("Mesa GPU owner").into(),
                     #[cfg(feature="test-cxx-ext4")] system_root,
                     #[cfg(feature="test-cxx-threads")] smp_prepared,
                     #[cfg(feature="test-vkquake")] namespace.inputs.take().expect("application inputs"),

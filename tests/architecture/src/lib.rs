@@ -1,6 +1,8 @@
 //! Host-only integration of production architectural predicates and boot contracts.
 extern crate alloc;
 #[cfg(test)]
+mod intel_guc_tests;
+#[cfg(test)]
 #[path = "../../../kernel/src/ext4_read_contract.rs"]
 mod ext4_read_contract;
 #[cfg(test)]
@@ -156,3 +158,7 @@ mod service_publication;
 
 #[cfg(test)]
 mod board {pub const CXX_LARGE_BOOT_ARENA:bool=false;}
+
+#[cfg(test)]
+#[path = "../../../kernel/src/shutdown_chord.rs"]
+mod shutdown_chord;

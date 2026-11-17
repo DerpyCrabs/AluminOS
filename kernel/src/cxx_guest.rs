@@ -245,6 +245,13 @@ fn scheduler_access(scheduler:&'static NativeScheduler)->crate::personality_back
     #[cfg(not(feature="test-cxx-threads"))] {scheduler.into()}
 }
 
+#[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))]
+pub enum Graphics{Nvidia(crate::nvidia_probe::RetainedDisplay),Intel(crate::intel_memory::Retained)}
+#[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))]
+impl From<crate::nvidia_probe::RetainedDisplay> for Graphics{
+    fn from(gpu:crate::nvidia_probe::RetainedDisplay)->Self{Self::Nvidia(gpu)}
+}
+
 /// Bootstrap foreground CPU, real permanent Host/Frames, initialized FP and
 /// completed component unwind smoke. Prepared comes from this exact boot ELF.
 /// No outer mask, callback, catch scope, prior C++/TLS initialization or scheduler.
@@ -254,12 +261,16 @@ fn scheduler_access(scheduler:&'static NativeScheduler)->crate::personality_back
 pub unsafe fn run(
     host: &'static BootstrapHost, frames: &'static Frames,
     prepared: arch::cxx_image::Prepared,
-    #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))] gpu:crate::nvidia_probe::RetainedDisplay,
+    #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))] gpu:Graphics,
     #[cfg(feature="test-cxx-ext4")] disk:crate::ext4_mount::MountedRoot,
     #[cfg(feature="test-cxx-threads")] smp_prepared:arch::smp::Prepared,
     #[cfg(feature="test-vkquake")] inputs:alloc::vec::Vec<crate::input_device::NativeInput>,
     #[cfg(feature="native-smp")] nvme:alloc::vec::Vec<crate::nvme_device::NativeNvme>,
 ) -> ! {
+    #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))]
+    let offscreen=matches!(&gpu,Graphics::Intel(_));
+    #[cfg(not(any(feature="test-mesa-nvidia",feature="test-vkquake")))]
+    let offscreen=false;
     let setup = Mask::new(host);
     if !context_ok() || !crate::component_runtime::native_threads_allowed() { fatal(); }
     mapping_smoke(host, frames);
@@ -387,8 +398,7 @@ pub unsafe fn run(
             crate::ext4_read_diagnostic::run(disk_diagnostic);
             #[cfg(feature="test-mesa")]
             crate::mesa_guest::run(scheduler,
-                #[cfg(feature="test-mesa-nvidia")] gpu);
-            #[cfg(feature="test-vkquake")] crate::native_application::start(Box::new(gpu),inputs,frames);
+                #[cfg(feature="test-mesa-nvidia")] match gpu{Graphics::Nvidia(gpu)=>gpu,_=>panic!("Mesa NVIDIA qualification requires NVIDIA")});
             stage("entry");
             // Mesa qualification is a complete GPU/compiler profile. Running
             // the full browser fixture afterward changes its memory/workload
@@ -396,10 +406,16 @@ pub unsafe fn run(
             #[cfg(all(not(feature="test-mesa"),not(feature="test-vkquake")))]
             let result = unsafe { aluminos_native_entry_v1() };
             #[cfg(feature="test-vkquake")]
-            let result = unsafe { aluminos_vkquake_entry_v1() };
+            let result = match gpu {
+                Graphics::Nvidia(gpu)=>{
+                    crate::native_application::start(Box::new(gpu),inputs,frames);
+                    let result=unsafe { aluminos_vkquake_entry_v1() };
+                    crate::native_application::stop();result
+                },
+                Graphics::Intel(gpu)=>{crate::intel_application::run(gpu,inputs,frames);0},
+            };
             #[cfg(feature="test-mesa")]
             let result = 0;
-            #[cfg(feature="test-vkquake")] crate::native_application::stop();
             #[cfg(feature="test-cxx-threads")]
             child_threads::quiescent();
             stage("fini");
@@ -481,7 +497,7 @@ pub unsafe fn run(
     require(unsafe { backend.unregister_joined_task(handle.id()) });
     if !with_console(|c| {
         writeln!(c, "AluminOS: CXX entry=0 constructors={constructors} tls={tls_bytes} thread={tid} returned=true").ok();
-        writeln!(c, "AluminOS: DISPLAY ready width=1024 height=768").ok();
+        if !offscreen{writeln!(c, "AluminOS: DISPLAY ready width=1024 height=768").ok();}
         writeln!(c, "AluminOS: TEST PASS").ok();
         c.drain().ok();
     }) { fatal(); }

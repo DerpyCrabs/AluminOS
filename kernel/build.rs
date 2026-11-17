@@ -14,6 +14,7 @@ fn main() {
         env::vars().filter_map(|(name, _)| name.strip_prefix("CARGO_FEATURE_").map(str::to_owned)),
     ).unwrap_or_else(|error| panic!("{error}"));
     nvidia_firmware();
+    intel_firmware();
     println!("cargo:rerun-if-env-changed=ALUMINOS_NAK_IMAGE");
     if env::var_os("CARGO_FEATURE_TEST_NVIDIA_COMPUTE").is_some() {
         let path=PathBuf::from(env::var_os("ALUMINOS_NAK_IMAGE").expect("NAK compiler artifact required"));
@@ -318,6 +319,22 @@ fn derp_library(){
         assert!(command.arg(&output).status().expect("native library authentication").success(),"native library bundle rejected");
     }
     println!("cargo:rustc-env=ALUMINOS_DERP_LIBRARY_TABLE={}",output.display());
+}
+
+fn intel_firmware() {
+    let root=PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("..");
+    let script=root.join("scripts/prepare-intel-firmware.py");
+    let cache=root.join("target/intel/firmware/70.53.0");
+    let output=PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    println!("cargo:rerun-if-changed={}",script.display());
+    let status=std::process::Command::new("python3").arg(script)
+        .arg("--cache").arg(&cache).arg("--output").arg(&output)
+        .status().expect("prepare pinned Intel GuC firmware");
+    assert!(status.success(),"Intel GuC firmware preparation failed");
+    for name in ["mtl-guc-70.53.0.bin","LICENSE.i915"] {
+        println!("cargo:rerun-if-changed={}",cache.join(name).display());
+        println!("cargo:rerun-if-changed={}",output.join(name).display());
+    }
 }
 
 fn nvidia_firmware() {

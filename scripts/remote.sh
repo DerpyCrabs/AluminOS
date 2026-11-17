@@ -10,9 +10,11 @@ image_case=
 machine=
 qemu_pinning=
 runner_override=
+gpu_selection=
 while (($#)); do
     case "$1" in
         --machine) machine=${2:?missing machine}; shift 2 ;;
+        --gpu) gpu_selection=${2:?missing GPU selection}; shift 2 ;;
         --target) target=${2:?missing target}; shift 2 ;;
         --case) image_case=${2:?missing case}; shift 2 ;;
         --timeout) timeout=${2:?missing timeout}; shift 2 ;;
@@ -21,6 +23,12 @@ while (($#)); do
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+if [[ -n "$gpu_selection" ]]; then
+    if [[ "$action" != run || "$machine" != mind || ( "$gpu_selection" != nvidia && "$gpu_selection" != intel ) ]]; then
+        echo '--gpu requires run --machine mind and nvidia or intel' >&2; exit 2
+    fi
+    if [[ "$gpu_selection" == intel ]]; then export ALUMINOS_INTEL_GPU=1; else export ALUMINOS_INTEL_GPU=0; fi
+fi
 # Machine inventory supplies hardware; the same dispatcher handles every runner.
 if [[ "$action" == build || "$action" == run ]]; then
     [[ -n "$machine" && "$target" == all && -z "$runner_override" ]] || { echo 'build/run require --machine; architecture and runner come from inventory' >&2; exit 2; }
@@ -29,13 +37,16 @@ if [[ "$action" == build || "$action" == run ]]; then
     graphics=$(python3 "$root/scripts/machine_config.py" "$machine" graphics)
     if [[ "$action" == build && -n "$image_case" ]]; then echo 'select applications at runtime, not during build' >&2; exit 2; fi
     if [[ "$action" == run ]]; then
-        case "$image_case" in ""|browser|browser-nvidia) image_case=browser ;; vkquake) ;; *) echo 'unknown runtime application' >&2; exit 2 ;; esac
+        case "$image_case" in ""|browser|browser-nvidia) image_case=browser ;; vkquake|intel-offscreen) ;; *) echo 'unknown runtime application' >&2; exit 2 ;; esac
     fi
 elif [[ -n "$machine" ]]; then
     target=$(python3 "$root/scripts/machine_config.py" "$machine" arch)
     runner_override=$(python3 "$root/scripts/machine_config.py" "$machine" runner)
 fi
-case "$action" in usb-audio-sink-check|usbip-fixture-check|qemu-usb-build|usb-fixture-check|usb-fixture-prepare|system-check|quake-linux|quake-linux-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|build|run|host-test|arch-check) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
+case "$action" in intel-gpu-check|intel-gpu-prepare|intel-gpu-test|usb-audio-sink-check|usbip-fixture-check|qemu-usb-build|usb-fixture-check|usb-fixture-prepare|system-check|quake-linux|quake-linux-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|build|run|host-test|arch-check) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
+if [[ ( "$action" == intel-gpu-check || "$action" == intel-gpu-prepare ) && ( "$machine" != mind || -n "$image_case" ) ]]; then
+    echo 'Intel hardware qualification requires --machine mind without --case' >&2; exit 2
+fi
 if [[ "$action" == usb-fixture-* && ( -z "$machine" || -n "$image_case" ) ]]; then
     echo 'usb-fixture-prepare requires --machine without --case' >&2; exit 2
 fi
@@ -61,7 +72,7 @@ if [[ -n "$runner_override" ]]; then
     else echo 'ARM runners are spark-1/2/3; x86 execution uses mind' >&2; exit 2
     fi
 fi
-case "$image_case" in ""|vkquake|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|cxx-ext4|profile-ext4|browser-ext4|git-ext4|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp|browser-speedometer-smp|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|ext4-namespace|ext4-read|ext4-replay|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
+case "$image_case" in ""|intel-offscreen|vkquake|nvidia|nvidia-retained|mesa-nvidia|browser-nvidia|smp|smp-topology|smp-runtime|smp-deadlines|smp-memory|smp-scheduler|smp-personality|smp-host|smp-foreign|smp-http-stress|smp-browser-owner|pass|fail|component-fatal|capacity|malformed-table|memory-post|write-text|write-rodata|execute-data|retired-alias|display|primary-idle|input|threads|text|network|cxx|cxx-ext4|profile-ext4|browser-ext4|git-ext4|browser|browser-smp|browser-google|browser-speedometer|browser-google-smp|browser-speedometer-smp|mapping-benchmark|memory-compare|owner-ledger|audio|browser-audio|browser-scanout|browser-gpu|browser-gpu-smp|browser-desktop-media|ext4-namespace|ext4-read|ext4-replay|block|block-ro|block-short-used|block-bad-used-id|block-timeout) ;; *) echo 'Invalid image case' >&2; exit 2 ;; esac
 if [[ ( "$image_case" == nvidia || "$image_case" == nvidia-retained || "$image_case" == browser-nvidia || "$image_case" == mesa-nvidia || "$image_case" == vkquake ) && ( "$action" != build && "$action" != run && "$action" != host-test ) ]]; then
     echo 'nvidia requires explicit x86_64 build, run or host-test' >&2; exit 2
 fi
@@ -71,11 +82,11 @@ case "$image_case:$target" in
     audio:all|browser-audio:all|browser-gpu:all|browser-desktop-media:all|block:all|block-ro:all|block-short-used:all|block-bad-used-id:all|block-timeout:all) echo 'Selected profile requires one explicit architecture' >&2; exit 2 ;;
 esac
 [[ "$timeout" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid timeout' >&2; exit 2; }
-if [[ ( "$action" == vfio || "$action" == vfio-setup || ( "$action" == run && ( "$image_case" == browser || "$image_case" == vkquake ) ) ) && ( ${#timeout} -gt 3 || "$timeout" -gt 300 ) ]]; then
+if [[ ( "$action" == vfio || "$action" == vfio-setup || ( "$action" == run && ( "$image_case" == browser || "$image_case" == vkquake || "$image_case" == intel-offscreen ) ) ) && ( ${#timeout} -gt 3 || "$timeout" -gt 300 ) ]]; then
     echo 'VFIO timeout must be 1..300 seconds per cycle' >&2; exit 2
 fi
 if [[ -n ${ALUMINOS_VFIO_CYCLES:-} ]]; then
-    if [[ "$action" != run || "$image_case" != browser || ! "$ALUMINOS_VFIO_CYCLES" =~ ^[12]$ ]]; then
+    if [[ "$action" != run || ( "$image_case" != browser && "$image_case" != intel-offscreen ) || ! "$ALUMINOS_VFIO_CYCLES" =~ ^[12]$ ]]; then
         echo 'ALUMINOS_VFIO_CYCLES requires browser-nvidia run and 1 or 2' >&2; exit 2
     fi
     if [[ ${ALUMINOS_VFIO_BROWSER_OBSERVE:-0} == 1 && "$ALUMINOS_VFIO_CYCLES" != 1 ]]; then
@@ -134,7 +145,7 @@ run_one() (
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs" "$machine"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_INTEL_GPU ALUMINOS_INTEL_SUBMISSION ALUMINOS_NVME ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument
@@ -174,6 +185,19 @@ if [[ "$2" == ext4-check ]]; then
 fi
 if [[ "$2" == fs-bench ]]; then
     exec python3 toolchains/fs-bench/run.py --timeout "$4"
+fi
+if [[ "$2" == intel-gpu-check || "$2" == intel-gpu-prepare || "$2" == intel-gpu-test ]]; then
+    python3 -B toolchains/mesa/test_target.py
+    python3 -B scripts/test-intel-firmware.py
+    python3 -B scripts/test-intel-gpu-probe.py
+    python3 -B scripts/test-machine.py
+    python3 -B scripts/test-vfio-gpu.py
+    python3 -B tests/desktop-ux/test_trace_reader.py
+    cargo +nightly-2026-10-26 test -p aluminos-platform-tests --lib
+    if [[ "$2" == intel-gpu-test ]]; then exit; fi
+    igd_args=(--submission "${ALUMINOS_INTEL_SUBMISSION:-guc}")
+    if [[ "$2" == intel-gpu-prepare ]]; then igd_args+=(--prepare); fi
+    exec sudo -n python3 -B scripts/intel_gpu_probe.py --timeout "$4" "${igd_args[@]}"
 fi
 if [[ "$2" == usb-audio-sink-check ]]; then
     python3 -B scripts/test-usb-audio-sink.py --unit

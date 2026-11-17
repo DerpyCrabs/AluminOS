@@ -1995,6 +1995,14 @@ mod native {
             }
             self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::Nvme),stage)
         }
+        pub(crate) fn claim_intel_gpu_function(&self, root: &aluminos_acpi::pci::PciRoot,
+            f: &aluminos_pci::Function, _proof: &crate::boot_launch::VerifiedIntelGpu,
+            stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
+            if !crate::intel_gpu::supported(f) || root.segment()!=0 || root.base_bus()!=0 {
+                return Err(HostError::Denied);
+            }
+            self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::PcieFlr),stage)
+        }
         fn claim_function_inner(&self, root: &aluminos_acpi::pci::PciRoot,
             f: &aluminos_pci::Function, handoff: Option<crate::input_handoff::FirmwareHandoff<'_>>,
             parent: Option<&aluminos_pci::Function>, sibling: Option<&FunctionToken>, protocol_reset: Option<crate::pci_device::ProtocolReset>,
@@ -2102,7 +2110,13 @@ mod native {
                     } else {
                         ClaimStage::DmaOff
                     };
-                    if handoff.is_some() || parent.is_some() || protocol_reset.is_some() { translation_off(&mut c) } else { dma_off(&mut c) }
+                    if handoff.is_some() || parent.is_some() || protocol_reset.is_some() {
+                        if let Some(active)=crate::pci_device::active_translation(&mut c)? {
+                            *stage=ClaimStage::TranslationEnabled {offset:active.offset,capability:active.capability,control:active.control};
+                            return Err(HostError::Denied);
+                        }
+                        Ok(())
+                    } else { dma_off(&mut c) }
                 })();
                 if let Err(e) = identity {
                     s.leases.remove(lease)?;
@@ -2141,12 +2155,22 @@ mod native {
                 let token = FunctionToken(id);
                 let mut reset_proved = handoff.is_none() && parent.is_none() && protocol_reset.is_none();
                 let result = (|| {
-                    if let Some(kind) = protocol_reset {
+                    if protocol_reset==Some(crate::pci_device::ProtocolReset::PcieFlr) {
+                        *stage=ClaimStage::FunctionReset;
+                        crate::pci_device::function_reset(&mut c,||s.runtime.now_ns().map_err(runtime_error))?;
+                        reset_proved=true;
+                        dma_off(&mut c)?;
+                        for (i,bar) in f.bars.iter().enumerate() {
+                            if c.read(16+4*i,false)?!=*bar {return Err(HostError::Denied);}
+                        }
+                    }
+                    if let Some(kind @ (crate::pci_device::ProtocolReset::Xhci | crate::pci_device::ProtocolReset::Nvme)) = protocol_reset {
                         // Both protocols have their reset registers in BAR0's
                         // first page. Stop firmware DMA before resource sizing;
                         // quarantine unresolved root windows on any failure.
                         *stage=match kind {crate::pci_device::ProtocolReset::Xhci=>ClaimStage::UsbWindow,
-                            crate::pci_device::ProtocolReset::Nvme=>ClaimStage::NvmeWindow};
+                            crate::pci_device::ProtocolReset::Nvme=>ClaimStage::NvmeWindow,
+                            crate::pci_device::ProtocolReset::PcieFlr=>return Err(HostError::Invalid)};
                         if f.bars[0]&15!=4 {return Err(HostError::Denied);}
                         let bus=u64::from(f.bars[0]&!15)|(u64::from(f.bars[1])<<32);
                         let reset_bar=crate::pci_device::SizedBar {bus,bytes:4096};
@@ -2171,6 +2195,7 @@ mod native {
                                 *stage=ClaimStage::NvmeReset;
                                 crate::pci_device::reset_nvme(&mut mmio,||s.runtime.now_ns().map_err(runtime_error))?;
                             }
+                            crate::pci_device::ProtocolReset::PcieFlr=>return Err(HostError::Invalid),
                         }
                         reset_proved=true;
                         crate::pci_device::clear_bus_master(&mut c)?;
@@ -2282,14 +2307,15 @@ mod native {
                         // physical bring-up. VRAM apertures need no CPU alias.
                         // The initial PMC page fits the bounded mapping journal;
                         // the complete BAR remains reserved against other owners.
-                        if parent.is_some() && i != 0 { continue; }
+                        let physical_gpu=parent.is_some() || protocol_reset==Some(crate::pci_device::ProtocolReset::PcieFlr);
+                        if physical_gpu && i != 0 { continue; }
                         if let Some(window) = window {
                             let b = s.devices.get(id)?.bars[i].unwrap();
                             *stage = ClaimStage::BarMap;
                             let lease = s.map_with_window(
                                 &self.active,
                                 b.physical.start,
-                                usize::try_from(if parent.is_some() { 4096 } else { b.physical.bytes() })
+                                usize::try_from(if physical_gpu { 4096 } else { b.physical.bytes() })
                                     .map_err(|_| HostError::Invalid)?,
                                 Some(window),
                             )?;
@@ -2384,7 +2410,6 @@ mod native {
                 result
             })
         }
-        #[cfg(feature="test-nvidia")]
         pub(crate) fn device_enable_msi(&self,token:&FunctionToken)->Result<crate::pci_device::MsiRoute> {
             if crate::arch::runtime::current_cpu_index()!=Some(0) {return Err(HostError::Denied);}
             self.with(|s| {
@@ -2400,7 +2425,6 @@ mod native {
                 Ok(crate::pci_device::MsiRoute {source:token.0.get(),layout,binding})
             })
         }
-        #[cfg(feature="test-nvidia")]
         pub(crate) fn device_disable_msi(&self,token:&FunctionToken,route:&crate::pci_device::MsiRoute)->Result<()> {
             if route.source!=token.0.get() || crate::arch::runtime::current_cpu_index()!=Some(0) {return Err(HostError::Denied);}
             self.with(|s| {

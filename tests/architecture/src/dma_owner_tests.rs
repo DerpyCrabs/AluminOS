@@ -3,6 +3,24 @@
 mod dma;
 use aluminos_acpi::pci::{ResourceKind, Window};
 use dma::{Error, mapped_extent};
+#[test]
+fn nonsnooping_clean_never_reaches_another_owners_page() {
+    for shift in 2..=12 {
+        let line=1usize<<shift;
+        for pages in 1..=8 {
+            let range=dma::clean_range(0x10000,pages*4096,line).unwrap();
+            let addresses:Vec<_>=range.step_by(line).collect();
+            assert_eq!(addresses[0],0x10000);
+            assert_eq!(addresses.last().unwrap()+line,0x10000+pages*4096);
+            assert_eq!(addresses.len()*line,pages*4096);
+        }
+    }
+    for (base,bytes,line) in [(0,4096,64),(1,4096,64),(4096,0,64),
+        (4096,4095,64),(4096,4097,64),(4096,4096,0),(4096,4096,3),
+        (4096,4096,96),(4096,4096,8192),(usize::MAX-4095,4096,64)] {
+        assert_eq!(dma::clean_range(base,bytes,line),Err(Error::Bounds));
+    }
+}
 fn window() -> Window {
     Window {
         kind: ResourceKind::Memory,
