@@ -330,7 +330,7 @@ def stage_browser_url(esp, url):
     (esp/'browser-url').write_bytes(payload)
     config.write_text(text+BROWSER_URL_MODULE)
 
-def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False, digest_cache=None, network_selection="auto"):
+def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False, digest_cache=None, network_selection="auto", nvme_request=None):
     """Only the isolated A2000 may receive the dedicated VFIO DMA contract."""
     network = browser or mesa
     # Repeated admission after invocation-owned TLS/runtime edits must still
@@ -376,6 +376,14 @@ def validate_native_esp(esp, root, browser=False, mesa=False, application=None, 
         files_expected.append('usb-network-selection')
         if (esp/'usb-network-selection').read_bytes()!=(network_selection+'\n').encode():
             raise RuntimeError('USB network selection mismatch')
+    if nvme_request is not None:
+        import nvme_fixture
+        if application not in ('browser','vkquake') or nvme_request not in nvme_fixture.REQUESTS.values():
+            raise RuntimeError('Invalid NVMe runtime request')
+        expected += nvme_fixture.MODULE
+        files_expected.append('nvme-write-request')
+        if (esp/'nvme-write-request').read_bytes()!=nvme_request:
+            raise RuntimeError('NVMe runtime request mismatch')
     if (esp/'limine.conf').read_text() != expected:
         raise RuntimeError('Unexpected native probe boot configuration')
     pins = dict(line.split('=', 1) for line in contract.decode().splitlines() if '=' in line)
@@ -1219,6 +1227,23 @@ def exercise_usb_with_trace(qmp,trace,read,deadline,directory):
         trace.flush()
 
 
+def finish_device_diagnostics(qmp,trace,read,deadline,directory,profile):
+    import usb_input
+    import nvme_fixture
+    if profile or not (usb_input.enabled() or nvme_fixture.enabled()):
+        return
+    if 'system-shutdown completed' not in read():
+        # The eraser probe clicks the desktop, after focused-window interactions.
+        if usb_input.enabled():
+            usb_input.verify_pen(qmp,directory,deadline,read)
+        from browser_profile import shutdown
+        shutdown(qmp,trace,directory,deadline)
+    if usb_input.enabled():
+        if not usb_input.controllers_stopped(read()):
+            raise RuntimeError('USB controller did not complete normal shutdown')
+        usb_input.verify_service(read(),http=True)
+
+
 def checked_native_serial(serial):
     failure = native_guest_failure(serial)
     if failure is not None:
@@ -1742,7 +1767,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     if network:
         args = browser_arguments(args, relative_pointer=game)
         import usb_input
-        args += usb_input.storage_arguments(directory)+usb_input.audio_arguments(directory)
+        import nvme_fixture
+        args += nvme_fixture.arguments(directory)+usb_input.storage_arguments(directory)+usb_input.audio_arguments(directory)
         root = Path(__file__).resolve().parents[1]
         pins = dict(line.split('=',1) for line in (esp/'launch-contract').read_text().splitlines() if '=' in line)
         run('python3',str(root/'toolchains/qemu/slirp/rom-snapshot.py'),str(BROWSER_ROMS),str(directory/'roms'),str(directory/'roms.json'))
@@ -1783,7 +1809,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             from ext4_read_diagnostic import stage_request
             stage_request(esp)
         usb_input.stage_network_selection(esp)
-        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic,digest_cache=admission_digests,network_selection=usb_input.network_mode())
+        nvme_fixture.stage_request(esp)
+        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic,digest_cache=admission_digests,network_selection=usb_input.network_mode(),nvme_request=nvme_fixture.request_payload())
         (directory/'image-manifest.json').write_text(json.dumps(manifest,indent=2))
         (directory/'application.json').write_text(json.dumps({'application':application,'kernel_sha256':manifest['kernel']},indent=2))
         if root_volume is None: raise RuntimeError('browser requires its owned persistent root volume')
@@ -1856,6 +1883,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         except RuntimeError:
                             pass
                         else:
+                            if not nvme_fixture.probe_ready(serial):
+                                time.sleep(.01)
+                                continue
                             if usb_input.enabled():
                                 exercise_usb_with_trace(qmp,trace,chronology.read,deadline,directory)
                             injected_at=len(serial)
@@ -1934,16 +1964,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     time.sleep(.002 if drag is not None and not drag.finished else .2)
                 if drag is not None:
                     (directory/'window-drag.json').write_text(json.dumps({'summary':drag.summary(),'receipts':drag_receipts},indent=2))
-                if usb_input.enabled() and not root_volume.profile:
-                    if 'system-shutdown completed' not in chronology.read():
-                        # The eraser probe clicks the desktop. Finish all
-                        # focused-window interactions before testing it.
-                        usb_input.verify_pen(qmp,directory,deadline,chronology.read)
-                        from browser_profile import shutdown
-                        shutdown(qmp,trace,directory,deadline)
-                    if not usb_input.controllers_stopped(chronology.read()):
-                        raise RuntimeError('USB controller did not complete normal shutdown')
-                    usb_input.verify_service(chronology.read(),http=True)
+                finish_device_diagnostics(qmp,trace,chronology.read,deadline,directory,root_volume.profile)
                 from scanout_samples import summarize
                 from scanout_capture import completed_source
                 def collect_capture():
@@ -2177,6 +2198,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     fixture.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     fixture.kill(); fixture.wait()
+            if network:
+                nvme_fixture.close(directory)
             qmp_path.unlink(missing_ok=True)
 
 
@@ -2250,6 +2273,8 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
             outcome['gpu_browser_scroll_verified']=browser_scroll and (directory/'browser-scroll-pixels.json').is_file()
             outcome['gpu_browser_windows_verified']=browser_windows and (directory/'window-lifecycle-result.json').is_file()
             outcome['gpu_browser_shutdown_verified']=validate_browser_gpu_stop((directory/'serial.log').read_text())
+            import nvme_fixture
+            outcome['nvme']=nvme_fixture.verify(directory,(directory/'serial.log').read_text())
             import usb_input
             if usb_input.enabled():
                 outcome['usb_service']=usb_input.verify_service((directory/'serial.log').read_text(),http=True)

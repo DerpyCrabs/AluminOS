@@ -256,6 +256,12 @@ mod device_smoke;
 mod input_device;
 #[cfg(feature="test-input")]
 mod usb_device;
+#[cfg(not(feature="test-memory"))]
+mod nvme_device;
+#[cfg(feature="native-smp")]
+mod nvme_service;
+#[cfg(feature="native-smp")]
+mod nvme_storage;
 #[cfg(all(feature="test-input",feature="native-smp"))]
 mod usb_storage;
 #[cfg(all(feature="test-input",feature="native-smp"))]
@@ -1048,7 +1054,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 unsafe {cxx_guest::run(host,frames,cxx_image,
                     namespace.nvidia_display.take().expect("system GPU"),
                     system_root,smp_prepared,
-                    namespace.inputs.take().expect("system input"))}
+                    namespace.inputs.take().expect("system input"),core::mem::take(&mut namespace.nvme))}
             }
             #[cfg(feature="test-browser")]
             {
@@ -1091,6 +1097,7 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     #[cfg(feature="native-browser-storage")] system_root,
                     proof.resources(), namespace.network.take().expect("browser native network"),
                     namespace.inputs.take().expect("browser native inputs"),
+                    #[cfg(feature="native-smp")] core::mem::take(&mut namespace.nvme),
                     board::network::route(u64::from_le_bytes(seed)), board::network::endpoint(),
                     physical_pages, display,
                     #[cfg(feature="test-browser-mesa")] gpu,
@@ -1105,7 +1112,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                     #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))] namespace.nvidia_display.take().expect("Mesa GPU owner"),
                     #[cfg(feature="test-cxx-ext4")] system_root,
                     #[cfg(feature="test-cxx-threads")] smp_prepared,
-                    #[cfg(feature="test-vkquake")] namespace.inputs.take().expect("application inputs"));
+                    #[cfg(feature="test-vkquake")] namespace.inputs.take().expect("application inputs"),
+                    #[cfg(feature="native-smp")] core::mem::take(&mut namespace.nvme));
             }
             #[cfg(all(feature="test-gpu",not(feature="test-browser")))]
             {

@@ -114,6 +114,7 @@ aluminos-ext4 = { path = "../services/ext4", optional = true }
 aluminos-hda = { path = "../drivers/hda" }
 aluminos-audio = { path = "../drivers/audio" }
 aluminos-block = { path = "../drivers/block" }
+aluminos-nvme = { path = "../drivers/nvme" }
 # ADR0116: shared native ownership registries.
 spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex", "once"] }
 aluminos-native-services = { path = "../services/native", optional = true }

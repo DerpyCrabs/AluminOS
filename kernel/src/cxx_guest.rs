@@ -258,6 +258,7 @@ pub unsafe fn run(
     #[cfg(feature="test-cxx-ext4")] disk:crate::ext4_mount::MountedRoot,
     #[cfg(feature="test-cxx-threads")] smp_prepared:arch::smp::Prepared,
     #[cfg(feature="test-vkquake")] inputs:alloc::vec::Vec<crate::input_device::NativeInput>,
+    #[cfg(feature="native-smp")] nvme:alloc::vec::Vec<crate::nvme_device::NativeNvme>,
 ) -> ! {
     let setup = Mask::new(host);
     if !context_ok() || !crate::component_runtime::native_threads_allowed() { fatal(); }
@@ -324,6 +325,8 @@ pub unsafe fn run(
     let original_fp = unsafe { context::Controls::read() };
     let mut handle = require(scheduler.spawn_prepared(identity, Box::new(RetainedStack(stack)),
         Box::new(RetainedTls(tls)), Task::new(move |_| {
+            #[cfg(feature="native-smp")]
+            let nvme_running=require(crate::nvme_service::start_all(nvme,frames));
             stage("publish-tls");
             // SAFETY: scheduler installed this actual owner's hardware TP. No protected
             // C++ frame is entered until the pinned publication helper succeeds.
@@ -407,6 +410,8 @@ pub unsafe fn run(
             // SAFETY: this filesystem program has one application task; its
             // entry and finalizers returned and no further file calls follow.
             require(unsafe{runtime.retire_files()});
+            #[cfg(feature="native-smp")]
+            require(crate::nvme_service::stop_all(nvme_running));
             Exit(result as usize)
         })));
     #[cfg(feature="test-cxx-ext4")]

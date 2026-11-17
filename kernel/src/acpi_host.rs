@@ -23,6 +23,17 @@ pub(crate) fn mapping_extension(old:Span,new:Span,virtual_start:u64,next_va:u64)
     Ok((physical,Span::new(next_va,physical.bytes())?))
 }
 
+/// Reserve metadata before publishing a retained mapping. The authorized VA
+/// aperture bounds mapping count; metadata must not impose a smaller device limit.
+pub(crate) fn reserve_mapping_slot<T>(maps:&mut alloc::vec::Vec<Option<T>>,va:Span,aperture_end:u64)->Result<usize> {
+    if va.end>aperture_end {return Err(HostError::NoMemory);}
+    if let Some(slot)=maps.iter().position(Option::is_none) {return Ok(slot);}
+    maps.try_reserve(1).map_err(|_|HostError::NoMemory)?;
+    let slot=maps.len();
+    maps.push(None);
+    Ok(slot)
+}
+
 /// Translate a BAR-relative scalar access through a currently owned CPU window.
 /// The complete resource stays reserved even when only this subrange is mapped.
 pub(crate) fn bar_window_offset(resource: Span, mapped: Span, offset: u64, bytes: usize) -> Result<usize> {
@@ -852,7 +863,6 @@ mod native {
         ptr::NonNull,
     };
     const OBJECTS: usize = 256;
-    const MAPS: usize = 128;
     /// All slices describe authenticated, permanently retained resources, not
     /// permissions inferred from firmware's request alone. See unsafe new.
     pub struct Config {
@@ -898,7 +908,7 @@ mod native {
         sci: Option<Sci>,
         irq: Option<Irq>,
         irq_id: usize,
-        maps: [Option<CachedMap>; MAPS],
+        maps: alloc::vec::Vec<Option<CachedMap>>,
         #[cfg(feature="test-smp-host")]
         its_claim: Option<Span>,
         next_va: u64,
@@ -1126,7 +1136,7 @@ mod native {
                     sci,
                     irq: None,
                     irq_id: 0,
-                    maps: [None; MAPS],
+                    maps: alloc::vec::Vec::new(),
                     #[cfg(feature="test-smp-host")]
                     its_claim: None,
                     next_va,
@@ -1274,6 +1284,7 @@ mod native {
         pub fn allocation_failure(&self) -> Option<AllocationFailure> {
             self.heap.failure()
         }
+
         #[track_caller]
         fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
             // A preemption tail itself uses Host state to switch the scheduler
@@ -1654,15 +1665,8 @@ mod native {
                 {
                     return Err(HostError::Denied);
                 }
-                let slot = self
-                    .maps
-                    .iter()
-                    .position(Option::is_none)
-                    .ok_or(HostError::NoMemory)?;
                 let va = Span::new(self.next_va, pages.bytes())?;
-                if va.end > self.config.aperture.end().get() {
-                    return Err(HostError::NoMemory);
-                }
+                let slot=reserve_mapping_slot(&mut self.maps,va,self.config.aperture.end().get())?;
                 let mut offset=0;
                 while offset<pages.bytes() {
                 let bytes=if kind==MemoryKind::DeviceWriteCombining {
@@ -1943,7 +1947,7 @@ mod native {
             handoff: Option<crate::input_handoff::FirmwareHandoff<'_>>,
             stage: &mut crate::pci_device::ClaimStage,
         ) -> Result<FunctionToken> {
-            self.claim_function_inner(root, f, handoff, None, None, false, stage)
+            self.claim_function_inner(root, f, handoff, None, None, None, stage)
         }
         #[cfg(feature="test-nvidia")]
         pub(crate) fn claim_nvidia_function(&self, root: &aluminos_acpi::pci::PciRoot,
@@ -1959,7 +1963,7 @@ mod native {
                 || parent.bridge.is_none_or(|b| b.primary != 0 || b.secondary != 1 || b.subordinate != 1) {
                 return Err(HostError::Denied);
             }
-            self.claim_function_inner(root, f, None, Some(parent), None, false, stage)
+            self.claim_function_inner(root, f, None, Some(parent), None, None, stage)
         }
         #[cfg(feature="test-nvidia")]
         pub(crate) fn claim_nvidia_audio(&self, root: &aluminos_acpi::pci::PciRoot,
@@ -1974,7 +1978,7 @@ mod native {
                 || parent.bridge.is_none_or(|b| b.primary != 0 || b.secondary != 1 || b.subordinate != 1) {
                 return Err(HostError::Denied);
             }
-            self.claim_function_inner(root, f, None, Some(parent), Some(gpu), false, stage)
+            self.claim_function_inner(root, f, None, Some(parent), Some(gpu), None, stage)
         }
         pub(crate) fn claim_xhci_function(&self, root: &aluminos_acpi::pci::PciRoot,
             f: &aluminos_pci::Function, _proof: &crate::boot_launch::VerifiedUsbHandoff, stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
@@ -1982,11 +1986,18 @@ mod native {
                 || f.vendor_id!=0x1b36 || f.device_id!=0x000d {
                 return Err(HostError::Unsupported);
             }
-            self.claim_function_inner(root,f,None,None,None,true,stage)
+            self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::Xhci),stage)
+        }
+        pub(crate) fn claim_nvme_function(&self, root: &aluminos_acpi::pci::PciRoot,
+            f: &aluminos_pci::Function, stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
+            if f.class != 1 || f.subclass != 8 || f.programming_interface != 2 {
+                return Err(HostError::Unsupported);
+            }
+            self.claim_function_inner(root,f,None,None,None,Some(crate::pci_device::ProtocolReset::Nvme),stage)
         }
         fn claim_function_inner(&self, root: &aluminos_acpi::pci::PciRoot,
             f: &aluminos_pci::Function, handoff: Option<crate::input_handoff::FirmwareHandoff<'_>>,
-            parent: Option<&aluminos_pci::Function>, sibling: Option<&FunctionToken>, xhci: bool,
+            parent: Option<&aluminos_pci::Function>, sibling: Option<&FunctionToken>, protocol_reset: Option<crate::pci_device::ProtocolReset>,
             stage: &mut crate::pci_device::ClaimStage) -> Result<FunctionToken> {
             self.with(|s| {
                 use crate::pci_device::{ClaimStage, Configuration, size_bars, translate};
@@ -2091,7 +2102,7 @@ mod native {
                     } else {
                         ClaimStage::DmaOff
                     };
-                    if handoff.is_some() || parent.is_some() || xhci { translation_off(&mut c) } else { dma_off(&mut c) }
+                    if handoff.is_some() || parent.is_some() || protocol_reset.is_some() { translation_off(&mut c) } else { dma_off(&mut c) }
                 })();
                 if let Err(e) = identity {
                     s.leases.remove(lease)?;
@@ -2128,13 +2139,14 @@ mod native {
                 // public Device or BAR handle exists until the entire transaction
                 // succeeds; Host admission prevents AML/interleaved config access.
                 let token = FunctionToken(id);
-                let mut reset_proved = handoff.is_none() && parent.is_none() && !xhci;
+                let mut reset_proved = handoff.is_none() && parent.is_none() && protocol_reset.is_none();
                 let result = (|| {
-                    if xhci {
-                        // xHCI's mandatory capability and operational registers
-                        // fit the first page. Stop/reset firmware DMA before BAR
-                        // sizing; quarantine all root windows until sizing ends.
-                        *stage=ClaimStage::UsbWindow;
+                    if let Some(kind) = protocol_reset {
+                        // Both protocols have their reset registers in BAR0's
+                        // first page. Stop firmware DMA before resource sizing;
+                        // quarantine unresolved root windows on any failure.
+                        *stage=match kind {crate::pci_device::ProtocolReset::Xhci=>ClaimStage::UsbWindow,
+                            crate::pci_device::ProtocolReset::Nvme=>ClaimStage::NvmeWindow};
                         if f.bars[0]&15!=4 {return Err(HostError::Denied);}
                         let bus=u64::from(f.bars[0]&!15)|(u64::from(f.bars[1])<<32);
                         let reset_bar=crate::pci_device::SizedBar {bus,bytes:4096};
@@ -2150,8 +2162,16 @@ mod native {
                         let command=c.read(4,true)?;
                         c.write(4,true,command|2)?;
                         if c.read(4,true)?!=command|2 {return Err(HostError::Mapping);}
-                        *stage=ClaimStage::UsbReset;
-                        crate::pci_device::reset_xhci(&mut mmio,||s.runtime.now_ns().map_err(runtime_error))?;
+                        match kind {
+                            crate::pci_device::ProtocolReset::Xhci=>{
+                                *stage=ClaimStage::UsbReset;
+                                crate::pci_device::reset_xhci(&mut mmio,||s.runtime.now_ns().map_err(runtime_error))?;
+                            }
+                            crate::pci_device::ProtocolReset::Nvme=>{
+                                *stage=ClaimStage::NvmeReset;
+                                crate::pci_device::reset_nvme(&mut mmio,||s.runtime.now_ns().map_err(runtime_error))?;
+                            }
+                        }
                         reset_proved=true;
                         crate::pci_device::clear_bus_master(&mut c)?;
                         s.leases.remove(reset_lease)?;
@@ -2208,7 +2228,7 @@ mod native {
                         dma_off(&mut c)?;
                     }
                     *stage = ClaimStage::BarSizing;
-                    let bars = if parent.is_some() || xhci { crate::pci_device::size_memory_bars(&mut c)? } else { size_bars(&mut c)? };
+                    let bars = if parent.is_some() || protocol_reset.is_some() { crate::pci_device::size_memory_bars(&mut c)? } else { size_bars(&mut c)? };
                     if handoff.is_some() { crate::input_handoff::validate_sized(f, &bars)?; }
                     let mut windows = [None; 6];
                     for (i, bar) in bars.iter().enumerate() {

@@ -673,6 +673,36 @@ fn xhci_handoff_must_halt_then_reset_before_resource_sizing() {
 }
 
 #[test]
+fn nvme_handoff_requires_accepted_disable_and_drained_ready_before_sizing() {
+    struct Reset {cc:u32,status:u32,ignore:bool,stuck:bool,reads:usize,writes:Vec<(usize,u32)>}
+    impl Configuration for Reset {
+        fn read(&mut self,o:usize,_:bool)->Result<u32> {
+            Ok(match o {0=>0,4=>1<<5,0x14=>self.cc,0x1c=>{
+                self.reads+=1;
+                if !self.stuck && self.cc==0 && self.reads>=3 {self.status&=!1;}
+                self.status
+            },_=>0})
+        }
+        fn write(&mut self,o:usize,_:bool,v:u32)->Result<()> {
+            self.writes.push((o,v));if o==0x14 && !self.ignore {self.cc=v;}Ok(())
+        }
+    }
+    for (ignore,stuck,status) in [(false,false,1),(false,false,3),(true,false,0),(false,true,1)] {
+        let mut r=Reset{cc:1,status,ignore,stuck,reads:0,writes:vec![]};let mut ns=0;
+        let result=reset_nvme(&mut r,||{ns+=100_000_000;Ok(ns)});
+        assert_eq!(result,if ignore {Err(HostError::Denied)}else if stuck{Err(HostError::Timeout)}else{Ok(())});
+        assert_eq!(r.writes,[(0x0c,u32::MAX),(0x14,0)]);
+        if !ignore && !stuck {assert!(r.reads>=3);assert_eq!(r.status&1,0);}
+    }
+    let mut r=Reset{cc:1,status:1,ignore:false,stuck:true,reads:0,writes:vec![]};
+    let mut ns=100;
+    assert_eq!(reset_nvme(&mut r,||{ns-=1;Ok(ns)}),Err(HostError::Internal));
+    let mut absent=MsixConfig::new();
+    assert_eq!(reset_nvme(&mut absent,||Ok(0)),Err(HostError::Unsupported));
+    assert!(absent.writes.is_empty());
+}
+
+#[test]
 fn reset_window_extension_preserves_va_and_rejects_aliases_or_other_allocations() {
     use host_policy::{Span,mapping_extension};
     let old=Span::new(0x10000,4096).unwrap();let new=Span::new(0x10000,0x4000).unwrap();

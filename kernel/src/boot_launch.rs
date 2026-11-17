@@ -32,6 +32,12 @@ pub fn capture() -> Option<Verified> {
         Some(file.data())
     };
     if unique(marker)?!=crate::board::LAUNCH_CONTRACT {return None;}
+    #[cfg(feature="native-smp")]
+    {
+        let mut requests=modules.iter().filter(|m|m.cmdline()=="aluminos-nvme-write-v1");
+        crate::nvme_service::capture(requests.next().map(|m|m.data()))?;
+        if requests.next().is_some(){return None;}
+    }
     #[cfg(all(feature="native-ext4",any(feature="test-cxx-threads",feature="test-browser")))]
     {
         let mut diagnostic=modules.iter().filter(|m|m.cmdline()=="aluminos-ext4-read-diagnostic-v1");

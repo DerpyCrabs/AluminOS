@@ -22,6 +22,25 @@ def motion_fixture():
     rows.append('AluminOS: MESA motion-done rounds=4 frames=300 extent=1920x1080 upload-bytes=0 final-pixels=verified close=reclaimed vram-restored=1 sysmem=payload-reclaimed pool=plateau polling=busy')
     return '\n'.join(rows)
 
+class DeviceShutdown(unittest.TestCase):
+    def test_nvme_uses_normal_shutdown_once_and_profile_owns_its_shutdown(self):
+        v.sys.path.insert(0,str(Path(v.__file__).resolve().parents[1]/'tests/desktop-ux'))
+        for usb,nvme,profile,already in [(False,True,False,False),(True,True,False,False),
+                                       (False,False,False,False),(False,True,True,False),
+                                       (False,True,False,True)]:
+            with self.subTest(usb=usb,nvme=nvme,profile=profile,already=already), \
+                 patch('usb_input.enabled',return_value=usb),patch('nvme_fixture.enabled',return_value=nvme), \
+                 patch('usb_input.verify_pen') as pen,patch('usb_input.controllers_stopped',return_value=True), \
+                 patch('usb_input.verify_service'),patch('browser_profile.shutdown') as shutdown:
+                read=Mock(return_value='system-shutdown completed' if already else '')
+                qmp=Mock();trace=Mock();directory=Path('/fixture')
+                v.finish_device_diagnostics(qmp,trace,read,123,directory,profile)
+                if (usb or nvme) and not profile and not already:
+                    shutdown.assert_called_once_with(qmp,trace,directory,123)
+                else:shutdown.assert_not_called()
+                self.assertEqual(pen.call_count,int(usb and not profile and not already))
+
+
 class BrowserCycles(unittest.TestCase):
     def test_usb_workflow_collects_during_every_wait_and_flushes_on_failure(self):
         import usb_input
@@ -808,6 +827,22 @@ class AssignmentTests(unittest.TestCase):
                 self.assertEqual(len(manifest),8)
                 with patch('build_stage.hashlib.file_digest',side_effect=AssertionError('unchanged artifact rehashed')):
                     self.assertEqual(v.validate_native_esp(esp,root,True,digest_cache=cache),manifest)
+                import nvme_fixture
+                base=(esp/'limine.conf').read_text()
+                for mode,payload in nvme_fixture.REQUESTS.items():
+                    with self.subTest(nvme=mode),patch.dict(os.environ,ALUMINOS_NVME=mode):
+                        v.stage_application_request(esp,'browser');nvme_fixture.stage_request(esp)
+                        admitted=v.validate_native_esp(esp,root,True,application='browser',nvme_request=payload)
+                        self.assertEqual(admitted['nvme-write-request'],hashlib.sha256(payload).hexdigest())
+                        with self.assertRaisesRegex(RuntimeError,'boot configuration'):
+                            v.validate_native_esp(esp,root,True,application='browser')
+                        (esp/'nvme-write-request').write_bytes(b'wrong request')
+                        with self.assertRaisesRegex(RuntimeError,'request mismatch'):
+                            v.validate_native_esp(esp,root,True,application='browser',nvme_request=payload)
+                        with self.assertRaisesRegex(RuntimeError,'Invalid NVMe'):
+                            v.validate_native_esp(esp,root,True,application='browser',nvme_request=b'wrong request')
+                        (esp/'nvme-write-request').unlink();(esp/'application-request').unlink()
+                        (esp/'limine.conf').write_text(base)
                 kernel=esp/'kernel';before=kernel.stat()
                 kernel.write_bytes(b'edited')
                 os.utime(kernel,ns=(before.st_atime_ns,before.st_mtime_ns))

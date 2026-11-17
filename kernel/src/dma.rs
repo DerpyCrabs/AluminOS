@@ -431,6 +431,16 @@ mod native {
             Ok(u16::from_le(value))
         }
         /// # Safety
+        /// Driver owns this aligned field or the protocol permits concurrent
+        /// observation (e.g. an NVMe completion phase). Ownership still needs
+        /// the protocol's acquired completion and validated request identity.
+        pub unsafe fn read_u32(&self, offset: usize) -> Result<u32, Error> {
+            self.check(offset, 4)?;
+            let value = unsafe { self.base.add(offset).cast::<u32>().read_volatile() };
+            crate::arch::dma::acquire();
+            Ok(u32::from_le(value))
+        }
+        /// # Safety
         /// Driver exclusively owns this queue field under the device protocol;
         /// hardware must not mutate/read it until the protocol publishes it.
         pub unsafe fn write_u16(&mut self, offset: usize, value: u16) -> Result<(), Error> {

@@ -409,6 +409,7 @@ pub(crate) fn request_shutdown(){SHUTDOWN_REQUESTED.store(true,Ordering::Release
 pub(crate) fn shutdown_requested()->bool {SHUTDOWN_REQUESTED.load(Ordering::Acquire)}
 
 struct Boot {
+    #[cfg(feature="native-smp")] nvme:Vec<crate::nvme_device::NativeNvme>,
     #[cfg(feature="native-browser-storage")] disk_running:crate::ext4_mount::NativeRoot,
     host: &'static BootstrapHost, frames: &'static Frames,
     prepared: &'static arch::cxx_image::Prepared,
@@ -422,6 +423,7 @@ struct Boot {
 }
 struct Entry { boot: Option<Boot> }
 struct Started {
+    #[cfg(feature="native-smp")] nvme_running:Vec<crate::nvme_service::Running>,
     #[cfg(feature="native-browser-storage")] disk_running:crate::ext4_mount::NativeRoot,
     #[cfg(feature="test-mapping-benchmark")]
     backend: &'static Backend,
@@ -434,7 +436,7 @@ struct Started {
 // Finish native setup before any foreign callback or abandonable execution.
 // Persistent filesystem calls may wait; they protect their own short mutations.
 fn setup(boot: Boot) -> Started {
-    let Boot {#[cfg(feature="native-browser-storage")] disk_running,host,frames,prepared,resources,roots,mut device,mut inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-mesa")] gpu,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running} = boot;
+    let Boot {#[cfg(feature="native-smp")] nvme,#[cfg(feature="native-browser-storage")] disk_running,host,frames,prepared,resources,roots,mut device,mut inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-mesa")] gpu,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running} = boot;
     let _mask = Mask::new(host);
     if !current_stack_admitted() {
         native_failure(format_args!("startup-stack rejected bounds={:?} sp={:#x}", mapping_stack(), context::stack_pointer()));
@@ -581,6 +583,7 @@ fn setup(boot: Boot) -> Started {
         crate::browser_smp::attach_input(owner,irqs);
     }
     Started {runtime,preinit,init,owner,
+        #[cfg(feature="native-smp")] nvme_running:require(crate::nvme_service::start_all(nvme,frames)),
         #[cfg(feature="native-browser-storage")] disk_running,
         #[cfg(feature="test-browser-smp")] running,
         #[cfg(feature="test-mapping-benchmark")] backend}
@@ -727,6 +730,8 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
                 let stats=require(started.disk_running.stop_from_thread(services().unwrap().host,current_scheduler()));
                 native_failure(format_args!("ext4-shutdown completed handles=0 requests=0 dirty=0 device-writes={} flushes={}",stats.device_writes,stats.flushes));
             }
+            #[cfg(feature="native-smp")]
+            require(crate::nvme_service::stop_all(started.nvme_running));
             #[cfg(feature="test-browser-smp")]
             {crate::browser_smp::stop_joined();with_console(|c|require(started.running.finish(c)));}
             started.owner.shutdown_input();
@@ -794,6 +799,7 @@ pub unsafe fn run(
     config:&boot_https::Config,start_url:&str,
     #[cfg(feature="native-browser-storage")] disk:crate::ext4_mount::MountedRoot,
     resources:&browser_resources::Verified,device:NativeNet,inputs:alloc::vec::Vec<crate::input_device::NativeInput>,
+    #[cfg(feature="native-smp")] nvme:Vec<crate::nvme_device::NativeNvme>,
     route:aluminos_network::Config,endpoint:aluminos_network::Endpoint,physical_pages:u64,
     display: Box<dyn aluminos_display::Display>,
     #[cfg(feature="test-browser-mesa")] gpu:Box<crate::nvidia_probe::RetainedDisplay>,
@@ -862,7 +868,7 @@ pub unsafe fn run(
     let initial = Box::leak(Box::new(Initial {#[cfg(not(feature="test-browser-smp"))] scheduler,id:identity.id(),dispatcher:scheduler.current_id(),
         stack,tls}));
     if INITIAL.compare_exchange(ptr::null_mut(),initial,Ordering::Release,Ordering::Relaxed).is_err() {fatal();}
-    let boot = Boot {#[cfg(feature="native-browser-storage")] disk_running,host,frames,prepared,resources:resources.bytes(),roots:alloc::vec![config.root_der().to_vec()],
+    let boot = Boot {#[cfg(feature="native-smp")] nvme,#[cfg(feature="native-browser-storage")] disk_running,host,frames,prepared,resources:resources.bytes(),roots:alloc::vec![config.root_der().to_vec()],
         device,inputs,route,endpoint,physical_pages,display,#[cfg(feature="test-browser-mesa")] gpu,#[cfg(feature="test-browser-audio")] audio,#[cfg(feature="test-browser-smp")] running};
     let task = unsafe {Task::foreign(Entry {boot:Some(boot)},enter)};
     // Retain initial handle; terminal Exit never joins/drops its task or owners.

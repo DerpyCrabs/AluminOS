@@ -31,7 +31,7 @@ mod native {
         /// reconfiguration or external DMA backends for admitted endpoints.
         /// Ordinary profiles also exclude passthrough and bridges entirely.
         /// All endpoints admitted by this authority are reviewed root-attached
-        /// virtio devices or the reviewed QEMU xHCI controller. The explicit browser/Mesa-NVIDIA profiles may additionally
+        /// virtio devices or the reviewed QEMU xHCI/NVMe controllers. The explicit browser/Mesa-NVIDIA profiles may additionally
         /// contain an isolated VFIO GPU, admitted only by its separate proof. The module is launch provenance,
         /// not a hardware attestation. Missing/mismatched provenance MUST NOT call this function.
         /// Keep the launch/memory path immutable for all domains, including leaks.
@@ -128,7 +128,7 @@ mod native {
 /// Closed root-endpoint allowlist for the combined NVIDIA UI launch. A VFIO
 /// proof never grants this authority, and this list never admits the GPU.
 pub(crate) fn ui_emulated_endpoint(bus:u8,id:u32)->bool {
-    bus==0 && ((id&0xffff==0x1af4 && matches!(id>>16,0x1041|0x1042|0x1052)) || id==0x000d1b36)
+    bus==0 && ((id&0xffff==0x1af4 && matches!(id>>16,0x1041|0x1042|0x1052)) || matches!(id,0x000d1b36|0x00101b36))
 }
 
 /// Both functions are authenticated members of the pinned VFIO group.

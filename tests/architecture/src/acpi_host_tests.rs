@@ -264,3 +264,20 @@ fn mutable_bootstrap_state_rejects_all_foreign_homes() {
     for cpu in 1..64 { assert!(!host::bootstrap_state_allowed(Some(cpu))); }
     assert!(!host::bootstrap_state_allowed(Some(usize::MAX)));
 }
+
+#[test]
+fn retained_mapping_metadata_grows_until_aperture_exhaustion() {
+    let mut maps=alloc::vec::Vec::new();
+    for page in 0..512u64 {
+        let va=Span::new(0x1000+page*4096,4096).unwrap();
+        let slot=reserve_mapping_slot(&mut maps,va,0x201000).unwrap();
+        assert_eq!(slot,page as usize);
+        maps[slot]=Some(va);
+    }
+    let before=maps.clone();
+    assert_eq!(reserve_mapping_slot(&mut maps,Span::new(0x201000,4096).unwrap(),0x201000),Err(HostError::NoMemory));
+    assert_eq!(maps,before);
+    // A failed page publication can reuse its uncommitted metadata slot.
+    maps[17]=None;
+    assert_eq!(reserve_mapping_slot(&mut maps,Span::new(0x12000,4096).unwrap(),0x201000),Ok(17));
+}

@@ -1,0 +1,8 @@
+[package]
+name = "aluminos-nvme"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aluminos-block = { path = "../block" }
+spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }

@@ -168,6 +168,7 @@ dependencies = [
  "aluminos-native-services",
  "aluminos-net",
  "aluminos-network",
+ "aluminos-nvme",
  "aluminos-pci",
  "aluminos-platform",
  "aluminos-scene",
@@ -323,6 +324,14 @@ version = "0.1.0"
 dependencies = [
  "aluminos-net",
  "smoltcp",
+]
+
+[[package]]
+name = "aluminos-nvme"
+version = "0.1.0"
+dependencies = [
+ "aluminos-block",
+ "spin 0.12.3",
 ]
 
 [[package]]

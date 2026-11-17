@@ -1484,6 +1484,7 @@ fn run() -> Result<()> {
         checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-input/Cargo.toml", "--target-dir"])
             .arg(root.join("target/browser-input")).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-vfio-gpu.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "tests/desktop-ux/test_gpu_paint_samples.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "toolchains/vkquake/test_prepare.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test_quake_benchmark_profile.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-machine.py"]).current_dir(&root))?;
@@ -1508,6 +1509,7 @@ fn run() -> Result<()> {
         checked(Command::new("cargo").args(["test", "-p", "aluminos-display"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-platform"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-vfio-gpu.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "tests/desktop-ux/test_gpu_paint_samples.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-control.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-nvidia-table-index.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-dma-fields.py"]).current_dir(&root))?;
@@ -1611,12 +1613,21 @@ fn run() -> Result<()> {
         checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-input/Cargo.toml", "shutdown_tests", "--target-dir"])
             .arg(root.join("target/browser-input")).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-vfio-gpu.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "tests/desktop-ux/test_gpu_paint_samples.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "scripts/test-system-vm.py"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-usb", "-p", "aluminos-platform-tests", "--tests"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-virtio", "--test", "device"]).current_dir(&root))
     } else if action == "host-test" && selected_case == Some(ImageCase::Block) {
+        checked(Command::new("python3").args(["-B", "scripts/test-machine.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-vfio-gpu.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "tests/desktop-ux/test_gpu_paint_samples.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-nvme-fixture.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-nvme-delay.py"]).current_dir(&root))?;
         checked(Command::new("python3").args(["-B", "-m", "unittest", "discover", "-s", "toolchains/boot"]).current_dir(&root))?;
-        checked(Command::new("cargo").args(["test", "-p", "aluminos-block", "-p", "aluminos-virtio", "--tests"]).current_dir(&root))
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "pci_device_tests"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "dma_owner_tests"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-platform-tests", "acpi_host_tests"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-block", "-p", "aluminos-virtio", "-p", "aluminos-nvme", "--tests"]).current_dir(&root))
     } else if action == "test" || action == "host-test" {
         host_checks(&root)
     } else {

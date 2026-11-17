@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import usb_input
+import nvme_fixture
 
 
 def vfio_helpers(root):
@@ -100,6 +101,7 @@ def run(root, config, application, timeout):
             from ext4_read_diagnostic import stage_request
             stage_request(esp)
         usb_input.stage_network_selection(esp)
+        nvme_fixture.stage_request(esp)
         volume = v.SystemVolume(root, published, directory, read_diagnostic=read_diagnostic)
         volume.prepare_boot(esp, directory, boot_arch='BOOTAA64.EFI')
         shutil.copyfile(inputs['vars'], directory/'VARS.fd')
@@ -115,7 +117,7 @@ def run(root, config, application, timeout):
                 '-drive', f'if=pflash,format=raw,readonly=on,file={inputs["code"]}',
                 '-drive', f'if=pflash,format=raw,file={directory}/VARS.fd',
                 '-device', 'virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off,xres=1024,yres=768',
-                *usb_input.arguments(), *usb_input.storage_arguments(directory), *usb_input.audio_arguments(directory),
+                *nvme_fixture.arguments(directory), *usb_input.arguments(), *usb_input.storage_arguments(directory), *usb_input.audio_arguments(directory),
                 '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=',
                 *volume.arguments(), '-qmp', f'unix:{qmp_path},server=on,wait=off']
         (directory/'command.json').write_text(json.dumps(args, indent=2)+'\n')
@@ -145,6 +147,8 @@ def run(root, config, application, timeout):
                     return super().call(command, arguments)
             qmp = LoggedQMP(qmp_path, qmp_log)
             startup = await_stage(lambda text: 'shell-start status=0' in text)
+            if nvme_fixture.enabled():
+                await_stage(nvme_fixture.probe_ready)
             engine = (root/'toolchains/cxx/current/source.lock').read_text().split()[2].rsplit('/', 1)[1]
             if f'current-browser engine={engine} ' not in startup:
                 raise ValueError('guest did not confirm the current engine revision')
@@ -189,6 +193,7 @@ def run(root, config, application, timeout):
             qmp.close(); qmp = None
         outcome['usb_audio']=usb_input.verify_audio(directory)
         outcome['usb_storage']=usb_input.verify_storage(directory)
+        outcome['nvme']=nvme_fixture.verify(directory, (directory/'serial.log').read_text())
         volume.verify(directory)
         volume.commit()
         outcome.update(success=True, shutdown=True, root_verified=True)
@@ -218,4 +223,5 @@ def run(root, config, application, timeout):
                 child.terminate()
                 try: child.wait(timeout=5)
                 except subprocess.TimeoutExpired: child.kill(); child.wait()
+        nvme_fixture.close(directory)
         (directory/'outcome.json').write_text(json.dumps(outcome, indent=2)+'\n')

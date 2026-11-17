@@ -21,6 +21,21 @@ class MachineConfiguration(unittest.TestCase):
                 self.assertIn('ALUMINOS_USB_INPUT=1',argv)
                 self.assertIn('ALUMINOS_USB_HUBS=2',argv)
 
+    def test_nvme_selection_survives_sudo_with_and_without_usb(self):
+        from machine_config import configuration
+        for usb in ('0','1'):
+            for mode in ('0','1','write','fault','write-fault','flush-fault','cancel','timeout'):
+                with self.subTest(usb=usb,mode=mode),patch.dict(os.environ,{'ALUMINOS_NVME':mode,'ALUMINOS_USB_INPUT':usb},clear=True),patch.object(m.subprocess,'run') as launch:
+                    m.run_system(configuration('mind'),'browser',45)
+                    argv=launch.call_args.args[0]
+                    self.assertEqual(argv[:3],['sudo','-n','env'])
+                    self.assertEqual(argv.count('env'),1)
+                    self.assertEqual(argv[3],'ALUMINOS_NVME='+mode)
+                    self.assertLess(argv.index('ALUMINOS_NVME='+mode),argv.index('systemd-inhibit'))
+        with patch.dict(os.environ,{'ALUMINOS_NVME':'invalid'},clear=True),patch.object(m.subprocess,'run') as launch:
+            with self.assertRaises(ValueError):m.run_system(configuration('mind'),'browser',45)
+            launch.assert_not_called()
+
     def test_bad_vm_inputs_fail_before_any_build_stage(self):
         with patch.object(m, 'preflight', side_effect=ValueError('bad VM pin')), patch.object(m, 'stage') as stage:
             with self.assertRaisesRegex(ValueError, 'bad VM pin'): m.build()

@@ -9,9 +9,13 @@ use aluminos_acpi::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimStage {
     Inventory, Header, RootConfig, ParentBridge, ConfigExclusivity, ConfigMap, Identity, FunctionReset,
-    UsbWindow, UsbReset, DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, BlockReset, SoundReset, NetworkReset, GpuReset, BusMasterClear, BarSizing, BarTranslation,
+    UsbWindow, UsbReset, NvmeWindow, NvmeReset, DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, BlockReset, SoundReset, NetworkReset, GpuReset, BusMasterClear, BarSizing, BarTranslation,
     BarExclusions, BarMap, DmaAdmission, DmaRead, DmaWrite, DmaReset, DmaVerify, FirmwarePrepare, FirmwareUpload, FirmwareVerify, VbiosRead, VbiosParse, FwsecPrepare, FwsecUpload, FwsecExecute, FwsecRestore, GspPrepare, GspBoot, FwsecUnload, FwsecReset,
 }
+
+/// Protocol reset for a BAR0-based controller before sizing its resources.
+#[derive(Clone, Copy)]
+pub(crate) enum ProtocolReset { Xhci, Nvme }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SizedBar {
@@ -309,6 +313,28 @@ pub(crate) fn reset_xhci(mmio:&mut impl Configuration, mut now:impl FnMut()->Res
     Err(HostError::Denied)
 }
 
+/// NVMe controller disable before BAR sizing or new DMA publication. Masking
+/// interrupts/BME is not a DMA fence; both accepted EN=0 and RDY=0 are required.
+pub(crate) fn reset_nvme(mmio:&mut impl Configuration, mut now:impl FnMut()->Result<u64>)->Result<()> {
+    let cap=u64::from(mmio.read(0,false)?) | (u64::from(mmio.read(4,false)?)<<32);
+    if cap==u64::MAX || cap & (1<<37)==0 {return Err(HostError::Unsupported);}
+    let timeout=(((cap>>24)&255)+1)*500_000_000;
+    mmio.write(0x0c,false,u32::MAX)?;
+    mmio.write(0x14,false,0)?;
+    if mmio.read(0x14,false)?&1!=0 {return Err(HostError::Denied);}
+    let start=now()?;let mut previous=start;
+    for _ in 0..1_000_000 {
+        // A fatal controller still must be stopped. CFS does not invalidate a
+        // successful reset, and must not bypass the RDY check either.
+        if mmio.read(0x1c,false)?&1==0 {return Ok(());}
+        let current=now()?;
+        if current<previous {return Err(HostError::Internal);}
+        if current-start>=timeout {return Err(HostError::Timeout);}
+        previous=current;core::hint::spin_loop();
+    }
+    Err(HostError::Timeout)
+}
+
 /// HDA 1.0a global reset, retaining the unresolved resource reservation.
 pub(crate) fn reset_hda(mmio:&mut impl Configuration, mut now:impl FnMut()->Result<u64>)->Result<()> {
     if mmio.read(0,false)?>>24 != 1 {return Err(HostError::Unsupported);}
@@ -487,7 +513,7 @@ pub use native::{Bar, Device, claim, claim_diagnosed};
 #[cfg(not(test))]
 pub(crate) use native::WcBar;
 #[cfg(not(test))]
-pub(crate) use native::{claim_handoff,claim_xhci};
+pub(crate) use native::{claim_handoff,claim_xhci,claim_nvme};
 #[cfg(all(not(test),feature="test-nvidia"))]
 pub(crate) use native::{claim_nvidia, claim_nvidia_audio};
 #[cfg(not(test))]
@@ -538,6 +564,12 @@ mod native {
         if !inventory.belongs_to(host) {return Err(HostError::Denied);}
         let function=inventory.functions().get(index).ok_or(HostError::Invalid)?;
         let id=host.claim_xhci_function(root,function,proof,stage)?;
+        Ok(Device{host,id,root:*root,address:function.address,_cpu:PhantomData})
+    }
+    pub(crate) fn claim_nvme<'h>(host:&'h BootstrapHost,root:&PciRoot,inventory:&Inventory<'h>,index:usize,stage:&mut ClaimStage)->Result<Device<'h>> {
+        if !inventory.belongs_to(host) {return Err(HostError::Denied);}
+        let function=inventory.functions().get(index).ok_or(HostError::Invalid)?;
+        let id=host.claim_nvme_function(root,function,stage)?;
         Ok(Device{host,id,root:*root,address:function.address,_cpu:PhantomData})
     }
     /// Same claim transaction, with its last attempted stage on error.
