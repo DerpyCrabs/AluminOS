@@ -387,7 +387,7 @@
 +		return;
  	assert (!Tasks_IsWorker ());
  	GL_SynchronizeEndRenderingTask ();
-@@ -3844,13 +3850,75 @@
+@@ -3844,13 +3850,76 @@
  void VID_Shutdown (void)
  {
 -	if (vid_initialized)
@@ -406,6 +406,7 @@
 +		GL_DestroyRenderResources ();
 +		GLMesh_Shutdown ();
 +		R_ShutdownBrushResources ();
++		R_ShutdownParticleBuffer ();
 +		vkDestroyBufferView (vulkan_globals.device, palette_buffer_view, NULL);
 +		vkDestroyBuffer (vulkan_globals.device, palette_colors_buffer, NULL);
 +		vkDestroyBuffer (vulkan_globals.device, palette_octree_buffer, NULL);
@@ -478,12 +479,13 @@
  	{
 --- a/Quake/glquake.h
 +++ b/Quake/glquake.h
-@@ -933,3 +933,8 @@
+@@ -933,3 +933,9 @@
  void GL_SetObjectName (uint64_t object, VkObjectType object_type, const char *name);
  
 +void R_ShutdownRendererResources (void);
 +void GLMesh_Shutdown (void);
 +void R_ShutdownBrushResources (void);
++void R_ShutdownParticleBuffer (void);
 +
  #endif /* GLQUAKE_H */
 +
@@ -657,3 +659,72 @@
 +	GL_SynchronizeEndRenderingTask ();
 +
  	if ((vulkan_globals.swap_chain_format != VK_FORMAT_B8G8R8A8_UNORM) && (vulkan_globals.swap_chain_format != VK_FORMAT_B8G8R8A8_SRGB) &&
+--- a/Quake/gl_rmisc.c
++++ b/Quake/gl_rmisc.c
+@@ -1120,8 +1120,9 @@
+ ===============
+ */
++static vulkan_memory_t fan_index_memory;
++
+ static void R_InitFanIndexBuffer ()
+ {
+ 	VkResult	   err;
+-	VkDeviceMemory memory;
+ 	const int	   bufferSize = sizeof (uint16_t) * FAN_INDEX_BUFFER_SIZE;
+ 
+@@ -1145,11 +1146,6 @@
+ 	memory_allocate_info.memoryTypeIndex = GL_MemoryTypeFromProperties (memory_requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+ 
+-	Atomic_IncrementUInt32 (&num_vulkan_dynbuf_allocations);
+-	Atomic_AddUInt64 (&total_device_vulkan_allocation_size, memory_requirements.size);
+-	err = vkAllocateMemory (vulkan_globals.device, &memory_allocate_info, NULL, &memory);
+-	if (err != VK_SUCCESS)
+-		Sys_Error ("vkAllocateMemory failed with code %i", (int)err);
+-
+-	err = vkBindBufferMemory (vulkan_globals.device, vulkan_globals.fan_index_buffer, memory, 0);
++	R_AllocateVulkanMemory (&fan_index_memory, &memory_allocate_info, VULKAN_MEMORY_TYPE_DEVICE, &num_vulkan_dynbuf_allocations);
++	err = vkBindBufferMemory (vulkan_globals.device, vulkan_globals.fan_index_buffer, fan_index_memory.handle, 0);
+ 	if (err != VK_SUCCESS)
+ 		Sys_Error ("vkBindBufferMemory failed with code %i", (int)err);
+@@ -5433,4 +5429,6 @@
+ 	/* Pipeline construction can fail before its normal module cleanup. */
+ 	R_DestroyShaderModules ();
++	vkDestroyBuffer (vulkan_globals.device, vulkan_globals.fan_index_buffer, NULL);
++	R_FreeVulkanMemory (&fan_index_memory, &num_vulkan_dynbuf_allocations);
+ 	R_AddDynamicBufferGarbage (dyn_vertex_buffer_memory, dyn_vertex_buffers, NUM_DYNAMIC_BUFFERS, NULL);
+ 	memset (&dyn_vertex_buffer_memory, 0, sizeof (dyn_vertex_buffer_memory));
+--- a/Quake/r_part.c
++++ b/Quake/r_part.c
+@@ -53,4 +53,12 @@
+ 
+ static VkBuffer particle_index_buffer;
++static vulkan_memory_t particle_index_memory;
++
++void R_ShutdownParticleBuffer (void)
++{
++	vkDestroyBuffer (vulkan_globals.device, particle_index_buffer, NULL);
++	R_FreeVulkanMemory (&particle_index_memory, &num_vulkan_dynbuf_allocations);
++	particle_index_buffer = VK_NULL_HANDLE;
++}
+ 
+ /*
+@@ -186,14 +194,9 @@
+ 	memory_allocate_info.memoryTypeIndex = GL_MemoryTypeFromProperties (memory_requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+ 
+-	Atomic_IncrementUInt32 (&num_vulkan_dynbuf_allocations);
+-	VkDeviceMemory particle_index_buffer_memory;
+-	Atomic_AddUInt64 (&total_device_vulkan_allocation_size, memory_requirements.size);
+-	err = vkAllocateMemory (vulkan_globals.device, &memory_allocate_info, NULL, &particle_index_buffer_memory);
+-	if (err != VK_SUCCESS)
+-		Sys_Error ("vkAllocateMemory failed with code %i", (int)err);
+-
+-	GL_SetObjectName ((uint64_t)particle_index_buffer_memory, VK_OBJECT_TYPE_DEVICE_MEMORY, "Particle index buffer");
+-
+-	err = vkBindBufferMemory (vulkan_globals.device, particle_index_buffer, particle_index_buffer_memory, 0);
++	R_AllocateVulkanMemory (&particle_index_memory, &memory_allocate_info, VULKAN_MEMORY_TYPE_DEVICE, &num_vulkan_dynbuf_allocations);
++
++	GL_SetObjectName ((uint64_t)particle_index_memory.handle, VK_OBJECT_TYPE_DEVICE_MEMORY, "Particle index buffer");
++
++	err = vkBindBufferMemory (vulkan_globals.device, particle_index_buffer, particle_index_memory.handle, 0);
+ 	if (err != VK_SUCCESS)
+ 		Sys_Error ("vkBindBufferMemory failed with code %i", (int)err);
