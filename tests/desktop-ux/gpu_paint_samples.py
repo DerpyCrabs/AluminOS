@@ -17,7 +17,7 @@ def task_intervals(events):
             if ns<start:raise ValueError('task clock regressed')
             spans.setdefault(task,[]).append((start,ns))
         else:raise ValueError('invalid task state')
-    end=events[-1]['guest_ns'] if events else 0
+    end=max((e['guest_ns'] for e in events),default=0)
     for task,start in active.items():spans.setdefault(task,[]).append((start,end))
     result={}
     for task,rows in spans.items():
@@ -37,7 +37,7 @@ def elapsed(intervals,task,start,end):
     return until(end)-until(start)
 
 def summarize(events):
-    if any(b['sequence']!=a['sequence']+1 or b['guest_ns']<a['guest_ns'] for a,b in zip(events,events[1:])):
+    if any(b['sequence']!=a['sequence']+1 for a,b in zip(events,events[1:])):
         raise ValueError('painting trace is incomplete or order regressed')
     groups={}
     for e in events:
@@ -53,6 +53,10 @@ def summarize(events):
         if kinds[:2]!=list(KINDS[:2]) or kinds[2] not in KINDS[2:] or len(rows)!=3:
             raise ValueError('invalid painting phase order')
         begin,submitted,ready=rows;start=begin['guest_ns'];end=submitted['guest_ns']
+        # Producers sample clocks before appending; unrelated SMP/file events
+        # can interleave in publication order. Check each paint's causal order.
+        if not start<=end<=ready['guest_ns']:
+            raise ValueError('painting phase clock regressed')
         if begin['detail']<=0 or submitted['detail']!=0 or ready['detail']<0:
             raise ValueError('invalid painting phase counters')
         result=dict(view=view,frame=frame,task=begin['detail'],record_wall_ns=end-start,

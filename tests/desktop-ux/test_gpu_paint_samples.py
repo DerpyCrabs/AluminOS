@@ -27,6 +27,14 @@ class PaintTiming(unittest.TestCase):
         rows=self.events();del rows[2]
         with self.assertRaises(ValueError):summarize(rows)
 
+    def test_unrelated_producer_timestamp_can_precede_publication(self):
+        rows=self.events()
+        rows.insert(3,dict(sequence=0,guest_ns=15,kind='file-read-start',view=0,operation=12,detail=4096))
+        for i,row in enumerate(rows):row['sequence']=i+1
+        self.assertEqual(summarize(rows)['frames'][0]['scheduled_record_ns'],30)
+        rows[4]['guest_ns']=10
+        with self.assertRaises(ValueError):summarize(rows)
+
     def test_open_scheduler_interval_at_capture_end_is_accounted(self):
         rows=self.events()[:5];rows.append(dict(sequence=6,guest_ns=95,kind='gpu-paint-ready',view=1,operation=1,detail=1))
         self.assertEqual(summarize(rows)['frames'][0]['scheduled_record_ns'],30)
