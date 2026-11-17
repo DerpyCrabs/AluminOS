@@ -1,0 +1,170 @@
+# Native Intel offscreen qualification
+
+AluminOS runs Mesa ANV on Mind's Intel `8086:7d51` (Core Ultra 7 255H),
+with native memory ownership, GuC submission and real GPU-rendered offscreen
+triangles. The first-frame milestone is qualified: two Intel cycles, two long
+NVIDIA profile cycles on Mind, and the Spark virtual-GPU system workflow passed
+on the same changed sources. No physical Intel display output is claimed.
+
+## Supported scope
+
+One physical GPU is selected per VM with `--gpu intel` or `--gpu nvidia`.
+Intel selection removes the A2000 GPU/audio functions and their root port from
+that VM; NVIDIA runs retain the existing VFIO/QEMU/ROM pins. No multi-GPU path
+is introduced. CPU architecture, runner selection and GPU configuration remain
+separate. Both configurations use the ordinary complete OS image and persistent
+system root, with runtime application selection.
+
+Only the observed PCI identity, topology, firmware and gfx125 command contract
+are admitted. Future 358H support requires its actual hardware contracts and
+qualification; this work does not imply compatibility. Physical HDMI/DP,
+Intel desktop presentation, video, sparse/protected/external memory and optional
+Vulkan extensions are outside this milestone. ANV exposes the initial Vulkan 1.0
+contract, not general Vulkan conformance certification.
+
+## Ownership and execution
+
+- PCI/MMIO ownership, GGTT/PPGTT backing and firmware buffers are explicit native
+  leases. The GuC firmware parser bounds CSS/upload/signature data; hardware
+  authentication remains the GuC's responsibility. Firmware is pinned by the
+  preparation script and verified before boot.
+- The driver reads actual GMD, fuse topology, HWCONFIG and timestamp frequency,
+  establishes forcewake/cache/PAT/interrupt state and registers the GuC CT and
+  RCS context. It uses GuC submission, not a second execlists implementation.
+- PPGTT replacement drains the queue and waits for full TLB invalidation before
+  reusing backing. Null-initialized ANV heaps use a read-only zero page; owned
+  allocations overlay it. Removal restores zero mappings before release.
+- Submission completion requires the full sequence fence and expected RCS IRQ,
+  not merely a CT acknowledgement. Timeout, stale receipt or partial transition
+  permanently loses the owner and quarantines backing. Known pre-publication
+  allocation/busy failures do not publish completion.
+- The Mesa adapter borrows the existing native owner and one family-0 queue.
+  It preserves Mesa compiler, ISL, BLORP, command emission and object lifecycles,
+  without Linux DRM/GEM/context/scheduler abstractions. Single-device claims,
+  live allocation and zero-reservation ownership constrain teardown.
+- Shutdown uses ordinary Ctrl+Alt+Delete, joins input services, disables and
+  deregisters RCS, retires the C runtime and verifies the root. Firmware/context
+  backing remains retained through VM exit. The runner restores i915/GDM and
+  verifies three Linux GPU fills on the host after Intel assignment.
+
+The native ANV adaptation uses pinned Mesa
+`b492b11ecf5a72aa74f818b45c4930cd334474d8`. Host Mesa CLC generates the real
+internal shaders; target code includes the real Intel compiler, ISL, BLORP and
+decoder libraries. No software rasterizer or fabricated GPU completion is used.
+
+## Triangle verification
+
+The ordinary `intel-offscreen` application creates an ANV instance and logical
+device through public Vulkan dispatch, enumerates the admitted GPU and obtains
+its graphics queue. It creates optimal-tiled RGBA images, render passes,
+vertex/fragment pipelines and readback buffers, submits draws, waits for fences,
+and compares every pixel against independent integer edge equations.
+
+Two generations use different widths and colors: red at 64x64 and green at
+96x64. Readback starts with poison bytes; checks include background and alpha.
+Each generation destroys its Vulkan resources before the next one. The host
+validator requires both exact successful frame markers before device destruction
+and ordinary shutdown. Offscreen rendering and display presentation are reported
+separately; presentation is not tested by this Intel application.
+
+CPU regressions cover protocol framing, firmware bounds, topology, PPGTT/PAT,
+IRQ/fence ordering, queue wrap, bounded waits, stale/partial replies, concurrency,
+resource admission and terminal quarantine. The pixel oracle is tested against
+golden scanline spans, poison/stale frames and corruption of every component of
+every pixel. C adapter fixtures exercise production code with narrow API doubles;
+the actual target build separately compiles against the pinned Mesa headers.
+
+## Reproduction
+
+```sh
+scripts/remote.sh intel-gpu-test --machine spark-3
+scripts/remote.sh build --machine mind
+scripts/remote.sh run --machine mind --gpu intel --case intel-offscreen --timeout 30
+ALUMINOS_VFIO_BROWSER_PROFILE=1 \
+  scripts/remote.sh run --machine mind --gpu nvidia --case browser --timeout 90
+scripts/remote.sh build --machine spark-3
+scripts/remote.sh run --machine spark-3 --case browser --timeout 45
+```
+
+Intel assignment temporarily interrupts Mind's local graphical session. SSH
+remains the control channel; no persistent driver override or physical storage
+passthrough is installed. A recovery timer protects against coordinator loss;
+intentional coordinator death has not been qualified. The runner requires normal
+VFIO/IOMMU isolation and interrupt remapping. Host i915's default identity domain
+is not the guest's VFIO domain.
+
+The earlier Linux-only fixture remains available through `intel-gpu-prepare` and
+`intel-gpu-check`. It proves assignment/recovery, not native AluminOS rendering.
+See QEMU's [IGD assignment documentation](https://github.com/qemu/qemu/blob/master/docs/igd-assign.txt)
+and Intel's [timestamp decoding reference](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/i915/gt/intel_gt_clock_utils.c).
+
+## Evidence
+
+Generated artifacts are retained under ignored `target/remote-evidence/` locally
+and `target/xtask/logs/` on each runner. Read cycle `outcome.json`, raw serial and
+`intel/host-restored.json`; a guest `TEST PASS` alone is insufficient. These paths
+are evidence archives, not source fixtures.
+
+| Check | Evidence | Result |
+| --- | --- | --- |
+| Initial Linux assignment/recovery | mind/run.yOI4L1e3 | Two guests and host GPU readback passed |
+| Native device/queue lifecycle | mind/run.UHn2p33c | Two cycles, root and host recovery passed |
+| Native triangle build | mind/run.enBwx64x | Ordinary system image built |
+| Native triangles, final Vulkan 1.0 allocation | mind/run.G3vUZiyV | Two cycles, 4096+6144 checked pixels each, root and host recovery passed |
+| NVIDIA final long profile workflow | mind/run.xUuubL06 | Two 30-second drag cycles, profile write/read, pixels, GPU retirement, normal shutdown and root passed |
+| NVIDIA short profile workflow | mind/run.hTx9ZmSD | Two cycles, profile write/read and pixels, GPU retirement, normal shutdown and root passed |
+| CPU regressions, final validators | spark-3/run.bPXQxFST | 27 Mesa, 498 architecture (one ignored), runner/fixture checks passed |
+| aarch64 final system | spark-3/run.8TghlBUt | Browser/input/JS/HTTPS, root and ordinary shutdown passed |
+| NVIDIA regression, initial limit | mind/run.t6ko2tB3 | Failed: drag unfinished within 45-second cycle; retained |
+| NVIDIA regression, longer diagnostic bound | mind/run.UXSVvzu9 | Failed: input did not complete within 90 seconds |
+| NVIDIA with prior NVMe topology | mind/run.N1DCtdnP | First cycle passed; second failed ordinary shutdown |
+
+The first triangle run's cycle outcomes correctly report `triangle=true` and
+`gpu_rendering_verified=true`. Its older aggregate flag also required physical
+presentation, and its acceptance note still described the preceding stage.
+The runner now separates those results and describes the actual pixel check;
+raw older evidence is retained unchanged.
+
+Earlier failed builds and experiments remain in `target/intel-*.log` and their
+remote evidence directories. The detailed development chronology, including
+intermediate limitations and failure references, is archived at
+`target/intel-qualification-history-before-triangle.md`; it is historical, not
+the current support contract. The GuC-disabled experiment `mind/run.TJItnM6h`
+wedged its Linux guest and then recovered the host; it is not a supported mode.
+
+Earlier NVIDIA browser input/shutdown failures remain unexplained. Input IRQs
+reached the intended CPU, but expected input completion was missing; a longer
+limit and adding NVMe did not consistently resolve the failures. Temporary probes
+have been removed. The final clean image passed both full 30-second drag/profile
+cycles, including normal GPU/filesystem shutdown. This satisfies the milestone's
+regression workflow, but does not establish a fix or cause for earlier failures.
+All 94 changed source/test/config files match between desktop, Mind and Spark
+(`target/intel-final-source.json`, prose excluded).
+
+Intel and NVIDIA final cycles use the same Mind kernel SHA-256
+`0270c2df4cda5669cd450906df38e72d1ded1d89b0cd7230fa5210e98ea44182`.
+Spark's kernel SHA-256 is
+`53f02610c3c55caefd23ee10c0338bf88c5981251f161d5d83c0c63a81e856f1`;
+its browser/input/JS/HTTPS, root and ordinary shutdown checks passed. The final
+Intel host recovery restored i915/GDM and verified three GPU fills (3 MiB).
+
+Additional diagnostic evidence: `mind/run.f5F6tmnD` passed two 30-second drag
+cycles with temporary trace marks, but did not exercise normal shutdown. It is
+not the final qualification image. Earlier short diagnostic runs intentionally
+used a 35-second bound to locate progress and could not fit a full 30-second
+drag after startup; their harness failure is retained, not a completion claim.
+
+The baseline comparison at HEAD `83d6c5b7ced1b705b874993b59a99e5ac2adc200`
+passed two long drag cycles (`target/intel-nvidia-baseline/target/remote-evidence/
+mind/run.KZhQoKUX`), without normal shutdown. Its only checkout adjustment reset
+Mesa CLC's cached build option; see `target/intel-nvidia-baseline-note.txt`.
+The current implementation with a temporary state probe passed the long profile
+write/read and shutdown workflow (`mind/run.Eb1nrchY`). These comparisons do not
+establish a cause for earlier intermittent failures. The probe was removed.
+
+The final renderer uses ordinary Vulkan 1.0 memory allocation; it does not chain
+the unadvertised dedicated-allocation extension. Returning from the baseline
+checkout exposed a stale Cargo build-script executable: the restored source had
+an older mtime. Updating the build-script input timestamp forced its recompilation
+without clearing caches; `mind/run.T5b4aw5X` built the corrected image. Failed
+builds `mind/run.KN2ircNg` and `mind/run.aLko58fG` remain archived.
