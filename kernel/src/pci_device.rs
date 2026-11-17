@@ -9,7 +9,7 @@ use aluminos_acpi::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClaimStage {
     Inventory, Header, RootConfig, ParentBridge, ConfigExclusivity, ConfigMap, Identity, FunctionReset,
-    DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, BlockReset, SoundReset, NetworkReset, GpuReset, BusMasterClear, BarSizing, BarTranslation,
+    UsbWindow, UsbReset, DmaOff, BusMasterEnabled, QuarantineWindows, InputReset, BlockReset, SoundReset, NetworkReset, GpuReset, BusMasterClear, BarSizing, BarTranslation,
     BarExclusions, BarMap, DmaAdmission, DmaRead, DmaWrite, DmaReset, DmaVerify, FirmwarePrepare, FirmwareUpload, FirmwareVerify, VbiosRead, VbiosParse, FwsecPrepare, FwsecUpload, FwsecExecute, FwsecRestore, GspPrepare, GspBoot, FwsecUnload, FwsecReset,
 }
 
@@ -285,9 +285,31 @@ fn size_bars_inner(c: &mut impl Configuration, memory_only: bool) -> Result<[Opt
     probe
 }
 
-/// HDA 1.0a global reset: CRST=0 stops all streams and command DMA.
-/// Only mandatory registers in the first 16 bytes of an authenticated HDA BAR
-/// are touched. The caller retains the entire unresolved resource reservation.
+/// xHCI halt followed by host-controller reset before BAR sizing.
+/// The exclusive caller retains all unresolved root windows until this returns.
+pub(crate) fn reset_xhci(mmio:&mut impl Configuration, mut now:impl FnMut()->Result<u64>)->Result<()> {
+    let cap=mmio.read(0,false)?;
+    let op=(cap&255) as usize;
+    if !(0x20..=0x100).contains(&op) || op%4!=0 || cap>>16<0x100 {return Err(HostError::Unsupported);}
+    for (register,value,check,mask,expected) in [(op,0,op+4,1,1),(op,2,op,2,0)] {
+        mmio.write(register,false,value)?;
+        let start=now()?;let mut complete=false;
+        for _ in 0..1_000_000 {
+            if mmio.read(check,false)?&mask==expected {complete=true;break;}
+            if now()?.saturating_sub(start)>1_000_000_000 {break;}
+            core::hint::spin_loop();
+        }
+        if !complete{return Err(HostError::Timeout);}
+    }
+    let start=now()?;
+    for _ in 0..1_000_000 {
+        if mmio.read(op+4,false)?&((1<<11)|1)==1 {return Ok(());}
+        if now()?.saturating_sub(start)>1_000_000_000 {break;}
+    }
+    Err(HostError::Denied)
+}
+
+/// HDA 1.0a global reset, retaining the unresolved resource reservation.
 pub(crate) fn reset_hda(mmio:&mut impl Configuration, mut now:impl FnMut()->Result<u64>)->Result<()> {
     if mmio.read(0,false)?>>24 != 1 {return Err(HostError::Unsupported);}
     let control=mmio.read(8,false)?;
@@ -465,7 +487,7 @@ pub use native::{Bar, Device, claim, claim_diagnosed};
 #[cfg(not(test))]
 pub(crate) use native::WcBar;
 #[cfg(not(test))]
-pub(crate) use native::claim_handoff;
+pub(crate) use native::{claim_handoff,claim_xhci};
 #[cfg(all(not(test),feature="test-nvidia"))]
 pub(crate) use native::{claim_nvidia, claim_nvidia_audio};
 #[cfg(not(test))]
@@ -511,6 +533,12 @@ mod native {
             && f.address.function() == 0 && f.address.segment == 0).ok_or(HostError::Denied)?;
         let id = gpu.host.claim_nvidia_audio(&gpu.root, &n.audio, parent, &gpu.id, stage)?;
         Ok(Device { host: gpu.host, id, root: gpu.root, address: n.audio.address, _cpu: PhantomData })
+    }
+    pub(crate) fn claim_xhci<'h>(host:&'h BootstrapHost,root:&PciRoot,inventory:&Inventory<'h>,index:usize,proof:&crate::boot_launch::VerifiedUsbHandoff,stage:&mut ClaimStage)->Result<Device<'h>> {
+        if !inventory.belongs_to(host) {return Err(HostError::Denied);}
+        let function=inventory.functions().get(index).ok_or(HostError::Invalid)?;
+        let id=host.claim_xhci_function(root,function,proof,stage)?;
+        Ok(Device{host,id,root:*root,address:function.address,_cpu:PhantomData})
     }
     /// Same claim transaction, with its last attempted stage on error.
     pub fn claim_diagnosed<'h>(

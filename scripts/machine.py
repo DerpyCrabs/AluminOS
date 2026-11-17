@@ -162,6 +162,11 @@ def run_system(config, application, timeout):
     command = ['sudo', '-n', 'systemd-inhibit', '--what=sleep', '--mode=block',
                '--why=AluminOS system verification', sys.executable, str(ROOT/'scripts/vfio-gpu.py'),
                '--seconds', str(timeout), '--esp', str(system_path()/'fat')]
+    from usb_input import enabled as usb_enabled
+    if usb_enabled():
+        from usb_input import pointer_model,hub_depth,storage_enabled,storage_cancel_enabled,storage_model,usb_speed,network_mode,controller_count
+        pointer_model() # Validate before entering the privileged runner.
+        command[2:2] = ['env', 'ALUMINOS_USB_COMPOSITE='+os.environ.get('ALUMINOS_USB_COMPOSITE','0'), 'ALUMINOS_USB_INPUT=1','ALUMINOS_USB_CONTROLLERS='+str(controller_count()),'ALUMINOS_USB_NETWORK_MODE='+network_mode(),'ALUMINOS_USB_AUDIO='+os.environ.get('ALUMINOS_USB_AUDIO','0'),'ALUMINOS_USB_SPEED='+usb_speed(),'ALUMINOS_USB_NETWORK='+os.environ.get('ALUMINOS_USB_NETWORK','0'), 'ALUMINOS_USB_POINTER='+os.environ.get('ALUMINOS_USB_POINTER','mouse'),'ALUMINOS_USB_HUBS='+str(hub_depth()),'ALUMINOS_USB_STORAGE='+str(int(storage_enabled())),'ALUMINOS_USB_STORAGE_CANCEL='+str(int(storage_cancel_enabled())),'ALUMINOS_USB_STORAGE_MODEL='+storage_model().removeprefix('usb-')]
     if os.environ.get('ALUMINOS_QEMU_PINNING'): command += ['--pinning', os.environ['ALUMINOS_QEMU_PINNING']]
     if os.environ.get('ALUMINOS_EXT4_READ_DIAGNOSTIC', '0') == '1': command.append('--ext4-read-diagnostic')
     if application == 'vkquake':

@@ -37,14 +37,19 @@ def exercise(qmp, capture, directory, nonce, deadline, progress=lambda: None):
             return center, (width, height)
         raise TimeoutError(f'rendered interaction state {index} never appeared')
     (x, y), (width, height) = wait_color(0)
-    qmp.call('input-send-event', {'events': [
-        {'type':'abs','data':{'axis':'x','value':round(x*32767/(width-1))}},
-        {'type':'abs','data':{'axis':'y','value':round(y*32767/(height-1))}},
-    ]})
+    import usb_input
+    if usb_input.enabled():
+        usb_input.move(qmp, x, y, width, height)
+    else:
+        qmp.call('input-send-event', {'events': [
+            {'type':'abs','data':{'axis':'x','value':round(x*32767/(width-1))}},
+            {'type':'abs','data':{'axis':'y','value':round(y*32767/(height-1))}},
+        ]})
     # Each QMP packet produces its own device SYN. Press and release in one
     # packet can collapse into a single final state before the guest sees it.
     for down in (True, False):
-        qmp.call('input-send-event', {'events': [
+        if usb_input.enabled(): usb_input.pointer_button(qmp,'left',down,deadline,progress)
+        else: qmp.call('input-send-event', {'events': [
             {'type':'btn','data':{'down':down,'button':'left'}}]})
     wait_color(1)
     for down in (True, False):

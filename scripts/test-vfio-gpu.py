@@ -23,6 +23,82 @@ def motion_fixture():
     return '\n'.join(rows)
 
 class BrowserCycles(unittest.TestCase):
+    def test_usb_workflow_collects_during_every_wait_and_flushes_on_failure(self):
+        import usb_input
+        from contextlib import ExitStack
+        for fail in (False,True):
+            with tempfile.TemporaryDirectory() as tmp,ExitStack() as stack:
+                directory=Path(tmp);(directory/'https').mkdir();(directory/'https/https-nonce').write_text('nonce\n')
+                trace=Mock();calls=[]
+                def read():
+                    self.assertEqual(trace.collect.call_count,len(calls)+1)
+                    calls.append('read');return 'serial'
+                def work(*args):
+                    progress=next(arg for arg in args if callable(arg))
+                    for _ in range(10):self.assertEqual(progress(),'serial')
+                for name in ('exercise_storage','hotplug','network_reconnect','verify_leds','type_text','exercise_composite','exercise_audio'):
+                    stack.enter_context(patch.object(usb_input,name,side_effect=work))
+                if fail:stack.enter_context(patch.object(usb_input,'exercise_audio',side_effect=RuntimeError('audio failure')))
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError,'audio failure'):v.exercise_usb_with_trace(None,trace,read,100,directory)
+                else:v.exercise_usb_with_trace(None,trace,read,100,directory)
+                self.assertEqual(len(calls),60 if fail else 70)
+                self.assertTrue(all(call.kwargs=={'defer':True} for call in trace.collect.call_args_list))
+                trace.flush.assert_called_once_with()
+
+    def test_trace_serial_reports_guest_assertion_before_observation_timeout(self):
+        self.assertEqual(v.checked_native_serial('boot\nready\n'),'boot\nready\n')
+        for failure in ('VERIFICATION FAILED: error == 0', 'UNEXPECTED ERROR: failed',
+                        'AluminOS: TEST FAIL', 'AluminOS: MESA GPU initialization failed: device'):
+            with self.assertRaisesRegex(RuntimeError,'guest failure:') as caught:
+                v.checked_native_serial('boot\n'+failure+'\n')
+            self.assertIn(failure,str(caught.exception))
+
+    def test_qmp_call_timing_covers_reply_and_failure(self):
+        for failure in (False,True):
+            qmp=v.QMP.__new__(v.QMP);qmp.log=io.StringIO()
+            qmp.exchange=Mock(side_effect=RuntimeError('failed') if failure else None,return_value={'ok':1})
+            with patch.object(v.time,'monotonic_ns',side_effect=[100,400]):
+                if failure:
+                    with self.assertRaisesRegex(RuntimeError,'failed'):qmp.call('screendump',{'filename':'capture.ppm'})
+                else:self.assertEqual(qmp.call('screendump',{'filename':'capture.ppm'}),{'ok':1})
+            qmp.exchange.assert_called_once_with('screendump',{'filename':'capture.ppm'})
+            self.assertEqual(json.loads(qmp.log.getvalue()),{'host_call':{
+                'command':'screendump','begin_ns':100,'end_ns':400,'success':not failure}})
+
+    def test_cycle_publishes_usb_owner_join_only_after_validation(self):
+        import usb_input
+        good='USB owners registered count=1\nHTTP worker job published home=1\nUSB service started home=0\nusb-shutdown completed\nUSB service joined=1 result=PASS'
+        for serial in (good,good.replace('PASS','FAIL')):
+            with tempfile.TemporaryDirectory() as temporary:
+                directory=Path(temporary)
+                (directory/'serial.log').write_text(serial)
+                (directory/'gpu-startup-scanout.json').write_text('{}')
+                for name in ('usb-hotplug','usb-typing','usb-leds'):
+                    (directory/(name+'.json')).write_text('{"verified":true}')
+                volume=Mock(read_diagnostic=False,profile=False)
+                with patch.object(v,'vm'),patch.object(v,'preflight'),patch.object(v,'require_reserved'),patch.object(v,'dma_environment'),patch.object(v,'validate_browser_gpu_stop',return_value=True),patch.object(usb_input,'enabled',return_value=True),patch.object(usb_input,'verify_storage',return_value=None),patch.object(usb_input,'pointer_model',return_value='usb-mouse'):
+                    if serial==good:v.run_cycle(directory,90,native_probe='browser',root_volume=volume)
+                    else:
+                        with self.assertRaises(RuntimeError):v.run_cycle(directory,90,native_probe='browser',root_volume=volume)
+                outcome=json.loads((directory/'outcome.json').read_text())
+                if serial==good:self.assertTrue(outcome['usb_service']['verified'])
+                else:
+                    self.assertNotIn('usb_service',outcome)
+                    self.assertFalse(outcome['success'])
+
+    def test_qmp_records_deletion_before_return_and_clears_reused_id(self):
+        qmp=v.QMP.__new__(v.QMP);qmp.log=io.StringIO()
+        qmp.file=io.BytesIO();qmp.deleted_devices={'usb-disk'}
+        qmp.read=Mock(side_effect=[{'return':{}},
+            {'event':'DEVICE_DELETED','data':{'device':'unrelated'}},
+            {'event':'DEVICE_DELETED','data':{'device':'usb-disk'}}, {'return':{}}])
+        qmp.call('device_del',{'id':'usb-disk'})
+        self.assertNotIn('usb-disk',qmp.deleted_devices)
+        qmp.call('query-status')
+        self.assertIn('usb-disk',qmp.deleted_devices)
+
+
     def test_serial_chronology_records_only_first_milestones_and_preserves_text(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory=Path(temporary)
@@ -517,6 +593,16 @@ class AssignmentTests(unittest.TestCase):
         self.assertEqual([e['data']['axis'] for e in events[:2]],['x','y'])
         self.assertTrue(all(0<=e['data']['value']<=32767 for e in events[:2]))
         self.assertEqual([e['data']['down'] for e in events[2:]],[True,False])
+
+    def test_usb_input_accepts_real_frame_trace_after_release_not_before(self):
+        pointer='AluminOS: browser-native input-dispatch command=ViewPointer { kind: 2, x: 2 } result=Ok(Completed)'
+        pressed='AluminOS: browser-native input-dispatch command=ViewKey { key: LeftShift, state: Pressed, modifiers: 1 } result=Ok(Completed)'
+        physical='AluminOS: browser-native physical-input ns=100 events=[Key { key: LeftShift, state: Released }]'
+        released='AluminOS: browser-native input-dispatch command=ViewKey { key: LeftShift, state: Released, modifiers: 0 } result=Ok(Completed)'
+        serial='\n'.join([pointer,pressed,physical,released])
+        v.validate_browser_input(serial,[dict(kind='gpu-presented',guest_ns=101)])
+        for events in [[],[dict(kind='gpu-presented',guest_ns=99)],[dict(kind='gpu-submitted',guest_ns=101)]]:
+            with self.assertRaises(RuntimeError): v.validate_browser_input(serial,events)
 
     def test_browser_placement_finishes_before_first_input(self):
         for pinning in (None,'0,2,4,6:8'):

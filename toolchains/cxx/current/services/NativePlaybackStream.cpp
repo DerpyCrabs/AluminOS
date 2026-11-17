@@ -1,6 +1,9 @@
+#include "NativeDiagnostic.h"
 // SPDX-License-Identifier: MIT
 #include "NativePlaybackStream.h"
+#include "NativeAudioDrain.h"
 #include <AK/ConditionVariable.h>
+#include <AK/Atomic.h>
 #include <AK/Math.h>
 #include <AK/Mutex.h>
 #include <AK/ScopeGuard.h>
@@ -8,22 +11,33 @@
 #include <AudioServer/PlatformAudio.h>
 #include <LibCore/EventLoop.h>
 #include <LibThreading/Thread.h>
+#include <stdio.h>
 
 namespace AluminOS {
 static NativeAudioBackend const* backend;
-void install_native_audio_backend(NativeAudioBackend const* value) { backend = value; }
+static NativeAudioBackend const* usb_backend;
+void install_native_audio_backend(NativeAudioBackend const* value, NativeAudioBackend const* usb) { backend = value; usb_backend = usb; }
+static NativeAudioBackend const* selected_backend()
+{
+    if (usb_backend && usb_backend->home() >= 0) return usb_backend;
+    return backend;
+}
 Audio::AudioDeviceEnumeration native_audio_devices()
 {
     Audio::AudioDeviceEnumeration devices;
-    if (!backend) return devices;
-    if (backend->home() < 0) return devices;
-    devices.outputs.append({ "native-display-audio", "Display audio", "native-display-audio", 48000, 2, true });
+    auto* selected = selected_backend();
+    if (!selected || selected->home() < 0) return devices;
+    if (selected->completion_clock)
+        devices.outputs.append({ "native-usb-audio", "USB audio", "native-usb-audio", 48000, 2, true });
+    else
+        devices.outputs.append({ "native-display-audio", "Display audio", "native-display-audio", 48000, 2, true });
     return devices;
 }
 
 // The physical device grants one exclusive worker lease. A second platform
 // stream is rejected explicitly; there is no silent null-output substitution.
 class NativePlaybackStream final : public Audio::PlaybackStream {
+    enum class WorkerPhase : unsigned { Starting, Commands, Control, Completion, IdleWait, Clock, Callback, Submit, TimedWait, Closing, Exited };
     using Promise = Core::ThreadedPromise<void>;
     enum class Operation { Resume, Drain, Discard, Volume };
     struct Command { Operation operation; NonnullRefPtr<Promise> promise; double volume; };
@@ -48,7 +62,7 @@ public:
                 VERIFY(m_api.creation_home(previous, &ignored) == 0);
             };
             m_playing = initial == Audio::OutputState::Playing;
-            m_thread = Threading::Thread::construct("HDMI Audio"sv, [this] { return run(); });
+            m_thread = Threading::Thread::construct("Native Audio"sv, [this] { return run(); });
             m_thread->start();
         }
         MutexLocker lock(m_mutex);
@@ -59,7 +73,9 @@ public:
     {
         m_notification->stream = nullptr;
         { MutexLocker lock(m_mutex); m_stopping = true; m_wake.signal(); }
+        AluminOS::native_diagnostic( "native-audio teardown worker-join start phase=%u\n", static_cast<unsigned>(m_phase.load()));
         if (m_thread) VERIFY(!m_thread->join().is_error());
+        AluminOS::native_diagnostic( "native-audio teardown worker-join done\n");
     }
     Audio::SampleSpecification sample_specification() const override { return { 48000, Audio::ChannelMap::stereo() }; }
     NonnullRefPtr<Promise> resume() override { return command(Operation::Resume); }
@@ -74,7 +90,7 @@ private:
         // caller's continuation under the device mutex / on the audio thread.
         m_loop.deferred_invoke([promise = move(promise), success] {
             if (success) promise->resolve();
-            else promise->reject(Error::from_string_literal("HDMI audio device unavailable"));
+            else promise->reject(Error::from_string_literal("Native audio device unavailable"));
         });
     }
     NonnullRefPtr<Promise> command(Operation operation, double volume = 1)
@@ -141,7 +157,7 @@ private:
         m_token = m_api.open();
         auto geometry = m_token ? m_api.clock(m_token) : AluminOSAudioClock {};
         bool healthy = m_token && geometry.status == 1 && geometry.period_frames
-            && geometry.period_frames <= 48000 && geometry.buffer_frames >= 2 * geometry.period_frames;
+            && geometry.period_frames <= 48000 && geometry.buffer_frames >= (m_api.completion_clock ? 1 : 2) * geometry.period_frames;
         if (healthy) {
             // Suspended tabs must not monopolize the physical device. Probe its
             // format, then acquire an exclusive lease only for active playback.
@@ -155,31 +171,40 @@ private:
         }
         { MutexLocker lock(m_mutex); m_failed = !healthy; m_ready = true; m_wake.broadcast(); }
         while (healthy) {
+            m_phase.store(WorkerPhase::Commands);
             Vector<Command> commands;
             {
                 MutexLocker lock(m_mutex);
                 if (m_stopping) break;
                 commands = move(m_commands);
             }
+            m_phase.store(WorkerPhase::Control);
             healthy = controls(move(commands));
             if (!healthy) break;
             if (!m_running) {
+                m_phase.store(WorkerPhase::Completion);
                 finish_drains(true);
                 MutexLocker lock(m_mutex);
+                m_phase.store(WorkerPhase::IdleWait);
                 if (!m_stopping && m_commands.is_empty()) m_wake.wait();
                 continue;
             }
+            m_phase.store(WorkerPhase::Clock);
             auto clock = m_api.clock(m_token);
             if (clock.status || clock.period_frames != geometry.period_frames || clock.buffer_frames != geometry.buffer_frames
-                || clock.next_frame < clock.played_frames || clock.next_frame < clock.buffer_frames) { healthy = false; break; }
-            if (!m_playing && clock.played_frames >= m_last_data) {
+                || clock.next_frame < clock.played_frames || (!m_api.completion_clock && clock.next_frame < clock.buffer_frames)) { healthy = false; break; }
+            if (!m_playing && native_audio_drain_ready(clock.played_frames, clock.next_frame, m_last_data, m_api.drain_padding_frames, m_api.completion_clock)) {
                 healthy = end();
                 finish_drains(healthy);
                 continue;
             }
-            if (clock.writable) {
+            // A queued drain submits only its bounded silence tail, then waits
+            // for every admitted period. Refilling forever would never empty it.
+            if (clock.writable && (m_playing || !m_api.completion_clock
+                    || !native_audio_drain_complete(clock.next_frame, m_last_data, m_api.drain_padding_frames))) {
                 m_pcm.span().fill(0);
                 if (m_playing) {
+                    m_phase.store(WorkerPhase::Callback);
                     auto at = MonotonicTime {} + AK::Duration::from_nanoseconds(clock.observed_ns)
                         + AK::Duration::from_time_units(clock.next_frame - clock.played_frames, 1, 48000);
                     auto samples = m_callback(m_float.span(), at);
@@ -190,17 +215,22 @@ private:
                     }
                     if (!samples.is_empty()) m_last_data = clock.next_frame + samples.size() / 2;
                 }
-                // During a drain, refill released periods with silence until the
-                // last real sample retires; otherwise the DMA ring would replay.
+                // Drain the device FIFO as well as the transfer ring: accepted
+                // silence displaces all remaining source frames before alt zero.
+                m_phase.store(WorkerPhase::Submit);
                 healthy = m_api.submit(m_token, m_pcm.data(), m_pcm.size()) == 0;
                 continue;
             }
-            auto wake_frame = clock.next_frame - clock.buffer_frames + clock.period_frames;
-            if (!m_playing) wake_frame = min(wake_frame, m_last_data);
+            auto wake_frame = m_api.completion_clock ? clock.played_frames + max<u32>(1, clock.period_frames / 4)
+                                                     : clock.next_frame - clock.buffer_frames + clock.period_frames;
+            if (!m_playing && !m_api.completion_clock) wake_frame = min(wake_frame, m_last_data);
             auto delay = AK::Duration::from_time_units(max<u64>(1, wake_frame > clock.played_frames ? wake_frame - clock.played_frames : 1), 1, 48000);
             MutexLocker lock(m_mutex);
+            m_phase.store(WorkerPhase::TimedWait);
             if (!m_stopping && m_commands.is_empty()) m_wake.wait_for(delay);
         }
+        m_phase.store(WorkerPhase::Closing);
+        AluminOS::native_diagnostic( "native-audio teardown worker-close token=%llu\n", static_cast<unsigned long long>(m_token));
         if (m_token && m_api.close(m_token)) healthy = false;
         finish_drains(healthy);
         {
@@ -212,9 +242,12 @@ private:
         if (!healthy) m_loop.deferred_invoke([notification = m_notification] {
             if (auto* stream = notification->stream; stream && stream->on_output_lost) stream->on_output_lost();
         });
+        m_phase.store(WorkerPhase::Exited);
+        AluminOS::native_diagnostic( "native-audio teardown worker-exit healthy=%u\n", healthy);
         return 0;
     }
     NativeAudioBackend m_api;
+    Atomic<WorkerPhase> m_phase { WorkerPhase::Starting };
     AudioDataRequestCallback m_callback;
     Core::EventLoop& m_loop;
     NonnullRefPtr<Notification> m_notification;
@@ -235,8 +268,9 @@ private:
 namespace Audio {
 NonnullRefPtr<PlaybackStream::CreatePromise> create_platform_playback_stream(OutputState initial, u32, PlaybackStream::AudioDataRequestCallback callback)
 {
-    if (!AluminOS::backend) return PlaybackStream::CreatePromise::rejected(Error::from_string_literal("No native audio device"));
-    auto stream = adopt_ref(*new AluminOS::NativePlaybackStream(*AluminOS::backend, move(callback)));
+    auto* backend = AluminOS::selected_backend();
+    if (!backend) return PlaybackStream::CreatePromise::rejected(Error::from_string_literal("No native audio device"));
+    auto stream = adopt_ref(*new AluminOS::NativePlaybackStream(*backend, move(callback)));
     if (!stream->start(initial)) return PlaybackStream::CreatePromise::rejected(Error::from_string_literal("Native audio device is unavailable or busy"));
     return PlaybackStream::CreatePromise::resolved(move(stream));
 }

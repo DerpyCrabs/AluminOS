@@ -9,7 +9,7 @@
 // 2 device/authority failure, 3 invalid input. Only close releases authority.
 typedef struct AluminOSAudioClock {
     uint64_t observed_ns;
-    uint64_t played_frames; // Actual HDA link progress, not DMA FIFO completion.
+    uint64_t played_frames; // HDA link position; USB backend uses completed transfer frames.
     uint64_t next_frame; // Timeline position of the next submitted period.
     uint32_t period_frames;
     uint32_t buffer_frames;
@@ -31,6 +31,15 @@ AluminOSAudioClock aluminos_hda_v1_clock(uint64_t);
 uint32_t aluminos_hda_v1_submit(uint64_t, int16_t const*, size_t);
 uint32_t aluminos_hda_v1_end(uint64_t);
 uint32_t aluminos_hda_v1_close(uint64_t);
+
+// USB completion clock reports transport retirement, not audible presentation.
+int32_t aluminos_usb_audio_v1_home(void);
+uint64_t aluminos_usb_audio_v1_open(void);
+uint32_t aluminos_usb_audio_v1_begin(uint64_t);
+AluminOSAudioClock aluminos_usb_audio_v1_clock(uint64_t);
+uint32_t aluminos_usb_audio_v1_submit(uint64_t, int16_t const*, size_t);
+uint32_t aluminos_usb_audio_v1_end(uint64_t);
+uint32_t aluminos_usb_audio_v1_close(uint64_t);
 #ifdef __cplusplus
 }
 #endif

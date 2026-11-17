@@ -1,9 +1,11 @@
+#include "NativeDiagnostic.h"
 // SPDX-License-Identifier: MIT
 #include "AudioService.h"
 #include "NativePlaybackStream.h"
 #include <AudioServer/ControlConnection.h>
 #include <AudioServer/Tabs.h>
 #include <LibAudio/AudioDevices.h>
+#include <stdio.h>
 
 namespace AluminOS {
 namespace {
@@ -21,8 +23,11 @@ public:
     void shutdown() override
     {
         m_connection->on_disconnect = nullptr;
+        AluminOS::native_diagnostic( "native-audio teardown connection-stop\n");
         m_connection->shutdown();
+        AluminOS::native_diagnostic( "native-audio teardown tabs-stop\n");
         AudioServer::Tabs::stop_native_service();
+        AluminOS::native_diagnostic( "native-audio teardown tabs-done\n");
         m_connection = nullptr;
         Audio::AudioDevices::set_native_service_devices(nullptr);
     }

@@ -38,6 +38,12 @@ pub fn capture() -> Option<Verified> {
         crate::ext4_read_diagnostic::capture(diagnostic.next().map(|m|m.data()))?;
         if diagnostic.next().is_some(){return None;}
     }
+    #[cfg(feature="test-input")]
+    {
+        let mut selection=modules.iter().filter(|m|m.cmdline()=="aluminos-usb-network-v1");
+        crate::usb_device::capture_network_selection(selection.next().map(|m|m.data()))?;
+        if selection.next().is_some(){return None;}
+    }
     let mut requests=modules.iter().filter(|m|m.cmdline()=="aluminos-application-v1");
     let application=match requests.next() {
         Some(request)=>crate::application::Application::parse(request.data())?,
@@ -122,15 +128,18 @@ impl Verified {
     pub fn network_handoff(&self)->VerifiedNetworkHandoff { VerifiedNetworkHandoff(()) }
     #[cfg(feature = "test-network")]
     pub fn https(&self)->&crate::boot_https::Config { &self.https }
+    pub fn usb_handoff(&self)->Option<VerifiedUsbHandoff> {
+        crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n').any(|line|line==b"usb-handoff=xhci-halt-reset-v1").then_some(VerifiedUsbHandoff(()))
+    }
     pub fn input_handoff(&self)->Option<VerifiedInputHandoff> {
         self.input_handoff.then_some(VerifiedInputHandoff(()))
     }
     /// Only bootstrap calls this before admitting a device. Configuration must
-    /// remain immutable; there is no hotplug or firmware-reconfiguration API.
+    /// remain immutable; USB HID hotplug does not change the PCI DMA topology.
     pub fn platform<'a>(&self,interpreter:&'a aluminos_acpi::pci::Interpreter<'_>)->Result<crate::board::dma::Platform<'a>,crate::dma::Error> {
         // SAFETY: this token comes only from early capture of the exact trusted
         // harness declaration. The runner validates its closed device/options
-        // list and executable pin before launch; QMP permits no topology change.
+        // list and executable pin before launch; PCI topology remains unchanged.
         // Board admission additionally checks actual retained firmware tables.
         unsafe {crate::board::dma::Platform::from_boot_contract(interpreter)}
     }
@@ -139,6 +148,7 @@ impl Verified {
 /// Exact reviewed firmware input-handoff premise. No constructor is exposed;
 /// minting follows early exact v2 launch validation and its reviewed premise.
 pub struct VerifiedInputHandoff(());
+pub struct VerifiedUsbHandoff(());
 
 #[cfg(feature="test-nvidia")]
 pub struct VerifiedNvidiaHandoff(());

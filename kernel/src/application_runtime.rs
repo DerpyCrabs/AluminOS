@@ -114,3 +114,9 @@ pub(crate) fn diagnostic(args:core::fmt::Arguments<'_>)->bool {
     with_console(|console| {written=writeln!(console,"AluminOS: browser-native {args}").is_ok();});
     written
 }
+
+/// Mandatory lifecycle evidence uses the serialized output path. The emergency
+/// diagnostic helper is try-only and may drop records under console contention.
+pub(crate) fn record(args:core::fmt::Arguments<'_>){
+    output(alloc::format!("AluminOS: browser-native {args}\n").as_bytes());
+}

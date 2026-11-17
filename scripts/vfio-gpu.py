@@ -220,6 +220,7 @@ class QMP:
         self.socket.connect(str(path))
         self.file = self.socket.makefile('rwb', buffering=0)
         self.log = log
+        self.deleted_devices = set()
         self.read()
         self.call('qmp_capabilities')
 
@@ -231,12 +232,28 @@ class QMP:
         return json.loads(line)
 
     def call(self, command, arguments=None):
+        begin = time.monotonic_ns()
+        success = False
+        try:
+            result = self.exchange(command, arguments)
+            success = True
+            return result
+        finally:
+            self.log.write(json.dumps({'host_call': {'command': command,
+                'begin_ns': begin, 'end_ns': time.monotonic_ns(), 'success': success}})+'\n')
+            self.log.flush()
+
+    def exchange(self, command, arguments=None):
+        if command == 'device_del':
+            self.deleted_devices.discard(arguments['id'])
         request = {'execute': command}
         if arguments is not None:
             request['arguments'] = arguments
         self.file.write((json.dumps(request)+'\n').encode())
         while True:
             reply = self.read()
+            if reply.get('event') == 'DEVICE_DELETED':
+                self.deleted_devices.add(reply.get('data', {}).get('device'))
             if 'error' in reply:
                 raise RuntimeError(reply)
             if 'return' in reply:
@@ -313,7 +330,7 @@ def stage_browser_url(esp, url):
     (esp/'browser-url').write_bytes(payload)
     config.write_text(text+BROWSER_URL_MODULE)
 
-def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False, digest_cache=None):
+def validate_native_esp(esp, root, browser=False, mesa=False, application=None, browser_url=None, read_diagnostic=False, digest_cache=None, network_selection="auto"):
     """Only the isolated A2000 may receive the dedicated VFIO DMA contract."""
     network = browser or mesa
     # Repeated admission after invocation-owned TLS/runtime edits must still
@@ -352,6 +369,13 @@ def validate_native_esp(esp, root, browser=False, mesa=False, application=None, 
         expected += MODULE
         files_expected.append('ext4-read-diagnostic')
         if (esp/'ext4-read-diagnostic').read_bytes()!=b'pattern-v1\n':raise RuntimeError('Read diagnostic request mismatch')
+    if network_selection!='auto':
+        import usb_input
+        if network_selection not in ('cdc','rndis') or application is None:raise RuntimeError('Invalid USB network selection')
+        expected += usb_input.NETWORK_MODULE
+        files_expected.append('usb-network-selection')
+        if (esp/'usb-network-selection').read_bytes()!=(network_selection+'\n').encode():
+            raise RuntimeError('USB network selection mismatch')
     if (esp/'limine.conf').read_text() != expected:
         raise RuntimeError('Unexpected native probe boot configuration')
     pins = dict(line.split('=', 1) for line in contract.decode().splitlines() if '=' in line)
@@ -372,6 +396,7 @@ def validate_native_esp(esp, root, browser=False, mesa=False, application=None, 
 
 
 def browser_arguments(args, *, relative_pointer=False):
+    import usb_input
     """Extend only the fixed native launch; no caller-supplied device arguments."""
     args = args.copy()
     args[0] = str(BROWSER_QEMU)
@@ -383,8 +408,7 @@ def browser_arguments(args, *, relative_pointer=False):
     args[code] = f'if=pflash,format=raw,readonly=on,file={BROWSER_CODE}'
     args += ['-netdev', 'user,id=net0', '-device',
              'virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=',
-             '-device', 'virtio-keyboard-pci,disable-legacy=on,disable-modern=off',
-             '-device', ('virtio-mouse-pci' if relative_pointer else 'virtio-tablet-pci')+',disable-legacy=on,disable-modern=off']
+             *usb_input.arguments(relative_pointer)]
     return args
 
 
@@ -590,7 +614,7 @@ def basic_browser_complete(serial, events, summary, injected_at):
     from scanout_drag import inspect as inspect_drag
     try:
         inspect_drag(events, summary)
-        validate_browser_input(serial[injected_at:])
+        validate_browser_input(serial[injected_at:],events)
         validate_browser_gpu_stop(serial)
     except (ValueError, RuntimeError):
         return False
@@ -643,12 +667,13 @@ def inject_browser_input(proc,qmp,pinning,directory,serial_offset):
         qmp.call('input-send-event',{'events':packet})
 
 
-def validate_browser_drag_ready(serial,injected_at):
+def validate_browser_drag_ready(serial,injected_at,events=()):
     validate_browser_network(serial)
-    validate_browser_input(serial[injected_at:])
+    if events: validate_browser_input(serial[injected_at:],events)
+    else: validate_browser_input(serial[injected_at:])
 
 
-def validate_browser_input(serial):
+def validate_browser_input(serial,events=()):
     lines=serial.splitlines()
     completed=[(i,line) for i,line in enumerate(lines) if line.startswith('AluminOS: browser-native input-dispatch command=')
                and line.endswith(' result=Ok(Completed)')]
@@ -659,6 +684,13 @@ def validate_browser_input(serial):
                   or re.fullmatch(r'AluminOS: browser-native gpu-output-composition output=[1-9][0-9]* stamp=[1-9][0-9]* upload-bytes=[0-9]+ textures=[0-9]+ draws=[1-9][0-9]* cpu-compose=0',line)
                   or re.fullmatch(r'AluminOS: browser-native surface-composition damage-rectangles=[1-9][0-9]* scanout-copy-bytes=[1-9][0-9]*',line)
                   for i,line in enumerate(lines) if released is not None and i>released)
+    # Serial composition summaries are sampled; cursor-only USB reports may
+    # retire real frames between summaries. Use the existing complete frame
+    # trace after this physical key release as equivalent presentation evidence.
+    releases=[re.search(r'physical-input ns=(\d+) events=.*key: LeftShift, state: Released',line) for line in lines]
+    releases=[int(m[1]) for m in releases if m]
+    if releases and any(e.get('kind')=='gpu-presented' and e.get('guest_ns',0)>releases[-1] for e in events):
+        presented=True
     if not pointer or pressed is None or released is None or pressed>=released or not presented:
         raise RuntimeError('Missing completed tablet/key input and subsequent UI presentation')
 
@@ -1165,6 +1197,33 @@ def native_guest_failure(serial):
         if line.startswith(('VERIFICATION FAILED:', 'UNEXPECTED ERROR:', 'AluminOS: MESA GPU initialization failed:')) or line == 'AluminOS: TEST FAIL':
             return line
     return None
+
+
+def exercise_usb_with_trace(qmp,trace,read,deadline,directory):
+    import usb_input
+    def progress():
+        # USB waits can outlast the whole trace ring. Preserve the normal
+        # capture cadence, deferring JSON/layout work until this phase ends.
+        trace.collect(defer=True)
+        return read()
+    try:
+        usb_input.exercise_storage(qmp,progress,deadline,directory)
+        usb_input.hotplug(qmp,progress,deadline,directory)
+        (directory/'usb-hotplug.json').write_text(json.dumps({'verified':True})+'\n')
+        usb_input.network_reconnect(qmp,progress,deadline,directory)
+        usb_input.verify_leds(qmp,directory,deadline,progress)
+        usb_input.type_text(qmp,directory,(directory/'https/https-nonce').read_text().strip(),deadline,progress)
+        usb_input.exercise_composite(qmp,progress,deadline,directory)
+        usb_input.exercise_audio(progress,directory,deadline)
+    finally:
+        trace.flush()
+
+
+def checked_native_serial(serial):
+    failure = native_guest_failure(serial)
+    if failure is not None:
+        raise RuntimeError('guest failure: '+failure)
+    return serial
 
 
 def native_vm_status(proc, qmp):
@@ -1682,6 +1741,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
     fixture = None
     if network:
         args = browser_arguments(args, relative_pointer=game)
+        import usb_input
+        args += usb_input.storage_arguments(directory)+usb_input.audio_arguments(directory)
         root = Path(__file__).resolve().parents[1]
         pins = dict(line.split('=',1) for line in (esp/'launch-contract').read_text().splitlines() if '=' in line)
         run('python3',str(root/'toolchains/qemu/slirp/rom-snapshot.py'),str(BROWSER_ROMS),str(directory/'roms'),str(directory/'roms.json'))
@@ -1721,7 +1782,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
         if read_diagnostic:
             from ext4_read_diagnostic import stage_request
             stage_request(esp)
-        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic,digest_cache=admission_digests)
+        usb_input.stage_network_selection(esp)
+        manifest=validate_native_esp(esp,Path(__file__).resolve().parents[1],True,False,application,browser_url,read_diagnostic,digest_cache=admission_digests,network_selection=usb_input.network_mode())
         (directory/'image-manifest.json').write_text(json.dumps(manifest,indent=2))
         (directory/'application.json').write_text(json.dumps({'application':application,'kernel_sha256':manifest['kernel']},indent=2))
         if root_volume is None: raise RuntimeError('browser requires its owned persistent root volume')
@@ -1750,6 +1812,9 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
             environment = dict(os.environ)
             for name in ['LD_PRELOAD','LD_AUDIT','LD_LIBRARY_PATH']: environment.pop(name,None)
             if network: environment['LD_LIBRARY_PATH']=str(directory/'lib')
+            if usb_input.audio_enabled():
+                import audio_capture_timing
+                environment=audio_capture_timing.environment(directory,environment)
             proc = subprocess.Popen(args, stdout=err, stderr=err,env=environment)
             chronology.mark('qemu-started')
             deadline = time.monotonic()+15
@@ -1758,6 +1823,8 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     raise RuntimeError(f'QEMU did not open QMP; see {directory}')
                 time.sleep(.1)
             qmp = QMP(qmp_path, log)
+            import usb_input
+            if browser and usb_input.enabled() and usb_input.relative_pointer(): qmp = usb_input.RelativeQMP(qmp, directory)
             admit_owned_qemu(proc,qmp,pinning,directory,benchmark=game)
             chronology.mark('qmp-cont-requested')
             qmp.call('cont')
@@ -1767,7 +1834,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tests/desktop-ux'))
                 from trace_reader import Collector
                 class TraceSession:
-                    def serial(self): return (directory/'serial.log').read_text()
+                    def serial(self): return checked_native_serial((directory/'serial.log').read_text())
                     def call(self,command,arguments): return qmp.call(command,arguments)
                 trace=Collector(TraceSession(),directory/'trace')
             if browser:
@@ -1789,11 +1856,13 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                         except RuntimeError:
                             pass
                         else:
+                            if usb_input.enabled():
+                                exercise_usb_with_trace(qmp,trace,chronology.read,deadline,directory)
                             injected_at=len(serial)
                             inject_browser_input(proc,qmp,pinning,directory,injected_at)
                     from scanout_drag import ready as drag_ready
                     if drag is None and injected_at is not None and drag_ready(trace.layouts.current):
-                        try: validate_browser_drag_ready((directory/'serial.log').read_text(),injected_at)
+                        try: validate_browser_drag_ready((directory/'serial.log').read_text(),injected_at,trace.events)
                         except RuntimeError: pass
                         else:
                             if browser_animation:
@@ -1838,6 +1907,10 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                             drag_cutoff=layout['sequence']
                             from browser_scroll import run as scroll_run
                             scroll_result=scroll_run(qmp,trace,drag.summary(),directory)
+                    if browser_scroll and scroll_result is not None:
+                        from browser_profile import shutdown
+                        shutdown(qmp,trace,directory,deadline)
+                        break
                     if browser_video and drag is not None and drag.finished:
                         trace.collect(force=True)
                         layout=trace.layouts.current
@@ -1861,6 +1934,16 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                     time.sleep(.002 if drag is not None and not drag.finished else .2)
                 if drag is not None:
                     (directory/'window-drag.json').write_text(json.dumps({'summary':drag.summary(),'receipts':drag_receipts},indent=2))
+                if usb_input.enabled() and not root_volume.profile:
+                    if 'system-shutdown completed' not in chronology.read():
+                        # The eraser probe clicks the desktop. Finish all
+                        # focused-window interactions before testing it.
+                        usb_input.verify_pen(qmp,directory,deadline,chronology.read)
+                        from browser_profile import shutdown
+                        shutdown(qmp,trace,directory,deadline)
+                    if not usb_input.controllers_stopped(chronology.read()):
+                        raise RuntimeError('USB controller did not complete normal shutdown')
+                    usb_input.verify_service(chronology.read(),http=True)
                 from scanout_samples import summarize
                 from scanout_capture import completed_source
                 def collect_capture():
@@ -1935,7 +2018,7 @@ def vm(directory, seconds, esp=None, native_probe=False, pinning=None, drag_seco
                 validate_browser_gpu_stop(serial)
                 validate_browser_network(serial)
                 if injected_at is None: raise RuntimeError('Browser input was not injected')
-                validate_browser_input(serial[injected_at:])
+                validate_browser_input(serial[injected_at:],events)
                 if browser_windows and window_result is None:raise RuntimeError("Browser window lifecycle did not complete")
                 if browser_scroll:
                     from browser_scroll import validate as validate_scroll
@@ -2167,7 +2250,19 @@ def run_cycle(directory, seconds, esp=None, native_probe=False, pinning=None, dr
             outcome['gpu_browser_scroll_verified']=browser_scroll and (directory/'browser-scroll-pixels.json').is_file()
             outcome['gpu_browser_windows_verified']=browser_windows and (directory/'window-lifecycle-result.json').is_file()
             outcome['gpu_browser_shutdown_verified']=validate_browser_gpu_stop((directory/'serial.log').read_text())
+            import usb_input
+            if usb_input.enabled():
+                outcome['usb_service']=usb_input.verify_service((directory/'serial.log').read_text(),http=True)
+                outcome['usb_audio']=usb_input.verify_audio(directory)
+                outcome['usb_storage']=usb_input.verify_storage(directory)
+                outcome['usb_hotplug_verified']=json.loads((directory/'usb-hotplug.json').read_text())['verified']
+                outcome['usb_typing']=json.loads((directory/'usb-typing.json').read_text())
+                outcome['usb_leds']=json.loads((directory/'usb-leds.json').read_text())
+                if usb_input.pointer_model()=='usb-wacom-tablet':
+                    outcome['usb_pen']=json.loads((directory/'usb-pen.json').read_text())
+                outcome['usb_shutdown_verified']=usb_input.controllers_stopped((directory/'serial.log').read_text())
     except Exception as error:
+        outcome['success'] = False
         outcome['error'] = str(error)
         raise
     finally:

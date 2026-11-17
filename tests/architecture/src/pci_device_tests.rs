@@ -652,3 +652,34 @@ fn hda_global_reset_requires_readback_and_link_reset_interval() {
     assert_eq!(reset_hda(&mut mmio,||Ok(0)),Err(HostError::Unsupported));
     assert!(mmio.writes.is_empty());
 }
+
+#[test]
+fn xhci_handoff_must_halt_then_reset_before_resource_sizing() {
+    struct Reset {cmd:u32,status:u32,ignore:bool,writes:Vec<(usize,u32)>}
+    impl Configuration for Reset {
+        fn read(&mut self,o:usize,_:bool)->Result<u32> {Ok(match o{0=>0x0100_0040,0x40=>self.cmd,0x44=>self.status,_=>0})}
+        fn write(&mut self,o:usize,_:bool,v:u32)->Result<()> {
+            self.writes.push((o,v));
+            if !self.ignore {self.cmd=if v==2{0}else{v};self.status=1;}
+            Ok(())
+        }
+    }
+    for ignore in [false,true] {
+        let mut r=Reset{cmd:1,status:0,ignore,writes:Vec::new()};let mut now=0;
+        let result=reset_xhci(&mut r,||{now+=100_000_000;Ok(now)});
+        if ignore {assert_eq!(result,Err(HostError::Timeout));assert_eq!(r.writes,[(0x40,0)]);}
+        else {assert_eq!(result,Ok(()));assert_eq!(r.writes,[(0x40,0),(0x40,2)]);}
+    }
+}
+
+#[test]
+fn reset_window_extension_preserves_va_and_rejects_aliases_or_other_allocations() {
+    use host_policy::{Span,mapping_extension};
+    let old=Span::new(0x10000,4096).unwrap();let new=Span::new(0x10000,0x4000).unwrap();
+    let (physical,virtual_span)=mapping_extension(old,new,0x60000000,0x60001000).unwrap();
+    assert_eq!(physical,Span::new(0x11000,0x3000).unwrap());
+    assert_eq!(virtual_span,Span::new(0x60001000,0x3000).unwrap());
+    for (new,next) in [(new,0x60002000),(old,0x60001000),(Span::new(0xf000,0x4000).unwrap(),0x60001000),(Span::new(0x10000,0x4001).unwrap(),0x60001000)] {
+        assert_eq!(mapping_extension(old,new,0x60000000,next),Err(HostError::Denied));
+    }
+}

@@ -221,6 +221,8 @@ impl State {
     }
     #[cfg(feature="test-browser-shell")]
     pub fn applied_configure(&self,view:u64)->u64 {if let Some(g)=self.desktop.popup_configure(view) {return g;}self.configures.get(&view).map_or(0,|c|c.applied)}
+    #[cfg(feature="test-browser-smp")]
+    pub(crate) fn http_channel(&self)->alloc::sync::Arc<crate::browser_http::Channel>{self.http.clone()}
     #[cfg(feature="test-smp-http-stress")]
     pub(crate) fn probe_http_retirement(&self) -> (usize, usize, bool, bool) {
         self.http.probe_retirement()

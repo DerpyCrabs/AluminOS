@@ -1221,7 +1221,7 @@ fn host_checks(root: &Path) -> Result<()> {
                 "-p",
                 "aluminos-display",
                 "-p", "aluminos-audio",
-                "-p", "aluminos-hda", "-p", "aluminos-block",
+                "-p", "aluminos-hda", "-p", "aluminos-usb", "-p", "aluminos-block",
                 "-p",
                 "aluminos-pci",
                 "-p",
@@ -1593,6 +1593,27 @@ fn run() -> Result<()> {
         checked(Command::new("python3").arg(root.join("tests/browser-harness/test_contract.py")))?;
         checked(Command::new("python3").arg(root.join("toolchains/cxx/current/test_resources.py")))?;
         checked(Command::new("python3").arg(root.join("tests/native-contract/check.py")))
+    } else if action == "host-test" && selected_case == Some(ImageCase::Input) {
+        checked(Command::new("python3").args(["-B", "scripts/test-machine.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-usb-input.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-usb-gadget.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-usbip-fixture.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-usbip-composite.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-usbip-worker.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-usb-audio-sink.py", "--unit"]).current_dir(&root))?;
+        checked(Command::new("python3").arg("-B").arg(root.join("tests/desktop-ux/test_usb_diagnostics.py")))?;
+        checked(Command::new("python3").arg("-B").arg(root.join("toolchains/cxx/current/test_gc_mapping.py")))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-audio-capture-timing.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "tests/desktop-ux/test_native_usb_audio.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "xtask/test_usb_network_fixture.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "tests/desktop-ux/test_browser_profile.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "tests/desktop-ux/test_browser_scroll.py"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "--manifest-path", "tests/browser-input/Cargo.toml", "shutdown_tests", "--target-dir"])
+            .arg(root.join("target/browser-input")).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-vfio-gpu.py"]).current_dir(&root))?;
+        checked(Command::new("python3").args(["-B", "scripts/test-system-vm.py"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-usb", "-p", "aluminos-platform-tests", "--tests"]).current_dir(&root))?;
+        checked(Command::new("cargo").args(["test", "-p", "aluminos-virtio", "--test", "device"]).current_dir(&root))
     } else if action == "host-test" && selected_case == Some(ImageCase::Block) {
         checked(Command::new("python3").args(["-B", "-m", "unittest", "discover", "-s", "toolchains/boot"]).current_dir(&root))?;
         checked(Command::new("cargo").args(["test", "-p", "aluminos-block", "-p", "aluminos-virtio", "--tests"]).current_dir(&root))

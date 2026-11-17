@@ -257,7 +257,7 @@ pub unsafe fn run(
     #[cfg(any(feature="test-mesa-nvidia",feature="test-vkquake"))] gpu:crate::nvidia_probe::RetainedDisplay,
     #[cfg(feature="test-cxx-ext4")] disk:crate::ext4_mount::MountedRoot,
     #[cfg(feature="test-cxx-threads")] smp_prepared:arch::smp::Prepared,
-    #[cfg(feature="test-vkquake")] inputs:[crate::input_device::NativeInput;2],
+    #[cfg(feature="test-vkquake")] inputs:alloc::vec::Vec<crate::input_device::NativeInput>,
 ) -> ! {
     let setup = Mask::new(host);
     if !context_ok() || !crate::component_runtime::native_threads_allowed() { fatal(); }
@@ -385,7 +385,7 @@ pub unsafe fn run(
             #[cfg(feature="test-mesa")]
             crate::mesa_guest::run(scheduler,
                 #[cfg(feature="test-mesa-nvidia")] gpu);
-            #[cfg(feature="test-vkquake")] crate::native_application::start(Box::new(gpu),inputs);
+            #[cfg(feature="test-vkquake")] crate::native_application::start(Box::new(gpu),inputs,frames);
             stage("entry");
             // Mesa qualification is a complete GPU/compiler profile. Running
             // the full browser fixture afterward changes its memory/workload

@@ -27,11 +27,11 @@ mod native {
         /// Caller validated the trusted bootloader-delivered harness module against
         /// this exact board/QEMU executable+version and complete immutable launch
         /// allowlist. It proves QEMU's direct coherent emulated PCI address space:
-        /// no guest IOMMU/remapper (even unreported), hotplug, firmware
+        /// no guest IOMMU/remapper (even unreported), PCI hotplug, firmware
         /// reconfiguration or external DMA backends for admitted endpoints.
         /// Ordinary profiles also exclude passthrough and bridges entirely.
         /// All endpoints admitted by this authority are reviewed root-attached
-        /// virtio devices. The explicit browser/Mesa-NVIDIA profiles may additionally
+        /// virtio devices or the reviewed QEMU xHCI controller. The explicit browser/Mesa-NVIDIA profiles may additionally
         /// contain an isolated VFIO GPU, admitted only by its separate proof. The module is launch provenance,
         /// not a hardware attestation. Missing/mismatched provenance MUST NOT call this function.
         /// Keep the launch/memory path immutable for all domains, including leaks.
@@ -57,7 +57,7 @@ mod native {
                 return Err(Error::Platform);
             }
             if cfg!(any(feature="test-browser-nvidia",feature="test-mesa-nvidia",feature="test-vkquake")) && !crate::board::LAUNCH_CONTRACT.split(|&b|b==b'\n')
-                .any(|line|line==b"emulated-dma=direct-coherent-root-virtio-v1") {return Err(Error::Platform);}
+                .any(|line|line==b"emulated-dma=direct-coherent-root-pci-v2") {return Err(Error::Platform);}
             Ok(Self { tables, vfio_a2000: false })
         }
         /// The sealed launch proof binds QEMU's direct guest-physical DMA path
@@ -128,7 +128,7 @@ mod native {
 /// Closed root-endpoint allowlist for the combined NVIDIA UI launch. A VFIO
 /// proof never grants this authority, and this list never admits the GPU.
 pub(crate) fn ui_emulated_endpoint(bus:u8,id:u32)->bool {
-    bus==0 && id&0xffff==0x1af4 && matches!(id>>16,0x1041|0x1042|0x1052)
+    bus==0 && ((id&0xffff==0x1af4 && matches!(id>>16,0x1041|0x1042|0x1052)) || id==0x000d1b36)
 }
 
 /// Both functions are authenticated members of the pinned VFIO group.

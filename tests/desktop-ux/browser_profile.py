@@ -29,6 +29,8 @@ def validate_shutdown(serial):
 
 def shutdown(qmp, trace, directory, limit):
     """Exercise the ordinary system command; no special kernel or boot timer."""
+    import usb_input
+    usb_input.prepare_storage_shutdown(qmp,lambda:(directory/'serial.log').read_text(),limit,directory)
     qmp.call('input-send-event', {'events': shutdown_events()})
     deadline = min(limit, time.monotonic() + 25)
     while True:

@@ -2973,7 +2973,8 @@ impl RetainedDisplay {
     #[cfg(feature="native-hda")]
     pub(crate) fn install_audio(&mut self,admission:crate::native_hda::Admission,report:crate::native_hda::Report)->Result<(),Error>{
         let audio=self.audio.take().ok_or(aluminos_acpi::host::HostError::Invalid)?;
-        self.audio_retirement=Some(crate::native_hda::install(audio,admission,report).map_err(Error::Hda)?);Ok(())
+        self.audio_retirement=Some(crate::native_hda::install(audio,admission,report).map_err(Error::Hda)?);
+        Ok(())
     }
     pub(crate) fn qualify_audio(&mut self)->Result<(),Error>{
         let audio=self.audio.as_mut().ok_or(aluminos_acpi::host::HostError::Invalid)?;

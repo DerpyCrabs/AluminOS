@@ -58,6 +58,10 @@ pub struct BrowserOwner {
     callbacks: Callbacks,
     interaction: RefCell<aluminos_interaction::Interaction>,
     inputs: spin::Mutex<NativeSeat>,
+    #[cfg(feature="native-smp")]
+    usb_consumer:spin::Mutex<(bool,Option<crate::usb_storage_probe::Probe>)>,
+    #[cfg(feature="native-smp")]
+    usb_services:spin::Mutex<Vec<crate::usb_service::Running>>,
     runtime: Activation<BrowserOwner, QUEUE_CAPACITY>,
     identity: aluminos_browser_services::Activation<BrowserOwner>,
     #[cfg(feature="test-browser-shell")]
@@ -74,8 +78,9 @@ pub struct BrowserOwner {
     compositor_wait:spin::Once<ExecutorWake>,
 }
 struct NativeSeat {
-    devices: [crate::input_device::NativeInput;2],
+    devices: alloc::vec::Vec<crate::input_device::NativeInput>,
     routing: crate::browser_input::Seat,
+    leds:u8,
     pending: VecDeque<crate::browser_input::Command>,
     delivery: crate::browser_input::Delivery,
     deferred_batches:Vec<Vec<aluminos_input::Event>>,
@@ -136,7 +141,7 @@ impl BrowserOwner {
         scheduler: impl Into<Access<ClockIrq<'static>>>,
         owner: ThreadId,
         hooks: Hooks,
-        devices: [crate::input_device::NativeInput;2],
+        devices: alloc::vec::Vec<crate::input_device::NativeInput>,
         mut inputs: Inputs,
     ) -> Self {
         let scheduler=scheduler.into();
@@ -158,7 +163,7 @@ impl BrowserOwner {
             (hooks.fatal)()
         }
         if devices.iter().filter(|d| d.capabilities().keyboard).count()!=1
-            || devices.iter().filter(|d| d.capabilities().absolute_pointer).count()!=1 {(hooks.fatal)()}
+            || devices.iter().filter(|d| (d.capabilities().absolute_pointer || d.capabilities().relative_pointer)).count()!=1 {(hooks.fatal)()}
         let wake = ExecutorWake::new(scheduler,owner).unwrap_or_else(|_| (hooks.fatal)());
         let callbacks = inputs.callbacks;
         let runtime = Activation::new(hooks.fatal);
@@ -189,6 +194,10 @@ impl BrowserOwner {
             #[cfg(feature="test-browser-mesa")] compositor_stop:AtomicU64::new(0),
             surfaces: crate::native_surfaces::Registry::new(),
             callbacks,
+            #[cfg(feature="native-smp")]
+            usb_consumer:spin::Mutex::new((false,None)),
+            #[cfg(feature="native-smp")]
+            usb_services:spin::Mutex::new(Vec::new()),
             runtime,
             identity,
             #[cfg(feature="test-browser-shell")]
@@ -204,7 +213,7 @@ impl BrowserOwner {
             #[cfg(feature="test-browser-shell")]
             compositor_wait:spin::Once::new(),
             interaction:RefCell::new(aluminos_interaction::Interaction::new()),
-            inputs:spin::Mutex::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default(),deferred_batches:Vec::new(),deferred_start:None,#[cfg(feature="test-browser-shell")] editor_snapshot:None}),
+            inputs:spin::Mutex::new(NativeSeat {devices,routing:crate::browser_input::Seat::new(),leds:0,pending:VecDeque::new(),delivery:crate::browser_input::Delivery::default(),deferred_batches:Vec::new(),deferred_start:None,#[cfg(feature="test-browser-shell")] editor_snapshot:None}),
         };
         drop(mask);
         result
@@ -540,6 +549,24 @@ impl BrowserOwner {
                         Some((input_start,redraw))
                     }));
             }
+            let desired=input.routing.lock_leds();
+            let changed=input.leds^desired;
+            if changed!=0 {
+                let mut retry=false;
+                for device in &mut input.devices {
+                    // Owners retain lock state even before a keyboard is hotplugged.
+                    // Capability snapshots must not suppress that state update.
+                    for (bit,led) in [(1,aluminos_input::Led::NumLock),(2,aluminos_input::Led::CapsLock),(4,aluminos_input::Led::ScrollLock)] {
+                        if changed&bit==0 {continue;}
+                        match device.set_led(led,desired&bit!=0) {
+                            Ok(())|Err(aluminos_input::Error::Unsupported)=>{},
+                            Err(aluminos_input::Error::Busy)=>retry=true,
+                            Err(_)=>self.die(),
+                        }
+                    }
+                }
+                if !retry {input.leds=desired;}
+            }
             let has_work=!input.pending.is_empty();
             input.delivery.reserve(has_work).then(||input.delivery.retry_delay_ms())
         };
@@ -628,6 +655,32 @@ impl BrowserOwner {
         // Once system shutdown starts, drain physical releases without
         // entering DOM objects whose producers are already being joined.
         if crate::browser_guest::shutdown_requested() {return Ok(Dispatch::Rejected(2));}
+        if crate::browser_input::requests_usb_write_watch(command) {
+            let _mask=self.irq_mask();for device in &mut self.inputs.lock().devices {device.storage_write_watch();}
+            return Ok(Dispatch::Completed);
+        }
+        if crate::browser_input::requests_usb_timeout_probe(command) {
+            let _mask=self.irq_mask();for device in &mut self.inputs.lock().devices {device.storage_timeout_probe();}
+            return Ok(Dispatch::Completed);
+        }
+        if crate::browser_input::requests_usb_reconnect(command) {
+            let _mask=self.irq_mask();for device in &mut self.inputs.lock().devices {device.storage_reconnect();}
+            return Ok(Dispatch::Completed);
+        }
+        if crate::browser_input::requests_usb_watch(command) {
+            let _mask=self.irq_mask();for device in &mut self.inputs.lock().devices {device.storage_watch();}
+            return Ok(Dispatch::Completed);
+        }
+        if crate::browser_input::requests_usb_diagnostic(command) {
+            #[cfg(feature="native-smp")]
+            {self.start_usb_consumer();}
+            #[cfg(not(feature="native-smp"))]
+            {
+            let _mask=self.irq_mask();
+            for device in &mut self.inputs.lock().devices {device.storage_diagnostic();}
+            }
+            return Ok(Dispatch::Completed);
+        }
         if crate::browser_input::requests_shutdown(command) {
             crate::browser_guest::request_shutdown();
             return Ok(Dispatch::Completed);
@@ -821,11 +874,80 @@ impl BrowserOwner {
         let _mask = self.irq_mask();
         drop(tasks);
     }
+    #[cfg(feature="test-browser-smp")]
+    pub(crate) fn start_http_service(&self) {
+        self.assert_owner();
+        let http={let _mask=self.irq_mask();self.state.lock().http_channel()};
+        http.start().unwrap_or_else(|_|self.die());
+    }
+    #[cfg(feature="native-smp")]
+    pub(crate) fn start_usb_services(&'static self) {
+        self.assert_owner();
+        struct Wake(&'static BrowserOwner);
+        impl crate::usb_storage::RequestWake for Wake {fn request(&self){self.0.notify_input();}}
+        // Before application entry/compositor startup: local Task preserves PCI
+        // affinity, while subsequent input consumers receive only proxy queues.
+        let _mask=self.irq_mask();
+        let wake:alloc::sync::Arc<dyn crate::usb_storage::RequestWake>=alloc::sync::Arc::new(Wake(self));
+        let mut input=self.inputs.lock();
+        for device in core::mem::take(&mut input.devices) {
+            if let crate::input_device::NativeInput::Usb(device)=device {
+                let (proxy,running)=crate::usb_service::start(device,self.frames,Some(wake.clone())).unwrap_or_else(|_|self.die());
+                input.devices.push(crate::input_device::NativeInput::UsbService(proxy));self.usb_services.lock().push(running);
+            }else{input.devices.push(device);}
+        }
+        crate::application_runtime::record(format_args!("USB owners registered count={}",self.usb_services.lock().len()));
+    }
+    #[cfg(feature="native-smp")]
+    fn start_usb_consumer(&self) {
+        self.assert_owner();
+        {let _mask=self.irq_mask();let mut state=self.usb_consumer.lock();if state.0{return;}state.0=true;}
+        struct Wake(&'static OwnerRuntime);
+        impl crate::usb_storage::RequestWake for Wake {fn request(&self){self.0.notify_source();}}
+        let wake={let _mask=self.irq_mask();alloc::sync::Arc::new(Wake(self.runtime.get()))};
+        match crate::usb_storage_probe::Probe::start(wake) {
+            Ok(probe)=>{let _mask=self.irq_mask();self.usb_consumer.lock().1=Some(probe);},
+            Err(e)=>{crate::application_runtime::record(format_args!("USB storage diagnostic result=FAIL consumer-start={e:?}"));},
+        }
+    }
+    #[cfg(feature="native-smp")]
+    pub(crate) fn finish_usb_consumer(&self,cancel:bool) {
+        self.assert_owner();
+        let probe={let _mask=self.irq_mask();let mut state=self.usb_consumer.lock();
+            if state.1.as_ref().is_some_and(|p|cancel || p.done()){state.1.take()}else{None}};
+        let Some(probe)=probe else{return;};
+        if cancel {probe.cancel();}
+        // No seat lock or local mask may span pthread_join.
+        let result=probe.join();
+        let _mask=self.irq_mask();
+        match result {
+            Ok(mut clients)=>{
+                if !cancel {for device in &mut self.inputs.lock().devices {device.storage_consumer_finished(&mut clients);}}
+                drop(clients);
+            },
+            Err(e) if !cancel=>{crate::application_runtime::record(format_args!("USB storage diagnostic result=FAIL consumer={e:?}"));},
+            Err(_)=>{},
+        }
+    }
+    pub(crate) fn shutdown_input(&self) {
+        self.assert_owner();
+        let _mask=self.irq_mask();
+        for device in &mut self.inputs.lock().devices {device.shutdown().unwrap_or_else(|_|self.die());}
+    }
     /// Stop producers before quit; cancellation events become queued owner tasks.
     /// Pump/drain captures before releasing C++ dependencies (owner is immortal).
     pub fn shutdown(&self) {
+        #[cfg(feature="native-smp")]
+        self.finish_usb_consumer(true);
         #[cfg(feature="test-browser-mesa")]
         self.request_compositor_stop();
+        #[cfg(feature="native-smp")]
+        {
+            loop {
+                let running={let _mask=self.irq_mask();self.usb_services.lock().pop()};
+                let Some(running)=running else{break;};running.stop().unwrap_or_else(|_|self.die());
+            }
+        }
         #[cfg(feature="test-browser-smp")]
         crate::browser_smp::detach_input();
         let tasks = self.state(|s| s.shutdown(self.immortal()));
@@ -868,6 +990,8 @@ unsafe impl NativeServices for BrowserOwner {
         self.host.now_ns()
     }
     fn poll(&self) {
+        #[cfg(feature="native-smp")]
+        self.finish_usb_consumer(false);
         #[cfg(feature="test-smp-browser-owner")] crate::browser_http_probe::progress(0);
         let started=if cfg!(feature="test-browser-google") { self.host.now_ns() } else {0};
         let tasks = self.state(|s| s.poll(self.immortal(), self.now_ms()));
@@ -906,7 +1030,9 @@ unsafe impl NativeServices for BrowserOwner {
             let _mask=self.irq_mask();
             let mut input=self.inputs.lock();
             let arm=input.pending.is_empty();
-            let mut ready=false;
+            // A busy output queue must not park the owner before pending LED
+            // changes have another chance to reclaim/submit status buffers.
+            let mut ready=input.leds!=input.routing.lock_leds();
             for device in &mut input.devices {
                 ready |= device.prepare_wait(arm).unwrap_or_else(|_|self.die());
             }

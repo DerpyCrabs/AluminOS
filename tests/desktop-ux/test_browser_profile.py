@@ -5,10 +5,20 @@ import tempfile
 import json
 from unittest.mock import Mock,patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'xtask'))
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'scripts'))
 import browser_profile
 from browser_profile import shutdown_events,validate_shutdown,verify_pixels
 
 class ProfileQualification(unittest.TestCase):
+    def test_pending_usb_probe_precedes_shutdown_command(self):
+        import usb_input
+        qmp=Mock();trace=Mock();directory=Mock();log=Mock();directory.__truediv__=Mock(return_value=log)
+        log.read_text.return_value='\n'.join(self.lines())
+        def prepare(*args):qmp.call.assert_not_called()
+        with patch.object(usb_input,'prepare_storage_shutdown',side_effect=prepare) as probe:
+            browser_profile.shutdown(qmp,trace,directory,100)
+        probe.assert_called_once()
+        qmp.call.assert_called_once_with('input-send-event',{'events':shutdown_events()})
     def lines(self):
         return ['AluminOS: browser-native system-shutdown requested',
                 'AluminOS: browser-native gpu-compositor stopped buffers=0 bytes=0 pending=0',

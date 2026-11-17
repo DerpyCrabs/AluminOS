@@ -6,8 +6,8 @@ use aluminos_memory::{VirtAddr,VirtRange};
 use crate::{acpi_host::{BootstrapHost,Config,Span}, acpi_resources::{fixed_resources,Space},
     arch::{memory::Active,runtime::Runtime}, boot_memory::Image,heap::BootstrapHeap};
 #[derive(Debug)]
-pub enum Error { Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error), Device(crate::device_smoke::Error), Input(aluminos_virtio::Error), #[cfg(feature="test-nvidia")] Nvidia(crate::nvidia_probe::Error, crate::pci_device::ClaimStage) }
-pub struct Evidence {#[cfg(feature="native-ext4")] pub block_source:Option<crate::arch::irq_boot::ServiceSource>,#[cfg(feature="test-nvidia-retained")] pub nvidia_display:Option<crate::nvidia_probe::RetainedDisplay>,#[cfg(feature="test-nvidia")] pub nvidia:Option<crate::nvidia_probe::Evidence>,#[cfg(feature="test-block")] pub block:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-audio")] pub audio:Option<aluminos_virtio::sound::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-gpu")] pub gpu:Option<aluminos_virtio::gpu::RetainedDisplay<crate::virtio_device::Backend>>,#[cfg(feature="test-network")] pub network:Option<crate::net_device::NativeNet>,pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary,pub input_functions:usize,pub dma_nodes:u32,pub dma_definitions:u32,pub dma_coherent:usize,pub devices:usize, #[cfg(feature="test-input")] pub inputs:Option<[crate::input_device::NativeInput;2]>}
+pub enum Error { Resources, Host(crate::acpi_host::InitError), Native(HostError), Firmware(aluminos_acpi::Error), Start(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), Roots(aluminos_acpi::Error, Option<crate::acpi_host::AllocationFailure>), EmptyRoot, MissingDevice, Inventory(crate::pci_guest::Error), Device(crate::device_smoke::Error), Input(aluminos_virtio::Error), Usb(aluminos_usb::Error), #[cfg(feature="test-nvidia")] Nvidia(crate::nvidia_probe::Error, crate::pci_device::ClaimStage) }
+pub struct Evidence {#[cfg(feature="native-ext4")] pub block_source:Option<crate::arch::irq_boot::ServiceSource>,#[cfg(feature="test-nvidia-retained")] pub nvidia_display:Option<crate::nvidia_probe::RetainedDisplay>,#[cfg(feature="test-nvidia")] pub nvidia:Option<crate::nvidia_probe::Evidence>,#[cfg(feature="test-block")] pub block:Option<aluminos_virtio::block::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-audio")] pub audio:Option<aluminos_virtio::sound::Driver<crate::virtio_device::Backend>>,#[cfg(feature="test-gpu")] pub gpu:Option<aluminos_virtio::gpu::RetainedDisplay<crate::virtio_device::Backend>>,#[cfg(feature="test-network")] pub network:Option<crate::net_device::NativeNet>,pub roots:usize,pub memory_windows:usize,pub bus_windows:usize,pub pci_reads:usize,pub inventory:aluminos_pci::Summary,pub input_functions:usize,pub dma_nodes:u32,pub dma_definitions:u32,pub dma_coherent:usize,pub devices:usize, #[cfg(feature="test-input")] pub inputs:Option<alloc::vec::Vec<crate::input_device::NativeInput>>}
 fn span(start:u64,bytes:u64)->Result<Span,Error> {Span::new(start,bytes).map_err(Error::Native)}
 fn stage(console:&mut crate::board::Console,host:&BootstrapHost,previous:&mut u64,name:&str) {
     let ns=host.now_ns();
@@ -154,7 +154,7 @@ pub unsafe fn start(
         #[cfg(feature="test-input")]
         {
             let proof=handoff.ok_or(Error::Native(HostError::Denied))?;
-            let mut devices=[None,None]; let mut count=0;
+            let mut devices=Vec::new(); let mut count=0;
             for (index,function) in inventory.functions().iter().enumerate() {
                 if function.vendor_id!=0x1af4 || function.device_id!=0x1052 {continue;}
                 if count==2 {return Err(Error::MissingDevice);}
@@ -162,11 +162,31 @@ pub unsafe fn start(
                 let mut stage=crate::pci_device::ClaimStage::Inventory;
                 let device=crate::input_handoff::claim(host,root,&inventory,index,proof,&mut stage)
                     .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage,source}))?;
-                devices[count]=Some(crate::input_device::initialize(host,device,frames,interpreter,launch).map_err(Error::Input)?);
+                devices.push(crate::input_device::initialize(host,device,frames,interpreter,launch).map_err(Error::Input)?);
                 count+=1;
             }
-            let [a,b]=devices;
-            evidence.inputs=Some([a.ok_or(Error::MissingDevice)?,b.ok_or(Error::MissingDevice)?]);
+            let mut usb_caps=aluminos_input::Capabilities::default();
+            let mut usb_count=0;
+            for (index,function) in inventory.functions().iter().enumerate() {
+                if function.class!=0x0c || function.subclass!=3 || function.programming_interface!=0x30 {continue;}
+                if evidence.input_functions!=0 {return Err(Error::MissingDevice);}
+                let root=roots.iter().find(|r|r.segment()==function.address.segment && r.base_bus()==function.address.bus).ok_or(Error::EmptyRoot)?;
+                let mut stage=crate::pci_device::ClaimStage::Inventory;
+                writeln!(console,"AluminOS: USB PCI command={:#x} bars={:x?}",function.command,function.bars).ok();
+                let usb_proof=launch.usb_handoff().ok_or(Error::Native(HostError::Denied))?;
+                let device=crate::pci_device::claim_xhci(host,root,&inventory,index,&usb_proof,&mut stage)
+                    .map_err(|source|Error::Device(crate::device_smoke::Error::Claim{stage,source}))?;
+                let backend=crate::virtio_device::prepare(host,device,frames,interpreter,launch).map_err(Error::Input)?;
+                let usb=crate::usb_device::initialize(host,backend).map_err(Error::Usb)?;
+                use aluminos_input::InputSource;
+                let caps=usb.capabilities();
+                usb_caps=usb_caps.union(caps);usb_count+=1;
+                writeln!(console,"AluminOS: USB ready controller=xhci keyboard={} relative={} absolute={}",caps.keyboard,caps.relative_pointer,caps.absolute_pointer).ok();
+                devices.push(crate::input_device::NativeInput::Usb(Box::new(usb)));
+                count+=1;
+            }
+            if devices.is_empty() || (usb_count!=0 && !usb_caps.desktop_ready()) {return Err(Error::MissingDevice);}
+            evidence.inputs=Some(devices);
             evidence.devices=count;
         }
         #[cfg(feature="test-input")]

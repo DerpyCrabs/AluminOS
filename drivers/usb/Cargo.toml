@@ -1,0 +1,12 @@
+[package]
+name = "aluminos-usb"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+aluminos-audio = { path = "../audio" }
+aluminos-input = { path = "../input" }
+aluminos-block = { path = "../block" }
+aluminos-net = { path = "../net" }
+spin = { version = "=0.12.3", default-features = false, features = ["mutex", "spin_mutex"] }

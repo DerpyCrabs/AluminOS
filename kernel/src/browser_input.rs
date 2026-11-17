@@ -18,6 +18,42 @@ pub fn requests_shutdown(command:Command)->bool {
         if modifiers & 12 == 12)
 }
 
+pub fn requests_usb_write_watch(command:Command)->bool {
+    matches!(command,Command::Key{key:Key::Function(11),state:KeyState::Pressed,modifiers}
+        |Command::ViewKey{key:Key::Function(11),state:KeyState::Pressed,modifiers,..}
+        |Command::SurfaceKey{key:Key::Function(11),state:KeyState::Pressed,modifiers,..}
+        if modifiers & 12 == 12)
+}
+
+pub fn requests_usb_timeout_probe(command:Command)->bool {
+    matches!(command,Command::Key{key:Key::Function(12),state:KeyState::Pressed,modifiers}
+        |Command::ViewKey{key:Key::Function(12),state:KeyState::Pressed,modifiers,..}
+        |Command::SurfaceKey{key:Key::Function(12),state:KeyState::Pressed,modifiers,..}
+        if modifiers & 12 == 12)
+}
+
+pub fn requests_usb_reconnect(command:Command)->bool {
+    matches!(command,Command::Key{key:Key::Function(10),state:KeyState::Pressed,modifiers}
+        |Command::ViewKey{key:Key::Function(10),state:KeyState::Pressed,modifiers,..}
+        |Command::SurfaceKey{key:Key::Function(10),state:KeyState::Pressed,modifiers,..}
+        if modifiers & 12 == 12)
+}
+
+pub fn requests_usb_watch(command:Command)->bool {
+    matches!(command,Command::Key{key:Key::Function(9),state:KeyState::Pressed,modifiers}
+        |Command::ViewKey{key:Key::Function(9),state:KeyState::Pressed,modifiers,..}
+        |Command::SurfaceKey{key:Key::Function(9),state:KeyState::Pressed,modifiers,..}
+        if modifiers & 12 == 12)
+}
+
+/// Explicit disposable-disk workload, independent of focused application.
+pub fn requests_usb_diagnostic(command:Command)->bool {
+    matches!(command,Command::Key{key:Key::Function(8),state:KeyState::Pressed,modifiers}
+        |Command::ViewKey{key:Key::Function(8),state:KeyState::Pressed,modifiers,..}
+        |Command::SurfaceKey{key:Key::Function(8),state:KeyState::Pressed,modifiers,..}
+        if modifiers & 12 == 12)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     SurfacePointer {view:u64,configure:u64,kind:u32,x:i32,y:i32,button:u32,buttons:u32,modifiers:u32,dx:i32,dy:i32},
@@ -65,7 +101,7 @@ pub struct Seat {
     popup_dismiss_key:Option<Key>,
     surface_capture:Option<u64>,
     surface_inside:Option<u64>,
-    held:u16, caps:bool, buttons:u32, inside:bool, focused:bool, system_primary:bool,
+    held:u16, caps:bool, num:bool, scroll:bool, buttons:u32, inside:bool, focused:bool, system_primary:bool,
     modifier_views:[Option<Option<WindowId>>;8],
     modifier_surfaces:[Option<u64>;8],
     switching:WindowSwitch,
@@ -73,6 +109,7 @@ pub struct Seat {
 }
 impl Seat {
     pub fn new()->Self {Self {focused:true,..Self::default()}}
+    pub fn lock_leds(&self)->u8 {u8::from(self.num)|(u8::from(self.caps)<<1)|(u8::from(self.scroll)<<2)}
     /// Supersede stale geometry and pointer coordinates, preserving adopted
     /// key/focus commands. Resizes are the complete current producer set, not
     /// merely windows changed by the most recent output event.
@@ -266,6 +303,8 @@ impl Seat {
             }
         }
         if key==Key::CapsLock && state==KeyState::Pressed {self.caps=!self.caps;}
+        if key==Key::NumLock && state==KeyState::Pressed {self.num=!self.num;}
+        if key==Key::ScrollLock && state==KeyState::Pressed {self.scroll=!self.scroll;}
     }
     fn pointer(&mut self,desktop:&Desktop,window:WindowId,button:Option<(Button,bool)>,out:&mut VecDeque<Command>) {
         if self.shell_mode {self.view_pointer(desktop,window,button,None,out);return;}
@@ -468,6 +507,7 @@ pub fn browser_key(key:Key)->u32 {
         Key::Us('\'')=>0x7d,Key::Backspace=>8,Key::Tab=>9,Key::Enter=>13,
         Key::LeftShift=>0x10,Key::RightShift=>0xb0,Key::LeftControl=>0x11,Key::RightControl=>0xb1,
         Key::LeftAlt=>0x12,Key::RightAlt=>0xb2,Key::CapsLock=>0x14,Key::Escape=>0x1b,
+        Key::NumLock=>0x90,Key::ScrollLock=>0x91,
         Key::PageUp=>0x21,Key::PageDown=>0x22,Key::End=>0x23,Key::Home=>0x24,
         Key::Left=>0x25,Key::Up=>0x26,Key::Right=>0x27,Key::Down=>0x28,Key::Delete=>0x2e,
         Key::Insert=>0x7e,Key::Function(n @ 1..=12)=>0x6f+u32::from(n),_=>0,
@@ -592,7 +632,8 @@ mod native {
                 let (kind,label)=system_key(key);
                 let status=aluminos_browser_entry_v1_interaction_key(KeyEvent{key:kind,us_label:label,pressed:u32::from(state!=KeyState::Released),modifiers});
                 if matches!(status,10|11|14) {
-                    aluminos_browser_entry_v1_key(u32::from(state!=KeyState::Released),browser_key(key),browser_modifiers(modifiers),0,u32::from(state==KeyState::Repeat))
+                    let (down,key,modifiers,scalar,repeat)=view_key_event(key,state,modifiers);
+                    aluminos_browser_entry_v1_key(down,key,modifiers,scalar,repeat)
                 }else{status}
             }
         }};
@@ -727,6 +768,22 @@ mod pointer_admission_tests {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    #[test]
+    fn lock_leds_toggle_on_presses_only_and_keep_independent_bits() {
+        let mut s=Seat::new();assert_eq!(s.lock_leds(),0);
+        for (key,mask) in [(Key::NumLock,1),(Key::CapsLock,3),(Key::ScrollLock,7)] {
+            s.key(key,KeyState::Pressed);assert_eq!(s.lock_leds(),mask);
+            s.key(key,KeyState::Repeat);s.key(key,KeyState::Released);assert_eq!(s.lock_leds(),mask);
+        }
+        s.key(Key::CapsLock,KeyState::Pressed);assert_eq!(s.lock_leds(),5);
+        s.key(Key::NumLock,KeyState::Pressed);s.key(Key::ScrollLock,KeyState::Pressed);assert_eq!(s.lock_leds(),0);
+    }
+    #[test]
+    fn native_keys_preserve_text_and_shortcut_semantics() {
+        assert_eq!(view_key_event(Key::Us('u'),KeyState::Pressed,0),(1,0x55,0,'u' as u32,0));
+        assert_eq!(view_key_event(Key::Us('u'),KeyState::Pressed,1),(1,0x55,4,'U' as u32,0));
+        assert_eq!(view_key_event(Key::Us('u'),KeyState::Pressed,4),(1,0x55,2,0,0));
+    }
     #[test]
     fn shutdown_requires_control_alt_delete_press() {
         for modifiers in [0,4,8] {

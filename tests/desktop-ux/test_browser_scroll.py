@@ -32,10 +32,17 @@ class ScrollQualification(unittest.TestCase):
             interaction=dict(bounds=[16,40,width-32,height-56],extent=[width,height])
             data=bytes((0xb0,0x40,0x20,0xff))*(width*height)
             result=verify_final_pixels(data,d,interaction);self.assertEqual(len(result['points']),9)
+            self.assertTrue(verify_final_pixels(data,d,dict(bounds=interaction['bounds'],extent=[width*2,height]))['verified'])
             bad=bytearray(data);x,y=result['points'][0];bad[y*d['pitch']+x*4]=0
             with self.assertRaises(ValueError):verify_final_pixels(bad,d,interaction)
             with self.assertRaises(ValueError):verify_final_pixels(data[:-4],d,interaction)
             with self.assertRaises(ValueError):verify_final_pixels(data,d,dict(bounds=interaction['bounds'],extent=[1,1]))
+    def test_navigation_uses_new_page_identity_and_rejects_cross_page_stages(self):
+        rows=self.events()
+        for row in rows: row['view']=4
+        self.assertEqual(validate(rows)['page_id'],4)
+        rows[2]['view']=1
+        with self.assertRaises(ValueError):validate(rows)
     def test_scroll_run_parks_cursor_outside_final_page_samples(self):
         calls=[]
         qmp=SimpleNamespace(call=lambda name,args:calls.append((name,args)))

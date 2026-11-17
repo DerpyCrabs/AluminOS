@@ -134,6 +134,7 @@ aluminos-platform = { path = "platform" }
 aluminos-pci = { path = "../drivers/pci" }
 
 aluminos-input = { path = "../drivers/input" }
+aluminos-usb = { path = "../drivers/usb" }
 aluminos-virtio = { path = "../drivers/virtio" }
 aluminos-interaction = { path = "../services/interaction" }
 aluminos-desktop = { path = "../ui/desktop" }

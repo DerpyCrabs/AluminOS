@@ -254,6 +254,20 @@ mod worker_panic;
 mod device_smoke;
 #[cfg(not(feature = "test-memory"))]
 mod input_device;
+#[cfg(feature="test-input")]
+mod usb_device;
+#[cfg(all(feature="test-input",feature="native-smp"))]
+mod usb_storage;
+#[cfg(all(feature="test-input",feature="native-smp"))]
+mod usb_network;
+#[cfg(all(feature="test-input",feature="native-smp"))]
+mod usb_audio;
+#[cfg(all(feature="test-input",feature="native-smp",feature="native-hda"))]
+mod native_usb_audio;
+#[cfg(all(feature="test-input",feature="native-smp"))]
+mod usb_storage_probe;
+#[cfg(all(feature="test-input",feature="native-smp"))]
+mod usb_service;
 #[cfg(not(feature = "test-memory"))]
 mod virtio_device;
 #[cfg(not(feature = "test-memory"))]
@@ -985,11 +999,15 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
             }
         }
         if DISPLAY_CASE {
-            assert_eq!(namespace.input_functions, 2, "desktop input PCI capabilities");
+            assert!(namespace.input_functions==2 || (namespace.input_functions==0 && namespace.devices>0), "desktop input PCI capabilities");
             #[cfg(not(feature="test-input"))]
             writeln!(console, "AluminOS: DEVICES claimed={} reset={} dma-buffers={} reclaimed={}",
                 namespace.devices, namespace.devices, namespace.devices, namespace.devices).expect("serial failed");
-            writeln!(console, "AluminOS: PCI input functions={} modern-regions=complete", namespace.input_functions).expect("serial failed");
+            if namespace.input_functions!=0 {
+                writeln!(console, "AluminOS: PCI input functions={} modern-regions=complete", namespace.input_functions).expect("serial failed");
+            } else {
+                writeln!(console, "AluminOS: PCI input controller=xhci devices=keyboard,mouse").expect("serial failed");
+            }
             #[cfg(all(feature="test-input", not(any(feature="test-browser",feature="test-vkquake"))))]
             {
                 writeln!(console,"AluminOS: DEVICES claimed=2 queues=4 dma=active").expect("serial failed");
@@ -1037,6 +1055,8 @@ extern "C" fn kernel_main(abi_stack_aligned: bool) -> ! {
                 let mut seed = [0u8; 8];
                 arch::entropy::fill(&mut seed).expect("browser hardware entropy unavailable");
                 let proof = launch.as_ref().expect("browser launch proof");
+                #[cfg(all(feature="test-input",feature="native-smp",feature="native-hda"))]
+                crate::native_usb_audio::install(|| browser_guest::audio_thread_identity().and_then(|(id,engine)| (!engine).then_some(id)));
                 // Report classified physical RAM, not a fabricated host-memory
                 // size or the currently free frame count. Non-RAM holes and
                 // framebuffer/MMIO reservations are excluded.

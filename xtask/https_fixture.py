@@ -99,10 +99,10 @@ def prepare(directory):
 
 
 
-def native_audio_tone():
+def native_audio_tone(frames=24000):
     import array, io, math, wave
     samples=array.array('h')
-    for frame in range(24000):
+    for frame in range(frames):
         sample=round(8192*math.sin(2*math.pi*440*frame/48000))
         samples.extend((sample,-sample))
     if sys.byteorder!='little':samples.byteswap()
@@ -111,6 +111,25 @@ def native_audio_tone():
         sound.setnchannels(2);sound.setsampwidth(2);sound.setframerate(48000)
         sound.writeframes(samples.tobytes())
     return output.getvalue()
+
+
+def usb_audio_fixture_enabled():
+    return os.environ.get('ALUMINOS_USB_AUDIO')=='1' or os.environ.get('ALUMINOS_USB_COMPOSITE') in ('audio-storage','audio-storage-pair')
+
+
+def usb_audio_script(nonce):
+    if not re.fullmatch('[0-9a-f]{32}',nonce):raise ValueError('invalid USB audio nonce')
+    return ("""<script>(()=>{let started=false;const nonce='"""+nonce+"""';
+async function play(cycle){const audio=new Audio('/native-tone.wav');window.usbQualificationAudio=audio;
+const report=ok=>fetch('/usb-audio-result?nonce='+nonce+'&cycle='+cycle+'&ok='+ok);
+audio.onended=async()=>{audio.pause();await report(1);if(cycle===3)return;
+const next=async()=>{try{const response=await fetch('/usb-audio-next?nonce='+nonce);
+if(await response.text()===String(cycle+1)){play(cycle+1);return;}}catch(e){}setTimeout(next,50);};next();};
+audio.onerror=()=>report(0);audio.play().catch(()=>report(0));}
+const start=()=>{if(started)return;started=true;
+const ready=async()=>{try{const response=await fetch('/usb-audio-next?nonce='+nonce);
+if(await response.text()==='1'){play(1);return;}}catch(e){}setTimeout(ready,50);};ready();};
+addEventListener('click',start,{once:true});addEventListener('keydown',start,{once:true});})();</script>""").encode()
 
 
 def native_audio_page(codec='wav'):
@@ -217,15 +236,27 @@ output{position:absolute;left:32px;top:390px;white-space:pre-wrap}</style>
     return payload,color
 
 
+def usb_network_payload(nonce):
+    if not re.fullmatch('[0-9a-f]{32}',nonce):raise ValueError('invalid USB network nonce')
+    return ''.join(f'{nonce}:{i:06d}\n' for i in range(65536)).encode()
+
+
+def usb_network_script(nonce):
+    usb_network_payload(nonce)  # validate before embedding into JavaScript
+    return ("""<script>(async()=>{let expected='';for(let i=0;i<65536;i++)expected+='"""+nonce+""":'+String(i).padStart(6,'0')+'\\n';
+try{const response=await fetch('/usb-network-stream?nonce="""+nonce+"""');const text=await response.text();
+await fetch('/usb-network-complete?nonce="""+nonce+"""&ok='+(text===expected?'1':'0'));}catch(e){await fetch('/usb-network-complete?nonce="""+nonce+"""&ok=0');}})();</script>""").encode()
+
+
 def system_runner_page(nonce):
     if not re.fullmatch('[0-9a-f]{32}', nonce): raise ValueError('invalid system nonce')
     return ("""<!doctype html><meta charset="utf-8"><title>System runner</title>
 <style>body{margin:32px;background:#f5f5f5;font:24px sans-serif}
 button{width:240px;height:100px;background:rgb(41,91,137);color:white;border:0;font:24px sans-serif}</style>
-<h1>AluminOS system interaction</h1><button id="check">Pointer, then Space</button>
+<h1>AluminOS system interaction</h1><button id="check">Pointer, then Space</button><textarea id="typing" style="display:block;width:240px;height:100px;background:rgb(153,91,35)"></textarea><div style="height:1600px"></div>
 <script>let clicks=0;const button=document.getElementById('check');
 button.onclick=()=>{++clicks;button.style.backgroundColor=clicks===1?'rgb(47,151,89)':'rgb(131,61,157)';
-fetch('/system-runner-result?nonce="""+nonce+"""&clicks='+clicks)};</script>""").encode()
+fetch('/system-runner-result?nonce="""+nonce+"""&clicks='+clicks)};const typing=document.getElementById('typing');typing.onfocus=()=>fetch('/system-runner-focus?nonce="""+nonce+"""');typing.oninput=()=>{if(typing.value==='usb'||typing.value==='ab'){typing.style.backgroundColor='rgb(35,137,153)';fetch('/system-runner-text?nonce="""+nonce+"""&value='+typing.value)}};</script>""").encode()
 
 
 def browser_page(nonce):
@@ -271,11 +302,13 @@ viewportChanged();
 function changed() {
   document.getElementById('values').textContent =
     'Source: ' + source.value + '\nDestination: ' + destination.value;
+  if (source.value === 'usb' || source.value === 'ab') fetch('/system-runner-text?nonce='+document.getElementById('nonce').textContent+'&value='+source.value);
   const matched = source.value === 'café' && destination.value === 'café';
   document.getElementById('status').textContent = matched ?
     'Both editors contain the same text' : 'Editing through native system services';
   document.getElementById('status').style.backgroundColor = matched ? '#c7eed4' : '#fff0c2';
 }
+source.addEventListener('focus',()=>fetch('/system-runner-focus?nonce='+document.getElementById('nonce').textContent));
 source.addEventListener('beforeinput', event => { if (event.data === 'x' && source.value === '') event.preventDefault(); });
 source.addEventListener('input', changed);
 destination.addEventListener('input', changed);
@@ -521,6 +554,38 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
             # Explicit browser-test mode may coexist with a real app backend.
             # Keep only its finite controlled pages here; the desktop-client
             # gateway and every other app request retain ordinary proxy routing.
+            if self.path.startswith('/usb-audio-'):
+                if not shell_input or not usb_audio_fixture_enabled() or self.headers.get_all('Host')!=['aluminos.test']:
+                    self.send_error(400);return
+                if self.path=='/usb-audio-next?nonce='+nonce:
+                    path=directory/'usb-audio-next.json';value=json.loads(path.read_text()) if path.exists() else {}
+                    initial=0 if os.environ.get('ALUMINOS_USB_COMPOSITE') in ('audio-storage','audio-storage-pair') else 1
+                    payload=str(value.get('cycle',initial) if value.get('nonce')==nonce else initial).encode()
+                    self.send_response(200);self.send_header('Content-Length',str(len(payload)));self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(payload);return
+                match=re.fullmatch(r'/usb-audio-result\?nonce='+nonce+r'&cycle=([123])&ok=([01])',self.path)
+                if not match:self.send_error(400);return
+                cycle=int(match[1]);value={'nonce':nonce,'cycle':cycle,'ended':match[2]=='1'}
+                path=directory/f'usb-audio-result-{cycle}.json';temporary=path.with_suffix('.tmp')
+                temporary.write_text(json.dumps(value));temporary.replace(path)
+                self.send_response(200);self.send_header('Content-Length','0');self.end_headers();return
+            if self.path.startswith('/usb-network-'):
+                if not shell_input or os.environ.get('ALUMINOS_USB_NETWORK')!='1' or self.headers.get_all('Host')!=['aluminos.test']:
+                    self.send_error(400);return
+                if self.path=='/usb-network-stream?nonce='+nonce:
+                    payload=usb_network_payload(nonce)
+                    self.send_response(200);self.send_header('Content-Type','text/plain');self.send_header('Content-Length',str(len(payload)));self.send_header('Cache-Control','no-store');self.end_headers()
+                    self.wfile.write(payload[:4096]);self.wfile.flush()
+                    pending=directory/'usb-network-started.pending';pending.write_text(json.dumps({'nonce':nonce,'bytes':len(payload),'prefix':4096})+'\n');pending.replace(directory/'usb-network-started.json')
+                    until=time.monotonic()+30
+                    while not (directory/'usb-network-release').exists():
+                        if time.monotonic()>=until:return
+                        time.sleep(.01)
+                    self.wfile.write(payload[4096:]);self.wfile.flush();return
+                if self.path in ('/usb-network-complete?nonce='+nonce+'&ok=1','/usb-network-complete?nonce='+nonce+'&ok=0'):
+                    result={'nonce':nonce,'verified':self.path.endswith('ok=1'),'bytes':len(usb_network_payload(nonce))}
+                    pending=directory/'usb-network-complete.pending';pending.write_text(json.dumps(result)+'\n');pending.replace(directory/'usb-network-complete.json')
+                    self.send_response(200);self.send_header('Content-Length','0');self.end_headers();return
+                self.send_error(400);return
             controlled_shell = shell_input and self.path in (
                 '/shell-input', '/shell-navigation/a', '/shell-navigation/b', '/shell-navigation/pending', '/browser-progress', '/browser-scroll', '/browser-video', '/browser-video-close', '/browser-video.mp4', '/browser-video-stability', '/browser-video-stability.mp4', '/browser-audio-observation')
             if shell_input and self.path.startswith('/system-runner'):
@@ -528,6 +593,18 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                     self.send_error(400); return
                 if self.path == '/system-runner':
                     payload = system_runner_page(nonce)
+                    if os.environ.get("ALUMINOS_USB_NETWORK")=="1":payload+=usb_network_script(nonce)
+                    if usb_audio_fixture_enabled():payload+=usb_audio_script(nonce)
+                elif self.path.startswith('/system-runner-focus?'):
+                    if self.path != '/system-runner-focus?nonce='+nonce:
+                        self.send_error(400); return
+                    (directory/'system-runner-focus.json').write_text(json.dumps(dict(nonce=nonce))+'\n')
+                    payload = b'accepted'
+                elif self.path.startswith('/system-runner-text?'):
+                    if self.path not in ('/system-runner-text?nonce='+nonce+'&value=usb', '/system-runner-text?nonce='+nonce+'&value=ab'):
+                        self.send_error(400); return
+                    (directory/'system-runner-text.json').write_text(json.dumps(dict(nonce=nonce, value=self.path.rsplit('=',1)[1]))+'\n')
+                    payload = b'accepted'
                 else:
                     match = re.fullmatch(r'/system-runner-result\?nonce=([0-9a-f]{32})&clicks=([12])', self.path)
                     if not match or match[1] != nonce:
@@ -630,7 +707,7 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 return
             if self.path in ('/native-audio','/native-tone.wav','/native-tone.flac') and self.headers.get_all('Host')==['aluminos.test']:
                 tone=self.path!='/native-audio'
-                payload=(directory/'native-tone.flac').read_bytes() if self.path=='/native-tone.flac' else native_audio_tone() if tone else native_audio_page(audio_codec)
+                payload=(directory/'native-tone.flac').read_bytes() if self.path=='/native-tone.flac' else native_audio_tone(96000 if os.environ.get('ALUMINOS_USB_COMPOSITE') in ('audio-storage','audio-storage-pair') else 24000) if tone else native_audio_page(audio_codec)
                 code=200;start=0;end=len(payload)-1
                 requested=self.headers.get('Range') if tone else None
                 if requested:
@@ -694,6 +771,8 @@ def serve(directory, worker_gate=False, stress_gate=False, handshake_timeout=5, 
                 return
             is_browser = self.path in ('/browser', '/input-latency', '/shell-input', '/browser-progress', '/browser-scroll')
             payload = browser_scroll_page(nonce) if self.path == '/browser-scroll' else browser_progress_page(nonce) if self.path == '/browser-progress' else shell_input_page(nonce) if self.path == '/shell-input' else latency_page(nonce) if self.path == '/input-latency' else browser_page(nonce) if is_browser else body
+            if self.path=='/browser' and os.environ.get('ALUMINOS_USB_NETWORK')=='1':payload+=usb_network_script(nonce)
+            if self.path=='/browser' and usb_audio_fixture_enabled():payload+=usb_audio_script(nonce)
             print(f'GET {self.path} host=aluminos.test nonce={nonce}', flush=True)
             if worker_gate:
                 # Test-only coordination: the QMP owner releases the response

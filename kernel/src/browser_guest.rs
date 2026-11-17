@@ -15,7 +15,7 @@ use core::{ffi::{c_char, c_void}, fmt::Write, pin::Pin, ptr,
 
 use crate::application_runtime::{Runtime,RUNTIME,THREADS,services};
 
-#[cfg(any(feature="test-browser-audio",feature="test-browser-nvidia"))]
+#[cfg(any(feature="test-browser-audio",feature="native-hda"))]
 pub(crate) fn audio_thread_identity()->Option<(ThreadId,bool)> {
     if !context_ok() || arch::runtime::current_cpu_index()!=Some(0){return None;}
     let id=current_scheduler().current_id();Some((id,id==initial().id))
@@ -42,8 +42,11 @@ fn with_console(f:impl FnOnce(&mut board::Console))->bool {
     written
 }
 
+#[track_caller]
 fn fatal() -> ! {
+    let location=core::panic::Location::caller();
     with_console(|c| {
+        writeln!(c, "AluminOS: browser-fatal at={location}").ok();
         writeln!(c, "AluminOS: BROWSER fatal (acceptance unavailable)").ok();
         writeln!(c, "AluminOS: TEST FAIL").ok();
         c.drain().ok();
@@ -410,7 +413,7 @@ struct Boot {
     host: &'static BootstrapHost, frames: &'static Frames,
     prepared: &'static arch::cxx_image::Prepared,
     resources: &'static [u8], roots: Vec<Vec<u8>>,
-    device: NativeNet, inputs:[crate::input_device::NativeInput;2], route: aluminos_network::Config, endpoint: aluminos_network::Endpoint,
+    device: NativeNet, inputs:alloc::vec::Vec<crate::input_device::NativeInput>, route: aluminos_network::Config, endpoint: aluminos_network::Endpoint,
     physical_pages:u64,
     display: Box<dyn aluminos_display::Display>,
     #[cfg(feature="test-browser-mesa")] gpu:Box<crate::nvidia_probe::RetainedDisplay>,
@@ -450,7 +453,7 @@ fn setup(boot: Boot) -> Started {
         }
     }
     #[cfg(feature="test-browser-smp")]
-    let input_irqs=inputs.each_ref().map(|input|input.irq());
+    let input_irqs=inputs.iter().map(|input|input.irq()).collect::<Option<alloc::vec::Vec<_>>>();
     let permissions = Permissions {read:true,write:true,execute:true};
     let mut backend = require(unsafe {Backend::new(host,frames,scheduler_access(),
         require(AssignedComponentId::new(1)), PermissionPolicy {root:permissions,
@@ -574,8 +577,8 @@ fn setup(boot: Boot) -> Started {
     #[cfg(feature="test-browser-smp")]
     http.attach(owner);
     #[cfg(feature="test-browser-smp")]
-    if let [Some(keyboard),Some(pointer)]=input_irqs {
-        crate::browser_smp::attach_input(owner,[keyboard,pointer]);
+    if let Some(irqs)=input_irqs {
+        crate::browser_smp::attach_input(owner,irqs);
     }
     Started {runtime,preinit,init,owner,
         #[cfg(feature="native-browser-storage")] disk_running,
@@ -588,6 +591,10 @@ fn initialize_libc(started:&Started){
     let tls = initial().tls;
     if unsafe {context::thread_pointer()} != tls.thread_pointer()
         || unsafe {aluminos_libc_publish_initial_tls_v1(tls.tcb_pointer() as *mut c_void,tls.canary())} != 0 {fatal();}
+    #[cfg(feature="native-smp")]
+    started.owner.start_usb_services();
+    #[cfg(feature="test-browser-smp")]
+    started.owner.start_http_service();
     stage("constructors");
     require(unsafe {started.runtime.initialize(started.preinit,started.init)});
     #[cfg(feature="native-browser-storage")]
@@ -682,8 +689,16 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
         require(THREADS.get().reap());
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
             native_failure(format_args!("system-shutdown requested"));
+            // Join disk readers before frontend/GPU cleanup can consume their
+            // I/O deadline. No seat lock or IRQ mask spans this cancellation.
+            #[cfg(all(feature="test-browser-smp",feature="native-smp"))]
+            started.owner.finish_usb_consumer(true);
             unsafe extern "C" {fn aluminos_browser_entry_v1_close()->u32;}
-            if unsafe {aluminos_browser_entry_v1_close()}!=0 {fatal();}
+            let close_result=unsafe {aluminos_browser_entry_v1_close()};
+            if close_result!=0 {
+                native_failure(format_args!("shutdown-close result={close_result}"));
+                fatal();
+            }
             foreground_console(|c| {writeln!(c,"AluminOS: browser-native shutdown-producers joined").ok();});
             #[cfg(feature="test-browser-smp")]
             {
@@ -714,6 +729,7 @@ unsafe fn enter(pointer:*mut Entry,_thread:&dyn Thread) -> ! {
             }
             #[cfg(feature="test-browser-smp")]
             {crate::browser_smp::stop_joined();with_console(|c|require(started.running.finish(c)));}
+            started.owner.shutdown_input();
             native_failure(format_args!("system-shutdown completed"));
             arch::halt();
         }
@@ -777,7 +793,7 @@ pub unsafe fn run(
     host:&'static BootstrapHost,frames:&'static Frames,prepared:arch::cxx_image::Prepared,
     config:&boot_https::Config,start_url:&str,
     #[cfg(feature="native-browser-storage")] disk:crate::ext4_mount::MountedRoot,
-    resources:&browser_resources::Verified,device:NativeNet,inputs:[crate::input_device::NativeInput;2],
+    resources:&browser_resources::Verified,device:NativeNet,inputs:alloc::vec::Vec<crate::input_device::NativeInput>,
     route:aluminos_network::Config,endpoint:aluminos_network::Endpoint,physical_pages:u64,
     display: Box<dyn aluminos_display::Display>,
     #[cfg(feature="test-browser-mesa")] gpu:Box<crate::nvidia_probe::RetainedDisplay>,

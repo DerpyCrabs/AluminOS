@@ -43,7 +43,7 @@ pub(crate) fn initialize(net: NativeNet, config: &boot_https::Config) -> Result<
     Ok(())
 }
 pub(crate) struct Primary {
-    devices: [crate::input_device::NativeInput; 2],
+    devices: alloc::vec::Vec<crate::input_device::NativeInput>,
     state: crate::input_guest::State,
     announced: bool,
     complete: bool,
@@ -51,7 +51,7 @@ pub(crate) struct Primary {
     presents: u64,
 }
 impl Primary {
-    pub(crate) fn new(host: &'static BootstrapHost, devices: [crate::input_device::NativeInput; 2])
+    pub(crate) fn new(host: &'static BootstrapHost, devices: alloc::vec::Vec<crate::input_device::NativeInput>)
         -> Result<Self, &'static str> {
         let _mask = crate::virtio_device::Mask::new(host);
         let mut state = crate::input_guest::State::new().map_err(|_| "input scene")?;

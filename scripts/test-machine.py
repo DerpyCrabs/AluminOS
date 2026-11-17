@@ -10,6 +10,17 @@ spec=importlib.util.spec_from_file_location('machine',Path(__file__).with_name('
 m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 class MachineConfiguration(unittest.TestCase):
+    def test_usb_pointer_selection_survives_privileged_runner(self):
+        from machine_config import configuration
+        for pointer in ['mouse','tablet','wacom']:
+            with patch.dict(os.environ,{'ALUMINOS_USB_INPUT':'1','ALUMINOS_USB_POINTER':pointer,'ALUMINOS_USB_HUBS':'2'},clear=True),patch.object(m.subprocess,'run') as launch:
+                m.run_system(configuration('mind'),'browser',45)
+                argv=launch.call_args.args[0]
+                self.assertEqual(argv[:3],['sudo','-n','env'])
+                self.assertIn('ALUMINOS_USB_POINTER='+pointer,argv)
+                self.assertIn('ALUMINOS_USB_INPUT=1',argv)
+                self.assertIn('ALUMINOS_USB_HUBS=2',argv)
+
     def test_bad_vm_inputs_fail_before_any_build_stage(self):
         with patch.object(m, 'preflight', side_effect=ValueError('bad VM pin')), patch.object(m, 'stage') as stage:
             with self.assertRaisesRegex(ValueError, 'bad VM pin'): m.build()

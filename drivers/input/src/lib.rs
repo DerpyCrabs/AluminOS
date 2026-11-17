@@ -72,6 +72,9 @@ pub enum Event {
     Relative { axis: Axis, delta: i32 },
     /// Discrete wheel steps; positive moves content viewport right/down.
     Scroll { axis: Axis, steps: i32 },
+    /// Digitizer state accompanying the position in the same batch. Pressure
+    /// is normalized to 0..65535; zero means no contact.
+    Pen { pressure: u16, eraser: bool },
     /// A batch was lost. Consumer must release its held keys/buttons and discard
     /// partial pointer state; this is not a fabricated physical release event.
     Resynchronize,
@@ -81,6 +84,10 @@ pub struct Capabilities {
     pub keyboard: bool,
     pub absolute_pointer: bool,
     pub relative_pointer: bool,
+}
+impl Capabilities {
+    pub fn union(self,other:Self)->Self {Self{keyboard:self.keyboard||other.keyboard,absolute_pointer:self.absolute_pointer||other.absolute_pointer,relative_pointer:self.relative_pointer||other.relative_pointer}}
+    pub fn desktop_ready(self)->bool {self.keyboard && (self.absolute_pointer || self.relative_pointer)}
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

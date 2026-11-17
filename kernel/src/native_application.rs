@@ -29,7 +29,7 @@ impl Window {
 }
 struct State {gpu:Option<Box<RetainedDisplay>>,owner:*mut c_void,
  info:crate::nvidia_gsp_init::RenderInfo,leases:AtomicUsize,screens:Vec<Arc<Screen>>,windows:Vec<Arc<Window>>,next:u64,
- inputs:[crate::input_device::NativeInput;2],events:VecDeque<Input>,position:[f32;2],visible:Option<u64>}
+ inputs:alloc::vec::Vec<crate::input_device::NativeInput>,usb_services:Vec<crate::usb_service::Running>,events:VecDeque<Input>,position:[f32;2],visible:Option<u64>}
 static STATE:AtomicPtr<State>=AtomicPtr::new(core::ptr::null_mut());
 // Immutable identity is separate from the exclusively borrowed UI state.
 static UI_OWNER:spin::Once<aluminos_scheduler::ThreadId>=spin::Once::new();
@@ -66,8 +66,9 @@ fn state()->&'static mut State {
  unsafe{&mut *p}
 }
 fn window(s:&State,id:u64)->Option<Arc<Window>> {s.windows.iter().find(|w|w.id==id && !w.closed.load(Ordering::Acquire)).cloned()}
-pub(crate) fn start(mut gpu:Box<RetainedDisplay>,inputs:[crate::input_device::NativeInput;2]) {
+pub(crate) fn start(mut gpu:Box<RetainedDisplay>,inputs:alloc::vec::Vec<crate::input_device::NativeInput>,frames:&'static crate::frame_owner::Frames) {
  crate::mesa_gpu::initialize(&mut gpu).expect("application GPU initialization");
+ crate::native_usb_audio::install(||Some(current()));
  gpu.install_audio(||Some(current()),|args|crate::application_runtime::output(alloc::format!("AluminOS: HDA {args}\n").as_bytes())).expect("application audio");
  let mut screens=Vec::new();let mut x=0i32;
  for i in 0..gpu.render_output_count(){let surface=gpu.render_output_surface(i).unwrap();let (_,_,timing)=gpu.render_output_mode(i).unwrap();
@@ -76,7 +77,17 @@ pub(crate) fn start(mut gpu:Box<RetainedDisplay>,inputs:[crate::input_device::Na
  let owner=unsafe{aluminos_nvk_owner_create((&mut *gpu as *mut RetainedDisplay).cast(),&Operations::native())};assert!(!owner.is_null());
  assert!(UI_OWNER.get().is_none(),"native application already installed");
  UI_OWNER.call_once(current);
- let s=Box::new(State{gpu:Some(gpu),owner,info,leases:AtomicUsize::new(0),screens,windows:Vec::new(),next:1,inputs,events:VecDeque::new(),position:[0.0;2],visible:None});
+ let (inputs,usb_services)=crate::arch::runtime::with_local_interrupts_masked(||{
+  let mut proxies=Vec::new();let mut running=Vec::new();
+  for device in inputs {if let crate::input_device::NativeInput::Usb(device)=device {
+   // SDL polls CPU-owned input reports each frame; the USB owner itself waits
+   // independently on IRQ/request events, including when the app is idle.
+   let (proxy,service)=crate::usb_service::start(device,frames,None).expect("application USB service");
+   proxies.push(crate::input_device::NativeInput::UsbService(proxy));running.push(service);
+  }else{proxies.push(device);}}
+  (proxies,running)
+ });
+ let s=Box::new(State{gpu:Some(gpu),owner,info,leases:AtomicUsize::new(0),screens,windows:Vec::new(),next:1,inputs,usb_services,events:VecDeque::new(),position:[0.0;2],visible:None});
  assert!(STATE.compare_exchange(core::ptr::null_mut(),Box::into_raw(s),Ordering::Release,Ordering::Relaxed).is_ok());
  assert!(crate::native_window::install(&WINDOW_PROVIDER));
  crate::application_runtime::output(b"AluminOS: native-application devices=ready graphics=vulkan input=virtio audio=hda\n");
@@ -87,6 +98,10 @@ pub(crate) fn stop(){
  assert_eq!(s.leases.load(Ordering::Acquire),0,"application Vulkan instances still alive");
  assert!(s.screens.iter().all(|o|!o.claimed()),"application swapchains still alive");
  assert!(crate::native_window::uninstall(&WINDOW_PROVIDER));
+ loop {
+  let service=crate::arch::runtime::with_local_interrupts_masked(||s.usb_services.pop());
+  let Some(service)=service else{break;};service.stop().expect("application USB join");
+ }
  unsafe{aluminos_nvk_owner_destroy(s.owner)};s.owner=core::ptr::null_mut();
  s.gpu.take().unwrap().shutdown().expect("application GPU shutdown");
  crate::application_runtime::output(b"AluminOS: native-application shutdown=verified\n");
@@ -171,6 +186,7 @@ unsafe extern "C" fn window_poll(out:*mut Input)->i32 {
  if w.relative.load(Ordering::Acquire){e.flags=1;if i==0{e.x=delta as f32}else{e.y=delta as f32}}
  else{s.position[i]=(s.position[i]+delta as f32).clamp(0.0,(if i==0{g.width}else{g.height}).saturating_sub(1) as f32);e.x=s.position[0];e.y=s.position[1];}},
  Event::Scroll{axis,steps}=>{e.kind=4;if axis==Axis::X{e.x=steps as f32}else{e.y=-(steps as f32)}},
+ Event::Pen{..}=>continue, // This window ABI exposes pointer/button compatibility only.
  Event::Resynchronize=>{e.kind=5;e.flags=0;s.events.push_back(e);e.flags=1;},}
  s.events.push_back(e);}}}
  if let Some(e)=s.events.pop_front(){unsafe{out.write(e)};1}else{0}

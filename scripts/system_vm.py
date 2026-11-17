@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+import usb_input
 
 
 def vfio_helpers(root):
@@ -98,6 +99,7 @@ def run(root, config, application, timeout):
         if read_diagnostic:
             from ext4_read_diagnostic import stage_request
             stage_request(esp)
+        usb_input.stage_network_selection(esp)
         volume = v.SystemVolume(root, published, directory, read_diagnostic=read_diagnostic)
         volume.prepare_boot(esp, directory, boot_arch='BOOTAA64.EFI')
         shutil.copyfile(inputs['vars'], directory/'VARS.fd')
@@ -113,12 +115,14 @@ def run(root, config, application, timeout):
                 '-drive', f'if=pflash,format=raw,readonly=on,file={inputs["code"]}',
                 '-drive', f'if=pflash,format=raw,file={directory}/VARS.fd',
                 '-device', 'virtio-gpu-pci,id=gpu,disable-legacy=on,disable-modern=off,xres=1024,yres=768',
-                '-device', 'virtio-keyboard-pci,disable-legacy=on,disable-modern=off',
-                '-device', 'virtio-tablet-pci,disable-legacy=on,disable-modern=off',
+                *usb_input.arguments(), *usb_input.storage_arguments(directory), *usb_input.audio_arguments(directory),
                 '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,disable-legacy=on,disable-modern=off,netdev=net0,mac=52:54:00:12:34:56,romfile=',
                 *volume.arguments(), '-qmp', f'unix:{qmp_path},server=on,wait=off']
         (directory/'command.json').write_text(json.dumps(args, indent=2)+'\n')
         env = dict(os.environ, LD_LIBRARY_PATH=str(inputs['slirp'].parent))
+        if usb_input.audio_enabled():
+            import audio_capture_timing
+            env=audio_capture_timing.environment(directory,env)
         with (directory/'serial.log').open('w') as serial, (directory/'qemu.stderr.log').open('w') as errors, (directory/'qmp.jsonl').open('w') as qmp_log:
             deadline = time.monotonic()+timeout
             proc = subprocess.Popen(args, cwd=directory, env=env, stdin=subprocess.DEVNULL, stdout=serial, stderr=errors)
@@ -153,10 +157,24 @@ def run(root, config, application, timeout):
                 path = directory/'desktop.ppm'
                 qmp.call('screendump', {'filename': str(path)})
                 return parse_ppm(path.read_bytes())
+            if usb_input.enabled():
+                usb_input.exercise_storage(qmp, progress, deadline, directory)
+                usb_input.hotplug(qmp, progress, deadline, directory)
+                outcome['usb_hotplug_verified'] = True
+                outcome['usb_network_reconnect'] = usb_input.network_reconnect(qmp,progress,deadline,directory)
+                outcome['usb_pen'] = usb_input.verify_pen(qmp,directory,deadline,progress)
+                outcome['usb_leds'] = usb_input.verify_leds(qmp, directory, deadline, progress)
             outcome['interaction'] = exercise(qmp, capture, directory,
                 (fixture_dir/'https-nonce').read_text().strip(), deadline, progress)
+            if usb_input.enabled(): outcome['usb_typing'] = usb_input.type_text(qmp, directory, (fixture_dir/'https-nonce').read_text().strip(), deadline, progress, capture)
+            if usb_input.enabled():
+                outcome['usb_composite'] = usb_input.exercise_composite(qmp, progress, deadline, directory)
+                outcome['usb_scroll'] = (usb_input.verify_scroll(qmp, capture, directory, deadline, progress)
+                    if usb_input.pointer_model()!='usb-wacom-tablet' else {'supported':False,'reason':'QEMU PenPartner vendor reports contain no wheel'})
             # The pinned QEMU exports PPM; the validated RGB captures above
             # are the authoritative scanout artifacts.
+            usb_input.exercise_audio(progress,directory,deadline)
+            usb_input.prepare_storage_shutdown(qmp,progress,deadline,directory)
             keys = ('ctrl', 'alt', 'delete')
             for down, group in ((True,keys),(False,reversed(keys))):
                 qmp.call('input-send-event', {'events': [
@@ -164,8 +182,13 @@ def run(root, config, application, timeout):
                     for key in group]})
             text = await_stage(lambda text: 'system-shutdown completed' in text)
             validate_shutdown(text)
+            if usb_input.enabled() and not usb_input.controllers_stopped(text):
+                raise RuntimeError("USB controller shutdown was not verified")
+            if usb_input.enabled():outcome['usb_service']=usb_input.verify_service(text,http=application=='browser')
             qmp.call('quit'); proc.wait(timeout=10)
             qmp.close(); qmp = None
+        outcome['usb_audio']=usb_input.verify_audio(directory)
+        outcome['usb_storage']=usb_input.verify_storage(directory)
         volume.verify(directory)
         volume.commit()
         outcome.update(success=True, shutdown=True, root_verified=True)

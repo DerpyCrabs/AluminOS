@@ -175,6 +175,7 @@ dependencies = [
  "aluminos-serial",
  "aluminos-text",
  "aluminos-tls",
+ "aluminos-usb",
  "aluminos-virtio",
  "limine",
  "rustls",
@@ -386,6 +387,17 @@ dependencies = [
  "spin 0.12.3",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "aluminos-usb"
+version = "0.1.0"
+dependencies = [
+ "aluminos-audio",
+ "aluminos-block",
+ "aluminos-input",
+ "aluminos-net",
+ "spin 0.12.3",
 ]
 
 [[package]]

@@ -140,6 +140,17 @@ mod native {
         pub(crate) fn service_source(&self) -> Result<crate::arch::irq_boot::ServiceSource, Error> {
             crate::arch::irq_boot::service_source(self.domain).map_err(|_|Error::Backend)
         }
+        /// Shared PCI/DMA allocation for protocol drivers with non-virtio rings.
+        /// Publication retains the pages permanently, including on driver failure.
+        pub(crate) fn allocate_dma(&mut self, bytes:usize) -> Result<DeviceBuffer<'static,'static,'static,'static>,Error> {
+            if self.runtime().is_some() || bytes==0 {return Err(Error::Backend);}
+            let _mask=Mask::new(self.host);
+            let pages=bytes.checked_add(4095).ok_or(Error::Bounds)?/4096;
+            let pages=self.frames.allocate(pages as u64,1).map_err(|_|Error::Backend)?;
+            let mut buffer=self.domain.map_owned(pages,Direction::Bidirectional,u64::MAX).map_err(|_|Error::Backend)?;
+            buffer.as_bytes_mut().fill(0);
+            Ok(buffer.publish())
+        }
         // Only NativeNet requests this after exclusive transport preparation.
         pub(crate) fn runtime_candidate(&mut self) -> Result<Arc<RuntimeDevice>, Error> {
             if self.runtime.is_some() { return Err(Error::Backend); }

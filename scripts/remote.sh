@@ -35,7 +35,10 @@ elif [[ -n "$machine" ]]; then
     target=$(python3 "$root/scripts/machine_config.py" "$machine" arch)
     runner_override=$(python3 "$root/scripts/machine_config.py" "$machine" runner)
 fi
-case "$action" in system-check|quake-linux|quake-linux-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|build|run|host-test|arch-check) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
+case "$action" in usb-audio-sink-check|usbip-fixture-check|qemu-usb-build|usb-fixture-check|usb-fixture-prepare|system-check|quake-linux|quake-linux-build|git-build|ext4-check|fs-bench|vfio|vfio-setup|build|run|host-test|arch-check) ;; *) echo 'unknown runner action' >&2; exit 2 ;; esac
+if [[ "$action" == usb-fixture-* && ( -z "$machine" || -n "$image_case" ) ]]; then
+    echo 'usb-fixture-prepare requires --machine without --case' >&2; exit 2
+fi
 if [[ ( "$action" == quake-linux-build || "$action" == quake-linux ) && ( "$target" != x86_64 || -n "$image_case" || ( -n "$runner_override" && "$runner_override" != mind ) ) ]]; then
     echo 'quake-linux-build requires --target x86_64 on mind, without --case' >&2; exit 2
 fi
@@ -131,7 +134,7 @@ run_one() (
     printf -v remote_command 'bash -s -- %q %q %q %q %q %q %q %q' "$remote" "$action" "$arch" "$timeout" "$image_case" "$qemu_pinning" "$jobs" "$machine"
     # These are explicit runner-local paths/settings. Forward values literally;
     # the selected image's existing validators own admission and pin checking.
-    for name in ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
+    for name in ALUMINOS_USB_COMPOSITE ALUMINOS_USB_INPUT ALUMINOS_USB_CONTROLLERS ALUMINOS_USB_AUDIO ALUMINOS_USB_SPEED ALUMINOS_USB_NETWORK ALUMINOS_USB_NETWORK_MODE ALUMINOS_USB_POINTER ALUMINOS_USB_HUBS ALUMINOS_USB_STORAGE ALUMINOS_USB_STORAGE_MODEL ALUMINOS_USB_STORAGE_CANCEL ALUMINOS_VKQUAKE_FILE_TRACE ALUMINOS_EXT4_READ_DIAGNOSTIC ALUMINOS_VKQUAKE_OBSERVE ALUMINOS_VKQUAKE_LINUX_COMPRESSION ALUMINOS_VKQUAKE_GPU_TIMING ALUMINOS_VKQUAKE_VSYNC ALUMINOS_FS_BENCH_RESUME ALUMINOS_VFIO_OBSERVATION_VIDEO ALUMINOS_VFIO_CYCLES ALUMINOS_VFIO_VIDEO_STABILITY ALUMINOS_DISPLAY_MODES ALUMINOS_VFIO_BROWSER_ANIMATION ALUMINOS_VFIO_BROWSER_PROFILE ALUMINOS_VFIO_BROWSER_SCROLL ALUMINOS_VFIO_BROWSER_VIDEO ALUMINOS_VFIO_BROWSER_WINDOWS ALUMINOS_VFIO_BROWSER_OBSERVE ALUMINOS_VFIO_DRAG_SECONDS CLANG LLVM_AR ALUMINOS_DERP_ORIGIN ALUMINOS_DERP_ROOT ALUMINOS_AUDIO_QEMU ALUMINOS_AUDIO_SLIRP ALUMINOS_AUDIO_PLATFORM ALUMINOS_AUDIO_BROWSER_MEMORY ALUMINOS_AUDIO_CODEC ALUMINOS_AUDIO_CONTROL_TEST ALUMINOS_AUDIO_NEGATIVE ALUMINOS_AUDIO_LIFECYCLE ALUMINOS_AUDIO_TEARDOWN ALUMINOS_INPUT_LATENCY ALUMINOS_PAGE_LOAD ALUMINOS_DEADLINE_TRACE ALUMINOS_DESKTOP_MEDIA_IDLE_COUNTERS ALUMINOS_NATIVE_IDLE_POLICY; do
         if [[ -v "$name" ]]; then
             printf -v argument ' %q' "$name=${!name}"
             remote_command+=$argument
@@ -171,6 +174,33 @@ if [[ "$2" == ext4-check ]]; then
 fi
 if [[ "$2" == fs-bench ]]; then
     exec python3 toolchains/fs-bench/run.py --timeout "$4"
+fi
+if [[ "$2" == usb-audio-sink-check ]]; then
+    python3 -B scripts/test-usb-audio-sink.py --unit
+    mkdir -p target/usb-audio-sink
+    cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror scripts/native/usb_audio_sink.c -o target/usb-audio-sink/probe $(pkg-config --cflags --libs libpipewire-0.3)
+    exec python3 -B scripts/test-usb-audio-sink.py target/usb-audio-sink/probe
+fi
+if [[ "$2" == usbip-fixture-check ]]; then
+    python3 -B scripts/test-usbip-fixture.py
+    python3 -B scripts/test-usbip-composite.py
+    python3 -B scripts/test-usbip-worker.py
+    mkdir -p target/usbip-fixture
+    cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror scripts/native/usbip_iso_probe.c -o target/usbip-fixture/iso-probe
+    cc -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror scripts/native/usbip_composite_probe.c -o target/usbip-fixture/composite-probe
+    sudo -n python3 -B scripts/usbip_fixture.py target/usbip-fixture/iso-probe
+    exec sudo -n python3 -B scripts/usbip_worker.py --probe target/usbip-fixture/composite-probe
+fi
+if [[ "$2" == qemu-usb-build ]]; then
+    exec python3 -B toolchains/qemu/arm-net/enable-usb.py
+fi
+if [[ "$2" == usb-fixture-prepare || "$2" == usb-fixture-check ]]; then
+    python3 -B scripts/test-usb-gadget.py
+    python3 -B scripts/usb_gadget.py
+    if [[ "$2" == usb-fixture-check ]]; then
+        sudo -n python3 -B scripts/usb_gadget.py --probe
+    fi
+    exit
 fi
 # Installation is intentionally explicit, not performed by the harness.
 if [[ "$2" == vfio || "$2" == vfio-setup ]]; then

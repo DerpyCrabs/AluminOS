@@ -244,7 +244,7 @@ fn home_with_primary(cpu:usize,host:&'static BootstrapHost,frames:&'static Frame
 /// validated immutable C++ image, trusted boot time and exclusive console owner.
 /// No libc activation or foreign task already exists. Never returns/reclaims.
 pub(crate) unsafe fn run(prepared:arch::smp::Prepared,host:&'static BootstrapHost,frames:&'static Frames,
-    image:arch::cxx_image::Prepared,config:&crate::boot_https::Config,network:crate::net_device::NativeNet,inputs:[crate::input_device::NativeInput;2],console:board::Console,psci:Psci)->!{
+    image:arch::cxx_image::Prepared,config:&crate::boot_https::Config,network:crate::net_device::NativeNet,inputs:alloc::vec::Vec<crate::input_device::NativeInput>,console:board::Console,psci:Psci)->!{
     // SAFETY: before MP release/foreign access, exact validated image, once only.
     require(unsafe{image.resolve_once()});
     let domain=require(WaitDomain::new(256,4,Arc::new(Wake)));

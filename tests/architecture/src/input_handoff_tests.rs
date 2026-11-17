@@ -107,3 +107,16 @@ fn modern_block_handoff_requires_initial_reset_and_excludes_legacy_boot(){
     let mut active=Config::new();active.put(0,4,0x1042_1af4);active.status=4;let f=active.inventory();assert!(handoff::reset_for(&mut active,&f,DeviceKind::Block).is_err());
     let mut boot=Config::new();boot.put(0,4,0x1001_1af4);let f=boot.inventory();assert!(handoff::reset_for(&mut boot,&f,DeviceKind::Block).is_err());assert!(boot.writes.is_empty());
 }
+
+#[test]
+fn desktop_input_admission_combines_controller_capabilities() {
+    use aluminos_input::Capabilities;
+    let keyboard=Capabilities{keyboard:true,..Capabilities::default()};
+    for pointer in [Capabilities{relative_pointer:true,..Capabilities::default()},Capabilities{absolute_pointer:true,..Capabilities::default()}] {
+        assert!(!keyboard.desktop_ready());assert!(!pointer.desktop_ready());
+        assert!(keyboard.union(pointer).desktop_ready());assert!(pointer.union(keyboard).desktop_ready());
+        assert!(keyboard.union(pointer).union(Capabilities::default()).desktop_ready());
+    }
+    assert!(!Capabilities::default().desktop_ready());
+    assert!(!keyboard.union(keyboard).desktop_ready());
+}

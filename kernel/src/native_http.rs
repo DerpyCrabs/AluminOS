@@ -29,8 +29,33 @@ impl Entropy for Random {
         crate::arch::entropy::fill(bytes).map_err(|_| EntropyError)
     }
 }
+pub(crate) enum Net {
+    Virtio(FixedNet),
+    #[cfg(all(feature="test-input",feature="native-smp"))]
+    Usb{device:crate::usb_network::Device,home:usize},
+}
+impl From<FixedNet> for Net{fn from(net:FixedNet)->Self{Self::Virtio(net)}}
+impl Net{
+    fn home(&self)->usize{match self{Self::Virtio(n)=>n.home(),#[cfg(all(feature="test-input",feature="native-smp"))]Self::Usb{home,..}=>*home}}
+    fn check_home(&self)->bool{match self{Self::Virtio(n)=>n.check_home(),#[cfg(all(feature="test-input",feature="native-smp"))]Self::Usb{home,..}=>crate::arch::runtime::current_cpu_index()==Some(*home)}}
+    fn prepare_wait(&mut self,arm:bool)->Result<bool,aluminos_net::Error>{
+        if !self.check_home(){return Err(aluminos_net::Error::Device);}
+        match self{Self::Virtio(n)=>n.prepare_wait(arm),#[cfg(all(feature="test-input",feature="native-smp"))]Self::Usb{device,..}=>if arm{device.prepare_wait()}else{Ok(false)}}
+    }
+}
+impl aluminos_net::NetworkDevice for Net{
+    fn mac_address(&self)->aluminos_net::MacAddress{match self{Self::Virtio(n)=>n.mac_address(),#[cfg(all(feature="test-input",feature="native-smp"))]Self::Usb{device,..}=>device.mac_address()}}
+    fn transmit(&mut self,frame:aluminos_net::FrameRef<'_>)->Result<(),aluminos_net::Error>{
+        if !self.check_home(){return Err(aluminos_net::Error::Device);}
+        match self{Self::Virtio(n)=>n.transmit(frame),#[cfg(all(feature="test-input",feature="native-smp"))]Self::Usb{device,..}=>device.transmit(frame)}
+    }
+    fn poll(&mut self,budget:usize,sink:&mut dyn aluminos_net::FrameSink)->Result<usize,aluminos_net::Error>{
+        if !self.check_home(){return Err(aluminos_net::Error::Device);}
+        match self{Self::Virtio(n)=>n.poll(budget,sink),#[cfg(all(feature="test-input",feature="native-smp"))]Self::Usb{device,..}=>device.poll(budget,sink)}
+    }
+}
 struct Owned {
-    engine: Engine, net: FixedNet,
+    engine: Engine, net: Net,
     poll_at: Option<u64>,
     #[cfg(any(feature="test-smp-foreign",feature="test-smp-browser-owner"))]
     _witness: Witness,
@@ -62,14 +87,14 @@ pub(crate) struct Worker {
 }
 impl Worker {
     pub(crate) fn new(scheduler: &Scheduler<'_, ClockIrq<'_>>, host: &'static BootstrapHost,
-        net: FixedNet, config: aluminos_network::Config, stamp: u64,
+        net: impl Into<Net>, config: aluminos_network::Config, stamp: u64,
         supervisor: Arc<crate::local_lock::LocalLock<Supervisor>>) -> Result<Self, Failed> {
-        let result = Self::construct(scheduler, host, net, config, stamp, supervisor.clone());
+        let result = Self::construct(scheduler, host, net.into(), config, stamp, supervisor.clone());
         if result.is_err() { supervisor.with(|state| state.fail()); }
         result
     }
     fn construct(scheduler: &Scheduler<'_, ClockIrq<'_>>, host: &'static BootstrapHost,
-        net: FixedNet, config: aluminos_network::Config, stamp: u64,
+        net: Net, config: aluminos_network::Config, stamp: u64,
         supervisor: Arc<crate::local_lock::LocalLock<Supervisor>>) -> Result<Self, Failed> {
         if !net.check_home() { return Err(Failed); }
         let home = net.home();
@@ -85,7 +110,10 @@ impl Worker {
             Ok(Owned { engine: Engine::new(network), net, poll_at: Some(now),
                 #[cfg(any(feature="test-smp-foreign",feature="test-smp-browser-owner"))] _witness: Witness(host),
             })
-        }).map_err(|_| Failed)??;
+        });
+        #[cfg(all(feature="test-input",feature="native-smp"))]
+        crate::usb_network::flush_notifications();
+        let owned=owned.map_err(|_| Failed)??;
         Ok(Self { owned: Some(owned), clock, tls, host, supervisor, _affine: core::marker::PhantomData,
             #[cfg(any(feature="test-smp-foreign",feature="test-smp-browser-owner"))] fail_next: false,
         })
@@ -116,7 +144,10 @@ impl Worker {
             }.map_err(|_| Failed)?;
             owned.poll_at = owned.engine.poll_at(now).map_err(|_| Failed)?;
             Ok(owned)
-        }).map_err(|_| Failed)?;
+        });
+        #[cfg(all(feature="test-input",feature="native-smp"))]
+        crate::usb_network::flush_notifications();
+        let result=result.map_err(|_| Failed)?;
         self.owned = Some(result?);
         Ok(())
     }
@@ -168,7 +199,7 @@ impl Worker {
         if result.is_err() { drop(self.owned.take()); self.supervisor.with(|state| state.fail()); }
         result
     }
-    pub(crate) fn finish(mut self) -> Result<FixedNet, Failed> {
+    pub(crate) fn finish(mut self) -> Result<Net, Failed> {
         if crate::arch::runtime::current_cpu_index() != Some(self.clock.home) { return Err(Failed); }
         let owned = self.owned.take().ok_or(Failed)?;
         if owned.engine.active() != 0 || owned.engine.pending() != 0 { return Err(Failed); }

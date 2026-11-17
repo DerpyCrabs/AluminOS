@@ -10,14 +10,15 @@ pub(crate) fn reaped() -> u64 { REAPED.load(Ordering::Acquire) }
 pub(crate) fn hooks() -> Hooks { Hooks { service, log: crate::browser_guest::smp_log } }
 struct InputWake {
     owner: &'static crate::browser_owner::BrowserOwner,
-    irqs: [crate::arch::smp::ServiceIrq;2],
+    irqs: alloc::vec::Vec<crate::arch::smp::ServiceIrq>,
     #[cfg(feature="test-browser-shell")]
     display:Option<(usize,aluminos_platform::IrqSource)>,
 }
 static INPUT: spin::Mutex<Option<InputWake>> = spin::Mutex::new(None);
 pub(crate) fn attach_input(owner: &'static crate::browser_owner::BrowserOwner,
-    irqs: [crate::arch::smp::ServiceIrq;2]) {
-    assert_eq!(irqs[0].home(),irqs[1].home());
+    irqs: alloc::vec::Vec<crate::arch::smp::ServiceIrq>) {
+    assert!(!irqs.is_empty() && irqs.len()<=2);
+    assert!(irqs.iter().all(|irq|irq.home()==irqs[0].home()));
     let home=irqs[0].home();
     #[cfg(feature="test-browser-shell")]
     let display=owner.display_wake_source();

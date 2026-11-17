@@ -1,3 +1,4 @@
+#include "NativeDiagnostic.h"
 #include <LibGC/BlockAllocator.h>
 // SPDX-License-Identifier: MIT
 // Current upstream frontend hosted by BrowserOwner. Desktop presentation uses
@@ -9,13 +10,13 @@
 #include "BrowserServices.h"
 #include "KernelHttpBackend.h"
 #include "OwnerHttpBackend.h"
-#ifdef ALUMINOS_CURRENT_DESKTOP
 #include "NativePlaybackStream.h"
+extern "C" int aluminos_thread_v1_creation_home(size_t,size_t*);
+#ifdef ALUMINOS_CURRENT_DESKTOP
 #include "KernelGpuRenderer.h"
 #include <pthread.h>
 #include <aluminos/compositor-loop-v1.h>
 extern "C" int aluminos_thread_v1_current_home(size_t*);
-extern "C" int aluminos_thread_v1_creation_home(size_t,size_t*);
 #endif
 #include "NativeDisplayLayout.h"
 #include <aluminos/display-v1.h>
@@ -90,6 +91,10 @@ public:
         Gfx::IntRect, i32 id, double, RefPtr<NativeFrameCapture> capture) override
     {
         auto surface = m_surfaces.find(context)->value.get(id).value();
+        // The compositor supplies a document-space viewport, but rasterizes
+        // that viewport at the surface origin. Scrolling changes the former,
+        // not the offset from which the software presenter reads its pixels.
+        content = Gfx::IntRect({}, content.size());
         VERIFY(Gfx::IntRect({},surface->size()).contains(content));
         auto bitmap = MUST(Gfx::Bitmap::create(Gfx::BitmapFormat::BGRA8888, surface->size()));
         surface->read_into_bitmap(*bitmap);
@@ -123,7 +128,7 @@ void observe_metadata(NonnullRefPtr<Shared> shared, NativeBrowserView& view, u64
     };
     view.on_title_change = [publish](auto const& title) {
         publish();
-        auto text=title.to_utf8();fprintf(stderr,"AluminOS: current-browser title=%.*s\n",static_cast<int>(text.bytes().size()),text.bytes().data());
+        auto text=title.to_utf8();AluminOS::native_diagnostic("AluminOS: current-browser title=%.*s\n",static_cast<int>(text.bytes().size()),text.bytes().data());
     };
     view.on_url_change = [publish](auto const&) { publish(); };
     view.on_loading_state_change = [publish](bool) { publish(); };
@@ -422,7 +427,7 @@ void synchronize_displays()
                 if (topology_changed || view->display_id() != output.id || view->maximum_frames_per_second() != rate) {
                     screens.main_screen_index = selected;
                     MUST(view->configure_display(screens, output.id, rate));
-                    fprintf(stderr, "AluminOS: current-browser display view=%llu output=%llu refresh-millihz=%u\n",
+                    AluminOS::native_diagnostic( "AluminOS: current-browser display view=%llu output=%llu refresh-millihz=%u\n",
                         static_cast<unsigned long long>(window.view), static_cast<unsigned long long>(output.id), output.refresh_millihz);
                 }
             }
@@ -464,14 +469,19 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
     auto url = parse_url(bytes,length);
     if (url.is_error() || !view || !dimensions(width,height)) return ALUMINOS_BROWSER_ENTRY_ARGUMENT;
     attempted = true;
-#ifdef ALUMINOS_CURRENT_DESKTOP
     static AluminOS::NativeAudioBackend const audio_backend {
         aluminos_hda_v1_home, aluminos_thread_v1_creation_home,
         aluminos_hda_v1_open, aluminos_hda_v1_begin, aluminos_hda_v1_clock,
         aluminos_hda_v1_submit, aluminos_hda_v1_end, aluminos_hda_v1_close
     };
-    AluminOS::install_native_audio_backend(&audio_backend);
-#endif
+    static AluminOS::NativeAudioBackend const usb_audio_backend {
+        aluminos_usb_audio_v1_home, aluminos_thread_v1_creation_home,
+        aluminos_usb_audio_v1_open, aluminos_usb_audio_v1_begin, aluminos_usb_audio_v1_clock,
+        // Supported QEMU usb-audio profile: 32 packets of stereo S16 at 48kHz.
+        // The runner pins buffer=6144; this is not a USB-wide latency guarantee.
+        aluminos_usb_audio_v1_submit, aluminos_usb_audio_v1_end, aluminos_usb_audio_v1_close, true, 1536
+    };
+    AluminOS::install_native_audio_backend(&audio_backend, &usb_audio_backend);
     auto manager = AluminOS::create_kernel_browser_loop_manager();
     if (manager.is_error()) return ALUMINOS_BROWSER_ENTRY_ENGINE;
     Core::EventLoopManager::install(*manager.value());
@@ -516,7 +526,7 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
         return ALUMINOS_BROWSER_ENTRY_ENGINE;
     }
     root->frontend = frontend.release_value();
-    root->frontend->on_exit([](int status) { root->shared->stopping.store(true);fprintf(stderr,"AluminOS: current-browser frontend-exit=%d\n",status); });
+    root->frontend->on_exit([](int status) { root->shared->stopping.store(true);AluminOS::native_diagnostic("AluminOS: current-browser frontend-exit=%d\n",status); });
     // The OS starts its shell immediately after this entry returns. Publish a
     // usable UI command target first; the wait keeps hosted WebContent alive.
     if (!wait_for([] { return root->shared->ready.load(AK::MemoryOrder::memory_order_acquire) || root->frontend->finished(); },AK::Duration::from_seconds(5))
@@ -525,9 +535,9 @@ extern "C" uint32_t aluminos_browser_entry_v1_start(uint8_t const* bytes, size_t
         return stopped ? ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR : ALUMINOS_BROWSER_ENTRY_ENGINE;
     }
 #ifdef ALUMINOS_CURRENT_DESKTOP
-    fprintf(stderr,"AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=gpu web-owner=os\n");
+    AluminOS::native_diagnostic("AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=gpu web-owner=os\n");
 #else
-    fprintf(stderr,"AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=cpu web-owner=os\n");
+    AluminOS::native_diagnostic("AluminOS: current-browser engine=51ef0d743ceca25863847f8cea208c1c6f7031ce network=kernel presentation=cpu web-owner=os\n");
 #endif
     return 0;
 }
@@ -601,12 +611,13 @@ extern "C" uint32_t aluminos_browser_entry_v1_close()
     auto timeout=Core::Timer::create_single_shot(AK::Duration::from_seconds(5),[&] {expired=true;});
     timeout->start();
     while(!root->frontend->finished() && !expired)root->loop->pump();
-    if(expired)return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
+    if(expired){AluminOS::native_diagnostic("native-close failed stage=frontend-wait\n");return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;}
     auto result=root->frontend->join(AK::Duration::from_seconds(2));
     WebView::Process::set_native_factory({});
-    if (result.is_error()) return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
-    if (stop_desktop_services().is_error()) return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
-    if (result.is_error() || result.value()!=0) return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;
+    if (result.is_error()) {AluminOS::native_diagnostic("native-close failed stage=frontend-join\n");return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;}
+    auto services_result=stop_desktop_services();
+    if (services_result.is_error()) {AluminOS::native_diagnostic("native-close failed stage=services-stop\n");return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;}
+    if (result.value()!=0) {AluminOS::native_diagnostic("native-close failed stage=frontend-status result=%d\n",result.value());return ALUMINOS_BROWSER_ENTRY_ASYNC_ERROR;}
     // All WebContent heaps and their producers are retired. The shared GC
     // decommit worker belongs to this browser lifetime, not to any one page.
     GC::BlockAllocator::shutdown_background_worker();
