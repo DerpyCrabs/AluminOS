@@ -399,6 +399,19 @@ aluminos_anv_session_release(struct aluminos_anv_session *s, struct anv_publicat
    return VK_SUCCESS;
 }
 
+struct desktop_texture {
+   struct aluminos_nvk_texture texture;
+   VkDescriptorSet descriptor;
+};
+
+void aluminos_anv_desktop_texture_release(struct aluminos_anv_session *s, struct desktop_texture *t)
+{
+   if (t->descriptor)
+      aluminos_nvk_compositor_unbind(s->device, &s->compositor, t->descriptor);
+   aluminos_nvk_texture_destroy(s->device, &t->texture);
+   free(t);
+}
+
 struct desktop_draw {
    uint32_t x, y, width, height, source_x, source_y, source_width, source_height;
    float color[4];
@@ -406,6 +419,7 @@ struct desktop_draw {
    size_t bytes, stride;
    uint32_t format;
    struct anv_publication *publication;
+   struct desktop_texture *texture;
 };
 
 uint64_t aluminos_anv_session_output_address(struct aluminos_anv_session *s,unsigned slot)
@@ -441,19 +455,18 @@ static VkResult submit_image_copy(struct aluminos_anv_session *s,VkImage image,V
 }
 
 VkResult
-aluminos_anv_session_draw(struct aluminos_anv_session *s, const struct desktop_draw *scene,
+aluminos_anv_session_draw(struct aluminos_anv_session *s, struct desktop_draw *scene,
                           uint32_t count, uint32_t slot, const uint8_t **output, size_t capacity)
 {
    const struct aluminos_nvk_target *target = &s->compositor.target;
    const size_t bytes = (size_t)target->width * target->height * 4;
    if (slot >= 2 || !output || capacity != bytes || !s->fence || !count || !scene)
       return VK_ERROR_INITIALIZATION_FAILED;
-   struct aluminos_nvk_texture *textures = calloc(count, sizeof(*textures));
    struct aluminos_nvk_draw *draws = calloc(count, sizeof(*draws));
    VkDevice device = s->device;
    struct vk_device_dispatch_table *vk = &vk_device_from_handle(device)->dispatch_table;
    VkResult result = VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (!textures || !draws) goto done;
+   if (!draws) goto done;
 #define TRY(call) do { result = (call); if (result != VK_SUCCESS) { \
    fprintf(stderr, "ANV desktop %s returned %d\n", #call, result); goto done; } } while (0)
    VkCommandBuffer cmd = s->command;
@@ -462,7 +475,7 @@ aluminos_anv_session_draw(struct aluminos_anv_session *s, const struct desktop_d
       .flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
    TRY(vk->BeginCommandBuffer(cmd, &begin));
    for (uint32_t i = 0; i < count; i++) {
-      const struct desktop_draw *d = &scene[i];
+      struct desktop_draw *d = &scene[i];
       draws[i] = (struct aluminos_nvk_draw){.x=d->x, .y=d->y, .width=d->width,
          .height=d->height, .source_x=d->source_x, .source_y=d->source_y,
          .source_width=d->source_width, .source_height=d->source_height};
@@ -475,28 +488,36 @@ aluminos_anv_session_draw(struct aluminos_anv_session *s, const struct desktop_d
          draws[i].texture = p->descriptor;
          continue;
       }
+      if (d->texture) {
+         draws[i].texture = d->texture->descriptor;
+         continue;
+      }
       if (!d->pixels) continue;
+      d->texture = calloc(1, sizeof(*d->texture));
+      if (!d->texture) { result = VK_ERROR_OUT_OF_HOST_MEMORY; goto done; }
       TRY(aluminos_nvk_texture_create(device, &s->memory, d->source_width, d->source_height,
-                                      d->format, &textures[i]));
+                                      d->format, &d->texture->texture));
       struct aluminos_nvk_texture_rect rect = {0, 0, d->source_width, d->source_height};
       uint64_t copied;
-      TRY(aluminos_nvk_texture_upload(device, cmd, &textures[i], d->pixels,
+      TRY(aluminos_nvk_texture_upload(device, cmd, &d->texture->texture, d->pixels,
                                       d->bytes, d->stride, &rect, 1, &copied));
-      TRY(aluminos_nvk_compositor_bind(device, &s->compositor, &textures[i], &draws[i].texture));
+      TRY(aluminos_nvk_compositor_bind(device, &s->compositor, &d->texture->texture, &d->texture->descriptor));
+      draws[i].texture = d->texture->descriptor;
    }
    TRY(aluminos_nvk_compositor_record(device, cmd, &s->compositor, draws, count));
    result=submit_image_copy(s,target->image,(VkExtent2D){target->width,target->height},s->outputs[slot].buffer);
    if(result!=VK_SUCCESS)return result;
    *output = s->outputs[slot].mapped;
 done:
-   for (uint32_t i = 0; i < count; i++) {
-      if (draws && draws[i].texture && !scene[i].publication)
-         aluminos_nvk_compositor_unbind(device, &s->compositor, draws[i].texture);
-      if (textures && textures[i].image)
-         aluminos_nvk_texture_destroy(device, &textures[i]);
+   if (result != VK_SUCCESS) {
+      for (uint32_t i = 0; i < count; i++) {
+         if (scene[i].pixels && scene[i].texture) {
+            aluminos_anv_desktop_texture_release(s, scene[i].texture);
+            scene[i].texture = NULL;
+         }
+      }
    }
    free(draws);
-   free(textures);
    return result;
 #undef TRY
 }
