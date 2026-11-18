@@ -976,8 +976,9 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
                 #[cfg(feature="native-smp")] irq_event:None,
                 wake:None,first:false,resume:false};
             let first=stream.sequence+1;
-            memory.rcs_queue.execute_pair(&mut io,(0x101000,0x07400040,first),
-                (0x101080,0x07400000,first+1)).map_err(|error|match error {
+            memory.rcs_queue.submit_prefix(&mut io,0x101000,0x07400040,first)
+                .and_then(|()|memory.rcs_queue.execute(&mut io,0x101080,0x07400000,first+1))
+                .map_err(|error|match error {
                     crate::intel_rcs::Error::Io(error)=>error,
                     crate::intel_rcs::Error::Protocol(error)=>Error::Rcs(error),
                 })?;

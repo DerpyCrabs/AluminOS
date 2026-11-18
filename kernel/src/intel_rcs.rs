@@ -40,11 +40,12 @@ pub enum Error<E>{Io(E),Protocol(Failure)}
 #[derive(Debug)]
 pub struct Receipt<S>{pub sequence:u64,pub identity:u32,pub tail:u32,pub scheduled:S}
 #[derive(Default)]
-pub struct Queue<S>{tail:usize,sequence:u64,lost:bool,pending:Option<Pending<S>>}
+pub struct Queue<S>{tail:usize,sequence:u64,lost:bool,prefix:Option<Prefix>,pending:Option<Pending<S>>}
+struct Prefix{tail:u32,sequence:u64,status:u64,baseline:u64}
 struct Pending<S>{sequence:u64,tail:u32,baseline:u64,start_time:u64,previous:u64,polls:usize,irqs:u64,scheduled:S}
 
 impl<S> Queue<S> {
-    pub fn last_sequence(&self)->Option<u64>{if self.lost || self.pending.is_some(){None}else{Some(self.sequence)}}
+    pub fn last_sequence(&self)->Option<u64>{if self.lost || self.prefix.is_some() || self.pending.is_some(){None}else{Some(self.sequence)}}
     /// `batch` must be a validated, retained PPGTT root command stream. This
     /// queue cannot validate its contents or ownership from a numeric address.
     /// Completion lives in the owner's private GGTT status page.
@@ -58,18 +59,23 @@ impl<S> Queue<S> {
         ->Result<(),Error<I::Error>> {
         if self.pending.is_some(){return Err(Error::Protocol(Failure::Pending));}
         if self.lost{return Err(Error::Protocol(Failure::Lost));}
-        if sequence==0 || sequence<=self.sequence{return Err(Error::Protocol(Failure::Sequence));}
+        let (previous_tail,previous_sequence,baseline)=match &self.prefix {
+            Some(prefix) if prefix.status==status=>return Err(Error::Protocol(Failure::Sequence)),
+            Some(prefix)=>(prefix.tail as usize,prefix.sequence,prefix.baseline),
+            None=>(self.tail,self.sequence,io.irq_count()),
+        };
+        if sequence<=previous_sequence{return Err(Error::Protocol(Failure::Sequence));}
         let words=lrc::batch_commands(batch,status,sequence)
             .map_err(|e|Error::Protocol(Failure::Command(e)))?;
-        let packet=Self::packet(self.tail,words);
+        let packet=Self::packet(previous_tail,words);
         let tail=packet.tail;
-        let baseline=io.irq_count();
         // Any error after publication may have reached hardware. Keep admission
         // closed until this exact sequence AND interrupt have been observed.
         self.lost=true;
         io.publish(&packet).map_err(Error::Io)?;
         let scheduled=io.kick().map_err(Error::Io)?;
         let start_time=io.now_ns();
+        self.prefix=None;
         self.pending=Some(Pending{sequence,tail,baseline,start_time,previous:start_time,polls:0,irqs:0,scheduled});
         self.lost=false;
         Ok(())
@@ -82,31 +88,24 @@ impl<S> Queue<S> {
         Packet{start,padding,tail,words}
     }
 
-    /// Both immutable batches and their distinct status locations stay mapped
-    /// through the final interrupt. The first packet writes its own fence.
-    pub fn execute_pair<I:Io<Scheduled=S>>(&mut self,io:&mut I,
-        first:(u64,u64,u64),last:(u64,u64,u64))->Result<Receipt<S>,Error<I::Error>> {
+    /// Start a two-packet group. Both mappings must remain live until a
+    /// subsequent submit on a distinct status slot and its interrupt retire.
+    pub fn submit_prefix<I:Io<Scheduled=S>>(&mut self,io:&mut I,batch:u64,status:u64,sequence:u64)
+        ->Result<(),Error<I::Error>> {
         if self.lost{return Err(Error::Protocol(Failure::Lost));}
-        if self.pending.is_some(){return Err(Error::Protocol(Failure::Pending));}
-        if first.2<=self.sequence || last.2<=first.2 || first.1==last.1 {
-            return Err(Error::Protocol(Failure::Sequence));
-        }
-        let encode=|(batch,status,seq)|lrc::batch_commands(batch,status,seq)
-            .map_err(|e|Error::Protocol(Failure::Command(e)));
-        let mut words=encode(first)?;
+        if self.prefix.is_some() || self.pending.is_some(){return Err(Error::Protocol(Failure::Pending));}
+        if sequence<=self.sequence{return Err(Error::Protocol(Failure::Sequence));}
+        let mut words=lrc::batch_commands(batch,status,sequence)
+            .map_err(|e|Error::Protocol(Failure::Command(e)))?;
         words[30]=0; // MI_NOOP in place of the intermediate MI_USER_INTERRUPT.
-        let head=Self::packet(self.tail,words);
-        let end=Self::packet(head.tail as usize,encode(last)?);
+        let packet=Self::packet(self.tail,words);
         let baseline=io.irq_count();
         self.lost=true;
-        io.publish(&head).map_err(Error::Io)?;
+        io.publish(&packet).map_err(Error::Io)?;
         io.kick().map_err(Error::Io)?;
-        io.publish(&end).map_err(Error::Io)?;
-        let scheduled=io.kick().map_err(Error::Io)?;
-        let start_time=io.now_ns();
-        self.pending=Some(Pending{sequence:last.2,tail:end.tail,baseline,start_time,previous:start_time,polls:0,irqs:0,scheduled});
+        self.prefix=Some(Prefix{tail:packet.tail,sequence,status,baseline});
         self.lost=false;
-        self.retire(io)
+        Ok(())
     }
 
     /// Observe the submitted packet once. An incomplete observation retains the

@@ -1554,6 +1554,22 @@ fn rcs_submission_returns_before_completion_and_retirement_owns_the_ring_slot(){
     assert_eq!(io.calls,["publish","kick","fence","wait_irq","fence","ack"]);
 }
 #[test]
+fn rcs_prefix_reserves_its_slot_until_the_group_retires() {
+    let mut q=rcs::Queue::default();
+    let mut io=RcsModel{complete:false,..Default::default()};
+    q.submit_prefix(&mut io,0x101000,0x7400040,1).unwrap();
+    assert_eq!(q.last_sequence(),None);
+    assert_eq!(q.submit_prefix(&mut io,0x102000,0x7400080,2),Err(rcs::Error::Protocol(rcs::Failure::Pending)));
+    assert_eq!(q.submit(&mut io,0x102000,0x7400040,2),Err(rcs::Error::Protocol(rcs::Failure::Sequence)));
+    assert_eq!(q.submit(&mut io,0x102000,0x7400000,1),Err(rcs::Error::Protocol(rcs::Failure::Sequence)));
+    assert_eq!(io.calls,["publish","kick"]);
+    assert_eq!(io.ring[30],0);
+    io.complete=true;
+    q.execute(&mut io,0x102000,0x7400000,2).unwrap();
+    assert_eq!(q.last_sequence(),Some(2));
+    assert_eq!(io.calls,["publish","kick","publish","kick","fence","ack"]);
+}
+#[test]
 fn rcs_poll_keeps_the_packet_until_both_fence_and_irq_arrive(){
     for irq_first in [false,true] {
         let mut q=rcs::Queue::default();
