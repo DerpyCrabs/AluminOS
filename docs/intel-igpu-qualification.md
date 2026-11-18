@@ -585,6 +585,24 @@ region and does not distinguish unavailable images from delays in polling,
 signaling or scheduling. The instrumentation patch is retained with the
 remote invocation as `acquire.patch`.
 
+Matched diagnostic runs measured the actual swapchain image count after
+enumeration. X11 Linux requested three and received three
+(`1794993475173780569-4048154`); native requested two and received three
+(`1794993559680905390-4062645`). Across 969 timed host frames, median
+image acquisition was 0.464 ms Linux and 1.563 ms native, with 26 and 573
+acquisitions above 1 ms respectively. On native, pair the wait start and
+return with the output worker's completion publication for the exact same
+present receipt. Across the application lifetime, all 863 blocking waits
+had ordered timestamps. In the 639 exceeding 1 ms, median time before
+publication was 2.384 ms and median publication-to-return was 0.014 ms.
+This measurement includes rendering, plane latch and worker scheduling
+before publication. The instrumentation is in the native runner invocation
+as `image-release.patch`.
+
+The raw diagnostic scores were 278.0 FPS native and 207.1 FPS Linux. Linux
+recorded one 1421.646 ms frame and a 1420.375 ms acquire during the demo.
+This single pair does not establish a sustained native throughput advantage.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
