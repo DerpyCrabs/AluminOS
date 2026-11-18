@@ -108,6 +108,7 @@ pub use owned::{FrameOwner, Frames, Pages};
 mod owned {
     use super::*;
     use crate::arch::memory::Active;
+    use crate::arch::runtime::with_local_interrupts_masked;
     use aluminos_memory::frames::{FrameLease, NumericFramePool};
     use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -192,9 +193,9 @@ mod owned {
         hhdm: u64,
     }
     impl Frames {
-        pub fn memory_budget(&self) -> (u64,u64) { self.pool.memory_budget() }
+        pub fn memory_budget(&self) -> (u64,u64) { with_local_interrupts_masked(||self.pool.memory_budget()) }
         /// Numeric extent count/free pages/largest free extent; no exposed lease.
-        pub fn availability(&self) -> (usize,u64,u64) {self.pool.availability()}
+        pub fn availability(&self) -> (usize,u64,u64) {with_local_interrupts_masked(||self.pool.availability())}
         /// Exact-size backing for a virtual view. Prefer large-leaf alignment
         /// on ARM; fragmentation or metadata pressure falls back to base pages.
         /// Alignment is an optimization, never an extra allocation requirement.
@@ -217,8 +218,13 @@ mod owned {
             self.allocate_from(self.wc_pool.as_ref().ok_or(Error::InvalidBacking)?,pages,1)
         }
         fn allocate_from<'a>(&'a self,pool:&'a NumericFramePool<0>,pages:u64,alignment_pages:u64)->Result<Pages<'a>,Error>{
-            let lease = pool.allocate(pages, alignment_pages)?;
-            let backing = backing(lease.range(), self.hhdm)?;
+            // A preempted holder cannot release the pool lock while another
+            // task spins on this CPU. Mask only the metadata transaction.
+            let (lease,backing) = with_local_interrupts_masked(|| -> Result<_,Error> {
+                let lease = pool.allocate(pages, alignment_pages)?;
+                let backing = backing(lease.range(), self.hhdm)?;
+                Ok((lease,backing))
+            })?;
             let pointer = core::ptr::with_exposed_provenance_mut::<u8>(backing.address);
             // SAFETY: private Frames construction acquired authentic, unaliased
             // usable RAM and checked its permanent Normal RW/NX HHDM mapping.
@@ -228,32 +234,35 @@ mod owned {
             unsafe {
                 pointer.write_bytes(0, backing.length);
             }
-            Ok(Pages { lease, backing })
+            Ok(Pages { lease:Some(lease), backing })
         }
     }
 
     /// Exclusive initialized bytes. Slice borrows keep this non-cloneable lease
     /// alive; dropping it returns the allocation only after all borrows end.
     pub struct Pages<'a> {
-        lease: FrameLease<'a, 0>,
+        lease: Option<FrameLease<'a, 0>>,
         backing: Backing,
+    }
+    impl Drop for Pages<'_> {
+        fn drop(&mut self) { with_local_interrupts_masked(||drop(self.lease.take())); }
     }
     impl<'a> Pages<'a> {
         /// Numeric projection of this authentic lease; no byte borrow or new ownership.
         pub fn address(&self) -> usize { self.backing.address }
         pub fn range(&self) -> PhysRange {
-            self.lease.range()
+            self.lease.as_ref().expect("live page lease").range()
         }
         /// Split exclusive initialized backing without releasing either part.
         pub fn split_off(&mut self, prefix_pages: u64) -> Result<Pages<'a>, Error> {
-            let lease = self.lease.split_off(prefix_pages)?;
+            let lease = with_local_interrupts_masked(||self.lease.as_mut().expect("live page lease").split_off(prefix_pages))?;
             let prefix_bytes = prefix_pages as usize * PAGE_SIZE as usize;
             let backing = Backing {
                 address: self.backing.address + prefix_bytes,
                 length: self.backing.length - prefix_bytes,
             };
             self.backing.length = prefix_bytes;
-            Ok(Pages { lease, backing })
+            Ok(Pages { lease:Some(lease), backing })
         }
         pub fn as_bytes(&self) -> &[u8] {
             // SAFETY: acquisition/zeroing established the backing allocation;
