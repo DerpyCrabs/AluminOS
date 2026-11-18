@@ -701,3 +701,16 @@ includes draining earlier outstanding work. The diagnostic patch is
 archived as ring-phases.patch in the invocation directory. The ordinary
 i915 gen12_emit_fini_breadcrumb_rcs path for this IP also programs a
 dummy depth flush, HDC pipeline flush and the same cache/TLB flags.
+
+Linux guest 1794995727509426144-191130 traced explicit GEM PAT requests
+during vkQuake startup and playback using i915_gem_object_set_pat_index.
+The main thread and its task workers requested index 1 for 56 allocations,
+index 3 for 21, and index 0 for 8 (933/933 retained events including
+default cache-level initialization and other processes). Default cache-level
+events are not explicit PAT selections. The trace is in the guest disk at
+/var/log/pat-requests; pat-requests.patch is beside the invocation logs.
+Native binds every application PPGTT allocation with PAT 3, including
+buffers that Mesa would treat differently. The native memory types currently
+advertise host-cached, coherent access and return a CPU pointer to WB RAM.
+Changing only the GPU PTE would leave CPU mapping/coherency semantics
+unaccounted for. This capture does not measure Linux cache-drain latency.
