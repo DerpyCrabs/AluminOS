@@ -162,19 +162,29 @@ unsafe extern "C" fn release_gpu(_: *mut c_void){let s=state();assert_eq!(s.leas
 }
 #[unsafe(no_mangle)] unsafe extern "C" fn aluminos_anv_flip_image(context:*const GameScanout,address:u64,pitch:u32,immediate:bool)->i32 {
  let scanout=unsafe{&*context};
- let result=unsafe{crate::intel_memory::owner::on_home(scanout.dispatch,|p|{
-     let provider=&*p.cast::<crate::intel_memory::owner::Provider<'_>>();
-     let mut display=scanout.display.lock();
-     let result=if address==0 {
-         let slot=display.back_slot();
-         display.flip(slot,false)
-     } else {
-         let Some(base)=provider.scanout_address(address) else {return 1;};
-         display.flip_tile4(base,pitch,immediate)
-     };
-     if result.is_ok(){0}else{4}
- })};
- if result==0 {0}else{-4}
+ let mut start=None;
+ let mut base=0;
+ // The presenter retains the GGTT mapping until this call confirms SURFLIVE.
+ // Releasing the device home between observations lets RCS accept new work.
+ for _ in 0..100_000 {
+     let status=unsafe{crate::intel_memory::owner::on_home(scanout.dispatch,|p|{
+         let provider=&*p.cast::<crate::intel_memory::owner::Provider<'_>>();
+         let mut display=scanout.display.lock();
+         if address==0 {
+             let slot=display.back_slot();
+             return if display.flip(slot,false).is_ok(){0}else{4};
+         }
+         if start.is_none(){
+             let Some(mapped)=provider.scanout_address(address) else{return 4;};
+             base=mapped;
+         }
+         match display.tile4_flip_step(base,pitch,immediate,&mut start){
+             Ok(true)=>0,Ok(false)=>1,Err(_)=>4,
+         }
+     })};
+     if status!=1{return if status==0{0}else{-4};}
+ }
+ -4
 }
 unsafe extern "C" fn window_output(index:u32,out:*mut Output)->i32 {let s=state();let Some(screen)=s.screens.get(index as usize)else{return 0;};unsafe{out.write(screen.mode)};1}
 unsafe extern "C" fn window_create(_: *const c_char,g:*mut Geometry)->u64 {

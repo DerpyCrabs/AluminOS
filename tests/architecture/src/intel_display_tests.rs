@@ -363,6 +363,22 @@ fn messages()->Messages {
 }
 
 #[test]
+fn surface_latch_observation_releases_the_bus_while_front_buffer_is_unchanged() {
+    let owner=phy_owner();
+    let mut bus=messages();
+    let requested=0x08001000;
+    bus.wells.regs.insert(0x701ac,0x08000000);
+    let state=c10::Phy::new(&mut bus,&owner).unwrap().suspend();
+    let reads=bus.reads;
+    let mut phy=state.resume(&mut bus,&owner);
+    assert!(!phy.poll_surface(requested,c10::PlaneLayout::Tile4,8192).unwrap());
+    let state=phy.suspend();
+    assert_eq!(bus.reads,reads+1);
+    bus.wells.regs.insert(0x701ac,requested|1);
+    assert!(state.resume(&mut bus,&owner).poll_surface(requested,c10::PlaneLayout::Tile4,8192).unwrap());
+}
+
+#[test]
 fn c10_reads_require_fresh_ack_and_reset_before_publishing_data() {
     let owner=phy_owner();let mut m=messages();
     // Stale data must be acknowledged before starting the new transaction.

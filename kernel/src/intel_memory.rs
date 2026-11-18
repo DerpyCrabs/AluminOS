@@ -1169,8 +1169,25 @@ impl BrowserScanout {
         self.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Linear,display_timing::SCANOUT_PITCH as u32,false)?;
         crate::intel_c10_bus::frame_timestamp_ns(&mut self.output.registers())
     }
-    pub fn flip_tile4(&mut self,base:u32,pitch:u32,immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
-        self.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Tile4,pitch,immediate)
+    pub fn tile4_flip_step(&mut self,base:u32,pitch:u32,immediate:bool,start:&mut Option<u64>)->Result<bool,crate::intel_c10_bus::Error<Fault>> {
+        use crate::intel_c10_bus::{Error,PlaneLayout};
+        let mut bus=self.output.registers();
+        let now=bus.now_ns();
+        if let Some(began)=*start {
+            if now.checked_sub(began).ok_or(Error::Clock)? >=75_000_000 {
+                return Err(Error::Timeout{register:0x701ac,mask:0xfffff000,expected:base,observed:bus.read(0x701ac).map_err(Error::Io)?});
+            }
+        }
+        let mut phy=self.phy.take().ok_or(Error::Active)?.resume(&mut bus,&self.power);
+        let result=(||{
+            if start.is_none(){
+                phy.arm_surface(base,PlaneLayout::Tile4,pitch,immediate)?;
+                *start=Some(now);
+            }
+            phy.poll_surface(base,PlaneLayout::Tile4,pitch)
+        })();
+        self.phy=Some(phy.suspend());
+        result
     }
     fn flip_mapped(&mut self,base:u32,layout:crate::intel_c10_bus::PlaneLayout,pitch:u32,immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
         let mut bus=self.output.registers();

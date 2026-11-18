@@ -344,6 +344,14 @@ impl<'a, B: Bus> Phy<'a, B> {
     }
 
     pub fn flip_surface(&mut self, address:u32, layout:PlaneLayout, pitch:u32, immediate:bool) -> Result<(), Error<B::Fault>> {
+        self.arm_surface(address,layout,pitch,immediate)?;
+        self.wait_for(0x701ac,0xfffff000,address,75_000_000)?;
+        self.state.layout = layout;
+        self.state.pitch = pitch;
+        Ok(())
+    }
+
+    pub fn arm_surface(&mut self,address:u32,layout:PlaneLayout,pitch:u32,immediate:bool)->Result<(),Error<B::Fault>> {
         if !self.state.primary_armed { return Err(Error::Active); }
         if address == 0 || address & 4095 != 0 { return Err(Error::Address); }
         let layout_change = self.state.layout != layout || self.state.pitch != pitch;
@@ -354,13 +362,14 @@ impl<'a, B: Bus> Phy<'a, B> {
         }
         self.bus.write(0x70180,control).map_err(Error::Io)?;
         self.bus.write(0x7019c,address).map_err(Error::Io)?;
-        // Callers alternate two distinct surfaces. PLANE_SURFLIVE switching
-        // to the submitted address confirms the hardware latch and retires
-        // the previous front buffer.
-        self.wait_for(0x701ac,0xfffff000,address,75_000_000)?;
-        self.state.layout = layout;
-        self.state.pitch = pitch;
         Ok(())
+    }
+
+    pub fn poll_surface(&mut self,address:u32,layout:PlaneLayout,pitch:u32)->Result<bool,Error<B::Fault>> {
+        if self.mmio(0x701ac)? & 0xfffff000 != address{return Ok(false);}
+        self.state.layout=layout;
+        self.state.pitch=pitch;
+        Ok(true)
     }
 
     /// Retire a ready PHY with no running PLL or transmitter before releasing

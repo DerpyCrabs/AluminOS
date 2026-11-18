@@ -556,6 +556,23 @@ It does not identify the competing operation. Both runs passed validation;
 temporary instrumentation is archived as `owner-span.patch` and
 `dispatch-span.patch` in their respective remote invocation directories.
 
+Mind diagnostic `1794992844825356181-3955004` captured all 7512 dispatcher
+calls without overflow. Intersect each RCS interval from entry to invocation
+with flip callback execution intervals on the same device home. All 60
+matched cases with both an inter-pass gap and RCS dispatch delay above
+1 ms overlapped a flip by more than 1 ms. Median delay was 3.265 ms,
+median flip overlap 3.237 ms. The temporary instrumentation is archived in
+the remote invocation as `dispatch-overlap.patch`.
+
+Tile4 presentation now releases the device home between PLANE_SURFLIVE
+observations. The output worker still retains the previous image until
+the expected surface latches. Ordinary Mind run
+`1794993014938050367-3981400` passed at 283.0 FPS. Mean inter-pass gap
+fell from 0.573 to 0.417 ms and gaps over 1 ms fell from 112 to 56.
+Mean measured pass duration was 3.118 ms versus 3.116 ms before.
+The previous matched Linux measurement was 288.4 FPS at a 0.095 ms mean
+inter-pass gap. A higher-than-Linux result remains unverified.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
