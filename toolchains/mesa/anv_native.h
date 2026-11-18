@@ -37,7 +37,7 @@ VkResult aluminos_anv_session_import(struct aluminos_anv_session *, const struct
 VkResult aluminos_anv_session_release(struct aluminos_anv_session *, struct anv_publication *);
 struct desktop_draw;
 VkResult aluminos_anv_session_draw(struct aluminos_anv_session *, const struct desktop_draw *,
-                                  uint32_t, uint8_t *, size_t);
+                                  uint32_t, const uint8_t **, size_t);
 void aluminos_anv_session_close(struct aluminos_anv_session *);
 void aluminos_anv_release_instance_owner(struct aluminos_anv_owner *);
 /* Implemented by the native physical-device backend. */

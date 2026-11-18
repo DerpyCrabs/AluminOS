@@ -139,8 +139,6 @@ pub fn run(mut gpu:Retained,inputs:Vec<crate::input_device::NativeInput>,frames:
             desktop.set_resizable(window,true).expect("Intel resize handle");
             desktop.set_content(window,content).expect("Intel desktop publication");
             seat.desktop=Some(desktop);
-            let mut frame=Frame::new_with_format(1920,1280,7680,PixelFormat::Bgra8Premultiplied)
-                .expect("Intel desktop frame");
             let mut reference=Frame::new_with_format(1920,1280,7680,PixelFormat::Bgra8Premultiplied)
                 .expect("Intel desktop reference frame");
             let mut renderer=unsafe {crate::intel_scene::Renderer::new(session)};
@@ -153,19 +151,19 @@ pub fn run(mut gpu:Retained,inputs:Vec<crate::input_device::NativeInput>,frames:
                     scene.capture_composition(1920,1280).map(Some)
                 }).expect("desktop scene");
                 if let Some(scene)=scene {
-                    let status=renderer.render(&scene,frame.bytes_mut());
+                    let status=renderer.render(&scene,reference.bytes().len());
                     if status!=0 {
                         crate::application_runtime::output(alloc::format!("AluminOS: Intel desktop owner error={:?}\n",provider.error.as_ref()).as_bytes());
                         check(status,"desktop-draw");
                     }
-                    if let Some((offset,(actual,expected)))=frame.bytes().iter().zip(reference.bytes())
+                    if let Some((offset,(actual,expected)))=renderer.pixels().iter().zip(reference.bytes())
                         .enumerate().find(|(_,pair)| pair.0.abs_diff(*pair.1)>1) {
                         crate::application_runtime::output(alloc::format!(
                             "AluminOS: Intel composite mismatch frame={} offset={offset} expected={expected} actual={actual}\n",count+1
                         ).as_bytes());
                         crate::application_runtime::fatal("Intel desktop pixel comparison failed");
                     }
-                    present(frame.bytes())?;
+                    present(renderer.pixels())?;
                     count+=1;
                     let desktop=seat.desktop.as_ref().unwrap();
                     let b=desktop.bounds(window).unwrap();
@@ -324,7 +322,6 @@ pub(crate) struct BrowserRenderer {
     session:*mut c_void,
     pub scene:crate::intel_scene::Renderer,
     scanout:crate::intel_memory::BrowserScanout,
-    pixels:Vec<u8>,
     pub extent:(u32,u32),
     pub stamp:u64,
 }
@@ -339,7 +336,7 @@ impl BrowserRenderer {
             check(aluminos_anv_session_create_compositor(session,timing.width,timing.height),"browser-compositor");
         }
         Self{graphics,session,scene:unsafe {crate::intel_scene::Renderer::new(session)},
-            scanout,pixels:alloc::vec![0;crate::intel_display_timing::SCANOUT_BYTES],extent:(timing.width,timing.height),stamp:0}
+            scanout,extent:(timing.width,timing.height),stamp:0}
     }
 
     pub unsafe fn skia_context(&self,out:*mut c_void)->Result<(),i32> {
@@ -349,15 +346,15 @@ impl BrowserRenderer {
     }
 
     pub fn present(&mut self,scene:&aluminos_scene::composition::Composition)->Result<(),i32> {
-        let status=self.scene.render(scene,&mut self.pixels);
+        let status=self.scene.render(scene,crate::intel_display_timing::SCANOUT_BYTES);
         if status!=0 {return Err(status);}
-        self.scanout.present(&self.pixels,false).map_err(|_|-4)?;
+        self.scanout.present(self.scene.pixels(),false).map_err(|_|-4)?;
         self.stamp=self.stamp.checked_add(1).ok_or(-13)?;
         Ok(())
     }
 
     pub fn allocated_bytes(&self)->u64 {self.graphics.provider.allocated_bytes()}
-    pub fn pixels(&self)->&[u8] {&self.pixels}
+    pub fn pixels(&self)->&[u8] {self.scene.pixels()}
     pub fn shutdown(mut self)->Result<(usize,u64),i32> {
         let reclaimed=(self.graphics.provider.allocation_count(),self.graphics.provider.allocated_bytes());
         self.scene.release_all()?;

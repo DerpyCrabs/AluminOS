@@ -425,7 +425,7 @@ static VkResult submit_image_copy(struct aluminos_anv_session *s,VkImage image,V
 
 VkResult
 aluminos_anv_session_draw(struct aluminos_anv_session *s, const struct desktop_draw *scene,
-                          uint32_t count, uint8_t *output, size_t capacity)
+                          uint32_t count, const uint8_t **output, size_t capacity)
 {
    const struct aluminos_nvk_target *target = &s->compositor.target;
    const size_t bytes = (size_t)target->width * target->height * 4;
@@ -470,7 +470,7 @@ aluminos_anv_session_draw(struct aluminos_anv_session *s, const struct desktop_d
    TRY(aluminos_nvk_compositor_record(device, cmd, &s->compositor, draws, count));
    result=submit_image_copy(s,target->image,(VkExtent2D){target->width,target->height});
    if(result!=VK_SUCCESS)return result;
-   memcpy(output, s->mapped, bytes);
+   *output = s->mapped;
 done:
    for (uint32_t i = 0; i < count; i++) {
       if (draws && draws[i].texture && !scene[i].publication)
