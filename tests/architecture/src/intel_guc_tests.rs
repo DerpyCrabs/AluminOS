@@ -1541,6 +1541,19 @@ fn rcs_queue_rechecks_hardware_after_interrupt_wake(){
     assert_eq!(io.calls,["publish","kick","fence","wait_irq","fence","ack"]);
 }
 #[test]
+fn rcs_submission_returns_before_completion_and_retirement_owns_the_ring_slot(){
+    let mut q=rcs::Queue::default();
+    let mut io=RcsModel{complete:false,irq_on_wait:true,..Default::default()};
+    q.submit(&mut io,0x101000,0x7400000,1).unwrap();
+    assert_eq!(io.calls,["publish","kick"]);
+    assert_eq!(q.last_sequence(),None);
+    assert_eq!(q.submit(&mut io,0x102000,0x7400000,2),Err(rcs::Error::Protocol(rcs::Failure::Pending)));
+    assert_eq!(q.retire(&mut io).unwrap().sequence,1);
+    assert_eq!(q.last_sequence(),Some(1));
+    assert_eq!(q.retire(&mut io).unwrap_err(),rcs::Error::Protocol(rcs::Failure::Idle));
+    assert_eq!(io.calls,["publish","kick","fence","wait_irq","fence","ack"]);
+}
+#[test]
 fn rcs_queue_wraps_without_overwriting_previous_packet_and_preserves_64bit_fences(){
     let mut q=rcs::Queue::default();let mut io=RcsModel::default();
     for i in 1..=1000 {

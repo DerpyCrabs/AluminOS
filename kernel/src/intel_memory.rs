@@ -62,7 +62,7 @@ pub struct Memory {
     pub lrca:u32,
     pub golden:dma::DeviceBuffer<'static,'static,'static,'static>,
     ppgtt_updates:crate::intel_ppgtt::Updates,
-    rcs_queue:crate::intel_rcs::Queue,
+    rcs_queue:crate::intel_rcs::Queue<Option<crate::intel_guc_transport::Reply>>,
     rcs_attempted:bool,
     rcs_registered:bool,
     scheduled:bool,

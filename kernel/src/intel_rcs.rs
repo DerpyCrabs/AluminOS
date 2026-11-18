@@ -32,7 +32,7 @@ pub trait Io {
 }
 #[derive(Debug,PartialEq,Eq)]
 pub enum Failure {
-    Lost,Sequence,Command(lrc::Error),Clock,
+    Lost,Pending,Idle,Sequence,Command(lrc::Error),Clock,
     Timeout{fence:u64,irqs:u64},IrqCount(u64),Identity(u32),
 }
 #[derive(Debug,PartialEq,Eq)]
@@ -40,14 +40,23 @@ pub enum Error<E>{Io(E),Protocol(Failure)}
 #[derive(Debug)]
 pub struct Receipt<S>{pub sequence:u64,pub identity:u32,pub tail:u32,pub scheduled:S}
 #[derive(Default)]
-pub struct Queue{tail:usize,sequence:u64,lost:bool}
-impl Queue {
-    pub fn last_sequence(&self)->Option<u64>{if self.lost{None}else{Some(self.sequence)}}
+pub struct Queue<S>{tail:usize,sequence:u64,lost:bool,pending:Option<Pending<S>>}
+struct Pending<S>{sequence:u64,tail:u32,baseline:u64,start_time:u64,scheduled:S}
+
+impl<S> Queue<S> {
+    pub fn last_sequence(&self)->Option<u64>{if self.lost || self.pending.is_some(){None}else{Some(self.sequence)}}
     /// `batch` must be a validated, retained PPGTT root command stream. This
     /// queue cannot validate its contents or ownership from a numeric address.
     /// Completion lives in the owner's private GGTT status page.
-    pub fn execute<I:Io>(&mut self,io:&mut I,batch:u64,status:u64,sequence:u64)
+    pub fn execute<I:Io<Scheduled=S>>(&mut self,io:&mut I,batch:u64,status:u64,sequence:u64)
         ->Result<Receipt<I::Scheduled>,Error<I::Error>> {
+        self.submit(io,batch,status,sequence)?;
+        self.retire(io)
+    }
+
+    pub fn submit<I:Io<Scheduled=S>>(&mut self,io:&mut I,batch:u64,status:u64,sequence:u64)
+        ->Result<(),Error<I::Error>> {
+        if self.pending.is_some(){return Err(Error::Protocol(Failure::Pending));}
         if self.lost{return Err(Error::Protocol(Failure::Lost));}
         if sequence==0 || sequence<=self.sequence{return Err(Error::Protocol(Failure::Sequence));}
         let words=lrc::batch_commands(batch,status,sequence)
@@ -62,7 +71,17 @@ impl Queue {
         self.lost=true;
         io.publish(&packet).map_err(Error::Io)?;
         let scheduled=io.kick().map_err(Error::Io)?;
-        let start_time=io.now_ns();let mut previous=start_time;
+        self.pending=Some(Pending{sequence,tail,baseline,start_time:io.now_ns(),scheduled});
+        self.lost=false;
+        Ok(())
+    }
+
+    pub fn retire<I:Io<Scheduled=S>>(&mut self,io:&mut I)->Result<Receipt<S>,Error<I::Error>> {
+        if self.lost{return Err(Error::Protocol(Failure::Lost));}
+        let Pending{sequence,tail,baseline,start_time,scheduled}=self.pending.take()
+            .ok_or(Error::Protocol(Failure::Idle))?;
+        self.lost=true;
+        let mut previous=start_time;
         let mut fence=0;let mut irqs=0;
         for _ in 0..POLLS {
             let now=io.now_ns();
