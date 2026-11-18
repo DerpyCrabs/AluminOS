@@ -194,7 +194,13 @@ fence before programming the plane and for the live plane address before
 reusing the previous buffer. Diagnostic captures read that same buffer.
 
 Two consecutive browser boots passed scroll pixel and shutdown checks on Mind
-in invocation `run-1794966822752805464-26792`. Runner artifacts are under
+in invocation `run-1794966822752805464-26792`. Visual inspection of the
+second boot's startup and final scanout showed a white initial content area,
+then the blue “BOTTOM” section with the scrollbar at the bottom. In the
+ordinary browser run `run-1794973728986082677-1063558`, cycle 2's final
+1920×1280 scanout (frame 965) showed “Ladybird on AluminOS”, the host HTTPS
+document, IME and clipboard fields, and the desktop panel. These frames
+establish the contents of the guest scanout buffer. Runner artifacts are under
 `target/xtask/logs/<invocation>/` in the Mind build checkout.
 
 To exercise the physical output across repeated boots, run:
