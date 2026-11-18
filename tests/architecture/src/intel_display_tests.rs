@@ -742,3 +742,28 @@ fn anv_frame_expands_rgba_into_native_xrgb_without_crossing_rows() {
     let next=20*timing::SCANOUT_PITCH;
     assert_eq!(&frame[next..next+4], &[6,5,4,0]);
 }
+
+#[test]
+fn frame_timestamp_retries_across_vblank_and_extends_wrapped_display_time() {
+    struct Clock(std::vec::IntoIter<(u32,u32)>);
+    impl intel_guc_upload::Bus for Clock {
+        type Fault = ();
+        fn read(&mut self, register:u32) -> Result<u32,()> {
+            let (expected,value)=self.0.next().unwrap();
+            assert_eq!(register,expected);
+            Ok(value)
+        }
+        fn now_ns(&mut self)->u64 { 9_000_000_000_000 }
+        fn write(&mut self,_:u32,_:u32)->Result<(),()> { unreachable!() }
+        fn publish(&mut self) {}
+        fn relax(&mut self) {}
+    }
+    let frame=0x70048;
+    let counter=0x44070;
+    let mut clock=Clock(vec![
+        (frame,100),(counter,103),(frame,120),
+        (frame,u32::MAX-1),(counter,3),(frame,u32::MAX-1),
+    ].into_iter());
+    assert_eq!(c10::frame_timestamp_ns(&mut clock),Ok(9_000_000_000_000-5000));
+    assert!(clock.0.next().is_none());
+}

@@ -228,6 +228,14 @@ seek and close. The main decoder session returned 526 frames with zero CPU
 uploads. The final scanout pixel and GPU shutdown checks passed in
 `run-1794967034109807689-57848`. The VM had no HDA function.
 
+Intel browser presentations report the pipe A vblank timestamp sampled after
+the new surface address latches. Earlier Intel reports used the alternating
+buffer sequence as the timestamp; their cadence and drift values are invalid.
+In `run-1794977045013349459-1578831`, 198 distinct decoded frames reached
+scanout over 3.93 s. The median interval between changes was 16.67 ms and the
+95th percentile was 33.33 ms. The decoder reported 524 frames in the main
+session, zero CPU uploads, and verified close and shutdown.
+
 ## Intel vkQuake comparison
 
 The Vulkan swapchain owns uncompressed Tile4 images mapped in GGTT. The

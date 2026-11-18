@@ -1143,8 +1143,9 @@ impl BrowserScanout {
         if result.is_ok() { self.back^=1; }
         result
     }
-    pub fn flip_linear(&mut self,base:u32)->Result<(),crate::intel_c10_bus::Error<Fault>> {
-        self.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Linear,false)
+    pub fn flip_linear(&mut self,base:u32)->Result<u64,crate::intel_c10_bus::Error<Fault>> {
+        self.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Linear,false)?;
+        crate::intel_c10_bus::frame_timestamp_ns(&mut self.output.registers())
     }
     pub fn flip_tile4(&mut self,base:u32,immediate:bool)->Result<(),crate::intel_c10_bus::Error<Fault>> {
         self.flip_mapped(base,crate::intel_c10_bus::PlaneLayout::Tile4,immediate)

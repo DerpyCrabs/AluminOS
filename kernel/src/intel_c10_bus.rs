@@ -14,6 +14,23 @@ pub enum Error<E> {
     Io(E), Unavailable(u32), Clock, Timeout { register: u32, mask: u32, expected: u32, observed: u32 }, Response(u32), Readback { address: u16, expected: u8, observed: u8 }, Address, Active, CoreClock,
 }
 
+/// Pipe A latches the display's microsecond counter at the start of vblank.
+/// Sample both registers within one frame, as in i915 intel_vblank.c.
+pub fn frame_timestamp_ns<B: Bus>(bus: &mut B) -> Result<u64, Error<B::Fault>> {
+    const FRAME: u32 = 0x70048;
+    const COUNTER: u32 = 0x44070;
+    for _ in 0..8 {
+        let frame = bus.read(FRAME).map_err(Error::Io)?;
+        let counter = bus.read(COUNTER).map_err(Error::Io)?;
+        let now = bus.now_ns();
+        if bus.read(FRAME).map_err(Error::Io)? == frame {
+            let age_ns = u64::from(counter.wrapping_sub(frame)) * 1000;
+            return now.checked_sub(age_ns).ok_or(Error::Clock);
+        }
+    }
+    Err(Error::Clock)
+}
+
 /// Borrowing the lease prevents releasing display power during a transaction.
 /// This transport is deliberately limited to the qualified DDI B route.
 pub struct Phy<'a, B> { bus: &'a mut B, _power: &'a Power, state:PhyState }

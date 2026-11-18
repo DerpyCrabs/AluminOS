@@ -326,6 +326,7 @@ pub(crate) struct BrowserRenderer {
     scanout:crate::intel_memory::BrowserScanout,
     outputs:[(u64,u32);2],
     pub extent:(u32,u32),
+    next_slot:usize,
     pub stamp:u64,
 }
 
@@ -344,7 +345,7 @@ impl BrowserRenderer {
             (address,graphics.provider.scanout_address(address).expect("Intel compositor output"))
         });
         Self{graphics,session,outputs,scene:unsafe {crate::intel_scene::Renderer::new(session)},
-            scanout,extent:(timing.width,timing.height),stamp:0}
+            scanout,extent:(timing.width,timing.height),next_slot:0,stamp:0}
     }
 
     pub unsafe fn skia_context(&self,out:*mut c_void)->Result<(),i32> {
@@ -354,11 +355,11 @@ impl BrowserRenderer {
     }
 
     pub fn present(&mut self,scene:&aluminos_scene::composition::Composition)->Result<(),i32> {
-        let slot=(self.stamp & 1) as usize;
+        let slot=self.next_slot;
         let status=self.scene.render(scene,slot as u32,crate::intel_display_timing::SCANOUT_BYTES);
         if status!=0 {return Err(status);}
-        self.scanout.flip_linear(self.outputs[slot].1).map_err(|_|-4)?;
-        self.stamp=self.stamp.checked_add(1).ok_or(-13)?;
+        self.stamp=self.scanout.flip_linear(self.outputs[slot].1).map_err(|_|-4)?;
+        self.next_slot ^= 1;
         Ok(())
     }
 
