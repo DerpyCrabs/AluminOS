@@ -428,6 +428,30 @@ while QueueSubmit rose from 0.015 to 1.116 ms. This localizes the remaining
 host-side submission cost below the presentation entry point; it does not
 establish a throughput improvement.
 
+The 261.8 and 319.8 FPS runs used the same QEMU executable, q35/KVM,
+host CPU flags, four vCPUs on Mind CPUs 2–5, I/O on CPU 1, 8192 MiB
+preallocated RAM, and identical VFIO arguments for PCI 00:02.0. Host
+scheduling reports verified the same nice and I/O priority. Linux booted
+directly from its kernel and AluminOS through UEFI.
+
+Matching each timed host iteration to its GPU submission by host frame ID
+(excluding three startup submissions) locates most of the GPU elapsed-time
+difference in frames 1–242: means were 3.935 ms native and 2.986 ms Linux.
+Over frames 485–726 the means were 3.123 and 3.314 ms, and over frames
+727–969 they were 2.939 and 3.112 ms. In that final interval native host
+iterations still took 3.675 ms against 3.198 ms on Linux. GPU elapsed alone
+therefore does not account for the late-demo throughput gap.
+
+All 3651 i915 request-wait entries on render context 26 in the retained
+Linux trace carry flags 0x2 (I915_WAIT_PRIORITY). In upstream i915,
+i915_request_wait_timeout requests a frequency boost on this path if the
+request has not started. intel_rps_boost excludes completed, already boosted
+and low-latency requests. GuC SLPC applies a temporary minimum asynchronously
+and restores the soft limit after the last waiter retires. The matching Mesa
+tree defaults force_guc_low_latency to false. The trace has no request-start
+or SLPC command observation proving that any particular wait raised frequency.
+The native SLPC setup sets the maximum once and has no waitboost path.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
