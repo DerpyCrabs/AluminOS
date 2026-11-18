@@ -12,6 +12,7 @@ struct provider {
    unsigned allocs, releases, binds, unbinds;
    enum anv_native_status alloc_result, bind_result, unbind_result, release_result;
    bool malformed;
+   uint64_t completed_prefix;
    void *pages[1024];
    unsigned executes, bad_completion;
    uint64_t sequence;
@@ -81,7 +82,7 @@ static enum anv_native_status zero_range(void *context, uint64_t address, uint64
    else { assert(p->zero_address == address && p->zero_size == size); p->zero_address = p->zero_size = 0; }
    return ANV_NATIVE_OK;
 }
-static const struct anv_native_memory_ops ops = {allocate, release, bind, unbind, execute, zero_range, NULL, NULL, NULL};
+static const struct anv_native_memory_ops ops = {allocate, release, bind, unbind, execute, zero_range, NULL, NULL, NULL, NULL};
 static void *concurrent(void *data)
 {
    struct aluminos_anv_owner *owner = data;
@@ -239,12 +240,20 @@ static enum anv_native_status retire(void *context,struct anv_native_completion 
    *completion=(struct anv_native_completion){p->sequence,0x80000001};
    return ANV_NATIVE_OK;
 }
+static enum anv_native_status poll_busy(void *context,uint64_t receipt,struct anv_native_completion *completion)
+{
+   struct provider *p=context;
+   if (receipt==p->completed_prefix)
+      *completion=(struct anv_native_completion){receipt,0};
+   return ANV_NATIVE_BUSY;
+}
 static void check_pending_unbind(void)
 {
    struct provider p={0};
    struct anv_native_memory_ops split=ops;
    split.submit_render=enqueue;
    split.retire_render=retire;
+   split.poll_render=poll_busy;
    struct aluminos_anv_owner *o=aluminos_anv_owner_create(&p,&split);
    uint32_t handle;
    uint64_t bytes,receipt;
@@ -252,10 +261,21 @@ static void check_pending_unbind(void)
    assert(aluminos_anv_memory_allocate(o,4096,&handle,&bytes)==ANV_NATIVE_OK);
    assert(aluminos_anv_memory_bind(o,handle,0x100000)==ANV_NATIVE_OK);
    assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==1);
+   assert(aluminos_anv_poll_render(o,receipt)==ANV_NATIVE_BUSY);
    assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==2);
+   p.completed_prefix=1;
+   assert(aluminos_anv_poll_render(o,1)==ANV_NATIVE_OK);
+   assert(aluminos_anv_poll_render(o,receipt)==ANV_NATIVE_BUSY);
    assert(p.executes==0);
-   assert(aluminos_anv_memory_unbind(o,handle)==ANV_NATIVE_OK && p.executes==1);
-   assert(aluminos_anv_retire_render(o,receipt)==ANV_NATIVE_OK && p.executes==1);
+   assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==3);
+   assert(p.executes==1);
+   p.completed_prefix=3;
+   assert(aluminos_anv_poll_render(o,receipt)==ANV_NATIVE_OK);
+   assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==4);
+   assert(p.executes==1);
+   assert(aluminos_anv_memory_unbind(o,handle)==ANV_NATIVE_OK && p.executes==2);
+   assert(aluminos_anv_poll_render(o,receipt)==ANV_NATIVE_OK);
+   assert(aluminos_anv_retire_render(o,receipt)==ANV_NATIVE_OK && p.executes==2);
    assert(aluminos_anv_memory_release(o,handle)==ANV_NATIVE_OK);
    assert(aluminos_anv_owner_unclaim(o)==ANV_NATIVE_OK);
    assert(aluminos_anv_owner_destroy(o)==ANV_NATIVE_OK);

@@ -357,10 +357,36 @@ Linux i915 trace (Mind run `1794983555908101538-2599781`, guest disk
 `cycle-1/linux-root.raw:/var/log/quake-gpu.trace`) captured 18,524 events
 without buffer loss. On RCS context 26, i915 queued sequence 762 at
 15.001202 s while a kernel worker was waiting for sequence 760. That wait
-returned at 15.003989 s. The native RCS owner admits one outstanding packet
-and rejects a second until retirement. Linux software retirement may lag
+returned at 15.003989 s. At the time of that comparison the native RCS owner admitted one outstanding
+packet and rejected a second until retirement. Linux software retirement may lag
 hardware completion; the trace establishes admission overlap, not parallel
 GPU execution. Use the untraced pair above for the FPS comparison.
+
+With two-packet admission, Mind run `1794985080252927752-2830350`
+completed demo1 at 170.2 FPS (969 frames, median frame interval 6.65 ms,
+95th percentile 11.39 ms). Across the application lifetime, 529 of 535
+paired submissions still had an outstanding first fence after the second
+kick. This verifies queue overlap. This run recorded frame intervals only.
+The queued ANV path publishes receipts without a wake event, so a host
+thread waiting for a receipt can sleep until its next 1 ms poll. The
+elapsed time attributable to that polling was not measured.
+
+After allowing Mesa to observe the first GPU fence independently and keeping
+the second slot open on a prefix-only poll, the pinned immediate-mode run
+`run-1794985881695082531-2946812` completed at 261.8 FPS with GPU timing enabled.
+Across 972 rendered submissions the median GPU elapsed time was 3.141 ms,
+CPU frame-slot fence wait 0.005 ms, and CPU present call 0.120 ms.
+The host validated timedemo completion, GPU shutdown and ext4 consistency.
+
+The retained Linux trace from `1794981193710071745-2237057` and this
+native run include the same CPU phase probes. Mean duration of the render
+end task was 2.452 ms on AluminOS and 0.677 ms on Linux. Within the queue
+measurements, mean present duration was 0.993 vs 0.008 ms and the 95th
+percentile was 3.315 vs 0.014 ms. Mean GPU elapsed time was 3.261 vs
+3.035 ms. Frame-slot waits were shorter on AluminOS (mean 1.032 vs
+2.312 ms). These overlapping intervals cannot be added. Native Intel
+presentation currently issues a semaphore-wait submission followed by a
+separate empty submission carrying the output worker's render fence.
 
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation

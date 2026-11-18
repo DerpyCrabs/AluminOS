@@ -24,16 +24,17 @@ pub struct Operations{
     pub execute_video:unsafe extern "C" fn(*mut c_void,u64,u64,u64,*mut Completion)->i32,
     pub submit_render:Option<unsafe extern "C" fn(*mut c_void,u64,u64,u64)->i32>,
     pub retire_render:Option<unsafe extern "C" fn(*mut c_void,*mut Completion)->i32>,
+    pub poll_render:Option<unsafe extern "C" fn(*mut c_void,u64,*mut Completion)->i32>,
 }
 const _:()={
     assert!(core::mem::size_of::<Allocation>()==24);
     assert!(core::mem::offset_of!(Allocation,cpu)==16);
     assert!(core::mem::size_of::<Completion>()==16);
     assert!(core::mem::offset_of!(Completion,irq_identity)==8);
-    assert!(core::mem::size_of::<Operations>()==72);
+    assert!(core::mem::size_of::<Operations>()==80);
     assert!(core::mem::offset_of!(Operations,zero_range)==40);
 };
-pub const OPERATIONS:Operations=Operations{allocate,release,bind,unbind,execute,zero_range,execute_video,submit_render:None,retire_render:None};
+pub const OPERATIONS:Operations=Operations{allocate,release,bind,unbind,execute,zero_range,execute_video,submit_render:None,retire_render:None,poll_render:None};
 struct Record{token:u64,buffer:Buffer,address:Option<u64>,scanout:Option<u32>}
 pub struct Provider<'a>{
     memory:&'a mut Memory,
@@ -46,7 +47,7 @@ pub struct Provider<'a>{
     ct_send:Vec<u32>,ct_recv:Vec<u32>,
     zero_page:Option<Buffer>,zero:Option<crate::intel_ppgtt::ZeroRange>,
     base_sequence:u64,client_sequence:u64,disabled:bool,lost:bool,
-    prefix_receipt:Option<u64>,
+    prefix_receipt:Option<u64>, render_pairs:u64, overlapped_pairs:u64,
     pub error:Option<Error>,
 }
 impl<'a> Provider<'a>{
@@ -66,7 +67,7 @@ impl<'a> Provider<'a>{
             wake:None,records:Vec::new(),next_token:1,
             ct_send:alloc::vec![0;ct_setup::H2G_BYTES/4],ct_recv:alloc::vec![0;ct_setup::G2H_BYTES/4],
             zero_page:Some(zero.publish()),zero:None,base_sequence,client_sequence:0,
-            disabled,lost:false,prefix_receipt:None,error:None})
+            disabled,lost:false,prefix_receipt:None,render_pairs:0,overlapped_pairs:0,error:None})
     }
     #[cfg(feature="native-smp")]
     pub fn enable_irq_wait(&mut self)->Result<(),Error>{
@@ -183,6 +184,9 @@ impl<'a> Provider<'a>{
     }
     pub fn finish(mut self)->Result<(),Error>{
         if self.lost || !self.records.is_empty() || self.zero.is_some(){return Err(Error::Io(HostError::Denied));}
+        if self.render_pairs!=0 {
+            crate::application_runtime::output(alloc::format!("AluminOS: Intel render pairs={} first-fence-pending-after-second-kick={}\n",self.render_pairs,self.overlapped_pairs).as_bytes());
+        }
         self.cleanup_irq()?;
         // SAFETY: the zero reservation was removed with heavy invalidation;
         // no allocation or C mapping ever exposes the private zero page.
@@ -321,7 +325,20 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
     })();
     match result{
         Ok(None) if submission.is_none()=>BUSY,
-        Ok(None)=>OK,
+        Ok(None)=>{
+            if out_is_null && submission.is_some() && p.memory.rcs_queue.prefix_sequence().is_none() {
+                p.render_pairs+=1;
+                if let Some(first)=p.prefix_receipt {
+                    // SAFETY: coherent status word of the still-retained first packet.
+                    match unsafe{p.memory.fence.read_u64(64)} {
+                        Ok(value) if value!=first=>p.overlapped_pairs+=1,
+                        Err(error)=>return p.fail(Error::Mapping(error)),
+                        _=>{}
+                    }
+                }
+            }
+            OK
+        },
         Ok(Some(receipt))=>{
             if let Some(expected)=p.prefix_receipt.take(){
                 // SAFETY: the terminal GPU receipt retired this coherent write.
@@ -478,6 +495,26 @@ unsafe extern "C" fn execute_on_home(dispatch:*mut c_void,address:u64,bytes:u64,
 unsafe extern "C" fn submit_render(dispatch:*mut c_void,address:u64,bytes:u64,sequence:u64)->i32 {
     unsafe{on_home(dispatch,|p|execute_engine(p,address,bytes,sequence,core::ptr::null_mut(),false,true))}
 }
+unsafe extern "C" fn poll_render(dispatch:*mut c_void,receipt:u64,out:*mut Completion)->i32 {
+    unsafe{on_home(dispatch,|context|{
+        let p=&mut *context.cast::<Provider<'_>>();
+        if let Some(first)=p.prefix_receipt {
+            if p.base_sequence.checked_add(receipt)==Some(first) {
+                match p.memory.fence.read_u64(64) {
+                    Ok(value) if value==first=>{
+                        out.write(Completion{sequence:receipt,irq_identity:0});
+                        return BUSY;
+                    }
+                    Err(error)=>return p.fail(Error::Mapping(error)),
+                    _=>{}
+                }
+                // Leave the terminal slot available for the next real batch.
+                if p.memory.rcs_queue.prefix_sequence().is_some(){return BUSY;}
+            }
+        }
+        render_packet(p,None,true,out)
+    })}
+}
 unsafe extern "C" fn retire_render(dispatch:*mut c_void,out:*mut Completion)->i32 {
     #[cfg(feature="native-smp")]
     {
@@ -506,7 +543,7 @@ macro_rules! home_operations {
             $(unsafe extern "C" fn $name(dispatch:*mut c_void,$($arg:$ty),*)->i32 {
                 unsafe{on_home(dispatch,|p|super::$name(p,$($arg),*))}
             })*
-            pub const OPERATIONS:Operations=Operations{execute:execute_on_home,submit_render:Some(submit_render),retire_render:Some(retire_render),$($name),*};
+            pub const OPERATIONS:Operations=Operations{execute:execute_on_home,submit_render:Some(submit_render),retire_render:Some(retire_render),poll_render:Some(poll_render),$($name),*};
         }
     };
 }

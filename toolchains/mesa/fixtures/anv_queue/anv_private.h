@@ -35,7 +35,7 @@ struct anv_instance { struct aluminos_anv_owner *native_owner; bool native_worke
 struct anv_physical_device { struct anv_instance *instance; struct { bool need_flush; } memory; };
 struct anv_device { struct vk_device vk; struct anv_physical_device *physical; struct anv_bo *trivial_batch_bo; };
 struct anv_queue_family { unsigned engine_class; };
-struct anv_queue { struct anv_device *device; struct anv_queue_family *family; struct vk_sync *sync; uint64_t native_retired; };
+struct anv_queue { struct anv_device *device; struct anv_queue_family *family; struct vk_sync *sync; uint64_t native_retired, native_last_render; };
 struct util_dynarray { void *data; unsigned size; };
 #define util_dynarray_num_elements(a, type) ((a)->size / sizeof(type))
 #define util_dynarray_element(a, type, i) (&((type *)(a)->data)[i])

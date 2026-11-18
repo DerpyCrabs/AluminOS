@@ -39,6 +39,7 @@ struct anv_native_memory_ops {
    enum anv_native_status (*execute_video)(void *, uint64_t, uint64_t, uint64_t, struct anv_native_completion *);
    enum anv_native_status (*submit_render)(void *, uint64_t, uint64_t, uint64_t);
    enum anv_native_status (*retire_render)(void *, struct anv_native_completion *);
+   enum anv_native_status (*poll_render)(void *, uint64_t receipt, struct anv_native_completion *);
 };
 struct aluminos_anv_owner *aluminos_anv_owner_create(void *, const struct anv_native_memory_ops *);
 /* Exactly one instance borrows the owner; unclaim requires no live buffers. */
@@ -66,6 +67,8 @@ enum anv_native_status aluminos_anv_memory_zero_range(struct aluminos_anv_owner 
  * never reused, including after pre-publication failures. */
 enum anv_native_status aluminos_anv_execute(struct aluminos_anv_owner *, uint64_t, uint64_t);
 enum anv_native_status aluminos_anv_submit_render(struct aluminos_anv_owner *, uint64_t, uint64_t, uint64_t *);
+bool aluminos_anv_has_render_queue(const struct aluminos_anv_owner *);
+enum anv_native_status aluminos_anv_poll_render(struct aluminos_anv_owner *, uint64_t);
 enum anv_native_status aluminos_anv_retire_render(struct aluminos_anv_owner *, uint64_t);
 enum anv_native_status aluminos_anv_execute_video(struct aluminos_anv_owner *, uint64_t, uint64_t);
 #endif

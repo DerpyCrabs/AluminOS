@@ -45,6 +45,39 @@ static VkResult poll_render(void *context,uint64_t receipt)
    return retired>=receipt ? VK_SUCCESS : VK_NOT_READY;
 }
 
+static VkResult poll_render_submission(void *owner, uint64_t receipt)
+{
+   enum anv_native_status status = aluminos_anv_poll_render(owner, receipt);
+   if (status == ANV_NATIVE_BUSY) return VK_NOT_READY;
+   return status == ANV_NATIVE_OK ? VK_SUCCESS : VK_ERROR_DEVICE_LOST;
+}
+
+static VkResult queued_render(struct anv_queue *queue, struct anv_bo *root, uint64_t bytes,
+   uint32_t signal_count, const struct vk_sync_signal *signals)
+{
+   struct anv_device *device = queue->device;
+   struct aluminos_anv_owner *owner = device->physical->instance->native_owner;
+   uint64_t receipt = queue->native_last_render;
+   if (root) {
+      enum anv_native_status status = aluminos_anv_submit_render(owner,root->offset,bytes,&receipt);
+      if (status == ANV_NATIVE_NOMEM || status == ANV_NATIVE_BUSY) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      if (status != ANV_NATIVE_OK) return lost(device,"Intel render enqueue failed");
+      queue->native_last_render = receipt;
+   }
+   for (uint32_t i=0;i<signal_count;i++) {
+      VkResult result = receipt ? aluminos_nvk_sync_defer_event(signals[i].sync,
+         signals[i].signal_value,owner,poll_render_submission,receipt,NULL,NULL) :
+         vk_sync_signal(&device->vk,signals[i].sync,signals[i].signal_value);
+      if (result == VK_NOT_READY && receipt) {
+         if (aluminos_anv_retire_render(owner,receipt) != ANV_NATIVE_OK)
+            return lost(device,"Intel render backpressure failed");
+         result = vk_sync_signal(&device->vk,signals[i].sync,signals[i].signal_value);
+      }
+      if (result != VK_SUCCESS) return lost(device,"Intel render signal publication failed");
+   }
+   return VK_SUCCESS;
+}
+
 static VkResult execute_and_signal(struct anv_queue *queue, struct anv_bo *root, uint64_t bytes,
    uint32_t signal_count, const struct vk_sync_signal *signals, const struct vk_sync_signal *internal)
 {
@@ -143,10 +176,26 @@ aluminos_anv_queue_exec_locked(struct anv_queue *queue, uint32_t wait_count,
       root = bbo->bo;
       bytes = bbo->length;
    }
-   result = vk_sync_wait_many(&device->vk, wait_count, waits,
-      VK_SYNC_WAIT_COMPLETE, os_time_get_absolute_timeout(UINT64_C(1000000000)));
-   if (result != VK_SUCCESS) return lost(device, "native Intel dependency wait failed");
-   if (cmd_count) anv_cmd_buffer_chain_command_buffers(cmds, cmd_count);
+   struct aluminos_anv_owner *owner = device->physical->instance->native_owner;
+   bool queued = !queue->sync && queue->family->engine_class == INTEL_ENGINE_CLASS_RENDER &&
+                 aluminos_anv_has_render_queue(owner);
+   uint64_t deadline = os_time_get_absolute_timeout(UINT64_C(1000000000));
+   if (queued) {
+      for (uint32_t i=0;i<wait_count;i++) {
+         uint64_t receipt=0;
+         result=aluminos_nvk_sync_ordered_receipt(waits[i].sync,waits[i].wait_value,
+            owner,poll_render_submission,true,&receipt);
+         if (result==VK_NOT_READY)
+            result=vk_sync_wait_many(&device->vk,1,&waits[i],VK_SYNC_WAIT_COMPLETE,deadline);
+         if (result!=VK_SUCCESS) return lost(device,"Intel render dependency failed");
+         if (receipt>queue->native_last_render) queue->native_last_render=receipt;
+      }
+   } else {
+      result = vk_sync_wait_many(&device->vk,wait_count,waits,VK_SYNC_WAIT_COMPLETE,deadline);
+      if (result != VK_SUCCESS) return lost(device,"native Intel dependency wait failed");
+   }
+   if (cmd_count) anv_cmd_buffer_chain_command_buffers(cmds,cmd_count);
+   if (queued) return queued_render(queue,root,bytes,signal_count,signals);
    return execute_and_signal(queue, root, bytes, signal_count, signals, NULL);
 }
 

@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: MIT */
 #include "anv_native_memory.h"
 #include <pthread.h>
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 
 _Static_assert(sizeof(enum anv_native_status)==4,"native status ABI");
 _Static_assert(sizeof(struct anv_native_allocation)==24 && offsetof(struct anv_native_allocation,cpu)==16,"native allocation ABI");
 _Static_assert(sizeof(struct anv_native_completion)==16 && offsetof(struct anv_native_completion,irq_identity)==8,"native completion ABI");
-_Static_assert(sizeof(struct anv_native_memory_ops)==72 && offsetof(struct anv_native_memory_ops,zero_range)==40,"native callbacks ABI");
+_Static_assert(sizeof(struct anv_native_memory_ops)==80 && offsetof(struct anv_native_memory_ops,zero_range)==40,"native callbacks ABI");
 
 struct allocation {
    struct allocation *next;
@@ -346,4 +347,40 @@ aluminos_anv_retire_render(struct aluminos_anv_owner *owner, uint64_t receipt)
    enum anv_native_status status = enter(owner);
    if (status != ANV_NATIVE_OK) return status;
    return finish(owner, receipt && receipt <= owner->retired_render ? ANV_NATIVE_OK : ANV_NATIVE_INVALID);
+}
+
+enum anv_native_status
+aluminos_anv_poll_render(struct aluminos_anv_owner *owner, uint64_t receipt)
+{
+   if (!owner || !receipt) return ANV_NATIVE_INVALID;
+   int lock = pthread_mutex_trylock(&owner->mutex);
+   if (lock == EBUSY) return ANV_NATIVE_BUSY;
+   if (lock) return ANV_NATIVE_LOST;
+   if (owner->device_status == ANV_NATIVE_LOST) return finish(owner, ANV_NATIVE_LOST);
+   if (receipt <= owner->retired_render) return finish(owner, ANV_NATIVE_OK);
+   if (!owner->pending_render || receipt > owner->pending_render) return finish(owner, ANV_NATIVE_INVALID);
+   if (!owner->ops.poll_render) return finish(owner, ANV_NATIVE_BUSY);
+   struct anv_native_completion completion = {0};
+   enum anv_native_status status = owner->ops.poll_render(owner->context, receipt, &completion);
+   if (status == ANV_NATIVE_BUSY) {
+      if (completion.sequence) {
+         // The first fence can signal while the group still owns both mappings.
+         if (completion.sequence != receipt || (receipt == owner->pending_render && owner->render_count != 1) ||
+             completion.irq_identity != 0) return finish(owner, ANV_NATIVE_LOST);
+         owner->retired_render = receipt;
+         return finish(owner, ANV_NATIVE_OK);
+      }
+      return finish(owner, status);
+   }
+   if (status != ANV_NATIVE_OK || completion.sequence != owner->pending_render ||
+       completion.irq_identity != UINT32_C(0x80000001)) return finish(owner, ANV_NATIVE_LOST);
+   owner->retired_render = completion.sequence;
+   owner->pending_render = 0;
+   owner->render_count = 0;
+   return finish(owner, ANV_NATIVE_OK);
+}
+
+bool aluminos_anv_has_render_queue(const struct aluminos_anv_owner *owner)
+{
+   return owner && owner->ops.submit_render && owner->ops.poll_render;
 }

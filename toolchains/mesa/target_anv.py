@@ -21,7 +21,7 @@ def adapt_private(text):
     text = replace_once(text, '#include "anv_drirc.h"',
                         '#include "anv_drirc.h"\n#include "anv_native_table.h"')
     anchor = 'struct anv_queue {\n   struct vk_queue                           vk;'
-    text = replace_once(text, anchor, anchor + '\n   uint64_t native_retired;')
+    text = replace_once(text, anchor, anchor + '\n   uint64_t native_retired, native_last_render;')
     start = text.index('struct anv_state_table {')
     end = text.index('\n};', start) + 3
     text = text[:start] + 'struct anv_state_table {\n   struct anv_device *device;\n   struct anv_native_table native;\n};' + text[end:]
