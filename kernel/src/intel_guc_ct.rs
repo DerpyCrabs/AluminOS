@@ -56,7 +56,23 @@ impl Queue {
     /// FAST kick of an already enabled context. Publication is not a GPU
     /// completion: the engine owner must independently wait on its receipt.
     pub fn submit<I:Io>(&mut self,io:&mut I,context:u32,send:&mut[u32])->Result<(),Error<I::Error>>{
-        self.publish(io,0x1000,&[context],true,send)?;
+        self.fast_request(io,0x1000,&[context],send)
+    }
+
+    /// Queue the SLPC minimum without waiting for a firmware reply. The caller
+    /// supplies the boost or restored minimum in MHz, within fused limits.
+    pub fn try_set_min_frequency<I:Io>(&mut self,io:&mut I,mhz:u32,send:&mut[u32])->Result<bool,Error<I::Error>>{
+        const SET_PARAMETER:u32=(6<<8)|2;
+        const MIN_GT_UNSLICE_MHZ:u32=6;
+        match self.fast_request(io,0x3003,&[SET_PARAMETER,MIN_GT_UNSLICE_MHZ,mhz],send) {
+            // stage detects capacity before writing any device-visible words.
+            Err(Error::Wire(wire::Error::Full))=>{self.poisoned=false;Ok(false)}
+            result=>result.map(|()|true),
+        }
+    }
+
+    fn fast_request<I:Io>(&mut self,io:&mut I,action:u16,payload:&[u32],send:&mut[u32])->Result<(),Error<I::Error>>{
+        self.publish(io,action,payload,true,send)?;
         self.poisoned=false;
         Ok(())
     }

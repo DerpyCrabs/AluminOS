@@ -31,6 +31,7 @@ pub struct Memory {
     pub ads: dma::DeviceBuffer<'static,'static,'static,'static>,
     pub log: dma::DeviceBuffer<'static,'static,'static,'static>,
     pub parameters:[u32;14],
+    slpc_range_mhz:(u32,u32),
     slpc: dma::DeviceBuffer<'static,'static,'static,'static>,
     media_ads: dma::DeviceBuffer<'static,'static,'static,'static>,
     media_golden: dma::DeviceBuffer<'static,'static,'static,'static>,
@@ -335,7 +336,7 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
             (device.config_read(0,Width::U32)?>>16) as u16,
             device.config_read(8,Width::U32)? as u8).map_err(Error::Boot)?;
         parameters[2] |= 1 << 2; // Graphics GuC owns GT frequency selection.
-        Ok(Memory{slpc,domain,scanout:Some(scanout),scratch,firmware,signature,ads,log,parameters,media_ads,media_golden,vcs_ring,vcs_fence,vcs_hwsp,vcs_context,vcs_lrca,vcs_tail:0,vcs_sequence:0,vcs_scheduled:false,media_queue:None,media_ct,media_log,media_parameters,hwconfig,hwconfig_copy:None,topology:None,timestamp_frequency:0,
+        Ok(Memory{slpc_range_mhz:(0,0),slpc,domain,scanout:Some(scanout),scratch,firmware,signature,ads,log,parameters,media_ads,media_golden,vcs_ring,vcs_fence,vcs_hwsp,vcs_context,vcs_lrca,vcs_tail:0,vcs_sequence:0,vcs_scheduled:false,media_queue:None,media_ct,media_log,media_parameters,hwconfig,hwconfig_copy:None,topology:None,timestamp_frequency:0,
             frames,ppgtt_staging,ppgtt,completion,alternate,fence,context,ring,batch,lrca,golden,hwsp,ppgtt_updates:crate::intel_ppgtt::Updates::default(),rcs_queue:crate::intel_rcs::Queue::default(),rcs_attempted:false,rcs_registered:false,scheduled:false,executed:false,retirement_attempted:false,owner_disabled:None,ct,ct_started:false,ct_queue:None,ggtt_pending_reads:0,geometry})
     };
     let mut memory=run()?;
@@ -694,6 +695,7 @@ pub fn enable_ct(memory:&mut Memory,device:&'static crate::pci_device::Device<'s
     if tasks & 1 == 0 { return Err(Error::SlpcTasks(tasks)); }
     // SAFETY: the completed query published the adjacent frequency limits.
     let limits = unsafe { memory.slpc.read_u32(132) }.map_err(Error::Mapping)?;
+    memory.slpc_range_mhz=((((limits>>8)&0xff)*50+1)/3,(rp0*50+1)/3);
     Ok((rpn, rp0, limits))
 }
 
@@ -966,7 +968,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
             stream.count+=1;stream.sequence=receipt.sequence;stream.tail=receipt.tail;
             // SAFETY: exact GPU fence/IRQ retired this batch and its caches.
             let observed=unsafe{memory.completion.read_u32(8)}.map_err(Error::Mapping)?;
-            if observed!=0xba7c0003{return Err(Error::Io(HostError::Denied));}
+            if unsafe{memory.fence.read_u64(128)}.map_err(Error::Mapping)?!=sequence || observed!=0xba7c0003{return Err(Error::Io(HostError::Denied));}
         }
         {
             let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;

@@ -450,7 +450,7 @@ and low-latency requests. GuC SLPC applies a temporary minimum asynchronously
 and restores the soft limit after the last waiter retires. The matching Mesa
 tree defaults force_guc_low_latency to false. The trace has no request-start
 or SLPC command observation proving that any particular wait raised frequency.
-The native SLPC setup sets the maximum once and has no waitboost path.
+The native baseline set the SLPC maximum once at initialization.
 
 Linux diagnostic run `1794988949116952715-3393134` read the GT0
 debugfs guc_slpc_info counter before launch and after vkQuake exit.
@@ -460,6 +460,22 @@ validation. One-second snapshots are retained in the guest disk at
 `/var/log/slpc-samples`. They do not identify individual frames or measure
 the FPS contribution of waitboost. Earlier run `1794988830824705097-3376854`
 only captured the initial counter before host scheduling validation failed.
+
+Mind run `1794990547435957597-3616295` exercised a GPU-written request
+start marker and a GuC minimum-frequency request on a blocking render wait.
+The driver queued one boost across the application lifetime and restored the
+800 MHz minimum before teardown (maximum 2250 MHz). The timed demo reached
+261.4 FPS with GPU timing enabled and normal host validation passed. This is
+within the previously observed native range. The run does not attribute an
+FPS gain to frequency control. An earlier attempt stopped before vkQuake
+because the diagnostic used the application console during early qualification.
+
+For host frames 728–969, the waitboost run had 82 queue submits above 1 ms
+and 62 frame-slot fence waits above 1 ms. The matched Linux run had zero
+and 241 respectively. Native present averaged 0.009 ms. The host phase
+covering input and console handling averaged 0.149 ms native and 0.004 ms
+on Linux. These phase measurements do not timestamp the completion IRQ or
+the waiting thread's subsequent wake. They cannot establish polling delay.
 
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation

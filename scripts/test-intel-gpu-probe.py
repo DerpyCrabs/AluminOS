@@ -312,11 +312,11 @@ class NativeFixture(unittest.TestCase):
         irq='AluminOS: Intel RCS IRQ count=1 identity=0x80000001 msi=disabled source=masked'
         retired='AluminOS: Intel RCS disabled=Reply { fence: 0, kind: Event, data: 4098, words: 4, next_head: 14 } deregistered=Reply { fence: 0, kind: Event, data: 17920, words: 3, next_head: 17 } context=1 backing=retained'
         spaces='AluminOS: Intel RCS fence-gpu=0x07400000 space=ggtt batch-space=ppgtt'
-        repeated=[f'AluminOS: Intel RCS repeat={i} completion={0x51c0ffee+i-1:#x} high=0 irq-count=1 identity=0x80000001 tail={i*136} context=1' for i in (2,3)]
+        repeated=[f'AluminOS: Intel RCS repeat={i} completion={0x51c0ffee+i-1:#x} high=0 irq-count=1 identity=0x80000001 tail={i*160} context=1' for i in (2,3)]
         batches=[f'AluminOS: Intel RCS batch={i} value={0xba7c0000+i:#x} gpu={0x101000+(i-1)*64:#x} ppgtt=read-only' for i in (1,2,3)]
         tlb=[f'AluminOS: Intel RCS tlb-before={i} sequence={i*3-1} reply=Reply {{ fence: 0, kind: Event, data: 28673, words: 3, next_head: {17+(i-2)*11} }} mode=heavy cache-flush=1' for i in (2,3)]
         remap=[f'AluminOS: Intel RCS remap={i} old-value={0xba7c0000+i-1:#x} disabled=Reply {{ fence: 0, kind: Event, data: 4098, words: 4, next_head: {14+(i-2)*11} }} resumed=Reply {{ fence: 0, kind: Event, data: 4098, words: 4, next_head: {21+(i-2)*11} }} ppgtt=cleaned backing=retained' for i in (2,3)]
-        stream='AluminOS: Intel RCS stream count=40 sequence=0x100000028 tail=1768 wraps=1 fence-bits=64 irq=each batch-value=0xba7c0003'
+        stream='AluminOS: Intel RCS stream count=40 sequence=0x100000028 tail=2880 wraps=1 fence-bits=64 irq=each batch-value=0xba7c0003'
         provider='AluminOS: Intel ANV provider allocations=3 released=3 submissions=3 zero-bytes=8589934592 zero-ends=verified fallback=verified rebind=verified fence-irq=verified c-owner=not-started'
         serial='\n'.join([claim,ggtt,backing,discovery,ready,hwconfig,topology,ct,reply,registered,completed,irq,spaces,*tlb,*remap,*repeated,*batches,stream,provider,retired])
         with patch.dict(os.environ,{'ALUMINOS_INTEL_GPU':'1'}):
@@ -333,7 +333,7 @@ class NativeFixture(unittest.TestCase):
                         serial.replace('fallback=verified','fallback=missing'),serial.replace('zero-ends=verified','zero-ends=missing'),
                         serial.replace('rebind=verified','rebind=missing'),
                         serial.replace('count=40','count=39'),serial.replace('0x100000028','0x28'),
-                        serial.replace('tail=1768','tail=5848'),serial.replace('wraps=1','wraps=0'),
+                        serial.replace('tail=2880','tail=5848'),serial.replace('wraps=1','wraps=0'),
                         serial.replace('irq=each','irq=missing'),
                         serial.replace('command=0','command=4'),serial.replace('06.0','02.0'),
                         serial.replace('8388608','2097152'),serial.replace('4294967296','1073741824'),
@@ -366,7 +366,7 @@ class NativeFixture(unittest.TestCase):
                         serial.replace('backing=retained','backing=reclaimed'),serial.replace(spaces,''),serial+'\n'+spaces,
                         serial.replace(repeated[0],''),serial+'\n'+repeated[1],serial.replace(batches[1],''),
                         serial.replace('0x51c0ffef','0x51c0ffee'),serial.replace('0xba7c0002','0xba7c0001'),
-                        serial.replace('tail=272','tail=136'),serial.replace('0x101040','0x101000'),
+                        serial.replace('tail=320','tail=160'),serial.replace('0x101040','0x101000'),
                         serial.replace(tlb[0],''),serial+'\n'+tlb[1],serial.replace('sequence=8','sequence=5'),
                         serial.replace('cache-flush=1','cache-flush=0'),serial.replace('mode=heavy','mode=lite'),
                         serial.replace('data: 28673','data: 4098'),serial.replace('next_head: 28','next_head: 4096'),

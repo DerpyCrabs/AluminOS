@@ -110,7 +110,7 @@ def verify(serial):
     spaces=re.findall(r'^AluminOS: Intel RCS fence-gpu=0x07400000 space=ggtt batch-space=ppgtt$',serial,re.M)
     if len(spaces)!=1:raise ValueError('missing unique kernel fence and batch address spaces')
     repeated=re.findall(r'^AluminOS: Intel RCS repeat=(\d+) completion=(0x[0-9a-f]+) high=0 irq-count=1 identity=0x80000001 tail=(\d+) context=1$',serial,re.M)
-    expected_repeated=[(str(i),hex(0x51c0ffee+i-1),str(i*136)) for i in (2,3)]
+    expected_repeated=[(str(i),hex(0x51c0ffee+i-1),str(i*160)) for i in (2,3)]
     if repeated!=expected_repeated:raise ValueError('missing ordered fresh repeated RCS completions')
     tlb=re.findall(r'^AluminOS: Intel RCS tlb-before=(\d+) sequence=(\d+) reply=Reply \{ fence: (\d+), kind: Event, data: 28673, words: 3, next_head: (\d+) \} mode=heavy cache-flush=1$',serial,re.M)
     if [event[0] for event in tlb]!=['2','3'] or not (reg_fence<int(tlb[0][1])<int(tlb[1][1])<=65535):
@@ -126,7 +126,7 @@ def verify(serial):
     expected_batches=[(str(i),hex(0xba7c0000+i),hex(0x101000+(i-1)*64)) for i in (1,2,3)]
     if batches!=expected_batches:raise ValueError('missing ordered independent PPGTT batch readbacks')
     stream=re.findall(r'^AluminOS: Intel RCS stream count=(\d+) sequence=(0x[0-9a-f]+) tail=(\d+) wraps=(\d+) fence-bits=64 irq=each batch-value=0xba7c0003$',serial,re.M)
-    if stream!=[('40','0x100000028','1768','1')]:raise ValueError('missing bounded RCS stream, ring wrap and 64-bit completion')
+    if stream!=[('40','0x100000028','2880','1')]:raise ValueError('missing bounded RCS stream, ring wrap and 64-bit completion')
     provider=re.findall(r'^AluminOS: Intel ANV provider allocations=3 released=3 submissions=3 zero-bytes=8589934592 zero-ends=verified fallback=verified rebind=verified fence-irq=verified c-owner=not-started$',serial,re.M)
     if len(provider)!=1:raise ValueError('missing unique native ANV provider allocation, zero fallback and execution qualification')
     retired=re.findall(r'^AluminOS: Intel RCS disabled=Reply \{ fence: (\d+), kind: Event, data: 4098, words: 4, next_head: (\d+) \} deregistered=Reply \{ fence: (\d+), kind: Event, data: 17920, words: 3, next_head: (\d+) \} context=1 backing=retained$',serial,re.M)

@@ -118,12 +118,16 @@ pub fn completion_commands(address:u64,value:u32)->Result<[u32;8],Error>{
 /// Xe-LPG batch dispatch, including the predicate restore/disable workaround.
 /// The batch is PPGTT; the retained workaround helper is GGTT. Completion
 /// follows return from both batches, with no CPU fabrication of the receipt.
-pub fn batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;34],Error>{
+pub fn batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;40],Error>{
     if batch==0 || batch&7!=0 || batch>=1u64<<48{return Err(Error::Address);}
     if address>=1u64<<32{return Err(Error::Address);}
     let indirect=GGTT as u32+INDIRECT as u32;
     let mut words=retirement_packet(address,value)?;
-    words[..12].copy_from_slice(&[
+    // The GPU publishes the request identity before entering the user batch.
+    // Offset 128 in the private GGTT status page is separate from both completion slots.
+    let started=(address as u32 & !4095)+128;
+    words[..6].copy_from_slice(&[(0x20<<23)|(1<<22)|(1<<21)|3,started,0,value as u32,(value>>32) as u32,0]);
+    words[6..18].copy_from_slice(&[
         0x04000001, // MI_ARB_ON_OFF enable
         (0x29<<23)|2|(1<<22)|(1<<19),0x3b8,indirect+4096-8,0,
         (0x31<<23)|1|(1<<8),batch as u32,(batch>>32) as u32,
@@ -134,26 +138,26 @@ pub fn batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;34],Error>{
 }
 
 /// Retire earlier ring work without dispatching a new user batch.
-pub fn retirement_packet(address:u64,value:u64)->Result<[u32;34],Error>{
+pub fn retirement_packet(address:u64,value:u64)->Result<[u32;40],Error>{
     if address>=1u64<<32{return Err(Error::Address);}
     let mut completion=completion_commands(address,value as u32)?;
     completion[5]=(value>>32) as u32;
-    let mut words=[0;34];
+    let mut words=[0;40];
     // Wa_14016712196 (12.70..12.74): depth-flush dummy before the real
     // cache flush. Batch stores may remain in GPU caches; CS stall alone is
     // not a CPU visibility barrier for the batch data or the receipt line.
-    words[12..18].copy_from_slice(&[0x7a000004,1,0,0,0,0]);
+    words[18..24].copy_from_slice(&[0x7a000004,1,0,0,0,0]);
     // Match the completion contract: drain caches first, then write the
     // receipt with a separate PIPE_CONTROL to the kernel GGTT status page.
     // User batch data remains in its PPGTT address space.
-    words[18..24].copy_from_slice(&[0x7a000204,0x101410a1,0,0,0,0]);
+    words[24..30].copy_from_slice(&[0x7a000204,0x101410a1,0,0,0,0]);
     completion[1]|=(1<<24)|(1<<7); // GGTT + FLUSH_ENABLE on status write
     // Batch dispatch disabled arbitration while draining/retiring. Re-enable
     // it after the receipt IRQ, then provide a preemption point. Without this
     // GuC can consume another kick while RCS remains at the previous tail.
     completion[7]=0x04000001;
-    words[24..32].copy_from_slice(&completion);
-    words[32]=0x02800000; // MI_ARB_CHECK; final zero is MI_NOOP
+    words[30..38].copy_from_slice(&completion);
+    words[38]=0x02800000; // MI_ARB_CHECK; final zero is MI_NOOP
 
     Ok(words)
 }

@@ -47,6 +47,7 @@ pub struct Provider<'a>{
     ct_send:Vec<u32>,ct_recv:Vec<u32>,
     zero_page:Option<Buffer>,zero:Option<crate::intel_ppgtt::ZeroRange>,
     base_sequence:u64,client_sequence:u64,disabled:bool,lost:bool,
+    boosted:bool,waitboosts:u64,
     prefix_receipt:Option<u64>, render_pairs:u64, overlapped_pairs:u64,
     pub error:Option<Error>,
 }
@@ -67,7 +68,7 @@ impl<'a> Provider<'a>{
             wake:None,records:Vec::new(),next_token:1,
             ct_send:alloc::vec![0;ct_setup::H2G_BYTES/4],ct_recv:alloc::vec![0;ct_setup::G2H_BYTES/4],
             zero_page:Some(zero.publish()),zero:None,base_sequence,client_sequence:0,
-            disabled,lost:false,prefix_receipt:None,render_pairs:0,overlapped_pairs:0,error:None};
+            disabled,lost:false,boosted:false,waitboosts:0,prefix_receipt:None,render_pairs:0,overlapped_pairs:0,error:None};
         let mut bus=Registers{device,window:None,base:0,pending_reads:0,host};
         crate::intel_irq::arm(&mut bus).map_err(Error::Irq)?;
         Ok(provider)
@@ -82,6 +83,36 @@ impl<'a> Provider<'a>{
     }
     pub fn allocation_count(&self)->usize {self.records.len()}
     pub fn allocated_bytes(&self)->u64 {self.records.iter().map(|r|r.buffer.len() as u64).sum()}
+    fn set_boost(&mut self,boost:bool)->Result<(),Error>{
+        if self.boosted==boost{return Ok(());}
+        let (min,max)=self.memory.slpc_range_mhz;
+        if min==0 || min>=max{return Ok(());}
+        let mut bus=Registers{device:self.device,window:None,base:0,pending_reads:0,host:self.host};
+        let queue=self.memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
+        let start=self.host.now_ns();
+        loop {
+            let sent=gt::RenderWake::with(self.wake.as_ref(),&mut bus,|regs|{
+                let mut io=CtIo{notify:crate::intel_guc_mmio::NOTIFY,memory:&mut self.memory.ct,registers:regs};
+                Ok(queue.try_set_min_frequency(&mut io,if boost{max}else{min},&mut self.ct_send))
+            }).map_err(Error::Wake)?.map_err(Error::Ct)?;
+            if sent{self.boosted=boost;if boost{self.waitboosts+=1;}return Ok(());}
+            if boost{return Ok(());}
+            if self.host.now_ns().wrapping_sub(start)>=100_000_000{return Err(Error::Io(HostError::Denied));}
+            core::hint::spin_loop();
+        }
+    }
+    #[cfg(feature="native-smp")]
+    fn boost_wait(&mut self,status:i32)->i32{
+        if let Some(sequence)=self.memory.rcs_queue.pending_sequence(){
+            // SAFETY: the retained coherent GGTT status page belongs to this render queue.
+            match unsafe{self.memory.fence.read_u64(128)} {
+                Ok(started) if started<sequence=>if let Err(error)=self.set_boost(true){return self.fail(error);},
+                Err(error)=>return self.fail(Error::Mapping(error)),
+                _=>{}
+            }
+        }
+        status
+    }
     fn fail(&mut self,error:Error)->i32{
         crate::application_runtime::output(alloc::format!("AluminOS: Intel GPU owner lost: {error:?}\n").as_bytes());
         self.lost=true;self.memory.executed=false;self.error=Some(error);LOST}
@@ -188,6 +219,7 @@ impl<'a> Provider<'a>{
     pub fn finish(mut self)->Result<(),Error>{
         if self.lost || !self.records.is_empty() || self.zero.is_some(){return Err(Error::Io(HostError::Denied));}
         if self.render_pairs!=0 {
+            crate::application_runtime::output(alloc::format!("AluminOS: Intel GuC waitboosts={} active={} range-mhz={:?}\n",self.waitboosts,self.boosted,self.memory.slpc_range_mhz).as_bytes());
             crate::application_runtime::output(alloc::format!("AluminOS: Intel render pairs={} first-fence-pending-after-second-kick={}\n",self.render_pairs,self.overlapped_pairs).as_bytes());
         }
         self.cleanup_irq()?;
@@ -199,6 +231,7 @@ impl<'a> Provider<'a>{
 }
 impl Drop for Provider<'_>{
     fn drop(&mut self){
+        if self.set_boost(false).is_err(){self.memory.executed=false;}
         if self.cleanup_irq().is_err(){self.memory.executed=false;}
         // DeviceBuffer retains backing on every unfinished or failed path.
     }
@@ -343,6 +376,7 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             OK
         },
         Ok(Some(receipt))=>{
+            if let Err(error)=p.set_boost(false){return p.fail(error);}
             if let Some(expected)=p.prefix_receipt.take(){
                 // SAFETY: the terminal GPU receipt retired this coherent write.
                 if unsafe{p.memory.fence.read_u64(64)}.ok()!=Some(expected){
@@ -482,7 +516,8 @@ unsafe extern "C" fn execute_on_home(dispatch:*mut c_void,address:u64,bytes:u64,
                 let observed=event.snapshot();
                 wait=Some((event,observed,p.host.now_ns().saturating_add(1_000_000_000)));
             }
-            execute_engine(context,address,bytes,sequence,out,false,wait.is_some())
+            let status=execute_engine(context,address,bytes,sequence,out,false,wait.is_some());
+            if status==OK && wait.is_some(){(&mut *context.cast::<Provider<'_>>()).boost_wait(status)}else{status}
         })};
         if status!=OK{return status;}
         if let Some((event,observed,deadline))=wait {
@@ -529,7 +564,8 @@ unsafe extern "C" fn retire_render(dispatch:*mut c_void,out:*mut Completion)->i3
                 let observed=event.snapshot();
                 wait=Some((event,observed,p.host.now_ns().saturating_add(1_000_000_000)));
             }
-            render_packet(p,None,wait.is_some(),out)
+            let status=render_packet(p,None,wait.is_some(),out);
+            if status==BUSY && wait.is_some(){p.boost_wait(status)}else{status}
         })};
         if status!=BUSY{return status;}
         if let Some((event,observed,deadline))=wait {

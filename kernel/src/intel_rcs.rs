@@ -4,14 +4,14 @@
 //! the next packet never overwrites any byte of the preceding packet.
 #![forbid(unsafe_code)]
 use super::intel_lrc as lrc;
-const PACKET_BYTES:usize=34*4;
+const PACKET_BYTES:usize=40*4;
 const TIMEOUT_NS:u64=1_000_000_000;
 const POLLS:usize=10_000_000;
 pub struct Packet {
     pub start:usize,
     pub padding:core::ops::Range<usize>,
     pub tail:u32,
-    pub words:[u32;34],
+    pub words:[u32;40],
 }
 pub trait Io {
     type Error;
@@ -45,6 +45,7 @@ struct Prefix{tail:u32,sequence:u64,status:u64,baseline:u64}
 struct Pending<S>{sequence:u64,tail:u32,baseline:u64,start_time:u64,previous:u64,polls:usize,irqs:u64,scheduled:S}
 
 impl<S> Queue<S> {
+    pub fn pending_sequence(&self)->Option<u64>{self.pending.as_ref().map(|packet|packet.sequence)}
     pub fn last_sequence(&self)->Option<u64>{if self.lost || self.prefix.is_some() || self.pending.is_some(){None}else{Some(self.sequence)}}
     /// `batch` must be a validated, retained PPGTT root command stream. This
     /// queue cannot validate its contents or ownership from a numeric address.
@@ -81,7 +82,7 @@ impl<S> Queue<S> {
         Ok(())
     }
 
-    fn packet(previous_tail:usize,words:[u32;34])->Packet {
+    fn packet(previous_tail:usize,words:[u32;40])->Packet {
         let start=if previous_tail+PACKET_BYTES>lrc::RING_BYTES{0}else{previous_tail};
         let padding=if start==0 && previous_tail!=0{previous_tail..lrc::RING_BYTES}else{0..0};
         let tail=((start+PACKET_BYTES)%lrc::RING_BYTES) as u32;
@@ -97,7 +98,7 @@ impl<S> Queue<S> {
         if sequence<=self.sequence{return Err(Error::Protocol(Failure::Sequence));}
         let mut words=lrc::batch_commands(batch,status,sequence)
             .map_err(|e|Error::Protocol(Failure::Command(e)))?;
-        words[30]=0; // MI_NOOP in place of the intermediate MI_USER_INTERRUPT.
+        words[36]=0; // MI_NOOP in place of the intermediate MI_USER_INTERRUPT.
         let packet=Self::packet(self.tail,words);
         let baseline=io.irq_count();
         self.lost=true;

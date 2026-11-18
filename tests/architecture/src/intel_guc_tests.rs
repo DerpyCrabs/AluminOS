@@ -1368,6 +1368,23 @@ fn ctb_enabled_context_kick_is_fast_without_fake_completion(){
     assert_eq!(ct_exchange(&mut q,&mut io).unwrap().fence,1501);
 }
 #[test]
+fn ctb_slpc_minimum_is_published_in_order_without_waiting_for_a_reply(){
+    let mut io=CtModel::new(None);let mut q=ct_queue::Queue::registered();
+    let mut send=vec![0;1024];
+    io.ram[0]=1; // GuC head leaves no free slot.
+    assert_eq!(q.try_set_min_frequency(&mut io,2250,&mut send),Ok(false));
+    assert!(io.writes.is_empty());
+    io.ram[0]=0;
+    for (index,mhz) in [2250,800].into_iter().enumerate(){
+        assert_eq!(q.try_set_min_frequency(&mut io,mhz,&mut send),Ok(true));
+        let at=ct_setup::H2G_RING/4+index*5;
+        assert_eq!(&io.ram[at..at+5],&[(((index+1) as u32)<<16)|4,0x20003003,0x602,6,mhz]);
+    }
+    assert_eq!(io.notifications,2);
+    io.reply=Some((3,0xf0000000));
+    assert_eq!(ct_exchange(&mut q,&mut io).unwrap().fence,3);
+}
+#[test]
 fn ctb_wire_fence_wrap_preserves_full_tlb_sequence(){
     let mut io=CtModel::new(None);let mut q=ct_queue::Queue::registered();
     let mut send=vec![0;1024];let mut recv=vec![0;4096];let mut out=[0;256];
@@ -1401,11 +1418,15 @@ fn ctb_partial_kick_publication_poison_prevents_replay(){
 #[test]
 fn rcs_batch_dispatch_uses_ppgtt_and_retained_predicate_workaround(){
     let words=lrc::batch_commands(0x101000,0x07400000,0x51c0ffee).unwrap();
-    assert_eq!(&words[..12],&[0x04000001,0x14c80002,0x3b8,0x0700eff8,0,
+    for address in [0x07400000,0x07400040] {
+        let packet=lrc::batch_commands(0x101000,address,0x1234567851c0ffee).unwrap();
+        assert_eq!(&packet[..6],&[0x10600003,0x07400080,0,0x51c0ffee,0x12345678,0]);
+    }
+    assert_eq!(&words[6..18],&[0x04000001,0x14c80002,0x3b8,0x0700eff8,0,
         0x18800101,0x101000,0,0x18800001,0x0700e800,0,0x04000000]);
-    assert_eq!(&words[12..18],&[0x7a000004,1,0,0,0,0]);
-    assert_eq!(&words[18..24],&[0x7a000204,0x101410a1,0,0,0,0]);
-    assert_eq!(&words[24..],&[0x7a000004,0x1104080,0x07400000,0,0x51c0ffee,0,0x01000000,0x04000001,0x02800000,0]);
+    assert_eq!(&words[18..24],&[0x7a000004,1,0,0,0,0]);
+    assert_eq!(&words[24..30],&[0x7a000204,0x101410a1,0,0,0,0]);
+    assert_eq!(&words[30..],&[0x7a000004,0x1104080,0x07400000,0,0x51c0ffee,0,0x01000000,0x04000001,0x02800000,0]);
     assert_eq!(words.len()*4%8,0);
     assert_eq!(lrc::store_batch(0x100008,0xba7c0001).unwrap(),
         [0x10000002,0x100008,0,0xba7c0001,0x05000000]);
@@ -1528,7 +1549,7 @@ impl rcs::Io for RcsModel {
         }
         for at in p.padding.clone().step_by(4){self.ring[at/4]=0;}
         self.ring[p.start/4..current.end/4].copy_from_slice(&p.words);
-        self.expected=u64::from(p.words[28])|(u64::from(p.words[29])<<32);
+        self.expected=u64::from(p.words[34])|(u64::from(p.words[35])<<32);
         if p.tail<self.last_tail{self.wraps+=1;}
         self.last_tail=p.tail;self.previous=Some(current);Ok(())
     }
@@ -1582,7 +1603,7 @@ fn rcs_prefix_reserves_its_slot_until_the_group_retires() {
     assert_eq!(q.submit(&mut io,0x102000,0x7400040,2),Err(rcs::Error::Protocol(rcs::Failure::Sequence)));
     assert_eq!(q.submit(&mut io,0x102000,0x7400000,1),Err(rcs::Error::Protocol(rcs::Failure::Sequence)));
     assert_eq!(io.calls,["publish","kick"]);
-    assert_eq!(io.ring[30],0);
+    assert_eq!(io.ring[36],0);
     io.complete=true;
     q.execute(&mut io,0x102000,0x7400000,2).unwrap();
     assert_eq!(q.last_sequence(),Some(2));
@@ -1596,7 +1617,7 @@ fn lone_prefix_can_retire_without_another_user_batch() {
     io.complete=true;
     q.seal_prefix(&mut io,0x7400000).unwrap();
     assert_eq!(q.retire(&mut io).unwrap().sequence,1);
-    assert_eq!(io.ring[34..46],[0;12]);
+    assert_eq!(io.ring[40..58],[0;18]);
     assert_eq!(io.calls,["publish","kick","publish","kick","fence","ack"]);
 }
 #[test]
@@ -1623,7 +1644,7 @@ fn rcs_queue_wraps_without_overwriting_previous_packet_and_preserves_64bit_fence
         assert_eq!(receipt.sequence,sequence);assert_eq!(receipt.identity,0x80000001);
         assert_eq!(receipt.tail,io.last_tail);assert_eq!(receipt.tail%8,0);
     }
-    assert_eq!(io.wraps,33);assert_eq!(io.count,1000);
+    assert_eq!(io.wraps,39);assert_eq!(io.count,1000);
 }
 #[test]
 fn rcs_queue_rejects_invalid_roots_and_reused_sequence_before_side_effects(){
