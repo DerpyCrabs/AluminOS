@@ -668,3 +668,13 @@ run 1794995055753724487-93983 completed the same 969 frames at 305.6 FPS
 and passed shutdown and filesystem validation. Linux measured 315.1 FPS
 with the register sampler and 295.1 FPS with function tracing. These
 instrumented measurements do not establish an advantage over Linux.
+
+Rebuilding the ordinary Linux root removed the register sampler. Linux run
+1794995163746517934-110167 reached 307.3 FPS against the native 305.6 FPS
+above, with the same CPU pinning, immediate mode and game GPU queries.
+Joining the 969 timed host frames to submission timestamps gives mean
+in-pass time 3.047 ms native and 3.158 ms Linux. The gap from the previous
+pass end to the next begin was 0.214 ms native and 0.101 ms Linux at the
+median (p95 0.248 and 0.120 ms). Only two native gaps and one Linux gap
+exceeded 1 ms. The remaining difference in this pair is present even in
+ordinary frames; the gap includes commands outside the query interval.
