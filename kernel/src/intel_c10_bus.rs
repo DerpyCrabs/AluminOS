@@ -1,0 +1,486 @@
+//! MTL/ARL DDI B C10 message bus. Register contract: Intel Linux v6.18
+//! intel_cx0_phy.c / intel_cx0_phy_regs.h (MIT, Copyright Intel Corporation).
+//! The caller holds the exclusive PCI owner and a display power lease.
+#![forbid(unsafe_code)]
+use super::{intel_display_power::Power, intel_guc_upload::Bus};
+
+const PENDING: u32 = 1 << 31;
+const RESET: u32 = 1 << 15;
+const READY: u32 = 1 << 31;
+const ERROR: u32 = 1 << 15;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error<E> {
+    Io(E), Unavailable(u32), Clock, Timeout { register: u32, mask: u32, expected: u32, observed: u32 }, Response(u32), Readback { address: u16, expected: u8, observed: u8 }, Address, Active, CoreClock,
+}
+
+/// Borrowing the lease prevents releasing display power during a transaction.
+/// This transport is deliberately limited to the qualified DDI B route.
+pub struct Phy<'a, B> { bus: &'a mut B, _power: &'a Power, state:PhyState }
+
+#[derive(Default)]
+pub struct PhyState { requested_pll:bool, requested_d2d:bool, requested_port:bool, transcoder_clock:bool, transcoder_running:bool, primary_armed:bool, layout:PlaneLayout, pitch:u32 }
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum PlaneLayout {
+    #[default]
+    Linear,
+    Tile4,
+}
+
+impl PlaneLayout {
+    /// Display 14 XRGB8888 stride uses 64-byte units for linear surfaces
+    /// and 128-byte tile widths for uncompressed Tile4.
+    pub fn registers(self, pitch: u32, asynchronous: bool) -> Option<(u32,u32)> {
+        let (unit, tiling) = match self {
+            Self::Linear => (64, 0),
+            Self::Tile4 => (128, 5 << 10),
+        };
+        let stride = pitch / unit;
+        if pitch % unit != 0 || !(1..=0xfff).contains(&stride) { return None; }
+        Some((0x84000000 | tiling | (u32::from(asynchronous) << 9), stride))
+    }
+}
+
+impl PhyState {
+    pub fn resume<'a,B:Bus>(self,bus:&'a mut B,power:&'a Power)->Phy<'a,B> {
+        Phy{bus,_power:power,state:self}
+    }
+}
+
+impl<'a, B: Bus> Phy<'a, B> {
+    pub fn new(bus: &'a mut B, power: &'a Power) -> Result<Self, Error<B::Fault>> {
+        let mut phy = PhyState::default().resume(bus,power);
+        if phy.mmio(0x45504)? & ((1 << 30) | 0xb) != 0 {
+            return Err(Error::Active);
+        }
+        // No PSR owner exists in this single-HDMI implementation. Reject an
+        // inherited enabled PSR engine rather than accessing its message bus.
+        for offset in [0, 0x1000, 0x2000, 0x3000] {
+            for register in [0x60800 + offset, 0x60900 + offset] {
+                if phy.mmio(register)? & (1 << 31) != 0 { return Err(Error::Active); }
+            }
+        }
+        for lane in 0..2 {
+            let register = 0x641d8 + lane * 4;
+            let old = phy.mmio(register)?;
+            phy.bus.write(register, (old & !0xffffff) | 0xa000).map_err(Error::Io)?;
+        }
+        Ok(phy)
+    }
+
+    /// A completed display transaction may relinquish its CPU mapping while
+    /// the PHY retains power and the plane continues scanning out.
+    pub(crate) fn idle_bus(&mut self) -> &mut B { self.bus }
+
+    pub fn suspend(self)->PhyState {self.state}
+
+    fn mmio(&mut self, register: u32) -> Result<u32, Error<B::Fault>> {
+        let value = self.bus.read(register).map_err(Error::Io)?;
+        if value == u32::MAX { return Err(Error::Unavailable(register)); }
+        Ok(value)
+    }
+
+    fn wait(&mut self, register: u32, mask: u32, expected: u32) -> Result<u32, Error<B::Fault>> {
+        self.wait_for(register, mask, expected, 1_000_000)
+    }
+
+    fn wait_for(&mut self, register: u32, mask: u32, expected: u32, timeout: u64) -> Result<u32, Error<B::Fault>> {
+        let start = self.bus.now_ns();
+        let mut previous = start;
+        let mut observed = 0;
+        for _ in 0..100_000 {
+            let now = self.bus.now_ns();
+            if now < previous { return Err(Error::Clock); }
+            previous = now;
+            observed = self.mmio(register)?;
+            if observed & mask == expected { return Ok(observed); }
+            if now - start >= timeout { break; }
+            self.bus.relax();
+        }
+        Err(Error::Timeout { register, mask, expected, observed })
+    }
+
+    fn update(&mut self, register: u32, clear: u32, set: u32) -> Result<(), Error<B::Fault>> {
+        let value = self.mmio(register)?;
+        self.bus.write(register, (value & !clear) | set).map_err(Error::Io)
+    }
+
+    fn power_state(&mut self, state: u32) -> Result<(), Error<B::Fault>> {
+        self.update(0x64108, 0x00ff0000, (state << 20) | (state << 16))?;
+        for lane in 0..2 { self.wait(0x64140 + lane * 4, PENDING, 0)?; }
+        self.update(0x64108, 0x03000000, 0x03000000)?;
+        self.wait(0x64108, 0x03000000, 0)?;
+        Ok(())
+    }
+
+    /// Initialize the qualified non-reversed HDMI B lanes, with PLL and DDI
+    /// still disabled. On failure retain PCI/power ownership for recovery.
+    pub fn ready(&mut self) -> Result<(), Error<B::Fault>> {
+        // Modesetting initializes CDCLK before PHY lanes. Do not begin a lane
+        // reset on the post-FLR core-clock bypass state.
+        if self.mmio(0x46070)? & 0xc0000000 != 0xc0000000 {
+            return Err(Error::CoreClock);
+        }
+        if self.mmio(0x64100)? & (1 << 31) != 0 || self.mmio(0x641e0)? & 0xff000000 != 0 {
+            return Err(Error::Active);
+        }
+        self.update(0x64104, 1 << 16, 0)?; // no lane reversal
+        self.update(0x641e0, 0xf503, 0x8400)?; // MAXPCLK, forward clock, no SSC
+        self.wait(0x64104, 1 << 24, 1 << 24)?;
+        self.update(0x64108, 0xc0000000, 0xc0000000)?;
+        self.wait(0x64108, 0x30000000, 0x30000000)?;
+        self.update(0x641e0, 0x22000000, 0x20000000)?;
+        match self.wait(0x641e0, 0x11000000, 0x10000000) {
+            Ok(_) => {},
+            Err(error @ Error::Timeout { .. }) => {
+                // Both lanes are still in reset. The initial ownership check
+                // established that no refclk request belonged to another owner.
+                self.update(0x641e0, 0x22000000, 0)?;
+                self.wait(0x641e0, 0x11000000, 0)?;
+                self.update(0x64108, 0xc0000000, 0)?;
+                self.wait_for(0x64108, 0x30000000, 0, 15_000_000)?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
+        self.power_state(2)?;
+        self.update(0x64108, 0xf0, 0x20)?;
+        self.update(0x6410c, 0xff0f, 0)?;
+        self.update(0x64108, 0xc0000000, 0)?;
+        self.wait_for(0x64108, 0x30000000, 0, 15_000_000)?;
+        self.power_state(2)
+    }
+
+    /// Request the master PLL only after configuring all four HDMI transmitters.
+    pub fn start_hdmi_clock(&mut self, image: &super::intel_display_timing::HdmiPll)
+        -> Result<u32, Error<B::Fault>> {
+        let clock = self.mmio(0x641e0)?;
+        if clock & 0xff000000 != 0x30000000 || self.mmio(0x64100)? & (1 << 31) != 0 {
+            return Err(Error::Active);
+        }
+        for lane in 0..2 {
+            for address in [0x402, 0x602] {
+                let old = self.read(lane, address)?;
+                self.write(lane, address, old & !0x40, true)?;
+            }
+            let control = self.read(lane, 0xc70)?;
+            self.write(lane, 0xc70, control | 1, true)?;
+        }
+        self.bus.write(0x64130, image.clock_khz).map_err(Error::Io)?;
+        self.state.requested_pll = true;
+        self.update(0x641e0, 0x88000000, 0x80000000)?;
+        self.wait_for(0x641e0, 0x44000000, 0x40000000, 3_200_000)
+    }
+
+    pub fn route_transcoder_a_clock(&mut self) -> Result<(), Error<B::Fault>> {
+        if !self.state.requested_pll || self.mmio(0x46140)? != 0 || self.mmio(0x70008)? & 0xc0000000 != 0 {
+            return Err(Error::Active);
+        }
+        self.state.transcoder_clock = true;
+        self.bus.write(0x46140, 2 << 28).map_err(Error::Io)?;
+        self.wait(0x46140, 0xf0000000, 2 << 28)?;
+        Ok(())
+    }
+
+    pub fn start_transcoder(&mut self, timings: super::intel_display_timing::Timings)
+        -> Result<u32, Error<B::Fault>> {
+        if !self.state.transcoder_clock || self.mmio(0x70008)? & 0xc0000000 != 0
+            || self.mmio(0x60400)? & (1 << 31) != 0 {
+            return Err(Error::Active);
+        }
+        self.bus.write(0x70030, 0).map_err(Error::Io)?; // progressive 8 bpc RGB
+        self.update(0x604e0, 1 << 4, 1 << 15)?; // display version 14
+        self.state.transcoder_running = true;
+        self.bus.write(0x60400, timings.hdmi_b_function()).map_err(Error::Io)?;
+        self.update(0x70008, 0, 1 << 31)?;
+        self.wait_for(0x70008, 0xc0000000, 0xc0000000, 50_000_000)
+    }
+
+    pub fn enable_d2d(&mut self) -> Result<u32, Error<B::Fault>> {
+        if !self.state.requested_pll || self.mmio(0x641e0)? & 0xc0000000 != 0xc0000000
+            || self.mmio(0x64104)? & 0x30000000 != 0 {
+            return Err(Error::Active);
+        }
+        self.state.requested_d2d = true;
+        self.update(0x64104, 0, 1 << 29)?;
+        self.wait(0x64104, 1 << 28, 1 << 28)
+    }
+
+    fn update_byte(&mut self, lane: u8, address: u16, mask: u8, bits: u8, commit: bool)
+        -> Result<(), Error<B::Fault>> {
+        let old = self.read(lane, address)?;
+        self.write(lane, address, (old & !mask) | bits, commit)
+    }
+
+    /// Display version 14 C10 HDMI default preset 9 (swing 62, no
+    /// pre/post cursor). Each PHY lane owns two transmitters.
+    pub fn set_hdmi_signal_levels(&mut self) -> Result<(), Error<B::Fault>> {
+        if !self.state.requested_d2d || self.mmio(0x64104)? & 0x30000000 != 0x30000000 {
+            return Err(Error::Active);
+        }
+        for lane in 0..2 {
+            self.update_byte(lane, 0xc70, 0, 4, true)?;
+            self.update_byte(lane, 0xc23, 0xe0, 5 << 5, false)?;
+            self.update_byte(lane, 0xc31, 0xe0, 6 << 5, true)?;
+            for tx in 0..2 {
+                let base = 0xd80 + u16::from(lane ^ tx) * 16;
+                for (offset, level) in [(0, 0), (1, 62), (2, 0)] {
+                    self.update_byte(lane, base + offset, 63, level, true)?;
+                }
+            }
+            self.update_byte(lane, 0xd71, 0, 5, true)?;
+            self.update_byte(lane, 0xc70, 0, 1, true)?;
+            for base in [0xd80, 0xd90] {
+                for (offset, expected) in [(0, 0), (1, 62), (2, 0)] {
+                    let address = base + offset;
+                    let observed = self.read(lane, address)? & 63;
+                    if observed != expected { return Err(Error::Readback {address, expected, observed}); }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Enable four non-reversed TMDS lanes after programming their signal levels.
+    pub fn enable_hdmi_port(&mut self) -> Result<u32, Error<B::Fault>> {
+        if !self.state.requested_d2d || self.mmio(0x64104)? & 0x30000080 != 0x30000080
+            || self.mmio(0x64100)? & (1 << 31) != 0 {
+            return Err(Error::Active);
+        }
+        self.update(0x64104, (1 << 16) | 14, 6)?;
+        self.state.requested_port = true;
+        self.bus.write(0x64100, (1 << 31) | 6).map_err(Error::Io)?;
+        self.mmio(0x64100)?;
+        self.wait_for(0x64104, 1 << 7, 0, 10_000_000)
+    }
+
+    fn next_frame(&mut self) -> Result<u32, Error<B::Fault>> {
+        let frame = self.mmio(0x70040)?;
+        self.wait_for(0x70040, 1, (frame ^ 1) & 1, 75_000_000)
+    }
+
+    /// Compare the primary plane tap and the pipe output after color processing.
+    fn sample_crc(&mut self) -> Result<[[u32; 3]; 2], Error<B::Fault>> {
+        const DONE: u32 = 1 << 28;
+        const EVENTS: u32 = DONE | (1 << 31) | (1 << 18);
+        let mask = self.mmio(0x44404)?;
+        let enables = self.mmio(0x4440c)?;
+        // Collect identity bits by polling. Keep delivery to the CPU disabled
+        // for the events we temporarily unmask.
+        self.update(0x4440c, EVENTS, 0)?;
+        let sampled = (|| {
+            self.update(0x44404, EVENTS, 0)?;
+            let mut samples = [[0;3]; 2];
+            for (sample, control) in samples.iter_mut().zip([0x80000000, 0xc0000000]) {
+                self.bus.write(0x60050, control).map_err(Error::Io)?;
+                sample[0] = self.mmio(0x60050)?;
+                for _ in 0..4 { self.next_frame()?; }
+                self.bus.write(0x44408, DONE).map_err(Error::Io)?;
+                for _ in 0..2 { self.next_frame()?; }
+                sample[1] = self.mmio(0x44408)?;
+                sample[2] = self.bus.read(0x60064).map_err(Error::Io)?;
+            }
+            Ok(samples)
+        })();
+        self.bus.write(0x44404, mask).map_err(Error::Io)?;
+        self.bus.write(0x44408, DONE).map_err(Error::Io)?;
+        self.bus.write(0x4440c, enables).map_err(Error::Io)?;
+        sampled
+    }
+
+    pub fn arm_primary(&mut self, timings: super::intel_display_timing::Timings)
+        -> Result<u32, Error<B::Fault>> {
+        use super::intel_display_timing::SCANOUT_GGTT;
+        if !self.state.requested_port || !self.state.transcoder_running || !timings.fits_scanout()
+            || self.mmio(0x70180)? >> 31 != 0 || self.mmio(0x7019c)? != SCANOUT_GGTT {
+            return Err(Error::Active);
+        }
+        self.state.primary_armed = true;
+        self.state.layout = PlaneLayout::Linear;
+        self.state.pitch = super::intel_display_timing::SCANOUT_PITCH as u32;
+        self.bus.write(0x70180, 0x84000000).map_err(Error::Io)?; // linear XRGB8888
+        self.bus.write(0x7019c, SCANOUT_GGTT).map_err(Error::Io)?;
+        self.wait_for(0x701ac, 0xfffff000, SCANOUT_GGTT, 75_000_000)?;
+        self.next_frame()
+    }
+
+    pub fn present_primary(&mut self, timings: super::intel_display_timing::Timings)
+        -> Result<(u32,u32,[[[u32;3];2];3]), Error<B::Fault>> {
+        use super::intel_display_timing::SCANOUT_GGTT;
+        let first = self.arm_primary(timings)?;
+        let mut crc = [[[0;3];2];3];
+        crc[0] = self.sample_crc()?;
+        for (address, sample) in [super::intel_display_timing::SECOND_SCANOUT_GGTT, SCANOUT_GGTT].into_iter().zip(&mut crc[1..]) {
+            for _ in 0..360 { self.next_frame()?; }
+            self.bus.write(0x7019c, address).map_err(Error::Io)?;
+            self.wait_for(0x701ac, 0xfffff000, address, 75_000_000)?;
+            self.next_frame()?;
+            *sample = self.sample_crc()?;
+        }
+        let last = self.next_frame()?;
+        Ok((first,last,crc))
+    }
+
+    pub fn flip_primary(&mut self, address: u32, immediate: bool) -> Result<(), Error<B::Fault>> {
+        self.flip_surface(address, PlaneLayout::Linear, super::intel_display_timing::SCANOUT_PITCH as u32, immediate)
+    }
+
+    pub fn flip_surface(&mut self, address:u32, layout:PlaneLayout, pitch:u32, immediate:bool) -> Result<(), Error<B::Fault>> {
+        if !self.state.primary_armed { return Err(Error::Active); }
+        if address == 0 || address & 4095 != 0 { return Err(Error::Address); }
+        let layout_change = self.state.layout != layout || self.state.pitch != pitch;
+        // Stride and tiling changes must latch at vblank together with SURF.
+        let (control,stride) = layout.registers(pitch, immediate && !layout_change).ok_or(Error::Address)?;
+        if layout_change {
+            self.bus.write(0x70188,stride).map_err(Error::Io)?;
+        }
+        self.bus.write(0x70180,control).map_err(Error::Io)?;
+        self.bus.write(0x7019c,address).map_err(Error::Io)?;
+        // Callers alternate two distinct surfaces. PLANE_SURFLIVE switching
+        // to the submitted address confirms the hardware latch and retires
+        // the previous front buffer.
+        self.wait_for(0x701ac,0xfffff000,address,75_000_000)?;
+        self.state.layout = layout;
+        self.state.pitch = pitch;
+        Ok(())
+    }
+
+    /// Retire a ready PHY with no running PLL or transmitter before releasing
+    /// its display well. Do not silently turn off a live producer.
+    pub fn disable(&mut self) -> Result<(), Error<B::Fault>> {
+        if self.state.primary_armed {
+            self.bus.write(0x60050, 0).map_err(Error::Io)?;
+            self.bus.write(0x70180, 0).map_err(Error::Io)?;
+            self.bus.write(0x7019c, 0).map_err(Error::Io)?;
+            self.next_frame()?;
+            self.next_frame()?;
+            self.state.primary_armed = false;
+        }
+        if self.state.transcoder_running {
+            self.update(0x70008, 1 << 31, 0)?;
+            self.wait_for(0x70008, 0xc0000000, 0, 50_000_000)?;
+            self.bus.write(0x60400, 0).map_err(Error::Io)?;
+            self.state.transcoder_running = false;
+        }
+        if self.state.requested_port {
+            self.update(0x64100, 1 << 31, 0)?;
+            self.wait_for(0x64104, 1 << 7, 1 << 7, 10_000_000)?;
+            self.state.requested_port = false;
+        }
+        if self.mmio(0x64100)? & (1 << 31) != 0 || (!self.state.requested_pll && self.mmio(0x641e0)? & 0xcc000000 != 0) {
+            return Err(Error::Active);
+        }
+        if self.state.requested_d2d {
+            self.update(0x64104, 1 << 29, 0)?;
+            self.wait(0x64104, 1 << 28, 0)?;
+            self.state.requested_d2d = false;
+        } else if self.mmio(0x64104)? & 0x30000000 != 0 {
+            return Err(Error::Active);
+        }
+        if self.state.transcoder_clock {
+            if self.mmio(0x70008)? & 0xc0000000 != 0 { return Err(Error::Active); }
+            self.bus.write(0x46140, 0).map_err(Error::Io)?;
+            self.wait(0x46140, 0xf0000000, 0)?;
+            self.state.transcoder_clock = false;
+        }
+        self.power_state(9)?;
+        self.update(0x641e0, 0xaa000000, 0)?;
+        if self.state.requested_pll {
+            self.bus.write(0x64130, 0).map_err(Error::Io)?;
+        }
+        self.wait(0x641e0, 0x55000000, 0)?;
+        self.state.requested_pll = false;
+        self.update(0x641e0, 0xf400, 0)
+    }
+
+    fn clear(&mut self, lane: u8) -> Result<(), Error<B::Fault>> {
+        let register = 0x64148 + u32::from(lane) * 4;
+        let value = self.mmio(register)?;
+        self.bus.write(register, value | READY | ERROR).map_err(Error::Io)
+    }
+
+    fn reset(&mut self, lane: u8) -> Result<(), Error<B::Fault>> {
+        let register = 0x64140 + u32::from(lane) * 4;
+        self.bus.write(register, RESET).map_err(Error::Io)?;
+        self.wait(register, RESET, 0)?;
+        self.clear(lane)
+    }
+
+    fn transaction(&mut self, lane: u8, address: u16, data: Option<(u8, bool)>)
+        -> Result<u8, Error<B::Fault>> {
+        if lane > 1 || address > 0xfff { return Err(Error::Address); }
+        let control = 0x64140 + u32::from(lane) * 4;
+        let status = control + 8;
+        let result = (|| {
+            self.wait(control, PENDING, 0)?;
+            // Never accept a ready response left by a previous transaction.
+            self.clear(lane)?;
+            let command = match data { None => 3, Some((_, true)) => 2, Some((_, false)) => 1 };
+            self.bus.write(control, PENDING | (command << 27)
+                | (u32::from(data.map_or(0, |(value, _)| value)) << 16)
+                | u32::from(address)).map_err(Error::Io)?;
+            let response = if let Some((_, committed)) = data {
+                self.wait(control, PENDING, 0)?;
+                if committed { self.wait(status, READY, READY)? } else { self.mmio(status)? }
+            } else { self.wait(status, READY, READY)? };
+            if response & ERROR != 0 { return Err(Error::Response(response)); }
+            if !matches!(data, Some((_, false))) {
+                let expected = if data.is_some() { 5 } else { 4 };
+                if (response >> 27) & 0xf != expected { return Err(Error::Response(response)); }
+            }
+            Ok((response >> 16) as u8)
+        })();
+        // MTL requires the message-bus settling workaround after success as
+        // well as recovery after errors. A failed reset must not publish data.
+        self.reset(lane)?;
+        result
+    }
+
+    pub fn read(&mut self, lane: u8, address: u16) -> Result<u8, Error<B::Fault>> {
+        self.transaction(lane, address, None)
+    }
+
+    pub fn write(&mut self, lane: u8, address: u16, value: u8, committed: bool)
+        -> Result<(), Error<B::Fault>> {
+        self.transaction(lane, address, Some((value, committed))).map(|_| ())
+    }
+
+    /// Configure the master lane while the transmitter and port PLL are idle.
+    pub fn program_hdmi(&mut self, image: &super::intel_display_timing::HdmiPll)
+        -> Result<(), Error<B::Fault>> {
+        for lane in 0..2 {
+            let control = self.read(lane, 0xc70)?;
+            self.write(lane, 0xc70, control | 4, true)?;
+        }
+        for (index, byte) in image.pll.iter().enumerate() {
+            self.write(0, 0xc00 + index as u16, *byte, index % 4 == 0)?;
+        }
+        self.write(0, 0xc20, image.cmn, true)?;
+        self.write(0, 0xc30, image.tx, true)?;
+        for lane in 0..2 {
+            let width = self.read(lane, 0xd02)?;
+            self.write(lane, 0xd02, width & !3, true)?;
+        }
+        let control = self.read(0, 0xc70)?;
+        self.write(0, 0xc70, control | 3, true)
+    }
+
+    /// Twenty PLL bytes followed by CMN0 and TX0, with the original register
+    /// access control restored before a successful snapshot can escape.
+    pub fn snapshot(&mut self) -> Result<[u8; 22], Error<B::Fault>> {
+        let control = self.read(0, 0xc70)?;
+        let result = (|| {
+            self.write(0, 0xc70, control | 4, true)?;
+            let mut values = [0; 22];
+            for (index, value) in values[..20].iter_mut().enumerate() {
+                *value = self.read(0, 0xc00 + index as u16)?;
+            }
+            values[20] = self.read(0, 0xc20)?;
+            values[21] = self.read(0, 0xc30)?;
+            Ok(values)
+        })();
+        self.write(0, 0xc70, control, true)?;
+        result
+    }
+}

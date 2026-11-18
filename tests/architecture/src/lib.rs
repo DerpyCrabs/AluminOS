@@ -3,6 +3,8 @@ extern crate alloc;
 #[cfg(test)]
 mod intel_guc_tests;
 #[cfg(test)]
+mod intel_display_tests;
+#[cfg(test)]
 #[path = "../../../kernel/src/ext4_read_contract.rs"]
 mod ext4_read_contract;
 #[cfg(test)]
