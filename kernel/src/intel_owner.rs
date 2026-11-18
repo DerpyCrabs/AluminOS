@@ -62,12 +62,15 @@ impl<'a> Provider<'a>{
         let mut zero=memory.domain.map_owned(pages,dma::Direction::Bidirectional,(1<<40)-1).map_err(Error::Mapping)?;
         zero.as_bytes_mut().fill(0);
         let route=device.enable_msi(memory.domain)?;
-        Ok(Self{memory,device,host,route:Some(route),
+        let provider=Self{memory,device,host,route:Some(route),
             #[cfg(feature="native-smp")] interrupts:None,
             wake:None,records:Vec::new(),next_token:1,
             ct_send:alloc::vec![0;ct_setup::H2G_BYTES/4],ct_recv:alloc::vec![0;ct_setup::G2H_BYTES/4],
             zero_page:Some(zero.publish()),zero:None,base_sequence,client_sequence:0,
-            disabled,lost:false,prefix_receipt:None,render_pairs:0,overlapped_pairs:0,error:None})
+            disabled,lost:false,prefix_receipt:None,render_pairs:0,overlapped_pairs:0,error:None};
+        let mut bus=Registers{device,window:None,base:0,pending_reads:0,host};
+        crate::intel_irq::arm(&mut bus).map_err(Error::Irq)?;
+        Ok(provider)
     }
     #[cfg(feature="native-smp")]
     pub fn enable_irq_wait(&mut self)->Result<(),Error>{

@@ -16,7 +16,7 @@ pub struct Packet {
 pub trait Io {
     type Error;
     type Scheduled;
-    /// Publish NOOP padding, packet, then LRC tail; arm the source before kick.
+    /// Publish NOOP padding, packet, then LRC tail. The owner has installed the IRQ route.
     fn publish(&mut self,packet:&Packet)->Result<(),Self::Error>;
     fn kick(&mut self)->Result<Self::Scheduled,Self::Error>;
     fn fence(&mut self)->Result<u64,Self::Error>;

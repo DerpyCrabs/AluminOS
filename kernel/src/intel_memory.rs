@@ -840,7 +840,6 @@ impl crate::intel_rcs::Io for RcsIo<'_,'_>{
                 core::mem::size_of_val(&packet.words));
             self.ring.write_owned_payload(packet.start,bytes).map_err(Error::Mapping)?;
         }
-        crate::intel_irq::arm(self.registers).map_err(Error::Irq)?;
         // SAFETY: CPU-owned GuC tail field, written after ring publication.
         unsafe{self.context.write_u32(4096+7*4,packet.tail)}.map_err(Error::Mapping)?;
         self.context.before_doorbell();
@@ -893,6 +892,7 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
     let mut out=[0;crate::intel_guc_transport::MAX_MESSAGE_WORDS];
     let route=device.enable_msi(memory.domain)?;
     let execution=(||{
+        crate::intel_irq::arm(&mut bus).map_err(Error::Irq)?;
         let mut receipts=[Receipt::default();3];let mut first_schedule=None;
         for index in 0..3 {
             let mut tlb=None;let mut disabled=None;

@@ -1305,9 +1305,9 @@ fn intel_rcs_irq_arms_only_render_user_and_rejects_stale_state(){
 #[test]
 fn intel_rcs_irq_acknowledges_shared_identity_before_bank(){
     use intel_irq::*;
-    let mut io=irq_bus(&[(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0),(IDENTITY,0x80000001)]);
+    let mut io=irq_bus(&[(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,0),(IDENTITY,0x80000001),(TILE,1<<31)]);
     assert_eq!(acknowledge(&mut io),Ok(0x80000001));
-    assert_eq!(io.writes,[(TILE,0),(TILE,1),(MASTER,1),(SELECTOR,1),(IDENTITY,1<<31),(BANK,1)]);
+    assert_eq!(io.writes,[(TILE,0),(TILE,1),(MASTER,1),(SELECTOR,1),(IDENTITY,1<<31),(BANK,1),(TILE,1<<31)]);
     for identity in [0x80010001,0x80100001,0x80000002,0xffffffff]{
         let mut io=irq_bus(&[(TILE,1),(MASTER,1),(BANK,1),(IDENTITY,identity)]);
         assert_eq!(acknowledge(&mut io),Err(Error::Identity(identity)));

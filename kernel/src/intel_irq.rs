@@ -35,7 +35,7 @@ pub fn arm<B:Bus>(bus:&mut B)->Result<(),Error<B::Fault>>{
     bus.read(TILE).map_err(Error::Io)?;
     Ok(())
 }
-/// Drain exactly the expected RCS0 user interrupt, leaving the top disabled.
+/// Drain exactly the expected RCS0 user interrupt, then restore delivery for this route.
 /// A CPU IRQ count alone does not establish that the intended engine fired.
 pub fn acknowledge<B:Bus>(bus:&mut B)->Result<u32,Error<B::Fault>>{
     bus.write(TILE,0).map_err(Error::Io)?;
@@ -57,6 +57,8 @@ pub fn acknowledge<B:Bus>(bus:&mut B)->Result<u32,Error<B::Fault>>{
             if identity!=0x80000001{return Err(Error::Identity(identity));}
             bus.write(IDENTITY,1<<31).map_err(Error::Io)?;
             bus.write(BANK,1).map_err(Error::Io)?;
+            bus.write(TILE,1<<31).map_err(Error::Io)?;
+            bus.read(TILE).map_err(Error::Io)?;
             return Ok(identity);
         }
         bus.relax();
