@@ -353,5 +353,8 @@ GPU elapsed time stayed near 3.9 ms and the run reached 180.5 FPS
 (`1794982049582148874-2375703`). The change was reverted. Moving this
 wait off the presentation call did not improve demo throughput.
 
-Final qualification still requires physical observation of the loaded browser
-page and current-revision system runs on Mind NVIDIA and Spark virtio GPU.
+The operator confirmed the Ladybird page and scrolling on the Mind's Intel
+HDMI monitor during run `1794982834474253691-2495984`. Host validation
+also passed the final scroll pixel check, browser GPU shutdown and ext4
+verification. Final cross-architecture qualification still requires
+current-revision runs on Mind NVIDIA and Spark virtio GPU.
