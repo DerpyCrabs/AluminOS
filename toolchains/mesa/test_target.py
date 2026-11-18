@@ -244,8 +244,33 @@ void anv_GetPhysicalDeviceExternalBufferProperties(args)
     def test_native_images_preserve_usage_and_disable_unadmitted_aux(self):
         from target_anv import adapt_image
         original = '   isl_surf_usage_flags_t isl_usage = isl_extra_usage;'
-        self.assertEqual(adapt_image(original),
-                         '   isl_surf_usage_flags_t isl_usage = isl_extra_usage | ISL_SURF_USAGE_DISABLE_AUX_BIT;')
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        source = """
+#include <assert.h>
+typedef unsigned isl_surf_usage_flags_t;
+enum { VK_IMAGE_ASPECT_COLOR_BIT=1, VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR=2,
+       ISL_SURF_USAGE_DISPLAY_BIT=4, ISL_SURF_USAGE_DISABLE_AUX_BIT=8 };
+static unsigned usage(unsigned aspect, unsigned vk_usage, unsigned isl_extra_usage) {
+""" + adapt_image(original) + """
+    return isl_usage;
+}
+int main(void) {
+    const unsigned color = VK_IMAGE_ASPECT_COLOR_BIT, target = VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR;
+    const unsigned display = ISL_SURF_USAGE_DISPLAY_BIT, disable = ISL_SURF_USAGE_DISABLE_AUX_BIT;
+    const unsigned other = 16;
+    assert(usage(color,target,other)==other);
+    assert(usage(color,target,display)==(display|disable));
+    assert(usage(color,target,disable)==disable);
+    assert(usage(color,0,0)==disable);
+    assert(usage(0,target,0)==disable);
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            exe = Path(directory)/'image-usage'
+            subprocess.run(['cc','-std=c11','-x','c','-o',str(exe),'-'],input=source,text=True,check=True)
+            subprocess.run([exe],check=True)
         for changed in ('', original + original):
             with self.assertRaises(ValueError):adapt_image(changed)
 

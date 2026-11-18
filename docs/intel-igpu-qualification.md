@@ -292,6 +292,16 @@ measured 136.7 FPS (4.95 ms median GPU time); Linux
 Both logs report vkQuake 1.37.1, four CPUs, immediate presentation, FP16,
 subgroup operations, A2B10G10R10 color and D32_S8 depth.
 
+Native ANV allows Mesa to allocate per-image CCS metadata for offscreen color
+attachments. Scanout surfaces stay uncompressed. During demo1 four 1920×1280
+images acquired AUX-TT mappings (`run-1794975810891674015-1387735`). Without
+the probe, the native timedemo measured 151.0 FPS and 4.25 ms median GPU time
+(`run-1794975349903688692-1316393`). In a Linux diagnostic pair, setting
+`INTEL_DEBUG=noccs` for vkQuake gave 179.8 FPS and 3.81 ms, versus 312.0 FPS
+and 3.08 ms with normal Mesa settings. Only the latter is the performance
+target. Both Intel desktop comparison cycles and both browser scroll/shutdown
+cycles passed with native color compression enabled.
+
 Interactive run `run-1794963362249495990-3687161` verified movement, relative
 mouse input, a game screenshot, clean GPU shutdown and ext4 consistency.
 

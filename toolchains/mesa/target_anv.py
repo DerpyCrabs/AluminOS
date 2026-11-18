@@ -213,10 +213,13 @@ def adapt_formats(text):
 
 
 def adapt_image(text):
-    # The native provider has not admitted AUX-TT/CCS backing. Preserve normal
-    # tiling/format choices while explicitly preventing auxiliary allocations.
+    # ANV owns the per-image CCS backing and AUX-TT mappings. The display
+    # plane fetches its color surface directly and has no CCS plane programmed.
     return replace_once(text, '   isl_surf_usage_flags_t isl_usage = isl_extra_usage;',
-                        '   isl_surf_usage_flags_t isl_usage = isl_extra_usage | ISL_SURF_USAGE_DISABLE_AUX_BIT;')
+                        '   isl_surf_usage_flags_t isl_usage = isl_extra_usage;\n'
+                        '   if (aspect != VK_IMAGE_ASPECT_COLOR_BIT || !(vk_usage & VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR) ||\n'
+                        '       (isl_extra_usage & ISL_SURF_USAGE_DISPLAY_BIT))\n'
+                        '      isl_usage |= ISL_SURF_USAGE_DISABLE_AUX_BIT;')
 
 
 def adapt_batch_sync(text):
