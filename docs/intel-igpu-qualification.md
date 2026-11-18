@@ -325,6 +325,14 @@ time (`run-1794976342233044897-1467989`). The interactive run
 `run-1794976455082863051-1485483` captured the textured start map and HUD
 after movement and relative mouse input, then shut down cleanly.
 
+In the pinned immediate-mode run `run-1794978436541748851-1794373`, demo1
+reached 167.8 FPS. Across 1087 successful game surface flips (including
+startup), the mean time to enter the GPU owner was 1.47 ms. Address lookup,
+display locking, register mapping/programming and waiting for SURFLIVE
+together took 1.59 ms. Returning to the presenter took 0.17 ms. These
+measurements begin after the rendering fence. They do not isolate hardware
+latch latency. The run passed host validation and shutdown.
+
 Interactive run `run-1794963362249495990-3687161` verified movement, relative
 mouse input, a game screenshot, clean GPU shutdown and ext4 consistency.
 
