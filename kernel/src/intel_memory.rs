@@ -120,22 +120,25 @@ struct Registers<'a> {
     host: &'a crate::acpi_host::BootstrapHost,
 }
 impl<'a> Registers<'a> {
-    fn window(&mut self,offset:u64)->Result<&mut crate::pci_device::Bar<'a>,HostError>{
-        let base=offset&!65535;
+    fn window(&mut self,offset:u64)->Result<(&mut crate::pci_device::Bar<'a>,usize),HostError>{
+        // The primary-plane flip registers share one page. A frame only
+        // needs that page mapped while it owns BAR0.
+        let bytes=if (0x70000..0x80000).contains(&offset) {4096} else {65536};
+        let base=offset & !(bytes-1);
         if self.window.is_none() || self.base!=base {
             // A BAR has one affine borrow. Rotate bounded windows rather than
             // aliasing registers/table or exceeding the host mapping journal.
             self.window.take();
-            self.window=Some(self.device.bar_window(0,base,65536)?);
+            self.window=Some(self.device.bar_window(0,base,bytes)?);
             self.base=base;
         }
-        self.window.as_mut().ok_or(HostError::Denied)
+        Ok((self.window.as_mut().ok_or(HostError::Denied)?,(offset-base) as usize))
     }
 }
 impl Bus for Registers<'_> {
     type Fault=Fault;
-    fn read(&mut self,r:u32)->Result<u32,Fault>{Ok(self.window(r as u64)?.read32((r&65535) as usize)?)}
-    fn write(&mut self,r:u32,v:u32)->Result<(),Fault>{Ok(self.window(r as u64)?.write32((r&65535) as usize,v)?)}
+    fn read(&mut self,r:u32)->Result<u32,Fault>{let (bar,offset)=self.window(r as u64)?;Ok(bar.read32(offset)?)}
+    fn write(&mut self,r:u32,v:u32)->Result<(),Fault>{let (bar,offset)=self.window(r as u64)?;Ok(bar.write32(offset,v)?)}
     fn publish(&mut self){crate::arch::dma::publish();}
     fn now_ns(&mut self)->u64{self.host.now_ns()}
     fn relax(&mut self){core::hint::spin_loop();}
@@ -154,9 +157,8 @@ impl ggtt::TableBus for Registers<'_> {
     type Fault=Fault;
     fn write_pte(&mut self,offset:u64,value:u64)->Result<(),Fault>{
         if offset<ggtt::TABLE_OFFSET{return Err(Fault::Io(HostError::Denied));}
-        let relative=(offset&65535) as usize;
         let host=self.host;
-        let table=self.window(offset)?;
+        let (table,relative)=self.window(offset)?;
         table.write64(relative,value)?;
         crate::arch::dma::publish();
         let retries=ggtt::await_readback(value,||table.read64(relative),||host.now_ns())
