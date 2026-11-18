@@ -113,8 +113,6 @@ run_one() (
     if [[ "$runner" == spark-1 ]]; then jobs=2; fi
     # Bound build concurrency while investigating abrupt Mind host power loss.
     if [[ "$runner" == mind ]]; then jobs=4; fi
-    mkdir -p "$root/target/remote-evidence/$runner" || return $?
-    evidence=$(mktemp -d "$root/target/remote-evidence/$runner/run.XXXXXXXX") || return $?
     local span_clock="$root/scripts/runner-spans.py" span_start span_result
     span_now() { python3 "$span_clock" now; }
     span_record() { python3 "$span_clock" record "$evidence/spans.jsonl" "$1" "$2" "$3" || :; }
@@ -126,12 +124,25 @@ run_one() (
         span_record "$stage" "$started" "$result"
         return "$result"
     }
-    # EXIT runs for early discovery/sync failures too; never replace their status.
-    trap 'span_result=$?; printf "%s\n" "$span_result" > "$evidence/exit-status"' EXIT
+    # EXIT runs after allocation, including for early discovery and sync failures.
     mkdir -p "$root/target/remote-locks" || return $?
-    local lock_fd
+    local lock_fd old_run lock_start
     exec {lock_fd}>"$root/target/remote-locks/$runner.lock"
-    span_run local_lock_wait flock "$lock_fd" || return $?
+    lock_start=$(span_now)
+    flock "$lock_fd" || return $?
+    local history="$root/target/remote-evidence/$runner"
+    mkdir -p "$history" || return $?
+    # Reserve one of the three slots for this run while holding the runner lock.
+    local expired
+    expired=$(find "$history" -mindepth 1 -maxdepth 1 -type d \
+        -name 'run.[[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]][[:alnum:]]' \
+        -printf '%T@ %f\n' | sort -nr | tail -n +3 | cut -d' ' -f2) || return $?
+    while IFS= read -r old_run; do
+        if [[ -n "$old_run" ]]; then rm -r -- "$history/$old_run" || return $?; fi
+    done <<< "$expired"
+    evidence=$(mktemp -d "$history/run.XXXXXXXX") || return $?
+    trap 'span_result=$?; printf "%s\n" "$span_result" > "$evidence/exit-status"' EXIT
+    span_record local_lock_wait "$lock_start" 0
     remote=$(span_run ssh_discovery ssh "${ssh_options[@]}" "$runner" 'mkdir -p "$HOME/Projects/AluminOS-build"; realpath "$HOME/Projects/AluminOS-build"') || return $?
     [[ "$remote" == /home/crab/Projects/AluminOS-build ]] || { echo 'Unexpected remote directory' >&2; return 1; }
     echo "Runner: $runner; checkout: $remote"

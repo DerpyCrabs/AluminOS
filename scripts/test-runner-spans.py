@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import shutil
@@ -37,10 +38,19 @@ span_run report_generation true
             script='set -euo pipefail\nroot=$1; action=run; cpu_profile=false; runner_override=\n'
             script+='ssh() { printf "/home/crab/Projects/AluminOS-build\\n"; }\nrsync() { return 23; }\n'
             script+=body+'\nrun_one x86_64\n'
+            history = root/'target/remote-evidence/mind'
+            history.mkdir(parents=True)
+            for index in range(4):
+                old = history/f'run.{index:08d}'
+                old.mkdir()
+                os.utime(old, (index + 1, index + 1))
             run=subprocess.run(['bash','-c',script,'fixture',directory],capture_output=True,text=True)
             self.assertEqual(run.returncode,23,run.stderr)
             evidence=list((root/'target/remote-evidence/mind').glob('run.*'))
-            self.assertEqual(len(evidence),1)
+            self.assertEqual(len(evidence),3)
+            self.assertTrue((history/'run.00000002').is_dir())
+            self.assertTrue((history/'run.00000003').is_dir())
+            evidence = [path for path in evidence if (path/'exit-status').is_file()]
             self.assertEqual((evidence[0]/'exit-status').read_text().strip(),'23')
             rows=[json.loads(x) for x in (evidence[0]/'spans.jsonl').read_text().splitlines()]
             self.assertEqual([r['stage'] for r in rows],['local_lock_wait','ssh_discovery','source_rsync'])
