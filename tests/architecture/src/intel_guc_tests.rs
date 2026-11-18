@@ -1629,3 +1629,15 @@ fn intel_timestamp_clock_decodes_sources_and_rejects_unreadable_registers() {
     bus.fail=true;
     assert_eq!(gt::timestamp_frequency(&mut bus),Err(gt::Error::Io(())));
 }
+
+#[test]
+fn slpc_reset_overrides_only_the_gtperf_enable_pair() {
+    let mut shared = [0xff; 8192];
+    boot::initialize_slpc(&mut shared).unwrap();
+    let mut expected = [0; 8192];
+    expected[..4].copy_from_slice(&8192u32.to_le_bytes());
+    expected[192] = 3;
+    expected[224] = 1;
+    assert_eq!(shared, expected);
+    assert_eq!(boot::initialize_slpc(&mut shared[..4096]), Err(boot::Error::Size));
+}

@@ -18,6 +18,7 @@ const VCS_FENCE: u64 = 0x0e05_0000;
 const VCS_HWSP: u64 = 0x0e04_0000;
 const VCS_CONTEXT: u64 = 0x0e02_0000;
 const VCS_RING: u64 = 0x0e03_0000;
+const SLPC_GGTT: u32 = 0x0220_0000;
 const MEDIA_CT: u64 = 0x0e00_0000;
 const MEDIA_LOG: u64 = 0x0d00_0000;
 
@@ -30,6 +31,7 @@ pub struct Memory {
     pub ads: dma::DeviceBuffer<'static,'static,'static,'static>,
     pub log: dma::DeviceBuffer<'static,'static,'static,'static>,
     pub parameters:[u32;14],
+    slpc: dma::DeviceBuffer<'static,'static,'static,'static>,
     media_ads: dma::DeviceBuffer<'static,'static,'static,'static>,
     media_golden: dma::DeviceBuffer<'static,'static,'static,'static>,
     vcs_fence: dma::DeviceBuffer<'static,'static,'static,'static>,
@@ -85,6 +87,9 @@ pub enum Error {
     CtSetup(ct_setup::Error<crate::intel_guc_mmio::Error<Fault>>),
     Ct(crate::intel_guc_ct::Error<Fault>),
     MediaControl { operation: &'static str, sequence: u32, descriptors: [u32; 6], error: crate::intel_guc_ct::Error<Fault> },
+    SlpcReply(crate::intel_guc_transport::Reply),
+    SlpcState(u32),
+    SlpcTasks(u32),
     MediaBatch { result: u32 },
     MediaReceipt { observed: u32 },
     MediaStall { sequence:u32, batch:u64, tail:usize, saved_tail:u32, scheduled:bool,
@@ -322,10 +327,14 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
         let vcs_lrca = crate::intel_lrc::initialize_vcs0(cpu.as_bytes_mut(), VCS_CONTEXT, VCS_RING, root)
             .map_err(Error::Lrc)?;
         let vcs_context = cpu.publish();
-        let parameters=boot::parameters(boot::ADS_BASE,size,boot::LOG_BASE,
+        let mut cpu = allocate_cpu(2)?;
+        boot::initialize_slpc(cpu.as_bytes_mut()).map_err(Error::Boot)?;
+        let slpc = cpu.publish();
+        let mut parameters=boot::parameters(boot::ADS_BASE,size,boot::LOG_BASE,
             (device.config_read(0,Width::U32)?>>16) as u16,
             device.config_read(8,Width::U32)? as u8).map_err(Error::Boot)?;
-        Ok(Memory{domain,scanout:Some(scanout),scratch,firmware,signature,ads,log,parameters,media_ads,media_golden,vcs_ring,vcs_fence,vcs_hwsp,vcs_context,vcs_lrca,vcs_tail:0,vcs_sequence:0,vcs_scheduled:false,media_queue:None,media_ct,media_log,media_parameters,hwconfig,hwconfig_copy:None,topology:None,timestamp_frequency:0,
+        parameters[2] |= 1 << 2; // Graphics GuC owns GT frequency selection.
+        Ok(Memory{slpc,domain,scanout:Some(scanout),scratch,firmware,signature,ads,log,parameters,media_ads,media_golden,vcs_ring,vcs_fence,vcs_hwsp,vcs_context,vcs_lrca,vcs_tail:0,vcs_sequence:0,vcs_scheduled:false,media_queue:None,media_ct,media_log,media_parameters,hwconfig,hwconfig_copy:None,topology:None,timestamp_frequency:0,
             frames,ppgtt_staging,ppgtt,completion,alternate,fence,context,ring,batch,lrca,golden,hwsp,ppgtt_updates:crate::intel_ppgtt::Updates::default(),rcs_queue:crate::intel_rcs::Queue::default(),rcs_attempted:false,rcs_registered:false,scheduled:false,executed:false,retirement_attempted:false,owner_disabled:None,ct,ct_started:false,ct_queue:None,ggtt_pending_reads:0,geometry})
     };
     let mut memory=run()?;
@@ -354,6 +363,7 @@ pub fn prepare(device:&'static crate::pci_device::Device<'static>,
             ggtt::Mapping{gpu:0x07300000,dma:memory.hwsp.address().get(),bytes:4096,pat:3},
             ggtt::Mapping{gpu:0x0200_0000,dma:memory.firmware.address().get(),bytes:memory.firmware.len() as u64,pat:2},
             ggtt::Mapping{gpu:0x0210_0000,dma:memory.signature.address().get(),bytes:memory.signature.len() as u64,pat:2},
+            ggtt::Mapping{gpu:u64::from(SLPC_GGTT),dma:memory.slpc.address().get(),bytes:8192,pat:3},
             ggtt::Mapping{gpu:boot::ADS_BASE,dma:memory.ads.address().get(),bytes:memory.ads.len() as u64,pat:2},
             ggtt::Mapping{gpu:MEDIA_ADS,dma:memory.media_ads.address().get(),bytes:memory.media_ads.len() as u64,pat:2},
             ggtt::Mapping{gpu:MEDIA_GOLDEN,dma:memory.media_golden.address().get(),bytes:memory.media_golden.len() as u64,pat:2},
@@ -647,7 +657,29 @@ pub fn enable_ct(memory:&mut Memory,device:&'static crate::pci_device::Device<'s
         Ok(())
     }).map_err(Error::Wake)?;
     reply.ok_or(Error::Io(HostError::Denied))?.map_err(Error::CtSetup)?;
+    drop(bus); // Release the BAR window before request_ct acquires it.
     memory.ct_queue=Some(crate::intel_guc_ct::Queue::registered());
+    let send_event = |memory: &mut Memory, event: u32| -> Result<(), Error> {
+        let reply = request_ct(memory, device, host, 0x3003, &[(event << 8) | 2, SLPC_GGTT, 0])?;
+        if reply.kind != crate::intel_guc_transport::ReplyKind::Success || reply.data != 0 || reply.words != 2 {
+            return Err(Error::SlpcReply(reply));
+        }
+        Ok(())
+    };
+    memory.slpc.before_doorbell();
+    send_event(memory, 0)?; // RESET
+    let start = host.now_ns();
+    loop {
+        // SAFETY: GuC publishes the aligned global_state field in coherent memory.
+        let state = unsafe { memory.slpc.read_u32(4) }.map_err(Error::Mapping)?;
+        if state == 3 { break; }
+        if host.now_ns().wrapping_sub(start) >= 100_000_000 { return Err(Error::SlpcState(state)); }
+        core::hint::spin_loop();
+    }
+    send_event(memory, 5)?; // QUERY_TASK_STATE
+    // SAFETY: the completed query published the aligned task status word.
+    let tasks = unsafe { memory.slpc.read_u32(128) }.map_err(Error::Mapping)?;
+    if tasks & 1 == 0 { return Err(Error::SlpcTasks(tasks)); }
     Ok(())
 }
 

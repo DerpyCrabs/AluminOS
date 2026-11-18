@@ -30,6 +30,10 @@ fn span(base:u64,bytes:usize)->Result<core::ops::Range<u64>,Error>{
     Ok(base..end)
 }
 
+fn put(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
 /// Zero-initialized boot-only ADS. GuC owns private storage after publication.
 /// The doorbell count comes from the owned GT register, never a host profile.
 pub fn initialize_ads(bytes:&mut[u8],base:u64,private:u32,doorbells:u32)->Result<(),Error>{
@@ -38,9 +42,6 @@ pub fn initialize_ads(bytes:&mut[u8],base:u64,private:u32,doorbells:u32)->Result
     span(base,size)?;
     if !(1..=256).contains(&doorbells){return Err(Error::Doorbells);}
     bytes.fill(0);
-    let put=|bytes:&mut[u8],offset:usize,value:u32|{
-        bytes[offset..offset+4].copy_from_slice(&value.to_le_bytes());
-    };
     put(bytes,4100,(base+POLICIES as u64) as u32);
     put(bytes,4104,(base+SYSTEM_INFO as u64) as u32);
     put(bytes,4244,(base+PRIVATE as u64) as u32);
@@ -95,8 +96,18 @@ pub fn parameters(ads:u64,ads_size:usize,log:u64,id:u16,revision:u8)->Result<[u3
     let mut words=[0;14];
     words[0]=log as u32|3; // valid, half-full notification
     words[1]=(1<<16)|(1<<22); // ARL/MTL RCS-CCS switchout, RC6 TSC check
-    // No SLPC/PXP; no contexts can be submitted with the discovery ADS.
     words[4]=((ads>>12)<<1) as u32;
     words[5]=((id as u32)<<16)|revision as u32;
     Ok(words)
+}
+
+/// Xe-LPG GuC shared power-control ABI. Override only the GTPERF enable pair.
+pub fn initialize_slpc(bytes: &mut [u8]) -> Result<(), Error> {
+    if bytes.len() != 8192 { return Err(Error::Size); }
+    bytes.fill(0);
+    put(bytes, 0, 8192);
+    let overrides = 3 * 64;
+    put(bytes, overrides, 3);
+    put(bytes, overrides + 256 / 8, 1);
+    Ok(())
 }
