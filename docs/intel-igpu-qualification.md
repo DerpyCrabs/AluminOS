@@ -573,6 +573,18 @@ Mean measured pass duration was 3.118 ms versus 3.116 ms before.
 The previous matched Linux measurement was 288.4 FPS at a 0.095 ms mean
 inter-pass gap. A higher-than-Linux result remains unverified.
 
+In the 283.0 FPS run, none of the 56 inter-pass gaps above 1 ms had a
+QueueSubmit or QueuePresent call above 1 ms on that submission. Across
+those same host frame IDs, native render-end task bodies had a 2.686 ms
+median versus 0.679 ms in the Linux guest. Native diagnostic
+`1794993257013332497-4016441` captured the existing display-wait region
+around GL_AcquireNextSwapChainImage (present-wait throttling disabled at
+vsync zero). Of 45 inter-pass gaps above 1 ms, 43 had this region above
+1 ms; its median for the 45 was 2.663 ms. This measures the caller's acquire
+region and does not distinguish unavailable images from delays in polling,
+signaling or scheduling. The instrumentation patch is retained with the
+remote invocation as `acquire.patch`.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
