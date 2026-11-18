@@ -388,6 +388,22 @@ percentile was 3.315 vs 0.014 ms. Mean GPU elapsed time was 3.261 vs
 presentation currently issues a semaphore-wait submission followed by a
 separate empty submission carrying the output worker's render fence.
 
+Combining the render-finished semaphore wait and presenter fence into one
+submission in run `1794986418463530279-3024639` gave 265.2 FPS. Mean
+present duration was 1.029 ms and the 95th percentile was 3.309 ms.
+The experiment passed host validation. With essentially the same present
+tail as the separate submissions, it did not justify a new WSI callback
+and was reverted.
+
+Present delays cluster on alternating rendered submissions. In the 261.8 FPS
+run, 21 of 486 even ordinals and 328 of 486 odd ordinals spent over 1 ms in
+present. Mean GPU elapsed was 3.247 and 3.276 ms respectively. Mean CPU
+frame-slot fence wait was 0.014 and 2.051 ms. With the combined submission
+the counts over 1 ms were 39 and 331. Linux had zero in either parity group.
+The ANV owner drains both packets before admitting a third, even after
+the first fence signals. This is a candidate for the alternating delay;
+the trace records application submission ordinals, not RCS packet IDs.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
