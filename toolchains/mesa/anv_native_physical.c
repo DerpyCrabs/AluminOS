@@ -57,6 +57,11 @@ aluminos_anv_enumerate(struct vk_instance *base)
    device->sync_types[0] = &aluminos_nvk_sync_type;
    device->vk.supported_sync_types = device->sync_types;
    device->vk.pipeline_cache_import_ops = anv_cache_import_ops;
+   device->vk.supported_features.independentBlend = true;
+   device->vk.supported_features.sampleRateShading = true;
+   device->vk.supported_features.multiDrawIndirect = true;
+   device->vk.supported_features.fillModeNonSolid = true;
+   device->vk.supported_features.samplerAnisotropy = true;
    device->vk.supported_features.shaderStorageImageExtendedFormats = true;
    device->vk.supported_features.shaderInt8 = true;
    if (!device->drirc.debug.no_16bit) {
