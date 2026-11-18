@@ -617,6 +617,24 @@ First dispatch, initial programming and return to the output thread each
 contributed under 1 ms to all 688 waits. Patches are retained beside the
 respective invocation logs as `output-clock.patch` and `flip-clock.patch`.
 
+The Linux i915 async-flip handler enables the primary plane's flip-done
+source (GEN9_PIPE_PLANE_FLIP_DONE, bit 3 for plane 1). Native diagnostic
+`1794994265947055473-4172670` kept CPU delivery disabled, unmasked this
+source in pipe A, cleared and verified its IIR bit before each arm, and
+sampled it alongside SURFLIVE until the expected address appeared. All
+1093 flips had a fresh identity bit by the final observation. Median time
+to first event observation was 2.248 ms and to live-address observation
+2.250 ms; none of the paired event observations preceded the live-address
+observation by more than 0.100 ms. These polling samples do not measure
+CPU interrupt-delivery latency.
+
+On Linux, `1794994367498306440-4187922` counted X Present pixmap
+CompleteNotify events consumed by the application's Mesa XCB connection:
+3799 FLIP, two SKIP and zero COPY or SUBOPTIMAL_COPY across its lifetime.
+The Linux guest actually used flips in this configuration. Its diagnostic
+timedemo passed at 297.2 FPS. The two probes are archived beside their
+respective invocation logs as `flip-event.patch` and `present-mode.patch`.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
