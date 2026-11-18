@@ -61,10 +61,8 @@ impl<S> Queue<S> {
         if sequence==0 || sequence<=self.sequence{return Err(Error::Protocol(Failure::Sequence));}
         let words=lrc::batch_commands(batch,status,sequence)
             .map_err(|e|Error::Protocol(Failure::Command(e)))?;
-        let start=if self.tail+PACKET_BYTES>lrc::RING_BYTES{0}else{self.tail};
-        let padding=if start==0 && self.tail!=0{self.tail..lrc::RING_BYTES}else{0..0};
-        let tail=((start+PACKET_BYTES)%lrc::RING_BYTES) as u32;
-        let packet=Packet{start,padding,tail,words};
+        let packet=Self::packet(self.tail,words);
+        let tail=packet.tail;
         let baseline=io.irq_count();
         // Any error after publication may have reached hardware. Keep admission
         // closed until this exact sequence AND interrupt have been observed.
@@ -75,6 +73,40 @@ impl<S> Queue<S> {
         self.pending=Some(Pending{sequence,tail,baseline,start_time,previous:start_time,polls:0,irqs:0,scheduled});
         self.lost=false;
         Ok(())
+    }
+
+    fn packet(previous_tail:usize,words:[u32;34])->Packet {
+        let start=if previous_tail+PACKET_BYTES>lrc::RING_BYTES{0}else{previous_tail};
+        let padding=if start==0 && previous_tail!=0{previous_tail..lrc::RING_BYTES}else{0..0};
+        let tail=((start+PACKET_BYTES)%lrc::RING_BYTES) as u32;
+        Packet{start,padding,tail,words}
+    }
+
+    /// Both immutable batches and their distinct status locations stay mapped
+    /// through the final interrupt. The first packet writes its own fence.
+    pub fn execute_pair<I:Io<Scheduled=S>>(&mut self,io:&mut I,
+        first:(u64,u64,u64),last:(u64,u64,u64))->Result<Receipt<S>,Error<I::Error>> {
+        if self.lost{return Err(Error::Protocol(Failure::Lost));}
+        if self.pending.is_some(){return Err(Error::Protocol(Failure::Pending));}
+        if first.2<=self.sequence || last.2<=first.2 || first.1==last.1 {
+            return Err(Error::Protocol(Failure::Sequence));
+        }
+        let encode=|(batch,status,seq)|lrc::batch_commands(batch,status,seq)
+            .map_err(|e|Error::Protocol(Failure::Command(e)));
+        let mut words=encode(first)?;
+        words[30]=0; // MI_NOOP in place of the intermediate MI_USER_INTERRUPT.
+        let head=Self::packet(self.tail,words);
+        let end=Self::packet(head.tail as usize,encode(last)?);
+        let baseline=io.irq_count();
+        self.lost=true;
+        io.publish(&head).map_err(Error::Io)?;
+        io.kick().map_err(Error::Io)?;
+        io.publish(&end).map_err(Error::Io)?;
+        let scheduled=io.kick().map_err(Error::Io)?;
+        let start_time=io.now_ns();
+        self.pending=Some(Pending{sequence:last.2,tail:end.tail,baseline,start_time,previous:start_time,polls:0,irqs:0,scheduled});
+        self.lost=false;
+        self.retire(io)
     }
 
     /// Observe the submitted packet once. An incomplete observation retains the

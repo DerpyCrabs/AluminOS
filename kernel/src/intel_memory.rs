@@ -968,6 +968,25 @@ pub fn execute_rcs(memory:&mut Memory,device:&'static crate::pci_device::Device<
             let observed=unsafe{memory.completion.read_u32(8)}.map_err(Error::Mapping)?;
             if observed!=0xba7c0003{return Err(Error::Io(HostError::Denied));}
         }
+        {
+            let queue=memory.ct_queue.as_mut().ok_or(Error::Io(HostError::Denied))?;
+            let mut io=RcsIo{ring:&mut memory.ring,context:&mut memory.context,
+                fence:&memory.fence,hwsp:&memory.hwsp,ct:&mut memory.ct,queue,
+                registers:&mut bus,route:&route,send:&mut send,recv:&mut recv,out:&mut out,
+                #[cfg(feature="native-smp")] irq_event:None,
+                wake:None,first:false,resume:false};
+            let first=stream.sequence+1;
+            memory.rcs_queue.execute_pair(&mut io,(0x101000,0x07400040,first),
+                (0x101080,0x07400000,first+1)).map_err(|error|match error {
+                    crate::intel_rcs::Error::Io(error)=>error,
+                    crate::intel_rcs::Error::Protocol(error)=>Error::Rcs(error),
+                })?;
+            // SAFETY: both immutable GPU batches retired before the final IRQ.
+            if unsafe{memory.fence.read_u64(64)}.map_err(Error::Mapping)?!=first ||
+                unsafe{memory.completion.read_u32(8)}.map_err(Error::Mapping)?!=0xba7c0003 {
+                return Err(Error::Io(HostError::Denied));
+            }
+        }
         Ok(Execution{scheduled:first_schedule.ok_or(Error::Io(HostError::Denied))?,
             low:receipts[0].value,high:receipts[0].high,
             log_pending:memory.ct_queue.as_ref().ok_or(Error::Io(HostError::Denied))?.log_pending(),
