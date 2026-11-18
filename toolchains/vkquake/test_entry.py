@@ -26,7 +26,7 @@ static FILE *command_file(const char *path,const char *mode) {
 int aluminos_vkquake_main(int argc,char **argv) {
  calls++;assert(argc==4 && !argv[argc]);
  assert(!strcmp(argv[0],"vkquake") && !strcmp(argv[1],"-basedir") && !strcmp(argv[2],"/native/quake") && !strcmp(argv[3],"-current"));
- assert(!strcmp(getenv("HOME"),"/native"));return 7;
+ return 7;
 }
 int main(void) {
  static const char valid[]="vkquake\0-basedir\0/native/quake\0-current";

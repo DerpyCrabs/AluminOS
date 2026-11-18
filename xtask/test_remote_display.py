@@ -17,7 +17,8 @@ class RemoteCaseTests(unittest.TestCase):
         self.runners = Path(self.temporary.name)/'runners'
         self.binary = self.root/'bin'
         self.binary.mkdir(parents=True)
-        for name in ['scripts/remote.sh', 'xtask/report.py', 'xtask/cpu-profiles.txt', 'scripts/machine.py', 'scripts/runner-spans.py']:
+        for name in ['scripts/remote.sh', 'xtask/report.py', 'xtask/cpu-profiles.txt', 'scripts/machine.py', 'scripts/machine_config.py', 'scripts/machines.json',
+                     'scripts/build_stage.py', 'scripts/runner-spans.py']:
             destination=self.root/name
             destination.parent.mkdir(parents=True,exist_ok=True)
             shutil.copyfile(SOURCE/name,destination)
@@ -41,24 +42,20 @@ def mapped(value):
 args = [mapped(arg) for arg in sys.argv[1:]]
 raise SystemExit(subprocess.run([os.environ['FIXTURE_RSYNC'], *args]).returncode)
 ''')
-        for name, body in {
-            'ui/shell-web/build.py': "from pathlib import Path\nPath('target/shell-web/dist').mkdir(parents=True, exist_ok=True)\nPath('target/shell-web/dist/index.html').write_text('shell')\n",
-            'toolchains/cxx/current/rebuild-engine.py': "print('/fixture/manifest.json@' + 'a'*64)\n",
-        }.items():
-            path = self.root/name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(body)
-        self.write_tool('cargo', '''#!/usr/bin/env python3
-import json,os,sys
-from pathlib import Path
-with open(os.environ['FIXTURE_LOG'],'a') as out:
-    out.write(json.dumps({'tool':'cargo','argv':sys.argv[1:],'negative':os.environ.get('ALUMINOS_X86_SMP_NEGATIVE')})+'\\n')
-if 'build' in sys.argv:
-    fat=Path.cwd()/'target/fixture-image/fat'
-    fat.mkdir(parents=True,exist_ok=True)
-    (fat/'BOOTX64.EFI').write_text('complete machine image')
-    print('FAT directory: '+str(fat))
-''')
+        # Exercise the real publisher and mapped transport with a fixture FAT.
+        # The SDK and GPU preflight run in the full system build on the runner.
+        machine=self.root/'scripts/machine.py'
+        machine.rename(machine.with_name('publisher.py'))
+        machine.write_text("""from pathlib import Path
+from publisher import MACHINE, configuration, digest_tree, publish_build
+import sys
+assert sys.argv[1:] == ['build', '--machine', MACHINE]
+fat=Path('target/fixture-image/fat')
+fat.mkdir(parents=True)
+(fat/'BOOTX64.EFI').write_text('complete machine image')
+publish_build(fat,dict(files=digest_tree(fat),hardware=configuration(MACHINE)))
+""")
+        self.write_tool('cargo', '#!/bin/sh\nexit 0\n')
         self.write_tool('sudo', '''#!/usr/bin/env python3
 import json,os,sys
 with open(os.environ['FIXTURE_LOG'],'a') as out:
@@ -133,7 +130,7 @@ else:
                   ('build','--target','x86_64','--case','browser-nvidia'),
                   ('build','--machine','mind','--case','vkquake'),
                   ('build','--machine','mind','--target','x86_64'),
-                  ('build','--machine','spark-3'),('test','--target','aarch64','--case','display'),
+                  ('build','--machine','mind','--gpu','intel'),('test','--target','aarch64','--case','display'),
                   ('demo',),('run','--target','x86_64','--case','nvidia')]
         for request in requests:
             with self.subTest(request=request):
