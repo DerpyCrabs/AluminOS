@@ -41,7 +41,7 @@ pub enum Error<E>{Io(E),Protocol(Failure)}
 pub struct Receipt<S>{pub sequence:u64,pub identity:u32,pub tail:u32,pub scheduled:S}
 #[derive(Default)]
 pub struct Queue<S>{tail:usize,sequence:u64,lost:bool,pending:Option<Pending<S>>}
-struct Pending<S>{sequence:u64,tail:u32,baseline:u64,start_time:u64,scheduled:S}
+struct Pending<S>{sequence:u64,tail:u32,baseline:u64,start_time:u64,previous:u64,polls:usize,irqs:u64,scheduled:S}
 
 impl<S> Queue<S> {
     pub fn last_sequence(&self)->Option<u64>{if self.lost || self.pending.is_some(){None}else{Some(self.sequence)}}
@@ -71,36 +71,48 @@ impl<S> Queue<S> {
         self.lost=true;
         io.publish(&packet).map_err(Error::Io)?;
         let scheduled=io.kick().map_err(Error::Io)?;
-        self.pending=Some(Pending{sequence,tail,baseline,start_time:io.now_ns(),scheduled});
+        let start_time=io.now_ns();
+        self.pending=Some(Pending{sequence,tail,baseline,start_time,previous:start_time,polls:0,irqs:0,scheduled});
         self.lost=false;
         Ok(())
     }
 
-    pub fn retire<I:Io<Scheduled=S>>(&mut self,io:&mut I)->Result<Receipt<S>,Error<I::Error>> {
+    /// Observe the submitted packet once. An incomplete observation retains the
+    /// slot, its interrupt baseline and the original submission deadline.
+    pub fn poll<I:Io<Scheduled=S>>(&mut self,io:&mut I)->Result<Option<Receipt<S>>,Error<I::Error>> {
         if self.lost{return Err(Error::Protocol(Failure::Lost));}
-        let Pending{sequence,tail,baseline,start_time,scheduled}=self.pending.take()
-            .ok_or(Error::Protocol(Failure::Idle))?;
+        let mut p=self.pending.take().ok_or(Error::Protocol(Failure::Idle))?;
         self.lost=true;
-        let mut previous=start_time;
-        let mut fence=0;let mut irqs=0;
-        for _ in 0..POLLS {
-            let now=io.now_ns();
-            if now<previous{return Err(Error::Protocol(Failure::Clock));}
-            previous=now;
-            if now-start_time>=TIMEOUT_NS{break;}
-            fence=io.fence().map_err(Error::Io)?;
-            irqs=io.irq_count().checked_sub(baseline)
-                .ok_or(Error::Protocol(Failure::IrqCount(u64::MAX)))?;
-            if irqs>1{return Err(Error::Protocol(Failure::IrqCount(irqs)));}
-            if fence==sequence && irqs==1 {
-                let identity=io.acknowledge().map_err(Error::Io)?;
-                if identity!=0x80000001{return Err(Error::Protocol(Failure::Identity(identity)));}
-                self.tail=tail as usize;self.sequence=sequence;self.lost=false;
-                return Ok(Receipt{sequence,identity,tail,scheduled});
-            }
-            if irqs==0 {io.wait_irq(baseline,start_time.saturating_add(TIMEOUT_NS));}
+        let now=io.now_ns();
+        if now<p.previous{return Err(Error::Protocol(Failure::Clock));}
+        p.previous=now;
+        let fence=io.fence().map_err(Error::Io)?;
+        p.irqs=io.irq_count().checked_sub(p.baseline)
+            .ok_or(Error::Protocol(Failure::IrqCount(u64::MAX)))?;
+        if p.irqs>1{return Err(Error::Protocol(Failure::IrqCount(p.irqs)));}
+        if fence==p.sequence && p.irqs==1 {
+            let identity=io.acknowledge().map_err(Error::Io)?;
+            if identity!=0x80000001{return Err(Error::Protocol(Failure::Identity(identity)));}
+            self.tail=p.tail as usize;
+            self.sequence=p.sequence;
+            self.lost=false;
+            return Ok(Some(Receipt{sequence:p.sequence,identity,tail:p.tail,scheduled:p.scheduled}));
+        }
+        p.polls+=1;
+        if now-p.start_time>=TIMEOUT_NS || p.polls>=POLLS {
+            return Err(Error::Protocol(Failure::Timeout{fence,irqs:p.irqs}));
+        }
+        self.pending=Some(p);
+        self.lost=false;
+        Ok(None)
+    }
+
+    pub fn retire<I:Io<Scheduled=S>>(&mut self,io:&mut I)->Result<Receipt<S>,Error<I::Error>> {
+        loop {
+            if let Some(receipt)=self.poll(io)? {return Ok(receipt);}
+            let p=self.pending.as_ref().expect("incomplete RCS packet");
+            if p.irqs==0 {io.wait_irq(p.baseline,p.start_time.saturating_add(TIMEOUT_NS));}
             else {io.relax();}
         }
-        Err(Error::Protocol(Failure::Timeout{fence,irqs}))
     }
 }

@@ -1554,6 +1554,21 @@ fn rcs_submission_returns_before_completion_and_retirement_owns_the_ring_slot(){
     assert_eq!(io.calls,["publish","kick","fence","wait_irq","fence","ack"]);
 }
 #[test]
+fn rcs_poll_keeps_the_packet_until_both_fence_and_irq_arrive(){
+    for irq_first in [false,true] {
+        let mut q=rcs::Queue::default();
+        let mut io=RcsModel{complete:false,..Default::default()};
+        q.submit(&mut io,0x101000,0x7400000,7).unwrap();
+        if irq_first {io.count=1;} else {io.fence=7;}
+        assert!(q.poll(&mut io).unwrap().is_none());
+        assert_eq!(io.calls,["publish","kick","fence"]);
+        assert_eq!(q.last_sequence(),None);
+        io.count=1;io.fence=7;
+        assert_eq!(q.poll(&mut io).unwrap().unwrap().sequence,7);
+        assert_eq!(io.calls,["publish","kick","fence","fence","ack"]);
+    }
+}
+#[test]
 fn rcs_queue_wraps_without_overwriting_previous_packet_and_preserves_64bit_fences(){
     let mut q=rcs::Queue::default();let mut io=RcsModel::default();
     for i in 1..=1000 {
