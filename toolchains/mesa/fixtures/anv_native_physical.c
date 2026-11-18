@@ -29,9 +29,11 @@ struct vk_sync_type { int unused; };
 struct vk_physical_device {
    struct list_head link; const struct vk_sync_type **supported_sync_types;
    const void *pipeline_cache_import_ops; struct vk_properties properties;
-   struct {bool synchronization2, timelineSemaphore, samplerYcbcrConversion;} supported_features;
+   struct {bool synchronization2, timelineSemaphore, samplerYcbcrConversion, independentBlend,
+                sampleRateShading, multiDrawIndirect, fillModeNonSolid, samplerAnisotropy,
+                shaderStorageImageExtendedFormats, shaderInt8, shaderFloat16, subgroupSizeControl, computeFullSubgroups;} supported_features;
    struct {bool KHR_swapchain, KHR_video_queue, KHR_video_decode_queue, KHR_video_decode_h264,
-                KHR_synchronization2, KHR_timeline_semaphore;} supported_extensions;
+                KHR_synchronization2, KHR_timeline_semaphore, KHR_shader_float16_int8, EXT_subgroup_size_control;} supported_extensions;
 };
 struct vk_physical_device_dispatch_table { int initialized; };
 struct anv_memory_heap { uint64_t size; unsigned flags; };
@@ -42,9 +44,9 @@ struct isl_device { bool buffer_length_in_aux_addr, sampler_route_to_lsc, l1_sto
 struct anv_physical_device {
    struct vk_physical_device vk; struct anv_instance *instance; struct intel_device_info info;
    int local_fd, master_fd; uint64_t gtt_size, page_size;
-   bool uses_relocs, has_scratch_page, indirect_descriptors, rt_change_needs_flush, always_flush_cache, has_astc_ldr;
+   bool brw_disable_subgroup_size_control, uses_relocs, has_scratch_page, indirect_descriptors, rt_change_needs_flush, always_flush_cache, has_astc_ldr;
    struct {struct {bool force_indirect_descriptors, always_flush_cache, limit_trig_input_range,
-                        sampler_route_to_lsc, storage_l1_wt; unsigned shader_spilling_rate;} debug;
+                        sampler_route_to_lsc, storage_l1_wt, no_16bit, disable_subgroup_size_control; unsigned shader_spilling_rate;} debug;
            struct {bool disable_jay;} perf;} drirc;
    struct {const int *region; uint64_t size, available;} sys;
    struct {unsigned heap_count, type_count, default_buffer_mem_types, dynamic_visible_mem_types;
@@ -78,6 +80,9 @@ static void vk_physical_device_finish(struct vk_physical_device *d) { (void)d; a
 static VkResult anv_physical_device_init_drirc(struct anv_physical_device *d)
 { (void)d; if (failure == 3) return -1; drircs++; return VK_SUCCESS; }
 static void anv_physical_device_finish_drirc(struct anv_physical_device *d) { (void)d; assert(drircs); drircs--; }
+enum { MESA_SHADER_COMPUTE };
+static bool intel_use_jay_for_stage(const struct intel_device_info *i, int stage)
+{ assert(stage == MESA_SHADER_COMPUTE); return !i->no_jay; }
 static bool intel_has_extended_bindless(const struct intel_device_info *i) { (void)i; return true; }
 static bool isl_format_supports_sampling(const struct intel_device_info *i, int f)
 { (void)i; assert(f == ISL_FORMAT_ASTC_LDR_2D_4X4_FLT16); return false; }
@@ -130,6 +135,8 @@ int main(void)
       assert(!d->memory.types[0].dynamic_visible && d->memory.types[1].dynamic_visible);
       assert(d->memory.default_buffer_mem_types == 1 && d->memory.dynamic_visible_mem_types == 2);
       assert(d->vk.supported_extensions.KHR_swapchain);
+      assert(d->vk.supported_features.shaderFloat16 && d->vk.supported_features.computeFullSubgroups);
+      assert(d->vk.supported_features.shaderStorageImageExtendedFormats && d->vk.supported_features.multiDrawIndirect);
       assert(d->queue.family_count == (instance.native_vcs_ready ? 2u : 1u) && d->queue.families[0].queueCount == 1 && d->queue.families[0].queueFlags == 7);
       if (instance.native_vcs_ready) {
          assert(d->queue.families[1].queueFlags == VK_QUEUE_VIDEO_DECODE_BIT_KHR);
