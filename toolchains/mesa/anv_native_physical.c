@@ -57,6 +57,20 @@ aluminos_anv_enumerate(struct vk_instance *base)
    device->sync_types[0] = &aluminos_nvk_sync_type;
    device->vk.supported_sync_types = device->sync_types;
    device->vk.pipeline_cache_import_ops = anv_cache_import_ops;
+   device->vk.supported_features.shaderStorageImageExtendedFormats = true;
+   device->vk.supported_features.shaderInt8 = true;
+   if (!device->drirc.debug.no_16bit) {
+      device->vk.supported_extensions.KHR_shader_float16_int8 = true;
+      device->vk.supported_features.shaderFloat16 = true;
+   }
+   device->brw_disable_subgroup_size_control =
+      !intel_use_jay_for_stage(&device->info, MESA_SHADER_COMPUTE) &&
+      device->drirc.debug.disable_subgroup_size_control;
+   if (!device->brw_disable_subgroup_size_control) {
+      device->vk.supported_extensions.EXT_subgroup_size_control = true;
+      device->vk.supported_features.subgroupSizeControl = true;
+      device->vk.supported_features.computeFullSubgroups = true;
+   }
    device->vk.supported_extensions.KHR_swapchain = true;
    device->queue.family_count = 1;
    device->queue.families[0] = (struct anv_queue_family){
