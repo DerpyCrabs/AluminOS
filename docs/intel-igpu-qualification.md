@@ -404,6 +404,20 @@ The ANV owner drains both packets before admitting a third, even after
 the first fence signals. This is a candidate for the alternating delay;
 the trace records application submission ordinals, not RCS packet IDs.
 
+In `run-1794987062076908536-3123908`, ANV appended the third RCS packet before
+joining the second on 454 occasions during the application lifetime. It still
+joined the second packet before returning from the third submit. The timedemo
+reached 254.1 FPS and 38 even / 345 odd present calls exceeded 1 ms. Publishing
+earlier did not remove the alternating stalls. The experiment was reverted.
+
+Using seven non-interrupting prefixes and one terminal packet allowed the
+third submit to return without joining the second. In run
+`1794987338149907855-3165849`, mean present duration fell from 0.993 to
+0.556 ms, but mean frame-slot fence wait rose from 1.032 to 1.625 ms.
+Mean GPU elapsed was 3.314 ms and throughput was 255.1 FPS. Increasing
+admission depth moved the wait and did not close the throughput gap. The
+experiment passed host validation and was reverted.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
