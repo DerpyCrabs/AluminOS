@@ -649,19 +649,51 @@ fn primary_xrgb_stride_matches_the_selected_plane_layout() {
 }
 
 #[test]
+fn linear_plane_accounts_for_padding_in_the_last_row() {
+    let mut mode = monitor();
+    mode.width = 1281;
+    mode.height = 720;
+    let timings = Timings::new(mode).unwrap();
+    let bytes = 5184 * 720;
+    assert_eq!(timings.linear_plane(bytes), Some(((719 << 16) | 1280, 5184)));
+    assert_eq!(timings.linear_plane(bytes - 1), None);
+    let mut bus = Wells::default();
+    let power = power::Power::acquire(&mut bus).unwrap();
+    power.stage_primary_surface(&mut bus, timings).unwrap();
+    assert_eq!(bus.regs[&0x70188], 81);
+    assert_eq!(bus.regs[&0x70190], (719 << 16) | 1280);
+}
+
+#[test]
+fn primary_plane_line_time_follows_edid_and_rejects_unrepresentable_periods() {
+    let mut bus = Wells::default();
+    let power = power::Power::acquire(&mut bus).unwrap();
+    let mut mode = monitor();
+    mode.htotal = 2200;
+    mode.pixel_clock_hz = 148_500_000;
+    power.stage_primary_surface(&mut bus, Timings::new(mode).unwrap()).unwrap();
+    assert_eq!(bus.regs[&0x45270], 119);
+    mode.pixel_clock_hz = 1;
+    bus.writes.clear();
+    assert_eq!(power.stage_primary_surface(&mut bus, Timings::new(mode).unwrap()), Err(power::Error::Clock));
+    assert!(bus.writes.is_empty());
+}
+
+#[test]
 fn primary_plane_stages_retained_linear_surface_only_while_disabled() {
+    let timings = Timings::new(monitor()).unwrap();
     let mut bus = Wells::default();
     let power = power::Power::acquire(&mut bus).unwrap();
     bus.regs.insert(0x70180, 1 << 31);
     bus.writes.clear();
-    assert_eq!(power.stage_primary_surface(&mut bus), Err(power::Error::Active));
+    assert_eq!(power.stage_primary_surface(&mut bus,timings), Err(power::Error::Active));
     assert!(bus.writes.is_empty());
     bus.regs.insert(0x70180, 0);
     bus.stride_read_bits = 0x485c0000;
-    power.stage_primary_surface(&mut bus).unwrap();
+    power.stage_primary_surface(&mut bus,timings).unwrap();
     assert_eq!(bus.writes, [(0x45270,100),(0x70240,0x80004010),(0x7003c,0x0103ca48),(0x7026c,1 << 19),(0x701cc,1 << 13),(0x70188,120),(0x7018c,0),(0x70190,0x04ff077f),(0x701a4,0),(0x7019c,0x08000000)]);
     bus.stride_read_bits |= 1;
-    assert!(matches!(power.stage_primary_surface(&mut bus), Err(power::Error::Readback {register:0x70188,..})));
+    assert!(matches!(power.stage_primary_surface(&mut bus,timings), Err(power::Error::Readback {register:0x70188,..})));
     let mut bytes = vec![0; timing::SCANOUT_BYTES];
     timing::initialize_scanout(&mut bytes,true);
     assert_eq!(&bytes[7680+480*4..7680+481*4], &[0,0,204,0]);

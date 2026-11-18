@@ -10,6 +10,7 @@ pub enum Error { Clock, Horizontal, Vertical }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timings {
+    pixel_clock_hz: u32,
     htotal: u32,
     hsync: u32,
     vtotal: u32,
@@ -25,6 +26,13 @@ fn axis(active: u32, start: u32, end: u32, total: u32) -> bool {
 fn pair(low: u32, high: u32) -> u32 { (low - 1) | ((high - 1) << 16) }
 
 impl Timings {
+    /// PIPE_LINETIME is a nine-bit count in eighths of a microsecond.
+    pub fn line_time(self) -> Option<u32> {
+        let pixels = u64::from((self.htotal >> 16) + 1);
+        let ticks = (pixels * 8_000_000).div_ceil(u64::from(self.pixel_clock_hz));
+        (ticks <= 0x1ff).then_some(ticks as u32)
+    }
+
     pub fn refresh_millihz(&self,clock_khz:u32)->u32 {
         let total=u64::from((self.htotal>>16)+1)*u64::from((self.vtotal>>16)+1);
         ((u64::from(clock_khz)*1_000_000+total/2)/total) as u32
@@ -42,6 +50,7 @@ impl Timings {
             return Err(Error::Vertical);
         }
         Ok(Self {
+            pixel_clock_hz: mode.pixel_clock_hz,
             htotal: pair(mode.width, mode.htotal),
             hsync: pair(mode.hsync_start, mode.hsync_end),
             vtotal: pair(mode.height, mode.vtotal),
@@ -166,6 +175,17 @@ pub const SCANOUT_PITCH: usize = SCANOUT_WIDTH * 4;
 pub const SCANOUT_BYTES: usize = SCANOUT_PITCH * SCANOUT_HEIGHT;
 
 impl Timings {
+    /// Plane size register and byte stride for a linear XRGB8888 buffer.
+    pub fn linear_plane(self, capacity: usize) -> Option<(u32, u32)> {
+        let width = (self.source >> 16) + 1;
+        let height = (self.source & 0xffff) + 1;
+        let pitch = (width * 4).next_multiple_of(64);
+        if pitch / 64 > 0xfff || u64::from(pitch) * u64::from(height) > capacity as u64 {
+            return None;
+        }
+        Some((((height - 1) << 16) | (width - 1), pitch))
+    }
+
     pub fn fits_scanout(self) -> bool {
         self.source == pair(SCANOUT_HEIGHT as u32, SCANOUT_WIDTH as u32)
     }

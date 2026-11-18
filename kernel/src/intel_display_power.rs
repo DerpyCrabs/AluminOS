@@ -14,7 +14,7 @@ const PWA: u32 = 1 << 11;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error<E> {
-    Readback { register:u32, expected:u32, observed:u32 }, Io(E), Unavailable(u32), Clock, Timeout { register:u32, value:u32 }, Active,
+    Readback { register:u32, expected:u32, observed:u32 }, Io(E), Unavailable(u32), Surface, Clock, Timeout { register:u32, value:u32 }, Active,
 }
 
 fn read<B:Bus>(bus:&mut B,register:u32)->Result<u32,Error<B::Fault>> {
@@ -105,14 +105,13 @@ impl Power {
     }
 
     /// Stage the retained linear surface with both the plane and pipe idle.
-    pub fn stage_primary_surface<B: Bus>(&self, bus: &mut B) -> Result<(), Error<B::Fault>> {
-        use super::intel_display_timing::{SCANOUT_GGTT, SCANOUT_HEIGHT, SCANOUT_PITCH, SCANOUT_WIDTH};
+    pub fn stage_primary_surface<B: Bus>(&self, bus: &mut B, timings: super::intel_display_timing::Timings) -> Result<(), Error<B::Fault>> {
+        use super::intel_display_timing::{SCANOUT_GGTT, SCANOUT_BYTES};
         if read(bus, 0x70008)? & 0xc0000000 != 0 || read(bus, 0x70180)? & (1 << 31) != 0 {
             return Err(Error::Active);
         }
-        // Qualified single-pipe MTL, 1920x1280 at 164820 kHz, linear
-        // XRGB8888. Line time in eighths of a microsecond, rounded up.
-        let line_time = (2050u32 * 8000).div_ceil(164820);
+        let (size, pitch) = timings.linear_plane(SCANOUT_BYTES).ok_or(Error::Surface)?;
+        let line_time = timings.line_time().ok_or(Error::Clock)?;
         bus.write(0x45270, line_time).map_err(Error::Io)?;
         // Match i915 WM0 for this surface: one line, sixteen 512-byte blocks.
         bus.write(0x70240, (1 << 31) | (1 << 14) | 16).map_err(Error::Io)?;
@@ -124,8 +123,7 @@ impl Power {
         wait(bus, 0x7026c, 1 << 19, 1 << 19)?;
         // Linear RGB with no plane LUT or input CSC.
         bus.write(0x701cc, 1 << 13).map_err(Error::Io)?;
-        let size = ((SCANOUT_HEIGHT as u32 - 1) << 16) | (SCANOUT_WIDTH as u32 - 1);
-        for (register, expected) in [(0x70188, SCANOUT_PITCH as u32 / 64), (0x7018c, 0),
+        for (register, expected) in [(0x70188, pitch / 64), (0x7018c, 0),
             (0x70190, size), (0x701a4, 0), (0x7019c, SCANOUT_GGTT)] {
             bus.write(register, expected).map_err(Error::Io)?;
             let observed = read(bus, register)?;
