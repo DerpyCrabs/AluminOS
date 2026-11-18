@@ -343,5 +343,15 @@ Both experiments were reverted.
 Interactive run `run-1794963362249495990-3687161` verified movement, relative
 mouse input, a game screenshot, clean GPU shutdown and ext4 consistency.
 
+At 1920×1280 with immediate presentation and GPU timing enabled, AluminOS
+measured 188.1 FPS and Linux 319.8 FPS on the same pinned Mind configuration
+(runs `1794981278463418875-2250458` and `1794981193710071745-2237057`).
+An experimental change allocated private binary semaphore payloads when
+enqueuing their signals. Median QueuePresentKHR time fell from 3.869 to
+0.005 ms, while median frame-slot fence wait rose from 0.004 to 3.947 ms.
+GPU elapsed time stayed near 3.9 ms and the run reached 180.5 FPS
+(`1794982049582148874-2375703`). The change was reverted. Moving this
+wait off the presentation call did not improve demo throughput.
+
 Final qualification still requires physical observation of the loaded browser
 page and current-revision system runs on Mind NVIDIA and Spark virtio GPU.
