@@ -635,6 +635,17 @@ The Linux guest actually used flips in this configuration. Its diagnostic
 timedemo passed at 297.2 FPS. The two probes are archived beside their
 respective invocation logs as `flip-event.patch` and `present-mode.patch`.
 
+Linux run `1794994503304221752-15086` intercepted the XCB Present requests
+issued by the game's Mesa connection as well as completed pixmap events.
+All 3793 requests called xcb_present_pixmap with the ASYNC option, a nonzero
+idle fence and no X wait fence. There were zero PresentPixmapSynced calls;
+3791 FLIP completions were consumed before exit. The counts cover the
+application lifetime. This rules out X11 explicit acquire/release timeline
+points as an explanation for this guest's shorter image acquisitions.
+An absent X wait fence does not establish that scanout can safely bypass
+render retirement; implicit GPU buffer synchronization is a separate layer.
+The probe patch is archived with the invocation as `present-requests.patch`.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
