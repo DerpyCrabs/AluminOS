@@ -236,6 +236,14 @@ scanout over 3.93 s. The median interval between changes was 16.67 ms and the
 95th percentile was 33.33 ms. The decoder reported 524 frames in the main
 session, zero CPU uploads, and verified close and shutdown.
 
+Joining the scanout IDs to compositor capture-start events in that run gives
+161 one-refresh intervals, 36 two-refresh intervals, and one three-refresh
+interval. Median capture start relative to the preceding vblank was 2.29 ms
+for one-refresh intervals and 12.31 ms for two-refresh intervals. Median time
+from capture start to the new vblank was 14.38 ms and 21.03 ms respectively.
+That interval includes waiting for the plane latch. These measurements do not
+isolate GPU execution time.
+
 ## Intel vkQuake comparison
 
 The Vulkan swapchain owns uncompressed Tile4 images mapped in GGTT. The
