@@ -270,10 +270,12 @@ static void check_pending_unbind(void)
    assert(aluminos_anv_poll_render(o,receipt)==ANV_NATIVE_BUSY);
    assert(p.executes==0);
    assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==3);
-   assert(p.executes==1);
-   p.completed_prefix=3;
-   assert(aluminos_anv_poll_render(o,receipt)==ANV_NATIVE_OK);
+   assert(p.executes==0);
+   p.completed_prefix=2;
    assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==4);
+   assert(p.executes==0);
+   // The third is still busy. The bounded owner must drain before it reuses a slot.
+   assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==5);
    assert(p.executes==1);
    assert(aluminos_anv_memory_unbind(o,handle)==ANV_NATIVE_OK && p.executes==2);
    assert(aluminos_anv_poll_render(o,receipt)==ANV_NATIVE_OK);

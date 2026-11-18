@@ -23,7 +23,7 @@ struct aluminos_anv_owner {
    struct anv_native_memory_ops ops;
    struct allocation *allocations;
    uint32_t next_handle;
-   uint64_t next_sequence, pending_render, retired_render;
+   uint64_t next_sequence, pending_render, previous_render, retired_render;
    uint64_t zero_address, zero_size;
    unsigned render_count;
    bool claimed;
@@ -69,11 +69,18 @@ retire_pending(struct aluminos_anv_owner *owner)
    return ANV_NATIVE_OK;
 }
 
+static enum anv_native_status poll_locked(struct aluminos_anv_owner *, uint64_t);
+
 static enum anv_native_status
 enter_for(struct aluminos_anv_owner *owner, bool enqueue)
 {
    enum anv_native_status status = lock_owner(owner);
    if (status != ANV_NATIVE_OK) return status;
+   if (enqueue && owner->render_count == 2 && owner->ops.poll_render) {
+      status = poll_locked(owner, owner->previous_render);
+      if (status == ANV_NATIVE_OK && owner->pending_render) owner->render_count = 1;
+      if (status != ANV_NATIVE_OK && status != ANV_NATIVE_BUSY) return finish(owner, status);
+   }
    if (owner->pending_render && (!enqueue || owner->render_count == 2)) {
       status = retire_pending(owner);
       if (status != ANV_NATIVE_OK) return finish(owner, status);
@@ -319,6 +326,7 @@ execute_batch(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size,
    if (receipt && owner->ops.submit_render) {
       status = owner->ops.submit_render(owner->context, raw, size, sequence);
       if (status == ANV_NATIVE_OK) {
+         owner->previous_render = owner->pending_render;
          *receipt = owner->pending_render = sequence;
          owner->render_count++;
       }
@@ -376,27 +384,33 @@ aluminos_anv_poll_render(struct aluminos_anv_owner *owner, uint64_t receipt)
    if (lock == EBUSY) return ANV_NATIVE_BUSY;
    if (lock) return ANV_NATIVE_LOST;
    if (owner->device_status == ANV_NATIVE_LOST) return finish(owner, ANV_NATIVE_LOST);
-   if (receipt <= owner->retired_render) return finish(owner, ANV_NATIVE_OK);
-   if (!owner->pending_render || receipt > owner->pending_render) return finish(owner, ANV_NATIVE_INVALID);
-   if (!owner->ops.poll_render) return finish(owner, ANV_NATIVE_BUSY);
+   return finish(owner, poll_locked(owner, receipt));
+}
+
+static enum anv_native_status
+poll_locked(struct aluminos_anv_owner *owner, uint64_t receipt)
+{
+   if (receipt <= owner->retired_render) return ANV_NATIVE_OK;
+   if (!owner->pending_render || receipt > owner->pending_render) return ANV_NATIVE_INVALID;
+   if (!owner->ops.poll_render) return ANV_NATIVE_BUSY;
    struct anv_native_completion completion = {0};
    enum anv_native_status status = owner->ops.poll_render(owner->context, receipt, &completion);
    if (status == ANV_NATIVE_BUSY) {
       if (completion.sequence) {
          // The first fence can signal while the group still owns both mappings.
-         if (completion.sequence != receipt || (receipt == owner->pending_render && owner->render_count != 1) ||
-             completion.irq_identity != 0) return finish(owner, ANV_NATIVE_LOST);
+         if (completion.sequence != receipt ||
+             completion.irq_identity != 0) return ANV_NATIVE_LOST;
          owner->retired_render = receipt;
-         return finish(owner, ANV_NATIVE_OK);
+         return ANV_NATIVE_OK;
       }
-      return finish(owner, status);
+      return status;
    }
    if (status != ANV_NATIVE_OK || completion.sequence != owner->pending_render ||
-       completion.irq_identity != UINT32_C(0x80000001)) return finish(owner, ANV_NATIVE_LOST);
+       completion.irq_identity != UINT32_C(0x80000001)) return ANV_NATIVE_LOST;
    owner->retired_render = completion.sequence;
    owner->pending_render = 0;
    owner->render_count = 0;
-   return finish(owner, ANV_NATIVE_OK);
+   return ANV_NATIVE_OK;
 }
 
 bool aluminos_anv_has_render_queue(const struct aluminos_anv_owner *owner)

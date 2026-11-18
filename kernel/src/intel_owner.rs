@@ -338,12 +338,12 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             #[cfg(feature="native-smp")] irq_event:irq_event.as_deref(),
             wake:p.wake.as_ref(),first:false,resume:p.disabled};
         let queue=&mut memory.rcs_queue;
-        if submission.is_none() && queue.prefix_sequence().is_some() {
+        if submission.is_none() && queue.pending_sequence().is_none() && queue.prefix_sequence().is_some() {
             queue.seal_prefix(&mut io,0x07400000).map_err(|error|match error{
                 crate::intel_rcs::Error::Io(e)=>e,crate::intel_rcs::Error::Protocol(e)=>Error::Rcs(e)})?;
         }
         let result=match submission {
-            Some((address,sequence)) if defer && out_is_null && p.prefix_receipt.is_none()=>{
+            Some((address,sequence)) if defer && out_is_null && queue.prefix_sequence().is_none()=>{
                 queue.submit_prefix(&mut io,address,0x07400040,sequence).map(|()|{
                     p.prefix_receipt=Some(sequence);
                     p.disabled=false;
@@ -377,6 +377,12 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
         },
         Ok(Some(receipt))=>{
             if let Err(error)=p.set_boost(false){return p.fail(error);}
+            if p.memory.rcs_queue.prefix_sequence().is_some() {
+                // A newer prefix follows this acknowledged terminal. Its batch
+                // and status slot stay live until a later terminal retires.
+                unsafe{out.write(Completion{sequence:receipt.sequence-p.base_sequence,irq_identity:0});}
+                return BUSY;
+            }
             if let Some(expected)=p.prefix_receipt.take(){
                 // SAFETY: the terminal GPU receipt retired this coherent write.
                 if unsafe{p.memory.fence.read_u64(64)}.ok()!=Some(expected){
@@ -536,6 +542,12 @@ unsafe extern "C" fn submit_render(dispatch:*mut c_void,address:u64,bytes:u64,se
 unsafe extern "C" fn poll_render(dispatch:*mut c_void,receipt:u64,out:*mut Completion)->i32 {
     unsafe{on_home(dispatch,|context|{
         let p=&mut *context.cast::<Provider<'_>>();
+        if p.memory.rcs_queue.pending_sequence().is_some() && p.memory.rcs_queue.prefix_sequence().is_some() {
+            let status=render_packet(p,None,true,out);
+            if status!=BUSY || (*out).sequence==0{return status;}
+            if (*out).sequence==receipt{return BUSY;}
+            out.write(Completion::default());
+        }
         if let Some(first)=p.prefix_receipt {
             if p.base_sequence.checked_add(receipt)==Some(first) {
                 match p.memory.fence.read_u64(64) {
@@ -565,6 +577,10 @@ unsafe extern "C" fn retire_render(dispatch:*mut c_void,out:*mut Completion)->i3
                 wait=Some((event,observed,p.host.now_ns().saturating_add(1_000_000_000)));
             }
             let status=render_packet(p,None,wait.is_some(),out);
+            let status=if status==BUSY && (*out).sequence!=0 {
+                out.write(Completion::default());
+                render_packet(p,None,wait.is_some(),out)
+            }else{status};
             if status==BUSY && wait.is_some(){p.boost_wait(status)}else{status}
         })};
         if status!=BUSY{return status;}
@@ -572,7 +588,11 @@ unsafe extern "C" fn retire_render(dispatch:*mut c_void,out:*mut Completion)->i3
             event.wait(observed,deadline);
         }
     }
-    unsafe{on_home(dispatch,|p|render_packet(&mut *p.cast::<Provider<'_>>(),None,false,out))}
+    unsafe{on_home(dispatch,|context|{
+        let p=&mut *context.cast::<Provider<'_>>();
+        let status=render_packet(p,None,false,out);
+        if status==BUSY && (*out).sequence!=0{render_packet(p,None,false,out)}else{status}
+    })}
 }
 
 macro_rules! home_operations {

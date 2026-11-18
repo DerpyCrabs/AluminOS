@@ -493,6 +493,15 @@ covering input and console handling averaged 0.149 ms native and 0.004 ms
 on Linux. These phase measurements do not timestamp the completion IRQ or
 the waiting thread's subsequent wake. They cannot establish polling delay.
 
+The rolling two-request owner polls the older receipt at capacity and
+admits the next batch when that receipt has completed. In Mind run
+`1794991396510728906-3738109` the last 242 frames had 16 queue submits
+above 1 ms (mean 0.258 ms), and 210 frame-slot fence waits above 1 ms
+(mean 1.938 ms). The corresponding counts before rolling admission were
+82 and 62. GPU elapsed averaged 3.322 ms in this segment versus 2.850 ms
+beforehand. Host validation passed at 255.6 FPS. This change reduced
+observed submit delay without establishing an overall throughput gain.
+
 The operator confirmed the Ladybird page and scrolling on the Mind's Intel
 HDMI monitor during run `1794982834474253691-2495984`. Host validation
 also passed the final scroll pixel check, browser GPU shutdown and ext4
