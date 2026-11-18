@@ -1570,6 +1570,17 @@ fn rcs_prefix_reserves_its_slot_until_the_group_retires() {
     assert_eq!(io.calls,["publish","kick","publish","kick","fence","ack"]);
 }
 #[test]
+fn lone_prefix_can_retire_without_another_user_batch() {
+    let mut q=rcs::Queue::default();
+    let mut io=RcsModel{complete:false,..Default::default()};
+    q.submit_prefix(&mut io,0x101000,0x7400040,1).unwrap();
+    io.complete=true;
+    q.seal_prefix(&mut io,0x7400000).unwrap();
+    assert_eq!(q.retire(&mut io).unwrap().sequence,1);
+    assert_eq!(io.ring[34..46],[0;12]);
+    assert_eq!(io.calls,["publish","kick","publish","kick","fence","ack"]);
+}
+#[test]
 fn rcs_poll_keeps_the_packet_until_both_fence_and_irq_arrive(){
     for irq_first in [false,true] {
         let mut q=rcs::Queue::default();

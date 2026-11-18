@@ -99,7 +99,7 @@ static enum anv_native_status execute_video(void *ctx, uint64_t addr, uint64_t s
 }
 int main(void)
 {
-   const struct anv_native_memory_ops ops = {allocate, release, bind, unbind, execute, NULL, execute_video};
+   const struct anv_native_memory_ops ops = {allocate, release, bind, unbind, execute, NULL, execute_video, NULL, NULL};
    const struct vk_sync_type sync_type = {VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL};
    const struct vk_sync_type unsupported_type = {0};
    for (unsigned test = 0; test < 38; test++) {

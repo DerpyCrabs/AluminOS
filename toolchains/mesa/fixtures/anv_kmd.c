@@ -21,7 +21,7 @@ static enum anv_native_status zero_stub(void *p,uint64_t a,uint64_t s,bool insta
 {assert(p==&calls);calls++;recorded_address=a;recorded_size=s;recorded_install=install;return provider_result;}
 int main(void)
 {
-   const struct anv_native_memory_ops ops={allocate_stub,release_stub,bind_stub,unbind_stub,NULL,zero_stub,NULL};
+   const struct anv_native_memory_ops ops={allocate_stub,release_stub,bind_stub,unbind_stub,NULL,zero_stub,NULL, NULL, NULL};
    struct aluminos_anv_owner *o=aluminos_anv_owner_create(&calls,&ops);
    assert(o && aluminos_anv_owner_claim(o)==ANV_NATIVE_OK);
    struct anv_instance instance={.native_owner=o};

@@ -7,7 +7,7 @@
 _Static_assert(sizeof(enum anv_native_status)==4,"native status ABI");
 _Static_assert(sizeof(struct anv_native_allocation)==24 && offsetof(struct anv_native_allocation,cpu)==16,"native allocation ABI");
 _Static_assert(sizeof(struct anv_native_completion)==16 && offsetof(struct anv_native_completion,irq_identity)==8,"native completion ABI");
-_Static_assert(sizeof(struct anv_native_memory_ops)==56 && offsetof(struct anv_native_memory_ops,zero_range)==40,"native callbacks ABI");
+_Static_assert(sizeof(struct anv_native_memory_ops)==72 && offsetof(struct anv_native_memory_ops,zero_range)==40,"native callbacks ABI");
 
 struct allocation {
    struct allocation *next;
@@ -22,8 +22,9 @@ struct aluminos_anv_owner {
    struct anv_native_memory_ops ops;
    struct allocation *allocations;
    uint32_t next_handle;
-   uint64_t next_sequence;
+   uint64_t next_sequence, pending_render, retired_render;
    uint64_t zero_address, zero_size;
+   unsigned render_count;
    bool claimed;
    _Atomic enum anv_native_status device_status;
 };
@@ -45,17 +46,33 @@ finish(struct aluminos_anv_owner *owner, enum anv_native_status status)
    return status;
 }
 static enum anv_native_status
-enter(struct aluminos_anv_owner *owner)
+enter_for(struct aluminos_anv_owner *owner, bool enqueue)
 {
    if (!owner) return ANV_NATIVE_INVALID;
    if (pthread_mutex_lock(&owner->mutex)) return ANV_NATIVE_LOST;
    if (owner->device_status == ANV_NATIVE_LOST) return finish(owner, ANV_NATIVE_LOST);
+   if (owner->pending_render && (!enqueue || owner->render_count == 2)) {
+      struct anv_native_completion completion = {0};
+      enum anv_native_status status = owner->ops.retire_render(owner->context, &completion);
+      if (status != ANV_NATIVE_OK || completion.sequence != owner->pending_render ||
+          completion.irq_identity != UINT32_C(0x80000001))
+         return finish(owner, ANV_NATIVE_LOST);
+      owner->retired_render = completion.sequence;
+      owner->pending_render = 0;
+      owner->render_count = 0;
+   }
    return ANV_NATIVE_OK;
+}
+static enum anv_native_status
+enter(struct aluminos_anv_owner *owner)
+{
+   return enter_for(owner, false);
 }
 struct aluminos_anv_owner *
 aluminos_anv_owner_create(void *context, const struct anv_native_memory_ops *ops)
 {
-   if (!context || !ops || !ops->allocate || !ops->release || !ops->bind || !ops->unbind)
+   if (!context || !ops || !ops->allocate || !ops->release || !ops->bind || !ops->unbind ||
+       (!!ops->submit_render != !!ops->retire_render))
       return NULL;
    struct aluminos_anv_owner *owner = calloc(1, sizeof(*owner));
    if (!owner) return NULL;
@@ -263,14 +280,14 @@ aluminos_anv_memory_zero_range(struct aluminos_anv_owner *owner, uint64_t addres
 }
 
 static enum anv_native_status
-execute_batch(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size, bool video)
+execute_batch(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size, bool video, uint64_t *receipt)
 {
    uint64_t raw = address & ((UINT64_C(1) << 48) - 1);
    uint64_t canonical = raw | ((raw & (UINT64_C(1) << 47)) ? UINT64_C(0xffff000000000000) : 0);
    if (!raw || (raw & 7) || !size || (size & 3) ||
        (address != raw && address != canonical))
       return ANV_NATIVE_INVALID;
-   enum anv_native_status status = enter(owner);
+   enum anv_native_status status = enter_for(owner, receipt != NULL);
    if (status != ANV_NATIVE_OK) return status;
    __typeof__(owner->ops.execute) submit = video ? owner->ops.execute_video : owner->ops.execute;
    if (!owner->claimed || !submit)
@@ -282,6 +299,14 @@ execute_batch(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size,
    if (!a) return finish(owner, ANV_NATIVE_INVALID);
    if (!owner->next_sequence) return finish(owner, ANV_NATIVE_LOST);
    uint64_t sequence = owner->next_sequence++;
+   if (receipt && owner->ops.submit_render) {
+      status = owner->ops.submit_render(owner->context, raw, size, sequence);
+      if (status == ANV_NATIVE_OK) {
+         *receipt = owner->pending_render = sequence;
+         owner->render_count++;
+      }
+      return finish(owner, status);
+   }
    struct anv_native_completion completion = {0};
    status = submit(owner->context, raw, size, sequence, &completion);
    if (status == ANV_NATIVE_OK) {
@@ -290,17 +315,35 @@ execute_batch(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size,
    } else if (completion.sequence || completion.irq_identity) {
       status = ANV_NATIVE_LOST;
    }
+   if (status == ANV_NATIVE_OK && receipt)
+      *receipt = owner->retired_render = sequence;
    return finish(owner, status);
 }
 
 enum anv_native_status
 aluminos_anv_execute(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size)
 {
-   return execute_batch(owner, address, size, false);
+   return execute_batch(owner, address, size, false, NULL);
 }
 
 enum anv_native_status
 aluminos_anv_execute_video(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size)
 {
-   return execute_batch(owner, address, size, true);
+   return execute_batch(owner, address, size, true, NULL);
+}
+
+enum anv_native_status
+aluminos_anv_submit_render(struct aluminos_anv_owner *owner, uint64_t address, uint64_t size, uint64_t *receipt)
+{
+   if (!receipt) return ANV_NATIVE_INVALID;
+   *receipt = 0;
+   return execute_batch(owner, address, size, false, receipt);
+}
+
+enum anv_native_status
+aluminos_anv_retire_render(struct aluminos_anv_owner *owner, uint64_t receipt)
+{
+   enum anv_native_status status = enter(owner);
+   if (status != ANV_NATIVE_OK) return status;
+   return finish(owner, receipt && receipt <= owner->retired_render ? ANV_NATIVE_OK : ANV_NATIVE_INVALID);
 }

@@ -121,10 +121,8 @@ pub fn completion_commands(address:u64,value:u32)->Result<[u32;8],Error>{
 pub fn batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;34],Error>{
     if batch==0 || batch&7!=0 || batch>=1u64<<48{return Err(Error::Address);}
     if address>=1u64<<32{return Err(Error::Address);}
-    let mut completion=completion_commands(address,value as u32)?;
-    completion[5]=(value>>32) as u32;
     let indirect=GGTT as u32+INDIRECT as u32;
-    let mut words=[0;34];
+    let mut words=retirement_packet(address,value)?;
     words[..12].copy_from_slice(&[
         0x04000001, // MI_ARB_ON_OFF enable
         (0x29<<23)|2|(1<<22)|(1<<19),0x3b8,indirect+4096-8,0,
@@ -132,6 +130,15 @@ pub fn batch_commands(batch:u64,address:u64,value:u64)->Result<[u32;34],Error>{
         (0x31<<23)|1,indirect+2048,0,
         0x04000000, // MI_ARB_ON_OFF disable
     ]);
+    Ok(words)
+}
+
+/// Retire earlier ring work without dispatching a new user batch.
+pub fn retirement_packet(address:u64,value:u64)->Result<[u32;34],Error>{
+    if address>=1u64<<32{return Err(Error::Address);}
+    let mut completion=completion_commands(address,value as u32)?;
+    completion[5]=(value>>32) as u32;
+    let mut words=[0;34];
     // Wa_14016712196 (12.70..12.74): depth-flush dummy before the real
     // cache flush. Batch stores may remain in GPU caches; CS stall alone is
     // not a CPU visibility barrier for the batch data or the receipt line.

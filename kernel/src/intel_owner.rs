@@ -22,16 +22,18 @@ pub struct Operations{
     pub execute:unsafe extern "C" fn(*mut c_void,u64,u64,u64,*mut Completion)->i32,
     pub zero_range:unsafe extern "C" fn(*mut c_void,u64,u64,bool)->i32,
     pub execute_video:unsafe extern "C" fn(*mut c_void,u64,u64,u64,*mut Completion)->i32,
+    pub submit_render:Option<unsafe extern "C" fn(*mut c_void,u64,u64,u64)->i32>,
+    pub retire_render:Option<unsafe extern "C" fn(*mut c_void,*mut Completion)->i32>,
 }
 const _:()={
     assert!(core::mem::size_of::<Allocation>()==24);
     assert!(core::mem::offset_of!(Allocation,cpu)==16);
     assert!(core::mem::size_of::<Completion>()==16);
     assert!(core::mem::offset_of!(Completion,irq_identity)==8);
-    assert!(core::mem::size_of::<Operations>()==56);
+    assert!(core::mem::size_of::<Operations>()==72);
     assert!(core::mem::offset_of!(Operations,zero_range)==40);
 };
-pub const OPERATIONS:Operations=Operations{allocate,release,bind,unbind,execute,zero_range,execute_video};
+pub const OPERATIONS:Operations=Operations{allocate,release,bind,unbind,execute,zero_range,execute_video,submit_render:None,retire_render:None};
 struct Record{token:u64,buffer:Buffer,address:Option<u64>,scanout:Option<u32>}
 pub struct Provider<'a>{
     memory:&'a mut Memory,
@@ -44,6 +46,7 @@ pub struct Provider<'a>{
     ct_send:Vec<u32>,ct_recv:Vec<u32>,
     zero_page:Option<Buffer>,zero:Option<crate::intel_ppgtt::ZeroRange>,
     base_sequence:u64,client_sequence:u64,disabled:bool,lost:bool,
+    prefix_receipt:Option<u64>,
     pub error:Option<Error>,
 }
 impl<'a> Provider<'a>{
@@ -63,7 +66,7 @@ impl<'a> Provider<'a>{
             wake:None,records:Vec::new(),next_token:1,
             ct_send:alloc::vec![0;ct_setup::H2G_BYTES/4],ct_recv:alloc::vec![0;ct_setup::G2H_BYTES/4],
             zero_page:Some(zero.publish()),zero:None,base_sequence,client_sequence:0,
-            disabled,lost:false,error:None})
+            disabled,lost:false,prefix_receipt:None,error:None})
     }
     #[cfg(feature="native-smp")]
     pub fn enable_irq_wait(&mut self)->Result<(),Error>{
@@ -281,6 +284,7 @@ unsafe fn execute_engine(context:*mut c_void,address:u64,bytes:u64,sequence:u64,
 }
 
 fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out:*mut Completion)->i32 {
+    let out_is_null=out.is_null();
     let result=(||{
         let memory=&mut p.memory;
         let mut bus=Registers{device:p.device,window:None,base:0,pending_reads:0,host:p.host};
@@ -294,17 +298,37 @@ fn render_packet(p:&mut Provider<'_>,submission:Option<(u64,u64)>,defer:bool,out
             #[cfg(feature="native-smp")] irq_event:irq_event.as_deref(),
             wake:p.wake.as_ref(),first:false,resume:p.disabled};
         let queue=&mut memory.rcs_queue;
+        if submission.is_none() && queue.prefix_sequence().is_some() {
+            queue.seal_prefix(&mut io,0x07400000).map_err(|error|match error{
+                crate::intel_rcs::Error::Io(e)=>e,crate::intel_rcs::Error::Protocol(e)=>Error::Rcs(e)})?;
+        }
         let result=match submission {
+            Some((address,sequence)) if defer && out_is_null && p.prefix_receipt.is_none()=>{
+                queue.submit_prefix(&mut io,address,0x07400040,sequence).map(|()|{
+                    p.prefix_receipt=Some(sequence);
+                    p.disabled=false;
+                    memory.owner_disabled=None;
+                    None
+                })
+            }
             Some((address,sequence)) if defer=>queue.submit(&mut io,address,0x07400000,sequence).map(|()|None),
             Some((address,sequence))=>queue.execute(&mut io,address,0x07400000,sequence).map(Some),
+            None if defer=>queue.poll(&mut io),
             None=>queue.retire(&mut io).map(Some),
         };
         result.map_err(|error|match error{
             crate::intel_rcs::Error::Io(e)=>e,crate::intel_rcs::Error::Protocol(e)=>Error::Rcs(e)})
     })();
     match result{
+        Ok(None) if submission.is_none()=>BUSY,
         Ok(None)=>OK,
         Ok(Some(receipt))=>{
+            if let Some(expected)=p.prefix_receipt.take(){
+                // SAFETY: the terminal GPU receipt retired this coherent write.
+                if unsafe{p.memory.fence.read_u64(64)}.ok()!=Some(expected){
+                    return p.fail(Error::Io(HostError::Denied));
+                }
+            }
             p.disabled=false;p.memory.owner_disabled=None;
             unsafe{out.write(Completion{sequence:receipt.sequence-p.base_sequence,irq_identity:receipt.identity});}OK
         },
@@ -451,6 +475,30 @@ unsafe extern "C" fn execute_on_home(dispatch:*mut c_void,address:u64,bytes:u64,
     unsafe {on_home(dispatch,|p|execute(p,address,bytes,sequence,out))}
 }
 
+unsafe extern "C" fn submit_render(dispatch:*mut c_void,address:u64,bytes:u64,sequence:u64)->i32 {
+    unsafe{on_home(dispatch,|p|execute_engine(p,address,bytes,sequence,core::ptr::null_mut(),false,true))}
+}
+unsafe extern "C" fn retire_render(dispatch:*mut c_void,out:*mut Completion)->i32 {
+    #[cfg(feature="native-smp")]
+    {
+        let mut wait=None;
+        let status=unsafe{on_home(dispatch,|context|{
+            let p=&mut *context.cast::<Provider<'_>>();
+            if let Some(registration)=&p.interrupts {
+                let event=registration.interrupt_event();
+                let observed=event.snapshot();
+                wait=Some((event,observed,p.host.now_ns().saturating_add(1_000_000_000)));
+            }
+            render_packet(p,None,wait.is_some(),out)
+        })};
+        if status!=BUSY{return status;}
+        if let Some((event,observed,deadline))=wait {
+            event.wait(observed,deadline);
+        }
+    }
+    unsafe{on_home(dispatch,|p|render_packet(&mut *p.cast::<Provider<'_>>(),None,false,out))}
+}
+
 macro_rules! home_operations {
     ($($name:ident($($arg:ident:$ty:ty),*)),*)=>{
         pub mod home {
@@ -458,7 +506,7 @@ macro_rules! home_operations {
             $(unsafe extern "C" fn $name(dispatch:*mut c_void,$($arg:$ty),*)->i32 {
                 unsafe{on_home(dispatch,|p|super::$name(p,$($arg),*))}
             })*
-            pub const OPERATIONS:Operations=Operations{execute:execute_on_home,$($name),*};
+            pub const OPERATIONS:Operations=Operations{execute:execute_on_home,submit_render:Some(submit_render),retire_render:Some(retire_render),$($name),*};
         }
     };
 }

@@ -81,7 +81,7 @@ static enum anv_native_status zero_range(void *context, uint64_t address, uint64
    else { assert(p->zero_address == address && p->zero_size == size); p->zero_address = p->zero_size = 0; }
    return ANV_NATIVE_OK;
 }
-static const struct anv_native_memory_ops ops = {allocate, release, bind, unbind, execute, zero_range, NULL};
+static const struct anv_native_memory_ops ops = {allocate, release, bind, unbind, execute, zero_range, NULL, NULL, NULL};
 static void *concurrent(void *data)
 {
    struct aluminos_anv_owner *owner = data;
@@ -224,8 +224,45 @@ static void qualify_device_claim(void)
    assert(aluminos_anv_owner_device_claim(owner) == ANV_NATIVE_LOST);
    assert(aluminos_anv_owner_destroy(owner) == ANV_NATIVE_LOST);
 }
+static enum anv_native_status enqueue(void *context,uint64_t address,uint64_t size,uint64_t sequence)
+{
+   struct provider *p=context;
+   assert(address==0x100008 && size==8 && sequence>p->sequence);
+   p->sequence=sequence;
+   return ANV_NATIVE_OK;
+}
+static enum anv_native_status retire(void *context,struct anv_native_completion *completion)
+{
+   struct provider *p=context;
+   assert(!p->unbinds);
+   p->executes++;
+   *completion=(struct anv_native_completion){p->sequence,0x80000001};
+   return ANV_NATIVE_OK;
+}
+static void check_pending_unbind(void)
+{
+   struct provider p={0};
+   struct anv_native_memory_ops split=ops;
+   split.submit_render=enqueue;
+   split.retire_render=retire;
+   struct aluminos_anv_owner *o=aluminos_anv_owner_create(&p,&split);
+   uint32_t handle;
+   uint64_t bytes,receipt;
+   assert(o && aluminos_anv_owner_claim(o)==ANV_NATIVE_OK);
+   assert(aluminos_anv_memory_allocate(o,4096,&handle,&bytes)==ANV_NATIVE_OK);
+   assert(aluminos_anv_memory_bind(o,handle,0x100000)==ANV_NATIVE_OK);
+   assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==1);
+   assert(aluminos_anv_submit_render(o,0x100008,8,&receipt)==ANV_NATIVE_OK && receipt==2);
+   assert(p.executes==0);
+   assert(aluminos_anv_memory_unbind(o,handle)==ANV_NATIVE_OK && p.executes==1);
+   assert(aluminos_anv_retire_render(o,receipt)==ANV_NATIVE_OK && p.executes==1);
+   assert(aluminos_anv_memory_release(o,handle)==ANV_NATIVE_OK);
+   assert(aluminos_anv_owner_unclaim(o)==ANV_NATIVE_OK);
+   assert(aluminos_anv_owner_destroy(o)==ANV_NATIVE_OK);
+}
 int main(void)
 {
+   check_pending_unbind();
    qualify_zero_range();
    qualify_device_claim();
    struct provider provider = {0};

@@ -108,6 +108,28 @@ impl<S> Queue<S> {
         Ok(())
     }
 
+    pub fn prefix_sequence(&self)->Option<u64>{self.prefix.as_ref().map(|p|p.sequence)}
+
+    /// Seal a lone prefix when a consumer waits before another batch arrives.
+    /// Emit only cache retirement, the receipt write and the interrupt.
+    pub fn seal_prefix<I:Io<Scheduled=S>>(&mut self,io:&mut I,status:u64)->Result<(),Error<I::Error>> {
+        let prefix=self.prefix.as_ref().ok_or(Error::Protocol(Failure::Idle))?;
+        if self.lost{return Err(Error::Protocol(Failure::Lost));}
+        if status==prefix.status{return Err(Error::Protocol(Failure::Sequence));}
+        let sequence=prefix.sequence;
+        let baseline=prefix.baseline;
+        let words=lrc::retirement_packet(status,sequence).map_err(|e|Error::Protocol(Failure::Command(e)))?;
+        let packet=Self::packet(prefix.tail as usize,words);
+        self.lost=true;
+        io.publish(&packet).map_err(Error::Io)?;
+        let scheduled=io.kick().map_err(Error::Io)?;
+        let start_time=io.now_ns();
+        self.pending=Some(Pending{sequence,tail:packet.tail,baseline,start_time,previous:start_time,polls:0,irqs:0,scheduled});
+        self.prefix=None;
+        self.lost=false;
+        Ok(())
+    }
+
     /// Observe the submitted packet once. An incomplete observation retains the
     /// slot, its interrupt baseline and the original submission deadline.
     pub fn poll<I:Io<Scheduled=S>>(&mut self,io:&mut I)->Result<Option<Receipt<S>>,Error<I::Error>> {
